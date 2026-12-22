@@ -191,10 +191,6 @@ pub fn key_name(k: &Value) -> Option<String> {
 
 fn storable(v: &Value, wher: &str) -> Result<(), Error> {
     match v {
-        // Rows are JSON with JavaScript's numbers: an Int past 2^53 would come back as a fraction and the row could no longer be read.
-        Value::Int(n) if n.unsigned_abs() > (1u64 << 53) - 1 => {
-            Err(rt_error("runtime", format!("{wher}: {n} is too large to store in a table (Ints in tables are at most 2^53 - 1 either way)")))
-        }
         Value::Unit | Value::Bool(_) | Value::Int(_) | Value::Text(_) | Value::Json(_) | Value::Bytes(_) => Ok(()),
         Value::List(xs) => xs.iter().try_for_each(|x| storable(x, wher)),
         Value::Rec(f) => f.values().try_for_each(|x| storable(x, wher)),
@@ -210,7 +206,7 @@ fn storable(v: &Value, wher: &str) -> Result<(), Error> {
     }
 }
 
-/// Check that a value can be kept in a table: no functions, and Ints that survive JSON.
+/// Check that a value can be kept in a table: it holds no functions.
 pub fn check_storable(v: &Value, wher: &str) -> Result<(), Error> {
     storable(v, wher)
 }
@@ -281,7 +277,7 @@ impl MemTables {
 
     fn key(d: &TableDef, k: &Value) -> Result<Value, Error> {
         let ok = match d.key {
-            Type::Int => matches!(k, Value::Int(n) if n.unsigned_abs() < (1 << 53)),
+            Type::Int => matches!(k, Value::Int(_)),
             _ => matches!(k, Value::Text(_)),
         };
         if !ok {

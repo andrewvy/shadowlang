@@ -152,3 +152,41 @@ async fn json_bodies_decode_into_records_and_bad_ones_are_400s_naming_the_field(
     assert_eq!((s, v), (400, err("bad_request", "query: page must be a whole number")));
     srv.stop().await;
 }
+
+const NUMBERS: &str = r#"
+type Sent = { n: Int, any: Json }
+type Got = { n: Int, any: Json, first: Option<Int> }
+type Asked = { n: Int }
+
+fn sent(req: Request): Result<Got, HttpError> {
+  let b: Sent = Request.decode(req)?;
+  Ok(Got { n: b.n, any: b.any, first: Option.andThen(Json.at(b.any, 0), Json.int) })
+}
+fn asked(req: Request): Result<Asked, HttpError> { let a: Asked = Request.decodeQuery(req)?; Ok(a) }
+fn named(n: Int): Text { Int.toText(n) }
+"#;
+
+/// Compared as text: a client that reads JSON numbers as doubles would not see a rounded one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_int_keeps_every_digit_from_the_request_to_the_answer() {
+    let routes = [("POST /sent", "sent"), ("GET /asked", "asked"), ("GET /named/:n", "named")];
+    let (srv, _dir): (Server, _) = web::serve_app(NUMBERS, &routes, web::local()).await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", srv.addr);
+    let text = async |r: reqwest::RequestBuilder| {
+        let r = r.send().await.unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    };
+    for n in ["9007199254740993", "9223372036854775807", "-9223372036854775808"] {
+        let body = format!(r#"{{"n": {n}, "any": [{n}]}}"#);
+        assert_eq!(text(c.post(format!("{base}/sent")).body(body)).await, (200, format!(r#"{{"any":[{n}],"first":{n},"n":{n}}}"#)));
+        assert_eq!(text(c.get(format!("{base}/asked?n={n}"))).await, (200, format!(r#"{{"n":{n}}}"#)));
+        assert_eq!(text(c.get(format!("{base}/named/{n}"))).await, (200, n.to_string()));
+    }
+    let more = "9223372036854775808";
+    let (s, e) = text(c.post(format!("{base}/sent")).body(format!(r#"{{"n": {more}, "any": []}}"#))).await;
+    assert!(s == 400 && e.contains("n: expected Int, found a number too big for Int"), "{s} {e}");
+    assert_eq!(text(c.get(format!("{base}/asked?n={more}"))).await.0, 400);
+    assert_eq!(text(c.get(format!("{base}/named/{more}"))).await, (400, "n must be a whole number\n".to_string()));
+    srv.stop().await;
+}

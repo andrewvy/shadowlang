@@ -304,6 +304,30 @@ fn many(): Bool / {Db} { Table.getMany(issues, [8, 7, 7]) == [None, Some(mk()), 
     );
 }
 
+const COUNTS: &str = r#"
+type Count = { n: Int, maybe: Option<Int>, all: List<Int>, any: Json }
+table counts: Table<Int, Count>
+table totals: Table<Text, Int>
+fn count(n: Int): Count { Count { n: n, maybe: Some(n), all: [n, 1], any: Json.from([n]) } }
+fn save(n: Int): Unit / {Db} { Table.put(counts, n, count(n)); Table.put(totals, "k", n) }
+fn load(n: Int): Bool / {Db} { Table.get(counts, n) == Some(count(n)) && Table.getMany(counts, [n]) == [Some(count(n))] && Table.get(totals, "k") == Some(n) }
+fn saved(): Int / {Db} { List.length(Table.rows(counts)) }
+"#;
+
+#[test]
+fn an_int_keeps_every_digit_as_a_key_a_field_and_in_json() {
+    for (url, dir) in databases() {
+        let fx = setup_on(url, dir, COUNTS, false);
+        let ns = ns(&fx.defs);
+        let ints = [9_007_199_254_740_992, 9_007_199_254_740_993, i64::MAX, i64::MIN];
+        for n in ints {
+            fx.call(&ns["save"], vec![Value::Int(n)]);
+            assert!(fx.call(&ns["load"], vec![Value::Int(n)]).truthy(), "{n} on {}", fx.engine());
+        }
+        assert!(matches!(fx.call(&ns["saved"], vec![]), Value::Int(4)), "each is a row of its own on {}", fx.engine());
+    }
+}
+
 /// Each branch is two levels of JSON.
 const TREES: &str = r#"
 type Tree = Leaf | Branch(Int, Tree)

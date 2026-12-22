@@ -97,6 +97,14 @@
    }
   ],
   [
+   "S0112",
+   {
+    "title": "a number that does not fit in an Int",
+    "text": "An Int is a whole number from -9223372036854775808 to 9223372036854775807, what 64 bits hold. Arithmetic that leaves that range stops the call with an error.",
+    "next": "keep a longer number, such as an id from another system, as Text"
+   }
+  ],
+  [
    "S0201",
    {
     "title": "unknown name",

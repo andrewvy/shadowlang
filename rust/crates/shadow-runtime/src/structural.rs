@@ -531,17 +531,7 @@ impl<'a> S<'a> {
             return Ok(err("the form sent no fields".into()));
         };
         let sh = self.seen.shape(t, h, args)?;
-        let int = |n: &str, s: &str| -> Result<i64, String> {
-            let t = js_trim(s);
-            let digits = t.strip_prefix('-').unwrap_or(t);
-            if !digits.is_empty() && digits.len() <= 16 && digits.bytes().all(|b| b.is_ascii_digit()) {
-                let x: i64 = t.parse().map_err(|_| format!("{n} must be a whole number"))?;
-                if x.unsigned_abs() < (1u64 << 53) {
-                    return Ok(x);
-                }
-            }
-            Err(format!("{n} must be a whole number"))
-        };
+        let int = |n: &str, s: &str| parse_int(js_trim(s)).ok_or_else(|| format!("{n} must be a whole number"));
         let mut f = Fields::new();
         for (n, ty) in sh.fields.record.iter().flatten() {
             let raw = got.get(n).and_then(|x| x.as_str());
@@ -645,7 +635,7 @@ impl S<'_> {
                 });
             }
             Type::Int => match j {
-                J::Number(n) => match n.as_i64().or_else(|| json_int(n)) {
+                J::Number(n) => match json_int(n) {
                     Some(x) => Value::Int(x),
                     None if n.as_f64().is_some_and(|f| f.fract() == 0.0) => return Ok(Err(at.says("expected Int, found a number too big for Int"))),
                     None => return expected("Int (a whole number)"),

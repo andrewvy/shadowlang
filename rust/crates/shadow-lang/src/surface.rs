@@ -2,7 +2,7 @@
 //! JSON, which the corpus tests compare.
 
 use serde::Serialize;
-use shadow_core::error::{JsNum, Pos, Span};
+use shadow_core::error::{Pos, Span};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "k")]
@@ -52,7 +52,7 @@ pub struct STParam {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum LitV {
-    Num(JsNum),
+    Num(i64),
     Text(String),
     Bool(bool),
 }
@@ -144,7 +144,7 @@ pub struct SHandleState {
 #[serde(tag = "k")]
 pub enum SExprKind {
     #[serde(rename = "int")]
-    Int { v: JsNum },
+    Int { v: i64 },
     #[serde(rename = "text")]
     Text {
         v: String,

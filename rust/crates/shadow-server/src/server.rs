@@ -42,7 +42,7 @@ use shadow_runtime::eval::{Deadline, Defs, EffectHandler, Error, READ_OPS, REQUE
 use shadow_runtime::html::live_page;
 use shadow_runtime::http::{Answers, answers, make_request, type_tag_of};
 use shadow_runtime::router::{Routing, timed_out};
-use shadow_runtime::value::{Fields, Value};
+use shadow_runtime::value::{Fields, Value, parse_int};
 use shadow_store::ObjectStore;
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
@@ -884,14 +884,7 @@ fn evaluate(j: Job) -> EvalOut {
             if sig.get(i).map(type_tag_of).as_deref() != Some("Int") {
                 continue;
             }
-            let t = &j.m.args[i];
-            let digits = t.strip_prefix('-').unwrap_or(t);
-            let n = if !digits.is_empty() && digits.len() <= 16 && digits.bytes().all(|b| b.is_ascii_digit()) {
-                t.parse::<i64>().ok().filter(|n| n.unsigned_abs() < (1u64 << 53))
-            } else {
-                None
-            };
-            let Some(n) = n else {
+            let Some(n) = parse_int(&j.m.args[i]) else {
                 let name = j.m.params.get(i).map(|p| p.0.clone()).unwrap_or_default();
                 return EvalOut::Done(plain(400, &format!("{name} must be a whole number\n"), base));
             };

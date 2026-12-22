@@ -218,8 +218,6 @@ fn can_be_null(t: &Type) -> bool {
     matches!(t, Type::Option { .. } | Type::Unit | Type::Json)
 }
 
-const MAX_SAFE: i64 = (1 << 53) - 1;
-
 fn bad(what: &str, t: &Type) -> Error {
     err(format!("cannot store {what} as {}", type_name(t)))
 }
@@ -227,7 +225,7 @@ fn bad(what: &str, t: &Type) -> Error {
 pub fn to_json(env: &TypeEnv, t: &Type, v: &Value) -> Result<Json, Error> {
     Ok(match t {
         Type::Int => match v {
-            Value::Int(n) if n.unsigned_abs() <= MAX_SAFE as u64 => Json::from(*n),
+            Value::Int(n) => Json::from(*n),
             _ => return Err(bad("a value", t)),
         },
         Type::Text => match v {
@@ -323,10 +321,7 @@ pub fn from_json(env: &TypeEnv, t: &Type, j: &Json) -> Result<Value, Error> {
     };
     Ok(match t {
         Type::Int => match j {
-            Json::Number(n) => match json_int(n).filter(|n| n.unsigned_abs() <= MAX_SAFE as u64) {
-                Some(n) => Value::Int(n),
-                None => return Err(wrong()),
-            },
+            Json::Number(n) => Value::Int(json_int(n).ok_or_else(wrong)?),
             _ => return Err(wrong()),
         },
         Type::Text => match j {
@@ -510,7 +505,7 @@ pub fn decode_row(env: &TypeEnv, l: &Layout, row: &crate::driver::SqlRow) -> Res
 
 pub fn encode_key(l: &Layout, k: &Value) -> Result<SqlValue, Error> {
     match (l.key.kind, k) {
-        (Kind::Int, Value::Int(n)) if n.unsigned_abs() <= MAX_SAFE as u64 => Ok(SqlValue::Int(*n)),
+        (Kind::Int, Value::Int(n)) => Ok(SqlValue::Int(*n)),
         (Kind::Text, Value::Text(s)) => Ok(SqlValue::Text(s.to_string())),
         _ => Err(err("bad table key")),
     }

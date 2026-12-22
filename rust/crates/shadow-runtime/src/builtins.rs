@@ -258,11 +258,7 @@ fn pure(name: &str, a: &[Value]) -> Option<R<Value>> {
         },
         "Int.toText" => Value::text(int_text(int(x())).as_str()),
         "Text.length" => Value::Int(shadow_core::text::count(txt(x())) as i64),
-        "Text.toInt" => {
-            let t = js_trim(txt(x()));
-            let digits = t.strip_prefix('-').unwrap_or(t);
-            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) { Value::opt(t.parse::<i64>().ok().map(Value::Int)) } else { Value::none() }
-        }
+        "Text.toInt" => Value::opt(parse_int(js_trim(txt(x()))).map(Value::Int)),
         "Text.upper" => Value::text(txt(x()).to_uppercase()),
         "Text.lower" => Value::text(txt(x()).to_lowercase()),
         "Text.trim" => Value::text(trim(txt(x()))),

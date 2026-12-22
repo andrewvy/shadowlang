@@ -188,7 +188,7 @@ pub fn suggest(name: &str, candidates: &[String]) -> Vec<String> {
 
 fn lit_value(v: &LitV) -> Value {
     match v {
-        LitV::Num(n) => serde_json::to_value(n).expect("number"),
+        LitV::Num(n) => Value::from(*n),
         LitV::Text(t) => Value::String(t.clone()),
         LitV::Bool(b) => Value::Bool(*b),
     }
@@ -1376,7 +1376,7 @@ impl<'a> Resolver<'a> {
     fn expr_inner(&mut self, e: &SExpr, scope: &[String]) -> RResult<Expr> {
         let k = |k: ExprKind| Ok(Expr::new(k));
         match &e.kind {
-            SExprKind::Int { v } => k(ExprKind::Lit { v: serde_json::to_value(v).expect("number"), raw: false }),
+            SExprKind::Int { v } => k(ExprKind::Lit { v: Value::from(*v), raw: false }),
             SExprKind::Text { v, raw } => k(ExprKind::Lit { v: Value::String(v.clone()), raw: *raw }),
             SExprKind::Bool { v } => k(ExprKind::Lit { v: Value::Bool(*v), raw: false }),
             SExprKind::Unit => k(ExprKind::Lit { v: Value::Null, raw: false }),

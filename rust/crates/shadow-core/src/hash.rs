@@ -10,8 +10,9 @@
 //!   128 bits leave about 2^64 work to find a collision.
 //!
 //! Canonical JSON is what `canonical()` writes: object keys sorted by UTF-16 code units, no
-//! whitespace, strings and numbers exactly as `JSON.stringify` writes them.
-//! For the values Shadowlang stores this is RFC 8785 (JCS).
+//! whitespace, strings and numbers exactly as `JSON.stringify` writes them, except that a whole
+//! number of up to 64 bits keeps all its digits. For values without whole numbers past 2^53 this
+//! is RFC 8785 (JCS).
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -171,9 +172,6 @@ pub fn common_version<'a>(hashes: impl IntoIterator<Item = &'a str>) -> Result<O
     }
 }
 
-/// Largest integer a JavaScript number holds exactly (2^53).
-const JS_EXACT: u64 = 1 << 53;
-
 /// Deterministic JSON: object keys sorted, no whitespace.
 pub fn canonical(value: &Value) -> String {
     let mut out = String::with_capacity(1024);
@@ -223,23 +221,15 @@ pub fn utf16_cmp(a: &str, b: &str) -> Ordering {
     a.encode_utf16().cmp(b.encode_utf16())
 }
 
-/// Write a number as JavaScript's `JSON.stringify` does.
+/// Write a number as JSON: a whole number of up to 64 bits in full, any other as `JSON.stringify`
+/// does. A double and a whole number get the same text only when the text is the shortest one for
+/// that double, so what JavaScript wrote for a double hashes as it did.
 pub fn write_number(n: &serde_json::Number, out: &mut String) {
-    if let Some(u) = n.as_u64() {
-        if u <= JS_EXACT {
-            let _ = write!(out, "{u}");
-            return;
-        }
-    } else if let Some(i) = n.as_i64()
-        && i.unsigned_abs() <= JS_EXACT
-    {
-        let _ = write!(out, "{i}");
-        return;
-    }
-    // Floats, and integers a JavaScript number cannot hold exactly (JavaScript
-    // would have rounded them to the nearest double when it read the store).
-    let f = n.as_f64().unwrap_or(f64::NAN);
-    write_f64(f, out);
+    let _ = match (n.as_i64(), n.as_u64()) {
+        (Some(i), _) => write!(out, "{i}"),
+        (_, Some(u)) => write!(out, "{u}"),
+        _ => return write_f64(n.as_f64().unwrap_or(f64::NAN), out),
+    };
 }
 
 /// Format a finite double as `Number.prototype.toString` does (`-0` prints as `0`).
@@ -397,6 +387,15 @@ mod tests {
     fn numbers_print_like_javascript() {
         let v: Value = serde_json::from_str("[1e21, 1e-7, 0.1, -0.0, 100, 1.5]").unwrap();
         assert_eq!(canonical(&v), "[1e+21,1e-7,0.1,0,100,1.5]");
+    }
+
+    #[test]
+    fn whole_numbers_keep_every_digit() {
+        let ints = "[9007199254740993,1152921504606846976,9223372036854775807,-9223372036854775808,18446744073709551615]";
+        assert_eq!(canonical(&serde_json::from_str(ints).unwrap()), ints);
+        // A double has the text that JavaScript gives it, as in the stores that JavaScript and earlier builds wrote.
+        let doubles = serde_json::from_str("[9007199254740992.0, 1152921504606846976.0, 4.349885019473731e16]").unwrap();
+        assert_eq!(canonical(&doubles), "[9007199254740992,1152921504606847000,43498850194737310]");
     }
 
     #[test]

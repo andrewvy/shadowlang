@@ -5,7 +5,7 @@
 use crate::lexer::{DocLine, MARKUP_VOID, ONE_TOO_MANY, PResult, T, Tok, check_delimiters, lex_with_docs, perr, too_deep};
 use crate::surface::*;
 use serde_json::{Map, json};
-use shadow_core::error::{Applicability, DiagParts, Edit, Help, JsNum, Label, Pos, ShadowError, Span};
+use shadow_core::error::{Applicability, DiagParts, Edit, Help, Label, Pos, ShadowError, Span};
 
 const KEYWORDS: [&str; 9] = ["fn", "type", "test", "let", "if", "else", "match", "true", "false"];
 
@@ -117,7 +117,7 @@ fn describe(t: &Tok) -> String {
         T::RawText => "raw text".into(),
         T::TextStart => format!("`\"{}${{`", t.v),
         T::TextMid | T::TextEnd => "`}` and the rest of the text".into(),
-        T::Int => format!("`{}`", JsNum(t.num)),
+        T::Int => format!("`{}`", t.num),
         _ => format!("`{}`", t.v),
     }
 }
@@ -1262,10 +1262,31 @@ impl Parser {
         Ok(l)
     }
 
+    /// The number that the next token is, or its negative.
+    fn int(&mut self, negative: bool) -> PResult<i64> {
+        let t = self.next();
+        let (n, most) = if negative { (0i64.checked_sub_unsigned(t.num), i64::MIN) } else { (i64::try_from(t.num).ok(), i64::MAX) };
+        match n {
+            Some(n) => Ok(n),
+            None => self.fail(
+                &t,
+                "this number does not fit in an Int",
+                DiagParts::default()
+                    .id("S0112")
+                    .label(format!("an Int is at {} {most}", if negative { "least" } else { "most" }))
+                    .help(vec![Help::msg("keep the digits as Text, in quotes")]),
+            ),
+        }
+    }
+
     fn unary(&mut self) -> PResult<SExpr> {
         let t = self.p().clone();
         if t.t == T::Sym && (t.v == "!" || t.v == "-") {
             self.next();
+            // The least Int has no positive of its own to take the negative of.
+            if t.v == "-" && self.p().t == T::Int && self.p().num > i64::MAX as u64 {
+                return Ok(SExpr::new(SExprKind::Int { v: self.int(true)? }, t.pos).with_end(self.last_end()));
+            }
             let e = self.inside(Self::unary)?;
             return Ok(SExpr::new(SExprKind::Unop { op: t.v.clone(), e: Box::new(e) }, t.pos).with_end(self.last_end()));
         }
@@ -1554,8 +1575,7 @@ impl Parser {
             return self.markup();
         }
         if t.t == T::Int {
-            self.next();
-            return Ok(SExpr::new(SExprKind::Int { v: JsNum(t.num) }, pos));
+            return Ok(SExpr::new(SExprKind::Int { v: self.int(false)? }, pos));
         }
         if t.t == T::Text || t.t == T::RawText {
             self.next();
@@ -1914,13 +1934,11 @@ impl Parser {
             return Ok(SPat::Wild);
         }
         if t.t == T::Int {
-            self.next();
-            return Ok(SPat::Lit { v: LitV::Num(JsNum(t.num)) });
+            return Ok(SPat::Lit { v: LitV::Num(self.int(false)?) });
         }
         if self.is_sym("-") && self.peek(1).t == T::Int {
             self.next();
-            let n = self.next().num;
-            return Ok(SPat::Lit { v: LitV::Num(JsNum(-n)) });
+            return Ok(SPat::Lit { v: LitV::Num(self.int(true)?) });
         }
         if t.t == T::Text {
             self.next();

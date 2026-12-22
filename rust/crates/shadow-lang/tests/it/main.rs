@@ -4,5 +4,6 @@
 
 mod lint_spans;
 mod nesting;
+mod numbers;
 mod parse;
 mod render;

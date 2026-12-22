@@ -940,7 +940,7 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
         })),
         "Json.text" => Ok(Value::opt(j(0).as_str().map(Value::text))),
         "Json.int" => Ok(Value::opt(match j(0) {
-            serde_json::Value::Number(n) => json_int(n).filter(|x| x.unsigned_abs() < (1 << 53)).map(Value::Int),
+            serde_json::Value::Number(n) => json_int(n).map(Value::Int),
             _ => None,
         })),
         "Json.bool" => Ok(Value::opt(j(0).as_bool().map(Value::Bool))),

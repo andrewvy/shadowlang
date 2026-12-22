@@ -218,28 +218,3 @@ impl fmt::Display for ShadowError {
 }
 
 impl std::error::Error for ShadowError {}
-
-/// A JavaScript number: written as an integer when it is one (as `JSON.stringify` does).
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
-pub struct JsNum(pub f64);
-
-impl Serialize for JsNum {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let f = self.0;
-        if f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_992.0 { s.serialize_i64(f as i64) } else { s.serialize_f64(f) }
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for JsNum {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        f64::deserialize(d).map(JsNum)
-    }
-}
-
-impl fmt::Display for JsNum {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut s = String::new();
-        crate::hash::write_f64(self.0, &mut s);
-        f.write_str(&s)
-    }
-}

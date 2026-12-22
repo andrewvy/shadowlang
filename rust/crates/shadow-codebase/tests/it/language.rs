@@ -1,8 +1,9 @@
 //! Language changes newer than the corpus, through a whole edit: they check, and what `view` prints
 //! reads back to the same hash.
 
-use shadow_codebase::{Codebase, EditRequest};
-use shadow_store::MemoryStore;
+use shadow_codebase::{Codebase, EditRequest, NsMap};
+use shadow_core::strip::def_key;
+use shadow_store::{MemoryStore, ObjectStore};
 use std::sync::Arc;
 
 async fn codebase() -> Codebase {
@@ -472,4 +473,40 @@ async fn code_inside_code_of_its_kind_prints_in_time() {
         assert_eq!(edit(&mut cb, &format!("fn {name}(x: Int): {ty} {{ {code} }}")).await, Ok(false), "{name}");
     }
     round_trips(&mut cb, &shapes.map(|(name, ..)| name)).await;
+}
+
+#[tokio::test]
+async fn a_number_prints_with_every_digit() {
+    let mut cb = codebase().await;
+    let src = r#"
+fn most(): Int { 9223372036854775807 }
+
+fn least(): Int { -9223372036854775808 }
+
+fn both(): Int { 9007199254740993 - -9223372036854775808 }
+
+fn isLeast(n: Int): Bool { match n { -9223372036854775808 => true, _ => false } }
+"#;
+    assert_eq!(edit(&mut cb, src).await, Ok(false));
+    assert!(view(&mut cb, "both").await.contains("9007199254740993 - -9223372036854775808"));
+    round_trips(&mut cb, &["most", "least", "both", "isLeast"]).await;
+    assert_eq!(edit(&mut cb, "fn most(): Int { 9223372036854775806 }").await, Ok(false), "one less is other code");
+}
+
+/// Before 1.0 a number above 2^53 was stored as the double nearest to it, and ran as that.
+#[tokio::test]
+async fn a_large_number_that_an_older_build_stored_prints_as_it_runs() {
+    let store = Arc::new(MemoryStore::new());
+    let mut cb = Codebase::new(store.clone());
+    cb.init().await.unwrap();
+    assert_eq!(edit(&mut cb, "fn big(): Int { 1152921504606846976 }").await, Ok(false));
+    let now = view(&mut cb, "big").await;
+    let ns = cb.ns_hash_of("main").await.unwrap();
+    let hash = cb.get_ns(&ns).await.unwrap()["big"].clone();
+    let body = store.get_body(&format!("defs/{hash}")).await.unwrap().unwrap();
+    let old = body.replace("1152921504606846976", "1.152921504606847e18");
+    let key = def_key(&serde_json::from_str(&old).unwrap()).unwrap();
+    assert!(old != body && key != hash);
+    store.put_if_absent(&format!("defs/{key}"), &old).await.unwrap();
+    assert_eq!(cb.view(&NsMap::from([("big".to_string(), key)]), "big").await.unwrap(), now);
 }

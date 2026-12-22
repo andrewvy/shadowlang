@@ -28,14 +28,13 @@ table todos: Table<Text, Todo>
 fn todo(title: Text, done: Bool, due: Option<Int>, prio: Int, tag: Text): Todo { Todo { title, done, due, prio, tag } }
 
 // Awkward values: empty text, accents, a character above U+FFFF and one just below it
-// (they order differently by code point than by UTF-16), the largest and smallest Int a
-// table holds (2^53 - 1 either way),
+// (they order differently by code point than by UTF-16), the largest and smallest Int,
 // None, and equal sort keys.
 fn seed(): Unit / {Db} {
   Table.put(todos, "a", todo("Abc", false, Some(3), 1, "a"));
   Table.put(todos, "b", todo("abc", true, None, 1, "é"));
-  Table.put(todos, "c", todo("", false, Some(5), 0 - 9007199254740991, ""));
-  Table.put(todos, "d", todo("😀 smile", false, Some(5), 9007199254740991, "a"));
+  Table.put(todos, "c", todo("", false, Some(5), -9223372036854775808, ""));
+  Table.put(todos, "d", todo("😀 smile", false, Some(5), 9223372036854775807, "a"));
   Table.put(todos, "e", todo("！wide", true, None, 2, "b"));
   Table.put(todos, "f", todo("éclair", false, Some(1), 2, "é"));
   Table.put(todos, "g", todo("Ab", true, Some(9), 0, "c"));
@@ -61,8 +60,8 @@ const QUERIES: &[&str] = &[
     "db.from(todos) |> db.where(db.not(db.lt(.due, Some(5))))",
     "db.from(todos) |> db.where(db.not(db.eq(.due, Some(5))))",
     "db.from(todos) |> db.where(db.gt(.prio, 0)) |> db.orderBy(db.desc(.prio))",
-    "db.from(todos) |> db.where(db.le(.prio, 0 - 9007199254740991))",
-    "db.from(todos) |> db.where(db.ge(.prio, 9007199254740991))",
+    "db.from(todos) |> db.where(db.lt(.prio, -9223372036854775807))",
+    "db.from(todos) |> db.where(db.gt(.prio, 9223372036854775806))",
     "db.from(todos) |> db.where(db.isIn(.tag, [\"a\", \"é\", \"\"]))",
     "db.from(todos) |> db.where(db.isIn(.tag, []))",
     "db.from(todos) |> db.where(db.isIn(.due, [None, Some(3)]))",
