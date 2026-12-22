@@ -292,6 +292,35 @@
    }
   ],
   [
+   "TableRule",
+   {
+    "kind": "type",
+    "name": "TableRule",
+    "params": [
+     "k",
+     "r"
+    ],
+    "record": [
+     [
+      "plan",
+      {
+       "t": "Json"
+      }
+     ],
+     [
+      "tables",
+      {
+       "t": "List",
+       "a": {
+        "t": "named",
+        "h": "TableRef"
+       }
+      }
+     ]
+    ]
+   }
+  ],
+  [
    "DbKey",
    {
     "kind": "type",

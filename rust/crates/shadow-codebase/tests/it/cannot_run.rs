@@ -128,6 +128,24 @@ async fn a_handler_of_db_only_passes_keys_rows_and_plans_on() {
 }
 
 #[tokio::test]
+async fn a_rule_of_a_table_goes_by_its_keys_and_rows() {
+    let unique = "fn unique<k, r, a: Eq + Column>(f: Field<r, a>): TableRule<k, r> { TableRule { plan: Json.from(Field.path(f)), tables: [] } }";
+    let points = "fn points<k, r, l, o, e>(f: Field<r, l>, t: Table<l, o, {e}>): TableRule<k, r> { TableRule { plan: Json.from(Field.path(f)), tables: [Table.ref(t)] } }";
+    let with = |src: &str| format!("{unique}\n{points}\ntype Two = {{ one: Int, name: Text, many: List<Int> }}\n{src}");
+    let refused: Vec<(String, Vec<&str>)> = vec![
+        (with("fn f(): TableRule<Int, Two> { unique(.nme) }"), vec!["`Two` has no field `nme`"]),
+        (with("fn f(): TableRule<Int, Two> { unique(.many) }"), vec!["S0321", "Column"]),
+        (with("fn f(): TableRule<Int, Two> { points(.name, ones) }"), vec!["S0302", "expected"]),
+        // It is a rule of that table, and no row can hold it.
+        (with("fn f(r: TableRule<Int, One>): TableRule<Int, Two> { r }"), vec!["S0302", "expected `TableRule<Int, Two>`"]),
+        ("table t: Table<Int, TableRule<Int, One>>".into(), vec!["holds a value of type `TableRef`, which cannot be stored"]),
+    ];
+    let refused: Vec<(&str, &[&str])> = refused.iter().map(|(src, says)| (src.as_str(), says.as_slice())).collect();
+    all_refused(&refused).await;
+    all_fine(&[&with("fn f(): List<TableRule<Int, Two>> { [unique(.name), points(.one, ones)] }")]).await;
+}
+
+#[tokio::test]
 async fn recipes_are_named_and_hold_only_data() {
     all_refused(&[
         (

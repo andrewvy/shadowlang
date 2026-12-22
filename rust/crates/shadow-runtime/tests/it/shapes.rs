@@ -819,3 +819,31 @@ fn compared(): List<Bool> { [Eq.eq(app(), app()), Eq.eq(of(), of()), Order.compa
         ],
     );
 }
+
+#[test]
+fn a_rule_of_a_table_names_its_fields_and_other_tables() {
+    check(
+        r#"
+type Customer = { name: Text }
+type Place = { city: Text }
+type Invoice = { number: Text, customer: Int, sent: Place }
+type Plan = { rule: Text, paths: List<List<Text>> }
+table customers: Table<Int, Customer>
+table invoices: Table<Int, Invoice>
+fn rule<k, r>(rule: Text, paths: List<List<Text>>, tables: List<TableRef>): TableRule<k, r> { TableRule { plan: Json.from(Plan { rule, paths }), tables } }
+fn unique<k, r, a: Eq + Column>(f: Field<r, a>): TableRule<k, r> { rule("unique", [Field.path(f)], []) }
+fn references<k, r, l, o, e>(f: Field<r, l>, t: Table<l, o, {e}>): TableRule<k, r> { rule("references", [Field.path(f)], [Table.ref(t)]) }
+
+fn rules(): List<TableRule<Int, Invoice>> { [unique(.number), unique(.sent.city), references(.customer, customers)] }
+fn plans(): List<Text> { List.map(rules(), fn(x) => Json.encode(x.plan)) }
+fn named(): List<Bool> { List.map(rules(), fn(x) => x.tables == [Table.ref(customers)]) }
+"#,
+        &[
+            (
+                "plans",
+                r#"["{\"paths\":[[\"number\"]],\"rule\":\"unique\"}", "{\"paths\":[[\"sent\",\"city\"]],\"rule\":\"unique\"}", "{\"paths\":[[\"customer\"]],\"rule\":\"references\"}"]"#,
+            ),
+            ("named", "[false, false, true]"),
+        ],
+    );
+}
