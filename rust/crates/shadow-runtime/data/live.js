@@ -13,6 +13,17 @@ function watch(el){if(el.__seen)return;el.__seen=1;eye=eye||new IntersectionObse
 // `live-when="back"`: loaded again when the reader comes back to this window, unless they are typing in it.
 const typing=t=>!!t&&(t.isContentEditable||/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
 addEventListener("focus",()=>{const a=document.activeElement;for(const el of document.querySelectorAll("[live-src][live-when=back]"))if(!(typing(a)&&el.contains(a)))refresh(el)});
+// `live-when="every 2s"`: loaded again every 2 seconds while this page is on the screen, until an answer says `x-live: last`. What an answer doesn't change stays the same element. A server that is out of reach, refuses or sends elsewhere (to sign in, say) is asked less and less often, down to once a minute.
+const seconds=el=>+(/^every ([1-9]\d*)s$/.exec(el.getAttribute("live-when"))||[])[1]||0;
+function every(el){let wait=seconds(el);if(!wait||el.__every)return;el.__every=1;
+const next=()=>setTimeout(run,wait*1000);
+async function run(){const s=el.isConnected&&seconds(el);if(!s){el.__every=0;return}
+if(document.hidden){document.addEventListener("visibilitychange",run,{once:true});return}
+let last=false;wait=Math.max(s,Math.min(wait*2,60));
+try{const r=await fetch(el.getAttribute("live-src"),{headers:{"x-live":"1"},credentials:"same-origin"});
+if(r.ok&&!r.redirected){const t=document.createElement("template");t.innerHTML=await r.text();morphIn(el,t.content);spySoon();wait=s;last=r.headers.get("x-live")==="last"}}catch(x){}
+if(!last)next()}
+next()}
 // `live-spy`: a list of links to parts of this page. The one being read is marked aria-current, and stays in view where the list scrolls by itself. In a list of other pages, the one marked as this page comes into view as the page opens.
 let spying=0;
 function inView(on){let box=on.parentElement;while(box&&box!==document.body&&!(box.scrollHeight>box.clientHeight&&/auto|scroll/.test(getComputedStyle(box).overflowY)))box=box.parentElement;
@@ -23,7 +34,7 @@ for(const a of list.querySelectorAll('a[href^="#"]')){const t=document.getElemen
 const was=list.querySelector("[aria-current=location]");if(was===on)return;was?.removeAttribute("aria-current");if(!on)return;on.setAttribute("aria-current","location");inView(on)}
 function spySoon(){spying=spying||requestAnimationFrame(spy)}
 addEventListener("scroll",spySoon,{passive:true});
-function scan(){document.querySelectorAll("[live-src][live-events]").forEach(follow);document.querySelectorAll("[live-src][live-when=seen]").forEach(watch);spySoon()}
+function scan(){document.querySelectorAll("[live-src][live-events]").forEach(follow);document.querySelectorAll("[live-src][live-when=seen]").forEach(watch);document.querySelectorAll('[live-src][live-when^="every "]').forEach(every);spySoon()}
 function say(f,msg){let el=f.querySelector("[live-error]");if(!el){el=document.createElement("p");el.className="live-error";el.setAttribute("live-error","");el.setAttribute("role","alert");f.prepend(el)}el.hidden=!msg;el.textContent=msg}
 const b64u=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
 const unb64u=t=>Uint8Array.from(atob(String(t).replace(/-/g,"+").replace(/_/g,"/")),c=>c.charCodeAt(0));
