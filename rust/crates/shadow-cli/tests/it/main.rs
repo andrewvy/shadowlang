@@ -9,6 +9,8 @@ mod edit_files;
 mod effects;
 mod env_rm;
 mod libs_assets;
+#[cfg(unix)]
+mod libs_script;
 mod rehash;
 mod saved;
 mod secrets;

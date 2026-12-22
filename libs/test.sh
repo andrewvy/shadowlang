@@ -13,7 +13,7 @@ ROOT=$(mktemp -d)
 export SHADOW_REGISTRY=$ROOT/registry
 mkdir -p $SHADOW_REGISTRY
 # name deps... ; order matters
-LIBS=("css:" "ui:css" "highlight:css" "markdown:css" "assets:" "format:" "parts:" "email:" "resend:email" "postmark:email")
+LIBS=("css:" "ui:css" "highlight:css" "markdown:css" "assets:" "format:" "parts:" "tzdata:" "email:" "resend:email" "postmark:email")
 fail=0
 for entry in "${LIBS[@]}"; do
   name=${entry%%:*}; deps=${entry#*:}
