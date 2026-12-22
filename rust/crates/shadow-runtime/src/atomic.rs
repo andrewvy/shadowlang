@@ -56,8 +56,8 @@ pub trait Transaction: Send {
 /// Whether an effect reaches outside the tables' database, so that a transaction, which may run
 /// again or not go in at all, can't take it back.
 fn reaches_outside(op: &str) -> bool {
-    matches!(op, "Db.put" | "Db.delete" | "Files.save")
-        || matches!(effect_of_op(op).as_str(), "Http" | "Net" | "Objects" | "CodeStore" | "Workflows" | "Durable" | "Derive" | "Stream")
+    matches!(op, "Db.put" | "Db.delete" | "Files.save" | "Files.receive")
+        || matches!(effect_of_op(op).as_str(), "Http" | "Net" | "Objects" | "CodeStore" | "Workflows" | "Durable" | "Derive" | "Stream" | "Receive")
 }
 
 /// One `Table.atomic` while its function runs.

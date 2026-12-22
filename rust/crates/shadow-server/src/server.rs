@@ -15,12 +15,12 @@
 
 use crate::defs::ServerDefs;
 use crate::events::{Delivered, EventHub, HOLE_MS};
+use crate::files::Saved;
 use crate::handler::{LiveHandler, Log, Uploads, now_ms, rand36};
 use crate::kept::KeptStore;
 use crate::live::{LiveIo, LiveSession, Step, SubChange};
 use crate::pool::Pool;
 use crate::wire::{BODY_METHODS, LiveSpec, MAX_BODY, MAX_UPLOAD, StreamSpec, TEXT, parse_multipart, render, render_as};
-use base64::Engine;
 use bytes::Bytes;
 use futures::future::{BoxFuture, FutureExt, Shared};
 use futures::{SinkExt, StreamExt};
@@ -35,6 +35,7 @@ use shadow_core::hash::short_hash;
 use shadow_core::nested;
 use shadow_db::{Database, SqlTables};
 use shadow_deploy::env::Environments;
+use shadow_deploy::gc::FileParts;
 use shadow_deploy::records::EnvRecord;
 use shadow_lang::core::walk_type;
 use shadow_runtime::atomic::Transaction;
@@ -42,6 +43,8 @@ use shadow_runtime::co::co_await;
 use shadow_runtime::eval::{Deadline, Defs, EffectHandler, Error, READ_OPS, REQUEST_MS, Runtime, RuntimeOptions, TIMEOUT, rt_error};
 use shadow_runtime::html::live_page;
 use shadow_runtime::http::{Answers, answers, make_request, type_tag_of};
+use shadow_runtime::multipart;
+use shadow_runtime::receive::{self, Incoming as BodySource, Part};
 use shadow_runtime::router::{Routing, timed_out};
 use shadow_runtime::value::{Fields, Value, parse_int};
 use shadow_store::ObjectStore;
@@ -525,9 +528,9 @@ fn with_headers(o: Outcome, extra: &[(String, String)]) -> Outcome {
             headers.extend(extra.iter().cloned());
             Outcome::Body { status, headers, body }
         }
-        Outcome::Stream { spec, mut headers, rec, route } => {
+        Outcome::Stream { spec, mut headers, rec, route, incoming } => {
             headers.extend(extra.iter().cloned());
-            Outcome::Stream { spec, headers, rec, route }
+            Outcome::Stream { spec, headers, rec, route, incoming }
         }
     }
 }
@@ -558,6 +561,11 @@ fn takes_request(d: &Def) -> bool {
     sig_params(d).is_some_and(|p| p.len() == 1 && type_tag_of(&p[0]) == "Request")
 }
 
+/// Does this entry read the request's body itself, as it arrives (it performs `Receive`)?
+fn reads_body(d: &Def) -> bool {
+    takes_request(d) && matches!(d.as_term().map(|t| &t.sig), Some(Type::Fn { eff, .. }) if receive::receives(eff))
+}
+
 // ---------- answers ----------
 
 type Body = BoxBody<Bytes, Infallible>;
@@ -579,6 +587,8 @@ pub enum Outcome {
         headers: Vec<(String, String)>,
         rec: Arc<EnvRecord>,
         route: String,
+        /// The request's body, for a route that reads it itself: what it answers with may still read it.
+        incoming: Option<Arc<Arriving>>,
     },
 }
 
@@ -686,6 +696,85 @@ async fn drain(body: &mut Incoming, mut seen: usize) {
     .await;
 }
 
+/// How long a client may take to send the next part of a body that is read as it arrives.
+const PART_WAIT: Duration = Duration::from_secs(30);
+
+/// The body of a request whose route reads it itself, straight from the connection.
+pub struct Arriving {
+    /// The body and how much of it came; None once it ended or was refused.
+    rest: tokio::sync::Mutex<Option<(Incoming, usize)>>,
+    begun: AtomicBool,
+    limit: usize,
+    rt: tokio::runtime::Handle,
+    /// A client can take its time over a body, so it counts as an open stream.
+    _open: OpenGuard,
+}
+
+impl Arriving {
+    async fn part(&self) -> Part {
+        let mut rest = self.rest.lock().await;
+        let Some((body, seen)) = rest.as_mut() else { return Part::End };
+        loop {
+            let refused = match tokio::time::timeout(PART_WAIT, body.frame()).await {
+                Ok(None) => {
+                    *rest = None;
+                    return Part::End;
+                }
+                Ok(Some(Ok(f))) => match f.into_data() {
+                    Ok(d) if d.is_empty() => continue,
+                    Ok(d) => {
+                        *seen += d.len();
+                        if *seen <= self.limit {
+                            return Part::Bytes(d.to_vec());
+                        }
+                        return Part::Refused(413, format!("request body larger than {} bytes", self.limit));
+                    }
+                    Err(_) => continue,
+                },
+                Ok(Some(Err(_))) => Part::Refused(400, "the request's body broke off before its end".into()),
+                Err(_) => Part::Refused(408, format!("no more of the request's body came for {} seconds", PART_WAIT.as_secs())),
+            };
+            *rest = None;
+            return refused;
+        }
+    }
+}
+
+impl Drop for Arriving {
+    fn drop(&mut self) {
+        // What the program left unread (see DRAIN_CAP).
+        if let Some((mut body, _)) = self.rest.get_mut().take() {
+            self.rt.spawn(async move { drain(&mut body, 0).await });
+        }
+    }
+}
+
+impl BodySource for Arriving {
+    fn begin(&self) -> Result<bool, Error> {
+        Ok(!self.begun.swap(true, Ordering::Relaxed))
+    }
+    fn next(self: Arc<Self>) -> Result<Part, Error> {
+        Ok(co_await(async move { self.part().await }))
+    }
+}
+
+/// The same body while the route runs: a request that reads some of its body can't start again on
+/// a new version, so the pointer check comes first.
+struct GatedBody {
+    gated: Arc<Gated>,
+    body: Arc<Arriving>,
+}
+
+impl BodySource for GatedBody {
+    fn begin(&self) -> Result<bool, Error> {
+        self.gated.check("Request.readStream")?;
+        self.body.begin()
+    }
+    fn next(self: Arc<Self>) -> Result<Part, Error> {
+        self.body.clone().next()
+    }
+}
+
 fn path_and_query(uri: &str) -> (String, String) {
     let base = url::Url::parse("http://x").expect("base url");
     match base.join(uri) {
@@ -768,6 +857,18 @@ enum EvalOut {
 /// A submitted form: its fields as name and value, and its uploaded files.
 type Form = (Vec<(String, String)>, Vec<Value>);
 
+/// What a request sent, ready for its route.
+#[derive(Default)]
+struct Sent {
+    /// These are as in [Job].
+    text: String,
+    raw: Option<Arc<Vec<u8>>>,
+    bytes: Option<Arc<Vec<u8>>>,
+    form: Option<Form>,
+    incoming: Option<Arc<Arriving>>,
+    _held: Option<Held2>,
+}
+
 struct Job {
     st: Arc<State>,
     pin: Held,
@@ -782,10 +883,17 @@ struct Job {
     /// The body's bytes as they came (not for a multipart form), for `Request.bodyBytes`.
     bytes: Option<Arc<Vec<u8>>>,
     form: Option<Form>,
+    /// The body, for a route that reads it itself; the fields above are empty then.
+    incoming: Option<Arc<Arriving>>,
     upgrade: bool,
     arrived: Instant,
     attempt: u32,
     fresh: Option<ReadFut>,
+}
+
+/// Whether an environment serves code itself (`CodeStore`).
+fn holds_code(rec: &EnvRecord) -> bool {
+    rec.config.grants.iter().any(|g| g == "CodeStore")
 }
 
 fn grants(rec: &EnvRecord) -> HashSet<String> {
@@ -793,10 +901,12 @@ fn grants(rec: &EnvRecord) -> HashSet<String> {
 }
 
 /// A runtime for a request, socket or live view: never granted `Derive`, so no request waits on
-/// a transform (pages link recipes; jobs and schedules wait on them).
+/// a transform (pages link recipes; jobs and schedules wait on them). It may perform `Receive`,
+/// which has something to read only here.
 pub(crate) fn runtime(st: &State, handler: Arc<dyn EffectHandler>, rec: &EnvRecord) -> Runtime {
     let mut granted = grants(rec);
     granted.retain(|g| g != "Derive" && !g.starts_with("Derive<"));
+    granted.insert(receive::RECEIVE.into());
     Runtime::new(Arc::new(st.defs.clone()) as Arc<dyn Defs>, RuntimeOptions { handler, granted: Some(granted), fuel: None })
         .keeping_time()
         .memory_limit(st.request_memory)
@@ -865,6 +975,9 @@ fn evaluate(j: Job) -> EvalOut {
         f.insert("files".into(), Value::list(files.clone()));
         request = Value::obj(f);
     }
+    if j.incoming.is_some() {
+        request = receive::to_stream(&request, "");
+    }
     let d = match st.defs.get(&j.m.hash) {
         Ok(d) => d,
         Err(e) => return EvalOut::Done(fail_500(&st, &j.m.route, &j.m.hash, &e, &base)),
@@ -903,6 +1016,7 @@ fn evaluate(j: Job) -> EvalOut {
     });
     let rt = runtime(&st, gated.clone(), &rec);
     rt.set_deadline(Some(Deadline { at: Instant::now() + Duration::from_millis(st.request_ms.max(0) as u64), default: true }));
+    rt.set_incoming(j.incoming.clone().map(|body| Arc::new(GatedBody { gated: gated.clone(), body }) as Arc<dyn BodySource>));
     let out = match rt.call(&j.m.hash, args) {
         Ok(v) => v,
         Err(e) => {
@@ -955,9 +1069,10 @@ fn evaluate(j: Job) -> EvalOut {
         Some(StreamSpec::Events { .. }) if j.upgrade => EvalOut::Done(plain(400, "this route answers server-sent events, not WebSockets\n", base)),
         Some(StreamSpec::Body { .. }) if j.upgrade => EvalOut::Done(plain(400, "this route answers a streamed body, not WebSockets\n", base)),
         Some(StreamSpec::Body { body, .. }) => {
-            EvalOut::Done(Outcome::Stream { spec: StreamSpec::Body { status: r.status, body }, headers, rec, route: j.m.route.clone() })
+            let spec = StreamSpec::Body { status: r.status, body };
+            EvalOut::Done(Outcome::Stream { spec, headers, rec, route: j.m.route.clone(), incoming: j.incoming.clone() })
         }
-        Some(spec) => EvalOut::Done(Outcome::Stream { spec, headers, rec, route: j.m.route.clone() }),
+        Some(spec) => EvalOut::Done(Outcome::Stream { spec, headers, rec, route: j.m.route.clone(), incoming: None }),
         None if j.upgrade => EvalOut::Done(plain(400, "this route does not answer WebSocket connections\n", base)),
         None => match (r.file, r.passthrough.and_then(|id| st.handler.streams.take(&id))) {
             (_, Some(body)) => EvalOut::Done(Outcome::Body { status: r.status, headers, body }),
@@ -1049,11 +1164,8 @@ impl State {
         self.realize_later(d, rec.clone());
         // An upload has no URL of its own: show its bytes here for now, if they are an image.
         if let Some(a) = fallback.as_ref().filter(|a| a.h == "file") {
-            let blob = self.store.get(&crate::handler::blob_key(&env, &a.meta.sha256)).await.map_err(|e| e.to_string())?;
-            use base64::Engine;
-            let bytes = blob
-                .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b.body.trim()).ok())
-                .filter(|b| shadow_core::asset::sha256_hex(b) == a.meta.sha256);
+            let saved = crate::files::read(self.store.as_ref(), &env, &a.meta.sha256, MAX_UPLOAD as i64).await.unwrap_or_default();
+            let bytes = saved.filter(|b| shadow_core::asset::sha256_hex(b) == a.meta.sha256);
             let sniffed = bytes.as_ref().and_then(|b| shadow_core::asset::sniff("upload", b).ok()).filter(|m| m.kind == "Image" && m.media != "image/svg+xml");
             return Ok(match (bytes, sniffed) {
                 (Some(b), Some(m)) => {
@@ -1144,40 +1256,12 @@ impl State {
             let base = vec![h("x-shadow-env", env), h("x-shadow-ns", short_hash(held.rec.ns.as_deref().unwrap_or_default()))];
             return Ok(unrouted(&routed, &method, &path, header(&req.headers, "accept"), base));
         };
-        let ctype = header(&req.headers, "content-type").unwrap_or_default().to_string();
-        let multipart = ctype.to_lowercase().starts_with("multipart/form-data");
-        // A store's objects and batches come through CodeStore whole.
-        let code_store = held.rec.config.grants.iter().any(|g| g == "CodeStore");
-        let limit = match m.settings.body {
-            Some(b) => b as usize,
-            None if multipart => MAX_UPLOAD,
-            None if code_store => crate::codestore::MAX_CODE_STORE_BODY,
-            None => MAX_BODY,
-        };
         // The route's CORS headers, for an answer to a page on another origin.
         let cors = m.settings.cors.as_ref().map(|p| p.answer_headers(header(&req.headers, "origin"))).unwrap_or_default();
-        let Some(raw) = read_body(req.body, &req.headers, limit).await else {
-            return Ok(plain(413, &format!("request body larger than {limit} bytes\n"), vec![h("x-shadow-env", env)]));
+        let mut sent = match self.load_body(req.body, &req.headers, &m, &held.rec).await {
+            Ok(s) => s,
+            Err(o) => return Ok(o),
         };
-        let mut kept = Held2(self.uploads.clone(), vec![]);
-        let mut form = None;
-        let body = if multipart {
-            let Some(parts) = parse_multipart(&raw, &ctype) else {
-                return Ok(plain(400, "malformed multipart form\n", vec![h("x-shadow-env", env)]));
-            };
-            let infos = parts.files.iter().map(|f| f.info()).collect();
-            for f in parts.files {
-                kept.1.push(f.sha256.clone());
-                self.uploads.hold(&f.sha256, f.bytes);
-            }
-            form = Some((parts.fields, infos));
-            String::new()
-        } else {
-            String::from_utf8_lossy(&raw).to_string()
-        };
-        // Text can't carry a binary body (a pack sent to a store): CodeStore.serve takes these bytes instead.
-        let raw_body = (code_store && !multipart && std::str::from_utf8(&raw).is_err()).then(|| Arc::new(raw.to_vec()));
-        let body_bytes = (!multipart).then(|| Arc::new(raw.to_vec()));
         for attempt in 0.. {
             let job = Job {
                 st: self.clone(),
@@ -1187,10 +1271,11 @@ impl State {
                 uri: uri.clone(),
                 headers: req.headers.clone(),
                 client_ip: req.client_ip.clone(),
-                body: body.clone(),
-                raw: raw_body.clone(),
-                bytes: body_bytes.clone(),
-                form: form.clone(),
+                body: sent.text.clone(),
+                raw: sent.raw.clone(),
+                bytes: sent.bytes.clone(),
+                form: sent.form.clone(),
+                incoming: sent.incoming.clone(),
                 upgrade,
                 arrived,
                 attempt,
@@ -1211,12 +1296,12 @@ impl State {
             match out {
                 EvalOut::Done(o) => return Ok(with_headers(o, &cors)),
                 EvalOut::File { status, headers, sha } => {
-                    let o = self.store.get(&format!("data/{}/blobs/{sha}", self.env)).await.map_err(|e| e.to_string())?;
-                    let Some(o) = o else {
-                        return Ok(plain(404, "no such file\n", headers.into_iter().filter(|(k, _)| k.starts_with("x-shadow-")).collect()));
+                    let o = match crate::files::find(self.store.as_ref(), &self.env, &sha).await? {
+                        None => return Ok(plain(404, "no such file\n", headers.into_iter().filter(|(k, _)| k.starts_with("x-shadow-")).collect())),
+                        Some(Saved::Whole(bytes)) => Outcome::Plain { status, headers, body: Bytes::from(bytes) },
+                        Some(Saved::Parts(parts)) => self.send_parts(status, headers, &sha, parts, method == "HEAD"),
                     };
-                    let bytes = base64::engine::general_purpose::STANDARD.decode(o.body.trim()).unwrap_or_default();
-                    return Ok(with_headers(Outcome::Plain { status, headers, body: Bytes::from(bytes) }, &cors));
+                    return Ok(with_headers(o, &cors));
                 }
                 EvalOut::Restart(now) => {
                     held = now;
@@ -1224,7 +1309,15 @@ impl State {
                     let ns = short_hash(held.rec.ns.as_deref().unwrap_or_default());
                     let routed = routing(&held.rec, &method, &path);
                     match found(&held.rec, &routed) {
-                        Some(m2) if held.rec.ns.is_some() => m = m2,
+                        Some(m2) if held.rec.ns.is_some() => {
+                            m = m2;
+                            // The new version may read the body itself where the old one didn't, or the
+                            // other way round. None of it was read by a program yet.
+                            sent = match self.reload_body(sent, &req.headers, &m, &held.rec).await {
+                                Ok(s) => s,
+                                Err(o) => return Ok(o),
+                            };
+                        }
                         _ => {
                             return Ok(unrouted(
                                 &routed,
@@ -1238,8 +1331,91 @@ impl State {
                 }
             }
         }
-        drop(kept);
         unreachable!()
+    }
+
+    /// The largest body a route takes.
+    fn body_limit(&self, m: &Match, rec: &EnvRecord, multipart: bool) -> usize {
+        match m.settings.body {
+            Some(b) => b as usize,
+            None if multipart => MAX_UPLOAD,
+            // A store's objects and batches come through CodeStore whole.
+            None if holds_code(rec) => crate::codestore::MAX_CODE_STORE_BODY,
+            None => MAX_BODY,
+        }
+    }
+
+    /// Read a request's body for its route, or leave it to the route if that reads it itself. Err
+    /// is the answer to a body no route sees.
+    async fn load_body(self: &Arc<Self>, body: Option<Incoming>, headers: &[(String, String)], m: &Match, rec: &EnvRecord) -> Result<Sent, Outcome> {
+        let env = || vec![h("x-shadow-env", self.env.clone())];
+        let multipart = multipart::is_form(header(headers, "content-type").unwrap_or_default());
+        let limit = self.body_limit(m, rec, multipart);
+        let too_large = || plain(413, &format!("request body larger than {limit} bytes\n"), env());
+        // A definition that can't be loaded fails when it is run.
+        if !self.defs.fetch(&m.hash).await.is_ok_and(|d| reads_body(&d)) {
+            let raw = read_body(body, headers, limit).await.ok_or_else(too_large)?;
+            return self.hold_body(raw, headers, rec).ok_or_else(|| plain(400, "malformed multipart form\n", env()));
+        }
+        let declared: f64 = header(headers, "content-length").and_then(|v| v.trim().parse().ok()).unwrap_or(0.0);
+        if declared > limit as f64 {
+            let _ = read_body(body, headers, limit).await;
+            return Err(too_large());
+        }
+        let Some(open) = open_one(self) else { return Err(plain(503, "too many open streams\n", env())) };
+        let arriving = Arc::new(Arriving {
+            rest: tokio::sync::Mutex::new(body.map(|b| (b, 0))),
+            begun: AtomicBool::new(false),
+            limit,
+            rt: tokio::runtime::Handle::current(),
+            _open: open,
+        });
+        Ok(Sent { incoming: Some(arriving), ..Sent::default() })
+    }
+
+    /// The same for the version a request starts again on. A body that is here already serves
+    /// either kind of route; one that was left to the route may have to be read first now.
+    async fn reload_body(self: &Arc<Self>, sent: Sent, headers: &[(String, String)], m: &Match, rec: &EnvRecord) -> Result<Sent, Outcome> {
+        match &sent.incoming {
+            Some(a) if !self.defs.fetch(&m.hash).await.is_ok_and(|d| reads_body(&d)) => {
+                let body = a.rest.lock().await.take().map(|(b, _)| b);
+                self.load_body(body, headers, m, rec).await
+            }
+            _ => Ok(sent),
+        }
+    }
+
+    /// A body that was read whole, as the request holds it; None if it is a form that can't be read.
+    fn hold_body(&self, raw: Vec<u8>, headers: &[(String, String)], rec: &EnvRecord) -> Option<Sent> {
+        let ctype = header(headers, "content-type").unwrap_or_default();
+        if multipart::is_form(ctype) {
+            let parts = parse_multipart(&raw, ctype)?;
+            let infos = parts.files.iter().map(|f| f.info()).collect();
+            let mut held = Held2(self.uploads.clone(), vec![]);
+            for f in parts.files {
+                held.1.push(f.sha256.clone());
+                self.uploads.hold(&f.sha256, f.bytes);
+            }
+            return Some(Sent { form: Some((parts.fields, infos)), _held: Some(held), ..Sent::default() });
+        }
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let binary = std::str::from_utf8(&raw).is_err();
+        let bytes = Arc::new(raw);
+        // Text can't carry a binary body (a pack sent to a store): CodeStore.serve takes these bytes instead.
+        Some(Sent { text, raw: (binary && holds_code(rec)).then(|| bytes.clone()), bytes: Some(bytes), ..Sent::default() })
+    }
+
+    /// Answer with a file that is kept in parts, each read as the client takes the one before.
+    fn send_parts(self: &Arc<Self>, status: u16, mut headers: Vec<(String, String)>, sha: &str, parts: FileParts, head: bool) -> Outcome {
+        headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-length"));
+        headers.push(h("content-length", parts.size.to_string()));
+        if head {
+            return Outcome::Body { status, headers, body: full(Bytes::new()) };
+        }
+        let (st, sha) = (self.clone(), sha.to_string());
+        let failed = move |e: &str| (st.log)(&format!("{}: sending file {} stopped: {e}", st.env, short_hash(&sha)));
+        let body = crate::files::stream(self.store.clone(), self.env.clone(), parts, failed);
+        Outcome::Body { status, headers, body: BodyExt::boxed(StreamBody::new(body.map(|b| Ok::<_, Infallible>(Frame::data(b))))) }
     }
 }
 
@@ -1355,7 +1531,9 @@ async fn handle(st: Arc<State>, req: Request<Incoming>) -> Result<Response<Body>
         }
         Ok(Outcome::Body { status, headers, body }) => Ok(response(status, &cookies(headers), body)),
         Ok(Outcome::Stream { spec: StreamSpec::Events { topics, named }, headers, .. }) => Ok(serve_events(&st, topics, named, cookies(headers), last_event)),
-        Ok(Outcome::Stream { spec: StreamSpec::Body { status, body }, headers, rec, route }) => Ok(serve_body(&st, status, body, cookies(headers), rec, route)),
+        Ok(Outcome::Stream { spec: StreamSpec::Body { status, body }, headers, rec, route, incoming }) => {
+            Ok(serve_body(&st, status, body, cookies(headers), rec, route, incoming))
+        }
         Ok(Outcome::Stream { .. }) => Ok(text_response(500, "internal error\n")),
         Err(e) => {
             (st.log)(&format!("{}: {e}", st.env));
@@ -1560,7 +1738,15 @@ fn serve_events(st: &Arc<State>, topics: Vec<String>, named: bool, headers: Vec<
 /// once; the body runs in its own coroutine on an evaluation thread, and each part it writes
 /// waits until the client has room for it. When the client goes away (or the server stops), the
 /// body's next write fails and it stops there.
-fn serve_body(st: &Arc<State>, status: u16, body: Value, headers: Vec<(String, String)>, rec: Arc<EnvRecord>, route: String) -> Response<Body> {
+fn serve_body(
+    st: &Arc<State>,
+    status: u16,
+    body: Value,
+    headers: Vec<(String, String)>,
+    rec: Arc<EnvRecord>,
+    route: String,
+    incoming: Option<Arc<Arriving>>,
+) -> Response<Body> {
     let Some(guard) = open_one(st) else { return text_response(503, "too many open streams\n") };
     let (tx, rx) = mpsc::channel::<Bytes>(16);
     let st2 = st.clone();
@@ -1580,7 +1766,9 @@ fn serve_body(st: &Arc<State>, status: u16, body: Value, headers: Vec<(String, S
                         }
                     })
                 });
-                runtime(&st3, st3.handler.clone(), &rec).run_stream_body(&body, sink)
+                let rt = runtime(&st3, st3.handler.clone(), &rec);
+                rt.set_incoming(incoming.map(|b| b as Arc<dyn BodySource>));
+                rt.run_stream_body(&body, sink)
             })
             .await;
         match r {
@@ -1627,7 +1815,7 @@ async fn upgrade(st: Arc<State>, mut req: Request<Incoming>, method: String, uri
     let (spec, out_headers, rec, route) = match o {
         Outcome::Plain { status, headers, body } => return response(status, &headers, full(body)),
         Outcome::Body { status, headers, body } => return response(status, &headers, body),
-        Outcome::Stream { spec, headers, rec, route } => (spec, headers, rec, route),
+        Outcome::Stream { spec, headers, rec, route, .. } => (spec, headers, rec, route),
     };
     let mut hs = vec![
         h("upgrade", "websocket"),

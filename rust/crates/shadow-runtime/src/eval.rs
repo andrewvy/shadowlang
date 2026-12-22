@@ -17,6 +17,7 @@
 
 use crate::atomic::{Atomic, Transaction};
 use crate::builtins;
+use crate::receive::{Incoming, step_of};
 use crate::regions::{HNode, Handlers, Mark};
 use crate::structural::structural_dict;
 use crate::value::*;
@@ -418,6 +419,8 @@ pub struct Runtime {
     queued: RefCell<QueuedJobs>,
     /// Where `Stream.write` sends, while the body of a `Response.stream` runs (`run_stream_body`).
     sink: RefCell<Option<Sink>>,
+    /// Where the body of the request being served comes from, if the route reads it itself (receive.rs).
+    incoming: RefCell<Option<Arc<dyn Incoming>>>,
 }
 
 /// Where a streamed answer's parts go: the server sends each one on (waiting while the client
@@ -484,6 +487,7 @@ impl Runtime {
             journal: None,
             queued: RefCell::new(std::collections::HashMap::new()),
             sink: RefCell::new(None),
+            incoming: RefCell::new(None),
         }
     }
 
@@ -767,6 +771,33 @@ impl Runtime {
         if self.keeps_time {
             self.deadline.set(d);
         }
+    }
+
+    /// Move the server's own limit on a request back by `by`; a `Layer.timeout` stays as it is.
+    pub(crate) fn push_default_deadline(&self, by: std::time::Duration) {
+        if let Some(d) = self.deadline.get().filter(|d| d.default) {
+            self.deadline.set(Some(Deadline { at: d.at + by, ..d }));
+        }
+    }
+
+    /// Give a run `steps` more (receive.rs).
+    pub(crate) fn refuel(&self, steps: i64) {
+        self.fuel.set(self.fuel.get().saturating_add(steps));
+    }
+
+    /// Fail if this run, or the branch that is running, is to stop.
+    pub(crate) fn check_running(&self) -> R<()> {
+        self.check_stop()?;
+        self.check_time()
+    }
+
+    /// Read the body of the request being served from here; gives back where it came from before.
+    pub fn set_incoming(&self, from: Option<Arc<dyn Incoming>>) -> Option<Arc<dyn Incoming>> {
+        self.incoming.replace(from)
+    }
+
+    pub(crate) fn incoming(&self) -> Option<Arc<dyn Incoming>> {
+        self.incoming.borrow().clone()
     }
 
     /// Whether the deadline in force has passed.
@@ -1155,6 +1186,9 @@ impl Runtime {
         if name == "Http.readStream" || name == "Http.sendStream" {
             return self.http_stream(name, args);
         }
+        if matches!(name, "Request.readStream" | "Request.readForm" | "Files.receive") {
+            return self.receive(name, args);
+        }
         if name.starts_with("Durable.") {
             return self.durable(name, args);
         }
@@ -1255,6 +1289,9 @@ impl Runtime {
         {
             let line = format!("[{p}] {t}");
             args[0] = Value::text(line);
+        }
+        if op == "Http.forward" || op == "CodeStore.serve" {
+            crate::receive::whole_body(op, args.get(usize::from(op == "Http.forward")).unwrap_or(&Value::Unit))?;
         }
         // Db.write names a table per change: each one's grant is checked.
         let effects = if op == "Db.write" { self.write_atoms(&args)? } else { vec![self.effect_atom(op, &args)?] };
@@ -1667,20 +1704,14 @@ impl Runtime {
             }
         }
         let _close = Close(self.handler.clone(), id.clone());
-        let step_of = |v: Value| -> R<(bool, Value)> {
-            match v {
-                Value::Ctor(c) if &*c.c == "Continue" || &*c.c == "Stop" => Ok((&*c.c == "Continue", c.a.first().cloned().unwrap_or_default())),
-                other => fail("runtime", format!("{op}: start and step give back Continue(state) or Stop(state), not {}", show_value(&other))),
-            }
-        };
-        let (mut more, mut state) = step_of(self.apply(&start, vec![response])?)?;
+        let (mut more, mut state) = step_of(op, self.apply(&start, vec![response])?)?;
         while more {
             self.check_stop()?;
             let w = self.wait.replace(waiting);
             let part = self.handler.perform("Http.next", std::slice::from_ref(&id));
             self.wait.set(w);
             match part? {
-                Value::Bytes(b) => (more, state) = step_of(self.apply(&step, vec![state, Value::Bytes(b)])?)?,
+                Value::Bytes(b) => (more, state) = step_of(op, self.apply(&step, vec![state, Value::Bytes(b)])?)?,
                 Value::Unit => break,
                 failed @ Value::Ctor(_) => return Ok(failed),
                 other => return fail("runtime", format!("{op}: the handler answered {}", show_value(&other))),
@@ -1694,6 +1725,7 @@ impl Runtime {
     fn outbound(&self, op: &str, args: &[Value]) -> R<(String, Value, Vec<Value>)> {
         let origin = http_origin(op, args.first())?;
         let req = args.get(1).cloned().unwrap_or_default();
+        crate::receive::whole_body(op, &req)?;
         let method = req.field("method").and_then(|m| m.as_str()).unwrap_or_default().to_string();
         if (op == "Http.read" || op == "Http.readStream") && method != "GET" && method != "HEAD" {
             return fail(

@@ -1494,6 +1494,53 @@
    }
   ],
   [
+   "FormPart",
+   {
+    "kind": "type",
+    "name": "FormPart",
+    "variants": [
+     [
+      "FormField",
+      [
+       {
+        "t": "Text"
+       },
+       {
+        "t": "Text"
+       }
+      ]
+     ],
+     [
+      "FileStart",
+      [
+       {
+        "t": "Text"
+       },
+       {
+        "t": "Text"
+       },
+       {
+        "t": "Text"
+       }
+      ]
+     ],
+     [
+      "FilePart",
+      [
+       {
+        "t": "named",
+        "h": "Bytes"
+       }
+      ]
+     ],
+     [
+      "FileEnd",
+      []
+     ]
+    ]
+   }
+  ],
+  [
    "ServerEvent",
    {
     "kind": "type",
@@ -5661,6 +5708,36 @@
      },
      "eff": [
       "Db"
+     ]
+    }
+   }
+  ],
+  [
+   "Files.receive",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Result",
+      "args": [
+       {
+        "t": "Request"
+       },
+       {
+        "t": "named",
+        "h": "HttpError"
+       }
+      ]
+     },
+     "eff": [
+      "Db",
+      "Receive"
      ]
     }
    }
@@ -10611,6 +10688,128 @@
    }
   ],
   [
+   "Request.readStream",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      },
+      {
+       "t": "gen",
+       "n": "s"
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "gen",
+         "n": "s"
+        },
+        {
+         "t": "named",
+         "h": "Bytes"
+        }
+       ],
+       "ret": {
+        "t": "named",
+        "h": "Step",
+        "args": [
+         {
+          "t": "gen",
+          "n": "s"
+         }
+        ]
+       },
+       "eff": [
+        "$0"
+       ]
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Result",
+      "args": [
+       {
+        "t": "gen",
+        "n": "s"
+       },
+       {
+        "t": "named",
+        "h": "HttpError"
+       }
+      ]
+     },
+     "eff": [
+      "Receive",
+      "$0"
+     ]
+    }
+   }
+  ],
+  [
+   "Request.readForm",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      },
+      {
+       "t": "gen",
+       "n": "s"
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "gen",
+         "n": "s"
+        },
+        {
+         "t": "named",
+         "h": "FormPart"
+        }
+       ],
+       "ret": {
+        "t": "named",
+        "h": "Step",
+        "args": [
+         {
+          "t": "gen",
+          "n": "s"
+         }
+        ]
+       },
+       "eff": [
+        "$0"
+       ]
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Result",
+      "args": [
+       {
+        "t": "gen",
+        "n": "s"
+       },
+       {
+        "t": "named",
+        "h": "HttpError"
+       }
+      ]
+     },
+     "eff": [
+      "Receive",
+      "$0"
+     ]
+    }
+   }
+  ],
+  [
    "Response.bodyBytes",
    {
     "sig": {
@@ -11382,6 +11581,13 @@
    {
     "reversible": true,
     "doc": "write the body of a streamed answer (Stream.write, Stream.event); only Response.stream has it: no environment can grant it"
+   }
+  ],
+  [
+   "Receive",
+   {
+    "reversible": true,
+    "doc": "read the body of the request being answered as it arrives (Request.readStream, Request.readForm, Files.receive); every route may, so no environment grants it"
    }
   ]
  ],

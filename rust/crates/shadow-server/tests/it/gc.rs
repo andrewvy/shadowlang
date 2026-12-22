@@ -303,3 +303,54 @@ fn hashes_in_finds_runs_like_the_regex() {
     shadow_deploy::gc::hashes_in(&format!("x{a}{b}ff y {}", "1".repeat(63)), &mut s);
     assert_eq!(s.into_iter().collect::<Vec<_>>(), vec![b, a]);
 }
+
+/// A file saved in parts (Files.receive) is kept and removed as one, and the parts of an upload
+/// that never finished go once it began longer ago than the grace period.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gc_removes_large_files_with_their_parts_and_unfinished_uploads() {
+    let source = app()
+        + r#"
+fn docs.receive(req: Request): Result<Text, HttpError> / {Db, Receive} {
+  let sent = Files.receive(req)?;
+  let file = List.get(Request.files(sent), 0);
+  let sha = match file { Some(f) => f.sha256, None => "" };
+  match Request.query(req, "keep") { Some(id) => { Table.put(docs, id, Doc { title: "large", file: sha }); Ok(sha) }, None => Ok(sha) }
+}
+fn docs.large(): Router { Router.limit(Router.routes([Route.post("/large", docs.receive)]), Limits { body: 10485760 }) }
+"#;
+    let mut fx = deployed(&source, map(&[("ROUTER", "docs.large"), ("GET /files/:h", "docs.file")]), vec!["Db".into()]).await;
+    let (srv, base) = start(&fx).await;
+    let c = reqwest::Client::new();
+    let send = async |fill: u8, keep: &str| {
+        let r = c.post(format!("{base}/large{keep}")).body(vec![fill; 5 * 1024 * 1024]).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        r.text().await.unwrap()
+    };
+    let (kept, orphan) = (send(1, "?keep=d1").await, send(2, "").await);
+    let begun = now() - 3_600_000;
+    for n in 0..2 {
+        fx.store.put_if_absent(&shadow_deploy::gc::file_part_key("prod", &format!("{begun}-left"), n), "left").await.unwrap();
+    }
+    let parts = async |fx: &Fx| fx.store.list("data/prod/blobs/parts/").await.unwrap().len();
+    assert_eq!(parts(&fx).await, 6);
+    let rows = sql_rows(&fx).await;
+    let at = |ms: f64| GcOptions { files_grace_ms: Some(DAY), now: Some(now() + ms as i64), sql_rows: rows.clone(), ..Default::default() };
+
+    let r = collect_garbage(&mut fx.envs, "prod", &at(0.0)).await.unwrap();
+    assert_eq!((r.files.total, r.files.referenced, r.files.waiting, r.files.unfinished), (2, 1, 1, 0));
+    // The unfinished one is a day old first.
+    let r = collect_garbage(&mut fx.envs, "prod", &GcOptions { dry_run: true, ..at(DAY - 1_800_000.0) }).await.unwrap();
+    assert_eq!((r.files.removed.len(), r.files.unfinished, parts(&fx).await), (0, 1, 6));
+    let r = collect_garbage(&mut fx.envs, "prod", &at(DAY - 1_800_000.0)).await.unwrap();
+    assert_eq!((r.files.removed.len(), r.files.unfinished, parts(&fx).await), (0, 1, 4));
+    assert!(shadow_deploy::gc::format_gc(&r).contains("removed 1 upload that never finished"), "{}", shadow_deploy::gc::format_gc(&r));
+    let r = collect_garbage(&mut fx.envs, "prod", &at(2.0 * DAY)).await.unwrap();
+    assert_eq!((r.files.removed, r.files.unfinished, parts(&fx).await), (vec![orphan.clone()], 0, 2));
+    let get = async |h: &str| c.get(format!("{base}/files/{h}")).send().await.unwrap();
+    assert_eq!(get(&orphan).await.status().as_u16(), 404);
+    assert_eq!(get(&kept).await.bytes().await.unwrap(), vec![1; 5 * 1024 * 1024]);
+    // Sent again, it is there again.
+    assert_eq!(send(2, "").await, orphan);
+    assert_eq!(get(&orphan).await.bytes().await.unwrap(), vec![2; 5 * 1024 * 1024]);
+    srv.stop().await;
+}

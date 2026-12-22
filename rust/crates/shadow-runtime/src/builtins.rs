@@ -516,7 +516,7 @@ fn bounded(rt: &Runtime, name: &str, a: &[Value], dicts: &[Value]) -> Option<R<V
                         Some(j) => (Value::json(j), "decode", ""),
                         None => return Ok(Value::ctor("Err", vec![crate::http::http_error(502, "the answer is not JSON")])),
                     },
-                    "Request.decode" => match crate::http::body_json(&x) {
+                    "Request.decode" => match crate::receive::whole_body(name, &x).map(|()| crate::http::body_json(&x))? {
                         Ok(j) => (Value::json(j), "decode", ""),
                         Err(e) => return Ok(Value::ctor("Err", vec![e])),
                     },

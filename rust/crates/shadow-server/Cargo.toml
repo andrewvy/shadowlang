@@ -32,7 +32,6 @@ bytes = "1"
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
 rand = "0.8"
 percent-encoding = "2"
-regex = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 # Compressed answers (gzip, brotli), both pure Rust.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

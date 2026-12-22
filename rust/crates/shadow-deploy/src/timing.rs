@@ -59,6 +59,14 @@ impl ObjectStore for Counted {
         self.tick(1).await;
         self.inner.put_if_absent(key, body).await
     }
+    async fn get_bytes(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        self.tick(1).await;
+        self.inner.get_bytes(key).await
+    }
+    async fn put_bytes_if_absent(&self, key: &str, body: &[u8]) -> Result<bool> {
+        self.tick(1).await;
+        self.inner.put_bytes_if_absent(key, body).await
+    }
     async fn put_if_match(&self, key: &str, body: &str, etag: Option<&str>) -> Result<Option<String>> {
         self.tick(1).await;
         self.inner.put_if_match(key, body, etag).await

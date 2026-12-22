@@ -3,7 +3,7 @@
 //! network suspends only the request's coroutine (shadow_runtime::co).
 
 use crate::events::EventHub;
-use base64::Engine;
+use crate::files;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use rand::Rng;
 use shadow_core::nested;
@@ -102,6 +102,9 @@ impl Uploads {
         self.0.lock().unwrap().get(sha).map(|e| e.0.clone())
     }
 }
+
+/// The largest saved file a recipe reads (`Asset.fromFile`): it holds all of it.
+const MAX_ASSET_FILE: i64 = 64 * 1024 * 1024;
 
 pub struct LiveHandler {
     pub store: Arc<dyn ObjectStore>,
@@ -415,6 +418,7 @@ impl EffectHandler for LiveHandler {
 
     fn perform(&self, op: &str, args: &[Value]) -> Result<Value, Error> {
         let text = |i: usize| args.get(i).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        let int = |i: usize| args.get(i).and_then(|v| v.as_int()).unwrap_or_default();
         if op.starts_with("Table.") {
             return self.tables(op)?.perform(op, args);
         }
@@ -542,22 +546,45 @@ impl EffectHandler for LiveHandler {
             }
             "Files.save" => {
                 let sha = args.first().and_then(|v| v.field("sha256")).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                let (store, env, sha2) = (self.store.clone(), self.env.clone(), sha.clone());
                 let Some(bytes) = self.uploads.get(&sha) else {
+                    // Files.receive saved it already, or it came with another request.
+                    if co_await(async move { files::is_saved(store.as_ref(), &env, &sha2).await }).map_err(|e| rt_error("store", e))? {
+                        return Ok(Value::text(sha));
+                    }
                     return Err(rt_error("runtime", "that upload is not part of this request any more; save files while handling the request that sent them"));
                 };
-                let store = self.store.clone();
-                let env = self.env.clone();
-                let sha2 = sha.clone();
+                co_await(async move { files::put_whole(store.as_ref(), &env, &sha2, &bytes).await }).map_err(|e| rt_error("store", e))?;
+                Ok(Value::text(sha))
+            }
+            // The parts of a file that Files.receive saves as it arrives (shadow_runtime::receive).
+            "Files.begin" => Ok(Value::text(files::new_parts_id())),
+            "Files.part" => {
+                let Some(Value::Bytes(b)) = args.get(2).cloned() else { return Err(rt_error("runtime", "Files.part needs bytes")) };
+                let (store, env, id, n) = (self.store.clone(), self.env.clone(), text(0), int(1));
+                co_await(async move { files::put_part(store.as_ref(), &env, &id, n, &b).await }).map_err(|e| rt_error("store", e))?;
+                Ok(Value::Unit)
+            }
+            "Files.keep" => {
+                let (store, env, sha) = (self.store.clone(), self.env.clone(), text(0));
+                let parts = shadow_deploy::gc::FileParts { id: text(2), count: int(3), size: int(4) };
+                let whole = args.get(1).cloned();
                 co_await(async move {
-                    // Note when it was saved before the bytes, so `shadow gc` never removes a file
-                    // that a request is about to point a row at.
-                    touch_file(store.as_ref(), &env, &sha2, now_ms()).await?;
-                    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes.as_slice());
-                    store.put_if_absent(&blob_key(&env, &sha2), &b64).await.map_err(|e| e.to_string())?;
-                    Ok::<_, String>(())
+                    match whole {
+                        Some(Value::Bytes(b)) => files::put_whole(store.as_ref(), &env, &sha, &b).await,
+                        _ => files::put_list(store.as_ref(), &env, &sha, &parts).await,
+                    }
                 })
                 .map_err(|e| rt_error("store", e))?;
-                Ok(Value::text(sha))
+                Ok(Value::Unit)
+            }
+            // Not waited for: the run may be ending.
+            "Files.drop" => {
+                let (store, env, id, count) = (self.store.clone(), self.env.clone(), text(0), int(1));
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(async move { files::drop_parts(store.as_ref(), &env, &id, count).await });
+                }
+                Ok(Value::Unit)
             }
             // Bytes a recipe made (Image.encode): kept by their hash, create-only.
             "Derive.write" => {
@@ -573,29 +600,23 @@ impl EffectHandler for LiveHandler {
             "Derive.read" => {
                 let sha = text(0);
                 let keys = [output_key(&self.env, &sha), shadow_runtime::handlers::cache_output_key(&sha), shadow_core::asset::asset_key(&sha)];
-                let blob = blob_key(&self.env, &sha);
+                let (env, sha2) = (self.env.clone(), sha.clone());
                 let store = self.store.clone();
                 let found = co_await(async move {
                     for k in keys {
-                        if let Some(o) = store.get(&k).await? {
-                            return Ok(Some((k, o.body)));
+                        if let Some(o) = store.get(&k).await.map_err(|e| e.to_string())? {
+                            return shadow_core::asset::read_asset_body(&k, &o.body).map(|a| Some(a.1)).map_err(|e| e.to_string());
                         }
                     }
-                    // A saved upload (Asset.fromFile): its bytes as base64.
-                    Ok(store.get(&blob).await?.map(|o| (blob, o.body)))
+                    // A saved upload (Asset.fromFile).
+                    let saved = files::read(store.as_ref(), &env, &sha2, MAX_ASSET_FILE).await?;
+                    if saved.as_ref().is_some_and(|b| shadow_core::asset::sha256_hex(b) != sha2) {
+                        return Err(format!("file {sha2}: bytes do not hash to the key"));
+                    }
+                    Ok::<_, String>(saved)
                 })
-                .map_err(|e: shadow_store::StoreError| store_err(e))?;
-                Ok(Value::opt(match found {
-                    Some((k, body)) if k.contains("/blobs/") => {
-                        let bytes = base64::engine::general_purpose::STANDARD.decode(body.trim()).map_err(store_err)?;
-                        if shadow_core::asset::sha256_hex(&bytes) != sha {
-                            return Err(store_err(format!("{k}: bytes do not hash to the key")));
-                        }
-                        Some(Value::Bytes(Arc::new(bytes)))
-                    }
-                    Some((k, body)) => Some(Value::Bytes(Arc::new(shadow_core::asset::read_asset_body(&k, &body).map_err(store_err)?.1))),
-                    None => None,
-                }))
+                .map_err(store_err)?;
+                Ok(Value::opt(found.map(|b| Value::Bytes(Arc::new(b)))))
             }
             // Recipes' outputs, kept by key in the environment's data (create-only: the first wins).
             "Derive.lookup" | "Derive.keep" => {

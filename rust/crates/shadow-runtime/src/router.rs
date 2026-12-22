@@ -497,6 +497,9 @@ fn extract_one(rt: &Runtime, t: &Type, dict: Option<&Value>, req: &Value, i: usi
         })
     };
     let pairs_json = |ps: Vec<(String, String)>| serde_json::Value::Object(ps.into_iter().map(|(k, v)| (k, serde_json::Value::String(v))).collect());
+    if let Some(w @ ("Body" | "FormBody")) = wrapper(t) {
+        crate::receive::whole_body(&format!("a parameter of type {w}<..>"), req)?;
+    }
     match wrapper(t) {
         Some("Body") => match crate::http::body_json(req) {
             Ok(j) => decoded(rt, "decode", j, ""),
@@ -718,9 +721,19 @@ fn handle(rt: &Runtime, r: &Value, req: Value) -> R<Value> {
         }
     };
     let Some(route) = routes.iter().find(|f| f.key == key).cloned() else { return fail("runtime", "Router.handle: the route went missing") };
+    let streams = receives(rt, &route)?;
+    if let Err(m) = check_limit(&key, &route.settings, streams) {
+        return fail("runtime", format!("Router.handle: {m}"));
+    }
     // The server reads at most this much of a body (multipart uploads aside), then answers 413.
     let limit = route.settings.body.unwrap_or(DEFAULT_BODY);
-    let size = req.field("body").and_then(|b| b.as_str()).map_or(0, |b| b.len() as u64);
+    let wire = streams.then(|| crate::receive::wire_body(&req));
+    let size = match &wire {
+        // A form that is read as it comes has the limit of one that is read whole.
+        Some((ct, _)) if route.settings.body.is_none() && crate::multipart::is_form(ct) => 0,
+        Some((_, b)) => b.len() as u64,
+        None => req.field("body").and_then(|b| b.as_str()).map_or(0, |b| b.len() as u64),
+    };
     if size > limit {
         return Ok(crate::http::resp(
             413,
@@ -730,7 +743,22 @@ fn handle(rt: &Runtime, r: &Value, req: Value) -> R<Value> {
         ));
     }
     let mut req = req;
-    for (k, v) in &params {
+    // As on a server, a route that performs Receive gets its body only as it reads it.
+    let mut before = None;
+    if let Some((ct, body)) = wire {
+        req = crate::receive::to_stream(&req, &ct);
+        before = Some(rt.set_incoming(Some(std::sync::Arc::new(crate::receive::Held::new(body)))));
+    }
+    let res = answer(rt, &route, &params, head, origin.as_deref(), req);
+    if let Some(from) = before {
+        rt.set_incoming(from);
+    }
+    res
+}
+
+/// Run a route's chain for a request in a test, and collect a streamed answer.
+fn answer(rt: &Runtime, route: &FlatRoute, params: &[(String, String)], head: bool, origin: Option<&str>, mut req: Value) -> R<Value> {
+    for (k, v) in params {
         req = crate::http::with_param(&req, k, v);
     }
     let mut rs = Responders::of_answers(&route.answers);
@@ -741,11 +769,32 @@ fn handle(rt: &Runtime, r: &Value, req: Value) -> R<Value> {
         res = collect_stream(rt, &res, &body)?;
     }
     if let Some(p) = &route.settings.cors {
-        for (k, v) in p.answer_headers(origin.as_deref()) {
+        for (k, v) in p.answer_headers(origin) {
             res = add_header(&res, &k, &v);
         }
     }
     Ok(if head { crate::http::with(&res, "body", Value::text("")) } else { res })
+}
+
+/// Whether a route reads its body itself: its handler, or a guard or layer in front of it,
+/// performs `Receive`.
+fn receives(rt: &Runtime, route: &FlatRoute) -> R<bool> {
+    let mut steps: Vec<Value> = vec![route.handler.clone()];
+    for (_, f) in &route.chain {
+        match builtin_layer(f) {
+            Some((_, args)) => steps.extend(args.into_iter().flatten()),
+            None => steps.push(f.clone()),
+        }
+    }
+    for f in &steps {
+        if let Value::Fn(f) = f.bare()
+            && let Some(Type::Fn { eff, .. }) = rt.defs().get(&f.h)?.as_term().map(|t| &t.sig)
+            && crate::receive::receives(eff)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// A streamed answer in a test: its body runs now, and its parts become the answer's body.
@@ -810,8 +859,10 @@ pub fn flatten(v: &Value) -> Result<Vec<FlatRoute>, String> {
 
 /// The largest body a route reads unless `Router.limit` says otherwise: 1 MiB.
 pub const DEFAULT_BODY: u64 = 1024 * 1024;
-/// The largest body a route may be given with `Router.limit`: 32 MiB.
+/// The largest body a route that has it read first may be given with `Router.limit`: 32 MiB.
 pub const MAX_ROUTE_BODY: i64 = 32 * 1024 * 1024;
+/// The same for a route that reads its body as it arrives (`Receive`): 1 TiB.
+pub const MAX_STREAMED_BODY: i64 = 1 << 40;
 /// The longest `maxAge` of a CORS policy, in seconds: a day.
 const MAX_CORS_AGE: i64 = 86_400;
 const CORS_METHODS: [&str; 6] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
@@ -846,7 +897,10 @@ impl RouteSettings {
 
 fn bytes_text(b: u64) -> String {
     const MIB: u64 = 1024 * 1024;
-    if b >= MIB && b.is_multiple_of(MIB) {
+    const GIB: u64 = 1024 * MIB;
+    if b >= GIB && b.is_multiple_of(GIB) {
+        format!("{} GiB", b / GIB)
+    } else if b >= MIB && b.is_multiple_of(MIB) {
         format!("{} MiB", b / MIB)
     } else if b >= 1024 && b.is_multiple_of(1024) {
         format!("{} KiB", b / 1024)
@@ -969,8 +1023,8 @@ impl CorsPolicy {
 /// further in (on a router inside `r`) wins.
 fn limit_routes(r: &Value, limits: &Value) -> R<Value> {
     let body = limits.field("body").and_then(|b| b.as_int()).unwrap_or(-1);
-    if !(0..=MAX_ROUTE_BODY).contains(&body) {
-        return fail("runtime", format!("Router.limit: body is 0 to {MAX_ROUTE_BODY} bytes (32 MiB), not {body}"));
+    if !(0..=MAX_STREAMED_BODY).contains(&body) {
+        return fail("runtime", format!("Router.limit: body is 0 to {MAX_STREAMED_BODY} bytes (1 TiB), not {body}"));
     }
     let out = routes_of(r)
         .into_iter()
@@ -999,6 +1053,18 @@ fn settings_of(route: &Value) -> RouteSettings {
     RouteSettings {
         body: route.field("limit").and_then(|b| b.as_int()).map(|b| b.max(0) as u64),
         cors: route.field("cors").and_then(|c| CorsPolicy::of(c).ok()),
+    }
+}
+
+/// A route whose body is held in memory can't be given a limit past `MAX_ROUTE_BODY`: only one
+/// that reads it as it arrives (`receives`).
+pub fn check_limit(key: &str, settings: &RouteSettings, receives: bool) -> Result<(), String> {
+    match settings.body {
+        Some(b) if b > MAX_ROUTE_BODY as u64 && !receives => Err(format!(
+            "{key} has a limit of {}, but its body is read into memory first, which takes up to 32 MiB: read a larger one as it arrives, with Request.readStream, Request.readForm or Files.receive",
+            bytes_text(b)
+        )),
+        _ => Ok(()),
     }
 }
 

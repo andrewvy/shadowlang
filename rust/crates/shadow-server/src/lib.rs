@@ -6,6 +6,7 @@ mod background;
 pub mod codestore;
 pub mod defs;
 pub mod events;
+pub mod files;
 pub mod forward;
 pub mod handler;
 pub mod kept;

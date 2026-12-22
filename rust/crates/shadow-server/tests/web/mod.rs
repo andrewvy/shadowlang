@@ -30,7 +30,12 @@ pub fn refusing_port() -> (u16, tokio::net::TcpSocket) {
 /// The same, granting these effects.
 #[allow(dead_code)]
 pub async fn serve_app_granting(app: &str, routes: &[(&str, &str)], grants: &[&str], opts: ServeOptions) -> (Server, tempfile::TempDir) {
-    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    serve_app_in(Arc::new(MemoryStore::new()), app, routes, grants, opts).await
+}
+
+/// The same, keeping everything in this store.
+#[allow(dead_code)]
+pub async fn serve_app_in(store: Arc<dyn ObjectStore>, app: &str, routes: &[(&str, &str)], grants: &[&str], opts: ServeOptions) -> (Server, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let mut cb = Codebase::new(store.clone());
     cb.init().await.unwrap();
