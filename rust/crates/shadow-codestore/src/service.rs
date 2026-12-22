@@ -425,6 +425,7 @@ impl ProjectService {
             state_file,
             on_write: Some(on_write),
             stamps: true,
+            registry: o.registry.clone(),
             ..Default::default()
         };
         let guarded = Arc::new(GuardedStore::new(fs_store.clone(), gopts.clone()));

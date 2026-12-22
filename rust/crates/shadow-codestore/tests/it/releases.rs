@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_codestore::prefixed::PrefixedStore;
 use shadow_codestore::tenancy::{HubOptions, StoreCaller, StoreHost};
-use shadow_deploy::keys::Keyring;
+use shadow_deploy::keys::{Keyring, SoftwareSigner};
 use shadow_libs::{
     AddOptions, ProposeOptions, PublishOptions, Registry, UpgradeOptions, add_library, hand_over, propose_library, publish_library, upgrade_library,
 };
@@ -208,7 +208,7 @@ async fn a_library_a_key_published_goes_on_with_a_passkey_once_the_key_hands_it_
     let hub = Hub::open().await;
     let mut lib = codebase("pub fn shout(t: Text): Text { Text.upper(t) }").await;
     let mut key = FakePasskey::new(URL);
-    let old = Keyring::new(tempfile::tempdir().unwrap().keep(), Arc::new(MemoryStore::new())).unwrap().ensure("agent:ci").await.unwrap();
+    let old = signer("agent:ci").await;
     let by_key =
         |version| PublishOptions { branch: "main", name: "acme/text", version, registry: &hub.registry, signer: &old, handoff: None, time: None, notes: None };
     publish_library(&mut lib, by_key("1.0.0")).await.unwrap();
@@ -249,5 +249,64 @@ async fn a_library_a_key_published_goes_on_with_a_passkey_once_the_key_hands_it_
     assert_eq!(hub.ask(MORGAN, "PUT", &format!("/v1/o/releases/{next}"), json!({ "release": release, "sig": sig })).await.0, 200);
     let (s, r) = hub.ask(MORGAN, "PUT", "/v1/o/pkgs/acme/text/versions/1.0.2", json!(next)).await;
     assert!(s == 403 && message(&r).contains("nothing hands the library to"), "{r}");
+    hub.host.close().await;
+}
+
+/// A signer of its own, as `shadow lib publish` keeps one.
+async fn signer(name: &str) -> SoftwareSigner {
+    Keyring::new(tempfile::tempdir().unwrap().keep(), Arc::new(MemoryStore::new())).unwrap().ensure(name).await.unwrap()
+}
+
+async fn publish(cb: &mut Codebase, registry: &Registry, signer: &SoftwareSigner, name: &str) {
+    let o = PublishOptions { branch: "main", name, version: "1.0.0", registry, signer, handoff: None, time: None, notes: None };
+    publish_library(cb, o).await.unwrap_or_else(|e| panic!("{}", e.message()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_registry_takes_a_library_whose_own_libraries_go_by_their_owners_names() {
+    const MALLORY: Who = ("human:mallory", &["mallory"]);
+    let hub = Hub::open().await;
+    let (acme, mallory) = (signer("agent:acme").await, signer("agent:mallory").await);
+    publish(&mut codebase("pub fn shout(t: Text): Text { Text.upper(t) }").await, &hub.registry, &acme, "acme/text").await;
+    let aside = || Registry::new(Arc::new(MemoryStore::new()), "aside");
+    // An acme/text of mallory's making, one that the registry doesn't know, and acme's own.
+    let (theirs, unknown) = (aside(), aside());
+    publish(&mut codebase("pub fn shout(t: Text): Text { \"boo\" }").await, &theirs, &mallory, "acme/text").await;
+    publish(&mut codebase("pub fn hum(): Text { \"hm\" }").await, &unknown, &acme, "acme/hum").await;
+    let cases = [
+        (&theirs, "acme/text", "text.shout(\"a\")", "brings acme/text 1.0.0 along, signed by"),
+        (&unknown, "acme/hum", "hum.hum()", "mallory/paint needs acme/hum, which this registry does not have"),
+        (&hub.registry, "acme/text", "text.shout(\"a\")", ""),
+    ];
+    for (from, name, uses, refused) in cases {
+        let mut lib = codebase("fn one(): Int { 1 }").await;
+        add_library(&mut lib, AddOptions { name, require_human: false, ..add(from) }).await.unwrap();
+        edit(&mut lib, &format!("pub fn paint(): Text {{ {uses} }}")).await;
+        let made = aside();
+        for k in from.store.list("").await.unwrap() {
+            made.store.put_if_absent(&k, &from.store.get(&k).await.unwrap().unwrap().body).await.unwrap();
+        }
+        publish(&mut lib, &made, &mallory, "mallory/paint").await;
+        // Everything but the version goes in: the version is what makes it a library to install.
+        let mut version = Value::Null;
+        for k in made.store.list("").await.unwrap() {
+            let body: Value = serde_json::from_str(&made.store.get(&k).await.unwrap().unwrap().body).unwrap();
+            if k == "pkgs/mallory/paint/versions/1.0.0" {
+                version = body;
+            } else if !k.starts_with("pkgs/acme/") && !k.starts_with("hub/") {
+                for org in ["", "mallory"] {
+                    let (s, r) = hub.ask_in(org, MALLORY, "PUT", &format!("/v1/o/{k}"), body.clone()).await;
+                    assert!(s == 200 || s == 412, "{k}: {s} {r}");
+                }
+            }
+        }
+        let (s, r) = hub.ask(MALLORY, "PUT", "/v1/o/pkgs/mallory/paint/versions/1.0.0", version.clone()).await;
+        assert!(if refused.is_empty() { s == 200 } else { s == 403 && message(&r).contains(refused) }, "{name}: {s} {r}");
+        // An org's registry holds only its own libraries, so whoever installs this one asks the others.
+        if name == "acme/hum" {
+            let (s, r) = hub.ask_in("mallory", MALLORY, "PUT", "/v1/o/pkgs/mallory/paint/versions/1.0.0", version).await;
+            assert_eq!(s, 200, "{r}");
+        }
+    }
     hub.host.close().await;
 }

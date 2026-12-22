@@ -5,7 +5,7 @@ use super::manage::{MAIL, add, edit, fresh, id_of, ns, point_at, publish, publis
 use serde_json::{Value, json};
 use shadow_codebase::Codebase;
 use shadow_core::ast::Def;
-use shadow_libs::add_library;
+use shadow_libs::{add_library, fetch_release};
 
 /// Put a value at each of these places (JSON pointers) in the definition of `name`.
 async fn change(cb: &mut Codebase, name: &str, changes: &[(&str, Value)]) {
@@ -69,11 +69,36 @@ async fn a_librarys_names_are_its_own_code_or_what_it_pins() {
     let says = refused(&mut lib).await;
     assert!(says.contains("`mail.Email.peek` is not what acme/mail exports"), "{says}");
 
-    // A pin that keeps quiet about the types only that library may look inside.
-    point_at(&mut lib, names).await;
-    change(&mut lib, "mail", &[("/sealed", json!({}))]).await;
-    let says = refused(&mut lib).await;
-    assert!(says.contains("its pin `mail`"), "{says}");
+    // A pin that keeps quiet about the types only that library may look inside, or says that it is
+    // another library or version than it is.
+    for (at, to, why) in [
+        ("/sealed", json!({}), "its pin `mail` does not name the opaque types"),
+        ("/name", json!("acme/post"), "its pin `mail` says acme/post 1.0.0, but is acme/mail 1.0.0"),
+        ("/version", json!("1.2.0"), "its pin `mail` says acme/mail 1.2.0, but is acme/mail 1.0.0"),
+    ] {
+        point_at(&mut lib, names.clone()).await;
+        change(&mut lib, "mail", &[(at, to)]).await;
+        let says = refused(&mut lib).await;
+        assert!(says.contains(why), "{says}");
+    }
+}
+
+#[tokio::test]
+async fn the_standard_librarys_name_is_the_toolchains() {
+    let (reg, signer) = (registry(), publisher("agent:acme").await);
+    for name in ["acme/one", "shadowlang/std"] {
+        let mut cb = fresh().await;
+        edit(&mut cb, "pub fn one(): Int { 1 }").await;
+        publish(&mut cb, &reg, &signer, name, "1.0.0").await.unwrap();
+    }
+    let (_, std) = reg.release_of("shadowlang/std", None).await.unwrap();
+    let mut lib = fresh().await;
+    fetch_release(reg.store.clone(), lib.store.as_ref(), &std).await.unwrap();
+    add_library(&mut lib, add("acme/one", Some(&reg), &[])).await.unwrap();
+    edit(&mut lib, "pub fn two(): Int { one.one() + 1 }").await;
+    change(&mut lib, "one", &[("/name", json!("shadowlang/std")), ("/release", json!(std))]).await;
+    let (id, says) = id_of(publish(&mut lib, &reg, &signer, "acme/two", "1.0.0").await);
+    assert!(id == "S0902" && says.contains("but shadowlang/std belongs to the toolchain"), "{id}: {says}");
 }
 
 #[tokio::test]

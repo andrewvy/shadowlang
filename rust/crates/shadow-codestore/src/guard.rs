@@ -15,11 +15,13 @@
 //!    human approvals that bind exactly that change.
 //!  - Approvals are stored only if they verify as a human's.
 
+use crate::releaseview::RegistryOf;
 use async_trait::async_trait;
 use indexmap::IndexMap;
 use regex::Regex;
 use serde_json::{Value, json};
 use shadow_codebase::Codebase;
+use shadow_core::error::ShadowError;
 use shadow_core::hash::{canonical, hash_of, short_hash};
 use shadow_core::{StoredObject, check_object};
 use shadow_deploy::comments::{self, About};
@@ -100,6 +102,8 @@ pub struct GuardOptions {
     pub allow_dev_root: bool,
     /// Writes from callers pass `as`, stamped into pending requests as `responsible`.
     pub stamps: bool,
+    /// Whose libraries this store holds, when it is a library registry.
+    pub registry: Option<RegistryOf>,
     pub now: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
 }
 
@@ -598,7 +602,14 @@ impl GuardedStore {
             }
             // A version that is there already stays as it is: the write finds it and changes nothing.
             if cur.is_none() {
-                check_continues(&Registry::new(self.inner.clone(), "this registry"), &rel).await.map_err(|e| guard(format!("{key}: {}", e.message())))?;
+                let reg = Registry::new(self.inner.clone(), "this registry");
+                let refused = |e: Box<ShadowError>| guard(format!("{key}: {}", e.message()));
+                check_continues(&reg, &rel).await.map_err(refused)?;
+                // The libraries it brings along go by their owners' names too.
+                let unlisted = reg.check_names(self.inner.as_ref(), r.brings(), &IndexMap::new()).await.map_err(refused)?;
+                if let (Some(RegistryOf::Everyone), Some(n)) = (&self.opts.registry, unlisted.first()) {
+                    return Err(guard(format!("{key}: {name} needs {n}, which this registry does not have: publish that here first")));
+                }
             }
             return Ok(());
         }

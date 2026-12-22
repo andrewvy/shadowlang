@@ -237,6 +237,20 @@ pub struct AlsoPinned {
     /// The library whose API needed it, and the type that did (`ui`, `css.Style`).
     pub for_: String,
     pub because: String,
+    pub publisher: String,
+    /// Whether a registry says that the name is its publisher's.
+    pub listed: bool,
+}
+
+impl std::fmt::Display for AlsoPinned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let AlsoPinned { alias, name, version, for_, because, publisher, .. } = self;
+        write!(f, "also pinned {alias}: {name} {version} ({}), because {for_}'s API uses `{because}`", short_hash(&self.release))?;
+        if !self.listed {
+            write!(f, "\n  no registry here has {name}, so nothing says that the name belongs to {publisher}, which signed it")?;
+        }
+        Ok(())
+    }
 }
 
 /// The public dependencies that `new` pins (and theirs, in turn) which `pins` lacks, pinned
@@ -290,6 +304,8 @@ pub async fn pin_public_deps(
                 release: st.release.clone(),
                 for_: alias.clone(),
                 because: st.written(),
+                publisher: v.publisher,
+                listed: true,
             });
             queue.push(a);
         }
