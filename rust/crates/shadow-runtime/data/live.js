@@ -10,6 +10,9 @@ s.els.add(el);for(const t of topics){if(s.topics.has(t))continue;s.topics.add(t)
 // `live-when="seen"`: loaded once, about a screen before it scrolls into view; again if the server was out of reach.
 let eye;
 function watch(el){if(el.__seen)return;el.__seen=1;eye=eye||new IntersectionObserver(es=>{for(const e of es)if(e.isIntersecting){const t=e.target;eye.unobserve(t);refresh(t).then(ok=>{if(!ok)setTimeout(()=>{if(t.isConnected)eye.observe(t)},3000)})}},{rootMargin:"1000px 0px"});eye.observe(el)}
+// `live-when="back"`: loaded again when the reader comes back to this window, unless they are typing in it.
+const typing=t=>!!t&&(t.isContentEditable||/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
+addEventListener("focus",()=>{const a=document.activeElement;for(const el of document.querySelectorAll("[live-src][live-when=back]"))if(!(typing(a)&&el.contains(a)))refresh(el)});
 // `live-spy`: a list of links to parts of this page. The one being read is marked aria-current, and stays in view where the list scrolls by itself.
 let spying=0;
 function spy(){spying=0;const list=document.querySelector("[live-spy]");if(!list)return;let on=null,last=null;
@@ -39,7 +42,7 @@ document.addEventListener("click",async e=>{const b=e.target&&e.target.closest&&
 const id=b.getAttribute("live-copy"),el=id?document.getElementById(id):b.previousElementSibling;if(!el)return;
 try{await navigator.clipboard.writeText(el.textContent);b.setAttribute("live-copied","");setTimeout(()=>b.removeAttribute("live-copied"),2000)}catch(x){getSelection().selectAllChildren(el)}});
 // `live-key="/"`: that key goes to the field, or presses the link or button, while nothing is being typed.
-document.addEventListener("keydown",e=>{const t=e.target;if(e.defaultPrevented||e.ctrlKey||e.metaKey||e.altKey||t&&(t.isContentEditable||/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)))return;
+document.addEventListener("keydown",e=>{if(e.defaultPrevented||e.ctrlKey||e.metaKey||e.altKey||typing(e.target))return;
 for(const el of document.querySelectorAll("[live-key]"))if(el.getAttribute("live-key")===e.key){e.preventDefault();if(/^(A|BUTTON)$/.test(el.tagName))el.click();else el.focus();return}});
 // What a form holds now is what a reset goes back to.
 const keep=f=>{for(const c of f.elements){if(c.type==="checkbox"||c.type==="radio")c.defaultChecked=c.checked;else if(c.tagName==="SELECT")for(const o of c.options)o.defaultSelected=o.selected;else if("defaultValue"in c)c.defaultValue=c.value}};

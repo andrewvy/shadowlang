@@ -1,5 +1,6 @@
 // Runs data/live.js against a stub browser and checks what happens without a page load: parts
-// that load when they are seen (`live-when="seen"`), forms that refresh parts of the page
+// that load when they are seen (`live-when="seen"`) or when the reader comes back to the window
+// (`live-when="back"`), forms that refresh parts of the page
 // (`live-refresh`), show what the server answered (`live-show`) or send themselves when a field
 // changes (`live-auto`), buttons that copy (`live-copy`), and keys (`live-key`).
 // Usage: node live_parts.cjs <path to live.js>. Prints "ok" or throws.
@@ -8,7 +9,7 @@ const fs = require("fs");
 const assert = require("assert");
 const src = fs.readFileSync(process.argv[2], "utf8");
 
-const on = {}, timers = [], calls = [], observed = new Set();
+const on = {}, win = {}, timers = [], calls = [], observed = new Set();
 let see, answers = [], reloads = 0;
 class El {
   constructor(attrs) { this.attrs = attrs; this.isConnected = true; this.innerHTML = "before"; }
@@ -30,6 +31,7 @@ class HTMLFormElement extends El {
   requestSubmit() { this.last = on.submit({ target: this, submitter: null, preventDefault() {} }); }
 }
 const later = new El({ "live-src": "/later", "live-when": "seen" });
+const steps = new El({ "live-src": "/steps", "live-when": "back" });
 const count = new El({ "live-src": "/count", id: "count" });
 // What a new token's form shows: the token and whose it is, hidden until there is one.
 const values = [new El({ "live-value": "token" }), new El({ "live-value": "who" }), new El({ "live-value": "none" })];
@@ -42,7 +44,7 @@ const g = {
   document: {
     readyState: "complete", documentElement: {},
     addEventListener(t, f) { on[t] = f; },
-    querySelectorAll: q => (q === "[live-src][live-when=seen]" ? [later] : q === "[live-key]" ? keyed : []),
+    querySelectorAll: q => (q === "[live-src][live-when=seen]" ? [later] : q === "[live-src][live-when=back]" ? [steps] : q === "[live-key]" ? keyed : []),
     getElementById: id => ({ count, made, command })[id] || null,
     createElement: () => new El({}),
   },
@@ -63,7 +65,7 @@ const g = {
   setTimeout: f => { timers.push(f); return timers.length; }, clearTimeout() {},
   location: { href: "https://app.test/", origin: "https://app.test", hash: "", assign() {}, reload() { reloads++; } },
   navigator: { get clipboard() { return clipboard; } }, getSelection: () => ({ selectAllChildren(el) { selected.push(el); } }),
-  URL, URLSearchParams, JSON, String, Promise, Uint8Array, btoa, atob, window: {}, addEventListener() {}, requestAnimationFrame() {},
+  URL, URLSearchParams, JSON, String, Promise, Uint8Array, btoa, atob, window: {}, addEventListener(t, f) { win[t] = f; }, requestAnimationFrame() {},
 };
 new Function(...Object.keys(g), src)(...Object.values(g));
 const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r)); };
@@ -77,6 +79,13 @@ const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(r => 
   timers.shift()(); assert.ok(observed.has(later), "seen again, it is asked for again");
   calls.length = 0; see(later); assert.ok(later.hasAttribute("aria-busy")); await settle();
   assert.deepStrictEqual([calls, later.innerHTML, observed.size, timers.length], [[["/later", "1"]], "<p>/later</p>", 0, 0]);
+
+  // Coming back to the window loads what may have changed meanwhile, but not from under someone typing.
+  const button = { tagName: "BUTTON" }, field = { tagName: "INPUT" };
+  steps.contains = el => el === button || el === field;
+  for (const a of [null, button, field, { tagName: "INPUT" }]) { g.document.activeElement = a; win.focus(); }
+  await settle();
+  assert.deepStrictEqual([calls.length, calls.at(-1), steps.innerHTML], [4, ["/steps", "1"], "<p>/steps</p>"]);
 
   // A checkbox sends its form, and only the part it names loads again.
   const box = { type: "checkbox", checked: false, defaultChecked: false };
