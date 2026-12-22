@@ -238,3 +238,50 @@ fn run(): Int { let x = 5; handle helper() with Ask { ask(n) => resume(n + x) } 
         assert!(matches!(&todos[..], [("run", e)] if e.contains(why)), "{after}: {todos:?}");
     }
 }
+
+/// The methods of a trait perform effects as functions do: the program's own, a table's, by the
+/// name it has now, and an origin's.
+#[tokio::test]
+async fn a_traits_methods_perform_the_effects_they_name() {
+    let mut cb = codebase().await;
+    edit(&mut cb, "effect Ask { fn ask(): Int }\ntable links: Table<Text, Int>\ntable users: Table<Text, Int>\norigin api = \"https://api.example.com\"")
+        .await
+        .unwrap();
+    for (from, to) in [("links", "archive"), ("users", "links")] {
+        let req = EditRequest { renames: vec![(from.into(), to.into())], author: "agent:a".into(), intent: "x".into(), ..Default::default() };
+        cb.edit("main", &req).await.unwrap();
+    }
+    let size = "trait Size<a> { fn size(x: a): Int / {Ask, Db<archive>, Fail<a>, Http<api>} }
+fn sum<a: Size>(x: a, y: a): Int / {Ask, Db<archive>, Fail<a>, Http<api>} { Size.size(x) + Size.size(y) }
+fn first<a: Size>(x: a): Result<Int, a> / {Db<archive>, Http<api>} { handle catch(fn() => Size.size(x)) with Ask { ask() => resume(3) } }
+impl Size<Text> { fn size(x: Text): Int / {Ask, Db<archive>, Fail<Text>} { match Table.get(archive, x) { Some(n) => n + Ask.ask(), None => Fail.fail(x) } } }";
+    edit(&mut cb, size).await.unwrap();
+    for (src, why) in [
+        ("fn quiet<a: Size>(x: a): Int / {Ask, Fail<a>, Http<api>} { Size.size(x) }", "undeclared effect `Db<archive>`"),
+        ("fn other<a: Size>(x: a): Result<Int, Text> / {Ask, Db<archive>, Http<api>} { catch(fn() => Size.size(x)) }", "S0302"),
+        ("impl Size<Int> { fn size(x: Int): Int / {Fail<Text>} { x } }", "may not perform `Fail<Text>`"),
+        ("impl Size<Int> { fn size(x: Int): Int { if x < 0 { Fail.fail(\"no\") } else { x } } }", "performs `Fail<Text>`"),
+        ("impl Size<Int> { fn size(x: Int): Int { Option.withDefault(Table.get(links, \"a\"), x) } }", "performs `Db<links>`"),
+        ("trait Odd<a> { fn odd(x: a): Int / {Fail<Int>, Fail<Text>} }", "S0333"),
+    ] {
+        let e = refused(&mut cb, src).await;
+        assert!(e.contains(why), "{src}\n{e}");
+    }
+}
+
+/// What a type says a function performs has to exist.
+#[tokio::test]
+async fn an_effect_in_a_type_has_to_exist() {
+    let mut cb = codebase().await;
+    edit(&mut cb, "effect Ask { fn ask(): Int }").await.unwrap();
+    for src in [
+        "trait Odd<a> { fn odd(x: a): Int / {Asks} }",
+        "type Job = { run: fn() -> Int / {Asks} }",
+        "type Job = Now(fn(fn() -> Int / {Asks}) -> Int)",
+        "fn run(f: fn() -> Int / {Asks}): Int { 1 }",
+        "fn run(): Int { let f: fn() -> Int / {Asks} = fn() => 1; 1 }",
+    ] {
+        let e = refused(&mut cb, src).await;
+        assert!(e.contains("S0402") && e.contains("unknown effect `Asks`") && e.contains("a similar name exists: `Ask`"), "{src}\n{e}");
+    }
+}

@@ -2111,6 +2111,8 @@ fn describeAll<a: Describe>(xs: List<a>): Text {
 
 `<a: Describe>` is a **bound**: `describeAll` takes a list of anything that has a `Describe` impl, and the checker refuses a call with a type that has none (`S0321`).
 
+A method can perform effects. The trait names them, as in `fn save(x: a): Unit / {Db<notes>, Fail<Text>}`: an impl may perform those and no others, and a function that calls the method has them in its own signature.
+
 The built-in traits of a record use the impls of the types inside: with an `impl Show<Planet>`, a list or a record of planets shows them that way too. In the few cases where there is no end to the types inside, `S0323` asks for an impl of the record's own.
 
 A generic function may only do with an `a` what its bounds say. One that writes it as JSON needs `<a: Encode>`, one that compares it with `==` needs `<a: Eq>`, and one that sorts it or compares it with `<` needs `<a: Order>`.
