@@ -1832,7 +1832,19 @@ impl<'e> Checker<'e> {
                     ));
                 };
                 let names: Vec<String> = want.iter().map(|(n, _)| n.clone()).collect();
+                let mut given = HashSet::new();
                 for (f, x) in fields {
+                    if !given.insert(f) {
+                        let span = x.span.clone().or_else(|| self.at.clone());
+                        return Err(self.fail(
+                            "S0205",
+                            format!("field {} is given twice in {} literal", tick(f), tick(&td.name)),
+                            DiagParts { span: span.as_deref().map(span_of_node), ..Default::default() }
+                                .label("the second value")
+                                .help(vec![Help::msg("remove one of the two")]),
+                            &[],
+                        ));
+                    }
                     let Some(ft) = want.iter().find(|(n, _)| n == f).map(|(_, t)| t.clone()) else {
                         let s = suggest(f, &names);
                         let span = x.span.clone().or_else(|| self.at.clone());
