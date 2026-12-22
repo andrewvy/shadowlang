@@ -116,6 +116,51 @@ fn json(): Text { Json.encode(written()) }
     );
 }
 
+#[test]
+fn what_a_job_or_a_workflow_carries_is_whole_and_holds_no_secret() {
+    // Code for any type hides from the checker what it passes on.
+    const SRC: &str = r#"
+type Deep = End | In(Deep)
+fn work<a>(_x: a): Unit { () }
+fn wait<a>(_x: a): Unit / {Durable} { Durable.sleep(1) }
+fn queue<a: Eq>(x: a): Unit / {Jobs} { Jobs.enqueue(work, x) }
+fn key(): Secret<Text> { Secret.wrap("sk_live") }
+fn deep(n: Int, d: Deep): Deep { if n == 0 { d } else { deep(n - 1, In(d)) } }
+fn start<a: Eq>(x: a): Text / {Workflows} { Workflows.start(wait, x) }
+fn tell<a: Eq>(s: Signal<a>, x: a): Bool / {Workflows} { Workflows.signal("wf", s, x) }
+
+fn job(): Unit / {Jobs} { queue([Some(key())]) }
+fn jobInTransaction(): Option<Unit> / {Jobs} { Table.atomic(fn() => queue(key())) }
+fn jobUnderAHandler(): Unit / {Db, Jobs} { handle queue(key()) with Db { write(cs) => resume(Db.write(cs)) } }
+fn workflow(): Text / {Workflows} { start(key()) }
+fn signal(): Bool / {Workflows} { tell(Signal.called("key"), key()) }
+fn deepJob(): Unit / {Jobs} { queue(deep(1100, End)) }
+fn deepWorkflow(): Text / {Workflows} { start(deep(1100, End)) }
+
+// The secrets of an environment are there by their names.
+fn named(): Unit / {Jobs, Secrets} { queue(Secrets.get("stripe")) }
+"#;
+    let secret = |what: &str| {
+        format!(
+            "{what} holds a secret, and is written down as it is: keep what the secret is found by, such as its name for Secrets.get, or the text that Seal.seal gives"
+        )
+    };
+    let (job, workflow) = (secret("a job's argument"), secret("a workflow's argument"));
+    check_stops(
+        SRC,
+        &[
+            ("job", &job),
+            ("jobInTransaction", &job),
+            ("jobUnderAHandler", &job),
+            ("workflow", &workflow),
+            ("signal", &secret("a signal's value")),
+            ("deepJob", "a job's argument is nested more than 1000 deep"),
+            ("deepWorkflow", "a workflow's argument is nested more than 1000 deep"),
+        ],
+    );
+    check(SRC, &[("named", "()")]);
+}
+
 /// A table, with what its handlers answer and what `Db.write` is given as JSON.
 const ROWS: &str = r#"
 type State = Open | Held(Text, Int)
