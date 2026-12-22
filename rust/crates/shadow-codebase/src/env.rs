@@ -6,10 +6,10 @@ use serde_json::json;
 use shadow_core::ast::{Def, Expr, ExprKind, TermDef, Type, TypeDef, plain_name};
 use shadow_core::error::{DiagParts, Help};
 use shadow_core::short_hash;
-use shadow_lang::core::is_builtin_typedef;
+use shadow_lang::core::{is_builtin_typedef, map_expr};
 use shadow_lang::print::Names;
 use shadow_lang::resolve::NameCtx;
-use shadow_lang::typecheck::{TResult, TypeEnv, head_key};
+use shadow_lang::typecheck::{TResult, TypeEnv, dictionary, head_key};
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -482,6 +482,19 @@ impl<'a> Env<'a> {
             ExprKind::BRef { name, .. } if !self.tables.contains_key(name) && !self.pending.contains_key(name) => self.ns.get(name).map(String::as_str),
             _ => None,
         }
+    }
+}
+
+impl Codebase {
+    /// The dictionary of `trait_` for `t` that code in `ns` (whose parts are in `base`) gets where
+    /// `via` needs it, for a use outside of any definition.
+    pub fn dictionary(&self, ns: &NsMap, base: &EnvBase, trait_: &str, t: &Type, via: &str) -> TResult<Expr> {
+        let (pending, tables) = (Pending::default(), PendingTables::default());
+        let env = Env::with_base(self, ns, &pending, &tables, base);
+        Ok(map_expr(dictionary(trait_, t, via, &env)?, &mut |e| match (env.stored(&e).map(str::to_string), e.k) {
+            (Some(h), ExprKind::BRef { d, .. }) => Expr { k: ExprKind::Ref { h, d }, span: e.span },
+            (_, k) => Expr { k, span: e.span },
+        }))
     }
 }
 

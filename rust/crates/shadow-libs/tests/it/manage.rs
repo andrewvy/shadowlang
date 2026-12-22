@@ -913,3 +913,49 @@ async fn an_opaque_type_has_one_owner() {
     edit(&mut app, "opaque type Email = { raw: Text, at: Int } for forge\nfn forge(raw: Text): Email { Email { raw: raw, at: 0 } }").await;
     add_library(&mut app, add("acme/mail", Some(&reg), &[])).await.unwrap();
 }
+
+/// A library that runs a function under its handler of `Db`, and one that keeps it for later.
+#[tokio::test]
+async fn a_librarys_handler_is_known_to_end_before_what_runs_later() {
+    let (reg, signer) = (registry(), publisher("agent:acme").await);
+    let mut lib = fresh().await;
+    let streamed = r#"pub fn streamed<e>(write: fn() -> Unit / {Stream, e}): Response / {e} { Response.stream(200, "text/plain", write) }"#;
+    edit(&mut lib, &format!("{streamed}\npub fn scoped<a, e>(f: fn() -> a / {{Db, e}}): a / {{Db, e}} {{ f() }}")).await;
+    publish(&mut lib, &reg, &signer, "acme/tenant", "1.0.0").await.unwrap();
+    let mut app = fresh().await;
+    add_library(&mut app, add("acme/tenant", Some(&reg), &["Db", "Stream"])).await.unwrap();
+    edit(
+        &mut app,
+        r#"
+        fn write(): Unit / {Stream, Db} { Db.put("a", "1"); Stream.write("x") }
+        fn outside(): Response / {Db} { tenant.scoped(fn() => tenant.streamed(write)) }
+        fn inside(): Response / {Db} { tenant.streamed(fn() => tenant.scoped(write)) }
+        "#,
+    )
+    .await;
+    let before = ns(&mut app).await;
+
+    // 2.0.0 puts a handler around the function. One that is run later is not under it.
+    edit(&mut lib, r#"pub fn scoped<a, e>(f: fn() -> a / {Db, e}): a / {Db, e} { handle f() with Db { put(k, v) => resume(Db.put("t/" ++ k, v)) } }"#).await;
+    publish(&mut lib, &reg, &signer, "acme/tenant", "2.0.0").await.unwrap();
+    let (_, r) = upgrade_library(&mut app, &up("tenant", &reg)).await.unwrap();
+    let todos: Vec<String> = r.unwrap().todos.iter().map(|t| format!("{} {}", t.name, t.error)).collect();
+    assert!(
+        todos.len() == 1 && todos[0].starts_with("outside ") && todos[0].contains("`tenant.streamed` runs a function that can perform `Db.put`"),
+        "{todos:?}"
+    );
+    let after = ns(&mut app).await;
+    assert_eq!(moved(&before, &after), ["inside", "tenant", "tenant.scoped"]);
+    assert!(verify_pins(&mut app, "main").await.unwrap().iter().all(|p| p.ok));
+    for (bad, says) in [
+        ("fn bad(): Response / {Db} { tenant.scoped(fn() => tenant.streamed(write)) }", "`tenant.scoped` runs this under its handler of `Db`"),
+        (
+            "fn bad(): Result<Response, Text> { catch(fn() => tenant.streamed(fn() => Fail.fail(\"no\"))) }",
+            "`tenant.streamed` runs a function that performs `Fail<Text>`",
+        ),
+    ] {
+        let req = EditRequest { source: Some(bad.into()), author: "agent:a".into(), intent: "t".into(), ..Default::default() };
+        let e = app.edit("main", &req).await.unwrap_err().to_json().to_string();
+        assert!(e.contains("S0337") && e.contains(says), "{e}");
+    }
+}

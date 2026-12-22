@@ -12,7 +12,7 @@ use crate::names::Came;
 use crate::{CbResult, Codebase, NsMap};
 use indexmap::IndexSet;
 use shadow_core::ast::{ExprKind, TermDef, Type};
-use shadow_lang::core::{is_builtin_typedef, walk_expr, walk_type};
+use shadow_lang::core::{is_builtin_typedef, walk_derived, walk_expr, walk_type};
 use shadow_lang::typecheck::has_to_agree;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -24,6 +24,8 @@ pub(crate) type OwnImpls = HashMap<String, String>;
 struct Holders<'a> {
     cb: &'a Codebase,
     heads: HashSet<&'a str>,
+    /// Types not to look into.
+    closed: HashSet<String>,
     known: HashMap<String, bool>,
 }
 
@@ -32,6 +34,9 @@ impl Holders<'_> {
     fn has(&mut self, h: &str) -> bool {
         if self.heads.contains(h) {
             return true;
+        }
+        if self.closed.contains(h) {
+            return false;
         }
         if let Some(known) = self.known.get(h) {
             return *known;
@@ -56,19 +61,28 @@ impl Codebase {
     }
 
     fn holders<'a>(&'a self, keys: impl Iterator<Item = &'a String>) -> Holders<'a> {
-        Holders { cb: self, heads: keys.filter_map(|k| Some(k.split_once('|')?.1)).collect(), known: HashMap::new() }
+        Holders { cb: self, heads: keys.filter_map(|k| Some(k.split_once('|')?.1)).collect(), closed: HashSet::new(), known: HashMap::new() }
     }
 
-    /// Does this code use the built-in impl of one of `keys`, for the type or for one that holds it?
+    /// Does a dictionary of `trait_` that comes from the structure of `ty` go by that of one of
+    /// `keys` too, for the type or inside one that holds it? `inside` are the impls it has for
+    /// types inside.
+    pub(crate) fn goes_by_structure<'a>(&'a self, trait_: &str, ty: &Type, inside: &[Arc<TermDef>], keys: impl Iterator<Item = &'a String>) -> bool {
+        let has: Vec<String> = inside.iter().filter_map(|d| impl_key(d)).collect();
+        let mut holders = self.holders(keys.filter(|k| k.split_once('|').is_some_and(|(t, _)| t == trait_) && !has.contains(k)));
+        holders.closed = inside.iter().filter_map(|d| for_every_use(d)).collect();
+        let mut hit = false;
+        walk_type(ty, &mut |t| hit = hit || matches!(t, Type::Named { h, .. } if holders.has(h)));
+        hit
+    }
+
+    /// Does this code use the built-in impl of one of `keys`, for the type or inside one that holds it?
     fn on_built_in(&self, d: &TermDef, keys: &HashSet<&String>) -> bool {
         let mut hit = false;
-        walk_expr(&d.body, &mut |e| {
-            if let ExprKind::Derive { trait_, ty, .. } = &e.k
-                && !hit
-            {
-                let own = keys.iter().copied().filter(|k| k.split_once('|').is_some_and(|(t, _)| t == trait_));
-                let mut holders = self.holders(own);
-                walk_type(ty, &mut |t| hit = hit || matches!(t, Type::Named { h, .. } if holders.has(h)));
+        walk_derived(&d.body, &mut |trait_, ty, parts| {
+            if !hit {
+                let inside = parts.impls.iter().filter_map(|i| if let ExprKind::Ref { h, .. } = &i.k { self.term(h) } else { None });
+                hit = self.goes_by_structure(trait_, ty, &inside.collect::<Vec<_>>(), keys.iter().copied());
             }
         });
         hit
@@ -151,6 +165,15 @@ impl Codebase {
         let keys: HashSet<&String> = own.keys().collect();
         Ok(code.iter().any(|d| self.on_built_in(d, &keys)))
     }
+}
+
+/// The type an impl is for, if it is for every use of that type.
+fn for_every_use(d: &TermDef) -> Option<String> {
+    let Type::Fn { ret, .. } = &d.sig else { return None };
+    let Type::Named { args: Some(of), .. } = &**ret else { return None };
+    let Some(Type::Named { h, args }) = of.first() else { return None };
+    let mut seen = HashSet::new();
+    args.iter().flatten().all(|a| matches!(a, Type::Param { i } if seen.insert(*i))).then(|| h.clone())
 }
 
 /// Does this code use the built-in impl of a type that could have its own?

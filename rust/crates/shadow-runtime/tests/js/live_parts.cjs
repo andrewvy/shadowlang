@@ -1,14 +1,17 @@
 // Runs data/live.js against a stub browser and checks what happens without a page load: parts
-// that load when they are seen (`live-when="seen"`), forms that refresh parts of the page
-// (`live-refresh`), and forms that send themselves when a field changes (`live-auto`).
+// that load when they are seen (`live-when="seen"`) or when the reader comes back to the window
+// (`live-when="back"`), forms that refresh parts of the page (`live-refresh`), show what the
+// server answered (`live-show`), send themselves when a field changes (`live-auto`) or lead to a
+// part of the same page, buttons that copy (`live-copy`), and keys (`live-key`).
 // Usage: node live_parts.cjs <path to live.js>. Prints "ok" or throws.
 "use strict";
 const fs = require("fs");
 const assert = require("assert");
 const src = fs.readFileSync(process.argv[2], "utf8");
 
-const on = {}, timers = [], calls = [], observed = new Set();
+const on = {}, win = {}, timers = [], calls = [], observed = new Set();
 let see, answers = [], reloads = 0;
+const gone = [];
 class El {
   constructor(attrs) { this.attrs = attrs; this.isConnected = true; this.innerHTML = "before"; }
   getAttribute(n) { return n in this.attrs ? this.attrs[n] : null; }
@@ -29,14 +32,21 @@ class HTMLFormElement extends El {
   requestSubmit() { this.last = on.submit({ target: this, submitter: null, preventDefault() {} }); }
 }
 const later = new El({ "live-src": "/later", "live-when": "seen" });
+const steps = new El({ "live-src": "/steps", "live-when": "back" });
 const count = new El({ "live-src": "/count", id: "count" });
+// What a new token's form shows: the token and whose it is, hidden until there is one.
+const values = [new El({ "live-value": "token" }), new El({ "live-value": "who" }), new El({ "live-value": "none" })];
+const made = new El({ id: "made" }); made.hidden = true; made.querySelectorAll = () => values;
+const command = new El({ id: "command" }); command.textContent = "shadow hub login";
+const keyed = [], copied = [], selected = [];
+let clipboard = { writeText: async t => { copied.push(t); } };
 const g = {
   HTMLFormElement,
   document: {
     readyState: "complete", documentElement: {},
     addEventListener(t, f) { on[t] = f; },
-    querySelectorAll: q => (q === "[live-src][live-when=seen]" ? [later] : []),
-    getElementById: id => (id === "count" ? count : null),
+    querySelectorAll: q => (q === "[live-src][live-when=seen]" ? [later] : q === "[live-src][live-when=back]" ? [steps] : q === "[live-key]" ? keyed : []),
+    getElementById: id => ({ count, made, command })[id] || null,
     createElement: () => new El({}),
   },
   MutationObserver: class { observe() {} },
@@ -54,8 +64,9 @@ const g = {
     return { ok: a[0] < 300, status: a[0], statusText: "", text: async () => a[1] };
   },
   setTimeout: f => { timers.push(f); return timers.length; }, clearTimeout() {},
-  location: { href: "https://app.test/", origin: "https://app.test", hash: "", assign() {}, reload() { reloads++; } },
-  URL, URLSearchParams, JSON, String, Promise, Uint8Array, btoa, atob, window: {}, addEventListener() {}, requestAnimationFrame() {},
+  location: { href: "https://app.test/settings", origin: "https://app.test", pathname: "/settings", search: "", hash: "", assign(u) { gone.push(u); }, reload() { reloads++; } },
+  navigator: { get clipboard() { return clipboard; } }, getSelection: () => ({ selectAllChildren(el) { selected.push(el); } }),
+  URL, URLSearchParams, JSON, String, Promise, Uint8Array, btoa, atob, window: {}, addEventListener(t, f) { win[t] = f; }, requestAnimationFrame() {},
 };
 new Function(...Object.keys(g), src)(...Object.values(g));
 const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r)); };
@@ -69,6 +80,13 @@ const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(r => 
   timers.shift()(); assert.ok(observed.has(later), "seen again, it is asked for again");
   calls.length = 0; see(later); assert.ok(later.hasAttribute("aria-busy")); await settle();
   assert.deepStrictEqual([calls, later.innerHTML, observed.size, timers.length], [[["/later", "1"]], "<p>/later</p>", 0, 0]);
+
+  // Coming back to the window loads what may have changed meanwhile, but not from under someone typing.
+  const button = { tagName: "BUTTON" }, field = { tagName: "INPUT" };
+  steps.contains = el => el === button || el === field;
+  for (const a of [null, button, field, { tagName: "INPUT" }]) { g.document.activeElement = a; win.focus(); }
+  await settle();
+  assert.deepStrictEqual([calls.length, calls.at(-1), steps.innerHTML], [4, ["/steps", "1"], "<p>/steps</p>"]);
 
   // A checkbox sends its form, and only the part it names loads again.
   const box = { type: "checkbox", checked: false, defaultChecked: false };
@@ -97,9 +115,43 @@ const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(r => 
   calls.length = 0; answers = [{ 0: 200, 1: "{}", wait: new Promise(r => { go = r; }) }];
   say.requestSubmit(); say.requestSubmit(); go(); await settle();
   assert.deepStrictEqual(calls.map(c => c[0]), ["/say", "/count"]);
-  // Without either attribute, the page loads again.
+  // An answer that is seen once: shown in the page, in no address, and the parts it names load again.
+  const token = new HTMLFormElement({ live: "", "live-show": "made", "live-refresh": "count", action: "/tokens" }, { type: "text" });
+  calls.length = 0; answers = [[200, '{"token":"tok_1 <b>","who":"agent:ada","next":"/x"}']]; token.requestSubmit(); await settle();
+  assert.deepStrictEqual([values.map(v => v.textContent), made.hidden, token.resets, reloads], [["tok_1 <b>", "agent:ada", ""], false, 1, 0]);
+  assert.deepStrictEqual(calls.map(c => c[0]), ["/tokens", "/count"]);
+  made.hidden = true; delete token.attrs["live-refresh"]; answers = [[200, '{"token":"tok_2"}']]; token.requestSubmit(); await settle();
+  assert.deepStrictEqual([values[0].textContent, made.hidden, token.resets, reloads], ["tok_2", false, 2, 0]);
+  made.hidden = true; answers = [[403, '{"error":{"message":"only admins"}}']]; token.requestSubmit(); await settle();
+  assert.deepStrictEqual([token.said.textContent, made.hidden, token.resets], ["only admins", true, 2]);
+
+  // A copy button: the element it names, or the one before it. It says so for a moment, and
+  // selects the text where the clipboard is out of reach.
+  const press = async b => { await on.click({ target: { closest: q => (q === "[live-copy]" ? b : null) }, preventDefault() {} }); };
+  const named = new El({ "live-copy": "command" }), beside = new El({ "live-copy": "" });
+  beside.previousElementSibling = values[0];
+  timers.length = 0; await press(named); await press(beside); await press(null);
+  assert.deepStrictEqual([copied, named.hasAttribute("live-copied"), timers.length], [["shadow hub login", "tok_2"], true, 2]);
+  timers.shift()(); assert.ok(!named.hasAttribute("live-copied"));
+  clipboard = undefined; await press(named);
+  assert.deepStrictEqual([selected, named.hasAttribute("live-copied")], [[command], false]);
+
+  // A key goes to a field or presses a link, but not while something is typed or with a modifier.
+  let stopped = 0; const went = [];
+  const key = (k, more) => on.keydown({ key: k, target: { tagName: "BODY" }, preventDefault() { stopped++; }, ...more });
+  const search = new El({ "live-key": "/" }), next = new El({ "live-key": "n" });
+  Object.assign(search, { tagName: "INPUT", focus() { went.push("search"); } }); Object.assign(next, { tagName: "A", click() { went.push("next"); } });
+  keyed.push(search, next);
+  key("/"); key("n"); key("x"); key("/", { ctrlKey: true }); key("n", { target: { tagName: "INPUT" } }); key("n", { target: { tagName: "P", isContentEditable: true } });
+  assert.deepStrictEqual([went, stopped], [["search", "next"], 2]);
+
+  // Without any of these, the page loads again.
   const plain = new HTMLFormElement({ live: "", action: "/plain" }, { type: "text" });
   plain.requestSubmit(); await settle();
   assert.strictEqual(reloads, 1);
+  // One that leads to a part of this same page loads it again too: the address alone would load nothing.
+  const stay = new HTMLFormElement({ live: "", "live-then": "{next}", action: "/revoke" }, { type: "text" });
+  for (const to of ["/settings#tokens", "/settings?x=1#tokens", "/other#tokens", "/settings"]) { answers = [[200, JSON.stringify({ next: to })]]; stay.requestSubmit(); await settle(); }
+  assert.deepStrictEqual([reloads, g.location.hash, gone], [2, "#tokens", ["/settings?x=1#tokens", "/other#tokens", "/settings"].map(x => "https://app.test" + x)]);
   console.log("ok");
 })().catch(e => { console.error(e); process.exit(1); });

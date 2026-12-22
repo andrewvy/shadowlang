@@ -399,6 +399,51 @@ fn r(): Router { Router.routes([Route.with(g, Router.routes([Route.get("/t", h)]
     assert!(e.contains("GET /t needs Clock, which prod does not grant"), "{e}");
 }
 
+/// A layer may put a handler around the request it passes on. What a route leaves to run once it
+/// has answered would go past that handler, however the router was put together.
+#[tokio::test]
+async fn promote_refuses_a_route_that_outlasts_the_handler_of_a_layer() {
+    let base = r#"
+fn tenant<a, e>(f: fn() -> a / {Db, e}): a / {Db, e} { handle f() with Db { put(k, v) => resume(Db.put("t/" ++ k, v)) } }
+fn scoped<e>(req: Request, next: fn(Request) -> Response / {e}): Response / {Db, e} { tenant(fn() => next(req)) }
+fn puts(): Unit / {Stream, Db} { Db.put("a", "1"); Stream.write("x") }
+fn streams(_req: Request): Response / {Db} { Response.stream(200, "text/plain", puts) }
+fn streamsInside(_req: Request): Response / {Db} { Response.stream(200, "text/plain", fn() => tenant(puts)) }
+fn reads(_req: Request): Response / {Db} { Response.stream(200, "text/plain", fn() => Stream.write(Option.withDefault(Db.get("a"), ""))) }
+fn page(_req: Request): Text / {Db} { Db.put("a", "1"); "x" }
+fn guard(req: Request): Result<Unit, Response> / {Db} { if Request.path(req) == "/" { Ok(()) } else { Err(streams(req)) } }
+fn streaming<e>(req: Request, next: fn(Request) -> Response / {e}): Response / {Db, e} { if Request.path(req) == "/" { next(req) } else { streams(req) } }
+fn dress(r: Router): Router { let quiet = r; quiet |> Router.layer(scoped) }
+"#;
+    let with = |r: &str| format!("{base}\nfn r(): Router {{ {r} }}");
+    let late = |route: &str, from: &str| {
+        format!(
+            "{route} in r: {from} leaves a function to run once it has answered, which can perform Db.put, and the handler of Db in the layer scoped has ended by then"
+        )
+    };
+    for (router, says) in [
+        (r#"Router.routes([Route.get("/", page), Route.get("/s", streams)]) |> Router.layer(scoped)"#, late("GET /s", "streams")),
+        (r#"dress(Router.routes([Route.get("/", page), Route.get("/s", streams)]))"#, late("GET /s", "streams")),
+        (r#"Router.routes([]) |> Router.fallback(streams) |> Router.layer(scoped)"#, late("FALLBACK", "streams")),
+        (r#"Router.routes([Route.with(guard, Router.routes([Route.get("/", page)]))]) |> Router.layer(scoped)"#, late("GET /", "guard")),
+        (r#"Router.routes([Route.get("/", page)]) |> Router.layer(streaming) |> Router.layer(scoped)"#, late("GET /", "streaming")),
+        // The layer sees what the function's own handler passes on, so that is no way out.
+        (r#"Router.routes([Route.get("/s", streamsInside)]) |> Router.layer(scoped)"#, late("GET /s", "streamsInside")),
+    ] {
+        let e = blocked(&with(router), &[("ROUTER", "r")], &["Db"]).await;
+        assert!(e.contains(&says), "{router}\n{e}");
+        assert!(!e.contains("GET / in r: page"), "{e}");
+    }
+    let fine = with(
+        r#"Router.routes([
+          Route.get("/s", streamsInside),
+          Router.nest("/api", Router.routes([Route.get("/", page), Route.get("/reads", reads)]) |> Router.layer(scoped) |> Router.layer(streaming)),
+        ])"#,
+    );
+    let (mut envs, h, _dir) = env_with(&fine, &[("ROUTER", "r")], &["Db"]).await;
+    envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
+}
+
 /// What promote refuses in a router, with the route and the function named.
 #[tokio::test]
 async fn promote_refuses_routers_it_cannot_serve() {

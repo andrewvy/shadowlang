@@ -83,6 +83,16 @@ new Function(...Object.keys(g), src)(...Object.values(g));
   assert.strictEqual(g.shown, "that passkey didn't sign in");
   assert.strictEqual(g.went, undefined);
 
+  // A passkey the account already has is said to be one; what else went wrong stays general.
+  const create = g.navigator.credentials.create;
+  for (const [name, said] of [["InvalidStateError", "that passkey is already on this account"], ["NotAllowedError", "the passkey prompt was closed"], ["DataError", "the passkey did not answer"]]) {
+    g.navigator.credentials.create = async () => { throw Object.assign(new Error("no"), { name }); };
+    answers = [[200, JSON.stringify({ publicKey: { challenge: b64u("c0"), user: { id: b64u("human:ada"), name: "ada" } } })]];
+    await submit({ target: f, preventDefault() {}, submitter: null });
+    assert.deepStrictEqual([g.shown, answers.length], [said, 0]);
+  }
+  g.navigator.credentials.create = create;
+
   // The submitter's formaction and live-done win; still no Hub page header, even if asked.
   calls.length = 0;
   answers = [[200, "{}"]];

@@ -2,6 +2,8 @@
 //! 7. Tests that change process-wide state (the hash version written, environment
 //! variables) stay in binaries of their own next to this folder.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 mod batch;
 mod cache;
 mod cannot_run;
@@ -12,8 +14,17 @@ mod friends;
 mod history;
 mod impls;
 mod language;
+mod later;
 mod made;
 mod names;
 mod nesting;
+mod orders;
 mod packed;
 mod partial;
+
+/// A clock on which every edit is made later than those before it. By the real one, changes made in
+/// one millisecond are ordered by their ids.
+fn ticking() -> String {
+    static EDITS: AtomicU64 = AtomicU64::new(0);
+    format!("2026-01-01T00:00:00.{:09}Z", EDITS.fetch_add(1, Ordering::Relaxed))
+}

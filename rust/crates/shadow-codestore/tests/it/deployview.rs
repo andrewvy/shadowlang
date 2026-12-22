@@ -127,7 +127,9 @@ async fn pages_read_environments_requests_reviews_and_the_trust_log() {
     assert_eq!(bye["effects"], json!(["Log"]));
     assert_eq!(dev["history"].as_array().unwrap().len(), 1, "{dev}");
     assert_eq!(dev["history"][0]["routes"], json!(1));
+    assert_eq!(dev["behind"], json!({ "count": 0, "changes": [] }), "dev serves what main has");
     let prod = &envs[1];
+    assert_eq!((&prod["behind"]["count"], &prod["behind"]["changes"][0]["intent"]), (&json!(1), &json!("Say goodbye too")), "{prod}");
     assert_eq!(prod["strict"], json!(true));
     assert_eq!(prod["rule"]["min"], json!(1));
     assert_eq!(prod["approvedBy"], json!(["human:morgan"]));

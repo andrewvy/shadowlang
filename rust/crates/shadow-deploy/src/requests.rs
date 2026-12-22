@@ -21,15 +21,16 @@
 //!
 //! Not here yet: one numbering shared with promotion requests (decision 5).
 
-use crate::compare::{Comparison, Outline, Wrote};
+use crate::compare::{Comparison, Outline, Wrote, is_zero};
 use crate::records::{Approval, TestResult, safe_key_id};
 use crate::trust::{BranchRule, NS_MERGE, Trust};
 use crate::util::{iso, iso_now, now_ms, parse_iso};
 use crate::{Result, err, store_err};
+use futures::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shadow_codebase::{Change, Codebase, EditResult, Held, NsMap, Todo};
-use shadow_store::ObjectStore;
+use shadow_store::{ObjectStore, PARALLEL_READS};
 use std::collections::{HashMap, HashSet};
 
 pub use crate::compare::{Entry, NameChange, for_tests};
@@ -37,8 +38,16 @@ pub use crate::diff::{Line, Part, line_diff};
 
 /// Requests `list` returns at most, newest first.
 pub const MAX_LIST: usize = 200;
-/// Comments read per request.
+/// Comments read per request, the newest ones.
 pub const MAX_COMMENTS: usize = 500;
+/// What `View::shorten` keeps: changes, the newest ones, and names that hold the request up.
+pub const MAX_CHANGES: usize = 500;
+pub const MAX_STUCK: usize = 200;
+/// Characters it keeps of what people wrote in comments, and of why changes were made.
+const MAX_TALK: usize = 60_000;
+/// Characters a text keeps that is cut, and what an error says at most.
+const MAX_CUT: usize = 200;
+const MAX_ERROR: usize = 2_000;
 /// Names a view shows with their source.
 pub const MAX_NAMES: usize = 200;
 /// Failing tests named at most.
@@ -126,6 +135,9 @@ pub struct Comment {
     /// only in a `View`.
     #[serde(skip_deserializing, skip_serializing_if = "Value::is_null")]
     pub doc: Value,
+    /// Only how it begins, in plain text: `View::shorten` left the rest out.
+    #[serde(skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
 }
 
 /// What opening a request needs.
@@ -152,6 +164,16 @@ pub struct View {
     pub held: Vec<Held>,
     pub todos: Vec<Todo>,
     pub comments: Vec<Comment>,
+    /// Comments before the ones that are read.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub more_comments: usize,
+    /// What `shorten` left out: the oldest changes, and names past the first ones.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub more_changes: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub more_held: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub more_todos: usize,
     /// The source branch has changes the last revision doesn't offer (None: the branch is gone).
     pub source_moved: Option<bool>,
     /// Whether a merge would go through now.
@@ -168,6 +190,51 @@ pub struct View {
     /// For an open request: the target's names now and after the merge, and the target's namespace.
     #[serde(skip)]
     pub result: Option<(String, NsMap, NsMap)>,
+}
+
+impl View {
+    /// Leaves out what a page can't show at once of a request that has very much of it: the oldest
+    /// changes, all but the first names that hold it up, and the rest of older comments, which
+    /// `comments_of` reads whole. After `kept_checks`, which counts them all.
+    pub fn shorten(&mut self) {
+        let mut left = MAX_TALK;
+        for c in self.comments.iter_mut().rev() {
+            let n = c.text.chars().count();
+            if n <= left {
+                left -= n;
+            } else if n > MAX_CUT {
+                (c.text, c.doc, c.cut) = (gist(&c.text), Value::Null, true);
+            }
+        }
+        self.more_changes = self.changes.len().saturating_sub(MAX_CHANGES);
+        self.changes.drain(..self.more_changes);
+        self.more_held = self.held.len().saturating_sub(MAX_STUCK);
+        self.held.truncate(MAX_STUCK);
+        self.more_todos = self.todos.len().saturating_sub(MAX_STUCK);
+        self.todos.truncate(MAX_STUCK);
+        for t in &mut self.todos {
+            t.error = begin(&t.error, MAX_ERROR);
+        }
+    }
+}
+
+/// How a message in Markdown begins, as one line of plain text.
+fn gist(md: &str) -> String {
+    let text = shadow_docs::render::plain(&shadow_docs::tree::parse(md), &|_| Default::default());
+    begin(&text.split_whitespace().collect::<Vec<_>>().join(" "), MAX_CUT)
+}
+
+/// The first characters of a text that is longer.
+fn begin(text: &str, most: usize) -> String {
+    match text.char_indices().nth(most) {
+        Some((at, _)) => text[..at].trim_end().to_string(),
+        None => text.to_string(),
+    }
+}
+
+/// How much of why it was made each of `n` changes keeps in a list a page reads.
+pub fn said(intent: &str, n: usize) -> String {
+    begin(intent, (MAX_TALK / n.max(1)).max(MAX_CUT))
 }
 
 /// What the result of merging a request now would do: does it check, do its tests pass.
@@ -224,7 +291,9 @@ fn checks_of(v: &View, tests: &[TestResult], was: &[TestResult]) -> Option<Check
         tests: tests.len(),
         passed: tests.iter().filter(|t| t.pass).count(),
         ran: tests.iter().filter(|t| !t.cached).count(),
-        failing: failed.map(|t| Failing { name: t.name.clone(), error: t.error.clone(), new: was.get(t.name.as_str()).is_none_or(|p| *p) }).collect(),
+        failing: failed
+            .map(|t| Failing { name: t.name.clone(), error: t.error.as_deref().map(|e| begin(e, MAX_ERROR)), new: was.get(t.name.as_str()).is_none_or(|p| *p) })
+            .collect(),
     })
 }
 
@@ -425,15 +494,15 @@ pub async fn list(store: &dyn ObjectStore, state: Option<&str>) -> Result<Vec<Re
     let mut ns: Vec<u64> = store.list("requests/").await.map_err(store_err)?.iter().filter_map(|k| number_of_key(k)).collect();
     ns.sort_unstable_by(|a, b| b.cmp(a));
     let mut out = vec![];
-    for n in ns {
+    for some in ns.chunks(PARALLEL_READS) {
+        for r in join_all(some.iter().map(|n| get(store, *n))).await {
+            out.extend(r?.map(|(r, _)| r).filter(|r| state.is_none_or(|s| s == r.state)));
+        }
         if out.len() >= MAX_LIST {
             break;
         }
-        let Some((r, _)) = get(store, n).await? else { continue };
-        if state.is_none_or(|s| s == r.state) {
-            out.push(r);
-        }
     }
+    out.truncate(MAX_LIST);
     Ok(out)
 }
 
@@ -573,6 +642,7 @@ pub async fn comment(store: &dyn ObjectStore, n: u64, author: &str, responsible:
         hash: about.map(|a| a.1.to_string()),
         at: iso_now(),
         doc: Value::Null,
+        cut: false,
     };
     // Numbered in the order they are written: the next free number.
     for _ in 0..8 {
@@ -590,13 +660,15 @@ pub async fn comments(store: &dyn ObjectStore, n: u64) -> Result<Vec<Comment>> {
     let mut keys: Vec<String> =
         store.list(&format!("comments/{n}/")).await.map_err(store_err)?.into_iter().filter(|k| comment_key(k).is_some_and(|(m, _)| m == n)).collect();
     keys.sort();
-    keys.truncate(MAX_COMMENTS);
+    keys.drain(..keys.len().saturating_sub(MAX_COMMENTS));
     let mut out = vec![];
-    for k in keys {
-        let Some(o) = store.get(&k).await.map_err(store_err)? else { continue };
-        let Ok(mut c) = serde_json::from_str::<Comment>(&o.body) else { continue };
-        c.id = comment_key(&k).map(|(_, id)| id.to_string()).unwrap_or_default();
-        out.push(c);
+    for some in keys.chunks(PARALLEL_READS) {
+        for (k, o) in some.iter().zip(join_all(some.iter().map(|k| store.get(k))).await) {
+            let Some(o) = o.map_err(store_err)? else { continue };
+            let Ok(mut c) = serde_json::from_str::<Comment>(&o.body) else { continue };
+            c.id = comment_key(k).map(|(_, id)| id.to_string()).unwrap_or_default();
+            out.push(c);
+        }
     }
     Ok(out)
 }
@@ -787,6 +859,12 @@ pub async fn entries(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Op
     })
 }
 
+/// These comments, whole.
+pub async fn comments_of(cb: &mut Codebase, trust: Option<&Trust>, n: u64, ids: &[&str]) -> Result<Vec<Comment>> {
+    let (v, _) = compared(cb, trust, n, None).await?;
+    Ok(v.comments.into_iter().filter(|c| ids.contains(&c.id.as_str())).collect())
+}
+
 /// A request without its names, and what it changes, compared but not read. `since` compares
 /// with what one of its revisions (1 is the first) would have given instead of with the target:
 /// what changed for someone who read that revision.
@@ -803,6 +881,8 @@ async fn compared(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Optio
         }
         None => None,
     };
+    // Comments are numbered from 1.
+    let more_comments = comments.first().and_then(|c| c.id.parse::<usize>().ok()).map_or(0, |n| n.saturating_sub(1));
     let mut v = View {
         request: r,
         about: json!([]),
@@ -812,6 +892,10 @@ async fn compared(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Optio
         held: vec![],
         todos: vec![],
         comments,
+        more_comments,
+        more_changes: 0,
+        more_held: 0,
+        more_todos: 0,
         source_moved,
         mergeable: false,
         blocked: None,

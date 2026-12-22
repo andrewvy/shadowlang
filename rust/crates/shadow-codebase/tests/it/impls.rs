@@ -83,21 +83,47 @@ async fn code_that_only_shows_a_value_keeps_the_impl_it_was_checked_with() {
 }
 
 #[tokio::test]
-async fn a_type_that_holds_the_one_with_an_impl_needs_its_own() {
+async fn code_about_a_type_that_holds_one_with_an_impl_uses_it_too() {
     let held = "type Holder = { key: Key, more: List<Int> }
 fn held(a: Holder): Int { Hash.hash(a) }
 fn generic<a: Order>(x: a): Ordering { Order.compare(x, x) }
 fn inside(a: Holder): Ordering { generic(Some(a)) }";
+    let mut want = codebase(&[KEY, ORDER, held]).await;
+    let want = ns(&mut want, "main").await;
+
     let mut cb = codebase(&[KEY, held]).await;
     let before = ns(&mut cb, "main").await;
     let r = saved(&mut cb, "main", ORDER).await;
-    let todos: Vec<_> = r.todos.iter().map(|t| (t.name.as_str(), t.error.contains("Order"))).collect();
-    assert_eq!(todos, [("inside", true)]);
-    assert_eq!(before["held"], ns(&mut cb, "main").await["held"]);
-    // With an impl for the type itself there is one again.
+    assert!(r.todos.is_empty());
+    let now = ns(&mut cb, "main").await;
+    assert_ne!(before["inside"], now["inside"]);
+    assert_eq!(now, want);
+    replays(&mut cb, "main").await;
+
+    // It moves with the impl, and then to one of the type itself.
+    let r = saved(&mut cb, "main", "impl Order<Key> { fn compare(a: Key, b: Key): Ordering { Order.compare(a.n, b.n) } }").await;
+    assert!(r.todos.is_empty());
+    let other = ns(&mut cb, "main").await;
+    assert_ne!(now["inside"], other["inside"]);
     let r = saved(&mut cb, "main", "impl Order<Holder> { fn compare(a: Holder, b: Holder): Ordering { Order.compare(a.key, b.key) } }").await;
     assert!(r.todos.is_empty());
-    assert_ne!(before["inside"], ns(&mut cb, "main").await["inside"]);
+    let last = ns(&mut cb, "main").await;
+    assert_ne!(other["inside"], last["inside"]);
+    for n in ["held", "generic"] {
+        assert_eq!(before[n], last[n], "{n}");
+    }
+    replays(&mut cb, "main").await;
+
+    // By a merge, too.
+    for (here, there) in [(held, ORDER), (ORDER, held)] {
+        let mut cb = codebase(&[KEY]).await;
+        cb.fork("main", "x").await.unwrap();
+        saved(&mut cb, "main", here).await;
+        saved(&mut cb, "x", there).await;
+        assert!(cb.merge("x", "main", "agent:a").await.unwrap().todos.is_empty());
+        assert_eq!(ns(&mut cb, "main").await, want);
+        replays(&mut cb, "main").await;
+    }
 }
 
 #[tokio::test]

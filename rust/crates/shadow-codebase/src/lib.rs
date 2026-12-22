@@ -359,6 +359,9 @@ pub struct Codebase {
     whole: HashSet<String>,
     /// The last merges previewed, newest last: what was asked, and the answer.
     previews: Vec<(PreviewOf, Preview)>,
+    /// The time that changes are made at. Clocks differ, and one can give two changes the same
+    /// time, so nothing but the order of independent changes goes by it.
+    pub clock: fn() -> String,
 }
 
 /// What a preview depends on: the target's names, its head patch, and what would come in.
@@ -380,6 +383,7 @@ impl Codebase {
             typed: HashSet::new(),
             whole: HashSet::new(),
             previews: Vec::new(),
+            clock: edit::iso_now,
         };
         for (name, td) in &shadow_lang::core::tables().typedefs {
             cb.defs.insert(name.clone(), Arc::new(Def::Type(td.clone())));
@@ -758,10 +762,11 @@ impl Codebase {
     }
 
     /// Load what these definitions call directly, by hash or by a name in `ns` (and the types
-    /// those use), to check them.
-    pub(crate) async fn load_callees<'a, I: IntoIterator<Item = &'a TermDef>>(&mut self, ns: &NsMap, defs: I) -> CbResult<()> {
+    /// those use), to check them. Where one puts a handler of a built-in effect around anything,
+    /// the checker follows what runs inside (`shadow_lang::later`), so then all code they reach.
+    pub(crate) async fn load_callees<'a, I: IntoIterator<Item = &'a TermDef> + Clone>(&mut self, ns: &NsMap, defs: I) -> CbResult<()> {
         let mut want: IndexSet<String> = IndexSet::new();
-        for d in defs {
+        for d in defs.clone() {
             walk_expr(&d.body, &mut |e| match &e.k {
                 ExprKind::Ref { h, .. } => {
                     want.insert(h.clone());
@@ -777,7 +782,16 @@ impl Codebase {
                 }
             });
         }
-        self.load_shallow(want).await
+        self.load_shallow(&want).await?;
+        let called = |e: &shadow_core::ast::Expr| match &e.k {
+            ExprKind::Ref { h, .. } => self.term(h),
+            ExprKind::BRef { name, .. } => self.term(ns.get(name)?),
+            _ => None,
+        };
+        if defs.into_iter().any(|d| shadow_lang::later::has_handlers(d, &called)) {
+            self.preload(want).await?;
+        }
+        Ok(())
     }
 
     /// A stored definition by full hash or unique prefix (`#3fa2b1c0de` or `sh2_3fa2…`).

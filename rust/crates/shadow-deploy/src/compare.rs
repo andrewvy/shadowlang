@@ -373,7 +373,7 @@ impl Comparison {
             }
             names.push(x);
         }
-        Outline { names, follows, more_names: self.written.len() - some.len() }
+        Outline { names, follows, more_names: self.written.len() - some.len(), more_follows: 0 }
     }
 
     /// These names with their code; ones that don't differ are left out.
@@ -402,8 +402,48 @@ pub struct Outline {
     pub names: Vec<Entry>,
     /// Names that read the same and only use new versions.
     pub follows: Vec<String>,
-    /// Written names left out past MAX_OUTLINE.
+    /// Written names left out past MAX_OUTLINE, or by `fit`.
     pub more_names: usize,
+    /// Names left out of `follows` by `fit`.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub more_follows: usize,
+}
+
+impl Outline {
+    /// Leaves out what `most` bytes of JSON can't hold. The names come first, those past the limit
+    /// are only counted; followers get at most a tenth; code gets what is left, and a name whose
+    /// code doesn't fit goes without, like the ones past an outline's `room`.
+    pub fn fit(&mut self, most: usize) {
+        let mut some = most / 10;
+        let all = self.follows.len();
+        let kept = self.follows.iter().take_while(|n| take(&mut some, json_size(n))).count();
+        self.follows.truncate(kept);
+        self.more_follows += all - kept;
+        let mut left = most - (most / 10 - some);
+        let codes: Vec<_> = self.names.iter_mut().map(|n| n.code.take()).collect();
+        let kept = self.names.iter().take_while(|n| take(&mut left, json_size(n))).count();
+        self.names.truncate(kept);
+        self.more_names += codes.len() - kept;
+        for (n, code) in self.names.iter_mut().zip(codes) {
+            n.code = code.filter(|c| take(&mut left, json_size(c)));
+        }
+    }
+}
+
+/// Bytes a value takes in a JSON list.
+pub fn json_size<T: Serialize + ?Sized>(v: &T) -> usize {
+    serde_json::to_vec(v).map_or(0, |b| b.len() + 1)
+}
+
+/// Takes `n` from what is left, if there is that much.
+fn take(left: &mut usize, n: usize) -> bool {
+    let fits = n <= *left;
+    *left -= if fits { n } else { 0 };
+    fits
+}
+
+pub(crate) fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// One name of an outline: what to know about it, and its code when it was asked for.

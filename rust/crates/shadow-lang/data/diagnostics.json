@@ -284,7 +284,7 @@
    "S0323",
    {
     "title": "impl does not match its trait",
-    "text": "An impl gives exactly the trait's methods, each with the trait's signature where the trait's type parameter is the impl's type. Builtin types already have the builtin traits, and a type that contains a type with its own impl needs its own impl too, so that every use agrees.",
+    "text": "An impl gives exactly the trait's methods, each with the trait's signature where the trait's type parameter is the impl's type. Builtin types already have the builtin traits. A type without an impl of its own gets those from its structure, with the impls of the types inside. It needs its own when that has no end: when the trait of the type is made with another one that is made with it, or the type is inside itself with ever larger arguments.",
     "next": "make the impl's methods match the trait's, as the label says"
    }
   ],
@@ -374,6 +374,14 @@
     "title": "a `Task` call that can't work here",
     "text": "`Task.both`, `Task.all`, `Task.map` and the others run the functions they are given as branches, at the same time. A handler around the call would answer the branches in an order that depends on timing, and so would the state it keeps. So a branch handles its own effects itself:\n\n    effect Ask { fn ask(): Int }\n\n    handle Task.both(fn() => Ask.ask(), fn() => 2) with Ask { ask() => resume(40) }     // S0336\n    Task.both(fn() => handle Ask.ask() with Ask { ask() => resume(40) }, fn() => 2)\n\nAn operation that returns `Never`, such as `Fail.fail`, may leave its branch: it ends the whole call, so a `catch` or a `handle` around the call works.\n\nA workflow can't use `Task.race` or `Task.timeout`. Which branch finishes first depends on timing, and a workflow runs its code again after each wait and has to take the same path every time.",
     "next": "handle the effect inside the function you give to `Task`; in a workflow, use `Durable.wait` with a time limit or `Durable.all`"
+   }
+  ],
+  [
+   "S0337",
+   {
+    "title": "a handler that has ended too soon",
+    "text": "Some functions run after the call that they are given to has ended: the body of `Response.stream`, what a socket or a live view runs, the work of `Sub.task`, and a route's handlers, guards and layers. A `catch` or a `handle` around that call has ended by then too, so it answers nothing that they perform. Put it inside the function:\n\n    catch(fn() => Response.stream(200, \"text/csv\", writeRows))          // S0337\n    Response.stream(200, \"text/csv\", fn() => match catch(writeRows) {\n      Ok(_) => (),\n      Err(problem) => Stream.write(problem),\n    })\n\nThe same goes for a handler that wraps a built-in effect such as `Db`. A function that runs later would go past it, straight to the environment, and a handler may be there to keep each customer's rows apart:\n\n    forCustomer(id, fn() => Response.stream(200, \"text/csv\", writeRows))          // S0337\n    Response.stream(200, \"text/csv\", fn() => forCustomer(id, writeRows))\n\nNor does a layer with a handler of its own (`forCustomer(id, fn() => next(req))`) cover what its routes run later. Leave such a route out of the layer, and put the handler inside its function.\n\nA job or a workflow is a run of its own. A handler of `Db` around the call that starts one is not meant for it, so that is no error.",
+    "next": "put the `catch` or the `handle` inside the function that runs later"
    }
   ],
   [

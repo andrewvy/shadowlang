@@ -18,18 +18,20 @@
 use crate::atomic::{Atomic, Transaction};
 use crate::builtins;
 use crate::regions::{HNode, Handlers, Mark};
+use crate::structural::structural_dict;
 use crate::value::*;
 use indexmap::IndexMap;
 use shadow_core::ast::{Def, Expr, ExprKind, HandleClause, Pat, TermDef, Type, TypeDef};
 use shadow_core::error::ShadowError;
 use shadow_core::hash::short_hash;
-use shadow_lang::core::{builtin_typedef, effect_of_op, grant_covers, is_builtin_typedef, is_effect_op, map_type};
+use shadow_lang::core::{DerivedDict, FieldTypes, builtin_typedef, effect_of_op, flat_bounds, grant_covers, is_builtin_typedef, is_effect_op, table_core};
 use shadow_lang::regions::Edge;
 use shadow_lang::resolve::js_cmp;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 pub type Error = Box<ShadowError>;
@@ -201,10 +203,10 @@ pub(crate) struct Frame {
     pub(crate) owner: Option<Arc<Def>>,
 }
 
-/// An installed handler of a local effect.
+/// An installed handler of an effect.
 pub(crate) struct Handler {
-    eff: String,
-    id: u64,
+    pub(crate) eff: String,
+    pub(crate) id: u64,
     /// The `handle` expression, for its clauses.
     handle: Option<ExprRef>,
     env: Env,
@@ -216,6 +218,17 @@ pub(crate) struct Handler {
     /// The rest of each clause that resumed with `let rest = resume(v); ...`, innermost last: they
     /// run once the handled body is done, each given what the one after it ended with.
     afters: RefCell<Vec<(ExprRef, Env)>>,
+}
+
+impl Handler {
+    /// The operations it has clauses for.
+    pub(crate) fn ops(&self) -> impl Iterator<Item = &String> {
+        let clauses = match self.handle.as_ref().map(|e| &e.get().k) {
+            Some(ExprKind::Handle { ops, .. }) => &ops[..],
+            _ => &[],
+        };
+        clauses.iter().map(|c| &c.op)
+    }
 }
 
 /// What a `Task` branch is waiting on while it is suspended (see task.rs): whether it may be
@@ -403,7 +416,7 @@ impl Runtime {
             shapes: RefCell::new(CodeMap::default()),
             jets: true,
             no_dicts: Arc::from(Vec::new()),
-            next_id: Cell::new(1),
+            next_id: Cell::new(0),
             keeps_time: false,
             memory_limit: None,
             deadline: Cell::new(None),
@@ -732,8 +745,8 @@ impl Runtime {
             return format!("req-{}", self.request_ids.get());
         }
         use sha2::Digest;
-        static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let n = COUNT.fetch_add(1, Ordering::Relaxed);
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
         let seed = format!("{now}:{n}:{}:{:p}", std::process::id(), &COUNT);
         hex::encode(&sha2::Sha256::digest(seed.as_bytes())[..12])
@@ -790,7 +803,13 @@ impl Runtime {
         match &e.k {
             ExprKind::Dict { i } => return Ok(fr.dicts.get(*i as usize).cloned().unwrap_or_default()),
             ExprKind::Derive { trait_, ty, d } => {
-                let ds = self.dicts(d, env, fr)?;
+                let parts = DerivedDict::of(d);
+                let mut ds = self.dicts(parts.params, env, fr)?;
+                for o in parts.others {
+                    if let ExprKind::Derive { d, .. } = &o.k {
+                        ds.extend(self.dicts(d, env, fr)?);
+                    }
+                }
                 let node = e as *const Expr as usize;
                 if let Some((was, v)) = self.derived.borrow().get(&node)
                     && was.len() == ds.len()
@@ -798,40 +817,63 @@ impl Runtime {
                 {
                     return Ok(v.clone());
                 }
-                let Some(td) = builtin_typedef(trait_) else { return fail("runtime", format!("no builtin trait {trait_}")) };
-                let mut f = Fields::new();
                 // A Handler's dictionary has no methods; it carries the impls of Respond the
                 // handler's value answers through (the value, the Ok, the Err), so a router
                 // run in a test (Router.handle) answers as promote's route would.
                 // After them, one dictionary per parameter, for the extractors that fill it.
-                if trait_ == "Handler" {
+                let v = if trait_ == "Handler" {
                     let n = ds.len().min(3);
+                    let mut f = Fields::new();
                     f.insert("answers".into(), Value::list(ds[..n].to_vec()));
                     f.insert("extractors".into(), Value::list(ds[n..].to_vec()));
-                }
-                for (m, _) in td.record.iter().flatten() {
-                    f.insert(m.as_str().into(), Value::Sd(Arc::new(Structural { trait_: trait_.clone(), m: m.clone(), ty: ty.clone(), dicts: ds.clone() })));
-                }
-                let v = Value::rec(f);
+                    Value::rec(f)
+                } else {
+                    let impls = parts.impls.iter().map(|i| self.impl_inside(i, fr)).collect::<R<_>>()?;
+                    let others = parts.others.iter().zip(&ds[parts.params.len()..]).filter_map(|(o, v)| match &o.k {
+                        ExprKind::Derive { trait_, ty, .. } => Some((trait_.clone(), ty.clone(), v.clone())),
+                        _ => None,
+                    });
+                    let with = With { params: ds[..parts.params.len()].to_vec(), impls, others: others.collect() };
+                    structural_dict(trait_, ty, &Arc::new(with))?
+                };
                 self.derived.borrow_mut().insert(node, (ds, v.clone()));
                 return Ok(v);
             }
             _ => {}
         }
-        let key = match &e.k {
-            ExprKind::Ref { h, d: None } => Some(h.clone()),
-            _ => None,
-        };
-        if let Some(k) = &key
-            && let Some(v) = self.impl_cache.borrow().get(k)
-        {
-            return Ok(v.clone());
+        if let ExprKind::Ref { h, d: None } = &e.k {
+            return self.impl_dict(h, vec![]);
         }
         let f = self.eval(e, env, fr)?;
-        let v = self.apply(&f, vec![])?;
-        if let Some(k) = key {
-            self.impl_cache.borrow_mut().insert(k, v.clone());
+        self.apply(&f, vec![])
+    }
+
+    /// An impl that a structural dictionary uses for a type inside its own: what it is for.
+    fn impl_inside(&self, e: &Expr, fr: &Frame) -> R<Impl> {
+        let h = match &e.k {
+            ExprKind::Ref { h, .. } => h.clone(),
+            ExprKind::CRef { i, .. } => format!("{}.{i}", fr.comp),
+            _ => return fail("runtime", "not an impl"),
+        };
+        let d = self.defs.get(&h)?;
+        let Some(TermDef { sig: Type::Fn { ret, .. }, tparams, .. }) = d.as_term() else {
+            return fail("runtime", format!("{} is not an impl", short_hash(&h)));
+        };
+        let Type::Named { args: Some(head), .. } = &**ret else { return fail("runtime", format!("{} is not an impl", short_hash(&h))) };
+        let bounds = flat_bounds(tparams.as_deref()).into_iter().map(|(i, t)| (i as u32, t)).collect();
+        Ok(Impl { head: head.first().cloned().unwrap_or(Type::Unit), bounds, h })
+    }
+
+    /// The dictionary that the impl `h` makes from those it needs.
+    pub(crate) fn impl_dict(&self, h: &str, needs: Vec<Value>) -> R<Value> {
+        if !needs.is_empty() {
+            return self.apply(&Value::Fn(Arc::new(FnVal { h: h.to_string(), dicts: Some(needs) })), vec![]);
         }
+        if let Some(v) = self.impl_cache.borrow().get(h) {
+            return Ok(v.clone());
+        }
+        let v = self.apply(&Value::fn_ref(h), vec![])?;
+        self.impl_cache.borrow_mut().insert(h.to_string(), v.clone());
         Ok(v)
     }
 
@@ -1109,7 +1151,7 @@ impl Runtime {
             _ if op.starts_with("Jobs.enqueue") => Some("Db.write"),
             _ => table_core(op),
         };
-        self.wrapper_at(op).is_some() || core.is_some_and(|c| self.wrapper_at(c).is_some())
+        self.wrappers(op).next().is_some() || core.is_some_and(|c| self.wrappers(c).next().is_some())
     }
 
     /// A `Durable` operation outside a workflow: a test's handler may answer it; a server refuses it.
@@ -1157,7 +1199,7 @@ impl Runtime {
         }
         // A handler of Db.write may run its body again, or write nothing: what can't be undone
         // waits in a job, which goes in with its writes. (`allowed_here` checks `Table.atomic`.)
-        if irreversible(op) && self.wrapper_at("Db.write").is_some() {
+        if irreversible(op) && self.in_write_handler() {
             return fail(
                 "runtime",
                 format!(
@@ -1179,8 +1221,8 @@ impl Runtime {
         }
         // A handler in the program that wraps this effect (`handle ... with Db { get(k) => .. }`)
         // gets the operation first; inside its clause the operation goes on outwards.
-        if let Some((node, short)) = self.wrapper_checked(op)? {
-            return self.run_at(node, &short, args);
+        if let Some(node) = self.wrapper_checked(op, op)? {
+            return self.run_at(node, op, args);
         }
         let transaction = self.transaction();
         if let Some(a) = &transaction
@@ -1506,14 +1548,14 @@ impl Runtime {
                 &[("effect", &atom), ("op", op)],
             )));
         }
-        if irreversible(op) && self.wrapper_at("Db.write").is_some() {
+        if irreversible(op) && self.in_write_handler() {
             return fail(
                 "runtime",
                 format!("{op} ran inside a handler of Db.write, which may run its body again or write nothing: queue a job that does it instead"),
             );
         }
-        if let Some((node, short)) = self.wrapper_checked(op)? {
-            return self.run_at(node, &short, args);
+        if let Some(node) = self.wrapper_checked(op, op)? {
+            return self.run_at(node, op, args);
         }
         let (origin, req, shown) = self.outbound(op, &args)?;
         let (start, step) = (args.get(2).cloned().unwrap_or_default(), args.get(3).cloned().unwrap_or_default());
@@ -1655,8 +1697,9 @@ impl Runtime {
     /// A job queued where a handler in the program wraps Db.write: one more change for that
     /// handler, to `JOBS_TABLE`, so the job is queued only if it writes it. None elsewhere.
     fn job_via_core(&self, op: &str, args: &[Value]) -> Option<R<Value>> {
-        self.wrapper_at("Db.write")?;
+        let around = self.wrapper_checked(op, "Db.write").transpose()?;
         Some((|| -> R<Value> {
+            around?;
             let (id, body) = job_entry(op, args)?;
             self.queued.borrow_mut().insert((id.clone(), body.clone()), (op.to_string(), args.to_vec()));
             let mut fs = crate::value::Fields::new();
@@ -1737,13 +1780,11 @@ impl Runtime {
     /// wraps that one; None otherwise (the operation goes to the environment as it is).
     fn table_via_core(&self, op: &str, core: &str, args: &[Value]) -> Option<R<Value>> {
         let read = core == "Db.read";
-        if let Err(e) = self.wrapper_checked(core) {
-            return Some(Err(e));
-        }
-        self.wrapper_for(core)?;
+        let around = self.wrapper_checked(op, core).transpose()?;
         let t = args.first().cloned().unwrap_or_default();
         let arg = |i: usize| args.get(i).cloned().unwrap_or_default();
         Some((|| -> R<Value> {
+            around?;
             if read {
                 let held = self.table_def(&t)?;
                 let Def::Table(d) = &*held else { return fail("runtime", "expected a table") };
@@ -1815,8 +1856,13 @@ impl Runtime {
         })())
     }
 
+    /// An id that no other handler has, in this run or any other: a function that is kept for
+    /// later knows the handlers it was given under by these (regions.rs).
     fn fresh_id(&self) -> u64 {
+        const BLOCK: u64 = 1024;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = self.next_id.get();
+        let id = if id.is_multiple_of(BLOCK) { NEXT.fetch_add(BLOCK, Ordering::Relaxed) } else { id };
         self.next_id.set(id + 1);
         id
     }
@@ -1842,7 +1888,7 @@ impl Runtime {
             outside = outside || boundary.as_ref().is_some_and(|b| Rc::ptr_eq(b, &node));
             match (&node.what, &past) {
                 (Mark::Handler(h), None) if h.eff == eff => return Some((node.clone(), outside)),
-                (Mark::Leave { entry, by }, None) if !by.names(eff) => past = Some(entry.clone()),
+                (Mark::Leave { entry, by }, None) if !by.names.iter().any(|n| n == eff) => past = Some(entry.clone()),
                 (Mark::Enter(_), Some(p)) if Rc::ptr_eq(p, &node) => past = None,
                 _ => {}
             }
@@ -1890,58 +1936,46 @@ impl Runtime {
         })
     }
 
-    /// The innermost handler that wraps the granted effect `op` belongs to with a clause for it.
-    fn wrapper_for(&self, op: &str) -> Option<(Rc<HNode>, String)> {
-        self.wrapper_at(op).map(|(node, short, _)| (node, short))
-    }
-
-    /// The innermost handler wrapping `op`, and whether it is past the handlers a `Task` branch
-    /// started with (outside the branch).
-    fn wrapper_at(&self, op: &str) -> Option<(Rc<HNode>, String, bool)> {
-        let n = self.handlers.borrow().clone()?;
-        let (eff, short) = op.split_once('.')?;
+    /// The handlers in the program that wrap the granted effect `op` belongs to with a clause for
+    /// it, innermost first, and whether each is past the handlers a `Task` branch started with
+    /// (outside the branch). Those that have ended are among them (`HNode::ended`). No other mark
+    /// counts here: a handler around a granted effect sees all its body performs.
+    fn wrappers<'a>(&self, op: &'a str) -> impl Iterator<Item = (Rc<HNode>, bool)> + use<'a> {
         let boundary = if self.in_branch.get() { self.boundary.borrow().clone() } else { None };
         let mut outside = false;
-        let mut n = Some(n);
-        while let Some(node) = n {
-            if let Some(b) = &boundary
-                && Rc::ptr_eq(b, &node)
-            {
-                outside = true;
-            }
-            // Marks don't count here: a handler around a granted effect sees all its body performs.
-            if let Some(h) = node.handler()
-                && !h.native
-                && h.eff == eff
-                && let Some(href) = &h.handle
-                && let ExprKind::Handle { ops, .. } = &href.get().k
-                && ops.iter().any(|c| c.op == short)
-            {
-                return Some((node, short.to_string(), outside));
-            }
-            n = node.next.clone();
-        }
-        None
+        HNode::chain(self.handlers()).filter_map(move |node| {
+            outside = outside || boundary.as_ref().is_some_and(|b| Rc::ptr_eq(b, &node));
+            let (eff, short) = op.split_once('.')?;
+            node.answers(eff, short).then_some((node, outside))
+        })
     }
 
-    /// Like `wrapper_for`, refusing a wrapping handler outside the running `Task` branch: its
-    /// clauses (and their state) would see the branches' operations in an order that depends on timing.
-    fn wrapper_checked(&self, op: &str) -> R<Option<(Rc<HNode>, String)>> {
-        match self.wrapper_at(op) {
-            Some((_, _, true)) => fail(
+    /// Whether a handler of Db.write is around the running code.
+    fn in_write_handler(&self) -> bool {
+        self.wrappers("Db.write").any(|(node, _)| node.handler().is_some())
+    }
+
+    /// The innermost handler wrapping `op`, performed as the operation `core`. Not one that has
+    /// ended, nor one outside the running `Task` branch: its clauses (and their state) would see
+    /// the branches' operations in an order that depends on timing.
+    fn wrapper_checked(&self, op: &str, core: &str) -> R<Option<Rc<HNode>>> {
+        let Some((node, outside)) = self.wrappers(core).next() else { return Ok(None) };
+        node.ended(op)?;
+        if outside {
+            return fail(
                 "runtime",
                 format!(
-                    "{op} ran in a branch of a Task call but a handler around the Task call wraps it: handle it inside the branch, since what the handler sees would depend on timing"
+                    "{core} ran in a branch of a Task call but a handler around the Task call wraps it: handle it inside the branch, since what the handler sees would depend on timing"
                 ),
-            ),
-            Some((node, short, false)) => Ok(Some((node, short))),
-            None => Ok(None),
+            );
         }
+        Ok(Some(node))
     }
 
-    /// Run handler `node`'s clause for `op`, where its `handle` is.
+    /// Run handler `node`'s clause for `op` (or its short name), where its `handle` is.
     fn run_at(&self, node: Rc<HNode>, op: &str, args: Vec<Value>) -> R<Value> {
         let Some(h) = node.handler() else { return fail("runtime", "not a handler") };
+        let op = op.rsplit_once('.').map_or(op, |(_, short)| short);
         // The clause runs where the `handle` is: its own effects go to the handlers around it.
         let prev = self.handlers.replace(node.next.clone());
         let r = self.run_clause(h, op, args);
@@ -2338,7 +2372,7 @@ impl Runtime {
                 _ => return fail("runtime", format!("{} is not a type", short_hash(h))),
             },
         };
-        let s = Rc::new(Shape { args: args.to_vec(), fields: field_types(&td, h, args), td });
+        let s = Rc::new(Shape { args: args.to_vec(), fields: FieldTypes::of(&td, h, args), td });
         self.shapes.borrow_mut().entry(h.to_string()).or_default().push(s.clone());
         Ok(s)
     }
@@ -2435,28 +2469,6 @@ impl Shape {
             Some((_, ts)) => Ok(ts),
             None => fail("runtime", format!("no variant {c}")),
         }
-    }
-}
-
-/// Field types of a value of named type h<args>, with the type's parameters replaced by args.
-pub(crate) struct FieldTypes {
-    pub record: Option<Vec<(String, Type)>>,
-    pub variants: Option<Vec<(String, Vec<Type>)>>,
-}
-
-fn field_types(td: &TypeDef, h: &str, args: &[Type]) -> FieldTypes {
-    let named = |args: &[Type]| Type::Named { h: h.into(), args: (!args.is_empty()).then(|| args.to_vec()) };
-    // The type inside itself has arguments of its own, as in `type Two<a, b> = { x: a, next: Option<Two<b, a>> }`.
-    let fix = |t: &Type| {
-        map_type(t.clone(), &mut |x| match x {
-            Type::Param { i } if (i as usize) < args.len() => args[i as usize].clone(),
-            Type::SelfRef { args: own } => named(own.as_deref().filter(|own| !own.is_empty()).unwrap_or(args)),
-            x => x,
-        })
-    };
-    FieldTypes {
-        record: td.record.as_ref().map(|r| r.iter().map(|(n, t)| (n.clone(), fix(t))).collect()),
-        variants: td.variants.as_ref().map(|vs| vs.iter().map(|(c, ts)| (c.clone(), ts.iter().map(fix).collect())).collect()),
     }
 }
 
@@ -2592,14 +2604,6 @@ fn same_dict(a: &Value, b: &Value) -> bool {
 /// A field path at run time: its names, outermost first.
 pub(crate) fn path_value(names: &[String]) -> Value {
     Value::list(names.iter().map(Value::text).collect())
-}
-
-/// The operation of the Db core that a table operation is to a handler of `Db` in the program.
-fn table_core(op: &str) -> Option<&'static str> {
-    match op {
-        "Table.get" | "Table.getMany" | "Table.keys" | "Table.rows" | "Table.count" | "Table.query" | "Table.queryCount" => Some("Db.read"),
-        _ => op.starts_with("Table.").then_some("Db.write"),
-    }
 }
 
 /// An effect that can't be undone, which a handler of Db.write must not perform (see perform_now).

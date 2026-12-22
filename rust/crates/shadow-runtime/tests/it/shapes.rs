@@ -76,6 +76,146 @@ fn within(): List<Bool> { [[Some(ctor(1))] == [Some(ctor(2))], [Some(ctor(1))] =
     );
 }
 
+/// A price is the same however many places it is written with; a day comes as text.
+const PRICE_AND_DAY: &str = r#"
+opaque type Price = { units: Int, places: Int } for price.of, price.cents, Eq.Price
+fn price.of(units: Int, places: Int): Price { Price { units: units, places: places } }
+fn price.cents(p: Price): Int { if p.places == 0 { p.units * 100 } else { if p.places == 1 { p.units * 10 } else { p.units } } }
+impl Eq<Price> { fn eq(a: Price, b: Price): Bool { price.cents(a) == price.cents(b) } }
+impl Order<Price> { fn compare(a: Price, b: Price): Ordering { Order.compare(price.cents(a), price.cents(b)) } }
+impl Hash<Price> { fn hash(a: Price): Int { price.cents(a) } }
+impl Show<Price> { fn show(p: Price): Text { "$" ++ Int.toText(price.cents(p)) } }
+impl Decode<Price> {
+  fn decode(j: Json): Result<Price, Text> { match Json.int(j) { Some(n) => Ok(price.of(n, 2)), None => Err("expected a price in cents") } }
+}
+
+opaque type Day = { n: Int } for day.of, day.n
+fn day.of(n: Int): Day { Day { n: n } }
+fn day.n(d: Day): Int { d.n }
+impl Eq<Day> { fn eq(a: Day, b: Day): Bool { day.n(a) == day.n(b) } }
+impl Order<Day> { fn compare(a: Day, b: Day): Ordering { Order.compare(day.n(b), day.n(a)) } }
+impl Hash<Day> { fn hash(a: Day): Int { day.n(a) } }
+impl Show<Day> { fn show(d: Day): Text { "day " ++ Int.toText(day.n(d)) } }
+impl Decode<Day> {
+  fn decode(j: Json): Result<Day, Text> {
+    match Json.text(j) {
+      Some(t) => match Text.toInt(t) { Some(n) => Ok(day.of(n)), None => Err("expected a day, found " ++ t) },
+      None => Err("expected a day as text"),
+    }
+  }
+}
+"#;
+
+#[test]
+fn a_derived_trait_uses_the_impls_of_the_types_inside() {
+    check(
+        &format!(
+            "{PRICE_AND_DAY}{}",
+            r#"
+type Room = Single | Double(Price)
+type Booking = { day: Day, price: Price, room: Room, extras: List<Price>, note: Option<Day> }
+fn booking(on: Int, units: Int, places: Int): Booking {
+  let p = price.of(units, places);
+  Booking { day: day.of(on), price: p, room: Double(p), extras: [p], note: Some(day.of(on)) }
+}
+
+fn shown(): Text { Show.show(booking(3, 35, 1)) }
+fn equal(): List<Bool> { [Eq.eq(booking(3, 35, 1), booking(3, 350, 2)), Eq.eq(booking(3, 35, 1), booking(3, 36, 1)), Eq.eq([booking(1, 1, 0)], [booking(1, 100, 2)])] }
+fn hashed(): Bool { Hash.hash(booking(3, 35, 1)) == Hash.hash(booking(3, 350, 2)) }
+// The later day comes first.
+fn sorted(): List<Int> { List.sort([booking(1, 2, 0), booking(3, 1, 0), booking(1, 15, 1)]) |> List.map(fn(b) => price.cents(b.price)) }
+
+fn read(t: Text): Text {
+  let found: Result<List<Booking>, HttpError> = Json.decode(Option.withDefault(Json.parse(t), Json.from(0)));
+  match found { Ok(v) => Show.show(v), Err(e) => e.message }
+}
+fn right(): Text { read("[{\"day\": \"7\", \"price\": 350, \"room\": {\"tag\": \"Double\", \"values\": [100]}, \"extras\": [1, 2]}]") }
+fn wrong(): Text { read("[{\"day\": \"7\", \"price\": 350, \"room\": \"Single\", \"extras\": [1, \"2\"]}]") }
+fn wrongDay(): Text { read("[{\"day\": \"soon\", \"price\": 350, \"room\": \"Single\", \"extras\": []}]") }
+"#
+        ),
+        &[
+            ("shown", r#""Booking { day: day 3, extras: [$350], note: Some(day 3), price: $350, room: Double($350) }""#),
+            ("equal", "[true, false, true]"),
+            ("hashed", "true"),
+            ("sorted", "[100, 150, 200]"),
+            ("right", r#""[Booking { day: day 7, extras: [$1, $2], note: None, price: $350, room: Double($100) }]""#),
+            ("wrong", r#""[0].extras[1]: expected a price in cents""#),
+            ("wrongDay", r#""[0].day: expected a day, found soon""#),
+        ],
+    );
+}
+
+#[test]
+fn a_derived_trait_follows_impls_through_generic_and_recursive_types() {
+    check(
+        &format!(
+            "{PRICE_AND_DAY}{}",
+            r#"
+// The same items in any order are the same bag.
+opaque type Bag<a> = { items: List<a> } for bag.of, bag.items
+fn bag.of<a>(items: List<a>): Bag<a> { Bag { items: items } }
+fn bag.items<a>(b: Bag<a>): List<a> { b.items }
+fn bag.inside<a: Eq>(xs: List<a>, ys: List<a>): Bool { List.length(List.filter(xs, fn(x) => List.length(List.filter(ys, fn(y) => Eq.eq(x, y))) == 0)) == 0 }
+impl<a: Eq> Eq<Bag<a>> { fn eq(x: Bag<a>, y: Bag<a>): Bool { bag.inside(bag.items(x), bag.items(y)) && bag.inside(bag.items(y), bag.items(x)) } }
+impl<a: Show> Show<Bag<a>> { fn show(b: Bag<a>): Text { "Bag" ++ Show.show(bag.items(b)) } }
+impl<a: Order> Order<Bag<a>> { fn compare(x: Bag<a>, y: Bag<a>): Ordering { Order.compare(bag.items(x), bag.items(y)) } }
+// Reading a bag puts its items in order.
+impl<a: Decode + Order> Decode<Bag<a>> {
+  fn decode(j: Json): Result<Bag<a>, Text> { let r: Result<List<a>, Text> = Decode.decode(j); Ok(bag.of(List.sort(r?))) }
+}
+
+// A type inside itself, by way of a bag.
+type Tree = { name: Text, on: Day, kids: Bag<Tree> }
+fn leaf(name: Text): Tree { Tree { name: name, on: day.of(1), kids: bag.of([]) } }
+fn tree(kids: List<Tree>): Tree { Tree { name: "top", on: day.of(2), kids: bag.of(kids) } }
+fn trees(): List<Bool> { [Eq.eq(tree([leaf("a"), tree([leaf("b"), leaf("c")])]), tree([tree([leaf("c"), leaf("b")]), leaf("a")])), Eq.eq(tree([leaf("a")]), tree([leaf("b")]))] }
+fn shownTree(): Text { Show.show(tree([leaf("a")])) }
+
+// Generic code, with a type of its own around the parameter and an impl beside it.
+type Page<a> = { items: Bag<a>, first: Option<a>, at: Day }
+fn page<a>(items: List<a>): Page<a> { Page { items: bag.of(items), first: List.get(items, 0), at: day.of(5) } }
+fn same<a: Eq>(x: Page<a>, y: Page<a>): Bool { Eq.eq(x, y) }
+fn pages(): List<Bool> { [
+  same(page([price.of(1, 0), price.of(2, 0)]), page([price.of(100, 2), price.of(20, 1)])),
+  same(page([1, 2]), page([2, 1])),
+  same(page([page([1, 2, 3])]), page([page([1, 3, 2])])),
+] }
+fn showPage<a: Show>(p: Page<a>): Text { Show.show(p) }
+fn shownPages(): List<Text> { [showPage(page([price.of(1, 0)])), showPage(page([page([true])]))] }
+
+fn decodePage<a: Decode + Order>(j: Json): Result<Page<a>, HttpError> { Json.decode(j) }
+fn read(t: Text): Json { Option.withDefault(Json.parse(t), Json.from(0)) }
+fn readPrices(): Text { let p: Result<Page<Price>, HttpError> = decodePage(read("{\"items\": [3, 1, 2], \"at\": \"4\"}")); match p { Ok(p) => Show.show(p), Err(e) => e.message } }
+fn readTree(): Text {
+  let p: Result<List<Page<Day>>, HttpError> = Json.decode(read("[{\"items\": [\"1\", \"9\"], \"first\": \"2\", \"at\": \"4\"}]"));
+  match p { Ok(p) => Show.show(p), Err(e) => e.message }
+}
+fn misread(): Text { let p: Result<Page<Page<Price>>, HttpError> = Json.decode(read("{\"items\": [], \"first\": {\"items\": [1, \"x\"], \"at\": \"4\"}, \"at\": \"4\"}")); match p { Ok(p) => Show.show(p), Err(e) => e.message } }
+
+// An impl for one use of a generic type.
+type Two<a, b> = { a: a, b: b }
+impl Show<Two<Text, Int>> { fn show(t: Two<Text, Int>): Text { "named " ++ t.a } }
+type Both = { x: Two<Text, Int>, y: Two<Int, Int> }
+fn both(): Text { Show.show(Both { x: Two { a: "n", b: 1 }, y: Two { a: 2, b: 3 } }) }
+"#
+        ),
+        &[
+            ("trees", "[true, false]"),
+            ("shownTree", r#""Tree { kids: Bag[Tree { kids: Bag[], name: \"a\", on: day 1 }], name: \"top\", on: day 2 }""#),
+            ("pages", "[true, false, true]"),
+            (
+                "shownPages",
+                r#"["Page { at: day 5, first: Some($100), items: Bag[$100] }", "Page { at: day 5, first: Some(Page { at: day 5, first: Some(true), items: Bag[true] }), items: Bag[Page { at: day 5, first: Some(true), items: Bag[true] }] }"]"#,
+            ),
+            ("readPrices", r#""Page { at: day 4, first: None, items: Bag[$1, $2, $3] }""#),
+            ("readTree", r#""[Page { at: day 4, first: Some(day 2), items: Bag[day 9, day 1] }]""#),
+            ("misread", r#""first.items: [1]: expected a price in cents""#),
+            ("both", r#""Both { x: named n, y: Two { a: 2, b: 3 } }""#),
+        ],
+    );
+}
+
 #[test]
 fn a_record_literal_runs_its_fields_as_they_are_written() {
     check(
