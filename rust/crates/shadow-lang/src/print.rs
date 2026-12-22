@@ -352,11 +352,17 @@ fn print_type_def(name: &str, d: &TypeDef, names: &dyn Names) -> String {
         return format!("asset {name} = {}", lit_text(&Value::String(format!("sha256:{}", a.sha256))));
     }
     let tps: Vec<String> = d.params.clone().unwrap_or_default();
-    let head = format!("type {name}{}", print_tparams(&tps, None, None));
+    // Who may see inside is part of the type: printed without it, the type would be read back open.
+    let (opaque, friends) = match d.opaque.as_deref() {
+        None => ("", String::new()),
+        Some([]) => ("opaque ", String::new()),
+        Some(names) => ("opaque ", format!(" for {}", names.join(", "))),
+    };
+    let head = format!("{opaque}type {name}{}", print_tparams(&tps, None, None));
     if let Some(rec) = &d.record {
         let fs: Vec<String> =
             rec.iter().map(|(f, t)| format!("  {f}: {}{}", print_type(t, names, Some(name), &tps), lab(d.labels.as_ref().and_then(|l| l.get(f))))).collect();
-        return format!("{head} = {{\n{}\n}}", fs.join(",\n"));
+        return format!("{head} = {{\n{}\n}}{friends}", fs.join(",\n"));
     }
     let vs: Vec<String> = d
         .variants
@@ -366,7 +372,7 @@ fn print_type_def(name: &str, d: &TypeDef, names: &dyn Names) -> String {
             if ts.is_empty() { c.clone() } else { format!("{c}({})", ts.iter().map(|t| print_type(t, names, Some(name), &tps)).collect::<Vec<_>>().join(", ")) }
         })
         .collect();
-    format!("{head} =\n  | {}", vs.join("\n  | "))
+    format!("{head} =\n  | {}{friends}", vs.join("\n  | "))
 }
 
 /// The last type parameter, when it is only ever an argument of Html/Attribute in the signature, with no bounds.
