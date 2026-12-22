@@ -8,13 +8,14 @@ use shadow_codebase::{Codebase, EditRequest};
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_runtime::background as bg;
+use shadow_runtime::durable::signal_parts;
 use shadow_server::{ServeOptions, Server, serve};
 use shadow_store::{MemoryStore, ObjectStore};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const V1: &str = r#"
-fn approved(): Signal<Bool> { Signal.called("approved") }
+signal approved: Bool
 
 origin mail = "http://127.0.0.1:PORT"
 
@@ -23,7 +24,7 @@ fn onboard(id: Text): Text / {Db, Net<mail>, Durable} {
   Http.send(mail, Request.new("POST", "/send", id ++ ": welcome"));
   Durable.sleep(300);
   Db.put("slept-" ++ id, "yes");
-  match Durable.wait(approved(), 60000) {
+  match Durable.wait(approved, 60000) {
     Some(true) => {
       Http.send(mail, Request.new("POST", "/send", id ++ ": activated"));
       Db.put("done-" ++ id, "v1");
@@ -40,7 +41,7 @@ fn begin(id: Text, body: Text): Response / {Db, Net<mail>, Workflows} {
 }
 
 fn approve(run: Text, body: Text): Response / {Workflows} {
-  if Workflows.signal(run, approved(), true) { Response.ok("sent") } else { Response.notFound("no such run") }
+  if Workflows.signal(run, approved, true) { Response.ok("sent") } else { Response.notFound("no such run") }
 }
 
 type Nest = End | In(Nest)
@@ -180,6 +181,7 @@ struct Fx {
     store: Arc<dyn ObjectStore>,
     envs: Environments,
     servers: Vec<Server>,
+    logs: Arc<Mutex<Vec<String>>>,
     _dir: tempfile::TempDir,
 }
 
@@ -208,7 +210,7 @@ async fn setup(n: usize) -> Fx {
             serve(Codebase::new(store.clone()), server_envs, "prod", opts, Arc::new(move |m: &str| l2.lock().unwrap().push(m.to_string()))).await.unwrap(),
         );
     }
-    Fx { api, store, envs, servers, _dir: dir }
+    Fx { api, store, envs, servers, logs, _dir: dir }
 }
 
 async fn kv(store: &Arc<dyn ObjectStore>, k: &str) -> Option<String> {
@@ -244,7 +246,8 @@ async fn a_workflow_sleeps_waits_for_a_signal_and_finishes_once() {
     // It sleeps 300 ms, then waits for the signal.
     until(|| async { kv(&fx.store, "slept-ann").await }).await;
     let s = until(|| async { Some(state(&fx, &run).await).filter(|s| s.state == "sleeping" && !s.waits.is_empty()) }).await;
-    assert_eq!(s.waits, vec![("approved".to_string(), 1)]);
+    assert_eq!(s.waits.len(), 1);
+    assert_eq!((signal_parts(&s.waits[0].0).0, s.waits[0].1), ("approved", 1));
     // Two servers ran it several times over (start, after the sleep): the welcome went once.
     assert_eq!(fx.api.sent().len(), 1, "{:?}", fx.api.sent());
 
@@ -325,6 +328,51 @@ async fn a_running_workflow_stays_on_the_code_it_started_on() {
     until(|| async { Some(state(&fx, &run2).await).filter(|s| s.state == "sleeping" && !s.waits.is_empty()) }).await;
     post(&fx.servers[0], &format!("/approve/{run2}")).await;
     assert_eq!(until(|| async { kv(&fx.store, "done-cy").await }).await, "v2");
+    for s in fx.servers {
+        s.stop().await;
+    }
+}
+
+/// What is sent with a signal has the type that the code which waits for it was written with. When a
+/// new version declares it with another type, that is another signal, also under the same name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_signal_with_another_type_is_another_signal() {
+    let mut fx = setup(1).await;
+    let waits = async |fx: &Fx, run: &str| until(|| async { Some(state(fx, run).await).filter(|s| s.state == "sleeping" && !s.waits.is_empty()) }).await;
+    let promote = async |fx: &mut Fx, source: &str| {
+        let h = edit(&mut fx.envs, source).await;
+        fx.envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    };
+    let (_, old) = post(&fx.servers[0], "/begin/dee").await;
+    waits(&fx, &old).await;
+
+    let v1 = v1(&fx.api);
+    let v2 = v1
+        .replace("signal approved: Bool", "type Yes = { by: Text }\nsignal approved: Yes")
+        .replace("Some(true) =>", "Some(yes) =>")
+        .replace("Db.put(\"done-\" ++ id, \"v1\")", "Db.put(\"done-\" ++ id, yes.by)")
+        .replace("Workflows.signal(run, approved, true)", "Workflows.signal(run, approved, Yes { by: \"eve\" })");
+    let ns = fx.envs.cb.ns_hash_of("main").await.unwrap();
+    let declared = fx.envs.cb.get_ns(&ns).await.unwrap()["approved"].clone();
+    promote(&mut fx, &v2).await;
+    // The run that started before isn't sent it, and the server says why.
+    assert_eq!(post(&fx.servers[0], &format!("/approve/{old}")).await.0, 404);
+    let said = fx.logs.lock().unwrap().iter().any(|l| l.contains(&format!("workflow {old} can't take the signal approved")));
+    assert!(said, "{:?}", fx.logs.lock().unwrap());
+    // One on the new code is.
+    let (_, new) = post(&fx.servers[0], "/begin/eli").await;
+    waits(&fx, &new).await;
+    assert_eq!(post(&fx.servers[0], &format!("/approve/{new}")).await.0, 200);
+    assert_eq!(until(|| async { kv(&fx.store, "done-eli").await }).await, "eve");
+
+    // The signal it had, named again, still reaches the old run.
+    let req = EditRequest { renames: vec![(declared, "approvedV1".into())], author: "agent:a".into(), intent: "x".into(), ..Default::default() };
+    fx.envs.cb.edit("main", &req).await.unwrap();
+    promote(&mut fx, "fn approve(run: Text, body: Text): Response / {Workflows} {\n  let sent = Workflows.signal(run, approved, Yes { by: \"eve\" }) || Workflows.signal(run, approvedV1, true);\n  if sent { Response.ok(\"sent\") } else { Response.notFound(\"no such run\") }\n}").await;
+    assert_eq!(state(&fx, &old).await.state, "sleeping");
+    assert_eq!(post(&fx.servers[0], &format!("/approve/{old}")).await.0, 200);
+    assert_eq!(until(|| async { kv(&fx.store, "done-dee").await }).await, "v1");
     for s in fx.servers {
         s.stop().await;
     }

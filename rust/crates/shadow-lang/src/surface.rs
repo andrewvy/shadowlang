@@ -374,6 +374,9 @@ pub enum Decl {
         /// `"sha256:<hex>"` for an asset already in the code store.
         #[serde(skip_serializing_if = "Option::is_none")]
         asset: Option<String>,
+        /// `signal approved: Bool`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        signal: Option<SType>,
         pos: Pos,
     },
     #[serde(rename = "test")]

@@ -545,7 +545,7 @@ fn labelled(t: &Type, env: &dyn TypeEnv) -> bool {
                 continue;
             };
             any |= td.labels.is_some();
-            let parts = td.record.iter().flatten().map(|(_, t)| t).chain(td.variants.iter().flatten().flat_map(|(_, ts)| ts));
+            let parts = td.record.iter().flatten().map(|(_, t)| t).chain(td.variants.iter().flatten().flat_map(|(_, ts)| ts)).chain(&td.signal);
             for t in parts {
                 walk_type(t, &mut |t| {
                     if let Type::Named { h, .. } = t
@@ -808,6 +808,7 @@ impl<'a> Walk<'a> {
             | ExprKind::Derive { .. }
             | ExprKind::Origin { .. }
             | ExprKind::Asset { .. }
+            | ExprKind::Signal { .. }
             | ExprKind::Hole { .. } => Value::default(),
             ExprKind::Lam { params, body } => self.lambda(params, body, locals)?,
             ExprKind::Let { value, t, body, .. } => {

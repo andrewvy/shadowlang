@@ -29,6 +29,13 @@ fn keywords_texts_and_names_are_marked() {
 }
 
 #[test]
+fn signal_and_asset_open_a_declaration_only_before_its_name() {
+    assert_eq!(marks("signal shop.paid: Int"), ["k:signal", "b:Int"]);
+    assert_eq!(marks("asset logo = \"ui/logo.png\""), ["k:asset", "s:\"ui/logo.png\""]);
+    assert_eq!(marks("fn f(signal: Int): Int { signal + 1 }"), ["k:fn", "b:Int", "b:Int"]);
+}
+
+#[test]
 fn a_name_the_source_binds_is_not_the_definition_called_the_same() {
     // A parameter, a `let`, a pattern and a field label called `total`, and a field read.
     assert_eq!(marks("fn f(total: Int): Int { total + 1 }"), ["k:fn", "b:Int", "b:Int"]);

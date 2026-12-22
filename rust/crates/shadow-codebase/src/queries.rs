@@ -11,7 +11,7 @@ use serde_json::{Map, json};
 use shadow_core::ast::{Def, ExprKind, StoredDef};
 use shadow_core::error::{DiagParts, Help};
 use shadow_core::{nested, short_hash};
-use shadow_lang::core::{direct_deps, walk_expr};
+use shadow_lang::core::{direct_deps, signal_type, walk_expr};
 use shadow_lang::lint::{LintConfig, LintEnv, LintReport, apply_levels, lint_recursion, lint_term, lint_type};
 use shadow_lang::print::{Names, print_effect, print_sig, print_type};
 use shadow_lang::resolve::suggest;
@@ -285,7 +285,7 @@ impl Codebase {
     fn listed_row(&self, names: &dyn Names, name: &str, hash: &str) -> Listed {
         let d = self.def(hash);
         let sig = match &*d {
-            Def::Type(_) => String::new(),
+            Def::Type(t) => t.signal.as_ref().map(|t| print_type(&signal_type(t), names, None, &[])).unwrap_or_default(),
             Def::Table(t) => print_type(&table_type(&t.key, &t.row), names, None, &[]),
             Def::Lib(l) => format!("{} {}", l.name, l.version),
             Def::Fn(t) | Def::Test(t) => print_sig(t, names),

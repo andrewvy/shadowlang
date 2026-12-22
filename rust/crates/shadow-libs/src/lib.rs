@@ -747,8 +747,8 @@ pub fn exports_of(cb: &Codebase, ns: &NsMap, public: Option<&BTreeSet<String>>) 
 }
 
 /// The library's own types an export's type mentions that it does not export.
-/// The types an export shows its callers: a function's signature, or a type's fields and
-/// constructor arguments (an opaque type shows none).
+/// The types an export shows its callers: a function's signature, a type's fields and
+/// constructor arguments (an opaque type shows none), or what is sent with a signal.
 pub fn api_types(d: &Def) -> Vec<shadow_core::ast::Type> {
     let mut types = vec![];
     match d {
@@ -760,6 +760,7 @@ pub fn api_types(d: &Def) -> Vec<shadow_core::ast::Type> {
             for (_, args) in t.variants.iter().flatten() {
                 types.extend(args.iter().cloned());
             }
+            types.extend(t.signal.clone());
         }
         _ => {}
     }

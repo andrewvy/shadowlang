@@ -525,9 +525,10 @@ fn job(): Unit / {Jobs} { queue([Some(key())]) }
 fn jobInTransaction(): Option<Unit> / {Jobs} { Table.atomic(fn() => queue(key())) }
 fn jobUnderAHandler(): Unit / {Db, Jobs} { handle queue(key()) with Db { write(cs) => resume(Db.write(cs)) } }
 fn workflow(): Text / {Workflows} { start(key()) }
-fn signal(): Bool / {Workflows} { tell(Signal.called("key"), key()) }
 fn deepJob(): Unit / {Jobs} { queue(deep(1100, End)) }
 fn deepWorkflow(): Text / {Workflows} { start(deep(1100, End)) }
+signal sent: Deep
+fn deepSignal(): Bool / {Workflows} { tell(sent, deep(1100, End)) }
 
 // The secrets of an environment are there by their names.
 fn named(): Unit / {Jobs, Secrets} { queue(Key { of: Secrets.get("stripe") }) }
@@ -559,9 +560,9 @@ fn markup(): Unit / {Jobs} { queue(bold()) }
             ("jobInTransaction", &job),
             ("jobUnderAHandler", &job),
             ("workflow", &workflow),
-            ("signal", &secret("a signal's value")),
             ("deepJob", "a job's argument is nested more than 1000 deep"),
             ("deepWorkflow", "a workflow's argument is nested more than 1000 deep"),
+            ("deepSignal", "a signal's value is nested more than 1000 deep"),
             ("closure", &gone[0]),
             ("function", &gone[0]),
             ("request", &gone[1]),
