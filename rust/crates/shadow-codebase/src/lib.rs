@@ -28,7 +28,7 @@ pub use queries::{HISTORY_WALK, Listed, Logged, NameHistory, NameVersion, bundle
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use shadow_core::ast::{Def, ExprKind, LibDef, StoredDef, TermDef};
+use shadow_core::ast::{Def, ExprKind, LibDef, StoredDef, TermDef, Type};
 use shadow_core::error::{DiagParts, Help, ShadowError};
 use shadow_core::hash::utf16_cmp;
 use shadow_core::{hash_of, nested, short_hash};
@@ -493,6 +493,15 @@ impl Codebase {
         }
         self.fetch(vec![key_of(h).to_string()]).await?;
         self.defs.get(h).cloned().ok_or_else(|| err("missing", format!("definition {} is not in the store", short_hash(h))))
+    }
+
+    /// Whether two functions take arguments of the same types.
+    pub async fn takes_the_same(&mut self, a: &str, b: &str) -> CbResult<bool> {
+        let (a, b) = (self.get_def(a).await?, self.get_def(b).await?);
+        Ok(match (&*a, &*b) {
+            (Def::Fn(TermDef { sig: Type::Fn { params: a, .. }, .. }), Def::Fn(TermDef { sig: Type::Fn { params: b, .. }, .. })) => a == b,
+            _ => false,
+        })
     }
 
     /// Load the transitive dependency closure of these hashes into memory.
