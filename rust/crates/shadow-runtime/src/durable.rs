@@ -23,6 +23,7 @@ use crate::eval::{Ctl, Error, R, Runtime, fail, rt_error_with, writable};
 use crate::value::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::BTreeMap;
 
 /// The error code of a run that stopped to sleep or wait (never a failure).
 pub const SUSPENDED: &str = "suspended";
@@ -58,6 +59,9 @@ pub struct Entry {
     pub signal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<u32>,
+    /// A transaction that is in (atomic.rs): the answers of its effects, by their positions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inside: Option<BTreeMap<String, Entry>>,
 }
 
 /// Where a run's journal and signals are kept. The runtime calls it from the run's coroutine,
@@ -84,6 +88,11 @@ pub trait Journal: Send + Sync {
     fn signal(&self, signal: &str, index: u32) -> Result<Option<serde_json::Value>, Error>;
     /// The time now, in ms since the epoch.
     fn now(&self) -> i64;
+    /// Whether all that ran is in it, so that an effect it has no entry for can't be one that
+    /// comes next (a transaction's journal, once the transaction is in).
+    fn complete(&self) -> bool {
+        false
+    }
 }
 
 /// What a suspended run waits for: a time, and signals.
@@ -157,32 +166,37 @@ fn signal_name(v: &Value) -> R<String> {
 
 impl Runtime {
     /// The position of the next effect of the running branch.
-    fn next_position(&self) -> String {
+    pub(crate) fn next_position(&self) -> String {
         format!("{}#{}", self.at_path(), self.next_effect())
+    }
+
+    /// What the journal has for effect `op` at position `pos`.
+    pub(crate) fn journaled(&self, j: &dyn Journal, pos: &str, op: &str) -> R<Option<Entry>> {
+        let had = j.get(pos);
+        let was = match &had {
+            Some(e) if e.op != op => &e.op,
+            None if j.complete() => "none",
+            None if j.len() >= MAX_ENTRIES => {
+                return fail("runtime", format!("this workflow performed more than {MAX_ENTRIES} effects; continue it as a new run with what it needs"));
+            }
+            _ => return Ok(had),
+        };
+        fail(
+            REPLAY,
+            format!(
+                "this workflow took another path when it ran again: its effect {pos} was {was}, and now it is {op}. A workflow's code must not change while it runs (it is pinned to its hash)"
+            ),
+        )
     }
 
     /// Perform a granted effect in a workflow: from the journal if it is there, else live, then journaled.
     pub(crate) fn perform_journaled(&self, j: &dyn Journal, op: &str, args: Vec<Value>, live: impl FnOnce(Vec<Value>, Option<&str>) -> R<Value>) -> R<Value> {
         let pos = self.next_position();
-        let had = j.get(&pos);
-        if let Some(e) = &had {
-            if e.op != op {
-                return fail(
-                    REPLAY,
-                    format!(
-                        "this workflow took another path when it ran again: its effect {pos} was {}, and now it is {op}. A workflow's code must not change while it runs (it is pinned to its hash)",
-                        e.op
-                    ),
-                );
-            }
-            if !e.again
-                && let Some(r) = entry_result(e, j.attempt())
-            {
-                return r;
-            }
-        }
-        if had.is_none() && j.len() >= crate::durable::MAX_ENTRIES {
-            return fail("runtime", format!("this workflow performed more than {MAX_ENTRIES} effects; continue it as a new run with what it needs"));
+        let had = self.journaled(j, &pos, op)?;
+        if let Some(e) = had.as_ref().filter(|e| !e.again)
+            && let Some(r) = entry_result(e, j.attempt())
+        {
+            return r;
         }
         let key = format!("{}:{pos}", j.run());
         let keyed = (op == "Http.send").then_some(key.as_str());
@@ -217,6 +231,7 @@ impl Runtime {
 
     /// Run a `Durable` builtin.
     pub(crate) fn durable(&self, name: &str, args: Vec<Value>) -> R<Value> {
+        self.allowed_here(name)?;
         let Some(j) = self.journal() else {
             if name == "Durable.all" {
                 return self.task("Task.all", args);
@@ -236,11 +251,8 @@ impl Runtime {
             "Durable.sleep" => {
                 self.check_stop()?;
                 let pos = self.next_position();
-                let until = match j.get(&pos) {
-                    Some(e) if e.op == name => e.until.unwrap_or(0),
-                    Some(e) => {
-                        return fail(REPLAY, format!("this workflow took another path when it ran again: its effect {pos} was {}, and now it is {name}", e.op));
-                    }
+                let until = match self.journaled(j, &pos, name)? {
+                    Some(e) => e.until.unwrap_or(0),
                     None => {
                         let until = j.now() + ms(args.first())?;
                         j.put(&pos, Entry { op: name.into(), until: Some(until), attempt: j.attempt(), ..Default::default() }, false)
@@ -258,11 +270,8 @@ impl Runtime {
                 self.check_stop()?;
                 let signal = signal_name(args.first().unwrap_or(&Value::Unit))?;
                 let pos = self.next_position();
-                let e = match j.get(&pos) {
-                    Some(e) if e.op == name => e,
-                    Some(e) => {
-                        return fail(REPLAY, format!("this workflow took another path when it ran again: its effect {pos} was {}, and now it is {name}", e.op));
-                    }
+                let e = match self.journaled(j, &pos, name)? {
+                    Some(e) => e,
                     None => {
                         let until = j.now() + ms(args.get(1))?;
                         let e = Entry {

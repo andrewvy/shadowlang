@@ -9,4 +9,5 @@ mod common;
 mod kept;
 mod moves;
 mod query;
+mod races;
 mod sqlite;

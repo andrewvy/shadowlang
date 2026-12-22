@@ -17,7 +17,7 @@
 //! the server's certificate is always checked, whatever the mode says. `pool` is how many
 //! connections a server keeps at most (10 unless it says).
 
-use shadow_db::driver::{Answer, Cmp, ColumnSpec, Conflict, Database, DriverModule, Expr, Kind, Lock, Order, SqlDriver, SqlRow, SqlValue, Stmt};
+use shadow_db::driver::{Answer, Cmp, ColumnSpec, Conflict, Database, DriverModule, Expr, Failed, Kind, Lock, Order, SqlDriver, SqlRow, SqlValue, Stmt};
 use shadow_runtime::net::NetSockets;
 use shadow_runtime::resources::{Driver, Lease, Pool, PoolSpec};
 use shadow_runtime::value::{Fields, OriginVal};
@@ -37,7 +37,7 @@ pub const CALL_MS: u64 = 60_000;
 /// Most connections a server keeps unless the URL says (`pool=`).
 pub const POOL: usize = 10;
 
-pub static DRIVER: DriverModule = DriverModule { api: 3, name: "postgres", version: VERSION, schemes: &["postgres", "postgresql"], open };
+pub static DRIVER: DriverModule = DriverModule { api: 4, name: "postgres", version: VERSION, schemes: &["postgres", "postgresql"], open };
 
 /// The glue the pool calls to connect: settings in as a record of text.
 const GLUE: &str = r#"
@@ -285,9 +285,19 @@ fn order(o: &Order) -> Value {
 /// A statement as the library's `pg.Stmt`.
 pub fn stmt(s: &Stmt) -> Value {
     match s {
-        Stmt::Begin { lock } => Value::ctor("SBegin", vec![Value::ctor(if *lock == Lock::Migration { "LockMigration" } else { "LockShared" }, vec![])]),
+        Stmt::Begin { lock, isolated } => {
+            let lock = match lock {
+                Lock::Shared => "LockShared",
+                Lock::Migration => "LockMigration",
+                Lock::Setup => "LockSetup",
+            };
+            Value::ctor("SBegin", vec![Value::ctor(lock, vec![]), Value::Bool(*isolated)])
+        }
         Stmt::Commit => Value::ctor("SCommit", vec![]),
         Stmt::Rollback => Value::ctor("SRollback", vec![]),
+        Stmt::Save => Value::ctor("SSave", vec![]),
+        Stmt::Undo => Value::ctor("SUndo", vec![]),
+        Stmt::Keep => Value::ctor("SKeep", vec![]),
         Stmt::Create { table, columns, key, if_missing } => Value::ctor(
             "SCreate",
             vec![rec(vec![
@@ -299,13 +309,12 @@ pub fn stmt(s: &Stmt) -> Value {
         ),
         Stmt::Drop { table, if_exists } => Value::ctor("SDrop", vec![Value::text(table), Value::Bool(*if_exists)]),
         Stmt::Rename { from, to } => Value::ctor("SRename", vec![Value::text(from), Value::text(to)]),
-        Stmt::Select { table, columns, cond, order: o, limit, offset, lock } => Value::ctor(
+        Stmt::Select { table, columns, cond, order: o, limit, offset } => Value::ctor(
             "SSelect",
             vec![rec(vec![
                 ("columns", texts(columns)),
                 ("cond", expr(cond)),
                 ("limit", limit.map_or_else(Value::none, |n| Value::some(Value::Int(n)))),
-                ("lock", Value::Bool(*lock)),
                 ("offset", Value::Int(*offset)),
                 ("order", Value::list(o.iter().map(order).collect())),
                 ("table", Value::text(table)),
@@ -364,6 +373,13 @@ fn result(v: Value) -> Result<Value, String> {
         Value::Ctor(c) if &*c.c == "Err" => Err(c.a.first().and_then(|v| v.as_str()).unwrap_or("no reason given").to_string()),
         _ => Err("the Postgres driver returned something other than Ok or Err".into()),
     }
+}
+
+/// The server's errors read `ERROR 40001: ...`: a severity (in the server's language) and a code.
+/// A serialization failure and a deadlock mean another transaction got in this one's way.
+fn failed(message: String) -> Failed {
+    let code = message.split(':').next().and_then(|head| head.rsplit(' ').next()).unwrap_or_default();
+    Failed { conflict: matches!(code, "40001" | "40P01"), message }
 }
 
 /// A `pg.Answer` as the engine reads it.
@@ -447,15 +463,16 @@ impl Conn {
 }
 
 impl SqlDriver for Conn {
-    fn run(&mut self, s: &Stmt) -> Result<Answer, String> {
+    fn run(&mut self, s: &Stmt) -> Result<Answer, Failed> {
         let f = self.c.run.clone();
         let r = self.call(&f, stmt(s));
         match s {
-            Stmt::Begin { .. } => self.in_tx = r.is_ok(),
+            // Even if it failed: it may have begun, and not got its lock.
+            Stmt::Begin { .. } => self.in_tx = true,
             Stmt::Commit | Stmt::Rollback => self.in_tx = false,
             _ => {}
         }
-        r
+        r.map_err(failed)
     }
     fn inspect(&mut self, sql: &str) -> Result<Vec<SqlRow>, String> {
         let f = self.c.inspect.clone();
@@ -541,6 +558,16 @@ mod tests {
         assert!(parse_url("postgres://db?sslmode=maybe").is_err());
         assert!(parse_url("postgres:///app").is_err());
         assert!(parse_url("mysql://db").is_err());
+    }
+
+    #[test]
+    fn conflicts_are_told_by_their_code() {
+        let conflict = |m: &str| failed(m.to_string()).conflict;
+        assert!(conflict("ERROR 40001: could not serialize access due to concurrent update"));
+        // The severity comes in the server's language.
+        assert!(conflict("FEHLER 40P01: Verklemmung entdeckt"));
+        assert!(!conflict("ERROR 23505: duplicate key value violates unique constraint \"40001\""));
+        assert!(!conflict("the connection was closed"));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! value is a bound parameter; names are quoted. A driver written in Shadowlang has its own
 //! writer (the Postgres one is in `shadowlang/postgres`).
 
-use crate::driver::{Cmp, Conflict, Dialect, Expr, Kind, Lock, Order, SqlValue, Stmt, quote};
+use crate::driver::{Cmp, Conflict, Dialect, Expr, Kind, Order, SqlValue, Stmt, quote};
 
 /// One statement's SQL, as the database runs it: text and its parameters.
 pub type Sql = (String, Vec<SqlValue>);
@@ -84,12 +84,13 @@ pub fn render(d: &Dialect, s: &Stmt) -> Vec<Sql> {
     let one = |t: String| vec![(t, vec![])];
     let mut w = W { d, params: vec![] };
     let text = match s {
-        Stmt::Begin { lock } => {
-            let list = if *lock == Lock::Migration { d.begin_migration } else { d.begin_shared };
-            return list.iter().map(|t| (t.to_string(), vec![])).collect();
-        }
+        Stmt::Begin { lock, isolated } => return (d.begin)(*lock, *isolated).iter().map(|t| (t.to_string(), vec![])).collect(),
         Stmt::Commit => return one("COMMIT".into()),
         Stmt::Rollback => return one("ROLLBACK".into()),
+        // The last savepoint of a name is the one meant.
+        Stmt::Save => return one("SAVEPOINT part".into()),
+        Stmt::Undo => return ["ROLLBACK TO part", "RELEASE part"].map(|t| (t.to_string(), vec![])).into(),
+        Stmt::Keep => return one("RELEASE part".into()),
         Stmt::Create { table, columns, key, if_missing } => {
             let inline = key.len() == 1;
             let mut cols = vec![];
@@ -110,7 +111,7 @@ pub fn render(d: &Dialect, s: &Stmt) -> Vec<Sql> {
         }
         Stmt::Drop { table, if_exists } => return one(format!("DROP TABLE {}{}", if *if_exists { "IF EXISTS " } else { "" }, quote(table))),
         Stmt::Rename { from, to } => return one(format!("ALTER TABLE {} RENAME TO {}", quote(from), quote(to))),
-        Stmt::Select { table, columns, cond, order, limit, offset, lock } => {
+        Stmt::Select { table, columns, cond, order, limit, offset } => {
             let wher = w.expr(cond);
             let mut t = format!("SELECT {} FROM {} WHERE {wher}", names(columns), quote(table));
             if !order.is_empty() {
@@ -123,9 +124,6 @@ pub fn render(d: &Dialect, s: &Stmt) -> Vec<Sql> {
                 };
                 let off = w.param(&SqlValue::Int(*offset));
                 t.push_str(&format!(" LIMIT {lim} OFFSET {off}"));
-            }
-            if *lock {
-                t.push_str(d.for_update);
             }
             t
         }

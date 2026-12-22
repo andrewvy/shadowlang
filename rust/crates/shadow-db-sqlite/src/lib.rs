@@ -7,7 +7,7 @@
 
 use rusqlite::types::{Value as Sv, ValueRef};
 use rusqlite::{Connection, params_from_iter};
-use shadow_db::driver::{Answer, Database, Dialect, DriverModule, Kind, SqlDriver, SqlRow, SqlValue, Stmt};
+use shadow_db::driver::{Answer, Database, Dialect, DriverModule, Failed, Kind, SqlDriver, SqlRow, SqlValue, Stmt};
 use std::sync::Arc;
 
 pub const VERSION: &str = "0.2.0";
@@ -29,18 +29,16 @@ pub static DIALECT: Dialect = Dialect {
     param: |_| "?".into(),
     // STRICT: a column holds only its declared type.
     table_suffix: " STRICT",
-    // IMMEDIATE takes the write lock at BEGIN, so two processes migrating one file queue up.
-    // One connection per process: a request's transaction and a migration never overlap here.
-    begin_shared: &["BEGIN IMMEDIATE"],
-    begin_migration: &["BEGIN IMMEDIATE"],
-    for_update: "",
+    // One connection per process, and IMMEDIATE takes the file's write lock at BEGIN, so two
+    // processes queue up too: every transaction runs alone.
+    begin: |_, _| &["BEGIN IMMEDIATE"],
     // BINARY, the default, compares UTF-8 bytes: code point order.
     text_order: "",
     find_text: "instr",
     no_limit: "-1",
 };
 
-pub static DRIVER: DriverModule = DriverModule { api: 3, name: "sqlite", version: VERSION, schemes: &["sqlite"], open };
+pub static DRIVER: DriverModule = DriverModule { api: 4, name: "sqlite", version: VERSION, schemes: &["sqlite"], open };
 
 struct Sqlite {
     db: Connection,
@@ -114,11 +112,19 @@ impl Sqlite {
 struct Lent(tokio::sync::OwnedMutexGuard<Sqlite>);
 
 impl SqlDriver for Lent {
-    fn run(&mut self, s: &Stmt) -> Result<Answer, String> {
-        self.0.run(s)
+    fn run(&mut self, s: &Stmt) -> Result<Answer, Failed> {
+        Ok(self.0.run(s)?)
     }
     fn inspect(&mut self, sql: &str) -> Result<Vec<SqlRow>, String> {
         self.0.all(sql, &[])
+    }
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        if !self.0.db.is_autocommit() {
+            let _ = self.0.db.execute_batch("ROLLBACK");
+        }
     }
 }
 

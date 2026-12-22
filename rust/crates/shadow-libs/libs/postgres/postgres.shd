@@ -311,8 +311,8 @@ pub fn pg.scram(c: pg.Conn, password: Text): Result<pg.Conn, Text> / {Net, Rando
 
 // ---------- queries ----------
 
-// Run one statement with its parameters bound (text format; None is NULL), and read every row.
-pub fn pg.query(c: pg.Conn, sql: Text, params: List<Option<Text>>): Result<pg.Got<pg.Rows>, Text> / {Net} {
+// One statement with its parameters bound (text format; None is NULL), as pg.ask sends it.
+pub fn pg.statement(sql: Text, params: List<Option<Text>>): Bytes {
   let values = List.map(params, fn(p) => match p {
     None => pg.i32(-1),
     Some(t) => Bytes.join([pg.i32(Bytes.size(Bytes.fromText(t))), Bytes.fromText(t)]),
@@ -321,12 +321,21 @@ pub fn pg.query(c: pg.Conn, sql: Text, params: List<Option<Text>>): Result<pg.Go
   let bind = pg.msg("B", Bytes.join([pg.cstr(""), pg.cstr(""), pg.i16(0), pg.i16(List.length(params)), Bytes.join(values), pg.i16(0)]));
   let describe = pg.msg("D", Bytes.join([Bytes.fromText("P"), pg.cstr("")]));
   let execute = pg.msg("E", Bytes.join([pg.cstr(""), pg.i32(0)]));
-  pg.send(c, Bytes.join([parse, bind, describe, execute, pg.msg("S", pg.empty())]))?;
+  Bytes.join([parse, bind, describe, execute])
+}
+
+// Run statements in one round trip, and read every row. When one fails, the server skips the rest.
+pub fn pg.ask(c: pg.Conn, statements: List<Bytes>): Result<pg.Got<pg.Rows>, Text> / {Net} {
+  pg.send(c, Bytes.join(List.append(statements, pg.msg("S", pg.empty()))))?;
   let got = pg.readUntil(c, fn(m) => m.tag == 90)?;
   match pg.firstError(got.value) {
     Some(e) => Err(e),
     None => Ok(pg.Got { conn: got.conn, value: pg.rows(got.value) }),
   }
+}
+
+pub fn pg.query(c: pg.Conn, sql: Text, params: List<Option<Text>>): Result<pg.Got<pg.Rows>, Text> / {Net} {
+  pg.ask(c, [pg.statement(sql, params)])
 }
 
 pub fn pg.rows(msgs: List<pg.Msg>): pg.Rows {

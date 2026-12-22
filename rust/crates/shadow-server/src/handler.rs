@@ -7,6 +7,7 @@ use base64::Engine;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use rand::Rng;
 use shadow_db::SqlTables;
+use shadow_runtime::atomic::Transaction;
 use shadow_runtime::co::co_await;
 use shadow_runtime::eval::{Defs, EffectHandler, Error, rt_error};
 use shadow_runtime::value::{Value, text_cmp, to_json};
@@ -380,11 +381,18 @@ impl LiveHandler {
         }
         Ok((f, auth, shown))
     }
+
+    fn tables(&self, op: &str) -> Result<&Arc<SqlTables>, Error> {
+        self.sql.as_ref().ok_or_else(|| rt_error("runtime", format!("{op}: this server keeps no tables (it was started with no database)")))
+    }
 }
 
 impl EffectHandler for LiveHandler {
     fn jobs_with_tables(&self) -> bool {
         self.sql.is_some()
+    }
+    fn begin(self: Arc<Self>, tries: u32, row: Option<[&Value; 2]>) -> Result<Box<dyn Transaction>, Error> {
+        self.tables(if row.is_some() { "Table.update" } else { "Table.atomic" })?.clone().begin(tries, row)
     }
     fn perform_keyed(&self, op: &str, args: &[Value], key: &str) -> Result<Value, Error> {
         if op == "Http.send" {
@@ -396,10 +404,7 @@ impl EffectHandler for LiveHandler {
     fn perform(&self, op: &str, args: &[Value]) -> Result<Value, Error> {
         let text = |i: usize| args.get(i).and_then(|v| v.as_str()).unwrap_or_default().to_string();
         if op.starts_with("Table.") {
-            let Some(sql) = &self.sql else {
-                return Err(rt_error("runtime", format!("{op}: this server keeps no tables (it was started with no database)")));
-            };
-            return sql.perform(op, args);
+            return self.tables(op)?.perform(op, args);
         }
         if shadow_runtime::objects::is_op(op) {
             let Some(store) = self.objects.clone() else {

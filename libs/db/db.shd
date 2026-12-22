@@ -292,161 +292,18 @@ pub fn db.drop<a>(xs: List<a>, n: Int): List<a> {
 
 // ---------- transactions ----------
 
-// db.atomic(f) runs f so that all its table writes happen together or not at all, and only if
-// no row it read changed meanwhile. Writes wait in a buffer (reads see them); at the end one
-// Db.write sends them with what each row must still be. On a conflict f runs again, up to ten
-// times. If f fails (Fail.fail), nothing is written.
-// Jobs f queues (Jobs.enqueue) go in with its writes: queued once, and only if the writes go
-// in. f can't send email, charge a card or do anything else that can't be undone: the runtime
-// refuses those inside a transaction, so queue a job that does it.
-// The key-value Db.get/put/delete are not part of the transaction.
-//
-// It is an ordinary handler of the Db core's two operations: every Table.* inside f is one of them.
-// Inside it, a lookup by key sees the transaction's own writes; other queries see the rows the
-// database has with this transaction's changes to them, but not rows it inserted.
-
-// A row the transaction saw in the database (None: not there).
-pub type db.Seen = { table: TableRef, key: Json, row: Option<Json> }
-
-pub type db.Tx = { seen: List<db.Seen>, writes: List<DbChange> }
-
-// What a key looks like to the transaction now, and the transaction after looking.
-pub type db.Look = { row: Option<Json>, tx: db.Tx }
-
-pub fn db.atomic<a, e>(f: fn() -> a / {Db, Fail<Text>, e}): a / {Db, Fail<Text>, e} { db.atomicTries(f, 10) }
-
-pub fn db.atomicTries<a, e>(f: fn() -> a / {Db, Fail<Text>, e}, n: Int): a / {Db, Fail<Text>, e} {
-  match db.attempt(f) {
+// db.atomic(f) runs f so that all it does to tables goes in together or not at all, as if
+// nothing else had run meanwhile. If f fails (Fail.fail), nothing is written. f reads the rows
+// as of one moment, and its own writes; when another transaction gets in its way (both book the
+// last seat), it runs again from its start, up to 20 times.
+// Jobs f queues (Jobs.enqueue) go in with its writes: queued once, and only if the writes go in.
+// What can't be taken back is refused inside f: requests to other services, key-value writes
+// and saved files. Do those before or after, or in a job that f queues.
+// A db.atomic inside another is part of it: if it fails, only what it did itself is taken back.
+// Keep f short. SQLite runs one transaction at a time, so everyone else waits for f to end.
+pub fn db.atomic<a, e>(f: fn() -> a / {e}): a / {Fail<Text>, e} {
+  match Table.atomic(f) {
     Some(v) => v,
-    None => if n <= 1 { Fail.fail("db.atomic gave up: rows it read kept changing (10 tries)") } else { db.atomicTries(f, n - 1) },
-  }
-}
-
-// One try: Some(result) if its writes went in, None on a conflict.
-pub fn db.attempt<a, e>(f: fn() -> a / {Db, Fail<Text>, e}): Option<a> / {Db, Fail<Text>, e} {
-  handle f() with Db(tx: db.Tx = db.Tx { seen: [], writes: [] }) {
-    read(t, plan) => {
-      let rows = Db.read(t, plan);
-      let tx2 = List.fold(rows, tx, fn(acc, r) => db.saw(acc, t, r.key, Some(r.value)));
-      let tx3 = match db.keyOf(plan) {
-        Some(k) => if List.isEmpty(rows) { db.saw(tx2, t, k, None) } else { tx2 },
-        None => tx2,
-      };
-      let shown = List.fold(rows, [], fn(acc, r) => match db.lastWrite(tx3.writes, t, r.key) {
-        Some(ThenPut(v)) => List.append(acc, DbRow { key: r.key, value: v }),
-        Some(ThenDelete) => acc,
-        _ => List.append(acc, r),
-      });
-      let added = match db.keyOf(plan) {
-        Some(k) => if List.isEmpty(rows) {
-          match db.lastWrite(tx3.writes, t, k) {
-            Some(ThenPut(v)) => [DbRow { key: k, value: v }],
-            _ => [],
-          }
-        } else { [] },
-        None => [],
-      };
-      resume(List.concat(shown, added), tx3)
-    },
-    write(changes) => {
-      let r = List.fold(changes, db.Wrote { tx, ok: true }, fn(acc, c) => if acc.ok { db.writeOne(acc.tx, c) } else { acc });
-      resume(r.ok, r.tx)
-    },
-    return(v) => if Db.write(db.batch(tx)) { Some(v) } else { None },
-  }
-}
-
-pub type db.Wrote = { tx: db.Tx, ok: Bool }
-
-// Buffer one change, if what it expects holds for the transaction's view of the row.
-pub fn db.writeOne(tx: db.Tx, c: DbChange): db.Wrote / {Db} {
-  match c.expect {
-    ExpectAny => db.Wrote { tx: db.Tx { writes: List.append(tx.writes, c), ..tx }, ok: true },
-    _ => {
-      let look = db.view(tx, c.table, c.key);
-      let holds = match c.expect {
-        ExpectAbsent => look.row == None,
-        ExpectRow(r) => look.row == Some(r),
-        _ => true,
-      };
-      if holds {
-        db.Wrote { tx: db.Tx { writes: List.append(look.tx.writes, c), ..look.tx }, ok: true }
-      } else {
-        db.Wrote { tx: look.tx, ok: false }
-      }
-    },
-  }
-}
-
-// The row as the transaction sees it: its own last write, else what it saw, else a read now.
-pub fn db.view(tx: db.Tx, t: TableRef, k: Json): db.Look / {Db} {
-  match db.lastWrite(tx.writes, t, k) {
-    Some(ThenPut(v)) => db.Look { row: Some(v), tx },
-    Some(ThenDelete) => db.Look { row: None, tx },
-    _ => match db.seenRow(tx.seen, t, k) {
-      Some(row) => db.Look { row, tx },
-      None => {
-        let rows = Db.read(t, Json.from(db.Plan { cond: db.node("eq", ["$key"], k, [], []), order: [], after: None, limit: Some(1), offset: 0 }));
-        let row = Option.map(List.get(rows, 0), fn(r) => r.value);
-        db.Look { row, tx: db.saw(tx, t, k, row) }
-      },
-    },
-  }
-}
-
-// Remember the first time the transaction sees a row.
-pub fn db.saw(tx: db.Tx, t: TableRef, k: Json, row: Option<Json>): db.Tx {
-  match db.seenRow(tx.seen, t, k) {
-    Some(_) => tx,
-    None => db.Tx { seen: List.append(tx.seen, db.Seen { table: t, key: k, row }), ..tx },
-  }
-}
-
-pub fn db.seenRow(seen: List<db.Seen>, t: TableRef, k: Json): Option<Option<Json>> {
-  List.fold(seen, None, fn(acc, s) => if s.table == t && s.key == k { Some(s.row) } else { acc })
-}
-
-pub fn db.lastWrite(writes: List<DbChange>, t: TableRef, k: Json): Option<DbThen> {
-  List.fold(writes, None, fn(acc, w) => if w.table == t && w.key == k {
-    match w.then {
-      ThenKeep => acc,
-      other => Some(other),
-    }
-  } else { acc })
-}
-
-// The key a plan looks up, when it looks up just one.
-pub fn db.keyOf(plan: Json): Option<Json> {
-  let Some(c) = Json.get(plan, "cond") else { None };
-  let Some(op) = Option.andThen(Json.get(c, "op"), fn(o) => Json.text(o)) else { None };
-  let Some(path) = Json.get(c, "path") else { None };
-  if op == "eq" && path == Json.from(["$key"]) { Json.get(c, "value") } else { None }
-}
-
-// The one write that ends the transaction: per row it wrote, the last write, expecting the
-// row as first seen; per row it only read, a check that the row is still as seen.
-pub fn db.batch(tx: db.Tx): List<DbChange> {
-  let written = List.fold(tx.writes, [], fn(acc, w) => match db.seenRow(acc, w.table, w.key) {
-    Some(_) => acc,
-    None => List.append(acc, db.Seen { table: w.table, key: w.key, row: None }),
-  });
-  let writes = List.fold(written, [], fn(acc, s) => match db.lastWrite(tx.writes, s.table, s.key) {
-    Some(then) => List.append(acc, DbChange { table: s.table, key: s.key, expect: db.expectOf(tx.seen, s.table, s.key), then }),
-    None => acc,
-  });
-  let checks = List.fold(tx.seen, [], fn(acc, s) => match db.lastWrite(tx.writes, s.table, s.key) {
-    Some(_) => acc,
-    None => List.append(acc, DbChange { table: s.table, key: s.key, expect: db.expectOf(tx.seen, s.table, s.key), then: ThenKeep }),
-  });
-  List.concat(writes, checks)
-}
-
-pub fn db.expectOf(seen: List<db.Seen>, t: TableRef, k: Json): DbExpect {
-  match db.seenRow(seen, t, k) {
-    Some(row) => match row {
-      Some(r) => ExpectRow(r),
-      None => ExpectAbsent,
-    },
-    None => ExpectAny,
+    None => Fail.fail("db.atomic gave up: others kept changing what it read (20 tries)"),
   }
 }

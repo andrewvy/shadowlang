@@ -2,6 +2,7 @@
 //! the effect handlers it ships with, and typed tables kept in an object store.
 
 pub mod assets;
+pub mod atomic;
 pub mod background;
 pub mod builtins;
 pub mod bytes;

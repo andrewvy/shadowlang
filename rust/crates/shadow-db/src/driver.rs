@@ -20,7 +20,9 @@ use shadow_core::error::ShadowError;
 /// The interface version this runtime speaks. Bumped only for a change drivers must follow.
 /// 2: statements as data ([`Stmt`]) instead of SQL text, and databases that pool connections.
 /// 3: [`Stmt::InsertMany`], and [`Order`] says whether the column can be NULL.
-pub const DRIVER_API: u32 = 3;
+/// 4: isolated transactions ([`Stmt::Begin`]) and parts of one ([`Stmt::Save`]), and an error
+/// says whether another transaction got in the way ([`Failed`]).
+pub const DRIVER_API: u32 = 4;
 
 /// How a Shadowlang value is kept in one column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,22 +126,38 @@ pub enum Conflict {
     Update,
 }
 
-/// Which lock a transaction takes. Requests share one; a migration takes it alone, so no
-/// request runs on a table while it is rewritten, and two servers never migrate at once.
+/// Which lock a transaction takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lock {
+    /// A request's: they share it.
     Shared,
+    /// A migration takes it alone, so no request runs on a table while it is rewritten, and two
+    /// servers never migrate at once.
     Migration,
+    /// The same for a server that makes the engine's own tables, `_shadow_tables` among them: a
+    /// driver can't lock one of those yet.
+    Setup,
 }
 
 /// What the engine asks a connection to do.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Stmt {
+    /// Start a transaction. One that is `isolated` sees the database as of one moment, no earlier
+    /// than when it has its lock, and goes in only if it and the others that did could have run one
+    /// after the other. If they could not, one of its statements (or its commit) fails with a
+    /// conflict ([`Failed`]).
     Begin {
         lock: Lock,
+        isolated: bool,
     },
     Commit,
     Rollback,
+    /// Start a part of the transaction that can be taken back on its own. Parts nest.
+    Save,
+    /// End the part started last, taking back what was done in it.
+    Undo,
+    /// End the part started last, keeping what was done in it.
+    Keep,
     /// Create a table. `key` names the primary key's columns.
     Create {
         table: String,
@@ -156,7 +174,6 @@ pub enum Stmt {
         to: String,
     },
     /// Read rows: these columns, where `cond`, ordered, with an optional limit and an offset.
-    /// `lock` reads them to change them inside the transaction (no one else may meanwhile).
     Select {
         table: String,
         columns: Vec<String>,
@@ -164,7 +181,6 @@ pub enum Stmt {
         order: Vec<Order>,
         limit: Option<i64>,
         offset: i64,
-        lock: bool,
     },
     /// How many rows meet `cond`, answered as one row with the column `n`.
     Count {
@@ -199,10 +215,25 @@ pub struct Answer {
     pub changed: usize,
 }
 
-/// One connection, held by the engine until it lets go of it (drops it). Errors are messages;
-/// the engine says what it was doing.
+/// Why a statement failed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Failed {
+    pub message: String,
+    /// Another transaction got in this one's way (a serialization failure or a deadlock). None of
+    /// it went in, and it may if it runs again from its start.
+    pub conflict: bool,
+}
+
+impl From<String> for Failed {
+    fn from(message: String) -> Failed {
+        Failed { message, conflict: false }
+    }
+}
+
+/// One connection, held by the engine until it lets go of it (drops it). Let go of in the middle
+/// of a transaction, that is taken back. Errors are messages; the engine says what it was doing.
 pub trait SqlDriver: Send {
-    fn run(&mut self, s: &Stmt) -> Result<Answer, String>;
+    fn run(&mut self, s: &Stmt) -> Result<Answer, Failed>;
     /// Read with SQL text, for tests and an operator's tools only: the engine never calls it,
     /// and no Shadowlang code can reach it.
     fn inspect(&mut self, sql: &str) -> Result<Vec<SqlRow>, String>;
@@ -232,11 +263,8 @@ pub struct Dialect {
     pub param: fn(usize) -> String,
     /// Appended to CREATE TABLE.
     pub table_suffix: &'static str,
-    /// The statements that start a transaction taking each lock.
-    pub begin_shared: &'static [&'static str],
-    pub begin_migration: &'static [&'static str],
-    /// Appended to a SELECT that reads a row it will then write, inside a write transaction.
-    pub for_update: &'static str,
+    /// The statements that start a transaction taking this lock, isolated or not.
+    pub begin: fn(Lock, bool) -> &'static [&'static str],
     /// Put after a text column in comparisons and ORDER BY, so text orders by code point.
     pub text_order: &'static str,
     /// The function that finds text in text: `f(haystack, needle)`, 1-based, 0 when absent.

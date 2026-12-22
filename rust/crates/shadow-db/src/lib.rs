@@ -2,6 +2,7 @@
 //! rows map to columns, and the engine that migrates tables when a server swaps
 //! versions. Drivers live in crates of their own.
 
+mod atomic;
 pub mod columns;
 pub mod driver;
 pub mod engine;

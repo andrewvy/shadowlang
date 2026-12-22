@@ -9,7 +9,7 @@ use shadow_core::ast::Def;
 use shadow_db::columns::{TypeEnv, layout_of};
 
 use common::DRIVERS;
-use shadow_db::driver::{Cmp, DRIVER_API, DriverModule, Expr, Kind, Order, SqlDriver, SqlValue, Stmt, load_driver, open_database, safe_url, scheme_of};
+use shadow_db::driver::{Cmp, DRIVER_API, DriverModule, Expr, Kind, Lock, Order, SqlDriver, SqlValue, Stmt, load_driver, open_database, safe_url, scheme_of};
 use shadow_db::{SqlTables, read_sql_state};
 use shadow_runtime::eval::{Defs, Runtime, RuntimeOptions};
 use shadow_runtime::handlers::CodebaseDefs;
@@ -211,7 +211,13 @@ fn concurrent_inserts_and_updates_on_one_row_never_lose_a_write() {
         }
         assert!(fields(&fx.call(&n["get"], vec![t("race")])).contains(&("hits".into(), "20".into())));
         if fx.engine() == "postgres" {
-            // the requests ran side by side on pooled connections, not in turn on one
+            // requests that write different rows run side by side on pooled connections, not in turn on one
+            std::thread::scope(|s| {
+                for i in 0..10 {
+                    let (fx, h) = (&fx, &n["add"]);
+                    s.spawn(move || assert!(fx.call(h, vec![t(&format!("own{i}")), t("https://own")]).truthy()));
+                }
+            });
             let open = rows(&mut fx.peek(), "SELECT count(*)::text AS n FROM pg_stat_activity WHERE datname = current_database()");
             let SqlValue::Text(n) = &open[0][0] else { panic!("{open:?}") };
             assert!(n.parse::<i64>().unwrap() > 2, "only {n} connections were open");
@@ -325,7 +331,6 @@ fn postgres_finds_a_text_key_through_its_index() {
         order,
         limit: None,
         offset: 0,
-        lock: false,
     };
     let by_key = |op: Cmp| read(op, vec![]);
     for (op, want) in [(Cmp::Eq, "Index Cond: (key = 'a'::text)"), (Cmp::Ge, "Index Cond: (key >= 'a'::text)")] {
@@ -374,6 +379,26 @@ async fn a_database_belongs_to_one_environment() {
     }
 }
 
+/// What a transaction did after a statement of it failed isn't kept, and its commit says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_postgres_transaction_that_failed_does_not_commit() {
+    let Some(url) = common::postgres_url() else { return common::skipped() };
+    let db = open_database(&url, &DRIVERS, None, None).unwrap();
+    let mut c = db.connect().unwrap();
+    let gone = Stmt::Drop { table: "nothing".into(), if_exists: false };
+    c.run(&Stmt::Begin { lock: Lock::Setup, isolated: true }).unwrap();
+    c.run(&Stmt::Save).unwrap();
+    assert!(c.run(&gone).unwrap_err().message.contains("42P01"));
+    // A part of it can fail on its own.
+    c.run(&Stmt::Undo).unwrap();
+    c.run(&Stmt::Commit).unwrap();
+    c.run(&Stmt::Begin { lock: Lock::Setup, isolated: true }).unwrap();
+    c.run(&gone).unwrap_err();
+    let e = c.run(&Stmt::Commit).unwrap_err();
+    assert!(e.message.contains("none of it was written") && !e.conflict, "{e:?}");
+    assert_eq!(c.inspect("SELECT 1 AS n").unwrap().len(), 1);
+}
+
 /// A long result is read in one pass. One too long for the driver's steps is an error, and the
 /// connection it was cut off on, where the rest of that result still arrives, isn't asked again.
 #[tokio::test(flavor = "multi_thread")]
@@ -385,7 +410,7 @@ async fn the_postgres_driver_reads_long_results_and_leaves_a_connection_it_stopp
     assert_eq!((got.len(), &got[0]["n"], &got[19_999]["t"]), (20_000, &SqlValue::Int(1), &txt("row 20000")));
     let e = c.inspect("SELECT g AS n FROM generate_series(1, 1000000) g").unwrap_err();
     assert!(e.contains("ran out of fuel"), "{e}");
-    let e = c.run(&Stmt::Rollback).unwrap_err();
+    let e = c.run(&Stmt::Rollback).unwrap_err().message;
     assert!(e.contains("stopped in an earlier statement"), "{e}");
     drop(c);
     assert_eq!(db.connect().unwrap().inspect("SELECT 1 AS n").unwrap().len(), 1);

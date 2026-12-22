@@ -2,6 +2,7 @@
 //! shadow-db, migrates along on swap), and the in-memory tables `shadow test` and
 //! `shadow run` use. A server keeps its tables in a SQL database (shadow-db).
 
+use crate::atomic::Transaction;
 use crate::eval::{Defs, Error, check_data, rt_error};
 use crate::value::*;
 use shadow_core::ast::{Def, TableDef, Type};
@@ -214,17 +215,61 @@ pub fn check_storable(v: &Value, wher: &str) -> Result<(), Error> {
     storable(v, wher)
 }
 
+/// Rows by table name, then by key (an Int key as `Value::Int`, a Text key as `Value::Text`).
+/// A copy shares each table's rows until one of the two changes them.
+type Rows = HashMap<String, Arc<Vec<(Value, Value)>>>;
+
 /// Tables in memory, for `shadow test` and `shadow run`: each run starts empty, and rows are
 /// kept in the shape the running code uses (there is nothing older to migrate).
 pub struct MemTables {
     defs: Arc<dyn Defs>,
-    /// Rows by table name, then by key (an Int key as `Value::Int`, a Text key as `Value::Text`).
-    rows: Mutex<HashMap<String, Vec<(Value, Value)>>>,
+    rows: Mutex<Rows>,
+}
+
+/// A transaction on tables in memory. Only one run uses them, so nothing gets in its way.
+struct MemTransaction {
+    tables: Arc<MemTables>,
+    /// The rows when it began, and at the start of each of its parts running now.
+    before: Vec<Rows>,
+}
+
+impl Transaction for MemTransaction {
+    fn perform(&mut self, op: &str, args: &[Value]) -> Result<Value, Error> {
+        self.tables.perform(op, args)
+    }
+    fn save(&mut self) -> Result<(), Error> {
+        self.before.push(self.tables.rows.lock().unwrap().clone());
+        Ok(())
+    }
+    fn end(&mut self, undo: bool) -> Result<(), Error> {
+        let before = self.before.pop();
+        if let Some(b) = before.filter(|_| undo) {
+            *self.tables.rows.lock().unwrap() = b;
+        }
+        Ok(())
+    }
+    fn commit(mut self: Box<Self>) -> Result<(), Error> {
+        self.before.clear();
+        Ok(())
+    }
+}
+
+impl Drop for MemTransaction {
+    fn drop(&mut self) {
+        if !self.before.is_empty() {
+            *self.tables.rows.lock().unwrap() = self.before.swap_remove(0);
+        }
+    }
 }
 
 impl MemTables {
     pub fn new(defs: Arc<dyn Defs>) -> MemTables {
         MemTables { defs, rows: Mutex::new(HashMap::new()) }
+    }
+
+    pub fn begin(self: Arc<Self>) -> Box<dyn Transaction> {
+        let before = vec![self.rows.lock().unwrap().clone()];
+        Box::new(MemTransaction { tables: self, before })
     }
 
     fn def(&self, t: &Value) -> Result<TableDef, Error> {
@@ -257,7 +302,7 @@ impl MemTables {
             storable(v, &format!("table {}", d.name))?;
         }
         let mut rows = self.rows.lock().unwrap();
-        let t = rows.entry(d.name.clone()).or_default();
+        let t = Arc::make_mut(rows.entry(d.name.clone()).or_default());
         let at = t.iter().position(|(x, _)| value_equals(x, k));
         match (at, v) {
             (Some(i), Some(v)) => t[i].1 = v.clone(),
@@ -272,7 +317,7 @@ impl MemTables {
 
     /// Every row, in key order.
     fn all(&self, d: &TableDef) -> Vec<(Value, Value)> {
-        let mut out = self.rows.lock().unwrap().get(&d.name).cloned().unwrap_or_default();
+        let mut out = self.rows.lock().unwrap().get(&d.name).map(|t| t.to_vec()).unwrap_or_default();
         out.sort_by(|a, b| match (&a.0, &b.0) {
             (Value::Int(x), Value::Int(y)) => x.cmp(y),
             (Value::Text(x), Value::Text(y)) => crate::value::text_cmp(x, y),
@@ -317,11 +362,6 @@ impl MemTables {
                 Some(Value::List(ks)) => Ok(Value::list(ks.iter().map(|k| Self::key(&d, k).map(|k| self.get(&d, &k))).collect::<Result<_, _>>()?)),
                 _ => Err(rt_error("runtime", "Table.getMany takes a list of keys")),
             },
-            // The row as it stands, so Table.update needn't read first (as a server that saw it last).
-            "Table.peek" => {
-                let row = self.get(&d, &Self::key(&d, &arg(1))?);
-                Ok(if row.is_ctor("Some") { row } else { Value::Unit })
-            }
             "Table.put" => {
                 self.set(&d, &Self::key(&d, &arg(1))?, Some(&arg(2)))?;
                 Ok(Value::Unit)
