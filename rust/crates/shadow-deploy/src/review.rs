@@ -4,6 +4,7 @@
 use crate::data::{By, News, SentNews, TableNews};
 use crate::env::Review;
 use crate::records::{DataUse, Evidence, Inside, LeftTable, LibraryChange, Sent};
+use crate::util::{count, people};
 use indexmap::IndexMap;
 use regex::Regex;
 use serde_json::Value;
@@ -120,7 +121,7 @@ pub fn format_review(r: &Review) -> String {
     let short = |h: Option<&str>| h.map(short_hash).unwrap_or_else(|| "(nothing)".into());
     let mut out: Vec<String> = vec![];
     out.push(format!("{} {}: {} -> {}   request {}", q.kind.to_uppercase(), q.env, short(q.from.as_deref()), short(q.ns.as_deref()), q.id));
-    out.push(format!("needs {} human approval(s){}", q.needs.min, if q.needs.not_initiator { ", not only the person who asked" } else { "" }));
+    out.push(format!("needs {}{}", count(q.needs.min, "human approval"), if q.needs.not_initiator { ", not only the person who asked" } else { "" }));
     out.push(String::new());
     out.push("What changes for the outside world".into());
     let widened: Vec<_> = e.effect_delta.iter().filter(|d| !d.added.is_empty()).collect();
@@ -324,6 +325,7 @@ re!(NEEDS_HUMAN, r"needs? human approval");
 re!(NO_MIGRATION, r"^table (\S+): (?s:.)*no migration leads from them");
 re!(ONE_WAY, r"^table \S+: this change is one-way");
 re!(DIFFERENT, r"^table \S+: (?s:.)*different definitions are reachable");
+re!(TWICE, r"^(.+) is both a --route of this environment and a route of (\S+);");
 
 /// For each blocker: what unblocks it, and whether that needs a human.
 fn unblock_steps(e: &Evidence) -> Vec<Unblock> {
@@ -349,10 +351,7 @@ fn unblock_steps(e: &Evidence) -> Vec<Unblock> {
                 return u(
                     "human",
                     vec![
-                        format!(
-                            "grant it: `shadow env set {env} --grant <current grants>,{}` (`shadow env show {env}` lists the current grants)",
-                            TABLE_NOTE.replace_all(&m[2], "").replace(", ", ",")
-                        ),
+                        format!("grant it: `shadow env set {env} --grant '+{}'`", TABLE_NOTE.replace_all(&m[2], "").replace(", ", ",+")),
                         format!("remove the {} call from the code behind {}", &m[2], &m[1]),
                     ],
                 );
@@ -368,6 +367,9 @@ fn unblock_steps(e: &Evidence) -> Vec<Unblock> {
             }
             if DIFFERENT.is_match(b) {
                 return u("anyone", vec!["the `!` lines from your last `shadow edit` name the functions still on the old row type; fix them so they check, then promote again".into()]);
+            }
+            if let Some(m) = TWICE.captures(b) {
+                return u("anyone", vec![format!("keep the one of {}: `shadow env set {env} --unroute \"{}\"`", &m[2], &m[1])]);
             }
             u("anyone", vec![format!("`shadow check {env}` shows the full evidence")])
         })
@@ -470,7 +472,7 @@ pub fn format_evidence(e: &Evidence) -> String {
         && a.needed
     {
         let ni = if a.not_initiator { ", not only the one who asked" } else { "" };
-        lines.push(format!("  needs approval by {} person(s){ni}: {}", a.min, a.reasons.join("; ")));
+        lines.push(format!("  needs approval by {}{ni}: {}", people(a.min), a.reasons.join("; ")));
     }
     for a in &e.approvals {
         lines.push(format!("  approved by {} ({})", a.principal, a.key_id));

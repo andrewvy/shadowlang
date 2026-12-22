@@ -258,11 +258,13 @@ pub async fn refuse_rejected(store: &dyn ObjectStore, about: &About) -> Result<(
 
 /// The error that says so, and in its detail what was rejected.
 pub(crate) fn rejected(about: &About, by: &str, why: &str) -> Box<ShadowError> {
-    let detail = match about {
+    let mut detail = match about {
         About::Request(n) => json!({ "request": n }),
         About::Promotion { env, id } => json!({ "env": env, "request": id }),
         About::Trust(id) => json!({ "trust": id }),
     };
+    detail["by"] = json!(by);
+    detail["why"] = json!(why.trim_start_matches(": "));
     let detail = detail.as_object().cloned().unwrap_or_default();
     Box::new(ShadowError::new("rejected", format!("{by} rejected {}{why}", about.said()), None, detail, DiagParts::default()))
 }

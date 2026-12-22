@@ -113,6 +113,15 @@ fn render_matches_the_corpus() {
             }
             continue;
         }
+        // A command waits for the approval itself now (S0606).
+        if e[0] == "S0606" {
+            let got = got.unwrap_or_default();
+            let title = e[1].as_str().unwrap_or_default().split("\n\n").next().unwrap_or_default();
+            if !got.starts_with(title) || !got.contains("--wait") {
+                bad.push(format!("explain {}: got {got:?}", e[0]));
+            }
+            continue;
+        }
         // S0909 said that libraries can't hold tables; they can, under their own name.
         if e[0] == "S0909" {
             let got = got.unwrap_or_default();
@@ -130,14 +139,15 @@ fn render_matches_the_corpus() {
     // corpus was written; the doc errors and lints (S1001, S1002, stale_docs,
     // missing_docs, deprecated) came after the reference, and so did endless_recursion, imports and `pub` (S0911-S0916),
     // an opaque type with two owners (S0917), rows a release leaves behind (S0918), the limits on nesting and numbers (S0109, S0112), the rules on which handler an effect goes to (S0333-S0337),
-    // labels on types that need or can't have one (S0344, S0345), secrets that would leave the server (S0346), code that calls a test (S0408), and new code that uses an old version (S0507).
+    // labels on types that need or can't have one (S0344, S0345), secrets that would leave the server (S0346), code that calls a test (S0408), new code that uses an old version (S0507),
+    // and a change someone rejected (S0611).
     let index: String = explain_index()
         .lines()
         .filter(|l| {
             !l.contains("S0406")
                 && ![
-                    "S0109", "S0112", "S0333", "S0334", "S0335", "S0336", "S0337", "S0344", "S0345", "S0346", "S0408", "S0507", "S0911", "S0912", "S0913",
-                    "S0914", "S0915", "S0916", "S0917", "S0918",
+                    "S0109", "S0112", "S0333", "S0334", "S0335", "S0336", "S0337", "S0344", "S0345", "S0346", "S0408", "S0507", "S0611", "S0911", "S0912",
+                    "S0913", "S0914", "S0915", "S0916", "S0917", "S0918",
                 ]
                 .iter()
                 .any(|c| l.starts_with(c))

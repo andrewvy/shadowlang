@@ -23,7 +23,7 @@ pub(crate) async fn named(ws: &Workspace, a: &Args, id: &str) -> R<About> {
     {
         return Ok(About::Request(n));
     }
-    if !id.starts_with("req_") {
+    if id.len() == 24 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Ok(About::Trust(id.into()));
     }
     if let Some(env) = a.flag("env") {

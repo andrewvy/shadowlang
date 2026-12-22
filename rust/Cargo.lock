@@ -2693,11 +2693,14 @@ dependencies = [
 name = "shadow-cli"
 version = "0.6.0"
 dependencies = [
+ "base64 0.22.1",
  "hex",
  "hmac",
  "image",
  "indexmap",
  "mimalloc",
+ "p256",
+ "rand 0.8.8",
  "regex",
  "reqwest",
  "serde",

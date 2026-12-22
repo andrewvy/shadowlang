@@ -19,13 +19,16 @@ use std::time::{Duration, Instant};
 fn color() -> bool {
     std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none()
 }
-fn bold(s: &str) -> String {
+pub(crate) fn bold(s: &str) -> String {
     if color() { format!("\x1b[1m{s}\x1b[22m") } else { s.to_string() }
 }
-fn green(s: &str) -> String {
+pub(crate) fn green(s: &str) -> String {
     if color() { format!("\x1b[32m{s}\x1b[39m") } else { s.to_string() }
 }
-fn dim(s: &str) -> String {
+pub(crate) fn red(s: &str) -> String {
+    if color() { format!("\x1b[31m{s}\x1b[39m") } else { s.to_string() }
+}
+pub(crate) fn dim(s: &str) -> String {
     if color() { format!("\x1b[2m{s}\x1b[22m") } else { s.to_string() }
 }
 
@@ -211,6 +214,12 @@ pub fn open_browser(url: &str) -> bool {
         .stderr(std::process::Stdio::null())
         .spawn()
         .is_ok()
+}
+
+/// A page of the project whose store is at `store`, when that is a project on a Shadow Hub.
+pub fn page(store: &str, path: &str) -> Option<String> {
+    let (hub, slug) = store.split_once("/p/")?;
+    Some(format!("{hub}/{}{path}", slug.trim_end_matches('/')))
 }
 
 fn ask(question: &str, dflt: bool) -> bool {

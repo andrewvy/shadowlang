@@ -14,7 +14,7 @@ use crate::hub::verify_hub;
 use crate::keys::{Keyring, Sign, published_key};
 use crate::records::*;
 use crate::trust::{EnvRule, NS_APPROVE, Signature, Trust, parse_signature, signed_bytes};
-use crate::util::{iso, iso_now, now_ms};
+use crate::util::{count, iso, iso_now, now_ms, people};
 use crate::{Result, err, store_err};
 use async_trait::async_trait;
 use indexmap::{IndexMap, IndexSet};
@@ -80,10 +80,6 @@ pub trait RemoteEnvs: Send + Sync {
     /// POST to another of the Hub's calls, such as `/v1/requests/<n>/merge`.
     async fn call(&self, path: &str, _body: Value) -> Result<Value> {
         Err(err("usage", format!("this store can't answer {path}")))
-    }
-    /// A link where a person approves merge request `n` with a passkey.
-    async fn merge_link(&self, _n: u64) -> Result<String> {
-        Err(err("usage", "this store gives no approval links"))
     }
 }
 
@@ -2375,7 +2371,11 @@ impl Environments {
             detail.insert("evidence".into(), json!(evidence_hash));
             return Err(Box::new(ShadowError::new(
                 "pending",
-                format!("{env} needs {} human approval(s) for this change ({}). Request {id} is waiting{so_far}{stale_t}.", need.min, need.reasons.join("; ")),
+                format!(
+                    "{env} needs {} for this change ({}). Request {id} is waiting{so_far}{stale_t}.",
+                    count(need.min, "human approval"),
+                    need.reasons.join("; ")
+                ),
                 None,
                 detail,
                 DiagParts::default(),
@@ -3222,7 +3222,7 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
         }
     }
     if irreversible && !reasons.is_empty() && (min > rule.min || not_initiator) {
-        reasons.push(format!("irreversible effects reachable, so {min} distinct human(s){}", if not_initiator { ", not the initiator alone" } else { "" }));
+        reasons.push(format!("irreversible effects reachable, so {}{}", people(min), if not_initiator { ", not the initiator alone" } else { "" }));
     }
     let needed = !reasons.is_empty();
     Ok(need(needed, reasons, None))
@@ -3245,9 +3245,5 @@ impl RemoteEnvs for shadow_store::http::HttpStore {
             Err(Ok(h)) => Err(Box::new(ShadowError::new(&h.code, h.message, None, h.detail, DiagParts::default()))),
             Err(Err(e)) => Err(store_err(e)),
         }
-    }
-
-    async fn merge_link(&self, n: u64) -> Result<String> {
-        self.merge_approval_link(n).await.map_err(store_err)
     }
 }

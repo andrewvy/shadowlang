@@ -162,6 +162,23 @@ impl TrustKey {
     pub fn is_human(&self) -> bool {
         self.kind == "human"
     }
+    /// What an agent's key may do, as `may_sign` reads its scopes. Where changes need approvals,
+    /// any key may ask for one.
+    pub fn scopes_in_words(&self) -> String {
+        let Some(scopes) = &self.scopes else { return "It may change every environment that needs no approval.".into() };
+        let one = |s: &String| match s.split_once(':') {
+            Some(("env", "*")) => "change every environment".into(),
+            Some(("env", env)) => format!("change {env}"),
+            Some(("rollback", env)) => format!("roll back {env}"),
+            _ => s.clone(),
+        };
+        match scopes.iter().map(one).collect::<Vec<String>>().split_last() {
+            None => "It may change no environment without an approval.".into(),
+            Some((last, [])) => format!("It may {last}."),
+            Some((last, rest)) => format!("It may {} and {last}.", rest.join(", ")),
+        }
+    }
+
     /// The key's algorithm, by the registry's name ("ed25519", "ecdsa-p256", "mldsa65",
     /// "ed25519+mldsa65", ...). A passkey whose COSE number the registry lacks is "cose:<n>".
     pub fn alg(&self) -> String {
@@ -991,7 +1008,7 @@ impl Trust {
     pub fn describe_change(&self, e: &Value) -> Vec<String> {
         let text = |k: &str| e.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let op = text("op");
-        let plural = |n: i64, one: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") };
+        let approvals = |n: i64| if n == 1 { "an approval".to_string() } else { format!("{n} approvals from different people") };
         let short = |h: &str| if h.chars().count() > 20 { format!("{}…", h.chars().take(20).collect::<String>()) } else { h.to_string() };
         let mut out: Vec<String> = vec![];
         match op.as_str() {
@@ -1022,15 +1039,13 @@ impl Trust {
                     Some(r) => {
                         out.push(format!("Make {env} strict"));
                         out.push(if r.approve == "widening" {
-                            format!("A change to {env} needs approval when it widens effects, routes or grants.")
+                            format!("A change to {env} that widens effects, routes or grants needs {}.", approvals(r.min))
                         } else {
-                            format!("Every change to {env} needs approval.")
+                            format!("Every change to {env} needs {}.", approvals(r.min))
                         });
-                        out.push(format!(
-                            "Each needs {} from different people{}.",
-                            plural(r.min, "approval"),
-                            r.irreversible_min.map(|n| format!(", {n} when the change can do something that can't be undone")).unwrap_or_default()
-                        ));
+                        if let Some(n) = r.irreversible_min.filter(|n| *n > r.min) {
+                            out.push(format!("One that can do something that can't be undone needs {}.", approvals(n)));
+                        }
                         if r.not_initiator == Some(true) {
                             out.push("The person who asked for a change can't be its only approver.".into());
                         }
@@ -1040,7 +1055,7 @@ impl Trust {
                             "Rolling back to the version served just before needs no approval.".into()
                         });
                         if let Some(a) = &r.adopt {
-                            out.push(format!("It also approves what {env} serves now ({}) as it is.", short(&a.ns)));
+                            out.push(format!("It also approves what {env} serves now ({}) as it is.", shadow_core::short_hash(&a.ns)));
                         }
                     }
                     None => {
@@ -1055,11 +1070,10 @@ impl Trust {
                     Some(r) => {
                         out.push(format!("Protect the branch {b}"));
                         out.push(if r.when == "always" {
-                            format!("Every change lands on {b} only through an approved request.")
+                            format!("Every change gets into {b} through a merge request with {}.", approvals(r.min))
                         } else {
-                            format!("Changes an agent wrote land on {b} only through an approved request.")
+                            format!("What an agent wrote gets into {b} through a merge request with {}.", approvals(r.min))
                         });
-                        out.push(format!("A request needs {} from different people.", plural(r.min, "approval")));
                         if r.not_initiator == Some(true) {
                             out.push("The person who answers for a request can't be its only approver.".into());
                         }
@@ -1095,11 +1109,18 @@ impl Trust {
                         out.push(format!("It signs with {how}{}.", k.label.as_ref().map(|l| format!(", named \"{l}\"")).unwrap_or_default()));
                         if k.kind == "human" {
                             out.push(format!("{} can then approve changes and sign trust entries.", k.principal));
-                        } else if let Some(s) = &k.scopes {
-                            out.push(format!("It may: {}.", s.join(", ")));
+                        } else {
+                            out.push(k.scopes_in_words());
                         }
                         if let Some(x) = &k.expires {
-                            out.push(format!("It stops counting at {x}."));
+                            out.push(match parse_iso(x) {
+                                // The day is enough, unless it is over within days.
+                                Some(end) if parse_iso(&text("time")).is_some_and(|made| end - made > 3 * 86_400_000) => {
+                                    format!("It stops counting on {}.", crate::util::day(end))
+                                }
+                                Some(end) => format!("It stops counting on {} at {} UTC.", crate::util::day(end), &crate::util::iso(end)[11..16]),
+                                None => format!("It stops counting at {x}."),
+                            });
                         }
                     }
                     None => out.push("Add a key (unreadable)".into()),
@@ -1109,7 +1130,7 @@ impl Trust {
                 out.push("Change how trust entries are signed".into());
                 let p = e.get("policy").cloned().unwrap_or(Value::Null);
                 if let Some(t) = p.get("threshold").and_then(Value::as_i64) {
-                    out.push(format!("Each trust entry needs {} (now {}).", plural(t, "signature"), self.policy.threshold));
+                    out.push(format!("Each trust entry needs {} (now {}).", crate::util::count(t, "signature"), self.policy.threshold));
                 }
                 if let Some(a) = p.get("algorithms") {
                     out.push(if a.is_null() { "Any supported algorithm may sign.".into() } else { format!("Algorithms: {a}") });

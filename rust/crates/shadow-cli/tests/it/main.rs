@@ -2,8 +2,12 @@
 //! 12. Tests that change process-wide state (the hash version written, environment
 //! variables) stay in binaries of their own next to this folder.
 
+#[path = "../../../shadow-codestore/tests/common/mod.rs"]
+mod common;
+
 mod agents;
 mod algorithms;
+mod approve;
 mod changes;
 mod changes_rehash;
 mod edit_files;
