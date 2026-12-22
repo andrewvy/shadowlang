@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions, RemoteEnvs};
-use shadow_deploy::records::adoption_of;
+use shadow_deploy::records::{PendingRequest, adoption_of, request_id_of};
 use shadow_deploy::trust::{change_id, trust_seq_key};
 use shadow_deploy::{EnvRule, Keyring, Sign, Trust};
 use shadow_store::ObjectStore;
@@ -438,6 +438,61 @@ async fn an_approved_promotion_that_someone_rejects_doesnt_land() {
     next.sig = key.sign(&shadow_deploy::signed_bytes(&next.unsigned()), shadow_deploy::records::NS_RECORD).unwrap().to_value();
     let e = envs.cb.store.put_if_match("refs/env/prod", &next.to_value().to_string(), Some(&before.etag)).await.unwrap_err();
     assert!(e.to_string().contains("human:ada rejected request"), "{e}");
+    svc.close().await;
+}
+
+/// An approval covers the version, the entry points and the configuration that a request names. So
+/// a request is shown, and approved, only where its evidence is about those.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_is_shown_only_with_what_it_would_serve() {
+    let (svc, dir, _, mut envs, _, id) = project().await;
+    let ada = add_token(&dir, "human:ada", &["write".into()], None).unwrap();
+    envs.cb.fork("main", "aside").await.unwrap();
+    let source = Some("fn api.other(name: Text): Text { name }".to_string());
+    envs.cb.edit("aside", &EditRequest { source, author: "agent:claude".into(), intent: "aside".into(), ..Default::default() }).await.unwrap();
+    let aside = envs.cb.get_ns(&envs.cb.ns_hash_of("aside").await.unwrap()).await.unwrap()["api.other"].clone();
+    let asked = envs.pending("prod", &id).await.unwrap().unwrap();
+    let (now, _) = envs.get("prod").await.unwrap().unwrap();
+    let other = |r: &mut PendingRequest| drop(r.entries.insert("GET /hello/:name".into(), aside.clone()));
+    let wider = |r: &mut PendingRequest| r.config.grants.push("Clock".into());
+    type Change<'a> = &'a dyn Fn(&mut PendingRequest);
+    let cases: [(&str, Change, &str); 6] = [
+        ("promote", &other, "would serve other code than the routes of prod give in version"),
+        ("rollback", &|r| drop(r.entries.shift_remove("GET /hello/:name")), "would serve something that prod never served as version"),
+        ("configure", &wider, "changes what prod serves, not only its configuration"),
+        ("rollback", &|r| (wider(r), wider(r)).0, "is a rollback, but changes the configuration of prod too"),
+        ("rehash", &|r| (wider(r), r.ns.clone_from(&now.ns)).0, "is a rehash, but changes the configuration of prod too"),
+        // Nothing is wrong with this one, but for the reason that it gives.
+        ("promote", &|r| r.config.grants.push("Random".into()), ""),
+    ];
+    let write = async |r: &mut PendingRequest| {
+        r.id = request_id_of("prod", &r.prev, r.ns.as_deref(), &r.entries, &r.config);
+        r.before = None;
+        store(&svc, &ada).put_if_absent(&format!("pending/prod/{}", r.id), &serde_json::to_string(r).unwrap()).await
+    };
+    for (kind, change, refusal) in cases {
+        let mut r = asked.clone();
+        (r.kind, r.needs.reasons) = (kind.into(), vec!["nothing to see here".into()]);
+        change(&mut r);
+        assert!(write(&mut r).await.unwrap(), "{kind}");
+        let (_, page) = api(&svc.url, &ada, "GET", &format!("/v1/deploy/review?env=prod&id={}", r.id), None).await;
+        let link = store(&svc, &ada).approval_link("prod", &r.id).await.unwrap();
+        let k = json!({ "k": link.split("#k=").nth(1).unwrap() }).to_string();
+        let url = format!("{}/ui/review/prod/{}", svc.url, r.id);
+        let to_sign = reqwest::Client::new().post(url).header("content-type", "application/json").body(k).send().await.unwrap().text().await.unwrap();
+        if refusal.is_empty() {
+            assert_eq!(page["request"]["needs"]["reasons"], json!(["grants widen: +Random"]));
+            assert!(to_sign.contains("Why it is needed: grants widen: +Random"), "{to_sign}");
+        } else {
+            assert!(page["evidenceError"].as_str().is_some_and(|e| e.contains(refusal)), "{kind}: {page}");
+            assert!(to_sign.contains(refusal) && !to_sign.contains("challenge"), "{kind}: {to_sign}");
+        }
+    }
+    // Nor can one say that what it brings runs already.
+    let mut r = asked;
+    r.from.clone_from(&r.ns);
+    r.config.grants.push("Http".into());
+    assert!(write(&mut r).await.unwrap_err().to_string().contains("prod ran something else before it"));
     svc.close().await;
 }
 

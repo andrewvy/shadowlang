@@ -841,7 +841,7 @@ async fn review(store: &Arc<GuardedStore>, envs: &tokio::sync::Mutex<Environment
     if !sees(tok, env) {
         return Err(err("guard", format!("token {} is not for {env}", tok.principal)));
     }
-    let Some(r) = get_json::<PendingRequest>(store, &format!("pending/{env}/{id}")).await? else {
+    let Some(mut r) = get_json::<PendingRequest>(store, &format!("pending/{env}/{id}")).await? else {
         return Err(err("missing", format!("no request {id} for {env}")));
     };
     if r.env != env || request_id_of(&r.env, &r.prev, r.ns.as_deref(), &r.entries, &r.config) != id {
@@ -867,10 +867,16 @@ async fn review(store: &Arc<GuardedStore>, envs: &tokio::sync::Mutex<Environment
     // The evidence, rebuilt as an approver sees it, but with cached test results: a page view
     // must not rerun every test. The approval page reruns them before anyone signs.
     let (evidence, evidence_error) = match &cur {
-        Some(c) if same => match envs.lock().await.evidence_of(c, &r, false).await {
-            Ok(e) => (Some(e), None),
-            Err(e) => (None, Some(e.message())),
-        },
+        Some(c) if same => {
+            let mut envs = envs.lock().await;
+            match envs.evidence_of(c, &r, false).await {
+                Ok(e) => {
+                    r.needs = envs.needs_of(c, &r).await?;
+                    (Some(e), None)
+                }
+                Err(e) => (None, Some(e.message())),
+            }
+        }
         Some(c) => (kept(store, c, &r).await, None),
         None => (None, None),
     };

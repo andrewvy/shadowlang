@@ -1201,6 +1201,7 @@ impl Codebase {
         let changes: Vec<&Change> = order.iter().map(|id| &g.nodes[id]).collect();
         let remounted = self.remount(&before, &mut ns, &changes, &moved.held).await?;
         wrote.retain(|n, _| ns.contains_key(n) && !self.is_pinned(&ns, n));
+        self.check_met(&before, &ns, &applied, &moved.held).await?;
         self.bring_friends(&before, &mut ns, &applied, &lists).await?;
         let came = self.came(&ns, &wrote, &renames).await?;
         let gone = renames.all.iter().map(|l| l.name).filter(|n| before.contains_key(*n));

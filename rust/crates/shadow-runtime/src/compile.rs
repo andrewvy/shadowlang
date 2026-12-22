@@ -372,6 +372,9 @@ pub struct Code {
     /// The body of a `handle`, run as its own code: `?` inside it returns from the enclosing
     /// function, so an early return passes through instead of ending here.
     pub(crate) thunk: bool,
+    /// For a lambda: which of the locals around it each of its captured values is (by de Bruijn
+    /// index there).
+    pub(crate) around: Vec<u32>,
 }
 
 impl Code {
@@ -546,6 +549,7 @@ impl Code {
             owner: self.owner.clone(),
             comp: Arc::from(&*self.comp),
             thunk: self.thunk,
+            around: self.around.clone(),
         }
     }
 }
@@ -672,6 +676,7 @@ fn compile_body(n: u32, body: &Expr, owner: &Arc<Def>, comp: &Str, outer: Vec<Lo
     cx.emit(Ins::Ret { src: dst });
     fuse(&mut cx.ins);
     let caps = cx.caps;
+    let around = caps.iter().map(|&at| (cx.outer.len() - 1 - at) as u32).collect();
     let code = Code {
         ins: cx.ins,
         nregs: cx.max,
@@ -690,6 +695,7 @@ fn compile_body(n: u32, body: &Expr, owner: &Arc<Def>, comp: &Str, outer: Vec<Lo
         owner: owner.clone(),
         comp: comp.clone(),
         thunk,
+        around,
     };
     if !code.verify() {
         debug_assert!(false, "compiled code failed verification:\n{}", code.dump());
