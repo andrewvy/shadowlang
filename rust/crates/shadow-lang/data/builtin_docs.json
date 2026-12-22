@@ -368,6 +368,7 @@
  "Column": "What a field has whose values a database can compare, so that a query can ask for it. An opaque type has it only if its own module says `impl Column<Email> {}`.\n\n```\nopaque type Email = { address: Text } for Column.Email\nimpl Column<Email> {}\n```",
  "TableRow": "A row of a table and its key.",
  "TableRef": "A table as [Db.read] and [Db.write] name it.",
+ "TableRule": "A rule that the rows of a table keep, or an index on it: `k` is the type of the table's keys, and `r` that of its rows. Libraries make them. `plan` says what to keep, as data, with each field by its path ([Field.path]), and `tables` are the other tables that the rule names.\n\n```\ntype Plan = { rule: Text, paths: List<List<Text>> }\nfn unique<k, r, a: Eq + Column>(f: Field<r, a>): TableRule<k, r> { TableRule { plan: Json.from(Plan { rule: \"unique\", paths: [Field.path(f)] }), tables: [] } }\n```",
  "DbRow": "A row as [Db.read] gives it to a handler of `Db`. Its key and its value are sealed.\n\n```\n// How many rows `f` reads.\nfn rowsRead<a>(f: fn() -> a / {Db}): Int / {Db} {\n  handle { f(); 0 } with Db(n = 0) {\n    read(t, plan) => { let rows = Db.read(t, plan); resume(rows, n + List.length(rows)) },\n    return(_) => n,\n  }\n}\n```",
  "DbExpect": "What a [DbChange] expects of the row before it: anything (`ExpectAny`), no row (`ExpectAbsent`) or this one (`ExpectRow`).",
  "DbThen": "What a [DbChange] does with the row: put another there (`ThenPut`), remove it (`ThenDelete`) or leave it as it is (`ThenKeep`).",

@@ -265,6 +265,7 @@ fn without_rust_builtins(v: Value) -> Value {
         "Net.close",
         "Table.ref",
         "TableRef",
+        "TableRule",
         "DbRow",
         "DbExpect",
         "DbThen",
