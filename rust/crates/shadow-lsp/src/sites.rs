@@ -162,6 +162,7 @@ impl Walker<'_> {
                     self.ty(a, self_name);
                 }
             }
+            SType::Effects { .. } => {}
         }
     }
 

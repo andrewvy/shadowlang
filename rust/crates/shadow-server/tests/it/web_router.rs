@@ -399,6 +399,83 @@ fn r(): Router { Router.routes([Route.with(g, Router.routes([Route.get("/t", h)]
     assert!(e.contains("GET /t needs Clock, which prod does not grant"), "{e}");
 }
 
+const SETUP: &str = r#"
+type Link = { url: Text }
+table links: Table<Text, Link>
+table archive: Table<Text, Link>
+
+// What a library has: it knows nothing of the app's tables and functions.
+type lib.Setup<e> = { home: Text, on: fn(Text) -> Int / {e}, pages: Table<Text, Link, {e}> }
+type lib.Signed<e> = { who: Text, setup: lib.Setup<{e}> }
+fn lib.signIn<e>(s: lib.Setup<{e}>, req: Request): Text / {e} { Int.toText(s.on("in")) ++ s.home }
+fn lib.count<e>(s: lib.Setup<{e}>): Html / {e} { <p>{Table.count(s.pages)}</p> }
+fn lib.signed<e>(s: lib.Setup<{e}>, req: Request): Result<lib.Signed<{e}>, HttpError> / {Clock} {
+  let _ = Clock.now();
+  Ok(lib.Signed { who: "ann", setup: s })
+}
+fn lib.me<e>(s: lib.Signed<{e}>, req: Request): Text / {e} { s.who ++ Int.toText(s.setup.on("me")) }
+fn lib.about<e>(_s: lib.Setup<{e}>, req: Request): Text { "about" }
+fn lib.routes<e>(): Router<lib.Setup<{e}>> {
+  Router.routes([
+    Route.get("/in", lib.signIn),
+    Route.get("/count", lib.count),
+    Route.get("/about", lib.about),
+    Route.with(lib.signed, Router.routes([Route.get("/me", lib.me)])),
+  ])
+}
+
+fn note(what: Text): Int / {Db<links>} { Table.put(links, what, Link { url: what }); Table.count(links) }
+fn setup(req: Request): Result<lib.Setup<{Db<links>}>, HttpError> { Ok(lib.Setup { home: "/home", on: note, pages: links }) }
+fn app(): Router { Router.routes([Route.with(setup, lib.routes())]) }
+"#;
+
+/// A library's routes run the app's own functions, and work on its tables, through the value the
+/// app's guard passes on. Each route performs just what that value's type says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_librarys_routes_perform_what_the_app_hands_them() {
+    let (mut envs, h, _dir) = env_with(SETUP, &[("ROUTER", "app")], &["Db<links>", "Clock"]).await;
+    let p = envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
+    let e = &p.record.entries;
+    for route in ["GET /in", "GET /count"] {
+        assert_eq!(envs.effects_of(&e[route]), ["Db<links>"], "{route}");
+    }
+    assert!(envs.effects_of(&e["GET /about"]).is_empty(), "it runs nothing it was handed");
+    assert_eq!(envs.effects_of(&e["GET /me"]), ["Clock", "Db<links>"]);
+
+    let refused = blocked(SETUP, &[("ROUTER", "app")], &["Db<archive>", "Clock"]).await;
+    for route in ["GET /in", "GET /count", "GET /me"] {
+        assert!(refused.contains(&format!("{route} needs Db<links>, which prod does not grant")), "{refused}");
+    }
+
+    let (srv, _dir) = web::serve_app_granting(SETUP, &[("ROUTER", "app")], &["Db<links>", "Clock"], web::local()).await;
+    let get = async |path: &str| reqwest::get(format!("http://{}{path}", srv.addr)).await.unwrap().text().await.unwrap();
+    assert_eq!(get("/in").await, "1/home");
+    assert_eq!(get("/me").await, "ann2");
+    assert!(get("/count").await.contains("<p>2</p>"));
+}
+
+/// The guard says which effects: without one, or with another value, no route is served.
+#[tokio::test]
+async fn a_librarys_routes_need_the_guard_they_are_written_for() {
+    // An effect of the app's own has no handler at a route.
+    let local = SETUP
+        .replace("fn note(what: Text): Int / {Db<links>} {", "fn note(what: Text): Int / {Db<links>, Fail<Text>} {")
+        .replace("Setup<{Db<links>}>, HttpError", "Setup<{Db<links>, Fail<Text>}>, HttpError");
+    let e = edit_error(&local).await;
+    assert!(e.contains("S0337") && e.contains("performs `Fail<Text>` when nothing can handle it any more"), "{e}");
+    // Without a guard.
+    let bare = format!("{SETUP}\nfn bare(): Router {{ lib.routes() }}");
+    let e = edit_error(&bare).await;
+    assert!(e.contains("S0302"), "{e}");
+    // One that hides what the function performs.
+    let hides = SETUP.replace("fn setup(req: Request): Result<lib.Setup<{Db<links>}>", "fn setup(req: Request): Result<lib.Setup<{}>");
+    let e = edit_error(&hides).await;
+    assert!(e.contains("S0403") && e.contains("Db<links>"), "{e}");
+    // A route's function that takes such a value can't be a route by itself.
+    let e = blocked(SETUP, &[("GET /in", "lib.signIn")], &["Db", "Clock"]).await;
+    assert!(e.contains("generic"), "{e}");
+}
+
 /// A layer may put a handler around the request it passes on. What a route leaves to run once it
 /// has answered would go past that handler, however the router was put together.
 #[tokio::test]

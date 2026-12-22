@@ -142,7 +142,7 @@ pub struct DocView {
     /// Effects the definition may perform, with whether each can be undone.
     pub effects: Vec<(String, bool)>,
     pub doc: Option<ShownDoc>,
-    /// The doc was written for an earlier version of the code.
+    /// The doc was written for another version of the code.
     pub stale: bool,
     pub members: Vec<(String, ShownDoc)>,
     /// For a namespace: its page doc and the names under it.
@@ -511,7 +511,7 @@ impl DocView {
             facts.push(format!("#{}", short_hash(h).trim_start_matches('#')));
         }
         if self.stale {
-            facts.push("⚠ doc written for an earlier version".into());
+            facts.push("⚠ doc written for another version".into());
         }
         out.push(dim(&facts.join(" · ")));
         if let Some(r) = &self.readme {
@@ -602,7 +602,7 @@ impl DocView {
             facts.push(if *rev { format!("`{e}`") } else { format!("`{e}` ⚠ irreversible") });
         }
         if self.stale {
-            facts.push("⚠ doc written for an earlier version".into());
+            facts.push("⚠ doc written for another version".into());
         }
         if !facts.is_empty() {
             out.push(facts.join(" · "));

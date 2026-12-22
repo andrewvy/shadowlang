@@ -2,7 +2,7 @@
 //! dependents, and move a branch with compare-and-swap.
 
 use crate::batch::{Around, Batch, Reverted};
-use crate::env::{Ctx, Env, EnvBase, Lookups, NsNames, Pend, PendTable, Pending, PendingTables, impl_index, key_for, table_type};
+use crate::env::{Ctx, Env, EnvBase, Lookups, NsNames, Pend, PendTable, Pending, PendingTables, impl_index, key_for, table_value_type};
 use crate::names::{Came, Naming, Refs, TableNames, Uses, by_name, hash_in};
 use crate::{BranchPtr, CbResult, Codebase, Kind, NsMap, Opaque, Written, err, err_with, lib_alias_of, obj, store_err};
 use indexmap::{IndexMap, IndexSet};
@@ -296,6 +296,7 @@ fn type_refs(t: &SType, out: &mut IndexSet<String>) {
                 type_refs(a, out);
             }
         }
+        SType::Effects { .. } => {}
     }
 }
 
@@ -1229,7 +1230,7 @@ impl Codebase {
                         (&r.name, &r.key, &r.row)
                     }
                 };
-                table_types.insert(n.clone(), PendTable { ty: table_type(key, row), made: made.clone() });
+                table_types.insert(n.clone(), PendTable { ty: table_value_type(key, row, made), made: made.clone() });
             }
 
             // 5. Check. Edited definitions must check or the patch is rejected; a dependent that

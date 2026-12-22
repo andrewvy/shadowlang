@@ -9,9 +9,9 @@
 //! checker only borrows the tree, so addresses are stable until it returns.
 
 use crate::core::{
-    DerivedDict, FieldTypes, answers_json, builtin, builtin_typedef, eff_head, eff_param, eff_param_index, effect_info, effect_of_op, flat_bounds,
-    grant_covers, is_eff_param, is_local_eff, later_args, local_eff, map_children, map_type, parse_local_eff, plain_encode, subst_params, tables, walk_type,
-    wrappable_ops,
+    DerivedDict, FieldTypes, answers_json, builtin, builtin_typedef, eff_head, eff_param, eff_param_index, effect_info, effect_of_op, effect_params,
+    flat_bounds, grant_covers, is_eff_param, is_local_eff, later_args, local_eff, map_children, map_type, parse_local_eff, plain_encode, subst_params,
+    table_effects, table_of, tables, walk_type, wrappable_ops,
 };
 use crate::kept::{Kept, SECRET, unkept};
 use crate::labels::{LabelContext, check_labels, worth_storing};
@@ -1039,10 +1039,40 @@ impl<'e> Checker<'e> {
     fn note_sets(&mut self, t: &Type, used: Option<&Expr>) {
         let mut any = false;
         each_set(t, &mut |set| any |= set.iter().any(|e| e.starts_with('?')) || set.iter().filter(|e| is_local_eff(e)).count() > 1);
+        if !any {
+            walk_type(t, &mut |x| any |= x.as_effects().is_some_and(|set| set.iter().any(|e| is_local_eff(e))));
+        }
         if any {
             let used = used.map(|e| self.callee_name(e));
-            self.sets.push(EffectSets { t: t.clone(), used, at: self.at.clone() });
+            for t in self.with_declared_sets(t) {
+                self.sets.push(EffectSets { t, used: used.clone(), at: self.at.clone() });
+            }
         }
+    }
+
+    /// `t`, and what the types in it that take effects are made of: a declaration such as `type
+    /// Try<e> = { run: fn() -> Int / {Fail<Text>, e} }` names effects that come together with
+    /// those it is given.
+    fn with_declared_sets(&self, t: &Type) -> Vec<Type> {
+        let mut all = vec![t.clone()];
+        let mut next = 0;
+        while let Some(t) = all.get(next).cloned() {
+            next += 1;
+            walk_type(&t, &mut |x| {
+                let Type::Named { h, args: Some(args) } = x else { return };
+                if h == "Table" || !args.iter().any(|a| a.as_effects().is_some()) {
+                    return;
+                }
+                let Some(td) = self.env.type_def(h) else { return };
+                for field in FieldTypes::of(&td, h, args).all() {
+                    // A recursive type comes back to itself, or to ever larger ones.
+                    if !all.contains(field) && all.len() < 200 && !regions::too_large(field) {
+                        all.push(field.clone());
+                    }
+                }
+            });
+        }
+        all
     }
 
     /// An effect set names each local effect once (S0333), also where a body performs an effect
@@ -1368,7 +1398,7 @@ impl<'e> Checker<'e> {
     /// them only where the runtime can tell them apart (S0335; see `regions`).
     fn keep_apart(&mut self, d: &TermDef) -> CR<()> {
         let env = self.env;
-        let Some(edge) = regions::edge(d, &mut |e| env.term_sig(e).ok()) else { return Ok(()) };
+        let Some(edge) = regions::edge(d, &mut |e| env.term_sig(e).ok(), &mut |h| env.type_def(h)) else { return Ok(()) };
         let Type::Fn { params, ret, eff } = &d.sig else { return Ok(()) };
         let own = Type::Fn { params: vec![], ret: Box::new(Type::Unit), eff: eff.clone() };
         let spans = d.spans.as_deref();
@@ -1447,7 +1477,14 @@ impl<'e> Checker<'e> {
             Type::List { a } => Type::List { a: Box::new(go(&a)) },
             Type::Option { a } => Type::Option { a: Box::new(go(&a)) },
             Type::Fn { params, ret, eff } => Type::Fn { params: params.iter().map(go).collect(), ret: Box::new(go(&ret)), eff: effects(&eff) },
-            Type::Named { h, args: Some(args) } if !args.is_empty() => Type::Named { h, args: Some(args.iter().map(go).collect()) },
+            Type::Named { h, args: Some(args) } if !args.is_empty() => {
+                let mut args: Vec<Type> = args.iter().map(go).collect();
+                // `Table<k, r, {Db}>` is written `Table<k, r>`.
+                if h == "Table" && args.get(2).and_then(Type::as_effects).is_some_and(|eff| eff == ["Db"]) {
+                    args.truncate(2);
+                }
+                Type::Named { h, args: Some(args) }
+            }
             t => t,
         }
     }
@@ -1471,6 +1508,7 @@ impl<'e> Checker<'e> {
                     _ => String::new(),
                 }
             ),
+            Type::Fn { ret, eff, .. } if ret.is_effects_mark() => format!("{{{}}}", eff.iter().map(|e| self.show_effect(e)).collect::<Vec<_>>().join(", ")),
             Type::Fn { params, ret, eff } => format!(
                 "fn({}) -> {}{}",
                 params.iter().map(|p| self.show_ro(p)).collect::<Vec<_>>().join(", "),
@@ -1553,6 +1591,13 @@ impl<'e> Checker<'e> {
                 // Type arguments are invariant; Html and Attribute only produce their messages, so theirs are covariant.
                 let aa = aa.clone().unwrap_or_default();
                 let ba = ba.clone().unwrap_or_default();
+                // A table fits where one whose functions may perform more is expected.
+                if let (Some(ea), Some(eb)) = (table_effects(&a), table_effects(&b)) {
+                    for (x, y) in aa.iter().zip(&ba).take(2) {
+                        self.unify(x, y, 0)?;
+                    }
+                    return self.effects_flow(&ea, &eb, pol);
+                }
                 if aa.len() != ba.len() {
                     return Err(CErr::Mismatch);
                 }
@@ -1631,6 +1676,9 @@ impl<'e> Checker<'e> {
         let span = x.node.clone().or_else(|| self.at.clone());
         let extra: Vec<String> = extra.iter().map(|e| self.show_effect(e)).collect();
         let ex = list(&ticks(&extra));
+        if !matches!((self.resolve(found), self.resolve(expected)), (Type::Fn { .. }, Type::Fn { .. })) {
+            return self.effect_arguments_differ(f, exp, extra, span, x);
+        }
         CErr::Diag(Box::new(ShadowError::new(
             "effect",
             format!("a function that performs {ex} is used where {} is expected", tick(&exp)),
@@ -1649,6 +1697,27 @@ impl<'e> Checker<'e> {
                     tick(&format!("fn(..) -> .. / {{{}}}", extra.join(", "))),
                     if extra.len() > 1 { "them" } else { "it" }
                 ))]),
+        )))
+    }
+
+    /// As `effect_mismatch`, for the effects that a type which is no function type has as an
+    /// argument, or somewhere inside.
+    fn effect_arguments_differ(&self, f: String, exp: String, extra: Vec<String>, span: Option<Arc<NodeSpan>>, x: &Expectation) -> CErr {
+        CErr::Diag(Box::new(ShadowError::new(
+            "effect",
+            "the effects of these types differ",
+            None,
+            obj(&[("def", json!(self.def_name)), ("expected", json!(exp)), ("found", json!(f)), ("missing", json!(extra))]),
+            DiagParts { span: span.as_deref().map(span_of_node), ..Default::default() }
+                .id("S0403")
+                .label(format!("expected {}, found {}", tick(&exp), tick(&f)))
+                .notes(vec![
+                    format!("in {}: only one of the two names {}", x.what, list(&ticks(&extra))),
+                    "what a function in a value may perform is part of the value's type, and so is what it takes to work on a table".into(),
+                ])
+                .help(vec![Help::msg(
+                    "name the same effects in both, or take a value with any effects, with a parameter: `fn send<e>(s: Setup<{e}>): Unit / {e}`",
+                )]),
         )))
     }
 
@@ -1753,6 +1822,7 @@ impl<'e> Checker<'e> {
     /// Fresh type and effect variables for a callee's type and effect parameters.
     fn instantiate(&mut self, t: &Type, m: &mut HashMap<String, Type>, em: &mut HashMap<String, String>) -> Type {
         match t {
+            t if t.is_effects_mark() => t.clone(),
             Type::Gen { n } => self.param_var(m, &format!("g:{n}")),
             Type::Param { i } => self.param_var(m, &format!("p:{i}")),
             Type::List { a } => Type::List { a: Box::new(self.instantiate(a, m, em)) },
@@ -1796,8 +1866,18 @@ impl<'e> Checker<'e> {
     /// Fresh type arguments for a generic user type, and its declaration.
     fn inst_type(&mut self, h: &str) -> CR<(TypeDef, Vec<Type>)> {
         let td = self.type_def(h)?;
-        let args = td.params.iter().flatten().map(|_| self.fresh()).collect();
+        let args = effect_params(&td).into_iter().map(|effects| if effects { Type::of_effects(vec![self.fresh_eff()]) } else { self.fresh() }).collect();
         Ok((td, args))
+    }
+
+    /// A field's type, as `field_type` gives it, where a value of it is read or given: effects that
+    /// the declaration names and those of a type argument can come together there.
+    fn field_used(&mut self, t: &Type, h: &str, args: &[Type]) -> Type {
+        let t = self.field_type(t, h, args);
+        if args.iter().any(|a| a.as_effects().is_some()) {
+            self.note_sets(&t, None);
+        }
+        t
     }
 
     /// A field type of type `h` with arguments `args`.
@@ -1940,7 +2020,7 @@ impl<'e> Checker<'e> {
                     &[],
                 ));
             };
-            cur = self.field_type(&ft, h, args.as_deref().unwrap_or_default());
+            cur = self.field_used(&ft, h, args.as_deref().unwrap_or_default());
         }
         Ok(cur)
     }
@@ -1992,6 +2072,16 @@ impl<'e> Checker<'e> {
             ExprKind::Ref { .. } | ExprKind::BRef { .. } | ExprKind::CRef { .. } => {
                 let (mut m, mut em) = (HashMap::new(), HashMap::new());
                 let sig = self.env.term_sig(e)?;
+                if self.env.table_name(e).is_some()
+                    && let Type::Named { args: Some(args), .. } = &sig
+                    && let [key, row, eff] = &args[..]
+                {
+                    // It may stand next to other tables, in a list or the arms of a `match`: what
+                    // is made of them performs the effects of each, so its own don't limit it.
+                    let v = self.fresh_eff();
+                    self.include(eff.as_effects().unwrap_or_default(), std::slice::from_ref(&v), None)?;
+                    return Ok(table_of(key.clone(), row.clone(), vec![v]));
+                }
                 let t = self.instantiate(&sig, &mut m, &mut em);
                 let td = self.env.term_def(e);
                 let bs = flat_bounds(td.as_ref().and_then(|d| d.tparams.as_deref()));
@@ -2014,6 +2104,7 @@ impl<'e> Checker<'e> {
                 };
                 let mut m = HashMap::new();
                 let t = self.inst(&b.sig, &mut m);
+                let t = self.table_op(name, t);
                 if let Type::Fn { params, .. } = &t {
                     let kept = later_args(name).iter().filter_map(|&i| params.get(i));
                     self.later.extend(kept.map(|kept| Later { name: name.clone(), kept: kept.clone(), at: self.at.clone() }));
@@ -2277,7 +2368,7 @@ impl<'e> Checker<'e> {
                     };
                     let xt = self.infer(x, locals, &mut field_effs[i])?;
                     effs.extend(field_effs[i].iter().cloned());
-                    let want_t = self.field_type(&ft, type_, &targs);
+                    let want_t = self.field_used(&ft, type_, &targs);
                     self.expect(&xt, &want_t, Expectation::new(Some(x), format!("field {}", tick(&format!("{}.{f}", self.env.type_name(type_))))))?;
                 }
                 if !by_name.is_sorted() {
@@ -2389,7 +2480,7 @@ impl<'e> Checker<'e> {
                         &[],
                     ));
                 };
-                Ok(self.field_type(&ft, h, args.as_deref().unwrap_or_default()))
+                Ok(self.field_used(&ft, h, args.as_deref().unwrap_or_default()))
             }
             ExprKind::Ctor { type_, ctor, args, as_fn } => {
                 if *as_fn {
@@ -2409,7 +2500,7 @@ impl<'e> Checker<'e> {
                         ));
                     };
                     return Ok(Type::Fn {
-                        params: vs.iter().map(|t| self.field_type(t, type_, &targs)).collect(),
+                        params: vs.iter().map(|t| self.field_used(t, type_, &targs)).collect(),
                         ret: Box::new(named_of(type_, targs.clone())),
                         eff: vec![],
                     });
@@ -2461,7 +2552,7 @@ impl<'e> Checker<'e> {
                 }
                 for (i, x) in args.iter().enumerate() {
                     let xt = self.infer(x, locals, effs)?;
-                    let want = self.field_type(&vs[i], type_, &targs);
+                    let want = self.field_used(&vs[i], type_, &targs);
                     self.expect(&xt, &want, Expectation::new(Some(x), format!("field {} of {}", i + 1, tick(ctor))))?;
                 }
                 Ok(named_of(type_, targs))
@@ -2730,6 +2821,10 @@ impl<'e> Checker<'e> {
             if !extra.is_empty() {
                 help.push(Help::msg(format!("remove the extra argument{}", if extra.len() > 1 { "s" } else { "" })));
             }
+            // No table settled what this performs: any table will do.
+            if let Some(eff) = params.first().filter(|_| built_in).and_then(table_effects) {
+                self.include(&["Db".into()], &eff, None)?;
+            }
             let shown = self.show(&ft);
             return Err(self.fail(
                 "S0301",
@@ -2921,6 +3016,24 @@ impl<'e> Checker<'e> {
         }
     }
 
+    /// The type of a built-in function that works on a table: it performs the effects of the table
+    /// it is given, not `Db`.
+    fn table_op(&mut self, name: &str, t: Type) -> Type {
+        let Type::Fn { mut params, ret, mut eff } = t else { return t };
+        if let Some(Type::Named { h, args: Some(args) }) = params.first_mut()
+            && h == "Table"
+            && args.len() == 2
+            && name.starts_with("Table.")
+        {
+            let v = self.fresh_eff();
+            for e in eff.iter_mut().filter(|e| *e == "Db") {
+                e.clone_from(&v);
+            }
+            args.push(Type::of_effects(vec![v]));
+        }
+        Type::Fn { params, ret, eff }
+    }
+
     /// The effect of a call on a known target: Table ops on a named table perform Db<table>,
     /// Http.read on a declared origin performs Http<origin>, and Http.send, Http.forward or
     /// Net.connect performs Net<origin>; on an origin made as the program runs, `<public>`.
@@ -2931,7 +3044,8 @@ impl<'e> Checker<'e> {
             && let Some(a0) = a0.filter(|a| matches!(a.k, ExprKind::Ref { .. } | ExprKind::BRef { .. }))
             && let Some(t) = self.env.table_name(a0)
         {
-            return eff.iter().map(|x| if x == "Db" { format!("Db<{t}>") } else { x.clone() }).collect();
+            // The variable for the effects of the table (see `table_op`) holds just this.
+            return eff.iter().map(|x| if x.starts_with('?') { format!("Db<{t}>") } else { x.clone() }).collect();
         }
         if name == "Http.read" || name == "Http.readStream" || is_net_origin_op(name) {
             // A declared origin names itself; any other (Origin.parse, a parameter) is known only as
@@ -3548,7 +3662,27 @@ impl<'e> Checker<'e> {
                 if ph != th {
                     return Fit::No;
                 }
+                // An impl for a table is for every table of the type, whatever working on it performs.
+                if let ("Table", Some([pk, pr, ..]), Some([k, r, ..])) = (&ph[..], pa.as_deref(), ta.as_deref()) {
+                    return self.match_head(pk, k, sub).and(|| self.match_head(pr, r, sub));
+                }
                 self.match_heads(pa.as_deref().unwrap_or_default(), ta.as_deref().unwrap_or_default(), sub)
+            }
+            // `impl<e> Close<Setup<{e}>>` is for any effects.
+            (Type::Fn { ret, eff, .. }, Type::Fn { eff: te, .. })
+                if ret.is_effects_mark()
+                    && t.as_effects().is_some()
+                    && let [e] = &eff[..]
+                    && is_eff_param(e) =>
+            {
+                match sub.get(&(eff_param_index(e) as u32)) {
+                    Some(before) if before.as_effects() != Some(te) => Fit::No,
+                    Some(_) => Fit::Yes,
+                    None => {
+                        sub.insert(eff_param_index(e) as u32, t.clone());
+                        Fit::Yes
+                    }
+                }
             }
             (Type::Fn { params: pa, ret: pr, eff: pe }, Type::Fn { params: ta, ret: tr, eff: te }) => {
                 self.match_heads(pa, ta, sub).and(|| self.match_head(pr, tr, sub)).and(|| self.match_effects(pe, te, sub))
@@ -3626,6 +3760,11 @@ impl<'e> Checker<'e> {
         });
         let place = |t: &Type| {
             map_type(t.clone(), &mut |x| match x {
+                x if x.as_effects().is_some() => Type::of_effects(vec![]),
+                Type::Named { h, args: Some(mut args) } if h == "Table" => {
+                    args.truncate(2);
+                    Type::Named { h, args: Some(args) }
+                }
                 Type::Param { i } => Type::Param { i: params.iter().position(|p| *p == i).unwrap_or_default() as u32 },
                 x => x,
             })
@@ -3719,7 +3858,12 @@ impl<'e> Checker<'e> {
                     Some(a) if !a.is_empty() => {
                         let mut out = Vec::new();
                         for t in a {
-                            out.push(self.desc_derive(trait_, t, whole, w, d)?);
+                            // What the functions in a value perform says nothing about its structure.
+                            if t.as_effects().is_none() {
+                                out.push(self.desc_derive(trait_, t, whole, w, d)?);
+                            } else if h != "Table" {
+                                out.push(Type::of_effects(vec![]));
+                            }
                         }
                         Ok(Type::Named { h: h.clone(), args: Some(out) })
                     }
@@ -4201,7 +4345,7 @@ impl<'e> Checker<'e> {
                 }
                 let targs = targs.clone().unwrap_or_default();
                 for (i, ap) in args.iter().enumerate() {
-                    let ft = self.field_type(&vs[i], h, &targs);
+                    let ft = self.field_used(&vs[i], h, &targs);
                     self.bind_pat(ap, &ft, binds)?;
                 }
                 Ok(())
