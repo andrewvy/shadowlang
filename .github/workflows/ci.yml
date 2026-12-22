@@ -112,6 +112,8 @@ jobs:
           --health-cmd "pg_isready -U trusty" --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       SHADOW_TEST_POSTGRES: 127.0.0.1:5432
+      # Where libs/test.sh downloads the libraries of libs/published. Unset, it skips them.
+      SHADOW_LIBS_REGISTRY: ${{ vars.SHADOW_LIBS_REGISTRY }}
       CARGO_PROFILE_DEV_OPT_LEVEL: "1"
       # A compiler warning fails the build. This job compiles every crate and test (for Linux), so
       # a warning can't land on main. Dependencies are unaffected (cargo caps their lints). The

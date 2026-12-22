@@ -1,0 +1,3 @@
+# Blessed libraries whose source is a project on a Hub: name, version, release hash.
+# libs/test.sh tests each new build of shadow against these releases (libs/README.md).
+format 0.1.0 sh2_a66cc43d1b8fb9eab85dbe952d2ccc5a7eaf60f549cde87786f03567e0589c3e

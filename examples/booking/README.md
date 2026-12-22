@@ -10,7 +10,7 @@ Most of it is libraries:
 | [ui](../../libs/ui/README.md), [parts](../../libs/parts/README.md) | The pages, and changing the day without loading the page again |
 | [form](../../libs/form/README.md) | The owner's forms: adding a service, and the opening hours, one row for each day |
 | [db](../../libs/db/README.md) | Which bookings touch a stretch of time |
-| [tzdata](../../libs/tzdata/README.md), [format](../../libs/format/README.md) | The shop's own clock, dates and prices |
+| [tzdata](../../libs/tzdata/README.md), format (`shadow doc format` once pinned) | The shop's own clock, dates and prices |
 | [stripe](../../libs/stripe/README.md) | The page where people pay, and refunds |
 | [email](../../libs/email/README.md), [resend](../../libs/resend/README.md) | Mail |
 
