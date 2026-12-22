@@ -362,8 +362,8 @@ pub fn default_toolchain() -> PathBuf {
 const COPY_NOTE: &str = "the Rust source of this toolchain (the image builds shadow from it)";
 
 /// What building `shadow` needs, copied to `to` with the same layout as the repository: the
-/// rust/ workspace without build output (target*) or the test corpus. Everything a crate
-/// includes at compile time (the standard library's source, data files) is inside it.
+/// rust/ workspace without build output (target*) or the test corpus, and the guide, which
+/// `shadow guide` prints. Everything else a crate includes at compile time is inside rust/.
 pub fn copy_rust_source(root: &Path, to: &Path) -> Result<()> {
     remove(to)?;
     let rust = root.join("rust");
@@ -376,8 +376,10 @@ pub fn copy_rust_source(root: &Path, to: &Path) -> Result<()> {
         }
         copy_rec(&entry.path(), &to.join("rust").join(&name))?;
     }
-    Ok(())
+    copy_rec(&root.join(GUIDE), &to.join(GUIDE))
 }
+
+const GUIDE: &str = "docs/getting-started.md";
 
 /// Entries of rust/ the image does not need: the corpus is only read by tests.
 const RUST_SKIP: &[&str] = &["corpus", ".git"];

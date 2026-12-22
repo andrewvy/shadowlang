@@ -326,7 +326,17 @@ pub fn format_evidence(e: &Evidence) -> String {
     for t in e.tests.iter().filter(|t| !t.pass) {
         lines.push(format!("    ✗ {}: {}", t.name, t.error.as_deref().unwrap_or("undefined")));
     }
-    for d in &e.effect_delta {
+    // An app with many routes shows the ones this version changes.
+    const SHOWN: usize = 12;
+    let changes = |route: &str| {
+        e.routes.iter().any(|r| r.added.iter().chain(&r.changed).any(|x| x.strip_prefix(route).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))))
+    };
+    let same = |d: &crate::records::EffectDelta| d.added.is_empty() && d.removed.is_empty() && !changes(&d.route);
+    let unchanged = Some(e.effect_delta.iter().filter(|d| same(d)).count()).filter(|n| *n > SHOWN);
+    if let Some(n) = unchanged {
+        lines.push(format!("  effects: as before on {n} routes"));
+    }
+    for d in e.effect_delta.iter().filter(|d| unchanged.is_none() || !same(d)) {
         let delta: Vec<String> = d.added.iter().map(|x| format!("+{x}")).chain(d.removed.iter().map(|x| format!("-{x}"))).collect();
         let tail = if delta.is_empty() { String::new() } else { format!("  ({})", delta.join(" ")) };
         lines.push(format!("  effects {}: {{{}}}{tail}", d.route, effect_words(e, &d.after).join(", ")));
@@ -336,7 +346,9 @@ pub fn format_evidence(e: &Evidence) -> String {
             r.added.iter().map(|x| format!("+{x}")).chain(r.changed.iter().map(|x| format!("~{x}"))).chain(r.removed.iter().map(|x| format!("-{x}"))).collect();
         lines.push(format!("  routes: {}", all.join(", ")));
     }
-    for r in e.responds.iter().flatten() {
+    let responds: Vec<_> = e.responds.iter().flatten().collect();
+    let brief = responds.len() > SHOWN;
+    for r in responds.into_iter().filter(|r| !brief || changes(&r.route)) {
         lines.push(format!("  {} answers {} through {}", r.route, r.handler, r.impls.join(", ")));
     }
     for t in e.tables.iter().flatten() {

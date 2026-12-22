@@ -6,6 +6,8 @@ This guide takes you from "Hello, world!" to a small web API, then rolls it back
 
 Plan for about an hour. You should be comfortable with a terminal and have written code in at least one other language.
 
+You can also read it from the terminal, a topic at a time: `shadow guide` lists the topics, and `shadow guide change a row type` prints the ones about that.
+
 **Contents**
 
 1. [Set up](#1-set-up)
@@ -267,7 +269,7 @@ The pieces:
 | `if c { a } else { b }` | An expression: both branches must have the same type. `else if` chains work. |
 | `fn(n: Int) => n + 1` | An anonymous function (a lambda). Passed straight to a function, it may leave out its parameter types, which come from that function: `List.map(numbers, fn(n) => n + 1)`. To pass a function that already has a name, write the name: `List.map(numbers, fizz)`. |
 | `xs \|> List.map(fizz) \|> List.length` | A pipe: the value on the left goes in as the first argument, so this is `List.length(List.map(xs, fizz))`. `x \|> f` is `f(x)`. It binds looser than any other operator (`a + b \|> f` is `f(a + b)`), and code prints back the way you wrote it, pipe or nested call. |
-| `List.map`, `List.filter`, `List.fold` | The usual list tools. See the [cheat sheet](#14-cheat-sheet) for the rest, and the standard library (section 13) for `std.List.take`, `std.List.sortBy` and friends. |
+| `List.map`, `List.filter`, `List.fold` | The usual list tools. See the [cheat sheet](#14-cheat-sheet) for the rest, and the standard library (section 13) for `List.take`, `List.sortBy` and friends. |
 
 There are no loops and no variables that change. Where you'd write a loop, use `List.map`, `List.filter` or `List.fold` (a "reduce" that carries a running value, here the total), or recursion. Recursion works as you'd expect (`factorial` calls itself). Functions that call each other also work, and they get stored as a single unit with one hash.
 
@@ -1529,6 +1531,8 @@ fn card(u: User): Html { <p>{u.name}</p> }                       // fine: name i
 fn me(u: User): Html @Personal { <p>{u.name} ({u.email})</p> }   // must be labelled
 ```
 
+A route may answer with a `@Personal` page, not with a `@Secret` one.
+
 **Your own types.** A record has no look of its own, so `{issue}` is an error with a hint. Show a field, or give the type one look for everyone with an impl:
 
 ```shadow
@@ -1654,6 +1658,7 @@ fn members.join(id: Text, email: Text): Response / {Db, Jobs, Log} {
 - **Effects add up.** Queuing a job needs the `Jobs` effect, and the job's own effects count as the caller's: `members.join` declares `Db` and `Log` because `members.welcome` performs them. So promote checks a job's effects against the environment's grants like any other call.
 - **Jobs run the current code.** A job is queued by name. If a promote changes `members.welcome`, jobs still waiting run the new version. Promote refuses to remove or change the argument type of a function that has jobs waiting; drop them with `shadow jobs drop <env> <function>` or `shadow promote --drop-pending <function>`. A workflow that started before such a promote may still queue a job after it: that job runs the old function, since its argument is of the old type.
 - **Failures are retried.** A job that fails is tried again after 10 s, 20 s, 40 s and so on, up to 5 attempts. After that it is listed by `shadow jobs` as failed, with the error id from the server log, and `shadow jobs retry <env> <n>` runs it again. Since a job can run again after a crash, write jobs so that running twice is harmless (here: check `welcomed` first).
+- **A job can ask for another try.** A job that answers a `Result` has failed when the answer is `Err`, so it is tried again like the others: `Err("the mail provider is busy")`. Answer `Ok(())` for what trying again won't mend. What the `Err` holds isn't written down anywhere, because it may be personal, so log what you want to know. The same goes for a schedule.
 - **Jobs queued in a transaction go in with it.** Inside `Table.atomic`, a job is queued only if the transaction goes in, and once however many times it runs: the job is written to the database with the rows. A transaction can't send email or charge a card, because it may run again or write nothing: queue a job that does it.
 - **In tests, jobs are queued but never run.** Test the job function on its own.
 
@@ -2365,7 +2370,14 @@ fn contact(m: Member): Text @Personal { m.email }
 
 The checker follows labelled data and enforces a few rules:
 
-- **Logs and event topics take only Public data** (`S0340`). `Log.info(m.email)` is an error, and so is publishing it with `Events.publish`, since every follower of a topic gets its events. So is `Log.info(Json.encode(m))`, because turning a whole value into text or JSON carries the labels of every field inside it. The rule also holds through a function that logs or publishes its parameter, and through a callback.
+- **Logs and event topics take only Public data** (`S0340`). `Log.info(m.email)` is an error, and so is publishing it with `Events.publish`, since every follower of a topic gets its events. So is `Log.info(Json.encode(m))`, because turning a whole value into text or JSON carries the labels of every field inside it. Where the type has an `impl Encode` of its own, what that gives out counts instead. The rule also holds through a function that logs or publishes its parameter, and through a callback.
+- **Secrets stay on the server** (`S0346`). What a route answers, and what a request to another server carries, may be personal but not secret. A handler that returns a `Member` answers with all of it, so no route can have one. Return a type without the key, or say once what a `Member` looks like from outside:
+
+  ```shadow
+  impl Encode<Member> { fn encode(m: Member): Json { Json.object(["id", "email"], [Json.from(m.id), Json.from(m.email)]) } }
+  ```
+
+  The same goes for a streamed answer, a socket, a live view and a guard's refusal. Promote checks it again, for a handler that only the environment names (`--route`) and for an impl that has changed since. A key that another server asks for is best kept as an environment secret: `Request.withAuth` sends it without your code reading it.
 - **Results say what they carry** (`S0341`). A function may pass on what its parameters carry, but if it reads a labelled field and returns it, the result's label must say so, as `contact` does. The error's help shows you the label to add.
 - **A labelled parameter limits what it accepts** (`S0342`). `fn mail(to: Text @Personal)` refuses `@Secret` data.
 - **A function that comes as a value says what it takes** (`S0345`). Of a parameter such as `send`, the checker knows only the type, and it may log what it is given. So it takes labelled data only if its type has the label, and then nobody can pass a function there that logs it. The same goes for the operations of your own effects, which any handler may answer. A function type that performs nothing, such as `fn(Text) -> Int`, needs no label: all it can do is give the data back.
@@ -2378,7 +2390,7 @@ The checker follows labelled data and enforces a few rules:
 - **A router has no label**, whatever its routes answer. A layer around them sees the answers, so what `next` gives back counts as personal data there: log its status, not its body. What a guard lets through must be Public, or a record with the label on its field.
 - **Questions about data are Public.** Lengths and yes/no tests such as `Text.contains(m.email, "@work.example")` or `a == b` don't carry the label, so you can count, compare and branch freely.
 
-Printing a value with a derived `Show` masks labelled fields: `Member { apiKey: <masked>, email: <masked>, id: "m1" }`. When labelled data really may go somewhere public, say why in the code with `asPublic(value, "reason")`. It performs the irreversible `Declassify` effect, so it appears in the effect delta, and in approvals on strict environments. The reason is recorded, never the value.
+Printing a value with a derived `Show` masks labelled fields: `Member { apiKey: <masked>, email: <masked>, id: "m1" }`. When labelled data really may go somewhere, say why in the code with `asPublic(value, "reason")`, as in `asPublic(Response.json(201, m), "a new key, shown once to its owner")`. It performs the irreversible `Declassify` effect, so it appears in the effect delta, and in approvals on strict environments. The reason is recorded, never the value.
 
 Code without labels keeps exactly the hashes it had before labels existed.
 
@@ -2413,11 +2425,11 @@ shadow run topWords "the cat and the hat" 1
 [{ first: "the", second: 2 }]
 ```
 
-`std.Pair` is the one exception to "in full": every file can write `Pair`, `Pair { first, second }` and `Pair.of`, as it writes `Option` and `Result`, unless the branch defines a `Pair` of its own.
+The `std.` can be left out: `List.take`, `Map.insert`, `Pair<Text, Int>` and `Date.addMonths` mean std's when nothing else has that name. A name of your own always comes first, and if you define a type called `Date`, no `Date.` name is std's any more. `shadow view` shows the full names.
 
 ### Shorter names: `use`
 
-Writing `std.List` every time gets long. A file can start with `use` lines, and its code then writes those names short:
+Other libraries' names, and parts of std's, need a `use` line to be written short. A file can start with several:
 
 ```shadow
 use std.List
@@ -2454,7 +2466,7 @@ When a `use` line makes a name mean both a builtin and something of yours (say `
 
 Everything the language names can be written that way: `builtin.Result`, `builtin.Fail`, `builtin.Some`. Without it, a name is yours if you have defined it. Code you already saved is never affected by any of this: it holds hashes, not names. So if you add a `Result` of your own, `shadow view` shows `builtin.Result` in the functions that used the language's, and what it shows can be saved again as it is.
 
-An import nothing in the file uses gets an `unused_import` warning. Writing `List.take` without the import gets an error whose help names `std.List.take` and the `use` line that would bring it in. In the editor, hover, go to definition and completion all follow the file's `use` lines.
+An import nothing in the file uses gets an `unused_import` warning. Writing a library's name short without the import gets an error whose help has the full name and the `use` line that would bring it in. In the editor, hover, go to definition and completion all follow the file's `use` lines.
 
 `shadow lib show std` lists every name with its type. What's in it:
 
@@ -2705,8 +2717,8 @@ effect Counter { fn next(): Int }                    // your own effect
 origin stripe = "https://api.stripe.com"             // a website, for Http<stripe> (Net<public>: any public address)
 type Member = { id: Text, email: Text @Personal }    // labelled field (@Personal, @Secret)
 opaque type Token = { raw: Text } for issue, spend   // only issue and spend see inside
-std.List.take(xs, 2)                                 // a library's name, used in full
-use std.List                                         // at the top of a file: List.take(xs, 2)
+std.List.take(xs, 2)  List.take(xs, 2)               // a library's name in full; std's also without `std.`
+use ui.{Line, page}                                  // at the top of a file: ui.page as page
 use std.{Map, Text.words}  use std.Text.slug as slug // several names; one name, renamed
 <p class="note">Hi {name}</p>                        // markup: an Html value, escaped when sent
 <input checked={done} required />  <>...</>          // Bool attributes, fragment
@@ -2784,7 +2796,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Look around | `shadow ls`, `shadow view name`, `shadow callers name`, `shadow deps name`, `shadow pack name` |
 | Run and test | `shadow run name args...`, `shadow test` |
 | Doing things at once | `Task.both(f, g)`, `Task.all(fs)`, `Task.map(xs, f)` (8 at a time), `Task.mapUpTo(n, xs, f)`, `Task.race(fs)`, `Task.timeout(ms, f)` (an `Option`, adds `Clock`), `Table.getMany(t, keys)`, `Sub.task(key, work, done)` in live views |
-| Docs | `/// text` above a definition (code blocks are checked, `[name]` links follow renames), `doc namespace` for an overview page, guides in `docs/*.md`, `shadow doc name` |
+| Docs | `/// text` above a definition (code blocks are checked, `[name]` links follow renames), `doc namespace` for an overview page, guides in `docs/*.md`, `shadow doc name`; `shadow guide words` for this guide |
 | History | `shadow log`, `shadow diff a b` |
 | Branches | `shadow fork from to`, `shadow merge from into`, `shadow branches`, `shadow changes [branch]`, `shadow pick <change> --into <branch>`, `shadow back-out <change>` |
 | Environments | `shadow env create/set/show/ls`, `shadow env rm <env> [--force]` (deletes its pointer, so `env ls` no longer lists it; its data under `data/<env>/` stays. Strict environments are refused: make one relaxed with `shadow trust env <env> --relaxed` first. One that serves code needs `--force`, since a server following it keeps serving that version until it restarts. Behind a Hub this needs an admin token.) |
