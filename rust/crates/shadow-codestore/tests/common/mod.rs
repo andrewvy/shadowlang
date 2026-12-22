@@ -72,17 +72,26 @@ impl FakePasskey {
         B64.encode(json!({ "type": ty, "challenge": challenge, "origin": self.origin, "crossOrigin": false }).to_string())
     }
 
-    /// navigator.credentials.create()
-    pub fn register(&self, options: &Value) -> Value {
-        let challenge = options["publicKey"]["challenge"].as_str().unwrap_or_else(|| panic!("no challenge in {options}"));
+    /// The public key as a registration carries it.
+    fn cose(&self) -> Vec<u8> {
         let p = self.key.verifying_key().to_encoded_point(false);
-        let cose = Cbor::Map(vec![
+        cbor(&Cbor::Map(vec![
             (Cbor::Int(1), Cbor::Int(2)),
             (Cbor::Int(3), Cbor::Int(-7)),
             (Cbor::Int(-1), Cbor::Int(1)),
             (Cbor::Int(-2), Cbor::Bytes(p.x().unwrap().to_vec())),
             (Cbor::Int(-3), Cbor::Bytes(p.y().unwrap().to_vec())),
-        ]);
+        ]))
+    }
+
+    /// This passkey as someone who registered it before knows it (`/ui/setup/use`).
+    pub fn known(&self) -> Value {
+        json!({ "credentialId": self.credential_id, "publicKey": B64.encode(self.cose()) })
+    }
+
+    /// navigator.credentials.create()
+    pub fn register(&self, options: &Value) -> Value {
+        let challenge = options["publicKey"]["challenge"].as_str().unwrap_or_else(|| panic!("no challenge in {options}"));
         let cred = B64.decode(&self.credential_id).unwrap();
         let mut auth = sha(self.rp_id.as_bytes());
         auth.push(0x01 | 0x04 | 0x40);
@@ -90,7 +99,7 @@ impl FakePasskey {
         auth.extend([0u8; 16]);
         auth.extend((cred.len() as u16).to_be_bytes());
         auth.extend(&cred);
-        auth.extend(cbor(&cose));
+        auth.extend(self.cose());
         let att = Cbor::Map(vec![
             (Cbor::Text("fmt".into()), Cbor::Text("none".into())),
             (Cbor::Text("attStmt".into()), Cbor::Map(vec![])),

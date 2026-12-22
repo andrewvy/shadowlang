@@ -155,6 +155,23 @@ async fn a_merge_reports_only_the_callers_no_later_change_fixed() {
 }
 
 #[tokio::test]
+async fn a_merged_table_stays_on_rows_it_can_hold() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", "type Login = { name: Text, key: Text }", "base").await;
+    cb.fork("main", "work").await.unwrap();
+    edit(&mut cb, "main", "type Login = { name: Text, key: Secret<Text> }", "the key is a secret").await;
+    edit(&mut cb, "work", "table logins: Table<Text, Login>\nfn logged(n: Text): Bool / {Db} { Option.isSome(Table.get(logins, n)) }", "keep them").await;
+    let (_, before) = ns(&mut cb, "work").await;
+    for (from, into) in [("work", "main"), ("main", "work")] {
+        let r = cb.merge(from, into, "human:me").await.unwrap();
+        assert!(matches!(&r.todos[..], [t] if t.name == "logins" && t.error.contains("Login holds a secret")), "{from}: {:?}", r.todos);
+    }
+    let (all, now) = ns(&mut cb, "main").await;
+    assert_eq!(ns(&mut cb, "work").await.0, all);
+    assert!(now["logins"] == before["logins"] && now["Login"] != before["Login"]);
+}
+
+#[tokio::test]
 async fn a_caller_broken_twice_is_reported_once() {
     let mut cb = fresh().await;
     edit(&mut cb, "main", "fn area(w: Int): Int { w * w }\nfn side(): Int { 3 }\nfn room(): Int { area(side()) }\n", "base").await;
