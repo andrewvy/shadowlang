@@ -28,7 +28,7 @@ use shadow_lang::core::{direct_deps, is_builtin_typedef, library_table, map_expr
 use shadow_lang::print::{Names, print_def, print_head, shorten};
 use shadow_lang::resolve::{NameCtx, type_named};
 use shadow_lang::surface::Import;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 /// What a definition calls one hash it refers to.
@@ -342,6 +342,13 @@ pub(crate) struct Came {
 }
 
 impl Came {
+    /// The definitions that call something by a name that `ns` doesn't have, each with that name, in
+    /// order.
+    pub(crate) fn lost(&self, ns: &NsMap) -> BTreeSet<(&str, &str)> {
+        let calls = self.calls.iter().flat_map(|(of, m)| m.values().flat_map(Called::names).map(move |n| (of.as_str(), n.as_str())));
+        calls.filter(|(_, n)| !ns.contains_key(*n)).collect()
+    }
+
     fn says(&self, of: &str, h: &str) -> &[String] {
         self.calls.get(of).and_then(|m| m.get(h)).map(Called::names).unwrap_or_default()
     }
@@ -530,6 +537,12 @@ impl Codebase {
     /// What the code of a namespace calls things.
     pub fn naming<'a>(&self, ns: &'a NsMap) -> Naming<'a> {
         Naming::new(self, ns)
+    }
+
+    /// Does the code of `name`, which is what it was `before`, call something by another name now?
+    pub(crate) fn reworded(&self, before: &Refs, now: &Naming, name: &str) -> bool {
+        let refers = now.ns.get(name).map(|h| self.refers_to(h)).unwrap_or_default();
+        refers.iter().any(|h| before.called(name, h).iter().map(Option::as_deref).ne(now.called(name, h)))
     }
 
     /// Whose names an older version of `name` is read with: the current one's are not its own.

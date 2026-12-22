@@ -284,3 +284,115 @@ async fn libraries_that_a_merge_brings_together_agree_on_an_order() {
     move_to(&mut app, &reg, "newer", "color", "1.1.0").await.unwrap();
     refused(&app, "sorter", "newer", "S0915", "uses the `Order` that `color.Color` has in acme/color 1.0.0").await;
 }
+
+/// The change that an operation made on a branch.
+async fn made(app: &mut Codebase, r: &shadow_codebase::EditResult) -> String {
+    app.change_id(r.patch.as_deref().unwrap()).await.unwrap()
+}
+
+/// The branch's changes, applied from nothing, give the names it has.
+async fn adds_up(app: &mut Codebase, branch: &str) {
+    let (ptr, _) = app.get_branch(branch).await.unwrap().unwrap();
+    let heads = app.branch_heads(&ptr).await.unwrap();
+    assert_eq!(app.materialize(&heads).await.unwrap(), names(app, branch).await, "{branch}");
+}
+
+async fn back_out(app: &mut Codebase, change: &str, branch: &str, with_dependents: bool) {
+    app.back_out(change, branch, with_dependents, "human:me").await.unwrap_or_else(|e| panic!("{}", e.message()));
+    adds_up(app, branch).await;
+}
+
+#[tokio::test]
+async fn an_upgrade_is_backed_out_with_all_its_names() {
+    let reg = registry();
+    greetings(&reg, &publisher("agent:acme").await, "acme/hello").await;
+    let mut app = app(&reg, &[]).await;
+    let before = names(&mut app, "main").await;
+    let up = upgrade(&mut app, &reg, "main", "2.0.0").await.unwrap().unwrap();
+    let up = made(&mut app, &up).await;
+    app.fork("main", "older").await.unwrap();
+    back_out(&mut app, &up, "main", false).await;
+    assert_eq!(names(&mut app, "main").await, before);
+    // A branch that has the upgrade doesn't bring it back, and loses it with this one.
+    app.edit("older", &on("fn loud(): Text { greet() ++ \"!\" }")).await.unwrap();
+    for (from, into) in [("older", "main"), ("main", "older")] {
+        app.merge(from, into, "human:me").await.unwrap();
+        adds_up(&mut app, into).await;
+        assert_eq!(has(&mut app, into).await, "acme/hello 1.0.0: hi one", "{into}");
+    }
+
+    // What only the later release has goes, and so does the code that calls it.
+    app.pick(&up, "main", "human:me").await.unwrap();
+    assert_eq!(has(&mut app, "main").await, "acme/hello 2.0.0: hi one three");
+    let r = app.edit("main", &on("fn thrice(): Text { hello.three() }")).await.unwrap();
+    let thrice = shadow_core::short_hash(&made(&mut app, &r).await);
+    let e = app.back_out(&up, "main", false, "human:me").await.unwrap_err();
+    assert!(e.message().ends_with(&format!("1 change on 'main' builds on it: {thrice} test")), "{}", e.message());
+    back_out(&mut app, &up, "main", true).await;
+    assert_eq!(has(&mut app, "main").await, "acme/hello 1.0.0: hi one");
+    assert!(!names(&mut app, "main").await.contains_key("thrice"));
+}
+
+#[tokio::test]
+async fn backing_out_one_of_two_upgrades_leaves_the_other() {
+    let reg = registry();
+    greetings(&reg, &publisher("agent:acme").await, "acme/hello").await;
+    let mut app = app(&reg, &["minor", "major"]).await;
+    let mut ups = vec![];
+    for (branch, version) in [("minor", "1.1.0"), ("major", "2.0.0")] {
+        let r = upgrade(&mut app, &reg, branch, version).await.unwrap().unwrap();
+        ups.push(made(&mut app, &r).await);
+        app.merge(branch, "main", "human:me").await.unwrap();
+    }
+    assert_eq!(held(&mut app, "main").await, ["hello"]);
+    for (i, left) in ["acme/hello 2.0.0: hi one three", "acme/hello 1.1.0: hi one two"].into_iter().enumerate() {
+        let on = format!("without {i}");
+        app.fork("main", &on).await.unwrap();
+        back_out(&mut app, &ups[i], &on, false).await;
+        assert_eq!(held(&mut app, &on).await, Vec::<String>::new());
+        assert_eq!(has(&mut app, &on).await, left);
+        // One that was in between takes that over.
+        app.merge("main", &on, "human:me").await.unwrap();
+        assert_eq!(has(&mut app, &on).await, left);
+        app.fork("main", &format!("into {i}")).await.unwrap();
+        app.merge(&on, &format!("into {i}"), "human:me").await.unwrap();
+        assert_eq!(names(&mut app, &format!("into {i}")).await, names(&mut app, &on).await);
+    }
+    // Settled on one of them, that is not taken back to both.
+    let r = upgrade(&mut app, &reg, "main", "2.0.0").await.unwrap().unwrap();
+    let settled = made(&mut app, &r).await;
+    let e = app.back_out(&settled, "main", false, "human:me").await.unwrap_err();
+    assert_eq!(e.message(), "without what is to be backed out, `hello` is changed two ways again");
+    assert!(e.help[0].message.starts_with("acme/hello 1.1.0 or acme/hello 2.0.0; `shadow lib upgrade hello"), "{}", e.help[0].message);
+}
+
+#[tokio::test]
+async fn a_library_comes_and_goes_with_the_change_that_pinned_it() {
+    let reg = registry();
+    greetings(&reg, &publisher("agent:acme").await, "acme/hello").await;
+    let mut app = fresh().await;
+    app.edit("main", &on("fn hi(): Text { \"hi\" }")).await.unwrap();
+    let before = names(&mut app, "main").await;
+    pin(&mut app, &reg, "main", "acme/hello", "1.0.0").await;
+    let pinned = app.changes("main", 1).await.unwrap().changes.remove(0).id;
+    app.edit("main", &on("fn greet(): Text { hello.hi() }")).await.unwrap();
+    let with = names(&mut app, "main").await;
+    let e = app.back_out(&pinned, "main", false, "human:me").await.unwrap_err();
+    assert_eq!(e.code, "dependents");
+    back_out(&mut app, &pinned, "main", true).await;
+    assert_eq!(names(&mut app, "main").await, before);
+    let out = app.changes("main", 1).await.unwrap().changes.remove(0).id;
+    back_out(&mut app, &out, "main", false).await;
+    assert_eq!(names(&mut app, "main").await, with);
+
+    // One that was removed comes back, unless its names are taken.
+    app.edit("main", &on("fn greet(): Text { hi() }")).await.unwrap();
+    let r = remove_library(&mut app, "main", "human:me", "hello").await.unwrap();
+    let removed = made(&mut app, &r).await;
+    app.fork("main", "taken").await.unwrap();
+    app.edit("taken", &on("fn hello.mine(): Text { \"mine\" }")).await.unwrap();
+    let (id, says) = id_of(app.back_out(&removed, "taken", false, "human:me").await);
+    assert_eq!(id, "S0910", "{says}");
+    back_out(&mut app, &removed, "main", false).await;
+    assert_eq!(has(&mut app, "main").await, "acme/hello 1.0.0: hi one");
+}

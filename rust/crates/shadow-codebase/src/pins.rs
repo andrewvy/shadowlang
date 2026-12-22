@@ -7,7 +7,7 @@
 //!
 //! What a pin is refused for, changes that bring the same together are refused for.
 
-use crate::changes::{Change, Graph, Held, Move};
+use crate::changes::{Graph, Held, Move};
 use crate::edit::Stranded;
 use crate::shared::check_shared;
 use crate::{CbResult, Codebase, Kind, NsMap, err_with, libs_of, obj};
@@ -64,8 +64,8 @@ impl Codebase {
         let Some((alias, export)) = held.name.split_once('.') else { return Ok(false) };
         let left = held.candidates.iter().filter_map(|c| Some((&g.nodes[&c.change], c.hash.as_ref()?)));
         for (change, h) in left {
-            let pin = match change.moves.iter().rev().filter_map(Move::leaves).find(|(n, _)| *n == alias) {
-                Some((_, pin)) => self.pin(pin).await?,
+            let pin = match change.touches().swap_remove(alias).and_then(|(_, left)| left) {
+                Some(pin) => self.pin(&pin).await?,
                 None => None,
             };
             if pin.is_none_or(|l| l.exports.get(export) != Some(h)) {
@@ -101,12 +101,12 @@ impl Codebase {
         Ok(Some(format!("{}; {settle} settles it", said.join(" or "))))
     }
 
-    /// Put the names of the libraries that `changes` moved in order, now that `ns` has all their
-    /// moves: under each alias, what the pin there exports. False if they were.
-    pub(crate) async fn remount(&mut self, before: &NsMap, ns: &mut NsMap, changes: &[&Change], held: &[Held]) -> CbResult<bool> {
-        // What each alias was: here, and as each of the changes left it.
+    /// Put the names under the aliases that `moves` touch in order, now that `ns` has all of these:
+    /// under each alias, what the pin there exports. False if they were.
+    pub(crate) async fn remount(&mut self, before: &NsMap, ns: &mut NsMap, moves: &[&Move], held: &[Held]) -> CbResult<bool> {
+        // What each alias was: here, and as each of the moves left it.
         let mut was: IndexMap<&str, Vec<&String>> = IndexMap::new();
-        for m in changes.iter().flat_map(|c| &c.moves) {
+        for m in moves {
             for alias in m.names().into_iter().map(alias_of) {
                 was.entry(alias).or_insert_with(|| before.get(alias).into_iter().collect());
             }

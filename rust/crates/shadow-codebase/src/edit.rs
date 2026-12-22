@@ -2,6 +2,7 @@
 //! dependents, and move a branch with compare-and-swap.
 
 use crate::batch::{Around, Batch, Reverted};
+use crate::changes::Undo;
 use crate::env::{Ctx, Env, EnvBase, Lookups, NsNames, Pend, PendTable, Pending, PendingTables, chosen_impls, key_for, table_value_type};
 use crate::names::{Came, Naming, Refs, TableNames, Uses, by_name, exports, hash_in, renamed};
 use crate::unnamed::unnamed;
@@ -249,6 +250,10 @@ pub struct Edited {
     pub impls: HashMap<String, String>,
     /// Definitions that changes left with something that has no name here any more.
     pub(crate) stranded: Vec<Stranded>,
+    /// Of one that only takes changes back: which.
+    pub(crate) undo: Option<Undo>,
+    /// Changes that it comes after, whatever it writes.
+    pub(crate) on: Vec<String>,
 }
 
 /// A definition that refers to something by a name that is gone.
@@ -1648,7 +1653,7 @@ impl Codebase {
         let lists = self.friend_ops(&opaque, &self.opaque_types(&ns), &req.renames);
         unchanged.retain(|n| !lists.iter().any(|o| o.names().contains(&n.as_str())));
         ops.extend(lists);
-        Ok(Edited { ns, ops, unchanged, todos, holes, warnings, impls, stranded })
+        Ok(Edited { ns, ops, unchanged, todos, holes, warnings, impls, stranded, undo: None, on: vec![] })
     }
 
     /// The definitions that changes left with a name that is gone: one side took it away, and the

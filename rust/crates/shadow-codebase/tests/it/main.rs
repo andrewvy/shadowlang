@@ -4,6 +4,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod backed_out;
 mod batch;
 mod cache;
 mod cannot_run;
