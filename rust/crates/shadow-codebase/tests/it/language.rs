@@ -215,6 +215,42 @@ async fn a_name_is_declared_and_given_once() {
     }
 }
 
+/// The order a record's fields are written in counts only where two of them do something.
+#[tokio::test]
+async fn a_record_literal_keeps_the_order_its_fields_run_in() {
+    let mut cb = codebase().await;
+    let src =
+        "type P = { x: Int, y: Int, z: Int }\nfn log(n: Int): Int / {Log} { Log.info(\"${n}\"); n }\nfn go(p: P, r: Option<Int>): Option<P> / {Log} { None }";
+    assert_eq!(edit(&mut cb, src).await, Ok(false));
+    let go = |body: &str| format!("fn go(p: P, r: Option<Int>): Option<P> / {{Log}} {{ {body} }}");
+    for (written, printed, others) in [
+        // Plain values, and one that does something: by name.
+        ("Some(P { z: 1, y: 2, x: 3 })", "P { x: 3, y: 2, z: 1 }", vec!["Some(P { x: 3, y: 2, z: 1 })"]),
+        ("Some(P { z: log(1), y: 2, x: 3 })", "P { x: 3, y: 2, z: log(1) }", vec!["Some(P { y: 2, x: 3, z: log(1) })"]),
+        // Two that do something, by name already.
+        ("Some(P { x: log(1), z: log(2), y: 2 })", "P { x: log(1), y: 2, z: log(2) }", vec!["Some(P { y: 2, x: log(1), z: log(2) })"]),
+        // As written.
+        ("Some(P { y: 2, z: log(1), x: log(2) })", "P { z: log(1), x: log(2), y: 2 }", vec!["Some(P { z: log(1), y: 2, x: log(2) })"]),
+        ("Some(P { z: log(1), x: log(2), ..p })", "P { z: log(1), x: log(2), ..p }", vec!["Some(P { z: log(1), y: p.y, x: log(2) })"]),
+        ("Some(P { z: r?, y: log(1), ..p })", "P { z: r?, y: log(1), ..p }", vec!["Some(P { x: p.x, z: r?, y: log(1) })"]),
+        // A `?` inside a lambda doesn't leave this function.
+        (
+            "let f = fn(g: fn(Option<Int>) -> Option<Int>) => 1; Some(P { z: f(fn(o) => Some(o?)), y: f(fn(o) => Some(o?)), ..p })",
+            "P { y: f(fn(o) => Some(o?)), z: f(fn(o) => Some(o?)), ..p }",
+            vec![],
+        ),
+    ] {
+        assert_eq!(edit(&mut cb, &go(written)).await, Ok(false), "{written}");
+        let shown = view(&mut cb, "go").await;
+        assert!(shown.contains(printed), "{shown}");
+        let ns = cb.ns_hash_of("main").await.unwrap();
+        for same in others.into_iter().map(go).chain([shown]) {
+            assert_eq!(edit(&mut cb, &same).await, Ok(true), "{same}");
+            assert_eq!(cb.ns_hash_of("main").await.unwrap(), ns, "{same}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn http_error_is_a_record_and_question_mark_says_how_to_reach_it() {
     let mut cb = codebase().await;

@@ -14,7 +14,7 @@ use crate::core::{
 };
 use crate::labels::{LabelContext, check_labels};
 use crate::regions;
-use crate::resolve::{ONE_TYPE_EACH, sort_effects, suggest};
+use crate::resolve::{ONE_TYPE_EACH, js_cmp, sort_effects, suggest};
 use indexmap::IndexSet;
 use serde_json::{Map, Value, json};
 use shadow_core::ast::{Case, Expr, ExprKind, HandleClause, HandleState, NodeSpan, Param, Pat, TermDef, Type, TypeDef};
@@ -320,6 +320,8 @@ pub struct Checker<'e> {
     path_hint: Option<Type>,
     /// Field paths used as getter functions, with their record type: elaborated into lambdas.
     getters: HashMap<usize, Type>,
+    /// The effects of each field, for a record literal whose fields aren't written in the order of their names.
+    field_effs: HashMap<usize, Vec<Effs>>,
 }
 
 /// `.a.b` of type `Field<r, t>`: `r` must be a record with a field `a` whose type has a field `b` of type `t`.
@@ -506,6 +508,7 @@ impl<'e> Checker<'e> {
             paths: vec![],
             path_hint: None,
             getters: HashMap::new(),
+            field_effs: HashMap::new(),
         }
     }
 
@@ -1837,7 +1840,12 @@ impl<'e> Checker<'e> {
                 };
                 let names: Vec<String> = want.iter().map(|(n, _)| n.clone()).collect();
                 let mut given = HashSet::new();
-                for (f, x) in fields {
+                // By name, so that the types found don't depend on the order they are written in.
+                let mut by_name: Vec<usize> = (0..fields.len()).collect();
+                by_name.sort_by(|&a, &b| js_cmp(&fields[a].0, &fields[b].0));
+                let mut field_effs = vec![Effs::new(); fields.len()];
+                for &i in &by_name {
+                    let (f, x) = &fields[i];
                     if !given.insert(f) {
                         let span = x.span.clone().or_else(|| self.at.clone());
                         return Err(self.fail(
@@ -1862,9 +1870,13 @@ impl<'e> Checker<'e> {
                             &[],
                         ));
                     };
-                    let xt = self.infer(x, locals, effs)?;
+                    let xt = self.infer(x, locals, &mut field_effs[i])?;
+                    effs.extend(field_effs[i].iter().cloned());
                     let want_t = self.field_type(&ft, type_, &targs);
                     self.expect(&xt, &want_t, Expectation::new(Some(x), format!("field {}", tick(&format!("{}.{f}", td.name)))))?;
+                }
+                if !by_name.is_sorted() {
+                    self.field_effs.insert(key(e), field_effs);
                 }
                 let missing: Vec<String> = names.iter().filter(|f| !fields.iter().any(|(n, _)| n == *f)).cloned().collect();
                 if !missing.is_empty() {
@@ -2851,11 +2863,14 @@ impl<'e> Checker<'e> {
                 let cases = cases.iter().map(|c| Ok(Case { pat: c.pat.clone(), body: el(&c.body, self)?, span: None })).collect::<CR<_>>()?;
                 ExprKind::Match { scrut, cases, let_else: *let_else }
             }
-            ExprKind::Record { type_, fields, short } => ExprKind::Record {
-                type_: type_.clone(),
-                fields: fields.iter().map(|(n, x)| Ok((n.clone(), el(x, self)?))).collect::<CR<_>>()?,
-                short: short.clone(),
-            },
+            ExprKind::Record { type_, fields, short } => {
+                let done = fields.iter().map(|(n, x)| Ok((n.clone(), el(x, self)?))).collect::<CR<Vec<_>>>()?;
+                let fields = match self.field_effs.get(&key(e)) {
+                    Some(effs) => in_order(done, |i| !self.held(&effs[i].iter().cloned().collect::<Vec<_>>()).is_empty() || may_leave(&fields[i].1)),
+                    None => done,
+                };
+                ExprKind::Record { type_: type_.clone(), fields, short: short.clone() }
+            }
             ExprKind::Field { e: x, name } => ExprKind::Field { e: Box::new(el(x, self)?), name: name.clone() },
             ExprKind::Ctor { type_, ctor, args, as_fn } => {
                 ExprKind::Ctor { type_: type_.clone(), ctor: ctor.clone(), args: args.iter().map(|a| el(a, self)).collect::<CR<_>>()?, as_fn: *as_fn }
@@ -3645,6 +3660,31 @@ fn has_var(t: &Type) -> bool {
 }
 
 /// The first `resume` in `e` that belongs to the clause being checked (not one inside a nested `handle`'s clauses).
+/// The fields of a record literal in the order they are stored and run in. Where two or more of them
+/// `act` (perform an effect, or may leave the function), and not in the order of their names, those
+/// go first, as they were written. All others go by name, so that where a plain value is written
+/// makes no difference to the hash.
+fn in_order(fields: Vec<(String, Expr)>, act: impl Fn(usize) -> bool) -> Vec<(String, Expr)> {
+    let acts: Vec<bool> = (0..fields.len()).map(act).collect();
+    let as_written = !fields.iter().zip(&acts).filter(|(_, a)| **a).is_sorted_by(|(x, _), (y, _)| js_cmp(&x.0, &y.0).is_le());
+    let (mut first, mut rest) = (vec![], vec![]);
+    for (field, a) in fields.into_iter().zip(acts) {
+        if a && as_written { first.push(field) } else { rest.push(field) }
+    }
+    rest.sort_by(|a, b| js_cmp(&a.0, &b.0));
+    first.append(&mut rest);
+    first
+}
+
+/// Whether running `e` may end what it is in before its value is there: a `?` or a `resume`, outside any lambda.
+fn may_leave(e: &Expr) -> bool {
+    match &e.k {
+        ExprKind::Try { .. } | ExprKind::Resume { .. } => true,
+        ExprKind::Lam { .. } => false,
+        _ => crate::core::children(e).into_iter().any(may_leave),
+    }
+}
+
 fn find_resume(e: &Expr) -> Option<&Expr> {
     match &e.k {
         ExprKind::Resume { .. } => Some(e),

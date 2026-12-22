@@ -2551,7 +2551,7 @@ xs |> List.map(f) |> List.length // pipe: List.length(List.map(xs, f))
 let Some(x) = e else { d };     // unwrap, or the block is d
 let { a, b: c } = r;            // read fields a and b into a and c
 Task { title, done }            // short for Task { title: title, done: done }
-Point { x: 1, y: 2 }            // record literal; p.x reads a field
+Point { x: 1, y: 2 }            // record literal, its fields run as written; p.x reads one
 Point { x: 5, ..p }             // p with x changed
 List.map(xs, Some)              // a constructor not called is a function
 [1, 2, 3]                       // list

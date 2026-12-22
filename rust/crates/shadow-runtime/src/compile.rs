@@ -22,6 +22,7 @@ use crate::eval::{Ctl, R, Runtime, fail, lit, lit_eq};
 use crate::value::*;
 use shadow_core::ast::{Def, Expr, ExprKind, Pat};
 use shadow_lang::regions::Edge;
+use shadow_lang::resolve::js_cmp;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -978,12 +979,17 @@ impl<'a> Ctx<'a> {
             }
             ExprKind::Record { fields, .. } => {
                 let base = self.regs(fields.len() as u32);
-                for (i, (_, x)) in fields.iter().enumerate() {
+                // The fields run in the order they are stored in, and a record holds them by name.
+                let mut names: Vec<String> = fields.iter().map(|(n, _)| n.clone()).collect();
+                names.sort_by(|a, b| js_cmp(a, b));
+                names.dedup();
+                for (n, x) in fields {
                     let s2 = self.next;
+                    let i = names.iter().position(|m| m == n).unwrap_or(0);
                     self.expr(x, base + i as u32, false);
                     self.next = s2;
                 }
-                self.shapes.push(fields.iter().map(|(n, _)| n.clone()).collect());
+                self.shapes.push(names.into());
                 let shape = (self.shapes.len() - 1) as u32;
                 self.emit(Ins::Record { dst, shape, args: base });
             }

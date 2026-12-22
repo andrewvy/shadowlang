@@ -1588,8 +1588,7 @@ impl<'a> Resolver<'a> {
                 if let Some(b) = base {
                     return self.record_update(e, type_name, fields, b, &h, scope, short);
                 }
-                let mut fs = fields.iter().map(|(f, x)| Ok((f.clone(), self.expr(x, scope)?))).collect::<RResult<Vec<_>>>()?;
-                sort_by_name(&mut fs);
+                let fs = fields.iter().map(|(f, x)| Ok((f.clone(), self.expr(x, scope)?))).collect::<RResult<Vec<_>>>()?;
                 let mut short = short.clone();
                 short.sort_by(|a, b| js_cmp(a, b));
                 k(ExprKind::Record { type_: h, fields: fs, short })
@@ -1650,7 +1649,6 @@ impl<'a> Resolver<'a> {
         let b = if local { self.expr(base, scope)? } else { Expr::new(ExprKind::Local { i: 0 }) };
         let mut fs = fields.iter().map(|(f, x)| Ok((f.clone(), self.expr(x, &inner)?))).collect::<RResult<Vec<_>>>()?;
         fs.extend(rest.into_iter().map(|f| (f.clone(), Expr::new(ExprKind::Field { e: Box::new(b.clone()), name: f }))));
-        sort_by_name(&mut fs);
         let mut short = short.to_vec();
         short.sort_by(|a, b| js_cmp(a, b));
         let rec = Expr::new(ExprKind::Record { type_: h.to_string(), fields: fs, short });
