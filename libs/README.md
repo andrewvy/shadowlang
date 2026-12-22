@@ -2,7 +2,7 @@
 
 Libraries written in Shadowlang that most apps want and std shouldn't carry, published as
 `shadowlang/*` from the Hub as public projects. Each folder is one
-library's source. None has tables, and all are pure except assets (`Derive`), db (`Db`),
+library's source. None has tables, and all are pure except assets (`Derive`),
 the providers of mail and models (`Net` for one host each), and stripe
 (`Net` for its host, `Secrets` and `Clock`).
 
