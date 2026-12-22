@@ -270,6 +270,34 @@ async fn callers_follow_a_name_to_where_a_merge_leaves_it() {
 }
 
 #[tokio::test]
+async fn what_a_branch_would_bring_is_known_without_trying_the_merge() {
+    async fn brings(cb: &mut Codebase, offered: &[String]) -> Vec<String> {
+        let changes = cb.incoming("main", offered).await.unwrap();
+        assert_eq!(changes, cb.preview("main", offered).await.unwrap().changes, "as a preview lists them");
+        changes.into_iter().map(|c| c.intent).collect()
+    }
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", BASE, "base").await;
+    cb.fork("main", "work").await.unwrap();
+    let ten = edit(&mut cb, "work", "fn f(): Int { 10 }", "ten").await;
+    edit(&mut cb, "work", "fn g(): Int { f() }", "as many as f").await;
+    let thirty = edit(&mut cb, "work", "fn k(): Int { 30 }", "thirty").await;
+    let (ten, thirty) = (change_of(&mut cb, &ten).await, change_of(&mut cb, &thirty).await);
+    let offered = heads(&mut cb, "work").await;
+    assert_eq!(brings(&mut cb, &offered).await, ["ten", "as many as f", "thirty"]);
+    // What main takes on its own is no longer brought, and what it does besides makes no difference.
+    cb.pick(&ten, "main", "human:me").await.unwrap();
+    edit(&mut cb, "main", "fn new(): Int { 5 }", "main moves").await;
+    assert_eq!(brings(&mut cb, &offered).await, ["as many as f", "thirty"]);
+    cb.merge("work", "main", "human:me").await.unwrap();
+    assert!(brings(&mut cb, &offered).await.is_empty());
+    // What main gives up is brought again.
+    cb.back_out(&thirty, "main", false, "human:me").await.unwrap();
+    assert_eq!(brings(&mut cb, &offered).await, ["thirty"]);
+    assert_eq!(cb.incoming("gone", &offered).await.unwrap_err().code, "missing");
+}
+
+#[tokio::test]
 async fn a_same_name_edit_is_held_until_a_change_resolves_it() {
     let mut cb = fresh().await;
     edit(&mut cb, "main", BASE, "base").await;

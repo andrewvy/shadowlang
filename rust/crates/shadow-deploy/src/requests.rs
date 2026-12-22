@@ -405,6 +405,29 @@ pub fn approval_state(trust: Option<&Trust>, r: &Request, incoming: &[Change], g
     Some(ApprovalState { needed: rule.min, when: rule.when.clone(), not_initiator, approved_by, covered, approvers: trust.human_principals() })
 }
 
+/// [`approval_state`] of each of these requests: None for those that aren't open. The branches
+/// may be large and the requests many, so no merge is tried, and approvals are read only where
+/// a rule asks for them.
+pub async fn approval_states(cb: &mut Codebase, trust: Option<&Trust>, requests: &[Request]) -> Result<Vec<Option<ApprovalState>>> {
+    let mut asked: Vec<(usize, Vec<Change>)> = vec![];
+    for (i, r) in requests.iter().enumerate().filter(|(_, r)| r.state == "open") {
+        let Some(rule) = trust.and_then(|t| t.branch_rule(&r.target)) else { continue };
+        let heads = r.revisions.last().map(|l| l.heads.as_slice()).unwrap_or_default();
+        let Ok(incoming) = cb.incoming(&r.target, heads).await else { continue };
+        if rule.applies(incoming.iter().map(|c| c.author.as_str())) {
+            asked.push((i, incoming));
+        }
+    }
+    let mut out = vec![None; requests.len()];
+    for some in asked.chunks(PARALLEL_READS) {
+        let given = join_all(some.iter().map(|(i, _)| approvals(cb.store.as_ref(), requests[*i].n))).await;
+        for ((i, incoming), given) in some.iter().zip(given) {
+            out[*i] = approval_state(trust, &requests[*i], incoming, &given?, now_ms());
+        }
+    }
+    Ok(out)
+}
+
 fn key(n: u64) -> String {
     format!("requests/{n}")
 }
