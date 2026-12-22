@@ -21,6 +21,16 @@ async fn edit(cb: &mut Codebase, branch: &str, src: &str, intent: &str) -> EditR
     cb.edit(branch, &req).await.unwrap()
 }
 
+async fn rename(cb: &mut Codebase, branch: &str, from: &str, to: &str) {
+    let req = EditRequest { renames: vec![(from.into(), to.into())], author: "agent:a".into(), intent: format!("call it {to}"), ..Default::default() };
+    cb.edit(branch, &req).await.unwrap();
+}
+
+async fn delete(cb: &mut Codebase, branch: &str, name: &str) {
+    let req = EditRequest { deletes: vec![name.into()], author: "agent:a".into(), intent: format!("no more {name}"), ..Default::default() };
+    cb.edit(branch, &req).await.unwrap();
+}
+
 async fn ns(cb: &mut Codebase, branch: &str) -> (String, NsMap) {
     let h = cb.ns_hash_of(branch).await.unwrap();
     let m = cb.get_ns(&h).await.unwrap();
@@ -182,6 +192,81 @@ async fn a_caller_broken_twice_is_reported_once() {
     let offered = heads(&mut cb, "work").await;
     let p = cb.preview("main", &offered).await.unwrap();
     assert_eq!(p.todos.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["room"]);
+}
+
+#[tokio::test]
+async fn what_a_branch_left_behind_is_tried_again() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", "fn area(w: Int): Int { w * w }\nfn room(): Int { area(3) }\n", "base").await;
+    cb.fork("main", "work").await.unwrap();
+    assert_eq!(edit(&mut cb, "work", "fn area(w: Int, h: Int): Int { w * h }", "two sides").await.todos.len(), 1);
+    edit(&mut cb, "work", "fn area(w: Int): Int { w * 2 }", "one side after all").await;
+    let r = cb.merge("work", "main", "human:me").await.unwrap();
+    assert!(r.todos.is_empty(), "{:?}", r.todos);
+    let m = ns(&mut cb, "main").await.1;
+    assert_eq!(refs(&mut cb, &m["room"]).await, [m["area"].as_str()]);
+}
+
+#[tokio::test]
+async fn a_caller_that_no_longer_checks_keeps_the_version_it_had() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", "fn area(w: Int): Int { w * w }\nfn side(): Int { 3 }\nfn room(): Int { area(side()) }\n", "base").await;
+    cb.fork("main", "work").await.unwrap();
+    let before = ns(&mut cb, "main").await.1;
+    // On `work`, room has the new side by the time it is left behind.
+    edit(&mut cb, "work", "fn side(): Int { 4 }", "longer").await;
+    edit(&mut cb, "work", "fn area(w: Int, h: Int): Int { w * h }", "two sides").await;
+    let r = cb.merge("work", "main", "human:me").await.unwrap();
+    assert!(matches!(&r.todos[..], [t] if t.name == "room" && t.hash == before["room"]), "{:?}", r.todos);
+    let after = ns(&mut cb, "main").await.1;
+    assert!(after["room"] == before["room"] && after["side"] != before["side"]);
+}
+
+/// `bill` calls `price`, which a merge brings another name for, with all that was done to it since.
+#[tokio::test]
+async fn callers_follow_a_name_to_where_a_merge_leaves_it() {
+    // What is left of `price` after the merge, whichever side brings what: a name to call, or none.
+    async fn billed(cb: &mut Codebase) -> (String, bool) {
+        for (from, into) in [("work", "main"), ("main", "work")] {
+            cb.merge(from, into, "human:me").await.unwrap();
+        }
+        let (h, m) = ns(cb, "main").await;
+        assert_eq!(ns(cb, "work").await.0, h);
+        let calls = refs(cb, &m["bill"]).await;
+        (cb.view(&m, "bill").await.unwrap(), m.values().any(|h| *h == calls[0]))
+    }
+    let base = "fn price(): Int { 1 }\nfn total(): Int { 2 }\n";
+    let bill = "fn bill(): Int { price() }";
+
+    // Written again under its new name.
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", &format!("{base}{bill}"), "base").await;
+    cb.fork("main", "work").await.unwrap();
+    rename(&mut cb, "work", "price", "cost").await;
+    edit(&mut cb, "work", "fn cost(): Int { 10 }", "more").await;
+    assert_eq!(billed(&mut cb).await, ("fn bill(): Int {\n  cost()\n}".into(), true));
+
+    // Deleted, and then its new name given to something else: it isn't that.
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", base, "base").await;
+    let price = ns(&mut cb, "main").await.1["price"].clone();
+    cb.fork("main", "work").await.unwrap();
+    edit(&mut cb, "main", bill, "a bill").await;
+    rename(&mut cb, "work", "price", "cost").await;
+    delete(&mut cb, "work", "cost").await;
+    rename(&mut cb, "work", "total", "cost").await;
+    assert_eq!(billed(&mut cb).await, (format!("fn bill(): Int {{\n  {}()\n}}", shadow_core::short_hash(&price)), false));
+
+    // Renamed on both sides, and the name it follows deleted: there is still the other one.
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", base, "base").await;
+    cb.fork("main", "work").await.unwrap();
+    edit(&mut cb, "work", bill, "a bill").await;
+    rename(&mut cb, "main", "price", "cost").await;
+    delete(&mut cb, "main", "cost").await;
+    rename(&mut cb, "work", "price", "fee").await;
+    edit(&mut cb, "work", "fn fee(): Int { 5 }", "a fee").await;
+    assert_eq!(billed(&mut cb).await, ("fn bill(): Int {\n  fee()\n}".into(), true));
 }
 
 #[tokio::test]

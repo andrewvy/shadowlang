@@ -3,7 +3,7 @@
 
 use crate::batch::{Around, Batch, Reverted};
 use crate::env::{Ctx, Env, EnvBase, Lookups, NsNames, Pend, PendTable, Pending, PendingTables, impl_index, key_for, table_value_type};
-use crate::names::{Came, Naming, Refs, TableNames, Uses, by_name, hash_in};
+use crate::names::{Came, Naming, Refs, TableNames, Uses, by_name, hash_in, renamed};
 use crate::{BranchPtr, CbResult, Codebase, Kind, NsMap, Opaque, Written, err, err_with, lib_alias_of, obj, store_err};
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
@@ -495,13 +495,13 @@ fn record(ns: &mut NsMap, ops: &mut Vec<PatchOp>, unchanged: &mut Vec<String>, n
     ns.insert(name.to_string(), h.to_string());
 }
 
-/// What a change did to a namespace before its callers are derived.
+/// What changes did to a namespace before the callers are derived.
 pub(crate) struct Arrived<'a> {
-    /// The namespace before the change.
+    /// The namespace before the changes.
     pub before: &'a NsMap,
-    /// The names it renamed, in order.
-    pub renames: Vec<(String, String)>,
-    /// The definitions it wrote, with what they call the hashes they refer to.
+    /// The names they renamed, each with its name now.
+    pub renamed: IndexMap<String, String>,
+    /// The definitions they wrote, with what those call the hashes they refer to.
     pub came: Came,
 }
 
@@ -768,8 +768,8 @@ impl Codebase {
         self.compute_edit_inner(base, req, None).await
     }
 
-    /// Derive the callers of what a change moved again: `ns` already holds the names as the
-    /// change left them. Every definition here that was written with a name that moved is
+    /// Derive the callers of what changes moved again: `ns` already holds the names as the
+    /// changes left them. Every definition here that was written with a name that moved is
     /// pointed at what the name holds now, checked and hashed exactly as an edit propagates to
     /// its dependents; one that no longer checks keeps its old hash, as a to-do. Writes are
     /// held back until the next `flush`.
@@ -898,8 +898,8 @@ impl Codebase {
         }
         let own_before = self.own_impls(arrived.as_ref().map_or(base, |a| a.before));
         let refs = match arrived {
-            Some(a) => Refs::new(Naming::new(self, a.before), &a.renames, a.came),
-            None => Refs::new(Naming::new(self, base), &renames, Came::default()),
+            Some(a) => Refs::new(Naming::new(self, a.before), a.renamed, a.came),
+            None => Refs::new(Naming::new(self, base), renamed(&renames), Came::default()),
         };
         let mut now = Now::new();
         let mut unchanged: Vec<String> = vec![];

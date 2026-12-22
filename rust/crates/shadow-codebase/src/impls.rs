@@ -199,13 +199,13 @@ impl Codebase {
             Move::Add { hash, .. } | Move::Delete { hash, .. } => Some(hash),
             Move::Move { .. } | Move::Rename { .. } | Move::Open { .. } | Move::Close { .. } => None,
         });
-        let gone = came.uses.iter().filter(|(_, n)| !ns.contains_key(*n)).map(|(h, _)| h);
+        let gone = came.calls.values().flatten().filter(|(_, c)| c.names().iter().any(|n| !ns.contains_key(n))).map(|(h, _)| h);
         let impls: Vec<&String> = moved.chain(gone).collect();
         self.load_shallow(&impls).await?;
         if impls.iter().any(|h| self.agreed(h).is_some()) {
             return Ok(true);
         }
-        let code: Vec<(&String, Arc<TermDef>)> = came.defs.iter().filter_map(|n| ns.get(n)).filter_map(|h| Some((h, self.term(h)?))).collect();
+        let code: Vec<(&String, Arc<TermDef>)> = came.calls.keys().filter_map(|n| ns.get(n)).filter_map(|h| Some((h, self.term(h)?))).collect();
         if !code.iter().any(|(_, d)| needs_built_in(d) || !left_out(d).is_empty()) {
             return Ok(false);
         }
