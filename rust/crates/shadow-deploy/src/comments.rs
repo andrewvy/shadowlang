@@ -39,6 +39,8 @@ pub enum Verdict {
     Changes,
     Rejected,
     Reopened,
+    /// An environment got what this asked for: who carried it out, and when. Only the store says so.
+    Done,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,7 +92,7 @@ impl Comment {
         if self.author.is_empty() {
             return Some("a comment needs an author".into());
         }
-        if self.text.trim().is_empty() && !matches!(self.verdict, Some(Verdict::Rejected | Verdict::Reopened)) {
+        if self.text.trim().is_empty() && !matches!(self.verdict, Some(Verdict::Rejected | Verdict::Reopened | Verdict::Done)) {
             return Some(if self.verdict.is_some() { "say what should change" } else { "a comment needs some text" }.into());
         }
         if self.text.chars().count() > MAX_TEXT {
@@ -243,6 +245,11 @@ pub fn last_word(comments: &[Comment]) -> Option<&Comment> {
     comments.iter().rev().find(|c| c.verdict.is_some()).filter(|c| c.verdict == Some(Verdict::Rejected))
 }
 
+/// What says that it was carried out.
+pub fn done(comments: &[Comment]) -> Option<&Comment> {
+    comments.iter().rev().find(|c| c.verdict == Some(Verdict::Done))
+}
+
 /// Who rejected a promotion or a trust change, and why, unless it was reopened since.
 pub async fn rejection(store: &dyn ObjectStore, about: &About) -> Result<Option<Comment>> {
     Ok(last_word(&read(store, about).await?).cloned())
@@ -343,9 +350,17 @@ pub async fn quoted(cb: &mut Codebase, about: &About, c: Comment) -> Result<Comm
     Ok(Comment { quote: Some(quote), ..c })
 }
 
-/// How many comments each promotion (`env` true) or trust change has, and which are rejected:
-/// what a list of them needs, by key (`<env>/<id>` or `<id>`).
-pub async fn overview(store: &dyn ObjectStore, env: bool) -> Result<HashMap<String, (usize, Option<Comment>)>> {
+/// What a list shows of what was said about one.
+#[derive(Debug, Clone, Default)]
+pub struct Said {
+    /// How many comments it has.
+    pub comments: usize,
+    pub rejected: Option<Comment>,
+    pub done: Option<Comment>,
+}
+
+/// What was said about each promotion (`env` true) or trust change, by key (`<env>/<id>` or `<id>`).
+pub async fn overview(store: &dyn ObjectStore, env: bool) -> Result<HashMap<String, Said>> {
     let prefix = if env { "comments/env/" } else { "comments/trust/" };
     let mut on: BTreeMap<String, About> = BTreeMap::new();
     let mut count: HashMap<String, usize> = HashMap::new();
@@ -358,8 +373,11 @@ pub async fn overview(store: &dyn ObjectStore, env: bool) -> Result<HashMap<Stri
     let mut out = HashMap::new();
     let on: Vec<(String, About)> = on.into_iter().collect();
     for some in on.chunks(PARALLEL_READS) {
-        for ((key, _), no) in some.iter().zip(join_all(some.iter().map(|(_, about)| rejection(store, about))).await) {
-            out.insert(key.clone(), (count.get(key).copied().unwrap_or_default(), no?));
+        for ((key, _), all) in some.iter().zip(join_all(some.iter().map(|(_, about)| read(store, about))).await) {
+            let all = all?;
+            let (rejected, done) = (last_word(&all).cloned(), done(&all).cloned());
+            let comments = count.get(key).copied().unwrap_or_default() - usize::from(done.is_some());
+            out.insert(key.clone(), Said { comments, rejected, done });
         }
     }
     Ok(out)

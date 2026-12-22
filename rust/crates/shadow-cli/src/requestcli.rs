@@ -112,6 +112,7 @@ pub(crate) fn comment(c: &Comment) -> String {
         Some(Verdict::Changes) => " asked for changes",
         Some(Verdict::Rejected) => " rejected it",
         Some(Verdict::Reopened) => " opened it again",
+        Some(Verdict::Done) => " carried it out",
         None => "",
     };
     let line = c.line.map(|k| format!(":{k}")).unwrap_or_default();
