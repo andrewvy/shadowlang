@@ -26,14 +26,6 @@ struct Known {
     release: Option<String>,
 }
 
-impl Release {
-    /// The releases that it brings along, for [Registry::check_names].
-    pub fn brings(&self) -> Vec<(String, Option<String>)> {
-        let by = format!("{} {}", self.name(), self.version());
-        self.deps().into_values().map(|(_, _, h)| (h, Some(by.clone()))).collect()
-    }
-}
-
 impl Coming {
     fn is_a_strangers(&self, owner: &str) -> Error {
         let (name, version, publisher) = (self.release.name(), self.release.version(), self.release.publisher());

@@ -20,7 +20,9 @@ mod names;
 mod pins;
 mod queries;
 pub mod rehash;
+pub mod release;
 mod reread;
+pub mod shared;
 mod shelf;
 mod unnamed;
 
