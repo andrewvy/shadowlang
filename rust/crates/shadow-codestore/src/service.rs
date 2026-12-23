@@ -1,5 +1,6 @@
 //! One project's service: its store, guard, environments, tokens and passkey pages.
 
+use crate::behind::Behind;
 use crate::coherent::{CoherentOptions, CoherentStore, UNAVAILABLE};
 use crate::guard::{GuardOptions, GuardedStore};
 use crate::releaseview::{RegistryOf, is_pending};
@@ -936,6 +937,7 @@ impl ProjectService {
                     json_res(200, &serde_json::to_value(a).map_err(|e| err("internal", e.to_string()))?)
                 }
                 Err(r) if r.code == "store" && r.message.contains(UNAVAILABLE) => fail(&err("unavailable", UNAVAILABLE)),
+                Err(r) if r.code == "store" => fail(&err("store", r.message)),
                 Err(r) => json_res(r.status, &json!({ "error": { "code": r.code, "message": r.message } })),
             });
         }
@@ -1839,14 +1841,15 @@ pub fn json_res(status: u16, v: &Value) -> Response<Body> {
     r
 }
 
-/// An error as the Hub answers it: 403 for a guard, 401 for auth, 404 for missing, and 503 while
-/// standing by, which a client waits out: most often the lease comes back at once.
+/// An error as the Hub answers it: 403 for a guard, 401 for auth, 404 for missing, and 503 when its
+/// storage failed and while standing by. A client waits out the latter: most often the lease comes
+/// back at once.
 pub fn fail(e: &ShadowError) -> Response<Body> {
     let status = match e.code.as_str() {
         "guard" => 403,
         "auth" => 401,
         "missing" => 404,
-        "unavailable" => 503,
+        "store" | "unavailable" => 503,
         _ => 400,
     };
     let mut body = json!({ "code": e.code, "message": e.message() });
@@ -2030,7 +2033,10 @@ impl Served {
 }
 
 /// A Hub serving one store: the store at <dir>/objects (or a bucket), its tokens and pages at the root.
-pub async fn serve_store(o: ServeStoreOptions) -> R<Served> {
+pub async fn serve_store(mut o: ServeStoreOptions) -> R<Served> {
+    let log = o.log.get_or_insert_with(|| Arc::new(|m: &str| eprintln!("{m}"))).clone();
+    o.objects = o.objects.map(|b| Behind::servers(b, log.clone()));
+    o.env_objects = o.env_objects.into_iter().map(|(env, b)| (env, Behind::servers(b, log.clone()))).collect();
     let public = Arc::new(Mutex::new(o.public_url.clone().unwrap_or_else(|| "http://localhost".into())));
     let p2 = public.clone();
     let (port, host, public_url) = (o.port, o.host.clone(), o.public_url.clone());
