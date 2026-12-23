@@ -13,7 +13,13 @@ shadow lib add shadowlang/form
 ## A form
 
 ```text
-type Service = { name: Text, minutes: Int, price: std.Dec, note: Option<Text>, shown: Bool }
+type Service = {
+  #[form.longest(80)] name: Text,
+  #[form.label("Takes"), form.between(5, 480)] minutes: Int,
+  #[form.atLeast(std.Dec.of(0, 0))] price: std.Dec,
+  note: Option<Text>,
+  shown: Bool,
+}
 
 table services: Table<Text, Service>
 
@@ -21,10 +27,10 @@ fn blank(): Service { Service { name: "", minutes: 30, price: std.Dec.of(0, 0), 
 
 fn serviceForm(now: Service): form.Form<Service> {
   form.over(now)
-    |> form.field(.name, "Name", [form.longest(80)])
-    |> form.field(.minutes, "Minutes", [form.between(5, 480)])
-    |> form.field(.price, "Price", [form.atLeast(std.Dec.of(0, 0))]) |> form.help("In euros, such as 25.50.")
-    |> form.field(.note, "Note", []) |> form.lines(3)
+    |> form.ask(.name)
+    |> form.ask(.minutes)
+    |> form.ask(.price) |> form.help("In euros, such as 25.50.")
+    |> form.ask(.note) |> form.lines(3)
 }
 
 fn page(status: Int, f: form.Form<Service>): Response {
@@ -43,6 +49,8 @@ fn add(req: Request): Response / {Db<services>, Random} {
 
 To edit a row, start from it instead: `serviceForm(row)`.
 
+- **A field's rules and label stand before it in its type**, in `#[..]`, so every form that asks for the field has them. Without a [form.label], people see the field's name in words: "Price", or "Last counted" for `lastCounted`.
+- [form.field] takes a label and rules for one form alone: `form.field(f, .minutes, "Minutes", [form.between(5, 480)])`. Use it for a type that isn't yours.
 - The fields are paths into the record, so a misspelt one, or a rule for another type, is an error when the code is saved.
 - **What the form doesn't ask for can't be changed by whoever sends it.** `shown` stays as it was in the record given to [form.over], even if a request has a field of that name.
 - The browser checks what it can (required, least, most, length) before it sends anything, and [form.read] checks all of it again.
@@ -89,7 +97,7 @@ impl Input<Email> {
 [form.named] puts a name before the fields, so one `<form>` can ask for the same things for each day or each guest. Read each of them from the same request:
 
 ```text
-let days = List.map(week, fn(d) => form.read(form.over(blankDay) |> form.named(d) |> form.field(.opens, "Opens", []), req));
+let days = List.map(week, fn(d) => form.read(form.over(blankDay) |> form.named(d) |> form.ask(.opens), req));
 ```
 
 The name goes to the fields that are added after it. [form.fields] draws the fields without the `<form>` around them, and [form.cells] only their inputs, for the cells of a table row. The [booking example](https://github.com/andrewvy/shadowlang/tree/main/examples/booking) asks for its opening hours that way.

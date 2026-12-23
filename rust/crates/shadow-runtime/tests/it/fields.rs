@@ -217,3 +217,68 @@ opaque type Many = { all: List<Int> } for Column.Many
     let ns = cb.get_ns(&h).await.unwrap();
     assert_eq!(cb.view(&ns, "Column.Id").await.unwrap(), "impl<a> Column<Id<a>> {}");
 }
+
+const ATTRIBUTES: &str = r#"
+type Label = { text: Text }
+impl FieldAttribute<Label> {}
+fn label(text: Text): Label { Label { text: text } }
+type Rule<a> = { check: fn(a) -> Bool, says: Text }
+impl<a> FieldAttribute<Rule<a>> {}
+fn atLeast(n: Int): Rule<Int> { Rule { check: fn(x) => x >= n, says: "at least ${n}" } }
+fn oneOf(xs: List<Text>): Rule<Text> { Rule { check: fn(x) => List.contains(xs, x), says: "not one of them" } }
+
+fn labels<r: Attributes, a>(at: Field<r, a>): List<Text> {
+  let all: List<Label> = Field.attributes(at);
+  List.map(all, .text)
+}
+fn broken<r: Attributes, a>(at: Field<r, a>, row: r): List<Text> {
+  let rules: List<Rule<a>> = Field.attributes(at);
+  List.map(List.filter(rules, fn(rule) => !(rule.check)(Field.get(at, row))), .says)
+}
+
+type Place = { #[label("Town")] city: Text }
+type Page<a> = { #[label("Rows")] rows: Int, one: a, #[label("Next one")] next: a }
+type Item = {
+  #[label("In stock"), atLeast(1), label("again"), atLeast(5)] count: Int,
+  #[oneOf(["a", "b"])] kind: Text,
+  from: Place,
+  name: Text
+}
+fn item(): Item { Item { count: 3, kind: "c", from: Place { city: "Oslo" }, name: "x" } }
+
+fn ofCount(): List<Text> { let f: Field<Item, Int> = .count; labels(f) }
+fn ofName(): List<Text> { let f: Field<Item, Text> = .name; labels(f) }
+fn ofInside(): List<Text> { let f: Field<Item, Text> = .from.city; labels(f) }
+fn ofComposed(): List<Text> { let f: Field<Item, Place> = .from; labels(Field.then(f, .city)) }
+fn ofGeneric(): List<Text> { let f: Field<Page<Item>, Int> = .rows; let g: Field<Page<Item>, Int> = .next.count; List.concat(labels(f), labels(g)) }
+fn nextOf<a: Attributes, b>(at: Field<a, b>): List<Text> { let f: Field<Page<a>, a> = .next; List.concat(labels(f), labels(Field.then(f, at))) }
+fn ofParam(): List<Text> { nextOf<Item, Int>(.count) }
+fn rules(): List<Text> { let f: Field<Item, Int> = .count; let g: Field<Item, Text> = .kind; List.concat(broken(f, item()), broken(g, item())) }
+"#;
+
+#[tokio::test]
+async fn attributes_are_read_through_a_field() {
+    let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
+    cb.init().await.unwrap();
+    let src = ATTRIBUTES.replace("nextOf<Item, Int>(.count)", "let f: Field<Item, Int> = .count; nextOf(f)");
+    assert_eq!(edit(&mut cb, &src).await, Ok(false));
+    let h = cb.ns_hash_of("main").await.unwrap();
+    let ns = cb.get_ns(&h).await.unwrap();
+    cb.load_ns(&ns).await.unwrap();
+    let wants = [
+        ("ofCount", json!(["In stock", "again"])),
+        ("ofName", json!([])),
+        ("ofInside", json!(["Town"])),
+        ("ofComposed", json!(["Town"])),
+        ("ofGeneric", json!(["Rows", "In stock", "again"])),
+        ("ofParam", json!(["Next one", "In stock", "again"])),
+        ("rules", json!(["at least 5", "not one of them"])),
+    ];
+    let hashes: Vec<String> = wants.iter().map(|(n, _)| ns[*n].clone()).collect();
+    let defs: Arc<dyn Defs> = CodebaseDefs::new(cb);
+    for ((name, want), h) in wants.iter().zip(&hashes) {
+        let (slow, fast) = (run(&defs, h, false), run(&defs, h, true));
+        assert_eq!(slow, fast, "{name}");
+        assert_eq!(slow["result"], *want, "{name}: {slow}");
+    }
+}

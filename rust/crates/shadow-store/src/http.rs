@@ -45,11 +45,17 @@ fn enc_key(key: &str) -> String {
     key.split('/').map(encode_component).collect::<Vec<_>>().join("/")
 }
 
+/// How the text of a failed answer begins: enough to say what went wrong, where a proxy sent a
+/// whole page.
+pub(crate) fn begins(text: &str) -> &str {
+    text.char_indices().nth(200).map_or(text, |(end, _)| &text[..end])
+}
+
 fn error_message(text: &str) -> String {
     serde_json::from_str::<Value>(text)
         .ok()
         .and_then(|j| j.pointer("/error/message").and_then(Value::as_str).map(str::to_string))
-        .unwrap_or_else(|| text.to_string())
+        .unwrap_or_else(|| begins(text).to_string())
 }
 
 /// What a Hub said when it refused an environment change: its error code, message and detail.
@@ -173,6 +179,16 @@ impl HttpStore {
         r.text().await.unwrap_or_default()
     }
 
+    /// The answer to `what`, or an error with what the Hub said went wrong.
+    async fn done(what: &str, r: reqwest::Response) -> Result<reqwest::Response> {
+        let status = r.status();
+        if status.is_success() {
+            return Ok(r);
+        }
+        let said = error_message(&Self::text(r).await);
+        Err(StoreError::Store(format!("{what}: HTTP {} {said}", status.as_u16()).trim_end().to_string()))
+    }
+
     /// `/v1/info` as the Hub answered it first.
     async fn info(&self) -> Result<&Value> {
         self.info
@@ -188,17 +204,16 @@ impl HttpStore {
         let last = self.index.lock().unwrap().clone();
         let cond: Vec<(&str, String)> = last.iter().map(|l| ("if-none-match", format!("\"{}\"", l.etag))).collect();
         let r = self.req(reqwest::Method::GET, "/v1/packs/index", None, &cond).await?;
-        let status = r.status().as_u16();
-        match status {
+        match r.status().as_u16() {
             304 if last.is_some() => Ok(last),
             404 => Ok(None),
-            200..300 => {
+            _ => {
+                let r = Self::done(&format!("GET {INDEX_KEY}"), r).await?;
                 let etag = r.headers().get("etag").and_then(|v| v.to_str().ok()).unwrap_or("").replace('"', "");
                 let o = StoredObject { body: Self::text(r).await, etag };
                 *self.index.lock().unwrap() = Some(o.clone());
                 Ok(Some(o))
             }
-            _ => Err(StoreError::Store(format!("GET {INDEX_KEY}: HTTP {status} {}", error_message(&Self::text(r).await)))),
         }
     }
 
@@ -237,7 +252,7 @@ impl HttpStore {
                     .and_then(|e| e.get("message"))
                     .and_then(Value::as_str)
                     .map(str::to_string)
-                    .unwrap_or_else(|| format!("{what}: HTTP {} {t}", status.as_u16())),
+                    .unwrap_or_else(|| format!("{what}: HTTP {} {}", status.as_u16(), begins(&t))),
                 detail: e.and_then(|e| e.get("detail")).and_then(Value::as_object).cloned().unwrap_or_default(),
             }));
         }
@@ -246,12 +261,8 @@ impl HttpStore {
 
     async fn link(&self, body: Value) -> Result<String> {
         let r = self.req(reqwest::Method::POST, "/v1/link", Some(body.to_string().into_bytes()), &[("content-type", "application/json".into())]).await?;
-        let status = r.status().as_u16();
-        let t = Self::text(r).await;
-        if !(200..300).contains(&status) {
-            return Err(StoreError::Store(format!("could not get a link: HTTP {status} {t}")));
-        }
-        serde_json::from_str::<Value>(&t)
+        let r = Self::done("could not get a link", r).await?;
+        serde_json::from_str::<Value>(&Self::text(r).await)
             .ok()
             .and_then(|j| j.get("url").and_then(Value::as_str).map(str::to_string))
             .ok_or_else(|| StoreError::Store("the Hub sent no link".into()))
@@ -344,26 +355,20 @@ impl ObjectStore for HttpStore {
         let says = self.says.get().filter(|_| key.starts_with("refs/env/")).and_then(|f| f());
         let says: Vec<_> = says.into_iter().map(|s| (SERVING, s)).collect();
         let r = self.req(reqwest::Method::GET, &format!("/v1/o/{}", enc_key(key)), None, &says).await?;
-        let status = r.status().as_u16();
-        if status == 404 {
+        if r.status().as_u16() == 404 {
             return Ok(None);
         }
-        if !(200..300).contains(&status) {
-            return Err(StoreError::Store(format!("GET {key}: HTTP {status}")));
-        }
+        let r = Self::done(&format!("GET {key}"), r).await?;
         let etag = r.headers().get("etag").and_then(|v| v.to_str().ok()).unwrap_or("").replace('"', "");
         Ok(Some(StoredObject { body: Self::text(r).await, etag }))
     }
 
     async fn put_if_absent(&self, key: &str, body: &str) -> Result<bool> {
         let r = self.req(reqwest::Method::PUT, &format!("/v1/o/{}", enc_key(key)), Some(body.as_bytes().to_vec()), &[("if-none-match", "*".into())]).await?;
-        let status = r.status().as_u16();
-        if status == 412 {
+        if r.status().as_u16() == 412 {
             return Ok(false);
         }
-        if !(200..300).contains(&status) {
-            return Err(StoreError::Store(format!("PUT {key}: HTTP {status} {}", Self::text(r).await)));
-        }
+        Self::done(&format!("PUT {key}"), r).await?;
         Ok(true)
     }
 
@@ -373,23 +378,16 @@ impl ObjectStore for HttpStore {
             Some(e) => ("if-match", format!("\"{e}\"")),
         };
         let r = self.req(reqwest::Method::PUT, &format!("/v1/o/{}", enc_key(key)), Some(body.as_bytes().to_vec()), &[cond]).await?;
-        let status = r.status().as_u16();
-        if status == 412 {
+        if r.status().as_u16() == 412 {
             return Ok(None);
         }
-        let t = Self::text(r).await;
-        if !(200..300).contains(&status) {
-            return Err(StoreError::Store(format!("PUT {key}: HTTP {status} {t}")));
-        }
+        let t = Self::text(Self::done(&format!("PUT {key}"), r).await?).await;
         Ok(serde_json::from_str::<Value>(&t).ok().and_then(|j| j.get("etag").and_then(Value::as_str).map(str::to_string)))
     }
 
     async fn list(&self, prefix: &str) -> Result<Vec<String>> {
         let r = self.req(reqwest::Method::GET, &format!("/v1/list?prefix={}", encode_component(prefix)), None, &[]).await?;
-        let status = r.status().as_u16();
-        if !(200..300).contains(&status) {
-            return Err(StoreError::Store(format!("LIST {prefix}: HTTP {status}")));
-        }
+        let r = Self::done(&format!("LIST {prefix}"), r).await?;
         serde_json::from_str(&Self::text(r).await).map_err(|e| StoreError::Store(format!("LIST {prefix}: {e}")))
     }
 
@@ -403,13 +401,10 @@ impl ObjectStore for HttpStore {
             _ => return Err(StoreError::Store(format!("{key}: this Hub serves only text objects"))),
         };
         let r = self.req(reqwest::Method::GET, &path, None, &[]).await?;
-        let status = r.status().as_u16();
-        if status == 404 {
+        if r.status().as_u16() == 404 {
             return Ok(None);
         }
-        if !(200..300).contains(&status) {
-            return Err(StoreError::Store(format!("GET {key}: HTTP {status}")));
-        }
+        let r = Self::done(&format!("GET {key}"), r).await?;
         let b = r.bytes().await.map_err(|e| StoreError::Store(format!("GET {key}: {e}")))?;
         Ok(Some(b.to_vec()))
     }
@@ -422,12 +417,8 @@ impl ObjectStore for HttpStore {
     /// `POST /v1/packs`: the Hub checks the pack, stores it and lists it in its index.
     async fn put_pack(&self, pack: &[u8]) -> Result<PackAccepted> {
         let r = self.req(reqwest::Method::POST, "/v1/packs", Some(pack.to_vec()), &[("content-type", "application/octet-stream".into())]).await?;
-        let status = r.status().as_u16();
-        let t = Self::text(r).await;
-        if !(200..300).contains(&status) {
-            return Err(StoreError::Store(format!("pack upload: HTTP {status} {}", error_message(&t))));
-        }
-        serde_json::from_str(&t).map_err(|e| StoreError::Store(format!("pack upload: bad answer ({e})")))
+        let r = Self::done("pack upload", r).await?;
+        serde_json::from_str(&Self::text(r).await).map_err(|e| StoreError::Store(format!("pack upload: bad answer ({e})")))
     }
 
     async fn describe(&self) -> Result<StoreInfo> {
@@ -465,12 +456,8 @@ impl ObjectStore for HttpStore {
                     &[("content-type", "application/json".into())],
                 )
                 .await?;
-            let status = r.status().as_u16();
-            let t = Self::text(r).await;
-            if !(200..300).contains(&status) {
-                return Err(StoreError::Store(format!("batch write: HTTP {status} {}", error_message(&t))));
-            }
-            let written = serde_json::from_str::<Value>(&t)
+            let r = Self::done("batch write", r).await?;
+            let written = serde_json::from_str::<Value>(&Self::text(r).await)
                 .ok()
                 .and_then(|j| j.get("written").and_then(Value::as_array).cloned())
                 .ok_or_else(|| StoreError::Store("batch write: bad answer".into()))?;
@@ -482,13 +469,10 @@ impl ObjectStore for HttpStore {
     /// Garbage collection only; the Hub allows it for app data and write or admin tokens.
     async fn delete(&self, key: &str) -> Result<bool> {
         let r = self.req(reqwest::Method::DELETE, &format!("/v1/o/{}", enc_key(key)), None, &[]).await?;
-        let status = r.status().as_u16();
-        if status == 404 {
+        if r.status().as_u16() == 404 {
             return Ok(false);
         }
-        if !(200..300).contains(&status) {
-            return Err(StoreError::Store(format!("DELETE {key}: HTTP {status} {}", Self::text(r).await)));
-        }
+        Self::done(&format!("DELETE {key}"), r).await?;
         Ok(true)
     }
 }

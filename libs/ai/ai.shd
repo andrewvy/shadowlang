@@ -128,6 +128,28 @@ pub fn record(fields: List<Field>): Shape {
     [Json.from("object"), Json.object(names, List.map(fields, fn(f) => f.shape.schema)), Json.from(names), Json.from(false)]) }
 }
 
+/// What a field holds, for the model, written before it in its type: [about].
+pub type About = { text: Text }
+
+impl FieldAttribute<About> {}
+
+/// Tells a model what belongs in a field, wherever it is asked for. It stands before the field:
+/// `type Bill = { #[ai.about("Who sent it")] sender: Text }`.
+pub fn about(text: Text): About { About { text: text } }
+
+/// A field of the record `r`, for [recordOf] and [answer]. Make it with [part].
+pub opaque type Part<r> = { field: Field } for part, recordOf
+
+/// A field of your own type, with what [about] says of it there. Unlike in [field], a name that
+/// the type doesn't have is an error when the code is saved.
+pub fn part<r: Attributes, a>(at: builtin.Field<r, a>, shape: Shape): Part<r> {
+  let said: List<About> = builtin.Field.attributes(at);
+  Part { field: field(Text.join(builtin.Field.path(at), "."), Text.join(List.map(said, fn(a) => a.text), " "), shape) }
+}
+
+/// The [record] of these fields, for one inside another or for a tool's input.
+pub fn recordOf<r>(parts: List<Part<r>>): Shape { record(List.map(parts, fn(p) => p.field)) }
+
 fn internal.typed(name: Text): Shape { Shape { schema: Json.object(["type"], [Json.from(name)]) } }
 
 fn internal.put(j: Json, key: Text, value: Json): Json {
@@ -149,6 +171,17 @@ pub fn read<a: Decode>(q: Ask, shape: Shape): Result<a, Problem> / {Model} {
     },
   }
 }
+
+/// [read] for an answer whose fields are those of your own type:
+///
+/// ```text
+/// type Bill = { #[ai.about("Who sent it")] sender: Text, #[ai.about("In cents")] total: Int }
+///
+/// fn bill(mail: Text): Result<Bill, ai.Problem> / {Model} {
+///   ai.answer(ai.ask(mail), [ai.part(.sender, ai.words()), ai.part(.total, ai.whole())])
+/// }
+/// ```
+pub fn answer<a: Decode>(q: Ask, parts: List<Part<a>>): Result<a, Problem> / {Model} { read(q, recordOf(parts)) }
 
 // ---------- tools ----------
 
@@ -222,7 +255,7 @@ pub fn scripted<a, e>(answers: List<Result<Reply, Problem>>, f: fn() -> a / {Mod
 
 // ---------- tests ----------
 
-type internal.Bill = { total: Int, due: Option<Text> }
+type internal.Bill = { #[about("In cents")] total: Int, due: Option<Text> }
 
 fn internal.billShape(): Shape { record([field("total", "In cents", whole()), field("due", "", maybe(words()))]) }
 
@@ -231,6 +264,13 @@ test shapesAreJsonSchema {
 }
 
 fn internal.readBill(): Result<internal.Bill, Problem> / {Model} { read(ask("What is owed?"), internal.billShape()) }
+
+fn internal.answerBill(): Result<internal.Bill, Problem> / {Model} { answer(ask("What is owed?"), [part(.total, whole()), part(.due, maybe(words()))]) }
+
+test fieldsSayWhatTheyHold {
+  let ran = scripted([says("""{"total":1250,"due":null}""")], internal.answerBill);
+  ran.value == Ok(internal.Bill { total: 1250, due: None }) && List.map(ran.asked, fn(q) => q.shape) == [Some(internal.billShape())]
+}
 
 test answersAreReadIntoTypes {
   let good = scripted([says("""{"total":1250,"due":null}""")], internal.readBill);

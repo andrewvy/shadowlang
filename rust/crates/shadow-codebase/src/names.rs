@@ -24,8 +24,9 @@ use serde::{Deserialize, Serialize};
 use shadow_core::ast::{Def, Expr, ExprKind, TermDef, TypeDef, plain_name};
 use shadow_core::hash::{is_hash_like, utf16_cmp};
 use shadow_core::short_hash;
+use shadow_lang::attributes::{impl_name, of_impl};
 use shadow_lang::core::{direct_deps, is_builtin_typedef, library_table, map_expr, origin_eff, table_eff, table_library};
-use shadow_lang::print::{Names, print_def, print_head, shorten};
+use shadow_lang::print::{Names, print_def, print_head, print_type_with, shorten, values_of};
 use shadow_lang::resolve::{NameCtx, type_named};
 use shadow_lang::surface::Import;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -589,13 +590,44 @@ impl Codebase {
     /// was written with, shortened as a file with these `use` lines has it. None if the
     /// definition is not loaded.
     pub fn print(&self, naming: &Naming, name: &str, hash: &str, imports: &[Import]) -> Option<String> {
+        let of = Codebase::reads_as(naming, name, hash);
+        Some(print_def(name, &self.named_def(naming, name, hash)?, hash, &naming.imported(self, of, imports)))
+    }
+
+    /// [`Codebase::print`] for someone who may save the text again: a type has its attributes in
+    /// it, which `ns` keeps beside it.
+    pub fn written(&self, naming: &Naming, name: &str, hash: &str, imports: &[Import]) -> Option<String> {
+        let attributes = || {
+            let beside = self.attributes_of(naming.ns, name).filter(|_| naming.ns.get(name).is_some_and(|h| h == hash))?;
+            let h = &naming.ns[&beside];
+            let Def::Fn(d) = self.named_def(naming, &beside, h)? else { return None };
+            values_of(&d, h, &naming.imported(self, Codebase::reads_as(naming, &beside, h), imports))
+        };
+        let Some(attributes) = attributes() else { return self.print(naming, name, hash, imports) };
+        let Def::Type(d) = self.named_def(naming, name, hash)? else { return None };
+        Some(print_type_with(name, &d, &naming.imported(self, Codebase::reads_as(naming, name, hash), imports), &attributes))
+    }
+
+    /// The impl of `ns` that holds the attributes of its type `name`.
+    pub(crate) fn attributes_of(&self, ns: &NsMap, name: &str) -> Option<String> {
+        let h = ns.get(name).filter(|h| self.is_type_hash(h))?;
+        let beside = match name.split_once('.') {
+            Some((alias, export)) if self.is_pinned(ns, name) => format!("{alias}.{}", impl_name(export)),
+            _ => impl_name(name),
+        };
+        let is_for = self.is_for(ns, &beside)?;
+        (is_for.split_once('|') == Some(("Attributes", h.as_str())) && of_impl(&*self.term(&ns[&beside])?).is_some()).then_some(beside)
+    }
+
+    /// A definition with each thing it refers to by the name it was written with.
+    fn named_def(&self, naming: &Naming, name: &str, hash: &str) -> Option<Def> {
         let d = self.try_def(hash)?;
         let of = Codebase::reads_as(naming, name, hash);
         let mut named = |h: &str, i: usize| {
             let n = if h == hash { Some(name) } else { naming.name(of, h, i) };
             Some(n.map_or_else(|| short_hash(h), str::to_string))
         };
-        let d = match &*d {
+        Some(match &*d {
             Def::Fn(t) => Def::Fn(by_name(t, hash, &mut named).into()),
             Def::Test(t) => Def::Test(by_name(t, hash, &mut named).into()),
             // Who may look inside is up to the namespace; for a library's type, to the library.
@@ -603,7 +635,6 @@ impl Codebase {
                 Def::Type(TypeDef { opaque: Some(naming.ns.friends_of(t).to_vec()), ..TypeDef::clone(t) }.into())
             }
             other => other.clone(),
-        };
-        Some(print_def(name, &d, hash, &naming.imported(self, of, imports)))
+        })
     }
 }

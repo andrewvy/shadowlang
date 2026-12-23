@@ -72,7 +72,15 @@ fn says_nothing(name: &str) -> bool {
     is_question(name)
         || matches!(
             name,
-            "Response.status" | "Bytes.size" | "Field.path" | "Field.values" | "Table.count" | "Table.queryCount" | "RateLimit.take" | "Workflows.start"
+            "Response.status"
+                | "Bytes.size"
+                | "Field.path"
+                | "Field.values"
+                | "Field.attributes"
+                | "Table.count"
+                | "Table.queryCount"
+                | "RateLimit.take"
+                | "Workflows.start"
         )
         || name == "Seal.seal"
         || matches!(builtin(name).map(|b| &b.sig), Some(Type::Fn { ret, .. }) if matches!(**ret, Type::Unit | Type::Never))

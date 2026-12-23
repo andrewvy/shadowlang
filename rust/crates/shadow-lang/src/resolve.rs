@@ -98,7 +98,7 @@ fn detail(pairs: &[(&str, Value)]) -> Map<String, Value> {
     pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
 }
 
-fn sp(e: &SExpr) -> Span {
+pub(crate) fn sp(e: &SExpr) -> Span {
     Span { start: e.start.unwrap_or(e.pos), end: e.end }
 }
 
