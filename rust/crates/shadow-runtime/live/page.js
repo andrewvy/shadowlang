@@ -105,8 +105,22 @@ const Page_setText = quiet((n, k, v) => {
 // What is typed in a field changes with as little as it takes, as if the reader had typed that: it can be undone, and what was
 // chosen stays chosen. The caret stays in front of what comes after it, or else behind what comes before it. No page hears of
 // it, as of any other change that code makes.
+let writing = false;
+const due = new WeakSet();
+// A change that nobody was told of is told when the reader leaves the field, as the browser would have.
+const owe = n => {
+  if (due.has(n)) return;
+  due.add(n);
+  const pay = e => {
+    if (writing || e.target !== n) return;
+    for (const x of ['blur', 'change']) removeEventListener(x, pay, true);
+    due.delete(n);
+    if (e.type === 'blur') n.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  for (const x of ['blur', 'change']) addEventListener(x, pay, true);
+};
 const Page_write = quiet((n, v) => {
-  const was = n.value, told = ['input', 'change', 'blur', 'focusout', 'focus', 'focusin'], still = e => e.stopImmediatePropagation();
+  const was = n.value, told = ['input', 'change', 'blur', 'focusout', 'focus', 'focusin'], still = e => { e.stopImmediatePropagation(); if (e.type === 'change') owe(n); };
   if (plain(was) === v) return;
   if (n !== doc.activeElement || n.selectionEnd == null) { n.value = v; return; }
   const from = n.selectionStart, end = n.selectionEnd, most = Math.min(was.length, v.length);
@@ -115,6 +129,7 @@ const Page_write = quiet((n, v) => {
   while (b < most - a && was[was.length - 1 - b] === v[v.length - 1 - b]) b++;
   const put = v.slice(a, v.length - b);
   for (const x of told) addEventListener(x, still, true);
+  writing = true;
   try {
     // Chrome takes a second over 500 lines.
     if (put.length < 50000 && put.split('\n').length < 200) { n.setSelectionRange(a, was.length - b); doc.execCommand(put ? 'insertText' : 'delete', false, put); }
@@ -123,7 +138,7 @@ const Page_write = quiet((n, v) => {
     n.setSelectionRange(from < end ? Math.min(from, to) : to, to);
     // A caret that is on another line now comes into view, which a browser does by itself only for a field that gets the focus.
     if (from === end && put.includes('\n')) { n.blur(); n.focus(); }
-  } finally { for (const x of told) removeEventListener(x, still, true); }
+  } finally { writing = false; for (const x of told) removeEventListener(x, still, true); }
 });
 // What is in a field before what is chosen (or the caret), that, and what comes after it.
 const Page_parts = n => { const { value, selectionStart: a, selectionEnd: b } = real(n), t = String(value ?? ''); return [t.slice(0, a ?? t.length), t.slice(a ?? t.length, b ?? t.length), t.slice(b ?? t.length)].map(plain); };
@@ -215,7 +230,7 @@ const Page_address = u => { try { return place(new URL(u, location.href)); } cat
 const Page_go = quiet((how, u) => { if (how === 'reload') location.reload(); else if (how === 'assign') location.assign(u); else if (how === 'hash') location.hash = u; else if (how === 'push') history.pushState({ live: 1 }, '', u); else history.replaceState({ live: 1 }, '', u || undefined); });
 // A browser takes only so many changes of the address, so it changes once they pause, and only while `n` is on the page.
 let settling = 0;
-const Page_keepHash = (n, t) => { clearTimeout(settling); if (t != null) settling = setTimeout(quiet(() => { const to = t && '#' + t.replace(/[\0- ]/g, escape); if (real(n).isConnected && location.hash !== to) history.replaceState(history.state, '', to || location.pathname + location.search); }), 200); };
+const Page_keepHash = (n, t) => { clearTimeout(settling); if (t != null) settling = setTimeout(quiet(() => { const to = t && '#' + t.replace(/[\0- ]/g, escape); if (real(n).isConnected && location.hash !== to) history.replaceState(history.state, '', to || location.href.split('#')[0]); }), 200); };
 const Page_hidden = () => doc.hidden;
 const Page_height = () => round(innerHeight);
 const Page_escape = encodeURIComponent;

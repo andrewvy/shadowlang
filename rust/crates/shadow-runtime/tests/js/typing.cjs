@@ -13,7 +13,7 @@ const [, , chrome, file] = process.argv, { csp, code, script, page } = JSON.pars
   const shown = (id = "text") => p.run(id => { const { value: v, selectionStart: a, selectionEnd: b } = document.getElementById(id); return v.slice(0, a) + "|" + (a < b ? v.slice(a, b) + "|" : "") + v.slice(b) + (v === document.getElementById("model").textContent ? "" : " (not the model's)"); }, id);
   const choose = (a, b = a, id = "text") => p.run((a, b, id) => { const n = document.getElementById(id); n.focus(); n.setSelectionRange(a, b); }, a, b, id);
   const undo = () => p.run(() => { document.execCommand("undo"); }), at = () => p.run(() => document.activeElement.id), last = () => p.run(() => JSON.parse(document.getElementById("last").textContent || "null"));
-  const soon = () => p.run(() => new Promise(r => setTimeout(r, 900))), hash = () => p.run(() => location.hash), told = () => p.run(() => [...document.querySelectorAll("#at li")].map(n => n.textContent).filter(t => t !== "blur"));
+  const soon = () => p.run(() => new Promise(r => setTimeout(r, 900))), hash = () => p.run(() => location.hash), told = () => p.run(() => [...document.querySelectorAll("#at li")].map(n => n.textContent).filter(t => !/^(blur|changed .*)$/.test(t)));
   await p.go(url + "#first"); for (let i = 0; i < 100 && !(await told()).length; i++) await soon();
 
   await choose(3); await p.key("Tab"); is("Tab", [await shown(), await at()], ["one  |\ntwo", "text"]); is("what it told", await last(), { key: "Tab", before: "one", chosen: "", after: "\ntwo" });
@@ -50,7 +50,14 @@ const [, , chrome, file] = process.argv, { csp, code, script, page } = JSON.pars
   const q = await browser.page(); await q.go(url); for (let i = 0; i < 100 && !(await q.run(() => document.querySelector("#at li"))); i++) await q.run(() => new Promise(r => setTimeout(r, 900)));
   await q.run(() => { const n = document.getElementById("text"), box = n.parentNode; box.style = "height: 200px; overflow: auto"; n.style = "height: 6000px; overflow: hidden; line-height: 20px"; n.value = "//" + "\n".repeat(250); n.dispatchEvent(new InputEvent("input", { bubbles: true })); n.focus(); n.setSelectionRange(252, 252); box.scrollTop = 0; });
   await q.key("Enter"); is("the caret in view", await q.run(() => { const n = document.getElementById("text"); return [n.parentNode.scrollTop > 4000, n.value.length, n.selectionStart, document.activeElement === n, document.getElementById("at").textContent]; }), [true, 253, 253, true, ""]);
-  is("errors", [...p.errors, ...q.errors], []);
+  await q.click("#keep"); is("a change is told once, when the field is left", await q.run(() => [...document.querySelectorAll("#at li")].map(n => n.textContent)), ["", "changed 253", "blur"]);
+  // What isn't a key, though the view names none.
+  await q.run(() => { document.getElementById("late").setAttribute("live-keys", ""); const e = new KeyboardEvent("keydown", { key: "", bubbles: true, cancelable: true }); window.before = document.getElementById("last").textContent; document.getElementById("late").dispatchEvent(e); window.taken = e.defaultPrevented; });
+  is("an event without a key", await q.run(() => [window.taken, document.getElementById("last").textContent === window.before]), [false, true]);
+  // An address that begins like another site's.
+  const o = await browser.page(); await o.go(url + "/app.example/other?x#y"); for (let i = 0; i < 100 && !(await o.run(() => document.querySelector("#at li"))); i++) await o.run(() => new Promise(r => setTimeout(r, 900)));
+  await o.run(() => { document.getElementById("text").focus(); }); await o.key("b", ctrl); await o.click("#keep"); await o.run(() => new Promise(r => setTimeout(r, 900))); is("nothing to keep there", await o.run(() => location.href), url + "/app.example/other?x");
+  is("errors", [...o.errors, ...p.errors, ...q.errors], []);
   await browser.close(); server.closeAllConnections(); server.close();
   console.log(wrong.length ? wrong.join("\n") : "ok");
 })().catch(e => { console.log(e.stack); process.exit(1); });

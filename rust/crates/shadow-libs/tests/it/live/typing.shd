@@ -1,7 +1,7 @@
 // An island whose text field answers some keys itself, and keeps what is typed in the page's address.
 
 type Model = { text: Text, last: Text, free: Bool, away: Bool, at: List<Text> }
-type Msg = Typed(Text) | Pressed(Text) | At(Text) | Keep | Late(Text)
+type Msg = Typed(Text) | Pressed(Text) | At(Text) | Keep | Late(Text) | Changed(Text)
 type Press = { key: Text, before: Text, chosen: Text, after: Text }
 
 fn k.init(text: Text): Model { Model { text, last: "", free: false, away: true, at: [] } }
@@ -25,13 +25,14 @@ fn k.update(m: Model, msg: Msg): Model {
       match r { Ok(p) => k.pressed(Model { last: t, ..m }, p), Err(_) => m }
     },
     At(t) => Model { at: List.append(m.at, t), ..m },
+    Changed(t) => Model { at: List.append(m.at, "changed " ++ Int.toText(Text.length(t))), ..m },
     Keep => Model { away: !m.away, ..m },
     Late(text) => Model { text, ..m },
   }
 }
 fn k.view(m: Model): Html<Msg> {
-  <div on:address={At} live-address={if m.away { None } else { Some(m.text) }}>
-    <textarea id="text" live-keys={if m.free { "" } else { "Tab Shift+Tab Ctrl+b Ctrl+e Escape" } ++ if Text.startsWith(m.text, "//") { " Enter" } else { "" }} on:input={Typed} on:press={Pressed} on:blur={At("blur")}>{m.text}</textarea>
+  <div on:address={At} live-hash={if m.away { None } else { Some(m.text) }}>
+    <textarea id="text" live-keys={if m.free { "" } else { "Tab Shift+Tab Ctrl+b Ctrl+e Escape" } ++ if Text.startsWith(m.text, "//") { " Enter" } else { "" }} on:input={Typed} on:press={Pressed} on:blur={At("blur")} on:change={Changed}>{m.text}</textarea>
     <textarea id="late" live-debounce="600" live-keys="Tab" on:input={Late} on:press={Pressed}>{m.text}</textarea>
     <button id="keep" on:click={Keep}>Keep</button>
     <pre id="last">{m.last}</pre><pre id="model">{m.text}</pre><ol id="at">{List.map(m.at, fn(t: Text) => <li>{t}</li>)}</ol>

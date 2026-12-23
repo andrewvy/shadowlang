@@ -1868,7 +1868,7 @@ When `live-ask` changes, the engine gets the new text, and its answer comes as a
 
 **The address.** `on:address={Opened}` on any element gets what the page's address holds after `#`, as the browser writes it, when the island starts and when it changes. A link such as `<a href={"#" ++ m.name}>` sets it. Browsers don't send that part to a server, so what a reader shares this way stays between them and whoever has the link.
 
-`live-address={m.code}` keeps a text there: a reload or a bookmark has it, and `on:address` gets it back. It makes no step in the browser's history. `None` leaves the address alone, which is what a view wants until it has read what a link brought.
+`live-hash={m.code}` keeps a text there: a reload or a bookmark has it, and `on:address` gets it back. It makes no step in the browser's history. `None` leaves the address alone, which is what a view wants until it has read what a link brought. When a server answers a reload with a redirect, browsers take the text along, also to another site, unless the redirect's own address has a `#`.
 
 **Keys in a text field.** `live-keys` names keys that the view answers in place of the browser, and `on:press` gets JSON with `key` and the field's text in three parts: `before` what is chosen (or the caret), `chosen`, and `after`:
 

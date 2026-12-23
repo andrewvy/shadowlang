@@ -83,7 +83,8 @@ const site = (pages, answers, script) => new Promise(ready => {
     // Chrome asks again by itself where the line was cut.
     if (!x.down || asked.at(-1) !== line) asked.push(line);
     if (url.pathname.startsWith("/events")) { r.writeHead(200, { "content-type": "text/event-stream" }); r.write(":\n\n"); events.push(r); return; }
-    if (x.down) return q.socket.destroy();
+    // As a line that is cut: not before the browser has shown that something was asked.
+    if (x.down) return void setTimeout(() => q.socket.destroy(), 50);
     const answer = answers[url.pathname]; answer ? answer({ send, body, query: url.searchParams, x }) : send(404, "nothing here");
   }); });
   server.on("upgrade", (q, s) => {
