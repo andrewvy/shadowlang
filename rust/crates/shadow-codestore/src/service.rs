@@ -20,7 +20,7 @@ use shadow_codebase::{Codebase, Held};
 use shadow_core::error::{DiagParts, ShadowError};
 use shadow_core::hash::{hash_of, short_hash};
 use shadow_core::text::counted;
-use shadow_deploy::comments::{self, About, Comment, Verdict};
+use shadow_deploy::comments::{self, About, Comment, Verdict, is_machine};
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions, Review};
 use shadow_deploy::gc::{GcOptions, collect_garbage};
 use shadow_deploy::records::{Approval, Entries, Policy};
@@ -350,7 +350,7 @@ fn human_name(p: &str) -> bool {
 
 /// Agents and runtimes never act as the people who set a store up, whatever scopes their tokens carry.
 fn machine_principal(t: &TokenRecord) -> bool {
-    t.principal.starts_with("agent:") || t.principal.starts_with("runtime:")
+    is_machine(&t.principal)
 }
 
 impl ProjectService {
@@ -1197,7 +1197,7 @@ impl ProjectService {
         };
         let landing = envs.cb.landing(old.as_ref(), &new).await?;
         if rule.applies(landing.iter().map(|c| c.author.as_str())) {
-            let why = match landing.iter().find(|c| c.author.starts_with("agent:")) {
+            let why = match landing.iter().find(|c| is_machine(&c.author)) {
                 Some(c) => format!("change {} by {} needs an approved request to land on {branch}", short_hash(&c.id), c.author),
                 None => format!("{branch} takes every change through an approved request"),
             };

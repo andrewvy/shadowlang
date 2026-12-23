@@ -8,7 +8,7 @@ use crate::workspace::{R, Workspace, env_var, err, err_help};
 use crate::{Args, asset_files, close_matches, label, out, read_source};
 use serde_json::{Value, json};
 use shadow_codebase::EditRequest;
-use shadow_codebase::docs::README;
+use shadow_codebase::docs::{README, is_guide};
 use shadow_core::text::counted as count;
 use shadow_deploy::look::{Look, fit, table};
 use shadow_deploy::requests::title_of;
@@ -75,7 +75,7 @@ pub fn guide_of(file: &str) -> R<Option<String>> {
     if name.eq_ignore_ascii_case(README) {
         return Ok(Some(README.into()));
     }
-    if name.is_empty() || !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+    if !is_guide(name) {
         let says = format!("a guide's file name must be lower case letters, digits and dashes, like `getting-started.md` (not `{name}.md`)");
         return Err(err_help("usage", says, "S0802", &[]));
     }

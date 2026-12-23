@@ -31,7 +31,7 @@
 //!
 //! Not here yet: one numbering shared with promotion requests (decision 5).
 
-use crate::comments::{self, About, MAX_CUT, MAX_TALK, Reviewed, begin, is_person};
+use crate::comments::{self, About, MAX_CUT, MAX_TALK, Reviewed, begin, is_machine, is_person};
 use crate::compare::{Comparison, Outline, Wrote, is_page, is_zero};
 use crate::confirm::unconfirmed_names;
 use crate::records::{Approval, TestResult, Unconfirmed, safe_key_id};
@@ -45,7 +45,7 @@ use serde_json::{Value, json};
 use shadow_codebase::docs::LIBRARY;
 use shadow_codebase::{BranchPtr, Change, Codebase, DocMap, DocsOffer, EditResult, Held, NsMap, PatchOp, Todo, readable};
 use shadow_core::error::{DiagParts, ShadowError};
-use shadow_core::text::plain;
+use shadow_core::text::{line, plain};
 use shadow_store::{ObjectStore, PARALLEL_READS};
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -941,8 +941,12 @@ pub fn speaks_for_people(old: Option<&Request>, new: &Request) -> Option<String>
         return Some(format!("only {who} can say what {who} thinks of request #{n}"));
     }
     let before = old.map_or(0, |r| r.revisions.len());
-    if let Some(r) = new.revisions.iter().skip(before).find(|r| r.docs.is_some() && is_person(&r.by)) {
-        return Some(format!("only {} can offer docs in their name", r.by));
+    // Docs are by whoever offers them, and a branch's rule goes by that.
+    if let Some(r) = new.revisions.iter().skip(before).find(|r| r.docs.is_some() && !is_machine(&r.by)) {
+        return Some(match is_person(&r.by) {
+            true => format!("only {} can offer docs in their name", r.by),
+            false => format!("docs that an agent offers are by agent:<name>, not by `{}`", line(&r.by)),
+        });
     }
     let old = old?;
     if let Some(by) = rejected_by_person(old).filter(|_| new.state != "closed" || new.closed != old.closed) {

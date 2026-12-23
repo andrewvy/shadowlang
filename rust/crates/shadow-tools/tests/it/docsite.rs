@@ -73,5 +73,14 @@ async fn a_site_has_a_page_and_a_markdown_copy_of_everything() {
     );
     assert!(files["Note.html"].contains("<dt id=\"body\"><code>body</code></dt>"), "{}", files["Note.html"]);
     assert!(files["hi.html"].contains("<p class=\"deprecated\">Deprecated</p>"));
+
+    // Each page is a file in the folder, whatever the code of the store calls things.
+    for name in ["../up", "/up", "a\\up", "c:up"] {
+        let mut ns = ns.clone();
+        let greet = ns["greet"].clone();
+        ns.insert(name.into(), greet);
+        let e = shadow_tools::docsite::site(&mut envs, &ns, &map, "Hello").await.unwrap_err();
+        assert!(e.message().contains("which no file can be called"), "{}", e.message());
+    }
     assert!(files["index.html"].contains("<a href=\"guides/intro.html\">Start here</a>") && files["index.html"].contains("<h1>Hello &lt;app&gt;</h1>"));
 }

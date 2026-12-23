@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use shadow_core::ast::Def;
 use shadow_core::error::{DiagParts, Help, Pos, ShadowError, Span};
 use shadow_core::{hash_of, short_hash};
+use shadow_lang::parser::can_define;
 use shadow_lang::surface::{DocTarget, SourceDoc};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -162,6 +163,11 @@ impl DocMap {
 
 /// The guide name that is the README.
 pub const README: &str = "README";
+
+/// Can a guide have this name? It is a file's: `docs/getting-started.md` is `getting-started`.
+pub fn is_guide(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
 
 /// What a branch's docs say with `DocMap::lib`, among the names of what changed in them.
 pub const LIBRARY: &str = "library name";
@@ -374,7 +380,11 @@ impl Codebase {
 
     pub async fn get_doc_map(&mut self, h: &str) -> CbResult<DocMap> {
         let body = self.get_content(&format!("docmaps/{h}"), h, "doc map").await?;
-        serde_json::from_value(body).map_err(|e| err("integrity", format!("doc map {} is unreadable: {e}", short_hash(h))))
+        let mut map: DocMap = serde_json::from_value(body).map_err(|e| err("integrity", format!("doc map {} is unreadable: {e}", short_hash(h))))?;
+        // Anyone who may write to the store can make one. No save gives a page or a guide another name.
+        map.pages.retain(|name, _| can_define(name));
+        map.guides.retain(|name, _| is_guide(name));
+        Ok(map)
     }
 
     /// A branch's doc map (empty when it has no docs yet).
@@ -539,7 +549,8 @@ impl Codebase {
     /// definitions behind its examples.
     pub async fn doc_objects(&mut self, map: &str) -> CbResult<(Vec<(String, Value)>, Vec<String>)> {
         let m = self.get_doc_map(map).await?;
-        let mut out = vec![(format!("docmaps/{map}"), serde_json::to_value(&m).expect("doc map json"))];
+        let key = format!("docmaps/{map}");
+        let mut out = vec![(key.clone(), self.get_content(&key, map, "doc map").await?)];
         let mut defs = vec![];
         let hashes: BTreeSet<String> = m.docs().cloned().collect();
         self.preload_docs(hashes.iter().cloned().collect()).await;
@@ -1055,9 +1066,9 @@ impl Codebase {
         Documented { naming: self.naming(ns), docs: docs.map(|m| (m, reverse(ns))) }
     }
 
-    /// [`Codebase::source`] as [`Codebase::view_with_docs`] has it, for someone who reads many names
+    /// [`Codebase::source`] as [`Codebase::view_with_docs`] has it, for someone who reviews many names
     /// of one version and has loaded its code (`load_ns`) and their docs (`preload_docs`). A doc
-    /// that isn't there is said to be missing.
+    /// that isn't there is said to be missing, and those of members that aren't there show too.
     pub fn documented(&self, v: &Documented, name: &str) -> String {
         let text = self.source(&v.naming, name);
         let Some((map, rev)) = v.docs.as_ref().filter(|_| !text.is_empty()) else { return text };
@@ -1067,7 +1078,7 @@ impl Codebase {
             return shadow_docs::with_docs(&text, &format!("(the doc {} can't be read)", short_hash(&e.doc)), &IndexMap::new());
         };
         let (doc, members) = self.texts(v.naming.ns, rev, name, &doc);
-        shadow_docs::with_docs(&text, &doc, &members)
+        shadow_docs::with_all_docs(&text, &doc, &members)
     }
 
     /// What a doc says of a definition, and of its members.

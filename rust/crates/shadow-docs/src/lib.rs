@@ -18,9 +18,11 @@ pub mod tree;
 pub use render::{Resolved, flat, html, markdown, plain, summary, terminal, to_json};
 pub use tree::{Block, Inline, attach_results, parse};
 
+use indexmap::IndexMap;
 use pulldown_cmark::{CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 use shadow_core::text::{escape, written_out};
+use std::collections::HashSet;
 use std::ops::Range;
 
 /// The URL scheme of a stored link placeholder.
@@ -208,7 +210,29 @@ pub fn comment_lines(text: &str, indent: &str) -> String {
 /// A printed definition with its doc above it and each member's doc above the member's line.
 /// Members are found by how the printer writes them: `  name: Type`, `  | Name(..)`, `  fn name(`,
 /// and a field with attributes as `  #[..] name: Type`, or with those on a line of their own.
-pub fn with_docs(printed: &str, doc: &str, members: &indexmap::IndexMap<String, String>) -> String {
+pub fn with_docs(printed: &str, doc: &str, members: &IndexMap<String, String>) -> String {
+    above_lines(printed, doc, members).0
+}
+
+/// The same for a review: a member that the definition doesn't have has its doc below, where
+/// whoever reads `shadow doc` would see it too.
+pub fn with_all_docs(printed: &str, doc: &str, members: &IndexMap<String, String>) -> String {
+    let (mut out, placed) = above_lines(printed, doc, members);
+    for (name, doc) in members.iter().filter(|(name, _)| !placed.contains(name.as_str())) {
+        out.push('\n');
+        out.push_str(&comment_lines(&format!("`{name}`, which it doesn't have: {doc}"), ""));
+    }
+    out
+}
+
+/// The definition with its docs, and the members that have theirs in it.
+fn above_lines<'a>(printed: &str, doc: &str, members: &'a IndexMap<String, String>) -> (String, HashSet<&'a str>) {
+    let mut placed = HashSet::new();
+    let mut doc_of = |name: &str| {
+        let (name, doc) = members.get_key_value(name)?;
+        placed.insert(name.as_str());
+        Some(doc)
+    };
     let mut out = vec![];
     if !doc.is_empty() {
         out.push(comment_lines(doc, ""));
@@ -228,7 +252,7 @@ pub fn with_docs(printed: &str, doc: &str, members: &indexmap::IndexMap<String, 
         {
             out.push(format!("{head}("));
             for p in &params {
-                if let Some(d) = members.get(param_name(p)) {
+                if let Some(d) = doc_of(param_name(p)) {
                     out.push(comment_lines(d, "  "));
                 }
                 out.push(format!("  {p},"));
@@ -242,7 +266,7 @@ pub fn with_docs(printed: &str, doc: &str, members: &indexmap::IndexMap<String, 
             in_head = true;
         } else if in_head {
             in_head = !indent.is_empty();
-            if let Some(d) = members.get(param_name(t)).filter(|_| in_head) {
+            if in_head && let Some(d) = doc_of(param_name(t)) {
                 out.push(comment_lines(d, indent));
             }
         } else if attributed > 0 {
@@ -262,13 +286,13 @@ pub fn with_docs(printed: &str, doc: &str, members: &indexmap::IndexMap<String, 
                 name = after_attributes(&text).trim_start();
             }
             let end = name.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\'')).unwrap_or(name.len());
-            if let Some(d) = members.get(&name[..end]) {
+            if let Some(d) = doc_of(&name[..end]) {
                 out.push(comment_lines(d, indent));
             }
         }
         out.push(line.to_string());
     }
-    out.join("\n")
+    (out.join("\n"), placed)
 }
 
 /// What follows the `]` that ends attributes, given what follows their `#[`.
@@ -390,6 +414,8 @@ mod tests {
         assert_eq!(with_docs("type Box = {\n  w: Int,\n  h: Int\n}", "", &m), "type Box = {\n  /// Width.\n  w: Int,\n  h: Int\n}");
         assert_eq!(with_docs("type Box = {\n  #[was(\"]\")] w: Int\n}", "", &m), "type Box = {\n  /// Width.\n  #[was(\"]\")] w: Int\n}");
         assert_eq!(with_docs("type Box = {\n  #[was(\"x\")]\n  w: Int\n}", "", &m), "type Box = {\n  /// Width.\n  #[was(\"x\")]\n  w: Int\n}");
+        let all = with_all_docs("type Box = {\n  w: Int\n}", "A box.", &m);
+        assert!(all.starts_with("/// A box.\ntype Box = {\n  /// Width.\n  w: Int\n}\n/// `") && all.contains("`, which it doesn't have: "), "{all}");
     }
 
     #[test]

@@ -24,6 +24,7 @@ use shadow_codebase::docs::{LIBRARY, README};
 use shadow_codebase::{Change, Codebase, DocMap, Documented, Kind, Move, NsMap, PatchObj, PatchOp, Tests, readable};
 use shadow_core::ast::{Def, LibDef};
 use shadow_core::hash_of;
+use shadow_core::text::plain;
 use shadow_lang::mark::{Mark, Piece, is_builtin, marked};
 use shadow_lang::print::print_pin;
 use shadow_store::PARALLEL_READS;
@@ -1025,14 +1026,15 @@ pub fn page<'a>(docs: &'a DocMap, name: &str) -> Option<&'a String> {
     }
 }
 
-/// A page as a file has it, the Markdown of a guide, or the library's name.
+/// A page as a file has it, the Markdown of a guide, or the library's name, with what nobody sees
+/// in it written out.
 pub async fn page_text(cb: &mut Codebase, ns: &NsMap, name: &str, hash: &str) -> Result<String> {
     if name == LIBRARY {
-        return Ok(hash.into());
+        return Ok(plain(hash).into());
     }
     let (kind, called) = name.split_once(' ').unwrap_or(("doc", name));
     let text = cb.page_source(ns, called, hash).await?;
-    Ok(if kind == "doc" { format!("{}\n{name}", shadow_docs::comment_lines(&text, "")) } else { text })
+    Ok(if kind == "doc" { format!("{}\n{name}", shadow_docs::comment_lines(&text, "")) } else { plain(&text).into() })
 }
 
 /// The pages and guides that differ, by name, and `library name`.
