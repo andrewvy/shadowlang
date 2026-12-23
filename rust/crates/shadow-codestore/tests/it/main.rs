@@ -20,6 +20,7 @@ mod requests;
 mod router;
 mod secrets;
 mod servers;
+mod settings;
 mod support;
 mod tenancy;
 mod tls;
