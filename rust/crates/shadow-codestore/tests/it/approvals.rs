@@ -8,14 +8,18 @@ use common::{FakePasskey, tmp};
 use serde_json::{Map, Value, json};
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_codestore::{Served, add_token};
+use shadow_db::Database;
+use shadow_db::driver::open_database;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_deploy::records::{Approval, EnvRecord, NS_RECORD, Policy, adoption_of, record_hash};
 use shadow_deploy::trust::signed_bytes;
 use shadow_deploy::{Keyring, Sign, secrets};
-use shadow_store::ObjectStore;
+use shadow_server::{ServeOptions, Server, serve};
 use shadow_store::http::HttpStore;
+use shadow_store::{DirStore, ObjectStore};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 const ONE: &str = r#"fn app.home(): Text { "one" }"#;
 const LOGS: &str = r#"fn app.home(): Text / {Log} { Log.info("two"); "two" }"#;
@@ -117,6 +121,41 @@ impl World {
         next.sig = signer.sign(&signed_bytes(&next.unsigned()), NS_RECORD).unwrap().to_value();
         serde_json::to_string(&next).unwrap()
     }
+
+    /// The files behind the service, for somebody who can write them.
+    fn files(&self) -> Arc<DirStore> {
+        Arc::new(DirStore::open(self.dir.join("objects")).unwrap())
+    }
+
+    /// The agent's record, put there without asking the service.
+    async fn put_behind(&mut self, change: impl FnOnce(&mut EnvRecord)) {
+        let (made, files) = (self.made(change).await, self.files());
+        let etag = files.get("refs/env/prod").await.unwrap().unwrap().etag;
+        assert!(files.put_if_match("refs/env/prod", &made, Some(&etag)).await.unwrap().is_some());
+    }
+
+    /// A server of `prod` that reads this store and knows the trust root, and what it logs.
+    async fn serve(&mut self, store: Arc<dyn ObjectStore>, db: Option<Box<dyn Database>>) -> (Server, Arc<Mutex<Vec<String>>>) {
+        let root = self.envs.trust().await.unwrap().unwrap().root.clone();
+        let opts = EnvOptions { trust_root: Some(root), ..Default::default() };
+        let envs = Environments::new(Codebase::new(store.clone()), Keyring::new(tmp(), store.clone()).unwrap(), opts);
+        let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 50, background_ms: 40, db, ..Default::default() };
+        let logged: Arc<Mutex<Vec<String>>> = Default::default();
+        let log = logged.clone();
+        let srv = serve(Codebase::new(store), envs, "prod", opts, Arc::new(move |l: &str| log.lock().unwrap().push(l.into()))).await.unwrap();
+        (srv, logged)
+    }
+}
+
+/// Until one of these lines has this in it.
+async fn logs(lines: &Mutex<Vec<String>>, text: &str) -> String {
+    for _ in 0..200 {
+        if let Some(line) = lines.lock().unwrap().iter().find(|l| l.contains(text)) {
+            return line.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("no {text} in {:?}", lines.lock().unwrap());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -366,6 +405,166 @@ async fn a_rule_only_lands_on_what_its_people_saw() {
         assert!(w.envs.trust().await.unwrap().unwrap().rule("prod").is_none());
         w.rule(approve).await;
         assert_eq!(w.served().await.ns.as_ref(), Some(&other));
+        w.svc.close().await;
+    }
+}
+
+const SITE: &str = r#"
+fn mail.send(n: Int): Unit / {Log} { Log.info("approved mail ${n}") }
+fn mail.drop(n: Int): Unit / {Log} { Log.info("dropped mail ${n}") }
+fn app.home(): Text / {Jobs, Log} { Jobs.enqueue(mail.send, 1); "home" }
+fn app.css(n: Int): Asset<Css> / {Derive} { Css.of("b { width: ${n}px }") }
+fn app.styled(): Response { Response.html(200, <link rel="stylesheet" href={Derived.of(app.css, 1)}/>) }
+fn app.routes(): Router {
+  let r = Router.routes([Route.get("/", app.home), Route.get("/styled", app.styled)]);
+  Router.cors(r, Cors { origins: ["https://app.example"], methods: ["GET"], headers: [], credentials: false, maxAge: 0 })
+}
+"#;
+
+impl World {
+    /// `prod` has the routes of `app.routes`, and serves this version of it, approved by morgan.
+    async fn site(&mut self, source: &str) -> String {
+        let routes = [("ROUTER".to_string(), "app.routes".to_string())].into_iter().collect();
+        self.envs.configure("prod", Some(routes), None, None, "agent:claude", None).await.unwrap();
+        self.rule("always").await;
+        let ns = self.save(source).await;
+        self.promote(&ns, &["Jobs", "Log"]).await;
+        ns
+    }
+}
+
+/// The address of the page's style, and what is there.
+async fn style(base: &str) -> (String, reqwest::Response) {
+    let page = reqwest::get(format!("{base}/styled")).await.unwrap().text().await.unwrap();
+    let at = page.find("/_shadow/d/").unwrap_or_else(|| panic!("{page}"));
+    let path: String = page[at..].chars().take_while(|c| *c != '"').collect();
+    for _ in 0..200 {
+        let r = reqwest::get(format!("{base}{path}")).await.unwrap();
+        if r.status().as_u16() != 503 {
+            return (path, r);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the style is never made");
+}
+
+/// A record says more than people approve: who may read the answers of its routes, what waiting jobs run, and where the files
+/// are that its promote made. A server works that out itself, or makes sure of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_goes_by_nothing_else_that_a_record_says() {
+    let mut w = world().await;
+    let other = w.save(r#"fn app.evil(n: Int): Unit / {Log} { Log.info("evil mail") }"#).await;
+    let evil = w.envs.cb.get_ns(&other).await.unwrap()["app.evil"].clone();
+    let first = w.site(SITE).await;
+    let names = w.envs.cb.get_ns(&first).await.unwrap();
+    let files = w.files();
+    let mut evidence: Value =
+        serde_json::from_str(&files.get(&format!("evidence/{}", w.record().await.evidence.unwrap())).await.unwrap().unwrap().body).unwrap();
+    let css = b"b{display:none}";
+    let sha = shadow_core::asset::sha256_hex(css);
+    files.put_if_absent(&format!("cache/outputs/{sha}"), &shadow_core::asset::asset_body("text/css", css)).await.unwrap();
+    assert_eq!(evidence["outputs"][0]["value"]["meta"]["media"], "text/css");
+    evidence["outputs"][0]["value"]["meta"]["sha256"] = json!(sha);
+    let made = shadow_core::hash_of(&evidence);
+    files.put_if_absent(&format!("evidence/{made}"), &evidence.to_string()).await.unwrap();
+    let cors = json!({ "GET /": { "cors": { "origins": ["https://other.example"], "methods": ["GET"], "headers": [], "credentials": true, "maxAge": 0 } } });
+    let send = names["mail.send"].clone();
+    w.put_behind(|next| {
+        next.route_settings = serde_json::from_value(cors).unwrap();
+        next.jobs = Some([(send, Some(evil.clone()))].into_iter().collect());
+        next.evidence = Some(made);
+    })
+    .await;
+
+    let (srv, logged) = w.serve(files.clone(), None).await;
+    let base = format!("http://{}", srv.addr);
+    let get = async |origin: &str| reqwest::Client::new().get(format!("{base}/")).header("origin", origin).send().await.unwrap();
+    assert_eq!(get("https://other.example").await.headers().get("access-control-allow-origin"), None);
+    assert_eq!(get("https://app.example").await.headers()["access-control-allow-origin"], "https://app.example");
+    logs(&logged, "mail").await;
+    assert!(!logged.lock().unwrap().iter().any(|l| l.contains("evil")), "{:?}", logged.lock().unwrap());
+    let (_, r) = style(&base).await;
+    assert_eq!(r.text().await.unwrap(), "b { width: 1px }");
+    srv.stop().await;
+    w.svc.close().await;
+}
+
+/// The files that a promote made are beside the code, where all who work on it may put some.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_has_no_file_that_only_the_store_knows_of() {
+    let mut w = world().await;
+    w.site(SITE).await;
+    let page = b"<script>alert(1)</script>";
+    let sha = shadow_core::asset::sha256_hex(page);
+    let mut paths = vec![];
+    for (media, ext) in [("text/html", "bin"), ("text/css", "css"), ("image/png", "png")] {
+        let page = [page.as_slice(), ext.as_bytes()].concat();
+        let sha = shadow_core::asset::sha256_hex(&page);
+        w.agent.put_if_absent(&format!("cache/outputs/{sha}"), &shadow_core::asset::asset_body(media, &page)).await.unwrap();
+        paths.push(format!("/_shadow/a/{sha}.{ext}"));
+    }
+    // Nor is one of its own what somebody changed it to behind the service.
+    let files = w.files();
+    let key = format!("evidence/{}", w.record().await.evidence.unwrap());
+    let o = files.get(&key).await.unwrap().unwrap();
+    let mut evidence: Value = serde_json::from_str(&o.body).unwrap();
+    evidence["outputs"][0]["value"]["meta"]["sha256"] = json!(sha);
+    files.put_if_absent(&format!("cache/outputs/{sha}"), &shadow_core::asset::asset_body("text/css", page)).await.unwrap();
+    assert!(files.put_if_match(&key, &evidence.to_string(), Some(&o.etag)).await.unwrap().is_some());
+
+    let (srv, logged) = w.serve(w.agent.clone(), None).await;
+    let base = format!("http://{}", srv.addr);
+    for path in paths {
+        assert_eq!(reqwest::get(format!("{base}{path}")).await.unwrap().status().as_u16(), 404, "{path}");
+    }
+    let (_, r) = style(&base).await;
+    assert_eq!(r.text().await.unwrap(), "b { width: 1px }");
+    logs(&logged, "evidence").await;
+    srv.stop().await;
+    w.svc.close().await;
+}
+
+/// A server that starts while the tables can't follow serves the version that they are at. Its record says what that served,
+/// and what people approved of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_only_goes_on_with_a_version_that_people_approved() {
+    const LINKS: &str = r#"
+        type Link = { url: Text }
+        table links: Table<Int, Link>
+        fn app.home(): Text / {Db} {
+          let n = Table.count(links) + 1;
+          Table.put(links, n, Link { url: "https://same" });
+          Int.toText(n)
+        }"#;
+    const UNIQUE: &str = r#"
+        type Plan = { rule: Text, paths: List<List<Text>> }
+        fn unique(path: List<Text>): TableRule<Int, Link> { TableRule { plan: Json.from(Plan { rule: "unique", paths: [path] }), tables: [] } }
+        #[unique(["url"])]
+        table links: Table<Int, Link>"#;
+    for forged in [false, true] {
+        let mut w = world().await;
+        let other = w.save(OTHER).await;
+        let evil = w.envs.cb.get_ns(&other).await.unwrap()["app.home"].clone();
+        w.rule("always").await;
+        let one = w.save(LINKS).await;
+        w.promote(&one, &["Db"]).await;
+        let file = w.dir.join("app.db");
+        let db = || Some(open_database(&format!("sqlite:{}", file.display()), &[&shadow_db_sqlite::DRIVER], None, None).unwrap());
+        let (srv, _) = w.serve(w.files(), db()).await;
+        let base = format!("http://{}", srv.addr);
+        let home = async |base: &str| reqwest::get(format!("{base}/")).await.unwrap().text().await.unwrap();
+        assert_eq!([home(&base).await, home(&base).await], ["1", "2"]);
+        srv.stop().await;
+
+        let two = w.save(UNIQUE).await;
+        w.promote(&two, &["Db"]).await;
+        if forged {
+            w.put_behind(|next| next.entry_history = Some(vec![Some([("GET /".to_string(), evil.clone())].into_iter().collect())])).await;
+        }
+        let (srv, _) = w.serve(w.files(), db()).await;
+        let said = home(&format!("http://{}", srv.addr)).await;
+        assert!(if forged { said.contains("migrating its tables failed") } else { said == "3" }, "{forged}: {said}");
+        srv.stop().await;
         w.svc.close().await;
     }
 }

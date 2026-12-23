@@ -9,7 +9,7 @@
 //! `{$: "route", method, pattern, handler, chain: [[kind, f]]}`, outermost step first. The
 //! method of a fallback is `FALLBACK` (its pattern is empty).
 
-use crate::eval::{Ctl, Deadline, R, READ_OPS, Runtime, TIMEOUT, fail};
+use crate::eval::{Ctl, Deadline, Defs, Error, R, READ_OPS, Runtime, TIMEOUT, fail, rt_error};
 use crate::html::{FRAMED_BY_NONE, OWN_IMAGES, PAGE_REFERRER, is_page_policy};
 use crate::http::{Answers, answers, error_to_response, headers_of, http_error, render_value, render_value_as, render_value_by};
 use crate::value::*;
@@ -847,6 +847,13 @@ pub fn flatten(v: &Value) -> Result<Vec<FlatRoute>, String> {
     Ok(out)
 }
 
+/// The routes of the router that the function `h` gives, which takes and performs nothing. A promote makes an environment's
+/// entry points of them, and a server has their settings from here.
+pub fn routes_by(defs: Arc<dyn Defs>, h: &str) -> Result<Vec<FlatRoute>, Error> {
+    let v = Runtime::pure(defs).call(h, vec![])?;
+    flatten(&v).map_err(|m| rt_error("runtime", m))
+}
+
 // ---------- route settings (phase 6): body limits, CORS and other sites' pictures ----------
 
 /// The largest body a route reads unless `Router.limit` says otherwise: 1 MiB.
@@ -863,7 +870,7 @@ const CORS_METHODS: [&str; 6] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"
 
 /// What the server applies to a route, whatever its code does: the largest body it reads, its CORS
 /// policy, and the sites that its pages show pictures from. Promote writes them into the environment
-/// record (`routeSettings`), signed with the routes they belong to.
+/// record (`routeSettings`), for whoever looks at it. A server asks the router itself.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteSettings {

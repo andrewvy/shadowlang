@@ -10,7 +10,6 @@ use crate::workspace::{R, Workspace, err, err_help, remember_trust_root};
 use crate::{Args, out, to_v};
 use serde_json::{Map, Value, json};
 use shadow_core::error::{DiagParts, Help, ShadowError};
-use shadow_core::nested;
 use shadow_deploy::approved_with;
 use shadow_deploy::brings;
 use shadow_deploy::comments::{self, About, Comment, is_person};
@@ -443,9 +442,7 @@ pub async fn promoted(ws: &Workspace, record: EnvRecord) -> R<Promoted> {
 }
 
 async fn evidence(ws: &Workspace, hash: &str) -> R<Evidence> {
-    let o = ws.store.get(&format!("evidence/{hash}")).await.map_err(|e| err("store", e.to_string()))?;
-    let o = o.ok_or_else(|| err("missing", format!("no evidence {hash}")))?;
-    nested::from_str(&o.body).map_err(|e| err("integrity", e.to_string()))
+    shadow_deploy::env::evidence(&*ws.store, hash).await?.ok_or_else(|| err("missing", format!("no evidence {hash}")))
 }
 
 // ---------- a merge request ----------
