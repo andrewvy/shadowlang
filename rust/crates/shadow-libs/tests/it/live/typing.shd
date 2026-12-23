@@ -31,7 +31,7 @@ fn k.update(m: Model, msg: Msg): Model {
   }
 }
 fn k.view(m: Model): Html<Msg> {
-  <div on:address={At} live-hash={if m.away { None } else { Some(m.text) }}>
+  <div on:address={At} live-fragment={if m.away { None } else { Some(m.text) }}>
     <textarea id="text" live-keys={if m.free { "" } else { "Tab Shift+Tab Ctrl+b Ctrl+e Escape" } ++ if Text.startsWith(m.text, "//") { " Enter" } else { "" }} on:input={Typed} on:press={Pressed} on:blur={At("blur")} on:change={Changed}>{m.text}</textarea>
     <textarea id="late" live-debounce="600" live-keys="Tab" on:input={Late} on:press={Pressed}>{m.text}</textarea>
     <button id="keep" on:click={Keep}>Keep</button>

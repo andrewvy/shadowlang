@@ -4,18 +4,21 @@ at /send
 ## send: click ok
 asks GET /n live
 asks POST /json application/json {"a":"1","empty":null,"c":"y","t":null}
+focus ok
 -   0
 +   <b>
 +    1
 
 ## send: click no
 asks POST /no application/json {"a":"1","empty":null,"c":"y","by":"two","t":null}
+focus no
 +   <p class="live-error" live-error="" role="alert">
 +    too short
 
 ## send: click ok
 asks GET /n live
 asks POST /json application/json {"a":"1","empty":null,"c":"y","t":null}
+focus ok
 -    1
 +    2
 -   <p class="live-error" live-error="" role="alert">
@@ -24,23 +27,27 @@ asks POST /json application/json {"a":"1","empty":null,"c":"y","t":null}
 
 ## send: click words
 asks POST /words application/json {"a":"1","empty":null,"c":"y","t":null}
+focus words
 -   <p class="live-error" live-error="" role="alert" hidden="">
 +   <p class="live-error" live-error="" role="alert">
 +    plain words
 
 ## send: click page500
 asks POST /page500 application/json {"a":"1","empty":null,"c":"y","t":null}
+focus page500
 -    plain words
 +    <h1>x</h1>
 
 ## send: click silent
 asks POST /silent application/json {"a":"1","empty":null,"c":"y","t":null}
+focus silent
 -    <h1>x</h1>
 +    403 Forbidden
 
 ## send: click show
 asks GET /n live
 asks POST /json application/json {"w":"w"}
+focus show
 -    2
 +    3
 -  <div id="shown" hidden="">
@@ -51,6 +58,7 @@ asks POST /json application/json {"w":"w"}
 
 ## send: click noshow
 asks POST /no application/json {"w":"w"}
+focus noshow
 +   <p class="live-error" live-error="" role="alert">
 +    too short
 
@@ -85,7 +93,7 @@ asks POST /json application/json {"a":"1","empty":null,"c":"y","t":null}
 ## send: a file
 asks GET /n live
 asks POST /json multipart/form-data --|Content-Disposition: form-data; name="up"; filename="a.txt"|Content-Type: text/plain||hi|--|Content-Disposition: form-data; name="m"||1|----|
-focus none
+focus file
 -    6
 +    7
 
@@ -96,13 +104,14 @@ focus shut
 
 ## send: refused in it
 asks POST /no application/json {}
-focus none
+focus stays
 +    <p class="live-error" live-error="" role="alert">
 +     too short
 
 ## send: sent in it
 asks GET /n live
 asks POST /json application/json {}
+focus file
 -    7
 +    8
 -  <dialog id="w" open=""> open
@@ -113,10 +122,12 @@ asks POST /json application/json {}
 
 ## send: open /send#tok=a%20b&x=1
 at /send#tok=a%20b&x=1
+focus none
 
 ## send: with the address's part
 asks GET /n live
 asks POST /json application/json {"w":"w","tok":"a b"}
+focus show
 -   0
 +   <b>
 +    9
@@ -128,6 +139,7 @@ asks POST /json application/json {"w":"w","tok":"a b"}
 
 ## send: open /send
 at /send
+focus none
 
 ## send: leave by done
 asks POST /json text/plain héllo
@@ -413,7 +425,7 @@ focus keep
 
 ## parts: click add
 asks POST /rows live application/x-www-form-urlencoded t=one
-focus none
+focus add
 -   0
 +   <b>
 +    1
@@ -441,6 +453,7 @@ asks POST /rows live application/x-www-form-urlencoded t=one
 
 ## parts: click order
 asks POST /order live application/x-www-form-urlencoded t=one
+focus order
 -   <li id="i0">
 -    first, again
 -   <li id="ia">
@@ -468,22 +481,25 @@ focus af
 
 ## parts: click refused
 asks POST /refused live application/x-www-form-urlencoded t=one
-focus none
+focus refused
 -   <input autofocus="" id="af"> = ""
 +   write what to do
 
 ## parts: click no
 asks POST /no live application/x-www-form-urlencoded t=one
+focus no
 +   <p class="live-error" live-error="" role="alert">
 +    422 Unprocessable Entity
 
 ## parts: click page500
 asks POST /page500 live application/x-www-form-urlencoded t=one
+focus page500
 -    422 Unprocessable Entity
 +    500 Internal Server Error
 
 ## parts: click multi
 asks POST /rows live multipart/form-data --|Content-Disposition: form-data; name="t"||one|----|
+focus multi
 -   write what to do
 +   <b>
 +    3
@@ -501,6 +517,7 @@ asks POST /rows live multipart/form-data --|Content-Disposition: form-data; name
 
 ## parts: out of reach
 asks POST /rows live application/x-www-form-urlencoded t=one
+focus add
 -   <p class="live-error" live-error="" role="alert" hidden="">
 +   <p class="live-error" live-error="" role="alert">
 +    could not reach the server
@@ -508,6 +525,7 @@ asks POST /rows live application/x-www-form-urlencoded t=one
 ## parts: moved
 asks POST /moved live application/x-www-form-urlencoded t=one
 at /other?moved
+focus none
 -  <div id="count" live-src="/n">
 -   <b>
 -    3
@@ -1156,18 +1174,21 @@ at /names
 ## names: click ok
 asks GET /n live
 asks POST /json application/json {"action":"1","addEventListener":"1","closest":"1","contains":"1","elements":"1","getAttribute":"1","id":"1","insertBefore":"1","nextElementSibling":"1","parentElement":"1","querySelectorAll":"1","remove":"1","setAttribute":"1"}
+focus ok
 -   0
 +   <b>
 +    1
 
 ## names: click no
 asks POST /no application/json {"action":"1","addEventListener":"1","closest":"1","contains":"1","elements":"1","getAttribute":"1","id":"1","insertBefore":"1","nextElementSibling":"1","parentElement":"1","querySelectorAll":"1","remove":"1","setAttribute":"1"}
+focus no
 +   <p class="live-error" live-error="" role="alert">
 +    too short
 
 ## names: click ok
 asks GET /n live
 asks POST /json application/json {"action":"1","addEventListener":"1","closest":"1","contains":"1","elements":"1","getAttribute":"1","id":"1","insertBefore":"1","nextElementSibling":"1","parentElement":"1","querySelectorAll":"1","remove":"1","setAttribute":"1"}
+focus ok
 -    1
 +    2
 -   <p class="live-error" live-error="" role="alert">
@@ -1188,6 +1209,7 @@ waits 2000
 
 ## accents: add
 asks POST /accents live application/x-www-form-urlencoded
+focus add
 +   <li id="i2">
 +    ̸ title=x live-src=/no style=color:red x
 +   ̸ title=x live-src=/no style=color:red x
@@ -1196,6 +1218,7 @@ asks POST /accents live application/x-www-form-urlencoded
 asks GET /accent live
 asks GET /accent live
 asks POST /json application/json {"a":"1","b":"2","c":"3"}
+focus names
 
 ## accents: a long list goes
 asks POST /none live application/x-www-form-urlencoded
@@ -1207,6 +1230,7 @@ asks POST /none live application/x-www-form-urlencoded
 ## accents: open /app
 asks socket http-status.localhost/app
 at /app
+focus none
 
 ## passkeys: open /keysigns#k=secret&other=x
 at /keysigns#k=secret&other=x
@@ -1273,26 +1297,32 @@ asks POST /in/begin application/json {"handle":"ada","label":null}
 asks POST /finish/no application/json {"handle":"ada","assertion":{"credentialId":"Y3JlZA","authenticatorData":"YXV0aGVudGljYXRvckRhdGE","clientDataJSON":"Y2xpZW50RGF0YUpTT04","signature":"c2lnbmF0dXJl"}}
 asks POST /in/begin application/json {"handle":"ada","label":null}
 waits get c2  {"allow":["public-key mine"]}
+focus b-fails
 +   <p class="live-error" live-error="" role="alert">
 +    that passkey didn't sign in
 
 ## passkeys: open /keysigns#k=secret&other=x
+focus none
 
 ## passkeys: again
 asks POST /again/begin application/json {"handle":"ada","label":null}
 waits create no InvalidStateError human:ada {"exclude":[]}
+focus b-again
 +   <p class="live-error" live-error="" role="alert">
 +    that passkey is already on this account
 
 ## passkeys: open /keysigns#k=secret&other=x
+focus none
 
 ## passkeys: stop
 asks POST /stop/begin application/json {"handle":"ada","label":null}
 waits create no NotAllowedError human:ada {"exclude":[]}
+focus b-stop
 +   <p class="live-error" live-error="" role="alert">
 +    the passkey prompt was closed
 
 ## passkeys: open /keysigns#k=secret&other=x
+focus none
 
 ## passkeys: enroll
 asks POST /enroll application/json {"k":"secret","handle":"ada","registration":{"credentialId":"Y3JlZA","attestationObject":"YXR0ZXN0YXRpb25PYmplY3Q","clientDataJSON":"Y2xpZW50RGF0YUpTT04"}}
@@ -1353,23 +1383,28 @@ asks POST /enroll application/json {"k":"secret","handle":"ada","registration":{
 asks POST /sign/stays application/json {"k":"secret","handle":"ada","assertion":{"credentialId":"Y3JlZA","authenticatorData":"YXV0aGVudGljYXRvckRhdGE","clientDataJSON":"Y2xpZW50RGF0YUpTT04","signature":"c2lnbmF0dXJl"}}
 asks POST /up/begin application/json {"handle":"ada","label":null,"k":"secret"}
 waits create c1 human:ada {"exclude":["public-key old"]}, get c3  {"allow":["public-key cred"]}
+focus b-stays
 +   <p class="live-error" live-error="" role="alert">
 +    Saved. It needs one more signature.
 
 ## passkeys: open /keysigns#k=secret&other=x
+focus none
 
 ## passkeys: off
 asks POST /enroll application/json {"handle":"ada","registration":{"credentialId":"Y3JlZA","attestationObject":"YXR0ZXN0YXRpb25PYmplY3Q","clientDataJSON":"Y2xpZW50RGF0YUpTT04"}}
 asks POST /up/begin application/json {"handle":"ada","label":null}
 waits create c1 human:ada {"exclude":["public-key old"]}
+focus b-off
 +   <p class="live-error" live-error="" role="alert">
 +    live-next is not on this site
 
 ## passkeys: open /keysigns
 at /keysigns
+focus none
 
 ## passkeys: deny
 asks POST /silent application/json {"handle":"ada","label":null}
+focus deny
 +   <p class="live-error" live-error="" role="alert">
 +    403 Forbidden
 

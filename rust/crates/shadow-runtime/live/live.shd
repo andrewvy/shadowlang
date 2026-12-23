@@ -265,6 +265,9 @@ type State = { value: Text, on: Bool, picked: Bool }
 
 fn stateOf(n: Node): State / {Page} { State { value: Page.text(n, "defaultValue"), on: Page.flag(n, "defaultChecked"), picked: Page.flag(n, "defaultSelected") } }
 
+/// Whether nothing on the page has the focus.
+fn focusless(): Bool / {Page} { match Page.active() { Some(a) => Page.text(a, "nodeName") == "BODY", None => true } }
+
 fn isActive(n: Node): Bool / {Page} { match Page.active() { Some(a) => Page.same(a, n), None => false } }
 
 fn withId(ns: List<std.Pair<Text, Node>>, id: Text): Option<Node> { List.fold(ns, None, fn(found: Option<Node>, n: std.Pair<Text, Node>) => if n.first == id { Some(n.second) } else { found }) }
@@ -418,12 +421,14 @@ fn keepForm(f: Node): Unit / {Page} {
   })
 }
 
-/// A form being sent: what `submit` found out, for the steps after it.
-type Sending = { form: Node, by: Option<Node>, auto: Bool, buttons: List<Node>, action: Text, fields: List<Field> }
+/// A form being sent: what `submit` found out, for the steps after it. `chosen` is the button that had the focus.
+type Sending = { form: Node, by: Option<Node>, auto: Bool, buttons: List<Node>, chosen: Option<Node>, action: Text, fields: List<Field> }
 
 /// Sends are over: the buttons work again, and what changed meanwhile goes next.
 fn done(s: Live, x: Sending, sent: Bool): Live / {Page} {
   each(x.buttons, fn(b: Node) => Page.setFlag(b, "disabled", false));
+  // A browser takes the focus from a button that can't be pressed. Whoever uses the keyboard would be at the top of the page.
+  match x.chosen { Some(b) => if Page.flag(b, "isConnected") && focusless() { Page.act(b, "focusStill") } else { () }, None => () };
   Page.keep(x.form, "busy", 0);
   let again = Page.kept(x.form, "again") == 1;
   Page.keep(x.form, "again", 0);
@@ -456,7 +461,8 @@ fn submit(s: Live, f: Node, by: Option<Node>): Live / {Page} {
       },
       _ => request(typed("application/json"), Words(object(List.concat(List.map(fields, fn(x: Field) => std.Pair.of(x.name, if x.value == "" { Json.from(None) } else { Json.from(x.value) })), hashed(f))))),
     };
-    let x = Sending { form: f, by, auto, buttons: Page.find(Some(f), "button,input[type=submit]"), action: r.url, fields };
+    let buttons = Page.find(Some(f), "button,input[type=submit]");
+    let x = Sending { form: f, by, auto, buttons, chosen: std.List.find(buttons, isActive), action: r.url, fields };
     each(x.buttons, fn(b: Node) => Page.setFlag(b, "disabled", true));
     if noNodes(Page.find(Some(f), "[live-error]")) { () } else { say(f, "") };
     ask(s, r, fn(t: Live, a: Incoming) =>
