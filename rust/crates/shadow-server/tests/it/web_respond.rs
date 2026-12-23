@@ -273,3 +273,36 @@ async fn an_err_with_no_answer_is_still_refused_and_the_message_names_the_impl_t
     let e = envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.err().unwrap().to_string();
     assert!(e.contains("GET /f returns a Result whose error is Text; a handler's Err must be an HttpError or a Response"), "{e}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_impl_answers_only_the_type_that_it_is_for() {
+    let src = r#"
+type Wrapped<a> = { value: a }
+impl Respond<Wrapped<Int>> { fn respond(w: Wrapped<Int>): Response { Response.text(202, "wrapped ${w.value + 1}") } }
+fn number(req: Request): Wrapped<Int> { Wrapped { value: 1 } }
+fn text(req: Request): Wrapped<Text> { Wrapped { value: "one" } }
+fn some(req: Request): Option<Wrapped<Text>> { Some(text(req)) }
+fn result(req: Request): Result<Wrapped<Text>, HttpError> { Ok(text(req)) }
+fn fails(req: Request): Result<Text, Wrapped<Text>> { Err(text(req)) }
+fn app.caller(req: Request): Result<Unit, HttpError> { Ok(()) }
+fn app.text(u: Unit, req: Request): Wrapped<Text> { text(req) }
+fn app(): Router { Router.routes([Route.get("/r/number", number), Route.get("/r/text", text), Route.with(app.caller, Router.routes([Route.get("/r/guarded", app.text)]))]) }
+"#;
+    let routes = [("GET /number", "number"), ("GET /text", "text"), ("GET /some", "some"), ("GET /result", "result"), ("ROUTER", "app")];
+    let (srv, _dir) = web::serve_app_granting(src, &routes, &[], web::local()).await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", srv.addr);
+    for path in ["number", "r/number"] {
+        let (s, _, v) = call(&c, reqwest::Method::GET, format!("{base}/{path}"), None).await;
+        assert_eq!((s, v), (202, json!("wrapped 2")), "{path}");
+    }
+    for path in ["text", "some", "result", "r/text", "r/guarded"] {
+        let (s, _, v) = call(&c, reqwest::Method::GET, format!("{base}/{path}"), None).await;
+        assert_eq!((s, v), (200, json!({ "value": "one" })), "{path}");
+    }
+    srv.stop().await;
+
+    let (mut envs, h) = env_with(src, &[("GET /fails", "fails")]).await;
+    let e = envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.err().expect("the promote is refused").to_string();
+    assert!(e.contains("GET /fails returns a Result whose error is Wrapped<Text>; a handler's Err must be an HttpError or a Response"), "{e}");
+}

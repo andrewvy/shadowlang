@@ -10,7 +10,7 @@ use shadow_lang::core::{function_names, is_builtin_typedef, library_table, map_e
 use shadow_lang::lint::Queries;
 use shadow_lang::print::{Names, print_sig, print_type};
 use shadow_lang::resolve::NameCtx;
-use shadow_lang::typecheck::{Named, TResult, TypeEnv, dictionary};
+use shadow_lang::typecheck::{Named, TResult, TypeEnv, dictionary, own_impl};
 pub(crate) use shadow_lang::typecheck::{impl_key, key_for};
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
@@ -555,6 +555,13 @@ impl<'a> Env<'a> {
             ExprKind::BRef { name, .. } if !self.tables.contains_key(name) && !self.pending.contains_key(name) => self.ns.get(name).map(String::as_str),
             _ => None,
         }
+    }
+
+    /// The program's own impl of `trait_` that code gets for a `t`: its name and its hash.
+    pub fn own_impl(&self, trait_: &str, t: &Type) -> Option<(String, String)> {
+        let r = own_impl(trait_, t, self)?;
+        let ExprKind::BRef { name, .. } = &r.k else { return None };
+        Some((name.clone(), self.stored(&r)?.to_string()))
     }
 }
 

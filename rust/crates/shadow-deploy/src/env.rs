@@ -12,7 +12,7 @@ use crate::comments::{self, About};
 use crate::compare::History;
 use crate::confirm::unconfirmed;
 use crate::data;
-use crate::handlers::{Answer, Answered, Handlers, Impls, by_place, ref_to};
+use crate::handlers::{Answer, Answered, Handlers, by_place, ref_to};
 use crate::hub::verify_hub;
 use crate::jobs::{self, Runs};
 use crate::keys::{Keyring, Sign, published_key};
@@ -1185,7 +1185,6 @@ impl Environments {
         routes: &Entries,
         entries: &mut Entries,
         blocked: &mut Vec<String>,
-        impls: &Impls,
         responds: &mut Vec<Responds>,
         settings: &mut RouteSettingsMap,
     ) -> Result<Vec<Routed>> {
@@ -1227,7 +1226,7 @@ impl Environments {
             blocked.push(format!("{name}: {m}"));
             return Ok(vec![]);
         }
-        let (routed, built) = self.look_at_routes(ns, &name, flat, entries, blocked, impls, responds, settings)?;
+        let (routed, built) = self.look_at_routes(ns, &name, flat, entries, blocked, responds, settings)?;
         // In the router's order: the handler itself, or the definition made for its chain.
         for (key, target) in built {
             let h = match target {
@@ -1250,14 +1249,13 @@ impl Environments {
         flat: Vec<shadow_runtime::router::FlatRoute>,
         entries: &Entries,
         blocked: &mut Vec<String>,
-        impls: &Impls,
         responds: &mut Vec<Responds>,
         settings: &mut RouteSettingsMap,
     ) -> Result<(Vec<Routed>, Vec<(String, std::result::Result<String, Def>)>)> {
         let base = EnvBase::new(&self.cb, ns);
         let (pending, tables) = Default::default();
         let env = shadow_codebase::Env::with_base(&self.cb, ns, &pending, &tables, &base);
-        let handlers = Handlers::new(&self.cb, ns, &base, &env, impls);
+        let handlers = Handlers::new(&self.cb, ns, &base, &env);
         let fn_name = |h: &str| handlers.name(h);
         let show = |t: &Type| handlers.show(t);
         let mut routed = vec![];
@@ -1498,16 +1496,9 @@ impl Environments {
     /// served by a definition made for it, as a route behind a guard is (`chain_def`), and so is one
     /// whose value is answered through dictionaries, an impl of `Respond` or the `Encode` of more
     /// than plain data (`respond_def`). Any other route points at its handler.
-    async fn serve_handlers(
-        &mut self,
-        ns: &NsMap,
-        entries: &mut Entries,
-        blocked: &mut Vec<String>,
-        impls: &Impls,
-        responds: &mut Vec<Responds>,
-    ) -> Result<()> {
+    async fn serve_handlers(&mut self, ns: &NsMap, entries: &mut Entries, blocked: &mut Vec<String>, responds: &mut Vec<Responds>) -> Result<()> {
         self.cb.preload(entries.values()).await?;
-        for (route, def) in self.made_for_handlers(ns, entries, blocked, impls, responds) {
+        for (route, def) in self.made_for_handlers(ns, entries, blocked, responds) {
             let h = self.cb.put_built(def);
             entries.insert(route, h);
         }
@@ -1516,11 +1507,11 @@ impl Environments {
     }
 
     /// The definitions that such handlers are served by, by route.
-    fn made_for_handlers(&self, ns: &NsMap, entries: &Entries, blocked: &mut Vec<String>, impls: &Impls, responds: &mut Vec<Responds>) -> Vec<(String, Def)> {
+    fn made_for_handlers(&self, ns: &NsMap, entries: &Entries, blocked: &mut Vec<String>, responds: &mut Vec<Responds>) -> Vec<(String, Def)> {
         let base = EnvBase::new(&self.cb, ns);
         let (pending, tables) = Default::default();
         let env = shadow_codebase::Env::with_base(&self.cb, ns, &pending, &tables, &base);
-        let handlers = Handlers::new(&self.cb, ns, &base, &env, impls);
+        let handlers = Handlers::new(&self.cb, ns, &base, &env);
         let mut made = vec![];
         for (route, h) in entries.iter().filter(|(route, _)| *route != shadow_runtime::router::ROUTER) {
             let Some(d) = self.cb.try_def(h) else { continue };
@@ -1965,11 +1956,10 @@ impl Environments {
         let mut entries = self.resolve_entries(env, ns, &config.routes).await?;
         let mut blocked = vec![];
         blocked.extend(mixed_hash_versions(ns, &self.cb));
-        let impls = Impls::of(&self.cb, ns);
         let mut responds = vec![];
         let mut settings = RouteSettingsMap::new();
-        let routed = self.expand_router(ns, &config.routes, &mut entries, &mut blocked, &impls, &mut responds, &mut settings).await?;
-        self.serve_handlers(ns, &mut entries, &mut blocked, &impls, &mut responds).await?;
+        let routed = self.expand_router(ns, &config.routes, &mut entries, &mut blocked, &mut responds, &mut settings).await?;
+        self.serve_handlers(ns, &mut entries, &mut blocked, &mut responds).await?;
         Ok(EntryPoints { entries, routed, responds, settings, blocked })
     }
 
