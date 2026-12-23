@@ -280,6 +280,8 @@ pub struct ProjectService {
     pub(crate) envs: tokio::sync::Mutex<Environments>,
     /// The reader for `GET /v1/code/*`, made on first use. Never `envs`: that one is held through whole promotions.
     pub(crate) code: tokio::sync::Mutex<Option<Environments>>,
+    /// One more, for the tests of a request. They may take long, and nobody else waits for them.
+    pub(crate) tests: tokio::sync::Mutex<Option<Environments>>,
     /// Answers of `GET /v1/code/*` at a library release, kept because a release never changes (codeview.rs).
     pub(crate) code_answers: Share<Arc<String>>,
     pub(crate) servers: Servers,
@@ -506,6 +508,7 @@ impl ProjectService {
             setup_guard,
             envs: tokio::sync::Mutex::new(envs),
             code: tokio::sync::Mutex::new(None),
+            tests: tokio::sync::Mutex::new(None),
             code_answers: Share::of(&crate::codeview::ANSWERS),
             servers: Default::default(),
             writes,

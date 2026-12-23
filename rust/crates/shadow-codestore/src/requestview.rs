@@ -8,7 +8,7 @@
 //! | `GET /v1/requests/<n>/names?of=<name>,<name>` | `{request, names, comments, places}`: these names with their code, and what was said about them |
 //! | `GET /v1/requests/<n>/comments` | `{request, changes, moreChanges, comments, moreComments, places}`: the conversation alone, as the outline has it |
 //! | `GET /v1/requests/<n>/comments?of=<id>,<id>` | `{request, comments, places}`: these comments whole |
-//! | `GET /v1/requests/<n>/checks` | `{request, checks, places}`: runs the tests that have no result yet |
+//! | `GET /v1/requests/<n>/checks` | `{request, checks, places}`: runs the tests that have no result yet, for ten seconds. `checks.left` counts those that are left then: asking again gets on with them |
 //! | `GET /v1/compare?from=<version>&to=<version>&outline=<lines>` | `{changes, takesBack, names, follows, moreNames, moreFollows}`: what lies between two versions, such as the one an environment serves and the one it is offered; `takesBack` are the changes that only the first one has; without `from`, everything is new |
 //! | `GET /v1/compare/names?from=<version>&to=<version>&of=<name>,<name>` | `{names, places}` |
 //! | `POST /v1/requests` | opens one |
@@ -50,7 +50,8 @@ use shadow_deploy::env::Environments;
 use shadow_deploy::lineage::{Moves, Step, moves};
 use shadow_deploy::requests::{self, Opening, Request, Revision};
 use std::collections::{BTreeMap, HashMap};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
 
 type Fail = Box<ShadowError>;
 type R<T> = std::result::Result<T, Fail>;
@@ -61,7 +62,7 @@ fn err(code: &str, m: impl Into<String>) -> Fail {
 
 /// A request that takes longer is dropped.
 const DEADLINE: Duration = Duration::from_secs(30);
-/// The most time a request's tests may take when its page is read.
+/// The most time a request's tests may take when its page is read (`requests::Checks::left`).
 const CHECKS_BUDGET_MS: i64 = 10_000;
 /// Lines of code an outline carries at most, and names or comments read at once.
 const MAX_ROOM: usize = 5_000;
@@ -285,7 +286,7 @@ async fn read(envs: &mut Environments, tok: &TokenRecord, p: &str, parts: &[&str
             }
             None => {
                 let mut v = requests::view(&mut envs.cb, trust, number(n)?).await?;
-                v.checks = checks(envs, &v).await?;
+                v.checks = requests::checks(envs, &v).await?;
                 Ok(json!(v))
             }
         },
@@ -315,20 +316,12 @@ async fn read(envs: &mut Environments, tok: &TokenRecord, p: &str, parts: &[&str
                     (out["changes"], out["moreChanges"]) = (json!(changes_json(&v)), json!(more(v.more_changes)));
                     (out["comments"], out["moreComments"]) = (json!(v.comments), json!(more(v.more_comments)));
                 }
-                _ => out["checks"] = json!(checks(envs, &v).await?),
+                _ => out["checks"] = json!(requests::checks(envs, &v).await?),
             }
             placed(&mut envs.cb, diff.as_ref(), change, out).await
         }
         _ => Err(err("missing", format!("no such endpoint {p}"))),
     }
-}
-
-/// Checks on what a merge would give, within a budget (`requests::Checks::left`).
-async fn checks(envs: &mut Environments, v: &requests::View) -> R<Option<requests::Checks>> {
-    envs.set_test_budget(Some(CHECKS_BUDGET_MS));
-    let checks = requests::checks(envs, v).await;
-    envs.set_test_budget(None);
-    checks
 }
 
 /// What lies between two versions, and the changes that come and go from one to the other, as far as
@@ -373,11 +366,16 @@ async fn compare(cb: &mut Codebase, p: &str, parts: &[&str], query: &HashMap<Str
     }
 }
 
-/// Lets `work` read with the project's reader, which answers one request at a time. What takes
-/// longer than DEADLINE is dropped, and the reader with it.
+/// Lets `work` read with the project's reader, which answers one request at a time.
 pub(crate) async fn reading<T>(svc: &ProjectService, work: impl AsyncFnOnce(&mut Environments) -> R<T>) -> R<T> {
+    reading_with(svc, &svc.code, work).await
+}
+
+/// The same with the reader in `slot`. What takes longer than DEADLINE is dropped, and the reader
+/// with it.
+async fn reading_with<T>(svc: &ProjectService, slot: &Mutex<Option<Environments>>, work: impl AsyncFnOnce(&mut Environments) -> R<T>) -> R<T> {
     let work = async {
-        let mut slot = svc.code.lock().await;
+        let mut slot = slot.lock().await;
         if slot.is_none() {
             *slot = Some(svc.code_reader()?);
         }
@@ -387,7 +385,7 @@ pub(crate) async fn reading<T>(svc: &ProjectService, work: impl AsyncFnOnce(&mut
     match tokio::time::timeout(DEADLINE, work).await {
         Ok(v) => v,
         Err(_) => {
-            if let Ok(mut slot) = svc.code.try_lock() {
+            if let Ok(mut slot) = slot.try_lock() {
                 *slot = None;
             }
             Err(err("unavailable", format!("reading it took longer than {} seconds", DEADLINE.as_secs())))
@@ -419,11 +417,25 @@ pub(crate) async fn handle(
         if !may_read(tok) {
             return Err(err("guard", format!("token {} may not read requests", tok.principal)));
         }
-        let answer = reading(svc, async |envs| match comparing {
-            true => compare(&mut envs.cb, p, &parts, query).await,
-            false => read(envs, tok, p, &parts, query).await,
-        });
-        return Ok(Some(json_res(200, &answer.await?)));
+        let runs_tests = match parts.as_slice() {
+            [_] => count(query, "outline")?.is_none(),
+            [_, part] => *part == "checks",
+            _ => false,
+        };
+        let answer = if comparing {
+            reading(svc, async |envs| compare(&mut envs.cb, p, &parts, query).await).await
+        } else if runs_tests {
+            // One runs a project's tests at a time. Whoever waited for that finds what it kept.
+            let began = Instant::now();
+            let running = async |envs: &mut Environments| {
+                envs.set_test_budget(Some(CHECKS_BUDGET_MS - began.elapsed().as_millis() as i64));
+                read(envs, tok, p, &parts, query).await
+            };
+            reading_with(svc, &svc.tests, running).await
+        } else {
+            reading(svc, async |envs| read(envs, tok, p, &parts, query).await).await
+        };
+        return Ok(Some(json_res(200, &answer?)));
     }
     if method != "POST" {
         return Ok(None);

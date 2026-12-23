@@ -16,6 +16,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
+use tokio::sync::RwLock;
 
 /// A bucket that takes a moment to read what is under `slow` or to write a definition or a pack,
 /// and counts the times someone began to wait: those who wait together count once.
@@ -23,6 +24,8 @@ use std::time::Duration;
 struct Waits {
     inner: Arc<MemoryStore>,
     slow: &'static [&'static str],
+    /// While a test holds this, the results of tests can't be read.
+    results: RwLock<()>,
     waiting: AtomicUsize,
     waits: AtomicUsize,
 }
@@ -48,6 +51,9 @@ impl ObjectStore for Waits {
     async fn get(&self, k: &str) -> Result<Option<StoredObject>> {
         if self.slow.iter().any(|p| k.starts_with(p)) {
             self.wait(tokio::time::sleep(Duration::from_millis(20))).await;
+        }
+        if k.starts_with("testcache/") {
+            self.wait(async { drop(self.results.read().await) }).await;
         }
         self.inner.get(k).await
     }
@@ -160,6 +166,40 @@ async fn a_request_reads_its_changes_together() {
     let after = cb.ns_hash_of("main").await.unwrap();
     shows("requests/1?outline=0").await;
     shows(&format!("compare?from={before}&to={after}&outline=0")).await;
+}
+
+/// Tests can take seconds, and a page asks for the rest of what it shows in the meantime.
+#[tokio::test]
+async fn a_request_is_read_while_its_tests_run() {
+    let bucket = Arc::new(Waits::default());
+    let mut cb = Codebase::new(bucket.inner.clone());
+    cb.init().await.unwrap();
+    edit(&mut cb, "main", "fn price(): Int { 5 }\ntest priceIsFive { price() == 5 }").await;
+    cb.fork("main", "six").await.unwrap();
+    edit(&mut cb, "six", "fn price(): Int { 6 }").await;
+    let six = Opening { source: "six".into(), target: "main".into(), title: "Six".into(), description: String::new() };
+    requests::open(&mut cb, &six, "agent:a", None).await.unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let o = ServeStoreOptions { dir: dir.path().into(), port: 0, objects: Some(bucket.clone()), log: Some(Arc::new(|_: &str| {})), ..Default::default() };
+    let svc = serve_store(o).await.unwrap();
+    let token = add_token(dir.path(), "agent:r", &["read".into()], None).unwrap();
+    let get = |part: &str| {
+        let r = reqwest::Client::new().get(format!("{}/v1/requests/1/{part}", svc.url)).bearer_auth(&token).send();
+        async { serde_json::from_str::<Value>(&r.await.unwrap().text().await.unwrap()).unwrap() }
+    };
+    let held = bucket.results.write().await;
+    let checks = tokio::spawn(get("checks"));
+    while bucket.waiting.load(SeqCst) == 0 {
+        assert!(!checks.is_finished());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let names = tokio::time::timeout(Duration::from_secs(10), get("names?of=price")).await.expect("it waits for the tests");
+    assert_eq!(names["names"][0]["name"], "price", "{names}");
+    drop(held);
+    let c = &checks.await.unwrap()["checks"];
+    assert_eq!((&c["tests"], &c["passed"], &c["left"], &c["failing"][0]["name"]), (&json!(1), &json!(0), &json!(0), &json!("priceIsFive")), "{c}");
+    svc.close().await;
 }
 
 async fn edit(cb: &mut Codebase, branch: &str, source: &str) {
