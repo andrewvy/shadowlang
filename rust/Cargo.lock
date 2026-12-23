@@ -2793,6 +2793,8 @@ dependencies = [
  "sha2",
  "shadow-codebase",
  "shadow-core",
+ "shadow-db",
+ "shadow-db-sqlite",
  "shadow-deploy",
  "shadow-docs",
  "shadow-lang",

@@ -336,7 +336,11 @@ impl State {
 
     /// The same in words, if there is more to say about it.
     pub(crate) fn why(&self) -> Option<String> {
-        self.migration_failed.lock().unwrap().as_ref().filter(|_| self.stays() == Some("tables"))?.told.clone()
+        // Before the lock below: `stays` takes it too.
+        if self.stays() != Some("tables") {
+            return None;
+        }
+        self.migration_failed.lock().unwrap().as_ref()?.told.clone()
     }
 
     /// The number of the newest record that it has read.
