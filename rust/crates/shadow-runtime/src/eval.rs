@@ -27,7 +27,7 @@ use indexmap::IndexMap;
 use shadow_core::ast::{Def, Expr, ExprKind, HandleClause, Pat, TermDef, Type, TypeDef, plain_name};
 use shadow_core::error::ShadowError;
 use shadow_core::hash::short_hash;
-use shadow_core::text::grouped;
+use shadow_core::text::{grouped, start};
 use shadow_core::trace::address;
 use shadow_lang::column::ColumnType;
 use shadow_lang::core::{
@@ -1803,7 +1803,7 @@ impl Runtime {
                 Some(Value::Bytes(b)) => Ok(b.clone()),
                 _ => fail("runtime", "Derive.read gave something other than bytes"),
             },
-            _ => fail("runtime", format!("the bytes of asset {} are not in this environment", &sha[..12.min(sha.len())])),
+            _ => fail("runtime", format!("the bytes of asset {} are not in this environment", start(sha, 12))),
         }
     }
 
