@@ -106,7 +106,8 @@ pub(crate) fn settings_line(x: &SettingsChange) -> String {
 
 pub(crate) fn lowered_line(x: &Lowered) -> String {
     let word = |l: Label| format!("{l:?}").to_lowercase();
-    format!("{} is no longer {}{}", x.what, word(x.was), x.now.map(|l| format!(", only {}", word(l))).unwrap_or_default())
+    let before = x.before.as_ref().map(|b| format!(", which was {b},")).unwrap_or_default();
+    format!("{}{before} is no longer {}{}", x.what, word(x.was), x.now.map(|l| format!(", only {}", word(l))).unwrap_or_default())
 }
 
 /// A screen that people approve by, of these lines. What is quoted in one, such as a name or a

@@ -9,7 +9,7 @@
 use crate::Result;
 use crate::records::{Entries, EnvRecord, Jobs, align_history};
 use indexmap::{IndexMap, IndexSet};
-use shadow_codebase::{Codebase, NsMap, readable};
+use shadow_codebase::{Codebase, NsMap, Takes, readable};
 use shadow_core::ast::{Def, ExprKind, Type};
 use shadow_core::hash::utf16_cmp;
 use shadow_lang::core::{by_hash, direct_deps, later_args, walk_expr};
@@ -38,6 +38,9 @@ pub enum Runs {
     Nothing,
     /// What they were queued with, as what has its name takes another argument.
     TakesOther,
+    /// What they were queued with, as what has its name doesn't say that its argument has the label
+    /// which that one says.
+    Unlabelled,
     /// What they were queued with. The function had several names, which stand for different code
     /// there, and a job doesn't say which of them it is for.
     Unclear,
@@ -62,7 +65,7 @@ impl Next {
         let run = |runs: &Runs| match runs {
             Runs::This(h) => Some(Some(h.clone())),
             Runs::Nothing => Some(None),
-            Runs::TakesOther | Runs::Unclear => None,
+            Runs::TakesOther | Runs::Unlabelled | Runs::Unclear => None,
         };
         (!history.is_empty()).then(|| self.jobs.iter().filter_map(|(f, (_, runs))| Some((f.clone(), run(runs)?))).collect())
     }
@@ -140,8 +143,11 @@ async fn jobs_in(cb: &mut Codebase, from: &[Version], ns: &NsMap) -> Result<Inde
         let runs = match run {
             _ if names.iter().any(|n| ns.get(*n) != run) => Runs::Unclear,
             None => Runs::Nothing,
-            Some(run) if readable(cb.takes_the_same(f, run).await)?.unwrap_or(false) => Runs::This(run.clone()),
-            Some(_) => Runs::TakesOther,
+            Some(run) => match readable(cb.takes(f, run).await)? {
+                Some(Takes::Same) => Runs::This(run.clone()),
+                Some(Takes::Unlabelled) => Runs::Unlabelled,
+                Some(Takes::Other) | None => Runs::TakesOther,
+            },
         };
         out.insert(f.clone(), (names.iter().map(|n| n.to_string()).collect(), runs));
     }

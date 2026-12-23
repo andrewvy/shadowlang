@@ -50,7 +50,7 @@ use checked::{CHECKED, read_from};
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use shadow_core::ast::{DEF_FORM, Def, ExprKind, LibDef, StoredDef, TermDef, Type, TypeDef};
+use shadow_core::ast::{DEF_FORM, Def, ExprKind, Label, LibDef, StoredDef, TermDef, Type, TypeDef};
 use shadow_core::error::{DiagParts, Help, ShadowError};
 use shadow_core::hash::{current_version, split_hash, utf16_cmp};
 use shadow_core::{hash_of, nested, short_hash};
@@ -226,6 +226,17 @@ pub(crate) fn store_err(e: shadow_store::StoreError) -> Box<ShadowError> {
 /// Whether this is about the store, which failed or refused, and says nothing of what is in it.
 pub fn is_store_err(e: &ShadowError) -> bool {
     matches!(e.code.as_str(), "auth" | "guard" | "config" | "store")
+}
+
+/// What a function makes of arguments that were meant for another one ([`Codebase::takes`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Takes {
+    /// The same: they have the types that it takes, and labels no higher than those it says.
+    Same,
+    /// They have the types that it takes. But one of them has a label, and here none or a lesser
+    /// one: only the function that gets a value says what label that has.
+    Unlabelled,
+    Other,
 }
 
 /// What was read. None: it can't be, such as code that is not in the store any more, and whoever
@@ -541,7 +552,7 @@ impl Codebase {
         self.defs.get(h)?.as_term().cloned()
     }
 
-    pub(crate) fn type_def(&self, h: &str) -> Option<Arc<TypeDef>> {
+    pub fn type_def(&self, h: &str) -> Option<Arc<TypeDef>> {
         if let Def::Type(td) = &**self.defs.get(h)? { Some(td.clone()) } else { None }
     }
 
@@ -648,13 +659,16 @@ impl Codebase {
         self.fetch(missing.into_iter().collect()).await
     }
 
-    /// Whether two functions take arguments of the same types.
-    pub async fn takes_the_same(&mut self, a: &str, b: &str) -> CbResult<bool> {
+    /// What the function `b` makes of arguments that were meant for `a`.
+    pub async fn takes(&mut self, a: &str, b: &str) -> CbResult<Takes> {
         let (a, b) = (self.get_def(a).await?, self.get_def(b).await?);
-        Ok(match (&*a, &*b) {
-            (Def::Fn(a), Def::Fn(b)) => matches!((&a.sig, &b.sig), (Type::Fn { params: a, .. }, Type::Fn { params: b, .. }) if a == b),
-            _ => false,
-        })
+        let (Def::Fn(a), Def::Fn(b)) = (&*a, &*b) else { return Ok(Takes::Other) };
+        let (Type::Fn { params, .. }, Type::Fn { params: others, .. }) = (&a.sig, &b.sig) else { return Ok(Takes::Other) };
+        if params != others {
+            return Ok(Takes::Other);
+        }
+        let label = |t: &TermDef, i: usize| t.labels.as_ref().and_then(|l| *l.params.as_ref()?.get(i)?).unwrap_or(Label::Public);
+        Ok(if (0..params.len()).all(|i| label(a, i) <= label(b, i)) { Takes::Same } else { Takes::Unlabelled })
     }
 
     /// Load the transitive dependency closure of these hashes into memory.
@@ -889,7 +903,7 @@ impl Codebase {
     }
 
     /// Load these definitions and every type they reach, but not the terms they call.
-    pub(crate) async fn load_shallow<I: IntoIterator<Item = S>, S: AsRef<str>>(&mut self, hashes: I) -> CbResult<()> {
+    pub async fn load_shallow<I: IntoIterator<Item = S>, S: AsRef<str>>(&mut self, hashes: I) -> CbResult<()> {
         let mut wave: IndexSet<String> = hashes.into_iter().map(|h| h.as_ref().to_string()).filter(|h| !self.typed.contains(h)).collect();
         while !wave.is_empty() {
             let missing: IndexSet<String> = wave.iter().filter(|h| !self.defs.contains_key(h.as_str())).map(|h| key_of(h).to_string()).collect();

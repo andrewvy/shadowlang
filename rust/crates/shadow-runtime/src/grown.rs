@@ -424,8 +424,8 @@ impl Growing<'_> {
 
     /// The fields of `now` that have another name in `old`, each with that name.
     fn new_names(&mut self, now: &TypeDef, old: &Fields, new: &Fields) -> BTreeMap<String, String> {
-        let said = |f: &String| old_names(now, f).find(|o| has(old, o) && !has(new, o));
-        let mut out: BTreeMap<String, String> = new.iter().filter(|(f, _)| !has(old, f)).filter_map(|(f, _)| Some((f.clone(), said(f)?.clone()))).collect();
+        let mut out: BTreeMap<String, String> =
+            new.iter().filter(|(f, _)| !has(old, f)).filter_map(|(f, _)| Some((f.clone(), field_before(now, f, old, new)?.clone()))).collect();
         let gone = old.iter().filter(|(f, _)| !has(new, f) && !out.values().any(|o| o == f));
         let came = new.iter().filter(|(f, _)| !has(old, f) && !out.contains_key(f));
         if let Some((was, is)) = self.guess(now, gone, came, |g, t, t2| g.alike(t, t2, &mut HashSet::new())) {
@@ -462,8 +462,8 @@ impl Growing<'_> {
             return None;
         }
         let gone = |(c, _): &&(String, Vec<Type>)| !has(new, c);
-        let said = |c: &String| new.iter().find(|(c2, _)| old_names(now, c2).any(|o| o == c));
-        let mut out = Grown { to: old.iter().filter(gone).filter_map(|(c, _)| Some((c.clone(), said(c)?.0.clone()))).collect(), ..Grown::default() };
+        let mut out =
+            Grown { to: old.iter().filter(gone).filter_map(|(c, _)| Some((c.clone(), constructor_now(now, c, new)?.clone()))).collect(), ..Grown::default() };
         let unsaid = old.iter().filter(gone).filter(|(c, _)| !out.to.contains_key(c));
         let came = new.iter().filter(|(c, _)| !has(old, c) && !old_names(now, c).any(|o| has(old, o)));
         if let Some((was, is)) = self.guess(now, unsaid, came, |g, ts, ts2| g.all_alike(ts, ts2, &mut HashSet::new())) {
@@ -486,7 +486,7 @@ impl Growing<'_> {
             }
         }
         for (c2, ts2) in new.iter().filter(|(c2, _)| !has(old, c2)) {
-            let before = old_names(now, c2).find_map(|o| old.iter().find(|(c, _)| c == o));
+            let before = constructor_before(now, c2, old);
             let back = before.and_then(|(c, ts)| {
                 if ts.is_empty() {
                     if !ts2.is_empty() {
@@ -574,6 +574,48 @@ fn member(of: &TypeDef, name: &str) -> Member {
 /// What a type says that a member of it was.
 fn old_names<'a>(of: &'a TypeDef, member: &str) -> impl Iterator<Item = &'a String> {
     of.was.as_ref().and_then(|w| w.get(member)).into_iter().flatten()
+}
+
+/// What the field `f` of `now`, which `old` has none of, was there.
+fn field_before<'a>(now: &'a TypeDef, f: &str, old: &Fields, new: &Fields) -> Option<&'a String> {
+    old_names(now, f).find(|o| has(old, o) && !has(new, o))
+}
+
+/// What the values of a constructor that `now` has none of, `c`, have there.
+fn constructor_now<'a>(now: &TypeDef, c: &str, new: &'a Constructors) -> Option<&'a String> {
+    new.iter().map(|(c2, _)| c2).find(|c2| old_names(now, c2).any(|o| o == c))
+}
+
+/// What the values of a new constructor of `now`, `c`, have in the type before.
+fn constructor_before<'a>(now: &TypeDef, c: &str, old: &'a Constructors) -> Option<&'a (String, Vec<Type>)> {
+    old_names(now, c).find_map(|o| old.iter().find(|(c, _)| c == o))
+}
+
+/// The members of two types that hold the same values where a row goes from the one type to the
+/// other without a migration written for it, each as (what it is in `was`, what it is in `now`).
+/// Either of the two can be the one that says what the other calls it: rows go back, too. None, if
+/// they aren't one type that was edited.
+pub fn same_members<'a>(was: &'a TypeDef, now: &'a TypeDef) -> Vec<(&'a str, &'a str)> {
+    let mut out: Vec<(&str, &str)> = vec![];
+    if !same_name(was, now) {
+        return out;
+    }
+    if let (Some(old), Some(new)) = (&was.record, &now.record) {
+        out.extend(old.iter().filter(|(f, _)| has(new, f)).map(|(f, _)| (f.as_str(), f.as_str())));
+        out.extend(new.iter().filter(|(f, _)| !has(old, f)).filter_map(|(f, _)| Some((field_before(now, f, old, new)?.as_str(), f.as_str()))));
+        out.extend(old.iter().filter(|(f, _)| !has(new, f)).filter_map(|(f, _)| Some((f.as_str(), field_before(was, f, new, old)?.as_str()))));
+    }
+    if let (Some(old), Some(new)) = (&was.variants, &now.variants) {
+        for (c, _) in old {
+            if has(new, c) {
+                out.push((c, c));
+                continue;
+            }
+            out.extend(constructor_now(now, c, new).map(|c2| (c.as_str(), c2.as_str())));
+            out.extend(constructor_before(was, c, new).map(|(c2, _)| (c.as_str(), c2.as_str())));
+        }
+    }
+    out
 }
 
 fn has<T>(members: &[(String, T)], name: &str) -> bool {

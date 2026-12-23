@@ -687,6 +687,9 @@ pub struct Inside {
 pub struct Lowered {
     /// `Member.key`, or `token()` for what a function gives back.
     pub what: String,
+    /// What a field was called that has another name now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
     pub was: Label,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub now: Option<Label>,

@@ -10,7 +10,7 @@ use shadow_codebase::{Codebase, EditRequest};
 use shadow_core::StoredObject;
 use shadow_core::log::Log;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
-use shadow_deploy::records::NS_RECORD;
+use shadow_deploy::records::{EnvRecord, NS_RECORD};
 use shadow_deploy::{Keyring, Sign, signed_bytes};
 use shadow_runtime::background as bg;
 use shadow_server::{ServeOptions, Server, serve};
@@ -313,6 +313,20 @@ async fn a_job_whose_code_had_two_names_never_runs_as_the_other() {
     }
 }
 
+/// The next record of `prod`, as another build could write it.
+async fn rewrite(fx: &mut Fx, change: impl FnOnce(&mut EnvRecord)) {
+    let (mut rec, etag) = fx.envs.get("prod").await.unwrap().unwrap();
+    change(&mut rec);
+    rec.seq += 1;
+    rec.hub = None;
+    rec.sig = serde_json::Value::Null;
+    let keys = Keyring::new(fx._dir.path().join("keys"), fx.store.clone()).unwrap();
+    let signed = keys.ensure("human:morgan").await.unwrap().sign(&signed_bytes(&rec.unsigned()), NS_RECORD).unwrap();
+    rec.sig = signed.to_value();
+    let body = serde_json::to_string(&rec).unwrap();
+    assert!(fx.store.put_if_match("refs/env/prod", &body, Some(&etag)).await.unwrap().is_some());
+}
+
 /// A job runs what the record says, which is what the promote showed. A record that an older build
 /// wrote says nothing of that, so there it goes by the names in the history, once they can be read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -327,21 +341,12 @@ async fn a_job_runs_what_the_record_says_it_runs() {
     let f = fx.envs.cb.get_ns(&h).await.unwrap()["tell"].clone();
     let h = edit(&mut fx.envs, &told("v2")).await;
     fx.envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
-    let (mut rec, etag) = fx.envs.get("prod").await.unwrap().unwrap();
-    assert_eq!(rec.jobs, Some(Default::default()));
+    assert_eq!(fx.envs.get("prod").await.unwrap().unwrap().0.jobs, Some(Default::default()));
     let queue = |arg: &str| bg::JobEntry { f: f.clone(), arg: serde_json::json!(arg), at: 0, key: None, enqueued: 0, hole: None };
     bg::enqueue(fx.store.as_ref(), "prod", &queue("ada")).await.unwrap();
     assert_eq!(until(|| async { kv(&fx.store, "told-ada").await }).await, "v1");
 
-    rec.jobs = None;
-    rec.seq += 1;
-    rec.hub = None;
-    rec.sig = serde_json::Value::Null;
-    let keys = Keyring::new(fx._dir.path().join("keys"), fx.store.clone()).unwrap();
-    let signed = keys.ensure("human:morgan").await.unwrap().sign(&signed_bytes(&rec.unsigned()), NS_RECORD).unwrap();
-    rec.sig = signed.to_value();
-    let body = serde_json::to_string(&rec).unwrap();
-    assert!(fx.store.put_if_match("refs/env/prod", &body, Some(&etag)).await.unwrap().is_some());
+    rewrite(&mut fx, |rec| rec.jobs = None).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(post(&fx.servers[0], "/signup/bob").await.0, 201);
     until(|| async { kv(&fx.store, "welcomed-bob").await }).await;
@@ -357,12 +362,16 @@ async fn a_job_runs_what_the_record_says_it_runs() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_job_whose_argument_changed_type_runs_the_code_that_queued_it() {
     let mut fx = setup(1).await;
-    let v1 = "type Hello = { to: Int }\nfn greet(h: Hello): Unit / {Db} { Db.put(\"greeted\", \"v1 ${h.to + 1}\") }\n";
+    let v1 = "type Hello = { to: Int }\nfn greet(h: Hello): Unit / {Db} { Db.put(\"greeted\", \"v1 ${h.to + 1}\") }
+              fn mail(to: Text @Personal): Unit / {Db} { let _to = to; Db.put(\"mailed\", \"v1\") }\n";
     let h1 = edit(&mut fx.envs, v1).await;
-    let old = fx.envs.cb.get_ns(&h1).await.unwrap().get("greet").unwrap().clone();
+    let had = fx.envs.cb.get_ns(&h1).await.unwrap();
+    let (old, labelled) = (had["greet"].clone(), had["mail"].clone());
     fx.envs.promote("prod", &h1, "human:morgan", PromoteOptions::default()).await.unwrap();
     // `greet` itself is written as before: what it takes changes with the record.
-    let v2 = V1.replace("\"v1\"", "\"v2\"") + "type Hello = { to: Text }\nfn greet(h: Hello): Unit / {Db} { Db.put(\"greeted\", \"v2 ${h.to}\") }\n";
+    let v2 = V1.replace("\"v1\"", "\"v2\"")
+        + "type Hello = { to: Text }\nfn greet(h: Hello): Unit / {Db} { Db.put(\"greeted\", \"v2 ${h.to}\") }
+           fn mail(to: Text): Unit / {Db} { Db.put(\"mailed\", \"v2 ${to}\") }\n";
     let h2 = edit(&mut fx.envs, &v2).await;
     let new = fx.envs.cb.get_ns(&h2).await.unwrap().get("greet").unwrap().clone();
     fx.envs.promote("prod", &h2, "human:morgan", PromoteOptions::default()).await.unwrap();
@@ -380,6 +389,28 @@ async fn a_job_whose_argument_changed_type_runs_the_code_that_queued_it() {
         bg::enqueue(fx.store.as_ref(), "prod", &bg::JobEntry { f, arg, at: 0, key: None, enqueued: 0, hole: None }).await.unwrap();
         until(|| async { kv(&fx.store, "greeted").await.filter(|g| g == want) }).await;
     }
+    // An argument with a label that `mail` doesn't say any more is another one, too.
+    let queue = || bg::JobEntry { f: labelled.clone(), arg: serde_json::json!("ada@example.com"), at: 0, key: None, enqueued: 0, hole: None };
+    bg::enqueue(fx.store.as_ref(), "prod", &queue()).await.unwrap();
+    assert_eq!(until(|| async { kv(&fx.store, "mailed").await }).await, "v1");
+    // An older build could write that such a job runs the new `mail`.
+    let now = fx.envs.cb.get_ns(&h2).await.unwrap()["mail"].clone();
+    rewrite(&mut fx, |rec| rec.jobs = Some([(labelled.clone(), Some(now))].into_iter().collect())).await;
+    let mut n = 0;
+    let why = loop {
+        let seq = bg::enqueue(fx.store.as_ref(), "prod", &queue()).await.unwrap().unwrap();
+        let ended = async || bg::get_state(fx.store.as_ref(), &bg::job_state_key("prod", seq)).await.unwrap().map(|(s, _)| s).filter(|s| s.state != "running");
+        let s = until(&ended).await;
+        if s.state == "failed" {
+            break s.error.unwrap();
+        }
+        // The server had not seen that record yet.
+        n += 1;
+        assert!(n < 50, "the server stays on the record before");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(why, "what it gives to mail has a label, and mail doesn't say so in the version served");
+    assert_eq!(kv(&fx.store, "mailed").await.unwrap(), "v1");
     for s in fx.servers {
         s.stop().await;
     }
