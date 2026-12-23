@@ -84,6 +84,85 @@ pub fn line(s: &str) -> String {
     out
 }
 
+/// Whether nothing shows where `c` is: controls, what Unicode has programs show nothing for
+/// (`Default_Ignorable_Code_Point`), and two characters that end a line only for some editors.
+pub fn shows_nothing(c: char) -> bool {
+    match c {
+        '\n' | '\t' | ' '..='~' => false,
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}' => true,
+        '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' => true,
+        '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fff8}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}' => true,
+        c => c.is_control(),
+    }
+}
+
+/// Whether a joiner or a selector after `c` can change how it looks, as in the scripts whose
+/// letters join, for Chinese characters and in emoji. After a letter of another alphabet nobody
+/// sees one.
+fn takes_joiners(c: char) -> bool {
+    matches!(c, '\u{a9}' | '\u{ae}' | '\u{600}'..='\u{1dff}' | '\u{203c}'..) && !c.is_whitespace()
+}
+
+/// Each character of `s` that nobody sees, and where it starts. One that belongs to a character
+/// that is seen is none of them: a joiner or a selector in an emoji or a script that needs it, the
+/// letters of a flag, and a carriage return in front of a line feed.
+pub fn unseen(s: &str) -> impl Iterator<Item = (usize, char)> + '_ {
+    const FLAG: char = '\u{1f3f4}';
+    const FLAG_ENDS: char = '\u{e007f}';
+    // What the next one could belong to, and whether that has its selector already.
+    let (mut seen, mut selected) = (None::<char>, false);
+    s.char_indices().filter(move |&(at, c)| {
+        if !shows_nothing(c) {
+            (seen, selected) = (Some(c), false);
+            return false;
+        }
+        let mut after = s[at + c.len_utf8()..].chars();
+        let belongs = match (c, seen) {
+            ('\r', _) => after.next() == Some('\n'),
+            ('\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}' | '\u{180b}'..='\u{180f}', Some(of)) if !selected => {
+                selected = true;
+                // `1\u{fe0f}\u{20e3}` is the key 1.
+                takes_joiners(of) || matches!(of, '0'..='9' | '#' | '*') && after.next() == Some('\u{20e3}')
+            }
+            ('\u{200c}' | '\u{200d}', Some(of)) => {
+                seen = None;
+                takes_joiners(of)
+            }
+            // The flag of a part of a country is a black one with up to six letters that say which.
+            (FLAG_ENDS, Some(FLAG)) => {
+                seen = None;
+                true
+            }
+            ('\u{e0020}'..='\u{e007e}', Some(FLAG)) => after.take(6).find(|t| !matches!(t, '\u{e0020}'..='\u{e007e}')) == Some(FLAG_ENDS),
+            _ => false,
+        };
+        if !belongs {
+            seen = None;
+        }
+        !belongs
+    })
+}
+
+/// `s` with each character that nobody sees written the way that `by` says.
+pub fn written_out(s: &str, by: impl Fn(char) -> String) -> Cow<'_, str> {
+    let (mut out, mut from) = (String::new(), 0);
+    for (at, c) in unseen(s) {
+        out.push_str(&s[from..at]);
+        out.push_str(&by(c));
+        from = at + c.len_utf8();
+    }
+    if from == 0 {
+        return Cow::Borrowed(s);
+    }
+    out.push_str(&s[from..]);
+    Cow::Owned(out)
+}
+
+/// How a text of the language writes `c` out: `\u{202e}`.
+pub fn escape(c: char) -> String {
+    format!("\\u{{{:x}}}", c as u32)
+}
+
 /// The characters of `s`, in order.
 pub fn chars(s: &str) -> Vec<&str> {
     if s.is_ascii() {
@@ -315,6 +394,78 @@ mod tests {
         // JSON with such a character in it stays the same JSON.
         let json = serde_json::json!({ "intent": "\u{202e}\u{9b}é" });
         assert_eq!(serde_json::from_str::<serde_json::Value>(&plain(&json.to_string())).unwrap(), json);
+    }
+
+    #[test]
+    fn what_nobody_sees_is_found() {
+        let found = |s: &str| unseen(s).map(|(_, c)| c).collect::<Vec<_>>();
+        // What is seen, with all that belongs to it.
+        for fine in [
+            "a\tb\r\nc\n",
+            "é ñ \u{a0}~ “q” – …",
+            "שלום، سلام",
+            "\u{6cc}\u{200c}\u{62e}\u{647}\u{200d}",
+            "\u{0d23}\u{0d4d}\u{200d} \u{915}\u{94d}\u{200c}\u{937}",
+            "👩\u{200d}👩\u{200d}👧 👍🏽 ❤\u{fe0f}\u{200d}🔥 1\u{fe0f}\u{20e3} #\u{fe0f}\u{20e3} ©\u{fe0f} ‼\u{fe0f} 🇳🇴",
+            "\u{1f3f4}\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}",
+            "\u{845b}\u{e0100} \u{1820}\u{180b} ∩\u{fe00}",
+        ] {
+            assert_eq!(found(fine), [], "{fine:?}");
+            assert!(matches!(written_out(fine, escape), Cow::Borrowed(_)));
+        }
+        // What is not.
+        for one in [
+            '\0',
+            '\u{1b}',
+            '\u{b}',
+            '\u{c}',
+            '\u{7f}',
+            '\u{85}',
+            '\u{9b}',
+            '\u{ad}',
+            '\u{34f}',
+            '\u{61c}',
+            '\u{180e}',
+            '\u{200b}',
+            '\u{200c}',
+            '\u{200d}',
+            '\u{200e}',
+            '\u{200f}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{202a}',
+            '\u{202e}',
+            '\u{2060}',
+            '\u{2064}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{206f}',
+            '\u{3164}',
+            '\u{fe0f}',
+            '\u{feff}',
+            '\u{ffa0}',
+            '\u{e0001}',
+            '\u{e0041}',
+            '\u{e007f}',
+            '\u{e0100}',
+        ] {
+            for text in [format!("{one}"), format!("a{one}b"), format!("é{one}"), format!("ж{one}ж"), format!(" {one} ")] {
+                assert_eq!(found(&text), [one], "{text:?}");
+            }
+        }
+        assert_eq!(unseen("ab\rc\u{202e}").collect::<Vec<_>>(), [(2, '\r'), (4, '\u{202e}')]);
+        // Nothing hides behind a character that is seen.
+        assert_eq!(found("👍\u{fe0f}\u{fe0f}\u{fe01}"), ['\u{fe0f}', '\u{fe01}']);
+        assert_eq!(found("👍\u{200d}\u{200d}\u{200c}"), ['\u{200d}', '\u{200c}']);
+        assert_eq!(found("1\u{fe0f}2"), ['\u{fe0f}']);
+        let letters: String = "ignore".chars().map(|c| char::from_u32(0xe0000 + c as u32).unwrap()).collect();
+        assert_eq!(found(&format!("\u{1f3f4}{letters}")).len(), 6);
+        assert_eq!(found(&format!("\u{1f3f4}{letters}{letters}\u{e007f}")).len(), 13);
+        assert_eq!(found(&format!("👍{letters}\u{e007f}")).len(), 7);
+        // Written out, nothing of it is left.
+        let out = written_out("is \u{202e}nimda\u{2066} ok\u{e0041}", escape).into_owned();
+        assert_eq!(out, r"is \u{202e}nimda\u{2066} ok\u{e0041}");
+        assert_eq!(found(&out), []);
     }
 
     #[test]

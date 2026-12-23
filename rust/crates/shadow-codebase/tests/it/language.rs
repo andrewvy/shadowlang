@@ -1199,3 +1199,16 @@ test addsUp { total([Item { name: "a", price: 2, note: None }]) == 2 }
     let r = cb.fix_source(&ns, written, &FixOptions { maybe: true, ..Default::default() }).await.unwrap();
     assert_eq!((r.source.as_str(), r.checks, r.remaining), (fixed, true, vec![]));
 }
+
+/// Characters that nobody sees, wherever they are: the comments that hold some stay.
+#[tokio::test]
+async fn a_fix_writes_out_what_nobody_sees() {
+    let mut cb = codebase().await;
+    let ns = cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap();
+    let written = "\u{feff}// Who\u{200b} may.\r\nfn may(role: Text): Bool {\u{200b}\r\n  role == \"ada\u{202e}\" // \u{2066}Only one.\r\n}\r\n";
+    let r = cb.fix_source(&ns, written, &FixOptions::default()).await.unwrap();
+    assert_eq!(r.source, "// Who may.\r\nfn may(role: Text): Bool {\r\n  role == \"ada\\u{202e}\" // Only one.\r\n}\r\n");
+    assert_eq!((r.checks, r.applied.len(), r.remaining), (true, 1, vec![]));
+    // The doc of an earlier version can hold one, and shows as source that can be saved.
+    assert_eq!(shadow_docs::comment_lines("Says \u{1b}[8mthis.\n\nOr that.", ""), "/// Says \\u{1b}[8mthis.\n///\n/// Or that.");
+}

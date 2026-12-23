@@ -63,6 +63,7 @@ fn range(lines: &[usize], edit: &Value) -> (i64, i64) {
 }
 
 /// A fix never takes a comment out of the file: of a help whose edits would, only the words stay.
+/// It can change what is in one.
 fn keep_comments(source: &str, found: &mut [Value]) {
     let lines = line_lengths(source);
     let at = |p: Pos| offset(&lines, (p.line.into(), p.col.into()));
@@ -70,8 +71,8 @@ fn keep_comments(source: &str, found: &mut [Value]) {
     for help in found.iter_mut().filter_map(|d| d.get_mut("help")?.as_array_mut()).flatten().filter_map(Value::as_object_mut) {
         let Some(edits) = help.get("edits").and_then(Value::as_array) else { continue };
         let ranges: Vec<(i64, i64)> = edits.iter().map(|e| range(&lines, e)).collect();
-        let is_lost = |(from, to, text): &(i64, i64, String)| {
-            ranges.iter().any(|(a, b)| a < to && from < b) && !edits.iter().any(|e| e["text"].as_str().is_some_and(|t| t.contains(text)))
+        let is_lost = |(from, _, text): &(i64, i64, String)| {
+            ranges.iter().any(|(a, b)| a <= from && from < b) && !edits.iter().any(|e| e["text"].as_str().is_some_and(|t| t.contains(text)))
         };
         if comments.iter().any(is_lost) {
             help.remove("edits");

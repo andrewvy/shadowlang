@@ -23,6 +23,7 @@ pub mod regions;
 pub mod resolve;
 pub mod surface;
 pub mod typecheck;
+mod unseen;
 pub mod uses;
 pub mod why;
 
