@@ -309,7 +309,7 @@ impl Parser {
         Ok(t.v)
     }
 
-    /// `#[was("sku"), was("ref")]`: the values that say more about the field that follows.
+    /// `#[was("sku"), default(0)]`: the values that say more about what follows.
     fn attributes(&mut self) -> PResult<Vec<SExpr>> {
         if self.is_sym("@") {
             let at = self.p().clone();
@@ -572,7 +572,7 @@ impl Parser {
         self.toks.get(self.first_after(a)).is_some_and(|t| (t.pos.line, t.pos.col) < (b.line, b.col))
     }
 
-    /// The attributes above a definition, if there are some.
+    /// The attributes above a definition, or before a constructor, if there are some.
     fn attributes_above(&mut self) -> PResult<Vec<SExpr>> {
         if self.is_sym("#[") { self.attributes() } else { Ok(vec![]) }
     }
@@ -591,7 +591,7 @@ impl Parser {
         let table = Help::msg("or `#[..] table invoices: Table<Int, Invoice>`, with a rule that the rows of the table keep");
         self.fail(
             &self.toks[at],
-            "an attribute stands before a field of a record, or above a table",
+            "an attribute stands before a field or a constructor of a type, or above a table",
             DiagParts::default().id("S0328").label("above another definition it says nothing").help(vec![field, table]),
         )
     }
@@ -792,15 +792,21 @@ impl Parser {
                     pos: t.pos,
                 });
             }
-            let (mut variants, mut variants_at) = (Vec::new(), Vec::new());
+            let (mut variants, mut variants_at, mut attributes) = (Vec::new(), Vec::new(), Vec::new());
             if self.is_sym("|") {
                 self.next();
             }
             loop {
+                let start = self.i;
+                let values = self.attributes_above()?;
                 let at = self.i;
                 variants_at.push(self.p().pos);
                 let c = self.ident("a constructor name")?;
+                if start != at {
+                    self.members.push((start, c.clone()));
+                }
                 self.members.push((at, c.clone()));
+                attributes.extend(values.into_iter().map(|value| SAttribute { field: c.clone(), value }));
                 let mut args = Vec::new();
                 if self.is_sym("(") {
                     self.next();
@@ -830,7 +836,7 @@ impl Parser {
                 origin: None,
                 asset: None,
                 signal: None,
-                attributes: vec![],
+                attributes,
                 pos: t.pos,
             });
         }

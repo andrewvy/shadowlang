@@ -190,12 +190,25 @@ fn board.page(u: User, at: Path<InList>): Response / {Db, Clock, Events} {
 
 ## Changing a stored type
 
-Edit the type in place. A new `Option` field needs nothing else: stored rows have `None`. A renamed field needs only its old name before it: `type Note = { id: Int, #[was("text")] body: Text }`. For any other change, keep the old shape under a new name and say how to get from one to the other, and back for a rollback:
+Edit the type in place, and say in it what stored rows become:
+
+```shadow
+type State = Open | Done | #[was("Open")] Late            // a new value: what older code reads instead
+type Note = {
+  id: Int,
+  #[was("text")] body: Text,                              // renamed
+  #[default(0)] rank: Int,                                // new: plain data, for rows from before
+  due: Option<Text>,                                      // new: `None` in rows from before
+  state: State,
+}
+```
+
+For any other change, keep the old shape under a new name and say how to get from one to the other, and back for a rollback:
 
 ```shadow
 type NoteV1 = { id: Int, text: Text }                      // exactly the old fields
-type Note = { id: Int, text: Text, tags: List<Text> }
-fn note.up(n: NoteV1): Note { Note { id: n.id, text: n.text, tags: [] } }
+type Note = { id: Int, text: Text, length: Int }
+fn note.up(n: NoteV1): Note { Note { id: n.id, text: n.text, length: Text.length(n.text) } }
 fn note.down(n: Note): NoteV1 { NoteV1 { id: n.id, text: n.text } }
 table notes: Table<Int, Note> { from NoteV1 up note.up down note.down }
 ```
@@ -205,7 +218,7 @@ table notes: Table<Int, Note> { from NoteV1 up note.up down note.down }
 ```
 file     = { "use" path ["as" name] | "use" path ".{" path, .. "}" } { definition }
 definition = "fn" path [ "<" a [":" Trait ["+" Trait]] , .. ">" ] "(" name ":" type, .. ")" ":" type [ "/" "{" Effect, .. "}" ] "{" block "}"
-         | "type" Path [ "<" a, .. ">" ] "=" ( "{" [ "#[" expr, .. "]" ] field ":" type, .. "}" | Case [ "(" type, .. ")" ] "|" .. )
+         | "type" Path [ "<" a, .. ">" ] "=" ( "{" [ "#[" expr, .. "]" ] field ":" type, .. "}" | [ "#[" expr, .. "]" ] Case [ "(" type, .. ")" ] "|" .. )
          | "table" path ":" "Table<" key "," row ">" [ "{" "from" Old "up" f "down" g "}" ]
          | "test" name "{" block "}"      | "origin" Name "=" "https://.."      | "impl" Trait "<" type ">" "{" fn.. "}"
 type     = Int | Text | Bool | Unit | Bytes | Json | List<t> | Option<t> | Result<t, err> | Map<k, v> | Path [<t, ..>]

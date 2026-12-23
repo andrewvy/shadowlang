@@ -134,6 +134,47 @@ async fn a_table_that_only_a_rule_names_is_checked_like_the_others() {
     assert_eq!((named(&e), e.left.iter().map(|l| l.table.as_str()).collect::<Vec<_>>()), (vec!["notes".to_string()], vec!["members"]));
 }
 
+/// What a type says of rows from before is all there is to say, on the way there and back.
+#[tokio::test]
+async fn a_review_says_what_becomes_of_the_rows() {
+    let mut live = Live::new(&[("GET /", "home")]).await;
+    let types = |state: &str, note: &str| format!("type State = {state}\ntype Note = {{ {note}, state: State }}");
+    live.edit(
+        &(types("Open | Done", "title: Text")
+            + r#"
+table notes: Table<Int, Note>
+fn home(req: Request): Text / {Db<notes>} { "${Table.count(notes)}" }
+"#),
+    )
+    .await;
+    live.promote().await;
+    let mut to = async |state: &str, note: &str, one_way: bool| {
+        live.edit(&types(state, note)).await;
+        let ns = live.envs.cb.ns_hash_of("main").await.unwrap();
+        let opts = PromoteOptions { one_way, ..Default::default() };
+        let e = live.envs.evaluate("live", &ns, &opts).await.unwrap_or_else(|e| panic!("{}", e.to_json())).0;
+        if !e.blocked.is_empty() {
+            return e.blocked;
+        }
+        live.envs.promote("live", &ns, "agent:a", opts).await.unwrap_or_else(|e| panic!("{}", e.to_json()));
+        of_notes(&e)
+    };
+
+    assert_eq!(to(r#"Open | #[was("Open")] Late | Done"#, "title: Text", false).await, ["~ table notes  state can be Late"]);
+    let fields = r#"#[was("title")] text: Text, #[default(0)] rank: Int, by: Option<Text>"#;
+    assert_eq!(
+        to(r#"Open | Late | #[was("Done")] Closed"#, fields, false).await,
+        ["~ table notes  rows get by and rank; title is now text; state.Done is now state.Closed"]
+    );
+
+    let text = "text: Text, rank: Int, by: Option<Text>";
+    let unsaid = "so there would be no way back once a row has it. Say what it reads instead, as in `#[was(\"Open\")] Gone`, or promote it with `--one-way`";
+    let why = format!("table notes: the version served now has nothing for `Gone` in `State`, {unsaid}");
+    assert_eq!(to("Open | Late | Closed | Gone", text, false).await, [why]);
+    let gone = ["~ table notes  state can be Gone", "! no rollback once a row of table notes has Gone: the version served now can't read that"];
+    assert_eq!(to("Open | Late | Closed | Gone", text, true).await, gone);
+}
+
 const CASES: &str = r#"
 type Note = { by: Text, title: Text }
 table notes: Table<Int, Note>

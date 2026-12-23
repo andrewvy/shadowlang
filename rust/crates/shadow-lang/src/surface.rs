@@ -123,9 +123,10 @@ pub struct SParam {
     pub pos: Option<Pos>,
 }
 
-/// A value in the `#[..]` before a record's field.
+/// A value in the `#[..]` before a record's field, or before a constructor.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SAttribute {
+    /// The name of either.
     pub field: String,
     pub value: SExpr,
 }
@@ -407,7 +408,7 @@ pub enum Decl {
         /// `signal approved: Bool`.
         #[serde(skip_serializing_if = "Option::is_none")]
         signal: Option<SType>,
-        /// `#[was("sku")] code: Text`: the attributes of a record's fields.
+        /// `#[was("sku")] code: Text`: the attributes of a record's fields, or of constructors.
         #[serde(skip_serializing_if = "Vec::is_empty")]
         attributes: Vec<SAttribute>,
         pos: Pos,

@@ -102,6 +102,9 @@ impl Names for NsNames<'_> {
     fn table(&self, made: &str) -> Option<String> {
         Some(self.tables.called(made))
     }
+    fn declared(&self, h: &str) -> Option<Arc<TypeDef>> {
+        self.cb.type_def(h)
+    }
 }
 
 fn is_type(cb: &Codebase, h: &str) -> bool {
@@ -751,5 +754,8 @@ impl Names for Env<'_> {
     }
     fn table(&self, made: &str) -> Option<String> {
         self.tables.iter().find(|(_, t)| t.made == made).map(|(n, _)| n.clone()).or_else(|| self.names.table(made))
+    }
+    fn declared(&self, h: &str) -> Option<Arc<TypeDef>> {
+        self.names.declared(h)
     }
 }

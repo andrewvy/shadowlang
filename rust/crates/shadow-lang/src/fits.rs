@@ -7,6 +7,7 @@
 use crate::core::{
     children, eff_param_index, effect_params, is_builtin_typedef, is_eff_param, is_local_eff, local_eff, origin_eff, parse_local_eff, walk_type,
 };
+use crate::defaults;
 use crate::typecheck::tick;
 use shadow_core::ast::{Expr, ExprKind, TermDef, Type, TypeDef};
 use shadow_core::hash::is_hash_like;
@@ -30,6 +31,8 @@ enum Unfit {
     IsEffect,
     /// Something else, where an effect, an origin or a trait belongs.
     IsNot(&'static str),
+    /// It has no such value any more as this field is by default.
+    Default(String),
 }
 
 const EFFECT: &str = "an effect";
@@ -40,24 +43,26 @@ impl Misfit {
     /// What is wrong, given what the declaration is called here.
     pub fn says(&self, name: &str) -> String {
         let name = tick(name);
-        match self.why {
-            Unfit::Arguments { takes, given } => format!("{name} takes {takes} type argument{}, found {given}", if takes == 1 { "" } else { "s" }),
+        match &self.why {
+            Unfit::Arguments { takes, given } => format!("{name} takes {takes} type argument{}, found {given}", if *takes == 1 { "" } else { "s" }),
             Unfit::Effects { takes: true } => format!("{name} takes a set of effects, not a type"),
             Unfit::Effects { takes: false } => format!("{name} takes a type, not a set of effects"),
             Unfit::IsEffect => format!("{name} is an effect, not a type"),
             Unfit::IsNot(what) => format!("{name} is not {what}"),
+            Unfit::Default(field) => format!("{name} has no such value as the default of {}", tick(field)),
         }
     }
 
     /// The id of the error.
     pub fn id(&self) -> &'static str {
-        match self.why {
+        match &self.why {
             Unfit::Arguments { .. } => "S0302",
             Unfit::Effects { .. } => "S0311",
             Unfit::IsEffect => "S0330",
-            Unfit::IsNot(what) if what == EFFECT => "S0402",
-            Unfit::IsNot(what) if what == TRAIT => "S0320",
+            Unfit::IsNot(what) if *what == EFFECT => "S0402",
+            Unfit::IsNot(what) if *what == TRAIT => "S0320",
             Unfit::IsNot(_) => "S0405",
+            Unfit::Default(_) => "S0328",
         }
     }
 }
@@ -117,9 +122,22 @@ fn given(h: &str, td: &TypeDef, args: &[Type]) -> Option<Misfit> {
     Some(Misfit { of: h.into(), why })
 }
 
-/// The first name in a declaration that doesn't fit, if there is one.
+/// The first name in a declaration that doesn't fit, if there is one: also one that has no such
+/// value as the default of a field.
 pub fn misfit_in(td: &TypeDef, type_def: TypeDefs) -> Option<Misfit> {
-    parts(td).find_map(|t| misfit(t, type_def))
+    parts(td).find_map(|t| misfit(t, type_def)).or_else(|| {
+        td.defaults.iter().flatten().find_map(|(f, value)| {
+            let (_, t) = td.record.iter().flatten().find(|(n, _)| n == f)?;
+            let mut of = None;
+            walk_type(t, &mut |x| {
+                if let Type::Named { h, .. } = x {
+                    of.get_or_insert_with(|| h.clone());
+                }
+            });
+            let of = of.filter(|_| !defaults::fits(value, t, type_def))?;
+            Some(Misfit { of, why: Unfit::Default(f.clone()) })
+        })
+    })
 }
 
 /// The types that a declaration says.

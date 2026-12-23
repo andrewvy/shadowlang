@@ -1,5 +1,5 @@
 //! `#[was("sku")] code: Text`: what a field says about itself is kept with its type, prints back
-//! as it was written, and is refused where it would do nothing.
+//! as it was written, and is refused where it would do nothing. So is what a constructor says.
 
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_store::MemoryStore;
@@ -76,7 +76,156 @@ async fn an_attribute_that_would_do_nothing_is_refused() {
         (r#"type P = { @Personal email: Text }"#, "a label stands after the type"),
         (r#"type P = { @was("sku") code: Text }"#, "an attribute such as"),
         (r#"type P = { code: Text @was("sku") }"#, "an attribute stands before the field"),
-        (r#"#[was("Q")] type P = { code: Text }"#, "stands before a field of a record"),
+        (r#"#[was("Q")] type P = { code: Text }"#, "stands before a field or a constructor of a type"),
+    ] {
+        let (id, said) = refused(&mut cb, src).await;
+        assert!(id == "S0328" && said.contains(want), "{src}: {said}");
+    }
+}
+
+/// Types to have defaults of.
+const VALUES: &str = r#"type shop.Money = { cents: Int, currency: Text }
+type Level = Low | High(Int, Text)
+type Page<a> = { items: List<a>, #[default(None)] next: Unit }
+opaque type Email = { raw: Text } for email
+type Tree = Leaf | Node(List<Tree>)
+"#;
+
+#[tokio::test]
+async fn defaults_print_back_as_they_were_written() {
+    let mut cb = fresh().await;
+    cb.edit("main", &request(&VALUES.replace("#[default(None)] ", ""))).await.unwrap();
+    let src = r#"type Task = {
+  #[default([])] also: List<shop.Money>,
+  #[was("ready"), default(true)] done: Bool,
+  #[default(High(-9223372036854775808, "a \"b\"\n\${"))] level: Level,
+  #[default([Some(Low), None])] levels: List<Option<Level>>,
+  /// Nothing yet.
+  #[default(())] nothing: Unit,
+  #[default(Page { items: [Node([Leaf, Node([])])], next: () })] page: Page<Tree>,
+  #[default(shop.Money { cents: 0, currency: "EUR" })] price: shop.Money,
+  #[default(0)] priority: Int,
+  #[default(Ok(1))] result: Result<Int, Text>,
+  title: Text
+}"#;
+    let (hash, text) = saved(&mut cb, src, "Task").await;
+    assert_eq!(text, src);
+    assert_eq!(saved(&mut cb, &text, "Task").await.0, hash, "what is printed is the same type");
+
+    // A default is part of what the type is.
+    let other = src.replace("#[default(0)] priority", "#[default(1)] priority");
+    let (changed, text) = saved(&mut cb, &other, "Task").await;
+    assert_ne!(changed, hash);
+    assert_eq!(text, other);
+    let ns = cb.ns_hash_of("main").await.unwrap();
+    let ns = cb.get_ns(&ns).await.unwrap();
+    assert!(cb.misread(&ns).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_default_is_plain_data_of_its_fields_type() {
+    let mut cb = fresh().await;
+    cb.edit("main", &request(&(VALUES.replace("#[default(None)] ", "") + "fn zero(): Int { 0 }\nfn email(raw: Text): Email { Email { raw: raw } }")))
+        .await
+        .unwrap();
+    for (field, want) in [
+        ("#[default(\"a\")] a: Int", "expected `Int`, found `Text`"),
+        ("#[default(1)] a: Text", "expected `Text`, found `Int`"),
+        ("#[default([1, true])] a: List<Int>", "expected `Int`, found `Bool`"),
+        ("#[default(None)] a: Level", "expected `Level`, found `Option`"),
+        ("#[default(Low)] a: Tree", "expected `Tree`, found `Level`"),
+        ("#[default(High(1))] a: Level", "`High` takes 2 values, found 1"),
+        ("#[default(High)] a: Level", "`High` takes 2 values, found 0"),
+        ("#[default(shop.Money { cents: 0 })] a: shop.Money", "the field `currency` is missing"),
+        ("#[default(shop.Money { cents: 0, currency: 1 })] a: shop.Money", "expected `Text`, found `Int`"),
+        ("#[default(shop.Money { cents: 0, currency: \"EUR\", at: 1 })] a: shop.Money", "`shop.Money` has no field `at`"),
+        ("#[default(zero())] a: Int", "this is code"),
+        ("#[default(zero)] a: Int", "this is code"),
+        ("#[default(1 + 1)] a: Int", "this is code"),
+        ("#[default([zero()])] a: List<Int>", "this is code"),
+        ("#[default(\"a${1}\")] a: Text", "this is code"),
+        ("#[default(fn() => 1)] a: fn() -> Int", "this is code"),
+        ("#[default(email(\"a\"))] a: Email", "this is code"),
+        ("#[default(\"a\")] a: Email", "only the code of `Email` makes one"),
+        ("#[default(1)] a: Json", "no `Json` is plain data"),
+        ("#[default(\"\")] a: Bytes", "no `Bytes` is plain data"),
+        ("#[default(0)] a: fn() -> Int", "`a` can't have a default"),
+        ("#[default(None)] a: Option<Int>", "`a` is `None` anyway"),
+        ("#[default] a: Int", "`default` takes one value"),
+        ("#[default(1, 2)] a: Int", "`default` takes one value"),
+        ("#[default(1), default(1)] a: Int", "`a` has a default already"),
+        ("#[default([])] a: List<P>", "rows of a type that contains itself"),
+    ] {
+        let (id, said) = refused(&mut cb, &format!("type P = {{ {field} }}")).await;
+        assert!(id == "S0328" && said.contains(want), "{field}: {said}");
+    }
+    for (src, id, want) in [
+        ("type P<a> = { #[default(1)] x: a }", "S0328", "no `a` is plain data"),
+        ("opaque type P = { #[default(1)] x: Int } for p", "S0328", "rows of an opaque type"),
+        ("type P = A | #[default(1)] B", "S0328", "`default` is not an attribute of a constructor"),
+        ("#[default(1)] table t: Table<Int, Level>", "S0328", "`default` is an attribute of a field, not of a table"),
+        ("type P = { #[default(Loww)] a: Level }", "S0201", "`Low`"),
+        ("type P = { #[default(Mony { cents: 0 })] a: shop.Money }", "S0202", "Mony"),
+    ] {
+        let (code, said) = refused(&mut cb, src).await;
+        assert!(code == id && said.contains(want), "{src}: {said}");
+    }
+    let deep = "[".repeat(66) + &"]".repeat(66);
+    let (list, end) = ("List<".repeat(66), ">".repeat(66));
+    let (_, said) = refused(&mut cb, &format!("type P = {{ #[default({deep})] a: {list}Int{end} }}")).await;
+    assert!(said.contains("nests at most 64 levels"), "{said}");
+    let (_, said) = refused(&mut cb, &format!("type P = {{ #[default(\"{}\")] a: Text }}", "x".repeat(16 * 1024))).await;
+    assert!(said.contains("longer than 16 KB"), "{said}");
+}
+
+#[tokio::test]
+async fn a_type_stays_when_its_default_is_no_value_any_more() {
+    let mut cb = fresh().await;
+    let task = "type Task = { #[default(Low)] level: Level }\nfn level(t: Task): Level { t.level }";
+    cb.edit("main", &request(&format!("type Level = Low | High\n{task}"))).await.unwrap();
+    let at = async |cb: &mut Codebase, name: &str| {
+        let ns = cb.ns_hash_of("main").await.unwrap();
+        cb.get_ns(&ns).await.unwrap()[name].clone()
+    };
+    let before = at(&mut cb, "Task").await;
+    let done = cb.edit("main", &request("type Level = Low | Middle | High")).await.unwrap();
+    assert!(done.todos.is_empty(), "{:?}", done.todos);
+    let moved = at(&mut cb, "Task").await;
+    assert_ne!(moved, before, "it is a value of the type as it is now");
+    let done = cb.edit("main", &request("type Level = Middle | High")).await.unwrap();
+    assert_eq!(at(&mut cb, "Task").await, moved);
+    let said = format!("{:?}", done.todos);
+    assert!(said.contains("`Level` has no such value as the default of `level`"), "{said}");
+}
+
+#[tokio::test]
+async fn a_constructor_says_what_a_value_was() {
+    let mut cb = fresh().await;
+    let src = r#"type Status =
+  | Open
+  /// Someone works on it.
+  | #[was("Started"), was("Doing")] InProgress(Text)
+  | #[was("Open")] Paused
+  | #[was("Open")] Blocked(Text)"#;
+    let (hash, text) = saved(&mut cb, src, "Status").await;
+    assert_eq!(text, src);
+    assert_eq!(saved(&mut cb, &text, "Status").await.0, hash, "what is printed is the same type");
+    let (plain, _) = saved(&mut cb, "type Status = Open | InProgress(Text) | Paused | Blocked(Text)", "Status").await;
+    assert_ne!(plain, hash);
+    let long = "A".repeat(95);
+    let src = format!("type Wide =\n  | A\n  /// Long.\n  | #[was(\"{long}\")]\n    B(Int)");
+    assert_eq!(saved(&mut cb, &src, "Wide").await.1, src);
+
+    for (src, want) in [
+        (r#"type S = A | #[was("B")] B"#, "`B` is what the constructor is called now"),
+        (r#"type S = #[was("X")] A | #[was("X")] B"#, "`X` is already an old name of `A`"),
+        (r#"type S = A | #[was("A"), was("A")] B"#, "`A` is already an old name of `B`"),
+        (r#"type S = A | #[was(A)] B"#, "takes the old name of the constructor, as a text"),
+        (r#"type S = A | #[was] B"#, "takes the old name of the constructor, as a text"),
+        (r#"type S = A | #[Personal] B"#, "`Personal` is not an attribute of a constructor"),
+        (r#"type S = A | #[label("x")] B"#, "this is not an attribute of a constructor"),
+        (r#"type S = A | #[was("X")] B(List<S>)"#, "rows of a type that contains itself"),
+        (r#"opaque type S = A | #[was("X")] B for s"#, "rows of an opaque type"),
     ] {
         let (id, said) = refused(&mut cb, src).await;
         assert!(id == "S0328" && said.contains(want), "{src}: {said}");

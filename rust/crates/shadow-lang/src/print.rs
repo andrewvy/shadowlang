@@ -4,13 +4,13 @@
 
 mod lines;
 
-use crate::attributes;
 use crate::core::{
     children, copied_from, eff_param_index, is_eff_param, is_local_eff, map_children, msg_only_param, parse_local_eff, pat_binds, spread_from, typedef_name,
     unversioned, walk_expr, walk_type, written_scalar,
 };
 use crate::parser::bin_prec;
 use crate::resolve::{NameCtx, value_named};
+use crate::{attributes, defaults};
 use serde_json::Value;
 use shadow_core::ast::{Case, Def, Expr, ExprKind, HandleClause, HandleState, Label, LibDef, Param, Pat, TParam, TableDef, TermDef, Type, TypeDef};
 use shadow_core::short_hash;
@@ -18,6 +18,7 @@ use shadow_core::text::{escape, unseen, written_out};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 use lines::{Arg, At, Line};
 
@@ -35,6 +36,10 @@ pub trait Names {
     /// How code that refers to a definition by name (rather than by hash) shows that name.
     fn written(&self, name: &str) -> String {
         name.to_string()
+    }
+    /// The declaration of a type, if it is loaded. The default of a field prints by its type.
+    fn declared(&self, _h: &str) -> Option<Arc<TypeDef>> {
+        None
     }
     /// What names stand for where the code is read, if that is known. A name then prints in the
     /// shortest way that reads back as what it is printed for.
@@ -551,13 +556,19 @@ fn print_type_and(name: &str, d: &TypeDef, names: &dyn Names, more: &dyn Fn(&str
         Some(names) => ("opaque ", format!(" for {}", names.join(", "))),
     };
     let head = format!("{opaque}type {name}{}", print_tparams(&tps, None, None));
+    let was = |of: &str| {
+        let olds = d.was.as_ref().and_then(|w| w.get(of)).into_iter().flatten();
+        olds.map(|o| format!("was({})", lit_text(&Value::String(o.clone())))).collect::<Vec<_>>().into_iter()
+    };
     if let Some(rec) = &d.record {
         let labels = |f: &String| Some(Labels::of(d.labels.as_ref(), f.clone()));
         let field = |(f, t): &(String, Type)| {
             let line = format!("  {f}: {}", print_labelled(t, names, Some(name), &tps, labels(f)));
-            let olds = d.was.as_ref().and_then(|w| w.get(f)).into_iter().flatten();
-            let was = olds.map(|o| format!("was({})", lit_text(&Value::String(o.clone()))));
-            let values: Vec<String> = was.chain(more(f)).collect();
+            let default = d.defaults.as_ref().and_then(|all| all.get(f)).map(|v| {
+                let code = defaults::written(v, t, &|h| names.declared(h)).map(|x| Printer::new(names, "", &tps).flat(&x, &[], 1));
+                format!("default({})", code.unwrap_or_else(|| shadow_core::canonical(v)))
+            });
+            let values: Vec<String> = was(f).chain(default).chain(more(f)).collect();
             if values.is_empty() { line } else { print_attributes(&values, &line) }
         };
         let fs: Vec<String> = rec.iter().map(field).collect();
@@ -572,10 +583,14 @@ fn print_type_and(name: &str, d: &TypeDef, names: &dyn Names, more: &dyn Fn(&str
         .iter()
         .flatten()
         .map(|(c, ts)| {
-            if ts.is_empty() { c.clone() } else { format!("{c}({})", ts.iter().map(|t| print_type(t, names, Some(name), &tps)).collect::<Vec<_>>().join(", ")) }
+            let args = ts.iter().map(|t| print_type(t, names, Some(name), &tps)).collect::<Vec<_>>().join(", ");
+            let line = if ts.is_empty() { format!("    {c}") } else { format!("    {c}({args})") };
+            let values: Vec<String> = was(c).collect();
+            let line = if values.is_empty() { line } else { print_attributes(&values, &line) };
+            line.replacen("    ", "  | ", 1)
         })
         .collect();
-    format!("{head} =\n  | {}{friends}", vs.join("\n  | "))
+    format!("{head} =\n{}{friends}", vs.join("\n"))
 }
 
 /// What the types of a function's signature are printed with.

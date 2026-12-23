@@ -15,7 +15,7 @@ use crate::data;
 use crate::handlers::{Answer, Answered, Handlers, by_place, ref_to};
 use crate::hub::verify_hub;
 use crate::jobs::{self, Runs};
-use crate::keys::{Keyring, Sign, published_key};
+use crate::keys::{Keyring, Sign, pub_key_path};
 use crate::limits;
 use crate::lineage::{self, Moves};
 use crate::look::Look;
@@ -647,13 +647,33 @@ pub async fn library_changes(cb: &mut Codebase, before: (Option<&str>, &Entries)
     Ok(out)
 }
 
-/// Verify a record's own signature. v1 records use the old published-key scheme.
+/// Verify a record's own signature: `verify_record`, with the signer's published key as the store has it.
 pub async fn verify_record_sig(cb: &Codebase, trust: Option<&Trust>, rec: &EnvRecord) -> std::result::Result<(), String> {
+    let known = trust.is_some_and(|t| rec.key_id.as_deref().is_some_and(|k| t.keys.contains_key(k)));
+    let published = if known && !names_its_signer(rec) { None } else { cb.store.get(&key_path(rec)).await.map_err(|e| e.to_string())? };
+    verify_record(rec, trust, published.as_ref().map(|o| o.body.as_str()))
+}
+
+/// Is this record of the first kind, which says who signed it and not with which key?
+fn names_its_signer(rec: &EnvRecord) -> bool {
+    rec.v == 1 || rec.sig.is_string()
+}
+
+/// Where a record's signer publishes its public key.
+pub fn key_path(rec: &EnvRecord) -> String {
+    match names_its_signer(rec) {
+        true => format!("keys/{}.pub", rec.signer),
+        false => pub_key_path(rec.key_id.as_deref().unwrap_or_default()),
+    }
+}
+
+/// Verify a record's own signature, by its key in the trust log or by the signer's published one
+/// (what is at `key_path`).
+pub fn verify_record(rec: &EnvRecord, trust: Option<&Trust>, published: Option<&str>) -> std::result::Result<(), String> {
     let unsigned = rec.unsigned();
-    if rec.v == 1 || rec.sig.is_string() {
-        let pub_obj = cb.store.get(&format!("keys/{}.pub", rec.signer)).await.map_err(|e| e.to_string())?;
-        let Some(p) = pub_obj else { return Err(format!("no public key for {}", rec.signer)) };
-        return verify_v1(&p.body, &canonical(&unsigned), rec.sig.as_str().unwrap_or(""));
+    if names_its_signer(rec) {
+        let Some(pem) = published else { return Err(format!("no public key for {}", rec.signer)) };
+        return verify_v1(pem, &canonical(&unsigned), rec.sig.as_str().unwrap_or(""));
     }
     let Ok(sig) = parse_signature(&rec.sig) else { return Err("record names no signing key".into()) };
     let Some(kid) = rec.key_id.as_deref().filter(|k| *k == sig.key_id()) else { return Err("record names no signing key".into()) };
@@ -667,7 +687,8 @@ pub async fn verify_record_sig(cb: &Codebase, trust: Option<&Trust>, rec: &EnvRe
             return Err(format!("record signed by revoked key {kid}"));
         }
     }
-    let pk = published_key(&*cb.store, kid).await.map_err(|e| e.message())?;
+    // A key published under another's id is none.
+    let pk = published.map(crate::sigs::parse_public).transpose()?.filter(|p| p.key_id == kid);
     let Some(pk) = pk else { return Err(format!("key {kid} is neither enrolled nor published")) };
     if matches!(sig, Signature::Webauthn { .. }) {
         return Err("a passkey must be enrolled to sign records".into());

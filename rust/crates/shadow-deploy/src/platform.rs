@@ -18,11 +18,12 @@
 //! `Signing.newKey` makes hybrid keys, Ed25519 and ML-DSA-65: the Ed25519 PKCS#8 PEM, then an
 //! `MLDSA65 SEED` block holding the ML-DSA-65 seed. Ed25519-only keys made before keep working.
 
-use crate::keys::{pub_key_path, read_pem_key, write_pem_key};
-use crate::records::{EnvRecord, NS_RECORD, record_hash};
+use crate::env::{key_path, verify_record};
+use crate::keys::{read_pem_key, write_pem_key};
+use crate::records::{EnvRecord, record_hash};
 use crate::sshsig::{parse_public_key, sign_software, verify_sshsig};
-use crate::trust::{Signature, SignedEntry, Trust, parse_signature, signed_bytes};
-use crate::util::{b64_decode_lenient, b64url, now_ms};
+use crate::trust::{SignedEntry, Trust};
+use crate::util::{b64_decode_lenient, b64url};
 use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
 use serde_json::{Value as J, json};
 use shadow_runtime::value::Value;
@@ -209,48 +210,6 @@ fn summary(t: &Trust) -> J {
         "revoked": revoked,
         "envs": serde_json::to_value(&t.envs).unwrap_or(J::Null),
     })
-}
-
-/// An environment record's own signature, as `verify_record_sig` checks it, with the signer's
-/// published key (the body at [key_path]) given instead of read from a store.
-pub fn verify_record(rec: &EnvRecord, trust: Option<&Trust>, published: Option<&str>) -> Result<(), String> {
-    let unsigned = rec.unsigned();
-    if rec.v == 1 || rec.sig.is_string() {
-        let Some(pem) = published else { return Err(format!("no public key for {}", rec.signer)) };
-        use ed25519_dalek::pkcs8::DecodePublicKey;
-        let k = VerifyingKey::from_public_key_pem(pem.trim()).map_err(|e| e.to_string())?;
-        let sig: [u8; 64] = b64_decode_lenient(rec.sig.as_str().unwrap_or("")).try_into().map_err(|_| "bad signature".to_string())?;
-        return k
-            .verify_strict(shadow_core::canonical(&unsigned).as_bytes(), &ed25519_dalek::Signature::from_bytes(&sig))
-            .map_err(|_| "bad signature".to_string());
-    }
-    let Ok(sig) = parse_signature(&rec.sig) else { return Err("record names no signing key".into()) };
-    let Some(kid) = rec.key_id.as_deref().filter(|k| *k == sig.key_id()) else { return Err("record names no signing key".into()) };
-    if let Some(t) = trust {
-        if t.keys.contains_key(kid) {
-            let c = t.check(&unsigned, NS_RECORD, &rec.sig, Some(now_ms()), false);
-            return if c.ok { Ok(()) } else { Err(c.error.unwrap_or_default()) };
-        }
-        if t.revoked.contains_key(kid) {
-            return Err(format!("record signed by revoked key {kid}"));
-        }
-    }
-    let pk = match published {
-        Some(body) => parse_public_key(body).ok().filter(|p| p.key_id == kid),
-        None => None,
-    };
-    let Some(pk) = pk else { return Err(format!("key {kid} is neither enrolled nor published")) };
-    let Signature::Sshsig { sig, .. } = sig else { return Err("unenrolled keys sign with SSHSIG".into()) };
-    let r = verify_sshsig(&sig, &signed_bytes(&unsigned), NS_RECORD, Some(&pk));
-    if r.ok { Ok(()) } else { Err(r.error.unwrap_or_default()) }
-}
-
-/// Where a record's signer publishes its public key.
-pub fn key_path(rec: &EnvRecord) -> String {
-    if rec.v == 1 || rec.sig.is_string() {
-        return format!("keys/{}.pub", rec.signer);
-    }
-    pub_key_path(rec.key_id.as_deref().unwrap_or_default())
 }
 
 fn record(a: &[Value], i: usize) -> Result<EnvRecord, String> {

@@ -1,6 +1,7 @@
 //! The rules above a table, as the engine and its databases keep them.
 
 use crate::common;
+use crate::kept::words;
 use crate::races::{at_once, call};
 use crate::sqlite::{Fx, columns, databases, edit, ns, pg_plan, rows, setup_in, setup_on};
 use indexmap::IndexMap;
@@ -437,6 +438,39 @@ fn add(k: Int, email: Text): Unit / {Db} { Table.put(people, k, Person { address
         assert_eq!(add(&fx, &v1, 2, "a"), Err("the table people already has a row with the same `address`".into()));
         serve(&fx.tables, ("v1", &v1), &[], &["v2"]).unwrap();
         assert_eq!(indexes(&fx), had, "{}", fx.engine());
+    }
+}
+
+/// It moves no row, so the table keeps its indexes. The way back does, and makes them again.
+#[test]
+fn a_new_value_sorts_where_its_type_has_it() {
+    let src = r#"
+type State = Open | Done
+type Job = { state: State }
+#[db.index(.state)] table jobs: Table<Int, Job>
+fn add(k: Int, state: State): Unit / {Db} { Table.put(jobs, k, Job { state }) }
+fn all(): Text / {Db} { Json.encode(db.all(db.from(jobs) |> db.orderBy(db.asc(.state))) |> List.map(fn(j) => j.state)) }
+"#;
+    for db in databases() {
+        let fx = app(db, src);
+        let engine = fx.engine();
+        let all = |fns: &NsMap| words(&call(&fx, fx.tables.clone(), &fns["all"], vec![]).unwrap()).to_string();
+        let add = |fns: &NsMap, k, state: &str| call(&fx, fx.tables.clone(), &fns["add"], vec![Value::Int(k), Value::ctor(state, vec![])]).unwrap();
+        let made = Ok(vec!["an index on `state` is new".to_string()]);
+        let first = ns(&fx.defs);
+        assert_eq!(serve(&fx.tables, ("v1", &entries(&first)), &[], &[]), made, "{engine}");
+        let had = indexes(&fx);
+        add(&first, 1, "Done");
+        add(&first, 2, "Open");
+
+        edit(&fx.defs, r#"type State = Open | #[was("Open")] Late | Done"#, vec![]);
+        let second = ns(&fx.defs);
+        assert_eq!(serve(&fx.tables, ("v2", &entries(&second)), &["v1"], &[]), Ok(vec![]), "{engine}");
+        assert_eq!(indexes(&fx), had, "{engine}");
+        add(&second, 3, "Late");
+        assert_eq!((all(&first).as_str(), all(&second).as_str()), (r#"["Open","Open","Done"]"#, r#"["Open","Late","Done"]"#), "{engine}");
+        assert_eq!(serve(&fx.tables, ("v1", &entries(&first)), &[], &["v2"]), made, "{engine}");
+        assert_eq!((all(&first).as_str(), indexes(&fx)), (r#"["Open","Open","Done"]"#, had), "{engine}");
     }
 }
 

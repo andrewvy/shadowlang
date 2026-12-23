@@ -6,7 +6,7 @@
 //! human. Human approvals come from a security key through `ssh-keygen -Y sign`
 //! (or a passkey on the approval page); only a key handle sits on disk.
 
-use crate::sigs::{PublicKey, parse_public, part_namespace, pq_key_text, public_key_of};
+use crate::sigs::{part_namespace, pq_key_text, public_key_of};
 use crate::sshsig::{SshPublicKey, ed25519_blob, parse_public_blob, parse_public_key, sign_software, verify_sshsig};
 use crate::trust::{Signature, principal_name_ok, signed_bytes};
 use crate::util::b64url;
@@ -28,14 +28,6 @@ use std::sync::atomic::{AtomicU32, Ordering};
 pub fn pub_key_path(key_id: &str) -> String {
     let id = key_id.strip_prefix("SHA256:").unwrap_or(key_id);
     format!("keys/{}.pub", id.replace('/', "_").replace('+', "-"))
-}
-
-/// A published key: its SSH line, its ML-DSA line, or both (a hybrid software key).
-pub async fn published_key(store: &dyn ObjectStore, key_id: &str) -> Result<Option<PublicKey>> {
-    let Some(o) = store.get(&pub_key_path(key_id)).await.map_err(store_err)? else { return Ok(None) };
-    let p = parse_public(&o.body).map_err(|e| err("auth", e))?;
-    // A key published under the wrong id is ignored.
-    Ok(if p.key_id == key_id { Some(p) } else { None })
 }
 
 /// Read an ed25519 private key in PKCS#8 PEM, the form Node writes.

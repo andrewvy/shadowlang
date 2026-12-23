@@ -58,7 +58,7 @@ pub(crate) fn store_err(e: shadow_store::StoreError) -> Error {
 
 pub use confirm::approved_with;
 pub use hub::{HubKey, KeyEnv, NS_HUB, adopt_next_hub_key, env_allows, env_of_key, hub_bytes, load_hub_key, load_next_hub_key, verify_hub};
-pub use keys::{Keyring, Sign, SoftwareSigner, SshKeygenSigner, pub_key_path, published_key, sign_payload};
+pub use keys::{Keyring, Sign, SoftwareSigner, SshKeygenSigner, pub_key_path, sign_payload};
 pub use trust::{
     BranchRule, EnvRule, NS_APPROVE, NS_MERGE, NS_TRUST, SigCheck, Signature, SignedEntry, Trust, TrustKey, TrustPolicy, append_trust, default_branch_rules,
     signed_bytes, webauthn_challenge, write_trust_root,
