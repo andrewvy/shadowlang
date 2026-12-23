@@ -18,7 +18,7 @@
 //! | `/v1/deploy/trust` | `{trust: null}` or `{trust: {root, seq, policy, hubKey, envs, keys, revoked, log, pending}}`; `pending` are the changes that wait, and the rejected ones that could still land, each as below |
 //! | `/v1/deploy/trust/<id>` | one trust change that waits, or did: `{id, signs, seq, op, by, time, summary, lines, signedBy, needs, entry, entryText, outcome, done, overtaken, renewed, renews, comments, moreComments, rejected, reopens}`. `entry` is what people sign when they approve it now, and `signs` its id: a rule vouches for what its environment serves, so that moves on with the environment. Once it landed, `entry` is what landed. The rest is as a request has it: `renews.env` is the environment that changed first, null when another change landed first; `renews.at` is null when nobody signed it since, and `approvedBy` names those whose signatures don't count any more |
 //! | `/v1/deploy/trust/closed` | `{changes}`: the trust changes that landed or can't any more, the last one asked for first, without those that go on as another one |
-//! | `/v1/deploy/requests/<env>/<id>/comments`, `/v1/deploy/trust/<id>/comments` | `{comments, moreComments, rejected, done, renewed, renews, overtaken}` alone, without working out what the request does; with `?of=<id>,<id>`, `{comments}`: these whole |
+//! | `/v1/deploy/requests/<env>/<id>/comments`, `/v1/deploy/trust/<id>/comments` | `{comments, moreComments, rejected, done, renewed, renews, overtaken}` alone, without working out what the request does; with `?of=<id>,<id>`, `{comments}`: these whole. A promotion's say as well where the review of what it brings has the names in them: `places`, as in `/v1/compare/names` (requestview.rs) |
 //! | `POST /v1/deploy/requests/<env>/<id>/<comment\|reject\|reopen>` | the comment that keeps it, from `{text}`, and for `comment` `{name, hash, line}` when it is about a definition or a line of it (the store adds what the line says) |
 //! | `POST /v1/deploy/trust/<id>/<comment\|reject\|reopen>` | the same for a trust change |
 //! | `POST /v1/deploy/trust/rules` | `{id}`: the trust change that waits for an approver now, from `{env, rule}` or `{branch, rule}`. `rule` is what to change of the one there is, or null for none |
@@ -27,9 +27,9 @@
 //! `/v1/list`). Lists are bounded.
 
 use crate::guard::GuardedStore;
-use crate::requestview::{caller, may_write, names_of, read_json, said};
+use crate::requestview::{between_versions, caller, may_write, names_of, one_of, placed, read_json, reading, said};
 use crate::servers::Servers;
-use crate::service::{Body, TokenRecord, json_res};
+use crate::service::{Body, ProjectService, TokenRecord, json_res};
 use futures::future::try_join_all;
 use hyper::Response;
 use serde::de::DeserializeOwned;
@@ -86,15 +86,10 @@ fn store_fail(e: shadow_store::StoreError) -> Fail {
     err("store", e.to_string())
 }
 
-/// `GET /v1/deploy/*`, after the service checked the token. `envs` is only taken for a review.
-pub(crate) async fn handle(
-    store: &Arc<GuardedStore>,
-    envs: &tokio::sync::Mutex<Environments>,
-    servers: &Servers,
-    tok: &TokenRecord,
-    p: &str,
-    query: &HashMap<String, String>,
-) -> R<Response<Body>> {
+/// `GET /v1/deploy/*`, after the service checked the token. Its environments are only taken for a
+/// review.
+pub(crate) async fn handle(svc: &ProjectService, tok: &TokenRecord, p: &str, query: &HashMap<String, String>) -> R<Response<Body>> {
+    let (store, envs, servers) = (&svc.guarded, &svc.envs, &svc.servers);
     if !tok.scopes.iter().any(|s| ["read", "runtime", "write", "admin"].contains(&s.as_str())) {
         return Ok(json_res(403, &json!({ "error": { "code": "guard", "message": "no read scope" } })));
     }
@@ -134,23 +129,10 @@ pub(crate) async fn handle(
             json!({ "grants": envs.lock().await.ungranted(&env, ns).await? })
         }
         "/v1/deploy/trust" => trust_view(store).await?,
-        _ if p.ends_with("/comments") => {
-            let (about, _) = spoken_of(tok, p)?;
-            let names = match &about {
-                About::Promotion { .. } => comments::versions(&mut codebase(store), &about).await?.1,
-                _ => Default::default(),
-            };
-            let mut all = comments::read(store.as_ref(), &about).await?;
-            match query.contains_key("of") {
-                true => {
-                    let of = names_of(query)?;
-                    all.retain(|c| of.contains(&c.id.as_str()));
-                    lay_out(&mut all, &names);
-                    json!({ "comments": all })
-                }
-                false => Value::Object(talk(store, &about, all, &names).await?),
-            }
-        }
+        _ if p.ends_with("/comments") => match spoken_of(tok, p)?.0 {
+            about @ About::Promotion { .. } => reading(svc, async |envs| said_of_promotion(store, &mut envs.cb, &about, query).await).await?,
+            about => said_of(store, &about, query, &NsMap::default()).await?,
+        },
         "/v1/deploy/trust/closed" => closed_trust(store).await?,
         _ if p.strip_prefix("/v1/deploy/trust/").is_some_and(id_ok) => one_trust_change(store, &p["/v1/deploy/trust/".len()..]).await?,
         _ => return Ok(json_res(404, &json!({ "error": { "code": "missing", "message": format!("no such endpoint {p}") } }))),
@@ -220,6 +202,33 @@ async fn ask_for_rule(store: &Arc<GuardedStore>, tok: &TokenRecord, b: &Value) -
     };
     let id = propose::ask_for_rule(store.as_ref(), &log, &caller(tok, b), b).await?;
     Ok(json_res(200, &json!({ "id": id })))
+}
+
+/// What was said about a promotion or a trust change: all of it, or the comments that `of` names,
+/// whole. `names`: the code they may name.
+async fn said_of(store: &GuardedStore, about: &About, query: &HashMap<String, String>, names: &NsMap) -> R<Value> {
+    let mut all = comments::read(store, about).await?;
+    if !query.contains_key("of") {
+        return Ok(Value::Object(talk(store, about, all, names).await?));
+    }
+    let of = names_of(query)?;
+    all.retain(|c| of.contains(&c.id.as_str()));
+    lay_out(&mut all, names);
+    Ok(json!({ "comments": all }))
+}
+
+/// The same with where the review of what a promotion brings has the names in it.
+async fn said_of_promotion(store: &GuardedStore, cb: &mut Codebase, about: &About, query: &HashMap<String, String>) -> R<Value> {
+    let (_, names) = comments::versions(cb, about).await?;
+    let said = said_of(store, about, query, &names).await?;
+    let About::Promotion { env, id } = about else { return Ok(said) };
+    let asked = get_json::<PendingRequest>(store, &format!("pending/{env}/{id}")).await?;
+    let diff = match asked.and_then(|r| r.ns.filter(|to| r.from.as_ref() != Some(to)).map(|to| (r.from, to))) {
+        Some((from, to)) => Some(between_versions(cb, from.as_deref(), &to).await?),
+        None => None,
+    };
+    let change = diff.as_ref().and_then(|(_, patches)| one_of(query, patches.iter().map(|(id, _)| id.as_str())));
+    Ok(placed(cb, diff.as_ref().map(|(d, _)| d), change, said).await)
 }
 
 /// All that was said about a promotion or a trust change, as its page shows it: `comments`,

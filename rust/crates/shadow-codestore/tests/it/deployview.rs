@@ -363,6 +363,15 @@ async fn a_rejected_promotion_waits_for_a_person_to_reopen_it() {
     // One of them, for a page that only has how it begins.
     let one = read(&format!("requests/prod/{id}/comments?of=000002")).await;
     assert_eq!((one["comments"].as_array().map(Vec::len), &one["comments"][0]["text"]), (Some(1), &json!("To whom?")), "{one}");
+    // Both lead to where the review of what it brings has the name.
+    let all = read(&format!("requests/prod/{id}/comments")).await;
+    let request = &read(&review).await["request"];
+    let (from, to) = (request["from"].as_str().unwrap(), request["ns"].as_str().unwrap());
+    let (_, o) = api(&svc.url, &ada, "GET", &format!("/v1/compare?from={from}&to={to}&outline=0"), None).await;
+    let bye = o["names"].as_array().unwrap().iter().find(|n| n["name"] == "api.bye").unwrap();
+    for v in [&one, &all] {
+        assert_eq!(v["places"], json!([{ "name": "api.bye", "section": bye["section"] }]), "{v}");
+    }
     assert_eq!(say(&token("human:bob", "read", None), "comment", json!({ "text": "Hm" })).await.0, 403);
     assert_eq!(say(&token("agent:dev", "write", Some(vec!["dev".into()])), "comment", json!({ "text": "Hm" })).await.0, 403);
     assert_eq!(say(&ada, "reopen", json!({})).await.0, 400, "nobody rejected it");

@@ -275,14 +275,14 @@ pub struct ProjectService {
     fs_store: Arc<dyn ObjectStore>,
     /// The shared store's packs: what reads go through, and the pack endpoints.
     packs: Arc<PackHost>,
-    guarded: Arc<GuardedStore>,
+    pub(crate) guarded: Arc<GuardedStore>,
     setup_guard: Arc<GuardedStore>,
     pub(crate) envs: tokio::sync::Mutex<Environments>,
     /// The reader for `GET /v1/code/*`, made on first use. Never `envs`: that one is held through whole promotions.
     pub(crate) code: tokio::sync::Mutex<Option<Environments>>,
     /// Answers of `GET /v1/code/*` at a library release, kept because a release never changes (codeview.rs).
     pub(crate) code_answers: Share<Arc<String>>,
-    servers: Servers,
+    pub(crate) servers: Servers,
     writes: tokio::sync::broadcast::Sender<String>,
     stop: tokio::sync::watch::Sender<bool>,
     issued: Mutex<IndexMap<String, Issued>>,
@@ -698,7 +698,7 @@ impl ProjectService {
                 return Ok(json_res(401, &json!({ "error": { "code": "auth", "message": "missing or unknown token" } })));
             };
             if p.starts_with("/v1/deploy/") && method == "GET" {
-                return crate::deployview::handle(&self.guarded, &self.envs, &self.servers, &tok, p, &query).await;
+                return crate::deployview::handle(self, &tok, p, &query).await;
             }
             if p.starts_with("/v1/deploy/") && method == "POST" {
                 return crate::deployview::say(&self.guarded, &tok, p, &read_body(req).await?).await;

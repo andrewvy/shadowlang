@@ -111,7 +111,7 @@ async fn request(live: &mut Live, source: &str) -> Outline {
         wrote.push(Wrote::patch(cb, &id, &p).await);
     }
     let (before, after) = (cb.get_ns(&from).await.unwrap(), cb.get_ns(&to).await.unwrap());
-    Comparison::new(cb, before, after, &wrote).await.outline(cb, 1000, None).await
+    Comparison::new(cb, before, after, &wrote).await.outline(cb, 1000, None, None).await
 }
 
 fn entries(o: &Outline) -> Vec<String> {

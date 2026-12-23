@@ -212,6 +212,71 @@ async fn a_review_reads_an_outline_then_the_rest_a_few_names_at_a_time() {
     assert_eq!(call(&w, "no-such-token", "GET", "/v1/compare", None).await.0, 401);
 }
 
+/// So a page can load any part of itself without the names of the whole review.
+#[tokio::test]
+async fn a_part_of_a_review_says_where_the_names_it_mentions_are() {
+    let mut w = world().await;
+    let more = EditRequest {
+        source: Some("fn a.g(): Int { f() }\nfn a.h(): Int { a.g() + c() }\ntest big { f() > 10 }".into()),
+        author: "agent:a".into(),
+        intent: "More".into(),
+        ..Default::default()
+    };
+    w.cb.edit("ten", &more).await.unwrap();
+    let writer = w.writer.clone();
+    call(&w, &writer, "POST", "/v1/requests", Some(json!({ "source": "ten", "title": "Make f ten" }))).await;
+    let get = async |p: &str| {
+        let (s, v) = call(&w, &writer, "GET", p, None).await;
+        assert_eq!(s, 200, "{p}: {v}");
+        v
+    };
+    let v = get("/v1/requests/1?outline=0").await;
+    let sections = |v: &Value| v["names"].as_array().unwrap().iter().map(|n| (n["name"].clone(), n["section"].clone())).collect::<Vec<_>>();
+    let at = |xs: &[(&str, i32)]| xs.iter().map(|(n, s)| (json!(n), json!(s))).collect::<Vec<_>>();
+    assert_eq!(sections(&v), at(&[("f", 0), ("a.g", 1), ("a.h", 2), ("big", 3)]));
+    assert!(v.get("places").is_none(), "every name says where it is: {v}");
+    for (name, text) in [("a.h", "Why not `f`?"), ("f", "Ten it is")] {
+        let hash = v["names"].as_array().unwrap().iter().find(|n| n["name"] == name).unwrap()["after"].clone();
+        let (s, c) = call(&w, &writer, "POST", "/v1/requests/1/comment", Some(json!({ "text": text, "name": name, "hash": hash }))).await;
+        assert_eq!(s, 200, "{c}");
+    }
+
+    // One definition, with what was said about it. `c` only follows, so it has no section.
+    let own = |name: &str, section: i32| json!({ "name": name, "section": section });
+    let h = get("/v1/requests/1/names?of=a.h").await;
+    assert_eq!((&h["request"]["title"], &h["request"]["revision"], &h["change"]), (&json!("Make f ten"), &json!(1), &Value::Null), "{h}");
+    assert_eq!((h["names"].as_array().unwrap().len(), &h["names"][0]["name"]), (1, &json!("a.h")));
+    assert_eq!((h["comments"].as_array().unwrap().len(), &h["comments"][0]["text"]), (1, &json!("Why not `f`?")));
+    assert_eq!(h["places"], json!([own("a.g", 1), own("a.h", 2), own("f", 0)]));
+    // The conversation, as the outline has it; then one comment, and the checks.
+    let (v, talk) = (get("/v1/requests/1?outline=0").await, get("/v1/requests/1/comments").await);
+    for k in ["comments", "changes", "moreComments", "moreChanges"] {
+        assert_eq!(talk[k], v[k], "{k}");
+    }
+    assert_eq!((&talk["request"]["revisions"], &talk["places"]), (&v["request"]["revisions"], &json!([own("a.h", 2), own("f", 0)])));
+    let one = get(&format!("/v1/requests/1/comments?of={}", v["comments"][1]["id"].as_str().unwrap())).await;
+    assert_eq!((one["comments"].as_array().unwrap().len(), &one["places"]), (1, &json!([own("f", 0)])));
+    let checks = get("/v1/requests/1/checks").await;
+    assert_eq!((&checks["checks"]["failing"][0]["name"], &checks["places"]), (&json!("big"), &json!([own("big", 3)])), "{checks}");
+
+    // The review of one change has sections of its own, and leads to the rest in that of all.
+    let change = v["changes"].as_array().unwrap().iter().find(|c| c["intent"] == "More").unwrap()["id"].as_str().unwrap();
+    let whole = json!({ "name": "f", "section": 0, "whole": true });
+    let part = get(&format!("/v1/requests/1?outline=0&change={change}")).await;
+    assert_eq!((sections(&part), &part["all"]), (at(&[("a.g", 0), ("a.h", 1), ("big", 2)]), &json!(4)), "{part}");
+    assert_eq!((&part["places"], &part["change"]), (&json!([whole]), &json!(change)));
+    let h = get(&format!("/v1/requests/1/names?of=a.h&change={change}")).await;
+    assert_eq!((&h["places"], &h["change"]), (&json!([own("a.g", 0), own("a.h", 1), whole]), &json!(change)));
+    // An id that is none of its changes asks for all of it.
+    let all = get("/v1/requests/1?outline=0&change=nope").await;
+    assert_eq!((sections(&all).len(), all.get("all"), all.get("change")), (4, None, None));
+
+    // The same between two versions.
+    let (main, ten) = (w.cb.ns_hash_of("main").await.unwrap(), w.cb.ns_hash_of("ten").await.unwrap());
+    let d = get(&format!("/v1/compare/names?from={main}&to={ten}&of=a.h")).await;
+    assert_eq!((&d["names"][0]["name"], &d["places"]), (&json!("a.h"), &json!([own("a.g", 1), own("a.h", 2)])), "{d}");
+}
+
 #[tokio::test]
 async fn a_request_links_the_names_people_write_and_says_where_it_is_served() {
     let w = world().await;
@@ -309,7 +374,6 @@ async fn a_request_with_a_very_long_conversation_still_fits_a_page() {
     let (s, c) = get("/v1/requests/1/comments?of=000021,nope").await;
     assert_eq!((s, c["comments"].as_array().map(Vec::len)), (200, Some(1)), "{c}");
     assert!(c["comments"][0]["text"].as_str().unwrap().chars().count() > 3000 && c["comments"][0]["doc"][0]["spans"][1]["to"] == "f", "{c}");
-    assert_eq!(get("/v1/requests/1/comments").await.0, 400);
     // A list says what each is, not all it says.
     let (_, l) = get("/v1/requests?state=all").await;
     assert!(l["requests"][0]["title"] == "Make f ten" && l["requests"][0].get("description").is_none(), "{l}");
