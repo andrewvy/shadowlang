@@ -136,9 +136,20 @@ pub fn escape_attr(s: &str) -> String {
     out
 }
 
+/// Unicode takes a `>` with this mark after it for one character, `≯`. A text may begin with it,
+/// right after the `>` of a tag, and normalizing the page (every Text is) would leave the tag open.
+const STROKE: char = '\u{338}';
+
 /// Append `s` escaped, in one pass: `&`, `<` and `>`, and in an attribute also `"` and `'`.
 /// Text with nothing to escape is copied as it is.
 fn push_escaped(out: &mut String, s: &str, attr: bool) {
+    let s = match s.strip_prefix(STROKE) {
+        Some(rest) if !attr => {
+            out.push_str("&#824;");
+            rest
+        }
+        _ => s,
+    };
     let special = |b: u8| matches!(b, b'&' | b'<' | b'>') || (attr && matches!(b, b'"' | b'\''));
     let mut from = 0;
     for (i, b) in s.bytes().enumerate() {
@@ -296,6 +307,10 @@ pub fn render_html(n: &Value) -> String {
                     // <style> is raw text to the browser: entities are not decoded there, and only `</style` can end it.
                     if parent == "style" {
                         let mut from = 0;
+                        if s.starts_with(STROKE) {
+                            out.push_str("\\338 ");
+                            from = STROKE.len_utf8();
+                        }
                         for (i, b) in s.bytes().enumerate() {
                             if b == b'<' {
                                 out.push_str(&s[from..i]);
@@ -497,6 +512,20 @@ mod escape_tests {
         }
         for s in ["href", "HREF", "Data-X", "onClick", "ÉCOLE"] {
             assert_eq!(lower(s), s.to_lowercase());
+        }
+    }
+
+    #[test]
+    fn normalizing_a_page_leaves_its_tags_alone() {
+        let shown = |tag: &str, text: &str| {
+            let (attrs, children) = (Value::list(vec![]), Value::list(vec![html(Value::text(text))]));
+            let e = element(tag, attrs.as_list().unwrap(), children.as_list().unwrap()).ok().unwrap();
+            render_html(e.field("n").unwrap())
+        };
+        assert_eq!(shown("p", "\u{338}a > b"), "<p>&#824;a &gt; b</p>");
+        assert_eq!(shown("style", "\u{338}a<"), "<style>\\338 a\\3C </style>");
+        for page in [shown("p", "\u{338}"), shown("style", "\u{338}"), page_start("\u{338}a")] {
+            assert_eq!(Value::text(&page).as_str(), Some(&*page), "a Text is always normalized");
         }
     }
 }
