@@ -5,13 +5,14 @@
 use crate::hubaccount::{client, enc, green, hub_api, hub_session, project_of, red, server_name};
 use crate::hublink::list;
 use crate::servers::{self, Server, Wanted};
+use crate::term::version;
 use crate::workspace::{DEV_ENV, R, err, err_help, workspace_root};
-use crate::{Args, env_key_path, format, joining, out};
+use crate::{Args, env_key_path, joining, out};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use shadow_core::short_hash;
+use shadow_deploy::look::{Look, table};
 use shadow_deploy::secrets::key_opens;
-use shadow_deploy::util::{count, now_ms, parse_iso};
+use shadow_deploy::util::now_ms;
 use shadow_server::HEALTH_PATH;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
@@ -447,7 +448,7 @@ async fn ls(a: &Args) -> R<u8> {
                 None => "is getting a newer one ready".into(),
             };
             old = old || s.is_too_old();
-            let runs = s.ns.as_deref().map(short_hash).unwrap_or_default();
+            let runs = s.ns.as_deref().map(version).unwrap_or_default();
             rows.push(vec![s.name.clone(), env.clone(), runs, s.at.clone().unwrap_or_default(), note]);
         }
         all.extend(run.as_array().into_iter().flatten().map(|s| with(s, json!({ "env": env, "running": true }))));
@@ -458,12 +459,12 @@ async fn ls(a: &Args) -> R<u8> {
             }
             named.push(&t.principal);
             let name = t.name();
-            let seen = t.last_used.as_deref().and_then(parse_iso).map(|at| format!("last seen {}", ago(now_ms() - at)));
+            let seen = t.last_used.as_deref().map(|at| format!("last seen {}", Look::default().ago(at)));
             rows.push(vec![name.into(), env.clone(), String::new(), String::new(), seen.unwrap_or_else(|| "never seen".into())]);
             all.push(json!({ "name": name, "by": t.principal, "env": env, "running": false, "lastSeen": t.last_used }));
         }
     }
-    let mut text = if rows.is_empty() { format!("{} has no server. `shadow hub server add` adds one.", p.slug) } else { format::table(&rows) };
+    let mut text = if rows.is_empty() { format!("{} has no server. `shadow hub server add` adds one.", p.slug) } else { table(&rows) };
     if old {
         text += &format!(
             "\n\n`shadow hub server update <user@host>` brings a server's shadow up to date, and so does this line on it:\n\n  curl -fsSL {INSTALLER} | sh -s -- update"
@@ -477,17 +478,6 @@ fn with(a: &Value, more: Value) -> Value {
     let mut all = a.as_object().cloned().unwrap_or_default();
     all.extend(more.as_object().cloned().unwrap_or_default());
     Value::Object(all)
-}
-
-/// `5 minutes ago`, for this many milliseconds.
-fn ago(ms: i64) -> String {
-    let minutes = (ms / 60_000).max(1);
-    let (n, unit) = match minutes {
-        0..=119 => (minutes, "minute"),
-        120..=2879 => (minutes / 60, "hour"),
-        _ => (minutes / 1440, "day"),
-    };
-    format!("{} ago", count(n, unit))
 }
 
 async fn rm(a: &Args, name: &str) -> R<u8> {

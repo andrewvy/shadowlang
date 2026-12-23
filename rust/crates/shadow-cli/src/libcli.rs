@@ -2,10 +2,11 @@
 //! Every subcommand takes --json.
 
 use crate::format::format_edit;
+use crate::term::{look, stderr_color};
 use crate::workspace::{R, Workspace, err_help};
-use crate::{Args, out, stderr_color, to_v};
+use crate::{Args, out, to_v};
 use serde_json::{Map, Value, json};
-use shadow_codebase::{EditResult, NsMap, PatchOp, libs_of};
+use shadow_codebase::{EditResult, NsMap, libs_of};
 use shadow_core::ast::Def;
 use shadow_core::error::{Help, ShadowError};
 use shadow_core::hash::short_hash;
@@ -230,22 +231,6 @@ impl HubRegistry {
     }
 }
 
-/// An edit summary without the hundreds of mounted names a library brings.
-fn format_edit_short(r: &EditResult) -> String {
-    let name_of = |o: &PatchOp| -> Option<String> {
-        match o {
-            PatchOp::Add { name, .. } | PatchOp::Replace { name, .. } | PatchOp::Propagate { name, .. } | PatchOp::Delete { name, .. } => Some(name.clone()),
-            PatchOp::Rename { .. } | PatchOp::Open { .. } | PatchOp::Close { .. } => None,
-        }
-    };
-    let names: Vec<String> = r.ops.iter().filter_map(name_of).collect();
-    let mounted = |n: &str| n.find('.').is_some_and(|i| names.iter().any(|m| m == &n[..i]));
-    let ops: Vec<PatchOp> = r.ops.iter().filter(|o| name_of(o).is_none_or(|n| !mounted(&n))).cloned().collect();
-    let hidden = r.ops.len() - ops.len();
-    let text = format_edit(&EditResult { ops, ..r.clone() });
-    if hidden > 0 { format!("{text}\n  ({hidden} library name{} mounted, moved or unmounted)", if hidden == 1 { "" } else { "s" }) } else { text }
-}
-
 /// Warn of what an edit of the library `alias` found, as `shadow edit` does.
 fn warn(alias: &str, r: &EditResult) {
     if !r.warnings.is_empty() {
@@ -350,7 +335,7 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
         _ => registry,
     };
     let flag = |k: &str| a.flag(k);
-    let identity = ws.identity.clone();
+    let (identity, look) = (ws.identity.clone(), look(ws));
     let cb = &mut ws.envs.cb;
     match sub {
         None | Some("ls") => {
@@ -428,7 +413,8 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
             if v.release.0["docs"].is_string() {
                 lines.push(format!("  read its docs: shadow doc {}", r.alias));
             }
-            lines.push(r.also.iter().map(|a| format!("{a}\n")).collect::<String>() + &format_edit_short(&r.edit));
+            lines.extend(r.also.iter().map(ToString::to_string));
+            lines.push(format_edit(cb, &look, branch, arg, &r.edit).await?);
             let text = lines.join("\n");
             out(
                 json,
@@ -574,7 +560,7 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
                 Some(e) => {
                     let mut lines = vec![head(&plan)];
                     lines.extend(diff_lines(&plan.diff));
-                    lines.push(format_edit_short(e));
+                    lines.push(format_edit(cb, &look, branch, arg, e).await?);
                     lines.join("\n")
                 }
                 None => format!("{arg} is already at {}", plan.to.release.version()),
@@ -592,7 +578,7 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
         Some("remove") => {
             let Some(arg) = arg else { return Err(usage("`shadow lib remove` needs the alias of a pinned library")) };
             let r = remove_library(cb, branch, &identity, arg).await?;
-            out(json, &format!("removed {arg}\n{}", format_edit_short(&r)), to_v(&r));
+            out(json, &format!("removed {arg}\n{}", format_edit(cb, &look, branch, arg, &r).await?), to_v(&r));
             Ok(0)
         }
         Some("test") => {

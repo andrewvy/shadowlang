@@ -11,6 +11,7 @@ pub mod hub;
 pub mod jobs;
 pub mod keys;
 pub mod lineage;
+pub mod look;
 pub mod platform;
 pub mod propose;
 pub mod records;

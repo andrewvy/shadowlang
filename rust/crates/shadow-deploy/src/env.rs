@@ -15,6 +15,7 @@ use crate::hub::verify_hub;
 use crate::jobs::{self, Runs};
 use crate::keys::{Keyring, Sign, published_key};
 use crate::lineage::{self, Moves};
+use crate::look::Look;
 use crate::records::*;
 use crate::review::{called, data_lines, lowered_line, served};
 use crate::trust::{EnvRule, NS_APPROVE, Signature, Trust, parse_signature, signed_bytes};
@@ -136,9 +137,9 @@ impl Promoted {
     }
 
     /// What it did, in one line.
-    pub fn did(&self) -> String {
-        let (env, version) = (&self.record.env, short_hash(self.record.ns.as_deref().unwrap_or_default()));
-        if self.changed() { format!("promoted: {env} now serves {version}") } else { format!("{env} serves {version} already: nothing to promote") }
+    pub fn did(&self, look: &Look) -> String {
+        let (env, version) = (&self.record.env, look.bold_version(self.record.ns.as_deref().unwrap_or_default()));
+        if self.changed() { look.done(&format!("{env} is now {version}")) } else { format!("{env} is on {version} already: nothing to promote") }
     }
 }
 
@@ -1947,10 +1948,21 @@ impl Environments {
         }
     }
 
-    /// The version that a branch is at, or this one by its hash, and the conflicts that the branch
-    /// holds: what to check or promote (see `PromoteOptions::held`).
+    /// The version that a branch is at or an environment serves, or one by its hash, the first
+    /// digits of that or its name; and the conflicts that the branch holds: what to check or
+    /// promote (see `PromoteOptions::held`).
     pub async fn version_of(&mut self, from: &str) -> Result<(String, Vec<Held>)> {
-        let ns = self.cb.ns_hash_of(from).await?;
+        let ns = match self.cb.ns_hash_of(from).await {
+            Err(e) if e.code == "missing" => {
+                if let Ok(Some((cur, _))) = self.get(from).await
+                    && let Some(ns) = &cur.ns
+                {
+                    return Ok((ns.clone(), vec![]));
+                }
+                return Ok((self.meant(from).await?.ok_or(e)?, vec![]));
+            }
+            ns => ns?,
+        };
         let held = if ns == from { vec![] } else { self.cb.held(from).await? };
         Ok((ns, held))
     }
@@ -2831,6 +2843,12 @@ impl Environments {
     /// None: the one served just before). Nothing to build or load. The versions it leaves are
     /// kept in the record, so the environment can go forward to them again ([Self::forward_version]).
     pub async fn rollback(&mut self, env: &str, to: Option<&str>, signer: &str, responsible: Option<&str>) -> Result<EnvRecord> {
+        // A Hub of before versions had names knows one by its hash alone.
+        let whole = match to {
+            Some(to) if self.remote.is_some() => self.get(env).await?.and_then(|(cur, _)| Some(cur.history[find_version(&cur.history, to).ok()??].clone())),
+            _ => None,
+        };
+        let to = whole.as_deref().or(to);
         // A call of its own when it names a version: a Hub that can't go to one refuses it,
         // rather than rolling back to the version before.
         let (op, body) = match to {

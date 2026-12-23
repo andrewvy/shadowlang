@@ -2,10 +2,10 @@
 
 use crate::hubaccount::page;
 use crate::hublink::list;
+use crate::term::version;
 use crate::workspace::{DEV_ENV, Workspace};
 use serde::Deserialize;
 use serde_json::Value;
-use shadow_core::short_hash;
 use shadow_deploy::records::EnvRecord;
 use shadow_store::http::encode_component;
 use std::time::{Duration, Instant};
@@ -74,7 +74,7 @@ impl Server {
         Some(match &self.ns {
             None => format!("serves nothing yet: {why}"),
             on if *on == r.ns => format!("goes on without the last change to {}: {why}", r.env),
-            Some(on) => format!("stays on {}: {why}", short_hash(on)),
+            Some(on) => format!("stays on {}: {why}", version(on)),
         })
     }
 

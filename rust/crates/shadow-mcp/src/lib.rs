@@ -19,6 +19,7 @@ use shadow_core::short_hash;
 use shadow_deploy::Keyring;
 use shadow_deploy::comments::{self, About, Comment};
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
+use shadow_deploy::look::Look;
 use shadow_deploy::requests;
 use shadow_deploy::review::format_evidence;
 use shadow_deploy::waiting::Waiting;
@@ -867,7 +868,10 @@ async fn shadow_request_promotion(ws: &mut Workspace, a: &Map<String, Value>) ->
         None => {
             let (ns, held) = ws.envs.version_of(opt(a, "branch").as_deref().unwrap_or("main")).await?;
             let opts = PromoteOptions { one_way: truthy(a.get("oneWay")), grant, held, ..Default::default() };
-            ws.envs.promote(&env, &ns, &who, opts).await.map(|r| if r.changed() { format!("{}\n{}", format_evidence(&r.evidence), r.did()) } else { r.did() })
+            ws.envs
+                .promote(&env, &ns, &who, opts)
+                .await
+                .map(|r| if r.changed() { format!("{}\n{}", format_evidence(&r.evidence), r.did(&Look::default())) } else { r.did(&Look::default()) })
         }
     };
     match done {

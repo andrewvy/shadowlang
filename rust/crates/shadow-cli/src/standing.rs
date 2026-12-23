@@ -1,29 +1,140 @@
-//! `shadow env ls` and `shadow branches`: what each environment serves and each branch has, and how
-//! far that is from `main`, or from the branch that `--on` names.
+//! `shadow log`, `shadow env ls` and `shadow branches`: a branch's changes with the environments
+//! beside them, what each environment serves and each branch has, and how far that is from `main`,
+//! or from the branch that `--on` names.
 
-use crate::format::table;
-use crate::out;
+use crate::term::look;
 use crate::workspace::{R, Workspace, err};
-use serde_json::json;
-use shadow_core::short_hash;
-use shadow_deploy::lineage::{MAX_LINE, Place};
+use crate::{out, to_v};
+use serde_json::{Value, json};
+use shadow_deploy::lineage::{Lined, MAX_LINE, Place, Said};
+use shadow_deploy::look::{Look, cut, fit, table, width, widths};
+use shadow_deploy::requests::number_of;
+use std::collections::HashSet;
+
+/// A branch's newest changes, each with the version that it made. An environment is beside the
+/// newest change that it has.
+pub(crate) async fn log(ws: &mut Workspace, branch: &str, limit: usize, json: bool) -> R<u8> {
+    beside(ws, Some(branch)).await?;
+    if json {
+        let all = ws.envs.cb.log(branch, limit).await?;
+        out(json, "", to_v(&all));
+        return Ok(0);
+    }
+    let line = ws.envs.line(branch, limit).await?;
+    out(json, &drawn(&look(ws), branch, limit, &line), Value::Null);
+    Ok(0)
+}
+
+/// A change on the line, or one that an environment has besides.
+struct Row<'a> {
+    /// How many changes were left out before it.
+    skipped: usize,
+    /// The branch and the environments that have it as their newest.
+    beside: String,
+    dot: String,
+    said: &'a Said,
+    /// The branch it is on, when that is another.
+    on: String,
+    ns: &'a str,
+}
+
+fn drawn(look: &Look, branch: &str, limit: usize, line: &Lined) -> String {
+    if line.changes.is_empty() {
+        return format!("{branch} has no changes yet");
+    }
+    // Many environments on one change still leave room for what the changes do.
+    const BESIDE: usize = 28;
+    let label = |names: Vec<String>| look.bold(&fit(&names, BESIDE));
+    let mut rows = vec![];
+    for (i, c) in line.changes.iter().enumerate() {
+        let mut skipped = c.skipped;
+        let (here, off): (Vec<_>, Vec<_>) = line.envs.iter().filter(|(_, x)| x.at.as_ref() == Some(&c.id)).partition(|(_, x)| x.ahead == Some(0));
+        // Environments that have changes of their own, beside the newest that they share with the line.
+        let mut versions = HashSet::new();
+        for (_, x) in &off {
+            if let (Some(ns), Some(said)) = (&x.ns, &x.newest)
+                && versions.insert(ns)
+            {
+                let same = off.iter().filter(|(_, y)| y.ns.as_ref() == Some(ns)).map(|(env, _)| env.clone());
+                let ahead = x.ahead.map(|n| format!(", {n} ahead")).unwrap_or_default();
+                let on = x.branch.as_deref().map(|b| look.dim(&format!("{b}{ahead}"))).unwrap_or_default();
+                let dot = format!("{} {}", look.dim("│"), look.cyan("●"));
+                rows.push(Row { skipped: std::mem::take(&mut skipped), beside: label(same.collect()), dot, said, on, ns });
+            }
+        }
+        let first = (i == 0).then(|| branch.to_string());
+        let beside = label(first.into_iter().chain(here.iter().map(|(env, _)| env.clone())).collect());
+        let dot = if here.is_empty() { look.dim("○") } else { look.cyan("●") };
+        rows.push(Row { skipped, beside, dot, said: &c.said, on: String::new(), ns: &c.ns });
+    }
+    let mut lines = laid_out(look, &rows);
+    if line.more {
+        // A Hub draws no more than these of it.
+        let whole = if limit < MAX_LINE { "" } else { " --json" };
+        lines.push(look.dim(&format!("older ones: --limit {}{whole}", limit * 2)));
+    }
+    let lost = line.envs.iter().filter(|(_, x)| x.ns.is_some() && x.at.is_none());
+    lines.extend(lost.map(|(env, x)| look.dim(&format!("{env} is {}", stands(x, branch)))));
+    lines.join("\n")
+}
+
+/// The rows as wide as the terminal. A narrow one gets them without who made each change, then
+/// without when, before a title is cut to less than what tells it from the others.
+fn laid_out(look: &Look, rows: &[Row]) -> Vec<String> {
+    const TELLING: usize = 32;
+    let tail = |r: &Row| {
+        let number = number_of(&r.said.intent).map(|n| format!(" {}", look.dim(n))).unwrap_or_default();
+        if r.on.is_empty() { number } else { format!("{number}  {}", r.on) }
+    };
+    let taken = |cells: &[Vec<String>]| widths(cells).iter().filter(|w| **w > 0).map(|w| w + 2).sum::<usize>();
+    let before: Vec<Vec<String>> = rows.iter().map(|r| vec![r.beside.clone(), r.dot.clone()]).collect();
+    let made = |r: &Row| vec![look.dim(&look.who(&r.said.author)), look.dim(&look.ago(&r.said.time)), look.version(r.ns)];
+    let mut after: Vec<Vec<String>> = rows.iter().map(made).collect();
+    let mut room = usize::MAX;
+    if let Some(columns) = look.columns {
+        let longest = rows.iter().map(|r| width(r.said.title()) + width(&tail(r))).max().unwrap_or(0);
+        let left = |after: &[Vec<String>]| columns.saturating_sub(taken(&before) + taken(after));
+        for i in 0..2 {
+            if left(&after) < longest.min(TELLING) {
+                after.iter_mut().for_each(|r| r[i].clear());
+            }
+        }
+        room = left(&after);
+    }
+    let row = |((r, mut cells), after): ((&Row, Vec<String>), Vec<String>)| {
+        let tail = tail(r);
+        cells.push(cut(r.said.title(), room.saturating_sub(width(&tail)).max(TELLING / 2)) + &tail);
+        cells.extend(after);
+        cells
+    };
+    let cells: Vec<Vec<String>> = rows.iter().zip(before).zip(after).map(row).collect();
+    let to_dot = widths(&cells).first().filter(|w| **w > 0).map_or(0, |w| w + 2);
+    let mut lines = vec![];
+    for (r, line) in rows.iter().zip(table(&cells).lines()) {
+        if r.skipped > 0 {
+            lines.push(format!("{}{}", " ".repeat(to_dot), look.dim(&format!("┆  {} more", r.skipped))));
+        }
+        lines.push(line.to_string());
+    }
+    lines
+}
 
 /// Every environment: the version it serves, the branch that has it, how far that is behind, and
 /// what its newest change does.
 pub(crate) async fn environments(ws: &mut Workspace, on: Option<&str>, json: bool) -> R<u8> {
-    let branch = beside(ws, on).await?;
+    let (look, branch) = (look(ws), beside(ws, on).await?);
     let all = ws.envs.places(branch).await?;
     let trust = ws.envs.trust().await?;
     let strict = |env: &str| trust.as_ref().is_some_and(|t| t.rule(env).is_some());
     let row = |(env, x): &(String, Place)| match &x.ns {
-        Some(ns) => vec![env.clone(), short_hash(ns), stands(x, branch), if strict(env) { "strict".into() } else { String::new() }, change(x)],
-        None => vec![env.clone(), "nothing yet".into()],
+        Some(ns) => vec![look.bold(env), look.version(ns), stands(x, branch), if strict(env) { "strict".into() } else { String::new() }],
+        None => vec![look.bold(env), "nothing yet".into()],
     };
-    let rows: Vec<Vec<String>> = all.iter().map(row).collect();
-    let data = all
-        .iter()
-        .map(|(env, x)| json!({ "env": env, "ns": x.ns, "strict": strict(env), "branch": x.branch, "ahead": x.ahead, "behind": x.behind, "change": x.change }));
-    out(json, &if rows.is_empty() { "(no environments)".into() } else { table(&rows) }, data.collect());
+    let data = all.iter().map(
+        |(env, x)| json!({ "env": env, "ns": x.ns, "strict": strict(env), "branch": x.branch, "ahead": x.ahead, "behind": x.behind, "change": x.change() }),
+    );
+    let text = if all.is_empty() { "(no environments)".into() } else { with_changes(&look, all.iter().map(row).collect(), &all) };
+    out(json, &text, data.collect());
     Ok(0)
 }
 
@@ -31,12 +142,13 @@ pub(crate) async fn environments(ws: &mut Workspace, on: Option<&str>, json: boo
 pub(crate) async fn of(ws: &mut Workspace, env: &str, on: Option<&str>) -> R<Option<String>> {
     let branch = beside(ws, on).await?;
     let place = ws.envs.places(branch).await?.into_iter().find(|(e, _)| e == env).map(|(_, x)| x);
-    Ok(place.map(|x| [stands(&x, branch), change(&x)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(": ")))
+    let said = |x: Place| [stands(&x, branch), x.change().map(|c| cut(c, WIDE)).unwrap_or_default()];
+    Ok(place.map(|x| said(x).into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(": ")))
 }
 
 /// Every branch: what it has now, and how far that is from `branch`, which comes first.
 pub(crate) async fn branches(ws: &mut Workspace, on: Option<&str>, json: bool) -> R<u8> {
-    let branch = beside(ws, on).await?;
+    let (look, branch) = (look(ws), beside(ws, on).await?);
     let all = ws.envs.branch_places(branch).await?;
     let row = |(b, x): &(String, Place)| {
         let stands = match x.ahead {
@@ -44,11 +156,10 @@ pub(crate) async fn branches(ws: &mut Workspace, on: Option<&str>, json: bool) -
             Some(0) => format!("{branch} has all of it"),
             _ => x.stands().unwrap_or_default(),
         };
-        vec![b.clone(), x.ns.as_deref().map(short_hash).unwrap_or_default(), stands, change(x)]
+        vec![look.bold(b), x.ns.as_deref().map(|ns| look.version(ns)).unwrap_or_default(), stands]
     };
-    let rows: Vec<Vec<String>> = all.iter().map(row).collect();
-    let data = all.iter().map(|(b, x)| json!({ "branch": b, "ns": x.ns, "ahead": x.ahead, "behind": x.behind, "change": x.change }));
-    out(json, &table(&rows), data.collect());
+    let data = all.iter().map(|(b, x)| json!({ "branch": b, "ns": x.ns, "ahead": x.ahead, "behind": x.behind, "change": x.change() }));
+    out(json, &with_changes(&look, all.iter().map(row).collect(), &all), data.collect());
     Ok(0)
 }
 
@@ -72,12 +183,16 @@ fn stands(x: &Place, branch: &str) -> String {
     }
 }
 
-/// What the newest change does, to recognize it by.
-fn change(x: &Place) -> String {
-    const WIDE: usize = 60;
-    let said = x.change.as_deref().unwrap_or_default();
-    match said.char_indices().nth(WIDE) {
-        Some((at, _)) => format!("{}…", said[..at].trim_end()),
-        None => said.into(),
+/// Columns for what the newest change does, to recognize it by.
+const WIDE: usize = 60;
+
+/// These rows as a table, with what the newest change of each does at their end, in what the
+/// terminal has left for that.
+fn with_changes(look: &Look, mut rows: Vec<Vec<String>>, all: &[(String, Place)]) -> String {
+    let before: usize = widths(&rows).iter().filter(|w| **w > 0).map(|w| w + 2).sum();
+    let room = look.columns.map_or(WIDE, |c| c.saturating_sub(before).clamp(WIDE / 3, WIDE));
+    for (row, (_, x)) in rows.iter_mut().zip(all) {
+        row.extend(x.change().map(|c| cut(c, room)));
     }
+    table(&rows)
 }

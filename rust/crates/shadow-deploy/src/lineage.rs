@@ -7,15 +7,16 @@
 //! nothing `main` lacks, and one that took in `main`'s newer changes is not behind them. Only
 //! the patches since the two parted are read.
 
-use crate::Result;
 use crate::compare::History;
 use crate::env::Environments;
-use crate::records::PendingRequest;
+use crate::records::{PendingRequest, find_version};
 use crate::requests::title_of;
+use crate::{Result, err};
 use futures::future::join_all;
-use serde::Serialize;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use shadow_codebase::{BranchPtr, Codebase, PatchObj};
+use shadow_core::version::is_name;
 use shadow_store::PARALLEL_READS;
 use shadow_store::http::encode_component;
 use std::collections::{HashMap, HashSet};
@@ -111,6 +112,18 @@ impl Line {
             }
             i += 1;
         }
+    }
+
+    /// The changes that a list of the first `room` shows, each with how many it leaves out before
+    /// it: one further back that some version stands on is there as well. And whether there are
+    /// older ones than the last.
+    pub fn shown(&self, stands: &HashMap<String, Stand>, room: usize) -> (Vec<(usize, &Step)>, bool) {
+        let mut at: Vec<usize> = (0..self.steps.len().min(room)).chain(stands.values().filter_map(|s| s.at)).collect();
+        at.sort_unstable();
+        at.dedup();
+        let skipped = |i: usize| at[i] - if i == 0 { 0 } else { at[i - 1] + 1 };
+        let more = self.more() || at.last().is_some_and(|last| last + 1 < self.steps.len());
+        ((0..at.len()).map(|i| (skipped(i), &self.steps[at[i]])).collect(), more)
     }
 
     /// Where a branch with these patches of its own stands, once it parted from the line at `fork`.
@@ -318,29 +331,79 @@ pub fn said(some: &[Step]) -> Vec<Value> {
     some.iter().map(|(_, p)| json!({ "author": p.author, "intent": p.intent, "time": p.time })).collect()
 }
 
+/// Whether someone may mean a version by this: its name, or the first digits of its hash.
+fn names_a_version(said: &str) -> bool {
+    let digits = said.trim_start_matches('#');
+    is_name(said) || (digits.len() >= 4 && digits.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// What a change says: who made it, what for and when.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct Said {
+    pub author: String,
+    pub intent: String,
+    pub time: String,
+}
+
+impl Said {
+    fn of(p: &PatchObj) -> Said {
+        Said { author: p.author.clone(), intent: p.intent.clone(), time: p.time.clone() }
+    }
+
+    /// What it does, in a line.
+    pub fn title(&self) -> &str {
+        title_of(&self.intent)
+    }
+}
+
+/// A change of a branch, as a list of them shows it.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Shown {
+    pub id: String,
+    /// The version that it made.
+    pub ns: String,
+    #[serde(flatten)]
+    pub said: Said,
+    /// How many changes the list leaves out right before it.
+    #[serde(default)]
+    pub skipped: usize,
+}
+
+/// A branch's changes, newest first, and every environment beside them, by name.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Lined {
+    pub changes: Vec<Shown>,
+    /// Whether there are older ones than the last.
+    pub more: bool,
+    pub envs: Vec<(String, Place)>,
+}
+
 /// Where an environment or a branch stands beside a line, as a list shows it.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Place {
     /// The version that the environment serves, or that the branch has. None: nothing yet.
     pub ns: Option<String>,
     /// The branch that has it, as in [`Stand`].
     pub branch: Option<String>,
+    /// The id of the line's newest change up to which it has everything.
+    pub at: Option<String>,
     /// How many changes it has that the line lacks.
     pub ahead: Option<usize>,
     /// How many of the line's it lacks.
     pub behind: Option<usize>,
-    /// What the newest change it has does.
-    pub change: Option<String>,
+    /// The newest change it has.
+    pub newest: Option<Said>,
 }
 
 impl Place {
-    fn new(ns: &str, s: &Stand, newest: Option<&PatchObj>) -> Place {
+    fn new(ns: &str, line: &Line, s: &Stand, newest: Option<&PatchObj>) -> Place {
         Place {
             ns: Some(ns.into()),
             branch: s.branch.clone(),
+            at: s.at.and_then(|i| line.steps.get(i)).map(|(id, _)| id.clone()),
             ahead: s.ahead.as_ref().map(Vec::len),
             behind: s.behind(),
-            change: newest.map(|p| title_of(&p.intent).to_string()),
+            newest: newest.map(Said::of),
         }
     }
 
@@ -351,9 +414,10 @@ impl Place {
         Place {
             ns: text("ns"),
             branch: text("branch"),
+            at: text("at"),
             ahead: many("ahead"),
             behind: many("behind"),
-            change: newest.and_then(|c| c["intent"].as_str()).map(|i| title_of(i).to_string()),
+            newest: newest.and_then(|c| Said::deserialize(c).ok()),
         }
     }
 
@@ -363,15 +427,24 @@ impl Place {
         let how: Vec<String> = some(self.ahead?, "ahead").into_iter().chain(some(self.behind?, "behind")).collect();
         Some(if how.is_empty() { "up to date".into() } else { how.join(", ") })
     }
+
+    /// What the newest change it has does, in a line.
+    pub fn change(&self) -> Option<&str> {
+        self.newest.as_ref().map(Said::title)
+    }
 }
 
 impl Environments {
-    /// Where every environment stands beside `branch`, by name.
-    pub async fn places(&mut self, branch: &str) -> Result<Vec<(String, Place)>> {
-        if let Some(v) = self.line_of(branch, "").await {
+    /// The newest `room` changes of a branch, and where every environment stands beside them.
+    pub async fn line(&mut self, branch: &str, room: usize) -> Result<Lined> {
+        if let Some(v) = self.line_of(branch, room, "").await {
             let list = |k: &str| v[k].as_array().map(Vec::as_slice).unwrap_or_default();
             let newest = |e: &Value| e["changes"].get(0).cloned().or_else(|| list("changes").iter().find(|c| c["id"] == e["at"]).cloned());
-            return Ok(list("envs").iter().filter_map(|e| Some((e["env"].as_str()?.into(), Place::told(e, newest(e).as_ref())))).collect());
+            return Ok(Lined {
+                changes: list("changes").iter().filter_map(|c| Shown::deserialize(c).ok()).collect(),
+                more: v["more"] == true,
+                envs: list("envs").iter().filter_map(|e| Some((e["env"].as_str()?.into(), Place::told(e, newest(e).as_ref())))).collect(),
+            });
         }
         let mut served = vec![];
         for env in self.list().await? {
@@ -379,33 +452,44 @@ impl Environments {
                 served.push((env, rec.ns.clone().filter(|ns| !ns.is_empty())));
             }
         }
-        let mut line = Line::new(branch, self.cb.get_branch(branch).await?.and_then(|(ptr, _)| ptr.head));
+        let (mut past, mut line) = (History::default(), Line::new(branch, self.cb.get_branch(branch).await?.and_then(|(ptr, _)| ptr.head)));
+        line.read(&self.cb, &mut past, room).await;
         let versions: Vec<String> = served.iter().filter_map(|(_, ns)| ns.clone()).collect::<HashSet<_>>().into_iter().collect();
-        let on = stands(&self.cb, &mut History::default(), &mut line, &versions).await?;
+        let on = stands(&self.cb, &mut past, &mut line, &versions).await?;
         let place = |ns: &String| {
             let s = &on[ns];
             let newest = s.ahead.iter().flatten().next().or(s.at.and_then(|i| line.steps.get(i)));
-            Place::new(ns, s, newest.map(|(_, p)| &**p))
+            Place::new(ns, &line, s, newest.map(|(_, p)| &**p))
         };
-        Ok(served.into_iter().map(|(env, ns)| (env, ns.as_ref().map(place).unwrap_or_default())).collect())
+        let (changes, more) = line.shown(&on, room);
+        Ok(Lined {
+            changes: changes.into_iter().map(|(skipped, (id, p))| Shown { id: id.clone(), ns: p.result.clone(), said: Said::of(p), skipped }).collect(),
+            more,
+            envs: served.into_iter().map(|(env, ns)| (env, ns.as_ref().map(place).unwrap_or_default())).collect(),
+        })
+    }
+
+    /// Where every environment stands beside `branch`, by name.
+    pub async fn places(&mut self, branch: &str) -> Result<Vec<(String, Place)>> {
+        Ok(self.line(branch, 1).await?.envs)
     }
 
     /// Where every branch stands beside `branch`: that one first, then the one that changed last.
     pub async fn branch_places(&self, branch: &str) -> Result<Vec<(String, Place)>> {
         let all = branches(&self.cb).await?;
         let this = all.iter().find(|(b, _)| b == branch).map(|(_, ptr)| ptr);
-        let (newest, others) = if let Some(v) = self.line_of(branch, "&branches=1").await {
+        let (newest, others) = if let Some(v) = self.line_of(branch, 1, "&branches=1").await {
             let others = v["branches"].as_array().into_iter().flatten();
-            (Place::told(&v, v["changes"].get(0)).change, others.filter_map(|b| Some((b["name"].as_str()?.into(), Place::told(b, b.get("change"))))).collect())
+            (Place::told(&v, v["changes"].get(0)).newest, others.filter_map(|b| Some((b["name"].as_str()?.into(), Place::told(b, b.get("change"))))).collect())
         } else {
             let mut line = Line::new(branch, this.and_then(|ptr| ptr.head.clone()));
             let others = beside(&self.cb, &mut History::default(), &mut line, usize::MAX).await?;
-            let others: Vec<(String, Place)> = others.into_iter().map(|b| (b.name, Place::new(&b.ns, &b.stand, b.newest.as_deref()))).collect();
-            (line.steps.first().map(|(_, p)| title_of(&p.intent).to_string()), others)
+            let others: Vec<(String, Place)> = others.into_iter().map(|b| (b.name.clone(), Place::new(&b.ns, &line, &b.stand, b.newest.as_deref()))).collect();
+            (line.steps.first().map(|(_, p)| Said::of(p)), others)
         };
         let mut out: Vec<(String, Place)> = vec![];
         if let Some(ptr) = this {
-            let place = Place { ns: Some(ptr.ns.clone()), branch: Some(branch.into()), ahead: Some(0), behind: Some(0), change: newest };
+            let place = Place { ns: Some(ptr.ns.clone()), branch: Some(branch.into()), at: ptr.head.clone(), ahead: Some(0), behind: Some(0), newest };
             out.push((branch.into(), place));
         }
         out.extend(others);
@@ -415,9 +499,69 @@ impl Environments {
         Ok(out)
     }
 
+    /// The version that someone means by the first digits of its hash or by its name: one that an
+    /// environment serves or did, or one of the last of a branch, `main` before the others. None
+    /// when what they say can't be either.
+    pub(crate) async fn meant(&mut self, said: &str) -> Result<Option<String>> {
+        if !names_a_version(said) {
+            return Ok(None);
+        }
+        let mut served = vec![];
+        for env in self.list().await? {
+            if let Some((rec, _)) = self.get(&env).await? {
+                served.extend(rec.ns.iter().chain(&rec.history).chain(&rec.rolled_back).cloned());
+            }
+        }
+        if let Some(i) = find_version(&served, said).map_err(|m| err("usage", m))? {
+            return Ok(Some(served[i].clone()));
+        }
+        match self.made(said).await? {
+            Some(change) => Ok(Some(change.ns)),
+            None => Err(err("missing", format!("no version is called {said}, among the last ones of each branch and those that environments served"))),
+        }
+    }
+
+    /// The change that someone means by its id, or by what the version is called that it made.
+    pub async fn change_meant(&mut self, said: &str) -> Result<String> {
+        match self.cb.change_id(said).await {
+            Err(e) if e.code == "missing" && names_a_version(said) => Ok(self.made(said).await?.ok_or(e)?.id),
+            id => Ok(id?),
+        }
+    }
+
+    /// The change that made the version called this: one of the last of a branch, `main` before
+    /// the others.
+    async fn made(&mut self, said: &str) -> Result<Option<Shown>> {
+        let mut names = self.cb.branches().await?;
+        names.sort_by_key(|b| (b != "main", b.clone()));
+        for b in names {
+            let mut last = self.line(&b, MAX_LINE).await?.changes;
+            let versions: Vec<String> = last.iter().map(|c| c.ns.clone()).collect();
+            if let Some(i) = find_version(&versions, said).map_err(|m| err("usage", m))? {
+                return Ok(Some(last.swap_remove(i)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// What going from one version to another brings and what it takes back, newest first. None
+    /// when that isn't known.
+    pub async fn way(&self, from: Option<&str>, to: &str) -> Option<(Vec<Said>, Vec<Said>)> {
+        if let Some(hub) = self.remote() {
+            let from = from.map(|f| format!("&from={}", encode_component(f))).unwrap_or_default();
+            let v = hub.ask(&format!("/v1/compare?to={}{from}", encode_component(to))).await.ok()?;
+            // Oldest first there. A Hub of before knows only what comes.
+            let some = |k: &str| Some(v[k].as_array()?.iter().rev().filter_map(|c| Said::deserialize(c).ok()).collect());
+            return Some((some("changes")?, some("takesBack")?));
+        }
+        let m = moves(&self.cb, &mut History::default(), from, to).await?;
+        let some = |all: &[Step]| all.iter().map(|(_, p)| Said::of(p)).collect();
+        Some((some(&m.brings), some(&m.takes_back)))
+    }
+
     /// What a Hub says about a branch's changes and what stands beside them, in one call. None
     /// without a Hub, or from one that doesn't know the call: then it is worked out here.
-    async fn line_of(&self, branch: &str, more: &str) -> Option<Value> {
-        self.remote()?.ask(&format!("/v1/deploy/line?branch={}&room=1{more}", encode_component(branch))).await.ok()
+    async fn line_of(&self, branch: &str, room: usize, more: &str) -> Option<Value> {
+        self.remote()?.ask(&format!("/v1/deploy/line?branch={}&room={room}{more}", encode_component(branch))).await.ok()
     }
 }

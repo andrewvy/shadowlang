@@ -131,6 +131,11 @@ fn trim_start_js(s: &str) -> &str {
 }
 
 /// Split a workbench into one chunk per definition.
+/// Whether a file came from here: one of its lines says which version a definition was written from.
+pub fn is_workbench(text: &str) -> bool {
+    text.lines().any(|l| marker_re().is_match(l))
+}
+
 pub fn split_doc(text: &str, default_branch: &str) -> WorkbenchDoc {
     static BRANCH: OnceLock<Regex> = OnceLock::new();
     static INTENT: OnceLock<Regex> = OnceLock::new();

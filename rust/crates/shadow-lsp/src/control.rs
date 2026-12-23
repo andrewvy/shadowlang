@@ -11,6 +11,7 @@ use shadow_core::ast::{Def, Type};
 use shadow_core::error::ShadowError;
 use shadow_core::{nested, short_hash};
 use shadow_deploy::env::PromoteOptions;
+use shadow_deploy::look::Look;
 use shadow_deploy::records::{Entries, Evidence};
 use shadow_deploy::review::{format_evidence, format_review};
 use std::sync::Arc;
@@ -314,7 +315,7 @@ pub async fn control(ws: &mut LspWorkspace, method: &str, p: &Value) -> R<Value>
             }
             let opts = PromoteOptions { one_way: truthy(p, "oneWay"), held, ..Default::default() };
             match ws.envs.promote(&env, &ns_hash, &me, opts).await {
-                Ok(r) => Ok(json!({ "status": "promoted", "message": r.did(), "text": format_evidence(&r.evidence) })),
+                Ok(r) => Ok(json!({ "status": "promoted", "message": r.did(&Look::default()), "text": format_evidence(&r.evidence) })),
                 Err(e) if e.code == "blocked" => {
                     let h = js_string(e.detail.get("evidence"));
                     let o = ws

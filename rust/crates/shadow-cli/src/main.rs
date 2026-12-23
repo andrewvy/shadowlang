@@ -18,13 +18,14 @@ mod requestcli;
 mod servers;
 mod standing;
 mod storecli;
+mod term;
 mod typed;
 mod vault;
 mod workspace;
 
 use admin::{Landed, RuleFlags, env_rule, key_for, list_pending_trust, load_pending_trust, parse_ttl, sign_and_land, trust_init};
 use approve::Change;
-use format::{describe_algorithms, describe_trust, format_changes, format_edit, format_evidence, format_held, format_review, lint_table, pad};
+use format::{describe_algorithms, describe_trust, format_changes, format_edit, format_evidence, format_held, format_review, lint_table};
 use hublink::count;
 use serde_json::{Map, Value, json};
 use shadow_codebase::fix::{FixOptions, line_diff};
@@ -35,6 +36,7 @@ use shadow_core::{FsStore, check_object, nested, short_hash};
 use shadow_deploy::comments::{self, About};
 use shadow_deploy::env::PromoteOptions;
 use shadow_deploy::keys::expand_home;
+use shadow_deploy::look::{Look, pad};
 use shadow_deploy::records::{EnvRecord, Evidence, adoption_of};
 use shadow_deploy::renew;
 use shadow_deploy::trust::AlgPolicy;
@@ -44,12 +46,14 @@ use shadow_lang::core::table_library;
 use shadow_lang::diagnostics::{RenderOpts, close_matches, diagnostic_json, explain, explain_index, render_all, render_warnings};
 use shadow_lang::lint::{GROUPS, Level, LintConfig, check_lint_name};
 use shadow_runtime::tablecheck::{Moved, read_sql_state};
+use shadow_tools::workbench::{Diag, SaveOptions, SaveResult, is_workbench, save_workbench, split_doc};
 use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
+use term::{look, stderr_color, stdout_color};
 use workspace::{
     DEV_ENV, R, Workspace, err, err_help, human_keys, human_signer, init_workspace, open_data_store, open_workspace, open_workspace_with, remember_trust_root,
     workspace_root, write_config,
@@ -543,14 +547,6 @@ fn usage_error(cmd: &str, have: usize) -> Box<ShadowError> {
     Box::new(e)
 }
 
-fn stdout_color() -> bool {
-    std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
-}
-
-pub(crate) fn stderr_color() -> bool {
-    std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none()
-}
-
 /// Stack for the thread that runs the CLI and for the runtime's workers, which recurse over code.
 /// The main thread the system makes has less: 1 MiB on Windows, which `shadow init` overflows
 /// while pinning std.
@@ -988,8 +984,9 @@ fn add_agents_file(store: &Path) -> R<bool> {
     Ok(wrote)
 }
 
-async fn ns_of(ws: &mut Workspace, r: &str) -> R<NsMap> {
-    let h = ws.envs.cb.ns_hash_of(r).await?;
+/// The names of a version: a branch's, an environment's, or one by what it is called.
+async fn ns_of(ws: &mut Workspace, version: &str) -> R<NsMap> {
+    let (h, _) = ws.envs.version_of(version).await?;
     ws.envs.cb.get_ns(&h).await
 }
 
@@ -1044,18 +1041,32 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
     // `shadow lib --allow` names effects and `shadow trust --allow` algorithms, not lints.
     let levels: &[_] = if matches!(cmd, "lib" | "trust") { &[] } else { &a.lint_flags };
     let lints = merge_lint_config(ws.config.get("lints"), levels)?;
-    let color = stderr_color();
+    let (color, look) = (stderr_color(), look(ws));
     match cmd {
-        "edit" => {
-            // Several files are several edits, in order, as if `shadow edit` ran once for each
+        "edit" | "save" => {
+            // Several files are several edits, in order, as if the command ran once for each
             // (one process: the codebase stays loaded between them). The first that fails stops it.
             let files: Vec<&str> = if pos.len() > 1 { pos[1..].iter().map(String::as_str).collect() } else { vec!["-"] };
             if files.len() > 1 && (files.contains(&"-") || a.flag("intent").is_some() || a.flag("base").is_some()) {
                 return Err(err("usage", "with several files, each is its own edit: no `-`, --intent or --base"));
             }
-            let mut results = vec![];
+            let (mut results, mut branch) = (vec![], branch);
             for file in files.iter().copied() {
                 let source = read_source(file)?;
+                // What `shadow scratch` wrote says which versions it was changed from.
+                if cmd == "save" && is_workbench(&source) {
+                    let saved = save_scratch(ws, a, file, &source, lints.clone()).await?;
+                    if json && files.len() > 1 && saved.done {
+                        results.push(saved.data);
+                    } else {
+                        out(json, &saved.said, saved.data);
+                    }
+                    if !saved.done {
+                        return Ok(1);
+                    }
+                    branch = saved.branch;
+                    continue;
+                }
                 // A Markdown file is a guide, named by its file: `docs/intro.md` is `intro`, and
                 // `README.md` (any case) is the branch's README, its front page.
                 let guide = file
@@ -1092,7 +1103,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                 if json && files.len() > 1 {
                     results.push(data);
                 } else {
-                    out(json, &format_edit(&r), data);
+                    out(json, &format_edit(&mut ws.envs.cb, &look, &branch, label(file), &r).await?, data);
                 }
                 if !json && !r.warnings.is_empty() {
                     let ro = RenderOpts { color, ..ro };
@@ -1107,6 +1118,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                 let env = a.flag("promote").filter(|e| *e != "true").unwrap_or(DEV_ENV);
                 let mut flags = a.flags.clone();
                 flags.remove("promote");
+                flags.insert("on".into(), vec![branch]);
                 let promote = Args { pos: vec!["promote".into(), env.into()], flags, bare: vec![], lint_flags: a.lint_flags.clone() };
                 return Box::pin(command(ws, "promote", &promote, json)).await;
             }
@@ -1122,7 +1134,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                 ..Default::default()
             };
             let r = ws.envs.cb.edit(&branch, &req).await?;
-            out(json, &format_edit(&r), to_v(&r));
+            out(json, &format_edit(&mut ws.envs.cb, &look, &branch, "this", &r).await?, to_v(&r));
             Ok(0)
         }
         "delete" => {
@@ -1133,7 +1145,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                 ..Default::default()
             };
             let r = ws.envs.cb.edit(&branch, &req).await?;
-            out(json, &format_edit(&r), to_v(&r));
+            out(json, &format_edit(&mut ws.envs.cb, &look, &branch, "this", &r).await?, to_v(&r));
             Ok(0)
         }
         "ls" => {
@@ -1203,43 +1215,36 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             out(json, &if lines.is_empty() { "(no tests)".into() } else { lines.join("\n") }, to_v(&r));
             Ok(if r.iter().all(|t| t.pass) { 0 } else { 1 })
         }
-        "log" => {
-            let limit = a.flag("limit").and_then(|l| l.parse().ok()).unwrap_or(20);
-            let r = ws.envs.cb.log(&branch, limit).await?;
-            let lines: Vec<String> = r
-                .iter()
-                .map(|l| {
-                    let n = l.patch.ops.len();
-                    format!("{}  {}  {}  {}  ({n} op{})", short_hash(&l.hash), l.patch.time, l.patch.author, l.patch.intent, if n == 1 { "" } else { "s" })
-                })
-                .collect();
-            out(json, &if lines.is_empty() { "(empty)".into() } else { lines.join("\n") }, to_v(&r));
-            Ok(0)
-        }
+        "log" => standing::log(ws, &branch, limit(a), json).await,
         "branches" => standing::branches(ws, a.flag("on"), json).await,
         "fork" => {
             let ptr = ws.envs.cb.fork(p(1), p(2)).await?;
-            out(json, &format!("forked {} -> {} at {}", p(1), p(2), short_hash(&ptr.ns)), to_v(&ptr));
+            let made = look.done(&format!("Made {} from {}, at {}", p(2), p(1), look.version(&ptr.ns)));
+            out(json, &format!("{made}\n  {}", look.dim(&format!("--on {} works on it", p(2)))), to_v(&ptr));
             Ok(0)
         }
         "merge" | "pick" | "back-out" => {
             let who = ws.identity.clone();
-            let (r, target) = match cmd {
+            let (r, target, what) = match cmd {
                 "merge" => {
                     let into = pos.get(2).map(String::as_str).unwrap_or("main");
-                    (ws.envs.cb.merge(p(1), into, &who).await?, into.to_string())
+                    (ws.envs.cb.merge(p(1), into, &who).await?, into.to_string(), p(1))
                 }
                 "pick" => {
                     let into = a.flag("into").unwrap_or(&branch).to_string();
-                    (ws.envs.cb.pick(p(1), &into, &who).await?, into)
+                    let change = ws.envs.change_meant(p(1)).await?;
+                    (ws.envs.cb.pick(&change, &into, &who).await?, into, "that change")
                 }
-                _ => (ws.envs.cb.back_out(p(1), &branch, a.on("with-dependents"), &who).await?, branch.clone()),
+                _ => {
+                    let change = ws.envs.change_meant(p(1)).await?;
+                    (ws.envs.cb.back_out(&change, &branch, a.on("with-dependents"), &who).await?, branch.clone(), "that")
+                }
             };
             let held = ws.envs.cb.held(&target).await?;
-            let mut text = format_edit(&r);
+            let mut text = format_edit(&mut ws.envs.cb, &look, &target, what, &r).await?;
             if !held.is_empty() {
-                text.push('\n');
-                text.push_str(&format_held(&mut ws.envs.cb, &held).await?);
+                text.push_str("\n\n");
+                text.push_str(&format_held(&mut ws.envs.cb, &look, &held).await?);
             }
             let mut v = to_v(&r);
             if let Some(o) = v.as_object_mut() {
@@ -1250,30 +1255,12 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
         }
         "changes" => {
             let b = pos.get(1).cloned().unwrap_or_else(|| branch.clone());
-            let limit = a.flag("limit").and_then(|l| l.parse().ok()).unwrap_or(20);
-            let list = ws.envs.cb.changes(&b, limit).await?;
-            let text = format_changes(&mut ws.envs.cb, &list).await?;
+            let list = ws.envs.cb.changes(&b, limit(a)).await?;
+            let text = format_changes(&mut ws.envs.cb, &look, &list).await?;
             out(json, &text, to_v(&list));
             Ok(0)
         }
-        "diff" => {
-            let x = ns_of(ws, p(1)).await?;
-            let y = ns_of(ws, p(2)).await?;
-            let mut names: Vec<&String> = x.keys().chain(y.keys()).collect::<indexmap::IndexSet<_>>().into_iter().collect();
-            names.sort_by(|a, b| shadow_core::hash::utf16_cmp(a, b));
-            let mut rows = vec![];
-            for n in names {
-                match (x.get(n), y.get(n)) {
-                    (a1, b1) if a1 == b1 => {}
-                    (None, _) => rows.push(format!("+ {n}")),
-                    (_, None) => rows.push(format!("- {n}")),
-                    (Some(a1), Some(b1)) => rows.push(format!("~ {n}  {} -> {}", short_hash(a1), short_hash(b1))),
-                }
-            }
-            rows.extend(ws.envs.cb.list_ops(&x, &y).await?.iter().map(|op| op.line()));
-            out(json, &if rows.is_empty() { "(identical)".into() } else { rows.join("\n") }, json!(rows));
-            Ok(0)
-        }
+        "diff" => diff_command(ws, &look, p(1), p(2), json).await,
         "env" => env_command(ws, a, json).await,
         "secret" => secret_command(ws, a, json).await,
         "check" | "promote" | "forward" => {
@@ -1330,7 +1317,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                         (rows, data["moved"]) = (text, json!(moved));
                     }
                     let evidence = if r.changed() { format!("{}\n", format_evidence(&r.evidence)) } else { String::new() };
-                    out(json, &format!("{evidence}{}{notified}{rows}", r.did()), data);
+                    out(json, &format!("{evidence}{}{notified}{rows}", r.did(&look)), data);
                     if r.changed() {
                         servers::after(ws, &r.record, servers::RUNS, json).await;
                     }
@@ -1376,8 +1363,12 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                     };
                     let mut data = to_v(&r);
                     data["moved"] = json!(moved);
-                    let to = short_hash(r.ns.as_deref().unwrap_or(""));
-                    out(json, &format!("rolled back {} to {to}{notified}{rows}", p(1)), data);
+                    let ns = r.ns.as_deref().unwrap_or_default();
+                    let mut lines = vec![look.done(&format!("{} is back on {}", p(1), look.bold_version(ns)))];
+                    if !json && let Some((_, gone)) = ws.envs.way(r.rolled_back.last().map(String::as_str), ns).await {
+                        lines.extend(format::titles(&look, '-', &gone));
+                    }
+                    out(json, &format!("{}{notified}{rows}", lines.join("\n")), data);
                     servers::after(ws, &r, servers::RUNS, json).await;
                     Ok(0)
                 }
@@ -1399,7 +1390,6 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
         "doc" => doc_command(ws, a, json, &branch).await,
         "lib" => libcli::lib_command(ws, a, json, &branch).await,
         "scratch" => scratch_command(ws, a, json, &branch).await,
-        "save" => save_command(ws, a, json, lints).await,
         "requests" => requestcli::list(ws, a, p(1), json).await,
         "approve" => approve_command(ws, a, p(1), json).await,
         verb @ ("comment" | "reject" | "reopen") => {
@@ -1428,6 +1418,36 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
         "agent" => agent_command(ws, a, json).await,
         _ => Err(err_help("usage", format!("unknown command `{cmd}`"), "S0802", &["`shadow help` lists the commands"])),
     }
+}
+
+/// How many changes `log` and `changes` list.
+fn limit(a: &Args) -> usize {
+    a.flag("limit").and_then(|l| l.parse().ok()).unwrap_or(20)
+}
+
+/// The names that differ between two versions: of branches, of environments, or by what they are
+/// called.
+async fn diff_command(ws: &mut Workspace, look: &Look, from: &str, to: &str, json: bool) -> R<u8> {
+    let (x, y) = (ns_of(ws, from).await?, ns_of(ws, to).await?);
+    let mut names: Vec<&String> = x.keys().chain(y.keys()).collect::<indexmap::IndexSet<_>>().into_iter().collect();
+    names.sort_by(|a, b| shadow_core::hash::utf16_cmp(a, b));
+    let (mut rows, mut lines) = (vec![], vec![]);
+    for n in names {
+        let (sign, hashes) = match (x.get(n), y.get(n)) {
+            (a, b) if a == b => continue,
+            (None, _) => ('+', String::new()),
+            (_, None) => ('-', String::new()),
+            (Some(a), Some(b)) => ('~', format!("  {} -> {}", short_hash(a), short_hash(b))),
+        };
+        rows.push(format!("{sign} {n}{hashes}"));
+        lines.push(look.signed(sign, n));
+    }
+    for op in ws.envs.cb.list_ops(&x, &y).await? {
+        rows.push(op.line());
+        lines.push(op.line());
+    }
+    out(json, &if lines.is_empty() { format!("{from} and {to} have the same code") } else { lines.join("\n") }, json!(rows));
+    Ok(0)
 }
 
 async fn fix_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str, lints: LintConfig) -> R<u8> {
@@ -2105,7 +2125,7 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
                 on.extend(standing::of(ws, &name, a.flag("on")).await?);
                 on.extend(servers::of(ws, &r).await);
             }
-            out(json, &env_show(&name, &r, on, rule.as_ref(), &routed, &responds, a.on("routes")), to_v(&r));
+            out(json, &env_show(&look(ws), &name, &r, on, rule.as_ref(), &routed, &responds, a.on("routes")), to_v(&r));
         }
         "ls" | "" => return standing::environments(ws, a.flag("on"), json).await,
         "finish" => {
@@ -2123,12 +2143,13 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
                 r => r?,
             };
             adopt_env_key(ws, &r);
-            let version = r.ns.as_deref().map(short_hash).unwrap_or_default();
-            let did = match kind.as_str() {
-                "promote" => format!("promoted: {name} now serves {version}"),
-                "rollback" => format!("rolled back {name} to {version}"),
-                _ => format!("updated {name}, as {id} asked for"),
-            };
+            let look = look(ws);
+            let version = look.bold_version(r.ns.as_deref().unwrap_or_default());
+            let did = look.done(&match kind.as_str() {
+                "promote" => format!("{name} is now {version}"),
+                "rollback" => format!("{name} is back on {version}"),
+                _ => format!("{name} has the change"),
+            });
             out(json, &did, to_v(&r));
             servers::after(ws, &r, if kind == "configure" { servers::HAS } else { servers::RUNS }, json).await;
         }
@@ -2137,12 +2158,10 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
                 return Err(usage_error("env", 2));
             }
             let r = ws.envs.remove(&name, &who, a.on("force")).await?;
-            let served = r.ns.as_deref().map(|ns| format!(" (it served {})", short_hash(ns))).unwrap_or_default();
-            out(
-                json,
-                &format!("deleted {name}{served}. Its data under data/{name}/ is kept: an environment created as {name} again starts with it."),
-                to_v(&r),
-            );
+            let look = look(ws);
+            let served = r.ns.as_deref().map(|ns| format!(", which served {}", look.version(ns))).unwrap_or_default();
+            let kept = look.dim(&format!("  Its data stays in data/{name}/: an environment made as {name} again starts with it."));
+            out(json, &format!("{}\n{kept}", look.done(&format!("Deleted {name}{served}"))), to_v(&r));
         }
         _ => return Err(err("usage", "env create|set|show|ls|rm|finish")),
     }
@@ -2177,6 +2196,7 @@ fn names_only(rows: &[(&str, &str)]) -> String {
 
 #[allow(clippy::too_many_arguments)]
 fn env_show(
+    look: &Look,
     name: &str,
     r: &EnvRecord,
     on: Vec<String>,
@@ -2186,8 +2206,8 @@ fn env_show(
     all_routes: bool,
 ) -> String {
     let through = |k: &str| responds.iter().find(|x| x.route == k).map(|x| format!("  answers through {}", x.impls.join(", "))).unwrap_or_default();
-    let serves = r.ns.as_deref().map_or("nothing yet".into(), short_hash);
-    let mut lines = vec![format!("{name}  {serves}  last changed by {}", handle(&r.signer))];
+    let serves = r.ns.as_deref().map_or("nothing yet".into(), |ns| look.version(ns));
+    let mut lines = vec![format!("{}  {serves}  {}", look.bold(name), look.dim(&format!("last changed by {}", look.who(&r.signer))))];
     lines.extend(on.iter().map(|on| format!("  {on}")));
     lines.push(match rule {
         Some(ru) => format!("  strict: approve {}, {}, rollback by {}", ru.asks(), shadow_deploy::util::people(ru.min), ru.rollback),
@@ -2204,11 +2224,7 @@ fn env_show(
             None if k == shadow_runtime::router::ROUTER => "router".to_string(),
             None => k.clone(),
         };
-        lines.push(format!(
-            "  {shown} -> {v}{}{}",
-            r.entries.get(k).map(|h| format!("  {}", short_hash(h))).unwrap_or_else(|| "  (staged: live at the next promote)".into()),
-            through(k)
-        ));
+        lines.push(format!("  {shown} -> {v}{}{}", if r.entries.contains_key(k) { "" } else { "  (staged: live at the next promote)" }, through(k)));
     }
     let from_router = |k: &str| routed.iter().find(|x| x.route == k && r.config.routes.get(shadow_runtime::router::ROUTER) == Some(&x.router));
     let live = r.entries.keys().filter(|k| !r.config.routes.contains_key(*k) && from_router(k).is_some()).count();
@@ -2216,7 +2232,7 @@ fn env_show(
     if counted {
         lines.push(format!("  {live} routes from the router: `shadow env show {name} --routes` lists what runs for each"));
     }
-    for (k, h) in &r.entries {
+    for k in r.entries.keys() {
         if r.config.routes.contains_key(k) || (counted && from_router(k).is_some()) {
             continue;
         }
@@ -2227,9 +2243,9 @@ fn env_show(
                 } else {
                     "  (staged removal: its router is gone at the next promote)"
                 };
-                lines.push(format!("  {k}  {}  {}{}{gone}", short_hash(h), x.describe(), through(k)));
+                lines.push(format!("  {k}  {}{}{gone}", x.describe(), through(k)));
             }
-            None => lines.push(format!("  {k}  {}  (staged removal: gone at the next promote)", short_hash(h))),
+            None => lines.push(format!("  {k}  (staged removal: gone at the next promote)")),
         }
     }
     // Secrets by name: where each may go and who sealed it, never a value.
@@ -2237,13 +2253,16 @@ fn env_show(
         lines.push(format!("  secrets sealed to X-Wing key {}", shadow_deploy::secrets::key_fingerprint(&pk)));
     }
     for (n, s) in shadow_deploy::secrets::refs_of(r) {
-        lines.push(format!("  secret {n}  {}  for {}  set by {}", short_hash(&s.hash), s.allowed.join(", "), handle(&s.by)));
+        lines.push(format!("  secret {n}  for {}  set by {}", s.allowed.join(", "), look.who(&s.by)));
     }
-    let hist: Vec<String> = r.history.iter().map(|h| short_hash(h)).collect();
-    lines.push(format!("  rollback window: {}", if hist.is_empty() { "(none)".into() } else { hist.join(", ") }));
-    if !r.rolled_back.is_empty() {
-        let left: Vec<String> = r.rolled_back.iter().map(|h| short_hash(h)).collect();
-        lines.push(format!("  rolled back from: {}  (shadow forward {name})", left.join(", ")));
+    // The one before first, as `shadow rollback` goes back to that.
+    let earlier: Vec<String> = r.history.iter().rev().map(|h| look.version(h)).collect();
+    if !earlier.is_empty() {
+        lines.push(format!("  can go back to {}  {}", look.names(&earlier, 17), look.dim(&format!("(shadow rollback {name})"))));
+    }
+    let left: Vec<String> = r.rolled_back.iter().rev().map(|h| look.version(h)).collect();
+    if !left.is_empty() {
+        lines.push(format!("  was rolled back from {}  {}", look.names(&left, 23), look.dim(&format!("(shadow forward {name})"))));
     }
     lines.join("\n")
 }
@@ -2647,10 +2666,15 @@ async fn scratch_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
     Ok(0)
 }
 
-async fn save_command(ws: &mut Workspace, a: &Args, json: bool, lints: LintConfig) -> R<u8> {
-    use shadow_tools::workbench::{SaveOptions, SaveResult, save_workbench};
-    let Some(file) = a.pos.get(1) else { return Err(err("usage", "shadow save <file>")) };
-    let text = std::fs::read_to_string(file).map_err(|e| err("io", format!("{file}: {e}")))?;
+/// What came of saving a file that `shadow scratch` wrote.
+struct Scratch {
+    done: bool,
+    branch: String,
+    said: String,
+    data: Value,
+}
+
+async fn save_scratch(ws: &mut Workspace, a: &Args, file: &str, text: &str, lints: LintConfig) -> R<Scratch> {
     let opts = SaveOptions {
         branch: a.flag("on").map(str::to_string),
         author: ws.identity.clone(),
@@ -2658,22 +2682,28 @@ async fn save_command(ws: &mut Workspace, a: &Args, json: bool, lints: LintConfi
         opened: None,
         lints: Some(lints),
     };
-    let r = save_workbench(&mut ws.envs.cb, &text, &opts).await?;
-    if let SaveResult::Saved { text, .. } = &r {
-        std::fs::write(file, text).map_err(|e| err("io", format!("{file}: {e}")))?;
-    }
-    let detail = match &r {
-        SaveResult::Draft { diags, .. } | SaveResult::Rejected { diags, .. } => diags
-            .iter()
-            .map(|d| format!("  {file}:{}{}: {}", d.line + 1, d.col.map(|c| format!(":{}", c + 1)).unwrap_or_default(), d.message.replace('\n', "\n    ")))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        SaveResult::Saved { result, .. } => format_edit(result),
-        _ => String::new(),
+    let (look, branch) = (look(ws), split_doc(text, a.flag("on").unwrap_or("main")).branch);
+    let r = save_workbench(&mut ws.envs.cb, text, &opts).await?;
+    let (done, said) = match &r {
+        SaveResult::Noop { .. } => (true, format!("{branch} has all of {file} already")),
+        SaveResult::Saved { result, text, .. } => {
+            std::fs::write(file, text).map_err(|e| err("io", format!("{file}: {e}")))?;
+            let warnings = result.warnings.iter().map(|w| {
+                let part = |k: &str| w[k].as_str().unwrap_or_default();
+                format!("\n  {} {}: {} [{}]", look.yellow("!"), part("def"), part("message"), part("id"))
+            });
+            let warnings: String = warnings.collect();
+            (true, format_edit(&mut ws.envs.cb, &look, &branch, file, result).await? + &warnings)
+        }
+        SaveResult::Draft { diags, .. } | SaveResult::Rejected { diags, .. } => {
+            let at = |d: &Diag| {
+                format!("  {file}:{}{}: {}", d.line + 1, d.col.map(|c| format!(":{}", c + 1)).unwrap_or_default(), d.message.replace('\n', "\n    "))
+            };
+            (false, std::iter::once(r.message().to_string()).chain(diags.iter().map(at)).collect::<Vec<_>>().join("\n"))
+        }
+        SaveResult::Conflict { .. } => (false, r.message().into()),
     };
-    let text = [r.message().to_string(), detail].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
-    out(json, &text, r.to_json());
-    Ok(if matches!(r, SaveResult::Saved { .. } | SaveResult::Noop { .. }) { 0 } else { 1 })
+    Ok(Scratch { done, branch, said, data: r.to_json() })
 }
 
 /// The SQL database an environment's tables live in: --db or SHADOW_DB, else SQLite in its data

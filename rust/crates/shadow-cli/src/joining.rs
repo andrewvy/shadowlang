@@ -12,11 +12,11 @@
 //! stopped. The same line again starts what is there already, so a container can have it as its command.
 
 use crate::hubaccount::{client, dim, green, host_of, post_json, red, server_name};
+use crate::term::version;
 use crate::workspace::{R, env_var, err, err_help, read_config, write_config};
 use crate::{Args, DB_DRIVERS, FIRST_PORT, db_url, env_key_path, flags, open_db_url, port_flag, typed, write_private};
 use serde_json::{Value, json};
 use shadow_core::hash::sha256_hex;
-use shadow_core::short_hash;
 use shadow_deploy::secrets::key_opens;
 use shadow_runtime::netguard::is_public;
 use shadow_server::{HEALTH_PATH, tells};
@@ -384,7 +384,7 @@ async fn as_a_service(s: &Server, vars: &[(String, String)]) -> R<u8> {
         health = started(host, port, &unit, |h| !keyless(h)).await.unwrap_or(health);
     }
     let (at, hint) = address(s, port).await;
-    let on = health["ns"].as_str().map(short_hash);
+    let on = health["ns"].as_str().map(version);
     match (on, health["stays"].as_str()) {
         (Some(ns), None) => println!("{} {name} runs {ns} at {at}", green("✓")),
         (None, None) => println!("{} {name} is ready at {at}, and {env} has no version yet: `shadow promote {env}`", green("✓"), env = s.env),

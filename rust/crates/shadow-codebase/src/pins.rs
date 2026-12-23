@@ -48,6 +48,11 @@ impl Codebase {
         })
     }
 
+    /// Whether this hash is a library's, which its alias has.
+    pub async fn is_library(&mut self, h: &str) -> CbResult<bool> {
+        Ok(self.pin(h).await?.is_some())
+    }
+
     /// Leave the names out that only follow the pin of a library.
     pub(crate) async fn hold_pins_whole(&mut self, g: &Graph, held: &mut Vec<Held>) -> CbResult<()> {
         for h in std::mem::take(held) {
