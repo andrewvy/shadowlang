@@ -11,5 +11,5 @@ pub mod query;
 pub mod sql;
 
 pub use driver::{DRIVER_API, Database, DriverModule, SqlDriver, load_driver, open_database, safe_url};
-pub use engine::{PrepareStep, SqlTables};
+pub use engine::{PrepareStep, SqlTables, told};
 pub use shadow_runtime::tablecheck::{read_sql_state, sql_state_key};

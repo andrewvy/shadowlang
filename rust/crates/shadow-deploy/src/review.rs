@@ -8,12 +8,15 @@ use crate::records::{DataUse, Evidence, Inside, LeftTable, LibraryChange, Lowere
 use crate::util::{count, handle, people};
 use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
+use serde::Deserialize;
 use serde_json::Value;
 use shadow_core::ast::Label;
 use shadow_core::short_hash;
 use shadow_lang::core::{sql_name, table_eff, table_library};
 use shadow_runtime::router::ROUTER;
+use shadow_runtime::rules::{Is, listed};
 use shadow_runtime::schedule;
+use shadow_runtime::tablecheck::RuleChange;
 use std::sync::LazyLock;
 
 fn uniq(xs: impl IntoIterator<Item = String>) -> Vec<String> {
@@ -60,6 +63,16 @@ fn table_words(made: &str, called: Option<&str>) -> String {
         Some(c) => format!("table {c} (kept as {})", sql_name(made)),
         None => format!("table {made}"),
     }
+}
+
+/// The rules that a table gets and loses, `+unique on `email`, -index on `status` and `due``.
+fn rule_words(t: &Value) -> Option<String> {
+    let rules = t.get("rules").and_then(|r| Vec::<RuleChange>::deserialize(r).ok())?;
+    let word = |r: &RuleChange| {
+        let is = if r.rule == Is::Unique { "unique" } else { "index" };
+        format!("{}{is} on {}", if r.gone { "-" } else { "+" }, listed(&r.fields, "`"))
+    };
+    Some(rules.iter().map(word).collect::<Vec<_>>().join(", ")).filter(|words| !words.is_empty())
 }
 
 fn left_line(t: &LeftTable) -> String {
@@ -149,8 +162,9 @@ pub fn format_review(r: &Review) -> String {
     out.push(String::new());
     out.push("What changes for the outside world".into());
     let widened: Vec<_> = e.effect_delta.iter().filter(|d| !d.added.is_empty()).collect();
-    let back: Vec<String> =
-        (e.tables.iter().flatten().filter(|t| t["back"] == true)).map(|t| table_words(t["name"].as_str().unwrap_or_default(), t["called"].as_str())).collect();
+    let table = |t: &Value| table_words(t["name"].as_str().unwrap_or_default(), t["called"].as_str());
+    let back: Vec<String> = e.tables.iter().flatten().filter(|t| t["back"] == true).map(table).collect();
+    let rules: Vec<String> = e.tables.iter().flatten().filter_map(|t| Some(format!("{}: {}", table(t), rule_words(t)?))).collect();
     if widened.is_empty()
         && e.irreversible.is_empty()
         && e.routes.is_none()
@@ -162,6 +176,7 @@ pub fn format_review(r: &Review) -> String {
         && e.inside.is_empty()
         && e.lowered.is_empty()
         && back.is_empty()
+        && rules.is_empty()
         && e.data.iter().all(|d| d.news().is_empty())
     {
         out.push("  nothing new: no new effects, routes or grants".into());
@@ -205,6 +220,9 @@ pub fn format_review(r: &Review) -> String {
     }
     for t in &back {
         out.push(format!("  ! {t} is used again, with the rows it held before"));
+    }
+    for t in &rules {
+        out.push(format!("  ~ {t}"));
     }
     for t in &e.left {
         out.push(format!("  - {}", left_line(t)));
@@ -510,6 +528,7 @@ pub fn format_evidence(e: &Evidence) -> String {
         let one_way = if one_way { "  (one-way: the version served now cannot read new rows)" } else { "" };
         let table = table_words(&s(t, "name").unwrap_or_default(), t["called"].as_str());
         lines.push(format!("  {table}: {change}{renamed}{drops}{older}{back}{one_way}"));
+        lines.extend(rule_words(t).map(|rules| format!("    rules: {rules}")));
     }
     lines.extend(e.left.iter().map(|t| format!("  {}", left_line(t))));
     lines.extend(e.lowered.iter().map(|x| format!("  {}", lowered_line(x))));

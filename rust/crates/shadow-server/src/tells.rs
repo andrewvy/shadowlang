@@ -3,7 +3,7 @@
 //! (`shadow_store::http::SERVING`), so the Hub knows what runs and not only what should.
 
 use crate::server::State;
-use serde_json::json;
+use serde_json::{Value, json};
 use shadow_runtime::netguard::is_public;
 use shadow_store::http::HttpStore;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -66,9 +66,27 @@ pub(crate) async fn start(st: &Arc<State>, t: Tells, scheme: &'static str) {
         let at = at.clone().or_else(|| st.listens.get().and_then(|on| seen_from(there, on, here, scheme)));
         let (ns, seq) = st.current().map(|h| (h.rec.ns.clone(), h.rec.seq)).unzip();
         let newest = st.newest();
-        let says = json!({ "host": t.host, "ns": ns.flatten(), "seq": seq, "at": at, "shared": t.shared, "newest": newest, "stays": st.stays() }).to_string();
-        says.is_ascii().then_some(says)
+        let mut says = json!({ "host": t.host, "ns": ns.flatten(), "seq": seq, "at": at, "shared": t.shared, "newest": newest, "stays": st.stays() });
+        let without = ascii(&says);
+        says["why"] = json!(st.why());
+        Some(ascii(&says)).filter(|s| s.len() <= LONGEST).or(Some(without))
     });
+}
+
+/// The most that a Hub reads of what a server says.
+const LONGEST: usize = 1024;
+
+/// As JSON that can go into a header.
+fn ascii(says: &Value) -> String {
+    let mut out = String::new();
+    for c in says.to_string().chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            c.encode_utf16(&mut [0; 2]).iter().for_each(|u| out += &format!("\\u{u:04x}"));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -92,5 +110,13 @@ mod tests {
         // Behind a proxy on its own machine nobody else reaches it. And no way to the Hub was found.
         assert_eq!(at("1.1.1.1", "127.0.0.1:8080", "1.2.3.4"), "none");
         assert_eq!(at("", "[::]:8080", ""), "http://*:8080");
+    }
+
+    #[test]
+    fn what_a_server_says_fits_a_header() {
+        let says = json!({ "why": "table größen: 2 rows have the same `名` as another row 👍" });
+        let sent = ascii(&says);
+        assert!(sent.is_ascii(), "{sent}");
+        assert_eq!(serde_json::from_str::<Value>(&sent).unwrap(), says);
     }
 }
