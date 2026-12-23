@@ -1475,9 +1475,22 @@ fn match_pattern(pattern: &str, xs: &[&str]) -> Option<PatternMatch> {
     Some((args, params, score))
 }
 
+/// Of two patterns that fit a path equally well, does `a` go before `b`? From the left, a literal
+/// segment goes before a parameter, and a parameter before the rest of the path. What answers never
+/// depends on the order of a table: it is stored in one, but signatures and hashes don't cover that.
+fn goes_before(a: &str, b: &str) -> bool {
+    let kinds = |p: &str| -> Vec<u8> {
+        let segments = p.split('/').filter(|s| !s.is_empty());
+        segments.map(|s| if s.starts_with('*') { 0 } else { 1 + u8::from(!s.starts_with(':')) }).collect()
+    };
+    kinds(a).cmp(&kinds(b)).then_with(|| b.cmp(a)).is_gt()
+}
+
 /// The best route for `method` among `keys`: the most specific wins (`GET /links` beats
 /// `GET /:code` for /links, and a route that matches without a wildcard beats one with the
-/// same literal parts that needs it); a route for the method itself beats `ANY`.
+/// same literal parts that needs it); a route for the method itself beats `ANY`. Of equally
+/// specific ones the literal part that comes first decides (`goes_before`): `GET /posts/:id`
+/// beats `GET /:page/edit` for /posts/edit.
 fn best_for(keys: &[&str], method: &str, xs: &[&str], any: bool) -> Option<Matched> {
     let mut best: Option<Matched> = None;
     let mut best_score: i64 = -1;
@@ -1488,7 +1501,8 @@ fn best_for(keys: &[&str], method: &str, xs: &[&str], any: bool) -> Option<Match
         }
         let Some((args, params, score)) = match_pattern(pattern, xs) else { continue };
         let score = 2 * score + i64::from(m != "ANY");
-        if score > best_score {
+        let before = |b: &Matched| b.key.split_once(' ').is_some_and(|(_, other)| goes_before(pattern, other));
+        if score > best_score || (score == best_score && best.as_ref().is_some_and(before)) {
             best = Some(Matched { key: key.to_string(), args, params, head: false });
             best_score = score;
         }
@@ -1596,6 +1610,24 @@ mod tests {
         // A HEAD goes to the path's GET route before an ANY one.
         assert!(matches!(route_request(["GET /x/:id", "ANY /x/*rest"], "HEAD", "/x/1"), Routing::Route(m) if m.key == "GET /x/:id" && m.head));
         assert!(prefers_html(Some("text/html,application/xhtml+xml;q=0.9")) && !prefers_html(Some("application/json")) && !prefers_html(None));
+    }
+
+    #[test]
+    fn the_order_of_a_table_never_decides_what_answers() {
+        let mut keys = ["GET /:page/edit", "GET /posts/:id", "GET /posts/*rest", "GET /posts/:id/*rest", "GET /:a/*rest", "GET /:b", "GET /:a"];
+        for _ in 0..keys.len() {
+            keys.rotate_left(1);
+            for table in [keys.to_vec(), keys.iter().rev().copied().collect()] {
+                let answers = |path: &str, key: &str| {
+                    assert!(matches!(route_request(table.iter().copied(), "GET", path), Routing::Route(m) if m.key == key), "{path} by {table:?}");
+                };
+                answers("/posts/edit", "GET /posts/:id");
+                answers("/home/edit", "GET /:page/edit");
+                answers("/posts/1/edit/2", "GET /posts/:id/*rest");
+                answers("/home/1/2", "GET /:a/*rest");
+                answers("/home", "GET /:a");
+            }
+        }
     }
 
     #[test]
