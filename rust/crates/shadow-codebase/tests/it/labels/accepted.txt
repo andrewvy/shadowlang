@@ -381,17 +381,18 @@ type Note = { by: Text @Personal, pin: Text @Secret, n: Int }
 fn noteFromV1(n: NoteV1): Note { Note { by: n.by, pin: n.pin, n: 0 } }
 table notes: Table<Text, Note> { from NoteV1 up noteFromV1 }
 
-=== opaque in the cell of a query, with its label
-opaque type Token = { raw: Text @Secret } for Eq.Token, Order.Token, Column.Token
-impl Eq<Token> { fn eq(a: Token, b: Token): Bool { a.raw == b.raw } }
-impl Order<Token> { fn compare(a: Token, b: Token): Ordering { Order.compare(a.raw, b.raw) } }
-impl Column<Token> {}
-type Session = { by: Text, token: Token }
+=== a secret in the cell of a query, with its label
+type Session = { by: Text, token: Text }
 table sessions: Table<Text, Session>
-fn cell(f: Field<Session, Token>, t: Token): Json @Secret { Field.cell(f, t) }
-fn go(f: Field<Session, Token>, t: Token): List<Text> @Secret / {Db<sessions>} {
+fn cell(f: Field<Session, Text>, t: Text @Secret): Json @Secret { Field.cell(f, t) }
+fn go(f: Field<Session, Text>, t: Text @Secret): List<Text> @Secret / {Db<sessions>} {
   List.map(Table.query(sessions, cell(f, t)), fn(r) => r.value.by)
 }
+
+=== a field without a label that is read and asked about where a secret is
+type Session = { by: Text, token: Text @Secret, hash: Text }
+fn both<r>(f: Field<r, Text>, x: r, t: Text @Secret): Json @Secret { if Field.get(f, x) == t { Field.cell(f, t) } else { Json.from(()) } }
+fn go(s: Session): Json @Secret { let at: Field<Session, Text> = .hash; both(at, Session { hash: s.token, ..s }, s.token) }
 
 === name of a recipe made from what is shown
 fn draw(name: Text): Text / {Derive} { name }
@@ -493,12 +494,13 @@ table rows: Table<Text, Row>
 fn swapped<k, r>(t: Table<k, r>, key: k, was: r, now: r): Bool / {Db} { Table.swap(t, key, Some(was), Some(now)) }
 fn go(r: Row): Bool / {Db} { swapped(rows, "a", r, Row { n: r.n + 1, ..r }) }
 
-=== a sign-in that looks for a secret
-type Session = { by: Text, token: Text @Secret }
+=== a sign-in that looks for the hash of a secret
+type Session = { by: Text, hash: Text }
 table sessions: Table<Text, Session>
+fn hash(t: Text): Text { Option.withDefault(Option.map(Crypto.hash("sha256", Bytes.fromText(t)), Bytes.hex), "") }
 fn by(t: Text @Secret): Option<Text> / {Db<sessions>, Declassify} {
-  let at: Field<Session, Text> = .token;
-  let found = asPublic(Table.query(sessions, Field.cell(at, t)), "whoever has the token is signed in");
+  let at: Field<Session, Text> = .hash;
+  let found = asPublic(Table.query(sessions, Field.cell(at, hash(t))), "whoever has the token is signed in");
   Option.map(List.get(found, 0), fn(r) => r.value.by)
 }
 

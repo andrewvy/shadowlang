@@ -1001,6 +1001,8 @@ enum What<'a> {
     /// It decides whether this is done, or whether a handler resumes. `by`: where, if the
     /// definition's own code decides it.
     Decides { does: Option<&'a Expr>, by: Option<Span> },
+    /// A query compares it with what is in the rows, or the other way round.
+    Compared,
 }
 
 #[derive(Clone, Copy)]
@@ -1028,6 +1030,9 @@ enum Place<'a> {
 /// last one is what they are told if it does several.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum How {
+    /// This one is only about what an argument is, and the others also about what comes out of a
+    /// function that is given.
+    Compared,
     Decides,
     Resumed,
     Taken,
@@ -1050,6 +1055,7 @@ impl What<'_> {
             What::Untold { .. } => How::Untold,
             What::Resumed { .. } => How::Resumed,
             What::Decides { .. } => How::Decides,
+            What::Compared => How::Compared,
         }
     }
 }
@@ -1965,8 +1971,9 @@ impl<'a> Walk<'a> {
 
     /// A call of a function that is written in the definition.
     fn enter(&mut self, l: &Lambda<'a>, args: &[Value<'a>], site: Site<'a>) -> TResult<Value<'a>> {
+        let own: Vec<Data> = args.iter().map(|a| a.data.clone()).collect();
         // For a function that it is given, what that gives back when it is called with these.
-        let mut given: Vec<Data> = args.iter().map(|a| a.data.clone()).collect();
+        let mut given = own.clone();
         let which: Vec<Data> = args.iter().map(|a| self.which(a)).collect();
         let put = |given: &[Data], d: &Data| {
             d.put(&|s| match s {
@@ -1993,7 +2000,8 @@ impl<'a> Walk<'a> {
             }
         }
         for (s, max, why) in &l.limits {
-            self.hold(&put(&given, &Data::of(*s)), *max, *why)?;
+            let of = if why.what.how() == How::Compared { &own } else { &given };
+            self.hold(&put(of, &Data::of(*s)), *max, *why)?;
         }
         Ok(Value { data: put(&given, &l.gives), funs: if l.funs { vec![Fun::Other(None)] } else { vec![] } })
     }
@@ -2164,8 +2172,9 @@ impl<'a> Walk<'a> {
             }
             self.accepts(a, &says, Place::Param { f: e, n }, site.arg(n, false))?;
         }
+        let own: Vec<Data> = args.iter().map(|a| a.data.clone()).collect();
         // For a function that it is given, what that gives back when it is called with what it gets.
-        let mut given: Vec<Data> = args.iter().map(|a| a.data.clone()).collect();
+        let mut given = own.clone();
         let typed = self.typed(e, &known, site);
         let which: Vec<Data> = args.iter().map(|a| self.which(a)).collect();
         let put = |given: &[Data], d: &Data| {
@@ -2190,7 +2199,8 @@ impl<'a> Walk<'a> {
         }
         for (&(what, allowed), &how) in &known.limits {
             let n = if let Sym::Param { n, .. } | Sym::Which { n, .. } = what { n as usize } else { usize::MAX };
-            self.hold(&put(&given, &Data::of(what)), allowed, self.why(What::Passed { f: e, what, how, allowed }, site, n))?;
+            let of = if how == How::Compared { &own } else { &given };
+            self.hold(&put(of, &Data::of(what)), allowed, self.why(What::Passed { f: e, what, how, allowed }, site, n))?;
         }
         let mut r = self.result(e, def, site);
         r.data.join(&put(&given, &known.gives));
@@ -2233,6 +2243,13 @@ impl<'a> Walk<'a> {
         for &n in seen_args(name).iter().filter(|n| !may_be_secret(name, **n)) {
             let allowed = Label::Personal;
             self.keep(&args[n].data, allowed, self.why(What::Untold { f: Untold::Env(name), n, allowed: Some(allowed) }, site, n))?;
+        }
+        if name == "Field.cell" {
+            // A query compares the field with this. Which rows it finds would say what is in the
+            // field, so for a secret one the runtime refuses it.
+            let mut field = args[0].data.clone();
+            field.join(&self.content(e, Inner::Arg(1), site));
+            self.keep(&field, Label::Personal, self.why(What::Compared, site, 0))?;
         }
         if let Some(n) = answers_by(name)
             && self.noted.is_none()
@@ -2834,6 +2851,14 @@ impl<'a> Walk<'a> {
                 let notes = vec![format!("{what} takes only Public data: {note}")];
                 let help = format!("send something that is not the data (an id, a count), or {SAY_WHY}");
                 self.fail("S0340", why.at, format!("{data} data reaches {what}"), this, notes, vec![Help::msg(help)])
+            }
+            What::Compared | What::Passed { how: How::Compared, .. } => {
+                let msg = match why.what {
+                    What::Passed { f, what, .. } => format!("{} makes a query ask about {}, which is {data}", name(f), self.given_text(f, what)),
+                    _ => format!("a query would ask about {data} data"),
+                };
+                let notes = vec!["which rows a query finds would say what is in there".into()];
+                self.fail("S0348", why.at, msg, this, notes, vec![Help::msg("keep a hash of it in a field of its own, without the label, and look for that")])
             }
             What::Leaves { .. } | What::Passed { how: How::Sent, .. } => self.leaves(why, this),
             What::Answered(_) | What::Passed { how: How::Answered, .. } => {

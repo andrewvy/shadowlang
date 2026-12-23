@@ -7,6 +7,7 @@
 //!
 //! `LABELS_SEED` and `LABELS_COUNT` run others and more of them.
 
+use crate::regions::{check, check_stops};
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_runtime::handlers::FrozenDefs;
 use shadow_runtime::{Defs, Runtime, RuntimeOptions, TestHandler, to_json};
@@ -535,6 +536,9 @@ fn call<a, e>(f: fn() -> a / {e}): a / {e} { f() }
 fn named<r, a>(at: Field<r, a>): Text { Text.join(Field.path(at), "/") }
 fn need(b: Bool): Result<Int, Text> { if b { Ok(1) } else { Err("no") } }
 table users: Table<Text, User>
+type Cond = { op: Text, path: List<Text>, value: Text }
+type Plan = { cond: Cond }
+fn by(at: Text, v: Text): Json { Json.from(Plan { cond: Cond { op: "eq", path: [at], value: v } }) }
 "#;
 
 /// What the programs may do.
@@ -582,7 +586,9 @@ impl Decider {
             "Table.swap(users, \"a\", Some(u), Some(u))",
             "(Text.length(Seal.seal(\"k\", Secret.wrap(u.pin))) > 50)",
             "(match Seal.open(\"k\", Seal.seal(\"k\", Secret.wrap(u.pin))) { Ok(pin) => Secret.equals(pin, \"4711\"), Err(_) => false })",
-        ][g.n(20)]
+            "(Table.queryCount(users, by(\"pin\", \"4711\")) > 1)",
+            "(Table.queryCount(users, by(\"name\", u.pin)) > 0)",
+        ][g.n(22)]
         .into()
     }
 
@@ -741,7 +747,7 @@ impl Decider {
     fn program(&mut self) -> String {
         let d = 1 + self.0.n(3);
         let (step, asks) = (self.step(d), self.asks(2));
-        let step = format!("Table.put(users, \"a\", one()); {step}");
+        let step = format!("Table.put(users, \"a\", one()); Table.put(users, \"b\", u); {step}");
         match self.0.n(6) {
             0 => format!("fn go(u: User): Bool / {DOES} {{ {step}; {asks} }}"),
             // What it gives back may be secret, but not what it logs.
@@ -789,4 +795,47 @@ async fn no_accepted_program_shows_what_a_secret_is() {
     wrong.sort_by_key(|w| w.len());
     assert!(wrong.is_empty(), "{}", wrong[..wrong.len().min(8)].join("\n\n"));
     assert!(refused > count / 5 && asked > count / 20, "it tries too little");
+}
+
+/// The checker can't read a plan that code writes itself, so the runtime looks for the labels.
+#[test]
+fn no_plan_asks_about_a_secret_field() {
+    let rows = r#"
+opaque type Token = { raw: Text @Secret } for token
+fn token(raw: Text): Token { Token { raw } }
+opaque type Pass = Pass(Token) for pass
+fn pass(raw: Text): Pass { Pass(token(raw)) }
+type Key = { id: Int, text: Text }
+type Row = { by: Text, email: Text @Personal, pin: Option<Text> @Secret, key: Key @Secret, old: Key, token: Token, pass: Option<Pass> }
+table rows: Table<Int, Row>
+fn found(plan: Text): List<Int> / {Db} {
+  let key = Key { id: 1, text: "k" };
+  let plan = Option.withDefault(Json.parse(plan), Json.from(()));
+  Table.put(rows, 1, Row { by: "ann", email: "ann@x.example", pin: Some("4711"), key, old: key, token: token("t"), pass: Some(pass("t")) });
+  [List.length(Table.query(rows, plan)), Table.queryCount(rows, plan)]
+}
+"#;
+    let eq = |path: &str, value: &str| format!(r#"{{ "op": "eq", "path": {path}, "value": {value} }}"#);
+    let whose = |cond: String| format!(r#"{{ "cond": {cond} }}"#);
+    let by = |path: &str| format!(r#"{{ "order": [{{ "path": ["by"] }}, {{ "path": {path} }}] }}"#);
+    let ask = |plan: &String| format!("{rows}\nfn go(): List<Int> / {{Db}} {{ found({plan:?}) }}\n");
+    for plan in [whose(eq(r#"["by"]"#, "\"ann\"")), whose(eq(r#"["email"]"#, "\"ann@x.example\"")), whose(eq(r#"["old", "id"]"#, "1")), by(r#"["email"]"#)] {
+        check(&ask(&plan), &[("go", "[1, 1]")]);
+    }
+    for (plan, field) in [
+        (whose(eq(r#"["pin"]"#, "\"4711\"")), "pin"),
+        (whose(r#"{ "op": "startsWith", "path": ["key", "text"], "value": "k" }"#.into()), "key.text"),
+        (whose(r#"{ "op": "in", "path": ["key", "id"], "values": [1, 2] }"#.into()), "key.id"),
+        (whose(eq(r#"["token"]"#, "\"t\"")), "token"),
+        (whose(eq(r#"["token", "raw"]"#, "\"t\"")), "token.raw"),
+        (whose(eq(r#"["pass"]"#, "\"t\"")), "pass"),
+        (whose(format!(r#"{{ "op": "or", "args": [{}, {{ "op": "not", "args": [{}] }}] }}"#, eq(r#"["by"]"#, "\"ann\""), eq(r#"["pin"]"#, "null"))), "pin"),
+        (by(r#"["pin"]"#), "pin"),
+        (by(r#"["token"]"#), "token"),
+    ] {
+        let why = format!(
+            "query plan refused: `.{field}` holds `@Secret` data, and which rows come back would say what that is: look for a hash of it, in a field of its own"
+        );
+        check_stops(&ask(&plan), &[("go", &why)]);
+    }
 }

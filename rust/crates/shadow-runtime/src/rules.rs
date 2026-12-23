@@ -13,11 +13,12 @@
 //! same on every database and in a test:
 //! - `unique`: rows are alike if a query finds them equal in every one of the fields. One with
 //!   `None` in any of them is like no other. A write that makes two rows alike fails ([`BROKEN`]).
+//!   None of them is labelled `@Secret`: whoever writes a guess would learn whether it is right.
 //! - `index` changes no answer, only how long one takes. Tables in memory have no use for it.
 
 use crate::cells::Cell;
 use crate::eval::{Defs, Error, Runtime, rt_error, rt_error_with};
-use crate::plan::{Col, cell, column};
+use crate::plan::{Col, HASHED, cell, column};
 use crate::value::{Value, plain_json};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as J, json};
@@ -151,10 +152,18 @@ fn read(plan: &J, defs: &dyn Defs, t: &TableDef) -> Result<Rule, Error> {
     if paths.is_empty() || paths.len() > MOST_FIELDS {
         return bad(format!("can't be kept: `{}` is on 1 to {MOST_FIELDS} fields, not {}", name.unwrap_or_default(), paths.len()));
     }
-    let col = |p: &J| match column(p, defs, t) {
-        Ok(Col::Key) => Err(error("can't be kept: the key is one of its own".into())),
-        Err(e) if e.code == "query" => Err(error(format!("can't be kept: {}", e.message()))),
-        r => r,
+    let col = |p: &J| {
+        let found = column(p, defs, t).map_err(|e| if e.code == "query" { error(format!("can't be kept: {}", e.message())) } else { e })?;
+        match found.col {
+            Col::Key => Err(error("can't be kept: the key is one of its own".into())),
+            Col::Field { path, .. } if found.secret && is == Is::Unique => {
+                let path = path.join(".");
+                Err(error(format!(
+                    "can't be kept: `.{path}` holds `@Secret` data, and a write that fails would say that another row has the same: put it on {HASHED}"
+                )))
+            }
+            col => Ok(col),
+        }
     };
     Ok(Rule { is, cols: paths.iter().map(col).collect::<Result<_, _>>()? })
 }

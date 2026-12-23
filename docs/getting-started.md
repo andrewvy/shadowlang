@@ -2625,6 +2625,8 @@ The checker follows labelled data and enforces a few rules:
   }
   ```
 
+  Which rows a query finds is decided too. So no query looks for rows by a `@Secret` field, or sorts by one. To find a member by a key, keep the key's hash in a field without the label, and look for that.
+
   `Secrets.matches(Secrets.get("webhook"), given)` needs no `asPublic`: nothing there has a label, and code can't take a `Secret` apart. Wrapping labelled data in a `Secret` doesn't take its label off, and neither does sealing it. How long code takes, and whether it fails on its own, as in a division by zero, is not checked.
 
 Printing a value with a derived `Show` masks labelled fields: `Member { apiKey: <masked>, email: <masked>, id: "m1" }`. When labelled data really may go somewhere, say why in the code with `asPublic(value, "reason")`, as in `asPublic(Response.json(201, m), "a new key, shown once to its owner")`. It performs the irreversible `Declassify` effect, so it appears in the effect delta, and in approvals on strict environments. The reason is recorded, never the value.

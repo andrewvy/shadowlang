@@ -36,13 +36,16 @@
 //! - `containsIgnoreCase` looks for the small letters of the value in the small letters of the
 //!   field: Unicode's full lower case of each text as a whole ([`small`]).
 //! - Every condition is true or false, never unknown: `not` of a comparison with `None` is defined.
+//!
+//! No plan looks at a field labelled `@Secret`, to compare it or to sort by it. Which rows come
+//! back would say what is in there, and the checker, which follows labels, can't read a plan.
 
 use crate::cells::Cell;
 use crate::eval::{Defs, Error, rt_error};
 use crate::value::{Record, Value};
 use serde_json::Value as J;
-use shadow_core::ast::{TableDef, Type, TypeDef};
-use shadow_lang::column::{ColumnType, StandIn, stand_in};
+use shadow_core::ast::{Label, TableDef, Type, TypeDef};
+use shadow_lang::column::{ColumnType, Shell, StandIn, stand_in};
 use shadow_lang::core::{FieldTypes, builtin_typedef};
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -53,6 +56,8 @@ pub const MAX_PARAMS: usize = 1000;
 pub const MAX_LIMIT: i64 = 10_000;
 /// How deep conditions may nest.
 const MAX_DEPTH: usize = 32;
+/// What can be compared in place of a secret.
+pub(crate) const HASHED: &str = "a hash of it, in a field of its own";
 
 /// A field that a query can compare: how a column holds its values, and whether it is an Option
 /// of them, so that it can be None.
@@ -136,6 +141,14 @@ struct Checker<'a> {
     params: usize,
 }
 
+/// The column that a path leads to.
+pub(crate) struct Found {
+    pub col: Col,
+    of: Compared,
+    /// It holds data labelled `@Secret`, or is in a record that is.
+    pub secret: bool,
+}
+
 /// The fields a condition or a sort names, as code writes them.
 fn path_text(x: &J) -> String {
     x.get("path").and_then(|p| p.as_array()).map(|p| p.iter().filter_map(|n| n.as_str()).collect::<Vec<_>>().join(".")).unwrap_or_default()
@@ -144,34 +157,41 @@ fn path_text(x: &J) -> String {
 impl Checker<'_> {
     /// The column that a condition or a sort is on.
     fn col(&self, x: &J) -> Result<(Col, Compared), Error> {
-        self.at(x.get("path").unwrap_or(&J::Null)).map_err(|e| if e.code == "query" { bad(e.message()) } else { e })
+        let found = self.at(x.get("path").unwrap_or(&J::Null)).map_err(|e| if e.code == "query" { bad(e.message()) } else { e })?;
+        if found.secret {
+            return Err(bad(format!("`.{}` holds `@Secret` data, and which rows come back would say what that is: look for {HASHED}", path_text(x))));
+        }
+        Ok((found.col, found.of))
     }
 
     /// The column at the end of a path.
-    fn at(&self, path: &J) -> Result<(Col, Compared), Error> {
+    fn at(&self, path: &J) -> Result<Found, Error> {
         let bad = |msg: String| rt_error("query", msg);
         let names: Vec<&str> = path.as_array().into_iter().flatten().filter_map(|p| p.as_str()).collect();
         if names.is_empty() || path.as_array().is_none_or(|p| p.len() != names.len()) {
             return Err(bad("a path is a list of field names".into()));
         }
         if names == ["$key"] {
-            return Ok((Col::Key, self.key.clone()));
+            return Ok(Found { col: Col::Key, of: self.key.clone(), secret: false });
         }
-        let (t, held) = self.field(&names)?.ok_or_else(|| bad(format!("the table's rows have no field `{}`", names.join("."))))?;
+        let (t, held, secret) = self.field(&names)?.ok_or_else(|| bad(format!("the table's rows have no field `{}`", names.join("."))))?;
         let (t, nullable) = if let Type::Option { a } = t { (*a, true) } else { (t, false) };
         let is = self.column_type(&t)?.ok_or_else(|| bad(format!("`.{}` can't be compared: a table keeps its values as JSON", names.join("."))))?;
         let of = Compared { is, nullable };
-        Ok((Col::Field { path: names.into_iter().map(str::to_string).collect(), held, of: of.clone() }, of))
+        let col = Col::Field { path: names.into_iter().map(str::to_string).collect(), held, of: of.clone() };
+        Ok(Found { col, of, secret: secret || self.secret_inside(&t)? })
     }
 
     fn column_type(&self, t: &Type) -> Result<Option<ColumnType>, Error> {
         ColumnType::of(t, &mut |h| type_def(self.defs, h))
     }
 
-    /// The type of the field at the end of a path, where each name before the last is a record's.
-    fn field(&self, path: &[&str]) -> Result<Option<(Type, Held)>, Error> {
+    /// The type of the field at the end of a path, where each name before the last is a record's,
+    /// and whether one of them is labelled `@Secret`.
+    fn field(&self, path: &[&str]) -> Result<Option<(Type, Held, bool)>, Error> {
         let mut t = self.row.clone();
         let mut held = Some(vec![]);
+        let mut secret = false;
         for name in path {
             let Type::Named { h, args } = &t else { return Ok(None) };
             let Some(td) = type_def(self.defs, h)? else { return Ok(None) };
@@ -183,9 +203,18 @@ impl Checker<'_> {
             }
             let fields = FieldTypes::of(&td, h, args).record;
             let Some((_, of)) = fields.into_iter().flatten().find(|(n, _)| n == name) else { return Ok(None) };
+            secret |= is_secret(&td, name);
             t = of;
         }
-        Ok(Some((t, held)))
+        Ok(Some((t, held, secret)))
+    }
+
+    /// Whether what a column holds for an opaque type is labelled `@Secret` in there.
+    fn secret_inside(&self, t: &Type) -> Result<bool, Error> {
+        let Type::Named { h, args } = t else { return Ok(false) };
+        let Some(td) = type_def(self.defs, h)? else { return Ok(false) };
+        let Some(StandIn::Inner(shell, of)) = stand_in(h, &td, args.as_deref().unwrap_or_default()) else { return Ok(false) };
+        Ok(matches!(shell, Shell::Field(name) if is_secret(&td, &name)) || self.secret_inside(&of)?)
     }
 
     fn count(&mut self) -> Result<(), Error> {
@@ -290,14 +319,18 @@ impl Checker<'_> {
     }
 }
 
+fn is_secret(td: &TypeDef, field: &str) -> bool {
+    td.labels.as_ref().and_then(|l| l.get(field)) == Some(&Label::Secret)
+}
+
 /// How the key of a table compares.
 fn key_of(table: &TableDef) -> Compared {
     Compared { is: if matches!(table.key, Type::Int) { ColumnType::Int } else { ColumnType::Text }, nullable: false }
 }
 
 /// The column that a path leads to in the rows of a table.
-pub(crate) fn column(path: &J, defs: &dyn Defs, table: &TableDef) -> Result<Col, Error> {
-    Ok(Checker { defs, row: &table.row, key: key_of(table), params: 0 }.at(path)?.0)
+pub(crate) fn column(path: &J, defs: &dyn Defs, table: &TableDef) -> Result<Found, Error> {
+    Checker { defs, row: &table.row, key: key_of(table), params: 0 }.at(path)
 }
 
 /// Check a plan against a table's rows and key. The answer is safe to run: every name exists,

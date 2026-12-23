@@ -95,7 +95,7 @@ fn a_rule_that_can_not_be_kept_says_why() {
         format!(
             r#"
 type Address = {{ city: Text }}
-type Row = {{ name: Text, file: Bytes, address: Address, tags: List<Text>, scan: Scan }}
+type Row = {{ name: Text, file: Bytes, address: Address, tags: List<Text>, scan: Scan, pin: Text @Secret }}
 type Scan = {{ page: Bytes }}
 fn plan<k, r>(json: Text): TableRule<k, r> {{ TableRule {{ plan: Option.withDefault(Json.parse(json), Json.from(0)), tables: [] }} }}
 #[plan("{}")] table rows: Table<Int, Row>
@@ -117,10 +117,16 @@ fn use(): Int / {{Db}} {{ Table.count(rows) }}
             "this `shadow` doesn't know, `unique` with `where`: it may take a newer `shadow`, or an older version of the library that the rule comes from",
         ),
         (r#"{"rule":"unique","paths":[["name"]],"refused":"it is Tuesday"}"#, "can't be kept: it is Tuesday"),
+        (
+            r#"{"rule":"unique","paths":[["name"],["pin"]]}"#,
+            "can't be kept: `.pin` holds `@Secret` data, and a write that fails would say that another row has the same: put it on a hash of it, in a field of its own",
+        ),
     ] {
         check_stops(&table(rule), &[("use", &format!("the table rows has a rule that {why}"))]);
     }
-    check(&table(r#"{"rule":"unique","paths":[["address","city"],["name"]],"where":null}"#), &[("use", "0")]);
+    for rule in [r#"{"rule":"unique","paths":[["address","city"],["name"]],"where":null}"#, r#"{"rule":"index","paths":[["pin"]]}"#] {
+        check(&table(rule), &[("use", "0")]);
+    }
 }
 
 /// What a library has for rules, and tables with some that no version knows.
