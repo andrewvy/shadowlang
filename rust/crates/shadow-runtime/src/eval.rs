@@ -17,9 +17,11 @@
 
 use crate::atomic::{Atomic, Transaction};
 use crate::builtins;
+use crate::images;
 use crate::receive::{Incoming, step_of};
 use crate::regions::{HNode, Handlers, Mark};
 use crate::structural::{attributes_dict, structural_dict};
+use crate::turns::{self, aside};
 use crate::value::*;
 use indexmap::IndexMap;
 use shadow_core::ast::{Def, Expr, ExprKind, HandleClause, Pat, TermDef, Type, TypeDef};
@@ -487,8 +489,17 @@ pub type Sink = Arc<dyn Fn(Vec<u8>) -> Result<(), String> + Send + Sync>;
 pub const CLIENT_GONE: &str = "clientGone";
 
 /// The fuel of a run that no request waits for: a job, a scheduled run, or the making of a recipe
-/// that a page links. What such a run waits for itself, it pays for (`Derive.get`).
-pub const BACKGROUND_FUEL: i64 = 100_000_000;
+/// that a page links. What such a run waits for itself, it pays for (`Derive.get`). It is about a
+/// minute of work, or 16 megapixels of AVIF.
+pub const BACKGROUND_FUEL: i64 = 1_000_000_000;
+
+/// The steps for a function that somebody runs by hand (`shadow run`): as many as it gets on a
+/// server, where only what runs in the background may wait for recipes.
+pub fn fuel_by_hand(f: &Type) -> i64 {
+    let waits = matches!(f, Type::Fn { eff, .. } if eff.iter().any(|e| e == "Derive" || e.starts_with("Derive<")));
+    if waits { BACKGROUND_FUEL } else { DEFAULT_FUEL }
+}
+
 /// How deep recipes may wait on recipes.
 pub const MAX_DERIVE_DEPTH: usize = 64;
 
@@ -695,6 +706,11 @@ impl Runtime {
         o.effects = self.effects.replace(o.effects);
         std::mem::swap(&mut *self.transaction.borrow_mut(), &mut o.transaction);
         std::mem::swap(&mut *self.making.borrow_mut(), &mut o.making);
+    }
+
+    /// Whether this is part of a recipe's work.
+    pub(crate) fn makes_recipe(&self) -> bool {
+        !self.making.borrow().is_empty()
     }
 
     /// Run a recipe's work: with the run's fuel, memory, time and stop flag, and none of its
@@ -1609,7 +1625,7 @@ impl Runtime {
                     Ctl::Err(e) if e.code == "fuel" && e.text.starts_with(OUT_OF_FUEL) => Ctl::Err(rt_error(
                         "fuel",
                         format!(
-                            "evaluation ran out of fuel while it made a recipe (its work is {}). Making one counts as work of the run that waits for it, so if there are many, queue a job for each",
+                            "evaluation ran out of fuel while it made a recipe (its work is {}). Making one counts as work of the run that waits for it: if there are many, queue a job for each, and make a large picture smaller before it is encoded",
                             short_hash(&d.work)
                         ),
                     )),
@@ -1623,9 +1639,13 @@ impl Runtime {
                 let Some(Value::Asset(a)) = args.first() else { return fail("runtime", "Image.decode needs an image asset") };
                 let sha = a.meta.sha256.clone();
                 let bytes = self.asset_bytes(&sha)?;
-                self.charge(crate::images::fuel_for(bytes.len() as u64 * 4))?;
-                let img = crate::images::decode(&bytes).map_err(|e| Ctl::Err(rt_error("runtime", e)))?;
-                self.charge(crate::images::fuel_for(img.width() as u64 * img.height() as u64))?;
+                let units = images::work_of_decode(&bytes).map_err(|e| Ctl::Err(rt_error("runtime", e)))?;
+                self.work(units)?;
+                // The run keeps `bytes` and frees them itself: they count as what it holds.
+                let file = bytes.clone();
+                let img = aside(units, self.makes_recipe(), move || images::decode(&file), |r| r.as_ref().map_or(0, images::held))
+                    .map_err(|e| Ctl::Err(rt_error("runtime", e)))?;
+                drop(bytes);
                 self.record(op, vec![Value::text(&sha)], Value::Unit);
                 Ok(Value::Pixels(Arc::new(img)))
             }
@@ -1633,8 +1653,11 @@ impl Runtime {
                 let Some(Value::Pixels(p)) = args.first() else { return fail("runtime", "Image.encode needs decoded pixels") };
                 let format = args.get(1).and_then(|v| v.as_str()).unwrap_or_default().to_string();
                 let quality = args.get(2).and_then(|v| v.as_int()).unwrap_or(0);
-                self.charge(crate::images::fuel_for(p.width() as u64 * p.height() as u64 * 20))?;
-                let bytes = crate::images::encode(p, &format, quality).map_err(|e| Ctl::Err(rt_error("runtime", e)))?;
+                let units = images::work_of_encode(p, &format, quality);
+                self.work(units)?;
+                let (p, to) = (p.clone(), format.clone());
+                let work = move || images::encode(&p, &to, quality);
+                let bytes = aside(units, self.makes_recipe(), work, |r| r.as_ref().map_or(0, Vec::capacity)).map_err(|e| Ctl::Err(rt_error("runtime", e)))?;
                 let meta = shadow_core::asset::sniff(&format!("out.{}", if format == "jpeg" { "jpg" } else { &format }), &bytes)
                     .map_err(|e| Ctl::Err(rt_error("runtime", e)))?;
                 // The environment keeps the bytes; the program gets an asset that names them.
@@ -1742,20 +1765,20 @@ impl Runtime {
     /// A recipe's output: the one the environment kept for its key, or else made now, and handed to
     /// the environment to keep (whoever keeps one first wins).
     fn derive(&self, d: &DerivedVal) -> R<Value> {
-        let key = Value::text(&d.key);
-        // An island's script is an asset that only this makes: anything else kept by its key is not one.
-        let fits = |v: Option<&Value>| d.work != crate::island::WORK || matches!(v, Some(Value::Asset(a)) if a.h == crate::island::ASSET);
-        if let Value::Ctor(c) = self.handler.perform("Derive.lookup", std::slice::from_ref(&key))?
-            && &*c.c == "Some"
-            && fits(c.a.first())
-        {
-            return Ok(c.a.first().cloned().unwrap_or_default());
+        if let Some(v) = self.derived(d)? {
+            return Ok(v);
         }
         if self.making.borrow().iter().any(|k| **k == *d.key) {
             return fail("runtime", format!("recipe {} waits on its own output", d.key));
         }
         if self.making.borrow().len() >= MAX_DERIVE_DEPTH {
             return fail("runtime", format!("recipes wait on recipes more than {MAX_DERIVE_DEPTH} deep"));
+        }
+        let turn = if self.makes_recipe() { None } else { turns::of_recipe() };
+        if turn.as_ref().is_some_and(|t| t.waited)
+            && let Some(v) = self.derived(d)?
+        {
+            return Ok(v);
         }
         let out = self.as_recipe(&d.key, || {
             if d.work == crate::island::WORK {
@@ -1768,7 +1791,16 @@ impl Runtime {
         if let Err(e) = recipe_json(&out) {
             return fail("runtime", format!("recipe {}: its output must be plain data ({e})", d.key));
         }
-        Ok(self.handler.perform("Derive.keep", &[key, out])?)
+        Ok(self.handler.perform("Derive.keep", &[Value::text(&d.key), out])?)
+    }
+
+    /// The output that the environment keeps for a recipe, if there is one.
+    fn derived(&self, d: &DerivedVal) -> R<Option<Value>> {
+        let Value::Ctor(c) = self.handler.perform("Derive.lookup", &[Value::text(&d.key)])? else { return Ok(None) };
+        let v = c.a.first().filter(|_| &*c.c == "Some");
+        // An island's script is an asset that only this makes: anything else kept by its key is not one.
+        let fits = |v: &Value| d.work != crate::island::WORK || matches!(v, Value::Asset(a) if a.h == crate::island::ASSET);
+        Ok(v.filter(|v| fits(v)).cloned())
     }
 
     /// The script of an island (island.rs), kept as a file.

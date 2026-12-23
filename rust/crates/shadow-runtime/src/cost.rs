@@ -12,8 +12,9 @@
 //!
 //! What can only be known on the way is charged there: `==` (`Runtime::equal`), comparing,
 //! sorting and decoding by a type's structure (structural.rs, ordered.rs), signatures and hashes
-//! (crypto.rs), pixels (images.rs), and native std functions (jets.rs). An effect is one step: it
-//! mostly waits for something outside the run, and the time a request has covers that.
+//! (crypto.rs), and native std functions (jets.rs). An effect is one step: it mostly waits for
+//! something outside the run, and the time a request has covers that. Reading and writing a
+//! picture's file also pays for its size (images.rs).
 //! `shadow-libs/tests/it/costs.rs` prints what a step of each built-in takes on your machine.
 
 use crate::eval::{MAX_ENCODED, MAX_LIST};
@@ -397,6 +398,8 @@ pub(crate) fn of(name: &str) -> Cost {
         "Records.keyPath" | "Records.hash" => before(|a| digested(arg(a, 0)).saturating_mul(2)),
         // Effects the run does itself, with a secret it may not see.
         "Secrets.hmac" => before(|a| hashed(bytes(a, 2))),
+        "Image.crop" => before(crate::images::work_of_crop),
+        "Image.resize@1" => before(crate::images::work_of_resize),
         "Secrets.hmacSha256" | "Secrets.matches" => before(|a| hashed(text(a, 1).len())),
         _ => Cost::default(),
     }
@@ -431,7 +434,7 @@ mod tests {
         Text.of Html.of Html.attr Json.decode Field.attributes
         Task.all Task.map Task.mapUpTo Task.race
         Crypto.hash Crypto.hmac Crypto.verify Crypto.checkKey Crypto.equal Crypto.pbkdf2
-        Image.crop Image.resize@1 Layer.etag";
+        Layer.etag";
 
     /// Whether a value of this type can be of any size.
     fn any_size(t: &Type) -> bool {

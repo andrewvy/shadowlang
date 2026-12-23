@@ -295,7 +295,7 @@
  "Image.height": "How many pixels high it is.",
  "Image.crop": "A part of a picture: `width` by `height` pixels from the corner at `x` and `y`. A box that reaches past the picture is cut off at its edge.",
  "Image.resize@1": "The picture scaled to `width` by `height` pixels.",
- "Image.encode@1": "A picture file from pixels: `\"avif\"`, `\"jpeg\"` or `\"png\"`, with a quality from 1 to 100 (a PNG loses nothing at any).",
+ "Image.encode@1": "A picture file from pixels: `\"avif\"`, `\"jpeg\"` or `\"png\"`, with a quality from 1 to 100 (a PNG loses nothing at any). An AVIF is the smallest file and by far the most work: at 800 by 600 pixels and quality 60 it takes 30,000,000 steps, a JPEG 240,000. So make a picture as small as the page shows it first.",
  "Derived.url": "The address of what a recipe makes. The server makes it when a browser first asks for it.\n\n```\nText.startsWith(Derived.url(Derived.of(theme, \"red\")), \"/\")\n```",
  "Asset.text": "What is in a text asset: a stylesheet, a script, an SVG or JSON.\n\n```\nAsset.text(Css.of(\"a { color: red }\")) == \"a { color: red }\"\n```",
  "Css.of": "A stylesheet made by a recipe from text, kept like any other output.\n\n```\nAsset.mediaType(Css.of(\"a { color: red }\")) == \"text/css\"\n```",

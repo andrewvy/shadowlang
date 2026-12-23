@@ -1672,13 +1672,14 @@ async fn run_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str) -> 
         _ => vec![],
     };
     let args = args_of(&name, &params, &a.pos[2..])?;
+    let fuel = Some(shadow_runtime::eval::fuel_by_hand(&td.sig));
     ws.envs.cb.storage_closure([hash.as_str()]).await?;
     let defs = shadow_runtime::handlers::FrozenDefs::of(&ws.envs.cb);
     let config = shadow_runtime::handlers::config_from(std::env::vars(), a.all("config")).map_err(|e| err("usage", e))?;
     let h = hash.clone();
     let res = tokio::task::spawn_blocking(move || {
         let handler = Arc::new(shadow_runtime::TestHandler::new(Some(defs.clone())).with_config(config));
-        let rt = shadow_runtime::Runtime::new(defs, shadow_runtime::RuntimeOptions { handler, granted: None, fuel: None });
+        let rt = shadow_runtime::Runtime::new(defs, shadow_runtime::RuntimeOptions { handler, granted: None, fuel });
         let v = rt.call(&h, args);
         let events: Vec<Value> = rt
             .events()

@@ -7,10 +7,11 @@
 //!
 //! cargo test --profile quick -p shadow-libs --test it costs:: -- --ignored --nocapture
 
-use crate::common::{Loaded, load};
+use crate::common::{Loaded, load_with, photo};
 use shadow_runtime::handlers::{FrozenDefs, TestHandler};
 use shadow_runtime::{Defs, Runtime, RuntimeOptions, Value, show_value};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 const SRC: &str = r#"
@@ -171,6 +172,21 @@ fn cost.c.task(k: Int, n: Int): Int { let xs = cost.ints(n); cost.times(k, fn(i:
 fn cost.c.sign(k: Int, n: Int): Int / {Random} { let key = cost.key(); let b = cost.bytes(n); cost.times(k, fn(i: Int) => match Signing.sign(key, b) { Ok(_) => true, Err(_) => false }) }
 fn cost.c.verify(k: Int, n: Int): Int / {Random} { let key = cost.key(); let b = cost.bytes(n); let p = Signing.publicKey(key) |> std.Result.withDefault(""); let s = Signing.sign(key, b) |> std.Result.withDefault(""); cost.times(k, fn(i: Int) => Signing.verify(p, b, s)) }
 fn cost.c.publicKey(k: Int, n: Int): Int / {Random} { let key = cost.key(); cost.times(k, fn(i: Int) => match Signing.publicKey(key) { Ok(_) => true, Err(_) => false }) }
+
+// ---------- pictures of n pixels ----------
+asset cost.photo = "photo.png"
+fn cost.picture(n: Int): Pixels / {Derive} { Image.resize(Image.decode(cost.photo), n / 20, 20) }
+fn cost.wide(p: Pixels): Bool { Image.width(p) > 0 }
+fn cost.drawn(k: Int, f: fn(Int) -> Bool / {Derive}): Int / {Derive} { List.fold(List.range(0, k), 0, fn(a: Int, i: Int) => if f(i) { a + 1 } else { a }) }
+fn cost.p.decodeJpeg(k: Int, n: Int): Int / {Derive} { let a = Image.encode(cost.picture(n), "jpeg", 80); cost.drawn(k, fn(i: Int) => cost.wide(Image.decode(a))) }
+fn cost.p.decodePng(k: Int, n: Int): Int / {Derive} { let a = Image.encode(cost.picture(n), "png", 80); cost.drawn(k, fn(i: Int) => cost.wide(Image.decode(a))) }
+fn cost.p.crop(k: Int, n: Int): Int / {Derive} { let p = cost.picture(n); cost.drawn(k, fn(i: Int) => cost.wide(Image.crop(p, 0, 0, n / 20, 19))) }
+fn cost.p.grow(k: Int, n: Int): Int / {Derive} { let p = Image.decode(cost.photo); cost.drawn(k, fn(i: Int) => cost.wide(Image.resize(p, n / 20, 20))) }
+fn cost.p.shrink(k: Int, n: Int): Int / {Derive} { let p = cost.picture(n); cost.drawn(k, fn(i: Int) => cost.wide(Image.resize(p, 8, 8))) }
+fn cost.p.avif(k: Int, n: Int): Int / {Derive} { let p = cost.picture(n); cost.drawn(k, fn(i: Int) => Asset.size(Image.encode(p, "avif", 60)) > 0) }
+fn cost.p.avifGood(k: Int, n: Int): Int / {Derive} { let p = cost.picture(n); cost.drawn(k, fn(i: Int) => Asset.size(Image.encode(p, "avif", 100)) > 0) }
+fn cost.p.jpeg(k: Int, n: Int): Int / {Derive} { let p = cost.picture(n); cost.drawn(k, fn(i: Int) => Asset.size(Image.encode(p, "jpeg", 80)) > 0) }
+fn cost.p.png(k: Int, n: Int): Int / {Derive} { let p = cost.picture(n); cost.drawn(k, fn(i: Int) => Asset.size(Image.encode(p, "png", 100)) > 0) }
 "#;
 
 /// The answer, the steps used and the seconds of one run, in a coroutine as a server runs it
@@ -179,7 +195,8 @@ fn run(defs: &Arc<dyn Defs>, h: &str, k: i64, n: i64, compiled: bool) -> (String
     const FUEL: i64 = 10_000_000_000;
     let (defs, h) = (defs.clone(), h.to_string());
     let body = move || {
-        let rt = Runtime::new(defs, RuntimeOptions { handler: Arc::new(TestHandler::new(None)), granted: None, fuel: Some(FUEL) }).compiled(compiled);
+        let handler = Arc::new(TestHandler::new(Some(defs.clone())));
+        let rt = Runtime::new(defs, RuntimeOptions { handler, granted: None, fuel: Some(FUEL) }).compiled(compiled);
         let t = Instant::now();
         let r = rt.call(&h, vec![Value::Int(k), Value::Int(n)]);
         let secs = t.elapsed().as_secs_f64();
@@ -190,7 +207,7 @@ fn run(defs: &Arc<dyn Defs>, h: &str, k: i64, n: i64, compiled: bool) -> (String
 
 async fn loaded() -> (Loaded, Arc<dyn Defs>, Vec<String>) {
     shadow_deploy::platform::install();
-    let l = load(&[SRC]).await;
+    let l = load_with(&[SRC], false, vec![("photo.png".into(), photo())]).await;
     let defs: Arc<dyn Defs> = FrozenDefs::of(&l.cb);
     let names = l.ns.keys().filter(|n| n.strip_prefix("cost.").is_some_and(|n| n.contains('.'))).cloned().collect();
     (l, defs, names)
@@ -199,18 +216,18 @@ async fn loaded() -> (Loaded, Arc<dyn Defs>, Vec<String>) {
 #[tokio::test(flavor = "multi_thread")]
 async fn every_call_pays_for_the_size_of_its_data_compiled_or_not() {
     let (l, defs, names) = loaded().await;
+    let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
-        for part in names.chunks(names.len().div_ceil(4)) {
-            let (l, defs) = (&l, &defs);
-            s.spawn(move || {
-                for name in part {
+        for _ in 0..4 {
+            s.spawn(|| {
+                while let Some(name) = names.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let h = &l.ns[name];
                     let call = |n: i64| {
-                        let (a, once, _) = run(defs, h, 1, n, true);
-                        let (b, evaluated, _) = run(defs, h, 1, n, false);
+                        let (a, once, _) = run(&defs, h, 1, n, true);
+                        let (b, evaluated, _) = run(&defs, h, 1, n, false);
                         assert_eq!((name, &a, once), (name, &b, evaluated), "compiled and evaluated differ for n = {n}");
                         assert!(a.parse::<i64>().is_ok(), "{name} answered {a}");
-                        run(defs, h, 3, n, true).1 - run(defs, h, 2, n, true).1
+                        run(&defs, h, 3, n, true).1 - run(&defs, h, 2, n, true).1
                     };
                     let (small, large) = (call(200), call(2000));
                     // A key is as large as another, and adding to a list copies its last block.
