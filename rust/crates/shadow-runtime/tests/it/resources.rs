@@ -4,11 +4,11 @@
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_runtime::co;
 use shadow_runtime::handlers::FrozenDefs;
-use shadow_runtime::resources::{Driver, Pool, PoolSpec, Resources};
+use shadow_runtime::resources::{Driver, DriverHandler, MakeHandler, Pool, PoolSpec, Resources};
 use shadow_runtime::{Defs, EffectHandler, Error, Value};
 use shadow_store::MemoryStore;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -61,11 +61,34 @@ fn fixture() -> Fixture {
     })
 }
 
-/// The pool's handler: numbers connections, keeps a log, and refuses what it doesn't know.
+/// The handler of all connections: numbers them, keeps a log, and refuses what it doesn't know.
 #[derive(Default)]
 struct DriverIo {
     next: AtomicI64,
     log: Mutex<Vec<String>>,
+    /// How many handlers the pool asked for.
+    made: AtomicI64,
+    /// Something came in on a connection that nobody uses.
+    spoke: AtomicBool,
+}
+
+impl DriverHandler for DriverIo {
+    fn quiet(&self) -> bool {
+        !self.spoke.load(Ordering::SeqCst)
+    }
+    fn wait_for(&self, up_to: Option<Duration>) {
+        if let Some(t) = up_to {
+            self.log.lock().unwrap().push(format!("up to {}s", t.as_secs()));
+        }
+    }
+}
+
+fn handlers(io: &Arc<DriverIo>) -> MakeHandler {
+    let io = io.clone();
+    Box::new(move || {
+        io.made.fetch_add(1, Ordering::SeqCst);
+        io.clone()
+    })
 }
 
 impl EffectHandler for DriverIo {
@@ -92,8 +115,7 @@ fn spec(f: &Fixture, settings: &str, max: usize) -> PoolSpec {
 
 fn pool(f: &Fixture, settings: &str, max: usize) -> (Arc<Pool>, Arc<DriverIo>) {
     let io = Arc::new(DriverIo::default());
-    let io2 = io.clone();
-    (Pool::new(f.defs.clone(), spec(f, settings, max), Box::new(move || io2 as Arc<dyn EffectHandler>)), io)
+    (Pool::new(f.defs.clone(), spec(f, settings, max), handlers(&io)), io)
 }
 
 /// Run `body` in an evaluation coroutine, as a server's request does.
@@ -115,8 +137,7 @@ fn a_pool_reuses_connections_and_pings_old_ones() {
 
     let f = fixture();
     let (p, io) = pool(&f, "ok", 4);
-    let q = Value::fn_ref(&f.ns["d.query"]);
-    let (p2, q2) = (p.clone(), q.clone());
+    let (p2, q2) = (p.clone(), f.ns["d.query"].clone());
     let out = served(move || {
         let mut a = p2.borrow(None).unwrap();
         let r = a.call(&q2, vec![Value::text("select 1")]).unwrap();
@@ -145,8 +166,23 @@ fn a_pool_reuses_connections_and_pings_old_ones() {
         a.conn().as_int()
     });
     assert_eq!(got, Some(1));
-    assert_eq!(log(&io), vec!["ping 2", "close 2", "ping 1"]);
+    assert_eq!(log(&io), vec!["up to 5s", "ping 2", "close 2", "up to 5s", "ping 1"]);
     assert_eq!(p.open_count(), 1);
+
+    // One that was used just now, too, if something came in on it since: the other side may have
+    // hung up. When there is no time left to ask it, a new one is opened.
+    io.spoke.store(true, Ordering::SeqCst);
+    let (p2, q2) = (p.clone(), f.ns["d.query"].clone());
+    let got = served(move || {
+        let a = p2.borrow(None).unwrap().conn().as_int();
+        let mut b = p2.borrow(Some(Instant::now())).unwrap();
+        b.call_for(2, Some(Duration::from_secs(90)), &q2, vec![Value::text("a long one")]).unwrap();
+        (a, b.conn().as_int())
+    });
+    assert_eq!(got, (Some(1), Some(3)));
+    assert_eq!(log(&io), vec!["up to 5s", "ping 1", "close 1", "open 3 to tcp://db.test:5432", "up to 90s", "query 3"]);
+    // Each has a handler of its own.
+    assert_eq!((p.open_count(), io.made.load(Ordering::SeqCst)), (1, 3));
 }
 
 #[test]
@@ -182,7 +218,7 @@ fn a_full_pool_makes_a_borrow_wait_then_time_out() {
 fn driver_code_has_its_own_grants_and_fuel() {
     let f = fixture();
     let (p, io) = pool(&f, "ok", 2);
-    let (sneaky, spin) = (Value::fn_ref(&f.ns["d.sneaky"]), Value::fn_ref(&f.ns["d.spin"]));
+    let (sneaky, spin) = (f.ns["d.sneaky"].clone(), f.ns["d.spin"].clone());
     let p2 = p.clone();
     let (denied, fuel) = served(move || {
         let mut a = p2.borrow(None).unwrap();
@@ -206,9 +242,9 @@ fn resources_open_before_use_and_close_when_let_go() {
     let io = Arc::new(DriverIo::default());
 
     // A pool that can't connect is not kept, and says why.
-    let (r2, f2, io2) = (res.clone(), f.defs.clone(), io.clone());
+    let (r2, f2, make) = (res.clone(), f.defs.clone(), handlers(&io));
     let bad = spec(&f, "bad", 2);
-    let e = served(move || r2.open(f2, bad, Box::new(move || io2 as Arc<dyn EffectHandler>)).err().unwrap());
+    let e = served(move || r2.open(f2, bad, make).err().unwrap());
     assert!(e.message().contains("password authentication failed"), "{}", e.message());
     assert!(res.keys().is_empty());
 
@@ -217,10 +253,10 @@ fn resources_open_before_use_and_close_when_let_go() {
     assert_eq!(good.key, again.key);
     assert_ne!(good.key, spec(&f, "other", 2).key);
     let key = good.key.clone();
-    let (r2, f2, io2, io3) = (res.clone(), f.defs.clone(), io.clone(), io.clone());
+    let (r2, f2, make, make2) = (res.clone(), f.defs.clone(), handlers(&io), handlers(&io));
     let held = served(move || {
-        let p = r2.open(f2.clone(), good, Box::new(move || io2 as Arc<dyn EffectHandler>)).unwrap();
-        let p2 = r2.open(f2, again, Box::new(move || io3 as Arc<dyn EffectHandler>)).unwrap();
+        let p = r2.open(f2.clone(), good, make).unwrap();
+        let p2 = r2.open(f2, again, make2).unwrap();
         assert!(Arc::ptr_eq(&p, &p2));
         p.borrow(None).unwrap()
     });

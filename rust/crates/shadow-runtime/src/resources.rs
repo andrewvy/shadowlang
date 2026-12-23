@@ -6,8 +6,8 @@
 //! A driver is Shadowlang code: `connect(origin, settings): Result<c, Text>` makes a
 //! connection value (a socket plus its session state), and optional `ping(c)` and `close(c)`
 //! check one before reuse and close it. The pool keeps those values. Driver code runs in a
-//! runtime of its own, with its own fuel and the pool's own effect handler (so the sockets it
-//! opens belong to the pool, not to the request that borrowed it) and only the grants the
+//! runtime of its own, with its own fuel and an effect handler of the connection (so the sockets
+//! it opens belong to that, not to the request that borrowed it) and only the grants the
 //! pool was given, such as `Net<tcp://db:5432>`. The app's fuel and grants are not touched.
 //!
 //! Everything here that runs driver code must be called in an evaluation coroutine (a
@@ -30,8 +30,10 @@ pub const DEFAULT_BORROW_MS: u64 = 5_000;
 pub const DRIVER_FUEL: i64 = 2_000_000;
 /// Longest one call of driver code may run (it is stopped between steps after this).
 pub const DRIVER_CALL_MS: u64 = 30_000;
-/// A connection idle for less than this is reused without a ping.
+/// A connection idle for less than this is reused without a ping, if it is quiet.
 pub const PING_AFTER_MS: u64 = 1_000;
+/// How long a connection has to answer a ping.
+const PING_WAIT: Duration = Duration::from_secs(5);
 /// The error code of a borrow that waited too long.
 pub const POOL_TIMEOUT: &str = "timeout";
 
@@ -77,12 +79,28 @@ pub fn key(d: &Driver, origin: &Value, settings: &Value) -> String {
     format!("res_{}", &hex::encode(sha2::Digest::finalize(h))[..32])
 }
 
-/// Makes the effect handler a pool's driver code runs with: one per pool, so what it opens
-/// (sockets) is the pool's.
-pub type MakeHandler = Box<dyn FnOnce() -> Arc<dyn EffectHandler> + Send>;
+/// What the driver's code of one connection runs with. What it opens (sockets) closes with it.
+pub trait DriverHandler: EffectHandler {
+    /// Whether nothing has come in since the driver read last. If the other side hung up, it isn't.
+    fn quiet(&self) -> bool {
+        true
+    }
+    /// How long each wait may take from now on (None: as long as usual).
+    fn wait_for(&self, _: Option<Duration>) {}
+}
+
+/// Makes the handler of a new connection.
+pub type MakeHandler = Box<dyn Fn() -> Arc<dyn DriverHandler> + Send + Sync>;
+
+/// One open connection.
+struct Link {
+    /// The driver's value for it.
+    conn: Value,
+    io: Arc<dyn DriverHandler>,
+}
 
 struct Idle {
-    conn: Value,
+    link: Link,
     since: Instant,
 }
 
@@ -90,10 +108,10 @@ struct Idle {
 pub struct Pool {
     spec: PoolSpec,
     defs: Arc<dyn Defs>,
-    handler: Arc<dyn EffectHandler>,
+    make: MakeHandler,
     idle: Mutex<Vec<Idle>>,
     /// Connections to close at the next chance (given back outside a coroutine, or after a drain).
-    doomed: Mutex<Vec<Value>>,
+    doomed: Mutex<Vec<Link>>,
     permits: Arc<Semaphore>,
     /// Connections open now, idle or lent.
     open: AtomicUsize,
@@ -105,7 +123,7 @@ impl Pool {
     pub fn new(defs: Arc<dyn Defs>, spec: PoolSpec, make: MakeHandler) -> Arc<Pool> {
         let permits = Arc::new(Semaphore::new(spec.max.max(1)));
         Arc::new(Pool {
-            handler: make(),
+            make,
             spec,
             defs,
             idle: Mutex::new(vec![]),
@@ -133,16 +151,18 @@ impl Pool {
         self.closing.load(Ordering::SeqCst)
     }
 
-    /// Run driver code `f(args)` in a runtime of the pool's own: its fuel, its handler, its grants.
-    pub fn run(&self, f: &Value, args: Vec<Value>) -> Result<Value, Error> {
-        self.run_with(self.spec.fuel, f, args)
-    }
-
-    fn run_with(&self, fuel: i64, f: &Value, args: Vec<Value>) -> Result<Value, Error> {
-        let rt = Runtime::new(self.defs.clone(), RuntimeOptions { handler: self.handler.clone(), granted: Some(self.spec.grants.clone()), fuel: Some(fuel) })
-            .keeping_time();
-        rt.set_deadline(Some(Deadline { at: Instant::now() + Duration::from_millis(self.spec.call_ms), default: false }));
-        rt.call_value(f, args)
+    /// Run driver code `f(args)` in a runtime of the pool's own: its fuel (for `n` things), its
+    /// grants, what the connection has open. It may take as long as a call usually may, or `up_to`.
+    fn run(&self, io: &Arc<dyn DriverHandler>, n: usize, up_to: Option<Duration>, f: &str, args: Vec<Value>) -> Result<Value, Error> {
+        let fuel = self.spec.fuel.saturating_mul(n as i64);
+        let rt = Runtime::new(self.defs.clone(), RuntimeOptions { handler: io.clone(), granted: Some(self.spec.grants.clone()), fuel: Some(fuel) });
+        let rt = rt.keeping_time();
+        let longest = up_to.unwrap_or(Duration::from_millis(self.spec.call_ms));
+        rt.set_deadline(Some(Deadline { at: Instant::now() + longest, default: false }));
+        io.wait_for(up_to);
+        let r = rt.call_value(&Value::fn_ref(f), args);
+        io.wait_for(None);
+        r
     }
 
     /// Open one connection and give it back, so a pool that can't connect (bad password, host
@@ -154,8 +174,9 @@ impl Pool {
     }
 
     /// Borrow a connection, waiting until `deadline` (or the pool's own borrow time, if
-    /// sooner) for one to be free. An idle one is pinged first if it has sat a while; one that
-    /// fails the ping is closed and another tried. With none idle, a new one is opened.
+    /// sooner) for one to be free. An idle one is pinged first if it has sat a while, or if
+    /// something came in on it since; one that fails the ping is closed and another tried, as long
+    /// as there is time. With none idle, a new one is opened.
     pub fn borrow(self: &Arc<Self>, deadline: Option<Instant>) -> Result<Lease, Error> {
         if self.is_closing() {
             return Err(rt_error("runtime", "this resource is closing: the version that used it is no longer served"));
@@ -181,17 +202,20 @@ impl Pool {
         };
         loop {
             let next = self.idle.lock().unwrap().pop();
-            let Some(idle) = next else { break };
-            if idle.since.elapsed() < Duration::from_millis(PING_AFTER_MS) || self.healthy(&idle.conn) {
-                return Ok(self.lend(idle.conn, permit));
+            let Some(Idle { link, since }) = next else { break };
+            let fresh = since.elapsed() < Duration::from_millis(PING_AFTER_MS) && link.io.quiet();
+            if fresh || (Instant::now() < until && self.healthy(&link)) {
+                return Ok(self.lend(link, permit));
             }
-            self.close_conn(idle.conn);
+            self.close_link(link);
         }
-        let made = self.run(&Value::fn_ref(&self.spec.driver.connect), vec![self.spec.origin.clone(), self.spec.settings.clone()])?;
+        // If this fails, what it opened goes with the handler.
+        let io = (self.make)();
+        let made = self.run(&io, 1, None, &self.spec.driver.connect, vec![self.spec.origin.clone(), self.spec.settings.clone()])?;
         match made {
             Value::Ctor(c) if c.c.as_ref() == "Ok" => {
                 self.open.fetch_add(1, Ordering::SeqCst);
-                Ok(self.lend(c.a.first().cloned().unwrap_or_default(), permit))
+                Ok(self.lend(Link { conn: c.a.first().cloned().unwrap_or_default(), io }, permit))
             }
             Value::Ctor(c) if c.c.as_ref() == "Err" => {
                 let why = c.a.first().and_then(|v| v.as_str()).unwrap_or("no reason given").to_string();
@@ -201,15 +225,15 @@ impl Pool {
         }
     }
 
-    fn lend(self: &Arc<Self>, conn: Value, permit: OwnedSemaphorePermit) -> Lease {
+    fn lend(self: &Arc<Self>, link: Link, permit: OwnedSemaphorePermit) -> Lease {
         self.lent.fetch_add(1, Ordering::SeqCst);
-        Lease { pool: self.clone(), conn: Some(conn), broken: false, _permit: Some(permit) }
+        Lease { pool: self.clone(), link: Some(link), broken: false, _permit: Some(permit) }
     }
 
     /// Whether the driver's `ping` says this connection still works (true with no ping).
-    fn healthy(&self, conn: &Value) -> bool {
+    fn healthy(&self, link: &Link) -> bool {
         let Some(ping) = &self.spec.driver.ping else { return true };
-        match self.run(&Value::fn_ref(ping), vec![conn.clone()]) {
+        match self.run(&link.io, 1, Some(PING_WAIT), ping, vec![link.conn.clone()]) {
             Ok(Value::Bool(b)) => b,
             Ok(Value::Ctor(c)) => c.c.as_ref() == "Ok",
             _ => false,
@@ -217,14 +241,14 @@ impl Pool {
     }
 
     /// Close a connection with the driver's `close` (now, in a coroutine; else at the next chance).
-    fn close_conn(&self, conn: Value) {
+    fn close_link(&self, link: Link) {
         if !in_coroutine() {
-            self.doomed.lock().unwrap().push(conn);
+            self.doomed.lock().unwrap().push(link);
             return;
         }
         if let Some(close) = &self.spec.driver.close {
             // A connection that won't close cleanly is dropped all the same.
-            let _ = self.run(&Value::fn_ref(close), vec![conn]);
+            let _ = self.run(&link.io, 1, None, close, vec![link.conn]);
         }
         self.open.fetch_sub(1, Ordering::SeqCst);
     }
@@ -234,8 +258,8 @@ impl Pool {
             return;
         }
         let doomed = std::mem::take(&mut *self.doomed.lock().unwrap());
-        for c in doomed {
-            self.close_conn(c);
+        for link in doomed {
+            self.close_link(link);
         }
     }
 
@@ -244,7 +268,7 @@ impl Pool {
         self.closing.store(true, Ordering::SeqCst);
         let idle = std::mem::take(&mut *self.idle.lock().unwrap());
         for i in idle {
-            self.close_conn(i.conn);
+            self.close_link(i.link);
         }
         self.close_doomed();
     }
@@ -254,19 +278,22 @@ impl Pool {
 /// error or a timeout so it is closed rather than reused.
 pub struct Lease {
     pool: Arc<Pool>,
-    conn: Option<Value>,
+    link: Option<Link>,
     broken: bool,
     _permit: Option<OwnedSemaphorePermit>,
 }
 
 impl Lease {
+    fn link(&self) -> &Link {
+        self.link.as_ref().expect("a lease holds its connection until it ends")
+    }
     /// The connection value, to pass to driver code.
     pub fn conn(&self) -> &Value {
-        self.conn.as_ref().expect("a lease holds its connection until it ends")
+        &self.link().conn
     }
     /// Keep a new value for the connection (driver code returned its changed session state).
     pub fn replace(&mut self, conn: Value) {
-        self.conn = Some(conn);
+        self.link.as_mut().expect("a lease holds its connection until it ends").conn = conn;
     }
     /// Close it when it comes back instead of reusing it.
     pub fn broken(&mut self) {
@@ -274,13 +301,14 @@ impl Lease {
     }
     /// Run driver code with the connection as its first argument, in the pool's runtime. An
     /// error marks the connection broken.
-    pub fn call(&mut self, f: &Value, args: Vec<Value>) -> Result<Value, Error> {
-        self.call_for(1, f, args)
+    pub fn call(&mut self, f: &str, args: Vec<Value>) -> Result<Value, Error> {
+        self.call_for(1, None, f, args)
     }
-    /// The same to do `n` things in one call, with a call's fuel for each.
-    pub fn call_for(&mut self, n: usize, f: &Value, mut args: Vec<Value>) -> Result<Value, Error> {
+    /// The same to do `n` things in one call, with a call's fuel for each. If the other side may
+    /// work on them for longer than a call usually takes, `up_to` says how long.
+    pub fn call_for(&mut self, n: usize, up_to: Option<Duration>, f: &str, mut args: Vec<Value>) -> Result<Value, Error> {
         args.insert(0, self.conn().clone());
-        let r = self.pool.run_with(self.pool.spec.fuel.saturating_mul(n as i64), f, args);
+        let r = self.pool.run(&self.link().io, n, up_to, f, args);
         if r.is_err() {
             self.broken = true;
         }
@@ -296,12 +324,12 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let Some(conn) = self.conn.take() else { return };
+        let Some(link) = self.link.take() else { return };
         self.pool.lent.fetch_sub(1, Ordering::SeqCst);
         if self.broken || self.pool.is_closing() {
-            self.pool.close_conn(conn);
+            self.pool.close_link(link);
         } else {
-            self.pool.idle.lock().unwrap().push(Idle { conn, since: Instant::now() });
+            self.pool.idle.lock().unwrap().push(Idle { link, since: Instant::now() });
         }
         // The permit goes back after the connection is idle (or closed), so the next borrow finds it.
         self._permit.take();

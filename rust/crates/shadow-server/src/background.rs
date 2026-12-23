@@ -590,6 +590,7 @@ async fn run(st: &Arc<State>, target: &Target) -> RunOut {
                     fresh: Mutex::new(None),
                     checked: AtomicBool::new(false),
                     moved: Mutex::new(None),
+                    waits: None,
                 });
                 let rt = background_runtime(&st2, gated.clone(), &rec);
                 match rt.call(&h2, args) {

@@ -6,9 +6,11 @@ use crate::sqlite::{V1, V2, databases, edit, ns, rows, setup_on, t, txt};
 use indexmap::IndexMap;
 use shadow_db::SqlTables;
 use shadow_db::driver::{Answer, Cmp, ColumnSpec, Conflict, Database, Expr, Failed, Kind, Lock, SqlDriver, SqlRow, SqlValue, Stmt, Why, open_database};
+use shadow_runtime::eval::BUSY;
+use shadow_runtime::net::IO_TIMEOUT;
 use shadow_runtime::value::{Value, show_value};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const APP: &str = r#"
 type Mark = { n: Int, text: Text }
@@ -323,4 +325,86 @@ fn a_read_whose_connection_is_gone() {
     assert_eq!(get(), Some(1));
     fx.call(&ns["set"], vec![t("a"), Value::Int(2)]);
     assert_eq!(get(), Some(2));
+}
+
+/// Ends the connections of others to this database, and waits until they are gone.
+const END_ALL: &str = "SELECT pg_terminate_backend(pid, 5000) AS gone FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()";
+
+/// The database closed every connection of the pool a moment ago, as when it restarts.
+#[test]
+fn a_write_after_the_database_restarted() {
+    let Some(url) = common::postgres_url() else { return common::skipped() };
+    let fx = setup_on(url, None, APP, false);
+    let ns = ns(&fx.defs);
+    let set = |key: String, n: i64| fx.call(&ns["set"], vec![t(&key), Value::Int(n)]);
+    for n in 1..=3 {
+        at_once(4, |i| set(i.to_string(), n));
+        assert!(!fx.peek().inspect(END_ALL).unwrap().is_empty());
+        at_once(4, |i| set(i.to_string(), 10 * n));
+        assert_eq!(fx.call(&ns["get"], vec![t("3")]).as_int(), Some(10 * n));
+    }
+}
+
+/// A pool has as many connections as it was told to, and what a sign-in that failed opened is
+/// closed: once the database lets it in again, it goes on.
+#[test]
+fn a_pool_that_was_kept_out() {
+    let Some(url) = common::postgres_url() else { return common::skipped() };
+    let name = url.rsplit('/').next().and_then(|n| n.split('?').next()).unwrap();
+    let mut admin = open_database(&url.replace(name, "trusty"), &DRIVERS, None, None).unwrap().connect().unwrap();
+    let db = open_database(&format!("{url}&pool=35"), &DRIVERS, None, None).unwrap();
+    let all: Vec<_> = (0..35).map(|_| db.connect().unwrap_or_else(|e| panic!("{e}"))).collect();
+    drop(all);
+    db.connect().unwrap().inspect(END_ALL).unwrap();
+    admin.inspect(&format!("ALTER DATABASE {name} ALLOW_CONNECTIONS false")).unwrap();
+    db.connect().unwrap().inspect("SELECT pg_terminate_backend(pg_backend_pid())").unwrap_err();
+    for _ in 0..40 {
+        let e = db.connect().err().unwrap();
+        assert!(e.contains("55000"), "{e}");
+    }
+    admin.inspect(&format!("ALTER DATABASE {name} ALLOW_CONNECTIONS true")).unwrap();
+    db.connect().unwrap_or_else(|e| panic!("{e}")).inspect("SELECT 1 AS n").unwrap();
+}
+
+/// While another server is at a migration, for longer than the driver waits for any other answer:
+/// a server that starts finds its tables, a write fails and doesn't go in later, and the next
+/// migration waits its turn.
+#[test]
+fn a_long_migration_by_another_server() {
+    let Some(url) = common::postgres_url() else { return common::skipped() };
+    let fx = setup_on(url.clone(), None, APP, false);
+    let ns = ns(&fx.defs);
+    fx.call(&ns["set"], vec![t("a"), Value::Int(1)]);
+    let begin = Stmt::Begin { lock: Lock::Migration, isolated: false };
+    let db = open_database(&url, &DRIVERS, None, None).unwrap();
+    let (mut one, mut next) = (db.connect().unwrap(), db.connect().unwrap());
+    one.run(&begin).unwrap();
+    let t0 = Instant::now();
+    std::thread::scope(|s| {
+        let waits = s.spawn(|| next.run_all(&[begin.clone(), Stmt::Rollback]).map(|_| t0.elapsed()));
+        SqlTables::open(fx.open(), fx.defs.clone(), "prod", None).unwrap_or_else(|e| panic!("{}", e.message()));
+        assert!(t0.elapsed() < Duration::from_secs(10));
+        let e = call(&fx, fx.tables.clone(), &ns["set"], vec![t("a"), Value::Int(2)]).unwrap_err();
+        assert_eq!(e.code, BUSY, "{}", e.message());
+        let more_than_usual = IO_TIMEOUT + Duration::from_millis(1_500);
+        std::thread::sleep(more_than_usual.saturating_sub(t0.elapsed()));
+        one.run(&Stmt::Rollback).unwrap();
+        assert!(waits.join().unwrap().unwrap() >= more_than_usual);
+    });
+    assert_eq!(fx.call(&ns["get"], vec![t("a")]).as_int(), Some(1));
+}
+
+/// SQLite has one writer at a time. Another program may be it for longer than a write waits.
+#[test]
+fn a_file_that_another_program_writes_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("app.db").display());
+    let connect = || open_database(&url, &DRIVERS, None, None).unwrap().connect().unwrap_or_else(|e| panic!("{e}"));
+    let (mut other, mut mine) = (connect(), connect());
+    let begin = Stmt::Begin { lock: Lock::Migration, isolated: false };
+    other.run(&begin).unwrap();
+    mine.inspect("PRAGMA busy_timeout = 1").unwrap();
+    assert_eq!(mine.run(&begin).unwrap_err().why, Why::Locked);
+    other.run(&Stmt::Rollback).unwrap();
+    mine.run(&begin).unwrap();
 }

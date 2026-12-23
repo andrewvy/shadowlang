@@ -47,6 +47,8 @@ tokio = { workspace = true, features = ["net", "rt-multi-thread"] }
 rustls.workspace = true
 tokio-rustls.workspace = true
 webpki-roots = "1"
+# Whether the other side of an idle connection hung up, and signs of life on one that waits.
+socket2 = "0.6"
 corosensei = "0.3"
 ravif = { version = "0.13", default-features = false, features = ["threading"] }
 

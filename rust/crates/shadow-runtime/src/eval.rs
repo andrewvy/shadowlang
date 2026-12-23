@@ -172,6 +172,9 @@ pub const MAX_LIST: usize = 2_000_000;
 pub const DEADLINE_STEPS: i64 = 1024;
 /// The error code of a run whose deadline passed.
 pub const TIMEOUT: &str = "timeout";
+/// The error code of a write that gave up waiting for what others hold, such as the tables while
+/// a server changes them. It wrote nothing, and may work in a moment.
+pub const BUSY: &str = "busy";
 /// How long a server lets a request run where no `Layer.timeout` says otherwise, in ms. An
 /// outbound call may wait 30 s, and proxies commonly give up on an answer after 60 s.
 pub const REQUEST_MS: i64 = 60_000;

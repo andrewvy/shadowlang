@@ -26,8 +26,8 @@ pub type pg.Order = { col: pg.Place, desc: Bool, kind: pg.Kind, nullable: Bool, 
 
 pub type pg.Conflict = ConflictFail | ConflictIgnore | ConflictUpdate
 
-// Requests share one lock; a migration takes it alone, and so does a server that makes the
-// engine's own tables.
+// Requests share one lock, and a migration takes it alone. Those that only make tables do that one
+// at a time, and not during a migration.
 pub type pg.Lock = LockShared | LockMigration | LockSetup
 
 pub type pg.Create = { columns: List<pg.ColumnSpec>, ifMissing: Bool, key: List<Text>, table: Text }
@@ -50,7 +50,7 @@ pub type pg.Sql = { params: List<Option<Text>>, text: Text }
 // What a statement did: the column names, its rows, and how many rows it changed.
 pub type pg.Answer = { changed: Int, columns: List<Text>, rows: List<List<pg.V>> }
 
-// The lock a server takes before it migrates or makes the engine's own tables: one at a time.
+// The lock a server takes before it migrates or makes tables: one at a time.
 pub fn pg.lockKey(): Text { "7262876306452" }
 
 // The statements that start a transaction. Requests lock the engine's list of tables among
@@ -58,12 +58,18 @@ pub fn pg.lockKey(): Text { "7262876306452" }
 // waited for a migration sees the tables as it left them. pg_dump's lock on the list conflicts
 // with neither. In a transaction that isn't isolated, each statement sees what is there by then,
 // whatever the database's own default is.
+//
+// The server runs all that it was sent, a COMMIT too, even if nobody waits for the answer any more.
+// So a request stops waiting for a lock before the driver stops waiting for the server (after 30 s),
+// and has written nothing. A migration waits for others as long as they take, but only a moment for
+// requests: meanwhile the next ones wait for it.
 pub fn pg.begin(lock: pg.Lock, isolated: Bool): List<Text> {
   let begin = "BEGIN ISOLATION LEVEL " ++ (if isolated { "SERIALIZABLE" } else { "READ COMMITTED" });
   let alone = "SELECT pg_advisory_xact_lock(" ++ pg.lockKey() ++ ")";
+  let briefly = "SET LOCAL lock_timeout = '20s'";
   match lock {
-    LockShared => [begin, "LOCK TABLE \"_shadow_tables\" IN ROW SHARE MODE"],
-    LockMigration => [begin, alone, "LOCK TABLE \"_shadow_tables\" IN EXCLUSIVE MODE"],
+    LockShared => [begin, briefly, "LOCK TABLE \"_shadow_tables\" IN ROW SHARE MODE"],
+    LockMigration => [begin, "SET LOCAL statement_timeout = 0", "SET LOCAL lock_timeout = 0", alone, briefly, "LOCK TABLE \"_shadow_tables\" IN EXCLUSIVE MODE"],
     LockSetup => [begin, alone],
   }
 }
@@ -410,7 +416,7 @@ pub fn pg.run(c: pg.Conn, all: List<pg.Stmt>): Result<pg.Got<List<pg.Answer>>, T
   let r = pg.ask(c, sent)?;
   if List.contains(all, SCommit) && !List.contains(List.map(r.value, fn(x) => x.tag), "COMMIT") {
     // The server answers the COMMIT of a transaction that had failed with ROLLBACK, not an error.
-    Err("the transaction had failed, so none of it was written")
+    Err("ERROR 25P02: the transaction had failed, so none of it was written")
   } else {
     // Of a statement that took several in SQL, the last one's answer.
     let answers = List.fold(sent, pg.Answers { at: 0, out: [] }, fn(a, s) => {
