@@ -25,7 +25,10 @@ use indexmap::IndexSet;
 use serde_json::{Map, Value, json};
 use shadow_core::ast::{Case, Expr, ExprKind, HandleClause, HandleState, NodeSpan, Param, Pat, TermDef, TermLabels, Type, TypeDef};
 use shadow_core::error::{Applicability, DiagParts, Edit, Help, Label, Pos, ShadowError, Span};
+use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -227,6 +230,16 @@ fn type_depth(t: &Type) -> usize {
     match t {
         Type::List { a } | Type::Option { a } => 1 + type_depth(a),
         Type::Named { args: Some(args), .. } => 1 + args.iter().map(type_depth).max().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// How many types there are in one, with itself.
+fn parts_of(t: &Type) -> u64 {
+    1 + match t {
+        Type::List { a } | Type::Option { a } => parts_of(a),
+        Type::Named { args: Some(args), .. } | Type::SelfRef { args: Some(args) } => args.iter().map(parts_of).sum(),
+        Type::Fn { params, ret, .. } => params.iter().map(parts_of).sum::<u64>() + parts_of(ret),
         _ => 0,
     }
 }
@@ -591,6 +604,8 @@ pub struct Checker<'e> {
     field_effs: HashMap<usize, Vec<Effs>>,
     /// The variables for the effect parameters of the definition that a name stands for.
     eff_vars: HashMap<usize, HashMap<String, String>>,
+    /// How many parts of types may still be looked at.
+    parts_left: Cell<u64>,
 }
 
 /// `.a.b` of type `Field<r, t>`: `r` must be a record with a field `a` whose type has a field `b` of type `t`.
@@ -610,6 +625,36 @@ pub fn check_term(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv) -> 
 /// `check_term`, which gives `look` the types of the code as soon as they are known. The definition
 /// may be refused after that.
 pub fn check_and_look(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv, look: &mut dyn FnMut(&LabelContext)) -> TResult<CheckResult> {
+    within_limit(name, || check_all(name, d, is_test, env, look))
+}
+
+/// How many parts of types the checker looks at in one definition: so many, and [`PARTS_EACH`]
+/// more for each expression. Code takes about 5 for each, and seldom more than 15. A type doubles
+/// where a value goes into another one twice (`let b = Pair(a, a)`), so it can grow far faster
+/// than the code does.
+const PARTS: u64 = 100_000;
+const PARTS_EACH: u64 = 1_000;
+
+/// Where a check stopped at that. It unwinds, so that nothing goes by types of which only a part
+/// is known.
+struct TooLarge(Option<Span>);
+
+/// What `check` gives, or the error if the types in it are too large.
+fn within_limit<T>(name: &str, check: impl FnOnce() -> TResult<T>) -> TResult<T> {
+    catch_unwind(AssertUnwindSafe(check)).unwrap_or_else(|why| {
+        let TooLarge(span) = *why.downcast().unwrap_or_else(|other| resume_unwind(other));
+        let parts = DiagParts { span, ..Default::default() }
+            .id("S0315")
+            .label("the type of this has too many parts")
+            .note("a value that goes into another one twice doubles its type, as in `let b = Pair(a, a)`, and once more in `let c = Pair(b, b)`")
+            .help(vec![Help::msg(
+                "declare a type for each level, as in `type Row = { left: Cell, right: Cell }`: a type is as large as its name, whatever is in it",
+            )]);
+        Err(Box::new(ShadowError::new("type", format!("the types in {} are too large", tick(name)), None, obj(&[("def", json!(name))]), parts)))
+    })
+}
+
+fn check_all(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv, look: &mut dyn FnMut(&LabelContext)) -> TResult<CheckResult> {
     let mut c = Checker::new(name, env, d.tparams.iter().flatten().map(|p| p.n.clone()).collect());
     c.bounds = flat_bounds(d.tparams.as_deref());
     let ds = d.spans.clone();
@@ -778,7 +823,7 @@ fn gives_rule(t: &Type) -> bool {
 /// definition: the body of a route's request.
 pub fn dictionary(trait_: &str, t: &Type, via: &str, env: &dyn TypeEnv) -> TResult<Expr> {
     let w = Want { items: vec![], at: None, via: via.to_string(), around: None };
-    Checker::new(via, env, vec![]).dict_for(trait_, t, &w).map_err(diag)
+    within_limit(via, || Checker::new(via, env, vec![]).dict_for(trait_, t, &w).map_err(diag))
 }
 
 fn obj(pairs: &[(&str, Value)]) -> Map<String, Value> {
@@ -840,6 +885,7 @@ impl<'e> Checker<'e> {
             never: vec![],
             field_effs: HashMap::new(),
             eff_vars: HashMap::new(),
+            parts_left: Cell::new(PARTS),
         }
     }
 
@@ -1633,15 +1679,34 @@ impl<'e> Checker<'e> {
         t
     }
 
-    fn resolve(&self, t: &Type) -> Type {
-        let mut t = t.clone();
-        while let Type::Var { id } = t {
-            match self.subst.get(&id) {
-                Some(n) => t = n.clone(),
-                None => break,
-            }
+    /// `t`, or what it was solved to if it is a variable.
+    fn known<'a>(&'a self, mut t: &'a Type) -> &'a Type {
+        self.look_at(1);
+        while let Type::Var { id } = t
+            && let Some(is) = self.subst.get(id)
+        {
+            self.look_at(1);
+            t = is;
         }
         t
+    }
+
+    fn resolve(&self, t: &Type) -> Type {
+        let t = self.known(t);
+        self.look_at(parts_of(t));
+        t.clone()
+    }
+
+    /// As `resolve`, for a type that is copied only if it is a variable.
+    fn solved<'a>(&self, t: &'a Type) -> Cow<'a, Type> {
+        self.look_at(1);
+        if matches!(t, Type::Var { .. }) { Cow::Owned(self.resolve(t)) } else { Cow::Borrowed(t) }
+    }
+
+    /// Count what is looked at of a type, and stop where that is too much.
+    fn look_at(&self, parts: u64) {
+        let left = self.parts_left.get().checked_sub(parts);
+        self.parts_left.set(left.unwrap_or_else(|| resume_unwind(Box::new(TooLarge(self.at.as_deref().map(span_of_node))))));
     }
 
     /// A type with its solved variables filled in. Its effects are those known so far: before
@@ -1653,19 +1718,19 @@ impl<'e> Checker<'e> {
     /// A type with its solved type variables filled in, and the effects of its functions as `effects` gives them.
     fn fill(&self, t: &Type, effects: &dyn Fn(&[String]) -> Vec<String>) -> Type {
         let go = |t: &Type| self.fill(t, effects);
-        match self.resolve(t) {
-            Type::List { a } => Type::List { a: Box::new(go(&a)) },
-            Type::Option { a } => Type::Option { a: Box::new(go(&a)) },
-            Type::Fn { params, ret, eff } => Type::Fn { params: params.iter().map(go).collect(), ret: Box::new(go(&ret)), eff: effects(&eff) },
+        match self.known(t) {
+            Type::List { a } => Type::List { a: Box::new(go(a)) },
+            Type::Option { a } => Type::Option { a: Box::new(go(a)) },
+            Type::Fn { params, ret, eff } => Type::Fn { params: params.iter().map(go).collect(), ret: Box::new(go(ret)), eff: effects(eff) },
             Type::Named { h, args: Some(args) } if !args.is_empty() => {
                 let mut args: Vec<Type> = args.iter().map(go).collect();
                 // `Table<k, r, {Db}>` is written `Table<k, r>`.
                 if h == "Table" && args.get(2).and_then(Type::as_effects).is_some_and(|eff| eff == ["Db"]) {
                     args.truncate(2);
                 }
-                Type::Named { h, args: Some(args) }
+                Type::Named { h: h.clone(), args: Some(args) }
             }
-            t => t,
+            t => t.clone(),
         }
     }
 
@@ -1709,11 +1774,11 @@ impl<'e> Checker<'e> {
     /// Is this type or effect variable inside `t`, also in the effects of a function in it
     /// (`fn() -> Unit / {Put<a>}`)?
     fn mentions(&self, t: &Type, x: Sought, seen: &mut HashSet<String>) -> bool {
-        match self.resolve(t) {
-            Type::Var { id } => matches!(x, Sought::Type(i) if i == id),
-            Type::List { a } | Type::Option { a } => self.mentions(&a, x, seen),
+        match self.known(t) {
+            Type::Var { id } => matches!(x, Sought::Type(i) if i == *id),
+            Type::List { a } | Type::Option { a } => self.mentions(a, x, seen),
             Type::Fn { params, ret, eff } => {
-                params.iter().any(|p| self.mentions(p, x, seen)) || self.mentions(&ret, x, seen) || eff.iter().any(|e| self.effect_mentions(e, x, seen))
+                params.iter().any(|p| self.mentions(p, x, seen)) || self.mentions(ret, x, seen) || eff.iter().any(|e| self.effect_mentions(e, x, seen))
             }
             Type::Named { args, .. } => args.iter().flatten().any(|a| self.mentions(a, x, seen)),
             _ => false,
@@ -1746,43 +1811,41 @@ impl<'e> Checker<'e> {
     /// Unify a found type `x` with an expected type `y`. Effects are checked by inclusion.
     /// `pol` is the variance: 1 where `x` flows into `y`, -1 under a function parameter, 0 both ways.
     fn unify(&mut self, x: &Type, y: &Type, pol: i8) -> CR<()> {
-        let a = self.resolve(x);
-        let b = self.resolve(y);
-        if let (Type::Var { id: i }, Type::Var { id: j }) = (&a, &b)
+        let (a, b) = (self.solved(x), self.solved(y));
+        if let (Type::Var { id: i }, Type::Var { id: j }) = (&*a, &*b)
             && i == j
         {
             return Ok(());
         }
-        if let Type::Var { id } = a {
+        if let Type::Var { id } = *a {
             if self.mentions(&b, Sought::Type(id), &mut HashSet::new()) {
                 let shown = self.show(&b);
                 return Err(self.infinite_type(&shown));
             }
-            self.subst.insert(id, b);
+            self.subst.insert(id, b.into_owned());
             return Ok(());
         }
-        if matches!(b, Type::Var { .. }) {
+        if matches!(*b, Type::Var { .. }) {
             return self.unify(&b, &a, flip(pol));
         }
         // Never has no values, so it flows anywhere.
-        if (matches!(a, Type::Never) && pol == 1) || (matches!(b, Type::Never) && pol == -1) {
+        if (matches!(*a, Type::Never) && pol == 1) || (matches!(*b, Type::Never) && pol == -1) {
             return Ok(());
         }
         if type_tag(&a) != type_tag(&b) {
             return Err(CErr::Mismatch);
         }
-        match (&a, &b) {
+        match (&*a, &*b) {
             (Type::List { a: x }, Type::List { a: y }) | (Type::Option { a: x }, Type::Option { a: y }) => return self.unify(x, y, pol),
             (Type::Named { h: ha, args: aa }, Type::Named { h: hb, args: ba }) => {
                 if ha != hb {
                     return Err(CErr::Mismatch);
                 }
                 // Type arguments are invariant; Html and Attribute only produce their messages, so theirs are covariant.
-                let aa = aa.clone().unwrap_or_default();
-                let ba = ba.clone().unwrap_or_default();
+                let (aa, ba) = (aa.as_deref().unwrap_or_default(), ba.as_deref().unwrap_or_default());
                 // A table fits where one whose functions may perform more is expected.
                 if let (Some(ea), Some(eb)) = (table_effects(&a), table_effects(&b)) {
-                    for (x, y) in aa.iter().zip(&ba).take(2) {
+                    for (x, y) in aa.iter().zip(ba).take(2) {
                         self.unify(x, y, 0)?;
                     }
                     return self.effects_flow(&ea, &eb, pol);
@@ -1791,7 +1854,7 @@ impl<'e> Checker<'e> {
                     return Err(CErr::Mismatch);
                 }
                 let co = ha == "Html" || ha == "Attribute";
-                for (x, y) in aa.iter().zip(&ba) {
+                for (x, y) in aa.iter().zip(ba) {
                     self.unify(x, y, if co { pol } else { 0 })?;
                 }
             }
@@ -2027,6 +2090,7 @@ impl<'e> Checker<'e> {
 
     /// Fresh type and effect variables for a callee's type and effect parameters.
     fn instantiate(&mut self, t: &Type, m: &mut HashMap<String, Type>, em: &mut HashMap<String, String>) -> Type {
+        self.look_at(1);
         match t {
             t if t.is_effects_mark() => t.clone(),
             Type::Gen { n } => self.param_var(m, &format!("g:{n}")),
@@ -2241,6 +2305,7 @@ impl<'e> Checker<'e> {
         if let Some(s) = &e.span {
             self.at = Some(s.clone());
         }
+        self.parts_left.update(|left| left + PARTS_EACH);
         let r = self.infer_inner(e, locals, effs);
         self.at = saved;
         let t = r?;
