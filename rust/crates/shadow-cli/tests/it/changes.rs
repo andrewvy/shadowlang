@@ -54,14 +54,30 @@ fn changes_merge_pick_and_back_out_from_the_command_line() {
     ok(work, &["merge", "a"]);
     // Both sides moved greet: the merge goes through and holds the conflict.
     let out = ok(work, &["merge", "b"]);
-    let conflict = "! 1 conflict: both sides changed it\n    greet  \"warmer\" by you or \"casual\" by you\n  Save the version you want to settle it.";
-    assert!(out.starts_with("✓ main is now ") && out.contains(conflict), "{out}");
+    let both = "
+  ~ other
+
+! main and b both changed greet. What b did:
+
+~ greet  casual, you just now
+       1  fn greet(name: Text): Text {
+  -    2    \"hi \" ++ name
+  +    2    \"hey \" ++ name
+       3  }
+
+Next:
+  shadow pull
+  put both changes into greet in app.shd
+  shadow save app.shd
+";
+    assert!(out.starts_with("✓ main is now ") && out.ends_with(both), "{out}");
+    let conflict = "! 1 conflict: both sides changed it\n    greet  \"warmer\" by you or \"casual\" by you\n  Save it as it should be to settle it.";
     assert!(ok(work, &["changes"]).contains(conflict));
     let m = json(work, &["changes"]);
     assert_eq!(m["held"][0]["name"], "greet");
     // Anything that reaches it cannot be promoted.
     let e = fails(work, &["promote", "staging"]);
-    assert!(e.contains("`greet` is held as a conflict"), "{e}");
+    assert!(e.contains("`greet` has two versions, of the changes "), "{e}");
     // Settling it is an edit.
     edit(work, "fn greet(name: Text): Text { \"hello there \" ++ name }\n", &["--intent", "settle greet"]);
     assert!(json(work, &["changes"])["held"].as_array().unwrap().is_empty());

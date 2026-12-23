@@ -2286,7 +2286,7 @@ or with a security key:
 Once it is approved: shadow env finish prod req_55cd3cc0ad29b776
 ```
 
-Nothing changed yet. The agent's command ends there with exit code 3, so the agent can pass the link on to you. `shadow requests` lists everything that waits for someone, and `shadow request show <id>` shows one of them. You approve it either on the page (with your passkey) or in the terminal:
+Nothing changed yet. The agent's command ends there with exit code 3, so the agent can pass the link on to you. `shadow requests` lists everything that waits for someone, and `shadow request show <id>` shows one of them. You approve it either on the page (with your passkey) or in the terminal, where `shadow approve` alone will do when nothing else waits:
 
 ```sh
 shadow approve req_55cd3cc0ad29b776
@@ -2379,7 +2379,7 @@ The effect `Db<bookings>` says that a route may use the table `bookings`. It doe
 - It is there for each route and schedule that is new or runs other code, and tells only what the version served now doesn't do. `approve` shows it first: `! POST /bookings now sends Member.email (personal) to https://mail.example; writes members`.
 - Everything that the route reaches counts: its guards and layers, the libraries it calls and the jobs it starts. Like the effects, it is what the code may do, so it can say too much but not too little.
 - `any table` stands for code that takes any table it is given (`Table<Text, r>`) or works on tables by itself with `Db.read` and `Db.write`. `Db.put` and `Db.get` use the key-value store.
-- A merge request says the same of each function that it changes. `shadow request show` starts with what is new, and where in the code: `writes members: booking.confirm`.
+- A merge request says the same of each function that it changes: beside its name, `shadow request show` has `now writes members`.
 
 ### Ask only about the changes that matter
 
@@ -2509,11 +2509,41 @@ shadow merge louder
 shadow pull                 # and now it is filled here as well
 ```
 
-`shadow branches` lists them, with how far each is ahead of `main` or behind it, and `shadow diff main louder` compares two. When somebody should look at the changes first, `shadow request open` offers those of the branch you are on (more below). For one command about another branch, add `--on louder`. An agent that works in your folder does it that way too, since a switch is for everybody who uses the folder: `shadow fork agent/x` makes a branch and stays on yours.
+`shadow branches` lists them, with how far each is ahead of `main` or behind it, and `shadow diff main louder` compares two. For one command about another branch, add `--on louder`. An agent that works in your folder does it that way too, since a switch is for everybody who uses the folder: `shadow fork agent/x` makes a branch and stays on yours.
 
-**Merging.** A merge only conflicts when both sides changed the *same definition*. Editing nearby lines never causes one. Docs, guides and what is `pub` come along: if both sides changed the same doc, the branch you merge wins. When both sides changed the same name, the branch keeps both versions as a held conflict, `shadow changes` shows it, and promote refuses a version that reaches it until a later edit to that name settles it. To keep the version the branch has, save that one again. When code from one side uses something that the other side deleted, the merge gives you a to-do: that code keeps running what it was written with until you change it.
+**Merging.** A merge only conflicts when both sides changed the *same definition*. Editing nearby lines never causes one. Docs, guides and what is `pub` come along: if both sides changed the same doc, the branch you merge wins. When both sides changed the same name, the merge shows what the other side did to it, and the branch keeps both versions. Put the two changes together in your file and save that one by its name, `shadow save app.shd`: this settles it, also when you leave the file as it is. Until then `save` and `pull` say which names are open, and nothing that uses one can be promoted. When code from one side uses something that the other side deleted, the merge gives you a to-do: that code keeps running what it was written with until you change it.
 
 A branch is a set of changes, so you can also move one change at a time: `shadow changes` lists a branch's changes, `shadow pick <change> --into main` brings one over with whatever it depends on, and `shadow back-out <change>` takes one back while later work stays. A back-out is a change too: `shadow request open` can offer it, and merging a branch that still has the old change doesn't bring that back. To have it again, pick it.
+
+**Having somebody look first.** `shadow request open` offers the changes of the branch that you are on, so that others can look at them before they reach `main`. Say you went on with `louder`, offered it, and ada had a look. Then `shadow request show` prints:
+
+```
+#1  Shout louder
+louder into main, by you 5 min ago
+
+~ shout  +1 -1, no test reaches it
+       1  fn shout(t: Text): Text {
+  -    2    if Text.length(t) == 0 { "" } else { Text.upper(t) ++ "!" }
+  +    2    if Text.length(t) == 0 { "" } else { Text.upper(t) ++ "!!!" }
+       >  ada asked for changes just now: Two are enough
+       3  }
+
+✓ It checks with main as it is now, and all 6 tests pass
+! ada asked for changes
+
+Next: change louder, then shadow request revise
+```
+
+A command that names no request is about the one of your branch, and `show` ends with what comes next. Here you would change `shout.shd`, `shadow save` it, and offer the branch as it is now with `shadow request revise`. Once ada says that it looks good, `shadow request merge` brings it to `main`. On a Hub a request has a page as well, and all of this works there too.
+
+`shadow requests` lists what others offer, and `shadow request show 1` shows one of them, by its number or by its branch. A large one starts with an outline, and `shadow request show 1 shout` has the diff of what you name. Then say what you think of it:
+
+```sh
+shadow request comment 1 "What about an empty text?" --about shout:2   # on that line; without --about, on all of it
+shadow request ask 1 "Two are enough" --about shout:2                  # what should change first
+shadow request looks-good 1
+shadow request reject 1 "We don't shout here"                          # closes it, until somebody opens it again
+```
 
 **Files that others change too.** Your file has more in it than your change: also what somebody else, or an agent, has changed on `main` since you last saved it. `shadow save` remembers what the file said then. So it saves what you changed, and leaves the rest as it is on `main`:
 
@@ -2568,7 +2598,7 @@ Nobody's work is silently overwritten, and lines that only stand next to each ot
 
 The agent acts as `agent:claude`. It can do everything you've done in this guide, and on a strict environment its promotes become requests: the MCP tool hands back the request and the approval link to pass on to you, never a command that approves. Only your key or passkey can do that.
 
-**Requests into main.** Once a project has a trust root, an agent's changes reach `main` through a request that a person approves. The agent works on its own branch and runs `shadow request open agent/x`, with a title when the branch has more than one change: `shadow request open agent/x "Remind people of their todos"`. The request gets a number, and the same commands take it as for a promotion: `shadow request show <n>` shows the changes, with their docs, and whether the result typechecks and passes its tests, you approve it with `shadow approve <n>` or on its page, and `shadow reject <n> "why"` closes it. Then `shadow request merge <n>` merges it. When something should change first, `shadow request ask <n> "what to change" --about notes.add:12` says so on that line: no agent can merge the request until you say it looks good. Your own edits to `main` need no approval. A change records who wrote it, and the Hub takes from an agent's token only changes an agent wrote: give an agent with its own token the same name in `SHADOW_AS` (as above). `shadow trust branch main --approvals 2 --always` asks for two people on every change, and `shadow trust branch main --off` drops the rule.
+**Requests into main.** Once a project has a trust root, an agent's changes reach `main` through a request that a person approves. The agent works on its own branch and runs `shadow request open agent/x`, with a title when the branch has more than one change: `shadow request open agent/x "Remind people of their todos"`. You read it as any other, with its docs and whether the result typechecks and passes its tests, and approve it with `shadow approve <n>` or on its page. Then you or the agent can merge it: `shadow request merge <n>`. Once you asked for changes, no agent can, until you say that it looks good. Your own edits to `main` need no approval. A change records who wrote it, and the Hub takes from an agent's token only changes an agent wrote: give an agent with its own token the same name in `SHADOW_AS` (as above). `shadow trust branch main --approvals 2 --always` asks for two people on every change, and `shadow trust branch main --off` drops the rule.
 
 ---
 
@@ -3450,7 +3480,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Schedules and jobs | `shadow env set env --schedule "name=when=function"`, `--unschedule name`, `shadow schedules [env]`, `shadow jobs [env]`, `shadow jobs retry env n`, `shadow jobs drop env n` (or a function name), `shadow promote --drop-pending function`, `shadow serve --no-background`, `--jobs N` |
 | Workflows | `shadow workflows [env]`, `shadow workflows cancel env run` (grant `Workflows` to start them) |
 | Data upkeep | `shadow gc [env] [--events 7d] [--files 1d] [--dry-run]` (with the server's `--data` or `--db`) |
-| Requests | `shadow requests [env]` (merge requests, changes to environments and to who approves what), `shadow request show <id>`, `shadow approve <id>`, `shadow comment/reject/reopen <id>`, `shadow request open [<branch>] ["title"]` (by itself the one you are on), `shadow request revise/ask/looks-good/merge/close <n>` |
+| Requests | `shadow requests [env]` (merge requests, changes to environments and to who approves what), `shadow request open [<branch>] ["title"]` (by itself the one you are on), `shadow request show [<id>] [name..]`, `shadow request comment/ask/looks-good/revise/merge/reject/close/reopen [<id>]`, `shadow approve [<id>]`. Without an id they are about the request of your branch |
 | Approvals | `--wait` or `--no-wait` on any command that needs one, `shadow env finish <env> <id>` once it is approved, `shadow trust branch <branch> [--approvals N] [--always] [--not-initiator] \| --off` |
 | Store in a bucket | `SHADOW_STORE=s3://bucket/prefix` (or `r2://`, `gs://`, or `?endpoint=` for any S3-compatible service) with `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, `shadow hub check`, `shadow hub serve --objects <bucket>` |
 | Secrets | `shadow secret keygen env`, `shadow secret set env name --for https://api.example` (or `--for signing`; type the value when asked, or give a file: `< key.txt`), `shadow secret ls env`, `shadow secret rm env name` |

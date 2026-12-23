@@ -1049,6 +1049,18 @@ fn pages_between(was: &DocMap, is: &DocMap) -> Vec<String> {
     names.into_iter().filter(|n| page(was, n) != page(is, n)).collect()
 }
 
+/// What the second of two doc maps says otherwise, as the result of an edit names it: names, `pub
+/// <name>`, `private <name>`, `doc <page>`, `guide <name>`, `README` and `library name`.
+pub fn docs_between(was: &DocMap, is: &DocMap) -> Vec<String> {
+    let doc = |m: &DocMap, n: &str| m.names.get(n).map(|e| e.doc.clone());
+    let named: IndexSet<&String> = was.names.keys().chain(is.names.keys()).collect();
+    let named = named.into_iter().filter(|n| doc(was, n) != doc(is, n)).cloned();
+    let shown = is.public.difference(&was.public).map(|n| format!("pub {n}")).chain(was.public.difference(&is.public).map(|n| format!("private {n}")));
+    let readme = format!("guide {README}");
+    let pages = pages_between(was, is).into_iter().map(|n| if n == readme { README.into() } else { n });
+    named.chain(shown).chain(pages).collect()
+}
+
 /// Do the docs of a name say something else, or is it `pub` in only one of the two versions?
 fn said_otherwise(docs: Option<&[DocMap; 2]>, old: &str, new: &str) -> bool {
     let Some([was, is]) = docs else { return false };

@@ -120,7 +120,7 @@ fn indented(text: &str, mark: &str, indent: &str) -> Vec<String> {
 }
 
 /// Why each part can't be confirmed, each after `mark`.
-pub(crate) fn unconfirmed_lines(xs: &[Unconfirmed], mark: &str) -> Vec<String> {
+pub fn unconfirmed_lines(xs: &[Unconfirmed], mark: &str) -> Vec<String> {
     const SHOWN: usize = 20;
     let more = xs.len().saturating_sub(SHOWN);
     let lines = xs.iter().take(SHOWN).flat_map(|x| indented(&x.why, mark, "      "));

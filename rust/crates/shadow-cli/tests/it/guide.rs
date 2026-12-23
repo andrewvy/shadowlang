@@ -2,6 +2,8 @@
 //! it for what has no definition to show.
 
 use crate::agents;
+use crate::edit_files::ok;
+use crate::switch::{project, write};
 use std::path::Path;
 use std::process::Command;
 
@@ -48,6 +50,24 @@ fn its_error_is_the_one_that_the_code_stops_with() {
     let blocks: Vec<&str> = part.split("```").collect();
     assert_eq!(blocks[1], "sh\nshadow run sumOfSquares \"[3, 5000000000]\"\n");
     assert_eq!(shadow(work, &["run", "sumOfSquares", "[3, 5000000000]"]), (false, blocks[3].trim_start().to_string()));
+}
+
+/// The guide shows how a request reads that somebody wants changed.
+#[test]
+fn its_review_is_what_the_command_prints() {
+    let shout = |end: &str| format!("fn shout(t: Text): Text {{\n  if Text.length(t) == 0 {{ \"\" }} else {{ Text.upper(t) ++ \"{end}\" }}\n}}\n");
+    let six: String = (1..=6).map(|n| format!("test t{n} {{ {n} == {n} }}\n")).collect();
+    let dir = project(&[("shout.shd", &shout("!")), ("tests.shd", &six)]);
+    let w = dir.path();
+    ok(w, &["switch", "louder"]);
+    write(w, "shout.shd", &shout("!!!"));
+    ok(w, &["save", "--intent", "Shout louder"]);
+    ok(w, &["request", "open"]);
+    ok(w, &["request", "ask", "1", "Two are enough", "--about", "shout:2", "--as", "human:ada"]);
+    let guide = std::fs::read_to_string(format!("{ROOT}/docs/getting-started.md")).unwrap();
+    let part = guide.split("**Having somebody look first.**").nth(1).unwrap();
+    let shown = ok(w, &["request", "show"]).replace("by you just now", "by you 5 min ago");
+    assert_eq!(part.split("```").nth(1).unwrap().trim_start(), shown);
 }
 
 const SEARCH: &str = r#"test searchFindsSome {

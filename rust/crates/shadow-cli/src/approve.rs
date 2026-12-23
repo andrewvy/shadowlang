@@ -479,7 +479,7 @@ pub async fn merge(
         Ok(Err(WAITS))
     };
     let Some(patience) = patience(ws, a, json)? else { return say() };
-    eprintln!("{} {}\n", bold(&format!("#{n} {}", r.title)), dim(&format!("· {needs_it}")));
+    eprintln!("{} {}\n", bold(&format!("#{n}  {}", r.title)), dim(&format!("· {needs_it}")));
     let asked = r.answered_for_by();
     point(ws, a, &trust, if rule.not_initiator == Some(true) { &asked } else { &[] }, link.as_deref(), &key);
     let seen = marks(&votes(&requests::approvals(ws.store.as_ref(), n).await?));
@@ -615,7 +615,7 @@ impl Settled<Option<()>> {
     fn said(self, done: String, next: String) -> Result<String, Self> {
         match self {
             Settled::Done(Some(())) => Ok(answer().done(&done)),
-            Settled::Done(None) => Ok(format!("Finish with: {next}")),
+            Settled::Done(None) => Ok(format!("Next: {}", answer().bold(&next))),
             s => Err(s),
         }
     }

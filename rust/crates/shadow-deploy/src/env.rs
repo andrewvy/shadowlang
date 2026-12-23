@@ -1730,15 +1730,16 @@ impl Environments {
         }
         let reached = self.cb.storage_closure(roots.iter()).await?;
         for h in held {
-            let who: Vec<String> = h.candidates.iter().map(|c| short_hash(&c.change)).collect();
-            let who = who.join(" and ");
+            // By the digits that `shadow changes` lists them with.
+            let who: Vec<&str> = h.candidates.iter().map(|c| c.change.rsplit('_').next().unwrap_or_default()).collect();
+            let who = who.iter().map(|id| id.get(..8).unwrap_or(id)).collect::<Vec<_>>().join(" and ");
             if let Some(what) = self.cb.held_library(h).await? {
                 out.push(format!("changes {who} disagree on the library `{}`: {what}", h.name));
                 continue;
             }
             let hashes = h.candidates.iter().filter_map(|c| c.hash.as_deref()).chain(ns.get(&h.name).map(String::as_str));
             if hashes.into_iter().any(|x| reached.contains(x.rsplit_once('.').map_or(x, |(k, _)| k))) {
-                out.push(format!("`{}` is held as a conflict between changes {who}; edit it to settle on one", h.name));
+                out.push(format!("`{}` has two versions, of the changes {who}. Save it as it should be", h.name));
             }
         }
         Ok(out)

@@ -19,6 +19,7 @@ mod joining;
 mod libcli;
 mod logs;
 mod machines;
+mod merging;
 mod rehash;
 mod requestcli;
 mod saving;
@@ -33,8 +34,9 @@ mod workspace;
 
 use admin::{Landed, RuleFlags, env_rule, key_for, list_pending_trust, load_pending_trust, parse_ttl, sign_and_land, trust_init};
 use approve::Change;
-use format::{Row, describe_algorithms, describe_trust, format_changes, format_edit, format_held, format_review, lint_table, listing, names_only};
+use format::{Row, describe_algorithms, describe_trust, format_changes, format_edit, format_review, lint_table, listing, names_only};
 use hublink::count;
+use requestcli::offered;
 use serde_json::{Map, Value, json};
 use shadow_codebase::fix::{FixOptions, line_diff};
 use shadow_codebase::{EditRequest, Listed, NsMap, TableNames};
@@ -57,6 +59,7 @@ use shadow_lang::core::table_library;
 use shadow_lang::diagnostics::{RenderOpts, close_matches, diagnostic_json, explain, explain_index, render_all, render_warnings};
 use shadow_lang::lint::{GROUPS, Level, LintConfig, check_lint_name};
 use shadow_tools::nav::{Hit, Navigator};
+use shadow_tools::requestview::talk;
 use shadow_tools::saved;
 use shadow_tools::workbench::{Diag, SaveOptions, SaveResult, save_workbench, split_doc};
 use std::collections::HashMap;
@@ -99,6 +102,7 @@ Share
   shadow hub login <address>          sign in to a Hub, then `shadow hub project create`
   shadow switch <branch>              work on a branch, a new one or one that is there
   shadow request open                 offer its changes for review
+  shadow requests                     what is offered, and what else waits for someone
   shadow pull [file]                  bring what others changed and added into your files
   shadow lib add <owner/name>         use a library; `shadow lib search` finds one
 
@@ -169,7 +173,8 @@ Changes and branches
   shadow branches [--on main]               what each branch has now, and how far that is ahead of main or behind it
   shadow fork [<from>] <new>                make a branch and stay on yours; `--on <new>` works on it
   shadow merge <from> [into]                add the changes <from> has to the branch you are on, or to another; the
-                                            changes of your own go to main
+                                            changes of your own go to main. What both changed has two versions
+                                            until you put them together in your file and save that one
   shadow pick <change> [--into <branch>]    add a change, and what it depends on, to a branch, or bring
                                             back one that was backed out there
   shadow back-out <change> [--with-dependents]   take one change back; later work stays. This is a change
@@ -177,20 +182,24 @@ Changes and branches
   shadow diff <version> <version>           what is different between two
 
 Requests
-  What waits for someone: a branch's changes offered for merging (its id is a number), a change to an
-  environment that needs an approval (req_..), and a change to who approves what.
+  What waits for someone: a branch's changes offered for merging, a change to an environment that needs
+  an approval, and a change to who approves what. Each has an <id>: a number, or req_.. A command without
+  one is about the request of the branch you are on, and a branch's name stands for its request too.
   shadow requests [env]                     what waits, or what waits for one environment
-  shadow request [show] <id> [name..] [--all]   what it changes and how it stands: every diff of a small merge
-                                            request, an outline of a large one; or the diffs of these names
-  shadow approve <id> [--key <security key>]   approve it (on a Hub without a key: with a passkey)
-  shadow comment <id> <text> [--about <name>[:<line>]]
-  shadow reject <id> [why] | reopen <id>    a rejected one can't land until it is opened again
   shadow request open [<branch>] [<title>] [--into main] [--description ..]   offer the changes of a branch, by
                                             itself of the one you are on
-  shadow request revise <n> | merge <n> | close <n>   offer what the branch has now | merge it | take it back
-  shadow request ask <n> <what should change> [--about ..]   no agent can merge it until you say it looks good
-  shadow request looks-good <n>
+  shadow request show [<id>] [<name>..] [--all]   what it changes, what people said about it and how it stands:
+                                            every diff of a small one, an outline of a large one; or the diffs
+                                            of these names
+  shadow request revise [<id>]              offer what the branch has now
+  shadow request merge [<id>]               merge it
+  shadow request comment [<id>] <text> [--about <name>[:<line>]]   on all of it, on a definition, or on a line of one
+  shadow request ask [<id>] <what should change> [--about ..]   no agent can merge it until you say it looks good
+  shadow request looks-good [<id>] | request close [<id>]   it is fine as it is | take it back
   shadow request ls [--state open|merged|closed|all]   the merge requests alone
+  shadow approve [<id>] [--key <security key>]   approve it (on a Hub without a key: with a passkey)
+  shadow comment [<id>] <text>              the same as `shadow request comment`
+  shadow reject [<id>] [<why>] | reopen [<id>]   a rejected one can't land until it is opened again
 
 Environments
   shadow env create <env> --grant Db,Log --route \"GET /hello/:name=hello\" [--strict]
@@ -340,14 +349,15 @@ Common flags: --on <branch> (another than the one you are on), --as <principal>,
 /// The part of HELP about one command: its entries with the lines that continue them; for `hub`,
 /// what a person does with one (running a Hub is in the full help).
 fn help_for(cmd: &str) -> Option<String> {
+    let part = |title: &str| HELP.split("\n\n").find(|p| p.starts_with(title));
     match cmd {
         "" | "help" => return Some(START.into()),
         "all" => return Some(format!("{HELP}\n\n{}", libcli::LIB_HELP)),
         "lib" => return Some(libcli::LIB_HELP.into()),
         "hub" => {
-            let part = HELP.split("\n\n").find(|p| p.starts_with("Hub: "))?;
-            return Some(format!("{part}\n\nTo run a Hub yourself: shadow help all"));
+            return Some(format!("{}\n\nTo run a Hub yourself: shadow help all", part("Hub: ")?));
         }
+        "request" | "requests" => return part("Requests\n").map(str::to_string),
         _ => {}
     }
     let mut out: Vec<&str> = vec![];
@@ -534,7 +544,7 @@ const USAGE: &[(&str, &[&str], usize)] = &[
     ("pick", &["<change>"], 1),
     ("back-out", &["<change>"], 1),
     ("diff", &["<version>", "<version>"], 2),
-    ("request", &["open|ls|show|comment|ask|looks-good|approve|revise|merge|reject|close|reopen", "<id>"], 0),
+    ("request", &["open|ls|show|comment|ask|looks-good|approve|revise|merge|reject|close|reopen", "[id]"], 0),
     ("env", &["ls|create|set|show|rm|finish", "<env>"], 0),
     ("secret", &["keygen|set|ls|rm", "<env>", "[name]"], 2),
     ("check", &["[env]"], 0),
@@ -555,10 +565,10 @@ const USAGE: &[(&str, &[&str], usize)] = &[
     ("trust", &["init|show|pending|sign|add-key|revoke|env|branch|hub|algorithms"], 1),
     ("agent", &["enroll", "<principal>"], 2),
     ("key", &["use", "<human:you>", "<key handle>"], 3),
-    ("approve", &["<id>"], 1),
-    ("comment", &["<id>", "<text>"], 2),
-    ("reject", &["<id>", "[why]"], 1),
-    ("reopen", &["<id>"], 1),
+    ("approve", &["[id]"], 0),
+    ("comment", &["[id]", "<text>"], 1),
+    ("reject", &["[id]", "[why]"], 0),
+    ("reopen", &["[id]"], 0),
     ("fix", &["<file>"], 1),
     ("lib", &["ls|add|show|diff|upgrade|remove|test|verify|name|publish|propose|proposed|handover|search"], 0),
     ("lint", &["[file]|list|set|reset|allow"], 0),
@@ -1088,11 +1098,17 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             let all = pos.len() == 1 && (cmd == "save" || std::io::stdin().is_terminal());
             let named = if all || pos.len() > 1 { pos[1..].to_vec() } else { vec!["-".into()] };
             let files = saving::to_save(ws, &named, &branch)?;
+            let offered = offered::ask(ws, &branch, json);
             let mut branch = branch;
             match &files[..] {
                 // What `shadow scratch` wrote says which versions it was changed from.
                 [one] if cmd == "save" && one.is_scratch() => {
-                    let saved = save_scratch(ws, a, &one.file, &one.text, lints).await?;
+                    let mut saved = save_scratch(ws, a, &one.file, &one.text, lints).await?;
+                    if saved.changed
+                        && let Some(behind) = offered::ask(ws, &saved.branch, json).says(ws, &look).await
+                    {
+                        saved.said += &format!("\n{behind}");
+                    }
                     out(json, &saved.said, saved.data);
                     if !saved.done {
                         return Ok(1);
@@ -1125,8 +1141,13 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                     saving::add_json(&mut data, &files, &done);
                     let labels: Vec<String> = texts.iter().map(|(label, _)| label.clone()).collect();
                     let what = if all && files.len() > 1 { "your files".into() } else { look.names(&labels, branch.len() + 20) };
-                    let said = format_edit(&mut ws.envs.cb, &look, &branch, &what, r).await?;
-                    out(json, &std::iter::once(said).chain(saving::beside_it(&look, &branch, &files, &done)).collect::<Vec<_>>().join("\n"), data);
+                    let mut said = vec![format_edit(&mut ws.envs.cb, &look, &branch, &what, r).await?];
+                    said.extend(saving::beside_it(&look, &branch, &files, &done));
+                    said.extend(merging::still_open(ws, &look, &branch, &files).await?);
+                    if !r.noop {
+                        said.extend(offered.says(ws, &look).await);
+                    }
+                    out(json, &said.join("\n"), data);
                     if !json {
                         saving::warnings(&files, &r.warnings, color).iter().for_each(|w| eprintln!("\n{w}"));
                     }
@@ -1153,19 +1174,28 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                 intent: a.flag("intent").unwrap_or_default().to_string(),
                 ..Default::default()
             };
+            let offered = offered::ask(ws, &branch, json);
             let r = ws.envs.cb.edit(&branch, &req).await?;
-            out(json, &format_edit(&mut ws.envs.cb, &look, &branch, "this", &r).await?, to_v(&r));
+            let mut said = vec![format_edit(&mut ws.envs.cb, &look, &branch, "this", &r).await?];
+            if !r.noop {
+                said.extend(offered.says(ws, &look).await);
+            }
+            out(json, &said.join("\n"), to_v(&r));
             Ok(0)
         }
         "delete" => {
             let these = saving::to_delete(ws, &pos[1..], &branch).await?;
             let intent = a.flag("intent").unwrap_or_default().to_string();
+            let offered = offered::ask(ws, &branch, json);
             let r = ws.envs.cb.edit(&branch, &EditRequest { author: ws.identity.clone(), intent, ..these }).await?;
-            let said = match r.noop {
-                true => format!("{branch} has nothing of {} any more", look.names(&pos[1..], branch.len() + 30)),
-                false => format_edit(&mut ws.envs.cb, &look, &branch, "this", &r).await?,
-            };
-            out(json, &said, to_v(&r));
+            let mut said = vec![];
+            if r.noop {
+                said.push(format!("{branch} has nothing of {} any more", look.names(&pos[1..], branch.len() + 30)));
+            } else {
+                said.push(format_edit(&mut ws.envs.cb, &look, &branch, "this", &r).await?);
+                said.extend(offered.says(ws, &look).await);
+            }
+            out(json, &said.join("\n"), to_v(&r));
             Ok(0)
         }
         "ls" => {
@@ -1241,40 +1271,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             out(json, &format!("{made}\n  {}", look.dim(&format!("shadow switch {new} works on it here, --on {new} from any branch"))), to_v(&ptr));
             Ok(0)
         }
-        "merge" | "pick" | "back-out" => {
-            let who = ws.identity.clone();
-            let (r, target, what) = match cmd {
-                "merge" => {
-                    // Into the branch that the folder is on, unless it is that one.
-                    let into = pos.get(2).map(String::as_str).unwrap_or(if p(1) == branch { "main" } else { &branch });
-                    (ws.envs.cb.merge(p(1), into, &who).await?, into.to_string(), p(1))
-                }
-                "pick" => {
-                    let into = a.flag("into").unwrap_or(&branch).to_string();
-                    let change = ws.envs.change_meant(p(1)).await?;
-                    (ws.envs.cb.pick(&change, &into, &who).await?, into, "that change")
-                }
-                _ => {
-                    let change = ws.envs.change_meant(p(1)).await?;
-                    (ws.envs.cb.back_out(&change, &branch, a.on("with-dependents"), &who).await?, branch.clone(), "that")
-                }
-            };
-            let held = ws.envs.cb.held(&target).await?;
-            let mut text = format_edit(&mut ws.envs.cb, &look, &target, what, &r).await?;
-            if !held.is_empty() {
-                text.push_str("\n\n");
-                text.push_str(&format_held(&mut ws.envs.cb, &look, &held).await?);
-            }
-            if !r.noop {
-                text.push_str(&switch::next(ws, &look, if cmd == "merge" { p(1) } else { "" }, &target));
-            }
-            let mut v = to_v(&r);
-            if let Some(o) = v.as_object_mut() {
-                o.insert("held".into(), to_v(&held));
-            }
-            out(json, &text, v);
-            Ok(0)
-        }
+        "merge" | "pick" | "back-out" => merging::command(ws, a, json, &branch, &look).await,
         "changes" => {
             let list = ws.envs.cb.changes(pos.get(1).unwrap_or(&branch), limit(a)).await?;
             let text = format_changes(&mut ws.envs.cb, &look, &list).await?;
@@ -1403,13 +1400,13 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
         "doc" => doc_command(ws, a, json, &branch).await,
         "lib" => libcli::lib_command(ws, a, json, &branch).await,
         "scratch" => scratch_command(ws, a, json, &branch).await,
-        "requests" => requestcli::list(ws, a, p(1), json).await,
-        "approve" => approve_command(ws, a, p(1), json).await,
-        verb @ ("comment" | "reject" | "reopen") => {
-            let about = requestcli::named(ws, a, p(1)).await?;
-            requestcli::say(ws, a, verb, &about, &pos[2.min(pos.len())..].join(" "), json).await
-        }
-        "request" => request_command(ws, a, json).await,
+        "requests" => match p(1) {
+            id if comments::is_id(id) => requestcli::show(ws, a, &pos[1..], json).await,
+            env => requestcli::waiting(ws, Some(env).filter(|e| !e.is_empty()).or(a.flag("env")), json).await,
+        },
+        "approve" => approve_command(ws, a, &pos[1..], json).await,
+        verb @ ("comment" | "reject" | "reopen") => requestcli::say(ws, a, verb, &pos[1..], json).await,
+        "request" => requestcli::command(ws, a, json).await,
         "key" => {
             if p(1) != "use" || p(2).is_empty() || p(3).is_empty() {
                 return Err(err("usage", "shadow key use <human:you> <key handle, e.g. ~/.ssh/id_ed25519_sk>"));
@@ -2261,68 +2258,6 @@ fn env_show(
     lines.join("\n")
 }
 
-/// `shadow request ..`: what waits for someone (`shadow_deploy::waiting`), by its id. Merge
-/// requests (`shadow_deploy::requests`) can be opened, revised and merged as well.
-async fn request_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
-    use shadow_deploy::requests;
-    let pos = &a.pos;
-    let p = |i: usize| pos.get(i).map(String::as_str).unwrap_or("");
-    let after = |i: usize| &pos[i.min(pos.len())..];
-    let who = ws.identity.clone();
-    let line = shadow_tools::requestview::line;
-    match p(1) {
-        "" => requestcli::list(ws, a, "", json).await,
-        "open" => requestcli::open(ws, a, after(2), json).await,
-        "ls" => {
-            let state = a.flag("state").unwrap_or("open");
-            let list = requests::list(ws.envs.cb.store.as_ref(), (state != "all").then_some(state)).await?;
-            let text = if list.is_empty() {
-                format!("(no {} requests)", if state == "all" { "" } else { state }).replace("  ", " ")
-            } else {
-                list.iter().map(line).collect::<Vec<_>>().join("\n")
-            };
-            out(json, &text, to_v(&list));
-            Ok(0)
-        }
-        "show" => requestcli::show(ws, a, p(2), after(3), a.on("all"), json).await,
-        verb @ ("comment" | "ask" | "reject" | "reopen") => {
-            let about = requestcli::named(ws, a, p(2)).await?;
-            requestcli::say(ws, a, verb, &about, &after(3).join(" "), json).await
-        }
-        "approve" => approve_command(ws, a, p(2), json).await,
-        verb @ ("looks-good" | "revise" | "close" | "merge") => {
-            let n = requestcli::merge_request(ws, a, verb, p(2)).await?;
-            if verb == "merge" {
-                let (r, v) = match requests::land(&mut ws.envs, n, &who).await {
-                    Err(e) if e.code == "pending" => {
-                        let again = async |ws: &mut Workspace| requests::land(&mut ws.envs, n, &who).await;
-                        match approve::merge(ws, a, json, n, e, again).await? {
-                            Ok(merged) => merged,
-                            Err(code) => return Ok(code),
-                        }
-                    }
-                    merged => merged?,
-                };
-                out(json, &format!("{}{}", line(&r), switch::next(ws, &look(ws), &r.source, &r.target)), v);
-                return Ok(0);
-            }
-            let cb = &mut ws.envs.cb;
-            let r = match verb {
-                "looks-good" => requests::looks_good(cb.store.as_ref(), n, &who).await?,
-                "revise" => requests::revise(cb, n, &who, None).await?,
-                _ => requests::close(cb.store.as_ref(), n, &who).await?,
-            };
-            out(json, &line(&r), to_v(&r));
-            Ok(0)
-        }
-        id if comments::is_id(id) => requestcli::show(ws, a, id, after(2), a.on("all"), json).await,
-        other => Err(err(
-            "usage",
-            format!("shadow request {other}: expected an id, or open, ls, show, comment, ask, looks-good, approve, revise, merge, reject, close or reopen"),
-        )),
-    }
-}
-
 /// Who approves here: `--by`, the person this workspace acts as, or the one whose key it knows.
 fn approver(ws: &Workspace, a: &Args) -> R<String> {
     match a.flag("by") {
@@ -2332,10 +2267,19 @@ fn approver(ws: &Workspace, a: &Args) -> R<String> {
     }
 }
 
-/// `shadow approve <id>`: a merge request, a change to an environment or one to the trust log.
-async fn approve_command(ws: &mut Workspace, a: &Args, id: &str, json: bool) -> R<u8> {
+/// `shadow approve [<id>]`: a merge request, a change to an environment or one to the trust log.
+async fn approve_command(ws: &mut Workspace, a: &Args, words: &[String], json: bool) -> R<u8> {
     use shadow_deploy::requests;
-    let about = requestcli::named(ws, a, id).await?;
+    let look = look(ws);
+    let about = match words {
+        [] => requestcli::to_approve(ws, a, &look).await?,
+        words => requestcli::which(ws, a, "approve", words).await?.0,
+    };
+    let me = ws.identity.clone();
+    let done = |principal: &str, what: String, next: &str| {
+        let who = if principal == me { String::new() } else { format!(" as {}", look.who(principal)) };
+        format!("{}\n\nNext: {}", look.done(&format!("Approved{who}: {what}")), look.bold(next))
+    };
     if let About::Request(n) = about {
         let trust = ws.envs.trust().await?.ok_or_else(|| err("usage", "this store has no trust log, so merges need no approval"))?;
         let (r, _) = requests::get(ws.store.as_ref(), n).await?.ok_or_else(|| err("missing", format!("there is no request #{n}")))?;
@@ -2363,7 +2307,7 @@ async fn approve_command(ws: &mut Workspace, a: &Args, id: &str, json: bool) -> 
             let sig = signer.sign(&shadow_deploy::signed_bytes(&payload), shadow_deploy::NS_MERGE)?;
             let ap = shadow_deploy::records::Approval { principal: signer.principal().to_string(), payload, sig: sig.to_value() };
             requests::submit_approval(ws.envs.cb.store.as_ref(), &trust, &ap).await?;
-            out(json, &format!("approved #{n} as {}. Merge with: shadow request merge {n}", ap.principal), to_v(&ap));
+            out(json, &done(&ap.principal, format!("#{n}  {}", v.request.title), &format!("shadow request merge {n}")), to_v(&ap));
             Ok(0)
         }
         About::Promotion { env, id } => {
@@ -2373,17 +2317,8 @@ async fn approve_command(ws: &mut Workspace, a: &Args, id: &str, json: bool) -> 
                 return Ok(1);
             }
             let ap = ws.envs.approve(&review, signer?.as_ref(), None).await?;
-            let finish = approve::finish_with(&env, &id);
-            out(
-                json,
-                &format!(
-                    "approved by {} with key {}, valid until {}. Finish with: {finish}",
-                    ap.principal,
-                    ap.sig.get("keyId").and_then(Value::as_str).unwrap_or(""),
-                    ap.payload.get("expires").and_then(Value::as_str).unwrap_or("")
-                ),
-                to_v(&ap),
-            );
+            let title = ws.envs.title(&review.request).await?;
+            out(json, &done(&ap.principal, title, &approve::finish_with(&env, &id)), to_v(&ap));
             Ok(0)
         }
         About::Trust(id) => sign_trust_change(ws, a, &id, json).await,
@@ -2668,6 +2603,8 @@ async fn scratch_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
 /// What came of saving a file that `shadow scratch` wrote.
 struct Scratch {
     done: bool,
+    /// The branch has something else now.
+    changed: bool,
     branch: String,
     said: String,
     data: Value,
@@ -2704,7 +2641,8 @@ async fn save_scratch(ws: &mut Workspace, a: &Args, file: &str, text: &str, lint
         }
         SaveResult::Conflict { .. } => (false, r.message().into()),
     };
-    Ok(Scratch { done, branch, said, data: r.to_json() })
+    let changed = matches!(&r, SaveResult::Saved { result, .. } if !result.noop);
+    Ok(Scratch { done, changed, branch, said, data: r.to_json() })
 }
 
 /// The SQL database an environment's tables live in: --db or SHADOW_DB, else SQLite in its data
@@ -3300,7 +3238,7 @@ async fn trust_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
                 let what = trust.describe_change(&e).into_iter().next().unwrap_or_default();
                 lines.push(format!("{}  {what}  by {}{}", x.id, e["by"].as_str().unwrap_or(""), approve::so_far(&trust, &e, &x.se)));
                 let said = comments::read(ws.store.as_ref(), &About::Trust(x.id.clone())).await?;
-                lines.extend(said.iter().map(|c| format!("    {}", shadow_tools::requestview::comment(c))));
+                lines.extend(said.iter().flat_map(|c| talk(&look(ws), c)).map(|l| format!("    {l}")));
             }
             out(json, &if lines.is_empty() { "(nothing waiting)".into() } else { lines.join("\n") }, to_v(&list));
             Ok(0)

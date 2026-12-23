@@ -32,7 +32,7 @@ pub use whole::{Whole, Written, whole};
 
 use crate::nav::Result;
 use change::{files_of, going_back, list, saves};
-use compare::{Beside, Side, Verdict, beside, now};
+use compare::{Beside, Side, Verdict, beside, now, now_and_head};
 use gone::remember;
 use indexmap::IndexMap;
 use news::Version;
@@ -134,6 +134,10 @@ struct Sorted {
     /// What may stay on an older version of what it uses, by its name on the branch and in the
     /// note, and a version from before that.
     stayed: Vec<(String, String, At)>,
+    /// What this save says nothing of, though the branch has two versions of it. And of what it
+    /// uses another one of than the file has, by its name in the note: the version that this is.
+    held: Vec<String>,
+    open: Vec<(String, At)>,
     replaced: Vec<Change>,
     both: Vec<Conflict>,
     older: Vec<Change>,
@@ -152,12 +156,18 @@ struct Conflict {
 pub async fn save(envs: &mut Environments, notes: &Notes, files: &[File<'_>], o: &Options<'_>) -> Result<Outcome> {
     let (me, asked) = (o.look(), matches!(o.replace, Replace::Both));
     for tries in 0.. {
-        let now = now(&mut envs.cb, o.branch).await?;
+        let (now, head) = now_and_head(&mut envs.cb, o.branch).await?.unzip();
+        // Who saves a file by its name settles what the branch has two versions of, as the file has
+        // it. Who saves all there is may not even have looked at it.
+        let held = match head.filter(|_| o.all) {
+            Some(head) => envs.cb.branch_set(&head).await?.held.into_iter().map(|h| h.name).collect(),
+            None => HashSet::new(),
+        };
         let mut all = vec![];
         for file in files {
             let b = now.as_ref().and_then(|now| beside(&mut *envs, notes, *file, o.branch, now.clone(), o.base));
             all.push(match b {
-                Some(b) => b.sorted(o, files.len() == 1).await?,
+                Some(b) => b.sorted(o, files.len() == 1, &held).await?,
                 None => Sorted { edit: Edit::of(file), ..Default::default() },
             });
         }
@@ -170,7 +180,8 @@ pub async fn save(envs: &mut Environments, notes: &Notes, files: &[File<'_>], o:
         let done = Edit::make(&edits, &mut envs.cb, o.branch, &with).await;
         let left: Vec<Change> = all.iter().flat_map(|f| f.left.iter().map(|(c, _)| c.clone())).collect();
         match done {
-            Ok(edit) => {
+            Ok(mut edit) => {
+                edit.held.extend(all.iter().flat_map(|f| f.held.clone()));
                 notes.begin(o.branch, &now.unwrap_or_default());
                 let (gone, away) = remember(&mut envs.cb, notes, files, &all, &edit, o).await;
                 let back = going_back(&saves(&me, &files_of(&left), o.branch), o.author, asked, &left);
@@ -207,17 +218,20 @@ impl Options<'_> {
 }
 
 impl Beside<'_> {
-    /// What becomes of each part. `alone`: no other file is saved with it.
-    async fn sorted(mut self, o: &Options<'_>, alone: bool) -> Result<Sorted> {
+    /// What becomes of each part. `alone`: no other file is saved with it. `held`: what the branch
+    /// has two versions of, which stays so unless somebody changed it here.
+    async fn sorted(mut self, o: &Options<'_>, alone: bool, held: &HashSet<String>) -> Result<Sorted> {
         let mut done = Sorted { saved: self.saved.clone(), ..Default::default() };
         done.said = Some(self.parts.iter().map(|p| (p.key(), p.digest.clone())).collect());
+        let mut out = if held.is_empty() || matches!(o.replace, Replace::Both) { HashSet::new() } else { self.untouched(held).await? };
+        out.retain(|i| !matches!(&o.replace, Replace::These(names) if names.contains(&self.parts[*i].key())));
+        done.held = self.parts.iter().enumerate().filter(|(i, _)| out.contains(i)).map(|(_, p)| p.name.clone()).collect();
         if !alone && self.as_saved() {
             // Any of it may be left behind by what the others change.
             done.stayed = self.parts.iter().filter(|p| p.is_code()).map(|p| (p.name.clone(), p.key(), self.now.clone())).collect();
-            done.edit = Edit { there: true, ..self.edit(&HashSet::new()) };
+            done.edit = Edit { there: true, ..self.edit(&out) };
             return Ok(done);
         }
-        let mut out = HashSet::new();
         if !self.undisturbed() {
             let (mut verdicts, replaced) = self.verdicts(o.author).await?;
             let anew = |(i, v): (usize, &Verdict)| {
@@ -244,6 +258,7 @@ impl Beside<'_> {
                 Replace::These(names) => replaced.into_iter().filter(|c| !names.contains(&c.name)).collect(),
             };
         }
+        done.open = self.undecided.iter().filter(|(i, _)| out.contains(i)).map(|(i, at)| (self.parts[*i].key(), at.clone())).collect();
         out.extend(self.unread(&o.replace).await?);
         done.stayed = self.stayed.iter().map(|(i, at)| (self.parts[*i].name.clone(), self.parts[*i].key(), at.clone())).collect();
         done.edit = self.edit(&out);

@@ -165,7 +165,7 @@ impl Beside<'_> {
         let nl = newline(self.file.text);
         let (mut text, mut assets) = (self.file.text.to_string(), vec![]);
         // What the note says of a part that the branch has a newer one of: since which version.
-        let stayed = self.stayed.iter().map(|(i, at)| (self.parts[*i].key(), Some(at.clone())));
+        let stayed = self.stayed.iter().chain(&self.undecided).map(|(i, at)| (self.parts[*i].key(), Some(at.clone())));
         let mut since: HashMap<String, Option<At>> = unsure.iter().map(|c| (c.name.clone(), None)).chain(stayed).collect();
         let mut has: Vec<Option<(String, String)>> = self.parts.iter().map(|p| Some((p.called(), p.key()))).collect();
         let (mut took, mut both, mut out) = (vec![], vec![], vec![]);

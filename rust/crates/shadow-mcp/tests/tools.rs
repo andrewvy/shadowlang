@@ -120,7 +120,7 @@ async fn a_conflict_that_a_branch_holds_is_not_promoted() {
     ws.envs.cb.merge("other", "main", "agent:mcp").await.unwrap();
     for tool in ["shadow_check", "shadow_request_promotion"] {
         let said = call(ws, tool, json!({ "env": "prod" })).await;
-        assert!(said.contains("`greet` is held as a conflict between changes"), "{said}");
+        assert!(said.contains("`greet` has two versions, of the changes "), "{said}");
     }
 }
 

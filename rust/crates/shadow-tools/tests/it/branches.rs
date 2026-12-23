@@ -2,8 +2,9 @@
 
 use crate::saved::{FILE, Folder, World, names, to, world};
 use shadow_codebase::EditRequest;
-use shadow_tools::saved::{Bring, File, Options, Pull, Pulling, covers, pull, save, unsaved};
+use shadow_tools::saved::{Bring, File, Options, Outcome, Pull, Pulling, Replace, covers, pull, save, unsaved};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const APP: &str = r#"// The app.
 type Todo = { title: Text, late: Bool }
@@ -241,4 +242,113 @@ async fn a_few_files_of_a_large_project_stay_a_few() {
     let done = pull(&mut w.envs, &morgan.notes, &all(&its), &how).await.unwrap();
     assert_eq!((done.out.clone(), done.missing, done.made.len()), (vec!["theirs".to_string()], 7, 0));
     assert_eq!(written(&its, &done)["mine.shd"], "fn mine(): Int {\n  2\n}\n");
+}
+
+/// Every change is made later than those before it.
+fn ticking() -> String {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let n = LAST.fetch_add(1, Ordering::Relaxed);
+    format!("2026-01-01T00:{:02}:{:02}.000Z", n / 60 % 60, n % 60)
+}
+
+/// `share` after a merge of main, where both changed `old`: its files, brought up to date. The
+/// branch goes on with the version of whoever was `first`, and its files have their own.
+async fn both_changed(first: &str) -> (World, Folder, Files) {
+    let mut w = world().await;
+    w.envs.cb.clock = ticking;
+    let morgan = w.folder("morgan");
+    let mut its = files(&[("app.shd", FILE)]);
+    saved(&mut w, &morgan, &its, "main").await;
+    w.envs.cb.fork("main", "share").await.unwrap();
+    morgan.notes.renew("share", Some("main"));
+    let theirs = "fn old(): Int { 3 }\n\nfn home(): Text { hello(\"them\") }";
+    its.insert("app.shd".into(), FILE.replace("{ 1 }", "{ 2 }"));
+    if first == "main" {
+        w.edit("human:ada", EditRequest { source: Some(theirs.into()), ..Default::default() }).await;
+    }
+    saved(&mut w, &morgan, &its, "share").await;
+    if first != "main" {
+        w.edit("human:ada", EditRequest { source: Some(theirs.into()), ..Default::default() }).await;
+    }
+    w.envs.cb.merge("main", "share", "human:morgan").await.unwrap();
+    assert_eq!(uses(&mut w, "share").await, (if first == "main" { "3" } else { "2" }.into(), true));
+    let took = up_to_date(&mut w, &morgan, &mut its).await;
+    assert_eq!(took, ["home"]);
+    assert!(its["app.shd"].contains("hello(\"them\")") && its["app.shd"].contains("{ 2 }"), "{}", its["app.shd"]);
+    (w, morgan, its)
+}
+
+/// What `old` gives on a branch, and whether that has another version of it too.
+async fn uses(w: &mut World, branch: &str) -> (String, bool) {
+    let cb = &mut w.envs.cb;
+    let ns = cb.ns_hash_of(branch).await.unwrap();
+    let ns = cb.get_ns(&ns).await.unwrap();
+    cb.load_ns(&ns).await.unwrap();
+    let text = cb.written(&cb.naming(&ns), "old", &ns["old"], &[]).unwrap();
+    let gives = text.lines().nth(1).unwrap().trim().to_string();
+    (gives, cb.held(branch).await.unwrap().iter().any(|h| h.name == "old"))
+}
+
+/// Pull what `share` has, and give what that was.
+async fn up_to_date(w: &mut World, of: &Folder, its: &mut Files) -> Vec<String> {
+    let how = Pulling { branch: "share", from: None, me: &of.who, bring: Bring::New };
+    let done = pull(&mut w.envs, &of.notes, &all(its), &how).await.unwrap();
+    let took = names(&done.files[0].took).iter().map(|n| n.to_string()).collect();
+    *its = written(its, &done);
+    done.keep(&of.notes, &["app.shd"], "share");
+    of.write(&all(its));
+    took
+}
+
+async fn save_all(w: &mut World, of: &Folder, its: &Files, replace: Replace) -> Outcome {
+    of.write(&all(its));
+    let o = Options { author: &of.who, all: true, replace, ..to("share") };
+    save(&mut w.envs, &of.notes, &all(its), &o).await.unwrap()
+}
+
+#[tokio::test]
+async fn saving_all_files_settles_nothing_that_nobody_looked_at() {
+    for first in ["main", "share"] {
+        let (mut w, morgan, mut its) = both_changed(first).await;
+        let has = uses(&mut w, "share").await;
+        for text in ["them", "everybody"] {
+            its.insert("app.shd".into(), its["app.shd"].replace("them", text));
+            let done = save_all(&mut w, &morgan, &its, Replace::Nothing).await;
+            assert_eq!((done.edit.noop, done.edit.held, done.left.len()), (text == "them", vec!["old".to_string()], 0), "{first}");
+            assert_eq!(uses(&mut w, "share").await, has, "{first}");
+        }
+        assert!(left(&mut w, &morgan, &its, "share").await.is_empty(), "{first}");
+        // Neither do files that go to another branch take it along.
+        let (main, _) = over(&mut w, &morgan, &its, "share", "main").await;
+        assert!(main["app.shd"].contains("3"), "{first}: {}", main["app.shd"]);
+
+        // Somebody else settles it: the file gets that, and doesn't take it back.
+        w.envs.cb.edit("share", &EditRequest { source: Some("fn old(): Int { 3 }".into()), author: "human:ada".into(), ..Default::default() }).await.unwrap();
+        assert_eq!(uses(&mut w, "share").await, ("3".into(), false), "{first}");
+        let done = save_all(&mut w, &morgan, &its, Replace::Nothing).await;
+        assert_eq!((done.edit.noop, names(&done.left)), (true, vec!["old"]), "{first}");
+        assert_eq!(up_to_date(&mut w, &morgan, &mut its).await, ["old"], "{first}");
+        assert!(save_all(&mut w, &morgan, &its, Replace::Nothing).await.edit.noop && its["app.shd"].contains("  3\n"), "{first}");
+    }
+}
+
+#[tokio::test]
+async fn a_conflict_is_settled_by_changing_it_or_naming_it_or_its_file() {
+    for first in ["main", "share"] {
+        let (mut w, morgan, mut its) = both_changed(first).await;
+        its.insert("app.shd".into(), its["app.shd"].replace("{ 2 }", "{ 5 }"));
+        save_all(&mut w, &morgan, &its, Replace::Nothing).await;
+        assert_eq!(uses(&mut w, "share").await, ("5".into(), false), "{first}");
+
+        for replace in [Replace::Both, Replace::These(vec!["old".into()])] {
+            let (mut w, morgan, its) = both_changed(first).await;
+            save_all(&mut w, &morgan, &its, replace).await;
+            assert_eq!(uses(&mut w, "share").await, ("2".into(), false), "{first}");
+        }
+
+        let (mut w, morgan, its) = both_changed(first).await;
+        let o = Options { author: &morgan.who, ..to("share") };
+        save(&mut w.envs, &morgan.notes, &all(&its), &o).await.unwrap();
+        assert_eq!(uses(&mut w, "share").await, ("2".into(), false), "{first}");
+    }
 }

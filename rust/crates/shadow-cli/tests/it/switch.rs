@@ -20,7 +20,7 @@ const TWO: &str = "fn cart.count(items: List<Text>): Int {
 ";
 
 /// A project whose files are on main.
-fn project(files: &[(&str, &str)]) -> tempfile::TempDir {
+pub fn project(files: &[(&str, &str)]) -> tempfile::TempDir {
     let dir = workspace(&[]);
     std::fs::remove_file(dir.path().join("app.shd")).unwrap();
     for (name, text) in files {
@@ -30,14 +30,14 @@ fn project(files: &[(&str, &str)]) -> tempfile::TempDir {
     dir
 }
 
-fn write(work: &Path, file: &str, text: &str) {
+pub fn write(work: &Path, file: &str, text: &str) {
     let at = work.join(file);
     std::fs::create_dir_all(at.parent().unwrap()).unwrap();
     std::fs::write(at, text).unwrap();
 }
 
 /// What a file says. Empty: it isn't there.
-fn read(work: &Path, file: &str) -> String {
+pub fn read(work: &Path, file: &str) -> String {
     std::fs::read_to_string(work.join(file)).unwrap_or_default()
 }
 
@@ -46,7 +46,7 @@ fn lines(said: &str) -> Vec<&str> {
     said.lines().enumerate().map(|(i, l)| if i == 0 { l.split(", at ").next().unwrap() } else { l }).collect()
 }
 
-fn answer(work: &Path, args: &[&str]) -> Value {
+pub fn answer(work: &Path, args: &[&str]) -> Value {
     serde_json::from_str(&ok(work, &[args, &["--json"]].concat())).unwrap()
 }
 
@@ -333,8 +333,8 @@ fn a_request_offers_the_branch_that_one_is_on() {
     ok(w, &["save", "--intent", "Count what is in it"]);
     write(w, "app.shd", &APP.replace("Hello", "Hi"));
     let said = ok(w, &["request", "open"]);
-    let left = "  ! hello, hello.works aren't saved, and not in it: shadow save, then shadow request revise 1";
-    assert_eq!(said.lines().collect::<Vec<_>>(), ["✓ Opened #1  Count what is in it", "  shadow request show 1", left]);
+    let left = "  ! hello, hello.works aren't saved, and not in it: shadow save, then shadow request revise";
+    assert_eq!(said.lines().collect::<Vec<_>>(), ["✓ Opened #1  Count what is in it", "  shadow request show", left]);
     // Words that aren't a branch are its title.
     ok(w, &["fork", "side"]);
     let v = answer(w, &["request", "open", "side", "Count", "them"]);
