@@ -39,12 +39,13 @@ const less = (a, b) => {
   const x = [...a], y = [...b], i = x.findIndex((c, k) => c !== y[k]);
   return i < 0 ? x.length < y.length : i < y.length && x[i].codePointAt(0) < y[i].codePointAt(0);
 };
+const more = (a, b) => less(b, a);
 const atMost = (a, b) => !less(b, a);
 const atLeast = (a, b) => !less(a, b);
 
 // ---------- text: always NFC, and counted in characters as people see them ----------
-// Whether a unit might join its neighbour. These never do: Latin, Greek, punctuation, arrows, Chinese characters.
-const joins = /[^\0-\u02ff\u0370-\u0482\u2010-\u2027\u2030-\u205e\u2070-\u20cf\u2100-\u2bff\u3001-\u3029\u4e00-\u9fff]/;
+// Whether a unit might join its neighbour. These never do, and NFC leaves each as it is: Latin, Greek, punctuation, arrows, Chinese characters.
+const joins = /[^\0-\u02ff\u0370-\u0373\u0375-\u037d\u037f-\u0386\u0388-\u0482\u2010-\u2027\u2030-\u205e\u2070-\u20cf\u2100-\u2125\u2127-\u2129\u212c-\u2328\u232b-\u2adb\u2add-\u2bff\u3001-\u3029\u4e00-\u9fff]/;
 // Made when it is first needed: most pages never do, and it takes some milliseconds.
 const letters = { segment: s => (letters.made ??= new Intl.Segmenter("en", { granularity: "grapheme" })).segment(s) };
 const Text_chars = s => joins.test(s) ? [...letters.segment(s)].flatMap(x => x.segment === "\r\n" ? ["\r", "\n"] : x.segment) : s.split("");

@@ -26,6 +26,10 @@ const answers = {
   "/sign": ({ send, x }) => send(200, JSON.stringify(++x.n % 2 ? { done: false, message: "Now someone else approves.", request: { publicKey: { challenge: b64("c4") } } } : { done: true, message: "Enrolled." })), "/sign/stays": json({ done: false, message: "Saved. It needs one more signature." }),
 };
 
+const accent = "\u0338 title=x live-src=/no style=color:red x";
+Object.assign(answers, {
+  "/accent": refuses(200, `<p>${accent}</p>`), "/accents": refuses(200, to("list", "append", `<li id="i2">${accent}</li>`) + to("side", "swap", `<div id="side">${accent}</div>`) + to("nowhere", "", "\u0600")), "/none": refuses(200, to("list", "", "<li>none left</li>")),
+});
 const form = (id, how, inside) => `<form id="${id}" ${how}>${inside}</form>`, button = (id, how = "") => `<button id="${id}" ${how}>${id}</button>`;
 const count = '<div id="count" live-src="/n">0</div>', tall = n => Array.from({ length: n }, () => '<p style="height:300px">.</p>').join("");
 const pages = {
@@ -47,6 +51,7 @@ const pages = {
   "/keysigns": [["up", 'live-passkey="register" action="/up/begin" live-finish="/finish" live-done="/other"'], ["in", 'live-passkey="login" action="/in/begin" live-finish="/finish" live-done="https://elsewhere.test/"'], ["fails", 'live-passkey="login" action="/in/begin" live-finish="/finish/no"'], ["again", 'live-passkey="register" action="/again/begin" live-finish="/finish"'], ["stop", 'live-passkey="register" action="/stop/begin" live-finish="/finish"'],
     ["enroll", 'live-passkey="register" live-hash="k" action="/up/begin" live-finish="/enroll" live-next="/sign" live-done="/other"'], ["stays", 'live-passkey="register" live-hash="k" action="/up/begin" live-finish="/enroll" live-next="/sign/stays" live-done="/other"'], ["off", 'live-passkey="register" action="/up/begin" live-finish="/enroll" live-next="https://elsewhere.test/"']]
     .map(([id, how]) => form(id, `live method="post" ${how}`, '<input name="handle" value="ada"><input name="label">' + button("b-" + id) + (id === "in" ? button("deny", 'formaction="/silent" formnovalidate') : ""))).join(""),
+  "/accents-page": `<div id="seen" live-src="/accent" live-when="seen">wait</div><div id="every" live-src="/accent" live-when="every 2s">wait</div><ul id="list"></ul><div id="side"></div>${form("f", 'live="parts" method="post" action="/accents"', button("add") + button("clear", 'formaction="/none"'))}${form("g", 'live method="post" action="/json" live-refresh="\n seen\r\n\tevery " live-hash="a\tb\nc"', button("names"))}`,
   "/app": "<p>before</p><main live-app><p>old</p></main>",
 };
 const el = (tag, at, ...c) => [tag, Object.entries(at), c];
@@ -103,6 +108,11 @@ const visits = {
     const to = y => step("at " + y, () => p.run(y => { scrollTo(0, y); return new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))).then(() => { document.body.title = document.getElementById("spy").scrollTop; }); }, y));
     await go("/spy"); for (const y of [0, 1000, 1800, 2700, 0]) await to(y); await go("/spy-pages"); await to(0);
   },
+  async accents({ p, step, go }) {
+    await go("/accents-page#a=1&b=2&c=3"); await step("every", () => p.run(() => tick())); await step("add", () => p.click("#add")); await step("names", () => p.click("#names"));
+    await step("a long list goes", () => p.run(() => { document.getElementById("list").innerHTML = '<li id="i">.</li>'.repeat(20000); document.getElementById("clear").click(); }));
+    await go("/app", "http-status.localhost");
+  },
   async passkeys({ p, step, go, x }) { for (const f of ["up", "in", "fails", "again", "stop", "enroll", "stays", "off"]) { x.n = 0; await go("/keysigns#k=secret&other=x"); await step(f, () => p.click("#b-" + f)); } await go("/keysigns"); await step("deny", () => p.click("#deny")); },
   async app({ p, step, go, x }) {
     await go("/app"); const tell = (name, o) => step(name, () => x.tell(o));
@@ -130,7 +140,7 @@ const visit = async (browser, name, source) => {
     await settled(); const now = await p.look(), base = t => t.replaceAll(x.url, "");
     out.push(`## ${name}: ${title}`, ...x.asked.splice(0).sort().map(a => "asks " + base(a)), ...(now.timers.length ? ["waits " + base(now.timers.join(", "))] : []), ...(now.at !== was.at ? ["at " + now.at] : []), ...(now.focus !== was.focus ? ["focus " + (now.focus || "none")] : []), ...(all ? [] : change(was.lines, now.lines)), ...p.errors.splice(0).map(e => "ERROR " + e), ""); was = now;
   };
-  try { await visits[name]({ p, x, go: async url => { await p.go("about:blank"); await p.go(x.url + url); await note("open " + url, true); }, step: async (title, f) => { await f(); await note(title); } }); } finally { x.close(); await p.close(); }
+  try { await visits[name]({ p, x, go: async (url, host = "localhost") => { await p.go("about:blank"); await p.go(x.url.replace("localhost", host) + url); await note("open " + url, true); }, step: async (title, f) => { await f(); await note(title); } }); } finally { x.close(); await p.close(); }
   return out.join("\n");
 };
 (async () => {

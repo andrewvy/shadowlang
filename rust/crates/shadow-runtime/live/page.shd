@@ -3,6 +3,8 @@
 /// An element, a text or a document on the page, and something that happened. Code can only pass them on.
 opaque type Node = { node: Int } for live.none
 opaque type Event = { event: Int } for live.none
+/// HTML, letter for letter as the server sent it. It is no Text, because that would make it NFC.
+opaque type Markup = { markup: Text } for live.none
 fn live.none(): Unit { () }
 
 type Field = { name: Text, value: Text }
@@ -10,7 +12,7 @@ type Field = { name: Text, value: Text }
 type Address = { href: Text, origin: Text, path: Text, search: Text, hash: Text }
 type Box = { top: Int, bottom: Int }
 /// What a server answered. `arrived` is false when it could not be reached.
-type Incoming = { arrived: Bool, ok: Bool, status: Text, moved: Bool, url: Text, kind: Text, live: Text, text: Text }
+type Incoming = { arrived: Bool, ok: Bool, status: Text, moved: Bool, url: Text, kind: Text, live: Text, text: Text, html: Markup }
 type Body = Nothing | Words(Text) | Params(List<Field>) | Files(Node, Option<Node>)
 type Outgoing = { url: Text, method: Text, headers: List<Field>, body: Body }
 
@@ -46,8 +48,10 @@ effect Page {
   fn insert(parent: Node, n: Node, before: Option<Node>): Unit
   fn replace(n: Node, with: Node): Unit
   fn remove(n: Node): Unit
-  fn html(n: Node, html: Text): Unit
-  fn parse(html: Text): Node
+  fn html(n: Node, html: Markup): Unit
+  fn parse(html: Markup): Node
+  /// Whether these small letters are in it, in whatever case.
+  fn mentions(html: Markup, letters: Text): Bool
   fn act(n: Node, what: Text): Unit
   /// A number kept with an element, 0 at first. It goes when the element does.
   fn kept(n: Node, name: Text): Int

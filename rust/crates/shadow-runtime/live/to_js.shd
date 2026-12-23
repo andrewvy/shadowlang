@@ -132,11 +132,11 @@ fn made(e: Json, outer: Scope): Js / {Fail<Text>} {
     "builtin" => tight(builtin(e, s)),
     "op" => { only(e, ["k", "eff", "op"]); tight(named(s, "o " ++ word(e, "eff") ++ " " ++ word(e, "op"))) },
     "call" => { only(e, ["k", "f", "args", "pipe"]); call(get(e, "f"), items(e, "args"), s) },
-    "lam" => { only(e, ["k", "params", "body"]); loose(lambda(e, s)) },
+    "lam" => { only(e, ["k", "params", "body"]); loose(lambda(e, outer)) },
     "let" => tight("(()=>{" ++ ret(e, s) ++ "})()"),
     "match" => tight("(()=>{" ++ ret(e, s) ++ "})()"),
     "if" => { only(e, ["k", "c", "t", "e"]); loose(expr(get(e, "c"), s) ++ "?" ++ open(get(e, "t"), s) ++ ":" ++ open(get(e, "e"), s)) },
-    "record" => { only(e, ["k", "type", "fields", "short"]); tight(record(e, s)) },
+    "record" => { only(e, ["k", "type", "fields", "short"]); loose(record(e, s)) },
     "field" => { only(e, ["k", "e", "name"]); tight(expr(get(e, "e"), s) ++ "." ++ plain(word(e, "name"))) },
     "ctor" => { only(e, ["k", "type", "ctor", "args", "fn"]); tight(constructed(word(e, "ctor"), items(e, "args"), Option.isSome(Json.get(e, "fn")), s)) },
     "list" => { only(e, ["k", "items"]); tight(named(s, "b listOf") ++ "([" ++ all(items(e, "items"), s) ++ "])") },
@@ -169,7 +169,6 @@ fn call(f: Json, args: List<Json>, s: Scope): Js / {Fail<Text>} {
         if sign != "" { loose((if operator(x) == sign { open(x, s) } else { expr(x, s) }) ++ sign ++ expr(y, s)) }
         else { match name {
           "!=" => loose("!" ++ named(s, "b ==") ++ "(" ++ all(args, s) ++ ")"),
-          ">" => tight(named(s, "b <") ++ "(" ++ all([y, x], s) ++ ")"),
           _ => plainly(f, args, s),
         } }
       },
@@ -277,7 +276,7 @@ fn stmts(e: Json, s: Scope, then: Then): Text / {Fail<Text>} {
     "if" => { only(e, ["k", "c", "t", "e"]); choose(e, s, then) },
     "match" => { only(e, ["k", "scrut", "cases", "let_else"]); cases(e, s, then) },
     _ => match then {
-      Drop => if List.contains(["lit", "local"], kind(e)) { "" } else { open(e, s) ++ ";" },
+      Drop => if List.contains(["lit", "local"], kind(e)) { "" } else if kind(e) == "record" { "(" ++ open(e, s) ++ ");" } else { open(e, s) ++ ";" },
       Return => if nothing(e) { "return;" }
         else if kind(e) == "call" && s.loop != [] && called(get(e, "f"), s.me) == Some(s.me) { "[" ++ Text.join(s.loop, ",") ++ "]=[" ++ all(items(e, "args"), Scope { loop: [], ..s }) ++ "];continue;" }
         else { "return " ++ open(e, s) ++ ";" },
@@ -401,8 +400,8 @@ fn symbols(j: Json, me: Text): List<Text> / {Fail<Text>} {
     "ctor" => [match word(j, "ctor") { "Some" => "b some", "None" => "b none", _ => "b tag" }],
     _ => match Json.get(j, "p") { Some(p) => if Json.text(p) == Some("ctor") { ["b none"] } else { [] }, None => [] },
   };
-  // `a != b` and `a > b` are written with `==` and `<`.
-  let also = if own == ["b !="] { ["b =="] } else if own == ["b >"] { ["b <"] } else { own };
+  // `a != b` is written with `==`.
+  let also = if own == ["b !="] { ["b =="] } else { own };
   let within = match Json.list(j) { Some(xs) => xs, None => std.List.filterMap(Json.keys(j), fn(k: Text) => Json.get(j, k)) };
   List.concat(also, std.List.flatMap(within, fn(x: Json) => symbols(x, me)))
 }
@@ -434,7 +433,7 @@ type Piece = { name: Text, js: Text, words: List<Text> }
 
 /// The built-ins, one for each `const` at the start of a line.
 fn pieces(js: Text): List<Piece> {
-  List.map(std.List.drop(Text.split("\n" ++ dense(js), "\nconst "), 1), fn(t: Text) => Piece { name: Option.withDefault(std.List.first(Text.split(t, " ")), ""), js: "const " ++ t, words: words(t) })
+  List.map(std.List.drop(Text.split("\n" ++ js, "\nconst "), 1), fn(t: Text) => Piece { name: Option.withDefault(std.List.first(Text.split(t, " ")), ""), js: "const " ++ dense(t), words: words(dense(t)) })
 }
 
 /// The built-ins in `wanted`, and what those need.
@@ -446,7 +445,7 @@ fn needed(all: List<Piece>, have: List<Text>, wanted: List<Text>): List<Text> {
 }
 
 fn infix(name: Text): Text {
-  match name { "+" => "add", "-" => "sub", "*" => "mul", "/" => "div", "%" => "rem", "neg" => "neg", "==" => "equal", "<" => "less", "<=" => "atMost", ">=" => "atLeast", "++" => "cat", _ => std.Text.replace(name, ".", "_") }
+  match name { "+" => "add", "-" => "sub", "*" => "mul", "/" => "div", "%" => "rem", "neg" => "neg", "==" => "equal", "<" => "less", ">" => "more", "<=" => "atMost", ">=" => "atLeast", "++" => "cat", _ => std.Text.replace(name, ".", "_") }
 }
 
 type Symbol = { is: Text, js: Text, from: Text }
@@ -454,7 +453,7 @@ type Symbol = { is: Text, js: Text, from: Text }
 /// One script: the built-ins it needs, the browser's side of the effect, and the program.
 fn script(p: Program): Text / {Fail<Text>} {
   let found = reach(p, reach(p, Found { cores: std.Map.empty(), used: [] }, p.start), p.next);
-  let written = ["b &&", "b ||", "b !", "b !=", "b >"];
+  let written = ["b &&", "b ||", "b !", "b !="];
   // What is used most gets the shortest name.
   let counts = List.map(std.Map.toList(std.List.frequencies(List.concat(["f " ++ p.start, "f " ++ p.next], List.filter(found.used, fn(u: Text) => !List.contains(written, u))))), fn(c: std.Pair<Text, Int>) => std.Pair.of(0 - c.second, c.first));
   let order = List.map(std.List.sortBy(counts, fn(c: std.Pair<Int, Text>) => c.first), fn(c: std.Pair<Int, Text>) => c.second);
@@ -478,8 +477,7 @@ fn script(p: Program): Text / {Fail<Text>} {
     "(()=>{\"use strict\";",
     Text.join(List.map(List.filter(all, fn(x: Piece) => List.contains(have, x.name)), fn(x: Piece) => x.js), "\n"),
     page,
-    "{const {" ++ Text.join(ops, ",") ++ "}=page," ++ Text.join(List.map(builtins, fn(b: std.Pair<Text, Text>) => b.first ++ "=" ++ b.second), ",") ++ ",",
-    Text.join(functions, ",\n") ++ ";",
+    Text.join(List.concat(["{const {" ++ Text.join(ops, ",") ++ "}=page" ++ Text.join(List.map(builtins, fn(b: std.Pair<Text, Text>) => "," ++ b.first ++ "=" ++ b.second), "")], functions), ",\n") ++ ";",
     "begin(" ++ js("f " ++ p.start) ++ "," ++ js("f " ++ p.next) ++ ")}",
     "})()",
     "",

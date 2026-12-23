@@ -1112,6 +1112,40 @@ at /spy-pages
 - <body>
 + <body title="90">
 
+## accents: open /accents-page#a=1&b=2&c=3
+asks GET /accent live
+waits 2000
+at /accents-page#a=1&b=2&c=3
+
+## accents: every
+asks GET /accent live
+waits 2000
+-   wait
++   <p>
++    ̸ title=x live-src=/no style=color:red x
+
+## accents: add
+asks POST /accents live application/x-www-form-urlencoded
++   <li id="i2">
++    ̸ title=x live-src=/no style=color:red x
++   ̸ title=x live-src=/no style=color:red x
+
+## accents: names
+asks GET /accent live
+asks GET /accent live
+asks POST /json application/json {"a":"1","b":"2","c":"3"}
+
+## accents: a long list goes
+asks POST /none live application/x-www-form-urlencoded
+-   <li id="i2">
+-    ̸ title=x live-src=/no style=color:red x
++   <li>
++    none left
+
+## accents: open /app
+asks socket http-status.localhost/app
+at /app
+
 ## passkeys: open /keysigns#k=secret&other=x
 at /keysigns#k=secret&other=x
 

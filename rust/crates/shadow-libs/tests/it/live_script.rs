@@ -64,23 +64,27 @@ async fn the_live_script_is_what_its_source_makes() {
     assert!(made == read("data/live.js"), "data/live.js is not what live/ makes: LIVE_SCRIPT=write cargo test -p shadow-libs --test it live_script");
 }
 
-/// `live/edges.shd` in both: thousands of small cases, where one may also fail.
-#[tokio::test(flavor = "multi_thread")]
-async fn javascript_answers_what_the_interpreter_does() {
-    let mut code = load(&[include_str!("live/edges.shd")]).await;
-    let page = "const { page, begin } = { page: {}, begin: (count, run) => { for (let i = 0; i < count(); i++) { let said; try { said = JSON.stringify(run(i)); } catch { said = \"failed\"; } console.log(said); } } };";
-    let js = script(&mut code, "edges.count", "edges.run", "", page).await;
+/// Runs a script in Node: what it prints, or None where Node is not installed.
+fn node(js: &str) -> Option<String> {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("edges.js"), js).unwrap();
-    let Ok(out) = std::process::Command::new("node").arg(dir.path().join("edges.js")).output() else {
+    std::fs::write(dir.path().join("it.js"), js).unwrap();
+    let Ok(out) = std::process::Command::new("node").arg(dir.path().join("it.js")).output() else {
         eprintln!("Node is not installed: skipping");
-        return;
+        return None;
     };
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let said = String::from_utf8(out.stdout).unwrap();
+    Some(String::from_utf8(out.stdout).unwrap())
+}
+
+/// `<of>.run` of 0 up to `<of>.count()`, in both. A case may also fail.
+async fn compare(source: &str, of: &str) {
+    let mut code = load(&[source]).await;
+    let (count, run) = (format!("{of}.count"), format!("{of}.run"));
+    let page = "const { page, begin } = { page: {}, begin: (count, run) => { for (let i = 0; i < count(); i++) { let said; try { said = JSON.stringify(run(i)); } catch { said = \"failed\"; } console.log(said); } } };";
+    let Some(said) = node(&script(&mut code, &count, &run, "", page).await) else { return };
     let mut off = vec![];
     for (i, js) in said.lines().enumerate() {
-        let here = match code.call("edges.run", vec![Value::Int(i as i64)]) {
+        let here = match code.call(&run, vec![Value::Int(i as i64)]) {
             Ok(Value::Text(t)) => serde_json::to_string(&*t).unwrap(),
             Ok(other) => panic!("{}", show_value(&other)),
             Err(_) => "failed".into(),
@@ -91,9 +95,52 @@ async fn javascript_answers_what_the_interpreter_does() {
             off.push(format!("case {i}\n  JavaScript:  {js}\n  interpreter: {here}"));
         }
     }
-    let Value::Int(count) = code.call("edges.count", vec![]).unwrap() else { panic!() };
+    let Value::Int(count) = code.call(&count, vec![]).unwrap() else { panic!() };
     assert_eq!(said.lines().count() as i64, count);
     assert!(off.is_empty(), "{} of {count} cases differ:\n{}", off.len(), off[..off.len().min(5)].join("\n"));
+}
+
+/// `live/edges.shd`: thousands of small cases.
+#[tokio::test(flavor = "multi_thread")]
+async fn javascript_answers_what_the_interpreter_does() {
+    compare(include_str!("live/edges.shd"), "edges").await;
+}
+
+/// Each with few built-ins, so that one that needs more than it says shows.
+#[tokio::test(flavor = "multi_thread")]
+async fn small_programs_answer_the_same() {
+    let types = "type R = { a: Int, b: Text }\ntype V = One | Two(Int)\nfn yes(b: Bool): Text { if b { \"yes\" } else { \"no\" } }\n";
+    let programs = [
+        // Comparing records, what a type makes, and texts, each alone.
+        "fn t.run(i: Int): Text { yes(R { a: i, b: \"x\" } == R { a: 1, b: \"x\" }) }",
+        "fn t.run(i: Int): Text { yes([Two(i)] == [Two(1)]) ++ yes(Two(i) == One) }",
+        "fn t.run(i: Int): Text { yes(Int.toText(i) ++ \"\\u{ffff}\" < \"1\\u{10000}\") }",
+        "fn t.run(i: Int): Text { Text.join(Text.split(\"e\\u{301}a1e\\u{301}b2\", Int.toText(i)), \"|\") }",
+        // A record as a statement, before a dot, and given back.
+        "fn rec(i: Int): R { R { a: i, b: \"x\" } }\nfn t.run(i: Int): Text { let _ = R { a: 1 / i, b: \"y\" }; Int.toText(R { a: i, b: \"z\" }.a + rec(i).a) }",
+        "fn t.run(i: Int): Text { let f = fn(x: Int) => R { a: x, b: \"q\" }.b; f(i) }",
+        // As deep as a list is long.
+        "fn down(n: Int, sum: Int): Int { if n == 0 { sum } else { down(n - 1, sum + n) } }\nfn t.run(i: Int): Text { Int.toText(down(i * 50000, 0)) }",
+        "fn first(xs: List<Int>, n: Int): Option<Int> { match List.get(xs, 0) { Some(x) => if n == 0 { Some(x) } else { let m = n - 1; first(xs, m) }, None => None } }\nfn t.run(i: Int): Text { Int.toText(Option.withDefault(first([i], 50000), 7)) }",
+        // Each round keeps its own names.
+        "fn all(n: Int, fs: List<fn(Int) -> Int>): List<Int> { if n == 0 { List.map(fs, fn(f: fn(Int) -> Int) => f(1)) } else { all(n - 1, List.append(fs, fn(x: Int) => x + n)) } }\nfn t.run(i: Int): Text { Text.join(List.map(all(i + 2, []), Int.toText), \",\") }",
+    ];
+    for program in programs {
+        compare(&format!("{types}{program}\nfn t.count(): Int {{ 4 }}\n"), "t").await;
+    }
+}
+
+/// The left side of an operator, and the first argument, before the second.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_happens_keeps_its_order() {
+    let source = "effect Say { fn say(n: Int): Int }\nfn two(a: Int, b: Int): Int { a - b }\nfn go(): Bool / {Say} { let _ = two(Say.say(1), Say.say(2)); let _ = Say.say(3) + Say.say(4); let _ = Say.say(5) == Say.say(6); Say.say(7) > Say.say(8) && Say.say(10) >= Say.say(9) || Say.say(11) < Say.say(12) }";
+    let mut code = load(&[source]).await;
+    let effect = code.ns["Say"].clone();
+    let page = "const { page, begin } = { page: { say: n => { console.log(n); return n; } }, begin: go => go() };";
+    let js = script(&mut code, "go", "go", &effect, page).await;
+    if let Some(said) = node(&js) {
+        assert_eq!(said.split_whitespace().collect::<Vec<_>>().join(" "), "1 2 3 4 5 6 7 8 11 12");
+    }
 }
 
 /// What the translator doesn't know, it names: nothing is left out without a word.

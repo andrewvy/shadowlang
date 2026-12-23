@@ -33,7 +33,8 @@ fn attrOr(n: Node, name: Text, other: Text): Text / {Page} { Option.withDefault(
 /// `t` without `start` at its beginning.
 fn dropStart(t: Text, start: Text): Text { if Text.startsWith(t, start) { Text.substring(t, Text.length(start), Text.length(t)) } else { t } }
 
-fn split(t: Text): List<Text> { List.filter(Text.split(t, " "), fn(w: Text) => w != "") }
+/// The names in an attribute, with any white space between them.
+fn split(t: Text): List<Text> { List.filter(Text.split(List.fold(["\n", "\t", "\r"], t, fn(u: Text, c: Text) => std.Text.replace(u, c, " ")), " "), fn(w: Text) => w != "") }
 
 fn anywhere(selector: Text): List<Node> / {Page} { Page.find(None, selector) }
 
@@ -57,8 +58,8 @@ fn part(url: Text): Outgoing { Outgoing { url, method: "GET", headers: [Field { 
 
 fn typing(n: Node): Bool / {Page} { Page.flag(n, "isContentEditable") || List.contains(["INPUT", "TEXTAREA", "SELECT"], Page.text(n, "nodeName")) }
 
-/// An address of this site, or None.
-fn ours(url: Text): Option<Address> / {Page} { match Page.address(url) { Some(a) => if a.origin == Page.here().origin { Some(a) } else { None }, None => None } }
+/// An address of this site, or None. A `blob:` address has the origin of the site too, but doesn't begin with it.
+fn ours(url: Text): Option<Address> / {Page} { match Page.address(url) { Some(a) => if a.origin == Page.here().origin && Text.startsWith(a.href, a.origin ++ "/") { Some(a) } else { None }, None => None } }
 
 /// Goes to a page of this site, else loads this one again. A part of this same page is loaded again too: an address that
 /// differs only after the # loads nothing by itself.
@@ -79,7 +80,7 @@ fn refresh(s: Live, n: Node, then: fn(Live, Bool) -> Live / {Page}): Live / {Pag
   if !Page.flag(n, "isConnected") { then(s, true) } else {
     Page.set(n, "aria-busy", "true");
     ask(s, part(attrOr(n, "live-src", "")), fn(t: Live, a: Incoming) => {
-      if a.ok { Page.html(n, a.text) } else { () };
+      if a.ok { Page.html(n, a.html) } else { () };
       Page.unset(n, "aria-busy");
       then(spySoon(t), a.arrived)
     })
@@ -150,7 +151,7 @@ fn everyNow(s: Live, n: Node, wait: Int): Live / {Page} {
   else {
     ask(s, part(attrOr(n, "live-src", "")), fn(t: Live, a: Incoming) => {
       if a.ok && !a.moved {
-        morphIn(n, Page.parse(a.text));
+        morphIn(n, Page.parse(a.html));
         let u = spySoon(t);
         if a.live == "last" { Live { onFocus: List.append(u.onFocus, Then { go: fn(v: Live) => everyNow(v, n, set) }), ..u } } else { every(u, n, set) }
       } else { every(t, n, std.Int.max(set, std.Int.min(wait * 2, 60))) }
@@ -279,7 +280,7 @@ fn dropFrom(at: Option<Node>): Unit / {Page} { match at { Some(n) => { let next 
 // ---------- parts that an answer names ----------
 
 /// The answer holds `<template live-to="id" live-how="append">` for each part; one with none is a page.
-fn pieces(text: Text): List<Node> / {Page} { if Text.contains(Text.lower(text), "<template") { Page.find(Some(Page.parse(text)), "template[live-to]") } else { [] } }
+fn pieces(html: Markup): List<Node> / {Page} { if Page.mentions(html, "<template") { Page.find(Some(Page.parse(html)), "template[live-to]") } else { [] } }
 
 fn put(t: Node): Unit / {Page} {
   match Page.byId(attrOr(t, "live-to", "")) {
@@ -321,7 +322,7 @@ fn visit(s: Live, n: Node, url: Text, how: Text): Live / {Page} {
   wait(Live { visiting: id, ..s }, id, fn(t: Live, e: Event) => {
     let a = Page.answer(e);
     let last = t.visiting == id;
-    let all = if last && a.arrived { pieces(a.text) } else { [] };
+    let all = if last && a.arrived { pieces(a.html) } else { [] };
     let u = if !last { t } else if noNodes(all) { Page.go("assign", url); t } else {
       if attrOr(n, "live-address", "") != "off" && url != Page.here().href { Page.go("stay", ""); Page.go(how, url) } else { () };
       putAll(t, all)
@@ -448,7 +449,7 @@ fn submit(s: Live, f: Node, by: Option<Node>): Live / {Page} {
 /// this script, plus `x-live: 1`.
 fn sentParts(s: Live, x: Sending, a: Incoming): Live / {Page} {
   let f = x.form;
-  let all = pieces(a.text);
+  let all = pieces(a.html);
   if noNodes(all) {
     if !a.ok { refused(s, x, if Text.contains(a.kind, "html") { a.status } else { why(a) }) }
     else { go(if a.moved { ours(a.url) } else { None }); done(s, x, true) }
@@ -627,7 +628,7 @@ fn askInto(s: Live, f: Node, n: Node): Live / {Page} {
     Some(a) => {
       let turn = Page.kept(f, "asked") + 1;
       Page.keep(f, "asked", turn);
-      ask(s, part(asked(a, List.filter(Page.fields(f, None), fn(x: Field) => x.value != ""))), fn(t: Live, r: Incoming) => { if r.ok && Page.kept(f, "asked") == turn { Page.html(n, r.text) } else { () }; t })
+      ask(s, part(asked(a, List.filter(Page.fields(f, None), fn(x: Field) => x.value != ""))), fn(t: Live, r: Incoming) => { if r.ok && Page.kept(f, "asked") == turn { Page.html(n, r.html) } else { () }; t })
     },
   }
 }
@@ -784,7 +785,7 @@ fn note(root: Node, text: Text): Unit / {Page} {
   }
 }
 
-fn dial(): Int / {Page} { let h = Page.here(); Page.dial(std.Text.replace(h.origin, "http", "ws") ++ h.path ++ h.search) }
+fn dial(): Int / {Page} { let h = Page.here(); Page.dial("ws" ++ dropStart(h.origin, "http") ++ h.path ++ h.search) }
 
 fn appEvents(): List<Text> { ["click", "dblclick", "focus", "blur", "mouseenter", "mouseleave", "input", "change", "keydown", "keyup", "submit"] }
 
