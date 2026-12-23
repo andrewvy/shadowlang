@@ -1342,16 +1342,73 @@ type Search = { q: Option<Text> }
 fn todos.search(search: Query<Search>): List<Todo> / {Db} {
   db.from(todos)
     |> db.where(db.eq(.done, false))
-    |> db.where(db.contains(.title, Option.withDefault(search.value.q, "")))
+    |> db.where(db.containsIgnoreCase(.title, Option.withDefault(search.value.q, "")))
     |> db.orderBy(db.asc(.title))
     |> db.limit(20)
     |> db.all
 }
 ```
 
-`.title` names a field of the row, and the checker knows its type, so `db.eq(.done, "no")` is an error. Several `db.where` must all hold; `db.or` and `db.not` make other conditions. In place of `db.all`, `db.first` gives one row or `None`, `db.count` how many there are, and `db.page` a page and where the next one starts. `shadow doc db` has the rest. For a row whose key you know, `Table.get` is quicker still.
+`.title` names a field of the row, and the checker knows its type, so `db.eq(.done, "no")` is an error. Several `db.where` must all hold; `db.or` and `db.not` make other conditions, and `db.whereSome(.list, wanted)` keeps every row when `wanted` is `None`. In place of `db.all`, `db.first` gives one row or `None`, `db.exists` whether there is one, `db.count` how many there are, and `db.page` a page and where the next one starts. `shadow doc db` has the rest. For a row whose key you know, `Table.get` is quicker still.
 
 Once the library is there, `shadow save` warns about code that loads a whole table to use some of its rows (`whole_table`, section 8).
+
+**Rules that every row keeps.** Some things have to be true of every row, whichever code writes it: no two customers have the same address, and an invoice belongs to a customer who exists. The same library has rules for that, which stand above a table in `#[..]`:
+
+```shadow
+type Customer = { name: Text, email: Text }
+type Invoice = { number: Text, customer: Int, status: Text, due: Text }
+
+#[db.unique(.email)]
+table customers: Table<Int, Customer>
+
+#[db.unique(.number), db.references(.customer, customers)]
+#[db.index(.status) |> db.then(.due)]
+table invoices: Table<Int, Invoice>
+```
+
+- **`db.unique`**: no two rows have the same in this field. With `|> db.then(.other)`, no two have the same in both.
+- **`db.references`** (a foreign key): the field holds the key of a row in the other table, and that row exists. An invoice for a customer who doesn't exist is not written, and a customer who has invoices is not deleted. With `|> db.cascade`, the invoices are deleted along with their customer. An `Option` field takes `db.mayReference` instead, and with `|> db.clear` it becomes `None` when the row it refers to is deleted.
+- **`db.index`**: the database finds rows by these fields without looking at all of them. No answer changes, only how fast a query gives it, which shows from about ten thousand rows on.
+
+The database keeps these rules, so they also hold when two requests write at the same moment. Tests keep them too. A write that breaks a rule is not made, and its request gets a `409` that names the field:
+
+```
+{"error":{"code":"conflict","message":"there is already one with the same email"}}
+```
+
+To answer in your own words, write inside `db.attempt`. Its `Err` has the `rule`, the `table` and the `fields`:
+
+```shadow
+fn customers.join(id: Int, customer: Customer): Response / {Db} {
+  match db.attempt(fn() => Table.insert(customers, id, customer)) {
+    Ok(_) => Response.created("welcome"),
+    Err(no) => Response.conflict("somebody else has this ${Text.join(no.fields, " and ")}"),
+  }
+}
+```
+
+A table that has rows already can get a rule. If some of them break it, `promote` says so, and the server stays on the version before until they are put right:
+
+```
+  the server stays on lively-brook c68ccf: table customers: 2 rows have the same `email` as another row, and the new version says that no two may
+```
+
+**Joins.** `db.with` adds to each row of a list the one that it refers to, and reads all of those at once:
+
+```shadow
+/// The first fifty open invoices, each with its customer.
+fn invoices.open(): List<db.With<Invoice, Customer>> / {Db} {
+  db.from(invoices)
+    |> db.where(db.eq(.status, "open"))
+    |> db.orderBy(db.asc(.due))
+    |> db.limit(50)
+    |> db.all
+    |> db.with(.customer, customers)
+}
+```
+
+Of each item of this list, `row` is the invoice and `other` its customer, an `Option`.
 
 **Several rows at once.** Those change one row each. When what you write depends on other rows, or several changes belong together, put it all in one **transaction** ([`examples/tutorial/17-transactions.shd`](../examples/tutorial/17-transactions.shd)):
 
@@ -1478,7 +1535,7 @@ type Todo = { #[was("title")] text: Text, done: Bool }
 
 A rollback gives the field its old name back, with the values the new version wrote. If you rename it again, name both, the newest first: `#[was("text"), was("title")] summary: Text`. If you leave `was` out, `promote` stops the change and suggests it when one field went and one of the same type came. It works for a record inside a row too, but not for an opaque type or a type that contains itself. Once no environment has rows with the old name, you can take `was` out again; that moves no rows.
 
-`#[..]` is an **attribute**: it says something about the field, for whoever looks at the type. `was` is built in, and libraries define others (section 12).
+`#[..]` is an **attribute**: it says something about the field, for whoever looks at the type. `was` is built in, and libraries define others (section 12). Above a table, `#[..]` holds the rules that its rows keep.
 
 **Where the rows are.** Tables live in a SQLite database next to the server, `.shadow/data/<env>/app.db` (or inside the folder `--data` names, section 10). There is nothing to install or run. Each table is an ordinary SQL table with one column per field, so `sqlite3`, backups and any SQL tool see your data as it is:
 
@@ -3209,6 +3266,7 @@ type Point = { x: Int, y: Int }                      // record type
 type Shape = Circle(Int) | Rect(Int, Int) | Empty    // variant type
 table todos: Table<Text, Todo>                       // typed table (Text or Int keys)
 table todos: Table<Text, Todo> { from TodoV1 up todoFromV1 down todoToV1 }   // with a migration
+#[db.unique(.email)] table people: Table<Int, Person>   // a rule that every row keeps, from the library shadowlang/db
 type Pair<a, b> = { first: a, second: b }            // generic type
 fn first<a, b>(p: Pair<a, b>): a { p.first }         // generic function
 fn each<a, e>(xs: List<a>, f: fn(a) -> Unit / {e}): Unit / {e} { ... }   // effect variable
@@ -3274,7 +3332,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 
 | Group | Functions |
 | --- | --- |
-| Text | `Text.length` (in characters: `"👍🏽"` is 1), `Text.upper`, `Text.lower`, `Text.trim`, `Text.contains`, `Text.startsWith`, `Text.split` (these match whole characters only, so `"👍🏽"` does not contain `"👍"`), `Text.join`, `Text.chars` (its characters, as `Text.length` counts them), `Text.substring(t, start, end)` (the characters from `start` up to `end`, each clamped to the text, and none when `end <= start`: `Text.substring("shs_abc", 4, 7) == "abc"`), `Text.codePoints` (the Unicode code points, as `Int`s), `Text.fromCodePoints` (returns `Option<Text>`), `Text.toInt` (returns `Option<Int>`), `Int.toText`; in std, `std.Text.reverse`, `.graphemes` (the same as `chars`), `.bytes` (UTF-8, as `Bytes`) |
+| Text | `Text.length` (in characters: `"👍🏽"` is 1), `Text.upper`, `Text.lower`, `Text.trim`, `Text.contains`, `Text.startsWith`, `Text.split` (these match whole characters only, so `"👍🏽"` does not contain `"👍"`), `Text.join`, `Text.chars` (its characters, as `Text.length` counts them), `Text.substring(t, start, end)` (the characters from `start` up to `end`, each clamped to the text, and none when `end <= start`: `Text.substring("shs_abc", 4, 7) == "abc"`), `Text.codePoints` (the Unicode code points, as `Int`s), `Text.fromCodePoints` (returns `Option<Text>`), `Text.toInt` (returns `Option<Int>`), `Int.toText`; in std, `std.Text.reverse`, `.bytes` (UTF-8, as `Bytes`) |
 | List | `List.length`, `List.isEmpty`, `List.get` (returns `Option`), `List.append`, `List.concat`, `List.reverse`, `List.range(from, toExclusive)`, `List.sum`, `List.map`, `List.filter`, `List.fold` |
 | Option | `Option.withDefault`, `Option.isSome`, `Option.map`, `Option.andThen` |
 | Response | `Response.ok`, `.created`, `.noContent()`, `.redirect(url)`, `.badRequest`, `.unauthorized`, `.forbidden`, `.notFound`, `.conflict`, `.text(status, body)`, `.json(status, value)`, `.error(status, message)` (a JSON error body), `.fromError(e)` (the same, from an `HttpError`), `.withHeader(r, name, value)`, `.status`, `.body`, `.header` |

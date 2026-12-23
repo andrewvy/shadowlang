@@ -43,23 +43,66 @@ const SEARCH: &str = r#"test searchFindsSome {
   List.map(found, fn(t) => t.title) == ["call Ann", "call dad"] && List.length(todos.search(Query { value: Search { q: None } })) == 3
 }"#;
 
+const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
+
+/// The first `n` pieces of code that the guide shows after `heading`.
+fn code_after(heading: &str, n: usize) -> String {
+    let guide = std::fs::read_to_string(format!("{ROOT}/docs/getting-started.md")).unwrap();
+    let part = guide.split(heading).nth(1).unwrap();
+    let code: Vec<&str> = part.split("```").filter_map(|b| b.strip_prefix("shadow\n")).take(n).collect();
+    code.join("\n")
+}
+
 /// The query that the guide shows for some of a table's rows, beside the table it asks.
 #[test]
 fn its_query_finds_some_of_the_rows() {
     let tmp = tempfile::tempdir().unwrap();
     let app = &agents::project(tmp.path());
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
-    let guide = std::fs::read_to_string(format!("{root}/docs/getting-started.md")).unwrap();
-    let part = guide.split("**Some of the rows.**").nth(1).unwrap();
-    let query = part.split("```").find_map(|b| b.strip_prefix("shadow\n")).unwrap();
-    std::fs::write(app.join("search.shd"), format!("{query}\n{SEARCH}")).unwrap();
+    std::fs::write(app.join("search.shd"), format!("{}\n{SEARCH}", code_after("**Some of the rows.**", 1))).unwrap();
 
     agents::shadow(app, &["lib", "add", "shadowlang/db"]);
     // What the guide had before loads the whole table, and is told so now that there is another way.
-    let before = agents::shadow(app, &["edit", &format!("{root}/examples/tutorial/07-tables.shd")]);
+    let before = agents::shadow(app, &["edit", &format!("{ROOT}/examples/tutorial/07-tables.shd")]);
     assert!(before.contains("warning[whole_table]: this reads every row of `todos` and uses only some"), "{before}");
     let after = agents::shadow(app, &["edit", "search.shd"]);
     assert!(!after.contains("warning"), "{after}");
     let tests = agents::shadow(app, &["test", "searchFindsSome"]);
     assert!(tests.contains("✓ searchFindsSome"), "{tests}");
+}
+
+const RULES: &str = r#"fn joins(id: Int): Response / {Db} { customers.join(id, Customer { name: "Ann", email: "ann@example.com" }) }
+fn put(id: Int, number: Text, customer: Int, due: Text): Result<Bool, db.Refused> / {Db} {
+  db.attempt(fn() => Table.insert(invoices, id, Invoice { number, customer, status: "open", due }))
+}
+
+test noTwoHaveTheSameAddress {
+  let first = joins(1);
+  let second = joins(2);
+  Response.status(first) == 201 && Response.status(second) == 409 && Text.contains(Response.body(second), "somebody else has this email")
+}
+test anInvoiceBelongsToACustomerWhoExists {
+  joins(1);
+  let wrong = put(1, "A-1", 2, "2027-01-31");
+  let right = put(1, "A-1", 1, "2027-01-31");
+  let gone = db.attempt(fn() => Table.delete(customers, 1));
+  Result.isOk(right) && !Result.isOk(wrong) && !Result.isOk(gone) && Table.count(customers) == 1
+}
+test openInvoicesComeWithTheirCustomers {
+  joins(1);
+  put(1, "A-1", 1, "2027-02-28");
+  put(2, "A-2", 1, "2027-01-31");
+  List.map(invoices.open(), fn(i) => (i.row.number ++ Option.withDefault(Option.map(i.other, fn(c) => c.name), "?"))) == ["A-2Ann", "A-1Ann"]
+}"#;
+
+/// The rules that the guide shows above two tables, what it says of a write that breaks one, and
+/// its way to read rows together with those that they refer to.
+#[test]
+fn its_rules_are_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = &agents::project(tmp.path());
+    std::fs::write(app.join("rules.shd"), format!("{}\n{RULES}", code_after("**Rules that every row keeps.**", 3))).unwrap();
+    agents::shadow(app, &["lib", "add", "shadowlang/db"]);
+    let saved = agents::shadow(app, &["edit", "rules.shd"]);
+    assert!(!saved.contains("warning"), "{saved}");
+    agents::shadow(app, &["test"]);
 }
