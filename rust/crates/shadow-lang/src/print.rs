@@ -406,7 +406,8 @@ fn print_impl(name: &str, d: &TermDef, p: &Printer) -> String {
 
 fn print_table_def(name: &str, d: &TableDef, h: &str, names: &dyn Names) -> String {
     let p = Printer::new(names, h, &[]);
-    let rules: String = d.rules.iter().map(|r| format!("#[{}]\n", p.flat(&p.unhidden(r.clone()), &[], 0))).collect();
+    let rules: Vec<Expr> = d.rules.iter().map(|r| p.unhidden(r.clone())).collect();
+    let rules: String = rules.iter().map(|r| format!("#[{}]\n", p.flat(r, &[], 0))).collect();
     let head = format!("{rules}table {name}: Table<{}, {}>", print_type(&d.key, names, None, &[]), print_type(&d.row, names, None, &[]));
     let Some(from) = d.from.as_ref().filter(|f| !f.is_empty()) else { return head };
     let f = |h: &str| names.term(h).unwrap_or_else(|| short_hash(h));
@@ -682,7 +683,8 @@ struct Printer<'a> {
     line: Cell<Line>,
     /// What goes in `${...}`, by the expression: None if it takes several lines. Whether the text
     /// around it can print as one is only known afterwards, and printing it again for each text
-    /// around it would take twice as long at every level.
+    /// around it would take twice as long at every level. Whatever is printed has to stay where it
+    /// is in memory for as long as this does.
     parts: RefCell<HashMap<*const Expr, Option<String>>>,
     /// How each value that has a name is written here, by what it is.
     values: RefCell<HashMap<Named, String>>,

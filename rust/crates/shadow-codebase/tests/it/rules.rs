@@ -99,6 +99,11 @@ async fn rules_print_back_as_they_were_written() {
     let same = "#[unique(.number), points(.customer, customers) |> strict,]\n/// What was sold.\npub table invoices: Table<Int, Invoice>";
     assert_eq!(saved(&mut cb, same, "invoices").await, hash);
     assert_eq!(view(&mut cb, "invoices").await, src);
+    // Each of many as it is.
+    let rules = ["unique(.number)", "points(.customer, customers)", "unique(.customer)", "points(.customer, customers) |> strict", "unique(.number) |> strict"];
+    let many = format!("#[{}]\ntable many: Table<Int, Invoice>", rules.join("]\n#["));
+    saved(&mut cb, &many, "many").await;
+    assert_eq!(view(&mut cb, "many").await, many);
 
     // A table without rules is stored as it always was, and one with them in a form that a version
     // which would leave them out refuses to read.
