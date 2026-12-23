@@ -1,4 +1,5 @@
-//! `shadow env ls` and `shadow branches`: where each stands beside `main`.
+//! `shadow log`, `shadow env ls` and `shadow branches`: where each stands beside `main`, with
+//! versions by their names.
 
 use serde_json::{Value, json};
 use std::path::Path;
@@ -14,10 +15,12 @@ fn ok(work: &Path, args: &[&str]) -> String {
     String::from_utf8(o.stdout).unwrap()
 }
 
-/// What it printed, without the versions, which are as wide as their names here.
+/// What it printed, with `V` for a version, and two spaces between columns: they are as wide as
+/// the versions' names.
 fn listed(work: &Path, args: &[&str]) -> Vec<String> {
-    let version = regex::Regex::new("#[0-9a-f]{10}").unwrap();
-    ok(work, args).lines().map(|l| version.replace(l, "#").into_owned()).collect()
+    let version = regex::Regex::new("[a-z]+-[a-z]+ [0-9a-f]{6}").unwrap();
+    let columns = regex::Regex::new("  +").unwrap();
+    ok(work, args).lines().map(|l| columns.replace_all(&version.replace(l, "V"), "  ").into_owned()).collect()
 }
 
 #[test]
@@ -39,14 +42,14 @@ fn environments_and_branches_say_how_far_behind_main_they_are() {
     edit("main", "home", "Hello", "A greeting that goes on for longer than anyone would want to read in a list of environments");
     assert_eq!(
         listed(w, &["env", "ls"]),
-        ["dev      #  agent/next, 1 ahead, 1 behind  Say goodbye", "prod     #  main, 1 behind                 Greet people", "staging  nothing yet"]
+        ["dev  V  agent/next, 1 ahead, 1 behind  Say goodbye", "prod  V  main, 1 behind  Greet people", "staging  nothing yet"]
     );
     assert_eq!(ok(w, &["env"]), ok(w, &["env", "ls"]));
-    let long = "A greeting that goes on for longer than anyone would want to…";
-    assert_eq!(listed(w, &["branches"]), [format!("main        #                     {long}"), "agent/next  #  1 ahead, 1 behind  Say goodbye".into()]);
+    let long = "A greeting that goes on for longer than anyone would want t…";
+    assert_eq!(listed(w, &["branches"]), [format!("main  V  {long}"), "agent/next  V  1 ahead, 1 behind  Say goodbye".into()]);
     assert_eq!(
         listed(w, &["env", "ls", "--on", "agent/next"]),
-        ["dev      #  agent/next, up to date  Say goodbye", "prod     #  agent/next, 1 behind    Greet people", "staging  nothing yet"]
+        ["dev  V  agent/next, up to date  Say goodbye", "prod  V  agent/next, 1 behind  Greet people", "staging  nothing yet"]
     );
     assert!(ok(w, &["env", "show", "prod"]).lines().nth(1) == Some("  main, 1 behind: Greet people"));
 
@@ -64,8 +67,89 @@ fn environments_and_branches_say_how_far_behind_main_they_are() {
 
     // Once main has what the branch did, the list says so, and the version runs there already.
     ok(w, &["merge", "agent/next", "main"]);
-    assert_eq!(listed(w, &["branches"])[1], "agent/next  #  main has all of it  Say goodbye");
+    assert_eq!(listed(w, &["branches"])[1], "agent/next  V  main has all of it  Say goodbye");
     ok(w, &["promote", "prod"]);
-    let same = ok(w, &["promote", "prod"]);
-    assert!(same.starts_with("prod serves #") && same.ends_with(" already: nothing to promote\n") && same.lines().count() == 1, "{same}");
+    assert_eq!(listed(w, &["promote", "prod"]), ["prod is on V already: nothing to promote"]);
+}
+
+/// `shadow log` has each environment beside the newest change that it has, and what one has of its
+/// own on a line beside.
+#[test]
+fn the_log_has_the_environments_on_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = dir.path();
+    ok(w, &["init", "--no-agents"]);
+    let save = |code: &str, extra: &[&str]| {
+        std::fs::write(w.join("app.shd"), code).unwrap();
+        ok(w, &[&["save", "app.shd"], extra].concat())
+    };
+    let said = save("fn home(): Text { \"Hi\" }", &["--intent", "Greet people"]);
+    assert!(said.starts_with("✓ main is now ") && said.ends_with("\n  + home\n") && said.lines().count() == 2, "{said}");
+    ok(w, &["env", "create", "prod", "--route", "GET /=home"]);
+    ok(w, &["promote", "prod"]);
+    ok(w, &["fork", "agent/next"]);
+    save("fn bye(): Text { \"Bye\" }", &["--on", "agent/next", "--intent", "Say goodbye"]);
+    ok(w, &["promote", "dev", "--from", "agent/next"]);
+    save("fn home(): Text { \"Hello\" }", &["--intent", "Greet warmly"]);
+    let when = regex::Regex::new(r"just now|\d+ min ago").unwrap();
+    let log = |args: &[&str]| listed(w, args).iter().map(|l| when.replace(l, "T").into_owned()).collect::<Vec<_>>();
+    let start = format!("  ○  Add shadowlang/std {}  you  T  V", shadow_libs::std_version());
+    let own = "dev  │ ●  Say goodbye  agent/next, 1 ahead  you  T  V";
+    assert_eq!(log(&["log"]), ["main  ○  Greet warmly  you  T  V", own, "prod  ●  Greet people  you  T  V", &start]);
+    // What the environments are on is there however few changes are asked for, and so is how many were left out.
+    ok(w, &["promote", "prod"]);
+    save("fn home(): Text { \"Hey\" }", &["--intent", "Greet shortly"]);
+    save("fn home(): Text { \"Hello!\" }", &["--intent", "Greet loudly"]);
+    let want =
+        ["main  ○  Greet loudly  you  T  V", "  ┆  1 more", "prod  ●  Greet warmly  you  T  V", own, "  ○  Greet people  you  T  V", "older ones: --limit 2"];
+    assert_eq!(log(&["log", "--limit", "1"]), want);
+    // Another branch's own.
+    assert_eq!(log(&["log", "agent/next"])[..2], ["agent/next, dev  ●  Say goodbye  you  T  V", "prod  │ ●  Greet warmly  main, 1 ahead  you  T  V"]);
+    assert_eq!(log(&["log", "agent/next"]), log(&["log", "--on", "agent/next"]));
+}
+
+/// A version goes by its name, by the digits after that, and by a branch or an environment that has
+/// it, wherever a command takes one. A change goes by the version that it made too.
+#[test]
+fn versions_are_typed_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = dir.path();
+    ok(w, &["init", "--no-agents"]);
+    let save = |code: &str, extra: &[&str]| -> (String, String) {
+        std::fs::write(w.join("app.shd"), code).unwrap();
+        let said = ok(w, &[&["save", "app.shd"], extra].concat());
+        let (name, digits) = said.lines().next().unwrap().split_once(" is now ").unwrap().1.split_once(' ').unwrap();
+        (name.into(), digits.into())
+    };
+    let (hi, hi_digits) = save("fn home(): Text { \"Hi\" }", &["--intent", "Greet people"]);
+    ok(w, &["env", "create", "prod", "--route", "GET /=home"]);
+    ok(w, &["promote", "prod", "--from", &hi]);
+    ok(w, &["fork", "agent/next"]);
+    let (bye, _) = save("fn bye(): Text { \"Bye\" }", &["--on", "agent/next", "--intent", "Say goodbye"]);
+    let (hello, hello_digits) = save("fn home(): Text { \"Hello\" }", &["--intent", "Greet warmly"]);
+
+    assert_eq!(ok(w, &["diff", &hi, "main"]), "~ home\n");
+    assert_eq!(ok(w, &["diff", "prod", &hello_digits]), "~ home\n");
+    assert_eq!(ok(w, &["diff", &hi_digits, "prod"]), format!("{hi_digits} and prod have the same code\n"));
+    assert!(ok(w, &["view", "home", "--on", &hi]).contains("\"Hi\""));
+
+    let on = |env: &str| ok(w, &["env", "show", env]).lines().next().unwrap().split_whitespace().nth(1).unwrap().to_string();
+    ok(w, &["promote", "prod", "--from", &hello_digits]);
+    assert_eq!(on("prod"), hello);
+    let back = ok(w, &["rollback", "prod", "--to", &hi]);
+    assert_eq!(back, format!("✓ prod is back on {hi} {hi_digits}\n  - Greet warmly\n"));
+    ok(w, &["forward", "prod", "--to", &hello_digits]);
+    assert_eq!(on("prod"), hello);
+
+    // The change that made it.
+    let out = ok(w, &["back-out", &hello]);
+    assert_eq!(out, format!("✓ main is now {hi} {hi_digits}\n  ~ home\n"));
+    let picked = ok(w, &["pick", &bye]);
+    assert!(picked.starts_with("✓ main is now ") && picked.ends_with("\n  + bye\n"), "{picked}");
+
+    // What nothing here is called.
+    for asked in [&["diff", "main", "keen-nobody"][..], &["promote", "prod", "--from", "keen-nobody"], &["rollback", "prod", "--to", "keen-nobody"]] {
+        let e = run(w, asked);
+        assert!(!e.status.success() && String::from_utf8_lossy(&e.stderr).contains("keen-nobody"), "{}", String::from_utf8_lossy(&e.stderr));
+    }
 }

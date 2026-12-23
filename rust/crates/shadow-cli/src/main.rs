@@ -68,13 +68,14 @@ Start
   shadow doc <name>                   what a function, type or module is for
 
 Write
-  shadow edit <file>                  add or replace what the file defines
+  shadow save <file>                  add or change what the file defines
   shadow ls [text]                    what there is
   shadow find <query>                 by name, type (": Text -> Int") or effect ("!Net")
   shadow view <name>                  its source
   shadow scratch <name> --out <file>  its source in a file; change that, then `shadow save <file>`
   shadow run <name> [args]            run a function
   shadow test                         run the tests
+  shadow log                          what changed, and which version each environment has
 
 Serve
   shadow env set dev --route "GET /hello/:name=hello"    which function answers an address
@@ -94,11 +95,11 @@ shadow help all                       every command"#;
 const HELP: &str = "Codebase
   shadow init [--no-dev] [--no-std]         create a workspace in ./.shadow (or $SHADOW_HOME), and an
               [--no-agents]                 AGENTS.md that tells coding agents how to work in it
-  shadow edit <file|-> [--intent ..] [--base <ns>]   add or replace the definitions in a file
-                                            (a Markdown file, docs/intro.md, is the guide `intro`;
-                                            README.md is the front page)
-  shadow edit <file> <file>...              one edit per file, in order, in one process
-  shadow edit <file> --promote[=<env>]      then run the tests and promote the branch (to dev, or <env>)
+  shadow save <file|-> [--intent ..] [--base <version>]   add or change what a file defines (a Markdown file,
+                                            docs/intro.md, is the guide `intro`; README.md is the front page)
+  shadow save <file> <file>...              one change per file, in order, in one process
+  shadow save <file> --promote[=<env>]      then run the tests and promote the branch (to dev, or <env>)
+  shadow edit <file>                        the same as save
   shadow rename <old> <new> | delete <name>
   shadow ls [<text>] [--long]               the names, or only those whose name or type has the text; a long
                                             list leaves types and hashes out unless --long
@@ -108,8 +109,7 @@ const HELP: &str = "Codebase
   shadow scratch <name>.. [--out <file>]    the source of these in one file, to change and save again; or of
                  [--find <query>]           what a query finds, or of a name and everything that uses it
                  [--callers <name>]
-  shadow save <file>                        save what you changed in such a file
-  shadow doc [--list]                       the README and guides (a README.md saved with `shadow edit`)
+  shadow doc [--list]                       the README and guides (a README.md saved with `shadow save`)
   shadow doc <name> [--md]                  a definition's, built-in's, namespace's or library's docs
   shadow guide [words..]                    what the language's guide says about them; alone, its topics
   shadow doc --check                        stale docs and links whose target is gone
@@ -122,14 +122,20 @@ const HELP: &str = "Codebase
                                             args: Text as written, others JSON; prints the answer (a Result's
                                             Ok; an Err fails the command)
   shadow test                               run tests, cached by hash
+
+Changes and branches
+  A version goes by its name (keen-meadow), by the first digits of its hash, or by a branch or an
+  environment that has it. A change goes by its id, or by the version it made.
+  shadow log [branch] [--limit 20]          a branch's changes, newest first, and which of them each environment has
+  shadow changes [branch] [--limit 20]      what each of them changed, their ids, and the conflicts the branch holds
   shadow branches [--on main]               what each branch has now, and how far that is ahead of main or behind it
-  shadow log | fork <from> <to> | merge <from> [into]   merge adds the changes <from> has to [into]
-  shadow changes [branch] [--limit 20]      a branch's changes, newest first, and the conflicts it holds
+  shadow fork [<from>] <new>                a new branch, from main or another one; `--on <new>` works on it
+  shadow merge <from> [into]                add the changes <from> has to main, or to another branch
   shadow pick <change> [--into main]        add a change, and what it depends on, to a branch, or bring
                                             back one that was backed out there
   shadow back-out <change> [--on main] [--with-dependents]   take one change back; later work stays. This
                                             is a change too, which a request can offer
-  shadow diff <nsA|branch> <nsB|branch>
+  shadow diff <version> <version>           what is different between two
 
 Requests
   What waits for someone: a branch's changes offered for merging (its id is a number), a change to an
@@ -303,7 +309,7 @@ fn help_for(cmd: &str) -> Option<String> {
     for l in HELP.lines() {
         if let Some(entry) = l.strip_prefix("  shadow ") {
             // One entry may hold several commands: `shadow view <name> | deps <name>`.
-            on = entry.split(" | ").any(|c| c.split_whitespace().next() == Some(cmd));
+            on = entry.split(" | ").filter_map(|c| c.split_whitespace().next()).any(|c| c == cmd || (cmd == "edit" && c == "save"));
         } else if !l.starts_with("   ") {
             on = false;
         }
@@ -472,11 +478,11 @@ const USAGE: &[(&str, &[&str], usize)] = &[
     ("pack", &["<name>"], 1),
     ("run", &["<name>", "[args..]"], 1),
     ("call", &["<env>", "<function>", "[args..]"], 2),
-    ("fork", &["<from>", "<to>"], 2),
+    ("fork", &["[from]", "<new>"], 1),
     ("merge", &["<from>", "[into]"], 1),
     ("pick", &["<change>"], 1),
     ("back-out", &["<change>"], 1),
-    ("diff", &["<nsA|branch>", "<nsB|branch>"], 2),
+    ("diff", &["<version>", "<version>"], 2),
     ("request", &["open|ls|show|comment|ask|looks-good|approve|revise|merge|reject|close|reopen", "<id>"], 0),
     ("env", &["ls|create|set|show|rm|finish", "<env>"], 0),
     ("secret", &["keygen|set|ls|rm", "<env>", "[name]"], 2),
@@ -489,7 +495,7 @@ const USAGE: &[(&str, &[&str], usize)] = &[
     ("jobs", &["[env]|retry|drop"], 0),
     ("workflows", &["[env]|cancel"], 0),
     ("find", &["<query>"], 1),
-    ("save", &["<file>"], 1),
+    ("save", &["<file>.."], 1),
     ("store", &["serve|token|verify|rehash|upgrade|repack|info"], 1),
     ("hub", &["login|logout|me|sessions|project|use|open|token|org|registry|bucket|server|join|serve|check|operator|plan|invite|fly"], 0),
     ("trust", &["init|show|pending|sign|add-key|revoke|env|branch|hub|algorithms"], 1),
@@ -812,7 +818,7 @@ async fn main_inner(argv: &[String]) -> R<u8> {
                 String::new(),
                 "next:".into(),
                 "  write app.shd: fn hello(name: Text): Text { \"Hello, ${name}!\" }".into(),
-                "  shadow edit app.shd                                   add it to main".into(),
+                "  shadow save app.shd                                   add it to main".into(),
                 format!("  shadow env set {DEV_ENV} --route \"GET /hello/:name=hello\"   let it answer an address"),
                 format!("  shadow promote                                        put main on {DEV_ENV}"),
                 "  shadow serve                                          and open http://localhost:8080/hello/you".into(),
@@ -829,7 +835,7 @@ async fn main_inner(argv: &[String]) -> R<u8> {
         if !workspace_root().exists() {
             let init = init_workspace(None, true, true).await?;
             notice = Some(format!(
-                "Created an empty Shadowlang store at {}, with the standard library pinned as std. Load code into it with: shadow edit examples/app.shd (with SHADOW_HOME set to that folder), or set shadowlang.home to an existing store.",
+                "Created an empty Shadowlang store at {}, with the standard library pinned as std. Load code into it with: shadow save examples/app.shd (with SHADOW_HOME set to that folder), or set shadowlang.home to an existing store.",
                 init.ws.root.display()
             ));
         }
@@ -1215,12 +1221,13 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             out(json, &if lines.is_empty() { "(no tests)".into() } else { lines.join("\n") }, to_v(&r));
             Ok(if r.iter().all(|t| t.pass) { 0 } else { 1 })
         }
-        "log" => standing::log(ws, &branch, limit(a), json).await,
+        "log" => standing::log(ws, pos.get(1).unwrap_or(&branch), limit(a), json).await,
         "branches" => standing::branches(ws, a.flag("on"), json).await,
         "fork" => {
-            let ptr = ws.envs.cb.fork(p(1), p(2)).await?;
-            let made = look.done(&format!("Made {} from {}, at {}", p(2), p(1), look.version(&ptr.ns)));
-            out(json, &format!("{made}\n  {}", look.dim(&format!("--on {} works on it", p(2)))), to_v(&ptr));
+            let (from, new) = if pos.len() > 2 { (p(1), p(2)) } else { ("main", p(1)) };
+            let ptr = ws.envs.cb.fork(from, new).await?;
+            let made = look.done(&format!("Made {new} from {from}, at {}", look.version(&ptr.ns)));
+            out(json, &format!("{made}\n  {}", look.dim(&format!("--on {new} works on it"))), to_v(&ptr));
             Ok(0)
         }
         "merge" | "pick" | "back-out" => {
@@ -1254,8 +1261,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             Ok(0)
         }
         "changes" => {
-            let b = pos.get(1).cloned().unwrap_or_else(|| branch.clone());
-            let list = ws.envs.cb.changes(&b, limit(a)).await?;
+            let list = ws.envs.cb.changes(pos.get(1).unwrap_or(&branch), limit(a)).await?;
             let text = format_changes(&mut ws.envs.cb, &look, &list).await?;
             out(json, &text, to_v(&list));
             Ok(0)
@@ -1615,7 +1621,7 @@ async fn lint_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str, li
             if !denied.is_empty() {
                 let n = denied.len();
                 text.push(format!(
-                    "error: {n} lint error{} (set to deny): `shadow edit {file}` will refuse this file until {} fixed",
+                    "error: {n} lint error{} (set to deny): `shadow save {file}` will refuse this file until {} fixed",
                     if n == 1 { "" } else { "s" },
                     if n == 1 { "it is" } else { "they are" }
                 ));
@@ -3498,8 +3504,10 @@ mod tests {
 
     #[test]
     fn help_about_one_command_is_its_lines_alone() {
+        let save = help_for("save").unwrap();
+        assert!(save.starts_with("  shadow save <file|->") && save.contains("one change per file") && !save.contains("shadow rename"), "{save}");
         let edit = help_for("edit").unwrap();
-        assert!(edit.starts_with("  shadow edit <file|->") && edit.contains("one edit per file") && !edit.contains("shadow rename"), "{edit}");
+        assert!(edit.starts_with(&save) && edit.ends_with("the same as save"), "{edit}");
         // An entry may name several commands, and a command may have several entries.
         assert_eq!(help_for("view"), help_for("deps"));
         assert!(help_for("ls").unwrap().contains("--long") && help_for("deps").is_some());

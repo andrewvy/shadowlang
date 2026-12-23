@@ -403,7 +403,7 @@ pub async fn doc_view(envs: &mut shadow_deploy::env::Environments, ns: &NsMap, m
         }
         v.guides = guides_in(cb, ns, map, "").await;
         if v.readme.is_none() && v.guides.is_empty() {
-            return Err(Box::new(ShadowError::simple("missing", "this branch has no README yet: write one and save it with `shadow edit README.md`")));
+            return Err(Box::new(ShadowError::simple("missing", "this branch has no README yet: write one and save it with `shadow save README.md`")));
         }
         return Ok(v);
     }
@@ -718,7 +718,7 @@ pub async fn check_docs(cb: &mut Codebase, ns: &NsMap, map: &DocMap) -> Result<V
                     out.push(DocProblem {
                         name: name.clone(),
                         kind: "dangling".into(),
-                        message: format!("{name} links to the guide {}.md, which hasn't been saved (`shadow edit docs/{}.md`)", l.name, l.name),
+                        message: format!("{name} links to the guide {}.md, which hasn't been saved (`shadow save docs/{}.md`)", l.name, l.name),
                     });
                 }
             }

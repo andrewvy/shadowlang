@@ -54,7 +54,9 @@ fn changes_merge_pick_and_back_out_from_the_command_line() {
     ok(work, &["merge", "a"]);
     // Both sides moved greet: the merge goes through and holds the conflict.
     let out = ok(work, &["merge", "b"]);
-    assert!(out.contains("held as a conflict") && out.contains("! greet"), "{out}");
+    let conflict = "! 1 conflict: both sides changed it\n    greet  \"warmer\" by you or \"casual\" by you\n  Save the version you want to settle it.";
+    assert!(out.starts_with("✓ main is now ") && out.contains(conflict), "{out}");
+    assert!(ok(work, &["changes"]).contains(conflict));
     let m = json(work, &["changes"]);
     assert_eq!(m["held"][0]["name"], "greet");
     // Anything that reaches it cannot be promoted.

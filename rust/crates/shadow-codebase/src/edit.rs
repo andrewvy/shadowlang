@@ -216,7 +216,7 @@ impl Codebase {
                 return Err(asset_error(
                     format!("asset `{name}`: {path} was not sent with this edit"),
                     pos,
-                    "`shadow edit <file>` reads it, relative to the source file",
+                    "`shadow save <file>` reads it, relative to the source file",
                 ));
             };
             let meta = sniff(path, bytes).map_err(|e| asset_error(e, pos, "this file can't be an asset"))?;

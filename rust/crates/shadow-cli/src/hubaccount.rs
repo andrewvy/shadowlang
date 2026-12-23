@@ -1115,7 +1115,7 @@ async fn create_project(a: &Args, name: Option<&str>) -> R<u8> {
     match use_project(&s, &slug, Own::Ask, json).await {
         Ok(l) => {
             if !json && l.definitions == 0 && l.brought.is_none() {
-                eprintln!("\nTo add code to it and serve it:\n  shadow edit app.shd\n  shadow promote\n  shadow serve");
+                eprintln!("\nTo add code to it and serve it:\n  shadow save app.shd\n  shadow promote\n  shadow serve");
             }
             Ok(0)
         }

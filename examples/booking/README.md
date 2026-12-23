@@ -33,7 +33,7 @@ for lib in ui form access format parts db tzdata; do shadow lib add shadowlang/$
 shadow lib add shadowlang/resend --allow 'Net<https://api.resend.com>'
 shadow lib add shadowlang/stripe --allow 'Net<https://api.stripe.com>,Secrets,Clock'
 shadow lib add shadowlang/accounts --allow 'Clock,Log,Random,RateLimit,Test'
-shadow edit <this repository>/examples/booking/booking.shd --intent "booking app"
+shadow save <this repository>/examples/booking/booking.shd --intent "booking app"
 shadow env set dev --router booking.router --schedule 'tidy=every 6 hours=accounts.tidy' \
   --grant 'Db,Db<shadowlang/accounts.*>,Jobs,Clock,Random,RateLimit,Config,Log,Secrets,Net<https://api.resend.com>,Net<https://api.stripe.com>'
 shadow promote

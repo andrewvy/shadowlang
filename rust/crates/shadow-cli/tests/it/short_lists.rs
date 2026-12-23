@@ -51,7 +51,7 @@ fn many_definitions_and_routes_are_named_and_counted() {
 
     let show = ok(w, &["env", "show", "dev"]);
     assert!(show.contains("  60 routes from the router: `shadow env show dev --routes`") && !show.contains("GET /page"), "{show}");
-    assert!(show.contains("rollback window: #"), "{show}");
+    assert!(show.contains("  can go back to ") && show.contains("  (shadow rollback dev)"), "{show}");
     assert_eq!(ok(w, &["env", "show", "dev", "--routes"]).matches("GET /page/").count(), 60);
 
     // A route that the next promote drops is never only counted.

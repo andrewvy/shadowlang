@@ -415,7 +415,7 @@ fn unblock_steps(e: &Evidence) -> Vec<Unblock> {
                 return u("anyone", vec!["add a `down` migration to the table so the version served now can read new rows".into(), format!("or accept it: `shadow promote {env} --one-way`")]);
             }
             if DIFFERENT.is_match(b) {
-                return u("anyone", vec!["the `!` lines from your last `shadow edit` name the functions still on the old row type; fix them so they check, then promote again".into()]);
+                return u("anyone", vec!["the `!` lines from your last `shadow save` name the functions still on the old row type; fix them so they check, then promote again".into()]);
             }
             if let Some(m) = TWICE.captures(b) {
                 return u("anyone", vec![format!("keep the one of {}: `shadow env set {env} --unroute \"{}\"`", &m[2], &m[1])]);

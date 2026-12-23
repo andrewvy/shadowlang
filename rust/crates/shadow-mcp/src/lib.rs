@@ -863,7 +863,8 @@ async fn shadow_request_promotion(ws: &mut Workspace, a: &Map<String, Value>) ->
     let done = match opt(a, "request") {
         Some(id) => {
             let id = comments::newest(ws.envs.cb.store.as_ref(), &About::promotion(&env, &id)).await?.id();
-            ws.envs.finish(&env, &id, &who, None).await.map(|r| format!("{env} now serves {}", short_hash(r.ns.as_deref().unwrap_or_default())))
+            let served = |ns: &str| Look::default().done(&format!("{env} is now {}", Look::default().version(ns)));
+            ws.envs.finish(&env, &id, &who, None).await.map(|r| served(r.ns.as_deref().unwrap_or_default()))
         }
         None => {
             let (ns, held) = ws.envs.version_of(opt(a, "branch").as_deref().unwrap_or("main")).await?;

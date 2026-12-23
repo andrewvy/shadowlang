@@ -260,7 +260,7 @@ pub async fn check_tables(
         if kind == CheckKind::Promote && called.len() > 1 {
             let again = called.iter().find(|n| *n == made).unwrap_or(&called[0]);
             blocked.push(format!(
-                "table {name}: {} are names of one table here, so what one writes the others read; save the one that should be a new, empty table again (`shadow view {again} | shadow edit -`), or delete the one that isn't used",
+                "table {name}: {} are names of one table here, so what one writes the others read; save the one that should be a new, empty table again (`shadow view {again} | shadow save -`), or delete the one that isn't used",
                 called.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(" and ")
             ));
             continue;

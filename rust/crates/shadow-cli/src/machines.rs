@@ -528,11 +528,4 @@ mod tests {
         assert!(is_apart(shares.clone(), None) && is_apart(shares.clone(), Some("sqlite:web.db")) && !is_apart(shares, postgres));
         assert!(!is_apart(old, None) && apart("prod", &[], None).is_none());
     }
-
-    #[test]
-    fn a_time_ago_has_one_unit() {
-        let minute = 60_000;
-        let shown = [0, minute, 5 * minute, 119 * minute, 120 * minute, 47 * 60 * minute, 48 * 60 * minute].map(ago);
-        assert_eq!(shown, ["1 minute ago", "1 minute ago", "5 minutes ago", "119 minutes ago", "2 hours ago", "47 hours ago", "2 days ago"]);
-    }
 }

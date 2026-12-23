@@ -139,15 +139,14 @@ A few things to notice:
 Now add the file to the codebase and run it:
 
 ```sh
-shadow edit hello.shd
+shadow save hello.shd
 shadow run hello
 shadow run greet Ada
 ```
 
 ```
-patch #f4ff607f41  #470e0c68ba -> #86b0fdce39
-  + hello  #a1d4477289
-  + greet  #c1ec180f44
+✓ main is now snowy-crane 729699
+  + hello, greet
 Hello, world!
 Hello, Ada!
 ```
@@ -156,7 +155,7 @@ Hello, Ada!
 
 This is the one idea that makes Shadowlang different, so it's worth a minute.
 
-`shadow edit` did not save your file anywhere. It parsed the file, typechecked it, and stored each definition **by a hash of its content**. `#c1ec180f44` is `greet`'s hash. The name `greet` is just a label pointing at that hash. The table of all your names and their hashes is a *namespace*, and it has a hash of its own. Your edit became a *patch*, which works like a commit: it moved the branch `main` from namespace `#470e0c68ba` to `#86b0fdce39`. If you know git, a namespace is like a tree object and a patch like a commit, except that the unit is a definition, not a line of text.
+`shadow save` didn't store your file. It checked the code in it, and stored each definition **by a hash of its content**. The name `greet` is just a label pointing at that hash:
 
 ```sh
 shadow ls
@@ -167,16 +166,18 @@ shadow ls
 #a1d4477289      fn    hello : fn() -> Text
 ```
 
+The table of all your names and their hashes is a *version* of your app, and it has a hash of its own. `snowy-crane 729699` is a name made from that hash and its first digits, so the same code has the same name on every computer, in the history, on your servers and on a Hub. What you saved is a *change* (a *patch*), which works like a commit: it moved the branch `main` to this version. If you know git, a version is like a tree object, except that the unit is a definition, not a line of text.
+
 Your `hello.shd` is now just a scratch file. You could delete it. To see the code again, ask the codebase:
 
 ```sh
 shadow view greet
 ```
 
-Try running `shadow edit hello.shd` a second time:
+Try running `shadow save hello.shd` a second time:
 
 ```
-no change: hello, greet hashed to the same definition(s). Nothing to redeploy.
+main has all of hello.shd already
 ```
 
 Same code, same hash, nothing to do. That stays true if you reformat the file, add comments, or rename a parameter (`name` to `who`). None of those change what the code means, so none of them change the hash.
@@ -200,7 +201,7 @@ curl localhost:8080/hello/Ada         # Hello, Ada!
 
 A route is `"METHOD /path=function"`. Each `:name` in the path becomes an argument, so `/hello/Ada` calls `greet("Ada")`, and a function that returns `Text` answers `200 OK` with plain text. `promote` checked that each function fits its route before `dev` started serving it. `dev` is the environment `shadow init` made for trying things locally (section 9 covers environments).
 
-Change `greet`, run `shadow edit hello.shd` and `shadow promote` again, and the running server answers with the new version within a second, without a restart. Stop it with Ctrl-C when you're done. Section 9 builds a small notes API this way, and goes on to status codes, JSON, routers, tables and web pages.
+Change `greet`, run `shadow save hello.shd --promote`, which does both at once, and the running server answers with the new version within a second, without a restart. Stop it with Ctrl-C when you're done. Section 9 builds a small notes API this way, and goes on to status codes, JSON, routers, tables and web pages.
 
 ---
 
@@ -248,7 +249,7 @@ fn factorial(n: Int): Int {
 ```
 
 ```sh
-shadow edit basics.shd
+shadow save basics.shd
 shadow run fizzbuzz 15
 shadow run describe 7
 shadow run sumOfSquares "[1,2,3]"
@@ -336,7 +337,7 @@ fn parseAge(input: Text): Text {
 ```
 
 ```sh
-shadow edit 03-data.shd
+shadow save 03-data.shd
 shadow run report
 shadow run parseAge 42
 shadow run parseAge abc
@@ -383,17 +384,14 @@ fn shout(t: Text): Text {
 ```
 
 ```sh
-shadow edit 04-tests.shd
+shadow save 04-tests.shd
 shadow test
 shadow test
 ```
 
 ```
-patch #3af4e4caf0  #c6b9c3ba38 -> #2a00bea53e
-  + squareOfThree  #f6260be8ce
-  + fizzbuzzFirstFifteen  #1d4d4de895
-  + openTasksSkipsDone  #a17b16706a
-  + shout  #84f79c4ef0
+✓ main is now ample-hare 032fcc
+  + squareOfThree, fizzbuzzFirstFifteen, openTasksSkipsDone, shout
   ? hole ?loud in shout has type Text
 ✓ fizzbuzzFirstFifteen
 ✓ openTasksSkipsDone
@@ -425,7 +423,7 @@ fn square(n: Int): Int { n * n }
 ```
 
 ```sh
-shadow edit basics.shd --intent "document square"
+shadow save basics.shd --intent "document square"
 shadow doc square
 ```
 
@@ -542,8 +540,8 @@ shadow view sumOfSquares
 ```
 
 ```
-patch #46f4b5c9c3  #e99a7e9e2d -> #007cecbc82
-  → square renamed to math.square  (hash unchanged)
+✓ main is now shiny-pine eddbd6
+  ~ square → math.square
 fn sumOfSquares(xs: List<Int>): Int {
   List.fold(xs, 0, fn(total: Int, x: Int) => total + math.square(x))
 }
@@ -555,7 +553,7 @@ A type or a table you rename is still the same one. What you then declare under 
 
 ### Replacing a definition
 
-To change a function, write the new version under the same name and `shadow edit` it. Make `High` print more calmly:
+To change a function, write the new version under the same name and save it. Make `High` print more calmly:
 
 ```shadow
 fn priorityLabel(p: Priority): Text {
@@ -568,15 +566,14 @@ fn priorityLabel(p: Priority): Text {
 ```
 
 ```
-patch #bee9eab9ed  #007cecbc82 -> #f5ba15fdfb
-  ~ priorityLabel  #0ce4e4048f -> #0013e10484
-  ↻ showTask  #a8142374cc -> #7e69c81962  (dependency changed)
-  ↻ report  #ac41be9dfa -> #26be6c409d  (dependency changed)
+✓ main is now fair-robin a469e4
+  ~ priorityLabel
+    used by showTask, report
 ```
 
 Without a file that has the function, `shadow scratch priorityLabel --out edit.shd` writes its source to one, and `shadow save edit.shd` saves what you change there.
 
-`~` is your change. Each `↻` line is a definition that *uses* `priorityLabel`, directly or indirectly. They were updated to point at the new version automatically, which gives them new hashes too. You didn't touch them, and you didn't have to.
+`~` is your change. `report` uses `showTask`, which uses `priorityLabel`, so both of them use the new one from now on, which gives them new hashes too. You didn't touch them, and you didn't have to.
 
 Two functions with the same body have the same hash, but they are still two functions. A caller stays with the name it was written with: editing one of them moves that one's callers and leaves the other's alone.
 
@@ -591,10 +588,10 @@ fn math.square(n: Int, times: Int): Int {
 ```
 
 ```
-patch #06a6e9892a  #f5ba15fdfb -> #d30d0c5166
-  ~ math.square  #bf1e019c9f -> #2a455c91a2
-  ! todo squareOfThree still uses the old version: squareOfThree: math.square takes 2 argument(s) but was given 1
-  ! todo sumOfSquares still uses the old version: sumOfSquares: math.square takes 2 argument(s) but was given 1
+✓ main is now bold-moose 08cd1c
+  ~ math.square
+  ! squareOfThree still uses the old version: `math.square` takes 2 arguments but 1 was given
+  ! sumOfSquares still uses the old version: `math.square` takes 2 arguments but 1 was given
 ```
 
 Nothing is broken. `sumOfSquares` keeps calling the *old* `square` by its hash, so `shadow run sumOfSquares "[1,2,3]"` still prints `14`. You get a to-do list instead of a red build, and you can fix the callers when you're ready by editing them.
@@ -603,20 +600,24 @@ New code in the same patch is checked against the version it will really call. I
 
 ### History
 
-Every patch is kept, with who made it and why:
+Every change is kept, with who made it and why:
 
 ```sh
 shadow log
 ```
 
 ```
-#06a6e9892a  2026-12-18T19:54:34Z  human:local  experiment  (1 op)
-#bee9eab9ed  2026-12-18T19:54:34Z  human:local  calmer labels  (3 ops)
-#46f4b5c9c3  2026-12-18T19:54:34Z  human:local  rename square to math.square  (1 op)
-...
+main  ○  experiment                    you  just now   bold-moose 08cd1c
+      ○  calmer labels                 you  2 min ago  fair-robin a469e4
+      ○  Rename square to math.square  you  4 min ago  shiny-pine eddbd6
+      ○  Add shout                     you  9 min ago  ample-hare 032fcc
+      ...
+dev   ●  Add hello and greet           you  1 h ago    snowy-crane 729699
 ```
 
-Add `--intent "why I did this"` to any `edit` to record your reason. Other useful questions to ask the codebase:
+`dev` still serves what you promoted in section 2, so it is beside that change. Add `--intent "why I did this"` when you save to give a change your own words.
+
+A version goes by its name, or by the digits after it, wherever a command takes a branch: `shadow diff shiny-pine main` says what changed since that one, and `shadow view math.square --on shiny-pine` prints the function as it was. Other useful questions to ask the codebase:
 
 ```sh
 shadow callers greet       # who uses greet?
@@ -742,12 +743,12 @@ fn describe(n: Int, unit: Text): Text {
 ```
 
 ```sh
-shadow edit tidy.shd
+shadow save tidy.shd
 ```
 
 ```
-patch #c66383e907  #470e0c68ba -> #0e42158e9f
-  + describe  #a2ee815e52
+✓ main is now dewy-osprey 9f566b
+  ~ describe
 
 warning[unused_variable]: unused parameter `unit`
  --> tidy.shd:1:21  (in `describe`)
@@ -790,7 +791,7 @@ fixed tidy.shd: 2 fixes
 the file checks with no warnings
 ```
 
-`shadow fix` rewrites the file, checks it again, and repeats until nothing more applies. It never patches the branch: run `shadow edit tidy.shd` afterwards. It only applies fixes marked safe to apply as they are. `--maybe` adds fixes that are probably right (such as removing an effect you declared but don't use yet), `--holes` adds ones that leave a `?todo` for you, and `--dry-run` shows the diff without writing. It also applies the safe fixes for errors, such as `->` before a return type.
+`shadow fix` rewrites the file, checks it again, and repeats until nothing more applies. It never changes the branch: run `shadow save tidy.shd` afterwards. It only applies fixes marked safe to apply as they are. `--maybe` adds fixes that are probably right (such as removing an effect you declared but don't use yet), `--holes` adds ones that leave a `?todo` for you, and `--dry-run` shows the diff without writing. It also applies the safe fixes for errors, such as `->` before a return type.
 
 Every lint has a level: `allow` (off), `warn`, or `deny` (the patch is rejected). Lints come in groups that set the default:
 
@@ -807,7 +808,7 @@ shadow lint list                                    # every lint, its group and 
 shadow lint set style allow                         # this workspace: no style warnings
 shadow lint set unused_effect deny                  # this workspace: reject unused effects
 shadow lint allow unused_variable --in describe --reason "kept for the API"
-shadow edit tidy.shd -D unused_variable             # one run: -A allow, -W warn, -D deny
+shadow save tidy.shd -D unused_variable             # one run: -A allow, -W warn, -D deny
 shadow lint                                         # lint everything on the branch
 shadow explain unused_effect                        # what a lint means and why
 ```
@@ -818,7 +819,7 @@ Levels live in `.shadow/config.json`, so they apply to everything you run in thi
 
 ## 9. Shipping: environments, promote and rollback
 
-An **environment** such as `prod` is a pointer to a namespace hash, plus three settings: which URL routes call which functions, which effects it grants, and how strict its policy is. Deploying is just moving that pointer, and rolling back is just moving it back.
+An **environment** such as `prod` is a pointer to a version, plus three settings: which URL routes call which functions, which effects it grants, and how strict its policy is. Deploying is just moving that pointer, and rolling back is just moving it back.
 
 You already have one: `init` made `dev`. To try your code locally, map a route and promote; `promote`, `check` and `serve` use `dev` when you don't name an environment:
 
@@ -844,7 +845,7 @@ shadow promote prod
 ```
 created prod: grants {Db, Log}, 3 routes
 note: anyone who works on this project can change prod, agents too. To require a person's approval: shadow trust env prod --strict (needs a Hub)
-promote prod: (empty) -> #e99a7e9e2d
+promote prod: (empty) -> #15a42ae966
   tests: 4/4 pass (4 run, 0 cached by hash)
   effects POST /notes/:id: {Db, Log}  (+Db +Log)
     writes the key-value store
@@ -852,7 +853,7 @@ promote prod: (empty) -> #e99a7e9e2d
     reads the key-value store
   effects GET /notes: {Db}  (+Db)
     reads the key-value store
-promoted: prod now serves #e99a7e9e2d
+✓ prod is now coastal-fern 15a42a
 ```
 
 Before moving the pointer, `promote` gathered **evidence**: it ran the tests, worked out which effects each route uses and what data it reads and writes, and checked that `prod` grants all of the effects. Every promotion is signed and chained to the one before, so the record shows what changed and when. The note comes back in section 10: for now `prod` is an ordinary environment.
@@ -873,7 +874,7 @@ curl localhost:8080/notes/2                            # no note 2
 
 `:id` in a route becomes the function's first argument, and the body of a POST becomes the last one. Each response carries `x-shadow-ns` and `x-shadow-hash` headers saying exactly which version answered.
 
-`shadow serve` listens on every address the machine has, IPv6 and IPv4, so other machines on your network can reach it too. On a machine with no IPv6 it falls back to IPv4 (`0.0.0.0`) by itself, and on Windows it always uses IPv4. Pass `--host 127.0.0.1` to keep it to this machine. `GET /.well-known/shadow/health` says which version is being served (`{"env":"prod","ns":"sh1_...","seq":1,"stays":null,"status":"serving #e99a7e9e2d",...}`), and answers `503` until there is one, so it is the path to give a load balancer's health check. `stays` names what keeps it from a newer version: `"update"` (its `shadow` is too old for it), `"tables"` (they couldn't be changed) or `"secrets"` (it can't open them).
+`shadow serve` listens on every address the machine has, IPv6 and IPv4, so other machines on your network can reach it too. On a machine with no IPv6 it falls back to IPv4 (`0.0.0.0`) by itself, and on Windows it always uses IPv4. Pass `--host 127.0.0.1` to keep it to this machine. `GET /.well-known/shadow/health` says which version is being served (`{"env":"prod","ns":"sh1_...","seq":1,"stays":null,"status":"serving #15a42ae966",...}`), and answers `503` until there is one, so it is the path to give a load balancer's health check. `stays` names what keeps it from a newer version: `"update"` (its `shadow` is too old for it), `"tables"` (they couldn't be changed) or `"secrets"` (it can't open them).
 
 Now change the missing-note message. Save this as `notes-get.shd`:
 
@@ -887,7 +888,7 @@ fn notes.get(id: Text): Text / {Db} {
 ```
 
 ```sh
-shadow edit notes-get.shd --intent "clearer missing-note message"
+shadow save notes-get.shd --intent "clearer missing-note message"
 shadow promote prod
 ```
 
@@ -898,8 +899,8 @@ curl localhost:8080/notes/2                            # note 2 not found
 `shadow env ls` says what each environment serves and how far that is behind `main`. Only `prod` was promoted, so `dev` still has the version from before the edit:
 
 ```
-dev   #e99a7e9e2d  main, 1 behind    Add notes.add and 3 more
-prod  #e5b7c43cf4  main, up to date  clearer missing-note message
+dev   coastal-fern 15a42a  main, 1 behind    Add notes.add and 3 more
+prod  tidy-fern fca4b5     main, up to date  clearer missing-note message
 ```
 
 The server never restarted. It reads the pointer again every second, so it was serving the new version before you finished typing. (A script that promotes and then calls the server at once can pass `--notify http://localhost:8080` to `promote`, which tells the server to look now.) A request that was already running when you promoted finishes on the version it started with, and a request never writes anything from a version older than the one live when it arrived.
@@ -912,7 +913,8 @@ curl localhost:8080/notes/2                            # no note 2
 ```
 
 ```
-rolled back prod to #e99a7e9e2d
+✓ prod is back on coastal-fern 15a42a
+  - clearer missing-note message
 ```
 
 There is nothing to rebuild or reload. The old code is still in the store under its hash, so rollback is one pointer write. `shadow env show prod` shows what is live and which versions are in the rollback window.
@@ -957,7 +959,7 @@ fn notes.search(req: Request): List<Text> / {Db} {
 Load it, map the routes on `dev`, and promote:
 
 ```sh
-shadow edit examples/tutorial/06-http.shd --intent "real HTTP answers"
+shadow save examples/tutorial/06-http.shd --intent "real HTTP answers"
 shadow env set dev --route "POST /notes/:id=notes.create" --route "GET /notes/:id=notes.find" \
   --route "POST /import=notes.import" --route "GET /search=notes.search"
 shadow promote
@@ -1131,12 +1133,12 @@ fn notes.router(): Router {
 The other handlers (`notes.create`, `notes.remove`, `notes.home`, `notes.health`, `notes.missing`) are ordinary functions of the same kind. Save it all as `notes.shd`, then:
 
 ```sh
-shadow edit notes.shd --intent "notes router"
+shadow save notes.shd --intent "notes router"
 shadow env set dev --router notes.router --grant Db,Log
 shadow promote dev
 ```
 
-`Router<Caller>` is a router whose handlers expect a `Caller` first, and `Route.with(notes.caller, signedIn)` is what supplies one. The checker follows this, so a handler under the wrong guard is a type error at `shadow edit`, pointing at the router function. A bare `Router` means `Router<Unit>`: routes that need nothing in front of them, which is what `--router` takes.
+`Router<Caller>` is a router whose handlers expect a `Caller` first, and `Route.with(notes.caller, signedIn)` is what supplies one. The checker follows this, so a handler under the wrong guard is a type error at `shadow save`, pointing at the router function. A bare `Router` means `Router<Unit>`: routes that need nothing in front of them, which is what `--router` takes.
 
 `promote` runs `notes.router()` once and checks every route it produces as if it were a `--route`: the handler's extractors and return type, overlapping routes, and the effects of everything in front of the handler against the grants (`GET /notes: {Db, Log}`: `Db` from the handler, `Log` from the layer). The server then serves that table, so a router costs nothing per request. `shadow env show dev` says what runs for each route:
 
@@ -1253,7 +1255,7 @@ fn todos.search(search: Query<Search>): List<Todo> / {Db} {
 
 `.title` names a field of the row, and the checker knows its type, so `db.eq(.done, "no")` is an error. Several `db.where` must all hold; `db.or` and `db.not` make other conditions. In place of `db.all`, `db.first` gives one row or `None`, `db.count` how many there are, and `db.page` a page and where the next one starts. `shadow doc db` has the rest. For a row whose key you know, `Table.get` is quicker still.
 
-Once the library is there, `shadow edit` warns about code that loads a whole table to use some of its rows (`whole_table`, section 8).
+Once the library is there, `shadow save` warns about code that loads a whole table to use some of its rows (`whole_table`, section 8).
 
 **Several rows at once.** Those change one row each. When what you write depends on other rows, or several changes belong together, put it all in one **transaction** ([`examples/tutorial/17-transactions.shd`](../examples/tutorial/17-transactions.shd)):
 
@@ -1281,7 +1283,7 @@ A `Table.atomic` inside another is part of it. If the inner one fails and the ou
 Serve it and try it:
 
 ```sh
-shadow edit 07-tables.shd --intent "todos table"
+shadow save 07-tables.shd --intent "todos table"
 shadow env set dev --route "POST /todos/:id=todos.add" --route "GET /todos/:id=todos.get" --route "GET /todos=todos.open"
 shadow promote
 shadow serve --port 8080
@@ -1328,10 +1330,10 @@ table todos: Table<Text, Todo> {
 ```
 
 ```
-promote dev: #0ecdc767e6 -> #8e79472f3a
+promote dev: #586c7c0157 -> #5c06b0c81b
   ...
   table todos: rows TodoV1 (#b7faa7078c) -> Todo (#626d2df8a2)
-promoted: dev now serves #8e79472f3a
+✓ dev is now placid-basin 5c06b0
 ```
 
 Before serving the new version, the server migrated the table: in one transaction, every row went through `todoFromV1`, and no request ran on the new version until that had finished.
@@ -1351,7 +1353,10 @@ curl localhost:8080/todos       # [{"done":false,"title":"water plants"},{"done"
 The old `Todo` has no room for `due`, so the rows lose it, but the database doesn't. What a migration drops is kept beside the table. Had one of the two been due on Friday, `rollback` would say so:
 
 ```
-rolled back dev to #065073d7cd
+✓ dev is back on nimble-sparrow 586c7c
+  - bring the todos along
+  - Add TodoV1
+  - todos have a due date
   table todos: 2 rows back to Todo (#b7faa7078c); 1 had fields it has no room for (due), kept for `shadow forward dev`
 ```
 
@@ -1419,7 +1424,7 @@ A database belongs to one environment: pointing `dev` at `prod`'s database is re
 [`examples/tutorial/08-live.shd`](../examples/tutorial/08-live.shd) is a small chat room. Load it and map its routes:
 
 ```sh
-shadow edit 08-live.shd --intent "live chat"
+shadow save 08-live.shd --intent "live chat"
 shadow env set dev --route "POST /login=chat.login" --route "POST /rooms/:room=chat.post" \
   --route "GET /rooms/:room/events=chat.follow" --route "GET /rooms/:room/socket=chat.socket" \
   --route "POST /files=chat.upload" --route "GET /files/:sha=chat.file"
@@ -1570,7 +1575,7 @@ fn bump(key: Text): Int / {Objects} {
 A handler can answer with a web page. You write HTML right in the code, and the checker treats it like any other value of type `Html`. [`examples/tutorial/11-html.shd`](../examples/tutorial/11-html.shd) is a guestbook. Load it and map its routes:
 
 ```sh
-shadow edit 11-html.shd --intent "guestbook"
+shadow save 11-html.shd --intent "guestbook"
 shadow env set dev --route "GET /=book.page" --route "GET /entries=book.list" \
   --route "POST /entries=book.sign" --route "GET /events=book.events"
 shadow promote
@@ -1666,7 +1671,7 @@ fn todos.remove(req: Request): Response / {Db} {
 For a page that reacts to every click and keystroke, write a live view. It is The Elm Architecture, run by the server: a model (the page's state), messages (what happened, such as a click), an `update` that makes the next model, and a `view` that draws it. If you know React with `useReducer`, it is the same shape, except that the state and the reducer live on the server and you write no JavaScript. Phoenix LiveView works the same way. [`examples/tutorial/12-live-views.shd`](../examples/tutorial/12-live-views.shd) is a shopping list:
 
 ```sh
-shadow edit 12-live-views.shd --intent "shopping list"
+shadow save 12-live-views.shd --intent "shopping list"
 shadow env set dev --route "GET /shop=shop.page"
 shadow promote
 shadow serve
@@ -1835,17 +1840,17 @@ fn notes.add(id: Text, body: Text): Text / {Db, Log, Net<Chat>} {
 ```
 
 ```sh
-shadow edit notes-chat.shd --as agent:helper --intent "post new notes to chat"
+shadow save notes-chat.shd --as agent:helper --intent "post new notes to chat"
 shadow promote prod --as agent:helper
 ```
 
 ```
-patch #183d57fdfc  #213bdc1126 -> #9a365652e8
-  + Chat  #007dc1501e
-  ~ notes.add  #604fe26580 -> #71b8283156
-  ↻ notesRoundTrip  #0265932792 -> #40c273136d  (dependency changed)
-  ! todo notes.addTwice still uses the old version: undeclared effect `Net<Chat>` in `notes.addTwice`
-promote prod: #e99a7e9e2d -> #9a365652e8
+✓ main is now artful-tulip 85f5e5
+  ~ notes.add
+  + Chat
+    used by notesRoundTrip
+  ! notes.addTwice still uses the old version: undeclared effect `Net<Chat>` in `notes.addTwice`
+promote prod: #15a42ae966 -> #85f5e581aa
   ...
   effects POST /notes/:id: {Db, Log, Net<https://chat.example>}  (+Net<https://chat.example>)
   irreversible effects reachable: Net<https://chat.example>
@@ -1954,7 +1959,7 @@ Type the code your terminal shows, never one from a message or a link: the code 
 - **Settings** has the tokens that agents, CI and servers use, the people who can approve, and what needs their approval.
 - **Search** (the field at the top of every page, or the `/` key) finds while you type, in the project or library you are looking at or in everything you may see: names, words from docs, types (`: Text -> Int`), effects (`!Net`) and routes (`GET /notes`), as `shadow find` does.
 
-Versions get a two-word name picked from their hash, like `amber-fjord`, next to the short hash, so they're easier to tell apart and to say out loud.
+A version has the same name there as in your terminal, such as `snowy-crane 729699`, with a square in a color of its own to tell it apart.
 
 **3. Make `prod` strict.**
 
@@ -1963,7 +1968,7 @@ shadow trust env prod --strict
 ```
 
 ```
-prod already serves #e99a7e9e2d. Signing this also approves that version as it is; every change after it needs approval.
+prod already serves #15a42ae966. Signing this also approves that version as it is; every change after it needs approval.
 Require approvals for prod: trust entry 1 is in the log
 ```
 
@@ -1992,7 +1997,7 @@ shadow approve req_55cd3cc0ad29b776
 Before it asks for your touch, `approve` rebuilds the evidence on your machine and shows you what the change does: what the outside world will see first, then the checks (run fresh, never taken from a cache), then the code, and the requester's own description last, marked as unchecked. The new version and the grant it needs are one change, with one approval:
 
 ```
-PROMOTE prod: #e99a7e9e2d -> #9a365652e8   request req_55cd3cc0ad29b776
+PROMOTE prod: #15a42ae966 -> #85f5e581aa   request req_55cd3cc0ad29b776
 needs 1 human approval
 
 What changes for the outside world
@@ -2023,7 +2028,7 @@ shadow env finish prod req_55cd3cc0ad29b776 --as agent:helper
 ```
 
 ```
-promoted: prod now serves #9a365652e8
+✓ prod is now artful-tulip 85f5e5
 ```
 
 When you run a command like that `promote` yourself, it opens the page in your browser, waits for you there and carries on as soon as you approved:
@@ -2093,7 +2098,7 @@ Now a change waits for a person when it lets `prod` do more:
 `--writes` names the tables that are worth a look each time. Every change to the code that writes `payments` waits too, even if it does nothing new: the route itself, a function that it calls, a library, or a migration of the table's rows.
 
 ```
-prod needs 1 human approval(s) for this change (the code that writes payments changes: POST /pay). Request req_0f3e1701cdcd898a is waiting.
+prod needs 1 human approval for this change (the code that writes payments changes: POST /pay). Request req_0f3e1701cdcd898a is waiting.
 ```
 
 Everything else lands as soon as its tests pass. `shadow check prod` says beforehand whether a change has to wait, and why. A rule holds for the table, not for its name, so renaming `payments` doesn't get around it.
@@ -2161,9 +2166,9 @@ The same store also keeps a copy of each version the server verifies: the signed
 A server that follows a Hub tells it which version it runs. `shadow promote prod` waits until all of them are on the new one, and names those that stay behind:
 
 ```
-promoted: prod now serves #c2b96391f0
+✓ prod is now kind-jasmine c2b963
   web1 runs it
-  web2 stays on #3567d1d9d1: its tables couldn't be changed, its log says why
+  web2 stays on happy-ridge 3567d1: its tables couldn't be changed, its log says why
 ```
 
 Give `shadow check`, `promote`, `rollback` and `jobs` the same `--data` (or `SHADOW_DATA`), so the table checks count the rows where the app keeps them and `shadow jobs` reads the right queue.
@@ -2180,7 +2185,7 @@ Give `shadow check`, `promote`, `rollback` and `jobs` the same `--data` (or `SHA
 
 Shadowlang is built so that people and AI agents can edit the same codebase safely.
 
-**Branches.** `shadow fork main sandbox/me` makes a private copy instantly, because it only copies a pointer. Work there with `--on sandbox/me`, compare with `shadow diff main sandbox/me`, and bring the work back with `shadow merge sandbox/me main`. A merge only conflicts when both sides changed the *same definition*. Editing nearby lines never causes one. A branch is a set of changes, so you can also move one change at a time: `shadow changes` lists a branch's changes, `shadow pick <change> --into main` brings one over with whatever it depends on, and `shadow back-out <change>` takes one back while later work stays. A back-out is a change too: `shadow request open` can offer it, and merging a branch that still has the old change doesn't bring that back. To have it again, pick it. When both sides changed the same name, the branch keeps both versions as a held conflict, `shadow changes` shows it, and promote refuses a version that reaches it until a later edit to that name settles it. To keep the version the branch has, save that one again. When code from one side uses something that the other side deleted, the merge gives you a to-do: that code keeps running what it was written with until you change it.
+**Branches.** `shadow fork sandbox/me` makes a private copy of `main` instantly, because it only copies a pointer. Work there with `--on sandbox/me`, compare with `shadow diff main sandbox/me`, and bring the work back with `shadow merge sandbox/me`. A merge only conflicts when both sides changed the *same definition*. Editing nearby lines never causes one. A branch is a set of changes, so you can also move one change at a time: `shadow changes` lists a branch's changes, `shadow pick <change> --into main` brings one over with whatever it depends on, and `shadow back-out <change>` takes one back while later work stays. A back-out is a change too: `shadow request open` can offer it, and merging a branch that still has the old change doesn't bring that back. To have it again, pick it. When both sides changed the same name, the branch keeps both versions as a held conflict, `shadow changes` shows it, and promote refuses a version that reaches it until a later edit to that name settles it. To keep the version the branch has, save that one again. When code from one side uses something that the other side deleted, the merge gives you a to-do: that code keeps running what it was written with until you change it.
 
 Try it by filling in the `?loud` hole from section 5 on a branch. Save this as `shout.shd`:
 
@@ -2191,13 +2196,13 @@ fn shout(t: Text): Text {
 ```
 
 ```sh
-shadow fork main sandbox/me
-shadow edit shout.shd --on sandbox/me --intent "fill the hole"
+shadow fork sandbox/me
+shadow save shout.shd --on sandbox/me --intent "fill the hole"
 shadow run shout hey --on sandbox/me        # HEY!
-shadow merge sandbox/me main
+shadow merge sandbox/me
 ```
 
-**Hash-guarded edits.** An agent reads the codebase at some namespace hash and later sends an edit with `--base <that hash>`. If someone else changed *other* definitions in the meantime, the edit is replayed on top automatically. If someone changed a definition this edit also touches, it is rejected:
+**Hash-guarded edits.** An agent reads the codebase at some version and later sends an edit with `--base <its hash>`. If someone else changed *other* definitions in the meantime, the edit is replayed on top automatically. If someone changed a definition this edit also touches, it is rejected:
 
 ```
 error[S0501]: stale base: greet changed since #5a3ac92270. Re-read and re-plan.
@@ -2230,7 +2235,7 @@ The agent acts as `agent:claude`. It can do everything you've done in this guide
 Everything so far used the types the language gives you. This section shows how to write your own generic code, give types behaviour with traits, define effects of your own, narrow an effect to one table or one website, and mark data as personal or secret. Save [`examples/tutorial/09-types.shd`](../examples/tutorial/09-types.shd) and load it:
 
 ```
-shadow edit 09-types.shd --intent "generics, traits, effects, labels"
+shadow save 09-types.shd --intent "generics, traits, effects, labels"
 shadow test
 ```
 
@@ -2687,7 +2692,7 @@ fn topWords(text: Text, n: Int): List<std.Pair<Text, Int>> {
 ```
 
 ```
-shadow edit 10-libraries.shd --intent "use std"
+shadow save 10-libraries.shd --intent "use std"
 shadow run topWords "the cat and the hat" 1
 ```
 
@@ -2717,7 +2722,7 @@ fn topWords(text: Text, n: Int): List<std.Pair<Text, Int>> {
 - `use std.Text.slug as slugify` imports one name under a name you pick.
 - Full names always work too, with or without imports.
 
-Imports are only a way of writing. `shadow edit` turns every name into the hash it stands for before anything is stored, so this `topWords` has exactly the same hash as the one above, and `shadow view` shows it with full names. A `use` line is never saved: it belongs to the file you are editing. In a workbench file, `use` lines go at the top, above the first `//@` marker, and apply to every definition in it.
+Imports are only a way of writing. `shadow save` turns every name into the hash it stands for before anything is stored, so this `topWords` has exactly the same hash as the one above, and `shadow view` shows it with full names. A `use` line is never saved: it belongs to the file you are editing. In a workbench file, `use` lines go at the top, above the first `//@` marker, and apply to every definition in it.
 
 A short name must mean one thing in its file. Importing a name the branch already uses is refused:
 
@@ -2818,7 +2823,7 @@ published you/greetings 1.0.0 (release #ae888f46de) to /home/you/shadow-registry
   2 exports, performs {Log}
 ```
 
-A library's front page is its `README.md`. Save one with `shadow edit README.md` (and longer guides with `shadow edit docs/<slug>.md`, linked from it as `[the guide](slug.md)`), and run `shadow lib name you/greetings` once so its docs can write your names the way your users will (`greetings.hello("Ada")`). The README ships in the release: its first paragraph is the summary `shadow lib search` shows, and `shadow doc greetings` or the Hub's registry page shows the rest. `--notes changes.md` adds release notes.
+A library's front page is its `README.md`. Save one with `shadow save README.md` (and longer guides with `shadow save docs/<slug>.md`, linked from it as `[the guide](slug.md)`), and run `shadow lib name you/greetings` once so its docs can write your names the way your users will (`greetings.hello("Ada")`). The README ships in the release: its first paragraph is the summary `shadow lib search` shows, and `shadow doc greetings` or the Hub's registry page shows the rest. `--notes changes.md` adds release notes.
 
 The release is signed with your workspace key (`--key ~/.ssh/id_ed25519_sk` signs with a security key instead). The first key to publish a name owns it in that registry; nobody else can publish versions of it. A version, once published, never changes.
 
@@ -2925,7 +2930,7 @@ greetings: you/greetings 1.0.0 -> 2.0.0, signed by SHA256:GNDke0DT... (software 
 
 ```
   ~ greetings  #1e6897846c -> #0e3fe01ef9
-  ! todo greetAll still uses the old version: mismatched types
+  ! greetAll still uses the old version: mismatched types
 ```
 
 When two branches each moved the same library, a merge holds it as one conflict, under its alias. The branch has one of the two releases, whole, and nothing is promoted until `shadow lib upgrade` or `shadow lib remove` settles which one stays.
@@ -3071,7 +3076,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | --- | --- |
 | Help | `shadow` (the commands to start with), `shadow help <command>`, `shadow help all` |
 | Start | `shadow init` (branch `main` with `std` pinned, and a `dev` environment) |
-| Add or change code | `shadow edit file.shd [--intent "why"]`; without a file of it, `shadow scratch name --out edit.shd`, then `shadow save edit.shd` |
+| Add or change code | `shadow save file.shd [--intent "why"] [--promote]` (or `shadow edit`, the same command); without a file of it, `shadow scratch name --out edit.shd`, then `shadow save edit.shd` |
 | Warnings and fixes | `shadow fix file.shd [--maybe] [--dry-run]`, `shadow lint [file]`, `shadow lint list`, `shadow lint set <lint> allow/warn/deny`, `-A/-W/-D <lint>` |
 | Explain | `shadow explain S0302`, `shadow explain unused_effect` |
 | Rename / delete | `shadow rename old new` (or `shadow rename '#hash' Name` to name an old version), `shadow delete name` |
@@ -3079,8 +3084,8 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Run and test | `shadow run name args...`, `shadow test` |
 | Doing things at once | `Task.both(f, g)`, `Task.all(fs)`, `Task.map(xs, f)` (8 at a time), `Task.mapUpTo(n, xs, f)`, `Task.race(fs)`, `Task.timeout(ms, f)` (an `Option`, adds `Clock`), `Table.getMany(t, keys)`, `Sub.task(key, work, done)` in live views |
 | Docs | `/// text` above a definition (code blocks are checked, `[name]` links follow renames), `doc namespace` for an overview page, guides in `docs/*.md`, `shadow doc name`; `shadow guide words` for this guide |
-| History | `shadow log`, `shadow diff a b` |
-| Branches | `shadow fork from to`, `shadow merge from into`, `shadow branches` (what each has now, and how far that is ahead of `main` or behind it), `shadow changes [branch]`, `shadow pick <change> --into <branch>`, `shadow back-out <change>` |
+| History | `shadow log [branch]`, `shadow diff a b`. A version goes by its name (`keen-meadow`), the first digits of its hash, or a branch or environment that has it |
+| Branches | `shadow fork new` (from `main`; `shadow fork from new` from another branch), `shadow merge from [into]`, `shadow branches` (what each has now, and how far that is ahead of `main` or behind it), `shadow changes [branch]`, `shadow pick <change> --into <branch>`, `shadow back-out <change>` |
 | Environments | `shadow env ls` (what each serves, and how far that is behind `main`), `shadow env create/set/show`, `shadow env rm <env> [--force]` (deletes its pointer, so `env ls` no longer lists it; its data under `data/<env>/` stays. Strict environments are refused: make one relaxed with `shadow trust env <env> --relaxed` first. One that serves code needs `--force`, since a server following it keeps serving that version until it restarts. Behind a Hub this needs an admin token.) |
 | Ship | `shadow check [env]`, `shadow promote [env] [--grant effect] [--one-way] [--notify url]`, `shadow rollback env [--to version]`, `shadow forward env [--to version]`, `shadow serve [env] --port N [--host 127.0.0.1] [--tls-cert c.pem --tls-key k.pem] [--db postgres://...]` (env defaults to `dev`; health at `/.well-known/shadow/health`) |
 | Where app data lives | SQLite at `.shadow/data/<env>/app.db` on the serving machine, files beside it; `--data <folder or volume>` (or `SHADOW_DATA`) moves the folder, `--db postgres://...` (or `SHADOW_DB`) uses your own managed Postgres, a bucket in `--data` for files when several machines serve one env (tables then need `--db`). Never in the Hub. The same flags for `check`, `promote`, `rollback` and `jobs` |

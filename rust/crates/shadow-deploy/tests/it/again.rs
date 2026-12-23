@@ -2,6 +2,7 @@
 
 use crate::live::Live;
 use shadow_deploy::env::{PromoteOptions, Promoted};
+use shadow_deploy::look::Look;
 use shadow_deploy::records::record_hash;
 
 #[tokio::test]
@@ -14,10 +15,13 @@ async fn promoting_what_is_served_already_changes_nothing() {
         live.envs.promote("live", &ns, "agent:b", opts).await.unwrap_or_else(|e| panic!("{}", e.to_json()))
     };
     let first = promote(&mut live, &[]).await;
-    assert!(first.changed() && first.did().starts_with("promoted: live now serves #"), "{}", first.did());
+    let (look, version) = (Look::default(), Look::default().version(&ns));
+    assert!(first.changed());
+    assert_eq!(first.did(&look), format!("✓ live is now {version}"));
     let again = promote(&mut live, &[]).await;
     assert_eq!(record_hash(&again.record), record_hash(&first.record));
-    assert!(!again.changed() && again.did().ends_with(" already: nothing to promote"), "{}", again.did());
+    assert!(!again.changed());
+    assert_eq!(again.did(&look), format!("live is on {version} already: nothing to promote"));
 
     // Something new to grant is a change, and so is a route that waits for the next promote.
     assert!(promote(&mut live, &["Clock"]).await.changed());

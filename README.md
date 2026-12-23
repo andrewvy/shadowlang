@@ -22,17 +22,17 @@ fn greet(name: Text): Text {
 ```
 
 ```sh
-shadow edit hello.shd
+shadow save hello.shd
 shadow run greet Ada
 ```
 
 ```
-patch #f4ff607f41  #470e0c68ba -> #86b0fdce39
-  + greet  #c1ec180f44
+✓ main is now fleet-jay 27bb07
+  + greet
 Hello, Ada!
 ```
 
-`shadow edit` didn't save a file. It typechecked the definitions and stored each one under a hash of its content. `greet` is just a name that points at `#c1ec180f44`, so renaming it never breaks anything, and the file is now only scratch paper.
+`shadow save` didn't store a file. It typechecked the definitions and stored each one under a hash of its content. `greet` is just a name that points at its hash, so renaming it never breaks anything, and the file is now only scratch paper. `fleet-jay 27bb07` names this version of the code. The name is made from a hash too, so the same code has the same one on every computer.
 
 **Effects are in the type.** Anything that touches the outside world says so after the `/`, and the checker holds you to it:
 
@@ -69,9 +69,9 @@ fn billing.charge(id: Text): Result<Response, HttpFailure> / {Http<Stripe>, Log}
 **Changing code never leaves a red build.** Give a function a second parameter, and its callers keep calling the old version by its hash until you update them:
 
 ```
-patch #06a6e9892a  #f5ba15fdfb -> #d30d0c5166
-  ~ math.square  #bf1e019c9f -> #2a455c91a2
-  ! todo sumOfSquares still uses the old version: sumOfSquares: math.square takes 2 argument(s) but was given 1
+✓ main is now bold-moose 08cd1c
+  ~ math.square
+  ! sumOfSquares still uses the old version: `math.square` takes 2 arguments but 1 was given
 ```
 
 **Shipping is a pointer move.** An environment maps routes to functions and grants effects. `promote` runs the tests, works out each route's effects, and moves the pointer. A running server picks up each new version within a second, and `shadow rollback prod` moves the pointer back in one write:
@@ -83,14 +83,14 @@ shadow serve prod --port 8080 &
 curl -X POST localhost:8080/notes/1 -d "buy milk"     # saved 1
 ```
 
-**Every deploy is a diff of what the code can do.** Suppose an agent changes one line and points `Stripe` at another host. The patch lists every function that the change reaches. Then `promote` shows the permissions each route gains and loses, and stops:
+**Every deploy is a diff of what the code can do.** Suppose an agent changes one line and points `Stripe` at another host. Saving it lists every function that the change reaches. Then `promote` shows the permissions each route gains and loses, and stops:
 
 ```
-patch #8f26ccfc57  #3ebf55b565 -> #1f5f34fad8
-  ~ Stripe  #4af9d5f788 -> #d97129165c
-  ↻ billing.charge  #d52ea37548 -> #6d1d02dc3c  (dependency changed)
+✓ main is now silver-prairie 6fe04a
+  ~ Stripe
+    used by billing.charge, charge.show
 
-promote prod: #3ebf55b565 -> #1f5f34fad8
+promote prod: #c61958fbc3 -> #6fe04a681e
   effects GET /charge/:id: {Http<https://stripe-api.example.net>, Log}  (+Http<https://stripe-api.example.net> -Http<https://api.stripe.com>)
   BLOCKED (1):
     - GET /charge/:id needs Http<https://stripe-api.example.net>, which prod does not grant

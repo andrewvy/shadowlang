@@ -260,7 +260,7 @@ fn about_release(r: &Release, undocumented: &[String], readme: bool) -> Vec<Stri
     }
     if !readme {
         lines.push(
-            "  no README: a README.md says what the library is for and how to start, on the registry and in `shadow doc` (`shadow edit README.md`)".into(),
+            "  no README: a README.md says what the library is for and how to start, on the registry and in `shadow doc` (`shadow save README.md`)".into(),
         );
     }
     lines

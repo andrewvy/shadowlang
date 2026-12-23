@@ -2,7 +2,7 @@
 // JSON with Result<T, HttpError>. Stands on its own. 06-http.shd reads JSON
 // field by field with Request.json; this is the shorter way.
 //
-//   shadow edit examples/tutorial/14-json-api.shd --intent "items api"
+//   shadow save examples/tutorial/14-json-api.shd --intent "items api"
 //   shadow env set dev --router items.router --grant Db
 //   shadow promote dev
 

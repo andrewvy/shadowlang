@@ -2,7 +2,7 @@
 // open page updates the moment someone writes, with no JavaScript of its own: each page is a
 // live view (The Elm Architecture, run by the server) following its room's topic.
 //
-//   shadow edit chat.shd --intent "chat room"
+//   shadow save chat.shd --intent "chat room"
 //   shadow env set dev --router chat.routes --grant Db,Events,Clock,Random,RateLimit,Log,Config
 //   shadow promote && shadow serve
 //

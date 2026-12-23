@@ -71,7 +71,7 @@ fn its_code_saves_and_promotes() {
     }
     run(w, "shadow env set ");
     let said = shadow(w, &["promote"]);
-    assert!(said.contains("promoted: dev"), "{said}");
+    assert!(said.contains("✓ dev is now "), "{said}");
 }
 
 #[test]
