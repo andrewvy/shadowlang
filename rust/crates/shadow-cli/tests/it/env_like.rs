@@ -72,3 +72,41 @@ prod's secrets stay with prod. For staging:
     let (done, out) = run(work, &["promote", "live"], "");
     assert!(!done && out.contains("create it with `shadow env create live --like dev`"), "{out}");
 }
+
+#[test]
+fn an_environment_says_how_much_a_run_may_compute() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path();
+    ok(work, &["init"]);
+    let out = ok(work, &["env", "create", "live", "--like", "dev", "--request-steps", "50_000_000"]);
+    assert!(out.starts_with("created live: grants {") && out.ends_with("\na request may take 50,000,000 steps\n"), "{out}");
+    let out = ok(work, &["env", "set", "live", "--job-steps", "2000000000"]);
+    assert!(out.starts_with("updated live: grants {") && out.contains("}\na job may take 2,000,000,000 steps (was 1,000,000,000, the default)\n"), "{out}");
+    let shows = |env: &str, says: &str| {
+        let out = ok(work, &["env", "show", env]);
+        assert!(out.contains(&format!("\n  {says}\n")), "{says}: {out}");
+    };
+    shows("live", "a request may take 50,000,000 steps, a job 2,000,000,000");
+    assert_eq!(config(work, "live")["limits"], json!({ "requestSteps": 50_000_000, "jobSteps": 2_000_000_000 }));
+
+    // Another environment like it has the same ones, but for what is said here.
+    ok(work, &["env", "create", "beta", "--like", "live", "--job-steps", "default"]);
+    shows("beta", "a request may take 50,000,000 steps");
+    assert_eq!(config(work, "beta")["limits"], json!({ "requestSteps": 50_000_000 }));
+
+    // Other settings leave them alone, and nothing is written where nothing changes.
+    ok(work, &["env", "set", "live", "--grant", "+Random"]);
+    let out = ok(work, &["env", "set", "live", "--request-steps", "50000000"]);
+    assert!(out.starts_with("live is like that already: grants {"), "{out}");
+    let out = ok(work, &["env", "set", "live", "--request-steps", "default", "--job-steps", "default"]);
+    assert!(
+        out.contains(
+            "\na request may take 20,000,000 steps, the default (was 50,000,000)\na job may take 1,000,000,000 steps, the default (was 2,000,000,000)\n"
+        ),
+        "{out}"
+    );
+    assert_eq!(config(work, "live").get("limits"), None);
+
+    let (done, out) = run(work, &["env", "set", "live", "--request-steps", "20k"], "");
+    assert!(!done && out.contains("--request-steps takes a number of steps from 1,000,000 to 1,000,000,000,000, or `default`"), "{out}");
+}

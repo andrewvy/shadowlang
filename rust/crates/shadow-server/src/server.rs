@@ -43,14 +43,13 @@ use shadow_core::text::counted;
 use shadow_db::{Database, SqlTables, told};
 use shadow_deploy::env::Environments;
 use shadow_deploy::gc::FileParts;
+use shadow_deploy::limits::{self, Of};
 use shadow_deploy::look::Look;
 use shadow_deploy::records::EnvRecord;
 use shadow_lang::core::walk_type;
 use shadow_runtime::atomic::Transaction;
 use shadow_runtime::co::co_await;
-use shadow_runtime::eval::{
-    BACKGROUND_FUEL, BUSY, Deadline, Defs, EffectHandler, Error, READ_OPS, REQUEST_MS, Runtime, RuntimeOptions, TIMEOUT, request_of, rt_error,
-};
+use shadow_runtime::eval::{BUSY, Deadline, Defs, EffectHandler, Error, READ_OPS, REQUEST_MS, Runtime, RuntimeOptions, TIMEOUT, request_of, rt_error};
 use shadow_runtime::html::live_page;
 use shadow_runtime::http::{Answers, answers, error_code, error_to_response, http_error, make_request, says_nothing, type_tag_of};
 use shadow_runtime::multipart;
@@ -246,6 +245,8 @@ pub(crate) struct State {
     env_key: Option<String>,
     env_key_file: Option<PathBuf>,
     request_memory: Option<usize>,
+    /// The commands that let each kind of run take more steps, for the error of one that has none left.
+    more_steps: [Arc<str>; limits::ALL.len()],
     request_ms: i64,
     explain: bool,
     dev: Option<Dev>,
@@ -1145,16 +1146,20 @@ pub(crate) fn runtime(st: &State, handler: Arc<dyn EffectHandler>, rec: &EnvReco
     let mut granted = grants(rec);
     granted.retain(|g| g != "Derive" && !g.starts_with("Derive<"));
     granted.insert(receive::RECEIVE.into());
-    Runtime::new(Arc::new(st.defs.clone()) as Arc<dyn Defs>, RuntimeOptions { handler, granted: Some(granted), fuel: None })
-        .keeping_time()
-        .memory_limit(st.request_memory)
+    limited(st, handler, rec, granted, Of::Request)
 }
 
 /// A runtime for a job or a scheduled run: the environment's grants as they are.
 pub(crate) fn background_runtime(st: &State, handler: Arc<dyn EffectHandler>, rec: &EnvRecord) -> Runtime {
-    Runtime::new(Arc::new(st.defs.clone()) as Arc<dyn Defs>, RuntimeOptions { handler, granted: Some(grants(rec)), fuel: Some(BACKGROUND_FUEL) })
+    limited(st, handler, rec, grants(rec), Of::Job)
+}
+
+fn limited(st: &State, handler: Arc<dyn EffectHandler>, rec: &EnvRecord, granted: HashSet<String>, of: Of) -> Runtime {
+    let options = RuntimeOptions { handler, granted: Some(granted), fuel: Some(limits::steps(&rec.config, of)) };
+    Runtime::new(Arc::new(st.defs.clone()) as Arc<dyn Defs>, options)
         .keeping_time()
         .memory_limit(st.request_memory)
+        .more_steps_with(&st.more_steps[of as usize])
 }
 
 /// Where a run failed ([`ServerDefs::places`]), below what is said of the error.
@@ -2666,6 +2671,7 @@ pub async fn serve(cb: Codebase, mut envs: Environments, env: &str, mut opts: Se
             env_key: opts.env_key.clone(),
             env_key_file: opts.env_key_file.clone(),
             request_memory: opts.request_memory,
+            more_steps: limits::ALL.map(|of| limits::command(env, of)),
             request_ms: opts.request_ms,
             explain: opts.explain,
             dev: opts.follow.then(Dev::new),

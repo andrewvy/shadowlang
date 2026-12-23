@@ -174,7 +174,9 @@ fn a_run_that_makes_too_much_stops_and_goes_on_from_there_when_it_is_tried_again
         let e = served(&f, &h, "many", &args, fuel, None).0.unwrap_err();
         assert_eq!(e.code, "fuel");
         assert!(
-            e.text.starts_with("evaluation ran out of fuel while it made a recipe") && e.text.contains("counts as work of the run that waits for it"),
+            e.text.starts_with("evaluation ran out of fuel after ")
+                && e.text.contains(" steps, while it made a recipe (its work is ")
+                && e.text.contains("counts as work of the run that waits for it"),
             "{}",
             e.text
         );

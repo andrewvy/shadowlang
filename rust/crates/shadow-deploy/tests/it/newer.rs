@@ -80,6 +80,7 @@ async fn an_environment_that_sets_something_unknown_is_refused() {
     for (record, what) in [
         (changed(|r| r["v"] = json!(3)), "the record of environment live is in a form that"),
         (changed(|r| r["config"]["maintenance"] = json!(true)), "environment live sets `maintenance`, which"),
+        (changed(|r| r["config"]["limits"] = json!({ "requestSteps": 50_000_000, "memory": 5 })), "environment live sets `memory`, which"),
         (changed(|r| r["routeSettings"] = json!({ "GET /": { "rate": 5 } })), "environment live sets `rate` for a route, which"),
     ] {
         let etag = store.get("refs/env/live").await.unwrap().unwrap().etag;
@@ -96,5 +97,10 @@ async fn an_environment_that_sets_something_unknown_is_refused() {
     });
     known_request(asked.clone()).unwrap();
     asked["config"]["maintenance"] = json!(true);
-    says(known_request(asked), "environment live sets `maintenance`, which");
+    says(known_request(asked.clone()), "environment live sets `maintenance`, which");
+    asked["config"].as_object_mut().unwrap().remove("maintenance");
+    asked["config"]["limits"] = json!({ "jobSteps": 50_000_000 });
+    known_request(asked.clone()).unwrap();
+    asked["config"]["limits"]["memory"] = json!(5);
+    says(known_request(asked), "environment live sets `memory`, which");
 }

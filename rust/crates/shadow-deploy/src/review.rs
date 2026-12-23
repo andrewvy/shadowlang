@@ -4,6 +4,7 @@
 use crate::data::{By, News, SentNews, TableNews};
 use crate::env::Review;
 use crate::jobs;
+use crate::limits;
 use crate::records::{DataUse, Evidence, Inside, LeftTable, LibraryChange, Lowered, Sent, Unconfirmed};
 use crate::settings::SettingsChange;
 use crate::util::count;
@@ -420,6 +421,7 @@ pub fn config_change_lines(c: &crate::records::ConfigChange) -> Vec<String> {
                     out.push(format!("  - setting {n} is removed"));
                 }
             }
+            limits::KEY => out.extend(limits::changes(before.unwrap_or(&Value::Null), after).iter().map(|line| format!("  ~ {line}"))),
             other => out.push(format!("  ! config {other} changes")),
         }
     }

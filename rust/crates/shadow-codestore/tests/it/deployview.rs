@@ -1076,6 +1076,17 @@ async fn an_environment_like_another_starts_with_its_routes_and_what_its_code_us
     // One that serves nothing yet doesn't say what will be used.
     assert_eq!(made("next", json!({ "like": "beta" })).await, (2, json!(["Clock"])));
 
+    // How much a run may compute comes along too.
+    let limits = json!({ "requestSteps": 50_000_000, "jobSteps": 2_000_000_000 });
+    envs.set_config("dev", [("limits".to_string(), limits.clone())].into_iter().collect(), "agent:claude", None).await.unwrap();
+    made("third", json!({ "like": "dev" })).await;
+    let own = json!({ "requestSteps": 10_000_000 });
+    made("fourth", json!({ "like": "dev", "config": { "extra": { "limits": own } } })).await;
+    for (env, limits) in [("dev", &limits), ("third", &limits), ("fourth", &own), ("staging", &Value::Null)] {
+        let shown = api(&svc.url, &ada, "GET", &format!("/v1/deploy/envs?env={env}"), None).await.1["envs"][0]["limits"].clone();
+        assert_eq!(&shown, limits, "{env}");
+    }
+
     // Its routes start with its first promotion, and what was taken away stops with the next one.
     let staged = async |env: &str| {
         let e = api(&svc.url, &ada, "GET", &format!("/v1/deploy/envs?env={env}"), None).await.1["envs"][0].clone();

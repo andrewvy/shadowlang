@@ -66,6 +66,15 @@ fn a_configuration_says_what_it_changes() {
     assert_eq!(configures(&was, &set(json!({"THEME": "dark", "LIMIT": "3"}))), "Set 2 settings on prod");
     assert_eq!(configures(&set(json!({"THEME": "dark"})), &was), "Remove the setting THEME from prod");
     assert_eq!(configures(&was, &set(json!({"NOTE": "n".repeat(60)}))), "Set the setting NOTE on prod");
+
+    let may_take = |g: &[&str], limits: Value| config(g, json!({"limits": limits}));
+    let more = may_take(&["Db"], json!({"requestSteps": 50_000_000}));
+    assert_eq!(configures(&was, &more), "Let requests to prod take 50,000,000 steps");
+    assert_eq!(configures(&more, &was), "Let requests to prod take 20,000,000 steps");
+    let jobs = may_take(&["Db"], json!({"requestSteps": 50_000_000, "jobSteps": 2_000_000_000}));
+    assert_eq!(configures(&more, &jobs), "Let jobs of prod take 2,000,000,000 steps");
+    assert_eq!(configures(&was, &jobs), "Change how many steps prod may take");
+    assert_eq!(configures(&was, &may_take(&["Db", "Clock"], json!({"jobSteps": 2_000_000_000}))), "Change prod's permissions and limits");
 }
 
 #[test]

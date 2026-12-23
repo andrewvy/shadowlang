@@ -8,6 +8,7 @@
 
 use crate::Result;
 use crate::env::{behind, get_json};
+use crate::limits;
 use crate::records::{Entries, EnvRecord, Unconfirmed};
 use crate::review::unconfirmed_lines;
 use crate::secrets::{env_public_key, key_fingerprint, refs_of};
@@ -53,6 +54,7 @@ fn given(rec: &EnvRecord) -> Vec<String> {
     if !config.policy.block_holes {
         out.push(format!("Holes in the code don't keep a version out of {env}."));
     }
+    out.extend(limits::told(config).map(|limits| format!("In {env}, {limits}.")));
     if let Some(key) = env_public_key(rec) {
         out.push(format!("Its secrets are sealed to the key {}.", key_fingerprint(&key)));
     }
