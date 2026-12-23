@@ -80,8 +80,8 @@ const visits = {
   async parts({ p, step, go, x }) {
     await go("/parts"); await step("open something", () => p.click("#sum")); await step("type beside it", async () => { await p.click("#keep"); await p.type("ty"); });
     for (const b of ["add", "add", "order", "less", "refused", "no", "page500", "multi"]) await step("click " + b, () => p.click("#" + b));
-    // The button can't be pressed while its form is sent. It keeps the focus only if that ends before Chrome draws the next frame.
-    await step("out of reach", async () => { x.down = true; await p.click("#add"); await p.run(() => document.activeElement.blur()); }); x.down = false;
+    // Chrome may take the focus from the button while its form is sent: it is back after that.
+    await step("out of reach", async () => { x.down = true; await p.click("#add"); }); x.down = false;
     await step("moved", () => p.click("#moved"));
     await go("/parts"); await step("type a search", async () => { await p.click("#q"); await p.run(burst, "tea"); }); await step("ask for it", () => p.click("#find")); await step("a link", () => p.click("#a")); await step("a link that keeps the address", () => p.click("#off"));
     await step("a link for a new tab", () => p.run(() => { const e = new MouseEvent("click", { bubbles: true, cancelable: true, ctrlKey: true }); addEventListener("click", x => { document.body.title = x.defaultPrevented; x.preventDefault(); }, { once: true }); document.getElementById("a").dispatchEvent(e); }));
