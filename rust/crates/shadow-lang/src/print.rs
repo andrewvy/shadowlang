@@ -5,7 +5,7 @@
 use crate::attributes;
 use crate::core::{
     copied_from, eff_param_index, is_builtin_typedef, is_eff_param, is_local_eff, map_children, msg_only_param, parse_local_eff, pat_binds, spread_from,
-    unversioned, written_scalar,
+    unversioned, walk_expr, walk_type, written_scalar,
 };
 use crate::parser::bin_prec;
 use crate::resolve::{NameCtx, value_named};
@@ -66,7 +66,7 @@ impl Names for NoNames {
 
 /// A function's implicit message parameter (bare `Html` in its signature).
 pub const IMPLICIT_MSG: &str = "\u{0}msg";
-/// Marks a type printed inside a signature, where `Html<Never>` is written out.
+/// Marks a type printed in a signature where a bare `Html` stands for something else, so that `Html<Never>` is written out.
 pub const IN_SIGNATURE: &str = "\u{0}sig";
 
 /// `tparams` names the type parameters in scope, so `param` types print as the names the author wrote.
@@ -213,9 +213,14 @@ pub fn type_name(key: &str, names: &dyn Names) -> String {
 }
 
 /// A function's signature as a type, with its type parameters in front: `<a: Show> fn(List<a>) -> Option<a>`.
+/// `Html` is written as the function's source has it.
 pub fn print_sig(d: &TermDef, names: &dyn Names) -> String {
-    let tps: Vec<String> = d.tparams.iter().flatten().enumerate().map(|(i, x)| if x.n.is_empty() { format!("t{i}") } else { x.n.clone() }).collect();
-    format!("{}{}{}", print_tparams(&tps, d.tparams.as_deref(), Some(names)), if tps.is_empty() { "" } else { " " }, print_type(&d.sig, names, None, &tps))
+    let reads = Reads::new(d);
+    let Type::Fn { params, ret, eff } = &d.sig else { return print_type(&d.sig, names, None, &reads.all) };
+    let own = print_tparams(&reads.own, d.tparams.as_deref(), Some(names));
+    let ps: Vec<String> = params.iter().map(|t| print_type(t, names, None, &reads.params)).collect();
+    let gives = print_type(ret, names, None, &reads.ret);
+    format!("{own}{}fn({}) -> {gives}{}", if own.is_empty() { "" } else { " " }, ps.join(", "), effs(ret, eff, &reads.all, Some(names)))
 }
 
 /// `<a, b: Show + Eq>` for a generic definition.
@@ -505,7 +510,35 @@ fn print_type_and(name: &str, d: &TypeDef, names: &dyn Names, more: &dyn Fn(&str
     format!("{head} =\n  | {}{friends}", vs.join("\n  | "))
 }
 
-/// The last type parameter, when it is only ever an argument of Html/Attribute in the signature, with no bounds.
+/// What the types of a function's signature are printed with.
+struct Reads {
+    /// Its type parameters.
+    all: Vec<String>,
+    /// Those that its source declares: all but the one that a bare `Html` stands for.
+    own: Vec<String>,
+    /// For its parameters, and for its result. A bare `Html` in the result stands for a type
+    /// parameter, and so do those in the parameters then. In any other function it is an
+    /// `Html<Never>`, which only a result has to write out.
+    params: Vec<String>,
+    ret: Vec<String>,
+}
+
+impl Reads {
+    fn new(d: &TermDef) -> Reads {
+        let (all, msg) = (tps_of(d), implicit_msg_param(d));
+        let own = all[..msg.unwrap_or(all.len())].to_vec();
+        let mut params = all.clone();
+        if let Some(i) = msg {
+            params[i] = IMPLICIT_MSG.to_string();
+        }
+        let in_signature = || params.iter().cloned().chain([IN_SIGNATURE.to_string()]).collect::<Vec<_>>();
+        let ret = in_signature();
+        Reads { all, own, params: if msg.is_some() { in_signature() } else { params }, ret }
+    }
+}
+
+/// The type parameter that a function has for a bare `Html` in its result: the last one, when its
+/// signature only has it as the argument of `Html` and `Attribute`, and nothing in it is called that.
 fn implicit_msg_param(d: &TermDef) -> Option<usize> {
     let tps = d.tparams.as_ref()?;
     let i = tps.len().checked_sub(1)?;
@@ -515,11 +548,27 @@ fn implicit_msg_param(d: &TermDef) -> Option<usize> {
     if tp.eff || tp.bounds.as_ref().is_some_and(|b| !b.is_empty()) || !gives_markup || !msg_only_param(&d.sig, i as u32) {
         return None;
     }
-    // Nor may an effect or the body name it (a `let x: Html<msg>` annotation, say).
-    let named = format!("{{\"t\":\"param\",\"i\":{i}}}");
-    let sig = serde_json::to_string(&d.sig).unwrap_or_default();
-    let body = serde_json::to_string(&d.body).unwrap_or_default();
-    if sig.contains(&named.replace('"', "\\\"")) || body.contains(&named) { None } else { Some(i) }
+    // Nor may an effect name it, or a type that the body writes: `let rows: List<Html<msg>> = ..`.
+    let in_effect = format!("{{\"t\":\"param\",\"i\":{i}}}").replace('"', "\\\"");
+    if serde_json::to_string(&d.sig).unwrap_or_default().contains(&in_effect) {
+        return None;
+    }
+    let names_it = |t: &Type| {
+        let mut found = false;
+        walk_type(t, &mut |t| found |= matches!(t, Type::Param { i: j } if *j == i as u32));
+        found
+    };
+    let ExprKind::Lam { body, .. } = &d.body.k else { return None };
+    let mut written = false;
+    walk_expr(body, &mut |e| {
+        written |= match &e.k {
+            ExprKind::Let { t: Some(t), .. } => names_it(t),
+            ExprKind::Lam { params, .. } => params.iter().any(|p| !p.inferred && names_it(&p.t)),
+            ExprKind::Handle { args, state, .. } => args.iter().flatten().any(names_it) || state.as_ref().and_then(|s| s.t.as_ref()).is_some_and(names_it),
+            _ => false,
+        }
+    });
+    (!written).then_some(i)
 }
 
 fn print_term(name: &str, d: &TermDef, test: bool, h: &str, names: &dyn Names) -> String {
@@ -551,16 +600,9 @@ pub fn print_part(e: &Expr, scope: &[String], h: &str, names: &dyn Names) -> Str
 
 /// A function's source without its body: what it is called with, and what it gives.
 pub fn print_head(name: &str, d: &TermDef, names: &dyn Names) -> String {
-    let tps = tps_of(d);
     let ExprKind::Lam { params, .. } = &d.body.k else { return String::new() };
     let Type::Fn { ret, eff, .. } = &d.sig else { return String::new() };
-    let im = implicit_msg_param(d);
-    let mut stps: Vec<String> = tps.iter().enumerate().map(|(i, n)| if Some(i) == im { IMPLICIT_MSG.to_string() } else { n.clone() }).collect();
-    stps.push(IN_SIGNATURE.to_string());
-    let shown: Vec<String> = match im {
-        Some(i) => tps[..i].to_vec(),
-        None => tps.clone(),
-    };
+    let reads = Reads::new(d);
     let labels = d.labels.as_ref();
     let inside = labels.and_then(|l| l.inside.as_ref());
     let ps: Vec<String> = params
@@ -568,15 +610,15 @@ pub fn print_head(name: &str, d: &TermDef, names: &dyn Names) -> String {
         .enumerate()
         .map(|(i, x)| {
             let whole = labels.and_then(|l| *l.params.as_ref()?.get(i)?);
-            format!("{}: {}", x.n, print_labelled(&x.t, names, None, &stps, Some(Labels::new(inside, format!("({i})"), whole))))
+            format!("{}: {}", x.n, print_labelled(&x.t, names, None, &reads.params, Some(Labels::new(inside, format!("({i})"), whole))))
         })
         .collect();
     format!(
         "fn {name}{}({}): {}{}",
-        print_tparams(&shown, d.tparams.as_deref(), Some(names)),
+        print_tparams(&reads.own, d.tparams.as_deref(), Some(names)),
         ps.join(", "),
-        print_labelled(ret, names, None, &stps, Some(Labels::new(inside, "()".into(), labels.and_then(|l| l.ret)))),
-        effs(ret, eff, &tps, Some(names))
+        print_labelled(ret, names, None, &reads.ret, Some(Labels::new(inside, "()".into(), labels.and_then(|l| l.ret)))),
+        effs(ret, eff, &reads.all, Some(names))
     )
 }
 

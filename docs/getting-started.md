@@ -215,7 +215,7 @@ shadow ls
 ```
 #6dc7db08b5      fn    greet : fn(Text) -> Text
 #0957566388      test  greet.works : fn() -> Bool
-#b34fb98187      fn    home : <msg> fn() -> Html<msg>
+#b34fb98187      fn    home : fn() -> Html
 #69848d3167      fn    router : fn() -> Router
 #7484ef95f9      lib   std : shadowlang/std 0.6.0
 ```

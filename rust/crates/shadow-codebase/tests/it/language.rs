@@ -76,11 +76,41 @@ fn size(h: Html): Int { Text.length(Html.render(h)) }
 test shellServesAPage { Response.status(page()) == 200 && size(<b>x</b>) == 8 }
 "#;
     assert_eq!(edit(&mut cb, src).await, Ok(false));
-    assert!(view(&mut cb, "card").await.contains("<msg>"), "card stays generic");
     round_trips(&mut cb, &["shell", "card", "view", "page", "size"]).await;
     // Markup with events can't reach a function whose bare Html parameter has none.
     let err = edit(&mut cb, "fn bad(): Response { shell(\"x\", <button on:click={Clicked}>go</button>) }").await.unwrap_err();
     assert!(err.contains("Never") || err.contains("Msg"), "{err}");
+}
+
+#[tokio::test]
+async fn markup_in_a_signature_reads_as_it_was_written() {
+    let mut cb = codebase().await;
+    // Each with its type, as lists have it.
+    let functions = [
+        ("fn home(ts: List<Text>): Html { <ul>{List.map(ts, fn(t) => <li>{t}</li>)}</ul> }", "fn(List<Text>) -> Html"),
+        ("fn page(parts: List<Html>): Html { <main>{parts}</main> }", "fn(List<Html>) -> Html"),
+        ("fn list<a: Render>(xs: List<a>): Html { <ol>{List.map(xs, fn(x) => <li>{x}</li>)}</ol> }", "<a: Render> fn(List<a>) -> Html"),
+        ("fn shell(body: Html): Response { Response.html(200, body) }", "fn(Html) -> Response"),
+        ("fn sure(): Html<Int> { <button on:click={1}>Yes</button> }", "fn() -> Html<Int>"),
+        // Where a bare `Html` would say that events go through, one without any says so.
+        ("fn still(): Html<Never> { <p>Still</p> }", "fn() -> Html<Never>"),
+        ("fn beside(a: Html, b: Html<Never>): Html { <p>{a}</p> }", "fn(Html, Html<Never>) -> Html"),
+        // The type parameter that the code names stays.
+        (
+            "fn named<msg>(ts: List<Text>): Html<msg> { let rows: List<Html<msg>> = List.map(ts, fn(t) => <li>{t}</li>); <ul>{rows}</ul> }",
+            "<msg> fn(List<Text>) -> Html<msg>",
+        ),
+    ];
+    assert_eq!(edit(&mut cb, &functions.map(|(code, _)| code).join("\n")).await, Ok(false));
+    let ns = cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap();
+    let listed = cb.ls(&ns).await.unwrap();
+    for (code, sig) in functions {
+        let name = code[3..].split(['(', '<']).next().unwrap();
+        let head = code.split_once('{').unwrap().0;
+        assert!(view(&mut cb, name).await.starts_with(&format!("{head}{{\n")), "{}", view(&mut cb, name).await);
+        assert_eq!(listed.iter().find(|l| l.name == name).unwrap().sig, sig);
+        round_trips(&mut cb, &[name]).await;
+    }
 }
 
 #[tokio::test]
