@@ -2,10 +2,11 @@
 //! Every subcommand takes --json.
 
 use crate::format::format_edit;
+use crate::term::{look, stderr_color};
 use crate::workspace::{R, Workspace, err_help};
-use crate::{Args, out, stderr_color, to_v};
+use crate::{Args, out, to_v};
 use serde_json::{Map, Value, json};
-use shadow_codebase::{EditResult, NsMap, PatchOp, libs_of};
+use shadow_codebase::{EditResult, NsMap, libs_of};
 use shadow_core::ast::Def;
 use shadow_core::error::{Help, ShadowError};
 use shadow_core::hash::short_hash;
@@ -14,8 +15,8 @@ use shadow_lang::diagnostics::{RenderOpts, render_warnings};
 use shadow_lang::lint::Level;
 use shadow_lang::print::print_sig;
 use shadow_libs::{
-    AddOptions, ApiDiff, PUBLIC_REGISTRY, ProposeOptions, PublishOptions, Registry, Release, STD_ALIAS, STD_NAME, UpgradeOptions, Verified, add_library,
-    default_registry, fetch_release, hand_over, is_earlier_std, library_tests, plan_upgrade, propose_library, publish_library, remove_library, required_bump,
+    AddOptions, PUBLIC_REGISTRY, ProposeOptions, PublishOptions, Registry, Release, STD_ALIAS, STD_NAME, UpgradeOptions, Verified, add_library,
+    default_registry, fetch_release, hand_over, is_earlier_std, library_tests, plan_upgrade, propose_library, publish_library, remove_library, said_diff,
     std_release, upgrade_library, verified_before, verify_pins, verify_release,
 };
 use shadow_store::http::HttpStore;
@@ -75,22 +76,6 @@ fn publisher_text(publisher: &str, version: &str, human: bool) -> String {
             " (software key)"
         }
     )
-}
-
-fn diff_lines(d: &ApiDiff) -> Vec<String> {
-    let mut out = vec![];
-    out.extend(d.added.iter().map(|n| format!("  + {n}")));
-    out.extend(d.removed.iter().map(|n| format!("  - {n}  (removed: code using it gets a to-do)")));
-    out.extend(d.retyped.iter().map(|n| format!("  ! {n}  (type changed: callers are re-checked)")));
-    out.extend(d.reimplemented.iter().map(|n| format!("  ~ {n}  (new code, same type)")));
-    if !d.footprint.added.is_empty() {
-        out.push(format!("  ! performs new effects: {{{}}}", d.footprint.added.join(", ")));
-    }
-    if out.is_empty() {
-        out.push("  no change to the API".into());
-    }
-    out.push(format!("  this is a {} change", required_bump(d)));
-    out
 }
 
 fn require_registry<'a>(r: Option<&'a Registry>, what: &str) -> R<&'a Registry> {
@@ -230,22 +215,6 @@ impl HubRegistry {
     }
 }
 
-/// An edit summary without the hundreds of mounted names a library brings.
-fn format_edit_short(r: &EditResult) -> String {
-    let name_of = |o: &PatchOp| -> Option<String> {
-        match o {
-            PatchOp::Add { name, .. } | PatchOp::Replace { name, .. } | PatchOp::Propagate { name, .. } | PatchOp::Delete { name, .. } => Some(name.clone()),
-            PatchOp::Rename { .. } | PatchOp::Open { .. } | PatchOp::Close { .. } => None,
-        }
-    };
-    let names: Vec<String> = r.ops.iter().filter_map(name_of).collect();
-    let mounted = |n: &str| n.find('.').is_some_and(|i| names.iter().any(|m| m == &n[..i]));
-    let ops: Vec<PatchOp> = r.ops.iter().filter(|o| name_of(o).is_none_or(|n| !mounted(&n))).cloned().collect();
-    let hidden = r.ops.len() - ops.len();
-    let text = format_edit(&EditResult { ops, ..r.clone() });
-    if hidden > 0 { format!("{text}\n  ({hidden} library name{} mounted, moved or unmounted)", if hidden == 1 { "" } else { "s" }) } else { text }
-}
-
 /// Warn of what an edit of the library `alias` found, as `shadow edit` does.
 fn warn(alias: &str, r: &EditResult) {
     if !r.warnings.is_empty() {
@@ -275,7 +244,7 @@ fn about_release(r: &Release, undocumented: &[String], readme: bool) -> Vec<Stri
     }
     if !readme {
         lines.push(
-            "  no README: a README.md says what the library is for and how to start, on the registry and in `shadow doc` (`shadow edit README.md`)".into(),
+            "  no README: a README.md says what the library is for and how to start, on the registry and in `shadow doc` (`shadow save README.md`)".into(),
         );
     }
     lines
@@ -350,7 +319,7 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
         _ => registry,
     };
     let flag = |k: &str| a.flag(k);
-    let identity = ws.identity.clone();
+    let (identity, look) = (ws.identity.clone(), look(ws));
     let cb = &mut ws.envs.cb;
     match sub {
         None | Some("ls") => {
@@ -428,7 +397,8 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
             if v.release.0["docs"].is_string() {
                 lines.push(format!("  read its docs: shadow doc {}", r.alias));
             }
-            lines.push(r.also.iter().map(|a| format!("{a}\n")).collect::<String>() + &format_edit_short(&r.edit));
+            lines.extend(r.also.iter().map(ToString::to_string));
+            lines.push(format_edit(cb, &look, branch, arg, &r.edit).await?);
             let text = lines.join("\n");
             out(
                 json,
@@ -561,7 +531,7 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
             if s == "diff" || a.on("dry-run") {
                 let plan = plan_upgrade(cb, &o).await?;
                 let mut lines = vec![head(&plan)];
-                lines.extend(diff_lines(&plan.diff));
+                lines.extend(said_diff(&plan.diff, &look, true));
                 out(
                     json,
                     &lines.join("\n"),
@@ -573,8 +543,8 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
             let text = match &edit {
                 Some(e) => {
                     let mut lines = vec![head(&plan)];
-                    lines.extend(diff_lines(&plan.diff));
-                    lines.push(format_edit_short(e));
+                    lines.extend(said_diff(&plan.diff, &look, false));
+                    lines.push(format_edit(cb, &look, branch, arg, e).await?);
                     lines.join("\n")
                 }
                 None => format!("{arg} is already at {}", plan.to.release.version()),
@@ -592,7 +562,7 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
         Some("remove") => {
             let Some(arg) = arg else { return Err(usage("`shadow lib remove` needs the alias of a pinned library")) };
             let r = remove_library(cb, branch, &identity, arg).await?;
-            out(json, &format!("removed {arg}\n{}", format_edit_short(&r)), to_v(&r));
+            out(json, &format!("removed {arg}\n{}", format_edit(cb, &look, branch, arg, &r).await?), to_v(&r));
             Ok(0)
         }
         Some("test") => {
@@ -658,7 +628,7 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
             let has_docs = r.release.0["docs"].is_string();
             lines.extend(about_release(&r.release, &r.undocumented, r.readme));
             if r.previous.is_some() {
-                lines.extend(diff_lines(&r.diff));
+                lines.extend(said_diff(&r.diff, &look, false));
             }
             out(json, &lines.join("\n"), {
                 let mut v = json!({
@@ -694,7 +664,7 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
             ];
             lines.extend(about_release(release, &r.undocumented, r.readme));
             if r.previous.is_some() {
-                lines.extend(diff_lines(&r.diff));
+                lines.extend(said_diff(&r.diff, &look, false));
             }
             out(
                 json,

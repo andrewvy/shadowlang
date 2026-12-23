@@ -88,12 +88,12 @@ fn an_edit_can_go_on_to_promote() {
     ok(w, &["init"]);
     std::fs::write(w.join("a.shd"), "fn hi(): Text { \"hi\" }\ntest greets { hi() == \"hi\" }\n").unwrap();
     let out = ok(w, &["edit", "a.shd", "--promote"]);
-    assert!(out.contains("+ hi") && out.contains("tests: 1/1 pass") && out.contains("promoted: dev"), "{out}");
+    assert!(out.contains("+ hi") && out.contains("tests: 1/1 pass") && out.contains("✓ dev is now "), "{out}");
     // A failing test keeps the edit and stops the promote.
     std::fs::write(w.join("a.shd"), "fn hi(): Text { \"ho\" }\n").unwrap();
     ok(w, &["env", "create", "prod"]);
     let out = fails(w, &["edit", "a.shd", "--promote=prod"]);
-    assert!(out.contains("~ hi") && out.contains("✗ greets") && !out.contains("promoted: prod"), "{out}");
+    assert!(out.contains("~ hi") && out.contains("✗ greets") && !out.contains("prod is now"), "{out}");
 }
 
 #[test]

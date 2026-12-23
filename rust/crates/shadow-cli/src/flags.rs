@@ -9,13 +9,16 @@ use shadow_lang::diagnostics::close_matches;
 /// What every command takes: the branch, who acts, how to answer, and how to wait for an approval.
 const COMMON: &[&str] = &["on", "as", "json", "help", "version", "wait", "no-wait", "no-browser"];
 
+/// What saving a file takes, whichever way it is called.
+const EDIT: &[&str] = &["intent", "base", "promote", "one-way", "drop-pending", "approve-as", "notify", "data", "db", "allow", "warn", "deny"];
+
 /// What each command takes besides. In a debug build, reading a flag that isn't here panics.
 const COMMANDS: &[(&str, &[&str])] = &[
     ("init", &["no-dev", "no-std", "no-agents"]),
-    ("edit", &["intent", "base", "promote", "one-way", "drop-pending", "approve-as", "notify", "data", "db", "allow", "warn", "deny"]),
+    ("edit", EDIT),
     ("rename", &["intent"]),
     ("delete", &["intent"]),
-    ("save", &["intent", "allow", "warn", "deny"]),
+    ("save", EDIT),
     ("ls", &["all", "long"]),
     ("view", &[]),
     ("deps", &[]),

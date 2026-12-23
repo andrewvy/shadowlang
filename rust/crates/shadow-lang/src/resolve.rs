@@ -902,7 +902,7 @@ pub fn resolve_type_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TypeDef> {
         Decl::Type { name, asset: Some(path), pos, .. } => Err(rerr(
             format!("asset `{name}` needs the bytes of {path}"),
             *pos,
-            DiagParts::default().id("S0105").label("an asset's file is read when you save the source file with `shadow edit <file>`"),
+            DiagParts::default().id("S0105").label("an asset's file is read when you save the source file with `shadow save <file>`"),
         )),
         Decl::Type { name, origin: Some(origin), pos, .. } => {
             let Some(url) = normalize_origin(origin) else {

@@ -1052,7 +1052,7 @@ async fn only_a_library_says_who_looks_inside_its_opaque_types() {
     let r = id_of(publish(&mut lib, &reg, &signer, "acme/mail", "1.2.0").await);
     assert!(r.0 == "S0903" && r.1.contains("is opaque"), "{r:?}");
     // Whoever publishes can change their own code, and is told so.
-    assert!(r.1.contains("change it with `shadow edit`") && !r.1.contains("do not install it"), "{r:?}");
+    assert!(r.1.contains("change it with `shadow save`") && !r.1.contains("do not install it"), "{r:?}");
 }
 
 #[tokio::test]

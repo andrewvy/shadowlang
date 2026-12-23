@@ -1,5 +1,5 @@
-//! Edit summaries, word for word as the CLI prints them (the same function as shadow-cli's
-//! format.rs, which this crate cannot depend on).
+//! What an edit did, for an agent: every name with its hashes, where the command line has the
+//! names alone.
 
 use shadow_codebase::EditResult;
 use shadow_core::short_hash;

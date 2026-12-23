@@ -124,8 +124,8 @@ On Postgres, the texts of a row in an index have at most about 2,700 bytes toget
 A rule holds from the next promote on, for the rows that are there too. If some of them break it, the server goes on with the version before, and `shadow promote` ends with an error that says how many there are:
 
 ```text
-promoted: live now serves #f40910f487
-  the server stays on #8da0228bec: table invoices: 3 rows have the same `number` as another row, and this version says that no two may
+✓ live is now solar-birch f40910
+  the server stays on bronze-eagle 8da022: table invoices: 3 rows have the same `number` as another row, and this version says that no two may
   Once that is put right, it goes on by itself. To take the change back: shadow rollback live
 ```
 

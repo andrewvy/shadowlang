@@ -1416,9 +1416,11 @@ impl Codebase {
         Ok(ns)
     }
 
-    /// A change by full id, `#prefix`, or the id of a patch that recorded it.
+    /// A change by its whole id, the first digits of that (with a `#` before them or without), or
+    /// the id of a patch that recorded it.
     pub async fn change_id(&self, r: &str) -> CbResult<String> {
-        let full = match r.strip_prefix('#') {
+        let digits = r.strip_prefix('#').or_else(|| (r.len() >= 4 && r.bytes().all(|b| b.is_ascii_hexdigit())).then_some(r));
+        let full = match digits {
             Some(p) => {
                 // A prefix of the hex, in any hash version the store may hold (sh1_ before a rehash, sh2_ after).
                 let mut keys: Vec<String> = vec![];

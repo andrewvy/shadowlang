@@ -1,7 +1,7 @@
 //! `shadow serve --db`: typed tables in SQLite, served by one server after another. Each
 //! migrates what the one before wrote, up through a migration and back down on rollback.
 
-use shadow_core::short_hash;
+use shadow_deploy::look::Look;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
@@ -170,7 +170,7 @@ async fn a_promote_ends_with_an_error_if_the_server_cannot_change_the_tables() {
     shadow(work, &["env", "create", "live", "--grant", "Db", "--route", "POST /l/:code=add", "--route", "GET /l/:code=get"]);
     shadow(work, &["promote", "live"]);
     let version = || json(&shadow(work, &["env", "show", "live", "--json"]))["ns"].as_str().unwrap().to_string();
-    let v1 = version();
+    let (v1, name) = (version(), |ns: &str| Look::default().version(ns));
     let s = Srv::of("live", work, &db);
     for code in ["x", "y"] {
         assert_eq!(s.post(&format!("/l/{code}"), "https://same").await, "true");
@@ -184,16 +184,16 @@ async fn a_promote_ends_with_an_error_if_the_server_cannot_change_the_tables() {
     let (code, said) = ends(&["promote", "live"]);
     let why = "table links: 2 rows have the same `url` as another row, and this version says that no two may";
     let end = format!(
-        "\n    rules: +unique on `url`\npromoted: live now serves {}\n  the server stays on {}: {why}\n  \
+        "\n    rules: +unique on `url`\n✓ live is now {}\n  the server stays on {}: {why}\n  \
          Once that is put right, it goes on by itself. To take the change back: shadow rollback live\n",
-        short_hash(&version()),
-        short_hash(&v1)
+        name(&version()),
+        name(&v1)
     );
     assert!(code == Some(1) && said.ends_with(&end), "{code:?} {said}");
     assert_eq!(json(&s.get("/l/x").await), serde_json::json!({ "url": "https://same", "hits": 0 }));
 
     // The tables never left the version that it goes back to.
-    assert_eq!(ends(&["rollback", "live"]), (Some(0), format!("rolled back live to {}\n", short_hash(&v1))));
+    assert_eq!(ends(&["rollback", "live"]), (Some(0), format!("✓ live is back on {}\n  - Add Plan and unique, change links\n", name(&v1))));
     let (code, said) = ends(&["forward", "live", "--json"]);
     assert_eq!((code, &json(&said)["stays"]), (Some(1), &serde_json::json!([{ "on": v1, "why": why }])));
     s.stop();

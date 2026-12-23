@@ -11,6 +11,7 @@ use shadow_core::ast::{Def, Type};
 use shadow_core::error::ShadowError;
 use shadow_core::{nested, short_hash};
 use shadow_deploy::env::PromoteOptions;
+use shadow_deploy::look::Look;
 use shadow_deploy::records::{Entries, Evidence};
 use shadow_deploy::review::{format_evidence, format_review};
 use shadow_deploy::tables::{self, Done};
@@ -319,7 +320,7 @@ pub async fn control(ws: &mut LspWorkspace, method: &str, p: &Value) -> R<Value>
             match ws.envs.promote(&env, &ns_hash, &me, opts).await {
                 Ok(r) => {
                     let done = Done { record: &r.record, got: r.changed().then_some(&r.evidence), since: &since };
-                    let message = [vec![r.did()], tables::lines(&*ws.store, done).await].concat().join("; ");
+                    let message = [vec![r.did(&Look::default())], tables::lines(&*ws.store, done).await].concat().join("; ");
                     Ok(json!({ "status": "promoted", "message": message, "text": format_evidence(&r.evidence) }))
                 }
                 Err(e) if e.code == "blocked" => {
@@ -349,7 +350,7 @@ pub async fn control(ws: &mut LspWorkspace, method: &str, p: &Value) -> R<Value>
                 Ok(r) => {
                     let got = tables::evidence(&*ws.store, &r).await?;
                     let done = Done { record: &r, got: got.as_ref(), since: &since };
-                    let did = format!("rolled back {env} to {}", short_hash(r.ns.as_deref().unwrap_or("")));
+                    let did = Look::default().done(&format!("{env} is back on {}", Look::default().version(r.ns.as_deref().unwrap_or_default())));
                     let message = [vec![did], tables::lines(&*ws.store, done).await].concat().join("; ");
                     Ok(json!({ "status": "rolledback", "message": message }))
                 }

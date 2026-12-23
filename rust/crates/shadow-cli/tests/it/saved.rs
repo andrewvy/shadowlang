@@ -76,14 +76,18 @@ async fn a_project_on_std_0_3_0_does_what_it_did_and_upgrades() {
     let iso = shadow(w, &["doc", "std.Date.iso"]);
     assert!(iso.contains("2026-12-20") && !iso.contains("another version"), "{iso}");
 
+    let brings = shadow(w, &["lib", "diff", "std"]);
+    assert!(brings.contains("\n  + Encode.Date\n") && brings.contains("\n  + Order.Date\n"), "{brings}");
     let up = shadow(w, &["lib", "upgrade", "std"]);
-    assert!(up.contains("shadowlang/std 0.3.0 -> 0.6.0") && up.contains("+ Encode.Date") && up.contains("+ Order.Date"), "{up}");
+    assert!(up.contains("shadowlang/std 0.3.0 -> 0.6.0") && up.contains("  + Crypto.PublicKey.parse, ") && up.contains(" more\n"), "{up}");
     // No type of std is another one than before, or every row with a date in it would have to migrate.
     assert!(up.contains("this is a minor change") && !up.contains("type changed"), "{up}");
-    assert!(up.contains("↻ shop.json") && up.contains("todo items.json"), "{up}");
+    let used = up.lines().find(|l| l.starts_with("    used by ")).unwrap_or_default();
+    assert!(used.contains("shop.json") && !used.contains("std."), "{up}");
+    assert!(up.contains("! items.json still uses the old version: `Sku` is opaque"), "{up}");
     std::fs::write(w.join("sku.shd"), "impl Encode<Sku> { fn encode(s: Sku): Text { sku.text(s) } }\n").unwrap();
     let edit = shadow(w, &["edit", "sku.shd"]);
-    assert!(edit.contains("↻ items.json") && !edit.contains("todo"), "{edit}");
+    assert!(edit.contains("used by items.json") && !edit.contains('!'), "{edit}");
     // What is live changes with the promotion, not before. Its rows are still read.
     assert_eq!(booking(w, r#""2026-11-30""#), old_form);
     let promoted = shadow(w, &["promote", "live"]);

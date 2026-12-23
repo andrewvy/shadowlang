@@ -4,6 +4,7 @@ use crate::live::Live;
 use serde_json::{Value, json};
 use shadow_core::short_hash;
 use shadow_deploy::env::PromoteOptions;
+use shadow_deploy::look::Look;
 use shadow_deploy::records::Evidence;
 use shadow_deploy::review::format_evidence;
 use shadow_deploy::tables::{self, Done};
@@ -78,7 +79,7 @@ async fn told(store: &dyn ObjectStore, done: Done<'_>, meanwhile: impl Future<Ou
     let after = tables::after(store, done, Duration::from_secs(600), |l| waits.lock().unwrap().push(l.to_string()));
     let (of, ()) = tokio::join!(after, meanwhile);
     let of = of.unwrap();
-    (of.lines.into_iter().chain(of.stays.map(|s| s.line())).collect(), waits.into_inner().unwrap())
+    (of.lines.into_iter().chain(of.stays.map(|s| s.line(&Look::default()))).collect(), waits.into_inner().unwrap())
 }
 
 #[tokio::test(start_paused = true)]
@@ -97,7 +98,7 @@ async fn a_promotion_waits_for_what_a_server_makes_of_the_tables() {
     let since = iso_now();
     let p = live.envs.promote("live", &v2, "agent:a", PromoteOptions::default()).await.unwrap_or_else(|e| panic!("{}", e.to_json()));
     let promoted = || Done { record: &p.record, got: Some(&p.evidence), since: &since };
-    let (on, to) = (short_hash(&v1), format!("Note ({})", short_hash(&new)));
+    let (on, to) = (Look::default().version(&v1), format!("Note ({})", short_hash(&new)));
     let soon = |s: u64| tokio::time::sleep(Duration::from_secs(s));
 
     // Nobody serves it.

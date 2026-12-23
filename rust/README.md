@@ -62,8 +62,8 @@ bucket: those parts are left out with `cfg(target_family = "wasm")`. CI lints th
 
 ### Running `shadow` fast in scripts
 
-- `shadow edit a.shd b.shd docs/intro.md` makes one edit per file, in order, in one process:
-  ending where running `shadow edit` once per file ends, without starting a
+- `shadow save a.shd b.shd docs/intro.md` makes one edit per file, in order, in one process:
+  ending where running `shadow save` once per file ends, without starting a
   process and loading the workspace each time. The first file that fails stops it (the files
   before it stay saved). `libs/test.sh` loads its files this way.
 - `SHADOW_TIMING=1` prints where a command's time went to stderr: process start and opening the

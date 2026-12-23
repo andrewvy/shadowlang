@@ -377,7 +377,7 @@ async fn one_table_under_two_names_is_not_promoted() {
     assert_eq!(
         evidence.blocked,
         [
-            "table archive: `archive` and `links` are names of one table here, so what one writes the others read; save the one that should be a new, empty table again (`shadow view links | shadow edit -`), or delete the one that isn't used"
+            "table archive: `archive` and `links` are names of one table here, so what one writes the others read; save the one that should be a new, empty table again (`shadow view links | shadow save -`), or delete the one that isn't used"
         ]
     );
 }

@@ -4,6 +4,7 @@
 use crate::common::client;
 use crate::join::{World, port};
 use serde_json::{Value, json};
+use shadow_deploy::look::Look;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -116,8 +117,9 @@ async fn a_server_is_added_over_ssh_with_the_key_of_its_secrets() {
 
     // Everyone who has the project sees what runs.
     let (_, listed) = run(&["ls"]);
-    let runs = shadow_core::short_hash(json_of(&w, &["env", "show", "prod"])["ns"].as_str().unwrap());
-    assert_eq!(listed.split_whitespace().collect::<Vec<_>>(), ["web1", "prod", &runs, at]);
+    let ns = json_of(&w, &["env", "show", "prod"])["ns"].clone();
+    let runs = Look::default().version(ns.as_str().unwrap());
+    assert_eq!(listed.split_whitespace().collect::<Vec<_>>().join(" "), format!("web1 prod {runs} {at}"));
     let all: Value = serde_json::from_str(&run(&["ls", "--json"]).1).unwrap();
     assert_eq!((&all[0]["name"], &all[0]["running"], &all[0]["shared"]), (&json!("web1"), &json!(true), &json!(false)));
 

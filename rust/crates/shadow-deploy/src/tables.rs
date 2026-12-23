@@ -3,6 +3,7 @@
 //! and goes on with the version before ([`shadow_runtime::tablecheck::SqlState`]).
 
 use crate::Result;
+use crate::look::Look;
 use crate::records::{EnvRecord, Evidence};
 use serde_json::Value;
 use shadow_core::{nested, short_hash};
@@ -47,8 +48,8 @@ pub struct Stays {
 pub const NOT_CHANGED: &str = "its tables couldn't be changed, its log says why";
 
 impl Stays {
-    pub fn line(&self) -> String {
-        let on = self.on.as_deref().map_or("serves nothing yet".into(), |on| format!("stays on {}", short_hash(on)));
+    pub fn line(&self, look: &Look) -> String {
+        let on = self.on.as_deref().map_or("serves nothing yet".into(), |on| format!("stays on {}", look.version(on)));
         format!("the server {on}: {}", self.why)
     }
 }
@@ -120,7 +121,7 @@ pub async fn after(store: &dyn ObjectStore, d: Done<'_>, patience: Duration, say
 /// agent's tool.
 pub async fn lines(store: &dyn ObjectStore, d: Done<'_>) -> Vec<String> {
     let of = after(store, d, AGAIN, |_| ()).await.unwrap_or_default();
-    let stays = of.stays.map(|s| format!("{}. Once that is put right, it goes on by itself.", s.line()));
+    let stays = of.stays.map(|s| format!("{}. Once that is put right, it goes on by itself.", s.line(&Look::default())));
     of.lines.into_iter().chain(stays).collect()
 }
 

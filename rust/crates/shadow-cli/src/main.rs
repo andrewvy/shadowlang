@@ -18,13 +18,14 @@ mod requestcli;
 mod servers;
 mod standing;
 mod storecli;
+mod term;
 mod typed;
 mod vault;
 mod workspace;
 
 use admin::{Landed, RuleFlags, env_rule, key_for, list_pending_trust, load_pending_trust, parse_ttl, sign_and_land, trust_init};
 use approve::Change;
-use format::{describe_algorithms, describe_trust, format_changes, format_edit, format_evidence, format_held, format_review, lint_table, pad};
+use format::{describe_algorithms, describe_trust, format_changes, format_edit, format_evidence, format_held, format_review, lint_table};
 use hublink::count;
 use serde_json::{Map, Value, json};
 use shadow_codebase::fix::{FixOptions, line_diff};
@@ -35,6 +36,7 @@ use shadow_core::{FsStore, check_object, nested, short_hash};
 use shadow_deploy::comments::{self, About};
 use shadow_deploy::env::PromoteOptions;
 use shadow_deploy::keys::expand_home;
+use shadow_deploy::look::{Look, pad};
 use shadow_deploy::records::{EnvRecord, Evidence, adoption_of};
 use shadow_deploy::renew;
 use shadow_deploy::tables::{self, Done};
@@ -44,11 +46,13 @@ use shadow_deploy::{Sign, SshKeygenSigner};
 use shadow_lang::core::table_library;
 use shadow_lang::diagnostics::{RenderOpts, close_matches, diagnostic_json, explain, explain_index, render_all, render_warnings};
 use shadow_lang::lint::{GROUPS, Level, LintConfig, check_lint_name};
+use shadow_tools::workbench::{Diag, SaveOptions, SaveResult, is_workbench, save_workbench, split_doc};
 use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use term::{look, stderr_color, stdout_color};
 use workspace::{
     DEV_ENV, R, Workspace, err, err_help, human_keys, human_signer, init_workspace, open_data_store, open_workspace, open_workspace_with, remember_trust_root,
     workspace_root, write_config,
@@ -63,13 +67,14 @@ Start
   shadow doc <name>                   what a function, type or module is for
 
 Write
-  shadow edit <file>                  add or replace what the file defines
+  shadow save <file>                  add or change what the file defines
   shadow ls [text]                    what there is
   shadow find <query>                 by name, type (": Text -> Int") or effect ("!Net")
   shadow view <name>                  its source
   shadow scratch <name> --out <file>  its source in a file; change that, then `shadow save <file>`
   shadow run <name> [args]            run a function
   shadow test                         run the tests
+  shadow log                          what changed, and which version each environment has
 
 Serve
   shadow env set dev --route "GET /hello/:name=hello"    which function answers an address
@@ -89,11 +94,11 @@ shadow help all                       every command"#;
 const HELP: &str = "Codebase
   shadow init [--no-dev] [--no-std]         create a workspace in ./.shadow (or $SHADOW_HOME), and an
               [--no-agents]                 AGENTS.md that tells coding agents how to work in it
-  shadow edit <file|-> [--intent ..] [--base <ns>]   add or replace the definitions in a file
-                                            (a Markdown file, docs/intro.md, is the guide `intro`;
-                                            README.md is the front page)
-  shadow edit <file> <file>...              one edit per file, in order, in one process
-  shadow edit <file> --promote[=<env>]      then run the tests and promote the branch (to dev, or <env>)
+  shadow save <file|-> [--intent ..] [--base <version>]   add or change what a file defines (a Markdown file,
+                                            docs/intro.md, is the guide `intro`; README.md is the front page)
+  shadow save <file> <file>...              one change per file, in order, in one process
+  shadow save <file> --promote[=<env>]      then run the tests and promote the branch (to dev, or <env>)
+  shadow edit <file>                        the same as save
   shadow rename <old> <new> | delete <name>
   shadow ls [<text>] [--long]               the names, or only those whose name or type has the text; a long
                                             list leaves types and hashes out unless --long
@@ -103,8 +108,7 @@ const HELP: &str = "Codebase
   shadow scratch <name>.. [--out <file>]    the source of these in one file, to change and save again; or of
                  [--find <query>]           what a query finds, or of a name and everything that uses it
                  [--callers <name>]
-  shadow save <file>                        save what you changed in such a file
-  shadow doc [--list]                       the README and guides (a README.md saved with `shadow edit`)
+  shadow doc [--list]                       the README and guides (a README.md saved with `shadow save`)
   shadow doc <name> [--md]                  a definition's, built-in's, namespace's or library's docs
   shadow guide [words..]                    what the language's guide says about them; alone, its topics
   shadow doc --check                        stale docs and links whose target is gone
@@ -117,14 +121,20 @@ const HELP: &str = "Codebase
                                             args: Text as written, others JSON; prints the answer (a Result's
                                             Ok; an Err fails the command)
   shadow test                               run tests, cached by hash
+
+Changes and branches
+  A version goes by its name (keen-meadow), by the first digits of its hash, or by a branch or an
+  environment that has it. A change goes by its id, or by the version it made.
+  shadow log [branch] [--limit 20]          a branch's changes, newest first, and which of them each environment has
+  shadow changes [branch] [--limit 20]      what each of them changed, their ids, and the conflicts the branch holds
   shadow branches [--on main]               what each branch has now, and how far that is ahead of main or behind it
-  shadow log | fork <from> <to> | merge <from> [into]   merge adds the changes <from> has to [into]
-  shadow changes [branch] [--limit 20]      a branch's changes, newest first, and the conflicts it holds
+  shadow fork [<from>] <new>                a new branch, from main or another one; `--on <new>` works on it
+  shadow merge <from> [into]                add the changes <from> has to main, or to another branch
   shadow pick <change> [--into main]        add a change, and what it depends on, to a branch, or bring
                                             back one that was backed out there
   shadow back-out <change> [--on main] [--with-dependents]   take one change back; later work stays. This
                                             is a change too, which a request can offer
-  shadow diff <nsA|branch> <nsB|branch>
+  shadow diff <version> <version>           what is different between two
 
 Requests
   What waits for someone: a branch's changes offered for merging (its id is a number), a change to an
@@ -299,7 +309,7 @@ fn help_for(cmd: &str) -> Option<String> {
     for l in HELP.lines() {
         if let Some(entry) = l.strip_prefix("  shadow ") {
             // One entry may hold several commands: `shadow view <name> | deps <name>`.
-            on = entry.split(" | ").any(|c| c.split_whitespace().next() == Some(cmd));
+            on = entry.split(" | ").filter_map(|c| c.split_whitespace().next()).any(|c| c == cmd || (cmd == "edit" && c == "save"));
         } else if !l.starts_with("   ") {
             on = false;
         }
@@ -468,11 +478,11 @@ const USAGE: &[(&str, &[&str], usize)] = &[
     ("pack", &["<name>"], 1),
     ("run", &["<name>", "[args..]"], 1),
     ("call", &["<env>", "<function>", "[args..]"], 2),
-    ("fork", &["<from>", "<to>"], 2),
+    ("fork", &["[from]", "<new>"], 1),
     ("merge", &["<from>", "[into]"], 1),
     ("pick", &["<change>"], 1),
     ("back-out", &["<change>"], 1),
-    ("diff", &["<nsA|branch>", "<nsB|branch>"], 2),
+    ("diff", &["<version>", "<version>"], 2),
     ("request", &["open|ls|show|comment|ask|looks-good|approve|revise|merge|reject|close|reopen", "<id>"], 0),
     ("env", &["ls|create|set|show|rm|finish", "<env>"], 0),
     ("secret", &["keygen|set|ls|rm", "<env>", "[name]"], 2),
@@ -485,7 +495,7 @@ const USAGE: &[(&str, &[&str], usize)] = &[
     ("jobs", &["[env]|retry|drop"], 0),
     ("workflows", &["[env]|cancel"], 0),
     ("find", &["<query>"], 1),
-    ("save", &["<file>"], 1),
+    ("save", &["<file>.."], 1),
     ("store", &["serve|token|verify|rehash|upgrade|repack|info"], 1),
     ("hub", &["login|logout|me|sessions|project|use|open|token|org|registry|bucket|server|join|serve|check|operator|plan|invite|fly"], 0),
     ("trust", &["init|show|pending|sign|add-key|revoke|env|branch|hub|algorithms"], 1),
@@ -541,14 +551,6 @@ fn usage_error(cmd: &str, have: usize) -> Box<ShadowError> {
     e.notes.push(format!("usage: shadow {cmd} {}", args.join(" ")));
     e.help.push(Help::msg(format!("`shadow help {cmd}` says what it does")));
     Box::new(e)
-}
-
-fn stdout_color() -> bool {
-    std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
-}
-
-pub(crate) fn stderr_color() -> bool {
-    std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none()
 }
 
 /// Stack for the thread that runs the CLI and for the runtime's workers, which recurse over code.
@@ -816,7 +818,7 @@ async fn main_inner(argv: &[String]) -> R<u8> {
                 String::new(),
                 "next:".into(),
                 "  write app.shd: fn hello(name: Text): Text { \"Hello, ${name}!\" }".into(),
-                "  shadow edit app.shd                                   add it to main".into(),
+                "  shadow save app.shd                                   add it to main".into(),
                 format!("  shadow env set {DEV_ENV} --route \"GET /hello/:name=hello\"   let it answer an address"),
                 format!("  shadow promote                                        put main on {DEV_ENV}"),
                 "  shadow serve                                          and open http://localhost:8080/hello/you".into(),
@@ -833,7 +835,7 @@ async fn main_inner(argv: &[String]) -> R<u8> {
         if !workspace_root().exists() {
             let init = init_workspace(None, true, true).await?;
             notice = Some(format!(
-                "Created an empty Shadowlang store at {}, with the standard library pinned as std. Load code into it with: shadow edit examples/app.shd (with SHADOW_HOME set to that folder), or set shadowlang.home to an existing store.",
+                "Created an empty Shadowlang store at {}, with the standard library pinned as std. Load code into it with: shadow save examples/app.shd (with SHADOW_HOME set to that folder), or set shadowlang.home to an existing store.",
                 init.ws.root.display()
             ));
         }
@@ -988,8 +990,9 @@ fn add_agents_file(store: &Path) -> R<bool> {
     Ok(wrote)
 }
 
-async fn ns_of(ws: &mut Workspace, r: &str) -> R<NsMap> {
-    let h = ws.envs.cb.ns_hash_of(r).await?;
+/// The names of a version: a branch's, an environment's, or one by what it is called.
+async fn ns_of(ws: &mut Workspace, version: &str) -> R<NsMap> {
+    let (h, _) = ws.envs.version_of(version).await?;
     ws.envs.cb.get_ns(&h).await
 }
 
@@ -1044,18 +1047,36 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
     // `shadow lib --allow` names effects and `shadow trust --allow` algorithms, not lints.
     let levels: &[_] = if matches!(cmd, "lib" | "trust") { &[] } else { &a.lint_flags };
     let lints = merge_lint_config(ws.config.get("lints"), levels)?;
-    let color = stderr_color();
+    let (color, look) = (stderr_color(), look(ws));
     match cmd {
-        "edit" => {
-            // Several files are several edits, in order, as if `shadow edit` ran once for each
+        "edit" | "save" => {
+            // Several files are several edits, in order, as if the command ran once for each
             // (one process: the codebase stays loaded between them). The first that fails stops it.
             let files: Vec<&str> = if pos.len() > 1 { pos[1..].iter().map(String::as_str).collect() } else { vec!["-"] };
             if files.len() > 1 && (files.contains(&"-") || a.flag("intent").is_some() || a.flag("base").is_some()) {
                 return Err(err("usage", "with several files, each is its own edit: no `-`, --intent or --base"));
             }
-            let mut results = vec![];
+            let base = match a.flag("base") {
+                Some(version) => Some(ws.envs.version_of(version).await?.0),
+                None => None,
+            };
+            let (mut results, mut branch) = (vec![], branch);
             for file in files.iter().copied() {
                 let source = read_source(file)?;
+                // What `shadow scratch` wrote says which versions it was changed from.
+                if cmd == "save" && is_workbench(&source) {
+                    let saved = save_scratch(ws, a, file, &source, lints.clone()).await?;
+                    if json && files.len() > 1 && saved.done {
+                        results.push(saved.data);
+                    } else {
+                        out(json, &saved.said, saved.data);
+                    }
+                    if !saved.done {
+                        return Ok(1);
+                    }
+                    branch = saved.branch;
+                    continue;
+                }
                 // A Markdown file is a guide, named by its file: `docs/intro.md` is `intro`, and
                 // `README.md` (any case) is the branch's README, its front page.
                 let guide = file
@@ -1079,7 +1100,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                     guides: guide.iter().map(|g| (g.clone(), source.clone())).collect(),
                     author: ws.identity.clone(),
                     intent: a.flag("intent").unwrap_or_default().to_string(),
-                    base: a.flag("base").map(str::to_string),
+                    base: base.clone(),
                     lints: Some(lints.clone()),
                     assets: asset_files(&source, file),
                     ..Default::default()
@@ -1092,7 +1113,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                 if json && files.len() > 1 {
                     results.push(data);
                 } else {
-                    out(json, &format_edit(&r), data);
+                    out(json, &format_edit(&mut ws.envs.cb, &look, &branch, label(file), &r).await?, data);
                 }
                 if !json && !r.warnings.is_empty() {
                     let ro = RenderOpts { color, ..ro };
@@ -1107,6 +1128,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                 let env = a.flag("promote").filter(|e| *e != "true").unwrap_or(DEV_ENV);
                 let mut flags = a.flags.clone();
                 flags.remove("promote");
+                flags.insert("on".into(), vec![branch]);
                 let promote = Args { pos: vec!["promote".into(), env.into()], flags, bare: vec![], lint_flags: a.lint_flags.clone() };
                 return Box::pin(command(ws, "promote", &promote, json)).await;
             }
@@ -1122,7 +1144,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                 ..Default::default()
             };
             let r = ws.envs.cb.edit(&branch, &req).await?;
-            out(json, &format_edit(&r), to_v(&r));
+            out(json, &format_edit(&mut ws.envs.cb, &look, &branch, "this", &r).await?, to_v(&r));
             Ok(0)
         }
         "delete" => {
@@ -1133,7 +1155,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                 ..Default::default()
             };
             let r = ws.envs.cb.edit(&branch, &req).await?;
-            out(json, &format_edit(&r), to_v(&r));
+            out(json, &format_edit(&mut ws.envs.cb, &look, &branch, "this", &r).await?, to_v(&r));
             Ok(0)
         }
         "ls" => {
@@ -1203,43 +1225,37 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             out(json, &if lines.is_empty() { "(no tests)".into() } else { lines.join("\n") }, to_v(&r));
             Ok(if r.iter().all(|t| t.pass) { 0 } else { 1 })
         }
-        "log" => {
-            let limit = a.flag("limit").and_then(|l| l.parse().ok()).unwrap_or(20);
-            let r = ws.envs.cb.log(&branch, limit).await?;
-            let lines: Vec<String> = r
-                .iter()
-                .map(|l| {
-                    let n = l.patch.ops.len();
-                    format!("{}  {}  {}  {}  ({n} op{})", short_hash(&l.hash), l.patch.time, l.patch.author, l.patch.intent, if n == 1 { "" } else { "s" })
-                })
-                .collect();
-            out(json, &if lines.is_empty() { "(empty)".into() } else { lines.join("\n") }, to_v(&r));
-            Ok(0)
-        }
+        "log" => standing::log(ws, pos.get(1).unwrap_or(&branch), limit(a), json).await,
         "branches" => standing::branches(ws, a.flag("on"), json).await,
         "fork" => {
-            let ptr = ws.envs.cb.fork(p(1), p(2)).await?;
-            out(json, &format!("forked {} -> {} at {}", p(1), p(2), short_hash(&ptr.ns)), to_v(&ptr));
+            let (from, new) = if pos.len() > 2 { (p(1), p(2)) } else { ("main", p(1)) };
+            let ptr = ws.envs.cb.fork(from, new).await?;
+            let made = look.done(&format!("Made {new} from {from}, at {}", look.version(&ptr.ns)));
+            out(json, &format!("{made}\n  {}", look.dim(&format!("--on {new} works on it"))), to_v(&ptr));
             Ok(0)
         }
         "merge" | "pick" | "back-out" => {
             let who = ws.identity.clone();
-            let (r, target) = match cmd {
+            let (r, target, what) = match cmd {
                 "merge" => {
                     let into = pos.get(2).map(String::as_str).unwrap_or("main");
-                    (ws.envs.cb.merge(p(1), into, &who).await?, into.to_string())
+                    (ws.envs.cb.merge(p(1), into, &who).await?, into.to_string(), p(1))
                 }
                 "pick" => {
                     let into = a.flag("into").unwrap_or(&branch).to_string();
-                    (ws.envs.cb.pick(p(1), &into, &who).await?, into)
+                    let change = ws.envs.change_meant(p(1)).await?;
+                    (ws.envs.cb.pick(&change, &into, &who).await?, into, "that change")
                 }
-                _ => (ws.envs.cb.back_out(p(1), &branch, a.on("with-dependents"), &who).await?, branch.clone()),
+                _ => {
+                    let change = ws.envs.change_meant(p(1)).await?;
+                    (ws.envs.cb.back_out(&change, &branch, a.on("with-dependents"), &who).await?, branch.clone(), "that")
+                }
             };
             let held = ws.envs.cb.held(&target).await?;
-            let mut text = format_edit(&r);
+            let mut text = format_edit(&mut ws.envs.cb, &look, &target, what, &r).await?;
             if !held.is_empty() {
-                text.push('\n');
-                text.push_str(&format_held(&mut ws.envs.cb, &held).await?);
+                text.push_str("\n\n");
+                text.push_str(&format_held(&mut ws.envs.cb, &look, &held).await?);
             }
             let mut v = to_v(&r);
             if let Some(o) = v.as_object_mut() {
@@ -1249,31 +1265,12 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             Ok(0)
         }
         "changes" => {
-            let b = pos.get(1).cloned().unwrap_or_else(|| branch.clone());
-            let limit = a.flag("limit").and_then(|l| l.parse().ok()).unwrap_or(20);
-            let list = ws.envs.cb.changes(&b, limit).await?;
-            let text = format_changes(&mut ws.envs.cb, &list).await?;
+            let list = ws.envs.cb.changes(pos.get(1).unwrap_or(&branch), limit(a)).await?;
+            let text = format_changes(&mut ws.envs.cb, &look, &list).await?;
             out(json, &text, to_v(&list));
             Ok(0)
         }
-        "diff" => {
-            let x = ns_of(ws, p(1)).await?;
-            let y = ns_of(ws, p(2)).await?;
-            let mut names: Vec<&String> = x.keys().chain(y.keys()).collect::<indexmap::IndexSet<_>>().into_iter().collect();
-            names.sort_by(|a, b| shadow_core::hash::utf16_cmp(a, b));
-            let mut rows = vec![];
-            for n in names {
-                match (x.get(n), y.get(n)) {
-                    (a1, b1) if a1 == b1 => {}
-                    (None, _) => rows.push(format!("+ {n}")),
-                    (_, None) => rows.push(format!("- {n}")),
-                    (Some(a1), Some(b1)) => rows.push(format!("~ {n}  {} -> {}", short_hash(a1), short_hash(b1))),
-                }
-            }
-            rows.extend(ws.envs.cb.list_ops(&x, &y).await?.iter().map(|op| op.line()));
-            out(json, &if rows.is_empty() { "(identical)".into() } else { rows.join("\n") }, json!(rows));
-            Ok(0)
-        }
+        "diff" => diff_command(ws, &look, p(1), p(2), json).await,
         "env" => env_command(ws, a, json).await,
         "secret" => secret_command(ws, a, json).await,
         "check" | "promote" | "forward" => {
@@ -1327,7 +1324,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                     let data = json!({ "record": to_v(&r.record), "evidence": to_v(&r.evidence), "evidenceHash": r.evidence_hash });
                     let evidence = if r.changed() { format!("{}\n", format_evidence(&r.evidence)) } else { String::new() };
                     let done = Done { record: &r.record, got: r.changed().then_some(&r.evidence), since: &since };
-                    Ok(servers::tell(ws, json, &format!("{evidence}{}{notified}", r.did()), data, done, servers::RUNS).await)
+                    Ok(servers::tell(ws, json, &format!("{evidence}{}{notified}", r.did(&look)), data, done, servers::RUNS).await)
                 }
                 Err(e) if e.code == "blocked" => {
                     let h = e.detail.get("evidence").and_then(Value::as_str).unwrap_or("").to_string();
@@ -1361,9 +1358,13 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                 Ok(r) => {
                     let notified = notify_servers(a.flag("notify")).await;
                     let evidence = tables::evidence(&*ws.store, &r).await.unwrap_or_default();
-                    let to = short_hash(r.ns.as_deref().unwrap_or(""));
+                    let ns = r.ns.as_deref().unwrap_or_default();
+                    let mut lines = vec![look.done(&format!("{} is back on {}", p(1), look.bold_version(ns)))];
+                    if !json && let Some((_, gone)) = ws.envs.way(r.rolled_back.last().map(String::as_str), ns).await {
+                        lines.extend(format::titles(&look, '-', &gone));
+                    }
                     let done = Done { record: &r, got: evidence.as_ref(), since: &since };
-                    Ok(servers::tell(ws, json, &format!("rolled back {} to {to}{notified}", p(1)), to_v(&r), done, servers::RUNS).await)
+                    Ok(servers::tell(ws, json, &(lines.join("\n") + &notified), to_v(&r), done, servers::RUNS).await)
                 }
                 Err(e) => Err(e),
             }
@@ -1383,7 +1384,6 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
         "doc" => doc_command(ws, a, json, &branch).await,
         "lib" => libcli::lib_command(ws, a, json, &branch).await,
         "scratch" => scratch_command(ws, a, json, &branch).await,
-        "save" => save_command(ws, a, json, lints).await,
         "requests" => requestcli::list(ws, a, p(1), json).await,
         "approve" => approve_command(ws, a, p(1), json).await,
         verb @ ("comment" | "reject" | "reopen") => {
@@ -1412,6 +1412,36 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
         "agent" => agent_command(ws, a, json).await,
         _ => Err(err_help("usage", format!("unknown command `{cmd}`"), "S0802", &["`shadow help` lists the commands"])),
     }
+}
+
+/// How many changes `log` and `changes` list.
+fn limit(a: &Args) -> usize {
+    a.flag("limit").and_then(|l| l.parse().ok()).unwrap_or(20)
+}
+
+/// The names that differ between two versions: of branches, of environments, or by what they are
+/// called.
+async fn diff_command(ws: &mut Workspace, look: &Look, from: &str, to: &str, json: bool) -> R<u8> {
+    let (x, y) = (ns_of(ws, from).await?, ns_of(ws, to).await?);
+    let mut names: Vec<&String> = x.keys().chain(y.keys()).collect::<indexmap::IndexSet<_>>().into_iter().collect();
+    names.sort_by(|a, b| shadow_core::hash::utf16_cmp(a, b));
+    let (mut rows, mut lines) = (vec![], vec![]);
+    for n in names {
+        let (sign, hashes) = match (x.get(n), y.get(n)) {
+            (a, b) if a == b => continue,
+            (None, _) => ('+', String::new()),
+            (_, None) => ('-', String::new()),
+            (Some(a), Some(b)) => ('~', format!("  {} -> {}", short_hash(a), short_hash(b))),
+        };
+        rows.push(format!("{sign} {n}{hashes}"));
+        lines.push(look.signed(sign, n));
+    }
+    for op in ws.envs.cb.list_ops(&x, &y).await? {
+        rows.push(op.line());
+        lines.push(op.line());
+    }
+    out(json, &if lines.is_empty() { format!("{from} and {to} have the same code") } else { lines.join("\n") }, json!(rows));
+    Ok(0)
 }
 
 async fn fix_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str, lints: LintConfig) -> R<u8> {
@@ -1579,7 +1609,7 @@ async fn lint_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str, li
             if !denied.is_empty() {
                 let n = denied.len();
                 text.push(format!(
-                    "error: {n} lint error{} (set to deny): `shadow edit {file}` will refuse this file until {} fixed",
+                    "error: {n} lint error{} (set to deny): `shadow save {file}` will refuse this file until {} fixed",
                     if n == 1 { "" } else { "s" },
                     if n == 1 { "it is" } else { "they are" }
                 ));
@@ -2091,7 +2121,7 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
                 on.extend(standing::of(ws, &name, a.flag("on")).await?);
                 on.extend(servers::of(ws, &r).await);
             }
-            out(json, &env_show(&name, &r, on, rule.as_ref(), &routed, &responds, a.on("routes")), to_v(&r));
+            out(json, &env_show(&look(ws), &name, &r, on, rule.as_ref(), &routed, &responds, a.on("routes")), to_v(&r));
         }
         "ls" | "" => return standing::environments(ws, a.flag("on"), json).await,
         "finish" => {
@@ -2109,12 +2139,13 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
                 r => r?,
             };
             adopt_env_key(ws, &r);
-            let version = r.ns.as_deref().map(short_hash).unwrap_or_default();
-            let did = match kind.as_str() {
-                "promote" => format!("promoted: {name} now serves {version}"),
-                "rollback" => format!("rolled back {name} to {version}"),
-                _ => format!("updated {name}, as {id} asked for"),
-            };
+            let look = look(ws);
+            let version = look.bold_version(r.ns.as_deref().unwrap_or_default());
+            let did = look.done(&match kind.as_str() {
+                "promote" => format!("{name} is now {version}"),
+                "rollback" => format!("{name} is back on {version}"),
+                _ => format!("{name} has the change"),
+            });
             let (got, says) = match kind.as_str() {
                 "configure" => (None, servers::HAS),
                 _ => (tables::evidence(&*ws.store, &r).await.unwrap_or_default(), servers::RUNS),
@@ -2126,12 +2157,10 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
                 return Err(usage_error("env", 2));
             }
             let r = ws.envs.remove(&name, &who, a.on("force")).await?;
-            let served = r.ns.as_deref().map(|ns| format!(" (it served {})", short_hash(ns))).unwrap_or_default();
-            out(
-                json,
-                &format!("deleted {name}{served}. Its data under data/{name}/ is kept: an environment created as {name} again starts with it."),
-                to_v(&r),
-            );
+            let look = look(ws);
+            let served = r.ns.as_deref().map(|ns| format!(", which served {}", look.version(ns))).unwrap_or_default();
+            let kept = look.dim(&format!("  Its data stays in data/{name}/: an environment made as {name} again starts with it."));
+            out(json, &format!("{}\n{kept}", look.done(&format!("Deleted {name}{served}"))), to_v(&r));
         }
         _ => return Err(err("usage", "env create|set|show|ls|rm|finish")),
     }
@@ -2166,6 +2195,7 @@ fn names_only(rows: &[(&str, &str)]) -> String {
 
 #[allow(clippy::too_many_arguments)]
 fn env_show(
+    look: &Look,
     name: &str,
     r: &EnvRecord,
     on: Vec<String>,
@@ -2175,8 +2205,8 @@ fn env_show(
     all_routes: bool,
 ) -> String {
     let through = |k: &str| responds.iter().find(|x| x.route == k).map(|x| format!("  answers through {}", x.impls.join(", "))).unwrap_or_default();
-    let serves = r.ns.as_deref().map_or("nothing yet".into(), short_hash);
-    let mut lines = vec![format!("{name}  {serves}  last changed by {}", handle(&r.signer))];
+    let serves = r.ns.as_deref().map_or("nothing yet".into(), |ns| look.version(ns));
+    let mut lines = vec![format!("{}  {serves}  {}", look.bold(name), look.dim(&format!("last changed by {}", look.who(&r.signer))))];
     lines.extend(on.iter().map(|on| format!("  {on}")));
     lines.push(match rule {
         Some(ru) => format!("  strict: approve {}, {}, rollback by {}", ru.asks(), shadow_deploy::util::people(ru.min), ru.rollback),
@@ -2193,11 +2223,7 @@ fn env_show(
             None if k == shadow_runtime::router::ROUTER => "router".to_string(),
             None => k.clone(),
         };
-        lines.push(format!(
-            "  {shown} -> {v}{}{}",
-            r.entries.get(k).map(|h| format!("  {}", short_hash(h))).unwrap_or_else(|| "  (staged: live at the next promote)".into()),
-            through(k)
-        ));
+        lines.push(format!("  {shown} -> {v}{}{}", if r.entries.contains_key(k) { "" } else { "  (staged: live at the next promote)" }, through(k)));
     }
     let from_router = |k: &str| routed.iter().find(|x| x.route == k && r.config.routes.get(shadow_runtime::router::ROUTER) == Some(&x.router));
     let live = r.entries.keys().filter(|k| !r.config.routes.contains_key(*k) && from_router(k).is_some()).count();
@@ -2205,7 +2231,7 @@ fn env_show(
     if counted {
         lines.push(format!("  {live} routes from the router: `shadow env show {name} --routes` lists what runs for each"));
     }
-    for (k, h) in &r.entries {
+    for k in r.entries.keys() {
         if r.config.routes.contains_key(k) || (counted && from_router(k).is_some()) {
             continue;
         }
@@ -2216,9 +2242,9 @@ fn env_show(
                 } else {
                     "  (staged removal: its router is gone at the next promote)"
                 };
-                lines.push(format!("  {k}  {}  {}{}{gone}", short_hash(h), x.describe(), through(k)));
+                lines.push(format!("  {k}  {}{}{gone}", x.describe(), through(k)));
             }
-            None => lines.push(format!("  {k}  {}  (staged removal: gone at the next promote)", short_hash(h))),
+            None => lines.push(format!("  {k}  (staged removal: gone at the next promote)")),
         }
     }
     // Secrets by name: where each may go and who sealed it, never a value.
@@ -2226,13 +2252,16 @@ fn env_show(
         lines.push(format!("  secrets sealed to X-Wing key {}", shadow_deploy::secrets::key_fingerprint(&pk)));
     }
     for (n, s) in shadow_deploy::secrets::refs_of(r) {
-        lines.push(format!("  secret {n}  {}  for {}  set by {}", short_hash(&s.hash), s.allowed.join(", "), handle(&s.by)));
+        lines.push(format!("  secret {n}  for {}  set by {}", s.allowed.join(", "), look.who(&s.by)));
     }
-    let hist: Vec<String> = r.history.iter().map(|h| short_hash(h)).collect();
-    lines.push(format!("  rollback window: {}", if hist.is_empty() { "(none)".into() } else { hist.join(", ") }));
-    if !r.rolled_back.is_empty() {
-        let left: Vec<String> = r.rolled_back.iter().map(|h| short_hash(h)).collect();
-        lines.push(format!("  rolled back from: {}  (shadow forward {name})", left.join(", ")));
+    // The one before first, as `shadow rollback` goes back to that.
+    let earlier: Vec<String> = r.history.iter().rev().map(|h| look.version(h)).collect();
+    if !earlier.is_empty() {
+        lines.push(format!("  can go back to {}  {}", look.names(&earlier, 17), look.dim(&format!("(shadow rollback {name})"))));
+    }
+    let left: Vec<String> = r.rolled_back.iter().rev().map(|h| look.version(h)).collect();
+    if !left.is_empty() {
+        lines.push(format!("  was rolled back from {}  {}", look.names(&left, 23), look.dim(&format!("(shadow forward {name})"))));
     }
     lines.join("\n")
 }
@@ -2465,7 +2494,7 @@ async fn doc_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str) -> 
     if let Some(env) = a.flag("app") {
         // What an environment serves: its routes, schedules and tables.
         let app = shadow_tools::appdocs::app_docs(&mut ws.envs, env, &map).await?;
-        let mut lines = vec![format!("{env} #{} serves {}", app.seq, short_hash(&app.ns))];
+        let mut lines = vec![format!("{env} #{} serves {}", app.seq, term::version(&app.ns))];
         if !app.routes.is_empty() {
             lines.push(String::new());
             for r in &app.routes {
@@ -2636,10 +2665,15 @@ async fn scratch_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
     Ok(0)
 }
 
-async fn save_command(ws: &mut Workspace, a: &Args, json: bool, lints: LintConfig) -> R<u8> {
-    use shadow_tools::workbench::{SaveOptions, SaveResult, save_workbench};
-    let Some(file) = a.pos.get(1) else { return Err(err("usage", "shadow save <file>")) };
-    let text = std::fs::read_to_string(file).map_err(|e| err("io", format!("{file}: {e}")))?;
+/// What came of saving a file that `shadow scratch` wrote.
+struct Scratch {
+    done: bool,
+    branch: String,
+    said: String,
+    data: Value,
+}
+
+async fn save_scratch(ws: &mut Workspace, a: &Args, file: &str, text: &str, lints: LintConfig) -> R<Scratch> {
     let opts = SaveOptions {
         branch: a.flag("on").map(str::to_string),
         author: ws.identity.clone(),
@@ -2647,22 +2681,28 @@ async fn save_command(ws: &mut Workspace, a: &Args, json: bool, lints: LintConfi
         opened: None,
         lints: Some(lints),
     };
-    let r = save_workbench(&mut ws.envs.cb, &text, &opts).await?;
-    if let SaveResult::Saved { text, .. } = &r {
-        std::fs::write(file, text).map_err(|e| err("io", format!("{file}: {e}")))?;
-    }
-    let detail = match &r {
-        SaveResult::Draft { diags, .. } | SaveResult::Rejected { diags, .. } => diags
-            .iter()
-            .map(|d| format!("  {file}:{}{}: {}", d.line + 1, d.col.map(|c| format!(":{}", c + 1)).unwrap_or_default(), d.message.replace('\n', "\n    ")))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        SaveResult::Saved { result, .. } => format_edit(result),
-        _ => String::new(),
+    let (look, branch) = (look(ws), split_doc(text, a.flag("on").unwrap_or("main")).branch);
+    let r = save_workbench(&mut ws.envs.cb, text, &opts).await?;
+    let (done, said) = match &r {
+        SaveResult::Noop { .. } => (true, format!("{branch} has all of {file} already")),
+        SaveResult::Saved { result, text, .. } => {
+            std::fs::write(file, text).map_err(|e| err("io", format!("{file}: {e}")))?;
+            let warnings = result.warnings.iter().map(|w| {
+                let part = |k: &str| w[k].as_str().unwrap_or_default();
+                format!("\n  {} {}: {} [{}]", look.yellow("!"), part("def"), part("message"), part("id"))
+            });
+            let warnings: String = warnings.collect();
+            (true, format_edit(&mut ws.envs.cb, &look, &branch, file, result).await? + &warnings)
+        }
+        SaveResult::Draft { diags, .. } | SaveResult::Rejected { diags, .. } => {
+            let at = |d: &Diag| {
+                format!("  {file}:{}{}: {}", d.line + 1, d.col.map(|c| format!(":{}", c + 1)).unwrap_or_default(), d.message.replace('\n', "\n    "))
+            };
+            (false, std::iter::once(r.message().to_string()).chain(diags.iter().map(at)).collect::<Vec<_>>().join("\n"))
+        }
+        SaveResult::Conflict { .. } => (false, r.message().into()),
     };
-    let text = [r.message().to_string(), detail].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
-    out(json, &text, r.to_json());
-    Ok(if matches!(r, SaveResult::Saved { .. } | SaveResult::Noop { .. }) { 0 } else { 1 })
+    Ok(Scratch { done, branch, said, data: r.to_json() })
 }
 
 /// The SQL database an environment's tables live in: --db or SHADOW_DB, else SQLite in its data
@@ -2947,7 +2987,7 @@ async fn notify_servers(arg: Option<&str>) -> String {
             Ok(r) if !r.status().is_success() => format!("\n  {u}: HTTP {}", r.status().as_u16()),
             Ok(r) => {
                 let said: Value = r.text().await.ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-                let on = said["ns"].as_str().map_or("nothing".into(), short_hash);
+                let on = said["ns"].as_str().map_or_else(|| "nothing".into(), term::version);
                 match (said["migrationFailed"] == true, said["serverTooOld"] == true) {
                     (true, _) => format!("\n  {u}: stays on {on}: {}", tables::NOT_CHANGED),
                     (_, true) => format!("\n  {u}: stays on {on}: its shadow is too old for more"),
@@ -3070,7 +3110,7 @@ async fn set_env_rule(ws: &mut Workspace, env: &str, a: &Args, json: bool, later
         && let Some(serves) = &r.adopt
     {
         let after = if r.approve == "widening" { "" } else { "; every change after it needs approval" };
-        eprintln!("{env} already serves {}. Signing this also approves that version as it is{after}.", short_hash(&serves.ns));
+        eprintln!("{env} already serves {}. Signing this also approves that version as it is{after}.", term::aside().version(&serves.ns));
     }
     let r = sign_and_land(ws.store.as_ref(), &trust, entry, &refs).await?;
     approve::trust_change(ws, a, json, r, later).await
@@ -3401,8 +3441,10 @@ mod tests {
 
     #[test]
     fn help_about_one_command_is_its_lines_alone() {
+        let save = help_for("save").unwrap();
+        assert!(save.starts_with("  shadow save <file|->") && save.contains("one change per file") && !save.contains("shadow rename"), "{save}");
         let edit = help_for("edit").unwrap();
-        assert!(edit.starts_with("  shadow edit <file|->") && edit.contains("one edit per file") && !edit.contains("shadow rename"), "{edit}");
+        assert!(edit.starts_with(&save) && edit.ends_with("the same as save"), "{edit}");
         // An entry may name several commands, and a command may have several entries.
         assert_eq!(help_for("view"), help_for("deps"));
         assert!(help_for("ls").unwrap().contains("--long") && help_for("deps").is_some());

@@ -1,0 +1,227 @@
+//! How text for people looks: a version by its name, `5 min ago` before a date, `you` for whoever
+//! reads it, and color at a terminal. Anywhere else the words are the same, without the color.
+
+use crate::util::{day, handle, now_ms, parse_iso};
+use shadow_core::version::{color_of, digits_of, name_of};
+
+/// The colors of versions among a terminal's 256: blue, orange, pink and green, as on a Hub.
+const SQUARES: [u8; shadow_core::version::COLORS] = [68, 172, 168, 71];
+
+/// How wide a line gets that names many things, where nobody says how wide a terminal is.
+const WIDE: usize = 100;
+
+#[derive(Debug, Clone, Default)]
+pub struct Look {
+    pub color: bool,
+    /// Who reads it, as changes name them: `human:ada`.
+    pub me: Option<String>,
+    /// The columns of the terminal it is for. None: it goes to a file or a program.
+    pub columns: Option<usize>,
+}
+
+impl Look {
+    fn paint(&self, on: &str, off: u8, s: &str) -> String {
+        if self.color && !s.is_empty() { format!("\x1b[{on}m{s}\x1b[{off}m") } else { s.into() }
+    }
+
+    pub fn bold(&self, s: &str) -> String {
+        self.paint("1", 22, s)
+    }
+
+    /// What matters less than what is beside it.
+    pub fn dim(&self, s: &str) -> String {
+        self.paint("2", 22, s)
+    }
+
+    pub fn red(&self, s: &str) -> String {
+        self.paint("31", 39, s)
+    }
+
+    pub fn green(&self, s: &str) -> String {
+        self.paint("32", 39, s)
+    }
+
+    pub fn yellow(&self, s: &str) -> String {
+        self.paint("33", 39, s)
+    }
+
+    pub fn cyan(&self, s: &str) -> String {
+        self.paint("36", 39, s)
+    }
+
+    /// The first line of what a command did.
+    pub fn done(&self, what: &str) -> String {
+        format!("{} {what}", self.green("✓"))
+    }
+
+    /// What came, went or changed: `+ GET /notes`. `sign` is `+`, `~` or `-`.
+    pub fn signed(&self, sign: char, what: &str) -> String {
+        let sign = match sign {
+            '+' => self.green("+"),
+            '-' => self.red("-"),
+            other => self.yellow(&other.to_string()),
+        };
+        format!("{sign} {what}")
+    }
+
+    /// `■ keen-meadow 29cf17`.
+    pub fn version(&self, ns: &str) -> String {
+        self.versioned(ns, |name| name.into())
+    }
+
+    /// The same where it is what a line is about.
+    pub fn bold_version(&self, ns: &str) -> String {
+        self.versioned(ns, |name| self.bold(name))
+    }
+
+    fn versioned(&self, ns: &str, name: impl Fn(&str) -> String) -> String {
+        let (Some(called), Some(color)) = (name_of(ns), color_of(ns)) else { return ns.into() };
+        let square = if self.color { self.paint(&format!("38;5;{}", SQUARES[color]), 39, "■") + " " } else { String::new() };
+        format!("{square}{} {}", name(&called), self.dim(digits_of(ns)))
+    }
+
+    /// `you`, `ada`, `agent:claude`.
+    pub fn who(&self, principal: &str) -> String {
+        if self.me.as_deref() == Some(principal) { "you".into() } else { handle(principal).into() }
+    }
+
+    /// As many of these names as fit in a line after `before` columns of something else, and how
+    /// many more there are.
+    pub fn names(&self, names: &[String], before: usize) -> String {
+        fit(names, self.columns.unwrap_or(WIDE).saturating_sub(before))
+    }
+
+    /// How long ago an ISO time was: `just now`, `5 min ago`, `3 h ago`, `2 d ago`, and after a
+    /// month its day.
+    pub fn ago(&self, iso: &str) -> String {
+        parse_iso(iso).map_or_else(|| iso.into(), |then| ago(now_ms() - then, then))
+    }
+}
+
+fn ago(passed: i64, then: i64) -> String {
+    match passed / 60_000 {
+        ..1 => "just now".into(),
+        m @ ..60 => format!("{m} min ago"),
+        m @ ..1440 => format!("{} h ago", m / 60),
+        m @ ..43_200 => format!("{} d ago", m / 1440),
+        _ => day(then),
+    }
+}
+
+/// How many columns a terminal gives this: none for what sets its color, and two for the signs of
+/// scripts and pictures that take two.
+pub fn width(s: &str) -> usize {
+    let mut chars = s.chars();
+    let mut n = 0;
+    while let Some(c) = chars.next() {
+        match c as u32 {
+            0x1b => while chars.next().is_some_and(|c| !c.is_ascii_alphabetic()) {},
+            0x300..=0x36f | 0x200b..=0x200f | 0xfe00..=0xfe0f => {}
+            0x1100..=0x115f | 0x2e80..=0xa4cf | 0xac00..=0xd7a3 | 0xf900..=0xfaff | 0xfe30..=0xfe6f | 0xff00..=0xff60 | 0xffe0..=0xffe6 => n += 2,
+            0x1f300..=0x1faff | 0x20000..=0x3fffd => n += 2,
+            _ => n += 1,
+        }
+    }
+    n
+}
+
+/// Plain text cut to this many columns, with `…` where it was longer.
+pub fn cut(s: &str, columns: usize) -> String {
+    if width(s) <= columns {
+        return s.into();
+    }
+    let mut out = String::new();
+    for c in s.chars() {
+        if width(&out) + width(c.encode_utf8(&mut [0; 4])) >= columns {
+            break;
+        }
+        out.push(c);
+    }
+    format!("{}…", out.trim_end())
+}
+
+/// As many of these names as fit in this many columns, the first in any case, and how many more
+/// there are: `a, b and 12 more`.
+pub fn fit(names: &[String], room: usize) -> String {
+    let said = |n: usize| match names.len() - n {
+        0 => names.join(", "),
+        more => format!("{} and {more} more", names[..n].join(", ")),
+    };
+    // Those that fit by themselves, before the words that say how many are left out.
+    let mut wide = 0;
+    let some = names.iter().take_while(|n| {
+        wide += width(n) + 2;
+        wide <= room + 2
+    });
+    let most = some.count().max(1).min(names.len());
+    (1..=most).rev().map(said).find(|s| width(s) <= room).unwrap_or_else(|| said(names.len().min(1)))
+}
+
+/// Filled up with spaces to this many columns.
+pub fn pad(s: &str, columns: usize) -> String {
+    format!("{s}{}", " ".repeat(columns.saturating_sub(width(s))))
+}
+
+/// How wide the widest cell of each column is.
+pub fn widths(rows: &[Vec<String>]) -> Vec<usize> {
+    let wide = |i: usize| rows.iter().filter_map(|r| r.get(i)).map(|c| width(c)).max().unwrap_or(0);
+    (0..rows.iter().map(Vec::len).max().unwrap_or(0)).map(wide).collect()
+}
+
+/// Rows in columns, each as wide as its widest cell. A column that is empty in every row is left out.
+pub fn table(rows: &[Vec<String>]) -> String {
+    let widths = widths(rows);
+    let line = |r: &Vec<String>| {
+        let cells: Vec<String> = r.iter().zip(&widths).filter(|(_, w)| **w > 0).map(|(c, w)| pad(c, *w)).collect();
+        cells.join("  ").trim_end().to_string()
+    };
+    rows.iter().map(line).collect::<Vec<_>>().join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const V: &str = "sh2_29cf17ab0011223344556677889900aabbccddeeff00112233445566778899aa";
+
+    #[test]
+    fn the_same_words_with_color_and_without() {
+        let (plain, color) = (Look::default(), Look { color: true, me: Some("human:ada".into()), columns: None });
+        assert_eq!(plain.version(V), "fluent-oasis 29cf17");
+        assert_eq!(color.version(V), "\x1b[38;5;71m■\x1b[39m fluent-oasis \x1b[2m29cf17\x1b[22m");
+        assert_eq!((plain.version("(empty)"), plain.done("dev")), ("(empty)".into(), "✓ dev".into()));
+        assert_eq!((plain.who("human:ada"), color.who("human:ada"), color.who("agent:claude")), ("ada".into(), "you".into(), "agent:claude".into()));
+        assert_eq!(plain.signed('-', "GET /old"), "- GET /old");
+        assert_eq!(color.dim(""), "");
+    }
+
+    #[test]
+    fn times_are_told_as_people_do() {
+        let then = parse_iso("2026-11-12T10:00:00.000Z").unwrap();
+        let after = |minutes: i64| ago(minutes * 60_000, then);
+        assert_eq!([after(-3), after(0), after(59), after(60), after(1439)], ["just now", "just now", "59 min ago", "1 h ago", "23 h ago"]);
+        assert_eq!([after(1440), after(43_199), after(43_200)], ["1 d ago", "29 d ago", "12 November 2026"]);
+        assert_eq!(Look::default().ago("some day"), "some day");
+    }
+
+    #[test]
+    fn columns_are_as_wide_as_a_terminal_shows_them() {
+        assert_eq!((width("héllo"), width("\x1b[1mdev\x1b[22m"), width("今日は"), width("e\u{301}")), (5, 3, 6, 1));
+        assert_eq!((cut("Greet people", 12), cut("Greet people", 8), cut("今日は", 4)), ("Greet people".into(), "Greet p…".into(), "今…".into()));
+        let rows = [vec!["\x1b[1ma\x1b[22m".to_string(), String::new(), "x".into()], vec!["bcd".into(), String::new(), "y".into()]];
+        assert_eq!(table(&rows), "\x1b[1ma\x1b[22m    x\nbcd  y");
+    }
+
+    #[test]
+    fn as_many_names_as_fit_in_a_line() {
+        let names: Vec<String> = ["home", "notes.add", "notes.all", "app.router"].map(String::from).into();
+        let at = |columns: usize| Look { columns: Some(columns), ..Look::default() }.names(&names, 2);
+        assert_eq!(at(40), "home, notes.add, notes.all, app.router");
+        assert_eq!(at(39), "home, notes.add, notes.all and 1 more");
+        assert_eq!((at(28), at(5)), ("home, notes.add and 2 more".into(), "home and 3 more".into()));
+        assert_eq!((Look::default().names(&names[..1], 2), Look::default().names(&[], 2)), ("home".into(), String::new()));
+        let many: Vec<String> = (0..5000).map(|i| format!("pages.page{i}")).collect();
+        let said = Look::default().names(&many, 4);
+        assert!(said.ends_with(" more") && (80..=96).contains(&said.len()), "{said}");
+    }
+}

@@ -4,6 +4,7 @@
 use crate::common::{FakePasskey, client, tmp};
 use serde_json::{Value, json};
 use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
+use shadow_deploy::look::Look;
 use shadow_store::http::SERVING;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
@@ -215,7 +216,7 @@ async fn a_command_waits_for_an_approval_and_carries_on() {
     assert!(promote.err.starts_with("This change to prod needs an approval\n  first promotion\n\nmorgan can approve it with a passkey:"), "{}", promote.err);
     w.approve(&promote.link).await;
     let e = promote.end().with(0);
-    assert!(e.err.ends_with("✓ Approved by morgan.\n") && e.out.contains("promoted: prod now serves #"), "{}{}", e.err, e.out);
+    assert!(e.err.ends_with("✓ Approved by morgan.\n") && e.out.contains("✓ prod is now "), "{}{}", e.err, e.out);
 
     // So do what an environment may do, and an agent's key.
     let set = w.waits(&["env", "set", "prod", "--grant", "+Clock,+Log", "--wait=60s"]);
@@ -340,7 +341,7 @@ async fn a_wait_goes_on_after_another_change() {
     w.approve(&rule.link).await;
     let done = rule.end().with(0).out;
     assert!(done.ends_with("Change the approvals for prod: trust entry 3 is in the log\n"), "{done}");
-    assert!(approve.end().with(0).out.contains("It is in the trust log."));
+    assert!(approve.end().with(0).out.contains("✓ The trust log has it"));
     w.svc.close().await;
 }
 
@@ -388,7 +389,7 @@ async fn a_promotion_brings_the_grants_it_needs() {
     let e = approve.end().with(0);
     assert!(e.out.ends_with(&format!("Finish with: shadow env finish prod {now}\n")), "{}", e.out);
     let e = w.run("agent:claude", &["env", "finish", "prod", &id]).with(0);
-    assert!(e.out.starts_with("promoted: prod now serves #"), "{}", e.out);
+    assert!(e.out.starts_with("✓ prod is now "), "{}", e.out);
     let prod = served(&w);
     assert_eq!((&prod["ns"], &prod["config"]["grants"]), (&asked[0]["ns"], &json!(["Log", "Clock"])), "{prod}");
     assert!(prod["entries"].as_object().unwrap().contains_key("GET /again"), "{prod}");
@@ -404,7 +405,7 @@ async fn a_promotion_brings_the_grants_it_needs() {
     let link = said.split(" needs their approval at ").nth(1).unwrap().split(". They").next().unwrap().to_string();
     assert!(link.contains(&id) && ask(&w, json!({ "env": "prod", "request": id })).starts_with("Waiting for a human."), "{said}");
     w.approve(&link).await;
-    assert!(ask(&w, json!({ "env": "prod", "request": id })).starts_with("prod now serves #"));
+    assert!(ask(&w, json!({ "env": "prod", "request": id })).starts_with("✓ prod is now "));
     assert_eq!(served(&w)["config"]["grants"], json!(["Log", "Clock", "Random"]));
 
     // Going back is carried out in the same way, and leaves what prod may do as it is.
@@ -415,7 +416,7 @@ async fn a_promotion_brings_the_grants_it_needs() {
     let finish = w.waits(&["env", "finish", "prod", &id, "--wait=60s"]);
     w.approve(&finish.link).await;
     let e = finish.end().with(0);
-    assert!(e.err.ends_with("✓ Approved by morgan.\n") && e.out.starts_with("rolled back prod to #"), "{}{}", e.err, e.out);
+    assert!(e.err.ends_with("✓ Approved by morgan.\n") && e.out.starts_with("✓ prod is back on "), "{}{}", e.err, e.out);
     assert_eq!((&served(&w)["ns"], &served(&w)["config"]["grants"]), (&prod["ns"], &json!(["Log", "Clock", "Random"])));
     w.svc.close().await;
 }
@@ -715,7 +716,7 @@ async fn a_promote_says_which_servers_are_on_it() {
     // A route starts with the next version.
     assert!(!w.ok(&["env", "set", "prod", "--route", "GET /again=home"]).contains("web1"));
     edit("two");
-    let stays = format!("web2 stays on {}: table notes: 2 rows are alike", shadow_core::short_hash(&first));
+    let stays = format!("web2 stays on {}: table notes: 2 rows are alike", Look::default().version(&first));
     let so = "Once that is put right, it goes on by itself. To take the change back: shadow rollback prod";
     let said = format!("  web1 runs it\n  {stays}\n  {so}\n");
     assert_eq!(last(&stuck(&["promote", "prod"])), said);

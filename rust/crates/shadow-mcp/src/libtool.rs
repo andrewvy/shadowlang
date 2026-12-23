@@ -10,10 +10,11 @@ use shadow_core::ast::Def;
 use shadow_core::error::{Help, ShadowError};
 use shadow_core::hash::short_hash;
 use shadow_deploy::keys::expand_home;
+use shadow_deploy::look::Look;
 use shadow_lang::print::print_sig;
 use shadow_libs::{
-    AddOptions, ApiDiff, PUBLIC_REGISTRY, Registry, STD_ALIAS, STD_NAME, UpgradeOptions, Verified, add_library, default_registry, fetch_release,
-    is_earlier_std, library_tests, plan_upgrade, remove_library, required_bump, std_release, upgrade_library, verified_before, verify_pins, verify_release,
+    AddOptions, PUBLIC_REGISTRY, Registry, STD_ALIAS, STD_NAME, UpgradeOptions, Verified, add_library, default_registry, fetch_release, is_earlier_std,
+    library_tests, plan_upgrade, remove_library, said_diff, std_release, upgrade_library, verified_before, verify_pins, verify_release,
 };
 use shadow_store::http::HttpStore;
 use shadow_store::{DirStore, ObjectStore};
@@ -74,22 +75,6 @@ fn publisher_text(publisher: &str, version: &str, human: bool) -> String {
             " (software key)"
         }
     )
-}
-
-fn diff_lines(d: &ApiDiff) -> Vec<String> {
-    let mut out = vec![];
-    out.extend(d.added.iter().map(|n| format!("  + {n}")));
-    out.extend(d.removed.iter().map(|n| format!("  - {n}  (removed: code using it gets a to-do)")));
-    out.extend(d.retyped.iter().map(|n| format!("  ! {n}  (type changed: callers are re-checked)")));
-    out.extend(d.reimplemented.iter().map(|n| format!("  ~ {n}  (new code, same type)")));
-    if !d.footprint.added.is_empty() {
-        out.push(format!("  ! performs new effects: {{{}}}", d.footprint.added.join(", ")));
-    }
-    if out.is_empty() {
-        out.push("  no change to the API".into());
-    }
-    out.push(format!("  this is a {} change", required_bump(d)));
-    out
 }
 
 fn require_registry<'a>(r: Option<&'a Registry>, what: &str) -> R<&'a Registry> {
@@ -332,14 +317,14 @@ pub async fn lib_tool(ws: &mut Workspace, a: LibArgs<'_>) -> R<String> {
             if s == "diff" {
                 let plan = plan_upgrade(cb, &o).await?;
                 let mut lines = vec![head(&plan)];
-                lines.extend(diff_lines(&plan.diff));
+                lines.extend(said_diff(&plan.diff, &Look::default(), true));
                 return Ok(lines.join("\n"));
             }
             let (plan, edit) = upgrade_library(cb, &o).await?;
             Ok(match &edit {
                 Some(e) => {
                     let mut lines = vec![head(&plan)];
-                    lines.extend(diff_lines(&plan.diff));
+                    lines.extend(said_diff(&plan.diff, &Look::default(), false));
                     lines.push(format_edit_short(e) + &warning_text(&e.warnings, None));
                     lines.join("\n")
                 }

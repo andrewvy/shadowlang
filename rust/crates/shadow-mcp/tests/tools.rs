@@ -87,7 +87,7 @@ async fn m3_tools_let_an_agent_read_patch_test_and_request_promotion() {
     let tested = call(ws, "shadow_test", json!({})).await;
     assert!(matches(r"pass greetsByName", &tested), "{tested}");
     let promoted = call(ws, "shadow_request_promotion", json!({ "env": "prod" })).await;
-    assert!(matches(r"promoted: prod now serves #", &promoted), "{promoted}");
+    assert!(matches(r"✓ prod is now [a-z]+-[a-z]+ [0-9a-f]{6}$", &promoted), "{promoted}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

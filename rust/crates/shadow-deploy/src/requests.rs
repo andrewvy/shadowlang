@@ -872,6 +872,12 @@ pub fn title_of(intent: &str) -> &str {
     line.strip_prefix("merge request #").and_then(|t| t.split_once(": ")).map_or(line, |(_, title)| title)
 }
 
+/// The number of the merge request that a change merged, as people write it: `#2`.
+pub fn number_of(intent: &str) -> Option<&str> {
+    let (number, _) = intent.trim_start().strip_prefix("merge request ")?.split_once(": ")?;
+    number.strip_prefix('#').is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())).then_some(number)
+}
+
 /// Merge request `n` wherever the store is, and what came of it. A Hub checks the approvals and
 /// moves the branch itself: an agent signed in as the person whose computer it is on says who it is.
 pub async fn land(envs: &mut crate::env::Environments, n: u64, who: &str) -> Result<(Request, Value)> {

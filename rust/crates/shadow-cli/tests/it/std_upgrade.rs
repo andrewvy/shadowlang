@@ -26,7 +26,7 @@ fn a_codebase_on_std_0_1_0_verifies_and_upgrades() {
     // This toolchain ships 0.6.0, and still checks the 0.1.0 pin byte for byte.
     assert!(shadow(w, None, &["lib", "show", "std"]).contains("shadowlang/std 0.1.0"));
     let up = shadow(w, None, &["lib", "upgrade", "std"]);
-    assert!(up.contains("dependency changed"), "{up}");
+    assert!(up.contains("\n    used by top\n") || up.ends_with("\n    used by top\n"), "{up}");
     assert!(shadow(w, None, &["lib", "show", "std"]).contains("shadowlang/std 0.6.0"));
     assert_eq!(shadow(w, None, &["run", "top"]).trim(), "[1, 2, 3]");
     // The new names are there after the upgrade.

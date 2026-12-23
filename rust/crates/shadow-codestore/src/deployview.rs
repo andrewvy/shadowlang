@@ -471,19 +471,15 @@ async fn line_view(store: &Arc<GuardedStore>, tok: &TokenRecord, query: &HashMap
             Value::Object(v)
         })
         .collect();
-    let mut shown: Vec<usize> = (0..line.steps.len().min(room)).chain(stands.values().filter_map(|s| s.at)).collect();
-    shown.sort_unstable();
-    shown.dedup();
+    let (shown, more) = line.shown(&stands, room);
     let changes: Vec<Value> = shown
-        .iter()
-        .enumerate()
-        .map(|(i, at)| {
-            let mut v = change_view(&line.steps[*at]);
-            v["skipped"] = json!(at - if i == 0 { 0 } else { shown[i - 1] + 1 });
+        .into_iter()
+        .map(|(skipped, step)| {
+            let mut v = change_view(step);
+            v["skipped"] = json!(skipped);
             v
         })
         .collect();
-    let more = line.more() || shown.last().is_some_and(|l| l + 1 < line.steps.len());
     let mut out = json!({ "branch": name, "changes": changes, "more": more, "envs": on });
     if let Some(rec) = one {
         let made = past.made(&cb, versions(rec).cloned()).await;

@@ -1,18 +1,18 @@
 [
   {
     "code": 0,
-    "stdout": "initialized <work>\\pub\\.shadow (branch main, identity human:local)\npinned the standard library as std (std.List.take, std.Map.insert, ...): see `shadow lib show std`\n",
+    "stdout": "initialized <work>/pub/.shadow (branch main, identity human:local)\npinned the standard library as std (std.List.take, std.Map.insert, ...): see `shadow lib show std`\nwrote AGENTS.md, which tells coding agents how to work here (CLAUDE.md points to it)\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "patch #4056327f79  #e2b336b7aa -> #c7bfe2740c\n  + shout  #4e5c7a4c47\n  + ping  #29ddf5224a\n  + twice  #730a490cc1\n  + internal.pad  #19fa88930b\n  + shoutWorks  #213b3edbc3\n  + padFails  #036c45dc11\n",
+    "stdout": "✓ main is now lofty-lake c7bfe2\n  + shout, ping, twice, internal.pad, shoutWorks, padFails\n",
     "stderr": ""
   },
   {
     "code": 1,
     "stdout": "",
-    "stderr": "error: `shadow lib publish` needs a name and a version: shadow lib publish acme/text 1.0.0\n  = note: Libraries (shadow lib)\n  shadow lib ls                             libraries pinned on the branch\n  shadow lib add <owner/name|std> [--version 1.2.0] [--as alias] [--allow \"Log,Http<https://..>\"]\n                 [--require-human]          install a release: every definition is re-checked here;\n                                            a library may perform only the effects you --allow\n  shadow lib show <alias|owner/name>        exports, publisher, effects, versions\n  shadow lib diff <alias> [--version v]     what an upgrade would change, without changing anything\n  shadow lib upgrade <alias> [--version v] [--allow ..]\n                                            one patch: callers move to the new code, to-dos for what breaks\n  shadow lib remove <alias>                 refused while code uses it\n  shadow lib test <alias>                   run the library's own tests\n  shadow lib verify                         re-check every pinned release from its hash up\n  shadow lib publish <owner/name> <version> [--key ~/.ssh/id_ed25519_sk] [--handoff-key <old key>]\n                                            sign this branch as a release; the version number must\n                                            match the API change (removed or retyped = major)\n  shadow lib search [text]                  names in the registry\n  registry: --registry <folder|https://..|s3://..>, SHADOW_REGISTRY, or \"registry\" in .shadow/config.json\n"
+    "stderr": "error: `shadow lib publish` needs a name and a version: shadow lib publish acme/text 1.0.0\n  = note: Libraries (shadow lib)\n  shadow lib ls                             libraries pinned on the branch\n  shadow lib add <owner/name|std> [--version 1.2.0] [--as alias] [--allow \"Log,Http<https://..>\"]\n                 [--require-human]          install a release: every definition is re-checked here;\n                                            a library may perform only the effects you --allow\n  shadow lib show <alias|owner/name>        exports, publisher, effects, versions\n  shadow lib diff <alias> [--version v]     what an upgrade would change, without changing anything\n  shadow lib upgrade <alias> [--version v] [--allow ..]\n                                            one patch: callers move to the new code, to-dos for what breaks\n  shadow lib remove <alias>                 refused while code uses it\n  shadow lib test <alias>                   run the library's own tests\n  shadow lib verify                         re-check every pinned release from its hash up\n  shadow lib name <owner/name>              this branch is that library: its docs (README, guides, `///`)\n                                            write its names as users do, `ui.page` for shadowlang/ui\n  shadow lib publish <owner/name> <version> [--key ~/.ssh/id_ed25519_sk] [--handoff-key <old key>]\n                 [--notes <changes.md>]     sign this branch as a release; the version number must\n                                            match the API change (removed or retyped = major); the\n                                            README's first paragraph is its summary, --notes its release notes\n  shadow lib propose <owner/name> <version> [--notes <changes.md>]\n                                            make the same release for a person to sign: they read what\n                                            it changes on the Hub and approve it with their passkey\n  shadow lib proposed [--withdraw <owner/name> <version>]\n                                            releases waiting for an approval\n  shadow lib handover <owner/name> [--key <its key>]\n                                            the key that signed its releases gives the library to your\n                                            passkeys; needed once, where that key is\n  shadow lib search [text]                  names and summaries in the registry\n  registry: --registry <folder|https://..|s3://..>, SHADOW_REGISTRY, or \"registry\" in .shadow/config.json\n            (shadowlang/* libraries need none: they come from the public one)\n"
   },
   {
     "code": 1,
@@ -21,7 +21,7 @@
   },
   {
     "code": 0,
-    "stdout": "published acme/text 1.0.0 (release #c03795902f) to <work>\\registry, signed by SHA256:ugIScJfSdRD0wc+8iBJdYeLJdqQf3GeSdcGRhF06Aew\n  3 exports, performs {Log}\n",
+    "stdout": "published acme/text 1.0.0 (release #daecad3247) to <work>/registry, signed by SHA256:looi6bi361AxSdskUXB2VqpmRjz9q9NXLywt41zKTUY\n  3 exports, performs {Log}\n  no README: a README.md says what the library is for and how to start, on the registry and in `shadow doc` (`shadow save README.md`)\n",
     "stderr": ""
   },
   {
@@ -36,17 +36,17 @@
   },
   {
     "code": 0,
-    "stdout": "[\n  {\n    \"name\": \"acme/text\",\n    \"latest\": \"1.0.0\",\n    \"versions\": 1\n  }\n]\n",
+    "stdout": "[\n  {\n    \"name\": \"acme/text\",\n    \"latest\": \"1.0.0\",\n    \"versions\": 1,\n    \"summary\": \"\"\n  }\n]\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "nothing in <work>\\registry matches \"nope\"\n",
+    "stdout": "nothing in <work>/registry matches \"nope\"\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "initialized <work>\\app\\.shadow (branch main, identity human:local)\n",
+    "stdout": "initialized <work>/app/.shadow (branch main, identity human:local)\nwrote AGENTS.md, which tells coding agents how to work here (CLAUDE.md points to it)\n",
     "stderr": ""
   },
   {
@@ -56,13 +56,13 @@
   },
   {
     "code": 0,
-    "stdout": "acme/text 1.0.0  release #c03795902f\n  signed by SHA256:ugIScJfSdRD0wc+8iBJdYeLJdqQf3GeSdcGRhF06Aew (software key)\n  performs {Log}\n  depends on shadowlang/std 0.1.0 (as std)\n  versions: 1.0.0\n\n  ping : fn(Text) -> Unit / {Log}\n  shout : fn(Text) -> Text\n  twice : fn(Text) -> Text\n",
+    "stdout": "acme/text 1.0.0  release #daecad3247\n  signed by SHA256:looi6bi361AxSdskUXB2VqpmRjz9q9NXLywt41zKTUY (software key)\n  performs {Log}\n  depends on shadowlang/std 0.1.0 (as std)\n  versions: 1.0.0\n\n  ping : fn(Text) -> Unit / {Log}\n  shout : fn(Text) -> Text\n  twice : fn(Text) -> Text\n",
     "stderr": ""
   },
   {
     "code": 1,
     "stdout": "",
-    "stderr": "error[S0906]: no library `acme/txt` in the registry at <work>\\registry\nhelp: `shadow lib search` lists the libraries a registry has\n\nFor more information about this error, try `shadow explain S0906`.\n"
+    "stderr": "error[S0906]: no library `acme/txt` in the registry at <work>/registry\nhelp: `shadow lib search` lists the libraries a registry has\n\nFor more information about this error, try `shadow explain S0906`.\n"
   },
   {
     "code": 1,
@@ -71,7 +71,7 @@
   },
   {
     "code": 0,
-    "stdout": "added text: acme/text 1.0.0 (#c03795902f), signed by SHA256:ugIScJfSdRD0wc+8iBJdYeLJdqQf3GeSdcGRhF06Aew (software key)\n  3 names under text.*, every definition re-checked here; performs {Log}\npatch #3187a3fe13  #470e0c68ba -> #aa8e089183\n  + text  #087e031ff4\n  (3 library names mounted, moved or unmounted)\n",
+    "stdout": "added text: acme/text 1.0.0 (#daecad3247), signed by SHA256:looi6bi361AxSdskUXB2VqpmRjz9q9NXLywt41zKTUY (software key)\n  3 names under text.*, every definition re-checked here; performs {Log}\n✓ main is now plush-ivy df38ff\n  + text (3 names)\n",
     "stderr": ""
   },
   {
@@ -81,22 +81,22 @@
   },
   {
     "code": 0,
-    "stdout": "text         acme/text 1.0.0  3 names, may perform {Log}, signed by SHA256:ugIScJfSdRD0wc+8iBJdYeLJdqQf3GeSdcGRhF06Aew (software key)\n",
+    "stdout": "text         acme/text 1.0.0  3 names, may perform {Log}, signed by SHA256:looi6bi361AxSdskUXB2VqpmRjz9q9NXLywt41zKTUY (software key)\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "[\n  {\n    \"alias\": \"text\",\n    \"name\": \"acme/text\",\n    \"version\": \"1.0.0\",\n    \"release\": \"sh1_c03795902fcf28ca96feb0b239723b47\",\n    \"publisher\": \"SHA256:ugIScJfSdRD0wc+8iBJdYeLJdqQf3GeSdcGRhF06Aew\",\n    \"human\": false,\n    \"allow\": [\n      \"Log\"\n    ],\n    \"exports\": 3\n  }\n]\n",
+    "stdout": "[\n  {\n    \"alias\": \"text\",\n    \"name\": \"acme/text\",\n    \"version\": \"1.0.0\",\n    \"release\": \"sh1_daecad32475d9cf8345809d5f92918f9\",\n    \"publisher\": \"SHA256:looi6bi361AxSdskUXB2VqpmRjz9q9NXLywt41zKTUY\",\n    \"human\": false,\n    \"allow\": [\n      \"Log\"\n    ],\n    \"exports\": 3\n  }\n]\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "acme/text 1.0.0  release #c03795902f, pinned here as text\n  signed by SHA256:ugIScJfSdRD0wc+8iBJdYeLJdqQf3GeSdcGRhF06Aew (software key)\n  performs {Log}; this codebase allows {Log}\n  depends on shadowlang/std 0.1.0 (as std)\n\n  text.ping : fn(Text) -> Unit / {Log}\n  text.shout : fn(Text) -> Text\n  text.twice : fn(Text) -> Text\n",
+    "stdout": "acme/text 1.0.0  release #daecad3247, pinned here as text\n  signed by SHA256:looi6bi361AxSdskUXB2VqpmRjz9q9NXLywt41zKTUY (software key)\n  performs {Log}; this codebase allows {Log}\n  depends on shadowlang/std 0.1.0 (as std)\n\n  text.ping : fn(Text) -> Unit / {Log}\n  text.shout : fn(Text) -> Text\n  text.twice : fn(Text) -> Text\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "patch #17096c71c3  #aa8e089183 -> #4ff66ff4b2\n  + hello  #939858102c\n",
+    "stdout": "✓ main is now brave-mesa 89cb4a\n  + hello\n",
     "stderr": ""
   },
   {
@@ -111,32 +111,32 @@
   },
   {
     "code": 0,
-    "stdout": "patch #531bda9dae  #c7bfe2740c -> #068a71f45d\n  ~ shout  #4e5c7a4c47 -> #d6b95b5d8d\n  ↻ shoutWorks  #213b3edbc3 -> #845463b605  (dependency changed)\n",
+    "stdout": "✓ main is now avid-bison 068a71\n  ~ shout\n    used by shoutWorks\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "published acme/text 1.0.1 (release #cca1b0f462) to <work>\\registry, signed by SHA256:ugIScJfSdRD0wc+8iBJdYeLJdqQf3GeSdcGRhF06Aew\n  3 exports, performs {Log}, follows 1.0.0\n  ~ shout  (new code, same type)\n  this is a patch change\n",
+    "stdout": "published acme/text 1.0.1 (release #31f10e1897) to <work>/registry, signed by SHA256:looi6bi361AxSdskUXB2VqpmRjz9q9NXLywt41zKTUY\n  3 exports, performs {Log}, follows 1.0.0\n  no README: a README.md says what the library is for and how to start, on the registry and in `shadow doc` (`shadow save README.md`)\n  ~ shout  (new code, same type)\n  this is a patch change\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "text: acme/text 1.0.0 -> 1.0.1, signed by SHA256:ugIScJfSdRD0wc+8iBJdYeLJdqQf3GeSdcGRhF06Aew (software key)\n  ~ shout  (new code, same type)\n  this is a patch change\n",
+    "stdout": "text: acme/text 1.0.0 -> 1.0.1, signed by SHA256:looi6bi361AxSdskUXB2VqpmRjz9q9NXLywt41zKTUY (software key)\n  ~ shout  (new code, same type)\n  this is a patch change\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "{\n  \"from\": \"1.0.0\",\n  \"to\": \"1.0.1\",\n  \"diff\": {\n    \"added\": [],\n    \"removed\": [],\n    \"retyped\": [],\n    \"reimplemented\": [\n      \"shout\"\n    ],\n    \"footprint\": {\n      \"before\": [\n        \"Log\"\n      ],\n      \"after\": [\n        \"Log\"\n      ],\n      \"added\": []\n    }\n  },\n  \"publisher\": \"SHA256:ugIScJfSdRD0wc+8iBJdYeLJdqQf3GeSdcGRhF06Aew\"\n}\n",
+    "stdout": "{\n  \"from\": \"1.0.0\",\n  \"to\": \"1.0.1\",\n  \"diff\": {\n    \"added\": [],\n    \"removed\": [],\n    \"retyped\": [],\n    \"reimplemented\": [\n      \"shout\"\n    ],\n    \"footprint\": {\n      \"before\": [\n        \"Log\"\n      ],\n      \"after\": [\n        \"Log\"\n      ],\n      \"added\": []\n    }\n  },\n  \"publisher\": \"SHA256:looi6bi361AxSdskUXB2VqpmRjz9q9NXLywt41zKTUY\"\n}\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "text: acme/text 1.0.0 -> 1.0.1, signed by SHA256:ugIScJfSdRD0wc+8iBJdYeLJdqQf3GeSdcGRhF06Aew (software key)\n  ~ shout  (new code, same type)\n  this is a patch change\n",
+    "stdout": "text: acme/text 1.0.0 -> 1.0.1, signed by SHA256:looi6bi361AxSdskUXB2VqpmRjz9q9NXLywt41zKTUY (software key)\n  ~ shout  (new code, same type)\n  this is a patch change\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "text: acme/text 1.0.0 -> 1.0.1, signed by SHA256:ugIScJfSdRD0wc+8iBJdYeLJdqQf3GeSdcGRhF06Aew (software key)\n  ~ shout  (new code, same type)\n  this is a patch change\npatch #874acb05c6  #4ff66ff4b2 -> #ae9e34869a\n  ~ text  #087e031ff4 -> #5b67602d05\n  ↻ hello  #939858102c -> #4bf74a10e9  (dependency changed)\n  (1 library name mounted, moved or unmounted)\n",
+    "stdout": "text: acme/text 1.0.0 -> 1.0.1, signed by SHA256:looi6bi361AxSdskUXB2VqpmRjz9q9NXLywt41zKTUY (software key)\n  ~ shout  (new code, same type)\n  this is a patch change\n✓ main is now loyal-river 48e813\n  ~ text (1 name)\n    used by hello\n",
     "stderr": ""
   },
   {
@@ -171,7 +171,7 @@
   },
   {
     "code": 0,
-    "stdout": "patch #b2f7f70d89  #068a71f45d -> #c42a7217fb\n  + whisper  #18f11f6634\n",
+    "stdout": "✓ main is now lilting-glacier c42a72\n  + whisper\n",
     "stderr": ""
   },
   {
@@ -181,22 +181,22 @@
   },
   {
     "code": 0,
-    "stdout": "{\n  \"name\": \"acme/text\",\n  \"version\": \"1.1.0\",\n  \"release\": \"sh1_3e5acfc0b7afce3dc95d06e31ab44a72\",\n  \"publisher\": \"SHA256:ugIScJfSdRD0wc+8iBJdYeLJdqQf3GeSdcGRhF06Aew\",\n  \"footprint\": [\n    \"Log\"\n  ],\n  \"previous\": {\n    \"version\": \"1.0.1\",\n    \"hash\": \"sh1_cca1b0f462f44ed93f45ee190bd536db\"\n  },\n  \"diff\": {\n    \"added\": [\n      \"whisper\"\n    ],\n    \"removed\": [],\n    \"retyped\": [],\n    \"reimplemented\": [],\n    \"footprint\": {\n      \"before\": [\n        \"Log\"\n      ],\n      \"after\": [\n        \"Log\"\n      ],\n      \"added\": []\n    }\n  }\n}\n",
+    "stdout": "{\n  \"name\": \"acme/text\",\n  \"version\": \"1.1.0\",\n  \"release\": \"sh1_c7198eef8788b188827e8e8a5ff12b31\",\n  \"publisher\": \"SHA256:looi6bi361AxSdskUXB2VqpmRjz9q9NXLywt41zKTUY\",\n  \"footprint\": [\n    \"Log\"\n  ],\n  \"summary\": \"\",\n  \"readme\": false,\n  \"notes\": null,\n  \"previous\": {\n    \"version\": \"1.0.1\",\n    \"hash\": \"sh1_31f10e18975924632e6a90dcca049b76\"\n  },\n  \"diff\": {\n    \"added\": [\n      \"whisper\"\n    ],\n    \"removed\": [],\n    \"retyped\": [],\n    \"reimplemented\": [],\n    \"footprint\": {\n      \"before\": [\n        \"Log\"\n      ],\n      \"after\": [\n        \"Log\"\n      ],\n      \"added\": []\n    }\n  }\n}\n",
     "stderr": ""
   },
   {
     "code": 1,
     "stdout": "",
-    "stderr": "error: unknown `shadow lib` command `delete`\n  = note: Libraries (shadow lib)\n  shadow lib ls                             libraries pinned on the branch\n  shadow lib add <owner/name|std> [--version 1.2.0] [--as alias] [--allow \"Log,Http<https://..>\"]\n                 [--require-human]          install a release: every definition is re-checked here;\n                                            a library may perform only the effects you --allow\n  shadow lib show <alias|owner/name>        exports, publisher, effects, versions\n  shadow lib diff <alias> [--version v]     what an upgrade would change, without changing anything\n  shadow lib upgrade <alias> [--version v] [--allow ..]\n                                            one patch: callers move to the new code, to-dos for what breaks\n  shadow lib remove <alias>                 refused while code uses it\n  shadow lib test <alias>                   run the library's own tests\n  shadow lib verify                         re-check every pinned release from its hash up\n  shadow lib publish <owner/name> <version> [--key ~/.ssh/id_ed25519_sk] [--handoff-key <old key>]\n                                            sign this branch as a release; the version number must\n                                            match the API change (removed or retyped = major)\n  shadow lib search [text]                  names in the registry\n  registry: --registry <folder|https://..|s3://..>, SHADOW_REGISTRY, or \"registry\" in .shadow/config.json\n"
+    "stderr": "error: unknown `shadow lib` command `delete`\n  = note: Libraries (shadow lib)\n  shadow lib ls                             libraries pinned on the branch\n  shadow lib add <owner/name|std> [--version 1.2.0] [--as alias] [--allow \"Log,Http<https://..>\"]\n                 [--require-human]          install a release: every definition is re-checked here;\n                                            a library may perform only the effects you --allow\n  shadow lib show <alias|owner/name>        exports, publisher, effects, versions\n  shadow lib diff <alias> [--version v]     what an upgrade would change, without changing anything\n  shadow lib upgrade <alias> [--version v] [--allow ..]\n                                            one patch: callers move to the new code, to-dos for what breaks\n  shadow lib remove <alias>                 refused while code uses it\n  shadow lib test <alias>                   run the library's own tests\n  shadow lib verify                         re-check every pinned release from its hash up\n  shadow lib name <owner/name>              this branch is that library: its docs (README, guides, `///`)\n                                            write its names as users do, `ui.page` for shadowlang/ui\n  shadow lib publish <owner/name> <version> [--key ~/.ssh/id_ed25519_sk] [--handoff-key <old key>]\n                 [--notes <changes.md>]     sign this branch as a release; the version number must\n                                            match the API change (removed or retyped = major); the\n                                            README's first paragraph is its summary, --notes its release notes\n  shadow lib propose <owner/name> <version> [--notes <changes.md>]\n                                            make the same release for a person to sign: they read what\n                                            it changes on the Hub and approve it with their passkey\n  shadow lib proposed [--withdraw <owner/name> <version>]\n                                            releases waiting for an approval\n  shadow lib handover <owner/name> [--key <its key>]\n                                            the key that signed its releases gives the library to your\n                                            passkeys; needed once, where that key is\n  shadow lib search [text]                  names and summaries in the registry\n  registry: --registry <folder|https://..|s3://..>, SHADOW_REGISTRY, or \"registry\" in .shadow/config.json\n            (shadowlang/* libraries need none: they come from the public one)\n"
   },
   {
     "code": 0,
-    "stdout": "text: acme/text 1.0.1 -> 1.1.0, signed by SHA256:ugIScJfSdRD0wc+8iBJdYeLJdqQf3GeSdcGRhF06Aew (software key)\n  + whisper\n  this is a minor change\n",
+    "stdout": "text: acme/text 1.0.1 -> 1.1.0, signed by SHA256:looi6bi361AxSdskUXB2VqpmRjz9q9NXLywt41zKTUY (software key)\n  + whisper\n  this is a minor change\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "added std: shadowlang/std 0.1.0 (#2d5344ed9b), built by this toolchain from source\n  75 names under std.*, every definition re-checked here; performs {}\npatch #1c6dbdd8f7  #ae9e34869a -> #b82cdef719\n  + std  #94f5305453\n  (75 library names mounted, moved or unmounted)\n",
+    "stdout": "added std: shadowlang/std 0.1.0 (#2d5344ed9b), built by this toolchain from source\n  75 names under std.*, every definition re-checked here; performs {}\n✓ main is now hardy-kestrel 363d92\n  + std (75 names)\n",
     "stderr": ""
   },
   {
@@ -206,27 +206,27 @@
   },
   {
     "code": 0,
-    "stdout": "std          shadowlang/std 0.1.0  75 names, may perform {}, built by this toolchain from source\ntext         acme/text 1.0.1  3 names, may perform {Log}, signed by SHA256:ugIScJfSdRD0wc+8iBJdYeLJdqQf3GeSdcGRhF06Aew (software key)\n",
+    "stdout": "std          shadowlang/std 0.1.0  75 names, may perform {}, built by this toolchain from source\ntext         acme/text 1.0.1  3 names, may perform {Log}, signed by SHA256:looi6bi361AxSdskUXB2VqpmRjz9q9NXLywt41zKTUY (software key)\n",
     "stderr": ""
   },
   {
     "code": 1,
     "stdout": "",
-    "stderr": "error: `shadow lib add` needs a library name, such as acme/text or std\n  = note: Libraries (shadow lib)\n  shadow lib ls                             libraries pinned on the branch\n  shadow lib add <owner/name|std> [--version 1.2.0] [--as alias] [--allow \"Log,Http<https://..>\"]\n                 [--require-human]          install a release: every definition is re-checked here;\n                                            a library may perform only the effects you --allow\n  shadow lib show <alias|owner/name>        exports, publisher, effects, versions\n  shadow lib diff <alias> [--version v]     what an upgrade would change, without changing anything\n  shadow lib upgrade <alias> [--version v] [--allow ..]\n                                            one patch: callers move to the new code, to-dos for what breaks\n  shadow lib remove <alias>                 refused while code uses it\n  shadow lib test <alias>                   run the library's own tests\n  shadow lib verify                         re-check every pinned release from its hash up\n  shadow lib publish <owner/name> <version> [--key ~/.ssh/id_ed25519_sk] [--handoff-key <old key>]\n                                            sign this branch as a release; the version number must\n                                            match the API change (removed or retyped = major)\n  shadow lib search [text]                  names in the registry\n  registry: --registry <folder|https://..|s3://..>, SHADOW_REGISTRY, or \"registry\" in .shadow/config.json\n"
+    "stderr": "error: `shadow lib add` needs a library name, such as acme/text or std\n  = note: Libraries (shadow lib)\n  shadow lib ls                             libraries pinned on the branch\n  shadow lib add <owner/name|std> [--version 1.2.0] [--as alias] [--allow \"Log,Http<https://..>\"]\n                 [--require-human]          install a release: every definition is re-checked here;\n                                            a library may perform only the effects you --allow\n  shadow lib show <alias|owner/name>        exports, publisher, effects, versions\n  shadow lib diff <alias> [--version v]     what an upgrade would change, without changing anything\n  shadow lib upgrade <alias> [--version v] [--allow ..]\n                                            one patch: callers move to the new code, to-dos for what breaks\n  shadow lib remove <alias>                 refused while code uses it\n  shadow lib test <alias>                   run the library's own tests\n  shadow lib verify                         re-check every pinned release from its hash up\n  shadow lib name <owner/name>              this branch is that library: its docs (README, guides, `///`)\n                                            write its names as users do, `ui.page` for shadowlang/ui\n  shadow lib publish <owner/name> <version> [--key ~/.ssh/id_ed25519_sk] [--handoff-key <old key>]\n                 [--notes <changes.md>]     sign this branch as a release; the version number must\n                                            match the API change (removed or retyped = major); the\n                                            README's first paragraph is its summary, --notes its release notes\n  shadow lib propose <owner/name> <version> [--notes <changes.md>]\n                                            make the same release for a person to sign: they read what\n                                            it changes on the Hub and approve it with their passkey\n  shadow lib proposed [--withdraw <owner/name> <version>]\n                                            releases waiting for an approval\n  shadow lib handover <owner/name> [--key <its key>]\n                                            the key that signed its releases gives the library to your\n                                            passkeys; needed once, where that key is\n  shadow lib search [text]                  names and summaries in the registry\n  registry: --registry <folder|https://..|s3://..>, SHADOW_REGISTRY, or \"registry\" in .shadow/config.json\n            (shadowlang/* libraries need none: they come from the public one)\n"
   },
   {
     "code": 1,
     "stdout": "",
-    "stderr": "error: unknown `shadow lib` command `frob`\n  = note: Libraries (shadow lib)\n  shadow lib ls                             libraries pinned on the branch\n  shadow lib add <owner/name|std> [--version 1.2.0] [--as alias] [--allow \"Log,Http<https://..>\"]\n                 [--require-human]          install a release: every definition is re-checked here;\n                                            a library may perform only the effects you --allow\n  shadow lib show <alias|owner/name>        exports, publisher, effects, versions\n  shadow lib diff <alias> [--version v]     what an upgrade would change, without changing anything\n  shadow lib upgrade <alias> [--version v] [--allow ..]\n                                            one patch: callers move to the new code, to-dos for what breaks\n  shadow lib remove <alias>                 refused while code uses it\n  shadow lib test <alias>                   run the library's own tests\n  shadow lib verify                         re-check every pinned release from its hash up\n  shadow lib publish <owner/name> <version> [--key ~/.ssh/id_ed25519_sk] [--handoff-key <old key>]\n                                            sign this branch as a release; the version number must\n                                            match the API change (removed or retyped = major)\n  shadow lib search [text]                  names in the registry\n  registry: --registry <folder|https://..|s3://..>, SHADOW_REGISTRY, or \"registry\" in .shadow/config.json\n"
+    "stderr": "error: unknown `shadow lib` command `frob`\n  = note: Libraries (shadow lib)\n  shadow lib ls                             libraries pinned on the branch\n  shadow lib add <owner/name|std> [--version 1.2.0] [--as alias] [--allow \"Log,Http<https://..>\"]\n                 [--require-human]          install a release: every definition is re-checked here;\n                                            a library may perform only the effects you --allow\n  shadow lib show <alias|owner/name>        exports, publisher, effects, versions\n  shadow lib diff <alias> [--version v]     what an upgrade would change, without changing anything\n  shadow lib upgrade <alias> [--version v] [--allow ..]\n                                            one patch: callers move to the new code, to-dos for what breaks\n  shadow lib remove <alias>                 refused while code uses it\n  shadow lib test <alias>                   run the library's own tests\n  shadow lib verify                         re-check every pinned release from its hash up\n  shadow lib name <owner/name>              this branch is that library: its docs (README, guides, `///`)\n                                            write its names as users do, `ui.page` for shadowlang/ui\n  shadow lib publish <owner/name> <version> [--key ~/.ssh/id_ed25519_sk] [--handoff-key <old key>]\n                 [--notes <changes.md>]     sign this branch as a release; the version number must\n                                            match the API change (removed or retyped = major); the\n                                            README's first paragraph is its summary, --notes its release notes\n  shadow lib propose <owner/name> <version> [--notes <changes.md>]\n                                            make the same release for a person to sign: they read what\n                                            it changes on the Hub and approve it with their passkey\n  shadow lib proposed [--withdraw <owner/name> <version>]\n                                            releases waiting for an approval\n  shadow lib handover <owner/name> [--key <its key>]\n                                            the key that signed its releases gives the library to your\n                                            passkeys; needed once, where that key is\n  shadow lib search [text]                  names and summaries in the registry\n  registry: --registry <folder|https://..|s3://..>, SHADOW_REGISTRY, or \"registry\" in .shadow/config.json\n            (shadowlang/* libraries need none: they come from the public one)\n"
   },
   {
     "code": 0,
-    "stdout": "patch #27e9aa7618  #b82cdef719 -> #34e4c7a3f0\n  - hello\n",
+    "stdout": "✓ main is now snowy-fox 72283a\n  - hello\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "removed text\npatch #596626297f  #34e4c7a3f0 -> #e2b336b7aa\n  - text\n  (3 library names mounted, moved or unmounted)\n",
+    "stdout": "removed text\n✓ main is now proud-horizon e2b336\n  - text (3 names)\n",
     "stderr": ""
   },
   {

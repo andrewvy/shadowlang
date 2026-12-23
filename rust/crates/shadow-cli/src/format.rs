@@ -1,122 +1,183 @@
-//! Human-readable output, word for word as it has always printed.
+//! What commands say to people.
 
-use shadow_codebase::{CbResult, ChangeList, Codebase, EditResult, Held, Move};
+use crate::hublink::count;
+use indexmap::IndexMap;
+use shadow_codebase::changes::authored_moves;
+use shadow_codebase::{CbResult, ChangeList, Codebase, EditResult, Held, Move, PatchOp};
 use shadow_core::ast::plain_name;
-use shadow_core::short_hash;
+use shadow_core::hash::split_hash;
 use shadow_deploy::Trust;
+use shadow_deploy::lineage::Said;
+use shadow_deploy::look::{Look, cut, pad, table, width, widths};
+use shadow_deploy::requests::{number_of, title_of};
 pub use shadow_deploy::review::{format_evidence, format_review};
 use shadow_deploy::sshsig::parse_public_key;
 use shadow_deploy::util::people;
 use shadow_lang::lint::{From, GROUPS, LINTS, LintConfig, level_of};
+use std::collections::{HashMap, HashSet};
 
-/// `s.padEnd(n)` counted in UTF-16 units, as JavaScript does.
-pub fn pad(s: &str, n: usize) -> String {
-    let len = s.encode_utf16().count();
-    if len >= n { s.to_string() } else { format!("{s}{}", " ".repeat(n - len)) }
-}
-
-/// Rows in columns, each as wide as its widest cell. A column that is empty in every row is left out.
-pub fn table(rows: &[Vec<String>]) -> String {
-    let wide = |i: usize| rows.iter().filter_map(|r| r.get(i)).map(|c| c.encode_utf16().count()).max().unwrap_or(0);
-    let widths: Vec<usize> = (0..rows.iter().map(Vec::len).max().unwrap_or(0)).map(wide).collect();
-    let line = |r: &Vec<String>| {
-        let cells: Vec<String> = r.iter().zip(&widths).filter(|(_, w)| **w > 0).map(|(c, w)| pad(c, *w)).collect();
-        cells.join("  ").trim_end().to_string()
-    };
-    rows.iter().map(line).collect::<Vec<_>>().join("\n")
-}
-
-pub fn format_edit(r: &EditResult) -> String {
+/// What an edit did to a branch: the version that it has now, the names that changed, and what is
+/// left to do. `what` was to go there: a file, a branch.
+pub async fn format_edit(cb: &mut Codebase, look: &Look, branch: &str, what: &str, r: &EditResult) -> CbResult<String> {
+    let todo = |what: String| format!("  {} {what}", look.yellow("!"));
+    let mut lines = vec![];
     if r.noop {
-        let what = if r.unchanged.is_empty() { "nothing to do".to_string() } else { format!("{} hashed to the same definition(s)", r.unchanged.join(", ")) };
-        return format!("no change: {what}. Nothing to redeploy.");
-    }
-    if r.patch.is_none() {
-        return format!("docs saved: {}. No code changed, so there is nothing to promote.", some_of(&r.docs));
-    }
-    let rebased = r.rebased_from.as_deref().map(|h| format!("  (auto-rebased from {})", short_hash(h))).unwrap_or_default();
-    let mut lines = vec![format!("patch {}  {} -> {}{rebased}", short_hash(r.patch.as_deref().unwrap_or("")), short_hash(&r.base), short_hash(&r.result))];
-    lines.extend(r.ops.iter().map(|o| format!("  {}", o.line())));
-    if !r.unchanged.is_empty() {
-        lines.push(format!("  = unchanged: {}", r.unchanged.join(", ")));
+        lines.push(format!("{branch} has all of {what} already"));
+    } else if r.patch.is_none() {
+        lines.push(look.done(&format!("Saved the docs of {}. The code is the same, so there is nothing to promote.", look.names(&r.docs, 0))));
+    } else {
+        let meanwhile = if r.rebased_from.is_some() { look.dim(", on top of what changed there meanwhile") } else { String::new() };
+        lines.push(look.done(&format!("{branch} is now {}{meanwhile}", look.bold_version(&r.result))));
+        let wrote = authored_moves(&r.ops);
+        let wrote: Vec<&Move> = wrote.iter().collect();
+        let libs = libraries(cb, &wrote).await?;
+        lines.extend(moved(look, &wrote, &libs));
+        let wrote: HashSet<&str> = wrote.iter().flat_map(|m| m.names()).collect();
+        let follow = r.ops.iter().filter_map(|op| match op {
+            PatchOp::Propagate { name, .. } if !wrote.contains(name.as_str()) && !under(&libs, name) => Some(name.clone()),
+            _ => None,
+        });
+        let follow: Vec<String> = follow.collect();
+        if !follow.is_empty() {
+            lines.push(look.dim(&format!("    used by {}", look.names(&follow, 12))));
+        }
+        if !r.docs.is_empty() {
+            lines.push(format!("  {}", look.signed('~', &format!("docs of {}", look.names(&r.docs, 12)))));
+        }
     }
     if !r.held.is_empty() {
-        lines.push(format!("  ! still held as a conflict: {} (saved alone, it settles on the version here)", r.held.join(", ")));
+        lines.push(todo(format!("still a conflict: {}. Saved alone, it settles on the version here.", look.names(&r.held, 0))));
     }
     for t in &r.todos {
-        lines.push(format!("  ! todo {} still uses the old version: {}", t.name, t.error));
+        let why = t.error.strip_prefix(&format!("{}: ", t.name)).unwrap_or(&t.error);
+        lines.push(todo(format!("{} still uses the old version: {why}", t.name)));
     }
     for h in &r.holes {
-        lines.push(format!("  ? hole ?{} in {} has type {}", h.name, h.def, h.ty));
-    }
-    if !r.docs.is_empty() {
-        lines.push(format!("  docs: {}", some_of(&r.docs)));
-    }
-    lines.join("\n")
-}
-
-/// The first names of a long list, and how many more there are.
-fn some_of(names: &[String]) -> String {
-    const SHOWN: usize = 8;
-    match names.len() {
-        n if n > SHOWN + 1 => format!("{} and {} more", names[..SHOWN].join(", "), n - SHOWN),
-        _ => names.join(", "),
-    }
-}
-
-/// Conflicts a branch holds, one line per name.
-pub async fn format_held(cb: &mut Codebase, held: &[Held]) -> CbResult<String> {
-    let mut lines = vec![format!(
-        "{} name{} held as a conflict (edit to resolve; nothing that reaches one can be promoted):",
-        held.len(),
-        if held.len() == 1 { "" } else { "s" }
-    )];
-    for h in held {
-        let cands: Vec<String> = h
-            .candidates
-            .iter()
-            .map(|c| format!("{} {}", short_hash(&c.change), c.hash.as_deref().map(short_hash).unwrap_or_else(|| "(removed)".into())))
-            .collect();
-        lines.push(format!("  ! {}  {}", h.name, cands.join(" | ")));
-        lines.extend(cb.held_library(h).await?.map(|what| format!("    {what}")));
+        lines.push(format!("  {} hole ?{} in {} has type {}", look.yellow("?"), h.name, h.def, h.ty));
     }
     Ok(lines.join("\n"))
 }
 
-/// `shadow changes`: newest first, what each one moved, then the conflicts held.
-pub async fn format_changes(cb: &mut Codebase, l: &ChangeList) -> CbResult<String> {
-    if l.changes.is_empty() {
-        return Ok("(no changes)".into());
-    }
-    let mut lines = vec![];
-    for c in &l.changes {
-        let moves: Vec<String> = c
-            .told()
-            .map(|m| match m {
-                Move::Add { name, .. } => format!("+ {name}"),
-                Move::Move { name, .. } => format!("~ {name}"),
-                Move::Rename { from, to, .. } => format!("{from} → {to}"),
-                Move::Delete { name, .. } => format!("- {name}"),
-                Move::Open { ty, by } => format!("+ {by} may look inside {}", plain_name(ty)),
-                Move::Close { ty, by } => format!("- {by} may no longer look inside {}", plain_name(ty)),
-            })
-            .collect();
-        let deps = match c.deps.len() {
-            0 => String::new(),
-            1 => "  (1 dependency)".into(),
-            n => format!("  ({n} dependencies)"),
-        };
-        let before = if c.legacy { "  [before change sets]" } else { "" };
-        lines.push(format!("{}  {}  {}  {}{deps}{before}", short_hash(&c.id), c.time, c.author, c.intent));
-        if !moves.is_empty() {
-            lines.push(format!("    {}", moves.join("  ")));
+/// What changes say that they do, a line for each of the newest, with the sign of what became of them.
+pub fn titles(look: &Look, sign: char, changes: &[Said]) -> Vec<String> {
+    const SHOWN: usize = 5;
+    // One more is as short as saying so.
+    let shown = if changes.len() > SHOWN + 1 { SHOWN } else { changes.len() };
+    let title = |c: &Said| {
+        let number = number_of(&c.intent).map(|n| format!(" {}", look.dim(n))).unwrap_or_default();
+        let room = look.columns.map_or(usize::MAX, |c| c.saturating_sub(4 + width(&number)));
+        format!("  {}", look.signed(sign, &(cut(c.title(), room) + &number)))
+    };
+    let more = (changes.len() > shown).then(|| look.dim(&format!("    and {} more", changes.len() - shown)));
+    changes[..shown].iter().map(title).chain(more).collect()
+}
+
+/// The libraries that these add, move or remove, by alias, and how many of its names each changes.
+async fn libraries(cb: &mut Codebase, moves: &[&Move]) -> CbResult<HashMap<String, usize>> {
+    let names = || moves.iter().flat_map(|m| m.names());
+    let spaces: HashSet<&str> = names().filter_map(|n| Some(n.split_once('.')?.0)).collect();
+    let mut libs = HashMap::new();
+    for m in moves {
+        if let Move::Add { name, hash } | Move::Move { name, to: hash, .. } | Move::Delete { name, hash } = m
+            && spaces.contains(name.as_str())
+            && cb.is_library(hash).await?
+        {
+            libs.insert(name.clone(), names().filter(|n| n.split_once('.').is_some_and(|(alias, _)| alias == name)).count());
         }
     }
+    Ok(libs)
+}
+
+/// Whether a name is one that these libraries bring.
+fn under(libs: &HashMap<String, usize>, name: &str) -> bool {
+    name.split_once('.').is_some_and(|(alias, _)| libs.contains_key(alias))
+}
+
+/// The names that these move, in a line for each sign: `+ Note, notes.add`. What a library brings
+/// is counted beside its alias.
+fn moved(look: &Look, moves: &[&Move], libs: &HashMap<String, usize>) -> Vec<String> {
+    let shown = |n: &str| match libs.get(n) {
+        Some(names) => format!("{n} ({})", count(*names, "name")),
+        None => n.to_string(),
+    };
+    let mut by_sign: IndexMap<char, Vec<String>> = ['~', '+', '-'].into_iter().map(|sign| (sign, vec![])).collect();
+    let mut lists = vec![];
+    for m in moves {
+        let (sign, what) = match m {
+            Move::Add { name, .. } if !under(libs, name) => ('+', shown(name)),
+            Move::Move { name, .. } if !under(libs, name) => ('~', shown(name)),
+            Move::Delete { name, .. } if !under(libs, name) => ('-', shown(name)),
+            Move::Rename { from, to, .. } => ('~', format!("{from} → {to}")),
+            Move::Open { ty, by } => {
+                lists.push(('+', format!("{by} may look inside {}", plain_name(ty))));
+                continue;
+            }
+            Move::Close { ty, by } => {
+                lists.push(('-', format!("{by} may no longer look inside {}", plain_name(ty))));
+                continue;
+            }
+            _ => continue,
+        };
+        by_sign[&sign].push(what);
+    }
+    let some = by_sign.iter().filter(|(_, names)| !names.is_empty()).map(|(sign, names)| (*sign, look.names(names, 4)));
+    some.chain(lists).map(|(sign, what)| format!("  {}", look.signed(sign, &what))).collect()
+}
+
+/// The conflicts that a branch holds: what each side did to each name.
+pub async fn format_held(cb: &mut Codebase, look: &Look, held: &[Held]) -> CbResult<String> {
+    let (n, these) = (count(held.len(), "conflict"), if held.len() == 1 { "it" } else { "these" });
+    let mut lines = vec![format!("{} {n}: both sides changed {these}", look.yellow("!"))];
+    let wide = held.iter().map(|h| width(&h.name)).max().unwrap_or(0);
+    for h in held {
+        let mut sides = vec![];
+        for c in &h.candidates {
+            let gone = if c.hash.is_none() { "deleted in " } else { "" };
+            sides.push(match cb.get_changes(std::slice::from_ref(&c.change)).await?.pop() {
+                Some(by) => format!("{gone}\"{}\" by {}", title_of(&by.intent), look.who(&by.author)),
+                None => format!("{gone}{}", id_of(&c.change)),
+            });
+        }
+        lines.push(format!("    {}  {}", pad(&h.name, wide), sides.join(" or ")));
+        lines.extend(cb.held_library(h).await?.map(|what| format!("    {}  {what}", pad("", wide))));
+    }
+    lines.push(look.dim("  Save the version you want to settle it. Nothing that uses it can be promoted until then."));
+    Ok(lines.join("\n"))
+}
+
+/// The first digits of a change's id, by which `shadow pick` and `shadow back-out` take it.
+fn id_of(change: &str) -> &str {
+    let hex = split_hash(change).map_or(change, |(_, hex)| hex);
+    hex.get(..8).unwrap_or(hex)
+}
+
+/// `shadow changes`: newest first, what each one moved, then the conflicts held.
+pub async fn format_changes(cb: &mut Codebase, look: &Look, l: &ChangeList) -> CbResult<String> {
+    if l.changes.is_empty() {
+        return Ok(format!("{} has no changes yet", l.branch));
+    }
+    let mut rows: Vec<Vec<String>> = l
+        .changes
+        .iter()
+        .map(|c| vec![look.yellow(id_of(&c.id)), title_of(&c.intent).into(), look.dim(&look.who(&c.author)), look.dim(&look.ago(&c.time))])
+        .collect();
+    if let Some(columns) = look.columns {
+        let w = widths(&rows);
+        let room = columns.saturating_sub(w[0] + w[2] + w[3] + 6).max(20);
+        rows.iter_mut().for_each(|r| r[1] = cut(&r[1], room));
+    }
+    let mut lines = vec![];
+    for (c, row) in l.changes.iter().zip(table(&rows).lines()) {
+        lines.push(row.to_string());
+        let told: Vec<&Move> = c.told().collect();
+        lines.extend(moved(look, &told, &libraries(cb, &told).await?));
+    }
     if l.more {
-        lines.push(format!("(more: --limit {})", l.changes.len() * 2));
+        lines.push(look.dim(&format!("older ones: --limit {}", l.changes.len() * 2)));
     }
     if !l.held.is_empty() {
-        lines.push(format_held(cb, &l.held).await?);
+        lines.push(String::new());
+        lines.push(format_held(cb, look, &l.held).await?);
     }
     Ok(lines.join("\n"))
 }

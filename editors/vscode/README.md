@@ -29,7 +29,7 @@ Navigate and edit a content-addressed Shadowlang codebase. Everything comes from
 The extension runs `shadow lsp`, so it needs the `shadow` binary: install it from the repo root with `cargo install --path rust/crates/shadow-cli`, or build it there with `cargo build --release --manifest-path rust/Cargo.toml -p shadow-cli` (the extension finds `rust/target/release/shadow` in a workspace folder that is the repo, or in the repo it sits in), or set `shadowlang.path` to the binary. If the folder has no `.shadow` store yet, the server creates an empty one and tells you. To have something to browse, load the example from the repo root:
 
 ```sh
-shadow edit examples/app.shd
+shadow save examples/app.shd
 ```
 
 If the extension says the server is not running, open *View > Output > Shadowlang*: it says why (`shadow` not found, or the server's own error). Fix it, then run *Shadow: Restart the language server*.

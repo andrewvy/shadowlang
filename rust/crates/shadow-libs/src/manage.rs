@@ -4,6 +4,7 @@
 use crate::names::text_at;
 use crate::*;
 use shadow_deploy::keys::Sign;
+use shadow_deploy::look::Look;
 
 static VERSION: OnceLock<Regex> = OnceLock::new();
 
@@ -304,6 +305,32 @@ pub fn required_bump(d: &ApiDiff) -> &'static str {
     } else {
         "patch"
     }
+}
+
+/// What changed between two releases, for people: a line per name (`whole`), or one per kind of
+/// change with as many names as fit.
+pub fn said_diff(d: &ApiDiff, look: &Look, whole: bool) -> Vec<String> {
+    let kinds = [
+        ('+', &d.added, ["", ""]),
+        ('-', &d.removed, ["  (removed: code using it gets a to-do)", "  (removed: code using them gets a to-do)"]),
+        ('!', &d.retyped, ["  (type changed: callers are re-checked)"; 2]),
+        ('~', &d.reimplemented, ["  (new code, same type)"; 2]),
+    ];
+    let mut out = vec![];
+    for (sign, names, [of_one, of_more]) in kinds {
+        for some in names.chunks(if whole { 1 } else { names.len().max(1) }) {
+            let note = if some.len() == 1 { of_one } else { of_more };
+            out.push(format!("  {}{}", look.signed(sign, &look.names(some, 4 + note.len())), look.dim(note)));
+        }
+    }
+    if !d.footprint.added.is_empty() {
+        out.push(format!("  {}", look.signed('!', &format!("performs new effects: {{{}}}", d.footprint.added.join(", ")))));
+    }
+    if out.is_empty() {
+        out.push("  no change to the API".into());
+    }
+    out.push(format!("  this is a {} change", required_bump(d)));
+    out
 }
 
 fn bump_of(prev: &str, next: &str) -> Result<&'static str> {
@@ -650,12 +677,12 @@ pub(crate) fn explain_own_code(mut e: Error, name: &str, version: &str) -> Error
     // Its own code, which is in the branch as an earlier Shadowlang saved it.
     if e.detail.contains_key("definition") && e.message().starts_with(&format!("{name} {version}: ")) {
         let (note, help) = match e.detail.get("how").and_then(Value::as_str) {
-            Some("left") => ("it was left as it was when something that it uses changed", "change it with `shadow edit` to fit what it uses now, then publish"),
+            Some("left") => ("it was left as it was when something that it uses changed", "change it with `shadow save` to fit what it uses now, then publish"),
             Some("moved") => (
                 "its text means something else than when it was saved, as when an `impl` was written since for a type that it uses",
-                "save it again as it is with `shadow edit`, then publish",
+                "save it again as it is with `shadow save`, then publish",
             ),
-            _ => ("an earlier version of Shadowlang saved this, and allowed it", "change it with `shadow edit` to what this version accepts, then publish"),
+            _ => ("an earlier version of Shadowlang saved this, and allowed it", "change it with `shadow save` to what this version accepts, then publish"),
         };
         e.notes = vec![note.into()];
         e.help = vec![shadow_core::error::Help::msg(help)];

@@ -63,7 +63,7 @@ fn software_keys_are_hybrid_and_the_trust_log_says_which_algorithms_count() {
     assert!(!ok && out.contains("unknown signature algorithm"), "{out}");
     // Work carries on under the policy.
     shadow(&work, &["edit", "app2.shd"]);
-    assert!(shadow(&work, &["promote", "prod"]).contains("prod now serves"));
+    assert!(shadow(&work, &["promote", "prod"]).contains("prod is now "));
     assert_eq!(shadow(&work, &["run", "api.hello", "Ada"]).trim(), "Hi, Ada!");
     // Back to anything the registry knows.
     shadow(&work, &["trust", "algorithms", "--any"]);

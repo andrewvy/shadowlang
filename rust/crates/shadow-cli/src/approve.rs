@@ -5,6 +5,7 @@
 use crate::admin::{Landed, load_pending_trust, parse_ttl, sign_and_land};
 use crate::hubaccount::{bold, dim, green, open_browser, red};
 use crate::servers;
+use crate::term::{answer, look};
 use crate::workspace::{R, Workspace, err, err_help, remember_trust_root};
 use crate::{Args, out, to_v};
 use serde_json::{Map, Value, json};
@@ -519,11 +520,11 @@ pub async fn on_the_page(ws: &mut Workspace, a: &Args, json: bool, about: &About
     let done = match about {
         About::Promotion { env, id } => {
             let req = ws.envs.pending(env, id).await?.ok_or_else(|| err("missing", format!("{env} has no request {id}")))?;
-            let version = shadow_core::short_hash(req.ns.as_deref().unwrap_or_default());
+            let version = look(ws).bold_version(req.ns.as_deref().unwrap_or_default());
             let now = match req.kind.as_str() {
-                "configure" => format!("{env} has the change."),
-                "rollback" => format!("{env} serves {version} again."),
-                _ => format!("{env} now serves {version}."),
+                "configure" => format!("{env} has the change"),
+                "rollback" => format!("{env} is back on {version}"),
+                _ => format!("{env} is now {version}"),
             };
             say(ws, &[vec![ws.envs.title(&req).await?], brief(&req.needs.reasons)].concat());
             let seen = marks(&votes(&ws.envs.approvals_for(env, id).await?));
@@ -540,7 +541,7 @@ pub async fn on_the_page(ws: &mut Workspace, a: &Args, json: bool, about: &About
             say(ws, &r.into_iter().collect::<Vec<_>>());
             let seen = marks(&votes(&requests::approvals(ws.store.as_ref(), *n).await?));
             let look = async |ws: &mut Workspace, seen: &[String]| Ok(merge_now(ws, *n, seen).await?.map(done_there));
-            settle(ws, patience, seen, look, approved).await?.said(format!("#{n} is merged."), format!("shadow request merge {n}"))
+            settle(ws, patience, seen, look, approved).await?.said(format!("#{n} is merged"), format!("shadow request merge {n}"))
         }
         About::Trust(id) => {
             let (se, _) = load_pending_trust(ws.store.as_ref(), id).await?.ok_or_else(|| err("missing", format!("no pending trust change {id}")))?;
@@ -550,7 +551,7 @@ pub async fn on_the_page(ws: &mut Workspace, a: &Args, json: bool, about: &About
             let on = Asked::new(id.clone());
             let look = async |ws: &mut Workspace, seen: &[String]| Ok(trust_now(ws, &on, seen).await?.map(done_there));
             let settled = settle(ws, patience, seen, look, approved).await?;
-            settled.said("It is in the trust log.".into(), format!("shadow approve {}", on.borrow().what))
+            settled.said("The trust log has it".into(), format!("shadow approve {}", on.borrow().what))
         }
     };
     match done {
@@ -582,7 +583,7 @@ impl Settled<Option<()>> {
     /// isn't approved.
     fn said(self, done: String, next: String) -> Result<String, Self> {
         match self {
-            Settled::Done(Some(())) => Ok(done),
+            Settled::Done(Some(())) => Ok(answer().done(&done)),
             Settled::Done(None) => Ok(format!("Finish with: {next}")),
             s => Err(s),
         }

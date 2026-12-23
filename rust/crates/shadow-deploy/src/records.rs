@@ -5,11 +5,12 @@
 use crate::err;
 use crate::trust::{Adopt, EnvRule, NS_APPROVE, Trust, signed_bytes};
 use crate::util::parse_iso;
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use shadow_core::ast::Label;
-use shadow_core::{canonical, hash_of};
+use shadow_core::version::is_meant;
+use shadow_core::{canonical, hash_of, short_hash};
 use shadow_lang::core::grant_covers;
 
 pub const NS_RECORD: &str = "shadowlang-env";
@@ -896,16 +897,16 @@ pub fn align_history<T: Clone>(n: usize, h: Option<&Vec<Option<T>>>) -> Vec<Opti
     out
 }
 
-/// The place in `list` (versions, oldest first) of the one `to` names: a whole hash, or a short
-/// one as commands print it (`#e99a7e9e2d`). A version there twice is the later one.
-pub fn find_version(list: &[String], to: &str) -> Result<Option<usize>, String> {
-    let short = to.trim_start_matches('#');
-    let names = |h: &String| h == to || (short.len() >= 4 && shadow_core::hash::split_hash(h).is_some_and(|(_, hex)| hex.starts_with(short)));
-    let found: Vec<usize> = (0..list.len()).filter(|i| names(&list[*i])).collect();
-    match found.last() {
-        Some(last) if found.iter().any(|i| list[*i] != list[*last]) => Err(format!("{to} names more than one version; give more of its hash")),
-        last => Ok(last.copied()),
+/// The place in `list` (versions, oldest first) of the one that `said` means: by its whole hash,
+/// the first digits of it or its name. A version there twice is the later one.
+pub fn find_version(list: &[String], said: &str) -> Result<Option<usize>, String> {
+    let found: Vec<usize> = (0..list.len()).filter(|i| is_meant(&list[*i], said)).collect();
+    let all: IndexSet<&String> = found.iter().map(|i| &list[*i]).collect();
+    if all.len() < 2 {
+        return Ok(found.last().copied());
     }
+    let digits: Vec<String> = all.into_iter().map(|h| short_hash(h).trim_start_matches('#').to_string()).collect();
+    Err(format!("{said} may be {}: say which one by its digits", digits.join(" or ")))
 }
 
 /// `list` (versions rolled back from) after an environment leaves `left`, oldest first, for `now`.

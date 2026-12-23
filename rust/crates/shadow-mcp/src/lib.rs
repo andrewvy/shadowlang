@@ -19,6 +19,7 @@ use shadow_core::short_hash;
 use shadow_deploy::Keyring;
 use shadow_deploy::comments::{self, About, Comment};
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
+use shadow_deploy::look::Look;
 use shadow_deploy::requests;
 use shadow_deploy::review::format_evidence;
 use shadow_deploy::tables::{self, Done};
@@ -869,7 +870,8 @@ async fn shadow_request_promotion(ws: &mut Workspace, a: &Map<String, Value>) ->
             match ws.envs.finish(&env, &id, &who, None).await {
                 Ok(r) => {
                     let got = tables::evidence(ws.envs.cb.store.as_ref(), &r).await?;
-                    Ok((format!("{env} now serves {}", short_hash(r.ns.as_deref().unwrap_or_default())), r, got))
+                    let on = Look::default().version(r.ns.as_deref().unwrap_or_default());
+                    Ok((Look::default().done(&format!("{env} is now {on}")), r, got))
                 }
                 Err(e) => Err(e),
             }
@@ -878,8 +880,8 @@ async fn shadow_request_promotion(ws: &mut Workspace, a: &Map<String, Value>) ->
             let (ns, held) = ws.envs.version_of(opt(a, "branch").as_deref().unwrap_or("main")).await?;
             let opts = PromoteOptions { one_way: truthy(a.get("oneWay")), grant, held, ..Default::default() };
             ws.envs.promote(&env, &ns, &who, opts).await.map(|r| match r.changed() {
-                true => (format!("{}\n{}", format_evidence(&r.evidence), r.did()), r.record, Some(r.evidence)),
-                false => (r.did(), r.record, None),
+                true => (format!("{}\n{}", format_evidence(&r.evidence), r.did(&Look::default())), r.record, Some(r.evidence)),
+                false => (r.did(&Look::default()), r.record, None),
             })
         }
     };

@@ -3,10 +3,10 @@
 use crate::hubaccount::page;
 use crate::hublink::list;
 use crate::out;
+use crate::term::{answer, version};
 use crate::workspace::{DEV_ENV, Workspace};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use shadow_core::short_hash;
 use shadow_deploy::records::EnvRecord;
 use shadow_deploy::tables::{self, NOT_CHANGED};
 use shadow_store::http::encode_component;
@@ -81,7 +81,7 @@ impl Server {
         Some(match &self.ns {
             None => format!("serves nothing yet: {why}"),
             on if *on == r.ns => format!("goes on without the last change to {}: {why}", r.env),
-            Some(on) => format!("stays on {}: {why}", short_hash(on)),
+            Some(on) => format!("stays on {}: {why}", version(on)),
         })
     }
 
@@ -162,7 +162,7 @@ pub async fn tell(ws: &Workspace, json: bool, text: &str, mut data: Value, done:
     let mut by_tables = stuck.iter().any(|s| s.stays.as_deref() == Some("tables"));
     // One that a Hub knows was just named.
     if let Some(s) = of.stays.filter(|_| !by_tables) {
-        line(&s.line());
+        line(&s.line(&answer()));
         stay.push(json!({ "on": s.on, "why": s.why }));
         by_tables = true;
     }

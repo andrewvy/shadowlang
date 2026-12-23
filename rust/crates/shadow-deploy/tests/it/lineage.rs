@@ -198,7 +198,7 @@ async fn a_request_says_what_it_brings_and_what_it_takes_back() {
 
 /// As `shadow env ls` and `shadow branches` print them: "<name>: <branch>, <how far>: <its newest change>".
 fn listed(all: Vec<(String, Place)>) -> Vec<String> {
-    let words = |x: &Place| Some(format!("{}, {}: {}", x.branch.as_ref()?, x.stands()?, x.change.as_ref()?));
+    let words = |x: &Place| Some(format!("{}, {}: {}", x.branch.as_ref()?, x.stands()?, x.change()?));
     all.iter().map(|(name, x)| format!("{name}: {}", words(x).unwrap_or(if x.ns.is_some() { "nowhere" } else { "nothing yet" }.into()))).collect()
 }
 

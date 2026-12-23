@@ -22,7 +22,7 @@ In an empty folder:
 
 ```sh
 shadow init
-shadow edit <this repository>/examples/chat/chat.shd --intent "chat room"
+shadow save <this repository>/examples/chat/chat.shd --intent "chat room"
 shadow env set dev --router chat.routes --grant Db,Events,Clock,Random,RateLimit,Log,Config \
   --schedule "prune=every hour=chat.prune"
 shadow promote

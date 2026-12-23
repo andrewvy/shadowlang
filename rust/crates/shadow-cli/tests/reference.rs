@@ -10,8 +10,12 @@
 //! The reference was recorded with sh1 hashes. The script runs twice: in sh1, where every
 //! content hash must match, and in sh2, where only the hashes differ: each sh2 hash must stand
 //! where an sh1 hash stood, consistently (the same renaming throughout), and all else matches.
+//!
+//! After a change of what commands say, record it with SHADOW_WRITE_REFERENCE=1 and read the
+//! difference: only the steps that were to say something else may have moved.
 
 use regex::Regex;
+use shadow_deploy::look::Look;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -206,7 +210,9 @@ fn run_steps(work: &Path, bin: &[String], steps: &[Vec<&str>], env: &[(&str, Str
     out
 }
 
-const HASHES: &str = r"req_[0-9a-f]{16}|#[0-9a-f]{10}\b|sh2_[0-9a-f]{64}|sh1_[0-9a-f]{32}|SHA256:[A-Za-z0-9+/]{43}|\b[0-9a-f]{24}\b";
+/// The last one is a version as people read it: `keen-meadow 29cf17`.
+const HASHES: &str =
+    r"req_[0-9a-f]{16}|#[0-9a-f]{10}\b|sh2_[0-9a-f]{64}|sh1_[0-9a-f]{32}|SHA256:[A-Za-z0-9+/]{43}|\b[0-9a-f]{24}\b|\b[a-z]+-[a-z]+ [0-9a-f]{6}\b";
 
 fn tokens(steps: &[Step]) -> HashSet<String> {
     let re = Regex::new(HASHES).unwrap();
@@ -231,6 +237,9 @@ fn without_sig_alg(v: serde_json::Value) -> serde_json::Value {
 fn normalize(steps: &[Step], work: &Path, shared: &HashSet<String>) -> Vec<(i32, String, String)> {
     let hashes = Regex::new(HASHES).unwrap();
     let time = Regex::new(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z").unwrap();
+    // Columns are as wide as what is in them.
+    let ago = Regex::new(r"(just now|\d+ min ago)( ?)( *)").unwrap();
+    let after_a_hash = Regex::new(r"(<h\d+>)  +").unwrap();
     let ms = Regex::new(r"in \d+(\.\d+)? ms").unwrap();
     let port = Regex::new(r"(localhost|127\.0\.0\.1):\d+").unwrap();
     let secret = Regex::new(r"([?#&/=])[A-Za-z0-9_-]{20,}").unwrap();
@@ -295,7 +304,7 @@ fn normalize(steps: &[Step], work: &Path, shared: &HashSet<String>) -> Vec<(i32,
             .replace("names and summaries in the registry", "names in the registry")
             // The project's own libraries came to need no registry after it.
             .replace("\n            (shadowlang/* libraries need none: they come from the public one)", "")
-            .replace("  no README: a README.md says what the library is for and how to start, on the registry and in `shadow doc` (`shadow edit README.md`)\n", "");
+            .replace("  no README: a README.md says what the library is for and how to start, on the registry and in `shadow doc` (`shadow save README.md`)\n", "");
         // `shadow init` writes an AGENTS.md since then.
         let s = s
             .replace("wrote AGENTS.md, which tells coding agents how to work here (CLAUDE.md points to it)\n", "")
@@ -307,10 +316,11 @@ fn normalize(steps: &[Step], work: &Path, shared: &HashSet<String>) -> Vec<(i32,
         let s = rolled_back.replace_all(&s, "").to_string();
         let s = under.replace_all(&s, |c: &regex::Captures| c[0].replace('\\', "/")).to_string();
         let s = time.replace_all(&s, "<time>").to_string();
+        let s = ago.replace_all(&s, "<ago>$2").to_string();
         let s = ms.replace_all(&s, "in <n> ms").to_string();
         let s = port.replace_all(&s, "$1:<port>").to_string();
         let s = if s.contains("http://") { secret.replace_all(&s, "$1<secret>").to_string() } else { s };
-        hashes
+        let s = hashes
             .replace_all(&s, |c: &regex::Captures| {
                 let t = c[0].to_string();
                 if shared.contains(&t) {
@@ -321,7 +331,8 @@ fn normalize(steps: &[Step], work: &Path, shared: &HashSet<String>) -> Vec<(i32,
                 let n = names.values().filter(|x| x[1..].starts_with(kind)).count();
                 names.entry(t).or_insert_with(|| format!("<{kind}{n}>")).clone()
             })
-            .to_string()
+            .to_string();
+        after_a_hash.replace_all(&s, "$1  ").to_string()
     };
     let sig = Regex::new(r#""U1NIU0lH[A-Za-z0-9+/=]*""#).unwrap();
     // --json output: the same values, keys in any order.
@@ -376,7 +387,7 @@ fn same_output_as_the_reference() {
     let tmp = tempfile::tempdir().unwrap();
     let rs_work = tmp.path().join("rs");
     let rs = run_script(&rs_work, &rs_bin(), "sh1");
-    compare(&script(), &reference("script"), &reference_work(), &rs, &rs_work);
+    compare_or_record("script", &script(), &rs, &rs_work);
 }
 
 /// The same script with sh2 hashes: identical but for a consistent renaming of hashes.
@@ -420,6 +431,7 @@ fn an_sh1_workspace_carries_on_in_sh2() {
         let v: serde_json::Value = serde_json::from_str(&store.get(&k).unwrap().unwrap().body).unwrap();
         let (old, new) = (k["rehash/".len()..].to_string(), v["to"].as_str().unwrap().to_string());
         map.push((format!("#{}", &old[4..14]), format!("#{}", &new[4..14])));
+        map.push((Look::default().version(&old), Look::default().version(&new)));
         map.push((old, new));
     }
     assert!(map.len() > 20, "the rehash map has {} entries", map.len());
@@ -527,6 +539,38 @@ fn a_strict_environment_moves_once_a_human_approves() {
     let rec: serde_json::Value = serde_json::from_str(&r[4].stdout).unwrap_or_else(|e| panic!("{e}: {}", show(4)));
     let ns = rec.pointer("/record/ns").or_else(|| rec.get("ns")).and_then(|v| v.as_str()).unwrap_or_default().to_string();
     assert!(ns.starts_with("sh2_") || r[4].stdout.contains("\"ns\": \"sh2_"), "prod serves sh2 now: {}", show(4));
+}
+
+/// This build's run against what is recorded in rust/corpus/cli/<name>.json. With
+/// `SHADOW_WRITE_REFERENCE` set, the steps that differ are recorded there first.
+fn compare_or_record(name: &str, steps: &[Vec<&str>], rs: &[Step], rs_work: &Path) {
+    let mut want = reference(name);
+    if std::env::var_os("SHADOW_WRITE_REFERENCE").is_some() {
+        let path = rs_work.display().to_string();
+        let said = |s: &str| s.replace(&path, "<work>");
+        // Where a step that differs names what another step names, by an id made at random, they
+        // are all recorded again.
+        for only_these in [true, false] {
+            let differ = differing(&want, rs, rs_work);
+            if differ.is_empty() {
+                break;
+            }
+            for (i, step) in rs.iter().enumerate().filter(|(i, _)| !only_these || differ.contains(i)) {
+                want[i] = Step { code: step.code, stdout: said(&step.stdout), stderr: said(&step.stderr) };
+            }
+        }
+        let all: Vec<serde_json::Value> = want.iter().map(|s| serde_json::json!({ "code": s.code, "stdout": s.stdout, "stderr": s.stderr })).collect();
+        let to = repo().join("rust/corpus/cli").join(format!("{name}.json"));
+        std::fs::write(to, serde_json::to_string_pretty(&all).unwrap() + "\n").unwrap();
+    }
+    compare(steps, &want, &reference_work(), rs, rs_work);
+}
+
+/// The steps of a run that don't say what is recorded for them.
+fn differing(want: &[Step], rs: &[Step], rs_work: &Path) -> Vec<usize> {
+    let shared: HashSet<String> = tokens(want).intersection(&tokens(rs)).cloned().collect();
+    let (was, now) = (normalize(want, &reference_work(), &shared), normalize(rs, rs_work, &shared));
+    (0..rs.len()).filter(|i| was[*i] != now[*i]).collect()
 }
 
 /// The reference (`want`) against this build's run (`rs`).
@@ -669,7 +713,7 @@ fn same_output_behind_a_hub() {
         // The entry that dropped main's rule.
         st.stdout = st.stdout.replace("  3 entries; threshold", "  2 entries; threshold");
     }
-    compare(&all, &reference("hub"), &reference_work(), &steps, &work);
+    compare_or_record("hub", &all, &steps, &work);
 }
 
 /// A step of the workbench script: a command, or a change to a file between commands.
@@ -772,7 +816,7 @@ fn find_scratch_and_save_like_the_reference() {
     let tmp = tempfile::tempdir().unwrap();
     let rs_work = tmp.path().join("rs");
     let (steps, rs) = run_workbench(&rs_work, &rs_bin());
-    compare(&steps, &reference("workbench"), &reference_work(), &rs, &rs_work);
+    compare_or_record("workbench", &steps, &rs, &rs_work);
     // The workbench file ends the same.
     let want = std::fs::read_to_string(repo().join("rust/corpus/cli/workbench.shd")).unwrap();
     assert_eq!(std::fs::read_to_string(rs_work.join("wb.shd")).unwrap(), want);
@@ -872,5 +916,5 @@ fn libraries_like_the_reference() {
     let tmp = tempfile::tempdir().unwrap();
     let work = tmp.path().join("rs");
     let (steps, rs) = run_lib(&work, &rs_bin(), &rs_bin());
-    compare(&steps, &reference("libraries"), &reference_work(), &rs, &work);
+    compare_or_record("libraries", &steps, &rs, &work);
 }

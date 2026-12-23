@@ -8,6 +8,7 @@
 
 use crate::Args;
 use crate::hublink::{Linked, Own, count, link, list};
+use crate::term::aside;
 use crate::workspace::{R, err, err_help, read_config, workspace_root, write_config};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -16,20 +17,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-fn color() -> bool {
-    std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none()
-}
 pub(crate) fn bold(s: &str) -> String {
-    if color() { format!("\x1b[1m{s}\x1b[22m") } else { s.to_string() }
+    aside().bold(s)
 }
 pub(crate) fn green(s: &str) -> String {
-    if color() { format!("\x1b[32m{s}\x1b[39m") } else { s.to_string() }
+    aside().green(s)
 }
 pub(crate) fn red(s: &str) -> String {
-    if color() { format!("\x1b[31m{s}\x1b[39m") } else { s.to_string() }
+    aside().red(s)
 }
 pub(crate) fn dim(s: &str) -> String {
-    if color() { format!("\x1b[2m{s}\x1b[22m") } else { s.to_string() }
+    aside().dim(s)
 }
 
 fn env_var(k: &str) -> Option<String> {
@@ -1117,7 +1115,7 @@ async fn create_project(a: &Args, name: Option<&str>) -> R<u8> {
     match use_project(&s, &slug, Own::Ask, json).await {
         Ok(l) => {
             if !json && l.definitions == 0 && l.brought.is_none() {
-                eprintln!("\nTo add code to it and serve it:\n  shadow edit app.shd\n  shadow promote\n  shadow serve");
+                eprintln!("\nTo add code to it and serve it:\n  shadow save app.shd\n  shadow promote\n  shadow serve");
             }
             Ok(0)
         }

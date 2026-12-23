@@ -13,6 +13,7 @@ pub mod nested;
 pub mod strip;
 pub mod text;
 pub mod verify;
+pub mod version;
 
 pub use fsstore::{FsStore, StoredObject};
 pub use hash::{canonical, etag_of, hash_of, short_hash, try_hash_of};
