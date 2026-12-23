@@ -4,6 +4,7 @@
 //! The parser asks [`instead`] where it can't go on. The code is refused whatever this finds: it
 //! only gives better words than "expected `;`", and an edit where it is clear what was meant.
 
+pub mod names;
 mod shapes;
 mod values;
 
@@ -84,7 +85,7 @@ pub(crate) fn not_a_keyword(toks: &[Tok], at: usize, hint: &str) -> Box<ShadowEr
     let t = &toks[at];
     // `return x` has an exact fix: drop the keyword.
     let edits = match toks.get(at + 1) {
-        Some(n) if t.v == "return" && n.t != T::Eof => Some(vec![Edit { span: Span::new(t.pos, n.pos), text: String::new() }]),
+        Some(n) if t.v == "return" && n.t != T::Eof && !closes(n) => Some(vec![Edit { span: Span::new(t.pos, n.pos), text: String::new() }]),
         _ => None,
     };
     let applicability = edits.as_ref().map(|_| Applicability::Machine);
@@ -332,7 +333,7 @@ fn opens(t: &Tok) -> bool {
     t.t == T::TextStart || t.t == T::Sym && matches!(t.v.as_str(), "(" | "[" | "{" | "#[")
 }
 
-fn closes(t: &Tok) -> bool {
+pub(crate) fn closes(t: &Tok) -> bool {
     t.t == T::TextEnd || t.t == T::Sym && matches!(t.v.as_str(), ")" | "]" | "}")
 }
 

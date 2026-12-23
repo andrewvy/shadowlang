@@ -11,6 +11,7 @@ mod constants;
 mod costs;
 mod crypto_builtins;
 mod deep_values;
+mod guesses;
 mod imports;
 mod interpolation_and_pipes;
 mod jets;

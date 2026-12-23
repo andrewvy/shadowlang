@@ -208,6 +208,8 @@ struct Lexer {
     toks: Vec<Tok>,
     /// `///` lines, in order: where each starts and its text after `///` (and one space).
     docs: Vec<(Pos, String)>,
+    /// Where each comment is, the `///` lines too.
+    comments: Vec<Span>,
     /// How many elements and texts with `${..}` parts are being read, each inside the one before.
     open: usize,
 }
@@ -220,6 +222,21 @@ pub struct DocLine {
 }
 
 impl Lexer {
+    fn new(src: &str) -> Lexer {
+        Lexer { src: src.encode_utf16().collect(), i: 0, line: 1, col: 1, toks: vec![], docs: vec![], comments: vec![], open: 0 }
+    }
+
+    fn all(&mut self) -> PResult<()> {
+        while self.i < self.src.len() {
+            if self.markup_here() {
+                self.element()?;
+            } else {
+                self.one()?;
+            }
+        }
+        Ok(())
+    }
+
     fn at(&self, j: usize) -> Option<u16> {
         self.src.get(j).copied()
     }
@@ -477,6 +494,7 @@ impl Lexer {
             while self.i < self.src.len() && !self.is(self.i, b'\n') {
                 self.adv(1);
             }
+            self.comments.push(Span::new(pos, self.here()));
             if doc {
                 let mut text = self.slice(start + 3, self.i);
                 if text.ends_with('\r') {
@@ -782,18 +800,19 @@ pub fn lex(src: &str) -> PResult<Vec<Tok>> {
 
 /// The tokens and the `///` doc lines.
 pub fn lex_with_docs(src: &str) -> PResult<(Vec<Tok>, Vec<DocLine>)> {
-    let mut l = Lexer { src: src.encode_utf16().collect(), i: 0, line: 1, col: 1, toks: Vec::new(), docs: Vec::new(), open: 0 };
-    while l.i < l.src.len() {
-        if l.markup_here() {
-            l.element()?;
-        } else {
-            l.one()?;
-        }
-    }
+    let mut l = Lexer::new(src);
+    l.all()?;
     let here = l.here();
     l.toks.push(Tok { t: T::Eof, v: String::new(), num: 0, pos: here, end: here });
     let docs = l.docs.into_iter().map(|(pos, text)| DocLine { pos, text }).collect();
     Ok((l.toks, docs))
+}
+
+/// Where the comments are, as far as the source can be read.
+pub fn comments(src: &str) -> Vec<Span> {
+    let mut l = Lexer::new(src);
+    let _ = l.all();
+    l.comments
 }
 
 /// The label where one construct more is inside others than code may nest.

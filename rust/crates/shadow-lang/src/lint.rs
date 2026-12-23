@@ -281,6 +281,11 @@ impl<'a> Lines<'a> {
     }
 }
 
+/// What stands at `at` in the text of a file.
+pub fn text_at(source: &str, at: &Span) -> String {
+    Lines::new(source).slice(at)
+}
+
 fn is_upper_camel(s: &str) -> bool {
     let mut cs = s.chars();
     cs.next().is_some_and(|c| c.is_ascii_uppercase()) && cs.all(|c| c.is_ascii_alphanumeric())

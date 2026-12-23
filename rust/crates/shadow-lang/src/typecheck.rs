@@ -32,6 +32,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::rc::Rc;
 use std::sync::Arc;
 
+mod meant;
+use meant::NOT_CALLED;
+pub use meant::Named;
+
 pub type TResult<T> = Result<T, Box<ShadowError>>;
 
 /// What the checker needs to know about the namespace.
@@ -92,6 +96,23 @@ pub trait TypeEnv {
     /// Whether a ref / bref names a test.
     fn is_test(&self, _e: &Expr) -> bool {
         false
+    }
+    /// Does code here call a function or another value `name`?
+    fn is_named(&self, _name: &str) -> bool {
+        false
+    }
+    /// The type of what code here calls `name`. None also for what isn't loaded: a codebase loads
+    /// that then, and has the code checked again, for the sake of the error.
+    fn named(&self, _name: &str) -> Option<Named> {
+        None
+    }
+    /// The names of everything that code here can use, for help with one that isn't there.
+    fn all_names(&self) -> Vec<String> {
+        vec![]
+    }
+    /// What is written at `at`, if the code being checked was given as text.
+    fn text(&self, _at: &Span) -> Option<String> {
+        None
     }
 }
 
@@ -244,6 +265,8 @@ fn parts_of(t: &Type) -> u64 {
     }
 }
 
+const SECRET_NOTE: &str = "a secret's value is read only with `declassify(s, \"reason\")`, which performs the `Declassify` effect";
+
 /// What a handler of `Db` gets of a table: it can pass that on, but not look inside.
 const SEALED: &[&str] = &["DbKey", "DbValue", "DbPlan"];
 
@@ -288,6 +311,22 @@ pub fn result_expr(mut e: &Expr) -> &Expr {
         e = body;
     }
     e
+}
+
+/// What a call is of where the function has no name of its own.
+const UNNAMED: &str = "this function";
+
+fn said(callee: &str) -> String {
+    if callee == UNNAMED { callee.into() } else { tick(callee) }
+}
+
+/// What is expected of the expression that a function gives, with its return type at `ret`.
+fn returned(e: &Expr, ret: Option<Span>) -> Expectation {
+    let x = Expectation::new(Some(e), "the return value");
+    match ret {
+        Some(ret) => x.because(move |exp| Some(Label { span: ret, message: format!("expected {} because of this return type", tick(exp)) })),
+        None => x,
+    }
 }
 
 fn key(e: &Expr) -> usize {
@@ -579,6 +618,11 @@ pub struct Checker<'e> {
     later: Vec<Later>,
     /// The built-in function that is being called: any other is used as a value.
     called: Option<usize>,
+    /// The call whose function is being looked at, if that is read from a field.
+    call: Option<meant::Call>,
+    /// The code that is being checked, the type it says it gives, and where it says so.
+    body: Option<&'e Expr>,
+    declared: Option<(Type, Option<Span>)>,
     clauses: Vec<ClauseCx>,
     current: Option<(Type, Type, Expectation)>,
     /// The type inferred for each expression, for the label check that runs after.
@@ -661,6 +705,8 @@ fn check_all(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv, look: &m
     let Type::Fn { eff: sig_eff, ret: sig_ret, .. } = &d.sig else {
         return Err(Box::new(ShadowError::simple("internal", "internal: a signature is not a function type")));
     };
+    c.body = Some(&d.body);
+    c.declared = Some(((**sig_ret).clone(), ds.as_ref().map(|ds| ds.ret)));
     for e in sig_eff {
         if is_eff_param(e) || is_local_eff(e) {
             continue;
@@ -700,11 +746,7 @@ fn check_all(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv, look: &m
     };
     let ExprKind::Lam { body: lam_body, .. } = &d.body.k else { return Err(Box::new(ShadowError::simple("internal", "internal: a body is not a lambda"))) };
     let result = result_expr(lam_body);
-    let mut x = Expectation::new(Some(result), "the return value");
-    if let Some(ds) = ds.clone() {
-        x = x.because(move |exp| Some(Label { span: ds.ret, message: format!("expected {} because of this return type", tick(exp)) }));
-    }
-    c.expect(lam_ret, sig_ret, x).map_err(diag)?;
+    c.expect(lam_ret, sig_ret, returned(result, ds.as_ref().map(|ds| ds.ret))).map_err(diag)?;
     c.settle_orders();
     c.check_paths(true).map_err(diag)?;
     c.check_html_holes().map_err(diag)?;
@@ -752,7 +794,7 @@ fn check_all(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv, look: &m
             .iter()
             .skip(1)
             .enumerate()
-            .map(|(i, o)| Label { span: o.0, message: format!("{} performs {}", tick(&o.1), tick(shown_extra.get(i + 1).map_or("", |s| s))) })
+            .map(|(i, o)| Label { span: o.0, message: format!("{} performs {}", said(&o.1), tick(shown_extra.get(i + 1).map_or("", |s| s))) })
             .collect();
         if let Some(ds) = &ds {
             labels.push(Label {
@@ -772,7 +814,7 @@ fn check_all(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv, look: &m
                 Applicability::Maybe,
             )]);
         if let Some(o) = origins.first() {
-            parts = parts.label(format!("{} performs {}", tick(&o.1), tick(&shown_extra[0])));
+            parts = parts.label(format!("{} performs {}", said(&o.1), tick(&shown_extra[0])));
         }
         return Err(Box::new(ShadowError::new(
             "effect",
@@ -872,6 +914,9 @@ impl<'e> Checker<'e> {
             ruled: vec![],
             later: vec![],
             called: None,
+            call: None,
+            body: None,
+            declared: None,
             clauses: vec![],
             current: None,
             types: HashMap::new(),
@@ -919,7 +964,7 @@ impl<'e> Checker<'e> {
             "the rules of a table are worked out before the app runs, by `shadow promote` and by each server, and nothing is granted there".into(),
         ]);
         if let Some((_, (span, what))) = origins.iter().find(|(e, _)| *e == extra[0]) {
-            parts = DiagParts { span: Some(*span), ..parts }.label(format!("{} performs {}", tick(what), tick(&shown[0])));
+            parts = DiagParts { span: Some(*span), ..parts }.label(format!("{} performs {}", said(what), tick(&shown[0])));
         }
         Box::new(ShadowError::new(
             "effect",
@@ -2017,6 +2062,9 @@ impl<'e> Checker<'e> {
                     tick(&f),
                     tick(&fs)
                 ));
+                if matches!(fc, Type::Text | Type::Int) {
+                    help.push(meant::part_of_path(&fs));
+                }
                 help.push(Help::msg(format!(
                     "put them under a guard that passes on {}: `Route.with(guard, routes)` with `fn guard(req: Request): Result<{fs}, HttpError>`",
                     tick(&fs)
@@ -2056,9 +2104,12 @@ impl<'e> Checker<'e> {
         if x.what == "the condition" && f == "Int" {
             notes.push("conditions must be `Bool`; compare explicitly, as in `n != 0`".into());
         }
+        if let Some(h) = self.by_its_place(found, expected, x) {
+            return (vec![h], notes);
+        }
         if e == "Text" && f == "Int" {
             help.push(fix("convert the number to text", wrap("Int.toText(", ")"), Applicability::Maybe));
-        } else if e == "Int" && f == "Text" {
+        } else if e == "Int" && f == "Text" && !self.is_written(x) {
             help.push(fix(
                 "parse the text, with a fallback for text that is not a number",
                 wrap("Option.withDefault(Text.toInt(", "), 0)"),
@@ -2084,6 +2135,11 @@ impl<'e> Checker<'e> {
                 Some(vec![Edit { span: span_of_node(span.unwrap()), text: String::new() }]),
                 Applicability::Maybe,
             ));
+        } else if let Some((h, note)) = self.conversion(found, expected, span, x) {
+            help.push(h);
+            notes.extend(note);
+        } else {
+            help.extend(self.in_other_places(found, expected, x));
         }
         (help, notes)
     }
@@ -2196,7 +2252,7 @@ impl<'e> Checker<'e> {
             DiagParts { span: span.as_deref().map(span_of_node), ..Default::default() }
                 .label(format!("{} cannot {what} a {}", tick(&self.def_name), tick(&name)))
                 .notes(if h == "Secret" {
-                    vec!["a secret's value is read only with `declassify(s, \"reason\")`, which performs the `Declassify` effect".into()]
+                    vec![SECRET_NOTE.into()]
                 } else if SEALED.contains(&h) {
                     vec![sealed_note(h)]
                 } else {
@@ -2316,8 +2372,7 @@ impl<'e> Checker<'e> {
     fn callee_name(&self, f: &Expr) -> String {
         match &f.k {
             ExprKind::Builtin { name, .. } => name.clone(),
-            ExprKind::Local { .. } => "this local function".into(),
-            _ => self.env.term_name(f).unwrap_or_else(|| "this function".into()),
+            _ => self.env.term_name(f).unwrap_or_else(|| UNNAMED.into()),
         }
     }
 
@@ -2490,7 +2545,8 @@ impl<'e> Checker<'e> {
                 match &t {
                     Type::Option { a } => {
                         let v = self.fresh();
-                        self.expect(&Type::Option { a: Box::new(v) }, &ret, Expectation::new(Some(e), "the early return of `?`").because(|_| None))?;
+                        let x = Expectation::new(Some(e), "the early return of `?`");
+                        self.expect(&Type::Option { a: Box::new(v) }, &ret, x).map_err(|why| self.leaves_early(e, inner, &t, &ret).unwrap_or(why))?;
                         Ok((**a).clone())
                     }
                     Type::Named { h, args } if h == "Result" => {
@@ -2499,49 +2555,8 @@ impl<'e> Checker<'e> {
                             _ => (self.fresh(), self.fresh()),
                         };
                         let want = Type::Named { h: "Result".into(), args: Some(vec![self.fresh(), err.clone()]) };
-                        let rr = self.resolve(&ret);
-                        if !matches!(&rr, Type::Named { h, .. } if h == "Result") && !matches!(rr, Type::Var { .. }) {
-                            let shown = self.show(&ret);
-                            let shown_err = self.show(&err);
-                            let span = e.span.clone().or_else(|| self.at.clone());
-                            return Err(self.fail(
-                                "S0312",
-                                "`?` needs the function to return a `Result`",
-                                DiagParts { span: span.as_deref().map(span_of_node), ..Default::default() }
-                                    .label(format!("this returns early with `Err(..)`, but the function returns {}", tick(&shown)))
-                                    .help(vec![Help::msg(format!(
-                                        "make the return type {}, or handle the error with `match`",
-                                        tick(&format!("Result<{shown}, {shown_err}>"))
-                                    ))]),
-                                &[],
-                            ));
-                        }
-                        // `?` from another error type into a handler's HttpError: say how to convert.
-                        let ret_err = match self.resolve(&ret) {
-                            Type::Named { h, args: Some(a) } if h == "Result" && a.len() == 2 => Some(self.zonk(&a[1])),
-                            _ => None,
-                        };
-                        let this_err = self.zonk(&err);
-                        if matches!(&ret_err, Some(Type::Named { h, .. }) if h == "HttpError")
-                            && !matches!(this_err, Type::Var { .. })
-                            && !matches!(&this_err, Type::Named { h, .. } if h == "HttpError")
-                        {
-                            let shown_err = self.show(&this_err);
-                            let span = e.span.clone().or_else(|| self.at.clone());
-                            return Err(self.fail(
-                                "S0302",
-                                "mismatched types",
-                                DiagParts { span: span.as_deref().map(span_of_node), ..Default::default() }
-                                    .label(format!("this fails with {}, but the function's errors are {}", tick(&shown_err), tick("HttpError")))
-                                    .help(vec![Help::msg(format!(
-                                        "turn the error into an HttpError first, as in {}, or {} for another status",
-                                        tick("std.Result.mapErr(r, HttpError.badRequest)?"),
-                                        tick("std.Result.mapErr(r, fn(m: Text) => HttpError.new(422, m))?")
-                                    ))]),
-                                &[],
-                            ));
-                        }
-                        self.expect(&want, &ret, Expectation::new(Some(e), "the early return of `?`"))?;
+                        let x = Expectation::new(Some(e), "the early return of `?`");
+                        self.expect(&want, &ret, x).map_err(|why| self.leaves_early(e, inner, &t, &ret).unwrap_or(why))?;
                         Ok(ok)
                     }
                     Type::Var { .. } => Err(self.fail(
@@ -2580,7 +2595,7 @@ impl<'e> Checker<'e> {
                 let x = Expectation::new(Some(result_expr(el)), "the else branch").because(move |exp| {
                     then_span.as_ref().map(|s| Label { span: span_of_node(s), message: format!("the then branch has type {}", tick(exp)) })
                 });
-                self.expect(&et, &tt, x)?;
+                self.expect(&et, &tt, x).map_err(|why| self.other_branch(e, t, &tt, &et).unwrap_or(why))?;
                 Ok(tt)
             }
             ExprKind::Match { scrut, cases, let_else } => {
@@ -2600,7 +2615,7 @@ impl<'e> Checker<'e> {
                             let x = Expectation::new(Some(&c.body), "a match arm").because(move |exp| {
                                 fs.as_ref().map(|s| Label { span: span_of_node(s), message: format!("the first arm has type {}", tick(exp)) })
                             });
-                            self.expect(&bt, &r, x)?;
+                            self.expect(&bt, &r, x).map_err(|why| self.other_branch(e, &cases[0].body, &r, &bt).unwrap_or(why))?;
                         }
                         None => {
                             rt = Some(bt);
@@ -2708,11 +2723,13 @@ impl<'e> Checker<'e> {
                 Ok(named_of(type_, targs))
             }
             ExprKind::Field { e: inner, name } => {
+                let call = self.call.take().filter(|c| c.field == key(e));
                 let r0 = self.infer(inner, locals, effs)?;
                 if matches!(self.resolve(&r0), Type::Var { .. }) {
                     self.check_paths(false)?;
                 }
                 let rt = self.resolve(&r0);
+                let method = |c: &Self, fields: &[(String, Type)]| c.at.as_deref().map(|a| c.method(&rt, fields, name, a, call)).unwrap_or_default();
                 let name_span: Option<Arc<NodeSpan>> = self.at.as_ref().map(|a| match a.name {
                     Some(n) => Arc::new(NodeSpan { start: n.start, end: n.end, ..Default::default() }),
                     None => a.clone(),
@@ -2737,42 +2754,52 @@ impl<'e> Checker<'e> {
                         ));
                     }
                     let shown = self.show(&rt);
+                    let (help, notes) = method(self, &[]);
                     return Err(self.fail(
                         "S0303",
                         format!("{} has no fields", tick(&shown)),
-                        DiagParts { span: name_span.as_deref().map(span_of_node), ..Default::default() }.label(format!(
-                            "cannot read {} from a {}",
-                            tick(name),
-                            tick(&shown)
-                        )),
+                        DiagParts { span: name_span.as_deref().map(span_of_node), ..Default::default() }
+                            .label(format!("cannot read {} from a {}", tick(name), tick(&shown)))
+                            .help(help)
+                            .notes(notes),
                         &[],
                     ));
                 };
                 let td = self.type_def(h)?;
-                self.see_inside(h, &td, "read the fields of", name_span.clone())?;
+                // Of a type that is closed here, `m.get(key)` means one of its functions.
+                if let Err(mut closed) = self.see_inside(h, &td, "read the fields of", name_span.clone()) {
+                    let (help, notes) = method(self, &[]);
+                    if help.is_empty() && notes.is_empty() || td.record.iter().flatten().any(|(n, _)| n == name) {
+                        if let CErr::Diag(e) = &mut closed {
+                            e.help.extend(help);
+                            e.notes.extend(notes);
+                        }
+                        return Err(closed);
+                    }
+                    let shown = self.show(&rt);
+                    return Err(self.fail(
+                        "S0303",
+                        format!("{} has no fields that {} can read", tick(&shown), tick(&self.def_name)),
+                        DiagParts { span: name_span.as_deref().map(span_of_node), ..Default::default() }
+                            .label(format!("cannot read {} from a {}", tick(name), tick(&shown)))
+                            .help(help)
+                            .notes(notes),
+                        &[],
+                    ));
+                }
                 let Some(ft) = td.record.iter().flatten().find(|(n, _)| n == name).map(|(_, t)| t.clone()) else {
                     let fields: Vec<String> = td.record.iter().flatten().map(|(n, _)| n.clone()).collect();
-                    let s = suggest(name, &fields);
                     let ns = name_span.as_deref().map(span_of_node);
+                    let (help, mut notes) = method(self, td.record.as_deref().unwrap_or_default());
+                    if !fields.is_empty() {
+                        notes.insert(0, format!("{} has fields {}", tick(&self.env.type_name(h)), list(&ticks(&fields))));
+                    } else if td.variants.is_some() {
+                        notes.insert(0, format!("{} is a variant type; use `match` to read it", tick(&self.env.type_name(h))));
+                    }
                     return Err(self.fail(
                         "S0303",
                         format!("{} has no field {}", tick(&self.env.type_name(h)), tick(name)),
-                        DiagParts { span: ns, ..Default::default() }
-                            .label("unknown field")
-                            .notes(if fields.is_empty() {
-                                vec![format!("{} is a variant type; use `match` to read it", tick(&self.env.type_name(h)))]
-                            } else {
-                                vec![format!("{} has fields {}", tick(&self.env.type_name(h)), list(&ticks(&fields)))]
-                            })
-                            .help(if s.is_empty() {
-                                vec![]
-                            } else {
-                                vec![Help {
-                                    message: format!("a field with a similar name exists: {}", tick(&s[0])),
-                                    edits: ns.filter(|n| n.end.is_some()).map(|n| vec![Edit { span: n, text: s[0].clone() }]),
-                                    applicability: Some(Applicability::Maybe),
-                                }]
-                            }),
+                        DiagParts { span: ns, ..Default::default() }.label("unknown field").notes(notes).help(help),
                         &[],
                     ));
                 };
@@ -3050,6 +3077,9 @@ impl<'e> Checker<'e> {
         let built_in = matches!(f.k, ExprKind::Builtin { .. });
         self.called = built_in.then(|| key(f));
         let ruled = self.ruled.len();
+        if matches!(f.k, ExprKind::Field { .. }) {
+            self.call = Some(meant::Call { field: key(f), args: args.len(), parentheses: e.span.as_ref().and_then(|s| s.inner) });
+        }
         let ft0 = self.infer(f, locals, effs)?;
         if built_in && let Some(r) = self.ruled.get_mut(ruled) {
             r.args = args.iter().map(|x| x.span.clone()).collect();
@@ -3077,7 +3107,14 @@ impl<'e> Checker<'e> {
             for (i, x) in args.iter().enumerate() {
                 if !untyped(x) {
                     let t = self.infer(x, locals, effs)?;
-                    self.expect(&t, &sig[i], Expectation::new(Some(x), format!("argument {} of {}", i + 1, tick(&callee))))?;
+                    let expected = || Expectation::new(Some(x), format!("argument {} of {}", i + 1, said(&callee)));
+                    if let Err(wrong) = self.expect(&t, &sig[i], expected()) {
+                        // What goes where instead can be said once it is known what the others are.
+                        for later in args.iter().skip(i + 1).filter(|x| !untyped(x)) {
+                            let _ = self.infer(later, locals, effs);
+                        }
+                        return Err(self.expect(&t, &sig[i], expected()).err().unwrap_or(wrong));
+                    }
                     got[i] = Some(t);
                 }
             }
@@ -3128,8 +3165,8 @@ impl<'e> Checker<'e> {
             let shown = self.show(&ft);
             return Err(self.fail(
                 "S0307",
-                format!("{} is not a function", tick(&callee)),
-                DiagParts::default().label(format!("this has type {}, which cannot be called", tick(&shown))),
+                if callee == UNNAMED { "this is not a function".into() } else { format!("{} is not a function", tick(&callee)) },
+                DiagParts::default().label(format!("this has type {}, which cannot be called", tick(&shown))).help(self.called_anyway(e, f, args, &ft)),
                 &[],
             ));
         };
@@ -3137,17 +3174,8 @@ impl<'e> Checker<'e> {
             let n = params.len();
             let extra: Vec<Span> = args.iter().skip(n).filter_map(|a| a.span.as_deref().map(span_of_node)).collect();
             let mut help = vec![];
-            if arg_types.len() < n
-                && args.len() < n
-                && let Some(end) = self.at.as_ref().and_then(|a| a.end)
-            {
-                let close = Pos::new(end.line, end.col - 1);
-                let holes: Vec<String> = (0..n - arg_types.len()).map(|i| format!("?arg{}", arg_types.len() + i + 1)).collect();
-                help.push(Help::fix(
-                    format!("fill the missing argument{} with typed holes to keep going", if n - arg_types.len() > 1 { "s" } else { "" }),
-                    vec![Edit { span: at(close), text: format!("{}{}", if arg_types.is_empty() { "" } else { ", " }, holes.join(", ")) }],
-                    Applicability::Placeholder,
-                ));
+            if arg_types.len() < n {
+                help.push(self.left_out(&callee, e, params, &arg_types));
             }
             if !extra.is_empty() {
                 help.push(Help::msg(format!("remove the extra argument{}", if extra.len() > 1 { "s" } else { "" })));
@@ -3156,12 +3184,17 @@ impl<'e> Checker<'e> {
             if let Some(eff) = params.first().filter(|_| built_in).and_then(table_effects) {
                 self.include(&["Db".into()], &eff, None)?;
             }
-            let shown = self.show(&ft);
+            // `Route.get("/", home())`: the function is wanted, not what it gives.
+            if args.is_empty() && self.is_argument() {
+                let edits = self.at.as_ref().and_then(|a| a.inner).map(|all| vec![Edit { span: all, text: String::new() }]);
+                help.insert(0, Help { message: NOT_CALLED.into(), edits, applicability: Some(Applicability::Maybe) });
+            }
+            let shown = self.env.named(&callee).map_or_else(|| self.show(&ft), |f| f.written);
+            let callee = said(callee.strip_prefix("std.").unwrap_or(&callee));
             return Err(self.fail(
                 "S0301",
                 format!(
-                    "{} takes {n} argument{} but {} {} given",
-                    tick(&callee),
+                    "{callee} takes {n} argument{} but {} {} given",
                     if n == 1 { "" } else { "s" },
                     arg_types.len(),
                     if arg_types.len() == 1 { "was" } else { "were" }
@@ -3169,7 +3202,7 @@ impl<'e> Checker<'e> {
                 DiagParts::default()
                     .label(format!("expected {n} argument{}", if n == 1 { "" } else { "s" }))
                     .labels(extra.into_iter().map(|s| Label { span: s, message: "unexpected argument".into() }).collect())
-                    .notes(vec![format!("{} has type {}", tick(&callee), tick(&shown))])
+                    .notes(vec![format!("{callee} has type {}", tick(&shown))])
                     .help(help),
                 &[],
             ));
@@ -3177,7 +3210,7 @@ impl<'e> Checker<'e> {
         for (i, at_) in arg_types.iter().enumerate() {
             let what = match &op {
                 Some(op) => format!("the {} side of {}", if i == 0 { "left" } else { "right" }, tick(op)),
-                None => format!("argument {} of {}", i + 1, tick(&callee)),
+                None => format!("argument {} of {}", i + 1, said(&callee)),
             };
             let mut x = Expectation::new(Some(&args[i]), what);
             x.op = op.clone();
@@ -4667,6 +4700,7 @@ impl<'e> Checker<'e> {
     fn not_a_handler(&self, t: &Type, w: &Want, param: Option<(usize, Type)>) -> CErr {
         let shown = self.show(t);
         let what = if w.via == "Route.with" { "a guard" } else { "a handler" };
+        let in_path = param.as_ref().filter(|(_, p)| matches!(p, Type::Text | Type::Int)).map(|(_, p)| meant::part_of_path(&self.show(p)));
         let note = match param {
             Some((i, p)) => format!(
                 "parameter {} is {}, which no extractor fills: a handler's parameters after a guard's value are `Body<T>` (the JSON body), `Query<T>`, `Path<T>`, `FormBody<T>`, `Request`, or a type with `impl Extract<T> {{ fn extract(req: Request): Result<T, HttpError> {{ ... }} }}`",
@@ -4682,10 +4716,12 @@ impl<'e> Checker<'e> {
             DiagParts::default()
                 .label(format!("{} needs {}", tick(&w.via), tick(&format!("Handler<{shown}>"))))
                 .notes(vec![note])
-                .help(vec![Help::msg(if w.via == "Route.with" {
-                    "name a function such as `fn app.caller(req: Request): Result<Account, HttpError> { ... }`"
-                } else {
-                    "name a function such as `fn app.list(req: Request): Response { ... }`, `fn app.create(body: Body<NewNote>): Result<Note, HttpError> { ... }`, or `fn app.mine(a: Account): List<Note> { ... }` under a guard"
+                .help(vec![in_path.unwrap_or_else(|| {
+                    Help::msg(if w.via == "Route.with" {
+                        "name a function such as `fn app.caller(req: Request): Result<Account, HttpError> { ... }`"
+                    } else {
+                        "name a function such as `fn app.list(req: Request): Response { ... }`, `fn app.create(body: Body<NewNote>): Result<Note, HttpError> { ... }`, or `fn app.mine(a: Account): List<Note> { ... }` under a guard"
+                    })
                 })]),
             &[],
         )
@@ -4877,6 +4913,19 @@ impl<'e> Checker<'e> {
                     Value::String(_) => Type::Text,
                     _ => Type::Bool,
                 };
+                if let Value::String(text) = v
+                    && let Some(cases) = self.cases_of(&self.zonk(t))
+                {
+                    let shown = self.show(t);
+                    return Err(self.fail(
+                        "S0302",
+                        "mismatched types",
+                        DiagParts::default()
+                            .label(format!("expected {}, found `Text`", tick(&shown)))
+                            .help(vec![meant::case_named(text, &shown, &cases, None).unwrap_or_else(|| meant::one_of(&shown, &cases))]),
+                        &[("expected", json!(shown)), ("found", json!("Text"))],
+                    ));
+                }
                 self.expect(&lt, t, Expectation::new(None, "a pattern"))
             }
             Pat::Ctor { ctor, args, .. } => {

@@ -142,6 +142,11 @@ pub fn is_builtin_type(name: &str) -> bool {
     tables().builtin_types.iter().any(|n| n == name)
 }
 
+/// The names of the language's functions, as code writes them: without the operators.
+pub fn function_names() -> impl Iterator<Item = &'static str> {
+    written_builtins().map(|(n, _)| n).filter(|n| *n != "neg" && n.starts_with(|c: char| c.is_ascii_alphabetic()))
+}
+
 /// The builtin type that owns a constructor name, bare ("Ok") or qualified ("Result.Ok").
 pub fn builtin_ctor(name: &str) -> Option<(String, String)> {
     for (tn, td) in &tables().typedefs {

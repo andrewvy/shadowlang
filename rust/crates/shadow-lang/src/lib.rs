@@ -9,7 +9,7 @@ pub mod core;
 mod cover;
 pub mod diagnostics;
 pub mod flows;
-mod foreign;
+pub mod foreign;
 pub mod kept;
 pub mod labels;
 pub mod later;

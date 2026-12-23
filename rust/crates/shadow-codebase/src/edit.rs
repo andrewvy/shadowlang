@@ -920,6 +920,11 @@ impl Codebase {
 
     /// [`Codebase::compute_edit`], but what it stores is held back until the next `flush`.
     pub(crate) async fn compute_edit_held(&mut self, base: &NsMap, req: &EditRequest) -> CbResult<Edited> {
+        let first = self.compute_edit_inner(base, req, None).await;
+        let unread = self.unread.get_mut().map(std::mem::take).unwrap_or_default();
+        if first.is_ok() || unread.is_empty() || self.load_shallow(unread).await.is_err() {
+            return first;
+        }
         self.compute_edit_inner(base, req, None).await
     }
 
