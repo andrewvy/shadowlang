@@ -7,6 +7,7 @@ use shadow_codebase::{Codebase, EditRequest};
 use shadow_codestore::storehost::StorePlug;
 use shadow_codestore::tenancy::{HubOptions, StoreHost, StoreProject};
 use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
+use shadow_core::log::Log;
 use shadow_db::Database;
 use shadow_db::driver::open_database;
 use shadow_deploy::env::{Environments, PromoteOptions};
@@ -42,7 +43,7 @@ impl Prod {
     /// Its first version has this code, with `home` behind `GET /`.
     async fn new(source: &str) -> (Prod, (String, i64)) {
         let (dir, keys) = (tmp(), tmp());
-        let svc = serve_store(ServeStoreOptions { dir: dir.clone(), port: 0, log: Some(Arc::new(|_: &str| {})), ..Default::default() }).await.unwrap();
+        let svc = serve_store(ServeStoreOptions { dir: dir.clone(), port: 0, log: Some(Log::none()), ..Default::default() }).await.unwrap();
         let token = |scope: &str| add_token(&dir, "human:morgan", &[scope.into()], None).unwrap();
         let (hub, mut envs) = envs_as(&svc, &keys, token("write"));
         envs.cb.init().await.unwrap();
@@ -71,7 +72,7 @@ impl Prod {
         let (its, envs) = envs_as(&self.svc, &self.keys, add_token(&self.dir, "runtime:web1", &["runtime".into()], None).unwrap());
         let tells = Tells { hub: its.clone(), host: "vm".into(), at: None, shared: false };
         let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 50, tells: Some(tells), db, ..Default::default() };
-        serve(Codebase::new(its), envs, "prod", opts, Arc::new(|_: &str| {})).await.unwrap()
+        serve(Codebase::new(its), envs, "prod", opts, Log::none()).await.unwrap()
     }
 
     async fn servers(&self) -> Value {

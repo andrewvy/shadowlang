@@ -14,6 +14,7 @@ use files::{Files, Written};
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
 use shadow_codebase::{Codebase, NsMap};
+use shadow_core::log::Log;
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_deploy::look::Look;
@@ -238,10 +239,10 @@ pub async fn command(ws: &mut Workspace, a: &Args, branch: &str) -> R<u8> {
         follow: true,
         ..Default::default()
     };
-    let log: shadow_server::handler::Log = {
+    let log = {
         let look = look.clone();
-        Arc::new(move |line: &str| {
-            if let Some(line) = words::logged(&look, DEV_ENV, line) {
+        Log::new(move |line| {
+            if let Some(line) = words::logged(&look, &line) {
                 println!("{line}");
             }
         })

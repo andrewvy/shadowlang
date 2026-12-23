@@ -4,6 +4,7 @@
 
 use serde_json::json;
 use shadow_codebase::{Codebase, EditRequest};
+use shadow_core::log::Log;
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_server::{ServeOptions, serve};
@@ -163,7 +164,7 @@ async fn the_server_applies_settings_layers_and_compression() {
     let server_envs =
         Environments::new(Codebase::new(store.clone()), Keyring::new(dir.path().join("server-keys"), store.clone()).unwrap(), EnvOptions::default());
     let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 60_000, ..Default::default() };
-    let srv = serve(Codebase::new(store), server_envs, "prod", opts, Arc::new(move |l: &str| sink.lock().unwrap().push(l.to_string()))).await.unwrap();
+    let srv = serve(Codebase::new(store), server_envs, "prod", opts, Log::new(move |line| sink.lock().unwrap().push(line.said()))).await.unwrap();
     let base = format!("http://{}", srv.addr);
     let c = reqwest::Client::builder().no_gzip().no_brotli().build().unwrap();
 
@@ -299,7 +300,7 @@ async fn a_layer_says_who_may_frame_a_page() {
     let server_envs =
         Environments::new(Codebase::new(store.clone()), Keyring::new(dir.path().join("server-keys"), store.clone()).unwrap(), EnvOptions::default());
     let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, ..Default::default() };
-    let srv = serve(Codebase::new(store), server_envs, "prod", opts, Arc::new(|_: &str| {})).await.unwrap();
+    let srv = serve(Codebase::new(store), server_envs, "prod", opts, Log::none()).await.unwrap();
     for (path, says) in [("page", "<h1>Hi</h1>"), ("live", "<div live-app>")] {
         let r = reqwest::get(format!("http://{}/{path}", srv.addr)).await.unwrap();
         for (name, value) in
@@ -371,7 +372,7 @@ async fn a_router_names_the_sites_whose_pictures_its_pages_show() {
 
     let server_envs =
         Environments::new(Codebase::new(store.clone()), Keyring::new(dir.path().join("server-keys"), store.clone()).unwrap(), EnvOptions::default());
-    let srv = serve(Codebase::new(store), server_envs, "prod", crate::web::local(), Arc::new(|_: &str| {})).await.unwrap();
+    let srv = serve(Codebase::new(store), server_envs, "prod", crate::web::local(), Log::none()).await.unwrap();
     for (path, status, pictures) in [
         ("page", 200, "img-src 'self' data: https://a.example"),
         ("live", 200, "img-src 'self' data: https://a.example"),

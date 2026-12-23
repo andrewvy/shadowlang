@@ -6,6 +6,7 @@ use serde_json::json;
 use shadow_codebase::Codebase;
 use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
 use shadow_core::hash::hash_of;
+use shadow_core::log::Log;
 use shadow_store::ObjectStore;
 use shadow_store::http::HttpStore;
 use std::io::{BufRead, BufReader};
@@ -57,7 +58,7 @@ impl Drop for Server {
 impl World {
     async fn new() -> World {
         let dir = tmp();
-        let svc = serve_store(ServeStoreOptions { dir: dir.clone(), port: 0, log: Some(Arc::new(|_: &str| {})), ..Default::default() }).await.unwrap();
+        let svc = serve_store(ServeStoreOptions { dir: dir.clone(), port: 0, log: Some(Log::none()), ..Default::default() }).await.unwrap();
         let people = [("human:morgan", "admin"), ("agent:claude", "write"), ("runtime:web", "runtime")];
         let tokens = people.map(|(who, scope)| (who, add_token(&dir, who, &[scope.into()], None).unwrap())).to_vec();
         let base = tmp();

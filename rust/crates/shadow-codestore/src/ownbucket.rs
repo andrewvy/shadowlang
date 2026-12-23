@@ -8,6 +8,7 @@ use crate::control::{R, err, open_with, seal_with};
 use aes_gcm::{Aes256Gcm, KeyInit};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use shadow_core::log::Log;
 use shadow_deploy::util::{b64, b64_decode_lenient};
 use shadow_store::bucket::{BucketStore, open_bucket};
 use std::collections::HashMap;
@@ -35,7 +36,7 @@ pub struct BucketKey {
 }
 
 /// The Hub's master key: SHADOW_HUB_MASTER_KEY (32 bytes, base64), else <dir>/master.key made on first use.
-pub fn load_master_key(dir: &Path, env: &HashMap<String, String>, log: Option<&dyn Fn(&str)>) -> R<Vec<u8>> {
+pub fn load_master_key(dir: &Path, env: &HashMap<String, String>, log: Option<&Log>) -> R<Vec<u8>> {
     if let Some(from_env) = env.get("SHADOW_HUB_MASTER_KEY").filter(|v| !v.is_empty()) {
         let k = b64_decode_lenient(from_env);
         if k.len() != 32 {
@@ -56,7 +57,7 @@ pub fn load_master_key(dir: &Path, env: &HashMap<String, String>, log: Option<&d
         let mut file = o.open(&f).map_err(io)?;
         std::io::Write::write_all(&mut file, format!("{}\n", b64(&rand::random::<[u8; 32]>())).as_bytes()).map_err(io)?;
         if let Some(l) = log {
-            l(&format!("made {}: on a hosted Hub, keep the master key in SHADOW_HUB_MASTER_KEY instead, away from the data it protects", f.display()));
+            l.warn(format!("made {}: on a hosted Hub, keep the master key in SHADOW_HUB_MASTER_KEY instead, away from the data it protects", f.display()));
         }
     }
     let k = b64_decode_lenient(std::fs::read_to_string(&f).map_err(io)?.trim());

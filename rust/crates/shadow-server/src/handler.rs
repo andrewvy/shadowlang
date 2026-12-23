@@ -6,6 +6,7 @@ use crate::events::EventHub;
 use crate::files;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use rand::Rng;
+use shadow_core::log::{Level, Line};
 use shadow_core::nested;
 use shadow_db::SqlTables;
 use shadow_runtime::atomic::Transaction;
@@ -16,7 +17,7 @@ use shadow_store::ObjectStore;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
-pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
+pub use shadow_core::log::Log;
 
 /// What encodeURIComponent leaves alone, less `*` (Windows file names cannot hold it).
 const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'!').remove(b'~').remove(b'\'').remove(b'(').remove(b')');
@@ -206,7 +207,7 @@ impl LiveHandler {
             signals: Default::default(),
             events,
             uploads,
-            log,
+            log: log.about("env", env),
             config: Default::default(),
             limits: Default::default(),
             code_store: None,
@@ -541,7 +542,7 @@ impl EffectHandler for LiveHandler {
                 let f = crate::forward::request_of(args);
                 let streams = self.streams.clone();
                 Ok(co_await(async move { crate::forward::forward(f, &streams).await }).unwrap_or_else(|(answer, why)| {
-                    (self.log)(&format!("[{}] {why}", self.env));
+                    self.log.warn(why);
                     answer
                 }))
             }
@@ -593,7 +594,11 @@ impl EffectHandler for LiveHandler {
                 Ok(Value::Bytes(Arc::new(out)))
             }
             "Log.info" => {
-                (self.log)(&format!("[{}] {}", self.env, text(0)));
+                let line = Line { by_app: true, ..Line::new(Level::Info, text(0)) };
+                self.log.write(match args.get(1).and_then(Value::as_str) {
+                    Some(request) => line.with("request", request),
+                    None => line,
+                });
                 Ok(Value::Unit)
             }
             "Events.publish" => {
@@ -796,10 +801,8 @@ impl EffectHandler for LiveHandler {
                 self.queued.notify_one();
                 if sent == Sent::NotForIt {
                     let (name, _) = signal_parts(&signal);
-                    (self.log)(&format!(
-                        "{}: workflow {id} can't take the signal {name}: in the code it started on, {name} isn't there or carries another type",
-                        self.env
-                    ));
+                    let refused = format!("workflow {id} can't take the signal {name}: in the code it started on, {name} isn't there or carries another type");
+                    self.log.write(Line::new(Level::Warn, refused).with("workflow", id));
                 }
                 Ok(Value::Bool(sent == Sent::Yes))
             }

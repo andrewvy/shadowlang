@@ -17,6 +17,7 @@ mod hublink;
 mod hubmigrate;
 mod joining;
 mod libcli;
+mod logs;
 mod machines;
 mod rehash;
 mod requestcli;
@@ -219,6 +220,7 @@ Environments
                [--tls-cert c.pem --tls-key k.pem]   HTTP/2 over TLS, HTTP/1.1 on the same port
                [--no-background] [--jobs 16]  run no schedules or jobs here | at most N at once (default 16)
                [--request-memory 256]       MiB the code of one request or job may hold (default 256; 0: no limit)
+               [--log json]                 the log as one JSON object per line, for what collects logs
                [--db sqlite:app.db]         where typed tables live (or SHADOW_DB; also postgres://..); by default
                                             SQLite in the data folder (<--data folder>/sqlite/<env>.db, else
                                             .shadow/data/<env>/app.db); a --data bucket needs --db. Each new
@@ -710,7 +712,7 @@ fn cli_main() -> ExitCode {
                     d["file"] = json!(file);
                 }
                 println!("{}", serde_json::to_string_pretty(&json!({ "error": d })).unwrap_or_default());
-            } else {
+            } else if !logs::ended(&parse_args(&argv), &e) {
                 eprintln!("{}", render_all(&v, &opts));
             }
             ExitCode::from(1)
@@ -2787,6 +2789,7 @@ async fn serve_command(ws: &mut Workspace, a: &Args) -> R<u8> {
     let https = tls.is_some();
     let port = port_flag(a)?.unwrap_or(FIRST_PORT);
     let env = a.pos.get(1).map(String::as_str).unwrap_or(DEV_ENV).to_string();
+    let said = logs::Output::of(a, &env)?;
     // Typed tables in a SQL database (--db, SHADOW_DB or SQLite in the data folder), through a
     // driver built into this binary.
     let db_url = db_url(a, &ws.root, &env, true)?;
@@ -2813,7 +2816,7 @@ async fn serve_command(ws: &mut Workspace, a: &Args) -> R<u8> {
         (d, k) => {
             let mut own = open_data_store(d.as_deref().or(k.as_deref()).unwrap_or_default())?;
             if a.on("data-lease") {
-                let l = workspace::lease_data_store(own).await;
+                let l = workspace::lease_data_store(own, &said.log).await;
                 own = l.clone();
                 lease = Some(l);
             }
@@ -2829,11 +2832,11 @@ async fn serve_command(ws: &mut Workspace, a: &Args) -> R<u8> {
     };
     let Some((record, _)) = fresh.envs.get(&env).await? else { return Err(err("missing", format!("no environment {env}"))) };
     if data.is_none() && !workspace::code_is_local(Some(&ws.root)) {
-        say_where_data_is(&fresh, &env, shared).await;
+        say_where_data_is(&said, &fresh, &env, shared).await;
     }
     // Now, and not when it stops: that may be the machine's power.
     remember_trust_root(&mut fresh).await;
-    let unrouted = fresh.envs.unrouted(&term::aside(), &env, record.ns.as_deref(), &record.entries).await;
+    let unrouted = fresh.envs.unrouted(&said.look(), &env, record.ns.as_deref(), &record.entries).await;
     // The server gets its own codebase and environments over the same store.
     let cb = shadow_codebase::Codebase::new(fresh.store.clone());
     // Behind a hub (and reading it directly, not through a kept copy), follow its watch stream.
@@ -2887,29 +2890,28 @@ async fn serve_command(ws: &mut Workspace, a: &Args) -> R<u8> {
     }
     opts.master_key = Some(shadow_runtime::seal::MasterKey::new(std::env::vars(), a.flag("master-key-file").map(shadow_deploy::keys::expand_home)));
     // The CodeStore effect: code stores, served by crate shadow-codestore's store service (the Shadowlang Hub).
-    let store_host = hubcli::code_store_host(a, opts.config.get("publicUrl").map(String::as_str)).await?;
+    let store_host = hubcli::code_store_host(a, opts.config.get("publicUrl").map(String::as_str), &said.log).await?;
     if let Some((h, plug)) = &store_host {
-        eprintln!("serving code stores (CodeStore) as machine {}", h.machine_id());
+        said.note(&format!("serving code stores (CodeStore) as machine {}", h.machine_id()));
         opts.code_store = Some(plug.clone());
     }
-    let log: shadow_server::handler::Log = Arc::new(|m: &str| eprintln!("{m}"));
-    let server = match shadow_server::serve(cb, fresh.envs, &env, opts, log).await {
+    let server = match shadow_server::serve(cb, fresh.envs, &env, opts, said.log.clone()).await {
         Ok(s) => s,
         // The database belongs to another environment, or could not be set up.
         Err(e) if e.kind() == std::io::ErrorKind::Other && db_url.is_some() => return Err(err("config", e.to_string())),
         Err(e) => return Err(err("io", format!("could not listen on port {port}: {e}"))),
     };
     if let Some(u) = &db_url {
-        eprintln!("tables of {env} live in {}", shadow_db::safe_url(u));
+        said.note(&format!("tables of {env} live in {}", shadow_db::safe_url(u)));
     }
-    eprintln!(
+    said.note(&format!(
         "serving {env} on {}://localhost:{}{}",
         if https { "https" } else { "http" },
         server.addr.port(),
         if https { " (HTTP/2, and HTTP/1.1 on the same port)" } else { "" }
-    );
-    for line in unrouted {
-        eprintln!("{line}");
+    ));
+    if !unrouted.is_empty() {
+        said.note(&unrouted.join("\n"));
     }
     wait_for_stop().await;
     server.stop().await;
@@ -2925,13 +2927,13 @@ async fn serve_command(ws: &mut Workspace, a: &Args) -> R<u8> {
 
 /// What to know about the data that a server keeps on its machine while its code comes from
 /// elsewhere: other servers don't have it, and older builds kept it with the code.
-async fn say_where_data_is(ws: &Workspace, env: &str, shared: bool) {
+async fn say_where_data_is(said: &logs::Output, ws: &Workspace, env: &str, shared: bool) {
     let folder = ws.root.join("data").join(env).join("files");
     if shared {
-        eprintln!(
+        said.note(&format!(
             "note: only the tables of {env} are in the database. Its files, what Db.put stores, events, jobs, schedules and workflow runs are on this machine, in {}. If more servers run {env}, start each with the same --data <bucket>: without it, every one of them has its own and runs each schedule",
             folder.display()
-        );
+        ));
     }
     // Asked once: from then on the folder is there.
     let Some(hub) = ws.hub.as_ref().filter(|_| !folder.exists()) else { return };
@@ -2939,10 +2941,10 @@ async fn say_where_data_is(ws: &Workspace, env: &str, shared: bool) {
     let _ = std::fs::create_dir_all(&folder);
     let n = there.iter().filter(|k| **k != shadow_runtime::tablecheck::sql_state_key(env)).count();
     if n > 0 {
-        eprintln!(
+        said.note(&format!(
             "note: the Hub has {n} files and records under data/{env}/, from when servers kept what isn't in a table there. This one doesn't read them: it keeps its own in {}",
             folder.display()
-        );
+        ));
     }
 }
 

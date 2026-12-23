@@ -13,7 +13,7 @@ Shadowlang is at 0.7. Until 1.0, any version may change anything, and a new one 
 - **Libraries.** A library is pinned by its hash, so nothing moves until you run `shadow lib upgrade`. The same goes for the standard library. It has the number of the `shadow` that brings it, and a 1.x release only adds to it.
 - **What your app answers.** The same request gets the same status, headers and body from the same code.
 - **Limits and costs.** A limit on size or time can go up, never down, and nothing costs more steps than before.
-- **Commands.** The commands, their options and exit codes, the fields of `--json`, the environment variables, and `/.well-known/shadow/health`, where a server says how it is.
+- **Commands.** The commands, their options and exit codes, the fields of `--json` and of a server's log as JSON, the environment variables, and `/.well-known/shadow/health`, where a server says how it is.
 - **The examples of the reference.** Nearly every built-in has one in `shadow doc`. What they say is true in every later version.
 
 ## What can change

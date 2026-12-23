@@ -11,6 +11,7 @@ use shadow_codestore::coherent::{CoherentOptions, CoherentStore, LEASE_KEY};
 use shadow_codestore::guard::{GuardOptions, GuardedStore};
 use shadow_codestore::routed::{RoutedStore, bucket_env_for};
 use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
+use shadow_core::log::Log;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions, RemoteEnvs};
 use shadow_deploy::records::{EnvRecord, record_hash};
 use shadow_deploy::{KeyEnv, Keyring, env_allows, env_of_key, load_hub_key, verify_hub};
@@ -36,7 +37,7 @@ fn routes() -> indexmap::IndexMap<String, String> {
 }
 
 async fn start(bucket: Arc<dyn ObjectStore>, dir: PathBuf) -> Served {
-    serve_store(ServeStoreOptions { dir, port: 0, objects: Some(bucket), log: Some(Arc::new(|_: &str| {})), ..Default::default() }).await.unwrap()
+    serve_store(ServeStoreOptions { dir, port: 0, objects: Some(bucket), log: Some(Log::none()), ..Default::default() }).await.unwrap()
 }
 
 fn client(s: &Served, token: String) -> Arc<HttpStore> {
@@ -353,10 +354,9 @@ async fn records_written_before_the_hub_had_a_key_are_signed_at_startup() {
     // And a server that pins the key serves it.
     let hub_key = w.store.describe().await.unwrap().hub_key.unwrap();
     let rt_envs = envs_on(bucket.clone(), EnvOptions { hub_key: Some(Some(hub_key)), ..Default::default() });
-    let srv =
-        serve(Codebase::new(bucket.clone()), rt_envs, "prod", ServeOptions { host: "127.0.0.1".into(), port: 0, ..Default::default() }, Arc::new(|_: &str| {}))
-            .await
-            .unwrap();
+    let srv = serve(Codebase::new(bucket.clone()), rt_envs, "prod", ServeOptions { host: "127.0.0.1".into(), port: 0, ..Default::default() }, Log::none())
+        .await
+        .unwrap();
     assert_eq!(reqwest::get(format!("http://{}/", srv.addr)).await.unwrap().text().await.unwrap(), "one");
     srv.stop().await;
     w.svc.close().await;
@@ -702,7 +702,7 @@ async fn the_lease_is_lost_only_to_another_hub() {
     let bucket = Arc::new(Lossy::default());
     let logged = Arc::new(Mutex::new(vec![]));
     let l2 = logged.clone();
-    let log: shadow_codestore::service::Log = Arc::new(move |m: &str| l2.lock().unwrap().push(m.to_string()));
+    let log = Log::new(move |line| l2.lock().unwrap().push(line.said()));
     let a = CoherentStore::new(bucket.clone(), CoherentOptions { now: Some(clock(&now)), log: Some(log), ..Default::default() });
     assert!(a.claim().await);
     let mut tag = a.put_if_match("refs/env/prod", "0", None).await.unwrap().unwrap();
@@ -842,7 +842,7 @@ async fn servers_behind_a_hub_hear_about_a_promote_and_events_at_once() {
     let rt_envs = envs_on(rt.clone(), EnvOptions::default());
     // The timer would take a minute: only the push can explain a quick switch.
     let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 60_000, watch: Some(rt.clone()), ..Default::default() };
-    let srv = serve(Codebase::new(rt.clone()), rt_envs, "prod", opts, Arc::new(|_: &str| {})).await.unwrap();
+    let srv = serve(Codebase::new(rt.clone()), rt_envs, "prod", opts, Log::none()).await.unwrap();
     let url = format!("http://{}/", srv.addr);
     assert_eq!(reqwest::get(&url).await.unwrap().text().await.unwrap(), "one");
     tokio::time::sleep(Duration::from_millis(200)).await; // the watch stream connects
@@ -928,7 +928,7 @@ async fn one_bucket_per_environment() {
         port: 0,
         objects: Some(shared.clone()),
         env_objects: vec![("prod".into(), prod_bucket.clone()), ("dev".into(), dev_bucket.clone())],
-        log: Some(Arc::new(|_: &str| {})),
+        log: Some(Log::none()),
         ..Default::default()
     })
     .await

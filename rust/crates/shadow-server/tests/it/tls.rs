@@ -1,6 +1,7 @@
 //! HTTP/2 over TLS, with HTTP/1.1 on the same port: `shadow serve --tls-cert c.pem --tls-key k.pem`.
 
 use shadow_codebase::Codebase;
+use shadow_core::log::Log;
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments};
 use shadow_server::server::Tls;
@@ -29,7 +30,7 @@ async fn start(tls: Option<Tls>) -> Result<(Server, tempfile::TempDir), std::io:
     let dir = tempfile::tempdir().unwrap();
     let envs = Environments::new(Codebase::new(store.clone()), Keyring::new(dir.path(), store.clone()).unwrap(), EnvOptions::default());
     let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 60_000, tls, ..Default::default() };
-    let srv = serve(Codebase::new(store), envs, "live", opts, Arc::new(|_: &str| {})).await?;
+    let srv = serve(Codebase::new(store), envs, "live", opts, Log::none()).await?;
     Ok((srv, dir))
 }
 

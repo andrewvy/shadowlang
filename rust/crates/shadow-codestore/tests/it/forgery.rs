@@ -12,6 +12,7 @@
 //!   set (what a library exports when published) without a request.
 
 use crate::common;
+use shadow_core::log::Log;
 
 use common::{FakePasskey, api, tmp};
 use serde_json::{Value, json};
@@ -42,7 +43,7 @@ struct World {
 /// writer token for an agent.
 async fn world(base: &str) -> World {
     let dir = tmp();
-    let svc = serve_store(ServeStoreOptions { dir: dir.clone(), port: 0, log: Some(Arc::new(|_: &str| {})), ..Default::default() }).await.unwrap();
+    let svc = serve_store(ServeStoreOptions { dir: dir.clone(), port: 0, log: Some(Log::none()), ..Default::default() }).await.unwrap();
     let agent = add_token(&dir, "agent:claude", &["write".into()], None).unwrap();
     let ada = add_token(&dir, "human:ada", &["write".into()], None).unwrap();
     let mut cb = Codebase::new(store(&svc, &ada));

@@ -41,6 +41,7 @@ mod web_policy;
 mod web_random;
 mod web_rate_limit;
 mod web_receive;
+mod web_request_id;
 mod web_respond;
 mod web_results;
 mod web_router;

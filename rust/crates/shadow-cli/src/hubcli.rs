@@ -6,6 +6,7 @@ use crate::hublink;
 use crate::workspace::{R, err, err_help, workspace_root};
 use shadow_codestore::tenancy;
 use shadow_codestore::{ServeStoreOptions, add_token, serve_store};
+use shadow_core::log::Log;
 use shadow_store::ObjectStore;
 use shadow_store::bucket::{is_bucket_url, open_bucket};
 use std::collections::HashMap;
@@ -201,7 +202,7 @@ pub async fn store_command(a: &Args) -> R<u8> {
 /// store service, its control state in <dir> (or, with --code-store-objects <bucket>, in the
 /// bucket under c/ and stores' objects at their locations), for the program's links at its
 /// publicUrl config.
-pub async fn code_store_host(a: &Args, public_url: Option<&str>) -> R<Option<(Arc<tenancy::StoreHost>, Arc<dyn shadow_server::CodeStoreHost>)>> {
+pub async fn code_store_host(a: &Args, public_url: Option<&str>, log: &Log) -> R<Option<(Arc<tenancy::StoreHost>, Arc<dyn shadow_server::CodeStoreHost>)>> {
     for (old, new) in [("hub-store", "code-store"), ("hub-store-objects", "code-store-objects"), ("hub-store-packs", "code-store-packs")] {
         if a.has(old) {
             return Err(err("usage", format!("--{old} is now --{new} (the HubStore effect is CodeStore)")));
@@ -213,7 +214,6 @@ pub async fn code_store_host(a: &Args, public_url: Option<&str>) -> R<Option<(Ar
         }
         return Ok(None);
     };
-    let log: shadow_codestore::service::Log = Arc::new(|m: &str| eprintln!("{m}"));
     // Projects' garbage collection, usage reports, and
     // (tests and private deployments only) own buckets over http:// or at private addresses.
     let gc_every_ms = match a.flag("gc-every") {
@@ -231,7 +231,7 @@ pub async fn code_store_host(a: &Args, public_url: Option<&str>) -> R<Option<(Ar
         on_usage: a.flag("usage-webhook").map(|u| shadow_codestore::limits::usage_webhook(u, log.clone())),
         own_buckets_allow_http: a.on("own-buckets-allow-http"),
         own_buckets_allow_private: a.on("own-buckets-allow-private"),
-        log: Some(log),
+        log: Some(log.clone()),
         ..Default::default()
     };
     let host = Arc::new(tenancy::StoreHost::open(o).await?);

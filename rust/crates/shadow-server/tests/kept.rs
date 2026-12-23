@@ -4,6 +4,7 @@
 use async_trait::async_trait;
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_core::StoredObject;
+use shadow_core::log::Log;
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_server::{KeptStore, ServeOptions, Server, serve};
@@ -82,7 +83,7 @@ async fn start_with(kept: KeptStore, keys: &std::path::Path) -> (Server, Arc<Kep
     let url = format!("sqlite:{}", keys.parent().unwrap().join("app.db").display());
     let db = shadow_db::open_database(&url, &[&shadow_db_sqlite::DRIVER], None, None).unwrap();
     let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 100, kept: Some(kept.clone()), db: Some(db), ..Default::default() };
-    let srv = serve(Codebase::new(store), envs, "live", opts, Arc::new(move |m: &str| l2.lock().unwrap().push(m.to_string()))).await.unwrap();
+    let srv = serve(Codebase::new(store), envs, "live", opts, Log::new(move |line| l2.lock().unwrap().push(line.said()))).await.unwrap();
     (srv, kept, logs)
 }
 

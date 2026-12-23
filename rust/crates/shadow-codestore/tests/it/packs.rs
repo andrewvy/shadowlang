@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
 use shadow_core::hash::hash_of;
+use shadow_core::log::Log;
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_store::http::HttpStore;
@@ -26,8 +27,8 @@ fn tmp() -> PathBuf {
     tempfile::tempdir().unwrap().keep()
 }
 
-fn quiet() -> Option<shadow_codestore::service::Log> {
-    Some(Arc::new(|_: &str| {}))
+fn quiet() -> Option<Log> {
+    Some(Log::none())
 }
 
 async fn start(bucket: Arc<dyn ObjectStore>, dir: PathBuf, packs: bool, limits: Option<Limits>) -> Served {

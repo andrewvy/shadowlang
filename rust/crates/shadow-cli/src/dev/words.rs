@@ -2,15 +2,15 @@
 
 use crate::hublink::{count, list};
 use crate::workspace::Error;
-use regex::Regex;
 use serde_json::Value;
+use shadow_core::log::{Level, Line};
 use shadow_deploy::look::{Look, width};
 use shadow_deploy::records::{Evidence, TestResult};
 use shadow_deploy::routes::Router;
 use shadow_deploy::{brings, tested};
 use shadow_lang::diagnostics::{RenderOpts, render, to_diag};
+use shadow_server::server::NOT_NEWEST;
 use shadow_tools::saved;
-use std::sync::LazyLock;
 
 /// The errors of a file that are shown. The rest often follow from them.
 const ERRORS: usize = 10;
@@ -141,21 +141,13 @@ pub fn unsaved(labels: &[&str], all: bool, branch: &str) -> String {
 
 /// A line of the server's log for whoever writes the app. None: it says how far the server is with
 /// a version, which shows in the page.
-pub fn logged(look: &Look, env: &str, line: &str) -> Option<String> {
-    static FAILED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)^(.+?) failed \(error [^)]*\): (.*)$").unwrap());
-    const OWN: [&str; 4] = ["table ", "opened ", "not serving the newest version", "making the tables ready"];
-    // What the app itself logs.
-    if let Some(said) = line.strip_prefix(&format!("[{env}] ")) {
-        return Some(said.into());
+pub fn logged(look: &Look, line: &Line) -> Option<String> {
+    let progress = line.level == Level::Info || line.message.starts_with(NOT_NEWEST);
+    match &line.failed {
+        Some(what) => Some(format!("{} {what}  {}", look.red("✗"), line.text())),
+        None if line.by_app => Some(Line { about: None, ..line.clone() }.said()),
+        None => (!progress).then(|| line.text()),
     }
-    let rest = line.strip_prefix(env).unwrap_or(line).trim_start_matches(':').trim_start();
-    if OWN.iter().any(|o| rest.starts_with(o)) || rest.contains(" live view moved from ") {
-        return None;
-    }
-    Some(match FAILED.captures(rest) {
-        Some(m) => format!("{} {}  {}", look.red("✗"), &m[1], &m[2]),
-        None => rest.into(),
-    })
 }
 
 #[cfg(test)]
@@ -205,15 +197,17 @@ mod tests {
 
     #[test]
     fn the_log_has_what_the_app_says_and_not_how_the_server_gets_there() {
-        let said = |line: &str| logged(&Look::default(), "dev", line);
-        assert_eq!(said("[dev] hello").as_deref(), Some("hello"));
-        assert_eq!(said("[dev] table todos: as the app says it").as_deref(), Some("table todos: as the app says it"));
-        assert_eq!(said("dev GET /x failed (error 1f2e, #0a1b): Db: no such key").as_deref(), Some("✗ GET /x  Db: no such key"));
-        assert_eq!(said("dev: out of disk space").as_deref(), Some("out of disk space"));
-        for own in ["dev: table todos: created", "dev: opened 2 secrets: a, b", "dev: not serving the newest version: x", "dev / live view moved from #1 to #2"]
-        {
-            assert_eq!(said(own), None, "{own}");
-        }
+        let line = |level, message: &str| Line { about: Some(("env", "dev".into())), ..Line::new(level, message) };
+        let said = |line: Line| logged(&Look::default(), &line);
+        let app = Line { by_app: true, ..line(Level::Info, "table todos: as the app says it") };
+        assert_eq!(said(app.clone()).as_deref(), Some("table todos: as the app says it"));
+        assert_eq!(said(app.with("request", "r7")).as_deref(), Some("[r7] table todos: as the app says it"));
+        let mut failed = Line::failed("GET /x", "1f2e", "Db: no such key").with("def", "#0a1b");
+        failed.below = vec!["in `x`, line 2".into()];
+        assert_eq!(said(failed).as_deref(), Some("✗ GET /x  Db: no such key\n  in `x`, line 2"));
+        assert_eq!(said(line(Level::Warn, "out of disk space")).as_deref(), Some("out of disk space"));
+        assert_eq!(said(line(Level::Info, "table todos: created")), None);
+        assert_eq!(said(line(Level::Error, &format!("{NOT_NEWEST}: it is too new"))), None);
     }
 
     #[test]

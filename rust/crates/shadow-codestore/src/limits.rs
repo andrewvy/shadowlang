@@ -7,9 +7,10 @@
 //! time; flush() writes them to the control state as create-only records
 //! (usage/<org>/<day>/<machine>-<seq>.json) and hands them to a billing hook.
 
-use crate::control::{Control, LogFn, R, err};
+use crate::control::{Control, R, err};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
+use shadow_core::log::Log;
 use shadow_deploy::util::{iso, now_ms};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -187,7 +188,7 @@ impl Meter {
 }
 
 /// Send usage records to a billing webhook (https only), without waiting on it.
-pub fn try_usage_webhook(url: &str, log: LogFn) -> R<UsageHook> {
+pub fn try_usage_webhook(url: &str, log: Log) -> R<UsageHook> {
     if !url.starts_with("https://") {
         return Err(err("usage", "the usage webhook must be https"));
     }
@@ -196,17 +197,17 @@ pub fn try_usage_webhook(url: &str, log: LogFn) -> R<UsageHook> {
     Ok(Arc::new(move |r: &UsageRecord| {
         let (client, url, log) = (client.clone(), url.clone(), log.clone());
         let body = serde_json::to_string(r).unwrap_or_default();
-        let Ok(rt) = tokio::runtime::Handle::try_current() else { return log("usage webhook: no runtime to send from") };
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return log.error("usage webhook: no runtime to send from") };
         rt.spawn(async move {
             if let Err(e) = client.post(&url).header("content-type", "application/json").body(body).send().await {
-                log(&format!("usage webhook: {e}"));
+                log.error(format!("usage webhook: {e}"));
             }
         });
     }))
 }
 
 /// As try_usage_webhook; panics on a URL that isn't https (check it when reading the configuration).
-pub fn usage_webhook(url: &str, log: LogFn) -> UsageHook {
+pub fn usage_webhook(url: &str, log: Log) -> UsageHook {
     match try_usage_webhook(url, log) {
         Ok(h) => h,
         Err(e) => panic!("{}", e.message()),

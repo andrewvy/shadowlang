@@ -5,6 +5,7 @@
 //! passkey (/ui/review-trust, /ui/approve-trust). The trust log's own rules decide when it lands.
 
 use crate::common;
+use shadow_core::log::Log;
 
 use common::{FakePasskey, tmp};
 use ed25519_dalek::SigningKey;
@@ -29,7 +30,7 @@ async fn post(base: &str, p: &str, k: &str, body: Value) -> Result<Value, String
 }
 
 async fn start(dir: PathBuf) -> Served {
-    serve_store(ServeStoreOptions { dir, port: 0, log: Some(Arc::new(|_: &str| {})), ..Default::default() }).await.unwrap()
+    serve_store(ServeStoreOptions { dir, port: 0, log: Some(Log::none()), ..Default::default() }).await.unwrap()
 }
 
 fn store(s: &Served, token: &str) -> Arc<HttpStore> {

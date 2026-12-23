@@ -8,6 +8,7 @@ use common::{FakePasskey, tmp};
 use serde_json::{Map, Value, json};
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_codestore::{Served, add_token};
+use shadow_core::log::Log;
 use shadow_db::Database;
 use shadow_db::driver::open_database;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
@@ -142,7 +143,7 @@ impl World {
         let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 50, background_ms: 40, db, ..Default::default() };
         let logged: Arc<Mutex<Vec<String>>> = Default::default();
         let log = logged.clone();
-        let srv = serve(Codebase::new(store), envs, "prod", opts, Arc::new(move |l: &str| log.lock().unwrap().push(l.into()))).await.unwrap();
+        let srv = serve(Codebase::new(store), envs, "prod", opts, Log::new(move |line| log.lock().unwrap().push(line.said()))).await.unwrap();
         (srv, logged)
     }
 }

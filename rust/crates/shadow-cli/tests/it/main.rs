@@ -38,6 +38,7 @@ mod rehash;
 mod saved;
 mod secrets;
 mod serve;
+mod server_log;
 mod short_lists;
 mod sql;
 mod standing;

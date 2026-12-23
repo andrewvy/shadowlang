@@ -2,6 +2,7 @@
 //! an address of their own.
 
 use shadow_codebase::{Codebase, EditRequest};
+use shadow_core::log::Log;
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_runtime::value::{AssetVal, Value, to_json};
@@ -64,7 +65,7 @@ async fn a_promote_makes_the_scripts_of_islands_and_the_server_has_them() {
     let server_envs =
         Environments::new(Codebase::new(store.clone()), Keyring::new(dir.path().join("server-keys"), store.clone()).unwrap(), EnvOptions::default());
     let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 100, ..Default::default() };
-    let srv = serve(Codebase::new(store.clone()), server_envs, "prod", opts, Arc::new(|_: &str| {})).await.unwrap();
+    let srv = serve(Codebase::new(store.clone()), server_envs, "prod", opts, Log::none()).await.unwrap();
     let base = format!("http://{}", srv.addr);
     let get = async |path: &str| reqwest::get(format!("{base}{path}")).await.unwrap();
     let key = |page: &str, prefix: &str| {

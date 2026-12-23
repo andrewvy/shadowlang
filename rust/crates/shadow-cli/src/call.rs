@@ -6,6 +6,7 @@
 //! that holds its data: a first admin token, a backfill, a repair.
 
 use crate::Args;
+use crate::logs::plainly;
 use crate::workspace::{Data, Error, R, Workspace, err, open_data_store, open_workspace, open_workspace_with};
 use shadow_core::ast::{Def, Type};
 use shadow_runtime::Value as V;
@@ -17,7 +18,7 @@ type Lease = Option<Arc<shadow_codestore::coherent::CoherentStore>>;
 /// The current workspace, with its environments' data where `shadow serve` keeps it (--data / SHADOW_DATA).
 /// With --data-lease, as a server started with it: its writes wait for the data store's lease
 /// (refused while a server holds it, whose memory they would leave behind).
-async fn data_workspace(a: &Args) -> R<(Workspace, Lease)> {
+async fn data_workspace(a: &Args, env: &str) -> R<(Workspace, Lease)> {
     let data = a.flag("data").map(str::to_string).or_else(|| std::env::var("SHADOW_DATA").ok()).filter(|d| !d.is_empty());
     match data {
         None if a.on("data-lease") => Err(err("usage", "--data-lease goes with --data <bucket or folder>")),
@@ -26,7 +27,7 @@ async fn data_workspace(a: &Args) -> R<(Workspace, Lease)> {
             let mut data_store = open_data_store(&d)?;
             let mut lease = None;
             if a.on("data-lease") {
-                let l = crate::workspace::lease_data_store(data_store).await;
+                let l = crate::workspace::lease_data_store(data_store, &plainly().about("env", env)).await;
                 data_store = l.clone();
                 lease = Some(l);
             }
@@ -70,7 +71,7 @@ async fn served(ws: &mut Workspace, env: &str, name: &str) -> R<Served> {
 /// Call `name` as the environment `env` serves it, with its tables where `shadow serve` keeps them
 /// (and --db / SHADOW_DB as `shadow serve` takes it), granting only `grants`. Answers the value.
 pub async fn call_in_env(a: &Args, env: &str, name: &str, args: Vec<V>, grants: &[&str]) -> R<V> {
-    let (mut ws, lease) = data_workspace(a).await?;
+    let (mut ws, lease) = data_workspace(a, env).await?;
     let f = served(&mut ws, env, name).await?;
     let v = run(a, &mut ws, env, &f, None, args, grants).await;
     release(lease).await;
@@ -97,10 +98,9 @@ async fn run(a: &Args, ws: &mut Workspace, env: &str, f: &Served, write: Option<
             Some(Arc::new(tokio::task::spawn_blocking(open).await.map_err(|e| err("runtime", e.to_string()))??))
         }
     };
-    let log: shadow_server::handler::Log = Arc::new(|m: &str| eprintln!("{m}"));
     let events = shadow_server::events::EventHub::new(store.clone(), env, 1000, 0);
     let uploads = Arc::new(shadow_server::handler::Uploads::default());
-    let handler = Arc::new(shadow_server::handler::LiveHandler::new(store, env, defs.clone(), events, uploads, log).with_sql(sql).with_config(config));
+    let handler = Arc::new(shadow_server::handler::LiveHandler::new(store, env, defs.clone(), events, uploads, plainly()).with_sql(sql).with_config(config));
     let granted: HashSet<String> = grants.iter().map(|g| g.to_string()).collect();
     let h = h.to_string();
     let res = tokio::task::spawn_blocking(move || {
@@ -133,7 +133,7 @@ pub async fn call_command(a: &Args) -> R<u8> {
         return Err(err("usage", format!("name the effects this call may use with --grant (each one the environment grants, or --grant none): {usage}")));
     };
     let grants: Vec<String> = if grant == "none" { vec![] } else { grant.split(',').map(|g| g.trim().to_string()).filter(|g| !g.is_empty()).collect() };
-    let (mut ws, lease) = data_workspace(a).await?;
+    let (mut ws, lease) = data_workspace(a, env).await?;
     let (rec, _) = ws.envs.get(env).await?.ok_or_else(|| err("missing", format!("no environment {env} in this workspace")))?;
     if let Some(g) = grants.iter().find(|g| !rec.config.grants.contains(g)) {
         return Err(err(

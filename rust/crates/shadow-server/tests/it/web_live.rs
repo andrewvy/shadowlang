@@ -3,6 +3,7 @@
 
 use futures::{SinkExt, StreamExt};
 use shadow_codebase::{Codebase, EditRequest};
+use shadow_core::log::Log;
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_server::{ServeOptions, serve};
@@ -87,7 +88,7 @@ async fn a_page_from_a_generic_helper_keeps_a_model_that_still_fits() {
     let server_envs =
         Environments::new(Codebase::new(store.clone()), Keyring::new(dir.path().join("server-keys"), store.clone()).unwrap(), EnvOptions::default());
     let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 100, ..Default::default() };
-    let srv = serve(Codebase::new(store), server_envs, "prod", opts, Arc::new(|_: &str| {})).await.unwrap();
+    let srv = serve(Codebase::new(store), server_envs, "prod", opts, Log::none()).await.unwrap();
 
     let open = async |path: &str| tokio_tungstenite::connect_async(format!("ws://{}/{path}", srv.addr)).await.unwrap().0;
     let (mut cart, mut count) = (open("cart").await, open("count").await);

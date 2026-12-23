@@ -5,6 +5,7 @@
 //! answering the flattened routes. And what this client says when a Hub is older than routers.
 
 use crate::common;
+use shadow_core::log::Log;
 
 use common::{FakePasskey, tmp};
 use serde_json::{Map, Value, json};
@@ -58,15 +59,10 @@ fn routes(pairs: &[(&str, &str)]) -> indexmap::IndexMap<String, String> {
 
 async fn hub() -> (Served, std::path::PathBuf) {
     let dir = tmp();
-    let svc = serve_store(ServeStoreOptions {
-        dir: dir.clone(),
-        port: 0,
-        objects: Some(Arc::new(MemoryStore::new())),
-        log: Some(Arc::new(|_: &str| {})),
-        ..Default::default()
-    })
-    .await
-    .unwrap();
+    let svc =
+        serve_store(ServeStoreOptions { dir: dir.clone(), port: 0, objects: Some(Arc::new(MemoryStore::new())), log: Some(Log::none()), ..Default::default() })
+            .await
+            .unwrap();
     (svc, dir)
 }
 
@@ -92,7 +88,7 @@ async fn server(rt: Arc<HttpStore>, env: &str, kept: Option<Arc<KeptStore>>) -> 
     };
     let envs = Environments::new(Codebase::new(s.clone()), Keyring::new(tmp(), s.clone()).unwrap(), EnvOptions::default());
     let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 100, kept, ..Default::default() };
-    serve(Codebase::new(s), envs, env, opts, Arc::new(|_: &str| {})).await.unwrap()
+    serve(Codebase::new(s), envs, env, opts, Log::none()).await.unwrap()
 }
 
 /// Status, the layer's stamp, and the body of one request.
@@ -217,7 +213,7 @@ async fn post(base: &str, p: &str, k: &str, body: Value) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_strict_environments_router_is_approved_on_the_hubs_page() {
     let dir = tmp();
-    let svc = serve_store(ServeStoreOptions { dir: dir.clone(), port: 0, log: Some(Arc::new(|_: &str| {})), ..Default::default() }).await.unwrap();
+    let svc = serve_store(ServeStoreOptions { dir: dir.clone(), port: 0, log: Some(Log::none()), ..Default::default() }).await.unwrap();
     let mut pk = FakePasskey::new(&svc.url);
     let link = svc.setup_url.clone().expect("a setup link");
     let k = link.split("#k=").nth(1).unwrap().to_string();
@@ -270,9 +266,7 @@ async fn a_strict_environments_router_is_approved_on_the_hubs_page() {
         Keyring::new(tmp(), s.clone()).unwrap(),
         EnvOptions { trust_root: Some(trust.root.clone()), ..Default::default() },
     );
-    let srv = serve(Codebase::new(s), rt_envs, "prod", ServeOptions { host: "127.0.0.1".into(), port: 0, ..Default::default() }, Arc::new(|_: &str| {}))
-        .await
-        .unwrap();
+    let srv = serve(Codebase::new(s), rt_envs, "prod", ServeOptions { host: "127.0.0.1".into(), port: 0, ..Default::default() }, Log::none()).await.unwrap();
     assert_eq!(ask(&srv, "GET", "/api/me", Some("ann")).await.2, r#"{"name":"ann"}"#);
     srv.stop().await;
     svc.close().await;
