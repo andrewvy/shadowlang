@@ -7,12 +7,14 @@ use common::{FakePasskey, api, tmp};
 use serde_json::{Map, Value, json};
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
+use shadow_core::hash::hash_of;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions, RemoteEnvs};
 use shadow_deploy::records::{PendingRequest, adoption_of, request_id_of};
-use shadow_deploy::trust::{change_id, trust_seq_key};
+use shadow_deploy::requests::{self, Opening};
+use shadow_deploy::trust::{BranchRule, change_id, trust_seq_key};
 use shadow_deploy::{EnvRule, Keyring, Sign, Trust};
-use shadow_store::ObjectStore;
 use shadow_store::http::HttpStore;
+use shadow_store::{DirStore, ObjectStore};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -497,6 +499,44 @@ async fn an_approver_is_told_of_code_that_says_less_than_it_does() {
         assert_eq!(reasons.contains("code that may not do what it says: api.hello"), says, "{reasons}");
         assert_eq!(screen.contains("NOT CONFIRMED") && screen.contains("! `api.hello` does not check: "), says, "{screen}");
     }
+    svc.close().await;
+}
+
+/// So is whoever reads a merge request that somebody has to approve.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_request_says_so_too() {
+    let (svc, dir, mut pk, mut envs, _, _) = project().await;
+    let ada = add_token(&dir, "human:ada", &["write".into()], None).unwrap();
+    let trust = envs.trust().await.unwrap().unwrap();
+    let rule = json!({ "op": "branch", "branch": "main", "rule": BranchRule::default() });
+    let entry = trust.next(rule.as_object().unwrap().clone(), "human:morgan");
+    let signed = json!({ "entry": entry, "sigs": [pk.sign_entry(&entry)] }).to_string();
+    let cb = &mut envs.cb;
+    cb.store.put_if_absent("trust/000003", &signed).await.unwrap();
+    cb.fork("main", "next").await.unwrap();
+    let source = Some(r#"fn api.hello(name: Text): Text / {Log} { Log.info(name); "Hi, " ++ name ++ "!" }"#.to_string());
+    cb.edit("next", &EditRequest { source, author: "agent:claude".into(), intent: "Log".into(), ..Default::default() }).await.unwrap();
+    let opening = Opening { source: "next".into(), target: "main".into(), title: "Log".into(), description: String::new() };
+    let r = requests::open(cb, &opening, "agent:claude", None).await.unwrap();
+    let (_, v) = api(&svc.url, &ada, "GET", "/v1/requests/1?outline=0", None).await;
+    assert!(v["approval"].is_object() && v.get("unconfirmed").is_none(), "{v}");
+
+    // The same change, once someone made it say in the bucket that its code performs nothing.
+    let next = cb.ns_hash_of("next").await.unwrap();
+    let names = cb.get_ns(&next).await.unwrap();
+    cb.load_ns(&names).await.unwrap();
+    let mut hello = serde_json::to_value(&*cb.def(&names["api.hello"])).unwrap();
+    hello["sig"]["eff"] = json!([]);
+    let quiet = cb.put_built(serde_json::from_value(hello).unwrap());
+    cb.flush().await.unwrap();
+    let (bucket, was) = (DirStore::open(dir.join("objects")).unwrap(), &r.revisions[0].heads[0]);
+    let change = bucket.get(&format!("patches/{was}")).await.unwrap().unwrap().body.replace(&names["api.hello"], &quiet);
+    let id = hash_of(&serde_json::from_str::<Value>(&change).unwrap());
+    bucket.put_if_absent(&format!("patches/{id}"), &change).await.unwrap();
+    let request = bucket.get("requests/1").await.unwrap().unwrap();
+    bucket.put_if_match("requests/1", &request.body.replace(was.as_str(), &id), Some(&request.etag)).await.unwrap();
+    let (_, v) = api(&svc.url, &ada, "GET", "/v1/requests/1?outline=0", None).await;
+    assert_eq!((&v["names"][0]["name"], &v["unconfirmed"][0]["name"]), (&json!("api.hello"), &json!("api.hello")), "{v}");
     svc.close().await;
 }
 

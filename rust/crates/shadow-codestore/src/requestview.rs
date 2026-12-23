@@ -263,6 +263,7 @@ async fn read(envs: &mut Environments, tok: &TokenRecord, p: &str, parts: &[&str
         [n] => match count(query, "outline")? {
             Some(room) => {
                 let (mut v, diff) = requests::compared(&mut envs.cb, trust, number(n)?, since).await?;
+                requests::confirm(&mut envs.cb, &mut v).await?;
                 v.checks = requests::kept_checks(envs, &v).await?;
                 let held = held_json(&envs.cb, &v).await;
                 let change = one_of(query, v.changes.iter().map(|c| c.id.as_str()));
