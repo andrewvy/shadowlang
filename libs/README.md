@@ -2,8 +2,7 @@
 
 Libraries written in Shadowlang that most apps want and std shouldn't carry, published as
 `shadowlang/*`. Their source is in their public projects on the Hub, where they are changed, reviewed and
-released; [`published`](published) names the releases this repository tests against. Two still have their source
-here, [`ai`](ai/ai.shd) and [`anthropic`](anthropic/anthropic.shd), until their next release. All are pure except assets (`Derive`), the providers of mail
+released; [`published`](published) names the releases this repository tests against. All are pure except assets (`Derive`), the providers of mail
 and models (`Net` for one host each), stripe (`Net` for its host, `Secrets` and
 `Clock`), accounts and token, the ones with tables of their own.
 
@@ -23,8 +22,8 @@ and models (`Net` for one host each), stripe (`Net` for its host, `Secrets` and
 | `shadowlang/tzdata` | | The IANA time zones as `std.Zone` values: `tzdata.zone("Europe/Oslo")`, and `tzdata.names()` for a menu. Written by [`tzdata.py`](tzdata.py) from an IANA release |
 | `shadowlang/email` | | A message, the `Email` effect that sends it, and `email.outbox`, which keeps mail for tests. A provider's library handles the effect |
 | `shadowlang/resend`, `shadowlang/postmark` | email | `resend.with(key, sender, f)` sends the mail of `f` through that provider. Each may reach its own host and no other: `shadow lib add shadowlang/resend --allow 'Net<https://api.resend.com>'` |
-| [`shadowlang/ai`](ai/ai.shd) | | Asking language models: `ai.text(question)`, `ai.read` for answers in your own types, `ai.run` for tools the model may call, and `ai.scripted`, which answers in tests. A provider's library handles its `Model` effect |
-| [`shadowlang/anthropic`](anthropic/anthropic.shd) | ai | `anthropic.with(key, f)` has Claude answer what `f` asks. It may reach its own host and no other: `shadow lib add shadowlang/anthropic --allow 'Net<https://api.anthropic.com>'` |
+| `shadowlang/ai` | | Asking language models: `ai.text(question)`, `ai.read` for answers in your own types, `ai.run` for tools the model may call, and `ai.scripted`, which answers in tests. A provider's library handles its `Model` effect |
+| `shadowlang/anthropic` | ai | `anthropic.with(key, f)` has Claude answer what `f` asks. It may reach its own host and no other: `shadow lib add shadowlang/anthropic --allow 'Net<https://api.anthropic.com>'` |
 | `shadowlang/stripe` | | Payments and subscriptions through Stripe: `stripe.checkout`, `stripe.billing`, `stripe.refund`, `stripe.event` for what Stripe reports, checked by its signature, and `stripe.scripted` for tests. It may reach its own host and no other: `shadow lib add shadowlang/stripe --allow 'Net<https://api.stripe.com>,Secrets,Clock'` |
 | `shadowlang/accounts` | email, passkeys, ui | People who sign in, with a code by email or a passkey: `accounts.routes()` brings the pages, `Route.with(accounts.signedIn, ..)` gives your handlers the person, and the library keeps its own tables. Also sign-up by invitation, and ending sessions: `shadow lib add shadowlang/accounts --allow 'Clock,Log,Random,RateLimit,Test'` |
 | `shadowlang/token` | db | What you hand out that works once or for a while: invitations, links, API keys. `token.give`, `token.look`, `token.take` (one of two at the same time gets it), `token.bearer` as a guard, and a list to end them from. Keeps their hashes in its own table: `shadow lib add shadowlang/token --allow 'Clock,Random'` |
@@ -92,20 +91,16 @@ Once a library is pinned, `shadow doc <alias>` reads its docs and `shadow lib te
 
 `libs/test.sh` checks the libraries with a build of `shadow`, as CI does on every pull request. It downloads
 each release that [`published`](published) names, by version and hash, from the Hub's public
-registry into one workspace, checks every definition, and runs the tests that came with it. It builds the
-libraries that have a folder here, runs their tests and publishes them to a throwaway registry. Then the apps in
+registry into one workspace, checks every definition, and runs the tests that came with it. Then the apps in
 `example` and [`examples/booking`](../examples/booking) run their own tests in a copy of that workspace. `SHADOW_LIBS_REGISTRY`
 names another registry; set to nothing (`SHADOW_LIBS_REGISTRY= libs/test.sh`), for working offline, it skips
-the published libraries and the apps.
+everything.
 
 - **After a release**, put its version and hash in `published` (`shadow lib show
-  shadowlang/format --json` has both).
+  shadowlang/format --json` has both). A library stands after the ones it pins.
 - **When a change to the language breaks a published release**, release the library again first, in a
   form that both the old and the new `shadow` accept, and move `published` to it. If no such form
-  exists, keep the library's source here (`libs/<name>/<name>.shd`) and take its line out of `published`
-  until the new release is out.
-- **A library with a folder here** may pin published ones, but a published one never gets its own
-  dependencies from here.
+  exists, take the library and the apps that use it out of the test until its new release is out.
 
 A few Rust tests and benchmarks build on db, passkeys and assets without a network. They load copies of those
 three from [`rust/test-libs`](../rust/test-libs), which need no change when a new release comes out.
