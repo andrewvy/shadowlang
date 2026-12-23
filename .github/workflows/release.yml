@@ -10,7 +10,7 @@
 #   - Each binary is there as soon as it is built (Linux first), marked as a prerelease, and
 #     scripts/fetch-shadow.sh finds it by the git tree hash of rust/. It depends on nothing else, so
 #     every commit with that rust/ uses it.
-#   - Once all three are there, download and CI's tests of the commit passed, the release becomes
+#   - Once all are there, download and CI's tests of the commit passed, the release becomes
 #     GitHub's "latest", which scripts/install.sh and install.ps1 install.
 #   - If the newest release already has this rust/, nothing is built, except binaries that are missing.
 #
@@ -93,18 +93,28 @@ jobs:
           workspaces: rust
           shared-key: release
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Linux binaries are linked for glibc 2.28, which servers have had since 2018 (Debian 10,
+      # Ubuntu 20.04, RHEL 8). Zig brings that glibc's symbols, and a C compiler for ARM.
+      - name: Set up zigbuild
+        if: runner.os == 'Linux'
+        run: pip install --break-system-packages --quiet cargo-zigbuild==0.25.1 ziglang==0.17.1
       - name: Build shadow
         working-directory: rust
         env:
           SHADOW_RELEASE: ${{ needs.plan.outputs.tag }} # `shadow version` says it.
         # --target for every build, so the Mac one (cross-compiled for arm64) is built the same way.
-        run: cargo build --release --locked -p shadow-cli --target "$TARGET"
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            cargo zigbuild --release --locked -p shadow-cli --target "$TARGET.2.28"
+          else
+            cargo build --release --locked -p shadow-cli --target "$TARGET"
+          fi
       - name: Package
         run: |
           exe=shadow; [ "$RUNNER_OS" = Windows ] && exe=shadow.exe
           bin=rust/target/$TARGET/release/$exe
           # A cross-compiled binary can't run here.
-          if [ "$TARGET" = aarch64-apple-darwin ] && [ "$(uname -m)" != arm64 ]; then file "$bin"; else "$bin" version; fi
+          case "$TARGET" in aarch64-*) file "$bin" ;; *) "$bin" version ;; esac
           mkdir -p dist
           name=shadow-$TARGET
           gzip -9 -c "$bin" > "dist/$name.gz"
@@ -140,7 +150,7 @@ jobs:
       matrix:
         # An Intel Mac, like the build: GitHub is often out of arm64 Mac runners for hours. So it
         # checks the download and that the binary is for arm64, but can't run it.
-        os: [ubuntu-latest, windows-latest, macos-15-intel]
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     env:
@@ -173,6 +183,8 @@ jobs:
         run: |
           sh scripts/install.sh
           "$SHADOW_INSTALL_DIR/shadow" version
+          # The oldest glibc it says it runs on.
+          docker run --rm -v "$SHADOW_INSTALL_DIR:/shadow:ro" almalinux:8 sh -c 'ldd --version | head -1; /shadow/shadow version'
       - name: scripts\install.ps1
         if: runner.os == 'Windows'
         shell: powershell # Windows PowerShell 5.1, which people have.

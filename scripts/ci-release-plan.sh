@@ -13,6 +13,7 @@ version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' rust
 echo "version $version, commit $sha, rust/ $key"
 
 builds='[{"os":"ubuntu-latest","target":"x86_64-unknown-linux-gnu"},
+  {"os":"ubuntu-latest","target":"aarch64-unknown-linux-gnu"},
   {"os":"windows-latest","target":"x86_64-pc-windows-msvc"},
   {"os":"macos-15-intel","target":"aarch64-apple-darwin"}]'
 # (The Mac binary is cross-compiled on an Intel Mac: GitHub is often out of arm64 Macs for hours.)
@@ -56,7 +57,7 @@ case "$ci" in ""|success) ;; *) echo "::error::CI on main for $sha: $ci"; exit 1
 
 previous=$(git tag -l "v*" --merged HEAD | sed 's/-pre/~pre/' | sort -V | tail -1 | sed 's/~pre/-pre/')
 {
-  echo "\`shadow\` for Linux (x86_64), Windows (x86_64) and macOS (Apple Silicon), built from $sha."
+  echo "\`shadow\` for Linux (x86_64 and ARM64, glibc 2.28 or newer), Windows (x86_64) and macOS (Apple Silicon), built from $sha."
   if [ -n "$previous" ] && [ "$previous" != "$tag" ]; then
     printf '\nSince %s:\n\n' "$previous"
     # (An @ in a commit's title, such as @Secret, would mention whoever has that name on GitHub.)
