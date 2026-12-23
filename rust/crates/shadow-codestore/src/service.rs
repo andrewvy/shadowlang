@@ -1622,8 +1622,11 @@ impl ProjectService {
                 }
             };
             self.issued.lock().unwrap().shift_remove(&ch);
-            // The request must still offer what the person saw.
-            if payload["evidence"].as_str() != Some(requests::evidence(&v.request).as_str()) || v.request.state != "open" {
+            // The request must still offer what the person saw, and bring nothing else.
+            if payload["evidence"].as_str() != Some(requests::evidence(&v.request).as_str())
+                || v.request.state != "open"
+                || !requests::names_all(&payload, &v.changes)
+            {
                 return Err(err("stale", "the request changed while the page was open; reload it"));
             }
             let Some(key) = trust.keys.get(&format!("webauthn:{}", a.credential_id)) else { return Err(err("auth", "this passkey is not enrolled")) };
