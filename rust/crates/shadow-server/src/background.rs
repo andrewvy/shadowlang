@@ -67,6 +67,8 @@ pub(crate) struct Runner {
     running: Mutex<HashSet<String>>,
     /// Jobs that finished on this server, until the queue is told.
     finished: Mutex<HashSet<i64>>,
+    /// Workflow runs that have ended, but that the store still has on its list of the others.
+    ended: Mutex<HashSet<String>>,
     /// When a pass last failed, as every pass does while the store is away.
     failed: AtomicI64,
     /// Runs whose lease has run out, and since when that is known here. Kept only after a pass failed.
@@ -88,6 +90,7 @@ impl Runner {
             done_upto: Mutex::new(HashMap::new()),
             running: Mutex::new(HashSet::new()),
             finished: Mutex::new(HashSet::new()),
+            ended: Mutex::new(HashSet::new()),
             failed: AtomicI64::new(0),
             late: Mutex::new(HashMap::new()),
             empty: Mutex::new(HashMap::new()),
@@ -503,7 +506,7 @@ async fn look_at(st: &Arc<State>, r: &Arc<Runner>, seq: i64, job: &mut Open) -> 
         return Ok(Look::Waits);
     }
     if r.finished.lock().unwrap().remove(&seq) {
-        return over(store, env, seq, job).await;
+        return Ok(over(store, env, seq, job).await);
     }
     if job.at <= now && job.entry.is_none() {
         job.entry = get_entry(store, env, seq).await?;
@@ -541,7 +544,7 @@ async fn look_at(st: &Arc<State>, r: &Arc<Runner>, seq: i64, job: &mut Open) -> 
     };
     let Some(s) = parse_state(&o.body) else { return Ok(Look::Waits) };
     if s.finished_state() {
-        return over(store, env, seq, job).await;
+        return Ok(over(store, env, seq, job).await);
     }
     if r.takes(&sk, &s, now) {
         let Ok(permit) = r.permits.clone().try_acquire_owned() else { return Ok(Look::Full) };
@@ -560,11 +563,13 @@ async fn look_at(st: &Arc<State>, r: &Arc<Runner>, seq: i64, job: &mut Open) -> 
 }
 
 /// A job has finished: it goes off the store's list.
-async fn over(store: &dyn ObjectStore, env: &str, seq: i64, job: &Open) -> Result<Look, StoreError> {
+async fn over(store: &dyn ObjectStore, env: &str, seq: i64, job: &Open) -> Look {
     if let Some(at) = job.listed {
-        drop_later(store, env, seq, at).await?;
+        // If this fails, the next server that starts finds it there, and that it has finished. The key
+        // of a bucket may not allow deletes at all.
+        let _ = drop_later(store, env, seq, at).await;
     }
-    Ok(Look::Over)
+    Look::Over
 }
 
 // ---------- running ----------
@@ -815,9 +820,12 @@ enum FlowOut {
 async fn workflows(st: &Arc<State>, r: &Arc<Runner>) -> Result<bool, StoreError> {
     let store = st.store.clone();
     let env = st.env.clone();
-    let active = active_flows(store.as_ref(), &env).await?;
-    let any = !active.is_empty();
-    for id in active {
+    let mut any = false;
+    for id in active_flows(store.as_ref(), &env).await? {
+        if r.ended.lock().unwrap().contains(&id) {
+            continue;
+        }
+        any = true;
         let sk = flow_state_key(&env, &id);
         if r.running.lock().unwrap().contains(&sk) {
             continue;
@@ -825,7 +833,7 @@ async fn workflows(st: &Arc<State>, r: &Arc<Runner>) -> Result<bool, StoreError>
         let Some((s, etag)) = get_state(store.as_ref(), &sk).await? else { continue };
         let now = now_ms();
         if s.finished_state() {
-            end_flow(store.as_ref(), &env, &id).await;
+            flow_over(st, r, &id).await;
             continue;
         }
         if !r.takes(&sk, &s, now) {
@@ -848,7 +856,7 @@ async fn workflows(st: &Arc<State>, r: &Arc<Runner>) -> Result<bool, StoreError>
                 ..s
             };
             if store.put_if_match(&sk, &failed.to_body(), Some(&etag)).await?.is_some() {
-                end_flow(store.as_ref(), &env, &id).await;
+                flow_over(st, r, &id).await;
             }
             continue;
         }
@@ -864,6 +872,13 @@ async fn workflows(st: &Arc<State>, r: &Arc<Runner>) -> Result<bool, StoreError>
         }
     }
     Ok(any)
+}
+
+/// A workflow run has ended: it goes off the store's list. If that fails, this server remembers it.
+async fn flow_over(st: &State, r: &Runner, id: &str) {
+    if end_flow(st.store.as_ref(), &st.env, id).await.is_err() {
+        r.ended.lock().unwrap().insert(id.to_string());
+    }
 }
 
 /// Run a claimed workflow, renewing its lease, then record how it went.
@@ -885,7 +900,7 @@ fn start_flow_run(st: &Arc<State>, r: &Arc<Runner>, id: String, key: String, eta
         };
         let stands = held.end(&format!("workflow {id}"), &next).await;
         if stands && next.finished_state() {
-            end_flow(st.store.as_ref(), &st.env, &id).await;
+            flow_over(&st, &r, &id).await;
         }
         if let FlowOut::Suspended(s) = &out
             && stands

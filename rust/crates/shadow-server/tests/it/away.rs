@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use shadow_core::StoredObject;
 use shadow_store::{ObjectStore, Result, StoreError};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use tokio::sync::watch;
 
 /// What the store does with a call.
@@ -20,11 +21,17 @@ enum Mood {
 pub struct Away {
     inner: Arc<dyn ObjectStore>,
     mood: watch::Sender<Mood>,
+    keeps: AtomicBool,
 }
 
 impl Away {
     pub fn new(inner: Arc<dyn ObjectStore>) -> Arc<Away> {
-        Arc::new(Away { inner, mood: watch::Sender::new(Mood::Answers) })
+        Arc::new(Away { inner, mood: watch::Sender::new(Mood::Answers), keeps: AtomicBool::new(false) })
+    }
+
+    /// From now on it refuses every delete, as a bucket does if the key doesn't allow any.
+    pub fn keeps_all(&self) {
+        self.keeps.store(true, Relaxed);
     }
 
     pub fn goes(&self, prefix: &str) {
@@ -69,6 +76,9 @@ impl ObjectStore for Away {
     }
     async fn delete(&self, key: &str) -> Result<bool> {
         self.answers(key).await?;
+        if self.keeps.load(Relaxed) {
+            return Err(StoreError::Store(format!("{key}: AccessDenied")));
+        }
         self.inner.delete(key).await
     }
 }
