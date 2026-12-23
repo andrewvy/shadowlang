@@ -30,6 +30,7 @@ use crate::core::{
     FieldTypes, PUBLIC, PUBLIC_EFFECTS, builtin, builtin_typedef, by_hash, eff_base, eff_index, effect_info, is_eff_param, is_local_eff, parse_local_eff,
     seen_args, subst_params, walk_expr, walk_term_types, walk_type,
 };
+use crate::kept;
 use crate::reach::{self, def_of, name_of};
 use crate::regions::too_large;
 use crate::typecheck::{TResult, TypeEnv, check_term, impl_head, impl_key, tick, unself};
@@ -1576,8 +1577,12 @@ impl<'a> Walk<'a> {
             // For every type that this impl is for, with the labels of its fields.
             // A method that is given none of their values, and performs nothing, makes all of them
             // out of its arguments, as `Decode.decode` does. Then whoever calls it is told where
-            // they came from, and comparing them says no more than that.
-            let given = params.iter().any(|p| is_open(&p.t)) || f.does;
+            // they came from, and comparing them says no more than that. Not where an argument has
+            // labels inside, which the caller isn't told of, nor where a function in an argument or
+            // in what comes back may get such values from elsewhere.
+            let plain = |t: &Type| kept::unkept(t, kept::Kept::Row, &|h| self.typedef(h)).is_none();
+            let closed = |t: &Type| !is_open(t) && !names_labels(t, self.env) && plain(t);
+            let given = f.does || !params.iter().all(|p| closed(&p.t)) || !self.method_gives(m).is_some_and(|t| plain(&t));
             let typed = |d: &Data| d.from.keys().any(|s| s.is_typed() && (given || *s != Sym::Typed { by: By::Comparing }));
             let returns = !shows_all && (typed(&r.data) || typed(&f.early));
             let passes_on = f.limits.keys().any(|(s, _)| typed(&Data::of(*s))) || f.calls.values().any(|c| c.data().any(typed));
@@ -1605,6 +1610,15 @@ impl<'a> Walk<'a> {
             }
         }
         self.late.take().map_or(Ok(most), Err)
+    }
+
+    /// What the method `m` of the impl that is being checked gives back, for the type that it is for.
+    fn method_gives(&self, m: &str) -> Option<Type> {
+        let Type::Fn { ret, .. } = &self.d.sig else { return None };
+        let Type::Named { h, args } = &**ret else { return None };
+        let td = self.typedef(h)?;
+        let Type::Fn { ret, .. } = field_type(&td, m)? else { return None };
+        Some(subst_params(&unself(ret, h), args.as_deref().unwrap_or_default()))
     }
 
     fn of(&mut self, e: &'a Expr, locals: &mut Vec<Local<'a>>) -> TResult<Value<'a>> {
