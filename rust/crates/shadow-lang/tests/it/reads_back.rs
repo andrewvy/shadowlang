@@ -5,6 +5,7 @@ use indexmap::IndexMap;
 use serde_json::Value;
 use shadow_core::ast::{Def, Expr, ExprKind, TypeDef};
 use shadow_core::strip::strip_names_owned;
+use shadow_core::text::acts;
 use shadow_lang::core::is_builtin_typedef;
 use shadow_lang::parse_program;
 use shadow_lang::print::{Names, print_def};
@@ -463,4 +464,15 @@ fn printed_code_reads_back_as_what_it_was() {
         }
     }
     assert!(read > 1000, "only {read} of the programs are code");
+}
+
+#[test]
+fn a_text_never_looks_like_the_code_around_it() {
+    let p = Program::new(&[]);
+    let code = "fn g(x: Text): Html { <p title=\"\u{202e}<\u{1b}\">a\u{2066}b\u{9b}{x ++ \"\u{202e}\u{7f}${x}\u{2069}\"}</p> }";
+    let read = p.read(code).unwrap();
+    let text = p.print(&read);
+    assert!(!text.contains(acts), "{text:?}");
+    assert!(text.contains("title=\"&#x202e;&lt;&#x1b;\"") && text.contains(r#""\u202e\u007f${x}\u2069""#), "{text}");
+    assert_eq!(hashed(&p.read(&text).unwrap()), hashed(&read), "{text}");
 }

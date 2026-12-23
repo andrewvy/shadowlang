@@ -20,6 +20,7 @@ use shadow_codebase::{BranchPtr, Codebase, NameHistory, PatchObj};
 use shadow_core::version::is_name;
 use shadow_store::PARALLEL_READS;
 use shadow_store::http::encode_component;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -357,7 +358,7 @@ impl Said {
     }
 
     /// What it does, in a line.
-    pub fn title(&self) -> &str {
+    pub fn title(&self) -> Cow<'_, str> {
         title_of(&self.intent)
     }
 }
@@ -439,7 +440,7 @@ impl Place {
     }
 
     /// What the newest change it has does, in a line.
-    pub fn change(&self) -> Option<&str> {
+    pub fn change(&self) -> Option<Cow<'_, str>> {
         self.newest.as_ref().map(Said::title)
     }
 }

@@ -2,6 +2,7 @@
 //! environment or into the trust log. `shadow request show`, `comment`, `reject` and `reopen`: one
 //! of them, by its id.
 
+use crate::term::stdout_color;
 use crate::workspace::{R, Workspace, err};
 use crate::{Args, approve, hubaccount, out, to_v};
 use serde_json::{Value, json};
@@ -9,7 +10,6 @@ use shadow_deploy::comments::{self, About, Comment, is_id};
 use shadow_deploy::requests;
 use shadow_deploy::waiting::Waiting;
 use shadow_tools::requestview::{self, Reader};
-use std::io::IsTerminal;
 
 /// What `id` names: a merge request's number, a change to an environment's `req_..` or a trust
 /// change's id. One that something else came before is named by what it goes on as.
@@ -154,8 +154,7 @@ pub(crate) async fn show(ws: &mut Workspace, a: &Args, id: &str, names: &[String
         out(json, "", requestview::data(&mut ws.envs, &about, &names).await?);
         return Ok(0);
     }
-    let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
-    let text = requestview::show(&mut ws.envs, &about, &names, all, Reader::Terminal { color }).await?;
+    let text = requestview::show(&mut ws.envs, &about, &names, all, Reader::Terminal { color: stdout_color() }).await?;
     out(json, &text, Value::Null);
     Ok(0)
 }
