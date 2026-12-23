@@ -725,8 +725,18 @@ pub struct AddOptions<'a> {
     pub require_human: bool,
 }
 
-fn no_registry(what: &str) -> Error {
+pub(crate) fn no_registry(what: &str) -> Error {
     lib_error("S0906", format!("no registry to {what}"), &["pass `--registry <folder>`, or set \"registry\" in .shadow/config.json"], &[])
+}
+
+/// The one release of std that this toolchain has, put into the store. `version`: the one asked for.
+pub(crate) async fn toolchain_std(cb: &Codebase, version: Option<&str>) -> Result<String> {
+    let std = std_release().await?;
+    if let Some(v) = version.filter(|v| *v != std.release.version()) {
+        return Err(lib_error("S0906", format!("this toolchain ships {STD_NAME} {}, not {v}", std.release.version()), &[], &[]));
+    }
+    std.fetch_into(cb.store.as_ref()).await?;
+    Ok(std.hash.clone())
 }
 
 /// Install a release from a registry (or the toolchain's standard library) and pin it on a branch.
@@ -737,14 +747,7 @@ pub async fn add_library(cb: &mut Codebase, o: AddOptions<'_>) -> Result<AddResu
     let alias = o.alias.map(str::to_string).unwrap_or_else(|| if is_std { STD_ALIAS.into() } else { default_alias(name) });
     check_alias(&alias)?;
     let hash = if is_std {
-        let std = std_release().await?;
-        if let Some(v) = o.version
-            && v != std.release.version()
-        {
-            return Err(lib_error("S0906", format!("this toolchain ships {STD_NAME} {}, not {v}", std.release.version()), &[], &[]));
-        }
-        std.fetch_into(cb.store.as_ref()).await?;
-        std.hash.clone()
+        toolchain_std(cb, o.version).await?
     } else {
         let Some(reg) = o.registry else { return Err(no_registry(&format!("install {name} from"))) };
         let (_, hash) = reg.release_of(name, o.version).await?;
@@ -850,9 +853,7 @@ pub async fn plan_upgrade(cb: &mut Codebase, o: &UpgradeOptions<'_>) -> Result<U
     let mut memo = HashMap::new();
     let from = verified_before(cb, &pin.release).await?;
     let hash = if pin.name == STD_NAME {
-        let std = std_release().await?;
-        std.fetch_into(cb.store.as_ref()).await?;
-        std.hash.clone()
+        toolchain_std(cb, o.version).await?
     } else {
         let Some(reg) = o.registry else { return Err(no_registry(&format!("upgrade {} from", pin.name))) };
         let (_, h) = reg.release_of(&pin.name, o.version).await?;
@@ -938,23 +939,45 @@ pub async fn plan_upgrade(cb: &mut Codebase, o: &UpgradeOptions<'_>) -> Result<U
 
 /// Upgrade a pinned library as one patch: the pin and mounts move, and code that used them follows.
 pub async fn upgrade_library(cb: &mut Codebase, o: &UpgradeOptions<'_>) -> Result<(UpgradePlan, Option<EditResult>)> {
-    let plan = plan_upgrade(cb, o).await?;
-    let (ns, pin) = pinned(cb, o.branch, o.alias, false).await?;
-    let source = if pin.name == STD_NAME { None } else { o.registry.map(|r| r.r#where.clone()).or(pin.source.clone()) };
-    let def = make_pin(cb, &plan.to, &plan.allow, pin.require_human, source.as_deref())?;
-    if ns.get(o.alias) == Some(&def) && held_releases(cb, o.branch, o.alias).await?.is_empty() {
-        return Ok((plan, None));
-    }
+    let (mut plans, edit) = upgrade_libraries(cb, std::slice::from_ref(o), false).await?;
+    Ok((plans.remove(0), edit))
+}
+
+/// Upgrade several pinned libraries of one branch as one patch: those that share a type can only
+/// move together. With `dry`, only see whether they can.
+pub async fn upgrade_libraries(cb: &mut Codebase, all: &[UpgradeOptions<'_>], dry: bool) -> Result<(Vec<UpgradePlan>, Option<EditResult>)> {
+    let Some(first) = all.first() else { return Ok((vec![], None)) };
+    let (branch, author) = (first.branch, first.author.to_string());
+    let ns = cb.get_ns(&cb.ns_hash_of(branch).await?).await?;
+    cb.load_ns(&ns).await?;
     let mut pins = shadow_codebase::libs_of(&ns, cb);
-    let Def::Lib(l) = &*cb.def(&def) else { unreachable!("make_pin stores a lib") };
-    pins.insert(o.alias.into(), l.clone());
+    let (mut plans, mut libs, mut moved) = (vec![], vec![], vec![]);
+    for o in all {
+        let plan = plan_upgrade(cb, o).await?;
+        let (_, pin) = pinned(cb, branch, o.alias, false).await?;
+        let source = if pin.name == STD_NAME { None } else { o.registry.map(|r| r.r#where.clone()).or(pin.source.clone()) };
+        let def = make_pin(cb, &plan.to, &plan.allow, pin.require_human, source.as_deref())?;
+        if ns.get(o.alias) != Some(&def) || !held_releases(cb, branch, o.alias).await?.is_empty() {
+            let Def::Lib(l) = &*cb.def(&def) else { unreachable!("make_pin stores a lib") };
+            pins.insert(o.alias.into(), l.clone());
+            libs.push(LibChange { alias: o.alias.into(), def: Some(def) });
+            moved.push((pin.name.clone(), plan.from.release.version().to_string(), plan.to.release.version().to_string()));
+        }
+        plans.push(plan);
+    }
+    if libs.is_empty() {
+        return Ok((plans, None));
+    }
     check_shared(cb, &pins).await?;
-    let (name, from, to) = (plan.to.release.name(), plan.from.release.version(), plan.to.release.version());
-    let intent = if from == to { format!("Change what {name} may use") } else { format!("Upgrade {name} from {from} to {to}") };
-    let edit = cb
-        .edit(o.branch, &EditRequest { libs: vec![LibChange { alias: o.alias.into(), def: Some(def) }], author: o.author.into(), intent, ..Default::default() })
-        .await?;
-    Ok((plan, Some(edit)))
+    if dry {
+        return Ok((plans, None));
+    }
+    let intent = match moved.as_slice() {
+        [(name, from, to)] if from == to => format!("Change what {name} may use"),
+        _ => format!("Upgrade {}", listed(moved.iter().map(|(name, from, to)| format!("{name} from {from} to {to}")).collect())),
+    };
+    let edit = cb.edit(branch, &EditRequest { libs, author, intent, ..Default::default() }).await?;
+    Ok((plans, Some(edit)))
 }
 
 pub async fn remove_library(cb: &mut Codebase, branch: &str, author: &str, alias: &str) -> Result<EditResult> {
