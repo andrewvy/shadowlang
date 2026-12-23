@@ -213,11 +213,11 @@ shadow ls
 ```
 
 ```
-#6dc7db08b5      fn    greet : fn(Text) -> Text
-#0957566388      test  greet.works : fn() -> Bool
-#b34fb98187      fn    home : fn() -> Html
-#69848d3167      fn    router : fn() -> Router
-#7484ef95f9      lib   std : shadowlang/std 0.6.0
+greet        #6dc7db08b5  fn(Text) -> Text
+greet.works  #0957566388  test
+home         #b34fb98187  fn() -> Html
+router       #69848d3167  fn() -> Router
+std          #7484ef95f9  library shadowlang/std 0.6.0
 ```
 
 The table of all your names and their hashes is a *version* of your app, and it has a hash of its own. `lucid-yarrow 49fe90` is a name made from that hash and its first digits, so the same code has the same name on every computer, in the history, on your servers and on a Hub. What you saved is a *change* (a *patch*), which works like a commit: it moved the branch `main` to this version. If you know git, a version is like a tree object, except that the unit is a definition, not a line of text.
@@ -3203,7 +3203,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Warnings and fixes | `shadow fix file.shd [--maybe] [--dry-run]`, `shadow lint [file]`, `shadow lint list`, `shadow lint set <lint> allow/warn/deny`, `-A/-W/-D <lint>` |
 | Explain | `shadow explain S0302`, `shadow explain unused_effect` |
 | Rename / delete | `shadow rename old new` (or `shadow rename '#hash' Name` to name an old version), `shadow delete name` |
-| Look around | `shadow ls` (names only once there are many; `shadow ls <text>` finds some, `--long` prints every type), `shadow find ': Text -> Int'` (by type, or by effect: `'!Net'`), `shadow view name`, `shadow callers name`, `shadow deps name`, `shadow pack name` |
+| Look around | `shadow ls` (once there are many, only their names; `shadow ls <text>` says what those with the text in their name or type are, `--long` what all are), `shadow find ': Text -> Int'` (by type, or by effect: `'!Net'`), `shadow view name`, `shadow callers name`, `shadow deps name`, `shadow pack name` |
 | Run and test | `shadow run name args...`, `shadow test`, `shadow test name` (the tests that use `name`) |
 | Doing things at once | `Task.both(f, g)`, `Task.all(fs)`, `Task.map(xs, f)` (8 at a time), `Task.mapUpTo(xs, limit, f)`, `Task.race(fs)`, `Task.timeout(ms, f)` (an `Option`, adds `Clock`), `Table.getMany(t, keys)`, `Sub.task(key, work, done)` in live views |
 | Docs | `/// text` above a definition (code blocks are checked, `[name]` links follow renames), `doc namespace` for an overview page, guides in `docs/*.md`, `shadow doc name`; `shadow guide words` for this guide |
