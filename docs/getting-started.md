@@ -90,7 +90,7 @@ If the script prints a line that adds a folder to your PATH, run that line, then
 cargo install --locked --git https://github.com/andrewvy/shadowlang shadow-cli
 ```
 
-That puts `shadow` in `~/.cargo/bin`, which rustup adds to your PATH. In a clone of the repository, `cargo install --path rust/crates/shadow-cli` does the same from your checkout, and the `bin/` folder has wrappers (`bin/shadow`, `bin\shadow.cmd`) that use CI's build of that exact checkout and only compile when you've changed the Rust code. [CONTRIBUTING.md](../CONTRIBUTING.md) has the details.
+That puts `shadow` in `~/.cargo/bin`, which rustup adds to your PATH. In a clone of the repository, `cargo install --path rust/crates/shadow-cli` does the same from your checkout, and the `bin/` folder has wrappers (`bin/shadow`, `bin\shadow.cmd`) that use the release of that exact checkout and only compile when there is none, such as when you've changed the Rust code. [CONTRIBUTING.md](../CONTRIBUTING.md) has the details.
 
 Now create a workspace. A workspace is a `.shadow` folder holding the code store and your signing keys. Set `SHADOW_HOME` to keep it somewhere else.
 

@@ -1,14 +1,19 @@
 # Working in this repository
 
 - Run Shadowlang with `bin/shadow` (`bin\shadow.cmd` on Windows), not `cargo run` or a
-  fresh `cargo build`. When `rust/` has no local changes it downloads the binary CI built
-  for exactly this `rust/` folder (`scripts/fetch-shadow.sh`, needs a signed-in `gh`), so
-  nothing compiles. It builds from source only when `rust/` has local changes or differs
-  from every main commit CI built. `scripts/fetch-shadow.sh [<commit>]` prints the binary's path.
+  fresh `cargo build`. When `rust/` has no local changes it downloads the release built from
+  exactly this `rust/` folder (`scripts/fetch-shadow.sh`, needs a signed-in `gh`), so
+  nothing compiles. It builds from source only when `rust/` has local changes or no release
+  has it. `scripts/fetch-shadow.sh [<commit>]` prints the binary's path.
+- Pushes to main build no binaries. When you or someone else needs one of what is on main (a Hub
+  change that pins it, a benchmark, a fix for people who installed it), run the Release action; you
+  don't need to ask: `gh api -X POST
+  repos/andrewvy/shadowlang/actions/workflows/release.yml/dispatches -f ref=main`. It tags main's
+  newest commit, and the Linux binary can be fetched some minutes later (rust/README.md, "Releases").
 - If you only change `.shd` code or docs, you never need to compile Rust.
 - If you change Rust, run only the tests of the crates you touch (`cargo test -p <crate>`;
   `rust/README.md`, "Fast edit, build, test") and let CI run the rest: it tests every pull
-  request; binaries are published only from main. CI fails on any compiler warning, clippy lint
+  request. CI fails on any compiler warning, clippy lint
   or unformatted code, so run `cargo fmt --all` and `cargo clippy -p <crate> --all-targets`.
   New integration tests go in `tests/it/` (listed in its `main.rs`), not as new files next to
   it, unless they change process-wide state.

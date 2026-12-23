@@ -1,0 +1,20 @@
+# How CI builds the tests: `cargo nextest run --config .config/ci.toml ..` (cargo's --config).
+#
+# Most of a CI run is compiling, and most of that was optimizing: every test program and most crates
+# hold a copy of the async code they call, which takes minutes to optimize and seconds to only compile.
+# So only what the tests spend their time in is optimized: the dependencies (kept in CI's cache),
+# and the checker and the interpreter.
+
+[profile.dev]
+opt-level = 0
+# No debug info: it is most of a test build's size, and panics still print file:line.
+debug = 0
+
+[profile.dev.package."*"]
+opt-level = 1
+[profile.dev.package.shadow-core]
+opt-level = 1
+[profile.dev.package.shadow-lang]
+opt-level = 1
+[profile.dev.package.shadow-runtime]
+opt-level = 1

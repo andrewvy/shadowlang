@@ -1,14 +1,14 @@
-# Fetch the prebuilt shadow.exe CI published for a commit, instead of compiling it (Windows).
+# Fetch the released shadow.exe for a commit, instead of compiling it (Windows).
 #
 #   powershell -File scripts\fetch-shadow.ps1 [-Commit <commit>] [-Quiet]   # prints the path
 #
-# The same as scripts/fetch-shadow.sh (read it for the details): CI publishes shadow for each
-# rust/ tree as the GitHub release shadow-<first 16 hex digits of git rev-parse <commit>:rust>.
-# A binary is used only if it checks out against main's own CI run: uploaded by
-# github-actions[bot], labelled with a run that was main's own run of ci.yml, whose successful
-# "Build x86_64-pc-windows-msvc" job printed this rust/ tree and the binary's SHA-256 in its log.
+# The same as scripts/fetch-shadow.sh (read it for the details): it takes the release whose binaries
+# were built from the same rust/ folder (their labels have its git tree hash). A binary is used only
+# if it checks out against its own run on main: uploaded by github-actions[bot], labelled with a
+# run of release.yml on main, whose successful "Build x86_64-pc-windows-msvc" job printed this rust/
+# tree and the binary's SHA-256 in its log.
 # It is kept in $env:SHADOW_BIN_CACHE, else %LOCALAPPDATA%\shadowlang\bin\<key>\shadow.exe.
-# Needs git and an authenticated gh. Exits 1 when there is no good build for the commit.
+# Needs git and an authenticated gh. Exits 1 when no release has the commit's rust/.
 param([string]$Commit = "HEAD", [switch]$Quiet)
 $ErrorActionPreference = "Stop"
 $Repo = if ($env:SHADOW_REPO) { $env:SHADOW_REPO } else { "andrewvy/shadowlang" }
@@ -23,7 +23,6 @@ $root = Split-Path -Parent $PSScriptRoot
 $tree = (& git -C $root rev-parse --verify --quiet "${Commit}:rust" 2>$null)
 if ($LASTEXITCODE -ne 0 -or -not $tree) { Say "no rust/ folder at $Commit"; exit 1 }
 $key = $tree.Substring(0, 16)
-$tag = "shadow-$key"
 $triple = "x86_64-pc-windows-msvc"
 $name = "shadow-$triple"
 $asset = "$name.gz"
@@ -31,6 +30,9 @@ $cache = if ($env:SHADOW_BIN_CACHE) { $env:SHADOW_BIN_CACHE } else { Join-Path $
 $dest = Join-Path (Join-Path $cache $key) "shadow.exe"
 # A cached binary was checked when it was fetched.
 if (Test-Path $dest) { Write-Output $dest; exit 0 }
+# bin\shadow.cmd (-Quiet) asks at every command: that no release has this rust/ is good for 5 minutes.
+$none = Join-Path $cache "$key.none"
+if ($Quiet -and (Test-Path $none) -and (Get-Item $none).LastWriteTime -gt (Get-Date).AddMinutes(-5)) { exit 1 }
 
 if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { Say "gh is not installed, so the prebuilt binary can't be fetched"; exit 1 }
 & gh api "repos/$Repo" --silent 2>$null | Out-Null
@@ -39,20 +41,40 @@ $tmp = Join-Path ([IO.Path]::GetTempPath()) ("shadow-" + [Guid]::NewGuid())
 New-Item -ItemType Directory $tmp | Out-Null
 try {
   # REST only (gh api): GraphQL, which `gh release download` uses, is blocked in cloud sessions.
-  $rel = GhJson "repos/$Repo/releases/tags/$tag"
-  if (-not $rel) { Say "no CI build of rust/ $key"; exit 1 }
-  $a = $rel.assets | Where-Object { $_.name -eq $asset } | Select-Object -First 1
-  if (-not $a) { Say "release $tag has no $asset"; exit 1 }
+  $rel = $null; $a = $null
+  for ($page = 1; $page -le 10 -and -not $a; $page++) {
+    # (Windows PowerShell hands back a JSON array as one object; take it apart.)
+    $list = @(GhJson "repos/$Repo/releases?per_page=100&page=$page" | ForEach-Object { $_ })
+    foreach ($r in $list) {
+      $a = $r.assets | Where-Object { $_.name -eq $asset -and "$($_.label)".EndsWith(" rust $key") } | Select-Object -First 1
+      if ($a) { $rel = $r; break }
+    }
+    if ($list.Count -lt 100) { break }
+  }
+  if (-not $a) {
+    # Until 0.6.0-pre.1 CI built every push to main, as the release shadow-<key>.
+    $rel = GhJson "repos/$Repo/releases/tags/shadow-$key"
+    if ($rel) { $a = $rel.assets | Where-Object { $_.name -eq $asset } | Select-Object -First 1 }
+  }
+  if (-not $a) {
+    New-Item -ItemType Directory -Force $cache | Out-Null
+    Set-Content $none ""
+    Say "no release has rust/ $key for $triple (yet): run the Release action on main to make one"; exit 1
+  }
+  Remove-Item -Force $none -ErrorAction SilentlyContinue
+  $tag = $rel.tag_name
   if ($rel.author.login -ne "github-actions[bot]" -or $a.uploader.login -ne "github-actions[bot]") {
     Say "refusing $tag/${asset}: not uploaded by CI"; exit 1
   }
-  if ("$($a.label)" -notmatch '^run (\d+)$') { Say "refusing $tag/${asset}: its label names no CI run"; exit 1 }
+  if ("$($a.label)" -notmatch '^run (\d+)( rust |$)') { Say "refusing $tag/${asset}: its label names no CI run"; exit 1 }
   $run = $Matches[1]
 
-  # The run must be main's CI: .github/workflows/ci.yml on main (push, schedule or workflow_dispatch).
+  # The run must be main's own: the Release action started on main, or (older builds) main's CI.
   $r = GhJson "repos/$Repo/actions/runs/$run"
   if (-not $r) { Say "can't read CI run $run"; exit 1 }
-  if (@("push", "schedule", "workflow_dispatch") -notcontains $r.event -or $r.head_branch -ne "main" -or $r.path -ne ".github/workflows/ci.yml" -or $r.repository.full_name -ne $Repo) {
+  $ours = ($r.path -eq ".github/workflows/release.yml" -and $r.event -eq "workflow_dispatch") -or
+    ($r.path -eq ".github/workflows/ci.yml" -and @("push", "schedule", "workflow_dispatch") -contains $r.event)
+  if (-not $ours -or $r.head_branch -ne "main" -or $r.repository.full_name -ne $Repo) {
     Say "refusing $tag/${asset}: run $run is not main's own CI"; exit 1
   }
 
@@ -109,7 +131,7 @@ try {
 
   New-Item -ItemType Directory -Force (Split-Path -Parent $dest) | Out-Null
   Move-Item -Force $exe $dest
-  Say "fetched shadow for rust/ $key ($triple, CI run $run) into $dest"
+  Say "fetched $tag for rust/ $key ($triple, CI run $run) into $dest"
   Write-Output $dest
 } finally {
   Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
