@@ -1,8 +1,10 @@
-//! Whether all of a namespace's code is what its own text gives, as a library's has to be.
+//! Whether all of a namespace's code is what its own text gives, as a library's has to be, and
+//! what people are asked to approve.
 
-use shadow_codebase::{Codebase, EditRequest, Mismatch};
+use shadow_codebase::{Codebase, EditRequest, Mismatch, NsMap};
 use shadow_lang::lint::{AllowEntry, LintConfig};
 use shadow_store::MemoryStore;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 async fn saved(steps: &[EditRequest]) -> Codebase {
@@ -20,6 +22,20 @@ fn source(src: &str) -> EditRequest {
 
 fn rename(from: &str, to: &str) -> EditRequest {
     EditRequest { source: None, renames: vec![(from.into(), to.into())], ..source("") }
+}
+
+async fn main_of(cb: &mut Codebase) -> NsMap {
+    cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap()
+}
+
+/// What `main` and all that its code reaches has that can't be saved again.
+async fn unread(cb: &mut Codebase) -> Vec<(String, Mismatch)> {
+    let ns = main_of(cb).await;
+    let all = cb.reached(ns.values()).await.unwrap();
+    let r = cb.unread(&ns, &all).await.unwrap();
+    assert_eq!(main_of(cb).await, ns, "nothing moves");
+    assert_eq!(cb.unread(&ns, &Default::default()).await.unwrap(), []);
+    r.into_iter().map(|m| (m.name, m.how)).collect()
 }
 
 /// What a release of `main` would hold that its text does not give.
@@ -73,7 +89,9 @@ table goods: Table<Text, Thing> { from ThingV1 up up down back }";
         }],
     ];
     for steps in cases {
-        assert_eq!(misread(&mut saved(&steps).await).await, None, "{steps:?}");
+        let mut cb = saved(&steps).await;
+        assert_eq!(misread(&mut cb).await, None, "{steps:?}");
+        assert_eq!(unread(&mut cb).await, [], "{steps:?}");
     }
 
     let mut cb = saved(&[source(shop), rename("items", "goods"), rename("Item", "Thing")]).await;
@@ -82,6 +100,7 @@ table goods: Table<Text, Thing> { from ThingV1 up up down back }";
     cb.edit("main", &rename(&old, "ThingV1")).await.unwrap();
     cb.edit("main", &source(more)).await.unwrap();
     assert_eq!(misread(&mut cb).await, None);
+    assert_eq!(unread(&mut cb).await, []);
 }
 
 #[tokio::test]
@@ -109,4 +128,105 @@ async fn code_that_its_text_does_not_give_is_found() {
     let mut cb = saved(&[source("fn f(n: Int): Int { n }"), rename("f", "not a name")]).await;
     let Some((name, Mismatch::Refused(_))) = misread(&mut cb).await else { panic!("the text can't be read") };
     assert_eq!(name, "not a name");
+}
+
+/// Unlike a release, a codebase has code that was left on what it was saved with.
+#[tokio::test]
+async fn code_that_was_left_behind_can_be_saved_again() {
+    let shown = "type Key = { name: Text }\nfn shown(k: Key): Text { Show.show(k) }\nfn twice(k: Key): Text { shown(k) ++ shown(k) }";
+    let says = "type Dog = { name: Text }\ntrait Says<a> { fn says(x: a): Text }\nimpl Says<Dog> { fn says(d: Dog): Text { bark(d.name) } }
+fn bark(t: Text): Text { t }\nfn loud<a: Says>(x: a): Text { Says.says(x) }\nfn walk(d: Dog): Text { loud(d) }\nfn run(d: Dog): Text { loud(d) ++ walk(d) }";
+    let email = "opaque type Email = { raw: Text } for Email.of, Email.raw\nfn Email.of(t: Text): Email { Email { raw: t } }
+fn Email.raw(e: Email): Text { e.raw }\nfn mail(t: Text): Text { Email.raw(Email.of(t)) }";
+    let cycle = "fn even(n: Int, up: Int): Bool { if n == 0 { true } else { odd(n - up, up) } }\nfn odd(n: Int, up: Int): Bool { if n == 0 { false } else { even(n - up, up) } }
+fn four(): Bool { even(4, 1) }\nfn five(): Bool { odd(5, 1) && four() }";
+    let shop = "type Item = { name: Text }\ntable items: Table<Text, Item>\nfn add(t: Text): Unit / {Db<items>} { Table.put(items, t, Item { name: t }) }
+fn names(): List<Text> / {Db<items>} { List.map(Table.rows(items), fn(r) => r.name) }";
+    let cases = [
+        // Functions that take something else now, a type with another field, and two that call each other.
+        vec![
+            source("fn half(n: Int): Int { n / 2 }\nfn quarter(n: Int): Int { half(half(n)) }\nfn eighth(n: Int): Int { half(quarter(n)) }"),
+            source("fn half(n: Int, up: Bool): Int { if up { (n + 1) / 2 } else { n / 2 } }"),
+        ],
+        vec![source(shop), source("type Item = { title: Text }")],
+        vec![
+            source(cycle),
+            source("fn even(n: Int): Bool { if n == 0 { true } else { odd(n - 1) } }\nfn odd(n: Int): Bool { if n == 0 { false } else { even(n - 1) } }"),
+        ],
+        // An impl that came later, and one that some code can't follow.
+        vec![source(shown), source("impl Show<Key> { fn show(k: Key): Text { k.name } }"), source("fn shown2(k: Key): Text { Show.show(k) }")],
+        vec![source(says), source("trait Says<a> { fn says(x: a, loud: Bool): Text }\nimpl Says<Dog> { fn says(d: Dog, loud: Bool): Text { d.name } }")],
+        // Who may look inside an opaque type has the names that code has here.
+        vec![source(email), rename("Email.raw", "not a name"), source("fn mail(t: Text): Text { t }")],
+        vec![source("fn f(n: Int): Int { n }\nfn g(n: Int): Int { f(n) + 1 }"), rename("f", "let"), rename("g", "G")],
+    ];
+    for steps in cases {
+        let mut cb = saved(&steps).await;
+        assert_eq!(unread(&mut cb).await, [], "{steps:?}");
+    }
+}
+
+/// Stored code whose signature says less than its body does.
+#[tokio::test]
+async fn code_that_no_edit_saved_is_found() {
+    let app = "type Item = { name: Text }\ntable items: Table<Text, Item>\nfn wipe(t: Text): Text / {Db<items>} { Table.delete(items, t); t }
+fn page(t: Text): Text / {Db<items>} { wipe(t) }\nfn other(t: Text): Text / {Db<items>} { wipe(t) }\nfn plain(t: Text): Text { t }";
+    let mut cb = saved(&[source(app)]).await;
+    let mut ns = main_of(&mut cb).await;
+    cb.load_ns(&ns).await.unwrap();
+    // `wipe` and `page` say that they do nothing, and `other` uses the one that was saved.
+    let saved = ns.clone();
+    let quiet = |cb: &mut Codebase, name: &str, (from, to): (&str, &str)| {
+        let mut def = serde_json::to_value(&*cb.def(&saved[name])).unwrap();
+        def["sig"]["eff"] = serde_json::json!([]);
+        cb.put_built(serde_json::from_str(&def.to_string().replace(from, to)).unwrap())
+    };
+    let wipe = quiet(&mut cb, "wipe", ("-", "-"));
+    let page = quiet(&mut cb, "page", (&saved["wipe"], &wipe));
+    ns.insert("wipe".into(), wipe);
+    ns.insert("page".into(), page);
+    let all = cb.reached(ns.values()).await.unwrap();
+    let r = cb.unread(&ns, &all).await.unwrap();
+    let names: Vec<&str> = r.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, ["wipe"], "{r:?}");
+    assert!(matches!(r[0].how, Mismatch::Refused(_)), "{r:?}");
+}
+
+/// Each of many functions goes by something else than all code has to go by now, and calls the
+/// one before, so none of them is right when they are saved together.
+#[tokio::test]
+async fn each_of_many_that_call_each_other_is_found() {
+    let chain: String = (1..40).map(|i| format!("fn f{i}(a: Key, b: Key): Bool {{ a == b && f{}(b, a) }}\n", i - 1)).collect();
+    let fine: String = (0..400).map(|i| format!("fn g{i}(n: Int): Int {{ if n > {i} {{ n }} else {{ {i} }} }}\n")).collect();
+    let src =
+        format!("type Key = {{ name: Text }}\nfn f0(a: Key, b: Key): Bool {{ a == b }}\n{chain}{fine}fn uses(k: Key): Bool {{ f39(k, k) && g7(1) == 7 }}");
+    let mut cb = saved(&[source(&src)]).await;
+    let before = main_of(&mut cb).await;
+    cb.edit("main", &source("impl Eq<Key> { fn eq(a: Key, b: Key): Bool { a.name == b.name } }")).await.unwrap();
+    let mut ns = main_of(&mut cb).await;
+    ns.extend(before.clone());
+    let all = cb.reached(ns.values()).await.unwrap();
+    let r = cb.unread(&ns, &all).await.unwrap();
+    let names: HashSet<String> = r.iter().map(|m| m.name.clone()).collect();
+    assert_eq!(names, (0..40).map(|i| format!("f{i}")).collect());
+    assert!(r.iter().all(|m| m.how == Mismatch::Moved), "{r:?}");
+}
+
+/// It gives up on code of which too much is wrong, and lists what it did not get to.
+#[tokio::test]
+async fn code_that_was_not_looked_at_is_listed() {
+    let keys: String = (0..100).map(|i| format!("fn f{i}(a: Key, b: Key): Bool {{ a == b && Text.length(a.name) > {i} }}\n")).collect();
+    let mut cb = saved(&[source(&format!("type Key = {{ name: Text }}\n{keys}fn g(n: Int): Int {{ n }}"))]).await;
+    let before = main_of(&mut cb).await;
+    cb.edit("main", &source("impl Eq<Key> { fn eq(a: Key, b: Key): Bool { a.name == b.name } }")).await.unwrap();
+    let mut ns = main_of(&mut cb).await;
+    ns.extend(before.clone());
+    // Each name makes it more work to save anything.
+    ns.extend((0..4000).map(|i| (format!("g{i}"), before["g"].clone())));
+    let all = cb.reached(ns.values()).await.unwrap();
+    let r = cb.unread(&ns, &all).await.unwrap();
+    let names: HashSet<String> = r.iter().map(|m| m.name.clone()).collect();
+    assert_eq!(names, (0..100).map(|i| format!("f{i}")).collect());
+    let skipped = r.iter().filter(|m| m.how == Mismatch::Skipped).count();
+    assert!(0 < skipped && skipped < 100, "{skipped}");
 }

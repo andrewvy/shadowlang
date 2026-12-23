@@ -958,7 +958,8 @@ pub struct PinCheck {
     pub error: Option<String>,
 }
 
-/// Re-verify every pin on a branch, and that each pin's mounts are what its release exports.
+/// Re-verify every pin on a branch: that it says what its release does, and that its names hold
+/// what that exports.
 pub async fn verify_pins(cb: &mut Codebase, branch: &str) -> Result<Vec<PinCheck>> {
     let ns = cb.get_ns(&cb.ns_hash_of(branch).await?).await?;
     cb.load_ns(&ns).await?;
@@ -967,19 +968,13 @@ pub async fn verify_pins(cb: &mut Codebase, branch: &str) -> Result<Vec<PinCheck
         let mut memo = HashMap::new();
         let r: std::result::Result<Vec<String>, String> = async {
             let v = verify_release(cb, &pin.release, &mut memo).await.map_err(|e| e.message())?;
-            let pe: serde_json::Map<String, Value> = pin.exports.iter().map(|(k, h)| (k.clone(), json!(h))).collect();
-            let ve: serde_json::Map<String, Value> = v.release.exports().iter().map(|(k, h)| (k.clone(), json!(h))).collect();
-            if canonical(&Value::Object(ve)) != canonical(&Value::Object(pe)) {
-                return Err("the pin's exports differ from its release's".to_string());
+            if let Some(wrong) = unlike_release(&pin, &v) {
+                return Err(wrong);
             }
             for (n, h) in &pin.exports {
                 if ns.get(&format!("{alias}.{n}")) != Some(h) {
                     return Err(format!("`{alias}.{n}` is not mounted as the release exports it"));
                 }
-            }
-            let missing: Vec<&String> = v.footprint.iter().filter(|e| !grant_covers(pin.allow.iter(), e)).collect();
-            if !missing.is_empty() {
-                return Err(format!("performs effects the pin does not allow: {}", missing.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
             }
             Ok(v.footprint.clone())
         }

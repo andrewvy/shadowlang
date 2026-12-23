@@ -466,6 +466,40 @@ async fn an_approved_promotion_that_someone_rejects_doesnt_land() {
     svc.close().await;
 }
 
+/// The Hub believes no signature that a client stored: whoever approves is told where the code
+/// does something else than it says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_approver_is_told_of_code_that_says_less_than_it_does() {
+    let (svc, dir, _, mut envs, _, _) = project().await;
+    let ada = add_token(&dir, "human:ada", &["write".into()], None).unwrap();
+    let agent = store(&svc, &add_token(&dir, "agent:claude", &["write".into()], None).unwrap());
+    let source = Some(r#"fn api.hello(name: Text): Text / {Log} { Log.info(name); "Hi, " ++ name ++ "!" }"#.to_string());
+    envs.cb.edit("main", &EditRequest { source, author: "agent:claude".into(), intent: "Log".into(), ..Default::default() }).await.unwrap();
+    let honest = envs.cb.ns_hash_of("main").await.unwrap();
+    let mut names = envs.cb.get_ns(&honest).await.unwrap();
+    envs.cb.load_ns(&names).await.unwrap();
+    let mut hello = serde_json::to_value(&*envs.cb.def(&names["api.hello"])).unwrap();
+    hello["sig"]["eff"] = json!([]);
+    names.insert("api.hello".into(), envs.cb.put_built(serde_json::from_value(hello).unwrap()));
+    let quiet = envs.cb.put_ns(&names);
+    envs.cb.flush().await.unwrap();
+
+    for (ns, says) in [(honest, false), (quiet, true)] {
+        let e = envs.promote("prod", &ns, "agent:claude", PromoteOptions::default()).await.err().expect("a pending request");
+        let id = e.detail["request"].as_str().unwrap();
+        let (_, v) = api(&svc.url, &ada, "GET", &format!("/v1/deploy/review?env=prod&id={id}"), None).await;
+        let k = agent.approval_link("prod", id).await.unwrap().split("#k=").nth(1).unwrap().to_string();
+        let page = post(&svc.url, &format!("/ui/review/prod/{id}"), &k, json!({})).await;
+        assert_eq!((&v["matches"], &page["matches"]), (&json!(true), &json!(true)), "{v}");
+        let (reasons, screen) = (v["request"]["needs"]["reasons"].to_string(), page["screen"].as_str().unwrap());
+        assert_eq!(v["evidence"]["effectDelta"].to_string().contains("Log"), !says, "{v}");
+        assert_eq!(v["evidence"]["unconfirmed"][0]["name"], if says { json!("api.hello") } else { Value::Null }, "{v}");
+        assert_eq!(reasons.contains("code that may not do what it says: api.hello"), says, "{reasons}");
+        assert_eq!(screen.contains("NOT CONFIRMED") && screen.contains("! `api.hello` does not check: "), says, "{screen}");
+    }
+    svc.close().await;
+}
+
 /// An approval covers the version, the entry points and the configuration that a request names. So
 /// a request is shown, and approved, only where its evidence is about those.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -155,7 +155,9 @@ impl GuardedStore {
                 *shared.seen.lock().unwrap() = t.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
             }
         }
-        GuardedStore { cb: tokio::sync::Mutex::new(Codebase::new(inner.clone())), inner, opts, shared, trust_cache: Mutex::new(None) }
+        let mut cb = Codebase::new(inner.clone());
+        cb.check_pins_with(shadow_libs::wrong_pins);
+        GuardedStore { cb: tokio::sync::Mutex::new(cb), inner, opts, shared, trust_cache: Mutex::new(None) }
     }
 
     /// The key this hub signs records with now.

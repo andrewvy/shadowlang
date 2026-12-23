@@ -10,6 +10,7 @@
 
 use crate::comments::{self, About};
 use crate::compare::History;
+use crate::confirm::unconfirmed;
 use crate::data;
 use crate::hub::verify_hub;
 use crate::jobs::{self, Runs};
@@ -169,6 +170,8 @@ pub struct Need {
     pub not_initiator: bool,
     pub reasons: Vec<String>,
     pub carry: Option<Vec<Approval>>,
+    /// What would be served whose code may do something else than it says.
+    pub unconfirmed: Vec<Unconfirmed>,
 }
 
 impl Need {
@@ -2160,6 +2163,7 @@ impl Environments {
             history.extend(cur.ns.clone());
             let next = NextView { ns: Some(ns_hash), entries: &entries, config: &config, history: &history };
             let need = approval_needed_for(&mut self.cb, &trust, &rule, &cur, &next).await?;
+            evidence.unconfirmed = need.unconfirmed;
             if need.needed {
                 evidence.approval = Some(ApprovalNeed { needed: true, min: need.min, not_initiator: need.not_initiator, reasons: need.reasons });
             }
@@ -3414,7 +3418,7 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
     }
     let min = if irreversible { rule.min.max(rule.irreversible_min.unwrap_or(2).min(humans)) } else { rule.min };
     let not_initiator = rule.not_initiator.unwrap_or(irreversible && humans >= 2);
-    let need = |needed: bool, reasons: Vec<String>, carry: Option<Vec<Approval>>| Need { needed, min, not_initiator, reasons, carry };
+    let need = |needed: bool, reasons: Vec<String>, carry: Option<Vec<Approval>>| Need { needed, min, not_initiator, reasons, carry, unconfirmed: vec![] };
 
     if same_served && narrower && same_policy && same_config {
         return Ok(need(false, vec![], old.approvals.clone()));
@@ -3438,7 +3442,7 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
         }
     }
 
-    let mut reasons = vec![];
+    let (mut reasons, mut doubts) = (vec![], vec![]);
     if is_rollback {
         reasons.push(
             "rollback (the rule asks for a human, or the version being restored was never approved with the secrets and settings served now)".to_string(),
@@ -3527,6 +3531,16 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
                 fresh.iter().map(|l| format!("{} {} signed by {}", l.name, l.after.clone().unwrap_or_else(|| "null".into()), l.publisher)).collect();
             reasons.push(format!("code from a new publisher: {}", list.join(", ")));
         }
+        // All of the above goes by what the code says of itself.
+        if !is_rollback {
+            doubts = unconfirmed(cb, (&old_ns, &did), (&next_ns, &does)).await?;
+            if !doubts.is_empty() {
+                const SOME: usize = 8;
+                let names: Vec<&str> = doubts.iter().take(SOME).map(|x| x.name.as_str()).collect();
+                let more = if doubts.len() > SOME { format!(" and {} more", doubts.len() - SOME) } else { String::new() };
+                reasons.push(format!("code that may not do what it says: {}{more}", names.join(", ")));
+            }
+        }
         if rule.approve != "widening" && reasons.is_empty() {
             reasons.push(format!("{} approves every change to what it serves", old.env));
         }
@@ -3535,7 +3549,7 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
         reasons.push(format!("irreversible effects reachable, so {}{}", people(min), if not_initiator { ", not the initiator alone" } else { "" }));
     }
     let needed = !reasons.is_empty();
-    Ok(need(needed, reasons, None))
+    Ok(Need { unconfirmed: doubts, ..need(needed, reasons, None) })
 }
 
 /// A Hub changes environments itself: one call each, made next to the bucket.

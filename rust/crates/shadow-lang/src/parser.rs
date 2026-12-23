@@ -2281,6 +2281,18 @@ fn remember(src: &str, p: &Parser, decls: &[Decl]) {
     }
 }
 
+/// Can code call something by this name? What is stored may have another one, as a rename takes any.
+pub fn is_name(name: &str) -> bool {
+    let read = || -> PResult<String> {
+        let mut p = Parser::new(name)?;
+        let read = p.dotted_name("a name")?;
+        p.expect_end()?;
+        Ok(read)
+    };
+    let first = name.split('.').next().unwrap_or_default();
+    foreign_hint(first).is_none() && foreign_word(first).is_none() && read().is_ok_and(|n| n == name)
+}
+
 /// Parse a single type, such as `Option<Note>` or `fn(Text) -> Int / {Db}`.
 pub fn parse_type(src: &str) -> PResult<SType> {
     let mut p = Parser::new(src)?;
