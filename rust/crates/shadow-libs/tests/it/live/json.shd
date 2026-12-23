@@ -1,4 +1,4 @@
-/// Texts that are JSON, or nearly, read as sixteen types.
+/// Texts that are JSON, or nearly, read as seventeen types.
 type P = { a: Int, b: Text }
 type Q<a> = { x: a, y: Option<a> }
 type V<a> = Leaf | Node(Text, a, Bool)
@@ -10,6 +10,7 @@ type Un = { u: Unit, uu: Option<Unit>, l: List<Unit> }
 type Js = { j: Json, oj: Option<Json> }
 fn text(t: Text): Json { Option.withDefault(Json.parse(t), Json.from("no JSON")) }
 fn show<a: Encode>(r: Result<a, HttpError>): Text { match r { Ok(x) => "ok ${Json.encode(x)}", Err(e) => "${e.status} ${e.code} ${e.message}" } }
+fn many<a: Decode>(j: Json, _like: Option<a>): Result<List<a>, HttpError> { Json.decode(j) }
 fn all(t: Text): Text {
   let j = text(t);
   let a: Result<P, HttpError> = Json.decode(j);
@@ -28,7 +29,8 @@ fn all(t: Text): Text {
   let o: Result<Option<Option<Int>>, HttpError> = Json.decode(j);
   let p: Result<V<Option<Unit>>, HttpError> = Json.decode(j);
   let q: Result<Unit, HttpError> = Json.decode(j);
-  Text.join([show(a), show(b), show(c), show(d), match e { Ok(Got(n)) => "got ${n}", Ok(Lost) => "lost", Err(e) => e.message }, show(f), show(g), show(h), show(i), show(k), show(l), show(m), show(n), show(o), show(p), show(q)], " | ")
+  let like: Option<P> = None;
+  Text.join([show(a), show(b), show(c), show(d), match e { Ok(Got(n)) => "got ${n}", Ok(Lost) => "lost", Err(e) => e.message }, show(f), show(g), show(h), show(i), show(k), show(l), show(m), show(n), show(o), show(p), show(q), show(many(j, like))], " | ")
 }
 fn texts(): List<Text> {
   [
@@ -40,6 +42,9 @@ fn texts(): List<Text> {
     "{\"kids\":[]}", "{\"kids\":[{\"kids\":[]},{\"kids\":[{\"kids\":[],\"up\":{\"kids\":[]}}]}]}", "{\"kids\":[{\"kids\":[{\"kids\":1}]}]}", "{\"kids\":[],\"up\":{\"up\":null}}", "{\"kids\":{}}",
     "{\"u\":null,\"l\":[null,null]}", "{\"u\":null,\"uu\":null,\"l\":[]}", "{\"u\":0,\"l\":[]}", "{\"l\":[]}", "{\"u\":null,\"l\":[0]}", "{\"u\":[],\"l\":[]}",
     "{\"j\":null}", "{\"j\":1,\"oj\":null}", "{\"j\":{\"b\":1,\"a\":2,\"1\":3,\"0\":4}}", "{\"oj\":1}", "{\"j\":-0,\"oj\":-0.0}", "{\"j\":[1e400]}", "{\"j\":\"\\ud800\"}", "{\"j\":{\"\\ud800\":1}}", "{\"j\":{\"e\\u0301\":1,\"\\u00e9\":2}}", "{\"j\":[1.0,2.50,1e3,1E+2]}",
+    // Several that don't fit: 18, 19, 20 and 21 of them, and 21 in one part.
+    "[{},{\"a\":\"x\"}]", "[{\"a\":1,\"b\":\"x\"},{\"b\":2},7]", "{\"kids\":[{},{},{},{},{},{},{},{},{}]}", "{\"kids\":[{},{},{},{},{},{},{},{},{}],\"up\":1}", "{\"kids\":[{},{},{},{},{},{},{},{},{}],\"up\":{}}", "{\"kids\":[{},{},{},{},{},{},{},{},{},{\"a\":1}],\"up\":{}}",
+    "[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]", "[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]", "[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]", "{\"x\":1,\"y\":[]}", "{\"tag\":\"Node\",\"values\":[1,2,3]}",
     "[\"a\",\"b\"]", "[\"a\",1]", "[\"a\",null]", "[\"a\",[]]", " [ \"a\" ] ", "[\"a\",]", "[,]", "{\"a\":1,}", "'a'", "nul", "NaN", "Infinity", "01", "+1", ".5", "5.", "0x10", "\"\t\"", "\"a\nb\"", "\"\\x41\"", "\"\\u004\"", "\u{feff}1", "1 2", "[1] x", "", " ", "\u{a0}1", "1\u{2028}", "\"\u{2028}\"", "\"\\/\"", "\"\\b\\f\"", "\"\u{1f600}\"", "\"\u{0}\"",
   ]
 }

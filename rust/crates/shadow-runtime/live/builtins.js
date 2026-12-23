@@ -124,59 +124,67 @@ const showList = show => xs => "[" + xs.map(x => show(x)).join(", ") + "]";
 const showOption = show => x => x == null ? "None" : "Some(" + show(un(x)) + ")";
 const showFields = (name, fields) => x => name + " { " + fields.map(([k, show]) => k + ": " + show(x[k])).join(", ") + " }";
 const showTag = tags => x => { const shows = tags.find(t => t[0] === x.$)[1]; return x.$ + (shows.length ? "(" + shows.map((show, i) => show(x.a[i])).join(", ") + ")" : ""); };
-// JSON read as a value: `read..` gives it back, or throws what is wrong and where.
-const Misread = class { constructor(says) { this.at = ""; this.says = says; } };
-const misread = e => { if (e instanceof Misread) return (e.at && e.at.replace(/^\./, "") + ": ") + e.says; throw e; };
-const readAt = (read, j, at) => { try { return read(j); } catch (e) { if (e instanceof Misread) e.at = at + e.at; throw e; } };
+// JSON read as a value: `read..` gives it back, or throws all that is wrong in it, each as `[where, what]`.
+const Misread = class { constructor(wrong) { this.wrong = wrong; } };
+const misread = (says, at = "") => { throw new Misread([[at, says]]); };
+// The first 20 of what is wrong.
+const told = wrong => wrong.slice(0, 20).concat(wrong.length > 20 ? "and more" : []).join("; ");
+const readParts = (parts, read, at) => {
+  const out = [], wrong = [];
+  for (const [i, part] of parts.entries()) {
+    try { out.push(read(part, i)); } catch (e) { if (!(e instanceof Misread)) throw e; for (const [inside, says] of e.wrong) wrong.push([at(part, i) + inside, says]); }
+    if (wrong.length > 20) break;
+  }
+  if (wrong.length) throw new Misread(wrong);
+  return out;
+};
 const found = j => {
   if (j === null || typeof j == "object") return j ? Array.isArray(j) ? "a list" : "an object" : "null";
   const t = Json_encode(j);
   return Text_length(t) > 40 ? Text_substring(t, 0, 40) + "..." : t;
 };
-const expected = (what, j) => { throw new Misread("expected " + what + ", found " + found(j)); };
+const expected = (what, j, at) => misread("expected " + what + ", found " + found(j), at);
 const readText = j => typeof j == "string" ? j : expected("Text", j);
 const readBool = j => typeof j == "boolean" ? j : expected("Bool", j);
 const readUnit = j => j === null ? void 0 : expected("null", j);
 const readInt = j => {
   if (typeof j != "number" && typeof j != "bigint") expected("Int", j);
   if (Json_int(j) !== null) return j;
-  if (typeof j == "bigint" || Number.isInteger(j)) throw new Misread("expected Int, found a number too big for Int");
+  if (typeof j == "bigint" || Number.isInteger(j)) misread("expected Int, found a number too big for Int");
   expected("Int (a whole number)", j);
 };
-const readList = read => j => Array.isArray(j) ? j.map((x, i) => readAt(read, x, "[" + i + "]")) : expected("a list", j);
+const readList = read => j => Array.isArray(j) ? readParts(j, x => read(x), (_, i) => "[" + i + "]") : expected("a list", j);
 const readOption = read => j => j === null ? null : some(read(j));
 const readFields = (name, fields) => j => {
   if (!isObject(j)) expected("an object (" + name.replace(/~\d+$/, "") + ")", j);
-  return Object.fromEntries(fields.map(([k, read, word]) => [k, readAt(x => {
-    if (Object.hasOwn(j, k)) return read(x);
-    if (word) throw new Misread("missing (expected " + word + ")");
-    return null;
-  }, j[k], "." + k)]));
+  return Object.fromEntries(readParts(fields, ([k, read, word]) => [k, Object.hasOwn(j, k) ? read(j[k]) : word ? misread("missing (expected " + word + ")") : null], ([k]) => "." + k));
 };
 const readTag = tags => j => {
   const bare = typeof j == "string", name = bare ? j : isObject(j) && Object.hasOwn(j, "tag") ? j.tag : 0, it = tags.find(t => t[0] === name);
   if (!it) expected("one of " + tags.map(([k, reads]) => reads.length ? '{"tag": ' + JSON.stringify(k) + ", ...}" : JSON.stringify(k)).join(", "), j);
   const reads = it[1], xs = (!bare && Object.hasOwn(j, "values") ? j.values : null) ?? [], n = reads.length;
-  if (!Array.isArray(xs)) readAt(x => expected("a list", x), xs, ".values");
-  if (xs.length !== n) throw new Misread(name + " takes " + n + " value" + (n === 1 ? "" : "s") + ", found " + xs.length);
-  return tag(name, ...reads.map((read, i) => readAt(read, xs[i], ".values[" + i + "]")));
+  if (!Array.isArray(xs)) expected("a list", xs, ".values");
+  if (xs.length !== n) misread(name + " takes " + n + " value" + (n === 1 ? "" : "s") + ", found " + xs.length);
+  return tag(name, ...readParts(reads, (read, i) => read(xs[i]), (_, i) => ".values[" + i + "]"));
 };
 // By an impl of the type's own. Its messages, and those of a part that is given, name the place from there.
-const readOwn = read => j => { const r = read(j); if (r.$ === "Err") throw new Misread(r.a[0]); return r.a[0]; };
+const readOwn = read => j => { const r = read(j); return r.$ === "Err" ? misread(r.a[0]) : r.a[0]; };
 const readPart = read => readOwn(reading(read));
-const reading = read => j => { try { return tag("Ok", read(j)); } catch (e) { return tag("Err", misread(e)); } };
+const reading = read => j => {
+  try { return tag("Ok", read(j)); } catch (e) { if (e instanceof Misread) return tag("Err", told(e.wrong.map(([at, says]) => (at && at.replace(/^\./, "") + ": ") + says))); throw e; }
+};
 const decode = read => j => { const r = reading(read)(j); return r.$ === "Ok" ? r : tag("Err", { code: "bad_request", message: r.a[0], status: 400 }); };
 // A form's fields, as a record has them.
 const form = fields => got => {
   if (!isObject(got)) return tag("Err", "the form sent no fields");
-  const out = {};
+  const out = {}, wrong = [];
   for (const [name, kind] of fields) {
     const is = Object.hasOwn(got, name) && typeof got[name] == "string", raw = is ? got[name] : "", empty = !Text_trim(raw), n = kind === 1 || kind === 4 ? Text_toInt(raw) : null;
-    if (kind === 1 && empty) return tag("Err", name + " is required");
-    if ((kind === 1 || kind === 4 && !empty) && n === null) return tag("Err", name + " must be a whole number");
+    if (kind === 1 && empty) wrong.push(name + " is required");
+    else if ((kind === 1 || kind === 4 && !empty) && n === null) wrong.push(name + " must be a whole number");
     out[name] = kind === 0 ? raw : kind === 2 ? is && raw !== "false" : empty ? null : kind === 3 ? raw : n;
   }
-  return tag("Ok", out);
+  return wrong.length ? tag("Err", told(wrong)) : tag("Ok", out);
 };
 
 // ---------- ending early: `?`, and `Fail` up to the `catch` around it ----------

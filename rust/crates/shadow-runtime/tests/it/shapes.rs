@@ -33,7 +33,7 @@ fn back(): Bool { let found: Result<Two<Int, Text>, HttpError> = Json.decode(Jso
             ),
             ("compared", "[true, true, false, true, false]"),
             ("right", r#""Two { next: Some(Two { next: None, x: \"b\", y: 2 }), x: 1, y: \"a\" }""#),
-            ("wrong", r#""next.x: expected Text, found 5""#),
+            ("wrong", r#""next.x: expected Text, found 5; next.y: expected Int, found \"q\"""#),
             ("back", "true"),
         ],
     );

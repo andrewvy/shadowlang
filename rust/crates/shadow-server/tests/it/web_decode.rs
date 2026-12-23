@@ -1,4 +1,4 @@
-//! HTTP library phase 1 over HTTP: Request.decode into records (400s that name the field),
+//! HTTP library phase 1 over HTTP: Request.decode into records (400s that name every wrong field),
 //! Json.decode, and Request.decodeQuery, in handlers that return Result<T, HttpError>.
 
 use crate::web;
@@ -11,6 +11,7 @@ type NewNote = { title: Text, priority: Option<Int>, tags: List<Text>, owner: Op
 type Owner = { name: Text, admin: Bool }
 type Note = { list: Text, title: Text, priority: Int, tags: List<Text> }
 type Search = { q: Text, page: Option<Int>, exact: Bool }
+type Box = { width: Int, height: Int, depth: Option<Int>, name: Text }
 
 fn api.caller(req: Request): Result<Text, HttpError> {
   match Request.bearer(req) {
@@ -48,6 +49,8 @@ fn api.search(req: Request): Result<Search, HttpError> {
   Ok(s)
 }
 
+fn api.box(req: Request): Result<Box, HttpError> { let b: Box = Request.decodeQuery(req)?; Ok(b) }
+
 test decodesInTests {
   let r: Result<NewNote, HttpError> = Request.decode(Request.new("POST", "/", "{\"title\": \"t\", \"tags\": []}"));
   r == Ok(NewNote { title: "t", priority: None, tags: [], owner: None })
@@ -73,8 +76,13 @@ test badBodiesAre400sNamingTheField {
 }
 "#;
 
-const ROUTES: &[(&str, &str)] =
-    &[("POST /lists/:list/notes", "api.create"), ("POST /echo", "api.echo"), ("POST /batch", "api.batch"), ("GET /search", "api.search")];
+const ROUTES: &[(&str, &str)] = &[
+    ("POST /lists/:list/notes", "api.create"),
+    ("POST /echo", "api.echo"),
+    ("POST /batch", "api.batch"),
+    ("GET /search", "api.search"),
+    ("GET /box", "api.box"),
+];
 
 async fn json_of(r: reqwest::Response) -> (u16, String, Value) {
     let status = r.status().as_u16();
@@ -124,10 +132,25 @@ async fn json_bodies_decode_into_records_and_bad_ones_are_400s_naming_the_field(
         (r#"{"title": "t", "tags": {}}"#, "tags: expected a list, found an object"),
         (r#"{"title": "t", "tags": [], "owner": {"name": "ann"}}"#, "owner.admin: missing (expected Bool)"),
         (r#"{"title": "t", "tags": [], "owner": {"name": "ann", "admin": "yes"}}"#, r#"owner.admin: expected Bool, found "yes""#),
+        // All that is wrong, in the order of the fields' names.
+        ("{}", "tags: missing (expected a list); title: missing (expected Text)"),
+        (
+            r#"{"title": 7, "tags": ["a", 7, null], "priority": "7", "owner": {"name": 1}}"#,
+            "owner.admin: missing (expected Bool); owner.name: expected Text, found 1; priority: expected Int, found \"7\"; \
+             tags[1]: expected Text, found 7; tags[2]: expected Text, found null; title: expected Text, found 7",
+        ),
     ];
     for (body, msg) in cases {
         let (s, ct, v) = json_of(post("/lists/inbox/notes", body, Some("s3cret")).await.unwrap()).await;
         assert_eq!((s, ct.as_str(), v), (400, "application/json", err("bad_request", msg)), "body {body}");
+    }
+    // Of many the first 20.
+    for (many, more) in [(19, false), (20, true), (5_000, true)] {
+        let body = json!({ "title": 0, "tags": vec![1; many] }).to_string();
+        let (_, _, v) = json_of(post("/echo", &body, None).await.unwrap()).await;
+        let mut msg: Vec<_> = (0..many.min(20)).map(|i| format!("tags[{i}]: expected Text, found 1")).collect();
+        msg.push(if more { "and more" } else { "title: expected Text, found 0" }.into());
+        assert_eq!(v, err("bad_request", &msg.join("; ")));
     }
     // The handler's own check: a 422 with the status's word.
     let (s, _, v) = json_of(post("/lists/inbox/notes", r#"{"title": "  ", "tags": []}"#, Some("s3cret")).await.unwrap()).await;
@@ -150,6 +173,8 @@ async fn json_bodies_decode_into_records_and_bad_ones_are_400s_naming_the_field(
     assert_eq!((s, v), (200, json!({ "exact": false, "page": null, "q": "milk" })));
     let (s, _, v) = json_of(c.get(format!("{base}/search?q=milk&page=two")).send().await.unwrap()).await;
     assert_eq!((s, v), (400, err("bad_request", "query: page must be a whole number")));
+    let (s, _, v) = json_of(c.get(format!("{base}/box?height=9.5&depth=x")).send().await.unwrap()).await;
+    assert_eq!((s, v), (400, err("bad_request", "query: depth must be a whole number; height must be a whole number; width is required")));
     srv.stop().await;
 }
 
@@ -164,12 +189,13 @@ fn sent(req: Request): Result<Got, HttpError> {
 }
 fn asked(req: Request): Result<Asked, HttpError> { let a: Asked = Request.decodeQuery(req)?; Ok(a) }
 fn named(n: Int): Text { Int.toText(n) }
+fn sum(a: Int, b: Int): Int { a + b }
 "#;
 
 /// Compared as text: a client that reads JSON numbers as doubles would not see a rounded one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_int_keeps_every_digit_from_the_request_to_the_answer() {
-    let routes = [("POST /sent", "sent"), ("GET /asked", "asked"), ("GET /named/:n", "named")];
+    let routes = [("POST /sent", "sent"), ("GET /asked", "asked"), ("GET /named/:n", "named"), ("GET /sum/:a/:b", "sum")];
     let (srv, _dir): (Server, _) = web::serve_app(NUMBERS, &routes, web::local()).await;
     let c = reqwest::Client::new();
     let base = format!("http://{}", srv.addr);
@@ -188,6 +214,8 @@ async fn an_int_keeps_every_digit_from_the_request_to_the_answer() {
     assert!(s == 400 && e.contains("n: expected Int, found a number too big for Int"), "{s} {e}");
     assert_eq!(text(c.get(format!("{base}/asked?n={more}"))).await.0, 400);
     assert_eq!(text(c.get(format!("{base}/named/{more}"))).await, (400, err("bad_request", "n must be a whole number").to_string()));
+    let both = "a must be a whole number; b must be a whole number";
+    assert_eq!(text(c.get(format!("{base}/sum/x/1.5"))).await, (400, err("bad_request", both).to_string()));
     srv.stop().await;
 }
 

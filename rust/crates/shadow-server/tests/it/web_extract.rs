@@ -167,6 +167,7 @@ type Who = { name: Text }
 type At = { list: Text, n: Int }
 type Item = { title: Text }
 type Find = { q: Text, most: Option<Int> }
+type Size = { width: Int, height: Int }
 impl Extract<Who> {
   fn extract(req: Request): Result<Who, HttpError> {
     match Request.header(req, "x-who") { Some(n) => Ok(Who { name: n }), None => Err(HttpError.unauthorized("who?")) }
@@ -177,13 +178,21 @@ impl Respond<Item> { fn respond(i: Item): Response { Response.text(201, i.title)
 fn add(w: Who, at: Path<At>, b: Body<Item>): Item { Item { title: "${w.name} ${at.value.list} ${at.value.n} ${b.value.title}" } }
 fn find(q: Query<Find>): Text { q.value.q ++ " " ++ Int.toText(Option.withDefault(q.value.most, 10)) }
 fn sent(f: FormBody<Item>, req: Request): Option<Item> { if Request.method(req) == "POST" { Some(f.value) } else { None } }
+fn size(f: FormBody<Size>): Int { f.value.width * f.value.height }
 fn any(w: Who, req: Request): Text { w.name ++ " " ++ Request.method(req) }
 fn byPlace(list: Text, n: Int, body: Text): Text { list ++ Int.toText(n) ++ body }
 "#;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_route_by_itself_takes_typed_parameters_too() {
-    let routes = [("POST /lists/:list/:n", "add"), ("GET /find", "find"), ("POST /sent", "sent"), ("ANY /any", "any"), ("PUT /place/:list/:n", "byPlace")];
+    let routes = [
+        ("POST /lists/:list/:n", "add"),
+        ("GET /find", "find"),
+        ("POST /sent", "sent"),
+        ("POST /size", "size"),
+        ("ANY /any", "any"),
+        ("PUT /place/:list/:n", "byPlace"),
+    ];
     let (srv, _dir) = web::serve_app_granting(BY_ITSELF, &routes, &[], web::local()).await;
     let c = reqwest::Client::new();
     let base = format!("http://{}", srv.addr);
@@ -195,8 +204,11 @@ async fn a_route_by_itself_takes_typed_parameters_too() {
     assert_eq!(parts(anybody).await, (401, err("unauthorized", "who?")), "from left to right");
     assert_eq!(parts(c.get(format!("{base}/find?q=milk&most=3")).send().await.unwrap()).await, (200, json!("milk 3")));
     assert_eq!(parts(c.get(format!("{base}/find?q=milk&most=few")).send().await.unwrap()).await.0, 400);
-    let form = c.post(format!("{base}/sent")).header("content-type", "application/x-www-form-urlencoded").body("title=milk").send().await.unwrap();
-    assert_eq!(parts(form).await, (201, json!("milk")));
+    let form =
+        |path: &str, body: &str| c.post(format!("{base}{path}")).header("content-type", "application/x-www-form-urlencoded").body(body.to_string()).send();
+    assert_eq!(parts(form("/sent", "title=milk").await.unwrap()).await, (201, json!("milk")));
+    let both = err("bad_request", "form: height is required; width must be a whole number");
+    assert_eq!(parts(form("/size", "width=wide").await.unwrap()).await, (400, both));
     assert_eq!(parts(c.delete(format!("{base}/any")).header("x-who", "bo").send().await.unwrap()).await, (200, json!("bo DELETE")));
     assert_eq!(parts(c.put(format!("{base}/place/home/2")).body("x").send().await.unwrap()).await, (200, json!("home2x")));
     srv.stop().await;

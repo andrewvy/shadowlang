@@ -790,48 +790,33 @@ impl<'a> S<'a> {
 
     /// A submitted form (field name to text) read into a record of type t; see typecheck formDict.
     fn read_form(&self, fields: &serde_json::Value, t: &Type) -> R<Value> {
-        let err = |m: String| Value::ctor("Err", vec![Value::text(m)]);
         let (Type::Named { h, args }, serde_json::Value::Object(got)) = (t, fields) else {
-            return Ok(err("the form sent no fields".into()));
+            return Ok(read(Value::Unit, vec!["the form sent no fields".into()]));
         };
         let sh = self.seen.shape(t, h, args)?;
-        let int = |n: &str, s: &str| parse_int(js_trim(s)).ok_or_else(|| format!("{n} must be a whole number"));
-        let mut f = Fields::new();
+        let (mut f, mut wrong) = (Fields::new(), vec![]);
         for (n, ty) in sh.fields.record.iter().flatten() {
             let raw = got.get(n).and_then(|x| x.as_str());
             self.pay(STEP + raw.map_or(0, str::len))?;
-            match ty {
-                Type::Bool => {
-                    f.insert(n.as_str().into(), Value::Bool(raw.is_some_and(|r| r != "false")));
-                }
-                Type::Text => {
-                    f.insert(n.as_str().into(), Value::text(raw.unwrap_or_default()));
-                }
-                Type::Int => {
-                    let Some(r) = raw.filter(|r| !js_trim(r).is_empty()) else { return Ok(err(format!("{n} is required"))) };
-                    match int(n, r) {
-                        Ok(x) => f.insert(n.as_str().into(), Value::Int(x)),
-                        Err(m) => return Ok(err(m)),
-                    };
-                }
-                Type::Option { a } => match raw.filter(|r| !js_trim(r).is_empty()) {
-                    None => {
-                        f.insert(n.as_str().into(), Value::none());
-                    }
-                    Some(r) if matches!(**a, Type::Int) => match int(n, r) {
-                        Ok(x) => {
-                            f.insert(n.as_str().into(), Value::some(Value::Int(x)));
-                        }
-                        Err(m) => return Ok(err(m)),
-                    },
-                    Some(r) => {
-                        f.insert(n.as_str().into(), Value::some(Value::text(r)));
-                    }
+            let given = raw.filter(|r| !js_trim(r).is_empty());
+            let int = |r: &str| parse_int(js_trim(r)).map(Value::Int).ok_or_else(|| format!("{n} must be a whole number"));
+            let v = match ty {
+                Type::Bool => Ok(Value::Bool(raw.is_some_and(|r| r != "false"))),
+                Type::Text => Ok(Value::text(raw.unwrap_or_default())),
+                Type::Int => given.ok_or_else(|| format!("{n} is required")).and_then(int),
+                Type::Option { a } => match given {
+                    None => Ok(Value::none()),
+                    Some(r) if matches!(**a, Type::Int) => int(r).map(Value::some),
+                    Some(r) => Ok(Value::some(Value::text(r))),
                 },
-                _ => return Ok(err(format!("{n} cannot come from a form"))),
+                _ => Err(format!("{n} cannot come from a form")),
+            };
+            match v {
+                Ok(v) => drop(f.insert(n.as_str().into(), v)),
+                Err(m) => wrong.push(m),
             }
         }
-        Ok(Value::ctor("Ok", vec![Value::rec(f)]))
+        Ok(read(Value::rec(f), wrong))
     }
 }
 
@@ -847,6 +832,21 @@ fn found(j: &serde_json::Value) -> String {
             if shadow_core::text::count(&s) > 40 { format!("{}...", shadow_core::text::substring(&s, 0, 40)) } else { s }
         }
     }
+}
+
+/// Of what doesn't fit in one piece of JSON or one form, so much is said.
+const WRONG: usize = 20;
+
+/// What was read as `Ok`, or an `Err` with all that is wrong in one message.
+fn read(v: Value, mut wrong: Vec<String>) -> Value {
+    if wrong.is_empty() {
+        return Value::ctor("Ok", vec![v]);
+    }
+    if wrong.len() > WRONG {
+        wrong.truncate(WRONG);
+        wrong.push("and more".into());
+    }
+    Value::ctor("Err", vec![Value::text(wrong.join("; "))])
 }
 
 /// Where in the JSON a walk is: written out (`owner.scopes[1]`) only when something is wrong there.
@@ -877,26 +877,54 @@ impl At<'_> {
 }
 
 impl S<'_> {
-    /// Decode from a type's structure: JSON read into a value of type t, or Err with a
-    /// message that names where it went wrong (`scopes[1]: expected Text, found 7`).
+    /// Decode from a type's structure: JSON read into a value of type t, or an `Err` that names
+    /// each place that is wrong (`scopes[1]: expected Text, found 7; title: missing (expected Text)`).
     /// The inverse of `Json.from`: records are objects (extra fields ignored, Option fields
     /// may be missing or null), variants are `"Name"` or `{"tag": "Name", "values": [...]}`.
-    fn decode(&self, j: &serde_json::Value, t: &Type, at: At) -> R<Result<Value, String>> {
+    fn decode(&self, j: &serde_json::Value, t: &Type) -> R<Value> {
+        let mut wrong = vec![];
+        let v = self.part(j, t, At::Top, &mut wrong)?;
+        Ok(read(v, wrong))
+    }
+
+    /// The part of it at `at`. What is wrong in there goes to `wrong`, and the value is of no use then.
+    fn part(&self, j: &serde_json::Value, t: &Type, at: At, wrong: &mut Vec<String>) -> R<Value> {
+        Ok(self.fits(j, t, at, wrong)?.unwrap_or_else(|m| {
+            wrong.push(at.says(&m));
+            Value::Unit
+        }))
+    }
+
+    /// The items of a list or the values of a variant, each read into its own type.
+    fn parts<'t>(&self, js: &[serde_json::Value], t: impl Fn(usize) -> &'t Type, at: At, wrong: &mut Vec<String>) -> R<Vec<Value>> {
+        let before = wrong.len();
+        let mut out = Vec::with_capacity(js.len());
+        for (i, j) in js.iter().enumerate() {
+            out.push(self.part(j, t(i), At::Item(&at, i), wrong)?);
+            if wrong.len() - before > WRONG {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// The same as `part`, but that `j` itself doesn't fit is the `Err`.
+    fn fits(&self, j: &serde_json::Value, t: &Type, at: At, wrong: &mut Vec<String>) -> R<Result<Value, String>> {
         use serde_json::Value as J;
         self.pay(STEP)?;
-        let expected = |what: &str| Ok(Err(at.says(&format!("expected {what}, found {}", found(j)))));
+        let expected = |what: &str| Ok(Err(format!("expected {what}, found {}", found(j))));
         Ok(Ok(match t {
+            // Its messages name the place from here.
             Type::Param { i } => {
-                if let Some((s, t)) = self.inner(*i, "decode") {
-                    // Its messages name the place from here, as a call of its own would have them.
-                    return Ok(s.decode(j, t, At::Top)?.map_err(|m| at.says(&m)));
-                }
-                return Ok(decoded(self.slot(*i, "decode", vec![Value::json(j.clone())])?, at));
+                return Ok(answered(match self.inner(*i, "decode") {
+                    Some((s, t)) => s.decode(j, t)?,
+                    None => self.slot(*i, "decode", vec![Value::json(j.clone())])?,
+                }));
             }
             Type::Int => match j {
                 J::Number(n) => match json_int(n) {
                     Some(x) => Value::Int(x),
-                    None if n.as_f64().is_some_and(|f| f.fract() == 0.0) => return Ok(Err(at.says("expected Int, found a number too big for Int"))),
+                    None if n.as_f64().is_some_and(|f| f.fract() == 0.0) => return Ok(Err("expected Int, found a number too big for Int".into())),
                     None => return expected("Int (a whole number)"),
                 },
                 _ => return expected("Int"),
@@ -923,21 +951,11 @@ impl S<'_> {
             }
             Type::Option { a } => match j {
                 J::Null => Value::none(),
-                _ => match self.decode(j, a, at)? {
-                    Ok(v) => Value::some(v),
-                    Err(m) => return Ok(Err(m)),
-                },
+                _ => return Ok(self.fits(j, a, at, wrong)?.map(Value::some)),
             },
             Type::List { a } => {
                 let J::Array(xs) = j else { return expected("a list") };
-                let mut out = Vec::with_capacity(xs.len());
-                for (i, x) in xs.iter().enumerate() {
-                    match self.decode(x, a, At::Item(&at, i))? {
-                        Ok(v) => out.push(v),
-                        Err(m) => return Ok(Err(m)),
-                    }
-                }
-                Value::list(out)
+                Value::list(self.parts(xs, |_| a, at, wrong)?)
             }
             Type::Named { h, .. } if h == "Bytes" => {
                 let J::String(s) = j else { return expected("base64 text") };
@@ -948,30 +966,31 @@ impl S<'_> {
                     _ => return expected("base64 text"),
                 }
             }
-            _ if let Some(a) = patched(t) => match self.decode(j, a, at)? {
-                Ok(v) => Value::ctor("Set", vec![v]),
-                Err(m) => return Ok(Err(m)),
-            },
+            _ if let Some(a) = patched(t) => return Ok(self.fits(j, a, at, wrong)?.map(|v| Value::ctor("Set", vec![v]))),
             Type::Named { h, args } => {
                 let sh = match self.way(t, h, args)? {
                     Way::Shape(sh) => sh,
-                    Way::Impl(d) => return Ok(decoded(self.seen.rt.call_method(&d, "decode", vec![Value::json(j.clone())])?, at)),
+                    Way::Impl(d) => return Ok(answered(self.seen.rt.call_method(&d, "decode", vec![Value::json(j.clone())])?)),
                 };
                 if let Some(rec) = &sh.fields.record {
                     let J::Object(o) = j else { return expected(&format!("an object ({})", plain_name(&sh.td.name))) };
+                    let before = wrong.len();
                     let mut f = Fields::with_capacity(rec.len());
                     for (n, x) in rec {
                         let p = At::Field(&at, n);
                         let v = match o.get(n) {
                             None if matches!(x, Type::Option { .. }) => Value::none(),
                             None if patched(x).is_some() => Value::ctor("Keep", vec![]),
-                            None => return Ok(Err(p.says(&format!("missing (expected {})", type_word(x))))),
-                            Some(fj) => match self.decode(fj, x, p)? {
-                                Ok(v) => v,
-                                Err(m) => return Ok(Err(m)),
-                            },
+                            None => {
+                                wrong.push(p.says(&format!("missing (expected {})", type_word(x))));
+                                Value::Unit
+                            }
+                            Some(fj) => self.part(fj, x, p, wrong)?,
                         };
                         f.insert(n.as_str().into(), v);
+                        if wrong.len() - before > WRONG {
+                            break;
+                        }
                     }
                     Value::rec(f)
                 } else {
@@ -993,19 +1012,15 @@ impl S<'_> {
                     let xs = match values {
                         None | Some(J::Null) => &empty,
                         Some(J::Array(xs)) => xs,
-                        Some(other) => return Ok(Err(inside.says(&format!("expected a list, found {}", found(other))))),
+                        Some(other) => {
+                            wrong.push(inside.says(&format!("expected a list, found {}", found(other))));
+                            return Ok(Ok(Value::Unit));
+                        }
                     };
                     if xs.len() != ts.len() {
-                        return Ok(Err(at.says(&format!("{c} takes {}, found {}", counted(ts.len(), "value"), xs.len()))));
+                        return Ok(Err(format!("{c} takes {}, found {}", counted(ts.len(), "value"), xs.len())));
                     }
-                    let mut a = Vec::with_capacity(ts.len());
-                    for (i, (x, et)) in xs.iter().zip(ts).enumerate() {
-                        match self.decode(x, et, At::Item(&inside, i))? {
-                            Ok(v) => a.push(v),
-                            Err(m) => return Ok(Err(m)),
-                        }
-                    }
-                    Value::ctor(c, a)
+                    Value::ctor(c, self.parts(xs, |i| &ts[i], inside, wrong)?)
                 }
             }
             other => return fail("runtime", format!("cannot decode a value of type {}", type_tag(other))),
@@ -1021,12 +1036,12 @@ fn patched(t: &Type) -> Option<&Type> {
     }
 }
 
-/// What a type's own `decode` answered, with its message saying where.
-fn decoded(r: Value, at: At) -> Result<Value, String> {
+/// What a type's own `decode` answered.
+fn answered(r: Value) -> Result<Value, String> {
     match r {
         Value::Ctor(c) if &*c.c == "Ok" => Ok(c.a.first().cloned().unwrap_or_default()),
-        Value::Ctor(c) => Err(at.says(c.a.first().and_then(|m| m.as_str()).unwrap_or("not valid"))),
-        _ => Err(at.says("not valid")),
+        Value::Ctor(c) => Err(c.a.first().and_then(|m| m.as_str()).unwrap_or("not valid").into()),
+        _ => Err("not valid".into()),
     }
 }
 
@@ -1105,10 +1120,7 @@ pub(crate) fn run(rt: &Runtime, f: &Structural, args: &[Value]) -> R<Value> {
             encodable(a0, WHOLE)?;
             Ok(Value::json(s.encode(a0, t, 0)?))
         }
-        ("Decode", "decode") => Ok(match s.decode(json(), t, At::Top)? {
-            Ok(v) => Value::ctor("Ok", vec![v]),
-            Err(m) => Value::ctor("Err", vec![Value::text(m)]),
-        }),
+        ("Decode", "decode") => s.decode(json(), t),
         ("Form", "fromForm") => s.read_form(json(), t),
         ("Render", "render") => Ok(html(s.render(a0, t)?)),
         ("ToText", "toText") => s.text_of(a0, t),
