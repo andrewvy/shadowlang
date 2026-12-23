@@ -238,12 +238,12 @@ fn in_library(set: &str, made: &str) -> bool {
     set.strip_suffix(".*").is_some_and(|lib| table_library(made).is_some_and(|(l, _)| l == lib))
 }
 
-/// Does a set of grants allow this effect? A bare grant covers all of its targets, a grant for a
-/// library's tables (`Db<acme/accounts.*>`) each of them, and a prefix
-/// grant ([PREFIX_EFFECTS]) every target that starts with its prefix. `Http<public>` and
-/// `Net<public>` cover every origin, as a bare `Http` or `Net` does.
-pub fn grant_covers<'a>(grants: impl IntoIterator<Item = &'a String>, e: &str) -> bool {
-    grants.into_iter().any(|g| {
+/// Do these effects, as a signature says them or a library is allowed them, take in this one? A bare effect takes in all
+/// of its targets, one for a library's tables (`Db<acme/accounts.*>`) each of them, and a prefix ([PREFIX_EFFECTS])
+/// every target that starts with it. `Http<public>` takes in only itself: an origin that code names may be a private one,
+/// so its signature names it too.
+pub fn covers<'a>(effects: impl IntoIterator<Item = &'a String>, e: &str) -> bool {
+    effects.into_iter().any(|g| {
         if g == e || g == eff_base(e) {
             return true;
         }
@@ -253,11 +253,15 @@ pub fn grant_covers<'a>(grants: impl IntoIterator<Item = &'a String>, e: &str) -
             return true;
         }
         let base = eff_base(g);
-        if PUBLIC_EFFECTS.contains(&base) && eff_base(e) == base && eff_index(g) == Some(PUBLIC) {
-            return true;
-        }
         PREFIX_EFFECTS.contains(&base) && eff_base(e) == base && matches!((eff_index(g), eff_index(e)), (Some(p), Some(k)) if k.starts_with(p))
     })
+}
+
+/// Does a set of grants allow this effect? As [covers], and `Http<public>` and `Net<public>` allow calls to every
+/// origin, as a bare `Http` or `Net` does (see [public_only]).
+pub fn grant_covers<'a>(grants: impl IntoIterator<Item = &'a String> + Clone, e: &str) -> bool {
+    let public = |g: &String| PUBLIC_EFFECTS.contains(&eff_base(g)) && eff_base(e) == eff_base(g) && eff_index(g) == Some(PUBLIC);
+    covers(grants.clone(), e) || grants.into_iter().any(public)
 }
 
 /// May a call performing `e` (`Net<https://api.example.com>`) reach only public addresses? So
@@ -280,6 +284,11 @@ pub fn grant_includes<'a>(grants: impl IntoIterator<Item = &'a String> + Clone, 
 /// known only when it runs, where the grant is checked again.
 pub fn grant_allows_code<'a>(grants: impl IntoIterator<Item = &'a String> + Clone, e: &str) -> bool {
     grant_covers(grants.clone(), e) || (PREFIX_EFFECTS.contains(&e) && grants.into_iter().any(|g| eff_base(g) == e))
+}
+
+/// The operations that call an origin, their first argument.
+pub fn calls_origin(op: &str) -> bool {
+    matches!(op, "Http.read" | "Http.readStream" | "Http.forward" | "Http.send" | "Http.sendStream" | "Net.connect")
 }
 
 /// Is this a prefix an `Objects<prefix>` grant can name: up to 512 bytes of printable ASCII

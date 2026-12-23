@@ -553,8 +553,12 @@ pub struct OpVal {
 }
 
 pub struct OriginVal {
+    /// The hash of its declaration; empty for one made as the program runs.
     pub h: String,
     pub url: String,
+    /// A call reaches it only at a public address, also where a grant names it: it was made as the program runs, or
+    /// came to a function that says `Net<public>`.
+    pub public: bool,
 }
 
 pub struct AssetVal {
@@ -1190,7 +1194,7 @@ pub fn from_json(j: &serde_json::Value) -> Result<Value, String> {
                 Some("mk") => Value::Mk(Arc::from(s("c"))),
                 Some("secret") => Value::Secret(Arc::new(from_json(m.get("v").unwrap_or(&J::Null))?)),
                 Some("op") => Value::Op(Arc::new(OpVal { eff: s("eff"), op: s("op") })),
-                Some("origin") => Value::Origin(Arc::new(OriginVal { h: s("h"), url: s("url") })),
+                Some("origin") => Value::Origin(Arc::new(OriginVal { public: s("h").is_empty(), h: s("h"), url: s("url") })),
                 Some("asset") => Value::Asset(Arc::new(AssetVal {
                     h: s("h"),
                     meta: serde_json::from_value(m.get("meta").cloned().unwrap_or(J::Null)).map_err(|e| format!("bad asset: {e}"))?,

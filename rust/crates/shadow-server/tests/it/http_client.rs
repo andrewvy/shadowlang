@@ -103,6 +103,12 @@ fn up.hook(req: Request): Text / {{Http<public>}} {{
     Err(m) => m,
   }}
 }}
+fn up.given(req: Request): Text / {{Http<public>}} {{
+  match Origin.parse(Option.withDefault(Request.query(req, "to"), "")) {{
+    Ok(o) => up.shown(Http.read(o, Request.get("/echo"))),
+    Err(m) => m,
+  }}
+}}
 fn up.metadata(req: Request): Text / {{Http<public>}} {{
   match Origin.parse("http://169.254.169.254") {{
     Ok(o) => up.shown(Http.read(o, Request.get("/latest/meta-data/"))),
@@ -127,6 +133,7 @@ async fn read_and_send_reach_an_origin_and_failures_come_back_as_values() {
         ("GET /png", "up.png"),
         ("GET /closed", "up.closed"),
         ("GET /hook", "up.hook"),
+        ("GET /given", "up.given"),
         ("GET /metadata", "up.metadata"),
         ("POST /bytes", "up.bytes"),
     ];
@@ -164,8 +171,10 @@ async fn read_and_send_reach_an_origin_and_failures_come_back_as_values() {
     // Bytes that aren't text arrive whole; a header sent twice gives both values.
     assert_eq!(get("/png").await, "8 a=1,b=2");
     assert_eq!(get("/closed").await, "unreachable");
-    // Through Http<public>, no private address is reached, whatever the program was given.
+    // Through Http<public>, no private address is reached, whatever the program was given: not even one that a grant
+    // names, for other code.
     assert_eq!(get("/hook").await, "blocked");
+    assert_eq!(get(&format!("/given?to={site}")).await, "blocked");
     assert_eq!(get("/metadata").await, "blocked");
 
     // A body's bytes as they came, and bytes as an answer.

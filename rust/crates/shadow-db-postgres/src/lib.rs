@@ -622,7 +622,7 @@ fn open(url: &str) -> Result<Box<dyn Database>, String> {
     let grants = HashSet::from([format!("Net<{origin}>"), "Random".to_string()]);
     let settings =
         rec(vec![("database", Value::text(&t.database)), ("password", Value::text(&t.password)), ("tls", Value::text(&t.tls)), ("user", Value::text(&t.user))]);
-    let o = Value::Origin(Arc::new(OriginVal { h: String::new(), url: origin }));
+    let o = Value::Origin(Arc::new(OriginVal { h: String::new(), url: origin, public: false }));
     let mut spec = PoolSpec::new(Driver { connect: c.connect.clone(), ping: Some(c.ping.clone()), close: Some(c.close.clone()) }, o, settings, grants);
     spec.max = t.pool;
     spec.fuel = FUEL;

@@ -75,7 +75,9 @@ async fn look_up(_host: &str, _port: u16) -> std::io::Result<Vec<SocketAddr>> {
 
 /// Why a public-only call was refused.
 pub fn blocked(host: &str) -> String {
-    format!("{host} is not on the public internet; only a grant naming this origin (not Net<public> or a bare grant) reaches a private address")
+    format!(
+        "{host} is not on the public internet; a private address needs a grant naming this origin (not Net<public> or a bare grant), and code whose signature names it too, or says a bare Net"
+    )
 }
 
 #[cfg(test)]
