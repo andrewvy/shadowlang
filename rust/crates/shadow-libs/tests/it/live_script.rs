@@ -138,10 +138,11 @@ fn same(code: &Loaded, run: &str, count: &str, said: &str, source: &str) {
     assert!(off.is_empty(), "{} of {all} cases differ:\n{}\n{shown}", off.len(), off[..off.len().min(5)].join("\n"));
 }
 
-/// `live/edges.shd`: thousands of small cases.
+/// `live/edges.shd`: thousands of small cases, and `live/json.shd`: reading JSON.
 #[tokio::test(flavor = "multi_thread")]
 async fn javascript_answers_what_the_interpreter_does() {
     compare(include_str!("live/edges.shd"), "edges").await;
+    compare(include_str!("live/json.shd"), "t").await;
 }
 
 /// Each with few built-ins, so that one that needs more than it says shows.
@@ -164,6 +165,8 @@ async fn small_programs_answer_the_same() {
         // As deep as a list is long.
         "fn down(n: Int, sum: Int): Int { if n == 0 { sum } else { down(n - 1, sum + n) } }\nfn t.run(i: Int): Text { Int.toText(down(i * 50000, 0)) }",
         "fn first(xs: List<Int>, n: Int): Option<Int> { match List.get(xs, 0) { Some(x) => if n == 0 { Some(x) } else { let m = n - 1; first(xs, m) }, None => None } }\nfn t.run(i: Int): Text { Int.toText(Option.withDefault(first([i], 50000), 7)) }",
+        // How deep JSON may go.
+        "fn t.run(i: Int): Text { let n = 125 + i; let of = fn(open: Text, close: Text) => yes(Option.isSome(Json.parse(Text.repeat(open, n) ++ \"1\" ++ Text.repeat(close, n)))); of(\"[\", \"]\") ++ of(\"{\\\"a\\\":\", \"}\") }",
         // Each round keeps its own names.
         "fn all(n: Int, fs: List<fn(Int) -> Int>): List<Int> { if n == 0 { List.map(fs, fn(f: fn(Int) -> Int) => f(1)) } else { all(n - 1, List.append(fs, fn(x: Int) => x + n)) } }\nfn t.run(i: Int): Text { Text.join(List.map(all(i + 2, []), Int.toText), \",\") }",
     ];

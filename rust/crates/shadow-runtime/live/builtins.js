@@ -212,7 +212,17 @@ const reread = t => {
   };
   return next();
 };
-const Json_parse = t => { try { const j = JSON.parse(t); return some(/\d{16}|[eE]\+?\d{3}/.test(t) ? reread(t) : j); } catch { return null; } };
+// What the interpreter refuses as well: half of a character (`"\\ud83d"`), and more than 127 levels.
+const refused = t => {
+  let deep = 0;
+  for (const [x] of t.matchAll(/"(?:[^"\\]|\\.)*"|[[{\]}]/g)) {
+    if (x === "[" || x === "{") { if (++deep > 127) return true; }
+    else if (x === "]" || x === "}") deep--;
+    else if (/\\u[dD][89a-fA-F]/.test(x) && !JSON.parse(x).isWellFormed()) return true;
+  }
+  return false;
+};
+const Json_parse = t => { try { const j = JSON.parse(t); return refused(t) ? null : some(/\d{16}|[eE]\+?\d{3}/.test(t) ? reread(t) : j); } catch { return null; } };
 const Json_encode = j => {
   try { return JSON.stringify(j); } catch { }
   return typeof j == "bigint" ? String(j) : Array.isArray(j) ? "[" + j.map(Json_encode).join() + "]" : "{" + Object.entries(j).map(([k, x]) => JSON.stringify(k) + ":" + Json_encode(x)).join() + "}";
