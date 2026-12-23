@@ -1376,3 +1376,35 @@ fn go(u: User): Unit / {Jobs} { later(u.email) }
 fn quiet(t: Text): Unit { () }
 fn later<a: Encode>(x: a): Unit / {Jobs} { Jobs.enqueue(quiet, Json.encode(x)) }
 fn go(u: User): Unit / {Jobs} { later(u) }
+
+=== a field set to a logger: S0340 | personal data reaches `note`, which logs or publishes its parameter 1
+fn go(h: MailLogger): MailLogger { Field.set(.log, h, note) }
+
+=== a field updated to a logger: S0345 | personal data is given to a function, whose type has no label | write the new function in `Field.set(.log, x, f)`
+fn go(h: MailLogger): MailLogger { Field.update(.log, h, fn(_l) => fn(t) => Log.info(t)) }
+
+=== a field set to a function without the label: S0345 | personal data is given to `f`, whose type has no label
+fn go(h: MailLogger, f: fn(Text) -> Unit / {Log}): MailLogger { Field.set(.log, h, f) }
+
+=== a field set to another without the label: S0345 | secret data is given to
+type Two = { a: fn(Text) -> Unit / {Log}, b: fn(Text @Secret) -> Unit / {Log} }
+fn go(p: Two): Two { Field.set(.b, p, p.a) }
+
+=== a field set to what gives back more than it says: S0342 | secret data
+type Reader = { read: fn() -> Text @Personal }
+fn go(r: Reader, u: User): Reader { Field.set(.read, r, fn() => u.pin) }
+
+=== a path to a labelled function given away: S0345 | `.log` leads to a function whose type has a label
+fn put<r, a>(p: Field<r, a>, x: r, v: a): r { Field.set(p, x, v) }
+fn go(h: MailLogger): MailLogger { put(.log, h, note) }
+
+=== a path to a labelled function given to a closure: S0345 | `.log` leads to a function whose type has a label
+fn setter<r, a>(p: Field<r, a>): fn(r, a) -> r { fn(x, v) => Field.set(p, x, v) }
+fn go(h: MailLogger): MailLogger { setter(.log)(h, note) }
+
+=== a path to a labelled function in a variable: S0345 | `.log` leads to a function whose type has a label
+fn go(h: MailLogger): MailLogger { let at: Field<MailLogger, fn(Text) -> Unit / {Log}> = .log; Field.set(at, h, note) }
+
+=== a path to a labelled function put together: S0345 | `.log` leads to a function whose type has a label
+type Mailer = { logger: MailLogger }
+fn go(m: Mailer): Mailer { Field.set(Field.then(.logger, .log), m, note) }

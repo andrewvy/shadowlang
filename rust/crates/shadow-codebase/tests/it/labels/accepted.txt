@@ -612,3 +612,25 @@ fn check(pin: Text @Secret): Unit { () }
 fn mailed(p: Per): Unit { () }
 fn all(us: List<User>): Unit { () }
 fn go(u: User): Unit / {Jobs} { Jobs.enqueue(check, u.pin); Jobs.enqueueAt(1, mailed, Per { id: u.id, email: u.email }); Jobs.enqueue(all, [u]) }
+
+=== a field set to a function that does not log it
+fn quiet(_t: Text): Unit / {Log} { Log.info("mail") }
+fn go(h: MailLogger): MailLogger { Field.set(.log, h, quiet) }
+
+=== a field set to one that does more
+fn go(h: MailLogger): MailLogger { Field.set(.log, h, fn(t) => { Log.info("mail"); h.log(t) }) }
+
+=== a field updated to one that gives back as much
+type Shown = { show: fn(Text @Personal) -> Text @Personal }
+fn go(s: Shown): Shown { Field.update(.show, s, fn(f) => fn(t) => f(t) ++ "!") }
+
+=== a field of labelled functions read in a list
+fn go(hs: List<MailLogger>): Unit / {Log} { List.map(List.map(hs, .log), fn(l) => l("hello")); () }
+
+=== a path to a labelled function used where it is
+type Mailer = { logger: MailLogger, name: Text }
+fn go(m: Mailer, u: User): Mailer / {Log} { Field.get(.logger.log, m)(u.email); Field.set(.logger.log, m, fn(_t) => ()) }
+
+=== a path to another field of its record given away
+fn put<r, a>(p: Field<r, a>, x: r, v: a): r { Field.set(p, x, v) }
+fn go(h: MailLogger): MailLogger { put(.n, h, 2) }
