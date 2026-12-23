@@ -7,6 +7,7 @@ mod admin;
 mod approve;
 mod background;
 mod call;
+mod clone;
 mod dev;
 mod flags;
 mod format;
@@ -72,6 +73,7 @@ const START: &str = r#"Shadowlang: a language and runtime for building web appli
 
 Start
   shadow init                         make a project in this folder, with a page to start from
+  shadow clone <org>/<project>        or get one from a Hub: a folder with its code as files
   shadow guide [words]                the language's guide, by topic
   shadow doc <name>                   what a function, type or module is for
 
@@ -120,7 +122,8 @@ const HELP: &str = "Codebase
   shadow save <file> --replace[=<name>,..]  save it although others changed the same: it has both changes, or
                                             goes back on purpose; with names, these as the file has them
   shadow pull [<file>..]                    bring what others changed on the branch into these files, or into
-                                            all that you saved to it
+                                            all that you saved to it. Where there are none yet, all of its
+                                            code comes as files
   shadow edit <file>                        the same as save
   shadow rename <old> <new> | delete <name>
   shadow ls [<text>] [--long]               the names and what each is, or only those with the text in their
@@ -269,6 +272,9 @@ Hub: projects you share, each with its code, environments and requests on its pa
   shadow hub project create [[<org>/]<name>] [--no-link]   make a project (named after this folder) and use it
                                             here, with the code and environments the folder has
   shadow hub project ls | project public|private <org>/<project>   who may look at its pages (private: its org)
+  shadow clone <org>/<project> [<folder>] [--on <branch>]   get a project: a folder of its own, with the code
+                                            as files. The address of its page does too, and then you are
+                                            signed in on the way
   shadow hub use <org>/<project> [--bring <branch> | --leave]   use a project in this folder. The folder's own
                                             code goes along when the project has none; when both have code,
                                             --bring makes yours a branch to review and --leave keeps it here
@@ -526,6 +532,7 @@ const USAGE: &[(&str, &[&str], usize)] = &[
     ("find", &["<query>"], 1),
     ("save", &["<file>.."], 1),
     ("pull", &["[file].."], 0),
+    ("clone", &["<org>/<project>", "[folder]"], 1),
     ("store", &["serve|token|verify|rehash|upgrade|repack|info"], 1),
     ("hub", &["login|logout|me|sessions|project|use|open|token|org|registry|bucket|server|join|serve|check|operator|plan|invite|fly"], 0),
     ("trust", &["init|show|pending|sign|add-key|revoke|env|branch|hub|algorithms"], 1),
@@ -836,6 +843,9 @@ async fn main_inner(argv: &[String]) -> R<u8> {
     if cmd == "store" || cmd == "hub" {
         return hubcli::store_command(&a).await;
     }
+    if cmd == "clone" {
+        return clone::clone_command(&a).await;
+    }
     if cmd == "init" {
         let Init { mut ws, new, created_dev } = init_workspace(Some(root_here()), !a.on("no-dev"), !a.on("no-std")).await?;
         let wrote = starter::write(&ws.root, new && !a.on("no-app"), !a.on("no-agents"))?;
@@ -844,7 +854,7 @@ async fn main_inner(argv: &[String]) -> R<u8> {
         let here = if near { "this folder".into() } else { ws.root.display().to_string() };
         let mut text = if new { look.done(&format!("Made a project in {here}")) } else { format!("There is a project in {here} already") };
         if !wrote.is_empty() {
-            text += &format!("\n{}", starter::says(&look, &wrote));
+            text += &format!("\n{}", table(&starter::rows(&look, &wrote)));
         }
         if let Some(other) = root_above().filter(|_| new && near) {
             text += &format!("\n{}", look.dim(&format!("  It is separate from the project in {}", folder_of(&other))));

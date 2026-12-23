@@ -6,3 +6,4 @@ mod appdocs;
 mod builtins;
 mod docsite;
 mod saved;
+mod whole;
