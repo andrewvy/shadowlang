@@ -16,6 +16,7 @@ use crate::handlers::{Answer, Answered, Handlers, by_place, ref_to};
 use crate::hub::verify_hub;
 use crate::jobs::{self, Runs};
 use crate::keys::{Keyring, Sign, pub_key_path};
+use crate::labels;
 use crate::limits;
 use crate::lineage::{self, Moves};
 use crate::look::Look;
@@ -1907,7 +1908,8 @@ impl Environments {
         let inside = self.let_inside(cur.ns.as_deref(), &ns, &roots).await?;
         ph.done("opaque types");
         let uses = data::changes(&mut self.cb, (&now, &did), (&ns, &does)).await?;
-        let lowered = data::lowered(&mut self.cb, (&now, &did), (&ns, &does)).await?;
+        let before = labels::Before { record: &cur, ns: &now, entries: &did, tables: &found.tables };
+        let lowered = labels::lowered(&mut self.cb, &before, (&ns, &does)).await?;
         ph.done("data");
 
         let mut evidence = Evidence::new(env, cur.ns.clone(), ns_hash.to_string(), "promote", Some(entries.clone()));
@@ -2027,6 +2029,7 @@ impl Environments {
             match runs {
                 Runs::Nothing => out.push(format!("{jobs}, which this version does not have: {fix}")),
                 Runs::TakesOther => out.push(format!("{jobs}, whose argument type this version changes: {fix}")),
+                Runs::Unlabelled => out.push(format!("{jobs}, whose argument loses its label in this version: {fix}")),
                 // It can't tell which of them it is, and runs the code it was queued with.
                 Runs::Unclear => {}
                 Runs::This(h) => {
@@ -2848,7 +2851,8 @@ impl Environments {
         evidence.left = self.left_tables(cur.ns.as_deref(), found.left).await?;
         evidence.inside = self.let_inside(cur.ns.as_deref(), &tns, &after).await?;
         if cur.ns.is_some() {
-            evidence.lowered = data::lowered(&mut self.cb, (&now, &cur.entries), (&tns, entries)).await?;
+            let before = labels::Before { record: cur, ns: &now, entries: &cur.entries, tables: &found.tables };
+            evidence.lowered = labels::lowered(&mut self.cb, &before, (&tns, entries)).await?;
         }
         Ok(evidence)
     }
@@ -3419,7 +3423,8 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
         let settings = settings::changes((&old.entries, old.route_settings.as_ref()), (next.entries, next.settings));
         reasons.extend(settings.iter().filter(|x| x.wider).map(settings_line));
         // Nothing says any more where data goes that has lost its label, so this is when to ask.
-        reasons.extend(data::lowered(cb, (&old_ns, &did), (&next_ns, &does)).await?.iter().map(lowered_line));
+        let had = labels::Before { record: old, ns: &old_ns, entries: &did, tables: &[] };
+        reasons.extend(labels::lowered(cb, &had, (&next_ns, &does)).await?.iter().map(lowered_line));
         let before = cb.with_named_tables(&old_ns, old.entries.values().cloned().collect()).await?;
         let after = cb.with_named_tables(&next_ns, next.entries.values().cloned().collect()).await?;
         let moved = moved_tables(cb, &before, &after).await?;

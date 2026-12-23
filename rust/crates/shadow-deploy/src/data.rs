@@ -6,20 +6,20 @@ use crate::Result;
 use crate::compare::is_zero;
 use crate::env::behind;
 use crate::jobs;
-use crate::records::{DataUse, Entries, Lowered, RouteData, Sent};
+use crate::records::{DataUse, Entries, RouteData, Sent};
 use serde::Serialize;
-use shadow_codebase::{Codebase, Env, EnvBase, Kind, NsMap, NsNames, TableNames, hash_in, libs_of};
-use shadow_core::ast::{Def, Expr, ExprKind, Label, TermDef, Type, TypeDef};
+use shadow_codebase::{Codebase, Env, EnvBase, Kind, NsMap, NsNames, TableNames, hash_in};
+use shadow_core::ast::{Def, Expr, ExprKind, Label, Type};
 use shadow_core::hash::utf16_cmp;
-use shadow_lang::core::{direct_deps, grant_covers, is_eff_param, table_eff, walk_expr, walk_type};
-use shadow_lang::labels::{Labelled, Leaves, Source, To, add_labelled, answered, answers_by};
+use shadow_lang::core::{grant_covers, is_eff_param, table_eff, walk_expr};
+use shadow_lang::labels::{Labelled, Leaves, To, add_labelled, answered, answers_by};
 use shadow_lang::print::Names;
 use shadow_lang::uses::{FILES, KEYS, Uses, uses};
 use shadow_runtime::router::ROUTER;
 use shadow_runtime::rules::OnDelete;
 use shadow_runtime::schedule::is_schedule_key;
 use shadow_runtime::tablecheck::{GoesOn, deletes_go_on};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Tables and labelled data named at most in each list of what is new.
 const MAX_NEWS: usize = 200;
@@ -107,7 +107,12 @@ fn go_on(does: &mut Uses, rules: &GoesOn) {
 
 /// `then` with what each of these definitions of the version `ns` does, and all that they use, by
 /// hash.
-async fn uses_in<T: Default>(cb: &mut Codebase, ns: &NsMap, hashes: &[String], then: impl FnOnce(&Codebase, &Env, &HashMap<String, Uses>) -> T) -> Result<T> {
+pub(crate) async fn uses_in<T: Default>(
+    cb: &mut Codebase,
+    ns: &NsMap,
+    hashes: &[String],
+    then: impl FnOnce(&Codebase, &Env, &HashMap<String, Uses>) -> T,
+) -> Result<T> {
     if hashes.is_empty() {
         return Ok(T::default());
     }
@@ -349,7 +354,7 @@ struct Reach {
 }
 
 /// What stands for a definition and all that it calls and that call it.
-fn cycle(h: &str) -> &str {
+pub(crate) fn cycle(h: &str) -> &str {
     h.rsplit_once('.').map_or(h, |(cycle, _)| cycle)
 }
 
@@ -461,100 +466,4 @@ impl<'a> Called<'a> {
         let called = |h: &str| self.names.term(h).or_else(|| self.names.type_(h));
         Sent { label: Some(l.label).filter(|l| *l > Label::Public), what: l.what.as_ref().and_then(|w| w.show(&called)), to, reason }
     }
-}
-
-/// The data that has a label in the version served now (`old`, of the namespace `was`), and in
-/// another one none or a lesser one. It is told of the parts of types, and of what functions give
-/// back whose signature alone gives that its label: the label of anything else comes from those.
-pub async fn lowered(cb: &mut Codebase, (was, old): (&NsMap, &Entries), (is, new): (&NsMap, &Entries)) -> Result<Vec<Lowered>> {
-    let (before, after) = (reached(cb, was, old).await?, reached(cb, is, new).await?);
-    let (mut out, mut functions) = (vec![], vec![]);
-    for (kept, (_, h)) in &before {
-        let Some((name, h_now)) = after.get(kept).filter(|(_, now)| now != h) else { continue };
-        match (cb.try_def(h).as_deref(), cb.try_def(h_now).as_deref()) {
-            (Some(Def::Type(was)), Some(Def::Type(is))) => out.extend(labelled_parts(was).filter_map(|(at, label)| {
-                let now = part_label(cb, is, at)?;
-                Lowered::of(format!("{name}.{}", at.trim_end_matches("()")), label, now)
-            })),
-            (Some(Def::Fn(was)), Some(Def::Fn(is))) => {
-                let of = |d: &TermDef| d.labels.as_ref().and_then(|l| l.ret).unwrap_or(Label::Public);
-                let now = match &is.sig {
-                    Type::Fn { ret, .. } => of(is).max(label_inside(cb, ret)),
-                    _ => of(is),
-                };
-                functions.extend(Lowered::of(format!("{name}()"), of(was), now).map(|l| (h.clone(), l)));
-            }
-            _ => {}
-        }
-    }
-    let hashes: Vec<String> = functions.iter().map(|(h, _)| h.clone()).collect();
-    let by_signature: HashSet<String> = uses_in(cb, was, &hashes, |_, _, all| {
-        let alone = |h: &&String| all.get(*h).is_some_and(|u| u.gives.contains_key(&Source::Result(h.as_str().into())));
-        hashes.iter().filter(alone).cloned().collect()
-    })
-    .await?;
-    out.extend(functions.into_iter().filter(|(h, _)| by_signature.contains(h)).map(|(_, l)| l));
-    Ok(out)
-}
-
-impl Lowered {
-    fn of(what: String, was: Label, now: Label) -> Option<Lowered> {
-        (now < was).then(|| Lowered { what, was, now: Some(now).filter(|l| *l > Label::Public) })
-    }
-}
-
-/// The types and functions with a name that the entry points of a version reach, with their hashes,
-/// by what stays the same when one is edited or renamed: a type goes by the name it was made with.
-async fn reached(cb: &mut Codebase, ns: &NsMap, entries: &Entries) -> Result<BTreeMap<String, (String, String)>> {
-    cb.load_for_checks(ns).await?;
-    let all = cb.storage_closure(entries.values()).await?;
-    let libs = libs_of(ns, cb);
-    let mut out = BTreeMap::new();
-    for (name, h) in ns.iter().filter(|(_, h)| all.contains(cycle(h))) {
-        let kept = match cb.try_def(h).as_deref() {
-            Some(Def::Type(t)) if name.split_once('.').is_none_or(|(alias, _)| !libs.contains_key(alias)) => t.name.clone(),
-            Some(Def::Type(_) | Def::Fn(_)) => name.clone(),
-            _ => continue,
-        };
-        out.entry(kept).or_insert((name.clone(), h.clone()));
-    }
-    Ok(out)
-}
-
-/// The parts of a type that say what data has a label: `key` for a field, `send()` for what an
-/// operation or the function in a field gives back.
-fn labelled_parts(t: &TypeDef) -> impl Iterator<Item = (&str, Label)> {
-    let whole = |at: &str| !at.strip_suffix("()").unwrap_or(at).contains(['(', '<']);
-    t.labels.iter().flatten().filter(move |(at, _)| whole(at)).map(|(at, l)| (at.as_str(), *l))
-}
-
-/// The label of a part of a type, by what that says or by what is in it. None: it has no such part.
-fn part_label(cb: &Codebase, t: &TypeDef, at: &str) -> Option<Label> {
-    let field = at.trim_end_matches("()");
-    let (_, of) = t.record.iter().flatten().find(|(f, _)| f == field)?;
-    let of = match of {
-        Type::Fn { ret, .. } if field != at => ret,
-        t => t,
-    };
-    let own = labelled_parts(t).filter(|(p, _)| p.trim_end_matches("()") == field).map(|(_, l)| l).max();
-    Some(own.unwrap_or(Label::Public).max(label_inside(cb, of)))
-}
-
-/// The highest label of a part of the types in this one.
-fn label_inside(cb: &Codebase, t: &Type) -> Label {
-    let (mut due, mut seen, mut most) = (vec![], HashSet::new(), Label::Public);
-    walk_type(t, &mut |t| {
-        if let Type::Named { h, .. } = t {
-            due.push(h.clone());
-        }
-    });
-    while let Some(h) = due.pop() {
-        if let Some(d) = cb.try_def(&h).filter(|_| seen.insert(h))
-            && let Def::Type(t) = &*d
-        {
-            most = labelled_parts(t).map(|(_, l)| l).fold(most, Label::max);
-            due.extend(direct_deps(&d).1);
-        }
-    }
-    most
 }

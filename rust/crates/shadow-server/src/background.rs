@@ -21,7 +21,7 @@
 use crate::claim::{Claim, until_answered};
 use crate::handler::{now_ms, rand36};
 use crate::server::{Gated, Held, RESTART, State, background_runtime, error_id, failure, sig_params};
-use shadow_codebase::{is_store_err, readable};
+use shadow_codebase::{Takes, is_store_err, readable};
 use shadow_core::StoredObject;
 use shadow_core::ast::Def;
 use shadow_core::hash::short_hash;
@@ -689,13 +689,19 @@ async fn resolve(st: &Arc<State>, rec: &EnvRecord, target: &Target) -> Result<St
             }
             if let Some(Some(now)) = instead {
                 // People approve a version, and nothing that isn't in it.
-                if let Some(now) = now.as_ref().filter(|now| served(now))
-                    && envs.cb.takes_the_same(f, now).await.map_err(RunOut::without)?
-                {
-                    return Ok(now.clone());
+                let mut takes = Takes::Other;
+                if let Some(now) = now.as_ref().filter(|now| served(now)) {
+                    takes = envs.cb.takes(f, now).await.map_err(RunOut::without)?;
+                    if takes == Takes::Same {
+                        return Ok(now.clone());
+                    }
                 }
                 drop(envs);
-                return Err(gone(&name_of(st, rec, f).await.unwrap_or_else(|| short_hash(f))));
+                let name = name_of(st, rec, f).await.unwrap_or_else(|| short_hash(f));
+                return Err(match takes {
+                    Takes::Unlabelled => RunOut::Gone(format!("what it gives to {name} has a label, and {name} doesn't say so in the version served")),
+                    _ => gone(&name),
+                });
             }
             // An older build promoted this: run what its name is now, if that takes the argument.
             for old in rec.history.iter().rev() {
@@ -708,7 +714,7 @@ async fn resolve(st: &Arc<State>, rec: &EnvRecord, target: &Target) -> Result<St
                     return Ok(f.clone());
                 }
                 let now = cur.get(*name).ok_or_else(|| gone(name))?;
-                let same = envs.cb.takes_the_same(f, now).await.map_err(RunOut::without)?;
+                let same = envs.cb.takes(f, now).await.map_err(RunOut::without)? == Takes::Same;
                 return Ok(if same { now } else { f }.clone());
             }
             // A function with no name in any version kept (a library's, say): run it as queued.

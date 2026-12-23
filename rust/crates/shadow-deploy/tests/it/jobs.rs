@@ -132,6 +132,36 @@ fn total(req: Request): Int { 0 }"#,
     assert_eq!(record(&mut live).await.jobs, None);
 }
 
+/// What a job was given has no label but the one that its function says. So one that says less
+/// doesn't get it.
+#[tokio::test]
+async fn a_job_runs_nothing_that_takes_its_argument_without_the_label() {
+    let mut live = Live::new(ROUTES).await;
+    live.edit(APP).await;
+    live.promote().await;
+    let public = hash(&mut live, "greet").await;
+    live.edit(r#"fn greet(id: Text @Personal): Unit / {Db<seen>} { let _id = id; Table.put(seen, "all", 1) }"#).await;
+    live.promote().await;
+    let personal = hash(&mut live, "greet").await;
+    assert_eq!(runs(&mut live, &public).await, Some(Some(personal.clone())), "it says more");
+
+    live.edit(CLOSED).await;
+    live.edit("fn greet(id: Text): Unit / {Db<seen>} { Table.put(seen, id, 2) }").await;
+    assert_eq!(live.blocked("live").await, [""; 0], "no job waits");
+    enqueue(live.store.as_ref(), "live", &JobEntry { f: personal.clone(), arg: "a".into(), at: 0, key: None, enqueued: 0, hole: None }).await.unwrap();
+    assert_eq!(
+        live.blocked("live").await,
+        ["1 queued job calls greet, whose argument loses its label in this version: let it finish first, or drop it (`shadow jobs drop live greet`, or \
+          promote with --drop-pending greet)"]
+    );
+    // One that comes between the check and the promote runs what it was queued with.
+    let ns = live.envs.cb.ns_hash_of("main").await.unwrap();
+    live.envs.promote("live", &ns, "agent:a", PromoteOptions { drop_pending: vec!["greet".into()], ..Default::default() }).await.unwrap();
+    assert_eq!(runs(&mut live, &personal).await, None);
+    let now = hash(&mut live, "greet").await;
+    assert_eq!(runs(&mut live, &public).await, Some(Some(now)), "what it was given had no label");
+}
+
 /// Without the code of an earlier version nobody knows which jobs may still wait.
 #[tokio::test]
 async fn a_promote_needs_what_waiting_jobs_were_queued_with() {

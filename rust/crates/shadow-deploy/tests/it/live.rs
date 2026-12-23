@@ -88,6 +88,13 @@ impl Live {
         self.envs.promote("live", &ns, "agent:a", PromoteOptions::default()).await.unwrap_or_else(|e| panic!("{}", e.to_json())).evidence
     }
 
+    /// The evidence of rolling `live` back to the version before.
+    pub async fn roll_back(&mut self) -> Evidence {
+        let r = self.envs.rollback("live", None, "agent:a", None).await.unwrap_or_else(|e| panic!("{}", e.to_json()));
+        let kept = self.store.get(&format!("evidence/{}", r.evidence.unwrap())).await.unwrap().unwrap();
+        serde_json::from_str(&kept.body).unwrap()
+    }
+
     /// The evidence that `main` would be promoted to this environment with.
     pub async fn evidence(&mut self, env: &str) -> Evidence {
         let ns = self.envs.cb.ns_hash_of("main").await.unwrap();

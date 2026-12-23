@@ -13,6 +13,7 @@ mod handlers;
 pub mod hub;
 pub mod jobs;
 pub mod keys;
+pub mod labels;
 pub mod limits;
 pub mod lineage;
 pub mod look;
