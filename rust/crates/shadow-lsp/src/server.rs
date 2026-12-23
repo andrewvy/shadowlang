@@ -154,7 +154,7 @@ struct Ctx {
     uri_for: UriFor,
 }
 
-pub(crate) enum Flow {
+pub enum Flow {
     Continue,
     Exit,
 }
@@ -220,7 +220,7 @@ impl Server {
     }
 
     /// The messages to write since the last call.
-    pub(crate) fn take_outbox(&mut self) -> Vec<Value> {
+    pub fn take_outbox(&mut self) -> Vec<Value> {
         std::mem::take(&mut self.outbox)
     }
 
@@ -239,7 +239,7 @@ impl Server {
         }
     }
 
-    pub(crate) async fn dispatch(&mut self, msg: Value) -> Flow {
+    pub async fn dispatch(&mut self, msg: Value) -> Flow {
         let id = msg.get("id").cloned();
         let method = msg.get("method");
         if method.is_none() && id.is_some() {
@@ -811,6 +811,7 @@ impl Server {
                 }
                 if let (Some(l), Some(k)) = (&local_name, chunk)
                     && k.marker.is_none()
+                    && c.ns.get(l).is_none()
                 {
                     md = vec![format!("new in this workbench: **{l}** (saving adds it)")];
                 }

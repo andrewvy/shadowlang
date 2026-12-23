@@ -4,7 +4,7 @@
 //! lints are errors by default; suspicious, style and complexity lints warn;
 //! pedantic lints are off until turned on.
 
-use crate::core::{builtin, eff_base, grant_covers, table_eff};
+use crate::core::{builtin, child_binds, children, eff_base, grant_covers, table_eff};
 use crate::cover;
 use crate::print::{Names, print_effect};
 use serde::{Deserialize, Serialize};
@@ -51,6 +51,7 @@ pub const LINTS: &[(&str, &str, &str)] = &[
     ("unreachable_pattern", "suspicious", "a match arm can never be reached"),
     ("if_same_then_else", "suspicious", "both branches of an `if` are the same"),
     ("shadowed_impl", "suspicious", "an `impl` takes the place of a library's for the same type"),
+    ("whole_table", "suspicious", "every row of a table is read, and only some of them are used"),
     ("bool_comparison", "complexity", "comparing a Bool with `true` or `false`"),
     ("needless_bool", "complexity", "`if c { true } else { false }`"),
     ("let_and_return", "style", "a `let` whose name is returned right away"),
@@ -204,6 +205,8 @@ pub struct LintEnv<'a> {
     pub never: &'a [(usize, usize)],
     /// How the code being linted names types and tables, to print effects as it writes them.
     pub names: &'a dyn Names,
+    /// What the library that asks a database for some of a table's rows is pinned as, if it is.
+    pub queries: Option<&'a str>,
 }
 
 fn tick(s: &str) -> String {
@@ -500,8 +503,30 @@ fn is_pure(e: &Expr, env: &LintEnv) -> bool {
     }
 }
 
+/// Functions that use some of a list, or only how many it has.
+const SOME_OF: &[&str] = &[
+    "List.all",
+    "List.any",
+    "List.count",
+    "List.filter",
+    "List.filterMap",
+    "List.find",
+    "List.findIndex",
+    "List.first",
+    "List.get",
+    "List.isEmpty",
+    "List.last",
+    "List.length",
+    "List.take",
+];
+
+/// Functions that give all of a list back in another order.
+const ORDER_OF: &[&str] = &["List.reverse", "List.sort", "List.sortBy"];
+
 struct Linter<'a> {
     out: Vec<Finding>,
+    /// The tables read as a whole that are reported, by where that is in memory.
+    whole: HashSet<*const Expr>,
     /// The arms of a match that are never reached, by where that is in memory.
     never: HashSet<(*const Expr, usize)>,
     lines: Option<Lines<'a>>,
@@ -520,11 +545,89 @@ impl Linter<'_> {
         is_pure(e, self.env)
     }
 
+    /// The function of the language or of std that a call is to, and the list it is given.
+    fn on_list<'e>(&self, e: &'e Expr) -> Option<(String, &'e Expr)> {
+        let ExprKind::Call { f, args, .. } = &e.k else { return None };
+        let name = match &f.k {
+            ExprKind::Builtin { name, .. } => name.clone(),
+            _ => self.called(f)?,
+        };
+        Some((name.strip_prefix("std.").map(str::to_string).unwrap_or(name), args.first()?))
+    }
+
+    /// What a definition is called here: by its hash once it is stored, and by its name before.
+    fn called(&self, e: &Expr) -> Option<String> {
+        match &e.k {
+            ExprKind::BRef { name, .. } => Some(name.clone()),
+            ExprKind::Ref { h, .. } => self.env.names.term(h),
+            _ => None,
+        }
+    }
+
+    /// Without what only puts a list in another order.
+    fn unordered<'e>(&self, e: &'e Expr) -> &'e Expr {
+        match self.on_list(e) {
+            Some((name, list)) if ORDER_OF.contains(&name.as_str()) => self.unordered(list),
+            _ => e,
+        }
+    }
+
+    /// The table that `e` reads as a whole.
+    fn all_rows(&self, e: &Expr) -> Option<String> {
+        let (_, table) = self.on_list(e).filter(|(name, _)| name == "Table.rows")?;
+        self.called(table)
+    }
+
+    /// Is local `i` only ever a list that some is used of?
+    fn some_of(&self, e: &Expr, i: u32) -> bool {
+        let is_it = |e: &Expr| matches!(e.k, ExprKind::Local { i: j } if j == i);
+        if is_it(e) {
+            return false;
+        }
+        let list = self.on_list(e).filter(|(name, list)| SOME_OF.contains(&name.as_str()) && is_it(self.unordered(list))).map(|(_, list)| list);
+        children(e).into_iter().zip(child_binds(e)).all(|(c, binds)| list.is_some_and(|l| std::ptr::eq(l, c)) || self.some_of(c, i + binds))
+    }
+
+    /// Every row of a table is read (at `rows`) for what the function `used` takes of them, or,
+    /// where they are `filtered` first, of those that are left.
+    fn whole_table(&mut self, rows: &Expr, used: &str, filtered: bool) {
+        let (Some(db), Some(table)) = (self.env.queries, self.all_rows(rows)) else { return };
+        if self.is_test || !self.whole.insert(rows) {
+            return;
+        }
+        let (count, one) = (["List.length", "List.isEmpty"].contains(&used), ["List.first", "List.get", "List.last"].contains(&used));
+        let query = if count && !filtered {
+            format!("Table.count({table})")
+        } else {
+            let some = if filtered || !(one || used == "List.take") { format!(" |> {db}.where(..)") } else { String::new() };
+            let end = match used {
+                "List.length" | "List.isEmpty" | "List.all" | "List.any" | "List.count" => format!("{db}.count"),
+                "List.find" | "List.findIndex" => format!("{db}.first"),
+                "List.first" | "List.get" | "List.last" => format!("{db}.orderBy(..) |> {db}.first"),
+                "List.take" => format!("{db}.orderBy(..) |> {db}.limit(..) |> {db}.all"),
+                _ => format!("{db}.all"),
+            };
+            format!("{db}.from({table}){some} |> {end}")
+        };
+        let why = if count && !filtered { "only to count them" } else { "and uses only some" };
+        let f = Finding::new(
+            "whole_table",
+            format!("this reads every row of {} {why}", tick(&table)),
+            rows.span.as_ref().map(|s| s.span()),
+            "the whole table, each time this runs",
+        );
+        self.out.push(f.help(Help::msg(format!("ask for what you need: {}", tick(&query)))).at_node(rows, false));
+    }
+
     fn walk(&mut self, e: &Expr, scope: &[String]) {
         let sp = e.span.clone();
         let whole = sp.as_ref().map(|s| s.span());
         match &e.k {
             ExprKind::Let { n, t, value, body, fields } => {
+                let rows = self.unordered(value);
+                if self.all_rows(rows).is_some() && uses_local(body, 0) && self.some_of(body, 0) {
+                    self.whole_table(rows, "List.filter", false);
+                }
                 self.walk(value, scope);
                 if n != "_" {
                     if scope.contains(n) && !n.starts_with('_') {
@@ -664,6 +767,16 @@ impl Linter<'_> {
                 self.walk(body, &sc);
             }
             ExprKind::Call { f, args, .. } => {
+                if let Some((used, mut list)) = self.on_list(e).filter(|(name, _)| SOME_OF.contains(&name.as_str())) {
+                    // Of `List.length(List.filter(rows, f))`, the length is what is asked for.
+                    let mut filtered = false;
+                    loop {
+                        list = self.unordered(list);
+                        let Some((_, inner)) = self.on_list(list).filter(|(name, _)| SOME_OF.contains(&name.as_str())) else { break };
+                        (list, filtered) = (inner, true);
+                    }
+                    self.whole_table(list, &used, filtered);
+                }
                 let op = match &f.k {
                     ExprKind::Builtin { name, .. } => Some(name.as_str()),
                     _ => None,
@@ -830,7 +943,7 @@ impl Linter<'_> {
 pub fn lint_term(name: &str, d: &TermDef, is_test: bool, env: &LintEnv) -> Vec<Finding> {
     let matches = if env.never.is_empty() { vec![] } else { cover::matches_in(&d.body) };
     let never = env.never.iter().filter_map(|&(m, arm)| Some((*matches.get(m)?, arm))).collect();
-    let mut l = Linter { out: vec![], never, lines: env.source.map(Lines::new), env, d, is_test };
+    let mut l = Linter { out: vec![], whole: HashSet::new(), never, lines: env.source.map(Lines::new), env, d, is_test };
     let ds = d.spans.clone();
 
     // A canonical impl is named after its trait and type (`Show.User`), not written by hand.

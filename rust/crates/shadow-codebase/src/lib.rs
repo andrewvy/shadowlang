@@ -32,8 +32,8 @@ pub use edit::{EditRequest, EditResult, Edited, Hole, LibChange, PatchObj, Patch
 pub use env::{Env, EnvBase, NsNames, Pend, PendTable, Pending, PendingTables, table_type};
 pub use friends::{Friends, Opaque};
 pub use index::Kind;
-pub use names::{Called, Naming, TableNames, Written, WrittenNames, grant_form};
-pub use queries::{HISTORY_WALK, Listed, Logged, NameHistory, NameVersion, bundle_key};
+pub use names::{Called, Naming, TableNames, Written, WrittenNames, grant_form, hash_in};
+pub use queries::{HISTORY_WALK, Listed, Logged, NameHistory, NameVersion, Tests, bundle_key};
 pub use release::CheckPins;
 pub use reread::{Mismatch, Misread, printable};
 pub use shelf::Shelf;
@@ -50,6 +50,7 @@ use shadow_lang::core::{direct_deps, is_builtin_typedef, unknown_builtin, walk_e
 use shadow_lang::typecheck::check_goes_on;
 use shadow_store::ObjectStore;
 use shadow_store::recent::{Share, Shared};
+use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
@@ -87,6 +88,17 @@ impl NsMap {
     /// matters to whoever edits it, and nobody edits a release.
     pub fn for_release(&self) -> NsMap {
         NsMap { names: self.names.clone(), friends: self.friends.clone(), ..NsMap::default() }
+    }
+
+    /// A digest of all that it says, and the order it says it in.
+    pub fn digest(&self) -> String {
+        let all = serde_json::to_vec(&(&*self.names, &self.friends, &self.written, &self.alias));
+        shadow_core::hash::digest_bytes(&all.expect("text always writes"))
+    }
+
+    /// About how much memory its names take.
+    pub fn bytes(&self) -> usize {
+        self.names.iter().map(|(n, h)| 2 * (n.len() + h.len() + 6)).sum()
     }
 
     /// Every name that holds `hash`: definitions with the same body share one.
@@ -387,6 +399,12 @@ const NAMESPACES_BYTES: usize = 32 << 20;
 
 static NAMESPACES: LazyLock<Shared<NsMap>> = LazyLock::new(|| Shared::new(NAMESPACES_BYTES));
 
+/// How much of what codebases worked out last ([`Codebase::known`]) is held for all of them, in
+/// bytes.
+const WORKED_OUT_BYTES: usize = 32 << 20;
+
+static WORKED_OUT: LazyLock<Shared<Arc<dyn Any + Send + Sync>>> = LazyLock::new(|| Shared::new(WORKED_OUT_BYTES));
+
 pub struct Codebase {
     pub store: Arc<dyn ObjectStore>,
     /// What the process holds for all codebases, to look for things before the store is asked.
@@ -395,6 +413,7 @@ pub struct Codebase {
     /// Stored objects by key, as read or written, for bundles.
     stored: HashMap<String, Arc<StoredDef>>,
     namespaces: Share<NsMap>,
+    worked_out: Share<Arc<dyn Any + Send + Sync>>,
     /// Content-addressed writes not sent yet.
     unsent: Vec<(String, String)>,
     /// The library that the branch being edited is (`shadow lib name`): its tables are made under
@@ -413,22 +432,12 @@ pub struct Codebase {
     /// Loaded definitions whose whole closure is loaded too (`preload`). Nothing is ever
     /// unloaded, so what is here needs no second look.
     whole: HashSet<String>,
-    /// The last merges previewed, newest last: what was asked, and the answer.
-    previews: Vec<(PreviewOf, Preview)>,
-    /// The changes that a branch has at a head patch, for the last few asked about, newest last.
-    had: Vec<(String, Arc<HashSet<String>>)>,
-    /// What `unread` found the last few times, newest last.
-    unread: Vec<reread::Unread>,
-    /// What holds pins against their releases, and those that it found nothing wrong with.
+    /// What holds pins against their releases.
     check_pins: Option<CheckPins>,
-    right_pins: HashSet<String>,
     /// The time that changes are made at. Clocks differ, and one can give two changes the same
     /// time, so nothing but the order of independent changes goes by it.
     pub clock: fn() -> String,
 }
-
-/// What a preview depends on: the target's names, its head patch, and what would come in.
-type PreviewOf = (String, Option<String>, Vec<String>);
 
 impl Codebase {
     pub fn new(store: Arc<dyn ObjectStore>) -> Codebase {
@@ -438,6 +447,7 @@ impl Codebase {
             defs: HashMap::new(),
             stored: HashMap::new(),
             namespaces: Share::of(&NAMESPACES),
+            worked_out: Share::of(&WORKED_OUT),
             unsent: Vec::new(),
             library: None,
             doc_cache: HashMap::new(),
@@ -446,15 +456,22 @@ impl Codebase {
             index_dir: None,
             typed: HashSet::new(),
             whole: HashSet::new(),
-            previews: Vec::new(),
-            had: Vec::new(),
-            unread: Vec::new(),
             check_pins: None,
-            right_pins: HashSet::new(),
             clock: edit::iso_now,
         };
         cb.defs.extend(BUILT_IN_TYPES.iter().cloned());
         cb
+    }
+
+    /// What was worked out before as the answer to `key`, if it is still in memory. A key says all
+    /// that the answer depends on, by hash, so it is never out of date.
+    pub fn known<T: Send + Sync + 'static>(&self, key: &str) -> Option<Arc<T>> {
+        self.worked_out.get(key)?.downcast().ok()
+    }
+
+    /// Have [`Codebase::known`] find this, while there is room. `bytes`: about how much it takes.
+    pub fn remember<T: Send + Sync + 'static>(&self, key: &str, it: Arc<T>, bytes: usize) {
+        self.worked_out.put(key, it, key.len() + bytes);
     }
 
     // ---------- storage ----------
@@ -779,8 +796,7 @@ impl Codebase {
     }
 
     pub async fn load_ns(&mut self, names: &NsMap) -> CbResult<()> {
-        let hs: Vec<String> = names.values().cloned().collect();
-        self.preload(hs).await
+        self.preload(names.values()).await
     }
 
     /// Load what an [`Env`] of `ns` looks at, other than the code that is checked.

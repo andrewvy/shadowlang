@@ -10,7 +10,9 @@ mod hubaccount;
 mod hubcli;
 mod hublink;
 mod hubmigrate;
+mod joining;
 mod libcli;
+mod machines;
 mod rehash;
 mod requestcli;
 mod servers;
@@ -242,8 +244,14 @@ Hub: projects you share, each with its code, environments and requests on its pa
   shadow hub org create|show <name> | member add|rm <org> <handle> [--role ..] | invite <org> | invite ls|rm
   shadow hub registry public|<org>          the libraries `shadow lib` finds in this folder
   shadow hub bucket set|show|rm <org>/<project> [<bucket address>]
-  shadow hub join <sj_token> --hub <https://hub> [--dir /var/lib/shadow] [--name n] [--systemd]   join this server to an
-                                            environment with a token from its page (install.sh runs this)
+  shadow hub server add [<user@host>] [--env prod] [--project <org>/<project>] [--ssh-key <file>] [--name web1] [--port 8080] [--db ..]
+                    [--data ..] [--config name=value] [--force]   serve an environment on a machine, over SSH or
+                                            with a line to run there. It gets the key of the secrets along
+  shadow hub server ls | server rm <name>   the project's servers and what each one runs
+  shadow hub server update <user@host>      the newest shadow for a server, over SSH
+  shadow hub join <token> --hub <address> [--name web1] [--dir <folder>] [--no-service] [--port 8080] [--db ..]
+                  [--data ..] [--config name=value] [--client-ip-header ..] [--env-key-file f]   serve an environment on
+                                            this machine, with a token from its page: a service, as root with systemd
 
 Running a Hub: the service in front of a store (shadow store is the old name)
   shadow hub serve [--dir <path>] [--port 7070] [--host 127.0.0.1] [--public-url https://..]
@@ -302,6 +310,7 @@ fn help_for(cmd: &str) -> Option<String> {
     (!out.is_empty()).then(|| out.join("\n"))
 }
 
+#[derive(Clone)]
 struct Args {
     pos: Vec<String>,
     flags: HashMap<String, Vec<String>>,
@@ -379,6 +388,7 @@ const SWITCHES: &[&str] = &[
     "hub-store-packs",
     "packs",
     "systemd",
+    "no-service",
     "always",
     "not-initiator",
     "off",
@@ -477,7 +487,7 @@ const USAGE: &[(&str, &[&str], usize)] = &[
     ("find", &["<query>"], 1),
     ("save", &["<file>"], 1),
     ("store", &["serve|token|verify|rehash|upgrade|repack|info"], 1),
-    ("hub", &["login|logout|me|sessions|project|use|open|token|org|registry|bucket|join|serve|check|operator|plan|invite|fly"], 0),
+    ("hub", &["login|logout|me|sessions|project|use|open|token|org|registry|bucket|server|join|serve|check|operator|plan|invite|fly"], 0),
     ("trust", &["init|show|pending|sign|add-key|revoke|env|branch|hub|algorithms"], 1),
     ("agent", &["enroll", "<principal>"], 2),
     ("key", &["use", "<human:you>", "<key handle>"], 3),
@@ -1710,7 +1720,7 @@ async fn secret_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
     }
     let (rec, _) = ws.envs.get(&env).await?.ok_or_else(|| err("missing", format!("no environment {env}")))?;
     let who = ws.identity.clone();
-    let key_path = env_key_path(ws, &env);
+    let key_path = env_key_path(&ws.root, &env);
     adopt_env_key(ws, &rec);
     match sub {
         "keygen" => {
@@ -1744,10 +1754,11 @@ async fn secret_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
                     return Err(e);
                 }
             }
+            let brings = if ws.hub.is_some() { "`shadow hub server add` takes it along" } else { "SHADOW_ENV_KEY or --env-key-file names it to them" };
             out(
                 json,
                 &format!(
-                    "{env}: secrets are sealed to a post-quantum key (X-Wing: X25519 + ML-KEM-768), fingerprint {}\nprivate key: {} (give it to {env}'s servers as SHADOW_ENV_KEY or --env-key-file; it never goes to the store or a Hub)",
+                    "{env}: secrets are sealed to a post-quantum key (X-Wing: X25519 + ML-KEM-768), fingerprint {}\nprivate key: {} ({env}'s servers need it: {brings}. It never goes to the store or a Hub)",
                     sec::key_fingerprint(&public),
                     key_path.display()
                 ),
@@ -1854,8 +1865,8 @@ async fn set_secrets(ws: &mut Workspace, a: &Args, json: bool, env: &str, set: M
 }
 
 /// Where this workspace keeps an environment's private key.
-fn env_key_path(ws: &Workspace, env: &str) -> PathBuf {
-    ws.root.join("env-keys").join(format!("{env}.key"))
+fn env_key_path(root: &std::path::Path, env: &str) -> PathBuf {
+    root.join("env-keys").join(format!("{env}.key"))
 }
 
 /// Where a new private key waits for the environment to name its public half.
@@ -1865,7 +1876,7 @@ fn fresh_key_path(key: &std::path::Path, public: &str) -> PathBuf {
 
 /// The environment names the public half of a key that waited here: from now on it is its key.
 fn adopt_env_key(ws: &Workspace, r: &EnvRecord) {
-    let key = env_key_path(ws, &r.env);
+    let key = env_key_path(&ws.root, &r.env);
     if let Some(public) = shadow_deploy::secrets::env_public_key(r) {
         let _ = std::fs::rename(fresh_key_path(&key, &public), &key);
     }
@@ -2701,7 +2712,7 @@ pub(crate) fn open_db(a: &Args, root: &std::path::Path, env: &str, make: bool) -
     Ok(Some((u.clone(), open_db_url(&u)?)))
 }
 
-fn open_db_url(u: &str) -> R<Box<dyn shadow_db::Database>> {
+pub(crate) fn open_db_url(u: &str) -> R<Box<dyn shadow_db::Database>> {
     let module = std::env::var("SHADOW_DB_DRIVER").ok();
     let pin = std::env::var("SHADOW_DB_DRIVER_SHA256").ok();
     shadow_db::open_database(u, &DB_DRIVERS, module.as_deref(), pin.as_deref())
@@ -2763,7 +2774,15 @@ async fn gc_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
 /// IPv6 socket doesn't take IPv4 as well, so it stays on IPv4 there.
 const DEFAULT_HOST: &str = if cfg!(windows) { "0.0.0.0" } else { "::" };
 
+/// The port that `shadow serve` takes when nobody names one.
+const FIRST_PORT: u16 = 8080;
+
+fn port_flag(a: &Args) -> R<Option<u16>> {
+    a.flag("port").map(|p| p.parse().map_err(|_| err("usage", format!("`--port {p}`: a port is a number up to 65535")))).transpose()
+}
+
 async fn serve_command(ws: &mut Workspace, a: &Args) -> R<u8> {
+    let a = &flags::with_variables(a, &flags::of_serve(), workspace::env_var);
     let (cert, key) = (a.flag("tls-cert"), a.flag("tls-key"));
     if cert.is_some() != key.is_some() {
         return Err(err("usage", "HTTP/2 needs both --tls-cert <cert.pem> and --tls-key <key.pem>"));
@@ -2773,12 +2792,13 @@ async fn serve_command(ws: &mut Workspace, a: &Args) -> R<u8> {
         _ => None,
     };
     let https = tls.is_some();
-    let port: u16 = a.flag("port").and_then(|p| p.parse().ok()).unwrap_or(8080);
+    let port = port_flag(a)?.unwrap_or(FIRST_PORT);
     let env = a.pos.get(1).map(String::as_str).unwrap_or(DEV_ENV).to_string();
     // Typed tables in a SQL database (--db, SHADOW_DB or SQLite in the data folder), through a
     // driver built into this binary.
     let db_url = db_url(a, &ws.root, &env, true)?;
     let db = db_url.as_deref().map(open_db_url).transpose()?;
+    let shared = db.as_ref().is_some_and(|d| d.engine() != "sqlite");
     // With a data store (SHADOW_DATA or --data), the app keeps each verified version there and keeps
     // serving, and can start, while the Hub is down. Events and files live there too (and the tables' SQLite, when the folder is one).
     let data = a.flag("data").map(str::to_string).or_else(|| std::env::var("SHADOW_DATA").ok()).filter(|d| !d.is_empty());
@@ -2813,6 +2833,8 @@ async fn serve_command(ws: &mut Workspace, a: &Args) -> R<u8> {
     if fresh.envs.get(&env).await?.is_none() {
         return Err(err("missing", format!("no environment {env}")));
     }
+    // Now, and not when it stops: that may be the machine's power.
+    remember_trust_root(&mut fresh).await;
     // The server gets its own codebase and environments over the same store.
     let cb = shadow_codebase::Codebase::new(fresh.store.clone());
     // Behind a hub (and reading it directly, not through a kept copy), follow its watch stream.
@@ -2821,10 +2843,12 @@ async fn serve_command(ws: &mut Workspace, a: &Args) -> R<u8> {
     let config = shadow_runtime::handlers::config_from(std::env::vars(), a.all("config")).map_err(|e| err("usage", e))?;
     // The environment's private key, which opens its secrets: from a file or SHADOW_ENV_KEY,
     // never a flag's value (it would show in the process list).
-    let env_key = match a.flag("env-key-file") {
-        Some(f) => Some(std::fs::read_to_string(f).map_err(|e| err("usage", format!("--env-key-file {f}: {e}")))?.trim().to_string()),
-        None => std::env::var("SHADOW_ENV_KEY").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
-    };
+    let named = a.flag("env-key-file").map(PathBuf::from);
+    if let Some(f) = &named {
+        std::fs::read_to_string(f).map_err(|e| err("usage", format!("--env-key-file {}: {e}", f.display())))?;
+    }
+    let env_key = workspace::env_var("SHADOW_ENV_KEY").map(|k| k.trim().to_string()).filter(|_| named.is_none());
+    let env_key_file = Some(named.unwrap_or_else(|| env_key_path(&ws.root, &env)));
     let mut opts = shadow_server::ServeOptions {
         host: a.flag("host").unwrap_or(DEFAULT_HOST).to_string(),
         port,
@@ -2835,6 +2859,7 @@ async fn serve_command(ws: &mut Workspace, a: &Args) -> R<u8> {
         client_ip_header,
         config,
         env_key,
+        env_key_file,
         ..Default::default()
     };
     // Behind a proxy on this machine that browsers reach over HTTPS (the Hub in front of its
@@ -2845,7 +2870,7 @@ async fn serve_command(ws: &mut Workspace, a: &Args) -> R<u8> {
         hub,
         host: hubaccount::server_name(None),
         at: opts.config.get("publicUrl").cloned(),
-        shared: db_url.as_deref().is_some_and(|u| !u.starts_with("sqlite:")),
+        shared,
     });
     if a.on("no-background") {
         opts.background_ms = 0;
@@ -3451,7 +3476,7 @@ mod tests {
         let env = help_for("env").unwrap();
         assert!(env.contains("shadow env create") && env.contains("shadow env rm") && !env.contains("shadow secret"), "{env}");
         let hub = help_for("hub").unwrap();
-        assert!(hub.contains("shadow hub login") && hub.contains("shadow hub use") && !hub.contains("shadow hub serve"), "{hub}");
+        assert!(hub.contains("shadow hub login") && hub.contains("shadow hub use") && !hub.contains("shadow serve"), "{hub}");
         assert_eq!(help_for("nothing"), None);
         for c in crate::commands() {
             assert!(help_for(&c).is_some(), "`shadow help all` leaves out `shadow {c}`");

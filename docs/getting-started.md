@@ -797,7 +797,7 @@ Every lint has a level: `allow` (off), `warn`, or `deny` (the patch is rejected)
 | Group | Default | What it catches |
 |---|---|---|
 | `correctness` | deny | code that is almost certainly wrong, such as `a.day == a.day` (`eq_op`) |
-| `suspicious` | warn | unused parameters, bindings and effects, unreachable match arms, statements with no effect, `if` with two equal branches |
+| `suspicious` | warn | unused parameters, bindings and effects, unreachable match arms, statements with no effect, `if` with two equal branches, a whole table read for some of its rows |
 | `style` | warn | names in the wrong case, `let x = e; x`, `fn(n: Int) => f(n)` where `f` would do |
 | `complexity` | warn | `ok == true`, `if c { true } else { false }` |
 | `pedantic` | allow | stricter rules you turn on yourself, such as `shadowed_name` |
@@ -873,7 +873,7 @@ curl localhost:8080/notes/2                            # no note 2
 
 `:id` in a route becomes the function's first argument, and the body of a POST becomes the last one. Each response carries `x-shadow-ns` and `x-shadow-hash` headers saying exactly which version answered.
 
-`shadow serve` listens on every address the machine has, IPv6 and IPv4, so other machines on your network can reach it too. On a machine with no IPv6 it falls back to IPv4 (`0.0.0.0`) by itself, and on Windows it always uses IPv4. Pass `--host 127.0.0.1` to keep it to this machine. `GET /.well-known/shadow/health` says which version is being served (`{"env":"prod","ns":"sh1_...","seq":1,"status":"serving #e99a7e9e2d",...}`), and answers `503` until there is one, so it is the path to give a load balancer's health check.
+`shadow serve` listens on every address the machine has, IPv6 and IPv4, so other machines on your network can reach it too. On a machine with no IPv6 it falls back to IPv4 (`0.0.0.0`) by itself, and on Windows it always uses IPv4. Pass `--host 127.0.0.1` to keep it to this machine. `GET /.well-known/shadow/health` says which version is being served (`{"env":"prod","ns":"sh1_...","seq":1,"stays":null,"status":"serving #e99a7e9e2d",...}`), and answers `503` until there is one, so it is the path to give a load balancer's health check. `stays` names what keeps it from a newer version: `"update"` (its `shadow` is too old for it), `"tables"` (they couldn't be changed) or `"secrets"` (it can't open them).
 
 Now change the missing-note message. Save this as `notes-get.shd`:
 
@@ -1231,6 +1231,30 @@ Table operations use the `Db` effect, so the same grants apply. `Table.get`, `pu
 - `Table.insert` only creates. If two requests insert the same key at the same moment, exactly one gets `true`.
 - `Table.update` and `Table.swap` only write if the row is still what they read, so concurrent updates never lose a write. A counter bumped by 20 requests at once ends at 20.
 
+**Some of the rows.** `todos.open` loads the whole table and keeps some of it. That is fine for a few hundred rows. For more, have the database look: with the library `shadowlang/db` you write a query, and only the rows that it finds are loaded.
+
+```sh
+shadow lib add shadowlang/db
+```
+
+```shadow
+type Search = { q: Option<Text> }
+
+/// The first twenty open todos with this in the title, by title.
+fn todos.search(search: Query<Search>): List<Todo> / {Db} {
+  db.from(todos)
+    |> db.where(db.eq(.done, false))
+    |> db.where(db.contains(.title, Option.withDefault(search.value.q, "")))
+    |> db.orderBy(db.asc(.title))
+    |> db.limit(20)
+    |> db.all
+}
+```
+
+`.title` names a field of the row, and the checker knows its type, so `db.eq(.done, "no")` is an error. Several `db.where` must all hold; `db.or` and `db.not` make other conditions. In place of `db.all`, `db.first` gives one row or `None`, `db.count` how many there are, and `db.page` a page and where the next one starts. `shadow doc db` has the rest. For a row whose key you know, `Table.get` is quicker still.
+
+Once the library is there, `shadow edit` warns about code that loads a whole table to use some of its rows (`whole_table`, section 8).
+
 **Several rows at once.** Those change one row each. When what you write depends on other rows, or several changes belong together, put it all in one **transaction** ([`examples/tutorial/17-transactions.shd`](../examples/tutorial/17-transactions.shd)):
 
 ```shadow
@@ -1530,7 +1554,7 @@ fn bump(key: Text): Int / {Objects} {
 
 **Sealed secrets.** `Seal.seal(context, secret)` encrypts a `Secret<Text>` under the server's master key (AES-256-GCM, with `context` as additional data: say what the secret is for, such as `"backups\n" ++ name`), and `Seal.open(context, sealed)` gives it back as a `Secret<Text>`, or `Err` for another context, another key or damage. The master key is 32 bytes, base64, in `SHADOW_MASTER_KEY` (`SHADOW_HUB_MASTER_KEY` is the same setting under its older name), else in the file `shadow serve --master-key-file <path>` names (made on first use). Every machine of an app needs the same key. Tests use a fixed test key. That sealed text is how to keep a secret: a `Secret` itself can't be in a table's row, nor in what a job, a workflow or a signal carries, since those are written down as they are. A secret stays a `Secret`: `Secret.pick(s, name)` picks a field out of sealed JSON and the answer is secret too, `Secret.equals(s, text)` compares in constant time, and only `declassify` (the `Declassify` grant) lets the program see one. `Secret.map(s, f)` works inside a secret with your own pure function, so it performs `Declassify` too: the function sees the value, and a mapped first letter compared with `Secret.equals` would read the secret one letter at a time.
 
-**API keys and other secrets for an environment.** An API key is set on the environment, not in code: `shadow secret keygen prod` gives `prod` a post-quantum key pair (X-Wing: X25519 + ML-KEM-768), whose private half goes only to prod's servers (`SHADOW_ENV_KEY`, or `shadow serve prod --env-key-file <path>`). `shadow secret set prod stripeKey --for https://api.stripe.com` asks for the value without showing it (or takes it from a file: `< key.txt`), seals it on your machine to that key and stores only ciphertext, so neither the store nor the Hub can read it, and the signed environment record pins which ciphertext is current. `--for` says where the key may go: one or more origins, or `signing`. In code, `Secrets.get("stripeKey")` is a `Secret<Text>` that holds only the name: `Http.read(Stripe, Request.get("/v1/balance") |> Request.withAuth(Auth.bearer(Secrets.get("stripeKey"))))` sends it as `Authorization: Bearer` (`Auth.basic`, `Auth.header` and `Auth.query` for other APIs), and the server puts the value in only if the request goes to an origin the secret is for (and never follows a redirect). `Secrets.hmac("sha256", key, bytes)` signs and `Secrets.matches(key, text)` compares in constant time, for secrets set `--for signing`; `Secrets.deriveHmac` derives a key from one without reading it, for signing schemes such as AWS Signature Version 4. The program can't map, seal or store such a secret, and reading the value takes `declassify`, so the environment must grant the irreversible `Declassify`. Servers pick up a new value within a second, without a restart, and keep the ciphertexts beside their kept copy of the record. `shadow secret ls prod` and `shadow env show prod` list names, where each may go and who set it, never values. On a strict environment a change to a secret needs an approval like a code change does, and the approval covers exactly the ciphertext it was asked for. If you didn't wait for it, `shadow env finish prod <request>` writes it once it is approved. In tests each secret is a placeholder named for it.
+**API keys and other secrets for an environment.** An API key is set on the environment, not in code: `shadow secret keygen prod` gives `prod` a post-quantum key pair (X-Wing: X25519 + ML-KEM-768), whose private half goes only to prod's servers. It is in `.shadow/env-keys/prod.key`, where `shadow serve prod` finds it and `shadow hub server add` takes it from (`SHADOW_ENV_KEY` holds it, or `--env-key-file <path>` names it, where that is easier). `shadow secret set prod stripeKey --for https://api.stripe.com` asks for the value without showing it (or takes it from a file: `< key.txt`), seals it on your machine to that key and stores only ciphertext, so neither the store nor the Hub can read it, and the signed environment record pins which ciphertext is current. `--for` says where the key may go: one or more origins, or `signing`. In code, `Secrets.get("stripeKey")` is a `Secret<Text>` that holds only the name: `Http.read(Stripe, Request.get("/v1/balance") |> Request.withAuth(Auth.bearer(Secrets.get("stripeKey"))))` sends it as `Authorization: Bearer` (`Auth.basic`, `Auth.header` and `Auth.query` for other APIs), and the server puts the value in only if the request goes to an origin the secret is for (and never follows a redirect). `Secrets.hmac("sha256", key, bytes)` signs and `Secrets.matches(key, text)` compares in constant time, for secrets set `--for signing`; `Secrets.deriveHmac` derives a key from one without reading it, for signing schemes such as AWS Signature Version 4. The program can't map, seal or store such a secret, and reading the value takes `declassify`, so the environment must grant the irreversible `Declassify`. Servers pick up a new value within a second, without a restart, and keep the ciphertexts beside their kept copy of the record. `shadow secret ls prod` and `shadow env show prod` list names, where each may go and who set it, never values. On a strict environment a change to a secret needs an approval like a code change does, and the approval covers exactly the ciphertext it was asked for. If you didn't wait for it, `shadow env finish prod <request>` writes it once it is approved. In tests each secret is a placeholder named for it.
 
 **Keys and signatures.** `Signing.newKey()` (effect `Random`) makes a hybrid key, Ed25519 and ML-DSA-65 together, kept as a `Secret<Text>` (PEM text), which `Seal.seal` can store. `Signing.publicKey(key)` answers `ed25519+mldsa65:<base64url>.<base64url>`, `Signing.sign(key, bytes)` a signature with both parts (`<ed25519>.<mldsa65>`, base64url), and `Signing.verify(publicKey, bytes, sig)` checks it, true only if both parts check. Ed25519-only keys made before (`ed25519:<base64url>`) still sign and verify. `Signing.sshsig(key, bytes, namespace)` signs as an SSHSIG with the key's Ed25519 half, since SSH signatures have no post-quantum form yet, which `Sshsig.verify(sig, bytes, namespace, publicKeyLine)` checks (answering the key id). The key never leaves its `Secret`. What is signed is usually canonical JSON: `Json.canonical(j)` is exactly what hashes and signatures are computed over, and `Json.without(j, field)` drops one field. `Hash.of(j)` is the content hash this build writes (`sh1_...`); check a stored hash with `Hash.matches(h, j)`, which uses the version `h` names, never by comparing it with `Hash.of`.
 
@@ -1608,7 +1632,7 @@ A function that shows whatever has a look says so with a bound, as in `fn box<t:
 | `<section live-src="/entries" live-events="/events" live-topic="guestbook">` | Reloads the section's content from `live-src` whenever the event stream at `live-events` sends an event on one of the topics (space separated). An element that is loading has `aria-busy`. |
 | `<div live-src="/entries/older" live-when="seen">` | Loads the section's content once, shortly before it scrolls into view: for the parts of a long page. What it holds until then (a link to the same content, say) is what a reader without the script keeps. |
 | `<div live-src="/steps" live-when="back">` | Loads the section's content again whenever the reader comes back to the window, unless they are typing in it: for what they changed elsewhere, such as in a terminal. |
-| `<div live-src="/build/7" live-when="every 2s">` | Loads the section's content again every 2 seconds while the page is on the screen: for what is still going on and sends no events. What an answer doesn't change stays as it is, with the reader's focus and what they typed. An answer with the header `x-live: last` is the last one: `Response.withHeader(Response.html(200, done), "x-live", "last")`. |
+| `<div live-src="/build/7" live-when="every 2s">` | Loads the section's content again every 2 seconds while the page is on the screen: for what is still going on and sends no events. What an answer doesn't change stays as it is, with the reader's focus and what they typed. An answer with the header `x-live: last` ends that, as `Response.withHeader(Response.html(200, done), "x-live", "last")` does: from then on the content is loaded when the reader comes back to the window. |
 | `<nav live-spy>` | A list of links to parts of the page (`#intro`): the link of the part being read has `aria-current="location"`, for the stylesheet to mark, and a list with a scrollbar of its own keeps it in view. In a list of links to other pages, the one you mark with `aria-current="page"` is in view as the page opens. |
 | `live-refresh="entries count"` | On a form: after a 2xx answer, loads the elements with these ids again from their `live-src`, instead of the page. The form is emptied, and the `dialog` or `popover` it is in closes. |
 | `live-show="new-token"` | On a form: after a 2xx answer, shows the element with this id (give it `hidden`) instead of loading the page again. Each element in it with `live-value="token"` holds the answer's `token`, as text. For what is shown once and belongs in no address, such as a new key. Works together with `live-refresh`. |
@@ -2090,6 +2114,35 @@ staged route changes (live at the next promote, which needs a human's approval):
 
 Nothing that `prod` serves has changed yet. `shadow env show prod` lists the route as staged. The next `shadow promote prod` runs the tests, works out the new route's effects, and waits for your approval (`new routes: GET /stats`). Pointing a route at a different function works the same way. Removing a route is staged as well. A rollback puts back exactly the routes that were served before.
 
+### Servers: where your app runs
+
+A Hub decides which version each environment is on. The app itself runs on machines of yours: a virtual machine of any cloud, or a computer under your desk. This turns one into a server of `prod`, over SSH:
+
+```sh
+shadow hub server add root@203.0.113.7 --env prod
+```
+
+```
+prod of morgan/notes on root@203.0.113.7
+✓ Joined morgan/notes as web1, a server of prod
+✓ web1 runs #c2b96391f0 at http://203.0.113.7:8080
+
+  Options  /var/lib/shadow/morgan/notes/prod/env, then systemctl restart shadow-notes-prod
+  Data     /var/lib/shadow/morgan/notes/prod/data
+  Log      journalctl -fu shadow-notes-prod
+
+✓ http://203.0.113.7:8080 answers from here
+```
+
+From now on it follows `prod`: what you promote runs there a second later, and a rollback as well. Without a machine's name, `shadow hub server add` prints a line that you run there yourself, as "Add a server" on the environment's page does. That line works once, for 15 minutes.
+
+- **What it needs.** Linux on x86-64, and a way out to the Hub and to GitHub. Where systemd runs, the server is a service that starts with the machine. Anywhere else, in a container for example, it serves until it is stopped, and the same line starts it again.
+- **Options.** `--port`, `--db`, `--data` and `--config name=value` mean what they mean for `shadow serve`. The server keeps them as variables in its `env` file, so a restart is all it takes to change one.
+- **HTTPS.** Have a web server in front that looks after certificates, such as [Caddy](https://caddyserver.com): `caddy reverse-proxy --from app.example.com --to :8080`. Add the server with `--config publicUrl=https://app.example.com`, the address that everyone gets to see, and with `--client-ip-header x-forwarded-for`, which has the visitor's.
+- **Secrets.** If `prod` has some, the key that opens them goes along from this folder. If it isn't here, the server asks for it.
+- **More than one.** Servers of one environment share their rows and their job queue in a Postgres, and uploaded files in a bucket: add each with the same `--db` and `--data` (see below).
+- **Later.** `shadow hub server ls` lists the servers with the version that each one runs, `shadow hub server update root@web1` brings one's `shadow` up to date, and `shadow hub server rm web1` ends its access.
+
 ### Where your app's data lives
 
 A Hub holds your code, your environment records, approvals and the trust log. It never holds your app's data. Rows, events, files and the job queue live with the servers that run the app, on the machine's own disk unless you say otherwise: `shadow serve prod` keeps rows, events and the job queue in a SQLite database, `.shadow/data/prod/app.db`, and uploaded files beside it, in the folder it runs from.
@@ -2106,7 +2159,7 @@ SQLite serves one machine. To run several servers for one environment, point the
 
 The same store also keeps a copy of each version the server verifies: the signed environment record, the trust log and the code it serves. So a request never waits on the Hub. While the Hub is down, running servers keep serving, a machine that restarts or a new one starts from the kept copy, and the Hub is asked again at most once a second. The health check then adds `"hub": {"reachable": false, "downSince": "..."}`, and its status says `Hub unreachable since ...`.
 
-A server that follows a Hub tells it which version it runs. `shadow env show prod` lists prod's servers, and `shadow promote prod` waits until they are on the new version:
+A server that follows a Hub tells it which version it runs. `shadow promote prod` waits until all of them are on the new one, and names those that stay behind:
 
 ```
 promoted: prod now serves #c2b96391f0
@@ -2994,6 +3047,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Secrets | `shadow secret keygen env`, `shadow secret set env name --for https://api.example` (or `--for signing`; type the value when asked, or give a file: `< key.txt`), `shadow secret ls env`, `shadow secret rm env name` |
 | Strict environments | `shadow hub serve`, `shadow trust init --human human:you --key <key>`, `shadow trust env env --strict [--approve widening] [--writes table]`, `shadow trust hub`, `shadow trust show`, `shadow hub token <who> --env dev` |
 | Shadow Hub | `shadow hub login <address>`, `shadow hub`, `shadow hub project create [<org>/<name>]`, `shadow hub project ls`, `shadow hub use <org>/<name>`, `shadow hub open`, `shadow hub token create <agent:name>`, `shadow hub logout`; in a browser: `/signup`, `/signin`, `/account`, `/<org>`, `/<org>/<project>` (environments, promotions, tokens, trust), `/<org>/<project>/code`, `/search` |
+| Servers | `shadow hub server add [<user@host>] [--env prod]` (over SSH, or a line to run there), `shadow hub server ls`, `shadow hub server update <user@host>`, `shadow hub server rm <name>`, `shadow hub join <token> --hub <address>` on the machine itself |
 | Libraries | `shadow lib ls`, `shadow lib add owner/name [--allow "Log"]`, `shadow lib show std`, `shadow lib diff/upgrade/remove alias`, `shadow lib test alias`, `shadow lib verify`, `shadow lib publish owner/name 1.0.0`, `shadow lib propose owner/name 1.0.0`, `shadow lib proposed`, `shadow lib handover owner/name`, `shadow lib search` (registry from `SHADOW_REGISTRY` or `--registry`; `shadowlang/*` needs none) |
 | Agents | `shadow mcp` |
 

@@ -337,7 +337,13 @@ impl StdRelease {
 
 /// Run a build on a thread of its own with room on its stack: building std runs the checker
 /// over all of it (and over every doc example), and callers may be on small-stack threads (a
-/// server's evaluation threads).
+/// server's evaluation threads). WebAssembly has one thread, whose stack was sized for this.
+#[cfg(target_family = "wasm")]
+async fn on_big_stack<T: Send + 'static, F: std::future::Future<Output = Result<T>>>(_name: &str, f: impl FnOnce() -> F + Send + 'static) -> Result<T> {
+    Box::pin(f()).await
+}
+
+#[cfg(not(target_family = "wasm"))]
 async fn on_big_stack<T: Send + 'static, F: std::future::Future<Output = Result<T>>>(name: &str, f: impl FnOnce() -> F + Send + 'static) -> Result<T> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()

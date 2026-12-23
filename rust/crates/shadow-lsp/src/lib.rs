@@ -50,6 +50,7 @@ where
     server::serve(&mut server, input, output).await
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// `shadow lsp`: the language server on stdin and stdout.
 pub async fn run_stdio(ws: LspWorkspace, notice: Option<String>) -> std::io::Result<()> {
     run(ws, notice, tokio::io::stdin(), tokio::io::stdout()).await

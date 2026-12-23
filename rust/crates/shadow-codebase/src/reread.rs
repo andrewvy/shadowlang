@@ -12,23 +12,21 @@ use crate::env::impl_key;
 use crate::names::{Called, Naming, Written};
 use crate::{CbResult, Codebase, EditRequest, NsMap, err, is_store_err, key_of, libs_of};
 use indexmap::{IndexMap, IndexSet};
-use serde_json::Value;
+use serde_json::{Value, json};
 use shadow_core::ast::Def;
 use shadow_core::error::ShadowError;
-use shadow_core::hash::{current_version, split_hash, utf16_cmp};
+use shadow_core::hash::{current_version, hash_of, split_hash, utf16_cmp};
 use shadow_core::short_hash;
 use shadow_lang::core::is_builtin_typedef;
 use shadow_lang::lint::{GROUPS, Level, LintConfig};
 use shadow_lang::typecheck::has_to_agree;
 use shadow_lang::{is_name, parse_program_imports};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// How often [`Codebase::unread`] saves code again before it gives up on the rest. Code that edits
 /// saved takes one round, and a few more where it was left on older versions.
 const ROUNDS: usize = 60;
-
-/// Answers of [`Codebase::unread`] kept in memory. A promote asks the same more than once.
-const MAX_UNREAD: usize = 4;
 
 /// A name that holds something else than its text gives.
 #[derive(Debug, Clone, PartialEq)]
@@ -68,13 +66,6 @@ impl std::fmt::Display for Misread {
 /// A name that was not read from code can hold what a terminal acts on, so that is written out.
 pub fn printable(name: &str) -> String {
     name.chars().flat_map(|c| if c.is_control() { c.escape_default().collect() } else { vec![c] }).collect()
-}
-
-/// An answer of [`Codebase::unread`], with what it was asked.
-pub(crate) struct Unread {
-    ns: NsMap,
-    among: IndexSet<String>,
-    found: Vec<Misread>,
 }
 
 /// Definitions, each with the name that its text has.
@@ -119,14 +110,14 @@ impl Codebase {
     /// or that was saved before an impl it would go by now. So what has no name is given one, and
     /// what comes out as another definition is looked at again with what it was saved with.
     pub async fn unread(&mut self, ns: &NsMap, among: &IndexSet<String>) -> CbResult<Vec<Misread>> {
-        if let Some(before) = self.unread.iter().find(|u| (&u.ns, &u.among) == (ns, among)) {
-            return Ok(before.found.clone());
+        let among_all: Vec<&String> = among.iter().collect();
+        let key = hash_of(&json!(["unread", current_version(), ns.digest(), among_all]));
+        if let Some(found) = self.known::<Vec<Misread>>(&key) {
+            return Ok(found.to_vec());
         }
         let found = self.find_unread(ns, among).await?;
-        if self.unread.len() == MAX_UNREAD {
-            self.unread.remove(0);
-        }
-        self.unread.push(Unread { ns: ns.clone(), among: among.clone(), found: found.clone() });
+        let bytes = found.iter().map(|m| 2 * m.to_string().len()).sum();
+        self.remember(&key, Arc::new(found.clone()), bytes);
         Ok(found)
     }
 

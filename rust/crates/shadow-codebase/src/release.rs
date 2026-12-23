@@ -23,7 +23,9 @@ impl Codebase {
     /// What is wrong with each of these pins, given by their hashes, if anything: a pin says who
     /// signed a library and what its code is, which nothing but the release can bear out.
     pub async fn wrong_pins(&mut self, pins: &[String]) -> CbResult<Vec<Option<String>>> {
-        let new: Vec<usize> = (0..pins.len()).filter(|i| !self.right_pins.contains(&pins[*i])).collect();
+        // A pin that is right stays right, wherever it is.
+        let right = |h: &String| format!("right pin {h}");
+        let new: Vec<usize> = (0..pins.len()).filter(|i| self.known::<()>(&right(&pins[*i])).is_none()).collect();
         let mut defs = vec![];
         for i in &new {
             match &*self.get_def(&pins[*i]).await? {
@@ -38,7 +40,7 @@ impl Codebase {
         let mut out = vec![None; pins.len()];
         for (i, wrong) in new.into_iter().zip(said) {
             if wrong.is_none() {
-                self.right_pins.insert(pins[i].clone());
+                self.remember(&right(&pins[i]), Arc::new(()), 0);
             }
             out[i] = wrong;
         }

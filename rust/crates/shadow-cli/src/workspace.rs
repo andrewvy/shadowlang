@@ -254,23 +254,32 @@ pub async fn fill_workspace(ws: &mut Workspace, dev_env: bool, std_lib: bool) ->
 /// Effects `init` does not grant `dev` by default (see above).
 const NEWER_EFFECTS: &[&str] = &["Config", "RateLimit", "CodeStore", "Objects", "Seal", "Secrets", "Workflows", "Durable"];
 
-/// Remember the trust root (and Hub key) the first time this workspace sees one.
+/// Remember the trust root (and Hub key) the first time this workspace sees one. A server that ran
+/// for months read its `config.json` long ago, so nothing else in the file is touched.
 pub async fn remember_trust_root(ws: &mut Workspace) {
     let trust = ws.envs.trust().await.ok().flatten();
+    let mut seen = Vec::new();
     if cfg_str(&ws.config, "hubKey").is_none()
         && env_var("SHADOW_HUB_KEY").is_none()
         && let Ok(Some(k)) = ws.envs.hub(trust.as_deref()).await
     {
-        ws.config.insert("hubKey".into(), json!(k));
-        let _ = write_config(&ws.root, &ws.config);
+        seen.push(("hubKey", json!(k)));
     }
-    if cfg_str(&ws.config, "trustRoot").is_some() || env_var("SHADOW_TRUST_ROOT").is_some() {
+    if cfg_str(&ws.config, "trustRoot").is_none()
+        && env_var("SHADOW_TRUST_ROOT").is_none()
+        && let Some(t) = trust
+    {
+        seen.push(("trustRoot", json!(t.root)));
+    }
+    if seen.is_empty() {
         return;
     }
-    if let Some(t) = trust {
-        ws.config.insert("trustRoot".into(), json!(t.root));
-        let _ = write_config(&ws.root, &ws.config);
+    let mut now = read_config(&ws.root);
+    for (k, v) in seen {
+        let v = now.entry(k).or_insert(v).clone();
+        ws.config.insert(k.into(), v);
     }
+    let _ = write_config(&ws.root, &now);
 }
 
 pub fn human_keys(ws: &Workspace) -> Map<String, Value> {

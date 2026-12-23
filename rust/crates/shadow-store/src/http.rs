@@ -8,6 +8,7 @@
 //! `put_pack` sends a pack the Hub checks, stores and indexes. A Hub that says nothing gets
 //! exactly the calls it always got.
 
+pub use crate::encode_component;
 use crate::packed::{FORMAT, FORMAT_KEY, INDEX_KEY};
 use crate::{ObjectStore, PackAccepted, PackSupport, Result, StoreError, StoreInfo};
 use async_trait::async_trait;
@@ -39,19 +40,6 @@ type Says = Box<dyn Fn() -> Option<String> + Send + Sync>;
 /// `at` which address, whether its rows are `shared` with other servers, the `newest` record it has
 /// read, and why it `stays` without that one.
 pub const SERVING: &str = "x-shadow-serving";
-
-/// Percent-encode like JavaScript's encodeURIComponent.
-pub fn encode_component(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
 
 fn enc_key(key: &str) -> String {
     key.split('/').map(encode_component).collect::<Vec<_>>().join("/")
