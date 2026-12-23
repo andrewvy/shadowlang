@@ -295,7 +295,9 @@ async fn two_that_wait_at_once_need_a_signal_each() {
     waits_for(2).await;
     assert_eq!(kv(&fx.store, "paris").await, None);
     assert_eq!(post(&fx.servers[0], &format!("/cast/{run}/bo")).await.1, "true");
-    assert_eq!(until(|| async { kv(&fx.store, "paris").await }).await, "ann and bo");
+    // Either of the two may take the first one.
+    let both = until(|| async { kv(&fx.store, "paris").await }).await;
+    assert!(["ann and bo", "bo and ann"].contains(&&*both), "{both}");
     for s in fx.servers {
         s.stop().await;
     }
