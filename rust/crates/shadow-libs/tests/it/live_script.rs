@@ -48,23 +48,23 @@ async fn translator() -> Loaded {
 
 impl Program<'_> {
     /// With all the code that it reaches.
-    fn json(&self, code: &Loaded) -> Json {
+    fn json(&self, code: &Loaded) -> Result<Json, String> {
         let entries: Vec<_> = self.entries.iter().map(|n| code.ns[*n].clone()).collect();
-        json!({
-            "defs": cores(&*FrozenDefs::of(&code.cb), &entries).unwrap(),
+        Ok(json!({
+            "defs": cores(&*FrozenDefs::of(&code.cb), &entries).map_err(|e| e.text.clone())?,
             "entries": entries,
             "given": [],
             "assets": [],
             "effect": self.effect,
             "builtins": read("live/builtins.js"),
             "page": self.page,
-        })
+        }))
     }
 }
 
 async fn translated(code: &mut Loaded, p: Program<'_>) -> Result<String, String> {
     let translator = translator().await;
-    let program = p.json(code);
+    let program = p.json(code)?;
     let made = translator.runtime(20_000_000_000).call(&translator.ns["toJs"], vec![Value::json(program)]).map_err(|e| e.text.clone()).unwrap();
     match &made {
         Value::Ctor(c) => match (&*c.c, &c.a[0]) {
@@ -315,6 +315,14 @@ async fn what_does_not_run_in_the_browser_is_refused() {
         ("fn go(n: Int): Bool { Option.isSome(Text.toInt(Hash.of(Json.from(n)))) }", "Hash.of does not run in the browser"),
         ("table notes: Table<Text, Text>\nfn go(n: Int): Option<Text> / {Db<notes>} { Table.get(notes, Int.toText(n)) }", "does not run in the browser"),
         ("fn go(n: Int): Unit / {Log} { Log.info(Int.toText(n)) }", "Log.info does not run in the browser"),
+        // JavaScript's `try` takes what `f` fails with, which is for the caller of `quiet`.
+        (
+            "fn quiet<a, e>(f: fn() -> a / {e}, n: Int): Result<a, Text> / {e} { catch(fn() => if n > 100 { Fail.fail(\"big\") } else { f() }) }\nfn go(n: Int): Result<Text, Text> { catch(fn() => match quiet(fn() => if n > 1 { Fail.fail(\"mine\") } else { n }, n) { Ok(x) => \"${x}\", Err(why) => why }) }",
+            "catches failures around a function that it is given",
+        ),
+        ("fn key(): Text @Secret { \"k\" }\nfn go(n: Int): Int { let _ = key(); n }", "gives a @Secret"),
+        ("type Kept = { n: Int, key: Text @Secret }\nfn go(n: Int): Int { Kept { n, key: \"k\" }.n }", "key of Kept is a @Secret"),
+        ("fn go(n: Int): Html<Int> { <p live-src=\"/part\">{n}</p> }", "attribute live-src does nothing in an island"),
     ];
     for (source, why) in cases {
         let mut code = load(&[source]).await;
@@ -367,13 +375,40 @@ fn in_chrome(js: &str, case: serde_json::Value) {
     assert!(out.status.success() && said.trim() == "ok", "{said}");
 }
 
+/// Browsers keep a script for good, so another script has another address. What makes one is part of its address, but for the
+/// Rust side: count up `MAKER` in shadow-runtime/src/island.rs when that is what changed.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_script_has_another_address() {
+    let mut now = serde_json::Map::new();
+    for (name, source) in [("fields", include_str!("live/fields.shd")), ("kinds", include_str!("live/kinds.shd"))] {
+        let (address, script) = script_of(&load(&[source]).await, Value::Int(1)).await;
+        now.insert(name.into(), json!({ "address": address, "sha256": shadow_core::asset::sha256_hex(script.as_bytes()) }));
+    }
+    let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/it/live/scripts.json");
+    let was: Json = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    for (name, is) in &now {
+        let same = was[name]["address"] == is["address"] && was[name]["sha256"] != is["sha256"];
+        assert!(!same, "{name} is another script at the same address: count up MAKER in shadow-runtime/src/island.rs");
+    }
+    let now = Json::Object(now);
+    if std::env::var("LIVE_SCRIPT").is_ok_and(|v| v == "write") {
+        std::fs::write(&file, format!("{}\n", serde_json::to_string_pretty(&now).unwrap())).unwrap();
+    } else {
+        assert!(now == was, "islands have other scripts now, at other addresses. Note them: LIVE_SCRIPT=write cargo test -p shadow-libs --test it live_script");
+    }
+}
+
 /// `live/fields.shd`: typing, waiting for a pause, boxes, lists, rows that move, two islands on one page.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_island_leaves_the_reader_what_is_theirs() {
     let code = load(&[include_str!("live/fields.shd")]).await;
     let (address, script) = script_of(&code, Value::Int(5)).await;
     let Ok(Value::Text(page)) = code.call("t.whole", vec![Value::Int(5)]) else { panic!() };
-    in_chrome("tests/js/fields.cjs", json!({ "csp": shadow_runtime::html::csp(), "code": address, "script": script, "page": &*page }));
+    let kinds = load(&[include_str!("live/kinds.shd")]).await;
+    let (at, does) = script_of(&kinds, Value::Int(0)).await;
+    let Ok(Value::Text(whole)) = kinds.call("t.whole", vec![Value::Int(0)]) else { panic!() };
+    let kinds = json!({ "code": at, "script": does, "page": &*whole });
+    in_chrome("tests/js/fields.cjs", json!({ "csp": shadow_runtime::html::csp(), "code": address, "script": script, "page": &*page, "kinds": kinds }));
 }
 
 /// `live/drawing.shd` draws a random page for each number. What the browser has after some of them, one after the other, is

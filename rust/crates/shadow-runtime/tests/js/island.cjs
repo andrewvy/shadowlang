@@ -49,7 +49,7 @@ const helpers = () => {
         type("1"); const before = document.getElementById("drawn").innerHTML; type("stop"); is("an error", note() + heard() + (document.getElementById("drawn").innerHTML === before), "Something went wrong here.true"); type("ready"); is("after it", note() + heard(), "ready");
         return out.filter(x => x);
       }, start.of, start.html, start.states));
-      errors.push(...p.errors.splice(0).filter(e => !e.startsWith("Error: divided by 0")).map(e => `${at}: ${e}`));
+      errors.push(...p.errors.splice(0).filter(e => !e.startsWith("Error: divided by 0")).map(e => `${start.of}: ${e}`));
     }
   };
   await Promise.all([one(), one(), one()]);

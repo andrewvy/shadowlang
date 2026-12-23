@@ -33,7 +33,7 @@ fn beside<m>(xs: List<Laid<m>>): Bool { List.fold(xs, 0, fn(n: Int, x: Laid<m>) 
 
 fn island.attr<m>(name: Text, value: Option<Text>): Attr<m> / {Page} {
   let n = Text.lower(name);
-  match rules.attr(name) { Some(why) => Page.refuse(why), None => () };
+  match rules.island(name) { Some(why) => Page.refuse(why), None => () };
   Is(n, if rules.links(n) { Option.map(value, rules.link) } else { value })
 }
 
@@ -248,11 +248,14 @@ fn island.start<a, m>(): Isles<a, m> { Isles { parts: [], waits: [] } }
 
 type Asked<m> = { el: Node, tag: Text, take: Take<m>, shows: Bool }
 
+/// `n` and what it is in, from the outermost in `root` on.
+fn within(root: Node, n: Node): List<Node> / {Page} { if Page.same(n, root) { [] } else { match Page.near(n, "parentElement") { Some(p) => List.append(within(root, p), n), None => [] } } }
+
 /// The nearest element that asked for this event, from the event's place up; `still` events don't go up.
-fn askedFor<m>(kids: List<Placed<m>>, path: List<Int>, name: Text, still: Bool): Option<Asked<m>> {
+fn askedFor<m>(kids: List<Placed<m>>, path: List<Node>, name: Text, still: Bool): Option<Asked<m>> / {Page} {
   match std.List.first(path) {
     None => None,
-    Some(i) => match List.get(kids, i) {
+    Some(n) => match std.List.find(kids, fn(p: Placed<m>) => Page.same(p.node, n)) {
       None => None,
       Some(p) => {
         let rest = std.List.drop(path, 1);
@@ -270,12 +273,12 @@ fn valueIn(n: Node): Text / {Page} { if List.contains(["checkbox", "radio"], Pag
 fn note(root: Node, text: Text): Unit / {Page} {
   match noteIn(root) {
     Some(n) => if text == "" { Page.remove(n) } else { Page.setText(n, "textContent", text) },
-    None => if text == "" { () } else { let n = alert("live-note"); Page.setText(n, "textContent", text); Page.insert(root, n, None) },
+    None => if text == "" { () } else { let n = alert("live-note"); Page.keep(n, "note", 1); Page.setText(n, "textContent", text); Page.insert(root, n, None) },
   }
 }
 
 /// What went wrong is said after all else.
-fn noteIn(root: Node): Option<Node> / {Page} { match std.List.last(Page.all(root, "children")) { Some(n) => if has(n, "live-note") { Some(n) } else { None }, None => None } }
+fn noteIn(root: Node): Option<Node> / {Page} { match std.List.last(Page.all(root, "children")) { Some(n) => if Page.kept(n, "note") == 1 { Some(n) } else { None }, None => None } }
 
 /// A message: the model after it, and the page as the view has it then.
 fn turn<a, m>(s: Isles<a, m>, root: Node, msg: m, update: fn(a, m) -> a, view: fn(a) -> List<Laid<m>>): Isles<a, m> / {Page} {
@@ -288,21 +291,28 @@ fn turn<a, m>(s: Isles<a, m>, root: Node, msg: m, update: fn(a, m) -> a, view: f
 }
 
 fn happened<a, m>(s: Isles<a, m>, p: Part<a, m>, e: Event, n: Node, name: Text, update: fn(a, m) -> a, view: fn(a) -> List<Laid<m>>): Isles<a, m> / {Page} {
-  match askedFor(p.kids, Page.path(p.root, n), name, List.contains(["focus", "blur", "mouseenter", "mouseleave"], name)) {
+  match askedFor(p.kids, within(p.root, n), name, List.contains(["focus", "blur", "mouseenter", "mouseleave"], name)) {
     None => s,
     Some(a) => {
       if name == "submit" || name == "click" && List.contains(["a", "button"], a.tag) { Page.prevent(e) } else { () };
-      let said = match a.take {
-        Shows => Err(""),
-        Says(msg) => Ok(msg),
-        Hears(f) => Ok(f(if Text.startsWith(name, "key") { Page.key(e) } else { valueIn(a.el) })),
-        Reads(f) => { let fields = Page.fields(a.el, Page.by(e)); f(Json.object(List.map(fields, fn(x: Field) => x.name), List.map(fields, fn(x: Field) => Json.from(x.value)))) },
-      };
-      match said {
-        Err(why) => { note(p.root, why); s },
-        Ok(msg) => {
-          let wait = Option.withDefault(Option.andThen(Page.attr(a.el, "live-debounce"), Text.toInt), 0);
-          if wait > 0 {
+      let wait = Option.withDefault(Option.andThen(Page.attr(a.el, "live-debounce"), Text.toInt), 0);
+      let mine = fn(w: Late<m>) => Page.same(w.root, p.root);
+      if wait <= 0 && List.contains(["click", "dblclick", "change", "submit"], name) && std.List.any(s.waits, mine) {
+        // What was typed before comes first, and the view may ask for something else then.
+        let first = List.filter(s.waits, mine);
+        each(first, fn(w: Late<m>) => Page.stop(w.id));
+        let t = List.fold(first, Isles { waits: List.filter(s.waits, fn(w: Late<m>) => !mine(w)), ..s }, fn(t: Isles<a, m>, w: Late<m>) => turn(t, w.root, w.msg, update, view));
+        match std.List.find(t.parts, fn(q: Part<a, m>) => Page.same(q.root, p.root)) { Some(q) => happened(t, q, e, n, name, update, view), None => t }
+      } else {
+        let said = match a.take {
+          Shows => Err(""),
+          Says(msg) => Ok(msg),
+          Hears(f) => Ok(f(if Text.startsWith(name, "key") { Page.key(e) } else { valueIn(a.el) })),
+          Reads(f) => { let fields = Page.fields(a.el, Page.by(e)); f(Json.object(List.map(fields, fn(x: Field) => x.name), List.map(fields, fn(x: Field) => Json.from(x.value)))) },
+        };
+        match said {
+          Err(why) => { note(p.root, why); s },
+          Ok(msg) => if wait > 0 {
             let others = List.filter(s.waits, fn(w: Late<m>) => { let same = Page.same(w.el, a.el); if same { Page.stop(w.id) } else { () }; !same });
             Isles { waits: List.append(others, Late { id: Page.later(wait), root: p.root, el: a.el, msg }), ..s }
           } else {
@@ -311,8 +321,8 @@ fn happened<a, m>(s: Isles<a, m>, p: Part<a, m>, e: Event, n: Node, name: Text, 
             if name == "input" && !Page.held(e, "composing") { match Page.attr(a.el, "value") { Some(v) => if Page.text(a.el, "value") != v && a.tag == "input" && !List.contains(["checkbox", "radio", "file"], Page.text(a.el, "type")) { Page.setText(a.el, "value", v) } else { () }, None => () } } else { () };
             if a.shows { checked(p.root, a.el) } else { () };
             t
-          }
-        },
+          },
+        }
       }
     },
   }

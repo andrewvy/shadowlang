@@ -1377,6 +1377,8 @@ impl State {
         let made = self.handler.statics.read().unwrap().get(hex).cloned();
         let made = match made {
             Some(j) => Some(j),
+            // Only what promote or this server made says which script an island has.
+            None if script => None,
             None => read(self.store.get(&crate::handler::derived_key(&env, hex)).await.map_err(|e| e.to_string())?),
         };
         if let Some(j) = made {

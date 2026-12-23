@@ -1130,7 +1130,7 @@ impl Runtime {
             Some(i) => Arc::from(&h[..i]),
             None => Arc::from(h),
         };
-        let edge = d.as_term().and_then(|t| crate::regions::edge_of(self, h, t));
+        let edge = d.as_term().and_then(|t| crate::regions::edge_of(&*self.defs, h, t));
         let c = Called::Code(d, comp, edge);
         self.def_cache.borrow_mut().insert(h.to_string(), c.clone());
         Ok(c)

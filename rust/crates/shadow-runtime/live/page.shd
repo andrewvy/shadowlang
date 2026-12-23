@@ -26,8 +26,6 @@ effect Page {
   fn active(): Option<Node>
   fn same(a: Node, b: Node): Bool
   fn holds(a: Node, b: Node): Bool
-  /// Where `n` is under `root`: the places of the children on the way down.
-  fn path(root: Node, n: Node): List<Int>
   // Reading
   fn attr(n: Node, name: Text): Option<Text>
   fn attrs(n: Node): List<Field>

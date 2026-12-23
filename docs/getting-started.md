@@ -1837,13 +1837,13 @@ The three functions have the shape that a live view's have, with the same messag
 | Starts with | what the server knows | `input`, which `init` takes: any plain data |
 
 - **The page is there at once.** The server draws the first view, and the browser takes it up as it is.
-- **Everything in an island is public.** Whoever opens the page can read its code and its `input`, and can change what it does. So check what it sends you, as with any request. A secret in the input is refused.
+- **Everything in an island is public.** Whoever opens the page can read its code and its `input`, and can change what it does. So check what it sends you, as with any request. A secret in the input is refused, and so are code that makes one and an opaque type that the function with the call can't open. Say what type the input has: a type parameter could be anything.
 - **To the server and back.** Let a plain form in the island send what was made: `<form method="post" action="/bills"><input type="hidden" name="cents" value={m.cents} />...`. Or use a live view for the part that needs tables.
 - **An island in a live view** keeps its state while the page around it changes. It starts again when its `input` is another one.
 - **Lists stay quick.** What a part of the view reads tells when to draw it again, and a row whose data is the same isn't drawn again. Rows are the same as long as `update` leaves them alone, so give `List.map` the model's own list where you can, and a list made anew for each view (such as `std.List.indexed(m.rows)`) only where it is short.
 - **An error** in `update` or `view`, such as a division by 0, leaves the last page and its model, and says so below. There is no limit on steps in a browser: a loop that never ends hangs the page.
 
-**What runs there.** Records, types, `match`, generics, traits, `?`, regular `Text`, `List`, `Option`, `Json` and `Int` functions, and what `std` and libraries make of them. Effects, `Bytes`, hashes and a type's own `Eq` inside another comparison don't. `shadow promote` makes the script of every island and refuses the ones it can't make, with the reason: `an island: this can't run in a browser: ...`. A script of its own is about 8 KB compressed for a small island, kept by the browser for good.
+**What runs there.** Records, types, `match`, generics, traits, `?`, regular `Text`, `List`, `Option`, `Json` and `Int` functions, and what `std` and libraries make of them. Effects, `Bytes`, hashes, a type's own `Eq` inside another comparison and a `catch` around a function that was passed in don't. Nor do `live-src` and the other attributes that load or change a part of a page: the island changes its part itself. `shadow promote` makes the script of every island and refuses the ones it can't make, with the reason: `an island: this can't run in a browser: ...`. A script of its own is about 8 KB compressed for a small island, kept by the browser for good.
 
 **Testing.** The same functions run on the server, so `shadow test` tests them like any other.
 

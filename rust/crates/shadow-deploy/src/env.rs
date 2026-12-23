@@ -1958,7 +1958,13 @@ impl Environments {
         };
         // Static recipes: made here, before the swap, so no visitor waits for one.
         let (outputs, recipe_problems) = self.static_outputs(&roots, &cur).await?;
-        blocked.extend(recipe_problems);
+        // What runs a recipe knows code by its hash.
+        let named = |word: &str| match ns.iter().find(|(_, h)| h.as_str() == word) {
+            Some((name, _)) => name.to_string(),
+            None if word.starts_with("sh2_") => short_hash(word).to_string(),
+            None => word.to_string(),
+        };
+        blocked.extend(recipe_problems.iter().map(|p| p.split(' ').map(named).collect::<Vec<_>>().join(" ")));
         ph.done("static recipes");
         ph.done("tests");
         if config.policy.require_tests {

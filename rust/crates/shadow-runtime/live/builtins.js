@@ -126,9 +126,10 @@ const showFields = (name, fields) => x => name + " { " + fields.map(([k, show]) 
 const showTag = tags => x => { const shows = tags.find(t => t[0] === x.$)[1]; return x.$ + (shows.length ? "(" + shows.map((show, i) => show(x.a[i])).join(", ") + ")" : ""); };
 // A form's fields, as a record has them.
 const form = fields => got => {
+  if (!isObject(got)) return tag("Err", "the form sent no fields");
   const out = {};
   for (const [name, kind] of fields) {
-    const is = Object.hasOwn(got, name), raw = is ? got[name] : "", empty = !Text_trim(raw), n = kind === 1 || kind === 4 ? Text_toInt(raw) : null;
+    const is = Object.hasOwn(got, name) && typeof got[name] == "string", raw = is ? got[name] : "", empty = !Text_trim(raw), n = kind === 1 || kind === 4 ? Text_toInt(raw) : null;
     if (kind === 1 && empty) return tag("Err", name + " is required");
     if ((kind === 1 || kind === 4 && !empty) && n === null) return tag("Err", name + " must be a whole number");
     out[name] = kind === 0 ? raw : kind === 2 ? is && raw !== "false" : empty ? null : kind === 3 ? raw : n;

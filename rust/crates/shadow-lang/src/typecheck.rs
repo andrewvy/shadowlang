@@ -16,7 +16,7 @@ use crate::core::{
 };
 use crate::cover;
 use crate::flows::{facts_in, may_store_flows, worth_storing};
-use crate::kept::{Kept, carries, unkept, why_not_sent};
+use crate::kept::{Kept, Sealed, carries, sealed, unkept, why_not_sent};
 use crate::labels::{self, LabelContext, check_labels};
 use crate::later::{self, Outlived};
 use crate::regions;
@@ -1606,7 +1606,33 @@ impl<'e> Checker<'e> {
                     }
                 }
                 "Island.of" => {
-                    let Some(bad) = params.get(3).and_then(|t| kept(t, Kept::Browser)) else { continue };
+                    let Some(input) = params.get(3) else { continue };
+                    // The page shows all of it, so it is as if this code looked inside. std's own types hide nothing.
+                    let opens = |may: &[String]| may.contains(&self.def_name) || !may.is_empty() && may.iter().all(|f| f.starts_with("shadowlang/std:"));
+                    let Some(bad) = kept(input, Kept::Browser) else {
+                        let (says, help) = match sealed(input, &opens, &|h| self.env.type_def(h)) {
+                            None => continue,
+                            Some(Sealed::Any) => {
+                                ("this can be of any type".to_string(), "write the type that the input has here, instead of a type parameter".to_string())
+                            }
+                            Some(Sealed::Type(h)) => {
+                                let name = self.env.type_name(&h);
+                                (
+                                    format!("this holds a {}, which is opaque", tick(&name)),
+                                    format!("pass what the view shows of it, which a function that {} names can give", tick(&name)),
+                                )
+                            }
+                        };
+                        return Err(self.fail(
+                            "S0409",
+                            "an island's input is there for every reader to see",
+                            DiagParts { span: at(3).as_deref().map(span_of_node), ..Default::default() }
+                                .label(says)
+                                .note("the whole input is written into the page, so an opaque type in it would show what is inside")
+                                .help(vec![Help::msg(help)]),
+                            &[],
+                        ));
+                    };
                     return Err(self.fail(
                         "S0409",
                         "an island's input must be plain data",

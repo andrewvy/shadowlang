@@ -12,7 +12,7 @@ use crate::html::html;
 use crate::value::*;
 use serde_json::{Map, Value as J, json};
 use shadow_codebase::{Codebase, EditRequest};
-use shadow_core::ast::{Def, ExprKind};
+use shadow_core::ast::{Def, ExprKind, Label, plain_name};
 use shadow_core::error::ShadowError;
 use shadow_lang::core::{builtin_typedef, direct_deps, walk_expr};
 use shadow_store::MemoryStore;
@@ -158,6 +158,9 @@ fn each_core(defs: &dyn Defs, entries: &[String], see: &mut dyn FnMut(&str, &Def
             Some(_) => continue,
             None => defs.get(&h)?,
         };
+        if let Some(why) = refused(defs, &h, &d) {
+            return Err(rt_error("runtime", format!("this can't run in a browser: {why}")));
+        }
         see(&h, &d)?;
         let (terms, types) = direct_deps(&d);
         todo.extend(terms.into_iter().chain(types).filter(|h| !seen.contains(h)));
@@ -173,6 +176,27 @@ fn each_core(defs: &dyn Defs, entries: &[String], see: &mut dyn FnMut(&str, &Def
         }
     }
     Ok(())
+}
+
+/// Why a definition that the translator could write as JavaScript must not be in a script.
+fn refused(defs: &dyn Defs, h: &str, d: &Def) -> Option<String> {
+    match d {
+        // JavaScript's `try` would take them.
+        Def::Fn(t) if crate::regions::edge_of(defs, h, t).is_some() => {
+            Some(format!("{h} catches failures around a function that it is given, and must leave those of that function to its caller"))
+        }
+        // Anyone can read a script, so what the code itself holds is no secret there.
+        Def::Fn(t) => {
+            let labels = t.labels.as_ref()?;
+            let secret = labels.ret == Some(Label::Secret) || labels.inside.iter().flatten().any(|(at, l)| at.starts_with("()") && *l == Label::Secret);
+            secret.then(|| format!("{h} gives a @Secret, and every reader of the page gets its code"))
+        }
+        Def::Type(t) => {
+            let (field, _) = t.labels.iter().flatten().find(|(_, l)| **l == Label::Secret)?;
+            Some(format!("{field} of {} is a @Secret, and every reader of the page gets the code that makes one", plain_name(&t.name)))
+        }
+        _ => None,
+    }
 }
 
 /// The recipe of the script for these three functions.
@@ -288,7 +312,7 @@ fn input_json(v: &Value) -> Result<J, String> {
             ("None", []) => J::Null,
             ("Some", [x]) => {
                 let inner = input_json(x)?;
-                let mistaken = inner.is_null() || inner["$"] == 0;
+                let mistaken = inner.is_null() || inner["$"] == 0 || inner["$"] == 2 && inner["a"] == "null";
                 if mistaken { own(json!(0), inner) } else { inner }
             }
             (name, a) => own(json!(name), J::Array(a.iter().map(input_json).collect::<Result<_, _>>()?)),

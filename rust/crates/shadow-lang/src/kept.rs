@@ -96,6 +96,54 @@ fn unkept_in(t: &Type, kept: Kept, type_def: &dyn Fn(&str) -> Option<Arc<TypeDef
     }
 }
 
+/// What `t` holds that whoever gets it as data must not see inside, or can't know, in words: an opaque type that this code may
+/// not open itself (`opens` says so), or a type parameter, which may stand for one. Asks for more than [unkept], for what is
+/// written where a reader sees it.
+pub fn sealed(t: &Type, opens: &dyn Fn(&[String]) -> bool, type_def: &dyn Fn(&str) -> Option<Arc<TypeDef>>) -> Option<Sealed> {
+    sealed_in(t, true, opens, type_def, &mut HashSet::new())
+}
+
+/// What [sealed] found.
+pub enum Sealed {
+    /// A type parameter.
+    Any,
+    /// An opaque type, by its hash.
+    Type(String),
+}
+
+/// `ours`: not in a declaration, whose parameters are what the arguments say.
+fn sealed_in(
+    t: &Type,
+    ours: bool,
+    opens: &dyn Fn(&[String]) -> bool,
+    type_def: &dyn Fn(&str) -> Option<Arc<TypeDef>>,
+    seen: &mut HashSet<String>,
+) -> Option<Sealed> {
+    match t {
+        Type::Param { .. } => ours.then_some(Sealed::Any),
+        Type::List { a } | Type::Option { a } => sealed_in(a, ours, opens, type_def, seen),
+        Type::SelfRef { args } => args.iter().flatten().find_map(|a| sealed_in(a, ours, opens, type_def, seen)),
+        Type::Named { h, args } => {
+            if let Some(found) = args.iter().flatten().find_map(|a| sealed_in(a, ours, opens, type_def, seen)) {
+                return Some(found);
+            }
+            if !seen.insert(h.clone()) {
+                return None;
+            }
+            let td = match builtin_typedef(h) {
+                Some(td) => td.clone(),
+                None => type_def(h)?,
+            };
+            if td.opaque.as_ref().is_some_and(|may| !opens(may)) {
+                return Some(Sealed::Type(h.clone()));
+            }
+            let fields = td.record.iter().flatten().map(|(_, t)| t).chain(td.variants.iter().flatten().flat_map(|(_, ts)| ts));
+            fields.into_iter().find_map(|f| sealed_in(f, false, opens, type_def, seen))
+        }
+        _ => None,
+    }
+}
+
 fn in_words(built_in: &str) -> String {
     match built_in {
         "Secret" => SECRET.into(),

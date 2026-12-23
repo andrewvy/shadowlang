@@ -1838,7 +1838,7 @@ impl Runtime {
         let Some(t) = d.as_term() else { return Target::General };
         match code_for(h, &d) {
             Some(c) if c.nparams == n => {
-                let kind = match crate::regions::edge_of(self, h, t) {
+                let kind = match crate::regions::edge_of(&**self.defs(), h, t) {
                     Some(e) => Kind::Edge(e),
                     // `is_constant`: its type takes nothing, and so does its code.
                     None if n == 0 && matches!(*d, Def::Fn(_)) && crate::eval::is_constant(&t.sig) => Kind::Constant,

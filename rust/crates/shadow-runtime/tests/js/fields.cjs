@@ -2,11 +2,11 @@
 // Usage: node fields.cjs <chrome> <case.json>. Prints "ok", or what differs.
 "use strict";
 const http = require("http"), fs = require("fs"), { open } = require("./browser.cjs");
-const [, , chrome, file] = process.argv, { csp, code, script, page } = JSON.parse(fs.readFileSync(file, "utf8"));
+const [, , chrome, file] = process.argv, { csp, code, script, page, kinds } = JSON.parse(fs.readFileSync(file, "utf8"));
 
 (async () => {
   // `/slow` stops in the middle of the first island for a while.
-  const half = page.indexOf('<ul') + 40, server = http.createServer((q, r) => { if (q.url === "/slow") { r.writeHead(200, { "content-type": "text/html; charset=utf-8", "content-security-policy": csp }); r.write(page.slice(0, half)); return setTimeout(() => r.end(page.slice(half)), 400); } const [type, body] = q.url === code ? ["text/javascript", script] : ["text/html", q.url === "/" ? page : "elsewhere"]; r.writeHead(200, { "content-type": type + "; charset=utf-8", "content-security-policy": csp }); r.end(body); });
+  const half = page.indexOf('<ul') + 40, server = http.createServer((q, r) => { if (q.url === "/slow") { r.writeHead(200, { "content-type": "text/html; charset=utf-8", "content-security-policy": csp }); r.write(page.slice(0, half)); return setTimeout(() => r.end(page.slice(half)), 400); } const [type, body] = q.url === code ? ["text/javascript", script] : q.url === kinds.code ? ["text/javascript", kinds.script] : q.url === "/kinds" ? ["text/html", kinds.page] : ["text/html", q.url === "/" ? page : "elsewhere"]; r.writeHead(200, { "content-type": type + "; charset=utf-8", "content-security-policy": csp }); r.end(body); });
   await new Promise(ok => server.listen(0, "127.0.0.1", ok));
   const browser = await open(chrome), p = await browser.page(), wrong = [];
   const is = (what, now, want) => { if (JSON.stringify(now) !== JSON.stringify(want)) wrong.push(`${what}: ${JSON.stringify(now)}, not ${JSON.stringify(want)}`); };
@@ -28,7 +28,9 @@ const [, , chrome, file] = process.argv, { csp, code, script, page } = JSON.pars
   // Several keys, one message. The pause is over when the test says so, however slowly the keys come.
   const pause = async () => { await p.run(() => window.tick()); await soon(); };
   await p.click("#wait"); await p.type("te"); await soon(); await p.type("a"); is("no pause yet", await said(), ""); await pause(); is("a pause", await said(), "waited tea");
-  await p.type("s"); await p.click("#turn"); is("typed while another message came", await get("wait", "value"), "teas"); await pause(); is("the pause after it", await said(), "waited tea, waited teas"); await p.click("#clear");
+  await p.type("s"); await p.run(() => document.getElementById("keys").dispatchEvent(new FocusEvent("focus"))); is("typed while another message came", [await get("wait", "value"), await said()], ["teas", "waited tea, focus"]);
+  // A click doesn't overtake what was typed before it.
+  await p.click("#turn"); is("a click before the pause", [await get("wait", "value"), await said()], ["teas", "waited tea, focus, waited teas"]); await pause(); is("the pause after it", await said(), "waited tea, focus, waited teas"); await p.click("#clear");
   // Keys, and events that don't go up.
   await p.click("#keys"); await p.type("a"); await p.key("Escape"); await p.click("#plain"); is("keys", await said(), "focus, key a, key Escape, blur"); await p.click("#clear");
   // The nearest one hears it.
@@ -47,6 +49,9 @@ const [, , chrome, file] = process.argv, { csp, code, script, page } = JSON.pars
   // A page that comes slowly is whole before an island takes it up.
   const slow = await browser.page(); await slow.go(`http://localhost:${server.address().port}/slow`); await slow.run(() => new Promise(r => setTimeout(r, 900)));
   await slow.click("#b2"); is("a slow page", await slow.run(() => [document.querySelectorAll("li").length, document.querySelectorAll("#said")[0].textContent, document.querySelectorAll("main").length]), [5, "row 2", 2]);
+  // What the server put in the input is the same thing in the browser.
+  const k = await browser.page(); await k.go(`http://localhost:${server.address().port}/kinds`); await k.run(() => new Promise(r => setTimeout(r, 300))); await k.click("#go");
+  const [here, there] = await k.run(() => ["live-island li, live-island p", "main > ul > li, main > p"].map(q => [...document.querySelectorAll(q)].map(n => n.textContent))); is("rows of the input", here.length, 5); is("the input", here, there);
   await browser.close(); server.closeAllConnections(); server.close();
   console.log(wrong.length ? wrong.join("\n") : "ok");
 })().catch(e => { console.log(e.stack); process.exit(1); });

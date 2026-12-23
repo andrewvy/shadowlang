@@ -17,7 +17,7 @@ type Two = { a: Text, b: Option<Int>, c: Bool }
 fn attrs(s: Int, at: Text, wrap: Text): List<Attribute<Msg>> {
   let some = List.map(List.range(0, one(s, 2, 4)), fn(i: Int) => {
     let t = mix(s, 20 + i);
-    let name = pick(t, 2, ["title", "class", "href", "TITLE", "data-x", "aria-label", "style", "viewBox", "hidden", "live-x", "src", "lang", "xlink:href"]);
+    let name = pick(t, 2, ["title", "class", "href", "TITLE", "data-x", "aria-label", "style", "viewBox", "hidden", "data-x", "src", "lang", "xlink:href"]);
     let value = pick(t, 3, ["", "a", "b & \"c\"", "é", "javascript:alert(1)", "java\tscript:alert(1)", "/x?a=1&b=2", "color: red", "https://a.b/c", "0 0 9 9"]);
     if one(t, 4, 6) == 0 { Html.attr(name, one(t, 5, 2) == 0) } else { Html.attr(name, value) }
   });

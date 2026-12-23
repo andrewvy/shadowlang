@@ -26,6 +26,13 @@ fn rules.attr(written: Text): Option<Text> {
   else { None }
 }
 
+/// Why an attribute can't be used in an island, or None: what the live script loads or changes there, the island would not know.
+fn rules.island(written: Text): Option<Text> {
+  let name = Text.lower(written);
+  if Text.startsWith(name, "live-") && !List.contains(["live-debounce", "live-note"], name) { Some("attribute " ++ name ++ " does nothing in an island, which changes its part of the page itself") }
+  else { rules.attr(written) }
+}
+
 /// Attributes that hold a link.
 fn rules.links(name: Text): Bool {
   List.contains(["href", "src", "action", "formaction", "cite", "poster", "background", "data", "codebase", "ping", "manifest", "xlink:href", "live-src", "live-events", "live-then"], name)

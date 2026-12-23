@@ -74,7 +74,6 @@ const Page_all = (n, k) => [...at(n, k, /^(children|childNodes|elements|options)
 const Page_active = () => doc.activeElement;
 const Page_same = (a, b) => a === b;
 const Page_holds = (a, b) => a.contains(b);
-const Page_path = (root, n) => { const out = []; for (; n && n !== root; n = n.parentNode) out.unshift([].indexOf.call(n.parentNode?.childNodes ?? [], n)); return n ? out : []; };
 const Page_attr = (n, k) => orNone(n.getAttribute?.(k));
 const Page_attrs = n => [...n.attributes].map(x => ({ name: x.name, value: plain(x.value) }));
 const Page_text = (n, k) => plain(at(n, k, /^(nodeName|textContent|data|value|defaultValue|type|name|href|target|action|formAction|enctype)$/));
