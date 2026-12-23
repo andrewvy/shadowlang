@@ -460,6 +460,8 @@ async fn a_note_about_a_version_that_is_gone_is_no_note() {
     w.save(&morgan, "app.shd", FILE).await;
     // The same folder and address, with another store behind it.
     w.envs = other.envs;
+    // Both edits in one millisecond.
+    w.envs.cb.clock = || "2026-01-02T03:04:05.678Z".into();
     for word in ["Hey", "Hi"] {
         w.edit("human:ada", EditRequest { source: Some(FILE.replace("Hello", word)), ..Default::default() }).await;
     }
