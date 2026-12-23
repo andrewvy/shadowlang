@@ -10,6 +10,7 @@ fn k.pressed(m: Model, p: Press): Model {
   match p.key {
     "Tab" => Model { text: if p.chosen == "" { p.before ++ "  " ++ p.after } else { p.before ++ "[" ++ Text.replace(p.chosen, "\n", "\n  ") ++ "]" ++ p.after }, ..m },
     "Shift+Tab" => Model { text: Text.replace(whole, "  ", ""), ..m },
+    "Ctrl+e" => Model { text: Text.replace(whole, "two", "three"), ..m },
     "Ctrl+b" => Model { text: "", ..m },
     "Escape" => Model { free: true, ..m },
     _ => m,
@@ -29,7 +30,7 @@ fn k.update(m: Model, msg: Msg): Model {
 }
 fn k.view(m: Model): Html<Msg> {
   <div on:address={At} live-address={if m.away { None } else { Some(m.text) }}>
-    <textarea id="text" live-keys={if m.free { "" } else { "Tab Shift+Tab Ctrl+b Escape" }} on:input={Typed} on:press={Pressed}>{m.text}</textarea>
+    <textarea id="text" live-keys={if m.free { "" } else { "Tab Shift+Tab Ctrl+b Ctrl+e Escape" }} on:input={Typed} on:press={Pressed}>{m.text}</textarea>
     <textarea id="late" live-debounce="600" live-keys="Tab" on:input={Late} on:press={Pressed}>{m.text}</textarea>
     <button id="keep" on:click={Keep}>Keep</button>
     <pre id="last">{m.last}</pre><pre id="model">{m.text}</pre><ol id="at">{List.map(m.at, fn(t: Text) => <li>{t}</li>)}</ol>

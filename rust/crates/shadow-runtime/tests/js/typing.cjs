@@ -22,6 +22,9 @@ const [, , chrome, file] = process.argv, { csp, code, script, page } = JSON.pars
   await choose(1, 5); await p.key("Tab"); is("with some of it chosen", await shown(), "o|[ne\n  t]|wo"); is("what that told", await last(), { key: "Tab", before: "o", chosen: "ne\nt", after: "wo" });
   await undo(); is("that undone", (await shown()).replace(/\|/g, ""), "one\ntwo");
   await choose(0); await p.key("Tab"); await p.key("Tab", shift); is("Shift and Tab", await shown(), "|one\ntwo"); is("its name", (await last()).key, "Shift+Tab");
+  await p.key("e", ctrl); is("a change after the caret", await shown(), "|one\nthree"); await undo();
+  await choose(4); await p.run(() => { document.execCommand("insertText", false, "  "); }); await choose(4); await p.key("Tab"); is("in front of the same", await shown(), "one\n  |  two");
+  await choose(5); await p.key("Tab", shift); is("from inside of what goes", await shown(), "one\n|two");
   await p.key("b", ctrl); is("all of it gone", await shown(), "|"); await undo(); is("and back", (await shown()).replace(/\|/g, ""), "one\ntwo");
   // Letters of several parts, and keys that are the browser's.
   await choose(7); await p.run(() => { document.execCommand("insertText", false, "\u{1F469}\u200D\u{1F680}e\u0301"); }); await p.key("Tab"); is("other letters", [(await shown()).normalize("NFC"), (await last()).before], ["one\ntwo\u{1F469}\u200D\u{1F680}\u00e9  |", "one\ntwo\u{1F469}\u200D\u{1F680}\u00e9"]);

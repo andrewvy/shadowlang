@@ -103,12 +103,13 @@ const Page_setText = quiet((n, k, v) => {
   if (after != null) { const to = Math.max(0, n.value.length - after); n.setSelectionRange(to, to); }
 });
 // What is typed in a field changes with as little as it takes, as if the reader had typed that: it can be undone, and what was
-// chosen stays chosen. No page hears of it, as of any other change that code makes.
+// chosen stays chosen. The caret stays in front of what comes after it, or else behind what comes before it. No page hears of
+// it, as of any other change that code makes.
 const Page_write = quiet((n, v) => {
   const was = n.value;
   if (plain(was) === v) return;
   if (n !== doc.activeElement || n.selectionEnd == null) { n.value = v; return; }
-  const from = n.selectionStart, after = was.length - n.selectionEnd, chosen = from < n.selectionEnd, most = Math.min(was.length, v.length), still = e => e.stopImmediatePropagation();
+  const from = n.selectionStart, end = n.selectionEnd, most = Math.min(was.length, v.length), still = e => e.stopImmediatePropagation();
   let a = 0, b = 0;
   while (a < most && was[a] === v[a]) a++;
   while (b < most - a && was[was.length - 1 - b] === v[v.length - 1 - b]) b++;
@@ -119,8 +120,8 @@ const Page_write = quiet((n, v) => {
     try { n.setSelectionRange(a, was.length - b); doc.execCommand(put ? 'insertText' : 'delete', false, put); } finally { removeEventListener('input', still, true); }
   }
   if (n.value !== v) n.value = v;
-  const to = Math.max(0, v.length - after);
-  n.setSelectionRange(chosen ? Math.min(from, to) : to, to);
+  const late = v.length - was.length + end, to = v.endsWith(was.slice(end)) ? late : v.startsWith(was.slice(0, end)) ? end : Math.max(a, late);
+  n.setSelectionRange(from < end ? Math.min(from, to) : to, to);
 });
 // What is in a field before what is chosen (or the caret), that, and what comes after it.
 const Page_parts = n => { const { value, selectionStart: a, selectionEnd: b } = real(n), t = String(value ?? ''); return [t.slice(0, a ?? t.length), t.slice(a ?? t.length, b ?? t.length), t.slice(b ?? t.length)].map(plain); };
