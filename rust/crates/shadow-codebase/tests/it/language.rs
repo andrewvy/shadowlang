@@ -1121,3 +1121,51 @@ impl<a: Eq> Eq<Bag<a>> { fn eq(x: Bag<a>, y: Bag<a>): Bool { x.items == y.items 
     cb.edit("main", &req).await.unwrap();
     assert_eq!(stored(&mut cb).await, ["endless_recursion Eq.Token", "endless_recursion f"]);
 }
+
+/// A file full of what other languages have: each of them stops the parser, so there is one at a time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_written_like_another_language_is_fixed_in_one_go() {
+    let mut cb = codebase().await;
+    let ns = cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap();
+    let written = r##"use std;
+
+# An order, and what it costs.
+#[derive(Debug)]
+type Item = { name: Text; price: Int; note?: Text };
+
+fn total(items: Item[]) -> Int {
+  List.fold(items, 0, (sum, i) => sum + i.price)
+}
+
+fn label(i: Item): Text = i.name ++ ": " ++ (i.note ?? "no note")
+
+fn size(n: Int): Text {
+  n > 100 ? "big" : "small"
+}
+
+fn first(items: [Item]): Item? { items[0] }
+
+test "adds up" { assert total([Item { name = "a", price = 2, note = None }]) == 2 };
+"##;
+    let fixed = r##"
+
+// An order, and what it costs.
+type Item = { name: Text, price: Int, note: Option<Text> }
+
+fn total(items: List<Item>): Int {
+  List.fold(items, 0, fn(sum, i) => sum + i.price)
+}
+
+fn label(i: Item): Text { i.name ++ ": " ++ (Option.withDefault(i.note, "no note")) }
+
+fn size(n: Int): Text {
+  if n > 100 { "big" } else { "small" }
+}
+
+fn first(items: List<Item>): Option<Item> { List.get(items, 0) }
+
+test addsUp { total([Item { name: "a", price: 2, note: None }]) == 2 }
+"##;
+    let r = cb.fix_source(&ns, written, &FixOptions { maybe: true, ..Default::default() }).await.unwrap();
+    assert_eq!((r.source.as_str(), r.checks, r.remaining), (fixed, true, vec![]));
+}

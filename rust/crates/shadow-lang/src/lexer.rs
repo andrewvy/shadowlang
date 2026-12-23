@@ -535,6 +535,11 @@ impl Lexer {
                 DiagParts::default().id("S0102").span(one).label("`'` does not start a text literal").help(vec![help]),
             ));
         }
+        if self.starts_with("/*", self.i)
+            && let Some(e) = crate::foreign::character(pos, self.toks.last(), &self.slice(self.i, self.src.len()))
+        {
+            return Err(e);
+        }
         if let Some((sym, use_, why)) = FOREIGN_SYMS.iter().find(|(s, _, _)| self.starts_with(s, self.i)) {
             let span = Span::new(pos, Pos::new(pos.line, pos.col + sym.len() as u32));
             let mut detail = Map::new();
@@ -552,6 +557,9 @@ impl Lexer {
             return Err(Box::new(ShadowError::new("parse", format!("`{sym}` is not a Shadowlang operator"), Some(pos), detail, parts)));
         }
         let Some(sym) = SYMS.iter().find(|s| self.starts_with(s, self.i)) else {
+            if let Some(e) = crate::foreign::character(pos, self.toks.last(), &self.slice(self.i, self.src.len())) {
+                return Err(e);
+            }
             return Err(perr(
                 format!("unexpected character `{}`", String::from_utf16_lossy(&[c])),
                 pos,
