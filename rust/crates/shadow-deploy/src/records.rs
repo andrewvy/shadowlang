@@ -435,6 +435,9 @@ pub struct TestResult {
     pub cached: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// There was no time left for it (`EnvOptions::test_budget_ms`): it may pass yet.
+    #[serde(skip)]
+    pub late: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

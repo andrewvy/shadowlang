@@ -323,7 +323,7 @@ async fn read(envs: &mut Environments, tok: &TokenRecord, p: &str, parts: &[&str
     }
 }
 
-/// Checks on what a merge would give, within a budget: a slow test fails as out of time.
+/// Checks on what a merge would give, within a budget (`requests::Checks::left`).
 async fn checks(envs: &mut Environments, v: &requests::View) -> R<Option<requests::Checks>> {
     envs.set_test_budget(Some(CHECKS_BUDGET_MS));
     let checks = requests::checks(envs, v).await;

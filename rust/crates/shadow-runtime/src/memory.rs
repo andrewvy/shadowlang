@@ -5,10 +5,14 @@
 //! each thread, the bytes the running code may still take; freeing gives them back. Without it
 //! nothing is counted and no limit applies. A run stays on one thread (its coroutine does too),
 //! as do the futures it waits on, so what they allocate is counted against it. What another
-//! thread allocates for it (some reads of files and sockets) is not.
+//! thread allocates for it (some reads of files and sockets) is not, nor what is made for every
+//! run at once (see `apart`).
 
 use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
+
+/// What a run may hold unless something else is said: 256 MiB.
+pub const DEFAULT_LIMIT: usize = 256 << 20;
 
 /// What code without a limit may take. Counting goes on there too and moves the figure a
 /// little, so anything above half of this is no limit.
@@ -58,18 +62,38 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Counting<A> {
     }
 }
 
+/// What the code outside may still take, put back when this is dropped.
+struct Outer(isize);
+
+impl Drop for Outer {
+    fn drop(&mut self) {
+        LEFT.set(self.0);
+    }
+}
+
 /// Run `f` allowed to hold `limit` more bytes than are held now; what it does past that fails at
 /// its next step (see `over`). Inside a run that already has a limit, that one stays.
 pub(crate) fn limited<T>(limit: Option<usize>, f: impl FnOnce() -> T) -> T {
-    struct Outer(isize);
-    impl Drop for Outer {
-        fn drop(&mut self) {
-            LEFT.set(self.0);
-        }
-    }
     let Some(limit) = limit.filter(|_| left() > UNLIMITED / 2) else { return f() };
     let _outer = Outer(replace(isize::try_from(limit).map_or(UNLIMITED, |l| l.min(UNLIMITED))));
     f()
+}
+
+/// Wait for `f` without counting what it takes: it works on what a server keeps for all of its
+/// runs, or hands it to another thread, so nothing of that is given back to the run that waits.
+/// The answer is that run's: [`adopt`] it.
+pub async fn apart<F: Future>(f: F) -> F::Output {
+    let mut f = std::pin::pin!(f);
+    std::future::poll_fn(|cx| {
+        let _outer = Outer(replace(UNLIMITED));
+        f.as_mut().poll(cx)
+    })
+    .await
+}
+
+/// Count `bytes` that were made [`apart`] as the running code's, which frees them.
+pub fn adopt(bytes: usize) {
+    take(isize::try_from(bytes).unwrap_or(isize::MAX));
 }
 
 /// Whether the running code holds more than its limit.

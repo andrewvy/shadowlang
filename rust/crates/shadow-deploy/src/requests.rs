@@ -239,6 +239,9 @@ pub struct Checks {
     pub tests: usize,
     pub passed: usize,
     pub ran: usize,
+    /// Tests that there was no time for yet: whoever asks again gets on with them.
+    pub left: usize,
+    /// Of those that failed, the ones that a page has room for.
     pub failing: Vec<Failing>,
 }
 
@@ -256,7 +259,7 @@ pub struct Failing {
 pub async fn checks(envs: &mut crate::env::Environments, v: &View) -> Result<Option<Checks>> {
     let Some((_, before, after)) = &v.result else { return Ok(None) };
     let tests = envs.run_tests(after).await?;
-    let was = if tests.iter().all(|t| t.pass) { vec![] } else { envs.run_tests(before).await? };
+    let was = envs.run_tests(&failing_in(before, &tests)).await?;
     Ok(checks_of(v, &tests, &was))
 }
 
@@ -264,24 +267,35 @@ pub async fn checks(envs: &mut crate::env::Environments, v: &View) -> Result<Opt
 pub async fn kept_checks(envs: &mut crate::env::Environments, v: &View) -> Result<Option<Checks>> {
     let Some((_, before, after)) = &v.result else { return Ok(None) };
     let Some(tests) = envs.kept_tests(after).await? else { return Ok(None) };
-    let was = if tests.iter().all(|t| t.pass) { Some(vec![]) } else { envs.kept_tests(before).await? };
+    let was = envs.kept_tests(&failing_in(before, &tests)).await?;
     Ok(was.and_then(|was| checks_of(v, &tests, &was)))
 }
 
-/// `was` holds the target's own results, needed only when a test fails.
+/// The tests of the target `ns` that fail with the request.
+fn failing_in(ns: &NsMap, tests: &[TestResult]) -> NsMap {
+    let failed = tests.iter().filter(|t| !t.pass && !t.late);
+    failed.filter_map(|t| Some((t.name.clone(), ns.get(&t.name)?.clone()))).collect()
+}
+
+/// `was` holds the target's own results of the tests that fail.
 fn checks_of(v: &View, tests: &[TestResult], was: &[TestResult]) -> Option<Checks> {
     let (against, _, after) = v.result.as_ref()?;
-    let was: HashMap<&str, bool> = was.iter().map(|t| (t.name.as_str(), t.pass)).collect();
-    let failed = tests.iter().filter(|t| !t.pass).take(MAX_FAILING);
+    let was: HashMap<&str, bool> = was.iter().filter(|t| !t.late).map(|t| (t.name.as_str(), t.pass)).collect();
+    let new = |t: &TestResult| was.get(t.name.as_str()).is_none_or(|p| *p);
+    let mut failed: Vec<&TestResult> = tests.iter().filter(|t| !t.pass && !t.late).collect();
+    failed.sort_by_key(|t| !new(t));
     Some(Checks {
         against: against.clone(),
         definitions: after.len(),
         errors: v.todos.len(),
         tests: tests.len(),
         passed: tests.iter().filter(|t| t.pass).count(),
-        ran: tests.iter().filter(|t| !t.cached).count(),
+        ran: tests.iter().filter(|t| !t.cached && !t.late).count(),
+        left: tests.iter().filter(|t| t.late).count(),
         failing: failed
-            .map(|t| Failing { name: t.name.clone(), error: t.error.as_deref().map(|e| begin(e, MAX_ERROR)), new: was.get(t.name.as_str()).is_none_or(|p| *p) })
+            .into_iter()
+            .take(MAX_FAILING)
+            .map(|t| Failing { name: t.name.clone(), error: t.error.as_deref().map(|e| begin(e, MAX_ERROR)), new: new(t) })
             .collect(),
     })
 }

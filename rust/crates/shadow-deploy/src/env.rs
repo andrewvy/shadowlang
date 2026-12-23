@@ -23,10 +23,11 @@ use crate::trust::{EnvRule, NS_APPROVE, Signature, Trust, parse_signature, signe
 use crate::util::{count, iso, iso_now, now_ms, people, unknown_field};
 use crate::{Result, err, store_err};
 use async_trait::async_trait;
+use futures::StreamExt;
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Map, Value, json};
 use shadow_codebase::rehash::Rehash;
-use shadow_codebase::{Codebase, EnvBase, Held, NsMap, TableNames, grant_form};
+use shadow_codebase::{Codebase, EnvBase, Held, NsMap, TableNames, grant_form, is_store_err};
 use shadow_core::ast::{Def, Expr, ExprKind, Label, LibDef, Param, TermDef, Type, plain_name};
 use shadow_core::error::{DiagParts, Help, ShadowError};
 use shadow_core::hash::is_hash_like;
@@ -38,21 +39,20 @@ use shadow_lang::core::{
 use shadow_lang::labels;
 use shadow_lang::print::Names;
 use shadow_lang::typecheck::{TResult, TypeEnv, impl_head};
-use shadow_runtime::eval::{Runtime, RuntimeOptions};
+use shadow_runtime::eval::{DEFAULT_FUEL, Runtime, RuntimeOptions};
 use shadow_runtime::handlers::{FrozenDefs, TestHandler};
 use shadow_runtime::http::{ambiguous_routes, return_problem, route_signature_problem, type_tag_of};
+use shadow_runtime::memory;
 use shadow_runtime::tablecheck::{CheckKind, check_tables, moved_tables};
 use shadow_runtime::value::Value as RtValue;
+use shadow_store::PARALLEL_READS;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 /// How many pure page functions promote runs looking for static recipes, and how many recipes it makes.
 const MAX_STATIC_PAGES: usize = 2000;
 const MAX_STATIC_RECIPES: usize = 2000;
 
-/// The handler set tests run with. Its hash is part of every cached test result.
-/// Int is a 64-bit whole number (it was once a float), so results are cached
-/// apart from those of the float days.
 /// Schedules sit in the routes map as `SCHEDULE <name> <when>`: each must read as a
 /// schedule, and two must not share a name (their runs are recorded by name).
 pub fn check_schedules(routes: &Entries) -> Result<()> {
@@ -76,8 +76,15 @@ pub fn check_schedules(routes: &Entries) -> Result<()> {
     Ok(())
 }
 
+/// The handler set tests run with, and what one may take. Its hash is part of every cached test
+/// result. Int is a 64-bit whole number (it was once a float), so results are cached apart from
+/// those of the float days.
 pub fn test_handlers_id() -> String {
-    hash_of(&json!({"handlers": "test-v2", "clock": 0, "random": "lcg-1", "int": "i64"}))
+    static ID: LazyLock<String> = LazyLock::new(|| {
+        let limits = json!({"steps": DEFAULT_FUEL, "memory": memory::DEFAULT_LIMIT});
+        hash_of(&json!({"handlers": "test-v2", "clock": 0, "random": "lcg-1", "int": "i64", "limits": limits}))
+    });
+    ID.clone()
 }
 
 /// A Hub that changes environments itself. With one, create, configure, promote and
@@ -102,7 +109,7 @@ pub struct EnvOptions {
     /// The Hub key this process pins. None: use the key the store reports. Some(None): do not check.
     pub hub_key: Option<Option<String>>,
     pub remote: Option<Arc<dyn RemoteEnvs>>,
-    /// The most time one round of tests may take; past it, the rest fail.
+    /// The most time one round of tests may take; past it, the rest don't run (`TestResult::late`).
     pub test_budget_ms: Option<i64>,
 }
 
@@ -1729,20 +1736,22 @@ impl Environments {
     }
 
     pub async fn run_tests(&mut self, ns: &NsMap) -> Result<Vec<TestResult>> {
-        self.budgeted(ns, false).await
+        self.cb.load_ns(ns).await?;
+        self.budgeted(self.tests_of(ns), false).await
     }
 
     /// Every test, run now. Approvers use this so a cached result someone else wrote never decides what they see.
     pub async fn run_tests_fresh(&mut self, ns: &NsMap) -> Result<Vec<TestResult>> {
-        self.budgeted(ns, true).await
+        self.cb.load_ns(ns).await?;
+        self.budgeted(self.tests_of(ns), true).await
     }
 
-    async fn budgeted(&mut self, ns: &NsMap, fresh: bool) -> Result<Vec<TestResult>> {
+    async fn budgeted(&mut self, tests: Vec<(String, String)>, fresh: bool) -> Result<Vec<TestResult>> {
         let own = self.test_budget_ms.is_some() && self.test_deadline.is_none();
         if own {
             self.test_deadline = Some(now_ms() + self.test_budget_ms.unwrap_or(0));
         }
-        let r = self.run_tests_now(ns, fresh).await;
+        let r = self.results(tests, fresh).await;
         if own {
             self.test_deadline = None;
         }
@@ -1766,77 +1775,99 @@ impl Environments {
 
     /// Each of these tests with the result kept from an earlier run, if there is one.
     async fn kept(&self, tests: Vec<(String, String)>) -> Vec<((String, String), Option<TestResult>)> {
-        let store = self.store();
-        let found = futures::future::join_all(tests.iter().map(|(_, h)| {
-            let store = store.clone();
-            let key = Self::test_key(h);
-            async move { store.get(&key).await.ok().flatten().and_then(|o| serde_json::from_str::<Value>(&o.body).ok()) }
-        }))
-        .await;
+        let keys: Vec<String> = tests.iter().map(|(_, h)| Self::test_key(h)).collect();
+        let found = self.store().get_bodies(&keys).await.into_iter().map(|b| serde_json::from_str::<Value>(&b.ok()??).ok());
         let result = |(name, hash): &(String, String), c: Value| TestResult {
             name: name.clone(),
             hash: hash.clone(),
             pass: c.get("pass").and_then(Value::as_bool).unwrap_or(false),
             cached: true,
             error: c.get("error").and_then(Value::as_str).map(str::to_string),
+            late: false,
         };
         tests.into_iter().zip(found).map(|(t, c)| (t.clone(), c.map(|c| result(&t, c)))).collect()
     }
 
-    async fn run_tests_now(&mut self, ns: &NsMap, fresh: bool) -> Result<Vec<TestResult>> {
-        self.cb.load_ns(ns).await?;
-        let tests = self.tests_of(ns);
-        let mut out = vec![];
-        let mut new_results = vec![];
+    /// The results of these tests, given as (name, hash): kept ones (not if `fresh`), and those of
+    /// the others, which run now.
+    async fn results(&mut self, tests: Vec<(String, String)>, fresh: bool) -> Result<Vec<TestResult>> {
         let tests = if fresh { tests.into_iter().map(|t| (t, None)).collect() } else { self.kept(tests).await };
-        for ((name, h), kept) in tests {
-            if let Some(r) = kept {
-                out.push(r);
-                continue;
-            }
-            let (pass, error) = self.run_test_uncached(&h).await;
-            // A test stopped for time says nothing about the code, so it isn't remembered.
-            if !fresh && !error.as_deref().is_some_and(|e| e.starts_with("out of time")) {
-                new_results.push((Self::test_key(&h), test_body(pass, &error)));
-            }
-            out.push(TestResult { name, hash: h, pass, cached: false, error });
+        let new: Vec<String> = tests.iter().filter(|(_, kept)| kept.is_none()).map(|((_, h), _)| h.clone()).collect();
+        let mut ran = self.run_all(&new).await?.into_iter();
+        let mut keep = vec![];
+        let mut out = Vec::with_capacity(tests.len());
+        for ((name, hash), kept) in tests {
+            out.push(match kept {
+                Some(r) => r,
+                None => {
+                    let r = ran.next().expect("each of them has a result");
+                    let (pass, late, error) = (matches!(r, Ran::Passed), matches!(r, Ran::Late), self.why_not(&r));
+                    if !fresh && matches!(r, Ran::Passed | Ran::Failed(_)) {
+                        keep.push((Self::test_key(&hash), test_body(pass, &error)));
+                    }
+                    TestResult { name, hash, pass, cached: false, error, late }
+                }
+            });
         }
+        self.keep(keep).await;
+        Ok(out)
+    }
+
+    /// Keep what tests gave, for whoever wants to know next.
+    async fn keep(&self, results: Vec<(String, String)>) {
         let store = self.store();
-        let wrote = futures::future::join_all(new_results.iter().map(|(k, b)| {
-            let store = store.clone();
-            async move { store.put_if_absent(k, b).await }
-        }))
-        .await;
+        let mut writes = Vec::with_capacity(results.len());
+        for (k, b) in &results {
+            writes.push(store.put_if_absent(k, b));
+        }
+        let wrote: Vec<_> = futures::stream::iter(writes).buffered(PARALLEL_READS).collect().await;
         // A Hub writes test results only from its own runs: keep a refused one in the local cache.
-        let refused: Vec<(String, String)> = new_results.into_iter().zip(wrote).filter(|(_, w)| w.is_err()).map(|(kb, _)| kb).collect();
+        let refused: Vec<(String, String)> = results.into_iter().zip(wrote).filter(|(_, w)| w.is_err()).map(|(kb, _)| kb).collect();
         if !refused.is_empty() {
             store.remember(&refused).await;
+        }
+    }
+
+    /// Run these tests, one after the other. What they need is read together, and they share it:
+    /// a copy for each would take as long as the project is large.
+    async fn run_all(&mut self, hashes: &[String]) -> Result<Vec<Ran>> {
+        if hashes.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut unread: HashMap<&String, String> = HashMap::new();
+        if self.cb.preload(hashes).await.is_err() {
+            // Some of it is gone: the tests that don't need it can run.
+            for h in hashes {
+                match self.cb.preload([h]).await {
+                    Ok(()) => {}
+                    Err(e) if is_store_err(&e) => return Err(e),
+                    Err(e) => _ = unread.insert(h, e.message()),
+                }
+            }
+        }
+        let defs = FrozenDefs::of(&self.cb);
+        let mut out = Vec::with_capacity(hashes.len());
+        for h in hashes {
+            out.push(match unread.remove(h) {
+                Some(why) => Ran::Unread(why),
+                None if self.test_deadline.is_some_and(|d| now_ms() > d) => Ran::Late,
+                None => run_one(defs.clone(), h.clone()).await,
+            });
         }
         Ok(out)
     }
 
+    fn why_not(&self, r: &Ran) -> Option<String> {
+        match r {
+            Ran::Passed => None,
+            Ran::Failed(why) | Ran::Unread(why) => Some(why.clone()),
+            Ran::Late => Some(format!("out of time: tests may take {} ms in all here", self.test_budget_ms.unwrap_or(0))),
+        }
+    }
+
     /// One test by hash, using and filling the same cache as run_tests.
     pub async fn run_test(&mut self, name: &str, h: &str) -> Result<TestResult> {
-        self.cb.preload([h]).await?;
-        let key = Self::test_key(h);
-        if let Some((c, _)) = get_json::<Value>(&self.cb, &key).await? {
-            return Ok(TestResult {
-                name: name.into(),
-                hash: h.into(),
-                pass: c.get("pass").and_then(Value::as_bool).unwrap_or(false),
-                cached: true,
-                error: c.get("error").and_then(Value::as_str).map(str::to_string),
-            });
-        }
-        let (pass, error) = self.run_test_uncached(h).await;
-        if !error.as_deref().is_some_and(|e| e.starts_with("out of time")) {
-            let (store, body) = (self.store(), test_body(pass, &error));
-            // A Hub writes test results only from its own runs: keep a refused one in the local cache.
-            if store.put_if_absent(&key, &body).await.is_err() {
-                store.remember(&[(key, body)]).await;
-            }
-        }
-        Ok(TestResult { name: name.into(), hash: h.into(), pass, cached: false, error })
+        Ok(self.results(vec![(name.into(), h.into())], false).await?.remove(0))
     }
 
     /// The checks in a branch's doc examples, as (label, test hash): `doc List.take`,
@@ -1867,11 +1898,8 @@ impl Environments {
 
     /// Run a branch's doc examples that are checks, cached by hash like tests.
     pub async fn run_doc_tests(&mut self, map: &shadow_codebase::DocMap) -> Result<Vec<TestResult>> {
-        let mut out = vec![];
-        for (label, h) in self.doc_tests(map).await? {
-            out.push(self.run_test(&label, &h).await?);
-        }
-        Ok(out)
+        let tests = self.doc_tests(map).await?;
+        self.results(tests, false).await
     }
 
     /// The values of doc examples that show one, by the example's stored function: computed
@@ -1915,32 +1943,6 @@ impl Environments {
             out.insert(h.clone(), r);
         }
         out
-    }
-
-    async fn run_test_uncached(&mut self, h: &str) -> (bool, Option<String>) {
-        if let Some(d) = self.test_deadline
-            && now_ms() > d
-        {
-            return (false, Some(format!("out of time: tests may take {} ms in all here", self.test_budget_ms.unwrap_or(0))));
-        }
-        if let Err(e) = self.cb.preload([h]).await {
-            return (false, Some(e.message()));
-        }
-        if let Err(e) = self.cb.storage_closure([h]).await {
-            return (false, Some(e.message()));
-        }
-        let defs = FrozenDefs::of(&self.cb);
-        let h = h.to_string();
-        let run = shadow_store::off_thread(move || {
-            let handler = Arc::new(TestHandler::new(Some(defs.clone())));
-            let rt = Runtime::new(defs, RuntimeOptions { handler, granted: None, fuel: Some(1_000_000) });
-            match rt.call(&h, vec![]) {
-                Ok(RtValue::Bool(true)) => (true, None),
-                Ok(_) => (false, Some("returned false".to_string())),
-                Err(e) => (false, Some(e.message())),
-            }
-        });
-        run.await.unwrap_or_else(|e| (false, Some(format!("the test crashed: {e}"))))
     }
 
     /// The effects a definition performs, as environments grant them.
@@ -2017,9 +2019,15 @@ impl Environments {
         blocked.extend(recipe_problems);
         ph.done("static recipes");
         ph.done("tests");
-        let failing: Vec<&str> = tests.iter().filter(|t| !t.pass).map(|t| t.name.as_str()).collect();
-        if !failing.is_empty() && config.policy.require_tests {
-            blocked.push(format!("failing tests: {}", failing.join(", ")));
+        if config.policy.require_tests {
+            let failing: Vec<&str> = tests.iter().filter(|t| !t.pass && !t.late).map(|t| t.name.as_str()).collect();
+            if !failing.is_empty() {
+                blocked.push(format!("failing tests: {}", failing.join(", ")));
+            }
+            let late = tests.iter().filter(|t| t.late).count();
+            if late > 0 {
+                blocked.push(format!("{late} of {} tests had no time to run: try again, and only those will", tests.len()));
+            }
         }
         for (route, h) in &entries {
             let d = self.cb.get_def(h).await?;
@@ -3160,6 +3168,30 @@ fn last10<T>(mut v: Vec<T>) -> Vec<T> {
         v.drain(..n - 10);
     }
     v
+}
+
+/// What became of a test. Only the first two say something about the code.
+enum Ran {
+    Passed,
+    Failed(String),
+    /// What it needs can't be read.
+    Unread(String),
+    /// There was no time left for it.
+    Late,
+}
+
+/// Run a test with what it needs loaded. It may take as much as a request may.
+async fn run_one(defs: Arc<FrozenDefs>, h: String) -> Ran {
+    let run = shadow_store::off_thread(move || {
+        let handler = Arc::new(TestHandler::new(Some(defs.clone())));
+        let rt = Runtime::new(defs, RuntimeOptions { handler, granted: None, fuel: None });
+        match rt.call(&h, vec![]) {
+            Ok(RtValue::Bool(true)) => Ran::Passed,
+            Ok(_) => Ran::Failed("returned false".into()),
+            Err(e) => Ran::Failed(e.message()),
+        }
+    });
+    run.await.unwrap_or_else(|e| Ran::Failed(format!("the test crashed: {e}")))
 }
 
 fn test_body(pass: bool, error: &Option<String>) -> String {

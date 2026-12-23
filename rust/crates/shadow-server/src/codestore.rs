@@ -13,7 +13,9 @@
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use http_body_util::combinators::BoxBody;
+use shadow_runtime::co::co_await;
 use shadow_runtime::eval::{Error, rt_error};
+use shadow_runtime::memory;
 use shadow_runtime::value::Value;
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -267,6 +269,12 @@ pub fn request_of(args: &[Value]) -> Result<CodeStoreRequest, Error> {
     Ok(CodeStoreRequest { method: text(req.field("method")), path, headers: pairs(req.field("headers")), body, store, caller, client_ip })
 }
 
+/// Wait for the host. It keeps the stores it has open for every request, so what it takes isn't
+/// the memory of the one that asks.
+pub fn wait<T: 'static>(answer: BoxFuture<'static, T>) -> T {
+    co_await(memory::apart(answer))
+}
+
 /// The host's answer as a Response value: its body inline when it is whole, else kept in `streams`.
 pub async fn response_of(res: hyper::Response<Body>, streams: &Streams) -> Value {
     use http_body_util::BodyExt;
@@ -281,6 +289,7 @@ pub async fn response_of(res: hyper::Response<Body>, streams: &Streams) -> Value
     match body.size_hint().exact() {
         Some(n) if n <= MAX_WHOLE => {
             let bytes = body.collect().await.map(|c| c.to_bytes()).unwrap_or_default();
+            memory::adopt(bytes.len());
             match std::str::from_utf8(&bytes) {
                 Ok(t) => shadow_runtime::http::resp(status, hs, t, vec![]),
                 // Not text (a pack, a dictionary): it can't be a Text body, so it goes out as it is.
