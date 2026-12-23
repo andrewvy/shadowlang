@@ -26,7 +26,7 @@ mod workspace;
 
 use admin::{Landed, RuleFlags, env_rule, key_for, list_pending_trust, load_pending_trust, parse_ttl, sign_and_land, trust_init};
 use approve::Change;
-use format::{describe_algorithms, describe_trust, format_changes, format_edit, format_evidence, format_held, format_review, lint_table};
+use format::{describe_algorithms, describe_trust, format_changes, format_edit, format_held, format_review, lint_table};
 use hublink::count;
 use serde_json::{Map, Value, json};
 use shadow_codebase::fix::{FixOptions, line_diff};
@@ -34,6 +34,7 @@ use shadow_codebase::{EditRequest, NsMap, TableNames};
 use shadow_core::ast::{Def, Type};
 use shadow_core::error::{Help, ShadowError};
 use shadow_core::{FsStore, check_object, nested, short_hash};
+use shadow_deploy::brings;
 use shadow_deploy::comments::{self, About};
 use shadow_deploy::env::PromoteOptions;
 use shadow_deploy::keys::expand_home;
@@ -1312,18 +1313,23 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             let opts = PromoteOptions { one_way: a.has("one-way"), drop_pending: drop_pending.clone(), grant, held, ..Default::default() };
             if cmd == "check" {
                 let (evidence, ..) = ws.envs.evaluate(&env, &ns_hash, &opts).await?;
-                out(json, &format_evidence(&evidence), to_v(&evidence));
+                let way = if json { None } else { ws.envs.way(evidence.from.as_deref(), &evidence.to).await };
+                out(json, &brings::checked(&look, &evidence, way.as_ref()), to_v(&evidence));
                 return Ok(if evidence.blocked.is_empty() { 0 } else { 1 });
             }
             let who = ws.identity.clone();
             let since = iso_now();
+            let mut asked = false;
             let promoted = match ws.envs.promote(&env, &ns_hash, &who, opts.clone()).await {
                 Err(e) if e.code == "pending" => {
                     let again = async |ws: &mut Workspace, _: &str| Ok(ws.envs.promote(&env, &ns_hash, &who, opts.clone()).await?.record);
                     // Only this command drops the jobs that it may lose.
                     let later = (!drop_pending.is_empty()).then_some(RUN_AGAIN);
                     match approve::change(ws, a, json, &e, later, again).await? {
-                        Change::Done(record) => approve::promoted(ws, *record).await,
+                        Change::Done(record) => {
+                            asked = true;
+                            approve::promoted(ws, *record).await
+                        }
                         Change::Waits(code) => return Ok(code),
                     }
                 }
@@ -1340,9 +1346,10 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                         }
                     }
                     let data = json!({ "record": to_v(&r.record), "evidence": to_v(&r.evidence), "evidenceHash": r.evidence_hash });
-                    let evidence = if r.changed() { format!("{}\n", format_evidence(&r.evidence)) } else { String::new() };
+                    let way = if json || !r.changed() { None } else { ws.envs.way(r.evidence.from.as_deref(), &r.evidence.to).await };
+                    let text = brings::done(&look, &r, way.as_ref(), asked) + &notified;
                     let done = Done { record: &r.record, got: r.changed().then_some(&r.evidence), since: &since };
-                    Ok(servers::tell(ws, json, &format!("{evidence}{}{notified}", r.did(&look)), data, done, servers::RUNS).await)
+                    Ok(servers::tell(ws, json, &text, data, done, servers::RUNS).await)
                 }
                 Err(e) if e.code == "blocked" => {
                     let h = e.detail.get("evidence").and_then(Value::as_str).unwrap_or("").to_string();
@@ -1353,7 +1360,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                         .map_err(|e| err("store", e.to_string()))?
                         .ok_or_else(|| err("missing", format!("no evidence {h}")))?;
                     let evidence: Evidence = nested::from_str(&o.body).map_err(|e| err("integrity", e.to_string()))?;
-                    out(json, &format_evidence(&evidence), json!({ "blocked": true, "evidence": to_v(&evidence) }));
+                    out(json, &brings::blocked(&look, &evidence), json!({ "blocked": true, "evidence": to_v(&evidence) }));
                     Ok(2)
                 }
                 Err(e) => Err(e),
@@ -1379,7 +1386,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                     let ns = r.ns.as_deref().unwrap_or_default();
                     let mut lines = vec![look.done(&format!("{} is back on {}", p(1), look.bold_version(ns)))];
                     if !json && let Some((_, gone)) = ws.envs.way(r.rolled_back.last().map(String::as_str), ns).await {
-                        lines.extend(format::titles(&look, '-', &gone));
+                        lines.extend(brings::titles(&look, '-', &gone));
                     }
                     let done = Done { record: &r, got: evidence.as_ref(), since: &since };
                     Ok(servers::tell(ws, json, &(lines.join("\n") + &notified), to_v(&r), done, servers::RUNS).await)

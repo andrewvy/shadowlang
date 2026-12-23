@@ -183,13 +183,14 @@ async fn a_promote_ends_with_an_error_if_the_server_cannot_change_the_tables() {
     };
     let (code, said) = ends(&["promote", "live"]);
     let why = "table links: 2 rows have the same `url` as another row, and the new version says that no two may";
-    let end = format!(
-        "\n    rules: +unique on `url`\n✓ live is now {}\n  the server stays on {}: {why}\n  \
-         Once that is put right, it goes on by itself. To take the change back: shadow rollback live\n",
+    // The server says itself what becomes of the rule.
+    let all = format!(
+        "✓ live is now {}\n  + Add Plan and unique, change links\n  ~ POST /l/:code, GET /l/:code run changed code\n  no tests\n  \
+         the server stays on {}: {why}\n  Once that is put right, it goes on by itself. To take the change back: shadow rollback live\n",
         name(&version()),
         name(&v1)
     );
-    assert!(code == Some(1) && said.ends_with(&end), "{code:?} {said}");
+    assert_eq!((code, said), (Some(1), all));
     assert_eq!(json(&s.get("/l/x").await), serde_json::json!({ "url": "https://same", "hits": 0 }));
 
     // The tables never left the version that it goes back to.

@@ -1,12 +1,11 @@
 //! What a promotion says of the tables of a version, and what a server says of them after it.
 
-use crate::live::Live;
+use crate::live::{Live, shown};
 use serde_json::{Value, json};
 use shadow_core::short_hash;
 use shadow_deploy::env::PromoteOptions;
 use shadow_deploy::look::Look;
 use shadow_deploy::records::Evidence;
-use shadow_deploy::review::format_evidence;
 use shadow_deploy::tables::{self, Done};
 use shadow_deploy::util::iso_now;
 use shadow_runtime::tablecheck::sql_state_key;
@@ -49,19 +48,18 @@ fn home(req: Request): Text / {Db<notes>} { "${Table.count(notes)}" }
 
 /// What the review says of the table.
 fn of_notes(e: &Evidence) -> Vec<String> {
-    let all = format_evidence(e);
-    all.lines().skip_while(|l| !l.starts_with("  table notes")).skip(1).take_while(|l| l.starts_with("    ")).map(|l| l.trim().to_string()).collect()
+    shown(e).lines().filter(|l| l.contains(" table notes")).map(|l| l.trim().to_string()).collect()
 }
 
 #[tokio::test]
 async fn a_review_says_which_rules_a_table_gets_and_loses() {
     let mut live = Live::new(&[("GET /", "home")]).await;
     live.edit(RULES).await;
-    assert_eq!(of_notes(&live.promote().await), [""; 0]);
+    assert_eq!(of_notes(&live.promote().await), ["+ table notes"]);
     live.edit(r#"#[on("unique", [["title"]]), on("index", [["by"], ["title"]])] table notes: Table<Int, Note>"#).await;
-    assert_eq!(of_notes(&live.promote().await), ["rules: +unique on `title`, +index on `by` and `title`"]);
+    assert_eq!(of_notes(&live.promote().await), ["+ table notes: unique on title", "+ table notes: index on by and title"]);
     live.edit(r#"#[on("index", [["title"]]), on("unique", [["title"]])] table notes: Table<Int, Note>"#).await;
-    assert_eq!(of_notes(&live.promote().await), ["rules: +index on `title`, -index on `by` and `title`"]);
+    assert_eq!(of_notes(&live.promote().await), ["+ table notes: index on title", "- table notes: index on by and title"]);
 }
 
 /// A server's state in the store: its rows of `notes` are in this shape.

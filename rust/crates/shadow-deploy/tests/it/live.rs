@@ -1,9 +1,10 @@
 //! Environments of a program that starts empty, for tests that promote it to `live`.
 
 use shadow_codebase::{Codebase, EditRequest};
-use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
+use shadow_deploy::look::Look;
 use shadow_deploy::records::Evidence;
+use shadow_deploy::{Keyring, brings};
 use shadow_store::{MemoryStore, ObjectStore};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,6 +13,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub struct Live {
     pub envs: Environments,
     keys: PathBuf,
+}
+
+/// What people read of this evidence.
+pub fn shown(e: &Evidence) -> String {
+    brings::checked(&Look::default(), e, None)
 }
 
 impl Drop for Live {

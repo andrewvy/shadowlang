@@ -8,9 +8,10 @@ use shadow_core::short_hash;
 use shadow_db::driver::{DriverModule, SqlDriver, SqlValue, open_database};
 use shadow_db::{SqlTables, read_sql_state};
 use shadow_deploy::Keyring;
+use shadow_deploy::brings;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
+use shadow_deploy::look::Look;
 use shadow_deploy::records::{Evidence, LeftTable};
-use shadow_deploy::review::format_evidence;
 use shadow_runtime::eval::{Runtime, RuntimeOptions};
 use shadow_runtime::handlers::CodebaseDefs;
 use shadow_runtime::tablecheck::{Did, SqlState};
@@ -67,6 +68,11 @@ pub struct Fx {
 
 fn routes() -> IndexMap<String, String> {
     [("POST /links/:code", "add"), ("GET /links/:code", "get"), ("GET /count", "count")].into_iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+}
+
+/// What people read of this evidence.
+fn told(e: &Evidence) -> String {
+    brings::checked(&Look::default(), e, None)
 }
 
 async fn edit(envs: &mut Environments, source: &str, renames: Vec<(String, String)>) {
@@ -377,7 +383,7 @@ async fn a_renamed_table_keeps_its_rows_and_what_is_made_under_its_old_name_has_
     let r = fx.envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
     let tables = r.evidence.tables.clone().unwrap();
     assert_eq!((tables.len(), &tables[0]["name"], &tables[0]["called"]), (1, &"links".into(), &"archive".into()));
-    assert!(format_evidence(&r.evidence).contains("  table archive (kept as links): rows Link "), "{}", format_evidence(&r.evidence));
+    assert!(told(&r.evidence).contains("\n  ~ GET /count         now uses only table archive\n  no tests"), "{}", told(&r.evidence));
     refresh(&c, &base).await;
     assert_eq!(json(c.get(format!("{base}/links/a"))).await, serde_json::json!({ "url": "https://a", "hits": 0 }));
 
@@ -388,10 +394,9 @@ async fn a_renamed_table_keeps_its_rows_and_what_is_made_under_its_old_name_has_
     let e = fx.envs.promote("prod", &with_new, "human:morgan", PromoteOptions::default()).await.err().unwrap();
     assert!(e.text.ends_with("GET /count needs Db<links~2> (the table `links`), which prod does not grant"), "{}", e.text);
     let (evidence, ..) = fx.envs.evaluate("prod", &with_new, &PromoteOptions::default()).await.unwrap();
-    let said = format_evidence(&evidence);
+    let said = told(&evidence);
     assert!(said.contains("--grant 'Db<links~2>'`"), "{said}");
-    assert!(said.contains("  effects POST /links/:code: {Db<links> (the table `archive`)}\n"), "{said}");
-    assert!(said.contains("  effects GET /count: {Db<links~2> (the table `links`)}  (+Db<links~2> -Db<links>)\n"), "{said}");
+    assert!(said.contains("\n  ~ GET /count  now reads links; no longer uses table archive\n  + table links\n"), "{said}");
     fx.envs.configure("prod", None, Some(vec!["Db<links>".into(), "Db<links~2>".into()]), None, "human:morgan", None).await.unwrap();
     fx.envs.promote("prod", &with_new, "human:morgan", PromoteOptions::default()).await.unwrap();
     refresh(&c, &base).await;
@@ -403,12 +408,10 @@ async fn a_renamed_table_keeps_its_rows_and_what_is_made_under_its_old_name_has_
     let (without, _) = ns(&mut fx.envs).await;
     let r = fx.envs.promote("prod", &without, "human:morgan", PromoteOptions::default()).await.unwrap();
     assert_eq!(r.evidence.left, [LeftTable { table: "links~2".into(), called: Some("links".into()) }]);
-    let said = format_evidence(&r.evidence);
-    assert!(said.contains("  table links (kept as links~2) is not used any more; its rows stay in the database"), "{said}");
+    assert!(told(&r.evidence).contains("\n  - table links, its rows stay\n"), "{}", told(&r.evidence));
     let r = fx.envs.promote("prod", &with_new, "human:morgan", PromoteOptions::default()).await.unwrap();
     assert!(r.evidence.left.is_empty());
-    let said = format_evidence(&r.evidence);
-    assert!(said.contains("  table links (kept as links~2): rows Link ") && said.contains(", used again with the rows it held before"), "{said}");
+    assert!(told(&r.evidence).contains("\n  + table links, with the rows it held before\n"), "{}", told(&r.evidence));
     // A rollback says the same of the tables it changes between.
     let (back, _) = fx.envs.get("prod").await.unwrap().unwrap();
     fx.envs.rollback("prod", None, "human:morgan", None).await.unwrap();
@@ -433,7 +436,7 @@ async fn one_table_under_two_names_is_not_promoted() {
     assert_eq!(
         evidence.blocked,
         [
-            "table archive: `archive` and `links` are names of one table here, so what one writes the others read; save the one that should be a new, empty table again (`shadow view links | shadow save -`), or delete the one that isn't used"
+            "table archive: `archive` and `links` are names of one table here, so what one writes the others read. Save the one that should be a new, empty table again (`shadow view links | shadow save -`), or delete the one that isn't used"
         ]
     );
 }

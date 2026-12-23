@@ -1,11 +1,11 @@
 //! What a review says that code does with the program's data: a promotion by route, a merge request
 //! by name.
 
-use crate::live::Live;
+use crate::live::{Live, shown};
 use serde_json::json;
 use shadow_deploy::compare::{Comparison, Outline, Wrote, between};
 use shadow_deploy::records::Evidence;
-use shadow_deploy::review::{data_lines, data_news, format_evidence};
+use shadow_deploy::review::{data_lines, data_news};
 
 /// What each entry point does that the evidence tells of, and what of it is new.
 fn said(e: &Evidence) -> Vec<String> {
@@ -56,15 +56,15 @@ async fn evidence_says_what_each_new_or_changed_route_does_with_data() {
     assert_eq!(
         said(&e),
         [
-            "SCHEDULE night daily at 03:00 Europe/Paris: reads audits; writes audits",
+            "SCHEDULE night daily at 03:00 Europe/Paris: writes audits; reads audits",
             "GET /list: reads notes",
-            "POST /join: reads members; sends Member.email (personal) to https://mail.example",
-            "POST /backup: reads notes; writes audits",
-            "GET /me: reads members; writes audits; answers with Member.email (personal)",
+            "POST /join: sends Member.email (personal) to https://mail.example; reads members",
+            "POST /backup: writes audits; reads notes",
+            "GET /me: answers with Member.email (personal); writes audits; reads members",
         ]
     );
-    let text = format_evidence(&e);
-    assert!(text.contains("  effects GET /list: {Db<notes>}  (+Db<notes>)\n    reads notes\n"), "{text}");
+    let text = shown(&e);
+    assert!(text.contains("\n  + GET /list     reads notes\n"), "{text}");
 
     // Only what differs is told, and the table goes by what it is called now in both versions.
     live.rename(&[("notes", "posts")]).await;
@@ -72,8 +72,7 @@ async fn evidence_says_what_each_new_or_changed_route_does_with_data() {
     let e = live.promote().await;
     assert_eq!(said(&e), ["GET /list: now writes posts"]);
     assert_eq!(json!(e.data), json!([{ "route": "GET /list", "reads": ["posts"], "writes": ["posts"], "was": { "reads": ["posts"] } }]));
-    let text = format_evidence(&e);
-    assert!(text.contains("  effects GET /list: {Db<notes> (the table `posts`)}\n    reads posts; writes +posts\n"), "{text}");
+    assert!(shown(&e).contains("\n  ~ GET /list  now writes posts\n"), "{}", shown(&e));
 }
 
 #[tokio::test]
@@ -140,7 +139,7 @@ fn fixture.fill(): Unit / {Db<audits>} { Table.put(audits, \"a\", Note { text: \
         [
             "tidy: writes notes",
             "again: writes notes",
-            "count: reads notes; writes notes",
+            "count: writes notes; reads notes",
             "list: now writes notes",
             "card: answers with Member.email (personal)",
             "me: nothing new",

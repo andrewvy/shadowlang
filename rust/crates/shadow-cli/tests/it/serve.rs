@@ -202,13 +202,22 @@ async fn promote_checks_the_rows_a_server_keeps_in_its_own_store() {
     shadow(&work, &["edit", "todos.shd"]);
     let (code, out) = shadow_status(&work, &["promote", "prod"], Some(&data));
     assert_eq!(code, 2, "{out}");
-    let hint = r#"if `name` in `Todo` is what `title` was, write `#[was("title")] name`, and the rows move without a migration; otherwise name the old shape"#;
+    let hint =
+        r#"if `name` in `Todo` is what `title` was, write `#[was("title")] name`, and the rows move without a migration; otherwise name the earlier type"#;
     assert!(out.contains(hint), "{out}");
     std::fs::write(work.join("todos.shd"), named.replace("name: Text, done", "#[was(\"title\")] name: Text, done")).unwrap();
     shadow(&work, &["edit", "todos.shd"]);
     let (code, out) = shadow_status(&work, &["promote", "prod"], Some(&data));
     assert_eq!(code, 0, "{out}");
     assert!(out.contains(", title is now name") && !out.contains("without") && !out.contains("one-way"), "{out}");
+}
+
+/// How many of the two tests ran for this promote, by its `--json`. The others' results were kept.
+fn run_again(promoted: &str) -> usize {
+    let v: serde_json::Value = serde_json::from_str(promoted).unwrap();
+    let tests = v["evidence"]["tests"].as_array().unwrap();
+    assert!(tests.len() == 2 && tests.iter().all(|t| t["pass"] == true), "{promoted}");
+    tests.iter().filter(|t| t["cached"] != true).count()
 }
 
 const LABEL_V1: &str = "fn todos.label(t: Todo): Text { t.title }\ntest labelIsTitle { todos.label(Todo { title: \"a\", done: false }) == \"a\" }\ntest doneStartsFalse { Todo { title: \"a\", done: false }.done == false }\n";
@@ -231,8 +240,8 @@ async fn a_prepared_workspace_reuses_test_results_by_hash_and_still_checks_the_r
     shadow(&work, &["edit", "label.shd"]);
     shadow(&work, &["env", "create", "prod", "--grant", "Db", "--route", "POST /todos/:id=todos.add"]);
     // The build: every test runs.
-    let out = shadow(&work, &["promote", "prod"]);
-    assert!(out.contains("tests: 2/2 pass (2 run, 0 cached by hash)"), "{out}");
+    let out = shadow(&work, &["promote", "prod", "--json"]);
+    assert_eq!(run_again(&out), 2, "{out}");
     // Rows written by what was served.
     let mut child = Command::new(env!("CARGO_BIN_EXE_shadow"))
         .args(["serve", "prod", "--port", "0", "--host", "127.0.0.1", "--data", data.to_str().unwrap()])
@@ -255,15 +264,12 @@ async fn a_prepared_workspace_reuses_test_results_by_hash_and_still_checks_the_r
 
     // A start: the same code over the rows, with no test run.
     let out = shadow(&work, &["promote", "prod", "--data", data.to_str().unwrap(), "--json"]);
-    let again: serde_json::Value = serde_json::from_str(&out).unwrap();
-    let tests = again["evidence"]["tests"].as_array().unwrap();
-    assert!(tests.len() == 2 && tests.iter().all(|t| t["pass"] == true && t["cached"] == true), "{out}");
+    assert_eq!(run_again(&out), 0, "{out}");
     // A changed definition: the test that reaches it runs again, the other stays cached.
     std::fs::write(work.join("label.shd"), LABEL_V2).unwrap();
     shadow(&work, &["edit", "label.shd"]);
-    let (code, out) = shadow_status(&work, &["promote", "prod", "--data", data.to_str().unwrap()], None);
-    assert_eq!(code, 0, "{out}");
-    assert!(out.contains("tests: 2/2 pass (1 run, 1 cached by hash)"), "{out}");
+    let out = shadow(&work, &["promote", "prod", "--data", data.to_str().unwrap(), "--json"]);
+    assert_eq!(run_again(&out), 1, "{out}");
     // A new image whose row type the kept rows no longer fit: its build passes (no rows there),
     // and its start is blocked by the rows, though every test result is cached.
     let image2 = tmp.path().join("image2");
@@ -274,11 +280,11 @@ async fn a_prepared_workspace_reuses_test_results_by_hash_and_still_checks_the_r
     shadow(&image2, &["edit", "todos.shd"]);
     shadow(&image2, &["edit", "label.shd"]);
     shadow(&image2, &["env", "create", "prod", "--grant", "Db", "--route", "POST /todos/:id=todos.add"]);
-    let out = shadow(&image2, &["promote", "prod"]);
-    assert!(out.contains("tests: 2/2 pass (2 run, 0 cached by hash)"), "{out}");
-    let (code, out) = shadow_status(&image2, &["promote", "prod", "--data", data.to_str().unwrap()], None);
+    let out = shadow(&image2, &["promote", "prod", "--json"]);
+    assert_eq!(run_again(&out), 2, "{out}");
+    let (code, out) = shadow_status(&image2, &["promote", "prod", "--data", data.to_str().unwrap(), "--json"], None);
     assert_eq!(code, 2, "blocked: {out}");
-    assert!(out.contains("(0 run, 2 cached by hash)") && out.contains("no migration leads from them"), "{out}");
+    assert!(run_again(&out) == 0 && out.contains("no migration leads from them"), "{out}");
 }
 
 /// --keep (or SHADOW_KEEP): only the kept copy goes to the app's store; rows stay where they
