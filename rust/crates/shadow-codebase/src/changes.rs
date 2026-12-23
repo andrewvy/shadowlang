@@ -79,23 +79,16 @@ use shadow_core::error::{DiagParts, ShadowError};
 use shadow_core::hash::utf16_cmp;
 use shadow_core::{hash_of, short_hash};
 use shadow_lang::core::direct_deps;
+use shadow_store::PARALLEL_READS;
 use std::cell::LazyCell;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 use undo::Standing;
-
-/// How many objects to read from the store at once while walking a set.
-const PARALLEL_READS: usize = 16;
 
 /// How far back past a head patch written by a build without change sets to look for the set.
 const LEGACY_LOOKBACK: usize = 8;
 
-/// Previews of merges kept in memory.
-const MAX_PREVIEWS: usize = 8;
-
-/// Versions of branches to keep in memory which changes they have.
-const MAX_HAD: usize = 4;
 /// Changes to name in a message; the error's detail has them all.
 const MAX_LISTED: usize = 10;
 
@@ -365,6 +358,18 @@ pub struct Preview {
     /// The target's names before and after.
     pub before: NsMap,
     pub ns: NsMap,
+}
+
+impl Preview {
+    /// About how much memory it takes.
+    fn bytes(&self) -> usize {
+        self.before.bytes() + self.ns.bytes() + written_bytes(&(&self.changes, &self.held, &self.todos))
+    }
+}
+
+/// About how much memory something takes: twice what it does as JSON.
+fn written_bytes(it: &impl Serialize) -> usize {
+    serde_json::to_vec(it).map_or(0, |json| 2 * json.len())
 }
 
 /// A branch's change set, as its head patch describes it.
@@ -1024,14 +1029,22 @@ impl Codebase {
 
     /// One change by id.
     pub async fn get_change(&self, id: &str) -> CbResult<Change> {
-        let mut raws = HashMap::new();
-        self.read_raws(&mut raws, vec![id.to_string()]).await?;
-        if !is_record(&raws[id])
-            && let Some(par) = raws[id].get("parent").and_then(Value::as_str).map(str::to_string)
-        {
-            self.read_raws(&mut raws, vec![par]).await?;
-        }
-        Self::change_from_raw(id, &raws[id], &raws)
+        let mut one = self.get_changes(&[id.to_string()]).await?;
+        Ok(one.remove(0))
+    }
+
+    /// These changes, in this order, read together.
+    pub async fn get_changes(&self, ids: &[String]) -> CbResult<Vec<Change>> {
+        self.changes_from(&mut HashMap::new(), ids).await
+    }
+
+    /// These changes, in this order. `raws`: what was read of the store so far, by id.
+    async fn changes_from(&self, raws: &mut HashMap<String, Value>, ids: &[String]) -> CbResult<Vec<Change>> {
+        self.read_raws(raws, ids.to_vec()).await?;
+        let parent = |id: &String| raws[id].get("parent").and_then(Value::as_str).map(str::to_string);
+        let parents: Vec<String> = ids.iter().filter(|id| !is_record(&raws[*id])).filter_map(parent).collect();
+        self.read_raws(raws, parents).await?;
+        ids.iter().map(|id| Self::change_from_raw(id, &raws[id], raws)).collect()
     }
 
     /// Every change these reach (themselves and their dependencies, all the way down).
@@ -1045,15 +1058,10 @@ impl Codebase {
         let mut raws: HashMap<String, Value> = HashMap::new();
         let mut wave: Vec<String> = sorted(roots.iter().filter(|r| !have.contains(*r)).cloned().collect());
         while !wave.is_empty() {
-            self.read_raws(&mut raws, wave.clone()).await?;
-            let parents: Vec<String> =
-                wave.iter().filter(|id| !is_record(&raws[*id])).filter_map(|id| raws[id].get("parent").and_then(Value::as_str).map(str::to_string)).collect();
-            self.read_raws(&mut raws, parents).await?;
             let mut next = Vec::new();
-            for id in &wave {
-                let c = Self::change_from_raw(id, &raws[id], &raws)?;
+            for c in self.changes_from(&mut raws, &wave).await? {
                 next.extend(c.deps.iter().filter(|d| !have.contains(*d) && !g.nodes.contains_key(*d)).cloned());
-                g.nodes.insert(id.clone(), c);
+                g.nodes.insert(c.id.clone(), c);
             }
             wave = sorted(next).into_iter().filter(|d| !g.nodes.contains_key(d)).collect();
         }
@@ -1438,24 +1446,18 @@ impl Codebase {
     pub async fn changes(&mut self, branch: &str, limit: usize) -> CbResult<ChangeList> {
         let Some((ptr, _)) = self.get_branch(branch).await? else { return Err(err("missing", format!("no branch named '{branch}'"))) };
         let set = self.branch_set(&ptr).await?;
-        let mut queue: BinaryHeap<(String, String)> = BinaryHeap::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        for h in &set.heads {
-            let c = self.get_change(h).await?;
-            seen.insert(h.clone());
-            queue.push((c.time.clone(), h.clone()));
-        }
+        let mut seen: HashSet<String> = set.heads.iter().cloned().collect();
+        let mut next = set.heads;
+        let mut queue: BTreeMap<(String, String), Change> = BTreeMap::new();
         let mut out = Vec::new();
-        while out.len() < limit {
-            let Some((_, id)) = queue.pop() else { break };
-            let c = self.get_change(&id).await?;
-            for d in &c.deps {
-                if seen.insert(d.clone()) {
-                    let dc = self.get_change(d).await?;
-                    queue.push((dc.time.clone(), d.clone()));
-                }
+        loop {
+            queue.extend(self.get_changes(&next).await?.into_iter().map(|c| ((c.time.clone(), c.id.clone()), c)));
+            if out.len() >= limit {
+                break;
             }
-            out.push(c);
+            let Some((_, newest)) = queue.pop_last() else { break };
+            next = newest.deps.iter().filter(|d| seen.insert(d.to_string())).cloned().collect();
+            out.push(newest);
         }
         Ok(ChangeList { branch: branch.to_string(), changes: out, held: set.held, more: !queue.is_empty() })
     }
@@ -1508,18 +1510,16 @@ impl Codebase {
         Ok(g.order(&new).iter().map(|id| g.nodes[id].clone()).collect())
     }
 
-    /// Every change a branch has. The last few answers are kept.
+    /// Every change a branch has.
     async fn changes_on(&mut self, branch: &BranchPtr) -> CbResult<Arc<HashSet<String>>> {
         let Some(head) = &branch.head else { return Ok(Arc::default()) };
-        if let Some((_, had)) = self.had.iter().find(|(h, _)| h == head) {
-            return Ok(had.clone());
+        let key = format!("changes at {head}");
+        if let Some(had) = self.known(&key) {
+            return Ok(had);
         }
         let heads = self.branch_heads(branch).await?;
         let had: Arc<HashSet<String>> = Arc::new(self.explore(&heads).await?.nodes.into_keys().collect());
-        if self.had.len() == MAX_HAD {
-            self.had.remove(0);
-        }
-        self.had.push((head.clone(), had.clone()));
+        self.remember(&key, had.clone(), had.iter().map(|id| 2 * id.len()).sum());
         Ok(had)
     }
 
@@ -1528,29 +1528,30 @@ impl Codebase {
     /// branch lacks is read, but for the first question about it.
     pub async fn incoming(&mut self, into: &str, heads: &[String]) -> CbResult<Vec<Change>> {
         let Some((dst, _)) = self.get_branch(into).await? else { return Err(err("missing", format!("no branch named '{into}'"))) };
+        let key = hash_of(&json!(["incoming", heads, dst.head]));
+        if let Some(changes) = self.known::<Vec<Change>>(&key) {
+            return Ok(changes.to_vec());
+        }
         let have = self.changes_on(&dst).await?;
         let mut g = self.explore_past(heads, &have).await?;
         let order = g.order(&g.nodes.keys().cloned().collect());
-        Ok(order.iter().filter_map(|id| g.nodes.remove(id)).collect())
+        let changes: Vec<Change> = order.iter().filter_map(|id| g.nodes.remove(id)).collect();
+        self.remember(&key, Arc::new(changes.clone()), written_bytes(&changes));
+        Ok(changes)
     }
 
     /// What adding the changes `incoming` reaches to branch `into` would do, without writing
     /// anything: the changes it would bring (in the order they would apply), the names held as
     /// conflicts on the result that a brought change takes part in, and the namespace after.
-    /// The last few answers are kept: someone reading a review asks for the same one many times.
+    /// Answers are kept: someone reading a review asks for the same one many times.
     pub async fn preview(&mut self, into: &str, incoming: &[String]) -> CbResult<Preview> {
         let Some((dst, _)) = self.get_branch(into).await? else { return Err(err("missing", format!("no branch named '{into}'"))) };
-        let of = (dst.ns.clone(), dst.head.clone(), incoming.to_vec());
-        if let Some(i) = self.previews.iter().position(|(k, _)| *k == of) {
-            let kept = self.previews.remove(i);
-            self.previews.push(kept.clone());
-            return Ok(kept.1);
+        let key = hash_of(&json!(["preview", incoming, dst.ns, dst.head]));
+        if let Some(p) = self.known::<Preview>(&key) {
+            return Ok(Preview::clone(&p));
         }
         let p = self.preview_onto(&dst, incoming).await?;
-        if self.previews.len() == MAX_PREVIEWS {
-            self.previews.remove(0);
-        }
-        self.previews.push((of, p.clone()));
+        self.remember(&key, Arc::new(p.clone()), p.bytes());
         Ok(p)
     }
 

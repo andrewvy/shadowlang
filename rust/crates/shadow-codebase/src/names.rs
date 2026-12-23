@@ -507,7 +507,7 @@ impl Names for WrittenNames<'_, '_> {
 
 /// The hash a reference in code stored as `own` stands for (a member of its own cycle is
 /// written by position).
-pub(crate) fn hash_in(own: &str, e: &Expr) -> Option<String> {
+pub fn hash_in(own: &str, e: &Expr) -> Option<String> {
     match &e.k {
         ExprKind::Ref { h, .. } => Some(h.clone()),
         ExprKind::CRef { i, .. } => own.rfind('.').map(|dot| format!("{}.{i}", &own[..dot])),
@@ -521,7 +521,7 @@ pub(crate) fn hash_in(own: &str, e: &Expr) -> Option<String> {
 pub(crate) fn by_name(d: &TermDef, own: &str, name: &mut dyn FnMut(&str, usize) -> Option<String>) -> TermDef {
     let mut seen: HashMap<String, usize> = HashMap::new();
     let mut out = d.clone();
-    out.body = map_expr(d.body.clone(), &mut |e| {
+    out.body = map_expr(out.body, &mut |e| {
         let Some(h) = hash_in(own, &e) else { return e };
         let i = seen.entry(h.clone()).or_default();
         *i += 1;
