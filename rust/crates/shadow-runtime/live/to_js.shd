@@ -308,7 +308,7 @@ fn literal(v: Json): Text / {Fail<Text>} {
 fn nothing(e: Json): Bool { kind(e) == "lit" && match Json.get(e, "v") { Some(v) => Json.isNull(v), None => false } }
 
 /// Only the comparisons that every program has: a type's own `Eq` would have to be called.
-fn builtin(e: Json): Text / {Fail<Text>} {
+fn builtinName(e: Json): Text / {Fail<Text>} {
   only(e, ["k", "name", "d"]);
   List.map(items(e, "d"), fn(d: Json) => {
     let of = match Json.get(d, "ty") { Some(t) => Json.encode(t), None => "" };
@@ -340,7 +340,7 @@ fn made(e: Json, outer: Scope): Js / {Fail<Text>} {
     "local" => { only(e, ["k", "i"]); whole(variable(e, s).js) },
     "ref" => { only(e, ["k", "h"]); whole(mark(s.world, "f " ++ word(e, "h"))) },
     "cref" => { only(e, ["k", "i"]); whole(mark(s.world, "f " ++ Option.withDefault(called(e, s.me), ""))) },
-    "builtin" => whole(named(s, builtin(e))),
+    "builtin" => whole(named(s, builtinName(e))),
     "op" => { only(e, ["k", "eff", "op"]); if word(e, "eff") == s.world.effect { whole(named(s, s.world.page ++ "." ++ word(e, "op"))) } else { Fail.fail(word(e, "op") ++ " does not run in the browser") } },
     "call" => { only(e, ["k", "f", "args", "pipe"]); call(get(e, "f"), items(e, "args"), s) },
     "lam" => { only(e, ["k", "params", "body"]); Js { js: lambda(e, outer), holds: 0 } },
@@ -451,7 +451,7 @@ fn direct(name: Text, args: List<Json>, s: Scope): Option<Js> / {Fail<Text>} {
 
 fn call(f: Json, args: List<Json>, s: Scope): Js / {Fail<Text>} {
   if kind(f) == "builtin" {
-    let name = builtin(f);
+    let name = builtinName(f);
     match direct(name, args, s) { Some(js) => js, None => if name == "List.concat" { whole(named(s, "List.extend") ++ "(" ++ all(args, s) ++ ")") } else { plainly(f, args, s) } }
   } else {
     match opened(f, args, s, false) { Some(o) => if flat(o.body, o.scope) { made(o.body, o.scope) } else { plainly(f, args, s) }, None => plainly(f, args, s) }
