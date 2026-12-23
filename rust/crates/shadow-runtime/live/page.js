@@ -152,23 +152,35 @@ const engineOf = url => {
     worker.postMessage({ url, question });
   };
   // One that broke starts anew with the next question.
-  const said = (name, t) => { const n = now; now = null; if (name === 'app:broken') stop(); if (!waits.has(n) && real(n).isConnected) send(name, { target: n, detail: plain(t) }); next(); };
-  const gone = new MutationObserver(() => { for (const n of all) if (!real(n).isConnected) { all.delete(n); waits.delete(n); } if (!all.size) { stop(); gone.disconnect(); engines.delete(url); } });
+  const said = (name, t) => { const n = now; now = null; if (name === 'app:broken') stop(); if (all.has(n) && !waits.has(n) && real(n).isConnected) send(name, { target: n, detail: plain(t) }); next(); };
+  const tidy = () => { for (const n of all) if (!real(n).isConnected) { all.delete(n); waits.delete(n); } if (!all.size) { stop(); gone.disconnect(); engines.delete(url); } };
+  const gone = new MutationObserver(tidy);
   gone.observe(document, { childList: true, subtree: true });
-  engines.set(url, g = { ask: (n, question) => { all.add(n); waits.delete(n); waits.set(n, question); next(); } });
+  engines.set(url, g = { ask: (n, question) => { all.add(n); waits.delete(n); waits.set(n, question); next(); }, leave: n => { if (all.delete(n)) { waits.delete(n); tidy(); } } });
   return g;
 };
-const Page_engine = (n, url, question) => engineOf(url).ask(n, question);
+// An element asks one engine at a time, and none without an address.
+const Page_engine = (n, url, question) => { for (const [u, g] of engines) if (u !== url) g.leave(n); if (url) engineOf(url).ask(n, question); };
 // A page made in the tab, in a frame that shares nothing with this one. Its own policy lets it load nothing and run one script
-// (bridge.js), which tells of the links and forms that the reader uses.
-const frames = new Set();
-const framed = html => { const start = /^\s*<!doctype[^>]*>/i.exec(html)?.[0] ?? '<!doctype html>'; return start + `<meta http-equiv="content-security-policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:; form-action 'none'; base-uri 'none'; script-src '` + bridge[0] + `'">` + html.slice(html.startsWith(start) ? start.length : 0) + '<scr' + 'ipt>' + bridge[1] + '<\/script>'; };
+// (bridge.js), which tells of the links and forms that the reader uses. Both come before all that the page holds, so nothing in
+// it can take them out.
+const frames = new WeakMap();
+const framed = html => `<!doctype html><meta http-equiv="content-security-policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:; form-action 'none'; base-uri 'none'; script-src '` + bridge[0] + `'">` + '<scr' + 'ipt>' + bridge[1] + '<\/script>' + html;
+const heardFrame = e => {
+  const f = [...doc.querySelectorAll('iframe')].find(f => f.contentWindow === e.source), { method, url, body } = e.data ?? {};
+  if (f && frames.has(f) && f.srcdoc && [method, url, body].every(x => typeof x === 'string')) send('app:visit', { target: f, detail: plain(JSON.stringify({ method, url, body })) });
+};
 const Page_frameOf = (n, html) => {
-  if (!frames.size) addEventListener('message', e => { for (const f of frames) if (!f.isConnected) frames.delete(f); else if (f.contentWindow === e.source) { const { method, url, body } = e.data ?? {}; if ([method, url, body].every(x => typeof x === 'string')) send('app:visit', { target: f, detail: plain(JSON.stringify({ method, url, body })) }); } });
-  frames.add(n);
-  n.setAttribute('sandbox', 'allow-scripts allow-forms');
+  if (!frames.size) { frames.size = 1; addEventListener('message', heardFrame); }
   const page = framed(html);
-  if (n.srcdoc !== page) n.srcdoc = page;
+  let f = frames.get(n);
+  if (!f) {
+    frames.set(n, f = {});
+    // A page that loads after this one is one that it went to by itself. This one comes back, but not without end.
+    n.addEventListener('load', () => { if (!n.srcdoc) return; if (!f.there) f.there = 1; else if (f.back++ < 3) { f.there = 0; n.srcdoc = n.srcdoc; } });
+  }
+  n.setAttribute('sandbox', 'allow-scripts allow-forms');
+  if (n.srcdoc !== page) { f.there = f.back = 0; n.srcdoc = page; }
 };
 
 // ---------- the window ----------

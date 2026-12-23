@@ -93,7 +93,7 @@ effect Page {
   fn island(code: Text, of: List<Node>): Int
   fn listen(n: Node, event: Text): Unit
   /// Asks the engine at `url` for this element: "app:answer" or "app:broken" comes with what it says, unless it was asked
-  /// something newer meanwhile.
+  /// something newer meanwhile. Without an address, it asks none any more.
   fn engine(n: Node, url: Text, question: Text): Unit
   /// Shows a page in this frame. "app:visit" comes with what the reader follows or sends there.
   fn frameOf(n: Node, page: Text): Unit

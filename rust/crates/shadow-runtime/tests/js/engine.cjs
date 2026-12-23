@@ -40,13 +40,34 @@ const [, , chrome, file] = process.argv, { csp, code, script, page, engine, wasm
   is("a form that posts", await visit(11, () => document.getElementById("post").click()), { method: "POST", url: "/send", body: "q=%C3%A9%26" });
   is("another button", await visit(12, () => document.getElementById("other").click()), { method: "GET", url: "/else?q=%C3%A9%26", body: "" });
   is("a link in a drawing", await visit(13, () => document.getElementById("t").dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))), { method: "GET", url: "/drawn", body: "" });
+  // Text before the doctype, names that hide what the bridge calls, links of other kinds, and an end that is left open.
+  await set("page", `\u00a0\v<!doctype html><img src="/picture"><link rel="stylesheet" href="/style"><p id="p">second</p><map><area id="area" href="/area"></map><svg><a xlink:href="/xlink"><text id="x" y="20">x</text></a></svg><div id="host"><template shadowrootmode="open"><a href="/shadow">s</a></template></div><a href="/hidden"><form id="hides"><input name="closest"><input name="getAttribute"></form></a><!-- <a`);
+  const there = async (f, want) => { for (let i = 0; i < 30; i++) { await p.run(() => new Promise(r => setTimeout(r, 300))); try { if (await inside(f) === want) return want; } catch { } } return "not there"; };
+  is("the second page", await there(() => document.getElementById("p")?.textContent, "second"), "second");
+  const click = { bubbles: true, cancelable: true, composed: true };
+  is("an area", await visit(14, () => document.getElementById("area").click()), { method: "GET", url: "/area", body: "" });
+  is("an older link in a drawing", await visit(15, c => document.getElementById("x").dispatchEvent(new MouseEvent("click", c)), click), { method: "GET", url: "/xlink", body: "" });
+  is("a link in a shadow root", await visit(16, () => document.getElementById("host").shadowRoot.querySelector("a").click()), { method: "GET", url: "/shadow", body: "" });
+  is("a link around a form", await visit(17, c => document.getElementById("hides").dispatchEvent(new MouseEvent("click", c)), click), { method: "GET", url: "/hidden", body: "" });
+  // A page that goes elsewhere by itself is put back.
+  await set("page", `<p id="p">third</p><div id="host"><template shadowrootmode="closed"><a href="/closed">s</a></template></div>`);
+  is("the third page", await there(() => document.getElementById("p")?.textContent, "third"), "third");
+  await inside(() => { location.href = "/closed"; }); await p.run(() => new Promise(r => setTimeout(r, 900)));
+  is("the page is back", await there(() => document.getElementById("p")?.textContent, "third"), "third");
+  is("each was told once", (await said()).length, 17);
+  asked.splice(asked.indexOf("/closed"), 1);
   is("what ran in it", await inside(() => [document.title, origin, (() => { try { return parent.document.title; } catch { return "shut off"; } })()]), ["", "null", "shut off"]);
   is("what was asked for", asked.filter(u => !["/", "/favicon.ico", code, engine, "/_shadow/engine.js"].includes(u)), []);
+  // A button that sends no form does what else it does: here, it closes the menu it is in.
+  const menu = () => p.run(() => document.getElementById("menu").matches(":popover-open"));
+  const before0 = (await said()).length; await p.click("#open"); const opened = await menu(); await p.click("#pick"); is("a button of a menu", [opened, await menu(), (await until(before0 + 1)).at(-1)], [true, false, "said picked"]);
   // Another window's messages are nobody's.
   const before = (await said()).length;
   await p.run(() => { postMessage({ method: "GET", url: "/forged", body: "" }, "*"); return new Promise(r => setTimeout(r, 900)); });
   is("a message from elsewhere", (await said()).length, before);
   is("errors", p.errors.filter(e => !/unreachable/.test(e)), []);
+  // Without a page of its own, the frame is what the view says.
+  await set("page", "-"); is("its sandbox", await p.run(() => { const f = document.getElementById("frame"); return [f.getAttribute("sandbox"), f.hasAttribute("srcdoc")]; }), ["", false]);
   await browser.close(); server.closeAllConnections(); server.close();
   console.log(wrong.length ? wrong.join("\n") : "ok");
 })().catch(e => { console.log(e.stack); process.exit(1); });

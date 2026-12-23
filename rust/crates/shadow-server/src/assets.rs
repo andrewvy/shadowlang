@@ -11,7 +11,7 @@ use bytes::Bytes;
 use shadow_core::asset::{asset_key, ext_for, read_asset_body};
 use shadow_store::ObjectStore;
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub const ASSET_PREFIX: &str = "/_shadow/a/";
 pub const DERIVED_PREFIX: &str = "/_shadow/d/";
@@ -27,9 +27,14 @@ pub fn parse_derived(path: &str) -> Option<(&str, bool)> {
 /// How many bytes of assets a server keeps in memory.
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 
+/// The largest one that it keeps.
+const LARGEST: usize = CACHE_BYTES / 4;
+
 #[derive(Default)]
 pub struct AssetCache {
     inner: Mutex<Cache>,
+    /// Held by the one compression that is going on.
+    packing: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -57,7 +62,7 @@ impl AssetCache {
     }
 
     fn put(&self, sha: &str, media: String, body: Bytes) {
-        if body.len() > CACHE_BYTES / 4 {
+        if body.len() > LARGEST {
             return;
         }
         let mut c = self.inner.lock().unwrap();
@@ -76,19 +81,28 @@ impl AssetCache {
     }
 
     /// An answer with a WebAssembly module in the coding that the client takes, if it takes one. Modules are megabytes, so each
-    /// is compressed once and well, away from other requests, and kept.
+    /// is compressed once and well, away from other requests, and kept. One that stays too large to keep is sent as it is.
     pub async fn packed(&self, sha: &str, body: Bytes, coding: &'static str) -> Option<Bytes> {
         let name = format!("{sha}.{coding}");
-        if let Some((_, b)) = self.get(&name) {
-            return Some(b);
+        let kept = || self.get(&name).map(|(_, b)| Some(b).filter(|b| !b.is_empty()));
+        if let Some(b) = kept() {
+            return b;
         }
-        let out = tokio::task::spawn_blocking(move || match coding {
-            "br" => crate::server::brotli(&body, 9),
-            _ => crate::server::gzip(&body),
+        // Who asks meanwhile waits for it. The lock goes with the work, which goes on when the client has gone.
+        let turn = self.packing.clone().lock_owned().await;
+        if let Some(b) = kept() {
+            return b;
+        }
+        let out = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            match coding {
+                "br" => crate::server::brotli(&body, 9),
+                _ => crate::server::gzip(&body),
+            }
         });
-        let out = Bytes::from(out.await.ok()??);
-        self.put(&name, String::new(), out.clone());
-        Some(out)
+        let out = Some(Bytes::from(out.await.ok()??)).filter(|b| b.len() <= LARGEST);
+        self.put(&name, String::new(), out.clone().unwrap_or_default());
+        out
     }
 
     /// The asset `sha`: a source asset if `declared` says the loaded code names it, else a file

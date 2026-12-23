@@ -28,8 +28,8 @@ const load = async url => {
       return numbers([out, size]);
     },
   };
-  const imports = {};
-  for (const { module, name } of WebAssembly.Module.imports(wasm)) (imports[module] ??= {})[name] = known[name] ?? (() => 52);
+  const imports = Object.create(null);
+  for (const { module, name } of WebAssembly.Module.imports(wasm)) (imports[module] ??= Object.create(null))[name] = Object.hasOwn(known, name) ? known[name] : () => 52;
   const { exports } = await WebAssembly.instantiate(wasm, imports);
   memory = exports.memory;
   exports._initialize?.();

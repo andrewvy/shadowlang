@@ -24,7 +24,8 @@ fn w.view(m: Model): Html<Msg> {
   <div on:address={At}>
     <input id="ask" on:input={Ask} /><input id="page" on:input={Page} /><button id="away" on:click={Away}>Away</button>
     {if m.there { <p id="engine" live-engine={engine} live-ask={m.ask} on:answer={Said} on:broken={Broke}></p> } else { Html.fragment([]) }}
-    <iframe id="frame" title="A page" live-page={m.page} on:visit={Visit}></iframe>
+    <iframe id="frame" title="A page" sandbox="" live-page={if m.page == "-" { None } else { Some(m.page) }} on:visit={Visit}></iframe>
+    <button type="button" id="open" popovertarget="menu">Menu</button><div id="menu" popover=""><button type="button" id="pick" popovertarget="menu" popovertargetaction="hide" on:click={Ask("picked")}>Pick</button></div>
     <ol id="said">{List.map(m.said, fn(t: Text) => <li>{t}</li>)}</ol>
   </div>
 }

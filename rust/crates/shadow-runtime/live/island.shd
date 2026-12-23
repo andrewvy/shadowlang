@@ -135,11 +135,18 @@ fn adopted<m>(parent: Node, xs: List<Laid<m>>): List<Placed<m>> / {Page} {
 
 /// What an element has the browser do for it: ask an engine, or show a page of its own.
 fn wired(n: Node, tag: Text, was: List<Field>, now: List<Field>): Unit / {Page} {
-  match valueOf(now, "live-engine") {
-    Some(url) => match valueOf(now, "live-ask") { Some(q) => if valueOf(was, "live-ask") == Some(q) && valueOf(was, "live-engine") == Some(url) { () } else { Page.engine(n, url, q) }, None => () },
-    None => (),
-  };
-  if tag == "iframe" { match valueOf(now, "live-page") { Some(page) => Page.frameOf(n, page), None => if Option.isSome(valueOf(was, "live-page")) { Page.drop(n, "srcdoc") } else { () } } } else { () }
+  let asks = fn(l: List<Field>) => match valueOf(l, "live-engine") { Some(url) => Option.map(valueOf(l, "live-ask"), fn(q: Text) => std.Pair.of(url, q)), None => None };
+  if asks(was) == asks(now) { () } else { match asks(now) { Some(q) => Page.engine(n, q.first, q.second), None => Page.engine(n, "", "") } };
+  if tag == "iframe" {
+    match valueOf(now, "live-page") {
+      Some(page) => Page.frameOf(n, page),
+      None => if Option.isSome(valueOf(was, "live-page")) {
+        // What the view says of the frame counts again, before it goes anywhere else.
+        match valueOf(now, "sandbox") { Some(s) => Page.put(n, "sandbox", s), None => Page.drop(n, "sandbox") };
+        Page.drop(n, "srcdoc")
+      } else { () },
+    }
+  } else { () }
 }
 
 /// A field shows what its attributes say, whatever the reader did with it.
@@ -305,7 +312,8 @@ fn happened<a, m>(s: Isles<a, m>, p: Part<a, m>, e: Event, n: Node, name: Text, 
   match askedFor(p.kids, within(p.root, n), name, List.contains(["focus", "blur", "mouseenter", "mouseleave", "answer", "broken", "visit"], name)) {
     None => s,
     Some(a) => {
-      if name == "submit" || name == "click" && List.contains(["a", "button"], a.tag) { Page.prevent(e) } else { () };
+      // A `type="button"` sends no form, and may open or close a popover.
+      if name == "submit" || name == "click" && (a.tag == "a" || a.tag == "button" && Page.text(a.el, "type") != "button") { Page.prevent(e) } else { () };
       let wait = Option.withDefault(Option.andThen(Page.attr(a.el, "live-debounce"), Text.toInt), 0);
       let mine = fn(w: Late<m>) => Page.same(w.root, p.root);
       if wait <= 0 && List.contains(["click", "dblclick", "change", "submit"], name) && std.List.any(s.waits, mine) {
