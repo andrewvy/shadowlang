@@ -22,6 +22,9 @@ fn signedIn(r: Request): Result<Text, HttpError> {
 fn mine(token: Text, _r: Request): Text { "the notes of ${token}" }
 fn titleOf(t: Todo): Text { t.title }
 fn shout(t: Text): Text { Text.upper(t) }
+fn started(n: Int): Int { n }
+fn added(n: Int, more: Int): Int { n + more }
+fn shown(n: Int): Html<Int> { <button on:click={1}>{n}</button> }
 fn theme(color: Text): Asset<Css> / {Derive} { Css.of("a { color: ${color} }") }
 fn welcome(name: Text): Unit / {Log} { Log.info("welcome, ${name}") }
 "#;

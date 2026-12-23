@@ -16,7 +16,7 @@ use crate::core::{
 };
 use crate::cover;
 use crate::flows::{facts_in, may_store_flows, worth_storing};
-use crate::kept::{Kept, carries, unkept, why_not_sent};
+use crate::kept::{Kept, Sealed, carries, sealed, unkept, why_not_sent};
 use crate::labels::{self, LabelContext, check_labels};
 use crate::later::{self, Outlived};
 use crate::regions;
@@ -1534,6 +1534,11 @@ impl<'e> Checker<'e> {
                 ("S0406", "a workflow is kept by its function's name, so the call has to name it", "fn(id) => Workflows.start(orders.fulfil, id)")
             }
             "Derived.of" => ("S0407", "a recipe is kept by its work's name, so the call has to name it", "fn(job) => Derived.of(image.coverWork, job)"),
+            "Island.of" => (
+                "S0409",
+                "the browser's script is made from the functions that the call names, before anyone asks for the page",
+                "fn(items) => Island.of(shopping.init, shopping.update, shopping.view, items)",
+            ),
             "declassify" | "asPublic" => (
                 "S0327",
                 "the reason shows in review and in the effect evidence, so it has to be written in the call",
@@ -1599,6 +1604,44 @@ impl<'e> Checker<'e> {
                             &[],
                         ));
                     }
+                }
+                "Island.of" => {
+                    let Some(input) = params.get(3) else { continue };
+                    // The page shows all of it, so it is as if this code looked inside. std's own types hide nothing.
+                    let opens = |may: &[String]| may.contains(&self.def_name) || !may.is_empty() && may.iter().all(|f| f.starts_with("shadowlang/std:"));
+                    let Some(bad) = kept(input, Kept::Browser) else {
+                        let (says, help) = match sealed(input, &opens, &|h| self.env.type_def(h)) {
+                            None => continue,
+                            Some(Sealed::Any) => {
+                                ("this can be of any type".to_string(), "write the type that the input has here, instead of a type parameter".to_string())
+                            }
+                            Some(Sealed::Type(h)) => {
+                                let name = self.env.type_name(&h);
+                                (
+                                    format!("this holds a {}, which is opaque", tick(&name)),
+                                    format!("pass what the view shows of it, which a function that {} names can give", tick(&name)),
+                                )
+                            }
+                        };
+                        return Err(self.fail(
+                            "S0409",
+                            "an island's input is there for every reader to see",
+                            DiagParts { span: at(3).as_deref().map(span_of_node), ..Default::default() }
+                                .label(says)
+                                .note("the whole input is written into the page, so an opaque type in it would show what is inside")
+                                .help(vec![Help::msg(help)]),
+                            &[],
+                        ));
+                    };
+                    return Err(self.fail(
+                        "S0409",
+                        "an island's input must be plain data",
+                        DiagParts { span: at(3).as_deref().map(span_of_node), ..Default::default() }
+                            .label(format!("this holds {bad}"))
+                            .note("the input is written into the page, for the reader's browser to start with")
+                            .help(vec![Help::msg("pass the data that the view shows, such as numbers and text, in a record; for an asset, pass its address")]),
+                        &[],
+                    ));
                 }
                 "Field.attach" | "Field.attributes" => {
                     let Some(Type::Named { args: Some(field), .. }) = params.first() else { continue };
@@ -3311,6 +3354,24 @@ impl<'e> Checker<'e> {
                 }
                 if let Some(work) = args.first() {
                     self.kept_by_name(fname, "S0407", "recipe", work)?;
+                }
+            }
+            if fname == "Island.of" {
+                // The script is made from the functions as they are in the code, so the call has to name them.
+                for f in args.iter().take(3) {
+                    if !matches!(&f.k, ExprKind::Ref { d: None, .. } | ExprKind::CRef { d: None, .. } | ExprKind::BRef { d: None, .. }) {
+                        let span = f.span.clone().or_else(|| self.at.clone());
+                        return Err(self.fail(
+                            "S0409",
+                            "`Island.of` needs named functions",
+                            DiagParts { span: span.as_deref().map(span_of_node), ..Default::default() }
+                                .label("not a top-level function")
+                                .note("the browser's script is made from the functions that the call names, before anyone asks for the page")
+                                .help(vec![Help::msg("move it into a top-level function and pass that by name, as in `Island.of(shopping.init, shopping.update, shopping.view, items)`; what it needs from here goes in the input")]),
+                            &[],
+                        ));
+                    }
+                    self.kept_by_name(fname, "S0409", "island", f)?;
                 }
             }
             if fname == "declassify" || fname == "asPublic" {
@@ -5190,6 +5251,7 @@ fn has_rule(name: &str) -> bool {
                 | "Secrets.hmac"
                 | "Secrets.deriveHmac"
                 | "Derived.of"
+                | "Island.of"
                 | "Jobs.enqueue"
                 | "Jobs.enqueueAt"
                 | "Jobs.enqueueOnce"

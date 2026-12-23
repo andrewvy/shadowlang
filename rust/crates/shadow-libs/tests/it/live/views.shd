@@ -1,0 +1,73 @@
+// What every random view of views.rs starts with: a model that lives on from one change to the next, so that most of it is
+// the same as before. The generated part is `v.drawn`.
+type Item = { id: Int, name: Text, done: Bool, tags: List<Text> }
+type Side = { open: Bool, who: Item, more: List<Item> }
+type M = { n: Int, heard: Text, items: List<Item>, nums: List<Int>, words: List<Text>, pick: Option<Item>, find: Text, side: Side }
+type Msg = Go(Text) | Hit(Text) | Form(Two)
+type Two = { a: Text, b: Option<Int>, c: Bool }
+
+fn mix(s: Int, i: Int): Int { let a = (s + i * 7919 + 1) * 48271 % 2147483647; (a % 65536 * 32768 + a / 65536 + i) * 16807 % 2147483647 }
+fn one(s: Int, i: Int, n: Int): Int { mix(s, i) / 7 % n }
+fn word(s: Int): Text { Option.withDefault(List.get(["", "a", "b", "ab", "é", "a b", "c"], one(s, 1, 7)), "") }
+fn item(s: Int, id: Int): Item { Item { id, name: word(s), done: one(s, 2, 2) == 0, tags: List.map(List.range(0, one(s, 3, 3)), fn(i: Int) => word(s + i)) } }
+
+fn changed(m: M, s: Int): M {
+  let at = one(s, 1, 6);
+  let each = fn(xs: List<Item>, f: fn(Item) -> Item) => List.map(xs, fn(x: Item) => if x.id == at { f(x) } else { x });
+  match one(s, 2, 16) {
+    0 => M { items: each(m.items, fn(x: Item) => Item { done: !x.done, ..x }), ..m },
+    1 => M { items: each(m.items, fn(x: Item) => Item { name: word(s), ..x }), ..m },
+    2 => M { items: List.filter(m.items, fn(x: Item) => x.id != at), ..m },
+    3 => M { items: List.append(List.filter(m.items, fn(x: Item) => x.id != at), item(s, at)), ..m },
+    4 => M { items: List.reverse(m.items), ..m },
+    5 => M { nums: List.append(m.nums, at), ..m },
+    6 => M { nums: std.List.drop(m.nums, 1), ..m },
+    7 => M { words: List.append(std.List.take(m.words, 3), word(s)), ..m },
+    8 => M { pick: List.get(m.items, at), ..m },
+    9 => M { pick: None, ..m },
+    10 => M { find: word(s), ..m },
+    11 => M { side: Side { open: !m.side.open, ..m.side }, ..m },
+    12 => M { side: Side { who: item(s, at), ..m.side }, ..m },
+    13 => M { side: Side { more: m.items, ..m.side }, ..m },
+    14 => M { items: each(m.items, fn(x: Item) => Item { tags: List.append(x.tags, "t"), ..x }), side: Side { more: each(m.side.more, fn(x: Item) => Item { done: !x.done, ..x }), ..m.side }, ..m },
+    _ => M { nums: List.map(m.nums, fn(n: Int) => n), words: List.reverse(m.words), ..m },
+  }
+}
+
+fn begun(n: Int): M {
+  let items = List.map(List.range(0, 4), fn(i: Int) => item(mix(n, i), i));
+  M { n, heard: "", items, nums: [1, 2, n % 5], words: ["a", word(n), "b"], pick: List.get(items, n % 5), find: "a", side: Side { open: n % 2 == 0, who: item(n, 9), more: List.filter(items, fn(x: Item) => x.done) } }
+}
+
+/// The same number again changes nothing.
+fn moved(m: M, n: Int): M { if n == m.n { m } else { M { n, ..if n % 3 == 0 { changed(changed(m, n), n + 1) } else { changed(m, n) } } } }
+
+fn v.update(m: M, msg: Msg): M {
+  match msg {
+    Go("ready") => M { heard: "ready", ..m },
+    Go("stop") => M { heard: "stopped", n: 1 / Text.length(m.heard), ..m },
+    Go(t) => M { heard: "", ..moved(m, Option.withDefault(Text.toInt(t), 0)) },
+    Hit(at) => M { heard: at, ..m },
+    Form(f) => M { heard: Json.encode(Json.from(f)), ..m },
+  }
+}
+fn v.view(m: M): Html<Msg> {
+  <main><input id="go" value={Int.toText(m.n)} on:input={Go}/><output id="heard">{m.heard}</output>
+    <form id="form" on:submit={Form}><input name="a" value="x"/><input name="b" value="1"/><input type="checkbox" name="c"/><button id="send">send</button></form><div id="drawn">{v.drawn(m)}</div></main>
+}
+fn t.page(n: Int): Html { Html.page("t", Island.of(begun, v.update, v.view, n)) }
+fn t.whole(n: Int): Text { Html.render(t.page(n)) }
+/// What is drawn at the start and after each of these.
+fn t.after(n: Int, then: List<Int>): List<Text> {
+  let all = List.fold(then, [begun(n)], fn(ms: List<M>, k: Int) => match List.get(ms, List.length(ms) - 1) { Some(m) => List.append(ms, moved(m, k)), None => ms });
+  List.map(all, fn(m: M) => Html.render(v.drawn(m)))
+}
+
+fn shout(x: Item): Text { Text.upper(x.name) ++ "!" }
+fn around(inside: fn() -> Html<Msg>, t: Text): Html<Msg> { <section title={t}>{inside()}</section> }
+fn listed(xs: List<Item>, row: fn(Item) -> Html<Msg>): Html<Msg> { <ol>{List.map(xs, row)}</ol> }
+fn tagged(x: Item): Html<Msg> { <em data-m={"tag" ++ x.name} on:click={Hit("tag" ++ x.name)}>{List.map(x.tags, fn(t: Text) => <i>{t}{x.id}</i>)}</em> }
+// The checker refuses an operator with the same on both sides.
+fn small(n: Int): Bool { n < 3 }
+fn same(a: Text, b: Text): Bool { a == b }
+fn and(a: Bool, b: Bool): Bool { a && b }

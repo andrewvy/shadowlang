@@ -1,0 +1,83 @@
+// An island that draws a random page for each number, and says which element heard a click. `tests/js/island.cjs` compares
+// what a browser has with what the interpreter renders.
+
+fn mix(s: Int, i: Int): Int { let a = (s + i * 7919 + 1) * 48271 % 2147483647; (a % 65536 * 32768 + a / 65536 + i) * 16807 % 2147483647 }
+
+/// One of `n`.
+fn one(s: Int, i: Int, n: Int): Int { mix(s, i) / 7 % n }
+
+fn pick(s: Int, i: Int, from: List<Text>): Text { Option.withDefault(List.get(from, one(s, i, List.length(from))), "") }
+
+fn words(s: Int): Text { pick(s, 1, ["", "a", "b c", "<b>&amp;", "é", "e\u{301}", "\u{338}x", "\u{301}y", "\n", "  ", "\"q\"", "'", "👩\u{200d}🚀", "\u{a0}", "-7", "</style>", "]]>", "{\"$\":1}"]) }
+
+type Msg = Go(Text) | Hit(Text) | Form(Two)
+type Two = { a: Text, b: Option<Int>, c: Bool }
+
+/// Attributes; some names come more than once, some hold links that run scripts.
+fn attrs(s: Int, at: Text, wrap: Text): List<Attribute<Msg>> {
+  let some = List.map(List.range(0, one(s, 2, 4)), fn(i: Int) => {
+    let t = mix(s, 20 + i);
+    let name = pick(t, 2, ["title", "class", "href", "TITLE", "data-x", "aria-label", "style", "viewBox", "hidden", "data-x", "src", "lang", "xlink:href"]);
+    let value = pick(t, 3, ["", "a", "b & \"c\"", "é", "javascript:alert(1)", "java\tscript:alert(1)", "/x?a=1&b=2", "color: red", "https://a.b/c", "0 0 9 9"]);
+    if one(t, 4, 6) == 0 { Html.attr(name, one(t, 5, 2) == 0) } else { Html.attr(name, value) }
+  });
+  if one(s, 3, 3) == 0 { List.concat(some, [Html.on("click", Hit(at)), Html.attr("data-m", wrap ++ at)]) } else { some }
+}
+
+fn many(s: Int, deep: Int, at: Text, wrap: Text, of: fn(Int, Int, Text, Text) -> Html<Msg>): List<Html<Msg>> {
+  List.map(List.range(0, one(s, 5, if deep > 3 { 2 } else { 5 })), fn(i: Int) => of(mix(s, 100 + i), deep + 1, at ++ "." ++ Int.toText(i), wrap))
+}
+
+/// Rows with keys: another number has some of the same, elsewhere.
+fn rows(s: Int, deep: Int, at: Text, wrap: Text): List<Html<Msg>> {
+  let all = List.filter(List.sort(List.map(List.range(0, 9), fn(k: Int) => one(s, 40 + k, 6) * 10 + k)), fn(x: Int) => x >= 20);
+  List.map(all, fn(x: Int) => <li key={x % 10} title={if one(s, 60 + x, 3) == 0 { "other" } else { "same" }}>{x % 10}{drawn(mix(x % 10, one(s, 60 + x, 2)), deep + 2, "${at}k${x % 10}", wrap)}</li>)
+}
+
+fn drawn(s: Int, deep: Int, at: Text, wrap: Text): Html<Msg> {
+  let inside = fn(t: Int) => many(t, deep, at, wrap, drawn);
+  match one(s, 6, if deep > 5 { 4 } else { 16 }) {
+    0 => Html.text(words(s)),
+    1 => Html.text(words(mix(s, 1))),
+    2 => Html.fragment([]),
+    3 => <br class={words(s)}/>,
+    4 => Html.fragment(inside(s)),
+    5 => <ul>{rows(s, deep, at, wrap)}</ul>,
+    6 => {
+      let f = fn(m: Msg) => match m { Hit(t) => Hit("m" ++ t), other => other };
+      let inside = drawn(mix(s, 7), deep + 1, at, "m" ++ wrap);
+      // The second is how code from before 1.0 may have it.
+      if one(s, 8, 2) == 0 { Html.map(inside, f) } else { Html.map(f, inside) }
+    },
+    7 => <svg viewBox="0 0 5 5"><g>{List.map(List.range(0, one(s, 8, 3)), fn(i: Int) => <path d={"M0 ${i}"} pathLength={"9"}/>)}<lineargradient id={at}/></g><text>{words(s)}</text></svg>,
+    8 => <table><tbody>{List.map(List.range(0, one(s, 8, 4)), fn(i: Int) => <tr><td>{words(mix(s, i))}</td></tr>)}</tbody></table>,
+    9 => <label><input type={pick(s, 9, ["text", "checkbox", "radio"])} name={at} value={words(mix(s, 3))} checked={one(s, 10, 2) == 0} disabled={one(s, 11, 2) == 0}/>{words(s)}</label>,
+    10 => <textarea>{pick(s, 9, ["one", "two", "x\ny", "<i>"])}</textarea>,
+    11 => <select>{List.map(List.range(0, 3), fn(i: Int) => <option selected={i == one(s, 8, 3)}>{words(mix(s, i))}</option>)}</select>,
+    12 => <style>{pick(s, 9, ["i { color: red }", "a < b", "</style>"])}</style>,
+    13 => <math><mi>{words(s)}</mi></math>,
+    n => Html.el(pick(s, 9, ["div", "section", "b", "x-y", "i"]), attrs(s, at, wrap), inside(mix(s, n))),
+  }
+}
+
+fn d.page(n: Int): Html<Msg> { Html.fragment(List.map(List.range(0, 6), fn(i: Int) => drawn(mix(mix(n, 0), i), 0, "e${i}", ""))) }
+
+type Draw = { n: Int, heard: Text }
+fn d.init(n: Int): Draw { Draw { n, heard: "" } }
+fn d.update(m: Draw, msg: Msg): Draw {
+  match msg {
+    Go("ready") => Draw { heard: "ready", ..m },
+    Go("stop") => Draw { heard: "stopped", n: 1 / Text.length(m.heard) },
+    Go(t) => Draw { n: Option.withDefault(Text.toInt(t), 0), heard: "" },
+    Hit(at) => Draw { heard: at, ..m },
+    Form(f) => Draw { heard: Json.encode(Json.from(f)), ..m },
+  }
+}
+fn d.view(m: Draw): Html<Msg> {
+  <main><input id="go" value={Int.toText(m.n)} on:input={Go}/><output id="heard">{m.heard}</output>
+    <form id="form" on:submit={Form}><input name="a" value="x"/><input name="b" value="1"/><input type="checkbox" name="c"/><button id="send">send</button></form><div id="drawn">{d.page(m.n)}</div></main>
+}
+
+fn t.page(n: Int): Html { Html.page("t", Island.of(d.init, d.update, d.view, n)) }
+fn t.whole(n: Int): Text { Html.render(t.page(n)) }
+fn t.drawn(n: Int): Text { Html.render(d.page(n)) }

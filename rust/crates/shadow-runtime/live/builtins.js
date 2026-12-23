@@ -68,6 +68,8 @@ const Text_split = (s, by) => {
 };
 const Text_contains = (s, part) => s.includes(part) && (!part || !joins.test(s + part) || Text_split(s, part).length > 1);
 const Text_startsWith = (s, part) => s.startsWith(part) && (!part || !joins.test(s + part) || Text_split(s, part)[0] === "");
+const Text_codePoints = s => Array.from(s, c => c.codePointAt(0));
+const Text_fromCodePoints = l => { try { const s = String.fromCodePoint(...l.map(Number)); return s.isWellFormed() ? s.normalize("NFC") : null; } catch { return null; } };
 const Text_trim = s => { if (!joins.test(s)) return s.trim(); const x = Text_chars(s), ink = c => c.trim(); return x.slice(x.findIndex(ink), x.findLastIndex(ink) + 1).join(""); };
 const Text_lower = s => s.toLowerCase().normalize("NFC");
 const Text_upper = s => s.toUpperCase().normalize("NFC");
@@ -85,6 +87,64 @@ const List_fold = (xs, from, f) => xs.reduce((a, x) => f(a, x), from);
 const List_get = (xs, i) => i >= 0 && i < xs.length ? some(xs[i]) : null;
 const List_map = (xs, f) => xs.map(x => f(x));
 const List_range = (from, to) => { const out = []; for (let i = from; i < to; i = add(i, 1)) out.push(i); return out; };
+
+const List_reverse = xs => xs.toReversed();
+const List_sum = xs => xs.reduce(add, 0);
+const List_isEmpty = xs => !xs.length;
+const List_sort = (xs, order) => [...xs].sort(order);
+// Of those that are equal, the first.
+const List_max = (xs, order) => xs.length ? some(xs.reduce((a, x) => order(x, a) > 0 ? x : a)) : null;
+const List_min = (xs, order) => xs.length ? some(xs.reduce((a, x) => order(x, a) < 0 ? x : a)) : null;
+const List_containsBy = (xs, x, same) => xs.some(y => same(y, x));
+const List_dedupBy = (xs, same) => { const out = []; for (const x of xs) if (!out.some(y => same(y, x))) out.push(x); return out; };
+const List_dedup = xs => List_dedupBy(xs, equal);
+
+// ---------- impls made from what a type looks like: `same..` compares two, `by..` says which comes first, `show..` writes one out ----------
+const sameList = same => (a, b) => a.length === b.length && a.every((x, i) => same(x, b[i]));
+const sameOption = same => (a, b) => a == null || b == null ? a == b : same(un(a), un(b));
+const sameFields = fields => (a, b) => fields.every(([k, same]) => same(a[k], b[k]));
+const sameTag = tags => (a, b) => a.$ === b.$ && tags.find(t => t[0] === a.$)[1].every((same, i) => same(a.a[i], b.a[i]));
+const last = (f, by) => (...a) => f(...a, by);
+const unlike = same => (a, b) => !same(a, b);
+const before = order => (a, b) => order(a, b) < 0;
+const by = (a, b) => less(a, b) ? -1 : less(b, a) ? 1 : 0;
+const byOwn = compare => (a, b) => ({ Less: -1, Equal: 0, Greater: 1 })[compare(a, b).$];
+const ordering = order => (a, b) => tag(["Less", "Equal", "Greater"][Math.sign(order(a, b)) + 1]);
+const byList = order => (a, b) => { for (let i = 0; i < a.length && i < b.length; i++) { const n = order(a[i], b[i]); if (n) return n; } return a.length - b.length; };
+const byOption = order => (a, b) => a == null || b == null ? (a != null) - (b != null) : order(un(a), un(b));
+const byFields = fields => (a, b) => { for (const [k, order] of fields) { const n = order(a[k], b[k]); if (n) return n; } return 0; };
+const byTag = tags => (a, b) => {
+  const at = x => tags.findIndex(t => t[0] === x.$), i = at(a);
+  if (a.$ !== b.$) return i - at(b);
+  for (const [k, order] of tags[i][1].entries()) { const n = order(a.a[k], b.a[k]); if (n) return n; }
+  return 0;
+};
+const showText = t => JSON.stringify(t);
+const showList = show => xs => "[" + xs.map(x => show(x)).join(", ") + "]";
+const showOption = show => x => x == null ? "None" : "Some(" + show(un(x)) + ")";
+const showFields = (name, fields) => x => name + " { " + fields.map(([k, show]) => k + ": " + show(x[k])).join(", ") + " }";
+const showTag = tags => x => { const shows = tags.find(t => t[0] === x.$)[1]; return x.$ + (shows.length ? "(" + shows.map((show, i) => show(x.a[i])).join(", ") + ")" : ""); };
+// A form's fields, as a record has them.
+const form = fields => got => {
+  if (!isObject(got)) return tag("Err", "the form sent no fields");
+  const out = {};
+  for (const [name, kind] of fields) {
+    const is = Object.hasOwn(got, name) && typeof got[name] == "string", raw = is ? got[name] : "", empty = !Text_trim(raw), n = kind === 1 || kind === 4 ? Text_toInt(raw) : null;
+    if (kind === 1 && empty) return tag("Err", name + " is required");
+    if ((kind === 1 || kind === 4 && !empty) && n === null) return tag("Err", name + " must be a whole number");
+    out[name] = kind === 0 ? raw : kind === 2 ? is && raw !== "false" : empty ? null : kind === 3 ? raw : n;
+  }
+  return tag("Ok", out);
+};
+
+// ---------- ending early: `?`, and `Fail` up to the `catch` around it ----------
+const Quit = class { constructor(value) { this.value = value; } };
+const Fault = class { constructor(value) { this.value = value; } };
+const had = o => { if (o == null) throw new Quit(o); return un(o); };
+const went = r => { if (r.$ === "Err") throw new Quit(r); return r.a[0]; };
+const early = f => { try { return f(); } catch (e) { if (e instanceof Quit) return e.value; throw e; } };
+const fault = e => { throw new Fault(e); };
+const catch_ = f => { try { return tag("Ok", f()); } catch (e) { if (e instanceof Fault) return tag("Err", e.value); throw e; } };
 
 // ---------- options ----------
 const Option_andThen = (o, f) => o == null ? o : f(un(o));
@@ -115,6 +175,7 @@ const Json_encode = j => {
   try { return JSON.stringify(j); } catch { }
   return typeof j == "bigint" ? String(j) : Array.isArray(j) ? "[" + j.map(Json_encode).join() + "]" : "{" + Object.entries(j).map(([k, x]) => JSON.stringify(k) + ":" + Json_encode(x)).join() + "}";
 };
+const Json_write = x => Json_encode(Json_from(x));
 const Json_get = (j, key) => isObject(j) && Object.hasOwn(j, key) ? some(j[key]) : null;
 const Json_at = (j, i) => Array.isArray(j) ? List_get(j, i) : null;
 const Json_keys = j => isObject(j) ? Object.keys(j) : [];
@@ -124,11 +185,11 @@ const Json_int = j => Number.isSafeInteger(j) || typeof j == "bigint" && j === B
 const Json_bool = j => typeof j == "boolean" ? j : null;
 const Json_isNull = j => j === null;
 const Json_object = (keys, values) => Object.fromEntries(keys.map((k, i) => [k, values[i]]));
-// `()` and None are null; what a type makes by any other name isn't used, and refused.
+// `()` and None are null, and what a type makes by any other name is that name, with what it holds.
 const Json_from = x => {
   if (x == null) return null;
   if (Array.isArray(x)) return x.map(Json_from);
   if (typeof x != "object") return x;
-  if (x instanceof Tag) { if (boxed(x)) return Json_from(un(x)); throw Error("not JSON"); }
+  if (x instanceof Tag) { if (boxed(x)) return Json_from(un(x)); return x.a.length ? { tag: x.$, values: x.a.map(Json_from) } : x.$; }
   return Object.fromEntries(Object.entries(x).map(([k, y]) => [k, Json_from(y)]));
 };

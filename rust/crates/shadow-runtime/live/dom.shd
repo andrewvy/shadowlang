@@ -1,0 +1,12 @@
+// What live.shd and island.shd both use.
+
+fn each<a>(xs: List<a>, f: fn(a) -> Unit / {Page}): Unit / {Page} { List.fold(xs, (), fn(_u: Unit, x: a) => f(x)) }
+
+fn has(n: Node, name: Text): Bool / {Page} { Option.isSome(Page.attr(n, name)) }
+
+fn attrOr(n: Node, name: Text, other: Text): Text / {Page} { Option.withDefault(Page.attr(n, name), other) }
+
+/// `t` without `start` at its beginning.
+fn dropStart(t: Text, start: Text): Text { if Text.startsWith(t, start) { Text.substring(t, Text.length(start), Text.length(t)) } else { t } }
+
+fn alert(name: Text): Node / {Page} { let n = Page.make("p"); Page.set(n, "class", "live-error"); Page.set(n, name, ""); Page.set(n, "role", "alert"); n }

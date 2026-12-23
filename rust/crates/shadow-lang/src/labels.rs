@@ -53,6 +53,8 @@ fn serialize_arg(name: &str) -> Option<(usize, Option<&'static str>)> {
         "Field.cell" => Some((1, Some("Column"))),
         // A recipe's name is a hash of its input.
         "Derived.of" => Some((1, None)),
+        // All of it is on the page, whatever the view shows.
+        "Island.of" => Some((3, None)),
         _ => None,
     }
 }

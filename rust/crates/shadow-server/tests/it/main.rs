@@ -33,6 +33,7 @@ mod web_errors;
 mod web_events;
 mod web_extract;
 mod web_forward;
+mod web_islands;
 mod web_live;
 mod web_methods;
 mod web_objects;

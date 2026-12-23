@@ -9,4 +9,4 @@ input:is([type=checkbox],[type=radio]){display:inline-block;width:1rem;height:1r
 :where(:not(label,[class],[style])>:is(input,select,button):not(:last-child)){margin:0 .5rem .35rem 0}
 table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:.45rem .5rem;border-bottom:1px solid var(--line)}
 .row{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap}.muted{color:var(--muted)}.card{border:1px solid var(--line);border-radius:8px;padding:1rem;margin:1rem 0;background:var(--soft)}
-.badge{display:inline-block;padding:0 .5rem;border-radius:999px;border:1px solid var(--line);font-size:.8rem;font-weight:normal;vertical-align:middle}.live-error{color:var(--bad)}
+.badge{display:inline-block;padding:0 .5rem;border-radius:999px;border:1px solid var(--line);font-size:.8rem;font-weight:normal;vertical-align:middle}.live-error{color:var(--bad)}live-island{display:contents}

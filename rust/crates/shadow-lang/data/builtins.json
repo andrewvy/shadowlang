@@ -10025,6 +10025,83 @@
    }
   ],
   [
+   "Island.of",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "gen",
+         "n": "i"
+        }
+       ],
+       "ret": {
+        "t": "gen",
+        "n": "model"
+       },
+       "eff": []
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "gen",
+         "n": "model"
+        },
+        {
+         "t": "gen",
+         "n": "msg"
+        }
+       ],
+       "ret": {
+        "t": "gen",
+        "n": "model"
+       },
+       "eff": []
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "gen",
+         "n": "model"
+        }
+       ],
+       "ret": {
+        "t": "named",
+        "h": "Html",
+        "args": [
+         {
+          "t": "gen",
+          "n": "msg"
+         }
+        ]
+       },
+       "eff": []
+      },
+      {
+       "t": "gen",
+       "n": "i"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Html",
+      "args": [
+       {
+        "t": "gen",
+        "n": "m"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
    "Derive.get",
    {
     "sig": {

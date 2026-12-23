@@ -39,10 +39,15 @@ effect Page {
   // Changing
   fn set(n: Node, name: Text, value: Text): Unit
   fn unset(n: Node, name: Text): Unit
+  /// The same for an element that `makeIn` may have made: the name is in small letters, whatever a drawing calls it.
+  fn put(n: Node, name: Text, value: Text): Unit
+  fn drop(n: Node, name: Text): Unit
   fn setText(n: Node, property: Text, value: Text): Unit
   fn setFlag(n: Node, property: Text, value: Bool): Unit
   fn scrollBy(n: Node, px: Int): Unit
   fn make(tag: Text): Node
+  /// An element for inside `parent`: a drawing (`<svg>`) has its own kinds.
+  fn makeIn(parent: Node, tag: Text): Node
   fn words(text: Text): Node
   fn mark(): Node
   fn insert(parent: Node, n: Node, before: Option<Node>): Unit
@@ -56,6 +61,8 @@ effect Page {
   /// A number kept with an element, 0 at first. It goes when the element does.
   fn kept(n: Node, name: Text): Int
   fn keep(n: Node, name: Text, value: Int): Unit
+  /// Ends what is going on, with an error.
+  fn refuse(why: Text): Unit
   // The window
   fn here(): Address
   fn address(url: Text): Option<Address>
@@ -82,6 +89,8 @@ effect Page {
   fn dial(url: Text): Int
   fn tell(id: Int, text: Text): Unit
   fn eye(n: Node, on: Bool): Unit
+  /// Starts the script at the address in `code` for these islands. Its event has "ok" once it runs.
+  fn island(code: Text, of: List<Node>): Int
   fn listen(n: Node, event: Text): Unit
   // An event
   fn name(e: Event): Text

@@ -1,0 +1,72 @@
+// What a program may use beyond plain functions, in small pieces: each is called with a few numbers, in JavaScript and in the
+// interpreter, and has to say the same.
+
+type Rank = Low | Mid(Int) | High(Text, Bool)
+type Card = { id: Int, note: Text, rank: Rank }
+type Own = { x: Int, y: Text }
+impl Order<Own> { fn compare(a: Own, b: Own): Ordering { Order.compare(b.x, a.x) } }
+impl Eq<Own> { fn eq(a: Own, b: Own): Bool { a.x == b.x } }
+impl Show<Own> { fn show(o: Own): Text { "own " ++ Int.toText(o.x) } }
+impl ToText<Own> { fn toText(o: Own): Text { "<${o.y}>" } }
+type Wrap<a> = { held: a, more: List<a> }
+impl<a: Order> Order<Wrap<a>> { fn compare(a: Wrap<a>, b: Wrap<a>): Ordering { Order.compare(a.held, b.held) } }
+type Tie<a> = Tied(a, List<Option<a>>) | Loose
+type Pair<a, b> = { l: Option<a>, r: b }
+
+fn yes(b: Bool): Text { if b { "yes" } else { "no" } }
+fn rank(i: Int): Rank { match i % 4 { 0 => Low, 1 => Mid(i / 4), 2 => High("a${i}", i > 9), _ => Mid(0 - i) } }
+fn card(i: Int): Card { Card { id: i / 3, note: Text.substring("bcab", i % 3, i % 3 + 2), rank: rank(i) } }
+fn own(i: Int): Own { Own { x: i % 5, y: "y${i}" } }
+fn wrap(i: Int): Wrap<Own> { Wrap { held: own(i), more: [own(i + 1)] } }
+
+// Bounds, given on from one function to the next.
+fn biggest<a: Order>(xs: List<a>): Option<a> { List.fold(xs, None, fn(m: Option<a>, x: a) => match m { None => Some(x), Some(y) => if y < x { Some(x) } else { Some(y) } }) }
+fn ranked<a: Order + Show>(xs: List<a>): Text { Show.show(List.sort(xs)) ++ Show.show(biggest(xs)) ++ Show.show(List.max(xs)) ++ Show.show(List.min(xs)) }
+fn signs<a: Order + Eq>(x: a, y: a): Text { Text.join(List.map([x < y, x <= y, x > y, x >= y, x == y, x != y], yes), " ") }
+fn told<a: Order>(x: a, y: a): Text { match Order.compare(x, y) { Less => "less", Equal => "equal", Greater => "greater" } }
+fn put<a: ToText>(x: a): Text { "[${x}]" }
+
+fn half(n: Int): Option<Int> { if n % 2 == 0 { Some(n / 2) } else { None } }
+fn eighth(n: Int): Option<Int> { let a = half(n)?; let b = half(a)?; Some(half(b)? + 100) }
+fn nested(n: Int): Option<Option<Int>> { Some(if n > 3 { half(n) } else { Some(half(n)?) }) }
+fn unwrapped(n: Int): Option<Int> { let x = nested(n)?; Some(Option.withDefault(x, -1)) }
+fn small(n: Int): Result<Int, Text> { if n < 10 { Ok(n) } else { Err("too large: ${n}") } }
+fn both(n: Int): Result<Int, Text> { let a = small(n)?; let b = small(n * 2)?; if small(a + b)? > 5 { Ok(small(a + 1)? + b) } else { Err("too small") } }
+fn inside(n: Int): Result<List<Int>, Text> { let f = fn(x: Int) => { let y = small(x)?; Ok(y + 1) }; let r = f(n + 5); match r { Ok(x) => Ok([x, small(x - 1)?]), Err(why) => Err("inside " ++ why) } }
+fn down(n: Int, sum: Int): Option<Int> { if n == 0 { Some(sum) } else { let m = half(n * 2)?; down(m - 1, sum + n) } }
+
+fn risky(n: Int): Int / {Fail<Text>} { if n % 3 == 0 { Fail.fail("three ${n}") } else { n * 2 } }
+fn caught(n: Int): Result<Int, Text> { catch(fn() => List.fold(List.range(1, n), 0, fn(s: Int, i: Int) => s + risky(i))) }
+fn twice(n: Int): Result<Int, Text> { catch(fn() => match catch(fn() => risky(n)) { Ok(x) => risky(x), Err(why) => if n > 6 { Fail.fail(why ++ "!") } else { -1 } }) }
+
+fn language.cases(i: Int): List<fn() -> Text> {
+  let j = i * 7 % 11;
+  let show = fn(o: Option<Int>) => match o { Some(n) => "some ${n}", None => "none" };
+  [
+    fn() => ranked([card(i), card(j), card(i + j), card(3)]),
+    fn() => ranked([rank(i), rank(j), rank(j + 1)]),
+    fn() => ranked([[i, j], [i], [], [j, i]]),
+    fn() => ranked([Some("a"), None, Some("b${i}")]),
+    fn() => ranked([own(i), own(j), own(7)]),
+    fn() => ranked([true, i > 3, false]),
+    fn() => signs(card(i), card(j)) ++ signs(rank(i), rank(j)) ++ signs(own(i), own(j)) ++ signs(i, j) ++ signs("a${i}", "a${j}") ++ signs(Some(i), half(j)),
+    fn() => told(card(i), card(j)) ++ told(own(i), own(j)) ++ told(wrap(i), wrap(j)) ++ told(i, j) ++ told([own(i)], [own(j)]),
+    fn() => yes(wrap(i) < wrap(j)) ++ yes(List.contains([own(i)], own(j))) ++ yes(own(i) != own(j)) ++ Int.toText(List.length(List.dedup(List.map(List.range(0, i), own)))),
+    fn() => Show.show(List.dedup([i % 3, j % 3, 1, 1, 2])) ++ Show.show(List.dedup([card(i), card(j), card(i)])),
+    fn() => put(i) ++ put("t${i}") ++ put(i > 2) ++ put(own(i)) ++ "${own(j)}",
+    fn() => show(eighth(i * 4)) ++ show(eighth(i)) ++ show(unwrapped(i)) ++ show(down(i, 0)),
+    fn() => match both(i) { Ok(n) => "ok ${n}", Err(why) => why },
+    fn() => match inside(i) { Ok(n) => "ok " ++ Json.encode(n), Err(why) => why },
+    fn() => match caught(i) { Ok(n) => "ok ${n}", Err(why) => why },
+    fn() => match twice(i) { Ok(n) => "ok ${n}", Err(why) => why },
+    fn() => Json.encode(card(i)) ++ Json.encode([Some(i), None]) ++ Json.encode(rank(j)),
+    fn() => { let m = List.fold(List.range(0, i), std.Map.empty(), fn(m: std.Map<Text, Int>, k: Int) => std.Map.insert(m, "k${k * 5 % 7}", k)); Json.encode(std.Map.keys(m)) ++ show(std.Map.get(m, "k3")) ++ Int.toText(List.sum(std.Map.values(m))) },
+    fn() => Json.encode(std.List.sortBy(List.map(List.range(0, i), card), fn(c: Card) => c.note)),
+    fn() => Json.encode(List.reverse(List.range(0, i))) ++ yes(List.isEmpty(List.range(0, i))) ++ Json.encode(Text.codePoints("a\u{1f600}${i}")) ++ Option.withDefault(Text.fromCodePoints([97, 128512, i + 48]), "none") ++ yes(Option.isSome(Text.fromCodePoints([55296 + i]))),
+    fn() => Show.show(Some(())) ++ Show.show(Some("q\"${i}\n")) ++ Show.show([None, Some(rank(i))]),
+    fn() => { let made = fn(n: Int) => [Tied(own(n), [Some(own(j))]), Loose]; yes(made(i) == made(j)) ++ yes(made(i) == made(i + 5)) ++ yes(List.contains([[own(i)], []], [own(j)])) ++ yes(Pair { l: Some(own(i)), r: i % 2 } != Pair { l: Some(own(j)), r: j % 2 }) ++ yes(Some(None) == Some(Some(own(i)))) },
+  ]
+}
+
+fn language.run(i: Int): Text { let all = language.cases(i / 22); match List.get(all, i % 22) { Some(f) => f(), None => "" } }
+fn language.count(): Int { 22 * 14 }

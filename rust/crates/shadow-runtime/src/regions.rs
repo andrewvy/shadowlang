@@ -19,7 +19,7 @@
 //! wrapped then too, and fails if it performs what one of those answers. The checker refuses
 //! nearly all such code before it runs (`shadow_lang::later`); this is for what it can't follow.
 
-use crate::eval::{Ctl, Handler, R, Runtime, deeper, rt_error_with};
+use crate::eval::{Ctl, Defs, Handler, R, Runtime, deeper, rt_error_with};
 use crate::value::{CtorVal, Value};
 use shadow_core::ast::{Def, Expr, ExprKind, TermDef, Type};
 use shadow_lang::core::{effect_info, later_args};
@@ -158,7 +158,7 @@ fn entered(n: &Handlers) -> Handlers {
 }
 
 /// The edge of definition `h`, if it has one.
-pub(crate) fn edge_of(rt: &Runtime, h: &str, t: &TermDef) -> Option<Arc<Edge>> {
+pub(crate) fn edge_of(defs: &dyn Defs, h: &str, t: &TermDef) -> Option<Arc<Edge>> {
     if !t.tparams.iter().flatten().any(|p| p.eff) {
         return None;
     }
@@ -171,7 +171,7 @@ pub(crate) fn edge_of(rt: &Runtime, h: &str, t: &TermDef) -> Option<Arc<Edge>> {
     let comp = h.rfind('.').map_or(h, |i| &h[..i]);
     let all_read = Cell::new(true);
     let read = |h: &str| {
-        let d = rt.defs().get(h);
+        let d = defs.get(h);
         all_read.set(all_read.get() && d.is_ok());
         d.ok()
     };
