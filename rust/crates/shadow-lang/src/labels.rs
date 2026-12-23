@@ -1141,11 +1141,13 @@ enum Untold<'a> {
     Value(&'a Expr),
 }
 
-/// Where a function goes whose type says something about labels.
+/// Where a function goes whose type says something about labels. `Path`: into the field that the
+/// path leads to.
 #[derive(Clone, Copy)]
 enum Place<'a> {
     Param { f: &'a Expr, n: usize },
     Field { type_: &'a str, name: &'a str },
+    Path(&'a Expr),
     Op { eff: &'a str, op: &'a str },
     Result,
 }
@@ -1690,13 +1692,13 @@ impl<'a> Walk<'a> {
     fn of(&mut self, e: &'a Expr, locals: &mut Vec<Local<'a>>) -> TResult<Value<'a>> {
         Ok(match &e.k {
             ExprKind::Local { i } => locals.len().checked_sub(1 + *i as usize).map(|at| locals[at].v.clone()).unwrap_or_default(),
-            ExprKind::Ref { .. }
-            | ExprKind::CRef { .. }
-            | ExprKind::BRef { .. }
-            | ExprKind::Builtin { .. }
-            | ExprKind::Method { .. }
-            | ExprKind::Op { .. }
-            | ExprKind::FieldPath { .. } => self.name(e)?,
+            ExprKind::Ref { .. } | ExprKind::CRef { .. } | ExprKind::BRef { .. } | ExprKind::Builtin { .. } | ExprKind::Method { .. } | ExprKind::Op { .. } => {
+                self.name(e)?
+            }
+            ExprKind::FieldPath { .. } => {
+                self.leaves_its_place(e)?;
+                self.name(e)?
+            }
             ExprKind::Ctor { as_fn: true, .. } => Value { data: Data::default(), funs: vec![Fun::Named(e)] },
             ExprKind::Lit { .. }
             | ExprKind::Dict { .. }
@@ -1808,7 +1810,10 @@ impl<'a> Walk<'a> {
                 let mut args = Vec::with_capacity(xs.len());
                 let (mut quiet_args, mut closed_args) = (0, 0);
                 for (n, x) in xs.iter().enumerate() {
-                    args.push(self.of(x, locals)?);
+                    args.push(match &x.k {
+                        ExprKind::FieldPath { .. } if n == 0 && uses_field(f) => self.name(x)?,
+                        _ => self.of(x, locals)?,
+                    });
                     if n < 64 && !args[n].funs.is_empty() && self.type_of(x, locals).is_some_and(|t| self.performs_nothing(t)) {
                         quiet_args |= 1 << n;
                     }
@@ -2273,6 +2278,34 @@ impl<'a> Walk<'a> {
         Ok(())
     }
 
+    /// Refuse a path to a function whose type has a label, except where a built-in function uses
+    /// the field. Its own type, `Field<r, a>`, has no labels. So whoever gets it, also from a
+    /// variable, couldn't tell what a function has to take that goes into the field.
+    fn leaves_its_place(&self, e: &Expr) -> TResult<()> {
+        // As a function, it only reads.
+        let reads = matches!(self.cx.and_then(|cx| (cx.type_of)(e)), Some(Type::Fn { .. }));
+        if reads || self.path_data(e).1.is_empty() {
+            return Ok(());
+        }
+        let path = path_text(e);
+        Err(self.fail(
+            "S0345",
+            span_of(e),
+            format!("{} leads to a function whose type has a label, which the path doesn't say", tick(&path)),
+            "it is passed on here".into(),
+            vec!["whoever gets the path could put a function in that field that logs what it is given".into()],
+            vec![Help::msg(format!("write the path where the field is used, as in `Field.get({path}, x)` or `Field.set({path}, x, f)`"))],
+        ))
+    }
+
+    /// What goes into the field that `path` leads to has to take what the field's type says, as in
+    /// a record that is written.
+    fn put_in(&mut self, path: Option<&'a Expr>, v: &Value<'a>, site: Site<'a>) -> TResult<()> {
+        let Some(path) = path else { return Ok(()) };
+        let says = self.path_data(path).1;
+        self.accepts(v, &says, Place::Path(path), site)
+    }
+
     /// A call of a function by its name.
     fn named(&mut self, e: &'a Expr, args: &[Value<'a>], site: Site<'a>) -> TResult<Value<'a>> {
         match &e.k {
@@ -2471,6 +2504,10 @@ impl<'a> Walk<'a> {
             // What a guard lets through goes to handlers, which are in the router by now.
             self.keep(&args[0].data, Label::Public, self.why(What::Untold { f: Untold::Guarded, n: 0, allowed: None }, site, 0))?;
         }
+        let field = site.args.and_then(|a| a.first());
+        if name == "Field.set" {
+            self.put_in(field, &args[2], site.arg(2, false))?;
+        }
         let routes = makes_routes(ret);
         let mut shapes = Vec::new();
         let mut flow = Flow::default();
@@ -2533,6 +2570,14 @@ impl<'a> Walk<'a> {
                 if let Some(ended) = ended_by(name).filter(|(n, _)| *n == s.arg) {
                     self.ends(e, ended, &args[s.arg], &r.data, site);
                 }
+                if name == "Field.update" && s.arg == 2 {
+                    // Of a function that another one makes, only the type is known.
+                    self.put_in(field, &r, Site::of(site.arg(s.arg, false).f)).map_err(|mut e| {
+                        let path = field.map(path_text).unwrap_or_default();
+                        e.help.push(Help::msg(format!("write the new function in `Field.set({path}, x, f)`, where the checker can read it")));
+                        e
+                    })?;
+                }
                 if !matches!(s.ret, Type::Gen { .. }) {
                     answers.join(&told(&r.data));
                 }
@@ -2568,7 +2613,7 @@ impl<'a> Walk<'a> {
         }
         if name == "Field.set" || name == "Field.update" {
             // What goes into a field with a label stays in it.
-            let label = site.args.and_then(|a| a.first()).map_or(Label::Public, |p| self.path_data(p).0.level);
+            let label = field.map_or(Label::Public, |p| self.path_data(p).0.level);
             if let Some(v) = flow.by.get("a") {
                 r.join(&Value { data: v.data.clone().covered(label), funs: v.funs.clone() });
             }
@@ -3191,6 +3236,7 @@ impl<'a> Walk<'a> {
                 let place = match place {
                     Place::Param { f, n } => format!("parameter {} of {}", n + 1, name(f)),
                     Place::Field { type_, name } => format!("the field {} of {}", tick(name), tick(&self.env.type_name(type_))),
+                    Place::Path(e) => format!("the field {}", tick(&path_text(e))),
                     Place::Op { eff, op } => format!("the operation {}", tick(&format!("{}.{op}", self.type_name(eff)))),
                     Place::Result => "the result".to_string(),
                 };
@@ -3488,6 +3534,18 @@ fn stands_for(sig: &Type, t: &Type, f: &mut dyn FnMut(u32, &Type)) {
         }
         _ => {}
     }
+}
+
+/// Whether this is a built-in function that uses the field which its first argument leads to.
+/// `Field.then` only makes another path of it.
+fn uses_field(f: &Expr) -> bool {
+    matches!(&f.k, ExprKind::Builtin { name, .. } if name.starts_with("Field.") && name != "Field.then")
+}
+
+/// A field path as it is written: `.by.email`.
+fn path_text(e: &Expr) -> String {
+    let ExprKind::FieldPath { names } = &e.k else { return String::new() };
+    names.iter().map(|n| format!(".{n}")).collect()
 }
 
 /// The name of a built-in function, and what its type takes and gives back.
