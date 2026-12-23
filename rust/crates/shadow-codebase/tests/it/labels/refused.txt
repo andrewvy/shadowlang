@@ -1156,6 +1156,29 @@ type Kept<a> = { it: a, same: Bool }
 trait Tell<a> { fn tell(get: fn(Text) -> a): Bool }
 impl<a: Eq> Tell<Kept<a>> { fn tell(get: fn(Text) -> Kept<a>): Bool { get("x").it == get("y").it } }
 
+=== a trait method that gives back a function which compares values of any type: S0341 | by comparing values of any type
+type Box<a> = { it: a }
+trait Same<a> { fn same(): fn(a, a) -> Bool }
+impl<a: Eq> Same<Box<a>> { fn same(): fn(Box<a>, Box<a>) -> Bool { fn(x: Box<a>, y: Box<a>) => x.it == y.it } }
+
+=== a trait method that gives back a record with such a function: S0341 | by comparing values of any type
+type Box<a> = { it: a }
+type Kit<a> = { same: fn(a, a) -> Bool }
+trait Same<a> { fn same(n: Int): Option<Kit<a>> }
+impl<a: Eq> Same<Box<a>> { fn same(n: Int): Option<Kit<Box<a>>> { Some(Kit { same: fn(x: Box<a>, y: Box<a>) => x.it == y.it }) } }
+
+=== a trait method that gives back a function which does something by comparing values of any type: S0341
+type Box<a> = { it: a }
+trait Mark<a> { fn mark(): fn(a, a) -> Unit / {Log} }
+impl<a: Eq> Mark<Box<a>> { fn mark(): fn(Box<a>, Box<a>) -> Unit / {Log} { fn(x: Box<a>, y: Box<a>) => if x.it == y.it { Log.info("same") } else { () } } }
+
+=== a trait method that compares values of any type which it makes from a record with a secret: S0341 | by comparing values of any type
+type Kept<a> = { it: a, same: Bool }
+trait Make<a> { fn make(u: User, n: Int): a }
+impl<a: Make + Eq> Make<Kept<a>> {
+  fn make(u: User, n: Int): Kept<a> { let x: a = Make.make(u, 0); let y: a = Make.make(u, n); Kept { it: x, same: x == y } }
+}
+
 === the name of a field that a secret chose: S0341
 fn go(u: User): List<Text> { let at: Field<User, Text> = if u.pin == "1" { .name } else { .pin }; Field.path(at) }
 
