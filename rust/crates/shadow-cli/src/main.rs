@@ -41,7 +41,7 @@ use shadow_core::{FsStore, check_object, nested, short_hash};
 use shadow_deploy::brings;
 use shadow_deploy::comments::{self, About};
 use shadow_deploy::env::PromoteOptions;
-use shadow_deploy::keys::expand_home;
+use shadow_deploy::keys::{expand_home, write_private};
 use shadow_deploy::look::{Look, pad, table, width};
 use shadow_deploy::records::{EnvRecord, adoption_of};
 use shadow_deploy::renew;
@@ -1894,20 +1894,6 @@ fn adopt_env_key(ws: &Workspace, r: &EnvRecord) {
     if let Some(public) = shadow_deploy::secrets::env_public_key(r) {
         let _ = std::fs::rename(fresh_key_path(&key, &public), &key);
     }
-}
-
-/// Write a private key readable only by this user (on Unix; Windows ACLs are not set yet).
-fn write_private(path: &std::path::Path, body: &str) -> R<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path).map_err(|e| err("io", e.to_string()))?;
-        f.write_all(body.as_bytes()).map_err(|e| err("io", e.to_string()))?;
-    }
-    #[cfg(not(unix))]
-    std::fs::write(path, body).map_err(|e| err("io", e.to_string()))?;
-    Ok(())
 }
 
 /// What an environment may do after `--grant`: the effects named there, or with a `+` before each,

@@ -19,8 +19,10 @@ use serde_json::Value;
 use shadow_store::ObjectStore;
 use shadow_webauthn::algs::{ED25519_MLDSA65, by_ssh_type};
 use shadow_webauthn::mldsa::{self, Level};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Where a software key's public half is published, so anyone can verify records it signed.
 pub fn pub_key_path(key_id: &str) -> String {
@@ -51,18 +53,52 @@ pub fn generate_key() -> SigningKey {
     SigningKey::generate(&mut rand_core::OsRng)
 }
 
-/// Write a file only the owner can read.
+/// Write a file only the owner can read. It is replaced in one step: who reads it meanwhile gets
+/// the old text or the new one, never a part, and so does who finds it after a crash.
 pub fn write_private(path: &Path, text: &str) -> Result<()> {
-    use std::io::Write;
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.mode(0o600);
+    let put = |path: &Path| {
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        o.open(path)?.write_all(text.as_bytes())
+    };
+    let replace = |file: &Path| {
+        static MADE: AtomicU32 = AtomicU32::new(0);
+        let mut part = file.as_os_str().to_owned();
+        part.push(format!(".{}-{}.part", std::process::id(), MADE.fetch_add(1, Ordering::Relaxed)));
+        let part = PathBuf::from(part);
+        let done = put(&part).and_then(|()| belongs_like(&part, file)).and_then(|()| std::fs::rename(&part, file));
+        done.inspect_err(|_| drop(std::fs::remove_file(&part)))
+    };
+    let written = match std::fs::symlink_metadata(path) {
+        Err(_) => replace(path),
+        // A link stays one, to the file that is replaced. A pipe or a terminal is written to.
+        Ok(_) => match std::fs::canonicalize(path).ok().filter(|file| file.is_file()) {
+            Some(file) => replace(&file),
+            None => put(path),
+        },
+    };
+    // The file may be this user's to write and its folder not, or the file another user's.
+    let written = written.or_else(|e| if e.kind() == ErrorKind::PermissionDenied { put(path) } else { Err(e) });
+    written.map_err(|e| err("io", format!("could not write {}: {e}", path.display())))
+}
+
+/// Gives `part` the owner and the rights of the file it is to replace, if there is one.
+#[cfg(unix)]
+fn belongs_like(part: &Path, file: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, chown};
+    let Ok(old) = std::fs::metadata(file) else { return Ok(()) };
+    let new = std::fs::metadata(part)?;
+    if (new.uid(), new.gid()) != (old.uid(), old.gid()) {
+        chown(part, Some(old.uid()), Some(old.gid()))?;
     }
-    let mut f = o.open(path).map_err(|e| err("auth", format!("could not write {}: {e}", path.display())))?;
-    f.write_all(text.as_bytes()).map_err(|e| err("auth", format!("could not write {}: {e}", path.display())))
+    std::fs::set_permissions(part, old.permissions())
+}
+
+#[cfg(not(unix))]
+fn belongs_like(_: &Path, _: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// Something that signs payloads: a software key, a security key through ssh-keygen, a test stand-in.
