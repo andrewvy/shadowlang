@@ -119,7 +119,7 @@ fn the_trust_policy_decides_which_algorithms_count() {
     apply(&mut t, json!({ "op": "enroll", "key": key_of(&old, "agent") }), &[&ada, &old]).unwrap();
     let payload = json!({ "env": "prod", "ns": "sh2_x" });
     let by_old = sign(&old, &payload, NS_APPROVE);
-    assert!(t.check(&payload, NS_APPROVE, &by_old, None, false).ok);
+    assert!(t.check(&payload, NS_APPROVE, &by_old, None).ok);
 
     // Unknown names and policies that would leave nobody able to sign are refused.
     assert!(
@@ -138,18 +138,18 @@ fn the_trust_policy_decides_which_algorithms_count() {
     assert!(refused.contains("agent keys must use ed25519+mldsa65"), "{refused}");
     let ci = hybrid("agent:ci", 6);
     apply(&mut t, json!({ "op": "enroll", "key": key_of(&ci, "agent") }), &[&ada, &ci]).unwrap();
-    assert!(!t.check(&payload, NS_APPROVE, &by_old, None, false).ok);
-    assert!(t.check_stored(&payload, NS_APPROVE, &by_old, None).ok);
-    assert!(t.check(&payload, NS_APPROVE, &sign(&ci, &payload, NS_APPROVE), None, false).ok);
+    assert!(!t.check(&payload, NS_APPROVE, &by_old, None).ok);
+    assert!(t.check_stored(&payload, NS_APPROVE, &by_old).ok);
+    assert!(t.check(&payload, NS_APPROVE, &sign(&ci, &payload, NS_APPROVE), None).ok);
 
     // Retired: no new signatures; stored ones stay valid.
     apply(&mut t, json!({ "op": "policy", "policy": { "algorithms": { "agent": ["ed25519+mldsa65"], "retired": ["ed25519"] } } }), &[&ada]).unwrap();
-    assert!(!t.check(&payload, NS_APPROVE, &by_old, None, false).ok);
-    assert!(t.check_stored(&payload, NS_APPROVE, &by_old, None).ok, "retired, not distrusted: stored signatures stay valid");
+    assert!(!t.check(&payload, NS_APPROVE, &by_old, None).ok);
+    assert!(t.check_stored(&payload, NS_APPROVE, &by_old).ok, "retired, not distrusted: stored signatures stay valid");
 
     // Requiring post-quantum: Ada's hybrid and the hybrid agent keep working.
     apply(&mut t, json!({ "op": "policy", "policy": { "algorithms": { "requirePostQuantum": true, "retired": ["ed25519"] } } }), &[&ada]).unwrap();
-    assert!(t.check(&payload, NS_APPROVE, &sign(&ci, &payload, NS_APPROVE), None, false).ok);
+    assert!(t.check(&payload, NS_APPROVE, &sign(&ci, &payload, NS_APPROVE), None).ok);
     assert!(t.policy.algorithms.as_ref().unwrap().require_post_quantum);
 }
 
@@ -161,12 +161,12 @@ fn a_distrusted_algorithm_stops_counting_even_for_stored_signatures_but_a_hybrid
     apply(&mut t, json!({ "op": "enroll", "key": key_of(&old, "agent") }), &[&ada, &old]).unwrap();
     let payload = json!({ "x": 1 });
     let by_old = sign(&old, &payload, NS_APPROVE);
-    assert!(t.check_stored(&payload, NS_APPROVE, &by_old, None).ok);
+    assert!(t.check_stored(&payload, NS_APPROVE, &by_old).ok);
     // Ed25519 is broken, say. Ada's hybrid key stays: its ML-DSA part still holds.
     apply(&mut t, json!({ "op": "policy", "policy": { "algorithms": { "distrusted": ["ed25519"] } } }), &[&ada]).unwrap();
-    let c = t.check_stored(&payload, NS_APPROVE, &by_old, None);
+    let c = t.check_stored(&payload, NS_APPROVE, &by_old);
     assert!(!c.ok && c.error.as_deref().unwrap_or_default().contains("distrusts"), "{:?}", c.error);
-    assert!(t.check(&payload, NS_APPROVE, &sign(&ada, &payload, NS_APPROVE), None, false).ok);
+    assert!(t.check(&payload, NS_APPROVE, &sign(&ada, &payload, NS_APPROVE), None).ok);
     // Trust entries after it are signed by Ada's hybrid as before.
     apply(&mut t, json!({ "op": "revoke", "keyId": old.key_id(), "reason": "ed25519 distrusted" }), &[&ada]).unwrap();
     // A whole hybrid can be distrusted by its own name, but not while it is all the people have.

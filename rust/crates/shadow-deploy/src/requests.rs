@@ -444,7 +444,7 @@ pub fn check_approval(trust: &Trust, key: &str, a: &Approval, now: i64) -> std::
     if key != approval_key(a) {
         return Err("approval is filed under the wrong request".into());
     }
-    let c = trust.check(&a.payload, NS_MERGE, &a.sig, Some(now), false);
+    let c = trust.check(&a.payload, NS_MERGE, &a.sig, Some(now));
     if !c.ok {
         return Err(format!("approval does not verify: {}", c.error.unwrap_or_default()));
     }
@@ -508,7 +508,7 @@ pub fn approval_state(trust: Option<&Trust>, r: &Request, incoming: &[Change], g
         if !current {
             continue;
         }
-        let c = trust.check(&a.payload, NS_MERGE, &a.sig, Some(now), false);
+        let c = trust.check(&a.payload, NS_MERGE, &a.sig, Some(now));
         let Some(k) = c.key.filter(|k| c.ok && c.human && k.principal == a.principal) else { continue };
         if !approved_by.contains(&k.principal) && !r.asks.iter().any(|x| x.by == k.principal) {
             approved_by.push(k.principal);

@@ -2150,7 +2150,8 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
                 on.extend(standing::of(ws, &name, a.flag("on")).await?);
                 on.extend(servers::of(ws, &r).await);
             }
-            out(json, &env_show(&look(ws), &name, &r, on, rule.as_ref(), &routed, &responds, a.on("routes")), to_v(&r));
+            let revoked = trust.as_ref().zip(r.key_id.as_deref()).and_then(|(t, key)| t.revoked_for(key));
+            out(json, &env_show(&look(ws), &name, &r, revoked, on, rule.as_ref(), &routed, &responds, a.on("routes")), to_v(&r));
         }
         "ls" | "" => return standing::environments(ws, a.flag("on"), json).await,
         "finish" => {
@@ -2207,6 +2208,7 @@ fn env_show(
     look: &Look,
     name: &str,
     r: &EnvRecord,
+    revoked: Option<&str>,
     on: Vec<String>,
     rule: Option<&shadow_deploy::EnvRule>,
     routed: &[shadow_deploy::records::Routed],
@@ -2216,6 +2218,8 @@ fn env_show(
     let through = |k: &str| responds.iter().find(|x| x.route == k).map(|x| format!("  answers through {}", x.impls.join(", "))).unwrap_or_default();
     let serves = r.ns.as_deref().map_or("nothing yet".into(), |ns| look.version(ns));
     let mut lines = vec![format!("{}  {serves}  {}", look.bold(name), look.dim(&format!("last changed by {}", look.who(&r.signer))))];
+    // It stays what it was, whoever has the key now. So people hear of it.
+    lines.extend(revoked.map(|why| format!("  the key of {} was revoked since: {}", look.who(&r.signer), shadow_core::text::line(why))));
     lines.extend(on.iter().map(|on| format!("  {on}")));
     lines.push(match rule {
         Some(ru) => format!("  strict: approve {}, {}, rollback by {}", ru.asks(), shadow_deploy::util::people(ru.min), ru.rollback),
@@ -2422,7 +2426,10 @@ async fn agent_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
         Ok(t) => t,
         Err(code) => return Ok(code),
     };
-    let agent = ws.envs.keys.ensure(&principal).await?;
+    let mut agent = ws.envs.keys.ensure(&principal).await?;
+    if trust.is_over(&agent.key_id) {
+        agent = ws.envs.keys.renew(&principal).await?;
+    }
     let scopes: Vec<String> = a.flag("scopes").unwrap_or("").split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
     let ends = shadow_deploy::util::now_ms() + parse_ttl(a.flag("ttl").unwrap_or("30d"))?;
     // Without scopes it isn't limited to some environments. An empty list would leave it none.

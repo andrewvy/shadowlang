@@ -811,22 +811,36 @@ impl Trust {
         self.keys.values().filter(|k| k.principal == principal).collect()
     }
 
-    /// Check a signature by an enrolled key. `allow_revoked` is for signatures already
-    /// stored (records approved before a revocation stay readable); a new one is checked
-    /// with it false, and then retired algorithms don't count either.
-    pub fn check(&self, payload: &Value, namespace: &str, sig: &Value, now: Option<i64>, allow_revoked: bool) -> SigCheck {
-        self.check_with(payload, namespace, sig, now, allow_revoked, allow_revoked)
+    /// Does the log have this key, whether or not it may still sign?
+    pub fn knows(&self, key_id: &str) -> bool {
+        self.keys.contains_key(key_id) || self.revoked.contains_key(key_id)
     }
 
-    /// A signature already stored, by a key that must still be enrolled: a record signed
-    /// before its algorithm was retired stays valid until it is re-signed.
-    pub fn check_stored(&self, payload: &Value, namespace: &str, sig: &Value, now: Option<i64>) -> SigCheck {
-        self.check_with(payload, namespace, sig, now, false, true)
+    /// Why this key was revoked, if it was.
+    pub fn revoked_for(&self, key_id: &str) -> Option<&str> {
+        self.revoked.get(key_id).map(|(_, why)| why.as_str())
     }
 
-    fn check_with(&self, payload: &Value, namespace: &str, sig: &Value, now: Option<i64>, allow_revoked: bool, allow_retired: bool) -> SigCheck {
+    /// Has this key ended, or was it revoked? It signs nothing from then on, and isn't enrolled again.
+    pub fn is_over(&self, key_id: &str) -> bool {
+        self.revoked.contains_key(key_id) || self.keys.get(key_id).is_some_and(|k| k.expired_at(Some(now_ms())))
+    }
+
+    /// Check a new signature: its key is enrolled and hasn't ended, and may sign with its algorithm.
+    pub fn check(&self, payload: &Value, namespace: &str, sig: &Value, now: Option<i64>) -> SigCheck {
+        self.check_with(payload, namespace, sig, now, true)
+    }
+
+    /// Check a signature that was good when it was stored. That its key has ended or was revoked
+    /// since, or that its algorithm was retired, takes nothing back: nobody could read what it
+    /// signed any more, nor change it. An algorithm that is distrusted does.
+    pub fn check_stored(&self, payload: &Value, namespace: &str, sig: &Value) -> SigCheck {
+        self.check_with(payload, namespace, sig, None, false)
+    }
+
+    fn check_with(&self, payload: &Value, namespace: &str, sig: &Value, now: Option<i64>, fresh: bool) -> SigCheck {
         let kid = sig.get("keyId").and_then(Value::as_str).unwrap_or("undefined");
-        let key = self.keys.get(kid).or_else(|| if allow_revoked { self.revoked.get(kid).map(|r| &r.0) } else { None });
+        let key = self.keys.get(kid).or_else(|| if fresh { None } else { self.revoked.get(kid).map(|r| &r.0) });
         let Some(key) = key else {
             let e = match self.revoked.get(kid) {
                 Some((_, why)) => format!("key {kid} was revoked: {why}"),
@@ -839,7 +853,7 @@ impl Trust {
             payload,
             namespace,
             sig,
-            &SigOpts { require_uv: self.policy.require_uv, dev: self.dev, now, algorithms: self.policy.algorithms.as_ref(), fresh: !allow_retired },
+            &SigOpts { require_uv: self.policy.require_uv, dev: self.dev, now, algorithms: self.policy.algorithms.as_ref(), fresh },
         )
     }
 
@@ -848,7 +862,7 @@ impl Trust {
         let mut humans: Vec<String> = vec![];
         let mut problems = vec![];
         for s in sigs {
-            let c = self.check(payload, namespace, s, now, false);
+            let c = self.check(payload, namespace, s, now);
             match (&c.key, c.ok, c.human) {
                 (Some(k), true, true) => {
                     if !humans.contains(&k.principal) {
@@ -1066,7 +1080,7 @@ impl Trust {
         self.branches.get(branch)
     }
 
-    /// Is this key allowed to sign records for `env`? Err holds why not.
+    /// Is this key allowed to sign a new record for `env`? Err holds why not.
     pub fn may_sign(&self, key_id: &str, env: &str) -> std::result::Result<(), String> {
         let Some(k) = self.keys.get(key_id) else {
             if self.revoked.contains_key(key_id) {
@@ -1083,6 +1097,9 @@ impl Trust {
         };
         if k.expired_at(Some(now_ms())) {
             return Err(format!("key {key_id} ({}) expired at {}", k.principal, k.expires.as_deref().unwrap_or("")));
+        }
+        if let Some(p) = &self.policy.algorithms {
+            p.allows_new(&k.kind, &k.alg()).map_err(|e| format!("key {key_id} ({}): {e}", k.principal))?;
         }
         if k.kind == "agent"
             && self.rule(env).is_none()

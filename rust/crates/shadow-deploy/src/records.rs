@@ -369,8 +369,10 @@ pub fn approvals_cover(trust: &Trust, rule: &EnvRule, rec: &Served, approvals: O
             continue;
         }
         // Fresh approvals (the Hub, at write time) must come from keys enrolled now.
-        // Readers of an existing record also accept keys revoked since.
-        let c = trust.check(p, NS_APPROVE, &a.sig, Some(opts.now.unwrap_or_else(crate::util::now_ms)), !opts.fresh);
+        let c = match opts.fresh {
+            true => trust.check(p, NS_APPROVE, &a.sig, Some(opts.now.unwrap_or_else(crate::util::now_ms))),
+            false => trust.check_stored(p, NS_APPROVE, &a.sig),
+        };
         if !c.ok {
             problems.push(format!("approval by {}: {}", a.principal, c.error.unwrap_or_default()));
         } else if !c.human {

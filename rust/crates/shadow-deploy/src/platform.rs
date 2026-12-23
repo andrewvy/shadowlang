@@ -251,7 +251,7 @@ impl shadow_runtime::platform::Platform for Checks {
             "Trust.checkSig" => match entries(a, 0).and_then(|log| replay(log, opt_text(a, 1).as_deref())) {
                 Ok(Some(t)) => {
                     let now = a.get(5).and_then(|v| v.as_int());
-                    let c = t.check(&json(a, 2), text(a, 3), &json(a, 4), now, false);
+                    let c = t.check(&json(a, 2), text(a, 3), &json(a, 4), now);
                     match (&c.key, c.ok) {
                         (Some(k), true) => {
                             ok(Value::Json(Arc::new(json!({ "keyId": k.key_id, "principal": k.principal, "human": c.human, "present": c.present }))))

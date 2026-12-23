@@ -67,3 +67,30 @@ fn people_who_approve_what_is_served_say_where_its_routes_come_from() {
         "{prod}"
     );
 }
+
+#[test]
+fn what_an_agent_changed_stays_when_its_key_is_revoked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path();
+    ok(work, &["init"]);
+    ok(work, &["save", "app.shd"]);
+    ok(work, &["env", "create", "live", "--router", "router"]);
+    ok(work, &["trust", "init", "--human", "human:morgan", "--dev"]);
+    ok(work, &["agent", "enroll", "agent:claude"]);
+    ok(work, &["promote", "live", "--as", "agent:claude"]);
+    let env = ok(work, &["env", "show", "live"]);
+    assert!(env.contains("last changed by agent:claude") && !env.contains("revoked"), "{env}");
+
+    let log = ok(work, &["trust", "show"]);
+    let key = log.lines().find(|l| l.contains("agent:claude")).and_then(|l| l.split("  ").find(|w| w.starts_with("SHA256:"))).unwrap().trim();
+    ok(work, &["trust", "revoke", key, "--reason", "its laptop\nis gone"]);
+    let env = ok(work, &["env", "show", "live"]);
+    assert!(env.contains("last changed by agent:claude\n  the key of agent:claude was revoked since: its laptop\\nis gone\n"), "{env}");
+    let (done, out) = shadow(work, &["env", "set", "live", "--grant", "Log", "--as", "agent:claude"]);
+    assert!(!done && out.contains("was revoked"), "{out}");
+
+    // It gets a new key, and goes on with that.
+    ok(work, &["agent", "enroll", "agent:claude"]);
+    ok(work, &["env", "set", "live", "--grant", "Log", "--as", "agent:claude"]);
+    assert!(!ok(work, &["env", "show", "live"]).contains("revoked"));
+}

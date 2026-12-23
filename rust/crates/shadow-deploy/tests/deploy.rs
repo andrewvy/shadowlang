@@ -135,7 +135,7 @@ async fn trust_logs() {
             assert_eq!(json!(humans), a["humans"], "{name} humans");
             assert_eq!(json!(problems), a["problems"], "{name} problems");
             for (sig, want) in sigs.iter().zip(a["checks"].as_array().unwrap()) {
-                let c = t.check(&a["payload"], NS_APPROVE, sig, Some(shadow_deploy::util::now_ms()), false);
+                let c = t.check(&a["payload"], NS_APPROVE, sig, Some(shadow_deploy::util::now_ms()));
                 let got = json!({"ok": c.ok, "error": c.error, "human": c.human, "present": c.present, "verified": c.verified, "principal": c.key.map(|k| k.principal)});
                 assert_eq!(got, *want, "{name} check of {sig}");
             }
