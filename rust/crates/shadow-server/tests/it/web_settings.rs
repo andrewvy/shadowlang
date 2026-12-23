@@ -84,6 +84,19 @@ test app.layers {
     && Response.header(res, "referrer-policy") == Some("no-referrer")
 }
 
+fn app.red(): Response { Response.bytes(200, "image/png", Bytes.fromText("red")) }
+fn app.blue(): Response { Response.bytes(200, "image/png", Bytes.fromText("blue")) }
+
+test app.bytesHaveTheirOwnTag {
+  let r = Router.layer(Router.routes([Route.get("/red", app.red), Route.get("/blue", app.blue)]), Layer.etag);
+  let red = Router.handle(r, Request.get("/red"));
+  let tag = Option.withDefault(Response.header(red, "etag"), "");
+  let ask = fn(path: Text) => Router.handle(r, Request.withHeader(Request.get(path), "if-none-match", tag));
+  Text.length(tag) == 66 && Response.status(ask("/red")) == 304 && Bytes.size(Response.bodyBytes(ask("/red"))) == 0
+    && Response.status(ask("/blue")) == 200 && Response.body(ask("/blue")) == Response.body(Router.handle(r, Request.get("/blue")))
+    && Response.header(ask("/blue"), "etag") != Some(tag)
+}
+
 test app.requestIds {
   let own = Router.handle(app.router(), Request.withHeader(Request.new("GET", "/who", ""), "x-request-id", "proxy-7"));
   let bad = Router.handle(app.router(), Request.withHeader(Request.new("GET", "/who", ""), "x-request-id", "no spaces allowed"));
@@ -113,7 +126,7 @@ async fn the_settings_and_layers_work_in_router_handle() {
     let (mut envs, h, _store, _dir) = codebase(APP).await;
     let ns = envs.cb.get_ns(&h).await.unwrap();
     let results = envs.run_tests(&ns).await.unwrap();
-    assert_eq!(results.len(), 6);
+    assert_eq!(results.len(), 7);
     for r in &results {
         assert!(r.pass, "{}: {:?}", r.name, r.error);
     }

@@ -91,14 +91,13 @@ impl Own {
             if links.is_empty() { links } else { format!("<nav>{links}</nav>") },
             id.unwrap_or_default(),
         );
-        let mut headers: Vec<_> = self.headers.into_iter().filter(|h| h.0 != "content-type" && h.0 != "cache-control").collect();
-        for (k, v) in [
+        let its_own = [
             ("content-type", "text/html; charset=utf-8"),
             ("cache-control", "no-store"),
             ("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
-        ] {
-            headers.push((k.into(), v.into()));
-        }
+        ];
+        let mut headers: Vec<_> = self.headers.into_iter().filter(|h| !its_own.iter().any(|(k, _)| h.0 == *k)).collect();
+        headers.extend(its_own.map(|(k, v)| (k.to_string(), v.to_string())));
         Own::new(self.status, headers, body.into())
     }
 

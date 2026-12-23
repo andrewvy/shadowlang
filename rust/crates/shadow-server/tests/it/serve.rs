@@ -176,6 +176,10 @@ async fn answers_as_recorded() {
         if status as u64 != want["status"].as_u64().unwrap() {
             failures.push(format!("{label}: status {status}, recorded {}: {got_b}", want["status"]));
         }
+        // Intentional change since the corpus: what isn't a page has a policy too (web_policy.rs).
+        if want["headers"].get("content-security-policy").is_none() {
+            kept.remove("content-security-policy");
+        }
         if let Some(c) = kept.get("content-security-policy") {
             assert_eq!(c.as_str().unwrap(), shadow_runtime::html::csp(), "the CSP names this build's live script");
         }

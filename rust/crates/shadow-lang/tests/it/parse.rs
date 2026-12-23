@@ -58,14 +58,18 @@ fn first_diff(path: &str, a: &Value, b: &Value) -> Option<String> {
 #[test]
 fn a_rel_that_connects_early_is_refused() {
     let of = |rel: &str| ours(&format!("fn f(): Html {{ <link rel=\"{rel}\" href=\"https://a.example\"/> }}"));
-    for fine in ["icon", "noopener external", "my-preconnect", ""] {
+    for fine in ["icon", "noopener external", "my-preconnect", "preload", ""] {
         assert!(of(fine).get("decls").is_some(), "{fine}: {}", of(fine));
     }
-    for (rel, says) in [("preconnect", "`rel` cannot say `preconnect`"), ("icon DNS-Prefetch", "`rel` cannot say `DNS-Prefetch`")] {
+    let refused = [("preconnect", "preconnect"), ("icon DNS-Prefetch", "DNS-Prefetch"), ("Prefetch", "Prefetch"), ("modulepreload", "modulepreload")];
+    for (rel, says) in refused {
         let e = &of(rel)["error"];
-        assert_eq!((&e["message"], &e["id"]), (&says.into(), &"S0111".into()), "{e}");
+        assert_eq!((&e["message"], &e["id"]), (&format!("`rel` cannot say `{says}`").into(), &"S0111".into()), "{e}");
     }
-    assert!(ours("fn f(): Html { <a title=\"preconnect\">x</a> }").get("decls").is_some());
+    let preloads = |what: &str| ours(&format!("fn f(): Html {{ <link rel=\"preload\" AS=\"{what}\" href=\"/a\"/> }}"));
+    assert_eq!(preloads("Script")["error"]["message"], "`as` cannot say `Script`");
+    assert!(preloads("style").get("decls").is_some());
+    assert!(ours("fn f(): Html { <a title=\"preconnect\" data-as=\"script\">x</a> }").get("decls").is_some());
 }
 
 fn show(v: Option<&Value>) -> String {

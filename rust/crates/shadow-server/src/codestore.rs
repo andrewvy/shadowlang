@@ -15,6 +15,7 @@ use futures::future::BoxFuture;
 use http_body_util::combinators::BoxBody;
 use shadow_runtime::co::co_await;
 use shadow_runtime::eval::{Error, rt_error};
+use shadow_runtime::http::PASSED_ON;
 use shadow_runtime::memory;
 use shadow_runtime::value::Value;
 use std::collections::HashMap;
@@ -291,17 +292,17 @@ pub async fn response_of(res: hyper::Response<Body>, streams: &Streams) -> Value
             let bytes = body.collect().await.map(|c| c.to_bytes()).unwrap_or_default();
             memory::adopt(bytes.len());
             match std::str::from_utf8(&bytes) {
-                Ok(t) => shadow_runtime::http::resp(status, hs, t, vec![]),
+                Ok(t) => shadow_runtime::http::resp(status, hs, t, vec![(PASSED_ON, Value::Bool(true))]),
                 // Not text (a pack, a dictionary): it can't be a Text body, so it goes out as it is.
                 Err(_) => {
                     let id = streams.keep(http_body_util::Full::new(bytes).boxed());
-                    shadow_runtime::http::resp(status, hs, "", vec![("passthrough", Value::text(id))])
+                    shadow_runtime::http::resp(status, hs, "", vec![("passthrough", Value::text(id)), (PASSED_ON, Value::Bool(true))])
                 }
             }
         }
         _ => {
             let id = streams.keep(body);
-            shadow_runtime::http::resp(status, hs, "", vec![("passthrough", Value::text(id))])
+            shadow_runtime::http::resp(status, hs, "", vec![("passthrough", Value::text(id)), (PASSED_ON, Value::Bool(true))])
         }
     }
 }

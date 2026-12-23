@@ -38,12 +38,13 @@ fn rules.links(name: Text): Bool {
   List.contains(["href", "src", "action", "formaction", "cite", "poster", "background", "data", "codebase", "ping", "manifest", "xlink:href", "live-src", "live-events", "live-then"], name)
 }
 
-/// What `rel` says, without the words that have a browser connect to another site early, which the page's policy doesn't cover.
-fn rules.rel(rel: Text): Text {
-  let spaces = List.map(Text.codePoints(rel), fn(c: Int) => if List.contains([9, 10, 12, 13], c) { 32 } else { c });
+/// What `rel` or `as` says, without the words that have a browser turn to another site early, which the page's policy doesn't cover.
+fn rules.words(name: Text, says: Text): Text {
+  let early = if name == "as" { ["script"] } else { ["dns-prefetch", "preconnect", "prerender", "prefetch", "modulepreload"] };
+  let spaces = List.map(Text.codePoints(says), fn(c: Int) => if List.contains([9, 10, 12, 13], c) { 32 } else { c });
   let words = List.filter(Text.split(Option.withDefault(Text.fromCodePoints(spaces), ""), " "), fn(w: Text) => w != "");
-  let kept = List.filter(words, fn(w: Text) => !List.contains(["dns-prefetch", "preconnect", "prerender"], Text.lower(w)));
-  if List.length(kept) == List.length(words) { rel } else { Text.join(kept, " ") }
+  let kept = List.filter(words, fn(w: Text) => !List.contains(early, Text.lower(w)));
+  if List.length(kept) == List.length(words) { says } else { Text.join(kept, " ") }
 }
 
 /// A link that can't run a script. Browsers skip some characters in what comes before the `:`, so they are left out first.

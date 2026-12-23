@@ -245,19 +245,21 @@ async fn markup_may_hold_the_same_in_the_browser() {
     }
 }
 
-/// So may a `rel`: both leave out the same words, and nothing else.
+/// So may `rel` and `as`: both leave out the same words, and nothing else.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rel_says_the_same_in_the_browser() {
     let code = load(&[&read("live/rules.shd")]).await;
-    let words = ["preconnect", "DNS-Prefetch", "prerender", "prefetch", "noopener", "pre", "connect", "\u{212a}", "é", "preconnect\u{301}", ""];
+    let words = ["preconnect", "DNS-Prefetch", "prerender", "prefetch", "ModulePreload", "script", "pre", "connect", "\u{212a}", "é", "preconnect\u{301}", ""];
     let spaces = [" ", "\t", "\n", "\u{c}", "\r", "\u{b}", "\u{a0}", "  ", ",", ""];
     for a in words {
         for b in words {
             for s in spaces {
                 for rel in [format!("{a}{s}{b}"), format!("{s}{a}{s}{b}{s}")] {
                     let Value::Text(rel) = Value::text(rel.as_str()) else { panic!() };
-                    let Ok(Value::Text(is)) = code.call("rules.rel", vec![Value::Text(rel.clone())]) else { panic!("{rel:?}") };
-                    assert_eq!(&*is, shadow_runtime::html::safe_rel(&rel), "{rel:?}");
+                    for name in ["rel", "as"] {
+                        let Ok(Value::Text(is)) = code.call("rules.words", vec![Value::text(name), Value::Text(rel.clone())]) else { panic!("{rel:?}") };
+                        assert_eq!(&*is, shadow_runtime::html::safe_words(name, &rel), "{name}={rel:?}");
+                    }
                 }
             }
         }
