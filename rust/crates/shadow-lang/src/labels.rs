@@ -29,7 +29,7 @@
 
 use crate::core::{
     FieldTypes, PUBLIC, PUBLIC_EFFECTS, builtin, builtin_typedef, by_hash, eff_base, eff_index, effect_info, flat_bounds, is_eff_param, is_local_eff,
-    parse_local_eff, seen_args, subst_params, typedef_name, walk_expr, walk_term_types, walk_type, written_typedef,
+    order_before, parse_local_eff, seen_args, subst_params, typedef_name, walk_expr, walk_term_types, walk_type, written_typedef,
 };
 use crate::kept;
 use crate::reach::{self, def_of, name_of};
@@ -234,10 +234,11 @@ fn ended_by(name: &str) -> Option<(usize, Ended)> {
     }
 }
 
-/// Whether a value of type `t` may be an `Err`. Of a type parameter nobody knows.
-fn may_be_err(t: &Type) -> bool {
+/// Whether a value of type `t` may be an `Err`. Of a type parameter nobody knows. The runtime goes by
+/// the constructor's name, and a type that an earlier version saved may have one of its own.
+pub fn may_be_err(t: &Type, type_def: impl Fn(&str) -> Option<Arc<TypeDef>>) -> bool {
     match t {
-        Type::Named { h, .. } => h == "Result",
+        Type::Named { h, .. } => h == "Result" || type_def(h).is_some_and(|td| td.variants.iter().flatten().any(|(c, _)| c == "Err")),
         t => matches!(t, Type::Param { .. } | Type::Gen { .. } | Type::Var { .. }),
     }
 }
@@ -1065,6 +1066,9 @@ struct Site<'a> {
     closed_args: u64,
     /// The call names an impl, so the type's own one may not be what is used.
     using: bool,
+    /// Whether a built-in function gets its arguments here in the order that it had before 1.0
+    /// ([`order_before`]). None where the code doesn't show it.
+    turned: Option<bool>,
 }
 
 impl<'a> Site<'a> {
@@ -1076,7 +1080,7 @@ impl<'a> Site<'a> {
 
     /// Where something else calls `f`, of which no more is known.
     fn of(f: &'a Expr) -> Site<'a> {
-        Site { f, args: None, quiet: false, quiet_args: 0, closed_args: 0, using: false }
+        Site { f, args: None, quiet: false, quiet_args: 0, closed_args: 0, using: false, turned: None }
     }
 }
 
@@ -1829,7 +1833,7 @@ impl<'a> Walk<'a> {
                     Some(Type::Fn { eff, .. }) => eff.is_empty(),
                     _ => self.quiet,
                 };
-                let site = Site { f, args: Some(xs), quiet, quiet_args, closed_args, using: using.is_some() };
+                let site = Site { f, args: Some(xs), quiet, quiet_args, closed_args, using: using.is_some(), turned: self.is_turned(f, xs, locals) };
                 match &f.k {
                     ExprKind::Ref { .. }
                     | ExprKind::CRef { .. }
@@ -2449,6 +2453,21 @@ impl<'a> Walk<'a> {
         if params.len() != args.len() {
             return Ok(Value::default());
         }
+        let before = order_before(name);
+        let mixed: Vec<Value>;
+        let args = match before {
+            // Code that was saved earlier and doesn't show its order: each argument that has another
+            // place now counts as all of them. The check itself knows the order.
+            Some(order) if site.turned.is_none() && self.cx.is_none() => {
+                let moved = |n: &usize| order[*n] != *n;
+                let mut all = Value::default();
+                (0..args.len()).filter(moved).for_each(|n| _ = all.join(&args[n]));
+                mixed = (0..args.len()).map(|n| if moved(&n) { all.clone() } else { args[n].clone() }).collect();
+                &mixed
+            }
+            _ => args,
+        };
+        let before = before.filter(|_| site.turned == Some(true));
         if let Some(sinks) = sinks_of(name) {
             for &n in sinks {
                 self.keep(&args[n].data, Label::Public, self.why(What::Shown(name), site, n))?;
@@ -2521,10 +2540,11 @@ impl<'a> Walk<'a> {
         let mut decides = Data::default();
         // What those functions answer that it can look at, such as whether an item stays in a list.
         let mut answers = Data::default();
-        for (n, (t, a)) in params.iter().zip(args).enumerate() {
-            let before = shapes.len();
+        for (n, a) in args.iter().enumerate() {
+            let t = &params[before.map_or(n, |order| order[n])];
+            let had = shapes.len();
             shapes_in(t, n, &mut shapes);
-            if shapes.len() > before {
+            if shapes.len() > had {
                 if !routes {
                     flow.all.join(&a.data);
                 }
@@ -2628,7 +2648,7 @@ impl<'a> Walk<'a> {
     /// `f` is given the function `a` as argument `n`, which answers `d`: if that may be an `Err`,
     /// it decides `what`.
     fn ends(&mut self, f: &'a Expr, (n, what): (usize, Ended), a: &Value<'a>, d: &Data, site: Site<'a>) {
-        let errs = |t: &Type| !matches!(t, Type::Fn { ret, .. } if !may_be_err(ret));
+        let errs = |t: &Type| !matches!(t, Type::Fn { ret, .. } if !self.may_be_err(ret));
         let may = match self.cx.and_then(|cx| (cx.type_of)(f)) {
             Some(Type::Fn { params, .. }) => params.get(n).is_none_or(errs),
             _ => a.funs.is_empty() || a.funs.iter().any(|g| self.may_err(g)),
@@ -2639,11 +2659,15 @@ impl<'a> Walk<'a> {
         }
     }
 
+    fn may_be_err(&self, t: &Type) -> bool {
+        may_be_err(t, |h| self.typedef(h))
+    }
+
     /// Whether a function may answer `Err`, as far as the code shows that.
     fn may_err(&self, g: &Fun<'a>) -> bool {
         match g {
             Fun::Written(l) => l.errs,
-            Fun::Named(e) => self.def_of(e).is_none_or(|d| !matches!(&d.sig, Type::Fn { ret, .. } if !may_be_err(ret))),
+            Fun::Named(e) => self.def_of(e).is_none_or(|d| !matches!(&d.sig, Type::Fn { ret, .. } if !self.may_be_err(ret))),
             Fun::Chosen(_, g) => self.may_err(g),
             _ => true,
         }
@@ -2672,7 +2696,7 @@ impl<'a> Walk<'a> {
             }
             ExprKind::Ctor { ctor, as_fn: false, .. } => matches!(&**ctor, "Ok" | "Err"),
             ExprKind::Lit { .. } | ExprKind::Lam { .. } | ExprKind::List { .. } | ExprKind::Record { .. } => false,
-            _ => self.easy_type(e, locals).is_none_or(|t| may_be_err(&t)),
+            _ => self.easy_type(e, locals).is_none_or(|t| self.may_be_err(&t)),
         }
     }
 
@@ -2913,6 +2937,20 @@ impl<'a> Walk<'a> {
             }
             _ => None,
         }
+    }
+
+    /// Whether the built-in function `f` gets these arguments in the order that it had before 1.0.
+    /// The first one shows it, as in the check of the types.
+    fn is_turned(&self, f: &Expr, args: &[Expr], locals: &[Local]) -> Option<bool> {
+        let (name, params, _) = builtin_sig(f)?;
+        let came_first = &params[order_before(name)?[0]];
+        let first = args.first()?;
+        let t = match &first.k {
+            ExprKind::Lam { .. } | ExprKind::FieldPath { .. } => return Some(matches!(came_first, Type::Fn { .. })),
+            ExprKind::Call { f, .. } if self.cx.is_none() && builtin_sig(f).is_some() => builtin_sig(f)?.2.clone(),
+            _ => self.type_of(first, locals)?,
+        };
+        (!matches!(t, Type::Gen { .. })).then(|| std::mem::discriminant(&t) == std::mem::discriminant(came_first))
     }
 
     /// Whether the code shows that a value holds nothing of a type parameter.

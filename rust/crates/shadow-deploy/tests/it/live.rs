@@ -57,6 +57,11 @@ impl Live {
         self.write(Some(source), &[]).await
     }
 
+    /// Save code as an earlier version left it.
+    pub async fn saved_before(&mut self, source: &str) {
+        self.request(EditRequest { source: Some(source.into()), saved_before: true, ..Default::default() }).await;
+    }
+
     pub async fn rename(&mut self, renames: &[(&str, &str)]) {
         self.write(None, renames).await;
     }

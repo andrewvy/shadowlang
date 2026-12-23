@@ -85,3 +85,80 @@ async fn new_code_gives_them_in_todays_order() {
     let r = cb.edit("main", &EditRequest { saved_before: true, ..request(&fixed.source) }).await.unwrap();
     assert!(r.noop, "{r:?}");
 }
+
+/// The error that a definition gets, or None if it is saved.
+async fn told(cb: &mut Codebase, source: &str, saved_before: bool) -> Option<String> {
+    let e = cb.edit("main", &EditRequest { saved_before, ..request(source) }).await.err()?;
+    Some(e.detail["errors"][0]["id"].as_str().unwrap().to_string())
+}
+
+#[tokio::test]
+async fn labels_go_with_the_data_in_either_order() {
+    let helpers = "
+fn send(xs: List<Text>): List<Int> / {Log} { Task.mapUpTo(4, xs, fn(x) => { Log.info(x); 1 }) }
+fn same(limit: Option<Int>, xs: List<Text>): List<Text> { Task.mapUpTo(Option.withDefault(limit, 4), xs, fn(x) => x) }
+fn each<e>(limit: Int, xs: List<Text>, f: fn(Text) -> Int / {e}): List<Int> / {e} { Task.mapUpTo(limit, xs, f) }
+fn show(view: Html<Text>, t: Text): Html<Text> { Html.map(fn(m) => m ++ t, view) }
+";
+    let today = "
+fn send(xs: List<Text>): List<Int> / {Log} { Task.mapUpTo(xs, 4, fn(x) => { Log.info(x); 1 }) }
+fn same(limit: Option<Int>, xs: List<Text>): List<Text> { Task.mapUpTo(xs, Option.withDefault(limit, 4), fn(x) => x) }
+fn each<e>(limit: Int, xs: List<Text>, f: fn(Text) -> Int / {e}): List<Int> / {e} { Task.mapUpTo(xs, limit, f) }
+fn show(view: Html<Text>, t: Text): Html<Text> { Html.map(view, fn(m) => m ++ t) }
+";
+    let uses = [
+        ("fn a(xs: List<Text @Personal>): List<Int> / {Log} { send(xs) }", Some("S0340")),
+        ("fn a(xs: List<Text @Personal>): List<Text> { same(None, xs) }", Some("S0341")),
+        ("fn a(xs: List<Text @Personal>): List<Text> @Personal { same(None, xs) }", None),
+        ("fn a(xs: List<Text @Personal>): List<Int> / {Log} { each(2, xs, fn(x) => { Log.info(x); 1 }) }", Some("S0340")),
+        ("fn a(xs: List<Text @Personal>): List<Int> { each(2, xs, Text.length) }", None),
+        ("fn a(view: Html<Text>, t: Text @Personal): Html<Text> { show(view, t) }", Some("S0341")),
+        ("fn a(xs: List<Text @Secret>): List<Int> @Secret / {Log} { send(xs) }", Some("S0340")),
+        ("fn a(xs: List<Text @Secret>): List<Text> { same(Some(3), xs) }", Some("S0341")),
+        ("fn a(xs: List<Text>): List<Int> / {Log} { each(2, same(None, xs), fn(x) => { Log.info(x); 1 }) }", None),
+    ];
+    for (code, saved_before) in [(helpers, true), (today, false)] {
+        let mut cb = before("fn other(): Int { 1 }").await;
+        cb.edit("main", &EditRequest { saved_before, ..request(code) }).await.unwrap_or_else(|e| panic!("{}", e.to_json()));
+        for (source, id) in uses {
+            assert_eq!(told(&mut cb, source, false).await.as_deref(), id, "{source}\n{code}");
+        }
+    }
+
+    // The code itself, checked again as it was saved.
+    let mut cb = before("fn other(): Int { 1 }").await;
+    for (source, id) in [
+        ("fn a(xs: List<Text @Personal>): List<Int> / {Log} { Task.mapUpTo(4, xs, fn(x) => { Log.info(x); 1 }) }", Some("S0340")),
+        ("fn a(xs: List<Text @Personal>): List<Text> { Task.mapUpTo(4, xs, fn(x) => x) }", Some("S0341")),
+        ("fn a(xs: List<Text @Personal>, n: Int): List<Text> @Personal { Task.mapUpTo(n, xs, fn(x) => x) }", None),
+        ("fn a(view: Html<Text>, t: Text @Personal): Html<Text> { Html.map(fn(m) => m ++ t, view) }", Some("S0341")),
+    ] {
+        assert_eq!(told(&mut cb, source, true).await.as_deref(), id, "{source}");
+    }
+}
+
+#[tokio::test]
+async fn an_err_of_a_type_from_before_decides_what_any_err_does() {
+    let mut cb = before(
+        "
+type Outcome = Fine | Err
+type State = Open | Closed
+type Hit = { n: Int }
+table hits: Table<Text, Hit>
+fn tx<a>(f: fn() -> a / {Db}): Option<a> / {Db} { Table.atomic(f) }
+",
+    )
+    .await;
+    let decided = "if Text.startsWith(k, \"a\") { YES } else { NO }";
+    let writes = format!("fn() => {{ Table.put(hits, \"a\", Hit {{ n: 1 }}); {decided} }}");
+    for source in [
+        format!("fn a(k: Text @Secret): Option<TYPE> @Secret / {{Db}} {{ Table.atomic({writes}) }}"),
+        format!("fn a(k: Text @Secret): Option<TYPE> @Secret / {{Db}} {{ tx({writes}) }}"),
+        format!("fn job(k: Text @Secret): TYPE @Secret {{ {decided} }}\nfn a(k: Text @Secret): Unit / {{Jobs}} {{ Jobs.enqueue(job, k) }}"),
+    ] {
+        for (ty, yes, no, id) in [("Outcome", "Outcome.Fine", "Outcome.Err", Some("S0348")), ("State", "Open", "Closed", None)] {
+            let source = source.replace("TYPE", ty).replace("YES", yes).replace("NO", no);
+            assert_eq!(told(&mut cb, &source, false).await.as_deref(), id, "{source}");
+        }
+    }
+}
