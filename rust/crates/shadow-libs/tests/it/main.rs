@@ -16,6 +16,7 @@ mod interpolation_and_pipes;
 mod jets;
 mod json;
 mod limits;
+mod live_script;
 mod manage;
 mod merges;
 mod names;

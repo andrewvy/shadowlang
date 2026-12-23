@@ -1,0 +1,142 @@
+// The browser's side of `Page` (page.shd): one short function for each operation, `Page_` and its name, and the queue that
+// hands events to live.shd one at a time. What comes out has the type it says; text is NFC, as all Text is, but HTML is left
+// as it came. One `const` or `let` at the start of a line for each; the script gets those that it uses.
+const doc = document;
+const plain = t => { t = String(t ?? ''); return joins.test(t) ? t.toWellFormed().normalize('NFC') : t; };
+const orNone = t => t == null ? null : plain(t);
+const round = x => Math.round(Number(x) || 0);
+
+// ---------- events ----------
+let model = 0;
+let update = 0;
+let busy = false;
+const queue = [];
+const after = [];
+// One event at a time: moving the focus or sending a form makes the browser send another before this one is done.
+const emit = e => {
+  queue.push(e);
+  if (busy) return;
+  busy = true;
+  try {
+    while (queue.length || after.length) if (queue.length) { const x = queue.shift(); try { model = update(model, x); } catch (y) { console.error(y); } } else { busy = false; after.shift()(); busy = true; }
+  } finally { busy = false; }
+};
+const send = (name, more) => emit({ name, id: 0, target: null, by: null, key: '', detail: '', held: [], ...more });
+const heard = (name, e) => send(name, { e, target: e.target?.nodeType ? e.target.nodeType === 1 ? e.target : e.target.parentElement : null, by: e.submitter, key: plain(e.key),
+  held: [e.ctrlKey && 'ctrl', e.metaKey && 'meta', e.shiftKey && 'shift', e.altKey && 'alt', e.isComposing && 'composing', !e.button && 'main', e.state?.live && 'live'] });
+const Page_name = e => e.name;
+const Page_id = e => e.id;
+const Page_target = e => e.target;
+const Page_by = e => e.by;
+const Page_key = e => e.key;
+const Page_held = (e, what) => e.held.includes(what);
+const Page_detail = e => e.detail;
+const Page_answer = e => e.answer;
+const Page_prevented = e => !!e.e?.defaultPrevented;
+const Page_prevent = e => e.e?.preventDefault();
+const Page_listen = (n, name) => n.addEventListener(name, e => heard('app:' + name, e), true);
+
+// ---------- what answers later: a number now, an event "done" with that number when it is over ----------
+const jobs = new Map();
+let latest = 0;
+const later = start => { const id = ++latest; start(more => { if (jobs.delete(id)) send('done', { id, ...more }); }, id); return id; };
+const Page_later = ms => later((done, id) => { const t = setTimeout(() => done({}), ms); jobs.set(id, () => clearTimeout(t)); });
+const Page_stop = id => { const j = jobs.get(id); jobs.delete(id); j?.(); };
+const Page_abort = id => jobs.get(id)?.();
+const Page_frame = () => { requestAnimationFrame(() => send('frame')); };
+
+// ---------- asking the server ----------
+const params = l => new URLSearchParams(l.map(x => [x.name, x.value]));
+const Page_params = l => params(l).toString();
+const Page_param = (t, k) => orNone(new URLSearchParams(t).get(k));
+const lost = { arrived: false, ok: false, status: '', moved: false, url: '', kind: '', live: '', text: '', html: '' };
+const reply = async r => { const html = await r.text(); return { arrived: true, ok: r.ok, status: plain(r.status + ' ' + r.statusText), moved: !!r.redirected, url: plain(r.url), kind: plain(r.headers.get('content-type')), live: plain(r.headers.get('x-live')), text: plain(html), html }; };
+const Page_ask = r => later((done, id) => {
+  const c = new AbortController(), [x, by] = r.body.a, kind = r.body.$, body = kind === 'Nothing' ? undefined : kind === 'Words' ? x : kind === 'Params' ? params(x) : new FormData(x, by);
+  jobs.set(id, () => c.abort());
+  fetch(r.url, { method: r.method, headers: r.headers.map(x => [x.name, x.value]), body, credentials: 'same-origin', signal: c.signal }).then(reply).catch(() => lost).then(answer => done({ answer }));
+});
+const Page_follow = u => { const id = ++latest, s = new EventSource(u); jobs.set(id, s); s.onmessage = e => send('heard', { id, key: 'message', detail: plain(e.lastEventId) }); return id; };
+const Page_hear = (id, topic) => jobs.get(id).addEventListener(topic, e => send('heard', { id, key: topic, detail: plain(e.lastEventId) }));
+const Page_dial = u => { const id = ++latest, s = new WebSocket(u); jobs.set(id, s); s.onopen = () => send('opened', { id }); s.onmessage = e => send('told', { id, detail: plain(e.data) }); s.onclose = () => { jobs.delete(id); send('closed', { id }); }; return id; };
+const Page_tell = (id, t) => { const s = jobs.get(id); if (s?.readyState === 1) s.send(t); };
+
+// ---------- the page ----------
+// A property that `Page` may read or change. The name of any other is an error.
+const at = (n, k, allowed) => { if (!allowed.test(k)) throw Error(k); return n[k]; };
+// What the browser refuses to change stays as it is, and the rest of the event goes on.
+const quiet = f => (...a) => { try { f(...a); } catch (y) { console.error(y); } };
+const Page_find = (n, q) => [...(n ?? doc).querySelectorAll(q)];
+const Page_closest = (n, q) => n.closest?.(q);
+const Page_byId = id => doc.getElementById(id);
+const Page_near = (n, k) => at(n, k, /^(parentElement|firstChild|firstElementChild|nextSibling|nextElementSibling|previousElementSibling|content|form)$/);
+const Page_all = (n, k) => [...at(n, k, /^(children|childNodes|elements|options)$/) ?? []];
+const Page_active = () => doc.activeElement;
+const Page_same = (a, b) => a === b;
+const Page_holds = (a, b) => a.contains(b);
+const Page_attr = (n, k) => orNone(n.getAttribute?.(k));
+const Page_attrs = n => [...n.attributes].map(x => ({ name: x.name, value: plain(x.value) }));
+const Page_text = (n, k) => plain(at(n, k, /^(nodeName|textContent|data|value|defaultValue|type|name|href|target|action|formAction|enctype)$/));
+const Page_flag = (n, k) => !!at(n, k, /^(isConnected|isContentEditable|attributes|checked|defaultChecked|selected|defaultSelected)$/);
+const Page_number = (n, k) => round(at(n, k, /^(scroll|client)Height$/));
+const Page_box = n => { const b = n.getBoundingClientRect(); return { top: round(b.top), bottom: round(b.bottom) }; };
+const Page_style = (n, k) => plain(getComputedStyle(n)[k]);
+const fields = l => l.map(([name, value]) => ({ name: plain(name), value: plain(value) }));
+const Page_fields = (f, by) => fields([...new FormData(f, by)].filter(x => typeof x[1] === 'string'));
+const Page_files = (f, by) => fields([...new FormData(f, by)].map(([k, v]) => [k, v.name ?? v]));
+const Page_set = quiet((n, k, v) => n.setAttribute(k, v));
+const Page_unset = (n, k) => n.removeAttribute(k);
+const Page_setText = quiet((n, k, v) => { at(n, k, /^(textContent|data|value|defaultValue)$/); n[k] = v; });
+const Page_setFlag = (n, k, v) => { at(n, k, /^(hidden|disabled|checked|defaultChecked|selected|defaultSelected)$/); n[k] = v; };
+const Page_scrollBy = (n, px) => { n.scrollTop += px; };
+const Page_make = t => doc.createElement(t);
+const Page_words = t => doc.createTextNode(t);
+const Page_mark = () => doc.createComment('');
+const Page_insert = quiet((p, n, before) => p.insertBefore(n, before));
+const Page_replace = quiet((n, by) => n.replaceWith(by));
+const Page_remove = n => n.remove();
+const Page_html = (n, t) => { n.innerHTML = t; };
+const Page_parse = t => { const x = doc.createElement('template'); x.innerHTML = t; return x.content; };
+const Page_mentions = (t, letters) => t.toLowerCase().includes(letters);
+const Page_act = (n, what) => { if (/^(click|requestSubmit)$/.test(what)) after.push(() => n[what]()); else if (what === 'focusStill') n.focus({ preventScroll: true }); else if (what === 'selectAll') getSelection().selectAllChildren(n); else if (/^(focus|blur|select|reset|close|hidePopover)$/.test(what)) try { n[what](); } catch { } };
+const notes = new WeakMap();
+const Page_kept = (n, k) => notes.get(n)?.[k] ?? 0;
+const Page_keep = (n, k, v) => { notes.set(n, { ...notes.get(n), [k]: v }); };
+let eye = 0;
+const Page_eye = (n, on) => { eye ||= new IntersectionObserver(es => es.forEach(x => { if (x.isIntersecting) send('seen', { target: x.target }); }), { rootMargin: '1000px 0px' }); on ? eye.observe(n) : eye.unobserve(n); };
+
+// ---------- the window ----------
+const place = u => ({ href: u.href, origin: u.origin, path: u.pathname, search: u.search, hash: u.hash.slice(1) });
+const Page_here = () => place(location);
+const Page_address = u => { try { return place(new URL(u, location.href)); } catch { return null; } };
+const Page_go = quiet((how, u) => { if (how === 'reload') location.reload(); else if (how === 'assign') location.assign(u); else if (how === 'hash') location.hash = u; else if (how === 'push') history.pushState({ live: 1 }, '', u); else history.replaceState({ live: 1 }, '', u || undefined); });
+const Page_hidden = () => doc.hidden;
+const Page_height = () => round(innerHeight);
+const Page_escape = encodeURIComponent;
+const Page_unescape = t => { try { return plain(decodeURIComponent(t)); } catch { return ''; } };
+const Page_copy = t => later((done, id) => { jobs.set(id, () => { }); (async () => navigator.clipboard.writeText(t))().then(() => done({ held: ['ok'] }), () => done({})); });
+
+// ---------- passkeys: the browser takes and gives bytes, the server base64url ----------
+const to64 = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const from64 = t => Uint8Array.from(atob(String(t).replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+const known = l => (l || []).map(c => typeof c === 'string' ? { type: 'public-key', id: from64(c) } : { ...c, id: from64(c.id) });
+const passkey = async (kind, options) => {
+  const o = JSON.parse(options), k = o.publicKey || o, make = kind === 'create', list = make ? 'excludeCredentials' : 'allowCredentials', publicKey = { ...k, challenge: from64(k.challenge), [list]: known(k[list]) };
+  if (make) publicKey.user = { ...k.user, id: from64(k.user.id) };
+  const c = await navigator.credentials[kind]({ publicKey }), said = { credentialId: to64(c.rawId) };
+  for (const n of make ? ['attestationObject', 'clientDataJSON'] : ['authenticatorData', 'clientDataJSON', 'signature']) said[n] = to64(c.response[n]);
+  return { [make ? 'registration' : 'assertion']: said };
+};
+const Page_passkeys = () => !!(window.PublicKeyCredential && navigator.credentials);
+const Page_passkey = (kind, o) => later((done, id) => { jobs.set(id, () => { }); passkey(kind, o).then(x => done({ detail: JSON.stringify(x) }), x => done({ key: plain(x?.name) })); });
+
+// ---------- the start ----------
+const begin = (first, next) => {
+  model = first(); update = next;
+  for (const name of ['click', 'reset', 'keydown', 'input', 'change', 'submit']) doc.addEventListener(name, e => heard(name, e));
+  doc.addEventListener('visibilitychange', () => { if (!doc.hidden) send('shown'); });
+  addEventListener('focus', () => send('back')); addEventListener('scroll', () => send('scroll'), { passive: true }); addEventListener('popstate', e => heard('popstate', e));
+  const start = () => send('begin');
+  if (doc.readyState === 'loading') doc.addEventListener('DOMContentLoaded', start); else start();
+  new MutationObserver(() => send('changed')).observe(doc.documentElement, { childList: true, subtree: true });
+};

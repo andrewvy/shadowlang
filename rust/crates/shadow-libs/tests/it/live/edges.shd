@@ -1,0 +1,83 @@
+// What the built-ins answer at their edges, and what the translator does with each kind of expression: live_script.rs runs
+// this in the interpreter and in JavaScript, and both have to say the same.
+type R = { a: Int, b: Text }
+type V = One | Two(Int) | Three(List<Int>)
+fn b(x: Bool): Text { if x { "t" } else { "f" } }
+fn i(x: Int): Text { Int.toText(x) }
+fn o(x: Option<Text>): Text { match x { Some(t) => "S" ++ t, None => "N" } }
+fn oi(x: Option<Int>): Text { match x { Some(t) => "S" ++ i(t), None => "N" } }
+fn l(xs: List<Text>): Text { "[" ++ Text.join(xs, "|") ++ "]" }
+fn li(xs: List<Int>): Text { l(List.map(xs, i)) }
+fn texts(): List<Text> { ["", "a", "Z", " a ", "\n", "\r\n", "\r", "e\u{301}", "é", "\u{ffff}", "\u{1f600}", "\u{e000}", "👩‍🚀", "👩", "\u{200d}", "ß", "…→é中©", "中\u{301}", "©\u{200d}🎉", "→\u{fe0f}", "\u{ff}\u{300}", "\u{2028}", "\u{2b50}", "\u{600}5", "İ", "Σ", "ΑΣ", "\u{feff}x", "\u{85}y", "\u{a0}z", "0", "+1", "-0", "007", "9007199254740993", "9223372036854775807", "9223372036854775808", " 5", "5 ", "\u{85}5", "\u{feff}5", "\u{a0}5\n", "- 5", "--5", "-", "5_0", "0x10", "1e3", "\u{3000}", "-9223372036854775808", "٣", "ab,cd", ",", "\u{301}", "🇩🇪🇫🇷", "🇩🇪", "\u{0}", "\u{1100}\u{1161}", "가", "x\u{301}y"] }
+fn ints(): List<Int> { [0, 1, 0 - 1, 2, 7, 0 - 7, 3, 100, 9007199254740991, 9007199254740992, 0 - 9007199254740992, 4611686018427387904, 9223372036854775807, 0 - 9223372036854775807] }
+fn at(xs: List<Text>, n: Int): Text { Option.withDefault(List.get(xs, n), "") }
+fn ia(n: Int): Int { Option.withDefault(List.get(ints(), n), 0) }
+fn shared(k: Int): Text {
+  let xs = List.append([1, 2], 3); let ys = List.append(xs, 4); let zs = List.append(xs, 5);
+  if k == 0 { li(xs) ++ li(ys) ++ li(zs) }
+  else if k == 1 { let c = List.concat(xs, []); let d = List.append(c, 9); li(c) ++ li(d) ++ li(xs) ++ li(List.append(xs, 8)) ++ li(d) }
+  else if k == 2 { b(vs(0) == vs(3)) ++ b(vs(1) == vs(4)) ++ b(Two(1) == Two(2)) ++ b(Three([1]) == Three(List.append([], 1))) ++ b(R { a: 1, b: "x" } == R { b: "x", a: 1 }) ++ b(vs(1) == vs(2)) }
+  else if k == 3 { li(List.range(3, 1)) ++ li(List.range(0 - 2, 2)) ++ oi(List.get(xs, 0 - 1)) ++ oi(List.get(xs, 9223372036854775807)) }
+  else { let fs = List.map(List.range(0, 4), fn(n: Int) => fn(m: Int) => n * 10 + m); li(List.map(fs, fn(f: fn(Int) -> Int) => f(1))) }
+}
+fn loopy(n: Int, fs: List<fn(Int) -> Int>): List<Int> { if n == 0 { List.map(fs, fn(f: fn(Int) -> Int) => f(0)) } else { loopy(n - 1, List.append(fs, fn(m: Int) => n + m)) } }
+fn swap(n: Int, x: Int, y: Int): Text { if n == 0 { i(x) ++ "," ++ i(y) } else { swap(n - 1, y, x) } }
+fn tails(): Text { li(loopy(5, [])) ++ swap(3, 1, 2) }
+fn vs(n: Int): V { match n % 3 { 0 => One, 1 => Two(1), _ => Three([n]) } }
+fn one(s: Text): Text { l([i(Text.length(s)), l(Text.chars(s)), Text.trim(s), Text.lower(s), Text.upper(s), oi(Text.toInt(s)), l(Text.split(s, "")), Text.substring(s, 0 - 1, 1), Text.substring(s, 1, 99), Text.substring(s, 2, 1), Json.encode(Json.from(s)), written(s)]) }
+fn two(s: Text, t: Text): Text { l([b(s == t), b(s != t), b(s < t), b(s <= t), b(s > t), b(s >= t), s ++ t, i(Text.length(s ++ t)), b(Text.contains(s ++ t, t)), b(Text.contains(s, t)), b(Text.startsWith(s, t)), b(Text.startsWith(s ++ t, s)), l(Text.split(s ++ "," ++ t, t)), Text.join([s, t, s], t), b(List.contains([s, "x"], t))]) }
+fn arith(x: Int, y: Int, k: Int): Text {
+  match k {
+    0 => i(x + y), 1 => i(x - y), 2 => i(x * y), 3 => i(x / y), 4 => i(x % y), 5 => i(-x),
+    6 => l([b(x < y), b(x == y), b(x >= y), b(x <= y), b(x > y), b(x != y), b([x] == [y]), b(x < 9007199254740992), b(5 >= y), b(y == 7)]),
+    7 => i(x + y - y) ++ b(x + y - y == x),
+    _ => b(List.contains([x], y)) ++ b(R { a: x, b: "" } == R { a: y, b: "" }) ++ i(9223372036854775807) ++ i(0 - 9007199254740993),
+  }
+}
+/// JSON as it is written, read and written again.
+fn written(s: Text): Text {
+  let j = Json.object(["t", "n", "l", "b", "s", "u", "__proto__"], [Json.from(s), Json.from(None), Json.from([1, 0 - 2]), Json.from(true), Json.from(Some("x")), Json.from(()), Json.from("p")]);
+  let again = Option.withDefault(Json.parse(Json.encode(j)), Json.from("broken"));
+  let part = fn(k: Text) => match Json.get(again, k) { Some(x) => l([Json.encode(x), o(Json.text(x)), oi(Json.int(x)), b(Json.isNull(x)), match Json.bool(x) { Some(y) => b(y), None => "-" }, match Json.list(x) { Some(xs) => i(List.length(xs)), None => "-" }, l(Json.keys(x)), match Json.at(x, 1) { Some(y) => Json.encode(y), None => "-" }]), None => "none" };
+  l(List.concat([Json.encode(again), match Json.parse(s) { Some(x) => b(Json.isNull(x)), None => "no JSON" }], List.map(List.append(Json.keys(again), "toString"), part)))
+}
+type Tree = Leaf | Fork(Tree, Int, Tree)
+fn tree(n: Int): Tree { if n <= 0 { Leaf } else { Fork(tree(n - 1), n, if n % 3 == 0 { Leaf } else { tree(n - 2) }) } }
+/// What a match does with literals, with constructors inside others, and with names in all places.
+fn matches(t: Tree, x: Option<Option<Int>>, w: Text): Text {
+  let a = match t { Fork(Fork(_, 1, _), n, _) => "one " ++ i(n), Fork(l, 2, r) => b(l == r), Fork(Leaf, _, _) => "left", Fork(_, n, Leaf) => "right " ++ i(n), Leaf => "leaf", other => b(other == t) };
+  let c = match x { Some(Some(0)) => "zero", Some(Some(n)) => i(n), Some(None) => "inner", None => "outer" };
+  let d = match w { "a" => "A", "<b>" => "</script>", _ => w };
+  let _ = i(1);
+  let e = { let f = i(2); f ++ f };
+  a ++ c ++ d ++ e ++ (if w == "a" || w == "é" && !(c == "zero") { "y" } else { "n" })
+}
+fn times(t: Tree): Int { match t { Leaf => 1, Fork(l, n, r) => times(l) * 2 + n - times(r) } }
+fn mutual(n: Int, all: List<Int>): List<Int> { if n == 0 { all } else { other(n - 1, List.append(all, n)) } }
+fn other(n: Int, all: List<Int>): List<Int> { if n == 0 { all } else { mutual(n - 1, List.concat([0 - n], all)) } }
+fn late(n: Int): Option<Int> { std.List.find(List.range(0, 50), fn(x: Int) => x * x > n) }
+fn update(r: Big): Big { Big { b: r.b + 1, ..r } }
+type Big = { a: Int, b: Int, c: Text, d: List<Int>, e: Option<Int> }
+fn mixed(k: Int): Text {
+  let r = update(Big { a: k, b: k * 2, c: i(k), d: List.range(0, k), e: late(k * 9) });
+  l([matches(tree(k), match k % 4 { 0 => None, 1 => Some(None), 2 => Some(Some(0)), _ => Some(Some(k)) }, at(["a", "<b>", "é", "x"], k % 4)), i(times(tree(k))), li(mutual(k, [])), i(r.a + r.b) ++ r.c ++ li(r.d) ++ oi(r.e), b(update(r) == r), std.Text.replace("a<b<c", "<", i(k)), li(std.List.drop(List.range(0, k), 3)), oi(late(k * 100000)), tails(), i(List.fold(List.filter(List.range(0, 100), fn(x: Int) => x % (k + 2) == 1), 0, fn(a: Int, x: Int) => a * 3 % 1000 + x)), oi(Option.andThen(late(k), fn(x: Int) => if x > 3 { Some(x) } else { None })), b(Option.isSome(Option.map(late(k), i)))])
+}
+/// Numbers in JSON, alone and inside of more.
+fn numbers(): List<Text> { Text.split("0|-0|1.0|1.50|-2.5|0.1|1e3|1E+3|1e-7|1e21|123456789012345680000|1e400|-1e+400|1" ++ std.Text.repeat("0", 400) ++ "|\"1e400\"|Infinity|9007199254740991|9007199254740992|9007199254740993|-9007199254740993|9007199254740993.0|9223372036854775807|9223372036854775808|-9223372036854775808|-9223372036854775809|18446744073709551615|18446744073709551616|1234567890123456789012|0.30000000000000004|5e-324|100000000000000000000000|1234567890.1234567|01|1.|.5|+1|-|--1|1 2|\"9007199254740993\"", "|") }
+fn number(t: Text): Text {
+  let whole = fn(x: Text) => match Json.parse(x) { Some(j) => l([Json.encode(j), oi(Json.int(j)), b(j == Json.from(1)), Json.encode(Json.from([Some(j), None]))]), None => "no JSON" };
+  l([whole(t), whole(" [ " ++ t ++ " ,{\"a\\\"}\" : " ++ t ++ ", \"1\":[], \"__proto__\": 1234567890123456789 , \"0\":{}, \"a\\\"}\":" ++ t ++ "}]"), oi(Option.andThen(Json.parse("[7," ++ t ++ "]"), fn(j: Json) => Option.andThen(Json.at(j, 1), Json.int)))])
+}
+fn countOf(): Int { List.length(texts()) }
+/// Every case has a number, so that one that fails doesn't stop the others.
+fn edges.count(): Int { let n = countOf(); n + n * n + 9 * 14 * 14 + 5 + 12 + List.length(numbers()) }
+fn edges.run(k: Int): Text {
+  let n = countOf();
+  let sums = n + n * n;
+  if k < n { one(at(texts(), k)) }
+  else if k < sums { two(at(texts(), (k - n) / n), at(texts(), k % n)) }
+  else if k < sums + 1764 { let c = k - sums; arith(ia(c / 9 / 14), ia(c / 9 % 14), c % 9) }
+  else if k < sums + 1769 { shared(k - sums - 1764) }
+  else if k < sums + 1781 { mixed(k - sums - 1769) }
+  else { number(at(numbers(), k - sums - 1781)) }
+}

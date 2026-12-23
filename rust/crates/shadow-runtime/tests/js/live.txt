@@ -1,0 +1,1468 @@
+## send: open /send
+at /send
+
+## send: click ok
+asks GET /n live
+asks POST /json application/json {"a":"1","empty":null,"c":"y","t":null}
+-   0
++   <b>
++    1
+
+## send: click no
+asks POST /no application/json {"a":"1","empty":null,"c":"y","by":"two","t":null}
++   <p class="live-error" live-error="" role="alert">
++    too short
+
+## send: click ok
+asks GET /n live
+asks POST /json application/json {"a":"1","empty":null,"c":"y","t":null}
+-    1
++    2
+-   <p class="live-error" live-error="" role="alert">
+-    too short
++   <p class="live-error" live-error="" role="alert" hidden="">
+
+## send: click words
+asks POST /words application/json {"a":"1","empty":null,"c":"y","t":null}
+-   <p class="live-error" live-error="" role="alert" hidden="">
++   <p class="live-error" live-error="" role="alert">
++    plain words
+
+## send: click page500
+asks POST /page500 application/json {"a":"1","empty":null,"c":"y","t":null}
+-    plain words
++    <h1>x</h1>
+
+## send: click silent
+asks POST /silent application/json {"a":"1","empty":null,"c":"y","t":null}
+-    <h1>x</h1>
++    403 Forbidden
+
+## send: click show
+asks GET /n live
+asks POST /json application/json {"w":"w"}
+-    2
++    3
+-  <div id="shown" hidden="">
++  <div id="shown">
++    a b/é
++    7
++    true
+
+## send: click noshow
+asks POST /no application/json {"w":"w"}
++   <p class="live-error" live-error="" role="alert">
++    too short
+
+## send: click ok twice at once
+asks GET /n live
+asks POST /json application/json {"a":"1","empty":null,"c":"y","t":null}
+-    3
++    4
+-   <p class="live-error" live-error="" role="alert">
+-    403 Forbidden
++   <p class="live-error" live-error="" role="alert" hidden="">
+
+## send: Enter in a text
+focus area
+-   <textarea id="area" name="t"> = ""
++   <textarea id="area" name="t"> = "a"
+
+## send: Ctrl+Enter
+asks GET /n live
+asks POST /json application/json {"a":"1","empty":null,"c":"y","t":"a"}
+-    4
++    5
+-   <textarea id="area" name="t"> = "a"
++   <textarea id="area" name="t"> = ""
+
+## send: Meta+Enter
+asks GET /n live
+asks POST /json application/json {"a":"1","empty":null,"c":"y","t":null}
+-    5
++    6
+
+## send: a file
+asks GET /n live
+asks POST /json multipart/form-data --|Content-Disposition: form-data; name="up"; filename="a.txt"|Content-Type: text/plain||hi|--|Content-Disposition: form-data; name="m"||1|----|
+focus none
+-    6
++    7
+
+## send: open a window
+focus shut
+-  <dialog id="w"> shut
++  <dialog id="w" open=""> open
+
+## send: refused in it
+asks POST /no application/json {}
+focus none
++    <p class="live-error" live-error="" role="alert">
++     too short
+
+## send: sent in it
+asks GET /n live
+asks POST /json application/json {}
+-    7
++    8
+-  <dialog id="w" open=""> open
++  <dialog id="w"> shut
+-    <p class="live-error" live-error="" role="alert">
+-     too short
++    <p class="live-error" live-error="" role="alert" hidden="">
+
+## send: open /send#tok=a%20b&x=1
+at /send#tok=a%20b&x=1
+
+## send: with the address's part
+asks GET /n live
+asks POST /json application/json {"w":"w","tok":"a b"}
+-   0
++   <b>
++    9
+-  <div id="shown" hidden="">
++  <div id="shown">
++    a b/é
++    7
++    true
+
+## send: open /send
+at /send
+
+## send: leave by done
+asks POST /json text/plain héllo
+at /other
+-  <div id="count" live-src="/n">
+-   0
+-  <form id="f" live="" method="post" action="/json" live-refresh="count nothing">
+-   <input name="a" value="1"> = "1"
+-   <input name="empty"> = ""
+-   <input type="checkbox" name="c" value="y" checked=""> = true
+-   <button id="ok">
+-    ok
+-   <button id="no" name="by" value="two" formaction="/no">
+-    no
+-   <button id="words" formaction="/words">
+-    words
+-   <button id="page500" formaction="/page500">
+-    page500
+-   <button id="silent" formaction="/silent">
+-    silent
+-   <textarea id="area" name="t"> = ""
+-  <form id="g" live="text" method="post" action="/json" live-done="/other">
+-   <input name="x" value="héllo"> = "héllo"
+-   <button id="done">
+-    done
+-   <button id="then" live-then="/other?id={id}&n={n}&z={z}&q={ no }">
+-    then
+-   <button id="link" live-then="{url}">
+-    link
+-   <button id="away" formaction="/away" live-then="{url}">
+-    away
+-   <button id="elsewhere" live-done="https://elsewhere.test/">
+-    elsewhere
+-   <button id="here" live-done="/send#part">
+-    here
+-  <form id="h" live="" method="post" action="/json" live-show="shown" live-refresh="count" live-hash="tok other">
+-   <input name="w" value="w"> = "w"
+-   <button id="show">
+-    show
+-   <button id="noshow" formaction="/no">
+-    noshow
+-  <div id="shown" hidden="">
+-   <b live-value="id">
+-   <b live-value="n">
+-   <b live-value="t">
+-   <b live-value="z">
+-   <b live-value="none">
+-  <form id="m" live="multipart" method="post" action="/json" live-refresh="count">
+-   <input type="file" id="up" name="up"> = 0
+-   <input name="m" value="1"> = "1"
+-   <button id="file">
+-    file
+-  <dialog id="w"> shut
+-   <form id="d" live="" method="post" action="/json" live-refresh="count">
+-    <button id="shut">
+-     shut
+-    <button id="stays" formaction="/no">
+-     stays
+-  <form id="p" live="" method="post" action="/json">
+-   <button id="reload">
+-    reload
++  <p>
++   another page
+
+## send: open /send
+at /send
+
+## send: leave by then
+asks POST /json text/plain héllo
+at /other?id=a%20b%2F%C3%A9&n=7&z=&q={%20no%20}
+-  <div id="count" live-src="/n">
+-   0
+-  <form id="f" live="" method="post" action="/json" live-refresh="count nothing">
+-   <input name="a" value="1"> = "1"
+-   <input name="empty"> = ""
+-   <input type="checkbox" name="c" value="y" checked=""> = true
+-   <button id="ok">
+-    ok
+-   <button id="no" name="by" value="two" formaction="/no">
+-    no
+-   <button id="words" formaction="/words">
+-    words
+-   <button id="page500" formaction="/page500">
+-    page500
+-   <button id="silent" formaction="/silent">
+-    silent
+-   <textarea id="area" name="t"> = ""
+-  <form id="g" live="text" method="post" action="/json" live-done="/other">
+-   <input name="x" value="héllo"> = "héllo"
+-   <button id="done">
+-    done
+-   <button id="then" live-then="/other?id={id}&n={n}&z={z}&q={ no }">
+-    then
+-   <button id="link" live-then="{url}">
+-    link
+-   <button id="away" formaction="/away" live-then="{url}">
+-    away
+-   <button id="elsewhere" live-done="https://elsewhere.test/">
+-    elsewhere
+-   <button id="here" live-done="/send#part">
+-    here
+-  <form id="h" live="" method="post" action="/json" live-show="shown" live-refresh="count" live-hash="tok other">
+-   <input name="w" value="w"> = "w"
+-   <button id="show">
+-    show
+-   <button id="noshow" formaction="/no">
+-    noshow
+-  <div id="shown" hidden="">
+-   <b live-value="id">
+-   <b live-value="n">
+-   <b live-value="t">
+-   <b live-value="z">
+-   <b live-value="none">
+-  <form id="m" live="multipart" method="post" action="/json" live-refresh="count">
+-   <input type="file" id="up" name="up"> = 0
+-   <input name="m" value="1"> = "1"
+-   <button id="file">
+-    file
+-  <dialog id="w"> shut
+-   <form id="d" live="" method="post" action="/json" live-refresh="count">
+-    <button id="shut">
+-     shut
+-    <button id="stays" formaction="/no">
+-     stays
+-  <form id="p" live="" method="post" action="/json">
+-   <button id="reload">
+-    reload
++  <p>
++   another page
+
+## send: open /send
+at /send
+
+## send: leave by link
+asks POST /json text/plain héllo
+at /other?x=1
+-  <div id="count" live-src="/n">
+-   0
+-  <form id="f" live="" method="post" action="/json" live-refresh="count nothing">
+-   <input name="a" value="1"> = "1"
+-   <input name="empty"> = ""
+-   <input type="checkbox" name="c" value="y" checked=""> = true
+-   <button id="ok">
+-    ok
+-   <button id="no" name="by" value="two" formaction="/no">
+-    no
+-   <button id="words" formaction="/words">
+-    words
+-   <button id="page500" formaction="/page500">
+-    page500
+-   <button id="silent" formaction="/silent">
+-    silent
+-   <textarea id="area" name="t"> = ""
+-  <form id="g" live="text" method="post" action="/json" live-done="/other">
+-   <input name="x" value="héllo"> = "héllo"
+-   <button id="done">
+-    done
+-   <button id="then" live-then="/other?id={id}&n={n}&z={z}&q={ no }">
+-    then
+-   <button id="link" live-then="{url}">
+-    link
+-   <button id="away" formaction="/away" live-then="{url}">
+-    away
+-   <button id="elsewhere" live-done="https://elsewhere.test/">
+-    elsewhere
+-   <button id="here" live-done="/send#part">
+-    here
+-  <form id="h" live="" method="post" action="/json" live-show="shown" live-refresh="count" live-hash="tok other">
+-   <input name="w" value="w"> = "w"
+-   <button id="show">
+-    show
+-   <button id="noshow" formaction="/no">
+-    noshow
+-  <div id="shown" hidden="">
+-   <b live-value="id">
+-   <b live-value="n">
+-   <b live-value="t">
+-   <b live-value="z">
+-   <b live-value="none">
+-  <form id="m" live="multipart" method="post" action="/json" live-refresh="count">
+-   <input type="file" id="up" name="up"> = 0
+-   <input name="m" value="1"> = "1"
+-   <button id="file">
+-    file
+-  <dialog id="w"> shut
+-   <form id="d" live="" method="post" action="/json" live-refresh="count">
+-    <button id="shut">
+-     shut
+-    <button id="stays" formaction="/no">
+-     stays
+-  <form id="p" live="" method="post" action="/json">
+-   <button id="reload">
+-    reload
++  <p>
++   another page
+
+## send: open /send
+at /send
+
+## send: leave by away
+asks POST /away text/plain héllo
+
+## send: open /send
+
+## send: leave by elsewhere
+asks POST /json text/plain héllo
+
+## send: open /send
+
+## send: leave by here
+asks POST /json text/plain héllo
+at /send#part
+
+## send: open /send
+at /send
+
+## send: leave by reload
+asks POST /json application/json {}
+
+## auto: open /auto
+at /auto
+
+## auto: tick
+asks GET /n live
+asks POST /json application/json {"on":"on","s":"1"}
+focus box
+-   0
++   <b>
++    1
+-   <input type="checkbox" name="on" id="box"> = false
++   <input type="checkbox" name="on" id="box" checked=""> = true
+-    <option>
++    <option selected="">
+
+## auto: untick
+asks GET /n live
+asks POST /json application/json {"s":"1"}
+-    1
++    2
+-   <input type="checkbox" name="on" id="box" checked=""> = true
++   <input type="checkbox" name="on" id="box"> = false
+
+## auto: choose
+asks GET /n live
+asks POST /json application/json {"s":"2"}
+-    2
++    3
+-   <select name="s" id="sel"> = "1"
+-    <option selected="">
+-     1
++   <select name="s" id="sel"> = "2"
++     1
++    <option selected="">
+
+## auto: three times at once
+asks GET /n live
+asks GET /n live
+asks POST /json application/json {"on":"on","s":"2"}
+asks POST /json application/json {"on":"on","s":"2"}
+-    3
++    5
+-   <input type="checkbox" name="on" id="box"> = false
++   <input type="checkbox" name="on" id="box" checked=""> = true
+
+## auto: refused
+asks POST /no application/json {"on":"on"}
+focus bad
++   <p class="live-error" live-error="" role="alert">
++    too short
+
+## parts: open /parts
+at /parts
+
+## parts: open something
+focus sum
+-   <details id="d">
++   <details id="d" open="">
+
+## parts: type beside it
+focus keep
+-   <input id="keep" value="v0"> = "v0"
++   <input id="keep" value="v0"> = "v0ty"
+
+## parts: click add
+asks POST /rows live application/x-www-form-urlencoded t=one
+focus none
+-   0
++   <b>
++    1
+-    first
++    first, again
+-  <div id="side">
+-   <input id="keep" value="v0"> = "v0ty"
++   <li id="i1">
++    one
++  <div id="side" class="c1">
++   <input id="keep" value="v1"> = "v1"
+-    <summary id="sum">
++    <summary>
+
+## parts: click add
+asks POST /rows live application/x-www-form-urlencoded t=one
+-    1
++    2
+-  <div id="side" class="c1">
+-   <input id="keep" value="v1"> = "v1"
++   <li id="i2">
++    one
++  <div id="side" class="c2">
++   <input id="keep" value="v2"> = "v2"
+
+## parts: click order
+asks POST /order live application/x-www-form-urlencoded t=one
+-   <li id="i0">
+-    first, again
+-   <li id="ia">
+-    a
++   <li id="ic">
++    c
+-   <li id="i1">
+-    one
+-   <li id="i2">
+-    one
++   text
++   <li>
++    no id
++   <li id="ia" class="low">
++    <input type="checkbox" checked=""> = true
+
+## parts: click less
+asks POST /less live application/x-www-form-urlencoded t=one
+focus af
+-   <b>
+-    2
++   <input autofocus="" id="af"> = ""
++   <li id="ix">
++    new first
+
+## parts: click refused
+asks POST /refused live application/x-www-form-urlencoded t=one
+focus none
+-   <input autofocus="" id="af"> = ""
++   write what to do
+
+## parts: click no
+asks POST /no live application/x-www-form-urlencoded t=one
++   <p class="live-error" live-error="" role="alert">
++    422 Unprocessable Entity
+
+## parts: click page500
+asks POST /page500 live application/x-www-form-urlencoded t=one
+-    422 Unprocessable Entity
++    500 Internal Server Error
+
+## parts: click multi
+asks POST /rows live multipart/form-data --|Content-Disposition: form-data; name="t"||one|----|
+-   write what to do
++   <b>
++    3
+-  <div id="side" class="c2">
+-   <input id="keep" value="v2"> = "v2"
++   <li id="i3">
++    null
++   <li id="i0">
++    first, again
++  <div id="side" class="c3">
++   <input id="keep" value="v3"> = "v3"
+-   <p class="live-error" live-error="" role="alert">
+-    500 Internal Server Error
++   <p class="live-error" live-error="" role="alert" hidden="">
+
+## parts: out of reach
+asks POST /rows live application/x-www-form-urlencoded t=one
+-   <p class="live-error" live-error="" role="alert" hidden="">
++   <p class="live-error" live-error="" role="alert">
++    could not reach the server
+
+## parts: moved
+asks POST /moved live application/x-www-form-urlencoded t=one
+at /other?moved
+-  <div id="count" live-src="/n">
+-   <b>
+-    3
+-  <ul id="list">
+-   <li id="ix">
+-    new first
+-   <li id="ic">
+-    c
+-   <li id="ib">
+-    b
+-   text
+-   <li>
+-    no id
+-   <li id="ia" class="low">
+-    <input type="checkbox" checked=""> = true
+-   <li id="i3">
+-    null
+-   <li id="i0">
+-    first, again
+-  <div id="side" class="c3">
+-   <input id="keep" value="v3"> = "v3"
+-   <details id="d" open="">
+-    <summary>
+-     s
+-    x
+-  <form id="f" live="parts" method="post" action="/rows">
+-   <p class="live-error" live-error="" role="alert">
+-    could not reach the server
+-   <input name="t" id="t" value="one"> = "one"
+-   <button id="add">
+-    add
+-   <button id="less" formaction="/less">
+-    less
+-   <button id="order" formaction="/order">
+-    order
+-   <button id="refused" formaction="/refused">
+-    refused
+-   <button id="no" formaction="/no">
+-    no
+-   <button id="page500" formaction="/page500">
+-    page500
+-   <button id="multi" formenctype="multipart/form-data">
+-    multi
+-   <button id="moved" formaction="/moved">
+-    moved
+-  <form id="s" live="parts" live-auto="" action="/found">
+-   <input name="q" id="q"> = ""
+-   <button id="find">
+-    find
+-  <a id="a" live="parts" href="/found?a">
+-   a
+-  <a id="off" live="parts" live-address="off" href="/found?off">
+-   off
+-  <a id="plain" live="parts" href="/plain">
+-   plain
++  <p>
++   another page
+
+## parts: open /parts
+at /parts
+
+## parts: type a search
+asks GET /found?q=tea live
+waits 150, 150, 150
+at /found?q=tea
+focus q
+-   0
++   found q=tea
+-   <input name="q" id="q"> = ""
++   <input name="q" id="q"> = "tea"
+
+## parts: ask for it
+asks GET /found?q=tea live
+focus find
+
+## parts: a link
+asks GET /found?a live
+at /found?a
+focus a
+-   found q=tea
++   found a=
+
+## parts: a link that keeps the address
+asks GET /found?off live
+focus off
+-   found a=
++   found off=
+
+## parts: a link for a new tab
+- <body>
++ <body title="false">
+
+## parts: back
+asks GET /found?q=tea
+at /found?q=tea
+focus none
+- <body title="false">
+-  <div id="count" live-src="/n">
+-   found off=
+-  <ul id="list">
+-   <li id="i0">
+-    first
+-   <li id="ia">
+-    a
+-   <li id="ib">
+-    b
+-  <div id="side">
+-   <input id="keep" value="v0"> = "v0"
+-   <details id="d">
+-    <summary id="sum">
+-     s
+-    x
+-  <form id="f" live="parts" method="post" action="/rows">
+-   <input name="t" id="t" value="one"> = "one"
+-   <button id="add">
+-    add
+-   <button id="less" formaction="/less">
+-    less
+-   <button id="order" formaction="/order">
+-    order
+-   <button id="refused" formaction="/refused">
+-    refused
+-   <button id="no" formaction="/no">
+-    no
+-   <button id="page500" formaction="/page500">
+-    page500
+-   <button id="multi" formenctype="multipart/form-data">
+-    multi
+-   <button id="moved" formaction="/moved">
+-    moved
+-  <form id="s" live="parts" live-auto="" action="/found">
+-   <input name="q" id="q"> = "tea"
+-   <button id="find">
+-    find
+-  <a id="a" live="parts" href="/found?a">
+-   a
+-  <a id="off" live="parts" live-address="off" href="/found?off">
+-   off
+-  <a id="plain" live="parts" href="/plain">
+-   plain
++ <body>
+
+## parts: open /parts
+at /parts
+
+## parts: a link to a page without parts
+asks GET /plain
+asks GET /plain live
+at /plain
+-  <div id="count" live-src="/n">
+-   0
+-  <ul id="list">
+-   <li id="i0">
+-    first
+-   <li id="ia">
+-    a
+-   <li id="ib">
+-    b
+-  <div id="side">
+-   <input id="keep" value="v0"> = "v0"
+-   <details id="d">
+-    <summary id="sum">
+-     s
+-    x
+-  <form id="f" live="parts" method="post" action="/rows">
+-   <input name="t" id="t" value="one"> = "one"
+-   <button id="add">
+-    add
+-   <button id="less" formaction="/less">
+-    less
+-   <button id="order" formaction="/order">
+-    order
+-   <button id="refused" formaction="/refused">
+-    refused
+-   <button id="no" formaction="/no">
+-    no
+-   <button id="page500" formaction="/page500">
+-    page500
+-   <button id="multi" formenctype="multipart/form-data">
+-    multi
+-   <button id="moved" formaction="/moved">
+-    moved
+-  <form id="s" live="parts" live-auto="" action="/found">
+-   <input name="q" id="q"> = ""
+-   <button id="find">
+-    find
+-  <a id="a" live="parts" href="/found?a">
+-   a
+-  <a id="off" live="parts" live-address="off" href="/found?off">
+-   off
+-  <a id="plain" live="parts" href="/plain">
+-   plain
++  <h1>
++   a page
+
+## keys: open /keys
+at /keys
+
+## keys: /
+focus q
+
+## keys: type
+asks GET /links?q=cat live
+waits 120, 120, 120
+-   <input name="q" id="q" live-key="/"> = ""
++   <input name="q" id="q" live-key="/"> = "cat"
++   <a href="#1">
++    one cat
++   <a href="#2">
++    two
+
+## keys: ArrowDown
+focus <a href="#1">one cat</a>
+
+## keys: ArrowDown
+focus <a href="#2">two</a>
+
+## keys: ArrowDown
+
+## keys: ArrowUp
+focus <a href="#1">one cat</a>
+
+## keys: ArrowUp
+focus q
+
+## keys: Escape
+focus none
+
+## keys: k
+-  <button id="k" live-key="k" onclick="this.title += 1">
++  <button id="k" live-key="k" onclick="this.title += 1" title="1">
+
+## keys: Ctrl+k
+
+## keys: k in a field
+focus other
+-  <input id="other"> = ""
++  <input id="other"> = "k"
+
+## keys: copy
+waits 2000
+-  <button id="copy" live-copy="">
++  <button id="copy" live-copy="" live-copied="">
+
+## keys: a moment later
+-  <button id="copy" live-copy="" live-copied="">
++  <button id="copy" live-copy="">
+
+## keys: what was copied
+-  <input id="other"> = "k"
++  <input id="other"> = "copy me"
+
+## keys: copy by name, refused
+
+## keys: what is selected
+-  <input id="other"> = "copy me"
++  <input id="other"> = "and me"
+
+## put: open /put
+at /put
+
+## put: one
+focus t
++  <form id="f" live="" method="post" action="/json" live-refresh="nothing">
++   <input type="hidden" name="line" value="1"> = "1"
++   <textarea id="t" name="t"> = ""
++   <button id="send">
++    send
++   <button id="undo" type="reset">
++    undo
+-   <form id="f" live="" method="post" action="/json" live-refresh="nothing">
+-    <input type="hidden" name="line"> = ""
+-    <textarea id="t" name="t"> = ""
+-    <button id="send">
+-     send
+-    <button id="undo" type="reset">
+-     undo
+
+## put: type
+-   <textarea id="t" name="t"> = ""
++   <textarea id="t" name="t"> = "why"
+
+## put: two
++  <div id="r2">
++   <button id="two" live-put="f" name="line" value="2">
++    two
+-   <input type="hidden" name="line" value="1"> = "1"
++   <input type="hidden" name="line" value="2"> = "2"
+-  <div id="r2">
+-   <button id="two" live-put="f" name="line" value="2">
+-    two
+
+## put: two again
+focus two
+-  <form id="f" live="" method="post" action="/json" live-refresh="nothing">
+-   <input type="hidden" name="line" value="2"> = "2"
+-   <textarea id="t" name="t"> = "why"
+-   <button id="send">
+-    send
+-   <button id="undo" type="reset">
+-    undo
++   <form id="f" live="" method="post" action="/json" live-refresh="nothing">
++    <input type="hidden" name="line" value="2"> = "2"
++    <textarea id="t" name="t"> = "why"
++    <button id="send">
++     send
++    <button id="undo" type="reset">
++     undo
+
+## put: two, a third time
+focus t
++  <form id="f" live="" method="post" action="/json" live-refresh="nothing">
++   <input type="hidden" name="line" value="2"> = "2"
++   <textarea id="t" name="t"> = "why"
++   <button id="send">
++    send
++   <button id="undo" type="reset">
++    undo
+-   <form id="f" live="" method="post" action="/json" live-refresh="nothing">
+-    <input type="hidden" name="line" value="2"> = "2"
+-    <textarea id="t" name="t"> = "why"
+-    <button id="send">
+-     send
+-    <button id="undo" type="reset">
+-     undo
+
+## put: Escape
+focus two
+-  <form id="f" live="" method="post" action="/json" live-refresh="nothing">
+-   <input type="hidden" name="line" value="2"> = "2"
+-   <textarea id="t" name="t"> = "why"
+-   <button id="send">
+-    send
+-   <button id="undo" type="reset">
+-    undo
++   <form id="f" live="" method="post" action="/json" live-refresh="nothing">
++    <input type="hidden" name="line" value="2"> = "2"
++    <textarea id="t" name="t"> = "why"
++    <button id="send">
++     send
++    <button id="undo" type="reset">
++     undo
+
+## put: Escape again
+
+## put: one
+focus t
++  <form id="f" live="" method="post" action="/json" live-refresh="nothing">
++   <input type="hidden" name="line" value="1"> = "1"
++   <textarea id="t" name="t"> = "why"
++   <button id="send">
++    send
++   <button id="undo" type="reset">
++    undo
+-   <form id="f" live="" method="post" action="/json" live-refresh="nothing">
+-    <input type="hidden" name="line" value="2"> = "2"
+-    <textarea id="t" name="t"> = "why"
+-    <button id="send">
+-     send
+-    <button id="undo" type="reset">
+-     undo
+
+## put: undo
+focus one
+-  <form id="f" live="" method="post" action="/json" live-refresh="nothing">
+-   <input type="hidden" name="line" value="1"> = "1"
+-   <textarea id="t" name="t"> = "why"
+-   <button id="send">
+-    send
+-   <button id="undo" type="reset">
+-    undo
++   <form id="f" live="" method="post" action="/json" live-refresh="nothing">
++    <input type="hidden" name="line" value="1"> = "1"
++    <textarea id="t" name="t"> = ""
++    <button id="send">
++     send
++    <button id="undo" type="reset">
++     undo
+
+## put: one
+focus t
++  <form id="f" live="" method="post" action="/json" live-refresh="nothing">
++   <input type="hidden" name="line" value="1"> = "1"
++   <textarea id="t" name="t"> = ""
++   <button id="send">
++    send
++   <button id="undo" type="reset">
++    undo
+-   <form id="f" live="" method="post" action="/json" live-refresh="nothing">
+-    <input type="hidden" name="line" value="1"> = "1"
+-    <textarea id="t" name="t"> = ""
+-    <button id="send">
+-     send
+-    <button id="undo" type="reset">
+-     undo
+
+## put: send
+asks POST /json application/json {"line":"1","t":null}
+focus one
+-  <form id="f" live="" method="post" action="/json" live-refresh="nothing">
+-   <input type="hidden" name="line" value="1"> = "1"
+-   <textarea id="t" name="t"> = ""
+-   <button id="send">
+-    send
+-   <button id="undo" type="reset">
+-    undo
++   <form id="f" live="" method="post" action="/json" live-refresh="nothing">
++    <input type="hidden" name="line" value="1"> = "1"
++    <textarea id="t" name="t"> = ""
++    <button id="send">
++     send
++    <button id="undo" type="reset">
++     undo
+
+## events: open /events-page
+asks GET /events
+asks GET /events2
+at /events-page
+
+## events: an event without a name
+asks GET /n live
+asks GET /n live
+waits 100
+-   a
++   <b>
++    1
+-   b
++   <b>
++    2
+
+## events: one of another topic
+asks GET /n live
+asks GET /n live
+waits 100
+-    1
++    3
+-    2
++    4
+
+## events: two with names
+asks GET /n live
+asks GET /n live
+waits 100, 100
+-    3
++    5
+-    4
++    6
+
+## events: one of the other address
+asks GET /n live
+waits 100
+-   c
++   <b>
++    7
+
+## events: back in the window while typing there
+focus i
+
+## events: back in the window
+asks GET /n live
+focus none
+-   back
+-   <input id="i"> = ""
++   <b>
++    8
+
+## every: open /every-page
+waits 2000
+at /every-page
+
+## every: runs
+asks GET /every live
+waits 2000
+-    starting
++    runs
+
+## every: trouble
+asks GET /every live
+waits 4000
+
+## every: trouble
+asks GET /every live
+waits 8000
+
+## every: trouble
+asks GET /every live
+waits 16000
+
+## every: trouble
+asks GET /every live
+waits 32000
+
+## every: trouble
+asks GET /every live
+waits 60000
+
+## every: trouble
+asks GET /every live
+waits 60000
+
+## every: trouble
+asks GET /every live
+waits 60000
+
+## every: sign in
+asks GET /every live
+asks GET /plain live
+waits 60000
+
+## every: runs again
+asks GET /every live
+waits 2000
+-    runs
++    runs again
+
+## every: the last
+asks GET /every live
+-    runs again
++    end
+
+## every: nothing more
+
+## every: the same element
+- <body>
++ <body title="the same element">
+
+## every: back in the window
+asks GET /every live
+waits 2000
+-    end
++    one more
+
+## every: taken out of the page
+-  <div id="e" live-src="/every" live-when="every 2s">
+-   <p id="name">
+-    web1
+-   <p id="state">
+-    one more
+
+## every: out of the page
+
+## every: put back
+waits 2000
++  <div id="e" live-src="/every" live-when="every 2s">
++   <p id="name">
++    web1
++   <p id="state">
++    one more
+
+## every: asked again
+asks GET /every live
+waits 2000
+-    one more
++    here again
+
+## seen: open /seen
+at /seen
+
+## seen: not yet
+
+## seen: out of reach
+asks GET /n live
+waits 3000
+
+## seen: in reach
+asks GET /n live
+-   wait
++   <b>
++    1
+
+## seen: open /spy
+at /spy
+
+## seen: at 0
+- <body>
++ <body title="0">
+
+## seen: at 1000
+- <body title="0">
++ <body title="90">
+-   <a style="display:block;height:50px" href="#s1">
++   <a style="display:block;height:50px" href="#s1" aria-current="location">
+
+## seen: at 1800
+
+## seen: at 2700
+- <body title="90">
++ <body title="140">
+-   <a style="display:block;height:50px" href="#s1" aria-current="location">
++   <a style="display:block;height:50px" href="#s1">
+-   <a style="display:block;height:50px" href="#s2">
++   <a style="display:block;height:50px" href="#s2" aria-current="location">
+
+## seen: at 0
+-   <a style="display:block;height:50px" href="#s2" aria-current="location">
++   <a style="display:block;height:50px" href="#s2">
+
+## seen: open /spy-pages
+at /spy-pages
+
+## seen: at 0
+- <body>
++ <body title="90">
+
+## accents: open /accents-page#a=1&b=2&c=3
+asks GET /accent live
+waits 2000
+at /accents-page#a=1&b=2&c=3
+
+## accents: every
+asks GET /accent live
+waits 2000
+-   wait
++   <p>
++    ̸ title=x live-src=/no style=color:red x
+
+## accents: add
+asks POST /accents live application/x-www-form-urlencoded
++   <li id="i2">
++    ̸ title=x live-src=/no style=color:red x
++   ̸ title=x live-src=/no style=color:red x
+
+## accents: names
+asks GET /accent live
+asks GET /accent live
+asks POST /json application/json {"a":"1","b":"2","c":"3"}
+
+## accents: a long list goes
+asks POST /none live application/x-www-form-urlencoded
+-   <li id="i2">
+-    ̸ title=x live-src=/no style=color:red x
++   <li>
++    none left
+
+## accents: open /app
+asks socket http-status.localhost/app
+at /app
+
+## passkeys: open /keysigns#k=secret&other=x
+at /keysigns#k=secret&other=x
+
+## passkeys: up
+asks POST /finish application/json {"handle":"ada","registration":{"credentialId":"Y3JlZA","attestationObject":"YXR0ZXN0YXRpb25PYmplY3Q","clientDataJSON":"Y2xpZW50RGF0YUpTT04"}}
+asks POST /up/begin application/json {"handle":"ada","label":null}
+at /other
+-  <form id="up" live="" method="post" live-passkey="register" action="/up/begin" live-finish="/finish" live-done="/other">
+-   <input name="handle" value="ada"> = "ada"
+-   <input name="label"> = ""
+-   <button id="b-up">
+-    b-up
+-  <form id="in" live="" method="post" live-passkey="login" action="/in/begin" live-finish="/finish" live-done="https://elsewhere.test/">
+-   <input name="handle" value="ada"> = "ada"
+-   <input name="label"> = ""
+-   <button id="b-in">
+-    b-in
+-   <button id="deny" formaction="/silent" formnovalidate="">
+-    deny
+-  <form id="fails" live="" method="post" live-passkey="login" action="/in/begin" live-finish="/finish/no">
+-   <input name="handle" value="ada"> = "ada"
+-   <input name="label"> = ""
+-   <button id="b-fails">
+-    b-fails
+-  <form id="again" live="" method="post" live-passkey="register" action="/again/begin" live-finish="/finish">
+-   <input name="handle" value="ada"> = "ada"
+-   <input name="label"> = ""
+-   <button id="b-again">
+-    b-again
+-  <form id="stop" live="" method="post" live-passkey="register" action="/stop/begin" live-finish="/finish">
+-   <input name="handle" value="ada"> = "ada"
+-   <input name="label"> = ""
+-   <button id="b-stop">
+-    b-stop
+-  <form id="enroll" live="" method="post" live-passkey="register" live-hash="k" action="/up/begin" live-finish="/enroll" live-next="/sign" live-done="/other">
+-   <input name="handle" value="ada"> = "ada"
+-   <input name="label"> = ""
+-   <button id="b-enroll">
+-    b-enroll
+-  <form id="stays" live="" method="post" live-passkey="register" live-hash="k" action="/up/begin" live-finish="/enroll" live-next="/sign/stays" live-done="/other">
+-   <input name="handle" value="ada"> = "ada"
+-   <input name="label"> = ""
+-   <button id="b-stays">
+-    b-stays
+-  <form id="off" live="" method="post" live-passkey="register" action="/up/begin" live-finish="/enroll" live-next="https://elsewhere.test/">
+-   <input name="handle" value="ada"> = "ada"
+-   <input name="label"> = ""
+-   <button id="b-off">
+-    b-off
++  <p>
++   another page
+
+## passkeys: open /keysigns#k=secret&other=x
+at /keysigns#k=secret&other=x
+
+## passkeys: in
+asks POST /finish application/json {"handle":"ada","assertion":{"credentialId":"Y3JlZA","authenticatorData":"YXV0aGVudGljYXRvckRhdGE","clientDataJSON":"Y2xpZW50RGF0YUpTT04","signature":"c2lnbmF0dXJl"}}
+asks POST /in/begin application/json {"handle":"ada","label":null}
+
+## passkeys: open /keysigns#k=secret&other=x
+
+## passkeys: fails
+asks POST /finish/no application/json {"handle":"ada","assertion":{"credentialId":"Y3JlZA","authenticatorData":"YXV0aGVudGljYXRvckRhdGE","clientDataJSON":"Y2xpZW50RGF0YUpTT04","signature":"c2lnbmF0dXJl"}}
+asks POST /in/begin application/json {"handle":"ada","label":null}
+waits get c2  {"allow":["public-key mine"]}
++   <p class="live-error" live-error="" role="alert">
++    that passkey didn't sign in
+
+## passkeys: open /keysigns#k=secret&other=x
+
+## passkeys: again
+asks POST /again/begin application/json {"handle":"ada","label":null}
+waits create no InvalidStateError human:ada {"exclude":[]}
++   <p class="live-error" live-error="" role="alert">
++    that passkey is already on this account
+
+## passkeys: open /keysigns#k=secret&other=x
+
+## passkeys: stop
+asks POST /stop/begin application/json {"handle":"ada","label":null}
+waits create no NotAllowedError human:ada {"exclude":[]}
++   <p class="live-error" live-error="" role="alert">
++    the passkey prompt was closed
+
+## passkeys: open /keysigns#k=secret&other=x
+
+## passkeys: enroll
+asks POST /enroll application/json {"k":"secret","handle":"ada","registration":{"credentialId":"Y3JlZA","attestationObject":"YXR0ZXN0YXRpb25PYmplY3Q","clientDataJSON":"Y2xpZW50RGF0YUpTT04"}}
+asks POST /sign application/json {"k":"secret","handle":"ada","assertion":{"credentialId":"Y3JlZA","authenticatorData":"YXV0aGVudGljYXRvckRhdGE","clientDataJSON":"Y2xpZW50RGF0YUpTT04","signature":"c2lnbmF0dXJl"}}
+asks POST /sign application/json {"k":"secret","handle":"ada","assertion":{"credentialId":"Y3JlZA","authenticatorData":"YXV0aGVudGljYXRvckRhdGE","clientDataJSON":"Y2xpZW50RGF0YUpTT04","signature":"c2lnbmF0dXJl"}}
+asks POST /up/begin application/json {"handle":"ada","label":null,"k":"secret"}
+at /other
+-  <form id="up" live="" method="post" live-passkey="register" action="/up/begin" live-finish="/finish" live-done="/other">
+-   <input name="handle" value="ada"> = "ada"
+-   <input name="label"> = ""
+-   <button id="b-up">
+-    b-up
+-  <form id="in" live="" method="post" live-passkey="login" action="/in/begin" live-finish="/finish" live-done="https://elsewhere.test/">
+-   <input name="handle" value="ada"> = "ada"
+-   <input name="label"> = ""
+-   <button id="b-in">
+-    b-in
+-   <button id="deny" formaction="/silent" formnovalidate="">
+-    deny
+-  <form id="fails" live="" method="post" live-passkey="login" action="/in/begin" live-finish="/finish/no">
+-   <input name="handle" value="ada"> = "ada"
+-   <input name="label"> = ""
+-   <button id="b-fails">
+-    b-fails
+-  <form id="again" live="" method="post" live-passkey="register" action="/again/begin" live-finish="/finish">
+-   <input name="handle" value="ada"> = "ada"
+-   <input name="label"> = ""
+-   <button id="b-again">
+-    b-again
+-  <form id="stop" live="" method="post" live-passkey="register" action="/stop/begin" live-finish="/finish">
+-   <input name="handle" value="ada"> = "ada"
+-   <input name="label"> = ""
+-   <button id="b-stop">
+-    b-stop
+-  <form id="enroll" live="" method="post" live-passkey="register" live-hash="k" action="/up/begin" live-finish="/enroll" live-next="/sign" live-done="/other">
+-   <input name="handle" value="ada"> = "ada"
+-   <input name="label"> = ""
+-   <button id="b-enroll">
+-    b-enroll
+-  <form id="stays" live="" method="post" live-passkey="register" live-hash="k" action="/up/begin" live-finish="/enroll" live-next="/sign/stays" live-done="/other">
+-   <input name="handle" value="ada"> = "ada"
+-   <input name="label"> = ""
+-   <button id="b-stays">
+-    b-stays
+-  <form id="off" live="" method="post" live-passkey="register" action="/up/begin" live-finish="/enroll" live-next="https://elsewhere.test/">
+-   <input name="handle" value="ada"> = "ada"
+-   <input name="label"> = ""
+-   <button id="b-off">
+-    b-off
++  <p>
++   another page
+
+## passkeys: open /keysigns#k=secret&other=x
+at /keysigns#k=secret&other=x
+
+## passkeys: stays
+asks POST /enroll application/json {"k":"secret","handle":"ada","registration":{"credentialId":"Y3JlZA","attestationObject":"YXR0ZXN0YXRpb25PYmplY3Q","clientDataJSON":"Y2xpZW50RGF0YUpTT04"}}
+asks POST /sign/stays application/json {"k":"secret","handle":"ada","assertion":{"credentialId":"Y3JlZA","authenticatorData":"YXV0aGVudGljYXRvckRhdGE","clientDataJSON":"Y2xpZW50RGF0YUpTT04","signature":"c2lnbmF0dXJl"}}
+asks POST /up/begin application/json {"handle":"ada","label":null,"k":"secret"}
+waits create c1 human:ada {"exclude":["public-key old"]}, get c3  {"allow":["public-key cred"]}
++   <p class="live-error" live-error="" role="alert">
++    Saved. It needs one more signature.
+
+## passkeys: open /keysigns#k=secret&other=x
+
+## passkeys: off
+asks POST /enroll application/json {"handle":"ada","registration":{"credentialId":"Y3JlZA","attestationObject":"YXR0ZXN0YXRpb25PYmplY3Q","clientDataJSON":"Y2xpZW50RGF0YUpTT04"}}
+asks POST /up/begin application/json {"handle":"ada","label":null}
+waits create c1 human:ada {"exclude":["public-key old"]}
++   <p class="live-error" live-error="" role="alert">
++    live-next is not on this site
+
+## passkeys: open /keysigns
+at /keysigns
+
+## passkeys: deny
+asks POST /silent application/json {"handle":"ada","label":null}
++   <p class="live-error" live-error="" role="alert">
++    403 Forbidden
+
+## app: open /app
+asks socket /app
+at /app
+
+## app: all of it
+-   <p>
+-    old
++   hi
++   <input id="i" value="a" live-on="input:3 keydown:4 focus:5"> = "a"
++   <p id="p">
++    one
++    <b live-on="click:7">
++     two
++   <form live-on="submit:9">
++    <input name="x" value="1"> = "1"
++    <button id="sb" name="by" value="q">
++     send
++   <input type="checkbox" id="c" checked="" live-on="change:11"> = true
++   <textarea id="ta" live-on="input:12" live-debounce="60"> = "text"
++    text
++   <a id="a" href="/x" live-on="click:13">
++    link
++   <select> = "2"
++    <option>
++     1
++    <option selected="">
++     2
++   <script>
++    document.title = 'ran'
++   <a href="javascript:alert(1)" onclick="alert(1)">
++    bad
+
+## app: click
+asks sent {"t":"ev","v":1,"id":7,"n":1}
+
+## app: type
+asks sent {"t":"ev","v":1,"id":3,"n":4,"x":"ab"}
+asks sent {"t":"ev","v":1,"id":3,"n":6,"x":"abc"}
+asks sent {"t":"ev","v":1,"id":4,"n":3,"x":"b"}
+asks sent {"t":"ev","v":1,"id":4,"n":5,"x":"c"}
+asks sent {"t":"ev","v":1,"id":5,"n":2}
+focus i
+-   <input id="i" value="a" live-on="input:3 keydown:4 focus:5"> = "a"
++   <input id="i" value="a" live-on="input:3 keydown:4 focus:5"> = "abc"
+
+## app: a value the server hadn't heard about
+-   <input id="i" value="a" live-on="input:3 keydown:4 focus:5"> = "abc"
++   <input id="i" value="server" live-on="input:3 keydown:4 focus:5"> = "abc"
+
+## app: a value after it had
+-   hi
+-   <input id="i" value="server" live-on="input:3 keydown:4 focus:5"> = "abc"
+-   <p id="p">
++   ho
++   <input id="i" value="server2" live-on="input:3 keydown:4 focus:5"> = "server2"
++   <p id="p" title="x">
++    tail
++    <i>
++     it
+
+## app: submit
+asks sent {"t":"ev","v":3,"id":9,"n":7,"x":{"x":"1","by":"q"}}
+focus sb
+
+## app: check
+asks sent {"t":"ev","v":3,"id":11,"n":8,"x":"false"}
+focus c
+-   <input type="checkbox" id="c" checked="" live-on="change:11"> = true
++   <input type="checkbox" id="c" checked="" live-on="change:11"> = false
+
+## app: write
+asks sent {"t":"ev","v":3,"id":12,"n":11,"x":"textxyz"}
+waits 60, 60, 60
+focus ta
+-   <textarea id="ta" live-on="input:12" live-debounce="60"> = "text"
++   <textarea id="ta" live-on="input:12" live-debounce="60"> = "textxyz"
+
+## app: link
+asks sent {"t":"ev","v":3,"id":13,"n":12}
+focus a
+
+## app: children
+-   ho
++   <h1>
++    title
+-   <p id="p" title="x">
+-    one
+-    <b live-on="click:7">
+-     two
+-    tail
++   <p id="p">
++    one
++    <u>
++     new
+
+## app: text
+-   <textarea id="ta" live-on="input:12" live-debounce="60"> = "textxyz"
+-    text
++   <textarea id="ta" live-on="input:12" live-debounce="60"> = "from the server"
++    from the server
+
+## app: a patch for another version
+asks sent {"t":"resync"}
+
+## app: a patch that doesn't fit
+asks sent {"t":"resync"}
+
+## app: all of it again
+focus none
+-   <h1>
+-    title
+-   <input id="i" value="server2" live-on="input:3 keydown:4 focus:5"> = "server2"
+-   <p id="p">
+-    <i>
+-     it
+-    one
+-    <u>
+-     new
+-   <form live-on="submit:9">
+-    <input name="x" value="1"> = "1"
+-    <button id="sb" name="by" value="q">
+-     send
+-   <input type="checkbox" id="c" checked="" live-on="change:11"> = false
+-   <textarea id="ta" live-on="input:12" live-debounce="60"> = "from the server"
+-    from the server
+-   <a id="a" href="/x" live-on="click:13">
+-    link
+-   <select> = "2"
+-    <option>
+-     1
+-    <option selected="">
+-     2
+-   <script>
+-    document.title = 'ran'
+-   <a href="javascript:alert(1)" onclick="alert(1)">
+-    bad
++   x
+
+## app: an error
++  <p class="live-error" live-note="" role="alert">
++   oh no
+
+## app: hang up
+asks socket /app
+waits 500
+-  <p class="live-error" live-note="" role="alert">
+-   oh no
++  <p class="live-error" live-note="" role="alert" hidden="">
+
+## app: reload
+asks socket /app
+-  <p class="live-error" live-note="" role="alert" hidden="">
+-   x
++   <p>
++    old

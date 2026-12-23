@@ -1,0 +1,933 @@
+// The script every page runs: what the `live` attributes mean (docs/getting-started.md lists them).
+//
+// `to_js.shd` makes data/live.js from this, page.shd, page.js (the browser's side) and builtins.js. After a change:
+// LIVE_SCRIPT=write cargo test -p shadow-libs --test it live_script
+//
+// All of it is one function, `live.next`: what the script knew and what happened give what it knows now. Nothing
+// waits here. What answers later is asked for with a function to go on with, kept in `waits` until its event comes.
+
+type Wait<s> = { id: Int, go: fn(s, Event) -> s / {Page} }
+type Then<s> = { go: fn(s) -> s / {Page} }
+type Stream = { url: Text, id: Int, parts: List<Node>, topics: List<Text>, timer: Int }
+/// A live view on this page: the version it shows, its connection, and how long to wait before the next one.
+type App = { root: Node, socket: Int, version: Int, delay: Int, sent: Int, seen: Int }
+/// A form that a button put somewhere else: the mark that keeps its place, and the button.
+type Moved = { form: Node, home: Node, by: Node }
+type Live = {
+  waits: List<Wait<Live>>, onFocus: List<Then<Live>>, onShow: List<Then<Live>>,
+  streams: List<Stream>, apps: List<App>, moved: List<Moved>, spying: Bool, visiting: Int,
+}
+
+// ---------- small helpers ----------
+
+fn each<a>(xs: List<a>, f: fn(a) -> Unit / {Page}): Unit / {Page} { List.fold(xs, (), fn(_u: Unit, x: a) => f(x)) }
+
+fn live.any<a>(xs: List<a>, f: fn(a) -> Bool / {Page}): Bool / {Page} { List.fold(xs, false, fn(yes: Bool, x: a) => yes || f(x)) }
+
+fn noNodes(ns: List<Node>): Bool { List.length(ns) == 0 }
+
+fn has(n: Node, name: Text): Bool / {Page} { Option.isSome(Page.attr(n, name)) }
+
+fn attrOr(n: Node, name: Text, other: Text): Text / {Page} { Option.withDefault(Page.attr(n, name), other) }
+
+/// `t` without `start` at its beginning.
+fn dropStart(t: Text, start: Text): Text { if Text.startsWith(t, start) { Text.substring(t, Text.length(start), Text.length(t)) } else { t } }
+
+/// The names in an attribute, with any white space between them.
+fn split(t: Text): List<Text> { List.filter(Text.split(List.fold(["\n", "\t", "\r"], t, fn(u: Text, c: Text) => std.Text.replace(u, c, " ")), " "), fn(w: Text) => w != "") }
+
+fn anywhere(selector: Text): List<Node> / {Page} { Page.find(None, selector) }
+
+fn wait(s: Live, id: Int, go: fn(Live, Event) -> Live / {Page}): Live { Live { waits: List.append(s.waits, Wait { id, go }), ..s } }
+
+fn after(s: Live, ms: Int, go: fn(Live) -> Live / {Page}): Live / {Page} { wait(s, Page.later(ms), fn(t: Live, _e: Event) => go(t)) }
+
+/// Runs `go` once `n` has been left alone for that long: asking again starts the time anew.
+fn settled(s: Live, n: Node, name: Text, ms: Int, go: fn(Live) -> Live / {Page}): Live / {Page} {
+  let t = forget(s, Page.kept(n, name));
+  let id = Page.later(ms);
+  Page.keep(n, name, id);
+  wait(t, id, fn(u: Live, _e: Event) => go(u))
+}
+
+fn forget(s: Live, id: Int): Live / {Page} { Page.stop(id); Live { waits: List.filter(s.waits, fn(w: Wait<Live>) => w.id != id), ..s } }
+
+fn ask(s: Live, r: Outgoing, go: fn(Live, Incoming) -> Live / {Page}): Live / {Page} { wait(s, Page.ask(r), fn(t: Live, e: Event) => go(t, Page.answer(e))) }
+
+fn part(url: Text): Outgoing { Outgoing { url, method: "GET", headers: [Field { name: "x-live", value: "1" }], body: Nothing } }
+
+fn typing(n: Node): Bool / {Page} { Page.flag(n, "isContentEditable") || List.contains(["INPUT", "TEXTAREA", "SELECT"], Page.text(n, "nodeName")) }
+
+/// An address of this site, or None. A `blob:` address has the origin of the site too, but doesn't begin with it.
+fn ours(url: Text): Option<Address> / {Page} { match Page.address(url) { Some(a) => if a.origin == Page.here().origin && Text.startsWith(a.href, a.origin ++ "/") { Some(a) } else { None }, None => None } }
+
+/// Goes to a page of this site, else loads this one again. A part of this same page is loaded again too: an address that
+/// differs only after the # loads nothing by itself.
+fn go(to: Option<Address>): Unit / {Page} {
+  match to {
+    None => Page.go("reload", ""),
+    Some(a) => {
+      let h = Page.here();
+      if a.hash == "" || a.path != h.path || a.search != h.search { Page.go("assign", a.href) } else { Page.go("hash", a.hash); Page.go("reload", "") }
+    },
+  }
+}
+
+// ---------- parts that load again ----------
+
+/// Loads a part from its `live-src`; `then` hears whether the server answered.
+fn refresh(s: Live, n: Node, then: fn(Live, Bool) -> Live / {Page}): Live / {Page} {
+  if !Page.flag(n, "isConnected") { then(s, true) } else {
+    Page.set(n, "aria-busy", "true");
+    ask(s, part(attrOr(n, "live-src", "")), fn(t: Live, a: Incoming) => {
+      if a.ok { Page.html(n, a.html) } else { () };
+      Page.unset(n, "aria-busy");
+      then(spySoon(t), a.arrived)
+    })
+  }
+}
+
+fn refreshAll(s: Live, parts: List<Node>): Live / {Page} { List.fold(parts, s, fn(t: Live, n: Node) => refresh(t, n, fn(u: Live, _ok: Bool) => u)) }
+
+/// `live-events`: loaded again after an event of one of its topics.
+fn follow(s: Live, n: Node): Live / {Page} {
+  let url = attrOr(n, "live-events", "");
+  let topics = match split(attrOr(n, "live-topic", "")) { ts => if ts == [] { ["message"] } else { ts } };
+  let known = std.List.any(s.streams, fn(x: Stream) => x.url == url);
+  let t = if known { s } else { Live { streams: List.append(s.streams, Stream { url, id: Page.follow(url), parts: [], topics: [], timer: 0 }), ..s } };
+  Live { streams: List.map(t.streams, fn(x: Stream) => if x.url != url { x } else {
+    each(topics, fn(topic: Text) => if topic == "message" || List.contains(x.topics, topic) { () } else { Page.hear(x.id, topic) });
+    Stream { parts: List.append(x.parts, n), topics: List.concat(x.topics, topics), ..x }
+  }), ..t }
+}
+
+/// Unnamed events (Response.events) arrive as "message", their topic in the id ("topic@seq").
+fn heard(s: Live, id: Int, name: Text, last: Text): Live / {Page} {
+  let topic = Option.withDefault(std.List.first(Text.split(last, "@")), "");
+  match std.List.find(s.streams, fn(x: Stream) => x.id == id) {
+    None => s,
+    Some(x) => if name == "message" && !List.contains(x.topics, "message") && !List.contains(x.topics, topic) { s } else {
+      let r = forget(s, x.timer);
+      let timer = Page.later(100);
+      let t = Live { streams: List.map(r.streams, fn(y: Stream) => if y.id == id { Stream { timer, ..y } } else { y }), ..r };
+      wait(t, timer, fn(u: Live, _e: Event) => refreshAll(u, Option.withDefault(Option.map(std.List.find(u.streams, fn(y: Stream) => y.id == id), fn(y: Stream) => y.parts), [])))
+    },
+  }
+}
+
+/// `live-when="seen"`: loaded once, about a screen before it scrolls into view; again if the server was out of reach.
+fn seen(s: Live, n: Node): Live / {Page} {
+  Page.eye(n, false);
+  refresh(s, n, fn(t: Live, ok: Bool) => if ok { t } else { after(t, 3000, fn(u: Live) => { if Page.flag(n, "isConnected") { Page.eye(n, true) } else { () }; u }) })
+}
+
+/// `live-when="back"`: loaded again when the reader comes back to this window, unless they are typing in it.
+fn cameBack(s: Live): Live / {Page} {
+  let busy = fn(n: Node) => match Page.active() { Some(a) => typing(a) && Page.holds(n, a), None => false };
+  let t = refreshAll(s, List.filter(anywhere("[live-src][live-when=back]"), fn(n: Node) => !busy(n)));
+  List.fold(t.onFocus, Live { onFocus: [], ..t }, fn(u: Live, x: Then<Live>) => { let f = x.go; f(u) })
+}
+
+fn seconds(n: Node): Int / {Page} {
+  match Text.split(attrOr(n, "live-when", ""), " ") {
+    ws => if List.length(ws) == 2 && List.get(ws, 0) == Some("every") {
+      let w = Option.withDefault(List.get(ws, 1), "");
+      if std.Text.endsWith(w, "s") { std.Int.max(0, Option.withDefault(Text.toInt(Text.substring(w, 0, Text.length(w) - 1)), 0)) } else { 0 }
+    } else { 0 },
+  }
+}
+
+/// `live-when="every 2s"`: loaded again every 2 seconds while this page is on the screen, until an answer says
+/// `x-live: last`; from then on when the reader comes back to this window. What an answer doesn't change stays the same
+/// element. A server that is out of reach, refuses or sends elsewhere (to sign in, say) is asked less and less often,
+/// down to once a minute.
+fn every(s: Live, n: Node, wait: Int): Live / {Page} { after(s, wait * 1000, fn(t: Live) => everyNow(t, n, wait)) }
+
+fn everyNow(s: Live, n: Node, wait: Int): Live / {Page} {
+  let set = if Page.flag(n, "isConnected") { seconds(n) } else { 0 };
+  let again = Then { go: fn(t: Live) => everyNow(t, n, wait) };
+  if set == 0 { Page.keep(n, "every", 0); s }
+  else if Page.hidden() { Live { onShow: List.append(s.onShow, again), ..s } }
+  else {
+    ask(s, part(attrOr(n, "live-src", "")), fn(t: Live, a: Incoming) => {
+      if a.ok && !a.moved {
+        morphIn(n, Page.parse(a.html));
+        let u = spySoon(t);
+        if a.live == "last" { Live { onFocus: List.append(u.onFocus, Then { go: fn(v: Live) => everyNow(v, n, set) }), ..u } } else { every(u, n, set) }
+      } else { every(t, n, std.Int.max(set, std.Int.min(wait * 2, 60))) }
+    })
+  }
+}
+
+// ---------- the outline that follows the reader ----------
+
+/// `live-spy`: a list of links to parts of this page. The one being read is marked aria-current, and stays in view where
+/// the list scrolls by itself. In a list of other pages, the one marked as this page comes into view as the page opens.
+fn spySoon(s: Live): Live / {Page} { if s.spying { s } else { Page.frame(); Live { spying: true, ..s } } }
+
+fn scroller(n: Node): Option<Node> / {Page} {
+  match Page.near(n, "parentElement") {
+    None => None,
+    Some(b) => if Page.text(b, "nodeName") == "BODY" { None }
+      else if Page.number(b, "scrollHeight") > Page.number(b, "clientHeight") && List.contains(["auto", "scroll"], Page.style(b, "overflowY")) { Some(b) } else { scroller(b) },
+  }
+}
+
+fn inView(n: Node): Unit / {Page} {
+  match scroller(n) {
+    None => (),
+    Some(b) => {
+      let a = Page.box(n);
+      let o = Page.box(b);
+      let end = std.Int.min(o.bottom, Page.height());
+      if a.top < o.top + 40 { Page.scrollBy(b, a.top - o.top - 40) } else if a.bottom > end - 40 { Page.scrollBy(b, a.bottom - end + 40) } else { () }
+    },
+  }
+}
+
+fn spy(): Unit / {Page} {
+  match std.List.first(anywhere("[live-spy]")) {
+    None => (),
+    Some(list) => {
+      let on = List.fold(Page.find(Some(list), "a[href^=\"#\"]"), Reading { on: None, last: None }, reading).on;
+      let was = std.List.first(Page.find(Some(list), "[aria-current=location]"));
+      let stays = match was { Some(w) => match on { Some(o) => Page.same(w, o), None => false }, None => !Option.isSome(on) };
+      if stays { () } else {
+        match was { Some(w) => Page.unset(w, "aria-current"), None => () };
+        match on { Some(o) => { Page.set(o, "aria-current", "location"); inView(o) }, None => () }
+      }
+    },
+  }
+}
+
+/// The link marked so far, and the part the link before led to.
+type Reading = { on: Option<Node>, last: Option<Node> }
+
+/// A link after another one to the same part is left out: the first is the one that gets marked.
+fn reading(r: Reading, a: Node): Reading / {Page} {
+  match Page.byId(Page.unescape(dropStart(attrOr(a, "href", ""), "#"))) {
+    None => r,
+    Some(part) => if isNode(r.last, part) { r } else { Reading { on: if Page.box(part).top * 4 < Page.height() { Some(a) } else { r.on }, last: Some(part) } },
+  }
+}
+
+fn isNode(a: Option<Node>, b: Node): Bool / {Page} { match a { Some(n) => Page.same(n, b), None => false } }
+
+// ---------- one tree becomes another ----------
+
+fn alike(a: Node, b: Node): Bool / {Page} { Page.text(a, "nodeName") == Page.text(b, "nodeName") && attrOr(a, "id", "") == attrOr(b, "id", "") }
+
+/// `a` becomes what `b` says and stays the same element, so the reader keeps their focus, their scrolling and what they
+/// typed. What they opened stays open.
+fn morph(a: Node, b: Node): Unit / {Page} {
+  if !Page.flag(a, "attributes") { if Page.text(a, "data") != Page.text(b, "data") { Page.setText(a, "data", Page.text(b, "data")) } else { () } } else {
+    let field = List.contains(["INPUT", "TEXTAREA", "OPTION"], Page.text(a, "nodeName"));
+    let held = field && isActive(a) && typing(a);
+    let was = if field { stateOf(a) } else { State { value: "", on: false, picked: false } };
+    each(Page.attrs(a), fn(x: Field) => if x.name == "open" || has(b, x.name) { () } else { Page.unset(a, x.name) });
+    each(Page.attrs(b), fn(x: Field) => if x.name == "open" || Page.attr(a, x.name) == Some(x.value) { () } else { Page.set(a, x.name, x.value) });
+    morphIn(a, b);
+    if field {
+      let now = stateOf(a);
+      if now.value != was.value && !held { Page.setText(a, "value", now.value) } else { () };
+      if now.on != was.on { Page.setFlag(a, "checked", now.on) } else { () };
+      if now.picked != was.picked { Page.setFlag(a, "selected", now.picked) } else { () }
+    } else { () }
+  }
+}
+
+/// What the page's text says of a field, whatever the reader did with it.
+type State = { value: Text, on: Bool, picked: Bool }
+
+fn stateOf(n: Node): State / {Page} { State { value: Page.text(n, "defaultValue"), on: Page.flag(n, "defaultChecked"), picked: Page.flag(n, "defaultSelected") } }
+
+fn isActive(n: Node): Bool / {Page} { match Page.active() { Some(a) => Page.same(a, n), None => false } }
+
+fn withId(ns: List<std.Pair<Text, Node>>, id: Text): Option<Node> { List.fold(ns, None, fn(found: Option<Node>, n: std.Pair<Text, Node>) => if n.first == id { Some(n.second) } else { found }) }
+
+fn hasId(n: Option<Node>, id: Text): Bool / {Page} { match n { Some(x) => Page.attr(x, "id") == Some(id), None => false } }
+
+fn morphIn(a: Node, b: Node): Unit / {Page} {
+  let named = List.filter(List.map(Page.all(a, "children"), fn(n: Node) => std.Pair.of(attrOr(n, "id", ""), n)), fn(p: std.Pair<Text, Node>) => p.first != "");
+  let wanted = List.filter(List.map(Page.all(b, "children"), fn(n: Node) => attrOr(n, "id", "")), fn(id: Text) => id != "");
+  let left = List.fold(Page.all(b, "childNodes"), Page.near(a, "firstChild"), fn(from: Option<Node>, n: Node) => {
+    let id = attrOr(n, "id", "");
+    // Mostly the next one is the one: only what moved, came or went is looked for in the whole list.
+    let next = id != "" && hasId(from, id);
+    let at = if next { from } else { skipGone(from, wanted) };
+    match if id == "" || next { at } else { withId(named, id) } {
+      Some(m) => if alike(m, n) {
+        let next = match at { Some(x) => if Page.same(x, m) { Page.near(x, "nextSibling") } else { Page.insert(a, m, at); at }, None => { Page.insert(a, m, None); None } };
+        morph(m, n);
+        next
+      } else { Page.insert(a, n, at); at },
+      None => { Page.insert(a, n, at); at },
+    }
+  });
+  dropFrom(left)
+}
+
+/// Drops what the new children don't name any more, from here to the first that stays.
+fn skipGone(at: Option<Node>, wanted: List<Text>): Option<Node> / {Page} {
+  match at {
+    Some(n) => { let id = attrOr(n, "id", ""); if id == "" || List.contains(wanted, id) { at } else { let next = Page.near(n, "nextSibling"); Page.remove(n); skipGone(next, wanted) } },
+    None => None,
+  }
+}
+
+fn dropFrom(at: Option<Node>): Unit / {Page} { match at { Some(n) => { let next = Page.near(n, "nextSibling"); Page.remove(n); dropFrom(next) }, None => () } }
+
+// ---------- parts that an answer names ----------
+
+/// The answer holds `<template live-to="id" live-how="append">` for each part; one with none is a page.
+fn pieces(html: Markup): List<Node> / {Page} { if Page.mentions(html, "<template") { Page.find(Some(Page.parse(html)), "template[live-to]") } else { [] } }
+
+fn put(t: Node): Unit / {Page} {
+  match Page.byId(attrOr(t, "live-to", "")) {
+    None => (),
+    Some(n) => match Page.near(t, "content") {
+      None => (),
+      Some(c) => match attrOr(t, "live-how", "") {
+        "remove" => Page.remove(n),
+        "append" => { known(c); Page.insert(n, c, None) },
+        "prepend" => { known(c); Page.insert(n, c, Page.near(n, "firstChild")) },
+        "swap" => match Page.near(c, "firstElementChild") { Some(x) => if alike(n, x) { morph(n, x) } else { Page.replace(n, c) }, None => Page.replace(n, c) },
+        _ => morphIn(n, c),
+      },
+    },
+  }
+}
+
+/// What is on the page already is brought up to date where it is.
+fn known(c: Node): Unit / {Page} {
+  each(Page.all(c, "children"), fn(n: Node) => match Page.attr(n, "id") { Some("") => (), None => (), Some(id) => match Page.byId(id) { Some(old) => { morph(old, n); Page.remove(n) }, None => () } })
+}
+
+fn putAll(s: Live, all: List<Node>): Live / {Page} {
+  let fresh = std.List.first(std.List.filterMap(all, fn(t: Node) => match Page.near(t, "content") { Some(c) => std.List.first(Page.find(Some(c), "[autofocus]")), None => None }));
+  each(all, put);
+  match fresh {
+    Some(n) => if Page.flag(n, "isConnected") { Page.act(n, "focus") } else { match Page.byId(attrOr(n, "id", "")) { Some(m) => Page.act(m, "focus"), None => () } },
+    None => (),
+  };
+  spySoon(s)
+}
+
+/// A link, or a form that asks (method get). The newest wins. The address follows, unless `live-address="off"`; going
+/// back loads that page again.
+fn visit(s: Live, n: Node, url: Text, how: Text): Live / {Page} {
+  Page.abort(s.visiting);
+  Page.set(n, "aria-busy", "true");
+  let id = Page.ask(part(url));
+  wait(Live { visiting: id, ..s }, id, fn(t: Live, e: Event) => {
+    let a = Page.answer(e);
+    let last = t.visiting == id;
+    let all = if last && a.arrived { pieces(a.html) } else { [] };
+    let u = if !last { t } else if noNodes(all) { Page.go("assign", url); t } else {
+      if attrOr(n, "live-address", "") != "off" && url != Page.here().href { Page.go("stay", ""); Page.go(how, url) } else { () };
+      putAll(t, all)
+    };
+    Page.unset(n, "aria-busy");
+    u
+  })
+}
+
+fn asks(f: Node): Bool / {Page} { Page.attr(f, "live") == Some("parts") && Text.lower(attrOr(f, "method", "get")) == "get" }
+
+fn actionOf(f: Node, by: Option<Node>): Text / {Page} { match by { Some(b) => if has(b, "formaction") { Page.text(b, "formAction") } else { Page.text(f, "action") }, None => Page.text(f, "action") } }
+
+fn asked(a: Address, fields: List<Field>): Text / {Page} { let q = Page.params(fields); a.origin ++ a.path ++ if q == "" { "" } else { "?" ++ q } }
+
+fn search(s: Live, f: Node, by: Option<Node>, how: Text): Live / {Page} {
+  match ours(actionOf(f, by)) { Some(a) => visit(s, f, asked(a, Page.fields(f, by)), how), None => s }
+}
+
+// ---------- forms ----------
+
+fn say(f: Node, message: Text): Unit / {Page} {
+  let n = match std.List.first(Page.find(Some(f), "[live-error]")) {
+    Some(n) => n,
+    None => { let n = alert("live-error"); Page.insert(f, n, Page.near(f, "firstChild")); n },
+  };
+  Page.setFlag(n, "hidden", message == "");
+  Page.setText(n, "textContent", message)
+}
+
+fn alert(name: Text): Node / {Page} { let n = Page.make("p"); Page.set(n, "class", "live-error"); Page.set(n, name, ""); Page.set(n, "role", "alert"); n }
+
+fn textIn(j: Json, key: Text): Option<Text> { match Option.andThen(Json.get(j, key), Json.text) { Some("") => None, t => t } }
+
+/// Why the server refused, in its words.
+fn why(a: Incoming): Text {
+  let said = Option.andThen(Json.parse(a.text), fn(j: Json) => firstOf([Option.andThen(Json.get(j, "error"), fn(e: Json) => textIn(e, "message")), textIn(j, "error"), textIn(j, "error_description"), textIn(j, "message")]));
+  match said { Some(t) => t, None => if Text.trim(a.text) == "" { a.status } else { Text.trim(a.text) } }
+}
+
+fn firstOf(xs: List<Option<Text>>): Option<Text> { std.List.first(std.List.filterMap(xs, fn(x: Option<Text>) => x)) }
+
+fn jsonOf(fields: List<Field>): List<std.Pair<Text, Json>> { List.map(fields, fn(x: Field) => std.Pair.of(x.name, Json.from(x.value))) }
+
+/// The values of the address after its #, for the names in `live-hash`.
+fn hashed(f: Node): List<std.Pair<Text, Json>> / {Page} {
+  let hash = Page.here().hash;
+  std.List.filterMap(split(attrOr(f, "live-hash", "")), fn(name: Text) => Option.map(Page.param(hash, name), fn(v: Text) => std.Pair.of(name, Json.from(v))))
+}
+
+/// One object of these: the last value of a name counts.
+fn object(pairs: List<std.Pair<Text, Json>>): Text {
+  let last = List.fold(pairs, [], fn(acc: List<std.Pair<Text, Json>>, p: std.Pair<Text, Json>) =>
+    if std.List.any(acc, fn(q: std.Pair<Text, Json>) => q.first == p.first) { List.map(acc, fn(q: std.Pair<Text, Json>) => if q.first == p.first { p } else { q }) } else { List.append(acc, p) });
+  Json.encode(Json.object(List.map(last, fn(p: std.Pair<Text, Json>) => p.first), List.map(last, fn(p: std.Pair<Text, Json>) => p.second)))
+}
+
+fn postJson(url: Text, text: Text): Outgoing { Outgoing { url, method: "POST", headers: [Field { name: "content-type", value: "application/json" }], body: Words(text) } }
+
+/// The window (a dialog or a popover) that a form was sent from closes, where the page stays.
+fn shut(f: Node): Unit / {Page} { match Page.closest(f, "dialog[open],[popover]") { Some(w) => Page.act(w, if Page.text(w, "nodeName") == "DIALOG" { "close" } else { "hidePopover" }), None => () } }
+
+/// What a form holds now is what a reset goes back to.
+fn keepForm(f: Node): Unit / {Page} {
+  each(Page.all(f, "elements"), fn(c: Node) => {
+    let kind = Page.text(c, "type");
+    if kind == "checkbox" || kind == "radio" { Page.setFlag(c, "defaultChecked", Page.flag(c, "checked")) }
+    else if Page.text(c, "nodeName") == "SELECT" { each(Page.all(c, "options"), fn(o: Node) => Page.setFlag(o, "defaultSelected", Page.flag(o, "selected"))) }
+    else if List.contains(["INPUT", "TEXTAREA", "OUTPUT"], Page.text(c, "nodeName")) { Page.setText(c, "defaultValue", Page.text(c, "value")) }
+    else { () }
+  })
+}
+
+/// A form being sent: what `submit` found out, for the steps after it.
+type Sending = { form: Node, by: Option<Node>, auto: Bool, buttons: List<Node>, action: Text, fields: List<Field> }
+
+/// Sends are over: the buttons work again, and what changed meanwhile goes next.
+fn done(s: Live, x: Sending, sent: Bool): Live / {Page} {
+  each(x.buttons, fn(b: Node) => Page.setFlag(b, "disabled", false));
+  Page.keep(x.form, "busy", 0);
+  let again = Page.kept(x.form, "again") == 1;
+  Page.keep(x.form, "again", 0);
+  if x.auto && !sent { Page.act(x.form, "reset") } else if again { Page.act(x.form, "requestSubmit") } else { () };
+  s
+}
+
+fn refused(s: Live, x: Sending, message: Text): Live / {Page} { say(x.form, message); done(s, x, false) }
+
+fn unreached(): Text { "could not reach the server" }
+
+fn submit(s: Live, f: Node, by: Option<Node>): Live / {Page} {
+  let auto = has(f, "live-auto");
+  if asks(f) { search(forget(s, Page.kept(f, "asks")), f, by, "push") }
+  else if Page.kept(f, "busy") == 1 { Page.keep(f, "again", if auto { 1 } else { 0 }); s }
+  else {
+    Page.keep(f, "busy", 1);
+    let from = fn(name: Text) => match Option.andThen(by, fn(b: Node) => Page.attr(b, name)) { Some(v) => Some(v), None => Page.attr(f, name) };
+    let method = Text.upper(match Option.andThen(by, fn(b: Node) => Page.attr(b, "formmethod")) { Some("") => attrOr(f, "method", "post"), Some(m) => m, None => attrOr(f, "method", "post") });
+    let mode = match attrOr(f, "live", "") { "" => "json", m => m };
+    let fields = Page.fields(f, by);
+    let typed = fn(kind: Text) => [Field { name: "content-type", value: kind }];
+    let request = fn(headers: List<Field>, body: Body) => Outgoing { url: actionOf(f, by), method, headers, body };
+    let r = match mode {
+      "multipart" => request([], Files(f, by)),
+      "text" => request(typed("text/plain; charset=utf-8"), Words(match std.List.first(fields) { Some(x) => x.value, None => "" })),
+      "parts" => {
+        let kind = match Option.andThen(by, fn(b: Node) => Page.attr(b, "formenctype")) { Some("") => Page.text(f, "enctype"), Some(k) => k, None => Page.text(f, "enctype") };
+        request([Field { name: "x-live", value: "1" }], if kind == "multipart/form-data" { Files(f, by) } else { Params(Page.files(f, by)) })
+      },
+      _ => request(typed("application/json"), Words(object(List.concat(List.map(fields, fn(x: Field) => std.Pair.of(x.name, if x.value == "" { Json.from(None) } else { Json.from(x.value) })), hashed(f))))),
+    };
+    let x = Sending { form: f, by, auto, buttons: Page.find(Some(f), "button,input[type=submit]"), action: r.url, fields };
+    each(x.buttons, fn(b: Node) => Page.setFlag(b, "disabled", true));
+    if noNodes(Page.find(Some(f), "[live-error]")) { () } else { say(f, "") };
+    ask(s, r, fn(t: Live, a: Incoming) =>
+      if !a.arrived { refused(t, x, unreached()) }
+      else if mode == "parts" { sentParts(t, x, a) }
+      else if !a.ok { refused(t, x, why(a)) }
+      else { match Page.attr(f, "live-passkey") { Some(kind) => signIn(t, x, kind, a.text), None => sentWhole(t, x, a.text, from("live-show")) } })
+  }
+}
+
+/// `live="parts"`: a form or a link that changes parts of this page. The request is the one the browser makes without
+/// this script, plus `x-live: 1`.
+fn sentParts(s: Live, x: Sending, a: Incoming): Live / {Page} {
+  let f = x.form;
+  let all = pieces(a.html);
+  if noNodes(all) {
+    if !a.ok { refused(s, x, if Text.contains(a.kind, "html") { a.status } else { why(a) }) }
+    else { go(if a.moved { ours(a.url) } else { None }); done(s, x, true) }
+  } else {
+    let inside = live.any(all, fn(t: Node) => match Page.byId(attrOr(t, "live-to", "")) { Some(n) => Page.holds(n, f), None => false });
+    let t = putAll(s, all);
+    if !a.ok { done(t, x, false) } else {
+      if Page.kept(f, "again") == 1 { () } else if x.auto && !inside { keepForm(f) } else { Page.act(f, "reset") };
+      shut(f);
+      done(t, x, true)
+    }
+  }
+}
+
+fn closedWhy(name: Text): Text {
+  match name { "NotAllowedError" => "the passkey prompt was closed", "InvalidStateError" => "that passkey is already on this account", _ => "the passkey did not answer" }
+}
+
+/// Asks for a passkey and goes on with its answer, one object of `more` and what the passkey gave.
+fn passkey(s: Live, x: Sending, kind: Text, options: Text, more: List<std.Pair<Text, Json>>, go: fn(Live, Text) -> Live / {Page}): Live / {Page} {
+  wait(s, Page.passkey(kind, options), fn(t: Live, e: Event) => match Json.parse(Page.detail(e)) {
+    Some(j) => go(t, object(List.concat(more, List.map(Json.keys(j), fn(k: Text) => std.Pair.of(k, Option.withDefault(Json.get(j, k), j)))))),
+    None => refused(t, x, closedWhy(Page.key(e))),
+  })
+}
+
+fn signIn(s: Live, x: Sending, kind: Text, options: Text): Live / {Page} {
+  let f = x.form;
+  if !Page.passkeys() { refused(s, x, "this browser has no passkeys") } else {
+    let more = List.concat(hashed(f), jsonOf(List.filter(x.fields, fn(y: Field) => y.value != "")));
+    passkey(s, x, if List.contains(["signup", "create", "register"], kind) { "create" } else { "get" }, options, more, fn(t: Live, text: Text) => {
+      let finish = match Page.attr(f, "live-finish") { Some("") => finishOf(x.action), Some(u) => u, None => finishOf(x.action) };
+      ask(t, postJson(finish, text), fn(u: Live, a: Incoming) =>
+        if !a.arrived { refused(u, x, unreached()) } else if !a.ok { refused(u, x, why(a)) } else {
+          match Page.attr(f, "live-next") {
+            None => sentWhole(u, x, a.text, showOf(x)),
+            Some(next) => match ours(next) { None => refused(u, x, "live-next is not on this site"), Some(to) => signMore(u, x, to.href, more, a.text) },
+          }
+        })
+    })
+  }
+}
+
+fn showOf(x: Sending): Option<Text> / {Page} { match Option.andThen(x.by, fn(b: Node) => Page.attr(b, "live-show")) { Some(v) => Some(v), None => Page.attr(x.form, "live-show") } }
+
+/// `/begin`, at the end of the path, becomes `/finish`.
+fn finishOf(action: Text): Text {
+  let q = Text.split(action, "?");
+  let path = Option.withDefault(std.List.first(q), "");
+  if std.Text.endsWith(path, "/begin") { Text.join(List.concat([Text.substring(path, 0, Text.length(path) - 5) ++ "finish"], std.List.drop(q, 1)), "?") } else { action }
+}
+
+/// `live-next`: as long as the server asks for one more signature, it gets one.
+fn signMore(s: Live, x: Sending, to: Text, more: List<std.Pair<Text, Json>>, text: Text): Live / {Page} {
+  let d = Option.withDefault(Json.parse(text), Json.object([], []));
+  let isDone = Option.andThen(Json.get(d, "done"), Json.bool);
+  match Json.get(d, "request") {
+    Some(r) => if isDone == Some(true) || Json.isNull(r) { sentWhole(s, x, text, showOf(x)) } else {
+      match textIn(d, "message") { Some(m) => say(x.form, m), None => () };
+      passkey(s, x, "get", Json.encode(r), more, fn(t: Live, body: Text) => ask(t, postJson(to, body), fn(u: Live, a: Incoming) =>
+        if !a.arrived { refused(u, x, unreached()) } else if !a.ok { refused(u, x, why(a)) } else { signMore(u, x, to, more, a.text) }))
+    },
+    None => if isDone == Some(false) { refused(s, x, Option.withDefault(textIn(d, "message"), "not finished yet")) } else { sentWhole(s, x, text, showOf(x)) },
+  }
+}
+
+fn valueOf(j: Json, key: Text): Text { match Json.get(j, key) { None => "", Some(v) => if Json.isNull(v) { "" } else { match Json.text(v) { Some(t) => t, None => Json.encode(v) } } } }
+
+/// The server did what the form asked: what it answered is shown, parts load again, or the page moves on.
+fn sentWhole(s: Live, x: Sending, text: Text, show: Option<Text>): Live / {Page} {
+  let f = x.form;
+  let data = Option.withDefault(Json.parse(text), Json.object([], []));
+  // `live-show="id"`: that element shows what the server answered, each `live-value="key"` in it one value. For what is
+  // seen once and belongs in no address.
+  let box = Option.andThen(show, Page.byId);
+  match box {
+    Some(b) => { each(Page.find(Some(b), "[live-value]"), fn(n: Node) => Page.setText(n, "textContent", valueOf(data, attrOr(n, "live-value", "")))); Page.setFlag(b, "hidden", false) },
+    None => (),
+  };
+  // `live-refresh="id id"`: these parts load again (from their `live-src`) instead of the page.
+  let from = match x.by { Some(b) => if has(b, "live-refresh") || has(b, "live-done") || has(b, "live-then") { b } else { f }, None => f };
+  match Page.attr(from, "live-refresh") {
+    Some(ids) => {
+      if x.auto { keepForm(f) } else { Page.act(f, "reset") };
+      shut(f);
+      let parts = List.filter(std.List.filterMap(split(ids), Page.byId), fn(n: Node) => has(n, "live-src"));
+      done(refreshAll(s, parts), x, true)
+    },
+    None => {
+      match Page.attr(from, "live-done") {
+        Some(to) => go(ours(to)),
+        None => match Page.attr(from, "live-then") {
+          Some("") => if Option.isSome(box) { Page.act(f, "reset") } else { go(None) },
+          None => if Option.isSome(box) { Page.act(f, "reset") } else { go(None) },
+          Some(then) => go(ours(filled(then, data))),
+        },
+      };
+      done(s, x, true)
+    },
+  }
+}
+
+/// `/notes/{id}` with the values of the answer; a whole address when it is only `{url}`.
+fn filled(then: Text, data: Json): Text / {Page} {
+  let pieces = Text.split(then, "\{");
+  let whole = if List.length(pieces) == 2 && List.get(pieces, 0) == Some("") { nameIn(Option.withDefault(List.get(pieces, 1), "")) } else { None };
+  match whole {
+    Some(p) => if p.second == "" { valueOf(data, p.first) } else { filledFrom(pieces, data) },
+    None => filledFrom(pieces, data),
+  }
+}
+
+fn filledFrom(pieces: List<Text>, data: Json): Text / {Page} {
+  Option.withDefault(std.List.first(pieces), "") ++ Text.join(List.map(std.List.drop(pieces, 1), fn(p: Text) => match nameIn(p) { Some(n) => Page.escape(valueOf(data, n.first)) ++ n.second, None => "\{" ++ p }), "")
+}
+
+/// `id}/edit` is the name `id` and what follows it.
+fn nameIn(t: Text): Option<std.Pair<Text, Text>> {
+  let ps = Text.split(t, "}");
+  let name = Option.withDefault(std.List.first(ps), "");
+  let word = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
+  if List.length(ps) < 2 || name == "" || !std.List.all(Text.chars(name), fn(c: Text) => Text.contains(word, c)) { None } else { Some(std.Pair.of(name, Text.join(std.List.drop(ps, 1), "}"))) }
+}
+
+// ---------- buttons, keys and fields ----------
+
+/// `live-copy="id"`: a button that copies the text of that element, or of the one before it when it names none.
+fn copy(s: Live, b: Node): Live / {Page} {
+  match match attrOr(b, "live-copy", "") { "" => Page.near(b, "previousElementSibling"), id => Page.byId(id) } {
+    None => s,
+    Some(n) => wait(s, Page.copy(Page.text(n, "textContent")), fn(t: Live, e: Event) => if Page.held(e, "ok") {
+      Page.set(b, "live-copied", "");
+      after(t, 2000, fn(u: Live) => { Page.unset(b, "live-copied"); u })
+    } else { Page.act(n, "selectAll"); t }),
+  }
+}
+
+/// `live-put="id"`: a button that puts the form with this id right under the row it stands in, with its own value in the
+/// field it names and the cursor in the first field to fill in. Pressed again, or on Escape, the form goes back where it
+/// was, with what was typed; so it does on a reset, and once it was sent.
+fn putForm(s: Live, b: Node, f: Node): Live / {Page} {
+  match Page.near(b, "parentElement") {
+    None => s,
+    Some(row) => {
+      let here = match Page.near(row, "nextElementSibling") { Some(n) => Page.same(n, f), None => false };
+      let t = putBack(s, f);
+      if here { t } else {
+        let home = Page.mark();
+        Page.replace(f, home);
+        match Page.near(row, "parentElement") { Some(p) => Page.insert(p, f, Page.near(row, "nextSibling")), None => () };
+        let name = Page.text(b, "name");
+        each(Page.all(f, "elements"), fn(c: Node) => if name != "" && Page.text(c, "name") == name { Page.setText(c, "value", Page.text(b, "value")) } else { () });
+        match std.List.first(Page.find(Some(f), "textarea,select,input:not([type=hidden])")) { Some(c) => Page.act(c, "focus"), None => () };
+        Live { moved: List.append(t.moved, Moved { form: f, home, by: b }), ..t }
+      }
+    },
+  }
+}
+
+fn movedForm(s: Live, f: Node): Option<Moved> / {Page} { std.List.first(List.filter(s.moved, fn(m: Moved) => Page.same(m.form, f))) }
+
+fn putBack(s: Live, f: Node): Live / {Page} {
+  match movedForm(s, f) {
+    None => s,
+    Some(m) => { Page.replace(m.home, f); Page.act(m.by, "focusStill"); Live { moved: List.filter(s.moved, fn(x: Moved) => !Page.same(x.form, f)), ..s } },
+  }
+}
+
+fn into(f: Node): Option<Node> / {Page} { match Page.attr(f, "live-into") { Some("") => None, Some(id) => Page.byId(id), None => None } }
+
+/// `live-into="id"`: a form that asks (method get) while it is typed in. That element shows the newest answer; the arrow
+/// keys go from the field to the links in it, and Escape leaves.
+fn askInto(s: Live, f: Node, n: Node): Live / {Page} {
+  match ours(Page.text(f, "action")) {
+    None => s,
+    Some(a) => {
+      let turn = Page.kept(f, "asked") + 1;
+      Page.keep(f, "asked", turn);
+      ask(s, part(asked(a, List.filter(Page.fields(f, None), fn(x: Field) => x.value != ""))), fn(t: Live, r: Incoming) => { if r.ok && Page.kept(f, "asked") == turn { Page.html(n, r.html) } else { () }; t })
+    },
+  }
+}
+
+/// Whether the key moved through the answers of a `live-into` form.
+fn step(e: Event): Bool / {Page} {
+  let by = match Page.key(e) { "ArrowDown" => 1, "ArrowUp" => -1, "Escape" => 0, _ => 2 };
+  match Page.active() {
+    Some(at) => by != 2 && live.any(anywhere("form[live-into]"), fn(f: Node) => match into(f) {
+      None => false,
+      Some(n) => {
+        let to = List.concat(std.List.take(Page.find(Some(f), "input:not([type=hidden])"), 1), Page.find(Some(n), "a[href]"));
+        let i = List.fold(std.List.indexed(to), -1, fn(found: Int, p: std.Pair<Int, Node>) => if found < 0 && Page.same(p.second, at) { p.first } else { found });
+        if i < 0 { false } else {
+          if by == 0 { Page.act(at, "blur") } else {
+            Page.prevent(e);
+            match List.get(to, std.Int.max(0, std.Int.min(i + by, List.length(to) - 1))) { Some(x) => Page.act(x, "focus"), None => () }
+          };
+          true
+        }
+      },
+    }),
+    None => false,
+  }
+}
+
+fn keydown(s: Live, e: Event, n: Node): Live / {Page} {
+  let key = Page.key(e);
+  let writing = Page.held(e, "composing");
+  let form = if key == "Escape" && !writing { Page.closest(n, "form") } else { None };
+  let t = match form { Some(f) => if Option.isSome(movedForm(s, f)) { Page.prevent(e); putBack(s, f) } else { s }, None => s };
+  // Ctrl+Enter or ⌘+Enter sends the form whose text someone is writing.
+  if key == "Enter" && (Page.held(e, "ctrl") || Page.held(e, "meta")) && !writing && Page.text(n, "nodeName") == "TEXTAREA" {
+    match Page.near(n, "form") { Some(f) => if has(f, "live") { Page.prevent(e); Page.act(f, "requestSubmit") } else { () }, None => () }
+  } else { () };
+  // `live-key="/"`: that key goes to the field, with what is in it selected, or presses the link or button, while nothing
+  // is being typed.
+  if Page.prevented(e) || Page.held(e, "ctrl") || Page.held(e, "meta") || Page.held(e, "alt") || step(e) || typing(n) { () } else {
+    match std.List.first(List.filter(anywhere("[live-key]"), fn(k: Node) => Page.attr(k, "live-key") == Some(key))) {
+      None => (),
+      Some(k) => {
+        Page.prevent(e);
+        let tag = Page.text(k, "nodeName");
+        if tag == "A" || tag == "BUTTON" { Page.act(k, "click") } else { Page.act(k, "focus"); if tag == "INPUT" { Page.act(k, "select") } else { () } }
+      },
+    }
+  };
+  t
+}
+
+fn click(s: Live, e: Event, n: Node): Live / {Page} {
+  let t = match Page.closest(n, "[live-copy]") { Some(b) => copy(s, b), None => s };
+  let u = match Page.closest(n, "[live-put]") {
+    Some(b) => match Page.byId(attrOr(b, "live-put", "")) { Some(f) => { Page.prevent(e); putForm(t, b, f) }, None => t },
+    None => t,
+  };
+  match Page.closest(n, "a[live=\"parts\"]") {
+    None => u,
+    Some(a) => {
+      let to = Page.text(a, "target");
+      let plain = !Page.prevented(e) && Page.held(e, "main") && !(Page.held(e, "ctrl") || Page.held(e, "meta") || Page.held(e, "shift") || Page.held(e, "alt"));
+      if plain && !has(a, "download") && (to == "" || to == "_self") && Option.isSome(ours(Page.text(a, "href"))) { Page.prevent(e); visit(u, a, Page.text(a, "href"), "push") } else { u }
+    },
+  }
+}
+
+/// What is typed: answered at once by a form with `live-into`, and by one that asks with `live-auto`.
+fn typed(s: Live, f: Node): Live / {Page} {
+  let t = match into(f) { Some(n) => settled(s, f, "asks", 120, fn(u: Live) => askInto(u, f, n)), None => s };
+  if asks(f) && has(f, "live-auto") { settled(t, f, "asks", 150, fn(u: Live) => if Page.flag(f, "isConnected") { search(u, f, None, "replace") } else { u }) } else { t }
+}
+
+// ---------- live views ----------
+
+/// Goes down from the view's root by the places of the children.
+fn at(root: Node, path: Json): Option<Node> / {Page} {
+  List.fold(Option.withDefault(Json.list(path), []), Some(root), fn(n: Option<Node>, i: Json) => Option.andThen(n, fn(x: Node) => List.get(Page.all(x, "childNodes"), Option.withDefault(Json.int(i), -1))))
+}
+
+/// A field shows what the server says, unless someone is typing in it and the server hasn't heard all of it.
+fn ahead(a: App, n: Node): Bool / {Page} { isActive(n) && Page.kept(n, "sent") > a.seen }
+
+fn sync(a: App, n: Node): Unit / {Page} {
+  if ahead(a, n) { () } else {
+    let tag = Page.text(n, "nodeName");
+    let kind = Page.text(n, "type");
+    if (tag == "INPUT" || tag == "TEXTAREA") && kind != "checkbox" && kind != "radio" { match Page.attr(n, "value") { Some(v) => Page.setText(n, "value", v), None => () } } else { () };
+    if tag == "INPUT" { Page.setFlag(n, "checked", has(n, "checked")) } else { () };
+    if tag == "OPTION" { Page.setFlag(n, "selected", has(n, "selected")) } else { () }
+  }
+}
+
+fn items(j: Json, i: Int): List<Json> { Option.withDefault(Option.andThen(Json.at(j, i), Json.list), []) }
+fn wordAt(j: Json, i: Int): Text { Option.withDefault(Option.andThen(Json.at(j, i), Json.text), "") }
+
+/// A text, or `[tag, [[name, value]], [children]]`.
+fn build(a: App, j: Json): Node / {Page} {
+  match Json.text(j) {
+    Some(t) => Page.words(t),
+    None => {
+      let n = Page.make(wordAt(j, 0));
+      each(items(j, 1), fn(x: Json) => Page.set(n, wordAt(x, 0), wordAt(x, 1)));
+      each(items(j, 2), fn(c: Json) => Page.insert(n, build(a, c), None));
+      sync(a, n);
+      n
+    },
+  }
+}
+
+/// One change of a patch. False when it doesn't fit what is on the page.
+fn applied(a: App, o: Json): Bool / {Page} {
+  match at(a.root, Option.withDefault(Json.at(o, 1), o)) {
+    None => false,
+    Some(n) => {
+      let element = Page.flag(n, "attributes");
+      let root = Page.same(n, a.root);
+      match wordAt(o, 0) {
+        "t" => if element { false } else {
+          let text = wordAt(o, 2);
+          Page.setText(n, "data", text);
+          match Page.near(n, "parentElement") { Some(p) => if Page.text(p, "nodeName") == "TEXTAREA" && !ahead(a, p) { Page.setText(p, "value", text) } else { () }, None => () };
+          true
+        },
+        "r" => if root { false } else { Page.replace(n, build(a, Option.withDefault(Json.at(o, 2), o))); true },
+        "a" => if !element || root { false } else {
+          match Option.andThen(Json.at(o, 3), Json.text) { Some(v) => Page.set(n, wordAt(o, 2), v), None => Page.unset(n, wordAt(o, 2)) };
+          sync(a, n);
+          true
+        },
+        "p" => { each(items(o, 2), fn(c: Json) => Page.insert(n, build(a, c), None)); true },
+        "x" => { each(std.List.drop(Page.all(n, "childNodes"), Option.withDefault(Option.andThen(Json.at(o, 2), Json.int), 0)), Page.remove); true },
+        "k" => {
+          let old = Page.all(n, "childNodes");
+          let now = std.List.filterMap(items(o, 2), fn(c: Json) => match Json.int(c) { Some(i) => List.get(old, i), None => Some(build(a, c)) });
+          each(old, Page.remove);
+          each(now, fn(c: Node) => Page.insert(n, c, None));
+          true
+        },
+        _ => false,
+      }
+    },
+  }
+}
+
+fn note(root: Node, text: Text): Unit / {Page} {
+  let there = match Page.near(root, "previousElementSibling") { Some(n) => if has(n, "live-note") { Some(n) } else { None }, None => None };
+  match there {
+    Some(n) => { Page.setText(n, "textContent", text); Page.setFlag(n, "hidden", text == "") },
+    None => if text == "" { () } else {
+      let n = alert("live-note");
+      match Page.near(root, "parentElement") { Some(p) => Page.insert(p, n, Some(root)), None => () };
+      Page.setText(n, "textContent", text)
+    },
+  }
+}
+
+fn dial(): Int / {Page} { let h = Page.here(); Page.dial("ws" ++ dropStart(h.origin, "http") ++ h.path ++ h.search) }
+
+fn appEvents(): List<Text> { ["click", "dblclick", "focus", "blur", "mouseenter", "mouseleave", "input", "change", "keydown", "keyup", "submit"] }
+
+fn setApp(s: Live, a: App): Live / {Page} { Live { apps: List.map(s.apps, fn(b: App) => if Page.same(a.root, b.root) { a } else { b }), ..s } }
+
+fn appOf(s: Live, socket: Int): Option<App> { std.List.find(s.apps, fn(a: App) => a.socket == socket) }
+
+fn told(s: Live, a: App, text: Text): Live / {Page} {
+  let m = Option.withDefault(Json.parse(text), Json.object([], []));
+  let int = fn(key: Text) => Option.andThen(Json.get(m, key), Json.int);
+  let b = App { seen: Option.withDefault(int("ack"), a.seen), ..a };
+  let version = Option.withDefault(int("v"), b.version);
+  match Option.withDefault(textIn(m, "t"), "") {
+    "full" => {
+      each(Page.all(b.root, "childNodes"), Page.remove);
+      each(Option.withDefault(Option.andThen(Json.get(m, "c"), Json.list), []), fn(c: Json) => Page.insert(b.root, build(b, c), None));
+      note(b.root, "");
+      setApp(s, App { version, ..b })
+    },
+    "patch" => {
+      let ops = Option.withDefault(Option.andThen(Json.get(m, "ops"), Json.list), []);
+      if int("from") == Some(b.version) && List.fold(ops, true, fn(ok: Bool, o: Json) => ok && applied(b, o)) { note(b.root, ""); setApp(s, App { version, ..b }) }
+      else { Page.tell(b.socket, "\{\"t\":\"resync\"}"); setApp(s, b) }
+    },
+    "reload" => { go(None); s },
+    "error" => { note(b.root, Option.withDefault(textIn(m, "text"), "")); setApp(s, b) },
+    _ => setApp(s, b),
+  }
+}
+
+fn hungUp(s: Live, a: App): Live / {Page} {
+  Page.set(a.root, "live-offline", "");
+  after(setApp(s, App { delay: std.Int.min(a.delay * 2, 10000), ..a }), a.delay, fn(t: Live) =>
+    match std.List.first(List.filter(t.apps, fn(b: App) => Page.same(a.root, b.root))) { Some(b) => setApp(t, App { socket: dial(), ..b }), None => t })
+}
+
+/// An event in a live view goes to the nearest element that asked for it.
+fn inApp(s: Live, a: App, e: Event, n: Node, name: Text): Live / {Page} {
+  match asksFor(a.root, n, name, List.contains(["focus", "blur", "mouseenter", "mouseleave"], name)) {
+    None => s,
+    Some(p) => {
+      let el = p.first;
+      let tag = Page.text(el, "nodeName");
+      let kind = Page.text(el, "type");
+      if name == "submit" || name == "click" && (tag == "A" || tag == "BUTTON") { Page.prevent(e) } else { () };
+      let x = match name {
+        "input" => Some(Json.from(valueIn(el, kind))),
+        "change" => Some(Json.from(valueIn(el, kind))),
+        "keydown" => Some(Json.from(Page.key(e))),
+        "keyup" => Some(Json.from(Page.key(e))),
+        "submit" => Json.parse(object(jsonOf(Page.fields(el, Page.by(e))))),
+        _ => None,
+      };
+      let turn = a.sent + 1;
+      let names = ["t", "v", "id", "n"];
+      let values = [Json.from("ev"), Json.from(a.version), Json.from(p.second), Json.from(turn)];
+      let m = Json.encode(match x { Some(v) => Json.object(List.append(names, "x"), List.append(values, v)), None => Json.object(names, values) });
+      Page.keep(el, "sent", turn);
+      let t = setApp(s, App { sent: turn, ..a });
+      let wait = Option.withDefault(Option.andThen(Page.attr(el, "live-debounce"), Text.toInt), 0);
+      if wait > 0 { settled(t, el, "debounce", wait, fn(u: Live) => { each(List.filter(u.apps, fn(b: App) => Page.same(b.root, a.root)), fn(b: App) => Page.tell(b.socket, m)); u }) } else { Page.tell(a.socket, m); t }
+    },
+  }
+}
+
+fn valueIn(n: Node, kind: Text): Text / {Page} { if kind == "checkbox" || kind == "radio" { if Page.flag(n, "checked") { "true" } else { "false" } } else { Page.text(n, "value") } }
+
+/// The element's `live-on="click:3 input:4"`, from here up to the root; `still` events don't go up.
+fn asksFor(root: Node, n: Node, name: Text, still: Bool): Option<std.Pair<Node, Int>> / {Page} {
+  if Page.same(n, root) { None } else {
+    let on = std.List.find(split(attrOr(n, "live-on", "")), fn(w: Text) => Text.startsWith(w, name ++ ":"));
+    match Option.andThen(on, fn(w: Text) => Text.toInt(dropStart(w, name ++ ":"))) {
+      Some(id) => Some(std.Pair.of(n, id)),
+      None => if still { None } else { match Page.near(n, "parentElement") { Some(p) => asksFor(root, p, name, still), None => None } },
+    }
+  }
+}
+
+// ---------- the script ----------
+
+fn once(selector: Text, name: Text): List<Node> / {Page} { List.filter(anywhere(selector), fn(n: Node) => if Page.kept(n, name) == 0 { Page.keep(n, name, 1); true } else { false }) }
+
+/// Takes up what is new on the page.
+fn scan(s: Live): Live / {Page} {
+  let t = List.fold(once("[live-src][live-events]", "events"), s, follow);
+  each(once("[live-src][live-when=seen]", "seen"), fn(n: Node) => Page.eye(n, true));
+  let u = List.fold(anywhere("[live-src][live-when^=\"every \"]"), t, fn(v: Live, n: Node) => {
+    let wait = seconds(n);
+    if wait == 0 || Page.kept(n, "every") == 1 { v } else { Page.keep(n, "every", 1); every(v, n, wait) }
+  });
+  spySoon(u)
+}
+
+/// What the script knows before anything happened.
+fn live.start(): Live { Live { waits: [], onFocus: [], onShow: [], streams: [], apps: [], moved: [], spying: false, visiting: 0 } }
+
+/// The page is there.
+fn begin(start: Live): Live / {Page} {
+  let s = scan(start);
+  let t = List.fold(once("[live-app]", "app"), s, fn(u: Live, root: Node) => {
+    each(appEvents(), fn(name: Text) => Page.listen(root, name));
+    Live { apps: List.append(u.apps, App { root, socket: dial(), version: 0, delay: 500, sent: 0, seen: 0 }), ..u }
+  });
+  each(anywhere("[live-spy] [aria-current=page]"), inView);
+  t
+}
+
+fn runAll(s: Live, all: List<Then<Live>>): Live / {Page} { List.fold(all, s, fn(t: Live, x: Then<Live>) => { let f = x.go; f(t) }) }
+
+/// Something happened: what the script knows after it.
+fn live.next(s: Live, e: Event): Live / {Page} {
+  let name = Page.name(e);
+  let id = Page.id(e);
+  match name {
+    "done" => match std.List.find(s.waits, fn(w: Wait<Live>) => w.id == id) {
+      Some(w) => { let f = w.go; f(Live { waits: List.filter(s.waits, fn(x: Wait<Live>) => x.id != id), ..s }, e) },
+      None => s,
+    },
+    "frame" => { spy(); Live { spying: false, ..s } },
+    "begin" => begin(s),
+    "changed" => scan(s),
+    "heard" => heard(s, id, Page.key(e), Page.detail(e)),
+    "opened" => match appOf(s, id) { Some(a) => { Page.unset(a.root, "live-offline"); note(a.root, ""); setApp(s, App { delay: 500, ..a }) }, None => s },
+    "told" => match appOf(s, id) { Some(a) => told(s, a, Page.detail(e)), None => s },
+    "closed" => match appOf(s, id) { Some(a) => hungUp(s, a), None => s },
+    "scroll" => spySoon(s),
+    "back" => cameBack(s),
+    "shown" => runAll(Live { onShow: [], ..s }, s.onShow),
+    "popstate" => { if Page.held(e, "live") { go(None) } else { () }; s },
+    _ => match Page.target(e) {
+      None => s,
+      Some(n) => match name {
+        "seen" => seen(s, n),
+        "reset" => putBack(s, n),
+        "submit" => if has(n, "live") { Page.prevent(e); submit(s, n, Page.by(e)) } else { s },
+        "click" => click(s, e, n),
+        "keydown" => keydown(s, e, n),
+        "input" => match Page.near(n, "form") { Some(f) => typed(s, f), None => s },
+        "change" => match Page.near(n, "form") { Some(f) => { if has(f, "live") && has(f, "live-auto") && !asks(f) { Page.act(f, "requestSubmit") } else { () }; s }, None => s },
+        // What a live view's root hears comes with "app:" before its name.
+        _ => match std.List.first(List.filter(s.apps, fn(a: App) => Page.holds(a.root, n))) { Some(a) => inApp(s, a, e, n, dropStart(name, "app:")), None => s },
+      },
+    },
+  }
+}

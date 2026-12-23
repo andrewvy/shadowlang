@@ -1,196 +1,235 @@
-(()=>{"use strict";
-const streams=new Map();
-// Whether the server answered.
-async function refresh(el){if(!el.isConnected)return true;el.setAttribute("aria-busy","true");try{const r=await fetch(el.getAttribute("live-src"),{headers:{"x-live":"1"},credentials:"same-origin"});if(r.ok)el.innerHTML=await r.text();return true}catch(e){return false}finally{el.removeAttribute("aria-busy");spySoon()}}
-function follow(el){if(el.__live)return;el.__live=1;const url=el.getAttribute("live-events"),topics=(el.getAttribute("live-topic")||"message").split(/\s+/).filter(Boolean);
-let s=streams.get(url);if(!s){s={es:new EventSource(url),els:new Set(),topics:new Set(),t:0};streams.set(url,s);const go=()=>{clearTimeout(s.t);s.t=setTimeout(()=>s.els.forEach(refresh),100)};s.go=go;
-// Unnamed events (Response.events) arrive as "message", their topic in the id ("topic@seq").
-s.es.addEventListener("message",e=>{const t=String(e.lastEventId||"").split("@")[0];if(s.topics.has("message")||s.topics.has(t))go()})}
-s.els.add(el);for(const t of topics){if(s.topics.has(t))continue;s.topics.add(t);if(t!=="message")s.es.addEventListener(t,s.go)}}
-// `live-when="seen"`: loaded once, about a screen before it scrolls into view; again if the server was out of reach.
-let eye;
-function watch(el){if(el.__seen)return;el.__seen=1;eye=eye||new IntersectionObserver(es=>{for(const e of es)if(e.isIntersecting){const t=e.target;eye.unobserve(t);refresh(t).then(ok=>{if(!ok)setTimeout(()=>{if(t.isConnected)eye.observe(t)},3000)})}},{rootMargin:"1000px 0px"});eye.observe(el)}
-// `live-when="back"`: loaded again when the reader comes back to this window, unless they are typing in it.
-const typing=t=>!!t&&(t.isContentEditable||/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
-addEventListener("focus",()=>{const a=document.activeElement;for(const el of document.querySelectorAll("[live-src][live-when=back]"))if(!(typing(a)&&el.contains(a)))refresh(el)});
-// `live-when="every 2s"`: loaded again every 2 seconds while this page is on the screen, until an answer says `x-live: last`; from then on when the reader comes back to this window. What an answer doesn't change stays the same element. A server that is out of reach, refuses or sends elsewhere (to sign in, say) is asked less and less often, down to once a minute.
-const seconds=el=>+(/^every ([1-9]\d*)s$/.exec(el.getAttribute("live-when"))||[])[1]||0;
-function every(el){let wait=seconds(el);if(!wait||el.__every)return;el.__every=1;
-const next=()=>setTimeout(run,wait*1000);
-async function run(){const s=el.isConnected&&seconds(el);if(!s){el.__every=0;return}
-if(document.hidden){document.addEventListener("visibilitychange",run,{once:true});return}
-let last=false;wait=Math.max(s,Math.min(wait*2,60));
-try{const r=await fetch(el.getAttribute("live-src"),{headers:{"x-live":"1"},credentials:"same-origin"});
-if(r.ok&&!r.redirected){const t=document.createElement("template");t.innerHTML=await r.text();morphIn(el,t.content);spySoon();wait=s;last=r.headers.get("x-live")==="last"}}catch(x){}
-if(last)addEventListener("focus",run,{once:true});else next()}
-next()}
-// `live-spy`: a list of links to parts of this page. The one being read is marked aria-current, and stays in view where the list scrolls by itself. In a list of other pages, the one marked as this page comes into view as the page opens.
-let spying=0;
-function inView(on){let box=on.parentElement;while(box&&box!==document.body&&!(box.scrollHeight>box.clientHeight&&/auto|scroll/.test(getComputedStyle(box).overflowY)))box=box.parentElement;
-if(!box||box===document.body)return;const a=on.getBoundingClientRect(),b=box.getBoundingClientRect(),end=Math.min(b.bottom,innerHeight);
-if(a.top<b.top+40)box.scrollTop-=b.top+40-a.top;else if(a.bottom>end-40)box.scrollTop+=a.bottom-end+40}
-function spy(){spying=0;const list=document.querySelector("[live-spy]");if(!list)return;let on=null,last=null;
-for(const a of list.querySelectorAll('a[href^="#"]')){const t=document.getElementById(decodeURIComponent(a.hash.slice(1)));if(!t||t===last)continue;last=t;if(t.getBoundingClientRect().top<innerHeight/4)on=a}
-const was=list.querySelector("[aria-current=location]");if(was===on)return;was?.removeAttribute("aria-current");if(!on)return;on.setAttribute("aria-current","location");inView(on)}
-function spySoon(){spying=spying||requestAnimationFrame(spy)}
-addEventListener("scroll",spySoon,{passive:true});
-function scan(){document.querySelectorAll("[live-src][live-events]").forEach(follow);document.querySelectorAll("[live-src][live-when=seen]").forEach(watch);document.querySelectorAll('[live-src][live-when^="every "]').forEach(every);spySoon()}
-function say(f,msg){let el=f.querySelector("[live-error]");if(!el){el=document.createElement("p");el.className="live-error";el.setAttribute("live-error","");el.setAttribute("role","alert");f.prepend(el)}el.hidden=!msg;el.textContent=msg}
-const b64u=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
-const unb64u=t=>Uint8Array.from(atob(String(t).replace(/-/g,"+").replace(/_/g,"/")),c=>c.charCodeAt(0));
-const why=(text,r)=>{try{const j=JSON.parse(text);const m=j&&(j.error&&(j.error.message||j.error)||j.error_description||j.message);if(typeof m==="string"&&m)return m}catch(x){}return text.trim()||r.status+" "+r.statusText};
-const hashed=f=>{const o={},h=new URLSearchParams(location.hash.slice(1));for(const n of(f.getAttribute("live-hash")||"").split(/\s+/))if(n&&h.get(n)!==null)o[n]=h.get(n);return o};
-const same=t=>{try{const u=new URL(t,location.href);return u.origin===location.origin?u.href:null}catch(x){return null}};
-// Goes to a page of this site, else loads this one again. A part of this same page is loaded again too: an address that differs only after the # loads nothing by itself.
-const go=u=>{if(!u)return location.reload();const n=new URL(u);if(!n.hash||n.pathname!==location.pathname||n.search!==location.search)return location.assign(u);location.hash=n.hash;location.reload()};
-const creds=l=>(l||[]).map(c=>typeof c==="string"?{type:"public-key",id:unb64u(c)}:{...c,id:unb64u(c.id)});
-async function passkey(kind,opts){const k=opts.publicKey||opts;const pk={...k,challenge:unb64u(k.challenge)};
-if(kind==="create"){pk.user={...k.user,id:unb64u(k.user.id)};pk.excludeCredentials=creds(k.excludeCredentials);
-const c=await navigator.credentials.create({publicKey:pk});return{registration:{credentialId:b64u(c.rawId),attestationObject:b64u(c.response.attestationObject),clientDataJSON:b64u(c.response.clientDataJSON)}}}
-pk.allowCredentials=creds(k.allowCredentials);const c=await navigator.credentials.get({publicKey:pk});
-return{assertion:{credentialId:b64u(c.rawId),authenticatorData:b64u(c.response.authenticatorData),clientDataJSON:b64u(c.response.clientDataJSON),signature:b64u(c.response.signature)}}}
-const closed=x=>{const n=x&&x.name;return n==="NotAllowedError"?"the passkey prompt was closed":n==="InvalidStateError"?"that passkey is already on this account":"the passkey did not answer"};
-// `live-copy="id"`: a button that copies the text of that element, or of the one before it when it names none.
-document.addEventListener("click",async e=>{const b=e.target&&e.target.closest&&e.target.closest("[live-copy]");if(!b)return;
-const id=b.getAttribute("live-copy"),el=id?document.getElementById(id):b.previousElementSibling;if(!el)return;
-try{await navigator.clipboard.writeText(el.textContent);b.setAttribute("live-copied","");setTimeout(()=>b.removeAttribute("live-copied"),2000)}catch(x){getSelection().selectAllChildren(el)}});
-// `live-put="id"`: a button that puts the form with this id right under the row it stands in, with its own value in the field it names and the cursor in the first field to fill in. Pressed again, or on Escape, the form goes back where it was, with what was typed; so it does on a reset, and once it was sent.
-const back=f=>{const h=f&&f.__home;if(!h)return false;f.__home=null;h.replaceWith(f);f.__by.focus({preventScroll:true});return true};
-document.addEventListener("click",e=>{const b=e.target&&e.target.closest&&e.target.closest("[live-put]"),f=b&&document.getElementById(b.getAttribute("live-put"));if(!f)return;e.preventDefault();
-const row=b.parentElement,here=row.nextElementSibling===f;back(f);if(here)return;f.__by=b;f.replaceWith(f.__home=document.createComment(""));row.after(f);
-for(const c of f.elements)if(b.name&&c.name===b.name)c.value=b.value;const first=f.querySelector("textarea,select,input:not([type=hidden])");if(first)first.focus()});
-document.addEventListener("reset",e=>{back(e.target)});
-document.addEventListener("keydown",e=>{const f=e.key==="Escape"&&!e.isComposing&&e.target&&e.target.closest&&e.target.closest("form");if(back(f))e.preventDefault()});
-// Ctrl+Enter or ⌘+Enter sends the form whose text someone is writing.
-document.addEventListener("keydown",e=>{const f=e.key==="Enter"&&(e.ctrlKey||e.metaKey)&&!e.isComposing&&e.target&&e.target.tagName==="TEXTAREA"&&e.target.form;if(f&&f.hasAttribute("live")){e.preventDefault();f.requestSubmit()}});
-// `live-into="id"`: a form that asks (method get) while it is typed in. That element shows the newest answer; the arrow keys go from the field to the links in it, and Escape leaves.
-const into=f=>{const id=f&&f.getAttribute&&f.getAttribute("live-into");return id?document.getElementById(id):null};
-async function ask(f,el){const to=same(f.action);if(!to)return;const u=new URL(to),n=f.__asked=(f.__asked||0)+1;u.search=new URLSearchParams([...new FormData(f)].filter(p=>typeof p[1]==="string"&&p[1]!==""));
-try{const r=await fetch(u.href,{headers:{"x-live":"1"},credentials:"same-origin"}),text=await r.text();if(r.ok&&f.__asked===n)el.innerHTML=text}catch(x){}}
-document.addEventListener("input",e=>{const f=e.target&&e.target.form,el=into(f);if(el){clearTimeout(f.__asks);f.__asks=setTimeout(()=>ask(f,el),120)}});
-const step=e=>{const d={ArrowDown:1,ArrowUp:-1,Escape:0}[e.key],at=document.activeElement;if(d===undefined||!at)return false;
-for(const f of document.querySelectorAll("form[live-into]")){const el=into(f);if(!el)continue;const to=[f.querySelector("input:not([type=hidden])"),...el.querySelectorAll("a[href]")],i=to.indexOf(at);
-if(i<0)continue;if(d){e.preventDefault();to[Math.max(0,Math.min(i+d,to.length-1))].focus()}else at.blur();return true}return false};
-// `live-key="/"`: that key goes to the field, with what is in it selected, or presses the link or button, while nothing is being typed.
-document.addEventListener("keydown",e=>{if(e.defaultPrevented||e.ctrlKey||e.metaKey||e.altKey||step(e)||typing(e.target))return;
-for(const el of document.querySelectorAll("[live-key]"))if(el.getAttribute("live-key")===e.key){e.preventDefault();if(/^(A|BUTTON)$/.test(el.tagName))el.click();else{el.focus();if(el.tagName==="INPUT")el.select()}return}});
-// The window (a dialog or a popover) that a form was sent from closes, where the page stays.
-const shut=f=>{const w=f.closest("dialog[open],[popover]");try{if(w)w.tagName==="DIALOG"?w.close():w.hidePopover()}catch(x){}};
-// What a form holds now is what a reset goes back to.
-const keep=f=>{for(const c of f.elements){if(c.type==="checkbox"||c.type==="radio")c.defaultChecked=c.checked;else if(c.tagName==="SELECT")for(const o of c.options)o.defaultSelected=o.selected;else if("defaultValue"in c)c.defaultValue=c.value}};
-// `live="parts"`: a form or a link that changes parts of this page. The request is the one the browser makes without this script, plus `x-live: 1`. The answer
-// holds `<template live-to="id" live-how="append">` for each part; an answer with none is a page, and is gone to.
-const pieces=text=>/<template\b/i.test(text)?[...new DOMParser().parseFromString(text,"text/html").querySelectorAll("template[live-to]")]:[];
-// `a` becomes what `b` says and stays the same element, so the reader keeps their focus, their scrolling and what they typed. What they opened stays open.
-const alike=(a,b)=>a.nodeType===b.nodeType&&a.nodeName===b.nodeName&&(a.id||"")===(b.id||"");
-function morph(a,b){if(a.nodeType!==1){if(a.data!==b.data)a.data=b.data;return}
-const held=a===document.activeElement&&typing(a),was=a.defaultValue,on=a.defaultChecked,picked=a.tagName==="OPTION"&&a.defaultSelected;
-for(const x of[...a.attributes])if(x.name!=="open"&&!b.hasAttribute(x.name))a.removeAttribute(x.name);
-for(const x of[...b.attributes])if(x.name!=="open"&&a.getAttribute(x.name)!==x.value)a.setAttribute(x.name,x.value);
-morphIn(a,b);
-if(was!==undefined&&!held&&a.defaultValue!==was)a.value=a.defaultValue;if(on!==undefined&&a.defaultChecked!==on)a.checked=a.defaultChecked;if(a.tagName==="OPTION"&&a.defaultSelected!==picked)a.selected=a.defaultSelected}
-function morphIn(a,b){const named=new Map(),wanted=new Set();for(const c of a.children)if(c.id)named.set(c.id,c);for(const c of b.children)if(c.id)wanted.add(c.id);
-let at=a.firstChild;for(const n of[...b.childNodes]){while(at&&at.id&&!wanted.has(at.id)){const gone=at;at=at.nextSibling;gone.remove()}
-const m=n.id?named.get(n.id):at;if(!m||!alike(m,n)){a.insertBefore(n,at);continue}
-if(m===at)at=at.nextSibling;else a.insertBefore(m,at);morph(m,n)}
-while(at){const gone=at;at=at.nextSibling;gone.remove()}}
-function put(t){const el=document.getElementById(t.getAttribute("live-to")),how=t.getAttribute("live-how"),c=t.content;if(!el)return;
-if(how==="remove"){el.remove();return}
-if(how==="append"||how==="prepend"){for(const n of[...c.children]){const old=n.id&&document.getElementById(n.id);if(old){morph(old,n);n.remove()}}el[how](c)}
-else if(how==="swap"){const n=c.firstElementChild;if(n&&alike(el,n))morph(el,n);else el.replaceWith(c)}
-else morphIn(el,c)}
-function putAll(all){const fresh=all.map(t=>t.content.querySelector("[autofocus]")).find(Boolean);all.forEach(put);if(fresh){const el=fresh.isConnected?fresh:fresh.id&&document.getElementById(fresh.id);if(el)el.focus()}spySoon()}
-// A link, or a form that asks (method get). The newest wins. The address follows, unless `live-address="off"`; going back loads that page again.
-let asking;
-async function visit(el,url,how){if(asking)asking.abort();const mine=asking=new AbortController();el.setAttribute("aria-busy","true");
-try{const r=await fetch(url,{headers:{"x-live":"1"},credentials:"same-origin",signal:mine.signal}),all=pieces(await r.text());if(asking!==mine)return;
-if(!all.length){location.assign(url);return}
-if(el.getAttribute("live-address")!=="off"&&url!==location.href){history.replaceState({live:1},"");history[how]({live:1},"",url)}putAll(all)}
-catch(x){if(asking===mine)location.assign(url)}finally{el.removeAttribute("aria-busy")}}
-addEventListener("popstate",e=>{if(e.state&&e.state.live)location.reload()});
-document.addEventListener("click",e=>{const a=e.target&&e.target.closest&&e.target.closest('a[live="parts"]');
-if(!a||e.defaultPrevented||e.button||e.ctrlKey||e.metaKey||e.shiftKey||e.altKey||a.hasAttribute("download")||(a.target&&a.target!=="_self")||!same(a.href))return;
-e.preventDefault();visit(a,a.href,"pushState")});
-const asks=f=>f&&f.getAttribute("live")==="parts"&&(f.getAttribute("method")||"get").toLowerCase()==="get";
-function search(f,sub,how){const to=same(sub&&sub.hasAttribute("formaction")?sub.formAction:f.action);if(!to)return;const u=new URL(to);u.hash="";
-u.search=new URLSearchParams([...new FormData(f,sub||undefined)].filter(p=>typeof p[1]==="string"));visit(f,u.href,how)}
-document.addEventListener("input",e=>{const f=e.target&&e.target.form;if(asks(f)&&f.hasAttribute("live-auto")){clearTimeout(f.__asks);f.__asks=setTimeout(()=>{if(f.isConnected)search(f,null,"replaceState")},150)}});
-// `live-auto`: sent whenever one of its fields changes; what changes while it is being sent goes next.
-document.addEventListener("change",e=>{const f=e.target&&e.target.form;if(f&&f.hasAttribute("live")&&f.hasAttribute("live-auto")&&!asks(f))f.requestSubmit()});
-document.addEventListener("submit",async e=>{const f=e.target;if(!(f instanceof HTMLFormElement)||!f.hasAttribute("live"))return;e.preventDefault();if(asks(f)){clearTimeout(f.__asks);search(f,e.submitter,"pushState");return}
-const auto=f.hasAttribute("live-auto");if(f.__busy){f.__again=auto;return}f.__busy=true;let sent=false;
-const sub=e.submitter||null,attr=n=>sub&&sub.hasAttribute(n)?sub.getAttribute(n):f.getAttribute(n);
-const action=sub&&sub.hasAttribute("formaction")?sub.formAction:f.action,method=((sub&&sub.getAttribute("formmethod"))||f.getAttribute("method")||"post").toUpperCase();
-const mode=f.getAttribute("live")||"json",fd=new FormData(f,sub||undefined),headers={};let body;
-if(mode==="multipart")body=fd;else if(mode==="text"){const v=[...fd.values()].find(x=>typeof x==="string");body=v===undefined?"":v;headers["content-type"]="text/plain; charset=utf-8"}
-else if(mode==="parts"){headers["x-live"]="1";if((sub&&sub.getAttribute("formenctype")||f.enctype)==="multipart/form-data")body=fd;else body=new URLSearchParams([...fd].map(([k,v])=>[k,typeof v==="string"?v:v.name]))}
-else{const o={};for(const[k,v]of fd)if(typeof v==="string")o[k]=v===""?null:v;body=JSON.stringify({...o,...hashed(f)});headers["content-type"]="application/json"}
-const btns=[...f.querySelectorAll("button,input[type=submit]")];btns.forEach(b=>b.disabled=true);if(f.querySelector("[live-error]"))say(f,"");
-try{let r=await fetch(action,{method,headers,body,credentials:"same-origin"});let text=await r.text();
-if(mode==="parts"){const all=pieces(text);if(!all.length){if(!r.ok)say(f,/html/.test(r.headers.get("content-type"))?r.status+" "+r.statusText:why(text,r));else{sent=true;go(r.redirected?same(r.url):null)}return}
-const inside=all.some(t=>{const el=document.getElementById(t.getAttribute("live-to"));return el&&el.contains(f)});putAll(all);if(!r.ok)return;sent=true;
-if(!f.__again){if(auto&&!inside)keep(f);else f.reset()}shut(f);return}
-if(!r.ok){say(f,why(text,r));return}
-const pk=f.getAttribute("live-passkey");
-if(pk!==null){if(!window.PublicKeyCredential||!navigator.credentials){say(f,"this browser has no passkeys");return}
-const kind=/^(signup|create|register)$/.test(pk)?"create":"get";let answer;
-try{answer=await passkey(kind,JSON.parse(text))}catch(x){say(f,closed(x));return}
-const o=hashed(f);for(const[k,v]of fd)if(typeof v==="string"&&v!=="")o[k]=v;
-const finish=f.getAttribute("live-finish")||action.replace(/\/begin(?=$|\?)/,"/finish");
-r=await fetch(finish,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({...o,...answer}),credentials:"same-origin"});text=await r.text();
-if(!r.ok){say(f,why(text,r));return}
-const next=f.getAttribute("live-next");if(next!==null){const nu=same(next);if(!nu){say(f,"live-next is not on this site");return}let d={};try{d=JSON.parse(text)||{}}catch(x){}
-while(d.request&&d.done!==true){if(typeof d.message==="string")say(f,d.message);let more;
-try{more=await passkey("get",d.request)}catch(x){say(f,closed(x));return}
-r=await fetch(nu,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({...o,...more}),credentials:"same-origin"});text=await r.text();
-if(!r.ok){say(f,why(text,r));return}try{d=JSON.parse(text)||{}}catch(x){d={}}}
-if(d.done===false){say(f,typeof d.message==="string"?d.message:"not finished yet");return}}}
-sent=true;let data={};try{data=JSON.parse(text)||{}}catch(x){}
-const val=k=>data[k]==null?"":String(data[k]);
-// `live-show="id"`: that element shows what the server answered, each `live-value="key"` in it one value. For what is seen once and belongs in no address.
-const show=attr("live-show"),box=show&&document.getElementById(show);if(box){for(const el of box.querySelectorAll("[live-value]"))el.textContent=val(el.getAttribute("live-value"));box.hidden=false}
-// `live-refresh="id id"`: these parts load again (from their `live-src`) instead of the page.
-const after=sub&&["live-refresh","live-done","live-then"].some(n=>sub.hasAttribute(n))?sub:f,parts=after.getAttribute("live-refresh");if(parts!==null){if(auto)keep(f);else f.reset();shut(f);for(const id of parts.split(/\s+/)){const el=id&&document.getElementById(id);if(el&&el.hasAttribute("live-src"))refresh(el)}return}
-const done=after.getAttribute("live-done");if(done!==null){go(same(done));return}
-const then=after.getAttribute("live-then");if(box&&!then){f.reset();return}if(!then){location.reload();return}
-const whole=/^\{(\w+)\}$/.exec(then);
-go(same(whole?val(whole[1]):then.replace(/\{(\w+)\}/g,(_,k)=>encodeURIComponent(val(k)))))}
-catch(x){say(f,"could not reach the server")}finally{btns.forEach(b=>b.disabled=false);f.__busy=false;
-const again=f.__again;f.__again=false;if(auto&&!sent)f.reset();else if(again)f.requestSubmit()}});
-function app(root){if(root.__app)return;root.__app=1;let ws,v=0,delay=500,seq=0,acked=0;const timers=new Map(),lastN=new WeakMap();
-const at=p=>{let n=root;for(const i of p)n=n&&n.childNodes[i];return n};
-const sync=el=>{const t=el.tagName;if(el===document.activeElement&&(lastN.get(el)||0)>acked)return;if((t==="INPUT"||t==="TEXTAREA")&&el.type!=="checkbox"&&el.type!=="radio"&&el.hasAttribute("value"))el.value=el.getAttribute("value");if(t==="INPUT")el.checked=el.hasAttribute("checked");if(t==="OPTION")el.selected=el.hasAttribute("selected")};
-const build=x=>{if(typeof x==="string")return document.createTextNode(x);const el=document.createElement(x[0]);for(const[k,a]of x[1])el.setAttribute(k,a);for(const c of x[2])el.appendChild(build(c));sync(el);return el};
-const apply=ops=>{for(const o of ops){const n=at(o[1]);if(!n)return false;const k=o[0];
-if(k==="t"){if(n.nodeType!==3)return false;n.data=o[2];const p=n.parentNode;if(p&&p.tagName==="TEXTAREA"&&!(p===document.activeElement&&(lastN.get(p)||0)>acked))p.value=o[2]}
-else if(k==="r"){if(n===root)return false;n.replaceWith(build(o[2]))}
-else if(k==="a"){if(n.nodeType!==1||n===root)return false;if(o[3]===null)n.removeAttribute(o[2]);else n.setAttribute(o[2],o[3]);sync(n)}
-else if(k==="p")for(const c of o[2])n.appendChild(build(c));
-else if(k==="x"){while(n.childNodes.length>o[2])n.lastChild.remove()}
-else if(k==="k"){const old=[...n.childNodes];n.replaceChildren(...o[2].map(s=>typeof s==="number"?old[s]:build(s)))}else return false}return true};
-const note=t=>{let el=root.previousElementSibling;if(!el||!el.hasAttribute("live-note")){if(!t)return;el=document.createElement("p");el.className="live-error";el.setAttribute("live-note","");el.setAttribute("role","alert");root.before(el)}el.textContent=t;el.hidden=!t};
-const send=m=>{if(ws&&ws.readyState===1)ws.send(JSON.stringify(m))};
-const connect=()=>{const u=new URL(location.href);u.protocol=u.protocol==="https:"?"wss:":"ws:";u.hash="";ws=new WebSocket(u.href);
-ws.onopen=()=>{delay=500;root.removeAttribute("live-offline");note("")};
-ws.onmessage=e=>{let m;try{m=JSON.parse(e.data)}catch(x){return}
-if(typeof m.ack==="number")acked=m.ack;
-if(m.t==="full"){v=m.v;root.replaceChildren(...m.c.map(build));note("")}
-else if(m.t==="patch"){if(m.from!==v||!apply(m.ops)){send({t:"resync"});return}v=m.v;note("")}
-else if(m.t==="reload")location.reload();else if(m.t==="error")note(m.text)};
-ws.onclose=()=>{root.setAttribute("live-offline","");setTimeout(connect,delay);delay=Math.min(delay*2,10000)}};
-const fire=(e,el,name,id)=>{let x;
-if(name==="submit"||(name==="click"&&(el.tagName==="A"||el.tagName==="BUTTON")))e.preventDefault();
-if(name==="input"||name==="change")x=el.type==="checkbox"||el.type==="radio"?(el.checked?"true":"false"):String(el.value);
-else if(name==="keydown"||name==="keyup")x=e.key;
-else if(name==="submit"){x={};for(const[k,a]of new FormData(el,e.submitter||undefined))if(typeof a==="string")x[k]=a}
-const m={t:"ev",v,id:+id,n:++seq};if(x!==undefined)m.x=x;lastN.set(el,seq);const d=+(el.getAttribute("live-debounce")||0);
-if(d>0){clearTimeout(timers.get(el));timers.set(el,setTimeout(()=>send(m),d))}else send(m)};
-const still=new Set(["focus","blur","mouseenter","mouseleave"]);
-for(const name of["click","dblclick","focus","blur","mouseenter","mouseleave","input","change","keydown","keyup","submit"])root.addEventListener(name,e=>{let el=e.target;
-while(el&&el!==root){if(el.nodeType===1){const on=" "+(el.getAttribute("live-on")||"")+" ",i=on.indexOf(" "+name+":");if(i>=0){fire(e,el,name,on.slice(i+name.length+2,on.indexOf(" ",i+1)));return}}if(still.has(name))return;el=el.parentNode}},true);
-connect()}
-const scanApps=()=>document.querySelectorAll("[live-app]").forEach(app);
-function begin(){scan();scanApps();document.querySelectorAll("[live-spy] [aria-current=page]").forEach(inView)}
-if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",begin);else begin()
-new MutationObserver(scan).observe(document.documentElement,{childList:true,subtree:true});
-})();
+(()=>{"use strict";let B3=class{constructor($,a){this.$=$;this.a=a} },
+Ag=($,...a)=>new B3($,a),
+B4=x=>x instanceof B3&&x.$===0,
+Aa=x=>x==null||B4(x)?Ag(0,x):x,
+R=x=>B4(x)?x.a[0]:x,
+C3=b=>{if(b!==BigInt.asIntN(64,b))throw Error("Int overflow");const n=Number(b);return Number.isSafeInteger(n)?n:b},
+B5=(a,b,fast,slow)=>{if(typeof a=="number"&&typeof b=="number"){const n=fast(a,b);if(Number.isSafeInteger(n))return n+0}return C3(slow(BigInt(a),BigInt(b)))},
+Av=(a,b)=>B5(a,b,(x,y)=>x+y,(x,y)=>x+y),
+Ah=(a,b)=>B5(a,b,(x,y)=>x-y,(x,y)=>x-y),
+Bi=(a,b)=>B5(a,b,(x,y)=>x*y,(x,y)=>x*y),
+El=(a,b)=>{if(typeof a!="string"||!/[\ud800-\uffff]/.test(a+b))return a<b;const x=[...a],y=[...b],i=x.findIndex((c,k)=>c!==y[k]);return i<0?x.length<y.length:i<y.length&&x[i].codePointAt(0)<y[i].codePointAt(0)},
+Bj=(a,b)=>El(b,a),
+Ab=/[^\0-\u02ff\u0370-\u0373\u0375-\u037d\u037f-\u0386\u0388-\u0482\u2010-\u2027\u2030-\u205e\u2070-\u20cf\u2100-\u2125\u2127-\u2129\u212c-\u2328\u232b-\u2adb\u2add-\u2bff\u3001-\u3029\u4e00-\u9fff]/,
+Bk={segment:s=>(Bk.made??=new Intl.Segmenter("en",{granularity:"grapheme"})).segment(s)},
+Al=s=>Ab.test(s)?[...Bk.segment(s)].flatMap(x=>x.segment==="\r\n"?["\r","\n"]:x.segment):s.split(""),
+Ac=(a,b)=>Ab.test(b)?(a+b).normalize("NFC"):a+b,
+A5=(xs,by)=>xs.join(by).normalize("NFC"),
+Ai=s=>Ab.test(s)?Al(s).length:s.length,
+B6=(s,from,to)=>{from=Math.max(0,Number(from));to=Math.max(from,Number(to));return Ab.test(s)?Al(s).slice(from,to).join(""):s.slice(from,to)},
+Ad=(s,by)=>{if(!Ab.test(s+by))return s.split(by);const x=Al(s),y=Al(by),out=[];if(!y.length)return x;let from=0;for(let i=0;i+y.length<=x.length;)if(y.every((c,k)=>c===x[i+k])){out.push(x.slice(from,i).join(""));from=i+=y.length}else i++;out.push(x.slice(from).join(""));return out},
+C4=(s,part)=>s.includes(part)&&(!part||!Ab.test(s+part)||Ad(s,part).length>1),
+B7=(s,part)=>s.startsWith(part)&&(!part||!Ab.test(s+part)||Ad(s,part)[0]===""),
+B8=s=>{if(!Ab.test(s))return s.trim();const x=Al(s),ink=c=>c.trim();return x.slice(x.findIndex(ink),x.findLastIndex(ink)+1).join("")},
+Em=s=>s.toLowerCase().normalize("NFC"),
+En=s=>s.toUpperCase().normalize("NFC"),
+B9=s=>{s=B8(s);if(!/^-?\d+$/.test(s))return null;const b=BigInt(s);return b===BigInt.asIntN(64,b)?C3(b):null},
+A6=(xs,i)=>i>=0&&i<xs.length?Aa(xs[i]):null,
+Bl=(from,to)=>{const out=[];for(let i=from;i<to;i=Av(i,1))out.push(i);return out},
+F=(o,f)=>o==null?o:f(R(o)),
+Bm=(o,f)=>o==null?o:Aa(f(R(o))),
+Am=(o,other)=>o==null?other:R(o),
+C5=j=>typeof j=="object"&&j!==null&&!Array.isArray(j),
+Eo=x=>{const b=BigInt(x);return Number.isSafeInteger(Number(b))||b!==BigInt.asIntN(64,b)&&b!==BigInt.asUintN(64,b)?Number(x):b},
+Ep=t=>{const ts=t.match(/"(?:[^"\\]|\\.)*"|[-\w.+]+|[^\s,:]/g);let i=0;const next=()=>{const x=ts[i++],out=[];if(x==="["){while(ts[i]!=="]")out.push(next());i++;return out}if(x==="{"){while(ts[i]!=="}")out.push([next(),next()]);i++;return Object.fromEntries(out)}const j=/^-?\d+$/.test(x)?Eo(x):JSON.parse(x);if(j===1/0||j===-1/0)throw j;return j};return next()},
+Aw=t=>{try{const j=JSON.parse(t);return Aa(/\d{16}|[eE]\+?\d{3}/.test(t)?Ep(t):j)}catch{return null} },
+Ax=j=>{try{return JSON.stringify(j)}catch{}return typeof j=="bigint"?String(j):Array.isArray(j)?"["+j.map(Ax).join()+"]":"{"+Object.entries(j).map(([k,x])=>JSON.stringify(k)+":"+Ax(x)).join()+"}"},
+Ae=(j,key)=>C5(j)&&Object.hasOwn(j,key)?Aa(j[key]):null,
+Ay=(j,i)=>Array.isArray(j)?A6(j,i):null,
+Eq=j=>C5(j)?Object.keys(j):[],
+Bn=j=>Array.isArray(j)?j:null,
+A7=j=>typeof j=="string"?j:null,
+Bo=j=>Number.isSafeInteger(j)||typeof j=="bigint"&&j===BigInt.asIntN(64,j)?j:null,
+Er=j=>typeof j=="boolean"?j:null,
+Az=(keys,values)=>Object.fromEntries(keys.map((k,i)=>[k,values[i]])),
+J=x=>{if(x==null)return null;if(Array.isArray(x))return x.map(J);if(typeof x!="object")return x;if(x instanceof B3){if(B4(x))return J(R(x));throw Error("not JSON")}return Object.fromEntries(Object.entries(x).map(([k,y])=>[k,J(y)]))},
+K=document,
+I=t=>{t=String(t??'');return Ab.test(t)?t.toWellFormed().normalize('NFC'):t},
+C6=t=>t==null?null:I(t),
+Bp=x=>Math.round(Number(x)||0),
+Ca=0,
+C7=0,
+A8=false,
+Bq=[],
+Cb=[],
+Es=e=>{Bq.push(e);if(A8)return;A8=true;try{while(Bq.length||Cb.length)if(Bq.length){const x=Bq.shift();try{Ca=C7(Ca,x)}catch(y){console.error(y)} }else{A8=false;Cb.shift()();A8=true} }finally{A8=false}},
+L=(name,Bj)=>Es({name,id:0,target:null,by:null,key:'',detail:'',held:[],...Bj}),
+Cc=(name,e)=>L(name,{e,target:e.target?.nodeType?e.target.nodeType===1?e.target:e.target.parentElement:null,by:e.submitter,key:I(e.key),held:[e.ctrlKey&&'ctrl',e.metaKey&&'meta',e.shiftKey&&'shift',e.altKey&&'alt',e.isComposing&&'composing',!e.button&&'main',e.state?.live&&'live']}),
+Et=e=>e.name,
+Eu=e=>e.id,
+Ev=e=>e.target,
+C8=e=>e.by,
+A0=e=>e.key,
+M=(e,what)=>e.held.includes(what),
+Cd=e=>e.detail,
+C9=e=>e.answer,
+Da=e=>!!e.e?.defaultPrevented,
+Aj=e=>e.e?.preventDefault(),
+Ew=(n,name)=>n.addEventListener(name,e=>Cc('app:'+name,e),true),
+N=new Map(),
+Ce=0,
+Br=start=>{const id=++Ce;start(Bj=>{if(N.delete(id))L('done',{id,...Bj})},id);return id},
+Cf=ms=>Br((done,id)=>{const t=setTimeout(()=>done({}),ms);N.set(id,()=>clearTimeout(t))}),
+Ex=id=>{const j=N.get(id);N.delete(id);j?.()},
+Ey=id=>N.get(id)?.(),
+Ez=()=>{requestAnimationFrame(()=>L('frame'))},
+Db=l=>new URLSearchParams(l.map(x=>[x.name,x.value])),
+E0=l=>Db(l).toString(),
+E1=(t,k)=>C6(new URLSearchParams(t).get(k)),
+E2={arrived:false,ok:false,status:'',moved:false,url:'',kind:'',live:'',text:'',html:''},
+E3=async r=>{const html=await r.text();return{arrived:true,ok:r.ok,status:I(r.status+' '+r.statusText),moved:!!r.redirected,url:I(r.url),kind:I(r.headers.get('content-type')),live:I(r.headers.get('x-live')),text:I(html),html}},
+Dc=r=>Br((done,id)=>{const c=new AbortController(),[x,by]=r.body.a,kind=r.body.$,body=kind==='Nothing'?undefined:kind==='Words'?x:kind==='Params'?Db(x):new FormData(x,by);N.set(id,()=>c.abort());fetch(r.url,{method:r.method,headers:r.headers.map(x=>[x.name,x.value]),body,credentials:'same-origin',signal:c.signal}).then(E3).catch(()=>E2).then(answer=>done({answer}))}),
+E4=u=>{const id=++Ce,s=new EventSource(u);N.set(id,s);s.onmessage=e=>L('heard',{id,key:'message',detail:I(e.lastEventId)});return id},
+E5=(id,topic)=>N.get(id).addEventListener(topic,e=>L('heard',{id,key:topic,detail:I(e.lastEventId)})),
+E6=u=>{const id=++Ce,s=new WebSocket(u);N.set(id,s);s.onopen=()=>L('opened',{id});s.onmessage=e=>L('told',{id,detail:I(e.data)});s.onclose=()=>{N.delete(id);L('closed',{id})};return id},
+Cg=(id,t)=>{const s=N.get(id);if(s?.readyState===1)s.send(t)},
+An=(n,k,allowed)=>{if(!allowed.test(k))throw Error(k);return n[k]},
+A9=f=>(...a)=>{try{f(...a)}catch(y){console.error(y)} },
+H=(n,q)=>[...(n??K).querySelectorAll(q)],
+Ba=(n,q)=>n.closest?.(q),
+X=id=>K.getElementById(id),
+E=(n,k)=>An(n,k,/^(parentElement|firstChild|firstElementChild|nextSibling|nextElementSibling|previousElementSibling|content|form)$/),
+S=(n,k)=>[...An(n,k,/^(children|childNodes|elements|options)$/)??[]],
+Ch=()=>K.activeElement,
+O=(a,b)=>a===b,
+Ci=(a,b)=>a.contains(b),
+A=(n,k)=>C6(n.getAttribute?.(k)),
+Dd=n=>[...n.attributes].map(x=>({name:x.name,value:I(x.value)})),
+B=(n,k)=>I(An(n,k,/^(nodeName|textContent|data|value|defaultValue|type|name|href|target|action|formAction|enctype)$/)),
+P=(n,k)=>!!An(n,k,/^(isConnected|isContentEditable|attributes|checked|defaultChecked|selected|defaultSelected)$/),
+De=(n,k)=>Bp(An(n,k,/^(scroll|client)Height$/)),
+Cj=n=>{const b=n.getBoundingClientRect();return{top:Bp(b.top),bottom:Bp(b.bottom)}},
+E7=(n,k)=>I(getComputedStyle(n)[k]),
+Df=l=>l.map(([name,value])=>({name:I(name),value:I(value)})),
+Bs=(f,by)=>Df([...new FormData(f,by)].filter(x=>typeof x[1]==='string')),
+E8=(f,by)=>Df([...new FormData(f,by)].map(([k,v])=>[k,v.name??v])),
+T=A9((n,k,v)=>n.setAttribute(k,v)),
+Ao=(n,k)=>n.removeAttribute(k),
+U=A9((n,k,v)=>{An(n,k,/^(textContent|data|value|defaultValue)$/);n[k]=v}),
+V=(n,k,v)=>{An(n,k,/^(hidden|disabled|checked|defaultChecked|selected|defaultSelected)$/);n[k]=v},
+Dg=(n,px)=>{n.scrollTop+=px},
+Dh=t=>K.createElement(t),
+E9=t=>K.createTextNode(t),
+Fa=()=>K.createComment(''),
+Q=A9((p,n,before)=>p.insertBefore(n,before)),
+Bb=A9((n,by)=>n.replaceWith(by)),
+Ap=n=>n.remove(),
+Di=(n,t)=>{n.innerHTML=t},
+Dj=t=>{const x=K.createElement('template');x.innerHTML=t;return x.content},
+Fb=(t,Bk)=>t.toLowerCase().includes(Bk),
+G=(n,what)=>{if(/^(click|requestSubmit)$/.test(what))Cb.push(()=>n[what]());else if(what==='focusStill')n.focus({preventScroll:true});else if(what==='selectAll')getSelection().selectAllChildren(n);else if(/^(focus|blur|select|reset|close|hidePopover)$/.test(what))try{n[what]()}catch{} },
+Ck=new WeakMap(),
+Y=(n,k)=>Ck.get(n)?.[k]??0,
+Z=(n,k,v)=>{Ck.set(n,{...Ck.get(n),[k]:v})},
+Cl=0,
+Cm=(n,on)=>{Cl||=new IntersectionObserver(es=>es.forEach(x=>{if(x.isIntersecting)L('seen',{target:x.target})}),{rootMargin:'1000px 0px'});on?Cl.observe(n):Cl.unobserve(n)},
+Dk=u=>({href:u.href,origin:u.origin,path:u.pathname,search:u.search,hash:u.hash.slice(1)}),
+Bc=()=>Dk(location),
+Fc=u=>{try{return Dk(new URL(u,location.href))}catch{return null} },
+Aq=A9((how,u)=>{if(how==='reload')location.reload();else if(how==='assign')location.assign(u);else if(how==='hash')location.hash=u;else if(how==='push')history.pushState({live:1},'',u);else history.replaceState({live:1},'',u||undefined)}),
+Fd=()=>K.hidden,
+Dl=()=>Bp(innerHeight),
+Fe=encodeURIComponent,
+Ff=t=>{try{return I(decodeURIComponent(t))}catch{return''} },
+Fg=t=>Br((done,id)=>{N.set(id,()=>{});(async()=>navigator.clipboard.writeText(t))().then(()=>done({held:['ok']}),()=>done({}))}),
+Dm=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,''),
+Bt=t=>Uint8Array.from(atob(String(t).replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0)),
+Fh=l=>(l||[]).map(c=>typeof c==='string'?{type:'public-key',id:Bt(c)}:{...c,id:Bt(c.id)}),
+Fi=async(kind,options)=>{const o=JSON.parse(options),k=o.publicKey||o,make=kind==='create',list=make?'excludeCredentials':'allowCredentials',publicKey={...k,challenge:Bt(k.challenge),[list]:Fh(k[list])};if(make)publicKey.user={...k.user,id:Bt(k.user.id)};const c=await navigator.credentials[kind]({publicKey}),said={credentialId:Dm(c.rawId)};for(const n of make?['attestationObject','clientDataJSON']:['authenticatorData','clientDataJSON','signature'])said[n]=Dm(c.response[n]);return{[make?'registration':'assertion']:said}},
+Fj=()=>!!(window.PublicKeyCredential&&navigator.credentials),
+Fk=(kind,o)=>Br((done,id)=>{N.set(id,()=>{});Fi(kind,o).then(x=>done({detail:JSON.stringify(x)}),x=>done({key:I(x?.name)}))}),
+Fl=(first,next)=>{Ca=first();C7=next;for(const name of['click','reset','keydown','input','change','submit'])K.addEventListener(name,e=>Cc(name,e));K.addEventListener('visibilitychange',()=>{if(!K.hidden)L('shown')});addEventListener('focus',()=>L('back'));addEventListener('scroll',()=>L('scroll'),{passive:true});addEventListener('popstate',e=>Cc('popstate',e));const start=()=>L('begin');if(K.readyState==='loading')K.addEventListener('DOMContentLoaded',start);else start();new MutationObserver(()=>L('changed')).observe(K.documentElement,{childList:true,subtree:true})},
+Fm=(a,b)=>{let c=C(b,"live-events",""),d;{let e=B2(C(b,"live-topic",""));d=e.length==0?["message"]:e}let e=D6(a.streams,a=>a.url==c)?a:{...a,streams:[...a.streams,{id:E4(c),parts:[],timer:0,topics:[],url:c}]};return{...e,streams:e.streams.map(a=>{if(a.url!=c)return a;D(d,b=>{if(!(b=="message"||a.topics.includes(b)))E5(a.id,b)});return{...a,parts:[...a.parts,b],topics:[...a.topics,...d]}})}},
+Dn=a=>{let b=Ad(C(a,"live-when","")," ");if(b.length==2&&b[0]=="every"){let c=b[1]??"";return Ek(c,"s")?Bx(0,B9(B6(c,0,Ah(Ai(c),1)))??0):0}return 0},
+Do=(a,b,c,d)=>{let e=Ar(D0(b,c));return e!=null?Du(a,b,Ea(e,Bs(b,c)),d):a},
+Bu=a=>{let b=F(Aw(a.text),a=>Bh([F(Ae(a,"error"),a=>Ak(a,"message")),Ak(a,"error"),Ak(a,"error_description"),Ak(a,"message")],a=>a)[0]);return b!=null?b:B8(a.text)==""?a.status:B8(a.text)},
+Cn=a=>P(a,"isContentEditable")||["INPUT","TEXTAREA","SELECT"].includes(B(a,"nodeName")),
+Co=a=>{let b=a.reduce((a,b)=>D6(a,a=>a.first==b.first)?a.map(a=>a.first==b.first?b:a):[...a,b],[]);return Ax(Az(b.map(a=>a.first),b.map(a=>a.second)))},
+Cp=(a,b)=>Bg(a.apps,a=>a.socket==b),
+Ak=(a,b)=>{let c=F(Ae(a,b),A7);return c==""?null:c},
+Fn=a=>{let b;{let c=A0(a);b=c=="ArrowDown"?1:c=="ArrowUp"?-1:c=="Escape"?0:2}let c=Ch();return c!=null&&b!=2&&Eb(H(null,"form[live-into]"),d=>{let e=Ds(d);if(e==null)return false;let f=[...Fr(H(d,"input:not([type=hidden])"),1),...H(e,"a[href]")],g=Fp(Bl(0,f.length),f).reduce((a,b)=>a<0&&O(b.second,c)?b.first:a,-1);if(g<0)return false;if(b==0)G(c,"blur");else{Aj(a);let h=f[Bx(0,A4(Av(g,b),Ah(f.length,1)))];if(h!=null)G(h,"focus")}return true})},
+Dp=(a,b)=>({body:Ag("Words",b),headers:[{name:"content-type",value:"application/json"}],method:"POST",url:a}),
+Dq=a=>({value:B(a,"defaultValue"),on:P(a,"defaultChecked"),picked:P(a,"defaultSelected")}),
+Dr=(a,b)=>{if(!Ei(a,b)){let c=B(b,"nodeName"),d=B(b,"type");if((c=="INPUT"||c=="TEXTAREA")&&d!="checkbox"&&d!="radio"){let e=A(b,"value");if(e!=null)U(b,"value",e)}if(c=="INPUT")V(b,"checked",A(b,"checked")!=null);if(c=="OPTION")V(b,"selected",A(b,"selected")!=null)}},
+W=(a,b,c)=>{C0(b.form,c);return A3(a,b,false)},
+Ds=a=>{let b=A(a,"live-into");return b==""?null:b!=null?X(b):null},
+Dt=a=>{let b=Dh("p");T(b,"class","live-error");T(b,a,"");T(b,"role","alert");return b},
+Bv=(a,b,c)=>Au(a,Cf(b),(a,b)=>c(a)),
+Fo=()=>({apps:[],moved:[],onFocus:[],onShow:[],spying:false,streams:[],visiting:0,waits:[]}),
+Af=(a,b)=>({...a,apps:a.apps.map(a=>O(b.root,a.root)?b:a)}),
+Fp=(a,b)=>Bl(0,A4(a.length,b.length)).reduce((c,d)=>{let e=A6(a,d);if(e!=null){let f=A6(b,d);return f!=null?(c.push({first:R(e),second:R(f)}),c):c}return c},[]),
+Du=(a,b,c,d)=>{Ey(a.visiting);T(b,"aria-busy","true");let e=Dc(By(c));return Au({...a,visiting:e},e,(a,f)=>{let g=C9(f),h=a.visiting==e,i=h&&g.arrived?D3(g.html):[],j;if(!h)j=a;else if(i.length==0){Aq("assign",c);j=a}else{if(C(b,"live-address","")!="off"&&c!=Bc().href){Aq("stay","");Aq(d,c)}j=D7(a,i)}Ao(b,"aria-busy");return j})},
+Dv=a=>{let b=Ad(a,"}"),c=b[0]??"";return b.length<2||c==""||!Fu(Al(c),a=>C4("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_",a))?null:A1(c,A5(Be(b,1),"}"))},
+D=(a,b)=>a.reduce((a,c)=>b(c),void 0),
+Fq=a=>{for(;;){let b=E(a,"parentElement");if(b==null)return null;if(B(b,"nodeName")=="BODY")return null;if(De(b,"scrollHeight")>De(b,"clientHeight")&&["auto","scroll"].includes(E7(b,"overflowY")))return b;a=b;continue}},
+Bd=(a,b)=>{let c=A7(b);if(c!=null)return E9(c);let d=Dh(As(b,0));D(Bw(b,1),a=>T(d,As(a,0),As(a,1)));D(Bw(b,2),b=>Q(d,Bd(a,b),null));Dr(a,d);return d},
+Dw=a=>{let b=Ba(a,"dialog[open],[popover]");if(b!=null)G(b,B(b,"nodeName")=="DIALOG"?"close":"hidePopover")},
+Dx=(a,b,c,d,e)=>{let f=Am(Aw(e),Az([],[])),g=F(Ae(f,"done"),Er),h=Ae(f,"request");if(h!=null){let i=R(h);if(g==true||i===null)return B1(a,b,e,C2(b));{let j=Ak(f,"message");if(j!=null)C0(b.form,j)}return Ef(a,b,"get",Ax(i),d,(a,e)=>A2(a,Dp(c,e),(a,e)=>!e.arrived?W(a,b,"could not reach the server"):!e.ok?W(a,b,Bu(e)):Dx(a,b,c,d,e.text)))}return g==false?W(a,b,Ak(f,"message")??"not finished yet"):B1(a,b,e,C2(b))},
+Dy=(a,b)=>a.moved.filter(a=>O(a.form,b))[0],
+Dz=(a,b,c)=>{if(!P(b,"isConnected"))return c(a,true);T(b,"aria-busy","true");return A2(a,By(C(b,"live-src","")),(a,d)=>{if(d.ok)Di(b,d.html);Ao(b,"aria-busy");return c(Bf(a),d.arrived)})},
+C=(a,b,c)=>A(a,b)??c,
+Bw=(a,b)=>F(Ay(a,b),Bn)??[],
+Fr=(a,b)=>Bl(0,A4(b,a.length)).reduce((b,c)=>Bm(A6(a,c),a=>[...b,a])??b,[]),
+D0=(a,b)=>b!=null?A(b,"formaction")!=null?B(b,"formAction"):B(a,"action"):B(a,"action"),
+Cq=(a,b,c)=>{let d=P(b,"isConnected")?Dn(b):0,e={go:a=>Cq(a,b,c)};if(d==0){Z(b,"every",0);return a}return Fd()?{...a,onShow:[...a.onShow,e]}:A2(a,By(C(b,"live-src","")),(a,e)=>{if(e.ok&&!e.moved){Cv(b,Dj(e.html));let f=Bf(a);return e.live=="last"?{...f,onFocus:[...f.onFocus,{go:a=>Cq(a,b,d)}]}:Cr(f,b,d)}return Cr(a,b,Bx(d,A4(Bi(c,2),60)))})},
+Cr=(a,b,c)=>Bv(a,Bi(c,1000),a=>Cq(a,b,c)),
+D1=a=>{let b=Bc().hash;return Bh(B2(C(a,"live-hash","")),a=>Bm(E1(b,a),b=>A1(a,J(b))))},
+D2=(a,b)=>B(a,"nodeName")==B(b,"nodeName")&&C(a,"id","")==C(b,"id",""),
+A1=(a,b)=>({first:a,second:b}),
+Cs=(a,b)=>{let c=Ae(a,b);if(c==null)return"";let d=R(c);if(d===null)return"";let e=A7(d);return e!=null?e:Ax(d)},
+D3=a=>Fb(a,"\u003ctemplate")?H(Dj(a),"template[live-to]"):[],
+Fs=(a,b)=>{let c=(Bn(Am(Ay(b,1),b))??[]).reduce((a,b)=>F(a,a=>S(a,"childNodes")[Am(Bo(b),-1)]),a.root);if(c==null)return false;let d=P(c,"attributes"),e=O(c,a.root),f=As(b,0);if(f=="t"){if(d)return false;let g=As(b,2);U(c,"data",g);{let h=E(c,"parentElement");if(h!=null)if(B(h,"nodeName")=="TEXTAREA"&&!Ei(a,h))U(h,"value",g)}return true}if(f=="r"){if(e)return false;Bb(c,Bd(a,Am(Ay(b,2),b)));return true}if(f=="a"){if(!d||e)return false;{let g=F(Ay(b,3),A7);if(g!=null)T(c,As(b,2),g);else Ao(c,As(b,2))}Dr(a,c);return true}if(f=="p"){D(Bw(b,2),b=>Q(c,Bd(a,b),null));return true}if(f=="x"){D(Be(S(c,"childNodes"),F(Ay(b,2),Bo)??0),Ap);return true}if(f=="k"){let g=S(c,"childNodes"),h=Bh(Bw(b,2),b=>{let c=Bo(b);return c!=null?g[c]:Bd(a,b)});D(g,Ap);D(h,a=>Q(c,a,null));return true}return false},
+Ct=(a,b)=>{Ex(b);return{...a,waits:a.waits.filter(a=>a.id!=b)}},
+Ar=a=>{let b=Fc(a);return b!=null?b.origin==Bc().origin&&B7(b.href,b.origin+"/")?b:null:null},
+D4=a=>{let b=Ad(a,"?"),c=b[0]??"";return Ek(c,"/begin")?A5([...[B6(c,0,Ah(Ai(c),5))+"finish"],...Be(b,1)],"?"):a},
+D5=a=>{let b=C1("[live-src][live-events]","events").reduce(Fm,a);D(C1("[live-src][live-when=seen]","seen"),a=>Cm(a,true));return Bf(H(null,"[live-src][live-when^=\"every \"]").reduce((a,b)=>{let c=Dn(b);if(c==0||Y(b,"every")==1)return a;Z(b,"every",1);return Cr(a,b,c)},b))},
+Bx=(a,b)=>a>b?a:b,
+Cu=(a,b)=>{if(!P(a,"attributes")){if(B(a,"data")!=B(b,"data"))U(a,"data",B(b,"data"))}else{let c=["INPUT","TEXTAREA","OPTION"].includes(B(a,"nodeName")),d=c&&D9(a)&&Cn(a),e=c?Dq(a):{on:false,picked:false,value:""};D(Dd(a),c=>{if(!(c.name=="open"||A(b,c.name)!=null))Ao(a,c.name)});D(Dd(b),b=>{if(!(b.name=="open"||A(a,b.name)==b.value))T(a,b.name,b.value)});Cv(a,b);if(c){let f=Dq(a);if(f.value!=e.value&&!d)U(a,"value",f.value);if(f.on!=e.on)V(a,"checked",f.on);if(f.picked!=e.picked)V(a,"selected",f.picked)}}},
+Cv=(a,b)=>{let c=S(a,"children").map(a=>A1(C(a,"id",""),a)).filter(a=>a.first!=""),d=S(b,"children").map(a=>C(a,"id","")).filter(a=>a!="");Fy(S(b,"childNodes").reduce((b,e)=>{let f=C(e,"id",""),g=f!=""&&b!=null&&A(b,"id")==f,h=g?b:Fx(b,d),i=f==""||g?h:c.reduce((a,b)=>b.first==f?b.second:a,null);if(i!=null){if(D2(i,e)){let j;if(h!=null){if(O(h,i))j=E(h,"nextSibling");else{Q(a,i,h);j=h}}else{Q(a,i,null);j=null}Cu(i,e);return j}Q(a,e,h);return h}Q(a,e,h);return h},E(a,"firstChild")))},
+Ft=(a,b)=>{let c=X(Ff(Bz(C(b,"href",""),"#")));return c==null?a:a.last!=null&&O(a.last,c)?a:{last:c,on:Bi(Cj(c).top,4)<Dl()?b:a.on}},
+D6=(a,b)=>a.reduce((a,c)=>a||b(c),false),
+Fu=(a,b)=>a.reduce((a,c)=>a&&b(c),true),
+D7=(a,b)=>{let c=Bh(b,a=>{let b=E(a,"content");return b!=null?H(b,"[autofocus]")[0]:null})[0];D(b,Fz);if(c!=null)if(P(c,"isConnected"))G(c,"focus");else{let d=X(C(c,"id",""));if(d!=null)G(d,"focus")}return Bf(a)},
+D8=a=>{let b=Fq(a);if(b!=null){let c=Cj(a),d=Cj(b),e=A4(d.bottom,Dl());if(c.top<Av(d.top,40))Dg(b,Ah(Ah(c.top,d.top),40));else if(c.bottom>Ah(e,40))Dg(b,Av(Ah(c.bottom,e),40))}},
+Fv=a=>a=="NotAllowedError"?"the passkey prompt was closed":a=="InvalidStateError"?"that passkey is already on this account":"the passkey did not answer",
+Be=(a,b)=>Bl(Bx(b,0),a.length).reduce((b,c)=>Bm(A6(a,c),a=>[...b,a])??b,[]),
+By=a=>({body:Ag("Nothing"),headers:[{name:"x-live",value:"1"}],method:"GET",url:a}),
+Bf=a=>{if(a.spying)return a;Ez();return{...a,spying:true}},
+D9=a=>{let b=Ch();return b!=null&&O(b,a)},
+Fw=(a,b)=>{let c=Et(b),d=Eu(b);if(c=="done"){let e=Bg(a.waits,a=>a.id==d);return e!=null?e.go({...a,waits:a.waits.filter(a=>a.id!=d)},b):a}if(c=="frame"){{let e=H(null,"[live-spy]")[0];if(e!=null){let f=H(e,"a[href^=\"#\"]").reduce(Ft,{last:null,on:null}).on,g=H(e,"[aria-current=location]")[0];if(!(g!=null?f!=null&&O(g,f):f==null)){if(g!=null)Ao(g,"aria-current");if(f!=null){T(f,"aria-current","location");D8(f)}}}}return{...a,spying:false}}if(c=="begin"){let e=D5(a),f=C1("[live-app]","app").reduce((a,b)=>{D(["click","dblclick","focus","blur","mouseenter","mouseleave","input","change","keydown","keyup","submit"],a=>Ew(b,a));return{...a,apps:[...a.apps,{delay:500,root:b,seen:0,sent:0,socket:Eh(),version:0}]}},e);D(H(null,"[live-spy] [aria-current=page]"),D8);return f}if(c=="changed")return D5(a);if(c=="heard"){let e=A0(b),f=Cd(b),g=Ad(f,"\u0040")[0]??"",h=Bg(a.streams,a=>a.id==d);if(h==null)return a;if(e=="message"&&!h.topics.includes("message")&&!h.topics.includes(g))return a;let i=Ct(a,h.timer),j=Cf(100);return Au({...i,streams:i.streams.map(a=>a.id==d?{...a,timer:j}:a)},j,(a,b)=>Cy(a,Bm(Bg(a.streams,a=>a.id==d),a=>a.parts)??[]))}if(c=="opened"){let e=Cp(a,d);if(e!=null){Ao(e.root,"live-offline");B0(e.root,"");return Af(a,{...e,delay:500})}return a}if(c=="told"){let e=Cp(a,d);if(e!=null){let f=Am(Aw(Cd(b)),Az([],[])),g=a=>F(Ae(f,a),Bo),h={...e,seen:g("ack")??e.seen},i=g("v")??h.version,j=Ak(f,"t")??"";if(j=="full"){D(S(h.root,"childNodes"),Ap);D(F(Ae(f,"c"),Bn)??[],a=>Q(h.root,Bd(h,a),null));B0(h.root,"");return Af(a,{...h,version:i})}if(j=="patch"){let k=F(Ae(f,"ops"),Bn)??[];if(g("from")==h.version&&k.reduce((a,b)=>a&&Fs(h,b),true)){B0(h.root,"");return Af(a,{...h,version:i})}Cg(h.socket,"{\"t\":\"resync\"}");return Af(a,h)}if(j=="reload"){At(null);return a}if(j=="error"){B0(h.root,Ak(f,"text")??"");return Af(a,h)}return Af(a,h)}return a}if(c=="closed"){let e=Cp(a,d);if(e!=null){T(e.root,"live-offline","");return Bv(Af(a,{...e,delay:A4(Bi(e.delay,2),10000)}),e.delay,a=>{let b=a.apps.filter(a=>O(e.root,a.root))[0];return b!=null?Af(a,{...b,socket:Eh()}):a})}return a}if(c=="scroll")return Bf(a);if(c=="back"){let e=a=>{let b=Ch();return b!=null&&Cn(b)&&Ci(a,b)},f=Cy(a,H(null,"[live-src][live-when=back]").filter(a=>!e(a)));return f.onFocus.reduce((a,b)=>{return b.go(a)},{...f,onFocus:[]})}if(c=="shown")return a.onShow.reduce((a,b)=>{return b.go(a)},{...a,onShow:[]});if(c=="popstate"){if(M(b,"live"))At(null);return a}let e=Ev(b);if(e==null)return a;if(c=="seen"){Cm(e,false);return Dz(a,e,(a,b)=>b?a:Bv(a,3000,a=>{if(P(e,"isConnected"))Cm(e,true);return a}))}if(c=="reset")return Cx(a,e);if(c=="submit"){if(A(e,"live")!=null){Aj(b);let f=C8(b),g=A(e,"live-auto")!=null;if(Cw(e))return Do(Ct(a,Y(e,"asks")),e,f,"push");if(Y(e,"busy")==1){Z(e,"again",g?1:0);return a}Z(e,"busy",1);let h=a=>{let b=F(f,b=>A(b,a));return b!=null?b:A(e,a)},i=En((()=>{let i=F(f,a=>A(a,"formmethod"));return i==""?C(e,"method","post"):i!=null?i:C(e,"method","post")})()),j;{let k=C(e,"live","");j=k==""?"json":k}let k=Bs(e,f),l=a=>[{name:"content-type",value:a}],m=(a,b)=>({body:b,headers:a,method:i,url:D0(e,f)}),n;if(j=="multipart")n=m([],Ag("Files",e,f));else if(j=="text")n=m(l("text/plain; charset=utf-8"),Ag("Words",(()=>{let o=k[0];return o!=null?o.value:""})()));else if(j=="parts"){let o;{let p=F(f,a=>A(a,"formenctype"));o=p==""?B(e,"enctype"):p!=null?p:B(e,"enctype")}n=m([{name:"x-live",value:"1"}],o=="multipart/form-data"?Ag("Files",e,f):Ag("Params",E8(e,f)))}else n=m(l("application/json"),Ag("Words",Co([...k.map(a=>A1(a.name,a.value==""?J(null):J(a.value))),...D1(e)])));let o={action:n.url,auto:g,buttons:H(e,"button,input[type=submit]"),by:f,fields:k,form:e};D(o.buttons,a=>V(a,"disabled",true));if(!(H(e,"[live-error]").length==0))C0(e,"");return A2(a,n,(a,b)=>{if(!b.arrived)return W(a,o,"could not reach the server");if(j=="parts"){let c=o.form,d=D3(b.html);if(d.length==0){if(!b.ok)return W(a,o,C4(b.kind,"html")?b.status:Bu(b));At(b.moved?Ar(b.url):null);return A3(a,o,true)}let f=Eb(d,a=>{let b=X(C(a,"live-to",""));return b!=null&&Ci(b,c)}),g=D7(a,d);if(!b.ok)return A3(g,o,false);if(!(Y(c,"again")==1))if(o.auto&&!f)Ej(c);else G(c,"reset");Dw(c);return A3(g,o,true)}if(!b.ok)return W(a,o,Bu(b));let c=A(e,"live-passkey");if(c!=null){let d=o.form;if(!Fj())return W(a,o,"this browser has no passkeys");let f=[...D1(d),...Ee(o.fields.filter(a=>a.value!=""))];return Ef(a,o,["signup","create","register"].includes(c)?"create":"get",b.text,f,(a,b)=>{let c;{let e=A(d,"live-finish");c=e==""?D4(o.action):e!=null?e:D4(o.action)}return A2(a,Dp(c,b),(a,b)=>{if(!b.arrived)return W(a,o,"could not reach the server");if(!b.ok)return W(a,o,Bu(b));let c=A(d,"live-next");if(c==null)return B1(a,o,b.text,C2(o));let e=Ar(c);return e==null?W(a,o,"live-next is not on this site"):Dx(a,o,e.href,f,b.text)})})}return B1(a,o,b.text,h("live-show"))})}return a}if(c=="click"){let f;{let g=Ba(e,"[live-copy]");if(g!=null){let h=(()=>{let h=C(g,"live-copy","");return h==""?E(g,"previousElementSibling"):X(h)})();f=h==null?a:Au(a,Fg(B(h,"textContent")),(a,b)=>{if(M(b,"ok")){T(g,"live-copied","");return Bv(a,2000,a=>{Ao(g,"live-copied");return a})}G(h,"selectAll");return a})}else f=a}let g;{let h=Ba(e,"[live-put]");if(h!=null){let i=X(C(h,"live-put",""));if(i!=null){Aj(b);let j=E(h,"parentElement");if(j==null)g=f;else{let k;{let l=E(j,"nextElementSibling");k=l!=null&&O(l,i)}let l=Cx(f,i);if(k)g=l;else{let m=Fa();Bb(i,m);{let n=E(j,"parentElement");if(n!=null)Q(n,i,E(j,"nextSibling"))}let n=B(h,"name");D(S(i,"elements"),a=>{if(n!=""&&B(a,"name")==n)U(a,"value",B(h,"value"))});{let o=H(i,"textarea,select,input:not([type=hidden])")[0];if(o!=null)G(o,"focus")}g={...l,moved:[...l.moved,{by:h,form:i,home:m}]}}}}else g=f}else g=f}let h=Ba(e,"a[live=\"parts\"]");if(h==null)return g;let i=B(h,"target");if((!Da(b)&&M(b,"main")&&!(M(b,"ctrl")||M(b,"meta")||M(b,"shift")||M(b,"alt")))&&!(A(h,"download")!=null)&&(i==""||i=="_self")&&Ar(B(h,"href"))!=null){Aj(b);return Du(g,h,B(h,"href"),"push")}return g}if(c=="keydown"){let f=A0(b),g=M(b,"composing"),h=f=="Escape"&&!g?Ba(e,"form"):null,i;if(h!=null){if(Dy(a,h)!=null){Aj(b);i=Cx(a,h)}else i=a}else i=a;if(f=="Enter"&&(M(b,"ctrl")||M(b,"meta"))&&!g&&B(e,"nodeName")=="TEXTAREA"){let j=E(e,"form");if(j!=null)if(A(j,"live")!=null){Aj(b);G(j,"requestSubmit")}}if(!(Da(b)||M(b,"ctrl")||M(b,"meta")||M(b,"alt")||Fn(b)||Cn(e))){let j=H(null,"[live-key]").filter(a=>A(a,"live-key")==f)[0];if(j!=null){Aj(b);let k=B(j,"nodeName");if(k=="A"||k=="BUTTON")G(j,"click");else{G(j,"focus");if(k=="INPUT")G(j,"select")}}}return i}if(c=="input"){let f=E(e,"form");if(f!=null){let g;{let h=Ds(f);g=h!=null?Cz(a,f,"asks",120,a=>{let b=Ar(B(f,"action"));if(b==null)return a;let c=Av(Y(f,"asked"),1);Z(f,"asked",c);return A2(a,By(Ea(b,Bs(f,null).filter(a=>a.value!=""))),(a,b)=>{if(b.ok&&Y(f,"asked")==c)Di(h,b.html);return a})}):a}return Cw(f)&&A(f,"live-auto")!=null?Cz(g,f,"asks",150,a=>P(f,"isConnected")?Do(a,f,null,"replace"):a):g}return a}if(c=="change"){let f=E(e,"form");if(f!=null){if(A(f,"live")!=null&&A(f,"live-auto")!=null&&!Cw(f))G(f,"requestSubmit");return a}return a}let f=a.apps.filter(a=>Ci(a.root,e))[0];if(f!=null){let g=Bz(c,"app:"),h=F0(f.root,e,g,["focus","blur","mouseenter","mouseleave"].includes(g));if(h==null)return a;let i=h.first,j=B(i,"nodeName"),k=B(i,"type");if(g=="submit"||g=="click"&&(j=="A"||j=="BUTTON"))Aj(b);let l=g=="input"?Aa(J(Ed(i,k))):g=="change"?Aa(J(Ed(i,k))):g=="keydown"?Aa(J(A0(b))):g=="keyup"?Aa(J(A0(b))):g=="submit"?Aw(Co(Ee(Bs(i,C8(b))))):null,m=Av(f.sent,1),n=["t","v","id","n"],o=[J("ev"),J(f.version),J(h.second),J(m)],p=Ax(l!=null?Az([...n,"x"],[...o,R(l)]):Az(n,o));Z(i,"sent",m);let q=Af(a,{...f,sent:m}),r=F(A(i,"live-debounce"),B9)??0;if(r>0)return Cz(q,i,"debounce",r,a=>{D(a.apps.filter(a=>O(a.root,f.root)),a=>Cg(a.socket,p));return a});Cg(f.socket,p);return q}return a},
+Fx=(a,b)=>{for(;;){if(a!=null){let c=C(a,"id","");if(c==""||b.includes(c))return a;let d=E(a,"nextSibling");Ap(a);a=d;continue}return null}},
+Ea=(a,b)=>{let c=E0(b);return Ac(Ac(a.origin,a.path),c==""?"":Ac("?",c))},
+Cw=a=>A(a,"live")=="parts"&&Em(C(a,"method","get"))=="get",
+Bz=(a,b)=>B7(a,b)?B6(a,Ai(b),Ai(a)):a,
+Cx=(a,b)=>{let c=Dy(a,b);if(c==null)return a;Bb(c.home,b);G(c.by,"focusStill");return{...a,moved:a.moved.filter(a=>!O(a.form,b))}},
+As=(a,b)=>F(Ay(a,b),A7)??"",
+Eb=(a,b)=>a.reduce((a,c)=>a||b(c),false),
+Cy=(a,b)=>b.reduce((a,b)=>Dz(a,b,(a,b)=>a),a),
+Cz=(a,b,c,d,e)=>{let f=Ct(a,Y(b,c)),g=Cf(d);Z(b,c,g);return Au(f,g,(a,b)=>e(a))},
+Fy=a=>{for(;;){if(a!=null){let b=E(a,"nextSibling");Ap(a);a=b;continue}return}},
+Ec=(a,b)=>Ac(a[0]??"",A5(Be(a,1).map(a=>{let c=Dv(a);return c!=null?Ac(Fe(Cs(b,c.first)),c.second):Ac("{",a)}),"")),
+A2=(a,b,c)=>Au(a,Dc(b),(a,b)=>c(a,C9(b))),
+B0=(a,b)=>{let c;{let d=E(a,"previousElementSibling");c=d!=null?A(d,"live-note")!=null?d:null:null}if(c!=null){U(c,"textContent",b);V(c,"hidden",b=="")}else if(!(b=="")){let d=Dt("live-note");{let e=E(a,"parentElement");if(e!=null)Q(e,d,a)}U(d,"textContent",b)}},
+Ed=(a,b)=>b=="checkbox"||b=="radio"?P(a,"checked")?"true":"false":B(a,"value"),
+Ee=a=>a.map(a=>A1(a.name,J(a.value))),
+C0=(a,b)=>{let c;{let d=H(a,"[live-error]")[0];if(d!=null)c=d;else{let e=Dt("live-error");Q(a,e,E(a,"firstChild"));c=e}}V(c,"hidden",b=="");U(c,"textContent",b)},
+Bg=(a,b)=>a.reduce((a,c)=>a!=null?a:b(c)?Aa(c):null,null),
+At=a=>{if(a==null)Aq("reload","");else{let b=Bc();if(a.hash==""||a.path!=b.path||a.search!=b.search)Aq("assign",a.href);else{Aq("hash",a.hash);Aq("reload","")}}},
+Ef=(a,b,c,d,e,f)=>Au(a,Fk(c,d),(a,c)=>{let d=Aw(Cd(c));if(d!=null){let g=R(d);return f(a,Co([...e,...Eq(g).map(a=>A1(a,Am(Ae(g,a),g)))]))}return W(a,b,Fv(A0(c)))}),
+C1=(a,b)=>H(null,a).filter(a=>{if(Y(a,b)==0){Z(a,b,1);return true}return false}),
+Eg=a=>D(S(a,"children"),a=>{let b=A(a,"id");if(!(b==""))if(b!=null){let c=X(b);if(c!=null){Cu(c,a);Ap(a)}}}),
+Au=(a,b,c)=>({...a,waits:[...a.waits,{go:c,id:b}]}),
+Eh=()=>{let a=Bc();return E6(Ac(Ac(Ac("ws",Bz(a.origin,"http")),a.path),a.search))},
+A3=(a,b,c)=>{D(b.buttons,a=>V(a,"disabled",false));Z(b.form,"busy",0);let d=Y(b.form,"again")==1;Z(b.form,"again",0);if(b.auto&&!c)G(b.form,"reset");else if(d)G(b.form,"requestSubmit");return a},
+B1=(a,b,c,d)=>{let e=b.form,f=Am(Aw(c),Az([],[])),g=F(d,X);if(g!=null){D(H(g,"[live-value]"),a=>U(a,"textContent",Cs(f,C(a,"live-value",""))));V(g,"hidden",false)}let h;if(b.by!=null){let i=b.by;h=A(i,"live-refresh")!=null||A(i,"live-done")!=null||A(i,"live-then")!=null?i:e}else h=e;let i=A(h,"live-refresh");if(i!=null){if(b.auto)Ej(e);else G(e,"reset");Dw(e);return A3(Cy(a,Bh(B2(i),X).filter(a=>A(a,"live-src")!=null)),b,true)}{let j=A(h,"live-done");if(j!=null)At(Ar(j));else{let k=A(h,"live-then");if(k==""){if(g!=null)G(e,"reset");else At(null)}else if(k==null){if(g!=null)G(e,"reset");else At(null)}else At(Ar(F1(k,f)))}}return A3(a,b,true)},
+C2=a=>{let b=F(a.by,a=>A(a,"live-show"));return b!=null?b:A(a.form,"live-show")},
+A4=(a,b)=>a<b?a:b,
+Bh=(a,b)=>a.reduce((a,c)=>{let d=b(c);return d!=null?(a.push(R(d)),a):a},[]),
+Fz=a=>{let b=X(C(a,"live-to",""));if(b!=null){let c=E(a,"content");if(c!=null){let d=C(a,"live-how","");if(d=="remove")Ap(b);else if(d=="append"){Eg(c);Q(b,c,null)}else if(d=="prepend"){Eg(c);Q(b,c,E(b,"firstChild"))}else if(d=="swap"){let e=E(c,"firstElementChild");if(e!=null){if(D2(b,e))Cu(b,e);else Bb(b,c)}else Bb(b,c)}else Cv(b,c)}}},
+F0=(a,b,c,d)=>{for(;;){let e=a,f=b,g=c,h=d;if(O(f,e))return null;let i=F(Bg(B2(C(f,"live-on","")),a=>B7(a,g+":")),a=>B9(Bz(a,g+":")));if(i!=null)return{first:f,second:i};if(h)return null;let j=E(f,"parentElement");if(j!=null){[a,b,c,d]=[e,j,g,h];continue}return null}},
+B2=a=>Ad(["\n","\t","\r"].reduce((a,b)=>b==""?a:A5(Ad(a,b)," "),a)," ").filter(a=>a!=""),
+Ei=(a,b)=>D9(b)&&Y(b,"sent")>a.seen,
+F1=(a,b)=>{let c=Ad(a,"{"),d=c.length==2&&c[0]==""?Dv(c[1]??""):null;return d!=null?d.second==""?Cs(b,d.first):Ec(c,b):Ec(c,b)},
+Ej=a=>D(S(a,"elements"),a=>{let b=B(a,"type");if(b=="checkbox"||b=="radio")V(a,"defaultChecked",P(a,"checked"));else if(B(a,"nodeName")=="SELECT")D(S(a,"options"),a=>V(a,"defaultSelected",P(a,"selected")));else if(["INPUT","TEXTAREA","OUTPUT"].includes(B(a,"nodeName")))U(a,"defaultValue",B(a,"value"))}),
+Ek=(a,b)=>Ai(b)<=Ai(a)&&A5(Be(Al(a),Ah(Ai(a),Ai(b))),"")==b;
+Fl(Fo,Fw)})()
