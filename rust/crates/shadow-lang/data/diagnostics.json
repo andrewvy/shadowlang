@@ -105,6 +105,14 @@
    }
   ],
   [
+   "S0113",
+   {
+    "title": "a character that nobody sees",
+    "text": "Source can't hold a character that isn't shown: a control character, one without a width, or one that turns the direction of the text around it. Code with one of them can read differently from what it does, and two texts that look the same can differ.\n\nWhere it belongs to a text, write it out:\n\n    \"\\u{200b}\"         // in a text\n    <p>&#x200b;</p>    // in markup\n\nAnywhere else, leave it out. Raw text (`\"\"\"`) has no way to write one.\n\nWhat belongs to a character that is shown is fine, such as the joiners inside of an emoji or of a word in a script whose letters join. This is only about source: texts that a program reads or gets can hold any character.",
+    "next": "write it out where it belongs to a text, as in `\"\\u{200b}\"`, and leave it out elsewhere; the help edit does both"
+   }
+  ],
+  [
    "S0201",
    {
     "title": "unknown name",

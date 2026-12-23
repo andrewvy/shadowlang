@@ -5,6 +5,7 @@
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use shadow_core::text::{escape, unseen, written_out};
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
@@ -254,6 +255,28 @@ fn from16(s: &[u16]) -> String {
     String::from_utf16_lossy(s)
 }
 
+/// A line of source with what nobody sees written out, so that a mark can point at it.
+struct Shown {
+    text: String,
+    /// After which column that takes more room than it does in the source, and how much.
+    wider: Vec<(i64, i64)>,
+}
+
+impl Shown {
+    fn of(line: &[u16]) -> Shown {
+        let whole = from16(line);
+        // The end of a line that ends as on Windows.
+        let (line, end) = whole.strip_suffix('\r').map_or((&*whole, ""), |line| (line, "\r"));
+        let wider = unseen(line).map(|(i, c)| (u16s(&line[..i]).len() as i64 + 1, (escape(c).len() - c.len_utf16()) as i64)).collect();
+        Shown { text: format!("{}{end}", written_out(line, escape)), wider }
+    }
+
+    /// Where a column of the source is.
+    fn col(&self, col: i64) -> i64 {
+        col + self.wider.iter().take_while(|(at, _)| *at < col).map(|(_, by)| by).sum::<i64>()
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct P {
     line: i64,
@@ -428,15 +451,16 @@ pub fn render(input: &Value, opts: &RenderOpts) -> String {
                 out.push(paint(c, Style::Blue, "..."));
             }
             prev = ln;
-            let text = lines.get((ln - 1).max(0) as usize).map_or(String::new(), |l| from16(l)).replace('\t', " ");
-            out.push(format!("{} {text}", gut.g(Some(ln))));
+            let line = Shown::of(lines.get((ln - 1).max(0) as usize).map_or(&[], |l| l));
+            out.push(format!("{} {}", gut.g(Some(ln)), line.text.replace('\t', " ")));
             let mut here: Vec<&Mark> = marks.iter().filter(|m| m.line == ln).collect();
             here.sort_by(|a, b| b.primary.cmp(&a.primary).then(a.from.cmp(&b.from)));
             for m in here {
                 let ch = if m.primary { "^" } else { "-" };
                 let st = if m.primary { if sev == "error" { Style::Red } else { Style::Yellow } } else { Style::Blue };
-                let body = format!("{}{}", rep(ch, m.to - m.from), if m.text.is_empty() { String::new() } else { format!(" {}", m.text) });
-                out.push(format!("{} {}{}", gut.g(None), rep(" ", m.from - 1), paint(c, st, &body)));
+                let (from, to) = (line.col(m.from), line.col(m.to));
+                let body = format!("{}{}", rep(ch, to - from), if m.text.is_empty() { String::new() } else { format!(" {}", m.text) });
+                out.push(format!("{} {}{}", gut.g(None), rep(" ", from - 1), paint(c, st, &body)));
             }
         }
         out.push(gut.g(None));
@@ -515,17 +539,20 @@ fn render_fix(source: &str, lines: &[Vec<u16>], edits: &[Value], gut: &Gutter, c
         }
         let removed = bl - pre - suf;
         let added = al - pre - suf;
-        if added == 0 {
-            out.push(format!("{} {}", gut.g(Some(first)), from16(&before)));
-            out.push(format!("{} {}{} remove this", gut.g(None), rep(" ", pre), paint(c, Style::Red, &rep("-", removed.max(1)))));
-        } else {
-            out.push(format!("{} {}", gut.g(Some(first)), from16(&after)));
-            out.push(format!("{} {}{}", gut.g(None), rep(" ", pre), paint(c, Style::Green, &rep(if removed != 0 { "~" } else { "+" }, added))));
-        }
+        let line = Shown::of(if added == 0 { &before } else { &after });
+        let from = line.col(pre + 1);
+        let marks = line.col(pre + 1 + if added == 0 { removed } else { added }) - from;
+        out.push(format!("{} {}", gut.g(Some(first)), line.text));
+        let (mark, style, says) = match (added, removed) {
+            (0, _) => (rep("-", marks.max(1)), Style::Red, " remove this"),
+            (_, 0) => (rep("+", marks), Style::Green, ""),
+            _ => (rep("~", marks), Style::Green, ""),
+        };
+        out.push(format!("{} {}{}{says}", gut.g(None), rep(" ", from - 1), paint(c, style, &mark)));
     } else {
         let mut n = first;
         while n <= first.max(last_new) && n < first + 8 {
-            out.push(format!("{} {}", gut.g(Some(n)), from16(&line_at(&fixed, n))));
+            out.push(format!("{} {}", gut.g(Some(n)), Shown::of(&line_at(&fixed, n)).text));
             n += 1;
         }
         out.push(gut.g(None));

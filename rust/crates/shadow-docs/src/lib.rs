@@ -20,6 +20,7 @@ pub use tree::{Block, Inline, attach_results, parse};
 
 use pulldown_cmark::{CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
+use shadow_core::text::{escape, written_out};
 use std::ops::Range;
 
 /// The URL scheme of a stored link placeholder.
@@ -197,8 +198,10 @@ pub fn code_blocks(md: &str) -> Vec<CodeBlock> {
     out
 }
 
-/// Turn doc text into `///` lines, indented by `indent`.
+/// Turn doc text into `///` lines, indented by `indent`. A character in it that nobody sees is
+/// written out, since source can't hold one.
 pub fn comment_lines(text: &str, indent: &str) -> String {
+    let text = written_out(text, escape);
     text.split('\n').map(|l| if l.is_empty() { format!("{indent}///") } else { format!("{indent}/// {l}") }).collect::<Vec<_>>().join("\n")
 }
 
