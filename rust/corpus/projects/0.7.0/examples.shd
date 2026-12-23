@@ -82,7 +82,7 @@ test example.declassify { declassify(Secret.wrap("abc"), "shown in the docs") ==
 test example.asPublic { asPublic("Ada", "she agreed to it") == "Ada" }
 test example.catch { catch(fn() => 1) == Ok(1) }
 test example.catch.n2 { catch(fn() => if 1 < 2 { Fail.fail("no") } else { 1 }) == Err("no") }
-test example.Task.both { Task.both(fn() => 1, fn() => "a") == Both { first: 1, second: "a" } }
+test example.Task.both { Task.both(fn() => 1, fn() => "a") == Pair { first: 1, second: "a" } }
 test example.Task.all { Task.all([fn() => 1, fn() => 2]) == [1, 2] }
 test example.Task.map { Task.map([1, 2, 3], fn(n: Int) => n * 10) == [10, 20, 30] }
 test example.Task.mapUpTo { Task.mapUpTo([1, 2, 3], 2, fn(n: Int) => n * 10) == [10, 20, 30] }

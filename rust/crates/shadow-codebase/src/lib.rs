@@ -47,7 +47,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use shadow_core::ast::{DEF_FORM, Def, ExprKind, LibDef, StoredDef, TermDef, Type};
 use shadow_core::error::{DiagParts, Help, ShadowError};
-use shadow_core::hash::utf16_cmp;
+use shadow_core::hash::{current_version, split_hash, utf16_cmp};
 use shadow_core::{hash_of, nested, short_hash};
 use shadow_lang::core::{direct_deps, is_builtin_typedef, unknown_builtin, walk_expr};
 use shadow_lang::typecheck::check_goes_on;
@@ -311,7 +311,7 @@ fn check_one(key: &str, body: Option<&str>) -> Checked {
     if let Some(why) = nested::too_deep(body) {
         return Checked::Deep(why);
     }
-    if shadow_core::hash::split_hash(key).is_none() {
+    if split_hash(key).is_none() {
         return Checked::Newer("has a kind of hash that".into());
     }
     let form = nested::read(body, |v: Value| v["v"].as_u64()).ok().flatten();
@@ -341,7 +341,7 @@ fn read_def(key: &str, body: &str) -> Option<StoredDef> {
 
 /// The namespace that `body` holds, if it is the one with this hash.
 fn read_ns(h: &str, body: &str) -> CbResult<NsMap> {
-    if shadow_core::hash::split_hash(h).is_none() {
+    if split_hash(h).is_none() {
         return Err(newer(format!("namespace {} has a kind of hash that", short_hash(h))));
     }
     let bad = || err("integrity", format!("namespace {} in the store does not hash to its key; refusing to load it", short_hash(h)));
@@ -404,7 +404,25 @@ fn check_all(bodies: Vec<(String, Option<String>)>) -> Vec<(String, Checked)> {
 
 /// The built-in types as definitions: every codebase has them from the start.
 static BUILT_IN_TYPES: LazyLock<Vec<(String, Arc<Def>)>> =
-    LazyLock::new(|| shadow_lang::core::tables().typedefs.iter().map(|(name, d)| (name.clone(), Arc::new(Def::Type(d.clone())))).collect());
+    LazyLock::new(|| shadow_lang::core::typedefs_by_key().map(|(h, d)| (h.to_string(), Arc::new(Def::Type(d.clone())))).collect());
+
+/// Those of them that code refers to by a hash, as they are stored.
+static STORED_TYPES: LazyLock<Vec<(String, Arc<StoredDef>)>> =
+    LazyLock::new(|| shadow_lang::core::pairs().map(|(h, d)| (h.to_string(), Arc::new(StoredDef::One { v: 1, def: Def::Type(d.clone()) }))).collect());
+
+/// Those that these objects refer to and don't bring. Every codebase knows them, so nothing else
+/// finds out that a store has yet to get them.
+fn types_for(objects: &[(String, String)]) -> Vec<(String, String)> {
+    let written_now = |h: &str| split_hash(h).is_some_and(|(v, _)| v.name == current_version());
+    let mut out = vec![];
+    for (h, d) in STORED_TYPES.iter().filter(|(h, _)| written_now(h)) {
+        let key = format!("defs/{h}");
+        if objects.iter().any(|(k, json)| k.starts_with("defs/") && json.contains(h)) && objects.iter().all(|(k, _)| *k != key) {
+            out.push((key, serde_json::to_string(d).expect("def json")));
+        }
+    }
+    out
+}
 
 /// How much of the namespaces that codebases read or made last is held for all of them, in bytes.
 /// Parsed, one takes about twice as much as its text. Each version of a project has its own, with
@@ -477,6 +495,7 @@ impl Codebase {
             clock: edit::iso_now,
         };
         cb.defs.extend(BUILT_IN_TYPES.iter().cloned());
+        cb.stored.extend(STORED_TYPES.iter().cloned());
         cb
     }
 
@@ -688,8 +707,9 @@ impl Codebase {
 
     /// Write everything held back.
     pub async fn flush(&mut self) -> CbResult<()> {
-        let batch = std::mem::take(&mut self.unsent);
+        let mut batch = std::mem::take(&mut self.unsent);
         if !batch.is_empty() {
+            batch.extend(types_for(&batch));
             self.store.put_many(&batch).await.map_err(store_err)?;
         }
         Ok(())

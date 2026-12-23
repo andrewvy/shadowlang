@@ -506,7 +506,7 @@ built-in Table.rows : fn(Table<k, r>) -> List<r> / {Db}
 built-in Table.swap : fn(Table<k, r>, k, Option<r>, Option<r>) -> Bool / {Db}
 built-in Table.update : fn(Table<k, r>, k, fn(Option<r>) -> Option<r>) -> Option<r> / {Db}
 built-in Task.all : fn(List<fn() -> a / {e}>) -> List<a> / {e}
-built-in Task.both : fn(fn() -> a / {e}, fn() -> b / {e}) -> Both<a, b> / {e}
+built-in Task.both : fn(fn() -> a / {e}, fn() -> b / {e}) -> Pair<a, b> / {e}
 built-in Task.map : fn(List<x>, fn(x) -> a / {e}) -> List<a> / {e}
 built-in Task.mapUpTo : fn(List<x>, Int, fn(x) -> a / {e}) -> List<a> / {e}
 built-in Task.race : fn(List<fn() -> a / {e}>) -> a / {e}
@@ -598,7 +598,6 @@ built-in trait Show<a> { fn show(x: a): Text }
 built-in trait ToText<a> { fn toText(x: a): Text }
 built-in type Body<a> = { value: a }
 built-in type Bool
-built-in type Both<a, b> = { first: a, second: b }
 built-in type CodeStoreBucket = { address: Text, keyHint: Text, sealed: Text }
 built-in type CodeStoreCaller = { by: Text, envs: List<Text>, principal: Text, scopes: List<Text>, token: Text }
 built-in type CodeStoreRef = { bucket: Option<CodeStoreBucket>, kind: Text, location: Text, maxStreams: Int, name: Text, names: List<Text>, owner: Text, state: Text, url: Text }
@@ -622,6 +621,7 @@ built-in type List
 built-in type ObjectPage = { keys: List<Text>, next: Option<Text> }
 built-in type Option
 built-in type Ordering = | Less | Equal | Greater
+built-in type Pair<a, b> = { first: a, second: b }
 built-in type Patch<a> = | Keep | Set(a)
 built-in type Path<a> = { value: a }
 built-in type Query<a> = { value: a }

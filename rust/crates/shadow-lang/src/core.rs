@@ -6,7 +6,7 @@ use crate::typecheck::each_set;
 use indexmap::IndexSet;
 use serde::Deserialize;
 use shadow_core::ast::{Def, Expr, ExprKind, HandleClause, HandleState, Pat, TParam, TableDef, TermDef, Type, TypeDef};
-use shadow_core::hash::{canonical, try_hash_with, version};
+use shadow_core::hash::{canonical, current_version, try_hash_with, version};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
@@ -56,6 +56,7 @@ struct Tables {
 
 /// The builtin tables, in declaration order, with indexes by name.
 pub struct Builtins {
+    /// By the names that code writes.
     pub typedefs: Vec<(String, Arc<TypeDef>)>,
     pub builtins: Vec<(String, Builtin)>,
     pub effects: Vec<(String, EffectInfo)>,
@@ -63,7 +64,9 @@ pub struct Builtins {
     pub leaf_traits: HashMap<String, LeafTrait>,
     pub derivable_traits: HashSet<String>,
     pub builtin_types: Vec<String>,
-    typedef_ix: HashMap<String, usize>,
+    /// By key, as types have it: the name of each, but for `Pair`. Also what code saved with
+    /// earlier versions has.
+    by_key: HashMap<String, Arc<TypeDef>>,
     builtin_ix: HashMap<String, usize>,
     effect_ix: HashMap<String, usize>,
 }
@@ -71,10 +74,19 @@ pub struct Builtins {
 pub fn tables() -> &'static Builtins {
     static T: OnceLock<Builtins> = OnceLock::new();
     T.get_or_init(|| {
-        let t: Tables = serde_json::from_str(include_str!("../data/builtins.json")).expect("builtins.json");
+        let mut t: Tables = serde_json::from_str(include_str!("../data/builtins.json")).expect("builtins.json");
+        for (_, b) in &mut t.builtins {
+            b.sig = map_type(std::mem::replace(&mut b.sig, Type::Unit), &mut |t| match t {
+                Type::Named { h, args } if h == PAIR => Type::Named { h: pair_key().into(), args },
+                t => t,
+            });
+        }
+        let mut by_key: HashMap<String, Arc<TypeDef>> = t.typedefs.iter().cloned().collect();
+        let pair = by_key.remove(PAIR).expect("Pair is built in");
+        by_key.insert(BOTH.into(), Arc::new(TypeDef { name: BOTH.into(), ..TypeDef::clone(&pair) }));
         let ix = |names: Vec<&String>| names.into_iter().enumerate().map(|(i, n)| (n.clone(), i)).collect::<HashMap<_, _>>();
         Builtins {
-            typedef_ix: ix(t.typedefs.iter().map(|x| &x.0).collect()),
+            by_key,
             builtin_ix: ix(t.builtins.iter().map(|x| &x.0).collect()),
             effect_ix: ix(t.effects.iter().map(|x| &x.0).collect()),
             typedefs: t.typedefs,
@@ -88,14 +100,70 @@ pub fn tables() -> &'static Builtins {
     })
 }
 
-/// A builtin type or trait by name (Result, Eq, Html, ...).
-pub fn builtin_typedef(name: &str) -> Option<&'static Arc<TypeDef>> {
-    let t = tables();
-    t.typedef_ix.get(name).map(|&i| &t.typedefs[i].1)
+/// A builtin type or trait by key (Result, Eq, Html, ...). `Pair` has a hash for one and is not
+/// among them: what is said of a type that a program declares goes for it too.
+pub fn builtin_typedef(h: &str) -> Option<&'static Arc<TypeDef>> {
+    tables().by_key.get(h)
 }
 
 pub fn is_builtin_typedef(h: &str) -> bool {
-    tables().typedef_ix.contains_key(h)
+    tables().by_key.contains_key(h)
+}
+
+const PAIR: &str = "Pair";
+
+/// What `Task.both` gave before 1.0, when std's `Pair` was another type. Code stored with it still
+/// checks and runs, and it is a `Pair` as well.
+const BOTH: &str = "Both";
+
+/// `Pair` by its hash in each version of hashes. The language has the type itself, as `Task.both`
+/// gives one, and it is the same that std declares: a program with std has one type, not two.
+const PAIRS: [(&str, &str); 2] =
+    [("sh1", "sh1_142e388ce10e520ac98108b5b7288588"), ("sh2", "sh2_142e388ce10e520ac98108b5b7288588a4de4b07e816dddf317a9b750e4f45d6")];
+
+/// The hash of `Pair` in the version that this process writes.
+fn pair_key() -> &'static str {
+    let now = current_version();
+    PAIRS.iter().find(|(v, _)| *v == now).expect("Pair has a hash in every version").1
+}
+
+/// Whether this is the key of `Pair`, in any version.
+pub fn is_pair(h: &str) -> bool {
+    h == BOTH || PAIRS.iter().any(|(_, pair)| *pair == h)
+}
+
+/// Whether these keys stand for one type.
+pub fn same_type(a: &str, b: &str) -> bool {
+    a == b || is_pair(a) && is_pair(b)
+}
+
+/// The definition of `Pair` under each hash that it has.
+pub fn pairs() -> impl Iterator<Item = (&'static str, &'static Arc<TypeDef>)> {
+    PAIRS.iter().filter_map(|(_, h)| Some((*h, written_typedef(PAIR)?)))
+}
+
+/// The built-in type, trait or effect that code calls by this name.
+pub fn written_typedef(name: &str) -> Option<&'static Arc<TypeDef>> {
+    tables().typedefs.iter().find(|(n, _)| n == name).map(|(_, d)| d)
+}
+
+/// Every built-in type, trait and effect by key.
+pub fn typedefs_by_key() -> impl Iterator<Item = (&'static str, &'static Arc<TypeDef>)> {
+    tables().by_key.iter().map(|(h, d)| (h.as_str(), d)).chain(pairs())
+}
+
+/// The key of the built-in type, trait or effect that code calls by this name.
+pub fn typedef_key(name: &str) -> Option<&'static str> {
+    match name {
+        PAIR => Some(pair_key()),
+        BOTH => None,
+        _ => tables().by_key.get_key_value(name).map(|(key, _)| key.as_str()),
+    }
+}
+
+/// What the language calls the type, trait or effect with this key, if it is one of its own.
+pub fn typedef_name(h: &str) -> Option<&str> {
+    if is_builtin_typedef(h) { Some(h) } else { is_pair(h).then_some(PAIR) }
 }
 
 /// Prose for a built-in function or type (data/builtin_docs.json): `///`-style Markdown, links by
