@@ -24,9 +24,6 @@ pub fn Text.replace(t: Text, target: Text, replacement: Text): Text {
   if target == "" { t } else { Text.join(Text.split(t, target), replacement) }
 }
 
-/// The same as the builtin Text.chars, under the name Unicode gives them (grapheme clusters).
-pub fn Text.graphemes(t: Text): List<Text> { Text.chars(t) }
-
 /// The characters in reverse order. Emoji, flags and accents stay whole: "a👍🏽" is "👍🏽a".
 pub fn Text.reverse(t: Text): Text { Text.join(List.reverse(Text.chars(t)), "") }
 
@@ -154,7 +151,7 @@ test textWorks {
 test textKeepsCharactersWhole {
   Text.length("👍🏽") == 1 && Text.length("🇳🇴🇸🇪") == 2 && Text.length("e\u{301}") == 1
     && Text.reverse("a👍🏽b") == "b👍🏽a" && Text.substring("🇳🇴🇸🇪", 1, 2) == "🇸🇪"
-    && !Text.contains("👍🏽", "👍") && Text.graphemes("é!") == ["é", "!"]
+    && !Text.contains("👍🏽", "👍") && Text.chars("é!") == ["é", "!"]
     && "e\u{301}" == "é" && Text.codePoints("é") == [233] && Bytes.size(Text.bytes("é")) == 2
     && Text.lines("a\r\nb\nc") == ["a", "b", "c"] && Text.lines("car\n") == ["car", ""]
 }

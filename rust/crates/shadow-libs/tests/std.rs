@@ -13,9 +13,9 @@ async fn std_release_matches_the_corpus_and_pins() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../corpus/stores/tutorial/releases");
     let names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     let std = shadow_libs::std_release().await.unwrap();
-    assert_eq!((std.release.name(), std.release.version()), ("shadowlang/std", "0.6.0"));
+    assert_eq!((std.release.name(), std.release.version()), ("shadowlang/std", "0.7.0"));
     // Stores and the live Hub pin these hashes: they must never change by accident.
-    assert_eq!(std.hash, "sh1_7bd703e1b51193d482b4216aa9863dc0");
+    assert_eq!(std.hash, "sh1_a37c2d1b1ed51bdffe1d4b8cf83db6a1");
     // The corpus pinned std 0.1.0, which this toolchain still accepts by its hash.
     assert!(names.iter().any(|n| shadow_libs::KNOWN_STD.contains(&("0.1.0", n.as_str()))), "the corpus pinned {names:?}");
     assert!(shadow_libs::is_toolchain_std("sh1_2d5344ed9b237f5fd8f3c1a208e209b6").await.unwrap());

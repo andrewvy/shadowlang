@@ -444,12 +444,12 @@ pub type Zone.Period = { offset: Int, abbr: Text, dst: Bool }
 /// From `at` on, `period` is in force.
 pub type Zone.Change = { at: Instant, period: Zone.Period }
 
-/// A yearly change day: the `week`th `weekday` (0 is Sunday) of `month`, where
-/// week 5 means the last one, at `seconds` after local midnight (POSIX Mm.w.d/time).
-pub type Zone.When = { month: Int, week: Int, weekday: Int, seconds: Int }
+// A yearly change day: the `week`th `weekday` (0 is Sunday) of `month`, where
+// week 5 means the last one, at `seconds` after local midnight (POSIX Mm.w.d/time).
+type Zone.When = { month: Int, week: Int, weekday: Int, seconds: Int }
 
-/// A zone's yearly rule for after its last recorded change: the standard period, the daylight saving period if it has one, and the days they start.
-pub type Zone.Rule = { std: Zone.Period, dst: Option<Zone.Period>, start: Zone.When, end: Zone.When }
+// A zone's yearly rule for after its last recorded change: the standard period, the daylight saving period if it has one, and the days they start.
+type Zone.Rule = { std: Zone.Period, dst: Option<Zone.Period>, start: Zone.When, end: Zone.When }
 
 /// A time zone as data: the offsets it has used and when each changed. Build one with [Zone.fixed] or [Zone.posix]; named zones ("Europe/Oslo") come from the shadowlang/tzdata library.
 pub opaque type Zone = { name: Text, first: Zone.Period, changes: List<Zone.Change>, rule: Option<Zone.Rule> } for Zone.internal.build, Zone.name, Zone.first, Zone.changes, Zone.rule
@@ -461,14 +461,16 @@ fn Zone.internal.build(name: Text, first: Zone.Period, changes: List<Zone.Change
 /// The zone's name, such as "Europe/Oslo" or "UTC".
 pub fn Zone.name(z: Zone): Text { z.name }
 
-/// The period in force before the zone's first change.
-pub fn Zone.first(z: Zone): Zone.Period { z.first }
+// These three are named in the type, so they keep their names.
 
-/// The zone's recorded changes, oldest first.
-pub fn Zone.changes(z: Zone): List<Zone.Change> { z.changes }
+// The period in force before the zone's first change.
+fn Zone.first(z: Zone): Zone.Period { z.first }
 
-/// The zone's yearly rule for after its last change, if it has one.
-pub fn Zone.rule(z: Zone): Option<Zone.Rule> { z.rule }
+// The zone's recorded changes, oldest first.
+fn Zone.changes(z: Zone): List<Zone.Change> { z.changes }
+
+// The zone's yearly rule for after its last change, if it has one.
+fn Zone.rule(z: Zone): Option<Zone.Rule> { z.rule }
 
 /// UTC: offset 0 all year.
 ///

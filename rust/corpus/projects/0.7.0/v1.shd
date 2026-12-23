@@ -1,0 +1,68 @@
+use std.{Date, Dec, Instant, Map, Set}
+
+/// An address that mail goes to. `Ada@Example.org` and `ada@example.org` are one.
+opaque type Email = { address: Text } for email.parse, Eq.Email, Order.Email, Hash.Email, Encode.Email, Decode.Email, Column.Email
+
+/// ```
+/// Option.isSome(email.parse("ada@example.org")) == true
+/// email.parse("nobody") == None
+/// ```
+fn email.parse(t: Text): Option<Email> {
+  if Text.contains(t, "@") { Some(Email { address: Text.lower(Text.trim(t)) }) } else { None }
+}
+impl Eq<Email> { fn eq(a: Email, b: Email): Bool { a.address == b.address } }
+impl Order<Email> { fn compare(a: Email, b: Email): Ordering { Order.compare(a.address, b.address) } }
+impl Hash<Email> { fn hash(e: Email): Int { Hash.hash(e.address) } }
+impl Column<Email> {}
+impl Encode<Email> { fn encode(e: Email): Text { e.address } }
+impl Decode<Email> {
+  fn decode(j: Json): Result<Email, Text> {
+    match email.parse(Option.withDefault(Json.text(j), "")) { Some(e) => Ok(e), None => Err("expected an email address") }
+  }
+}
+
+type Address = { street: Text, city: Text }
+type Customer = { name: Text @Personal, email: Email @Personal, address: Address, since: Date, tags: Set<Text>, notes: Option<Text> }
+table customers: Table<Text, Customer>
+
+type Size = Small | Medium | Large
+type Status = Waiting | Paid(Date) | Sent(Date, Text)
+type Line = { item: Text, count: Int, price: Dec }
+/// One order.
+type Order = {
+  number: Int, customer: Text, placed: Instant, status: Status, lines: List<Line>,
+  size: Size, rates: Map<Text, Dec>, more: Json, stamp: Bytes, express: Bool
+}
+table orders: Table<Int, Order>
+
+type NewLine = { item: Text, count: Int, price: Dec }
+type NewOrder = { number: Int, customer: Text, placed: Instant, lines: List<NewLine>, size: Size, rates: Map<Text, Dec>, more: Json, stamp: Bytes, express: Option<Bool> }
+
+fn customers.save(id: Path<At>, c: Body<Customer>): Response @Personal / {Db} {
+  Table.put(customers, id.value.id, c.value);
+  Response.json(201, c.value)
+}
+type At = { id: Text }
+fn customers.show(req: Request): Option<Customer> / {Db} { Table.get(customers, Request.param(req, "id")?) }
+
+fn orders.make(o: Body<NewOrder>): Result<Response, HttpError> / {Db} {
+  let n = o.value;
+  if Table.get(customers, n.customer) == None { Err(HttpError.new(422, "no such customer: ${n.customer}")) } else {
+    let made = Order {
+      number: n.number, customer: n.customer, placed: n.placed, status: Waiting, size: n.size, rates: n.rates, more: n.more, stamp: n.stamp,
+      lines: List.map(n.lines, fn(l: NewLine) => Line { item: l.item, count: l.count, price: l.price }), express: Option.withDefault(n.express, false)
+    };
+    if Table.insert(orders, n.number, made) { Ok(Response.json(201, made)) } else { Err(HttpError.new(409, "there is an order ${n.number}")) }
+  }
+}
+fn orders.show(req: Request): Option<Order> / {Db} { Table.get(orders, Text.toInt(Request.param(req, "number")?)?) }
+
+fn app.router(): Router {
+  Router.routes([
+    Route.put("/customers/:id", customers.save), Route.get("/customers/:id", customers.show),
+    Route.post("/orders", orders.make), Route.get("/orders/:number", orders.show)
+  ])
+}
+
+test order.sizes { Json.encode([Small, Large]) == "[\"Small\",\"Large\"]" }
+test email.compares { email.parse("Ada@Example.org") == email.parse("ada@example.org") }

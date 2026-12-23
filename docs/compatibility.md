@@ -1,6 +1,6 @@
 # What stays the same in Shadowlang 1.x
 
-Shadowlang is at 0.6. Until 1.0, any version may change anything, and a new one can ask you to change your code. This page is the promise that starts with 1.0:
+Shadowlang is at 0.7. Until 1.0, any version may change anything, and a new one can ask you to change your code. This page is the promise that starts with 1.0:
 
 **What works with one 1.x version works with every later 1.x version.** To update, you replace the `shadow` program. You don't change your code, and no table has to migrate.
 

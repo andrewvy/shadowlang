@@ -20,11 +20,12 @@ doc Dec
 /// ```
 pub opaque type Dec = { units: Int, places: Int } for Dec.internal.make, Dec.units, Dec.places
 
-/// How to round a digit that is cut off. HalfUp rounds a 5 away from zero
-/// (2.5 is 3, -2.5 is -3), as people and most receipts do; HalfEven rounds it to
-/// the even neighbour (2.5 is 2, 3.5 is 4), as banks often do; Down cuts toward
-/// zero; Floor goes down and Ceiling up.
-pub type Dec.Rounding = HalfUp | HalfEven | Down | Floor | Ceiling
+/// How to round a digit that is cut off. The first three go to the nearer neighbour, and
+/// differ in a 5: HalfUp rounds it away from zero (2.5 is 3, -2.5 is -3), as people and most
+/// receipts do; HalfEven to the even neighbour (2.5 is 2, 3.5 is 4), as banks often do; HalfDown
+/// toward zero (2.5 is 2, 2.51 is 3). The others go one way whatever the digit is: Up away from
+/// zero (2.1 is 3, -2.1 is -3), Down toward zero, Ceiling up (-2.1 is -2) and Floor down.
+pub type Dec.Rounding = HalfUp | HalfEven | HalfDown | Up | Down | Ceiling | Floor
 
 fn Dec.internal.maxPlaces(): Int { 18 }
 
@@ -46,11 +47,13 @@ fn Dec.internal.divRound(n: Int, d: Int, mode: Dec.Rounding): Int {
     let ar = Int.abs(r);
     let half = Int.abs(d) - ar;
     match mode {
-      Down => q,
-      Floor => if neg { away } else { q },
-      Ceiling => if neg { q } else { away },
       HalfUp => if ar >= half { away } else { q },
       HalfEven => if ar > half { away } else { if ar == half && q % 2 != 0 { away } else { q } },
+      HalfDown => if ar > half { away } else { q },
+      Up => away,
+      Down => q,
+      Ceiling => if neg { q } else { away },
+      Floor => if neg { away } else { q },
     }
   }
 }
@@ -138,7 +141,7 @@ pub fn Dec.roundWith(d: Dec, places: Int, mode: Dec.Rounding): Dec {
 /// Rounded HalfUp (a 5 goes away from zero): Dec.round(2.345, 2) is 2.35, and Dec.round(2.5, 2) is 2.50.
 pub fn Dec.round(d: Dec, places: Int): Dec { Dec.roundWith(d, places, HalfUp) }
 
-/// The whole number at or below `d`, and at or above it.
+/// The largest whole number at or below `d`.
 pub fn Dec.floor(d: Dec): Dec { Dec.roundWith(d, 0, Floor) }
 
 /// The smallest whole number at or above `d`.
@@ -263,12 +266,6 @@ impl Hash<Dec> {
     Hash.hash([Dec.units(s), Dec.places(s)])
   }
 }
-
-/// `Less`, `Equal` or `Greater`, by value: 1.5 comes before 10.
-pub fn Dec.compare(a: Dec, b: Dec): Ordering { Order.compare(a, b) }
-
-/// Whether `a` is less than `b`.
-pub fn Dec.lessThan(a: Dec, b: Dec): Bool { Order.compare(a, b) == Less }
 
 /// The smaller of two decimals.
 pub fn Dec.min(a: Dec, b: Dec): Dec { if Order.compare(a, b) == Greater { b } else { a } }
@@ -410,11 +407,25 @@ test decimalsRound {
   ], fn(ok: Bool) => ok)
 }
 
+test decimalsRoundEachWay {
+  let to = fn(mode: Dec.Rounding) => List.map([20, 21, 25, 29, 35, 0 - 21, 0 - 25, 0 - 29, 0 - 35], fn(n: Int) => Dec.toUnitsWith(Dec.of(n, 1), 0, mode));
+  List.all([
+    to(HalfUp) == [2, 2, 3, 3, 4, 0 - 2, 0 - 3, 0 - 3, 0 - 4],
+    to(HalfEven) == [2, 2, 2, 3, 4, 0 - 2, 0 - 2, 0 - 3, 0 - 4],
+    to(HalfDown) == [2, 2, 2, 3, 3, 0 - 2, 0 - 2, 0 - 3, 0 - 3],
+    to(Up) == [2, 3, 3, 3, 4, 0 - 3, 0 - 3, 0 - 3, 0 - 4],
+    to(Down) == [2, 2, 2, 2, 3, 0 - 2, 0 - 2, 0 - 2, 0 - 3],
+    to(Ceiling) == [2, 3, 3, 3, 4, 0 - 2, 0 - 2, 0 - 2, 0 - 3],
+    to(Floor) == [2, 2, 2, 2, 3, 0 - 3, 0 - 3, 0 - 3, 0 - 4],
+    Dec.divWith(Dec.fromInt(1), Dec.fromInt(0 - 3), 2, Up) == Some(Dec.of(0 - 34, 2)) && Dec.divWith(Dec.fromInt(5), Dec.fromInt(4), 1, HalfDown) == Some(Dec.of(12, 1)),
+  ], fn(ok: Bool) => ok)
+}
+
 test decimalsCompare {
   List.all([
     List.sort([Dec.fromInt(10), Dec.of(15, 1), Dec.of(0 - 1, 0), Dec.of(149, 2)]) == [Dec.of(0 - 1, 0), Dec.of(149, 2), Dec.of(15, 1), Dec.fromInt(10)],
-    Dec.compare(Dec.of(0 - 15, 1), Dec.of(0 - 1, 0)) == Less && Dec.compare(Dec.of(1, 18), Dec.zero()) == Greater,
-    Dec.max(Dec.of(5, 1), Dec.of(49, 2)) == Dec.of(5, 1) && Dec.lessThan(Dec.of(1, 2), Dec.of(1, 1)),
+    Order.compare(Dec.of(0 - 15, 1), Dec.of(0 - 1, 0)) == Less && Order.compare(Dec.of(1, 18), Dec.zero()) == Greater,
+    Dec.max(Dec.of(5, 1), Dec.of(49, 2)) == Dec.of(5, 1) && Dec.of(1, 2) < Dec.of(1, 1),
     Dec.of(149, 2) < Dec.of(15, 1) && !(Dec.of(150, 2) < Dec.of(15, 1)) && Dec.of(150, 2) >= Dec.of(15, 1) && Dec.fromInt(10) > Dec.of(99, 1) && Dec.of(0 - 15, 1) < Dec.of(0 - 149, 2),
     Hash.hash(Dec.of(150, 2)) == Hash.hash(Dec.of(15, 1)) && Hash.hash(Dec.of(0, 2)) == Hash.hash(Dec.zero()) && List.dedup([Dec.of(150, 2), Dec.of(15, 1), Dec.of(3, 0)]) == [Dec.of(15, 1), Dec.of(3, 0)],
   ], fn(ok: Bool) => ok)

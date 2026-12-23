@@ -1,0 +1,544 @@
+// shadowlang/db: typed queries over tables, in pure Shadowlang.
+//
+// A query is a value built from a table and field paths, never SQL text:
+//
+//   db.from(todos) |> db.where(db.eq(.done, false)) |> db.orderBy(db.desc(.due)) |> db.all
+//
+// The library turns a query into a plan (plain JSON naming fields and holding values) and
+// hands it to the runtime's one query operation, Table.query. The runtime checks the plan
+// against the table's columns, and the table's driver answers it. Every query also carries
+// its meaning as Shadowlang functions: `db.eval` runs a query over a list with those, and
+// that is the answer every driver must give (the conformance suite compares them).
+//
+// The rules, the same on every database: fields compare by the `Eq` and `Order` of their type.
+// None comes before every Some, false before true, and text is ordered, and looked through, by
+// Unicode code point.
+//
+// A database knows nothing of an `impl Order`. So for a type whose constructors take no arguments
+// the plan names the ones a condition holds for, and says where each one goes in a sort. An opaque
+// type goes by the value inside it, once an `impl Column` says that its `Eq` and `Order` do.
+
+// ---------- plans: what the runtime reads ----------
+
+// One condition of a plan. Every op uses the same record; members an op doesn't read stay empty.
+type internal.Node = { op: Text, path: List<Text>, value: Json, values: List<Json>, args: List<internal.Node> }
+
+type internal.Rank = { value: Json, rank: Int }
+
+type internal.SortBy = { path: List<Text>, desc: Bool, ranks: Option<List<internal.Rank>> }
+
+type internal.After = { values: List<Json>, key: Json }
+
+type internal.Plan = { cond: internal.Node, order: List<internal.SortBy>, after: Option<internal.After>, limit: Option<Int>, offset: Int }
+
+fn internal.node(op: Text, path: List<Text>, value: Json, values: List<Json>, args: List<internal.Node>): internal.Node {
+  internal.Node { op, path, value, values, args }
+}
+
+// ---------- conditions ----------
+
+/// A condition on a row: a comparison ([db.eq], [db.lt], ...), or others put together with [db.and],
+/// [db.or] and [db.not].
+pub opaque type Cond<r> = { node: internal.Node, test: fn(r) -> Bool } for internal.compareWith, isIn, internal.search, and, or, not, always, internal.holds, internal.condNode
+
+fn internal.oneOf<r, a: Column>(f: Field<r, a>, vs: List<a>): internal.Node {
+  internal.node("in", Field.path(f), Json.from(()), List.map(vs, fn(v) => Field.cell(f, v)), [])
+}
+
+fn internal.compareWith<r, a: Column>(op: Text, f: Field<r, a>, v: a, keep: fn(a) -> Bool): Cond<r> {
+  let node = match Field.values(f) {
+    Some(all) => internal.oneOf(f, List.filter(all, keep)),
+    None => internal.node(op, Field.path(f), Field.cell(f, v), [], []),
+  };
+  Cond { node, test: fn(x: r) => keep(Field.get(f, x)) }
+}
+
+/// The field equals the value. Comparing an Option field with None finds the rows without one.
+pub fn eq<r, a: Eq + Column>(f: Field<r, a>, v: a): Cond<r> { internal.compareWith("eq", f, v, fn(x: a) => x == v) }
+
+/// The field is anything but the value.
+pub fn ne<r, a: Eq + Column>(f: Field<r, a>, v: a): Cond<r> { internal.compareWith("ne", f, v, fn(x: a) => x != v) }
+
+/// The field comes before the value. None comes before every Some.
+pub fn lt<r, a: Order + Column>(f: Field<r, a>, v: a): Cond<r> { internal.compareWith("lt", f, v, fn(x: a) => x < v) }
+
+/// The field comes before the value or equals it.
+pub fn le<r, a: Order + Column>(f: Field<r, a>, v: a): Cond<r> { internal.compareWith("le", f, v, fn(x: a) => x <= v) }
+
+/// The field comes after the value.
+pub fn gt<r, a: Order + Column>(f: Field<r, a>, v: a): Cond<r> { internal.compareWith("gt", f, v, fn(x: a) => x > v) }
+
+/// The field comes after the value or equals it.
+pub fn ge<r, a: Order + Column>(f: Field<r, a>, v: a): Cond<r> { internal.compareWith("ge", f, v, fn(x: a) => x >= v) }
+
+/// The field is one of the values (at most 1,000).
+pub fn isIn<r, a: Eq + Column>(f: Field<r, a>, vs: List<a>): Cond<r> {
+  let one = fn(x: a) => List.contains(vs, x);
+  let named = match Field.values(f) {
+    Some(all) => List.filter(all, one),
+    None => vs,
+  };
+  Cond { node: internal.oneOf(f, named), test: fn(x: r) => one(Field.get(f, x)) }
+}
+
+fn internal.search<r>(op: Text, f: Field<r, Text>, t: Text, found: fn(Text) -> Bool): Cond<r> {
+  Cond { node: internal.node(op, Field.path(f), Field.cell(f, t), [], []), test: fn(x: r) => found(Field.get(f, x)) }
+}
+
+// Where the code points of `part` are in a text, as a database finds them.
+fn internal.find(t: Text, part: Text): Option<Int> { Bytes.find(Bytes.fromText(t), Bytes.fromText(part), 0) }
+
+/// The text field contains the text, letter case and all. Any part counts, also of what a person
+/// sees as one character: "👍" is found in "👍🏽".
+pub fn contains<r>(f: Field<r, Text>, t: Text): Cond<r> { internal.search("contains", f, t, fn(x) => internal.find(x, t) != None) }
+
+/// The text field contains the text, with capitals and small letters taken as the same. For a search
+/// box: an empty text is in every one, so it keeps every row.
+pub fn containsIgnoreCase<r>(f: Field<r, Text>, t: Text): Cond<r> {
+  internal.search("containsIgnoreCase", f, t, fn(x) => internal.find(Text.lower(x), Text.lower(t)) != None)
+}
+
+/// The text field begins with the text, letter case and all.
+pub fn startsWith<r>(f: Field<r, Text>, t: Text): Cond<r> { internal.search("startsWith", f, t, fn(x) => internal.find(x, t) == Some(0)) }
+
+/// Both conditions hold.
+pub fn and<r>(a: Cond<r>, b: Cond<r>): Cond<r> {
+  Cond { node: internal.node("and", [], Json.from(()), [], [a.node, b.node]), test: fn(x: r) => a.test(x) && b.test(x) }
+}
+
+/// At least one of the conditions holds.
+pub fn or<r>(a: Cond<r>, b: Cond<r>): Cond<r> {
+  Cond { node: internal.node("or", [], Json.from(()), [], [a.node, b.node]), test: fn(x: r) => a.test(x) || b.test(x) }
+}
+
+/// The condition doesn't hold.
+pub fn not<r>(a: Cond<r>): Cond<r> {
+  Cond { node: internal.node("not", [], Json.from(()), [], [a.node]), test: fn(x: r) => !a.test(x) }
+}
+
+/// Every row.
+pub fn always<r>(): Cond<r> { Cond { node: internal.node("all", [], Json.from(()), [], []), test: fn(_x: r) => true } }
+
+fn internal.holds<r>(c: Cond<r>, x: r): Bool { c.test(x) }
+
+fn internal.condNode<r>(c: Cond<r>): internal.Node { c.node }
+
+// ---------- order ----------
+
+/// One field to sort by, from [db.asc] or [db.desc].
+pub opaque type Sort<r> = { sort: internal.SortBy, cell: fn(r) -> Json, compare: fn(r, r) -> Ordering } for internal.sort, internal.sortBy, internal.sortCell, internal.compareBy
+
+/// Smallest first: None, then false, then text by code point.
+pub fn asc<r, a: Order + Column>(f: Field<r, a>): Sort<r> { internal.sort(f, false) }
+
+/// Largest first.
+pub fn desc<r, a: Order + Column>(f: Field<r, a>): Sort<r> { internal.sort(f, true) }
+
+fn internal.sort<r, a: Order + Column>(f: Field<r, a>, desc: Bool): Sort<r> {
+  Sort {
+    sort: internal.SortBy { path: Field.path(f), desc, ranks: Option.map(Field.values(f), fn(all) => internal.ranks(f, all)) },
+    cell: fn(x: r) => Field.cell(f, Field.get(f, x)),
+    compare: fn(x: r, y: r) => if desc { Order.compare(Field.get(f, y), Field.get(f, x)) } else { Order.compare(Field.get(f, x), Field.get(f, y)) },
+  }
+}
+
+type internal.Ranked<a> = { last: Option<a>, rank: Int, ranks: List<internal.Rank> }
+
+// Where each value of a field goes in the order of its type. Equal ones go to the same place.
+fn internal.ranks<r, a: Order + Column>(f: Field<r, a>, all: List<a>): List<internal.Rank> {
+  let ranked = List.fold(List.sort(all), internal.Ranked { last: None, rank: 0, ranks: [] }, fn(so, x) => {
+    let rank = match so.last {
+      Some(before) => if before < x { so.rank + 1 } else { so.rank },
+      None => 0,
+    };
+    internal.Ranked { last: Some(x), rank, ranks: List.append(so.ranks, internal.Rank { value: Field.cell(f, x), rank }) }
+  });
+  ranked.ranks
+}
+
+fn internal.sortBy<r>(s: Sort<r>): internal.SortBy { s.sort }
+
+fn internal.sortCell<r>(s: Sort<r>, x: r): Json { s.cell(x) }
+
+fn internal.compareBy<r>(s: Sort<r>, x: r, y: r): Ordering { s.compare(x, y) }
+
+// ---------- queries ----------
+
+/// A query over one table: what to keep, in which order, and how much of it. It reads nothing until
+/// one of [db.all], [db.rows], [db.first], [db.count], [db.exists] or [db.page] runs it. `e` is what
+/// reading the table performs: `Db<todos>` for the table `todos`.
+pub opaque type Query<k, r, e> = { table: Table<k, r, {e}>, conds: List<Cond<r>>, sorts: List<Sort<r>>, limit: Option<Int>, offset: Int, after: Option<internal.After> } for from, where, orderBy, limit, offset, plan, all, rows, first, count, exists, page, eval
+
+/// Every query starts from one table, and keeps every row until told otherwise.
+pub fn from<k, r, e>(t: Table<k, r, {e}>): Query<k, r, {e}> {
+  Query { table: t, conds: [], sorts: [], limit: None, offset: 0, after: None }
+}
+
+/// Keep the rows the condition holds for. Several `where`s must all hold.
+pub fn where<k, r, e>(q: Query<k, r, {e}>, c: Cond<r>): Query<k, r, {e}> {
+  Query { conds: List.append(q.conds, c), ..q }
+}
+
+/// Keep the rows whose field equals the value, or every row if there is no value. For a filter that
+/// may be left empty: `db.whereSome(.status, Request.query(req, "status"))`.
+pub fn whereSome<k, r, a: Eq + Column, e>(q: Query<k, r, {e}>, f: Field<r, a>, v: Option<a>): Query<k, r, {e}> {
+  match v {
+    Some(v) => where(q, eq(f, v)),
+    None => q,
+  }
+}
+
+/// Sort by a field; call again to break ties by another. The key always breaks the last tie.
+pub fn orderBy<k, r, e>(q: Query<k, r, {e}>, s: Sort<r>): Query<k, r, {e}> {
+  Query { sorts: List.append(q.sorts, s), ..q }
+}
+
+/// At most n rows (n at most 10,000).
+pub fn limit<k, r, e>(q: Query<k, r, {e}>, n: Int): Query<k, r, {e}> { Query { limit: Some(n), ..q } }
+
+/// Leave out the first n rows. To show pages, [db.page] is faster and misses no row when others are
+/// added meanwhile.
+pub fn offset<k, r, e>(q: Query<k, r, {e}>, n: Int): Query<k, r, {e}> { Query { offset: n, ..q } }
+
+fn internal.condOf<r>(cs: List<Cond<r>>): internal.Node {
+  if List.isEmpty(cs) { internal.condNode(always()) } else { internal.node("and", [], Json.from(()), [], List.map(cs, internal.condNode)) }
+}
+
+/// The plan the runtime gets: plain JSON, never SQL.
+pub fn plan<k, r, e>(q: Query<k, r, {e}>): Json {
+  Json.from(internal.Plan { cond: internal.condOf(q.conds), order: List.map(q.sorts, internal.sortBy), after: q.after, limit: q.limit, offset: q.offset })
+}
+
+/// The rows, without their keys.
+pub fn all<k, r, e>(q: Query<k, r, {e}>): List<r> / {e} {
+  List.map(Table.query(q.table, plan(q)), fn(row) => row.value)
+}
+
+/// Rows with their keys.
+pub fn rows<k, r, e>(q: Query<k, r, {e}>): List<TableRow<k, r>> / {e} { Table.query(q.table, plan(q)) }
+
+/// The first row, if there is one.
+pub fn first<k, r, e>(q: Query<k, r, {e}>): Option<r> / {e} { List.get(all(limit(q, 1)), 0) }
+
+/// How many rows the conditions keep (order, limit and offset don't count).
+pub fn count<k, r, e>(q: Query<k, r, {e}>): Int / {e} { Table.queryCount(q.table, plan(q)) }
+
+/// Whether the conditions keep any row (order, limit and offset don't count). It looks no further
+/// than the first one.
+pub fn exists<k, r, e>(q: Query<k, r, {e}>): Bool / {e} {
+  let one = Query { sorts: [], limit: Some(1), offset: 0, after: None, ..q };
+  !List.isEmpty(Table.query(q.table, plan(one)))
+}
+
+// ---------- rows and what they point to ----------
+
+/// A row, and the one in another table that a field of it is the key of (None if there is no such
+/// row). See [db.with].
+pub type With<r, o> = { row: r, other: Option<o> }
+
+/// Each row together with the one in another table that a field of it is the key of:
+///
+/// ```text
+/// db.all(db.from(orders)) |> db.with(.customer, customers)
+/// ```
+///
+/// All of the others are read at once, however many rows there are.
+pub fn with<r, k, o, e>(rows: List<r>, f: Field<r, k>, t: Table<k, o, {e}>): List<With<r, o>> / {e} {
+  let others = Table.getMany(t, List.map(rows, fn(x) => Field.get(f, x)));
+  List.map(std.List.zip(rows, others), fn(p) => With { row: p.first, other: p.second })
+}
+
+// ---------- paging ----------
+
+/// Where a page ended: opaque text, safe to hand to a client and take back.
+pub opaque type Cursor = { at: internal.After } for page, cursorText, cursorFrom, Eq.Cursor
+
+impl Eq<Cursor> {
+  fn eq(a: Cursor, b: Cursor): Bool { a.at == b.at }
+}
+
+/// One page: its rows, and where the next one starts if there are more.
+pub type Page<r> = { rows: List<r>, next: Option<Cursor> }
+
+/// One page of n rows after the cursor (the first page with None), in the query's order.
+/// Keyset paging: a page is found by the last row's sort values and key, never by counting rows.
+pub fn page<k: Encode, r, e>(q: Query<k, r, {e}>, n: Int, after: Option<Cursor>): Page<r> / {e} {
+  let at = Option.map(after, fn(c) => c.at);
+  let got = Table.query(q.table, plan(Query { after: at, limit: Some(n + 1), offset: 0, ..q }));
+  let rows = std.List.take(got, n);
+  let next = if List.length(got) > n {
+    Option.map(List.get(rows, List.length(rows) - 1), fn(row) => Cursor { at: internal.After { values: List.map(q.sorts, fn(s) => internal.sortCell(s, row.value)), key: Json.from(row.key) } })
+  } else {
+    None
+  };
+  Page { rows: List.map(rows, fn(row) => row.value), next }
+}
+
+/// A cursor as text, for a link or a client.
+pub fn cursorText(c: Cursor): Text { Bytes.base64(Bytes.fromText(Json.encode(c.at))) }
+
+/// A cursor back from its text, or None when the text is not one.
+pub fn cursorFrom(t: Text): Option<Cursor> {
+  let Some(b) = Bytes.fromBase64(t) else { None };
+  let Some(s) = Bytes.toText(b) else { None };
+  let Some(j) = Json.parse(s) else { None };
+  let Some(vs) = Option.andThen(Json.get(j, "values"), Json.list) else { None };
+  let Some(key) = Json.get(j, "key") else { None };
+  Some(Cursor { at: internal.After { values: vs, key } })
+}
+
+// ---------- the reference answer ----------
+
+/// The query run over rows in memory, with the query's own Shadowlang meaning. Tests use it
+/// for tables they hold in a list, and every driver must answer the same.
+pub fn eval<k: Order, r, e>(q: Query<k, r, {e}>, rows: List<TableRow<k, r>>): List<TableRow<k, r>> {
+  let kept = List.filter(rows, fn(row) => std.List.all(q.conds, fn(c) => internal.holds(c, row.value)));
+  let sorted = internal.sortWith(kept, fn(a, b) => internal.cmpRows(q.sorts, a, b));
+  let skipped = std.List.drop(sorted, q.offset);
+  match q.limit {
+    Some(n) => std.List.take(skipped, n),
+    None => skipped,
+  }
+}
+
+// By the first sort in which they differ, or by key.
+fn internal.cmpRows<k: Order, r>(sorts: List<Sort<r>>, a: TableRow<k, r>, b: TableRow<k, r>): Ordering {
+  List.fold(List.reverse(sorts), Order.compare(a.key, b.key), fn(later, s) => match internal.compareBy(s, a.value, b.value) {
+    Equal => later,
+    o => o,
+  })
+}
+
+// A stable insertion sort with a comparison.
+fn internal.sortWith<a>(xs: List<a>, cmp: fn(a, a) -> Ordering): List<a> {
+  List.fold(xs, [], fn(sorted, x) => {
+    let before = List.filter(sorted, fn(y) => cmp(y, x) != Greater);
+    let after = List.filter(sorted, fn(y) => cmp(y, x) == Greater);
+    List.concat(List.append(before, x), after)
+  })
+}
+
+// ---------- transactions ----------
+
+/// db.atomic(f) runs f so that all it does to tables goes in together or not at all, as if
+/// nothing else had run meanwhile. If f answers Err or fails (Fail.fail), nothing is written. f
+/// reads the rows as of one moment, and its own writes; when another transaction gets in its way
+/// (both book the last seat), it runs again from its start, up to 20 times.
+/// Jobs f queues (Jobs.enqueue) go in with its writes: queued once, and only if the writes go in.
+/// What can't be taken back is refused inside f: requests to other services, key-value writes
+/// and saved files. Do those before or after, or in a job that f queues.
+/// A db.atomic inside another is part of it: if it answers Err or fails, only what it did itself
+/// is taken back.
+/// Keep f short. SQLite runs one transaction at a time, so everyone else waits for f to end.
+pub fn atomic<a, e>(f: fn() -> a / {e}): a / {Fail<Text>, e} {
+  match Table.atomic(f) {
+    Some(v) => v,
+    None => Fail.fail("db.atomic gave up: others kept changing what it read (20 tries)"),
+  }
+}
+
+/// The rule that a write broke, with the table and the fields that it is on. See [db.attempt].
+///
+/// `rule` is "unique", or "references" if the field has a key that the other table doesn't have, or
+/// "inUse" for the delete of a row that others refer to: then `table` and `fields` are of those.
+pub type Refused = { rule: Text, table: Text, fields: List<Text> }
+
+fn internal.refused(rule: Json): Refused {
+  match Json.decode(rule) { Ok(r) => r, Err(_) => Refused { rule: "", table: "", fields: [] } }
+}
+
+/// db.attempt(f) is [db.atomic] for writes that a rule of their table may stop, such as a
+/// [db.unique] field: then the answer is Err with that rule, and it is as if f had not run.
+///
+/// ```text
+/// match db.attempt(fn() => Table.insert(users, id, user)) {
+///   Ok(_) => Response.redirect("/"),
+///   Err(no) => signUp("Somebody else has this ${Text.join(no.fields, " and ")}"),
+/// }
+/// ```
+///
+/// To see first whether something is taken helps nobody who asks at the same moment. This does.
+pub fn attempt<a, e>(f: fn() -> a / {e}): Result<a, Refused> / {e} {
+  match Table.attempt(f) { Ok(v) => Ok(v), Err(rule) => Err(internal.refused(rule)) }
+}
+
+// ---------- what a table keeps ----------
+
+// What the runtime reads of a rule. `refused` says why it can't be one.
+type internal.Rule = { rule: Text, paths: List<List<Text>>, onDelete: Option<Text>, refused: Option<Text> }
+
+fn internal.ruleOf(plan: Json): Result<internal.Rule, HttpError> { Json.decode(plan) }
+
+fn internal.rule<k, r>(rule: internal.Rule, tables: List<TableRef>): TableRule<k, r> { TableRule { plan: Json.from(rule), tables } }
+
+fn internal.first<k, r, a: Eq + Column>(rule: Text, f: Field<r, a>): TableRule<k, r> {
+  internal.on(internal.Rule { rule, paths: [], onDelete: None, refused: None }, [], f)
+}
+
+// One more field of a rule. The database compares its values itself.
+fn internal.on<k, r, a: Eq + Column>(rule: internal.Rule, tables: List<TableRef>, f: Field<r, a>): TableRule<k, r> {
+  let path = Field.path(f);
+  let all = Option.withDefault(Field.values(f), []);
+  let refused = if rule.rule == "unique" && List.length(List.dedup(all)) < List.length(all) {
+    Some("the `Eq` of the type of `${Text.join(path, ".")}` takes some of its values for the same, which a database can't")
+  } else {
+    rule.refused
+  };
+  internal.rule(internal.Rule { paths: List.append(rule.paths, path), refused, ..rule }, tables)
+}
+
+/// No two rows of the table have the same in this field, or with [db.then] in all of several. It
+/// stands above the table:
+///
+/// ```text
+/// #[db.unique(.number)]
+/// #[db.unique(.room) |> db.then(.day)]
+/// table bookings: Table<Int, Booking>
+/// ```
+///
+/// A row with None in one of the fields is like no other. The field can't be one labelled `@Secret`:
+/// whoever writes a guess would learn whether it is right.
+///
+/// A write that would make two rows alike does not happen: a request gets a 409 that names the
+/// field, and [db.attempt] gives it to code. The same goes for a table in a test.
+pub fn unique<k, r, a: Eq + Column>(f: Field<r, a>): TableRule<k, r> { internal.first("unique", f) }
+
+/// The database finds rows by this field without looking at all of them, and gives them in its
+/// order. With [db.then] that also goes for those with the same in this one. It stands above the
+/// table:
+///
+/// ```text
+/// #[db.index(.status) |> db.then(.due)]
+/// table invoices: Table<Int, Invoice>
+/// ```
+///
+/// No answer changes, only how fast a query gives it: `status` alone, or `status` with a range or
+/// an order of `due`. That pays from about ten thousand rows on. Each index makes every write a
+/// little slower. A field with a [db.unique] or a [db.references] has one already.
+pub fn index<k, r, a: Eq + Column>(f: Field<r, a>): TableRule<k, r> { internal.first("index", f) }
+
+/// One more field for a [db.unique] or a [db.index].
+pub fn then<k, r, a: Eq + Column>(rule: TableRule<k, r>, f: Field<r, a>): TableRule<k, r> {
+  match internal.ruleOf(rule.plan) { Ok(r) => internal.on(r, rule.tables, f), Err(_) => rule }
+}
+
+/// The field has the key of a row in another table, and that row is there. It stands above the
+/// table:
+///
+/// ```text
+/// #[db.references(.customer, customers)]
+/// table invoices: Table<Int, Invoice>
+/// ```
+///
+/// An invoice for a customer that doesn't exist is not written, and a customer who has invoices is
+/// not deleted. Either way a request gets a 409, and [db.attempt] gives it to code. With
+/// [db.cascade], the invoices are deleted along with their customer. The field can't be one
+/// labelled `@Secret`: a delete that is refused says that a row has that key.
+///
+/// Where the field may be empty, it is [db.mayReference]. [db.with] gets the rows that a list
+/// refers to.
+pub fn references<k, r, t, s, e>(f: Field<r, t>, to: Table<t, s, {e}>): TableRule<k, r> { internal.to(f, to) }
+
+/// [db.references] for a field that may be None, which refers to nothing. With [db.clear], the
+/// delete of a row makes the field None in those that refer to it.
+///
+/// ```text
+/// #[db.mayReference(.quote, quotes) |> db.clear]
+/// table invoices: Table<Int, Invoice>
+/// ```
+pub fn mayReference<k, r, t, s, e>(f: Field<r, Option<t>>, to: Table<t, s, {e}>): TableRule<k, r> { internal.to(f, to) }
+
+fn internal.to<k, r, a, t, s, e>(f: Field<r, a>, to: Table<t, s, {e}>): TableRule<k, r> {
+  internal.rule(internal.Rule { rule: "references", paths: [Field.path(f)], onDelete: None, refused: None }, [Table.ref(to)])
+}
+
+/// For a [db.references]: a row is deleted along with the one that it refers to, and so are those
+/// that refer to it with `cascade` themselves.
+///
+/// ```text
+/// #[db.references(.invoice, invoices) |> db.cascade]
+/// table lines: Table<Int, Line>
+/// ```
+///
+/// Code that deletes an invoice then also deletes lines, which it may do without `Db<lines>`.
+pub fn cascade<k, r>(rule: TableRule<k, r>): TableRule<k, r> { internal.onDelete(rule, "cascade") }
+
+/// For a [db.mayReference]: when the row that a field refers to is deleted, the field becomes None.
+pub fn clear<k, r>(rule: TableRule<k, r>): TableRule<k, r> { internal.onDelete(rule, "clear") }
+
+fn internal.onDelete<k, r>(rule: TableRule<k, r>, does: Text): TableRule<k, r> {
+  match internal.ruleOf(rule.plan) {
+    Ok(r) => {
+      let refused = if r.rule == "references" { r.refused } else { Some("`db.${does}` is for a reference, not for `${r.rule}`") };
+      internal.rule(internal.Rule { onDelete: Some(does), refused, ..r }, rule.tables)
+    },
+    Err(_) => rule,
+  }
+}
+
+type internal.Size = Small | Medium | Large
+
+type internal.Shirt = { size: internal.Size, worn: Option<Int>, name: Text }
+
+test aConditionNamesTheConstructorsItHoldsFor {
+  let values = fn(c: Cond<internal.Shirt>) => internal.condNode(c).values;
+  values(lt(.size, Large)) == List.map([Small, Medium], Json.from) && values(ne(.size, Medium)) == List.map([Small, Large], Json.from) && values(isIn(.size, [Large, Large])) == [Json.from(Large)]
+}
+
+test aSortSaysWhereEachConstructorGoes {
+  let bySize: Sort<internal.Shirt> = desc(.size);
+  let ranks = Option.withDefault(internal.sortBy(bySize).ranks, []);
+  List.map(ranks, fn(r) => r.value) == List.map([Small, Medium, Large], Json.from) && List.map(ranks, fn(r) => r.rank) == [0, 1, 2]
+}
+
+test otherFieldsAreComparedByValue {
+  let worn: Cond<internal.Shirt> = gt(.worn, None);
+  let byName: Sort<internal.Shirt> = asc(.name);
+  internal.condNode(worn).op == "gt" && internal.sortBy(byName).ranks == None
+}
+
+test aSearchGoesByCodePoints {
+  let has = fn(c: Cond<internal.Shirt>, name: Text) => internal.holds(c, internal.Shirt { size: Small, worn: None, name });
+  has(contains(.name, "👍"), "a 👍🏽") && has(startsWith(.name, "👍"), "👍🏽") && !has(startsWith(.name, "👍"), "a 👍🏽") && !has(contains(.name, "A"), "a 👍🏽") && has(contains(.name, ""), "")
+}
+
+test aSearchMayLeaveOutLetterCase {
+  let has = fn(part: Text, name: Text) => {
+    let c: Cond<internal.Shirt> = containsIgnoreCase(.name, part);
+    internal.holds(c, internal.Shirt { size: Small, worn: None, name })
+  };
+  has("éCL", "Éclair") && has("ΣΑΣ", "σας") && has("", "") && !has("eclair", "Éclair")
+}
+
+test aCursorIsNotAnyText { std.List.all(["", "nonsense", "e30="], fn(t: Text) => cursorFrom(t) == None) }
+
+test aRuleNamesItsFields {
+  let one: TableRule<Int, internal.Shirt> = index(.size) |> then(.name);
+  let rule = internal.ruleOf(one.plan);
+  rule == Ok(internal.Rule { rule: "index", paths: [["size"], ["name"]], onDelete: None, refused: None })
+}
+
+test aReferenceSaysWhatADeleteDoes {
+  let planOf = fn(rule: TableRule<Int, internal.Shirt>) => internal.ruleOf(rule.plan);
+  let rule = internal.Rule { rule: "references", paths: [["name"]], onDelete: None, refused: None };
+  let to: TableRule<Int, internal.Shirt> = internal.rule(rule, []);
+  let onUnique = match planOf(unique(.name) |> cascade) { Ok(r) => r.refused, Err(_) => None };
+  planOf(cascade(to)) == Ok(internal.Rule { onDelete: Some("cascade"), ..rule }) && planOf(clear(to)) == Ok(internal.Rule { onDelete: Some("clear"), ..rule })
+    && onUnique == Some("`db.cascade` is for a reference, not for `unique`")
+}
+
+type internal.Mood = Fine | Good | Bad
+
+impl Eq<internal.Mood> {
+  fn eq(a: internal.Mood, b: internal.Mood): Bool {
+    let bad = fn(m: internal.Mood) => match m { Bad => true, _ => false };
+    bad(a) == bad(b)
+  }
+}
+
+type internal.Day = { mood: internal.Mood, date: Int }
+
+test aRuleOnlyADatabaseCouldKeepIsRefused {
+  let refused = fn(rule: TableRule<Int, internal.Day>) => match internal.ruleOf(rule.plan) { Ok(r) => r.refused != None, Err(_) => true };
+  refused(unique(.mood)) && refused(unique(.date) |> then(.mood)) && refused(unique(.mood) |> then(.date)) && !refused(unique(.date)) && !refused(index(.mood))
+}
