@@ -167,7 +167,10 @@ const COMMANDS: &[(&str, &[&str])] = &[
             "hub-url",
             "hub-env",
             "operator-token-file",
-            "systemd",
+            "no-service",
+            "client-ip-header",
+            "env-key-file",
+            "ssh-key",
             "app",
             "region",
             "bucket",
@@ -201,7 +204,7 @@ const COMMANDS: &[(&str, &[&str])] = &[
 ];
 
 /// Flags that are read only to say what took their place.
-const GONE: &[(&str, &[&str])] = &[("serve", &["hub-store", "hub-store-objects", "hub-store-packs"]), ("hub", &["shadowlang", "rust"])];
+const GONE: &[(&str, &[&str])] = &[("serve", &["hub-store", "hub-store-objects", "hub-store-packs"]), ("hub", &["shadowlang", "rust", "systemd"])];
 
 /// What people call one of ours, from other tools or from another command.
 const OTHER_NAMES: &[(&str, &str)] = &[("branch", "on"), ("message", "intent"), ("m", "intent"), ("identity", "as"), ("output", "out"), ("allow", "grant")];
@@ -228,6 +231,32 @@ pub fn listing(asked: &str) -> Value {
     commands.retain(|c| own(c).is_some() && (asked == c || !crate::commands().iter().any(|x| x == asked)));
     let commands: Vec<Value> = commands.iter().map(|c| json!({ "name": c, "subcommands": subcommands(c), "flags": own(c) })).collect();
     json!({ "commands": commands, "flags": COMMON })
+}
+
+/// The variable that sets an option of `shadow serve`: SHADOW_CLIENT_IP_HEADER for `--client-ip-header`.
+pub fn variable(flag: &str) -> String {
+    format!("SHADOW_{}", flag.to_uppercase().replace('-', "_"))
+}
+
+/// The options that can be variables: all of `shadow serve` but the settings, whose names are
+/// SHADOW_CONFIG_<name>.
+pub fn of_serve() -> Vec<&'static str> {
+    own("serve").unwrap_or_default().iter().copied().filter(|f| *f != "config").collect()
+}
+
+/// `a` with the options among `flags` that come as variables, as containers and service files set
+/// them. The command line wins.
+pub fn with_variables(a: &Args, flags: &[&str], var: impl Fn(&str) -> Option<String>) -> Args {
+    let mut a = a.clone();
+    for flag in flags {
+        // Kubernetes sets SHADOW_PORT=tcp://.. for a service that is called `shadow`.
+        let said = var(&variable(flag)).filter(|v| !v.is_empty() && !v.starts_with("tcp://"));
+        if let Some(v) = said.filter(|_| !a.has(flag)) {
+            let v = if v == "1" && crate::SWITCHES.contains(flag) { "true".into() } else { v };
+            a.flags.insert(flag.to_string(), vec![v]);
+        }
+    }
+    a
 }
 
 /// Whether a command takes a flag. `shadow store` is also the old name of `shadow hub`.

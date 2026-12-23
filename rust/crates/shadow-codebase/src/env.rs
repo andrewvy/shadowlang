@@ -447,13 +447,24 @@ pub struct EnvBase {
     tables: Arc<TableNames>,
     sealed: Arc<HashMap<String, String>>,
     impls: Arc<Vec<(String, String)>>,
+    /// What the library that writes queries is pinned as.
+    queries: Option<String>,
 }
+
+/// The library that asks a database for some of a table's rows.
+const QUERIES: &str = "shadowlang/db";
 
 impl EnvBase {
     pub fn new(cb: &Codebase, ns: &NsMap) -> EnvBase {
+        let is_queries = |h: &String| matches!(cb.try_def(h).as_deref(), Some(Def::Lib(l)) if l.name == QUERIES);
+        let queries = ns.iter().find(|(n, h)| !n.contains('.') && cb.is_lib_hash(h) && is_queries(h)).map(|(n, _)| n.clone());
         let impls = ns.iter().filter(|(_, h)| cb.kind_of(h) == Some(crate::Kind::Impl)).map(|(n, h)| (n.clone(), h.clone())).collect();
         let NsNames { rev, tables, .. } = NsNames::new(cb, ns, &[]);
-        EnvBase { rev, tables, sealed: Arc::new(cb.sealed_types(ns)), impls: Arc::new(impls) }
+        EnvBase { rev, tables, sealed: Arc::new(cb.sealed_types(ns)), impls: Arc::new(impls), queries }
+    }
+
+    pub(crate) fn queries(&self) -> Option<&str> {
+        self.queries.as_deref()
     }
 
     /// The namespace's trait impls (name, hash), in namespace order.

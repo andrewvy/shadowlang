@@ -52,6 +52,7 @@ use shadow_store::ObjectStore;
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -112,8 +113,11 @@ pub struct ServeOptions {
     /// Where the `Seal` effect's master key comes from (SHADOW_MASTER_KEY, --master-key-file).
     pub master_key: Option<shadow_runtime::seal::MasterKey>,
     /// This environment's private key (an X-Wing seed, base64), which opens the secrets its
-    /// record names (`shadow serve --env-key-file`, SHADOW_ENV_KEY).
+    /// record names (SHADOW_ENV_KEY).
     pub env_key: Option<String>,
+    /// The file that has it, when `env_key` doesn't. It is read each time there are secrets to
+    /// open, so a key that comes later needs no restart.
+    pub env_key_file: Option<PathBuf>,
     /// The most memory the code of one request, live view step or job may hold
     /// (`shadow serve --request-memory`); None for no limit. Counted only in a program whose
     /// allocator is `shadow_runtime::memory::Counting`, as `shadow` is.
@@ -152,6 +156,7 @@ impl Default for ServeOptions {
             objects: None,
             master_key: None,
             env_key: None,
+            env_key_file: None,
             request_memory: Some(DEFAULT_REQUEST_MEMORY),
             request_ms: REQUEST_MS,
             explain: false,
@@ -205,6 +210,7 @@ pub(crate) struct State {
     /// (shadow_runtime::resources): shared by every version served that uses the same one.
     pub(crate) resources: Arc<shadow_runtime::resources::Resources>,
     env_key: Option<String>,
+    env_key_file: Option<PathBuf>,
     request_memory: Option<usize>,
     request_ms: i64,
     explain: bool,
@@ -324,6 +330,17 @@ impl State {
         }
     }
 
+    /// The key that opens the environment's secrets: the one it was started with, or what is in
+    /// its file by now.
+    fn private_key(&self) -> shadow_deploy::Result<Option<String>> {
+        let Some(file) = self.env_key_file.as_ref().filter(|_| self.env_key.is_none()) else { return Ok(self.env_key.clone()) };
+        match std::fs::read_to_string(file) {
+            Ok(key) => Ok(Some(key.trim().to_string()).filter(|k| !k.is_empty())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(shadow_deploy::err("io", format!("can't read {}: {e}", file.display()))),
+        }
+    }
+
     /// This server is too old for the record with this etag, so it stays on what it serves.
     fn too_old(&self, etag: &str, why: &Error) -> Read {
         *self.too_old.lock().unwrap() = Some(etag.to_string());
@@ -433,7 +450,7 @@ impl State {
         // checked or opened keeps the last good version serving, as a failed migration does.
         let fp = shadow_deploy::secrets::SecretSet::fingerprint_of(&rec);
         if self.handler.secrets.read().unwrap().fingerprint != fp {
-            match shadow_deploy::secrets::SecretSet::load(self.store.as_ref(), &self.env, &rec, self.env_key.as_deref()).await {
+            match shadow_deploy::secrets::SecretSet::load(self.store.as_ref(), &self.env, &rec, || self.private_key()).await {
                 Ok(set) => {
                     if !set.names().is_empty() {
                         (self.log)(&format!("{}: opened {} secret(s): {}", self.env, set.names().len(), set.names().join(", ")));
@@ -1748,13 +1765,18 @@ fn health(st: &Arc<State>) -> Response<Body> {
     if let Some(t) = down {
         status.push_str(&format!(", Hub unreachable since {}", shadow_deploy::util::iso(t)));
     }
-    if st.too_old.lock().unwrap().is_some() {
-        status.push_str(", needs an update to serve the newest version");
-    }
+    let stays = st.stays();
+    status.push_str(match stays {
+        Some("update") => ", needs an update to serve the newest version",
+        Some("tables") => ", couldn't change its tables for the newest version",
+        Some(_) => ", can't open the secrets of the newest version",
+        None => "",
+    });
     let body = serde_json::json!({
         "env": st.env,
         "ns": ns,
         "seq": cur.as_ref().map(|x| x.rec.seq),
+        "stays": stays,
         "hub": if st.kept.is_none() { serde_json::Value::Null } else { serde_json::json!({ "reachable": down.is_none(), "downSince": down.map(shadow_deploy::util::iso) }) },
         "status": status,
     })
@@ -2465,6 +2487,7 @@ pub async fn serve(cb: Codebase, mut envs: Environments, env: &str, mut opts: Se
             realizing: Default::default(),
             resources: Arc::new(shadow_runtime::resources::Resources::new()),
             env_key: opts.env_key.clone(),
+            env_key_file: opts.env_key_file.clone(),
             request_memory: opts.request_memory,
             request_ms: opts.request_ms,
             explain: opts.explain,

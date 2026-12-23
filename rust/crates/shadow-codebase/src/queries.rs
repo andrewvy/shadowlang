@@ -2,7 +2,7 @@
 //! history, and bundles (merges are in `changes`).
 
 use crate::edit::{PatchObj, PatchOp};
-use crate::env::{Env, Pending, chosen_impls, table_type};
+use crate::env::{Env, EnvBase, Pending, chosen_impls, table_type};
 use crate::names::Naming;
 use crate::{CbResult, Codebase, NsMap, err, err_with, key_of, store_err};
 use indexmap::{IndexMap, IndexSet};
@@ -135,7 +135,7 @@ impl Codebase {
         Ok(bundled)
     }
 
-    /// Lint every definition of a namespace.
+    /// Lint every definition of a namespace that is its own, and not a library's.
     pub async fn lint_namespace(&mut self, ns: &NsMap, cfg: &LintConfig) -> CbResult<LintReport> {
         self.load_ns(ns).await?;
         let mut findings = Vec::new();
@@ -143,7 +143,10 @@ impl Codebase {
         names.sort_by(|a, b| shadow_core::hash::utf16_cmp(a.0, b.0));
         let pending = Pending::new();
         let tables = IndexMap::new();
-        let env = Env::new(self, ns, &pending, &tables);
+        let base = EnvBase::new(self, ns);
+        let env = Env::with_base(self, ns, &pending, &tables, &base);
+        let naming = Naming::new(self, ns);
+        names.retain(|(n, _)| !naming.is_library(n));
         let effects_of = |f: &shadow_core::ast::Expr| -> Option<Vec<String>> {
             match &f.k {
                 ExprKind::Ref { h, .. } => match self.try_def(h).as_deref() {
@@ -168,7 +171,8 @@ impl Codebase {
                 Def::Fn(t) | Def::Test(t) => {
                     let is_test = matches!(&*d, Def::Test(_));
                     let (performed, never) = check_term(name, &by_hash(h, t), is_test, &env).map_or((None, vec![]), |r| (Some(r.performed), r.never));
-                    let lenv = LintEnv { effects_of: &effects_of, source: None, performed: performed.as_deref(), never: &never, names: &env };
+                    let (performed, queries) = (performed.as_deref(), base.queries());
+                    let lenv = LintEnv { effects_of: &effects_of, source: None, performed, never: &never, names: &env, queries };
                     let member = h.rsplit_once('.').and_then(|(_, i)| i.parse().ok());
                     for f in lint_term(name, t, is_test, &lenv).into_iter().chain(lint_recursion(name, t, member, &lenv)) {
                         findings.push((name.clone(), f));

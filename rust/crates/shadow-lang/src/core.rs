@@ -895,7 +895,7 @@ pub fn walk_expr<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
 }
 
 /// For each of [children], how many locals it has in scope beside those of `e`.
-fn child_binds(e: &Expr) -> Vec<u32> {
+pub(crate) fn child_binds(e: &Expr) -> Vec<u32> {
     match &e.k {
         ExprKind::Lam { params, .. } => vec![params.len() as u32],
         ExprKind::Let { .. } => vec![0, 1],
