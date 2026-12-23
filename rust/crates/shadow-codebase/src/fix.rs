@@ -71,7 +71,14 @@ impl Codebase {
         let mut applied: Vec<AppliedFix> = vec![];
         let mut src = source.to_string();
         let mut last = self.diagnose(ns, &src, &opts.lints).await?;
-        for _ in 0..10 {
+        // Text that doesn't parse has one error at a time, so it isn't given up while each of them is
+        // further down than the one before.
+        let (mut rounds, mut reached) = (0, (0, 0));
+        while rounds < 10 {
+            match last.1.first().filter(|d| d["code"] == "parse").map(|d| pos(&d["pos"])) {
+                Some(at) if at > reached => reached = at,
+                _ => rounds += 1,
+            }
             let lines: Vec<usize> = src.split('\n').map(|l| l.encode_utf16().count()).collect();
             let mut taken: Vec<(i64, i64)> = vec![];
             let mut edits: Vec<Value> = vec![];

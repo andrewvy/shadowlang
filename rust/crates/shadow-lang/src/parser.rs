@@ -2,11 +2,12 @@
 //! reports, with its spans, labels and fixes, is pinned by the corpus;
 //! `tests/it/parse.rs` checks that over real and mutated programs.
 
+use crate::foreign::{self, Read, What};
 use crate::lexer::{DocLine, MARKUP_VOID, ONE_TOO_MANY, PResult, T, Tok, check_delimiters, lex_with_docs, perr, too_deep};
 use crate::resolve::{NoLabel, no_label};
 use crate::surface::*;
 
-use serde_json::{Map, json};
+use serde_json::Map;
 use shadow_core::error::{Applicability, DiagParts, Edit, Help, Label, Pos, ShadowError, Span};
 
 /// Which of the two to write, for who mixed them up.
@@ -25,51 +26,6 @@ pub(crate) fn bin_prec(op: &str) -> Option<u32> {
         "<" | "<=" | ">" | ">=" => 5,
         "++" | "+" | "-" => 6,
         "*" | "/" | "%" => 7,
-        _ => return None,
-    })
-}
-
-/// Forms that models often write from other languages, with the Shadowlang form (S0102).
-fn foreign_hint(w: &str) -> Option<&'static str> {
-    const FN: &str = "use `fn name(x: Int): Int { ... }`";
-    const NONE: &str = "use `None` with an `Option<T>` type";
-    const RAISE: &str = "return an error value instead; there are no exceptions";
-    const LOOP: &str = "there are no loops; use `List.map`, `List.filter`, `List.fold` or recursion";
-    const TRAIT: &str = "declare shared behavior with `trait Name<a> { fn method(x: a): Text }` and `impl Name<MyType> { ... }`";
-    const IMPORT: &str = "imports are written `use ui.{page, notice}` (or `use std.List`), at the top of the file";
-    const ASYNC: &str = "effects go in the signature instead, as in `fn get(url: Text): Text / {Http}`";
-    Some(match w {
-        "function" | "def" | "func" => FN,
-        "const" => "use `let x = ...;` inside a block",
-        "var" => "use `let x = ...;` (bindings are immutable)",
-        "return" => "the last expression of a block is its value; drop `return`",
-        "null" | "nil" | "undefined" => NONE,
-        "throw" | "raise" => RAISE,
-        "try" => "there are no exceptions; return a `Result<T, E>` and use `?` to pass errors up, or `match` on it",
-        "while" | "for" | "loop" => LOOP,
-        "class" => "declare data with `type Name = { field: Type }` and behavior with `fn`",
-        "struct" => "declare a record with `type Name = { field: Type }`",
-        "interface" | "protocol" => TRAIT,
-        "enum" => "declare a variant type with `type Name = A | B(Int)`",
-        "import" | "use" | "from" => IMPORT,
-        "switch" => "use `match value { Pattern => result, _ => other }`",
-        "async" | "await" => ASYNC,
-        _ => return None,
-    })
-}
-
-/// Whether `w` is a word of other languages that has no meaning in code here. `from` can be a
-/// name: they have it only at the top of a file.
-fn foreign_in_code(w: &str) -> bool {
-    w != "from" && foreign_hint(w).is_some()
-}
-
-/// Words from other languages that have an exact Shadowlang replacement.
-fn foreign_word(w: &str) -> Option<&'static str> {
-    Some(match w {
-        "and" => "&&",
-        "or" => "||",
-        "elif" | "elsif" => "else if",
         _ => return None,
     })
 }
@@ -165,6 +121,8 @@ pub struct Parser {
     places: Vec<(DocTarget, Span)>,
     /// How many constructs that hold another one are being parsed.
     open: usize,
+    /// What was read so far, for [`foreign::instead`].
+    read: Read,
 }
 
 impl Parser {
@@ -182,6 +140,7 @@ impl Parser {
             public: Vec::new(),
             places: Vec::new(),
             open: 0,
+            read: Read::default(),
         })
     }
 
@@ -217,6 +176,12 @@ impl Parser {
         if parts.span.is_some() {
             full.span = parts.span;
         }
+        if matches!(full.id.as_deref(), Some("S0100" | "S0105" | "S0106"))
+            && let Some(at) = self.toks.iter().position(|x| x.pos == t.pos)
+            && let Some(e) = foreign::instead(&self.toks, at, self.read)
+        {
+            return Err(e);
+        }
         full.label = parts.label;
         full.labels = parts.labels;
         full.notes = parts.notes;
@@ -238,6 +203,15 @@ impl Parser {
         r
     }
 
+    /// Parse a `what`, and remember where it began and ended.
+    fn reading<X>(&mut self, what: What, parse: impl FnOnce(&mut Parser) -> PResult<X>) -> PResult<X> {
+        let first = self.i;
+        self.read.begun = Some((what, first));
+        let x = self.inside(parse)?;
+        self.read.ended = Some((what, first, self.i));
+        Ok(x)
+    }
+
     /// `e`, if it doesn't nest too deep: for what grows without going through [`Parser::inside`],
     /// such as a chain of operators. It is a `what`, and token `at` is where it grew.
     fn sized(&self, e: SExpr, at: usize, what: &str) -> PResult<SExpr> {
@@ -254,9 +228,12 @@ impl Parser {
             self.next();
             return Ok(());
         }
-        // Arrows from other languages, where the fix is exact.
-        if (v == "=>" && t.v == "->") || (v == ":" && t.v == "->") || (v == "->" && t.v == "=>") {
-            let why = if v == ":" {
+        // Arrows and separators from other languages, where the fix is exact.
+        let semicolon = v == "," && t.is_sym(";");
+        if semicolon || (v == "=>" && t.v == "->") || (v == ":" && t.v == "->") || (v == "->" && t.v == "=>") {
+            let why = if semicolon {
+                "a `;` stands after a statement of a block"
+            } else if v == ":" {
                 "a return type follows `:`"
             } else if v == "=>" {
                 "match arms and lambdas use `=>`"
@@ -355,23 +332,10 @@ impl Parser {
         Ok(n)
     }
 
-    fn foreign<X>(&self, t: &Tok) -> PResult<X> {
-        let hint = foreign_hint(&t.v).unwrap_or("");
-        // `return x` has an exact fix: drop the keyword.
-        let next = self.toks.get(self.i + 1);
-        let edits = match next {
-            Some(n) if t.v == "return" && n.t != T::Eof => Some(vec![Edit { span: Span::new(t.pos, n.pos), text: String::new() }]),
-            _ => None,
-        };
-        let applicability = edits.as_ref().map(|_| Applicability::Machine);
-        let mut detail = Map::new();
-        detail.insert("hint".into(), json!(hint));
-        self.fail_with(
-            t,
-            format!("`{}` is not Shadowlang", t.v),
-            DiagParts::default().id("S0102").label("not a keyword here").help(vec![Help { message: hint.into(), edits, applicability }]),
-            detail,
-        )
+    /// The next token is a word of another language.
+    fn foreign<X>(&self) -> PResult<X> {
+        let hint = foreign::word(&self.p().v).unwrap_or_default();
+        Err(foreign::not_a_keyword(&self.toks, self.i, hint))
     }
 
     pub fn expect_end(&self) -> PResult<()> {
@@ -411,7 +375,7 @@ impl Parser {
             }
             self.members.clear();
             // `#[db.unique(.number)]` above a table: what its rows keep.
-            let bracket = self.p().clone();
+            let above = self.i;
             let rules = self.attributes_above()?;
             let below = self.i;
             // `pub fn ...`: a library exports it. Kept beside the code, never in its hash.
@@ -427,8 +391,8 @@ impl Parser {
                     );
                 }
             }
-            if bracket.is_sym("#[") && !self.at_table() && !self.is_sym("#[") {
-                return self.no_attribute(&bracket);
+            if above < below && !self.at_table() && !self.is_sym("#[") {
+                return self.no_attribute(above);
             }
             let mut d = self.decl()?;
             if let Decl::Table { rules: of_table, .. } = &mut d {
@@ -469,6 +433,11 @@ impl Parser {
     fn use_decl(&mut self) -> PResult<()> {
         let kw = self.next();
         let base = self.dotted_name("a name to import")?;
+        if self.is_sym("/") {
+            let library = self.toks.get(self.i + 1).filter(|t| t.t == T::Ident).map_or("name", |t| &t.v);
+            let help = Help::msg(format!("`shadow lib add {base}/{library}` adds it, and `{library}.` in front of its names is all that the code needs"));
+            return self.fail(&kw, "a library is not imported in the code", DiagParts::default().id("S0911").label("leave this line out").help(vec![help]));
+        }
         if self.is_sym(".") && self.is_sym_at("{", 1) {
             self.next();
             self.next();
@@ -495,6 +464,15 @@ impl Parser {
         } else {
             let explicit = self.is_kw("as");
             let short = self.import_as(&base)?;
+            if base == "std" && !explicit {
+                if self.is_sym(".") && self.is_sym_at("*", 1) {
+                    self.i += 2;
+                }
+                if self.is_sym(";") {
+                    self.next();
+                }
+                return Err(foreign::all_of_std(Span::new(kw.pos, self.last_end())));
+            }
             if !base.contains('.') && !explicit {
                 return self.fail(
                     &kw,
@@ -598,11 +576,15 @@ impl Parser {
         self.is_kw("table") && self.peek(1).t == T::Ident
     }
 
-    fn no_attribute<X>(&self, bracket: &Tok) -> PResult<X> {
+    /// The attributes from token `at` up to here stand above something that has none.
+    fn no_attribute<X>(&self, at: usize) -> PResult<X> {
+        if self.toks[at + 1].is_ident("derive") {
+            return Err(foreign::derived(&self.toks[at..=self.i]));
+        }
         let field = Help::msg("as in `type Product = { #[was(\"sku\")] code: Text }`");
         let table = Help::msg("or `#[..] table invoices: Table<Int, Invoice>`, with a rule that the rows of the table keep");
         self.fail(
-            bracket,
+            &self.toks[at],
             "an attribute stands before a field of a record, or above a table",
             DiagParts::default().id("S0328").label("above another definition it says nothing").help(vec![field, table]),
         )
@@ -618,8 +600,9 @@ impl Parser {
                 DiagParts::default().id("S0328").label("move this in front of `pub`").help(vec![above]),
             );
         }
-        if t.t == T::Ident && foreign_hint(&t.v).is_some() {
-            return self.foreign(&t);
+        if t.t == T::Ident && foreign::word(&t.v).is_some() {
+            let hint = foreign::at_the_top(&t.v).or(foreign::word(&t.v)).unwrap_or_default();
+            return Err(foreign::not_a_keyword(&self.toks, self.i, hint));
         }
         if self.is_kw("fn") {
             self.next();
@@ -1221,7 +1204,7 @@ impl Parser {
     }
 
     pub fn ty(&mut self) -> PResult<SType> {
-        self.inside(Self::ty_inner)
+        self.reading(What::Type, Self::ty_inner)
     }
 
     fn ty_inner(&mut self) -> PResult<SType> {
@@ -1353,8 +1336,8 @@ impl Parser {
         let mut result: Option<Box<SExpr>> = None;
         while !self.is_sym("}") {
             let t = self.p().clone();
-            if t.t == T::Ident && foreign_in_code(&t.v) {
-                return self.foreign(&t);
+            if t.t == T::Ident && foreign::in_code(&t.v) {
+                return self.foreign();
             }
             if self.is_kw("let") {
                 let lpos = self.next().pos;
@@ -1420,7 +1403,7 @@ impl Parser {
                         Some(_) => {
                             vec![Help::fix("bind a new value instead", vec![Edit { span: Span::at(e.first()), text: "let ".into() }], Applicability::Maybe)]
                         }
-                        None => vec![],
+                        None => vec![Help::msg(foreign::COPY)],
                     });
                 return self.fail(&eq, "there is no assignment; bindings are immutable", parts);
             }
@@ -1445,7 +1428,7 @@ impl Parser {
     }
 
     pub fn expr(&mut self, min_prec: u32) -> PResult<SExpr> {
-        self.inside(|p| p.chain(min_prec))
+        self.reading(What::Value, |p| p.chain(min_prec))
     }
 
     /// Operators and what is between them, down to `min_prec`.
@@ -1454,7 +1437,7 @@ impl Parser {
         loop {
             let t = self.p().clone();
             if t.t == T::Ident && (t.v == "and" || t.v == "or") {
-                let use_ = foreign_word(&t.v).unwrap();
+                let use_ = foreign::operator(&t.v).unwrap();
                 return self.fail(
                     &t,
                     format!("`{}` is not an operator", t.v),
@@ -1475,6 +1458,12 @@ impl Parser {
             let at = self.i;
             self.next();
             let r = self.expr(p + 1)?;
+            if t.v == "|>"
+                && !self.toks[at + 1].is_sym("(")
+                && let Some(e) = foreign::pipe_into_operator(&l, &r)
+            {
+                return Err(e);
+            }
             let start = l.first();
             l = if t.v == "|>" {
                 Self::pipe(l, r, t.pos, start, self.last_end())
@@ -1865,7 +1854,7 @@ impl Parser {
                 let c = self.expr(1)?;
                 let th = self.block()?;
                 let el = self.p().clone();
-                if el.t == T::Ident && foreign_word(&el.v).is_some() {
+                if el.t == T::Ident && foreign::operator(&el.v).is_some() {
                     return self.fail(
                         &el,
                         format!("`{}` is not a keyword", el.v),
@@ -1929,8 +1918,8 @@ impl Parser {
                 let body = self.expr(1)?;
                 return Ok(SExpr::new(SExprKind::Lam { params, body: Box::new(body) }, pos));
             }
-            if foreign_in_code(&t.v) {
-                return self.foreign(&t);
+            if foreign::in_code(&t.v) {
+                return self.foreign();
             }
             // Record literal: TypeName { field: expr, ... }, or a qualified one: std.Pair { ... }
             let mut n = 1;
@@ -2158,7 +2147,7 @@ impl Parser {
     }
 
     fn pattern(&mut self) -> PResult<SPat> {
-        self.inside(Self::pattern_inner)
+        self.reading(What::Pattern, Self::pattern_inner)
     }
 
     fn pattern_inner(&mut self) -> PResult<SPat> {
@@ -2307,7 +2296,7 @@ pub fn can_define(name: &str) -> bool {
 /// Can code call something by this name? Not `use`, though a text can define that.
 pub fn is_name(name: &str) -> bool {
     let first = name.split('.').next().unwrap_or_default();
-    !foreign_in_code(first) && foreign_word(first).is_none() && can_define(name)
+    !foreign::in_code(first) && foreign::operator(first).is_none() && can_define(name)
 }
 
 /// Parse a single type, such as `Option<Note>` or `fn(Text) -> Int / {Db}`.
