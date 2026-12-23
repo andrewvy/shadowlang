@@ -106,22 +106,24 @@ const Page_setText = quiet((n, k, v) => {
 // chosen stays chosen. The caret stays in front of what comes after it, or else behind what comes before it. No page hears of
 // it, as of any other change that code makes.
 const Page_write = quiet((n, v) => {
-  const was = n.value;
+  const was = n.value, told = ['input', 'change', 'blur', 'focusout', 'focus', 'focusin'], still = e => e.stopImmediatePropagation();
   if (plain(was) === v) return;
   if (n !== doc.activeElement || n.selectionEnd == null) { n.value = v; return; }
-  const from = n.selectionStart, end = n.selectionEnd, most = Math.min(was.length, v.length), still = e => e.stopImmediatePropagation();
+  const from = n.selectionStart, end = n.selectionEnd, most = Math.min(was.length, v.length);
   let a = 0, b = 0;
   while (a < most && was[a] === v[a]) a++;
   while (b < most - a && was[was.length - 1 - b] === v[v.length - 1 - b]) b++;
   const put = v.slice(a, v.length - b);
-  // A browser takes long over a long text.
-  if (put.length < 50000) {
-    addEventListener('input', still, true);
-    try { n.setSelectionRange(a, was.length - b); doc.execCommand(put ? 'insertText' : 'delete', false, put); } finally { removeEventListener('input', still, true); }
-  }
-  if (n.value !== v) n.value = v;
-  const late = v.length - was.length + end, to = v.endsWith(was.slice(end)) ? late : v.startsWith(was.slice(0, end)) ? end : Math.max(a, late);
-  n.setSelectionRange(from < end ? Math.min(from, to) : to, to);
+  for (const x of told) addEventListener(x, still, true);
+  try {
+    // Chrome takes a second over 500 lines.
+    if (put.length < 50000 && put.split('\n').length < 200) { n.setSelectionRange(a, was.length - b); doc.execCommand(put ? 'insertText' : 'delete', false, put); }
+    if (n.value !== v) n.value = v;
+    const late = v.length - was.length + end, to = v.endsWith(was.slice(end)) ? late : v.startsWith(was.slice(0, end)) ? end : Math.max(a, late);
+    n.setSelectionRange(from < end ? Math.min(from, to) : to, to);
+    // A caret that is on another line now comes into view, which a browser does by itself only for a field that gets the focus.
+    if (from === end && put.includes('\n')) { n.blur(); n.focus(); }
+  } finally { for (const x of told) removeEventListener(x, still, true); }
 });
 // What is in a field before what is chosen (or the caret), that, and what comes after it.
 const Page_parts = n => { const { value, selectionStart: a, selectionEnd: b } = real(n), t = String(value ?? ''); return [t.slice(0, a ?? t.length), t.slice(a ?? t.length, b ?? t.length), t.slice(b ?? t.length)].map(plain); };

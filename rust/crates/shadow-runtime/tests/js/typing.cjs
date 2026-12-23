@@ -13,7 +13,7 @@ const [, , chrome, file] = process.argv, { csp, code, script, page } = JSON.pars
   const shown = (id = "text") => p.run(id => { const { value: v, selectionStart: a, selectionEnd: b } = document.getElementById(id); return v.slice(0, a) + "|" + (a < b ? v.slice(a, b) + "|" : "") + v.slice(b) + (v === document.getElementById("model").textContent ? "" : " (not the model's)"); }, id);
   const choose = (a, b = a, id = "text") => p.run((a, b, id) => { const n = document.getElementById(id); n.focus(); n.setSelectionRange(a, b); }, a, b, id);
   const undo = () => p.run(() => { document.execCommand("undo"); }), at = () => p.run(() => document.activeElement.id), last = () => p.run(() => JSON.parse(document.getElementById("last").textContent || "null"));
-  const soon = () => p.run(() => new Promise(r => setTimeout(r, 900))), hash = () => p.run(() => location.hash), told = () => p.run(() => [...document.querySelectorAll("#at li")].map(n => n.textContent));
+  const soon = () => p.run(() => new Promise(r => setTimeout(r, 900))), hash = () => p.run(() => location.hash), told = () => p.run(() => [...document.querySelectorAll("#at li")].map(n => n.textContent).filter(t => t !== "blur"));
   await p.go(url + "#first"); for (let i = 0; i < 100 && !(await told()).length; i++) await soon();
 
   await choose(3); await p.key("Tab"); is("Tab", [await shown(), await at()], ["one  |\ntwo", "text"]); is("what it told", await last(), { key: "Tab", before: "one", chosen: "", after: "\ntwo" });
@@ -46,7 +46,11 @@ const [, , chrome, file] = process.argv, { csp, code, script, page } = JSON.pars
   await p.click("#keep"); await p.key("b", ctrl); await p.run(() => document.getElementById("text").focus()); await p.key("b", ctrl); await soon(); is("nothing to keep", await p.run(() => location.href), url);
   // A part that is gone keeps nothing.
   await p.type("q"); await p.run(() => { document.querySelector("live-island").remove(); history.replaceState(null, "", "/#other"); }); await soon(); is("after the island", await hash(), "#other");
-  is("errors", p.errors, []);
+  // A long text in a box that scrolls: the caret comes into view, and nobody hears that the field was left for that.
+  const q = await browser.page(); await q.go(url); for (let i = 0; i < 100 && !(await q.run(() => document.querySelector("#at li"))); i++) await q.run(() => new Promise(r => setTimeout(r, 900)));
+  await q.run(() => { const n = document.getElementById("text"), box = n.parentNode; box.style = "height: 200px; overflow: auto"; n.style = "height: 6000px; overflow: hidden; line-height: 20px"; n.value = "//" + "\n".repeat(250); n.dispatchEvent(new InputEvent("input", { bubbles: true })); n.focus(); n.setSelectionRange(252, 252); box.scrollTop = 0; });
+  await q.key("Enter"); is("the caret in view", await q.run(() => { const n = document.getElementById("text"); return [n.parentNode.scrollTop > 4000, n.value.length, n.selectionStart, document.activeElement === n, document.getElementById("at").textContent]; }), [true, 253, 253, true, ""]);
+  is("errors", [...p.errors, ...q.errors], []);
   await browser.close(); server.closeAllConnections(); server.close();
   console.log(wrong.length ? wrong.join("\n") : "ok");
 })().catch(e => { console.log(e.stack); process.exit(1); });

@@ -1873,7 +1873,7 @@ When `live-ask` changes, the engine gets the new text, and its answer comes as a
 <textarea live-keys="Tab Shift+Tab" on:press={Pressed} on:input={Typed}>{m.code}</textarea>
 ```
 
-Keys have the names that browsers give them, after `Ctrl+`, `Meta+`, `Alt+` and `Shift+`, in this order. When the new model has another text, the caret stays in front of what comes after it, or else behind what comes before it, and the reader can undo the change. Someone who uses only a keyboard leaves a field with Tab, so give them a way out where you take it, such as Escape.
+Keys have the names that browsers give them, after `Ctrl+`, `Meta+`, `Alt+` and `Shift+`, in this order. When the new model has another text, the caret stays in front of what comes after it, or else behind what comes before it, and the reader can undo the change, unless it is 200 lines or more. Someone who uses only a keyboard leaves a field with Tab, so give them a way out where you take it, such as Escape.
 
 These do nothing in a live view.
 
