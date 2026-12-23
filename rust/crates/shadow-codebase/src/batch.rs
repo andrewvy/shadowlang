@@ -29,10 +29,9 @@ pub(crate) struct Around<'a, 'r> {
     pub ns: &'a NsMap,
     /// What the code called things before the edit.
     pub refs: &'a Refs<'r>,
-    /// The tables in the batch.
-    pub tables: &'a PendingTables,
     pub base: &'a EnvBase,
-    /// The terms the edit writes. The others in the batch are their dependents.
+    /// The terms the edit writes, and the tables with rules. The others in the batch are their
+    /// dependents.
     pub edited: &'a IndexSet<String>,
     pub source: Option<&'a str>,
 }
@@ -40,7 +39,9 @@ pub(crate) struct Around<'a, 'r> {
 /// The definitions of one edit, by name, as far as they have been checked.
 #[derive(Default)]
 pub(crate) struct Batch {
+    /// Under the name of a table, the rules that it has.
     pub pending: Pending,
+    pub tables: PendingTables,
     /// Those that stay as they are, while the others are checked.
     done: Done,
     pub reverted: Vec<Reverted>,
@@ -254,7 +255,7 @@ impl Batch {
     }
 
     fn env<'b>(&'b self, cx: &'b Around) -> Env<'b> {
-        Env::with_base(cx.cb, cx.ns, &self.pending, cx.tables, cx.base).with_done(&self.done)
+        Env::with_base(cx.cb, cx.ns, &self.pending, &self.tables, cx.base).with_done(&self.done)
     }
 
     /// Check one definition against the others as they are now.
@@ -302,6 +303,9 @@ impl Batch {
     fn look_over(&self, cx: &Around, n: &str, r: &CheckResult) -> (Vec<Hole>, Vec<Finding>) {
         let p = &self.pending[n];
         let holes = r.holes.iter().map(|(name, ty)| Hole { def: n.to_string(), name: name.clone(), ty: ty.clone() }).collect();
+        if self.tables.contains_key(n) {
+            return (holes, vec![]);
+        }
         let env = self.env(cx);
         let effects_of = |f: &Expr| match &env.term_def(f)?.sig {
             Type::Fn { eff, .. } => Some(eff.clone()),
@@ -337,6 +341,8 @@ impl Batch {
     /// what gets to it through others, where the check goes on that far.
     fn revert(&mut self, cx: &Around, n: &str, e: &ShadowError, todo: &mut HashSet<String>) {
         let Some(p) = self.pending.shift_remove(n) else { return };
+        // A table with a rule that its rows can't have any more keeps the rows it had, too.
+        self.tables.shift_remove(n);
         todo.remove(n);
         let hash = cx.ns[n].clone();
         let old = cx.cb.term(&hash);

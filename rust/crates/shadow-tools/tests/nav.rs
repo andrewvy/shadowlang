@@ -379,6 +379,8 @@ async fn a_workbench_saves_every_kind_of_definition() {
     let (mut envs, _d) = setup().await;
     let cb = &mut envs.cb;
     let human = SaveOptions { author: "human:morgan".into(), ..Default::default() };
+    let rule = "type Named = { name: Text }\nfn once<k, r, a>(f: Field<r, a>): TableRule<k, r> { TableRule { plan: Json.from(Field.path(f)), tables: [] } }";
+    edit(cb, rule, "human:morgan", "for a table").await;
     for (name, written, now) in [
         ("shade", "fn shade(): Int { 1 }", "fn shade(): Int { 2 }"),
         ("lib.shade", "pub fn lib.shade(): Int { 1 }", "pub fn lib.shade(): Int { 2 }"),
@@ -388,6 +390,7 @@ async fn a_workbench_saves_every_kind_of_definition() {
         ("Shown", "trait Shown<a> { fn shown(x: a): Text }", "trait Shown<a> { fn shown(x: a, y: Bool): Text }"),
         ("Mail", "effect Mail { fn mail(to: Text): Unit }", "effect Mail { fn mail(x: Text, y: Text): Unit }"),
         ("todos", "table todos: Table<Text, Int>", "table todos: Table<Int, Int>"),
+        ("ruled", "#[once(.name)] table ruled: Table<Int, Named>", "#[once(\n  .name\n)]\n// Twice.\n#[once(.name)]\ntable ruled: Table<Int, Named>"),
         ("bank", "origin bank = \"https://bank.example.com\"", "origin bank = \"https://api.bank.example.com\""),
         ("approved", "signal approved: Bool", "signal approved: Int"),
     ] {
@@ -401,7 +404,7 @@ async fn a_workbench_saves_every_kind_of_definition() {
         assert_eq!(result.ops.iter().flat_map(|o| o.names()).collect::<Vec<_>>(), [name]);
         let ns = cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap();
         let stored = shadow_tools::workbench::render_def(cb, &ns, name, &ns[name]);
-        let words = |t: &str| t.trim_start_matches("pub ").split_whitespace().collect::<String>();
+        let words = |t: &str| t.trim_start_matches("pub ").replace("// Twice.", "").split_whitespace().collect::<String>();
         assert_eq!(words(&stored).replace(",}", "}"), words(now));
     }
 }

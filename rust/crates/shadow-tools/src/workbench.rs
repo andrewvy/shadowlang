@@ -16,7 +16,7 @@ use shadow_codebase::{Codebase, EditRequest, EditResult, NsMap};
 use shadow_core::error::Pos;
 use shadow_core::error::{DiagParts, ShadowError};
 use shadow_core::short_hash;
-use shadow_lang::lexer::lex;
+use shadow_lang::lexer::{T, lex};
 use shadow_lang::lint::LintConfig;
 use shadow_lang::parser::parse_program;
 use shadow_lang::surface::Decl;
@@ -39,6 +39,42 @@ fn decl_start(l: &str) -> bool {
     re(&R, r"^(?:pub\s+)?(?:(?:fn|type|test|trait|impl)\b|(?:opaque|table|effect|origin|asset|signal)\s+[A-Za-z])").is_match(l)
 }
 
+/// The definitions in `lines`: where each starts, and the line of its keyword. The attributes of a
+/// table stand above it, and are a part of it.
+fn definitions(lines: &[String]) -> Vec<(usize, usize)> {
+    let mut out = vec![];
+    let mut next = 0;
+    while next < lines.len() {
+        let start = next;
+        let keyword = if lines[start].starts_with("#[") { table_below(&lines[start..]).map(|n| start + n) } else { None };
+        let keyword = keyword.or_else(|| decl_start(&lines[start]).then_some(start));
+        out.extend(keyword.map(|k| (start, k)));
+        next = keyword.unwrap_or(start) + 1;
+    }
+    out
+}
+
+/// The line of the `table` that the attributes at the start of `lines` stand above, if they do.
+fn table_below(lines: &[String]) -> Option<usize> {
+    let end = lines.iter().position(|l| decl_start(l)).map_or(lines.len(), |i| i + 1);
+    let toks = lex(&lines[..end].join("\n")).ok()?;
+    let mut depth = 0;
+    let after = toks.iter().position(|t| {
+        let attribute = depth > 0 || t.is_sym("#[");
+        if t.t == T::Sym {
+            match &*t.v {
+                "#[" | "[" | "(" | "{" => depth += 1,
+                "]" | ")" | "}" => depth -= 1,
+                _ => {}
+            }
+        }
+        !attribute
+    })?;
+    let keyword = after + usize::from(toks[after].is_ident("pub"));
+    let is_table = toks.get(keyword)?.is_ident("table") && toks.get(keyword + 1)?.t == T::Ident;
+    is_table.then(|| toks[keyword].pos.line as usize - 1)
+}
+
 /// A header's `use` lines. One that opens a list goes on to the line that closes it.
 fn use_lines(header: &[String]) -> Vec<usize> {
     let mut open = false;
@@ -53,8 +89,10 @@ fn use_lines(header: &[String]) -> Vec<usize> {
 /// A definition in a workbench.
 #[derive(Clone, Debug)]
 pub struct Chunk {
-    /// 0-based line of the declaration keyword.
+    /// 0-based line that the declaration starts on.
     pub line: usize,
+    /// 0-based line of its keyword, which is below the attributes of a table.
+    pub keyword: usize,
     /// 0-based line of the first `///` line right above the declaration (`line` when it has none).
     pub doc_line: usize,
     /// 0-based line after the last line of the declaration (blank lines trimmed).
@@ -103,13 +141,13 @@ pub fn split_doc(text: &str, default_branch: &str) -> WorkbenchDoc {
     let lines: Vec<String> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l).to_string()).collect();
     let mut branch = default_branch.to_string();
     let mut intent = None;
-    let mut starts: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| decl_start(l)).map(|(i, _)| i).collect();
-    let mut header_end = starts.first().copied().unwrap_or(lines.len());
+    let mut starts = definitions(&lines);
+    let mut header_end = starts.first().map_or(lines.len(), |(i, _)| *i);
     let mut use_lines = use_lines(&lines[..header_end]);
     // What else is above the first definition was meant to be one, so it gets its error.
     let stray = |i: &usize| !use_lines.contains(i) && !matches!(lines[*i].trim(), l if l.is_empty() || l.starts_with("//"));
     if let Some(i) = (0..header_end).find(stray) {
-        starts.insert(0, i);
+        starts.insert(0, (i, i));
         header_end = i;
         use_lines.retain(|u| *u < i);
     }
@@ -129,9 +167,9 @@ pub fn split_doc(text: &str, default_branch: &str) -> WorkbenchDoc {
     let chunks = starts
         .iter()
         .enumerate()
-        .map(|(k, &start)| {
+        .map(|(k, &(start, keyword))| {
             let more = k + 1 < starts.len();
-            let next = if more { starts[k + 1] } else { lines.len() };
+            let next = if more { starts[k + 1].0 } else { lines.len() };
             // The next declaration's leading comments (its marker, notes) belong to it.
             let mut end = next;
             while end > start + 1 && (lines[end - 1].trim().is_empty() || (more && trim_start_js(&lines[end - 1]).starts_with("//"))) {
@@ -153,10 +191,11 @@ pub fn split_doc(text: &str, default_branch: &str) -> WorkbenchDoc {
             }
             let mut chunk = Chunk {
                 line: start,
+                keyword,
                 doc_line,
                 end,
                 text: body.clone(),
-                name: name_re.captures(&lines[start]).map(|c| c[1].to_string()),
+                name: name_re.captures(&lines[keyword]).map(|c| c[1].to_string()),
                 marker,
                 decl: None,
                 error: None,

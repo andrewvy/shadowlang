@@ -85,7 +85,7 @@ async fn code_that_uses_what_this_version_lacks_is_refused_by_name() {
         ("calls", r#""k":"lit""#, r#""k":"later""#, "is stored in a form that"),
         ("parses", r#""Json""#, r#""Later""#, "is stored in a form that"),
         ("Note", r#""kind":"type""#, r#""kind":"type","later":1"#, "is stored in a form that"),
-        ("calls", r#""v":1"#, r#""v":2"#, "is stored in a form that"),
+        ("calls", r#""v":1"#, r#""v":3"#, "is stored in a form that"),
         ("calls", r#""kind":"fn""#, r#""kind":"later""#, "is stored in a form that"),
     ] {
         let (key, body) = fx.rewritten(name, from, to).await;

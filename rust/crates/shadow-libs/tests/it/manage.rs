@@ -1317,6 +1317,107 @@ async fn a_new_optional_field_needs_no_migration_in_a_library() {
     assert!(r.unwrap().todos.is_empty());
 }
 
+/// What a library has for the rules above a table.
+const RULES: &str = "
+pub fn unique<k, r, a: Eq>(f: Field<r, a>): TableRule<k, r> { TableRule { plan: Json.from(Field.path(f)), tables: [] } }
+pub fn points<k, r, l, o, e>(f: Field<r, l>, t: Table<l, o, {e}>): TableRule<k, r> { TableRule { plan: Json.from(Field.path(f)), tables: [Table.ref(t)] } }
+";
+
+#[tokio::test]
+async fn the_tables_that_a_librarys_rules_name_come_with_it() {
+    let (mut lib, reg, signer) = (fresh().await, registry(), publisher("agent:acme").await);
+    edit(&mut lib, RULES).await;
+    let tables = "type User = { email: Text }
+type Session = { user: Text, before: Option<Int> }
+table users: Table<Text, User>
+#[points(.user, users), unique(.before)]
+table sessions: Table<Int, Session>
+pub fn open(user: Text): Unit / {Db<sessions>} { Table.put(sessions, 1, Session { user: user, before: None }) }";
+    edit(&mut lib, tables).await;
+    // They were made before the branch had its library's name. A rule says the new one, too.
+    name(&mut lib, "acme/accounts").await;
+    let now = ns(&mut lib).await;
+    let Def::Table(t) = &*lib.def(&now["sessions"]) else { panic!() };
+    assert_eq!(shadow_lang::core::tables_in_rules(t).into_iter().collect::<Vec<_>>(), ["acme/accounts.users"]);
+    assert!(lib.view(&now, "sessions").await.unwrap().starts_with("#[points(.user, users)]\n#[unique(.before)]\ntable sessions:"));
+
+    // What it exports uses one of them, and that one points at the other.
+    let r = publish(&mut lib, &reg, &signer, "acme/accounts", "1.0.0").await.unwrap();
+    assert_eq!(r.verified.footprint, ["Db<acme/accounts.sessions>"]);
+    assert_eq!(r.verified.tables.keys().collect::<Vec<_>>(), ["acme/accounts.sessions", "acme/accounts.users"]);
+    let mut app = fresh().await;
+    add_library(&mut app, add("acme/accounts", Some(&reg), &[])).await.unwrap();
+    let pin = shadow_codebase::libs_of(&ns(&mut app).await, &app)["accounts"].clone();
+    assert_eq!(pin.tables, Some(r.verified.tables));
+    assert!(verify_pins(&mut app, "main").await.unwrap().iter().all(|p| p.ok));
+}
+
+#[tokio::test]
+async fn a_rule_can_name_a_librarys_table_and_call_its_functions() {
+    let (mut lib, reg, signer) = accounts().await;
+    edit(&mut lib, RULES).await;
+    publish(&mut lib, &reg, &signer, "acme/accounts", "1.1.0").await.unwrap();
+    let mut app = fresh().await;
+    add_library(&mut app, add("acme/accounts", Some(&reg), &[])).await.unwrap();
+    let notes = "#[accounts.points(.by, accounts.users)]\ntable notes: Table<Int, Note>";
+    edit(&mut app, &format!("type Note = {{ by: Text }}\n{notes}\nfn count(): Int / {{Db<notes>}} {{ Table.count(notes) }}")).await;
+    let before = ns(&mut app).await;
+    assert_eq!(app.view(&before, "notes").await.unwrap(), notes);
+    assert_eq!(app.callers(&before, "accounts.users").await.unwrap(), ["accounts", "accounts.signUp", "notes"]);
+    let e = remove_library(&mut app, "main", "agent:test", "accounts").await.map(|_| ()).unwrap_err().to_json().to_string();
+    assert!(e.contains("S0908") && e.contains("`notes` uses `accounts.points`, `notes` uses `accounts.users`"), "{e}");
+    let table = |key: &str, id: &str| {
+        format!(
+            "pub table users: Table<{key}, User>\npub fn signUp(email: Text): Unit / {{Db<users>, Db<sessions>}} {{ Table.put(users, {id}, User {{ email: email, name: None }}); Table.put(sessions, email, Session {{ email: email }}) }}"
+        )
+    };
+    let points = |of: &str, key: &str, path: &str| {
+        format!(
+            "pub fn points<k, r{of}, o, e>(f: Field<r, {key}>, t: Table<{key}, o, {{e}}>): TableRule<k, r> {{ TableRule {{ plan: Json.from({path}), tables: [Table.ref(t)] }} }}"
+        )
+    };
+    let mut seen = vec![];
+    for (version, change) in [
+        // Other rows in that table are nothing to `notes`.
+        ("2.0.0", format!("pub type User = {{ email: Text, name: Option<Text> }}\n{}", table("Text", "email"))),
+        // Its rule calls this.
+        ("2.0.1", points(", l", "l", "[Field.path(f)]")),
+        ("3.0.0", points("", "Int", "Field.path(f)")),
+        ("4.0.0", points(", l", "l", "Field.path(f)")),
+        // The keys that it points at.
+        ("5.0.0", format!("test signsUp {{ true }}\n{}", table("Int", "1"))),
+        // It is said once.
+        ("5.0.1", "fn other(): Int { 1 }".into()),
+        ("6.0.0", table("Text", "email")),
+        // The table is private now.
+        ("7.0.0", table("Text", "email").replace("pub table", "table")),
+    ] {
+        let was = ns(&mut app).await;
+        edit(&mut lib, &change).await;
+        publish(&mut lib, &reg, &signer, "acme/accounts", version).await.unwrap();
+        let said = match upgrade_library(&mut app, &up("accounts", &reg)).await {
+            Ok((_, r)) => r.unwrap().todos.iter().map(|t| format!("{} {}", t.name, t.error)).collect(),
+            Err(e) => vec![e.message()],
+        };
+        let now = ns(&mut app).await;
+        let own: Vec<String> = moved(&was, &now).into_iter().filter(|n| !n.starts_with("accounts")).collect();
+        seen.push(format!("{version}: {own:?} {said:?}"));
+    }
+    assert_eq!(
+        seen,
+        [
+            r#"2.0.0: [] []"#,
+            r#"2.0.1: ["count", "notes"] []"#,
+            r#"3.0.0: [] ["notes mismatched types (line 2, col 24)"]"#,
+            r#"4.0.0: [] []"#,
+            r#"5.0.0: [] ["notes a rule of it no longer fits `accounts.users`: expected `Int`, found `Text`"]"#,
+            r#"5.0.1: [] []"#,
+            r#"6.0.0: [] []"#,
+            r#"7.0.0: [] ["notes uses `accounts.users`, which the new release no longer exports; it keeps running the old version until you change it"]"#,
+        ]
+    );
+}
+
 #[tokio::test]
 async fn every_library_in_an_app_uses_one_version_of_a_table() {
     let (mut lib, reg, signer) = accounts().await;

@@ -5,7 +5,7 @@ use crate::resolve::sort_effects;
 use crate::typecheck::each_set;
 use indexmap::IndexSet;
 use serde::Deserialize;
-use shadow_core::ast::{Def, Expr, ExprKind, HandleClause, HandleState, Pat, TParam, TermDef, Type, TypeDef};
+use shadow_core::ast::{Def, Expr, ExprKind, HandleClause, HandleState, Pat, TParam, TableDef, TermDef, Type, TypeDef};
 use shadow_core::hash::{canonical, try_hash_with, version};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
@@ -1084,16 +1084,63 @@ pub fn spread_again(d: &TermDef, fields_now: &dyn Fn(&str) -> Option<Vec<String>
 /// Visit the hash of each function and table that a definition refers to directly, as often as it
 /// does. Code in a cycle refers to the others in there by their place in it, not by a hash.
 pub fn each_term<'a>(d: &'a Def, f: &mut dyn FnMut(&'a str)) {
-    match d {
-        Def::Type(_) => {}
-        Def::Lib(l) => l.exports.values().for_each(|h| f(h)),
-        Def::Table(t) => t.from.iter().flatten().flat_map(|m| std::iter::once(&m.up).chain(&m.down)).for_each(|h| f(h)),
-        Def::Fn(t) | Def::Test(t) => walk_expr(&t.body, &mut |e| {
+    let called = |e: &'a Expr, f: &mut dyn FnMut(&'a str)| {
+        walk_expr(e, &mut |e| {
             if let ExprKind::Ref { h, .. } = &e.k {
                 f(h);
             }
-        }),
+        })
+    };
+    match d {
+        Def::Type(_) => {}
+        Def::Lib(l) => l.exports.values().for_each(|h| f(h)),
+        Def::Table(t) => {
+            t.from.iter().flatten().flat_map(|m| std::iter::once(&m.up).chain(&m.down)).for_each(|h| f(h));
+            t.rules.iter().for_each(|r| called(r, f));
+        }
+        Def::Fn(t) | Def::Test(t) => called(&t.body, f),
     }
+}
+
+/// The rules of a table as the function that gives them, `fn(): List<TableRule<Int, Invoice>>`: so
+/// they are checked, hashed and followed as any code is.
+pub fn rules_term(t: &TableDef) -> Option<TermDef> {
+    (!t.rules.is_empty()).then(|| rules_as_term(&t.key, &t.row, t.rules.clone()))
+}
+
+/// [`rules_term`] of a table that is not made yet. Each rule says its type for itself, or the rest
+/// would have to have the type of the first.
+pub fn rules_as_term(key: &Type, row: &Type, rules: Vec<Expr>) -> TermDef {
+    let rule = Type::Named { h: "TableRule".into(), args: Some(vec![key.clone(), row.clone()]) };
+    let items = rules
+        .into_iter()
+        .map(|r| {
+            let body = Box::new(Expr::new(ExprKind::Local { i: 0 }));
+            Expr::new(ExprKind::Let { n: "rule".into(), t: Some(rule.clone()), value: Box::new(r), body, fields: 0 })
+        })
+        .collect();
+    TermDef {
+        sig: Type::Fn { params: vec![], ret: Box::new(Type::List { a: Box::new(rule) }), eff: vec![] },
+        body: Expr::new(ExprKind::Lam { params: vec![], body: Box::new(Expr::new(ExprKind::List { items })) }),
+        tparams: None,
+        impl_: None,
+        labels: None,
+        spans: None,
+    }
+}
+
+/// The rules that a function of [`rules_as_term`] gives.
+pub fn rules_in(d: TermDef) -> Vec<Expr> {
+    let ExprKind::Lam { body, .. } = d.body.k else { return vec![] };
+    let ExprKind::List { items } = body.k else { return vec![] };
+    items.into_iter().map(|x| if let ExprKind::Let { value, .. } = x.k { *value } else { x }).collect()
+}
+
+/// The tables that the rules of `t` name, by the names they were made with.
+pub fn tables_in_rules(t: &TableDef) -> BTreeSet<&String> {
+    let mut out = BTreeSet::new();
+    t.rules.iter().for_each(|r| walk_expr(r, &mut |e: &Expr| out.extend(if let ExprKind::Table { name } = &e.k { Some(name) } else { None })));
+    out
 }
 
 /// Hashes a definition refers to directly (terms and types).
@@ -1136,6 +1183,7 @@ pub fn direct_deps(d: &Def) -> (BTreeSet<String>, BTreeSet<String>) {
                 add_type(&m.from, &mut types);
                 add_type(&m.to, &mut types);
             }
+            types.extend(rules_term(t).into_iter().flat_map(|rules| direct_deps(&Def::Fn(rules.into())).1));
         }
         Def::Fn(t) | Def::Test(t) => {
             // Trait keys count as type dependencies (walk_term_types visits them as types).
@@ -1220,6 +1268,7 @@ pub fn unknown_builtin(d: &Def) -> Option<String> {
         Def::Table(t) => {
             let moved = t.from.iter().flatten().flat_map(|m| [&m.from, &m.to]);
             [&t.key, &t.row].into_iter().chain(moved).for_each(|t| walk_type(t, &mut |t| in_type(t, &mut see)));
+            return found.or_else(|| rules_term(t).and_then(|rules| unknown_builtin(&Def::Fn(rules.into()))));
         }
         Def::Lib(_) => {}
     }

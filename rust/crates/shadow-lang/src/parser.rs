@@ -406,8 +406,12 @@ impl Parser {
                 continue;
             }
             self.members.clear();
+            // `#[db.unique(.number)]` above a table: what its rows keep.
+            let bracket = self.p().clone();
+            let rules = self.attributes_above()?;
+            let below = self.i;
             // `pub fn ...`: a library exports it. Kept beside the code, never in its hash.
-            let public = self.is_kw("pub") && self.peek(1).t == T::Ident;
+            let public = self.is_kw("pub") && (self.peek(1).t == T::Ident || self.is_sym_at("#[", 1));
             let pub_tok = self.p().clone();
             if public {
                 self.next();
@@ -419,7 +423,13 @@ impl Parser {
                     );
                 }
             }
-            let d = self.decl()?;
+            if bracket.is_sym("#[") && !self.at_table() && !self.is_sym("#[") {
+                return self.no_attribute(&bracket);
+            }
+            let mut d = self.decl()?;
+            if let Decl::Table { rules: of_table, .. } = &mut d {
+                *of_table = rules;
+            }
             let name = d.name().to_string();
             if public {
                 if matches!(d, Decl::Impl { named: false, .. }) {
@@ -434,7 +444,8 @@ impl Parser {
                 }
                 self.public.push(name.clone());
             }
-            self.anchors.push((at, DocTarget::Def { name: name.clone() }));
+            // A doc comment stands above the attributes, or between them and the definition.
+            self.anchors.extend([at, below].map(|i| (i, DocTarget::Def { name: name.clone() })));
             for (i, m) in std::mem::take(&mut self.members) {
                 self.anchors.push((i, DocTarget::Member { name: name.clone(), member: m }));
             }
@@ -566,16 +577,34 @@ impl Parser {
         self.toks.get(self.first_after(a)).is_some_and(|t| (t.pos.line, t.pos.col) < (b.line, b.col))
     }
 
+    /// The attributes above a definition, if there are some.
+    fn attributes_above(&mut self) -> PResult<Vec<SExpr>> {
+        if self.is_sym("#[") { self.attributes() } else { Ok(vec![]) }
+    }
+
+    /// `table` is a keyword only at the start of a definition.
+    fn at_table(&self) -> bool {
+        self.is_kw("table") && self.peek(1).t == T::Ident
+    }
+
+    fn no_attribute<X>(&self, bracket: &Tok) -> PResult<X> {
+        let field = Help::msg("as in `type Product = { #[was(\"sku\")] code: Text }`");
+        let table = Help::msg("or `#[..] table invoices: Table<Int, Invoice>`, with a rule that the rows of the table keep");
+        self.fail(
+            bracket,
+            "an attribute stands before a field of a record, or above a table",
+            DiagParts::default().id("S0328").label("above another definition it says nothing").help(vec![field, table]),
+        )
+    }
+
     fn decl(&mut self) -> PResult<Decl> {
         let t = self.p().clone();
         if t.is_sym("#[") {
+            let above = Help::msg("as in `#[..] pub table invoices: Table<Int, Invoice>`");
             return self.fail(
                 &t,
-                "an attribute stands before a field of a record",
-                DiagParts::default()
-                    .id("S0328")
-                    .label("not before a definition")
-                    .help(vec![Help::msg("as in `type Product = { #[was(\"sku\")] code: Text }`")]),
+                "the attributes of a table stand above its `pub`",
+                DiagParts::default().id("S0328").label("move this in front of `pub`").help(vec![above]),
             );
         }
         if t.t == T::Ident && foreign_hint(&t.v).is_some() {
@@ -920,8 +949,7 @@ impl Parser {
                 pos: t.pos,
             });
         }
-        // `table` is a keyword only at the start of a definition.
-        if self.is_kw("table") && self.peek(1).t == T::Ident {
+        if self.at_table() {
             self.next();
             let name = self.dotted_name("a table name")?;
             self.expect_sym(":", Some("after the table name, as in `table links: Table<Text, Link>`"))?;
@@ -958,7 +986,7 @@ impl Parser {
                 }
                 self.expect_sym("}", None)?;
             }
-            return Ok(Decl::Table { name, ty, from, pos: t.pos });
+            return Ok(Decl::Table { name, ty, from, rules: vec![], pos: t.pos });
         }
         if self.is_kw("let") {
             return self.fail(

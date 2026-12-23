@@ -18,7 +18,8 @@
 use crate::changes::Move;
 use crate::env::{Env, NsNames, Pending, PendingTables, chosen_impls, impl_key};
 use crate::index::Kind;
-use crate::names::{Came, Refs};
+use crate::names::{Came, Refs, TableNames};
+use crate::rules::tables_by_name;
 use crate::{CbResult, Codebase, NsMap, err_with, obj};
 use indexmap::map::Entry;
 use indexmap::{IndexMap, IndexSet};
@@ -275,8 +276,9 @@ impl Codebase {
         let find = |of: &dyn Fn(&HashSet<&String>) -> bool| theirs.keys().find(|k| of(&HashSet::from([*k]))).cloned();
         let own: HashSet<&String> = ns.iter().filter(|(n, h)| self.kind_of(h) == Some(Kind::Impl) && !self.is_pinned(ns, n)).map(|(_, h)| h).collect();
         let free = |k: &str, x: &String| own.contains(x) && k.split_once('|').is_some_and(|(t, _)| !only_from_its_library(t));
+        let tables = TableNames::new(self, ns);
         ns.iter().filter(|(n, _)| !self.is_pinned(ns, n)).find_map(|(n, h)| {
-            let d = self.term(h)?;
+            let d = self.code(h)?;
             let written = self.info(h).into_iter().flat_map(|i| i.deps.clone()).filter_map(|x| Some((self.agreed(&x)?, x)));
             let mut stray = written.filter(|(k, x)| of_types(k) && !free(k, x)).filter(|(k, x)| theirs.get(k).map_or_else(|| known(k), |own| own != x));
             let stray = stray.next().map(|(k, _)| k);
@@ -285,7 +287,8 @@ impl Codebase {
                 // Only a check says which types it compares by their structure. Code of an earlier
                 // version may not pass: that compared all types so.
                 let env = (Pending::default(), PendingTables::default());
-                match check_term(n, &by_hash(h, &d), self.kind_of(h) == Some(Kind::Test), &Env::new(self, ns, &env.0, &env.1)) {
+                let d = tables_by_name(by_hash(h, &d), &|made| tables.of(made).first().cloned());
+                match check_term(n, &d, self.kind_of(h) == Some(Kind::Test), &Env::new(self, ns, &env.0, &env.1)) {
                     Ok(r) => find(&|k| r.plain.iter().any(|(trait_, ty, _)| self.goes_by_structure(trait_, ty, &[], k.iter().copied()))),
                     Err(_) => Some(may),
                 }
@@ -329,7 +332,7 @@ impl Codebase {
         self.load_shallow(near.iter().map(|(_, h)| h)).await?;
         let apart = |n: &str, h: &str| {
             let stray = |x: &String| old.contains(x) || came(n) && self.agreed(x).is_some_and(|k| now.get(&k) != Some(x));
-            self.info(h).is_some_and(|i| i.deps.iter().any(stray)) || self.term(h).is_some_and(|d| self.on_built_in(h, &d, if came(n) { &all } else { &new }))
+            self.info(h).is_some_and(|i| i.deps.iter().any(stray)) || self.code(h).is_some_and(|d| self.on_built_in(h, &d, if came(n) { &all } else { &new }))
         };
         Ok(near.into_iter().filter(|(n, h)| apart(n, h)).map(|(n, _)| n.clone()).collect())
     }
@@ -404,7 +407,7 @@ impl Codebase {
         if new.iter().any(|h| self.agreed(h).is_some()) || gone.iter().any(|h| self.kind_of(h) == Some(Kind::Impl)) {
             return Ok(true);
         }
-        let code: Vec<(&String, Arc<TermDef>)> = came.calls.keys().filter_map(|n| ns.get(n)).filter_map(|h| Some((h, self.term(h)?))).collect();
+        let code: Vec<(&String, Arc<TermDef>)> = came.calls.keys().filter_map(|n| ns.get(n)).filter_map(|h| Some((h, self.code(h)?))).collect();
         if !code.iter().any(|(_, d)| needs_built_in(d) || !left_out(d).is_empty()) {
             return Ok(false);
         }

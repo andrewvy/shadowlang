@@ -67,8 +67,9 @@ pub async fn public_deps(cb: &mut Codebase, release: &str) -> CbResult<Vec<Share
     if !kept.is_empty() {
         let exports: IndexSet<String> = r.exports().into_values().collect();
         let reach = cb.load_reached(exports, false).await?;
+        let used = cb.tables_used(&lns, &reach).tables;
         for (alias, pin) in kept {
-            for (made, h) in pin.tables.iter().flatten().filter(|(_, h)| reach.contains(*h)) {
+            for (made, h) in pin.tables.iter().flatten().filter(|(made, h)| used.get(*made).is_some_and(|u| u.contains(*h))) {
                 let Some((_, table)) = table_library(made).filter(|(lib, _)| *lib == pin.name) else { continue };
                 out.push(SharedType {
                     dep: alias.clone(),

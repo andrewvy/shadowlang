@@ -262,7 +262,7 @@ pub fn print_def(name: &str, d: &Def, h: &str, names: &dyn Names) -> String {
     match d {
         Def::Type(t) if t.trait_ || t.effect => print_trait(name, t, names),
         Def::Type(t) => print_type_def(name, t, names),
-        Def::Table(t) => print_table_def(name, t, names),
+        Def::Table(t) => print_table_def(name, t, h, names),
         Def::Lib(l) => print_lib_def(name, l),
         Def::Fn(t) if t.impl_.is_some() => print_impl(name, t, h, names),
         Def::Test(t) if t.impl_.is_some() => print_impl(name, t, h, names),
@@ -368,8 +368,10 @@ fn print_impl(name: &str, d: &TermDef, h: &str, names: &dyn Names) -> String {
     format!("{intro} {{\n{}\n}}", ms.join("\n"))
 }
 
-fn print_table_def(name: &str, d: &TableDef, names: &dyn Names) -> String {
-    let head = format!("table {name}: Table<{}, {}>", print_type(&d.key, names, None, &[]), print_type(&d.row, names, None, &[]));
+fn print_table_def(name: &str, d: &TableDef, h: &str, names: &dyn Names) -> String {
+    let p = Printer::new(names, h, &[]);
+    let rules: String = d.rules.iter().map(|r| format!("#[{}]\n", p.expr(&p.unhidden(r.clone()), &[], 0))).collect();
+    let head = format!("{rules}table {name}: Table<{}, {}>", print_type(&d.key, names, None, &[]), print_type(&d.row, names, None, &[]));
     let Some(from) = d.from.as_ref().filter(|f| !f.is_empty()) else { return head };
     let f = |h: &str| names.term(h).unwrap_or_else(|| short_hash(h));
     let lines: Vec<String> = from
@@ -732,6 +734,7 @@ impl Named {
             ExprKind::Origin { h } => named("origin", h, ""),
             ExprKind::Asset { h } => named("asset", h, ""),
             ExprKind::Signal { h } => named("signal", h, ""),
+            ExprKind::Table { name } => named("table", name, ""),
             _ => None,
         }
     }
@@ -880,6 +883,7 @@ impl<'a> Printer<'a> {
             ExprKind::Method { trait_, m, .. } => vec![member(trait_, m)],
             ExprKind::Op { eff, op } => vec![member(eff, op)],
             ExprKind::Origin { h } | ExprKind::Asset { h } | ExprKind::Signal { h } => vec![type_name(h, self.names)],
+            ExprKind::Table { name } => vec![self.names.table(name).unwrap_or_else(|| name.clone())],
             _ => return None,
         };
         let reads = |way: &String| self.names.reader().is_none_or(|r| value_named(r, way).is_some_and(|k| Named::of(&k.into()).as_ref() == Some(&what)));
@@ -1294,7 +1298,8 @@ impl<'a> Printer<'a> {
             | ExprKind::Op { .. }
             | ExprKind::Origin { .. }
             | ExprKind::Asset { .. }
-            | ExprKind::Signal { .. } => self.value(e).unwrap_or_default(),
+            | ExprKind::Signal { .. }
+            | ExprKind::Table { .. } => self.value(e).unwrap_or_default(),
             ExprKind::FieldPath { names } => names.iter().map(|n| format!(".{n}")).collect(),
             ExprKind::Call { f, args, using, pipe } => {
                 if *pipe && let Some(t) = self.pipe(e, scope, depth) {

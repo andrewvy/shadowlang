@@ -1,7 +1,10 @@
 //! Promotion and rollback checks for typed tables: can the version about to be
 //! served read every row an environment holds?
 
+use crate::eval::Defs;
 use crate::grown::{Rename, Renamed, grown_edges, renamed, renames_missing};
+use crate::handlers::FrozenDefs;
+use crate::rules::check_rules;
 use crate::tables::{Edge, find_path, row_tag, table_edges_in};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
@@ -103,6 +106,17 @@ async fn grown_in(cb: &mut Codebase, edges: &[Edge], from: &Type, to: &Type) -> 
         }
     }
     Ok(grown_edges(&|h| cb.try_def(h), from, to).into_iter().flatten().collect())
+}
+
+/// What is wrong with the rules of `tables`, whose code is loaded.
+async fn unknown_rules(cb: &Codebase, tables: &BTreeMap<String, Vec<(String, Arc<TableDef>)>>) -> Result<Vec<String>> {
+    let with_rules: Vec<String> = tables.values().flatten().filter(|(_, t)| !t.rules.is_empty()).map(|(h, _)| h.clone()).collect();
+    if with_rules.is_empty() {
+        return Ok(vec![]);
+    }
+    let defs: Arc<dyn Defs> = FrozenDefs::of(cb);
+    let wrong = move || with_rules.iter().filter_map(|h| check_rules(&defs, h).err()).map(|e| e.message()).collect();
+    tokio::task::spawn_blocking(wrong).await.map_err(|e| Box::new(ShadowError::simple("internal", e.to_string())))
 }
 
 /// The tables whose rows have another shape in the new version, and whether that is one way: the
@@ -235,6 +249,9 @@ pub async fn check_tables(
                 sql_name(made)
             ));
         }
+    }
+    if kind == CheckKind::Promote {
+        blocked.extend(unknown_rules(cb, &next).await?);
     }
     for (made, list) in &next {
         // People know a table by what it is called, the database by the name it was made with.
