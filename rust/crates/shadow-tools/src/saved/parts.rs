@@ -49,6 +49,11 @@ impl Part {
         }
     }
 
+    /// What the branch calls it.
+    pub(super) fn called(&self) -> String {
+        if self.is_code() { self.name.clone() } else { self.key() }
+    }
+
     pub(super) fn is_code(&self) -> bool {
         matches!(self.what, DocTarget::Def { .. })
     }

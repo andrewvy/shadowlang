@@ -2399,7 +2399,9 @@ shadow merge sandbox/me
     shadow pull app.shd brings this into the file
 ```
 
-`shadow pull app.shd` writes the newer `greet` and its test into your file, and `shadow pull` alone does so in every file that you saved. To go back to the ones in your file on purpose, name them: `shadow save app.shd --replace=greet,greet.works`. If you both changed `greet`, nothing is saved, and the error shows what `main` has:
+`shadow pull app.shd` writes the newer `greet` and its test into your file. `shadow pull` alone does so in all files of the project, and brings what is new on `main` too: a function goes into the file that has the ones named like it, a test below what it tests, and a large new part gets a file of its own. What you took out of your files stays out, unless you ask for it with `--all`.
+
+To go back to the ones in your file on purpose, name them: `shadow save app.shd --replace=greet,greet.works`. If you both changed `greet`, nothing is saved, and the error shows what `main` has:
 
 ```
 error[S0501]: `greet` was changed here and on main
@@ -3302,7 +3304,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Start | `shadow init` (a page to start from in `app.shd`, `AGENTS.md`, branch `main` with `std` pinned, and a `dev` environment; `--no-app`, `--no-agents` and `--no-dev` leave one out); `shadow clone <org>/<project> [folder]` for one that is on a Hub |
 | Try it as you write | `shadow dev [file.shd ..]` serves the app from your files and follows them, without saving (`--empty`, `--grant effect`, `--port N`, `--host 0.0.0.0`) |
 | Add or change code | `shadow save [--intent "why"] [--promote]` for all your files as one change, `shadow save a.shd b.shd` for some (or `shadow edit`, the same command); without a file of it, `shadow scratch name --out edit.shd`, then `shadow save edit.shd` |
-| What others changed | stays when you save; `shadow pull [file.shd]` brings it into your files, `shadow save file.shd --replace` when the file has both changes; in a folder without code, `shadow pull` writes all of the project's |
+| What others changed | stays when you save; `shadow pull` brings it into your files, with what is new on the branch (`--all`: with everything that no file has), `shadow pull file.shd` only into one; `shadow save file.shd --replace` when the file has both changes; in a folder without code, `shadow pull` writes all of the project's |
 | Warnings and fixes | `shadow fix file.shd [--maybe] [--dry-run]`, `shadow lint [file]`, `shadow lint list`, `shadow lint set <lint> allow/warn/deny`, `-A/-W/-D <lint>` |
 | Explain | `shadow explain S0302`, `shadow explain unused_effect` |
 | Rename / delete | `shadow rename old new` (or `shadow rename '#hash' Name` to name an old version), `shadow delete name` |

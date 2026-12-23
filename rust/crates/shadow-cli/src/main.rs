@@ -97,7 +97,7 @@ Share
   shadow hub login <address>          sign in to a Hub, then `shadow hub project create`
   shadow fork main <branch>           make a branch; `--on <branch>` works on it
   shadow request open <branch>        offer its changes for review
-  shadow pull [file]                  bring what others changed into your files
+  shadow pull [file]                  bring what others changed and added into your files
   shadow lib add <owner/name>         use a library; `shadow lib search` finds one
 
 shadow help <command>                 all that a command does
@@ -123,9 +123,11 @@ const HELP: &str = "Codebase
               [--replace[=<name>,..]]       save it although others changed the same: it has both changes, or
                                             goes back on purpose; with names, these as the files have them
   shadow save -                             add or change what is piped in
-  shadow pull [<file>..]                    bring what others changed on the branch into these files, or into
-                                            all that you saved to it. Where there are none yet, all of its
-                                            code comes as files
+  shadow pull                               bring what others changed on the branch, and what is new on it, into
+                                            the project's files. What you took out of them stays out. Where
+                                            there are none yet, all of its code comes as files
+              [--all]                       also what else no file here has
+  shadow pull <file>..                      bring what others changed into these files, and nothing new
   shadow edit <file>                        the same as save
   shadow rename <old> <new> | delete <name>
   shadow ls [<text>] [--long]               the names and what each is, or only those with the text in their
@@ -757,6 +759,8 @@ fn add_close_matches(e: &mut ShadowError, kind: &str, known: &[String]) {
             Some(other) => format!("create it with `shadow env create {m} --like {other}`"),
             None => format!("create it with `shadow env create {m} --grant Db,Log --route \"GET /path=handler\"`"),
         }
+    } else if m == "main" {
+        "start it with `shadow init`".into()
     } else {
         format!("fork one with `shadow fork main {m}`")
     }));

@@ -14,6 +14,8 @@ pub enum Became {
     Taken,
     /// It changed, and still uses older versions of these, which a file can't say.
     Behind(Vec<String>),
+    /// No file had it.
+    New,
 }
 
 /// What somebody did on the branch to a definition that a file has too.
@@ -100,6 +102,7 @@ impl Change {
         let name = self.called();
         match &self.became {
             Became::Changed => format!("`{name}` was changed here and on {branch}"),
+            Became::New => format!("`{name}` is new on {branch}"),
             Became::Deleted => format!("`{name}` was changed here and deleted on {branch}"),
             Became::Renamed(to) => format!("`{name}` was changed here, and is called `{to}` on {branch} now"),
             Became::Taken => format!("{branch} has another `{name}`"),

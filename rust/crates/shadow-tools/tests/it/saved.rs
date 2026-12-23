@@ -6,7 +6,7 @@ use shadow_core::error::ShadowError;
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments};
 use shadow_store::{MemoryStore, ObjectStore};
-use shadow_tools::saved::{Became, Change, Draft, Edit, File, Notes, Options, Outcome, Pulled, Replace, draft, pull, save};
+use shadow_tools::saved::{Became, Bring, Change, Draft, Edit, File, Notes, Options, Outcome, Pull, Pulling, Replace, draft, pull, save};
 use std::sync::Arc;
 
 pub const FILE: &str = r#"/// Greets.
@@ -61,14 +61,19 @@ impl World {
         self.try_save(from, path, text, to("main")).await.err().unwrap_or_else(|| panic!("{path} was saved"))
     }
 
+    /// What these files get of main. Nothing is noted yet.
+    pub async fn pulled(&mut self, from: &Folder, files: &[File<'_>], bring: Bring) -> Pull {
+        pull(&mut self.envs, &from.notes, files, &Pulling { branch: "main", me: &from.who, bring }).await.unwrap()
+    }
+
     async fn pull(&mut self, from: &Folder, path: &str, text: &str) -> (String, Vec<Change>, Vec<Change>) {
-        let file = File { path, label: path, text, assets: &[], guide: path.strip_suffix(".md") };
-        let Pulled { text: new, took, both, .. } = pull(&mut self.envs, &from.notes, file, "main", &from.who).await.unwrap();
+        let files = [File { path, label: path, text, assets: &[], guide: path.strip_suffix(".md") }];
+        let first = self.pulled(from, &files, Bring::Changes).await.files.remove(0);
         // Once more, to note it: what a pull says is the same until its file is written.
-        let again = pull(&mut self.envs, &from.notes, file, "main", &from.who).await.unwrap();
-        assert_eq!(again.text, new);
-        again.keep(&from.notes, path, "main");
-        (new.unwrap_or_else(|| text.into()), took, both)
+        let again = self.pulled(from, &files, Bring::Changes).await;
+        assert_eq!(again.files[0].text, first.text);
+        again.keep(&from.notes, &[path], "main");
+        (first.text.unwrap_or_else(|| text.into()), first.took, first.both)
     }
 
     async fn draft(&mut self, from: &Folder, path: &str, text: &str) -> Draft {
@@ -575,7 +580,7 @@ async fn an_asset_that_changed_comes_with_its_file() {
 
     let (text, assets) = (file(first), [("logo.svg".to_string(), first.as_bytes().to_vec())]);
     let it = File { path: "app.shd", label: "app.shd", text: &text, assets: &assets, guide: None };
-    let pulled = pull(&mut w.envs, &morgan.notes, it, "main", "human:morgan").await.unwrap();
+    let pulled = w.pulled(&morgan, &[it], Bring::Changes).await.files.remove(0);
     assert_eq!((names(&pulled.took), pulled.assets), (vec!["logo"], vec![("logo.svg".to_string(), next.as_bytes().to_vec())]));
     assert_eq!(pulled.text, None, "it is called what it was");
 }

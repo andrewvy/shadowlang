@@ -10,9 +10,10 @@ use crate::hublink::{Own, link};
 use crate::saving::{notes, project, sources};
 use crate::workspace::{DEV_ENV, R, Workspace, env_var, err, err_help, open_workspace, read_config};
 use serde_json::Value;
+use shadow_core::error::ShadowError;
 use shadow_deploy::look::{Look, fit, table};
 use shadow_deploy::util::count;
-use shadow_tools::saved::{older, on, whole};
+use shadow_tools::saved::{Written, older, on, whole};
 use std::fs::{File, create_dir, read, read_dir, remove_dir, remove_dir_all, remove_file};
 use std::io::{ErrorKind, IsTerminal, Write};
 use std::path::{Component, Path, PathBuf};
@@ -37,9 +38,34 @@ pub struct Wrote {
 
 /// What a command made in a folder. It goes again unless the command gets to its end.
 #[derive(Default)]
-struct Made(Vec<(PathBuf, bool)>);
+pub struct Made(Vec<(PathBuf, bool)>);
 
 impl Made {
+    /// Files that a project doesn't have yet, with their assets, and what is in each. All of them or,
+    /// when something is in the way, none.
+    pub fn write<'a>(&mut self, project: &Path, branch: &str, files: impl IntoIterator<Item = &'a Written>) -> R<Vec<(String, Vec<String>)>> {
+        let mut wrote = vec![];
+        for f in files {
+            let beside = f.path.rsplit_once('/').map(|(folder, _)| format!("{folder}/")).unwrap_or_default();
+            let assets = f.assets.iter().map(|(path, bytes)| (format!("{beside}{path}"), &bytes[..], vec![]));
+            for (path, bytes, names) in std::iter::once((f.path.clone(), f.text.as_bytes(), f.names.clone())).chain(assets) {
+                // Somebody else's names must not lead out of the folder, or into what is hidden in it.
+                let plain = |c| matches!(c, Component::Normal(part) if !part.to_string_lossy().starts_with('.'));
+                if !Path::new(&path).components().all(plain) {
+                    return Err(err("integrity", format!("{branch} has something that can't be a file here: {path}")));
+                }
+                let full = project.join(&path);
+                match self.file(&full, bytes) {
+                    Ok(()) => wrote.push((path, names)),
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists && read(&full).is_ok_and(|there| there == bytes) => {}
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(in_the_way(&path, branch)),
+                    Err(e) => return Err(err("io", format!("{}: {e}", full.display()))),
+                }
+            }
+        }
+        Ok(wrote)
+    }
+
     /// A folder, and the ones that it is in.
     fn folder(&mut self, path: &Path) -> std::io::Result<()> {
         let missing: Vec<&Path> = path.ancestors().take_while(|p| !p.as_os_str().is_empty() && !p.exists()).collect();
@@ -62,7 +88,7 @@ impl Made {
         self.0.push((path.into(), true));
     }
 
-    fn stay(mut self) {
+    pub fn stay(mut self) {
         self.0.clear();
     }
 }
@@ -73,6 +99,17 @@ impl Drop for Made {
             let _ = if *all { remove_dir_all(path) } else { remove_file(path).or_else(|_| remove_dir(path)) };
         }
     }
+}
+
+/// Another file is where one is to be written.
+pub fn in_the_way(path: &str, branch: &str) -> Box<ShadowError> {
+    let help = "move it somewhere else, then run this again";
+    err_help("exists", format!("{path} is there already, and {branch} has another one"), "S0801", &[help])
+}
+
+/// Whether a project has a guide already, and not as the branch does. It stays.
+pub fn has_another(project: &Path, f: &Written) -> bool {
+    f.names.is_empty() && read(project.join(&f.path)).is_ok_and(|there| there != f.text.as_bytes())
 }
 
 /// Whether the folder of a project can get all of its code as files: there is none in it.
@@ -100,42 +137,16 @@ pub async fn write_branch(ws: &mut Workspace, branch: &str) -> R<Wrote> {
     // Its routes are in the code, or else in what is set for `dev`.
     let app = whole.app || ws.envs.get(DEV_ENV).await?.is_some_and(|(dev, _)| !dev.config.routes.is_empty());
     let mut wrote = Wrote { app, behind: std::mem::take(&mut whole.behind), ..Default::default() };
-    whole.files.retain(|f| {
-        let other = f.names.is_empty() && read(folder.join(&f.path)).is_ok_and(|there| there != f.text.as_bytes());
-        if other {
-            wrote.kept.push(f.path.clone());
-        }
-        !other
-    });
+    wrote.kept = whole.files.extract_if(.., |f| has_another(&folder, f)).map(|f| f.path).collect();
     let mut made = Made::default();
-    for f in &whole.files {
-        let beside = f.path.rsplit_once('/').map(|(folder, _)| format!("{folder}/")).unwrap_or_default();
-        let assets = f.assets.iter().map(|(path, bytes)| (format!("{beside}{path}"), &bytes[..], vec![]));
-        for (path, bytes, names) in std::iter::once((f.path.clone(), f.text.as_bytes(), f.names.clone())).chain(assets) {
-            // Somebody else's names must not lead out of the folder, or into what is hidden in it.
-            let plain = |c| matches!(c, Component::Normal(part) if !part.to_string_lossy().starts_with('.'));
-            if !Path::new(&path).components().all(plain) {
-                return Err(err("integrity", format!("{branch} has something that can't be a file here: {path}")));
-            }
-            let full = folder.join(&path);
-            match made.file(&full, bytes) {
-                Ok(()) => wrote.files.push((path, names)),
-                Err(e) if e.kind() == ErrorKind::AlreadyExists && read(&full).is_ok_and(|there| there == bytes) => {}
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                    let help = "move it somewhere else, then run this again";
-                    return Err(err_help("exists", format!("{path} is there already, and {branch} has another one"), "S0801", &[help]));
-                }
-                Err(e) => return Err(err("io", format!("{}: {e}", full.display()))),
-            }
-        }
-    }
+    wrote.files = made.write(&folder, branch, &whole.files)?;
     made.stay();
     whole.keep(&notes(ws), branch);
     Ok(wrote)
 }
 
 /// The definitions that no file has, and how to get one into a file.
-fn left_out(look: &Look, branch: &str, behind: &[(String, Vec<String>)]) -> Vec<String> {
+pub fn left_out(look: &Look, branch: &str, behind: &[(String, Vec<String>)]) -> Vec<String> {
     let [(first, old), more @ ..] = behind else { return vec![] };
     let mark = look.yellow("!");
     let mut lines = if more.is_empty() {
@@ -155,6 +166,11 @@ fn left_out(look: &Look, branch: &str, behind: &[(String, Vec<String>)]) -> Vec<
     lines
 }
 
+/// Of a guide that was there already.
+pub fn stayed(look: &Look, branch: &str, path: &str) -> String {
+    format!("  {} {path} was there already and stays. {branch} has another one", look.yellow("!"))
+}
+
 /// The files, one on a line, and the ones that stayed. `more` are rows about others.
 pub fn says(look: &Look, branch: &str, wrote: &Wrote, more: Vec<Vec<String>>) -> Vec<String> {
     let shown = if wrote.files.len() > NAMED + 1 { NAMED } else { wrote.files.len() };
@@ -165,7 +181,7 @@ pub fn says(look: &Look, branch: &str, wrote: &Wrote, more: Vec<Vec<String>>) ->
     }
     rows.extend(more);
     let mut lines: Vec<String> = table(&rows).lines().map(str::to_string).collect();
-    lines.extend(wrote.kept.iter().map(|path| format!("  {} {path} was there already and stays. {branch} has another one", look.yellow("!"))));
+    lines.extend(wrote.kept.iter().map(|path| stayed(look, branch, path)));
     lines.extend(left_out(look, branch, &wrote.behind));
     lines
 }
