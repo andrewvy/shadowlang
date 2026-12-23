@@ -545,3 +545,9 @@ table seen: Table<Text, Int>
 table done: Table<Text, Int>
 fn which(b: Bool): Table<Text, Int> { if b { seen } else { done } }
 fn go(u: User): Int / {Db} { Table.put(which(u.id > 1), "a", 1); Table.count(which(Text.length(u.email) > 9)) }
+
+=== jobs that say what they get
+fn check(pin: Text @Secret): Unit { () }
+fn mailed(p: Per): Unit { () }
+fn all(us: List<User>): Unit { () }
+fn go(u: User): Unit / {Jobs} { Jobs.enqueue(check, u.pin); Jobs.enqueueAt(1, mailed, Per { id: u.id, email: u.email }); Jobs.enqueue(all, [u]) }
