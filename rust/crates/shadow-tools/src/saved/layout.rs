@@ -14,6 +14,8 @@ use std::collections::{HashMap, HashSet};
 const LONG: usize = 600;
 /// Lines that are worth a file of their own.
 const WORTH: usize = 40;
+/// And in a project whose files are called after what is in them.
+const WORTH_THERE: usize = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -153,6 +155,12 @@ fn main_of<'t>(pieces: &[Piece], here: &[Option<(usize, usize)>], there: &'t [Th
     let app = || there.iter().position(|t| t.file.rsplit('/').next() == Some("app"));
     let most = || (0..there.len()).rev().max_by_key(|f| there[*f].keys.len());
     routes.or_else(app).or_else(most).map_or("app", |f| &there[f].file)
+}
+
+/// Whether a file is called after what is in it: `todos.shd`, with `todos.row`.
+fn by_name(t: &There) -> bool {
+    let name = t.file.rsplit('/').next().unwrap_or_default();
+    t.keys.iter().filter_map(|k| k.split_once('.')).any(|(part, _)| file_name(part) == name)
 }
 
 /// The folder that all of a project's files are in: `src/`.
@@ -318,7 +326,7 @@ impl<'a> Pieces<'a> {
         let tops: Vec<(usize, usize)> = (0..self.all.len()).filter(|i| self.above[*i].is_none()).map(|i| (i, self.lines(i))).collect();
         let mut places = vec![main.to_string(); self.all.len()];
         if tops.iter().map(|(_, lines)| lines).sum::<usize>() > LONG {
-            self.split(&tops, 0, "", &mut places);
+            self.split(&tops, WORTH, 0, "", &mut places);
             self.follow_users(&tops, main, &mut places);
         }
         for (i, _) in tops {
@@ -340,7 +348,8 @@ impl<'a> Pieces<'a> {
             }
         }
         if there.len() > 1 || rest.iter().map(|(_, lines)| lines).sum::<usize>() > LONG {
-            self.split(&rest, 0, &folder_of(there), &mut places);
+            let worth = if there.iter().any(by_name) { WORTH_THERE } else { WORTH };
+            self.split(&rest, worth, 0, &folder_of(there), &mut places);
         }
         rest.retain(|(i, _)| places[*i].is_empty());
         let main = main_of(self.all, here, there);
@@ -350,8 +359,8 @@ impl<'a> Pieces<'a> {
     }
 
     /// Give the parts of a file that is too long files of their own, by the next word of their
-    /// names. `folder` is where they go.
-    fn split(&self, these: &[(usize, usize)], depth: usize, folder: &str, places: &mut [String]) {
+    /// names. `worth`: the lines that are enough for one. `folder` is where they go.
+    fn split(&self, these: &[(usize, usize)], worth: usize, depth: usize, folder: &str, places: &mut [String]) {
         let mut parts: Vec<(String, Vec<(usize, usize)>)> = vec![];
         for one in these {
             let p = &self.all[one.0];
@@ -370,13 +379,13 @@ impl<'a> Pieces<'a> {
         }
         for (part, its) in parts {
             let lines: usize = its.iter().map(|(_, lines)| lines).sum();
-            if lines < WORTH {
+            if lines < worth {
                 continue;
             }
             let file = format!("{folder}{part}");
             its.iter().for_each(|(i, _)| places[*i] = file.clone());
             if lines > LONG {
-                self.split(&its, depth + 1, &format!("{file}/"), places);
+                self.split(&its, worth, depth + 1, &format!("{file}/"), places);
             }
         }
     }
@@ -580,6 +589,7 @@ mod tests {
             ("fn shop.empty(): Html { onlyForShops }", 1),
             ("fn onlyForShops(): Html { 3 }", 1),
             ("fn mail.send(): Int { 3 }", 3),
+            ("fn stock.of(): Int { 3 }", 12),
             ("fn users.find(): Int { User }", 60),
             ("type User = { name: Text }", 1),
             ("test users.find.works { users.find }", 3),
@@ -592,8 +602,11 @@ mod tests {
         assert_eq!(of("src/shop/pay"), "shop.pay.never");
         // Too little for a file of its own, and enough for one.
         assert_eq!(of("src/app"), "mail.send");
-        assert_eq!(of("src/users"), "User, users.find, users.find.works");
-        assert_eq!(its.len(), 4);
+        assert_eq!((of("src/users"), of("src/stock")), ("User, users.find, users.find.works".into(), "stock.of".into()));
+        assert_eq!(its.len(), 5);
+        // Where the files aren't called after what is in them, there has to be more of it.
+        let its = joined(&[("src/app", "router, home, cents"), ("src/shop", "Cart, cart.works")], &[APP, &new].concat());
+        assert_eq!(its.iter().map(|(f, _)| &**f).collect::<Vec<_>>(), ["src/app", "src/users"]);
     }
 
     #[test]

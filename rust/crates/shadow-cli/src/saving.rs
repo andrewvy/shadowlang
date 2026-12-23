@@ -405,15 +405,20 @@ fn says(look: &Look, branch: &str, file: &str, pulled: &Pulled) -> Option<String
         lines.push(look.done(&format!("{file} has what {} on {branch}", if pulled.took.is_empty() { "is new" } else { "changed" })));
         lines.extend(rows(look, &got));
     }
+    // Below what the file got, if that is anything.
+    let (within, of) = if got.is_empty() { ("", format!("{file}: ")) } else { ("  ", String::new()) };
     for c in &pulled.both {
         let said = c.said(look).map(|said| format!(": {said}")).unwrap_or_default();
-        lines.push(format!("  {} {}{said}", look.yellow("!"), c.both(branch)));
+        lines.push(format!("{within}{} {of}{}{said}", look.yellow("!"), c.both(branch)));
     }
     let changed: Vec<&Change> = pulled.both.iter().filter(|c| c.became == Became::Changed).collect();
     if let [first, ..] = &changed[..] {
         let on = on(branch);
         lines.push(
-            look.dim(&format!("    put both changes into {file} ({}{on} shows what {branch} has), then shadow save {file}{on} --replace", first.shown_by())),
+            look.dim(&format!(
+                "{within}  put both changes into {file} ({}{on} shows what {branch} has), then shadow save {file}{on} --replace",
+                first.shown_by()
+            )),
         );
     }
     Some(lines.join("\n"))

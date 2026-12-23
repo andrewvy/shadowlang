@@ -88,6 +88,16 @@ fn router()";
     ada(w, &[("more.shd", "fn todos.none(): Int { 0 }\n")], "None");
     let data: Value = serde_json::from_str(&ok(w, &["pull", "--json"])).unwrap();
     assert_eq!(data["files"], json!([{ "file": "app.shd", "took": [], "both": [], "wrote": ["todos.none"] }]));
+
+    // What both changed is told for its file, and doesn't hold up the rest.
+    write(w, "app.shd", &read(w, "app.shd").replace("\"Todos\"", "\"Mine\""));
+    ada(w, &[("more.shd", "fn home(): Html { <main>\"Theirs\"</main> }\n"), ("next.md", "# Next\n")], "Shorter");
+    let out = fails(w, &["pull"]);
+    let says = "! app.shd: `home` was changed here and on main: \"Shorter\" by ada, just now
+  put both changes into app.shd (shadow view home shows what main has), then shadow save app.shd --replace
+✓ docs/next.md is new
+";
+    assert_eq!(out, says);
 }
 
 #[test]
