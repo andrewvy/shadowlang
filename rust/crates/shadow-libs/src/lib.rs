@@ -15,6 +15,7 @@ use shadow_deploy::trust::signed_bytes;
 use shadow_deploy::trust::{Signature, parse_signature};
 use shadow_lang::core::{covers, direct_deps, granted_effects, library_table, table_eff, table_library, walk_expr};
 use shadow_store::{MemoryStore, ObjectStore};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
@@ -24,11 +25,13 @@ mod names;
 pub mod propose;
 pub mod publishers;
 pub mod shared;
+pub mod together;
 pub use manage::*;
 pub use propose::*;
 pub use publishers::*;
 pub use shadow_codebase::release::{Release, api_types, lib_error, load_release};
 pub use shared::*;
+pub use together::*;
 
 pub const NS_RELEASE: &str = "shadowlang-release";
 pub const NS_HANDOFF: &str = "shadowlang-handoff";
@@ -583,9 +586,28 @@ pub async fn is_toolchain_std(hash: &str) -> Result<bool> {
     Ok(std_release().await?.hash == hash)
 }
 
-/// Is this the version of a std that an earlier toolchain built?
-pub fn is_earlier_std(version: &str) -> bool {
-    toolchain_std_hash().is_some() && version != STD_VERSION
+/// Which toolchain the std of this version is from.
+pub fn std_built_by(version: &str) -> &'static str {
+    match compare_versions(version, STD_VERSION) {
+        Ok(Ordering::Less) if toolchain_std_hash().is_some() => "built by an earlier toolchain",
+        Ok(Ordering::Greater) if toolchain_std_hash().is_some() => "built by a later toolchain",
+        _ => "built by this toolchain from source",
+    }
+}
+
+/// Why this toolchain refuses a release that says a toolchain built it: a later std came with a
+/// newer `shadow`, and any other is not what it says.
+async fn unknown_std(name: &str, version: &str, hash: &str) -> Result<Error> {
+    let std = std_release().await?;
+    if name == STD_NAME && compare_versions(version, std.release.version()).is_ok_and(|o| o == Ordering::Greater) {
+        return Ok(ShadowError::newer(format!("{name} {version} is a standard library that")).into());
+    }
+    Ok(lib_error(
+        "S0902",
+        format!("{name} {version} says it was built by the toolchain, but this toolchain builds {name} as {}, not {}", short_hash(&std.hash), short_hash(hash)),
+        &["a library built against another toolchain's standard library needs a new release built with this one"],
+        &[],
+    ))
 }
 
 /// Give a codebase the docs of the standard library this toolchain builds, so names under a
@@ -829,13 +851,7 @@ fn read_record<'a>(
         let recheck = reading != Reading::Before;
         let who = format!("{} {}", r.name(), r.version());
         if r.is_toolchain() && reading != Reading::Pinned && !is_toolchain_std(h).await? {
-            let std = std_release().await?;
-            return Err(lib_error(
-                "S0902",
-                format!("{who} says it was built by the toolchain, but this toolchain builds {} as {}, not {}", r.name(), short_hash(&std.hash), short_hash(h)),
-                &["a library built against another toolchain's standard library needs a new release built with this one"],
-                &[],
-            ));
+            return Err(unknown_std(r.name(), r.version(), h).await?);
         }
         let ns = cb.get_ns(r.ns()).await?;
         cb.load_ns(&ns).await?;
@@ -864,7 +880,10 @@ fn read_record<'a>(
             if &pin.release != drel || &pin.name != dname || &pin.version != dver {
                 return Err(lib_error("S0903", format!("{who}: its pin `{alias}` does not match its record"), &[], &[]));
             }
-            let v = read_release(cb, drel, memo, reading).await?;
+            let v = read_release(cb, drel, memo, reading).await.map_err(|e| match e.code.as_str() {
+                "newer" if dname == STD_NAME => ShadowError::newer(format!("{who} was built on {dname} {dver}, which")).into(),
+                _ => e,
+            })?;
             if (v.release.name(), v.release.version()) != (dname, dver) {
                 let is = format!("{who}: its pin `{alias}` says {dname} {dver}, but is {} {}", v.release.name(), v.release.version());
                 return Err(lib_error("S0903", is, &["do not install it"], &[]));

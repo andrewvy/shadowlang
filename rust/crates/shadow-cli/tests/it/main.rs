@@ -43,4 +43,5 @@ mod story;
 mod surface;
 #[cfg(target_os = "linux")]
 mod terminal;
+mod together;
 mod trust_rules;

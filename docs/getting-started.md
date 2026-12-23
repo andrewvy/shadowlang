@@ -3059,7 +3059,7 @@ greetings: you/greetings 1.0.0 -> 2.0.0, signed by SHA256:GNDke0DT... (software 
 
 When two branches each moved the same library, a merge holds it as one conflict, under its alias. The branch has one of the two releases, whole, and nothing is promoted until `shadow lib upgrade` or `shadow lib remove` settles which one stays.
 
-An upgrade is refused if the new release brings an effect you haven't allowed (`--allow` it on the upgrade), if it doesn't descend from the release you pinned (each release names the one before it, so a registry can't hand you an older or unrelated one as "newer"), or if it is signed by a different key without the old key's handoff (`shadow lib publish --handoff-key <old key>`).
+An upgrade is refused if the new release brings an effect you haven't allowed (`--allow` it on the upgrade), if it doesn't descend from the release you pinned (each release names the one before it, so a registry can't hand you an older or unrelated one as "newer"), or if it is signed by a different key without the old key's handoff (`shadow lib publish --handoff-key <old key>`). A release that was made with a newer `shadow` than yours is refused too (S0612), and the help names the newest one that yours can take.
 
 On a Hub, a release can also wait for a person: `shadow lib propose you/greetings 2.1.0` makes it without signing it and prints a page that shows what it changes, and someone who publishes for `you` approves it there with a passkey. Until then nobody can install it. An agent's project token is enough to propose. If a key signed the earlier releases, `shadow lib handover you/greetings` gives the library to your passkeys first, once, on the machine that has the key.
 
@@ -3077,7 +3077,13 @@ added ui: shadowlang/ui 0.1.0 (#2f126865ee), signed by SHA256:+1Lwvb30... (softw
 also pinned css: shadowlang/css 0.1.0 (#96ebfe2a76), because ui's API uses `css.Color`
 ```
 
-Libraries that share a type must agree on it. They're compared by type hash, not version number, so a newer css next to ui is fine as long as the types ui uses haven't changed, nor the `Eq`, `Order` and `Hash` it uses for them. If they have, the add, upgrade, remove or merge that would break it is refused with S0915. A dependency that never shows in a library's API stays private to it, and can be any version.
+Libraries that share a type must agree on it. They're compared by type hash, not version number, so a newer css next to ui is fine as long as the types ui uses haven't changed, nor the `Eq`, `Order` and `Hash` it uses for them. If they have, the add, upgrade, remove or merge that would break it is refused with S0915. The help then names the releases that fit. Often neither library can go first, and both move in one patch:
+
+```
+shadow lib upgrade css ui
+```
+
+`ui@0.2.0` takes that release instead of the latest one, here and in `shadow lib add`. A dependency that never shows in a library's API stays private to it, and can be any version.
 
 Every library that another one brings along, shown or private, must be the release that its registry has under that name and version, signed by the name's owner. Otherwise the add or upgrade is refused with S0902, and a Hub doesn't take the release at all.
 
