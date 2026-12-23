@@ -17,7 +17,7 @@
 //! particular) is dropped where it waits, since nothing is cut off halfway.
 
 use crate::co;
-use crate::eval::{Ctl, Own, R, Runtime, Stop, Wait, fail};
+use crate::eval::{Caller, Ctl, Own, R, Runtime, Stop, Wait, fail};
 use crate::value::*;
 use std::any::Any;
 use std::cell::RefCell;
@@ -33,6 +33,9 @@ pub const MAX_WAITING: usize = 16;
 pub const MAP_AT_ONCE: usize = 8;
 /// The longest `Task.timeout`, in ms: ten minutes, as for `Layer.timeout`.
 pub const MAX_TIMEOUT_MS: i64 = 600_000;
+/// How many calls a branch counts for in the depth of calls (`compile::MAX_CALL_DEPTH`). It has a
+/// stack of its own, so only some 900 may be inside one another.
+pub(crate) const BRANCH_CALLS: u32 = 20;
 /// The error code a stopped branch ends with (never the answer of a `Task` call that finished).
 pub const STOPPED: &str = "stopped";
 
@@ -169,13 +172,19 @@ impl Runtime {
     /// `durable` (`Durable.all`), a branch that suspends (sleeps or waits in a workflow) does not
     /// stop the others: the call suspends once every branch has finished or suspended.
     fn group(&self, mode: Mode, works: Vec<Work>, limit: usize, timeout_ms: Option<i64>, durable: bool) -> R<Ended> {
-        let call = self.next_call();
+        let caller = self.caller(self.next_call());
+        if caller.in_branch && self.journal().is_some_and(|j| !j.nests()) {
+            return fail(
+                crate::durable::REPLAY,
+                "this workflow was started by an older build of Shadowlang, which mixed up the effects of a Task call in a branch of another; start it again",
+            );
+        }
         self.work(works.len().saturating_mul(crate::cost::BRANCH))?;
         if timeout_ms.is_some() {
             self.require_granted("Clock", "Task.timeout")?;
         }
         if !co::in_coroutine() {
-            return self.in_order(mode, call, works, durable);
+            return self.in_order(mode, &caller, works, durable);
         }
         let n = works.len();
         let memory = Rc::new(std::cell::Cell::new(crate::memory::left()));
@@ -184,7 +193,7 @@ impl Runtime {
             rt: self as *const Runtime,
             memory: memory.clone(),
             mode,
-            call,
+            caller,
             waiting: works.into_iter().enumerate().collect(),
             running: Vec::new(),
             results: if mode == Mode::All { vec![None; n] } else { Vec::new() },
@@ -193,7 +202,6 @@ impl Runtime {
             won: None,
             panic: None,
             stopping: false,
-            caller: self.stop_flag(),
             durable,
             suspended: Vec::new(),
             timer: timeout_ms.map(|ms| Box::pin(tokio::time::sleep(std::time::Duration::from_millis(ms as u64)))),
@@ -215,12 +223,12 @@ impl Runtime {
 
     /// The branches one after the other in list order, outside a coroutine. A race ends at the
     /// first that succeeds; a timeout never passes (there is no clock to race).
-    fn in_order(&self, mode: Mode, call: u32, works: Vec<Work>, durable: bool) -> R<Ended> {
+    fn in_order(&self, mode: Mode, caller: &Caller, works: Vec<Work>, durable: bool) -> R<Ended> {
         let mut out = Vec::with_capacity(works.len());
         let mut last = None;
         let mut suspended = Vec::new();
         for (i, w) in works.into_iter().enumerate() {
-            let mut own = self.branch_own(call, i);
+            let mut own = caller.branch(i);
             self.swap_own(&mut own);
             let r = self.apply(&w.f, w.args);
             self.swap_own(&mut own);
@@ -274,7 +282,8 @@ type Branch = Pin<Box<dyn Future<Output = Option<std::thread::Result<R<Value>>>>
 struct Group {
     rt: *const Runtime,
     mode: Mode,
-    call: u32,
+    /// The branch that made this call, which waits for it.
+    caller: Caller,
     /// Not started yet, with their positions.
     waiting: VecDeque<(usize, Work)>,
     running: Vec<(usize, Rc<Slot>, Branch)>,
@@ -286,8 +295,6 @@ struct Group {
     panic: Option<Panic>,
     /// Every branch still running has been told to stop; none more starts.
     stopping: bool,
-    /// The stop flag of the branch that made this call, if it is one.
-    caller: Option<Rc<Stop>>,
     /// `Durable.all`: suspended branches, which stop no one.
     durable: bool,
     /// What the run may still take of memory, shared by the branches.
@@ -304,7 +311,7 @@ impl Group {
 
     fn start(&mut self, i: usize, w: Work) {
         let rt = self.rt();
-        let own = rt.branch_own(self.call, i);
+        let own = self.caller.branch(i);
         let stop = own.stop.clone().expect("a branch has a stop flag");
         let slot = Rc::new(Slot { own: RefCell::new(own), stop });
         rt.branches.set(rt.branches.get() + 1);
@@ -396,7 +403,7 @@ impl Future for Group {
         let g = self.get_mut();
         loop {
             let mut changed = false;
-            if !g.stopping && g.caller.as_ref().is_some_and(|c| c.stopped()) {
+            if !g.stopping && g.caller.stop.as_ref().is_some_and(|s| s.stopped()) {
                 g.stop_all();
                 changed = true;
             }

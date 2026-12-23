@@ -773,8 +773,14 @@ async fn run_flow(st: &Arc<State>, id: &str, attempt: u32) -> (Option<String>, F
         Ok(e) => e,
         Err(e) => return (Some(start.f), FlowOut::Failed(format!("reading the run's journal failed: {e}"))),
     };
-    let journal =
-        Arc::new(StoreJournal { store: store.clone(), env: st.env.clone(), id: id.to_string(), attempt, entries: Mutex::new(entries.into_iter().collect()) });
+    let journal = Arc::new(StoreJournal {
+        store: store.clone(),
+        env: st.env.clone(),
+        id: id.to_string(),
+        attempt,
+        nests: start.nests,
+        entries: Mutex::new(entries.into_iter().collect()),
+    });
     let (st2, rec, h, arg) = (st.clone(), held.rec.clone(), start.f.clone(), start.arg.clone());
     let out = st
         .pool
@@ -811,6 +817,7 @@ struct StoreJournal {
     env: String,
     id: String,
     attempt: u32,
+    nests: bool,
     entries: Mutex<HashMap<String, Entry>>,
 }
 
@@ -843,5 +850,8 @@ impl Journal for StoreJournal {
     }
     fn now(&self) -> i64 {
         now_ms()
+    }
+    fn nests(&self) -> bool {
+        self.nests
     }
 }
