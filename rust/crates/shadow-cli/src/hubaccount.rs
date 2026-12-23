@@ -15,6 +15,8 @@ use crate::{Args, starter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shadow_deploy::look::Look;
+pub use shadow_store::http::host_of;
+use shadow_store::http::no_answer;
 use shadow_tools::folder;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -150,7 +152,7 @@ pub async fn call_api(url: &str, token: &str, method: &str, p: &str, body: Optio
     if let Some(b) = body {
         rq = rq.body(b.to_string());
     }
-    let r = rq.send().await.map_err(|e| err("unavailable", format!("can't reach {url}: {e}")))?;
+    let r = rq.send().await.map_err(|e| err("unavailable", no_answer(url, &e)))?;
     let status = r.status().as_u16();
     let said = r.text().await.map_err(|e| err("unavailable", format!("the answer of {url} broke off: {e}")))?;
     let j: Value = serde_json::from_str(&said).unwrap_or(json!({}));
@@ -188,16 +190,6 @@ pub async fn my_passkeys() -> R<(String, Vec<shadow_deploy::webauthn::WebAuthnCr
 
 pub fn enc(s: &str) -> String {
     shadow_store::http::encode_component(s)
-}
-
-pub fn host_of(url: &str) -> String {
-    url::Url::parse(url)
-        .ok()
-        .map(|u| match u.port() {
-            Some(p) => format!("{}:{p}", u.host_str().unwrap_or("")),
-            None => u.host_str().unwrap_or("").to_string(),
-        })
-        .unwrap_or_else(|| url.to_string())
 }
 
 /// Open a web page in the person's browser, when there is one to open: not over SSH, not in CI.
@@ -351,7 +343,7 @@ pub async fn sign_in(url: &str, no_browser: bool) -> R<Option<Value>> {
     let (host, http) = (host_of(url), client()?);
     let (status, start) = post_json(&http, &format!("{url}/v1/hub/device"), json!({ "client": format!("shadow CLI on {}", hostname()) }))
         .await
-        .map_err(|e| err("unavailable", format!("can't reach {host}: {e}")))?;
+        .map_err(|e| err("unavailable", no_answer(url, &e)))?;
     let (Some(device_code), Some(user_code), 200) = (start["deviceCode"].as_str(), start["userCode"].as_str(), status) else {
         return Err(err(
             "unavailable",
@@ -434,7 +426,7 @@ pub async fn sign_in(url: &str, no_browser: bool) -> R<Option<Value>> {
         .bearer_auth(&token)
         .send()
         .await
-        .map_err(|e| err("unavailable", e.to_string()))?
+        .map_err(|e| err("unavailable", no_answer(url, &e)))?
         .text()
         .await
         .ok()

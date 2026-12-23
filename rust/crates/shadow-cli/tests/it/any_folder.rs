@@ -61,3 +61,39 @@ fn a_home_folder_is_no_project_of_the_folders_in_it() {
     assert!(said.contains("make one here with `shadow init`") && !said.contains("isn't yours"), "{said}");
     assert!(!code.join(".shadow").exists());
 }
+
+/// A submodule, or a repository that somebody cloned into the folder: its files are somebody else's.
+#[test]
+fn another_repository_inside_a_project_is_left_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (home, app) = (tmp.path(), tmp.path().join("app"));
+    let (cloned, module) = (app.join("vendor/cloned"), app.join("vendor/module"));
+    std::fs::create_dir_all(cloned.join(".git")).unwrap();
+    std::fs::create_dir_all(&module).unwrap();
+    std::fs::write(module.join(".git"), "gitdir: ../../.git/modules/module\n").unwrap();
+    let ok = |args: &[&str]| {
+        let (fine, said) = shadow(home, &app, args);
+        assert!(fine, "shadow {}: {said}", args.join(" "));
+        said
+    };
+    ok(&["init", "--no-dev"]);
+    let theirs = [(cloned.join("a.shd"), "fn theirs.a(): Int { 1 }\n"), (module.join("b.shd"), "fn theirs.b(): Int { 2 }\n")];
+    for (file, code) in &theirs {
+        std::fs::write(file, code).unwrap();
+    }
+    let as_they_were = || theirs.iter().all(|(file, code)| std::fs::read_to_string(file).unwrap() == *code);
+
+    ok(&["save"]);
+    assert!(!ok(&["ls"]).contains("theirs"));
+    ok(&["switch", "louder"]);
+    ok(&["switch", "main"]);
+    assert!(as_they_were());
+
+    // One that a command names is saved as any other, and stays where it is.
+    assert!(ok(&["save", "vendor/cloned/a.shd"]).contains("+ theirs.a"));
+    ok(&["switch", "louder"]);
+    assert!(as_they_were() && !ok(&["ls"]).contains("theirs"));
+    ok(&["switch", "main"]);
+    let said = ok(&["save"]);
+    assert!(as_they_were() && !said.contains("theirs"), "{said}");
+}
