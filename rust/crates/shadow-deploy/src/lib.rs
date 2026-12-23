@@ -53,6 +53,7 @@ pub(crate) fn store_err(e: shadow_store::StoreError) -> Error {
     err(code, e.to_string())
 }
 
+pub use confirm::approved_with;
 pub use hub::{HubKey, KeyEnv, NS_HUB, adopt_next_hub_key, env_allows, env_of_key, hub_bytes, load_hub_key, load_next_hub_key, verify_hub};
 pub use keys::{Keyring, Sign, SoftwareSigner, SshKeygenSigner, pub_key_path, published_key, sign_payload};
 pub use trust::{

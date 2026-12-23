@@ -11,7 +11,7 @@ use shadow_codestore::{Served, add_token};
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_deploy::records::{Approval, EnvRecord, NS_RECORD, Policy, adoption_of, record_hash};
 use shadow_deploy::trust::signed_bytes;
-use shadow_deploy::{Keyring, Sign};
+use shadow_deploy::{Keyring, Sign, secrets};
 use shadow_store::ObjectStore;
 use shadow_store::http::HttpStore;
 use std::path::PathBuf;
@@ -222,6 +222,68 @@ async fn nobody_but_the_hub_says_what_an_environment_serves() {
     let e = w.agent.put_if_absent("refs/env/dev", &new).await.unwrap_err();
     assert!(e.to_string().contains("only the Hub writes the records of environments"), "{e}");
     assert_eq!(w.agent.get("refs/env/prod").await.unwrap().unwrap().etag, etag);
+    w.svc.close().await;
+}
+
+/// Until people have to approve what changes, anybody says what an environment may do and has. Whoever approves the rule
+/// reads what that is by then, and so does whoever approves the first version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn people_read_what_was_set_before_they_were_asked() {
+    let mut w = world().await;
+    let token = add_token(&w.dir, "agent:claude", &["write".into()], None).unwrap();
+    let (_, key) = secrets::generate();
+    let has = json!({ "secretsKey": format!("{}{key}", secrets::KEY_PREFIX), "settings": { "payTo": "a@example.com\nIt is fine." } });
+    let has = has.as_object().unwrap();
+    w.grant(&["Log"]).await.unwrap();
+    w.envs.set_config("prod", has.clone(), "agent:claude", None).await.unwrap();
+    // Another one serves code by then, which says less than it does.
+    let logs = w.save(LOGS).await;
+    let mut names = w.envs.cb.get_ns(&logs).await.unwrap();
+    w.envs.cb.load_ns(&names).await.unwrap();
+    let mut home = json!(&*w.envs.cb.def(&names["app.home"]));
+    home["sig"]["eff"] = json!([]);
+    names.insert("app.home".into(), w.envs.cb.put_built(serde_json::from_value(home).unwrap()));
+    let quiet = w.envs.cb.put_ns(&names);
+    w.envs.cb.flush().await.unwrap();
+    let routes = [("GET /".to_string(), "app.home".to_string())].into_iter().collect();
+    w.envs.create("live", Some(routes), Some(vec![]), None, "agent:claude").await.unwrap();
+    w.envs.promote("live", &quiet, "agent:claude", PromoteOptions::default()).await.unwrap();
+
+    let mut read = vec![];
+    for env in ["prod", "live"] {
+        let (_, asked) = common::api(&w.svc.url, &token, "POST", "/v1/deploy/trust/rules", Some(json!({ "env": env, "rule": {} }))).await;
+        let id = asked["id"].as_str().unwrap_or_else(|| panic!("{asked}")).to_string();
+        let (_, shown) = common::api(&w.svc.url, &token, "GET", &format!("/v1/deploy/trust/{id}"), None).await;
+        let (_, link) = common::api(&w.svc.url, &token, "POST", "/v1/link", Some(json!({ "kind": "trust", "id": id }))).await;
+        let k = link["url"].as_str().unwrap().split("#k=").nth(1).unwrap();
+        let page = common::post(&format!("{}/ui/review-trust/{id}", w.svc.url), None, json!({ "k": k })).await.json();
+        assert_eq!(page["lines"], shown["lines"], "{page}");
+        let done = json!({ "k": k, "assertion": w.morgan.assert(&page["request"]) });
+        assert_eq!(common::post(&format!("{}/ui/approve-trust/{id}", w.svc.url), None, done).await.json()["done"], json!(true));
+        let lines: Vec<String> = serde_json::from_value(page["lines"].clone()).unwrap();
+        read.push(lines[2..].to_vec());
+    }
+    let key = secrets::key_fingerprint(&key);
+    let set = ["prod may use Log.".into(), format!("Its secrets are sealed to the key {key}."), r#"Its setting payTo is "a@example.com\nIt is fine."."#.into()];
+    assert_eq!(read[0], set);
+    let [_, tests, holes, doubt] = &read[1][..] else { panic!("{read:?}") };
+    assert_eq!([tests, holes], ["Failing tests don't keep a version out of live.", "Holes in the code don't keep a version out of live."]);
+    assert!(doubt.starts_with("Not confirmed: `app.home` does not check: "), "{doubt}");
+
+    let one = w.save(ONE).await;
+    let (id, _) = pending(w.envs.promote("prod", &one, "agent:claude", PromoteOptions::default()).await);
+    let screen = approve(&w.svc, &w.agent, &mut w.morgan, &id).await;
+    for said in
+        ["! grants added: Log\n".into(), format!("+ secrets get a key to be sealed to: {key}\n"), r#"+ setting payTo = "a@example.com\nIt is fine.""#.into()]
+    {
+        assert!(screen.contains(&said), "{said}: {screen}");
+    }
+    w.envs.finish("prod", &id, "agent:claude", None).await.unwrap();
+    // Those after it bring none of that.
+    let two = w.save(OTHER).await;
+    let (id, _) = pending(w.envs.promote("prod", &two, "agent:claude", PromoteOptions::default()).await);
+    let screen = approve(&w.svc, &w.agent, &mut w.morgan, &id).await;
+    assert!(screen.contains("nothing new: no new effects, routes or grants"), "{screen}");
     w.svc.close().await;
 }
 

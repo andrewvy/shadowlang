@@ -342,7 +342,7 @@
   {
     "code": 0,
     "stdout": "Require approvals for prod: trust entry 1 is in the log\n",
-    "stderr": "prod already serves soaring-cloud 7390cd. Signing this also approves that version as it is; every change after it needs approval.\n"
+    "stderr": "prod already serves soaring-cloud 7390cd. Signing this also approves that version as it is; every change after it needs approval.\n  prod may use Db, Log and Clock.\n"
   },
   {
     "code": 0,
