@@ -810,7 +810,7 @@ async fn shadow_request_merge(ws: &mut Workspace, a: &Map<String, Value>) -> TR<
         Some(r) => {
             let did = if requests::offers_all(&mut ws.envs.cb, &r).await? { "already offered as" } else { "revised" };
             if did == "revised" {
-                requests::revise(&mut ws.envs.cb, r.n, &who).await?;
+                requests::revise(&mut ws.envs.cb, r.n, &who, None).await?;
             }
             if !description.trim().is_empty() {
                 requests::comment(store.as_ref(), r.n, Comment::by(&who, None, &description)).await?;

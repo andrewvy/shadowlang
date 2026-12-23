@@ -276,7 +276,7 @@ pub struct BranchRule {
     /// Distinct humans needed.
     #[serde(default = "d_one")]
     pub min: i64,
-    /// The person who answers for the request cannot be the only approver.
+    /// The person who answers for the request, or for its last revision, cannot be the only approver.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_initiator: Option<bool>,
 }
@@ -1158,7 +1158,7 @@ impl Trust {
                             format!("What an agent wrote gets into {b} through a merge request with {}.", approvals(r.min))
                         });
                         if r.not_initiator == Some(true) {
-                            out.push("The person who answers for a request can't be its only approver.".into());
+                            out.push("The person who answers for a request, or for its last revision, can't be its only approver.".into());
                         }
                     }
                     None => {

@@ -10,8 +10,9 @@
 //! revision's heads), not whatever the branch holds later: a merge brings exactly the changes
 //! people looked at. `revise` takes the branch's changes again.
 //!
-//! `author` is who the writer says it is (as for pending promotion requests); on a Hub the
-//! store stamps `responsible`, the person answerable for the token that wrote it.
+//! `author` is who the writer says it is (as for pending promotion requests), and so is `by` of a
+//! revision; on a Hub the store stamps `responsible`, the person answerable for the token that
+//! wrote it.
 //!
 //! Someone who reads a request can ask for changes (`Ask`) or reject it, both with a comment that
 //! says why. An ask stands until whoever asked says "Looks good" or approves: meanwhile no agent
@@ -105,6 +106,23 @@ pub struct Revision {
     pub patch: Option<String>,
     pub at: String,
     pub by: String,
+    /// The person answerable for who revised the request, stamped by the store. The first
+    /// revision is by who opened it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responsible: Option<String>,
+}
+
+impl Request {
+    /// The people answering for it: for opening it, and for what it offers now. Where a rule asks
+    /// for somebody else, neither can be the only one to approve it.
+    pub fn answered_for_by(&self) -> [&str; 2] {
+        let opened = self.responsible.as_deref().unwrap_or(&self.author);
+        let offered = match self.revisions.as_slice() {
+            [_, .., last] => last.responsible.as_deref().unwrap_or(&last.by),
+            _ => opened,
+        };
+        [opened, offered]
+    }
 }
 
 /// Someone asked for changes.
@@ -327,7 +345,7 @@ pub struct ApprovalState {
     /// People needed, and why: "agent" (a change an agent wrote would land) or "always".
     pub needed: i64,
     pub when: String,
-    /// The person answering for the request can't be the only approver.
+    /// The person answering for the request, or for its last revision, can't be the only approver.
     pub not_initiator: bool,
     /// People whose approvals cover what the request offers now.
     pub approved_by: Vec<String>,
@@ -447,9 +465,8 @@ pub fn approval_state(trust: Option<&Trust>, r: &Request, incoming: &[Change], g
     }
     approved_by.sort();
     let not_initiator = rule.not_initiator == Some(true);
-    let initiator = r.responsible.as_deref().unwrap_or(&r.author);
     let enough = approved_by.len() as i64 >= rule.min;
-    let covered = enough && (!not_initiator || approved_by.iter().any(|p| p != initiator));
+    let covered = enough && (!not_initiator || r.answered_for_by().iter().all(|who| approved_by.iter().any(|p| p != who)));
     Some(ApprovalState { needed: rule.min, when: rule.when.clone(), not_initiator, approved_by, covered, approvers: trust.human_principals() })
 }
 
@@ -626,7 +643,7 @@ pub async fn open(cb: &mut Codebase, o: &Opening, author: &str, responsible: Opt
         target: o.target.clone(),
         created: at.clone(),
         state: "open".into(),
-        revisions: vec![Revision { heads, patch: source.head, at, by: author.into() }],
+        revisions: vec![Revision { heads, patch: source.head, at, by: author.into(), responsible: None }],
         looks_good: vec![],
         asks: vec![],
         closed: None,
@@ -687,7 +704,7 @@ pub async fn offers_all(cb: &mut Codebase, r: &Request) -> Result<bool> {
 }
 
 /// Offer what the source branch holds now. Who asked for changes looks again: their ask stays.
-pub async fn revise(cb: &mut Codebase, n: u64, by: &str) -> Result<Request> {
+pub async fn revise(cb: &mut Codebase, n: u64, by: &str, responsible: Option<&str>) -> Result<Request> {
     let (r, _) = need(cb.store.as_ref(), n).await?;
     check_open(&r)?;
     let Some((source, _)) = cb.get_branch(&r.source).await? else { return Err(err("missing", format!("branch '{}' is gone", r.source))) };
@@ -696,7 +713,7 @@ pub async fn revise(cb: &mut Codebase, n: u64, by: &str) -> Result<Request> {
     if heads.is_empty() {
         return Err(nothing_new(&r.source, &r.target));
     }
-    let next = Revision { heads, patch: source.head, at: iso_now(), by: by.into() };
+    let next = Revision { heads, patch: source.head, at: iso_now(), by: by.into(), responsible: responsible.map(str::to_string) };
     update(cb.store.as_ref(), n, &move |r: &mut Request| {
         check_open(r)?;
         if r.revisions.last().is_some_and(|l| l.heads == next.heads) {
@@ -941,6 +958,10 @@ pub fn review_text(v: &View) -> String {
     if let Some(who) = r.responsible.as_deref().filter(|w| *w != r.author) {
         t.push(format!("answered for by {who}"));
     }
+    if let [_, .., last] = r.revisions.as_slice() {
+        let who = last.responsible.as_deref().filter(|w| *w != last.by).map(|w| format!(", answered for by {w}")).unwrap_or_default();
+        t.push(format!("last revised by {}{who}", last.by));
+    }
     if !r.description.is_empty() {
         t.push(String::new());
         t.push(r.description.clone());
@@ -1016,7 +1037,8 @@ pub fn names_text(v: &View, indent: &str) -> Vec<String> {
 pub fn waiting_for(r: &Request, a: &ApprovalState) -> String {
     let have = a.approved_by.len() as i64;
     if a.not_initiator && have >= a.needed {
-        return format!("{} needs an approval from someone other than {}", r.target, r.responsible.as_deref().unwrap_or(&r.author));
+        let only = a.approved_by.first().map_or(r.answered_for_by()[0], String::as_str);
+        return format!("{} needs an approval from someone other than {only}", r.target);
     }
     let what = if a.when == "always" { "every change" } else { "an agent's changes" };
     let approval = if a.needed == 1 { "a person's approval".to_string() } else { format!("the approval of {} people ({have} so far)", a.needed) };

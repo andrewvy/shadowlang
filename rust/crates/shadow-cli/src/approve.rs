@@ -483,7 +483,7 @@ pub async fn merge(
     };
     let Some(patience) = patience(ws, a, json)? else { return say() };
     eprintln!("{} {}\n", bold(&format!("#{n} {}", r.title)), dim(&format!("· {needs_it}")));
-    let asked = [r.author.as_str(), r.responsible.as_deref().unwrap_or_default()];
+    let asked = r.answered_for_by();
     point(ws, a, &trust, if rule.not_initiator == Some(true) { &asked } else { &[] }, link.as_deref(), &key);
     let seen = marks(&votes(&requests::approvals(ws.store.as_ref(), n).await?));
     let look = async |ws: &mut Workspace, seen: &[String]| {
