@@ -4,6 +4,7 @@
 use crate::comments::{self, About, Comment};
 use crate::compare::History;
 use crate::env::{Environments, config_evidence, get_json, known_request};
+use crate::lineage::{Moves, Step};
 use crate::propose::list_pending_trust;
 use crate::records::{Approval, ConfigChange, EnvRecord, Evidence, Needs, PendingRequest, record_hash_is};
 use crate::renew::as_of_now;
@@ -14,7 +15,6 @@ use crate::{Result, err, store_err};
 use futures::future::join_all;
 use serde::Serialize;
 use serde_json::{Map, Value};
-use shadow_codebase::Codebase;
 use shadow_core::short_hash;
 use shadow_store::PARALLEL_READS;
 use std::collections::{BTreeSet, HashMap};
@@ -128,19 +128,22 @@ fn some_of(names: &[String]) -> String {
 }
 
 /// What a change to an environment does, in a line: `Promote prod: Say hello in the chat`,
-/// `Let prod use Clock`. `brings` is what the changes say that it promotes, newest first.
-pub fn title(r: &PendingRequest, cur: &EnvRecord, brings: &[String]) -> String {
+/// `Roll back "Say hello in the chat" on prod`, `Let prod use Clock`.
+pub fn title(r: &PendingRequest, cur: &EnvRecord, moves: &Moves) -> String {
     let env = &r.env;
     let version = r.ns.as_deref().map(short_hash).unwrap_or_default();
-    match (r.kind.as_str(), brings.split_first()) {
-        ("rollback", _) => format!("Roll {env} back to {version}"),
-        ("configure", _) => configures(env, &config_evidence(cur, &r.config)),
-        ("rehash", _) => format!("Hash the code of {env} again"),
-        (_, None) => format!("Promote {version} to {env}"),
-        (_, Some((first, rest))) => {
-            let more = if rest.is_empty() { String::new() } else { format!(" and {} more", rest.len()) };
-            format!("Promote {env}: {}{more}", requests::title_of(first))
-        }
+    let newest = |some: &[Step]| {
+        let (first, rest) = some.split_first()?;
+        let more = if rest.is_empty() { String::new() } else { format!(" and {} more", rest.len()) };
+        Some((requests::title_of(&first.1.intent).to_string(), more))
+    };
+    match (r.kind.as_str(), newest(&moves.brings), newest(&moves.takes_back)) {
+        ("configure", ..) => configures(env, &config_evidence(cur, &r.config)),
+        ("rehash", ..) => format!("Hash the code of {env} again"),
+        (_, Some((first, more)), _) => format!("Promote {env}: {first}{more}"),
+        (_, None, Some((first, more))) => format!("Roll back \"{first}\"{more} on {env}"),
+        ("rollback", ..) => format!("Roll {env} back to {version}"),
+        _ => format!("Promote {version} to {env}"),
     }
 }
 
@@ -262,7 +265,7 @@ impl Environments {
         let mut out = vec![];
         let mut history = History::default();
         for Change { request: r, cur, said } in self.waiting_changes(env).await? {
-            let title = title(&r, &cur, &brings(&self.cb, &mut history, &r).await);
+            let title = title(&r, &cur, &Moves::of(&self.cb, &mut history, &r).await);
             let approved_by = approved(&self.approvals_for(&r.env, &r.id).await?, &r);
             let initiator = r.responsible.as_deref().unwrap_or(&r.initiator);
             let enough = approved_by.len() as i64 >= r.needs.min && (!r.needs.not_initiator || approved_by.iter().any(|p| p != initiator));
@@ -290,7 +293,7 @@ impl Environments {
     pub async fn title(&self, r: &PendingRequest) -> Result<String> {
         let cur = get_json::<EnvRecord>(&self.cb, &format!("refs/env/{}", r.env)).await?;
         let (cur, _) = cur.ok_or_else(|| err("missing", format!("no environment {}", r.env)))?;
-        Ok(title(r, &cur, &brings(&self.cb, &mut History::default(), r).await))
+        Ok(title(r, &cur, &Moves::of(&self.cb, &mut History::default(), r).await))
     }
 
     async fn trust_changes(&mut self, env: Option<&str>) -> Result<Vec<Waiting>> {
@@ -354,15 +357,6 @@ impl Environments {
         }
         Ok(out)
     }
-}
-
-/// What the changes say that a promotion brings, newest first.
-async fn brings(cb: &Codebase, history: &mut History, r: &PendingRequest) -> Vec<String> {
-    let changes = match (r.kind.as_str(), &r.ns) {
-        ("promote", Some(ns)) => history.said(cb, r.from.as_deref(), ns).await,
-        _ => vec![],
-    };
-    changes.iter().filter_map(|c| c["intent"].as_str().map(String::from)).collect()
 }
 
 /// Who approved exactly this change, as long as that counts.

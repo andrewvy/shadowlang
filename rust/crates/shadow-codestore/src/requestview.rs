@@ -9,7 +9,7 @@
 //! | `GET /v1/requests/<n>/comments` | `{request, changes, moreChanges, comments, moreComments, places}`: the conversation alone, as the outline has it |
 //! | `GET /v1/requests/<n>/comments?of=<id>,<id>` | `{request, comments, places}`: these comments whole |
 //! | `GET /v1/requests/<n>/checks` | `{request, checks, places}`: runs the tests that have no result yet |
-//! | `GET /v1/compare?from=<version>&to=<version>&outline=<lines>` | `{changes, names, follows, moreNames, moreFollows}`: what lies between two versions, such as the one an environment serves and the one it is offered; without `from`, everything is new |
+//! | `GET /v1/compare?from=<version>&to=<version>&outline=<lines>` | `{changes, takesBack, names, follows, moreNames, moreFollows}`: what lies between two versions, such as the one an environment serves and the one it is offered; `takesBack` are the changes that only the first one has; without `from`, everything is new |
 //! | `GET /v1/compare/names?from=<version>&to=<version>&of=<name>,<name>` | `{names, places}` |
 //! | `POST /v1/requests` | opens one |
 //! | `POST /v1/requests/<n>/<comment\|looks-good\|ask-changes\|reject\|revise\|close\|reopen\|merge>` | `comment` takes `{text}`, and `{name, hash, line}` when it is about a definition or a line of it (the store adds what the line says); `ask-changes` takes the same, `reject` and `reopen` a `text` they can do without |
@@ -45,9 +45,9 @@ use serde_json::{Value, json};
 use shadow_codebase::Codebase;
 use shadow_core::error::ShadowError;
 use shadow_deploy::comments::{self, About, Comment, is_person};
-use shadow_deploy::compare::{Comparison, Outline, Spot, Wrote, between, json_size};
+use shadow_deploy::compare::{Comparison, History, Outline, Spot, Wrote, json_size};
 use shadow_deploy::env::Environments;
-use shadow_deploy::lineage::Step;
+use shadow_deploy::lineage::{Moves, Step, moves};
 use shadow_deploy::requests::{self, Opening, Request, Revision};
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
@@ -330,19 +330,23 @@ async fn checks(envs: &mut Environments, v: &requests::View) -> R<Option<request
     checks
 }
 
-/// What lies between two versions, and the patches that made it, as far as those are known.
-pub(crate) async fn between_versions(cb: &mut Codebase, from: Option<&str>, to: &str) -> R<(Comparison, Vec<Step>)> {
+/// What lies between two versions, and the changes that come and go from one to the other, as far as
+/// those are known.
+pub(crate) async fn between_versions(cb: &mut Codebase, from: Option<&str>, to: &str) -> R<(Comparison, Moves)> {
     let before = match from {
         Some(f) => cb.get_ns(f).await?,
         None => Default::default(),
     };
     let after = cb.get_ns(to).await?;
-    let patches = between(cb, from, to).await.unwrap_or_default();
+    let moves = moves(cb, &mut History::default(), from, to).await.unwrap_or_default();
     let mut wrote = vec![];
-    for (id, p) in &patches {
+    for (id, p) in moves.brings.iter().rev() {
         wrote.push(Wrote::patch(cb, id, p).await);
     }
-    Ok((Comparison::new(cb, before, after, &wrote).await, patches))
+    for (id, p) in &moves.takes_back {
+        wrote.push(Wrote::patch(cb, id, p).await.undone());
+    }
+    Ok((Comparison::new(cb, before, after, &wrote).await, moves))
 }
 
 /// Answer `GET /v1/compare..`.
@@ -351,13 +355,14 @@ async fn compare(cb: &mut Codebase, p: &str, parts: &[&str], query: &HashMap<Str
     let Some(to) = version("to") else {
         return Err(err("usage", "compare needs ?to=<version>, and ?from=<version> unless everything is new"));
     };
-    let (diff, patches) = between_versions(cb, version("from"), to).await?;
-    let change = one_of(query, patches.iter().map(|(id, _)| id.as_str()));
+    let (diff, moves) = between_versions(cb, version("from"), to).await?;
+    let change = one_of(query, moves.ids());
     match parts {
         [] => {
             let o = diff.outline(cb, count(query, "outline")?.unwrap_or(0).min(MAX_ROOM), count(query, "width")?, change).await;
-            let changes = patches.iter().map(|(id, p)| change_json(id, &p.author, &p.intent, &p.time, patches.len())).collect();
-            Ok(outline_json(cb, Some(&diff), change, json!({}), o, changes).await)
+            let n = moves.ids().count();
+            let told = |some: &[Step]| -> Vec<Value> { some.iter().rev().map(|(id, p)| change_json(id, &p.author, &p.intent, &p.time, n)).collect() };
+            Ok(outline_json(cb, Some(&diff), change, json!({ "takesBack": told(&moves.takes_back) }), o, told(&moves.brings)).await)
         }
         ["names"] => {
             let names = json!({ "names": diff.entries(cb, &names_of(query)?).await });

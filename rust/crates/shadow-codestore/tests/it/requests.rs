@@ -201,8 +201,20 @@ async fn a_review_reads_an_outline_then_the_rest_a_few_names_at_a_time() {
     let (s, d) = call(&w, &reader, "GET", &format!("/v1/compare?{between}&outline=100"), None).await;
     assert_eq!((s, &d["names"][0]["code"], &d["follows"]), (200, &v["names"][0]["code"], &json!(["c"])), "{d}");
     assert_eq!(d["changes"][0]["intent"], "Ten instead of one");
+    assert_eq!(d["takesBack"], json!([]));
     let (s, d) = call(&w, &reader, "GET", &format!("/v1/compare/names?{between}&of=f"), None).await;
     assert_eq!((s, &d["names"][0]["code"]), (200, &v["names"][0]["code"]), "{d}");
+    // And the way back, which takes the same changes back.
+    let back = format!("from={}&to={}", ten.as_str().unwrap(), main.as_str().unwrap());
+    let (_, d) = call(&w, &reader, "GET", &format!("/v1/compare?{back}&outline=100"), None).await;
+    let each = |list: &str, k: &str| json!(d[list].as_array().unwrap().iter().map(|x| &x[k]).collect::<Vec<_>>());
+    assert_eq!((&d["changes"], each("takesBack", "intent")), (&json!([]), json!(["Ten instead of one", "Test it"])), "{d}");
+    let ten = &d["takesBack"][0]["id"];
+    assert_eq!((each("names", "name"), &d["names"][0]["by"]), (json!(["f", "fIsTen"]), &json!([ten])), "{d}");
+    // Only what one of them wrote.
+    let (_, one) = call(&w, &reader, "GET", &format!("/v1/compare?{back}&outline=100&change={}", ten.as_str().unwrap()), None).await;
+    assert_eq!((&one["change"], &one["all"], one["names"].as_array().unwrap().len()), (ten, &json!(2), 1), "{one}");
+    assert_eq!(one["names"][0]["name"], "f");
 
     // What asks for nothing, or for too much, is told so; without a token nobody reads.
     for p in ["/v1/requests/1/names", "/v1/requests/1?outline=many", "/v1/compare", "/v1/requests/1?outline=1&since=2", "/v1/requests/1/nope"] {

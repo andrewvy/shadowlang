@@ -337,6 +337,19 @@ async fn a_request_the_environment_moved_past_is_closed() {
     let (_, v) = api(&svc.url, &reader, "GET", "/v1/deploy/envs?env=prod", None).await;
     assert_eq!(v["envs"][0]["ns"], json!(ns2));
     assert_eq!(v["envs"][0]["history"].as_array().unwrap().len(), 1);
+
+    // One to promote the version from before again says what that takes back.
+    let ns1 = v["envs"][0]["history"][0]["ns"].as_str().unwrap();
+    let e = envs.promote("prod", ns1, "agent:claude", PromoteOptions::default()).await.err().expect("a pending request");
+    let (_, v) = api(&svc.url, &reader, "GET", "/v1/deploy/requests", None).await;
+    let r = &v["requests"][0];
+    assert_eq!((&r["title"], &r["changes"], &r["takesBack"]), (&Value::Null, &json!(0), &json!({ "title": "Say goodbye too", "changes": 1 })), "{v}");
+    let id = e.detail["request"].as_str().unwrap();
+    let (_, v) = api(&svc.url, &reader, "GET", &format!("/v1/deploy/review?env=prod&id={id}"), None).await;
+    assert_eq!((&v["intents"], &v["takesBack"][0]["intent"]), (&json!([]), &json!("Say goodbye too")), "{v}");
+    let screen = shadow_deploy::review::format_review(&envs.review("prod", id).await.unwrap());
+    let back = "\n\nIt takes back 1 change that prod has now. The words are its author's; Shadowlang did not check them:\n  agent:claude: \"Say goodbye too\"";
+    assert!(screen.ends_with(back), "{screen}");
     svc.close().await;
 }
 
@@ -1061,5 +1074,8 @@ test helloGreets { true }"#;
     assert_eq!((status, &done["kind"]), (200, &json!("promote")), "{done}");
     let prod = get("/v1/deploy/envs").await["envs"].as_array().unwrap().iter().find(|e| e["env"] == json!("prod")).unwrap().clone();
     assert_eq!((&prod["ns"], &prod["grants"]), (&json!(ns3), &json!(["Log", "Clock"])), "{prod}");
+    // The version from before that would take this one's change back.
+    let back = json!({ "grants": [], "title": null, "changes": 0, "takesBack": { "title": "Say when", "changes": 1 } });
+    assert_eq!(get(&format!("/v1/deploy/ungranted?env=prod&ns={ns2}")).await, back);
     svc.close().await;
 }

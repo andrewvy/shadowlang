@@ -12,9 +12,9 @@
 //! | `/v1/deploy/envs[?env=]` | `{envs: [{env, seq, ns, signer, hubSigned, strict, rule, grants, secrets: [{name, for, by, at}], secretsKey, evidence, routes: [{route, handler, hash, effects}], staged: [{route, handler, state}], schedules: [{name, when, handler, hash, effects, state, next}], history: [{ns, routes, approvedBy}], rolledBack: [ns], versions: [{ns, change: {author, intent, time}}], servers: [{name, by, host, ns, seq, at, shared, newest, stays}]}]}`; `versions` is every one in `ns`, `history` and `rolledBack`, newest code first, so a rollback never moves one, each with the change that made it (null when no branch within reach has it); `staged` is the routes set or taken away since the last promote, whose `state` is `"starts"` or `"stops"` as the next one does (`route` is `""` for all those of a router function, `handler`); a schedule's `state` is `"live"`, `"starts"` or `"stops"` (staged: at the next promote), `next` its next planned runs while it is live; `secrets` says where each may go and who set it, never a value, and `secretsKey` is the fingerprint of the key they are sealed to; `servers` are those that run it now, as they say themselves: `by` is the principal of the token and `name` the part of it that names one, `host` the machine, `ns` and `seq` the version and the record that each serves (null for nothing yet), `at` its address if it knows one, `shared` whether its rows are in a database that others can use too, `newest` the newest record that it has read, and `stays` why it goes on without that one: it needs an `"update"` of `shadow`, or it couldn't change its `"tables"` or open the `"secrets"`; one whose `shadow` is from before servers said all this has only `name` and `by` |
 //! | `/v1/deploy/servers?env=` | `{servers}` of one environment alone, for someone who waits for them |
 //! | `/v1/deploy/line[?branch=main][&room=][&before=<id>][&env=][&branches=1]` | `{branch, changes: [{id, base, ns, author, intent, time, skipped}], more, envs: [{env, ns, branch, at, behind, ahead, changes}], versions, branches}`: the branch's changes, newest first, and where each environment stands on them. `at` is the change up to which it has everything, `behind` how many it lacks, `ahead` how many it has that the branch doesn't (the newest few in `changes`), `branch` the branch it is on: this one when it is not ahead. All are null for a version too far back, or on no branch. A change an environment stands on is there though it comes after the first `room` ones; `skipped` says how many were left out before it. With `before`, the ones older than that change, and only the environments that run one of them. With `env`, every version that environment ran in the same way (`versions`, newest code first). With `branches=1`, the other branches too, each `{name, ns, change, branch, at, behind, ahead}`, newest first |
-//! | `/v1/deploy/requests[?env=][&state=closed]` | `{requests: [{id, env, kind, from, ns, initiator, responsible, created, needs, title, changes, defs, routes, schedules, approvedBy, approvals, grants, configChange, comments, rejected, done, overtaken}]}`, open ones, `comments` being how many there are, `title` being what its newest change says and `changes` how many it brings (50 at most), `schedules` being `[{name, change, was, when, handler, hash, effects}]` with `change` `"added"`, `"changed"` (its time or its code) or `"removed"`; `grants` and `configChange`, as evidence has them, only for a change of configuration, and for an open promotion that brings grants; with `state=closed` the closed ones, newest first, each with `outcome`: `"rejected"` (`rejected` is the comment that says so), `"done"` when it was carried out (`done` is `{author, at}`, null for one from before that was noted), else `"closed"`: something else changed its environment first and ended it (`overtaken` is `{author, at, text}`, the text saying why, null for one from before that was noted). One that goes on as another request since its environment changed is in neither list |
-//! | `/v1/deploy/review?env=&id=` | `{request, open, outcome, done, overtaken, renewed, renews, matches, evidence, evidenceError, intents, defs, routes, schedules, approvedBy, approvals, comments, moreComments, rejected, reopens}`; `evidence` of an open one worked out anew, of a closed one as it was when it was asked for (null for one from before requests kept that), `outcome`, `done` and `overtaken` of a closed one, as in the list; `renewed` the id of the request it goes on as, since its environment changed, and `renews` on that one `{id, by, at, env, approvedBy}`: the one it was, who changed the environment and when, and who had approved it until then; `comments` as a merge request has them; `reopens`: it is rejected, and can be reopened |
-//! | `/v1/deploy/ungranted?env=&ns=` | `{grants}`: what that version needs that the environment doesn't grant, so that a promote of it is refused unless it brings them along (`grant` of `/v1/envs/<env>/promote`) |
+//! | `/v1/deploy/requests[?env=][&state=closed]` | `{requests: [{id, env, kind, from, ns, initiator, responsible, created, needs, title, changes, defs, routes, schedules, approvedBy, approvals, grants, configChange, comments, rejected, done, overtaken}]}`, open ones, `comments` being how many there are, `title` being what the newest change it brings says and `changes` how many it brings, `takesBack` `{title, changes}` the same of what the environment has now and won't have then, left out when that is nothing, `schedules` being `[{name, change, was, when, handler, hash, effects}]` with `change` `"added"`, `"changed"` (its time or its code) or `"removed"`; `grants` and `configChange`, as evidence has them, only for a change of configuration, and for an open promotion that brings grants; with `state=closed` the closed ones, newest first, each with `outcome`: `"rejected"` (`rejected` is the comment that says so), `"done"` when it was carried out (`done` is `{author, at}`, null for one from before that was noted), else `"closed"`: something else changed its environment first and ended it (`overtaken` is `{author, at, text}`, the text saying why, null for one from before that was noted). One that goes on as another request since its environment changed is in neither list |
+//! | `/v1/deploy/review?env=&id=` | `{request, open, outcome, done, overtaken, renewed, renews, matches, evidence, evidenceError, intents, takesBack, defs, routes, schedules, approvedBy, approvals, comments, moreComments, rejected, reopens}`; `evidence` of an open one worked out anew, of a closed one as it was when it was asked for (null for one from before requests kept that), `intents` the changes it brings and `takesBack` the ones that the environment has now and won't have then, each `[{author, intent, time}]`, newest first, `outcome`, `done` and `overtaken` of a closed one, as in the list; `renewed` the id of the request it goes on as, since its environment changed, and `renews` on that one `{id, by, at, env, approvedBy}`: the one it was, who changed the environment and when, and who had approved it until then; `comments` as a merge request has them; `reopens`: it is rejected, and can be reopened |
+//! | `/v1/deploy/ungranted?env=&ns=` | `{grants, title, changes, takesBack}`: what that version needs that the environment doesn't grant, so that a promote of it is refused unless it brings them along (`grant` of `/v1/envs/<env>/promote`); the rest as `/v1/deploy/requests` would say it of a request for it |
 //! | `/v1/deploy/trust` | `{trust: null}` or `{trust: {root, seq, policy, hubKey, envs, keys, revoked, log, pending}}`; `pending` are the changes that wait, and the rejected ones that could still land, each as below |
 //! | `/v1/deploy/trust/<id>` | one trust change that waits, or did: `{id, signs, seq, op, by, time, summary, lines, signedBy, needs, entry, entryText, outcome, done, overtaken, renewed, renews, comments, moreComments, rejected, reopens}`. `entry` is what people sign when they approve it now, and `signs` its id: a rule vouches for what its environment serves, so that moves on with the environment. Once it landed, `entry` is what landed. The rest is as a request has it: `renews.env` is the environment that changed first, null when another change landed first; `renews.at` is null when nobody signed it since, and `approvedBy` names those whose signatures don't count any more |
 //! | `/v1/deploy/trust/closed` | `{changes}`: the trust changes that landed or can't any more, the last one asked for first, without those that go on as another one |
@@ -41,7 +41,7 @@ use shadow_core::nested;
 use shadow_deploy::comments::{self, About, Comment, Said, Verdict};
 use shadow_deploy::compare::History;
 use shadow_deploy::env::{Environments, config_evidence, routed_of};
-use shadow_deploy::lineage::{self, Line, Stand, Step};
+use shadow_deploy::lineage::{self, Line, Moves, Stand, Step};
 use shadow_deploy::propose;
 use shadow_deploy::records::{Approval, Entries, EnvRecord, Evidence, PendingRequest, evidence_core_hash, evidence_core_hash_is, record_hash, request_id_of};
 use shadow_deploy::renew::{as_of_now, same_change, waiting};
@@ -118,7 +118,8 @@ pub(crate) async fn handle(svc: &ProjectService, tok: &TokenRecord, p: &str, que
             }
             review(store, envs, tok, &env, &id).await?
         }
-        // What a version needs to be allowed in an environment, for a page that offers to promote it.
+        // What a version needs to be allowed in an environment, and what goes when it comes: for a
+        // page that offers to promote it.
         "/v1/deploy/ungranted" => {
             let (Some(env), Some(ns)) = (only, query.get("ns").filter(|ns| id_ok(ns))) else {
                 return Err(err("usage", "ungranted needs ?env=<environment>&ns=<version>"));
@@ -126,7 +127,12 @@ pub(crate) async fn handle(svc: &ProjectService, tok: &TokenRecord, p: &str, que
             if !sees(tok, &env) {
                 return Err(err("guard", format!("token {} may not see {env}", tok.principal)));
             }
-            json!({ "grants": envs.lock().await.ungranted(&env, ns).await? })
+            let grants = envs.lock().await.ungranted(&env, ns).await?;
+            let from = get_json::<EnvRecord>(store, &format!("refs/env/{env}")).await?.and_then(|cur| cur.ns);
+            let moves = lineage::moves(&codebase(store), &mut History::default(), from.as_deref(), ns).await.unwrap_or_default();
+            let mut m = told(&moves);
+            m.insert("grants".into(), json!(grants));
+            Value::Object(m)
         }
         "/v1/deploy/trust" => trust_view(store).await?,
         _ if p.ends_with("/comments") => match spoken_of(tok, p)?.0 {
@@ -227,7 +233,7 @@ async fn said_of_promotion(store: &GuardedStore, cb: &mut Codebase, about: &Abou
         Some((from, to)) => Some(between_versions(cb, from.as_deref(), &to).await?),
         None => None,
     };
-    let change = diff.as_ref().and_then(|(_, patches)| one_of(query, patches.iter().map(|(id, _)| id.as_str())));
+    let change = diff.as_ref().and_then(|(_, moves)| one_of(query, moves.ids()));
     Ok(placed(cb, diff.as_ref().map(|(d, _)| d), change, said).await)
 }
 
@@ -418,7 +424,7 @@ fn said_by(p: &PatchObj) -> Value {
 /// Where something stands beside a branch's changes: on which branch, up to which change it has
 /// everything, how many it lacks and how many it has of its own.
 fn stand_view(line: &Line, s: &Stand) -> Map<String, Value> {
-    let v = json!({ "branch": s.branch, "at": s.at.map(|i| &line.steps[i].0), "behind": s.behind, "ahead": s.ahead.as_ref().map(Vec::len) });
+    let v = json!({ "branch": s.branch, "at": s.at.map(|i| &line.steps[i].0), "behind": s.behind(), "ahead": s.ahead.as_ref().map(Vec::len) });
     let Value::Object(m) = v else { unreachable!("an object") };
     m
 }
@@ -544,17 +550,27 @@ fn versions(rec: &EnvRecord) -> impl Iterator<Item = &String> {
 }
 
 /// The newest change that made each version's code (`History::made`).
-type Made = HashMap<String, (usize, Arc<PatchObj>)>;
+type Made = HashMap<String, (usize, Step)>;
 
 /// A record's versions, newest code first. The record's own lists follow the order versions were
 /// left in, which changes with every rollback; this doesn't. Versions with no known change come last.
 fn in_order(rec: &EnvRecord, made: &Made) -> Vec<Value> {
     // Of two made at the same time, the one that was looked at first is newer.
-    let at = |h: &str| made.get(h).map(|(i, p)| (&p.time, Reverse(*i)));
+    let at = |h: &str| made.get(h).map(|(i, (_, p))| (&p.time, Reverse(*i)));
     let mut all: Vec<&String> = versions(rec).collect();
     all.sort_by(|a, b| at(b).cmp(&at(a)).then_with(|| a.cmp(b)));
     all.dedup();
-    all.into_iter().map(|h| json!({ "ns": h, "change": made.get(h).map(|(_, p)| said_by(p)) })).collect()
+    all.into_iter().map(|h| json!({ "ns": h, "change": made.get(h).map(|(_, (_, p))| said_by(p)) })).collect()
+}
+
+/// What the newest change that comes says, how many come, and the same for the ones that go.
+fn told(moves: &Moves) -> Map<String, Value> {
+    let newest = |some: &[Step]| some.first().map(|(_, p)| p.intent.clone());
+    let mut m = Map::from_iter([("title".into(), json!(newest(&moves.brings))), ("changes".into(), json!(moves.brings.len()))]);
+    if !moves.takes_back.is_empty() {
+        m.insert("takesBack".into(), json!({ "title": newest(&moves.takes_back), "changes": moves.takes_back.len() }));
+    }
+    m
 }
 
 fn now_ms() -> i64 {
@@ -829,13 +845,8 @@ async fn requests(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&st
             Some(was) => schedule_changes(&mut cb, was, configured, &r).await,
             None => vec![],
         };
-        let brings = match (&r.kind[..], &r.ns) {
-            ("promote", Some(ns)) => history.said(&cb, r.from.as_deref(), ns).await,
-            _ => vec![],
-        };
         let mut m = summary(&r);
-        m.insert("title".into(), json!(brings.first().map(|i| &i["intent"])));
-        m.insert("changes".into(), json!(brings.len()));
+        m.append(&mut told(&Moves::of(&cb, &mut history, &r).await));
         m.insert("defs".into(), defs);
         m.insert("routes".into(), routes);
         m.insert("schedules".into(), json!(schedules));
@@ -881,10 +892,7 @@ async fn review(store: &Arc<GuardedStore>, envs: &tokio::sync::Mutex<Environment
         Some(was) => schedule_changes(&mut cb, was, configured, &r).await,
         None => vec![],
     };
-    let intents = match (&r.kind[..], &r.ns) {
-        ("promote", Some(ns)) => History::default().said(&cb, r.from.as_deref(), ns).await,
-        _ => vec![],
-    };
+    let moves = Moves::of(&cb, &mut History::default(), &r).await;
     // The evidence, rebuilt as an approver sees it, but with cached test results: a page view
     // must not rerun every test. The approval page reruns them before anyone signs.
     let (evidence, evidence_error) = match &cur {
@@ -924,7 +932,8 @@ async fn review(store: &Arc<GuardedStore>, envs: &tokio::sync::Mutex<Environment
         "matches": matches,
         "evidence": evidence,
         "evidenceError": evidence_error,
-        "intents": intents,
+        "intents": lineage::said(&moves.brings),
+        "takesBack": lineage::said(&moves.takes_back),
         "defs": defs,
         "routes": routes,
         "schedules": schedules,

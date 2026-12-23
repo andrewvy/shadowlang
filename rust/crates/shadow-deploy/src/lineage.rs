@@ -1,5 +1,6 @@
 //! Where versions stand on a branch's line of changes: which branch an environment runs, what
-//! `main` has that it doesn't, and what it has that `main` doesn't.
+//! `main` has that it doesn't, and what it has that `main` doesn't. And what going from one
+//! version to another brings and takes back.
 //!
 //! Each patch of a branch added changes to the branch's set, or took some out. What two branches
 //! have is compared by those changes, not by patches: a branch whose request was merged has
@@ -9,10 +10,11 @@
 use crate::Result;
 use crate::compare::History;
 use crate::env::Environments;
+use crate::records::PendingRequest;
 use crate::requests::title_of;
 use futures::future::join_all;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use shadow_codebase::{BranchPtr, Codebase, PatchObj};
 use shadow_store::PARALLEL_READS;
 use shadow_store::http::encode_component;
@@ -45,10 +47,17 @@ pub struct Stand {
     /// The place on the line of the newest change up to which it has everything. None, and so
     /// are the two below, when it parted from the line further back than what was read.
     pub at: Option<usize>,
-    /// How many changes of the line it lacks.
-    pub behind: Option<usize>,
+    /// What the line has that it lacks, newest first.
+    pub lacks: Option<Vec<Step>>,
     /// What it has that the line lacks, newest first.
     pub ahead: Option<Vec<Step>>,
+}
+
+impl Stand {
+    /// How many changes of the line it lacks.
+    pub fn behind(&self) -> Option<usize> {
+        self.lacks.as_ref().map(Vec::len)
+    }
 }
 
 /// The changes a patch added to its branch.
@@ -121,7 +130,7 @@ impl Line {
         Stand {
             branch: Some(if ahead.is_empty() { self.branch.clone() } else { branch.into() }),
             at: Some(at),
-            behind: Some(since[..at].iter().filter(|s| is_new(s, &has)).count()),
+            lacks: Some(since[..at].iter().filter(|s| is_new(s, &has)).cloned().collect()),
             ahead: Some(ahead),
         }
     }
@@ -171,7 +180,7 @@ pub async fn stands(cb: &Codebase, past: &mut History, line: &mut Line, versions
     let mut out: HashMap<String, Stand> = HashMap::new();
     for ns in versions {
         let on = match line.find(cb, past, ns).await {
-            Some(i) => Stand { branch: Some(line.branch.clone()), at: Some(i), behind: Some(i), ahead: Some(vec![]) },
+            Some(i) => Stand { branch: Some(line.branch.clone()), at: Some(i), lacks: Some(line.steps[..i].to_vec()), ahead: Some(vec![]) },
             None => Stand::default(),
         };
         out.insert(ns.clone(), on);
@@ -244,6 +253,76 @@ pub async fn beside(cb: &Codebase, past: &mut History, line: &mut Line, most: us
     Ok(all.map(|(((name, ptr), newest), stand)| Beside { name, ns: ptr.ns, newest, stand }).collect())
 }
 
+/// What going from one version to another does, by the changes that only one of the two has, newest
+/// first.
+#[derive(Debug, Clone, Default)]
+pub struct Moves {
+    /// The ones that come.
+    pub brings: Vec<Step>,
+    /// The ones that go: the other version is older, or its branch never had them.
+    pub takes_back: Vec<Step>,
+}
+
+/// What going from one version to another does. None when no branch within reach has what the two
+/// have in common.
+pub async fn moves(cb: &Codebase, past: &mut History, from: Option<&str>, to: &str) -> Option<Moves> {
+    if let Some(brings) = past.between(cb, from, to).await {
+        return Some(Moves { brings: newest_first(brings), ..Moves::default() });
+    }
+    let from = from?;
+    if let Some(back) = past.between(cb, Some(to), from).await {
+        return Some(Moves { takes_back: newest_first(back), ..Moves::default() });
+    }
+    let (made, _) = past.newest(cb, to).await?;
+    let mut line = Line::new("", Some(made));
+    let stand = stands(cb, past, &mut line, &[from.to_string()]).await.ok()?.remove(from)?;
+    Some(Moves { brings: stand.lacks?, takes_back: stand.ahead? })
+}
+
+fn newest_first(mut some: Vec<Step>) -> Vec<Step> {
+    some.reverse();
+    some
+}
+
+impl Moves {
+    /// The changes that come and those that go.
+    pub fn ids(&self) -> impl Iterator<Item = &str> {
+        self.brings.iter().chain(&self.takes_back).map(|(id, _)| id.as_str())
+    }
+
+    /// What a request does to the version its environment serves. When nothing is known of the way
+    /// there, a promotion brings what made its version. A roll back says only what it takes back.
+    pub async fn of(cb: &Codebase, past: &mut History, r: &PendingRequest) -> Moves {
+        let Some(to) = r.ns.as_deref() else { return Moves::default() };
+        let from = r.from.as_deref();
+        match r.kind.as_str() {
+            "promote" => match moves(cb, past, from, to).await {
+                Some(m) => m,
+                None => Moves { brings: past.newest(cb, to).await.into_iter().collect(), ..Moves::default() },
+            },
+            "rollback" => {
+                // What takes a change back out can make the version from before it again: the way
+                // there is still back.
+                let back = match from {
+                    Some(from) => past.between(cb, Some(to), from).await,
+                    None => None,
+                };
+                let takes_back = match back {
+                    Some(back) => newest_first(back),
+                    None => moves(cb, past, from, to).await.unwrap_or_default().takes_back,
+                };
+                Moves { takes_back, ..Moves::default() }
+            }
+            _ => Moves::default(),
+        }
+    }
+}
+
+/// Who made each of these changes, what for and when.
+pub fn said(some: &[Step]) -> Vec<Value> {
+    some.iter().map(|(_, p)| json!({ "author": p.author, "intent": p.intent, "time": p.time })).collect()
+}
+
 /// Where an environment or a branch stands beside a line, as a list shows it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Place {
@@ -265,7 +344,7 @@ impl Place {
             ns: Some(ns.into()),
             branch: s.branch.clone(),
             ahead: s.ahead.as_ref().map(Vec::len),
-            behind: s.behind,
+            behind: s.behind(),
             change: newest.map(|p| title_of(&p.intent).to_string()),
         }
     }

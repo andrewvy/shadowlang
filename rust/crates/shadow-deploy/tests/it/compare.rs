@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use shadow_codebase::{Codebase, EditRequest, LibChange};
 use shadow_core::StoredObject;
 use shadow_core::ast::LibDef;
-use shadow_deploy::compare::{Comparison, Entry, History, Outline, Wrote, between, json_size};
+use shadow_deploy::compare::{Comparison, Entry, Outline, Wrote, between, json_size};
 use shadow_deploy::requests::{self, Opening};
 use shadow_store::{MemoryStore, ObjectStore, StoreError};
 use std::sync::Arc;
@@ -439,6 +439,30 @@ async fn what_lies_between_two_versions_is_what_their_patches_wrote() {
     assert_eq!(names(&o), ["geo", "geo.area", "geo.mine"]);
 }
 
+/// Back to a version from before some changes, what they wrote is what differs.
+#[tokio::test]
+async fn changes_that_are_taken_back_are_read_the_other_way() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", BASE, "base").await;
+    let older = cb.ns_hash_of("main").await.unwrap();
+    let renames = vec![("price".into(), "cost".into())];
+    cb.edit("main", &EditRequest { author: "human:ada".into(), intent: "Call it a cost".into(), renames, ..Default::default() }).await.unwrap();
+    edit(&mut cb, "main", "fn cost(): Int { 6 }\nfn zebra(): Int { 1 }", "Raise it").await;
+    let served = cb.ns_hash_of("main").await.unwrap();
+    let steps = between(&cb, Some(&older), &served).await.unwrap();
+    let mut undone = vec![];
+    for (id, p) in steps.iter().rev() {
+        undone.push(Wrote::patch(&cb, id, p).await.undone());
+    }
+    let (before, after) = (cb.get_ns(&served).await.unwrap(), cb.get_ns(&older).await.unwrap());
+    let o = Comparison::new(&mut cb, before, after, &undone).await.outline(&mut cb, 100, None, None).await;
+    assert_eq!((names(&o), o.follows.clone()), (vec!["zebra", "price"], vec!["total".to_string(), "totalIsTen".to_string()]));
+    let price = entry(&o, "price");
+    assert_eq!((price.renamed_from.as_deref(), &price.by), (Some("cost"), &vec![steps[1].0.clone(), steps[0].0.clone()]));
+    let zebra = entry(&o, "zebra");
+    assert_eq!((&zebra.after, &zebra.by), (&None, &vec![steps[1].0.clone()]));
+}
+
 /// A library brings names by the hundred: its entry says which version it is, and what came and went.
 #[tokio::test]
 async fn a_library_shows_its_version_and_the_names_that_came_and_went() {
@@ -482,32 +506,4 @@ async fn a_library_shows_its_version_and_the_names_that_came_and_went() {
             "+ // exports geo.width",
         ]
     );
-}
-
-/// A version that a merge brought to main was made on the branch first: what it says is the merge.
-#[tokio::test]
-async fn a_version_says_the_merge_that_made_it() {
-    let mut cb = fresh().await;
-    edit(&mut cb, "main", BASE, "base").await;
-    let served = cb.ns_hash_of("main").await.unwrap();
-    // A name before `main` in the alphabet, as an agent's branch has.
-    cb.fork("main", "agent/next").await.unwrap();
-    edit(&mut cb, "agent/next", "fn price(): Int { 6 }", "Six").await;
-    edit(&mut cb, "agent/next", "fn price(): Int { 7 }", "No, seven").await;
-    let o = Opening { source: "agent/next".into(), target: "main".into(), title: "Raise the price".into(), description: String::new() };
-    requests::open(&mut cb, &o, "human:ada", None).await.unwrap();
-    requests::merge(&mut cb, None, 1, "human:ada").await.unwrap();
-    let to = cb.ns_hash_of("main").await.unwrap();
-    assert_eq!(to, cb.ns_hash_of("agent/next").await.unwrap());
-    let said = async |cb: &Codebase, from: Option<&str>, to: &str| {
-        History::default().said(cb, from, to).await.iter().map(|c| c["intent"].as_str().unwrap().to_string()).collect::<Vec<_>>()
-    };
-    assert_eq!(said(&cb, Some(&served), &to).await, ["merge request #1: Raise the price"]);
-    // The same version again, as when only routes or schedules change, brings nothing.
-    assert!(said(&cb, Some(&to), &to).await.is_empty());
-    // An older version than its branch has now, and one that no history leads to from there.
-    edit(&mut cb, "main", "fn count(): Int { 3 }", "Three of them").await;
-    assert_eq!(said(&cb, Some(&served), &to).await, ["merge request #1: Raise the price"]);
-    assert_eq!(said(&cb, Some("sh2_elsewhere"), &to).await, ["merge request #1: Raise the price"]);
-    assert_eq!(said(&cb, None, &to).await, ["merge request #1: Raise the price", "base"]);
 }
