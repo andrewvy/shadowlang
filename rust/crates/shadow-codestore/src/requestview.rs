@@ -4,18 +4,23 @@
 //! | --- | --- |
 //! | `GET /v1/requests[?state=open\|merged\|closed][&approvals=1]` | the requests, without their descriptions, the revisions before the last (`revision` is its number), what that one offers (`heads`) and the changes merged ones brought; `approvals=1` adds, for each open one, where its target's rule stands (`approval`), so a list can show who is waiting on whom |
 //! | `GET /v1/requests/<n>` | the request with the first names' whole sources, and the checks on what merging it now gives (typecheck and the tests, through the test cache) |
-//! | `GET /v1/requests/<n>?outline=<lines>` | the request with every name it writes, in its author's order; the first names carry their code, as many as show `lines` lines. A revision says when and by whom, not which changes it offered (`heads`). `checks` only when every test's result is kept already. `about` and each comment's `doc` are the texts as blocks (`shadow_docs`), their names linked. Each candidate of `held` says what its change was made for (`intent`) and whether the request brings it (`here`). Once merged, `envs`: each environment and whether it serves the request (`has`). |
-//! | `GET /v1/requests/<n>/names?of=<name>,<name>` | `{names}`: these names with their code |
-//! | `GET /v1/requests/<n>/comments?of=<id>,<id>` | `{comments}`: these comments whole |
-//! | `GET /v1/requests/<n>/checks` | `{checks}`: runs the tests that have no result yet |
-//! | `GET /v1/compare?from=<version>&to=<version>&outline=<lines>` | `{changes, names, follows, moreNames, moreFollows}`: what lies between two versions, such as the one an environment serves and the one it is offered; without `from`, everything is new |
-//! | `GET /v1/compare/names?from=<version>&to=<version>&of=<name>,<name>` | `{names}` |
+//! | `GET /v1/requests/<n>?outline=<lines>` | the request with every name it writes, in the order a review shows them: the code under its namespaces, each where its first name comes up, then the tests. The first names carry their code, as many as show `lines` lines. Each says which of the review's sections is its own (`section`, from 0), or whose it shares because their edits are the same (`under`). A revision says when and by whom, not which changes it offered (`heads`). `checks` only when every test's result is kept already. `about` and each comment's `doc` are the texts as blocks (`shadow_docs`), their names linked. Each candidate of `held` says what its change was made for (`intent`) and whether the request brings it (`here`). Once merged, `envs`: each environment and whether it serves the request (`has`). |
+//! | `GET /v1/requests/<n>/names?of=<name>,<name>` | `{request, names, comments, places}`: these names with their code, and what was said about them |
+//! | `GET /v1/requests/<n>/comments` | `{request, changes, moreChanges, comments, moreComments, places}`: the conversation alone, as the outline has it |
+//! | `GET /v1/requests/<n>/comments?of=<id>,<id>` | `{request, comments, places}`: these comments whole |
+//! | `GET /v1/requests/<n>/checks` | `{request, checks, places}`: runs the tests that have no result yet |
+//! | `GET /v1/compare?from=<version>&to=<version>&outline=<lines>` | `{changes, takesBack, names, follows, moreNames, moreFollows}`: what lies between two versions, such as the one an environment serves and the one it is offered; `takesBack` are the changes that only the first one has; without `from`, everything is new |
+//! | `GET /v1/compare/names?from=<version>&to=<version>&of=<name>,<name>` | `{names, places}` |
 //! | `POST /v1/requests` | opens one |
 //! | `POST /v1/requests/<n>/<comment\|looks-good\|ask-changes\|reject\|revise\|close\|reopen\|merge>` | `comment` takes `{text}`, and `{name, hash, line}` when it is about a definition or a line of it (the store adds what the line says); `ask-changes` takes the same, `reject` and `reopen` a `text` they can do without |
 //!
-//! `since=<revision>`, on an outline and its names, compares with what that revision of the
-//! request would have given instead of with the target: what changed since someone read it.
-//! `width=<characters>`, on an outline, counts a name's `rows` with its lines wrapped there.
+//! `places` says where the review has each name that the answer mentions, in code or in what someone
+//! wrote, so that a part of a page can lead there without the outline: `{name, section, under}`.
+//! `since=<revision>` compares with what that revision of the request would have given instead of
+//! with the target: what changed since someone read it. `width=<characters>`, on an outline, counts
+//! a name's `rows` with its lines wrapped there. `change=<id>` asks for the review of only what that
+//! one of its changes wrote; the answer repeats it, when it is one of them. An outline then says how
+//! many names there are in `all`. Names of the others have their places in the review of all (`whole`).
 //!
 //! An outline stays under 1 MiB, which is what a Shadowlang program reads as JSON at once, however
 //! large the request is. Past that the last names go without code, then they are only counted
@@ -35,15 +40,16 @@
 
 use crate::service::{Body, ProjectService, TokenRecord, json_res, named};
 use hyper::Response;
+use serde::Serialize;
 use serde_json::{Value, json};
 use shadow_codebase::Codebase;
 use shadow_core::error::ShadowError;
 use shadow_deploy::comments::{self, About, Comment, is_person};
-use shadow_deploy::compare::{Comparison, History, Outline, Wrote, json_size};
+use shadow_deploy::compare::{Comparison, History, Outline, Spot, Wrote, json_size};
 use shadow_deploy::env::Environments;
-use shadow_deploy::lineage::{Step, moves};
+use shadow_deploy::lineage::{Moves, Step, moves};
 use shadow_deploy::requests::{self, Opening, Request, Revision};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 type Fail = Box<ShadowError>;
@@ -136,6 +142,10 @@ fn change_json(id: &str, author: &str, intent: &str, time: &str, n: usize) -> Va
     json!({ "id": id, "author": author, "intent": requests::said(intent, n), "time": time })
 }
 
+fn changes_json(v: &requests::View) -> Vec<Value> {
+    v.changes.iter().map(|c| change_json(&c.id, &c.author, &c.intent, &c.time, v.changes.len())).collect()
+}
+
 /// The first names both sides changed, and what each change did it for. `here`: the request
 /// brings this one; the target has the others.
 async fn held_json(cb: &Codebase, v: &requests::View) -> Value {
@@ -174,8 +184,56 @@ fn listed(r: &Request) -> Value {
     v
 }
 
-fn outline_json(mut v: Value, mut o: Outline, changes: Vec<Value>) -> Value {
+/// The change that `change` names, when it is one of these.
+pub(crate) fn one_of<'q, 'i>(query: &'q HashMap<String, String>, mut ids: impl Iterator<Item = &'i str>) -> Option<&'q str> {
+    query.get("change").map(String::as_str).filter(|c| ids.any(|id| id == *c))
+}
+
+/// A name, and where a review shows it.
+#[derive(Serialize)]
+struct Place<'a> {
+    name: &'a str,
+    #[serde(flatten)]
+    spot: &'a Spot,
+}
+
+/// The places of the names that these parts of an answer mention.
+fn mentioned(names: &HashMap<String, Spot>, parts: &[&Value]) -> Value {
+    fn look<'a>(v: &Value, names: &'a HashMap<String, Spot>, found: &mut BTreeMap<&'a str, &'a Spot>) {
+        match v {
+            Value::String(s) => found.extend(names.get_key_value(s).map(|(name, spot)| (name.as_str(), spot))),
+            Value::Array(xs) => xs.iter().for_each(|x| look(x, names, found)),
+            Value::Object(o) => o.values().for_each(|x| look(x, names, found)),
+            _ => {}
+        }
+    }
+    let mut found = BTreeMap::new();
+    parts.iter().for_each(|part| look(part, names, &mut found));
+    json!(found.into_iter().map(|(name, spot)| Place { name, spot }).collect::<Vec<_>>())
+}
+
+/// A part of a review, with what its links need: which change it is about, and the places of the
+/// names that it mentions.
+pub(crate) async fn placed(cb: &mut Codebase, diff: Option<&Comparison>, change: Option<&str>, mut part: Value) -> Value {
+    let places = match diff {
+        Some(d) => d.places(cb, change).await,
+        None => HashMap::new(),
+    };
+    part["places"] = mentioned(&places, &[&part]);
+    part["change"] = json!(change);
+    part
+}
+
+/// The answer `v` with an outline. That of what one change wrote has the places of the others that
+/// it mentions; its own names say where they are.
+async fn outline_json(cb: &mut Codebase, diff: Option<&Comparison>, change: Option<&str>, mut v: Value, mut o: Outline, changes: Vec<Value>) -> Value {
     v["changes"] = json!(changes);
+    if let (Some(d), Some(_)) = (diff, change) {
+        let mut others = d.places(cb, change).await;
+        others.retain(|_, spot| spot.whole);
+        v["places"] = mentioned(&others, &[&v, &json!(o)]);
+        v["change"] = json!(change);
+    }
     o.fit(MAX_ANSWER.saturating_sub(json_size(&v)));
     let Value::Object(o) = json!(o) else { unreachable!("an outline is an object") };
     v.as_object_mut().expect("an answer is an object").extend(o);
@@ -204,16 +262,21 @@ async fn read(envs: &mut Environments, tok: &TokenRecord, p: &str, parts: &[&str
         }
         [n] => match count(query, "outline")? {
             Some(room) => {
-                let (mut v, o) = requests::outline(&mut envs.cb, trust, number(n)?, since, room.min(MAX_ROOM), count(query, "width")?).await?;
+                let (mut v, diff) = requests::compared(&mut envs.cb, trust, number(n)?, since).await?;
                 v.checks = requests::kept_checks(envs, &v).await?;
                 let held = held_json(&envs.cb, &v).await;
+                let change = one_of(query, v.changes.iter().map(|c| c.id.as_str()));
+                let o = match &diff {
+                    Some(d) => d.outline(&mut envs.cb, room.min(MAX_ROOM), count(query, "width")?, change).await,
+                    None => Outline::default(),
+                };
                 v.shorten();
-                let changes = v.changes.iter().map(|c| change_json(&c.id, &c.author, &c.intent, &c.time, v.changes.len())).collect();
+                let changes = changes_json(&v);
                 (v.changes, v.held) = (vec![], vec![]);
                 let mut out = json!(v);
                 out["held"] = held;
                 out["request"]["revisions"] = plain(&v.request.revisions);
-                let mut out = outline_json(out, o, changes);
+                let mut out = outline_json(&mut envs.cb, diff.as_ref(), change, out, o, changes).await;
                 if let Some(m) = &v.request.merged {
                     out["envs"] = json!(crate::deployview::served_in(&mut envs.cb, tok, &v.request, m).await?);
                 }
@@ -225,11 +288,35 @@ async fn read(envs: &mut Environments, tok: &TokenRecord, p: &str, parts: &[&str
                 Ok(json!(v))
             }
         },
-        [n, "names"] => Ok(json!({ "names": requests::entries(&mut envs.cb, trust, number(n)?, since, &names_of(query)?).await? })),
-        [n, "comments"] => Ok(json!({ "comments": requests::comments_of(&mut envs.cb, trust, number(n)?, &names_of(query)?).await? })),
-        [n, "checks"] => {
-            let v = requests::state(&mut envs.cb, trust, number(n)?).await?;
-            Ok(json!({ "checks": checks(envs, &v).await? }))
+        [n, part @ ("names" | "comments" | "checks")] => {
+            let of = if *part == "names" || query.contains_key("of") { names_of(query)? } else { vec![] };
+            let (mut v, diff) = requests::compared(&mut envs.cb, trust, number(n)?, since).await?;
+            let change = one_of(query, v.changes.iter().map(|c| c.id.as_str()));
+            let mut out = json!({ "request": listed(&v.request) });
+            match *part {
+                "names" => {
+                    v.comments.retain(|c| c.name.as_deref().is_some_and(|n| of.contains(&n)));
+                    comments::shorten(&mut v.comments);
+                    out["comments"] = json!(v.comments);
+                    out["names"] = match &diff {
+                        Some(d) => json!(d.entries(&mut envs.cb, &of).await),
+                        None => json!([]),
+                    };
+                }
+                "comments" if !of.is_empty() => {
+                    v.comments.retain(|c| of.contains(&c.id.as_str()));
+                    out["comments"] = json!(v.comments);
+                }
+                "comments" => {
+                    let more = |n: usize| Some(n).filter(|n| *n > 0);
+                    v.shorten();
+                    out["request"]["revisions"] = plain(&v.request.revisions);
+                    (out["changes"], out["moreChanges"]) = (json!(changes_json(&v)), json!(more(v.more_changes)));
+                    (out["comments"], out["moreComments"]) = (json!(v.comments), json!(more(v.more_comments)));
+                }
+                _ => out["checks"] = json!(checks(envs, &v).await?),
+            }
+            Ok(placed(&mut envs.cb, diff.as_ref(), change, out).await)
         }
         _ => Err(err("missing", format!("no such endpoint {p}"))),
     }
@@ -243,13 +330,9 @@ async fn checks(envs: &mut Environments, v: &requests::View) -> R<Option<request
     checks
 }
 
-/// Answer `GET /v1/compare..`.
-async fn compare(envs: &mut Environments, p: &str, parts: &[&str], query: &HashMap<String, String>) -> R<Value> {
-    let cb = &mut envs.cb;
-    let from = query.get("from").map(String::as_str).filter(|v| !v.is_empty());
-    let Some(to) = query.get("to").map(String::as_str).filter(|v| !v.is_empty()) else {
-        return Err(err("usage", "compare needs ?to=<version>, and ?from=<version> unless everything is new"));
-    };
+/// What lies between two versions, and the changes that come and go from one to the other, as far as
+/// those are known.
+pub(crate) async fn between_versions(cb: &mut Codebase, from: Option<&str>, to: &str) -> R<(Comparison, Moves)> {
     let before = match from {
         Some(f) => cb.get_ns(f).await?,
         None => Default::default(),
@@ -263,15 +346,51 @@ async fn compare(envs: &mut Environments, p: &str, parts: &[&str], query: &HashM
     for (id, p) in &moves.takes_back {
         wrote.push(Wrote::patch(cb, id, p).await.undone());
     }
-    let diff = Comparison::new(cb, before, after, &wrote).await;
+    Ok((Comparison::new(cb, before, after, &wrote).await, moves))
+}
+
+/// Answer `GET /v1/compare..`.
+async fn compare(cb: &mut Codebase, p: &str, parts: &[&str], query: &HashMap<String, String>) -> R<Value> {
+    let version = |k: &str| query.get(k).map(String::as_str).filter(|v| !v.is_empty());
+    let Some(to) = version("to") else {
+        return Err(err("usage", "compare needs ?to=<version>, and ?from=<version> unless everything is new"));
+    };
+    let (diff, moves) = between_versions(cb, version("from"), to).await?;
+    let change = one_of(query, moves.ids());
     match parts {
         [] => {
-            let o = diff.outline(cb, count(query, "outline")?.unwrap_or(0).min(MAX_ROOM), count(query, "width")?).await;
-            let told = |some: &[Step]| -> Vec<Value> { some.iter().rev().map(|(id, p)| change_json(id, &p.author, &p.intent, &p.time, wrote.len())).collect() };
-            Ok(outline_json(json!({ "takesBack": told(&moves.takes_back) }), o, told(&moves.brings)))
+            let o = diff.outline(cb, count(query, "outline")?.unwrap_or(0).min(MAX_ROOM), count(query, "width")?, change).await;
+            let n = moves.ids().count();
+            let told = |some: &[Step]| -> Vec<Value> { some.iter().rev().map(|(id, p)| change_json(id, &p.author, &p.intent, &p.time, n)).collect() };
+            Ok(outline_json(cb, Some(&diff), change, json!({ "takesBack": told(&moves.takes_back) }), o, told(&moves.brings)).await)
         }
-        ["names"] => Ok(json!({ "names": diff.entries(cb, &names_of(query)?).await })),
+        ["names"] => {
+            let names = json!({ "names": diff.entries(cb, &names_of(query)?).await });
+            Ok(placed(cb, Some(&diff), change, names).await)
+        }
         _ => Err(err("missing", format!("no such endpoint {p}"))),
+    }
+}
+
+/// Lets `work` read with the project's reader, which answers one request at a time. What takes
+/// longer than DEADLINE is dropped, and the reader with it.
+pub(crate) async fn reading<T>(svc: &ProjectService, work: impl AsyncFnOnce(&mut Environments) -> R<T>) -> R<T> {
+    let work = async {
+        let mut slot = svc.code.lock().await;
+        if slot.is_none() {
+            *slot = Some(svc.code_reader()?);
+        }
+        let Some(envs) = slot.as_mut() else { return Err(err("internal", "no code reader")) };
+        work(envs).await
+    };
+    match tokio::time::timeout(DEADLINE, work).await {
+        Ok(v) => v,
+        Err(_) => {
+            if let Ok(mut slot) = svc.code.try_lock() {
+                *slot = None;
+            }
+            Err(err("unavailable", format!("reading it took longer than {} seconds", DEADLINE.as_secs())))
+        }
     }
 }
 
@@ -299,23 +418,11 @@ pub(crate) async fn handle(
         if !may_read(tok) {
             return Err(err("guard", format!("token {} may not read requests", tok.principal)));
         }
-        let work = async {
-            let mut slot = svc.code.lock().await;
-            if slot.is_none() {
-                *slot = Some(svc.code_reader()?);
-            }
-            let Some(envs) = slot.as_mut() else { return Err(err("internal", "no code reader")) };
-            if comparing { compare(envs, p, &parts, query).await } else { read(envs, tok, p, &parts, query).await }
-        };
-        return match tokio::time::timeout(DEADLINE, work).await {
-            Ok(v) => Ok(Some(json_res(200, &v?))),
-            Err(_) => {
-                if let Ok(mut slot) = svc.code.try_lock() {
-                    *slot = None;
-                }
-                Err(err("unavailable", format!("reading it took longer than {} seconds", DEADLINE.as_secs())))
-            }
-        };
+        let answer = reading(svc, async |envs| match comparing {
+            true => compare(&mut envs.cb, p, &parts, query).await,
+            false => read(envs, tok, p, &parts, query).await,
+        });
+        return Ok(Some(json_res(200, &answer.await?)));
     }
     if method != "POST" {
         return Ok(None);

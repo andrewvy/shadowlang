@@ -336,6 +336,81 @@ pub fn atomic<a, e>(f: fn() -> a / {e}): a / {Fail<Text>, e} {
   }
 }
 
+/// The rule that a write broke, and the fields it is on. See [db.attempt].
+pub type Refused = { rule: Text, table: Text, fields: List<Text> }
+
+fn internal.refused(rule: Json): Refused {
+  match Json.decode(rule) { Ok(r) => r, Err(_) => Refused { rule: "", table: "", fields: [] } }
+}
+
+/// db.attempt(f) is [db.atomic] for writes that a rule of their table may stop, such as a
+/// [db.unique] field: then the answer is Err with that rule, and it is as if f had not run.
+///
+/// ```text
+/// match db.attempt(fn() => Table.insert(users, id, user)) {
+///   Ok(_) => Response.redirect("/"),
+///   Err(no) => signUp("Somebody else has this ${Text.join(no.fields, " and ")}"),
+/// }
+/// ```
+///
+/// To see first whether something is taken helps nobody who asks at the same moment. This does.
+pub fn attempt<a, e>(f: fn() -> a / {e}): Result<a, Refused> / {e} {
+  match Table.attempt(f) { Ok(v) => Ok(v), Err(rule) => Err(internal.refused(rule)) }
+}
+
+// ---------- what a table keeps ----------
+
+// What the runtime reads of a rule. `refused` says why it can't be one.
+type internal.Rule = { rule: Text, paths: List<List<Text>>, refused: Option<Text> }
+
+fn internal.ruleOf(plan: Json): Result<internal.Rule, HttpError> { Json.decode(plan) }
+
+// One more field of a rule. The database compares its values itself.
+fn internal.on<k, r, a: Eq + Column>(rule: internal.Rule, f: Field<r, a>): TableRule<k, r> {
+  let path = Field.path(f);
+  let all = Option.withDefault(Field.values(f), []);
+  let refused = if rule.rule == "unique" && List.length(List.dedup(all)) < List.length(all) {
+    Some("the `Eq` of the type of `${Text.join(path, ".")}` takes some of its values for the same, which a database can't")
+  } else {
+    rule.refused
+  };
+  TableRule { plan: Json.from(internal.Rule { paths: List.append(rule.paths, path), refused, ..rule }), tables: [] }
+}
+
+/// No two rows of the table have the same in this field, or with [db.then] in all of several. It
+/// stands above the table:
+///
+/// ```text
+/// #[db.unique(.number)]
+/// #[db.unique(.room) |> db.then(.day)]
+/// table bookings: Table<Int, Booking>
+/// ```
+///
+/// A row with None in one of the fields is like no other.
+///
+/// A write that would make two rows alike does not happen: a request gets a 409 that names the
+/// field, and [db.attempt] gives it to code. The same goes for a table in a test.
+pub fn unique<k, r, a: Eq + Column>(f: Field<r, a>): TableRule<k, r> { internal.on(internal.Rule { rule: "unique", paths: [], refused: None }, f) }
+
+/// The database finds rows by this field without looking at all of them, and gives them in its
+/// order. With [db.then] that also goes for those with the same in this one. It stands above the
+/// table:
+///
+/// ```text
+/// #[db.index(.status) |> db.then(.due)]
+/// table invoices: Table<Int, Invoice>
+/// ```
+///
+/// No answer changes, only how fast a query gives it: `status` alone, or `status` with a range or
+/// an order of `due`. That pays from about ten thousand rows on. Each index makes every write a
+/// little slower. A [db.unique] field has one already.
+pub fn index<k, r, a: Eq + Column>(f: Field<r, a>): TableRule<k, r> { internal.on(internal.Rule { rule: "index", paths: [], refused: None }, f) }
+
+/// One more field for a [db.unique] or a [db.index].
+pub fn then<k, r, a: Eq + Column>(rule: TableRule<k, r>, f: Field<r, a>): TableRule<k, r> {
+  match internal.ruleOf(rule.plan) { Ok(r) => internal.on(r, f), Err(_) => rule }
+}
+
 type internal.Size = Small | Medium | Large
 
 type internal.Shirt = { size: internal.Size, worn: Option<Int>, name: Text }
@@ -371,3 +446,25 @@ test aSearchMayLeaveOutLetterCase {
 }
 
 test aCursorIsNotAnyText { std.List.all(["", "nonsense", "e30="], fn(t: Text) => cursorFrom(t) == None) }
+
+test aRuleNamesItsFields {
+  let one: TableRule<Int, internal.Shirt> = index(.size) |> then(.name);
+  let rule = internal.ruleOf(one.plan);
+  rule == Ok(internal.Rule { rule: "index", paths: [["size"], ["name"]], refused: None })
+}
+
+type internal.Mood = Fine | Good | Bad
+
+impl Eq<internal.Mood> {
+  fn eq(a: internal.Mood, b: internal.Mood): Bool {
+    let bad = fn(m: internal.Mood) => match m { Bad => true, _ => false };
+    bad(a) == bad(b)
+  }
+}
+
+type internal.Day = { mood: internal.Mood, date: Int }
+
+test aRuleOnlyADatabaseCouldKeepIsRefused {
+  let refused = fn(rule: TableRule<Int, internal.Day>) => match internal.ruleOf(rule.plan) { Ok(r) => r.refused != None, Err(_) => true };
+  refused(unique(.mood)) && refused(unique(.date) |> then(.mood)) && refused(unique(.mood) |> then(.date)) && !refused(unique(.date)) && !refused(index(.mood))
+}

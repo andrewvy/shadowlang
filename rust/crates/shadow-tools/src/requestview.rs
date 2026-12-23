@@ -149,7 +149,7 @@ async fn changed(envs: &mut Environments, n: u64, names: &[&str]) -> R<Vec<Entry
 async fn merge_request(envs: &mut Environments, n: u64, all: bool, reader: Reader) -> R<String> {
     let trust = envs.trust().await?;
     let room = if all { usize::MAX } else { WHOLE };
-    let (mut v, o) = requests::outline(&mut envs.cb, trust.as_deref(), n, None, room, None).await?;
+    let (mut v, o) = requests::outline(&mut envs.cb, trust.as_deref(), n, None, room).await?;
     v.checks = requests::checks(envs, &v).await?;
     let mut t = vec![line(&v.request)];
     if !v.request.description.is_empty() {

@@ -67,7 +67,7 @@ impl Own {
         let reading = method == "GET" || method == "HEAD";
         let (title, says) = match self.status {
             413 => ("That is too large", "Try again with something smaller.".into()),
-            400..500 if reading || matches!(self.status, 404 | 405) => ("Page not found", format!("There is nothing at {path}.")),
+            400..500 if self.says.is_none() && (reading || matches!(self.status, 404 | 405)) => ("Page not found", format!("There is nothing at {path}.")),
             400..500 => ("That didn't work", "What was sent could not be read.".into()),
             503 => ("Not available right now", "Try again in a moment.".into()),
             _ if reading => ("Something went wrong", "This page can't be shown right now.".into()),
@@ -119,6 +119,12 @@ impl From<Own> for Outcome {
     fn from(own: Own) -> Outcome {
         Outcome::Own(Box::new(own))
     }
+}
+
+/// A message for a program, `there is no such note`, as a person reads it.
+pub fn sentence(message: &str) -> String {
+    let mut rest = message.chars();
+    rest.next().map(|c| format!("{}{}.", c.to_uppercase(), rest.as_str())).unwrap_or_default()
 }
 
 /// `GET /about` as a link, if it can be one.

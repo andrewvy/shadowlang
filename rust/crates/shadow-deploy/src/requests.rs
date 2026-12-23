@@ -194,8 +194,8 @@ pub struct View {
 
 impl View {
     /// Leaves out what a page can't show at once of a request that has very much of it: the oldest
-    /// changes, all but the first names that hold it up, and the rest of older comments, which
-    /// `comments_of` reads whole. After `kept_checks`, which counts them all.
+    /// changes, all but the first names that hold it up, and the rest of older comments.
+    /// `compared` has everything. After `kept_checks`, which counts them all.
     pub fn shorten(&mut self) {
         comments::shorten(&mut self.comments);
         self.more_changes = self.changes.len().saturating_sub(MAX_CHANGES);
@@ -994,11 +994,10 @@ pub async fn view(cb: &mut Codebase, trust: Option<&Trust>, n: u64) -> Result<Vi
 
 /// A request as a review opens it: everything about it, and every name it writes, the first
 /// ones with their code (as many as show `room` lines). `view.names` stays empty.
-/// Lines wrap after `width` characters where it is shown, when they do.
-pub async fn outline(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Option<usize>, room: usize, width: Option<usize>) -> Result<(View, Outline)> {
+pub async fn outline(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Option<usize>, room: usize) -> Result<(View, Outline)> {
     let (v, diff) = compared(cb, trust, n, since).await?;
     let o = match diff {
-        Some(d) => d.outline(cb, room, width).await,
+        Some(d) => d.outline(cb, room, None, None).await,
         None => Outline::default(),
     };
     Ok((v, o))
@@ -1014,21 +1013,10 @@ pub async fn entries(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Op
     })
 }
 
-/// Where a request stands: all about it but the names it changes.
-pub async fn state(cb: &mut Codebase, trust: Option<&Trust>, n: u64) -> Result<View> {
-    Ok(compared(cb, trust, n, None).await?.0)
-}
-
-/// These comments, whole.
-pub async fn comments_of(cb: &mut Codebase, trust: Option<&Trust>, n: u64, ids: &[&str]) -> Result<Vec<Comment>> {
-    let v = state(cb, trust, n).await?;
-    Ok(v.comments.into_iter().filter(|c| ids.contains(&c.id.as_str())).collect())
-}
-
 /// A request without its names, and what it changes, compared but not read. `since` compares
 /// with what one of its revisions (1 is the first) would have given instead of with the target:
 /// what changed for someone who read that revision.
-async fn compared(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Option<usize>) -> Result<(View, Option<Comparison>)> {
+pub async fn compared(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Option<usize>) -> Result<(View, Option<Comparison>)> {
     let (r, _) = need(cb.store.as_ref(), n).await?;
     let comments = comments::read(cb.store.as_ref(), &About::Request(n)).await?;
     let offered = r.revisions.last().map(|l| l.heads.clone()).unwrap_or_default();

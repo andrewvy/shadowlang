@@ -34,9 +34,9 @@ async fn open(cb: &mut Codebase) {
 /// Request 1 as a review opens it, which is the same whether some of it was in memory or not.
 async fn outline(cb: &mut Codebase, since: Option<usize>, room: usize) -> Outline {
     let mut anew = Codebase::new(cb.store.clone());
-    let read = requests::outline(&mut anew, None, 1, since, room, None).await.unwrap().1;
+    let read = requests::outline(&mut anew, None, 1, since, room).await.unwrap().1;
     for _ in 0..2 {
-        assert_eq!(json!(requests::outline(cb, None, 1, since, room, None).await.unwrap().1), json!(read));
+        assert_eq!(json!(requests::outline(cb, None, 1, since, room).await.unwrap().1), json!(read));
     }
     read
 }
@@ -45,7 +45,7 @@ async fn outline(cb: &mut Codebase, since: Option<usize>, room: usize) -> Outlin
 async fn entries(cb: &mut Codebase, since: Option<usize>, names: &[&str]) -> Vec<Entry> {
     let mut anew = Codebase::new(cb.store.clone());
     let read = requests::entries(&mut anew, None, 1, since, names).await.unwrap();
-    requests::outline(&mut anew, None, 1, since, 0, None).await.unwrap();
+    requests::outline(&mut anew, None, 1, since, 0).await.unwrap();
     for cb in [cb, &mut anew] {
         assert_eq!(json!(requests::entries(cb, None, 1, since, names).await.unwrap()), json!(read));
     }
@@ -98,7 +98,8 @@ async fn rows_say_how_high_the_code_is_where_lines_wrap() {
     cb.fork("main", "next").await.unwrap();
     edit(&mut cb, "next", &format!("fn f(): Text {{ \"{}\" }}", "long ".repeat(30)), "Longer").await;
     open(&mut cb).await;
-    let mut rows = async |width| requests::outline(&mut cb, None, 1, None, 0, width).await.unwrap().1.names[0].rows;
+    let diff = requests::compared(&mut cb, None, 1, None).await.unwrap().1.unwrap();
+    let mut rows = async |width| diff.outline(&mut cb, 0, width, None).await.names[0].rows;
     assert_eq!((rows(None).await, rows(Some(100)).await, rows(Some(50)).await), (4, 5, 7), "the line it adds has 154 characters");
 }
 
@@ -172,6 +173,53 @@ async fn the_same_edit_in_many_places_is_said_to_be_the_same() {
     assert_eq!(like("other"), None);
 }
 
+/// The code under its namespaces, each where its first name comes up, then the tests; and each name
+/// knows its section, which names with the same edit share.
+#[tokio::test]
+async fn a_review_shows_code_by_namespace_then_tests_and_says_where_each_name_is() {
+    let mut cb = fresh().await;
+    let base = "fn old(x: Int): Int { x }\nfn new(x: Int): Int { x + 1 }\n\
+                fn b.two(): Int { old(2) }\nfn a.one(): Int { old(1) }\nfn b.one(): Int { old(3) }\nfn lone(): Int { 1 }\n";
+    edit(&mut cb, "main", base, "base").await;
+    cb.fork("main", "next").await.unwrap();
+    let uses =
+        "test isOne { lone() == 1 || true }\nfn b.two(): Int { new(2) }\nfn a.one(): Int { new(1) }\nfn lone(): Int { 1 + 0 }\nfn b.one(): Int { new(3) }";
+    edit(&mut cb, "next", uses, "Use new").await;
+    edit(&mut cb, "next", "fn a.more(): Int { a.one() }\nfn b.more(): Int { b.one() + lone() }", "More").await;
+    open(&mut cb).await;
+
+    let o = outline(&mut cb, None, 100).await;
+    let all = [
+        ("b.two", 0, None),
+        ("b.one", 0, Some("b.two")),
+        ("b.more", 1, None),
+        ("a.one", 0, Some("b.two")),
+        ("a.more", 2, None),
+        ("lone", 3, None),
+        ("isOne", 4, None),
+    ];
+    let spots = |o: &Outline| -> Vec<(String, usize, Option<String>)> {
+        o.names.iter().map(|n| (n.name.clone(), n.spot.as_ref().unwrap().section, n.spot.as_ref().unwrap().under.clone())).collect()
+    };
+    let these = |xs: &[(&str, usize, Option<&str>)]| -> Vec<(String, usize, Option<String>)> {
+        xs.iter().map(|(n, s, u)| (n.to_string(), *s, u.map(String::from))).collect()
+    };
+    assert_eq!((spots(&o), o.all), (these(&all), None));
+
+    // One of its changes is a review of its own, which says where the rest is.
+    let (v, diff) = requests::compared(&mut cb, None, 1, None).await.unwrap();
+    let (diff, more) = (diff.unwrap(), v.changes[1].id.as_str());
+    let part = diff.outline(&mut cb, 100, None, Some(more)).await;
+    assert_eq!((spots(&part), part.all), (these(&[("a.more", 0, None), ("b.more", 1, None)]), Some(7)));
+    assert_eq!((part.more_names, part.follows.len()), (0, 0));
+    let places = diff.places(&mut cb, Some(more)).await;
+    let at = |n: &str| (places[n].section, places[n].under.as_deref(), places[n].whole);
+    assert_eq!((places.len(), at("a.more"), at("b.more")), (7, (0, None, false), (1, None, false)));
+    assert_eq!((at("a.one"), at("isOne")), ((0, Some("b.two"), true), (4, None, true)));
+    let places = diff.places(&mut cb, None).await;
+    assert!(all.iter().all(|(n, section, under)| (places[*n].section, places[*n].under.as_deref(), places[*n].whole) == (*section, *under, false)));
+}
+
 /// A page reads so much JSON at once: code goes first, then names are only counted.
 #[tokio::test]
 async fn an_outline_leaves_out_what_does_not_fit() {
@@ -228,11 +276,11 @@ async fn a_revision_shows_what_is_new_since_the_one_before_and_what_was_seen_sta
     // Who reads only what changed since has seen all of it, so it counts as seen in the whole.
     let part = entries(&mut cb, Some(1), &["count"]).await;
     assert!(part[0].seen == entry(&now, "count").seen && entry(&since, "count").seen == part[0].seen);
-    assert!(requests::outline(&mut cb, None, 1, Some(3), 0, None).await.is_err(), "there is no revision 3");
+    assert!(requests::outline(&mut cb, None, 1, Some(3), 0).await.is_err(), "there is no revision 3");
     // Merged, there is nothing left to compare a revision with.
     requests::merge(&mut cb, None, 1, "human:ada").await.unwrap();
     assert_eq!(names(&outline(&mut cb, None, 100).await), ["price", "count", "total", "totalIsTen"]);
-    assert!(requests::outline(&mut cb, None, 1, Some(1), 0, None).await.is_err());
+    assert!(requests::outline(&mut cb, None, 1, Some(1), 0).await.is_err());
 }
 
 /// A store whose definitions can't be read for a while.
@@ -270,7 +318,7 @@ async fn a_review_that_could_not_be_read_is_read_again() {
     requests::merge(&mut cb, None, 1, "human:ada").await.unwrap();
     let store = Arc::new(Away { inner: cb.store.clone(), away: AtomicBool::new(true) });
     let mut later = Codebase::new(store.clone());
-    let blank = requests::outline(&mut later, None, 1, None, 100, None).await.unwrap().1;
+    let blank = requests::outline(&mut later, None, 1, None, 100).await.unwrap().1;
     assert!(blank.names.iter().all(|n| n.added == 0), "{blank:?}");
     store.away.store(false, SeqCst);
     let o = outline(&mut later, None, 100).await;
@@ -306,9 +354,9 @@ async fn a_type_that_others_may_look_inside_has_changed() {
         wrote.push(Wrote::patch(&cb, &id, &p).await);
     }
     let (a, b) = (cb.get_ns(&served).await.unwrap(), cb.get_ns(&offered).await.unwrap());
-    let o = Comparison::new(&mut cb, a.clone(), b.clone(), &wrote).await.outline(&mut cb, 100, None).await;
+    let o = Comparison::new(&mut cb, a.clone(), b.clone(), &wrote).await.outline(&mut cb, 100, None, None).await;
     assert_eq!(names(&o), ["host", "Email"]);
-    let o = Comparison::new(&mut cb, b, a, &[]).await.outline(&mut cb, 100, None).await;
+    let o = Comparison::new(&mut cb, b, a, &[]).await.outline(&mut cb, 100, None, None).await;
     assert_eq!(names(&o), ["Email", "host"]);
 
     // Someone on the list with another name is no news about the type.
@@ -317,7 +365,7 @@ async fn a_type_that_others_may_look_inside_has_changed() {
     let patches = between(&cb, Some(&r.base), &r.result).await.unwrap();
     let wrote = [Wrote::patch(&cb, &patches[0].0, &patches[0].1).await];
     let (a, b) = (cb.get_ns(&r.base).await.unwrap(), cb.get_ns(&r.result).await.unwrap());
-    assert_eq!(names(&Comparison::new(&mut cb, a, b, &wrote).await.outline(&mut cb, 100, None).await), ["domain"]);
+    assert_eq!(names(&Comparison::new(&mut cb, a, b, &wrote).await.outline(&mut cb, 100, None, None).await), ["domain"]);
 }
 
 #[tokio::test]
@@ -360,7 +408,7 @@ async fn what_lies_between_two_versions_is_what_their_patches_wrote() {
             None => Default::default(),
         };
         let after = cb.get_ns(to).await.unwrap();
-        let o = Comparison::new(cb, before, after, &wrote).await.outline(cb, 100, None).await;
+        let o = Comparison::new(cb, before, after, &wrote).await.outline(cb, 100, None, None).await;
         (patches.map(|ps| ps.iter().map(|(_, p)| p.intent.clone()).collect::<Vec<_>>()), o)
     };
     let (intents, o) = compare(&mut cb, Some(&served), &offered).await;
@@ -382,12 +430,12 @@ async fn what_lies_between_two_versions_is_what_their_patches_wrote() {
     let pinned = cb.get_ns(&offered).await.unwrap();
     let mut own = pinned.clone();
     own.insert("geo.mine".into(), f.clone());
-    let o = Comparison::new(&mut cb, pinned.clone(), own.clone(), &[]).await.outline(&mut cb, 100, None).await;
+    let o = Comparison::new(&mut cb, pinned.clone(), own.clone(), &[]).await.outline(&mut cb, 100, None, None).await;
     assert_eq!(names(&o), ["geo.mine"]);
     own.shift_remove("geo");
     own.shift_remove("geo.side");
     own.insert("geo.area".into(), pinned["price"].clone());
-    let o = Comparison::new(&mut cb, pinned, own, &[]).await.outline(&mut cb, 100, None).await;
+    let o = Comparison::new(&mut cb, pinned, own, &[]).await.outline(&mut cb, 100, None, None).await;
     assert_eq!(names(&o), ["geo", "geo.area", "geo.mine"]);
 }
 
@@ -407,7 +455,7 @@ async fn changes_that_are_taken_back_are_read_the_other_way() {
         undone.push(Wrote::patch(&cb, id, p).await.undone());
     }
     let (before, after) = (cb.get_ns(&served).await.unwrap(), cb.get_ns(&older).await.unwrap());
-    let o = Comparison::new(&mut cb, before, after, &undone).await.outline(&mut cb, 100, None).await;
+    let o = Comparison::new(&mut cb, before, after, &undone).await.outline(&mut cb, 100, None, None).await;
     assert_eq!((names(&o), o.follows.clone()), (vec!["zebra", "price"], vec!["total".to_string(), "totalIsTen".to_string()]));
     let price = entry(&o, "price");
     assert_eq!((price.renamed_from.as_deref(), &price.by), (Some("cost"), &vec![steps[1].0.clone(), steps[0].0.clone()]));
@@ -440,7 +488,7 @@ async fn a_library_shows_its_version_and_the_names_that_came_and_went() {
         let libs = vec![LibChange { alias: "geo".into(), def: Some(cb.put_lib(def)) }];
         cb.edit("main", &EditRequest { author: "human:ada".into(), intent: "Pin geo".into(), libs, ..Default::default() }).await.unwrap();
         let (before, after) = (cb.get_ns(&from).await.unwrap(), cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap());
-        let o = Comparison::new(&mut cb, before, after, &[]).await.outline(&mut cb, 100, None).await;
+        let o = Comparison::new(&mut cb, before, after, &[]).await.outline(&mut cb, 100, None, None).await;
         let code = json!(entry(&o, "geo").code);
         let lines = code.as_array().unwrap().iter().flat_map(|run| run["lines"].as_array().unwrap());
         let text = |l: &Value| l["s"].as_array().unwrap().iter().map(|p| p["t"].as_str().unwrap()).collect::<String>();

@@ -1742,10 +1742,54 @@ impl Codebase {
         let written = self.settle(&ns, &refs, &now, &left).await?;
         ns.set_written(written);
         self.tidy_friends(&mut ns);
+        // A name that something else has by now reads the same and means another definition.
+        if !deriving && moved_names.is_empty() {
+            self.set_apart_what_follows(refs.before(), &ns, &mut ops);
+        }
         let lists = self.friend_ops(&opaque, &self.opaque_types(&ns), &req.renames);
         unchanged.retain(|n| !lists.iter().any(|o| o.names().contains(&n.as_str())));
         ops.extend(lists);
         Ok(Edited { ns, ops, unchanged, todos, holes, warnings, impls, stranded, undo: None, on: vec![] })
+    }
+
+    /// Whoever saves a file writes everything in it, also what they left as it was. A definition
+    /// that reads as before, and has a new hash only because something it uses changed, is no
+    /// change of theirs: it follows, like the callers that the file doesn't have. (As a change it
+    /// would be in conflict with every real one that somebody else makes to it.)
+    fn set_apart_what_follows(&self, before: &Naming, ns: &NsMap, ops: &mut [PatchOp]) {
+        if ops.len() < 2 {
+            return;
+        }
+        let after = Naming::new(self, ns);
+        // The ones that read as before, each with the names it uses.
+        let mut same: IndexMap<String, Vec<&str>> = IndexMap::new();
+        for o in ops.iter() {
+            if let PatchOp::Replace { name, from, to } = o
+                && from != to
+                && self.print(before, name, from, &[]).is_some_and(|was| self.print(&after, name, to, &[]) == Some(was))
+            {
+                same.insert(name.clone(), self.refers(&after, name, to).into_iter().flat_map(|(_, names)| names).flatten().collect());
+            }
+        }
+        // What they follow is a change of this edit, or follows one.
+        let mut moved: HashSet<String> = ops.iter().flat_map(PatchOp::names).filter(|n| !same.contains_key(*n)).map(str::to_string).collect();
+        let mut follow: HashSet<String> = HashSet::new();
+        loop {
+            let (next, rest): (IndexMap<_, _>, IndexMap<_, _>) = same.into_iter().partition(|(_, uses)| uses.iter().any(|n| moved.contains(*n)));
+            if next.is_empty() {
+                break;
+            }
+            moved.extend(next.keys().cloned());
+            follow.extend(next.into_keys());
+            same = rest;
+        }
+        for o in ops {
+            if let PatchOp::Replace { name, from, to } = o
+                && follow.contains(name)
+            {
+                *o = PatchOp::Propagate { name: name.clone(), from: from.clone(), to: to.clone() };
+            }
+        }
     }
 
     /// The definitions that changes left with a name that is gone: one side took it away, and the
@@ -2356,8 +2400,10 @@ impl Codebase {
             r.warnings.extend(stale_warnings(&saved.stale, &at, &req.lints.clone().unwrap_or_default()));
             // Writing a conflicted name as it is here settles it on this version, unless the edit is
             // about something else: a file saved for another definition in it says nothing of this one.
-            let moved: HashSet<&str> = r.ops.iter().filter(|o| !matches!(o, PatchOp::Open { .. } | PatchOp::Close { .. })).flat_map(PatchOp::names).collect();
-            let as_here = |n: &&String| !moved.contains(n.as_str()) && r.ns.contains_key(*n) && r.ns.get(*n) == cur_ns.get(*n);
+            let written = |o: &&PatchOp| !matches!(o, PatchOp::Open { .. } | PatchOp::Close { .. } | PatchOp::Propagate { .. });
+            let moved: HashSet<&str> = r.ops.iter().filter(written).flat_map(PatchOp::names).collect();
+            let follows = |n: &String| r.ops.iter().any(|o| matches!(o, PatchOp::Propagate { name, .. } if name == n));
+            let as_here = |n: &&String| !moved.contains(n.as_str()) && r.ns.contains_key(*n) && (r.ns.get(*n) == cur_ns.get(*n) || follows(n));
             let lists = |n: &String| r.ops.iter().any(|o| matches!(o, PatchOp::Open { ty, by } | PatchOp::Close { ty, by } if ty == n || by == n));
             let alone = r.ops.is_empty() && saved.changed.is_empty();
             let (settled, held): (Vec<String>, Vec<String>) =

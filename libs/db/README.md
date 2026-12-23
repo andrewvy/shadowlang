@@ -80,6 +80,51 @@ let page = db.page(db.from(todos) |> db.orderBy(db.desc(.due)), 50, Option.andTh
 
 [db.cursorText] writes the cursor for a link, and [db.cursorFrom] reads it back.
 
+## Unique fields
+
+What is always true of a table stands above it, in `#[..]`. [db.unique] says that no two rows have the same value in a field:
+
+```text
+#[db.unique(.email)]
+table people: Table<Int, Person>
+```
+
+With [db.then], no two rows have the same values in all of the fields together. So `#[db.unique(.customer) |> db.then(.number)]` numbers the invoices of each customer for themselves. A row with `None` in one of the fields is like no other.
+
+A write that would make two rows alike stops the code, and nothing of its transaction goes in. The request gets a `409` that says "there is already one with the same email". To answer it in your own words, make the change inside [db.attempt]:
+
+```text
+match db.attempt(fn() => Table.put(people, id, person)) {
+  Ok(_) => Response.redirect("/people/${id}"),
+  Err(no) => signUp(person, "Somebody else has this ${Text.join(no.fields, " and ")}"),
+}
+```
+
+If a write breaks several rules, `no` is one of them. Asking with [db.exists] first is no replacement: two people who send a form at the same moment both hear that the name is free.
+
+Values are the same if `==` says so, and `Ada@b.c` is not `ada@b.c`. For one account per address, keep addresses in small letters (`Text.lower`).
+
+## Indexes
+
+Without an index, a database looks at every row to find those with a certain value. From about ten thousand rows on, that is what makes a page slow. An index changes how long a query takes, and never its answer:
+
+```text
+#[db.index(.status) |> db.then(.due)]
+table invoices: Table<Int, Invoice>
+```
+
+This one serves a query for a `status`, also when it asks for a range of `due` or sorts by it. It doesn't serve a query for `due` alone. So start with what is compared by [db.eq], and end with what a list is sorted by. A unique field has an index already.
+
+An index serves [db.eq], [db.isIn], [db.lt] and the like, [db.startsWith] and [db.orderBy]. [db.contains] looks at every row all the same. Each index makes every write a little slower, so have those that your pages ask for.
+
+On Postgres, the texts of a row in an index have at most about 2,700 bytes together.
+
+## New rules for a table with rows
+
+A rule holds from the next promote on, for the rows that are there too. If some of them break it, the server goes on with the version before, and its log says how many there are. Change those rows, and promote again. A rollback never waits for a rule.
+
+While the database makes an index, requests wait: a second or two for a million rows.
+
 ## Transactions
 
 [db.atomic] runs a function so that everything it does to tables goes in together or not at all, as if nothing else had run meanwhile. `Fail.fail` inside it takes everything back:

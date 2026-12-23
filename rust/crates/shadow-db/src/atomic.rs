@@ -15,6 +15,7 @@ use shadow_core::ast::TableDef;
 use shadow_runtime::atomic::{CONFLICT, TABLE_MADE, TRIES, Transaction};
 use shadow_runtime::co::co_await;
 use shadow_runtime::eval::{Error, READ_OPS, is_jobs_table, rt_error};
+use shadow_runtime::rules::BROKEN;
 use shadow_runtime::value::{Value, value_equals};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -139,7 +140,20 @@ impl<T: Deref<Target = SqlTables>> Tx<T> {
         Ok(t)
     }
 
+    /// An error as code gets it. If a write broke a rule, the database says only which index that
+    /// is of: a write of this operation, or one before it that waited.
+    fn error(&self, e: Error) -> Error {
+        match e.detail.get("index").and_then(|i| i.as_str()).filter(|_| e.code == BROKEN) {
+            Some(index) => self.tables.broken(index),
+            None => e,
+        }
+    }
+
     pub(crate) fn perform(&mut self, op: &str, args: &[Value]) -> Result<Value, Error> {
+        self.operate(op, args).map_err(|e| self.error(e))
+    }
+
+    fn operate(&mut self, op: &str, args: &[Value]) -> Result<Value, Error> {
         let arg = |i: usize| args.get(i).unwrap_or(&Value::Unit);
         let seen = self.seen.take();
         if op == "Table.write" {
@@ -206,7 +220,7 @@ impl<T: Deref<Target = SqlTables>> Tx<T> {
         if r.is_err() {
             self.take_back();
         }
-        r.map(|_| self.c = None)
+        r.map(|_| self.c = None).map_err(|e| self.error(e))
     }
 
     /// Take it back and keep the connection for the next one. (Dropped, it would be closed.)
@@ -234,12 +248,20 @@ impl Transaction for Tx<Arc<SqlTables>> {
     fn perform(&mut self, op: &str, args: &[Value]) -> Result<Value, Error> {
         Tx::perform(self, op, args)
     }
-    fn save(&mut self) -> Result<(), Error> {
-        Self::conn(&mut self.c)?.later(Stmt::Save)
+    fn save(&mut self, part: usize) -> Result<(), Error> {
+        Self::conn(&mut self.c)?.later(Stmt::Save(part)).map_err(|e| self.error(e))
     }
-    fn end(&mut self, undo: bool) -> Result<(), Error> {
+    fn end(&mut self, part: usize, undo: bool) -> Result<(), Error> {
         self.seen = None;
-        Self::conn(&mut self.c)?.later(if undo { Stmt::Undo } else { Stmt::Keep })
+        if undo {
+            // What failed in it may have kept the database from saying that these are still so.
+            self.known.clear();
+        }
+        Self::conn(&mut self.c)?.later(if undo { Stmt::Undo(part) } else { Stmt::Keep(part) }).map_err(|e| self.error(e))
+    }
+    fn settle(&mut self) -> Result<(), Error> {
+        let c = Self::conn(&mut self.c)?;
+        if c.written().any(|t| self.tables.may_refuse(t)) { c.ask(vec![]).map(|_| ()).map_err(|e| self.error(e)) } else { Ok(()) }
     }
     fn commit(self: Box<Self>) -> Result<(), Error> {
         Tx::commit(*self)

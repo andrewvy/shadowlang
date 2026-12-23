@@ -265,7 +265,7 @@ fn newPrice(item: Text): Int / {Db} { price(item) + List.length(Table.rows(sales
         let engine = fx.engine();
         std::thread::scope(|s| {
             s.spawn(|| {
-                let steps = fx.tables.prepare(&entries, "v2", &[]).unwrap_or_else(|e| panic!("{}", e.message()));
+                let steps = fx.tables.prepare(&entries, "v2", &[], &[]).unwrap_or_else(|e| panic!("{}", e.message()));
                 done.send(steps.iter().filter(|s| s.action == "migrated").map(|s| (s.table.clone(), s.rows)).collect::<Vec<_>>()).unwrap();
             });
             assert!(swapped.recv_timeout(Duration::from_millis(300)).is_err(), "{engine}: it migrated under a transaction");

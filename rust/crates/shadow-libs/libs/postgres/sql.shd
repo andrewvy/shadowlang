@@ -13,7 +13,7 @@ pub type pg.Op = OpEq | OpNe | OpLt | OpLe | OpGt | OpGe
 pub type pg.Place = { col: Text, path: List<Text> }
 
 // A condition, true or false and never NULL: the engine says where a column may be NULL.
-pub type pg.Expr = ETrue | EFalse | ECmp(pg.Place, pg.Kind, pg.Op, pg.V) | EIsNull(pg.Place) | ENotNull(pg.Place) | EIn(pg.Place, pg.Kind, List<pg.V>) | EContains(pg.Place, Text) | EStartsWith(pg.Place, Text) | EContainsIgnoreCase(pg.Place, Text) | EAnd(List<pg.Expr>) | EOr(List<pg.Expr>) | ENot(List<pg.Expr>)
+pub type pg.Expr = ETrue | EFalse | ECmp(pg.Place, pg.Kind, pg.Op, pg.V) | EIsNull(pg.Place) | ENotNull(pg.Place) | EIn(pg.Place, pg.Kind, List<pg.V>) | EContains(pg.Place, Text) | EContainsIgnoreCase(pg.Place, Text) | EAnd(List<pg.Expr>) | EOr(List<pg.Expr>) | ENot(List<pg.Expr>)
 
 pub type pg.ColumnSpec = { kind: pg.Kind, name: Text, nullable: Bool }
 
@@ -39,7 +39,10 @@ pub type pg.Insert = { columns: List<Text>, conflict: pg.Conflict, key: List<Tex
 // One column of the rows to insert, a value for each row.
 pub type pg.ColumnValues = { kind: pg.Kind, name: Text, values: List<pg.V> }
 
-pub type pg.Stmt = SBegin(pg.Lock, Bool) | SCommit | SRollback | SSave | SUndo | SKeep | SCreate(pg.Create) | SDrop(Text, Bool) | SRename(Text, Text) | SSelect(pg.Select) | SCount(Text, pg.Expr) | SInsert(pg.Insert) | SInsertMany(Text, List<pg.ColumnValues>) | SDelete(Text, pg.Expr) | SExpect(Text, pg.Expr)
+// An index's columns are written as a sort writes them, or it would not serve one.
+pub type pg.Index = { columns: List<pg.Order>, name: Text, table: Text, unique: Bool }
+
+pub type pg.Stmt = SBegin(pg.Lock, Bool) | SCommit | SRollback | SSave(Int) | SUndo(Int) | SKeep(Int) | SCreate(pg.Create) | SDrop(Text, Bool) | SRename(Text, Text) | SCreateIndex(pg.Index) | SDropIndex(Text) | SIndexes(List<Text>) | SCountAlike(Text, List<pg.Order>) | SSelect(pg.Select) | SCount(Text, pg.Expr) | SInsert(pg.Insert) | SInsertMany(Text, List<pg.ColumnValues>) | SDelete(Text, pg.Expr) | SExpect(Text, pg.Expr)
 
 // One statement as Postgres runs it.
 pub type pg.Sql = { params: List<Option<Text>>, text: Text }
@@ -127,13 +130,10 @@ pub fn pg.col(c: pg.Place, k: pg.Kind): Text {
 
 // A column compared by `op`. Equal means the same bytes in every collation a database can
 // default to, so = and <> name none: Postgres uses an index only for its own collation, and
-// tables made before pg.typeOf said "C" are indexed in the database's.
+// tables made before pg.typeOf said "C" are indexed in the database's. A value inside a column
+// has no collation of its own, so there an index names it, and these do too.
 pub fn pg.side(c: pg.Place, k: pg.Kind, op: pg.Op): Text {
-  match op {
-    OpEq => pg.at(c, k),
-    OpNe => pg.at(c, k),
-    _ => pg.col(c, k),
-  }
+  if (op == OpEq || op == OpNe) && List.isEmpty(c.path) { pg.at(c, k) } else { pg.col(c, k) }
 }
 
 pub fn pg.sym(op: pg.Op): Text {
@@ -181,16 +181,12 @@ pub fn pg.expr(e: pg.Expr, ps: List<Option<Text>>): pg.Part {
           let p = pg.param(v, acc.params);
           pg.Part { params: p.params, text: if acc.text == "" { p.text } else { acc.text ++ ", " ++ p.text } }
         });
-        pg.Part { params: r.params, text: pg.at(c, k) ++ " IN (" ++ r.text ++ ")" }
+        pg.Part { params: r.params, text: pg.side(c, k, OpEq) ++ " IN (" ++ r.text ++ ")" }
       }
     },
     EContains(c, t) => {
       let p = pg.param(VText(t), ps);
       pg.Part { params: p.params, text: "strpos(" ++ pg.at(c, KText) ++ ", " ++ p.text ++ ") > 0" }
-    },
-    EStartsWith(c, t) => {
-      let p = pg.param(VText(t), ps);
-      pg.Part { params: p.params, text: "strpos(" ++ pg.at(c, KText) ++ ", " ++ p.text ++ ") = 1" }
     },
     EContainsIgnoreCase(c, t) => {
       let p = pg.param(VText(t), ps);
@@ -207,9 +203,13 @@ pub fn pg.expr(e: pg.Expr, ps: List<Option<Text>>): pg.Part {
 
 // Where NULLs go is said only of a column that can hold one: Postgres's own default is the other
 // way around, and it sorts by an index (such as the key's) only if the two agree.
-pub fn pg.order(o: pg.Order, ps: List<Option<Text>>): pg.Part {
+pub fn pg.direction(o: pg.Order): Text {
   let nulls = if !o.nullable { "" } else { if o.desc { " NULLS LAST" } else { " NULLS FIRST" } };
-  let how = (if o.desc { " DESC" } else { " ASC" }) ++ nulls;
+  (if o.desc { " DESC" } else { " ASC" }) ++ nulls
+}
+
+pub fn pg.order(o: pg.Order, ps: List<Option<Text>>): pg.Part {
+  let how = pg.direction(o);
   if List.isEmpty(o.ranks) {
     pg.Part { params: ps, text: pg.col(o.col, o.kind) ++ how }
   } else {
@@ -235,6 +235,23 @@ pub fn pg.createSql(t: pg.Create): Text {
   let cols = List.map(t.columns, fn(c) => pg.columnSql(c, t.key));
   let all = if List.length(t.key) > 1 { List.append(cols, "PRIMARY KEY (" ++ pg.names(t.key) ++ ")") } else { cols };
   "CREATE TABLE " ++ (if t.ifMissing { "IF NOT EXISTS " } else { "" }) ++ pg.quote(t.table) ++ " (\n  " ++ Text.join(all, ",\n  ") ++ "\n)"
+}
+
+// In an index a value inside a column is an expression, which has its own parentheses.
+pub fn pg.indexSql(i: pg.Index): Text {
+  let cols = List.map(i.columns, fn(o) => {
+    let one = if List.isEmpty(o.col.path) { pg.quote(o.col.col) } else { "(${pg.at(o.col, o.kind)})" };
+    one ++ (match o.kind { KText => " COLLATE \"C\"", _ => "" }) ++ pg.direction(o)
+  });
+  "CREATE ${if i.unique { "UNIQUE " } else { "" }}INDEX ${pg.quote(i.name)} ON ${pg.quote(i.table)} (${Text.join(cols, ", ")})"
+}
+
+// How many rows have the same as another in all of these columns.
+pub fn pg.countAlikeSql(table: Text, cols: List<pg.Order>): Text {
+  let by = Text.join(List.map(cols, fn(o) => pg.col(o.col, o.kind)), ", ");
+  let some = Text.join(List.map(cols, fn(o) => pg.at(o.col, KText) ++ " IS NOT NULL"), " AND ");
+  let alike = "SELECT COUNT(*) AS c FROM ${pg.quote(table)} WHERE ${some} GROUP BY ${by} HAVING COUNT(*) > 1";
+  "SELECT COALESCE(SUM(c), 0)::BIGINT AS n FROM (${alike}) AS alike"
 }
 
 pub fn pg.selectSql(s: pg.Select): pg.Sql {
@@ -316,13 +333,21 @@ pub fn pg.render(s: pg.Stmt): List<pg.Sql> {
     SBegin(lock, isolated) => List.map(pg.begin(lock, isolated), fn(t) => pg.plain(t)),
     SCommit => [pg.plain("COMMIT")],
     SRollback => [pg.plain("ROLLBACK")],
-    // The last savepoint of a name is the one meant.
-    SSave => [pg.plain("SAVEPOINT part")],
-    SUndo => [pg.plain("ROLLBACK TO part"), pg.plain("RELEASE part")],
-    SKeep => [pg.plain("RELEASE part")],
+    SSave(n) => [pg.plain("SAVEPOINT part${n}")],
+    SUndo(n) => [pg.plain("ROLLBACK TO part${n}"), pg.plain("RELEASE part${n}")],
+    SKeep(n) => [pg.plain("RELEASE part${n}")],
     SCreate(t) => [pg.plain(pg.createSql(t))],
     SDrop(t, ifExists) => [pg.plain("DROP TABLE " ++ (if ifExists { "IF EXISTS " } else { "" }) ++ pg.quote(t))],
     SRename(a, b) => [pg.plain("ALTER TABLE " ++ pg.quote(a) ++ " RENAME TO " ++ pg.quote(b))],
+    SCreateIndex(i) => [pg.plain(pg.indexSql(i))],
+    SDropIndex(name) => [pg.plain("DROP INDEX " ++ pg.quote(name))],
+    SIndexes(tables) => {
+      let all = pg.param(VText(pg.array(List.map(tables, fn(t) => VText(t)))), []);
+      // A name in the catalog is cut after 63 bytes, and so is one that is cast.
+      let of = "unnest(${all.text}::TEXT[]) AS t(name) JOIN pg_indexes ON tablename = t.name::name AND schemaname = current_schema()";
+      [pg.Sql { params: all.params, text: "SELECT t.name AS \"table\", indexname::text AS \"name\" FROM ${of}" }]
+    },
+    SCountAlike(t, cols) => [pg.plain(pg.countAlikeSql(t, cols))],
     SSelect(q) => [pg.selectSql(q)],
     SCount(t, cond) => {
       let w = pg.expr(cond, []);
@@ -366,6 +391,8 @@ pub fn pg.reads(s: pg.Stmt): Bool {
   match s {
     SSelect(_) => true,
     SCount(_, _) => true,
+    SCountAlike(_, _) => true,
+    SIndexes(_) => true,
     _ => false,
   }
 }

@@ -85,7 +85,7 @@ impl Env {
     fn serve_in(&self, v: usize, window: &[usize]) -> Vec<PrepareStep> {
         let entries: IndexMap<String, String> = self.versions[v - 1].iter().map(|(n, h)| (n.clone(), h.clone())).collect();
         let window: Vec<String> = window.iter().map(|v| format!("v{v}")).collect();
-        self.fx.tables.prepare(&entries, &format!("v{v}"), &window).unwrap_or_else(|e| panic!("{}", e.message()))
+        self.fx.tables.prepare(&entries, &format!("v{v}"), &window, &[]).unwrap_or_else(|e| panic!("{}", e.message()))
     }
 
     fn serve(&self, v: usize) -> Vec<PrepareStep> {
@@ -421,7 +421,7 @@ async fn what_is_kept_goes_once_no_version_the_environment_can_go_to_uses_it() {
         e.serve_in(1, &[2, 3]);
         assert_eq!(e.kept(), 2);
         // the third version leaves the window: only the second one's title is still kept
-        e.fx.tables.prepare(&IndexMap::from([("get".to_string(), e.versions[0]["get"].clone())]), "v1", &["v2".to_string()]).unwrap();
+        e.fx.tables.prepare(&IndexMap::from([("get".to_string(), e.versions[0]["get"].clone())]), "v1", &["v2".to_string()], &[]).unwrap();
         assert_eq!(e.kept(), 1);
         e.serve_in(2, &[1]);
         assert_eq!(e.get(2, "a"), r#"hits 0, title "Notes", url "https://a""#);
@@ -471,7 +471,7 @@ async fn a_change_with_no_way_back_keeps_nothing() {
         assert_eq!(counts(&e.serve(2)), [(1, 0, 0)]);
         assert_eq!(e.kept(), 0);
         let entries = IndexMap::from([("get".to_string(), e.versions[0]["get"].clone())]);
-        let err = e.fx.tables.prepare(&entries, "v1", &["v2".into()]).unwrap_err();
+        let err = e.fx.tables.prepare(&entries, "v1", &["v2".into()], &[]).unwrap_err();
         assert!(err.text.contains("no migration leads from it"), "{}", err.text);
         assert_eq!(rows(&mut e.fx.peek(), "SELECT title FROM links"), [[txt("")]]);
     }
