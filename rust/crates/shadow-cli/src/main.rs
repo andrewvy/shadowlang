@@ -129,7 +129,7 @@ const HELP: &str = "Codebase
               [--all]                       also what else no file here has
   shadow pull <file>..                      bring what others changed into these files, and nothing new
   shadow edit <file>                        the same as save
-  shadow rename <old> <new> | delete <name>
+  shadow rename <old> <new> | delete <name>|<file>..
   shadow ls [<text>] [--long]               the names and what each is, or only those with the text in their
                                             name or type; more than 60 are names only, unless --long
   shadow view <name> | deps <name> | callers <name> | pack <name>
@@ -509,7 +509,7 @@ fn parse_args(argv: &[String]) -> Args {
 
 const USAGE: &[(&str, &[&str], usize)] = &[
     ("rename", &["<old>", "<new>"], 2),
-    ("delete", &["<name>.."], 1),
+    ("delete", &["<name>|<file>.."], 1),
     ("view", &["<name>.."], 1),
     ("deps", &["<name>"], 1),
     ("callers", &["<name>"], 1),
@@ -1091,7 +1091,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                             let (source, lints, assets) = (Some(one.text.clone()), Some(lints), one.assets.clone());
                             let req = EditRequest { source, author, intent: intent.into(), base, lints, assets, ..Default::default() };
                             let edit = ws.envs.cb.edit(&branch, &req).await.map_err(with_source(&one.text, &one.file))?;
-                            saved::Outcome { edit, left: vec![], back: None, replaced: vec![], gone: vec![] }
+                            saved::Outcome { edit, left: vec![], back: None, replaced: vec![], gone: vec![], away: vec![] }
                         }
                         files => {
                             let replace = saving::replace(a, files)?;
@@ -1141,14 +1141,14 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             Ok(0)
         }
         "delete" => {
-            let req = EditRequest {
-                deletes: pos[1..].to_vec(),
-                author: ws.identity.clone(),
-                intent: a.flag("intent").unwrap_or_default().to_string(),
-                ..Default::default()
+            let these = saving::to_delete(ws, &pos[1..], &branch).await?;
+            let intent = a.flag("intent").unwrap_or_default().to_string();
+            let r = ws.envs.cb.edit(&branch, &EditRequest { author: ws.identity.clone(), intent, ..these }).await?;
+            let said = match r.noop {
+                true => format!("{branch} has nothing of {} any more", look.names(&pos[1..], branch.len() + 30)),
+                false => format_edit(&mut ws.envs.cb, &look, &branch, "this", &r).await?,
             };
-            let r = ws.envs.cb.edit(&branch, &req).await?;
-            out(json, &format_edit(&mut ws.envs.cb, &look, &branch, "this", &r).await?, to_v(&r));
+            out(json, &said, to_v(&r));
             Ok(0)
         }
         "ls" => {

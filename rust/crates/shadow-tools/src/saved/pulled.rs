@@ -2,11 +2,12 @@
 
 use super::change::{Became, Change};
 use super::compare::{Beside, Side, Verdict, beside, now};
+use super::gone::note_gone;
 use super::news::{News, missing, news};
 use super::notes::{At, Notes, Saved};
 use super::parts::{Part, parts_of};
 use super::whole::Written;
-use super::{File, of, went};
+use super::{File, of};
 use crate::nav::Result;
 use indexmap::IndexMap;
 use serde_json::json;
@@ -240,7 +241,7 @@ impl Taken {
             note.said.insert(key, if as_there { p.digest.clone() } else { String::new() });
         }
         if let Some(old) = saved {
-            went(&mut envs.cb, notes, file.path, branch, &old, &mut note).await;
+            note_gone(&mut envs.cb, notes, file.path, branch, &old, &mut note).await;
         }
         let text = (text != file.text).then_some(text);
         Pulled { text, assets, took, both, new, note: Some(note) }

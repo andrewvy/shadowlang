@@ -2,7 +2,7 @@
 
 use crate::saved::{Folder, World, names, to, world};
 use shadow_codebase::EditRequest;
-use shadow_tools::saved::{Bring, File, Options, Outcome, save, whole};
+use shadow_tools::saved::{Bring, File, Options, Outcome, left_of, save, whole, without};
 use std::collections::BTreeMap;
 
 const APP: &str = r#"// The app.
@@ -74,7 +74,19 @@ impl Project {
     }
 
     async fn save(&self, w: &mut World, intent: &str) -> Outcome {
-        save(&mut w.envs, &self.folder.notes, &self.all(), &Options { author: &self.folder.who, intent, ..to("main") }).await.unwrap()
+        let (files, o) = (self.all(), Options { author: &self.folder.who, intent, all: true, ..to("main") });
+        self.folder.write(&files);
+        save(&mut w.envs, &self.folder.notes, &files, &o).await.unwrap()
+    }
+
+    fn remove(&mut self, path: &str) {
+        self.files.remove(path).unwrap();
+        self.folder.remove(path);
+    }
+
+    /// What main still has of a file that is gone.
+    async fn left_of(&self, w: &mut World, path: &str) -> Option<Vec<String>> {
+        left_of(&mut w.envs.cb, &self.folder.notes, path, "main").await.unwrap()
     }
 
     /// Pull, and write what came.
@@ -108,6 +120,7 @@ impl Project {
         assert_eq!(self.pull(w, Bring::New).await, Got::default());
         let saved = self.save(w, "").await;
         assert!(saved.edit.noop && saved.edit.docs.is_empty() && saved.left.is_empty() && saved.gone.is_empty(), "{:?}", saved.edit.ops);
+        assert_eq!(saved.away, []);
     }
 }
 
@@ -234,14 +247,14 @@ async fn what_somebody_took_out_of_a_file_stays_out() {
     let gone = morgan.save(&mut w, "").await.gone;
     assert_eq!(gone, [(1, vec!["old.one".to_string()])]);
     // Or it goes away with its file, which was never pulled.
-    morgan.files.remove("todos.shd");
+    morgan.remove("todos.shd");
     ada.add("app.shd", "\nfn old.three(): Int { 3 }\n");
     ada.save(&mut w, "Three").await;
     assert_eq!(morgan.pull(&mut w, Bring::New).await, got(&["old.shd: old.three"]));
     assert_eq!(morgan.pull(&mut w, Bring::New).await, Got::default());
 
     // Until somebody asks for it.
-    morgan.files.remove("old.shd");
+    morgan.remove("old.shd");
     assert_eq!(morgan.pull(&mut w, Bring::New).await, Got::default());
     ada.add("app.shd", "\nfn todos.none(): List<Todo> { [] }\n");
     ada.save(&mut w, "None").await;
@@ -254,6 +267,60 @@ async fn what_somebody_took_out_of_a_file_stays_out() {
     assert_eq!(morgan.pull(&mut w, Bring::New).await.took, ["old.two"]);
     w.edit("human:ada", EditRequest { source: Some("fn old.two(): Int { 22 }".into()), ..Default::default() }).await;
     assert_eq!(morgan.pull(&mut w, Bring::New).await, got(&["app.shd: old.two"]));
+}
+
+#[tokio::test]
+async fn what_a_file_had_that_is_gone_is_told_once_and_can_go_too() {
+    let mut w = world().await;
+    let old = "fn old.one(): Int { 1 }\n\nfn old.two(): Int { old.one() + 1 }\n\n/// About these.\ndoc old.all\n";
+    let guide = ("docs/intro.md", "# Hello\n\nStart here.\n");
+    let mut morgan = Project::new(&w, "morgan", &[("app.shd", APP), ("old.shd", old), guide]);
+    assert_eq!(morgan.save(&mut w, "First").await.away, []);
+    assert_eq!(morgan.left_of(&mut w, "old.shd").await, None, "it is there");
+
+    morgan.remove("old.shd");
+    morgan.remove("docs/intro.md");
+    let has = |keys: &[&str]| keys.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+    let all = has(&["old.one", "old.two", "doc old.all"]);
+    let told = [("docs/intro.md".to_string(), has(&["guide intro"])), ("old.shd".into(), all.clone())];
+    let saved = morgan.save(&mut w, "").await;
+    assert!(saved.edit.noop && saved.gone.is_empty());
+    assert_eq!(saved.away, told);
+    assert_eq!(morgan.save(&mut w, "").await.away, []);
+    assert_eq!(morgan.left_of(&mut w, "old.shd").await, Some(all));
+    assert_eq!(morgan.left_of(&mut w, "older.shd").await, None, "it never was");
+    assert_eq!(morgan.pull(&mut w, Bring::New).await, Got::default());
+
+    // What another file has now is no part of it.
+    morgan.add("app.shd", "\nfn old.one(): Int { 11 }\n");
+    morgan.save(&mut w, "Keep one").await;
+    let rest = has(&["old.two", "doc old.all", "guide intro"]);
+    assert_eq!(morgan.left_of(&mut w, "old.shd").await.as_deref(), Some(&rest[..2]));
+    w.edit("human:morgan", without(&rest)).await;
+    for file in ["old.shd", "docs/intro.md"] {
+        assert_eq!(morgan.left_of(&mut w, file).await, Some(vec![]));
+    }
+    let map = w.envs.cb.doc_map("main").await.unwrap();
+    assert!(map.guides.is_empty() && map.pages.is_empty() && w.has("old.one", "11").await);
+    morgan.is_main(&mut w).await;
+}
+
+#[tokio::test]
+async fn what_one_save_could_not_be_sure_of_the_next_one_tells() {
+    let mut w = world().await;
+    let mut morgan = Project::new(&w, "morgan", &[("app.shd", APP), ("start.shd", "fn greet(): Text { \"Hi\" }\n")]);
+    morgan.save(&mut w, "First").await;
+    // By itself it could be a file that a change was written down in, and now another one.
+    let own = "fn hello(): Text { \"Hello\" }\n";
+    assert!(w.save(&morgan.folder, "start.shd", own).await.gone.is_empty());
+    morgan.files.insert("start.shd".into(), own.into());
+    assert_eq!(morgan.save(&mut w, "").await.gone, [(1, vec!["greet".to_string()])]);
+    assert!(morgan.save(&mut w, "").await.gone.is_empty());
+    // And what only a pull saw.
+    morgan.change("app.shd", "fn todos.row(t: Todo): Html { <p>{t.title}</p> }\n", "");
+    morgan.change("app.shd", "{todos.row(Todo { title: \"a\", late: false })}", "");
+    assert_eq!(morgan.pull(&mut w, Bring::New).await, Got::default());
+    assert_eq!(morgan.save(&mut w, "No rows").await.gone, [(0, vec!["todos.row".to_string()])]);
 }
 
 #[tokio::test]

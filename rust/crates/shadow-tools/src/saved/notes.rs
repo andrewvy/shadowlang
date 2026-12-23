@@ -4,6 +4,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use shadow_core::hash::sha256_hex;
 use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -34,6 +35,9 @@ pub(super) struct Saved {
     /// The ones that it had once and the branch still has, with the version it had them from.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub(super) gone: IndexMap<String, At>,
+    /// The ones of these that nobody was told about.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) untold: Vec<String>,
     /// The ones that it has from nobody knows which version.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) unsure: Vec<String>,
@@ -43,6 +47,11 @@ impl Saved {
     /// What the file said for a definition, and the version that this went with.
     pub(super) fn of(&self, key: &str) -> Option<(&str, &At)> {
         Some((self.said.get(key)?, self.behind.get(key).unwrap_or(&self.at)))
+    }
+
+    /// Everything that the file had, then or before.
+    pub(super) fn had(&self) -> impl Iterator<Item = &String> {
+        self.gone.keys().chain(self.said.keys())
     }
 
     /// Whether the file had the branch's version of a definition then.
@@ -90,13 +99,17 @@ fn now() -> i64 {
 /// The notes about the files of a project.
 pub struct Notes {
     dir: PathBuf,
+    /// The folder that the files are in.
+    project: PathBuf,
     store: String,
 }
 
 impl Notes {
     /// `workspace`: the `.shadow` folder. `store`: the address of its store, empty for its own.
     pub fn new(workspace: &Path, store: &str) -> Notes {
-        Notes { dir: workspace.join("saved"), store: store.into() }
+        let root = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.into());
+        let project = root.parent().unwrap_or(&root).into();
+        Notes { dir: workspace.join("saved"), project, store: store.into() }
     }
 
     fn place(&self, path: &str) -> PathBuf {
@@ -124,6 +137,23 @@ impl Notes {
         let mut names: Vec<String> = self.all(branch).into_iter().map(|(file, _)| file).collect();
         names.sort();
         names
+    }
+
+    /// The files that were saved to a branch and are there no more, each with what it was.
+    pub(super) fn away(&self, branch: &str) -> Vec<(String, Saved)> {
+        let mut away: Vec<(String, Saved)> = self.all(branch).into_iter().filter(|(file, _)| !self.is_there(file)).collect();
+        away.sort_by(|(a, _), (b, _)| a.cmp(b));
+        away
+    }
+
+    pub(super) fn is_there(&self, path: &str) -> bool {
+        self.project.join(path).exists()
+    }
+
+    /// All that the files which are there, `but` one, said when they were saved to a branch.
+    pub(super) fn here(&self, branch: &str, but: Option<&str>) -> HashSet<String> {
+        let there = self.all(branch).into_iter().filter(|(file, _)| but != Some(file) && self.is_there(file));
+        there.flat_map(|(_, saved)| saved.said.into_keys()).collect()
     }
 
     /// What the other files of the project were saved as on a branch, the last one first.

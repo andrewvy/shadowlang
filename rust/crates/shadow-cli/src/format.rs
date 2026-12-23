@@ -3,7 +3,8 @@
 use crate::hublink::count;
 use indexmap::IndexMap;
 use shadow_codebase::changes::authored_moves;
-use shadow_codebase::{CbResult, ChangeList, Codebase, EditResult, Held, Move, PatchOp};
+use shadow_codebase::docs::README;
+use shadow_codebase::{CbResult, ChangeList, Codebase, DocMap, EditResult, Held, Move, PatchOp};
 use shadow_core::ast::plain_name;
 use shadow_core::hash::split_hash;
 use shadow_core::short_hash;
@@ -97,12 +98,28 @@ pub fn names_only(look: &Look, rows: &[(&str, &str, &str)]) -> String {
 /// left to do. `what` was to go there: a file, a branch.
 pub async fn format_edit(cb: &mut Codebase, look: &Look, branch: &str, what: &str, r: &EditResult) -> CbResult<String> {
     let todo = |what: String| format!("  {} {what}", look.yellow("!"));
-    let mut docs: Vec<String> = r.docs.iter().map(|n| n.strip_prefix("doc ").unwrap_or(n).to_string()).collect();
+    let map = if r.docs.is_empty() || r.doc_map.is_empty() { DocMap::default() } else { cb.get_doc_map(&r.doc_map).await? };
+    let there = |n: &str| match n.split_once(' ') {
+        Some(("doc", page)) => map.pages.contains_key(page),
+        Some(("guide", guide)) => map.guides.contains_key(guide),
+        Some(_) => true,
+        None => {
+            if n == README {
+                map.readme.is_some()
+            } else {
+                map.names.contains_key(n)
+            }
+        }
+    };
+    let (docs, gone): (Vec<&String>, Vec<&String>) = r.docs.iter().partition(|n| there(n));
+    let called = |docs: Vec<&String>| docs.into_iter().map(|n| n.strip_prefix("doc ").unwrap_or(n).to_string()).collect::<Vec<_>>();
+    let (mut docs, mut gone) = (called(docs), called(gone));
     let mut lines = vec![];
     if r.noop {
         lines.push(format!("{branch} has all of {what} already"));
     } else if r.patch.is_none() {
-        lines.push(look.done(&format!("Saved the docs of {}. The code is the same, so there is nothing to promote.", look.names(&docs, 0))));
+        let (did, of) = if docs.is_empty() { ("Removed", &mut gone) } else { ("Saved", &mut docs) };
+        lines.push(look.done(&format!("{did} the docs of {}. The code is the same, so there is nothing to promote.", look.names(&std::mem::take(of), 0))));
     } else {
         let meanwhile = if r.rebased_from.is_some() { look.dim(", on top of what changed there meanwhile") } else { String::new() };
         lines.push(look.done(&format!("{branch} is now {}{meanwhile}", look.bold_version(&r.result))));
@@ -121,9 +138,13 @@ pub async fn format_edit(cb: &mut Codebase, look: &Look, branch: &str, what: &st
         }
         // What is new or reads differently says so for its docs too.
         docs.retain(|n| !wrote.contains(n.as_str()));
+        gone.retain(|n| !wrote.contains(n.as_str()));
         if !docs.is_empty() {
             lines.push(format!("  {}", look.signed('~', &format!("docs of {}", look.names(&docs, 12)))));
         }
+    }
+    if !gone.is_empty() {
+        lines.push(format!("  {}", look.signed('-', &format!("docs of {}", look.names(&gone, 12)))));
     }
     if !r.held.is_empty() {
         lines.push(todo(format!("still a conflict: {}. Saved alone, it settles on the version here.", look.names(&r.held, 0))));

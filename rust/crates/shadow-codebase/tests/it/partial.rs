@@ -35,7 +35,10 @@ impl Side {
                 let ns = cb.get_ns(&r.result).await.unwrap();
                 Ok((r.ops, r.todos.into_iter().map(|t| format!("{} {}", t.name, t.error)).collect(), ns))
             }
-            Err(e) => Err(e.message()),
+            Err(e) => {
+                let users = e.detail.get("dependents").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+                Err(std::iter::once(e.message()).chain(users.map(str::to_string)).collect::<Vec<_>>().join("; "))
+            }
         }
     }
 
@@ -201,9 +204,7 @@ async fn partial_edits_of_rules_match_whole_ones() {
             Err(e) => e.lines().next().unwrap_or_default().to_string(),
         });
     }
-    let refused = "cannot delete: still referenced";
-    let of = |s: &str| s.split_once(". Replace").map_or(s, |(s, _)| s).to_string();
-    let same: Vec<String> = same.iter().map(|s| of(s)).collect();
+    let refused = "is still used, so nothing was deleted";
     assert_eq!(
         same,
         [
@@ -217,8 +218,8 @@ async fn partial_edits_of_rules_match_whole_ones() {
             "1 moved, 0 to do",
             "2 moved, 0 to do",
             "a rule of the table `invoices` names `people`, and does not fit its new type (line 1, col 1)",
-            &format!("{refused} (customerCount uses `people`; invoices uses `people`)"),
-            &format!("{refused} (once uses `plan`; points uses `plan`)"),
+            &format!("`people` {refused}; customerCount uses `people`; invoices uses `people`"),
+            &format!("`plan` {refused}; once uses `plan`; points uses `plan`"),
             "1 moved, 1 to do",
             "3 moved, 0 to do",
             "2 moved, 0 to do",

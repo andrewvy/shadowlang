@@ -242,3 +242,45 @@ fn a_file_with_nothing_to_save_is_said_in_a_word() {
     std::fs::write(w.join("b.shd"), "fn six(): Int { 6 }\n").unwrap();
     assert!(ok(w, &["save", "b.shd"]).ends_with("  + six\n"));
 }
+
+#[test]
+fn what_leaves_the_files_stays_on_the_branch_until_it_is_deleted() {
+    let old = "fn old.one(): Int { 1 }\n\nfn old.two(): Int { old.one() + 1 }\n\n/// About these.\ndoc old.all\n";
+    let dir = workspace(&[("old.shd", old)]);
+    let w = dir.path();
+    std::fs::create_dir(w.join("docs")).unwrap();
+    std::fs::write(w.join("docs/intro.md"), "# Hello\n").unwrap();
+    ok(w, &["save", "docs/intro.md", "old.shd", "app.shd"]);
+    // An app of one's own in the place of the first page, and two files less.
+    std::fs::write(w.join("app.shd"), "fn router(): Router { Router.routes([Route.get(\"/\", home)]) }\n\nfn home(): Html { <p>Mine</p> }\n").unwrap();
+    for file in ["old.shd", "docs/intro.md"] {
+        std::fs::remove_file(w.join(file)).unwrap();
+    }
+    let told = "  ! greet, greet.works are no longer in app.shd, and still on main
+    shadow delete greet greet.works removes them
+  ! docs/intro.md, old.shd are gone, and guide intro, old.one and 2 more are still on main
+    shadow delete docs/intro.md old.shd removes them, shadow pull --all brings them back
+";
+    let out = ok(w, &["save"]);
+    assert!(out.ends_with(&format!("\n  ~ home\n    used by router\n{told}")), "{out}");
+    assert_eq!(ok(w, &["save"]), "main has all of app.shd already\n");
+
+    let out = fails(w, &["delete", "old.one"]);
+    let says = "error[S0503]: `old.one` is still used, so nothing was deleted\n  = note: old.two uses `old.one`\nhelp: change `old.two` first, or delete it at the same time: `shadow delete old.one old.two`\n";
+    assert!(out.starts_with(says), "{out}");
+    assert!(fails(w, &["delete", "app.shd"]).starts_with("error: app.shd is still there\nhelp: `shadow delete app.shd` takes what it had off main once "));
+    assert!(fails(w, &["delete", "older.shd"]).starts_with("error[S0504]: older.shd was never saved to main here\n"));
+    let out = run_in(w, "docs", &["delete", "../old.shd", "intro.md"]);
+    let out = String::from_utf8(out.stdout).unwrap();
+    assert!(out.ends_with("\n  - old.one, old.two\n  - docs of old.all, guide intro\n") && out.lines().count() == 3, "{out}");
+    assert_eq!(ok(w, &["delete", "old.shd"]), "main has nothing of old.shd any more\n");
+
+    // For programs, and brought back.
+    std::fs::write(w.join("b.shd"), "fn b(): Int { 1 }\n").unwrap();
+    ok(w, &["save"]);
+    std::fs::remove_file(w.join("b.shd")).unwrap();
+    let data: serde_json::Value = serde_json::from_str(&ok(w, &["save", "--json"])).unwrap();
+    assert_eq!(data["gone"], serde_json::json!([{ "name": "b", "file": "b.shd" }]));
+    let out = ok(w, &["pull", "--all"]);
+    assert!(out.contains("\n  + b  ") && out.contains("\n  + greet, greet.works  "), "{out}");
+}

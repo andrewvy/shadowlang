@@ -19,7 +19,9 @@ fn title(): Text { Int.toText(count(["one"])) }
 impl World {
     async fn try_all(&mut self, from: &Folder, files: &[(&str, &str)], more: Options<'_>) -> Tried<Outcome> {
         let of = files.iter().map(|(path, text)| File { path, label: path, text, assets: &[], guide: path.strip_suffix(".md") });
-        save(&mut self.envs, &from.notes, &of.collect::<Vec<_>>(), &Options { author: &from.who, ..more }).await
+        let of: Vec<File> = of.collect();
+        from.write(&of);
+        save(&mut self.envs, &from.notes, &of, &Options { author: &from.who, ..more }).await
     }
 
     async fn all(&mut self, from: &Folder, files: &[(&str, &str)]) -> Outcome {

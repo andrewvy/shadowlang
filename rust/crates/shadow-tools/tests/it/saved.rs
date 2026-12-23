@@ -7,6 +7,7 @@ use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments};
 use shadow_store::{MemoryStore, ObjectStore};
 use shadow_tools::saved::{Became, Bring, Change, Draft, Edit, File, Notes, Options, Outcome, Pull, Pulling, Replace, draft, pull, save};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 pub const FILE: &str = r#"/// Greets.
@@ -28,6 +29,22 @@ pub struct World {
 pub struct Folder {
     pub who: String,
     pub notes: Notes,
+    at: PathBuf,
+}
+
+impl Folder {
+    /// These files are in it.
+    pub fn write(&self, files: &[File<'_>]) {
+        for f in files {
+            let at = self.at.join(f.path);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, f.text).unwrap();
+        }
+    }
+
+    pub fn remove(&self, path: &str) {
+        std::fs::remove_file(self.at.join(path)).unwrap();
+    }
 }
 
 pub async fn world() -> World {
@@ -42,13 +59,16 @@ pub type Tried<T> = Result<T, Box<ShadowError>>;
 
 impl World {
     pub fn folder(&self, who: &str) -> Folder {
-        Folder { who: format!("human:{who}"), notes: Notes::new(&self.dir.path().join(who), "") }
+        let at = self.dir.path().join(who);
+        std::fs::create_dir_all(at.join(".shadow")).unwrap();
+        Folder { who: format!("human:{who}"), notes: Notes::new(&at.join(".shadow"), ""), at }
     }
 
     async fn try_save(&mut self, from: &Folder, path: &str, text: &str, more: Options<'_>) -> Tried<Outcome> {
         let assets = [("logo.svg".to_string(), text.split("<!--").nth(1).unwrap_or_default().as_bytes().to_vec())];
         let assets = if text.contains("asset ") { &assets[..] } else { &[] };
         let file = File { path, label: path, text, assets, guide: path.strip_suffix(".md") };
+        from.write(&[file]);
         let o = Options { author: &from.who, ..more };
         save(&mut self.envs, &from.notes, &[file], &o).await
     }
