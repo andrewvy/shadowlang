@@ -70,8 +70,10 @@ fn file_in(dir: &Path, key: &str) -> PathBuf {
     key.split('/').fold(dir.to_path_buf(), |p, part| p.join(part))
 }
 
+/// The copy in a file. An empty one is none: no object is empty, but a machine that goes down can
+/// leave a file so, and older builds kept an answer that broke off.
 fn read_local(f: &Path) -> Option<String> {
-    std::fs::read_to_string(f).ok()
+    std::fs::read_to_string(f).ok().filter(|body| !body.is_empty())
 }
 
 fn write_local(f: &Path, body: &str) {

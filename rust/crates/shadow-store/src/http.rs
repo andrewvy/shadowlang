@@ -7,6 +7,9 @@
 //! `meta/format` is 2, `packs/index` and `packs/<name>` come from the pack endpoints, and
 //! `put_pack` sends a pack the Hub checks, stores and indexes. A Hub that says nothing gets
 //! exactly the calls it always got.
+//!
+//! An answer counts once it is there to its end. One that broke off, as when the Hub's machine is
+//! replaced while it answers, is no answer: what an object is taken to hold may be kept for good.
 
 pub use crate::encode_component;
 use crate::packed::{FORMAT, FORMAT_KEY, INDEX_KEY};
@@ -66,6 +69,50 @@ pub struct HubError {
     pub detail: serde_json::Map<String, Value>,
 }
 
+/// What a Hub answered.
+struct Answer {
+    status: u16,
+    headers: reqwest::header::HeaderMap,
+    /// An error: it broke off, and only the status is known.
+    body: Result<Vec<u8>>,
+    /// The call was sent more than once, so one before this may have done it already.
+    again: bool,
+}
+
+impl Answer {
+    fn ok(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).and_then(|v| v.to_str().ok())
+    }
+
+    fn retry_after(&self) -> Option<f64> {
+        self.header("retry-after").and_then(|v| v.parse().ok())
+    }
+
+    /// The object that a read got.
+    fn object(self) -> Result<StoredObject> {
+        let etag = self.header("etag").unwrap_or("").replace('"', "");
+        Ok(StoredObject { body: self.text()?, etag })
+    }
+
+    fn text(self) -> Result<String> {
+        Ok(String::from_utf8(self.body?).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+    }
+
+    /// The answer to `what`, or an error with what the Hub said went wrong.
+    fn done(self, what: &str) -> Result<Answer> {
+        if self.ok() {
+            return Ok(self);
+        }
+        let status = self.status;
+        let said = error_message(&self.text().unwrap_or_default());
+        Err(StoreError::Store(format!("{what}: HTTP {status} {said}").trim_end().to_string()))
+    }
+}
+
 impl HttpStore {
     /// Refuses plain HTTP except to loopback and Fly's private network (WireGuard), unless
     /// SHADOW_ALLOW_HTTP=1.
@@ -113,7 +160,8 @@ impl HttpStore {
         b
     }
 
-    async fn req(&self, method: reqwest::Method, path: &str, body: Option<Vec<u8>>, headers: &[(&str, String)]) -> Result<reqwest::Response> {
+    /// Send a call and read its answer. A read whose answer breaks off is sent again.
+    async fn req(&self, method: reqwest::Method, path: &str, body: Option<Vec<u8>>, headers: &[(&str, String)]) -> Result<Answer> {
         let mut attempt = 0;
         let mut slowed = 0;
         let r = loop {
@@ -132,14 +180,21 @@ impl HttpStore {
                         attempt += 1;
                         continue;
                     }
-                    return Err(StoreError::Store(format!("{} {path}: {e}", method)));
+                    return Err(StoreError::Store(format!("{method} {path}: {e}")));
                 }
             };
-            let status = r.status().as_u16();
+            let (status, headers) = (r.status().as_u16(), r.headers().clone());
+            let body = r.bytes().await.map(Vec::from).map_err(|e| StoreError::Store(format!("{method} {path}: the answer broke off: {e}")));
+            if body.is_err() && method == reqwest::Method::GET && attempt < 3 {
+                attempt += 1;
+                self.machine.lock().unwrap().take();
+                continue;
+            }
+            let r = Answer { status, headers, body, again: attempt > 0 };
             // Over the store's request rate (a Hub's limits): wait as long as it asks, a few times,
             // so a long install or publish slows down instead of failing halfway.
             if status == 429 && slowed < 6 {
-                let wait: f64 = r.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(1.0);
+                let wait = r.retry_after().unwrap_or(1.0);
                 if wait <= 10.0 {
                     slowed += 1;
                     tokio::time::sleep(Duration::from_secs_f64(wait.max(0.2))).await;
@@ -151,7 +206,7 @@ impl HttpStore {
                 if status == 502 && self.machine.lock().unwrap().take().is_some() {
                     continue;
                 }
-                let wait: f64 = r.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                let wait = r.retry_after().unwrap_or(0.0);
                 if status == 503 && wait > 0.0 && wait <= 2.0 {
                     tokio::time::sleep(Duration::from_secs_f64(wait)).await;
                     continue;
@@ -159,44 +214,29 @@ impl HttpStore {
             }
             break r;
         };
-        if let Some(m) = r.headers().get("shadow-machine").and_then(|v| v.to_str().ok())
+        if let Some(m) = r.header("shadow-machine")
             && !m.is_empty()
             && m.len() <= 64
             && m.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
         {
             *self.machine.lock().unwrap() = Some(m.to_string());
         }
-        let status = r.status().as_u16();
-        if status == 401 || status == 403 {
-            let t = r.text().await.unwrap_or_default();
-            let msg = error_message(&t);
-            return Err(if status == 401 { StoreError::Auth(msg) } else { StoreError::Guard(msg) });
+        if r.status == 401 || r.status == 403 {
+            let refused = if r.status == 401 { StoreError::Auth } else { StoreError::Guard };
+            return Err(refused(error_message(&r.text().unwrap_or_default())));
         }
         Ok(r)
     }
 
-    async fn text(r: reqwest::Response) -> String {
-        r.text().await.unwrap_or_default()
-    }
-
-    /// The answer to `what`, or an error with what the Hub said went wrong.
-    async fn done(what: &str, r: reqwest::Response) -> Result<reqwest::Response> {
-        let status = r.status();
-        if status.is_success() {
-            return Ok(r);
-        }
-        let said = error_message(&Self::text(r).await);
-        Err(StoreError::Store(format!("{what}: HTTP {} {said}", status.as_u16()).trim_end().to_string()))
+    /// `/v1/info` as the Hub answers it now.
+    async fn ask_info(&self) -> Result<Value> {
+        let r = self.req(reqwest::Method::GET, "/v1/info", None, &[]).await?.done("GET /v1/info")?;
+        serde_json::from_str(&r.text()?).map_err(|e| StoreError::Store(format!("GET /v1/info: not the answer of a Hub ({e})")))
     }
 
     /// `/v1/info` as the Hub answered it first.
     async fn info(&self) -> Result<&Value> {
-        self.info
-            .get_or_try_init(|| async {
-                let r = self.req(reqwest::Method::GET, "/v1/info", None, &[]).await?;
-                Ok::<Value, StoreError>(serde_json::from_str(&Self::text(r).await).unwrap_or(Value::Null))
-            })
-            .await
+        self.info.get_or_try_init(|| self.ask_info()).await
     }
 
     /// `GET /v1/packs/index`, conditional on the copy read last.
@@ -204,17 +244,35 @@ impl HttpStore {
         let last = self.index.lock().unwrap().clone();
         let cond: Vec<(&str, String)> = last.iter().map(|l| ("if-none-match", format!("\"{}\"", l.etag))).collect();
         let r = self.req(reqwest::Method::GET, "/v1/packs/index", None, &cond).await?;
-        match r.status().as_u16() {
+        match r.status {
             304 if last.is_some() => Ok(last),
             404 => Ok(None),
             _ => {
-                let r = Self::done(&format!("GET {INDEX_KEY}"), r).await?;
-                let etag = r.headers().get("etag").and_then(|v| v.to_str().ok()).unwrap_or("").replace('"', "");
-                let o = StoredObject { body: Self::text(r).await, etag };
+                let o = r.done(&format!("GET {INDEX_KEY}"))?.object()?;
                 *self.index.lock().unwrap() = Some(o.clone());
                 Ok(Some(o))
             }
         }
+    }
+
+    /// A conditional write. Returns the new tag, or None when the condition failed.
+    async fn write(&self, key: &str, body: &str, cond: (&str, String)) -> Result<Option<String>> {
+        let r = self.req(reqwest::Method::PUT, &format!("/v1/o/{}", enc_key(key)), Some(body.as_bytes().to_vec()), &[cond]).await?;
+        if r.status == 412 {
+            // Sent twice, the first may have gone in, and its answer got lost.
+            return if r.again { self.tag_if_it_holds(key, body).await } else { Ok(None) };
+        }
+        let r = r.done(&format!("PUT {key}"))?;
+        let tag = r.text().ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|j| j.get("etag").and_then(Value::as_str).map(str::to_string));
+        match tag {
+            Some(tag) => Ok(Some(tag)),
+            // It is written. If something else stands there by now, no tag is right for the next write.
+            None => Ok(Some(self.tag_if_it_holds(key, body).await?.unwrap_or_default())),
+        }
+    }
+
+    async fn tag_if_it_holds(&self, key: &str, body: &str) -> Result<Option<String>> {
+        Ok(self.get(key).await?.filter(|now| now.body == body).map(|now| now.etag))
     }
 
     /// Have the Hub change an environment. Err(Ok(HubError)) when the Hub refused with a code.
@@ -241,10 +299,10 @@ impl HttpStore {
     ) -> std::result::Result<Value, std::result::Result<HubError, StoreError>> {
         let headers: Vec<(&str, String)> = body.iter().map(|_| ("content-type", "application/json".into())).collect();
         let r = self.req(method, path, body.map(|b| b.to_string().into_bytes()), &headers).await.map_err(Err)?;
-        let status = r.status();
-        let t = Self::text(r).await;
+        let (status, ok) = (r.status, r.ok());
+        let t = r.text().map_err(Err)?;
         let j: Option<Value> = serde_json::from_str(&t).ok();
-        if !status.is_success() {
+        if !ok {
             let e = j.as_ref().and_then(|j| j.get("error"));
             return Err(Ok(HubError {
                 code: e.and_then(|e| e.get("code")).and_then(Value::as_str).unwrap_or("store").to_string(),
@@ -252,7 +310,7 @@ impl HttpStore {
                     .and_then(|e| e.get("message"))
                     .and_then(Value::as_str)
                     .map(str::to_string)
-                    .unwrap_or_else(|| format!("{what}: HTTP {} {}", status.as_u16(), begins(&t))),
+                    .unwrap_or_else(|| format!("{what}: HTTP {status} {}", begins(&t))),
                 detail: e.and_then(|e| e.get("detail")).and_then(Value::as_object).cloned().unwrap_or_default(),
             }));
         }
@@ -261,8 +319,7 @@ impl HttpStore {
 
     async fn link(&self, body: Value) -> Result<String> {
         let r = self.req(reqwest::Method::POST, "/v1/link", Some(body.to_string().into_bytes()), &[("content-type", "application/json".into())]).await?;
-        let r = Self::done("could not get a link", r).await?;
-        serde_json::from_str::<Value>(&Self::text(r).await)
+        serde_json::from_str::<Value>(&r.done("could not get a link")?.text()?)
             .ok()
             .and_then(|j| j.get("url").and_then(Value::as_str).map(str::to_string))
             .ok_or_else(|| StoreError::Store("the Hub sent no link".into()))
@@ -355,21 +412,14 @@ impl ObjectStore for HttpStore {
         let says = self.says.get().filter(|_| key.starts_with("refs/env/")).and_then(|f| f());
         let says: Vec<_> = says.into_iter().map(|s| (SERVING, s)).collect();
         let r = self.req(reqwest::Method::GET, &format!("/v1/o/{}", enc_key(key)), None, &says).await?;
-        if r.status().as_u16() == 404 {
+        if r.status == 404 {
             return Ok(None);
         }
-        let r = Self::done(&format!("GET {key}"), r).await?;
-        let etag = r.headers().get("etag").and_then(|v| v.to_str().ok()).unwrap_or("").replace('"', "");
-        Ok(Some(StoredObject { body: Self::text(r).await, etag }))
+        Ok(Some(r.done(&format!("GET {key}"))?.object()?))
     }
 
     async fn put_if_absent(&self, key: &str, body: &str) -> Result<bool> {
-        let r = self.req(reqwest::Method::PUT, &format!("/v1/o/{}", enc_key(key)), Some(body.as_bytes().to_vec()), &[("if-none-match", "*".into())]).await?;
-        if r.status().as_u16() == 412 {
-            return Ok(false);
-        }
-        Self::done(&format!("PUT {key}"), r).await?;
-        Ok(true)
+        Ok(self.write(key, body, ("if-none-match", "*".into())).await?.is_some())
     }
 
     async fn put_if_match(&self, key: &str, body: &str, etag: Option<&str>) -> Result<Option<String>> {
@@ -377,18 +427,13 @@ impl ObjectStore for HttpStore {
             None => ("if-none-match", "*".to_string()),
             Some(e) => ("if-match", format!("\"{e}\"")),
         };
-        let r = self.req(reqwest::Method::PUT, &format!("/v1/o/{}", enc_key(key)), Some(body.as_bytes().to_vec()), &[cond]).await?;
-        if r.status().as_u16() == 412 {
-            return Ok(None);
-        }
-        let t = Self::text(Self::done(&format!("PUT {key}"), r).await?).await;
-        Ok(serde_json::from_str::<Value>(&t).ok().and_then(|j| j.get("etag").and_then(Value::as_str).map(str::to_string)))
+        self.write(key, body, cond).await
     }
 
     async fn list(&self, prefix: &str) -> Result<Vec<String>> {
         let r = self.req(reqwest::Method::GET, &format!("/v1/list?prefix={}", encode_component(prefix)), None, &[]).await?;
-        let r = Self::done(&format!("LIST {prefix}"), r).await?;
-        serde_json::from_str(&Self::text(r).await).map_err(|e| StoreError::Store(format!("LIST {prefix}: {e}")))
+        let r = r.done(&format!("LIST {prefix}"))?;
+        serde_json::from_str(&r.text()?).map_err(|e| StoreError::Store(format!("LIST {prefix}: {e}")))
     }
 
     /// Packs and dictionaries, from the pack endpoints of a Hub that offers them.
@@ -401,12 +446,10 @@ impl ObjectStore for HttpStore {
             _ => return Err(StoreError::Store(format!("{key}: this Hub serves only text objects"))),
         };
         let r = self.req(reqwest::Method::GET, &path, None, &[]).await?;
-        if r.status().as_u16() == 404 {
+        if r.status == 404 {
             return Ok(None);
         }
-        let r = Self::done(&format!("GET {key}"), r).await?;
-        let b = r.bytes().await.map_err(|e| StoreError::Store(format!("GET {key}: {e}")))?;
-        Ok(Some(b.to_vec()))
+        Ok(Some(r.done(&format!("GET {key}"))?.body?))
     }
 
     async fn pack_support(&self) -> Result<Option<PackSupport>> {
@@ -417,13 +460,11 @@ impl ObjectStore for HttpStore {
     /// `POST /v1/packs`: the Hub checks the pack, stores it and lists it in its index.
     async fn put_pack(&self, pack: &[u8]) -> Result<PackAccepted> {
         let r = self.req(reqwest::Method::POST, "/v1/packs", Some(pack.to_vec()), &[("content-type", "application/octet-stream".into())]).await?;
-        let r = Self::done("pack upload", r).await?;
-        serde_json::from_str(&Self::text(r).await).map_err(|e| StoreError::Store(format!("pack upload: bad answer ({e})")))
+        serde_json::from_str(&r.done("pack upload")?.text()?).map_err(|e| StoreError::Store(format!("pack upload: bad answer ({e})")))
     }
 
     async fn describe(&self) -> Result<StoreInfo> {
-        let r = self.req(reqwest::Method::GET, "/v1/info", None, &[]).await?;
-        let j: Value = serde_json::from_str(&Self::text(r).await).unwrap_or(Value::Null);
+        let j = self.ask_info().await?;
         let _ = self.info.set(j.clone());
         let s = |k: &str| j.get(k).and_then(Value::as_str).map(str::to_string);
         Ok(StoreInfo {
@@ -456,8 +497,7 @@ impl ObjectStore for HttpStore {
                     &[("content-type", "application/json".into())],
                 )
                 .await?;
-            let r = Self::done("batch write", r).await?;
-            let written = serde_json::from_str::<Value>(&Self::text(r).await)
+            let written = serde_json::from_str::<Value>(&r.done("batch write")?.text()?)
                 .ok()
                 .and_then(|j| j.get("written").and_then(Value::as_array).cloned())
                 .ok_or_else(|| StoreError::Store("batch write: bad answer".into()))?;
@@ -469,10 +509,10 @@ impl ObjectStore for HttpStore {
     /// Garbage collection only; the Hub allows it for app data and write or admin tokens.
     async fn delete(&self, key: &str) -> Result<bool> {
         let r = self.req(reqwest::Method::DELETE, &format!("/v1/o/{}", enc_key(key)), None, &[]).await?;
-        if r.status().as_u16() == 404 {
+        if r.status == 404 {
             return Ok(false);
         }
-        Self::done(&format!("DELETE {key}"), r).await?;
+        r.done(&format!("DELETE {key}"))?;
         Ok(true)
     }
 }
