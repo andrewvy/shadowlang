@@ -103,29 +103,25 @@ pub struct Outcome {
 type Left = (usize, Change, At);
 
 /// An edit with this text of a file.
-fn request(file: &File<'_>, text: String) -> EditRequest {
+fn request(file: &File<'_>, text: String, lints: &LintConfig) -> EditRequest {
+    let edit = EditRequest { lints: Some(lints.clone()), ..Default::default() };
     match file.guide {
-        Some(guide) => EditRequest { guides: [(guide.to_string(), text)].into_iter().collect(), ..Default::default() },
-        None => EditRequest { source: Some(text), assets: file.assets.to_vec(), ..Default::default() },
+        Some(guide) => EditRequest { guides: [(guide.to_string(), text)].into_iter().collect(), ..edit },
+        None => EditRequest { source: Some(text), assets: file.assets.to_vec(), ..edit },
     }
 }
 
 /// Save a file to a branch: what it changed, and nothing of what somebody else did since.
 pub async fn save(envs: &mut Environments, notes: &Notes, file: File<'_>, o: &Options<'_>) -> Result<Outcome> {
-    let asked = |req: EditRequest| EditRequest { author: o.author.into(), intent: o.intent.into(), lints: Some(o.lints.clone()), ..req };
+    let asked = |req: EditRequest| EditRequest { author: o.author.into(), intent: o.intent.into(), ..req };
     for tries in 0.. {
         let Some(mut b) = beside(&mut *envs, notes, file, o.branch, o.base).await? else {
             // The edit says why.
-            let edit = envs.cb.edit(o.branch, &asked(request(&file, file.text.into()))).await?;
+            let edit = envs.cb.edit(o.branch, &asked(request(&file, file.text.into(), &o.lints))).await?;
             return Ok(Outcome { edit, left: vec![], back: None, replaced: vec![], gone: vec![] });
         };
         let (left, replaced) = if b.undisturbed() { (vec![], vec![]) } else { b.sort_out(o).await? };
-        let mut req = asked(b.without(&left));
-        req.base = Some(b.now.ns.clone());
-        if let Some(lints) = req.lints.as_mut().filter(|_| !left.is_empty()) {
-            // What is left out may be all that uses a name from the top of the file.
-            lints.levels.get_or_insert_default().insert("unused_import".into(), Level::Allow);
-        }
+        let req = EditRequest { base: Some(b.now.ns.clone()), ..asked(b.without(&left, &o.lints)) };
         let done = b.envs.cb.edit(o.branch, &req).await;
         let gone = if let Ok(edit) = &done { b.remember(edit, &left).await } else { vec![] };
         let left: Vec<Change> = left.into_iter().map(|(_, c, _)| c).collect();
@@ -179,15 +175,18 @@ impl Beside<'_> {
     }
 
     /// The file as an edit, without these parts of it.
-    fn without(&self, left: &[Left]) -> EditRequest {
+    fn without(&self, left: &[Left], lints: &LintConfig) -> EditRequest {
         if left.is_empty() {
-            return request(&self.file, self.file.text.into());
+            return request(&self.file, self.file.text.into(), lints);
         }
         if self.file.guide.is_some() {
             return EditRequest::default();
         }
+        // What is left out may be all that uses a name from the top of the file.
+        let mut lints = lints.clone();
+        lints.levels.get_or_insert_default().insert("unused_import".into(), Level::Allow);
         let places: Vec<Range<usize>> = left.iter().map(|(i, ..)| self.parts[*i].place.clone()).collect();
-        request(&self.file, blank(self.file.text, &places))
+        request(&self.file, blank(self.file.text, &places), &lints)
     }
 
     /// What both changed, each at its place, with who did it on the branch and what that has now;
@@ -300,6 +299,43 @@ impl Beside<'_> {
 
 fn indent(text: &str) -> String {
     text.lines().map(|l| if l.is_empty() { String::new() } else { format!("      {l}") }).collect::<Vec<_>>().join("\n")
+}
+
+// ---------- drafts ----------
+
+/// A file as it would be on a branch, for whoever tries it out before saving it.
+pub struct Draft {
+    /// What it changes there. None: the branch has all of it.
+    pub edit: Option<EditRequest>,
+    /// What the file has as it was on the branch before. The draft has it as it is there now.
+    pub left: Vec<Change>,
+    /// What both changed. The draft has it as it is in the file.
+    pub both: Vec<Change>,
+    /// What the file says for each of its definitions, in short, to tell which ones change.
+    pub says: IndexMap<String, String>,
+}
+
+/// What a file changes on a branch, which [`save`] would refuse where others changed the same.
+/// It says what is wrong with the file only when that is made.
+pub async fn draft(envs: &mut Environments, notes: &Notes, file: File<'_>, branch: &str, me: &str, lints: &LintConfig) -> Result<Draft> {
+    let Some(mut b) = beside(envs, notes, file, branch, None).await? else {
+        return Ok(Draft { edit: Some(request(&file, file.text.into(), lints)), left: vec![], both: vec![], says: IndexMap::new() });
+    };
+    let says = b.parts.iter().map(|p| (p.key(), p.digest.clone())).collect();
+    if b.as_saved() {
+        return Ok(Draft { edit: None, left: vec![], both: vec![], says });
+    }
+    let (mut left, mut both): (Vec<Left>, _) = (vec![], vec![]);
+    for (i, whose) in b.verdicts(me).await?.0.into_iter().enumerate() {
+        match whose {
+            Verdict::Ours => {}
+            Verdict::Theirs(change, at) | Verdict::Older(change, at) => left.push((i, change, at)),
+            Verdict::Both(change, _) => both.push(change),
+        }
+    }
+    let kept: Vec<usize> = (0..b.parts.len()).filter(|i| !left.iter().any(|(l, ..)| l == i)).collect();
+    let edit = if b.differs(&kept).await? { Some(b.without(&left, lints)) } else { None };
+    Ok(Draft { edit, left: left.into_iter().map(|(_, c, _)| c).collect(), both, says })
 }
 
 // ---------- pulling ----------

@@ -1001,7 +1001,8 @@ impl SqlTables {
             return Ok(vec![did("created", None, None)]);
         };
         let layout = self.layout(d)?;
-        if cur.layout.key.kind != layout.key.kind {
+        let rekeyed = cur.layout.key.kind != layout.key.kind;
+        if rekeyed && self.count(c, &d.name, Expr::True)? > 0 {
             return Err(migration_err(
                 format!(
                     "table {} has {} keys, and this version uses {} keys; a table's key type cannot change",
@@ -1013,14 +1014,14 @@ impl SqlTables {
             ));
         }
         self.record_edges(c, d)?;
-        if cur.shape == tag && cur.layout.writes_as(&layout) {
+        if !rekeyed && cur.shape == tag && cur.layout.writes_as(&layout) {
             if cur.def != h {
                 // same shape, new declaration (another migration added)
                 self.set_held(c, &Held { def: h.into(), ..(*cur).clone() })?;
             }
             return Ok(vec![did("kept", None, None)]);
         }
-        if cur.shape == tag {
+        if !rekeyed && cur.shape == tag {
             // An earlier build wrote these rows with other columns.
             let same = Step { shape: tag.clone(), row_type: d.row.clone(), layout, there: vec![], back: Some(vec![]), left: None };
             let (next, step) = self.rewrite(c, &cur, same, false)?;
@@ -1031,8 +1032,8 @@ impl SqlTables {
         let mut own = table_edges(self.defs.as_ref(), d);
         let mut edges = own.clone();
         edges.extend(self.stored_edges(c, &d.name)?);
-        let mut way = self.way(&cur, &edges, d, &tag)?;
-        if way.is_none() {
+        let mut way = if rekeyed { None } else { self.way(&cur, &edges, d, &tag)? };
+        if way.is_none() && !rekeyed {
             let grown = self.grown(&cur, &d.row);
             self.record(c, &d.name, &grown)?;
             own.extend(grown.clone());
@@ -1627,6 +1628,20 @@ impl SqlTables {
     /// The version that the tables were made for last.
     pub fn version(&self) -> Result<Option<String>, Error> {
         meta(&mut self.reader()?, "version")
+    }
+
+    /// The rows in each table, counted up to `most`.
+    pub fn rows_up_to(&self, most: usize) -> Result<BTreeMap<String, usize>, Error> {
+        let mut c = self.reader()?;
+        let mut out = BTreeMap::new();
+        for r in rows(&mut c, select("_shadow_tables", strs(&["name"]), Expr::True, vec![]))? {
+            let table = text(r.get("name"));
+            let Some(held) = self.held(&mut c, &table)? else { continue };
+            let columns = vec![held.layout.key.name.clone()];
+            let some = Stmt::Select { table: table.clone(), columns, cond: Expr::True, order: vec![], limit: Some(most as i64), offset: 0 };
+            out.insert(table, rows(&mut c, some)?.len());
+        }
+        Ok(out)
     }
 
     /// What the database holds, as the store learns it (data/<env>/sql/state).

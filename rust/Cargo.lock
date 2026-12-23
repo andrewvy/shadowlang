@@ -2714,6 +2714,7 @@ dependencies = [
 name = "shadow-cli"
 version = "0.6.0"
 dependencies = [
+ "async-trait",
  "base64 0.22.1",
  "hex",
  "hmac",

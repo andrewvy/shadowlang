@@ -76,6 +76,7 @@ const COMMANDS: &[(&str, &[&str])] = &[
     ("promote", &["from", "to", "grant", "one-way", "drop-pending", "approve-as", "notify", "data", "db"]),
     ("forward", &["to", "grant", "one-way", "drop-pending", "approve-as", "notify", "data", "db"]),
     ("rollback", &["to", "notify", "data", "db"]),
+    ("dev", &["port", "host", "config", "db", "empty", "grant"]),
     (
         "serve",
         &[
