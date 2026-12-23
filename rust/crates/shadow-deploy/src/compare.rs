@@ -16,7 +16,7 @@ use futures::future::join_all;
 use indexmap::IndexSet;
 use serde::{Serialize, Serializer};
 use serde_json::json;
-use shadow_codebase::{Change, Codebase, Kind, Move, Naming, NsMap, PatchObj, PatchOp, Tests};
+use shadow_codebase::{Change, Codebase, Kind, Move, Naming, NsMap, PatchObj, PatchOp, Tests, is_store_err};
 use shadow_core::ast::{Def, LibDef};
 use shadow_core::hash_of;
 use shadow_lang::mark::{Mark, Piece, is_builtin, marked};
@@ -121,28 +121,29 @@ impl Wrote {
     }
 
     /// A patch: the changes it brought in, when it merged some, else its own ops. What it only
-    /// moved to follow them is left out.
-    pub async fn patch(cb: &Codebase, id: &str, p: &PatchObj) -> Wrote {
+    /// moved to follow them is left out. Its own ops count too if one of the changes can't be read:
+    /// what that one wrote would look as if it only followed.
+    pub async fn patch(cb: &Codebase, id: &str, p: &PatchObj) -> Result<Wrote> {
         let mut w = Wrote { id: id.into(), ..Default::default() };
         let added: Vec<&String> = p.set.iter().flat_map(|s| &s.added).collect();
+        let mut complete = true;
         for some in added.chunks(PARALLEL_READS) {
-            for c in join_all(some.iter().map(|c| cb.get_change(c))).await.iter().flatten() {
-                w.moves(c.told());
+            for c in join_all(some.iter().map(|c| cb.get_change(c))).await {
+                match readable(c)? {
+                    Some(c) => w.moves(c.told()),
+                    None => complete = false,
+                }
             }
         }
-        if w.names.is_empty() && w.lists.is_empty() {
-            let own = p.ops.iter().filter(|op| !matches!(op, PatchOp::Propagate { .. }));
-            w.names = own.flat_map(|op| op.names()).map(str::to_string).collect();
-            w.renames = p
-                .ops
-                .iter()
-                .filter_map(|op| match op {
-                    PatchOp::Rename { from, to, .. } => Some((from.clone(), to.clone())),
-                    _ => None,
-                })
-                .collect();
+        if !complete || w.names.is_empty() && w.lists.is_empty() {
+            for op in p.ops.iter().filter(|op| !matches!(op, PatchOp::Propagate { .. })) {
+                w.names.extend(op.names().into_iter().map(str::to_string));
+                if let PatchOp::Rename { from, to, .. } = op {
+                    w.renames.push((from.clone(), to.clone()));
+                }
+            }
         }
-        w
+        Ok(w)
     }
 }
 
@@ -300,12 +301,12 @@ impl Comparison {
     /// known, every name that differs counts as written (`read` still tells the ones that only
     /// follow, by their source). Each part of a review's page asks for it again, so it stays in
     /// memory.
-    pub async fn new(cb: &mut Codebase, before: NsMap, after: NsMap, wrote: &[Wrote]) -> Comparison {
+    pub async fn new(cb: &mut Codebase, before: NsMap, after: NsMap, wrote: &[Wrote]) -> Result<Comparison> {
         let key = hash_of(&json!([before.digest(), after.digest(), wrote]));
         if let Some(known) = cb.known::<Comparison>(&key) {
-            return Comparison::clone(&known);
+            return Ok(Comparison::clone(&known));
         }
-        let loaded = [cb.load_ns(&before).await, cb.load_ns(&after).await];
+        let loaded = [readable(cb.load_ns(&before).await)?, readable(cb.load_ns(&after).await)?];
         let (was, is) = (cb.opaque_types(&before), cb.opaque_types(&after));
         let mut by: HashMap<String, Vec<String>> = HashMap::new();
         let mut order: HashMap<&String, usize> = HashMap::new();
@@ -322,8 +323,8 @@ impl Comparison {
         }
         // Code that only calls things by other names now keeps its hash, and so does a type that
         // others may look inside: their text changed all the same.
-        let relisted = cb.relisted(&before, &after).await;
-        let complete = relisted.is_ok() && loaded.iter().all(|l| l.is_ok());
+        let relisted = readable(cb.relisted(&before, &after).await)?;
+        let complete = relisted.is_some() && loaded.iter().all(Option::is_some);
         let relisted: HashSet<String> = relisted.unwrap_or_default().into_iter().collect();
         let named = [cb.naming(&before), cb.naming(&after)];
         let mut same_hash: HashSet<String> = HashSet::new();
@@ -358,7 +359,7 @@ impl Comparison {
         if complete {
             cb.remember(&key, Arc::new(new.clone()), bytes);
         }
-        new
+        Ok(new)
     }
 
     /// This is only the last part of `whole`: what changed since someone read it. Who reads the
@@ -387,8 +388,8 @@ impl Comparison {
     }
 
     /// These names with their sources compared, and which tests reach each.
-    pub async fn read<S: AsRef<str>>(&self, cb: &mut Codebase, names: &[S]) -> Vec<NameChange> {
-        let data = self.data(cb, names.iter().map(|n| n.as_ref())).await.unwrap_or_default();
+    pub async fn read<S: AsRef<str>>(&self, cb: &mut Codebase, names: &[S]) -> Result<Vec<NameChange>> {
+        let data = readable(self.data(cb, names.iter().map(|n| n.as_ref())).await)?.unwrap_or_default();
         self.read_with(cb, names, data.uses).await
     }
 
@@ -402,22 +403,22 @@ impl Comparison {
 
     /// The names that an outline lists, read, and what is new in what all of the code does with
     /// data. It stays in memory too, unless some of it couldn't be read.
-    async fn overview(&self, cb: &mut Codebase) -> Arc<Overview> {
+    async fn overview(&self, cb: &mut Codebase) -> Result<Arc<Overview>> {
         if let Some(known) = self.known_overview(cb) {
-            return known;
+            return Ok(known);
         }
         let some = &self.written[..self.written.len().min(MAX_OUTLINE)];
         // One that nobody edited can do something new with data too: through a library's new version.
-        let data = self.data(cb, some.iter().chain(&self.follows).map(String::as_str)).await;
-        let key = self.key.as_ref().filter(|_| data.is_ok());
+        let data = readable(self.data(cb, some.iter().chain(&self.follows).map(String::as_str)).await)?;
+        let key = self.key.as_ref().filter(|_| data.is_some());
         let Compared { uses, news } = data.unwrap_or_default();
-        let mut names = self.read_with(cb, some, uses).await;
+        let mut names = self.read_with(cb, some, uses).await?;
         mark_alike(&mut names);
         let read = Arc::new(Overview { names, news });
         if let Some(key) = key {
             cb.remember(&overview_of(key), read.clone(), read.bytes());
         }
-        read
+        Ok(read)
     }
 
     fn known_overview(&self, cb: &Codebase) -> Option<Arc<Overview>> {
@@ -436,15 +437,15 @@ impl Comparison {
         ids.into_iter()
     }
 
-    async fn read_with<S: AsRef<str>>(&self, cb: &mut Codebase, names: &[S], mut data: HashMap<String, [Option<DataUse>; 2]>) -> Vec<NameChange> {
+    async fn read_with<S: AsRef<str>>(&self, cb: &mut Codebase, names: &[S], mut data: HashMap<String, [Option<DataUse>; 2]>) -> Result<Vec<NameChange>> {
         let (before, after) = (&self.before, &self.after);
         // Functions only: a type is reached through them.
         let targets: HashSet<String> =
             names.iter().filter_map(|n| after.get(n.as_ref())).filter(|h| matches!(cb.kind_of(h), Some(Kind::Fn | Kind::Impl) | None)).cloned().collect();
-        let reaching = cb.tests_reaching(after, &targets).await.unwrap_or_default();
+        let reaching = readable(cb.tests_reaching(after, &targets).await)?.unwrap_or_default();
         // A review can have thousands of names, so what takes a whole version is done once.
         for ns in [before, after].into_iter().chain(self.whole.as_deref().map(|w| &w.before)) {
-            let _ = cb.load_ns(ns).await;
+            readable(cb.load_ns(ns).await)?;
         }
         let cb = &*cb;
         let (was, is) = (cb.naming(before), cb.naming(after));
@@ -504,15 +505,15 @@ impl Comparison {
                 name,
             });
         }
-        out
+        Ok(out)
     }
 
     /// Every name the changes wrote, in the order a review shows them (`Overview::shown`), with what
     /// to know about each. They carry their code as long as it fits in `room` rows; one too long for
     /// what is left goes without. `width`: how many characters a row holds, when lines wrap where
     /// they are shown. `change`: only the names that this change wrote.
-    pub async fn outline(&self, cb: &mut Codebase, room: usize, width: Option<usize>, change: Option<&str>) -> Outline {
-        let read = self.overview(cb).await;
+    pub async fn outline(&self, cb: &mut Codebase, room: usize, width: Option<usize>, change: Option<&str>) -> Result<Outline> {
+        let read = self.overview(cb).await?;
         let mut left = room;
         let entry = |(n, spot): (&NameChange, Spot)| {
             let mut x = Entry { like: n.like.clone(), spot: Some(spot), ..Entry::of(n, width) };
@@ -528,41 +529,41 @@ impl Comparison {
         if let Some(c) = change {
             let all = read.names.iter().filter(|n| !n.derived).count() + more.len();
             let more_names = more.iter().filter(|n| self.written_by(n).any(|id| id == c)).count();
-            return Outline { names, more_names, data, all: Some(all), ..Outline::default() };
+            return Ok(Outline { names, more_names, data, all: Some(all), ..Outline::default() });
         }
         let same = read.names.iter().filter(|n| n.derived).map(|n| &n.name);
         let mut follows: Vec<String> = self.follows.iter().chain(same).cloned().collect();
         follows.sort_by(|a, b| shadow_core::hash::utf16_cmp(a, b));
-        Outline { names, follows, more_names: more.len(), data, ..Outline::default() }
+        Ok(Outline { names, follows, more_names: more.len(), data, ..Outline::default() })
     }
 
     /// Where the review shows each name of its outline. `change`: in the review of what this change
     /// wrote; the names it didn't write have their place in the review of all (`whole`).
-    pub async fn places(&self, cb: &mut Codebase, change: Option<&str>) -> HashMap<String, Spot> {
-        let read = self.overview(cb).await;
+    pub async fn places(&self, cb: &mut Codebase, change: Option<&str>) -> Result<HashMap<String, Spot>> {
+        let read = self.overview(cb).await?;
         let named = |(n, spot): (&NameChange, Spot)| (n.name.clone(), spot);
         let mut places: HashMap<String, Spot> = read.shown(None).into_iter().map(named).collect();
         if change.is_some() {
             places.values_mut().for_each(|s| s.whole = true);
             places.extend(read.shown(change).into_iter().map(named));
         }
-        places
+        Ok(places)
     }
 
     /// These names with their code; ones that don't differ are left out.
-    pub async fn entries(&self, cb: &mut Codebase, names: &[&str]) -> Vec<Entry> {
+    pub async fn entries(&self, cb: &mut Codebase, names: &[&str]) -> Result<Vec<Entry>> {
         let names: Vec<&str> = names.iter().copied().filter(|n| self.has(n)).collect();
         // Whoever opens one of them has the outline, so most were read for that.
         let overview = self.known_overview(cb);
         let mut read: HashMap<&str, &NameChange> = overview.iter().flat_map(|o| &o.names).map(|n| (n.name.as_str(), n)).collect();
         let others: Vec<&str> = names.iter().copied().filter(|n| !read.contains_key(n)).collect();
-        let others = if others.is_empty() { vec![] } else { self.read(cb, &others).await };
+        let others = if others.is_empty() { vec![] } else { self.read(cb, &others).await? };
         read.extend(others.iter().map(|n| (n.name.as_str(), n)));
         let entry = |n: &NameChange| {
             let tested_by = n.tested_by.names().take(MAX_TESTS).map(str::to_string).collect();
             Entry { code: Some(self.code(n)), tested_by, ..Entry::of(n, None) }
         };
-        names.iter().filter_map(|n| read.get(n)).map(|n| entry(n)).collect()
+        Ok(names.iter().filter_map(|n| read.get(n)).map(|n| entry(n)).collect())
     }
 
     /// A name's lines as shown: numbered, marked, and folded where nothing changed.
@@ -573,6 +574,16 @@ impl Comparison {
             marked(&text.join("\n"), &known)
         };
         stretches(&n.lines, side("-", &self.before), side("+", &self.after))
+    }
+}
+
+/// What was read. None: some of the code can't be read, and a review shows the rest of it. If the
+/// store gave no answer there is no review, as nobody would see what is missing in it.
+fn readable<T>(read: Result<T>) -> Result<Option<T>> {
+    match read {
+        Ok(read) => Ok(Some(read)),
+        Err(e) if is_store_err(&e) => Err(e),
+        Err(_) => Ok(None),
     }
 }
 
@@ -1025,8 +1036,8 @@ mod tests {
         }
         let wrote = |id: &str| [Wrote { id: id.into(), names: vec!["price".into()], ..Default::default() }];
         let read = async |cb: &mut Codebase, from: usize, to: usize, by: &str| {
-            let c = Comparison::new(cb, versions[from].clone(), versions[to].clone(), &wrote(by)).await;
-            c.overview(cb).await
+            let c = Comparison::new(cb, versions[from].clone(), versions[to].clone(), &wrote(by)).await.unwrap();
+            c.overview(cb).await.unwrap()
         };
         let first = read(&mut cb, 0, 1, "a").await;
         assert!(Arc::ptr_eq(&first, &read(&mut cb, 0, 1, "a").await));
@@ -1036,11 +1047,12 @@ mod tests {
         }
         // What changed since a revision is another review than the whole.
         let part = async |cb: &mut Codebase, was: usize| {
-            let whole = Comparison::new(cb, versions[was].clone(), versions[1].clone(), &wrote("a")).await;
-            Comparison::new(cb, versions[2].clone(), versions[1].clone(), &wrote("a")).await.part_of(whole)
+            let whole = Comparison::new(cb, versions[was].clone(), versions[1].clone(), &wrote("a")).await.unwrap();
+            let since = Comparison::new(cb, versions[2].clone(), versions[1].clone(), &wrote("a")).await.unwrap().part_of(whole);
+            since.overview(cb).await.unwrap()
         };
-        let since = part(&mut cb, 0).await.overview(&mut cb).await;
-        assert!(Arc::ptr_eq(&since, &part(&mut cb, 0).await.overview(&mut cb).await));
-        assert!(!Arc::ptr_eq(&since, &read(&mut cb, 2, 1, "a").await) && !Arc::ptr_eq(&since, &part(&mut cb, 2).await.overview(&mut cb).await));
+        let since = part(&mut cb, 0).await;
+        assert!(Arc::ptr_eq(&since, &part(&mut cb, 0).await));
+        assert!(!Arc::ptr_eq(&since, &read(&mut cb, 2, 1, "a").await) && !Arc::ptr_eq(&since, &part(&mut cb, 2).await));
     }
 }

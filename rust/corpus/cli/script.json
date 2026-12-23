@@ -86,12 +86,12 @@
   },
   {
     "code": 0,
-    "stdout": "promote prod: (empty) -> #7390cde14a\n  tests: 2/2 pass (0 run, 2 cached by hash)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Log}  (+Db +Log)\n  effects GET /users/:id: {Db}  (+Db)\n  effects GET /users: {Db}  (+Db)\n  routes: +GET /hello/:name, +POST /users/:id, +GET /users/:id, +GET /users\n",
+    "stdout": "✓ soaring-cloud 7390cd can go to prod\n  + users API\n  + Add shadowlang/std 0.1.0\n\n  + GET /hello/:name\n  + POST /users/:id  writes the key-value store; uses Log\n  + GET /users/:id   reads the key-value store\n  + GET /users       reads the key-value store\n  both tests pass\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "promote prod: (empty) -> #7390cde14a\n  tests: 2/2 pass (0 run, 2 cached by hash)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Log}  (+Db +Log)\n    writes the key-value store\n  effects GET /users/:id: {Db}  (+Db)\n    reads the key-value store\n  effects GET /users: {Db}  (+Db)\n    reads the key-value store\n  routes: +GET /hello/:name, +POST /users/:id, +GET /users/:id, +GET /users\n✓ prod is now soaring-cloud 7390cd\n",
+    "stdout": "✓ prod is now soaring-cloud 7390cd\n  + users API\n  + Add shadowlang/std 0.1.0\n\n  + GET /hello/:name\n  + POST /users/:id  writes the key-value store; uses Log\n  + GET /users/:id   reads the key-value store\n  + GET /users       reads the key-value store\n  both tests pass\n",
     "stderr": ""
   },
   {
@@ -141,7 +141,7 @@
   },
   {
     "code": 0,
-    "stdout": "promote prod: #7390cde14a -> #41b2491f89\n  tests: 2/2 pass (0 run, 2 cached by hash)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Log}\n  effects GET /users/:id: {Db}\n  effects GET /users: {Db}\n✓ prod is now keen-hill 41b249\n",
+    "stdout": "✓ prod is now keen-hill 41b249\n  + Merge feature: warmer hello\n  + Rename greet to text.greet\n  ~ GET /hello/:name runs changed code\n  both tests pass\n",
     "stderr": ""
   },
   {
@@ -176,7 +176,7 @@
   },
   {
     "code": 0,
-    "stdout": "promote prod: #7390cde14a -> #41b2491f89\n  tests: 2/2 pass (0 run, 2 cached by hash)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Log}\n  effects GET /users/:id: {Db}\n  effects GET /users: {Db}\n  effects GET /bye/:name: {}\n  routes: +GET /bye/:name\n",
+    "stdout": "✓ keen-hill 41b249 can go to prod\n  + Merge feature: warmer hello\n  + Rename greet to text.greet\n\n  + GET /bye/:name\n  ~ GET /hello/:name runs changed code\n  both tests pass\n",
     "stderr": ""
   },
   {
@@ -186,12 +186,12 @@
   },
   {
     "code": 1,
-    "stdout": "promote prod: #7390cde14a -> #1ed6806dac\n  tests: 2/2 pass (1 run, 1 cached by hash)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Declassify, Log}  (+Declassify)\n    writes the key-value store; calls +secret data public (\"send the welcome email\")\n  effects GET /users/:id: {Db}\n  effects GET /users: {Db}\n  effects GET /bye/:name: {}\n  routes: +GET /bye/:name\n  irreversible effects reachable: Declassify\n  BLOCKED (1):\n    - POST /users/:id needs Declassify, which prod does not grant\n      to unblock (needs a human): promote it with `--grant 'Declassify'`, which grants that with this version\n      or: remove the Declassify call from the code behind POST /users/:id\n",
+    "stdout": "✗ deft-osprey 1ed680 can't go to prod yet\n  + welcome email\n  + Merge feature: warmer hello\n  + Rename greet to text.greet\n\n  + GET /bye/:name\n  ~ POST /users/:id  now calls secret data public (\"send the welcome email\")\n  ~ GET /hello/:name runs changed code\n  ! a rollback can't undo what it makes public\n\n  ✗ POST /users/:id needs Declassify, which prod does not grant\n    help: promote it with `--grant 'Declassify'`, which grants that with this version\n",
     "stderr": ""
   },
   {
     "code": 2,
-    "stdout": "promote prod: #7390cde14a -> #1ed6806dac\n  tests: 2/2 pass (0 run, 2 cached by hash)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Declassify, Log}  (+Declassify)\n    writes the key-value store; calls +secret data public (\"send the welcome email\")\n  effects GET /users/:id: {Db}\n  effects GET /users: {Db}\n  effects GET /bye/:name: {}\n  routes: +GET /bye/:name\n  irreversible effects reachable: Declassify\n  BLOCKED (1):\n    - POST /users/:id needs Declassify, which prod does not grant\n      to unblock (needs a human): promote it with `--grant 'Declassify'`, which grants that with this version\n      or: remove the Declassify call from the code behind POST /users/:id\n",
+    "stdout": "✗ deft-osprey 1ed680 can't go to prod yet\n  ✗ POST /users/:id needs Declassify, which prod does not grant\n    help: promote it with `--grant 'Declassify'`, which grants that with this version\n",
     "stderr": ""
   },
   {
@@ -306,7 +306,7 @@
   },
   {
     "code": 0,
-    "stdout": "promote dev: #e2b336b7aa -> #1ed6806dac\n  tests: 2/2 pass (0 run, 2 cached by hash)\n✓ dev is now deft-osprey 1ed680\n",
+    "stdout": "✓ dev is now deft-osprey 1ed680\n  + welcome email\n  + Merge feature: warmer hello\n  + Rename greet to text.greet\n  + users API\n  both tests pass\n",
     "stderr": ""
   },
   {
@@ -326,12 +326,12 @@
   },
   {
     "code": 0,
-    "stdout": "trust root sh1_bcf126385e3efa48e69aaa6c1b0795b4  (DEVELOPMENT: software human keys, no presence check)\n  1 entry; threshold 1 person; touch required\n  keys:\n    human:morgan         human ssh-ed25519 (software)  SHA256:BskbQDIzxxwAtPzpgGRivCWFLcI6qURED1j/9EkL0OI\n  hub: none named (clients pin the key their store reports)\n  strict environments: none\n  branch main: 1 person approves an agent's changes\npinned in <work>/.shadow/config.json. Give this root to every machine that verifies: SHADOW_TRUST_ROOT=sh1_bcf126385e3efa48e69aaa6c1b0795b4\n",
+    "stdout": "trust root sh1_6847fddc2fc03614bb2bf519ce67336d  (DEVELOPMENT: software human keys, no presence check)\n  1 entry; threshold 1 person; touch required\n  keys:\n    human:morgan         human ssh-ed25519 (software)  SHA256:Vnq2+WS16teXTFpZ9nFPJ3VMNxDVaKv2tFF8dWQW6CQ\n  hub: none named (clients pin the key their store reports)\n  strict environments: none\n  branch main: 1 person approves an agent's changes\npinned in <work>/.shadow/config.json. Give this root to every machine that verifies: SHADOW_TRUST_ROOT=sh1_6847fddc2fc03614bb2bf519ce67336d\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "trust root sh1_bcf126385e3efa48e69aaa6c1b0795b4  (DEVELOPMENT: software human keys, no presence check)\n  1 entry; threshold 1 person; touch required\n  keys:\n    human:morgan         human ssh-ed25519 (software)  SHA256:BskbQDIzxxwAtPzpgGRivCWFLcI6qURED1j/9EkL0OI\n  hub: none named (clients pin the key their store reports)\n  strict environments: none\n  branch main: 1 person approves an agent's changes\n",
+    "stdout": "trust root sh1_6847fddc2fc03614bb2bf519ce67336d  (DEVELOPMENT: software human keys, no presence check)\n  1 entry; threshold 1 person; touch required\n  keys:\n    human:morgan         human ssh-ed25519 (software)  SHA256:Vnq2+WS16teXTFpZ9nFPJ3VMNxDVaKv2tFF8dWQW6CQ\n  hub: none named (clients pin the key their store reports)\n  strict environments: none\n  branch main: 1 person approves an agent's changes\n",
     "stderr": ""
   },
   {
@@ -346,7 +346,7 @@
   },
   {
     "code": 0,
-    "stdout": "trust root sh1_bcf126385e3efa48e69aaa6c1b0795b4  (DEVELOPMENT: software human keys, no presence check)\n  2 entries; threshold 1 person; touch required\n  keys:\n    human:morgan         human ssh-ed25519 (software)  SHA256:BskbQDIzxxwAtPzpgGRivCWFLcI6qURED1j/9EkL0OI\n  hub: none named (clients pin the key their store reports)\n  strict environments:\n    prod: approve always, 1 person, rollback by anyone\n  branch main: 1 person approves an agent's changes\n",
+    "stdout": "trust root sh1_6847fddc2fc03614bb2bf519ce67336d  (DEVELOPMENT: software human keys, no presence check)\n  2 entries; threshold 1 person; touch required\n  keys:\n    human:morgan         human ssh-ed25519 (software)  SHA256:Vnq2+WS16teXTFpZ9nFPJ3VMNxDVaKv2tFF8dWQW6CQ\n  hub: none named (clients pin the key their store reports)\n  strict environments:\n    prod: approve always, 1 person, rollback by anyone\n  branch main: 1 person approves an agent's changes\n",
     "stderr": ""
   },
   {
@@ -371,7 +371,7 @@
   },
   {
     "code": 0,
-    "stdout": "{\n  \"v\": 2,\n  \"env\": \"prod\",\n  \"seq\": 5,\n  \"ns\": \"sh1_7390cde14ace607e1fa734d45a1bdee9\",\n  \"entries\": {\n    \"GET /hello/:name\": \"sh1_ec9a14b5c6b16b98851eced85d2e1734\",\n    \"POST /users/:id\": \"sh1_6518abd86cb4655d2e08979c78740203\",\n    \"GET /users/:id\": \"sh1_fd1e596daf1389a6852a1d7559863b85\",\n    \"GET /users\": \"sh1_a96753ff99a5671389cbde3daef200e3\"\n  },\n  \"config\": {\n    \"routes\": {\n      \"GET /hello/:name\": \"api.hello\",\n      \"POST /users/:id\": \"api.createUser\",\n      \"GET /users/:id\": \"api.getUser\",\n      \"GET /users\": \"api.countUsers\",\n      \"GET /bye/:name\": \"api.hello\"\n    },\n    \"grants\": [\n      \"Db\",\n      \"Log\",\n      \"Clock\"\n    ],\n    \"policy\": {\n      \"requireTests\": true,\n      \"blockHoles\": true\n    }\n  },\n  \"history\": [],\n  \"entryHistory\": [],\n  \"approvalHistory\": [],\n  \"evidence\": \"sh1_5b4363069089697ca069fb6fb53322eb\",\n  \"prev\": \"sh1_aab2053ce9c8779ad57d9316a3166142\",\n  \"rolledBack\": [\n    \"sh1_41b2491f8946ad2aedd7200b3913d3f5\"\n  ],\n  \"signer\": \"human:local\",\n  \"keyId\": \"SHA256:+2Xg2FWZIc8ELt6Shw5hOSPW1kyihjebycFyu6mAcdY\",\n  \"sig\": {\n    \"format\": \"sshsig\",\n    \"keyId\": \"SHA256:+2Xg2FWZIc8ELt6Shw5hOSPW1kyihjebycFyu6mAcdY\",\n    \"sig\": \"U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgJU7H/g0PyoTej7/wgRMJYKvmNUkcpnGNkSHzkM0bDoIAAAAOc2hhZG93bGFuZy1lbnYAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAS81eRmUdUxq3UXCXxFbJpSDhk589ibPvFDiIz2dVThqpWrANcYEdd4wtz1AHop34dxwO1/zmdBzqXFv7kxphAg==\",\n    \"alg\": \"ed25519\"\n  }\n}\n",
+    "stdout": "{\n  \"v\": 2,\n  \"env\": \"prod\",\n  \"seq\": 5,\n  \"ns\": \"sh1_7390cde14ace607e1fa734d45a1bdee9\",\n  \"entries\": {\n    \"GET /hello/:name\": \"sh1_ec9a14b5c6b16b98851eced85d2e1734\",\n    \"POST /users/:id\": \"sh1_6518abd86cb4655d2e08979c78740203\",\n    \"GET /users/:id\": \"sh1_fd1e596daf1389a6852a1d7559863b85\",\n    \"GET /users\": \"sh1_a96753ff99a5671389cbde3daef200e3\"\n  },\n  \"config\": {\n    \"routes\": {\n      \"GET /hello/:name\": \"api.hello\",\n      \"POST /users/:id\": \"api.createUser\",\n      \"GET /users/:id\": \"api.getUser\",\n      \"GET /users\": \"api.countUsers\",\n      \"GET /bye/:name\": \"api.hello\"\n    },\n    \"grants\": [\n      \"Db\",\n      \"Log\",\n      \"Clock\"\n    ],\n    \"policy\": {\n      \"requireTests\": true,\n      \"blockHoles\": true\n    }\n  },\n  \"history\": [],\n  \"entryHistory\": [],\n  \"approvalHistory\": [],\n  \"evidence\": \"sh1_4d97ac0c7328cb52bba1d568f2d80c8b\",\n  \"prev\": \"sh1_7f858816606d5f9385e4ef86f3a7e586\",\n  \"rolledBack\": [\n    \"sh1_41b2491f8946ad2aedd7200b3913d3f5\"\n  ],\n  \"signer\": \"human:local\",\n  \"keyId\": \"SHA256:Y+HOzANKSsfLoyPSS5olnbsy+Wtp89BKF93K6nU94Og\",\n  \"sig\": {\n    \"format\": \"sshsig\",\n    \"keyId\": \"SHA256:Y+HOzANKSsfLoyPSS5olnbsy+Wtp89BKF93K6nU94Og\",\n    \"sig\": \"U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgrfnzwVKqx4D9felw5zqTfjMSqqDyvMvFJZWMsHNWaawAAAAOc2hhZG93bGFuZy1lbnYAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAzR4rLEdtcJBWCYRwq9UgTmgzsqtXGafB5N/diFlw+JEAyWmX7EDpEz7TXdf55xhTOKZyMAPN2sXa/PknFz7+Bw==\",\n    \"alg\": \"ed25519\"\n  }\n}\n",
     "stderr": ""
   },
   {

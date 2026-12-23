@@ -1,10 +1,9 @@
 //! What waiting jobs run after a promote: in the record, and in what people review.
 
-use crate::live::Live;
+use crate::live::{Live, shown};
 use crate::rules::{reasons, widening};
 use shadow_deploy::env::PromoteOptions;
 use shadow_deploy::records::{EnvRecord, Evidence};
-use shadow_deploy::review::format_evidence;
 use shadow_runtime::background::{JobEntry, enqueue};
 
 const APP: &str = r#"
@@ -63,9 +62,8 @@ async fn code_that_only_waiting_jobs_run_is_reviewed() {
     assert_eq!(reasons(&mut live, &widening(&["members"])).await[2..], ["the code that writes members changes: job greet (queued earlier)"]);
     let e = live.promote().await;
     assert_eq!(rows(&e), ["POST /order {}", "GET /total {}", "JOB greet {Db<members>}"]);
-    let text = format_evidence(&e);
-    assert!(text.contains("  effects job greet (queued earlier): {Db<members>}  (+Db<members> -Db<seen>)\n    writes +members"), "{text}");
-    assert!(!text.contains("routes: +job"), "{text}");
+    let text = shown(&e);
+    assert!(text.contains("\n  ~ job greet (queued earlier)  now writes members; no longer uses table seen\n"), "{text}");
     let now = hash(&mut live, "greet").await;
     assert_eq!(runs(&mut live, &queued).await, Some(Some(now.clone())));
 

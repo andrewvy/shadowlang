@@ -234,7 +234,7 @@ async fn said_of_promotion(store: &GuardedStore, cb: &mut Codebase, about: &Abou
         None => None,
     };
     let change = diff.as_ref().and_then(|(_, moves)| one_of(query, moves.ids()));
-    Ok(placed(cb, diff.as_ref().map(|(d, _)| d), change, said).await)
+    placed(cb, diff.as_ref().map(|(d, _)| d), change, said).await
 }
 
 /// All that was said about a promotion or a trust change, as its page shows it: `comments`,

@@ -35,12 +35,14 @@ use shadow_lang::core::{
     answers_json, eff_base, eff_index, eff_param, eff_param_index, effect_info, grant_covers, granted_effects, is_eff_param, is_local_eff, msg_only_param,
     normalize_origin, origin_eff, plain_encode, subst_params,
 };
+use shadow_lang::diagnostics::close_matches;
 use shadow_lang::labels;
 use shadow_lang::print::Names;
 use shadow_lang::typecheck::{TResult, TypeEnv, impl_head};
 use shadow_runtime::eval::{Runtime, RuntimeOptions};
 use shadow_runtime::handlers::{FrozenDefs, TestHandler};
 use shadow_runtime::http::{ambiguous_routes, return_problem, route_signature_problem, type_tag_of};
+use shadow_runtime::schedule::split_key;
 use shadow_runtime::tablecheck::{CheckKind, check_tables, moved_tables};
 use shadow_runtime::value::Value as RtValue;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -49,6 +51,12 @@ use std::sync::Arc;
 /// How many pure page functions promote runs looking for static recipes, and how many recipes it makes.
 const MAX_STATIC_PAGES: usize = 2000;
 const MAX_STATIC_RECIPES: usize = 2000;
+
+/// Whether an environment can take its routes from this function: it takes nothing, performs no
+/// effects and returns a `Router`.
+fn gives_routes(t: &TermDef) -> bool {
+    matches!(&t.sig, Type::Fn { params, ret, eff } if params.is_empty() && eff.is_empty() && matches!(&**ret, Type::Named { h, .. } if h == "Router"))
+}
 
 /// The handler set tests run with. Its hash is part of every cached test result.
 /// Int is a 64-bit whole number (it was once a float), so results are cached
@@ -1113,12 +1121,10 @@ impl Environments {
         Ok(out)
     }
 
-    async fn resolve_entries(&mut self, ns: &NsMap, routes: &Entries) -> Result<Entries> {
+    async fn resolve_entries(&mut self, env: &str, ns: &NsMap, routes: &Entries) -> Result<Entries> {
         let mut out = Entries::new();
         for (route, name) in routes {
-            let Some(h) = ns.get(name) else {
-                return Err(err("missing", format!("route {route} points at '{name}', which does not exist in the candidate namespace")));
-            };
+            let Some(h) = ns.get(name) else { return Err(self.no_function(env, ns, route, name)) };
             let d = self.cb.get_def(h).await?;
             let what = match &*d {
                 Def::Fn(t) => {
@@ -1143,6 +1149,34 @@ impl Environments {
             return Err(Box::new(ShadowError::new("config", message, None, detail, parts)));
         }
         Ok(out)
+    }
+
+    /// That a version doesn't have the function that a route, a schedule or the router is
+    /// configured with, and the command for another one that it may be, or for doing without.
+    fn no_function(&self, env: &str, ns: &NsMap, route: &str, name: &str) -> Box<ShadowError> {
+        let router = route == shadow_runtime::router::ROUTER;
+        let fits = |h: &str| matches!(self.cb.try_def(h).as_deref(), Some(Def::Fn(t)) if !router || gives_routes(t));
+        let all: Vec<String> = ns.iter().filter(|(_, h)| fits(h)).map(|(n, _)| n.clone()).collect();
+        let only = if router && all.len() == 1 { all.first() } else { None };
+        let near = close_matches(name, &all).first().or(only).cloned();
+        let says = match router {
+            true => format!("{env} takes its routes from `{name}`, which this version doesn't have"),
+            false => format!("{} of {env} runs `{name}`, which this version doesn't have", called(route)),
+        };
+        let (runs, without) = match split_key(route) {
+            _ if router => ("--router ".into(), "--no-router".into()),
+            Some((schedule, when)) => (format!("--schedule \"{schedule}={when}="), format!("--unschedule {schedule}")),
+            None => (format!("--route \"{route}="), format!("--unroute \"{route}\"")),
+        };
+        let end = if router { "" } else { "\"" };
+        let help = match near {
+            Some(n) => format!("it has `{n}`: `shadow env set {env} {runs}{n}{end}`"),
+            None => format!("save a `{name}`, or do without: `shadow env set {env} {without}`"),
+        };
+        let mut e = err("missing", says);
+        e.detail.extend([("route".to_string(), json!(route)), ("name".to_string(), json!(name))]);
+        e.help.push(Help::msg(help));
+        e
     }
 
     /// Why a function cannot be an entry point, as an error: generic (environments grant
@@ -1221,12 +1255,7 @@ impl Environments {
         let (Some(name), Some(h)) = (routes.get(ROUTER).cloned(), entries.get(ROUTER).cloned()) else { return Ok(vec![]) };
         self.cb.preload([h.as_str()]).await?;
         let d = self.cb.get_def(&h).await?;
-        let shape_ok = match &*d {
-            Def::Fn(t) => {
-                matches!(&t.sig, Type::Fn { params, ret, eff } if params.is_empty() && eff.is_empty() && matches!(&**ret, Type::Named { h, .. } if h == "Router"))
-            }
-            _ => false,
-        };
+        let shape_ok = matches!(&*d, Def::Fn(t) if gives_routes(t));
         if !shape_ok {
             blocked.push(format!("the router {name} must be a function that takes nothing, performs no effects and returns a Router, as in `fn {name}(): Router {{ Router.routes([...]) }}`"));
             return Ok(vec![]);
@@ -2001,7 +2030,7 @@ impl Environments {
         let ns = self.cb.get_ns(ns_hash).await?;
         self.cb.load_ns(&ns).await?;
         ph.done("load code");
-        let EntryPoints { entries, routed, responds, settings: route_settings, mut blocked } = self.entry_points(&ns, &config).await?;
+        let EntryPoints { entries, routed, responds, settings: route_settings, mut blocked } = self.entry_points(env, &ns, &config).await?;
         let roots = self.cb.with_named_tables(&ns, entries.values().cloned().collect()).await?;
         ph.done("entries and router");
 
@@ -2097,8 +2126,9 @@ impl Environments {
         let before_roots = self.cb.with_named_tables(&now, old_entries.values().cloned().collect()).await?;
         let type_names = self.type_names(&ns);
         let store = self.store();
-        let type_name = |t: &str| type_names.get(t).cloned();
-        let found = check_tables(&mut self.cb, &*store, env, &before_roots, &roots, CheckKind::Promote, opts.one_way, &type_name, &table_names).await?;
+        let named = |h: &str| ns.iter().find(|(_, x)| *x == h).map(|(n, _)| n.clone());
+        let name_of = |h: &str| type_names.get(h).cloned().or_else(|| named(h));
+        let found = check_tables(&mut self.cb, &*store, env, &before_roots, &roots, CheckKind::Promote, opts.one_way, &name_of, &table_names).await?;
         blocked.extend(found.blocked);
         let left = self.left_tables(cur.ns.as_deref(), found.left).await?;
         ph.done("tables");
@@ -2148,6 +2178,8 @@ impl Environments {
         if !route_changes.is_empty() {
             evidence.routes = Some(route_changes);
         }
+        let other = |(key, h): &(&String, &String)| old_entries.get(*key).is_some_and(|was| was != *h) && *key != shadow_runtime::router::ROUTER;
+        evidence.changed_code = entries.iter().filter(other).map(|(key, _)| key.clone()).collect();
         if !found.tables.is_empty() {
             evidence.tables = Some(found.tables.iter().map(|t| serde_json::to_value(t).unwrap_or(Value::Null)).collect());
         }
@@ -2185,9 +2217,9 @@ impl Environments {
     }
 
     /// A version's entry points, as `config` routes them.
-    async fn entry_points(&mut self, ns: &NsMap, config: &EnvConfig) -> Result<EntryPoints> {
+    async fn entry_points(&mut self, env: &str, ns: &NsMap, config: &EnvConfig) -> Result<EntryPoints> {
         check_schedules(&config.routes)?;
-        let mut entries = self.resolve_entries(ns, &config.routes).await?;
+        let mut entries = self.resolve_entries(env, ns, &config.routes).await?;
         let mut blocked = vec![];
         blocked.extend(mixed_hash_versions(ns, &self.cb));
         let impls = self.respond_impls(ns);
@@ -2204,7 +2236,7 @@ impl Environments {
         let Some((cur, _)) = self.get(env).await? else { return Err(err("missing", format!("no environment {env}"))) };
         let ns = self.cb.get_ns(ns_hash).await?;
         self.cb.load_ns(&ns).await?;
-        let to = self.entry_points(&ns, &cur.config).await?;
+        let to = self.entry_points(env, &ns, &cur.config).await?;
         self.cb.preload(to.entries.values()).await?;
         let serves = to.entries.iter().filter(|(route, _)| *route != shadow_runtime::router::ROUTER);
         Ok(as_grants(serves.flat_map(|(_, h)| not_granted(&cur.config.grants, &self.effects_of(h))).collect()))
@@ -2952,7 +2984,7 @@ impl Environments {
         }
         let live: Entries = cur.config.routes.iter().filter(|(r, _)| cur.entries.contains_key(*r)).map(|(a, b)| (a.clone(), b.clone())).collect();
         let ns = self.cb.get_ns(&cur.history[at]).await?;
-        self.resolve_entries(&ns, &live).await
+        self.resolve_entries(&cur.env, &ns, &live).await
     }
 
     /// Evidence of a rollback to `target`, serving `entries`: what it does to the tables, whose

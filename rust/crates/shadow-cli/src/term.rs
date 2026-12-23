@@ -20,9 +20,12 @@ pub fn stderr_color() -> bool {
     color(std::io::stderr().is_terminal())
 }
 
+fn columns() -> usize {
+    terminal_size::terminal_size().map_or(80, |(w, _)| w.0.into())
+}
+
 /// How the answer of a command looks to whoever ran it.
 pub fn look(ws: &Workspace) -> Look {
-    let columns = || terminal_size::terminal_size().map_or(80, |(w, _)| w.0.into());
     Look { color: stdout_color(), me: Some(ws.identity.clone()), columns: std::io::stdout().is_terminal().then(columns) }
 }
 
@@ -38,5 +41,5 @@ pub fn version(ns: &str) -> String {
 
 /// How what it says beside that looks.
 pub fn aside() -> Look {
-    Look { color: stderr_color(), ..Look::default() }
+    Look { color: stderr_color(), me: None, columns: std::io::stderr().is_terminal().then(columns) }
 }

@@ -10,10 +10,11 @@ use shadow_codebase::{EditRequest, NsMap, PatchOp};
 use shadow_core::ast::{Def, Type};
 use shadow_core::error::ShadowError;
 use shadow_core::{nested, short_hash};
+use shadow_deploy::brings;
 use shadow_deploy::env::PromoteOptions;
 use shadow_deploy::look::Look;
 use shadow_deploy::records::{Entries, Evidence};
-use shadow_deploy::review::{format_evidence, format_review};
+use shadow_deploy::review::format_review;
 use shadow_deploy::tables::{self, Done};
 use shadow_deploy::util::iso_now;
 use std::sync::Arc;
@@ -185,6 +186,7 @@ pub async fn control(ws: &mut LspWorkspace, method: &str, p: &Value) -> R<Value>
     let empty = Value::Object(Map::new());
     let p = if p.is_null() { &empty } else { p };
     let me = ws.identity.clone();
+    let look = Look { me: Some(me.clone()), ..Look::default() };
     match method {
         // ---------- branches ----------
         "shadow/branches" => {
@@ -304,7 +306,8 @@ pub async fn control(ws: &mut LspWorkspace, method: &str, p: &Value) -> R<Value>
         "shadow/check" => {
             let (ns_hash, held) = ws.envs.version_of(&arg_or(p, "from", "main")).await?;
             let (evidence, ..) = ws.envs.evaluate(&arg(p, "env"), &ns_hash, &PromoteOptions { held, ..Default::default() }).await?;
-            Ok(json!({ "blocked": evidence.blocked, "text": format_evidence(&evidence), "evidence": to_v(&evidence) }))
+            let way = ws.envs.way(evidence.from.as_deref(), &evidence.to).await;
+            Ok(json!({ "blocked": evidence.blocked, "text": brings::checked(&look, &evidence, way.as_ref()), "evidence": to_v(&evidence) }))
         }
         "shadow/promote" => {
             let env = arg(p, "env");
@@ -320,8 +323,9 @@ pub async fn control(ws: &mut LspWorkspace, method: &str, p: &Value) -> R<Value>
             match ws.envs.promote(&env, &ns_hash, &me, opts).await {
                 Ok(r) => {
                     let done = Done { record: &r.record, got: r.changed().then_some(&r.evidence), since: &since };
-                    let message = [vec![r.did(&Look::default())], tables::lines(&*ws.store, done).await].concat().join("; ");
-                    Ok(json!({ "status": "promoted", "message": message, "text": format_evidence(&r.evidence) }))
+                    let message = [vec![r.did(&look)], tables::lines(&*ws.store, done).await].concat().join("; ");
+                    let way = if r.changed() { ws.envs.way(r.evidence.from.as_deref(), &r.evidence.to).await } else { None };
+                    Ok(json!({ "status": "promoted", "message": message, "text": brings::done(&look, &r, way.as_ref(), false) }))
                 }
                 Err(e) if e.code == "blocked" => {
                     let h = js_string(e.detail.get("evidence"));
@@ -335,7 +339,7 @@ pub async fn control(ws: &mut LspWorkspace, method: &str, p: &Value) -> R<Value>
                     Ok(json!({
                         "status": "blocked",
                         "message": format!("{env} was not promoted: {}", evidence.blocked.join("; ")),
-                        "text": format_evidence(&evidence),
+                        "text": brings::blocked(&look, &evidence),
                         "blocked": evidence.blocked,
                     }))
                 }
@@ -350,7 +354,7 @@ pub async fn control(ws: &mut LspWorkspace, method: &str, p: &Value) -> R<Value>
                 Ok(r) => {
                     let got = tables::evidence(&*ws.store, &r).await?;
                     let done = Done { record: &r, got: got.as_ref(), since: &since };
-                    let did = Look::default().done(&format!("{env} is back on {}", Look::default().version(r.ns.as_deref().unwrap_or_default())));
+                    let did = look.done(&format!("{env} is back on {}", look.version(r.ns.as_deref().unwrap_or_default())));
                     let message = [vec![did], tables::lines(&*ws.store, done).await].concat().join("; ");
                     Ok(json!({ "status": "rolledback", "message": message }))
                 }

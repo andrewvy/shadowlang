@@ -1,10 +1,9 @@
 //! Which changes a rule for an environment has approved, and why.
 
-use crate::live::Live;
+use crate::live::{Live, shown};
 use serde_json::json;
 use shadow_deploy::env::{Need, NextView, PromoteOptions, approval_needed_for};
 use shadow_deploy::records::EnvConfig;
-use shadow_deploy::review::format_evidence;
 use shadow_deploy::trust::{EnvRule, Trust, TrustPolicy};
 use shadow_lang::uses::Uses;
 
@@ -229,8 +228,8 @@ async fn a_label_that_data_loses_is_told_and_asks() {
     let gone = ["Member.codes is no longer secret", "Member.email is no longer personal", "Member.key is no longer secret, only personal"];
     assert_eq!(reasons(&mut live, &widening(&[])).await, gone);
     let e = live.promote().await;
-    let text = format_evidence(&e);
-    assert!(gone.iter().all(|g| text.lines().any(|l| l.trim() == *g)), "{text}");
+    let text = shown(&e);
+    assert!(gone.iter().all(|g| text.lines().any(|l| l == format!("  ! {g}"))), "{text}");
     assert_eq!(json!(e.lowered[2]), json!({ "what": "Member.key", "was": "Secret", "now": "Personal" }));
     // What the version before had is not asked about again.
     live.edit(r#"fn me(req: Request): Text { "a" }"#).await;
@@ -286,8 +285,7 @@ fn nightly(): Unit / {Db<visits>} { Table.put(visits, "a", 0) }"#,
         reasons(&mut live, &widening(&[])).await,
         ["new routes: GET /about", &format!("effects widen: {night} +{{Db<visits>}}"), &format!("now writes visits: {night}")]
     );
-    let text = format_evidence(&live.promote().await);
-    assert!(text.contains("  routes: +GET /about\n"), "{text}");
-    assert!(text.contains(&format!("  effects {night}: {{Db<visits>}}  (+Db<visits>)\n    writes +visits\n")), "{text}");
+    let text = shown(&live.promote().await);
+    assert!(text.contains(&format!("\n  + GET /about\n  ~ {night}  now writes visits\n")), "{text}");
     assert!(!text.contains("ROUTER") && !text.contains("SCHEDULE"), "{text}");
 }

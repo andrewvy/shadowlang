@@ -203,7 +203,9 @@ async fn a_command_waits_for_an_approval_and_carries_on() {
 
     // For an agent a promote ends there, and says what a person does.
     let e = w.run("agent:claude", &["promote", "prod"]).with(3);
-    assert!(e.out.starts_with("prod needs 1 human approval for this change (first promotion;"), "{}", e.out);
+    let id = e.out.split("Once it is approved: shadow env finish prod ").nth(1).unwrap().trim();
+    let says = format!("This change to prod needs an approval. Request {id} waits for it.\n  + GET /\n  first promotion\n\nA person");
+    assert!(e.out.starts_with(&says), "{}", e.out);
     assert!(e.out.contains("A person approves it with their passkey:\n  http"), "{}", e.out);
     assert!(e.out.contains("\nOnce it is approved: shadow env finish prod req_"), "{}", e.out);
     let e = w.run("agent:claude", &["promote", "prod", "--json"]).with(3);
@@ -213,7 +215,8 @@ async fn a_command_waits_for_an_approval_and_carries_on() {
 
     // A person's waits, says who approved it, and does it.
     let promote = w.waits(&["promote", "prod", "--wait=60s"]);
-    assert!(promote.err.starts_with("This change to prod needs an approval\n  first promotion\n\nmorgan can approve it with a passkey:"), "{}", promote.err);
+    let says = "This change to prod needs an approval\n  + GET /\n  first promotion\n\nmorgan can approve it with a passkey:";
+    assert!(promote.err.starts_with(says), "{}", promote.err);
     w.approve(&promote.link).await;
     let e = promote.end().with(0);
     assert!(e.err.ends_with("✓ Approved by morgan.\n") && e.out.contains("✓ prod is now "), "{}{}", e.err, e.out);
@@ -310,7 +313,8 @@ async fn a_wait_goes_on_after_another_change() {
     assert_ne!(promote.id(), first);
     w.approve(&promote.link).await;
     let e = promote.end().with(0);
-    assert!(e.err.ends_with("✓ Approved by morgan.\n") && e.out.contains("GET /again"), "{}{}", e.err, e.out);
+    assert!(e.err.contains(" as prod is now:\n  + GET /, GET /again\n") && e.err.ends_with("✓ Approved by morgan.\n"), "{}", e.err);
+    assert!(e.out.starts_with("✓ prod is now "), "{}", e.out);
 
     // What someone does with its first id is done with what it goes on as.
     let v: Value = serde_json::from_str(&w.run("agent:claude", &["env", "set", "prod", "--grant", "+Clock", "--json"]).with(3).out).unwrap();
@@ -369,12 +373,12 @@ async fn a_promotion_brings_the_grants_it_needs() {
 
     save(&w, "fn home(): Text / {Clock} { \"it is ${Clock.now()}\" }\n");
     let e = w.run("agent:claude", &["promote", "prod"]).with(2);
-    let says = "    - GET / needs Clock, which prod does not grant
-      to unblock: promote it with `--grant 'Clock'`: one approval covers both
-      or: remove the Clock call from the code behind GET /";
-    assert!(e.out.contains(says), "{}", e.out);
+    let says = " can't go to prod yet
+  ✗ GET / needs Clock, which prod does not grant
+    help: promote it with `--grant 'Clock'`: one approval covers both\n";
+    assert!(e.out.ends_with(says), "{}", e.out);
     let e = w.run("agent:claude", &["promote", "prod", "--grant", "+Clock"]).with(3);
-    assert!(e.out.contains("(grants widen: +Clock; "), "{}", e.out);
+    assert!(e.out.contains(" waits for it.\n  + may use Clock\n  ~ GET /  now uses Clock\n\n"), "{}", e.out);
     let id = e.out.split("Once it is approved: shadow env finish prod ").nth(1).unwrap().trim().to_string();
     let asked: Value = serde_json::from_str(&w.ok(&["requests", "--json"])).unwrap();
     assert_eq!((asked.as_array().unwrap().len(), &asked[0]["id"]), (1, &json!(id)), "{asked}");
@@ -412,7 +416,7 @@ async fn a_promotion_brings_the_grants_it_needs() {
     let e = w.run("agent:claude", &["rollback", "prod"]).with(3);
     let id = e.out.split("Once it is approved: shadow env finish prod ").nth(1).unwrap().trim().to_string();
     let e = w.run("agent:claude", &["env", "finish", "prod", &id]).with(3);
-    assert!(e.out.starts_with("prod needs 1 human approval for this change (rollback"), "{}", e.out);
+    assert!(e.out.starts_with(&format!("This change to prod needs an approval. Request {id} waits for it.\n  rollback")), "{}", e.out);
     let finish = w.waits(&["env", "finish", "prod", &id, "--wait=60s"]);
     w.approve(&finish.link).await;
     let e = finish.end().with(0);
