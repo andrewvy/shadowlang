@@ -1071,7 +1071,7 @@ What a handler returns decides the answer:
 | `HttpError` | its JSON error, `{"error": {"code": ..., "message": ...}}`, with its status |
 | anything else (records, lists, numbers, variants) | `200`, JSON |
 
-Errors answer with a JSON body in the shape Shadow Hub uses for its own errors, `{"error": {"code": "not_found", "message": "no note n7"}}`, and `content-type: application/json`. That goes for `Response.badRequest`, `.unauthorized`, `.forbidden`, `.notFound` and `.conflict`, and for `Response.error(status, message)`, which takes any status from 400 to 599. For a page, answer with HTML instead (`Response.html`, below). The code is a short word for the status: `bad_request` (400), `unauthorized` (401), `forbidden` (403), `not_found` (404), `method_not_allowed` (405), `timeout` (408), `conflict` (409), `gone` (410), `too_large` (413), `invalid` (422), `rate_limited` (429), `internal` (500), `not_implemented` (501), `bad_gateway` (502), `unavailable` (503), `gateway_timeout` (504) and a few more; any other status gets `client_error` or `server_error`.
+Every error is JSON in one form, `{"error": {"code": "not_found", "message": "no note n7"}}`. `Response.badRequest`, `.unauthorized`, `.forbidden`, `.notFound` and `.conflict` make one, and so does `Response.error(status, message)`, which takes any status from 400 to 599. What the server answers itself has this form too: for a `None`, for a body that is too large, or when your code fails. A browser that asks for a page gets those as a page. For a page of your own, answer with HTML (`Response.html`, below). The code is a short word for the status: `bad_request` (400), `unauthorized` (401), `forbidden` (403), `not_found` (404), `method_not_allowed` (405), `timeout` (408), `conflict` (409), `gone` (410), `too_large` (413), `invalid` (422), `rate_limited` (429), `internal` (500), `not_implemented` (501), `bad_gateway` (502), `unavailable` (503), `gateway_timeout` (504) and a few more; any other status gets `client_error` or `server_error`.
 
 A handler takes either one `Text` or `Int` per `:param` (plus the body, as `Text`, for `POST`, `PUT` and `PATCH`), or a single `Request`. `promote` refuses a route whose handler takes anything else, and two routes that match the same requests, like `GET /:code` and `GET /:id`. A literal path wins over a parameter, so `GET /notes` and `GET /:code` can live side by side. Routes in a router can instead ask for typed parameters such as `Body<T>` and `Path<T>`, as the next part shows.
 
@@ -1079,7 +1079,7 @@ The server keeps you safe from a few classic mistakes:
 
 - A request body over 1 MiB (or the route's `Router.limit`, below) gets `413` before any code runs.
 - Header values with line breaks are refused (no header injection), and code can't set the headers the server owns, such as `content-length` or `x-shadow-*`, `content-security-policy` or `x-content-type-options` (every response is sent with `nosniff`). A `Content-Type` that a browser would run, such as HTML, SVG, XML or JavaScript, is refused too: make pages with markup and `Response.html`, which escapes what goes in, and send files with `Response.file`.
-- If your code fails, the client sees only `500 internal error (error <id>)`; a browser gets a page with that id. The real error goes to the server log under the same id, so you can find it. On `dev`, opened on your own machine, the page also says what went wrong and in which function.
+- If your code fails, the client gets a `500` that says only `internal error (error <id>)`; a browser gets a page with that id. The real error goes to the server log under the same id, so you can find it. On `dev`, opened on your own machine, the page also says what went wrong and in which function.
 
 `Response`, `Request` and `Json` are ordinary values, so tests can check them. `shadow run` takes a request as text, like `shadow run notes.search "GET /search?q=1"`, or as JSON with `method`, `path`, `headers` and `body`:
 
@@ -1273,7 +1273,7 @@ test deleteNeedsAToken {
 }
 ```
 
-`Router.handle` flattens the router exactly as promote does and runs the matching route with the test's fake effects. It performs the `Test` effect, which no environment can grant, so only tests can call it.
+`Router.handle` flattens the router exactly as promote does and runs the matching route with the test's fake effects. It answers as the server answers a program, so an error is JSON there, never a page. It performs the `Test` effect, which no environment can grant, so only tests can call it.
 
 ### Data that outlives a deploy: typed tables
 

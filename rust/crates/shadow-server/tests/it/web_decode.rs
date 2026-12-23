@@ -187,7 +187,7 @@ async fn an_int_keeps_every_digit_from_the_request_to_the_answer() {
     let (s, e) = text(c.post(format!("{base}/sent")).body(format!(r#"{{"n": {more}, "any": []}}"#))).await;
     assert!(s == 400 && e.contains("n: expected Int, found a number too big for Int"), "{s} {e}");
     assert_eq!(text(c.get(format!("{base}/asked?n={more}"))).await.0, 400);
-    assert_eq!(text(c.get(format!("{base}/named/{more}"))).await, (400, "n must be a whole number\n".to_string()));
+    assert_eq!(text(c.get(format!("{base}/named/{more}"))).await, (400, err("bad_request", "n must be a whole number").to_string()));
     srv.stop().await;
 }
 

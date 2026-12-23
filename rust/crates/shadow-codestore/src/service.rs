@@ -891,10 +891,7 @@ impl ProjectService {
                 return Ok(r);
             }
         }
-        let mut r = Response::new(full("not found\n"));
-        *r.status_mut() = StatusCode::NOT_FOUND;
-        set(&mut r, "content-type", "text/plain");
-        Ok(r)
+        Ok(json_res(404, &json!({ "error": { "code": "missing", "message": format!("no such page {p}") } })))
     }
 
     /// The pack endpoints ("Hub pack endpoints" in docs/storage.md): `POST /v1/packs` to upload

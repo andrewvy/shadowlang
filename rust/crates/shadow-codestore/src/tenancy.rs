@@ -14,7 +14,7 @@ use crate::limits::{Meter, Plan, UsageRecord};
 use crate::ownbucket::{BucketKey, OwnBucket, buckets_overlap, canonical_bucket, check_bucket_address, load_master_key, open_key, open_own_bucket, seal_key};
 use crate::prefixed::PrefixedStore;
 use crate::releaseview::RegistryOf;
-use crate::service::{Body, Log, ProjectService, ReqBody, ServeStoreOptions, TokenRecord, full, json_res, page};
+use crate::service::{Body, Log, ProjectService, ReqBody, ServeStoreOptions, TokenRecord, json_res, page};
 use bytes::Bytes;
 use futures::future::{BoxFuture, FutureExt, Shared, join_all};
 use http_body_util::BodyExt;
@@ -1368,10 +1368,7 @@ impl Hub {
             if m == hyper::Method::POST && sub.starts_with("/ui/") {
                 return Ok(error_json(401, "auth", "this link is not valid"));
             }
-            let mut r = Response::new(full("not found\n"));
-            *r.status_mut() = StatusCode::NOT_FOUND;
-            set_header(&mut r, "content-type", "text/plain");
-            return Ok(r);
+            return Ok(error_json(404, "missing", &format!("no such page {sub}")));
         }
         let project = project.cloned().ok_or_else(|| err("missing", "no such project"))?;
         let (url, max_streams) = at.ok_or_else(|| err("internal", "a store's request came without where it is reached"))?;

@@ -89,8 +89,7 @@ pub fn response(status: &Value, body: &str, content_type: &str) -> R<Value> {
     Ok(resp(s, vec![("content-type", content_type.to_string())], body, vec![]))
 }
 
-/// The short word `Response.error` puts in `error.code` for a status: the same body shape the
-/// Hub answers its own errors with, `{"error": {"code": ..., "message": ...}}`.
+/// The short word for a status that an error's body has as its code.
 pub fn error_code(status: i64) -> &'static str {
     match status {
         400 => "bad_request",
@@ -108,6 +107,7 @@ pub fn error_code(status: i64) -> &'static str {
         415 => "unsupported_media_type",
         422 => "invalid",
         423 => "locked",
+        426 => "upgrade_required",
         428 => "precondition_required",
         429 => "rate_limited",
         500 => "internal",
@@ -120,14 +120,18 @@ pub fn error_code(status: i64) -> &'static str {
     }
 }
 
+/// The body of an error, the program's or the server's own.
+pub fn error_body(code: &str, message: &str) -> String {
+    stringify(&serde_json::json!({ "error": { "code": code, "message": message } }))
+}
+
 /// `Response.error(status, message)`: a JSON error body for a 4xx or 5xx status.
 fn error_response(status: &Value, message: &str) -> R<Value> {
     let s = match status {
         Value::Int(n) if (400..=599).contains(n) => *n,
         other => return fail("runtime", format!("Response.error takes an error status (400 to 599), not {}", crate::structural::js_string(other))),
     };
-    let body = serde_json::json!({ "error": { "code": error_code(s), "message": message } });
-    Ok(resp(s, vec![("content-type", "application/json".to_string())], &stringify(&body), vec![]))
+    response(&Value::Int(s), &error_body(error_code(s), message), "application/json")
 }
 
 /// An `HttpError` record: `{status, code, message}`, the code the word for the status.
@@ -156,10 +160,9 @@ pub fn error_to_response(e: &Value) -> R<Value> {
         Value::Int(n) if (400..=599).contains(&n) => n,
         other => return fail("runtime", format!("an HttpError's status must be 400 to 599, not {}", crate::structural::js_string(&other))),
     };
-    let code = e.field("code").and_then(|c| c.as_str()).filter(|c| !c.is_empty()).unwrap_or(error_code(s)).to_string();
+    let code = e.field("code").and_then(|c| c.as_str()).filter(|c| !c.is_empty()).unwrap_or(error_code(s));
     let message = e.field("message").and_then(|m| m.as_str()).unwrap_or_default();
-    let body = serde_json::json!({ "error": { "code": code, "message": message } });
-    Ok(resp(s, vec![("content-type", "application/json".to_string())], &stringify(&body), vec![]))
+    response(&Value::Int(s), &error_body(code, message), "application/json")
 }
 
 /// `Request.bearer(req)`: the token of `Authorization: Bearer <token>` (the scheme in any case).
@@ -1112,6 +1115,15 @@ pub fn answers(ret: &Type) -> Answers {
     }
 }
 
+/// What the answer to a `None` says. A person whose browser asks for a page gets one instead
+/// (`says_nothing`).
+const NOT_FOUND: &str = "not found";
+
+/// Whether an answer says no more than a `None` does.
+pub fn says_nothing(status: u16, body: &str) -> bool {
+    status == 404 && body == error_body(error_code(404), NOT_FOUND)
+}
+
 /// What a handler's value means as a response, as a Response value: Text is 200 text, Unit
 /// 204, a Response itself, Html a page, None 404, Some its value, anything else 200 JSON. The
 /// server answers by this (`wire::render`), and so do routes behind guards and layers, which
@@ -1128,7 +1140,7 @@ pub(crate) fn render_value_by(v: &Value, json: &dyn Fn(&Value) -> R<Value>) -> R
         Value::Unit => Ok(resp(204, vec![], "", vec![])),
         Value::Obj(_) if v.tag() == Some("resp") => Ok(v.clone()),
         Value::Obj(_) if v.tag() == Some("html") => crate::html::html_response(&Value::Int(200), v),
-        Value::Ctor(c) if &*c.c == "None" => Ok(resp(404, vec![("content-type", TEXT.to_string())], "not found\n", vec![])),
+        Value::Ctor(c) if &*c.c == "None" => error_response(&Value::Int(404), NOT_FOUND),
         Value::Ctor(c) if &*c.c == "Some" => render_value_by(&c.a[0], json),
         other => Ok(resp(200, vec![("content-type", "application/json".to_string())], &json_text(&json(other)?), vec![])),
     }

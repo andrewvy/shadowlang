@@ -216,7 +216,7 @@ async fn a_body_over_the_limit_is_refused_and_one_left_unread_is_answered() {
     let fx = start(web::local()).await;
     // Its length is known: no code runs.
     let (status, body) = fx.post("/small", noise(2 * MIB)).await;
-    assert_eq!((status, body.as_str()), (413, "request body larger than 1048576 bytes\n"));
+    assert_eq!((status, body.as_str()), (413, r#"{"error":{"code":"too_large","message":"request body larger than 1048576 bytes"}}"#));
     // It isn't: the route reads up to the limit and gets an error to answer with.
     let mut s = TcpStream::connect(fx.srv.addr).await.unwrap();
     s.write_all(b"POST /small HTTP/1.1\r\nhost: x\r\nconnection: close\r\ntransfer-encoding: chunked\r\n\r\n").await.unwrap();

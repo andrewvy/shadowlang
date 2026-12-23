@@ -64,10 +64,9 @@ fn multipart(m: &Value) -> (Vec<u8>, String) {
     (out.into_bytes(), format!("multipart/form-data; boundary={b}"))
 }
 
-/// The recorded answer as the server gives it now, where they differ only by the JSON
-/// errors of phase 4: the expected status, headers and body are rewritten to the JSON form.
+/// The recorded answer as the server gives it now, where they differ only by the form that every
+/// error has had since: the expected status, headers and body are rewritten to it.
 fn json_errors(want: &mut Value, method: &str, path: &str, status: u16, got_b: &str, want_b: String) -> (String, String) {
-    const HELPERS: &[(u64, &str)] = &[(400, "bad_request"), (401, "unauthorized"), (403, "forbidden"), (404, "not_found"), (409, "conflict")];
     let was_plain = want["headers"]["content-type"] == "text/plain; charset=utf-8";
     let Ok(got) = serde_json::from_str::<Value>(got_b) else { return (got_b.to_string(), want_b) };
     let ws = want["status"].as_u64().unwrap_or_default();
@@ -83,10 +82,10 @@ fn json_errors(want: &mut Value, method: &str, path: &str, status: u16, got_b: &
         }
         format!("no route for {method} {}", path.split('?').next().unwrap_or(path))
     } else {
-        want_b.clone()
+        want_b.trim_end_matches('\n').to_string()
     };
-    let Some((_, code)) = HELPERS.iter().find(|(s, _)| *s == ws) else { return (got_b.to_string(), want_b) };
-    if !was_plain || got["error"]["message"] != Value::String(message.clone()) {
+    let code = shadow_runtime::http::error_code(ws as i64);
+    if !was_plain || ws < 400 || got["error"]["message"] != Value::String(message.clone()) {
         return (got_b.to_string(), want_b);
     }
     finish(want, code, message, got_b)
@@ -165,9 +164,10 @@ async fn answers_as_recorded() {
         let want_body = base64::engine::general_purpose::STANDARD.decode(want["body"].as_str().unwrap()).unwrap();
         let (got_b, want_b) = (mask(&String::from_utf8_lossy(&body)), mask(&String::from_utf8_lossy(&want_body)));
         let label = format!("#{i} {} {path}", s["method"].as_str().unwrap());
-        // Intentional changes since the corpus (HTTP library phase 4): a request no route takes gets
-        // a JSON 404 naming it (405 with Allow when the path has routes for other methods), and
-        // the error helpers (Response.badRequest, .notFound ...) answer with the JSON error body.
+        // Intentional changes since the corpus: a request no route takes gets a 404 naming it (405
+        // with Allow when the path has routes for other methods), and all errors are JSON: that one,
+        // those of the helpers (Response.badRequest, .notFound ...), a handler's None and the
+        // server's own.
         let mut want = want.clone();
         let (got_b, want_b) = json_errors(&mut want, s["method"].as_str().unwrap(), path, status, &got_b, want_b);
         if status as u64 != want["status"].as_u64().unwrap() {

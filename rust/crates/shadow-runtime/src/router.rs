@@ -712,7 +712,7 @@ fn handle(rt: &Runtime, r: &Value, req: Value) -> R<Value> {
         Routing::Route(m) => (m.key.clone(), m.params.clone(), m.head),
         Routing::Fallback => (FALLBACK.to_string(), vec![], false),
         other => {
-            return method_answer(other, &method, &path).unwrap_or_else(|| no_route(&method, &path, header(&req, "accept").as_deref()));
+            return method_answer(other, &method, &path).unwrap_or_else(|| no_route(&method, &path));
         }
     };
     let Some(route) = routes.iter().find(|f| f.key == key).cloned() else { return fail("runtime", "Router.handle: the route went missing") };
@@ -730,12 +730,7 @@ fn handle(rt: &Runtime, r: &Value, req: Value) -> R<Value> {
         None => req.field("body").and_then(|b| b.as_str()).map_or(0, |b| b.len() as u64),
     };
     if size > limit {
-        return Ok(crate::http::resp(
-            413,
-            vec![("content-type", "text/plain; charset=utf-8".to_string())],
-            &format!("request body larger than {limit} bytes\n"),
-            vec![],
-        ));
+        return error_to_response(&http_error(413, &format!("request body larger than {limit} bytes")));
     }
     let mut req = req;
     // As on a server, a route that performs Receive gets its body only as it reads it.
@@ -1432,12 +1427,8 @@ pub fn prefers_html(accept: Option<&str>) -> bool {
     accept.is_some_and(|a| a.split(',').any(|t| t.split(';').next().is_some_and(|m| m.trim().eq_ignore_ascii_case("text/html"))))
 }
 
-/// The answer to a request no route takes, as a Response value: `HttpError` JSON naming the
-/// request, or `no route` as plain text for a client that prefers HTML.
-pub fn no_route(method: &str, pathname: &str, accept: Option<&str>) -> R<Value> {
-    if prefers_html(accept) {
-        return Ok(crate::http::resp(404, vec![("content-type", "text/plain; charset=utf-8".to_string())], "no route\n", vec![]));
-    }
+/// The answer to a request no route takes, as a Response value.
+pub fn no_route(method: &str, pathname: &str) -> R<Value> {
     error_to_response(&http_error(404, &format!("no route for {method} {pathname}")))
 }
 
