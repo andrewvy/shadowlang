@@ -16,7 +16,7 @@ use shadow_codestore::coherent::LEASE_KEY;
 use shadow_codestore::limits::UsageRecord;
 use shadow_codestore::tenancy::{HubOptions, StoreCaller, StoreProject, import_project, open_control};
 use shadow_codestore::{ServeStoreOptions, add_token, serve_store};
-use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
+use shadow_deploy::env::{Environments, PromoteOptions};
 use shadow_deploy::records::EnvRecord;
 use shadow_deploy::util::now_ms;
 use shadow_deploy::{Keyring, verify_hub};
@@ -78,7 +78,7 @@ struct Client {
 fn client_at(url: &str, token: &str) -> Client {
     let store = Arc::new(HttpStore::new(url, Some(token.into()), true).unwrap());
     let s: Arc<dyn ObjectStore> = store.clone();
-    let envs = Environments::new(Codebase::new(s.clone()), Keyring::new(tmp(), s).unwrap(), EnvOptions::default());
+    let envs = Environments::new(Codebase::new(s.clone()), Keyring::new(tmp(), s).unwrap(), common::asking(&store));
     Client { store, envs }
 }
 

@@ -190,7 +190,7 @@ async fn one_machine_serves_each_project_the_others_send_requests_on_and_another
     proxy.to("m_b");
     let store = Arc::new(HttpStore::new(&made_url, Some(tok.clone()), true).unwrap());
     let s: Arc<dyn ObjectStore> = store.clone();
-    let mut envs = Environments::new(Codebase::new(s.clone()), Keyring::new(tmp(), s).unwrap(), EnvOptions::default());
+    let mut envs = Environments::new(Codebase::new(s.clone()), Keyring::new(tmp(), s).unwrap(), common::asking(&store));
     envs.cb.init().await.unwrap();
     envs.cb.edit("main", &edit(r#"fn hello(): Text { "one" }"#, "x")).await.unwrap();
     let routes = [("GET /".to_string(), "hello".to_string())].into_iter().collect();
@@ -318,8 +318,9 @@ async fn a_server_follows_its_environment_after_the_hubs_machine_is_replaced() {
     proxy.to("m_a");
 
     // Two promotes, from a client of its own.
-    let s: Arc<dyn ObjectStore> = Arc::new(HttpStore::new(&url, Some(tok.clone()), true).unwrap());
-    let mut envs = Environments::new(Codebase::new(s.clone()), Keyring::new(tmp(), s).unwrap(), EnvOptions::default());
+    let store = Arc::new(HttpStore::new(&url, Some(tok.clone()), true).unwrap());
+    let s: Arc<dyn ObjectStore> = store.clone();
+    let mut envs = Environments::new(Codebase::new(s.clone()), Keyring::new(tmp(), s).unwrap(), common::asking(&store));
     envs.cb.init().await.unwrap();
     for (i, word) in ["one", "two"].iter().enumerate() {
         envs.cb.edit("main", &edit(&format!("fn hello(): Response {{ Response.text(200, \"{word}\") }}"), "x")).await.unwrap();
@@ -348,8 +349,9 @@ async fn a_server_follows_its_environment_after_the_hubs_machine_is_replaced() {
     proxy.to("m_b");
     tokio::time::sleep(Duration::from_millis(600)).await;
 
-    let s: Arc<dyn ObjectStore> = Arc::new(HttpStore::new(&url, Some(tok), true).unwrap());
-    let mut envs = Environments::new(Codebase::new(s.clone()), Keyring::new(tmp(), s).unwrap(), EnvOptions::default());
+    let store = Arc::new(HttpStore::new(&url, Some(tok), true).unwrap());
+    let s: Arc<dyn ObjectStore> = store.clone();
+    let mut envs = Environments::new(Codebase::new(s.clone()), Keyring::new(tmp(), s).unwrap(), common::asking(&store));
     envs.rollback("live", None, "agent:a", None).await.unwrap();
     let mut said = String::new();
     for _ in 0..100 {

@@ -3,6 +3,7 @@
 //! goes backwards, so a raw write to the bucket can neither put unapproved code live nor
 //! replay an older record.
 
+use crate::common::asking;
 use crate::hubkey::{ada, root};
 use serde_json::{Value, json};
 use shadow_codebase::{Codebase, EditRequest};
@@ -58,7 +59,7 @@ struct World {
 async fn world(bucket: Arc<MemoryStore>, dir: PathBuf) -> World {
     let svc = start(bucket.clone(), dir.clone()).await;
     let store = client(&svc, add_token(&dir, "agent:a", &["write".into()], None).unwrap());
-    let mut envs = envs_on(store.clone(), EnvOptions::default());
+    let mut envs = envs_on(store.clone(), asking(&store));
     let _ = envs.cb.init().await;
     World { svc, dir, bucket, store, envs }
 }
@@ -325,11 +326,11 @@ async fn a_token_limited_to_dev_cannot_touch_prod() {
     // Listing environments shows only dev.
     assert_eq!(dev.list("refs/env/").await.unwrap(), vec!["refs/env/dev".to_string()]);
     // A dev-only client works end to end on dev.
-    let mut envs = envs_on(dev.clone(), EnvOptions::default());
+    let mut envs = envs_on(dev.clone(), asking(&dev));
     envs.cb.edit("main", &EditRequest { source: Some(APP2.into()), author: "agent:dev".into(), intent: "x".into(), ..Default::default() }).await.unwrap();
     let ns = envs.cb.ns_hash_of("main").await.unwrap();
     envs.promote("dev", &ns, "agent:dev", PromoteOptions::default()).await.unwrap();
-    assert!(smsg(envs.promote("prod", &ns, "agent:dev", PromoteOptions::default()).await).contains("may not"));
+    assert!(smsg(envs.promote("prod", &ns, "agent:dev", PromoteOptions::default()).await).contains("is not for prod"));
     w.svc.close().await;
 }
 
@@ -933,7 +934,7 @@ async fn one_bucket_per_environment() {
     .await
     .unwrap();
     let store = client(&svc, add_token(&dir, "agent:a", &["write".into()], None).unwrap());
-    let mut envs = envs_on(store.clone(), EnvOptions::default());
+    let mut envs = envs_on(store.clone(), asking(&store));
     let _ = envs.cb.init().await;
     let mut w = World { svc, dir, bucket: shared.clone(), store: store.clone(), envs };
     promote(&mut w, "prod", APP).await.unwrap();
@@ -996,12 +997,11 @@ async fn deleting_an_environment_takes_an_admin_and_an_old_record_cant_come_back
     let e = refusal(w.store.env_call("dev", "delete", &json!({})).await);
     assert!(e.contains("needs an admin token"), "{e}");
     assert!(msg(w.store.delete("refs/env/dev").await).contains("clients can't delete"));
-    assert!(smsg(w.envs.remove("dev", "agent:a", false).await).contains("clients can't delete"));
+    assert!(smsg(w.envs.remove("dev", "agent:a", false).await).contains("needs an admin token"));
 
     // An admin token can: an empty environment at once, one that serves code with force.
     let admin_store = client(&w.svc, add_token(&w.dir, "agent:ops", &["admin".into()], None).unwrap());
-    let remote: Arc<dyn RemoteEnvs> = admin_store.clone();
-    let mut admin = envs_on(admin_store.clone(), EnvOptions { remote: Some(remote), ..Default::default() });
+    let mut admin = envs_on(admin_store.clone(), asking(&admin_store));
     let gone = admin.remove("dev", "agent:ops", false).await.unwrap();
     assert_eq!(gone.env, "dev");
     assert!(bucket.get("refs/env/dev").await.unwrap().is_none());

@@ -1,6 +1,6 @@
 //! What runs an environment: its servers say so themselves, with each read of its record.
 
-use crate::common::{api, tmp};
+use crate::common::{api, asking, tmp};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use shadow_codebase::{Codebase, EditRequest};
@@ -9,7 +9,7 @@ use shadow_codestore::tenancy::{HubOptions, StoreHost, StoreProject};
 use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
 use shadow_db::Database;
 use shadow_db::driver::open_database;
-use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
+use shadow_deploy::env::{Environments, PromoteOptions};
 use shadow_deploy::keys::Keyring;
 use shadow_deploy::secrets;
 use shadow_server::codestore::{CodeStoreCaller, CodeStoreHost, CodeStoreRequest};
@@ -34,7 +34,8 @@ struct Prod {
 fn envs_as(svc: &Served, keys: &Path, token: String) -> (Arc<HttpStore>, Environments) {
     let hub = Arc::new(HttpStore::new(&svc.url, Some(token), true).unwrap());
     let store: Arc<dyn ObjectStore> = hub.clone();
-    (hub, Environments::new(Codebase::new(store.clone()), Keyring::new(keys.to_path_buf(), store).unwrap(), EnvOptions::default()))
+    let envs = Environments::new(Codebase::new(store.clone()), Keyring::new(keys.to_path_buf(), store).unwrap(), asking(&hub));
+    (hub, envs)
 }
 
 impl Prod {

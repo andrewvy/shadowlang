@@ -3,6 +3,7 @@
 //! would be; with or without it, clients never write the keys only it writes, and a store made
 //! format 2 elsewhere is still read whole.
 
+use crate::common::asking;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use shadow_codebase::{Codebase, EditRequest};
@@ -40,6 +41,12 @@ fn client(s: &Served, token: &str) -> Arc<dyn ObjectStore> {
 
 fn envs_on(store: Arc<dyn ObjectStore>) -> Environments {
     Environments::new(Codebase::new(store.clone()), Keyring::new(tmp(), store).unwrap(), EnvOptions::default())
+}
+
+/// Those of a client of this Hub, which has it change them.
+fn envs_at(s: &Served, token: &str) -> Environments {
+    let (store, hub) = (client(s, token), Arc::new(HttpStore::new(&s.url, Some(token.into()), true).unwrap()));
+    Environments::new(Codebase::new(store.clone()), Keyring::new(tmp(), store).unwrap(), asking(&hub))
 }
 
 async fn edit(envs: &mut Environments, src: &str) {
@@ -130,7 +137,7 @@ async fn a_hub_with_packs_takes_code_as_packs_and_serves_it_back() {
     assert_eq!(packs["v"], json!(1), "{packs}");
     assert!(packs["dicts"].as_array().unwrap().contains(&json!(builtin_dictionary().id)), "{packs}");
 
-    let mut envs = envs_on(client(&s, &t));
+    let mut envs = envs_at(&s, &t);
     envs.cb.init().await.unwrap();
     edit_and_promote(&mut envs, APP).await;
     // The client sent its code as packs: the bucket holds packs, not loose definitions.
@@ -177,7 +184,7 @@ async fn code_already_in_the_bucket_is_packed_when_the_hub_starts_with_packs() {
     let t = add_token(&dir, "agent:a", &["write".into()], None).unwrap();
     assert!(info(&s, &t).await.get("packs").is_none(), "no packs without the option");
     assert_eq!(call("POST", format!("{}/v1/packs", s.url), Some(&t), Some(pack_of(&patches("a", 2))), &[]).await.status, 404);
-    let mut envs = envs_on(client(&s, &t));
+    let mut envs = envs_at(&s, &t);
     envs.cb.init().await.unwrap();
     edit_and_promote(&mut envs, APP).await;
     let loose = bucket.list("defs/").await.unwrap();
@@ -193,7 +200,7 @@ async fn code_already_in_the_bucket_is_packed_when_the_hub_starts_with_packs() {
     assert!(info(&s, &t).await["packs"].is_object());
     // Everything reads as before, and the next promote runs from the packs.
     assert!(hello_of(client(&s, &t)).await.contains("one"));
-    let mut envs = envs_on(client(&s, &t));
+    let mut envs = envs_at(&s, &t);
     edit_and_promote(&mut envs, APP2).await;
     assert!(hello_of(client(&s, &t)).await.contains("two"));
     // Started again, nothing more to do.
@@ -298,7 +305,7 @@ async fn without_packs_a_store_made_format_2_elsewhere_is_still_read_whole() {
     let dir = tmp();
     let s = start(bucket.clone(), dir.clone(), false, None).await;
     let t = add_token(&dir, "agent:a", &["write".into()], None).unwrap();
-    let mut envs = envs_on(client(&s, &t));
+    let mut envs = envs_at(&s, &t);
     envs.cb.init().await.unwrap();
     edit_and_promote(&mut envs, APP).await;
     s.close().await;
@@ -412,16 +419,16 @@ async fn an_edit_that_changes_no_names_goes_up() {
     let dir = tmp();
     let s = start(bucket.clone(), dir.clone(), true, None).await;
     let t = add_token(&dir, "agent:a", &["write".into()], None).unwrap();
-    let mut envs = envs_on(client(&s, &t));
+    let mut envs = envs_at(&s, &t);
     envs.cb.init().await.unwrap();
     edit(&mut envs, APP).await;
     let ns = envs.cb.ns_hash_of("main").await.unwrap();
     for _ in 0..2 {
-        let mut envs = envs_on(client(&s, &t));
+        let mut envs = envs_at(&s, &t);
         edit(&mut envs, APP).await;
         assert_eq!(envs.cb.ns_hash_of("main").await.unwrap(), ns);
     }
-    edit(&mut envs_on(client(&s, &t)), APP2).await;
+    edit(&mut envs_at(&s, &t), APP2).await;
     assert!(hello_of(client(&s, &t)).await.contains("two"));
     s.close().await;
 }
