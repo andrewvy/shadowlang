@@ -332,8 +332,14 @@ impl Database for File {
     }
 }
 
+/// The file that a database's URL names: `sqlite:<file>`, or the file alone.
+fn file_of(url: &str) -> &str {
+    let named = url.len() > 7 && url.get(..7).is_some_and(|u| u.eq_ignore_ascii_case("sqlite:"));
+    if named { &url[7..] } else { url }
+}
+
 fn open(url: &str) -> Result<Box<dyn Database>, String> {
-    let file = if url.len() > 7 && url[..7].eq_ignore_ascii_case("sqlite:") { &url[7..] } else { url };
+    let file = file_of(url);
     let c = Sqlite::open(file).map_err(|e| format!("could not open sqlite:{file}: {e}"))?;
     // Its whole path. A database in memory, or a nameless one, has none.
     let path = c.db.path().filter(|p| !p.is_empty()).map(str::to_string);
@@ -344,4 +350,23 @@ fn open(url: &str) -> Result<Box<dyn Database>, String> {
     let readers = path.filter(|_| wal).map(|p| Arc::new(Readers::new(&p)));
     let where_ = if file == ":memory:" { "sqlite in memory".to_string() } else { format!("sqlite:{file}") };
     Ok(Box::new(File { readers, writer: Arc::new(Turns::new(c)), where_ }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_can_have_any_name() {
+        for (url, file) in [
+            ("sqlite:data/app.db", "data/app.db"),
+            ("SQLite:a.db", "a.db"),
+            ("sqlite:", "sqlite:"),
+            ("app.db", "app.db"),
+            ("küchen.db", "küchen.db"),
+            ("notizä.db", "notizä.db"),
+        ] {
+            assert_eq!(file_of(url), file);
+        }
+    }
 }

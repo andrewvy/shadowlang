@@ -17,6 +17,7 @@ use crate::{Result, err};
 use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
 use serde_json::{Value, json};
 use shadow_core::canonical;
+use shadow_core::text::start;
 use shadow_webauthn::algs::{ED25519, ED25519_MLDSA65};
 use shadow_webauthn::mldsa::{self, Level};
 use std::path::Path;
@@ -66,7 +67,7 @@ fn b64url_exact(s: &str, len: usize) -> Option<Vec<u8>> {
 }
 
 pub fn parse_hub_key(k: &str) -> std::result::Result<HubPublic, String> {
-    let bad = || format!("not a hub key: {}", if k.len() > 40 { &k[..40] } else { k });
+    let bad = || format!("not a hub key: {}", start(k, 40));
     let ed = |s: &str| -> std::result::Result<VerifyingKey, String> {
         let raw = b64url_exact(s, 32).ok_or_else(bad)?;
         VerifyingKey::from_bytes(&raw.try_into().map_err(|_| bad())?).map_err(|_| bad())

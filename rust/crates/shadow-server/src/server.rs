@@ -322,13 +322,13 @@ impl State {
         };
         for sha in files {
             if let Err(e) = self.store.get(&shadow_runtime::handlers::cache_output_key(&sha)).await {
-                self.log.warn(format!("reading output {} ahead of requests failed ({e})", &sha[..12.min(sha.len())]));
+                self.log.warn(format!("reading output {} ahead of requests failed ({e})", shadow_core::text::start(&sha, 12)));
             }
         }
         // Read every asset the version declares, so pull and keep holds them before the swap.
         for sha in self.defs.asset_shas() {
             if let Err(e) = self.store.get(&shadow_core::asset::asset_key(&sha)).await {
-                self.log.warn(format!("reading asset {} ahead of requests failed ({e})", &sha[..12]));
+                self.log.warn(format!("reading asset {} ahead of requests failed ({e})", shadow_core::text::start(&sha, 12)));
             }
         }
         match warmed {

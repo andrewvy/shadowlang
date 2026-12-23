@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use shadow_core::error::ShadowError;
 use shadow_core::hash::{Status, VERSIONS, try_hash_with};
+use shadow_core::text::start;
 use shadow_core::{canonical, hash_of, short_hash};
 use shadow_store::ObjectStore;
 use std::ops::RangeInclusive;
@@ -1124,7 +1125,7 @@ impl Trust {
         let text = |k: &str| e.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let op = text("op");
         let approvals = |n: i64| if n == 1 { "an approval".to_string() } else { format!("{n} approvals from different people") };
-        let short = |h: &str| if h.chars().count() > 20 { format!("{}…", h.chars().take(20).collect::<String>()) } else { h.to_string() };
+        let short = |h: &str| start(h, 20).into_owned();
         let mut out: Vec<String> = vec![];
         match op.as_str() {
             "hub" => match e.get("key").and_then(Value::as_str) {

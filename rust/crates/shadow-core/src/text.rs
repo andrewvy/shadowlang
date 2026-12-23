@@ -180,6 +180,12 @@ pub fn count(s: &str) -> usize {
     s.graphemes(true).map(|g| if g == "\r\n" { 2 } else { 1 }).sum()
 }
 
+/// The first `most` characters of `s`, with "…" if that isn't all.
+pub fn start(s: &str, most: usize) -> Cow<'_, str> {
+    let at = if s.is_ascii() { most.min(s.len()) } else { chars(s).iter().take(most).map(|c| c.len()).sum() };
+    if at == s.len() { Cow::Borrowed(s) } else { Cow::Owned(format!("{}…", &s[..at])) }
+}
+
 /// The byte offsets where characters of `s` start, and `s.len()`. `None` for ASCII text, where
 /// every offset is one.
 pub fn boundaries(s: &str) -> Option<Vec<usize>> {
@@ -312,6 +318,14 @@ mod tests {
             assert_eq!(grouped(n), says);
         }
         assert_eq!(grouped(i64::MIN), "-9,223,372,036,854,775,808");
+    }
+
+    #[test]
+    fn the_start_of_a_text_ends_between_characters() {
+        for (t, n, says) in [("", 3, ""), ("abc", 3, "abc"), ("abcd", 3, "abc…"), ("aäöü", 4, "aäöü"), ("aäöü", 2, "aä…"), ("🇳🇴🇸🇪", 1, "🇳🇴…"), ("ä", 0, "…")]
+        {
+            assert_eq!(start(t, n), says);
+        }
     }
 
     #[test]

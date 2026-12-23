@@ -16,6 +16,7 @@
 use crate::sshsig::{SshPublicKey, parse_public_key, ssh_string, verify_sshsig};
 use crate::trust::Signature;
 use crate::util::{b64, b64_decode_lenient, b64url, sha256};
+use shadow_core::text::start;
 use shadow_webauthn::algs::{self, ED25519, ED25519_MLDSA65, MLDSA65, by_ssh_type};
 use shadow_webauthn::mldsa::{self, Level};
 
@@ -33,7 +34,7 @@ pub fn pq_key_text(level: Level, raw: &[u8]) -> String {
 
 pub fn parse_pq_key(text: &str) -> Result<PqKey, String> {
     let t = text.trim();
-    let (name, body) = t.split_once(':').ok_or_else(|| format!("not an ML-DSA key: {}", short(t)))?;
+    let (name, body) = t.split_once(':').ok_or_else(|| format!("not an ML-DSA key: {}", start(t, 24)))?;
     // Only levels the trust log's algorithm table names (ML-DSA-87 is for programs' Crypto.verify).
     let level = Level::by_name(name)
         .filter(|l| algs::known(l.name()))
@@ -43,10 +44,6 @@ pub fn parse_pq_key(text: &str) -> Result<PqKey, String> {
         return Err(format!("bad {name} key"));
     }
     Ok(PqKey { level, text: pq_key_text(level, &raw), raw })
-}
-
-fn short(t: &str) -> String {
-    if t.len() > 24 { format!("{}…", &t[..24]) } else { t.to_string() }
 }
 
 /// A signer's public key, in every algorithm it signs with.
