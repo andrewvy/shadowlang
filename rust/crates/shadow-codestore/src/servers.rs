@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 /// How long after it last asked a server still counts as running.
 const GONE: Duration = Duration::from_secs(30);
+/// How long one is quiet that ended: the others of its machine go on asking every second.
+const QUIET: Duration = Duration::from_secs(5);
 /// Most that are remembered for an environment.
 const MOST: usize = 100;
 /// The longest that a server may say.
@@ -52,8 +54,10 @@ impl Servers {
         let mut all = self.0.lock().unwrap();
         let here = all.entry(env.to_string()).or_default();
         here.retain(|k, seen| {
-            // The same one, from before it said anything, or before it started again: only then has it no address yet.
-            let before = says && k.by == key.by && (!seen.says || k.at.is_none() != key.at.is_none() && k.host == key.host);
+            // The same one, from before it said anything, or before it started again: then it has no
+            // address yet, or another one than the one that is quiet now.
+            let again = k.host == key.host && k.at != key.at && (k.at.is_none() || key.at.is_none() || seen.when.elapsed() > QUIET);
+            let before = says && k.by == key.by && (!seen.says || again);
             seen.when.elapsed() < GONE && !before
         });
         // Someone uses the token of a server for a command.
@@ -112,6 +116,17 @@ mod tests {
         // It starts again, and has no address until it listens.
         say(json!(null));
         assert_eq!(all.of("prod").iter().map(|s| s["at"].clone()).collect::<Vec<_>>(), [json!(null)]);
+
+        // Two on one machine are two, until one of them is quiet: it started again with a new address.
+        let ports = |ports: &[u16]| {
+            for p in ports {
+                say(json!(format!("http://203.0.113.7:{p}")));
+            }
+            all.of("prod").iter().map(|s| s["at"].as_str().unwrap().rsplit(':').next().unwrap().parse().unwrap()).collect::<Vec<u16>>()
+        };
+        assert_eq!(ports(&[8081, 8082]), [8081, 8082]);
+        all.0.lock().unwrap().get_mut("prod").unwrap().values_mut().for_each(|seen| seen.when -= QUIET);
+        assert_eq!(ports(&[8082]), [8082]);
 
         // One behind a translation of addresses is where its requests come from, if that is known.
         for (env, from, at) in [("a", None, None), ("b", Some("10.0.0.7"), None), ("c", Some("1.2.3.4"), Some("http://1.2.3.4:8080"))] {
