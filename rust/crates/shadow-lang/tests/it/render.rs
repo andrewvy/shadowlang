@@ -19,7 +19,7 @@ fn render_matches_the_corpus() {
     for c in corpus["errors"].as_array().unwrap() {
         n += 1;
         let src = c["source"].as_str();
-        let opts = RenderOpts { source: src, file: Some("input.shd"), color: false };
+        let opts = RenderOpts { source: src, file: Some("input.shd"), ..Default::default() };
         let got = render_all(&c["diag"], &opts);
         let want = with_newer_title(c["rendered"].as_str().unwrap());
         if got != want {
@@ -41,7 +41,7 @@ fn render_matches_the_corpus() {
     for w in corpus["warnings"].as_array().unwrap() {
         n += 1;
         let ws = w["warnings"].as_array().unwrap();
-        let opts = RenderOpts { source: w["source"].as_str(), file: Some("input.shd"), color: w["color"].as_bool().unwrap() };
+        let opts = RenderOpts { source: w["source"].as_str(), file: Some("input.shd"), color: w["color"].as_bool().unwrap(), ..Default::default() };
         let got = render_warnings(ws, &opts, w["fixable"].as_str());
         if got != w["rendered"].as_str().unwrap() {
             bad.push(format!("--- want (warnings)\n{}\n--- got\n{got}", w["rendered"].as_str().unwrap()));

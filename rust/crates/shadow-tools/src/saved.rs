@@ -16,25 +16,27 @@ mod layout;
 mod made;
 mod notes;
 mod parts;
+mod placed;
 mod whole;
 
-pub use change::{Became, Change, grouped, newer, older, on, replacing};
+pub use change::{Became, Change, grouped, newer, older, on, pulls, replacing, who_has};
 pub use made::Edit;
 pub use notes::Notes;
+pub use placed::by_file;
 pub use whole::{Whole, Written, whole};
 
 use crate::nav::Result;
-use change::going_back;
-use compare::{Beside, Side, Verdict, beside};
+use change::{files_of, going_back, list, saves};
+use compare::{Beside, Side, Verdict, beside, now};
 use indexmap::IndexMap;
 use notes::{At, Saved};
 use parts::{Part, blank, name_span, parts_of};
 use serde_json::{Map, Value, json};
-use shadow_codebase::{EditRequest, EditResult, with_visibility};
-use shadow_core::error::{DiagParts, Help, ShadowError};
+use shadow_codebase::{Codebase, EditRequest, EditResult, with_visibility};
+use shadow_core::error::{DiagParts, Help, ShadowError, Span};
 use shadow_deploy::env::Environments;
 use shadow_deploy::look::Look;
-use shadow_lang::lint::{Level, LintConfig};
+use shadow_lang::lint::LintConfig;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
@@ -82,74 +84,93 @@ impl Replace {
 
 pub struct Options<'a> {
     pub branch: &'a str,
-    /// The version that the file was changed from, for whoever says it.
+    /// The version that the files were changed from, for whoever says it.
     pub base: Option<&'a str>,
     pub author: &'a str,
     pub intent: &'a str,
     pub lints: LintConfig,
     pub replace: Replace,
+    /// These are all files of the project, so that a command need not name them.
+    pub all: bool,
 }
 
-/// What a save of a file did.
+/// What a save did.
 pub struct Outcome {
     pub edit: EditResult,
-    /// What the branch has newer than the file: it stays.
+    /// What the branch has newer than the files: it stays.
     pub left: Vec<Change>,
-    /// The command that goes back to what the file has of that, if somebody may want to.
+    /// The command that goes back to what the files have of that, if somebody may want to.
     pub back: Option<String>,
-    /// What somebody else changed last and the file replaced. It was never saved here before, so
-    /// nothing tells whether it has that change.
+    /// What somebody else changed last and a file replaced that was never saved here before, so
+    /// that nothing tells whether it has that change.
     pub replaced: Vec<Change>,
-    /// What the file had once and has no more. The branch still does.
-    pub gone: Vec<String>,
+    /// What each file, by its place among them, had once and has no more. The branch still does.
+    pub gone: Vec<(usize, Vec<String>)>,
 }
 
-/// A part that a save leaves as the branch has it, and the version that the file has it from.
-type Left = (usize, Change, At);
-
-/// An edit with this text of a file.
-fn request(file: &File<'_>, text: String, lints: &LintConfig) -> EditRequest {
-    let edit = EditRequest { lints: Some(lints.clone()), ..Default::default() };
-    match file.guide {
-        Some(guide) => EditRequest { guides: [(guide.to_string(), text)].into_iter().collect(), ..edit },
-        None => EditRequest { source: Some(text), assets: file.assets.to_vec(), ..edit },
-    }
+/// A file that is saved, and what becomes of its parts.
+#[derive(Default)]
+struct Sorted {
+    edit: Edit,
+    /// What it says for each of its parts. None: it can't be read, and the edit says why.
+    said: Option<IndexMap<String, String>>,
+    /// What it was when it was saved before.
+    saved: Option<Saved>,
+    /// What stays as the branch has it, and the version that the file has it from.
+    left: Vec<(Change, At)>,
+    /// What may stay on an older version of what it uses, by its name on the branch and in the
+    /// note, and a version from before that.
+    stayed: Vec<(String, String, At)>,
+    replaced: Vec<Change>,
+    both: Vec<Conflict>,
+    older: Vec<Change>,
 }
 
-/// An edit without these places of its text.
-fn without(edit: &EditRequest, places: &[Range<usize>]) -> EditRequest {
-    // What is left out may be all that uses a name from the top of the file.
-    let mut lints = edit.lints.clone().unwrap_or_default();
-    lints.levels.get_or_insert_default().insert("unused_import".into(), Level::Allow);
-    EditRequest { source: edit.source.as_ref().map(|text| blank(text, places)), lints: Some(lints), ..edit.clone() }
+/// What both changed.
+struct Conflict {
+    change: Change,
+    /// Where the file has it, and what the branch has now.
+    at: Span,
+    theirs: Option<String>,
 }
 
-/// Save a file to a branch: what it changed, and nothing of what somebody else did since.
-pub async fn save(envs: &mut Environments, notes: &Notes, file: File<'_>, o: &Options<'_>) -> Result<Outcome> {
-    let asked = |req: EditRequest| EditRequest { author: o.author.into(), intent: o.intent.into(), ..req };
+/// Save files to a branch as one change: what they change, and nothing of what somebody else did
+/// since.
+pub async fn save(envs: &mut Environments, notes: &Notes, files: &[File<'_>], o: &Options<'_>) -> Result<Outcome> {
+    let (me, asked) = (Look { me: Some(o.author.into()), ..Look::default() }, matches!(o.replace, Replace::Both));
     for tries in 0.. {
-        let Some(mut b) = beside(&mut *envs, notes, file, o.branch, o.base).await? else {
-            // The edit says why.
-            let edit = envs.cb.edit(o.branch, &asked(request(&file, file.text.into(), &o.lints))).await?;
-            return Ok(Outcome { edit, left: vec![], back: None, replaced: vec![], gone: vec![] });
-        };
-        let (left, replaced) = if b.undisturbed() { (vec![], vec![]) } else { b.sort_out(o).await? };
-        let out = left.iter().map(|(i, ..)| *i).chain(b.unread(&o.replace).await?).collect();
-        let mut edit = b.without(&out, &o.lints);
-        edit.request = EditRequest { base: Some(b.now.ns.clone()), ..asked(edit.request) };
-        let done = edit.make(&mut b.envs.cb, o.branch).await;
-        let gone = if let Ok(edit) = &done { b.remember(edit, &left).await } else { vec![] };
-        let left: Vec<Change> = left.into_iter().map(|(_, c, _)| c).collect();
-        let back = going_back(o.author, matches!(o.replace, Replace::Both), file.label, o.branch, &left);
+        let now = now(&mut envs.cb, o.branch).await?;
+        let mut all = vec![];
+        for file in files {
+            let b = now.as_ref().and_then(|now| beside(&mut *envs, notes, *file, o.branch, now.clone(), o.base));
+            all.push(match b {
+                Some(b) => b.sorted(o, files.len() == 1).await?,
+                None => Sorted { edit: Edit::of(file), ..Default::default() },
+            });
+        }
+        if all.iter().any(|f| !f.both.is_empty() || !f.older.is_empty()) {
+            return Err(refusal(files, &all, &now.unwrap_or_default(), &me, o));
+        }
+        let with =
+            EditRequest { author: o.author.into(), intent: o.intent.into(), lints: Some(o.lints.clone()), base: now.map(|now| now.ns), ..Default::default() };
+        let edits: Vec<&Edit> = all.iter().map(|f| &f.edit).collect();
+        let done = Edit::make(&edits, &mut envs.cb, o.branch, &with).await;
+        let left: Vec<Change> = all.iter().flat_map(|f| f.left.iter().map(|(c, _)| c.clone())).collect();
         match done {
-            Ok(edit) => return Ok(Outcome { edit, left, back, replaced, gone }),
+            Ok(edit) => {
+                let gone = remember(&mut envs.cb, notes, files, &all, &edit, o.branch).await;
+                let back = going_back(&saves(&files_of(&left), o.branch), o.author, asked, &left);
+                return Ok(Outcome { edit, left, back, replaced: all.into_iter().flat_map(|f| f.replaced).collect(), gone });
+            }
             // Somebody saved in between.
             Err(e) if e.code == "stale" && tries < 3 => {}
             Err(mut e) => {
                 if !left.is_empty() {
-                    e.notes.extend(newer(&Look { me: Some(o.author.into()), ..Look::default() }, file.label, o.branch, &left, true));
-                    e.help.push(Help::msg(format!("`shadow pull {}{}` brings this into the file", file.label, on(o.branch))));
-                    e.help.extend(back.map(|how| Help::msg(format!("`{how}` goes back to what the file has"))));
+                    let (file, has) = who_has(&left);
+                    e.notes.extend(newer(&me, o.branch, &left, true));
+                    e.help.push(Help::msg(format!("`{}` brings this into the {file}", pulls(o.branch, &left))));
+                    let back = going_back(&o.again(files), o.author, asked, &left);
+                    e.help.extend(back.map(|how| Help::msg(format!("`{how}` goes back to what the {file} {has}"))));
                 }
                 return Err(e);
             }
@@ -158,35 +179,62 @@ pub async fn save(envs: &mut Environments, notes: &Notes, file: File<'_>, o: &Op
     unreachable!("the last try returns")
 }
 
+impl Options<'_> {
+    /// The command that saves the same files.
+    fn again(&self, files: &[File<'_>]) -> String {
+        let labels: Vec<&str> = files.iter().filter(|_| !self.all).map(|f| f.label).collect();
+        saves(&labels, self.branch)
+    }
+}
+
 impl Beside<'_> {
-    /// What stays as the branch has it, and what a file that was never saved here replaces.
-    /// Refused if both changed something.
-    async fn sort_out(&mut self, o: &Options<'_>) -> Result<(Vec<Left>, Vec<Change>)> {
-        let (mut verdicts, mut replaced) = self.verdicts(o.author).await?;
-        let anew = |(i, v): (usize, &Verdict)| {
-            let away = matches!(v, Verdict::Both(c, _) | Verdict::Older(c, _) if matches!(c.became, Became::Renamed(_)));
-            (away && o.replace.takes(&self.parts[i], v)).then_some(i)
-        };
-        let anew: Vec<usize> = verdicts.iter().enumerate().filter_map(anew).collect();
-        self.mean(&anew, &mut verdicts);
-        let (mut left, mut both, mut older) = (vec![], vec![], vec![]);
-        for (i, v) in verdicts.into_iter().enumerate().filter(|(i, v)| !o.replace.takes(&self.parts[*i], v)) {
-            match v {
-                Verdict::Ours => {}
-                Verdict::Theirs(change, at) => left.push((i, change, at)),
-                Verdict::Older(change, _) => older.push(change),
-                Verdict::Both(change, _) => both.push((i, change)),
+    /// What becomes of each part. `alone`: no other file is saved with it.
+    async fn sorted(mut self, o: &Options<'_>, alone: bool) -> Result<Sorted> {
+        let mut done = Sorted { saved: self.saved.clone(), ..Default::default() };
+        done.said = Some(self.parts.iter().map(|p| (p.key(), p.digest.clone())).collect());
+        if !alone && self.as_saved() {
+            // Any of it may be left behind by what the others change.
+            done.stayed = self.parts.iter().filter(|p| p.is_code()).map(|p| (p.name.clone(), p.key(), self.now.clone())).collect();
+            done.edit = Edit { there: true, ..self.edit(&HashSet::new()) };
+            return Ok(done);
+        }
+        let mut out = HashSet::new();
+        if !self.undisturbed() {
+            let (mut verdicts, replaced) = self.verdicts(o.author).await?;
+            let anew = |(i, v): (usize, &Verdict)| {
+                let away = matches!(v, Verdict::Both(c, _) | Verdict::Older(c, _) if matches!(c.became, Became::Renamed(_)));
+                (away && o.replace.takes(&self.parts[i], v)).then_some(i)
+            };
+            let anew: Vec<usize> = verdicts.iter().enumerate().filter_map(anew).collect();
+            self.mean(&anew, &mut verdicts);
+            for (i, v) in verdicts.into_iter().enumerate() {
+                match v {
+                    _ if o.replace.takes(&self.parts[i], &v) => {}
+                    Verdict::Ours => {}
+                    Verdict::Theirs(change, at) => {
+                        out.insert(i);
+                        done.left.push((change, at));
+                    }
+                    Verdict::Older(change, _) => done.older.push(change),
+                    Verdict::Both(change, _) => done.both.push(self.conflict(i, change).await?),
+                }
             }
+            done.replaced = match &o.replace {
+                Replace::Nothing => replaced,
+                Replace::Both => vec![],
+                Replace::These(names) => replaced.into_iter().filter(|c| !names.contains(&c.name)).collect(),
+            };
         }
-        if !both.is_empty() || !older.is_empty() {
-            return Err(self.refusal(&both, &older, o.author).await?);
-        }
-        match &o.replace {
-            Replace::Nothing => {}
-            Replace::Both => replaced.clear(),
-            Replace::These(names) => replaced.retain(|c| !names.contains(&c.name)),
-        }
-        Ok((left, replaced))
+        out.extend(self.unread(&o.replace).await?);
+        done.stayed = self.stayed.iter().map(|(i, at)| (self.parts[*i].name.clone(), self.parts[*i].key(), at.clone())).collect();
+        done.edit = self.edit(&out);
+        Ok(done)
+    }
+
+    async fn conflict(&mut self, i: usize, change: Change) -> Result<Conflict> {
+        let today = self.side(&self.now.clone()).await?;
+        let name = if let Became::Renamed(to) = &change.became { to.clone() } else { self.parts[i].name.clone() };
+        Ok(Conflict { theirs: self.text_of(&today, i, &name).await?, at: name_span(self.file.text, &self.parts[i]), change })
     }
 
     /// What the file says as it did before, where the branch has its docs from an older version of
@@ -204,74 +252,15 @@ impl Beside<'_> {
     }
 
     /// The file as an edit, without these parts of it.
-    fn without(&self, out: &HashSet<usize>, lints: &LintConfig) -> Edit {
-        if self.file.guide.is_some() && !out.is_empty() {
-            return Edit::default();
-        }
+    fn edit(&self, out: &HashSet<usize>) -> Edit {
         let place = |i: &usize| self.parts[*i].place.clone();
-        let whole = request(&self.file, self.file.text.into(), lints);
-        let request = if out.is_empty() { whole } else { without(&whole, &out.iter().map(place).collect::<Vec<_>>()) };
-        Edit { request, stayed: self.stayed.iter().map(|(i, _)| (self.parts[*i].name.clone(), place(i))).collect() }
-    }
-
-    /// What both changed, each at its place, with who did it on the branch and what that has now;
-    /// and what is older in the file.
-    async fn refusal(&mut self, both: &[(usize, Change)], older: &[Change], me: &str) -> Result<Box<ShadowError>> {
-        let look = Look { me: Some(me.into()), ..Look::default() };
-        let (branch, label, on) = (self.branch, self.file.label, on(self.branch));
-        let today = self.side(&self.now.clone()).await?;
-        let alone = both.len() == 1 && older.is_empty();
-        let mut errors = vec![];
-        for (i, c) in both {
-            let help = match &c.became {
-                Became::Deleted => Some(format!("take it out of {label} too, or bring it back with `shadow save {label}{on} --replace`")),
-                Became::Renamed(to) => Some(format!("call it `{to}` in {label} too, or declare another `{}` with `shadow save {label}{on} --replace`", c.name)),
-                Became::Taken => Some(format!("give yours another name, or put it in the place of that with `shadow save {label}{on} --replace`")),
-                Became::Changed | Became::Behind(_) => None,
-            };
-            let mut notes: Vec<String> = c.said(&look).into_iter().map(|said| format!("on {branch}: {said}")).collect();
-            let name = if let Became::Renamed(to) = &c.became { to.clone() } else { self.parts[*i].name.clone() };
-            if let Some(text) = self.text_of(&today, *i, &name).await? {
-                let more = if help.is_some() || alone { "\n" } else { "" };
-                notes.push(match text.lines().count() {
-                    ..=SHOWN if self.file.guide.is_none() => format!("{branch} has it as\n\n{}{more}", indent(&text)),
-                    _ => format!("`{}{on}` shows what {branch} has", c.shown_by()),
-                });
-            }
-            let parts = DiagParts::default().id("S0501").span(name_span(self.file.text, &self.parts[*i])).notes(notes);
-            let mut e = ShadowError::new("stale", c.both(label, branch), None, Map::new(), parts);
-            e.help.extend(help.map(Help::msg));
-            errors.push(e);
+        Edit {
+            saves: blank(self.file.text, &out.iter().map(place).collect::<Vec<_>>()),
+            partial: !out.is_empty(),
+            names: self.parts.iter().filter(|p| p.is_code()).map(|p| p.name.clone()).collect(),
+            stayed: self.stayed.iter().map(|(i, _)| (self.parts[*i].name.clone(), place(i))).collect(),
+            ..Edit::of(&self.file)
         }
-        let conflicts: Vec<Value> = both.iter().map(|(_, c)| c).chain(older).map(Change::to_json).collect();
-        let mut e = if alone {
-            errors.remove(0)
-        } else {
-            let says = match both.len() {
-                0 => format!("{label} is older than {branch}, so nothing was saved"),
-                n if older.is_empty() => format!("{n} definitions were changed here and on {branch}, so nothing was saved"),
-                _ => format!("{label} is older than {branch} and has changes of its own, so nothing was saved"),
-            };
-            let mut all = ShadowError::simple("stale", says);
-            all.notes = newer(&look, label, branch, older, false);
-            if !errors.is_empty() {
-                all.detail.insert("errors".into(), errors.iter().map(ShadowError::to_json).collect());
-            }
-            all
-        };
-        e.detail.insert("conflicts".into(), Value::Array(conflicts));
-        e.detail.insert("current".into(), json!(self.now.ns));
-        let mut helps = vec![];
-        if !older.is_empty() {
-            helps.push(format!("`shadow pull {label}{on}` brings what is newer into the file"));
-        }
-        if both.iter().any(|(_, c)| c.became == Became::Changed) {
-            helps.push(format!("put both changes into {label}, then `shadow save {label}{on} --replace`"));
-        } else if older.iter().any(|c| c.by.is_some() || c.docs_only) {
-            helps.push(format!("to go back to what the file has, `shadow save {label}{on} --replace`"));
-        }
-        e.help.extend(helps.into_iter().map(Help::msg));
-        Ok(Box::new(e))
     }
 
     /// The text of what a version calls `name`, as a file would say it. None if it isn't there.
@@ -289,39 +278,123 @@ impl Beside<'_> {
         let (docs, members) = cb.doc_source(&side.ns, &side.map, name).await?.unwrap_or_default();
         Ok(Some(shadow_docs::with_docs(&with_visibility(text, side.map.public.contains(name)), &docs, &members)))
     }
+}
 
-    /// Note what the file says now that this edit is on the branch. Returns what it has no more,
-    /// though the branch does.
-    async fn remember(&mut self, edit: &EditResult, left: &[Left]) -> Vec<String> {
-        let mut new = Saved { at: At { ns: edit.result.clone(), docs: edit.doc_map.clone() }, ..Default::default() };
-        new.said = self.parts.iter().map(|p| (p.key(), p.digest.clone())).collect();
-        let stays = self.stayed.iter().filter(|(i, _)| edit.todos.iter().any(|t| t.name == self.parts[*i].name));
-        let behind = left.iter().map(|(i, _, at)| (i, at)).chain(stays.map(|(i, at)| (i, at)));
-        new.behind = behind.map(|(i, at)| (self.parts[*i].key(), at.clone())).collect();
-        let gone = self.gone(&mut new).await;
-        self.notes.keep(self.file.path, self.branch, new);
-        gone
-    }
-
-    /// Note what the file has no more, though the branch does. Returns what it lost since the last
-    /// time.
-    async fn gone(&mut self, new: &mut Saved) -> Vec<String> {
-        let Some(old) = &self.saved else { return vec![] };
-        let known = |name: &String| Some((name.clone(), old.gone.get(name).or_else(|| Some(old.of(name)?.1))?.clone()));
-        let mut gone: IndexMap<String, At> = old.gone.keys().chain(old.said.keys()).filter(|n| !new.said.contains_key(*n)).filter_map(known).collect();
-        if gone.is_empty() {
-            return vec![];
+/// Why nothing was saved: what both changed, each at its place, with who did it on the branch and
+/// what that has now; and what is older in the files.
+fn refusal(files: &[File<'_>], all: &[Sorted], now: &At, me: &Look, o: &Options<'_>) -> Box<ShadowError> {
+    let (branch, on, again) = (o.branch, on(o.branch), o.again(files));
+    let both: Vec<(&File, &Conflict)> = files.iter().zip(all).flat_map(|(f, s)| s.both.iter().map(move |c| (f, c))).collect();
+    let older: Vec<Change> = all.iter().flat_map(|s| s.older.clone()).collect();
+    let alone = both.len() == 1 && older.is_empty();
+    let error = |(file, Conflict { change: c, at, theirs }): &(&File, &Conflict)| {
+        let help = match &c.became {
+            Became::Deleted => Some(format!("take it out of {} too, or bring it back with `{again} --replace`", file.label)),
+            Became::Renamed(to) => Some(format!("call it `{to}` in {} too, or declare another `{}` with `{again} --replace`", file.label, c.name)),
+            Became::Taken => Some(format!("give yours another name, or put it in the place of that with `{again} --replace`")),
+            Became::Changed | Became::Behind(_) => None,
+        };
+        let mut notes: Vec<String> = c.said(me).into_iter().map(|said| format!("on {branch}: {said}")).collect();
+        notes.extend(theirs.as_ref().map(|text| match text.lines().count() {
+            ..=SHOWN if file.guide.is_none() => {
+                let more = if help.is_some() || alone { "\n" } else { "" };
+                format!("{branch} has it as\n\n{}{more}", indent(text))
+            }
+            _ => format!("`{}{on}` shows what {branch} has", c.shown_by()),
+        }));
+        let parts = DiagParts::default().id("S0501").span(*at).notes(notes).help(help.into_iter().map(Help::msg).collect());
+        let mut e = ShadowError::new("stale", c.both(branch), None, Map::new(), parts);
+        (e.file, e.source) = (Some(file.label.into()), Some(file.text.into()));
+        e
+    };
+    let mut errors: Vec<ShadowError> = both.iter().map(error).collect();
+    let changes = || both.iter().map(|(_, c)| &c.change).chain(&older);
+    let conflicts: Vec<Value> = changes().map(Change::to_json).collect();
+    let mut e = if alone {
+        errors.remove(0)
+    } else {
+        let these = files_of(changes());
+        let (are, have) = if these.len() == 1 { ("is", "has changes of its") } else { ("are", "have changes of their") };
+        let says = match both.len() {
+            0 => format!("{} {are} older than {branch}", list(&these)),
+            n if older.is_empty() => format!("{n} definitions were changed here and on {branch}"),
+            _ => format!("{} {are} older than {branch} and {have} own", list(&these)),
+        };
+        let mut e = ShadowError::simple("stale", format!("{says}, so nothing was saved"));
+        e.notes = newer(me, branch, &older, false);
+        if let [file] = files {
+            (e.file, e.source) = (Some(file.label.into()), Some(file.text.into()));
         }
-        let Ok(ns) = self.envs.cb.get_ns(&new.at.ns).await else { return vec![] };
-        let others = self.notes.others(self.file.path, self.branch);
-        gone.retain(|name, _| ns.contains_key(name) && !others.iter().any(|o| o.said.contains_key(name)));
-        new.gone = gone;
-        let newly: Vec<String> = new.gone.keys().filter(|n| !old.gone.contains_key(*n)).cloned().collect();
-        // One that has the rest as it was lost them. One with something else in it was only ever
-        // a place to write a change down.
-        let kept: Vec<bool> = old.said.iter().filter_map(|(n, said)| Some(new.said.get(n)? == said)).collect();
-        if kept.contains(&true) || kept.len() > newly.len() { newly } else { vec![] }
+        e.files = files.iter().map(|f| (f.label.into(), f.text.into())).collect();
+        if !errors.is_empty() {
+            let json = |own: &ShadowError| {
+                let mut json = own.to_json();
+                json["file"] = json!(own.file);
+                json
+            };
+            e.detail.insert("errors".into(), errors.iter().map(json).collect());
+        }
+        e
+    };
+    e.detail.insert("conflicts".into(), Value::Array(conflicts));
+    e.detail.insert("current".into(), json!(now.ns));
+    if !older.is_empty() {
+        e.help.push(Help::msg(format!("`{}` brings what is newer into the {}", pulls(branch, &older), who_has(&older).0)));
     }
+    let changed = files_of(both.iter().map(|(_, c)| &c.change).filter(|c| c.became == Became::Changed));
+    if !changed.is_empty() {
+        e.help.push(Help::msg(format!("put both changes into {}, then `{again} --replace`", list(&changed))));
+    } else if older.iter().any(|c| c.by.is_some() || c.docs_only) {
+        let (file, has) = who_has(&older);
+        e.help.push(Help::msg(format!("to go back to what the {file} {has}, `{again} --replace`")));
+    }
+    Box::new(e)
+}
+
+/// Note what the files say now that this edit is on the branch. Returns what they have no more,
+/// though the branch does.
+async fn remember(cb: &mut Codebase, notes: &Notes, files: &[File<'_>], all: &[Sorted], edit: &EditResult, branch: &str) -> Vec<(usize, Vec<String>)> {
+    let at = At { ns: edit.result.clone(), docs: edit.doc_map.clone() };
+    let mut new = vec![];
+    for (i, f) in all.iter().enumerate() {
+        let Some(said) = f.said.clone() else { continue };
+        let stays = f.stayed.iter().filter(|(name, ..)| edit.todos.iter().any(|t| t.name == *name)).map(|(_, key, at)| (key, at));
+        let behind = f.left.iter().map(|(c, at)| (&c.name, at)).chain(stays).map(|(key, at)| (key.clone(), at.clone()));
+        let note = Saved { at: at.clone(), said, behind: behind.collect(), ..Default::default() };
+        notes.keep(files[i].path, branch, note.clone());
+        new.push((i, note));
+    }
+    // What moved from one of them to another is not gone, and by now the notes say so.
+    let mut gone = vec![];
+    for (i, mut note) in new {
+        let Some(old) = &all[i].saved else { continue };
+        let newly = went(cb, notes, files[i].path, branch, old, &mut note).await;
+        if !note.gone.is_empty() {
+            notes.keep(files[i].path, branch, note);
+        }
+        if !newly.is_empty() {
+            gone.push((i, newly));
+        }
+    }
+    gone
+}
+
+/// Note what a file has no more, though the branch does. Returns what it lost since the last time.
+async fn went(cb: &mut Codebase, notes: &Notes, path: &str, branch: &str, old: &Saved, new: &mut Saved) -> Vec<String> {
+    let known = |name: &String| Some((name.clone(), old.gone.get(name).or_else(|| Some(old.of(name)?.1))?.clone()));
+    let mut gone: IndexMap<String, At> = old.gone.keys().chain(old.said.keys()).filter(|n| !new.said.contains_key(*n)).filter_map(known).collect();
+    if gone.is_empty() {
+        return vec![];
+    }
+    let Ok(ns) = cb.get_ns(&new.at.ns).await else { return vec![] };
+    let others = notes.others(path, branch);
+    gone.retain(|name, _| ns.contains_key(name) && !others.iter().any(|o| o.said.contains_key(name)));
+    new.gone = gone;
+    let newly: Vec<String> = new.gone.keys().filter(|n| !old.gone.contains_key(*n)).cloned().collect();
+    // One that has the rest as it was lost them. One with something else in it was only ever a
+    // place to write a change down.
+    let kept: Vec<bool> = old.said.iter().filter_map(|(n, said)| Some(new.said.get(n)? == said)).collect();
+    if kept.contains(&true) || kept.len() > newly.len() { newly } else { vec![] }
 }
 
 fn indent(text: &str) -> String {
@@ -332,39 +405,71 @@ fn indent(text: &str) -> String {
 
 /// A file as it would be on a branch, for whoever tries it out before saving it.
 pub struct Draft {
-    /// What it changes there. None: the branch has all of it.
-    pub edit: Option<Edit>,
+    pub edit: Edit,
     /// What the file has as it was on the branch before. The draft has it as it is there now.
     pub left: Vec<Change>,
     /// What both changed. The draft has it as it is in the file.
     pub both: Vec<Change>,
     /// What the file says for each of its definitions, in short, to tell which ones change.
     pub says: IndexMap<String, String>,
+    /// Whether it says anything that the branch doesn't have.
+    pub news: bool,
+    parts: Vec<Part>,
+}
+
+impl Draft {
+    /// Whether the code of a definition in it names something.
+    pub fn uses(&self, def: &str, name: &str) -> bool {
+        self.parts.iter().any(|p| p.name == def && p.uses(name))
+    }
+
+    /// Whether the branch has all of it.
+    pub fn is_there(&self) -> bool {
+        self.edit.there
+    }
+
+    /// Whether this edit, made of it, has something of the newest version that the branch left on an
+    /// older one.
+    pub fn brings(&self, made: &EditResult) -> bool {
+        self.edit.stayed.iter().any(|(name, _)| made.todos.iter().all(|t| t.name != *name))
+    }
 }
 
 /// What a file changes on a branch, which [`save`] would refuse where others changed the same.
-/// It says what is wrong with the file only when that is made.
-pub async fn draft(envs: &mut Environments, notes: &Notes, file: File<'_>, branch: &str, me: &str, lints: &LintConfig) -> Result<Draft> {
-    let Some(mut b) = beside(envs, notes, file, branch, None).await? else {
-        let edit = Edit { request: request(&file, file.text.into(), lints), stayed: vec![] };
-        return Ok(Draft { edit: Some(edit), left: vec![], both: vec![], says: IndexMap::new() });
+/// Fails if the file doesn't parse.
+pub async fn draft(envs: &mut Environments, notes: &Notes, file: File<'_>, branch: &str, me: &str) -> Result<Draft> {
+    let at = now(&mut envs.cb, branch).await?.unwrap_or_default();
+    let Some(mut b) = beside(envs, notes, file, branch, at, None) else {
+        shadow_lang::parse_file(file.text).map_err(|e| of(&file, e))?;
+        // It has something twice, as its edit says.
+        return Ok(Draft { edit: Edit::of(&file), left: vec![], both: vec![], says: IndexMap::new(), news: true, parts: vec![] });
     };
     let says = b.parts.iter().map(|p| (p.key(), p.digest.clone())).collect();
     if b.as_saved() {
-        return Ok(Draft { edit: None, left: vec![], both: vec![], says });
+        let edit = Edit { there: true, ..b.edit(&HashSet::new()) };
+        return Ok(Draft { edit, left: vec![], both: vec![], says, news: false, parts: b.parts });
     }
-    let (mut left, mut both): (Vec<Left>, _) = (vec![], vec![]);
+    let (mut left, mut both, mut out) = (vec![], vec![], HashSet::new());
     for (i, whose) in b.verdicts(me).await?.0.into_iter().enumerate() {
         match whose {
             Verdict::Ours => {}
-            Verdict::Theirs(change, at) | Verdict::Older(change, at) => left.push((i, change, at)),
+            Verdict::Theirs(change, _) | Verdict::Older(change, _) => {
+                out.insert(i);
+                left.push(change);
+            }
             Verdict::Both(change, _) => both.push(change),
         }
     }
-    let kept: Vec<usize> = (0..b.parts.len()).filter(|i| !left.iter().any(|(l, ..)| l == i)).collect();
-    let out = left.iter().map(|(i, ..)| *i).collect();
-    let edit = if !b.stayed.is_empty() || b.differs(&kept).await? { Some(b.without(&out, lints)) } else { None };
-    Ok(Draft { edit, left: left.into_iter().map(|(_, c, _)| c).collect(), both, says })
+    let kept: Vec<usize> = (0..b.parts.len()).filter(|i| !out.contains(i)).collect();
+    let news = b.differs(&kept).await?;
+    let edit = Edit { there: !news && b.stayed.is_empty(), ..b.edit(&out) };
+    Ok(Draft { edit, left, both, says, news, parts: b.parts })
+}
+
+/// An error in a file.
+fn of(file: &File<'_>, mut e: Box<ShadowError>) -> Box<ShadowError> {
+    (e.file, e.source) = (Some(file.label.into()), Some(file.text.into()));
+    e
 }
 
 // ---------- pulling ----------
@@ -394,10 +499,12 @@ impl Pulled {
 
 /// What a file that somebody saves to a branch doesn't have of what others changed there.
 pub async fn pull(envs: &mut Environments, notes: &Notes, file: File<'_>, branch: &str, me: &str) -> Result<Pulled> {
-    let Some(mut b) = beside(envs, notes, file, branch, None).await? else {
-        shadow_lang::parse_file(file.text)?;
-        let why = format!("{} has a definition twice, or there is no branch named '{branch}'", file.label);
-        return Err(Box::new(ShadowError::simple("missing", why)));
+    let Some(at) = now(&mut envs.cb, branch).await? else {
+        return Err(Box::new(ShadowError::simple("missing", format!("no branch named '{branch}'"))));
+    };
+    let Some(mut b) = beside(envs, notes, file, branch, at, None) else {
+        shadow_lang::parse_file(file.text).map_err(|e| of(&file, e))?;
+        return Err(Box::new(ShadowError::simple("missing", format!("{} has a definition twice", file.label))));
     };
     let (verdicts, unsure) = b.verdicts(me).await?;
     let today = b.side(&b.now.clone()).await?;
@@ -456,7 +563,9 @@ pub async fn pull(envs: &mut Environments, notes: &Notes, file: File<'_>, branch
         let as_there = taken.contains(&*key) || b.noted(p).is_some_and(|(said, _)| said.as_ref() == Some(&p.digest));
         note.said.insert(key, if as_there { p.digest.clone() } else { String::new() });
     }
-    b.gone(&mut note).await;
+    if let Some(old) = b.saved.take() {
+        went(&mut b.envs.cb, notes, file.path, branch, &old, &mut note).await;
+    }
     let text = (text != file.text).then_some(text);
     Ok(Pulled { text, assets, took, both, note: Some(note) })
 }

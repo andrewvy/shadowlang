@@ -68,8 +68,7 @@ for entry in "${LIBS[@]}"; do
   for d in ${deps//,/ }; do add $d >/dev/null; done
   # Named first, so its docs' examples write its names as its users do (css.px(4)).
   $S lib name shadowlang/$name >/dev/null
-  # Its code, then its docs (the guides, then the README that links them): one edit per file,
-  # in this order, in one `shadow edit`.
+  # Its code and its docs, which link each other, as one edit.
   files=($HERE/$name/*.shd $HERE/$name/docs/*.md $HERE/$name/README.md)
   out=$($S edit "${files[@]}" 2>&1) || { echo "$out" | grep -v "^  [+~-] " | head -${LINES_PER:-30}; echo "EDIT FAILED: $name"; exit 1; }
   tests $name $S test

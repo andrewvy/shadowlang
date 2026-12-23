@@ -5,6 +5,7 @@
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use shadow_core::error::ShadowError;
 use shadow_core::text::{escape, unseen, written_out};
 use std::collections::HashSet;
 use std::sync::OnceLock;
@@ -219,7 +220,24 @@ pub fn next_step(d: &Value) -> String {
 pub struct RenderOpts<'a> {
     pub source: Option<&'a str>,
     pub file: Option<&'a str>,
+    /// Others that a diagnostic may name as its `file`, each with its text.
+    pub files: &'a [(String, String)],
     pub color: bool,
+}
+
+impl<'a> RenderOpts<'a> {
+    /// With the files that an error knows.
+    pub fn of(e: &'a ShadowError, color: bool) -> RenderOpts<'a> {
+        RenderOpts { source: e.source.as_deref(), file: e.file.as_deref(), files: &e.files, color }
+    }
+
+    /// The file that a diagnostic is in, and its text.
+    fn file_of(&self, d: &Value) -> (&'a str, Option<&'a str>) {
+        match s(d, "file").and_then(|name| self.files.iter().find(|(file, _)| file == name)) {
+            Some((file, text)) => (file, Some(text)),
+            None => (self.file.unwrap_or("<input>"), self.source),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -393,8 +411,8 @@ fn says_more(id: &str) -> bool {
 pub fn render(input: &Value, opts: &RenderOpts) -> String {
     let d = to_diag(input);
     let c = opts.color;
-    let file = opts.file.unwrap_or("<input>");
-    let lines: Option<Vec<Vec<u16>>> = opts.source.map(|s| s.split('\n').map(u16s).collect());
+    let (file, source) = opts.file_of(&d);
+    let lines: Option<Vec<Vec<u16>>> = source.map(|s| s.split('\n').map(u16s).collect());
     let sev = s(&d, "severity").unwrap_or("error");
     let mut out: Vec<String> = vec![];
     let id = s(&d, "id").filter(|i| says_more(i)).map(|i| format!("[{i}]")).unwrap_or_default();
@@ -479,7 +497,7 @@ pub fn render(input: &Value, opts: &RenderOpts) -> String {
     for h in helps {
         out.push(format!("{}: {}", paint(c, Style::Cyan, "help"), s(h, "message").unwrap_or("")));
         let edits = arr(h, "edits");
-        if let (false, Some(src), Some(lines)) = (edits.is_empty(), opts.source, &lines) {
+        if let (false, Some(src), Some(lines)) = (edits.is_empty(), source, &lines) {
             out.extend(render_fix(src, lines, edits, &gut, c));
         }
     }

@@ -232,7 +232,7 @@ impl Codebase {
         // Each text has to be read as the definition it is for, and none as a part of another's.
         let read = |text: &str, own: &[(String, String)]| {
             let (mut read, _) = parse_program_imports(text)?;
-            self.name_impls(ns, &mut read, &[]);
+            self.name_impls(ns, &mut read, |_| &[]);
             Ok::<bool, Box<ShadowError>>(read.iter().map(|d| d.name()).eq(own.iter().map(|(name, _)| name.as_str())))
         };
         if !read(&text, own).unwrap_or(false) {

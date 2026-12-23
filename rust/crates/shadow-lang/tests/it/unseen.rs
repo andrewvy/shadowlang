@@ -81,7 +81,7 @@ fn what_is_wrong_before_it_comes_first() {
 fn the_error_shows_it() {
     let src = "fn admin(role: Text): Bool {\n  role == \"\u{200b}user\u{202e}\" // \u{2066}all\n}";
     let e = wrong(src);
-    let shown = render(&e, &RenderOpts { source: Some(src), file: Some("a.shd"), color: false });
+    let shown = render(&e, &RenderOpts { source: Some(src), file: Some("a.shd"), ..Default::default() });
     assert_eq!(
         shown,
         r#"error[S0113]: a character that nobody sees
@@ -113,6 +113,6 @@ fn a_mark_after_it_is_where_it_should_be() {
     // An error of its own on a line with one that a raw text of an earlier version still has.
     let src = "a\u{200b}b c";
     let e = json!({ "code": "type", "id": "S0201", "message": "no c", "span": { "start": { "line": 1, "col": 5 }, "end": { "line": 1, "col": 6 } }, "label": "here" });
-    let shown = render(&e, &RenderOpts { source: Some(src), file: Some("a.shd"), color: false });
+    let shown = render(&e, &RenderOpts { source: Some(src), file: Some("a.shd"), ..Default::default() });
     assert!(shown.contains("1 | a\\u{200b}b c\n  |            ^ here"), "{shown}");
 }

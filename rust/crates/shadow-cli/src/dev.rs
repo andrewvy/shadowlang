@@ -157,6 +157,8 @@ struct Session {
     before: Option<Before>,
     /// What was wrong with each file when that was last said.
     wrong: HashMap<String, String>,
+    /// The files that wait for these, each as it was when that was last said.
+    waits: HashMap<String, u64>,
     /// What the files have, until that is said with their tests.
     first: Option<Vec<(String, usize)>>,
     /// Whether the tests of what is served are still to run, and how those did that failed last.
@@ -267,6 +269,7 @@ pub async fn command(ws: &mut Workspace, a: &Args, branch: &str) -> R<u8> {
         stays: false,
         before: None,
         wrong: HashMap::new(),
+        waits: HashMap::new(),
         first: None,
         due: false,
         failing: vec![],
@@ -280,7 +283,7 @@ pub async fn command(ws: &mut Workspace, a: &Args, branch: &str) -> R<u8> {
     };
     let unsaved: Vec<&str> = session.unsaved.iter().filter_map(|i| Some(files.all.get(*i)?.label.as_str())).collect();
     if ended.is_ok() && !unsaved.is_empty() {
-        println!("\n{}", words::unsaved(&unsaved, branch));
+        println!("\n{}", words::unsaved(&unsaved, files.are_all(), branch));
     }
     session.server.stop().await;
     ended.map(|_| 0)
@@ -344,8 +347,6 @@ impl Session {
         let first = self.before.is_none();
         let now = self.drafter.make(files).await?;
         self.unsaved.clone_from(&now.unsaved);
-        // Saved in this order, each finds what it needs.
-        self.unsaved.sort_by_key(|i| self.drafter.nth(&files[*i].path));
         // For the terminal, and without color for the pages.
         let (mut said, mut page) = (vec![], vec![]);
         let plain = Look::default();
@@ -366,7 +367,8 @@ impl Session {
             said.push(format!("{} is now {}", self.drafter.branch, self.look.version(&at)));
         }
         for (i, w) in files.iter().enumerate() {
-            let was_wrong = now.files[i].is_some() && self.wrong.remove(&w.path).is_some();
+            let fits = now.files[i].is_some() && now.wrong.iter().all(|(at, _)| *at != i);
+            let was_wrong = fits && self.wrong.remove(&w.path).is_some();
             match changes.iter().find(|(at, _)| *at == i) {
                 Some((_, c)) => said.push(words::changed(&self.look, &w.label, w.text.is_none(), c)),
                 None if was_wrong && !first => said.push(words::changed(&self.look, &w.label, false, &Changes::default())),
@@ -382,6 +384,17 @@ impl Session {
             }
             page.push(text);
         }
+        let news: Vec<&Written> = now.waits.iter().map(|i| &files[*i]).collect();
+        let waits: HashMap<String, u64> = news.iter().map(|w| (w.path.clone(), w.nth)).collect();
+        if !news.is_empty() {
+            let line = words::waits(&news.iter().map(|w| &*w.label).collect::<Vec<_>>(), &now.wrong.iter().map(|(i, _)| &*files[*i].label).collect::<Vec<_>>());
+            // Again when somebody has changed one of them.
+            if waits.iter().any(|(path, nth)| self.waits.get(path) != Some(nth)) {
+                said.push(line.clone());
+            }
+            page.push(line);
+        }
+        self.waits = waits;
         // Without its routes a file that doesn't fit may be all that is missing.
         if let Some(why) = stays.filter(|why| now.wrong.is_empty() || !matches!(why, Stays::NoRoutes(Router::Missing(_)))) {
             said.push(words::stays(&self.look, &why));
@@ -394,7 +407,7 @@ impl Session {
             let same = was == self.served.as_ref().map(|s| s.ns.clone());
             let shows = match &self.served {
                 None => "There is nothing to show yet.",
-                Some(_) if first => "The page shows what is saved.",
+                Some(_) if first && now.files.iter().flatten().all(|d| !d.news) => "The page shows what is saved.",
                 Some(_) if same => "The page stays as it was.",
                 Some(_) => "The page shows the rest.",
             };
@@ -497,11 +510,11 @@ impl Session {
         let (look, branch) = (&self.look, &self.drafter.branch);
         let mut all = vec![];
         for (w, d) in files.iter().zip(&now.files).filter_map(|(w, d)| Some((w, d.as_ref()?))) {
-            let newer = saved::newer(look, &w.label, branch, &d.left, true);
+            let newer = saved::newer(look, branch, &d.left, true);
             if !newer.is_empty() {
-                all.push(format!("{}\n  {}", newer.join("\n"), look.dim(&format!("shadow pull {} brings that into the file", w.label))));
+                all.push(format!("{}\n  {}", newer.join("\n"), look.dim(&format!("{} brings that into the file", saved::pulls(branch, &d.left)))));
             }
-            all.extend(d.both.iter().map(|c| format!("{} {}: the page has what {} says", look.yellow("!"), c.both(&w.label, branch), w.label)));
+            all.extend(d.both.iter().map(|c| format!("{} {}: the page has what {} says", look.yellow("!"), c.both(branch), w.label)));
         }
         for t in &now.todos {
             let why = t.error.strip_prefix(&format!("{}: ", t.name)).unwrap_or(&t.error);

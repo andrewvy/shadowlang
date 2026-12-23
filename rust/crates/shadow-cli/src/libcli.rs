@@ -245,7 +245,7 @@ impl HubRegistry {
 /// Warn of what an edit of the library `alias` found, as `shadow edit` does.
 fn warn(alias: &str, r: &EditResult) {
     if !r.warnings.is_empty() {
-        let ro = RenderOpts { source: None, file: Some(alias), color: stderr_color() };
+        let ro = RenderOpts { file: Some(alias), color: stderr_color(), ..Default::default() };
         eprintln!("\n{}", render_warnings(&r.warnings, &ro, None));
     }
 }

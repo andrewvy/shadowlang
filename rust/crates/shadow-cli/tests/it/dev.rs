@@ -130,25 +130,35 @@ async fn a_page_follows_its_file_and_the_project_does_not() {
 
     assert_eq!(main(), before);
     #[cfg(unix)]
-    assert_eq!(dev.stop(), "\napp.shd isn't saved yet: shadow save app.shd");
+    assert_eq!(dev.stop(), "\napp.shd isn't saved yet: shadow save");
 }
 
 #[tokio::test]
-async fn files_need_not_fit_in_the_order_in_which_they_are_written() {
+async fn files_that_need_each_other_work_together() {
     let more = APP.replace("home)]", "home), Route.get(\"/about\", about)]");
     let dir = project(&[("app.shd", &more)]);
     let work = dir.path();
     let dev = Dev::start(work, &[]);
     assert!(dev.until("nothing to show yet").contains("unknown name `about`"));
     write(work, "about.shd", "fn about(): Html { <p>{hello(\"us\")}</p> }\n");
-    // Neither fits by itself, so whoever writes them gives both a while.
-    dev.until("unknown name `hello`");
-    write(work, "about.shd", "fn about(): Html { <p>All of us</p> }\n");
     let said = dev.until("✓ about.shd");
     assert!(said.contains("✓ app.shd  + hello, hello.works, home, router\n"), "{said}");
-    assert!(dev.page("/about").await.contains("<p>All of us</p>"));
+    assert!(dev.page("/about").await.contains("<p>Hello, us!</p>"));
+
+    // A file whose other half has an error waits for it, and only the error is told.
+    write(work, "app.shd", &more.replace("{hello(\"you\")}", "{hello(team())}"));
+    assert!(dev.until("stays").contains("unknown name `team`"));
+    write(work, "about.shd", "fn about(): Html { <p>{hello(team())}</p> }\n\nfn team(): Text { 5 }\n");
+    let said = dev.until("app.shd waits for about.shd");
+    assert!(said.contains("✗ about.shd\nerror[S0302]") && !said.contains("unknown name"), "{said}");
+    assert!(dev.page("/").await.contains("<h1>Hello, you!</h1>"));
+    write(work, "about.shd", "fn about(): Html { <p>{hello(team())}</p> }\n\nfn team(): Text { \"all of us\" }\n");
+    dev.until("✓ about.shd");
+    assert!(dev.page("/").await.contains("<h1>Hello, all of us!</h1>"));
+
+    // Nothing says `about` any more.
     std::fs::remove_file(work.join("about.shd")).unwrap();
-    assert!(dev.until("stays").contains("unknown name `about`"));
+    assert!(dev.until("stays").contains("unknown name"));
     write(work, "app.shd", APP);
     dev.until("✓ app.shd");
     assert!(dev.page("/about").await.starts_with("404"));

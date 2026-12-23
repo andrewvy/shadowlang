@@ -9,6 +9,7 @@ use shadow_deploy::records::{Evidence, TestResult};
 use shadow_deploy::routes::Router;
 use shadow_deploy::{brings, tested};
 use shadow_lang::diagnostics::{RenderOpts, render, to_diag};
+use shadow_tools::saved;
 use std::sync::LazyLock;
 
 /// The errors of a file that are shown. The rest often follow from them.
@@ -87,7 +88,7 @@ fn errors(look: &Look, e: &Error) -> String {
     let all = to_diag(&e.to_json());
     let several = all.get("errors").and_then(Value::as_array).filter(|l| !l.is_empty()).cloned();
     let list = several.unwrap_or_else(|| vec![all]);
-    let opts = RenderOpts { source: e.source.as_deref(), file: e.file.as_deref(), color: look.color };
+    let opts = RenderOpts::of(e, look.color);
     let more = (list.len() > ERRORS).then(|| format!("and {}", count(list.len() - ERRORS, "more error")));
     list.iter().take(ERRORS).map(|d| render(d, &opts)).chain(more).collect::<Vec<_>>().join("\n\n")
 }
@@ -118,14 +119,24 @@ fn outdented(lines: &[String], by: usize) -> String {
     all.split('\n').map(|l| &l[l.bytes().take(by).take_while(|b| *b == b' ').count()..]).collect::<Vec<_>>().join("\n")
 }
 
-/// The files that nobody has saved, and how to.
-pub fn unsaved(labels: &[&str], branch: &str) -> String {
-    let on = if branch == "main" { String::new() } else { format!(" --on {branch}") };
+/// `app.shd`, `app.shd and page.shd`, `4 files`.
+fn these(labels: &[&str]) -> String {
     match labels {
-        [one] => format!("{one} isn't saved yet: shadow save {one}{on}"),
-        [_, _, _, _, ..] => format!("{} files aren't saved yet", labels.len()),
-        few => format!("{} aren't saved yet: shadow save {}{on}", list(&few.iter().map(|l| l.to_string()).collect::<Vec<_>>()), few.join(" ")),
+        [_, _, _, _, ..] => count(labels.len(), "file"),
+        few => list(&few.iter().map(|l| l.to_string()).collect::<Vec<_>>()),
     }
+}
+
+/// `page.shd waits for app.shd`: nothing is wrong with it but that the other doesn't fit.
+pub fn waits(labels: &[&str], wrong: &[&str]) -> String {
+    format!("{} {} for {}", these(labels), if labels.len() == 1 { "waits" } else { "wait" }, these(wrong))
+}
+
+/// The files that nobody has saved, and how to. `all`: they are all that the project has.
+pub fn unsaved(labels: &[&str], all: bool, branch: &str) -> String {
+    let files: String = if all { String::new() } else { labels.iter().map(|l| format!(" {l}")).collect() };
+    let are = if labels.len() == 1 { "isn't" } else { "aren't" };
+    format!("{} {are} saved yet: shadow save{files}{}", these(labels), saved::on(branch))
 }
 
 /// A line of the server's log for whoever writes the app. None: it says how far the server is with
@@ -174,9 +185,10 @@ mod tests {
 
     #[test]
     fn it_ends_with_how_to_save() {
-        assert_eq!(unsaved(&["app.shd"], "main"), "app.shd isn't saved yet: shadow save app.shd");
-        assert_eq!(unsaved(&["b.shd", "a.shd"], "sketch"), "b.shd and a.shd aren't saved yet: shadow save b.shd a.shd --on sketch");
-        assert_eq!(unsaved(&["a", "b", "c", "d"], "main"), "4 files aren't saved yet");
+        assert_eq!(unsaved(&["app.shd"], true, "main"), "app.shd isn't saved yet: shadow save");
+        assert_eq!(unsaved(&["app.shd"], false, "main"), "app.shd isn't saved yet: shadow save app.shd");
+        assert_eq!(unsaved(&["a.shd", "b.shd"], false, "sketch"), "a.shd and b.shd aren't saved yet: shadow save a.shd b.shd --on sketch");
+        assert_eq!(unsaved(&["a", "b", "c", "d"], true, "main"), "4 files aren't saved yet: shadow save");
     }
 
     #[test]

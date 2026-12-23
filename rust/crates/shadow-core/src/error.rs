@@ -43,7 +43,7 @@ impl Span {
 }
 
 /// How safe a suggested fix is, after rustc's Applicability.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Applicability {
     /// Apply it without review.
@@ -54,14 +54,14 @@ pub enum Applicability {
     Placeholder,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Edit {
     pub span: Span,
     pub text: String,
 }
 
 /// A `help:` line: what to do, and optionally the exact edit.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Help {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -80,7 +80,7 @@ impl Help {
 }
 
 /// A secondary label: another place in the source that explains the error.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Label {
     pub span: Span,
     pub message: String,
@@ -145,6 +145,8 @@ pub struct ShadowError {
     /// Set by the caller that knows the source text, for rendering snippets.
     pub source: Option<String>,
     pub file: Option<String>,
+    /// The texts of the files that the errors in `detail` name, by those names.
+    pub files: Vec<(String, String)>,
 }
 
 impl ShadowError {
@@ -163,6 +165,7 @@ impl ShadowError {
             help: parts.help.unwrap_or_default(),
             source: None,
             file: None,
+            files: vec![],
         }
     }
 
@@ -187,6 +190,16 @@ impl ShadowError {
         }
     }
 
+    /// With each place in the source that it names moved. What `detail` has stays.
+    pub fn moved(mut self: Box<Self>, to: impl Fn(Pos) -> Pos) -> Box<Self> {
+        self.pos = self.pos.map(&to);
+        let edits = self.help.iter_mut().flat_map(|h| h.edits.iter_mut().flatten()).map(|e| &mut e.span);
+        for span in self.span.iter_mut().chain(self.labels.iter_mut().map(|l| &mut l.span)).chain(edits) {
+            *span = Span { start: to(span.start), end: span.end.map(&to) };
+        }
+        self
+    }
+
     /// The message with the position.
     pub fn message(&self) -> String {
         match self.pos {
@@ -195,9 +208,27 @@ impl ShadowError {
         }
     }
 
-    /// The message for a line that shows no code. See [`in_a_line`].
-    pub fn in_a_line(&self) -> String {
-        in_a_line(&self.text, self.label.as_deref(), self.pos)
+    /// What is wrong, for a line that shows no code: the message, which types those are that
+    /// differ, and the position, with the file that it is in where there are several.
+    pub fn in_a_line(&self, file: Option<&str>) -> String {
+        let types = self.label.as_ref().filter(|_| self.text == "mismatched types").map(|l| format!(", {l}")).unwrap_or_default();
+        let file = file.map(|f| format!("{f}, ")).unwrap_or_default();
+        let at = self.pos.map(|p| format!(" ({file}line {}, col {})", p.line, p.col)).unwrap_or_default();
+        format!("{}{types}{at}", self.text)
+    }
+
+    /// The error that [`ShadowError::to_json`] wrote.
+    pub fn from_json(e: &Value) -> ShadowError {
+        fn read<T: serde::de::DeserializeOwned + Default>(v: Option<Value>) -> T {
+            v.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
+        }
+        let mut rest = e.as_object().cloned().unwrap_or_default();
+        let mut take = |key: &str| rest.shift_remove(key);
+        let (code, text, pos): (String, String, _) = (read(take("code")), read(take("message")), read(take("pos")));
+        let (id, span, label) = (read(take("id")), read(take("span")), read(take("label")));
+        let (labels, notes, help) = (read(take("labels")), read(take("notes")), read(take("help")));
+        let parts = DiagParts { id, span, label, labels, notes, help };
+        ShadowError::new(&code, text, pos, rest, parts)
     }
 
     /// `ShadowError.toJSON()`.
@@ -231,14 +262,6 @@ impl ShadowError {
         }
         Value::Object(out)
     }
-}
-
-/// What is wrong, for a line that shows no code: the message, which types those are that differ,
-/// and the position.
-pub fn in_a_line(text: &str, label: Option<&str>, pos: Option<Pos>) -> String {
-    let types = label.filter(|_| text == "mismatched types").map(|l| format!(", {l}")).unwrap_or_default();
-    let at = pos.map(|p| format!(" (line {}, col {})", p.line, p.col)).unwrap_or_default();
-    format!("{text}{types}{at}")
 }
 
 impl fmt::Display for ShadowError {

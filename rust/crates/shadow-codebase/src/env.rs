@@ -4,7 +4,7 @@ use crate::impls::Chosen;
 use crate::{Codebase, NsMap, TableNames, err};
 use indexmap::{IndexMap, IndexSet};
 use shadow_core::ast::{Def, Expr, ExprKind, Param, TermDef, Type, TypeDef, plain_name};
-use shadow_core::error::Span;
+use shadow_core::error::{Pos, Span};
 use shadow_core::short_hash;
 use shadow_lang::core::{function_names, is_builtin_typedef, library_table, map_expr, plain_encode, table_of, typedef_key, written_builtin};
 use shadow_lang::print::{Names, print_sig, print_type};
@@ -113,8 +113,8 @@ type Ctors = HashMap<String, Vec<(String, String)>>;
 /// What resolving a file's names went through.
 #[derive(Debug, Default)]
 pub struct Lookups {
-    /// The short names of the imports used (for the `unused_import` lint).
-    imports: Mutex<HashSet<String>>,
+    /// The places of the imports used (for the `unused_import` lint).
+    imports: Mutex<HashSet<Pos>>,
     /// The full names each type was found by, since [`Lookups::types`] was last asked.
     types: Mutex<HashMap<String, IndexSet<String>>>,
     /// What each name for a constructor stands for, kept where the namespace stays as it is:
@@ -128,7 +128,7 @@ impl Lookups {
         Lookups { ctors: Some(Mutex::default()), ..Lookups::default() }
     }
 
-    pub fn imports(&self) -> HashSet<String> {
+    pub fn imports(&self) -> HashSet<Pos> {
         self.imports.lock().map(|u| u.clone()).unwrap_or_default()
     }
 
@@ -183,7 +183,7 @@ impl Ctx<'_> {
         let Ok(mut used) = self.lookups.imports.lock() else { return };
         for i in self.imports {
             if name == i.short || name.strip_prefix(i.short.as_str()).is_some_and(|r| r.starts_with('.')) {
-                used.insert(i.short.clone());
+                used.insert(i.pos);
             }
         }
     }

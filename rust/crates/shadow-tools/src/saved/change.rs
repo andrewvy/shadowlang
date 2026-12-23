@@ -21,6 +21,8 @@ pub enum Became {
 pub struct Change {
     /// What the file calls it.
     pub name: String,
+    /// The file, as its reader calls it.
+    pub file: String,
     pub became: Became,
     /// The author, what they said that they did, and when. None if that isn't known.
     pub by: Option<(String, String, String)>,
@@ -41,6 +43,7 @@ impl Change {
     pub fn to_json(&self) -> Value {
         let mut m = Map::new();
         m.insert("name".into(), json!(self.name));
+        m.insert("file".into(), json!(self.file));
         m.insert("expected".into(), json!(self.from));
         m.insert("actual".into(), json!(self.now));
         if let Became::Renamed(to) = &self.became {
@@ -59,7 +62,7 @@ impl Change {
 }
 
 /// `hello`, `hello and home`, `hello, home and 3 more`.
-fn list(names: &[&str]) -> String {
+pub(super) fn list(names: &[&str]) -> String {
     match names {
         [] => String::new(),
         [one] => (*one).into(),
@@ -77,9 +80,9 @@ pub fn older(names: &[String]) -> String {
 }
 
 impl Change {
-    /// What a file has that it calls so. A guide is the file.
-    fn called<'a>(&'a self, label: &'a str) -> &'a str {
-        if self.name.starts_with("guide ") { label } else { &self.name }
+    /// What to call it: a guide is its file.
+    pub fn called(&self) -> &str {
+        if self.name.starts_with("guide ") { &self.file } else { &self.name }
     }
 
     /// The command that shows what the branch has.
@@ -93,8 +96,8 @@ impl Change {
     }
 
     /// Of one that both changed.
-    pub fn both(&self, label: &str, branch: &str) -> String {
-        let name = self.called(label);
+    pub fn both(&self, branch: &str) -> String {
+        let name = self.called();
         match &self.became {
             Became::Changed => format!("`{name}` was changed here and on {branch}"),
             Became::Deleted => format!("`{name}` was changed here and deleted on {branch}"),
@@ -127,20 +130,20 @@ pub fn grouped(changes: &[Change]) -> Vec<Vec<&Change>> {
 
 /// For people: a line for each change, with the names that it did the same to, what `words` says
 /// of them, and who it was by. Of many changes, only how many more names there are.
-fn told(look: &Look, label: &str, changes: &[Change], words: impl Fn(&str, bool, &Change) -> String, so: &str) -> Vec<String> {
+fn told(look: &Look, changes: &[Change], words: impl Fn(&str, bool, &Change) -> String, so: &str) -> Vec<String> {
     const LINES: usize = 6;
     let groups = grouped(changes);
     let shown = if groups.len() > LINES + 1 { LINES } else { groups.len() };
     let line = |group: &Vec<&Change>| {
-        let names: Vec<&str> = group.iter().map(|c| c.called(label)).collect();
+        let names: Vec<&str> = group.iter().map(|c| c.called()).collect();
         words(&list(&names), names.len() == 1, group[0]) + &group[0].said(look).map(|said| format!(": {said}")).unwrap_or_default()
     };
     let more: usize = groups[shown..].iter().map(Vec::len).sum();
     groups[..shown].iter().map(line).chain((more > 0).then(|| format!("{so} {more} more"))).collect()
 }
 
-/// What a branch has newer than a file. `stays`: that a save leaves it so.
-pub fn newer(look: &Look, label: &str, branch: &str, changes: &[Change], stays: bool) -> Vec<String> {
+/// What a branch has newer than the files. `stays`: that a save leaves it so.
+pub fn newer(look: &Look, branch: &str, changes: &[Change], stays: bool) -> Vec<String> {
     let words = |names: &str, one: bool, c: &Change| {
         let (what, so) = match &c.became {
             Became::Renamed(to) => (format!("{names} is called {to} on {branch} now"), ""),
@@ -152,24 +155,57 @@ pub fn newer(look: &Look, label: &str, branch: &str, changes: &[Change], stays: 
         };
         what + if stays { so } else { "" }
     };
-    told(look, label, changes, words, "so are")
+    told(look, changes, words, "so are")
 }
 
-/// The command that saves what a file has of these as it is, for somebody who goes back to that on
-/// purpose. Of others' changes it says so only to who asked for that: undoing them is rather a
-/// mistake.
-pub(super) fn going_back(me: &str, asked: bool, label: &str, branch: &str, left: &[Change]) -> Option<String> {
+/// The command that saves these files, or all of a project without any.
+pub(super) fn saves(files: &[&str], branch: &str) -> String {
+    let files: String = files.iter().map(|f| format!(" {f}")).collect();
+    format!("shadow save{files}{}", on(branch))
+}
+
+/// The files that have these.
+pub(super) fn files_of<'a>(changes: impl IntoIterator<Item = &'a Change>) -> Vec<&'a str> {
+    let mut files: Vec<&str> = vec![];
+    for c in changes {
+        if !files.contains(&&*c.file) {
+            files.push(&c.file);
+        }
+    }
+    files
+}
+
+/// How to speak of the files that have these: `the file has`, `the files have`.
+pub fn who_has(changes: &[Change]) -> (&'static str, &'static str) {
+    if files_of(changes).len() == 1 { ("file", "has") } else { ("files", "have") }
+}
+
+/// The command that brings what a branch has newer into its files.
+pub fn pulls(branch: &str, changes: &[Change]) -> String {
+    const NAMED: usize = 3;
+    let files: String = match files_of(changes) {
+        // All that were saved before.
+        many if many.len() > NAMED => String::new(),
+        few => few.iter().map(|f| format!(" {f}")).collect(),
+    };
+    format!("shadow pull{files}{}", on(branch))
+}
+
+/// The command that saves what the files have of these as it is, for somebody who goes back to that
+/// on purpose: `save` says so for these names too. Of others' changes that is told only to who
+/// asked for it: undoing them is rather a mistake.
+pub(super) fn going_back(save: &str, me: &str, asked: bool, left: &[Change]) -> Option<String> {
     let code = left.iter().all(|c| c.became == Became::Changed && !c.name.contains(' '));
     let mine = || left.iter().all(|c| c.by.as_ref().is_some_and(|(who, ..)| who == me));
     let names: Vec<&str> = left.iter().map(|c| c.name.as_str()).collect();
-    (code && !left.is_empty() && (asked || mine())).then(|| format!("shadow save {label}{} --replace={}", on(branch), names.join(",")))
+    (code && !left.is_empty() && (asked || mine())).then(|| format!("{save} --replace={}", names.join(",")))
 }
 
-/// What a file replaced on a branch, though nobody knows whether its author had seen it.
-pub fn replacing(look: &Look, label: &str, branch: &str, changes: &[Change]) -> Vec<String> {
+/// What files replaced on a branch, though nobody knows whether their author had seen it.
+pub fn replacing(look: &Look, branch: &str, changes: &[Change]) -> Vec<String> {
     let words = |names: &str, one: bool, _: &Change| match one {
         true => format!("{names} replaces the one on {branch}"),
         false => format!("{names} replace the ones on {branch}"),
     };
-    told(look, label, changes, words, "so do")
+    told(look, changes, words, "so do")
 }
