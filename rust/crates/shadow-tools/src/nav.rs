@@ -23,6 +23,7 @@ use shadow_lang::parser::parse_type;
 use shadow_lang::print::{Names, print_sig, print_type};
 use shadow_lang::resolve::suggest;
 use shadow_lang::surface::SType;
+use shadow_runtime::router::{FALLBACK, Routing, route_request};
 use std::collections::{BTreeSet, HashMap};
 
 pub type Error = Box<ShadowError>;
@@ -527,9 +528,11 @@ impl<'a> Navigator<'a> {
                 if pattern == path {
                     return true;
                 }
-                let mut one = rec.clone();
-                one.entries = [(route.to_string(), "x".to_string())].into_iter().collect();
-                shadow_server::match_route(&one, m, path).is_some()
+                match route_request(std::iter::once(route), m, path) {
+                    Routing::Route(_) => true,
+                    Routing::Fallback => route == FALLBACK,
+                    _ => false,
+                }
             };
             // Like the server: for a concrete path, the route with the most literal segments wins.
             let literal =

@@ -54,6 +54,10 @@ pub fn encode(img: &RgbaImage, format: &str, quality: i64) -> Result<Vec<u8>, St
     let (w, h) = img.dimensions();
     let mut out = Vec::new();
     match format {
+        // WebAssembly has no AVIF encoder: rav1e is slow there and as large as the rest together.
+        #[cfg(target_family = "wasm")]
+        "avif" => return Err("this build of Shadowlang encodes no AVIF".into()),
+        #[cfg(not(target_family = "wasm"))]
         "avif" => {
             let px: Vec<ravif::RGBA8> = img.as_raw().as_chunks::<4>().0.iter().map(|&[r, g, b, a]| ravif::RGBA8::new(r, g, b, a)).collect();
             let enc = ravif::Encoder::new().with_quality(quality as f32).with_alpha_quality(quality as f32).with_speed(6).with_num_threads(Some(1));

@@ -416,7 +416,7 @@ pub async fn control(ws: &mut LspWorkspace, method: &str, p: &Value) -> R<Value>
             }
             ws.envs.cb.storage_closure([hash.as_str()]).await?;
             let defs = shadow_runtime::handlers::FrozenDefs::of(&ws.envs.cb);
-            let res = tokio::task::spawn_blocking(move || {
+            let res = shadow_store::off_thread(move || {
                 let handler = Arc::new(shadow_runtime::TestHandler::new(Some(defs.clone())));
                 let rt = shadow_runtime::Runtime::new(defs, shadow_runtime::RuntimeOptions { handler, granted: None, fuel: None });
                 let v = rt.call(&hash, args)?;
@@ -428,7 +428,7 @@ pub async fn control(ws: &mut LspWorkspace, method: &str, p: &Value) -> R<Value>
                 Ok::<_, Error>((value, effects))
             })
             .await
-            .map_err(|e| err("runtime", e.to_string()))?;
+            .map_err(|e| err("runtime", e))?;
             let (value, effects) = res?;
             Ok(json!({ "value": value, "effects": effects }))
         }

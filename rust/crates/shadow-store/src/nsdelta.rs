@@ -28,6 +28,7 @@ pub const MAX_CHAIN: usize = 32;
 pub type Names = Vec<(String, String)>;
 
 /// About how many bytes of memory they take.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn in_memory(names: &Names) -> usize {
     names.iter().map(|(n, h)| size_of::<(String, String)>() + n.len() + h.len()).sum()
 }

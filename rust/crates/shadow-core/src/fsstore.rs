@@ -73,7 +73,7 @@ struct Stamp {
     written: (u64, u64),
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 const RACY_SECS: i64 = 2;
 
 impl Stamp {
@@ -94,12 +94,18 @@ impl Stamp {
         })
     }
 
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     fn of(f: &fs::File) -> io::Result<Stamp> {
         use std::os::unix::fs::MetadataExt;
         let m = f.metadata()?;
         let ns = |s: i64, n: i64| (s as u64).wrapping_mul(1_000_000_000).wrapping_add(n as u64);
         Ok(Stamp { id: (m.dev(), m.ino()), len: m.len(), written: (ns(m.mtime(), m.mtime_nsec()), ns(m.ctime(), m.ctime_nsec())) })
+    }
+
+    /// Where files have no identity to go by (WebAssembly), a stamp is never trusted.
+    #[cfg(not(any(windows, unix)))]
+    fn of(f: &fs::File) -> io::Result<Stamp> {
+        Ok(Stamp { id: (0, 0), len: f.metadata()?.len(), written: (0, 0) })
     }
 
     /// The stamp of the file at `path` without reading it (or opening it to read), None if
@@ -131,7 +137,7 @@ impl Stamp {
         true
     }
 
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     fn trusted(&self, f: &fs::File) -> bool {
         use std::os::unix::fs::MetadataExt;
         let Ok(m) = f.metadata() else { return false };
@@ -139,6 +145,11 @@ impl Stamp {
         // Whole seconds, rounded up: the file was last changed before `newest`.
         let newest = m.mtime().max(m.ctime()) + 1;
         newest + RACY_SECS <= now
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    fn trusted(&self, _f: &fs::File) -> bool {
+        false
     }
 }
 
