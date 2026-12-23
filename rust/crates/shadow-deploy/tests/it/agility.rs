@@ -13,7 +13,7 @@ pub fn ed(n: u8) -> SigningKey {
     SigningKey::from_bytes(&[n; 32])
 }
 
-fn hybrid(principal: &str, n: u8) -> SoftwareSigner {
+pub fn hybrid(principal: &str, n: u8) -> SoftwareSigner {
     SoftwareSigner::hybrid(principal, ed(n), [n.wrapping_add(100); 32])
 }
 
@@ -54,7 +54,7 @@ fn op(fields: Value) -> Map<String, Value> {
 }
 
 /// Sign the next entry with `signers` and apply it.
-fn apply(t: &mut Trust, fields: Value, signers: &[&SoftwareSigner]) -> Result<(), String> {
+pub fn apply(t: &mut Trust, fields: Value, signers: &[&SoftwareSigner]) -> Result<(), String> {
     let entry = t.next(op(fields), "human:ada");
     let sigs = signers.iter().map(|s| sign(s, &entry, NS_TRUST)).collect();
     t.apply(SignedEntry { entry, sigs }).map_err(|e| e.message())

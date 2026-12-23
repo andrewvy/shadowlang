@@ -2,11 +2,12 @@
 //! what servers and the CLI decide: over the frozen environment corpus (records and trust logs
 //! as recorded), and over a Hub signature made by today's `HubKey`.
 
+use crate::agility::{apply, ed, hybrid, key_of, root};
 use serde_json::{Value as J, json};
 use shadow_codebase::Codebase;
 use shadow_deploy::env::verify_record_sig;
-use shadow_deploy::records::{EnvRecord, record_hash};
-use shadow_deploy::{HubKey, SignedEntry, Trust, hub_bytes, verify_hub};
+use shadow_deploy::records::{EnvRecord, NS_RECORD, record_hash};
+use shadow_deploy::{HubKey, Sign, SignedEntry, SoftwareSigner, Trust, hub_bytes, pub_key_path, sign_payload, verify_hub};
 use shadow_runtime::Value;
 use shadow_store::{MemoryStore, ObjectStore};
 use std::sync::Arc;
@@ -100,6 +101,47 @@ async fn records_and_trust_logs_check_as_servers_check_them() {
         }
     }
     assert!(checked >= 4, "the corpus has records ({checked})");
+}
+
+/// Servers read a record's key from the store, and code gets it as a value. The rest is one check.
+#[tokio::test]
+async fn a_record_checks_the_same_whatever_key_signed_it() {
+    let world = &corpus()["worlds"][0]["objects"];
+    let stored = world.as_object().unwrap().iter().find(|(k, _)| k.starts_with("refs/env/")).unwrap().1;
+    let made_by = |s: &SoftwareSigner| {
+        let mut rec: EnvRecord = serde_json::from_str(stored.as_str().unwrap()).unwrap();
+        (rec.v, rec.signer, rec.key_id, rec.sig, rec.hub) = (2, s.principal().into(), Some(s.key_id().into()), J::Null, None);
+        rec.sig = sign_payload(s, &rec.unsigned(), NS_RECORD).unwrap().to_value();
+        rec
+    };
+    // Its record, checked both ways, with what is published in the place of its key.
+    let check = async |t: &Trust, s: &SoftwareSigner, published: Option<&SoftwareSigner>| {
+        let rec = made_by(s);
+        let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+        if let Some(p) = published {
+            store.put_if_absent(&pub_key_path(s.key_id()), p.public_key()).await.unwrap();
+        }
+        let theirs = verify_record_sig(&Codebase::new(store), Some(t), &rec).await;
+        let log = t.log.iter().map(|e| jv(&json!({ "entry": e.entry, "sigs": e.sigs }))).collect();
+        let args = [jv(&rec.to_value()), Value::list(log), opt(None), opt(published.map(|p| p.public_key()))];
+        assert_eq!(result(&call("Records.verify", &args)).map(|_| ()), theirs);
+        theirs.err().unwrap_or_default()
+    };
+    let (ada, old, new) = (hybrid("human:ada", 3), SoftwareSigner::new("agent:old", ed(4)), hybrid("agent:new", 5));
+    let mut t = root(&[&ada], json!({}));
+    // Nobody enrolled them: what is published says.
+    assert_eq!((check(&t, &new, Some(&new)).await, check(&t, &old, Some(&old)).await), Default::default());
+    assert!(check(&t, &new, None).await.contains("neither enrolled nor published"));
+    assert!(check(&t, &new, Some(&old)).await.contains("neither enrolled nor published"));
+    apply(&mut t, json!({ "op": "policy", "policy": { "algorithms": { "distrusted": ["ed25519"] } } }), &[&ada]).unwrap();
+    assert!(check(&t, &old, Some(&old)).await.contains("distrusts"));
+    assert_eq!(check(&t, &new, Some(&new)).await, "");
+    // An enrolled key, and what it signed before its algorithm was retired.
+    let mut t = root(&[&ada], json!({}));
+    apply(&mut t, json!({ "op": "enroll", "key": key_of(&old, "agent") }), &[&ada, &old]).unwrap();
+    assert_eq!(check(&t, &old, None).await, "");
+    apply(&mut t, json!({ "op": "policy", "policy": { "algorithms": { "retired": ["ed25519"] } } }), &[&ada]).unwrap();
+    assert_eq!(check(&t, &old, None).await, "");
 }
 
 #[test]
