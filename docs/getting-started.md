@@ -855,16 +855,21 @@ shadow promote prod
 ```
 created prod: grants {Db, Log}, 3 routes
 note: anyone who works on this project can change prod, agents too. To require a person's approval: shadow trust env prod --strict (needs a Hub)
-promote prod: (empty) -> #15a42ae966
-  tests: 4/4 pass (4 run, 0 cached by hash)
-  effects POST /notes/:id: {Db, Log}  (+Db +Log)
-    writes the key-value store
-  effects GET /notes/:id: {Db}  (+Db)
-    reads the key-value store
-  effects GET /notes: {Db}  (+Db)
-    reads the key-value store
 ✓ prod is now coastal-fern 15a42a
+  + Add notes.add and 3 more
+  + Change describe
+  + experiment
+  + calmer labels
+  + Rename square to math.square
+    and 5 more
+
+  + POST /notes/:id  writes the key-value store; uses Log
+  + GET /notes/:id   reads the key-value store
+  + GET /notes       reads the key-value store
+  all 4 tests pass
 ```
+
+First come the changes that `prod` got, and then what they mean for everyone else: its routes, and what each does with data. `+` is new, `~` is changed, `-` is gone, and `!` asks for your attention.
 
 Before moving the pointer, `promote` gathered **evidence**: it ran the tests, worked out which effects each route uses and what data it reads and writes, and checked that `prod` grants all of the effects. Every promotion is signed and chained to the one before, so the record shows what changed and when. The note comes back in section 10: for now `prod` is an ordinary environment.
 
@@ -1314,9 +1319,12 @@ type Todo = { title: Text, done: Bool, due: Text }
 The edit goes through, but `promote` stops it:
 
 ```
-  table todos: rows an earlier Todo (#b7faa7078c) -> Todo (#626d2df8a2)  (one-way: the version served now cannot read new rows)
-  BLOCKED (1):
-    - table todos: dev holds rows written as an earlier Todo (#b7faa7078c), and no migration leads from them to Todo (#626d2df8a2); name the old shape (`shadow rename #b7faa7078c TodoV1`), write `up` and `down` functions between TodoV1 and Todo, and declare them in the table: `from TodoV1 up todoFromV1 down todoToV1` (new fields that are an `Option`, fields with their old name before them as in `#[was("old")] new: Text`, and other labels need no migration)
+✗ tidy-shore fceb21 can't go to dev yet
+  ✗ table todos: dev holds rows written as an earlier Todo, and no migration leads from them to the
+    new Todo
+    help: with `due` as an `Option`, the rows need none; otherwise name the earlier type
+          (`shadow rename '#b7faa7078c' TodoV1`), write functions from TodoV1 to Todo and back, and
+          declare them in the table: `from TodoV1 up todoFromV1 down todoToV1`
 ```
 
 The old `Todo` still exists under its hash. Give it a name, then write the two conversions and list them in the table:
@@ -1340,11 +1348,13 @@ table todos: Table<Text, Todo> {
 ```
 
 ```
-promote dev: #586c7c0157 -> #5c06b0c81b
-  ...
-  table todos: rows TodoV1 (#b7faa7078c) -> Todo (#626d2df8a2)
 ✓ dev is now placid-basin 5c06b0
-  table todos: 1 row on to Todo (#626d2df8a2)
+  + bring the todos along
+  + Add TodoV1
+  + todos have a due date
+  ~ POST /todos/:id, GET /todos/:id, GET /todos run changed code
+  all 5 tests pass
+  table todos: 1 row moved to the new Todo
 ```
 
 Before serving the new version, the server migrated the table: in one transaction, every row went through `todoFromV1`, and no request ran on the new version until that had finished. With many rows that takes a while. Until then the version before goes on answering, also on a server that starts meanwhile, and a write waits for up to 20 seconds. After that it is not made, and its request is answered with `503`.
@@ -1368,7 +1378,7 @@ The old `Todo` has no room for `due`, so the rows lose it, but the database does
   - bring the todos along
   - Add TodoV1
   - todos have a due date
-  table todos: 2 rows back to Todo (#b7faa7078c); 1 had fields it has no room for (due), kept for `shadow forward dev`
+  table todos: 2 rows moved back to the earlier Todo; 1 had fields it has no room for (due), kept for `shadow forward dev`
 ```
 
 `shadow forward dev` then gives the row its Friday back. It works in both directions: if the new type leaves out a field, a rollback brings its values back. Changes made in between win. A field that was changed keeps the change, and a row that was deleted stays deleted. A kept field goes for good once no version you can roll back or go forward to uses it.
@@ -1408,11 +1418,11 @@ A query (the library `shadowlang/db`) compares and sorts by every field that isn
 
 A database compares what is in the column and can't ask your type's `Eq` and `Order`. For an opaque type they may say something else, as an `Email` that ignores capitals does. So a query takes one only if its own module says that they go by the value inside: `impl Column<Email> {}`, with `Column.Email` in the type's `for` list. That also lets anyone who has an `Email` read this value, as a query has to, so leave it out for a type that hides what it holds.
 
-**Renaming a table.** `shadow rename todos tasks` changes what your code calls the table and nothing else. Its rows stay where they are, and nothing migrates. The database and your environments go on calling it by the name it was made with, so its SQL table is still `todos` and the grant for it is still `Db<todos>`. `promote` shows both names (`table tasks (kept as todos)`).
+**Renaming a table.** `shadow rename todos tasks` changes what your code calls the table and nothing else. Its rows stay where they are, and nothing migrates. The database and your environments go on calling it by the name it was made with, so its SQL table is still `todos` and the grant for it is still `Db<todos>`. Commands that name the grant say which table it is: ``Db<todos> (the table `tasks`)``.
 
 A `todos` you declare after that is another table, and it starts empty. The database and the grants call it `todos~2`; your code never sees the number.
 
-A table that a new version no longer uses is not deleted: `promote` says so (`table todos is not used any more; its rows stay in the database`). It also tells you when a version brings such a table back, because then its old rows are back too.
+A table that a new version no longer uses is not deleted: `promote` says so (`- table todos, its rows stay`). It also tells you when a version brings such a table back, because then its old rows are back too.
 
 **Your own managed database.** To keep the rows in a Postgres you run or rent instead, give the server its connection:
 
@@ -1861,20 +1871,15 @@ shadow promote prod --as agent:helper
   + Chat
     used by notesRoundTrip
   ! notes.addTwice still uses the old version: undeclared effect `Net<Chat>` in `notes.addTwice`
-promote prod: #15a42ae966 -> #85f5e581aa
-  ...
-  effects POST /notes/:id: {Db, Log, Net<https://chat.example>}  (+Net<https://chat.example>)
-  irreversible effects reachable: Net<https://chat.example>
-  BLOCKED (1):
-    - POST /notes/:id needs Net<https://chat.example>, which prod does not grant
-      to unblock (needs a human): promote it with `--grant 'Net<https://chat.example>'`, which grants that with this version
-      or: remove the Net<https://chat.example> call from the code behind POST /notes/:id
+✗ artful-tulip 85f5e5 can't go to prod yet
+  ✗ POST /notes/:id needs Net<https://chat.example>, which prod does not grant
+    help: a person can promote it with `--grant 'Net<https://chat.example>'`, which grants that with this version
 ```
 
 Two things happened:
 
 1. **The patch flagged a ripple effect.** `notes.addTwice` calls `notes.add` but only declares `{Db, Log}`. It stays on the old `notes.add` and shows up as a to-do, so posting can't sneak in through a caller that never asked for it.
-2. **`prod` doesn't grant `Net<https://chat.example>`**, and a request that has been sent can't be taken back.
+2. **`prod` doesn't grant `Net<https://chat.example>`**, so the change stays out. `shadow check prod` adds why that is worth a thought: `! a rollback can't undo what it sends to https://chat.example`.
 
 Here is the uncomfortable part. On this store nothing stops the agent from adding that `--grant` itself. `--as agent:helper` and `human:local` are only labels: anything that can run commands in your terminal can type any name it likes, and it can read every file you can. A name isn't a person.
 
@@ -1990,7 +1995,10 @@ shadow promote prod --grant 'Net<https://chat.example>' --as agent:helper
 ```
 
 ```
-prod needs 1 human approval for this change (grants widen: +Net<https://chat.example>; effects widen: POST /notes/:id +{Net<https://chat.example>}). Request req_55cd3cc0ad29b776 is waiting.
+This change to prod needs an approval. Request req_55cd3cc0ad29b776 waits for it.
+  + may use Net<https://chat.example>
+  ~ POST /notes/:id  now uses Net<https://chat.example>
+  ! a rollback can't undo what it sends to https://chat.example
 
 A person approves it with their passkey:
   http://localhost:7070/approve/prod/req_55cd3cc0ad29b776#k=8cmApL1xJ1VWtxiZ4dMYGi9dBxSL9J0b
@@ -2050,7 +2058,9 @@ shadow promote prod --grant 'Net<https://chat.example>'
 
 ```
 This change to prod needs an approval
-  grants widen: +Net<https://chat.example>; effects widen: POST /notes/:id +{Net<https://chat.example>}
+  + may use Net<https://chat.example>
+  ~ POST /notes/:id  now uses Net<https://chat.example>
+  ! a rollback can't undo what it sends to https://chat.example
 
 Approve it with your passkey in the browser, at
   http://localhost:7070/approve/prod/req_55cd3cc0ad29b776#k=8cmApL1xJ1VWtxiZ4dMYGi9dBxSL9J0b
@@ -2080,14 +2090,13 @@ Two more rules worth knowing: environments whose name starts with `sandbox` can 
 
 ### What a change does with your data
 
-The effect `Db<bookings>` says that a route may use the table `bookings`. It doesn't say whether it reads the bookings or deletes them. So under a route's effects, the evidence says which tables it reads and which it writes, and which labelled data (section 12) leaves the server with it:
+The effect `Db<bookings>` says that a route may use the table `bookings`. It doesn't say whether it reads the bookings or deletes them. So `check` and `promote` say of each route which tables it reads and which it writes, and which labelled data (section 12) leaves the server with it:
 
 ```
-  effects POST /bookings: {Db<bookings>, Db<members>, Net<https://mail.example>}  (+Net<https://mail.example>)
-    reads members; writes bookings, +members; sends +Member.email (personal) to https://mail.example
+  ~ POST /bookings  now sends Member.email (personal) to https://mail.example; writes members
 ```
 
-- It is there for each route and schedule that is new or runs other code. A `+` marks what the version served now doesn't do. `approve` shows only that: `! POST /bookings now writes members; sends Member.email (personal) to https://mail.example`.
+- It is there for each route and schedule that is new or runs other code, and tells only what the version served now doesn't do. `approve` shows it first: `! POST /bookings now sends Member.email (personal) to https://mail.example; writes members`.
 - Everything that the route reaches counts: its guards and layers, the libraries it calls and the jobs it starts. Like the effects, it is what the code may do, so it can say too much but not too little.
 - `any table` stands for code that takes any table it is given (`Table<Text, r>`) or works on tables by itself with `Db.read` and `Db.write`. `Db.put` and `Db.get` use the key-value store.
 - A merge request says the same of each function that it changes. `shadow request show` starts with what is new, and where in the code: `writes members: booking.confirm`.
@@ -2110,7 +2119,9 @@ Now a change waits for a person when it lets `prod` do more:
 `--writes` names the tables that are worth a look each time. Every change to the code that writes `payments` waits too, even if it does nothing new: the route itself, a function that it calls, a library, or a migration of the table's rows.
 
 ```
-prod needs 1 human approval for this change (the code that writes payments changes: POST /pay). Request req_0f3e1701cdcd898a is waiting.
+This change to prod needs an approval. Request req_0f3e1701cdcd898a waits for it.
+  ~ POST /pay runs changed code
+  the code that writes payments changes: POST /pay
 ```
 
 Everything else lands as soon as its tests pass. `shadow check prod` says beforehand whether a change has to wait, and why. A rule holds for the table, not for its name, so renaming `payments` doesn't get around it.

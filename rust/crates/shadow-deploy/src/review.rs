@@ -5,7 +5,7 @@ use crate::data::{By, News, SentNews, TableNews};
 use crate::env::Review;
 use crate::jobs;
 use crate::records::{DataUse, Evidence, Inside, LeftTable, LibraryChange, Lowered, Sent, Unconfirmed};
-use crate::util::{count, handle, people};
+use crate::util::count;
 use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
 use serde::Deserialize;
@@ -65,20 +65,28 @@ fn table_words(made: &str, called: Option<&str>) -> String {
     }
 }
 
-/// The rules that a table gets and loses, `+unique on `email`, -index on `status` and `due``.
-fn rule_words(t: &Value) -> Option<String> {
-    let rules = t.get("rules").and_then(|r| Vec::<RuleChange>::deserialize(r).ok())?;
-    let word = |r: &RuleChange| {
-        let (mark, on) = (if r.gone { "-" } else { "+" }, listed(&r.fields, "`"));
-        let Some(to) = &r.to else { return format!("{mark}{} on {on}", r.rule.name()) };
-        let also = match to.on_delete {
-            OnDelete::Refuse => "",
-            OnDelete::Cascade => " (a delete there deletes the rows here)",
-            OnDelete::Clear => " (a delete there empties the field here)",
-        };
-        format!("{mark}reference from {on} to {}{also}", to.table)
+/// The rules that a table gets and loses.
+pub(crate) fn rule_changes(t: &Value) -> Vec<RuleChange> {
+    t.get("rules").and_then(|r| Vec::deserialize(r).ok()).unwrap_or_default()
+}
+
+/// `unique on email`, `reference from by to members (a delete there deletes the rows here)`. `quote`
+/// goes around fields.
+pub(crate) fn rule_word(r: &RuleChange, quote: &str) -> String {
+    let on = listed(&r.fields, quote);
+    let Some(to) = &r.to else { return format!("{} on {on}", r.rule.name()) };
+    let also = match to.on_delete {
+        OnDelete::Refuse => "",
+        OnDelete::Cascade => " (a delete there deletes the rows here)",
+        OnDelete::Clear => " (a delete there empties the field here)",
     };
-    Some(rules.iter().map(word).collect::<Vec<_>>().join(", ")).filter(|words| !words.is_empty())
+    format!("reference from {on} to {}{also}", to.table)
+}
+
+/// `+unique on `email`, -index on `status` and `due``.
+fn rule_words(t: &Value) -> Option<String> {
+    let words: Vec<String> = rule_changes(t).iter().map(|r| format!("{}{}", if r.gone { "-" } else { "+" }, rule_word(r, "`"))).collect();
+    (!words.is_empty()).then(|| words.join(", "))
 }
 
 fn left_line(t: &LeftTable) -> String {
@@ -91,7 +99,7 @@ pub(crate) fn lowered_line(x: &Lowered) -> String {
 }
 
 /// Why each part can't be confirmed, each after `mark`.
-fn unconfirmed_lines(xs: &[Unconfirmed], mark: &str) -> Vec<String> {
+pub(crate) fn unconfirmed_lines(xs: &[Unconfirmed], mark: &str) -> Vec<String> {
     const SHOWN: usize = 20;
     let more = xs.len().saturating_sub(SHOWN);
     let lines = xs.iter().take(SHOWN).map(|x| format!("{mark}{}", x.why.replace('\n', "\n      ")));
@@ -113,18 +121,10 @@ fn inside_line(x: &Inside) -> String {
     format!("{} may now look inside the opaque type {}", shadow_lang::typecheck::list(&x.by), x.ty)
 }
 
-/// What code does with data, `reads members`, `answers with Member.email (personal)`, with a `+`
-/// at what `was` doesn't have.
-fn data_words(d: &DataUse, was: Option<&DataUse>) -> Vec<String> {
-    let news = was.map(|w| d.beyond(w)).unwrap_or_default();
-    let mark = |new: bool| if new { "+" } else { "" };
+/// What code does with data, what matters most first: `answers with Member.email (personal)`,
+/// `writes audits`, `reads members`.
+pub(crate) fn data_words(d: &DataUse) -> Vec<String> {
     let mut out = vec![];
-    for (does, tables, new) in [("reads", &d.reads, &news.reads), ("writes", &d.writes, &news.writes)] {
-        if !tables.is_empty() {
-            let tables: Vec<String> = tables.iter().map(|t| format!("{}{t}", mark(new.contains(t)))).collect();
-            out.push(format!("{does} {}", tables.join(", ")));
-        }
-    }
     let mut to: IndexMap<(&str, Option<&str>), Vec<&Sent>> = IndexMap::new();
     for s in &d.sends {
         to.entry((&s.to, s.reason.as_deref())).or_default().push(s);
@@ -133,7 +133,7 @@ fn data_words(d: &DataUse, was: Option<&DataUse>) -> Vec<String> {
         let labelled = |label: Option<Label>| {
             let some = || sent.iter().filter(|s| s.label == label);
             let kind = label.map(|l| format!("{l:?} ").to_lowercase()).unwrap_or_default();
-            let what = |s: &&Sent| format!("{}{}", mark(news.sends.contains(s)), s.what.clone().unwrap_or(format!("{kind}data")));
+            let what = |s: &&Sent| s.what.clone().unwrap_or(format!("{kind}data"));
             let named = some().any(|s| s.what.is_some()) && label.is_some();
             some().next().map(|_| some().map(what).collect::<Vec<_>>().join(", ") + &if named { format!(" ({})", kind.trim()) } else { String::new() })
         };
@@ -144,12 +144,14 @@ fn data_words(d: &DataUse, was: Option<&DataUse>) -> Vec<String> {
             to => format!("sends {what} to {to}"),
         });
     }
+    let tables = [("writes", &d.writes), ("reads", &d.reads)];
+    out.extend(tables.into_iter().filter(|(_, tables)| !tables.is_empty()).map(|(does, tables)| format!("{does} {}", tables.join(", "))));
     out
 }
 
 /// What code does with data that it did not do before: `now writes bookings`.
 pub fn data_news(now: &DataUse, was: Option<&DataUse>) -> Option<String> {
-    let words = data_words(&was.map_or_else(|| now.clone(), |was| now.beyond(was)), None).join("; ");
+    let words = data_words(&was.map_or_else(|| now.clone(), |was| now.beyond(was))).join("; ");
     (!words.is_empty()).then(|| format!("{}{words}", if was.is_some() { "now " } else { "" }))
 }
 
@@ -160,7 +162,7 @@ pub fn data_lines(news: &News) -> Vec<String> {
         format!("{what}: {}{more}", by.by.iter().map(|x| called(x)).collect::<Vec<_>>().join(", "))
     };
     let tables = |does: &str, of: &[TableNews]| of.iter().map(|t| line(format!("{does} {}", t.table), &t.by)).collect::<Vec<_>>();
-    let sent = |s: &SentNews| line(data_words(&DataUse { sends: vec![s.sent.clone()], ..DataUse::default() }, None).join(""), &s.by);
+    let sent = |s: &SentNews| line(data_words(&DataUse { sends: vec![s.sent.clone()], ..DataUse::default() }).join(""), &s.by);
     let more = (news.more > 0).then(|| format!("and {} more", news.more));
     [tables("writes", &news.writes), news.sends.iter().map(sent).collect(), tables("reads", &news.reads), more.into_iter().collect()].concat()
 }
@@ -168,7 +170,7 @@ pub fn data_lines(news: &News) -> Vec<String> {
 /// Effects as an environment grants them, `Db<notes>`: a table by the name it was made with,
 /// and what the new version calls it where that is another name. A library's goes by the
 /// library's name.
-fn effect_words(e: &Evidence, effects: &[String]) -> Vec<String> {
+pub(crate) fn effect_words(e: &Evidence, effects: &[String]) -> Vec<String> {
     let now = |x: &str| {
         let made = table_eff(x).filter(|made| table_library(made).is_none())?;
         e.tables.iter().flatten().find(|t| t["name"] == made)?["called"].as_str()
@@ -385,215 +387,7 @@ pub fn config_change_lines(c: &crate::records::ConfigChange) -> Vec<String> {
     out
 }
 
-struct Unblock {
-    blocker: String,
-    who: &'static str,
-    steps: Vec<String>,
-}
-
-macro_rules! re {
-    ($name:ident, $pat:expr) => {
-        static $name: LazyLock<Regex> = LazyLock::new(|| Regex::new($pat).unwrap());
-    };
-}
-re!(HOLES, r"hole\(s\) reachable");
-re!(FAILING, r"^failing tests: (.*)$");
-re!(NEEDS_GRANT, r"^(.+) needs (.+), which (\S+) does not grant$");
-re!(TABLE_NOTE, r" \(the table `[^`]*`\)");
-re!(NEEDS_HUMAN, r"needs? human approval");
-re!(NO_MIGRATION, r"^table (\S+): (?s:.)*no migration leads from them");
-re!(ONE_WAY, r"^table \S+: this change is one-way");
-re!(DIFFERENT, r"^table \S+: (?s:.)*different definitions are reachable");
-re!(TWICE, r"^(.+) is both a --route of this environment and a route of (\S+);");
-
-/// For each blocker: what unblocks it, and whether that needs a human.
-fn unblock_steps(e: &Evidence) -> Vec<Unblock> {
-    let env = &e.env;
-    e.blocked
-        .iter()
-        .map(|b| {
-            let u = |who, steps: Vec<String>| Unblock { blocker: b.clone(), who, steps };
-            if HOLES.is_match(b) {
-                let mut seen = IndexSet::new();
-                for h in &e.holes {
-                    seen.insert(format!("?{}", h.name));
-                }
-                let names = seen.into_iter().collect::<Vec<_>>().join(", ");
-                let names = if names.is_empty() { "the holes".to_string() } else { names };
-                return u("anyone", vec![format!("replace {names} with code and save the patch; `shadow check {env}` shows what is left")]);
-            }
-            if let Some(m) = FAILING.captures(b) {
-                let s = if m[1].contains(',') { "" } else { "s" };
-                return u("anyone", vec![format!("run `shadow test` to see why {} fail{s}, fix the code or the test, then promote again", &m[1])]);
-            }
-            if let Some(m) = NEEDS_GRANT.captures(b) {
-                let remove = format!("remove the {} call from the code behind {}", &m[2], &m[1]);
-                if e.ungranted.is_empty() {
-                    // From a Hub whose promotes can't bring grants along yet.
-                    let grants = TABLE_NOTE.replace_all(&m[2], "").replace(", ", ",+");
-                    return u("human", vec![format!("grant it: `shadow env set {env} --grant '+{grants}'`"), remove]);
-                }
-                // One promote grants what every route needs, so the last of them says it.
-                let lacking: Vec<&String> = e.blocked.iter().filter(|b| NEEDS_GRANT.is_match(b)).collect();
-                if lacking.last() != Some(&b) {
-                    return u("human", vec![]);
-                }
-                let grants = e.ungranted.join(",");
-                let remove = if lacking.len() > 1 { "remove the calls that need it".into() } else { remove };
-                // Where people approve every change, whoever asks for both leaves the choice to them.
-                return match e.approval {
-                    Some(_) => u("anyone", vec![format!("promote it with `--grant '{grants}'`: one approval covers both"), remove]),
-                    None => u("human", vec![format!("promote it with `--grant '{grants}'`, which grants that with this version"), remove]),
-                };
-            }
-            if NEEDS_HUMAN.is_match(b) {
-                return u("human", vec![format!("promote to open a request, then a person approves it with their passkey or security key: `shadow requests {env}` lists it, and `shadow approve <id>` approves it")]);
-            }
-            if NO_MIGRATION.is_match(b) {
-                return u("anyone", vec!["follow the steps in the message: name the old row type, write the up and down functions, and list them in the table".into(), format!("then `shadow check {env}`")]);
-            }
-            if ONE_WAY.is_match(b) {
-                return u("anyone", vec!["add a `down` migration to the table so the version served now can read new rows".into(), format!("or accept it: `shadow promote {env} --one-way`")]);
-            }
-            if DIFFERENT.is_match(b) {
-                return u("anyone", vec!["the `!` lines from your last `shadow save` name the functions still on the old row type; fix them so they check, then promote again".into()]);
-            }
-            if let Some(m) = TWICE.captures(b) {
-                return u("anyone", vec![format!("keep the one of {}: `shadow env set {env} --unroute \"{}\"`", &m[2], &m[1])]);
-            }
-            u("anyone", vec![format!("`shadow check {env}` shows the full evidence")])
-        })
-        .collect()
-}
-
-fn s(v: &Value, k: &str) -> Option<String> {
-    v.get(k).and_then(Value::as_str).map(str::to_string)
-}
-
-/// What a change of version was checked for, and what it does.
 /// The tests that failed, and what each says.
 pub fn failed_tests(e: &Evidence) -> Vec<String> {
     e.tests.iter().filter(|t| !t.pass).map(|t| format!("    ✗ {}", t.says().replace('\n', "\n    "))).collect()
-}
-
-pub fn format_evidence(e: &Evidence) -> String {
-    let mut lines = vec![];
-    lines.push(format!("{} {}: {} -> {}", e.kind, e.env, e.from.as_deref().map(short_hash).unwrap_or_else(|| "(empty)".into()), short_hash(&e.to)));
-    let ran = e.tests.iter().filter(|t| !t.cached).count();
-    let pass = e.tests.iter().filter(|t| t.pass).count();
-    lines.push(match e.tests.len() {
-        0 => "  tests: none".into(),
-        n => format!("  tests: {pass}/{n} pass ({ran} run, {} cached by hash)", n - ran),
-    });
-    lines.extend(failed_tests(e));
-    // An app with many routes shows the ones this version changes.
-    const SHOWN: usize = 12;
-    let changes = |route: &str| {
-        e.routes.iter().any(|r| r.added.iter().chain(&r.changed).any(|x| x.strip_prefix(route).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))))
-    };
-    let same = |d: &crate::records::EffectDelta| d.added.is_empty() && d.removed.is_empty() && !changes(&d.route);
-    let unchanged = Some(e.effect_delta.iter().filter(|d| same(d)).count()).filter(|n| *n > SHOWN);
-    if let Some(n) = unchanged {
-        lines.push(format!("  effects: as before on {n} routes"));
-    }
-    for d in e.effect_delta.iter().filter(|d| unchanged.is_none() || !same(d)) {
-        let delta: Vec<String> = d.added.iter().map(|x| format!("+{x}")).chain(d.removed.iter().map(|x| format!("-{x}"))).collect();
-        let tail = if delta.is_empty() { String::new() } else { format!("  ({})", delta.join(" ")) };
-        lines.push(format!("  effects {}: {{{}}}{tail}", called(&d.route), effect_words(e, &d.after).join(", ")));
-        if let Some(x) = e.data.iter().find(|x| x.route == d.route) {
-            let words = data_words(&x.now, x.was.as_ref()).join("; ");
-            lines.push(format!("    {}", if words.is_empty() { "uses no table any more" } else { &words }));
-        }
-    }
-    if let Some(r) = &e.routes {
-        let all: Vec<String> = [("+", &r.added), ("~", &r.changed), ("-", &r.removed)]
-            .into_iter()
-            .flat_map(|(sign, keys)| keys.iter().filter_map(move |x| Some(format!("{sign}{}", served(x)?))))
-            .collect();
-        if !all.is_empty() {
-            lines.push(format!("  routes: {}", all.join(", ")));
-        }
-    }
-    let responds: Vec<_> = e.responds.iter().flatten().collect();
-    let brief = responds.len() > SHOWN;
-    for r in responds.into_iter().filter(|r| !brief || changes(&r.route)) {
-        lines.push(format!("  {} answers {} through {}", called(&r.route), r.handler, r.impls.join(", ")));
-    }
-    for t in e.tables.iter().flatten() {
-        let shape = |n: Option<String>, h: &str| match n {
-            Some(n) if !n.is_empty() => format!("{n} ({})", short_hash(h)),
-            _ => short_hash(h),
-        };
-        let row = s(t, "row").unwrap_or_default();
-        let served = s(t, "served").filter(|x| !x.is_empty());
-        let change = match &served {
-            Some(sv) if *sv != row => format!("rows {} -> {}", shape(s(t, "servedName"), sv), shape(s(t, "rowName"), &row)),
-            _ => format!("rows {}", shape(s(t, "rowName"), &row)),
-        };
-        let older: Vec<String> = t
-            .get("shapes")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .filter(|x| *x != row && Some(*x) != served.as_deref())
-            .map(short_hash)
-            .collect();
-        let older = if older.is_empty() { String::new() } else { format!(", older rows migrate on read ({})", older.join(", ")) };
-        let one_way = t.get("oneWay").and_then(Value::as_bool).unwrap_or(false);
-        let drops: Vec<&str> = t.get("drops").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
-        let drops = match drops.join(", ") {
-            d if d.is_empty() => d,
-            d if one_way => format!(", without {d}"),
-            d => format!(", without {d} (kept while {} can {})", e.env, if e.kind == "rollback" { "go forward again" } else { "roll back" }),
-        };
-        let renamed: Vec<String> =
-            t["renamed"].as_array().into_iter().flatten().filter_map(|r| Some(format!(", {} is now {}", r["was"].as_str()?, r["now"].as_str()?))).collect();
-        let renamed = renamed.concat();
-        let back = if t["back"] == true { ", used again with the rows it held before" } else { "" };
-        let one_way = if one_way { "  (one-way: the version served now cannot read new rows)" } else { "" };
-        let table = table_words(&s(t, "name").unwrap_or_default(), t["called"].as_str());
-        lines.push(format!("  {table}: {change}{renamed}{drops}{older}{back}{one_way}"));
-        lines.extend(rule_words(t).map(|rules| format!("    rules: {rules}")));
-    }
-    lines.extend(e.left.iter().map(|t| format!("  {}", left_line(t))));
-    lines.extend(e.lowered.iter().map(|x| format!("  {}", lowered_line(x))));
-    lines.extend(e.inside.iter().map(|x| format!("  {}", inside_line(x))));
-    for l in e.libraries.iter().flatten() {
-        lines.push(format!("  library {}: {}", l.alias, library_line(l)));
-    }
-    lines.extend(unconfirmed_lines(&e.unconfirmed, "  not confirmed: "));
-    if !e.irreversible.is_empty() {
-        lines.push(format!("  irreversible effects reachable: {}", e.irreversible.join(", ")));
-    }
-    if !e.holes.is_empty() {
-        lines.push(format!("  holes reachable: {}", e.holes.iter().map(|h| format!("?{}", h.name)).collect::<Vec<_>>().join(", ")));
-    }
-    if let Some(g) = &e.grants {
-        let added = if g.added.is_empty() { String::new() } else { format!("  (+{})", g.added.join(" +")) };
-        let removed = if g.removed.is_empty() { String::new() } else { format!("  (-{})", g.removed.join(" -")) };
-        lines.push(format!("  grants: {{{}}}{added}{removed}", g.after.join(", ")));
-    }
-    if let Some(a) = &e.approval
-        && a.needed
-        && (e.approvals.len() as i64) < a.min
-    {
-        let ni = if a.not_initiator { ", not only the one who asked" } else { "" };
-        lines.push(format!("  needs approval by {}{ni}: {}", people(a.min), a.reasons.join("; ")));
-    }
-    if !e.approvals.is_empty() {
-        let who: IndexSet<&str> = e.approvals.iter().map(|a| handle(&a.principal)).collect();
-        lines.push(format!("  approved by {}", who.into_iter().collect::<Vec<_>>().join(", ")));
-    }
-    if !e.blocked.is_empty() {
-        lines.push(format!("  BLOCKED ({}):", e.blocked.len()));
-        for u in unblock_steps(e) {
-            lines.push(format!("    - {}", u.blocker));
-            for (i, st) in u.steps.iter().enumerate() {
-                let head = if i == 0 { format!("to unblock{}", if u.who == "human" { " (needs a human)" } else { "" }) } else { "or".into() };
-                lines.push(format!("      {head}: {st}"));
-            }
-        }
-    }
-    lines.join("\n")
 }

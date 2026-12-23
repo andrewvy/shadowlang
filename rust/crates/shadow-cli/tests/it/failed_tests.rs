@@ -36,7 +36,7 @@ fn it_says_why_wherever_it_is_shown() {
     assert_eq!(results[0]["error"], WHY);
 
     assert_eq!(shadow(work, &["env", "create", "live", "--route", "GET /=home"]).0, Some(0));
-    let line = format!("\n    ✗ isCheap: {}\n", WHY.replace('\n', "\n        "));
+    let line = format!("\n  ✗ 1 of 2 tests fails\n      isCheap: {}\n", WHY.replace('\n', "\n        "));
     for command in ["check", "promote"] {
         let (code, said) = shadow(work, &[command, "live"]);
         assert!(code == Some(0) && said.contains(&line), "{command}: {code:?} {said}");

@@ -4,6 +4,7 @@
 
 mod again;
 mod agility;
+mod brings;
 mod compare;
 mod confirm;
 mod data;

@@ -574,6 +574,10 @@ pub struct Evidence {
     pub blocked: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routes: Option<RouteChanges>,
+    /// Entry points that the version served now has too, and that run other code in this one. It
+    /// follows from the two versions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_code: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entries: Option<Entries>,
     /// What the environment may do from then on, when that changes. A promote only ever adds to it.
@@ -797,6 +801,7 @@ impl Evidence {
             approvals: vec![],
             blocked: vec![],
             routes: None,
+            changed_code: vec![],
             entries,
             grants: None,
             ungranted: vec![],

@@ -17,11 +17,12 @@ use shadow_core::ast::{Def, Type};
 use shadow_core::error::{Help, ShadowError};
 use shadow_core::short_hash;
 use shadow_deploy::Keyring;
+use shadow_deploy::brings;
 use shadow_deploy::comments::{self, About, Comment};
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_deploy::look::Look;
 use shadow_deploy::requests;
-use shadow_deploy::review::{failed_tests, format_evidence};
+use shadow_deploy::review::failed_tests;
 use shadow_deploy::tables::{self, Done};
 use shadow_deploy::util::iso_now;
 use shadow_deploy::waiting::Waiting;
@@ -761,7 +762,9 @@ async fn shadow_fork(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
 async fn shadow_check(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
     let (ns, held) = ws.envs.version_of(opt(a, "branch").as_deref().unwrap_or("main")).await?;
     let (evidence, ..) = ws.envs.evaluate(&need(a, "env"), &ns, &PromoteOptions { held, ..Default::default() }).await?;
-    Ok(format_evidence(&ws.envs.explained(&evidence).await))
+    let evidence = ws.envs.explained(&evidence).await;
+    let way = ws.envs.way(evidence.from.as_deref(), &evidence.to).await;
+    Ok(brings::checked(&Look::default(), &evidence, way.as_ref()))
 }
 
 async fn shadow_requests(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
@@ -871,11 +874,13 @@ async fn shadow_request_promotion(ws: &mut Workspace, a: &Map<String, Value>) ->
             let (ns, held) = ws.envs.version_of(opt(a, "branch").as_deref().unwrap_or("main")).await?;
             let opts = PromoteOptions { one_way: truthy(a.get("oneWay")), grant, held, ..Default::default() };
             match ws.envs.promote(&env, &ns, &who, opts).await {
-                Ok(r) if r.changed() => {
-                    let evidence = format_evidence(&ws.envs.explained(&r.evidence).await);
-                    Ok((format!("{evidence}\n{}", r.did(&Look::default())), r.record, Some(r.evidence)))
+                Ok(r) => {
+                    let way = if r.changed() { ws.envs.way(r.evidence.from.as_deref(), &r.evidence.to).await } else { None };
+                    let said = brings::done(&Look::default(), &ws.envs.told(&r).await, way.as_ref(), false);
+                    let got = r.changed().then_some(r.evidence);
+                    Ok((said, r.record, got))
                 }
-                r => r.map(|r| (r.did(&Look::default()), r.record, None)),
+                Err(e) => Err(e),
             }
         }
     };

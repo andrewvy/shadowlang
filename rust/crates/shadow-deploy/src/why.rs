@@ -1,7 +1,7 @@
 //! Why tests failed that answered false (`shadow_lang::why`). Each runs once more, as a copy of its
 //! code that notes what its parts are.
 
-use crate::env::{Environments, FALSE, get_json};
+use crate::env::{Environments, FALSE, Promoted, get_json};
 use crate::records::{Evidence, TestResult};
 use crate::{Result, err};
 use shadow_codebase::{Env, EnvBase, NsMap, NsNames};
@@ -73,6 +73,11 @@ impl Environments {
             self.say_why(&ns, &mut e.tests).await;
         }
         e
+    }
+
+    /// The same for what a promotion did.
+    pub async fn told(&mut self, p: &Promoted) -> Promoted {
+        Promoted { evidence: self.explained(&p.evidence).await, record: p.record.clone(), evidence_hash: p.evidence_hash.clone() }
     }
 
     /// The same for the promotion that ended with `e`, as something blocked it.

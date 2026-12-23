@@ -87,7 +87,7 @@ async fn m3_tools_let_an_agent_read_patch_test_and_request_promotion() {
     let tested = call(ws, "shadow_test", json!({})).await;
     assert!(matches(r"pass greetsByName", &tested), "{tested}");
     let promoted = call(ws, "shadow_request_promotion", json!({ "env": "prod" })).await;
-    assert!(matches(r"✓ prod is now [a-z]+-[a-z]+ [0-9a-f]{6}$", &promoted), "{promoted}");
+    assert!(matches(r"^✓ prod is now [a-z]+-[a-z]+ [0-9a-f]{6}\n  \+ add bye\n  both tests pass$", &promoted), "{promoted}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -99,9 +99,9 @@ async fn a_failed_test_says_what_was_false() {
     let why = "greetsLoudly: `greet(\"Ada\") == \"HELLO, ADA\"` is false\n    `greet(\"Ada\")` is \"Hello, Ada!\"";
     assert!(tested.contains(&format!("FAIL {why}")), "{tested}");
     // It blocks a promotion, which says it too.
-    for tool in ["shadow_check", "shadow_request_promotion"] {
-        let said = call(ws, tool, json!({ "env": "prod" })).await;
-        assert!(said.contains(&format!("\n    ✗ {}\n", why.replace('\n', "\n    "))), "{said}");
+    for (tool, mark) in [("shadow_check", "  "), ("shadow_request_promotion", "✗ ")] {
+        let said = call(ws, tool, json!({ "env": "prod" })).await + "\n";
+        assert!(said.contains(&format!("\n    {mark}{}\n", why.replace('\n', "\n    "))), "{said}");
     }
 }
 
