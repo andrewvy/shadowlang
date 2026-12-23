@@ -89,6 +89,8 @@ struct Reached<'a, K: 'static> {
     /// Where in `found` each is, by name.
     number: HashMap<String, usize>,
     known: HashMap<String, K>,
+    /// Those that were known from before and are still to be looked into. None: they never are.
+    before: Option<Vec<Found>>,
     /// Whether there was the code of all of them.
     all_read: bool,
 }
@@ -102,14 +104,42 @@ pub fn reached<K: Clone + PartialEq>(
     memo: &'static LocalKey<RefCell<Memo<K>>>,
     does: &dyn Fn(&Found, &HashMap<String, K>) -> K,
 ) -> HashMap<String, K> {
+    work_out(code, env, memo, does, Some(Vec::new()))
+}
+
+/// What the definitions do that `code` names, by name. This is the faster one, as it doesn't look
+/// into those that are known from before. So what only those use is not in the answer.
+pub fn named<K: Clone + PartialEq>(
+    code: &Expr,
+    env: &dyn TypeEnv,
+    memo: &'static LocalKey<RefCell<Memo<K>>>,
+    does: &dyn Fn(&Found, &HashMap<String, K>) -> K,
+) -> HashMap<String, K> {
+    work_out(code, env, memo, does, None)
+}
+
+fn work_out<K: Clone + PartialEq>(
+    code: &Expr,
+    env: &dyn TypeEnv,
+    memo: &'static LocalKey<RefCell<Memo<K>>>,
+    does: &dyn Fn(&Found, &HashMap<String, K>) -> K,
+    before: Option<Vec<Found>>,
+) -> HashMap<String, K> {
     const KNOWN_MAX: usize = 100_000;
-    let mut r = Reached { env, memo, found: Vec::new(), number: HashMap::new(), known: HashMap::new(), all_read: true };
+    let mut r = Reached { env, memo, found: Vec::new(), number: HashMap::new(), known: HashMap::new(), before, all_read: true };
     r.visit(code, None, None);
     let mut next = 0;
-    while next < r.found.len() {
-        let (def, cycle) = (r.found[next].def.clone(), r.found[next].cycle().map(String::from));
-        r.visit(&def.body, cycle.as_deref(), Some(next));
-        next += 1;
+    loop {
+        if let Some(f) = r.before.as_mut().and_then(Vec::pop) {
+            // Nothing has to be worked out again for it, so it is no user of what it names.
+            r.visit(&f.def.body, f.cycle(), None);
+        } else if let Some(f) = r.found.get(next) {
+            let (def, cycle) = (f.def.clone(), f.cycle().map(String::from));
+            r.visit(&def.body, cycle.as_deref(), Some(next));
+            next += 1;
+        } else {
+            break;
+        }
     }
     let Reached { found, mut known, all_read, .. } = r;
     // What was found last is used by what was found before, so it goes first.
@@ -170,7 +200,10 @@ impl<K: Clone> Reached<'_, K> {
                 Some(&i) => i,
                 None => {
                     if let Some(does) = self.remembered(&name) {
-                        self.known.insert(name, does);
+                        self.known.insert(name.clone(), does);
+                        if let Some(before) = &mut self.before {
+                            before.extend(def_of(e, cycle, self.env).map(|def| Found { name, def, users: BTreeSet::new() }));
+                        }
                         return;
                     }
                     let Some(def) = def_of(e, cycle, self.env) else {
@@ -275,6 +308,18 @@ mod tests {
         patch.open.clear();
         assert_eq!(used(&patch, 3), (vec![0, 1, 2, 4], 3));
         assert_eq!(used(&patch, 3), (vec![0, 1, 2, 4], 0));
+    }
+
+    #[test]
+    fn what_is_known_from_before_leaves_nothing_out() {
+        let patch = Patch { calls: vec![vec![1], vec![2, 3], vec![], vec![1, 4], vec![]], open: vec![], state: 15 };
+        let names = |known: HashMap<String, BTreeSet<usize>>| known.into_keys().map(|n| in_patch(&n).unwrap().into()).collect::<BTreeSet<String>>();
+        let nothing = |_: &Found, _: &HashMap<String, BTreeSet<usize>>| BTreeSet::new();
+        let all = ["0", "1", "2", "3", "4"].map(String::from).into();
+        for _ in 0..2 {
+            assert_eq!(names(reached(&function(&0), &patch, &USED, &nothing)), all);
+        }
+        assert_eq!(names(named(&function(&0), &patch, &USED, &nothing)), ["0".into()].into());
     }
 
     #[test]

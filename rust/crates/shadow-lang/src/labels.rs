@@ -1161,9 +1161,9 @@ thread_local! {
     static LABELLED: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
 }
 
-/// What every definition does that `code` reaches.
-fn reached(code: &Expr, env: &dyn TypeEnv) -> HashMap<String, Known> {
-    reach::reached(code, env, &KNOWN, &|f, known| {
+/// What the definitions do that `code` names.
+fn named(code: &Expr, env: &dyn TypeEnv) -> HashMap<String, Known> {
+    reach::named(code, env, &KNOWN, &|f, known| {
         let mut w = Walk::new(env, known, f.cycle(), &f.def, None);
         // Nothing is an error without types.
         w.definition().map(|v| w.known(&v)).unwrap_or_default()
@@ -1269,7 +1269,7 @@ pub fn check_labels(d: &TermDef, cx: &LabelContext) -> TResult<Label> {
     if !matter(d, cx.env) {
         return Ok(Label::Public);
     }
-    let known = reached(&d.body, cx.env);
+    let known = named(&d.body, cx.env);
     let mut w = Walk::new(cx.env, &known, None, d, Some(cx));
     if d.impl_.is_some() { w.methods() } else { w.check().map(|()| Label::Public) }
 }
@@ -1310,7 +1310,7 @@ pub fn leaving(d: &TermDef, cx: &LabelContext) -> (BTreeSet<Leaves>, Labelled) {
     if d.impl_.is_some() || !(public || matter(d, cx.env)) {
         return Default::default();
     }
-    let known = reached(&d.body, cx.env);
+    let known = named(&d.body, cx.env);
     let mut w = Walk { noted: Some(BTreeSet::new()), ..Walk::new(cx.env, &known, None, d, Some(cx)) };
     let mut gives = w.definition().map(|r| r.data.names).unwrap_or_default();
     let declared = result_says(d).0.unwrap_or(Label::Public);
