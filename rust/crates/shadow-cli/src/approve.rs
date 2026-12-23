@@ -304,7 +304,8 @@ pub async fn change(
             Some(req) if !json => {
                 let them = if req.needs.min > 1 { "them" } else { "it" };
                 let first = format!("{}. Request {id} waits for {them}.", needs(&req));
-                [vec![first], does(ws, &look(ws), &req).await].concat().join("\n")
+                let look = look(ws);
+                [vec![first], does(ws, &look, &req).await].concat().join("\n")
             }
             _ => e.message(),
         };
@@ -346,15 +347,14 @@ fn needs(req: &PendingRequest) -> String {
 }
 
 /// What a change to an environment would do there, and why it needs an approval.
-async fn does(ws: &Workspace, look: &Look, req: &PendingRequest) -> Vec<String> {
+async fn does(ws: &mut Workspace, look: &Look, req: &PendingRequest) -> Vec<String> {
     let kept = match &req.kept {
         Some(h) if req.kind == "promote" => evidence(ws, h).await.ok(),
         _ => None,
     };
-    match kept {
-        Some(e) => brings::asks(look, &e, &req.needs.reasons),
-        None => brief(&req.needs.reasons).iter().map(|why| format!("  {why}")).collect(),
-    }
+    let Some(e) = kept else { return brief(&req.needs.reasons).iter().map(|why| format!("  {why}")).collect() };
+    let more = ws.envs.unrouted(look, &req.env, req.ns.as_deref(), &req.entries).await;
+    [brings::asks(look, &e, &req.needs.reasons), more].concat()
 }
 
 /// What a command waits for: a request to an environment, or a trust change by its id.
@@ -557,7 +557,8 @@ pub async fn on_the_page(ws: &mut Workspace, a: &Args, json: bool, about: &About
                 "rollback" => format!("{env} is back on {version}"),
                 _ => format!("{env} is now {version}"),
             };
-            say(ws, &[vec![ws.envs.title(&req).await?], does(ws, &aside(), &req).await].concat());
+            let lines = [vec![ws.envs.title(&req).await?], does(ws, &aside(), &req).await].concat();
+            say(ws, &lines);
             let seen = marks(&votes(&ws.envs.approvals_for(env, id).await?));
             let on = Asked::new(req);
             let look = async |ws: &mut Workspace, seen: &[String]| Ok(change_now(ws, &on, seen).await?.map(done_there));

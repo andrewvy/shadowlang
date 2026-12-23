@@ -9,7 +9,7 @@ mod words;
 
 use crate::workspace::{DEV_ENV, R, Workspace, err, open_data_store};
 use crate::{Args, FIRST_PORT, env_key_path, open_db_url, port_flag, saving, term, wait_for_stop};
-use draft::{Drafted, Drafter, Router, store_err};
+use draft::{Drafted, Drafter, store_err};
 use files::{Files, Written};
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
@@ -18,6 +18,7 @@ use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_deploy::look::Look;
 use shadow_deploy::records::{Entries, Policy};
+use shadow_deploy::routes::Router;
 use shadow_lang::core::{grantable, tables};
 use shadow_lang::lint::{GROUPS, Level, LintConfig};
 use shadow_runtime::router::ROUTER;
@@ -382,7 +383,7 @@ impl Session {
             page.push(text);
         }
         // Without its routes a file that doesn't fit may be all that is missing.
-        if let Some(why) = stays.filter(|why| now.wrong.is_empty() || !matches!(why, Stays::NoRoutes(_))) {
+        if let Some(why) = stays.filter(|why| now.wrong.is_empty() || !matches!(why, Stays::NoRoutes(Router::Missing(_)))) {
             said.push(words::stays(&self.look, &why));
             page.push(words::stays(&plain, &why));
         }
@@ -463,10 +464,9 @@ impl Session {
     async fn serve(&mut self, now: &Drafted) -> R<Option<Stays>> {
         let routes = match &self.setup.routes {
             Some(routes) => routes.clone(),
-            None => match self.drafter.router(&now.names).await? {
+            None => match self.drafter.envs.router_in(&now.names).await? {
                 Router::Is(name) => Entries::from([(ROUTER.to_string(), name)]),
-                Router::Missing(page) => return Ok(Some(Stays::NoRoutes(page))),
-                Router::Several(names) => return Ok(Some(Stays::Which(names))),
+                other => return Ok(Some(Stays::NoRoutes(other))),
             },
         };
         if !self.outgrown && self.served.as_ref().is_some_and(|s| s.ns == now.ns && s.routes == routes) {

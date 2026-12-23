@@ -43,7 +43,7 @@ fn run(work: &Path, start: &str) {
 fn init_writes_it_once_and_leaves_a_projects_own() {
     let dir = tempfile::tempdir().unwrap();
     let read = |f: &str| std::fs::read_to_string(dir.path().join(f)).unwrap();
-    assert!(shadow(dir.path(), &["init", "--no-dev"]).contains("wrote AGENTS.md"));
+    assert!(shadow(dir.path(), &["init", "--no-dev"]).contains("\n  AGENTS.md   tells coding agents"));
     assert_eq!((read("AGENTS.md").as_str(), read("CLAUDE.md").as_str()), (AGENTS, "@AGENTS.md\n"));
 
     for f in ["AGENTS.md", "CLAUDE.md"] {

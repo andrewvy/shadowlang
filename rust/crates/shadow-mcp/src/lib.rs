@@ -18,7 +18,6 @@ use shadow_core::error::{Help, ShadowError};
 use shadow_core::short_hash;
 use shadow_core::text::plain;
 use shadow_deploy::Keyring;
-use shadow_deploy::brings;
 use shadow_deploy::comments::{self, About, Comment};
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_deploy::look::Look;
@@ -762,10 +761,8 @@ async fn shadow_fork(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
 
 async fn shadow_check(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
     let (ns, held) = ws.envs.version_of(opt(a, "branch").as_deref().unwrap_or("main")).await?;
-    let (evidence, ..) = ws.envs.evaluate(&need(a, "env"), &ns, &PromoteOptions { held, ..Default::default() }).await?;
-    let evidence = ws.envs.explained(&evidence).await;
-    let way = ws.envs.way(evidence.from.as_deref(), &evidence.to).await;
-    Ok(brings::checked(&Look::default(), &evidence, way.as_ref()))
+    let opts = PromoteOptions { held, ..Default::default() };
+    Ok(ws.envs.checks(&Look::default(), &need(a, "env"), &ns, &opts).await?.1)
 }
 
 async fn shadow_requests(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
@@ -876,8 +873,7 @@ async fn shadow_request_promotion(ws: &mut Workspace, a: &Map<String, Value>) ->
             let opts = PromoteOptions { one_way: truthy(a.get("oneWay")), grant, held, ..Default::default() };
             match ws.envs.promote(&env, &ns, &who, opts).await {
                 Ok(r) => {
-                    let way = if r.changed() { ws.envs.way(r.evidence.from.as_deref(), &r.evidence.to).await } else { None };
-                    let said = brings::done(&Look::default(), &ws.envs.told(&r).await, way.as_ref(), false);
+                    let said = ws.envs.did(&Look::default(), &r, false).await;
                     let got = r.changed().then_some(r.evidence);
                     Ok((said, r.record, got))
                 }

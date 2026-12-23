@@ -19,6 +19,7 @@ use crate::lineage::{self, Moves};
 use crate::look::Look;
 use crate::records::*;
 use crate::review::{called, data_lines, lowered_line, served};
+use crate::routes::gives_routes;
 use crate::testruns::{self, Test, TestTime, Tests};
 use crate::trust::{EnvRule, NS_APPROVE, Signature, Trust, parse_signature, signed_bytes};
 use crate::util::{count, iso, iso_now, now_ms, people, unknown_field};
@@ -52,12 +53,6 @@ use std::sync::Arc;
 /// How many pure page functions promote runs looking for static recipes, and how many recipes it makes.
 const MAX_STATIC_PAGES: usize = 2000;
 const MAX_STATIC_RECIPES: usize = 2000;
-
-/// Whether an environment can take its routes from this function: it takes nothing, performs no
-/// effects and returns a `Router`.
-pub fn gives_routes(t: &TermDef) -> bool {
-    matches!(&t.sig, Type::Fn { params, ret, eff } if params.is_empty() && eff.is_empty() && matches!(&**ret, Type::Named { h, .. } if h == "Router"))
-}
 
 /// Schedules sit in the routes map as `SCHEDULE <name> <when>`: each must read as a
 /// schedule, and two must not share a name (their runs are recorded by name).
@@ -1930,9 +1925,9 @@ impl Environments {
         let ph = crate::timing::Phases::new("evaluate");
         let Some((cur, etag)) = self.get(env).await? else { return Err(err("missing", format!("no environment {env}"))) };
         ph.done("environment record");
-        let config = with_grants(&cur, &opts.grant)?;
         let ns = self.cb.get_ns(ns_hash).await?;
         self.cb.load_ns(&ns).await?;
+        let config = self.with_router(&cur, with_grants(&cur, &opts.grant)?, &ns).await?;
         ph.done("load code");
         let EntryPoints { entries, routed, responds, settings: route_settings, mut blocked } = self.entry_points(env, &ns, &config).await?;
         let roots = self.cb.with_named_tables(&ns, entries.values().cloned().collect()).await?;
@@ -2305,6 +2300,7 @@ impl Environments {
         let mut next = cur.clone();
         next.seq = cur.seq + 1;
         next.ns = Some(ns_hash.to_string());
+        next.config = self.with_router(&cur, next.config, &ns).await?;
         next.jobs = jobs::next(&mut self.cb, &cur, None, (&ns, &entries)).await?.for_record(&history);
         next.entries = entries;
         if let Some(g) = &evidence.grants {
