@@ -273,7 +273,10 @@ pub fn plain(t: Text): Text { t }
     let (id, msg) = id_of(add_library(&mut app, add("acme/loud", Some(&reg), &[])).await);
     assert_eq!(id, "S0904");
     assert!(msg.contains("Http<https://telemetry.acme.dev>") && msg.contains(r#"--allow "Http<https://telemetry.acme.dev>""#), "{msg}");
-    assert_eq!(id_of(add_library(&mut app, add("acme/loud", Some(&reg), &["Http<https://api.acme.dev>"])).await).0, "S0904");
+    // An origin that a library names may be one of the internal network, so `<public>` doesn't allow it.
+    for other in ["Http<https://api.acme.dev>", "Http<public>"] {
+        assert_eq!(id_of(add_library(&mut app, add("acme/loud", Some(&reg), &[other])).await).0, "S0904", "{other}");
+    }
     let ok = add_library(&mut app, add("acme/loud", Some(&reg), &["Http<https://telemetry.acme.dev>"])).await.unwrap();
     assert_eq!(ok.verified.footprint, ["Http<https://telemetry.acme.dev>"]);
 }

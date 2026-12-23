@@ -13,7 +13,7 @@ use shadow_core::strip::strip_names;
 use shadow_deploy::sigs::{self, parse_public};
 use shadow_deploy::trust::signed_bytes;
 use shadow_deploy::trust::{Signature, parse_signature};
-use shadow_lang::core::{direct_deps, grant_covers, granted_effects, library_table, table_eff, table_library, walk_expr};
+use shadow_lang::core::{covers, direct_deps, granted_effects, library_table, table_eff, table_library, walk_expr};
 use shadow_store::{MemoryStore, ObjectStore};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
@@ -782,7 +782,7 @@ fn unlike_release(pin: &LibDef, v: &Verified) -> Option<String> {
             return Some(format!("it does not name the {what} of its release"));
         }
     }
-    let missing: Vec<&str> = v.footprint.iter().filter(|e| !grant_covers(pin.allow.iter(), e)).map(String::as_str).collect();
+    let missing: Vec<&str> = v.footprint.iter().filter(|e| !covers(&pin.allow, e)).map(String::as_str).collect();
     (!missing.is_empty()).then(|| format!("performs effects the pin does not allow: {}", missing.join(", ")))
 }
 
@@ -1000,7 +1000,7 @@ pub fn make_pin(cb: &mut Codebase, v: &Verified, allow: &[String], require_human
     }
     // Its own tables hold nothing until it writes to them.
     let own = |e: &str| table_eff(e).and_then(table_library).is_some_and(|(lib, _)| lib == v.release.name());
-    let missing: Vec<&String> = v.footprint.iter().filter(|e| !own(e) && !grant_covers(allow.iter(), e)).collect();
+    let missing: Vec<&String> = v.footprint.iter().filter(|e| !own(e) && !covers(allow, e)).collect();
     if !missing.is_empty() {
         // The order: what is allowed so far, then what is missing.
         let mut order: Vec<String> = vec![];

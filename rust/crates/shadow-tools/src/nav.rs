@@ -17,7 +17,7 @@ use shadow_core::text::counted;
 use shadow_deploy::env::{Environments, behind};
 use shadow_deploy::records::EnvRecord;
 use shadow_lang::core::{
-    eff_base, eff_head, grant_covers, granted_effects, is_builtin_type, is_builtin_typedef, library_table, signal_type, table_eff, tables, walk_expr,
+    covers, eff_base, eff_head, granted_effects, is_builtin_type, is_builtin_typedef, library_table, signal_type, table_eff, tables, walk_expr,
     written_builtins,
 };
 use shadow_lang::parser::parse_type;
@@ -416,7 +416,7 @@ impl<'a> Navigator<'a> {
         let fits = |sig: &Type| -> Option<(f64, String)> {
             let Type::Fn { eff, .. } = sig else { return None };
             if let Some(qe) = &query.effects
-                && !granted_effects(eff).iter().all(|e| grant_covers(qe, e))
+                && !granted_effects(eff).iter().all(|e| covers(qe, e))
             {
                 return None;
             }

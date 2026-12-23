@@ -4,6 +4,7 @@
 
 use serde_json::{Value as J, json};
 use shadow_codebase::{Codebase, EditRequest};
+use shadow_core::ast::{Def, Type};
 use shadow_runtime::net::NetSockets;
 use shadow_runtime::value::OriginVal;
 use shadow_runtime::{CodebaseDefs, Defs, EffectHandler, Runtime, RuntimeOptions, TestHandler, Value, to_json};
@@ -186,6 +187,74 @@ async fn net_talks_to_its_origin_only() {
     }
 }
 
+/// A grant that names a private address lets code there that says so: by its name, or as a bare `Net` for whatever it is
+/// given. Under `Net<public>` it is as far away as any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signature_says_whether_code_reaches_a_private_address() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let here = format!("tcp://{}", l.local_addr().unwrap());
+    let src = format!(
+        r#"
+origin here = "{here}"
+fn said(r: Result<Socket, Text>): Text {{ match r {{ Ok(_) => "connected", Err(why) => why }} }}
+fn any(o: Origin): Text / {{Net}} {{ said(Net.connect(o)) }}
+fn outside(o: Origin): Text / {{Net<public>}} {{ said(Net.connect(o)) }}
+trait Opens<a> {{ fn any(x: a, o: Origin): Text / {{Net}} fn outside(x: a, o: Origin): Text / {{Net<public>}} fn named(x: a): Text / {{Net<here>}} }}
+impl Opens<Int> {{
+  fn any(_x: Int, o: Origin): Text / {{Net}} {{ said(Net.connect(o)) }}
+  fn outside(_x: Int, o: Origin): Text / {{Net<public>}} {{ said(Net.connect(o)) }}
+  fn named(_x: Int): Text / {{Net<here>}} {{ said(Net.connect(here)) }}
+}}
+fn yes.named(): Text / {{Net<here>}} {{ said(Net.connect(here)) }}
+fn yes.beside(): Text / {{Net<public>, Net<here>}} {{ said(Net.connect(here)) }}
+fn yes.given(): Text / {{Net}} {{ any(here) }}
+fn yes.function(): Text / {{Net}} {{ List.fold(List.map([here], fn(o) => said(Net.connect(o))), "", fn(_a, t) => t) }}
+fn yes.method(): Text / {{Net}} {{ Opens.any(1, here) }}
+fn yes.methodNamed(): Text / {{Net<here>}} {{ Opens.named(1) }}
+type Client = {{ open: fn() -> Text / {{Net<here>}} }}
+fn client(): Client {{ Client {{ open: fn() => said(Net.connect(here)) }} }}
+fn yes.client(): Text / {{Net<here>}} {{ let c = client(); c.open() }}
+fn no.given(): Text / {{Net<public>}} {{ outside(here) }}
+fn no.beside(): Text / {{Net<public>, Net<here>}} {{ let o = here; said(Net.connect(o)) }}
+fn no.function(): Text / {{Net<public>}} {{ List.fold(List.map([here], fn(o) => said(Net.connect(o))), "", fn(_a, t) => t) }}
+fn no.method(): Text / {{Net<public>}} {{ Opens.outside(1, here) }}
+"#
+    );
+    let (defs, names) = defs_for(&src).await;
+    let granted: HashSet<String> = [format!("Net<{here}>"), "Net".into(), "Net<public>".into()].into();
+    for compiled in [false, true] {
+        for (name, h) in names.iter().filter(|(n, _)| n.starts_with("yes.") || n.starts_with("no.")) {
+            let said = run(&defs, h.clone(), NetSockets::default(), Some(granted.clone()), compiled).await;
+            let said = said.as_str().unwrap_or_else(|| panic!("{name}: {said}"));
+            assert_eq!(said == "connected", name.starts_with("yes."), "{name}: {said}");
+            assert!(said == "connected" || said.contains("127.0.0.1"), "{name}: {said}");
+        }
+    }
+    // Code from before the checker held it to the origin that it names.
+    let Def::Fn(t) = &*defs.get(&names["yes.named"]).unwrap() else { panic!("not a function") };
+    let mut t = (**t).clone();
+    if let Type::Fn { eff, .. } = &mut t.sig {
+        *eff = vec!["Net<public>".into()];
+    }
+    let old: Arc<dyn Defs> = Arc::new(WithOld { defs, old: Arc::new(Def::Fn(Arc::new(t))) });
+    for compiled in [false, true] {
+        let said = run(&old, "old".into(), NetSockets::default(), Some(granted.clone()), compiled).await;
+        assert!(said.as_str().unwrap().contains("is not on the public internet"), "{said}");
+    }
+}
+
+/// The definitions, and one more by the hash `old`.
+struct WithOld {
+    defs: Arc<dyn Defs>,
+    old: Arc<Def>,
+}
+
+impl Defs for WithOld {
+    fn get(&self, h: &str) -> Result<Arc<Def>, shadow_runtime::Error> {
+        if h == "old" { Ok(self.old.clone()) } else { self.defs.get(h) }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tls_is_started_on_an_open_socket_and_checked_by_the_runtime() {
     let ca = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
@@ -240,7 +309,7 @@ async fn tls_is_started_on_an_open_socket_and_checked_by_the_runtime() {
 #[test]
 fn a_socket_is_quiet_until_the_other_side_speaks_or_hangs_up() {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let origin = Value::Origin(Arc::new(OriginVal { h: String::new(), url: format!("tcp://{}", l.local_addr().unwrap()) }));
+    let origin = Value::Origin(Arc::new(OriginVal { h: String::new(), url: format!("tcp://{}", l.local_addr().unwrap()), public: false }));
     let net = NetSockets::default();
     let ask = |op: &str, args: &[Value]| net.perform(op, args).unwrap_or_else(|e| panic!("{}", e.message()));
     let connect = || {

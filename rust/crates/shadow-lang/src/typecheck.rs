@@ -10,8 +10,8 @@
 
 use crate::column::ColumnType;
 use crate::core::{
-    DerivedDict, FieldTypes, answers_json, builtin, builtin_typedef, eff_head, eff_param, eff_param_index, effect_info, effect_of_op, effect_params,
-    erase_effect_args, flat_bounds, gives_itself, grant_covers, is_eff_param, is_local_eff, later_args, left_out_of, local_eff, map_children, map_type,
+    DerivedDict, FieldTypes, answers_json, builtin, builtin_typedef, calls_origin, covers, eff_head, eff_param, eff_param_index, effect_info, effect_of_op,
+    effect_params, erase_effect_args, flat_bounds, gives_itself, is_eff_param, is_local_eff, later_args, left_out_of, local_eff, map_children, map_type,
     order_before, parse_local_eff, plain_dict, plain_encode, signal_type, subst_params, table_effects, table_of, tables, walk_type, wrappable_ops,
 };
 use crate::cover;
@@ -478,7 +478,7 @@ fn match_table(own: &[String], has: &[String], gives: bool, sub: &mut HashMap<u3
     let covered = |es: &[String], by: &[String]| {
         es.iter().filter(|e| !is_eff_param(e)).fold(Fit::Yes, |fit, e| {
             fit.and(|| match () {
-                () if by.contains(e) || grant_covers(by, e) => Fit::Yes,
+                () if covers(by, e) => Fit::Yes,
                 // An effect parameter of the code being checked can stand for it.
                 () if by.iter().any(|e| is_eff_param(e)) => Fit::Depends,
                 () => Fit::No,
@@ -1111,7 +1111,7 @@ impl<'e> Checker<'e> {
     fn uncovered(&mut self, performed: &[String], declared: &[String]) -> CR<Vec<String>> {
         let mut out: Vec<String> = Vec::new();
         for e in performed {
-            if declared.contains(e) || grant_covers(declared, e) || self.covered_by_head(e, declared)? {
+            if covers(declared, e) || self.covered_by_head(e, declared)? {
                 continue;
             }
             out.push(e.clone());
@@ -1231,7 +1231,7 @@ impl<'e> Checker<'e> {
                 continue;
             }
             let all: Vec<String> = sup_all.iter().cloned().collect();
-            if grant_covers(&all, e) || self.covered_by_head(e, &all)? {
+            if covers(&all, e) || self.covered_by_head(e, &all)? {
                 continue;
             }
             if let Some(v) = sup_var {
@@ -3448,15 +3448,15 @@ impl<'e> Checker<'e> {
             // The variable for the effects of the table (see `table_op`) holds just this.
             return eff.iter().map(|x| if x.starts_with('?') { format!("Db<{t}>") } else { x.clone() }).collect();
         }
-        if name == "Http.read" || name == "Http.readStream" || is_net_origin_op(name) {
+        if calls_origin(name) {
             // A declared origin names itself; any other (Origin.parse, a parameter) is known only as
             // the program runs, so the call may reach any public address: `<public>`.
             let target = match a0.map(|a| &a.k) {
                 Some(ExprKind::Origin { h }) => h.clone(),
                 _ => crate::core::PUBLIC.to_string(),
             };
-            let base = if is_net_origin_op(name) { "Net" } else { "Http" };
-            return eff.iter().map(|x| if x == base { format!("{base}<{target}>") } else { x.clone() }).collect();
+            let base = effect_of_op(name);
+            return eff.iter().map(|x| if *x == base { format!("{base}<{target}>") } else { x.clone() }).collect();
         }
         eff.to_vec()
     }
@@ -5196,10 +5196,4 @@ fn has_rule(name: &str) -> bool {
                 | "Workflows.start"
                 | "Workflows.signal"
         )
-}
-
-/// Builtins that take an origin first and perform `Net` on it: a request that changes something
-/// elsewhere (`Http.send`, `Http.forward`) or a raw connection (`Net.connect`).
-fn is_net_origin_op(name: &str) -> bool {
-    matches!(name, "Http.send" | "Http.sendStream" | "Http.forward" | "Net.connect")
 }

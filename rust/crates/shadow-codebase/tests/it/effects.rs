@@ -269,6 +269,33 @@ impl Size<Text> { fn size(x: Text): Int / {Ask, Db<archive>, Fail<Text>} { match
     }
 }
 
+/// `<public>` is what code says that reaches any public address. An origin that it names may be a private one.
+#[tokio::test]
+async fn a_call_on_a_named_origin_is_said_by_its_name() {
+    let mut cb = codebase().await;
+    let api = "origin Api = \"http://api.internal\"
+fn ok<a, b>(r: Result<a, b>): Bool { match r { Ok(_) => true, Err(_) => false } }
+fn read(): Bool / {Http<Api>} { ok(Http.read(Api, Request.get(\"/\"))) }
+fn any(o: Origin): Bool / {Http} { ok(Http.read(o, Request.get(\"/\"))) }
+fn outside(o: Origin): Bool / {Http<public>} { ok(Http.read(o, Request.get(\"/\"))) }
+fn both(): Bool / {Http} { read() || any(Api) || outside(Api) }
+fn passes(): Bool / {Http<public>} { outside(Api) }
+fn run<e>(f: fn() -> Bool / {e}): Bool / {e} { f() }";
+    edit(&mut cb, api).await.unwrap();
+    for (src, why) in [
+        ("fn f(): Bool / {Http<public>} { ok(Http.read(Api, Request.get(\"/\"))) }", "undeclared effect `Http<Api>`"),
+        ("fn f(): Bool / {Http<public>} { read() }", "undeclared effect `Http<Api>`"),
+        ("fn f(): Bool / {Http<public>} { run(read) }", "undeclared effect `Http<Api>`"),
+        ("fn f(): Bool / {Http<public>} { any(Api) }", "undeclared effect `Http`"),
+        ("fn f(): Bool / {Http<public>} { let read = Http.read; ok(read(Api, Request.get(\"/\"))) }", "undeclared effect `Http`"),
+        ("fn f(): Bool / {Net<public>} { ok(Http.send(Api, Request.post(\"/\"))) }", "undeclared effect `Net<Api>`"),
+        ("fn needs(f: fn() -> Bool / {Http<public>}): Bool / {Http<public>} { f() }\nfn f(): Bool / {Http<public>} { needs(read) }", "S0403"),
+    ] {
+        let e = refused(&mut cb, src).await;
+        assert!(e.contains(why), "{src}\n{e}");
+    }
+}
+
 /// What a type says a function performs has to exist.
 #[tokio::test]
 async fn an_effect_in_a_type_has_to_exist() {

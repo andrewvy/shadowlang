@@ -27,8 +27,8 @@ use shadow_core::error::ShadowError;
 use shadow_core::hash::short_hash;
 use shadow_lang::column::ColumnType;
 use shadow_lang::core::{
-    DerivedDict, FieldTypes, builtin_typedef, direct_deps, effect_of_op, erase_effect_args, flat_bounds, grant_covers, is_builtin_typedef, is_effect_op,
-    table_core, walk_expr,
+    DerivedDict, FieldTypes, PUBLIC, builtin_typedef, calls_origin, direct_deps, effect_of_op, erase_effect_args, flat_bounds, grant_covers,
+    is_builtin_typedef, is_effect_op, table_core, walk_expr,
 };
 use shadow_lang::regions::Edge;
 use shadow_lang::resolve::js_cmp;
@@ -1850,7 +1850,7 @@ impl Runtime {
                 return Ok(format!("{effect}<{}>", t.name));
             }
         }
-        if matches!(op, "Http.read" | "Http.readStream" | "Http.forward" | "Http.send" | "Http.sendStream" | "Net.connect")
+        if calls_origin(op)
             && let Some(Value::Origin(o)) = args.first()
         {
             return Ok(format!("{effect}<{}>", o.url));
@@ -1869,10 +1869,13 @@ impl Runtime {
     }
 
     /// Whether a call on an origin may reach only addresses on the public internet: so when the
-    /// environment grants no more than a bare `Http`/`Net` or `<public>` (never in a run with no
-    /// environment, such as a test or `shadow run`).
+    /// environment grants no more than a bare `Http`/`Net` or `<public>`, or the code says no more
+    /// (never in a run with no environment, such as a test or `shadow run`).
     fn public_only(&self, op: &str, args: &[Value]) -> R<bool> {
         let Some(g) = &self.granted else { return Ok(false) };
+        if matches!(args.first(), Some(Value::Origin(o)) if o.public) {
+            return Ok(true);
+        }
         let atom = self.effect_atom(op, args)?;
         Ok(shadow_lang::core::public_only(g.iter(), &atom))
     }
@@ -2383,6 +2386,32 @@ impl Runtime {
         Ok(vs)
     }
 
+    /// The arguments of a call on an origin, as the code around it says where that is (see [says_where]): its
+    /// definition's signature or, in an impl, the type of the trait's method. `f` is the operation, in that code.
+    fn as_said(&self, fr: &Frame, f: &Expr, op: &str, args: &[Expr], vs: &mut [Value]) -> R<()> {
+        let Some(t) = fr.owner.as_ref().and_then(|d| if let Def::Fn(t) = &**d { Some(t) } else { None }) else { return Ok(()) };
+        let said = match &t.impl_ {
+            None => says_where(&t.sig, op, args),
+            Some(im) => {
+                let trait_ = self.defs.get(&im.trait_)?;
+                let is_in = |e: &Expr| {
+                    let mut found = false;
+                    walk_expr(e, &mut |x| found |= std::ptr::eq(x, f));
+                    found
+                };
+                let methods = if let ExprKind::Lam { body, .. } = &t.body.k { Some(body) } else { None };
+                let methods = methods.and_then(|b| if let ExprKind::Record { fields, .. } = &b.k { Some(fields) } else { None });
+                let method = methods.into_iter().flatten().find(|(_, e)| is_in(e)).map(|(n, _)| n);
+                let types = trait_.as_type().and_then(|t| t.record.as_ref()).into_iter().flatten();
+                types.into_iter().any(|(n, t)| Some(n) == method && says_where(t, op, args))
+            }
+        };
+        if let Some(v) = vs.first_mut().filter(|_| !said) {
+            only_public(v);
+        }
+        Ok(())
+    }
+
     fn eval_node(&self, e: &Expr, env: &Env, fr: &Frame) -> R<Value> {
         match &e.k {
             ExprKind::Lit { v, .. } => Ok(lit(v)),
@@ -2436,7 +2465,10 @@ impl Runtime {
                             return self.apply_def(h, None, vs);
                         }
                         ExprKind::Builtin { name, d: None } => {
-                            let vs = self.eval_args(args, env, fr)?;
+                            let mut vs = self.eval_args(args, env, fr)?;
+                            if calls_origin(name) {
+                                self.as_said(fr, f, name, args, &mut vs)?;
+                            }
                             return self.builtin(name, vs, &[]);
                         }
                         // A comparison by a dictionary is one operation too.
@@ -2449,7 +2481,12 @@ impl Runtime {
                     }
                 }
                 let fv = self.eval(f, env, fr)?;
-                let vs = self.eval_args(args, env, fr)?;
+                let mut vs = self.eval_args(args, env, fr)?;
+                if let ExprKind::Builtin { name, .. } = &f.k
+                    && calls_origin(name)
+                {
+                    self.as_said(fr, f, name, args, &mut vs)?;
+                }
                 self.apply(&fv, vs)
             }
             ExprKind::Lam { .. } => {
@@ -2527,7 +2564,7 @@ impl Runtime {
             ExprKind::Origin { h } => {
                 let d = self.defs.get(h)?;
                 match d.as_type().and_then(|t| t.origin.clone()) {
-                    Some(url) => Ok(Value::Origin(Arc::new(OriginVal { h: h.clone(), url }))),
+                    Some(url) => Ok(Value::Origin(Arc::new(OriginVal { h: h.clone(), url, public: false }))),
                     None => fail("runtime", format!("{} is not an origin", short_hash(h))),
                 }
             }
@@ -2859,6 +2896,29 @@ pub(crate) fn job_entry(op: &str, args: &[Value]) -> R<(String, String)> {
     };
     let entry = crate::background::JobEntry { f: h, arg, at: at.unwrap_or(0), key, enqueued: 0, hole: None };
     Ok((id, serde_json::to_string(&entry).unwrap_or_default()))
+}
+
+/// Does code with this signature say that a call of `op` in it may go where a grant lets it by name, to a private
+/// address too? A bare `Net` says so, for whatever origin it gets. `Net<public>` says that it reaches public addresses,
+/// and no more.
+pub(crate) fn says_where(sig: &Type, op: &str, args: &[Expr]) -> bool {
+    let Type::Fn { eff, .. } = sig else { return false };
+    let any = effect_of_op(op);
+    let says = |target: &str| eff.iter().any(|e| *e == format!("{any}<{target}>"));
+    let named = match args.first().map(|a| &a.k) {
+        // The checker holds code to the origin that it names, here or in the type of a function it returns. Code that
+        // was saved before it did may say `Net<public>` instead.
+        Some(ExprKind::Origin { h }) => says(h) || !says(PUBLIC),
+        _ => false,
+    };
+    named || eff.contains(&any)
+}
+
+/// An origin that a call reaches only at a public address.
+pub(crate) fn only_public(v: &mut Value) {
+    if let Value::Origin(o) = v {
+        *v = Value::Origin(Arc::new(OriginVal { h: o.h.clone(), url: o.url.clone(), public: true }));
+    }
 }
 
 /// The URL of the http(s) origin an Http call names.
