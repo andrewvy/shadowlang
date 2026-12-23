@@ -18,6 +18,7 @@ mod lineage;
 mod live;
 mod newer;
 mod platform;
+mod private_files;
 mod propose;
 mod requests;
 mod routes;

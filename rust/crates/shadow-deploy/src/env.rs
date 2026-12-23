@@ -2123,6 +2123,11 @@ impl Environments {
             evidence.route_settings = Some(route_settings);
         }
         if let Some(rule) = self.rule(env).await? {
+            // Whoever approves the first version approves with it what its environment was given before.
+            if cur.ns.is_none() {
+                evidence.grants = (!config.grants.is_empty()).then(|| GrantChange::between(&[], &config.grants));
+                evidence.config_change = ConfigChange::between(&Map::new(), &config.extra);
+            }
             let trust = self.trust().await?.ok_or_else(|| err("internal", "no trust log"))?;
             let mut history = cur.history.clone();
             history.extend(cur.ns.clone());
@@ -2465,7 +2470,8 @@ impl Environments {
         // The same permissions in another order are the same request, in the order that people see.
         if let Some(r) = waiting.as_ref().filter(|r| r.config.grants != next.config.grants) {
             next.config.grants = r.config.grants.clone();
-            evidence.grants = Some(GrantChange::between(&cur.config.grants, &next.config.grants));
+            let had: &[String] = if cur.ns.is_some() { &cur.config.grants } else { &[] };
+            evidence.grants = Some(GrantChange::between(had, &next.config.grants));
             evidence_hash = evidence.hash();
         }
         let core = evidence_core_hash(&evidence);

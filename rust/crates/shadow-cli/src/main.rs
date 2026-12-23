@@ -41,7 +41,7 @@ use shadow_core::{FsStore, check_object, nested, short_hash};
 use shadow_deploy::brings;
 use shadow_deploy::comments::{self, About};
 use shadow_deploy::env::PromoteOptions;
-use shadow_deploy::keys::expand_home;
+use shadow_deploy::keys::{expand_home, write_private};
 use shadow_deploy::look::{Look, pad, table, width};
 use shadow_deploy::records::{EnvRecord, adoption_of};
 use shadow_deploy::renew;
@@ -49,7 +49,7 @@ use shadow_deploy::routes::Router;
 use shadow_deploy::tables::{self, Done};
 use shadow_deploy::trust::AlgPolicy;
 use shadow_deploy::util::{handle, iso_now};
-use shadow_deploy::{Sign, SshKeygenSigner};
+use shadow_deploy::{Sign, SshKeygenSigner, approved_with};
 use shadow_lang::core::table_library;
 use shadow_lang::diagnostics::{RenderOpts, close_matches, diagnostic_json, explain, explain_index, render_all, render_warnings};
 use shadow_lang::lint::{GROUPS, Level, LintConfig, check_lint_name};
@@ -1896,20 +1896,6 @@ fn adopt_env_key(ws: &Workspace, r: &EnvRecord) {
     }
 }
 
-/// Write a private key readable only by this user (on Unix; Windows ACLs are not set yet).
-fn write_private(path: &std::path::Path, body: &str) -> R<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path).map_err(|e| err("io", e.to_string()))?;
-        f.write_all(body.as_bytes()).map_err(|e| err("io", e.to_string()))?;
-    }
-    #[cfg(not(unix))]
-    std::fs::write(path, body).map_err(|e| err("io", e.to_string()))?;
-    Ok(())
-}
-
 /// What an environment may do after `--grant`: the effects named there, or with a `+` before each,
 /// what it may do now (`has`) and those as well.
 fn granted(has: &[String], given: &[&str]) -> R<Vec<String>> {
@@ -3103,11 +3089,14 @@ async fn set_env_rule(ws: &mut Workspace, env: &str, a: &Args, json: bool, later
     let entry = trust.next(op, &ws.identity);
     let signers = approvers(ws, a, a.flag("key")).await?;
     let refs: Vec<&dyn Sign> = signers.iter().map(|s| s.as_ref()).collect();
-    if let Some(r) = rule.filter(|_| !refs.is_empty())
-        && let Some(serves) = &r.adopt
-    {
-        let after = if r.approve == "widening" { "" } else { "; every change after it needs approval" };
-        eprintln!("{env} already serves {}. Signing this also approves that version as it is{after}.", term::aside().version(&serves.ns));
+    if let Some(r) = rule.filter(|_| !refs.is_empty()) {
+        if let Some(serves) = &r.adopt {
+            let after = if r.approve == "widening" { "" } else { "; every change after it needs approval" };
+            eprintln!("{env} already serves {}. Signing this also approves that version as it is{after}.", term::aside().version(&serves.ns));
+        }
+        for line in approved_with(&mut ws.envs.cb, &trust, &entry).await? {
+            eprintln!("  {line}");
+        }
     }
     let r = sign_and_land(ws.store.as_ref(), &trust, entry, &refs).await?;
     approve::trust_change(ws, a, json, r, later).await
@@ -3152,7 +3141,7 @@ async fn sign_trust_change(ws: &mut Workspace, a: &Args, id: &str, json: bool) -
     let trust = ws.envs.trust().await?.ok_or_else(|| err("usage", "this store has no trust root yet: shadow trust init"))?;
     let (se, _) = load_pending_trust(ws.store.as_ref(), id).await?.ok_or_else(|| err("missing", format!("no pending trust change {id}")))?;
     let entry = renew::as_of_now(ws.store.as_ref(), &se.entry).await?;
-    let what = trust.describe_change(&entry).join("\n");
+    let what = approve::what_it_does(ws, &trust, &entry).await?.join("\n");
     if json {
         eprintln!("{what}\n")
     } else {

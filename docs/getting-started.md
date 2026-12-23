@@ -2052,8 +2052,11 @@ shadow trust env prod --strict
 
 ```
 prod already serves copper-puffin 1661fe. Signing this also approves that version as it is; every change after it needs approval.
+  prod may use Db and Log.
 Require approvals for prod: trust entry 1 is in the log
 ```
+
+Until now anybody could change what `prod` may use, its secrets and its settings, so what is set by then is listed for whoever signs, and so is code that may do something other than it says. For an environment that serves nothing yet, the approval of its first version shows it.
 
 Now the agent asks for its change, with the grant that it needs:
 
