@@ -16,6 +16,7 @@ use shadow_core::error::{DiagParts, Help, Label as ELabel, Pos, ShadowError, Spa
 use shadow_core::hash::utf16_cmp;
 use shadow_core::text::counted;
 use shadow_core::{canonical, hash_of, short_hash};
+use shadow_lang::Sources;
 use shadow_lang::attributes::{any, impl_name, split};
 use shadow_lang::core::{
     def_hash, direct_deps, library_table, map_expr, map_term_types, map_type, rules_in, spread_again, table_library, walk_expr, walk_term_types, walk_type,
@@ -27,7 +28,6 @@ use shadow_lang::print::print_type;
 use shadow_lang::resolve::{ResolvedTable, check_constructors, impl_for, resolve_table_decl, resolve_term_decl, resolve_type_decl};
 use shadow_lang::surface::{Decl, DocTarget, Import, SType};
 use shadow_lang::typecheck::{TResult, check_term, has_to_agree};
-use shadow_lang::{parse_program, parse_program_imports};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -139,9 +139,21 @@ pub struct LibChange {
     pub def: Option<String>,
 }
 
+/// One of the files that the source of an edit is.
+#[derive(Debug, Clone, Default)]
+pub struct SourceFile {
+    /// How many lines of the source are above it.
+    pub above: u32,
+    /// As [`EditRequest::assets`], for its own declarations.
+    pub assets: Vec<(String, Vec<u8>)>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct EditRequest {
     pub source: Option<String>,
+    /// The files that `source` is, where it is several: one below the other, with a line break
+    /// after each but the last. A `use` line is for its own file.
+    pub files: Vec<SourceFile>,
     pub renames: Vec<(String, String)>,
     pub deletes: Vec<String>,
     pub author: String,
@@ -158,7 +170,8 @@ pub struct EditRequest {
     /// Leave the source's `///` docs out: the toolchain builds std's code and, only when
     /// something reads them, its docs.
     pub skip_docs: bool,
-    /// Guides written in this edit: (name, Markdown). Empty Markdown removes the guide.
+    /// Guides written in this edit: (name, Markdown). Empty Markdown removes the guide. Errors
+    /// name places in them as if they stood below `source`, one after the other.
     pub guides: Vec<(String, String)>,
     /// Store who may look inside an opaque type with the type, as part of its hash, instead of
     /// with the namespace. Only for building what older versions built, to the same hashes.
@@ -166,6 +179,55 @@ pub struct EditRequest {
     /// `source` is the text of code that was saved before, maybe by an earlier version. A built-in
     /// may get its arguments in the order it had then.
     pub saved_before: bool,
+    /// Definitions that aren't in `source` and may not stay on an older version of what this
+    /// changes: where one would, the edit is refused with the code `behind`.
+    pub along: HashSet<String>,
+}
+
+impl EditRequest {
+    /// The source, file by file.
+    fn sources(&self) -> Sources<'_> {
+        Sources::split(self.source.as_deref().unwrap_or_default(), self.files.iter().map(|f| f.above))
+    }
+
+    /// How many lines are above each guide, where errors name places in them.
+    pub fn above_guides(&self) -> Vec<u32> {
+        let lines = |text: &str| text.matches('\n').count() as u32 + 1;
+        let next = |above: &mut u32, (_, text): &(String, String)| Some(std::mem::replace(above, *above + lines(text)));
+        self.guides.iter().scan(self.source.as_deref().map_or(0, lines), next).collect()
+    }
+
+    /// The assets for what is declared at `pos`.
+    fn assets_at(&self, pos: Pos) -> &[(String, Vec<u8>)] {
+        self.files.iter().rfind(|f| f.above < pos.line).map_or(&self.assets, |f| &f.assets)
+    }
+}
+
+/// The `use` lines of the files of an edit.
+struct UseLines {
+    /// In the order of the source.
+    all: Vec<Import>,
+    /// The lines above each file. None if it is one.
+    above: Vec<u32>,
+}
+
+impl UseLines {
+    fn of(req: &EditRequest, all: Vec<Import>) -> UseLines {
+        UseLines { all, above: req.files.iter().map(|f| f.above).collect() }
+    }
+
+    /// Which file a place is in.
+    fn file(&self, pos: Pos) -> usize {
+        self.above.partition_point(|above| *above < pos.line)
+    }
+
+    /// The ones that count at `pos`: those of its file.
+    fn at(&self, pos: Pos) -> &[Import] {
+        let file = self.file(pos);
+        let from = self.all.partition_point(|i| self.file(i.pos) < file);
+        let to = self.all.partition_point(|i| self.file(i.pos) <= file);
+        &self.all[from..to]
+    }
 }
 
 fn asset_error(msg: String, pos: shadow_core::error::Pos, label: &str) -> Box<ShadowError> {
@@ -515,12 +577,10 @@ pub fn iso_now() -> String {
 
 fn touched_names(req: &EditRequest) -> CbResult<Vec<String>> {
     let mut out: IndexSet<String> = IndexSet::new();
-    if let Some(s) = req.source.as_deref().filter(|s| !s.is_empty()) {
-        for d in parse_program(s)? {
-            out.insert(d.name().to_string());
-            if let Decl::Type { name, .. } = &d {
-                out.insert(impl_name(name));
-            }
+    for d in req.sources().declared()?.0 {
+        out.insert(d.name().to_string());
+        if let Decl::Type { name, .. } = &d {
+            out.insert(impl_name(name));
         }
     }
     for (a, b) in &req.renames {
@@ -535,12 +595,13 @@ fn touched_names(req: &EditRequest) -> CbResult<Vec<String>> {
 /// What [`touched_names`] of an edit are called in `ns`.
 async fn touched_in(cb: &mut Codebase, ns: &NsMap, req: &EditRequest) -> CbResult<Vec<String>> {
     let mut names = touched_names(req)?;
-    let (mut decls, imports) = parse_program_imports(req.source.as_deref().unwrap_or_default())?;
+    let (mut decls, imports) = req.sources().declared()?;
     if decls.iter().any(unnamed) {
         if !cb.load_partial(ns, &[]).await? {
             cb.load_ns(ns).await?;
         }
-        let here = cb.name_impls(ns, &mut decls, &imports);
+        let uses = UseLines::of(req, imports);
+        let here = cb.name_impls(ns, &mut decls, |d| uses.at(d.pos()));
         names.iter_mut().for_each(|n| here.get(n).into_iter().for_each(|x| n.clone_from(x)));
     }
     Ok(names)
@@ -562,12 +623,9 @@ struct Early {
 /// `use` lines bring in (whose current definitions decide what a short name means).
 fn edit_names(req: &EditRequest) -> CbResult<Vec<String>> {
     let mut out: IndexSet<String> = touched_names(req)?.into_iter().collect();
-    if let Some(s) = req.source.as_deref().filter(|s| !s.is_empty()) {
-        let (_, imports) = parse_program_imports(s)?;
-        for i in imports {
-            out.insert(i.short);
-            out.insert(i.full);
-        }
+    for i in req.sources().declared()?.1 {
+        out.insert(i.short);
+        out.insert(i.full);
     }
     Ok(out.into_iter().collect())
 }
@@ -920,7 +978,7 @@ impl Codebase {
 
     /// `req`, which deletes the attributes too of a type that it deletes, or writes without any.
     fn attributes_gone<'r>(&self, base: &NsMap, req: &'r EditRequest) -> CbResult<Cow<'r, EditRequest>> {
-        let decls = parse_program(req.source.as_deref().unwrap_or_default())?;
+        let decls = req.sources().declared()?.0;
         let without = decls.iter().filter(|d| matches!(d, Decl::Type { .. }) && !any(d)).map(Decl::name);
         let mut gone: IndexSet<String> = req.deletes.iter().filter_map(|n| self.attributes_of(base, n)).collect();
         for name in without {
@@ -1152,13 +1210,14 @@ impl Codebase {
 
         let source = req.source.as_deref().unwrap_or("");
         if !source.is_empty() || !req.libs.is_empty() || deriving || !gone.is_empty() {
-            let (mut decls, imports) = parse_program_imports(source)?;
+            let (mut decls, imports) = req.sources().declared()?;
+            let uses = UseLines::of(req, imports);
             let attributes: Vec<Decl> = decls.iter_mut().filter_map(|d| split(d).transpose()).collect::<Result<_, _>>()?;
             decls.extend(attributes);
-            impls = self.name_impls(&ns, &mut decls, &imports);
+            impls = self.name_impls(&ns, &mut decls, |d| uses.at(d.pos()));
             for d in &decls {
                 if !moved_names.iter().any(|(_, to)| to == d.name()) {
-                    self.check_impl_is_free(&ns, &refs, d, &imports)?;
+                    self.check_impl_is_free(&ns, &refs, d, uses.at(d.pos()))?;
                 }
                 let guarded = [base, &ns].into_iter().try_for_each(|names| self.guard(names, d.name(), "edit", Some(d.pos())));
                 guarded.map_err(|e| match d {
@@ -1170,7 +1229,7 @@ impl Codebase {
                     _ => e,
                 })?;
             }
-            check_imports(self, &ns, &decls, &imports)?;
+            check_imports(self, &ns, &decls, &uses)?;
             declared_at.extend(decls.iter().map(|d| (d.name().to_string(), d.pos())));
             let lookups = Lookups::default();
             let mut written = TypesWritten::new();
@@ -1178,16 +1237,21 @@ impl Codebase {
             for d in &decls {
                 if seen.contains(d.name()) {
                     let first = decls.iter().find(|x| x.name() == d.name()).unwrap();
+                    let (defined, keep) = if uses.file(first.pos()) == uses.file(d.pos()) {
+                        ("twice in this patch", "keep one of the two; to replace a stored definition, send only the new version")
+                    } else {
+                        ("in two files", "keep one of the two")
+                    };
                     return Err(Box::new(ShadowError::new(
                         "resolve",
-                        format!("`{}` is defined twice in this patch", d.name()),
+                        format!("`{}` is defined {defined}", d.name()),
                         Some(d.pos()),
                         Map::new(),
                         DiagParts::default()
                             .id("S0205")
                             .label("second definition")
                             .labels(vec![ELabel { span: Span::start(first.pos()), message: "first defined here".into() }])
-                            .help(vec![Help::msg("keep one of the two; to replace a stored definition, send only the new version")]),
+                            .help(vec![Help::msg(keep)]),
                     )));
                 }
                 seen.insert(d.name());
@@ -1207,8 +1271,8 @@ impl Codebase {
             let none_terms: IndexSet<String> = IndexSet::new();
             for d in topo_types(&type_decls)? {
                 let mut td = match d {
-                    Decl::Type { name, asset: Some(path), pos, .. } => self.asset_decl(name, path, *pos, &req.assets).await?,
-                    _ => resolve_type_decl(d, &self.name_ctx(&ns, &none_terms, &batch_types, &made_tables, &imports, &lookups))?,
+                    Decl::Type { name, asset: Some(path), pos, .. } => self.asset_decl(name, path, *pos, req.assets_at(*pos)).await?,
+                    _ => resolve_type_decl(d, &self.name_ctx(&ns, &none_terms, &batch_types, &made_tables, uses.at(d.pos()), &lookups))?,
                 };
                 td.name = made_types[d.name()].clone();
                 if !req.lists_in_types
@@ -1256,7 +1320,7 @@ impl Codebase {
                 let was = refs.before().ns.get(d.name()).and_then(|h| self.try_def(h));
                 let was = was.as_deref().and_then(|d| if let Def::Type(t) = d { Some(&**t) } else { None });
                 let any = Lookups::default();
-                check_constructors(d, was, &self.name_ctx(&ns, &none_terms, &batch_types, &made_tables, &imports, &any))?;
+                check_constructors(d, was, &self.name_ctx(&ns, &none_terms, &batch_types, &made_tables, uses.at(d.pos()), &any))?;
             }
             // 2. Types that mention a type whose name holds another one now are hashed again too, where
             // they fit it.
@@ -1331,8 +1395,8 @@ impl Codebase {
             let other_impls = {
                 let mut own = self.own_impls(&ns);
                 let lookups = Lookups::default();
-                let ctx = self.name_ctx(&ns, &edited, &batch_types, &made_tables, &imports, &lookups);
                 for d in term_decls.iter().filter(|d| matches!(d, Decl::Impl { named: false, .. })) {
+                    let ctx = self.name_ctx(&ns, &edited, &batch_types, &made_tables, uses.at(d.pos()), &lookups);
                     if let Some(k) = impl_for(d, &ctx).filter(|(t, _)| has_to_agree(t)).and_then(|(t, head)| key_for(&t, &head)) {
                         // It takes the place of a library's.
                         let here = own.get(&k).is_some_and(|h| ns.iter().any(|(n, x)| x == h && !self.is_pinned(&ns, n)));
@@ -1352,7 +1416,7 @@ impl Codebase {
             let quiet =
                 !types_moved && batch_tables.is_empty() && stuck_tables.is_empty() && other_impls.is_empty() && edited.iter().any(|n| ns.contains_key(n));
             if quiet && dependents(&ns, &refs, &candidates, std::iter::empty(), &other_impls).is_empty() {
-                early = self.early_cutoff(&term_decls, &edited, &ns, &refs, &batch_types, &imports, &lookups, &env_base, req).await?;
+                early = self.early_cutoff(&term_decls, &edited, &ns, &refs, &batch_types, &uses, &lookups, &env_base, req).await?;
             }
             let reached = |early: &Option<Early>| {
                 let edited = edited.iter().filter(|n| early.as_ref().is_none_or(|e| e.changed.contains(*n)));
@@ -1401,11 +1465,11 @@ impl Codebase {
             let pending = &mut batch.pending;
             let mut resolved_tables: IndexMap<String, ResolvedTable> = IndexMap::new();
             {
-                let ctx = self.name_ctx(&ns, &batch_names, &batch_types, &made_tables, &imports, &lookups);
+                let ctx = |d: &Decl| self.name_ctx(&ns, &batch_names, &batch_types, &made_tables, uses.at(d.pos()), &lookups);
                 // Resolve every definition before reporting, so one typo does not hide the next.
                 let mut unresolved: Vec<Box<ShadowError>> = vec![];
                 for d in term_decls.iter().filter(|_| !checked) {
-                    let r = resolve_term_decl(d, &ctx);
+                    let r = resolve_term_decl(d, &ctx(d));
                     written.insert(d.name().to_string(), lookups.types());
                     match r {
                         Ok((td, test)) => {
@@ -1438,7 +1502,7 @@ impl Codebase {
                 }
                 // Tables declared here: their types now, their hashes once their migrations are hashed.
                 for d in &table_decls {
-                    let r = resolve_table_decl(d, &ctx);
+                    let r = resolve_table_decl(d, &ctx(d));
                     written.insert(d.name().to_string(), lookups.types());
                     match r {
                         Ok(t) => {
@@ -1515,7 +1579,7 @@ impl Codebase {
             findings.extend(shadowed);
             // `unused_import`: a `use` line no name in the file went through.
             let used = lookups.imports();
-            for i in imports.iter().filter(|i| !used.contains(&i.short)) {
+            for i in uses.all.iter().filter(|i| !used.contains(&i.pos)) {
                 let span = shadow_core::error::Span::new(i.pos, shadow_core::error::Pos::new(i.pos.line, i.pos.col + i.full.len() as u32));
                 let f = Finding::make("unused_import", format!("`{}` is imported but never used", i.short), Some(span), "never used")
                     .with_help(Help::msg("remove it from the `use` line"));
@@ -2118,7 +2182,7 @@ impl Codebase {
         ns: &NsMap,
         refs: &Refs<'_>,
         batch_types: &IndexMap<String, String>,
-        imports: &[Import],
+        uses: &UseLines,
         lookups: &Lookups,
         env_base: &EnvBase,
         req: &EditRequest,
@@ -2127,8 +2191,8 @@ impl Codebase {
         let mut types = TypesWritten::new();
         {
             let no_tables = IndexMap::new();
-            let ctx = self.name_ctx(ns, edited, batch_types, &no_tables, imports, lookups);
             for d in term_decls {
+                let ctx = self.name_ctx(ns, edited, batch_types, &no_tables, uses.at(d.pos()), lookups);
                 let Ok((td, test)) = resolve_term_decl(d, &ctx) else { return Ok(None) };
                 types.insert(d.name().to_string(), lookups.types());
                 batch.pending.insert(d.name().to_string(), Pend::new(td, test));
@@ -2424,11 +2488,17 @@ impl Codebase {
                     return Err(e);
                 }
             };
+            let behind: Vec<&str> = r.todos.iter().map(|t| &*t.name).filter(|n| req.along.contains(*n)).collect();
+            if !behind.is_empty() {
+                self.unsent.clear();
+                let text = format!("{} would stay on an older version of what this changes", behind.join(", "));
+                return Err(err_with("behind", text, obj(&[("names", json!(behind))]), DiagParts::default()));
+            }
             r.ops.extend(settled);
             // Docs: checked now, so a bad link rejects the edit; written beside the namespace after it.
-            let written = match req.source.as_deref().filter(|_| !req.skip_docs).map(shadow_lang::parse_program_docs).transpose() {
-                Ok(d) => {
-                    let mut w = d.map(|d| d.1).unwrap_or_default();
+            let docs = if req.skip_docs { Ok(vec![]) } else { req.sources().parsed().map(|f| f.docs) };
+            let written = match docs {
+                Ok(mut w) => {
                     for d in &mut w {
                         if let DocTarget::Def { name } | DocTarget::Member { name, .. } = &mut d.target
                             && let Some(here) = r.impls.get(name)
@@ -2436,10 +2506,10 @@ impl Codebase {
                             name.clone_from(here);
                         }
                     }
-                    w.extend(req.guides.iter().map(|(name, text)| shadow_lang::surface::SourceDoc {
+                    w.extend(req.guides.iter().zip(req.above_guides()).map(|((name, text), above)| shadow_lang::surface::SourceDoc {
                         target: DocTarget::Guide { name: name.clone() },
                         text: text.clone(),
-                        pos: shadow_core::error::Pos::new(1, 1),
+                        pos: Pos::new(above + 1, 1),
                     }));
                     w
                 }
@@ -2453,12 +2523,10 @@ impl Codebase {
             let built = match self.build_docs(&r.ns, &written, &doc_ctx).await {
                 Ok(mut b) => {
                     // Visibility comes from the source even when its docs are skipped (std).
-                    if let Some(src) = req.source.as_deref().filter(|s| !s.is_empty()) {
-                        let file = shadow_lang::parse_file(src)?;
-                        for d in &file.decls {
-                            let name = r.impls.get(d.name()).map_or(d.name(), String::as_str);
-                            b.visibility.insert(name.to_string(), file.public.iter().any(|p| p == d.name()));
-                        }
+                    let source = req.sources().parsed()?;
+                    for d in &source.decls {
+                        let name = r.impls.get(d.name()).map_or(d.name(), String::as_str);
+                        b.visibility.insert(name.to_string(), source.public.iter().any(|p| p == d.name()));
                     }
                     b
                 }
@@ -2474,7 +2542,7 @@ impl Codebase {
                     return Err(e);
                 }
             };
-            let at = |n: &str| decl_span(req.source.as_deref()?, n, &r.impls);
+            let at = |n: &str| decl_span(&req, n, &r.impls);
             r.warnings.extend(stale_warnings(&saved.stale, &at, &req.lints.clone().unwrap_or_default()));
             // Writing a conflicted name as it is here settles it on this version, unless the edit is
             // about something else: a file saved for another definition in it says nothing of this one.
@@ -2494,7 +2562,7 @@ impl Codebase {
                 return Err(e);
             }
             let used = self.deprecated_uses(&r.ns, &doc_base, &built, &r.ops).await;
-            let at = |n: &str| decl_span(req.source.as_deref()?, n, &r.impls);
+            let at = |n: &str| decl_span(&req, n, &r.impls);
             r.warnings.extend(deprecated_warnings(&used, &at, &req.lints.clone().unwrap_or_default()));
             let ns_hash = self.put_ns(&r.ns);
             if ns_hash == cur.ns && r.ops.is_empty() {
@@ -2692,21 +2760,21 @@ fn deprecated_warnings(used: &[(String, String, String)], at: &dyn Fn(&str) -> O
 /// mean something else in the file: a definition on the branch or in the patch, a library's
 /// alias, or another import (S0912). Imports never reach storage, so these are the only
 /// checks they need; a short name that a prefix import makes ambiguous is S0913, at its use.
-fn check_imports(cb: &Codebase, ns: &NsMap, decls: &[Decl], imports: &[Import]) -> CbResult<()> {
-    let declared: HashSet<&str> = decls.iter().map(|d| d.name()).collect();
+fn check_imports(cb: &Codebase, ns: &NsMap, decls: &[Decl], uses: &UseLines) -> CbResult<()> {
+    let declared: HashMap<&str, usize> = decls.iter().map(|d| (d.name(), uses.file(d.pos()))).collect();
     let exists = |full: &str| -> bool {
         let under = format!("{full}.");
-        ns.contains_key(full) || declared.contains(full) || ns.keys().any(|k| k.starts_with(&under)) || declared.iter().any(|k| k.starts_with(&under))
+        ns.contains_key(full) || declared.contains_key(full) || ns.keys().any(|k| k.starts_with(&under)) || declared.keys().any(|k| k.starts_with(&under))
     };
     let span_of = |i: &Import, text: &str| Span::new(i.pos, shadow_core::error::Pos::new(i.pos.line, i.pos.col + shadow_lang::resolve::jlen(text)));
-    for (k, i) in imports.iter().enumerate() {
+    for i in &uses.all {
         if !exists(&i.full) {
             // A library's name that its release does not export reads as private, not as a typo.
             let private = lib_alias_of(ns, &i.full, cb).filter(|a| a != &i.full).and_then(|a| match &*cb.def(&ns[&a]) {
                 Def::Lib(l) => Some(l.name.clone()),
                 _ => None,
             });
-            let cands: Vec<String> = ns.keys().cloned().chain(declared.iter().map(|d| d.to_string())).collect();
+            let cands: Vec<String> = ns.keys().cloned().chain(declared.keys().map(|d| d.to_string())).collect();
             let near = shadow_lang::resolve::suggest(&i.full, &cands).into_iter().next();
             let (msg, label) = match &private {
                 Some(lib) => (format!("`{}` is not something {lib} exports", i.full), "not exported".to_string()),
@@ -2722,10 +2790,10 @@ fn check_imports(cb: &Codebase, ns: &NsMap, decls: &[Decl], imports: &[Import]) 
             }
             return Err(Box::new(ShadowError::new("resolve", msg, Some(i.pos), Map::new(), parts)));
         }
-        let taken = if let Some(prev) = imports[..k].iter().find(|p| p.short == i.short && p.full != i.full) {
+        let taken = if let Some(prev) = uses.at(i.pos).iter().take_while(|p| p.pos != i.pos).find(|p| p.short == i.short && p.full != i.full) {
             Some(format!("an earlier `use` line already imports `{}` as `{}`", prev.full, prev.short))
-        } else if declared.contains(i.short.as_str()) {
-            Some(format!("this file defines `{}`", i.short))
+        } else if let Some(file) = declared.get(i.short.as_str()) {
+            Some(format!("{} defines `{}`", if *file == uses.file(i.pos) { "this file" } else { "another file of this edit" }, i.short))
         } else {
             ns.get(&i.short).map(|h| match &*cb.def(h) {
                 Def::Lib(l) => format!("`{}` is the alias of the library {}", i.short, l.name),
@@ -2768,8 +2836,8 @@ fn capitalize(s: &str) -> String {
 
 /// Where a declaration's name is in the source, for pointing at it. `impls`: what the source
 /// calls impls that have another name.
-fn decl_span(src: &str, name: &str, impls: &HashMap<String, String>) -> Option<Span> {
-    let decls = parse_program(src).ok()?;
+fn decl_span(req: &EditRequest, name: &str, impls: &HashMap<String, String>) -> Option<Span> {
+    let (decls, _) = req.sources().declared().ok()?;
     let d = decls.iter().find(|d| impls.get(d.name()).map_or(d.name(), String::as_str) == name)?;
     let p = d.pos();
     Some(Span::new(p, shadow_core::error::Pos::new(p.line, p.col + 2)))

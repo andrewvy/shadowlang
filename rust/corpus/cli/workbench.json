@@ -212,6 +212,6 @@
   {
     "code": 1,
     "stdout": "",
-    "stderr": "error: `shadow save` needs `<file>..`\n  = note: usage: shadow save <file>..\nhelp: `shadow help save` says what it does\n"
+    "stderr": "error: could not read nope.shd: No such file or directory (os error 2)\n"
   }
 ]

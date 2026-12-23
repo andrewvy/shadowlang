@@ -6,10 +6,10 @@ use shadow_core::error::ShadowError;
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments};
 use shadow_store::{MemoryStore, ObjectStore};
-use shadow_tools::saved::{Became, Change, Draft, File, Notes, Options, Outcome, Pulled, Replace, draft, pull, save};
+use shadow_tools::saved::{Became, Change, Draft, Edit, File, Notes, Options, Outcome, Pulled, Replace, draft, pull, save};
 use std::sync::Arc;
 
-const FILE: &str = r#"/// Greets.
+pub const FILE: &str = r#"/// Greets.
 pub fn hello(name: Text): Text { "Hello, ${name}!" }
 
 fn greets(names: List<Text>): List<Text> { List.map(names, hello) }
@@ -19,18 +19,18 @@ fn home(): Text { hello("you") }
 fn old(): Int { 1 }
 "#;
 
-struct World {
-    envs: Environments,
+pub struct World {
+    pub envs: Environments,
     dir: tempfile::TempDir,
 }
 
 /// A folder that somebody saves files from.
-struct Folder {
-    who: String,
-    notes: Notes,
+pub struct Folder {
+    pub who: String,
+    pub notes: Notes,
 }
 
-async fn world() -> World {
+pub async fn world() -> World {
     let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
     let dir = tempfile::tempdir().unwrap();
     let mut cb = Codebase::new(store.clone());
@@ -38,10 +38,10 @@ async fn world() -> World {
     World { envs: Environments::new(cb, Keyring::new(dir.path().join("keys"), store).unwrap(), EnvOptions::default()), dir }
 }
 
-type Tried<T> = Result<T, Box<ShadowError>>;
+pub type Tried<T> = Result<T, Box<ShadowError>>;
 
 impl World {
-    fn folder(&self, who: &str) -> Folder {
+    pub fn folder(&self, who: &str) -> Folder {
         Folder { who: format!("human:{who}"), notes: Notes::new(&self.dir.path().join(who), "") }
     }
 
@@ -50,10 +50,10 @@ impl World {
         let assets = if text.contains("asset ") { &assets[..] } else { &[] };
         let file = File { path, label: path, text, assets, guide: path.strip_suffix(".md") };
         let o = Options { author: &from.who, ..more };
-        save(&mut self.envs, &from.notes, file, &o).await
+        save(&mut self.envs, &from.notes, &[file], &o).await
     }
 
-    async fn save(&mut self, from: &Folder, path: &str, text: &str) -> Outcome {
+    pub async fn save(&mut self, from: &Folder, path: &str, text: &str) -> Outcome {
         self.try_save(from, path, text, to("main")).await.unwrap()
     }
 
@@ -73,11 +73,11 @@ impl World {
 
     async fn draft(&mut self, from: &Folder, path: &str, text: &str) -> Draft {
         let file = File { path, label: path, text, assets: &[], guide: None };
-        draft(&mut self.envs, &from.notes, file, "main", &from.who, &Default::default()).await.unwrap()
+        draft(&mut self.envs, &from.notes, file, "main", &from.who).await.unwrap()
     }
 
     /// The source of a name on main, None if it isn't there.
-    async fn source(&mut self, name: &str) -> Option<String> {
+    pub async fn source(&mut self, name: &str) -> Option<String> {
         let cb = &mut self.envs.cb;
         let main = cb.ns_hash_of("main").await.unwrap();
         let ns = cb.get_ns(&main).await.unwrap();
@@ -89,24 +89,24 @@ impl World {
         Some(shadow_docs::with_docs(&text, &docs, &members))
     }
 
-    async fn has(&mut self, name: &str, what: &str) -> bool {
+    pub async fn has(&mut self, name: &str, what: &str) -> bool {
         self.source(name).await.is_some_and(|s| s.contains(what))
     }
 
-    async fn edit(&mut self, who: &str, req: EditRequest) {
+    pub async fn edit(&mut self, who: &str, req: EditRequest) {
         self.envs.cb.edit("main", &EditRequest { author: who.into(), ..req }).await.unwrap();
     }
 }
 
-fn to(branch: &str) -> Options<'_> {
-    Options { branch, base: None, author: "", intent: "", lints: Default::default(), replace: Replace::Nothing }
+pub fn to(branch: &str) -> Options<'_> {
+    Options { branch, base: None, author: "", intent: "", lints: Default::default(), replace: Replace::Nothing, all: false }
 }
 
-fn names(changes: &[Change]) -> Vec<&str> {
+pub fn names(changes: &[Change]) -> Vec<&str> {
     changes.iter().map(|c| c.name.as_str()).collect()
 }
 
-fn conflicts(e: &ShadowError) -> Vec<&str> {
+pub fn conflicts(e: &ShadowError) -> Vec<&str> {
     e.detail["conflicts"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect()
 }
 
@@ -284,7 +284,7 @@ async fn a_file_brings_what_stayed_on_an_older_version_to_the_one_of_now() {
     // `body` reads as before. Nobody changed it, so it isn't newer on main.
     let page = PAGE.replace("open: List<Text>", "open: Int").replace(r#"["one"]"#, "1");
     let tried = w.draft(&ada, "page.shd", &page).await;
-    assert!(tried.edit.is_some() && tried.left.is_empty());
+    assert!(tried.news && tried.left.is_empty());
     let done = w.save(&ada, "page.shd", &page).await;
     assert!(done.left.is_empty() && done.edit.todos.is_empty());
     assert!(w.has("body", "waiting(v.open)").await && w.has("page", "open: 1").await);
@@ -330,7 +330,7 @@ async fn a_pull_leaves_what_no_file_can_say() {
     let (text, took, both) = w.pull(&morgan, "page.shd", PAGE).await;
     assert_eq!((text.as_str(), names(&took), names(&both)), (PAGE, vec![], vec!["body"]));
     assert_eq!(both[0].became, Became::Behind(vec!["waiting".into()]));
-    assert_eq!(both[0].both("page.shd", "main"), "`body` is newer on main, where it still uses an older waiting");
+    assert_eq!(both[0].both("main"), "`body` is newer on main, where it still uses an older waiting");
     // It stays newer there.
     let done = w.save(&morgan, "page.shd", &PAGE.replace("one", "two")).await;
     assert_eq!(names(&done.left), ["body"]);
@@ -460,7 +460,7 @@ async fn a_definition_may_move_to_another_file() {
     assert!(w.save(&morgan, "app.shd", rest).await.gone.is_empty() && w.has("old", "7").await);
     // Taken out for good, it is named once, and stays on main.
     let done = w.save(&morgan, "app.shd", &rest.replace("\nfn home(): Text { hello(\"you\") }\n", "")).await;
-    assert_eq!(done.gone, ["home"]);
+    assert_eq!(done.gone, [(0, vec!["home".to_string()])]);
     let done = w.save(&morgan, "app.shd", &rest.replace("\nfn home(): Text { hello(\"you\") }\n", "\n")).await;
     assert!(done.gone.is_empty() && w.source("home").await.is_some());
     // Back in the file, after ada changed it: that is known too.
@@ -615,11 +615,11 @@ async fn a_draft_has_the_newest_of_a_file_and_of_the_branch() {
     let (ada, morgan) = (w.folder("ada"), w.folder("morgan"));
     // One that is on no branch yet is all new.
     let new = w.draft(&morgan, "app.shd", FILE).await;
-    assert!(new.edit.is_some_and(|e| e.request.source.as_deref() == Some(FILE)) && new.left.is_empty() && new.both.is_empty());
+    assert!(new.news && new.left.is_empty() && new.both.is_empty());
     w.save(&morgan, "app.shd", FILE).await;
     w.save(&ada, "app.shd", FILE).await;
     let saved = w.draft(&morgan, "app.shd", &FILE.replace("{ 1 }", "{\n  1\n}")).await;
-    assert!(saved.edit.is_none());
+    assert!(!saved.news);
     assert_eq!(saved.says.keys().map(String::as_str).filter(|k| !k.contains(' ')).collect::<Vec<_>>(), ["hello", "greets", "home", "old"]);
 
     // Ada changes two definitions on main, and Morgan's file one of them and a third.
@@ -631,6 +631,7 @@ async fn a_draft_has_the_newest_of_a_file_and_of_the_branch() {
     assert_eq!(d.says.keys().filter(|k| other(k)).collect::<Vec<_>>(), ["home", "old"]);
     // It isn't saved by that: what both changed is still to be settled.
     assert_eq!(conflicts(&*w.refused(&morgan, "app.shd", &text).await), ["home"]);
-    w.edit("human:morgan", d.edit.unwrap().request).await;
+    let with = EditRequest { author: "human:morgan".into(), ..Default::default() };
+    Edit::make(&[&d.edit], &mut w.envs.cb, "main", &with).await.unwrap();
     assert!(w.has("hello", "Hi").await && w.has("home", "\"me\"").await && w.has("old", "2").await);
 }

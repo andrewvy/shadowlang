@@ -1,15 +1,17 @@
-//! Whole files and a branch that others change too: `shadow save` keeps what they did
-//! ([`shadow_tools::saved`]) and says so, and `shadow pull` brings it into the files.
+//! The files of a project and a branch that others change too: `shadow save` saves them as one
+//! change, keeps what the others did ([`shadow_tools::saved`]) and says so, and `shadow pull`
+//! brings that into the files.
 
 use crate::clone::{has_no_code, says as wrote_says, write_branch};
 use crate::workspace::{R, Workspace, env_var, err, err_help};
-use crate::{Args, asset_files, close_matches, label, out, read_source, with_source};
+use crate::{Args, asset_files, close_matches, label, out, read_source};
 use serde_json::{Value, json};
 use shadow_codebase::docs::README;
 use shadow_core::text::counted as count;
 use shadow_deploy::look::{Look, fit, table};
 use shadow_deploy::requests::title_of;
-use shadow_tools::saved::{self, Became, Change, File, Notes, Options, Outcome, Pulled, Replace, grouped, newer, on, replacing};
+use shadow_lang::diagnostics::{RenderOpts, render_warnings};
+use shadow_tools::saved::{self, Became, Change, File, Notes, Options, Outcome, Pulled, Replace, grouped, newer, on, pulls, replacing, who_has};
 use shadow_tools::workbench::is_workbench;
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -29,6 +31,12 @@ pub fn notes(ws: &Workspace) -> Notes {
 pub fn project(ws: &Workspace) -> PathBuf {
     let root = std::fs::canonicalize(&ws.root).unwrap_or_else(|_| ws.root.clone());
     root.parent().map(Path::to_path_buf).unwrap_or(root)
+}
+
+/// The folder whose files are followed and saved when a command names none.
+pub fn folder(ws: &Workspace) -> PathBuf {
+    // A store that is kept somewhere else says nothing about where the project is.
+    if ws.root.ends_with(".shadow") { project(ws) } else { std::env::current_dir().and_then(std::fs::canonicalize).unwrap_or_default() }
 }
 
 /// A file as commands in the current folder call it: `../app.shd` from a folder inside the project.
@@ -61,23 +69,81 @@ pub fn guide_of(file: &str) -> R<Option<String>> {
     Ok(Some(name.into()))
 }
 
+/// A file that a command reads, and what it says.
+pub struct Source {
+    /// What the command calls it: `-` is what somebody types or pipes in.
+    pub file: String,
+    pub text: String,
+    path: String,
+    pub assets: Vec<(String, Vec<u8>)>,
+    guide: Option<String>,
+}
+
+impl Source {
+    fn read(ws: &Workspace, file: &str) -> R<Source> {
+        let (text, guide) = (read_source(file)?, guide_of(file)?);
+        let (path, assets) = (path_of(ws, file), asset_files(&text, file));
+        Ok(Source { file: file.into(), text, path, assets, guide })
+    }
+
+    fn file(&self) -> File<'_> {
+        File { path: &self.path, label: self.label(), text: &self.text, assets: &self.assets, guide: self.guide.as_deref() }
+    }
+
+    pub fn label(&self) -> &str {
+        label(&self.file)
+    }
+
+    pub fn is_scratch(&self) -> bool {
+        self.guide.is_none() && is_workbench(&self.text)
+    }
+}
+
+/// The files that a save names, or all that the project has.
+pub fn to_save(ws: &Workspace, named: &[String], branch: &str) -> R<Vec<Source>> {
+    let mut files: Vec<Source> = vec![];
+    for file in named {
+        let new = Source::read(ws, file)?;
+        if files.iter().all(|f| f.path != new.path) {
+            files.push(new);
+        }
+    }
+    if let Some(f) = files.iter().find(|f| f.file == "-" || f.is_scratch()).filter(|_| files.len() > 1) {
+        let why = if f.file == "-" {
+            "`-` can't be saved with files: save them in a command of their own".into()
+        } else {
+            format!("{} is a scratch file, which is saved by itself: `shadow save {}`", f.file, f.file)
+        };
+        return Err(err("usage", why));
+    }
+    if !named.is_empty() {
+        return Ok(files);
+    }
+    let guides = notes(ws).files(branch).into_iter().filter(|f| f.ends_with(".md")).map(|f| project(ws).join(f)).filter(|f| f.is_file());
+    for path in sources(&folder(ws)).into_iter().chain(guides) {
+        files.push(Source::read(ws, &from_here(&path))?);
+    }
+    files.retain(|f| !f.is_scratch());
+    if files.is_empty() {
+        let help = format!("`shadow pull{}` writes the code that {branch} has into files", on(branch));
+        return Err(err_help("usage", "there are no .shd files here yet", "S0801", &[&help]));
+    }
+    Ok(files)
+}
+
 /// What `--replace` says: alone, that the files have both changes; or the names that are saved as
 /// the files say, whoever changed them.
-pub fn replace(a: &Args, files: &[&str]) -> R<Replace> {
+pub fn replace(a: &Args, files: &[Source]) -> R<Replace> {
     let Some(names) = a.flag("replace") else { return Ok(Replace::Nothing) };
     if names == "true" {
         return Ok(Replace::Both);
     }
     let names: Vec<String> = names.split(',').map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect();
-    let defined: Vec<String> = files.iter().filter(|f| **f != "-").filter_map(|f| std::fs::read_to_string(f).ok()).flat_map(|t| defined_in(&t)).collect();
+    let defined: Vec<String> = files.iter().flat_map(|f| defined_in(&f.text)).collect();
     if let Some(name) = names.iter().find(|n| !defined.contains(n)) {
         let help = close_matches(name, &defined).first().map(|c| format!("a similar name is there: `{c}`"));
-        return Err(err_help(
-            "usage",
-            format!("--replace: {} has no `{name}`", files.join(", ")),
-            "S0802",
-            &help.iter().map(String::as_str).collect::<Vec<_>>(),
-        ));
+        let there = if let [one] = files { format!("{} has no", one.label()) } else { "none of these files has".into() };
+        return Err(err_help("usage", format!("--replace: {there} `{name}`"), "S0802", &help.iter().map(String::as_str).collect::<Vec<_>>()));
     }
     Ok(Replace::These(names))
 }
@@ -86,16 +152,16 @@ fn defined_in(source: &str) -> Vec<String> {
     shadow_lang::parse_file(source).map(|f| f.decls.iter().map(|d| d.name().to_string()).collect()).unwrap_or_default()
 }
 
-/// Save a file to a branch.
-pub async fn save(ws: &mut Workspace, file: &str, source: &str, o: &Options<'_>) -> R<Outcome> {
-    let guide = guide_of(file)?;
-    let (path, assets, notes) = (path_of(ws, file), asset_files(source, file), notes(ws));
-    let it = File { path: &path, label: label(file), text: source, assets: &assets, guide: guide.as_deref() };
-    let mut done = saved::save(&mut ws.envs, &notes, it, o).await.map_err(with_source(source, file))?;
-    if !done.gone.is_empty() {
-        let moved = defined_beside(&project(ws), &path, &done.gone);
-        done.gone.retain(|n| !moved.contains(n));
+/// Save files to a branch as one change.
+pub async fn save(ws: &mut Workspace, files: &[Source], o: &Options<'_>) -> R<Outcome> {
+    let (notes, project) = (notes(ws), project(ws));
+    let mut done = saved::save(&mut ws.envs, &notes, &files.iter().map(Source::file).collect::<Vec<_>>(), o).await?;
+    // Another file may have it that was never saved.
+    for (i, names) in &mut done.gone {
+        let moved = defined_beside(&project, &files[*i].path, names);
+        names.retain(|n| !moved.contains(n));
     }
+    done.gone.retain(|(_, names)| !names.is_empty());
     Ok(done)
 }
 
@@ -128,33 +194,44 @@ fn defined_beside(project: &Path, file: &str, names: &[String]) -> HashSet<Strin
 }
 
 /// What a save says besides what it changed.
-pub fn beside_it(look: &Look, branch: &str, file: &str, done: &Outcome) -> Vec<String> {
+pub fn beside_it(look: &Look, branch: &str, files: &[Source], done: &Outcome) -> Vec<String> {
     let note = |what: String| format!("  {} {what}", look.yellow("!"));
-    let on = on(branch);
-    let mut lines: Vec<String> = newer(look, file, branch, &done.left, true).into_iter().map(note).collect();
+    let mut lines: Vec<String> = newer(look, branch, &done.left, true).into_iter().map(note).collect();
     if !done.left.is_empty() {
-        lines.push(look.dim(&format!("    shadow pull {file}{on} brings this into the file")));
-        lines.extend(done.back.iter().map(|how| look.dim(&format!("    {how} goes back to what the file has"))));
+        let (file, has) = who_has(&done.left);
+        lines.push(look.dim(&format!("    {} brings this into the {file}", pulls(branch, &done.left))));
+        lines.extend(done.back.iter().map(|how| look.dim(&format!("    {how} goes back to what the {file} {has}"))));
     }
-    lines.extend(replacing(look, file, branch, &done.replaced).into_iter().map(note));
-    if let [first, more @ ..] = &done.gone[..] {
-        let names = look.names(&done.gone, 40);
-        let (are, them) = if more.is_empty() { ("is", "it") } else { ("are", "them") };
-        lines.push(note(format!("{names} {are} no longer in {file}, and still on {branch}")));
-        let all = if more.len() < 8 { done.gone.join(" ") } else { format!("{first} ..") };
-        lines.push(look.dim(&format!("    shadow delete {all}{on} removes {them}")));
+    lines.extend(replacing(look, branch, &done.replaced).into_iter().map(note));
+    for (i, gone) in &done.gone {
+        let names = look.names(gone, 40);
+        let (are, them) = if gone.len() == 1 { ("is", "it") } else { ("are", "them") };
+        lines.push(note(format!("{names} {are} no longer in {}, and still on {branch}", files[*i].file)));
+        let all = if gone.len() < 9 { gone.join(" ") } else { format!("{} ..", gone[0]) };
+        lines.push(look.dim(&format!("    shadow delete {all}{} removes {them}", on(branch))));
     }
     lines
 }
 
 /// The same for programs, in the fields of the edit.
-pub fn add_json(data: &mut Value, done: &Outcome) {
+pub fn add_json(data: &mut Value, files: &[Source], done: &Outcome) {
     let changes = |c: &[Change]| Value::Array(c.iter().map(Change::to_json).collect());
-    for (key, value) in [("left", changes(&done.left)), ("replaced", changes(&done.replaced)), ("gone", json!(done.gone))] {
+    let gone = done.gone.iter().flat_map(|(i, names)| names.iter().map(|n| json!({ "name": n, "file": files[*i].file })));
+    for (key, value) in [("left", changes(&done.left)), ("replaced", changes(&done.replaced)), ("gone", gone.collect())] {
         if value.as_array().is_some_and(|a| !a.is_empty()) {
             data[key] = value;
         }
     }
+}
+
+/// The warnings of an edit, for each of its files.
+pub fn warnings(files: &[Source], all: &[Value], color: bool) -> Vec<String> {
+    let of = |f: &Source| {
+        let own: Vec<Value> = all.iter().filter(|w| files.len() == 1 || w["file"].as_str() == Some(f.label())).cloned().collect();
+        let opts = RenderOpts { source: Some(&f.text), file: Some(f.label()), color, ..Default::default() };
+        (!own.is_empty()).then(|| render_warnings(&own, &opts, Some(f.file.as_str()).filter(|f| *f != "-")))
+    };
+    files.iter().filter_map(of).collect()
 }
 
 /// `shadow pull [file]..`: what others changed on the branch, in the files that have it from before.
@@ -176,13 +253,11 @@ pub async fn pull(ws: &mut Workspace, a: &Args, json: bool, branch: &str, look: 
     }
     let (mut data, mut said, mut open) = (vec![], vec![], false);
     for file in &files {
-        let source = read_source(file)?;
-        if is_workbench(&source) {
+        let it = Source::read(ws, file)?;
+        if it.is_scratch() {
             return Err(err("usage", format!("{file} is a scratch file: `shadow scratch <name> --out {file}` writes the newest version into it")));
         }
-        let (guide, path, assets) = (guide_of(file)?, path_of(ws, file), asset_files(&source, file));
-        let it = File { path: &path, label: file, text: &source, assets: &assets, guide: guide.as_deref() };
-        let pulled = saved::pull(&mut ws.envs, &notes, it, branch, &author).await.map_err(with_source(&source, file))?;
+        let pulled = saved::pull(&mut ws.envs, &notes, it.file(), branch, &author).await?;
         let beside = Path::new(file).parent().map(Path::to_path_buf).unwrap_or_default();
         let assets = pulled.assets.iter().map(|(path, bytes)| (beside.join(path), &bytes[..]));
         for (path, bytes) in assets.chain(pulled.text.iter().map(|t| (PathBuf::from(file), t.as_bytes()))) {
@@ -192,7 +267,7 @@ pub async fn pull(ws: &mut Workspace, a: &Args, json: bool, branch: &str, look: 
         said.extend(says(look, branch, file, &pulled));
         let changes = |c: &[Change]| Value::Array(c.iter().map(Change::to_json).collect());
         data.push(json!({ "file": file, "took": changes(&pulled.took), "both": changes(&pulled.both) }));
-        pulled.keep(&notes, &path, branch);
+        pulled.keep(&notes, &it.path, branch);
     }
     if said.is_empty() {
         let these = if let [one] = &files[..] { format!("{one} is") } else { format!("{} files are", files.len()) };
@@ -233,7 +308,7 @@ fn says(look: &Look, branch: &str, file: &str, pulled: &Pulled) -> Option<String
         lines.push(look.done(&format!("{file} has what changed on {branch}")));
         let row = |group: Vec<&Change>| {
             let c = group[0];
-            let names: Vec<String> = group.iter().map(|c| if c.name.starts_with("guide ") { file.into() } else { c.name.clone() }).collect();
+            let names: Vec<String> = group.iter().map(|c| c.called().to_string()).collect();
             let names = fit(&names, 48);
             let what = match &c.became {
                 Became::Deleted => look.signed('-', &names),
@@ -251,7 +326,7 @@ fn says(look: &Look, branch: &str, file: &str, pulled: &Pulled) -> Option<String
     }
     for c in &pulled.both {
         let said = c.said(look).map(|said| format!(": {said}")).unwrap_or_default();
-        lines.push(format!("  {} {}{said}", look.yellow("!"), c.both(file, branch)));
+        lines.push(format!("  {} {}{said}", look.yellow("!"), c.both(branch)));
     }
     let changed: Vec<&Change> = pulled.both.iter().filter(|c| c.became == Became::Changed).collect();
     if let [first, ..] = &changed[..] {

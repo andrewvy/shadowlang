@@ -233,7 +233,7 @@ pub fn split_doc(text: &str, default_branch: &str) -> WorkbenchDoc {
 pub fn name_impls(cb: &Codebase, ns: &NsMap, doc: &mut WorkbenchDoc) {
     for c in &mut doc.chunks {
         if let Some(d) = &mut c.decl {
-            cb.name_impls(ns, std::slice::from_mut(d), &doc.imports);
+            cb.name_impls(ns, std::slice::from_mut(d), |_| &doc.imports);
             c.name = Some(d.name().to_string());
         }
     }

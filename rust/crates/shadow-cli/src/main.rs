@@ -56,7 +56,7 @@ use shadow_lang::diagnostics::{RenderOpts, close_matches, diagnostic_json, expla
 use shadow_lang::lint::{GROUPS, Level, LintConfig, check_lint_name};
 use shadow_tools::nav::{Hit, Navigator};
 use shadow_tools::saved;
-use shadow_tools::workbench::{Diag, SaveOptions, SaveResult, is_workbench, save_workbench, split_doc};
+use shadow_tools::workbench::{Diag, SaveOptions, SaveResult, save_workbench, split_doc};
 use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -78,7 +78,7 @@ Start
   shadow doc <name>                   what a function, type or module is for
 
 Write
-  shadow save <file>                  add or change what the file defines
+  shadow save [file]                  add or change what your files define, all of them or one
   shadow ls [text]                    what there is
   shadow find <query>                 by name, type (": Text -> Int") or effect ("!Net")
   shadow view <name>                  its source
@@ -114,13 +114,15 @@ const HELP: &str = "Codebase
              [--grant Net<https://..>]      allow what can't be undone, in this folder from now on
              [--empty] | [--db sqlite:app.db]   start with an empty database | use this one
              [--config name=value ..]       settings Config.get answers
-  shadow save <file|-> [--intent ..] [--base <version>]   add or change what a file defines (a Markdown file,
-                                            docs/intro.md, is the guide `intro`; README.md is the front page);
-                                            what others changed since stays as it is on the branch
-  shadow save <file> <file>...              one change per file, in order, in one process
-  shadow save <file> --promote[=<env>]      then run the tests and promote the branch (to dev, or <env>)
-  shadow save <file> --replace[=<name>,..]  save it although others changed the same: it has both changes, or
-                                            goes back on purpose; with names, these as the file has them
+  shadow save [<file>..]                    add or change what these files define, or all of the project's .shd
+                                            files, as one change: all of it is saved, or nothing. What others
+                                            changed since stays as it is on the branch. A Markdown file,
+                                            docs/intro.md, is the guide `intro`; README.md is the front page
+              [--intent ..] [--base <version>]   why, for the log | the version that the files were written for
+              [--promote[=<env>]]           then run the tests and promote the branch (to dev, or <env>)
+              [--replace[=<name>,..]]       save it although others changed the same: it has both changes, or
+                                            goes back on purpose; with names, these as the files have them
+  shadow save -                             add or change what is piped in
   shadow pull [<file>..]                    bring what others changed on the branch into these files, or into
                                             all that you saved to it. Where there are none yet, all of its
                                             code comes as files
@@ -530,7 +532,7 @@ const USAGE: &[(&str, &[&str], usize)] = &[
     ("jobs", &["[env]|retry|drop"], 0),
     ("workflows", &["[env]|cancel"], 0),
     ("find", &["<query>"], 1),
-    ("save", &["<file>.."], 1),
+    ("save", &["[file].."], 0),
     ("pull", &["[file].."], 0),
     ("clone", &["<org>/<project>", "[folder]"], 1),
     ("store", &["serve|token|verify|rehash|upgrade|repack|info"], 1),
@@ -699,7 +701,7 @@ fn cli_main() -> ExitCode {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
             let v = e.to_json();
-            let opts = RenderOpts { source: e.source.as_deref(), file: e.file.as_deref(), color: stderr_color() };
+            let opts = RenderOpts::of(&e, stderr_color());
             if json {
                 let mut d = diagnostic_json(&v, &opts);
                 if let Some(file) = &e.file {
@@ -915,7 +917,8 @@ async fn main_inner(argv: &[String]) -> R<u8> {
     // check, promote, rollback and forward see the environment's rows (and queued jobs) where its server
     // keeps them (--data / SHADOW_DATA, as `shadow serve` takes it), so the table checks count them.
     // gc finds its files there.
-    let sees_rows = matches!(cmd.as_str(), "check" | "promote" | "rollback" | "forward" | "gc") || (cmd == "edit" && a.has("promote"));
+    let sees_rows =
+        matches!(cmd.as_str(), "check" | "promote" | "rollback" | "forward" | "gc") || (matches!(cmd.as_str(), "edit" | "save") && a.has("promote"));
     let data = || a.flag("data").map(str::to_string).or_else(|| std::env::var("SHADOW_DATA").ok()).filter(|d| !d.is_empty());
     let mut ws = match sees_rows.then(data).flatten() {
         Some(d) => {
@@ -1057,81 +1060,56 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
     let (color, look) = (stderr_color(), look(ws));
     match cmd {
         "edit" | "save" => {
-            // Several files are several edits, in order, as if the command ran once for each
-            // (one process: the codebase stays loaded between them). The first that fails stops it.
-            let files: Vec<&str> = if pos.len() > 1 { pos[1..].iter().map(String::as_str).collect() } else { vec!["-"] };
-            if files.len() > 1 && (files.contains(&"-") || a.flag("intent").is_some() || a.flag("base").is_some()) {
-                return Err(err("usage", "with several files, each is its own edit: no `-`, --intent or --base"));
-            }
             let base = match a.flag("base") {
                 Some(version) => Some(ws.envs.version_of(version).await?.0),
                 None => None,
             };
-            let replace = saving::replace(a, &files)?;
-            let (mut results, mut branch) = (vec![], branch);
-            // The files of which there was nothing to save.
-            let mut same: Vec<String> = vec![];
-            for file in files.iter().copied() {
-                let source = read_source(file)?;
+            // Alone it is for all files of the project. Scripts pipe code into `shadow edit`, though.
+            let all = pos.len() == 1 && (cmd == "save" || std::io::stdin().is_terminal());
+            let named = if all || pos.len() > 1 { pos[1..].to_vec() } else { vec!["-".into()] };
+            let files = saving::to_save(ws, &named, &branch)?;
+            let mut branch = branch;
+            match &files[..] {
                 // What `shadow scratch` wrote says which versions it was changed from.
-                if cmd == "save" && is_workbench(&source) {
-                    let saved = save_scratch(ws, a, file, &source, lints.clone()).await?;
-                    if json && files.len() > 1 && saved.done {
-                        results.push(saved.data);
-                    } else {
-                        out(json, &saved.said, saved.data);
-                    }
+                [one] if cmd == "save" && one.is_scratch() => {
+                    let saved = save_scratch(ws, a, &one.file, &one.text, lints).await?;
+                    out(json, &saved.said, saved.data);
                     if !saved.done {
                         return Ok(1);
                     }
                     branch = saved.branch;
-                    continue;
                 }
-                let done = if file == "-" {
-                    // Nothing says what it was changed from.
-                    let req = EditRequest {
-                        source: Some(source.clone()),
-                        author: ws.identity.clone(),
-                        intent: a.flag("intent").unwrap_or_default().to_string(),
-                        base: base.clone(),
-                        lints: Some(lints.clone()),
-                        assets: asset_files(&source, file),
-                        ..Default::default()
-                    };
-                    let edit = ws.envs.cb.edit(&branch, &req).await.map_err(with_source(&source, file))?;
-                    saved::Outcome { edit, left: vec![], back: None, replaced: vec![], gone: vec![] }
-                } else {
+                _ => {
                     let (author, intent) = (ws.identity.clone(), a.flag("intent").unwrap_or_default());
-                    let (lints, replace) = (lints.clone(), replace.clone());
-                    let o = saved::Options { branch: &branch, base: base.as_deref(), author: &author, intent, lints, replace };
-                    saving::save(ws, file, &source, &o).await?
-                };
-                let r = &done.edit;
-                let ro = RenderOpts { source: Some(&source), file: Some(label(file)), color: false };
-                let warnings: Vec<Value> = r.warnings.iter().map(|w| diagnostic_json(w, &ro)).collect();
-                let mut data = to_v(r);
-                data["warnings"] = json!(warnings);
-                saving::add_json(&mut data, &done);
-                if json && files.len() > 1 {
-                    results.push(data);
-                } else {
-                    let beside = saving::beside_it(&look, &branch, label(file), &done);
-                    if r.noop && beside.is_empty() && r.todos.is_empty() && files.len() > 1 {
-                        same.push(file.into());
-                    } else {
-                        let said = format_edit(&mut ws.envs.cb, &look, &branch, label(file), r).await?;
-                        out(json, &std::iter::once(said).chain(beside).collect::<Vec<_>>().join("\n"), data);
+                    let done = match &files[..] {
+                        // Nothing says what it was changed from.
+                        [one] if one.file == "-" => {
+                            let (source, lints, assets) = (Some(one.text.clone()), Some(lints), one.assets.clone());
+                            let req = EditRequest { source, author, intent: intent.into(), base, lints, assets, ..Default::default() };
+                            let edit = ws.envs.cb.edit(&branch, &req).await.map_err(with_source(&one.text, &one.file))?;
+                            saved::Outcome { edit, left: vec![], back: None, replaced: vec![], gone: vec![] }
+                        }
+                        files => {
+                            let replace = saving::replace(a, files)?;
+                            let o = saved::Options { branch: &branch, base: base.as_deref(), author: &author, intent, lints, replace, all };
+                            saving::save(ws, files, &o).await?
+                        }
+                    };
+                    let r = &done.edit;
+                    let texts: Vec<(String, String)> = files.iter().map(|f| (f.label().into(), f.text.clone())).collect();
+                    let first = &texts[0];
+                    let ro = RenderOpts { source: Some(&first.1), file: Some(&first.0), files: &texts, color: false };
+                    let mut data = to_v(r);
+                    data["warnings"] = r.warnings.iter().map(|w| diagnostic_json(w, &ro)).collect();
+                    saving::add_json(&mut data, &files, &done);
+                    let labels: Vec<String> = texts.iter().map(|(label, _)| label.clone()).collect();
+                    let what = if all && files.len() > 1 { "your files".into() } else { look.names(&labels, branch.len() + 20) };
+                    let said = format_edit(&mut ws.envs.cb, &look, &branch, &what, r).await?;
+                    out(json, &std::iter::once(said).chain(saving::beside_it(&look, &branch, &files, &done)).collect::<Vec<_>>().join("\n"), data);
+                    if !json {
+                        saving::warnings(&files, &r.warnings, color).iter().for_each(|w| eprintln!("\n{w}"));
                     }
                 }
-                if !json && !r.warnings.is_empty() {
-                    let ro = RenderOpts { color, ..ro };
-                    eprintln!("\n{}", render_warnings(&r.warnings, &ro, if file == "-" { None } else { Some(file) }));
-                }
-            }
-            if json && files.len() > 1 {
-                out(json, "", json!(results));
-            } else if !same.is_empty() {
-                println!("{branch} has all of {} already", look.names(&same, branch.len() + 20));
             }
             if a.has("promote") {
                 // `--promote` alone is for dev, `--promote=prod` for another.
@@ -1518,7 +1496,7 @@ async fn fix_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str, lin
             human.push(format!("  `shadow lint {lf}` shows them"));
         }
     }
-    let ro = RenderOpts { source: Some(&r.source), file: Some(lf), color: false };
+    let ro = RenderOpts { source: Some(&r.source), file: Some(lf), ..Default::default() };
     let mut data = json!({
         "file": lf, "changed": r.changed, "written": r.changed && !dry, "checks": r.checks, "applied": to_v(&r.applied),
         "remaining": r.remaining.iter().map(|d| diagnostic_json(d, &ro)).collect::<Vec<_>>(),
@@ -1604,7 +1582,7 @@ async fn lint_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str, li
                 }
                 Err(e) => return Err(with_source(&source, file)(e)),
             };
-            let ro = RenderOpts { source: Some(&source), file: Some(file), color: stdout_color() };
+            let ro = RenderOpts { source: Some(&source), file: Some(file), color: stdout_color(), ..Default::default() };
             let tail = regex::Regex::new(r"\n\nFor more information[\s\S]*$").expect("a regex");
             let mut text: Vec<String> = denied.iter().map(|d| tail.replace(&render_all(d, &ro), "").to_string()).collect();
             if !warnings.is_empty() {
@@ -3453,7 +3431,7 @@ mod tests {
     #[test]
     fn help_about_one_command_is_its_lines_alone() {
         let save = help_for("save").unwrap();
-        assert!(save.starts_with("  shadow save <file|->") && save.contains("one change per file") && !save.contains("shadow rename"), "{save}");
+        assert!(save.starts_with("  shadow save [<file>..]") && save.contains("--replace") && !save.contains("shadow rename"), "{save}");
         let edit = help_for("edit").unwrap();
         assert!(edit.starts_with(&save) && edit.ends_with("the same as save"), "{edit}");
         // An entry may name several commands, and a command may have several entries.

@@ -771,8 +771,7 @@ fn workbench_script() -> Vec<Wb> {
         Run(vec!["edit", "other.shd", "--as", "agent:claude", "--intent", "stub twice"]),
         Replace("wb.shd", "greeting(n) ++ greeting(n)", "greeting(n) ++ \" \" ++ greeting(n)"),
         Run(vec!["save", "wb.shd"]),
-        // (save of a missing file.)
-        Run(vec!["save"]),
+        Run(vec!["save", "nope.shd"]),
     ]
 }
 

@@ -135,29 +135,27 @@ pub(super) struct Beside<'a> {
     lost: HashSet<At>,
 }
 
-/// None: there is nothing to compare. The file doesn't parse, or the branch doesn't exist.
-pub(super) async fn beside<'a>(
-    envs: &'a mut Environments,
-    notes: &'a Notes,
-    file: File<'a>,
-    branch: &'a str,
-    base: Option<&str>,
-) -> Result<Option<Beside<'a>>> {
-    let Some((parts, imports)) = parts_of(&file) else { return Ok(None) };
-    let (ptr, docs) = try_join(envs.cb.get_branch(branch), envs.cb.docs_ptr(branch)).await?;
+/// The version that a branch is at. None: there is no such branch.
+pub(super) async fn now(cb: &mut Codebase, branch: &str) -> Result<Option<At>> {
+    let (ptr, docs) = try_join(cb.get_branch(branch), cb.docs_ptr(branch)).await?;
     let Some((ptr, _)) = ptr else { return Ok(None) };
     let docs = match docs {
-        Some((p, _)) => envs.cb.get_doc_map(&p.map).await?.hash(),
+        Some((p, _)) => cb.get_doc_map(&p.map).await?.hash(),
         None => String::new(),
     };
+    Ok(Some(At { ns: ptr.ns, docs }))
+}
+
+/// A file beside a branch at a version. None: it doesn't parse, or has a definition twice.
+pub(super) fn beside<'a>(envs: &'a mut Environments, notes: &'a Notes, file: File<'a>, branch: &'a str, now: At, base: Option<&str>) -> Option<Beside<'a>> {
+    let (parts, imports) = parts_of(&file)?;
     let mut note = notes.of(file.path);
     let saved = note.branches.shift_remove(branch);
     let elsewhere = if base.is_some() { vec![] } else { note.branches.into_values().rev().take(ELSEWHERE).collect() };
     // Docs have no versions of their own.
-    let base = base.map(|ns| At { ns: ns.into(), docs: docs.clone() });
-    let now = At { ns: ptr.ns, docs };
+    let base = base.map(|ns| At { ns: ns.into(), docs: now.docs.clone() });
     let (others, sides, stayed, lost) = (vec![], HashMap::new(), vec![], HashSet::new());
-    Ok(Some(Beside { envs, notes, file, branch, now, parts, imports, base, saved, elsewhere, others, sides, stayed, lost }))
+    Some(Beside { envs, notes, file, branch, now, parts, imports, base, saved, elsewhere, others, sides, stayed, lost })
 }
 
 impl Beside<'_> {
@@ -215,7 +213,7 @@ impl Beside<'_> {
         }
         let today = self.side(&self.now.clone()).await?;
         let mut decls = shadow_lang::parse_program(self.file.text)?;
-        let called = self.envs.cb.name_impls(&today.ns, &mut decls, &self.imports);
+        let called = self.envs.cb.name_impls(&today.ns, &mut decls, |_| &self.imports);
         if called.is_empty() {
             return Ok(());
         }
@@ -518,7 +516,7 @@ impl Beside<'_> {
             let by = newest.filter(|_| !docs_only).map(|v| (v.author.clone(), v.intent.clone(), v.time.clone()));
             let edit = newest.map(|v| v.patch.clone());
             let there = now.is_some();
-            let change = Change { name: p.key(), became, by, from: hash.cloned(), now, docs_only };
+            let change = Change { name: p.key(), file: self.file.label.into(), became, by, from: hash.cloned(), now, docs_only };
             if let Some(b) = base.as_ref().filter(|b| !b.edited) {
                 verdicts[i] = Verdict::Theirs(change, b.at.clone());
             } else if let Some((at, hash, until)) = self.one_of(i, &written, &mut alone).await? {

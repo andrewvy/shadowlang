@@ -132,7 +132,17 @@ pub struct Parser {
 
 impl Parser {
     pub fn new(src: &str) -> PResult<Parser> {
-        let (toks, doc_lines) = lex_with_docs(src)?;
+        Parser::below(0, src)
+    }
+
+    /// Of source that has this many lines above it.
+    fn below(lines: u32, src: &str) -> PResult<Parser> {
+        let down = |p: Pos| Pos::new(p.line + lines, p.col);
+        let (mut toks, mut doc_lines) = lex_with_docs(src).map_err(|e| e.moved(down))?;
+        for t in &mut toks {
+            (t.pos, t.end) = (down(t.pos), down(t.end));
+        }
+        doc_lines.iter_mut().for_each(|d| d.pos = down(d.pos));
         check_delimiters(&toks)?;
         Ok(Parser {
             toks,
@@ -503,16 +513,6 @@ impl Parser {
             return self.ident("the name to import it as");
         }
         Ok(full.rsplit('.').next().unwrap_or(full).to_string())
-    }
-
-    /// The declarations marked `pub`. Call after [`Parser::program`].
-    pub fn public(&self) -> Vec<String> {
-        self.public.clone()
-    }
-
-    /// The names the file's `use` lines bring in. Call after [`Parser::program`].
-    pub fn imports(&self) -> Vec<Import> {
-        self.imports.clone()
     }
 
     /// The `///` blocks, each attached to the declaration, member or page right below it.
@@ -2241,13 +2241,7 @@ fn is_element_name(tag: &str) -> bool {
 }
 
 pub fn parse_program(src: &str) -> PResult<Vec<Decl>> {
-    if let Some(f) = remembered(src) {
-        return Ok(f.decls);
-    }
-    let mut p = Parser::new(src)?;
-    let decls = p.program()?;
-    remember(src, &p, &decls);
-    Ok(decls)
+    Ok(Sources::from(src).declared()?.0)
 }
 
 /// The declarations and their `///` docs.
@@ -2258,56 +2252,93 @@ pub fn parse_program_docs(src: &str) -> PResult<(Vec<Decl>, Vec<SourceDoc>)> {
 
 /// A whole source file: its declarations, its `///` docs and the names its `use` lines import.
 pub fn parse_file(src: &str) -> PResult<ParsedFile> {
-    if let Some(f) = remembered(src) {
-        return Ok(f);
-    }
-    let mut p = Parser::new(src)?;
-    let decls = p.program()?;
-    let docs = p.docs()?;
-    let f = ParsedFile { decls, docs, imports: p.imports(), public: p.public(), places: p.places.clone() };
-    LAST_PARSED.with(|l| *l.borrow_mut() = Some((src.to_string(), f.clone())));
-    Ok(f)
+    Sources::from(src).parsed()
 }
 
 /// The declarations and the names the file's `use` lines import.
 pub fn parse_program_imports(src: &str) -> PResult<(Vec<Decl>, Vec<Import>)> {
-    if let Some(f) = remembered(src) {
-        return Ok((f.decls, f.imports));
-    }
-    let mut p = Parser::new(src)?;
-    let decls = p.program()?;
-    remember(src, &p, &decls);
-    Ok((decls, p.imports()))
+    Sources::from(src).declared()
 }
+
+/// A source: one file, or several of them, one below the other. Each is read by itself, and the
+/// places in it are the ones in the whole.
+pub struct Sources<'a> {
+    /// Each with the lines above it.
+    files: Vec<(u32, &'a str)>,
+}
+
+impl<'a> From<&'a str> for Sources<'a> {
+    fn from(src: &'a str) -> Sources<'a> {
+        Sources { files: vec![(0, src)] }
+    }
+}
+
+impl<'a> Sources<'a> {
+    /// `src` is several files, with a line break after each but the last. `above`: how many lines
+    /// are above each.
+    pub fn split(src: &'a str, above: impl IntoIterator<Item = u32>) -> Sources<'a> {
+        let (mut files, mut line, mut rest) = (vec![], 0, src);
+        for next in above.into_iter().filter(|n| *n > 0) {
+            let end = rest.match_indices('\n').nth((next - line - 1) as usize).map_or(rest.len(), |(i, _)| i);
+            files.push((line, &rest[..end]));
+            (line, rest) = (next, rest.get(end + 1..).unwrap_or_default());
+        }
+        files.push((line, rest));
+        Sources { files }
+    }
+
+    /// The declarations, and the names that `use` lines import, each for its own file.
+    pub fn declared(&self) -> PResult<(Vec<Decl>, Vec<Import>)> {
+        let (f, _) = self.read()?;
+        Ok((f.decls, f.imports))
+    }
+
+    /// All that the files say, as if they were one.
+    pub fn parsed(&self) -> PResult<ParsedFile> {
+        let (f, docs) = self.read()?;
+        docs.map(|()| f)
+    }
+
+    /// What the files say, and what is wrong with their docs.
+    fn read(&self) -> PResult<(ParsedFile, PResult<()>)> {
+        // Smaller ones are parsed again rather than kept.
+        let keeps = self.files.iter().map(|(_, src)| src.len()).sum::<usize>() >= REMEMBER_FROM;
+        let same = |kept: &[(u32, String)]| kept.iter().map(|(above, src)| (*above, src.as_str())).eq(self.files.iter().copied());
+        if let Some(f) = LAST_PARSED.with(|l| l.borrow().as_ref().filter(|(kept, _)| keeps && same(kept)).map(|(_, f)| f.clone())) {
+            return Ok((f, Ok(())));
+        }
+        let (mut all, mut wrong) = (ParsedFile::default(), Ok(()));
+        for (above, src) in &self.files {
+            let mut p = Parser::below(*above, src)?;
+            all.decls.extend(p.program()?);
+            match p.docs() {
+                Ok(docs) => all.docs.extend(docs),
+                Err(e) => wrong = wrong.and(Err(e)),
+            }
+            all.imports.append(&mut p.imports);
+            all.public.append(&mut p.public);
+            all.places.append(&mut p.places);
+        }
+        if keeps && wrong.is_ok() {
+            let files = self.files.iter().map(|(above, src)| (*above, src.to_string())).collect();
+            LAST_PARSED.with(|l| *l.borrow_mut() = Some((files, all.clone())));
+        }
+        Ok((all, wrong))
+    }
+}
+
+/// The files of a source, each with the lines above it, and what they say.
+type Parsed = (Vec<(u32, String)>, ParsedFile);
 
 thread_local! {
-    /// The last source file this thread parsed whole, and what it parsed to. One `shadow edit`
-    /// asks for the same file several times over (its names, imports, docs, visibility); parsing
+    /// The last source this thread parsed whole, and what it parsed to. One `shadow edit`
+    /// asks for the same one several times over (its names, imports, docs, visibility); parsing
     /// depends on nothing but the text, so later asks get a copy instead of lexing it again.
-    static LAST_PARSED: std::cell::RefCell<Option<(String, ParsedFile)>> = const { std::cell::RefCell::new(None) };
+    static LAST_PARSED: std::cell::RefCell<Option<Parsed>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Smaller sources are parsed again rather than kept.
+/// The length from which a source is kept.
 const REMEMBER_FROM: usize = 256;
-
-fn remembered(src: &str) -> Option<ParsedFile> {
-    if src.len() < REMEMBER_FROM {
-        return None;
-    }
-    LAST_PARSED.with(|l| l.borrow().as_ref().filter(|(s, _)| s == src).map(|(_, f)| f.clone()))
-}
-
-/// Keep a file just parsed whole, if its docs parse too (otherwise a later `parse_file` must
-/// report their error, so nothing is kept).
-fn remember(src: &str, p: &Parser, decls: &[Decl]) {
-    if src.len() < REMEMBER_FROM {
-        return;
-    }
-    if let Ok(docs) = p.docs() {
-        let f = ParsedFile { decls: decls.to_vec(), docs, imports: p.imports(), public: p.public(), places: p.places.clone() };
-        LAST_PARSED.with(|l| *l.borrow_mut() = Some((src.to_string(), f)));
-    }
-}
 
 /// Can a text define something by this name? What is stored may have another one: older builds let
 /// a rename give any.

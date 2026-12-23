@@ -31,17 +31,16 @@ impl Codebase {
     }
 
     /// Call each impl of a text that has no name of its own what `ns`, which is loaded, calls the
-    /// one of that trait for that type. The answer is what the text called those that go by
-    /// another name here, with that name.
-    pub fn name_impls(&self, ns: &NsMap, decls: &mut [Decl], imports: &[Import]) -> HashMap<String, String> {
+    /// one of that trait for that type. `imports`: the names that `use` lines bring in for it. The
+    /// answer is what the text called those that go by another name here, with that name.
+    pub fn name_impls<'a>(&self, ns: &NsMap, decls: &mut [Decl], imports: impl Fn(&Decl) -> &'a [Import]) -> HashMap<String, String> {
         let mut said = HashMap::new();
         if !decls.iter().any(unnamed) {
             return said;
         }
         let naming = self.naming(ns);
-        let ctx = naming.ctx(self, imports);
         for d in decls.iter_mut().filter(|d| unnamed(d)) {
-            let Some(key) = impl_for(d, &ctx).and_then(|(trait_, ty)| key_for(&trait_, &ty)) else { continue };
+            let Some(key) = impl_for(d, &naming.ctx(self, imports(d))).and_then(|(trait_, ty)| key_for(&trait_, &ty)) else { continue };
             if self.is_for(ns, d.name()).as_ref() == Some(&key) {
                 continue;
             }

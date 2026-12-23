@@ -1,7 +1,7 @@
 //! The files that `shadow dev` follows, and what they say once somebody has written to one. It
 //! looks at them several times a second, which works on every file system.
 
-use crate::saving::{from_here, path_of, project, sources};
+use crate::saving::{folder, from_here, path_of, sources};
 use crate::workspace::{R, Workspace, err, err_help};
 use crate::{assets_named, saving};
 use shadow_tools::workbench::is_workbench;
@@ -67,10 +67,6 @@ impl Written {
         std::iter::once(stamp(&self.full)).chain(self.names.iter().map(|n| stamp(&self.beside(n)))).collect()
     }
 
-    pub fn written_at(&self) -> SystemTime {
-        self.seen.iter().flatten().map(|(at, _)| *at).max().unwrap_or(SystemTime::UNIX_EPOCH)
-    }
-
     /// See whether somebody has written to it. True while it isn't sure that they are done.
     fn look(&mut self) -> bool {
         let now = self.stamps();
@@ -121,9 +117,7 @@ pub struct Files {
 
 impl Files {
     pub fn new(ws: &Workspace, named: &[String]) -> R<Files> {
-        // A store that is kept somewhere else says nothing about where the project is.
-        let folder = || if ws.root.ends_with(".shadow") { project(ws) } else { std::env::current_dir().and_then(std::fs::canonicalize).unwrap_or_default() };
-        let mut files = Files { folder: named.is_empty().then(folder), all: vec![], walks: Instant::now() };
+        let mut files = Files { folder: named.is_empty().then(|| folder(ws)), all: vec![], walks: Instant::now() };
         for name in named {
             if saving::guide_of(name)?.is_some() {
                 return Err(err_help(
@@ -140,9 +134,12 @@ impl Files {
         }
         files.find(ws);
         files.all.iter_mut().for_each(Written::read_now);
-        // What was written first is what the rest was written for.
-        files.all.sort_by_key(Written::written_at);
         Ok(files)
+    }
+
+    /// Whether these are all of the folder.
+    pub fn are_all(&self) -> bool {
+        self.folder.is_some()
     }
 
     /// Follow what is new in the folder.
