@@ -39,7 +39,7 @@ fn env_rm_deletes_relaxed_environments() {
 
     // An empty environment goes at once.
     let out = ok(work, &["env", "rm", "scratch"]);
-    assert!(out.contains("deleted scratch"), "{out}");
+    assert!(out.starts_with("✓ Deleted scratch\n"), "{out}");
     assert!(!envs(work).contains(&"scratch".to_string()));
     let e = fails(work, &["env", "show", "scratch"]);
     assert!(e.contains("no environment scratch"), "{e}");

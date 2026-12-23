@@ -811,7 +811,6 @@ shadow delete
 shadow delete --intent
 shadow deps
 shadow diff
-shadow diff branch>
 shadow doc
 shadow doc --app
 shadow doc --check

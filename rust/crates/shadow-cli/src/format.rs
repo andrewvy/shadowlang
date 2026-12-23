@@ -29,10 +29,12 @@ pub async fn format_edit(cb: &mut Codebase, look: &Look, branch: &str, what: &st
         let meanwhile = if r.rebased_from.is_some() { look.dim(", on top of what changed there meanwhile") } else { String::new() };
         lines.push(look.done(&format!("{branch} is now {}{meanwhile}", look.bold_version(&r.result))));
         let wrote = authored_moves(&r.ops);
-        lines.extend(moved(cb, look, &wrote.iter().collect::<Vec<_>>()).await?);
-        let wrote: HashSet<&str> = wrote.iter().flat_map(Move::names).collect();
+        let wrote: Vec<&Move> = wrote.iter().collect();
+        let libs = libraries(cb, &wrote).await?;
+        lines.extend(moved(look, &wrote, &libs));
+        let wrote: HashSet<&str> = wrote.iter().flat_map(|m| m.names()).collect();
         let follow = r.ops.iter().filter_map(|op| match op {
-            PatchOp::Propagate { name, .. } if !wrote.contains(name.as_str()) => Some(name.clone()),
+            PatchOp::Propagate { name, .. } if !wrote.contains(name.as_str()) && !under(&libs, name) => Some(name.clone()),
             _ => None,
         });
         let follow: Vec<String> = follow.collect();
@@ -70,37 +72,41 @@ pub fn titles(look: &Look, sign: char, changes: &[Said]) -> Vec<String> {
     changes[..shown].iter().map(title).chain(more).collect()
 }
 
-/// The names that these move, in a line for each sign: `+ Note, notes.add`. What a library brings
-/// is counted beside its alias.
-async fn moved(cb: &mut Codebase, look: &Look, moves: &[&Move]) -> CbResult<Vec<String>> {
+/// The libraries that these add, move or remove, by alias, and how many of its names each changes.
+async fn libraries(cb: &mut Codebase, moves: &[&Move]) -> CbResult<HashMap<String, usize>> {
     let names = || moves.iter().flat_map(|m| m.names());
     let spaces: HashSet<&str> = names().filter_map(|n| Some(n.split_once('.')?.0)).collect();
-    let mut libs: HashMap<String, usize> = HashMap::new();
+    let mut libs = HashMap::new();
     for m in moves {
         if let Move::Add { name, hash } | Move::Move { name, to: hash, .. } | Move::Delete { name, hash } = m
             && spaces.contains(name.as_str())
             && cb.is_library(hash).await?
         {
-            libs.insert(name.clone(), 0);
+            libs.insert(name.clone(), names().filter(|n| n.split_once('.').is_some_and(|(alias, _)| alias == name)).count());
         }
     }
-    for n in names() {
-        if let Some(under) = n.split_once('.').and_then(|(alias, _)| libs.get_mut(alias)) {
-            *under += 1;
-        }
-    }
-    let of_library = |n: &str| n.split_once('.').is_some_and(|(alias, _)| libs.contains_key(alias));
+    Ok(libs)
+}
+
+/// Whether a name is one that these libraries bring.
+fn under(libs: &HashMap<String, usize>, name: &str) -> bool {
+    name.split_once('.').is_some_and(|(alias, _)| libs.contains_key(alias))
+}
+
+/// The names that these move, in a line for each sign: `+ Note, notes.add`. What a library brings
+/// is counted beside its alias.
+fn moved(look: &Look, moves: &[&Move], libs: &HashMap<String, usize>) -> Vec<String> {
     let shown = |n: &str| match libs.get(n) {
-        Some(under) => format!("{n} ({})", count(*under, "name")),
+        Some(names) => format!("{n} ({})", count(*names, "name")),
         None => n.to_string(),
     };
     let mut by_sign: IndexMap<char, Vec<String>> = ['~', '+', '-'].into_iter().map(|sign| (sign, vec![])).collect();
     let mut lists = vec![];
     for m in moves {
         let (sign, what) = match m {
-            Move::Add { name, .. } if !of_library(name) => ('+', shown(name)),
-            Move::Move { name, .. } if !of_library(name) => ('~', shown(name)),
-            Move::Delete { name, .. } if !of_library(name) => ('-', shown(name)),
+            Move::Add { name, .. } if !under(libs, name) => ('+', shown(name)),
+            Move::Move { name, .. } if !under(libs, name) => ('~', shown(name)),
+            Move::Delete { name, .. } if !under(libs, name) => ('-', shown(name)),
             Move::Rename { from, to, .. } => ('~', format!("{from} → {to}")),
             Move::Open { ty, by } => {
                 lists.push(('+', format!("{by} may look inside {}", plain_name(ty))));
@@ -115,7 +121,7 @@ async fn moved(cb: &mut Codebase, look: &Look, moves: &[&Move]) -> CbResult<Vec<
         by_sign[&sign].push(what);
     }
     let some = by_sign.iter().filter(|(_, names)| !names.is_empty()).map(|(sign, names)| (*sign, look.names(names, 4)));
-    Ok(some.chain(lists).map(|(sign, what)| format!("  {}", look.signed(sign, &what))).collect())
+    some.chain(lists).map(|(sign, what)| format!("  {}", look.signed(sign, &what))).collect()
 }
 
 /// The conflicts that a branch holds: what each side did to each name.
@@ -163,7 +169,8 @@ pub async fn format_changes(cb: &mut Codebase, look: &Look, l: &ChangeList) -> C
     let mut lines = vec![];
     for (c, row) in l.changes.iter().zip(table(&rows).lines()) {
         lines.push(row.to_string());
-        lines.extend(moved(cb, look, &c.told().collect::<Vec<_>>()).await?);
+        let told: Vec<&Move> = c.told().collect();
+        lines.extend(moved(look, &told, &libraries(cb, &told).await?));
     }
     if l.more {
         lines.push(look.dim(&format!("older ones: --limit {}", l.changes.len() * 2)));

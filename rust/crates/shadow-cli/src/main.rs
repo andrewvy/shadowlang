@@ -1056,6 +1056,10 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             if files.len() > 1 && (files.contains(&"-") || a.flag("intent").is_some() || a.flag("base").is_some()) {
                 return Err(err("usage", "with several files, each is its own edit: no `-`, --intent or --base"));
             }
+            let base = match a.flag("base") {
+                Some(version) => Some(ws.envs.version_of(version).await?.0),
+                None => None,
+            };
             let (mut results, mut branch) = (vec![], branch);
             for file in files.iter().copied() {
                 let source = read_source(file)?;
@@ -1096,7 +1100,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                     guides: guide.iter().map(|g| (g.clone(), source.clone())).collect(),
                     author: ws.identity.clone(),
                     intent: a.flag("intent").unwrap_or_default().to_string(),
-                    base: a.flag("base").map(str::to_string),
+                    base: base.clone(),
                     lints: Some(lints.clone()),
                     assets: asset_files(&source, file),
                     ..Default::default()

@@ -1143,9 +1143,9 @@ shadow promote dev
 `promote` runs `notes.router()` once and checks every route it produces as if it were a `--route`: the handler's extractors and return type, overlapping routes, and the effects of everything in front of the handler against the grants (`GET /notes: {Db, Log}`: `Db` from the handler, `Log` from the layer). The server then serves that table, so a router costs nothing per request. `shadow env show dev` says what runs for each route:
 
 ```
-  GET /notes  #961b69ea10  from notes.router: layer notes.logged -> guard notes.caller -> notes.list
-  DELETE /notes/:id  #3641d16d7c  from notes.router: layer notes.logged -> guard notes.caller -> guard notes.admin -> notes.remove
-  FALLBACK  #7b85b5b9b9  from notes.router: notes.missing
+  GET /notes  from notes.router: layer notes.logged -> guard notes.caller -> notes.list
+  DELETE /notes/:id  from notes.router: layer notes.logged -> guard notes.caller -> guard notes.admin -> notes.remove
+  FALLBACK  from notes.router: notes.missing
 ```
 
 `curl localhost:8081/notes` answers `401 {"error":{"code":"unauthorized","message":"send Authorization: Bearer <token>"}}` (the guard's `Err`). With `-H "authorization: Bearer bob-token" -X DELETE .../notes/milk-run` it is `403 ... admins only` (the inner guard). `curl -X PUT localhost:8081/notes` is `405` with `Allow: GET, HEAD, POST, OPTIONS`, and `curl localhost:8081/nope` is the fallback's answer.
@@ -2202,7 +2202,7 @@ shadow run shout hey --on sandbox/me        # HEY!
 shadow merge sandbox/me
 ```
 
-**Hash-guarded edits.** An agent reads the codebase at some version and later sends an edit with `--base <its hash>`. If someone else changed *other* definitions in the meantime, the edit is replayed on top automatically. If someone changed a definition this edit also touches, it is rejected:
+**Hash-guarded edits.** An agent reads the codebase at some version and later sends an edit with `--base <version>`, by the version's name or its digits. If someone else changed *other* definitions in the meantime, the edit is replayed on top automatically. If someone changed a definition this edit also touches, it is rejected:
 
 ```
 error[S0501]: stale base: greet changed since #5a3ac92270. Re-read and re-plan.
@@ -2929,7 +2929,8 @@ greetings: you/greetings 1.0.0 -> 2.0.0, signed by SHA256:GNDke0DT... (software 
 `shadow lib upgrade greetings` is one patch, like any other change (section 7): the pin moves, your code moves to the new definitions, and code that no longer checks stays on the old version as a to-do:
 
 ```
-  ~ greetings  #1e6897846c -> #0e3fe01ef9
+✓ main is now plush-beaver df0873
+  ~ greetings (1 name)
   ! greetAll still uses the old version: mismatched types
 ```
 

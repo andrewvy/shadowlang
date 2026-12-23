@@ -15,8 +15,8 @@ use shadow_lang::diagnostics::{RenderOpts, render_warnings};
 use shadow_lang::lint::Level;
 use shadow_lang::print::print_sig;
 use shadow_libs::{
-    AddOptions, ApiDiff, PUBLIC_REGISTRY, ProposeOptions, PublishOptions, Registry, Release, STD_ALIAS, STD_NAME, UpgradeOptions, Verified, add_library,
-    default_registry, fetch_release, hand_over, is_earlier_std, library_tests, plan_upgrade, propose_library, publish_library, remove_library, required_bump,
+    AddOptions, PUBLIC_REGISTRY, ProposeOptions, PublishOptions, Registry, Release, STD_ALIAS, STD_NAME, UpgradeOptions, Verified, add_library,
+    default_registry, fetch_release, hand_over, is_earlier_std, library_tests, plan_upgrade, propose_library, publish_library, remove_library, said_diff,
     std_release, upgrade_library, verified_before, verify_pins, verify_release,
 };
 use shadow_store::http::HttpStore;
@@ -76,22 +76,6 @@ fn publisher_text(publisher: &str, version: &str, human: bool) -> String {
             " (software key)"
         }
     )
-}
-
-fn diff_lines(d: &ApiDiff) -> Vec<String> {
-    let mut out = vec![];
-    out.extend(d.added.iter().map(|n| format!("  + {n}")));
-    out.extend(d.removed.iter().map(|n| format!("  - {n}  (removed: code using it gets a to-do)")));
-    out.extend(d.retyped.iter().map(|n| format!("  ! {n}  (type changed: callers are re-checked)")));
-    out.extend(d.reimplemented.iter().map(|n| format!("  ~ {n}  (new code, same type)")));
-    if !d.footprint.added.is_empty() {
-        out.push(format!("  ! performs new effects: {{{}}}", d.footprint.added.join(", ")));
-    }
-    if out.is_empty() {
-        out.push("  no change to the API".into());
-    }
-    out.push(format!("  this is a {} change", required_bump(d)));
-    out
 }
 
 fn require_registry<'a>(r: Option<&'a Registry>, what: &str) -> R<&'a Registry> {
@@ -547,7 +531,7 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
             if s == "diff" || a.on("dry-run") {
                 let plan = plan_upgrade(cb, &o).await?;
                 let mut lines = vec![head(&plan)];
-                lines.extend(diff_lines(&plan.diff));
+                lines.extend(said_diff(&plan.diff, &look, true));
                 out(
                     json,
                     &lines.join("\n"),
@@ -559,7 +543,7 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
             let text = match &edit {
                 Some(e) => {
                     let mut lines = vec![head(&plan)];
-                    lines.extend(diff_lines(&plan.diff));
+                    lines.extend(said_diff(&plan.diff, &look, false));
                     lines.push(format_edit(cb, &look, branch, arg, e).await?);
                     lines.join("\n")
                 }
@@ -644,7 +628,7 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
             let has_docs = r.release.0["docs"].is_string();
             lines.extend(about_release(&r.release, &r.undocumented, r.readme));
             if r.previous.is_some() {
-                lines.extend(diff_lines(&r.diff));
+                lines.extend(said_diff(&r.diff, &look, false));
             }
             out(json, &lines.join("\n"), {
                 let mut v = json!({
@@ -680,7 +664,7 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
             ];
             lines.extend(about_release(release, &r.undocumented, r.readme));
             if r.previous.is_some() {
-                lines.extend(diff_lines(&r.diff));
+                lines.extend(said_diff(&r.diff, &look, false));
             }
             out(
                 json,

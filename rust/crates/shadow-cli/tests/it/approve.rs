@@ -4,6 +4,7 @@
 use crate::common::{FakePasskey, client, tmp};
 use serde_json::{Value, json};
 use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
+use shadow_deploy::look::Look;
 use shadow_store::http::SERVING;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
@@ -340,7 +341,7 @@ async fn a_wait_goes_on_after_another_change() {
     w.approve(&rule.link).await;
     let done = rule.end().with(0).out;
     assert!(done.ends_with("Change the approvals for prod: trust entry 3 is in the log\n"), "{done}");
-    assert!(approve.end().with(0).out.contains("It is in the trust log."));
+    assert!(approve.end().with(0).out.contains("✓ The trust log has it"));
     w.svc.close().await;
 }
 
@@ -712,7 +713,7 @@ async fn a_promote_says_which_servers_are_on_it() {
     // A route starts with the next version.
     assert!(!w.ok(&["env", "set", "prod", "--route", "GET /again=home"]).contains("web1"));
     edit("two");
-    let stays = format!("web2 stays on {}: its tables couldn't be changed, its log says why", shadow_core::short_hash(&first));
+    let stays = format!("web2 stays on {}: its tables couldn't be changed, its log says why", Look::default().version(&first));
     assert_eq!(last(&w.ok(&["promote", "prod"])), format!("  web1 runs it\n  {stays}\n"));
     assert_eq!(
         w.ok(&["env", "show", "prod"]).lines().skip(2).take(2).collect::<Vec<_>>(),

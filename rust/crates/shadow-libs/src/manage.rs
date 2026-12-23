@@ -4,6 +4,7 @@
 use crate::names::text_at;
 use crate::*;
 use shadow_deploy::keys::Sign;
+use shadow_deploy::look::Look;
 
 static VERSION: OnceLock<Regex> = OnceLock::new();
 
@@ -304,6 +305,32 @@ pub fn required_bump(d: &ApiDiff) -> &'static str {
     } else {
         "patch"
     }
+}
+
+/// What changed between two releases, for people: a line per name (`whole`), or one per kind of
+/// change with as many names as fit.
+pub fn said_diff(d: &ApiDiff, look: &Look, whole: bool) -> Vec<String> {
+    let kinds = [
+        ('+', &d.added, ["", ""]),
+        ('-', &d.removed, ["  (removed: code using it gets a to-do)", "  (removed: code using them gets a to-do)"]),
+        ('!', &d.retyped, ["  (type changed: callers are re-checked)"; 2]),
+        ('~', &d.reimplemented, ["  (new code, same type)"; 2]),
+    ];
+    let mut out = vec![];
+    for (sign, names, [of_one, of_more]) in kinds {
+        for some in names.chunks(if whole { 1 } else { names.len().max(1) }) {
+            let note = if some.len() == 1 { of_one } else { of_more };
+            out.push(format!("  {}{}", look.signed(sign, &look.names(some, 4 + note.len())), look.dim(note)));
+        }
+    }
+    if !d.footprint.added.is_empty() {
+        out.push(format!("  {}", look.signed('!', &format!("performs new effects: {{{}}}", d.footprint.added.join(", ")))));
+    }
+    if out.is_empty() {
+        out.push("  no change to the API".into());
+    }
+    out.push(format!("  this is a {} change", required_bump(d)));
+    out
 }
 
 fn bump_of(prev: &str, next: &str) -> Result<&'static str> {

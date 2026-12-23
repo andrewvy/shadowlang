@@ -35,7 +35,7 @@ fn many_definitions_and_routes_are_named_and_counted() {
     assert_eq!(ok(w, &["ls"]), ok(w, &["ls", "--long"]));
     let show = ok(w, &["env", "show", "dev"]);
     assert_eq!(show, ok(w, &["env", "show", "dev", "--routes"]));
-    assert!(show.contains("GET /page/19  #"), "{show}");
+    assert!(show.contains("GET /page/19  from app.router: pages.page19"), "{show}");
 
     save(w, 60);
     let ls = ok(w, &["ls"]);
