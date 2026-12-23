@@ -16,7 +16,7 @@ use indexmap::IndexSet;
 use serde_json::Value;
 use shadow_codebase::{Codebase, NsMap, libs_of, printable};
 use shadow_core::ast::Def;
-use shadow_core::text::plain;
+use shadow_core::text;
 use shadow_lang::typecheck::list;
 use std::collections::HashSet;
 
@@ -36,7 +36,7 @@ pub async fn approved_with(cb: &mut Codebase, log: &Trust, entry: &Value) -> Res
         let doubts = unconfirmed(cb, (&NsMap::new(), &Entries::new()), (&ns, &serves)).await?;
         out.extend(unconfirmed_lines(&doubts, "Not confirmed: "));
     }
-    Ok(out.iter().map(|line| plain(line).into()).collect())
+    Ok(out.iter().map(|l| text::line(l)).collect())
 }
 
 /// What an environment may do and was given, in words.

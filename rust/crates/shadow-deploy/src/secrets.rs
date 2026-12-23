@@ -235,6 +235,17 @@ pub fn refs_of(rec: &EnvRecord) -> IndexMap<String, SecretRef> {
     rec.config.extra.get("secrets").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
 }
 
+/// A record's `config.secrets` as a change by `who` brings it: a value that is new to the
+/// environment was put there by them, whatever the change says, and any other by whoever brought it.
+pub fn brought_by(mut secrets: Value, rec: &EnvRecord, who: &str) -> Value {
+    let had = refs_of(rec);
+    for (name, r) in secrets.as_object_mut().into_iter().flatten() {
+        let by = had.get(name).filter(|was| r["hash"] == was.hash).map_or(who, |was| &was.by);
+        r["by"] = by.into();
+    }
+    secrets
+}
+
 /// An origin as `Http.read` and `Http.send` compare them: scheme://host[:port], no path.
 pub fn normalize_origin(o: &str) -> Result<String> {
     if o == SIGNING {

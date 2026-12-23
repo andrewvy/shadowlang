@@ -31,7 +31,7 @@ use crate::comments::{self, About, MAX_CUT, MAX_TALK, begin, is_person};
 use crate::compare::{Comparison, Outline, Wrote, is_zero};
 use crate::confirm::unconfirmed_names;
 use crate::records::{Approval, TestResult, Unconfirmed, safe_key_id};
-use crate::review::{data_news, unconfirmed_part};
+use crate::review::{data_news, quoted, screen, unconfirmed_part};
 use crate::trust::{BranchRule, NS_MERGE, Trust};
 use crate::util::{count, iso, iso_now, now_ms, parse_iso};
 use crate::{Result, err, store_err};
@@ -70,6 +70,7 @@ pub struct Request {
     pub n: u64,
     /// "merge".
     pub kind: String,
+    #[serde(deserialize_with = "in_a_line")]
     pub title: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
@@ -93,6 +94,16 @@ pub struct Request {
     pub closed: Option<Done>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merged: Option<Merged>,
+}
+
+/// A title, whatever a client wrote for one.
+fn in_a_line<'d, D: serde::Deserializer<'d>>(d: D) -> std::result::Result<String, D::Error> {
+    String::deserialize(d).map(|t| words(&t))
+}
+
+/// `s` with one space between its words.
+fn words(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -507,14 +518,14 @@ pub fn number_of_key(k: &str) -> Option<u64> {
 }
 
 fn check_title(t: &str) -> Result<String> {
-    let t = t.trim();
+    let t = words(t);
     if t.is_empty() {
         return Err(err("usage", "a request needs a title"));
     }
     if t.chars().count() > MAX_TITLE {
         return Err(err("usage", format!("a title is at most {MAX_TITLE} characters")));
     }
-    Ok(t.to_string())
+    Ok(t)
 }
 
 fn check_open(r: &Request) -> Result<()> {
@@ -948,7 +959,7 @@ pub async fn land(envs: &mut crate::env::Environments, n: u64, who: &str) -> Res
 }
 
 /// What a person reads before approving a merge request: who brings what, from where, into
-/// where, and every name it writes.
+/// where, and every name it writes. The asker's own words come last.
 pub fn review_text(v: &View) -> String {
     let r = &v.request;
     let mut t = vec![
@@ -962,15 +973,11 @@ pub fn review_text(v: &View) -> String {
         let who = last.responsible.as_deref().filter(|w| *w != last.by).map(|w| format!(", answered for by {w}")).unwrap_or_default();
         t.push(format!("last revised by {}{who}", last.by));
     }
-    if !r.description.is_empty() {
-        t.push(String::new());
-        t.push(r.description.clone());
-    }
     t.push(String::new());
     t.extend(unconfirmed_part(&v.unconfirmed));
     t.push("Changes".into());
     for c in &v.changes {
-        t.push(format!("  {}  {}  {}", shadow_core::short_hash(&c.id), c.author, c.intent));
+        t.push(format!("  {}  {}", shadow_core::short_hash(&c.id), quoted(&c.author, &c.intent)));
     }
     t.extend(names_text(v, "  "));
     if v.more_names > 0 {
@@ -980,7 +987,12 @@ pub fn review_text(v: &View) -> String {
         t.push(String::new());
         t.push(format!("Not mergeable yet: {b}"));
     }
-    plain(&t.join("\n")).into()
+    if !r.description.is_empty() {
+        t.push(String::new());
+        t.push(format!("What {} says about it; Shadowlang did not check it:", r.author));
+        t.extend(r.description.lines().map(|l| format!("  {l}")));
+    }
+    screen(&t)
 }
 
 /// The names a request changes, as text: the code, then its tests (as the page shows them).

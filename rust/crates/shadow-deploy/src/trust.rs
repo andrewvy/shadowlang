@@ -1124,11 +1124,16 @@ impl Trust {
                         if r.approve == "widening" && !r.writes.is_empty() {
                             out.push(format!("So does every change to the code that writes the table {}.", r.writes.join(" or ")));
                         }
-                        if let Some(n) = r.irreversible_min.filter(|n| *n > r.min) {
-                            out.push(format!("One that can do something that can't be undone needs {}.", approvals(n)));
+                        match r.irreversible_min {
+                            Some(n) if n > r.min => out.push(format!("One that can do something that can't be undone needs {}.", approvals(n))),
+                            // Without a number of its own it takes two people.
+                            Some(_) if r.min < 2 => out.push("One that can do something that can't be undone needs no more than that.".into()),
+                            _ => {}
                         }
-                        if r.not_initiator == Some(true) {
-                            out.push("The person who asked for a change can't be its only approver.".into());
+                        match r.not_initiator {
+                            Some(true) => out.push("The person who asked for a change can't be its only approver.".into()),
+                            Some(false) => out.push("The person who asked for a change can be its only approver.".into()),
+                            None => {}
                         }
                         out.push(if r.rollback == "human" {
                             "Rolling back needs an approval too.".into()
@@ -1215,14 +1220,42 @@ impl Trust {
                 if let Some(t) = p.get("threshold").and_then(Value::as_i64) {
                     out.push(format!("Each trust entry needs {} (now {}).", count(t, "signature"), self.policy.threshold));
                 }
+                if let Some(uv) = p.get("requireUV").and_then(Value::as_bool).filter(|uv| *uv != self.policy.require_uv) {
+                    out.push(if uv {
+                        "A key counts only when it was unlocked with a PIN, a fingerprint or a face.".into()
+                    } else {
+                        "A touch of a key is enough: it need not be unlocked with a PIN, a fingerprint or a face any more.".into()
+                    });
+                }
+                if let Some(ttl) = p.get("approvalTtlMinutes").and_then(Value::as_f64) {
+                    out.push(format!("An approval counts for {} (now {}).", how_long(ttl), how_long(self.policy.approval_ttl_minutes)));
+                }
+                if let Some(u) = p.get("unenrolled").and_then(Value::as_str).filter(|u| *u != self.policy.unenrolled) {
+                    out.push(if u == "relaxed" {
+                        "Keys that nobody added may sign for environments without approvals.".into()
+                    } else {
+                        "Only keys that were added may sign, also for environments without approvals.".into()
+                    });
+                }
                 if let Some(a) = p.get("algorithms") {
                     out.push(if a.is_null() { "Any supported algorithm may sign.".into() } else { format!("Algorithms: {a}") });
                 }
             }
             other => out.push(format!("A trust change of an unknown kind ({other})")),
         }
-        out
+        out.iter().map(|l| shadow_core::text::line(l)).collect()
     }
+}
+
+/// `60 minutes`, `36 hours`, `90 days`.
+fn how_long(minutes: f64) -> String {
+    let (n, of) = match minutes {
+        m if m >= 2.0 * 1440.0 => (m / 1440.0, "day"),
+        m if m >= 2.0 * 60.0 => (m / 60.0, "hour"),
+        m => (m, "minute"),
+    };
+    let n = (n * 10.0).round() / 10.0;
+    format!("{n} {of}{}", if n == 1.0 { "" } else { "s" })
 }
 
 fn parse_branches(v: &Value) -> Result<IndexMap<String, BranchRule>> {
