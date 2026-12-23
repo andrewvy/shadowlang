@@ -70,7 +70,7 @@ The example files live in [`examples/tutorial/`](../examples/tutorial).
 
 ## 1. Set up
 
-Install the `shadow` command. Each change to Shadowlang's main branch is built for Linux (x86_64), macOS (Apple Silicon) and Windows (x86_64), and an install script downloads the newest build, checks it against its published SHA-256 and puts it on your PATH:
+Install the `shadow` command. It is released for Linux (x86_64 and ARM64), macOS (Apple Silicon) and Windows (x86_64), and an install script downloads the latest release, checks it against its published SHA-256 and puts it on your PATH:
 
 ```sh
 # macOS / Linux: installs to ~/.local/bin
@@ -82,7 +82,7 @@ curl -fsSL https://raw.githubusercontent.com/andrewvy/shadowlang/main/scripts/in
 irm https://raw.githubusercontent.com/andrewvy/shadowlang/main/scripts/install.ps1 | iex
 ```
 
-If the script prints a line that adds a folder to your PATH, run that line, then open a new terminal and check with `shadow version`. `shadow` alone shows the commands to start with, and `shadow help <command>` says all that one does. Run the install command again to update. The builds are also on the repository's [releases page](https://github.com/andrewvy/shadowlang/releases), one release per build, each with a `.gz` binary and its `.sha256` for every platform, if you'd rather download one yourself. The Linux build needs glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40 or later).
+If the script prints a line that adds a folder to your PATH, run that line, then open a new terminal and check with `shadow version`. `shadow` alone shows the commands to start with, and `shadow help <command>` says all that one does. Run the install command again to update. They are also on the repository's [releases page](https://github.com/andrewvy/shadowlang/releases), each with a `.gz` binary and its `.sha256` for every platform, if you'd rather download one yourself. The Linux builds need glibc 2.28 or newer (Ubuntu 20.04, Debian 10, RHEL 8 or later), so they don't run on Alpine.
 
 **Building from source.** On any other platform, or to run a version you changed, you need a **Rust toolchain** (install it from [rustup.rs](https://rustup.rs); Shadowlang uses the 2024 edition):
 

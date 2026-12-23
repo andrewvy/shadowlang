@@ -4,8 +4,8 @@
 #   curl -fsSL https://raw.githubusercontent.com/andrewvy/shadowlang/main/scripts/install.sh | sh
 #
 # It checks the download against the SHA-256 published beside it, and puts `shadow` in
-# ~/.local/bin. Builds exist for Linux x86_64 (glibc 2.39 or newer), macOS on Apple Silicon and
-# Windows x86_64 (use scripts/install.ps1 there). Anywhere else, build from source:
+# ~/.local/bin. Builds exist for Linux on x86_64 and ARM64 (glibc 2.28 or newer), macOS on Apple
+# Silicon and Windows x86_64 (use scripts/install.ps1 there). Anywhere else, build from source:
 #   cargo install --locked --git https://github.com/andrewvy/shadowlang shadow-cli
 #
 # On a server, with arguments (`curl ... | sh -s -- join ...`), it puts `shadow` in /usr/local/bin and
@@ -46,6 +46,7 @@ fi
 
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64|Linux-amd64) triple="x86_64-unknown-linux-gnu" ;;
+  Linux-aarch64|Linux-arm64) triple="aarch64-unknown-linux-gnu" ;;
   Darwin-arm64|Darwin-aarch64) triple="aarch64-apple-darwin" ;;
   MINGW*|MSYS*|CYGWIN*) die "on Windows, run scripts/install.ps1 in PowerShell instead" ;;
   *) die "there is no prebuilt shadow for $(uname -s) $(uname -m); build it from source with:
@@ -85,7 +86,7 @@ $as_root cp "$tmp/shadow" "$new"
 $as_root chmod 755 "$new"
 version="$("$new" version 2>&1)" || die "the build for $triple doesn't run on this machine, so it was not installed:
   $version
-On Linux it needs glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40). Elsewhere, build it from source:
+On Linux it needs glibc 2.28 or newer (Ubuntu 20.04, Debian 10, RHEL 8), which Alpine doesn't have. Elsewhere, build it from source:
   cargo install --locked --git https://github.com/$REPO shadow-cli"
 $as_root mv -f "$new" "$DIR/shadow"
 say "installed $version ($triple) to $DIR/shadow"
