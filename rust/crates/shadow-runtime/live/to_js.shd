@@ -117,14 +117,14 @@ fn builtinOf(name: Text, d: List<Json>, given: Map<Text, Text>): Json / {Fail<Te
   }
 }
 
-/// An impl of Eq, Order or Show for a built-in, which only calls its one method.
+/// An impl of Eq, Order, Show or Decode for a built-in, which only calls its one method.
 fn ready(of: Text, d: Json): Json / {Fail<Text>} {
-  let m = match of { "Eq" => "eq", "Order" => "compare", "Show" => "show", _ => "" };
+  let m = match of { "Eq" => "eq", "Order" => "compare", "Show" => "show", "Decode" => "decode", _ => "" };
   if kind(d) == "ref" && m != "" { methodOf(of, m, d, std.Map.empty()) } else { d }
 }
 
 fn boundOf(name: Text): Text {
-  if List.contains(["==", "!=", "List.contains", "List.dedup", "Eq.eq"], name) { "Eq" } else if List.contains(["<", "<=", ">", ">=", "List.sort", "List.max", "List.min", "Order.compare"], name) { "Order" } else { "" }
+  if List.contains(["==", "!=", "List.contains", "List.dedup", "Eq.eq"], name) { "Eq" } else if List.contains(["<", "<=", ">", ">=", "List.sort", "List.max", "List.min", "Order.compare"], name) { "Order" } else if name == "Json.decode" || name == "Decode.decode" { "Decode" } else { "" }
 }
 
 fn methodOf(of: Text, m: Text, d: Json, given: Map<Text, Text>): Json / {Fail<Text>} {
@@ -519,29 +519,36 @@ fn orderBy(d: Json, w: World): Text / {Fail<Text>} {
 
 fn showBy(d: Json, w: World): Text / {Fail<Text>} { if kind(d) == "ref" { mark(w, "f " ++ word(d, "h")) } else { shaped("Show", get(d, "ty"), items(d, "d"), w, 0) } }
 
-/// Eq, Order or Show, made from what a type looks like.
+/// A function that reads JSON as a value, and says where it isn't one.
+fn readBy(d: Json, w: World): Text / {Fail<Text>} { if kind(d) == "ref" { mark(w, "readOwn") ++ "(" ++ mark(w, "f " ++ word(d, "h")) ++ ")" } else { shaped("Decode", get(d, "ty"), items(d, "d"), w, 0) } }
+
+/// What a message calls a value of this type that is missing.
+fn wordFor(t: Json): Text { match head(t) { "List" => "a list", "Json" => "any JSON", "Unit" => "null", x => if List.contains(["Int", "Text", "Bool"], x) { x } else { "a value" } } }
+
+/// Eq, Order, Show or Decode, made from what a type looks like.
 fn shaped(of: Text, t: Json, d: List<Json>, w: World, depth: Int): Text / {Fail<Text>} {
   let part = fn(x: Json) => shaped(of, x, d, w, depth + 1);
-  let by = match of { "Order" => "by", "Eq" => "same", _ => "show" };
+  let by = match of { "Order" => "by", "Eq" => "same", "Decode" => "read", _ => "show" };
   let make = fn(kind: Text, args: List<Text>) => mark(w, by ++ kind) ++ "(" ++ Text.join(args, ",") ++ ")";
-  let each = fn(l: List<Json>) => "[" ++ Text.join(List.map(l, fn(f: Json) => "[" ++ quoted(Option.withDefault(textAt(f, 0), "")) ++ "," ++ (match Json.at(f, 1) { Some(x) => match Json.list(x) { Some(xs) => "[" ++ Text.join(List.map(xs, part), ",") ++ "]", None => part(x) }, None => "0" }) ++ "]"), ",") ++ "]";
+  let each = fn(l: List<Json>) => "[" ++ Text.join(List.map(l, fn(f: Json) => "[" ++ quoted(Option.withDefault(textAt(f, 0), "")) ++ "," ++ (match Json.at(f, 1) { Some(x) => match Json.list(x) { Some(xs) => "[" ++ Text.join(List.map(xs, part), ",") ++ "]", None => part(x) ++ if of == "Decode" && head(x) != "Option" { "," ++ quoted(wordFor(x)) } else { "" } }, None => "0" }) ++ "]"), ",") ++ "]";
   if depth > 12 || std.List.any(d, fn(x: Json) => kind(x) == "builtin") { Fail.fail(of ++ " of a type inside itself, or of one with an impl of its own inside, does not run in the browser") }
   else if of == "Eq" && !holdsParam(t) { mark(w, "equal") }
   else {
     match head(t) {
-      "Text" => mark(w, if of == "Order" { "by" } else { "showText" }),
-      "Int" => mark(w, if of == "Order" { "by" } else { "Int_toText" }),
-      "Bool" => mark(w, if of == "Order" { "by" } else { "Int_toText" }),
-      "Unit" => if of == "Order" { "()=>0" } else { "()=>\"()\"" },
+      "Text" => mark(w, match of { "Order" => "by", "Decode" => "readText", _ => "showText" }),
+      "Int" => mark(w, match of { "Order" => "by", "Decode" => "readInt", _ => "Int_toText" }),
+      "Bool" => mark(w, match of { "Order" => "by", "Decode" => "readBool", _ => "Int_toText" }),
+      "Unit" => match of { "Order" => "()=>0", "Decode" => mark(w, "readUnit"), _ => "()=>\"()\"" },
+      "Json" => if of == "Decode" { "x=>x" } else { Fail.fail(of ++ " of a Json does not run in the browser") },
       "List" => make("List", [part(within(t))]),
       "Option" => make("Option", [part(within(t))]),
-      "param" => match Option.andThen(Option.andThen(Json.get(t, "i"), Json.int), fn(i: Int) => List.get(d, i)) { Some(x) => match of { "Order" => orderBy(x, w), "Eq" => sameBy(x, w), _ => showBy(x, w) }, None => Fail.fail("an impl is missing") },
+      "param" => match Option.andThen(Option.andThen(Json.get(t, "i"), Json.int), fn(i: Int) => List.get(d, i)) { Some(x) => match of { "Order" => orderBy(x, w), "Eq" => sameBy(x, w), "Decode" => mark(w, "readPart") ++ "(" ++ readBy(x, w) ++ ")", _ => showBy(x, w) }, None => Fail.fail("an impl is missing") },
       "named" => {
         let is = declared(w, t);
         let filling = fn(x: Json) => filled(x, given(t), t);
         let entries = fn(key: Text) => List.map(items(is, key), fn(f: Json) => Json.from([Option.withDefault(Json.at(f, 0), unknown()), match Json.at(f, 1) { Some(x) => match Json.list(x) { Some(xs) => Json.from(List.map(xs, filling)), None => filling(x) }, None => unknown() }]));
         if Option.isSome(Json.get(is, "labels")) || Option.isSome(Json.get(is, "opaque")) || Option.isSome(Json.get(is, "table")) { Fail.fail(of ++ " of this type does not run in the browser") }
-        else if entries("record") != [] { make("Fields", if of != "Show" { [each(entries("record"))] } else { [quoted(Option.withDefault(Option.andThen(Json.get(is, "name"), Json.text), "")), each(entries("record"))] }) }
+        else if entries("record") != [] { make("Fields", if of != "Show" && of != "Decode" { [each(entries("record"))] } else { [quoted(Option.withDefault(Option.andThen(Json.get(is, "name"), Json.text), "")), each(entries("record"))] }) }
         else if entries("variants") != [] { make("Tag", [each(entries("variants"))]) }
         else { Fail.fail(of ++ " of a " ++ hashOf(t) ++ " does not run in the browser") }
       },
@@ -578,6 +585,8 @@ fn builtinName(e: Json, s: Scope): Text / {Fail<Text>} {
         "List.max" => order("List_max"),
         "List.min" => order("List_min"),
         "Show.show" => showBy(d, w),
+        "Decode.decode" => mark(w, "reading") ++ "(" ++ readBy(d, w) ++ ")",
+        "Json.decode" => mark(w, "decode") ++ "(" ++ readBy(d, w) ++ ")",
         "Form.fromForm" => mark(w, "form") ++ "(" ++ formOf(get(d, "ty"), w) ++ ")",
         "Json.from" => if kind(d) == "derive" && items(d, "d") == [] { named(s, name) } else { Fail.fail("an Encode of its own does not run in the browser") },
         "Json.encode" => if kind(d) == "derive" && items(d, "d") == [] { named(s, name) } else { Fail.fail("an Encode of its own does not run in the browser") },

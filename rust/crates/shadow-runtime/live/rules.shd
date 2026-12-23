@@ -29,7 +29,7 @@ fn rules.attr(written: Text): Option<Text> {
 /// Why an attribute can't be used in an island, or None: what the live script loads or changes there, the island would not know.
 fn rules.island(written: Text): Option<Text> {
   let name = Text.lower(written);
-  if Text.startsWith(name, "live-") && !List.contains(["live-debounce", "live-note", "live-engine", "live-ask", "live-page"], name) { Some("attribute " ++ name ++ " does nothing in an island, which changes its part of the page itself") }
+  if Text.startsWith(name, "live-") && !List.contains(["live-copy", "live-debounce", "live-note", "live-engine", "live-ask", "live-page"], name) { Some("attribute " ++ name ++ " does nothing in an island, which changes its part of the page itself") }
   else { rules.attr(written) }
 }
 
