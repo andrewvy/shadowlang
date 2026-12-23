@@ -1,4 +1,4 @@
-// Queries over an app's own tables with shadowlang/db.
+// Queries over an app's own tables with shadowlang/db, and what those tables keep.
 
 type demo.Task = { title: Text, done: Bool, due: Option<Int>, who: Text }
 
@@ -63,4 +63,29 @@ test demo.pagesMeetAtTheirCursors {
   let one = db.page(q, 3, None);
   let two = db.page(q, 3, Option.andThen(Option.map(one.next, fn(c) => db.cursorText(c)), fn(t) => db.cursorFrom(t)));
   List.map(one.rows, fn(t) => t.title) == ["bread", "Post", "Rent"] && List.map(two.rows, fn(t) => t.title) == ["Milk"] && std.Option.isNone(two.next) && std.Option.isNone(db.cursorFrom("nonsense"))
+}
+
+// No two people at a desk on one day, and nobody at two. The list of a day is quick to find.
+type demo.Booking = { desk: Int, day: Int, who: Text }
+
+#[db.unique(.day) |> db.then(.desk)]
+#[db.unique(.day) |> db.then(.who)]
+#[db.index(.who) |> db.then(.day)]
+table demo.bookings: Table<Int, demo.Booking>
+
+fn demo.book(id: Int, booking: demo.Booking): Text / {Db<demo.bookings>} {
+  match db.attempt(fn() => Table.put(demo.bookings, id, booking)) {
+    Ok(_) => "booked",
+    Err(no) => if std.List.any(no.fields, fn(f) => f == "desk") { "This desk is taken" } else { "You have a desk that day" },
+  }
+}
+
+fn demo.next(who: Text, today: Int): Option<demo.Booking> / {Db<demo.bookings>} {
+  db.from(demo.bookings) |> db.where(db.eq(.who, who)) |> db.where(db.ge(.day, today)) |> db.orderBy(db.asc(.day)) |> db.first
+}
+
+test demo.aDeskIsBookedOnce {
+  let ask = fn(id: Int, desk: Int, day: Int, who: Text) => demo.book(id, demo.Booking { desk, day, who });
+  let answers = [ask(1, 7, 1, "ada"), ask(2, 7, 1, "bo"), ask(2, 8, 1, "ada"), ask(2, 8, 1, "bo"), ask(3, 7, 2, "ada")];
+  answers == ["booked", "This desk is taken", "You have a desk that day", "booked", "booked"] && Option.map(demo.next("ada", 2), fn(b) => b.desk) == Some(7) && demo.next("bo", 2) == None
 }

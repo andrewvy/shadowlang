@@ -39,6 +39,7 @@ mod web_receive;
 mod web_respond;
 mod web_results;
 mod web_router;
+mod web_rules;
 mod web_settings;
 mod web_store_fixtures;
 mod web_tasks;

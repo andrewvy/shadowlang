@@ -18,7 +18,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Mutex as Turns, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
-pub const VERSION: &str = "0.4.0";
+pub const VERSION: &str = "0.5.0";
 
 pub static DIALECT: Dialect = Dialect {
     name: "sqlite",
@@ -46,15 +46,17 @@ pub static DIALECT: Dialect = Dialect {
     },
     // BINARY, the default, compares UTF-8 bytes: code point order.
     text_order: "",
-    // Named by our own statements alone: a table that names it is one that others can't open.
+    // Named by our own statements alone, and by an index of decimals: another tool, which doesn't
+    // know it, can read the table of one but not write to it.
     dec_order: " COLLATE shadow_dec",
     find_text: "instr",
     // SQLite's own `lower` knows only the letters of ASCII.
     lower_text: "shadow_lower",
     no_limit: "-1",
+    indexes: "SELECT tbl_name AS \"table\", name FROM sqlite_schema WHERE type = 'index'",
 };
 
-pub static DRIVER: DriverModule = DriverModule { api: 8, name: "sqlite", version: VERSION, schemes: &["sqlite"], open };
+pub static DRIVER: DriverModule = DriverModule { api: 9, name: "sqlite", version: VERSION, schemes: &["sqlite"], open };
 
 struct Sqlite {
     db: Connection,
@@ -127,22 +129,38 @@ impl Sqlite {
     }
 
     /// Run one statement that gives no rows: how many it changed.
-    fn execute(&mut self, sql: &str, params: &[SqlValue]) -> Result<usize, String> {
+    fn execute(&mut self, sql: &str, params: &[SqlValue]) -> Result<usize, Failed> {
         let mut st = self.db.prepare_cached(sql).map_err(|e| e.to_string())?;
-        st.execute(params_from_iter(params.iter().map(to_sql))).map_err(|e| e.to_string())
+        let done = st.execute(params_from_iter(params.iter().map(to_sql)));
+        drop(st);
+        done.map_err(|e| Failed { message: e.to_string(), why: self.why(&e) })
+    }
+
+    /// SQLite says which index two rows would be alike in by the index's name, or if it is on
+    /// columns alone, by those: `UNIQUE constraint failed: people.email, people.city`.
+    fn why(&self, e: &rusqlite::Error) -> Why {
+        const NAMED: &str = "SELECT i.name FROM sqlite_schema AS t, pragma_index_list(t.name) AS i WHERE t.type = 'table' AND i.\"unique\" \
+            AND ?1 = (SELECT group_concat(t.name || '.' || c.name, ', ' ORDER BY c.seqno) FROM pragma_index_info(i.name) AS c)";
+        let rusqlite::Error::SqliteFailure(code, Some(message)) = e else { return Why::Other };
+        if code.extended_code != rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE {
+            return Why::Other;
+        }
+        let on = message.strip_prefix("UNIQUE constraint failed: ").unwrap_or_default();
+        let named = on.strip_prefix("index '").and_then(|n| n.strip_suffix('\'')).map(str::to_string);
+        named.or_else(|| self.db.query_row(NAMED, [on], |r| r.get(0)).ok()).map_or(Why::Other, |index| Why::Alike { index })
     }
 
     fn run(&mut self, s: &Stmt) -> Result<Answer, Failed> {
         let mut out = Answer::default();
         for (sql, params) in shadow_db::sql::render(&DIALECT, s) {
             match s {
-                Stmt::Select { .. } | Stmt::Count { .. } => out.rows = self.all(&sql, &params)?,
+                Stmt::Select { .. } | Stmt::Count { .. } | Stmt::CountAlike { .. } | Stmt::Indexes { .. } => out.rows = self.all(&sql, &params)?,
                 Stmt::Expect { table, .. } if self.all(&sql, &params)?.is_empty() => {
                     return Err(Failed { message: format!("{table} holds no such row"), why: Why::Unmet });
                 }
                 Stmt::Expect { .. } => {}
                 Stmt::Insert { .. } | Stmt::InsertMany { .. } | Stmt::Delete { .. } => out.changed += self.execute(&sql, &params)?,
-                Stmt::Create { .. } | Stmt::Drop { .. } | Stmt::Rename { .. } => {
+                Stmt::Create { .. } | Stmt::Drop { .. } | Stmt::Rename { .. } | Stmt::CreateIndex { .. } | Stmt::DropIndex { .. } => {
                     self.db.execute_batch(&sql).map_err(|e| e.to_string())?;
                     // Statements prepared before may describe the old table.
                     self.db.flush_prepared_statement_cache();

@@ -4,13 +4,14 @@
 
 use crate::atomic::Transaction;
 use crate::eval::{Defs, Error, check_data, rt_error};
-use crate::rules::check_rules;
+use crate::rules::{Is, Rule, rules_of};
 use crate::value::*;
 use shadow_core::ast::{Def, TableDef, Type};
 use shadow_core::hash::{hash_of, sha256_hex, short_hash};
 use shadow_store::ObjectStore;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
+use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 
 /// Wait for a future from synchronous code: on a runtime's blocking thread, or with no runtime at all.
@@ -263,8 +264,21 @@ type Rows = HashMap<String, Arc<Vec<(Value, Value)>>>;
 pub struct MemTables {
     defs: Arc<dyn Defs>,
     rows: Mutex<Rows>,
-    /// The tables whose rules can be kept, by hash.
-    checked: Mutex<HashSet<String>>,
+    /// The rules of each table that has some, by its hash.
+    rules: Mutex<HashMap<String, Arc<[Rule]>>>,
+}
+
+/// A table as the running code declares it, with the rules that its rows keep.
+struct Table {
+    def: Arc<TableDef>,
+    rules: Arc<[Rule]>,
+}
+
+impl Deref for Table {
+    type Target = TableDef;
+    fn deref(&self) -> &TableDef {
+        &self.def
+    }
 }
 
 /// A transaction on tables in memory. Only one run uses them, so nothing gets in its way.
@@ -278,11 +292,13 @@ impl Transaction for MemTransaction {
     fn perform(&mut self, op: &str, args: &[Value]) -> Result<Value, Error> {
         self.tables.perform(op, args)
     }
-    fn save(&mut self) -> Result<(), Error> {
+    fn save(&mut self, part: usize) -> Result<(), Error> {
+        self.before.truncate(part);
         self.before.push(self.tables.rows.lock().unwrap().clone());
         Ok(())
     }
-    fn end(&mut self, undo: bool) -> Result<(), Error> {
+    fn end(&mut self, part: usize, undo: bool) -> Result<(), Error> {
+        self.before.truncate(part + 1);
         let before = self.before.pop();
         if let Some(b) = before.filter(|_| undo) {
             *self.tables.rows.lock().unwrap() = b;
@@ -305,7 +321,7 @@ impl Drop for MemTransaction {
 
 impl MemTables {
     pub fn new(defs: Arc<dyn Defs>) -> MemTables {
-        MemTables { defs, rows: Mutex::default(), checked: Mutex::default() }
+        MemTables { defs, rows: Mutex::default(), rules: Mutex::default() }
     }
 
     pub fn begin(self: Arc<Self>) -> Box<dyn Transaction> {
@@ -313,15 +329,20 @@ impl MemTables {
         Box::new(MemTransaction { tables: self, before })
     }
 
-    fn def(&self, t: &Value) -> Result<Arc<TableDef>, Error> {
+    fn table(&self, t: &Value) -> Result<Table, Error> {
         let Value::Fn(f) = t else { return Err(rt_error("runtime", "expected a table")) };
         let d = self.defs.get(&f.h)?;
         let Def::Table(td) = &*d else { return Err(rt_error("runtime", format!("{} is not a table", short_hash(&f.h)))) };
-        if !td.rules.is_empty() && !self.checked.lock().unwrap().contains(&f.h) {
-            check_rules(&self.defs, &f.h)?;
-            self.checked.lock().unwrap().insert(f.h.clone());
+        Ok(Table { def: td.clone(), rules: if td.rules.is_empty() { Arc::default() } else { self.rules(&f.h)? } })
+    }
+
+    fn rules(&self, table: &str) -> Result<Arc<[Rule]>, Error> {
+        if let Some(rules) = self.rules.lock().unwrap().get(table) {
+            return Ok(rules.clone());
         }
-        Ok(td.clone())
+        let rules: Arc<[Rule]> = rules_of(&self.defs, table)?.into();
+        self.rules.lock().unwrap().insert(table.into(), rules.clone());
+        Ok(rules)
     }
 
     fn key(d: &TableDef, k: &Value) -> Result<Value, Error> {
@@ -341,7 +362,7 @@ impl MemTables {
     }
 
     /// Put (Some) or delete (None) one row.
-    fn set(&self, d: &TableDef, k: &Value, v: Option<&Value>) -> Result<(), Error> {
+    fn set(&self, d: &Table, k: &Value, v: Option<&Value>) -> Result<(), Error> {
         if let Some(v) = v {
             check_data(v, "a row")?;
             storable(v, &format!("table {}", d.name))?;
@@ -349,6 +370,12 @@ impl MemTables {
         }
         let mut rows = self.rows.lock().unwrap();
         let t = Arc::make_mut(rows.entry(d.name.clone()).or_default());
+        for rule in d.rules.iter().filter(|r| r.is == Is::Unique) {
+            let Some(cells) = v.and_then(|v| rule.cells(v)) else { continue };
+            if t.iter().any(|(x, row)| rule.cells(row).as_ref() == Some(&cells) && !value_equals(x, k)) {
+                return Err(rule.broken(&d.name));
+            }
+        }
         let at = t.iter().position(|(x, _)| value_equals(x, k));
         match (at, v) {
             (Some(i), Some(v)) => t[i].1 = v.clone(),
@@ -378,7 +405,7 @@ impl MemTables {
         let part = |c: &Value, i: usize| c.as_list().and_then(|l| l.get(i)).cloned().unwrap_or_default();
         let mut todo = Vec::with_capacity(changes.len());
         for c in changes {
-            let d = self.def(&part(c, 0))?;
+            let d = self.table(&part(c, 0))?;
             let k = Self::key(&d, &part(c, 1))?;
             let expect = part(c, 2);
             if !matches!(expect, Value::Unit) && !value_equals(&self.get(&d, &k), &expect) {
@@ -386,21 +413,22 @@ impl MemTables {
             }
             todo.push((d, k, part(c, 3)));
         }
-        for (d, k, then) in todo {
-            match &then {
-                Value::Ctor(n) if &*n.c == "Some" => self.set(&d, &k, n.a.first())?,
-                Value::Ctor(_) => self.set(&d, &k, None)?,
-                _ => {}
-            }
+        let before = self.rows.lock().unwrap().clone();
+        let done = todo.iter().try_for_each(|(d, k, then)| match then {
+            Value::Ctor(n) => self.set(d, k, n.a.first()),
+            _ => Ok(()),
+        });
+        if done.is_err() {
+            *self.rows.lock().unwrap() = before;
         }
-        Ok(Value::Bool(true))
+        done.map(|_| Value::Bool(true))
     }
 
     pub fn perform(&self, op: &str, args: &[Value]) -> Result<Value, Error> {
         if op == "Table.write" {
             return self.write_all(args.first().unwrap_or(&Value::Unit));
         }
-        let d = self.def(args.first().unwrap_or(&Value::Unit))?;
+        let d = self.table(args.first().unwrap_or(&Value::Unit))?;
         let arg = |i: usize| args.get(i).cloned().unwrap_or_default();
         match op {
             "Table.get" => Ok(self.get(&d, &Self::key(&d, &arg(1))?)),

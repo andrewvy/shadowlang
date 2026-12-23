@@ -30,7 +30,9 @@ use std::borrow::Cow;
 /// value inside a column that holds JSON ([`Place`]).
 /// 7: decimals ([`Kind::Dec`]).
 /// 8: [`Expr::ContainsIgnoreCase`].
-pub const DRIVER_API: u32 = 8;
+/// 9: indexes ([`Stmt::CreateIndex`], [`Why::Alike`]), the parts of a transaction by number, and
+/// no `StartsWith`: the engine asks for a range, which an index finds.
+pub const DRIVER_API: u32 = 9;
 
 /// How a Shadowlang value is kept in one column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,11 +121,6 @@ pub enum Expr {
         col: Place,
         text: String,
     },
-    /// The text column starts with this text (case-sensitive).
-    StartsWith {
-        col: Place,
-        text: String,
-    },
     /// The same as `Contains`, with both in small letters.
     ContainsIgnoreCase {
         col: Place,
@@ -185,12 +182,14 @@ pub enum Stmt {
     },
     Commit,
     Rollback,
-    /// Start a part of the transaction that can be taken back on its own. Parts nest.
-    Save,
-    /// End the part started last, taking back what was done in it.
-    Undo,
-    /// End the part started last, keeping what was done in it.
-    Keep,
+    /// Start a part of the transaction that can be taken back on its own. They are numbered by how
+    /// deep they are: 1 is a part of the transaction itself, 2 one of that part.
+    Save(usize),
+    /// End a part, and those in it that have not ended, taking back what was done in it. That also
+    /// mends a transaction in which a statement since has failed.
+    Undo(usize),
+    /// The same, keeping what was done in it.
+    Keep(usize),
     /// Create a table. `key` names the primary key's columns.
     Create {
         table: String,
@@ -205,6 +204,30 @@ pub enum Stmt {
     Rename {
         from: String,
         to: String,
+    },
+    /// Create an index of a table, which finds rows by these columns and gives them in this order.
+    /// Its columns are written as a condition or a sort writes them, or it would not serve. If it
+    /// is `unique`, no two rows may hold the same in all of them (NULL is not the same as NULL): a
+    /// statement that would make it so fails ([`Why::Alike`]), and so does this one.
+    CreateIndex {
+        name: String,
+        table: String,
+        columns: Vec<Order>,
+        unique: bool,
+    },
+    DropIndex {
+        name: String,
+    },
+    /// The indexes of these tables, the database's own among them, as rows with the columns `table`,
+    /// called what it is here, and `name`. It may give those of other tables too.
+    Indexes {
+        tables: Vec<String>,
+    },
+    /// How many rows hold the same as another in all of these columns (NULL is not the same as
+    /// NULL), answered as one row with the column `n`.
+    CountAlike {
+        table: String,
+        columns: Vec<Order>,
     },
     /// Read rows: these columns, where `cond`, ordered, with an optional limit and an offset.
     Select {
@@ -257,12 +280,15 @@ impl Stmt {
             }
         };
         match self {
-            Stmt::Begin { .. } | Stmt::Commit | Stmt::Rollback | Stmt::Save | Stmt::Undo | Stmt::Keep => {}
+            Stmt::Begin { .. } | Stmt::Commit | Stmt::Rollback | Stmt::Save(_) | Stmt::Undo(_) | Stmt::Keep(_) | Stmt::DropIndex { .. } => {}
+            Stmt::Indexes { tables } => tables.iter_mut().for_each(named),
             Stmt::Rename { from, to } => {
                 named(from);
                 named(to);
             }
             Stmt::Create { table, .. }
+            | Stmt::CreateIndex { table, .. }
+            | Stmt::CountAlike { table, .. }
             | Stmt::Drop { table, .. }
             | Stmt::Select { table, .. }
             | Stmt::Count { table, .. }
@@ -289,13 +315,18 @@ pub struct Failed {
 }
 
 /// What the engine can make of a failure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Why {
     /// Another transaction got in this one's way (a serialization failure or a deadlock). None of
     /// it went in, and it may if it runs again from its start.
     Conflict,
     /// The row a [`Stmt::Expect`] asked for was not there.
     Unmet,
+    /// Two rows would hold the same in the columns of this unique index. (For two with the same
+    /// key it may name the one that the database has for keys, or say `Other`.)
+    Alike {
+        index: String,
+    },
     /// It took longer than the driver waits, or more steps than it may take, and would again.
     Slow,
     Other,
@@ -363,6 +394,8 @@ pub struct Dialect {
     pub lower_text: &'static str,
     /// What LIMIT says for "no limit", when only an OFFSET is wanted.
     pub no_limit: &'static str,
+    /// The query that lists all indexes ([`Stmt::Indexes`]).
+    pub indexes: &'static str,
 }
 
 /// What a driver crate exports.

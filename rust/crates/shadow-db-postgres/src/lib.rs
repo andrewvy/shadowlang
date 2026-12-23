@@ -27,7 +27,7 @@ use shadow_runtime::{Defs, EffectHandler, Value, rt_error};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
-pub const VERSION: &str = "0.4.0";
+pub const VERSION: &str = "0.5.0";
 
 /// The driver's Shadowlang source: the wire protocol, then the SQL.
 pub const SOURCES: [&str; 2] = [include_str!("../../shadow-libs/libs/postgres/postgres.shd"), include_str!("../../shadow-libs/libs/postgres/sql.shd")];
@@ -39,7 +39,7 @@ pub const CALL_MS: u64 = 60_000;
 /// Most connections a server keeps unless the URL says (`pool=`).
 pub const POOL: usize = 10;
 
-pub static DRIVER: DriverModule = DriverModule { api: 8, name: "postgres", version: VERSION, schemes: &["postgres", "postgresql"], open };
+pub static DRIVER: DriverModule = DriverModule { api: 9, name: "postgres", version: VERSION, schemes: &["postgres", "postgresql"], open };
 
 /// The glue the pool calls to connect: settings in as a record of text.
 const GLUE: &str = r#"
@@ -274,7 +274,6 @@ fn expr(e: &Expr) -> Value {
         Expr::NotNull(c) => Value::ctor("ENotNull", vec![place(c)]),
         Expr::In { col, kind: k, values } => Value::ctor("EIn", vec![place(col), kind(*k), Value::list(values.iter().map(val).collect())]),
         Expr::Contains { col, text } => Value::ctor("EContains", vec![place(col), Value::text(text)]),
-        Expr::StartsWith { col, text } => Value::ctor("EStartsWith", vec![place(col), Value::text(text)]),
         Expr::ContainsIgnoreCase { col, text } => Value::ctor("EContainsIgnoreCase", vec![place(col), Value::text(text)]),
         Expr::And(xs) => Value::ctor("EAnd", vec![list(xs)]),
         Expr::Or(xs) => Value::ctor("EOr", vec![list(xs)]),
@@ -310,9 +309,9 @@ pub fn stmt(s: &Stmt) -> Value {
         }
         Stmt::Commit => Value::ctor("SCommit", vec![]),
         Stmt::Rollback => Value::ctor("SRollback", vec![]),
-        Stmt::Save => Value::ctor("SSave", vec![]),
-        Stmt::Undo => Value::ctor("SUndo", vec![]),
-        Stmt::Keep => Value::ctor("SKeep", vec![]),
+        Stmt::Save(n) => Value::ctor("SSave", vec![Value::Int(*n as i64)]),
+        Stmt::Undo(n) => Value::ctor("SUndo", vec![Value::Int(*n as i64)]),
+        Stmt::Keep(n) => Value::ctor("SKeep", vec![Value::Int(*n as i64)]),
         Stmt::Create { table, columns, key, if_missing } => Value::ctor(
             "SCreate",
             vec![rec(vec![
@@ -324,6 +323,18 @@ pub fn stmt(s: &Stmt) -> Value {
         ),
         Stmt::Drop { table, if_exists } => Value::ctor("SDrop", vec![Value::text(table), Value::Bool(*if_exists)]),
         Stmt::Rename { from, to } => Value::ctor("SRename", vec![Value::text(from), Value::text(to)]),
+        Stmt::CreateIndex { name, table, columns, unique } => Value::ctor(
+            "SCreateIndex",
+            vec![rec(vec![
+                ("columns", Value::list(columns.iter().map(order).collect())),
+                ("name", Value::text(name)),
+                ("table", Value::text(table)),
+                ("unique", Value::Bool(*unique)),
+            ])],
+        ),
+        Stmt::DropIndex { name } => Value::ctor("SDropIndex", vec![Value::text(name)]),
+        Stmt::Indexes { tables } => Value::ctor("SIndexes", vec![texts(tables)]),
+        Stmt::CountAlike { table, columns } => Value::ctor("SCountAlike", vec![Value::text(table), Value::list(columns.iter().map(order).collect())]),
         Stmt::Select { table, columns, cond, order: o, limit, offset } => Value::ctor(
             "SSelect",
             vec![rec(vec![
@@ -404,6 +415,11 @@ fn failed(message: String) -> Failed {
         Some("40001" | "40P01") => Why::Conflict,
         // A division by zero: only a [`Stmt::Expect`] divides, by the number of rows it found.
         Some("22012") => Why::Unmet,
+        // A unique violation: `pg.errorText` puts the name of what it is of at the end.
+        Some("23505") => match message.strip_suffix(']').and_then(|m| m.rsplit_once(" [")) {
+            Some((_, index)) => Why::Alike { index: index.into() },
+            None => Why::Other,
+        },
         None if message.contains(" timed out after ") => Why::Slow,
         _ => Why::Other,
     };

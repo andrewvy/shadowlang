@@ -276,7 +276,7 @@ pub trait LiveIo {
     fn apply(&self, f: &Value, args: Vec<Value>) -> Result<Value, Error>;
     /// Send one JSON message to the browser.
     fn send(&self, text: String);
-    /// Report a failure in user code: returns an id to show the user, the details go to the log.
+    /// Report a failure in user code: returns what to tell the user, the details go to the log.
     fn fail(&self, wher: &str, e: &Error) -> String;
     /// Decode a submitted form into the record on:submit asked for. Err: a message for the user.
     fn form(&self, fields: serde_json::Map<String, J>, dict: &Value) -> Result<Result<Value, String>, Error>;
@@ -380,8 +380,7 @@ impl LiveSession {
             }
         };
         if let Err(e) = r {
-            let id = io.fail("live view", &e);
-            io.send(json!({ "t": "error", "text": format!("something went wrong (error {id})") }).to_string());
+            io.send(json!({ "t": "error", "text": io.fail("live view", &e) }).to_string());
         }
     }
 
@@ -496,8 +495,7 @@ impl LiveSession {
         match io.apply(&self.spec.update, vec![self.model.clone(), msg]) {
             Ok(m) => self.model = m,
             Err(e) => {
-                let id = io.fail("update", &e);
-                io.send(json!({ "t": "error", "text": format!("something went wrong (error {id})") }).to_string());
+                io.send(json!({ "t": "error", "text": io.fail("update", &e) }).to_string());
                 return Ok(());
             }
         }
