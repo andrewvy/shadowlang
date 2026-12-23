@@ -16,7 +16,7 @@ use futures::future::join_all;
 use indexmap::IndexSet;
 use serde::{Serialize, Serializer};
 use serde_json::json;
-use shadow_codebase::{Change, Codebase, Kind, Move, Naming, NsMap, PatchObj, PatchOp, Tests, is_store_err};
+use shadow_codebase::{Change, Codebase, Kind, Move, Naming, NsMap, PatchObj, PatchOp, Tests, readable};
 use shadow_core::ast::{Def, LibDef};
 use shadow_core::hash_of;
 use shadow_lang::mark::{Mark, Piece, is_builtin, marked};
@@ -574,16 +574,6 @@ impl Comparison {
             marked(&text.join("\n"), &known)
         };
         stretches(&n.lines, side("-", &self.before), side("+", &self.after))
-    }
-}
-
-/// What was read. None: some of the code can't be read, and a review shows the rest of it. If the
-/// store gave no answer there is no review, as nobody would see what is missing in it.
-fn readable<T>(read: Result<T>) -> Result<Option<T>> {
-    match read {
-        Ok(read) => Ok(Some(read)),
-        Err(e) if is_store_err(&e) => Err(e),
-        Err(_) => Ok(None),
     }
 }
 

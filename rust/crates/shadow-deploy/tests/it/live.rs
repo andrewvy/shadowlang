@@ -41,6 +41,11 @@ impl Live {
         live
     }
 
+    /// The same environments, read from another store.
+    pub fn on(&self, store: Arc<dyn ObjectStore>) -> Environments {
+        Environments::new(Codebase::new(store.clone()), Keyring::new(&self.keys, store).unwrap(), EnvOptions::default())
+    }
+
     pub async fn create(&mut self, env: &str, routes: &[(&str, &str)]) {
         let routes = routes.iter().map(|(r, f)| (r.to_string(), f.to_string())).collect();
         let grants = ["Db", "Net", "Jobs", "Declassify"].map(String::from).to_vec();

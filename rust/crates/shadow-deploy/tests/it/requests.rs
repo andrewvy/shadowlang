@@ -1,5 +1,6 @@
 //! Merge requests: open, comment, mark, revise, merge and close, against a store in memory.
 
+use crate::away::{Away, no_answer};
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_deploy::comments::{self, About, Comment};
 use shadow_deploy::requests::{self, Opening, Request, Revision};
@@ -648,6 +649,9 @@ async fn a_list_says_where_each_open_request_stands() {
     for (r, state) in list.iter().zip(states) {
         assert_eq!(state, requests::view(&mut cb, Some(&trust), r.n).await.unwrap().approval, "as the page of #{} says", r.n);
     }
+    // One whose changes can't be read doesn't look as if it needed no approval.
+    let mut later = Codebase::new(Arc::new(Away::new(cb.store.clone(), "patches/")));
+    assert!(no_answer(requests::approval_states(&mut later, Some(&trust), &list).await));
 }
 
 #[tokio::test]

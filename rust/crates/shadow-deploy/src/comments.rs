@@ -404,21 +404,24 @@ pub async fn after_what(store: &dyn ObjectStore, about: &About) -> String {
 /// Why nobody can approve, reject or carry out what was asked for before something else changed its
 /// environment or the trust log.
 pub async fn outdated(store: &dyn ObjectStore, about: &About) -> Box<ShadowError> {
-    let said = read(store, about).await.unwrap_or_default();
-    let changed = after_what(store, about).await;
-    let mut detail = about.detail();
-    let what = if done(&said).is_some() {
-        format!("{} was carried out already", about.said())
-    } else if renewed(&said).is_some() {
-        let now = newest(store, about).await.unwrap_or_else(|_| about.clone()).id();
-        detail.insert("renewed".into(), json!(now));
-        format!("{changed}. It goes on as {now}")
-    } else if let Some(c) = overtaken(&said) {
-        format!("{changed}. {}", c.text)
-    } else {
-        format!("{changed}: ask for it again")
+    let why = async {
+        let said = read(store, about).await?;
+        let changed = after_what(store, about).await;
+        let mut detail = about.detail();
+        let what = if done(&said).is_some() {
+            format!("{} was carried out already", about.said())
+        } else if renewed(&said).is_some() {
+            let now = newest(store, about).await?.id();
+            detail.insert("renewed".into(), json!(now));
+            format!("{changed}. It goes on as {now}")
+        } else if let Some(c) = overtaken(&said) {
+            format!("{changed}. {}", c.text)
+        } else {
+            format!("{changed}: ask for it again")
+        };
+        Ok(Box::new(ShadowError::new("stale", what, None, detail, DiagParts::default())))
     };
-    Box::new(ShadowError::new("stale", what, None, detail, DiagParts::default()))
+    why.await.unwrap_or_else(|e| e)
 }
 
 /// Who rejected a promotion or a trust change, and why, unless it was reopened since.

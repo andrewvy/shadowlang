@@ -63,9 +63,9 @@ pub fn rt_error_with(code: &str, msg: impl Into<String>, detail: &[(&str, &str)]
 /// Where definitions come from: loaded by hash, on demand.
 pub trait Defs: Send + Sync {
     fn get(&self, h: &str) -> Result<Arc<Def>, Error>;
-    /// The bytes of a source asset in the code store, by their sha-256 (hex), if this can read it.
-    fn asset_bytes(&self, _sha: &str) -> Option<Vec<u8>> {
-        None
+    /// The bytes of a source asset in the code store, by their sha-256 (hex). None if it isn't there.
+    fn asset_bytes(&self, _sha: &str) -> Result<Option<Vec<u8>>, Error> {
+        Ok(None)
     }
     /// The tags a table's row shape `t` has in the other hash versions this build reads, if
     /// this can work them out from the code store (`shadow_codebase::rehash::shape_tags`):
@@ -1632,7 +1632,7 @@ impl Runtime {
 
     /// An asset's bytes: a source asset from the code store, or a file a recipe made.
     fn asset_bytes(&self, sha: &str) -> R<Arc<Vec<u8>>> {
-        if let Some(b) = self.defs.asset_bytes(sha) {
+        if let Some(b) = self.defs.asset_bytes(sha)? {
             return Ok(Arc::new(b));
         }
         match self.handler.perform("Derive.read", &[Value::text(sha)])? {

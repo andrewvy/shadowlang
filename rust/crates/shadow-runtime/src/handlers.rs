@@ -29,7 +29,7 @@ impl Defs for CodebaseDefs {
         let mut cb = self.0.write().unwrap();
         block_on(cb.get_def(h))
     }
-    fn asset_bytes(&self, sha: &str) -> Option<Vec<u8>> {
+    fn asset_bytes(&self, sha: &str) -> Result<Option<Vec<u8>>, Error> {
         let store = self.0.read().unwrap().store.clone();
         read_asset(store.as_ref(), sha)
     }
@@ -42,11 +42,19 @@ impl Defs for CodebaseDefs {
     }
 }
 
-/// A source asset's bytes from a code store, checked against their hash.
-pub fn read_asset(store: &dyn shadow_store::ObjectStore, sha: &str) -> Option<Vec<u8>> {
+/// A source asset's bytes from a code store, checked against their hash. An error says that they
+/// couldn't be read ([`is_unread`]).
+pub fn read_asset(store: &dyn shadow_store::ObjectStore, sha: &str) -> Result<Option<Vec<u8>>, Error> {
     let key = shadow_core::asset::asset_key(sha);
-    let o = block_on(store.get(&key)).ok()??;
-    shadow_core::asset::read_asset_body(&key, &o.body).ok().map(|(_, b)| b)
+    let found = block_on(store.get(&key)).map_err(|e| rt_error(UNREAD, e.to_string()))?;
+    found.map(|o| shadow_core::asset::read_asset_body(&key, &o.body).map(|a| a.1).map_err(|e| rt_error(UNREAD, e))).transpose()
+}
+
+const UNREAD: &str = "store";
+
+/// Whether code failed because something it needs couldn't be read. That says nothing about the code.
+pub fn is_unread(e: &Error) -> bool {
+    e.code == UNREAD
 }
 
 /// The handler `shadow test` runs tests with: an in-memory Db and tables, a clock
@@ -65,8 +73,8 @@ impl Defs for FrozenDefs {
     fn get(&self, h: &str) -> Result<Arc<Def>, Error> {
         self.0.get(h).cloned().ok_or_else(|| crate::eval::rt_error("missing", format!("definition {} is not loaded", shadow_core::short_hash(h))))
     }
-    fn asset_bytes(&self, sha: &str) -> Option<Vec<u8>> {
-        read_asset(self.1.as_deref()?, sha)
+    fn asset_bytes(&self, sha: &str) -> Result<Option<Vec<u8>>, Error> {
+        self.1.as_deref().map_or(Ok(None), |store| read_asset(store, sha))
     }
     fn shape_tags(&self, t: &shadow_core::ast::Type) -> Vec<String> {
         if let Some(known) = shadow_codebase::rehash::known_shape_tags(t) {
