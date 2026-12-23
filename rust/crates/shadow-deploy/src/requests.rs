@@ -28,8 +28,9 @@
 
 use crate::comments::{self, About, MAX_CUT, MAX_TALK, begin, is_person};
 use crate::compare::{Comparison, Outline, Wrote, is_zero};
-use crate::records::{Approval, TestResult, safe_key_id};
-use crate::review::data_news;
+use crate::confirm::unconfirmed_names;
+use crate::records::{Approval, TestResult, Unconfirmed, safe_key_id};
+use crate::review::{data_news, unconfirmed_part};
 use crate::trust::{BranchRule, NS_MERGE, Trust};
 use crate::util::{count, iso, iso_now, now_ms, parse_iso};
 use crate::{Result, err, store_err};
@@ -184,6 +185,9 @@ pub struct View {
     /// What the target's rule asks of this request, when it asks anything.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approval: Option<ApprovalState>,
+    /// When it asks for approvals: code of the request that may do something else than it says.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unconfirmed: Vec<Unconfirmed>,
     /// Checks on the result of merging it now (`checks`), when someone ran them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checks: Option<Checks>,
@@ -899,6 +903,7 @@ pub fn review_text(v: &View) -> String {
         t.push(r.description.clone());
     }
     t.push(String::new());
+    t.extend(unconfirmed_part(&v.unconfirmed));
     t.push("Changes".into());
     for c in &v.changes {
         t.push(format!("  {}  {}  {}", shadow_core::short_hash(&c.id), c.author, c.intent));
@@ -1047,6 +1052,7 @@ async fn compared(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Optio
         mergeable: false,
         blocked: None,
         approval: None,
+        unconfirmed: vec![],
         checks: None,
         result: None,
     };
@@ -1100,6 +1106,9 @@ async fn compared(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Optio
     let given = if trust.is_some() { approvals(cb.store.as_ref(), n).await? } else { vec![] };
     let open = v.request.state == "open";
     v.approval = if open { approval_state(trust, &v.request, &p.changes, &given, now_ms()) } else { None };
+    if v.approval.is_some() {
+        v.unconfirmed = unconfirmed_names(cb, &p.before, &p.ns).await?;
+    }
     v.blocked = blocked(cb, &v.request, &p).await?.or_else(|| v.approval.as_ref().filter(|a| !a.covered).map(|a| waiting_for(&v.request, a)));
     v.mergeable = open && v.blocked.is_none();
     v.result = open.then_some((p.base, p.before, p.ns));

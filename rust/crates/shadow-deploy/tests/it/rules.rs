@@ -2,7 +2,7 @@
 
 use crate::live::Live;
 use serde_json::json;
-use shadow_deploy::env::{NextView, PromoteOptions, approval_needed_for};
+use shadow_deploy::env::{Need, NextView, PromoteOptions, approval_needed_for};
 use shadow_deploy::records::EnvConfig;
 use shadow_deploy::review::format_evidence;
 use shadow_deploy::trust::{EnvRule, Trust, TrustPolicy};
@@ -14,6 +14,10 @@ pub fn widening(writes: &[&str]) -> EnvRule {
 
 /// Why this rule would have a promotion of `main` approved. Empty: it would not.
 pub async fn reasons(live: &mut Live, rule: &EnvRule) -> Vec<String> {
+    needed(live, rule).await.reasons
+}
+
+pub async fn needed(live: &mut Live, rule: &EnvRule) -> Need {
     let trust = Trust {
         root: String::new(),
         head: String::new(),
@@ -34,7 +38,7 @@ pub async fn reasons(live: &mut Live, rule: &EnvRule) -> Vec<String> {
     let next = NextView { ns: Some(&ns), entries: &entries, config: &config, history: &history };
     let need = approval_needed_for(&mut live.envs.cb, &trust, rule, &cur, &next).await.unwrap_or_else(|e| panic!("{}", e.to_json()));
     assert_eq!(need.needed, !need.reasons.is_empty());
-    need.reasons
+    need
 }
 
 const APP: &str = r#"

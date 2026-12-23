@@ -4,7 +4,7 @@
 use crate::data::{By, News, SentNews, TableNews};
 use crate::env::Review;
 use crate::jobs;
-use crate::records::{DataUse, Evidence, Inside, LeftTable, LibraryChange, Lowered, Sent};
+use crate::records::{DataUse, Evidence, Inside, LeftTable, LibraryChange, Lowered, Sent, Unconfirmed};
 use crate::util::{count, handle, people};
 use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
@@ -69,6 +69,25 @@ fn left_line(t: &LeftTable) -> String {
 pub(crate) fn lowered_line(x: &Lowered) -> String {
     let word = |l: Label| format!("{l:?}").to_lowercase();
     format!("{} is no longer {}{}", x.what, word(x.was), x.now.map(|l| format!(", only {}", word(l))).unwrap_or_default())
+}
+
+/// Why each part can't be confirmed, each after `mark`.
+fn unconfirmed_lines(xs: &[Unconfirmed], mark: &str) -> Vec<String> {
+    const SHOWN: usize = 20;
+    let more = xs.len().saturating_sub(SHOWN);
+    let lines = xs.iter().take(SHOWN).map(|x| format!("{mark}{}", x.why.replace('\n', "\n      ")));
+    lines.chain((more > 0).then(|| format!("{mark}and {more} more"))).collect()
+}
+
+/// What a review begins with when some of what it shows can't be confirmed.
+pub(crate) fn unconfirmed_part(xs: &[Unconfirmed]) -> Vec<String> {
+    if xs.is_empty() {
+        return vec![];
+    }
+    let mut out = vec!["NOT CONFIRMED: these may do something else than this review says".to_string()];
+    out.extend(unconfirmed_lines(xs, "  ! "));
+    out.push(String::new());
+    out
 }
 
 fn inside_line(x: &Inside) -> String {
@@ -147,6 +166,7 @@ pub fn format_review(r: &Review) -> String {
     out.push(format!("{} {}: {} -> {}   request {}", q.kind.to_uppercase(), q.env, short(q.from.as_deref()), short(q.ns.as_deref()), q.id));
     out.push(format!("needs {}{}", count(q.needs.min, "human approval"), if q.needs.not_initiator { ", not only the person who asked" } else { "" }));
     out.push(String::new());
+    out.extend(unconfirmed_part(&e.unconfirmed));
     out.push("What changes for the outside world".into());
     let widened: Vec<_> = e.effect_delta.iter().filter(|d| !d.added.is_empty()).collect();
     let back: Vec<String> =
@@ -503,6 +523,7 @@ pub fn format_evidence(e: &Evidence) -> String {
     for l in e.libraries.iter().flatten() {
         lines.push(format!("  library {}: {}", l.alias, library_line(l)));
     }
+    lines.extend(unconfirmed_lines(&e.unconfirmed, "  not confirmed: "));
     if !e.irreversible.is_empty() {
         lines.push(format!("  irreversible effects reachable: {}", e.irreversible.join(", ")));
     }

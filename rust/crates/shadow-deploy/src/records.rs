@@ -597,6 +597,11 @@ pub struct Evidence {
     pub lowered: Vec<Lowered>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub libraries: Option<Vec<LibraryChange>>,
+    /// Code that is new to the environment and may do something else than all this says. Only
+    /// looked for where people approve changes. Not signed: a library that one build of Shadowlang
+    /// knows may be new to another.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unconfirmed: Vec<Unconfirmed>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<ApprovalNeed>,
     /// Routes that came from the environment's router function, with what runs for each.
@@ -643,6 +648,13 @@ pub struct Lowered {
     pub was: Label,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub now: Option<Label>,
+}
+
+/// A definition or a library whose stored form does not bear out what it says of itself.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Unconfirmed {
+    pub name: String,
+    pub why: String,
 }
 
 /// What code does with the data of a program, by the names that a version has: which tables it may
@@ -785,6 +797,7 @@ impl Evidence {
             data: vec![],
             lowered: vec![],
             libraries: None,
+            unconfirmed: vec![],
             approval: None,
             routed: None,
             responds: None,

@@ -34,7 +34,8 @@ pub use friends::{Friends, Opaque};
 pub use index::Kind;
 pub use names::{Called, Naming, TableNames, Written, WrittenNames, grant_form};
 pub use queries::{HISTORY_WALK, Listed, Logged, NameHistory, NameVersion, bundle_key};
-pub use reread::{Mismatch, Misread};
+pub use release::CheckPins;
+pub use reread::{Mismatch, Misread, printable};
 pub use shelf::Shelf;
 
 use checked::{CHECKED, read_from};
@@ -200,6 +201,11 @@ pub(crate) fn store_err(e: shadow_store::StoreError) -> Box<ShadowError> {
         shadow_store::StoreError::Store(_) => "store",
     };
     err(code, e.to_string())
+}
+
+/// Whether this is about the store, which failed or refused, and says nothing of what is in it.
+pub fn is_store_err(e: &ShadowError) -> bool {
+    matches!(e.code.as_str(), "auth" | "guard" | "config" | "store")
 }
 
 pub(crate) fn obj(pairs: &[(&str, Value)]) -> Map<String, Value> {
@@ -411,6 +417,11 @@ pub struct Codebase {
     previews: Vec<(PreviewOf, Preview)>,
     /// The changes that a branch has at a head patch, for the last few asked about, newest last.
     had: Vec<(String, Arc<HashSet<String>>)>,
+    /// What `unread` found the last few times, newest last.
+    unread: Vec<reread::Unread>,
+    /// What holds pins against their releases, and those that it found nothing wrong with.
+    check_pins: Option<CheckPins>,
+    right_pins: HashSet<String>,
     /// The time that changes are made at. Clocks differ, and one can give two changes the same
     /// time, so nothing but the order of independent changes goes by it.
     pub clock: fn() -> String,
@@ -437,6 +448,9 @@ impl Codebase {
             whole: HashSet::new(),
             previews: Vec::new(),
             had: Vec::new(),
+            unread: Vec::new(),
+            check_pins: None,
+            right_pins: HashSet::new(),
             clock: edit::iso_now,
         };
         cb.defs.extend(BUILT_IN_TYPES.iter().cloned());
@@ -581,6 +595,11 @@ impl Codebase {
     pub async fn storage_closure<I: IntoIterator<Item = S>, S: AsRef<str>>(&mut self, hashes: I) -> CbResult<IndexSet<String>> {
         let seen = self.load_reached(hashes.into_iter().map(|h| h.as_ref().to_string()).collect(), false).await?;
         Ok(seen.iter().filter(|h| !is_builtin_typedef(h)).map(|h| key_of(h).to_string()).collect())
+    }
+
+    /// Every definition that these reach, and themselves: terms, types and tables.
+    pub async fn reached<I: IntoIterator<Item = S>, S: AsRef<str>>(&mut self, hashes: I) -> CbResult<IndexSet<String>> {
+        self.load_reached(hashes.into_iter().map(|h| h.as_ref().to_string()).collect(), false).await
     }
 
     /// Every definition these hashes reach, loading them as it goes; `past` stops at definitions

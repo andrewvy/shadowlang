@@ -170,6 +170,7 @@ pub fn open_configured(
     let store: Arc<dyn ObjectStore> = shadow_store::packed::packed(store);
     let store = wrap(store)?;
     let mut cb = Codebase::new(store.clone());
+    cb.check_pins_with(shadow_libs::wrong_pins);
     // Code on this disk: an edit reads the namespace index kept beside it and loads only what
     // it reaches (SHADOW_NO_INDEX=1 loads everything, as before).
     if url.is_none() && env_var("SHADOW_NO_INDEX").as_deref() != Some("1") {

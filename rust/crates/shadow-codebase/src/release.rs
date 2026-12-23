@@ -1,12 +1,50 @@
 //! Release records: what a library's publisher signed, as far as whoever pins one reads it here.
 
-use crate::{CbResult, store_err};
+use crate::{CbResult, Codebase, store_err};
+use futures::future::BoxFuture;
 use serde_json::Value;
-use shadow_core::ast::{Def, Type};
+use shadow_core::ast::{Def, LibDef, Type};
 use shadow_core::error::{Help, ShadowError};
 use shadow_core::hash::{hash_of, short_hash};
 use shadow_store::ObjectStore;
 use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// Says what is wrong with each of these pins, if anything, by the release that it names.
+pub type CheckPins = for<'a> fn(&'a mut Codebase, Vec<Arc<LibDef>>) -> BoxFuture<'a, CbResult<Vec<Option<String>>>>;
+
+impl Codebase {
+    /// Hold pins against their releases with this. What verifies a release is built on this crate,
+    /// so whoever opens a codebase hands it in. Without it, no pin is known to be right.
+    pub fn check_pins_with(&mut self, by: CheckPins) {
+        self.check_pins = Some(by);
+    }
+
+    /// What is wrong with each of these pins, given by their hashes, if anything: a pin says who
+    /// signed a library and what its code is, which nothing but the release can bear out.
+    pub async fn wrong_pins(&mut self, pins: &[String]) -> CbResult<Vec<Option<String>>> {
+        let new: Vec<usize> = (0..pins.len()).filter(|i| !self.right_pins.contains(&pins[*i])).collect();
+        let mut defs = vec![];
+        for i in &new {
+            match &*self.get_def(&pins[*i]).await? {
+                Def::Lib(l) => defs.push(l.clone()),
+                _ => return Err(crate::err("internal", format!("{} is not a pin", short_hash(&pins[*i])))),
+            }
+        }
+        let said = match self.check_pins {
+            Some(by) => by(self, defs).await?,
+            None => vec![Some("nothing here can verify its release".into()); defs.len()],
+        };
+        let mut out = vec![None; pins.len()];
+        for (i, wrong) in new.into_iter().zip(said) {
+            if wrong.is_none() {
+                self.right_pins.insert(pins[i].clone());
+            }
+            out[i] = wrong;
+        }
+        Ok(out)
+    }
+}
 
 pub fn lib_error(id: &str, message: impl Into<String>, help: &[&str], notes: &[&str]) -> Box<ShadowError> {
     let mut e = ShadowError::simple("lib", message);

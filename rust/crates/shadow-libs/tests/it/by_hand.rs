@@ -1,11 +1,11 @@
 //! A library's code has to be what its own text gives. Each release here was changed in the
 //! store after it was saved, as no edit would.
 
-use super::manage::{MAIL, add, edit, fresh, id_of, ns, point_at, publish, publisher, registry};
+use super::manage::{MAIL, add, edit, fresh, id_of, name, ns, point_at, publish, publisher, registry};
 use serde_json::{Value, json};
 use shadow_codebase::Codebase;
 use shadow_core::ast::Def;
-use shadow_libs::{add_library, fetch_release};
+use shadow_libs::{add_library, fetch_release, verify_pins, wrong_pins};
 
 /// Put a value at each of these places (JSON pointers) in the definition of `name`.
 async fn change(cb: &mut Codebase, name: &str, changes: &[(&str, Value)]) {
@@ -111,4 +111,48 @@ async fn code_left_on_an_older_version_is_not_published() {
     assert!(says.contains("`quarter` still uses #") && says.contains("to fit what it uses now"), "{says}");
     edit(&mut lib, "pub fn quarter(n: Int): Int { half(half(n, false), false) }").await;
     publish(&mut lib, &registry(), &publisher("agent:acme").await, "acme/x", "1.0.0").await.unwrap();
+}
+
+/// What a review says of a library is read from its pin, so before anyone approves a new one it is
+/// held against the release that its publisher signed.
+#[tokio::test]
+async fn a_pin_says_what_its_release_says() {
+    let (reg, signer) = (registry(), publisher("agent:acme").await);
+    let mut mail = fresh().await;
+    edit(&mut mail, MAIL).await;
+    edit(&mut mail, "pub fn note(t: Text): Unit / {Log} { Log.info(t) }\npub type Sent = { at: Int }\npub table sent: Table<Text, Sent>").await;
+    name(&mut mail, "acme/mail").await;
+    publish(&mut mail, &reg, &signer, "acme/mail", "1.0.0").await.unwrap();
+    let mut app = fresh().await;
+    app.check_pins_with(wrong_pins);
+    add_library(&mut app, add("acme/mail", Some(&reg), &["Log"])).await.unwrap();
+    let names = ns(&mut app).await;
+    let was = app.wrong_pins(&[names["mail"].clone()]).await.unwrap();
+    assert_eq!(was, [None]);
+
+    let note = json!(names["mail.note"]);
+    let mut by_hand = serde_json::to_value(&*app.def(&names["mail"])).unwrap();
+    by_hand["human"] = json!(true);
+    for (at, to, why) in [
+        ("/name", json!("acme/post"), "its release is acme/mail 1.0.0"),
+        ("/version", json!("1.2.0"), "its release is acme/mail 1.0.0"),
+        ("/publisher", json!("ed25519:someone"), "its release is signed by "),
+        ("", by_hand, "its release is signed by "),
+        ("/exports/note", json!(names["mail"]), "its release exports other code as `note`"),
+        ("/exports", json!({ "note": note, "more": note }), "its release exports no `more`"),
+        ("/exports", json!({ "note": note }), "which its release exports"),
+        ("/sealed", json!({}), "it does not name the opaque types of its release"),
+        ("/tables", json!({}), "it does not name the tables of its release"),
+        ("/allow", json!([]), "performs effects the pin does not allow: Log"),
+        ("/publisher", json!("toolchain"), "this Shadowlang does not know that release of acme/mail"),
+        ("/release", note.clone(), "is not in the store"),
+    ] {
+        point_at(&mut app, names.clone()).await;
+        change(&mut app, "mail", &[(at, to)]).await;
+        let pin = ns(&mut app).await["mail"].clone();
+        let said = app.wrong_pins(&[pin]).await.unwrap();
+        assert!(said[0].as_ref().is_some_and(|s| s.contains(why)), "{at}: {said:?}");
+        let pins = verify_pins(&mut app, "main").await.unwrap();
+        assert!(!pins[0].ok, "{at}: {pins:?}");
+    }
 }
