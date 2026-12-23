@@ -2213,7 +2213,7 @@ shadow merge sandbox/me
     shadow pull hello.shd brings this into the file
 ```
 
-`shadow pull hello.shd` writes the newer `greet` into your file, and `shadow pull` alone does so in every file that you saved. If you both changed `greet`, nothing is saved, and the error shows what `main` has:
+`shadow pull hello.shd` writes the newer `greet` into your file, and `shadow pull` alone does so in every file that you saved. To go back to the one in your file on purpose, name it: `shadow save hello.shd --replace=greet`. If you both changed `greet`, nothing is saved, and the error shows what `main` has:
 
 ```
 error[S0501]: `greet` was changed here and on main

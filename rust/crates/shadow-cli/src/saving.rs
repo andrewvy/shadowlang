@@ -115,6 +115,7 @@ pub fn beside_it(look: &Look, branch: &str, file: &str, done: &Outcome) -> Vec<S
     let mut lines: Vec<String> = newer(look, file, branch, &done.left, true).into_iter().map(note).collect();
     if !done.left.is_empty() {
         lines.push(look.dim(&format!("    shadow pull {file}{on} brings this into the file")));
+        lines.extend(done.back.iter().map(|how| look.dim(&format!("    {how} goes back to what the file has"))));
     }
     lines.extend(replacing(look, file, branch, &done.replaced).into_iter().map(note));
     if let [first, more @ ..] = &done.gone[..] {

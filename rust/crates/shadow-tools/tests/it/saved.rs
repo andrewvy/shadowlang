@@ -343,6 +343,39 @@ async fn a_definition_may_move_to_another_file() {
 }
 
 #[tokio::test]
+async fn one_definition_may_be_changed_from_a_new_file_each_time() {
+    let mut w = world().await;
+    let morgan = w.folder("morgan");
+    w.save(&morgan, "app.shd", FILE).await;
+    for n in 1..9 {
+        let done = w.save(&morgan, &format!("fix{n}.shd"), &format!("fn old(): Int {{ {n}0 }}\n")).await;
+        assert!(!done.edit.noop && done.left.is_empty() && done.replaced.is_empty(), "fix{n}.shd");
+    }
+    // A file that has it from before is no base for others, whenever it was saved.
+    let done = w.save(&morgan, "app.shd", &format!("{FILE}\nfn new(): Int {{ 5 }}\n")).await;
+    assert_eq!((names(&done.left), w.has("old", "80").await), (vec!["old"], true));
+    w.save(&morgan, "fix9.shd", "fn old(): Int { 90 }\n").await;
+    // Whoever saves one of them again doesn't undo the later ones, but on purpose.
+    let done = w.save(&morgan, "fix1.shd", "fn old(): Int { 10 }\n").await;
+    assert_eq!((names(&done.left), done.back.as_deref()), (vec!["old"], Some("shadow save fix1.shd --replace=old")));
+    let e = w.refused(&morgan, "app.shd", &FILE.replace("hello(\"you\")", "hello(1)")).await;
+    assert!(e.help.iter().any(|h| h.message == "`shadow save app.shd --replace=old` goes back to what the file has"), "{:?}", e.help);
+    let these = Options { replace: Replace::These(vec!["old".into()]), ..to("main") };
+    w.try_save(&morgan, "fix1.shd", "fn old(): Int { 10 }\n", these).await.unwrap();
+    assert!(w.has("old", "10").await);
+
+    // What somebody else changed since is in the way of the next one.
+    w.edit("human:ada", EditRequest { source: Some("fn old(): Int { 11 }".into()), ..Default::default() }).await;
+    let e = w.refused(&morgan, "fix10.shd", "fn old(): Int { 100 }\n").await;
+    assert_eq!(conflicts(&e), ["old"]);
+    let done = w.save(&morgan, "fix1.shd", "fn old(): Int { 10 }\n").await;
+    assert_eq!((names(&done.left), done.back), (vec!["old"], None), "undoing hers is no advice");
+    let both = Options { replace: Replace::Both, ..to("main") };
+    let done = w.try_save(&morgan, "fix1.shd", "fn old(): Int { 10 }\n", both).await.unwrap();
+    assert!(done.back.is_some(), "it was asked for");
+}
+
+#[tokio::test]
 async fn a_base_says_which_version_a_file_is_from() {
     let mut w = world().await;
     let (morgan, claude) = (w.folder("morgan"), w.folder("claude"));
