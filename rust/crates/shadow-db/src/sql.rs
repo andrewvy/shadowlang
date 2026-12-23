@@ -57,10 +57,6 @@ impl W<'_> {
                 let p = self.param(&SqlValue::Text(text.clone()));
                 format!("{}({}, {p}) > 0", self.d.find_text, at(col))
             }
-            Expr::StartsWith { col, text } => {
-                let p = self.param(&SqlValue::Text(text.clone()));
-                format!("{}({}, {p}) = 1", self.d.find_text, at(col))
-            }
             Expr::ContainsIgnoreCase { col, text } => {
                 let p = self.param(&SqlValue::Text(text.clone()));
                 let (find, lower) = (self.d.find_text, self.d.lower_text);
@@ -110,10 +106,9 @@ pub fn render(d: &Dialect, s: &Stmt) -> Vec<Sql> {
         Stmt::Begin { lock, isolated } => return (d.begin)(*lock, *isolated).iter().map(|t| (t.to_string(), vec![])).collect(),
         Stmt::Commit => return one("COMMIT".into()),
         Stmt::Rollback => return one("ROLLBACK".into()),
-        // The last savepoint of a name is the one meant.
-        Stmt::Save => return one("SAVEPOINT part".into()),
-        Stmt::Undo => return ["ROLLBACK TO part", "RELEASE part"].map(|t| (t.to_string(), vec![])).into(),
-        Stmt::Keep => return one("RELEASE part".into()),
+        Stmt::Save(n) => return one(format!("SAVEPOINT part{n}")),
+        Stmt::Undo(n) => return [format!("ROLLBACK TO part{n}"), format!("RELEASE part{n}")].map(|t| (t, vec![])).into(),
+        Stmt::Keep(n) => return one(format!("RELEASE part{n}")),
         Stmt::Create { table, columns, key, if_missing } => {
             let inline = key.len() == 1;
             let mut cols = vec![];
@@ -134,6 +129,19 @@ pub fn render(d: &Dialect, s: &Stmt) -> Vec<Sql> {
         }
         Stmt::Drop { table, if_exists } => return one(format!("DROP TABLE {}{}", if *if_exists { "IF EXISTS " } else { "" }, quote(table))),
         Stmt::Rename { from, to } => return one(format!("ALTER TABLE {} RENAME TO {}", quote(from), quote(to))),
+        Stmt::CreateIndex { name, table, columns, unique } => {
+            let cols: Vec<String> = columns.iter().map(|o| format!("{}{}", w.col(&o.col, o.kind), if o.desc { " DESC" } else { "" })).collect();
+            let kind = if *unique { "UNIQUE INDEX" } else { "INDEX" };
+            return one(format!("CREATE {kind} {} ON {} ({})", quote(name), quote(table), cols.join(", ")));
+        }
+        Stmt::DropIndex { name } => return one(format!("DROP INDEX {}", quote(name))),
+        Stmt::Indexes { .. } => return one(d.indexes.into()),
+        Stmt::CountAlike { table, columns } => {
+            let by: Vec<String> = columns.iter().map(|o| w.col(&o.col, o.kind)).collect();
+            let some: Vec<String> = columns.iter().map(|o| format!("{} IS NOT NULL", at(&o.col))).collect();
+            let alike = format!("SELECT COUNT(*) AS c FROM {} WHERE {} GROUP BY {} HAVING COUNT(*) > 1", quote(table), some.join(" AND "), by.join(", "));
+            return one(format!("SELECT COALESCE(SUM(c), 0) AS n FROM ({alike}) AS alike"));
+        }
         Stmt::Select { table, columns, cond, order, limit, offset } => {
             let wher = w.expr(cond);
             let mut t = format!("SELECT {} FROM {} WHERE {wher}", names(columns), quote(table));

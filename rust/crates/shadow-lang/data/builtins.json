@@ -7235,6 +7235,43 @@
    }
   ],
   [
+   "Table.attempt",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "fn",
+       "params": [],
+       "ret": {
+        "t": "gen",
+        "n": "a"
+       },
+       "eff": [
+        "$0"
+       ]
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Result",
+      "args": [
+       {
+        "t": "gen",
+        "n": "a"
+       },
+       {
+        "t": "Json"
+       }
+      ]
+     },
+     "eff": [
+      "$0"
+     ]
+    }
+   }
+  ],
+  [
    "Field.get",
    {
     "sig": {

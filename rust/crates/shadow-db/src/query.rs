@@ -8,6 +8,7 @@ use shadow_lang::column::ColumnType;
 use shadow_runtime::cells::Cell;
 use shadow_runtime::eval::{Error, rt_error};
 use shadow_runtime::plan::{CmpOp, Col, Cond, Plan, TextOp};
+use shadow_runtime::rules::{Is, Rule};
 
 /// The column that a field is in, and the way from there: a field inside another is in the JSON of
 /// that one's column. An earlier build kept the opaque types around it there too.
@@ -45,15 +46,20 @@ pub fn can_run(l: &Layout, plan: &Plan) -> bool {
             Cond::Not(c) => cond(c, ok),
         }
     }
-    let ok = |c: &Col| match c {
+    let ok = |c: &Col| has(l, c);
+    cond(&plan.cond, &ok) && plan.order.iter().all(|o| ok(&o.col))
+}
+
+/// Whether a database can compare the values of a plan's column.
+fn has(l: &Layout, c: &Col) -> bool {
+    match c {
         Col::Key => true,
         Col::Field { path, held, of } => field(l, path, held.as_deref()).is_some_and(|(c, rest)| match c.keeps {
             Keeps::Json => !rest.is_empty() && !matches!(of.is, ColumnType::Bytes | ColumnType::Std(_) | ColumnType::Around(..)),
             Keeps::Of(Kind::Json) => !rest.is_empty() && *of.is.inner() != ColumnType::Bytes,
             _ => rest.is_empty(),
         }),
-    };
-    cond(&plan.cond, &ok) && plan.order.iter().all(|o| ok(&o.col))
+    }
 }
 
 fn value(v: &Cell) -> SqlValue {
@@ -114,7 +120,11 @@ pub fn cond(l: &Layout, c: &Cond) -> Result<Expr, Error> {
             let (c, _, _) = col(l, column)?;
             match op {
                 TextOp::Contains => Expr::Contains { col: c, text: needle.clone() },
-                TextOp::StartsWith => Expr::StartsWith { col: c, text: needle.clone() },
+                TextOp::StartsWith => {
+                    let cmp = |op, text: &str| Expr::Cmp { col: c.clone(), kind: Kind::Text, op, value: SqlValue::Text(text.into()) };
+                    let from = cmp(Cmp::Ge, needle);
+                    Expr::And([Some(from), past(needle).map(|end| cmp(Cmp::Lt, &end))].into_iter().flatten().collect())
+                }
                 TextOp::ContainsIgnoreCase => Expr::ContainsIgnoreCase { col: c, text: needle.clone() },
             }
         }
@@ -122,6 +132,33 @@ pub fn cond(l: &Layout, c: &Cond) -> Result<Expr, Error> {
         Cond::Or(cs) => Expr::Or(cs.iter().map(|c| cond(l, c)).collect::<Result<_, _>>()?),
         Cond::Not(c) => Expr::Not(Box::new(cond(l, c)?)),
     })
+}
+
+/// The first text after all that start with this one, by code points. None: there is no such text.
+fn past(start: &str) -> Option<String> {
+    let mut chars: Vec<char> = start.chars().collect();
+    while let Some(last) = chars.pop() {
+        // The next character: between U+D7FF and U+E000 there is none.
+        if let Some(next) = (last..=char::MAX).nth(1) {
+            chars.push(next);
+            return Some(chars.into_iter().collect());
+        }
+    }
+    None
+}
+
+/// The columns of an index that a rule of the table asks for.
+pub fn index(l: &Layout, rule: &Rule) -> Result<Vec<Order>, Error> {
+    if !rule.cols.iter().all(|c| has(l, c)) {
+        return Err(rt_error("runtime", format!("an earlier build keeps {} in a way that can't be compared", rule.fields().join(", "))));
+    }
+    let sorted = |c| col(l, c).map(|(col, kind, nullable)| Order { col, kind, desc: false, nullable, ranks: vec![] });
+    let mut columns: Vec<Order> = rule.cols.iter().map(sorted).collect::<Result<_, _>>()?;
+    if rule.is == Is::Index {
+        // Every order ends with the key.
+        columns.push(sorted(&Col::Key)?);
+    }
+    Ok(columns)
 }
 
 /// A checked plan as a statement on one table: its rows (these columns), or how many there are.

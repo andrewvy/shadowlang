@@ -7,6 +7,7 @@ use shadow_runtime::atomic::{CONFLICT, TABLE_MADE, TRIES, Transaction};
 use shadow_runtime::durable::{Journal, suspended};
 use shadow_runtime::eval::{is_jobs_table, rt_error};
 use shadow_runtime::handlers::{FrozenDefs, TestHandler};
+use shadow_runtime::rules::BROKEN;
 use shadow_runtime::{Defs, EffectHandler, Error, Runtime, RuntimeOptions, Value, co};
 use shadow_store::MemoryStore;
 use std::collections::{HashMap, VecDeque};
@@ -105,11 +106,93 @@ fn a.upHandled(): Option<Int> / {Db, Http<a.site>} {
   }
 }
 
+// A rule as a library gives it: no two rows are alike in this field.
+type Plan = { rule: Text, paths: List<List<Text>> }
+fn unique<k, r, a: Eq + Column>(f: Field<r, a>): TableRule<k, r> {
+  TableRule { plan: Json.from(Plan { rule: "unique", paths: [Field.path(f)] }), tables: [] }
+}
+type Seat = { who: Text }
+#[unique(.who)] table a.seats: Table<Text, Seat>
+fn a.sit(k: Text, who: Text): Int / {Db} { Table.put(a.seats, k, Seat { who: who }); 1 }
+fn a.seated(): List<Text> / {Db} { List.map(Table.rows(a.seats), fn(s: Seat) => s.who) }
+fn a.said(r: Result<Int, Json>): Text { match r { Ok(n) => "${n}", Err(rule) => Json.encode(rule) } }
+
+fn a.plain(): Int / {Db} { a.sit("x", "ann") + a.sit("y", "ann") }
+fn a.fits(): Result<Int, Json> / {Db} { Table.attempt(fn() => a.sit("x", "ann") + a.sit("y", "bob") + Table.count(a.seats)) }
+fn a.twice(): Result<Int, Json> / {Db} { Table.attempt(a.plain) }
+fn a.reads2(): Result<Int, Json> / {Db} { Table.attempt(fn() => { a.plain(); Table.count(a.seats) }) }
+fn a.failsAfter(): Result<Result<Int, Json>, Text> / {Db} { catch(fn() => Table.attempt(fn() => { a.plain(); Fail.fail("no") })) }
+fn a.failsAlone(): Result<Result<Int, Json>, Text> / {Db} { catch(fn() => Table.attempt(fn() => { a.sit("x", "ann"); Fail.fail("no") })) }
+fn a.returns(): Result<Int, Text> / {Db} {
+  let r = Table.attempt(fn() => { a.plain(); let n = Err("early")?; Ok(n) });
+  Ok(1)
+}
+fn a.stops(): Result<Int, Json> / {Db} { Table.attempt(fn() => a.plain() / (a.n("x") * 0)) }
+fn a.other(): Result<Int, Json> / {Db} { Table.attempt(fn() => a.sit("x", "ann") / 0) }
+fn a.goesOn(): Option<Result<Int, Json>> / {Db} {
+  Table.atomic(fn() => {
+    a.sit("x", "ann");
+    let r = Table.attempt(fn() => { a.sit("y", "bob"); a.sit("z", "ann") });
+    a.sit("w", "cid");
+    r
+  })
+}
+fn a.earlier(): Option<Result<Int, Json>> / {Db} { Table.atomic(fn() => { a.plain(); Table.attempt(fn() => 1) }) }
+fn a.later(): Result<Int, Json> / {Db} {
+  Table.attempt(fn() => { let r = Table.attempt(fn() => a.sit("x", "ann")); a.sit("y", "bob"); a.sit("z", "ann") })
+}
+fn a.deep(): Result<Int, Json> / {Db} {
+  Table.attempt(fn() => { a.sit("x", "ann"); Table.atomic(fn() => { a.sit("y", "bob"); a.sit("z", "ann") }); 5 })
+}
+fn a.deeper(): Option<Result<Int, Json>> / {Db} {
+  Table.atomic(fn() => {
+    a.sit("x", "ann");
+    let r = Table.attempt(fn() => {
+      a.sit("y", "bob");
+      Table.atomic(fn() => { a.sit("z", "cid"); Table.atomic(fn() => { a.sit("v", "ann"); Table.count(a.seats) }) });
+      5
+    });
+    a.sit("y", "dan");
+    r
+  })
+}
+fn a.inner(): Result<Text, Json> / {Db} {
+  Table.attempt(fn() => { a.sit("x", "ann"); let r = Table.attempt(fn() => a.sit("y", "ann")); a.sit("z", "bob"); a.said(r) })
+}
+fn a.inBranches(): Result<List<Int>, Json> / {Db} { Table.attempt(fn() => Task.all([fn() => a.sit("x", "ann"), fn() => a.sit("y", "ann")])) }
+// What a handler around it saw goes back too, as if it had not run.
+fn a.ticks(): Int / {Db} {
+  handle { Table.attempt(fn() => { Count.tick(); a.plain() }); Count.tick() } with Count(n = 0) {
+    tick() => resume(n, n + 1),
+    return(_) => n,
+  }
+}
+fn a.queuesTried(): Result<Int, Json> / {Db, Jobs, Events} {
+  Table.attempt(fn() => { Jobs.enqueue(a.job, "x"); Events.publish("rows", "changed"); a.plain() })
+}
+
 // In workflows.
 fn a.flow(): List<Int> / {Db, Jobs, Durable} {
   let r = Table.atomic(fn() => { Jobs.enqueue(a.job, "x"); let n = a.add("x"); Task.all([fn() => a.add("y"), fn() => a.add("z")]); n });
   Durable.sleep(100);
   List.append(a.all(), match r { Some(n) => n, None => 0 })
+}
+fn a.flowTries(): Text / {Db, Durable} {
+  let r = Table.attempt(fn() => { a.n("x"); a.sit("x", "ann"); a.sit("y", "ann") });
+  let n = Table.count(a.seats);
+  Durable.sleep(100);
+  "${n} ${a.said(r)}"
+}
+fn a.flowTriesInside(): List<Text> / {Db, Durable} {
+  let r = Table.atomic(fn() => {
+    a.sit("x", "ann");
+    let no = Table.attempt(fn() => { a.n("x"); a.n("y"); Task.all([fn() => a.sit("y", "ann")]); 1 });
+    let n = Table.count(a.seats);
+    let yes = Table.attempt(fn() => { Task.all([fn() => a.n("x")]); a.sit("z", "bob") });
+    [a.said(no), a.said(yes), "${n}, ${Table.count(a.seats)}"]
+  });
+  Durable.sleep(100);
+  match r { Some(l) => l, None => [] }
 }
 fn a.flowFails(): Text / {Db, Durable} {
   let r = catch(fn() => Table.atomic(fn() => if a.add("x") == 1 { Fail.fail("first") } else { "went on" }));
@@ -152,13 +235,15 @@ fn fixture() -> Fixture {
 type Trouble = (&'static str, usize);
 
 /// The test handler, whose transactions fail as `trouble` says, each in turn, and take their
-/// time over every operation if `slow`. Logs what it is asked.
+/// time over every operation if `slow`. If `late`, it says like a database that a put broke a
+/// rule only when it is asked something next. Logs what it is asked.
 struct Racing {
     inner: Arc<TestHandler>,
     trouble: Mutex<VecDeque<Trouble>>,
     log: Arc<Mutex<Vec<String>>>,
     jobs_with_tables: bool,
     slow: Duration,
+    late: bool,
 }
 
 struct Raced {
@@ -167,9 +252,17 @@ struct Raced {
     ops: usize,
     log: Arc<Mutex<Vec<String>>>,
     slow: Duration,
+    late: bool,
+    /// What a put broke, and whether anyone has heard. From then on all fails until its part is undone.
+    broke: Option<(Error, bool)>,
 }
 
 impl Raced {
+    fn heard(&mut self) -> Result<(), Error> {
+        let Some((e, heard)) = &mut self.broke else { return Ok(()) };
+        *heard = true;
+        Err(e.clone())
+    }
     fn trouble(&self, at: usize) -> Result<(), Error> {
         match self.trouble {
             Some((code, n)) if n == at => Err(rt_error(code, "another transaction got in the way")),
@@ -185,23 +278,37 @@ impl Transaction for Raced {
         }
         self.ops += 1;
         self.trouble(self.ops)?;
+        if op != "Table.put" || self.broke.as_ref().is_some_and(|(_, heard)| *heard) {
+            self.heard()?;
+        }
         if op == "Table.write" && args[0].as_list().is_some_and(|l| l.iter().any(|c| c.as_list().is_some_and(|c| is_jobs_table(&c[0])))) {
             self.log.lock().unwrap().push("a job's row".into());
             return Ok(Value::Bool(true));
         }
         self.log.lock().unwrap().push(format!("{op} {}", args.get(1).and_then(|k| k.as_str()).unwrap_or_default()));
-        self.inner.as_mut().unwrap().perform(op, args)
+        match self.inner.as_mut().unwrap().perform(op, args) {
+            Err(e) if self.late && op == "Table.put" && e.code == BROKEN => {
+                self.broke.get_or_insert((e, false));
+                Ok(Value::Unit)
+            }
+            r => r,
+        }
     }
-    fn save(&mut self) -> Result<(), Error> {
-        self.log.lock().unwrap().push("save".into());
-        self.inner.as_mut().unwrap().save()
+    fn settle(&mut self) -> Result<(), Error> {
+        self.heard()
     }
-    fn end(&mut self, undo: bool) -> Result<(), Error> {
-        self.log.lock().unwrap().push(if undo { "undo" } else { "keep" }.into());
-        self.inner.as_mut().unwrap().end(undo)
+    fn save(&mut self, part: usize) -> Result<(), Error> {
+        self.log.lock().unwrap().push(format!("save {part}"));
+        self.inner.as_mut().unwrap().save(part)
+    }
+    fn end(&mut self, part: usize, undo: bool) -> Result<(), Error> {
+        self.log.lock().unwrap().push(format!("{} {part}", if undo { "undo" } else { "keep" }));
+        self.broke.take_if(|(_, heard)| undo && *heard);
+        self.inner.as_mut().unwrap().end(part, undo)
     }
     fn commit(mut self: Box<Self>) -> Result<(), Error> {
         self.trouble(0)?;
+        self.heard()?;
         self.log.lock().unwrap().push("commit".into());
         self.inner.take().unwrap().commit()
     }
@@ -223,7 +330,8 @@ impl EffectHandler for Racing {
         let of = row.map_or(String::new(), |[_, k]| format!(" for {}", k.as_str().unwrap_or_default()));
         self.log.lock().unwrap().push(format!("begin {tries}{of}"));
         let inner = Some(self.inner.clone().begin(tries, row)?);
-        Ok(Box::new(Raced { inner, trouble: self.trouble.lock().unwrap().pop_front(), ops: 0, log: self.log.clone(), slow: self.slow }))
+        let trouble = self.trouble.lock().unwrap().pop_front();
+        Ok(Box::new(Raced { inner, trouble, ops: 0, log: self.log.clone(), slow: self.slow, late: self.late, broke: None }))
     }
 }
 
@@ -234,6 +342,7 @@ fn racing(f: &Fixture, trouble: &[Trouble]) -> Racing {
         log: Arc::default(),
         jobs_with_tables: false,
         slow: Duration::ZERO,
+        late: false,
     }
 }
 
@@ -377,7 +486,7 @@ fn one_inside_another_is_part_of_it() {
     assert_eq!(r.unwrap(), "Some(Some(1))");
     assert_eq!(
         log(&h),
-        ["begin 0", "Table.get x", "Table.put x", "save", "Table.get y", "Table.put y", "undo", "save", "Table.get z", "Table.put z", "keep", "commit"]
+        ["begin 0", "Table.get x", "Table.put x", "save 1", "Table.get y", "Table.put y", "undo 1", "save 1", "Table.get z", "Table.put z", "keep 1", "commit"]
     );
     assert_eq!(rows(&f, &h), "[1, 0, 1]");
 
@@ -433,8 +542,8 @@ fn branches_take_turns_in_it() {
     assert_eq!(r.unwrap(), "Some([1, 1, 1])");
     // The one inside has the transaction to itself from its first operation to its last.
     let done = log(&h);
-    let (from, to) = (done.iter().position(|l| l == "save").unwrap(), done.iter().position(|l| l == "keep").unwrap());
-    assert_eq!(done[from..=to], ["save", "Table.get z", "Table.put z", "keep"], "{done:?}");
+    let (from, to) = (done.iter().position(|l| l == "save 1").unwrap(), done.iter().position(|l| l == "keep 1").unwrap());
+    assert_eq!(done[from..=to], ["save 1", "Table.get z", "Table.put z", "keep 1"], "{done:?}");
     assert_eq!(rows(&f, &h), "[1, 1, 1]");
 
     // A conflict in a branch that lost runs all of it again.
@@ -464,6 +573,49 @@ fn one_that_is_stopped_or_dropped_is_taken_back() {
     assert!(out.is_err());
     assert_eq!(log(&h).iter().filter(|l| l.starts_with("Table.put")).count(), 1);
     assert_eq!(rows(&f, &h), "[0, 0, 0]");
+}
+
+/// Who has a seat now.
+fn seated(f: &Fixture, h: &Arc<Racing>) -> String {
+    call(&runtime(f, h, true), f, "a.seated").0.unwrap()
+}
+
+#[test]
+fn an_attempt_gives_the_rule_that_a_write_broke() {
+    let f = fixture();
+    let refused = r#"Err(Json({"rule":"unique","table":"a.seats","fields":["who"]}))"#;
+    let error = "brokenRule: the table a.seats already has a row with the same `who`";
+    let cases: &[(&str, Result<&str, &str>, &str)] = &[
+        ("a.plain", Err(error), "[\"ann\"]"),
+        ("a.fits", Ok("Ok(4)"), "[\"ann\", \"bob\"]"),
+        ("a.twice", Ok(refused), "[]"),
+        ("a.reads2", Ok(refused), "[]"),
+        ("a.failsAfter", Ok(&format!("Ok({refused})")), "[]"),
+        ("a.failsAlone", Ok("Err(\"no\")"), "[]"),
+        ("a.stops", Ok(refused), "[]"),
+        ("a.other", Err("runtime: division by zero"), "[]"),
+        ("a.goesOn", Ok(&format!("Some({refused})")), "[\"cid\", \"ann\"]"),
+        ("a.earlier", Err(error), "[]"),
+        ("a.later", Ok(refused), "[]"),
+        ("a.deep", Ok(refused), "[]"),
+        ("a.deeper", Ok(&format!("Some({refused})")), "[\"ann\", \"dan\"]"),
+        ("a.inBranches", Ok(refused), "[]"),
+        ("a.ticks", Ok("1"), "[]"),
+        ("a.queuesTried", Ok(refused), "[]"),
+    ];
+    for (name, want, seats) in cases {
+        // A database may say so later, which changes nothing.
+        for late in [false, true] {
+            let h = Arc::new(Racing { late, ..racing(&f, &[]) });
+            let (r, _) = call(&runtime(&f, &h, true), &f, name);
+            if late && *name == "a.plain" {
+                continue; // Each write on its own: the engine hears of it at once.
+            }
+            assert_eq!(r.as_deref().map_err(|e| e.as_str()), *want, "{name}, late: {late}");
+            assert_eq!(seated(&f, &h), *seats, "{name}, late: {late}: {:?}", log(&h));
+            assert!(log(&h).iter().all(|l| !l.starts_with("outside: Jobs") && !l.starts_with("outside: Events")), "{name}");
+        }
+    }
 }
 
 /// Run a workflow once, up to its end or its next sleep.
@@ -511,4 +663,22 @@ fn a_workflow_whose_transaction_gave_up_tries_again_later() {
     j.attempt.store(2, Ordering::SeqCst);
     assert_eq!(flow(&f, &h, &j, "a.flow").unwrap(), "asleep");
     assert_eq!(rows(&f, &h), "[1, 1, 1]");
+}
+
+#[test]
+fn a_workflow_remembers_what_an_attempt_gave() {
+    let f = fixture();
+    let rule = r#"{\"rule\":\"unique\",\"table\":\"a.seats\",\"fields\":[\"who\"]}"#;
+    let cases = [("a.flowTries", format!(r#""0 {rule}""#), "[]"), ("a.flowTriesInside", format!(r#"["{rule}", "1", "1, 2"]"#), r#"["ann", "bob"]"#)];
+    for (name, want, seats) in cases {
+        for late in [false, true] {
+            let (h, j) = (Arc::new(Racing { late, ..racing(&f, &[(CONFLICT, 2)]) }), Arc::new(Mem::default()));
+            assert_eq!(flow(&f, &h, &j, name).unwrap(), "asleep", "{name}");
+            let first = log(&h).len();
+            assert_eq!(seated(&f, &h), seats, "{name}, late: {late}");
+            j.now.store(100, Ordering::SeqCst);
+            assert_eq!(flow(&f, &h, &j, name).unwrap(), want, "{name}, late: {late}");
+            assert_eq!(log(&h)[first..], ["outside: Table.rows"], "nothing ran again but this test's own look");
+        }
+    }
 }

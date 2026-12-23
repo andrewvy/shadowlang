@@ -22,9 +22,16 @@
 //! table and gives it back when the table returns ([`crate::kept`]), for as long as
 //! the environment can go back, or forward, to a version that uses it.
 //!
+//! Rules. What a rule above a table asks for (shadow_runtime::rules) is an index of it, which
+//! `prepare` makes once the table has its shape: there and nowhere else, so that a table rewritten
+//! gets it again, and one whose rule is gone loses it. The name says all that it is
+//! ([`index_name`]), so the list of indexes that the database has is all there is to compare with.
+//! A version with a rule that rows break is refused, unless the environment came back to it: a
+//! rollback waits for nobody.
+//!
 //! What the database holds besides your tables:
-//!   _shadow_meta        the environment this database belongs to, and the form that these tables
-//!                       and the columns are in (`FORMAT`)
+//!   _shadow_meta        the environment this database belongs to, the form that these tables
+//!                       and the columns are in (`FORMAT`), and the version it was prepared for last
 //!   _shadow_jobs        jobs queued by transactions that went in, until the runner queues them
 //!   _shadow_tables      each table's current shape, key type, row type and columns
 //!   _shadow_edges       every migration a version declared, or that its optional fields needed
@@ -54,18 +61,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json, json};
 use shadow_core::ast::{Def, TableDef, Type};
 use shadow_core::error::ShadowError;
+use shadow_core::hash::sha256_hex;
 use shadow_core::short_hash;
+use shadow_lang::core::sql_name;
 use shadow_runtime::atomic::{CONFLICT, TABLE_MADE, Transaction};
 use shadow_runtime::co::co_await;
 use shadow_runtime::eval::{Defs, EffectHandler, Error, Runtime, each_reached, rt_error, rt_error_with};
 use shadow_runtime::grown;
-use shadow_runtime::rules::check_rules;
+use shadow_runtime::rules::{BROKEN, Is, Rule, broken, listed, rules_of};
 use shadow_runtime::tablecheck::{Moved, sql_state_key};
 use shadow_runtime::tables::{Edge, IDENTITY, check_texts, def_edges, find_path, has_nul, row_tag, table_edges};
 use shadow_runtime::value::{Value, plain_json, stringify, to_json};
 use shadow_store::ObjectStore;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 /// The tables as last seen in _shadow_tables, by name.
@@ -109,10 +118,17 @@ impl Conn {
                 // Who asked runs again, and looks at its tables anew.
                 Why::Unmet => TABLE_MADE,
                 Why::Conflict => CONFLICT,
-                Why::Slow | Why::Other => "runtime",
+                // Its transaction says which rule that is.
+                Why::Alike { index } if names_index(&index) => return rt_error_with(BROKEN, message, &[("index", &index)]),
+                Why::Alike { .. } | Why::Slow | Why::Other => "runtime",
             };
             rt_error(code, message)
         })
+    }
+
+    /// The tables that a row waits to go into.
+    pub(crate) fn written(&self) -> impl Iterator<Item = &str> {
+        self.waiting.iter().filter_map(|s| if let Stmt::Insert { table, .. } = s { Some(table.as_str()) } else { None })
     }
 
     fn try_ask(&mut self, stmts: Vec<Stmt>) -> Result<Vec<Answer>, Failed> {
@@ -216,6 +232,8 @@ pub struct PrepareStep {
     pub kept: usize,
     /// Rows given back fields that were kept when the table left this shape.
     pub restored: usize,
+    /// If this is about one of the table's rules (`indexed`), what became of it.
+    pub says: Option<String>,
 }
 
 impl PrepareStep {
@@ -249,6 +267,8 @@ const META_PREFIX: &str = "_shadow";
 const FORMAT: u32 = 1;
 /// Rows read at a time when a table is rewritten.
 const PAGE: usize = 500;
+/// How many hex digits end the name of an index.
+const INDEX_ID: usize = 10;
 
 /// Rows are written that way too, or fewer at a time once they come to this many bytes.
 const WRITE_BYTES: usize = 1 << 20;
@@ -375,11 +395,39 @@ pub struct SqlTables {
     store: Option<Arc<dyn ObjectStore>>,
     types: TypeEnv,
     known: KnownTables,
-    /// The entries last prepared.
+    /// The version last prepared, with its entries.
     prepared: Mutex<Option<String>>,
     /// The version whose tables this engine migrated last, and what that did.
     moved: Mutex<(Option<String>, Vec<Moved>)>,
     pub(crate) queues: Queues,
+    /// The rules of each table that has some, by its definition.
+    rules: Mutex<HashMap<String, Arc<[Rule]>>>,
+}
+
+/// An index that a rule of a table asks for.
+struct Indexed<'a> {
+    rule: &'a Rule,
+    name: String,
+    columns: Vec<Order>,
+}
+
+/// What an index is called: after its table and fields, for whoever looks into the database, and
+/// after all that makes it what it is, so that any other has another name.
+fn index_name(table: &str, rule: &Rule, columns: &[Order]) -> String {
+    const LONGEST: usize = 63; // of a name in Postgres
+    let what = if rule.is == Is::Unique { "unique" } else { "index" };
+    let columns: Vec<Json> = columns.iter().map(|o| json!([o.col.col, o.col.path, o.kind, o.nullable])).collect();
+    let id = sha256_hex(&json!([1, table, what, columns]).to_string());
+    let end = format!("_{what}_{}", &id[..INDEX_ID]);
+    let mut name = format!("{}_{}", sql_name(table), rule.fields().join("_").replace('.', "_"));
+    name.truncate(name.floor_char_boundary(LONGEST - end.len()));
+    name + &end
+}
+
+/// Whether [`index_name`] gave this name.
+fn names_index(name: &str) -> bool {
+    let (start, id) = name.split_at(name.floor_char_boundary(name.len().saturating_sub(INDEX_ID)));
+    id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) && (start.ends_with("_unique_") || start.ends_with("_index_"))
 }
 
 pub(crate) fn txt(s: &str) -> SqlValue {
@@ -442,16 +490,23 @@ fn rows(c: &mut Conn, s: Stmt) -> Result<Vec<SqlRow>, Error> {
     Ok(run(c, s)?.rows)
 }
 
-/// What the database says of itself under this key, or `or`, which it says from now on.
-fn kept_meta(c: &mut Conn, key: &str, or: &str) -> Result<String, Error> {
+/// What the database says of itself under this key.
+fn meta(c: &mut Conn, key: &str) -> Result<Option<String>, Error> {
     let got = rows(c, select("_shadow_meta", strs(&["v"]), eq("k", Kind::Text, txt(key)), vec![]))?;
-    if let Some(r) = got.first() {
-        return Ok(text(r.get("v")));
+    Ok(got.first().map(|r| text(r.get("v"))))
+}
+
+fn set_meta(c: &mut Conn, key: &str, v: &str) -> Result<(), Error> {
+    let (columns, values) = (strs(&["k", "v"]), vec![txt(key), txt(v)]);
+    run(c, Stmt::Insert { table: "_shadow_meta".into(), columns, values, key: strs(&["k"]), conflict: Conflict::Update }).map(|_| ())
+}
+
+/// The same, or `or`, which it says from now on.
+fn kept_meta(c: &mut Conn, key: &str, or: &str) -> Result<String, Error> {
+    if let Some(v) = meta(c, key)? {
+        return Ok(v);
     }
-    run(
-        c,
-        Stmt::Insert { table: "_shadow_meta".into(), columns: strs(&["k", "v"]), values: vec![txt(key), txt(or)], key: strs(&["k"]), conflict: Conflict::Fail },
-    )?;
+    set_meta(c, key, or)?;
     Ok(or.to_string())
 }
 
@@ -491,6 +546,7 @@ impl SqlTables {
             prepared: Mutex::new(None),
             moved: Mutex::new((None, vec![])),
             queues: Queues::default(),
+            rules: Mutex::default(),
         };
         let mut c = t.conn()?;
         t.migrate(&mut c, Lock::Setup, |c| {
@@ -702,17 +758,21 @@ impl SqlTables {
 
     /// Bring every table the version with these entry points uses to its row shape,
     /// in one transaction. Call before serving the version; cheap when nothing changed.
-    /// `window` names the other versions the environment can go back or forward to: what
-    /// tables keep for the way there stays, and the rest goes.
-    pub fn prepare(&self, entries: &IndexMap<String, String>, version: &str, window: &[String]) -> Result<Vec<PrepareStep>, Error> {
-        let id = serde_json::to_string(entries).unwrap_or_default();
+    /// The environment can go back to the versions in `before`, and forward again to those it was
+    /// rolled back from, in `after`: what tables keep for the way there stays, and the rest goes.
+    pub fn prepare(&self, entries: &IndexMap<String, String>, version: &str, before: &[String], after: &[String]) -> Result<Vec<PrepareStep>, Error> {
+        let id = json!([version, entries]).to_string();
         if self.prepared.lock().unwrap().as_deref() == Some(id.as_str()) {
             return Ok(vec![]);
         }
+        let window = &[before, after].concat();
         let found = tables_in(self.defs.as_ref(), entries.values())?;
-        found.values().flatten().try_for_each(|(h, _)| check_rules(&self.defs, h))?;
+        found.values().flatten().try_for_each(|(h, _)| self.rules(h).map(|_| ()))?;
         let mut c = self.conn()?;
         let steps = self.migrate(&mut c, Lock::Migration, |c| {
+            // It ran on this version, or on one it was rolled back from.
+            let last = meta(c, "version")?;
+            let back = last.as_ref().is_some_and(|l| l == version || after.contains(l));
             self.note_earlier(c, window)?;
             let mut out = vec![];
             for (name, list) in &found {
@@ -726,6 +786,10 @@ impl SqlTables {
                 out.extend(self.bring(c, d, h, version)?);
             }
             self.forget_versions(c, &found, version, window)?;
+            out.extend(self.keep_rules(c, &found, back)?);
+            if last.as_deref() != Some(version) {
+                set_meta(c, "version", version)?;
+            }
             Ok(out)
         });
         drop(c);
@@ -750,6 +814,7 @@ impl SqlTables {
             rows,
             kept: 0,
             restored: 0,
+            says: None,
         };
         let Some(cur) = self.held(c, &d.name)? else {
             self.create(c, d, h, version)?;
@@ -998,7 +1063,8 @@ impl SqlTables {
         let (done, kept, restored) = if stay { (self.count(c, name, Expr::True)? as usize, 0, 0) } else { self.copy(c, at, &to)? };
         self.forget_kept(c, name, &to.shape)?;
         let action = if to.shape == at.shape { "rewritten" } else { "migrated" };
-        let step = PrepareStep { table: name.clone(), action, from: Some(at.shape.clone()), to: to.shape.clone(), rows: Some(done), kept, restored };
+        let (from, says) = (Some(at.shape.clone()), None);
+        let step = PrepareStep { table: name.clone(), action, from, to: to.shape.clone(), rows: Some(done), kept, restored, says };
         if to.shape == at.shape {
             return Ok((Held { layout: to.layout, ..at.clone() }, step));
         }
@@ -1032,6 +1098,117 @@ impl SqlTables {
         }
         next.left = stay;
         Ok((next, step))
+    }
+
+    // ---------- rules ----------
+
+    /// The rules of a table, by its definition.
+    pub(crate) fn rules(&self, h: &str) -> Result<Arc<[Rule]>, Error> {
+        if let Some(rules) = self.rules.lock().unwrap().get(h) {
+            return Ok(rules.clone());
+        }
+        let rules: Arc<[Rule]> = rules_of(&self.defs, h)?.into();
+        self.rules.lock().unwrap().insert(h.into(), rules.clone());
+        Ok(rules)
+    }
+
+    /// Whether the database may refuse a row of this table because another is like it.
+    pub(crate) fn may_refuse(&self, table: &str) -> bool {
+        let held = self.known.lock().unwrap().get(table).map(|k| k.held.clone());
+        held.is_none_or(|t| self.rules(&t.def).is_ok_and(|rules| rules.iter().any(|r| r.is == Is::Unique))) && !table.starts_with(META_PREFIX)
+    }
+
+    /// The indexes that these rules ask for, on the columns that the database holds the table in.
+    fn indexes<'a>(&self, held: &Held, rules: &'a [Rule]) -> Result<Vec<Indexed<'a>>, Error> {
+        let mut out: Vec<Indexed> = vec![];
+        for rule in rules {
+            let columns = crate::query::index(&held.layout, rule)?;
+            let name = index_name(&held.name, rule, &columns);
+            if out.iter().all(|i| i.name != name) {
+                out.push(Indexed { rule, name, columns });
+            }
+        }
+        Ok(out)
+    }
+
+    /// The error for a write that this index of the database refused.
+    pub(crate) fn broken(&self, index: &str) -> Error {
+        let known = self.known.lock().unwrap().values().map(|k| k.held.clone()).collect::<Vec<_>>();
+        let rule = known.iter().find_map(|held| {
+            let rules = self.rules(&held.def).ok()?;
+            let by = self.indexes(held, &rules).ok()?.into_iter().find(|i| i.name == index)?;
+            Some(by.rule.broken(&held.name))
+        });
+        // Of a version that this server doesn't know yet.
+        let of = || known.iter().map(|h| h.name.as_str()).filter(|t| index.starts_with(&format!("{}_", sql_name(t)))).max_by_key(|t| t.len());
+        rule.unwrap_or_else(|| broken("unique", of().unwrap_or(index), vec![]))
+    }
+
+    /// Give these tables the indexes that their rules ask for, and take those of rules they no
+    /// longer have. If rows break a rule, that fails, or with `anyway` the table goes without.
+    fn keep_rules(&self, c: &mut Conn, found: &FoundTables, anyway: bool) -> Result<Vec<PrepareStep>, Error> {
+        let mut there: HashMap<String, BTreeSet<String>> = HashMap::new();
+        for r in rows(c, Stmt::Indexes { tables: found.keys().cloned().collect() })? {
+            let name = text(r.get("name"));
+            if names_index(&name) {
+                there.entry(text(r.get("table"))).or_default().insert(name);
+            }
+        }
+        let mut out = vec![];
+        for (name, list) in found {
+            let has = there.remove(&*sql_name(name)).unwrap_or_default();
+            out.extend(self.keep_rules_of(c, name, &list[0].0, has, anyway)?);
+        }
+        Ok(out)
+    }
+
+    /// The same for one table, which `has` these.
+    fn keep_rules_of(&self, c: &mut Conn, table: &str, h: &str, mut has: BTreeSet<String>, anyway: bool) -> Result<Vec<PrepareStep>, Error> {
+        let rules = self.rules(h)?;
+        if rules.is_empty() && has.is_empty() {
+            return Ok(vec![]);
+        }
+        let Some(held) = self.held(c, table)? else { return Ok(vec![]) };
+        let mut new = self.indexes(&held, &rules)?;
+        new.retain(|i| !has.remove(&i.name));
+        let did = |says: String| PrepareStep {
+            table: table.into(),
+            action: "indexed",
+            from: None,
+            to: held.shape.clone(),
+            rows: None,
+            kept: 0,
+            restored: 0,
+            says: Some(says),
+        };
+        let mut out = vec![];
+        for name in has {
+            out.push(did(format!("the index {name} is gone")));
+            run(c, Stmt::DropIndex { name })?;
+        }
+        for Indexed { rule, name, columns } in new {
+            let (unique, fields) = (rule.is == Is::Unique, listed(&rule.fields(), "`"));
+            let index = format!("{} index on {fields}", if unique { "a unique" } else { "an" });
+            c.later(Stmt::Save(1))?;
+            let create = Stmt::CreateIndex { name, table: table.into(), columns: columns.clone(), unique };
+            let Err(e) = c.try_ask(vec![create, Stmt::Keep(1)]) else {
+                out.push(did(format!("{index} is new")));
+                continue;
+            };
+            let refuse = |why: String| migration_err(format!("table {table}: {why}"), &[("table", table)]);
+            let failed = format!("{index} could not be made: {}", e.message);
+            if run(c, Stmt::Undo(1)).is_err() {
+                return Err(refuse(failed)); // The connection is gone.
+            }
+            let alike = if unique { counted(Some(run(c, Stmt::CountAlike { table: table.into(), columns })?)) } else { 0 };
+            let alike = Some(alike).filter(|n| *n > 0).map(|n| format!("{n} rows have the same {fields} as another row"));
+            if anyway {
+                out.push(did(format!("it goes without {index}, because {}", alike.unwrap_or(e.message))));
+                continue;
+            }
+            return Err(refuse(alike.map_or(failed, |alike| format!("{alike}, and this version says that no two may"))));
+        }
+        Ok(out)
     }
 
     // ---------- what is kept for the way back ----------
@@ -1191,12 +1368,13 @@ impl SqlTables {
     /// store ([`Self::publish`]), once it has let go of the connection.
     pub(crate) fn make(&self, c: &mut Conn, d: &TableDef, h: &str) -> Result<bool, Error> {
         self.check(d)?;
-        check_rules(&self.defs, h)?;
+        self.rules(h)?;
         self.migrate(c, Lock::Migration, |c| {
             if self.held(c, &d.name)?.is_some() {
                 return Ok(false);
             }
             self.create(c, d, h, "")?;
+            self.keep_rules_of(c, &d.name, h, BTreeSet::new(), false)?;
             Ok(true)
         })
     }

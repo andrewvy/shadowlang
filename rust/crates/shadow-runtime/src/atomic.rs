@@ -12,12 +12,20 @@
 //!
 //! A `Table.atomic` inside another is part of it: if it fails, only its own part is taken back.
 //!
+//! `Table.attempt(f)` is the same, but a write that breaks a rule of its table (rules.rs) is a
+//! value: what `f` did is taken back, as if it had not run, and the answer says which rule. A
+//! database may say only later, along with a read or the commit, that an earlier write broke one.
+//! So an attempt that is part of another transaction asks before it starts and before it ends
+//! ([`Transaction::settle`]): then what is broken in between is its own.
+//!
 //! In a workflow (durable.rs) one journal entry holds the answers of all of `f`'s effects,
-//! written once the transaction is in. When the workflow runs again, `f` runs on those.
+//! written once the transaction is in. When the workflow runs again, `f` runs on those. Of an
+//! attempt that was refused it holds the rule, and `f` doesn't run again.
 
 use crate::co::co_await;
 use crate::durable::{Entry, Journal, MAX_RESULT};
 use crate::eval::{Ctl, EffectEvent, Error, JOBS_TABLE, R, READ_OPS, Runtime, Wait, fail, job_entry};
+use crate::rules::{BROKEN, refusal, refused};
 use crate::value::*;
 use shadow_lang::core::effect_of_op;
 use std::cell::RefCell;
@@ -44,10 +52,16 @@ const MOST_MADE: u32 = 1000;
 pub trait Transaction: Send {
     /// A table operation, as `EffectHandler::perform` runs it outside a transaction.
     fn perform(&mut self, op: &str, args: &[Value]) -> Result<Value, Error>;
-    /// Start a part that can be taken back on its own. Parts nest.
-    fn save(&mut self) -> Result<(), Error>;
-    /// End the part started last, taking back what was done in it if `undo`.
-    fn end(&mut self, undo: bool) -> Result<(), Error>;
+    /// Start a part that can be taken back on its own. They are numbered by how deep they are: 1
+    /// is a part of the transaction itself, 2 one of that part.
+    fn save(&mut self, part: usize) -> Result<(), Error>;
+    /// End a part, along with those in it that have not ended, taking back what was done in it if
+    /// `undo`. That also mends a transaction that a write in the part has broken.
+    fn end(&mut self, part: usize, undo: bool) -> Result<(), Error>;
+    /// Wait for what the writes before this did, so that it fails here if one of them breaks a rule.
+    fn settle(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
     fn commit(self: Box<Self>) -> Result<(), Error>;
     /// Take everything back where that may wait (dropping it may not).
     fn rollback(self: Box<Self>) {}
@@ -72,6 +86,15 @@ pub(crate) struct Atomic {
 
 /// What runs in a transaction, as often as it takes.
 type Body<'a> = &'a dyn Fn() -> R<Value>;
+
+/// What starts one, as a workflow's journal knows it.
+const ATOMIC: &str = "Table.atomic";
+const ATTEMPT: &str = "Table.attempt";
+
+/// The rule that a write broke, if that is how it ended.
+fn broken_by(r: &R<Value>) -> Option<serde_json::Value> {
+    if let Err(Ctl::Err(e)) = r { refusal(e) } else { None }
+}
 
 /// What a `Table.atomic` shares with those inside it.
 struct Whole {
@@ -150,13 +173,43 @@ impl Place {
                 Ok(none.insert(rt.handler().clone().begin(whole.tries, row)?))
             }
             Place::Inside(outer, started) => {
+                let part = outer.depth() + 1;
                 let t = outer.open(rt, whole)?;
                 if !*started {
-                    t.save()?;
+                    t.save(part)?;
                     *started = true;
                 }
                 Ok(t)
             }
+        }
+    }
+
+    /// How many parts of the transaction this one is in, itself among them.
+    fn depth(&self) -> usize {
+        match self {
+            Place::Outermost(_) => 0,
+            Place::Inside(outer, _) => outer.depth() + 1,
+        }
+    }
+
+    /// The transaction, if it is open.
+    fn opened(&mut self) -> Option<&mut Box<dyn Transaction>> {
+        match self {
+            Place::Outermost(t) => t.as_mut(),
+            Place::Inside(outer, _) => outer.opened(),
+        }
+    }
+
+    fn settle(&mut self) -> Result<(), Error> {
+        self.opened().map_or(Ok(()), |t| t.settle())
+    }
+
+    /// End the part of whoever asks, if it has started.
+    fn end(&mut self, undo: bool) -> Result<(), Error> {
+        let part = self.depth();
+        match self {
+            Place::Inside(outer, true) => outer.opened().map_or(Ok(()), |t| t.end(part, undo)),
+            _ => Ok(()),
         }
     }
 }
@@ -233,7 +286,7 @@ impl Runtime {
             return fail(
                 "runtime",
                 format!(
-                    "{op} ran inside a transaction (db.atomic), which may run again or not go in at all, and nothing outside the database can be taken back. Do it before or after the transaction, or in a job: one queued inside it (Jobs.enqueue) runs only if it goes in"
+                    "{op} ran inside a transaction (db.atomic or db.attempt), which may run again or not go in at all, and nothing outside the database can be taken back. Do it before or after the transaction, or in a job: one queued inside it (Jobs.enqueue) runs only if it goes in"
                 ),
             );
         }
@@ -249,12 +302,44 @@ impl Runtime {
         // A stopped branch is never dropped in here (task.rs): it ends its transaction first.
         let w = self.set_wait(Wait::Write);
         let r = match (self.transaction(), self.journal().cloned()) {
-            (Some(outer), _) => self.atomic_inside(&outer, &f).map(Value::some),
-            (None, Some(j)) => self.atomic_journaled(&j, &f).map(Value::some),
+            (Some(outer), _) => self.atomic_inside(&outer, &f, false).map(Value::some),
+            (None, Some(j)) => self.atomic_journaled(&j, &self.next_position(), ATOMIC, &f).map(Value::some),
             (None, None) => self.atomic_tries(&f, None, None).0.map_or(Ok(Value::none()), |r| r.map(Value::some)),
         };
         self.set_wait(w);
         r
+    }
+
+    /// `Table.attempt(f)`: Ok with what `f` gave once it is in, or Err with the rule that a write
+    /// broke, and then `f` might as well not have run.
+    pub(crate) fn attempt(&self, args: Vec<Value>) -> R<Value> {
+        let f = args.into_iter().next().unwrap_or_default();
+        let f = || self.apply(&f, vec![]);
+        self.check_stop()?;
+        let w = self.set_wait(Wait::Write);
+        let outer = self.transaction();
+        let journal = outer.as_ref().map_or_else(|| self.journal().cloned(), |a| a.journal());
+        let pos = journal.as_ref().map(|_| self.next_position()).unwrap_or_default();
+        let before = self.start();
+        let r = match (outer, journal) {
+            (Some(outer), _) => match &outer.whole.record {
+                Some(record) => self.attempt_journaled(&outer, record, &pos, &f),
+                None => self.atomic_inside(&outer, &f, true),
+            },
+            (None, Some(j)) => self.atomic_journaled(&j, &pos, ATTEMPT, &f),
+            (None, None) => {
+                let gave_up = || fail("conflict", format!("Table.attempt gave up: others kept changing what it read ({TRIES} tries)"));
+                self.atomic_tries(&f, None, None).0.unwrap_or_else(gave_up)
+            }
+        };
+        self.set_wait(w);
+        match broken_by(&r) {
+            Some(rule) => {
+                self.back_to(&before);
+                Ok(Value::ctor("Err", vec![Value::json(rule)]))
+            }
+            None => r.map(|v| Value::ctor("Ok", vec![v])),
+        }
     }
 
     /// `Table.update(t, k, f)`: leave what the pure function `f` makes of a row in its place.
@@ -326,15 +411,22 @@ impl Runtime {
 
     /// End the outermost transaction: in if `f` gave a value and no operation failed, else back.
     fn finish(&self, a: &Atomic, r: R<Value>) -> R<Value> {
-        let tx = match &mut *a.turn() {
+        let mut tx = match &mut *a.turn() {
             Place::Outermost(t) => t.take(),
             Place::Inside(..) => None,
         };
+        // It ended by itself, but a write before that may have broken a rule, or it has to run again.
+        if r.is_err()
+            && a.sound().is_ok()
+            && let Some(Err(e)) = tx.as_mut().filter(|_| self.may_wait()).map(|t| t.settle())
+        {
+            a.breaks(e);
+        }
         let r = match (a.sound(), r) {
             // `f` went on after a failed operation (in a branch of a Task.race).
             (Err(e), Ok(_)) => Err(Ctl::Err(e)),
-            // Whatever `f` ended with, it has to run again.
-            (Err(e), Err(_)) if e.code == CONFLICT || e.code == TABLE_MADE => Err(Ctl::Err(e)),
+            // Whatever `f` ended with, it has to run again, or would have failed before that.
+            (Err(e), Err(_)) if [CONFLICT, TABLE_MADE, BROKEN].contains(&e.code.as_str()) => Err(Ctl::Err(e)),
             (_, r) => r,
         };
         let r = r.and_then(|v| self.fits_journal(a).map(|_| v));
@@ -363,15 +455,31 @@ impl Runtime {
         Ok(v)
     }
 
-    /// `f` inside another transaction: a part of it.
-    fn atomic_inside(&self, outer: &Rc<Atomic>, f: Body) -> R<Value> {
+    /// Whether there is time left to wait for the database, and somebody who waits for the answer.
+    fn may_wait(&self) -> bool {
+        self.check_time().is_ok() && self.check_stop().is_ok()
+    }
+
+    /// `f` inside another transaction: a part of it. In an `attempt`, a write that breaks a rule
+    /// fails with that, and the other transaction goes on.
+    fn atomic_inside(&self, outer: &Rc<Atomic>, f: Body, attempt: bool) -> R<Value> {
         let before = self.start();
-        let a = Atomic::new(Place::Inside(outer.turn(), false), outer.whole.clone());
-        let r = self.within(&a, f);
-        let ended = a.sound().and_then(|_| match &mut *a.turn() {
-            Place::Inside(outer, true) => outer.open(self, &a.whole)?.end(r.is_err()).map_err(|e| a.breaks(e)),
-            _ => Ok(()),
-        });
+        let mut place = outer.turn();
+        if attempt {
+            outer.sound()?;
+            place.settle().map_err(|e| outer.breaks(e))?;
+        }
+        let a = Atomic::new(Place::Inside(place, false), outer.whole.clone());
+        let mut r = self.within(&a, f);
+        if attempt {
+            if a.sound().is_ok() && self.may_wait() {
+                let _ = a.turn().settle().map_err(|e| a.breaks(e));
+            }
+            if let Some(e) = a.whole.broken.borrow_mut().take_if(|e| e.code == BROKEN) {
+                r = Err(Ctl::Err(e));
+            }
+        }
+        let ended = a.sound().and_then(|_| a.turn().end(r.is_err()).map_err(|e| a.breaks(e)));
         a.events(r.is_err()).into_iter().for_each(|e| outer.event(e));
         let v = match r {
             Ok(v) => v,
@@ -409,39 +517,63 @@ impl Runtime {
 
     /// The outermost transaction of a workflow: run it and journal the answers of its effects,
     /// or run `f` on those if it is in.
-    fn atomic_journaled(&self, j: &Arc<dyn Journal>, f: Body) -> R<Value> {
-        const OP: &str = "Table.atomic";
-        let pos = self.next_position();
-        let had = self.journaled(j.as_ref(), &pos, OP)?;
-        let again = |entries: BTreeMap<String, Entry>| {
-            let record = Record { run: j.clone(), entries: Mutex::new(entries), done: true };
-            self.within(&Atomic::outermost(Some(Arc::new(record)), 0, None), f)
+    fn atomic_journaled(&self, j: &Arc<dyn Journal>, pos: &str, op: &str, f: Body) -> R<Value> {
+        let had = self.journaled(j.as_ref(), pos, op)?;
+        // What came of one that ended, as its entry says.
+        let again = |e: &Entry| {
+            if let Some(rule) = &e.ok {
+                return Some(Err(Ctl::Err(refused(rule))));
+            }
+            let record = Record { run: j.clone(), entries: Mutex::new(e.inside.clone()?), done: true };
+            Some(self.within(&Atomic::outermost(Some(Arc::new(record)), 0, None), f))
         };
-        match &had {
-            Some(Entry { inside: Some(entries), .. }) => return again(entries.clone()),
-            Some(Entry { err: Some((code, text)), attempt, .. }) if *attempt >= j.attempt() => return fail(code, text.clone()),
-            _ => {}
+        if let Some(r) = had.as_ref().and_then(again) {
+            return r;
+        }
+        if let Some(Entry { err: Some((code, text)), attempt, .. }) = &had
+            && *attempt >= j.attempt()
+        {
+            return fail(code, text.clone());
         }
         let before = self.start();
         let (r, record) = self.atomic_tries(f, Some(j), None);
         // The workflow is tried again later, as for any effect that failed.
         let r = r.unwrap_or_else(|| fail("conflict", format!("the transaction gave up: others kept changing what it read ({TRIES} tries)")));
-        let mut e = Entry { op: OP.into(), attempt: j.attempt(), ..Default::default() };
+        let mut e = Entry { op: op.into(), attempt: j.attempt(), ok: broken_by(&r).filter(|_| op == ATTEMPT), ..Default::default() };
         match &r {
+            _ if e.ok.is_some() => {}
             Err(Ctl::Err(err)) if err.code == crate::task::STOPPED => return r,
             Err(Ctl::Err(err)) => e.err = Some((err.code.clone(), err.message())),
             // `f` failed by itself (Fail.fail): it does so again on the same answers.
             _ => e.inside = record.map(|r| r.entries.lock().unwrap().clone()),
         }
-        let stood = j.put(&pos, e.clone(), had.is_some())?;
-        match stood.inside {
-            // Another server ran this position first: its transaction stands.
-            Some(entries) if e.inside.as_ref() != Some(&entries) => {
-                self.back_to(&before);
-                again(entries)
-            }
-            _ => r,
+        let stood = j.put(pos, e.clone(), had.is_some())?;
+        if (&stood.ok, &stood.inside) == (&e.ok, &e.inside) {
+            return r;
         }
+        // Another server ran this position first: its transaction stands.
+        self.back_to(&before);
+        again(&stood).unwrap_or(r)
+    }
+
+    /// `Table.attempt(f)` inside the transaction `outer` of a workflow, whose `record` says of it
+    /// which rule was broken, or only that it went in.
+    fn attempt_journaled(&self, outer: &Rc<Atomic>, record: &Arc<Record>, pos: &str, f: Body) -> R<Value> {
+        let had = self.journaled(record.as_ref(), pos, ATTEMPT)?;
+        if let Some(rule) = had.as_ref().and_then(|e| e.ok.as_ref()) {
+            return Err(Ctl::Err(refused(rule)));
+        }
+        let before = record.entries.lock().unwrap().clone();
+        let r = self.atomic_inside(outer, f, true);
+        if had.is_none() {
+            let ok = broken_by(&r);
+            let mut entries = record.entries.lock().unwrap();
+            if ok.is_some() {
+                *entries = before;
+            }
+            entries.insert(pos.to_string(), Entry { op: ATTEMPT.into(), attempt: record.attempt(), ok, ..Default::default() });
+        }
+        r
     }
 
     /// A transaction whose answers the journal can't keep must not go in.

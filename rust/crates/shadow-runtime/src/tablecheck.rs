@@ -4,7 +4,7 @@
 use crate::eval::Defs;
 use crate::grown::{Rename, Renamed, grown_edges, renamed, renames_missing};
 use crate::handlers::FrozenDefs;
-use crate::rules::check_rules;
+use crate::rules::rules_of;
 use crate::tables::{Edge, find_path, row_tag, table_edges_in};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
@@ -115,7 +115,7 @@ async fn unknown_rules(cb: &Codebase, tables: &BTreeMap<String, Vec<(String, Arc
         return Ok(vec![]);
     }
     let defs: Arc<dyn Defs> = FrozenDefs::of(cb);
-    let wrong = move || with_rules.iter().filter_map(|h| check_rules(&defs, h).err()).map(|e| e.message()).collect();
+    let wrong = move || with_rules.iter().filter_map(|h| rules_of(&defs, h).err()).map(|e| e.message()).collect();
     tokio::task::spawn_blocking(wrong).await.map_err(|e| Box::new(ShadowError::simple("internal", e.to_string())))
 }
 

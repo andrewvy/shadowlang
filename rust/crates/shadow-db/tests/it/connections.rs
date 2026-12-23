@@ -158,7 +158,7 @@ fn a_table_changed_by_another_server() {
         let v2 = ns(&fx.defs);
         let other = SqlTables::open(fx.open(), fx.defs.clone(), "prod", None).unwrap_or_else(|e| panic!("{}", e.message()));
         let entries: IndexMap<String, String> = [("add".to_string(), v2["add"].clone())].into_iter().collect();
-        assert_eq!(other.prepare(&entries, "v2", &[]).unwrap()[0].action, "migrated");
+        assert_eq!(other.prepare(&entries, "v2", &[], &[]).unwrap()[0].action, "migrated");
 
         assert!(show_value(&fx.call(&v1["get"], vec![t("a")])).contains("hits: 0, url: \"https://a\" }"), "{}", fx.engine());
         fx.call(&v1["hit"], vec![t("a")]);
@@ -216,7 +216,7 @@ fn statements_run_together_fail_together() {
         let e = c.run_all(&[add(3, "n", 30), expect(9), add(4, "n", 40)]).unwrap_err();
         assert_eq!(e.why, Why::Unmet, "{e:?}");
         let e = c.run_all(&[add(3, "n", 30), add(1, "n", 11), expect(1)]).unwrap_err();
-        assert_eq!(e.why, Why::Other, "{e:?}");
+        assert!(matches!(e.why, Why::Other | Why::Alike { .. }), "{e:?}");
         assert_eq!(c.run(&select("n", Expr::True)).unwrap().rows.len(), 2, "none of them went in");
 
         // In a transaction, what fails takes back all of it.
