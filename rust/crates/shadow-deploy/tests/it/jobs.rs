@@ -5,7 +5,7 @@ use crate::live::{Live, shown};
 use crate::rules::{reasons, widening};
 use shadow_deploy::env::PromoteOptions;
 use shadow_deploy::records::{EnvRecord, Evidence};
-use shadow_runtime::background::{JobEntry, enqueue};
+use shadow_runtime::background::{Floor, JobEntry, enqueue, put_later, raise_floor};
 use std::sync::Arc;
 
 const APP: &str = r#"
@@ -163,8 +163,11 @@ async fn a_promote_waits_for_jobs_that_would_lack_a_grant() {
     live.edit(CLOSED).await;
     live.edit("fn greet(id: Text): Unit / {Clock, Log} { Log.info(Int.toText(Clock.now())) }").await;
     assert_eq!(live.blocked("live").await, [""; 0], "no job waits");
-    let store = live.envs.cb.store.clone();
-    enqueue(store.as_ref(), "live", &JobEntry { f, arg: "a".into(), at: 0, key: None, enqueued: 0, hole: None }).await.unwrap();
+    // It waits for its time, and the servers have gone past it.
+    let (store, at) = (live.envs.cb.store.clone(), 4_000_000_000_000);
+    enqueue(store.as_ref(), "live", &JobEntry { f, arg: "a".into(), at, key: None, enqueued: 0, hole: None }).await.unwrap();
+    put_later(store.as_ref(), "live", 1, at).await.unwrap();
+    raise_floor(store.as_ref(), "live", Floor { seq: 0, past: 1 }).await.unwrap();
     assert_eq!(
         live.blocked("live").await,
         ["1 queued job calls greet, which needs Clock, Log in this version, and live does not grant that: grant it, let it finish first, or drop it \

@@ -13,7 +13,9 @@
 //!   data/<env>/jobs/head        the last sequence number (compare-and-swap)
 //!   data/<env>/jobs/q/<seq>     the job: function, argument, when (create-only)
 //!   data/<env>/jobs/s/<seq>     its RunState (create-only claim, then CAS)
-//!   data/<env>/jobs/floor       every job at or below it has finished
+//!   data/<env>/jobs/floor       how far the queue is worked off ([`Floor`], compare-and-swap)
+//!   data/<env>/jobs/later/<at>-<seq>  a job that waits for its time, so that the floor can pass it
+//!                               (create-only, removed once it has finished)
 //!   data/<env>/jobs/once/<sha>  a key given to Jobs.enqueueOnce: which job has it (compare-and-swap)
 //! Enqueueing bumps head, then writes the entry. A writer that dies in between
 //! leaves a hole; after HOLE_MS a reader fills it with a create-only hole entry. One that
@@ -51,8 +53,8 @@ pub const JOB_ATTEMPTS: u32 = 5;
 pub const HOLE_MS: i64 = 10_000;
 /// The largest argument a job may carry, as JSON.
 pub const MAX_JOB_ARG: usize = 256 * 1024;
-/// Most jobs a server looks at above the floor in one pass.
-pub const WINDOW: i64 = 2_000;
+/// A job that waits longer than this doesn't hold the floor of the queue down.
+pub const LATER_MS: i64 = 60_000;
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
@@ -250,6 +252,12 @@ pub fn head_key(env: &str) -> String {
 pub fn floor_key(env: &str) -> String {
     format!("{}floor", jobs_dir(env))
 }
+fn later_dir(env: &str) -> String {
+    format!("{}later/", jobs_dir(env))
+}
+fn later_key(env: &str, seq: i64, at: i64) -> String {
+    format!("{}{at:015}-{seq}", later_dir(env))
+}
 pub fn entry_key(env: &str, seq: i64) -> String {
     format!("{}q/{seq}", jobs_dir(env))
 }
@@ -260,7 +268,7 @@ pub fn once_key(env: &str, key: &str) -> String {
     format!("{}once/{}", jobs_dir(env), sha(key))
 }
 
-/// A counter object (`head`, `floor`): its value and etag.
+/// The number in a record that only goes up, such as `head`, and its etag.
 pub async fn counter(store: &dyn ObjectStore, key: &str) -> Result<(i64, Option<String>)> {
     Ok(match store.get(key).await? {
         Some(o) => (serde_json::from_str::<serde_json::Value>(&o.body).ok().and_then(|v| v.get("seq").and_then(|s| s.as_i64())).unwrap_or(0), Some(o.etag)),
@@ -373,19 +381,58 @@ pub async fn fill_hole(store: &dyn ObjectStore, env: &str, seq: i64) -> Result<(
     Ok(())
 }
 
+/// How far the queue is worked off, for a server that begins with it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Floor {
+    /// Every job up to this one has finished.
+    #[serde(default)]
+    pub seq: i64,
+    /// Every job up to this one has finished, or is on the list of those that wait for their time.
+    #[serde(default)]
+    pub past: i64,
+}
+
+/// The floor and its etag.
+pub async fn floor(store: &dyn ObjectStore, env: &str) -> Result<(Floor, Option<String>)> {
+    let Some(o) = store.get(&floor_key(env)).await? else { return Ok((Floor::default(), None)) };
+    let floor: Floor = serde_json::from_str(&o.body).unwrap_or_default();
+    // Older builds have no such list, and write `seq` alone.
+    Ok((Floor { past: floor.past.max(floor.seq), ..floor }, Some(o.etag)))
+}
+
 /// Move the floor up to `to` (never down).
-pub async fn raise_floor(store: &dyn ObjectStore, env: &str, to: i64) -> Result<()> {
+pub async fn raise_floor(store: &dyn ObjectStore, env: &str, to: Floor) -> Result<()> {
     let k = floor_key(env);
     for _ in 0..20 {
-        let (n, etag) = counter(store, &k).await?;
-        if n >= to {
-            return Ok(());
-        }
-        if store.put_if_match(&k, &json!({ "seq": to }).to_string(), etag.as_deref()).await?.is_some() {
+        let (now, etag) = floor(store, env).await?;
+        let next = Floor { seq: now.seq.max(to.seq), past: now.past.max(to.past) };
+        if next == now || store.put_if_match(&k, &serde_json::to_string(&next).unwrap_or_default(), etag.as_deref()).await?.is_some() {
             return Ok(());
         }
     }
     Ok(())
+}
+
+/// Put a job on the list of those that wait for their time.
+pub async fn put_later(store: &dyn ObjectStore, env: &str, seq: i64, at: i64) -> Result<()> {
+    store.put_if_absent(&later_key(env, seq, at), "{}").await?;
+    Ok(())
+}
+
+/// Take a job that has finished off that list.
+pub async fn drop_later(store: &dyn ObjectStore, env: &str, seq: i64, at: i64) -> Result<()> {
+    store.delete(&later_key(env, seq, at)).await?;
+    Ok(())
+}
+
+/// That list: the number of each job, and its time. Some may have finished.
+pub async fn list_later(store: &dyn ObjectStore, env: &str) -> Result<Vec<(i64, i64)>> {
+    let dir = later_dir(env);
+    let read = |k: &String| {
+        let (at, seq) = k.strip_prefix(&dir)?.split_once('-')?;
+        Some((seq.parse().ok()?, at.parse().ok()?))
+    };
+    Ok(store.list(&dir).await?.iter().filter_map(read).collect())
 }
 
 /// A job that has not finished, for tooling and promote's checks.
@@ -396,8 +443,8 @@ pub struct Pending {
     pub state: Option<RunState>,
 }
 
-/// How many queue entries `scan` reads at once (a bucket answers each read after a round trip).
-const SCAN_READS: usize = 32;
+/// How many jobs are read at once (a bucket answers each read after a round trip).
+pub const READS: usize = 32;
 
 /// A queued job's entry and state; None for a missing entry or a hole.
 async fn read_job(store: &dyn ObjectStore, env: &str, seq: i64) -> Result<Option<Pending>> {
@@ -409,9 +456,26 @@ async fn read_job(store: &dyn ObjectStore, env: &str, seq: i64) -> Result<Option
     Ok(Some(Pending { seq, entry, state }))
 }
 
-/// A job below the floor, if it failed.
-async fn read_failed(store: &dyn ObjectStore, env: &str, k: &str, seq: i64) -> Result<Option<Pending>> {
-    if let Some((s, _)) = get_state(store, k).await?
+/// Every job that has not finished, oldest first.
+pub async fn pending(store: &dyn ObjectStore, env: &str) -> Result<Vec<Pending>> {
+    // The floor first: what it has passed by now is on the list.
+    let (floor, _) = floor(store, env).await?;
+    let hk = head_key(env);
+    let ((head, _), later) = futures::try_join!(counter(store, &hk), list_later(store, env))?;
+    let mut seqs: Vec<i64> = later.into_iter().map(|(seq, _)| seq).filter(|seq| *seq <= floor.past).collect();
+    seqs.sort_unstable();
+    seqs.extend(floor.past + 1..=head);
+    let mut out = vec![];
+    for chunk in seqs.chunks(READS) {
+        let jobs = futures::future::try_join_all(chunk.iter().map(|seq| read_job(store, env, *seq))).await?;
+        out.extend(jobs.into_iter().flatten().filter(|p| !p.state.as_ref().is_some_and(RunState::finished_state)));
+    }
+    Ok(out)
+}
+
+/// A job, if it failed.
+async fn read_failed(store: &dyn ObjectStore, env: &str, seq: i64) -> Result<Option<Pending>> {
+    if let Some((s, _)) = get_state(store, &job_state_key(env, seq)).await?
         && s.state == "failed"
         && let Some(entry) = get_entry(store, env, seq).await?
     {
@@ -420,43 +484,22 @@ async fn read_failed(store: &dyn ObjectStore, env: &str, k: &str, seq: i64) -> R
     Ok(None)
 }
 
-/// Every job above the floor that has not finished, and the failed ones, oldest first.
+/// Every job that failed and was neither dropped nor retried, oldest first. It reads the state of
+/// every job there ever was.
+async fn failed(store: &dyn ObjectStore, env: &str) -> Result<Vec<Pending>> {
+    let keys = store.list(&format!("{}s/", jobs_dir(env))).await?;
+    let mut seqs: Vec<i64> = keys.iter().filter_map(|k| k.rsplit('/').next()?.parse().ok()).collect();
+    seqs.sort_unstable();
+    let mut out = vec![];
+    for chunk in seqs.chunks(READS) {
+        out.extend(futures::future::try_join_all(chunk.iter().map(|seq| read_failed(store, env, *seq))).await?.into_iter().flatten());
+    }
+    Ok(out)
+}
+
+/// Every job that has not finished, and the failed ones, oldest first.
 pub async fn scan(store: &dyn ObjectStore, env: &str) -> Result<(Vec<Pending>, Vec<Pending>)> {
-    let (hk, fk) = (head_key(env), floor_key(env));
-    let (head, floor) = futures::try_join!(counter(store, &hk), counter(store, &fk))?;
-    let (head, floor) = (head.0, floor.0);
-    let mut pending = vec![];
-    let mut failed = vec![];
-    let start = (floor + 1).max(head - WINDOW + 1).max(1);
-    // Entries and their states, a few at a time (each is a round trip to a bucket), in order.
-    let seqs: Vec<i64> = (start..=head).collect();
-    for chunk in seqs.chunks(SCAN_READS) {
-        for r in futures::future::join_all(chunk.iter().map(|seq| read_job(store, env, *seq))).await {
-            let Some(p) = r? else { continue };
-            match &p.state {
-                Some(s) if s.state == "failed" => failed.push(p),
-                Some(s) if s.finished_state() => {}
-                _ => pending.push(p),
-            }
-        }
-    }
-    // Failed jobs below the floor stay listed until dropped or retried.
-    let below: Vec<(String, i64)> = store
-        .list(&format!("{}s/", jobs_dir(env)))
-        .await?
-        .into_iter()
-        .filter_map(|k| {
-            let seq = k.rsplit('/').next().unwrap_or("").parse::<i64>().ok()?;
-            (seq < start).then_some((k, seq))
-        })
-        .collect();
-    for chunk in below.chunks(SCAN_READS) {
-        for r in futures::future::join_all(chunk.iter().map(|(k, seq)| read_failed(store, env, k, *seq))).await {
-            failed.extend(r?);
-        }
-    }
-    failed.sort_by_key(|p| p.seq);
-    Ok((pending, failed))
+    futures::try_join!(pending(store, env), failed(store, env))
 }
 
 /// Change a job's state with a compare-and-swap (for `shadow jobs retry|drop`). False if it changed under us.
@@ -549,7 +592,7 @@ pub async fn flow_journal(store: &dyn ObjectStore, env: &str, id: &str) -> Resul
     let prefix = format!("{}j/", run_dir(env, id));
     let keys = store.list(&prefix).await?;
     let mut out = Vec::with_capacity(keys.len());
-    for chunk in keys.chunks(SCAN_READS) {
+    for chunk in keys.chunks(READS) {
         let got = futures::future::join_all(chunk.iter().map(|k| store.get(k))).await;
         for (k, o) in chunk.iter().zip(got) {
             if let Some(o) = o?
