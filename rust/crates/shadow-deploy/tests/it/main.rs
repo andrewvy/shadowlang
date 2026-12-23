@@ -15,6 +15,7 @@ mod lineage;
 mod live;
 mod newer;
 mod platform;
+mod propose;
 mod requests;
 mod rules;
 mod secrets;
