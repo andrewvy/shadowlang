@@ -1,9 +1,8 @@
 //! A change of version says which definitions it lets look inside an opaque type.
 
-use crate::live::Live;
+use crate::live::{Live, shown};
 use shadow_deploy::env::{Environments, PromoteOptions};
 use shadow_deploy::records::{EnvRecord, Evidence, Inside};
-use shadow_deploy::review::format_evidence;
 
 /// The evidence a record was made with.
 async fn evidence(envs: &Environments, r: &EnvRecord) -> Evidence {
@@ -39,7 +38,7 @@ fn hello(): Text { let _ = next(); email.host(email.make(\"a@b.c\")) }",
     .await;
     let e = live.promote().await;
     assert_eq!(e.inside, [Inside { ty: "Email".into(), by: vec!["email.host".into()] }]);
-    assert!(format_evidence(&e).contains("\n  email.host may now look inside the opaque type Email"), "{}", format_evidence(&e));
+    assert!(shown(&e).contains("\n  + email.host may look inside Email\n"), "{}", shown(&e));
 
     // Under other names, they are who could before.
     live.rename(&[("email.host", "email.domain"), ("Email", "Mail")]).await;

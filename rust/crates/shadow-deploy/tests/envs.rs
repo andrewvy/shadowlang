@@ -124,6 +124,11 @@ fn norm(v: &Value) -> Value {
     }
 }
 
+/// What the corpus says of a migration that is missing, and what that says now that optional fields
+/// need none: first what is wrong, and after a full stop the ways out.
+const MISSING: &str = "written as an earlier Todo (#b7faa7078c), and no migration leads from them to Todo (#28f330e021); name the old shape (`shadow rename #b7faa7078c TodoV1`), write `up` and `down` functions between TodoV1 and Todo, and declare";
+const MISSING_NOW: &str = "written as an earlier Todo, and no migration leads from them to the new Todo. With `due` as an `Option`, the rows need none; otherwise name the earlier type (`shadow rename '#b7faa7078c' TodoV1`), write functions from TodoV1 to Todo and back, and declare";
+
 #[tokio::test(flavor = "multi_thread")]
 async fn records_and_evidence_match() {
     shadow_core::hash::set_write_version("sh1").unwrap(); // fixtures recorded with sh1 hashes
@@ -144,13 +149,16 @@ async fn records_and_evidence_match() {
                 continue;
             }
             let (ev, ..) = r.unwrap_or_else(|x| panic!("{what}: {}", x.message()));
-            // Optional fields, renamed fields and labels migrate by themselves since the corpus was written, and this message says so.
-            const NO_MIGRATION: &str = " (new fields that are an `Option`, fields with their old name before them as in `#[was(\"old\")] new: Text`, and other labels need no migration)";
-            let blocked: Vec<_> = ev.blocked.iter().map(|b| b.replace(NO_MIGRATION, "")).collect();
-            assert_eq!(json!(blocked), e["blocked"], "{what}: blocked");
+            let blocked: Vec<_> = e["blocked"].as_array().unwrap().iter().map(|b| b.as_str().unwrap().replace(MISSING, MISSING_NOW)).collect();
+            assert_eq!(ev.blocked, blocked, "{what}: blocked");
             assert_eq!(norm(&evidence_core(&ev)), norm(&e["core"]), "{what}: evidence core");
             assert_eq!(norm(&json!(ev.approval)), norm(&e["approval"]), "{what}: approval");
-            assert_eq!(norm(&json!(ev.tables)), norm(&e["tables"]), "{what}: tables");
+            // Which fields are new or have another type is told since the corpus was written.
+            let mut tables = json!(ev.tables);
+            for t in tables.as_array_mut().into_iter().flatten() {
+                t.as_object_mut().unwrap().retain(|k, _| !["adds", "changes"].contains(&k.as_str()));
+            }
+            assert_eq!(norm(&tables), norm(&e["tables"]), "{what}: tables");
         }
         for p in w["pending"].as_array().unwrap() {
             let (env, id) = (p["env"].as_str().unwrap(), p["id"].as_str().unwrap());

@@ -89,16 +89,16 @@ fn an_edit_can_go_on_to_promote() {
     ok(w, &["init"]);
     std::fs::write(w.join("a.shd"), "fn hi(): Text { \"hi\" }\ntest greets { hi() == \"hi\" }\n").unwrap();
     let out = ok(w, &["edit", "a.shd", "--promote"]);
-    assert!(out.contains("+ hi") && out.contains("tests: 1/1 pass") && out.contains("✓ dev is now "), "{out}");
+    assert!(out.contains("+ hi") && out.contains("✓ dev is now ") && out.ends_with("  1 test passes\n"), "{out}");
     // A failing test keeps the edit and stops the promote.
     std::fs::write(w.join("a.shd"), "fn hi(): Text { \"ho\" }\n").unwrap();
     ok(w, &["env", "create", "prod"]);
     let out = fails(w, &["edit", "a.shd", "--promote=prod"]);
-    assert!(out.contains("~ hi") && out.contains("✗ greets") && !out.contains("prod is now"), "{out}");
+    assert!(out.contains("~ hi") && out.ends_with(" can't go to prod yet\n  ✗ its test fails\n      greets: returned false\n"), "{out}");
 }
 
 #[test]
-fn promote_says_what_changed_and_counts_the_rest() {
+fn promote_says_what_each_route_does_that_it_did_not() {
     let dir = tempfile::tempdir().unwrap();
     let w = dir.path();
     ok(w, &["init", "--no-dev"]);
@@ -110,9 +110,7 @@ fn promote_says_what_changed_and_counts_the_rest() {
     ok(w, &["promote", "prod"]);
     std::fs::write(w.join("b.shd"), "fn page3(_r: Request): Response / {Log} { Log.info(\"three\"); Response.text(200, \"3\") }\n").unwrap();
     let out = ok(w, &["edit", "b.shd", "--promote=prod"]);
-    assert!(out.contains("effects: as before on 13 routes"), "{out}");
-    assert!(out.contains("effects GET /p3: {Log}  (+Log)"), "{out}");
-    assert!(!out.contains("GET /p4"), "{out}");
+    assert!(out.ends_with("\n  + Change page3\n\n  ~ GET /p3  now uses Log\n  no tests\n"), "{out}");
 }
 
 /// Somebody else's edit on main, from no file of this folder.

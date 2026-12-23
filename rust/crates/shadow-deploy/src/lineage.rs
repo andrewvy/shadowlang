@@ -376,6 +376,10 @@ pub struct Shown {
     pub skipped: usize,
 }
 
+/// The changes that going from one version to another brings, and those that it takes back, newest
+/// first.
+pub type Way = (Vec<Said>, Vec<Said>);
+
 /// A branch's changes, newest first, and every environment beside them, by name.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Lined {
@@ -551,9 +555,8 @@ impl Environments {
         Ok(None)
     }
 
-    /// What going from one version to another brings and what it takes back, newest first. None
-    /// when that isn't known.
-    pub async fn way(&self, from: Option<&str>, to: &str) -> Option<(Vec<Said>, Vec<Said>)> {
+    /// What going from one version to another brings and takes back. None when that isn't known.
+    pub async fn way(&self, from: Option<&str>, to: &str) -> Option<Way> {
         if let Some(hub) = self.remote() {
             let from = from.map(|f| format!("&from={}", encode_component(f))).unwrap_or_default();
             let v = hub.ask(&format!("/v1/compare?to={}{from}", encode_component(to))).await.ok()?;

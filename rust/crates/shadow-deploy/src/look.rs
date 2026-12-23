@@ -141,6 +141,37 @@ pub fn cut(s: &str, columns: usize) -> String {
     format!("{}…", out.trim_end())
 }
 
+/// Plain text in lines of at most this many columns, broken between words. What stands between
+/// backticks stays in one piece, for a command that is copied from two lines doesn't run. A piece
+/// that is wider has a line of its own.
+pub fn wrap(s: &str, columns: usize) -> Vec<String> {
+    let mut words: Vec<String> = vec![];
+    let mut open = false;
+    let quotes = |s: &str| s.matches('`').count();
+    let paired = quotes(s) % 2 == 0;
+    for word in s.split(' ') {
+        match words.last_mut() {
+            Some(piece) if open => {
+                piece.push(' ');
+                piece.push_str(word);
+            }
+            _ => words.push(word.into()),
+        }
+        open ^= paired && quotes(word) % 2 == 1;
+    }
+    let mut lines: Vec<String> = vec![];
+    for word in &words {
+        match lines.last_mut() {
+            Some(line) if width(line) + 1 + width(word) <= columns => {
+                line.push(' ');
+                line.push_str(word);
+            }
+            _ => lines.push(word.into()),
+        }
+    }
+    lines
+}
+
 /// As many of these names as fit in this many columns, the first in any case, and how many more
 /// there are: `a, b and 12 more`.
 pub fn fit(names: &[String], room: usize) -> String {
@@ -212,6 +243,19 @@ mod tests {
         assert_eq!((cut("Greet people", 12), cut("Greet people", 8), cut("今日は", 4)), ("Greet people".into(), "Greet p…".into(), "今…".into()));
         let rows = [vec!["\x1b[1ma\x1b[22m".to_string(), String::new(), "x".into()], vec!["bcd".into(), String::new(), "y".into()]];
         assert_eq!(table(&rows), "\x1b[1ma\x1b[22m    x\nbcd  y");
+    }
+
+    #[test]
+    fn long_text_is_broken_between_words() {
+        let lines = |columns: usize| wrap("sends Note.text to https://chat.example", columns);
+        assert_eq!(lines(40), ["sends Note.text to https://chat.example"]);
+        assert_eq!(lines(38), ["sends Note.text to", "https://chat.example"]);
+        assert_eq!(lines(10), ["sends", "Note.text", "to", "https://chat.example"]);
+        assert_eq!(wrap("", 10), [""]);
+        // A command stays in one piece, if need be on a line that a terminal breaks by itself.
+        assert_eq!(wrap("promote it with `--grant 'Clock, Db'`, which", 22), ["promote it with", "`--grant 'Clock, Db'`,", "which"]);
+        assert_eq!(wrap("say `a b c d e f` now", 8), ["say", "`a b c d e f`", "now"]);
+        assert_eq!(wrap("one ` alone is no quote", 9), ["one `", "alone is", "no quote"]);
     }
 
     #[test]

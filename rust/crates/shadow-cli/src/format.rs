@@ -7,10 +7,9 @@ use shadow_codebase::{CbResult, ChangeList, Codebase, EditResult, Held, Move, Pa
 use shadow_core::ast::plain_name;
 use shadow_core::hash::split_hash;
 use shadow_deploy::Trust;
-use shadow_deploy::lineage::Said;
 use shadow_deploy::look::{Look, cut, pad, table, width, widths};
-use shadow_deploy::requests::{number_of, title_of};
-pub use shadow_deploy::review::{format_evidence, format_review};
+use shadow_deploy::requests::title_of;
+pub use shadow_deploy::review::format_review;
 use shadow_deploy::sshsig::parse_public_key;
 use shadow_deploy::util::people;
 use shadow_lang::lint::{From, GROUPS, LINTS, LintConfig, level_of};
@@ -59,20 +58,6 @@ pub async fn format_edit(cb: &mut Codebase, look: &Look, branch: &str, what: &st
         lines.push(format!("  {} hole ?{} in {} has type {}", look.yellow("?"), h.name, h.def, h.ty));
     }
     Ok(lines.join("\n"))
-}
-
-/// What changes say that they do, a line for each of the newest, with the sign of what became of them.
-pub fn titles(look: &Look, sign: char, changes: &[Said]) -> Vec<String> {
-    const SHOWN: usize = 5;
-    // One more is as short as saying so.
-    let shown = if changes.len() > SHOWN + 1 { SHOWN } else { changes.len() };
-    let title = |c: &Said| {
-        let number = number_of(&c.intent).map(|n| format!(" {}", look.dim(n))).unwrap_or_default();
-        let room = look.columns.map_or(usize::MAX, |c| c.saturating_sub(4 + width(&number)));
-        format!("  {}", look.signed(sign, &(cut(&c.title(), room) + &number)))
-    };
-    let more = (changes.len() > shown).then(|| look.dim(&format!("    and {} more", changes.len() - shown)));
-    changes[..shown].iter().map(title).chain(more).collect()
 }
 
 /// The libraries that these add, move or remove, by alias, and how many of its names each changes.

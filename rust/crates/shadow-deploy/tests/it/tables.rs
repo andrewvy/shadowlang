@@ -1,13 +1,11 @@
 //! What a promotion says of the tables of a version, and what a server says of them after it.
 
-use crate::live::Live;
+use crate::live::{Live, shown};
 use serde_json::{Value, json};
 use shadow_codebase::EditRequest;
-use shadow_core::short_hash;
 use shadow_deploy::env::PromoteOptions;
 use shadow_deploy::look::Look;
 use shadow_deploy::records::Evidence;
-use shadow_deploy::review::format_evidence;
 use shadow_deploy::tables::{self, Done};
 use shadow_deploy::util::iso_now;
 use shadow_runtime::tablecheck::sql_state_key;
@@ -50,19 +48,18 @@ fn home(req: Request): Text / {Db<notes>} { "${Table.count(notes)}" }
 
 /// What the review says of the table.
 fn of_notes(e: &Evidence) -> Vec<String> {
-    let all = format_evidence(e);
-    all.lines().skip_while(|l| !l.starts_with("  table notes")).skip(1).take_while(|l| l.starts_with("    ")).map(|l| l.trim().to_string()).collect()
+    shown(e).lines().filter(|l| l.contains(" table") && l.contains("notes")).map(|l| l.trim().to_string()).collect()
 }
 
 #[tokio::test]
 async fn a_review_says_which_rules_a_table_gets_and_loses() {
     let mut live = Live::new(&[("GET /", "home")]).await;
     live.edit(RULES).await;
-    assert_eq!(of_notes(&live.promote().await), [""; 0]);
+    assert_eq!(of_notes(&live.promote().await), ["+ table notes"]);
     live.edit(r#"#[on("unique", [["title"]]), on("index", [["by"], ["title"]])] table notes: Table<Int, Note>"#).await;
-    assert_eq!(of_notes(&live.promote().await), ["rules: +unique on `title`, +index on `by` and `title`"]);
+    assert_eq!(of_notes(&live.promote().await), ["+ table notes: unique on title", "+ table notes: index on by and title"]);
     live.edit(r#"#[on("index", [["title"]]), on("unique", [["title"]])] table notes: Table<Int, Note>"#).await;
-    assert_eq!(of_notes(&live.promote().await), ["rules: +index on `title`, -index on `by` and `title`"]);
+    assert_eq!(of_notes(&live.promote().await), ["+ table notes: index on title", "- table notes: index on by and title"]);
 }
 
 /// Tables that refer to each other. No route uses `members`.
@@ -82,15 +79,14 @@ fn home(req: Request): Text / {Db<notes>} { "${Table.count(notes)}" }
 async fn a_review_says_where_a_reference_leads_and_what_a_delete_does() {
     let mut live = Live::new(&[("GET /", "home")]).await;
     live.edit(REFERENCES).await;
-    assert_eq!(of_notes(&live.promote().await), ["rules: +reference from `by` to members"]);
+    assert_eq!(of_notes(&live.promote().await), ["+ tables members, notes"]);
     live.rename(&[("members", "people")]).await;
     live.edit(r#"#[refers(.by, people, Some("cascade"))] table notes: Table<Int, Note>"#).await;
-    let deletes = "+reference from `by` to people (a delete there deletes the rows here), -reference from `by` to people";
-    assert_eq!(of_notes(&live.promote().await), [format!("rules: {deletes}")]);
+    let deletes = "reference from by to people (a delete there deletes the rows here)";
+    assert_eq!(of_notes(&live.promote().await), [format!("+ table notes: {deletes}"), "- table notes: reference from by to people".into()]);
     live.edit(r#"#[refers(.by, people, Some("clear"))] table notes: Table<Int, Note>"#).await;
-    let clears =
-        "+reference from `by` to people (a delete there empties the field here), -reference from `by` to people (a delete there deletes the rows here)";
-    assert_eq!(of_notes(&live.promote().await), [format!("rules: {clears}")]);
+    let clears = "reference from by to people (a delete there empties the field here)";
+    assert_eq!(of_notes(&live.promote().await), [format!("+ table notes: {clears}"), format!("- table notes: {deletes}")]);
 }
 
 /// Two branches can bring that together, as neither has seen the other's change.
@@ -104,7 +100,7 @@ async fn a_reference_to_a_table_that_is_gone_is_not_promoted() {
     live.envs.cb.edit("less", &less).await.unwrap_or_else(|e| panic!("{}", e.to_json()));
     let r = live.envs.cb.merge("less", "main", "agent:a").await.unwrap_or_else(|e| panic!("{}", e.to_json()));
     assert_eq!(r.todos.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["notes"]);
-    let why = "table notes: it refers to the table members, which this version doesn't have; bring that back, or take the rule away";
+    let why = "table notes: it refers to the table members, which this version doesn't have. Bring that back, or take the rule away";
     assert_eq!(live.blocked("live").await, [why]);
     live.edit("table notes: Table<Int, Note>").await;
     assert_eq!(live.blocked("live").await, [""; 0]);
@@ -126,8 +122,8 @@ async fn a_table_that_only_a_rule_names_is_checked_like_the_others() {
 
     live.edit("type Member = { name: Text, age: Int }").await;
     let blocked = live.blocked("live").await;
-    let why = format!("table members: live holds rows written as an earlier Member ({}), and no migration leads from them to Member", short_hash(&member));
-    assert!(matches!(&blocked[..], [b] if b.starts_with(&why)), "{blocked:?}");
+    let why = "table members: live holds rows written as an earlier Member, and no migration leads from them to the new Member.";
+    assert!(matches!(&blocked[..], [b] if b.starts_with(why)), "{blocked:?}");
     live.edit("type Member = { name: Text, age: Option<Int> }").await;
     let e = live.promote().await;
     assert_eq!(e.tables.iter().flatten().map(|t| t.get("served") != t.get("row")).collect::<Vec<_>>(), [true, false]);
@@ -172,17 +168,17 @@ async fn a_promotion_waits_for_what_a_server_makes_of_the_tables() {
     let since = iso_now();
     let p = live.envs.promote("live", &v2, "agent:a", PromoteOptions::default()).await.unwrap_or_else(|e| panic!("{}", e.to_json()));
     let promoted = || Done { record: &p.record, got: Some(&p.evidence), since: &since };
-    let (on, to) = (Look::default().version(&v1), format!("Note ({})", short_hash(&new)));
+    let on = Look::default().version(&v1);
     let soon = |s: u64| tokio::time::sleep(Duration::from_secs(s));
 
     // Nobody serves it.
-    let to_come = ["table notes: its rows go on to", "table notes: its rules change"];
     let (lines, waits) = told(store, promoted(), async {}).await;
-    assert_eq!(lines, [format!("{} {to} when a server serves this version", to_come[0]), format!("{} when a server serves this version", to_come[1])]);
+    let to_come = ["its rows move to the new Note", "its rules change"];
+    assert_eq!(lines, to_come.map(|what| format!("table notes: {what} when a server serves this version")));
     assert_eq!(waits, [""; 0]);
     // Somebody does.
     let did = json!({ "version": v2, "moved": [{ "table": "notes", "from": old, "to": new, "rows": 2, "kept": 0, "restored": 0 }], "did": [{ "table": "notes", "what": "a unique index on `title` is new" }] });
-    let does = [format!("table notes: 2 rows on to {to}"), "table notes: a unique index on `title` is new".into()];
+    let does = ["table notes: 2 rows moved to the new Note", "table notes: a unique index on `title` is new"].map(String::from);
     let meanwhile = async {
         soon(2).await;
         say(store, &new, did.clone()).await;
