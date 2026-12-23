@@ -990,6 +990,7 @@ pub fn waiting_for(r: &Request, a: &ApprovalState) -> String {
 /// Everything a request's page shows, with the first MAX_NAMES names' whole sources.
 pub async fn view(cb: &mut Codebase, trust: Option<&Trust>, n: u64) -> Result<View> {
     let (mut v, diff) = compared(cb, trust, n, None).await?;
+    confirm(cb, &mut v).await?;
     if let Some(d) = diff {
         let names: Vec<&String> = d.written.iter().chain(&d.follows).collect();
         v.more_names = names.len().saturating_sub(MAX_NAMES);
@@ -1001,7 +1002,8 @@ pub async fn view(cb: &mut Codebase, trust: Option<&Trust>, n: u64) -> Result<Vi
 /// A request as a review opens it: everything about it, and every name it writes, the first
 /// ones with their code (as many as show `room` lines). `view.names` stays empty.
 pub async fn outline(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Option<usize>, room: usize) -> Result<(View, Outline)> {
-    let (v, diff) = compared(cb, trust, n, since).await?;
+    let (mut v, diff) = compared(cb, trust, n, since).await?;
+    confirm(cb, &mut v).await?;
     let o = match diff {
         Some(d) => d.outline(cb, room, None, None).await,
         None => Outline::default(),
@@ -1019,9 +1021,20 @@ pub async fn entries(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Op
     })
 }
 
+/// Look for what `unconfirmed` says, in all of the request's code. Only for a review as a whole:
+/// its parts are asked for one by one, and don't show it.
+pub async fn confirm(cb: &mut Codebase, v: &mut View) -> Result<()> {
+    if v.approval.is_some()
+        && let Some((_, before, ns)) = &v.result
+    {
+        v.unconfirmed = unconfirmed_names(cb, before, ns).await?;
+    }
+    Ok(())
+}
+
 /// A request without its names, and what it changes, compared but not read. `since` compares
 /// with what one of its revisions (1 is the first) would have given instead of with the target:
-/// what changed for someone who read that revision.
+/// what changed for someone who read that revision. `confirm` says what is `unconfirmed`.
 pub async fn compared(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Option<usize>) -> Result<(View, Option<Comparison>)> {
     let (r, _) = need(cb.store.as_ref(), n).await?;
     let comments = comments::read(cb.store.as_ref(), &About::Request(n)).await?;
@@ -1105,9 +1118,6 @@ pub async fn compared(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: O
     let given = if trust.is_some() { approvals(cb.store.as_ref(), n).await? } else { vec![] };
     let open = v.request.state == "open";
     v.approval = if open { approval_state(trust, &v.request, &p.changes, &given, now_ms()) } else { None };
-    if v.approval.is_some() {
-        v.unconfirmed = unconfirmed_names(cb, &p.before, &p.ns).await?;
-    }
     v.blocked = blocked(cb, &v.request, &p).await?.or_else(|| v.approval.as_ref().filter(|a| !a.covered).map(|a| waiting_for(&v.request, a)));
     v.mergeable = open && v.blocked.is_none();
     v.result = open.then_some((p.base, p.before, p.ns));
