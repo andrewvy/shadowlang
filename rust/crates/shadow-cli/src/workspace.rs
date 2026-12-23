@@ -3,6 +3,7 @@
 use serde_json::{Map, Value, json};
 use shadow_codebase::Codebase;
 use shadow_core::error::{DiagParts, Help, ShadowError};
+use shadow_core::log::Log;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_deploy::keys::expand_home;
 use shadow_deploy::{Keyring, Sign, SshKeygenSigner};
@@ -194,12 +195,12 @@ pub fn open_data_store(address: &str) -> R<Arc<dyn ObjectStore>> {
 /// is the store's only writer, so what it has read or written stays true and is answered from
 /// memory (crate shadow-codestore's CoherentStore, as the Hub keeps each project's store). Without
 /// the lease (another server holds it) reads go to the store and writes are refused until it is free.
-pub async fn lease_data_store(store: Arc<dyn ObjectStore>) -> Arc<shadow_codestore::coherent::CoherentStore> {
-    let log: shadow_codestore::service::Log = Arc::new(|m: &str| eprintln!("data: {m}"));
+pub async fn lease_data_store(store: Arc<dyn ObjectStore>, log: &Log) -> Arc<shadow_codestore::coherent::CoherentStore> {
     let id = env_var("FLY_MACHINE_ID").filter(|x| !x.is_empty());
-    let c = shadow_codestore::coherent::CoherentStore::new(store, shadow_codestore::coherent::CoherentOptions { id, log: Some(log), ..Default::default() });
+    let o = shadow_codestore::coherent::CoherentOptions { id, log: Some(log.clone()), ..Default::default() };
+    let c = shadow_codestore::coherent::CoherentStore::new(store, o);
     if !c.start().await {
-        eprintln!("data: another server holds the data store's lease: reads go to the store, writes wait until it is free");
+        log.warn("another server holds the data store's lease: reads go to the store, writes wait until it is free");
     }
     c
 }

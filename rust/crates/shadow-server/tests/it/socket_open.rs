@@ -4,6 +4,7 @@
 use futures::{SinkExt, StreamExt};
 use indexmap::IndexMap;
 use shadow_codebase::{Codebase, EditRequest};
+use shadow_core::log::Log;
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_server::{ServeOptions, Server, serve};
@@ -88,7 +89,7 @@ async fn setup() -> (Server, Logs, Environments, tempfile::TempDir) {
     let logs: Logs = Arc::new(Mutex::new(vec![]));
     let l2 = logs.clone();
     let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 60_000, ..Default::default() };
-    let srv = serve(Codebase::new(store), server_envs, "prod", opts, Arc::new(move |m: &str| l2.lock().unwrap().push(m.to_string()))).await.unwrap();
+    let srv = serve(Codebase::new(store), server_envs, "prod", opts, Log::new(move |line| l2.lock().unwrap().push(line.said()))).await.unwrap();
     (srv, logs, envs, dir)
 }
 

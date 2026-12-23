@@ -68,10 +68,10 @@ impl Record {
             let next = RunState { lease: now_ms() + LEASE_MS, ..self.claimed.clone() };
             match self.write(&mut etag, &next).await {
                 Ok(true) => wait = third,
-                Ok(false) => return (self.log)(&format!("lost the claim on {} while it ran; another server may run it again", self.key)),
+                Ok(false) => return self.log.warn(format!("lost the claim on {} while it ran; another server may run it again", self.key)),
                 Err(e) => {
                     if wait == third {
-                        (self.log)(&format!("renewing the claim on {} failed, so it is tried again: {e}", self.key));
+                        self.log.warn(format!("renewing the claim on {} failed, so it is tried again: {e}", self.key));
                     }
                     wait = ASK_AGAIN;
                 }
@@ -110,13 +110,13 @@ impl Claim {
             let e = match r.write(&mut etag, next).await {
                 Ok(true) => return true,
                 Ok(false) => {
-                    (r.log)(&format!("{what} ended, but its claim had moved on; how it went was not recorded"));
+                    r.log.warn(format!("{what} ended, but its claim had moved on; how it went was not recorded"));
                     return false;
                 }
                 Err(e) => e,
             };
             if !told {
-                (r.log)(&format!("recording how {what} went failed, so it is tried again: {e}"));
+                r.log.warn(format!("recording how {what} went failed, so it is tried again: {e}"));
                 told = true;
             }
             // It may have gone in all the same. If not, and the store answers, it is this that it refuses.
@@ -126,7 +126,7 @@ impl Claim {
                 Err(_) => refused = 0,
             }
             if refused == REFUSALS {
-                (r.log)(&format!("how {what} went was not recorded: {e}"));
+                r.log.error(format!("how {what} went was not recorded: {e}"));
                 return false;
             }
             if !waited(&mut self.stop).await {
@@ -238,7 +238,7 @@ mod tests {
             let logs = Arc::new(Sync::new(vec![]));
             let to = logs.clone();
             let (stop, stops) = watch::channel(false);
-            let log: Log = Arc::new(move |m: &str| to.lock().unwrap().push(m.into()));
+            let log = Log::new(move |line| to.lock().unwrap().push(line.said()));
             let claim = Claim::hold(store.clone(), KEY.into(), etag, claimed.clone(), log, stops);
             (Fx { store, claimed, logs, stop }, claim)
         }

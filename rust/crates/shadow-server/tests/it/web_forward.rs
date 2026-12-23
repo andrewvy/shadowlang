@@ -4,6 +4,7 @@
 //! Response.withoutCookie); hop-by-hop headers and the host never pass.
 
 use crate::web;
+use shadow_core::log::Log;
 
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_deploy::Keyring;
@@ -91,7 +92,7 @@ async fn a_request_is_forwarded_as_it_is_to_the_granted_origin() {
     f.envs.promote("prod", &f.ns, "human:morgan", PromoteOptions::default()).await.unwrap();
     let server_envs =
         Environments::new(Codebase::new(f.store.clone()), Keyring::new(f.dir.path().join("server-keys"), f.store.clone()).unwrap(), EnvOptions::default());
-    let srv = serve(Codebase::new(f.store.clone()), server_envs, "prod", web::local(), Arc::new(|_: &str| {})).await.unwrap();
+    let srv = serve(Codebase::new(f.store.clone()), server_envs, "prod", web::local(), Log::none()).await.unwrap();
     let base = format!("http://{}", srv.addr);
     let c = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
 
@@ -152,7 +153,7 @@ async fn the_program_strips_what_the_origin_must_not_see() {
     f.envs.promote("prod", &f.ns, "human:morgan", PromoteOptions::default()).await.unwrap();
     let server_envs =
         Environments::new(Codebase::new(f.store.clone()), Keyring::new(f.dir.path().join("server-keys"), f.store.clone()).unwrap(), EnvOptions::default());
-    let srv = serve(Codebase::new(f.store.clone()), server_envs, "prod", web::local(), Arc::new(|_: &str| {})).await.unwrap();
+    let srv = serve(Codebase::new(f.store.clone()), server_envs, "prod", web::local(), Log::none()).await.unwrap();
     let base = format!("http://{}", srv.addr);
     let c = reqwest::Client::new();
     let text = c

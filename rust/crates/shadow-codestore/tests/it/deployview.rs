@@ -2,6 +2,7 @@
 //! the Hub's web pages show, and what people say about a promotion.
 
 use crate::common;
+use shadow_core::log::Log;
 
 use common::{FakePasskey, api, tmp};
 use serde_json::{Map, Value, json};
@@ -63,7 +64,7 @@ async fn post(base: &str, p: &str, k: &str, body: Value) -> Value {
 }
 
 async fn start(dir: PathBuf) -> Served {
-    serve_store(ServeStoreOptions { dir, port: 0, log: Some(Arc::new(|_: &str| {})), ..Default::default() }).await.unwrap()
+    serve_store(ServeStoreOptions { dir, port: 0, log: Some(Log::none()), ..Default::default() }).await.unwrap()
 }
 
 fn store(s: &Served, token: &str) -> Arc<HttpStore> {

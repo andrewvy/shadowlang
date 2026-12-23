@@ -58,7 +58,7 @@ struct Heard(Arc<Mutex<Vec<String>>>);
 impl Heard {
     fn log(&self) -> Log {
         let heard = self.0.clone();
-        Arc::new(move |line: &str| heard.lock().unwrap().push(line.into()))
+        Log::new(move |line| heard.lock().unwrap().push(line.said()))
     }
 
     /// What it says below the first line of the entry on the failure of `what`.

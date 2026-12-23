@@ -78,7 +78,7 @@ impl Behind {
         let now = now_ms();
         if now - self.said.load(Ordering::Relaxed) >= SAYS_EVERY_MS {
             self.said.store(now, Ordering::Relaxed);
-            log(&format!("storage: {e}"));
+            log.error(format!("storage: {e}"));
         }
         Err(StoreError::Store(NO_ANSWER.into()))
     }
@@ -151,7 +151,7 @@ mod tests {
     async fn the_log_gets_one_reason_for_many_failures_until_the_bucket_answers() {
         let log = Arc::new(Mutex::new(vec![]));
         let l = log.clone();
-        let b = Behind::servers(bucket(), Arc::new(move |m: &str| l.lock().unwrap().push(m.to_string())));
+        let b = Behind::servers(bucket(), Log::new(move |line| l.lock().unwrap().push(line.said())));
         for _ in 0..2 {
             for r in b.get_bodies(&vec!["..".to_string(); 100]).await {
                 assert_eq!(r, Err(StoreError::Store(NO_ANSWER.into())));
@@ -163,7 +163,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_answer_ends_with_the_first_read_that_fails() {
-        let b = &Behind::servers(bucket(), Arc::new(|_: &str| {}));
+        let b = &Behind::servers(bucket(), Log::none());
         // It passes over what it can't read.
         let could_read = async |keys: &[&str]| {
             let mut read = vec![];

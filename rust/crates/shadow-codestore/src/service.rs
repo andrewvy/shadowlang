@@ -45,7 +45,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 pub type Body = BoxBody<Bytes, Infallible>;
-pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
+pub use shadow_core::log::Log;
 pub(crate) type Fail = Box<ShadowError>;
 pub(crate) type R<T> = std::result::Result<T, Fail>;
 
@@ -356,7 +356,7 @@ fn machine_principal(t: &TokenRecord) -> bool {
 impl ProjectService {
     /// The service for one store. `base()` is the address its pages and links live at.
     pub async fn new(o: ServeStoreOptions, base: Arc<dyn Fn() -> String + Send + Sync>) -> R<Arc<ProjectService>> {
-        let log: Log = o.log.clone().unwrap_or_else(|| Arc::new(|m: &str| eprintln!("{m}")));
+        let log = o.log.clone().unwrap_or_else(Log::stderr);
         std::fs::create_dir_all(&o.dir).map_err(|e| err("io", format!("could not make {}: {e}", o.dir.display())))?;
         let mut cfg = load_server_config(&o.dir)?;
         if o.trust_root.is_some() {
@@ -390,7 +390,7 @@ impl ProjectService {
         let per_env: HashMap<String, Arc<dyn ObjectStore>> = o.env_objects.iter().map(|(e, b)| (e.clone(), remembered(b.clone()))).collect();
         for c in &leases {
             if !c.start().await {
-                log("standing by: another hub holds a bucket lease. Reads are served; writes wait until it is free");
+                log.warn("standing by: another hub holds a bucket lease. Reads are served; writes wait until it is free");
             }
         }
         let objects_base: Arc<dyn ObjectStore> = match shared {
@@ -411,14 +411,14 @@ impl ProjectService {
             if leases.iter().all(|c| c.leader()) {
                 match packs.enable().await {
                     Ok(Some(r)) => {
-                        log(&format!("store is now format 2: packed {} into {}", counted(r.objects, "object"), r.pack.as_deref().unwrap_or("no pack")))
+                        log.info(format!("store is now format 2: packed {} into {}", counted(r.objects, "object"), r.pack.as_deref().unwrap_or("no pack")))
                     }
                     Ok(None) => {}
                     // Clients keep writing loose objects; the next start tries again.
-                    Err(e) => log(&format!("could not make the store format 2, serving loose objects: {e}")),
+                    Err(e) => log.warn(format!("could not make the store format 2, serving loose objects: {e}")),
                 }
             } else {
-                log("packs: another hub holds the bucket lease, so it makes the store format 2");
+                log.info("packs: another hub holds the bucket lease, so it makes the store format 2");
             }
         }
         let code_view = packs.store();
@@ -428,8 +428,8 @@ impl ProjectService {
         for (env, b) in &per_env {
             let k = format!("refs/env/{env}");
             if objects_base.get(&k).await.ok().flatten().is_some() && b.get(&k).await.ok().flatten().is_none() {
-                log(&format!(
-                    "warning: {env} has its own bucket now, but its records are still in the shared one. Copy data/{env}/, refs/env/{env}, pending/{env}/, approvals/{env}/ and outbox/{env}/ across before using it"
+                log.warn(format!(
+                    "{env} has its own bucket now, but its records are still in the shared one. Copy data/{env}/, refs/env/{env}, pending/{env}/, approvals/{env}/ and outbox/{env}/ across before using it"
                 ));
             }
         }
@@ -447,8 +447,8 @@ impl ProjectService {
         let on_pin: crate::guard::OnPin = Arc::new(move |root: &str| {
             let saved = load_server_config(&dir).and_then(|c| save_server_config(&dir, &ServerConfig { trust_root: Some(root.into()), ..c }));
             match saved {
-                Ok(()) => log2(&format!("pinned trust root {root}")),
-                Err(e) => log2(&format!("pinned trust root {root}, until this restarts: {}", e.message())),
+                Ok(()) => log2.info(format!("pinned trust root {root}")),
+                Err(e) => log2.warn(format!("pinned trust root {root}, until this restarts: {}", e.message())),
             }
         });
         // The hub key signs every environment record written here; servers check it.
@@ -458,8 +458,8 @@ impl ProjectService {
         let next_hub = load_next_hub_key(&o.dir)?.map(Arc::new);
         let (dir, log3) = (o.dir.clone(), log.clone());
         let on_hub_key: crate::guard::OnPin = Arc::new(move |public: &str| match adopt_next_hub_key(&dir) {
-            Ok(()) => log3(&format!("hub key is now {public}: the trust log names it")),
-            Err(e) => log3(&format!("warning: moved to hub key {public}, but could not keep it: {}", e.message())),
+            Ok(()) => log3.info(format!("hub key is now {public}: the trust log names it")),
+            Err(e) => log3.error(format!("moved to hub key {public}, but could not keep it: {}", e.message())),
         });
         let state_file = Some(o.dir.join("hub-state.json"));
         let gopts = GuardOptions {
@@ -480,17 +480,17 @@ impl ProjectService {
         // Only on the first start: later, an unsigned record can only have come from outside.
         if hub.created {
             match guarded.adopt_records().await {
-                Ok(a) if !a.is_empty() => log(&format!("signed {} with the hub key: {}", counted(a.len(), "existing environment record"), a.join(", "))),
+                Ok(a) if !a.is_empty() => log.info(format!("signed {} with the hub key: {}", counted(a.len(), "existing environment record"), a.join(", "))),
                 Ok(_) => {}
-                Err(e) => log(&format!("could not sign existing environment records yet: {e}")),
+                Err(e) => log.warn(format!("could not sign existing environment records yet: {e}")),
             }
         }
         // A move to the next key that the trust log already names (made on another machine, or
         // before a restart) takes effect now, before anything is served.
         match guarded.settle_hub_key().await {
-            Ok(a) if !a.is_empty() => log(&format!("signed {} with the new hub key: {}", counted(a.len(), "environment record"), a.join(", "))),
+            Ok(a) if !a.is_empty() => log.info(format!("signed {} with the new hub key: {}", counted(a.len(), "environment record"), a.join(", "))),
             Ok(_) => {}
-            Err(e) => log(&format!("could not move to the next hub key yet: {e}")),
+            Err(e) => log.warn(format!("could not move to the next hub key yet: {e}")),
         }
         let gstore: Arc<dyn ObjectStore> = guarded.clone();
         let mut cb = Codebase::new(gstore.clone());
@@ -551,14 +551,14 @@ impl ProjectService {
         // copies an upgrade left, folded packs), so a client holding an older index still reads.
         if self.o.packs {
             match self.packs.repack(24 * 3_600_000).await {
-                Ok(r) if r.packs_deleted + r.loose_deleted > 0 => (self.log)(&format!(
+                Ok(r) if r.packs_deleted + r.loose_deleted > 0 => self.log.info(format!(
                     "repack: {} in one pack; deleted {} and {}",
                     counted(r.objects, "object"),
                     counted(r.packs_deleted, "pack"),
                     counted(r.loose_deleted, "loose object")
                 )),
                 Ok(_) => {}
-                Err(e) => (self.log)(&format!("repack failed: {e}")),
+                Err(e) => self.log.warn(format!("repack failed: {e}")),
             }
         }
         let mut envs = self.envs.lock().await;
@@ -567,10 +567,10 @@ impl ProjectService {
                 Ok(r) => {
                     let n: usize = r.topics.iter().map(|t| t.removed).sum();
                     if n > 0 || !r.files.removed.is_empty() {
-                        (self.log)(&format!("gc {env}: removed {} and {}", counted(n, "old event"), counted(r.files.removed.len(), "file")));
+                        self.log.info(format!("gc {env}: removed {} and {}", counted(n, "old event"), counted(r.files.removed.len(), "file")));
                     }
                 }
-                Err(e) => (self.log)(&format!("gc {env} failed: {}", e.message())),
+                Err(e) => self.log.warn(format!("gc {env} failed: {}", e.message())),
             }
         }
     }
@@ -673,7 +673,7 @@ impl ProjectService {
     }
 
     pub(crate) fn say(&self, m: &str) {
-        (self.log)(m)
+        self.log.info(m)
     }
 
     fn store_for(&self, tok: &TokenRecord) -> &Arc<GuardedStore> {
@@ -931,7 +931,7 @@ impl ProjectService {
             return Ok(match self.packs.accept(body.to_bytes().to_vec(), allow).await {
                 Ok(a) => {
                     if a.written > 0 {
-                        (self.log)(&format!("{who} wrote {} in pack {}", counted(a.written, "object"), a.pack.as_deref().unwrap_or("-")));
+                        self.log.info(format!("{who} wrote {} in pack {}", counted(a.written, "object"), a.pack.as_deref().unwrap_or("-")));
                     }
                     json_res(200, &serde_json::to_value(a).map_err(|e| err("internal", e.to_string()))?)
                 }
@@ -1028,7 +1028,7 @@ impl ProjectService {
         if op == "delete" {
             let who = tok.responsible().to_string();
             let rec = envs.remove(env, &who, truthy(&b["force"])).await?;
-            (self.log)(&format!("{who} deleted environment {env} (its record {})", rec.seq));
+            self.log.info(format!("{who} deleted environment {env} (its record {})", rec.seq));
             return Ok(json_res(200, &json!({ "record": rec.to_value() })));
         }
         // The record names the token's principal, or the agent at work in that person's terminal. An
@@ -2023,7 +2023,7 @@ impl Served {
 
 /// A Hub serving one store: the store at <dir>/objects (or a bucket), its tokens and pages at the root.
 pub async fn serve_store(mut o: ServeStoreOptions) -> R<Served> {
-    let log = o.log.get_or_insert_with(|| Arc::new(|m: &str| eprintln!("{m}"))).clone();
+    let log = o.log.get_or_insert_with(Log::stderr).clone();
     o.objects = o.objects.map(|b| Behind::servers(b, log.clone()));
     o.env_objects = o.env_objects.into_iter().map(|(env, b)| (env, Behind::servers(b, log.clone()))).collect();
     let public = Arc::new(Mutex::new(o.public_url.clone().unwrap_or_else(|| "http://localhost".into())));

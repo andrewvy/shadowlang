@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use indexmap::IndexMap;
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_core::StoredObject;
+use shadow_core::log::Log;
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_runtime::background as bg;
@@ -230,9 +231,8 @@ async fn setup_on(n: usize, store: Arc<dyn ObjectStore>, served: Arc<dyn ObjectS
         let l2 = logs.clone();
         let master_key = Some(shadow_runtime::seal::MasterKey::fixed([7; 32]));
         let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 100, background_ms: 40, master_key, ..Default::default() };
-        servers.push(
-            serve(Codebase::new(served.clone()), server_envs, "prod", opts, Arc::new(move |m: &str| l2.lock().unwrap().push(m.to_string()))).await.unwrap(),
-        );
+        servers
+            .push(serve(Codebase::new(served.clone()), server_envs, "prod", opts, Log::new(move |line| l2.lock().unwrap().push(line.said()))).await.unwrap());
     }
     Fx { api, store, envs, servers, logs, _dir: dir }
 }

@@ -18,6 +18,7 @@ use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
 use serde_json::json;
 use shadow_core::StoredObject;
+use shadow_core::log::{Level, Line, Log};
 use shadow_store::PUT_MANY_IN_FLIGHT;
 use shadow_store::recent::{Recent, number};
 use shadow_store::{ObjectStore, StoreError, StoreInfo};
@@ -35,7 +36,7 @@ pub struct CoherentOptions {
     pub renew_ms: u64,
     /// Who holds the lease, as other machines see it.
     pub id: Option<String>,
-    pub log: Option<crate::service::Log>,
+    pub log: Option<Log>,
     pub now: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
 }
 
@@ -124,9 +125,9 @@ impl CoherentStore {
         self.opts.now.as_ref().map(|f| f()).unwrap_or_else(shadow_deploy::util::now_ms)
     }
 
-    fn log(&self, m: &str) {
+    fn log(&self, level: Level, message: impl Into<String>) {
         if let Some(l) = &self.opts.log {
-            l(m);
+            l.write(Line::new(level, message));
         }
     }
 
@@ -209,7 +210,7 @@ impl CoherentStore {
             // first, and a bucket with copies in several places may have looked at an old one.
             None => match self.inner.get(LEASE_KEY).await? {
                 Some(l) if self.wrote(&l.body) => {
-                    self.log("the bucket refused to renew the lease, but nobody else has it");
+                    self.log(Level::Warn, "the bucket refused to renew the lease, but nobody else has it");
                     let until = serde_json::from_str::<serde_json::Value>(&l.body).ok().and_then(|l| l["until"].as_i64());
                     (l.etag, until.unwrap_or(0))
                 }
@@ -219,7 +220,7 @@ impl CoherentStore {
         let was_held = held_etag.is_some();
         if !was_held {
             self.clear(); // whatever was remembered from before may be stale
-            self.log(&format!("holding the bucket lease as {}", self.id));
+            self.log(Level::Info, format!("holding the bucket lease as {}", self.id));
         }
         self.hold(&tag, until);
         Ok(self.leader())
@@ -233,7 +234,7 @@ impl CoherentStore {
     fn lose(&self, why: &str) -> bool {
         let had = self.mem.lock().unwrap().held.take().is_some();
         if had {
-            self.log(&format!("gave up the bucket lease: {why}"));
+            self.log(Level::Warn, format!("gave up the bucket lease: {why}"));
         }
         self.clear();
         false

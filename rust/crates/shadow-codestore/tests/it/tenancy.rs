@@ -5,6 +5,7 @@
 
 use crate::common;
 use crate::door;
+use shadow_core::log::Log;
 
 use common::{get, post, tmp};
 use door::{Door, Shared};
@@ -29,8 +30,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-fn quiet() -> Option<shadow_codestore::control::LogFn> {
-    Some(Arc::new(|_: &str| {}))
+fn quiet() -> Option<Log> {
+    Some(Log::none())
 }
 
 fn routes() -> IndexMap<String, String> {
@@ -495,7 +496,7 @@ async fn a_server_whose_storage_fails_says_that_and_only_its_log_says_why() {
     let l = log.clone();
     let o = HubOptions {
         objects: Some(bucket.clone()),
-        log: Some(Arc::new(move |m: &str| l.lock().unwrap().push(m.to_string()))),
+        log: Some(Log::new(move |line| l.lock().unwrap().push(line.said()))),
         max_loaded: Some(1),
         ..Default::default()
     };

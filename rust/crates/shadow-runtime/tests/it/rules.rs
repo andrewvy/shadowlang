@@ -99,17 +99,20 @@ type At = {{ id: Int }}
 fn put(id: Int): Text / {{Db}} {{ Table.put(people, id, ann()); "added" }}
 fn plain(at: Path<At>): Text / {{Db}} {{ put(at.value.id) }}
 fn streamed(at: Path<At>): Response / {{Db}} {{ Response.stream(200, "text/plain", fn() => Stream.write(put(at.value.id))) }}
-fn app(): Router {{ Router.routes([Route.put("/people/:id", plain), Route.put("/streamed/:id", streamed)]) }}
+fn app(): Router {{ Router.layer(Router.routes([Route.put("/people/:id", plain), Route.put("/streamed/:id", streamed)]), Layer.requestId) }}
 fn asked(paths: List<Text>): List<Text> / {{Db, Test}} {{
   List.map(paths, fn(path) => {{ let r = Router.handle(app(), Request.put(path)); "${{Response.status(r)}} ${{Response.body(r)}}" }})
 }}
 fn twice(): Bool / {{Db, Test}} {{
   asked(["/people/1", "/people/2"]) == ["200 added", "409 " ++ """{{"error":{{"code":"conflict","message":"there is already one with the same email"}}}}"""]
 }}
+fn ids(): List<Option<Text>> / {{Db, Test}} {{
+  List.map(["/people/1", "/people/2"], fn(path) => Response.header(Router.handle(app(), Request.put(path)), "x-request-id"))
+}}
 fn tooLate(): List<Text> / {{Db, Test}} {{ asked(["/streamed/1", "/streamed/2"]) }}
 "#
     );
-    check(src, &[("twice", "true")]);
+    check(src, &[("twice", "true"), ("ids", r#"[Some("req-1"), Some("req-2")]"#)]);
     check_stops(src, &[("tooLate", "the table people already has a row with the same `email`")]);
 }
 

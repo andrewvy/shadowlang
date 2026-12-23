@@ -5,6 +5,7 @@ use crate::common::asking;
 use serde_json::{Value, json};
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
+use shadow_core::log::Log;
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{Environments, PromoteOptions};
 use shadow_deploy::requests::{Comment, Request};
@@ -27,9 +28,7 @@ struct World {
 async fn world() -> World {
     let dir = tmp();
     let bucket: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
-    let svc = serve_store(ServeStoreOptions { dir: dir.clone(), port: 0, objects: Some(bucket), log: Some(Arc::new(|_: &str| {})), ..Default::default() })
-        .await
-        .unwrap();
+    let svc = serve_store(ServeStoreOptions { dir: dir.clone(), port: 0, objects: Some(bucket), log: Some(Log::none()), ..Default::default() }).await.unwrap();
     let writer = add_token(&dir, "agent:a", &["write".into()], None).unwrap();
     // Ada writes main (an agent's token writes only an agent's changes), then the agent works.
     let ada = add_token(&dir, "human:ada", &["write".into()], None).unwrap();

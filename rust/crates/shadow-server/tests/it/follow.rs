@@ -189,7 +189,7 @@ async fn the_log_says_which_pictures_are_left_out() {
     let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
     let heard = Arc::new(Mutex::new(Vec::<String>::new()));
     let log = heard.clone();
-    let log: Log = Arc::new(move |l: &str| log.lock().unwrap().push(l.to_string()));
+    let log = Log::new(move |line| log.lock().unwrap().push(line.said()));
     let opts = ServeOptions { explain: true, follow: true, ..web::local() };
     let (srv, dir) = web::serve_app_heard(store.clone(), APP, ROUTES, &["Db"], opts, log).await;
     for path in ["/", "/live"] {

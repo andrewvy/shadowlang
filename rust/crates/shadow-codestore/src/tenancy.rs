@@ -143,8 +143,7 @@ pub fn open_control(dir: &Path, objects: Option<Arc<dyn ObjectStore>>, master_ke
             return Ok(k.clone());
         }
         let vars: HashMap<String, String> = std::env::vars().collect();
-        let lf = l.clone();
-        let k = load_master_key(&d, &vars, lf.as_ref().map(|f| f.as_ref() as &dyn Fn(&str)))?;
+        let k = load_master_key(&d, &vars, l.as_ref())?;
         *m = Some(k.clone());
         Ok(k)
     });
@@ -714,7 +713,7 @@ impl StoreHost {
         }
         // Tell other machines to drop what they cached of the files removed above.
         h.ctl.remove(&tokens_key, true).await?;
-        (h.log)(&format!("deleted the store of project {id} ({deleted} objects)"));
+        h.log.info(format!("deleted the store of project {id} ({deleted} objects)"));
         Ok(deleted)
     }
 
@@ -745,7 +744,7 @@ impl StoreHost {
         }
         // Tell other machines to drop what they cached of the files removed above.
         h.ctl.remove(&format!("registries/{id}/files"), true).await?;
-        (h.log)(&format!("deleted the library registry of org {org} ({deleted} objects)"));
+        h.log.info(format!("deleted the library registry of org {org} ({deleted} objects)"));
         Ok(deleted)
     }
 
@@ -773,7 +772,7 @@ pub(crate) const PUBLISH: &str = "publish:";
 /// The store service's state: control state, running services and their timers. Accounts and
 /// organizations are another program's (such as Shadow Hub).
 async fn open_hub(o: &HubOptions) -> R<(Arc<Hub>, Arc<Control>, Log)> {
-    let log: Log = o.log.clone().unwrap_or_else(|| Arc::new(|m: &str| eprintln!("{m}")));
+    let log = o.log.clone().unwrap_or_else(Log::stderr);
     let o = HubOptions { objects: o.objects.clone().map(|b| Behind::servers(b, log.clone())), ..o.clone() };
     std::fs::create_dir_all(&o.dir).map_err(|e| err("io", format!("{}: {e}", o.dir.display())))?;
     let machine_id =
@@ -807,8 +806,7 @@ async fn open_hub(o: &HubOptions) -> R<(Arc<Hub>, Arc<Control>, Log)> {
             return Ok(k.clone());
         }
         let vars: HashMap<String, String> = std::env::vars().collect();
-        let lf = l2.clone();
-        let k = load_master_key(&d, &vars, Some(&*lf as &dyn Fn(&str)))?;
+        let k = load_master_key(&d, &vars, Some(&l2))?;
         *m = Some(k.clone());
         Ok(k)
     });
@@ -899,7 +897,7 @@ impl Hub {
                 t.tick().await;
                 let Some(h) = me.upgrade() else { break };
                 if let Err(e) = h.meter.flush().await {
-                    (h.log)(&format!("usage: {}", e.message()));
+                    h.log.warn(format!("usage: {}", e.message()));
                 }
             }
         }));
@@ -910,7 +908,7 @@ impl Hub {
             t.abort();
         }
         if let Err(e) = self.meter.flush().await {
-            (self.log)(&format!("usage: {}", e.message()));
+            self.log.warn(format!("usage: {}", e.message()));
         }
         // A request still open here must not start a store again once it has stopped: that would take
         // its lease back, and no other machine could serve it until the lease ran out.
@@ -1018,7 +1016,7 @@ impl Hub {
     /// [Hub::push] what has changed. Whether this machine still serves the project.
     async fn save(&self, r: &Running) -> bool {
         self.push(r, false).await.unwrap_or_else(|e| {
-            (self.log)(&format!("{}: could not save its files: {}", r.sid, e.message()));
+            self.log.error(format!("{}: could not save its files: {}", r.sid, e.message()));
             true
         })
     }
@@ -1046,7 +1044,7 @@ impl Hub {
         let body = serde_json::to_string(&sealed_files(&self.ctl, &r.files_key, &all)?).unwrap_or_default();
         let tag = self.ctl.store.put_if_match(&r.files_key, &body, Some(&st.etag)).await.map_err(store_fail)?;
         let Some(tag) = tag else {
-            (self.log)(&format!("{}: another machine has taken this over", r.sid));
+            self.log.info(format!("{}: another machine has taken this over", r.sid));
             return Ok(false);
         };
         st.etag = tag;
@@ -1214,8 +1212,6 @@ impl Hub {
                 }
                 let store = h.project_store(&p)?;
                 let (members, pid) = (h.members.clone(), p.id.clone());
-                let log = h.log.clone();
-                let tag = format!("[{}/{}] ", p.org, p.name);
                 Ok(ServeStoreOptions {
                     objects_dir: if store.is_some() { None } else { Some(project_dir(&h.o.dir, &p.id).join("objects")) },
                     objects: store,
@@ -1236,7 +1232,7 @@ impl Hub {
                         let known = members.lock().unwrap().get(&pid).cloned().unwrap_or_default();
                         async move { principal.strip_prefix("human:").is_some_and(|handle| known.contains(handle)) }.boxed()
                     })),
-                    log: Some(Arc::new(move |m: &str| log(&format!("{tag}{m}")))),
+                    log: Some(h.log.about("store", &format!("{}/{}", p.org, p.name))),
                     ..Default::default()
                 })
             }
@@ -1283,8 +1279,7 @@ impl Hub {
             let prefix = prefix2.clone();
             let dir = dir2.clone();
             async move {
-                let log = h.log.clone();
-                let tag = format!("[registry {}] ", org.clone().unwrap_or_else(|| "public".into()));
+                let log = h.log.about("registry", org.as_deref().unwrap_or("public"));
                 let o3 = org.clone();
                 Ok(ServeStoreOptions {
                     registry: Some(org.map_or(RegistryOf::Everyone, RegistryOf::Org)),
@@ -1304,7 +1299,7 @@ impl Hub {
                         }
                         .boxed()
                     })),
-                    log: Some(Arc::new(move |m: &str| log(&format!("{tag}{m}")))),
+                    log: Some(log),
                     ..Default::default()
                 })
             }
@@ -1466,7 +1461,7 @@ impl Hub {
         }
         let hint: String = key.access_key_id.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
         let sealed = seal_key(&(self.master)()?, &bucket_binding(&id), &address, &key)?;
-        (self.log)(&format!(
+        self.log.info(format!(
             "{} {}{}",
             if rotating { "a new key for" } else { "moved" },
             r.store.name,

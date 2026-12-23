@@ -20,6 +20,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use shadow_core::error::ShadowError;
+use shadow_core::log::Log;
 use shadow_deploy::util::{b64, b64_decode_lenient, now_ms};
 use shadow_store::{DirStore, ObjectStore, StoreError};
 use std::path::Path;
@@ -28,7 +29,6 @@ use std::time::Duration;
 
 pub type R<T> = Result<T, Box<ShadowError>>;
 pub type MasterKeyFn = Arc<dyn Fn() -> R<Vec<u8>> + Send + Sync>;
-pub type LogFn = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub(crate) fn err(code: &str, m: impl Into<String>) -> Box<ShadowError> {
     Box::new(ShadowError::simple(code, m))
@@ -54,7 +54,7 @@ pub struct ControlOptions {
     pub master_key: Option<MasterKeyFn>,
     /// How often to check whether another machine changed something (default 1000 ms).
     pub poll_ms: Option<u64>,
-    pub log: Option<LogFn>,
+    pub log: Option<Log>,
 }
 
 /// None: known not to exist.
@@ -70,7 +70,7 @@ pub struct Control {
     pub shared: bool,
     master_key: Mutex<Option<MasterKeyFn>>,
     poll_ms: u64,
-    log: Option<LogFn>,
+    log: Option<Log>,
     cache: Mutex<IndexMap<String, Cached>>,
     epoch: Mutex<Option<String>>,
     timer: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -109,12 +109,6 @@ impl Control {
     /// Replace how the master key is found (the host swaps in a lazy loader after opening).
     pub fn set_master_key(&self, f: Option<MasterKeyFn>) {
         *self.master_key.lock().unwrap() = f;
-    }
-
-    fn log(&self, m: &str) {
-        if let Some(l) = &self.log {
-            l(m);
-        }
     }
 
     async fn get(&self, key: &str) -> R<Option<shadow_core::StoredObject>> {
@@ -159,7 +153,11 @@ impl Control {
                     self.cache.lock().unwrap().clear();
                 }
             }
-            Err(e) => self.log(&format!("control: could not check for changes: {}", e.message())),
+            Err(e) => {
+                if let Some(log) = &self.log {
+                    log.warn(format!("control: could not check for changes: {}", e.message()));
+                }
+            }
         }
     }
 

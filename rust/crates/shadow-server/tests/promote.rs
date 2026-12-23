@@ -4,6 +4,7 @@
 use futures::StreamExt;
 use shadow_codebase::Codebase;
 use shadow_codebase::EditRequest;
+use shadow_core::log::Log;
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_server::{ServeOptions, serve};
@@ -36,7 +37,7 @@ async fn follows_a_promote() {
         envs,
         "live",
         ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 200, ..Default::default() },
-        Arc::new(move |m: &str| l2.lock().unwrap().push(m.to_string())),
+        Log::new(move |line| l2.lock().unwrap().push(line.said())),
     )
     .await
     .unwrap();

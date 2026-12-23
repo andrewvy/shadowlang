@@ -2,11 +2,11 @@
 
 use crate::common::{client, tmp};
 use shadow_codestore::{ServeStoreOptions, add_token, revoke_tokens, serve_store};
+use shadow_core::log::Log;
 use std::path::Path;
-use std::sync::Arc;
 
 fn options(dir: &Path) -> ServeStoreOptions {
-    ServeStoreOptions { dir: dir.into(), port: 0, log: Some(Arc::new(|_: &str| {})), ..Default::default() }
+    ServeStoreOptions { dir: dir.into(), port: 0, log: Some(Log::none()), ..Default::default() }
 }
 
 /// Taken as a store without settings, it would forget all of them with the next one it writes.

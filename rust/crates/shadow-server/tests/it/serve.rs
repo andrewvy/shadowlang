@@ -6,6 +6,7 @@ use futures::{SinkExt, StreamExt};
 use regex::Regex;
 use serde_json::Value;
 use shadow_codebase::Codebase;
+use shadow_core::log::Log;
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments};
 use shadow_server::{ServeOptions, serve};
@@ -116,7 +117,7 @@ async fn answers_as_recorded() {
         envs,
         c["env"].as_str().unwrap(),
         ServeOptions { host: "127.0.0.1".into(), port: 0, ..Default::default() },
-        Arc::new(move |m: &str| logs2.lock().unwrap().push(m.to_string())),
+        Log::new(move |line| logs2.lock().unwrap().push(line.said())),
     )
     .await
     .unwrap();

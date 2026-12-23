@@ -7,6 +7,7 @@ use shadow_codebase::{Codebase, EditRequest};
 use shadow_codestore::behind::NO_ANSWER;
 use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
 use shadow_core::StoredObject;
+use shadow_core::log::Log;
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_deploy::requests::{self, Opening};
@@ -116,7 +117,7 @@ async fn first_view(bucket: &Arc<Waits>, dir: &Path, page: &str) -> (String, usi
 }
 
 async fn started(bucket: &Arc<Waits>, dir: &Path) -> (Served, String) {
-    let o = ServeStoreOptions { dir: dir.into(), port: 0, objects: Some(bucket.clone()), log: Some(Arc::new(|_: &str| {})), ..Default::default() };
+    let o = ServeStoreOptions { dir: dir.into(), port: 0, objects: Some(bucket.clone()), log: Some(Log::none()), ..Default::default() };
     let svc = serve_store(o).await.unwrap();
     (svc, add_token(dir, "agent:r", &["read".into()], None).unwrap())
 }
@@ -249,7 +250,7 @@ async fn a_request_is_read_while_its_tests_run() {
     requests::open(&mut cb, &six, "agent:a", None).await.unwrap();
 
     let dir = tempfile::tempdir().unwrap();
-    let o = ServeStoreOptions { dir: dir.path().into(), port: 0, objects: Some(bucket.clone()), log: Some(Arc::new(|_: &str| {})), ..Default::default() };
+    let o = ServeStoreOptions { dir: dir.path().into(), port: 0, objects: Some(bucket.clone()), log: Some(Log::none()), ..Default::default() };
     let svc = serve_store(o).await.unwrap();
     let token = add_token(dir.path(), "agent:r", &["read".into()], None).unwrap();
     let get = |part: &str| {
@@ -286,14 +287,7 @@ async fn a_merge_writes_all_it_makes_together() {
     for packs in [false, true] {
         let bucket = Arc::new(Waits::default());
         let dir = tempfile::tempdir().unwrap();
-        let o = ServeStoreOptions {
-            dir: dir.path().into(),
-            port: 0,
-            objects: Some(bucket.clone()),
-            packs,
-            log: Some(Arc::new(|_: &str| {})),
-            ..Default::default()
-        };
+        let o = ServeStoreOptions { dir: dir.path().into(), port: 0, objects: Some(bucket.clone()), packs, log: Some(Log::none()), ..Default::default() };
         let svc = serve_store(o).await.unwrap();
         let token = add_token(dir.path(), "agent:a", &["write".into()], None).unwrap();
         let client = || packed(Arc::new(HttpStore::new(&svc.url, Some(token.clone()), true).unwrap()));

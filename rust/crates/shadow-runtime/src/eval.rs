@@ -64,6 +64,17 @@ pub fn rt_error_with(code: &str, msg: impl Into<String>, detail: &[(&str, &str)]
     Box::new(e)
 }
 
+/// `e`, which ended the request that `Layer.requestId` gave the `id`.
+pub(crate) fn of_request(mut e: Error, id: &str) -> Error {
+    e.detail.entry("request").or_insert_with(|| id.into());
+    e
+}
+
+/// The id of the request that `e` ended, if `Layer.requestId` gave it one.
+pub fn request_of(e: &Error) -> Option<&str> {
+    e.detail.get("request").and_then(|id| id.as_str())
+}
+
 /// Where definitions come from: loaded by hash, on demand.
 pub trait Defs: Send + Sync {
     fn get(&self, h: &str) -> Result<Arc<Def>, Error>;
@@ -458,8 +469,8 @@ pub struct Runtime {
     memory_limit: Option<usize>,
     /// When the innermost `Layer.timeout` running now gives up, or the server does.
     deadline: Cell<Option<Deadline>>,
-    /// The request id `Layer.requestId` gave the request running now: the prefix of its `Log` lines.
-    log_prefix: RefCell<Option<String>>,
+    /// The id that `Layer.requestId` gave the request running now, for the lines it logs.
+    request: RefCell<Option<String>>,
     /// The request ids this run numbered (`req-1`, ...) when it does not keep time.
     request_ids: Cell<u64>,
     /// Whether definitions run as compiled bytecode (compile.rs) rather than by walking the tree.
@@ -556,7 +567,7 @@ impl Runtime {
             keeps_time: false,
             memory_limit: Some(crate::memory::DEFAULT_LIMIT),
             deadline: Cell::new(None),
-            log_prefix: RefCell::new(None),
+            request: RefCell::new(None),
             request_ids: Cell::new(0),
             vm: compile_default() && !crate::profile::on(),
             depth: Cell::new(0),
@@ -933,9 +944,18 @@ impl Runtime {
         if self.late() { fail(TIMEOUT, "the request ran out of time") } else { Ok(()) }
     }
 
-    /// Set (or clear) the request id that prefixes `Log` lines; returns the one it replaces.
-    pub fn set_log_prefix(&self, p: Option<String>) -> Option<String> {
-        self.log_prefix.replace(p)
+    /// Set (or clear) the id of the request running now; returns the one it replaces.
+    pub(crate) fn set_request(&self, id: Option<String>) -> Option<String> {
+        self.request.replace(id)
+    }
+
+    /// Runs what goes on once the request `id` has its answer, such as the body of a stream. The lines
+    /// that it logs and an error that ends it have the id, as below `Layer.requestId`.
+    pub fn for_request<T>(&self, id: Option<&str>, run: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+        let outer = self.set_request(id.map(String::from));
+        let r = run();
+        self.set_request(outer);
+        r.map_err(|e| id.into_iter().fold(e, of_request))
     }
 
     /// A run that can do nothing but compute, for code that runs before anybody asks for something: a table's migrations and
@@ -1468,19 +1488,12 @@ impl Runtime {
         self.perform_now(op, args, None)
     }
 
-    fn perform_now(&self, op: &str, mut args: Vec<Value>, key: Option<&str>) -> R<Value> {
+    fn perform_now(&self, op: &str, args: Vec<Value>, key: Option<&str>) -> R<Value> {
         // These don't wait: the handler hashes what it is given.
         if op.starts_with("Secrets.")
             && let Some(units) = crate::cost::of(op).before
         {
             self.work(units(&args))?;
-        }
-        if op == "Log.info"
-            && let Some(p) = self.log_prefix.borrow().as_deref()
-            && let Some(t) = args.first().and_then(|a| a.as_str())
-        {
-            let line = format!("[{p}] {t}");
-            args[0] = Value::text(line);
         }
         if op == "Http.forward" || op == "CodeStore.serve" {
             crate::receive::whole_body(op, args.get(usize::from(op == "Http.forward")).unwrap_or(&Value::Unit))?;
@@ -1726,6 +1739,13 @@ impl Runtime {
                     Some(Value::Secret(v)) => Ok((*v).clone()),
                     _ => Ok(Value::Unit),
                 }
+            }
+            "Log.info" => {
+                // The handler gets the message and which request it is of.
+                let request = self.request.borrow().as_ref().map(Value::text).unwrap_or_default();
+                let result = self.handler.perform(op, &[args.first().cloned().unwrap_or_default(), request])?;
+                self.record(op, args, result.clone());
+                Ok(result)
             }
             _ => {
                 if let (Some(what), Some(x)) = (carried(op), args.last()) {

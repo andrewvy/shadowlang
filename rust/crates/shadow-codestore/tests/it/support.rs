@@ -9,6 +9,7 @@ use shadow_codestore::control::{Control, ControlOptions};
 use shadow_codestore::limits::{Meter, Plan, UsageRecord};
 use shadow_codestore::ownbucket::{BucketKey, buckets_overlap, canonical_bucket, check_bucket_address, load_master_key, open_key, seal_key};
 use shadow_codestore::prefixed::{PrefixedStore, check_key};
+use shadow_core::log::Log;
 use shadow_store::{DirStore, MemoryStore, ObjectStore};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -167,7 +168,7 @@ async fn the_meter_writes_create_only_usage_records_and_per_machine_storage_coun
     let m2 = Meter::new(ctl.clone(), "m2", None);
     assert_eq!(m2.stored_bytes("acme").await.unwrap(), 525);
     assert!(m.flush().await.unwrap().is_empty());
-    assert!(shadow_codestore::limits::try_usage_webhook("http://billing.example", Arc::new(|_| {})).is_err());
+    assert!(shadow_codestore::limits::try_usage_webhook("http://billing.example", Log::none()).is_err());
 }
 
 // ---------- own buckets ----------
@@ -234,8 +235,9 @@ fn bucket_keys_are_sealed_to_their_project_and_address() {
     assert_err(open_key(&master, "p1", "s3://b/apps", "AAAA"), "internal", "sealed bucket key is damaged");
 
     let dir = tmp();
-    let logged = Mutex::new(Vec::<String>::new());
-    let log = |m: &str| logged.lock().unwrap().push(m.to_string());
+    let logged = Arc::new(Mutex::new(Vec::<String>::new()));
+    let to = logged.clone();
+    let log = Log::new(move |line| to.lock().unwrap().push(line.said()));
     let k = load_master_key(&dir, &HashMap::new(), Some(&log)).unwrap();
     assert_eq!(k.len(), 32);
     assert_eq!(load_master_key(&dir, &HashMap::new(), None).unwrap(), k);
