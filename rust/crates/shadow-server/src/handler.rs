@@ -700,7 +700,7 @@ impl EffectHandler for LiveHandler {
                         s
                     }
                 };
-                let start = FlowStart { f: h, arg, started: now, signals };
+                let start = FlowStart { f: h, arg, started: now, signals, nests: true };
                 let (store, env, id2) = (self.store.clone(), self.env.clone(), id.clone());
                 co_await(async move { start_flow(store.as_ref(), &env, &id2, &start).await }).map_err(store_err)?;
                 self.queued.notify_one();

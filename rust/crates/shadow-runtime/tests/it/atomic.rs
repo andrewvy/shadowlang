@@ -118,6 +118,13 @@ fn a.starts(): Option<Int> / {Db, Workflows} { Table.atomic(fn() => { Workflows.
 fn a.branches(): Option<List<Int>> / {Db} {
   Table.atomic(fn() => Task.all([fn() => a.add("x"), fn() => a.add("y"), fn() => match Table.atomic(fn() => a.add("z")) { Some(n) => n, None => 0 }]))
 }
+// The transaction is a branch's own, and has branches of its own.
+fn a.inBranch(): List<Text> / {Db} {
+  Task.all([
+    fn() => match catch(fn() => Table.atomic(fn() => { Task.all([fn() => a.add("x"), fn() => a.add("x")]); Fail.fail("no") })) { Ok(_) => "went in", Err(e) => e },
+    fn() => match Table.atomic(fn() => Task.all([fn() => a.add("y"), fn() => a.add("y")])) { Some(ns) => Text.join(List.map(ns, Int.toText), ","), None => "gave up" },
+  ])
+}
 // The branch that fails is not the race's answer, but its transaction can't go in.
 fn a.race(): Option<Int> / {Db} { Table.atomic(fn() => Task.race([fn() => a.add("x"), fn() => { a.add("y"); 7 }])) }
 fn a.timeout(): Option<Option<Int>> / {Db, Clock} {
@@ -607,6 +614,13 @@ fn branches_take_turns_in_it() {
     let (from, to) = (done.iter().position(|l| l == "save 1").unwrap(), done.iter().position(|l| l == "keep 1").unwrap());
     assert_eq!(done[from..=to], ["save 1", "Table.get z", "Table.put z", "keep 1"], "{done:?}");
     assert_eq!(rows(&f, &h), "[1, 1, 1]");
+
+    let h = Arc::new(racing(&f, &[]));
+    let (r, _) = served(&f, &h, "a.inBranch");
+    assert_eq!(r.unwrap(), r#"["no", "1,2"]"#);
+    assert!(log(&h).iter().all(|l| !l.starts_with("outside")), "{:?}", log(&h));
+    assert_eq!(rows(&f, &h), "[0, 2, 0]", "what a branch of a branch wrote is taken back with the transaction around it");
+    assert_eq!(ran(&f, "a.inBranch", &[]).0.0.unwrap(), r#"["no", "1,2"]"#);
 
     // A conflict in a branch that lost runs all of it again.
     let ((r, _), h) = ran(&f, "a.race", &[(CONFLICT, 1)]);

@@ -169,6 +169,9 @@ impl Journal for Record {
     fn now(&self) -> i64 {
         self.run.now()
     }
+    fn nests(&self) -> bool {
+        self.run.nests()
+    }
     fn complete(&self) -> bool {
         self.done
     }

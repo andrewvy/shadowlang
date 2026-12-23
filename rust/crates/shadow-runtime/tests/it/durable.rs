@@ -51,6 +51,13 @@ fn w.both(): List<Text> / {Db, Durable} {
   Durable.all([fn() => { Durable.sleep(100); Db.put("a", "1"); "a" }, fn() => { Durable.sleep(300); "b" }])
 }
 
+// A read in a branch, and one in a branch of the branch beside it.
+fn w.inside(): Text / {Db, Durable} {
+  let got = Task.both(fn() => Db.get("a"), fn() => Task.all([fn() => Db.get("b"), fn() => Text.join(Db.keys(""), ",") |> Some]));
+  Durable.sleep(100);
+  Text.join(List.map(List.concat([got.first], got.second), fn(o) => match o { Some(v) => v, None => "none" }), ";")
+}
+
 fn w.flaky(): Text / {Db} {
   match Db.get("flaky") {
     Some(v) => v,
@@ -139,6 +146,8 @@ pub struct Mem {
     signals: Mutex<HashMap<(String, u32), serde_json::Value>>,
     pub now: AtomicI64,
     pub attempt: AtomicU32,
+    /// As the journal of a run that a build started which mixed up branches of branches.
+    mixed: bool,
 }
 
 impl Journal for Mem {
@@ -170,6 +179,9 @@ impl Journal for Mem {
     }
     fn now(&self) -> i64 {
         self.now.load(Ordering::SeqCst)
+    }
+    fn nests(&self) -> bool {
+        !self.mixed
     }
 }
 
@@ -353,6 +365,29 @@ fn durable_all_lets_branches_sleep_without_stopping_each_other() {
     let mut keys: Vec<String> = j.entries.lock().unwrap().keys().cloned().collect();
     keys.sort();
     assert_eq!(keys, vec!["1.1#1", "1.1#2", "1.2#1"]);
+}
+
+#[test]
+fn an_effect_in_a_branch_of_a_branch_has_a_position_of_its_own() {
+    let f = fixture();
+    let (h, j) = (counting(&f), Arc::new(Mem::default()));
+    for (k, v) in [("a", "1"), ("b", "2")] {
+        h.inner.perform("Db.put", &[Value::text(k), Value::text(v)]).unwrap();
+    }
+    assert!(matches!(run(&f, &h, &j, "w.inside", vec![]), Out::Suspended(_)));
+    j.now.store(100, Ordering::SeqCst);
+    let Out::Done(v) = run(&f, &h, &j, "w.inside", vec![]) else { panic!("should finish") };
+    assert_eq!(v, r#""1;2;a,b""#, "each read has its own answer");
+    assert_eq!(log(&h).len(), 3, "and none runs again");
+    let mut keys: Vec<String> = j.entries.lock().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(keys, ["#1", "1.1#1", "1.2.1.1#1", "1.2.1.2#1"]);
+
+    // An older build mixed them up, so a run that it started doesn't go on there.
+    let old = || Arc::new(Mem { mixed: true, ..Mem::default() });
+    let Out::Failed(e) = run(&f, &h, &old(), "w.inside", vec![]) else { panic!("should be refused") };
+    assert!(e.starts_with(&format!("{REPLAY}: this workflow was started by an older build")), "{e}");
+    assert!(matches!(run(&f, &h, &old(), "w.both", vec![]), Out::Suspended(_)), "branches alone are as they were");
 }
 
 #[test]

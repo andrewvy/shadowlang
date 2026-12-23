@@ -114,6 +114,18 @@ fn t.wrappedOutside(): List<Option<Text>> / {Db} {
   handle Task.all([fn() => Db.get("k")]) with Db { get(_) => resume(Some("made up")) }
 }
 
+// The same in a branch: the branches of its own `Task` call are inside its handlers.
+fn t.innerCounted(): List<List<Int>> {
+  Task.all([fn() => handle t.together(fn() => Count.tick()) with Count(n = 0) { tick() => resume(n, n + 1), }])
+}
+fn t.innerWrapped(): List<List<Option<Text>>> / {Db} { Task.all([fn() => t.wrappedOutside()]) }
+fn t.innerQuits(): List<Int> { Task.all([fn() => t.quitsNested(), fn() => handle Task.all([fn() => Quit.quit(4)]) |> List.length with Quit { quit(code) => code }]) }
+fn t.innerCaught(): List<Text> {
+  Task.all([fn() => match catch(fn() => Task.all([fn() => Fail.fail("boom")])) { Ok(_) => "went on", Err(e) => "caught " ++ e }])
+}
+fn t.inside(n: Int): Int { if n == 0 { 0 } else { 1 + List.fold(Task.all([fn() => t.inside(n - 1)]), 0, fn(sum: Int, k: Int) => sum + k) } }
+fn t.endless(): List<Int> { Task.all([fn() => List.length(t.endless())]) }
+
 fn t.many(): List<Option<Text>> / {Db<t.notes>} {
   Table.put(t.notes, 1, "one");
   Table.put(t.notes, 3, "three");
@@ -426,4 +438,44 @@ fn a_wrapping_handler_must_be_inside_the_branch() {
     let (r, _, _) = served(&f, "t.wrappedOutside", vec![]);
     let e = r.unwrap_err();
     assert!(e.contains("Db.get ran in a branch of a Task call but a handler around the Task call wraps it"), "{e}");
+}
+
+/// Outside a coroutine and in one, the branches of a call that a branch makes start where that
+/// branch is: in its handlers, and as deep as it is.
+#[test]
+fn a_branch_of_a_branch_starts_where_that_branch_is() {
+    let f = fixture();
+    let tokio = outside();
+    let _in = tokio.enter();
+    let both = |name: &str, args: Vec<Value>| {
+        let (r, _, _) = served(&f, name, args.clone());
+        let in_order = runtime(&f, slow(&f)).call(&f.ns[name], args).map(|v| show(&v)).map_err(|e| format!("{}: {}", e.code, e.message()));
+        assert_eq!(r, in_order, "{name}");
+        r
+    };
+    assert_eq!(both("t.innerQuits", vec![]).unwrap(), "[3,4]");
+    assert_eq!(both("t.innerCaught", vec![]).unwrap(), r#"["caught boom"]"#);
+    for (name, said) in [
+        ("t.innerCounted", "ran in a branch of a Task call but is handled outside it"),
+        ("t.innerWrapped", "Db.get ran in a branch of a Task call but a handler around the Task call wraps it"),
+    ] {
+        let e = both(name, vec![]).unwrap_err();
+        assert!(e.contains(said), "{name}: {e}");
+    }
+}
+
+#[test]
+fn calls_inside_one_another_come_to_an_end() {
+    let test = || {
+        let f = fixture();
+        let tokio = outside();
+        let _in = tokio.enter();
+        assert_eq!(served(&f, "t.inside", vec![Value::Int(500)]).0.unwrap(), "500");
+        let (r, _, _) = served(&f, "t.endless", vec![]);
+        assert_eq!(r.unwrap_err(), "runtime: Maximum call stack size exceeded");
+        let e = runtime(&f, slow(&f)).call(&f.ns["t.endless"], vec![]).unwrap_err();
+        assert_eq!(e.message(), "Maximum call stack size exceeded");
+    };
+    // With the stack that a server's evaluation threads have.
+    std::thread::Builder::new().stack_size(shadow_core::nested::STACK).spawn(test).unwrap().join().unwrap();
 }

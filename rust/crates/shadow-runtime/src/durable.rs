@@ -104,6 +104,11 @@ pub trait Journal: Send + Sync {
     fn signal(&self, signal: &str, index: u32) -> Result<Option<serde_json::Value>, Error>;
     /// The time now, in ms since the epoch.
     fn now(&self) -> i64;
+    /// Whether the branches of a `Task` call that another call's branch makes have positions of
+    /// their own in it. In a run that an older build started, they had those of other branches.
+    fn nests(&self) -> bool {
+        true
+    }
     /// Whether all that ran is in it, so that an effect it has no entry for can't be one that
     /// comes next (a transaction's journal, once the transaction is in).
     fn complete(&self) -> bool {

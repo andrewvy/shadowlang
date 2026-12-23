@@ -409,6 +409,9 @@ pub struct FlowStart {
     /// The signals that its code can wait for ([`crate::durable::signals_of`]).
     #[serde(default)]
     pub signals: BTreeSet<String>,
+    /// Set in every new run ([`crate::durable::Journal::nests`]).
+    #[serde(default)]
+    pub nests: bool,
 }
 
 pub fn flows_dir(env: &str) -> String {
@@ -591,7 +594,7 @@ mod tests {
         let id = "wf_1_abc";
         assert!(run_id_ok(id) && !run_id_ok("wf_../x") && !run_id_ok("job_1"));
         let signals = ["ok".to_string(), "other".to_string()].into();
-        start_flow(&s, "dev", id, &FlowStart { f: "sh1_f".into(), arg: json!("x"), started: 5, signals }).await.unwrap();
+        start_flow(&s, "dev", id, &FlowStart { f: "sh1_f".into(), arg: json!("x"), started: 5, signals, nests: true }).await.unwrap();
         assert_eq!(active_flows(&s, "dev").await.unwrap(), vec![id.to_string()]);
         let (st, _) = get_state(&s, &flow_state_key("dev", id)).await.unwrap().unwrap();
         assert!(st.claimable(0));
