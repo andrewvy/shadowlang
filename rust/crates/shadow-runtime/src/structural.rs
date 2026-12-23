@@ -694,6 +694,15 @@ impl<'a> S<'a> {
         })
     }
 
+    /// Respond: an `Option` of what an impl answers is answered through that, and as `None` always is.
+    fn respond(&self, v: &Value, t: &Type) -> R<Value> {
+        match (t, v) {
+            (Type::Param { i }, _) => self.slot(*i, "respond", vec![v.clone()]),
+            (Type::Option { a }, Value::Ctor(c)) => c.a.first().map_or_else(crate::http::not_found, |x| self.respond(x, a)),
+            _ => fail("runtime", format!("cannot answer with a value of type {}", type_tag(t))),
+        }
+    }
+
     fn attr_value(&self, v: &Value, t: &Type) -> R<Option<String>> {
         Ok(match t {
             Type::Param { i } => match self.slot(*i, "attributeValue", vec![v.clone()])? {
@@ -1103,6 +1112,7 @@ pub(crate) fn run(rt: &Runtime, f: &Structural, args: &[Value]) -> R<Value> {
         ("Form", "fromForm") => s.read_form(json(), t),
         ("Render", "render") => Ok(html(s.render(a0, t)?)),
         ("ToText", "toText") => s.text_of(a0, t),
+        ("Respond", "respond") => s.respond(a0, t),
         ("AttributeValue", "attributeValue") => Ok(Value::opt(s.attr_value(a0, t)?.map(Value::text))),
         ("Show", "show") => {
             let mut out = String::new();

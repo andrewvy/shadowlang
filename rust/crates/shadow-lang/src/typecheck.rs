@@ -10,10 +10,10 @@
 
 use crate::column::ColumnType;
 use crate::core::{
-    DerivedDict, FieldTypes, answers_json, builtin, builtin_typedef, calls_origin, covers, eff_head, eff_param, eff_param_index, effect_info, effect_of_op,
-    effect_params, erase_effect_args, flat_bounds, gives_itself, is_eff_param, is_local_eff, is_pair, later_args, left_out_of, local_eff, map_children,
-    map_type, order_before, parse_local_eff, plain_dict, plain_encode, same_type, signal_type, subst_params, table_effects, table_of, tables, walk_type,
-    wrappable_ops,
+    DerivedDict, FieldTypes, answers_json, answers_own, builtin, builtin_typedef, calls_origin, covers, eff_head, eff_param, eff_param_index, effect_info,
+    effect_of_op, effect_params, erase_effect_args, flat_bounds, gives_itself, is_eff_param, is_local_eff, is_pair, later_args, left_out_of, local_eff,
+    map_children, map_type, order_before, parse_local_eff, plain_dict, plain_encode, respond_dict, same_type, signal_type, subst_params, table_effects,
+    table_of, tables, walk_type, wrappable_ops,
 };
 use crate::cover;
 use crate::fits::{Misfit, misfit, misfit_in, misfit_said};
@@ -4862,26 +4862,13 @@ impl<'e> Checker<'e> {
     fn handler_answers(&mut self, t: &Type, w: &Want) -> CR<Vec<Expr>> {
         let Type::Fn { ret, .. } = t else { return Ok(vec![]) };
         let ret = self.zonk(ret);
-        let own = |t: &Type| matches!(t, Type::Named { h, .. } if !crate::core::is_builtin_typedef(h));
         let mut found: [Option<Expr>; 3] = [None, None, None];
-        if own(&ret) {
-            found[0] = self.impl_of("Respond", &ret, w)?;
-        }
-        if found[0].is_none()
-            && let Type::Named { h, args: Some(a) } = &ret
-            && h == "Result"
-            && a.len() == 2
-        {
-            for (i, x) in a.iter().enumerate() {
-                let x = self.zonk(x);
-                if own(&x) {
-                    found[i + 1] = self.impl_of("Respond", &x, w)?;
-                }
-            }
+        let place = |role: &str| ["value", "ok", "err"].iter().position(|r| *r == role).unwrap_or_default();
+        for (role, t, own) in answers_own(&ret) {
+            found[place(role)] = self.impl_of("Respond", own, w)?.map(|d| respond_dict(t, d));
         }
         if let Some((role, json)) = answers_json(&ret)
-            && found[0].is_none()
-            && let at = usize::from(role == "ok")
+            && let at = place(role)
             && found[at].is_none()
         {
             let d = self.dict_for("Encode", json, w)?;

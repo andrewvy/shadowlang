@@ -613,6 +613,19 @@ impl Respond<Card> { fn respond(c: Card): Response { Response.text(200, text(c))
 fn show(r: Request): Card { Card { name: "a", pin: "1" } }
 fn app(): Router { Router.routes([Route.get("/me", show)]) }
 
+=== own Respond that shows it, for what an Option holds: S0346 | `show` answers requests with secret data | the impl for `Card` gives out secret data
+type Card = { name: Text, pin: Text @Secret }
+fn text(c: Card): Text @Secret { "${c.name} ${c.pin}" }
+impl Respond<Card> { fn respond(c: Card): Response { Response.text(200, text(c)) } }
+fn show(r: Request): Result<Option<Card>, HttpError> { Ok(None) }
+fn app(): Router { Router.routes([Route.get("/me", show)]) }
+
+=== own Respond without it, for what a list holds: S0346 | `show` answers requests with secret data | holds `Card.pin`, which is secret
+type Card = { name: Text, pin: Text @Secret }
+impl Respond<Card> { fn respond(c: Card): Response { Response.text(200, c.name) } }
+fn show(r: Request): Option<List<Card>> { None }
+fn app(): Router { Router.routes([Route.get("/me", show)]) }
+
 === own Encode through that of another type: S0346 | `show` answers requests with secret data | the impl for `Wallet` gives out secret data
 type Card = { name: Text, pin: Text @Secret }
 type Wallet = { cards: List<Card>, owner: Option<Wallet> }

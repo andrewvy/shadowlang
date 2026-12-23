@@ -166,6 +166,93 @@ async fn promote_names_the_impl_and_its_hash_decides_the_routes() {
     assert_eq!(e2["GET /plain"], e["GET /plain"]);
 }
 
+const OPTIONS: &str = r#"
+type Order = { number: Int }
+type Refused = { why: Text }
+type Asks = { most: Option<Int> }
+impl Respond<Order> { fn respond(o: Order): Response { Response.text(201, "order " ++ Int.toText(o.number)) } }
+impl Respond<Refused> { fn respond(r: Refused): Response { Response.text(409, r.why) } }
+
+fn find(n: Int): Option<Order> { if n > 0 { Some(Order { number: n }) } else { None } }
+fn maybe(n: Int): Option<Order> { find(n) }
+fn twice(n: Int): Option<Option<Order>> { Some(find(n)) }
+fn allowed(n: Int): Result<Option<Order>, HttpError> { if n > 9 { Err(HttpError.forbidden("too many")) } else { Ok(find(n)) } }
+fn refused(n: Int): Result<Option<Order>, Refused> { if n > 9 { Err(Refused { why: "too many" }) } else { Ok(find(n)) } }
+fn listed(n: Int): List<Order> { [Order { number: n }] }
+
+type At = { n: Int }
+fn some(req: Request): Option<Order> { find(1) }
+fn at(at: Path<At>): Option<Order> { find(at.value.n) }
+fn caller(req: Request): Result<Int, HttpError> { Ok(7) }
+fn guarded(n: Int, at: Path<At>): Result<Option<Order>, Refused> { refused(n + at.value.n) }
+fn app(): Router {
+  Router.routes([Route.get("/r/some", some), Route.get("/r/at/:n", at), Route.with(caller, Router.routes([Route.get("/r/guarded/:n", guarded)]))])
+}
+
+test inTests {
+  let get = fn(path) => { let r = Router.handle(app(), Request.get(path)); Int.toText(Response.status(r)) ++ " " ++ Response.body(r) };
+  get("/r/some") == "201 order 1" && get("/r/at/5") == "201 order 5" && Text.contains(get("/r/at/0"), "404 ")
+    && get("/r/guarded/2") == "201 order 9" && get("/r/guarded/3") == "409 too many"
+}
+"#;
+
+/// `Option<Order>` is answered as an `Order` is, or as a `None`, on every kind of route.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_option_answers_through_the_impl_of_what_it_holds() {
+    let routes = [
+        ("GET /maybe/:n", "maybe"),
+        ("GET /twice/:n", "twice"),
+        ("GET /allowed/:n", "allowed"),
+        ("GET /refused/:n", "refused"),
+        ("GET /listed/:n", "listed"),
+        ("ROUTER", "app"),
+    ];
+    let (srv, _dir) = web::serve_app_granting(OPTIONS, &routes, &[], web::local()).await;
+    let c = reqwest::Client::new();
+    let none = json!({ "error": { "code": "not_found", "message": "not found" } });
+    let order = |n: i64| (201, json!(format!("order {n}")));
+    for (path, want) in [
+        ("maybe/3", order(3)),
+        ("maybe/0", (404, none.clone())),
+        ("twice/3", order(3)),
+        ("twice/0", (404, none.clone())),
+        ("allowed/3", order(3)),
+        ("allowed/0", (404, none.clone())),
+        ("allowed/10", (403, json!({ "error": { "code": "forbidden", "message": "too many" } }))),
+        ("refused/3", order(3)),
+        ("refused/0", (404, none.clone())),
+        ("refused/10", (409, json!("too many"))),
+        ("listed/3", (200, json!([{ "number": 3 }]))),
+        ("r/some", order(1)),
+        ("r/at/5", order(5)),
+        ("r/at/0", (404, none.clone())),
+        ("r/guarded/2", order(9)),
+        ("r/guarded/3", (409, json!("too many"))),
+    ] {
+        let (status, _, body) = call(&c, reqwest::Method::GET, format!("http://{}/{path}", srv.addr), None).await;
+        assert_eq!((status, body), want, "{path}");
+    }
+    srv.stop().await;
+
+    let (mut envs, h) = env_with(OPTIONS, &routes).await;
+    let p = envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
+    let responds = p.evidence.responds.clone().unwrap();
+    let said: Vec<String> = responds.iter().map(|r| format!("{}: {}", r.route, r.impls.join(", "))).collect();
+    for want in [
+        "GET /maybe/:n: value Respond.Order",
+        "GET /allowed/:n: ok Respond.Order",
+        "GET /refused/:n: ok Respond.Order, err Respond.Refused",
+        "GET /r/some: value Respond.Order",
+        "GET /r/guarded/:n: ok Respond.Order, err Respond.Refused",
+    ] {
+        assert!(said.iter().any(|s| s == want), "{want} in {said:?}");
+    }
+    assert!(!said.iter().any(|s| s.contains("/listed")), "what is in a list is written as JSON: {said:?}");
+    // What serves the route says the same.
+    let d = envs.cb.get_def(&p.record.entries["GET /refused/:n"]).await.unwrap();
+    assert_eq!(shadow_deploy::env::behind(&envs.cb, &d).unwrap().responds, ["ok", "err"]);
+}
+
 #[tokio::test]
 async fn an_err_with_no_answer_is_still_refused_and_the_message_names_the_impl_to_write() {
     let src =
@@ -178,4 +265,11 @@ async fn an_err_with_no_answer_is_still_refused_and_the_message_names_the_impl_t
         "{e}"
     );
     assert!(e.contains("GET /g returns a Result whose error is Text") && !e.contains("impl Respond<Text>"), "{e}");
+
+    // The `Ok` having an answer of its own doesn't answer the `Err`.
+    let src = "type Order = { number: Int }\nimpl Respond<Order> { fn respond(o: Order): Response { Response.text(201, \"\") } }\n\
+               fn f(req: Request): Result<Order, Text> { Err(\"none left\") }";
+    let (mut envs, h) = env_with(src, &[("GET /f", "f")]).await;
+    let e = envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.err().unwrap().to_string();
+    assert!(e.contains("GET /f returns a Result whose error is Text; a handler's Err must be an HttpError or a Response"), "{e}");
 }
