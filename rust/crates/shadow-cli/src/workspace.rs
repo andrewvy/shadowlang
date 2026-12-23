@@ -165,7 +165,16 @@ pub fn open_store(root: &Path, url: Option<&str>) -> R<Opened> {
 }
 
 pub fn open_workspace(root: Option<PathBuf>, identity: Option<&str>) -> R<Workspace> {
-    open_workspace_with(root, identity, Ok)
+    open_workspace_with(root, identity, Data::Beside, Ok)
+}
+
+/// Where the apps' data is that isn't in a table: files, events, jobs and the like.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Data {
+    /// With the code, if that is in this folder too. Else beside the databases, in `.shadow/data`.
+    Beside,
+    /// In a store of its own that somebody named, which the workspace's is wrapped to use.
+    Named,
 }
 
 /// The app's own data store (SHADOW_DATA or --data): a bucket address or a folder.
@@ -202,11 +211,16 @@ pub fn code_is_local(root: Option<&Path>) -> bool {
     env_var("SHADOW_STORE").is_none() && cfg_str(&read_config(&root), "store").is_none()
 }
 
-/// Like open_workspace, with the store wrapped by `wrap` (used to serve through a kept copy).
-pub fn open_workspace_with(root: Option<PathBuf>, identity: Option<&str>, wrap: impl FnOnce(Arc<dyn ObjectStore>) -> R<Arc<dyn ObjectStore>>) -> R<Workspace> {
+/// Like open_workspace, with the code's store wrapped by `wrap` (used to serve through a kept copy).
+pub fn open_workspace_with(
+    root: Option<PathBuf>,
+    identity: Option<&str>,
+    data: Data,
+    wrap: impl FnOnce(Arc<dyn ObjectStore>) -> R<Arc<dyn ObjectStore>>,
+) -> R<Workspace> {
     let root = root.unwrap_or_else(workspace_root);
     let config = read_config(&root);
-    open_configured(root, config, identity, wrap)
+    open_configured(root, config, identity, data, wrap)
 }
 
 /// The workspace in `root` as `config` describes it, which need not be what is saved there yet
@@ -215,6 +229,7 @@ pub fn open_configured(
     root: PathBuf,
     config: Map<String, Value>,
     identity: Option<&str>,
+    data: Data,
     wrap: impl FnOnce(Arc<dyn ObjectStore>) -> R<Arc<dyn ObjectStore>>,
 ) -> R<Workspace> {
     let url = env_var("SHADOW_STORE").or_else(|| cfg_str(&config, "store").map(str::to_string));
@@ -233,6 +248,13 @@ pub fn open_configured(
     // may offer pack endpoints (its /v1/info says so); over the cache, so packs are kept on disk.
     let store: Arc<dyn ObjectStore> = shadow_store::packed::packed(store);
     let store = wrap(store)?;
+    let store: Arc<dyn ObjectStore> = match data {
+        Data::Beside if url.is_some() => {
+            let folder = root.join("data");
+            Arc::new(shadow_server::Apart::new(store, &folder).map_err(|e| err("store", format!("{}: {e}", folder.display())))?)
+        }
+        _ => store,
+    };
     let mut cb = Codebase::new(store.clone());
     cb.check_pins_with(shadow_libs::wrong_pins);
     // Code on this disk: an edit reads the namespace index kept beside it and loads only what
