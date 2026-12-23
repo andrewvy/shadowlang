@@ -8,6 +8,7 @@
 //! what it says. The same is asked of the code that people are about to approve, as whoever can
 //! write to a store can put there what no edit has saved.
 
+use crate::changes::written_bytes;
 use crate::env::impl_key;
 use crate::names::{Called, Naming, Written};
 use crate::{CbResult, Codebase, EditRequest, NsMap, err, is_store_err, key_of, libs_of};
@@ -21,12 +22,22 @@ use shadow_lang::core::is_builtin_typedef;
 use shadow_lang::lint::{GROUPS, Level, LintConfig};
 use shadow_lang::typecheck::has_to_agree;
 use shadow_lang::{is_name, parse_program_imports};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::task::Poll;
 
-/// How often [`Codebase::unread`] saves code again before it gives up on the rest. Code that edits
-/// saved takes one round, and a few more where it was left on older versions.
-const ROUNDS: usize = 60;
+/// How much code [`Codebase::unread`] saves again at once, in bytes. Other work on the same thread
+/// goes on in between.
+const AT_ONCE: usize = 1 << 18;
+
+/// What it takes to save any definition besides, and to have a name there while others are saved,
+/// also in bytes of code.
+const EACH: usize = 1 << 10;
+const NAME: usize = 8;
+
+/// How often it may save as much as it was asked about, before it gives up on the rest. Code that
+/// edits saved takes one time, and what was left on older versions a few more.
+const TIMES: usize = 5;
 
 /// A name that holds something else than its text gives.
 #[derive(Debug, Clone, PartialEq)]
@@ -47,6 +58,8 @@ pub enum Mismatch {
     Moved,
     /// Its hash is of a kind that nothing is saved under any more, so there is none to compare.
     OldHash,
+    /// Too much of the code with it can't be saved again to look at all of it.
+    Skipped,
 }
 
 impl std::fmt::Display for Misread {
@@ -57,6 +70,7 @@ impl std::fmt::Display for Misread {
             Mismatch::Refused(why) => format!("does not check: {why}"),
             Mismatch::Moved => "is not what its own text gives: saved again, it is another definition".into(),
             Mismatch::OldHash => "has a hash of an older kind (`shadow store rehash` moves all code to the current one)".into(),
+            Mismatch::Skipped => "was not looked at, as too much of the code with it can't be saved again".into(),
         };
         let how: Vec<String> = how.split('\n').map(printable).collect();
         write!(f, "`{}` {}", printable(&self.name), how.join("\n"))
@@ -71,8 +85,23 @@ pub fn printable(name: &str) -> String {
 /// Definitions, each with the name that its text has.
 type Texts = Vec<(String, String)>;
 
-/// Some of them that can't be saved again, or come out as others: the place of each, and how.
-type Wrong = Vec<(usize, Mismatch)>;
+/// Definitions that call each other, which can only be saved together: the place of each among all,
+/// and what it takes to save them.
+#[derive(Default)]
+struct Unit {
+    places: Vec<usize>,
+    cost: usize,
+}
+
+/// What definitions are once they are saved again. Each is named by its place among them.
+enum Again {
+    /// What they were, with the names as they are then.
+    Same(NsMap),
+    /// Some come out as others: the `first` by themselves, and the `rest` for what they use.
+    Moved { first: Vec<usize>, rest: Vec<usize> },
+    /// These can't be saved, which says nothing of the others.
+    Refused(Vec<(usize, Mismatch)>),
+}
 
 impl Codebase {
     /// Save all code that is `ns`'s own again from its text, at once and without keeping any of
@@ -90,12 +119,11 @@ impl Codebase {
             }
         }
         let ns = &self.paired(ns, &own);
+        let misread = |(i, how): (usize, Mismatch)| Ok(Some(Misread { name: own[i].0.clone(), how }));
         let again = match self.save_again(ns, &own).await? {
-            Ok(again) => again,
-            Err(wrong) => {
-                let (i, how) = wrong.into_iter().next().expect("one of them is wrong");
-                return Ok(Some(Misread { name: own.swap_remove(i).0, how }));
-            }
+            Again::Same(again) => again,
+            Again::Moved { first, .. } => return misread((first[0], Mismatch::Moved)),
+            Again::Refused(mut wrong) => return misread(wrong.swap_remove(0)),
         };
         // Who may look inside an opaque type is not in its hash.
         let (was, is) = (self.opaque_types(ns), self.opaque_types(&again));
@@ -125,63 +153,72 @@ impl Codebase {
         self.load_ns(ns).await?;
         self.preload(among).await?;
         let (ns, texts, shown) = self.named(ns, among);
-        let unit = |i: usize| key_of(&texts[i].1);
         let mut wrong: IndexMap<usize, Mismatch> = IndexMap::new();
-        // Groups to save again, each definition with what was wrong with it so far.
-        let skipped = Mismatch::Refused("it was not looked at, as too much of the code with it can't be saved again".into());
-        let (now, before): (Vec<usize>, Vec<usize>) = (0..texts.len()).partition(|i| split_hash(&texts[*i].1).is_none_or(|(v, _)| v.name == current_version()));
-        wrong.extend(before.into_iter().map(|i| (i, Mismatch::OldHash)));
-        let mut due: Vec<IndexMap<usize, Mismatch>> = vec![now.into_iter().map(|i| (i, skipped.clone())).collect()];
-        let mut rounds = 0;
-        while let Some(group) = due.pop() {
-            let ns = self.as_saved(&ns, group.keys().map(|i| texts[*i].1.as_str()));
-            // Leave out what is wrong until all of the rest is what it was.
-            let mut out: IndexMap<usize, Mismatch> = IndexMap::new();
-            loop {
-                let rest: Vec<usize> = group.keys().copied().filter(|i| !out.contains_key(i)).collect();
-                if rest.is_empty() {
-                    break;
-                }
-                if rounds == ROUNDS {
-                    out.extend(rest.into_iter().map(|i| (i, group[&i].clone())));
-                    break;
-                }
-                rounds += 1;
-                let own: Texts = rest.iter().map(|i| texts[*i].clone()).collect();
-                let found = match self.save_again(&ns, &own).await {
-                    Ok(Ok(_)) => break,
-                    Ok(Err(found)) => found,
-                    Err(e) if is_store_err(&e) => return Err(e),
-                    Err(e) => (0..own.len()).map(|i| (i, Mismatch::Refused(e.message()))).collect(),
-                };
-                // Those that call each other are saved together or not at all.
-                for (i, how) in found {
-                    for j in rest.iter().filter(|j| unit(**j) == unit(rest[i])) {
-                        out.entry(*j).or_insert_with(|| how.clone());
-                    }
-                }
-            }
-            if out.is_empty() {
+        let mut units: IndexMap<&str, Unit> = IndexMap::new();
+        for (i, (_, h)) in texts.iter().enumerate() {
+            if split_hash(h).is_some_and(|(v, _)| v.name != current_version()) {
+                wrong.insert(i, Mismatch::OldHash);
                 continue;
             }
-            let units: IndexSet<&str> = out.keys().map(|i| unit(*i)).collect();
-            if out.len() < group.len() {
-                due.push(out);
-            } else if units.len() == 1 || rounds == ROUNDS {
-                wrong.extend(out);
-            } else {
-                // One may only be wrong for what another one of them goes by.
-                let (some, others) = out.into_iter().partition(|(i, _)| units.get_index_of(unit(*i)) < Some(units.len() / 2));
-                due.extend([others, some]);
+            let unit = units.entry(key_of(h)).or_default();
+            unit.places.push(i);
+            unit.cost += EACH + written_bytes(&*self.def(h));
+        }
+        // Groups to save again. What is left of one waits until each was saved once.
+        let mut due: VecDeque<Vec<&Unit>> = VecDeque::new();
+        let mut room = 0;
+        for unit in units.values() {
+            if unit.cost > room {
+                due.push_back(vec![]);
+                room = AT_ONCE;
             }
+            room = room.saturating_sub(unit.cost);
+            due.back_mut().expect("there is one by now").push(unit);
+        }
+        let cost = |group: &[&Unit]| NAME * ns.len() + group.iter().map(|u| u.cost).sum::<usize>();
+        let mut left = TIMES * due.iter().map(|group| cost(group)).sum::<usize>();
+        while let Some(group) = due.pop_front() {
+            let places: Vec<usize> = group.iter().flat_map(|u| &u.places).copied().collect();
+            if cost(&group) > left {
+                wrong.extend(places.into_iter().map(|i| (i, Mismatch::Skipped)));
+                continue;
+            }
+            left -= cost(&group);
+            give_way().await;
+            let own: Texts = places.iter().map(|i| texts[*i].clone()).collect();
+            let (found, unknown) = match self.save_again(&self.as_saved(&ns, &own), &own).await {
+                Ok(Again::Same(_)) => continue,
+                Ok(Again::Moved { first, rest }) => (first.into_iter().map(|i| (i, Mismatch::Moved)).collect(), rest),
+                Ok(Again::Refused(found)) => (found, (0..own.len()).collect()),
+                Err(e) if is_store_err(&e) => return Err(e),
+                Err(e) => ((0..own.len()).map(|i| (i, Mismatch::Refused(e.message()))).collect(), vec![]),
+            };
+            if let [unit] = group[..] {
+                // If one of them is wrong, those that it calls are of no use without it.
+                wrong.extend(unit.places.iter().map(|i| (*i, found[0].1.clone())));
+                wrong.extend(found.into_iter().rev().map(|(i, how)| (places[i], how)));
+                continue;
+            }
+            let found: HashSet<usize> = found.into_iter().map(|(i, _)| places[i]).collect();
+            let unknown: HashSet<usize> = unknown.into_iter().map(|i| places[i]).collect();
+            let all = group.len();
+            let (some, others): (Vec<&Unit>, _) = group.into_iter().partition(|u| u.places.iter().any(|i| found.contains(i)));
+            // One may only be wrong for what another one goes by, such as an older impl. So they
+            // are saved without the others, and each alone when all were wrong.
+            if some.len() == all {
+                due.extend(some.into_iter().map(|u| vec![u]));
+                continue;
+            }
+            due.push_back(some);
+            let others: Vec<&Unit> = others.into_iter().filter(|u| u.places.iter().any(|i| unknown.contains(i))).collect();
+            due.extend(others.chunks(others.len().div_ceil(2).max(1)).map(<[_]>::to_vec));
         }
         wrong.sort_unstable_keys();
         Ok(wrong.into_iter().map(|(i, how)| Misread { name: shown[i].clone(), how }).collect())
     }
 
-    /// Save these definitions of `ns` again from their text, at once and without keeping any of
-    /// it. The answer is what `ns` is then, if that is what it was, and else what is wrong.
-    async fn save_again(&mut self, ns: &NsMap, own: &Texts) -> CbResult<Result<NsMap, Wrong>> {
+    /// Save these definitions of `ns` again from their text, at once and without keeping any of it.
+    async fn save_again(&mut self, ns: &NsMap, own: &Texts) -> CbResult<Again> {
         let naming = self.naming(ns);
         // The text of each, and the line it begins at.
         let (mut texts, mut lines, mut line) = (vec![], vec![], 1);
@@ -207,15 +244,15 @@ impl Codebase {
                     Err(e) => wrong.push((i, self.refused(&naming, &own[i].0, &e.to_json()))),
                 }
             }
-            return if wrong.is_empty() { Err(err("internal", "definitions that can each be read can't be read together")) } else { Ok(Err(wrong)) };
+            return if wrong.is_empty() { Err(err("internal", "definitions that can each be read can't be read together")) } else { Ok(Again::Refused(wrong)) };
         }
         // The definitions that an error is about: those it names, or the one it points into.
         let refused = |cb: &Codebase, e: Box<ShadowError>| {
             let errors = e.detail.get("errors").and_then(Value::as_array).cloned().unwrap_or_else(|| vec![e.to_json()]);
             let at = e.pos.and_then(|p| lines.partition_point(|l| *l <= p.line).checked_sub(1));
             let named = |x: &Value| x.get("def").and_then(Value::as_str).and_then(|n| own.iter().position(|(name, _)| name == n));
-            let wrong: Wrong = errors.iter().filter_map(|x| named(x).or(at).map(|i| (i, cb.refused(&naming, &own[i].0, x)))).collect();
-            if wrong.is_empty() { Err(e) } else { Ok(Err(wrong)) }
+            let wrong: Vec<_> = errors.iter().filter_map(|x| named(x).or(at).map(|i| (i, cb.refused(&naming, &own[i].0, x)))).collect();
+            if wrong.is_empty() { Err(e) } else { Ok(Again::Refused(wrong)) }
         };
         let allowed = GROUPS.iter().map(|(g, ..)| (g.to_string(), Level::Allow)).collect();
         let lints = Some(LintConfig { levels: Some(allowed), allow: None });
@@ -231,13 +268,13 @@ impl Codebase {
 
         let moved: Vec<usize> = (0..own.len()).filter(|i| again.get(&own[*i].0) != Some(&own[*i].1)).collect();
         if moved.is_empty() {
-            return Ok(Ok(again));
+            return Ok(Again::Same(again));
         }
-        // What uses a definition that moves moves with it, so name those that use none.
+        // What uses a definition that moves moves with it.
         let hashes: HashSet<&str> = moved.iter().map(|i| own[*i].1.as_str()).collect();
         let alone = |h: &str| !self.refers_to(h).iter().any(|x| key_of(x) != key_of(h) && hashes.contains(x.as_str()));
-        let first: Vec<usize> = moved.iter().copied().filter(|i| alone(&own[*i].1)).collect();
-        Ok(Err(if first.is_empty() { moved } else { first }.into_iter().map(|i| (i, Mismatch::Moved)).collect()))
+        let (first, rest) = moved.iter().partition(|i| alone(&own[**i].1));
+        Ok(Again::Moved { first, rest })
     }
 
     /// `ns` with a name that code can write for each of these definitions and all that they refer
@@ -298,22 +335,27 @@ impl Codebase {
     }
 
     /// `ns` as it was for these definitions when they were saved: without the impls of a type that
-    /// came later, and with the version of a table or of an impl that they use.
-    fn as_saved<'a>(&self, ns: &NsMap, of: impl Iterator<Item = &'a str>) -> NsMap {
-        let uses: HashSet<String> = of.flat_map(|h| self.refers_to(h).into_iter().chain([h.to_string()])).collect();
+    /// came later, and with the version of a table or of an impl that they use. Functions and
+    /// tests that they don't use are left out, as an edit goes through all that is there.
+    fn as_saved(&self, ns: &NsMap, own: &Texts) -> NsMap {
+        let uses: HashSet<String> = own.iter().flat_map(|(_, h)| self.refers_to(h).into_iter().chain([h.clone()])).collect();
         // One table counts of those made with a name, and one impl of a trait for a type (`trait|type`).
         let mut versions: IndexMap<String, Vec<(&str, &str)>> = IndexMap::new();
+        let mut out: HashSet<&str> = HashSet::new();
         for (n, h) in ns {
             let of = match self.try_def(h).as_deref() {
                 Some(Def::Table(t)) if !self.is_pinned(ns, n) => Some(t.name.clone()),
-                Some(Def::Fn(t)) => impl_key(t),
+                Some(Def::Fn(t)) if t.impl_.is_some() => impl_key(t),
+                Some(Def::Fn(_) | Def::Test(_)) if !uses.contains(h) => {
+                    out.insert(n);
+                    None
+                }
                 _ => None,
             };
             if let Some(of) = of {
                 versions.entry(of).or_default().push((n, h));
             }
         }
-        let mut out = ns.clone();
         for (of, versions) in &versions {
             let used = versions.iter().find(|(_, h)| uses.contains(*h)).map(|(_, h)| *h);
             // All code has to agree on some impls, so code that doesn't go by one of those says so
@@ -321,11 +363,11 @@ impl Codebase {
             if used.is_none() && of.split_once('|').is_none_or(|(trait_, _)| has_to_agree(trait_)) {
                 continue;
             }
-            for (n, _) in versions.iter().filter(|(_, h)| Some(*h) != used) {
-                out.shift_remove(*n);
-            }
+            out.extend(versions.iter().filter(|(_, h)| Some(*h) != used).map(|(n, _)| *n));
         }
-        out
+        let mut then = ns.clone();
+        then.retain(|n, _| !out.contains(n.as_str()));
+        then
     }
 
     /// Why the text of `name` can't be saved, from the error `e`.
@@ -363,4 +405,17 @@ impl Codebase {
         out.set_written(written);
         out
     }
+}
+
+/// Let other work on this thread go on.
+async fn give_way() {
+    let mut gave = false;
+    std::future::poll_fn(|cx| {
+        if std::mem::replace(&mut gave, true) {
+            return Poll::Ready(());
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
 }

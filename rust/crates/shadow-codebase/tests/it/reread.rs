@@ -4,6 +4,7 @@
 use shadow_codebase::{Codebase, EditRequest, Mismatch, NsMap};
 use shadow_lang::lint::{AllowEntry, LintConfig};
 use shadow_store::MemoryStore;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 async fn saved(steps: &[EditRequest]) -> Codebase {
@@ -189,4 +190,43 @@ fn page(t: Text): Text / {Db<items>} { wipe(t) }\nfn other(t: Text): Text / {Db<
     let names: Vec<&str> = r.iter().map(|m| m.name.as_str()).collect();
     assert_eq!(names, ["wipe"], "{r:?}");
     assert!(matches!(r[0].how, Mismatch::Refused(_)), "{r:?}");
+}
+
+/// Each of many functions goes by something else than all code has to go by now, and calls the
+/// one before, so none of them is right when they are saved together.
+#[tokio::test]
+async fn each_of_many_that_call_each_other_is_found() {
+    let chain: String = (1..40).map(|i| format!("fn f{i}(a: Key, b: Key): Bool {{ a == b && f{}(b, a) }}\n", i - 1)).collect();
+    let fine: String = (0..400).map(|i| format!("fn g{i}(n: Int): Int {{ if n > {i} {{ n }} else {{ {i} }} }}\n")).collect();
+    let src =
+        format!("type Key = {{ name: Text }}\nfn f0(a: Key, b: Key): Bool {{ a == b }}\n{chain}{fine}fn uses(k: Key): Bool {{ f39(k, k) && g7(1) == 7 }}");
+    let mut cb = saved(&[source(&src)]).await;
+    let before = main_of(&mut cb).await;
+    cb.edit("main", &source("impl Eq<Key> { fn eq(a: Key, b: Key): Bool { a.name == b.name } }")).await.unwrap();
+    let mut ns = main_of(&mut cb).await;
+    ns.extend(before.clone());
+    let all = cb.reached(ns.values()).await.unwrap();
+    let r = cb.unread(&ns, &all).await.unwrap();
+    let names: HashSet<String> = r.iter().map(|m| m.name.clone()).collect();
+    assert_eq!(names, (0..40).map(|i| format!("f{i}")).collect());
+    assert!(r.iter().all(|m| m.how == Mismatch::Moved), "{r:?}");
+}
+
+/// It gives up on code of which too much is wrong, and lists what it did not get to.
+#[tokio::test]
+async fn code_that_was_not_looked_at_is_listed() {
+    let keys: String = (0..100).map(|i| format!("fn f{i}(a: Key, b: Key): Bool {{ a == b && Text.length(a.name) > {i} }}\n")).collect();
+    let mut cb = saved(&[source(&format!("type Key = {{ name: Text }}\n{keys}fn g(n: Int): Int {{ n }}"))]).await;
+    let before = main_of(&mut cb).await;
+    cb.edit("main", &source("impl Eq<Key> { fn eq(a: Key, b: Key): Bool { a.name == b.name } }")).await.unwrap();
+    let mut ns = main_of(&mut cb).await;
+    ns.extend(before.clone());
+    // Each name makes it more work to save anything.
+    ns.extend((0..4000).map(|i| (format!("g{i}"), before["g"].clone())));
+    let all = cb.reached(ns.values()).await.unwrap();
+    let r = cb.unread(&ns, &all).await.unwrap();
+    let names: HashSet<String> = r.iter().map(|m| m.name.clone()).collect();
+    assert_eq!(names, (0..100).map(|i| format!("f{i}")).collect());
+    let skipped = r.iter().filter(|m| m.how == Mismatch::Skipped).count();
+    assert!(0 < skipped && skipped < 100, "{skipped}");
 }

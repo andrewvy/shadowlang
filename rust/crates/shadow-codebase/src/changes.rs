@@ -368,7 +368,7 @@ impl Preview {
 }
 
 /// About how much memory something takes: twice what it does as JSON.
-fn written_bytes(it: &impl Serialize) -> usize {
+pub(crate) fn written_bytes(it: &impl Serialize) -> usize {
     serde_json::to_vec(it).map_or(0, |json| 2 * json.len())
 }
 

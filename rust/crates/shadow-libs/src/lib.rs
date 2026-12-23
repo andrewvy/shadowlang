@@ -930,6 +930,7 @@ fn read_record<'a>(
                 Mismatch::Refused(_) => "refused",
                 Mismatch::Moved => "moved",
                 Mismatch::OldHash => "old hash",
+                Mismatch::Skipped => "skipped",
             };
             refused.detail.insert("how".into(), json!(how));
             return Err(refused);
