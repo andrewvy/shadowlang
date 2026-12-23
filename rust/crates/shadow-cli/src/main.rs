@@ -63,8 +63,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use term::{look, stderr_color, stdout_color};
 use workspace::{
-    DEV_ENV, Init, R, Workspace, err, err_help, human_keys, human_signer, init_workspace, open_data_store, open_workspace, open_workspace_with,
-    remember_trust_root, workspace_root, write_config,
+    DEV_ENV, Init, R, Workspace, err, err_help, folder_of, human_keys, human_signer, init_workspace, no_project, open_data_store, open_workspace,
+    open_workspace_with, remember_trust_root, root_above, root_here, workspace_root, write_config,
 };
 
 /// What `shadow` says by itself: enough to start with, and where the rest is.
@@ -837,7 +837,7 @@ async fn main_inner(argv: &[String]) -> R<u8> {
         return hubcli::store_command(&a).await;
     }
     if cmd == "init" {
-        let Init { mut ws, new, created_dev } = init_workspace(None, !a.on("no-dev"), !a.on("no-std")).await?;
+        let Init { mut ws, new, created_dev } = init_workspace(Some(root_here()), !a.on("no-dev"), !a.on("no-std")).await?;
         let wrote = starter::write(&ws.root, new && !a.on("no-app"), !a.on("no-agents"))?;
         let look = look(&ws);
         let near = std::env::current_dir().is_ok_and(|d| ws.root == d.join(".shadow"));
@@ -845,6 +845,9 @@ async fn main_inner(argv: &[String]) -> R<u8> {
         let mut text = if new { look.done(&format!("Made a project in {here}")) } else { format!("There is a project in {here} already") };
         if !wrote.is_empty() {
             text += &format!("\n{}", starter::says(&look, &wrote));
+        }
+        if let Some(other) = root_above().filter(|_| new && near) {
+            text += &format!("\n{}", look.dim(&format!("  It is separate from the project in {}", folder_of(&other))));
         }
         if new {
             text += &format!("\n\nNext: {}", look.bold("shadow dev"));
@@ -870,12 +873,7 @@ async fn main_inner(argv: &[String]) -> R<u8> {
             let _ = std::fs::create_dir_all(&root);
         }
         if !root.exists() {
-            return Err(err_help(
-                "missing",
-                format!("no workspace at {}", root.display()),
-                "S0504",
-                &["create one here with `shadow init`, or point SHADOW_HOME at an existing store"],
-            ));
+            return Err(no_project());
         }
         let Workspace { root, store, hub, envs, identity, .. } = open_workspace(None, a.flag("as"))?;
         shadow_lsp::run_stdio(shadow_lsp::LspWorkspace { root, store, hub, envs, identity }, notice).await.map_err(|e| err("io", e.to_string()))?;
@@ -886,12 +884,7 @@ async fn main_inner(argv: &[String]) -> R<u8> {
         let _ = std::fs::create_dir_all(&root);
     }
     if !root.exists() {
-        return Err(err_help(
-            "missing",
-            format!("no workspace at {}", root.display()),
-            "S0504",
-            &["create one here with `shadow init`, or point SHADOW_HOME at an existing store"],
-        ));
+        return Err(no_project());
     }
     if cmd == "call" {
         return call::call_command(&a).await;

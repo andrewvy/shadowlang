@@ -111,7 +111,7 @@ Next: shadow dev
 
 `AGENTS.md` is a short introduction to Shadowlang for coding agents such as Claude Code or Codex: an example app, the grammar and the most used functions. Add your project's own rules to it. A folder that has an `AGENTS.md` keeps it, and `--no-agents` writes none.
 
-The project itself is the folder `.shadow` beside them, with your code and your signing keys. Set `SHADOW_HOME` to keep it somewhere else. It starts with a branch, `main`, where your code goes, and with the standard library there as `std` (section 13). It also has an environment called `dev`, for running the app on your own computer. An *effect* is something code does to the outside world, such as writing to the database (section 6). `dev` allows every effect that can be undone, and never waits for anyone's approval. Section 9 covers environments. (Pass `--no-dev` to skip making one.)
+The project itself is the folder `.shadow` beside them, with your code and your signing keys. Set `SHADOW_HOME` to keep it somewhere else. Commands work in the folders inside your project too. It starts with a branch, `main`, where your code goes, and with the standard library there as `std` (section 13). It also has an environment called `dev`, for running the app on your own computer. An *effect* is something code does to the outside world, such as writing to the database (section 6). `dev` allows every effect that can be undone, and never waits for anyone's approval. Section 9 covers environments. (Pass `--no-dev` to skip making one.)
 
 > **Windows tip:** in PowerShell, `curl` is an alias for something else. Type `curl.exe` wherever this guide says `curl`.
 
