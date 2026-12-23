@@ -20,8 +20,6 @@
 name: Release
 
 on:
-  push:
-    branches: [ci/faster-tests-and-releases]
   workflow_dispatch:
     inputs:
       final:
