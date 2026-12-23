@@ -1,0 +1,93 @@
+// What the browser gives the live script. Its side is page.js: one short function for each operation.
+
+/// An element, a text or a document on the page, and something that happened. Code can only pass them on.
+opaque type Node = { node: Int } for live.none
+opaque type Event = { event: Int } for live.none
+fn live.none(): Unit { () }
+
+type Field = { name: Text, value: Text }
+/// An address, taken apart: `path` and `search` as they are, `hash` without its `#`.
+type Address = { href: Text, origin: Text, path: Text, search: Text, hash: Text }
+type Box = { top: Int, bottom: Int }
+/// What a server answered. `arrived` is false when it could not be reached.
+type Incoming = { arrived: Bool, ok: Bool, status: Text, moved: Bool, url: Text, kind: Text, live: Text, text: Text }
+type Body = Nothing | Words(Text) | Params(List<Field>) | Files(Node, Option<Node>)
+type Outgoing = { url: Text, method: Text, headers: List<Field>, body: Body }
+
+effect Page {
+  // Finding
+  fn find(under: Option<Node>, selector: Text): List<Node>
+  fn closest(n: Node, selector: Text): Option<Node>
+  fn byId(id: Text): Option<Node>
+  fn near(n: Node, what: Text): Option<Node>
+  fn all(n: Node, what: Text): List<Node>
+  fn active(): Option<Node>
+  fn same(a: Node, b: Node): Bool
+  fn holds(a: Node, b: Node): Bool
+  // Reading
+  fn attr(n: Node, name: Text): Option<Text>
+  fn attrs(n: Node): List<Field>
+  fn text(n: Node, property: Text): Text
+  fn flag(n: Node, property: Text): Bool
+  fn number(n: Node, property: Text): Int
+  fn box(n: Node): Box
+  fn style(n: Node, property: Text): Text
+  fn fields(form: Node, by: Option<Node>): List<Field>
+  fn files(form: Node, by: Option<Node>): List<Field>
+  // Changing
+  fn set(n: Node, name: Text, value: Text): Unit
+  fn unset(n: Node, name: Text): Unit
+  fn setText(n: Node, property: Text, value: Text): Unit
+  fn setFlag(n: Node, property: Text, value: Bool): Unit
+  fn scrollBy(n: Node, px: Int): Unit
+  fn make(tag: Text): Node
+  fn words(text: Text): Node
+  fn mark(): Node
+  fn insert(parent: Node, n: Node, before: Option<Node>): Unit
+  fn replace(n: Node, with: Node): Unit
+  fn remove(n: Node): Unit
+  fn html(n: Node, html: Text): Unit
+  fn parse(html: Text): Node
+  fn act(n: Node, what: Text): Unit
+  /// A number kept with an element, 0 at first. It goes when the element does.
+  fn kept(n: Node, name: Text): Int
+  fn keep(n: Node, name: Text, value: Int): Unit
+  // The window
+  fn here(): Address
+  fn address(url: Text): Option<Address>
+  fn go(how: Text, url: Text): Unit
+  fn hidden(): Bool
+  fn height(): Int
+  fn params(fields: List<Field>): Text
+  fn param(from: Text, name: Text): Option<Text>
+  fn escape(text: Text): Text
+  fn unescape(text: Text): Text
+  // What answers later: each gives a number, and an event with it when there is something
+  fn ask(r: Outgoing): Int
+  /// Ends a request: it answers that it did not arrive.
+  fn abort(id: Int): Unit
+  fn later(ms: Int): Int
+  /// Ends a wait: its event never comes.
+  fn stop(id: Int): Unit
+  fn frame(): Unit
+  fn copy(text: Text): Int
+  fn passkeys(): Bool
+  fn passkey(kind: Text, options: Text): Int
+  fn follow(url: Text): Int
+  fn hear(id: Int, topic: Text): Unit
+  fn dial(url: Text): Int
+  fn tell(id: Int, text: Text): Unit
+  fn eye(n: Node, on: Bool): Unit
+  fn listen(n: Node, event: Text): Unit
+  // An event
+  fn name(e: Event): Text
+  fn id(e: Event): Int
+  fn target(e: Event): Option<Node>
+  fn by(e: Event): Option<Node>
+  fn key(e: Event): Text
+  fn held(e: Event, what: Text): Bool
+  fn detail(e: Event): Text
+  fn answer(e: Event): Incoming
+  fn prevented(e: Event): Bool
+  fn prevent(e: Event): Unit
+}

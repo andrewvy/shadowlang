@@ -1,0 +1,124 @@
+//! The live script (`shadow-runtime/data/live.js`) is made from Shadowlang: `shadow-runtime/live/live.shd`, translated to
+//! JavaScript by `to_js.shd`. After a change to a file in that folder, write it again with
+//!
+//! LIVE_SCRIPT=write cargo test -p shadow-libs --test it live_script
+
+use crate::common::{Loaded, load};
+use serde_json::{Value as Json, json};
+use shadow_runtime::{Value, show_value};
+use std::path::PathBuf;
+
+fn runtime(file: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../shadow-runtime").join(file)
+}
+
+fn read(file: &str) -> String {
+    std::fs::read_to_string(runtime(file)).unwrap().replace("\r\n", "\n")
+}
+
+/// Every function of `code`, as the JSON the translator reads. Functions that call each other have a hash together.
+async fn cores(code: &mut Loaded) -> Vec<Json> {
+    let all = code.cb.storage_closure(code.ns.values().cloned()).await.unwrap();
+    let hashes = all.iter().flat_map(|h| std::iter::once(h.to_string()).chain((0..40).map(move |i| format!("{h}.{i}"))));
+    let defs = hashes.filter_map(|hash| {
+        let core = serde_json::to_string(&*code.cb.try_def(&hash)?).unwrap();
+        Some(json!({ "hash": hash, "core": core }))
+    });
+    defs.collect()
+}
+
+/// The script that starts with `start` and goes on with `next`. `page` answers the operations of `effect`.
+async fn script(code: &mut Loaded, start: &str, next: &str, effect: &str, page: &str) -> String {
+    made(code, start, next, effect, page).await.unwrap_or_else(|why| panic!("{why}"))
+}
+
+async fn made(code: &mut Loaded, start: &str, next: &str, effect: &str, page: &str) -> Result<String, String> {
+    let translator = load(&[&read("live/to_js.shd")]).await;
+    let program = json!({
+        "defs": cores(code).await,
+        "start": code.ns[start],
+        "next": code.ns[next],
+        "effect": effect,
+        "builtins": read("live/builtins.js"),
+        "page": page,
+    });
+    let made = translator.runtime(20_000_000_000).call(&translator.ns["toJs"], vec![Value::json(program)]).map_err(|e| e.text.clone()).unwrap();
+    match &made {
+        Value::Ctor(c) => match (&*c.c, &c.a[0]) {
+            ("Ok", Value::Text(js)) => Ok(js.to_string()),
+            ("Err", Value::Text(why)) => Err(why.to_string()),
+            _ => panic!("{}", show_value(&made)),
+        },
+        _ => panic!("{}", show_value(&made)),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_live_script_is_what_its_source_makes() {
+    let mut code = load(&[&read("live/page.shd"), &read("live/live.shd")]).await;
+    let effect = code.ns["Page"].clone();
+    let made = script(&mut code, "live.start", "live.next", &effect, &read("live/page.js")).await;
+    if std::env::var("LIVE_SCRIPT").is_ok_and(|v| v == "write") {
+        std::fs::write(runtime("data/live.js"), &made).unwrap();
+    }
+    assert!(made == read("data/live.js"), "data/live.js is not what live/ makes: LIVE_SCRIPT=write cargo test -p shadow-libs --test it live_script");
+}
+
+/// `live/edges.shd` in both: thousands of small cases, where one may also fail.
+#[tokio::test(flavor = "multi_thread")]
+async fn javascript_answers_what_the_interpreter_does() {
+    let mut code = load(&[include_str!("live/edges.shd")]).await;
+    let page = "const { page, begin } = { page: {}, begin: (count, run) => { for (let i = 0; i < count(); i++) { let said; try { said = JSON.stringify(run(i)); } catch { said = \"failed\"; } console.log(said); } } };";
+    let js = script(&mut code, "edges.count", "edges.run", "", page).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("edges.js"), js).unwrap();
+    let Ok(out) = std::process::Command::new("node").arg(dir.path().join("edges.js")).output() else {
+        eprintln!("Node is not installed: skipping");
+        return;
+    };
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let said = String::from_utf8(out.stdout).unwrap();
+    let mut off = vec![];
+    for (i, js) in said.lines().enumerate() {
+        let here = match code.call("edges.run", vec![Value::Int(i as i64)]) {
+            Ok(Value::Text(t)) => serde_json::to_string(&*t).unwrap(),
+            Ok(other) => panic!("{}", show_value(&other)),
+            Err(_) => "failed".into(),
+        };
+        // Both are JSON, but not all writers escape the same characters.
+        let same = |a: &str, b: &str| a == b || matches!((serde_json::from_str::<Json>(a), serde_json::from_str::<Json>(b)), (Ok(x), Ok(y)) if x == y);
+        if !same(js, &here) {
+            off.push(format!("case {i}\n  JavaScript:  {js}\n  interpreter: {here}"));
+        }
+    }
+    let Value::Int(count) = code.call("edges.count", vec![]).unwrap() else { panic!() };
+    assert_eq!(said.lines().count() as i64, count);
+    assert!(off.is_empty(), "{} of {count} cases differ:\n{}", off.len(), off[..off.len().min(5)].join("\n"));
+}
+
+/// What the translator doesn't know, it names: nothing is left out without a word.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_does_not_run_in_the_browser_is_refused() {
+    let cases = [
+        (
+            "type Card = { id: Int, note: Text }\nimpl Eq<Card> { fn eq(a: Card, b: Card): Bool { a.id == b.id } }\nfn go(n: Int): Bool { List.contains([Card { id: n, note: \"a\" }], Card { id: 1, note: \"b\" }) }",
+            "comparing by",
+        ),
+        ("fn same<a: Eq>(x: a, y: a): Bool { x == y }\nfn go(n: Int): Bool { same(n, 1) }", "does not run in the browser"),
+        ("table notes: Table<Text, Text>\nfn go(n: Int): Option<Text> / {Db<notes>} { Table.get(notes, Int.toText(n)) }", "does not run in the browser"),
+        ("fn go(n: Int): Unit / {Log} { Log.info(Int.toText(n)) }", "Log.info does not run in the browser"),
+        ("fn go(n: Int): Result<Int, Text> { catch(fn() => if n == 1 { Fail.fail(\"no\") } else { n }) }", "does not run in the browser"),
+        (
+            "fn half(n: Int): Option<Int> { if n % 2 == 0 { Some(n / 2) } else { None } }\nfn go(n: Int): Option<Int> { Some(half(n)? + 1) }",
+            "try does not run in the browser",
+        ),
+        ("fn go(n: Int): Text { Show.show([n]) }", "does not run in the browser"),
+    ];
+    for (source, why) in cases {
+        let mut code = load(&[source]).await;
+        match made(&mut code, "go", "go", "", "const { page, begin } = {};").await {
+            Ok(js) => panic!("{source}\nbecame\n{js}"),
+            Err(said) => assert!(said.contains(why), "{source}\nwas refused with: {said}"),
+        }
+    }
+}
