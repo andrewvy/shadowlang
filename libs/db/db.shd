@@ -82,7 +82,7 @@ pub fn isIn<r, a: Eq + Column>(f: Field<r, a>, vs: List<a>): Cond<r> {
 }
 
 fn internal.search<r>(op: Text, f: Field<r, Text>, t: Text, found: fn(Text) -> Bool): Cond<r> {
-  Cond { node: internal.node(op, Field.path(f), Json.from(t), [], []), test: fn(x: r) => found(Field.get(f, x)) }
+  Cond { node: internal.node(op, Field.path(f), Field.cell(f, t), [], []), test: fn(x: r) => found(Field.get(f, x)) }
 }
 
 // Where the code points of `part` are in a text, as a database finds them.
@@ -386,7 +386,8 @@ fn internal.on<k, r, a: Eq + Column>(rule: internal.Rule, f: Field<r, a>): Table
 /// table bookings: Table<Int, Booking>
 /// ```
 ///
-/// A row with None in one of the fields is like no other.
+/// A row with None in one of the fields is like no other. The field can't be one labelled `@Secret`:
+/// whoever writes a guess would learn whether it is right.
 ///
 /// A write that would make two rows alike does not happen: a request gets a 409 that names the
 /// field, and [db.attempt] gives it to code. The same goes for a table in a test.

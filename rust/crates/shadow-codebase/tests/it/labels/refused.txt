@@ -793,7 +793,7 @@ fn noteFromV1(n: NoteV1): Note { Note { by: n.by } }
 fn noteToV1(n: Note): NoteV1 @Personal { NoteV1 { by: n.by } }
 table notes: Table<Text, Note> { from NoteV1 up noteFromV1 down noteToV1 }
 
-=== opaque in the cell of a query: S0341 | `cell` returns secret data
+=== opaque in the cell of a query: S0348 | a query would ask about secret data
 opaque type Token = { raw: Text @Secret } for Eq.Token, Order.Token, Column.Token
 impl Eq<Token> { fn eq(a: Token, b: Token): Bool { a.raw == b.raw } }
 impl Order<Token> { fn compare(a: Token, b: Token): Ordering { Order.compare(a.raw, b.raw) } }
@@ -801,7 +801,7 @@ impl Column<Token> {}
 type Session = { token: Token }
 fn cell(f: Field<Session, Token>, t: Token): Json { Field.cell(f, t) }
 
-=== opaque in the cell of a query by one: S0340 | secret data
+=== opaque in the cell of a query by one: S0348 | `cell` makes a query ask about all of a value that it gets, which is secret
 opaque type Token = { raw: Text @Secret } for Eq.Token, Order.Token, Column.Token
 impl Eq<Token> { fn eq(a: Token, b: Token): Bool { a.raw == b.raw } }
 impl Order<Token> { fn compare(a: Token, b: Token): Ordering { Order.compare(a.raw, b.raw) } }
@@ -1065,9 +1065,27 @@ origin crm = "https://crm.example.org"
 fn go(u: User): Unit / {Net<crm>} { if u.pin == "1" { Http.send(crm, Request.post("/")); () } else { () } }
 
 === rows that are found by a secret: S0341
-type Session = { by: Text, token: Text @Secret }
+type Session = { by: Text, token: Text }
 table sessions: Table<Text, Session>
-fn go(t: Text): Bool / {Db<sessions>} { let at: Field<Session, Text> = .token; List.isEmpty(Table.query(sessions, Field.cell(at, t))) }
+fn go(t: Text @Secret): Bool / {Db<sessions>} { let at: Field<Session, Text> = .token; List.isEmpty(Table.query(sessions, Field.cell(at, t))) }
+
+=== a query about a secret field: S0348 | a query would ask about secret data | keep a hash of it in a field of its own
+type Session = { by: Text, token: Text @Secret }
+fn go(t: Text): Json { let at: Field<Session, Text> = .token; Field.cell(at, t) }
+
+=== a query about a secret field, by one for any: S0348 | `cells` makes a query ask about its parameter 1, which is secret
+type Session = { by: Text, token: Text @Secret }
+fn cells<r, a: Column>(at: Field<r, a>, xs: List<a>): List<Json> { List.map(xs, fn(x) => Field.cell(at, x)) }
+fn go(t: Text): List<Json> @Secret { let at: Field<Session, Text> = .token; cells(at, [t]) }
+
+=== a query about a field in a secret record: S0348 | a query would ask about secret data
+type Key = { id: Int, text: Text }
+type Session = { by: Text, key: Key @Secret }
+fn go(): Json { let at: Field<Session, Int> = .key.id; Field.cell(at, 1) }
+
+=== a query about one of several fields: S0348 | a query would ask about secret data
+type Session = { by: Text, token: Text @Secret }
+fn go(t: Text): List<Json> { let all: List<Field<Session, Text>> = [.by, .token]; List.map(all, fn(at) => Field.cell(at, t)) }
 
 === items that stay because of a secret: S0341
 fn go(us: List<User>): List<User> { List.filter(us, fn(u) => u.pin == "1") }
