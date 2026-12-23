@@ -257,6 +257,14 @@
    }
   ],
   [
+   "S0315",
+   {
+    "title": "types too large",
+    "text": "The checker works out the type of every expression, and gives up on a definition whose types have far more parts than its code. That happens where a value goes into another one more than once: its type is then in the other type as often. A few steps of that are enough, as each one doubles the type.\n\n    let a = Pair(1, 2);\n    let b = Pair(a, a);\n    let c = Pair(b, b); // Pair<Pair<Pair<Int, Int>, Pair<Int, Int>>, Pair<..>>\n\nA declared type is as large as its name, whatever it is made of: `type Row = { left: Cell, right: Cell }` is one part of any type that has it.",
+    "next": "declare a type for what is nested, and give the function that makes it that return type"
+   }
+  ],
+  [
    "S0320",
    {
     "title": "not a trait",

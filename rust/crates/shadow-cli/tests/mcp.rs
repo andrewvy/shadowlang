@@ -260,7 +260,7 @@ fn normalize(lines: &[String], work: &Path, shared: &HashSet<String>) -> Vec<Str
     // Builtins newer than the reference (Text.substring; the generic store pieces; Text.of, the `${...}` in text) show in type searches.
     let newer_builtins = Regex::new(r#"(\\n|\n)builtin +(Text\.substring : fn\(Text, Int, Int\) -> Text|Text\.of : fn\(a\) -> Text|(Objects|Seal|Secrets|Signing|Sshsig|Trust|Records|Net|Field|Task|Workflows|Durable|Signal|Derived|Derive|Image)\.\w+ :|(Table\.getMany|Table\.ref|Db\.read|Db\.write) :|Http\.(fetchAuth|send|sendAuth|read|forward|readStream|sendStream) :|(Origin\.parse|Files\.receive) :|(Auth|Stream|EventDecoder)\.\w+ :|Request\.(get|post|put|patch|delete|head|withBody|withJson|withFormField|withQuery|withBytes|withTimeout|withAuth|bodyBytes|headerNames|queryAll|file|fileBytes|readStream|readForm) :|Response\.(bodyBytes|headerNames|headerValues|isOk|bytes|redirectWith|decode|stream) :|Bytes\.(readInt|readUint|ofInt|ofUint|join|find) :|(Json\.canonical|Json\.without|Hash\.of|Hash\.matches|Secret\.map|Secret\.equals|Secret\.pick) :)[^\\\n"]*"#).unwrap();
     let newer_codes = Regex::new(
-        r#"(\\n|\n)(S0109  |S0112  |S0328  |S033[3-7]  |S034[4-7]  |S0408  |S0507  |S0612  |S091[1-8]  |unused_import +|endless_recursion +|shadowed_impl +|whole_table +)[^\\\n"]*"#,
+        r#"(\\n|\n)(S0109  |S0112  |S0315  |S0328  |S033[3-7]  |S034[4-7]  |S0408  |S0507  |S0612  |S091[1-8]  |unused_import +|endless_recursion +|shadowed_impl +|whole_table +)[^\\\n"]*"#,
     )
     .unwrap();
     let doc_tool = Regex::new(r#"\{"name":"shadow_doc",.*?\{"name":"shadow_query""#).unwrap();
@@ -303,7 +303,7 @@ fn normalize(lines: &[String], work: &Path, shared: &HashSet<String>) -> Vec<Str
                 .replace("S0108  invalid escape in text\\n", "")
                 .replace("S0108  invalid escape in text\n", "");
             // Imports and `pub` came after it too: S0911-S0918 and the unused_import lint in the explain
-            // index; and so did the limits on nesting and numbers, S0109 and S0112, the rules on which
+            // index; and so did the limits on nesting, numbers and types, S0109, S0112 and S0315, the rules on which
             // handler an effect goes to, S0333-S0337, labels on types that need or can't have one, S0344 and
             // S0345, secrets that would leave the server, S0346, rows without a label, S0347, code that calls a test, S0408, new code
             // that uses an old version, S0507, what a newer version made, S0612,
