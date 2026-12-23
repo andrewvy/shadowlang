@@ -50,6 +50,11 @@ impl Found {
         &self.name
     }
 
+    /// Whether it was checked before, so that its code names the impls that it uses.
+    pub fn is_checked(&self, env: &dyn TypeEnv) -> bool {
+        in_patch(&self.name).is_none_or(|n| env.done(n).is_some())
+    }
+
     /// The hash of the cycle that it is part of.
     pub fn cycle(&self) -> Option<&str> {
         self.name.rsplit_once('.').filter(|_| in_patch(&self.name).is_none()).map(|(c, _)| c)
