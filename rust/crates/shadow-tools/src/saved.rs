@@ -147,7 +147,13 @@ impl Beside<'_> {
     /// What stays as the branch has it, and what a file that was never saved here replaces.
     /// Refused if both changed something.
     async fn sort_out(&mut self, o: &Options<'_>) -> Result<(Vec<Left>, Vec<Change>)> {
-        let (verdicts, mut replaced) = self.verdicts(o.author).await?;
+        let (mut verdicts, mut replaced) = self.verdicts(o.author).await?;
+        let anew = |(i, v): (usize, &Verdict)| {
+            let away = matches!(v, Verdict::Both(c, _) | Verdict::Older(c, _) if matches!(c.became, Became::Renamed(_)));
+            (away && o.replace.takes(&self.parts[i], v)).then_some(i)
+        };
+        let anew: Vec<usize> = verdicts.iter().enumerate().filter_map(anew).collect();
+        self.mean(&anew, &mut verdicts);
         let (mut left, mut both, mut older) = (vec![], vec![], vec![]);
         for (i, v) in verdicts.into_iter().enumerate().filter(|(i, v)| !o.replace.takes(&self.parts[*i], v)) {
             match v {
@@ -191,7 +197,7 @@ impl Beside<'_> {
         for (i, c) in both {
             let help = match &c.became {
                 Became::Deleted => Some(format!("take it out of {label} too, or bring it back with `shadow save {label}{on} --replace`")),
-                Became::Renamed(to) => Some(format!("call it `{to}` in {label} too")),
+                Became::Renamed(to) => Some(format!("call it `{to}` in {label} too, or declare another `{}` with `shadow save {label}{on} --replace`", c.name)),
                 Became::Taken => Some(format!("give yours another name, or put it in the place of that with `shadow save {label}{on} --replace`")),
                 Became::Changed => None,
             };

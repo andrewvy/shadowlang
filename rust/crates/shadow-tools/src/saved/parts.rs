@@ -53,6 +53,12 @@ impl Part {
         matches!(self.what, DocTarget::Def { .. })
     }
 
+    /// Whether its code has this name in it.
+    pub(super) fn uses(&self, name: &str) -> bool {
+        let words = |code: &str| code.split(' ').filter(|t| !t.starts_with("Eof:")).map(|t| format!("{t} ")).collect::<String>();
+        format!(" {}", words(&self.code)).contains(&format!(" {}", words(&fingerprint(name))))
+    }
+
     pub(super) fn says(&self, other: &Said) -> bool {
         self.code == other.code && self.docs.as_ref().is_none_or(|d| *d == other.docs)
     }

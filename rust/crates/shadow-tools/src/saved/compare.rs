@@ -417,6 +417,19 @@ impl Beside<'_> {
         Ok(None)
     }
 
+    /// These parts are declared anew, under names that the branch has given away. What it only
+    /// reads differently for that is the file's: there it means the new ones.
+    pub(super) fn mean(&self, anew: &[usize], verdicts: &mut [Verdict]) {
+        for (i, v) in verdicts.iter_mut().enumerate() {
+            if let Verdict::Theirs(c, _) | Verdict::Older(c, _) = v
+                && (c.by.is_none() && c.became == Became::Changed && !c.docs_only)
+                && anew.iter().any(|a| self.parts[i].uses(&self.parts[*a].name))
+            {
+                *v = Verdict::Ours;
+            }
+        }
+    }
+
     /// Who has the newer version of each part. And what others did that a file replaces which was
     /// never saved here, so that nobody knows whether its author has seen it.
     pub(super) async fn verdicts(&mut self, me: &str) -> Result<(Vec<Verdict>, Vec<Change>)> {
@@ -446,7 +459,7 @@ impl Beside<'_> {
         let histories: HashMap<String, NameHistory> = names.into_iter().zip(histories).collect();
         // Where the file has something from before a change, it is from before this.
         let mut before: Option<String> = None;
-        let mut unknown = vec![];
+        let (mut unknown, mut anew) = (vec![], vec![]);
         for Open { part: i, base, same_code } in open {
             let history = histories.get(&self.parts[i].name).filter(|_| self.parts[i].is_code());
             let versions = history.map(|h| h.versions.as_slice()).unwrap_or_default();
@@ -490,7 +503,10 @@ impl Beside<'_> {
             } else if let Some(b) = base {
                 // Without a change of its own, only what it uses is called something else.
                 let known = since.is_some() || history.is_some_and(|h| h.complete);
-                if !written.is_empty() || b.beside_code || !known {
+                // Who names it as it is called now declares another one under its old name.
+                if matches!(&change.became, Became::Renamed(to) if self.parts.iter().any(|p| p.uses(to))) {
+                    anew.push(i);
+                } else if !written.is_empty() || b.beside_code || !known {
                     verdicts[i] = Verdict::Both(change, Some(b.at));
                 }
             } else if there && self.known() {
@@ -499,6 +515,7 @@ impl Beside<'_> {
                 unknown.push((i, change));
             }
         }
+        self.mean(&anew, &mut verdicts);
         let mut replaced = vec![];
         for (i, change) in unknown {
             let Some((who, _, time)) = &change.by else { continue };

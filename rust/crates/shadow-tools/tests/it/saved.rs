@@ -240,6 +240,32 @@ async fn a_renamed_definition_does_not_come_back_under_its_old_name() {
 }
 
 #[tokio::test]
+async fn a_name_that_was_given_away_can_be_declared_again() {
+    // How a table gets rows of another shape: the type they have keeps it under another name.
+    let get = "fn get(code: Text): Option<Link> / {Db} { Table.get(links, code) }\n";
+    let v1 = format!("type Link = {{ url: Text }}\n\ntable links: Table<Text, Link>\n\n{get}");
+    let up = "fn linkUp(l: LinkV1): Link { Link { url: l.url, hits: 0 } }\n\nfn linkDown(l: Link): LinkV1 { LinkV1 { url: l.url } }\n";
+    let row = "type Link = { url: Text, hits: Int }\n";
+    let v2 = format!("{row}\n{up}\ntable links: Table<Text, Link> {{ from LinkV1 up linkUp down linkDown }}\n\n{get}");
+    for path in ["app.shd", "v2.shd"] {
+        let mut w = world().await;
+        let morgan = w.folder("morgan");
+        w.save(&morgan, "app.shd", &v1).await;
+        w.edit("human:ada", EditRequest { renames: vec![("Link".into(), "LinkV1".into())], ..Default::default() }).await;
+        // A file that doesn't name it as it is called now may be from before.
+        let without = v2.replace(up, "").replace(" { from LinkV1 up linkUp down linkDown }", "");
+        let e = w.refused(&morgan, path, &without).await;
+        assert_eq!(e.text, "`Link` was changed here, and is called `LinkV1` on main now");
+        assert!(e.help[0].message.ends_with(&format!("or declare another `Link` with `shadow save {path} --replace`")), "{:?}", e.help);
+        // What only names it goes along, though it reads as before.
+        let (text, replace) = if path == "app.shd" { (&v2, Replace::Nothing) } else { (&without, Replace::Both) };
+        let done = w.try_save(&morgan, path, text, Options { replace, ..to("main") }).await.unwrap();
+        assert!(done.left.is_empty() && w.has("Link", "hits").await && !w.has("LinkV1", "hits").await && w.has("get", "Option<Link>").await);
+        assert_eq!(w.has("links", "from LinkV1").await, path == "app.shd");
+    }
+}
+
+#[tokio::test]
 async fn a_file_that_uses_a_renamed_definition_follows() {
     let mut w = world().await;
     let (morgan, ada) = (w.folder("morgan"), w.folder("ada"));
