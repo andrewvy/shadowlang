@@ -153,7 +153,7 @@ async fn put_many_writes_in_parallel_in_order() {
     assert_eq!(s.get("defs/k5").await.unwrap().unwrap().body, "body 5");
     assert_eq!(s.get("defs/k3").await.unwrap().unwrap().body, "already");
     let most = f.max_in_flight();
-    assert!(most > 1 && most <= shadow_store::bucket::PUT_MANY_IN_FLIGHT, "{most} in flight at once");
+    assert!(most > 1 && most <= shadow_store::PUT_MANY_IN_FLIGHT, "{most} in flight at once");
     // An error fails the batch.
     f.set_latency(0);
     f.fail_next(403, 1);

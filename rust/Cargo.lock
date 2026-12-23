@@ -3124,7 +3124,6 @@ dependencies = [
  "shadow-lang",
  "shadow-libs",
  "shadow-runtime",
- "shadow-server",
  "shadow-store",
  "tempfile",
  "tokio",

@@ -2,20 +2,21 @@
 //! history, and bundles (merges are in `changes`).
 
 use crate::edit::{PatchObj, PatchOp};
-use crate::env::{Env, Pending, chosen_impls, table_type};
+use crate::env::{Env, EnvBase, Pending, chosen_impls, table_type};
 use crate::names::Naming;
-use crate::{CbResult, Codebase, NsMap, err, err_with, key_of, store_err};
+use crate::{CbResult, Codebase, Kind, NsMap, err, err_with, key_of, store_err};
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Map, json};
 use shadow_core::ast::{Def, ExprKind, StoredDef};
 use shadow_core::error::{DiagParts, Help};
 use shadow_core::{nested, short_hash};
-use shadow_lang::core::{by_hash, direct_deps, signal_type, walk_expr};
+use shadow_lang::core::{by_hash, direct_deps, each_term, signal_type, walk_expr};
 use shadow_lang::lint::{LintConfig, LintEnv, LintReport, apply_levels, lint_recursion, lint_term, lint_type};
 use shadow_lang::print::{Names, print_effect, print_sig, print_type};
 use shadow_lang::resolve::suggest;
 use shadow_lang::typecheck::check_term;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 /// One line of `shadow ls`.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -32,6 +33,31 @@ pub struct Logged {
     #[serde(flatten)]
     pub patch: PatchObj,
     pub hash: String,
+}
+
+/// Some of a version's tests, such as those that reach a function. A review asks for them for
+/// thousands of functions at once, so all of these share the names.
+#[derive(Debug, Clone, Default)]
+pub struct Tests {
+    all: Arc<Vec<String>>,
+    /// A bit for each of `all`.
+    some: Vec<u64>,
+}
+
+impl Tests {
+    pub fn len(&self) -> usize {
+        self.some.iter().map(|bits| bits.count_ones() as usize).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Their names, in order.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        let has = |i: usize| self.some.get(i / 64).is_some_and(|bits| bits >> (i % 64) & 1 == 1);
+        self.all.iter().enumerate().filter(move |(i, _)| has(*i)).map(|(_, n)| n.as_str())
+    }
 }
 
 /// How many patches `name_history` reads at most.
@@ -135,7 +161,7 @@ impl Codebase {
         Ok(bundled)
     }
 
-    /// Lint every definition of a namespace.
+    /// Lint every definition of a namespace that is its own, and not a library's.
     pub async fn lint_namespace(&mut self, ns: &NsMap, cfg: &LintConfig) -> CbResult<LintReport> {
         self.load_ns(ns).await?;
         let mut findings = Vec::new();
@@ -143,7 +169,10 @@ impl Codebase {
         names.sort_by(|a, b| shadow_core::hash::utf16_cmp(a.0, b.0));
         let pending = Pending::new();
         let tables = IndexMap::new();
-        let env = Env::new(self, ns, &pending, &tables);
+        let base = EnvBase::new(self, ns);
+        let env = Env::with_base(self, ns, &pending, &tables, &base);
+        let naming = Naming::new(self, ns);
+        names.retain(|(n, _)| !naming.is_library(n));
         let effects_of = |f: &shadow_core::ast::Expr| -> Option<Vec<String>> {
             match &f.k {
                 ExprKind::Ref { h, .. } => match self.try_def(h).as_deref() {
@@ -168,7 +197,8 @@ impl Codebase {
                 Def::Fn(t) | Def::Test(t) => {
                     let is_test = matches!(&*d, Def::Test(_));
                     let (performed, never) = check_term(name, &by_hash(h, t), is_test, &env).map_or((None, vec![]), |r| (Some(r.performed), r.never));
-                    let lenv = LintEnv { effects_of: &effects_of, source: None, performed: performed.as_deref(), never: &never, names: &env };
+                    let (performed, queries) = (performed.as_deref(), base.queries());
+                    let lenv = LintEnv { effects_of: &effects_of, source: None, performed, never: &never, names: &env, queries };
                     let member = h.rsplit_once('.').and_then(|(_, i)| i.parse().ok());
                     for f in lint_term(name, t, is_test, &lenv).into_iter().chain(lint_recursion(name, t, member, &lenv)) {
                         findings.push((name.clone(), f));
@@ -407,59 +437,60 @@ impl Codebase {
         }
     }
 
-    /// For each of these hashes, the tests of `ns` that reach it, directly or through what they
-    /// call (and the other members of a mutually recursive group), by name in order.
-    pub async fn tests_reaching(&mut self, ns: &NsMap, hashes: &HashSet<String>) -> CbResult<HashMap<String, Vec<String>>> {
+    /// For each of these functions, by hash, the tests of `ns` that reach it, directly or through
+    /// what they call. Functions that call each other are all reached as one is.
+    pub async fn tests_reaching(&mut self, ns: &NsMap, functions: &HashSet<String>) -> CbResult<HashMap<String, Tests>> {
         self.load_ns(ns).await?;
-        if hashes.is_empty() {
+        if functions.is_empty() {
             return Ok(HashMap::new());
         }
-        let mut comps: HashMap<&str, Vec<&String>> = HashMap::new();
-        for h in ns.values() {
-            if let Some(i) = h.rfind('.') {
-                comps.entry(&h[..i]).or_default().push(h);
+        let mut tests: Vec<(&String, &String)> = ns.iter().filter(|(_, h)| self.kind_of(h) == Some(Kind::Test)).collect();
+        tests.sort_by(|(a, _), (b, _)| shadow_core::hash::utf16_cmp(a, b));
+        // What tests reach and what each of that calls, and all of it in an order in which callers
+        // come last.
+        let mut calls: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut order: Vec<&str> = vec![];
+        let mut todo: Vec<(&str, bool)> = tests.iter().map(|(_, h)| (h.as_str(), false)).collect();
+        while let Some((key, below_done)) = todo.pop() {
+            if below_done {
+                order.push(key);
+            } else if !calls.contains_key(key) {
+                let called = self.called_under(key);
+                todo.push((key, true));
+                todo.extend(called.iter().map(|c| (*c, false)));
+                calls.insert(key, called);
             }
         }
-        // Down from the tests once, noting who refers to what; then up from each hash asked for.
-        let mut tests: HashMap<String, Vec<&String>> = HashMap::new();
-        for (n, h) in ns.iter().filter(|(_, h)| self.kind_of(h) == Some(crate::Kind::Test)) {
-            tests.entry(h.clone()).or_default().push(n);
+        // Then from the callers down: who reaches one reaches all that it calls.
+        let none = vec![0; tests.len().div_ceil(64)];
+        let mut reached: HashMap<&str, Vec<u64>> = HashMap::new();
+        for (i, (_, h)) in tests.iter().enumerate() {
+            reached.entry(h).or_insert_with(|| none.clone())[i / 64] |= 1 << (i % 64);
         }
-        let mut used_by: HashMap<String, Vec<String>> = HashMap::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut todo: Vec<String> = tests.keys().cloned().collect();
-        while let Some(x) = todo.pop() {
-            if !seen.insert(x.clone()) {
-                continue;
-            }
-            let info = self.info(&x);
-            let group = x.rfind('.').and_then(|i| comps.get(&x[..i])).into_iter().flatten().copied();
-            for d in info.iter().flat_map(|i| &i.deps).chain(group).filter(|d| **d != x) {
-                used_by.entry(d.clone()).or_default().push(x.clone());
-                if !seen.contains(d) {
-                    todo.push(d.clone());
-                }
+        for key in order.iter().rev() {
+            let Some(by) = reached.get(key).cloned() else { continue };
+            for c in &calls[key] {
+                reached.entry(c).or_insert_with(|| none.clone()).iter_mut().zip(&by).for_each(|(all, more)| *all |= more);
             }
         }
-        let mut out: HashMap<String, Vec<String>> = HashMap::new();
-        for h in hashes {
-            let mut seen: HashSet<&String> = HashSet::from([h]);
-            let mut todo = vec![h];
-            let mut names: Vec<&String> = vec![];
-            while let Some(x) = todo.pop() {
-                for u in used_by.get(x).into_iter().flatten() {
-                    if seen.insert(u) {
-                        names.extend(tests.get(u).into_iter().flatten());
-                        todo.push(u);
-                    }
-                }
-            }
-            if !names.is_empty() {
-                names.sort_by(|a, b| shadow_core::hash::utf16_cmp(a, b));
-                out.insert(h.clone(), names.into_iter().cloned().collect());
-            }
+        let all: Arc<Vec<String>> = Arc::new(tests.into_iter().map(|(n, _)| n.clone()).collect());
+        let of = |h: &String| Some((h.clone(), Tests { all: all.clone(), some: reached.get(key_of(h))?.clone() }));
+        Ok(functions.iter().filter_map(of).collect())
+    }
+
+    /// The functions and tables that the code stored as `key` refers to: a definition, or all of a
+    /// cycle, whose own members are left out. Each by its key, once.
+    fn called_under<'a>(&'a self, key: &'a str) -> Vec<&'a str> {
+        let mut called = vec![];
+        let mut add = |d: &'a Def| each_term(d, &mut |h| called.push(key_of(h)));
+        match self.defs.get(key) {
+            Some(d) => add(d),
+            None => (0..).map_while(|i| self.defs.get(&format!("{key}.{i}"))).for_each(|d| add(d)),
         }
-        Ok(out)
+        called.sort_unstable();
+        called.dedup();
+        called.retain(|c| *c != key);
+        called
     }
 
     /// Who refers to this definition directly. Asked for by its name, only the code that calls

@@ -4,22 +4,39 @@ use crate::hubaccount::page;
 use crate::hublink::list;
 use crate::workspace::{DEV_ENV, Workspace};
 use serde::Deserialize;
+use serde_json::Value;
 use shadow_core::short_hash;
 use shadow_deploy::records::EnvRecord;
 use shadow_store::http::encode_component;
 use std::time::{Duration, Instant};
 
+/// What an environment is on, and so should its servers.
 #[derive(Deserialize)]
-struct Server {
-    name: String,
+pub struct Wanted {
+    pub env: String,
+    pub ns: Option<String>,
+    pub seq: i64,
+}
+
+impl From<&EnvRecord> for Wanted {
+    fn from(r: &EnvRecord) -> Wanted {
+        Wanted { env: r.env.clone(), ns: r.ns.clone(), seq: r.seq }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct Server {
+    pub name: String,
+    /// Whose token it has, `runtime:web1`.
+    pub by: String,
     #[serde(default)]
     host: String,
-    ns: Option<String>,
+    pub ns: Option<String>,
     seq: Option<i64>,
-    at: Option<String>,
+    pub at: Option<String>,
     /// Whether others can use the database that its rows are in. None: its `shadow` is from
     /// before servers told anything but their name.
-    shared: Option<bool>,
+    pub shared: Option<bool>,
     /// The newest record that it has read: what `stays` says is about that one.
     newest: Option<i64>,
     stays: Option<String>,
@@ -38,29 +55,49 @@ const NAMED: usize = 5;
 
 impl Server {
     /// Whether it serves this record, or one after it.
-    fn is_on(&self, r: &EnvRecord) -> bool {
+    pub fn is_on(&self, r: &Wanted) -> bool {
         self.seq.is_some_and(|seq| seq >= r.seq)
     }
 
-    /// Why it goes on without this record. None: it doesn't, or not for long, or it hasn't read it yet.
-    fn stays(&self, r: &EnvRecord) -> Option<String> {
-        let why = match self.stays.as_deref().filter(|_| self.newest.is_some_and(|n| n >= r.seq))? {
-            "update" => "its shadow is too old for it".into(),
+    /// What keeps it from this record. None: nothing, or not for long, or it hasn't read it yet.
+    fn why(&self, r: &Wanted) -> Option<String> {
+        Some(match self.stays.as_deref().filter(|_| self.newest.is_some_and(|n| n >= r.seq))? {
+            "update" => "its shadow is too old for it, `shadow hub server ls` says how to update it".into(),
             "tables" => "its tables couldn't be changed, its log says why".into(),
             _ => format!("it can't open the secrets of {}, its log says why", r.env),
-        };
-        Some(match &self.ns {
-            None => format!("{} serves nothing yet: {why}", self.name),
-            on if *on == r.ns => format!("{} goes on without the last change to {}: {why}", self.name, r.env),
-            Some(on) => format!("{} stays on {}: {why}", self.name, short_hash(on)),
         })
+    }
+
+    /// The same as what it does, after its name.
+    pub fn stays(&self, r: &Wanted) -> Option<String> {
+        let why = self.why(r)?;
+        Some(match &self.ns {
+            None => format!("serves nothing yet: {why}"),
+            on if *on == r.ns => format!("goes on without the last change to {}: {why}", r.env),
+            Some(on) => format!("stays on {}: {why}", short_hash(on)),
+        })
+    }
+
+    /// Whether its `shadow` is what keeps it from a version, or from saying which one it runs.
+    pub fn is_too_old(&self) -> bool {
+        self.shared.is_none() || self.stays.as_deref() == Some("update")
+    }
+
+    /// Whether it waits for the key that opens the secrets.
+    pub fn is_keyless(&self) -> bool {
+        self.stays.as_deref() == Some("secrets")
     }
 }
 
 /// The servers that run `env` now. None: this workspace has no Hub that would know.
 async fn running(ws: &Workspace, env: &str) -> Option<Vec<Server>> {
     let got = ws.hub.as_ref()?.get_json(&format!("/v1/deploy/servers?env={}", encode_component(env))).await.ok()?;
-    let mut all: Vec<Server> = serde_json::from_value(got["servers"].clone()).ok()?;
+    read(got["servers"].clone())
+}
+
+/// The servers of an environment, from the Hub's list.
+pub fn read(all: Value) -> Option<Vec<Server>> {
+    let mut all: Vec<Server> = serde_json::from_value(all).ok()?;
     // Machines that share a token are told apart by their own names.
     let names: Vec<String> = all.iter().map(|s| s.name.clone()).collect();
     for s in &mut all {
@@ -77,13 +114,17 @@ pub async fn of(ws: &Workspace, r: &EnvRecord) -> Vec<String> {
     if all.is_empty() {
         return none(ws, &r.env).into_iter().collect();
     }
-    let line = |s: &Server| match s.stays(r) {
+    all.iter().map(|s| line(s, &r.into())).collect()
+}
+
+/// `web1 runs it at http://203.0.113.7:8080`, or what it does instead.
+pub fn line(s: &Server, r: &Wanted) -> String {
+    match s.stays(r) {
         _ if s.shared.is_none() => format!("{} runs, with a shadow too old to say which version", s.name),
         _ if s.is_on(r) => format!("{} runs it{}", s.name, s.at.as_ref().map(|at| format!(" at {at}")).unwrap_or_default()),
-        Some(why) => why,
+        Some(why) => format!("{} {why}", s.name),
         None => format!("{} is getting it ready", s.name),
-    };
-    all.iter().map(line).collect()
+    }
 }
 
 /// What to do about an environment that nobody runs. One to develop in runs when someone needs it.
@@ -102,7 +143,7 @@ pub async fn after(ws: &Workspace, r: &EnvRecord, says: Says, json: bool) {
 }
 
 async fn switched(ws: &Workspace, r: &EnvRecord, says: Says) -> Vec<String> {
-    let t0 = Instant::now();
+    let (r, t0) = (&Wanted::from(r), Instant::now());
     loop {
         let Some(mut all) = running(ws, &r.env).await else { return vec![] };
         if all.is_empty() {
@@ -113,7 +154,7 @@ async fn switched(ws: &Workspace, r: &EnvRecord, says: Says) -> Vec<String> {
         let (stuck, late): (Vec<_>, Vec<_>) = off.into_iter().partition(|s| s.stays(r).is_some());
         if late.is_empty() || t0.elapsed() > SWITCHING {
             let mut lines: Vec<String> = said(&on, says.0, says.1).into_iter().collect();
-            lines.extend(stuck.iter().filter_map(|s| s.stays(r)));
+            lines.extend(stuck.iter().map(|s| line(s, r)));
             lines.extend(said(&late, "is still getting it ready", "are still getting it ready"));
             return lines;
         }

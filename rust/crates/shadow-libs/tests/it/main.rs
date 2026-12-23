@@ -25,4 +25,5 @@ mod publishers;
 mod std_cache;
 mod std_crypto;
 mod unicode_text;
+mod whole_table;
 mod whose_impl;

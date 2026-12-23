@@ -25,7 +25,9 @@ ryu-js = "1"
 hmac = "0.12"
 url = "2"
 async-trait = "0.1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "io-util", "process"] }
+# What works everywhere, a browser tab included. Crates that need threads, files or
+# sockets ask for them under [target.'cfg(not(target_family = "wasm"))'.dependencies].
+tokio = { version = "1", features = ["rt", "macros", "time", "sync", "io-util"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "http2"] }
 futures = "0.3"
 # TLS for `shadow serve --tls-cert` and the Hub: ring, the provider reqwest's rustls already uses (no C toolchain).

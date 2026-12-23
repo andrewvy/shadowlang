@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 
 /// Wait for a future from synchronous code: on a runtime's blocking thread, or with no runtime at all.
 /// With none, a small runtime of its own drives it, so sockets and timers work there too.
+#[cfg(not(target_family = "wasm"))]
 pub fn block_on<F: Future>(f: F) -> F::Output {
     match tokio::runtime::Handle::try_current() {
         Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(|| h.block_on(f)),
@@ -22,6 +23,13 @@ pub fn block_on<F: Future>(f: F) -> F::Output {
     }
 }
 
+/// WebAssembly has one thread and its tables in memory: nothing it waits for is ever pending.
+#[cfg(target_family = "wasm")]
+pub fn block_on<F: Future>(f: F) -> F::Output {
+    futures::executor::block_on(f)
+}
+
+#[cfg(not(target_family = "wasm"))]
 fn fallback() -> &'static tokio::runtime::Runtime {
     static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
     RT.get_or_init(|| {

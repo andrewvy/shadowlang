@@ -125,16 +125,17 @@ pub fn hub_token_for(url: &str, kind: &str) -> Option<String> {
     url.trim_end_matches('/').starts_with(&format!("{}/{kind}/", s.url)).then_some(s.token)
 }
 
-fn hub_session() -> R<HubSession> {
+pub fn hub_session() -> R<HubSession> {
     read_hub_session()
         .ok_or_else(|| err_help("auth", "not signed in to a Hub", "S0801", &["sign this terminal in with your passkey: `shadow hub login <address>`"]))
 }
 
-fn client() -> R<reqwest::Client> {
+pub fn client() -> R<reqwest::Client> {
     reqwest::Client::builder().timeout(Duration::from_secs(60)).build().map_err(|e| err("internal", e.to_string()))
 }
 
-async fn hub_api(method: &str, p: &str, body: Option<Value>) -> R<Value> {
+/// One call of the Hub's API as the person who is signed in here.
+pub async fn hub_api(method: &str, p: &str, body: Option<Value>) -> R<Value> {
     let s = hub_session()?;
     call_api(&s.url, &s.token, method, p, body).await
 }
@@ -182,11 +183,11 @@ pub async fn my_passkeys() -> R<(String, Vec<shadow_deploy::webauthn::WebAuthnCr
     Ok((text(&r, "handle"), all))
 }
 
-fn enc(s: &str) -> String {
+pub fn enc(s: &str) -> String {
     shadow_store::http::encode_component(s)
 }
 
-fn host_of(url: &str) -> String {
+pub fn host_of(url: &str) -> String {
     url::Url::parse(url)
         .ok()
         .map(|u| match u.port() {
@@ -266,80 +267,10 @@ fn mmss(ms: i64) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
-async fn post_json(http: &reqwest::Client, url: &str, body: Value) -> Result<(u16, Value), reqwest::Error> {
+pub async fn post_json(http: &reqwest::Client, url: &str, body: Value) -> Result<(u16, Value), reqwest::Error> {
     let r = http.post(url).header("content-type", "application/json").body(body.to_string()).send().await?;
     let status = r.status().as_u16();
     Ok((status, r.text().await.ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(json!({}))))
-}
-
-/// `shadow hub join <sj_token> --hub <url> [--dir /var/lib/shadow] [--name server] [--systemd]`:
-/// what install.sh runs on a server. It spends a one-use join token from an environment's page for
-/// this server's own runtime token, keeps that token and the project's store in DIR (the server's
-/// SHADOW_HOME), and serves the environment from there, its data in DIR (SQLite tables, folder
-/// store): as a systemd service with --systemd, else it prints the command.
-pub async fn hub_join(a: &Args) -> R<u8> {
-    let usage = "shadow hub join <sj_token> --hub <https://hub address> [--dir /var/lib/shadow] [--name server] [--systemd]";
-    let token = a.pos.get(2).cloned().unwrap_or_default();
-    if !token.starts_with("sj_") {
-        return Err(err("usage", usage));
-    }
-    let hub = a.flag("hub").map(str::to_string).or_else(|| env_var("SHADOW_HUB_URL")).unwrap_or_default().trim_end_matches('/').to_string();
-    if !(hub.starts_with("http://") || hub.starts_with("https://")) {
-        return Err(err("usage", usage));
-    }
-    shadow_store::http::HttpStore::new(&hub, None, env_var("SHADOW_ALLOW_HTTP").as_deref() == Some("1")).map_err(|e| err("config", e.to_string()))?;
-    let dir = PathBuf::from(a.flag("dir").map(str::to_string).or_else(|| env_var("SHADOW_HOME")).unwrap_or_else(|| "/var/lib/shadow".into()));
-    let name = a.flag("name").map(str::to_string).unwrap_or_else(hostname);
-    let (status, j) = post_json(&client()?, &format!("{hub}/v1/hub/join"), json!({ "token": token, "name": name }))
-        .await
-        .map_err(|e| err("unavailable", format!("can't reach {}: {e}", host_of(&hub))))?;
-    if !(200..300).contains(&status) {
-        return Err(err("auth", j.pointer("/error/message").and_then(Value::as_str).unwrap_or("the Hub refused this join token").to_string()));
-    }
-    let field = |k: &str| j[k].as_str().unwrap_or_default().to_string();
-    let (store, runtime, env, principal, project) = (field("store"), field("token"), field("env"), field("principal"), field("project"));
-    if store.is_empty() || runtime.is_empty() || env.is_empty() {
-        return Err(err("internal", "the Hub's answer had no store, token or environment"));
-    }
-    let mut c = read_config(&dir);
-    c.insert("store".into(), json!(store));
-    c.insert("identity".into(), json!(principal));
-    write_config(&dir, &c)?;
-    let token_file = dir.join("store-token");
-    {
-        use std::io::Write;
-        let mut o = std::fs::OpenOptions::new();
-        o.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-        let mut f = o.open(&token_file).map_err(|e| err("io", format!("{}: {e}", token_file.display())))?;
-        f.write_all(format!("{runtime}\n").as_bytes()).map_err(|e| err("io", format!("{}: {e}", token_file.display())))?;
-    }
-    let data = dir.join("data");
-    std::fs::create_dir_all(&data).map_err(|e| err("io", format!("{}: {e}", data.display())))?;
-    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "shadow".into());
-    let serve = format!("{exe} serve {env} --data {} --db sqlite:{} --host 0.0.0.0", data.display(), dir.join("app.db").display());
-    eprintln!("{} Joined {project} {env} as {principal}.", green("✓"));
-    if a.on("systemd") {
-        let unit = format!(
-            "[Unit]\nDescription=Shadowlang {project} {env}\nWants=network-online.target\nAfter=network-online.target\n\n[Service]\nEnvironment=SHADOW_HOME={}\nWorkingDirectory={}\nExecStart={serve}\nRestart=always\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n",
-            dir.display(),
-            dir.display()
-        );
-        let path = "/etc/systemd/system/shadow.service";
-        std::fs::write(path, unit).map_err(|e| err("io", format!("{path}: {e}")))?;
-        for args in [&["daemon-reload"][..], &["enable", "--now", "shadow.service"][..]] {
-            let ok = std::process::Command::new("systemctl").args(args).status().map(|s| s.success()).unwrap_or(false);
-            if !ok {
-                return Err(err("io", format!("systemctl {} failed", args.join(" "))));
-            }
-        }
-        eprintln!("{} Serving {env} (systemctl status shadow).", green("✓"));
-    } else {
-        eprintln!("  Start it with:");
-        println!("SHADOW_HOME={} {serve}", dir.display());
-    }
-    Ok(0)
 }
 
 /// A Hub's address from what someone typed or copied: `hub.example.com`, `localhost:8080`, or the
@@ -558,6 +489,14 @@ fn project_slug(s: &HubSession, name: &str) -> R<String> {
 fn folder_uses(s: &HubSession) -> Option<String> {
     let cfg = read_config(&workspace_root());
     cfg.get("store").and_then(Value::as_str)?.strip_prefix(&format!("{}/p/", s.url)).map(str::to_string)
+}
+
+/// The project that a command is about: the one it names, or else the one this folder uses.
+pub fn project_of(s: &HubSession, named: Option<&str>, usage: &str) -> R<String> {
+    match named {
+        Some(n) => project_slug(s, n),
+        None => folder_uses(s).ok_or_else(|| err_help("usage", "this folder uses no project: say which", "S0801", &[usage])),
+    }
 }
 
 /// `shadow hub`: who you are, what this folder uses, and your projects.
@@ -823,7 +762,10 @@ pub async fn hub_account_command(a: &Args) -> R<Option<u8>> {
         return Ok(Some(hub_login(p(2), a.on("no-browser"), a.on("force")).await?));
     }
     if sub == "join" {
-        return Ok(Some(hub_join(a).await?));
+        return Ok(Some(crate::joining::hub_join(a).await?));
+    }
+    if sub == "server" {
+        return Ok(Some(crate::machines::server_command(a).await?));
     }
     if sub == "logout" {
         let Some(s) = read_hub_session() else {
@@ -1198,10 +1140,7 @@ async fn project_tokens(a: &Args) -> R<u8> {
         ("ls", [_]) | (_, [_, _]) => Some(rest.remove(0)),
         _ => a.flag("project"),
     };
-    let slug = match named {
-        Some(n) => project_slug(&s, n)?,
-        None => folder_uses(&s).ok_or_else(|| err_help("usage", "this folder uses no project: say which", "S0801", &[usage]))?,
-    };
+    let slug = project_of(&s, named, usage)?;
     let (org, project) = slug.split_once('/').unwrap_or_default();
     let at = format!("/v1/hub/orgs/{}/projects/{}/tokens", enc(org), enc(project));
     let words = |v: &Value| v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();

@@ -1274,11 +1274,7 @@ impl Runtime {
         if d + 1 > self.max_depth.get() {
             self.max_depth.set(d + 1);
         }
-        let r = if crate::co::in_coroutine() {
-            if crate::co::deep_enough_to_stop() { fail("runtime", "Maximum call stack size exceeded") } else { f() }
-        } else {
-            stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, f)
-        };
+        let r = crate::co::with_room(f).unwrap_or_else(crate::eval::too_deep);
         self.depth.set(d);
         r
     }

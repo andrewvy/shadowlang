@@ -37,7 +37,7 @@ const g = {
   },
   setTimeout: (f, ms) => { timers.push([f, ms]); return timers.length; }, clearTimeout() {},
   location: { href: "https://app.test/", origin: "https://app.test" }, URL, JSON, String, Promise, Map, Set,
-  window: {}, addEventListener() {}, requestAnimationFrame() {},
+  window: {}, addEventListener(t, f, o) { if (o && o.once) on[t] = f; }, requestAnimationFrame() {},
 };
 new Function(...Object.keys(g), src)(...Object.values(g));
 const settle = async () => { for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r)); };
@@ -74,9 +74,14 @@ const says = () => part.childNodes.map(n => n.data);
   part.isConnected = true; changed(); changed();
   assert.deepStrictEqual(await tick({ text: "web1" }), [2000, 1]);
 
-  // The last answer is the last one, also when the page changes elsewhere.
+  // After the last answer nothing is asked, also when the page changes elsewhere, until the reader comes back to the window.
+  const back = async a => { answer = a; fetched.length = 0; const f = on.focus; delete on.focus; f(); await settle(); return [fetched.length, says(), timers.length]; };
   await tick({ text: "done", last: true }); changed();
   assert.deepStrictEqual([says(), timers.length], [["done"], 0]);
+  assert.deepStrictEqual(await back({ text: "still done", last: true }), [1, ["still done"], 0]);
+  // By then there may be more to come again.
+  assert.deepStrictEqual(await back({ text: "starting" }), [1, ["starting"], 1]);
+  assert.deepStrictEqual([await tick({ text: "done", last: true }), typeof on.focus], [[2000, 1], "function"]);
 
   console.log("ok");
 })().catch(e => { console.error(e); process.exit(1); });

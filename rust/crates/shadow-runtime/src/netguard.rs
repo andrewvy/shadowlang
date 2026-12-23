@@ -54,12 +54,23 @@ pub async fn resolve_public(host: &str, port: u16) -> Result<Vec<SocketAddr>, St
     if let Ok(ip) = bare.parse::<IpAddr>() {
         return if is_public(ip) { Ok(vec![SocketAddr::new(ip, port)]) } else { Err(blocked(host)) };
     }
-    let found: Vec<SocketAddr> = tokio::net::lookup_host((bare, port)).await.map_err(|e| format!("{host}: {e}"))?.collect();
+    let found = look_up(bare, port).await.map_err(|e| format!("{host}: {e}"))?;
     if found.is_empty() {
         return Err(format!("{host}: no address"));
     }
     let public: Vec<SocketAddr> = found.into_iter().filter(|a| is_public(a.ip())).collect();
     if public.is_empty() { Err(blocked(host)) } else { Ok(public) }
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn look_up(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    Ok(tokio::net::lookup_host((host, port)).await?.collect())
+}
+
+/// WebAssembly has no sockets, and so nobody to ask for a name's addresses.
+#[cfg(target_family = "wasm")]
+async fn look_up(_host: &str, _port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    Ok(vec![])
 }
 
 /// Why a public-only call was refused.

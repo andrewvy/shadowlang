@@ -27,23 +27,27 @@ percent-encoding = "2"
 # Finding bytes in bytes in time proportional to both.
 memchr = "2"
 futures.workspace = true
-tokio = { workspace = true, features = ["net"] }
-# The Net effect: TLS done by the runtime, against the web's root certificates.
-rustls.workspace = true
-tokio-rustls.workspace = true
-webpki-roots = "1"
+tokio.workspace = true
 stacker.workspace = true
 # Records keep up to four values inside their one allocation.
 smallvec = "1"
-corosensei = "0.3"
 # Schedules: local times in IANA time zones (the zone database is compiled in).
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 chrono-tz = { version = "0.10", features = ["case-insensitive"] }
 # The Seal effect: AES-256-GCM, as the store service seals its files.
 aes-gcm = "0.10"
-# Image recipes: pure-Rust decoders (JPEG, PNG, GIF, WebP) and encoders (JPEG, PNG), and AVIF
-# encoding with rav1e (no assembly, so no C toolchain or nasm).
+# Image recipes: pure-Rust decoders (JPEG, PNG, GIF, WebP) and encoders (JPEG, PNG); AVIF
+# encoding is ravif below, with rav1e (no assembly, so no C toolchain or nasm).
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+# What a browser tab has none of: sockets, threads, coroutines with stacks of their own.
+tokio = { workspace = true, features = ["net", "rt-multi-thread"] }
+# The Net effect: TLS done by the runtime, against the web's root certificates.
+rustls.workspace = true
+tokio-rustls.workspace = true
+webpki-roots = "1"
+corosensei = "0.3"
 ravif = { version = "0.13", default-features = false, features = ["threading"] }
 
 [dev-dependencies]
