@@ -32,7 +32,7 @@ use shadow_deploy::records::{
 };
 use shadow_deploy::renew::{renew_trust, signed_as_of_now};
 use shadow_deploy::requests::{self, Comment, Request, Revision};
-use shadow_deploy::trust::{self, change_ids, parse_trust_key};
+use shadow_deploy::trust::{self, EnvRule, change_ids, parse_trust_key};
 use shadow_deploy::util::{count, now_ms};
 use shadow_deploy::{HubKey, NS_APPROVE, SignedEntry, Trust, pub_key_path, verify_hub};
 use shadow_libs::{Registry, Release, check_continues, check_kept_handoff, check_release_signature, handed_over};
@@ -856,16 +856,15 @@ impl GuardedStore {
         let root = self.pinned_root();
         let mut copy = Trust::load(self.inner.as_ref(), root.as_deref()).await.map_err(|e| guard(e.message()))?.ok_or_else(|| guard("no trust root yet"))?;
         copy.apply(se).map_err(|e| guard(e.message()))?;
-        // Its servers refuse a strict environment that serves what nobody approved or vouched for.
+        // Whatever a rule asks of later changes, it also approves what its environment serves now: that has to be what
+        // the people who signed it saw.
         if let Some(env) = copy.log.last().and_then(|l| l.entry.get("env")).and_then(Value::as_str)
             && let Some(rule) = copy.rule(env)
             && let Some(cur) = self.inner.get(&format!("refs/env/{env}")).await?
             && let Ok(rec) = serde_json::from_str::<EnvRecord>(&cur.body)
-            && check_vouched_for(&copy, rule, &rec).is_err()
+            && check_vouched_for(&copy, &EnvRule { approve: "always".into(), ..rule.clone() }, &rec).is_err()
         {
-            return Err(guard(format!(
-                "{env} serves something else now than what this rule approves, and its servers would refuse it: ask for the rule again"
-            )));
+            return Err(guard(format!("{env} serves something else now than what this rule approves: ask for the rule again")));
         }
         Ok(())
     }
