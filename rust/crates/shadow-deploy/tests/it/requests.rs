@@ -127,7 +127,7 @@ async fn a_request_shows_tests_apart_and_marks_the_words_that_changed() {
     };
     assert_eq!((changed("-"), changed("+")), (String::new(), "+ 1".to_string()));
     // Tests that reach what it changes, and none for the tests themselves.
-    assert_eq!(total.tested_by, ["totalAdds", "totalOfPair"]);
+    assert_eq!(total.tested_by.names().collect::<Vec<_>>(), ["totalAdds", "totalOfPair"]);
     assert!(v.names.iter().find(|n| n.name == "totalAdds").unwrap().tested_by.is_empty());
     // Its type didn't change.
     assert!(total.sig.is_empty() && total.effects_added.is_empty());

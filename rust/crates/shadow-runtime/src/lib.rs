@@ -7,6 +7,7 @@ pub mod background;
 pub mod builtins;
 pub mod bytes;
 pub mod cells;
+#[cfg_attr(target_family = "wasm", path = "co_wasm.rs")]
 pub mod co;
 pub mod compile;
 mod cost;
@@ -22,6 +23,7 @@ pub mod items;
 pub mod jets;
 pub mod memory;
 pub mod multipart;
+#[cfg_attr(target_family = "wasm", path = "net_none.rs")]
 pub mod net;
 pub mod netguard;
 pub mod objects;

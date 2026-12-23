@@ -5,7 +5,7 @@
 //! broken, so a ciphertext stored today can't be opened later by a quantum computer ("harvest
 //! now, decrypt later"). The public half (1216 bytes) sits in the signed environment record
 //! (`config.secretsKey`); the private half (a 32-byte seed) lives only on that environment's
-//! servers (`SHADOW_ENV_KEY`, or `.shadow/env-keys/<env>.key` for local work). `shadow secret set`
+//! servers (`.shadow/env-keys/<env>.key`, or `SHADOW_ENV_KEY`). `shadow secret set`
 //! encrypts a value on the person's machine to the public half and stores the ciphertext
 //! create-only at `secrets/<env>/<digest>` (`digest_bytes`, so it moves with the hash versions);
 //! the record's `config.secrets` maps each name to that digest and the origins it may be sent to.
@@ -94,6 +94,11 @@ fn derive(shared: &[u8]) -> [u8; 32] {
 /// A public key's fingerprint, as `shadow secret ls` shows it.
 pub fn key_fingerprint(public_b64: &str) -> String {
     fingerprint(public_b64)
+}
+
+/// Whether this private key opens what is sealed to the key with this fingerprint.
+pub fn key_opens(private_b64: &str, sealed_to: &str) -> bool {
+    public_of(private_b64.trim()).is_ok_and(|public| key_fingerprint(&public) == sealed_to)
 }
 
 fn fingerprint(public_b64: &str) -> String {
@@ -288,22 +293,23 @@ impl SecretSet {
         format!("{}|{}", env_public_key(rec).unwrap_or_default(), serde_json::to_string(&refs_of(rec)).unwrap_or_default())
     }
 
-    /// Fetch, check and open every secret `rec` names. Any failure fails the whole load, so a
-    /// server keeps serving its last good set rather than swapping in a partial one.
-    pub async fn load(store: &dyn ObjectStore, env: &str, rec: &EnvRecord, private_b64: Option<&str>) -> Result<SecretSet> {
+    /// Fetch, check and open every secret `rec` names, with the private key that `key` finds. Any
+    /// failure fails the whole load, so a server keeps serving its last good set rather than
+    /// swapping in a partial one.
+    pub async fn load(store: &dyn ObjectStore, env: &str, rec: &EnvRecord, key: impl FnOnce() -> Result<Option<String>>) -> Result<SecretSet> {
         let refs = refs_of(rec);
         let fingerprint = Self::fingerprint_of(rec);
         if refs.is_empty() {
             return Ok(SecretSet { values: HashMap::new(), fingerprint });
         }
-        let Some(sk) = private_b64 else {
+        let Some(sk) = key()? else {
             return Err(err(
                 "config",
-                format!("{env} has {} secret(s) but this server has no environment key (set SHADOW_ENV_KEY or --env-key-file)", refs.len()),
+                format!("this server doesn't have the key that opens the secrets of {env} (env-keys/{env}.key in its folder, or SHADOW_ENV_KEY)"),
             ));
         };
         if let Some(pk) = env_public_key(rec)
-            && public_of(sk)? != pk
+            && public_of(&sk)? != pk
         {
             return Err(err("config", format!("this server's environment key is not {env}'s key (its public key's fingerprint is {})", key_fingerprint(&pk))));
         }
@@ -315,7 +321,7 @@ impl SecretSet {
             if !digest_is(&r.hash, o.body.as_bytes()) {
                 return Err(err("verify", format!("secret {name}: the stored object does not match the hash the record pins")));
             }
-            let v = open(sk, env, &name, &o.body)?;
+            let v = open(&sk, env, &name, &o.body)?;
             values.insert(name, (v, r.allowed));
         }
         Ok(SecretSet { values, fingerprint })

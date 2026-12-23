@@ -8,10 +8,10 @@ use crate::env::behind;
 use crate::jobs;
 use crate::records::{DataUse, Entries, Lowered, RouteData, Sent};
 use serde::Serialize;
-use shadow_codebase::{Codebase, Env, EnvBase, Kind, NsMap, NsNames, TableNames, libs_of};
+use shadow_codebase::{Codebase, Env, EnvBase, Kind, NsMap, NsNames, TableNames, hash_in, libs_of};
 use shadow_core::ast::{Def, Expr, ExprKind, Label, TermDef, Type, TypeDef};
 use shadow_core::hash::utf16_cmp;
-use shadow_lang::core::{by_hash, direct_deps, grant_covers, is_eff_param, table_eff, walk_expr, walk_type};
+use shadow_lang::core::{direct_deps, grant_covers, is_eff_param, table_eff, walk_expr, walk_type};
 use shadow_lang::labels::{Labelled, Leaves, Source, To, add_labelled, answered, answers_by};
 use shadow_lang::print::Names;
 use shadow_lang::uses::{FILES, KEYS, Uses, uses};
@@ -93,7 +93,7 @@ async fn uses_in<T: Default>(cb: &mut Codebase, ns: &NsMap, hashes: &[String], t
         return Ok(T::default());
     }
     cb.load_for_checks(ns).await?;
-    cb.storage_closure(hashes.iter()).await?;
+    cb.preload(hashes).await?;
     let base = EnvBase::new(cb, ns);
     let (pending, tables) = Default::default();
     let env = Env::with_base(cb, ns, &pending, &tables, &base);
@@ -306,12 +306,12 @@ impl<'a> Version<'a> {
 fn routes_of(cb: &Codebase, h: &str) -> Vec<(String, bool)> {
     let mut found = vec![];
     if let Some(def) = cb.try_def(h).as_deref().and_then(Def::as_term) {
-        walk_expr(&by_hash(h, def).body, &mut |e| {
+        walk_expr(&def.body, &mut |e| {
             if let ExprKind::Call { f, args, .. } = &e.k
                 && let ExprKind::Builtin { name, .. } = &f.k
-                && let Some(ExprKind::Ref { h, .. }) = answers_by(name).and_then(|n| args.get(n)).map(|a| &a.k)
+                && let Some(by) = answers_by(name).and_then(|n| args.get(n)).and_then(|a| hash_in(h, a))
             {
-                found.push((h.clone(), name == "Route.with"));
+                found.push((by, name == "Route.with"));
             }
         });
     }
@@ -342,12 +342,12 @@ impl Reach {
             let some = news.iter().any(|(_, _, new)| does.shares(new));
             r.does.insert(h.clone(), does);
             let Some(def) = def.as_term().filter(|_| some) else { continue };
-            walk_expr(&by_hash(&h, def).body, &mut |e| {
-                if let ExprKind::Ref { h: used, .. } = &e.k {
-                    if cycle(used) != cycle(&h) {
-                        r.users.entry(cycle(used).into()).or_default().insert(h.clone());
+            walk_expr(&def.body, &mut |e| {
+                if let Some(used) = hash_in(&h, e) {
+                    if cycle(&used) != cycle(&h) {
+                        r.users.entry(cycle(&used).into()).or_default().insert(h.clone());
                     }
-                    due.push(used.clone());
+                    due.push(used);
                 }
             });
         }

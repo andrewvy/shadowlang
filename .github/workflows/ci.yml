@@ -205,6 +205,7 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
+          targets: wasm32-wasip1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: steps.scope.outputs.run == 'true'
         with:
@@ -219,6 +220,10 @@ jobs:
         if: steps.scope.outputs.run == 'true'
         working-directory: rust
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: cargo clippy (WebAssembly)
+        if: steps.scope.outputs.run == 'true'
+        working-directory: rust
+        run: cargo clippy --target wasm32-wasip1 -p shadow-lsp -p shadow-libs --locked -- -D warnings
 
   build:
     name: Build ${{ matrix.target }}

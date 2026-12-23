@@ -9,17 +9,42 @@
 # Windows x86_64 (use scripts/install.ps1 there). Anywhere else, build from source:
 #   cargo install --locked --git https://github.com/andrewvy/shadowlang shadow-cli
 #
+# On a server, with arguments (`curl ... | sh -s -- join ...`), it puts `shadow` in /usr/local/bin and
+# asks for root with sudo if it has to:
+#   join <token> --hub <address> [..]   then serves an environment here (`shadow hub join`)
+#   update                              then starts the environments that this machine serves again
+#
 # Settings, as environment variables (with `curl ... | VAR=value sh`):
 #   SHADOW_INSTALL_DIR  where to put `shadow` (default ~/.local/bin)
 #   SHADOW_RELEASE      a release tag to install, such as shadow-f78bc7526bfd27b2
 #   GITHUB_TOKEN        sent to the GitHub API if set, for its higher rate limit
 set -eu
+{ # Nothing runs before the whole script is here.
 
 REPO="${SHADOW_REPO:-andrewvy/shadowlang}"
-DIR="${SHADOW_INSTALL_DIR:-$HOME/.local/bin}"
 
 say() { echo "shadow install: $*" >&2; }
 die() { say "$*"; exit 1; }
+
+for_server="${1:-}"
+case "$for_server" in
+  ""|join|update) ;;
+  *) die "it takes no arguments, or \`join <token> --hub <address>\` or \`update\` on a server" ;;
+esac
+# A service is root's to make. Without systemd, or with --no-service, whoever runs this serves.
+as_root=""
+case " $* " in
+  *" --no-service "*) ;;
+  *)
+    if [ -n "$for_server" ] && [ "$(id -u)" != 0 ] && [ -d /run/systemd/system ] && command -v sudo >/dev/null 2>&1; then
+      as_root="sudo"
+    fi ;;
+esac
+if [ -n "$for_server" ] && { [ -n "$as_root" ] || [ "$(id -u)" = 0 ]; }; then
+  DIR="${SHADOW_INSTALL_DIR:-/usr/local/bin}"
+else
+  DIR="${SHADOW_INSTALL_DIR:-$HOME/.local/bin}"
+fi
 
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64|Linux-amd64) triple="x86_64-unknown-linux-gnu" ;;
@@ -75,17 +100,33 @@ got="$( (sha256sum "$tmp/shadow" 2>/dev/null || shasum -a 256 "$tmp/shadow") | c
 # It has to run here before it takes the place of the one you have.
 first=""
 [ -e "$DIR/shadow" ] || first=1
-mkdir -p "$DIR"
+$as_root mkdir -p "$DIR"
 new="$DIR/.shadow-new-$$"
-trap 'rm -rf "$tmp" "$new"' EXIT
-mv -f "$tmp/shadow" "$new"
-chmod +x "$new"
+trap 'rm -rf "$tmp"; [ ! -e "$new" ] || $as_root rm -f "$new"' EXIT
+# Copied, not moved: SELinux lets no service run a file that came from /tmp.
+$as_root cp "$tmp/shadow" "$new"
+$as_root chmod 755 "$new"
 version="$("$new" version 2>&1)" || die "the build for $triple doesn't run on this machine, so it was not installed:
   $version
 On Linux it needs glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40). Elsewhere, build it from source:
   cargo install --locked --git https://github.com/$REPO shadow-cli"
-mv -f "$new" "$DIR/shadow"
+$as_root mv -f "$new" "$DIR/shadow"
 say "installed $version ($found, $triple) to $DIR/shadow"
+
+case "$for_server" in
+  join)
+    rm -rf "$tmp"
+    trap - EXIT
+    exec $as_root "$DIR/shadow" hub "$@" ;;
+  update)
+    units="$(grep -ls '^ExecStart=.*shadow serve ' /etc/systemd/system/shadow*.service)" || say "no service here runs it: start your own again"
+    for unit in $units; do
+      unit="$(basename "$unit")"
+      $as_root systemctl restart "$unit"
+      say "started $unit again"
+    done
+    exit 0 ;;
+esac
 
 case ":$PATH:" in
   *":$DIR:"*) ;;
@@ -103,3 +144,5 @@ esac
 [ -z "$first" ] || echo "
 Start a project:
   mkdir hello && cd hello && shadow init" >&2
+exit 0
+}

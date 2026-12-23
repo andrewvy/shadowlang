@@ -368,6 +368,16 @@ async fn imported_names_hover_go_to_definition_and_complete_body() {
     let items = c.request("textDocument/completion", json!({ "textDocument": { "uri": uri }, "position": { "line": line, "character": col } })).await;
     let labels: Vec<&str> = items["items"].as_array().unwrap().iter().filter_map(|i| i["label"].as_str()).collect();
     assert!(labels.contains(&"List.take"), "{labels:?}");
+    // A buffer that holds a stored definition again isn't new.
+    let plain = "file:///scratch.shd";
+    c.notify("textDocument/didOpen", json!({ "textDocument": { "uri": plain, "languageId": "shadowlang", "version": 1, "text": text } })).await;
+    for (name, new) in [("firstTwo", false), ("firstTen", true)] {
+        let text = format!("fn {name}(xs: List<Int>): List<Int> {{ std.List.take(xs, 2) }}");
+        c.notify("textDocument/didChange", json!({ "textDocument": { "uri": plain, "version": 2 }, "contentChanges": [{ "text": text }] })).await;
+        let hover = c.request("textDocument/hover", json!({ "textDocument": { "uri": plain }, "position": at(&text, name, 0) })).await;
+        let v = hover["contents"]["value"].as_str().unwrap_or_default();
+        assert_eq!(v.contains("new in this workbench"), new, "{name}: {hover}");
+    }
     // What is built in goes by the name that code writes, types included.
     let items = c.request("textDocument/completion", json!({ "textDocument": { "uri": uri }, "position": { "line": line, "character": 0 } })).await;
     let labels: Vec<&str> = items["items"].as_array().unwrap().iter().filter_map(|i| i["label"].as_str()).collect();

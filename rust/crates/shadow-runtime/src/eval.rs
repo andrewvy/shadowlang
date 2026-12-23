@@ -2234,15 +2234,7 @@ impl Runtime {
         if costs_fuel(&e.k) {
             self.step()?;
         }
-        if crate::co::in_coroutine() {
-            // A coroutine's stack is a large reservation: stop before it runs out.
-            if crate::co::deep_enough_to_stop() {
-                return fail("runtime", "Maximum call stack size exceeded");
-            }
-            return self.eval_node(e, env, fr);
-        }
-        // Deep recursion in a program grows the stack instead of overflowing it.
-        stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || self.eval_node(e, env, fr))
+        crate::co::with_room(|| self.eval_node(e, env, fr)).unwrap_or_else(too_deep)
     }
 
     /// Take one step of fuel, failing when it runs out; between steps, check the deadline and let
@@ -2597,16 +2589,15 @@ impl Shape {
     }
 }
 
-/// One more level of a walk that recurses over a value, guarded as `eval` is: a coroutine's
-/// stack is a large reservation, so stop before it runs out; elsewhere the stack grows.
+/// One more level of a walk that recurses over a value, guarded as `eval` is.
 pub(crate) fn deeper<T>(f: impl FnOnce() -> R<T>) -> R<T> {
-    if crate::co::in_coroutine() {
-        if crate::co::deep_enough_to_stop() {
-            return fail("runtime", "Maximum call stack size exceeded");
-        }
-        return f();
-    }
-    stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, f)
+    crate::co::with_room(f).unwrap_or_else(too_deep)
+}
+
+/// What a run fails with when the stack has no room for one more level.
+#[cold]
+pub(crate) fn too_deep<T>() -> R<T> {
+    fail("runtime", "Maximum call stack size exceeded")
 }
 
 /// The `t` tag of a type, as messages name it.

@@ -1,13 +1,16 @@
 //! What a review is given to read: every name in its author's order, code folded and marked,
 //! a few names at a time, what changed since a revision, and what lies between two versions.
 
+use async_trait::async_trait;
 use serde_json::{Value, json};
 use shadow_codebase::{Codebase, EditRequest, LibChange};
+use shadow_core::StoredObject;
 use shadow_core::ast::LibDef;
 use shadow_deploy::compare::{Comparison, Entry, History, Outline, Wrote, between, json_size};
 use shadow_deploy::requests::{self, Opening};
-use shadow_store::MemoryStore;
+use shadow_store::{MemoryStore, ObjectStore, StoreError};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 async fn fresh() -> Codebase {
     let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
@@ -28,8 +31,25 @@ async fn open(cb: &mut Codebase) {
     requests::open(cb, &o, "human:ada", None).await.unwrap();
 }
 
+/// Request 1 as a review opens it, which is the same whether some of it was in memory or not.
 async fn outline(cb: &mut Codebase, since: Option<usize>, room: usize) -> Outline {
-    requests::outline(cb, None, 1, since, room, None).await.unwrap().1
+    let mut anew = Codebase::new(cb.store.clone());
+    let read = requests::outline(&mut anew, None, 1, since, room, None).await.unwrap().1;
+    for _ in 0..2 {
+        assert_eq!(json!(requests::outline(cb, None, 1, since, room, None).await.unwrap().1), json!(read));
+    }
+    read
+}
+
+/// These names of request 1 with their code: the same before and after its outline was read.
+async fn entries(cb: &mut Codebase, since: Option<usize>, names: &[&str]) -> Vec<Entry> {
+    let mut anew = Codebase::new(cb.store.clone());
+    let read = requests::entries(&mut anew, None, 1, since, names).await.unwrap();
+    requests::outline(&mut anew, None, 1, since, 0, None).await.unwrap();
+    for cb in [cb, &mut anew] {
+        assert_eq!(json!(requests::entries(cb, None, 1, since, names).await.unwrap()), json!(read));
+    }
+    read
 }
 
 fn names(o: &Outline) -> Vec<&str> {
@@ -63,11 +83,11 @@ async fn names_come_in_the_order_their_author_wrote_them_and_followers_apart() {
     assert_eq!(o.names.iter().map(|n| n.code.is_some()).collect::<Vec<_>>(), [true, false, true, false], "zebra and apple take 3 rows, price and count 4");
     assert_eq!(names(&o).len(), 4);
     // The rest, a few at a time; a name it doesn't change is left out. Asked for, a name says which tests reach it.
-    let rest = requests::entries(&mut cb, None, 1, None, &["count", "price", "nope"]).await.unwrap();
+    let rest = entries(&mut cb, None, &["count", "price", "nope"]).await;
     assert_eq!(rest.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["count", "price"]);
     assert!(rest.iter().all(|n| n.code.is_some() && n.tested_by == ["totalIsTen"]), "{rest:?}");
     // Someone who follows a link to a follower sees it too.
-    let total = requests::entries(&mut cb, None, 1, None, &["total"]).await.unwrap();
+    let total = entries(&mut cb, None, &["total"]).await;
     assert_eq!((total[0].added, total[0].removed), (0, 0));
 }
 
@@ -206,13 +226,55 @@ async fn a_revision_shows_what_is_new_since_the_one_before_and_what_was_seen_sta
     let was: Vec<&Value> = code[0]["lines"].as_array().unwrap().iter().filter(|l| l["op"] == "-").collect();
     assert!(was.len() == 1 && was[0]["s"].to_string().contains('3'), "{code}");
     // Who reads only what changed since has seen all of it, so it counts as seen in the whole.
-    let part = requests::entries(&mut cb, None, 1, Some(1), &["count"]).await.unwrap();
+    let part = entries(&mut cb, Some(1), &["count"]).await;
     assert!(part[0].seen == entry(&now, "count").seen && entry(&since, "count").seen == part[0].seen);
     assert!(requests::outline(&mut cb, None, 1, Some(3), 0, None).await.is_err(), "there is no revision 3");
     // Merged, there is nothing left to compare a revision with.
     requests::merge(&mut cb, None, 1, "human:ada").await.unwrap();
     assert_eq!(names(&outline(&mut cb, None, 100).await), ["price", "count", "total", "totalIsTen"]);
     assert!(requests::outline(&mut cb, None, 1, Some(1), 0, None).await.is_err());
+}
+
+/// A store whose definitions can't be read for a while.
+struct Away {
+    inner: Arc<dyn ObjectStore>,
+    away: AtomicBool,
+}
+
+#[async_trait]
+impl ObjectStore for Away {
+    async fn get(&self, key: &str) -> shadow_store::Result<Option<StoredObject>> {
+        if key.starts_with("defs/") && self.away.load(SeqCst) {
+            return Err(StoreError::Store("no answer".into()));
+        }
+        self.inner.get(key).await
+    }
+    async fn put_if_absent(&self, key: &str, body: &str) -> shadow_store::Result<bool> {
+        self.inner.put_if_absent(key, body).await
+    }
+    async fn put_if_match(&self, key: &str, body: &str, etag: Option<&str>) -> shadow_store::Result<Option<String>> {
+        self.inner.put_if_match(key, body, etag).await
+    }
+    async fn list(&self, prefix: &str) -> shadow_store::Result<Vec<String>> {
+        self.inner.list(prefix).await
+    }
+}
+
+#[tokio::test]
+async fn a_review_that_could_not_be_read_is_read_again() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", BASE, "base").await;
+    cb.fork("main", "next").await.unwrap();
+    edit(&mut cb, "next", "fn price(): Int { 6 }\ntest totalIsTen { total() == 12 }", "Six").await;
+    open(&mut cb).await;
+    requests::merge(&mut cb, None, 1, "human:ada").await.unwrap();
+    let store = Arc::new(Away { inner: cb.store.clone(), away: AtomicBool::new(true) });
+    let mut later = Codebase::new(store.clone());
+    let blank = requests::outline(&mut later, None, 1, None, 100, None).await.unwrap().1;
+    assert!(blank.names.iter().all(|n| n.added == 0), "{blank:?}");
+    store.away.store(false, SeqCst);
+    let o = outline(&mut later, None, 100).await;
+    assert_eq!((names(&o), entry(&o, "price").added, entry(&o, "price").tests), (vec!["price", "totalIsTen"], 1, Some(1)));
 }
 
 #[tokio::test]

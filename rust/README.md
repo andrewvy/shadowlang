@@ -53,6 +53,13 @@ Tried and left out: mold (no faster than the default rust-lld here) and opt-leve
 local builds (tests run 3x faster, but a clean build took 302 s instead of 100 s and an
 edit 29 s instead of 2 s; CI uses it, since it builds once and runs everything).
 
+### WebAssembly
+
+The checker, the interpreter with tables in memory, and the language server also compile for
+`wasm32-wasip1`, so Shadowlang can run in a browser. There is one thread there, no socket and no
+bucket: those parts are left out with `cfg(target_family = "wasm")`. CI lints that build; to try it,
+`cargo check --target wasm32-wasip1 -p shadow-lsp -p shadow-libs`.
+
 ### Running `shadow` fast in scripts
 
 - `shadow edit a.shd b.shd docs/intro.md` makes one edit per file, in order, in one process:

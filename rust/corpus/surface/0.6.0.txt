@@ -763,6 +763,7 @@ lint missing_docs (pedantic)
 lint name_case (style)
 lint needless_bool (complexity)
 lint redundant_closure (style)
+lint shadowed_impl (suspicious)
 lint shadowed_name (pedantic)
 lint stale_docs (suspicious)
 lint unreachable_pattern (suspicious)
@@ -799,6 +800,7 @@ shadow check --data
 shadow check --db
 shadow check --drop-pending
 shadow check --from
+shadow check --grant
 shadow check --notify
 shadow check --one-way
 shadow check --to
@@ -874,6 +876,7 @@ shadow forward --approve-as
 shadow forward --data
 shadow forward --db
 shadow forward --drop-pending
+shadow forward --grant
 shadow forward --notify
 shadow forward --one-way
 shadow forward --to
@@ -890,6 +893,7 @@ shadow hub --admin-token-file
 shadow hub --app
 shadow hub --bring
 shadow hub --bucket
+shadow hub --client-ip-header
 shadow hub --config
 shadow hub --data
 shadow hub --data-lease
@@ -898,6 +902,7 @@ shadow hub --db
 shadow hub --dir
 shadow hub --env
 shadow hub --env-bucket
+shadow hub --env-key-file
 shadow hub --env-objects
 shadow hub --force
 shadow hub --from
@@ -912,6 +917,7 @@ shadow hub --link
 shadow hub --name
 shadow hub --no-link
 shadow hub --no-memory
+shadow hub --no-service
 shadow hub --note
 shadow hub --objects
 shadow hub --operator-token-file
@@ -926,7 +932,7 @@ shadow hub --public-url
 shadow hub --region
 shadow hub --role
 shadow hub --scopes
-shadow hub --systemd
+shadow hub --ssh-key
 shadow hub --tls-cert
 shadow hub --tls-key
 shadow hub --trust-root
@@ -946,6 +952,7 @@ shadow hub plan
 shadow hub project
 shadow hub registry
 shadow hub serve
+shadow hub server
 shadow hub sessions
 shadow hub token
 shadow hub use
@@ -1013,6 +1020,7 @@ shadow promote --data
 shadow promote --db
 shadow promote --drop-pending
 shadow promote --from
+shadow promote --grant
 shadow promote --notify
 shadow promote --one-way
 shadow promote --to

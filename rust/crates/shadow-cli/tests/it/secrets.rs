@@ -279,15 +279,29 @@ fn sendLeak(_req: Request): Response / {{Net<other>, Secrets}} {{ sent(Http.send
     assert!(rotated, "the running server picked up the new value");
     drop(child);
 
-    // A server without the key, or with another environment's key, serves nothing.
+    // A server finds the key in its own folder. With another environment's key, or without one, it
+    // serves nothing, until the key is there.
+    let own = work.join(".shadow/env-keys/prod.key");
+    let kept = std::fs::read_to_string(&own).unwrap();
+    std::fs::remove_file(&own).unwrap();
     let wrong = work.join("wrong.key");
     std::fs::write(&wrong, "q0B2tXxqCq7bJ5lJ2KkqvYQ3eT+fM8b0w8hXz0f8l0s=").unwrap();
-    for k in [None, Some(wrong.as_path())] {
+    for k in [Some(wrong.as_path()), None] {
         let (child, base, log) = serve(work, k);
-        let r = c.get(format!("{base}/call")).send().await.unwrap();
-        assert_ne!(r.status().as_u16(), 200);
+        let call = async || c.get(format!("{base}/call")).send().await.unwrap().status().as_u16();
+        assert_ne!(call().await, 200);
         let said: Vec<String> = log.try_iter().collect();
         assert!(said.iter().any(|l| l.contains("not serving")), "{said:?}");
+        if k.is_none() {
+            std::fs::write(&own, &kept).unwrap();
+            for _ in 0..100 {
+                if call().await == 200 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert_eq!(call().await, 200);
+        }
         drop(child);
     }
 

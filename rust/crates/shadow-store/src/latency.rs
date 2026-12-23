@@ -73,7 +73,7 @@ impl LatencyStore {
             return;
         }
         let d = self.latency;
-        let _ = tokio::task::spawn_blocking(move || std::thread::sleep(d)).await;
+        let _ = crate::off_thread(move || std::thread::sleep(d)).await;
     }
 }
 
@@ -117,7 +117,7 @@ impl ObjectStore for LatencyStore {
     async fn put_many(&self, items: &[(String, String)]) -> Result<Vec<bool>> {
         use futures::{StreamExt, TryStreamExt};
         let puts: Vec<_> = items.iter().map(|(k, b)| self.put_if_absent(k, b)).collect();
-        futures::stream::iter(puts).buffered(crate::bucket::PUT_MANY_IN_FLIGHT).try_collect().await
+        futures::stream::iter(puts).buffered(crate::PUT_MANY_IN_FLIGHT).try_collect().await
     }
     async fn delete(&self, key: &str) -> Result<bool> {
         self.wait(&self.deletes).await;

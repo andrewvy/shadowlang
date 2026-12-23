@@ -46,9 +46,9 @@ fn scopes_of(a: &Args) -> R<Vec<String>> {
     Ok(scopes)
 }
 
-const HUB_COMMANDS: [&str; 19] = [
-    "login", "logout", "me", "sessions", "project", "use", "open", "token", "org", "member", "invite", "registry", "bucket", "join", "serve", "check", "fly",
-    "plan", "operator",
+const HUB_COMMANDS: [&str; 20] = [
+    "login", "logout", "me", "sessions", "project", "use", "open", "token", "org", "member", "invite", "registry", "bucket", "server", "join", "serve",
+    "check", "fly", "plan", "operator",
 ];
 
 pub async fn store_command(a: &Args) -> R<u8> {

@@ -13,10 +13,11 @@ use crate::diff::{Line, line_diff};
 use crate::lineage::{self, Branch, Step};
 use crate::records::DataUse;
 use futures::future::join_all;
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
-use shadow_codebase::{Change, Codebase, Kind, Move, Naming, NsMap, PatchObj, PatchOp};
+use shadow_codebase::{Change, Codebase, Kind, Move, Naming, NsMap, PatchObj, PatchOp, Tests};
 use shadow_core::ast::{Def, LibDef};
+use shadow_core::hash_of;
 use shadow_lang::mark::{Mark, Piece, is_builtin, marked};
 use shadow_lang::print::print_pin;
 use shadow_store::PARALLEL_READS;
@@ -73,15 +74,16 @@ pub struct NameChange {
     pub data: Option<DataUse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data_was: Option<DataUse>,
-    /// The tests that reach it in the later version, by name (empty for tests, types and what is removed).
-    pub tested_by: Vec<String>,
+    /// The tests that reach it in the later version (none for tests, types and what is removed).
+    #[serde(serialize_with = "names_of")]
+    pub tested_by: Tests,
     /// What someone who read this diff has seen (`Entry::seen`).
     #[serde(skip)]
     pub seen: String,
 }
 
 /// One change to a comparison: its id, and the names it wrote and renamed, in order.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Wrote {
     pub id: String,
     pub names: Vec<String>,
@@ -112,8 +114,9 @@ impl Wrote {
     /// moved to follow them is left out.
     pub async fn patch(cb: &Codebase, id: &str, p: &PatchObj) -> Wrote {
         let mut w = Wrote { id: id.into(), ..Default::default() };
-        for c in p.set.iter().flat_map(|s| &s.added) {
-            if let Ok(c) = cb.get_change(c).await {
+        let added: Vec<&String> = p.set.iter().flat_map(|s| &s.added).collect();
+        for some in added.chunks(PARALLEL_READS) {
+            for c in join_all(some.iter().map(|c| cb.get_change(c))).await.iter().flatten() {
                 w.moves(c.told());
             }
         }
@@ -282,15 +285,22 @@ pub struct Comparison {
     by: HashMap<String, Vec<String>>,
     /// What this is the latest part of (`part_of`).
     whole: Option<Box<Comparison>>,
+    /// Stands for all that this was made from. None: some of that couldn't be read, so nothing
+    /// that is read of this stays in memory.
+    key: Option<String>,
 }
 
 impl Comparison {
     /// Compare two versions. `wrote` holds the changes between them, oldest first; with none
     /// known, every name that differs counts as written (`read` still tells the ones that only
-    /// follow, by their source).
+    /// follow, by their source). Each part of a review's page asks for it again, so it stays in
+    /// memory.
     pub async fn new(cb: &mut Codebase, before: NsMap, after: NsMap, wrote: &[Wrote]) -> Comparison {
-        let _ = cb.load_ns(&before).await;
-        let _ = cb.load_ns(&after).await;
+        let key = hash_of(&json!([before.digest(), after.digest(), wrote]));
+        if let Some(known) = cb.known::<Comparison>(&key) {
+            return Comparison::clone(&known);
+        }
+        let loaded = [cb.load_ns(&before).await, cb.load_ns(&after).await];
         let (was, is) = (cb.opaque_types(&before), cb.opaque_types(&after));
         let mut by: HashMap<String, Vec<String>> = HashMap::new();
         let mut order: HashMap<&String, usize> = HashMap::new();
@@ -307,7 +317,9 @@ impl Comparison {
         }
         // Code that only calls things by other names now keeps its hash, and so does a type that
         // others may look inside: their text changed all the same.
-        let relisted: HashSet<String> = cb.relisted(&before, &after).await.unwrap_or_default().into_iter().collect();
+        let relisted = cb.relisted(&before, &after).await;
+        let complete = relisted.is_ok() && loaded.iter().all(|l| l.is_ok());
+        let relisted: HashSet<String> = relisted.unwrap_or_default().into_iter().collect();
         let named = [cb.naming(&before), cb.naming(&after)];
         let mut same_hash: HashSet<String> = HashSet::new();
         for (n, _) in after.iter().filter(|(n, h)| before.get(*n) == Some(h)) {
@@ -336,13 +348,19 @@ impl Comparison {
             names.into_iter().filter(|n| !old_names.contains(n)).partition(|n| wrote.is_empty() || by.contains_key(*n) || !kept(n));
         written.sort_by_key(|n| order.get(*n).copied().unwrap_or(usize::MAX));
         let (written, follows) = (written.into_iter().cloned().collect(), follows.into_iter().cloned().collect());
-        Comparison { before, after, written, follows, renamed, by, whole: None }
+        let bytes = before.bytes() + after.bytes() + by.iter().map(|(n, ids)| n.len() + ids_bytes(ids)).sum::<usize>();
+        let new = Comparison { before, after, written, follows, renamed, by, whole: None, key: complete.then(|| key.clone()) };
+        if complete {
+            cb.remember(&key, Arc::new(new.clone()), bytes);
+        }
+        new
     }
 
     /// This is only the last part of `whole`: what changed since someone read it. Who reads the
     /// part has then seen all of a definition, so its `seen` is what it is in the whole.
     pub fn part_of(self, whole: Comparison) -> Comparison {
-        Comparison { whole: Some(Box::new(whole)), ..self }
+        let key = self.key.as_ref().zip(whole.key.as_ref()).map(|both| hash_of(&json!(both)));
+        Comparison { key, whole: Some(Box::new(whole)), ..self }
     }
 
     /// Is this a name in either version?
@@ -365,16 +383,38 @@ impl Comparison {
 
     /// These names with their sources compared, and which tests reach each.
     pub async fn read<S: AsRef<str>>(&self, cb: &mut Codebase, names: &[S]) -> Vec<NameChange> {
-        let data = self.data(cb, names.iter().map(|n| n.as_ref())).await;
+        let data = self.data(cb, names.iter().map(|n| n.as_ref())).await.unwrap_or_default();
         self.read_with(cb, names, data.uses).await
     }
 
     /// What the functions among these names do with the program's data, but for those kept for
     /// tests.
-    async fn data(&self, cb: &mut Codebase, names: impl Iterator<Item = &str>) -> Compared {
+    async fn data(&self, cb: &mut Codebase, names: impl Iterator<Item = &str>) -> Result<Compared> {
         let names: Vec<_> = names.filter(|n| !for_tests(n, "")).map(|n| (n, self.old_name(n))).collect();
         let changed: Vec<_> = self.written.iter().chain(&self.follows).map(|n| (n.as_str(), self.old_name(n))).collect();
-        data::compare(cb, &self.before, &self.after, &names, &changed).await.unwrap_or_default()
+        data::compare(cb, &self.before, &self.after, &names, &changed).await
+    }
+
+    /// The names that an outline lists, read, and what is new in what all of the code does with
+    /// data. It stays in memory too, unless some of it couldn't be read.
+    async fn overview(&self, cb: &mut Codebase) -> Arc<Overview> {
+        if let Some(known) = self.known_overview(cb) {
+            return known;
+        }
+        let some = &self.written[..self.written.len().min(MAX_OUTLINE)];
+        // One that nobody edited can do something new with data too: through a library's new version.
+        let data = self.data(cb, some.iter().chain(&self.follows).map(String::as_str)).await;
+        let key = self.key.as_ref().filter(|_| data.is_ok());
+        let Compared { uses, news } = data.unwrap_or_default();
+        let read = Arc::new(Overview { names: self.read_with(cb, some, uses).await, news });
+        if let Some(key) = key {
+            cb.remember(&overview_of(key), read.clone(), read.bytes());
+        }
+        read
+    }
+
+    fn known_overview(&self, cb: &Codebase) -> Option<Arc<Overview>> {
+        cb.known(&overview_of(self.key.as_ref()?))
     }
 
     /// What a name was in the version before.
@@ -427,7 +467,7 @@ impl Comparison {
                 Some((w, was)) => w.seen(cb, was, &name, is_now),
                 None => seen_of(b.is_some().then_some(old.as_str()), is_now),
             };
-            let tested_by = if kind == "test" { vec![] } else { a.as_ref().and_then(|h| reaching.get(h)).cloned().unwrap_or_default() };
+            let tested_by = a.as_ref().filter(|_| kind != "test").and_then(|h| reaching.get(h)).cloned().unwrap_or_default();
             let by = self.by.get(&name).cloned().unwrap_or_default();
             let [data_was, data] = data.remove(&name).unwrap_or_default();
             out.push(NameChange {
@@ -456,13 +496,11 @@ impl Comparison {
     /// their code as long as it fits in `room` rows; one too long for what is left goes without.
     /// `width`: how many characters a row holds, when lines wrap where they are shown.
     pub async fn outline(&self, cb: &mut Codebase, room: usize, width: Option<usize>) -> Outline {
-        let some = &self.written[..self.written.len().min(MAX_OUTLINE)];
-        // One that nobody edited can do something new with data too: through a library's new version.
-        let Compared { uses, news } = self.data(cb, some.iter().chain(&self.follows).map(String::as_str)).await;
-        let (same, changed): (Vec<NameChange>, Vec<NameChange>) = self.read_with(cb, some, uses).await.into_iter().partition(|n| n.derived);
-        let mut follows: Vec<String> = self.follows.iter().cloned().chain(same.into_iter().map(|n| n.name)).collect();
+        let read = self.overview(cb).await;
+        let (same, changed): (Vec<&NameChange>, Vec<&NameChange>) = read.names.iter().partition(|n| n.derived);
+        let mut follows: Vec<String> = self.follows.iter().chain(same.into_iter().map(|n| &n.name)).cloned().collect();
         follows.sort_by(|a, b| shadow_core::hash::utf16_cmp(a, b));
-        let edits: Vec<Option<String>> = changed.iter().map(edit_of).collect();
+        let edits: Vec<Option<String>> = changed.iter().map(|n| edit_of(n)).collect();
         let mut count: HashMap<&String, usize> = HashMap::new();
         for e in edits.iter().flatten() {
             *count.entry(e).or_default() += 1;
@@ -472,21 +510,29 @@ impl Comparison {
         for (n, e) in changed.iter().zip(&edits) {
             let mut x = Entry::of(n, width);
             x.like = e.clone().filter(|e| count.get(e).is_some_and(|c| *c >= ALIKE));
-            x.tested_by = vec![];
             if x.rows <= left {
                 left -= x.rows;
                 x.code = Some(self.code(n));
             }
             names.push(x);
         }
-        Outline { names, follows, more_names: self.written.len() - some.len(), more_follows: 0, data: news }
+        Outline { names, follows, more_names: self.written.len() - read.names.len(), more_follows: 0, data: read.news.clone() }
     }
 
     /// These names with their code; ones that don't differ are left out.
     pub async fn entries(&self, cb: &mut Codebase, names: &[&str]) -> Vec<Entry> {
-        let some: Vec<&str> = names.iter().copied().filter(|n| self.has(n)).collect();
-        let read = self.read(cb, &some).await;
-        read.iter().map(|n| Entry { code: Some(self.code(n)), ..Entry::of(n, None) }).collect()
+        let names: Vec<&str> = names.iter().copied().filter(|n| self.has(n)).collect();
+        // Whoever opens one of them has the outline, so most were read for that.
+        let overview = self.known_overview(cb);
+        let mut read: HashMap<&str, &NameChange> = overview.iter().flat_map(|o| &o.names).map(|n| (n.name.as_str(), n)).collect();
+        let others: Vec<&str> = names.iter().copied().filter(|n| !read.contains_key(n)).collect();
+        let others = self.read(cb, &others).await;
+        read.extend(others.iter().map(|n| (n.name.as_str(), n)));
+        let entry = |n: &NameChange| {
+            let tested_by = n.tested_by.names().take(MAX_TESTS).map(str::to_string).collect();
+            Entry { code: Some(self.code(n)), tested_by, ..Entry::of(n, None) }
+        };
+        names.iter().filter_map(|n| read.get(n)).map(|n| entry(n)).collect()
     }
 
     /// A name's lines as shown: numbered, marked, and folded where nothing changed.
@@ -498,6 +544,32 @@ impl Comparison {
         };
         stretches(&n.lines, side("-", &self.before), side("+", &self.after))
     }
+}
+
+/// The key of a comparison's overview, by that of the comparison.
+fn overview_of(key: &str) -> String {
+    format!("overview of {key}")
+}
+
+/// What an outline is made of.
+struct Overview {
+    /// The first names that the changes wrote.
+    names: Vec<NameChange>,
+    /// What the code of all of them does with the program's data that it did not do before.
+    news: News,
+}
+
+impl Overview {
+    /// About how much memory it takes.
+    fn bytes(&self) -> usize {
+        let line = |l: &Line| 80 + l.text.len() + l.parts.iter().map(|p| 32 + p.text.len()).sum::<usize>();
+        self.names.iter().map(|n| 1_000 + ids_bytes(&n.by) + n.lines.iter().chain(&n.sig).map(line).sum::<usize>()).sum()
+    }
+}
+
+/// About how much memory a list of ids takes.
+fn ids_bytes(ids: &[String]) -> usize {
+    ids.iter().map(|id| 24 + id.len()).sum()
 }
 
 /// Every name between two versions, as a review lists them.
@@ -538,6 +610,10 @@ impl Outline {
             n.code = code.filter(|c| take(&mut left, json_size(c)));
         }
     }
+}
+
+fn names_of<S: Serializer>(tests: &Tests, to: S) -> std::result::Result<S::Ok, S::Error> {
+    to.collect_seq(tests.names())
 }
 
 /// Bytes a value takes in a JSON list.
@@ -623,7 +699,7 @@ impl Entry {
             data: n.data.clone(),
             data_was: n.data_was.clone(),
             tests: code_fn.then_some(n.tested_by.len()),
-            tested_by: n.tested_by.iter().take(MAX_TESTS).cloned().collect(),
+            tested_by: vec![],
             code: None,
         }
     }
@@ -757,13 +833,14 @@ fn bits(pieces: &[Piece], l: &Line) -> Vec<Bit> {
 
 /// What someone has seen who read a definition's source before and after a change.
 fn seen_of(before: Option<&str>, after: Option<&str>) -> String {
-    digest(&shadow_core::hash_of(&json!([before, after])))
+    digest(&hash_of(&json!([before, after])))
 }
 
-/// The first 16 characters of a hash's body: enough to tell two edits of one review apart.
+/// The first 32 characters of a hash's body: enough that nobody can write two edits which have the
+/// same.
 fn digest(hash: &str) -> String {
     let body = shadow_core::hash::split_hash(hash).map_or(hash, |(_, h)| h);
-    body.chars().take(16).collect()
+    body.chars().take(32).collect()
 }
 
 /// What an edit did apart from where: the words removed and added, each once. None for a name
@@ -782,7 +859,7 @@ fn edit_of(n: &NameChange) -> Option<String> {
     }
     words.sort();
     words.dedup();
-    (!words.is_empty() && words.len() <= 12).then(|| digest(&shadow_core::hash_of(&json!(words))))
+    (!words.is_empty() && words.len() <= 12).then(|| digest(&hash_of(&json!(words))))
 }
 
 /// A name a change renamed (or that went away while another came with the same hash) shows as
@@ -827,5 +904,45 @@ fn kind_name(k: Option<Kind>) -> &'static str {
         Some(Kind::Table) => "table",
         Some(Kind::Lib) => "lib",
         Some(Kind::Fn | Kind::Impl) | None => "fn",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shadow_codebase::EditRequest;
+    use shadow_store::MemoryStore;
+
+    /// Every part of a review's page asks for the comparison again.
+    #[tokio::test]
+    async fn the_code_of_a_review_is_read_once() {
+        let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
+        cb.init().await.unwrap();
+        let mut versions = vec![];
+        for price in 5..8 {
+            let source = Some(format!("fn price(): Int {{ {price} }}"));
+            let e = EditRequest { source, author: "human:ada".into(), intent: "Price it".into(), ..Default::default() };
+            let made = cb.edit("main", &e).await.unwrap().result;
+            versions.push(cb.get_ns(&made).await.unwrap());
+        }
+        let wrote = |id: &str| [Wrote { id: id.into(), names: vec!["price".into()], ..Default::default() }];
+        let read = async |cb: &mut Codebase, from: usize, to: usize, by: &str| {
+            let c = Comparison::new(cb, versions[from].clone(), versions[to].clone(), &wrote(by)).await;
+            c.overview(cb).await
+        };
+        let first = read(&mut cb, 0, 1, "a").await;
+        assert!(Arc::ptr_eq(&first, &read(&mut cb, 0, 1, "a").await));
+        // Not once the target or the branch has moved, nor for other changes that do the same.
+        for (from, to, by) in [(2, 1, "a"), (0, 2, "a"), (1, 0, "a"), (0, 1, "b")] {
+            assert!(!Arc::ptr_eq(&first, &read(&mut cb, from, to, by).await));
+        }
+        // What changed since a revision is another review than the whole.
+        let part = async |cb: &mut Codebase, was: usize| {
+            let whole = Comparison::new(cb, versions[was].clone(), versions[1].clone(), &wrote("a")).await;
+            Comparison::new(cb, versions[2].clone(), versions[1].clone(), &wrote("a")).await.part_of(whole)
+        };
+        let since = part(&mut cb, 0).await.overview(&mut cb).await;
+        assert!(Arc::ptr_eq(&since, &part(&mut cb, 0).await.overview(&mut cb).await));
+        assert!(!Arc::ptr_eq(&since, &read(&mut cb, 2, 1, "a").await) && !Arc::ptr_eq(&since, &part(&mut cb, 2).await.overview(&mut cb).await));
     }
 }

@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
 use serde_json::json;
 use shadow_core::StoredObject;
-use shadow_store::bucket::PUT_MANY_IN_FLIGHT;
+use shadow_store::PUT_MANY_IN_FLIGHT;
 use shadow_store::recent::{Recent, number};
 use shadow_store::{ObjectStore, StoreError, StoreInfo};
 use std::collections::HashMap;

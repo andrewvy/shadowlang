@@ -13,7 +13,7 @@ function watch(el){if(el.__seen)return;el.__seen=1;eye=eye||new IntersectionObse
 // `live-when="back"`: loaded again when the reader comes back to this window, unless they are typing in it.
 const typing=t=>!!t&&(t.isContentEditable||/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
 addEventListener("focus",()=>{const a=document.activeElement;for(const el of document.querySelectorAll("[live-src][live-when=back]"))if(!(typing(a)&&el.contains(a)))refresh(el)});
-// `live-when="every 2s"`: loaded again every 2 seconds while this page is on the screen, until an answer says `x-live: last`. What an answer doesn't change stays the same element. A server that is out of reach, refuses or sends elsewhere (to sign in, say) is asked less and less often, down to once a minute.
+// `live-when="every 2s"`: loaded again every 2 seconds while this page is on the screen, until an answer says `x-live: last`; from then on when the reader comes back to this window. What an answer doesn't change stays the same element. A server that is out of reach, refuses or sends elsewhere (to sign in, say) is asked less and less often, down to once a minute.
 const seconds=el=>+(/^every ([1-9]\d*)s$/.exec(el.getAttribute("live-when"))||[])[1]||0;
 function every(el){let wait=seconds(el);if(!wait||el.__every)return;el.__every=1;
 const next=()=>setTimeout(run,wait*1000);
@@ -22,7 +22,7 @@ if(document.hidden){document.addEventListener("visibilitychange",run,{once:true}
 let last=false;wait=Math.max(s,Math.min(wait*2,60));
 try{const r=await fetch(el.getAttribute("live-src"),{headers:{"x-live":"1"},credentials:"same-origin"});
 if(r.ok&&!r.redirected){const t=document.createElement("template");t.innerHTML=await r.text();morphIn(el,t.content);spySoon();wait=s;last=r.headers.get("x-live")==="last"}}catch(x){}
-if(!last)next()}
+if(last)addEventListener("focus",run,{once:true});else next()}
 next()}
 // `live-spy`: a list of links to parts of this page. The one being read is marked aria-current, and stays in view where the list scrolls by itself. In a list of other pages, the one marked as this page comes into view as the page opens.
 let spying=0;

@@ -11,7 +11,7 @@
 //! Credentials come only from the environment, never from the address.
 
 use crate::sigv4::{self, Credentials, EMPTY_SHA};
-use crate::{ObjectStore, Result, StoreError, StoreInfo};
+use crate::{ObjectStore, PUT_MANY_IN_FLIGHT, Result, StoreError, StoreInfo};
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
 use shadow_core::StoredObject;
@@ -42,8 +42,6 @@ pub struct BucketOptions {
 }
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-/// Create-only writes in flight at once in `put_many` (as the Hub's /v1/batch).
-pub const PUT_MANY_IN_FLIGHT: usize = 16;
 /// The most a bucket may answer with; anything bigger is hostile or broken.
 pub const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
