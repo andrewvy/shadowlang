@@ -87,6 +87,13 @@ pub fn chars(s: &str) -> Vec<&str> {
     out
 }
 
+/// A number and what it counts: "1 test", "3 tests".
+pub fn counted(n: impl std::fmt::Display, one: &str) -> String {
+    let n = n.to_string();
+    let s = if n == "1" { "" } else { "s" };
+    format!("{n} {one}{s}")
+}
+
 /// How many characters `s` has.
 pub fn count(s: &str) -> usize {
     if s.is_ascii() {
@@ -215,6 +222,11 @@ pub fn substring(s: &str, from: i64, to: i64) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_is_counted_without_an_s() {
+        assert_eq!([0, 1, 2, 11].map(|n| counted(n, "test")), ["0 tests", "1 test", "2 tests", "11 tests"]);
+    }
 
     #[test]
     fn characters_are_what_a_person_sees() {

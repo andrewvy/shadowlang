@@ -24,7 +24,7 @@ use shadow_deploy::look::Look;
 use shadow_deploy::requests;
 use shadow_deploy::review::failed_tests;
 use shadow_deploy::tables::{self, Done};
-use shadow_deploy::util::iso_now;
+use shadow_deploy::util::{count, iso_now};
 use shadow_deploy::waiting::Waiting;
 use shadow_lang::diagnostics::{RenderOpts, diagnostic_json, explain, explain_index, render_all, render_warnings};
 use shadow_lang::lint::LintConfig;
@@ -700,7 +700,11 @@ async fn shadow_lint(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
             return Ok("no warnings".into());
         }
         if !denied.is_empty() {
-            parts.push(format!("{} lint error(s) set to deny: shadow_edit will refuse this source until they are fixed", denied.len()));
+            parts.push(format!(
+                "{} set to deny: shadow_edit will refuse this source until {} fixed",
+                count(denied.len(), "lint error"),
+                if denied.len() == 1 { "it is" } else { "they are" }
+            ));
         }
         return Ok(parts.join("\n\n") + &warning_text(&warnings, Some(&source)));
     }

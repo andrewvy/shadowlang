@@ -512,6 +512,16 @@ fn with_named_effects(want: Value) -> Value {
     if s.contains("\"S0403\"") { serde_json::from_str(&s.replace("$0", "e")).unwrap() } else { want }
 }
 
+/// The corpus titles a refused edit "patch rejected: 1 definition(s) failed to check".
+fn with_newer_title(want: Value) -> Value {
+    let Some(old) = want["error"]["message"].as_str().and_then(|m| m.strip_prefix("patch rejected: ")) else { return want };
+    let (title, rest) = old.split_once('\n').unwrap();
+    let title = title.replace("(s)", if title.starts_with("1 ") { "" } else { "s" });
+    let mut want = want.clone();
+    want["error"]["message"] = format!("{title}; nothing was saved\n{rest}").into();
+    want
+}
+
 /// A misspelt name whose closest builtin was one that is gone (`Emal.send` for `Email.send`,
 /// `Htp.fetch` for `Http.fetch`) now has no builtin close enough, so it gets the general help
 /// instead of that suggestion.
@@ -716,7 +726,7 @@ fn edits_match_the_corpus() {
         };
         let (got, want) = if source.contains("\\r") { without_cr_escapes(got, want) } else { (got, want) };
         let (got, want) = without_removed_effects(got, want);
-        let want = with_named_effects(want);
+        let want = with_newer_title(with_named_effects(want));
         // A newer builtin can be among the three closest names (`Request.id` for `xid`); it is
         // left out above, so the corpus's list may name one more.
         let want = fit_suggestions(want, &got);

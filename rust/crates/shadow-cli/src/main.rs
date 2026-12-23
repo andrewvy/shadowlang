@@ -1647,7 +1647,7 @@ async fn lint_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str, li
 /// JSON in the runtime's form.
 pub(crate) fn args_of(name: &str, params: &[Type], raw: &[String]) -> R<Vec<shadow_runtime::Value>> {
     if raw.len() != params.len() {
-        return Err(err("usage", format!("{name} takes {} argument(s), got {}", params.len(), raw.len())));
+        return Err(err("usage", format!("{name} takes {}, got {}", count(params.len(), "argument"), raw.len())));
     }
     let mut args = vec![];
     for (i, (r, t)) in raw.iter().zip(params).enumerate() {
@@ -2482,7 +2482,11 @@ async fn doc_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str) -> 
     if a.on("check") {
         let problems = check_docs(&mut ws.envs.cb, &ns, &map).await?;
         let text = if problems.is_empty() {
-            format!("{} doc(s), all current", map.names.len() + map.pages.len() + map.guides.len() + usize::from(map.readme.is_some()))
+            match map.names.len() + map.pages.len() + map.guides.len() + usize::from(map.readme.is_some()) {
+                0 => "no docs yet".into(),
+                1 => "1 doc, up to date".into(),
+                n => format!("{n} docs, all up to date"),
+            }
         } else {
             problems.iter().map(|p| format!("{} {}", if p.kind == "stale" { "~" } else { "!" }, p.message)).collect::<Vec<_>>().join("\n")
         };
@@ -2662,7 +2666,11 @@ async fn scratch_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
         Some(file) => {
             std::fs::write(file, &text).map_err(|e| err("io", format!("{file}: {e}")))?;
             let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
-            out(json, &format!("wrote {} definition(s) to {file}. Edit it, then: shadow save {file}", entries.len()), json!({ "file": file, "names": names }));
+            out(
+                json,
+                &format!("wrote {} to {file}. Edit it, then: shadow save {file}", count(entries.len(), "definition")),
+                json!({ "file": file, "names": names }),
+            );
         }
         None => out(json, &text, json!({ "text": text })),
     }

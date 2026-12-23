@@ -8,6 +8,7 @@ use crate::receive::{STREAMED, whole_body};
 use crate::value::*;
 use sha2::{Digest, Sha256};
 use shadow_core::ast::Type;
+use shadow_core::text::counted;
 use std::collections::HashSet;
 
 /// Request bodies larger than this are refused with 413 before any code runs.
@@ -1078,7 +1079,8 @@ pub fn route_signature_problem(route: &str, params: &[String]) -> Option<String>
     if body {
         kinds.push("the body is Text");
     }
-    let want_text = if shape.is_empty() { "no parameters".to_string() } else { format!("{want} parameter(s) ({}): {}", shape.join(", "), kinds.join(", ")) };
+    let want_text =
+        if shape.is_empty() { "no parameters".to_string() } else { format!("{} ({}): {}", counted(want, "parameter"), shape.join(", "), kinds.join(", ")) };
     let bad = params.iter().enumerate().any(|(i, p)| !(p == "Text" || (p == "Int" && i < names.len() && !names[i].starts_with('*'))));
     if params.len() != want || bad {
         let takes = if params.is_empty() { "nothing".to_string() } else { params.join(", ") };

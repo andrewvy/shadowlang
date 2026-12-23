@@ -7,6 +7,7 @@ use crate::html::html;
 use crate::value::*;
 use shadow_core::ast::{Type, plain_name};
 use shadow_core::hash::utf16_cmp;
+use shadow_core::text::counted;
 use shadow_lang::core::{builtin_typedef, erase_effect_args, subst_params};
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
@@ -986,7 +987,7 @@ impl S<'_> {
                         Some(other) => return Ok(Err(inside.says(&format!("expected a list, found {}", found(other))))),
                     };
                     if xs.len() != ts.len() {
-                        return Ok(Err(at.says(&format!("{c} takes {} value(s), found {}", ts.len(), xs.len()))));
+                        return Ok(Err(at.says(&format!("{c} takes {}, found {}", counted(ts.len(), "value"), xs.len()))));
                     }
                     let mut a = Vec::with_capacity(ts.len());
                     for (i, (x, et)) in xs.iter().zip(ts).enumerate() {

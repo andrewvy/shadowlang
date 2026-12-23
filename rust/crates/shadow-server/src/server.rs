@@ -35,6 +35,7 @@ use shadow_codebase::Codebase;
 use shadow_core::ast::{Def, ExprKind, Type};
 use shadow_core::hash::short_hash;
 use shadow_core::nested;
+use shadow_core::text::counted;
 use shadow_db::{Database, SqlTables, told};
 use shadow_deploy::env::Environments;
 use shadow_deploy::gc::FileParts;
@@ -507,7 +508,7 @@ impl State {
         match shadow_deploy::secrets::SecretSet::load(self.store.as_ref(), &self.env, rec, || self.private_key()).await {
             Ok(set) => {
                 if !set.names().is_empty() {
-                    (self.log)(&format!("{}: opened {} secret(s): {}", self.env, set.names().len(), set.names().join(", ")));
+                    (self.log)(&format!("{}: opened {}: {}", self.env, counted(set.names().len(), "secret"), set.names().join(", ")));
                 }
                 *self.handler.secrets.write().unwrap() = Arc::new(set);
                 *self.secrets_failed.lock().unwrap() = None;

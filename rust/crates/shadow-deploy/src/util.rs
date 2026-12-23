@@ -3,10 +3,7 @@
 use base64::Engine;
 use sha2::{Digest, Sha256};
 
-/// "1 approval", "2 approvals".
-pub fn count(n: i64, one: &str) -> String {
-    if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") }
-}
+pub use shadow_core::text::counted as count;
 
 /// "1 person", "2 people".
 pub fn people(n: i64) -> String {

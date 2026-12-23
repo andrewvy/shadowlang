@@ -730,7 +730,7 @@ help: convert the number to text
 2 |   Int.toText(n + 1)
   |   ~~~~~~~~~~~~~~~~~
 
-error: patch rejected: 1 definition failed to check; nothing was written
+error: 1 definition failed to check; nothing was saved
 
 For more information about this error, try `shadow explain S0302`.
 ```

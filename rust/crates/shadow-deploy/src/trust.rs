@@ -12,7 +12,7 @@
 
 use crate::comments::{self, About};
 use crate::sshsig::parse_public_key;
-use crate::util::{iso_now, now_ms, parse_iso, sha256, unknown_field};
+use crate::util::{count, iso_now, now_ms, parse_iso, sha256, unknown_field};
 use crate::webauthn::{Assertion, WebAuthnCredential, verify_assertion};
 use crate::{Result, err, store_err};
 use indexmap::IndexMap;
@@ -893,7 +893,7 @@ impl Trust {
             let tail = if problems.is_empty() { String::new() } else { format!(": {}", problems.join("; ")) };
             return Err(err(
                 "trust",
-                format!("trust entry {seq} ({op}) needs {} human signature(s) with presence, has {}{tail}", self.policy.threshold, humans.len()),
+                format!("trust entry {seq} ({op}) needs {} with presence, has {}{tail}", count(self.policy.threshold, "human signature"), humans.len()),
             ));
         }
         match op.as_str() {
@@ -1213,7 +1213,7 @@ impl Trust {
                 out.push("Change how trust entries are signed".into());
                 let p = e.get("policy").cloned().unwrap_or(Value::Null);
                 if let Some(t) = p.get("threshold").and_then(Value::as_i64) {
-                    out.push(format!("Each trust entry needs {} (now {}).", crate::util::count(t, "signature"), self.policy.threshold));
+                    out.push(format!("Each trust entry needs {} (now {}).", count(t, "signature"), self.policy.threshold));
                 }
                 if let Some(a) = p.get("algorithms") {
                     out.push(if a.is_null() { "Any supported algorithm may sign.".into() } else { format!("Algorithms: {a}") });
