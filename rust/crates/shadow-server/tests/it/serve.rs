@@ -30,14 +30,14 @@ fn mask(s: &str) -> String {
 }
 
 /// The CSP names the live script by its hash; the Rust one is checked against csp() instead.
-/// Since the corpus it also names the speculation rules by theirs (an intentional change).
+/// Since the corpus it also names the speculation rules by theirs, and no pictures from other sites (intentional changes).
 fn mask_csp(v: &mut Value) {
     if let Some(c) = v.get_mut("content-security-policy") {
         let hash = r"'sha256-[A-Za-z0-9+/=]+'";
         let once = Regex::new(&format!("{hash}( {hash})*")).unwrap().replace_all(c.as_str().unwrap(), "'sha256-live.js'").to_string();
         let masked = Regex::new(r"sha256-[A-Za-z0-9+/=]+").unwrap().replace_all(&once, "sha256-live.js").to_string();
         // The recordings are older than islands.
-        let masked = masked.replace(" 'strict-dynamic'", "");
+        let masked = masked.replace(" 'strict-dynamic'", "").replace("img-src 'self' data: https:;", "img-src 'self' data:;");
         *c = Value::String(masked);
     }
 }
