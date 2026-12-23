@@ -269,11 +269,8 @@ pub fn format_review(r: &Review) -> String {
     out.push(String::new());
     if q.kind == "promote" {
         out.push("Checks (run just now, not taken from a cache)".into());
-        let fail: Vec<_> = e.tests.iter().filter(|t| !t.pass).collect();
-        out.push(format!("  tests: {}/{} pass", e.tests.len() - fail.len(), e.tests.len()));
-        for t in fail {
-            out.push(format!("  ✗ {}: {}", t.name, t.error.as_deref().unwrap_or("failed")));
-        }
+        out.push(format!("  tests: {}/{} pass", e.tests.iter().filter(|t| t.pass).count(), e.tests.len()));
+        out.extend(failed_tests(e));
         if !e.holes.is_empty() {
             out.push(format!("  ! holes reachable: {}", e.holes.iter().map(|h| format!("?{}", h.name)).collect::<Vec<_>>().join(", ")));
         }
@@ -474,6 +471,11 @@ fn s(v: &Value, k: &str) -> Option<String> {
 }
 
 /// What a change of version was checked for, and what it does.
+/// The tests that failed, and what each says.
+pub fn failed_tests(e: &Evidence) -> Vec<String> {
+    e.tests.iter().filter(|t| !t.pass).map(|t| format!("    ✗ {}", t.says().replace('\n', "\n    "))).collect()
+}
+
 pub fn format_evidence(e: &Evidence) -> String {
     let mut lines = vec![];
     lines.push(format!("{} {}: {} -> {}", e.kind, e.env, e.from.as_deref().map(short_hash).unwrap_or_else(|| "(empty)".into()), short_hash(&e.to)));
@@ -483,9 +485,7 @@ pub fn format_evidence(e: &Evidence) -> String {
         0 => "  tests: none".into(),
         n => format!("  tests: {pass}/{n} pass ({ran} run, {} cached by hash)", n - ran),
     });
-    for t in e.tests.iter().filter(|t| !t.pass) {
-        lines.push(format!("    ✗ {}: {}", t.name, t.error.as_deref().unwrap_or("undefined")));
-    }
+    lines.extend(failed_tests(e));
     // An app with many routes shows the ones this version changes.
     const SHOWN: usize = 12;
     let changes = |route: &str| {

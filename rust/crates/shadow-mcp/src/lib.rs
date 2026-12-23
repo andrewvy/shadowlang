@@ -21,7 +21,7 @@ use shadow_deploy::comments::{self, About, Comment};
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_deploy::look::Look;
 use shadow_deploy::requests;
-use shadow_deploy::review::format_evidence;
+use shadow_deploy::review::{failed_tests, format_evidence};
 use shadow_deploy::tables::{self, Done};
 use shadow_deploy::util::iso_now;
 use shadow_deploy::waiting::Waiting;
@@ -746,18 +746,9 @@ async fn shadow_test(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
     let mut r = ws.envs.run_tests(&ns).await?;
     let map = ws.envs.cb.doc_map(branch.as_deref().unwrap_or("main")).await?;
     r.extend(ws.envs.run_doc_tests(&map).await?);
-    let lines: Vec<String> = r
-        .iter()
-        .map(|t| {
-            format!(
-                "{} {}{}{}",
-                if t.pass { "pass" } else { "FAIL" },
-                t.name,
-                if t.cached { " (cached)" } else { "" },
-                t.error.as_ref().filter(|e| !e.is_empty()).map(|e| format!(": {e}")).unwrap_or_default()
-            )
-        })
-        .collect();
+    ws.envs.say_why(&ns, &mut r).await;
+    let lines: Vec<String> =
+        r.iter().map(|t| format!("{} {}{}", if t.pass { "pass" } else { "FAIL" }, t.says(), if t.pass && t.cached { " (cached)" } else { "" })).collect();
     Ok(if lines.is_empty() { "(no tests)".into() } else { lines.join("\n") })
 }
 
@@ -770,7 +761,7 @@ async fn shadow_fork(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
 async fn shadow_check(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
     let (ns, held) = ws.envs.version_of(opt(a, "branch").as_deref().unwrap_or("main")).await?;
     let (evidence, ..) = ws.envs.evaluate(&need(a, "env"), &ns, &PromoteOptions { held, ..Default::default() }).await?;
-    Ok(format_evidence(&evidence))
+    Ok(format_evidence(&ws.envs.explained(&evidence).await))
 }
 
 async fn shadow_requests(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
@@ -879,10 +870,13 @@ async fn shadow_request_promotion(ws: &mut Workspace, a: &Map<String, Value>) ->
         None => {
             let (ns, held) = ws.envs.version_of(opt(a, "branch").as_deref().unwrap_or("main")).await?;
             let opts = PromoteOptions { one_way: truthy(a.get("oneWay")), grant, held, ..Default::default() };
-            ws.envs.promote(&env, &ns, &who, opts).await.map(|r| match r.changed() {
-                true => (format!("{}\n{}", format_evidence(&r.evidence), r.did(&Look::default())), r.record, Some(r.evidence)),
-                false => (r.did(&Look::default()), r.record, None),
-            })
+            match ws.envs.promote(&env, &ns, &who, opts).await {
+                Ok(r) if r.changed() => {
+                    let evidence = format_evidence(&ws.envs.explained(&r.evidence).await);
+                    Ok((format!("{evidence}\n{}", r.did(&Look::default())), r.record, Some(r.evidence)))
+                }
+                r => r.map(|r| (r.did(&Look::default()), r.record, None)),
+            }
         }
     };
     match done {
@@ -912,7 +906,8 @@ async fn shadow_request_promotion(ws: &mut Workspace, a: &Map<String, Value>) ->
                 false if strict => format!(" If the code should do that, ask with grant {}: the human approves both at once.", json!(lacks)),
                 false => format!(" {}", by_hand(&lacks)),
             };
-            Ok(format!("{}\nFix what blocks it, then ask again.{grants}", e.message()))
+            let failed = ws.envs.blocked_by(&e).await.map_or(vec![], |e| failed_tests(&e));
+            Ok(format!("{}\nFix what blocks it, then ask again.{grants}", [vec![e.message()], failed].concat().join("\n")))
         }
         Err(e) => Err(e.into()),
     }

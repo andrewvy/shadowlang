@@ -340,6 +340,30 @@ async fn controls_branches_environments_promotion_rollback_tests_and_runs_body()
 }
 
 #[test]
+fn a_failed_test_says_what_was_false() {
+    big_stack(a_failed_test_says_what_was_false_body);
+}
+
+async fn a_failed_test_says_what_was_false_body() {
+    let home = tempfile::tempdir().unwrap();
+    let mut ws = init(home.path(), "human:morgan").await;
+    edit(&mut ws, "fn two(): Int { 2 }\n\ntest isThree { two() == 3 }", "human:morgan", "two").await;
+    let all = shadow_lsp::control::control(&mut ws, "shadow/test", &json!({ "branch": "main" })).await.unwrap();
+    let failed = all["results"].as_array().unwrap().iter().find(|r| r["name"] == "isThree").unwrap();
+    assert_eq!(failed["error"], "`two() == 3` is false\n`two()` is 2");
+
+    // Above the test there is room for the first line.
+    let mut c = Client::in_process(home.path(), "human:morgan", None);
+    c.request("initialize", json!({ "capabilities": {} })).await;
+    c.notify("initialized", json!({})).await;
+    let uri = "shadow://main/isThree.shd";
+    let text = c.request("shadow/read", json!({ "uri": uri })).await["text"].clone();
+    c.notify("textDocument/didOpen", json!({ "textDocument": { "uri": uri, "languageId": "shadowlang", "version": 1, "text": text } })).await;
+    let lens = c.request("textDocument/codeLens", json!({ "textDocument": { "uri": uri } })).await;
+    assert_eq!(lens[0]["command"]["title"], "✗ fails: `two() == 3` is false");
+}
+
+#[test]
 fn imported_names_hover_go_to_definition_and_complete() {
     big_stack(imported_names_hover_go_to_definition_and_complete_body);
 }

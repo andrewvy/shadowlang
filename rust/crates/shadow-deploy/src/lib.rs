@@ -28,6 +28,7 @@ pub mod trust;
 pub mod util;
 pub mod waiting;
 pub mod webauthn;
+pub mod why;
 
 use shadow_core::error::ShadowError;
 

@@ -9,10 +9,10 @@ use serde_json::{Map, Value, json};
 use shadow_codebase::{EditRequest, NsMap, PatchOp};
 use shadow_core::ast::{Def, Type};
 use shadow_core::error::ShadowError;
-use shadow_core::{nested, short_hash};
+use shadow_core::short_hash;
 use shadow_deploy::env::PromoteOptions;
 use shadow_deploy::look::Look;
-use shadow_deploy::records::{Entries, Evidence};
+use shadow_deploy::records::Entries;
 use shadow_deploy::review::{format_evidence, format_review};
 use shadow_deploy::tables::{self, Done};
 use shadow_deploy::util::iso_now;
@@ -304,6 +304,7 @@ pub async fn control(ws: &mut LspWorkspace, method: &str, p: &Value) -> R<Value>
         "shadow/check" => {
             let (ns_hash, held) = ws.envs.version_of(&arg_or(p, "from", "main")).await?;
             let (evidence, ..) = ws.envs.evaluate(&arg(p, "env"), &ns_hash, &PromoteOptions { held, ..Default::default() }).await?;
+            let evidence = ws.envs.explained(&evidence).await;
             Ok(json!({ "blocked": evidence.blocked, "text": format_evidence(&evidence), "evidence": to_v(&evidence) }))
         }
         "shadow/promote" => {
@@ -321,17 +322,10 @@ pub async fn control(ws: &mut LspWorkspace, method: &str, p: &Value) -> R<Value>
                 Ok(r) => {
                     let done = Done { record: &r.record, got: r.changed().then_some(&r.evidence), since: &since };
                     let message = [vec![r.did(&Look::default())], tables::lines(&*ws.store, done).await].concat().join("; ");
-                    Ok(json!({ "status": "promoted", "message": message, "text": format_evidence(&r.evidence) }))
+                    Ok(json!({ "status": "promoted", "message": message, "text": format_evidence(&ws.envs.explained(&r.evidence).await) }))
                 }
                 Err(e) if e.code == "blocked" => {
-                    let h = js_string(e.detail.get("evidence"));
-                    let o = ws
-                        .store
-                        .get(&format!("evidence/{h}"))
-                        .await
-                        .map_err(|e| err("store", e.to_string()))?
-                        .ok_or_else(|| err("missing", format!("no evidence {h}")))?;
-                    let evidence: Evidence = nested::from_str(&o.body).map_err(|e| err("integrity", e.to_string()))?;
+                    let evidence = ws.envs.blocked_by(&e).await?;
                     Ok(json!({
                         "status": "blocked",
                         "message": format!("{env} was not promoted: {}", evidence.blocked.join("; ")),
@@ -391,7 +385,8 @@ pub async fn control(ws: &mut LspWorkspace, method: &str, p: &Value) -> R<Value>
         // ---------- codebase ----------
         "shadow/test" => {
             let ns = ns_of(ws, &arg_or(p, "branch", "main")).await?;
-            let r = ws.envs.run_tests(&ns).await?;
+            let mut r = ws.envs.run_tests(&ns).await?;
+            ws.envs.say_why(&ns, &mut r).await;
             let failed: Vec<&str> = r.iter().filter(|t| !t.pass).map(|t| t.name.as_str()).collect();
             let tail = if failed.is_empty() { String::new() } else { format!("; failing: {}", failed.join(", ")) };
             Ok(json!({ "results": to_v(&r), "message": format!("{}/{} tests pass{tail}", r.len() - failed.len(), r.len()) }))

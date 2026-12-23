@@ -537,18 +537,29 @@ impl Codebase {
     pub fn json_writer(&mut self, ns: &NsMap, t: &Type, via: &str) -> TResult<String> {
         let d = self.dictionary(ns, &EnvBase::new(self, ns), "Encode", t, via)?;
         let from = ExprKind::Builtin { name: "Json.from".into(), d: plain_encode(&d).is_none().then(|| vec![d]) };
-        let call = ExprKind::Call { f: Box::new(Expr::new(from)), args: vec![Expr::new(ExprKind::Local { i: 0 })], using: None, pipe: false };
-        let x = Param { n: "x".into(), t: t.clone(), inferred: false };
-        let d = TermDef {
-            sig: Type::Fn { params: vec![t.clone()], ret: Box::new(Type::Json), eff: vec![] },
-            body: Expr::new(ExprKind::Lam { params: vec![x], body: Box::new(Expr::new(call)) }),
-            tparams: None,
-            impl_: None,
-            labels: None,
-            spans: None,
-        };
-        Ok(self.put_built(Def::Fn(d.into())))
+        Ok(self.put_built(only_calls(from, t, Type::Json)))
     }
+
+    /// The code of one that shows a `t`: `fn(x: t): Text { Show.show(x) }`. It is not stored.
+    pub fn shower(&self, ns: &NsMap, base: &EnvBase, t: &Type, via: &str) -> TResult<Def> {
+        let d = Some(Box::new(self.dictionary(ns, base, "Show", t, via)?));
+        Ok(only_calls(ExprKind::Method { trait_: "Show".into(), m: "show".into(), d }, t, Type::Text))
+    }
+}
+
+/// `fn(x: t): ret { f(x) }`
+fn only_calls(f: ExprKind, t: &Type, ret: Type) -> Def {
+    let call = ExprKind::Call { f: Box::new(Expr::new(f)), args: vec![Expr::new(ExprKind::Local { i: 0 })], using: None, pipe: false };
+    let x = Param { n: "x".into(), t: t.clone(), inferred: false };
+    let d = TermDef {
+        sig: Type::Fn { params: vec![t.clone()], ret: Box::new(ret), eff: vec![] },
+        body: Expr::new(ExprKind::Lam { params: vec![x], body: Box::new(Expr::new(call)) }),
+        tparams: None,
+        impl_: None,
+        labels: None,
+        spans: None,
+    };
+    Def::Fn(d.into())
 }
 
 impl TypeEnv for Env<'_> {

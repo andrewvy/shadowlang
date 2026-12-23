@@ -16,6 +16,7 @@ mod edit_files;
 mod effects;
 mod env_like;
 mod env_rm;
+mod failed_tests;
 mod flags;
 mod guide;
 #[cfg(target_os = "linux")]
