@@ -56,6 +56,8 @@ const COMMANDS: &[(&str, &[&str])] = &[
             "no-router",
             "schedule",
             "unschedule",
+            "request-steps",
+            "job-steps",
             "force",
             "strict",
             // What `shadow trust env` takes, for the rule that --strict makes.

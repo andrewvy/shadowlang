@@ -162,12 +162,28 @@ pub fn counted(n: impl std::fmt::Display, one: &str) -> String {
     format!("{n} {one}{s}")
 }
 
+/// A large number to read: "20,000,000".
+pub fn grouped(n: i64) -> String {
+    let digits = n.unsigned_abs().to_string();
+    let first = digits.len() % 3;
+    let (lead, rest) = digits.split_at(first);
+    let threes = rest.as_bytes().chunks(3).map(|c| std::str::from_utf8(c).unwrap_or_default());
+    let parts: Vec<&str> = (!lead.is_empty()).then_some(lead).into_iter().chain(threes).collect();
+    format!("{}{}", if n < 0 { "-" } else { "" }, parts.join(","))
+}
+
 /// How many characters `s` has.
 pub fn count(s: &str) -> usize {
     if s.is_ascii() {
         return s.len();
     }
     s.graphemes(true).map(|g| if g == "\r\n" { 2 } else { 1 }).sum()
+}
+
+/// The first `most` characters of `s`, with "…" if that isn't all.
+pub fn start(s: &str, most: usize) -> Cow<'_, str> {
+    let at = if s.is_ascii() { most.min(s.len()) } else { chars(s).iter().take(most).map(|c| c.len()).sum() };
+    if at == s.len() { Cow::Borrowed(s) } else { Cow::Owned(format!("{}…", &s[..at])) }
 }
 
 /// The byte offsets where characters of `s` start, and `s.len()`. `None` for ASCII text, where
@@ -294,6 +310,22 @@ mod tests {
     #[test]
     fn one_is_counted_without_an_s() {
         assert_eq!([0, 1, 2, 11].map(|n| counted(n, "test")), ["0 tests", "1 test", "2 tests", "11 tests"]);
+    }
+
+    #[test]
+    fn large_numbers_are_told_in_groups() {
+        for (n, says) in [(0, "0"), (7, "7"), (999, "999"), (1000, "1,000"), (20_000_000, "20,000,000"), (123_456_789, "123,456,789"), (-1000, "-1,000")] {
+            assert_eq!(grouped(n), says);
+        }
+        assert_eq!(grouped(i64::MIN), "-9,223,372,036,854,775,808");
+    }
+
+    #[test]
+    fn the_start_of_a_text_ends_between_characters() {
+        for (t, n, says) in [("", 3, ""), ("abc", 3, "abc"), ("abcd", 3, "abc…"), ("aäöü", 4, "aäöü"), ("aäöü", 2, "aä…"), ("🇳🇴🇸🇪", 1, "🇳🇴…"), ("ä", 0, "…")]
+        {
+            assert_eq!(start(t, n), says);
+        }
     }
 
     #[test]

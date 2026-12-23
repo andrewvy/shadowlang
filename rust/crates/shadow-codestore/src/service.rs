@@ -21,9 +21,9 @@ use shadow_core::error::{DiagParts, ShadowError};
 use shadow_core::hash::{hash_of, short_hash};
 use shadow_core::text::counted;
 use shadow_deploy::comments::{self, About, Comment, Verdict, is_machine};
-use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions, Review};
+use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions, Review, SetConfig};
 use shadow_deploy::gc::{GcOptions, collect_garbage};
-use shadow_deploy::records::{Approval, Entries, Policy};
+use shadow_deploy::records::Approval;
 use shadow_deploy::renew::{as_of_now, same_change};
 use shadow_deploy::requests;
 use shadow_deploy::review::{format_review, screen};
@@ -210,8 +210,6 @@ fn decode_component(s: &str) -> String {
 pub type WriteCheck = Arc<dyn Fn(TokenRecord, String, String) -> futures::future::BoxFuture<'static, R<()>> + Send + Sync>;
 pub type TokenTest = Arc<dyn Fn(&TokenRecord) -> bool + Send + Sync>;
 pub type NameTest = Arc<dyn Fn(String) -> futures::future::BoxFuture<'static, bool> + Send + Sync>;
-/// An environment change's routes, grants and policy, as a client sent them.
-type Change = (Option<Entries>, Option<Vec<String>>, Option<Policy>);
 
 #[derive(Clone, Default)]
 pub struct ServeStoreOptions {
@@ -1037,26 +1035,29 @@ impl ProjectService {
         let chosen = says.filter(|c| tok.has("admin") && (!self.o.no_free_signer || c.starts_with("agent:")));
         let signer = if named(&tok.principal) { Some(crate::requestview::acting(tok, says.unwrap_or_default())) } else { chosen.map(str::to_string) };
         let Some(signer) = signer else { return Err(err("guard", format!("token {} names no agent:<name> or human:<name> to sign as", tok.principal))) };
-        let parse = |v: &Value| -> R<Change> {
+        let parse = |v: &Value| -> R<SetConfig> {
             let de = |k: &str| v.get(k).filter(|x| !x.is_null()).cloned();
-            Ok((
-                de("routes").map(serde_json::from_value).transpose().map_err(|e| err("usage", format!("bad routes: {e}")))?,
-                de("grants").map(serde_json::from_value).transpose().map_err(|e| err("usage", format!("bad grants: {e}")))?,
-                de("policy").map(serde_json::from_value).transpose().map_err(|e| err("usage", format!("bad policy: {e}")))?,
-            ))
+            Ok(SetConfig {
+                routes: de("routes").map(serde_json::from_value).transpose().map_err(|e| err("usage", format!("bad routes: {e}")))?,
+                grants: de("grants").map(serde_json::from_value).transpose().map_err(|e| err("usage", format!("bad grants: {e}")))?,
+                policy: de("policy").map(serde_json::from_value).transpose().map_err(|e| err("usage", format!("bad policy: {e}")))?,
+                // Secrets, settings and limits.
+                extra: de("extra").map(serde_json::from_value).transpose().map_err(|e| err("usage", format!("bad extra: {e}")))?.unwrap_or_default(),
+            })
         };
         if op == "create" {
-            let (mut r, mut g, pl) = parse(b.get("config").unwrap_or(&json!({})))?;
-            // Its routes and what they may do from another environment, but for those it names.
+            let mut first = parse(b.get("config").unwrap_or(&json!({})))?;
+            // Its routes, what they may do and their limits from another environment, but for those it names.
             if let Some(other) = b.get("like").and_then(Value::as_str) {
                 if !tok.envs.as_ref().is_none_or(|es| es.iter().any(|e| e == other)) {
                     return Err(err("guard", format!("token {} is not for {other}", tok.principal)));
                 }
-                let (routes, grants) = envs.like(other).await?;
-                r = Some(r.unwrap_or(routes));
-                g = Some(g.unwrap_or(grants));
+                let same = envs.like(other).await?;
+                first.routes = first.routes.or(same.routes);
+                first.grants = first.grants.or(same.grants);
+                first.extra = same.extra.into_iter().chain(first.extra).collect();
             }
-            let rec = envs.create(env, r, g, pl, &signer).await?;
+            let rec = envs.create_with(env, first, &signer).await?;
             return Ok(json_res(200, &json!({ "record": rec.to_value() })));
         }
         let who = tok.responsible().to_string();
@@ -1078,18 +1079,7 @@ impl ProjectService {
         }
         if op == "configure" {
             let change = b.get("change").cloned().unwrap_or(json!({}));
-            // Secrets and settings (`shadow secret set`) come as their own change, which waits for
-            // humans on a strict environment like any other.
-            if let Some(extra) = change.get("extra") {
-                let Some(set) = extra.as_object().cloned() else { return Err(err("usage", "change.extra is an object")) };
-                if change.as_object().is_some_and(|c| c.len() > 1) {
-                    return Err(err("usage", "change secrets and settings on their own, not with routes, grants or policy"));
-                }
-                let rec = envs.set_config(env, set, &signer, Some(&who)).await?;
-                return Ok(json_res(200, &json!({ "record": rec.to_value() })));
-            }
-            let (r, g, pl) = parse(&change)?;
-            let rec = envs.configure(env, r, g, pl, &signer, Some(&who)).await?;
+            let rec = envs.reconfigure(env, parse(&change)?, &signer, Some(&who)).await?;
             return Ok(json_res(200, &json!({ "record": rec.to_value() })));
         }
         if op == "finish" {

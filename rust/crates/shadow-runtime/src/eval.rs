@@ -27,6 +27,7 @@ use indexmap::IndexMap;
 use shadow_core::ast::{Def, Expr, ExprKind, HandleClause, Pat, TermDef, Type, TypeDef, plain_name};
 use shadow_core::error::ShadowError;
 use shadow_core::hash::short_hash;
+use shadow_core::text::{grouped, start};
 use shadow_core::trace::address;
 use shadow_lang::column::ColumnType;
 use shadow_lang::core::{
@@ -449,6 +450,9 @@ pub struct Runtime {
     handler: Arc<dyn EffectHandler>,
     pub(crate) granted: Option<HashSet<String>>,
     fuel: Cell<i64>,
+    /// The steps it was given in all, and what gives a run like this more (`more_steps_with`).
+    given: Cell<i64>,
+    more_steps: Option<Arc<str>>,
     events: RefCell<Vec<EffectEvent>>,
     handlers: RefCell<Handlers>,
     impl_cache: RefCell<CodeMap<String, Value>>,
@@ -536,7 +540,10 @@ pub fn fuel_by_hand(f: &Type) -> i64 {
 /// How deep recipes may wait on recipes.
 pub const MAX_DERIVE_DEPTH: usize = 64;
 
-const OUT_OF_FUEL: &str = "evaluation ran out of fuel: an endless loop, or too much data for one run";
+/// The error of a run that used up its steps: how it begins, before how many those were, and why
+/// that may be, unless it was making a recipe.
+const OUT_OF_FUEL: &str = "evaluation ran out of fuel after ";
+const MAY_BE: &str = "an endless loop, or too much data for one run";
 
 /// Whether runs use compiled code unless told otherwise: yes, unless `SHADOW_COMPILE=0`.
 pub(crate) fn compile_default() -> bool {
@@ -559,6 +566,8 @@ impl Runtime {
             linked: RefCell::new(Vec::new()),
             linking: Default::default(),
             fuel: Cell::new(opts.fuel.unwrap_or(DEFAULT_FUEL)),
+            given: Cell::new(opts.fuel.unwrap_or(DEFAULT_FUEL)),
+            more_steps: None,
             events: RefCell::new(Vec::new()),
             handlers: RefCell::new(None),
             impl_cache: RefCell::new(CodeMap::default()),
@@ -620,6 +629,13 @@ impl Runtime {
     /// answering a request makes one; everywhere else a timeout layer just runs what it wraps.
     pub fn keeping_time(mut self) -> Runtime {
         self.keeps_time = true;
+        self
+    }
+
+    /// What sets another limit on the steps of a run like this, `shadow env set live --request-steps`,
+    /// for the error of one that used up its own.
+    pub fn more_steps_with(mut self, command: &Arc<str>) -> Runtime {
+        self.more_steps = Some(command.clone());
         self
     }
 
@@ -688,7 +704,11 @@ impl Runtime {
     #[cold]
     fn out_of_fuel<T>(&self) -> R<T> {
         self.fuel.set(-1);
-        fail("fuel", OUT_OF_FUEL)
+        fail("fuel", format!("{OUT_OF_FUEL}{} steps: {MAY_BE}{}", grouped(self.given.get()), self.how_to_get_more()))
+    }
+
+    fn how_to_get_more(&self) -> String {
+        self.more_steps.as_ref().map(|command| format!(" (`{command}` sets another limit)")).unwrap_or_default()
     }
 
     /// `a == b`: a step for every eight pairs of values it compares, and it stops with the run.
@@ -923,6 +943,7 @@ impl Runtime {
     /// Give a run `steps` more (receive.rs).
     pub(crate) fn refuel(&self, steps: i64) {
         self.fuel.set(self.fuel.get().saturating_add(steps));
+        self.given.set(self.given.get().saturating_add(steps));
     }
 
     /// Fail if this run, or the branch that is running, is to stop.
@@ -1660,11 +1681,13 @@ impl Runtime {
                 let d = d.clone();
                 let v = self.derive(&d).map_err(|e| match e {
                     // The one that took it, not those that wait for it.
-                    Ctl::Err(e) if e.code == "fuel" && e.text.starts_with(OUT_OF_FUEL) => Ctl::Err(rt_error(
+                    Ctl::Err(e) if e.code == "fuel" && e.text.contains(MAY_BE) => Ctl::Err(rt_error(
                         "fuel",
                         format!(
-                            "evaluation ran out of fuel while it made a recipe (its work is {}). Making one counts as work of the run that waits for it: if there are many, queue a job for each, and make a large picture smaller before it is encoded",
-                            short_hash(&d.work)
+                            "{OUT_OF_FUEL}{} steps, while it made a recipe (its work is {}). Making one counts as work of the run that waits for it: if there are many, queue a job for each, and make a large picture smaller before it is encoded{}",
+                            grouped(self.given.get()),
+                            short_hash(&d.work),
+                            self.how_to_get_more()
                         ),
                     )),
                     e => e,
@@ -1780,7 +1803,7 @@ impl Runtime {
                 Some(Value::Bytes(b)) => Ok(b.clone()),
                 _ => fail("runtime", "Derive.read gave something other than bytes"),
             },
-            _ => fail("runtime", format!("the bytes of asset {} are not in this environment", &sha[..12.min(sha.len())])),
+            _ => fail("runtime", format!("the bytes of asset {} are not in this environment", start(sha, 12))),
         }
     }
 

@@ -18,6 +18,7 @@ pub mod live;
 mod lives;
 mod own;
 pub mod pool;
+pub mod queue;
 pub mod server;
 pub mod tells;
 pub mod wire;

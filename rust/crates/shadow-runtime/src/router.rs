@@ -15,6 +15,7 @@ use crate::http::{Answers, answers, error_to_response, headers_of, http_error, r
 use crate::value::*;
 use shadow_core::ast::Type;
 pub use shadow_lang::core::{ROUTER_RESPOND as RESPOND, ROUTER_SERVE as SERVE};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -208,7 +209,12 @@ pub(crate) fn call(rt: &Runtime, name: &str, a: &[Value], dicts: &[Value]) -> Op
         RESPOND => render_with(rt, &arg(0), Answers::ByValue, &Responders::of(&arg(1), dicts)),
         NEXT => {
             // A layer's `next`: the rest of the chain, as it was when the layer was called.
-            let steps = dicts.first().and_then(|s| s.as_list()).unwrap_or_default().to_vec();
+            let steps = dicts.first().and_then(|s| s.as_list()).unwrap_or_default();
+            // What is left of the chain is copied twice a layer: to hand it on, and to run it here.
+            if let Err(e) = rt.work(crate::cost::items(steps.len()).saturating_mul(2)) {
+                return Some(Err(e));
+            }
+            let steps = steps.to_vec();
             let handler = dicts.get(1).cloned().unwrap_or_default();
             let ctx = match dicts.get(2) {
                 Some(Value::Ctor(c)) if &*c.c == "Some" => c.a.first().cloned(),
@@ -318,11 +324,12 @@ fn layer(name: &str, a: &[Value]) -> R<Value> {
     }
 }
 
-fn header(req: &Value, name: &str) -> Option<String> {
-    crate::http::lookup(req, "headers", name).and_then(|v| v.as_str().map(str::to_string))
+fn header<'a>(req: &'a Value, name: &str) -> Option<&'a str> {
+    req.field("headers").and_then(|h| h.field(name)).and_then(|v| v.as_str())
 }
 
-/// A builtin layer, called with the request and what comes next.
+/// A builtin layer, called with the request and what comes next. It pays for the settings and the
+/// headers it goes through: a program can call one itself, as often as it likes.
 fn run_layer(rt: &Runtime, name: &str, state: &[Value], req: Value, next: Value) -> R<Value> {
     let get = |i: usize| state.get(i).cloned().unwrap_or_default();
     match name {
@@ -330,16 +337,22 @@ fn run_layer(rt: &Runtime, name: &str, state: &[Value], req: Value, next: Value)
             // A browser sends Origin with every request that can change state; a request
             // without one is not from a page (curl, another server), so it is not a forgery.
             let safe = matches!(req.field("method").and_then(|m| m.as_str()), Some("GET" | "HEAD" | "OPTIONS"));
-            if let (false, Some(o)) = (safe, header(&req, "origin"))
-                && !get(0).as_list().unwrap_or_default().iter().any(|x| x.as_str() == Some(o.as_str()))
-            {
-                return error_to_response(&http_error(403, &format!("cross-origin request refused: {o} is not an origin of this app")));
+            if let (false, Some(o)) = (safe, header(&req, "origin")) {
+                let origins = state.first().and_then(|l| l.as_list()).unwrap_or_default();
+                rt.work(crate::cost::compared(o, origins.len()))?;
+                if !origins.iter().any(|x| x.as_str() == Some(o)) {
+                    rt.work(o.len().saturating_mul(2))?;
+                    return error_to_response(&http_error(403, &format!("cross-origin request refused: {o} is not an origin of this app")));
+                }
             }
             rt.apply(&next, vec![req])
         }
         RUN_REQUIRE_HEADER => {
-            let (n, v) = (get(0).as_str().unwrap_or_default().to_string(), get(1).as_str().unwrap_or_default().to_string());
-            if header(&req, &n).as_deref() != Some(v.as_str()) {
+            let setting = |i: usize| state.get(i).and_then(|s| s.as_str()).unwrap_or_default();
+            let (n, v) = (setting(0), setting(1));
+            rt.work(crate::cost::compared(n, 1).saturating_add(crate::cost::compared(v, 1)))?;
+            if header(&req, n) != Some(v) {
+                rt.work(n.len().saturating_add(v.len()).saturating_mul(2))?;
                 return error_to_response(&http_error(403, &format!("this request needs the header {n}: {v}")));
             }
             rt.apply(&next, vec![req])
@@ -347,7 +360,9 @@ fn run_layer(rt: &Runtime, name: &str, state: &[Value], req: Value, next: Value)
         RUN_TIMEOUT => timeout(rt, get(0).as_int().unwrap_or(MAX_TIMEOUT_MS), req, next),
         RUN_SECURITY_HEADERS => {
             let res = rt.apply(&next, vec![req])?;
-            Ok(add_security_headers(&res, &security_headers(&get(0))?))
+            let settings = get(0);
+            rt.work(crate::cost::framed_by(&settings).saturating_add(crate::cost::headers_of(&res)))?;
+            Ok(add_security_headers(&res, &security_headers(&settings)?))
         }
 
         RUN_RATE_LIMIT_BY => {
@@ -689,25 +704,23 @@ fn handle(rt: &Runtime, r: &Value, req: Value) -> R<Value> {
         Ok(f) => f,
         Err(e) => return fail("runtime", format!("Router.handle: {e}")),
     };
-    let mut keys: Vec<&str> = vec![];
-    for (i, f) in routes.iter().enumerate() {
-        if routes[..i].iter().any(|g| g.key == f.key) {
-            return fail("runtime", format!("Router.handle: the router has two routes for {}; keep one", f.key));
-        }
-        keys.push(&f.key);
+    let keys: Vec<&str> = routes.iter().map(|f| f.key.as_str()).collect();
+    let mut seen = HashSet::new();
+    if let Some(key) = keys.iter().find(|k| !seen.insert(**k)) {
+        return fail("runtime", format!("Router.handle: the router has two routes for {key}; keep one"));
     }
     if let Err(e) = check_settings(&routes) {
         return fail("runtime", format!("Router.handle: {e}"));
     }
     let method = text_of(&req, "method").to_string();
     let path = text_of(&req, "path").to_string();
-    let origin = header(&req, "origin");
+    let origin = header(&req, "origin").map(str::to_string);
     let policy = |key: &str| routes.iter().find(|f| f.key == key).and_then(|f| f.settings.cors.clone());
-    if let Some((o, asked)) = preflight_of(&method, origin.as_deref(), header(&req, "access-control-request-method").as_deref())
+    if let Some((o, asked)) = preflight_of(&method, origin.as_deref(), header(&req, "access-control-request-method"))
         && let Routing::Route(m) = route_request(keys.iter().copied(), asked, &path)
         && let Some(p) = policy(&m.key)
     {
-        return Ok(p.preflight(o, asked, header(&req, "access-control-request-headers").as_deref()));
+        return Ok(p.preflight(o, asked, header(&req, "access-control-request-headers")));
     }
     let routing = route_request(keys.iter().copied(), &method, &path);
     let (key, params, head) = match &routing {
@@ -1165,20 +1178,12 @@ pub fn check_limit(key: &str, settings: &RouteSettings, receives: bool) -> Resul
 /// Settings that cannot hold together: two CORS policies for one path (a browser's preflight
 /// asks the path, so one policy must answer it).
 pub fn check_settings(routes: &[FlatRoute]) -> Result<(), String> {
-    for (i, a) in routes.iter().enumerate() {
-        let Some(pa) = &a.settings.cors else { continue };
-        let path_a = a.key.split_once(' ').map(|x| x.1).unwrap_or_default();
-        for b in &routes[i + 1..] {
-            let path_b = b.key.split_once(' ').map(|x| x.1).unwrap_or_default();
-            if let Some(pb) = &b.settings.cors
-                && path_a == path_b
-                && pa != pb
-            {
-                return Err(format!(
-                    "{} and {} have different CORS policies; one path takes one policy, so give both routes the same Router.cors",
-                    a.key, b.key
-                ));
-            }
+    let mut first: HashMap<&str, &FlatRoute> = HashMap::new();
+    for b in routes.iter().filter(|r| r.settings.cors.is_some()) {
+        let path = b.key.split_once(' ').map(|x| x.1).unwrap_or_default();
+        let a = *first.entry(path).or_insert(b);
+        if a.settings.cors != b.settings.cors {
+            return Err(format!("{} and {} have different CORS policies; one path takes one policy, so give both routes the same Router.cors", a.key, b.key));
         }
     }
     Ok(())
@@ -1319,7 +1324,7 @@ fn usable_id(s: &str) -> bool {
 /// (a test) numbers its ids, so its answers stay a function of its inputs.
 fn request_id(rt: &Runtime, req: Value, next: Value) -> R<Value> {
     let id = match header(&req, "x-request-id").filter(|v| usable_id(v)) {
-        Some(v) => v,
+        Some(v) => v.to_string(),
         None => rt.new_request_id(),
     };
     let req = crate::http::with(&req, "id", Value::text(&id));
@@ -1330,6 +1335,7 @@ fn request_id(rt: &Runtime, req: Value, next: Value) -> R<Value> {
         Ctl::Err(e) => Ctl::Err(of_request(e, &id)),
         c => c,
     })?;
+    rt.work(crate::cost::headers_of(&res))?;
     Ok(if has_header(&res, "x-request-id") { res } else { add_header(&res, "x-request-id", &id) })
 }
 
@@ -1345,6 +1351,8 @@ fn etag(rt: &Runtime, req: Value, next: Value) -> R<Value> {
     if ["stream", "file", "passthrough"].iter().any(|k| res.field(k).is_some_and(|v| !matches!(v, Value::Unit))) {
         return Ok(res);
     }
+    let asked = header(&req, "if-none-match");
+    rt.work(crate::cost::headers_of(&res).saturating_add(asked.map_or(0, str::len).saturating_mul(8)))?;
     let tag = match response_header(&res, "etag") {
         Some(t) => t,
         None => {
@@ -1358,9 +1366,11 @@ fn etag(rt: &Runtime, req: Value, next: Value) -> R<Value> {
         }
     };
     let res = if has_header(&res, "etag") { res } else { add_header(&res, "etag", &tag) };
-    let bare = |t: &str| t.trim().trim_start_matches("W/").to_string();
-    let matched = header(&req, "if-none-match").is_some_and(|inm| inm.split(',').any(|t| t.trim() == "*" || bare(t) == bare(&tag)));
-    if !matched {
+    fn bare(tag: &str) -> &str {
+        tag.trim().trim_start_matches("W/")
+    }
+    let ours = bare(&tag);
+    if !asked.is_some_and(|tags| tags.split(',').any(|t| t.trim() == "*" || bare(t) == ours)) {
         return Ok(res);
     }
     let keep: Vec<Value> = res
@@ -1465,9 +1475,22 @@ fn match_pattern(pattern: &str, xs: &[&str]) -> Option<PatternMatch> {
     Some((args, params, score))
 }
 
+/// Of two patterns that fit a path equally well, does `a` go before `b`? From the left, a literal
+/// segment goes before a parameter, and a parameter before the rest of the path. What answers never
+/// depends on the order of a table: it is stored in one, but signatures and hashes don't cover that.
+fn goes_before(a: &str, b: &str) -> bool {
+    let kinds = |p: &str| -> Vec<u8> {
+        let segments = p.split('/').filter(|s| !s.is_empty());
+        segments.map(|s| if s.starts_with('*') { 0 } else { 1 + u8::from(!s.starts_with(':')) }).collect()
+    };
+    kinds(a).cmp(&kinds(b)).then_with(|| b.cmp(a)).is_gt()
+}
+
 /// The best route for `method` among `keys`: the most specific wins (`GET /links` beats
 /// `GET /:code` for /links, and a route that matches without a wildcard beats one with the
-/// same literal parts that needs it); a route for the method itself beats `ANY`.
+/// same literal parts that needs it); a route for the method itself beats `ANY`. Of equally
+/// specific ones the literal part that comes first decides (`goes_before`): `GET /posts/:id`
+/// beats `GET /:page/edit` for /posts/edit.
 fn best_for(keys: &[&str], method: &str, xs: &[&str], any: bool) -> Option<Matched> {
     let mut best: Option<Matched> = None;
     let mut best_score: i64 = -1;
@@ -1478,7 +1501,8 @@ fn best_for(keys: &[&str], method: &str, xs: &[&str], any: bool) -> Option<Match
         }
         let Some((args, params, score)) = match_pattern(pattern, xs) else { continue };
         let score = 2 * score + i64::from(m != "ANY");
-        if score > best_score {
+        let before = |b: &Matched| b.key.split_once(' ').is_some_and(|(_, other)| goes_before(pattern, other));
+        if score > best_score || (score == best_score && best.as_ref().is_some_and(before)) {
             best = Some(Matched { key: key.to_string(), args, params, head: false });
             best_score = score;
         }
@@ -1586,6 +1610,24 @@ mod tests {
         // A HEAD goes to the path's GET route before an ANY one.
         assert!(matches!(route_request(["GET /x/:id", "ANY /x/*rest"], "HEAD", "/x/1"), Routing::Route(m) if m.key == "GET /x/:id" && m.head));
         assert!(prefers_html(Some("text/html,application/xhtml+xml;q=0.9")) && !prefers_html(Some("application/json")) && !prefers_html(None));
+    }
+
+    #[test]
+    fn the_order_of_a_table_never_decides_what_answers() {
+        let mut keys = ["GET /:page/edit", "GET /posts/:id", "GET /posts/*rest", "GET /posts/:id/*rest", "GET /:a/*rest", "GET /:b", "GET /:a"];
+        for _ in 0..keys.len() {
+            keys.rotate_left(1);
+            for table in [keys.to_vec(), keys.iter().rev().copied().collect()] {
+                let answers = |path: &str, key: &str| {
+                    assert!(matches!(route_request(table.iter().copied(), "GET", path), Routing::Route(m) if m.key == key), "{path} by {table:?}");
+                };
+                answers("/posts/edit", "GET /posts/:id");
+                answers("/home/edit", "GET /:page/edit");
+                answers("/posts/1/edit/2", "GET /posts/:id/*rest");
+                answers("/home/1/2", "GET /:a/*rest");
+                answers("/home", "GET /:a");
+            }
+        }
     }
 
     #[test]

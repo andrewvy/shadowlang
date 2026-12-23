@@ -187,6 +187,15 @@ fn new_keys_are_hybrid() {
     let ed_only = format!("ed25519:{}", public["ed25519+mldsa65:".len()..].split_once('.').unwrap().0);
     assert!(!verify(&ed_only, b"hello", ed));
 
+    // What isn't a key at all signed nothing, whatever it says.
+    for key in ["".to_string(), "ü".repeat(60), format!("{}{}", "k".repeat(39), "ü".repeat(20)), format!("ed25519:{}", "é".repeat(40)), "👩‍👩‍👧".repeat(9)]
+    {
+        assert!(!verify(&key, b"hello", &sig), "{key}");
+        let root =
+            json!({ "entry": { "v": 1, "op": "root", "seq": 0, "keys": [{ "keyId": "k", "principal": "ada", "kind": "human", "pq": key }] }, "sigs": [] });
+        assert!(result(&call("Trust.verify", &[Value::list(vec![jv(&root)]), opt(None)])).is_err(), "{key}");
+    }
+
     // Ed25519-only keys made before still sign and verify as they did.
     let old = shadow_deploy::keys::write_pem_key(&shadow_deploy::keys::generate_key()).unwrap();
     let old_public = result(&call("Signing.publicKey", &[secret(&old)])).unwrap();

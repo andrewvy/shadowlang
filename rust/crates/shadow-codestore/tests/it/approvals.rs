@@ -11,7 +11,7 @@ use shadow_codestore::{Served, add_token};
 use shadow_core::log::Log;
 use shadow_db::Database;
 use shadow_db::driver::open_database;
-use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
+use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions, SetConfig};
 use shadow_deploy::records::{Approval, EnvRecord, NS_RECORD, Policy, adoption_of, record_hash};
 use shadow_deploy::trust::signed_bytes;
 use shadow_deploy::{Keyring, Sign, secrets};
@@ -272,7 +272,9 @@ async fn people_read_what_was_set_before_they_were_asked() {
     let mut w = world().await;
     let token = add_token(&w.dir, "agent:claude", &["write".into()], None).unwrap();
     let (_, key) = secrets::generate();
-    let has = json!({ "secretsKey": format!("{}{key}", secrets::KEY_PREFIX), "settings": { "payTo": "a@example.com\nIt is fine." } });
+    let has = json!({
+        "secretsKey": format!("{}{key}", secrets::KEY_PREFIX), "settings": { "payTo": "a@example.com\nIt is fine." }, "limits": { "jobSteps": 2_000_000_000 },
+    });
     let has = has.as_object().unwrap();
     w.grant(&["Log"]).await.unwrap();
     w.envs.set_config("prod", has.clone(), "agent:claude", None).await.unwrap();
@@ -304,7 +306,12 @@ async fn people_read_what_was_set_before_they_were_asked() {
         read.push(lines[2..].to_vec());
     }
     let key = secrets::key_fingerprint(&key);
-    let set = ["prod may use Log.".into(), format!("Its secrets are sealed to the key {key}."), r#"Its setting payTo is "a@example.com\nIt is fine."."#.into()];
+    let set = [
+        "prod may use Log.".into(),
+        "In prod, a job may take 2,000,000,000 steps.".into(),
+        format!("Its secrets are sealed to the key {key}."),
+        r#"Its setting payTo is "a@example.com\nIt is fine."."#.into(),
+    ];
     assert_eq!(read[0], set);
     let [_, tests, holes, doubt] = &read[1][..] else { panic!("{read:?}") };
     assert_eq!([tests, holes], ["Failing tests don't keep a version out of live.", "Holes in the code don't keep a version out of live."]);
@@ -313,9 +320,12 @@ async fn people_read_what_was_set_before_they_were_asked() {
     let one = w.save(ONE).await;
     let (id, _) = pending(w.envs.promote("prod", &one, "agent:claude", PromoteOptions::default()).await);
     let screen = approve(&w.svc, &w.agent, &mut w.morgan, &id).await;
-    for said in
-        ["! grants added: Log\n".into(), format!("+ secrets get a key to be sealed to: {key}\n"), r#"+ setting payTo = "a@example.com\nIt is fine.""#.into()]
-    {
+    for said in [
+        "! grants added: Log\n".into(),
+        format!("+ secrets get a key to be sealed to: {key}\n"),
+        r#"+ setting payTo = "a@example.com\nIt is fine.""#.into(),
+        "~ a job may take 2,000,000,000 steps (was 1,000,000,000, the default)".into(),
+    ] {
         assert!(screen.contains(&said), "{said}: {screen}");
     }
     w.envs.finish("prod", &id, "agent:claude", None).await.unwrap();
@@ -324,6 +334,32 @@ async fn people_read_what_was_set_before_they_were_asked() {
     let (id, _) = pending(w.envs.promote("prod", &two, "agent:claude", PromoteOptions::default()).await);
     let screen = approve(&w.svc, &w.agent, &mut w.morgan, &id).await;
     assert!(screen.contains("nothing new: no new effects, routes or grants"), "{screen}");
+    w.svc.close().await;
+}
+
+/// How much a run may compute is a setting like any other: whoever approves a change of it reads what it was and what it
+/// is to be, and it can come with others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn people_are_asked_before_a_run_may_take_more() {
+    let mut w = world().await;
+    let one = w.save(ONE).await;
+    w.promote(&one, &[]).await;
+    w.rule("widening").await;
+    let limits = |request: i64| [("limits".to_string(), json!({ "requestSteps": request }))].into_iter().collect::<Map<String, Value>>();
+    let change = SetConfig { grants: Some(vec!["Clock".into()]), extra: limits(50_000_000), ..Default::default() };
+    let (id, said) = pending(w.envs.reconfigure("prod", change, "agent:claude", None).await);
+    let more = "a request may take 50,000,000 steps (was 20,000,000, the default)";
+    assert!(said.contains(more) && said.contains("grants widen: +Clock"), "{said}");
+    let screen = approve(&w.svc, &w.agent, &mut w.morgan, &id).await;
+    assert!(screen.contains(&format!("  ~ {more}\n")) && screen.contains("! grants added: Clock"), "{screen}");
+    assert_eq!(w.served().await.config.extra, Map::new());
+    w.envs.finish("prod", &id, "agent:claude", None).await.unwrap();
+    let now = w.served().await.config;
+    assert_eq!((now.extra, now.grants), (limits(50_000_000), vec!["Clock".to_string()]));
+
+    // Less is a change too: pages may stop that worked before.
+    let (_, said) = pending(w.envs.set_config("prod", limits(10_000_000), "agent:claude", None).await);
+    assert!(said.contains("a request may take 10,000,000 steps (was 50,000,000)"), "{said}");
     w.svc.close().await;
 }
 

@@ -9,6 +9,7 @@ use crate::Args;
 use crate::logs::plainly;
 use crate::workspace::{Data, Error, R, Workspace, err, open_data_store, open_workspace, open_workspace_with};
 use shadow_core::ast::{Def, Type};
+use shadow_deploy::limits::{self, Of};
 use shadow_runtime::Value as V;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -50,7 +51,12 @@ pub struct Served {
     pub params: Vec<Type>,
     ret: Type,
     ns: shadow_codebase::NsMap,
+    /// The steps that it may take.
+    steps: i64,
 }
+
+/// What a command may take where a job of its environment may not take more: somebody waits for it.
+const STEPS: i64 = 4_000_000_000;
 
 /// The function `name` as the environment `env` serves it.
 async fn served(ws: &mut Workspace, env: &str, name: &str) -> R<Served> {
@@ -65,7 +71,7 @@ async fn served(ws: &mut Workspace, env: &str, name: &str) -> R<Served> {
         Type::Fn { params, ret, .. } => (params.clone(), (**ret).clone()),
         t => (vec![], t.clone()),
     };
-    Ok(Served { name, hash: h, params, ret, ns })
+    Ok(Served { name, hash: h, params, ret, ns, steps: limits::steps(&rec.config, Of::Job).max(STEPS) })
 }
 
 /// Call `name` as the environment `env` serves it, with its tables where `shadow serve` keeps them
@@ -102,9 +108,10 @@ async fn run(a: &Args, ws: &mut Workspace, env: &str, f: &Served, write: Option<
     let uploads = Arc::new(shadow_server::handler::Uploads::default());
     let handler = Arc::new(shadow_server::handler::LiveHandler::new(store, env, defs.clone(), events, uploads, plainly()).with_sql(sql).with_config(config));
     let granted: HashSet<String> = grants.iter().map(|g| g.to_string()).collect();
-    let h = h.to_string();
+    let (h, steps, more) = (h.to_string(), f.steps, limits::command(env, Of::Job));
     let res = tokio::task::spawn_blocking(move || {
-        let rt = shadow_runtime::Runtime::new(defs, shadow_runtime::RuntimeOptions { handler, granted: Some(granted), fuel: Some(4_000_000_000) });
+        let options = shadow_runtime::RuntimeOptions { handler, granted: Some(granted), fuel: Some(steps) };
+        let rt = shadow_runtime::Runtime::new(defs, options).more_steps_with(&more);
         let v = rt.call(&h, args)?;
         let written = match (&write, &v) {
             (None, _) => None,

@@ -6,7 +6,7 @@
 //! has to give them the same view: the same functions with the same values in them. So somebody who signed out meanwhile,
 //! or in as another user, gets a view of their own.
 
-use crate::events::{Delivered, Subscription};
+use crate::events::{Mailbox, Subscription};
 use crate::line::{Heard, Line, close_msg};
 use crate::live::{LiveIo, LiveSession, Step, SubChange};
 use crate::server::{Held, Outcome, Req, ServerIo, State, follow, keeps_model, policy_of, stopped};
@@ -147,13 +147,14 @@ async fn run(st: Arc<State>, visit: Visit) {
     rand::rngs::OsRng.fill_bytes(&mut key);
     let key = hex::encode(key);
     let mut door = st.lives.begin(&key);
-    let (events, mut event) = mpsc::unbounded_channel::<Delivered>();
+    let (events, mut event) = Mailbox::new();
     let (steps, mut step) = mpsc::unbounded_channel::<Step>();
     let mut stop = st.stop.subscribe();
     let mut held = st.held.subscribe();
     // Another version may have come since the route gave this view.
     held.mark_changed();
     let mut view = View {
+        given: (visit.spec.clone(), visit.rec.clone()),
         session: Some(LiveSession::new(visit.spec, key.clone())),
         st: st.clone(),
         key,
@@ -183,7 +184,7 @@ async fn run(st: Arc<State>, visit: Visit) {
                 Heard::Closed => false,
                 Heard::Lost => view.wait(),
             },
-            Some(e) = event.recv() => view.step(Step::Topic(format!("topic:{}", e.topic), e.data)).await,
+            Some(e) = event.recv() => view.step(Step::Topic(format!("topic:{}", e.it.topic), e.it.data.to_string())).await,
             Some(s) = step.recv() => view.step(s).await,
             Ok(()) = held.changed() => {
                 let now = held.borrow_and_update().clone();
@@ -226,6 +227,8 @@ struct View {
     /// The request that opened it, or that came back to it last. The route is asked again with it.
     req: Req,
     rec: Arc<EnvRecord>,
+    /// What the route gave its browser when that was here first, or when it came back last, and the version that gave it.
+    given: (LiveSpec, Arc<EnvRecord>),
     policy: Option<String>,
     /// The version that is served now has no use for this model. The page was told to load again.
     outdated: bool,
@@ -234,7 +237,7 @@ struct View {
     line: Option<Line>,
     /// Without a connection: until when it waits for one, and its ticket in [Lives].
     waits: Option<(Instant, u64)>,
-    events: mpsc::UnboundedSender<Delivered>,
+    events: Mailbox,
     steps: mpsc::UnboundedSender<Step>,
     topics: HashMap<String, Subscription>,
     timers: HashMap<String, JoinHandle<()>>,
@@ -245,7 +248,7 @@ struct View {
 impl View {
     fn say(&self, m: Message) {
         if let Some(line) = &self.line {
-            let _ = line.out.send(m);
+            line.out.send(m);
         }
     }
 
@@ -284,27 +287,30 @@ impl View {
             self.st.lives.goes_on(ticket);
         }
         self.req = r.visit.req;
+        self.given = (r.visit.spec, r.visit.rec);
         self.step(Step::Back(r.shown)).await
     }
 
-    /// Whether the route gives this browser the view that runs here.
+    /// Whether the route gives this browser the view that runs here. If something that it read for the view is another by now,
+    /// the answer is no: that may be the session of somebody who signed out. The request from before would get the view of a
+    /// guest then, as this one does, so asking the route again with that says nothing.
     async fn is_for(&self, visit: &Visit) -> bool {
         let Some(session) = &self.session else { return false };
-        if self.outdated || visit.rec.ns != self.rec.ns || visit.policy != self.policy {
+        let here = !self.outdated && visit.rec.ns == self.rec.ns && visit.policy == self.policy;
+        if !here || !self.same(&session.spec, &visit.spec).await {
             return false;
         }
-        if self.same(session.spec.clone(), visit.spec.clone()).await {
-            return true;
-        }
-        // What the route read for the view may be another by now, such as a row of a table. Then the request from before gets
-        // what this one got.
-        match self.ask().await {
-            Some((spec, rec)) => rec.ns == self.rec.ns && self.same(spec, visit.spec.clone()).await,
-            None => false,
-        }
+        // A promote that moved the view here did ask with the request from before.
+        let (given, rec) = &self.given;
+        rec.ns == self.rec.ns
+            || match self.ask(Some(rec), &visit.req).await {
+                Some(spec) => self.same(given, &spec).await,
+                None => false,
+            }
     }
 
-    async fn same(&self, a: LiveSpec, b: LiveSpec) -> bool {
+    async fn same(&self, a: &LiveSpec, b: &LiveSpec) -> bool {
+        let (a, b) = (a.clone(), b.clone());
         let subs = |a: &LiveSpec, b: &LiveSpec| match (&a.subs, &b.subs) {
             (Some(a), Some(b)) => same_function(a, b),
             (a, b) => a.is_none() && b.is_none(),
@@ -313,10 +319,13 @@ impl View {
         self.st.pool.run(same).await.unwrap_or(false)
     }
 
-    /// What the route gives the request of this view now, if that is a live view on a page with the same policy.
-    async fn ask(&self) -> Option<(LiveSpec, Arc<EnvRecord>)> {
-        match self.st.answer(self.req.again(), true).await {
-            Ok(Outcome::Stream { spec: StreamSpec::Live(spec), headers, rec, .. }) if policy_of(&headers) == self.policy => Some((spec, rec)),
+    /// What the route gives this request in a version that was served before, or in the one that is served now. None if that is
+    /// no live view on a page with the same policy.
+    async fn ask(&self, version: Option<&Arc<EnvRecord>>, req: &Req) -> Option<LiveSpec> {
+        match self.st.answer_on(version.cloned(), req.again(), true).await {
+            Ok(Outcome::Stream { spec: StreamSpec::Live(spec), headers, rec, .. }) => {
+                (policy_of(&headers) == self.policy && version.is_none_or(|v| v.ns == rec.ns)).then_some(spec)
+            }
             _ => None,
         }
     }
@@ -327,7 +336,7 @@ impl View {
     async fn move_to(&mut self, now: Option<Held>) -> bool {
         let Some(now) = now.filter(|n| n.rec.ns.is_some() && n.rec.ns != self.rec.ns) else { return true };
         let was = std::mem::replace(&mut self.rec, now.rec.clone());
-        let next = self.ask().await.map(|(spec, _)| spec);
+        let next = self.ask(None, &self.req).await;
         let keeps = match (&self.session, &next) {
             (Some(s), Some(next)) => {
                 let (before, after, defs) = (s.spec.clone(), next.clone(), self.st.defs.clone());

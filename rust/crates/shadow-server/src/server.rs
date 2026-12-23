@@ -15,7 +15,7 @@
 
 use crate::defs::ServerDefs;
 use crate::dev::{DEV_PATH, Dev};
-use crate::events::{Delivered, EventHub, HOLE_MS};
+use crate::events::{EventHub, HOLE_MS, Mailbox};
 use crate::files::Saved;
 use crate::handler::{LiveHandler, Log, Uploads, files_in, now_ms, rand36};
 use crate::kept::KeptStore;
@@ -24,6 +24,7 @@ use crate::live::LiveIo;
 use crate::lives::{self, Lives};
 use crate::own::{Own, sentence};
 use crate::pool::Pool;
+use crate::queue::Queue;
 use crate::wire::{BODY_METHODS, LiveSpec, MAX_BODY, MAX_UPLOAD, StreamSpec, parse_multipart, render, render_as};
 use bytes::Bytes;
 use futures::StreamExt;
@@ -43,14 +44,13 @@ use shadow_core::text::counted;
 use shadow_db::{Database, SqlTables, told};
 use shadow_deploy::env::Environments;
 use shadow_deploy::gc::FileParts;
+use shadow_deploy::limits::{self, Of};
 use shadow_deploy::look::Look;
 use shadow_deploy::records::EnvRecord;
 use shadow_lang::core::walk_type;
 use shadow_runtime::atomic::Transaction;
 use shadow_runtime::co::co_await;
-use shadow_runtime::eval::{
-    BACKGROUND_FUEL, BUSY, Deadline, Defs, EffectHandler, Error, READ_OPS, REQUEST_MS, Runtime, RuntimeOptions, TIMEOUT, request_of, rt_error,
-};
+use shadow_runtime::eval::{BUSY, Deadline, Defs, EffectHandler, Error, READ_OPS, REQUEST_MS, Runtime, RuntimeOptions, TIMEOUT, request_of, rt_error};
 use shadow_runtime::html::live_page;
 use shadow_runtime::http::{Answers, answers, error_code, error_to_response, http_error, make_request, says_nothing, type_tag_of};
 use shadow_runtime::multipart;
@@ -66,7 +66,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
@@ -246,6 +246,8 @@ pub(crate) struct State {
     env_key: Option<String>,
     env_key_file: Option<PathBuf>,
     request_memory: Option<usize>,
+    /// The commands that let each kind of run take more steps, for the error of one that has none left.
+    more_steps: [Arc<str>; limits::ALL.len()],
     request_ms: i64,
     explain: bool,
     dev: Option<Dev>,
@@ -321,13 +323,13 @@ impl State {
         };
         for sha in files {
             if let Err(e) = self.store.get(&shadow_runtime::handlers::cache_output_key(&sha)).await {
-                self.log.warn(format!("reading output {} ahead of requests failed ({e})", &sha[..12.min(sha.len())]));
+                self.log.warn(format!("reading output {} ahead of requests failed ({e})", shadow_core::text::start(&sha, 12)));
             }
         }
         // Read every asset the version declares, so pull and keep holds them before the swap.
         for sha in self.defs.asset_shas() {
             if let Err(e) = self.store.get(&shadow_core::asset::asset_key(&sha)).await {
-                self.log.warn(format!("reading asset {} ahead of requests failed ({e})", &sha[..12]));
+                self.log.warn(format!("reading asset {} ahead of requests failed ({e})", shadow_core::text::start(&sha, 12)));
             }
         }
         match warmed {
@@ -1145,16 +1147,20 @@ pub(crate) fn runtime(st: &State, handler: Arc<dyn EffectHandler>, rec: &EnvReco
     let mut granted = grants(rec);
     granted.retain(|g| g != "Derive" && !g.starts_with("Derive<"));
     granted.insert(receive::RECEIVE.into());
-    Runtime::new(Arc::new(st.defs.clone()) as Arc<dyn Defs>, RuntimeOptions { handler, granted: Some(granted), fuel: None })
-        .keeping_time()
-        .memory_limit(st.request_memory)
+    limited(st, handler, rec, granted, Of::Request)
 }
 
 /// A runtime for a job or a scheduled run: the environment's grants as they are.
 pub(crate) fn background_runtime(st: &State, handler: Arc<dyn EffectHandler>, rec: &EnvRecord) -> Runtime {
-    Runtime::new(Arc::new(st.defs.clone()) as Arc<dyn Defs>, RuntimeOptions { handler, granted: Some(grants(rec)), fuel: Some(BACKGROUND_FUEL) })
+    limited(st, handler, rec, grants(rec), Of::Job)
+}
+
+fn limited(st: &State, handler: Arc<dyn EffectHandler>, rec: &EnvRecord, granted: HashSet<String>, of: Of) -> Runtime {
+    let options = RuntimeOptions { handler, granted: Some(granted), fuel: Some(limits::steps(&rec.config, of)) };
+    Runtime::new(Arc::new(st.defs.clone()) as Arc<dyn Defs>, options)
         .keeping_time()
         .memory_limit(st.request_memory)
+        .more_steps_with(&st.more_steps[of as usize])
 }
 
 /// Where a run failed ([`ServerDefs::places`]), below what is said of the error.
@@ -1538,7 +1544,13 @@ impl State {
     }
 
     /// Run the route for one request and decide the answer; nothing is written yet.
-    pub(crate) async fn answer(self: &Arc<Self>, req: Req, upgrade: bool) -> Result<Outcome, String> {
+    async fn answer(self: &Arc<Self>, req: Req, upgrade: bool) -> Result<Outcome, String> {
+        self.answer_on(None, req, upgrade).await
+    }
+
+    /// The same on a version that was served before, if one is given. It goes on with the one that is served now where the
+    /// route writes something.
+    pub(crate) async fn answer_on(self: &Arc<Self>, version: Option<Arc<EnvRecord>>, req: Req, upgrade: bool) -> Result<Outcome, String> {
         let arrived = Instant::now();
         let method = req.method.clone();
         // Requests that usually write start the pointer check now, so it is done by their first write.
@@ -1551,7 +1563,7 @@ impl State {
         if self.check.lock().unwrap().is_none() {
             drop(self.read_pointer());
         }
-        let mut pin = match self.current() {
+        let mut pin = match version.map(|rec| Held { etag: String::new(), rec }).or_else(|| self.current()) {
             Some(h) => Some(h),
             None => fresh.get_or_insert_with(|| self.pointer_since(arrived)).clone().await?,
         };
@@ -2101,8 +2113,8 @@ async fn refresh_now(st: &Arc<State>) -> Response<Body> {
 }
 
 /// Follow a topic for a client. One that can't be a topic's name is told in the log.
-pub(crate) async fn follow(st: &State, topic: &str, tx: &mpsc::UnboundedSender<Delivered>, after: Option<i64>) -> Option<crate::events::Subscription> {
-    let followed = st.hub.subscribe(topic, tx.clone(), after).await;
+pub(crate) async fn follow(st: &State, topic: &str, mailbox: &Mailbox, after: Option<i64>) -> Option<crate::events::Subscription> {
+    let followed = st.hub.subscribe(topic, mailbox.clone(), after).await;
     followed.inspect_err(|e| st.log.warn(format!("following a topic failed: {e}"))).ok()
 }
 
@@ -2112,7 +2124,7 @@ pub(crate) async fn follow(st: &State, topic: &str, tx: &mpsc::UnboundedSender<D
 /// them after their topic.)
 fn serve_events(st: &Arc<State>, topics: Vec<String>, named: bool, headers: Vec<(String, String)>, last: Option<String>) -> Result<Response<Body>, Box<Own>> {
     let guard = open_one(st).ok_or_else(|| Box::new(Own::error(503, "too many open streams", vec![])))?;
-    let (tx, rx) = mpsc::channel::<Bytes>(64);
+    let (tx, rx) = Queue::<Bytes>::new();
     let st2 = st.clone();
     // Last-Event-ID is "topic@seq": resume that topic after seq.
     let last = last.and_then(|l| {
@@ -2124,8 +2136,12 @@ fn serve_events(st: &Arc<State>, topics: Vec<String>, named: bool, headers: Vec<
     });
     tokio::spawn(async move {
         let _guard = guard;
-        let (dtx, mut drx) = mpsc::unbounded_channel::<Delivered>();
-        if tx.send(Bytes::from_static(b": open\n\n")).await.is_err() {
+        let (dtx, mut drx) = Mailbox::new();
+        let send = async |part: Bytes| {
+            let bytes = part.len();
+            tx.put(part, bytes).await
+        };
+        if !send(Bytes::from_static(b": open\n\n")).await {
             return;
         }
         let mut subs = Vec::new();
@@ -2139,19 +2155,20 @@ fn serve_events(st: &Arc<State>, topics: Vec<String>, named: bool, headers: Vec<
         loop {
             tokio::select! {
                 Some(e) = drx.recv() => {
+                    let e = &e.it;
                     let data: Vec<String> = e.data.split('\n').map(|l| format!("data: {}", l.strip_suffix('\r').unwrap_or(l))).collect();
                     let name = if named { format!("event: {}\n", e.topic) } else { String::new() };
                     let msg = format!("id: {}@{}\n{name}{}\n\n", e.topic, e.seq, data.join("\n"));
-                    if tx.send(Bytes::from(msg)).await.is_err() { break; }
+                    if !send(Bytes::from(msg)).await { break; }
                 }
-                _ = beat.tick() => if tx.send(Bytes::from_static(b": ping\n\n")).await.is_err() { break; },
+                _ = beat.tick() => if !send(Bytes::from_static(b": ping\n\n")).await { break; },
                 _ = tx.closed() => break,
                 _ = stopped(&mut stop) => break,
             }
         }
         drop(subs);
     });
-    let stream = futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|b| (Ok::<_, Infallible>(Frame::data(b)), rx)) });
+    let stream = futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|b| (Ok::<_, Infallible>(Frame::data(b.it)), rx)) });
     let mut hs: Vec<(String, String)> = headers.into_iter().filter(|(k, _)| k != "content-type").collect();
     hs.push(h("content-type", "text/event-stream; charset=utf-8"));
     hs.push(h("cache-control", "no-cache"));
@@ -2173,7 +2190,7 @@ fn serve_body(
     incoming: Option<Arc<Arriving>>,
 ) -> Result<Response<Body>, Box<Own>> {
     let guard = open_one(st).ok_or_else(|| Box::new(Own::error(503, "too many open streams", vec![])))?;
-    let (tx, rx) = mpsc::channel::<Bytes>(16);
+    let (tx, rx) = Queue::<Bytes>::new();
     let st2 = st.clone();
     let ns = rec.ns.clone().unwrap_or_default();
     let request = header(&headers, "x-request-id").map(String::from);
@@ -2187,8 +2204,9 @@ fn serve_body(
                 let sink: shadow_runtime::eval::Sink = Arc::new(move |part: Vec<u8>| {
                     let (tx, mut stop) = (tx.clone(), stop.clone());
                     co_await(async move {
+                        let bytes = part.len();
                         tokio::select! {
-                            r = tx.send(Bytes::from(part)) => r.map_err(|_| "the client went away".to_string()),
+                            there = tx.put(Bytes::from(part), bytes) => if there { Ok(()) } else { Err("the client went away".to_string()) },
                             _ = stopped(&mut stop) => Err("the server is stopping".to_string()),
                         }
                     })
@@ -2208,7 +2226,7 @@ fn serve_body(
             Err(e) => st2.log.write(Line::failed(format!("{route} streamed body"), &error_id(), e).with("route", route)),
         }
     });
-    let stream = futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|b| (Ok::<_, Infallible>(Frame::data(b)), rx)) });
+    let stream = futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|b| (Ok::<_, Infallible>(Frame::data(b.it)), rx)) });
     Ok(response(status, &headers, BodyExt::boxed(StreamBody::new(stream))))
 }
 
@@ -2306,16 +2324,7 @@ fn socket_messages(v: &Value, binary: bool) -> Vec<Message> {
 /// its grants and fuel, and send what it returns. A failure is logged under an id and closes the
 /// socket with 1011; false then.
 #[allow(clippy::too_many_arguments)]
-async fn socket_step(
-    st: &Arc<State>,
-    rec: &Arc<EnvRecord>,
-    route: &str,
-    what: &str,
-    f: &Value,
-    args: Vec<Value>,
-    binary: bool,
-    out: &mpsc::UnboundedSender<Message>,
-) -> bool {
+async fn socket_step(st: &Arc<State>, rec: &Arc<EnvRecord>, route: &str, what: &str, f: &Value, args: Vec<Value>, binary: bool, out: &line::Out) -> bool {
     let (st2, f, rec2) = (st.clone(), f.clone(), rec.clone());
     let r = st
         .pool
@@ -2327,7 +2336,7 @@ async fn socket_step(
     match r {
         Ok(Ok(v)) => {
             for m in socket_messages(&v, binary) {
-                let _ = out.send(m);
+                out.send(m);
             }
             true
         }
@@ -2336,13 +2345,13 @@ async fn socket_step(
             let ns = rec.ns.as_deref().unwrap_or_default();
             let at = st.defs.places(ns, &e).await;
             st.log.write(failure(format!("{route} socket {what}"), &id, ns, None, &e, &at).with("route", route));
-            let _ = out.send(close_msg(1011, &format!("internal error (error {id})")));
+            out.send(close_msg(1011, &format!("internal error (error {id})")));
             false
         }
         Err(e) => {
             let id = error_id();
             st.log.write(Line::failed(format!("{route} socket {what}"), &id, e).with("route", route));
-            let _ = out.send(close_msg(1011, &format!("internal error (error {id})")));
+            out.send(close_msg(1011, &format!("internal error (error {id})")));
             false
         }
     }
@@ -2360,7 +2369,7 @@ async fn serve_socket(
     route: String,
 ) {
     let out = line.out.clone();
-    let (dtx, mut drx) = mpsc::unbounded_channel::<Delivered>();
+    let (dtx, mut drx) = Mailbox::new();
     let mut subs = Vec::new();
     for t in &topics {
         subs.extend(follow(&st, t, &dtx, None).await);
@@ -2374,9 +2383,8 @@ async fn serve_socket(
     let out2 = out.clone();
     let fwd = tokio::spawn(async move {
         while let Some(e) = drx.recv().await {
-            if out2.send(Message::Text(e.data)).is_err() {
-                break;
-            }
+            out2.room().await;
+            out2.send(Message::Text(e.it.data.to_string()));
         }
     });
     let mut stop = st.stop.subscribe();
@@ -2386,16 +2394,16 @@ async fn serve_socket(
             heard = line.hear() => match heard {
                 Heard::Text(t) => if binary { Value::ctor("TextMessage", vec![Value::text(t)]) } else { Value::text(t) },
                 Heard::Binary(b) => {
-                    if !binary { let _ = out.send(close_msg(1003, "this socket takes text messages")); break; }
+                    if !binary { out.send(close_msg(1003, "this socket takes text messages")); break; }
                     match shadow_runtime::bytes::bytes_value(b) {
                         Ok(v) => Value::ctor("BinaryMessage", vec![v]),
-                        Err(_) => { let _ = out.send(close_msg(1009, "message too big")); break; }
+                        Err(_) => { out.send(close_msg(1009, "message too big")); break; }
                     }
                 }
                 Heard::Has(_) => continue,
                 Heard::Closed | Heard::Lost => break,
             },
-            _ = stopped(&mut stop) => { let _ = out.send(close_msg(1001, "server stopping")); break; }
+            _ = stopped(&mut stop) => { out.send(close_msg(1001, "server stopping")); break; }
         };
         if !socket_step(&st, &rec, &route, "message", &on_message, vec![arg], binary, &out).await {
             break;
@@ -2666,6 +2674,7 @@ pub async fn serve(cb: Codebase, mut envs: Environments, env: &str, mut opts: Se
             env_key: opts.env_key.clone(),
             env_key_file: opts.env_key_file.clone(),
             request_memory: opts.request_memory,
+            more_steps: limits::ALL.map(|of| limits::command(env, of)),
             request_ms: opts.request_ms,
             explain: opts.explain,
             dev: opts.follow.then(Dev::new),

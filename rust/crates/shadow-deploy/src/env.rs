@@ -16,6 +16,7 @@ use crate::handlers::{Answer, Answered, Handlers, by_place, ref_to};
 use crate::hub::verify_hub;
 use crate::jobs::{self, Runs};
 use crate::keys::{Keyring, Sign, published_key};
+use crate::limits;
 use crate::lineage::{self, Moves};
 use crate::look::Look;
 use crate::records::*;
@@ -42,7 +43,7 @@ use shadow_lang::core::{
 use shadow_lang::diagnostics::close_matches;
 use shadow_lang::labels::may_be_err;
 use shadow_lang::print::Names;
-use shadow_runtime::eval::{BACKGROUND_FUEL, Runtime, RuntimeOptions};
+use shadow_runtime::eval::{Runtime, RuntimeOptions};
 use shadow_runtime::handlers::{FrozenDefs, TestHandler, config_name_ok};
 use shadow_runtime::http::{ambiguous_routes, route_signature_problem, type_tag_of};
 use shadow_runtime::schedule::split_key;
@@ -103,6 +104,21 @@ pub struct EnvOptions {
     pub remote: Option<Arc<dyn RemoteEnvs>>,
     /// The most time one round of tests may take; past it, the rest don't run (`TestResult::late`).
     pub test_budget_ms: Option<i64>,
+}
+
+/// What to set in an environment's configuration. What is None stays as it is.
+#[derive(Default, Clone, serde::Serialize)]
+pub struct SetConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routes: Option<Entries>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grants: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy: Option<Policy>,
+    /// What to set or remove (null) of `CONFIG_EXTRA_KEYS`. The values of secrets are sealed before
+    /// they get here: `secrets` has only the hashes of the sealed objects and where each may go.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub extra: Map<String, Value>,
 }
 
 #[derive(Default, Clone)]
@@ -839,34 +855,41 @@ impl Environments {
         Ok(())
     }
 
-    /// What an environment that is to be like `other` starts with: its routes and schedules, and
-    /// those of its grants that the code it serves uses, or all of them while it serves none.
-    pub async fn like(&mut self, other: &str) -> Result<(Entries, Vec<String>)> {
+    /// What an environment that is to be like `other` starts with: its routes, schedules and limits,
+    /// and those of its grants that the code it serves uses, or all of them while it serves none.
+    pub async fn like(&mut self, other: &str) -> Result<SetConfig> {
         let (rec, _) = self.get(other).await?.ok_or_else(|| err("missing", format!("no environment {other}")))?;
         self.cb.preload(rec.entries.values()).await?;
         let used: Vec<String> = uniq(rec.entries.values().flat_map(|h| self.effects_of(h)));
         let uses = |g: &String| used.iter().any(|e| shadow_lang::core::grant_allows_code([g], e));
         let grants = rec.config.grants.iter().filter(|g| rec.entries.is_empty() || uses(g)).cloned().collect();
-        Ok((rec.config.routes, grants))
+        let extra = limits::alone(&rec.config);
+        Ok(SetConfig { routes: Some(rec.config.routes), grants: Some(grants), policy: None, extra })
     }
 
     pub async fn create(&mut self, env: &str, routes: Option<Entries>, grants: Option<Vec<String>>, policy: Option<Policy>, signer: &str) -> Result<EnvRecord> {
-        if let Some(r) = &routes {
+        self.create_with(env, SetConfig { routes, grants, policy, ..Default::default() }, signer).await
+    }
+
+    /// Make an environment. Of [`SetConfig::extra`] it can have limits. Secrets are sealed to a key
+    /// that it gets once it is there.
+    pub async fn create_with(&mut self, env: &str, first: SetConfig, signer: &str) -> Result<EnvRecord> {
+        if let Some(r) = &first.routes {
             check_schedules(r)?;
         }
-        let mut cfg = Map::new();
-        if let Some(r) = &routes {
-            cfg.insert("routes".into(), serde_json::to_value(r).unwrap_or(Value::Null));
+        check_config_extra(&first.extra)?;
+        if let Some((k, _)) = first.extra.iter().find(|(k, v)| *k != limits::KEY || v.is_null()) {
+            return Err(err("usage", format!("a new environment can't have {k} yet: set that once {env} is there")));
         }
-        if let Some(g) = &grants {
-            cfg.insert("grants".into(), json!(g));
+        if let Some(r) = self.via_hub(env, "create", json!({"config": first, "signer": signer})).await? {
+            let made = record_of(&r)?;
+            if made.config.extra != first.extra {
+                let what = limits::KEY;
+                return Err(err("hub", format!("{env} is there now, but without its {what}: the Hub is of an earlier version, which left them out")));
+            }
+            return Ok(made);
         }
-        if let Some(p) = &policy {
-            cfg.insert("policy".into(), serde_json::to_value(p).unwrap_or(Value::Null));
-        }
-        if let Some(r) = self.via_hub(env, "create", json!({"config": cfg, "signer": signer})).await? {
-            return record_of(&r);
-        }
+        let SetConfig { routes, grants, policy, extra } = first;
         let strict = self.rule(env).await?.is_some();
         if strict {
             self.require_guard(env).await?;
@@ -877,7 +900,7 @@ impl Environments {
             routes: routes.unwrap_or_default(),
             grants: grants.unwrap_or_default(),
             policy: policy.unwrap_or_else(|| if strict_checks { Policy::strict() } else { Policy::relaxed() }),
-            extra: Map::new(),
+            extra,
         };
         for g in &config.grants {
             check_grant(g)?;
@@ -912,8 +935,7 @@ impl Environments {
         self.write(rec, None).await
     }
 
-    /// Change routes, grants or policy. Route changes are staged until the next promote. One that
-    /// changes nothing writes nothing, as a new record ends the approvals given until then.
+    /// Change routes, grants or policy ([`Self::reconfigure`]).
     pub async fn configure(
         &mut self,
         env: &str,
@@ -923,63 +945,40 @@ impl Environments {
         signer: &str,
         responsible: Option<&str>,
     ) -> Result<EnvRecord> {
-        if let Some(r) = &routes {
+        self.reconfigure(env, SetConfig { routes, grants, policy, ..Default::default() }, signer, responsible).await
+    }
+
+    /// Set or remove (null) what a configuration has beside routes, grants and policy
+    /// ([`SetConfig::extra`]).
+    pub async fn set_config(&mut self, env: &str, extra: Map<String, Value>, signer: &str, responsible: Option<&str>) -> Result<EnvRecord> {
+        self.reconfigure(env, SetConfig { extra, ..Default::default() }, signer, responsible).await
+    }
+
+    /// Change an environment's configuration. Route changes are staged until the next promote. Each
+    /// change is a new signed record, and on a strict environment it waits for humans (the approval
+    /// binds the hash of the new values). One that changes nothing writes nothing, as a new record
+    /// ends the approvals given until then.
+    pub async fn reconfigure(&mut self, env: &str, change: SetConfig, signer: &str, responsible: Option<&str>) -> Result<EnvRecord> {
+        if let Some(r) = &change.routes {
             check_schedules(r)?;
         }
-        let mut change = Map::new();
-        if let Some(r) = &routes {
-            change.insert("routes".into(), serde_json::to_value(r).unwrap_or(Value::Null));
-        }
-        if let Some(g) = &grants {
-            change.insert("grants".into(), json!(g));
-        }
-        if let Some(p) = &policy {
-            change.insert("policy".into(), serde_json::to_value(p).unwrap_or(Value::Null));
-        }
+        check_config_extra(&change.extra)?;
         if let Some(r) = self.via_hub(env, "configure", json!({"change": change, "signer": signer})).await? {
             return record_of(&r);
         }
         let Some((cur, etag)) = self.get(env).await? else { return Err(err("missing", format!("no environment {env}"))) };
         let mut config = cur.config.clone();
-        if let Some(r) = routes {
-            config.routes = r;
+        let SetConfig { routes, grants, policy, extra } = change;
+        config.routes = routes.unwrap_or(config.routes);
+        if let Some(grants) = grants {
+            for g in &grants {
+                check_grant(g)?;
+            }
+            Self::sandbox_check(env, &grants)?;
+            config.grants = grants;
         }
-        if let Some(g) = grants {
-            config.grants = g;
-        }
-        if let Some(p) = policy {
-            config.policy = p;
-        }
-        for g in &config.grants {
-            check_grant(g)?;
-        }
-        Self::sandbox_check(env, &config.grants)?;
-        if same_config(&config, &cur.config) {
-            return Ok(cur);
-        }
-        let mut next = cur.clone();
-        next.seq = cur.seq + 1;
-        next.config = config.clone();
-        next.prev = Some(record_hash(&cur));
-        next.signer = signer.into();
-        next.key_id = None;
-        let evidence = config_evidence(&cur, &config);
-        Ok(self.commit(&cur, &etag, next, evidence, signer, "configure", responsible).await?.record)
-    }
-
-    /// Set or remove (null) config keys beyond routes, grants and policy: `secrets`,
-    /// `secretsKey` and `settings`. Each change is a new signed record, and on a strict
-    /// environment it waits for humans like any other change (the approval binds the new
-    /// values' hash). Secret values are sealed before they get here: these keys hold only the
-    /// hashes of sealed objects and where each may go.
-    pub async fn set_config(&mut self, env: &str, set: Map<String, Value>, signer: &str, responsible: Option<&str>) -> Result<EnvRecord> {
-        check_config_extra(&set)?;
-        if let Some(r) = self.via_hub(env, "configure", json!({"change": {"extra": set}, "signer": signer})).await? {
-            return record_of(&r);
-        }
-        let Some((cur, etag)) = self.get(env).await? else { return Err(err("missing", format!("no environment {env}"))) };
-        let mut config = cur.config.clone();
-        for (k, v) in set {
+        config.policy = policy.unwrap_or(config.policy);
+        for (k, v) in extra {
             if v.is_null() {
                 config.extra.remove(&k);
             } else {
@@ -2238,13 +2237,14 @@ impl Environments {
         let before = before.iter().filter_map(|x| Some((x["key"].as_str()?.to_string(), x.get("value")?.clone()))).collect();
         let handler = Arc::new(shadow_runtime::handlers::StaticHandler::new(self.store(), before));
         let defs = FrozenDefs::of(&self.cb);
+        let (steps, more) = (limits::steps(&cur.config, limits::Of::Job), limits::command(&cur.env, limits::Of::Job));
         let mut turns = Turns::default();
         let mut outputs = vec![];
         let mut problems = vec![];
         for d in recipes {
-            let (defs, handler, recipe) = (defs.clone(), handler.clone(), d.clone());
+            let (defs, handler, recipe, more) = (defs.clone(), handler.clone(), d.clone(), more.clone());
             let made = turns.run(move || {
-                let rt = Runtime::new(defs, RuntimeOptions { handler, granted: None, fuel: Some(BACKGROUND_FUEL) });
+                let rt = Runtime::new(defs, RuntimeOptions { handler, granted: None, fuel: Some(steps) }).more_steps_with(&more);
                 rt.realize(&recipe).map(|v| shadow_runtime::value::to_json(&v))
             });
             match made.await.map_err(|e| err("internal", e))? {
@@ -3137,7 +3137,7 @@ fn rehash_evidence(rec: &EnvRecord, to: String, entries: Entries) -> Evidence {
 }
 
 /// The config keys beyond routes, grants and policy that `set_config` takes, and their shapes.
-pub const CONFIG_EXTRA_KEYS: [&str; 3] = ["secrets", "secretsKey", "settings"];
+pub const CONFIG_EXTRA_KEYS: [&str; 4] = ["secrets", "secretsKey", "settings", limits::KEY];
 
 /// An environment's record as it is stored, when this version knows all that it asks for (S0612).
 /// A server that left a part out would serve something else than was promoted.
@@ -3154,7 +3154,8 @@ pub fn known_record(env: &str, stored: Value) -> Result<EnvRecord> {
 
 /// Refuse a configuration that sets something this version doesn't know.
 fn known_config(env: &str, c: &EnvConfig) -> Result<()> {
-    match c.extra.keys().find(|k| !CONFIG_EXTRA_KEYS.contains(&k.as_str())) {
+    let key = c.extra.keys().map(String::as_str).find(|k| !CONFIG_EXTRA_KEYS.contains(k));
+    match key.or_else(|| limits::unknown(c.extra.get(limits::KEY)?)) {
         Some(k) => Err(Box::new(ShadowError::newer(format!("environment {env} sets `{k}`, which")))),
         None => Ok(()),
     }
@@ -3184,6 +3185,7 @@ fn check_config_extra(set: &Map<String, Value>) -> Result<()> {
                 }
             }
             "secrets" => crate::secrets::check_refs(v)?,
+            limits::KEY => limits::check(v)?,
             _ => {
                 let Some(set) = v.as_object() else { return Err(err("usage", format!("{k} is an object"))) };
                 if let Some(name) = set.keys().find(|n| !config_name_ok(n)) {
@@ -3224,6 +3226,7 @@ pub fn config_change_reasons(c: &ConfigChange) -> Vec<String> {
                 }
                 out.push(format!("{k} change: {}", parts.join(", ")));
             }
+            limits::KEY => out.extend(limits::changes(before, after)),
             other => out.push(format!("config {other} changes")),
         }
     }

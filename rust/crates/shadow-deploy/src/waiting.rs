@@ -4,6 +4,7 @@
 use crate::comments::{self, About, Comment};
 use crate::compare::History;
 use crate::env::{Environments, config_evidence, get_json, known_request};
+use crate::limits;
 use crate::lineage::{Moves, Step};
 use crate::propose::list_pending_trust;
 use crate::records::{Approval, ConfigChange, EnvRecord, Evidence, Needs, PendingRequest, record_hash_is};
@@ -161,6 +162,8 @@ pub fn configures(env: &str, e: &Evidence) -> String {
     if let Some(c) = &e.config_change {
         does.extend(sealing_key(env, c).map(|t| ("key", t)));
         does.extend(["secrets", "settings"].into_iter().filter_map(|k| Some((k, each(env, k, c)?))));
+        let of = |v: &Map<String, Value>| v.get(limits::KEY).cloned().unwrap_or_default();
+        does.extend(limits::title(env, &of(&c.before), &of(&c.after)).map(|t| (limits::KEY, t)));
     }
     match &does[..] {
         [] => format!("Change {env}'s configuration"),

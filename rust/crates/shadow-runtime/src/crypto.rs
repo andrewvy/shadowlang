@@ -16,6 +16,7 @@
 //! machine: one step per 64 bytes hashed (16 for SHA-3), and a fixed cost per signature scheme.
 
 use crate::bytes::bytes_value;
+use crate::cost::{copied, hashed};
 use crate::eval::{R, Runtime, fail};
 use crate::value::*;
 
@@ -61,6 +62,7 @@ pub(crate) fn call(rt: &Runtime, name: &str, a: &[Value]) -> Option<R<Value>> {
             "Crypto.checkKey" => {
                 let key = bytes_of(a.get(1))?;
                 rt.charge(key.len() / 64 + 1)?;
+                rt.work(copied(text_of(a.first())))?;
                 Ok(match shadow_crypto::check_key(text_of(a.first()), key) {
                     Ok(()) => Value::ctor("Ok", vec![Value::Unit]),
                     Err(why) => Value::ctor("Err", vec![Value::text(why)]),
@@ -197,6 +199,13 @@ pub(crate) fn work_of_derive(a: &[Value]) -> usize {
     let size = |i: usize| bytes_of(a.get(i)).map_or(0, <[u8]>::len);
     let key = a.get(1).and_then(|k| held(k).ok()).map_or(0, <[u8]>::len);
     steps_of_hmac(text_of(a.first()), size(2).saturating_add(key), size(3)) * crate::cost::STEP
+}
+
+/// What `Secrets.hmac` takes: its key is read, or made where it is a derived one, and the data hashed.
+pub(crate) fn work_of_hmac(a: &[Value]) -> usize {
+    let key = a.get(1).unwrap_or(&Value::Unit);
+    let read = held(key).map_or(0, <[u8]>::len).saturating_add(bytes_of(a.get(2)).map_or(0, <[u8]>::len));
+    hashed(read).saturating_add(work_of_recipes(key))
 }
 
 /// What it takes to make the bytes of a derived key, nothing for any other secret.

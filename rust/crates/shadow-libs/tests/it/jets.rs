@@ -188,6 +188,16 @@ async fn jets_answer_as_their_definitions_do() {
         }
     }
     cases.push(("std.Text.padStart", vec![t("x"), Value::Int(2_000_001), t("0")]));
+    // The definitions take a length from these.
+    for n in [i64::MIN, i64::MIN + 3, i64::MAX] {
+        cases.push(("std.Text.truncate", vec![t("héllo"), Value::Int(n)]));
+        for name in ["std.Text.padStart", "std.Text.padEnd"] {
+            cases.push((name, vec![t("héllo"), Value::Int(n), t("0")]));
+        }
+        for name in ["std.List.take", "std.List.drop"] {
+            cases.push((name, vec![ints(&[1, 2, 3]), Value::Int(n)]));
+        }
+    }
 
     // Maps and Sets of a few keys, in and out of order and more than once, and of more than one
     // block of a list holds.

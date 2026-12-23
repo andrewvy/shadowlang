@@ -169,7 +169,7 @@ fn unescape(s: &str) -> Result<String, String> {
 pub fn parse_url(url: &str) -> Result<Target, String> {
     let rest = ["postgres://", "postgresql://"]
         .iter()
-        .find_map(|p| (url.len() >= p.len() && url[..p.len()].eq_ignore_ascii_case(p)).then(|| &url[p.len()..]))
+        .find_map(|p| url.get(..p.len()).is_some_and(|u| u.eq_ignore_ascii_case(p)).then(|| &url[p.len()..]))
         .ok_or("a Postgres URL starts with postgres://")?;
     let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
     let (auth_host, db) = rest.split_once('/').unwrap_or((rest, ""));
@@ -680,6 +680,7 @@ mod tests {
         assert!(parse_url("postgres://db?sslmode=maybe").is_err());
         assert!(parse_url("postgres:///app").is_err());
         assert!(parse_url("mysql://db").is_err());
+        assert!(parse_url("daten/büro/küche.db").is_err());
     }
 
     #[test]

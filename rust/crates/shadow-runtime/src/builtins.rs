@@ -169,7 +169,7 @@ fn group(rt: &Runtime, g: u8, name: &str, args: &[Value], dicts: &[Value]) -> Op
     }
 }
 
-fn overflow<T>(what: &str) -> R<T> {
+pub(crate) fn overflow<T>(what: &str) -> R<T> {
     fail("runtime", format!("Int overflow: {what} does not fit in a 64-bit whole number"))
 }
 
@@ -499,8 +499,8 @@ fn bounded(rt: &Runtime, name: &str, a: &[Value], dicts: &[Value]) -> Option<R<V
             let kind = dicts.get(1).and_then(|d| d.field("kind")).and_then(Value::as_str).unwrap_or_default();
             let all = rt.call_method(&of, "attached", vec![])?;
             let all = all.as_list().unwrap_or_default();
-            rt.charge_steps(all.len() as i64 / 8)?;
             let at = path_names(a.first().unwrap_or(&Value::Unit));
+            rt.charge_steps((all.len() + at.len()) as i64 / 8)?;
             let here = |x: &&Value| x.field("kind").and_then(Value::as_str) == Some(kind) && x.field("at").is_some_and(|p| path_names(p) == at);
             Ok(Value::list(all.iter().filter(here).filter_map(|x| x.field("value").cloned()).collect()))
         })());
