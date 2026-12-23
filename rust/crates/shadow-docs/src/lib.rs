@@ -212,9 +212,9 @@ pub fn with_docs(printed: &str, doc: &str, members: &indexmap::IndexMap<String, 
     }
     // A function's members are its parameters, never lines of its body.
     let is_fn = printed.starts_with("fn ") || printed.starts_with("pub fn ");
-    let mut lines = printed.split('\n').peekable();
-    // Whether the line before had the attributes of this one, below the doc of both.
-    let mut above = false;
+    let mut lines = printed.split('\n');
+    // How many lines belong to the attributes above, whose doc is there already.
+    let mut attributed = 0;
     while let Some(line) = lines.next() {
         // A function whose parameters have docs: one parameter a line, each doc above its own.
         if (line.starts_with("fn ") || line.starts_with("pub fn "))
@@ -233,14 +233,21 @@ pub fn with_docs(printed: &str, doc: &str, members: &indexmap::IndexMap<String, 
         }
         let t = line.trim_start();
         let indent = &line[..line.len() - t.len()];
-        if !indent.is_empty() && !is_fn && !std::mem::take(&mut above) {
+        if attributed > 0 {
+            attributed -= 1;
+        } else if !indent.is_empty() && !is_fn {
             let mut name = t.strip_prefix("| ").or_else(|| t.strip_prefix("fn ")).unwrap_or(t);
+            let mut text;
             if let Some(attributes) = t.strip_prefix("#[") {
-                name = after_attributes(attributes).trim_start();
-                if name.is_empty() {
-                    above = true;
-                    name = lines.peek().map_or("", |l| l.trim_start());
+                text = attributes.to_string();
+                let mut below = lines.clone();
+                while after_attributes(&text).trim().is_empty()
+                    && let Some(l) = below.next()
+                {
+                    attributed += 1;
+                    text = format!("{text}\n{l}");
                 }
+                name = after_attributes(&text).trim_start();
             }
             let end = name.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\'')).unwrap_or(name.len());
             if let Some(d) = members.get(&name[..end]) {

@@ -112,6 +112,58 @@ pub(crate) fn structural_dict(trait_: &str, ty: &Type, with: &Arc<With>) -> R<Va
     Ok(Value::rec(f))
 }
 
+/// The dictionary of `Attributes` for a record: what stands before its fields, and before those of
+/// the records inside it. It is the same each time, so the method only gives it out.
+pub(crate) fn attributes_dict(rt: &Runtime, ty: &Type, with: &With) -> R<Value> {
+    let mut all = vec![];
+    if !with.impls.is_empty() || !with.params.is_empty() {
+        attached(rt, ty, with, &mut vec![], &mut vec![], &mut all)?;
+    }
+    let with = With { params: vec![Value::list(all)], ..With::default() };
+    let sd = Structural { trait_: "Attributes".into(), m: "attached".into(), ty: ty.clone(), with: Arc::new(with) };
+    Ok(Value::rec(Fields::from_iter([("attached", Value::Sd(Arc::new(sd)))])))
+}
+
+/// Add the attributes of the type `t`, which stands at the end of `path`. `inside`: the types on
+/// the way there.
+fn attached(rt: &Runtime, t: &Type, with: &With, path: &mut Vec<Value>, inside: &mut Vec<Type>, all: &mut Vec<Value>) -> R<()> {
+    rt.charge_steps(1)?;
+    let mut add = |d: &Value| -> R<()> {
+        for a in rt.call_method(d, "attached", vec![])?.as_list().unwrap_or_default() {
+            let (at, kind, value) = (a.field("at"), a.field("kind"), a.field("value"));
+            let at = path.iter().chain(at.and_then(Value::as_list).unwrap_or_default()).cloned().collect();
+            all.push(attach(Value::list(at), kind.cloned().unwrap_or_default(), value.cloned().unwrap_or_default()));
+        }
+        Ok(())
+    };
+    let (h, args) = match t {
+        Type::Param { i } => return with.params.get(*i as usize).map_or(Ok(()), add),
+        Type::Named { h, args } if !inside.contains(t) => (h, args.as_deref().unwrap_or_default()),
+        _ => return Ok(()),
+    };
+    let erased = erase_effect_args(t.clone());
+    if let Some(i) = with.impls.iter().find(|i| is_for(&i.head, &erased, &mut vec![])) {
+        add(&rt.impl_dict(&i.h, vec![])?)?;
+    }
+    let shape = rt.shape_of(h, args)?;
+    if shape.td.opaque.is_some() {
+        return Ok(());
+    }
+    inside.push(t.clone());
+    for (f, t) in shape.fields.record.iter().flatten() {
+        path.push(Value::text(f.as_str()));
+        attached(rt, t, with, path, inside, all)?;
+        path.pop();
+    }
+    inside.pop();
+    Ok(())
+}
+
+/// `Field.attach`: an attribute, where it is, and which type it has (its `FieldAttribute`).
+pub(crate) fn attach(at: Value, kind: Value, value: Value) -> Value {
+    Value::rec(Fields::from_iter([("at", at), ("kind", kind), ("value", value)]))
+}
+
 /// Fill `sub` with what the type parameters of an impl's `head` stand for, if it is for `t`.
 fn is_for(head: &Type, t: &Type, sub: &mut Vec<Type>) -> bool {
     let all = |xs: &[Type], ys: &[Type], sub: &mut Vec<Type>| xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| is_for(x, y, sub));
@@ -1066,6 +1118,7 @@ pub(crate) fn run(rt: &Runtime, f: &Structural, args: &[Value]) -> R<Value> {
             vec![],
         )),
         ("Hash", "hash") => Ok(Value::Int(s.hash(a0, t)? as i64)),
+        ("Attributes", "attached") => Ok(f.with.params.first().cloned().unwrap_or_default()),
         _ => fail("runtime", format!("no structural {}.{}", f.trait_, f.m)),
     }
 }

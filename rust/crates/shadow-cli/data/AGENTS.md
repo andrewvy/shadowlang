@@ -199,7 +199,7 @@ table notes: Table<Int, Note> { from NoteV1 up note.up down note.down }
 ```
 file     = { "use" path ["as" name] | "use" path ".{" path, .. "}" } { definition }
 definition = "fn" path [ "<" a [":" Trait ["+" Trait]] , .. ">" ] "(" name ":" type, .. ")" ":" type [ "/" "{" Effect, .. "}" ] "{" block "}"
-         | "type" Path [ "<" a, .. ">" ] "=" ( "{" [ "#[was(" "\"old\"" ")]" ] field ":" type, .. "}" | Case [ "(" type, .. ")" ] "|" .. )
+         | "type" Path [ "<" a, .. ">" ] "=" ( "{" [ "#[" expr, .. "]" ] field ":" type, .. "}" | Case [ "(" type, .. ")" ] "|" .. )
          | "table" path ":" "Table<" key "," row ">" [ "{" "from" Old "up" f "down" g "}" ]
          | "test" name "{" block "}"      | "origin" Name "=" "https://.."      | "impl" Trait "<" type ">" "{" fn.. "}"
 type     = Int | Text | Bool | Unit | Bytes | Json | List<t> | Option<t> | Result<t, err> | Map<k, v> | Path [<t, ..>]

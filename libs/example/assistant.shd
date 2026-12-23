@@ -3,20 +3,24 @@
 use ai.{Model}
 use std.Map
 
-type help.Ticket = { kind: Text, urgent: Bool }
-type help.Order = { number: Int }
+type help.Ticket = {
+  #[ai.about("What it is about")] kind: Text,
+  #[ai.about("Whether someone waits for an answer today")] urgent: Bool,
+}
+type help.Order = { #[ai.about("The order's number")] number: Int }
 
 /// Sorts a customer's mail.
 fn help.sort(mail: Text): Result<help.Ticket, ai.Problem> / {Model} {
-  ai.read(ai.ask(mail) |> ai.withSystem("Sort this mail from a customer.") |> ai.withEffort(ai.Low), ai.record([
-    ai.field("kind", "What it is about", ai.oneOf(["billing", "delivery", "other"])),
-    ai.field("urgent", "Whether someone waits for an answer today", ai.yesNo()),
-  ]))
+  ai.answer(ai.ask(mail) |> ai.withSystem("Sort this mail from a customer.") |> ai.withEffort(ai.Low), [
+    ai.part(.kind, ai.oneOf(["billing", "delivery", "other"])),
+    ai.part(.urgent, ai.yesNo()),
+  ])
 }
 
 /// Answers a question about an order. The customer's own orders are all the tool can see.
 fn help.answer(question: Text, orders: Map<Int, Text>): Result<Text, ai.Problem> / {Model} {
-  let find = ai.Tool { name: "find_order", about: "Where an order is", input: ai.record([ai.field("number", "The order's number", ai.whole())]) };
+  let input: List<ai.Part<help.Order>> = [ai.part(.number, ai.whole())];
+  let find = ai.Tool { name: "find_order", about: "Where an order is", input: ai.recordOf(input) };
   let done = ai.run(ai.ask(question) |> ai.withTools([find]), 5, fn(c: ai.Call) => {
     let wanted: Result<help.Order, Text> = ai.input(c);
     match wanted {

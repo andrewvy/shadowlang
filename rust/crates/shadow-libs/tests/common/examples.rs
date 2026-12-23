@@ -6,7 +6,9 @@ const WITH: &str = r#"
 type Todo = { title: Text, done: Bool }
 table todos: Table<Text, Todo>
 type State = Open | Closed
-type Person = { name: Text, city: Text }
+type Hint = { text: Text }
+impl FieldAttribute<Hint> {}
+type Person = { name: Text, #[Hint { text: "Where they live" }] city: Text }
 type Ticket = { state: State, by: Person }
 origin Api = "https://api.example.com"
 signal approved: Bool

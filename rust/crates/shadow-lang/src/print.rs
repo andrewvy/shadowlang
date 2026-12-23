@@ -2,6 +2,7 @@
 //! source. Names are resolved at view time, so a
 //! rename shows up everywhere at once.
 
+use crate::attributes;
 use crate::core::{
     copied_from, eff_param_index, is_builtin_typedef, is_eff_param, is_local_eff, map_children, msg_only_param, parse_local_eff, pat_binds, spread_from,
     unversioned, written_scalar,
@@ -424,10 +425,32 @@ fn print_attributes(values: &[String], line: &str) -> String {
     let rest = line.trim_start();
     let indent = &line[..line.len() - rest.len()];
     let attributes = format!("{indent}#[{}]", values.join(", "));
-    if attributes.chars().count() + 1 + rest.chars().count() < WIDTH { format!("{attributes} {rest}") } else { format!("{attributes}\n{line}") }
+    if !attributes.contains('\n') && attributes.chars().count() + 1 + rest.chars().count() < WIDTH {
+        format!("{attributes} {rest}")
+    } else {
+        format!("{attributes}\n{line}")
+    }
+}
+
+/// The source of a type with the attributes that `values_of` found.
+pub fn print_type_with(name: &str, d: &TypeDef, names: &dyn Names, attributes: &[(String, String)]) -> String {
+    let more = |f: &str| attributes.iter().filter(|(of, _)| of == f).map(|(_, value)| value.clone()).collect::<Vec<_>>();
+    print_type_and(name, d, names, &more)
+}
+
+/// The attributes that the impl `d` holds, as source: each with its field. None if it isn't one
+/// that a type is written with (`attributes::of_impl`).
+pub fn values_of(d: &TermDef, h: &str, names: &dyn Names) -> Option<Vec<(String, String)>> {
+    let p = Printer::new(names, h, &tps_of(d));
+    let d = &TermDef { body: p.unhidden(d.body.clone()), ..d.clone() };
+    Some(attributes::of_impl(d)?.into_iter().map(|(f, value)| (f.to_string(), p.expr(value, &[], 2))).collect())
 }
 
 fn print_type_def(name: &str, d: &TypeDef, names: &dyn Names) -> String {
+    print_type_and(name, d, names, &|_| vec![])
+}
+
+fn print_type_and(name: &str, d: &TypeDef, names: &dyn Names, more: &dyn Fn(&str) -> Vec<String>) -> String {
     if let Some(o) = &d.origin {
         return format!("origin {name} = {}", lit_text(&Value::String(o.clone())));
     }
@@ -451,9 +474,10 @@ fn print_type_def(name: &str, d: &TypeDef, names: &dyn Names) -> String {
         let labels = |f: &String| Some(Labels::of(d.labels.as_ref(), f.clone()));
         let field = |(f, t): &(String, Type)| {
             let line = format!("  {f}: {}", print_labelled(t, names, Some(name), &tps, labels(f)));
-            let Some(olds) = d.was.as_ref().and_then(|w| w.get(f)) else { return line };
-            let was: Vec<String> = olds.iter().map(|o| format!("was({})", lit_text(&Value::String(o.clone())))).collect();
-            print_attributes(&was, &line)
+            let olds = d.was.as_ref().and_then(|w| w.get(f)).into_iter().flatten();
+            let was = olds.map(|o| format!("was({})", lit_text(&Value::String(o.clone()))));
+            let values: Vec<String> = was.chain(more(f)).collect();
+            if values.is_empty() { line } else { print_attributes(&values, &line) }
         };
         let fs: Vec<String> = rec.iter().map(field).collect();
         return format!("{head} = {{\n{}\n}}{friends}", fs.join(",\n"));
