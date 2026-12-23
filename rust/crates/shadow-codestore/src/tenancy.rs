@@ -1187,7 +1187,7 @@ impl Hub {
             return Err(err("unavailable", format!("{}/{}'s bucket key was removed; an admin of {} can set one again", p.org, p.name, p.org)));
         };
         let key = open_key(&(self.master)()?, &bucket_binding(&p.id), &b.address, sealed)?;
-        Ok(Behind::projects(Arc::new(open_own_bucket(&b.address, &key)?)))
+        Ok(Behind::projects(Arc::new(open_own_bucket(&b.address, &key, self.o.own_buckets_allow_private)?)))
     }
 
     fn project_store(&self, p: &ProjectRecord) -> R<Option<Arc<dyn ObjectStore>>> {
@@ -1433,7 +1433,7 @@ impl Hub {
         {
             return Err(err("guard", format!("this project already lives in {}; moving it to another bucket isn't supported yet", b.address)));
         }
-        let theirs = open_own_bucket(&address, &key)?;
+        let theirs = open_own_bucket(&address, &key, self.o.own_buckets_allow_private)?;
         if !rotating {
             // Only a project with nothing in it yet moves, so no data is left behind in the Hub's bucket.
             let here: Arc<dyn ObjectStore> = match &self.o.objects {

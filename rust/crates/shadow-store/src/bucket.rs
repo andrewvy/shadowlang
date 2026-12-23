@@ -17,6 +17,8 @@ use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
 use shadow_core::StoredObject;
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::Url;
 
@@ -40,6 +42,39 @@ pub struct BucketOptions {
     pub credentials: Credentials,
     /// Attempts for a request that failed with a network error, 429 or 5xx.
     pub retries: u32,
+    /// Which addresses the endpoint may be at, where somebody else chose it. None: any.
+    pub reach: Option<fn(IpAddr) -> bool>,
+}
+
+/// Looks an endpoint's name up and gives the addresses it may be at. The connection goes to one of
+/// those, so a name that is looked up anew leads nowhere else.
+struct Within(fn(IpAddr) -> bool);
+
+impl reqwest::dns::Resolve for Within {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let (host, may) = (name.as_str().to_string(), self.0);
+        Box::pin(async move {
+            let found: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0)).await?.filter(|a| may(a.ip())).collect();
+            if found.is_empty() {
+                return Err(out_of_reach(&host).into());
+            }
+            Ok(Box::new(found.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// Why a request got no answer, with the cause that the HTTP client's own text leaves out.
+fn why(e: reqwest::Error) -> String {
+    let mut cause: &dyn std::error::Error = &e;
+    while let Some(c) = cause.source() {
+        cause = c;
+    }
+    let (said, cause) = (e.to_string(), cause.to_string());
+    if said.contains(&cause) { said } else { format!("{said}: {cause}") }
+}
+
+fn out_of_reach(host: &str) -> String {
+    format!("{host} is not at an address that this store may reach")
 }
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -138,9 +173,17 @@ impl BucketStore {
                 sigv4::url_host(&u)
             )));
         }
-        let mut b = reqwest::Client::builder().timeout(REQUEST_TIMEOUT).pool_max_idle_per_host(64);
+        // The host is part of every signature, so another one that a redirect names could only refuse.
+        let mut b = reqwest::Client::builder().timeout(REQUEST_TIMEOUT).pool_max_idle_per_host(64).redirect(reqwest::redirect::Policy::none());
         if loopback {
             b = b.no_proxy();
+        }
+        if let Some(may) = opts.reach {
+            // A name is looked up at each connection, an address isn't.
+            if host.trim_matches(['[', ']']).parse().is_ok_and(|ip| !may(ip)) {
+                return Err(StoreError::Config(out_of_reach(host)));
+            }
+            b = b.dns_resolver(Arc::new(Within(may)));
         }
         let client = b.build().map_err(|e| StoreError::Config(e.to_string()))?;
         Ok(BucketStore { opts, client })
@@ -194,14 +237,14 @@ impl BucketStore {
         if let Some(b) = body {
             req = req.body(b.to_vec());
         }
-        let mut res = req.send().await.map_err(|e| e.to_string())?;
+        let mut res = req.send().await.map_err(why)?;
         if res.content_length().is_some_and(|n| n as usize > MAX_RESPONSE_BYTES) {
             return Err(format!("the bucket answered with more than {MAX_RESPONSE_BYTES} bytes"));
         }
         let status = res.status().as_u16();
         let headers = res.headers().clone();
         let mut buf = Vec::new();
-        while let Some(chunk) = res.chunk().await.map_err(|e| e.to_string())? {
+        while let Some(chunk) = res.chunk().await.map_err(why)? {
             buf.extend_from_slice(&chunk);
             if buf.len() > MAX_RESPONSE_BYTES {
                 return Err(format!("the bucket answered with more than {MAX_RESPONSE_BYTES} bytes"));
@@ -423,6 +466,11 @@ fn is_tigris_host(host: &str) -> bool {
 ///   gs://bucket/prefix                                   Google Cloud Storage (HMAC keys)
 ///   tigris://bucket/prefix                               Tigris (https://t3.storage.dev), as on Fly.io
 pub fn open_bucket(address: &str, env: &HashMap<String, String>) -> Result<BucketStore> {
+    BucketStore::new(bucket_options(address, env)?)
+}
+
+/// What an address and environment variables say of a bucket, as [open_bucket] reads them.
+pub fn bucket_options(address: &str, env: &HashMap<String, String>) -> Result<BucketOptions> {
     let bad = || StoreError::Config(format!("not a bucket address: {address} (expected s3://bucket/prefix, r2://account/bucket/prefix or gs://bucket/prefix)"));
     let a = address.trim();
     let (scheme, rest) = a.split_once("://").ok_or_else(bad)?;
@@ -502,7 +550,8 @@ pub fn open_bucket(address: &str, env: &HashMap<String, String>) -> Result<Bucke
         let shown: String = format!("{region:?}").chars().take(40).collect();
         return Err(StoreError::Config(format!("not a region name: {shown}")));
     }
-    BucketStore::new(BucketOptions { endpoint: endpoint.unwrap_or_default(), bucket, prefix: path, region, flavor, virtual_host, credentials, retries: 4 })
+    let endpoint = endpoint.unwrap_or_default();
+    Ok(BucketOptions { endpoint, bucket, prefix: path, region, flavor, virtual_host, credentials, retries: 4, reach: None })
 }
 
 #[cfg(test)]

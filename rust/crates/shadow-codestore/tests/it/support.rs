@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use shadow_codestore::control::{Control, ControlOptions};
 use shadow_codestore::limits::{Meter, Plan, UsageRecord};
-use shadow_codestore::ownbucket::{BucketKey, buckets_overlap, canonical_bucket, check_bucket_address, load_master_key, open_key, seal_key};
+use shadow_codestore::ownbucket::{BucketKey, buckets_overlap, canonical_bucket, check_bucket_address, load_master_key, open_key, open_own_bucket, seal_key};
 use shadow_codestore::prefixed::{PrefixedStore, check_key};
 use shadow_core::log::Log;
 use shadow_store::{DirStore, MemoryStore, ObjectStore};
@@ -190,9 +190,19 @@ async fn own_bucket_addresses_that_reach_the_hubs_own_network_are_refused() {
         "http://b/p",
         "s3://b/p?endpoint=https://[fd00::1]",
         "s3://b/p?endpoint=https://0x7f.1",
+        "s3://b/p?endpoint=https://203.0.113.7",
+        "s3://b/p?endpoint=https://[64:ff9b::a9fe:a9fe]",
     ] {
         assert!(check_bucket_address(a, false, false).await.is_err(), "{a}");
     }
+    // The connection is held to it too, since a name can lead somewhere else after the check.
+    let key = BucketKey { access_key_id: "AKIAEXAMPLE1234".into(), secret_access_key: "s3cr3t".into() };
+    assert!(open_own_bucket("s3://b/p?endpoint=https://10.1.2.3", &key, false).is_err());
+    let e = open_own_bucket("s3://b/p?endpoint=https://localhost:9", &key, false).unwrap().get("k").await.unwrap_err();
+    assert!(e.to_string().contains("localhost is not at an address that this store may reach"), "{e}");
+    assert!(open_own_bucket("s3://b/p?endpoint=https://10.1.2.3", &key, true).unwrap().opts.reach.is_none());
+    // That of a provider may be a private one of the network that the Hub is in.
+    assert!(open_own_bucket("s3://b/p", &key, false).unwrap().opts.reach.is_none());
     check_bucket_address("tigris://b/p", false, false).await.unwrap();
     check_bucket_address("s3://b/p?endpoint=https://93.184.215.14", false, false).await.unwrap();
     check_bucket_address("s3://b/p?endpoint=http://127.0.0.1:9000", true, true).await.unwrap();

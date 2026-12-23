@@ -4,15 +4,16 @@
 //! bucket (additional data "shadowlang-own-bucket\n<projectId>\n<canonical address>"),
 //! and refuses addresses that would reach its own network.
 
-use crate::control::{R, err, open_with, seal_with};
+use crate::control::{R, err, open_with, seal_with, store_err};
 use aes_gcm::{Aes256Gcm, KeyInit};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use shadow_core::log::Log;
 use shadow_deploy::util::{b64, b64_decode_lenient};
-use shadow_store::bucket::{BucketStore, open_bucket};
+use shadow_runtime::netguard::is_public;
+use shadow_store::bucket::{BucketStore, bucket_options};
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -93,11 +94,16 @@ pub fn open_key(master: &[u8], project_id: &str, address: &str, sealed: &str) ->
     serde_json::from_slice::<BucketKey>(&plain).map_err(|_| bad())
 }
 
-/// Open the bucket with exactly this key, nothing from the Hub's own environment.
-pub fn open_own_bucket(address: &str, key: &BucketKey) -> R<BucketStore> {
+/// Open the bucket with exactly this key, nothing from the Hub's own environment. Unless
+/// `allow_private`, an endpoint of the org's choosing is reached at public addresses only, whatever
+/// its name leads to later.
+pub fn open_own_bucket(address: &str, key: &BucketKey, allow_private: bool) -> R<BucketStore> {
     let env =
         HashMap::from([("AWS_ACCESS_KEY_ID".to_string(), key.access_key_id.clone()), ("AWS_SECRET_ACCESS_KEY".to_string(), key.secret_access_key.clone())]);
-    open_bucket(address, &env).map_err(crate::control::store_err)
+    let mut o = bucket_options(address, &env).map_err(store_err)?;
+    let chosen = parse(address)?.endpoint.is_some();
+    o.reach = (chosen && !allow_private).then_some(is_public);
+    BucketStore::new(o).map_err(store_err)
 }
 
 struct Parsed {
@@ -181,52 +187,6 @@ pub fn buckets_overlap(a: &str, b: &str) -> bool {
     }
 }
 
-const BLOCKED_V4: &[(Ipv4Addr, u32)] = &[
-    (Ipv4Addr::new(0, 0, 0, 0), 8),
-    (Ipv4Addr::new(10, 0, 0, 0), 8),
-    (Ipv4Addr::new(100, 64, 0, 0), 10),
-    (Ipv4Addr::new(127, 0, 0, 0), 8),
-    (Ipv4Addr::new(169, 254, 0, 0), 16),
-    (Ipv4Addr::new(172, 16, 0, 0), 12),
-    (Ipv4Addr::new(192, 0, 0, 0), 24),
-    (Ipv4Addr::new(192, 168, 0, 0), 16),
-    (Ipv4Addr::new(198, 18, 0, 0), 15),
-    (Ipv4Addr::new(224, 0, 0, 0), 3),
-];
-
-const BLOCKED_V6: &[(Ipv6Addr, u32)] = &[
-    (Ipv6Addr::UNSPECIFIED, 128),
-    (Ipv6Addr::LOCALHOST, 128),
-    (Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7),
-    (Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10),
-    (Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8),
-    (Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, 0, 0), 96),
-];
-
-fn in_v4(ip: Ipv4Addr) -> bool {
-    let x = u32::from(ip);
-    BLOCKED_V4.iter().any(|(net, bits)| {
-        let mask = if *bits == 0 { 0 } else { u32::MAX << (32 - bits) };
-        x & mask == u32::from(*net) & mask
-    })
-}
-
-fn in_v6(ip: Ipv6Addr) -> bool {
-    let x = u128::from(ip);
-    BLOCKED_V6.iter().any(|(net, bits)| {
-        let mask = if *bits == 0 { 0 } else { u128::MAX << (128 - bits) };
-        x & mask == u128::from(*net) & mask
-    })
-}
-
-/// Node's BlockList checks an IPv4-mapped IPv6 address (::ffff:a.b.c.d) against the IPv4 rules too.
-fn is_blocked_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => in_v4(v4),
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some_and(in_v4) || in_v6(v6),
-    }
-}
-
 /// Refuse addresses that would have the Hub talk to its own network. Only s3:// takes an
 /// endpoint of the org's choosing; the other schemes go to their provider's public host.
 pub async fn check_bucket_address(address: &str, allow_private: bool, allow_http: bool) -> R<()> {
@@ -254,7 +214,7 @@ pub async fn check_bucket_address(address: &str, allow_private: bool, allow_http
             Err(_) => return Err(err("usage", format!("can't find {host}"))),
         },
     };
-    if addrs.is_empty() || addrs.into_iter().any(is_blocked_ip) {
+    if addrs.is_empty() || !addrs.into_iter().all(is_public) {
         return Err(public());
     }
     Ok(())
