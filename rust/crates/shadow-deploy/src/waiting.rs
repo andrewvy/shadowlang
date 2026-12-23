@@ -9,7 +9,6 @@ use crate::propose::list_pending_trust;
 use crate::records::{Approval, ConfigChange, EnvRecord, Evidence, Needs, PendingRequest, record_hash_is};
 use crate::renew::as_of_now;
 use crate::requests::{self, ApprovalState, Request};
-use crate::trust::NS_TRUST;
 use crate::util::{count, now_ms, parse_iso};
 use crate::{Result, err, store_err};
 use futures::future::join_all;
@@ -316,7 +315,7 @@ impl Environments {
                 env: text("env"),
                 needs: Needs { min: trust.policy.threshold, ..Needs::default() },
                 // It is in the log as soon as enough people signed it, so these are too few.
-                approved_by: trust.humans_who_signed(&e, NS_TRUST, &p.se.sigs, None).0,
+                approved_by: trust.signed_so_far(&e, &p.se.sigs),
                 comments: comments::by_people(&said),
                 ..Waiting::default()
             });

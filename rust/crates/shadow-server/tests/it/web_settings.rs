@@ -230,6 +230,76 @@ async fn the_server_applies_settings_layers_and_compression() {
     srv.stop().await;
 }
 
+/// Pages come with a policy and a `referrer-policy` of their own.
+const FRAMED: &str = r#"
+type app.Msg = Up
+fn app.next(n: Int, m: app.Msg): Int { n + 1 }
+fn app.view(n: Int): Html<app.Msg> { <button on:click={Up}>{n}</button> }
+fn app.page(_req: Request): Html { Html.page("Home", <h1>Hi</h1>) }
+fn app.live(_req: Request): Response { Live.app("Count", fn() => 0, app.next, app.view) }
+fn app.unframed(_req: Request): Response { Response.html(200, <p>Hi</p>) |> Response.withHeader("x-frame-options", "DENY") }
+fn app.routes(): Router { Router.routes([Route.get("/page", app.page), Route.get("/live", app.live), Route.get("/unframed", app.unframed)]) }
+
+fn app.in(r: Router, frame: List<Text>, referrer: Text): Router {
+  Router.layer(r, Layer.securityHeaders(SecurityHeaders { hsts: 0, frameAncestors: frame, referrerPolicy: referrer }))
+}
+fn app.has(r: Router, path: Text, frame: Text, old: Option<Text>, referrer: Text): Bool / {Test} {
+  let res = Router.handle(r, Request.new("GET", path, ""));
+  let policy = Option.withDefault(Response.header(res, "content-security-policy"), "");
+  Text.contains(policy, "; base-uri 'none'; frame-ancestors ${frame}; form-action 'self'")
+    && Response.header(res, "x-frame-options") == old && Response.header(res, "referrer-policy") == Some(referrer)
+}
+fn app.router(): Router { app.in(app.routes(), ["self"], "no-referrer") }
+
+test app.withoutTheLayer { app.has(app.routes(), "/page", "'none'", None, "same-origin") }
+
+test app.theLayerSaysWhoMayFrameAPage {
+  let partner = app.in(app.routes(), ["self", "https://partner.example"], "no-referrer");
+  app.has(partner, "/page", "'self' https://partner.example", None, "no-referrer")
+    && app.has(partner, "/live", "'self' https://partner.example", None, "no-referrer")
+}
+
+test app.theInnerOneCounts {
+  let own = app.in(app.in(app.routes(), ["self"], "origin"), ["none"], "no-referrer");
+  let none = app.in(app.in(app.routes(), ["none"], "same-origin"), ["self"], "no-referrer");
+  app.has(own, "/page", "'self'", Some("SAMEORIGIN"), "origin") && app.has(none, "/page", "'none'", Some("DENY"), "same-origin")
+}
+
+test app.whatTheHandlerSaidStays {
+  app.has(app.in(app.routes(), ["self"], "same-origin"), "/unframed", "'none'", Some("DENY"), "same-origin")
+}
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_layer_says_who_may_frame_a_page() {
+    let (mut envs, h, store, dir) = codebase(FRAMED).await;
+    let ns = envs.cb.get_ns(&h).await.unwrap();
+    let results = envs.run_tests(&ns).await.unwrap();
+    assert_eq!(results.len(), 4);
+    for r in &results {
+        assert!(r.pass, "{}: {:?}", r.name, r.error);
+    }
+
+    // A browser goes by every policy it gets, so there is one, also for the first answer of a live view.
+    envs.create("prod", routes(), Some(vec![]), None, "human:morgan").await.unwrap();
+    envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
+    let server_envs =
+        Environments::new(Codebase::new(store.clone()), Keyring::new(dir.path().join("server-keys"), store.clone()).unwrap(), EnvOptions::default());
+    let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, ..Default::default() };
+    let srv = serve(Codebase::new(store), server_envs, "prod", opts, Arc::new(|_: &str| {})).await.unwrap();
+    for (path, says) in [("page", "<h1>Hi</h1>"), ("live", "<div live-app>")] {
+        let r = reqwest::get(format!("http://{}/{path}", srv.addr)).await.unwrap();
+        for (name, value) in
+            [("content-security-policy", "; frame-ancestors 'self'; "), ("referrer-policy", "no-referrer"), ("content-type", "text/html; charset=utf-8")]
+        {
+            let sent: Vec<&str> = r.headers().get_all(name).iter().map(|v| v.to_str().unwrap()).collect();
+            assert!(sent.len() == 1 && sent[0].contains(value), "/{path} {name}: {sent:?}");
+        }
+        assert!(r.text().await.unwrap().contains(says));
+    }
+    srv.stop().await;
+}
+
 const TWO_POLICIES: &str = r#"
 fn two.a(_req: Request): Text { "a" }
 fn two.b(_req: Request): Text { "b" }

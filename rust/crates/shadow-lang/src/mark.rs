@@ -39,9 +39,9 @@ const WORDS: [&str; 18] =
 
 /// Whether the runtime provides this name: an effect, a function (`List.map`) or a type.
 pub fn is_builtin(name: &str) -> bool {
-    use crate::core::{builtin_typedef, effect_info, tables, written_builtin};
+    use crate::core::{effect_info, tables, written_builtin, written_typedef};
     let effect = !name.contains('<') && effect_info(name).is_some();
-    builtin_typedef(name).is_some() || written_builtin(name).is_some() || effect || tables().builtin_types.iter().any(|n| n == name)
+    written_typedef(name).is_some() || written_builtin(name).is_some() || effect || tables().builtin_types.iter().any(|n| n == name)
 }
 
 /// The names this source binds itself (parameters, `let`, patterns, lambdas), and the labels

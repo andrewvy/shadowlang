@@ -22,6 +22,7 @@ use shadow_core::error::ShadowError;
 use shadow_core::hash::{Status, VERSIONS, try_hash_with};
 use shadow_core::{canonical, hash_of, short_hash};
 use shadow_store::ObjectStore;
+use std::ops::RangeInclusive;
 
 pub const NS_TRUST: &str = "shadowlang-trust";
 pub const NS_APPROVE: &str = "shadowlang-approve";
@@ -258,7 +259,18 @@ impl EnvRule {
         let writes = if self.writes.is_empty() { String::new() } else { format!(" and changes to the code that writes {}", self.writes.join(" or ")) };
         format!("{}{writes}", self.approve)
     }
+
+    /// Why nobody can set this rule: it would ask no one, or more people than any change gets.
+    fn validate(&self) -> std::result::Result<(), String> {
+        match std::iter::once(self.min).chain(self.irreversible_min).all(|n| PEOPLE.contains(&n)) {
+            true => Ok(()),
+            false => Err(format!("an environment's rule needs {} to {} approvals", PEOPLE.start(), PEOPLE.end())),
+        }
+    }
 }
+
+/// How many people a rule can ask for.
+const PEOPLE: RangeInclusive<i64> = 1..=20;
 
 fn d_agent() -> String {
     "agent".into()
@@ -292,8 +304,8 @@ impl BranchRule {
         if self.when != "agent" && self.when != "always" {
             return Err(format!("a branch rule's when is agent or always, not {}", self.when));
         }
-        if !(1..=20).contains(&self.min) {
-            return Err("a branch rule needs 1 to 20 approvals".into());
+        if !PEOPLE.contains(&self.min) {
+            return Err(format!("a branch rule needs {} to {} approvals", PEOPLE.start(), PEOPLE.end()));
         }
         Ok(())
     }
@@ -855,13 +867,36 @@ impl Trust {
         (humans, problems)
     }
 
+    /// The people whose signatures count for an entry that waits, were it to land now.
+    pub fn signed_so_far(&self, entry: &Value, sigs: &[Value]) -> Vec<String> {
+        self.humans_who_signed(entry, NS_TRUST, sigs, Some(now_ms())).0
+    }
+
+    /// The passkeys that can approve something now, but for those of these people.
+    pub fn passkeys(&self, but: &[String]) -> Vec<String> {
+        let now = Some(now_ms());
+        let can = self.keys.values().filter(|k| k.is_human() && !k.expired_at(now) && !but.contains(&k.principal));
+        can.filter_map(|k| k.webauthn.as_ref().map(|w| w.credential_id.clone())).collect()
+    }
+
     /// Whether this very entry is in the log.
     pub fn has(&self, entry: &Value) -> bool {
         self.log.iter().any(|se| se.entry == *entry)
     }
 
-    /// Validate and apply the next entry. Errors if it does not follow or is not signed by enough humans.
+    /// Validate and apply the next entry that is in the log. Errors if it does not follow or is not signed by enough humans.
     pub fn apply(&mut self, se: SignedEntry) -> Result<()> {
+        self.take(se, None)
+    }
+
+    /// `apply`, for an entry that gets into the log `now`. Whoever makes one writes what time it says, so its
+    /// signers' keys have to count now as well. A rule has to be one that can be set: one that is in the log
+    /// already stays what it is.
+    pub fn land(&mut self, se: SignedEntry, now: i64) -> Result<()> {
+        self.take(se, Some(now))
+    }
+
+    fn take(&mut self, se: SignedEntry, lands: Option<i64>) -> Result<()> {
         let e = &se.entry;
         let seq = e.get("seq").and_then(Value::as_f64);
         let shown = |v: Option<&Value>| match v {
@@ -888,13 +923,15 @@ impl Trust {
         }
         known_entry(e)?;
         let at = time_of(e);
-        let (humans, problems) = self.humans_who_signed(e, NS_TRUST, &se.sigs, at);
-        if (humans.len() as i64) < self.policy.threshold {
-            let tail = if problems.is_empty() { String::new() } else { format!(": {}", problems.join("; ")) };
-            return Err(err(
-                "trust",
-                format!("trust entry {seq} ({op}) needs {} with presence, has {}{tail}", count(self.policy.threshold, "human signature"), humans.len()),
-            ));
+        for at in std::iter::once(at).chain(lands.map(Some)) {
+            let (humans, problems) = self.humans_who_signed(e, NS_TRUST, &se.sigs, at);
+            if (humans.len() as i64) < self.policy.threshold {
+                let tail = if problems.is_empty() { String::new() } else { format!(": {}", problems.join("; ")) };
+                return Err(err(
+                    "trust",
+                    format!("trust entry {seq} ({op}) needs {} with presence, has {}{tail}", count(self.policy.threshold, "human signature"), humans.len()),
+                ));
+            }
         }
         match op.as_str() {
             "enroll" => {
@@ -938,6 +975,9 @@ impl Trust {
                 match e.get("rule") {
                     Some(r) if !r.is_null() => {
                         let rule: EnvRule = serde_json::from_value(r.clone()).map_err(|x| err("trust", format!("bad environment rule: {x}")))?;
+                        if lands.is_some() {
+                            rule.validate().map_err(|x| err("trust", x))?;
+                        }
                         self.envs.insert(env, rule);
                     }
                     _ => {
@@ -1326,7 +1366,7 @@ async fn append(store: &dyn ObjectStore, trust: &mut Trust, se: SignedEntry) -> 
     let seq = se.entry.get("seq").and_then(Value::as_i64).unwrap_or(-1);
     let text = entry_text(&se);
     refuse_over(store, &se.entry).await?;
-    trust.apply(se)?;
+    trust.land(se, now_ms())?;
     if !store.put_if_absent(&trust_seq_key(seq), &text).await.map_err(store_err)? {
         return Err(err("raced", format!("trust entry {seq} was written by someone else first; reload and retry")));
     }

@@ -85,7 +85,7 @@ async fn rows_hold_only_what_a_table_can() {
         ),
     ])
     .await;
-    all_fine(&["type Kept = { a: Bytes, b: Json, c: Option<List<One>>, d: Result<Int, Text>, e: Both<Unit, Bool> }\ntable t: Table<Text, Kept>"]).await;
+    all_fine(&["type Kept = { a: Bytes, b: Json, c: Option<List<One>>, d: Result<Int, Text>, e: Pair<Unit, Bool> }\ntable t: Table<Text, Kept>"]).await;
 }
 
 #[tokio::test]

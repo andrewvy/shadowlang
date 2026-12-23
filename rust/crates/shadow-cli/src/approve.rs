@@ -11,6 +11,7 @@ use crate::{Args, out, to_v};
 use serde_json::{Map, Value, json};
 use shadow_core::error::{DiagParts, Help, ShadowError};
 use shadow_core::nested;
+use shadow_deploy::approved_with;
 use shadow_deploy::brings;
 use shadow_deploy::comments::{self, About, Comment, is_person};
 use shadow_deploy::env::Promoted;
@@ -23,7 +24,6 @@ use shadow_deploy::tables::{self, Done};
 use shadow_deploy::trust::{SignedEntry, Trust, trust_seq_key};
 use shadow_deploy::util::{handle, iso_now};
 use shadow_deploy::waiting::brief;
-use shadow_deploy::{NS_TRUST, approved_with};
 use shadow_store::StoreError;
 use std::cell::RefCell;
 use std::io::IsTerminal;
@@ -700,7 +700,7 @@ fn how(link: Option<&str>, key: &str) -> String {
 
 /// Who signed a trust change that needs more people: ", approved by ada". `now`: what they sign.
 pub fn so_far(trust: &Trust, now: &Value, se: &SignedEntry) -> String {
-    let (who, _) = trust.humans_who_signed(now, NS_TRUST, &se.sigs, None);
+    let who = trust.signed_so_far(now, &se.sigs);
     if who.is_empty() { String::new() } else { format!(", approved by {}", names(&who)) }
 }
 

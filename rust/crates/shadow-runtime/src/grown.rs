@@ -22,6 +22,7 @@ use crate::tables::{Edge, row_tag};
 use crate::value::{Str, Value};
 use serde::{Deserialize, Serialize};
 use shadow_core::ast::{Def, Type, TypeDef, plain_name};
+use shadow_lang::core::same_type;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -219,7 +220,7 @@ impl Growing<'_> {
             (Type::Named { h, args }, Type::Named { h: h2, args: args2 }) => {
                 let (args, args2) = (args.as_deref().unwrap_or_default(), args2.as_deref().unwrap_or_default());
                 self.all_alike(args, args2, seen)
-                    && (h == h2
+                    && (same_type(h, h2)
                         || !seen.insert((h.clone(), h2.clone()))
                         || self.types(h, h2).is_some_and(|(was, now)| match (&*was, &*now) {
                             (Def::Type(was), Def::Type(now)) => self.alike_inside(was, now, seen),
@@ -378,6 +379,13 @@ mod tests {
         let (plain, hidden) = (serde_json::Value::Null, label("raw", "Secret"));
         assert_eq!(moves(&[("old", token(Some(&[]), plain.clone())), ("new", token(Some(&["token.make"]), hidden.clone()))]), stay, "an opaque type");
         assert_eq!(moves(&[("old", token(None, plain)), ("new", token(Some(&[]), hidden))]), None, "a type that became opaque");
+    }
+
+    #[test]
+    fn what_was_both_and_is_a_pair_leaves_rows_as_they_are() {
+        let row = |h: &str| json!({ "name": "Row", "record": [["at", Type::Named { h: h.into(), args: Some(vec![Type::Int, Type::Int]) }]] });
+        let (pair, _) = shadow_lang::core::pairs().next().unwrap();
+        assert_eq!(moves(&[("old", row("Both")), ("new", row(pair))]), Some(["+{}".to_string(), "-{}".to_string()]));
     }
 
     #[test]

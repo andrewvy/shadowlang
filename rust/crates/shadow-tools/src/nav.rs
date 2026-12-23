@@ -17,8 +17,7 @@ use shadow_core::text::counted;
 use shadow_deploy::env::{Environments, behind};
 use shadow_deploy::records::EnvRecord;
 use shadow_lang::core::{
-    covers, eff_base, eff_head, granted_effects, is_builtin_type, is_builtin_typedef, library_table, signal_type, table_eff, tables, walk_expr,
-    written_builtins,
+    covers, eff_base, eff_head, granted_effects, is_builtin_type, library_table, signal_type, table_eff, tables, typedef_key, walk_expr, written_builtins,
 };
 use shadow_lang::parser::parse_type;
 use shadow_lang::print::{Names, print_sig, print_type};
@@ -384,8 +383,10 @@ impl<'a> Navigator<'a> {
             .filter_map(|(name, b)| Some((name, wanted(name)?, b)))
             .map(|(name, s, b)| (name, print_type(&b.sig, &names, None, &[]), s))
             .collect();
+        // The language and std both have `Pair`, which is one type.
+        let has = |name: &str| typedef_key(name).is_some_and(|key| ns.values().any(|h| h == key));
         for (name, d) in &tables().typedefs {
-            if let Some(s) = wanted(name) {
+            if let Some(s) = wanted(name).filter(|_| !has(name)) {
                 let sig = type_summary(d, &names, name);
                 built_in.push((name, if sig.is_empty() { "type".into() } else { sig }, s));
             }
@@ -836,18 +837,24 @@ fn parse_type_query(text: &str, ns: &NsMap, cb: &Codebase) -> Result<TypeQuery> 
                 }
                 let args = args.iter().map(|a| conv(a, type_names)).collect::<Result<Vec<_>>>()?;
                 let exact: Vec<&(String, String)> = type_names.iter().filter(|(tn, _)| tn == n).collect();
-                if exact.is_empty() && (is_builtin_type(n) || is_builtin_typedef(n)) {
+                // A type of the language goes by its name, but for `Pair`, which is std's too.
+                let built_in = typedef_key(n).map(str::to_string).or_else(|| is_builtin_type(n).then(|| n.clone()));
+                if exact.is_empty() && built_in.as_ref() == Some(n) {
                     return Ok(QType::OneOf { hs: vec![n.clone()], args });
                 }
                 let last = |x: &str| x.rsplit('.').next().unwrap_or("").to_string();
                 let loose: Vec<&(String, String)> = if exact.is_empty() { type_names.iter().filter(|(tn, _)| last(tn) == last(n)).collect() } else { exact };
-                if loose.is_empty() {
+                let mut hs: Vec<String> = loose.iter().map(|(_, h)| h.clone()).collect();
+                if hs.is_empty() {
+                    hs.extend(built_in);
+                }
+                if hs.is_empty() {
                     let built_in = tables().builtin_types.iter().chain(tables().typedefs.iter().map(|(tn, _)| tn));
                     let near = meant(n, &built_in.chain(type_names.iter().map(|(tn, _)| tn)).cloned().collect::<Vec<_>>());
                     let hint = if near.is_empty() { String::new() } else { format!("; did you mean {}?", near.join(", ")) };
                     return Err(unknown(format!("unknown type '{n}' in the query{hint}"), &near));
                 }
-                Ok(QType::OneOf { hs: loose.iter().map(|(_, h)| h.clone()).collect(), args })
+                Ok(QType::OneOf { hs, args })
             }
         }
     }

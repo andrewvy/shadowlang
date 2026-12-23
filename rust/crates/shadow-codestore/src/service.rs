@@ -1423,16 +1423,7 @@ impl ProjectService {
                     static NEEDS: OnceLock<Regex> = OnceLock::new();
                     if re(&NEEDS, r"needs \d+ human signature|must sign its own").is_match(&e.message()) {
                         let trust = self.envs.lock().await.trust().await?.ok_or_else(|| err("trust", "no trust root yet"))?;
-                        let humans: Vec<String> = trust
-                            .keys
-                            .values()
-                            .filter(|x| {
-                                x.kind == "human"
-                                    && x.webauthn.is_some()
-                                    && !se.sigs.iter().any(|s| s.get("keyId").and_then(Value::as_str) == Some(x.key_id.as_str()))
-                            })
-                            .filter_map(|x| x.webauthn.as_ref().map(|w| w.credential_id.clone()))
-                            .collect();
+                        let humans = trust.passkeys(&trust.signed_so_far(&entry, &se.sigs));
                         if humans.is_empty() {
                             return Ok(Some(json_res(
                                 200,
@@ -1488,16 +1479,11 @@ impl ProjectService {
             }
             let mut lines = trust.describe_change(&e);
             // Signatures that were for what its environment served before don't count.
-            let (signed_by, _) = trust.humans_who_signed(&e, NS_TRUST, &se.sigs, None);
+            let signed_by = trust.signed_so_far(&e, &se.sigs);
             let needs = trust.policy.threshold;
             if p.starts_with("/ui/review-trust/") {
                 lines.extend(approved_with(&mut self.envs.lock().await.cb, &trust, &e).await?);
-                let creds: Vec<String> = trust
-                    .keys
-                    .values()
-                    .filter(|x| x.kind == "human" && !signed_by.contains(&x.principal))
-                    .filter_map(|x| x.webauthn.as_ref().map(|w| w.credential_id.clone()))
-                    .collect();
+                let creds = trust.passkeys(&signed_by);
                 let challenge = self.issue(e.clone(), NS_TRUST, json!({ "entry": e, "pending": id }));
                 return Ok(Some(json_res(
                     200,
@@ -1540,7 +1526,7 @@ impl ProjectService {
             };
             let principal = key.principal.clone();
             let sig = json!({ "keyId": key_id, "format": "webauthn", "authenticatorData": a.authenticator_data, "clientDataJSON": a.client_data_json, "signature": a.signature });
-            let c = trust.check(&e, NS_TRUST, &sig, None, false);
+            let c = trust.check(&e, NS_TRUST, &sig, Some(now_ms()), false);
             if !c.ok {
                 return Err(err("auth", format!("the passkey's signature does not verify: {}", c.error.unwrap_or_default())));
             }
@@ -1579,7 +1565,7 @@ impl ProjectService {
                         let body = serde_json::to_string(&se).unwrap_or_default();
                         self.guarded.put_if_absent(&format!("pendingtrust/{signs}"), &body).await.map_err(store_fail)?;
                     }
-                    let (now_signed, _) = trust.humans_who_signed(&e, NS_TRUST, &se.sigs, None);
+                    let now_signed = trust.signed_so_far(&e, &se.sigs);
                     let more = (needs - now_signed.len() as i64).max(0);
                     let message = if more > 0 {
                         format!(
@@ -1618,8 +1604,7 @@ impl ProjectService {
                 ));
             };
             if p.starts_with("/ui/review-merge/") {
-                let creds: Vec<String> =
-                    trust.keys.values().filter(|x| x.kind == "human").filter_map(|x| x.webauthn.as_ref().map(|w| w.credential_id.clone())).collect();
+                let creds = trust.passkeys(&[]);
                 let payload = requests::approval_payload(&v.request, &v.changes);
                 let challenge = self.issue(payload, NS_MERGE, json!({ "n": n }));
                 return Ok(Some(json_res(
@@ -1637,8 +1622,11 @@ impl ProjectService {
                 }
             };
             self.issued.lock().unwrap().shift_remove(&ch);
-            // The request must still offer what the person saw.
-            if payload["evidence"].as_str() != Some(requests::evidence(&v.request).as_str()) || v.request.state != "open" {
+            // The request must still offer what the person saw, and bring nothing else.
+            if payload["evidence"].as_str() != Some(requests::evidence(&v.request).as_str())
+                || v.request.state != "open"
+                || !requests::names_all(&payload, &v.changes)
+            {
                 return Err(err("stale", "the request changed while the page was open; reload it"));
             }
             let Some(key) = trust.keys.get(&format!("webauthn:{}", a.credential_id)) else { return Err(err("auth", "this passkey is not enrolled")) };
@@ -1661,8 +1649,7 @@ impl ProjectService {
             if p.starts_with("/ui/review/") {
                 let review = envs.review(&env, &id).await?;
                 let trust = envs.trust().await?.ok_or_else(|| err("trust", "no trust root yet"))?;
-                let creds: Vec<String> =
-                    trust.keys.values().filter(|x| x.kind == "human").filter_map(|x| x.webauthn.as_ref().map(|w| w.credential_id.clone())).collect();
+                let creds = trust.passkeys(&[]);
                 let payload = Environments::approval_payload(&review, trust.policy.approval_ttl_minutes);
                 let challenge = self.issue(payload, NS_APPROVE, json!({ "env": env, "id": id }));
                 return Ok(Some(json_res(

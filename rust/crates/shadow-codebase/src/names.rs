@@ -25,7 +25,7 @@ use shadow_core::ast::{Def, Expr, ExprKind, TableDef, TermDef, TypeDef, plain_na
 use shadow_core::hash::{is_hash_like, utf16_cmp};
 use shadow_core::short_hash;
 use shadow_lang::attributes::{impl_name, of_impl};
-use shadow_lang::core::{direct_deps, is_builtin_typedef, library_table, map_expr, origin_eff, rules_in, rules_term, table_eff, table_library};
+use shadow_lang::core::{direct_deps, library_table, map_expr, origin_eff, rules_in, rules_term, table_eff, table_library, typedef_name};
 use shadow_lang::print::{Names, print_def, print_head, print_type_with, shorten, values_of};
 use shadow_lang::resolve::{NameCtx, type_named};
 use shadow_lang::surface::Import;
@@ -502,7 +502,7 @@ impl Names for WrittenNames<'_, '_> {
     fn type_(&self, h: &str) -> Option<String> {
         let mut ways = match self.naming.name(self.of, h, 0) {
             Some(n) => vec![self.short(n), n.to_string()],
-            None if is_builtin_typedef(h) => vec![h.to_string(), format!("builtin.{h}")],
+            None if let Some(n) = typedef_name(h) => vec![n.to_string(), format!("builtin.{n}")],
             None => match self.ctx.cb.try_def(h).as_deref() {
                 Some(Def::Type(t)) => vec![self.short(plain_name(&t.name))],
                 _ => return None,

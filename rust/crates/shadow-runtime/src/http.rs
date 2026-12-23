@@ -4,6 +4,7 @@
 //! and a Response `{$:"resp", status, headers: [[name, value]], body, file?, stream?}`.
 
 use crate::eval::{R, encodable, fail};
+use crate::html::page_headers;
 use crate::receive::{STREAMED, whole_body};
 use crate::value::*;
 use sha2::{Digest, Sha256};
@@ -990,13 +991,13 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
         }),
         "Live.app" => Ok(resp(
             200,
-            vec![],
+            page_headers(),
             "",
             vec![("stream", stream("live", vec![("title", Value::text(txt(0))), ("init", arg(1)), ("update", arg(2)), ("view", arg(3))]))],
         )),
         "Live.appWith" => Ok(resp(
             200,
-            vec![],
+            page_headers(),
             "",
             vec![("stream", stream("live", vec![("title", Value::text(txt(0))), ("init", arg(1)), ("update", arg(2)), ("view", arg(3)), ("subs", arg(4))]))],
         )),

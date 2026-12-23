@@ -13,7 +13,7 @@ use shadow_core::ast::{Def, Type};
 use shadow_core::error::ShadowError;
 use shadow_core::short_hash;
 use shadow_docs::{Block, Resolved};
-use shadow_lang::core::{builtin_typedef, effect_info, tables, written_builtin, written_builtins};
+use shadow_lang::core::{effect_info, tables, written_builtin, written_builtins, written_typedef};
 use shadow_lang::print::{print_def, print_type};
 
 pub type Result<T> = std::result::Result<T, Box<ShadowError>>;
@@ -258,7 +258,7 @@ fn builtin_type_sig(cb: &Codebase, ns: &NsMap, name: &str) -> Option<(&'static s
     if tables().builtin_types.iter().any(|n| n == name) {
         return Some(("builtin type", format!("type {name}")));
     }
-    let d = builtin_typedef(name)?;
+    let d = written_typedef(name)?;
     let kind = match (d.trait_, d.effect) {
         (true, _) => "builtin trait",
         (_, true) => "effect",

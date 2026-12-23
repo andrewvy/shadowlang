@@ -677,6 +677,47 @@ async fn a_persons_own_changes_need_no_approval_unless_the_rule_says_always() {
 }
 
 #[tokio::test]
+async fn an_approval_is_for_the_changes_it_names() {
+    let ada = person("human:ada", 1);
+    let trust = root(&[&ada], shadow_deploy::default_branch_rules());
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", BASE, "base", "human:ada").await;
+    let before = cb.store.get("refs/ns/main").await.unwrap().unwrap().body;
+    // Two requests, the second made once the first was merged.
+    for (n, branch, src) in [(1, "one", "fn h(): Int { 3 }"), (2, "two", "fn i(): Int { h() }")] {
+        cb.fork("main", branch).await.unwrap();
+        edit(&mut cb, branch, src, branch, "agent:claude").await;
+        requests::open(&mut cb, &opening(branch, branch), "agent:claude", None).await.unwrap();
+        let v = requests::view(&mut cb, Some(&trust), n).await.unwrap();
+        assert_eq!(v.changes.iter().map(|c| c.intent.as_str()).collect::<Vec<_>>(), [branch]);
+        requests::submit_approval(cb.store.as_ref(), &trust, &approve(&ada, &v, NS_MERGE)).await.unwrap();
+        if n == 1 {
+            requests::merge(&mut cb, Some(&trust), n, "agent:claude").await.unwrap();
+        }
+    }
+    let covered = |v: &requests::View| v.approval.as_ref().map(|a| (a.covered, a.approved_by.len()));
+    let v = requests::view(&mut cb, Some(&trust), 2).await.unwrap();
+    assert_eq!(covered(&v), Some((true, 1)));
+
+    // Someone takes main back to before the first: the second would bring that along.
+    let etag = cb.store.get("refs/ns/main").await.unwrap().unwrap().etag;
+    cb.store.put_if_match("refs/ns/main", &before, Some(&etag)).await.unwrap().unwrap();
+    let list = requests::list(cb.store.as_ref(), None).await.unwrap();
+    let states = requests::approval_states(&mut cb, Some(&trust), &list).await.unwrap();
+    let v = requests::view(&mut cb, Some(&trust), 2).await.unwrap();
+    assert_eq!((v.changes.len(), covered(&v), &states[0]), (2, Some((false, 0)), &v.approval));
+    let e = requests::merge(&mut cb, Some(&trust), 2, "agent:claude").await.unwrap_err();
+    assert_eq!((e.code.as_str(), cb.store.get("refs/ns/main").await.unwrap().unwrap().body == before), ("pending", true));
+
+    // Approved with both in sight, it brings both. An approval for more than is left to bring is good as well.
+    let both = approve(&ada, &v, NS_MERGE);
+    requests::submit_approval(cb.store.as_ref(), &trust, &both).await.unwrap();
+    assert!(requests::names_all(&both.payload, &v.changes[..1]) && requests::names_all(&both.payload, &[]));
+    let (r, _) = requests::merge(&mut cb, Some(&trust), 2, "agent:claude").await.unwrap();
+    assert_eq!(r.merged.map(|m| (m.changes.len(), m.approved_by)), Some((2, vec!["human:ada".to_string()])));
+}
+
+#[tokio::test]
 async fn who_changed_what_a_request_offers_is_not_its_only_approver() {
     let (ada, bo, cy) = (person("human:ada", 1), person("human:bo", 2), person("human:cy", 3));
     let trust = root(&[&ada, &bo, &cy], json!({ "main": { "when": "always", "min": 1, "notInitiator": true } }));

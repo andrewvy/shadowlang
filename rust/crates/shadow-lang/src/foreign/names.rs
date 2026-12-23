@@ -312,6 +312,8 @@ pub const TYPES: &[(&str, Here)] = &[
     ),
     ("Function function Callable Func func", Written("the type of a function is written `fn(Int) -> Text`")),
     ("Error Exception Throwable", Written("an error can have any type: `Text`, or your own, as in `type LoadError = NotFound | Locked(Text)`")),
+    // What `Task.both` gave before 1.0.
+    ("Both", Named("Pair")),
     ("Tuple tuple", Written("two values are a `Pair<Int, Text>`; more go into a record: `type Size = { width: Int, height: Int }`")),
 ];
 

@@ -396,6 +396,11 @@ pub const ENGINE_JS: &str = include_str!("../live/engine.js");
 pub const ENGINE_PATH: &str = "/_shadow/engine.js";
 pub const ENGINE_CSP: &str = "default-src 'none'; script-src 'wasm-unsafe-eval'; connect-src 'self'";
 
+/// Who may show a page in a frame, until `Layer.securityHeaders` names somebody.
+pub const FRAMED_BY_NONE: &str = "frame-ancestors 'none'";
+/// Which sites a page tells its address when a link leads there, until that layer says it.
+pub const PAGE_REFERRER: &str = "same-origin";
+
 /// The policy every HTML response carries: no script but the live script (and the page's
 /// speculation rules) and what that one loads (`strict-dynamic`), which is islands' scripts; no plugins, no <base>, no framing, forms post only here. Styles may be inline.
 pub fn csp() -> &'static str {
@@ -409,29 +414,44 @@ pub fn csp() -> &'static str {
             "img-src 'self' data: https:".into(),
             "object-src 'none'".into(),
             "base-uri 'none'".into(),
-            "frame-ancestors 'none'".into(),
+            FRAMED_BY_NONE.into(),
             "form-action 'self'".into(),
         ]
         .join("; ")
     })
 }
 
-pub fn html_response(status: &Value, h: &Value) -> R<Value> {
-    let status = crate::http::check_status(status)?;
-    let headers = vec![
+/// Whether this policy is a page's, also where the app has a say in it.
+pub fn is_page_policy(policy: &str) -> bool {
+    // It has none in which scripts run.
+    let scripts = csp().split_once("; style-src").map_or(csp(), |(start, _)| start);
+    policy.starts_with(scripts)
+}
+
+/// What every page is sent with, unless a layer says otherwise.
+pub(crate) fn page_headers() -> Vec<(&'static str, String)> {
+    vec![
         ("content-type", "text/html; charset=utf-8".to_string()),
         ("content-security-policy", csp().to_string()),
         ("x-content-type-options", "nosniff".to_string()),
-        ("referrer-policy", "same-origin".to_string()),
-    ];
+        ("referrer-policy", PAGE_REFERRER.to_string()),
+    ]
+}
+
+pub fn html_response(status: &Value, h: &Value) -> R<Value> {
+    let status = crate::http::check_status(status)?;
+    Ok(crate::http::resp(status, page_headers(), &written(h)?, vec![]))
+}
+
+fn written(h: &Value) -> R<String> {
     let n = h.field("n").unwrap_or(&Value::Unit);
     encodable(n, "a page's HTML")?;
-    Ok(crate::http::resp(status, headers, &render_html(n), vec![]))
+    Ok(render_html(n))
 }
 
 /// The first answer of a live view: the page with the view as it is after init, inside
-/// the element the live script takes over.
-pub fn live_page(title: &str, view: &Value) -> R<Value> {
+/// the element the live script takes over. Its headers are those of what `Live.app` gave.
+pub fn live_page(title: &str, view: &Value) -> R<String> {
     let body = match view {
         Value::Obj(f) if f.contains_key("page") => f.get("body").cloned().unwrap_or_default(),
         other => other.clone(),
@@ -443,7 +463,7 @@ pub fn live_page(title: &str, view: &Value) -> R<Value> {
     let mut page = Fields::new();
     page.insert("page".into(), Value::text(title));
     page.insert("body".into(), Value::obj(el));
-    html_response(&Value::Int(200), &html(Value::obj(page)))
+    written(&html(Value::obj(page)))
 }
 
 /// Whether an answer is the first one of a live view. No other markup can say that.

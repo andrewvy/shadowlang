@@ -204,6 +204,14 @@ fn go(us: List<User>): Unit / {Log} { Task.map(List.map(us, .email), note); () }
 === task both: S0340
 fn go(u: User): Unit / {Log} { let b = Task.both(fn() => u.email, fn() => 1); Log.info(b.first) }
 
+=== a pair from task both: S0340
+fn both(u: User): Pair<Text @Personal, Int> { Task.both(fn() => u.email, fn() => 1) }
+fn go(u: User): Unit / {Log} { Log.info(both(u).first) }
+
+=== the pair of an earlier version: S0340
+fn both(u: User): builtin.Both<Text @Personal, Int> { Task.both(fn() => u.email, fn() => 1) }
+fn go(u: User): Unit / {Log} { Log.info(both(u).first) }
+
 === catch gives: S0340
 fn go(u: User): Unit / {Log} { match catch(fn() => if u.id > 1 { u.email } else { Fail.fail("no") }) { Ok(t) => Log.info(t), Err(e) => Log.info(e) } }
 

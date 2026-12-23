@@ -346,7 +346,8 @@ pub fn checks_of(v: &View, tests: &[TestResult], was: &[TestResult]) -> Option<C
 }
 
 /// How long a merge approval stays good. It names the exact changes offered, so it carries
-/// over while only the target moves; a new revision needs a new one.
+/// over while only the target moves; a new revision needs a new one, and so does a request that
+/// brings more because its target went back.
 pub const APPROVAL_DAYS: i64 = 7;
 
 /// Where the target's rule stands for a request.
@@ -389,6 +390,13 @@ pub fn approval_payload(r: &Request, incoming: &[Change]) -> Value {
         "expires": iso(now_ms() + APPROVAL_DAYS * 24 * 3_600_000),
         "nonce": crate::util::b64url(&nonce),
     })
+}
+
+/// Whether what a person signed (`approval_payload`) names all of these changes. A target that
+/// loses changes gets them back with a request made on top of them.
+pub fn names_all(payload: &Value, incoming: &[Change]) -> bool {
+    let named: HashSet<&str> = payload.get("changes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+    incoming.iter().all(|c| named.contains(c.id.as_str()))
 }
 
 pub fn approval_key(a: &Approval) -> String {
@@ -464,6 +472,7 @@ pub fn approval_state(trust: Option<&Trust>, r: &Request, incoming: &[Change], g
             && a.payload.get("request").and_then(Value::as_u64) == Some(r.n)
             && a.field("target") == Some(r.target.as_str())
             && a.field("evidence") == Some(ev.as_str())
+            && names_all(&a.payload, incoming)
             && a.field("expires").and_then(parse_iso).is_some_and(|e| e > now);
         if !current {
             continue;
