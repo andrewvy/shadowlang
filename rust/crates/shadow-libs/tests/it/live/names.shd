@@ -1,0 +1,21 @@
+// Forms, and fields in one, whose names are those of something that a form or the document has of its own.
+
+type Msg = Sent(Trip) | Typed(Text) | Turn
+type Trip = { action: Text, children: Int, remove: Text, elements: Option<Int> }
+type Model = { said: Text, shown: Bool }
+
+fn n.init(fields: List<Text>): Model { Model { said: "", shown: true } }
+fn n.update(m: Model, msg: Msg): Model { match msg { Sent(t) => Model { said: Json.encode(t), ..m }, Typed(t) => Model { said: "typed " ++ t, ..m }, Turn => Model { shown: !m.shown, said: "" } } }
+
+fn fields(): List<Text> { ["action", "addEventListener", "attributes", "childNodes", "children", "closest", "contains", "elements", "firstChild", "getAttribute", "id", "insertBefore", "isConnected", "name", "namespaceURI", "nextSibling", "nodeName", "nodeType", "parentElement", "parentNode", "querySelectorAll", "remove", "removeAttribute", "replaceWith", "setAttribute", "textContent", "type", "value"] }
+
+fn n.view(m: Model): Html<Msg> {
+  <section><output id="said">{m.said}</output><button id="turn" on:click={Turn}>turn</button>
+    {if m.shown { <form id="f" title={m.said} on:submit={Sent}><p>{m.said}</p>{List.map(fields(), fn(t: Text) => <input name={t} value="1" on:input={Typed}/>)}<button id="send">send</button></form> } else { <i id="gone">gone</i> }}</section>
+}
+
+fn t.page(_n: Int): Html {
+  let names = ["activeElement", "addEventListener", "body", "createComment", "createElement", "createTextNode", "currentScript", "documentElement", "getElementById", "head", "hidden", "querySelectorAll", "readyState"];
+  Html.page("n", <main>{List.map(names, fn(t: Text) => <form name={t}><input name="q"/></form>)}{Island.of(n.init, n.update, n.view, [])}</main>)
+}
+fn t.whole(n: Int): Text { Html.render(t.page(n)) }

@@ -1673,8 +1673,11 @@ impl Runtime {
     /// the work on its own fuel, and handed to the environment to keep (whoever keeps one first wins).
     fn derive(&self, d: &DerivedVal) -> R<Value> {
         let key = Value::text(&d.key);
+        // An island's script is an asset that only this makes: anything else kept by its key is not one.
+        let fits = |v: Option<&Value>| d.work != crate::island::WORK || matches!(v, Some(Value::Asset(a)) if a.h == crate::island::ASSET);
         if let Value::Ctor(c) = self.handler.perform("Derive.lookup", std::slice::from_ref(&key))?
             && &*c.c == "Some"
+            && fits(c.a.first())
         {
             return Ok(c.a.first().cloned().unwrap_or_default());
         }

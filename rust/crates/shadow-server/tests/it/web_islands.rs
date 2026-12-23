@@ -19,6 +19,7 @@ fn h.view(n: Int): Html<Int> { <button on:click={1}>{Hash.of(Json.from(n))}</but
 fn h.page(): Response { Response.html(200, Html.page("h", Island.of(h.init, h.update, h.view, 1))) }
 
 fn other.view(m: Bill): Html<BillMsg> { <b>{Json.encode(m)}</b> }
+fn more.view(m: Bill): Html<BillMsg> { <i>{Json.encode(m)}</i> }
 
 fn css(n: Int): Asset<Css> / {Derive} { Css.of("b { width: ${n}px }") }
 fn styled(): Response { Response.html(200, <link rel="stylesheet" href={Derived.of(css, 1)}/>) }
@@ -80,30 +81,31 @@ async fn a_promote_makes_the_scripts_of_islands_and_the_server_has_them() {
 
     // A script that promote didn't make, as after an update of the server: the server makes it from the code, whatever
     // someone else wrote into the environment's data.
-    let recipe = shadow_runtime::island::recipe(&ns["bill.init"], &ns["bill.update"], &ns["other.view"]).unwrap();
     let forged = b"alert(1)";
     let sha = shadow_core::asset::sha256_hex(forged);
     let meta = shadow_core::asset::sniff("island.js", forged).unwrap();
-    let asset = Value::Asset(Arc::new(AssetVal { h: shadow_runtime::island::ASSET.into(), meta: meta.clone() }));
-    let (work, input) = (&recipe.work, to_json(&recipe.input));
-    for (key, body) in [
-        (format!("outputs/{sha}"), shadow_core::asset::asset_body(&meta.media, forged)),
-        (format!("derived/{}", recipe.hex()), to_json(&asset).to_string()),
-        (format!("recipes/{}", recipe.hex()), serde_json::json!({ "work": work, "input": input }).to_string()),
-    ] {
-        store.put_if_absent(&format!("data/prod/{key}"), &body).await.unwrap();
-    }
-    let path = format!("/_shadow/i/{}", recipe.hex());
-    let mut tries = 0;
-    let script = loop {
-        let r = get(&path).await;
-        if r.status().as_u16() == 200 {
-            break r.text().await.unwrap();
+    let asset = |h: &str| to_json(&Value::Asset(Arc::new(AssetVal { h: h.into(), meta: meta.clone() }))).to_string();
+    for (view, kept) in [("other.view", asset(shadow_runtime::island::ASSET)), ("more.view", asset("picture"))] {
+        let recipe = shadow_runtime::island::recipe(&ns["bill.init"], &ns["bill.update"], &ns[view]).unwrap();
+        for (key, body) in [
+            (format!("outputs/{sha}"), shadow_core::asset::asset_body(&meta.media, forged)),
+            (format!("derived/{}", recipe.hex()), kept),
+            (format!("recipes/{}", recipe.hex()), serde_json::json!({ "work": recipe.work, "input": to_json(&recipe.input) }).to_string()),
+        ] {
+            store.put_if_absent(&format!("data/prod/{key}"), &body).await.unwrap();
         }
-        assert!(r.status().as_u16() == 503 && tries < 300, "{:?}", r.status());
-        tries += 1;
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    };
-    assert!(script.contains("use strict") && !script.contains("alert(1)"), "{script}");
+        let path = format!("/_shadow/i/{}", recipe.hex());
+        let mut tries = 0;
+        let script = loop {
+            let r = get(&path).await;
+            if r.status().as_u16() == 200 {
+                break r.text().await.unwrap();
+            }
+            assert!(r.status().as_u16() == 503 && tries < 300, "{view}: {:?}", r.status());
+            tries += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        };
+        assert!(script.contains("use strict") && !script.contains("alert(1)"), "{view}: {script}");
+    }
     srv.stop().await;
 }

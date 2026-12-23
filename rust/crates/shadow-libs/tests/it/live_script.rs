@@ -404,11 +404,17 @@ async fn an_island_leaves_the_reader_what_is_theirs() {
     let code = load(&[include_str!("live/fields.shd")]).await;
     let (address, script) = script_of(&code, Value::Int(5)).await;
     let Ok(Value::Text(page)) = code.call("t.whole", vec![Value::Int(5)]) else { panic!() };
-    let kinds = load(&[include_str!("live/kinds.shd")]).await;
-    let (at, does) = script_of(&kinds, Value::Int(0)).await;
-    let Ok(Value::Text(whole)) = kinds.call("t.whole", vec![Value::Int(0)]) else { panic!() };
-    let kinds = json!({ "code": at, "script": does, "page": &*whole });
-    in_chrome("tests/js/fields.cjs", json!({ "csp": shadow_runtime::html::csp(), "code": address, "script": script, "page": &*page, "kinds": kinds }));
+    let whole = async |source: &str| {
+        let code = load(&[source]).await;
+        let (address, script) = script_of(&code, Value::Int(0)).await;
+        let Ok(Value::Text(page)) = code.call("t.whole", vec![Value::Int(0)]) else { panic!() };
+        json!({ "code": address, "script": script, "page": &*page })
+    };
+    let (kinds, names) = (whole(include_str!("live/kinds.shd")).await, whole(include_str!("live/names.shd")).await);
+    in_chrome(
+        "tests/js/fields.cjs",
+        json!({ "csp": shadow_runtime::html::csp(), "code": address, "script": script, "page": &*page, "kinds": kinds, "names": names }),
+    );
 }
 
 /// `live/drawing.shd` draws a random page for each number. What the browser has after some of them, one after the other, is
