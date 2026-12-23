@@ -193,16 +193,13 @@ pub fn is_gone(branch: &str) -> Error {
     err_help("missing", format!("this folder is on `{branch}`, and there is no such branch"), "S0504", &["`shadow switch main` goes to main"])
 }
 
-/// What comes next in a folder once a branch has the changes of another, for the end of a command's
-/// answer. `from` is empty where they come from no branch.
-pub fn next(ws: &Workspace, look: &Look, from: &str, into: &str) -> String {
-    let next = |command: &str| format!("\n\nNext: {}", look.bold(command));
+/// The command that comes next in a folder once a branch has the changes of another. `from` is
+/// empty where they come from no branch.
+pub fn next(ws: &Workspace, from: &str, into: &str) -> Option<String> {
     if from == ws.branch() {
-        next(&format!("shadow switch {into}"))
-    } else if into == ws.branch() && ws.root.ends_with(".shadow") && !has_no_code(&ws.root) {
-        next("shadow pull")
+        Some(format!("shadow switch {into}"))
     } else {
-        String::new()
+        (into == ws.branch() && ws.root.ends_with(".shadow") && !has_no_code(&ws.root)).then(|| "shadow pull".into())
     }
 }
 

@@ -806,7 +806,8 @@ async fn shadow_requests(ws: &mut Workspace, a: &Map<String, Value>) -> TR<Strin
     let about = comments::newest(store.as_ref(), &comments::named(store.as_ref(), &id, env.as_deref()).await?).await?;
     let names = strings(a.get("names"));
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    Ok(requestview::show(&mut ws.envs, &about, &names, false, Reader::Agent).await?)
+    let reader = Reader::agent(&agent(ws));
+    Ok(requestview::show(&mut ws.envs, &about, &names, false, &reader).await?)
 }
 
 async fn shadow_request_merge(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
@@ -848,10 +849,11 @@ async fn shadow_request_merge(ws: &mut Workspace, a: &Map<String, Value>) -> TR<
     let mut v = requests::view(&mut ws.envs.cb, trust.as_deref(), n).await?;
     v.checks = requests::checks(&mut ws.envs, &v).await?;
     let mut t = vec![format!("{did} #{n}  {}", v.request.title)];
-    t.extend(requestview::standing(&v, Reader::Agent).iter().map(|l| l.trim_start_matches('\n').to_string()));
+    let mut stands = requestview::standing(&mut ws.envs.cb, &v, &Reader::agent(&who)).await?;
     if v.approval.as_ref().is_some_and(|a| !a.covered) {
-        t.push(pass_on(ws, n).await);
+        stands.push(vec![pass_on(ws, n).await]);
     }
+    t.push(requestview::joined(stands));
     Ok(t.join("\n"))
 }
 

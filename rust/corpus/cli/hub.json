@@ -21,7 +21,7 @@
   },
   {
     "code": 0,
-    "stdout": "trust root sh1_ac24751f0f31af081d2aa1721d1c0028  (DEVELOPMENT: software human keys, no presence check)\n  1 entry; threshold 1 person; touch required\n  keys:\n    human:morgan         human ssh-ed25519 (software)  SHA256:h3/YpmFYl9phGunulWcz9ugVKrbkPmZizgBm1wA3wEk\n  hub: none named (clients pin the key their store reports)\n  strict environments: none\n  branch main: 1 person approves an agent's changes\npinned in <work>/.shadow/config.json. Give this root to every machine that verifies: SHADOW_TRUST_ROOT=sh1_ac24751f0f31af081d2aa1721d1c0028\n",
+    "stdout": "trust root sh1_738eb3df2d2d19adb64dcf3227c32e56  (DEVELOPMENT: software human keys, no presence check)\n  1 entry; threshold 1 person; touch required\n  keys:\n    human:morgan         human ssh-ed25519 (software)  SHA256:xhBRaa90ZuvhNhRVraZBC9AVpsnLxwGVq1wBAKCim1E\n  hub: none named (clients pin the key their store reports)\n  strict environments: none\n  branch main: 1 person approves an agent's changes\npinned in <work>/.shadow/config.json. Give this root to every machine that verifies: SHADOW_TRUST_ROOT=sh1_738eb3df2d2d19adb64dcf3227c32e56\n",
     "stderr": ""
   },
   {
@@ -31,7 +31,7 @@
   },
   {
     "code": 0,
-    "stdout": "trust root sh1_ac24751f0f31af081d2aa1721d1c0028  (DEVELOPMENT: software human keys, no presence check)\n  2 entries; threshold 1 person; touch required\n  keys:\n    human:morgan         human ssh-ed25519 (software)  SHA256:h3/YpmFYl9phGunulWcz9ugVKrbkPmZizgBm1wA3wEk\n  hub: none named (clients pin the key their store reports)\n  strict environments:\n    prod: approve always, 1 person, rollback by anyone\n",
+    "stdout": "trust root sh1_738eb3df2d2d19adb64dcf3227c32e56  (DEVELOPMENT: software human keys, no presence check)\n  2 entries; threshold 1 person; touch required\n  keys:\n    human:morgan         human ssh-ed25519 (software)  SHA256:xhBRaa90ZuvhNhRVraZBC9AVpsnLxwGVq1wBAKCim1E\n  hub: none named (clients pin the key their store reports)\n  strict environments:\n    prod: approve always, 1 person, rollback by anyone\n",
     "stderr": ""
   },
   {
@@ -46,22 +46,22 @@
   },
   {
     "code": 3,
-    "stdout": "This change to prod needs an approval. Request req_20d2710a1f3c9b0c waits for it.\n  grants widen: +Declassify\n\nA person approves it with their passkey:\n  http://localhost:35525/approve/prod/req_20d2710a1f3c9b0c#k=tDH59u-YMi7lTHAcchZFHZhIc-VoV29e\nor with a security key:\n  shadow approve req_20d2710a1f3c9b0c\nOnce it is approved: shadow env finish prod req_20d2710a1f3c9b0c\n",
+    "stdout": "This change to prod needs an approval. Request req_8600fbd44720e2e7 waits for it.\n  grants widen: +Declassify\n\nA person approves it with their passkey:\n  http://localhost:39347/approve/prod/req_8600fbd44720e2e7#k=HbP0h4hBqT7kZjom7sG4BvTyNWUVnTZ9\nor with a security key:\n  shadow approve req_8600fbd44720e2e7\nOnce it is approved: shadow env finish prod req_8600fbd44720e2e7\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "req_20d2710a1f3c9b0c  Let prod use Declassify\n    by agent:bot: needs 1 approval\n    grants widen: +Declassify\n\nread one: shadow request show <id>   approve one: shadow approve <id>\n",
+    "stdout": "Let prod use Declassify  agent:bot  just now\n    needs 1 approval: shadow approve req_8600fbd44720e2e7\n\nRead one: shadow request show req_8600fbd44720e2e7\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "CONFIGURE prod: #7390cde14a -> #7390cde14a   request req_20d2710a1f3c9b0c\nneeds 1 human approval\n\nWhat changes for the outside world\n  ! irreversible effects reachable: Declassify  (these cannot be undone by a rollback)\n  ! grants added: Declassify\n\nWhy it is needed: grants widen: +Declassify\n\nAsked for by agent:bot (key SHA256:s9KAyKIxfr++qKoHgiEcGkc5EmCJRyYpuXpbdHrDCVM)\n\napproved by human:morgan with key SHA256:h3/YpmFYl9phGunulWcz9ugVKrbkPmZizgBm1wA3wEk, valid until 2026-12-23T07:26:02.888Z. Finish with: shadow env finish prod req_20d2710a1f3c9b0c\n",
+    "stdout": "CONFIGURE prod: #7390cde14a -> #7390cde14a   request req_8600fbd44720e2e7\nneeds 1 human approval\n\nWhat changes for the outside world\n  ! irreversible effects reachable: Declassify  (these cannot be undone by a rollback)\n  ! grants added: Declassify\n\nWhy it is needed: grants widen: +Declassify\n\nAsked for by agent:bot (key SHA256:hhU44C442GoEVqSl7ml2fLGt+uXgV1gpynQXXUVJmAU)\n\n✓ Approved: Let prod use Declassify\n\nNext: shadow env finish prod req_8600fbd44720e2e7\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "req_20d2710a1f3c9b0c  Let prod use Declassify\n    by agent:bot: approved by human:morgan\n    grants widen: +Declassify\n    go on: shadow env finish prod req_20d2710a1f3c9b0c\n\nread one: shadow request show <id>   approve one: shadow approve <id>\n",
+    "stdout": "Let prod use Declassify  agent:bot  just now\n    approved by you: shadow env finish prod req_8600fbd44720e2e7\n\nRead one: shadow request show req_8600fbd44720e2e7\n",
     "stderr": ""
   },
   {
@@ -76,12 +76,12 @@
   },
   {
     "code": 3,
-    "stdout": "This change to prod needs an approval. Request req_3b7345cfabd74834 waits for it.\n  ~ POST /users/:id  now calls secret data public (\"send the welcome email\")\n  ! a rollback can't undo what it makes public\n\nA person approves it with their passkey:\n  http://localhost:35525/approve/prod/req_3b7345cfabd74834#k=sJkxv4Z1IeiC6npsBpouYJUASR4cuHte\nor with a security key:\n  shadow approve req_3b7345cfabd74834\nOnce it is approved: shadow env finish prod req_3b7345cfabd74834\n",
+    "stdout": "This change to prod needs an approval. Request req_d1a76054f14d4478 waits for it.\n  ~ POST /users/:id  now calls secret data public (\"send the welcome email\")\n  ! a rollback can't undo what it makes public\n\nA person approves it with their passkey:\n  http://localhost:39347/approve/prod/req_d1a76054f14d4478#k=N1wtaamy7bDJR7hpoyUCSx00_kByxYJ2\nor with a security key:\n  shadow approve req_d1a76054f14d4478\nOnce it is approved: shadow env finish prod req_d1a76054f14d4478\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "PROMOTE prod: #7390cde14a -> #46d3de5156   request req_3b7345cfabd74834\nneeds 1 human approval\n\nWhat changes for the outside world\n  ! POST /users/:id gains {Declassify}  (now {Db, Declassify, Log})\n  ! irreversible effects reachable: Declassify  (these cannot be undone by a rollback)\n  ! POST /users/:id now calls secret data public (\"send the welcome email\")\n\nChecks (run just now, not taken from a cache)\n  tests: 2/2 pass\n\nCode: 0 added, 2 changed, 0 removed\n  ~ api.createUser\n  ~ createThenGet\n\nWhy it is needed: effects widen: POST /users/:id +{Declassify}; now calls secret data public (\"send the welcome email\"): POST /users/:id\n\nAsked for by agent:bot (key SHA256:s9KAyKIxfr++qKoHgiEcGkc5EmCJRyYpuXpbdHrDCVM). Their own words follow; Shadowlang did not check them:\n  agent:bot: \"welcome email\"\n\napproved by human:morgan with key SHA256:h3/YpmFYl9phGunulWcz9ugVKrbkPmZizgBm1wA3wEk, valid until 2026-12-23T07:26:04.300Z. Finish with: shadow env finish prod req_3b7345cfabd74834\n",
+    "stdout": "PROMOTE prod: #7390cde14a -> #46d3de5156   request req_d1a76054f14d4478\nneeds 1 human approval\n\nWhat changes for the outside world\n  ! POST /users/:id gains {Declassify}  (now {Db, Declassify, Log})\n  ! irreversible effects reachable: Declassify  (these cannot be undone by a rollback)\n  ! POST /users/:id now calls secret data public (\"send the welcome email\")\n\nChecks (run just now, not taken from a cache)\n  tests: 2/2 pass\n\nCode: 0 added, 2 changed, 0 removed\n  ~ api.createUser\n  ~ createThenGet\n\nWhy it is needed: effects widen: POST /users/:id +{Declassify}; now calls secret data public (\"send the welcome email\"): POST /users/:id\n\nAsked for by agent:bot (key SHA256:hhU44C442GoEVqSl7ml2fLGt+uXgV1gpynQXXUVJmAU). Their own words follow; Shadowlang did not check them:\n  agent:bot: \"welcome email\"\n\n✓ Approved: Promote prod: welcome email\n\nNext: shadow env finish prod req_d1a76054f14d4478\n",
     "stderr": ""
   },
   {
@@ -112,7 +112,7 @@
   {
     "code": 1,
     "stdout": "",
-    "stderr": "error[S0504]: no pending request nope for prod\n\nFor more information about this error, try `shadow explain S0504`.\n"
+    "stderr": "error[S0504]: no open request offers nope\nhelp: `shadow requests` lists them, and a number or a branch names one\n\nFor more information about this error, try `shadow explain S0504`.\n"
   },
   {
     "code": 0,

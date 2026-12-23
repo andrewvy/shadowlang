@@ -277,7 +277,7 @@ async fn a_wait_ends_when_it_can_t_be_approved_any_more() {
         assert!(Command::new("kill").args(["-INT", &promote.child.id().to_string()]).status().unwrap().success());
         let e = promote.end().with(130);
         assert!(e.err.contains(&format!("Stopped waiting. Once it is approved: shadow env finish prod {id}")), "{}", e.err);
-        assert!(w.ok(&["requests"]).starts_with(&id));
+        assert!(w.ok(&["requests"]).contains(&format!("\n    needs 1 approval: shadow approve {id}\n")));
     }
 
     // A newer version lands first.
@@ -325,7 +325,7 @@ async fn a_wait_goes_on_after_another_change() {
     assert!(approve.err.starts_with(&format!("prod changed since request {id} was made. It goes on as {now}.\n")), "{}", approve.err);
     w.approve(&approve.link).await;
     let e = approve.end().with(0);
-    assert!(e.out.contains(&format!("Finish with: shadow env finish prod {now}")), "{}", e.out);
+    assert!(e.out.contains(&format!("Next: shadow env finish prod {now}")), "{}", e.out);
     let e = w.run("human:morgan", &["env", "finish", "prod", id]).with(0);
     assert!(e.err.contains(&format!("It goes on as {now}")), "{}", e.err);
     assert!(w.ok(&["env", "show", "prod"]).contains("Clock"));
@@ -391,7 +391,7 @@ async fn a_promotion_brings_the_grants_it_needs() {
     assert_ne!(now, id);
     w.approve(&approve.link).await;
     let e = approve.end().with(0);
-    assert!(e.out.ends_with(&format!("Finish with: shadow env finish prod {now}\n")), "{}", e.out);
+    assert!(e.out.ends_with(&format!("Next: shadow env finish prod {now}\n")), "{}", e.out);
     let e = w.run("agent:claude", &["env", "finish", "prod", &id]).with(0);
     assert!(e.out.starts_with("✓ prod is now "), "{}", e.out);
     let prod = served(&w);
@@ -486,18 +486,18 @@ async fn a_merge_waits_for_an_approval_too() {
     assert_eq!((&v["pending"], &v["request"], &v["needs"]["min"], &v["approvedBy"]), (&json!(true), &json!(1), &json!(1), &json!([])), "{v}");
 
     let merge = w.waits(&["request", "merge", "1", "--wait=60s"]);
-    assert!(merge.err.starts_with("#1 Another greeting · needs an approval to merge into main\n"), "{}", merge.err);
+    assert!(merge.err.starts_with("#1  Another greeting · needs an approval to merge into main\n"), "{}", merge.err);
     w.approve(&merge.link).await;
     let e = merge.end().with(0);
-    assert!(e.err.ends_with("✓ Approved by morgan.\n") && e.out.starts_with("#1    merged"), "{}{}", e.err, e.out);
+    assert!(e.err.ends_with("✓ Approved by morgan.\n") && e.out.starts_with("✓ Merged #1  Another greeting\n  main is now "), "{}{}", e.err, e.out);
     // Merging what is merged says so. It is no error.
-    assert!(w.ok(&["request", "merge", "1"]).starts_with("#1    merged"));
+    assert_eq!(w.ok(&["request", "merge", "1"]), "✓ #1 is merged already, by you just now\n\nNext: shadow pull\n");
 
     // Without a security key here, `approve` is for the page as well.
     let approve = w.waits(&["approve", "2", "--wait=60s"]);
     w.approve(&approve.link).await;
     let e = approve.end().with(0);
-    assert!(e.out.contains("Finish with: shadow request merge 2"), "{}", e.out);
+    assert!(e.out.contains("Next: shadow request merge 2"), "{}", e.out);
     w.svc.close().await;
 }
 
@@ -516,13 +516,15 @@ async fn whatever_waits_is_in_one_list() {
     create.next_link();
     w.approve(&create.link).await;
     create.end().with(0);
-    assert_eq!(w.ok(&["requests"]), "(no open requests)\n");
+    assert_eq!(w.ok(&["requests"]), "No open requests\n");
 
     // A request without a title says what its only change does, and there is one for a branch.
     w.run("agent:claude", &["fork", "main", "polite"]).with(0);
     edit(&w, "agent:claude", "polite", "hello", "Say hello");
     let e = w.run("agent:claude", &["request", "open", "polite"]).with(0);
     assert_eq!(e.out, "✓ Opened #1  Say hello\n  shadow request show 1\n");
+    let as_it_is = w.run("agent:claude", &["request", "revise", "polite"]).with(1);
+    assert!(as_it_is.err.contains("request #1 already offers everything"), "{}", as_it_is.err);
     let e = w.run("agent:claude", &["request", "open", "polite"]).with(1);
     assert!(e.err.contains("'polite' is offered for main already, as request #1: offers all that it has"), "{}", e.err);
 
@@ -534,24 +536,17 @@ async fn whatever_waits_is_in_one_list() {
     let rule = rule["id"].as_str().unwrap();
     w.ok(&["comment", rule, "Why?"]);
     w.ok(&["request", "ask", "1", "Say good morning"]);
-    let list = format!(
-        "#1  Say hello
-    polite into main, by agent:claude, 1 comment: human:morgan asked for changes
-
-{promote}  Promote prod: a page and 1 more
-    by agent:claude: needs 1 approval
-    first promotion
-
-{grant}  Let prod use Clock
-    by human:morgan: needs 1 approval
-    grants widen: +Clock
-
-{rule}  Change the approvals for prod
-    by human:morgan, 1 comment: needs 1 approval"
+    let others = format!(
+        "Promote prod: a page and 1 more  agent:claude  just now
+    needs 1 approval: shadow approve {promote}
+Let prod use Clock               you           just now
+    needs 1 approval: shadow approve {grant}
+Change the approvals for prod    you           just now  1 comment
+    needs 1 approval: shadow approve {rule}"
     );
-    let how = "\n\nread one: shadow request show <id>   approve one: shadow approve <id>\n";
-    assert_eq!(w.ok(&["requests"]), format!("{list}{how}"));
-    assert_eq!(w.ok(&["requests", "prod"]), format!("{}{how}", list.split_once("\n\n").unwrap().1));
+    let merge = "#1  Say hello  polite  agent:claude  just now  1 comment\n    you asked for changes, needs 1 approval";
+    assert_eq!(w.ok(&["requests"]), format!("{merge}\n\n{others}\n\nRead one: shadow request show 1\n"));
+    assert_eq!(w.ok(&["requests", "prod"]), format!("{others}\n\nRead one: shadow request show {promote}\n"));
     let e = w.run("human:morgan", &["requests", "nowhere"]).with(1);
     assert!(e.err.contains("no environment nowhere"), "{}", e.err);
     let all: Value = serde_json::from_str(&w.ok(&["requests", "--json"])).unwrap();
@@ -560,15 +555,31 @@ async fn whatever_waits_is_in_one_list() {
 
     // Any of them shows what it does, and how to go on.
     let shown = w.ok(&["request", "show", &grant]);
-    assert!(shown.contains("  ! grants added: Clock\n"), "{shown}");
-    assert!(shown.ends_with(&format!("approve it: shadow approve {grant}   then: shadow env finish prod {grant}\n")), "{shown}");
+    assert!(shown.starts_with("CONFIGURE prod: ") && shown.contains("  ! grants added: Clock\n"), "{shown}");
+    assert!(shown.ends_with(&format!("\n\nNext: shadow approve {grant}\n")), "{shown}");
     let shown = w.ok(&["request", rule]);
-    assert!(shown.starts_with("Change the approvals for prod\nA change to prod that widens"), "{shown}");
-    assert!(shown.contains(" human:morgan: Why?\n") && shown.ends_with(&format!("approve it: shadow approve {rule}\n")), "{shown}");
+    assert!(shown.starts_with("Change the approvals for prod\nA change to prod that widens") && shown.contains("\n\nAsked for by you\n"), "{shown}");
+    assert!(shown.contains("\nyou just now\n  Why?\n") && shown.ends_with(&format!("\n\nNext: shadow approve {rule}\n")), "{shown}");
     let shown = w.ok(&["requests", "1"]);
-    assert!(shown.contains("  -    2    \"hi\"\n  +    2    \"hello\"\n"), "{shown}");
-    assert!(shown.contains(" human:morgan asked for changes: Say good morning\n"), "{shown}");
-    assert!(shown.contains("can't merge yet: main takes an agent's changes with a person's approval: shadow approve 1\n"), "{shown}");
+    let all = "#1  Say hello
+polite into main, by agent:claude just now
+
+~ home  +1 -1, no test reaches it
+       1  fn home(): Text {
+  -    2    \"hi\"
+  +    2    \"hello\"
+       3  }
+
+You asked for changes just now
+  Say good morning
+
+✓ It checks with main as it is now. There are no tests
+! main takes an agent's changes with a person's approval
+! You asked for changes
+
+If it is fine after all: shadow request looks-good 1
+";
+    assert_eq!(shown, all);
     let e = w.run("human:morgan", &["request", "merge", &grant]).with(1);
     assert!(e.err.contains(&format!("is a change to prod. Once it is approved: shadow env finish prod {grant}")), "{}", e.err);
 
@@ -576,15 +587,18 @@ async fn whatever_waits_is_in_one_list() {
     edit(&w, "agent:claude", "polite", "good morning", "Say good morning");
     let e = w.run("agent:claude", &["request", "open", "polite"]).with(1);
     assert!(e.err.contains("as request #1: shadow request revise 1 offers what it has now"), "{}", e.err);
-    w.run("agent:claude", &["request", "revise", "1"]).with(0);
-    assert!(w.ok(&["requests"]).contains(": revised after human:morgan asked for changes, needs 1 approval\n"));
+    let e = w.run("agent:claude", &["request", "revise", "1"]).with(0);
+    assert_eq!(e.out, "✓ Revised #1  Say hello\n  + Say good morning\n  shadow request show 1\n");
+    assert!(w.ok(&["requests"]).contains("\n    revised since you asked for changes, needs 1 approval\n\n"));
+    assert!(w.ok(&["request", "show", "polite"]).ends_with("\nNext: shadow request looks-good 1\n"));
     w.ok(&["request", "looks-good", "1"]);
+    assert!(w.ok(&["request", "show", "polite"]).ends_with("\nNext: shadow approve 1\n"));
     let approve = w.waits(&["approve", "1", "--wait=60s"]);
     assert!(approve.err.starts_with("Merge polite into main: Say hello\n"), "{}", approve.err);
     w.approve(&approve.link).await;
     approve.end().with(0);
     let list = w.ok(&["requests"]);
-    assert!(list.contains("by agent:claude, 1 comment: approved by human:morgan\n    go on: shadow request merge 1\n"), "{list}");
+    assert!(list.contains("\n    approved by you: shadow request merge 1\n"), "{list}");
 
     // What a person rejected isn't offered again as it was.
     w.ok(&["request", "reject", "1", "Not before Monday"]);
@@ -615,8 +629,14 @@ async fn an_agent_offers_a_branch_over_mcp() {
     w.mcp("shadow_fork", json!({ "from": "main", "to": "agent/hello" }));
     edit(&w, "agent/hello", "hello");
     let said = w.mcp("shadow_request_merge", json!({ "branch": "agent/hello", "description": "It is shorter to say hi." }));
-    assert!(said.starts_with("opened #1  Say hello\nmerged into main as it is now (#"), "{said}");
-    assert!(said.contains("\napprovals: 0 of 1 (nobody yet)\ncan't merge yet: main takes an agent's changes with a person's approval\n"), "{said}");
+    let stands = "opened #1  Say hello
+✓ It checks with main as it is now. There are no tests
+! main takes an agent's changes with a person's approval
+
+morgan can approve it
+
+Tell the person: request #1 needs their approval at ";
+    assert!(said.starts_with(stands), "{said}");
     assert!(said.ends_with("Once they have, call shadow_request_merge with request 1 to merge it."), "{said}");
     let link = |said: &str| said.split(" needs their approval at ").nth(1).unwrap().split(". They").next().unwrap().to_string();
     let first = link(&said);
@@ -628,17 +648,17 @@ async fn an_agent_offers_a_branch_over_mcp() {
     let list = w.mcp("shadow_requests", json!({}));
     assert_eq!(list, "#1  Say hello\n    agent/hello into main, by agent:claude, 2 comments: human:morgan asked for changes");
     let shown = w.mcp("shadow_requests", json!({ "request": 1 }));
-    assert!(shown.contains(" human:morgan on home:1: Nice\n") && shown.contains(" human:morgan asked for changes: Say good morning\n"), "{shown}");
-    assert!(shown.contains("human:morgan asked for changes: change agent/hello, then shadow_request_merge with branch agent/hello"), "{shown}");
+    assert!(shown.contains("\n       >  morgan just now: Nice\n") && shown.contains("\n\nmorgan asked for changes just now\n  Say good morning\n"), "{shown}");
+    assert!(shown.ends_with("\n\nNext: change agent/hello, then shadow_request_merge with branch agent/hello"), "{shown}");
     assert!(!shown.contains("shadow approve") && !shown.contains("shadow request "), "{shown}");
     let diff = w.mcp("shadow_requests", json!({ "request": "1", "names": ["home"] }));
-    assert!(diff.starts_with("home  +1 -1"), "{diff}");
+    assert!(diff.starts_with("~ home  +1 -1"), "{diff}");
     let same = w.mcp("shadow_request_merge", json!({ "branch": "agent/hello" }));
     assert!(same.starts_with("already offered as #1  Say hello\n"), "{same}");
     edit(&w, "agent/hello", "good morning");
     let said = w.mcp("shadow_request_merge", json!({ "branch": "agent/hello", "description": "As you asked." }));
-    assert!(said.starts_with("revised #1  Say hello\n") && said.contains("human:morgan asked for changes, and it was revised since"), "{said}");
-    assert!(w.ok(&["request", "1"]).contains(" agent:claude: As you asked.\n"));
+    assert!(said.starts_with("revised #1  Say hello\n") && said.contains("\n! Revised since morgan asked for changes\n"), "{said}");
+    assert!(w.ok(&["request", "1"]).contains("\n\nagent:claude just now\n  As you asked.\n\n"));
 
     // Merging waits for the person, and says so with the page to pass on.
     let merge = |w: &World| w.mcp("shadow_request_merge", json!({ "request": 1 }));

@@ -10,7 +10,7 @@ use futures::future::try_join;
 use indexmap::IndexMap;
 use shadow_codebase::docs::README;
 use shadow_codebase::rehash::moved_to;
-use shadow_codebase::{Codebase, DocMap, EditRequest, NameHistory, NameVersion, Naming, NsMap, with_visibility};
+use shadow_codebase::{BranchPtr, Codebase, DocMap, EditRequest, NameHistory, NameVersion, Naming, NsMap, with_visibility};
 use shadow_core::hash::common_version;
 use shadow_deploy::env::Environments;
 use shadow_lang::surface::{DocTarget, Import};
@@ -133,19 +133,27 @@ pub(super) struct Beside<'a> {
     /// (a file can't say so: in it, that means the ones of now). Each with a version from before
     /// that. Known once there are verdicts.
     pub(super) stayed: Vec<(usize, At)>,
+    /// The parts that the branch has two versions of, and uses another one than the file has. Each
+    /// with the version that the file has it from. Known once there are verdicts.
+    pub(super) undecided: Vec<(usize, At)>,
     /// Versions in notes that the store has no more.
     lost: HashSet<At>,
 }
 
 /// The version that a branch is at. None: there is no such branch.
 pub(super) async fn now(cb: &mut Codebase, branch: &str) -> Result<Option<At>> {
+    Ok(now_and_head(cb, branch).await?.map(|(at, _)| at))
+}
+
+/// The same, with what the branch points to.
+pub(super) async fn now_and_head(cb: &mut Codebase, branch: &str) -> Result<Option<(At, BranchPtr)>> {
     let (ptr, docs) = try_join(cb.get_branch(branch), cb.docs_ptr(branch)).await?;
     let Some((ptr, _)) = ptr else { return Ok(None) };
     let docs = match docs {
         Some((p, _)) => cb.get_doc_map(&p.map).await?.hash(),
         None => String::new(),
     };
-    Ok(Some(At { ns: ptr.ns, docs }))
+    Ok(Some((At { ns: ptr.ns.clone(), docs }, ptr)))
 }
 
 /// A file beside a branch at a version. None: it doesn't parse, or has a definition twice.
@@ -156,8 +164,8 @@ pub(super) fn beside<'a>(envs: &'a mut Environments, notes: &'a Notes, file: Fil
     let elsewhere = if base.is_some() { vec![] } else { note.branches.into_values().rev().take(ELSEWHERE).collect() };
     // Docs have no versions of their own.
     let base = base.map(|ns| At { ns: ns.into(), docs: now.docs.clone() });
-    let (others, sides, stayed, lost) = (vec![], HashMap::new(), vec![], HashSet::new());
-    Some(Beside { envs, notes, file, branch, now, parts, imports, base, saved, elsewhere, others, sides, stayed, lost })
+    let (others, sides, stayed, undecided, lost) = (vec![], HashMap::new(), vec![], vec![], HashSet::new());
+    Some(Beside { envs, notes, file, branch, now, parts, imports, base, saved, elsewhere, others, sides, stayed, undecided, lost })
 }
 
 impl Beside<'_> {
@@ -205,6 +213,14 @@ impl Beside<'_> {
         let same = self.same_there(&differ, &mut ALONE.clone()).await?;
         differ.retain(|i| !same.contains(i));
         Ok(differ)
+    }
+
+    /// The parts with one of these names that the file has as it did, or as the branch has them.
+    pub(super) async fn untouched(&mut self, names: &HashSet<String>) -> Result<HashSet<usize>> {
+        self.name_impls().await?;
+        let these: Vec<usize> = (0..self.parts.len()).filter(|i| self.parts[*i].is_code() && names.contains(&self.parts[*i].name)).collect();
+        let differ = self.differing(&these).await?;
+        Ok(these.into_iter().filter(|i| !differ.contains(i)).collect())
     }
 
     /// Whether it is known which version the file has its definitions from.
@@ -364,7 +380,9 @@ impl Beside<'_> {
             }
         }
         for (part, base, there) in news {
-            if !self.had(part, &there).await? {
+            // What reads as it did when it was saved here is from before that.
+            let is_as_it_was = base.as_ref().is_some_and(|b| !b.edited);
+            if is_as_it_was || !self.had(part, &there).await? {
                 let same_code = self.parts[part].is_code() && self.parts[part].code == there.code;
                 open.push(Open { part, base, same_code });
             }
@@ -553,14 +571,15 @@ impl Beside<'_> {
     pub(super) async fn verdicts(&mut self, me: &str) -> Result<(Vec<Verdict>, Vec<Change>)> {
         let mut verdicts: Vec<Verdict> = self.parts.iter().map(|_| Verdict::Ours).collect();
         self.name_impls().await?;
-        let mut open = self.open().await?;
+        let open = self.open().await?;
         if open.is_empty() {
             return Ok((verdicts, vec![]));
         }
         let open_parts: HashSet<usize> = open.iter().map(|o| o.part).collect();
         // A name that the branch holds two versions of is settled by saving it.
         let held: HashSet<String> = self.envs.cb.held(self.branch).await?.into_iter().map(|h| h.name).collect();
-        open.retain(|o| !held.contains(&self.parts[o.part].name));
+        let (undecided, mut open): (Vec<Open>, Vec<Open>) = open.into_iter().partition(|o| held.contains(&self.parts[o.part].name));
+        self.undecided = undecided.into_iter().filter_map(|o| Some((o.part, o.base.filter(|b| !b.edited)?.at))).collect();
         let today = self.side(&self.now.clone()).await?;
         let mut alone = ALONE;
         let edited: Vec<usize> = open.iter().filter(|o| o.base.as_ref().is_none_or(|b| b.edited)).map(|o| o.part).collect();

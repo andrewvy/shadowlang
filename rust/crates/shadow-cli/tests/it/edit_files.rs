@@ -272,7 +272,7 @@ fn what_leaves_the_files_stays_on_the_branch_until_it_is_deleted() {
     assert!(fails(w, &["delete", "older.shd"]).starts_with("error[S0504]: older.shd was never saved to main here\n"));
     let out = run_in(w, "docs", &["delete", "../old.shd", "intro.md"]);
     let out = String::from_utf8(out.stdout).unwrap();
-    assert!(out.ends_with("\n  - old.one, old.two\n  - docs of old.all, guide intro\n") && out.lines().count() == 3, "{out}");
+    assert!(out.ends_with("\n  - old.one, old.two\n  - docs of old.all\n  - guide intro\n") && out.lines().count() == 4, "{out}");
     assert_eq!(ok(w, &["delete", "old.shd"]), "main has nothing of old.shd any more\n");
 
     // For programs, and brought back.

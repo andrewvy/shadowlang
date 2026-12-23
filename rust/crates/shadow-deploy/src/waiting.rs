@@ -268,9 +268,7 @@ impl Environments {
         let mut history = History::default();
         for Change { request: r, cur, said } in self.waiting_changes(env).await? {
             let title = title(&r, &cur, &Moves::of(&self.cb, &mut history, &r).await);
-            let approved_by = approved(&self.approvals_for(&r.env, &r.id).await?, &r);
-            let initiator = r.responsible.as_deref().unwrap_or(&r.initiator);
-            let enough = approved_by.len() as i64 >= r.needs.min && (!r.needs.not_initiator || approved_by.iter().any(|p| p != initiator));
+            let (approved_by, enough) = approvals_of(&r, &self.approvals_for(&r.env, &r.id).await?);
             out.push(Waiting {
                 id: r.id,
                 kind: r.kind,
@@ -359,6 +357,14 @@ impl Environments {
         }
         Ok(out)
     }
+}
+
+/// Who approved a change to an environment, and whether that is enough.
+pub fn approvals_of(r: &PendingRequest, given: &[Approval]) -> (Vec<String>, bool) {
+    let by = approved(given, r);
+    let initiator = r.responsible.as_deref().unwrap_or(&r.initiator);
+    let enough = by.len() as i64 >= r.needs.min && (!r.needs.not_initiator || by.iter().any(|p| p != initiator));
+    (by, enough)
 }
 
 /// Who approved exactly this change, as long as that counts.

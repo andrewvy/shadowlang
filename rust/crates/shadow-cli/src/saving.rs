@@ -4,6 +4,7 @@
 
 use crate::clone::{Made, Wrote, has_another, has_no_code, in_the_way, left_out, says as wrote_says, stayed, write_branch};
 use crate::flags::quoted;
+use crate::merging::still_open;
 use crate::switch::Files;
 use crate::term;
 use crate::workspace::{R, Workspace, env_var, err, err_help};
@@ -209,7 +210,8 @@ pub fn replace(a: &Args, files: &[Source]) -> R<Replace> {
     Ok(Replace::These(names))
 }
 
-fn defined_in(source: &str) -> Vec<String> {
+/// The names that a source defines.
+pub fn defined_in(source: &str) -> Vec<String> {
     shadow_lang::parse_file(source).map(|f| f.decls.iter().map(|d| d.name().to_string()).collect()).unwrap_or_default()
 }
 
@@ -403,6 +405,7 @@ pub async fn pull(ws: &mut Workspace, a: &Args, json: bool, branch: &str, look: 
         said.push(format!("{these} up to date with {branch}"));
     }
     said.extend(not_here(look, branch, &pulled));
+    said.extend(still_open(ws, look, branch, &files).await?);
     out(json, &said.join("\n"), pull_json(branch, data, &pulled.behind, &kept, (&pulled.out, pulled.missing)));
     let open = pulled.files.iter().any(|f| !f.both.is_empty());
     pulled.keep(&notes, &files.iter().map(|f| &*f.path).collect::<Vec<_>>(), branch);

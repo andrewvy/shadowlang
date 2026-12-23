@@ -177,8 +177,12 @@ pub fn pass(tests: usize) -> String {
 
 /// `1 of 4 tests fails`.
 pub fn fail(tests: &[TestResult]) -> String {
-    let n = tests.iter().filter(|t| t.fails()).count();
-    format!("{} fail{}", share(n, tests.len(), TESTS), if n == 1 { "s" } else { "" })
+    failed(tests.iter().filter(|t| t.fails()).count(), tests.len())
+}
+
+/// The same for `n` of so many.
+pub fn failed(n: usize, all: usize) -> String {
+    format!("{} fail{}", share(n, all, TESTS), if n == 1 { "s" } else { "" })
 }
 
 /// The tests that fail, each with what is wrong with it, for under a line that says how many.

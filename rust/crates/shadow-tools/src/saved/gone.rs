@@ -24,7 +24,8 @@ pub(super) async fn remember(
     for (i, f) in all.iter().enumerate() {
         let Some(said) = f.said.clone() else { continue };
         let stays = f.stayed.iter().filter(|(name, ..)| edit.todos.iter().any(|t| t.name == *name)).map(|(_, key, at)| (key, at));
-        let behind = f.left.iter().map(|(c, at)| (&c.name, at)).chain(stays).map(|(key, at)| (key.clone(), at.clone()));
+        let open = f.open.iter().map(|(key, at)| (key, at));
+        let behind = f.left.iter().map(|(c, at)| (&c.name, at)).chain(stays).chain(open).map(|(key, at)| (key.clone(), at.clone()));
         let note = Saved { at: at.clone(), said, behind: behind.collect(), ..Default::default() };
         notes.keep(files[i].path, o.branch, note.clone());
         new.extend(f.saved.as_ref().map(|old| (i, old, note)));

@@ -420,7 +420,7 @@ async fn behind_a_hub_promote_and_rollback_are_one_call_and_agents_need_no_keys(
     envs.cb.merge("other", "main", "agent:a").await.unwrap();
     let (ns3, held) = envs.version_of("main").await.unwrap();
     let e = smsg(envs.promote("prod", &ns3, "agent:a", PromoteOptions { held, ..Default::default() }).await);
-    assert!(e.contains("`hello` is held as a conflict"), "{e}");
+    assert!(e.contains("`hello` has two versions, of the changes "), "{e}");
     // A token limited to dev cannot change prod; a read-only token cannot change anything.
     let dev = client(&svc, add_token(&dir, "agent:d", &["write".into()], Some(vec!["dev".into()])).unwrap());
     let e = refusal(dev.env_call("prod", "promote", &json!({ "ns": ns1 })).await);

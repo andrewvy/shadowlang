@@ -113,7 +113,7 @@ const COMMANDS: &[(&str, &[&str])] = &[
         ],
     ),
     ("gc", &["events", "files", "dry-run", "data", "db"]),
-    ("requests", &["env"]),
+    ("requests", &["env", "all"]),
     ("approve", &["env", "key", "by"]),
     ("comment", &["env", "about"]),
     ("reject", &["env", "about"]),
