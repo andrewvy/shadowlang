@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub struct Live {
     pub envs: Environments,
+    pub store: Arc<dyn ObjectStore>,
     keys: PathBuf,
 }
 
@@ -28,8 +29,8 @@ impl Live {
         let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
         let mut cb = Codebase::new(store.clone());
         cb.init().await.unwrap();
-        let envs = Environments::new(cb, Keyring::new(&keys, store).unwrap(), EnvOptions::default());
-        let mut live = Live { envs, keys };
+        let envs = Environments::new(cb, Keyring::new(&keys, store.clone()).unwrap(), EnvOptions::default());
+        let mut live = Live { envs, store, keys };
         live.create("live", routes).await;
         live
     }
@@ -71,9 +72,14 @@ impl Live {
         self.envs.promote("live", &ns, "agent:a", PromoteOptions::default()).await.unwrap_or_else(|e| panic!("{}", e.to_json())).evidence
     }
 
+    /// The evidence that `main` would be promoted to this environment with.
+    pub async fn evidence(&mut self, env: &str) -> Evidence {
+        let ns = self.envs.cb.ns_hash_of("main").await.unwrap();
+        self.envs.evaluate(env, &ns, &PromoteOptions::default()).await.unwrap_or_else(|e| panic!("{}", e.to_json())).0
+    }
+
     /// What keeps `main` from being promoted.
     pub async fn blocked(&mut self, env: &str) -> Vec<String> {
-        let ns = self.envs.cb.ns_hash_of("main").await.unwrap();
-        self.envs.evaluate(env, &ns, &PromoteOptions::default()).await.unwrap_or_else(|e| panic!("{}", e.to_json())).0.blocked
+        self.evidence(env).await.blocked
     }
 }

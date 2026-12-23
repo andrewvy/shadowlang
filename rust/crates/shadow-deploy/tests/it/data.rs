@@ -4,6 +4,7 @@
 use crate::live::Live;
 use crate::rules::{reasons, widening};
 use serde_json::json;
+use shadow_codebase::Codebase;
 use shadow_deploy::compare::{Comparison, Outline, Wrote, between};
 use shadow_deploy::records::Evidence;
 use shadow_deploy::review::{data_lines, data_news, format_evidence};
@@ -161,6 +162,21 @@ table doors: Table<Text, Door>
 }
 
 #[tokio::test]
+async fn evidence_says_the_same_about_data_when_it_is_worked_out_again() {
+    let mut live = Live::new(&[("ROUTER", "app")]).await;
+    live.edit(APP).await;
+    // Only the code of this one says what of a member is in its answer.
+    live.edit(
+        "fn card(m: Member, req: Request): Response @Personal { Response.text(200, m.email) }
+fn app(): Router { Router.routes([Route.with(caller, Router.routes([Route.get(\"/card\", card)]))]) }",
+    )
+    .await;
+    for _ in 0..3 {
+        assert_eq!(said(&live.evidence("live").await), ["GET /card: reads members; answers with Member.email (personal)"]);
+    }
+}
+
+#[tokio::test]
 async fn evidence_says_what_the_code_calls_public_and_why() {
     let mut live = Live::new(&[("GET /key", "key"), ("GET /card", "card"), ("GET /mail", "mail")]).await;
     let src = r#"
@@ -190,11 +206,16 @@ async fn request(live: &mut Live, source: &str) -> Outline {
     live.edit(source).await;
     let cb = &mut live.envs.cb;
     let to = cb.ns_hash_of("main").await.unwrap();
+    outline(cb, &from, &to).await
+}
+
+/// What a merge request from one version to another one shows.
+async fn outline(cb: &mut Codebase, from: &str, to: &str) -> Outline {
     let mut wrote = vec![];
-    for (id, p) in between(cb, Some(&from), &to).await.unwrap() {
+    for (id, p) in between(cb, Some(from), to).await.unwrap() {
         wrote.push(Wrote::patch(cb, &id, &p).await);
     }
-    let (before, after) = (cb.get_ns(&from).await.unwrap(), cb.get_ns(&to).await.unwrap());
+    let (before, after) = (cb.get_ns(from).await.unwrap(), cb.get_ns(to).await.unwrap());
     Comparison::new(cb, before, after, &wrote).await.outline(cb, 1000, None, None).await
 }
 
@@ -239,4 +260,24 @@ fn fixture.fill(): Unit / {Db<audits>} { Table.put(audits, \"a\", Note { text: \
     );
     let list = json!(o.names.iter().find(|e| e.name == "list").unwrap());
     assert_eq!((&list["data"], &list["dataWas"]), (&json!({ "reads": ["notes"], "writes": ["notes"] }), &json!({ "reads": ["notes"] })));
+}
+
+#[tokio::test]
+async fn a_review_says_the_same_about_data_when_it_is_worked_out_again() {
+    let mut live = Live::new(&[]).await;
+    live.edit(APP).await;
+    let from = live.envs.cb.ns_hash_of("main").await.unwrap();
+    // What these routes do is in code that the request doesn't change.
+    let site = "fn site(): Router { Router.routes([Route.with(caller, Router.routes([Route.get(\"/me\", me), Route.post(\"/backup\", backup)]))]) }";
+    let first = request(&mut live, site).await;
+    let does = "site: reads members, notes; writes audits; answers with Member.email (personal)";
+    assert_eq!(entries(&first), [does]);
+    let to = live.envs.cb.ns_hash_of("main").await.unwrap();
+    // Each reader of the code starts with nothing, but this thread knows what most of it does.
+    for _ in 0..2 {
+        let mut reader = Codebase::new(live.store.clone());
+        let again = outline(&mut reader, &from, &to).await;
+        assert_eq!(entries(&again), [does]);
+        assert_eq!(json!(again.data), json!(first.data));
+    }
 }

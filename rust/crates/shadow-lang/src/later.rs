@@ -152,7 +152,7 @@ fn around(d: Option<&TermDef>, i: usize) -> Option<BTreeSet<String>> {
 /// Which of its parameters `d` runs under handlers of built-in effects of its own, and the first
 /// handler around something that runs after it has ended.
 pub fn follow(d: &TermDef, env: &dyn TypeEnv) -> (Vec<(u32, Vec<String>)>, Option<Outlived>) {
-    let known = reached(&d.body, env);
+    let known = named(&d.body, env);
     let mut w = Walk::new(env, &known, None, d);
     w.definition(d);
     (w.under.into_iter().map(|(p, ops)| (p, ops.into_iter().collect())).collect(), w.outlived)
@@ -163,7 +163,7 @@ pub fn follow(d: &TermDef, env: &dyn TypeEnv) -> (Vec<(u32, Vec<String>)>, Optio
 /// answered. The handler has ended by then.
 pub fn past_layer(layer: &TermDef, step: &str, env: &dyn TypeEnv) -> Option<String> {
     let ops = around(Some(layer), 1)?;
-    let known = reached(&Expr::new(ExprKind::Ref { h: step.into(), d: None }), env);
+    let known = named(&Expr::new(ExprKind::Ref { h: step.into(), d: None }), env);
     known.get(step)?.later.iter().find(|op| answers(&ops, op)).cloned()
 }
 
@@ -171,9 +171,9 @@ thread_local! {
     static KNOWN: RefCell<reach::Memo<Known>> = RefCell::default();
 }
 
-/// What every definition does that `code` reaches.
-fn reached(code: &Expr, env: &dyn TypeEnv) -> HashMap<String, Known> {
-    reach::reached(code, env, &KNOWN, &|f, known| Walk::new(env, known, f.cycle(), &f.def).definition(&f.def).known())
+/// What the definitions do that `code` names.
+fn named(code: &Expr, env: &dyn TypeEnv) -> HashMap<String, Known> {
+    reach::named(code, env, &KNOWN, &|f, known| Walk::new(env, known, f.cycle(), &f.def).definition(&f.def).known())
 }
 
 /// The effects of a function type, or of the functions in a list or option.
