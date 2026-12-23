@@ -144,6 +144,16 @@ pub fn newer(look: &Look, label: &str, branch: &str, changes: &[Change], stays: 
     told(look, label, changes, words, "so are")
 }
 
+/// The command that saves what a file has of these as it is, for somebody who goes back to that on
+/// purpose. Of others' changes it says so only to who asked for that: undoing them is rather a
+/// mistake.
+pub(super) fn going_back(me: &str, asked: bool, label: &str, branch: &str, left: &[Change]) -> Option<String> {
+    let code = left.iter().all(|c| c.became == Became::Changed && !c.name.contains(' '));
+    let mine = || left.iter().all(|c| c.by.as_ref().is_some_and(|(who, ..)| who == me));
+    let names: Vec<&str> = left.iter().map(|c| c.name.as_str()).collect();
+    (code && !left.is_empty() && (asked || mine())).then(|| format!("shadow save {label}{} --replace={}", on(branch), names.join(",")))
+}
+
 /// What a file replaced on a branch, though nobody knows whether its author had seen it.
 pub fn replacing(look: &Look, label: &str, branch: &str, changes: &[Change]) -> Vec<String> {
     let words = |names: &str, one: bool, _: &Change| match one {

@@ -124,7 +124,7 @@ pub(super) struct Beside<'a> {
     pub(super) saved: Option<Saved>,
     /// The file as it was saved to other branches, the last one first.
     pub(super) elsewhere: Vec<Saved>,
-    /// Other files as they were saved to this branch.
+    /// Other files as they were saved to this branch, the last one first.
     pub(super) others: Vec<Saved>,
     pub(super) sides: HashMap<At, Arc<Side>>,
     /// Versions in notes that the store has no more.
@@ -216,9 +216,11 @@ impl Beside<'_> {
         let there = |at: &At| !self.lost.contains(at);
         let of = |s: &Saved| s.of(&key).filter(|(_, at)| there(at)).map(|(said, at)| (Some(said.to_string()), at.clone()));
         let gone = |s: &Saved| s.gone.get(&key).filter(|at| there(at)).map(|at| (None, at.clone()));
-        // It may have moved here from another file, or come back.
+        // It may have moved here from another file, or come back. Or it is changed here after it
+        // was changed in others: whoever does that has the newest one of them in mind.
         let here = || self.saved.iter().chain(&self.others);
-        here().find_map(of).or_else(|| here().find_map(gone))
+        let newest = self.others.iter().filter(|s| s.had_the_newest(&key)).find_map(of);
+        self.saved.as_ref().and_then(of).or(newest).or_else(|| here().find_map(of)).or_else(|| here().find_map(gone))
     }
 
     /// Whether the file had what the branch has now when it was saved to another branch, as when

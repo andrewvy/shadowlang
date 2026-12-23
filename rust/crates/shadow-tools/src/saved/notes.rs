@@ -3,6 +3,8 @@
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use shadow_core::hash::sha256_hex;
+use shadow_deploy::util::now_ms;
+use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 
 /// Branches that a note keeps, the ones saved last.
@@ -21,6 +23,9 @@ pub(super) struct At {
 pub(super) struct Saved {
     #[serde(flatten)]
     pub(super) at: At,
+    /// When that was, in milliseconds.
+    #[serde(default)]
+    pub(super) time: i64,
     /// What it said for each of its definitions, as a digest.
     pub(super) said: IndexMap<String, String>,
     /// The definitions that it has from an older version than `at`.
@@ -38,6 +43,11 @@ impl Saved {
     /// What the file said for a definition, and the version that this went with.
     pub(super) fn of(&self, key: &str) -> Option<(&str, &At)> {
         Some((self.said.get(key)?, self.behind.get(key).unwrap_or(&self.at)))
+    }
+
+    /// Whether the file had the branch's version of a definition then.
+    pub(super) fn had_the_newest(&self, key: &str) -> bool {
+        self.said.contains_key(key) && !self.behind.contains_key(key) && !self.unsure.iter().any(|k| k == key)
     }
 }
 
@@ -85,18 +95,20 @@ impl Notes {
         names
     }
 
-    /// What the other files of the project were saved as on a branch.
+    /// What the other files of the project were saved as on a branch, the last one first.
     pub(super) fn others(&self, path: &str, branch: &str) -> Vec<Saved> {
         let files = std::fs::read_dir(&self.dir).into_iter().flatten().flatten();
         let notes = files.filter_map(|f| self.read(&f.path())).filter(|n| n.file != path);
-        notes.filter_map(|mut n| n.branches.swap_remove(branch)).collect()
+        let mut others: Vec<Saved> = notes.filter_map(|mut n| n.branches.swap_remove(branch)).collect();
+        others.sort_by_key(|s| Reverse(s.time));
+        others
     }
 
     /// Note what a file is on a branch.
     pub(super) fn keep(&self, path: &str, branch: &str, saved: Saved) {
         let mut note = self.of(path);
         note.branches.shift_remove(branch);
-        note.branches.insert(branch.into(), saved);
+        note.branches.insert(branch.into(), Saved { time: now_ms(), ..saved });
         let old = note.branches.len().saturating_sub(BRANCHES);
         note.branches.drain(..old);
         self.write(&note);
