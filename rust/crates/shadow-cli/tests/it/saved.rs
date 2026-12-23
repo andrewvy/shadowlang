@@ -82,7 +82,9 @@ async fn a_project_on_std_0_3_0_does_what_it_did_and_upgrades() {
     assert!(up.contains("shadowlang/std 0.3.0 -> 0.6.0") && up.contains("  + Crypto.PublicKey.parse, ") && up.contains(" more\n"), "{up}");
     // No type of std is another one than before, or every row with a date in it would have to migrate.
     assert!(up.contains("this is a minor change") && !up.contains("type changed"), "{up}");
-    assert!(up.contains("used by shop.json") && up.contains("! items.json still uses the old version: `Sku` is opaque"), "{up}");
+    let used = up.lines().find(|l| l.starts_with("    used by ")).unwrap_or_default();
+    assert!(used.contains("shop.json") && !used.contains("std."), "{up}");
+    assert!(up.contains("! items.json still uses the old version: `Sku` is opaque"), "{up}");
     std::fs::write(w.join("sku.shd"), "impl Encode<Sku> { fn encode(s: Sku): Text { sku.text(s) } }\n").unwrap();
     let edit = shadow(w, &["edit", "sku.shd"]);
     assert!(edit.contains("used by items.json") && !edit.contains('!'), "{edit}");
