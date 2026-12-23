@@ -1932,6 +1932,8 @@ impl Parser {
                 && self.is_sym_at("{", n)
                 && (self.is_sym_at("}", n + 1)
                     || (self.peek(n + 1).t == T::Ident && (self.is_sym_at(":", n + 2) || self.is_sym_at(",", n + 2)))
+                    // `T { name }`, but not the branch in `if color == Red { name } else { .. }`.
+                    || (self.peek(n + 1).t == T::Ident && self.is_sym_at("}", n + 2) && !self.peek(n + 3).is_ident("else"))
                     || self.starts_spread(n + 1))
             {
                 let mut type_name = t.v.clone();

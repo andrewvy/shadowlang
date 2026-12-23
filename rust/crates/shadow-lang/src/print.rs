@@ -779,6 +779,12 @@ fn holds(e: &Expr) -> u32 {
     }
 }
 
+/// `T { name }` in front of `else` would read as `T` and the branch of an `if`: a comma keeps it a record.
+fn before_else(s: String) -> String {
+    let lone = s.strip_suffix(" }").and_then(|t| t.rsplit_once("{ ")).is_some_and(|(_, f)| f.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+    if lone { format!("{}, }}", &s[..s.len() - 2]) } else { s }
+}
+
 /// `s` as it stands before a word (`with`, `else`), where a `?` at its end would start a hole.
 fn before_word(s: String) -> String {
     if s.ends_with('?') { format!("({s})") } else { s }
@@ -980,7 +986,7 @@ impl<'a> Printer<'a> {
                 && let [first, other] = &cases[..]
             {
                 let els = self.block(&other.body, &sc, depth);
-                lines.push(format!("{}let {} = {} else {els};", self.ind(depth), self.pat(&first.pat), before_word(self.expr(scrut, &sc, depth))));
+                lines.push(format!("{}let {} = {} else {els};", self.ind(depth), self.pat(&first.pat), before_else(before_word(self.expr(scrut, &sc, depth)))));
                 sc.extend(pat_binds(&first.pat));
                 cur = &first.body;
                 continue;
@@ -1386,9 +1392,7 @@ impl<'a> Printer<'a> {
                 if let Some(b) = best {
                     parts.push(format!("..{}", self.expr(&Expr::new(ExprKind::Local { i: b }), scope, depth)));
                 }
-                // A lone short field takes a trailing comma: `T { name }` would read as `T` and a block.
-                let comma = if parts.len() == 1 && !parts[0].contains([':', '.']) { "," } else { "" };
-                format!("{} {{ {}{comma} }}", type_name(type_, self.names), parts.join(", "))
+                format!("{} {{ {} }}", type_name(type_, self.names), parts.join(", "))
             }
             ExprKind::Field { e: x, name } => {
                 // `.a.b` is one path, not a field of `.a`.
