@@ -7,6 +7,9 @@
 //! and every [STEP] units are one more step. Less than that is free, so calls on small values
 //! take the steps they always took.
 //!
+//! Every argument counts that code can make long, the name of a header too:
+//! `shadow-libs/tests/it/cost_of_arguments.rs` calls each built-in with each of them.
+//!
 //! A charge depends on the arguments and the answer alone, never on time, on memory or on who
 //! else holds a value: the same call takes the same steps on every machine, compiled or not.
 //!
@@ -63,6 +66,19 @@ fn bytes(a: &[Value], i: usize) -> usize {
     }
 }
 
+/// The text in a secret that the program holds itself.
+fn hidden(a: &[Value], i: usize) -> &str {
+    match a.get(i) {
+        Some(Value::Secret(s)) => s.as_str().unwrap_or_default(),
+        _ => "",
+    }
+}
+
+/// What `each` says of the items of a list, together.
+fn total<'a>(xs: impl IntoIterator<Item = &'a Value>, each: impl Fn(&Value) -> usize) -> usize {
+    xs.into_iter().map(each).fold(0, usize::saturating_add)
+}
+
 /// How many entries one of a request's or response's maps or lists has.
 fn entries(a: &[Value], i: usize, field: &str) -> usize {
     match a.get(i).and_then(|v| v.field(field)) {
@@ -72,9 +88,14 @@ fn entries(a: &[Value], i: usize, field: &str) -> usize {
     }
 }
 
-/// How many headers a response has for code to read.
-fn headers_read(a: &[Value]) -> usize {
-    entries(a, 0, "headers").saturating_add(entries(a, 0, crate::http::THEIRS))
+/// The length of the texts in one of a request's maps, or in one of its lists of pairs.
+fn spelled(a: &[Value], field: &str) -> usize {
+    let len = |v: &Value| v.as_str().map_or(0, str::len);
+    match a.first().and_then(|r| r.field(field)) {
+        Some(Value::Obj(f)) => f.iter().map(|(k, v)| k.len().saturating_add(len(v))).fold(0, usize::saturating_add),
+        Some(Value::List(l)) => total(&**l, |kv| kv.as_list().map_or(0, |kv| total(kv, len))),
+        _ => 0,
+    }
 }
 
 /// The length of a request's or response's body.
@@ -103,6 +124,23 @@ pub(crate) fn copied(s: &str) -> usize {
     if s.is_ascii() { s.len() / 4 } else { s.len().saturating_mul(4) }
 }
 
+/// A text of which each character is looked at, as in the name of a header, before it is copied.
+const fn checked(s: &str) -> usize {
+    s.len().saturating_mul(4)
+}
+
+/// A text or bytes that others are searched for: they are read first, to know how far to skip where
+/// they aren't.
+pub(crate) const fn sought(n: usize) -> usize {
+    n.saturating_mul(4)
+}
+
+/// A URL taken apart, and the pairs in its query decoded.
+fn url(s: &str) -> usize {
+    let query = s.find('?').map_or(0, |at| s.len() - at);
+    s.len().saturating_mul(16).saturating_add(query.saturating_mul(48))
+}
+
 /// Values of a list copied or read.
 pub(crate) const fn items(n: usize) -> usize {
     n.saturating_mul(8)
@@ -129,12 +167,12 @@ pub(crate) fn written(v: &Value) -> usize {
 
 /// Copying JSON, which holds its parts itself.
 fn cloned(v: &Value) -> usize {
-    written_size(v, MAX_ENCODED, usize::MAX).map_or(0, |w| moved(w.bytes).saturating_add(w.values.saturating_mul(32)))
+    written_size(v, MAX_ENCODED, usize::MAX).map_or(0, |w| moved(w.bytes).saturating_add(w.values.saturating_mul(64)))
 }
 
-/// Hashing a value written as canonical JSON.
+/// Writing a value as canonical JSON, whose keys are sorted, and hashing it.
 fn digested(v: &Value) -> usize {
-    written_size(v, MAX_ENCODED, usize::MAX).map_or(0, |w| w.bytes.saturating_mul(2).saturating_add(w.values.saturating_mul(64)))
+    written_size(v, MAX_ENCODED, usize::MAX).map_or(0, |w| w.bytes.saturating_mul(2).saturating_add(w.values.saturating_mul(128)))
 }
 
 /// Writing a page or a part of one.
@@ -185,6 +223,81 @@ fn inside(v: &Value) -> usize {
 
 fn made_pieces(v: &Value) -> usize {
     v.as_list().map_or(0, |l| pieces(l.len()))
+}
+
+/// Texts each copied into a new one, in a list.
+fn made_texts(v: &Value) -> usize {
+    total(v.as_list().unwrap_or_default(), |t| made(t).saturating_add(32))
+}
+
+/// The body of a request or response made from a value.
+fn made_body(v: &Value) -> usize {
+    v.field("body").map_or(0, made)
+}
+
+/// One of a request's maps with an entry changed: the others are copied, though not their texts.
+fn map(a: &[Value], field: &str) -> usize {
+    entries(a, 0, field).saturating_mul(32)
+}
+
+/// A request's cookies, which are one header, taken apart.
+fn cookies(a: &[Value]) -> usize {
+    let header = a.first().and_then(|r| r.field("headers")).and_then(|h| h.field("cookie"));
+    header.and_then(|c| c.as_str()).map_or(0, str::len).saturating_mul(8)
+}
+
+/// A response's headers read or copied, names and values.
+fn headers(a: &[Value], field: &str) -> usize {
+    total(a.first().and_then(|r| r.field(field)).and_then(|h| h.as_list()).unwrap_or_default(), |h| made_texts(h).saturating_add(64))
+}
+
+/// All the headers that a response has for code to read.
+fn headers_read(a: &[Value]) -> usize {
+    headers(a, "headers").saturating_add(headers(a, crate::http::THEIRS))
+}
+
+/// The value of a header that code sets. In some the words are looked at too.
+fn header_value(name: &str, value: &str) -> usize {
+    let words = ["link", "content-type"].iter().any(|n| name.eq_ignore_ascii_case(n));
+    copied(value).saturating_add(value.len().saturating_mul(if words { 8 } else { 1 }))
+}
+
+/// A list of sites or origins, each taken apart as a URL.
+fn sites(v: Option<&Value>) -> usize {
+    total(v.and_then(|l| l.as_list()).unwrap_or_default(), |s| s.as_str().map_or(0, str::len).saturating_mul(8).saturating_add(512))
+}
+
+/// A text compared with `n` others, of which only those as long as it are read.
+pub(crate) const fn compared(s: &str, n: usize) -> usize {
+    n.saturating_mul(moved(s.len()).saturating_add(8))
+}
+
+/// The sites that `Layer.securityHeaders` lets frame a page, written out for each answer.
+pub(crate) fn framed_by(settings: &Value) -> usize {
+    sites(settings.field("frameAncestors"))
+}
+
+/// An answer's headers, as a layer that may add its own goes through them.
+pub(crate) fn headers_of(res: &Value) -> usize {
+    headers(std::slice::from_ref(res), "headers")
+}
+
+/// The routes of a router, each made anew, with what `more` says of each.
+fn routes(a: &[Value], i: usize, more: impl Fn(&Value) -> usize) -> usize {
+    let of = a.get(i).and_then(|r| r.field("routes")).and_then(|l| l.as_list()).unwrap_or_default();
+    total(of, |r| more(r).saturating_add(256))
+}
+
+/// A step put in front of the guards and layers that each route has.
+fn stepped(a: &[Value], i: usize) -> usize {
+    routes(a, i, |r| r.field("chain").and_then(|c| c.as_list()).map_or(0, |c| c.len().saturating_mul(32)))
+}
+
+/// A policy of `Router.cors`: its lists are read, and copied to each route.
+fn cors(v: &Value) -> usize {
+    sites(v.field("origins"))
+        .saturating_add(v.field("methods").map_or(0, made_texts))
+        .saturating_add(total(v.field("headers").and_then(|h| h.as_list()).unwrap_or_default(), |h| h.as_str().map_or(0, checked).saturating_add(64)))
 }
 
 /// The JSON a `Json.get` or `Json.at` took out of another, inside its `Some`.
@@ -239,8 +352,12 @@ pub(crate) fn of(name: &str) -> Cost {
         // ---------- texts ----------
         "++" => before(|a| joined(text(a, 0), text(a, 1))),
         "<" | "<=" | ">" | ">=" => before(|a| text(a, 0).len().min(text(a, 1).len()) / 4),
-        "Text.length" | "Text.trim" | "Text.substring" | "Text.contains" | "Text.upper" | "Text.lower" => before(|a| chars(text(a, 0))),
-        "Text.split" | "Text.chars" | "Text.codePoints" => both(|a| chars(text(a, 0)), made_pieces),
+        "Text.length" | "Text.substring" | "Text.upper" | "Text.lower" => before(|a| chars(text(a, 0))),
+        "Text.trim" => before(|a| chars(text(a, 0)).max(text(a, 0).len())),
+        // One longer than the text isn't in it.
+        "Text.contains" => before(|a| chars(text(a, 0)).saturating_add(sought(text(a, 1).len().min(text(a, 0).len())))),
+        "Text.split" => both(|a| chars(text(a, 0)).saturating_add(sought(text(a, 1).len())), made_pieces),
+        "Text.chars" | "Text.codePoints" => both(|a| chars(text(a, 0)), made_pieces),
         "Text.startsWith" => before(|a| {
             let (t, start) = (text(a, 0), text(a, 1));
             if t.starts_with(start) { chars(t) } else { moved(start.len()) }
@@ -277,80 +394,120 @@ pub(crate) fn of(name: &str) -> Cost {
             items(parts.len()).saturating_add(moved(parts.iter().map(|p| if let Value::Bytes(b) = p { b.len() } else { 0 }).sum()))
         }),
         "Bytes.fromList" => before(|a| len(a, 0).saturating_mul(2)),
-        "Bytes.toList" | "Bytes.hex" => before(|a| bytes(a, 0).saturating_mul(4)),
-        "Bytes.base64" | "Bytes.find" => before(|a| bytes(a, 0)),
+        "Bytes.toList" => before(|a| bytes(a, 0).saturating_mul(16)),
+        "Bytes.hex" => before(|a| bytes(a, 0).saturating_mul(4)),
+        "Bytes.base64" => before(|a| bytes(a, 0)),
+        "Bytes.find" => before(|a| bytes(a, 0).saturating_add(sought(bytes(a, 1)))),
         "Bytes.fromBase64" => before(|a| text(a, 0).len().saturating_mul(8)),
 
         // ---------- JSON ----------
         "Json.parse" => before(|a| text(a, 0).len().saturating_mul(8)),
-        "Json.encode" | "Json.from" | "Json.canonical" => before(|a| written(arg(a, 0))),
-        "Response.json" | "Request.withJson" | "Field.cell" => before(|a| written(arg(a, 1))),
+        "Json.encode" => both(|a| written(arg(a, 0)), made),
+        "Json.canonical" => both(|a| digested(arg(a, 0)), made),
+        "Json.from" => before(|a| written(arg(a, 0))),
+        "Field.cell" => before(|a| written(arg(a, 1))),
+        "Response.json" => both(|a| written(arg(a, 1)), made_body),
+        "Request.withJson" => both(|a| written(arg(a, 1)).saturating_add(map(a, "headers")), made_body),
         "Hash.of" => before(|a| digested(arg(a, 0))),
         "Island.of" => before(|a| written(arg(a, 3)).saturating_mul(2)),
-        "Hash.matches" | "Derived.of" => before(|a| digested(arg(a, 1))),
-        "Json.without" | "Json.list" => before(|a| cloned(arg(a, 0))),
-        "Json.object" => before(|a| cloned(arg(a, 0)).saturating_add(cloned(arg(a, 1)))),
+        "Hash.matches" => before(|a| digested(arg(a, 1)).saturating_add(copied(text(a, 0)))),
+        "Derived.of" => before(|a| digested(arg(a, 1))),
+        "Json.without" => before(|a| cloned(arg(a, 0)).saturating_add(text(a, 1).len())),
+        "Json.list" => before(|a| cloned(arg(a, 0))),
+        "Json.object" => before(|a| written(arg(a, 0)).saturating_add(cloned(arg(a, 1)))),
         // They copy the part they answer with.
-        "Json.get" | "Json.at" => after(taken),
-        "Json.keys" => after(|v| v.as_list().map_or(0, |l| l.len().saturating_mul(32))),
-        "Json.text" => after(taken),
+        "Json.get" => both(|a| text(a, 1).len(), taken),
+        "Json.at" => after(taken),
+        "Json.keys" => after(made_texts),
+        "Json.text" => after(inside),
 
         // ---------- HTML ----------
-        "Html.el" => before(|a| (len(a, 1).saturating_mul(2)).saturating_add(len(a, 2)).saturating_mul(32)),
+        "Html.el" => before(|a| {
+            let parts = (len(a, 1).saturating_mul(2)).saturating_add(len(a, 2)).saturating_mul(32);
+            parts.saturating_add(checked(text(a, 0)))
+        }),
+        // What writes the value as text pays for that itself. A URL is looked at too, and so are the
+        // words of `rel` and `as`.
+        "Html.attr" => before(|a| {
+            let value = match a.get(1) {
+                Some(Value::Ctor(c)) => c.a.first().and_then(|v| v.as_str()).unwrap_or_default(),
+                _ => text(a, 1),
+            };
+            let read = crate::html::URL_ATTRS.iter().chain(&["rel", "as"]).any(|n| text(a, 0).eq_ignore_ascii_case(n));
+            checked(text(a, 0)).saturating_add(if read { checked(value) } else { copied(value) })
+        }),
         "Html.fragment" => before(|a| len(a, 0).saturating_mul(32)),
         "Html.on" | "Html.onText" => before(|a| copied(text(a, 0))),
         "Html.render" => both(|a| rendered(arg(a, 0)), made),
         "Response.html" => before(|a| rendered(arg(a, 1)).saturating_mul(2)),
+        "Live.app" | "Live.appWith" => before(|a| copied(text(a, 0))),
 
         // ---------- requests and responses ----------
-        "Request.new" => before(|a| (text(a, 1).len().saturating_mul(16)).saturating_add(copied(text(a, 2)))),
-        "Request.get" | "Request.post" | "Request.put" | "Request.patch" | "Request.delete" | "Request.head" | "Origin.parse" => {
-            before(|a| text(a, 0).len().saturating_mul(16))
-        }
+        "Request.new" => before(|a| copied(text(a, 0)).saturating_mul(2).saturating_add(url(text(a, 1))).saturating_add(copied(text(a, 2)))),
+        "Request.get" | "Request.post" | "Request.put" | "Request.patch" | "Request.delete" | "Request.head" => before(|a| url(text(a, 0))),
+        "Origin.parse" => before(|a| text(a, 0).len().saturating_mul(16)),
         "Request.withBody" => before(|a| copied(text(a, 1))),
-        "Request.withHeader" | "Request.withoutHeader" => before(|a| (entries(a, 0, "headers").saturating_mul(16)).saturating_add(copied(text(a, 2)))),
-        "Request.withParam" => before(|a| (entries(a, 0, "params").saturating_mul(16)).saturating_add(copied(text(a, 2)))),
+        "Request.withHeader" => before(|a| map(a, "headers").saturating_add(checked(text(a, 1))).saturating_add(header_value(text(a, 1), text(a, 2)))),
+        "Request.withoutHeader" => before(|a| map(a, "headers").saturating_add(copied(text(a, 1)))),
+        "Request.withParam" => before(|a| map(a, "params").saturating_add(copied(text(a, 1))).saturating_add(copied(text(a, 2)))),
         "Request.withQuery" => before(|a| {
-            (entries(a, 0, "query").saturating_add(entries(a, 0, "queryAll").saturating_mul(4))).saturating_mul(16).saturating_add(copied(text(a, 2)))
+            let all = entries(a, 0, "queryAll").saturating_mul(64).saturating_add(moved(spelled(a, "queryAll")));
+            map(a, "query").saturating_add(all).saturating_add(copied(text(a, 1))).saturating_add(copied(text(a, 2)))
         }),
-        "Request.withFormField" => before(|a| (body(a, 0).saturating_mul(4)).saturating_add(text(a, 2).len().saturating_mul(8))),
-        "Request.withFile" => before(|a| (text(a, 4).len().saturating_mul(4)).saturating_add(items(entries(a, 0, "files")))),
-        "Request.withCookie" | "Request.withoutCookie" | "Request.cookie" => before(|a| {
-            let cookies = a.first().and_then(|r| r.field("headers")).and_then(|h| h.field("cookie")).and_then(|c| c.as_str()).map_or(0, str::len);
-            (cookies.saturating_mul(8)).saturating_add(copied(text(a, 2)))
+        "Request.withFormField" => before(|a| {
+            let field = (text(a, 1).len().saturating_add(text(a, 2).len())).saturating_mul(8);
+            map(a, "headers").saturating_add(body(a, 0).saturating_mul(4)).saturating_add(field)
         }),
+        "Request.withFile" => before(|a| {
+            let said = (1..4).map(|i| copied(text(a, i))).fold(0, usize::saturating_add);
+            map(a, "files").saturating_add(text(a, 4).len().saturating_mul(4)).saturating_add(said)
+        }),
+        "Request.cookie" => before(|a| cookies(a).saturating_add(moved(text(a, 1).len()))),
+        "Request.withCookie" | "Request.withoutCookie" => {
+            before(|a| map(a, "headers").saturating_add(cookies(a)).saturating_add(copied(text(a, 1))).saturating_add(copied(text(a, 2))))
+        }
         "Request.bodyBytes" | "Response.bodyBytes" => before(|a| moved(body(a, 0))),
         "Request.json" | "Request.decode" | "Response.decode" => before(|a| body(a, 0).saturating_mul(8)),
-        "Request.form" => before(|a| (entries(a, 0, "form").saturating_mul(64)).saturating_add(body(a, 0).saturating_mul(8))),
-        "Request.files" | "Request.file" | "Request.fileBytes" => before(|a| entries(a, 0, "files").saturating_mul(256)),
-        "Request.param" | "Request.query" | "Request.header" | "Request.need" | "Request.withClientIp" | "Request.withBytes" => before(|a| copied(text(a, 1))),
+        "Request.form" => before(|a| {
+            let form = entries(a, 0, "form").saturating_mul(64).saturating_add(moved(spelled(a, "form")));
+            form.saturating_add(body(a, 0).saturating_mul(8)).saturating_add(moved(text(a, 1).len()))
+        }),
+        "Request.files" | "Request.file" | "Request.fileBytes" => {
+            before(|a| entries(a, 0, "files").saturating_mul(256).saturating_add(moved(text(a, 1).len())))
+        }
+        "Request.param" | "Request.query" | "Request.header" | "Request.need" | "Request.withClientIp" => before(|a| copied(text(a, 1))),
+        "Request.withBytes" => before(|a| map(a, "headers").saturating_add(header_value("", text(a, 1)))),
         "Request.bearer" => after(inside),
-        "Request.headerNames" => before(|a| entries(a, 0, "headers").saturating_mul(32)),
-        "Request.queryAll" => before(|a| entries(a, 0, "queryAll").saturating_mul(64)),
-        "Request.decodeQuery" => before(|a| entries(a, 0, "query").saturating_mul(128)),
+        "Request.headerNames" => after(made_texts),
+        "Request.queryAll" => {
+            before(|a| (entries(a, 0, "queryAll").saturating_mul(64)).saturating_add(moved(spelled(a, "queryAll"))).saturating_add(moved(text(a, 1).len())))
+        }
+        "Request.decodeQuery" => before(|a| entries(a, 0, "query").saturating_mul(128).saturating_add(spelled(a, "query"))),
         "Response.ok"
         | "Response.created"
-        | "Response.badRequest"
-        | "Response.unauthorized"
-        | "Response.forbidden"
-        | "Response.notFound"
-        | "Response.conflict"
-        | "Response.redirect"
         | "HttpError.badRequest"
         | "HttpError.unauthorized"
         | "HttpError.forbidden"
         | "HttpError.notFound"
         | "HttpError.conflict" => before(|a| copied(text(a, 0))),
-        "Response.text" | "Response.error" | "HttpError.new" | "Response.redirectWith" | "Response.bytes" | "Response.stream" => before(|a| copied(text(a, 1))),
+        "Response.text" | "HttpError.new" => before(|a| copied(text(a, 1))),
+        // The message is written as JSON.
+        "Response.badRequest" | "Response.unauthorized" | "Response.forbidden" | "Response.notFound" | "Response.conflict" => {
+            before(|a| text(a, 0).len().saturating_mul(2).saturating_add(copied(text(a, 0))))
+        }
+        "Response.error" => before(|a| text(a, 1).len().saturating_mul(2).saturating_add(copied(text(a, 1)))),
         "Response.fromError" => before(|a| written(arg(a, 0))),
-        "Response.withHeader"
-        | "Response.withCookie"
-        | "Response.withCookieFor"
-        | "Response.withCookieOpts"
-        | "Response.expireCookie"
-        | "Response.withoutCookie" => before(|a| (entries(a, 0, "headers").saturating_mul(128)).saturating_add(copied(text(a, 2)))),
-        "Response.headerNames" => before(|a| headers_read(a).saturating_mul(128)),
-        "Response.header" | "Response.headerValues" => before(|a| headers_read(a).saturating_mul(32)),
+        "Response.redirect" => before(|a| header_value("location", text(a, 0))),
+        "Response.redirectWith" => before(|a| header_value("location", text(a, 1))),
+        "Response.bytes" | "Response.stream" | "Response.file" => before(|a| header_value("content-type", text(a, 1))),
+        "Response.withHeader" => before(|a| headers(a, "headers").saturating_add(checked(text(a, 1))).saturating_add(header_value(text(a, 1), text(a, 2)))),
+        "Response.withCookie" | "Response.withCookieFor" | "Response.withCookieOpts" | "Response.expireCookie" => {
+            before(|a| headers(a, "headers").saturating_add(checked(text(a, 1))).saturating_add(checked(text(a, 2))))
+        }
+        "Response.withoutCookie" => before(|a| headers(a, "headers").saturating_add(moved(text(a, 1).len()))),
+        "Response.headerNames" => both(headers_read, made_texts),
+        "Response.header" => before(|a| headers_read(a).saturating_add(copied(text(a, 1)))),
+        "Response.headerValues" => both(|a| headers_read(a).saturating_add(copied(text(a, 1))), made_texts),
         "EventDecoder.feed" => before(|a| {
             let kept = a.first().map_or(0, |d| {
                 let pending = if let Some(Value::Bytes(b)) = d.field("pending") { b.len() } else { 0 };
@@ -360,31 +517,57 @@ pub(crate) fn of(name: &str) -> Cost {
         }),
 
         // ---------- routers ----------
-        "Route.get" | "Route.post" | "Route.put" | "Route.patch" | "Route.delete" | "Route.any" => before(|a| text(a, 0).len().saturating_mul(4)),
-        "Layer.sameOrigin" => before(|a| len(a, 0).saturating_mul(512)),
-        "Layer.requireHeader" => before(|a| copied(text(a, 0)) + copied(text(a, 1))),
-        "Router.nest" | "Route.with" => before(|a| entries(a, 1, "routes").saturating_mul(256)),
-        "Router.layer" | "Router.limit" | "Router.cors" | "Router.images" | "Router.fallback" => before(|a| entries(a, 0, "routes").saturating_mul(256)),
-        "Router.merge" => before(|a| (entries(a, 0, "routes") + entries(a, 1, "routes")).saturating_mul(16)),
-        "Router.routes" | "Router.all" => after(|v| match v.field("routes") {
-            Some(Value::List(l)) => l.len().saturating_mul(16),
-            _ => 0,
+        "Route.get" | "Route.post" | "Route.put" | "Route.patch" | "Route.delete" | "Route.any" => before(|a| checked(text(a, 0))),
+        "Layer.sameOrigin" => before(|a| sites(a.first())),
+        "Layer.requireHeader" => before(|a| checked(text(a, 0)).saturating_add(copied(text(a, 1)))),
+        "Layer.securityHeaders" => before(|a| sites(arg(a, 0).field("frameAncestors"))),
+        "Router.nest" => before(|a| {
+            let prefix = text(a, 0);
+            let joined = |r: &Value| copied(prefix).saturating_add(r.field("pattern").map_or(0, made));
+            prefix.len().saturating_mul(8).saturating_add(routes(a, 1, joined))
         }),
+        "Route.with" => before(|a| stepped(a, 1)),
+        "Router.layer" => before(|a| stepped(a, 0)),
+        // It puts the routes together as a promote does, and then looks for the one to run.
+        "Router.handle" => before(|a| stepped(a, 0).saturating_mul(4)),
+        "Router.limit" | "Router.fallback" => before(|a| routes(a, 0, |_| 0)),
+        "Router.cors" => before(|a| cors(arg(a, 1)).saturating_add(routes(a, 0, |_| 0))),
+        // Each route has a list of its own, with those that a router inside named.
+        "Router.images" => before(|a| {
+            let named = made_texts(arg(a, 1));
+            sites(a.get(1)).saturating_add(routes(a, 0, |r| r.field("images").map_or(0, made_texts).saturating_add(named).saturating_mul(2)))
+        }),
+        "Router.merge" => before(|a| (entries(a, 0, "routes") + entries(a, 1, "routes")).saturating_mul(64)),
+        "Router.routes" | "Router.all" => both(
+            |a| len(a, 0).saturating_mul(32),
+            |v| match v.field("routes") {
+                Some(Value::List(l)) => l.len().saturating_mul(64),
+                _ => 0,
+            },
+        ),
+
+        // ---------- the path to a field ----------
+        "Field.get" | "Field.set" | "Field.update" | "Field.attach" => before(|a| items(len(a, 0))),
 
         // ---------- secrets and signatures ----------
-        "Auth.basic" | "Auth.header" | "Auth.query" => before(|a| copied(text(a, 0))),
-        "Secret.equals" => before(|a| text(a, 1).len() / 4),
-        "Secret.pick" => before(|a| match a.first() {
-            Some(Value::Secret(s)) => s.as_str().map_or(0, str::len).saturating_mul(8),
-            _ => 0,
-        }),
-        "Signing.publicKey" => before(|_| 2 * SIGNATURE),
+        "Auth.basic" | "Auth.query" => before(|a| copied(text(a, 0))),
+        "Auth.header" => before(|a| checked(text(a, 0))),
+        "Secret.equals" => before(|a| hidden(a, 0).len().saturating_add(text(a, 1).len()) / 4),
+        "Secret.pick" => before(|a| hidden(a, 0).len().saturating_mul(8).saturating_add(text(a, 1).len())),
+        "Signing.publicKey" => before(|a| (2 * SIGNATURE).saturating_add(checked(hidden(a, 0)))),
         // A hybrid key signs and checks twice, over the message each time.
-        "Signing.sign" => before(|a| (4 * SIGNATURE).saturating_add(hashed(bytes(a, 1)).saturating_mul(8))),
-        "Signing.verify" => before(|a| (2 * SIGNATURE).saturating_add(hashed(bytes(a, 1)).saturating_mul(8))),
-        "Signing.sshsig" | "Sshsig.verify" => before(|a| {
-            let armored = text(a, 0).len().saturating_mul(8);
-            SIGNATURE.saturating_add(armored).saturating_add(hashed(bytes(a, 1)).saturating_mul(4))
+        "Signing.sign" => before(|a| (4 * SIGNATURE).saturating_add(checked(hidden(a, 0))).saturating_add(hashed(bytes(a, 1)).saturating_mul(8))),
+        "Signing.verify" => before(|a| {
+            let read = checked(text(a, 0)).saturating_add(checked(text(a, 2)));
+            (2 * SIGNATURE).saturating_add(read).saturating_add(hashed(bytes(a, 1)).saturating_mul(8))
+        }),
+        "Signing.sshsig" => before(|a| {
+            let read = checked(hidden(a, 0)).saturating_add(checked(text(a, 2)));
+            SIGNATURE.saturating_add(read).saturating_add(hashed(bytes(a, 1)).saturating_mul(4))
+        }),
+        "Sshsig.verify" => before(|a| {
+            let read = text(a, 0).len().saturating_mul(8).saturating_add(checked(text(a, 2))).saturating_add(checked(text(a, 3)));
+            SIGNATURE.saturating_add(read).saturating_add(hashed(bytes(a, 1)).saturating_mul(4))
         }),
         "Trust.verify" => before(|a| trust_log(a, 0)),
         "Trust.checkSig" => before(|a| {
@@ -397,11 +580,11 @@ pub(crate) fn of(name: &str) -> Cost {
         }),
         "Records.keyPath" | "Records.hash" => before(|a| digested(arg(a, 0)).saturating_mul(2)),
         // Effects the run does itself, with a secret it may not see.
-        "Secrets.hmac" => before(|a| hashed(bytes(a, 2)).saturating_add(crate::crypto::work_of_recipes(arg(a, 1)))),
+        "Secrets.hmac" => before(crate::crypto::work_of_hmac),
         "Secrets.deriveHmac" => before(crate::crypto::work_of_derive),
         "Image.crop" => before(crate::images::work_of_crop),
         "Image.resize@1" => before(crate::images::work_of_resize),
-        "Secrets.hmacSha256" | "Secrets.matches" => before(|a| hashed(text(a, 1).len())),
+        "Secrets.hmacSha256" | "Secrets.matches" => before(|a| hashed(hidden(a, 0).len().saturating_add(text(a, 1).len()))),
         _ => Cost::default(),
     }
 }
@@ -420,22 +603,21 @@ mod tests {
         Bytes.size Bytes.get Bytes.readInt Bytes.readUint
         Json.int Json.bool Json.isNull
         Html.text Html.page Html.map Html.static
-        Live.app Live.appWith Sub.topic Sub.every Sub.task
+        Sub.topic Sub.every Sub.task
         Request.method Request.path Request.body Request.clientIp Request.id Request.withTimeout Request.withAuth
-        Response.status Response.body Response.isOk Response.file Response.events Response.namedEvents
+        Response.status Response.body Response.isOk Response.events Response.namedEvents
         Response.socket Response.binarySocket Response.socketWith Response.binarySocketWith
-        Auth.bearer Layer.requestId Layer.securityHeaders
-        Field.get Field.set Field.update Field.path Field.values Field.attach Table.ref
+        Auth.bearer Field.path Field.values Table.ref
         Asset.url Asset.size Asset.mediaType Asset.sha256 Asset.width Asset.height Asset.fromFile
         Derived.key Derived.url Image.width Image.height";
 
     /// They charge as they go.
     const COUNTING: &str = "
         == != List.sort List.contains List.dedup List.max List.min
-        Text.of Html.of Html.attr Json.decode Field.attributes
+        Text.of Html.of Json.decode Field.attributes
         Task.all Task.map Task.mapUpTo Task.race
         Crypto.hash Crypto.hmac Crypto.verify Crypto.checkKey Crypto.equal Crypto.pbkdf2
-        Layer.etag";
+        Layer.etag Layer.requestId";
 
     /// Whether a value of this type can be of any size.
     fn any_size(t: &Type) -> bool {

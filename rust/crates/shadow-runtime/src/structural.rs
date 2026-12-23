@@ -1,7 +1,7 @@
 //! Structural (derived) Show, Eq, Order, Hash, Encode, Decode, Render, AttributeValue and Form
 //! dictionaries: they walk a value by its type, and take steps for what they visit (cost.rs).
 
-use crate::cost::{STEP, written};
+use crate::cost::{STEP, chars, written};
 use crate::eval::{MAX_ENCODED, MAX_TEXT, R, Runtime, Shape, deeper, encodable, fail, sized, text_too_long, type_tag};
 use crate::html::html;
 use crate::value::*;
@@ -908,11 +908,19 @@ impl S<'_> {
         Ok(out)
     }
 
+    /// What didn't fit. A text is written out and counted for that, however little of it is shown.
+    fn found(&self, j: &serde_json::Value) -> R<String> {
+        if let serde_json::Value::String(t) = j {
+            self.pay(chars(t).saturating_add(t.len().saturating_mul(2)))?;
+        }
+        Ok(found(j))
+    }
+
     /// The same as `part`, but that `j` itself doesn't fit is the `Err`.
     fn fits(&self, j: &serde_json::Value, t: &Type, at: At, wrong: &mut Vec<String>) -> R<Result<Value, String>> {
         use serde_json::Value as J;
         self.pay(STEP)?;
-        let expected = |what: &str| Ok(Err(format!("expected {what}, found {}", found(j))));
+        let expected = |what: &str| Ok(Err(format!("expected {what}, found {}", self.found(j)?)));
         Ok(Ok(match t {
             // Its messages name the place from here.
             Type::Param { i } => {
@@ -1013,7 +1021,7 @@ impl S<'_> {
                         None | Some(J::Null) => &empty,
                         Some(J::Array(xs)) => xs,
                         Some(other) => {
-                            wrong.push(inside.says(&format!("expected a list, found {}", found(other))));
+                            wrong.push(inside.says(&format!("expected a list, found {}", self.found(other)?)));
                             return Ok(Ok(Value::Unit));
                         }
                     };

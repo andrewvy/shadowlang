@@ -8,6 +8,7 @@ mod columns;
 mod common;
 mod compile_bench;
 mod constants;
+mod cost_of_arguments;
 mod costs;
 mod crypto_builtins;
 mod deep_values;
