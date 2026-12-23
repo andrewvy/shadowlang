@@ -60,6 +60,16 @@ const pages = {
 const el = (tag, at, ...c) => [tag, Object.entries(at), c];
 const app = { t: "full", v: 1, c: ["hi", el("input", { id: "i", value: "a", "live-on": "input:3 keydown:4 focus:5" }), el("p", { id: "p" }, "one", el("b", { "live-on": "click:7" }, "two")), el("form", { "live-on": "submit:9" }, el("input", { name: "x", value: "1" }), el("button", { id: "sb", name: "by", value: "q" }, "send")), el("input", { type: "checkbox", id: "c", checked: "", "live-on": "change:11" }), el("textarea", { id: "ta", "live-on": "input:12", "live-debounce": "60" }, "text"), el("a", { id: "a", href: "/x", "live-on": "click:13" }, "link"), el("select", {}, el("option", {}, "1"), el("option", { selected: "" }, "2")), el("script", {}, "document.title = 'ran'"), el("a", { href: "javascript:alert(1)", onclick: "alert(1)" }, "bad")] };
 
+// A view with one of each field. `at` is the number of its first event, and what the model has is in the attributes.
+const order = ({ name = "", why = "", size, gift, color, rows = ["1", "2"], title = "Order", at = 1 }) => [
+  el("h1", {}, title), el("svg", { viewbox: "0 0 10 10", width: "20" }, el("circle", { r: "4" })), el("label", {}, "Name ", el("input", { name: "name", value: name, "live-on": `input:${at}` })),
+  el("textarea", { name: "why", "live-on": `change:${at + 1}` }, ...(why ? [why] : [])), el("select", { name: "size", "live-on": `change:${at + 2}` }, ...["S", "M", "L"].map(x => el("option", x === size ? { selected: "" } : {}, x))),
+  el("label", {}, el("input", { type: "checkbox", id: "gift", ...(gift && { checked: "" }), "live-on": `click:${at + 3}` }), "Gift"), ...["red", "blue"].map((x, i) => el("input", { type: "radio", name: "color", id: x, value: x, ...(x === color && { checked: "" }), "live-on": `change:${at + 4 + i}` })),
+  el("details", {}, el("summary", { id: "more" }, "More"), "text"), el("ul", {}, ...rows.map(x => el("li", { key: x }, el("input", { name: "row" })))), el("button", { id: "ok", "live-on": `click:${at + 6}` }, "Order"),
+];
+const html = n => typeof n === "string" ? n : `<${n[0]}${n[1].filter(([k]) => k !== "live-on").map(([k, v]) => ` ${k}="${v}"`).join("")}>${n[2].map(html).join("")}${n[0] === "input" ? "" : `</${n[0]}>`}`;
+pages["/order-page"] = `<main live-app>${order({}).map(html).join("")}</main>`;
+
 // Letters that follow each other at once, whatever the machine is doing meanwhile.
 const burst = t => { for (const c of t) { const f = document.activeElement; f.value += c; f.dispatchEvent(new InputEvent("input", { bubbles: true })); } };
 
@@ -129,6 +139,21 @@ const visits = {
     await tell("children", { t: "patch", from: 3, v: 4, ops: [["k", [2], [3, 0, el("u", {}, "new"), 1]], ["x", [2], 3], ["r", [0], el("h1", {}, "title")], ["a", [2], "title", null]] }); await tell("text", { t: "patch", from: 4, v: 5, ops: [["t", [5, 0], "from the server"]] });
     await tell("a patch for another version", { t: "patch", from: 9, v: 10, ops: [] }); await tell("a patch that doesn't fit", { t: "patch", from: 5, v: 6, ops: [["t", [2], "x"]] }); await tell("all of it again", { t: "full", v: 7, c: ["x"] }); await tell("an error", { t: "error", text: "oh no" });
     await step("hang up", () => { x.sockets.at(-1).destroy(); }); await tell("reload", { t: "reload" });
+  },
+  // A connection that is lost, with what the reader does before it is there, while it is gone, and after that.
+  async lost({ p, step, go, x }) {
+    const tell = (name, o) => step(name, () => x.tell(o)), hangUp = () => step("hang up", () => { x.sockets.at(-1).destroy(); }), full = (v, ack, o, k) => ({ t: "full", v, ack, ...(k && { k }), c: order(o) });
+    await go("/order-page"); await step("type before the view is there", async () => { await p.click("[name=name]"); await p.type("ad"); });
+    await tell("the view is there", full(1, 0, {}, "one")); await tell("it heard that", { t: "patch", from: 1, v: 2, ack: 1, ops: [["a", [2, 1], "value", "ad"]] });
+    await step("open something", () => p.click("#more")); await step("pick", async () => { await p.click("#gift"); await p.click("#blue"); await p.run(() => { const s = document.querySelector("select"); s.value = "M"; s.dispatchEvent(new Event("input", { bubbles: true })); s.dispatchEvent(new Event("change", { bubbles: true })); }); });
+    await step("type in a row", async () => { await p.click("li:last-child input"); await p.type("ro"); }); await tell("the rows move", { t: "patch", from: 2, v: 3, ack: 4, ops: [["k", [9], [["li", [["key", "3"]], [el("input", { name: "row" })]], 1, 0]]] });
+    await tell("all of it, the same view", full(4, 4, { name: "ad", gift: true, color: "blue", size: "M", rows: ["4", "3", "2"], title: "Order now" }));
+    await step("type a moment before it is gone", async () => { await p.click("[name=name]"); await p.type("a"); }); await hangUp();
+    await step("type meanwhile", () => p.type(" l")); await step("press meanwhile", async () => { await p.click("#ok"); await p.click("#ok"); }); await step("write meanwhile", async () => { await p.click("textarea"); await p.type("why"); await p.click("#ok"); });
+    await tell("it is back, and has heard the first letter", { t: "back", ack: 5 }); await tell("what came meanwhile", { t: "patch", from: 4, v: 5, ack: 5, ops: [["a", [2, 1], "value", "ada"], ["t", [0, 0], "Order again"]] }); await tell("and what it makes of the rest", { t: "patch", from: 5, v: 6, ack: 10, ops: [["a", [2, 1], "value", "ada l"], ["t", [0, 0], "Ordered"]] });
+    await step("no sign of life", () => p.run(() => tick())); await step("type", async () => { await p.click("[name=name]"); await p.type("o"); });
+    await tell("it is another view now", full(1, 0, { at: 21, color: "red", rows: ["2", "5"] }, "two")); await tell("it heard that", { t: "patch", from: 1, v: 2, ack: 16, ops: [["a", [2, 1], "value", "ada lo"]] });
+    await hangUp(); await tell("a view that asks something else", { t: "full", v: 1, ack: 0, k: "three", c: [el("h1", {}, "Hello"), el("label", {}, "Your name ", el("input", { name: "name", value: "", "live-on": "input:1" })), el("textarea", { name: "why", "live-on": "input:2" }), el("textarea", { name: "why", "live-on": "input:3" })] });
   },
 };
 

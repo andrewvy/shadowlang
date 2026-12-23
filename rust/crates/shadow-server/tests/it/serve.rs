@@ -237,6 +237,10 @@ async fn answers_as_recorded() {
         }
     }
     let _ = ws.close(None).await;
+    // The recorded server gave a view no key.
+    let key = Regex::new(r#""k":"[0-9a-f]{32}","#).unwrap();
+    assert!(key.is_match(&live[0]), "{}", live[0]);
+    live[0] = key.replace(&live[0], "").into_owned();
     let want_live: Vec<String> = c["live"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
     for (i, (g, w)) in live.iter().zip(&want_live).enumerate() {
         if g != w {

@@ -62,8 +62,9 @@ const Page_ask = r => later((done, id) => {
 });
 const Page_follow = u => { const id = ++latest, s = new EventSource(u); jobs.set(id, s); s.onmessage = e => send('heard', { id, key: 'message', detail: plain(e.lastEventId) }); return id; };
 const Page_hear = (id, topic) => jobs.get(id).addEventListener(topic, e => send('heard', { id, key: topic, detail: plain(e.lastEventId) }));
-const Page_dial = u => { const id = ++latest, s = new WebSocket(u); jobs.set(id, s); s.onopen = () => send('opened', { id }); s.onmessage = e => send('told', { id, detail: plain(e.data) }); s.onclose = () => { jobs.delete(id); send('closed', { id }); }; return id; };
-const Page_tell = (id, t) => { const s = jobs.get(id); if (s?.readyState === 1) s.send(t); };
+// 4000 says that this page comes back. After any other goodbye the server forgets the view.
+const Page_dial = u => { const id = ++latest, s = new WebSocket(u); jobs.set(id, Object.assign(() => s.close(4000), { s })); s.onopen = () => send('opened', { id }); s.onmessage = e => send('told', { id, detail: plain(e.data) }); s.onclose = () => { jobs.delete(id); send('closed', { id }); }; return id; };
+const Page_tell = (id, t) => { const s = jobs.get(id)?.s; if (s?.readyState === 1) s.send(t); };
 
 // ---------- the page ----------
 // A property that `Page` may read or change. The name of any other is an error.
@@ -77,6 +78,7 @@ const Page_near = (n, k) => at(n, k, /^(parentElement|firstChild|firstElementChi
 const Page_all = (n, k) => [...at(n, k, /^(children|childNodes|elements|options)$/) ?? []];
 const Page_active = () => doc.activeElement;
 const Page_same = (a, b) => a === b;
+const Page_equal = (a, b) => real(a).isEqualNode(b);
 const Page_holds = (a, b) => real(a).contains(b);
 const Page_attr = (n, k) => orNone(real(n).getAttribute?.(k));
 const Page_attrs = n => [...real(n).attributes].map(x => ({ name: x.name, value: plain(x.value) }));

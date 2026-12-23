@@ -89,7 +89,7 @@ const site = (pages, answers, script) => new Promise(ready => {
   server.on("upgrade", (q, s) => {
     s.write(`HTTP/1.1 101 x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${crypto.createHash("sha1").update(q.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64")}\r\n\r\n`);
     sockets.push(s); asked.push("socket " + q.headers.host.replace(/^localhost:\d+|:\d+$/, "") + q.url); let got = Buffer.alloc(0);
-    s.on("error", () => { }); s.on("data", d => { got = Buffer.concat([got, d]); while (got.length > 6) { let n = got[1] & 127, at = 2; if (n === 126) { n = got.readUInt16BE(2); at = 4; } if (got.length < at + 4 + n) break; const text = Buffer.from(got.subarray(at + 4, at + 4 + n)).map((b, i) => b ^ got[at + i % 4]); if ((got[0] & 15) === 1) asked.push("sent " + text); got = got.subarray(at + 4 + n); } });
+    s.on("error", () => { }); s.on("data", d => { got = Buffer.concat([got, d]); while (got.length > 6) { let n = got[1] & 127, at = 2; if (n === 126) { n = got.readUInt16BE(2); at = 4; } if (got.length < at + 4 + n) break; const text = Buffer.from(got.subarray(at + 4, at + 4 + n)).map((b, i) => b ^ got[at + i % 4]); if ((got[0] & 15) === 1) asked.push("sent " + text); else if ((got[0] & 15) === 8 && n > 1 && text.readUInt16BE(0) >= 3000) asked.push("goodbye " + text.readUInt16BE(0)); got = got.subarray(at + 4 + n); } });
   });
   x.tell = message => { const b = Buffer.from(JSON.stringify(message)); sockets.at(-1).write(Buffer.concat([b.length < 126 ? Buffer.from([129, b.length]) : Buffer.from([129, 126, b.length >> 8, b.length & 255]), b])); };
   x.close = () => { sockets.forEach(s => s.destroy()); server.closeAllConnections(); server.close(); };
