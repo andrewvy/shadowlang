@@ -725,6 +725,8 @@ impl Linter<'_> {
                 if let ExprKind::Call { f, args, .. } = &body.k {
                     let callee_ok = match &f.k {
                         ExprKind::Ref { .. } | ExprKind::BRef { .. } => true,
+                        // That is how `"${x}"` is stored.
+                        ExprKind::Builtin { name, .. } if name == "Text.of" => false,
                         ExprKind::Builtin { name, .. } => {
                             let mut cs = name.chars();
                             cs.next().is_some_and(|c| c.is_ascii_uppercase()) && {
