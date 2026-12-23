@@ -6,6 +6,7 @@ use crate::grown::{Rename, Renamed, grown_edges, renamed, renames_missing};
 use crate::handlers::FrozenDefs;
 use crate::rules::{Is, OnDelete, Rule, To, listed, rules_of};
 use crate::tables::{Edge, find_path, row_tag, table_edges_in};
+use crate::turns::Turns;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use shadow_codebase::{Codebase, NsMap, TableNames, libs_of};
@@ -150,8 +151,14 @@ async fn rules_in(cb: &Codebase, with_rules: Vec<String>) -> Result<HashMap<Stri
         return Ok(HashMap::new());
     }
     let defs: Arc<dyn Defs> = FrozenDefs::of(cb);
-    let read = move || with_rules.into_iter().map(|h| (h.clone(), rules_of(&defs, &h).map_err(|e| e.message()))).collect();
-    tokio::task::spawn_blocking(read).await.map_err(|e| Box::new(ShadowError::simple("internal", e.to_string())))
+    let mut turns = Turns::default();
+    let mut out = HashMap::with_capacity(with_rules.len());
+    for h in with_rules {
+        let (defs, table) = (defs.clone(), h.clone());
+        let rules = turns.run(move || rules_of(&defs, &table).map_err(|e| e.message())).await;
+        out.insert(h, rules.map_err(|e| Box::new(ShadowError::simple("internal", e)))?);
+    }
+    Ok(out)
 }
 
 /// No rules for a table without any, and for one with some that this version can't read.

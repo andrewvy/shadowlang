@@ -6,6 +6,9 @@ use shadow_codebase::{Codebase, EditRequest, NsMap};
 use shadow_deploy::env::PromoteOptions;
 use shadow_deploy::records::{EnvConfig, Evidence, PendingRequest, Policy, TestResult};
 use shadow_deploy::requests::{self, Checks, Opening};
+use shadow_runtime::turns::in_turn;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 const APP: &str = r#"
 fn page(): Text { "hi" }
@@ -67,6 +70,31 @@ async fn tests_that_had_no_time_run_when_they_are_asked_for_again() {
     assert_eq!(said(&r), [("oneIsOne", "had passed"), ("oneIsTwo", "failed")]);
     assert_eq!(said(&app.envs.kept_tests(&ns).await.unwrap().unwrap()), [("oneIsOne", "had passed"), ("oneIsTwo", "had failed")]);
     assert_eq!(app.blocked("prod").await, ["failing tests: oneIsTwo"]);
+}
+
+/// Others had their turns meanwhile, and the time is over when these get theirs.
+#[tokio::test]
+async fn tests_that_waited_for_their_turn_use_it() {
+    let mut app = app(APP).await;
+    let ns = version(&mut app.envs.cb, "main").await;
+    let (end, ends) = mpsc::channel::<()>();
+    let ends = Arc::new(Mutex::new(ends));
+    // More of them than run at once, so there is a line.
+    let others = futures::future::join_all((0..100).map(|_| {
+        let ends = ends.clone();
+        in_turn(move || ends.lock().unwrap().recv().is_err())
+    }));
+    app.envs.set_test_budget(Some(50));
+    let ours = async {
+        let r = app.envs.run_tests(&ns).await.unwrap();
+        assert_eq!(said(&r), [("oneIsOne", "passed"), ("oneIsTwo", "failed")]);
+    };
+    let ending = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(end);
+    };
+    let (others, ..) = tokio::join!(others, ours, ending);
+    assert!(others.into_iter().all(|r| r.unwrap()));
 }
 
 /// What an approver sees is worked out anew and compared with what was asked for. Without the time

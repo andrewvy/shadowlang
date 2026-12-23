@@ -110,6 +110,15 @@ pub(crate) fn cap(limit: usize) {
     }
 }
 
+/// How much memory this machine has, or its container may use, where the system says (Linux).
+pub fn of_machine() -> Option<u64> {
+    let read = |f: &str| std::fs::read_to_string(f).ok();
+    let kib = read("/proc/meminfo")?.lines().find_map(|l| l.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse::<u64>().ok())?;
+    let limit = read("/sys/fs/cgroup/memory.max").or_else(|| read("/sys/fs/cgroup/memory/memory.limit_in_bytes"));
+    let limit = limit.and_then(|l| l.trim().parse::<u64>().ok()).unwrap_or(u64::MAX);
+    Some(limit.min(kib << 10))
+}
+
 /// What the running code may still take.
 pub(crate) fn left() -> isize {
     LEFT.get()

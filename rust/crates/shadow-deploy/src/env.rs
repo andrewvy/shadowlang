@@ -46,6 +46,7 @@ use shadow_runtime::handlers::{FrozenDefs, TestHandler};
 use shadow_runtime::http::{ambiguous_routes, return_problem, route_signature_problem, type_tag_of};
 use shadow_runtime::schedule::split_key;
 use shadow_runtime::tablecheck::{CheckKind, Draft, check_tables, moved_tables};
+use shadow_runtime::turns::{Turns, in_turn};
 use shadow_runtime::value::Value as RtValue;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -1264,7 +1265,7 @@ impl Environments {
         }
         let defs = FrozenDefs::of(&self.cb);
         let h2 = h.clone();
-        let run = shadow_store::off_thread(move || {
+        let run = in_turn(move || {
             let handler = Arc::new(TestHandler::new(Some(defs.clone())));
             let rt = Runtime::new(defs, RuntimeOptions { handler, granted: Some(std::collections::HashSet::new()), fuel: Some(ROUTER_FUEL) });
             rt.call(&h2, vec![]).map_err(|e| e.message()).and_then(|v| flatten(&v))
@@ -1864,7 +1865,7 @@ impl Environments {
             }
             let defs = FrozenDefs::of(&self.cb);
             let hh = h.clone();
-            let r = shadow_store::off_thread(move || {
+            let r = in_turn(move || {
                 let handler = Arc::new(TestHandler::new(Some(defs.clone())));
                 let rt = Runtime::new(defs, RuntimeOptions { handler, granted: Some(Default::default()), fuel: Some(1_000_000) });
                 rt.call(&hh, vec![]).map(|v| shadow_runtime::show_value(&v)).map_err(|e| e.message())
@@ -2380,36 +2381,34 @@ impl Environments {
                 }
             }
         }
-        let store = self.store();
-        let made = shadow_store::off_thread(move || {
-            let handler = Arc::new(shadow_runtime::handlers::StaticHandler::new(store, before));
-            let mut linked: Vec<Arc<shadow_runtime::value::DerivedVal>> = vec![];
-            for h in cands.iter().take(MAX_STATIC_PAGES) {
-                // Pages are pure: run with nothing granted, and keep the recipes they link.
-                let rt = Runtime::new(
-                    defs.clone(),
-                    RuntimeOptions { handler: handler.clone(), granted: Some(std::collections::HashSet::new()), fuel: Some(1_000_000) },
-                );
-                if let Ok(RtValue::Derived(d)) = rt.call(h, vec![]) {
-                    linked.push(d);
-                }
-                linked.extend(rt.take_linked());
+        let handler = Arc::new(shadow_runtime::handlers::StaticHandler::new(self.store(), before));
+        let mut turns = Turns::default();
+        let mut linked = vec![];
+        for h in cands.into_iter().take(MAX_STATIC_PAGES) {
+            let (defs, handler) = (defs.clone(), handler.clone());
+            // Pages are pure: run with nothing granted, and keep the recipes they link.
+            let links = turns.run(move || {
+                let rt = Runtime::new(defs, RuntimeOptions { handler, granted: Some(HashSet::new()), fuel: Some(1_000_000) });
+                let itself = if let Ok(RtValue::Derived(d)) = rt.call(&h, vec![]) { Some(d) } else { None };
+                itself.into_iter().chain(rt.take_linked()).collect::<Vec<_>>()
+            });
+            linked.extend(links.await.map_err(|e| err("internal", e))?);
+        }
+        let mut seen = HashSet::new();
+        let mut outputs = vec![];
+        let mut problems = vec![];
+        for d in linked.into_iter().filter(|d| seen.insert(d.key.clone())).take(MAX_STATIC_RECIPES) {
+            let (defs, handler, recipe) = (defs.clone(), handler.clone(), d.clone());
+            let made = turns.run(move || {
+                let rt = Runtime::new(defs, RuntimeOptions { handler, granted: None, fuel: None });
+                rt.realize(&recipe).map(|v| shadow_runtime::value::to_json(&v))
+            });
+            match made.await.map_err(|e| err("internal", e))? {
+                Ok(v) => outputs.push(json!({ "key": d.hex(), "value": v })),
+                Err(e) => problems.push(format!("recipe {} ({}) failed: {}", short_hash(&d.key), short_hash(&d.work), e.text)),
             }
-            let mut seen = std::collections::HashSet::new();
-            let mut outputs = vec![];
-            let mut problems = vec![];
-            for d in linked.into_iter().filter(|d| seen.insert(d.key.clone())).take(MAX_STATIC_RECIPES) {
-                let rt = Runtime::new(defs.clone(), RuntimeOptions { handler: handler.clone(), granted: None, fuel: None });
-                match rt.realize(&d) {
-                    Ok(v) => outputs.push(json!({ "key": d.hex(), "value": shadow_runtime::value::to_json(&v) })),
-                    Err(e) => problems.push(format!("recipe {} ({}) failed: {}", short_hash(&d.key), short_hash(&d.work), e.text)),
-                }
-            }
-            (outputs, problems)
-        })
-        .await
-        .map_err(|e| err("internal", e.to_string()))?;
-        Ok(made)
+        }
+        Ok((outputs, problems))
     }
 
     pub(crate) async fn put_evidence(&self, h: &str, e: &Evidence) -> Result<()> {
