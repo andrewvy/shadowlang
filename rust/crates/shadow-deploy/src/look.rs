@@ -20,9 +20,17 @@ pub struct Look {
     pub columns: Option<usize>,
 }
 
+/// How a part of a line looks: [`Look::dim`], or any other of them.
+pub type Paint = fn(&Look, &str) -> String;
+
 impl Look {
     fn paint(&self, on: &str, off: u8, s: &str) -> String {
         if self.color && !s.is_empty() { format!("\x1b[{on}m{s}\x1b[{off}m") } else { s.into() }
+    }
+
+    /// As most text is.
+    pub fn usual(&self, s: &str) -> String {
+        s.into()
     }
 
     pub fn bold(&self, s: &str) -> String {
@@ -90,6 +98,31 @@ impl Look {
     /// many more there are.
     pub fn names(&self, names: &[String], before: usize) -> String {
         fit(names, self.columns.unwrap_or(WIDE).saturating_sub(before))
+    }
+
+    /// A line of parts that each look their own way, from the column `at` on. Where a terminal is
+    /// too narrow for it, it goes on under itself.
+    pub fn flow(&self, at: usize, parts: &[(Paint, &str)]) -> Vec<String> {
+        const FURTHER: usize = 2;
+        const NARROWEST: usize = 20;
+        let text: String = parts.iter().map(|(_, s)| *s).collect();
+        let room = self.columns.map_or(usize::MAX, |c| c.saturating_sub(at + FURTHER).max(NARROWEST));
+        let (mut lines, mut from) = (vec![], 0);
+        for line in wrap(&text, room) {
+            let to = from + line.len();
+            let mut shown = " ".repeat(if from == 0 { at } else { at + FURTHER });
+            let mut start = 0;
+            for (paint, s) in parts {
+                let end = start + s.len();
+                if from.max(start) < to.min(end) {
+                    shown += &paint(self, &text[from.max(start)..to.min(end)]);
+                }
+                start = end;
+            }
+            lines.push(shown);
+            from = to + 1; // A space is where a line ends.
+        }
+        lines
     }
 
     /// How long ago an ISO time was: `just now`, `5 min ago`, `3 h ago`, `2 d ago`, and after a
@@ -256,6 +289,16 @@ mod tests {
         assert_eq!(wrap("promote it with `--grant 'Clock, Db'`, which", 22), ["promote it with", "`--grant 'Clock, Db'`,", "which"]);
         assert_eq!(wrap("say `a b c d e f` now", 8), ["say", "`a b c d e f`", "now"]);
         assert_eq!(wrap("one ` alone is no quote", 9), ["one `", "alone is", "no quote"]);
+    }
+
+    #[test]
+    fn a_line_in_parts_goes_on_under_itself() {
+        let parts: [(Paint, &str); 3] = [(Look::dim, "Note.text is"), (Look::usual, " "), (Look::red, "\"some long text\"")];
+        let at = |columns: Option<usize>, color: bool| Look { color, me: None, columns }.flow(4, &parts);
+        assert_eq!(at(None, false), ["    Note.text is \"some long text\""]);
+        assert_eq!(at(Some(30), false), ["    Note.text is \"some long", "      text\""]);
+        assert_eq!(at(Some(30), true), ["    \x1b[2mNote.text is\x1b[22m \x1b[31m\"some long\x1b[39m", "      \x1b[31mtext\"\x1b[39m"]);
+        assert_eq!(Look::default().flow(2, &[]), ["  "]);
     }
 
     #[test]

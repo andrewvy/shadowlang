@@ -121,7 +121,7 @@
   },
   {
     "code": 0,
-    "stdout": "✓ createThenGet  (cached)\n✓ greetsByName  (cached)\n",
+    "stdout": "✓ both tests pass (cached)\n",
     "stderr": ""
   }
 ]

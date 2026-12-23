@@ -16,6 +16,7 @@ use shadow_deploy::look::Look;
 use shadow_deploy::records::Entries;
 use shadow_deploy::review::format_review;
 use shadow_deploy::tables::{self, Done};
+use shadow_deploy::tested;
 use shadow_deploy::util::iso_now;
 use std::sync::Arc;
 
@@ -389,9 +390,9 @@ pub async fn control(ws: &mut LspWorkspace, method: &str, p: &Value) -> R<Value>
             let ns = ns_of(ws, &arg_or(p, "branch", "main")).await?;
             let mut r = ws.envs.run_tests(&ns).await?;
             ws.envs.say_why(&ns, &mut r).await;
-            let failed: Vec<&str> = r.iter().filter(|t| !t.pass).map(|t| t.name.as_str()).collect();
-            let tail = if failed.is_empty() { String::new() } else { format!("; failing: {}", failed.join(", ")) };
-            Ok(json!({ "results": to_v(&r), "message": format!("{}/{} tests pass{tail}", r.len() - failed.len(), r.len()) }))
+            let failed: Vec<&str> = r.iter().filter(|t| t.fails()).map(|t| t.name.as_str()).collect();
+            let message = if failed.is_empty() { tested::pass(r.len()) } else { format!("{}: {}", tested::fail(&r), failed.join(", ")) };
+            Ok(json!({ "results": to_v(&r), "message": message }))
         }
         "shadow/run" => {
             let ns = ns_of(ws, &arg_or(p, "branch", "main")).await?;

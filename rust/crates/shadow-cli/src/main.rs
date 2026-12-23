@@ -81,7 +81,7 @@ Write
   shadow view <name>                  its source
   shadow scratch <name> --out <file>  its source in a file; change that, then `shadow save <file>`
   shadow run <name> [args]            run a function
-  shadow test                         run the tests
+  shadow test [name]                  run the tests, all or those of one definition
   shadow log                          what changed, and which version each environment has
 
 Serve
@@ -142,7 +142,9 @@ const HELP: &str = "Codebase
                                             tables, with only the named effects (each one the env grants);
                                             args: Text as written, others JSON; prints the answer (a Result's
                                             Ok; an Err fails the command)
-  shadow test                               run tests, cached by hash
+  shadow test [<name>..]                    run the tests, or only those with a name like that and those that
+                                            use the definition of that name. Results are kept by hash, so a
+                                            test runs again only when something that it uses has changed
 
 Changes and branches
   A version goes by its name (keen-meadow), by the first digits of its hash, or by a branch or an
@@ -1211,14 +1213,10 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
         "run" => run_command(ws, a, json, &branch).await,
         "test" => {
             let ns = ns_of(ws, &branch).await?;
-            let mut r = ws.envs.run_tests(&ns).await?;
-            let map = ws.envs.cb.doc_map(&branch).await?;
-            r.extend(ws.envs.run_doc_tests(&map).await?);
-            ws.envs.say_why(&ns, &mut r).await;
-            let lines: Vec<String> =
-                r.iter().map(|t| format!("{} {}{}", if t.pass { "✓" } else { "✗" }, t.says(), if t.pass && t.cached { "  (cached)" } else { "" })).collect();
-            out(json, &if lines.is_empty() { "(no tests)".into() } else { lines.join("\n") }, to_v(&r));
-            Ok(if r.iter().all(|t| t.pass) { 0 } else { 1 })
+            let docs = ws.envs.cb.doc_map(&branch).await?;
+            let tested = ws.envs.test(&ns, &docs, &pos[1..]).await?;
+            out(json, &tested.text(&look), to_v(&tested.all()));
+            Ok(if tested.passes() { 0 } else { 1 })
         }
         "log" => standing::log(ws, pos.get(1).unwrap_or(&branch), limit(a), json).await,
         "branches" => standing::branches(ws, a.flag("on"), json).await,

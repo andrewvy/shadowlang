@@ -42,8 +42,7 @@ fn the_effects_tutorial_passes_its_tests() {
     let tmp = workspace();
     let work = tmp.path();
     load(work, "16-effects.shd", &tutorial("16-effects.shd"));
-    let out = ok(work, &["test"]);
-    for t in [
+    let tests = [
         "visitCounts",
         "failing",
         "idsCount",
@@ -57,10 +56,13 @@ fn the_effects_tutorial_passes_its_tests() {
         "kvWorks",
         "carryOn",
         "allOrNothingWrites",
-    ] {
+    ];
+    let out = ok(work, &[&["test"], &tests[..]].concat());
+    for t in tests {
         assert!(out.contains(&format!("✓ {t}")), "{t} should pass:\n{out}");
     }
-    assert!(!out.contains('✗'), "{out}");
+    let all = ok(work, &["test"]);
+    assert!(all.starts_with("✓ all ") && all.lines().count() == 1, "{all}");
     // The handler is picked from the server's settings.
     assert_eq!(ok(work, &["run", "renameRoute", "1", "Ada", "--config", "users=demo"]).trim(), "Ok({ id: \"1\", name: \"Ada\" })");
     assert_eq!(ok(work, &["run", "renameRoute", "1", "Ada"]).trim(), "Err(\"no user 1\")");

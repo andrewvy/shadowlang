@@ -222,8 +222,14 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "shadow_test",
-            description: "Run every test on a branch. Results are cached by test hash, which covers the test's whole dependency closure.",
-            input_schema: json!({ "type": "object", "properties": { "branch": str_("branch") } }),
+            description: "Run the tests on a branch: says which ones fail and why, and how many pass. Results are cached by test hash, which covers the test's whole dependency closure.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "names": { "type": "array", "items": { "type": "string" }, "description": "only the tests with one of these in their name, and those that use a definition with that name (optional)" },
+                    "branch": str_("branch"),
+                },
+            }),
         },
         Tool {
             name: "shadow_fork",
@@ -744,13 +750,8 @@ async fn shadow_run(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
 async fn shadow_test(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
     let branch = opt(a, "branch");
     let ns = ns_of(ws, branch.as_deref()).await?;
-    let mut r = ws.envs.run_tests(&ns).await?;
-    let map = ws.envs.cb.doc_map(branch.as_deref().unwrap_or("main")).await?;
-    r.extend(ws.envs.run_doc_tests(&map).await?);
-    ws.envs.say_why(&ns, &mut r).await;
-    let lines: Vec<String> =
-        r.iter().map(|t| format!("{} {}{}", if t.pass { "pass" } else { "FAIL" }, t.says(), if t.pass && t.cached { " (cached)" } else { "" })).collect();
-    Ok(if lines.is_empty() { "(no tests)".into() } else { lines.join("\n") })
+    let docs = ws.envs.cb.doc_map(branch.as_deref().unwrap_or("main")).await?;
+    Ok(ws.envs.test(&ns, &docs, &strings(a.get("names"))).await?.text(&Look::default()))
 }
 
 async fn shadow_fork(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {

@@ -85,7 +85,9 @@ async fn m3_tools_let_an_agent_read_patch_test_and_request_promotion() {
     assert!(matches(r#""Bye, Ada""#, &ran), "{ran}");
     assert!(ran.ends_with("\neffects: none"), "{ran}");
     let tested = call(ws, "shadow_test", json!({})).await;
-    assert!(matches(r"pass greetsByName", &tested), "{tested}");
+    assert_eq!(tested, "✓ both tests pass (cached)");
+    let named = call(ws, "shadow_test", json!({ "names": ["greet"] })).await;
+    assert!(named.contains("✓ greetsByName  (cached)\n"), "{named}");
     let promoted = call(ws, "shadow_request_promotion", json!({ "env": "prod" })).await;
     assert!(matches(r"^✓ prod is now [a-z]+-[a-z]+ [0-9a-f]{6}\n  \+ add bye\n  both tests pass$", &promoted), "{promoted}");
 }
@@ -96,8 +98,9 @@ async fn a_failed_test_says_what_was_false() {
     let ws = &mut w.ws;
     call(ws, "shadow_edit", json!({ "source": "test greetsLoudly { greet(\"Ada\") == \"HELLO, ADA\" }", "intent": "loud" })).await;
     let tested = call(ws, "shadow_test", json!({})).await;
-    let why = "greetsLoudly: `greet(\"Ada\") == \"HELLO, ADA\"` is false\n    `greet(\"Ada\")` is \"Hello, Ada!\"";
-    assert!(tested.contains(&format!("FAIL {why}")), "{tested}");
+    let why = "`greet(\"Ada\") == \"HELLO, ADA\"` is false\n    `greet(\"Ada\")` is \"Hello, Ada!\"";
+    assert!(tested.contains(&format!("✗ greetsLoudly\n  {why}\n\n1 of ")), "{tested}");
+    let why = format!("greetsLoudly: {why}");
     // It blocks a promotion, which says it too.
     for (tool, mark) in [("shadow_check", "  "), ("shadow_request_promotion", "✗ ")] {
         let said = call(ws, tool, json!({ "env": "prod" })).await + "\n";
