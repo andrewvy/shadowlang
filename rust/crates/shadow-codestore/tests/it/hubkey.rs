@@ -14,7 +14,7 @@ use shadow_deploy::{HubKey, NS_TRUST, SoftwareSigner, Trust, TrustKey, sign_payl
 use shadow_store::{MemoryStore, ObjectStore};
 use std::sync::{Arc, Mutex};
 
-fn ada() -> SoftwareSigner {
+pub fn ada() -> SoftwareSigner {
     SoftwareSigner::hybrid("human:ada", SigningKey::from_bytes(&[7; 32]), [8; 32])
 }
 
@@ -23,7 +23,7 @@ fn sign(s: &SoftwareSigner, v: &Value) -> Value {
 }
 
 /// trust/000000: a development root held by Ada (software keys that count as human).
-fn root(ada: &SoftwareSigner) -> String {
+pub fn root(ada: &SoftwareSigner) -> String {
     let p = parse_public(ada.public_key()).unwrap();
     let key = TrustKey {
         key_id: p.key_id,
