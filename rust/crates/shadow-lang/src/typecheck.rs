@@ -399,11 +399,13 @@ struct Expectation {
     op_args: Option<Vec<Type>>,
     /// Whether it is the type of the field that a path names: there is no value to convert.
     path: bool,
+    /// Whether each of the two has to fit where the other one is expected.
+    both_ways: bool,
 }
 
 impl Expectation {
     fn new(node: Option<&Expr>, what: impl Into<String>) -> Expectation {
-        Expectation { node: node.and_then(|n| n.span.clone()), what: what.into(), because: None, op: None, op_args: None, path: false }
+        Expectation { node: node.and_then(|n| n.span.clone()), what: what.into(), because: None, op: None, op_args: None, path: false, both_ways: false }
     }
     fn because(mut self, f: impl Fn(&str) -> Option<Label> + 'static) -> Expectation {
         self.because = Some(Rc::new(f));
@@ -659,6 +661,8 @@ struct PathC {
     names: Vec<String>,
     t: Type,
     at: Option<Arc<NodeSpan>>,
+    /// Whether it is used as a getter function, which only reads the field.
+    getter: bool,
 }
 
 /// Check a definition against its signature. `is_test` for tests, which may use any granted effect.
@@ -1934,7 +1938,7 @@ impl<'e> Checker<'e> {
     fn expect(&mut self, found: &Type, expected: &Type, x: Expectation) -> CR<()> {
         let saved = self.current.take();
         self.current = Some((found.clone(), expected.clone(), x.clone()));
-        let r = self.unify(found, expected, 1);
+        let r = self.unify(found, expected, if x.both_ways { 0 } else { 1 });
         let out = match r {
             Ok(()) => Ok(()),
             Err(CErr::Diag(d)) => Err(CErr::Diag(d)),
@@ -1973,7 +1977,7 @@ impl<'e> Checker<'e> {
         let span = x.node.clone().or_else(|| self.at.clone());
         let extra: Vec<String> = extra.iter().map(|e| self.show_effect(e)).collect();
         let ex = list(&ticks(&extra));
-        if !matches!((self.resolve(found), self.resolve(expected)), (Type::Fn { .. }, Type::Fn { .. })) {
+        if x.both_ways || !matches!((self.resolve(found), self.resolve(expected)), (Type::Fn { .. }, Type::Fn { .. })) {
             return self.effect_arguments_differ(f, exp, extra, span, x);
         }
         CErr::Diag(Box::new(ShadowError::new(
@@ -1998,7 +2002,7 @@ impl<'e> Checker<'e> {
     }
 
     /// As `effect_mismatch`, for the effects that a type which is no function type has as an
-    /// argument, or somewhere inside.
+    /// argument, or somewhere inside, and for two types that have to fit both ways.
     fn effect_arguments_differ(&self, f: String, exp: String, extra: Vec<String>, span: Option<Arc<NodeSpan>>, x: &Expectation) -> CErr {
         CErr::Diag(Box::new(ShadowError::new(
             "effect",
@@ -2295,7 +2299,12 @@ impl<'e> Checker<'e> {
             let r = match found {
                 Ok(ft) => {
                     let path: String = p.names.iter().map(|n| format!(".{n}")).collect();
-                    self.expect(&ft, &p.t, Expectation { path: true, ..Expectation::new(None, format!("the field path {}", tick(&path))) })
+                    // `Field.set` puts what has the path's type in the field, so that has to fit there too.
+                    self.expect(
+                        &ft,
+                        &p.t,
+                        Expectation { path: true, both_ways: !p.getter, ..Expectation::new(None, format!("the field path {}", tick(&path))) },
+                    )
                 }
                 Err(e) => Err(e),
             };
@@ -2389,9 +2398,9 @@ impl<'e> Checker<'e> {
         match &e.k {
             ExprKind::FieldPath { names } => {
                 let (r, t) = (self.fresh(), self.fresh());
-                self.paths.push(PathC { r: r.clone(), names: names.clone(), t: t.clone(), at: self.at.clone() });
                 // Passed where a one-argument function is expected, a path is its getter: `List.map(todos, .title)`.
                 let getter = matches!(self.path_hint.take().map(|h| self.resolve(&h)), Some(Type::Fn { params, .. }) if params.len() == 1);
+                self.paths.push(PathC { r: r.clone(), names: names.clone(), t: t.clone(), at: self.at.clone(), getter });
                 if getter {
                     self.getters.insert(key(e), r.clone());
                     return Ok(Type::Fn { params: vec![r], ret: Box::new(t), eff: vec![] });
@@ -3095,32 +3104,37 @@ impl<'e> Checker<'e> {
         let callee = self.callee_name(f);
         // A lambda whose parameters have no written types is checked after the other arguments,
         // so it can take its parameter types from the function's signature: `List.map(xs, fn(x) => x.name)`.
-        let untyped =
-            |x: &Expr| matches!(&x.k, ExprKind::Lam { params, .. } if params.iter().any(|p| p.inferred)) || matches!(&x.k, ExprKind::FieldPath { .. });
+        let untyped = |x: &Expr| matches!(&x.k, ExprKind::Lam { params, .. } if params.iter().any(|p| p.inferred));
+        let is_path = |x: &Expr| matches!(&x.k, ExprKind::FieldPath { .. });
         let sig = match &ft {
-            Type::Fn { params, .. } if params.len() == args.len() && args.iter().any(untyped) => Some(params.clone()),
+            Type::Fn { params, .. } if params.len() == args.len() && args.iter().any(|x| untyped(x) || is_path(x)) => Some(params.clone()),
             _ => None,
         };
         let mut arg_types = Vec::new();
         if let Some(sig) = &sig {
             let mut got: Vec<Option<Type>> = vec![None; args.len()];
+            // A path is a getter where a function is expected, so that has to be known.
+            let waits = |c: &Self, i: usize| untyped(&args[i]) || (is_path(&args[i]) && matches!(c.resolve(&sig[i]), Type::Var { .. }));
             for (i, x) in args.iter().enumerate() {
-                if !untyped(x) {
+                if !waits(self, i) {
+                    self.path_hint = is_path(x).then(|| sig[i].clone());
                     let t = self.infer(x, locals, effs)?;
                     let expected = || Expectation::new(Some(x), format!("argument {} of {}", i + 1, said(&callee)));
                     if let Err(wrong) = self.expect(&t, &sig[i], expected()) {
                         // What goes where instead can be said once it is known what the others are.
-                        for later in args.iter().skip(i + 1).filter(|x| !untyped(x)) {
+                        for later in args.iter().skip(i + 1).filter(|x| !untyped(x) && !is_path(x)) {
                             let _ = self.infer(later, locals, effs);
                         }
                         return Err(self.expect(&t, &sig[i], expected()).err().unwrap_or(wrong));
                     }
+                    // What goes into a field has the field's type, as in `Field.set(.done, todo, true)`.
+                    self.check_paths(false)?;
                     got[i] = Some(t);
                 }
             }
             for (i, x) in args.iter().enumerate() {
                 if got[i].is_none() {
-                    if matches!(&x.k, ExprKind::FieldPath { .. }) {
+                    if is_path(x) {
                         self.path_hint = Some(sig[i].clone());
                     } else {
                         self.lam_hint = Some(sig[i].clone());
