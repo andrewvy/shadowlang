@@ -11,4 +11,5 @@ shadow-db.workspace = true
 shadow-runtime.workspace = true
 shadow-codebase.workspace = true
 shadow-store.workspace = true
+hex.workspace = true
 rand = "0.8"

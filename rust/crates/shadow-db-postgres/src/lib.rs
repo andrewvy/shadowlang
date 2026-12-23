@@ -405,6 +405,28 @@ pub fn stmt(s: &Stmt) -> Value {
     }
 }
 
+/// Bytes from the text that a server writes them as: `\x` and two hex digits for each. One whose
+/// `bytea_output` is `escape` writes the character of each that has one, `\\` for a backslash and
+/// `\` with three octal digits for the others.
+fn bytea(t: &str) -> Option<Vec<u8>> {
+    if let Some(digits) = t.strip_prefix("\\x") {
+        return hex::decode(digits).ok();
+    }
+    let mut out = Vec::with_capacity(t.len());
+    let mut rest = t.as_bytes();
+    while let [first, after @ ..] = rest {
+        let (b, next) = match (first, after) {
+            (b'\\', [b'\\', next @ ..]) => (b'\\', next),
+            (b'\\', [a @ b'0'..=b'3', b @ b'0'..=b'7', c @ b'0'..=b'7', next @ ..]) => ((a - b'0') * 64 + (b - b'0') * 8 + (c - b'0'), next),
+            (b'\\', _) => return None,
+            (b, next) => (*b, next),
+        };
+        out.push(b);
+        rest = next;
+    }
+    Some(out)
+}
+
 fn unval(v: &Value) -> SqlValue {
     let Value::Ctor(c) = v else { return SqlValue::Null };
     let a = c.a.first();
@@ -412,10 +434,7 @@ fn unval(v: &Value) -> SqlValue {
         "VInt" => SqlValue::Int(a.and_then(Value::as_int).unwrap_or_default()),
         "VText" => SqlValue::Text(a.and_then(Value::as_str).unwrap_or_default().to_string()),
         "VBool" => SqlValue::Bool(matches!(a, Some(Value::Bool(true)))),
-        "VBytes" => match a {
-            Some(Value::Bytes(b)) => SqlValue::Bytes((**b).clone()),
-            _ => SqlValue::Bytes(vec![]),
-        },
+        "VBytea" => a.and_then(Value::as_str).and_then(bytea).map_or(SqlValue::Null, SqlValue::Bytes),
         _ => SqlValue::Null,
     }
 }
@@ -682,6 +701,17 @@ mod tests {
         assert_eq!(code("the server closed the connection"), None);
         assert_eq!(code("the server closed the connection: FATAL 57P01: terminating connection due to administrator command"), None);
         assert_eq!(code("could not receive on tcp://127.0.0.1:5432: Connection reset by peer (os error 104)"), None);
+    }
+
+    #[test]
+    fn bytes_are_read_in_both_formats() {
+        let all: Vec<u8> = (0..=255).collect();
+        assert_eq!(bytea(&format!("\\x{}", hex::encode(&all))), Some(all));
+        assert_eq!(bytea(r"a\\x41\000\377\134"), Some(b"a\\x41\x00\xff\\".to_vec()));
+        assert_eq!((bytea(r"\x"), bytea("")), (Some(vec![]), Some(vec![])));
+        for bad in [r"\x4", r"\xzz", r"a\", r"\400", r"\08"] {
+            assert_eq!(bytea(bad), None, "{bad}");
+        }
     }
 
     #[test]

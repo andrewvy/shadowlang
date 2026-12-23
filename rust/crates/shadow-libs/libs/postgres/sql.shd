@@ -105,6 +105,7 @@ pub fn pg.encode(v: pg.V): Option<Text> {
     VText(t) => Some(t),
     VBool(b) => Some(if b { "true" } else { "false" }),
     VBytes(b) => Some("\\x" ++ Bytes.hex(b)),
+    VBytea(t) => Some(t),
   }
 }
 
