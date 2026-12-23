@@ -1288,7 +1288,7 @@ test deleteNeedsAToken {
 }
 ```
 
-`Router.handle` flattens the router exactly as promote does and runs the matching route with the test's fake effects. It answers as the server answers a program, so an error is JSON there, never a page. It performs the `Test` effect, which no environment can grant, so only tests can call it.
+`Router.handle` flattens the router exactly as promote does and runs the matching route with the test's fake effects. It answers as the server answers a program, so an error is JSON there, never a page, and a write that breaks a rule of its table is a `409`. It performs the `Test` effect, which no environment can grant, so only tests can call it.
 
 ### Data that outlives a deploy: typed tables
 

@@ -89,6 +89,30 @@ fn no_two_rows_are_alike_in_a_unique_field() {
     );
 }
 
+/// A test sees what a server answers to a request whose write broke a rule. What a streamed answer
+/// does comes after its status, so there it stops the test.
+#[test]
+fn a_router_answers_a_broken_rule_with_a_conflict() {
+    let src = &format!(
+        r#"{PEOPLE}
+type At = {{ id: Int }}
+fn put(id: Int): Text / {{Db}} {{ Table.put(people, id, ann()); "added" }}
+fn plain(at: Path<At>): Text / {{Db}} {{ put(at.value.id) }}
+fn streamed(at: Path<At>): Response / {{Db}} {{ Response.stream(200, "text/plain", fn() => Stream.write(put(at.value.id))) }}
+fn app(): Router {{ Router.routes([Route.put("/people/:id", plain), Route.put("/streamed/:id", streamed)]) }}
+fn asked(paths: List<Text>): List<Text> / {{Db, Test}} {{
+  List.map(paths, fn(path) => {{ let r = Router.handle(app(), Request.put(path)); "${{Response.status(r)}} ${{Response.body(r)}}" }})
+}}
+fn twice(): Bool / {{Db, Test}} {{
+  asked(["/people/1", "/people/2"]) == ["200 added", "409 " ++ """{{"error":{{"code":"conflict","message":"there is already one with the same email"}}}}"""]
+}}
+fn tooLate(): List<Text> / {{Db, Test}} {{ asked(["/streamed/1", "/streamed/2"]) }}
+"#
+    );
+    check(src, &[("twice", "true")]);
+    check_stops(src, &[("tooLate", "the table people already has a row with the same `email`")]);
+}
+
 #[test]
 fn a_rule_that_can_not_be_kept_says_why() {
     let table = |rule: &str| {
