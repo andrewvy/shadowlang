@@ -39,14 +39,16 @@ fn many_definitions_and_routes_are_named_and_counted() {
 
     save(w, 60);
     let ls = ok(w, &["ls"]);
-    assert!(ls.starts_with("62 definitions.") && ls.contains("app.router, pages.{page0, page1, "), "{ls}");
-    assert!(ls.lines().count() == 3 && !ls.contains('#'), "{ls}");
+    assert!(ls.starts_with("app    router\npages  page0, page1, "), "{ls}");
+    assert!(ls.contains("\nstd    library shadowlang/std ") && ls.contains("\n\n61 definitions. `shadow ls <text>`"), "{ls}");
+    assert!(ls.lines().count() == 5 && !ls.contains('#'), "{ls}");
     let long = ok(w, &["ls", "--long"]);
-    assert!(long.lines().count() == 62 && long.contains("pages.page7 : fn() -> Response"), "{long}");
+    let page7 = long.lines().find(|l| l.starts_with("pages.page7 ")).unwrap();
+    assert!(long.lines().count() == 62 && page7.contains(" #") && page7.ends_with("  fn() -> Response"), "{long}");
     // By name, or by a type.
     assert_eq!(ok(w, &["ls", "PAGE59"]).lines().count(), 1);
     assert_eq!(ok(w, &["ls", "-> router"]).lines().count(), 1);
-    assert_eq!(ok(w, &["ls", "nowhere"]), "(no name or type has `nowhere`)\n");
+    assert_eq!(ok(w, &["ls", "nowhere"]), "no name or type has `nowhere`\n");
     assert_eq!(serde_json::from_str::<Vec<serde_json::Value>>(&ok(w, &["ls", "--json"])).unwrap().len(), 62);
 
     let show = ok(w, &["env", "show", "dev"]);

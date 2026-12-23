@@ -31,8 +31,8 @@ use shadow_deploy::trust::change_id;
 use shadow_deploy::util::{b64url, iso_now, now_ms};
 use shadow_deploy::webauthn::{Assertion, FLAG_UV, Registration, WebAuthnCredential, known_credential, parse_auth_data, verify_registration};
 use shadow_deploy::{
-    Keyring, NS_APPROVE, NS_MERGE, NS_TRUST, SignedEntry, TrustKey, TrustPolicy, adopt_next_hub_key, append_trust, env_allows, load_hub_key, load_next_hub_key,
-    webauthn_challenge,
+    Keyring, NS_APPROVE, NS_MERGE, NS_TRUST, SignedEntry, TrustKey, TrustPolicy, adopt_next_hub_key, append_trust, approved_with, env_allows, load_hub_key,
+    load_next_hub_key, webauthn_challenge,
 };
 use shadow_store::http::SERVING;
 use shadow_store::packhost::{Limits as PackLimits, PackHost, reserved};
@@ -108,19 +108,21 @@ pub fn server_config_path(dir: &Path) -> PathBuf {
     dir.join("server.json")
 }
 
-pub fn load_server_config(dir: &Path) -> ServerConfig {
-    std::fs::read_to_string(server_config_path(dir)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| ServerConfig {
-        v: 1,
-        trust_root: None,
-        tokens: vec![],
-        link_secret: random_b64(32),
-    })
+/// The settings of the store at `dir`, new ones if it has none yet. A file that can't be read is an
+/// error: taken as none, the store would forget its tokens and who may approve changes to it.
+fn load_server_config(dir: &Path) -> R<ServerConfig> {
+    let file = server_config_path(dir);
+    let damaged = |e: String| err("io", format!("could not read {}, which holds this store's tokens and trust root: {e}", file.display()));
+    match std::fs::read_to_string(&file) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| damaged(e.to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ServerConfig { v: 1, trust_root: None, tokens: vec![], link_secret: random_b64(32) }),
+        Err(e) => Err(damaged(e.to_string())),
+    }
 }
 
-pub fn save_server_config(dir: &Path, c: &ServerConfig) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
+fn save_server_config(dir: &Path, c: &ServerConfig) -> R<()> {
+    std::fs::create_dir_all(dir).map_err(|e| err("io", format!("could not make {}: {e}", dir.display())))?;
     shadow_deploy::keys::write_private(&server_config_path(dir), &serde_json::to_string_pretty(c).unwrap_or_default())
-        .map_err(|e| std::io::Error::other(e.message()))
 }
 
 fn sha256_hex(s: &str) -> String {
@@ -135,7 +137,7 @@ fn env_name_ok(e: &str) -> bool {
 
 /// Create a token. Only its hash is stored; the token is returned once.
 pub fn add_token(dir: &Path, principal: &str, scopes: &[String], envs: Option<Vec<String>>) -> R<String> {
-    let mut c = load_server_config(dir);
+    let mut c = load_server_config(dir)?;
     let token = format!("shd_{}", random_b64(24));
     if let Some(es) = &envs {
         for e in es {
@@ -153,17 +155,17 @@ pub fn add_token(dir: &Path, principal: &str, scopes: &[String], envs: Option<Ve
         created: iso_now(),
         by: None,
     });
-    save_server_config(dir, &c).map_err(|e| err("io", e.to_string()))?;
+    save_server_config(dir, &c)?;
     Ok(token)
 }
 
 /// Remove every token issued to a principal. Returns the hashes removed.
 pub fn revoke_tokens(dir: &Path, principal: &str) -> R<Vec<String>> {
-    let mut c = load_server_config(dir);
+    let mut c = load_server_config(dir)?;
     let gone: Vec<String> = c.tokens.iter().filter(|t| t.principal == principal).map(|t| t.hash.clone()).collect();
     if !gone.is_empty() {
         c.tokens.retain(|t| t.principal != principal);
-        save_server_config(dir, &c).map_err(|e| err("io", e.to_string()))?;
+        save_server_config(dir, &c)?;
     }
     Ok(gone)
 }
@@ -356,13 +358,13 @@ impl ProjectService {
     pub async fn new(o: ServeStoreOptions, base: Arc<dyn Fn() -> String + Send + Sync>) -> R<Arc<ProjectService>> {
         let log: Log = o.log.clone().unwrap_or_else(|| Arc::new(|m: &str| eprintln!("{m}")));
         std::fs::create_dir_all(&o.dir).map_err(|e| err("io", format!("could not make {}: {e}", o.dir.display())))?;
-        let mut cfg = load_server_config(&o.dir);
+        let mut cfg = load_server_config(&o.dir)?;
         if o.trust_root.is_some() {
             cfg.trust_root = o.trust_root.clone();
         }
         let mut admin_token = None;
         if cfg.tokens.is_empty() && !o.no_admin_token {
-            save_server_config(&o.dir, &cfg).map_err(|e| err("io", e.to_string()))?;
+            save_server_config(&o.dir, &cfg)?;
             let t = add_token(&o.dir, "admin", &["admin".to_string()], None)?;
             if o.admin_token_file {
                 // On a hosted machine the log is shared: the token goes to a file only someone with a shell there can read.
@@ -370,9 +372,9 @@ impl ProjectService {
             } else {
                 admin_token = Some(t);
             }
-            cfg = ServerConfig { trust_root: cfg.trust_root.clone(), ..load_server_config(&o.dir) };
+            cfg = ServerConfig { trust_root: cfg.trust_root.clone(), ..load_server_config(&o.dir)? };
         }
-        save_server_config(&o.dir, &cfg).map_err(|e| err("io", e.to_string()))?;
+        save_server_config(&o.dir, &cfg)?;
 
         // A bucket the hub alone writes is remembered in memory while it holds the bucket's lease.
         let mut leases: Vec<Arc<CoherentStore>> = vec![];
@@ -443,10 +445,11 @@ impl ProjectService {
         let dir = o.dir.clone();
         let log2 = log.clone();
         let on_pin: crate::guard::OnPin = Arc::new(move |root: &str| {
-            let mut c = load_server_config(&dir);
-            c.trust_root = Some(root.into());
-            let _ = save_server_config(&dir, &c);
-            log2(&format!("pinned trust root {root}"));
+            let saved = load_server_config(&dir).and_then(|c| save_server_config(&dir, &ServerConfig { trust_root: Some(root.into()), ..c }));
+            match saved {
+                Ok(()) => log2(&format!("pinned trust root {root}")),
+                Err(e) => log2(&format!("pinned trust root {root}, until this restarts: {}", e.message())),
+            }
         });
         // The hub key signs every environment record written here; servers check it.
         let hub = Arc::new(load_hub_key(&o.dir)?);
@@ -616,7 +619,7 @@ impl ProjectService {
     fn token_for(&self, auth: Option<&str>) -> Option<TokenRecord> {
         let t = auth?.strip_prefix("Bearer ")?;
         let want = sha256_hex(t);
-        load_server_config(&self.o.dir).tokens.into_iter().find(|r| ct_eq(want.as_bytes(), r.hash.as_bytes()))
+        load_server_config(&self.o.dir).ok()?.tokens.into_iter().find(|r| ct_eq(want.as_bytes(), r.hash.as_bytes()))
     }
 
     fn link_key(&self, purpose: &str) -> String {
@@ -773,14 +776,7 @@ impl ProjectService {
                         (_, None) => return Ok(json_res(428, &json!({ "error": { "code": "usage", "message": "PUT needs If-None-Match: * or If-Match" } }))),
                         (_, Some(im)) => Some(im),
                     };
-                    let was = match key.strip_prefix("refs/env/") {
-                        Some(env) => self.envs.lock().await.get(env).await.ok().flatten(),
-                        None => None,
-                    };
                     let tag = store.put_if_match_as(&key, &body, etag.as_deref(), Some(tok.responsible())).await.map_err(store_fail)?;
-                    if let (Some((was, _)), Some(_)) = (was, &tag) {
-                        self.envs.lock().await.renew_waiting(&was).await;
-                    }
                     return Ok(match tag {
                         Some(t) => json_res(200, &json!({ "etag": t })),
                         None => empty(412),
@@ -1490,11 +1486,12 @@ impl ProjectService {
             if b.get("signs").and_then(Value::as_str).is_some_and(|s| s != signs) {
                 return Err(if linked.id() == id { moved(&id, e["env"].as_str()) } else { comments::outdated(self.guarded.as_ref(), &linked).await });
             }
-            let lines = trust.describe_change(&e);
+            let mut lines = trust.describe_change(&e);
             // Signatures that were for what its environment served before don't count.
             let (signed_by, _) = trust.humans_who_signed(&e, NS_TRUST, &se.sigs, None);
             let needs = trust.policy.threshold;
             if p.starts_with("/ui/review-trust/") {
+                lines.extend(approved_with(&mut self.envs.lock().await.cb, &trust, &e).await?);
                 let creds: Vec<String> = trust
                     .keys
                     .values()

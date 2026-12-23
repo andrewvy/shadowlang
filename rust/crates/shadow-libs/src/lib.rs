@@ -13,8 +13,9 @@ use shadow_core::strip::strip_names;
 use shadow_deploy::sigs::{self, parse_public};
 use shadow_deploy::trust::signed_bytes;
 use shadow_deploy::trust::{Signature, parse_signature};
-use shadow_lang::core::{direct_deps, grant_covers, granted_effects, library_table, table_eff, table_library, walk_expr};
+use shadow_lang::core::{covers, direct_deps, granted_effects, library_table, table_eff, table_library, walk_expr};
 use shadow_store::{MemoryStore, ObjectStore};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
@@ -24,11 +25,13 @@ mod names;
 pub mod propose;
 pub mod publishers;
 pub mod shared;
+pub mod together;
 pub use manage::*;
 pub use propose::*;
 pub use publishers::*;
 pub use shadow_codebase::release::{Release, api_types, lib_error, load_release};
 pub use shared::*;
+pub use together::*;
 
 pub const NS_RELEASE: &str = "shadowlang-release";
 pub const NS_HANDOFF: &str = "shadowlang-handoff";
@@ -274,11 +277,15 @@ pub const KNOWN_STD: &[(&str, &str)] = &[
     ("0.4.0", "sh2_6c2b64bcc119ed90226af9e38af75c612bee5e880eb255035bfb83b1f7b21353"),
     ("0.5.0", "sh1_8b50fc31377d57d2664cef69d98386b6"),
     ("0.5.0", "sh2_2eb57874d4dc07003ce24c9ae156d5b99895012ed5a183a2db7a34ae07ba1d8e"),
+    // 0.6.0 had functions that are elsewhere under another name, such as `Dec.lessThan`, and
+    // exported 18 helpers of its own. Its `Dec.Rounding` and `Cbor.Value` had fewer cases.
+    ("0.6.0", "sh1_7bd703e1b51193d482b4216aa9863dc0"),
+    ("0.6.0", "sh2_6fa2bcf9755e601c18a7565333344527f00786f32ebcda1211c1b8477c1bab70"),
 ];
 
 /// The standard library's version, which is the toolchain's version. It is part of std's release
 /// record, so changing it changes std's release hash.
-pub const STD_VERSION: &str = "0.6.0";
+pub const STD_VERSION: &str = "0.7.0";
 
 /// The toolchain's version, which is the standard library's version.
 pub fn std_version() -> String {
@@ -486,7 +493,7 @@ pub async fn std_release() -> Result<Arc<StdRelease>> {
 /// every std file: a large part of `shadow lib add` or `lib publish`). tests/known_std.rs
 /// builds std and checks these.
 pub const TOOLCHAIN_STD: &[(&str, &str)] =
-    &[("sh1", "sh1_7bd703e1b51193d482b4216aa9863dc0"), ("sh2", "sh2_6fa2bcf9755e601c18a7565333344527f00786f32ebcda1211c1b8477c1bab70")];
+    &[("sh1", "sh1_a37c2d1b1ed51bdffe1d4b8cf83db6a1"), ("sh2", "sh2_cbb6b7b534dea99cc6ee7cd2b443a1d41798b5e003a7854305fa7a804f4aed8f")];
 
 /// The hash of the std this toolchain builds, when it is known without building it (not with
 /// SHADOW_STD_SOURCE, which builds std from another folder).
@@ -579,9 +586,28 @@ pub async fn is_toolchain_std(hash: &str) -> Result<bool> {
     Ok(std_release().await?.hash == hash)
 }
 
-/// Is this the version of a std that an earlier toolchain built?
-pub fn is_earlier_std(version: &str) -> bool {
-    toolchain_std_hash().is_some() && version != STD_VERSION
+/// Which toolchain the std of this version is from.
+pub fn std_built_by(version: &str) -> &'static str {
+    match compare_versions(version, STD_VERSION) {
+        Ok(Ordering::Less) if toolchain_std_hash().is_some() => "built by an earlier toolchain",
+        Ok(Ordering::Greater) if toolchain_std_hash().is_some() => "built by a later toolchain",
+        _ => "built by this toolchain from source",
+    }
+}
+
+/// Why this toolchain refuses a release that says a toolchain built it: a later std came with a
+/// newer `shadow`, and any other is not what it says.
+async fn unknown_std(name: &str, version: &str, hash: &str) -> Result<Error> {
+    let std = std_release().await?;
+    if name == STD_NAME && compare_versions(version, std.release.version()).is_ok_and(|o| o == Ordering::Greater) {
+        return Ok(ShadowError::newer(format!("{name} {version} is a standard library that")).into());
+    }
+    Ok(lib_error(
+        "S0902",
+        format!("{name} {version} says it was built by the toolchain, but this toolchain builds {name} as {}, not {}", short_hash(&std.hash), short_hash(hash)),
+        &["a library built against another toolchain's standard library needs a new release built with this one"],
+        &[],
+    ))
 }
 
 /// Give a codebase the docs of the standard library this toolchain builds, so names under a
@@ -778,7 +804,7 @@ fn unlike_release(pin: &LibDef, v: &Verified) -> Option<String> {
             return Some(format!("it does not name the {what} of its release"));
         }
     }
-    let missing: Vec<&str> = v.footprint.iter().filter(|e| !grant_covers(pin.allow.iter(), e)).map(String::as_str).collect();
+    let missing: Vec<&str> = v.footprint.iter().filter(|e| !covers(&pin.allow, e)).map(String::as_str).collect();
     (!missing.is_empty()).then(|| format!("performs effects the pin does not allow: {}", missing.join(", ")))
 }
 
@@ -825,13 +851,7 @@ fn read_record<'a>(
         let recheck = reading != Reading::Before;
         let who = format!("{} {}", r.name(), r.version());
         if r.is_toolchain() && reading != Reading::Pinned && !is_toolchain_std(h).await? {
-            let std = std_release().await?;
-            return Err(lib_error(
-                "S0902",
-                format!("{who} says it was built by the toolchain, but this toolchain builds {} as {}, not {}", r.name(), short_hash(&std.hash), short_hash(h)),
-                &["a library built against another toolchain's standard library needs a new release built with this one"],
-                &[],
-            ));
+            return Err(unknown_std(r.name(), r.version(), h).await?);
         }
         let ns = cb.get_ns(r.ns()).await?;
         cb.load_ns(&ns).await?;
@@ -860,7 +880,10 @@ fn read_record<'a>(
             if &pin.release != drel || &pin.name != dname || &pin.version != dver {
                 return Err(lib_error("S0903", format!("{who}: its pin `{alias}` does not match its record"), &[], &[]));
             }
-            let v = read_release(cb, drel, memo, reading).await?;
+            let v = read_release(cb, drel, memo, reading).await.map_err(|e| match e.code.as_str() {
+                "newer" if dname == STD_NAME => ShadowError::newer(format!("{who} was built on {dname} {dver}, which")).into(),
+                _ => e,
+            })?;
             if (v.release.name(), v.release.version()) != (dname, dver) {
                 let is = format!("{who}: its pin `{alias}` says {dname} {dver}, but is {} {}", v.release.name(), v.release.version());
                 return Err(lib_error("S0903", is, &["do not install it"], &[]));
@@ -996,7 +1019,7 @@ pub fn make_pin(cb: &mut Codebase, v: &Verified, allow: &[String], require_human
     }
     // Its own tables hold nothing until it writes to them.
     let own = |e: &str| table_eff(e).and_then(table_library).is_some_and(|(lib, _)| lib == v.release.name());
-    let missing: Vec<&String> = v.footprint.iter().filter(|e| !own(e) && !grant_covers(allow.iter(), e)).collect();
+    let missing: Vec<&String> = v.footprint.iter().filter(|e| !own(e) && !covers(allow, e)).collect();
     if !missing.is_empty() {
         // The order: what is allowed so far, then what is missing.
         let mut order: Vec<String> = vec![];

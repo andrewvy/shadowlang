@@ -65,7 +65,7 @@ pub async fn pin_public_deps(
                         st.name,
                         st.dep
                     ),
-                    &[&format!("pin it under another alias first: `shadow lib add {} --version {} --as <alias>`", st.name, st.version)],
+                    &[&format!("pin it under another alias first: `shadow lib add {}@{} --as <alias>`", st.name, st.version)],
                     &[],
                 ));
             };

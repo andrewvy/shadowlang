@@ -8,7 +8,7 @@
 
 use crate::hublink::{Linked, Own, count, link, list};
 use crate::term::aside;
-use crate::workspace::{R, err, err_help, read_config, workspace_root, write_config};
+use crate::workspace::{R, err, err_help, folder_of, read_config, workspace_root, write_config};
 use crate::{Args, starter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -35,7 +35,7 @@ fn env_var(k: &str) -> Option<String> {
 }
 
 fn home() -> PathBuf {
-    env_var("HOME").or_else(|| env_var("USERPROFILE")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+    crate::workspace::home().unwrap_or_else(|| PathBuf::from("."))
 }
 
 // ---------- the session ----------
@@ -148,7 +148,8 @@ pub async fn call_api(url: &str, token: &str, method: &str, p: &str, body: Optio
     }
     let r = rq.send().await.map_err(|e| err("unavailable", format!("can't reach {url}: {e}")))?;
     let status = r.status().as_u16();
-    let j: Value = r.text().await.ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(json!({}));
+    let said = r.text().await.map_err(|e| err("unavailable", format!("the answer of {url} broke off: {e}")))?;
+    let j: Value = serde_json::from_str(&said).unwrap_or(json!({}));
     if !(200..300).contains(&status) {
         let failed = j.pointer("/error/detail/failed").and_then(Value::as_array).cloned().unwrap_or_default();
         let mut msg = j.pointer("/error/message").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| format!("HTTP {status}"));
@@ -268,7 +269,7 @@ fn mmss(ms: i64) -> String {
 pub async fn post_json(http: &reqwest::Client, url: &str, body: Value) -> Result<(u16, Value), reqwest::Error> {
     let r = http.post(url).header("content-type", "application/json").body(body.to_string()).send().await?;
     let status = r.status().as_u16();
-    Ok((status, r.text().await.ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(json!({}))))
+    Ok((status, serde_json::from_str(&r.text().await?).unwrap_or(json!({}))))
 }
 
 /// A Hub's address from what someone typed or copied: `hub.example.com`, `localhost:8080`, or the
@@ -419,13 +420,13 @@ fn next_step(root: &Path, url: &str, projects: &[String]) -> String {
     let store = read_config(root).get("store").and_then(Value::as_str).map(str::to_string);
     if let Some(s) = &store {
         return match s.strip_prefix(&format!("{url}/p/")) {
-            Some(slug) => format!("This folder uses {}\n  {url}/{slug}", bold(slug)),
-            None => format!("This folder uses {s}"),
+            Some(slug) => format!("{} uses {}\n  {url}/{slug}", folder_of(root), bold(slug)),
+            None => format!("{} uses {s}", folder_of(root)),
         };
     }
     let name = folder_project(root).unwrap_or_else(|| "<name>".into());
     if root.join("store").exists() {
-        return format!("This folder keeps its code on this machine. To put it on the Hub:\n  shadow hub project create {name}");
+        return format!("{} keeps its code on this machine. To put it on the Hub:\n  shadow hub project create {name}", folder_of(root));
     }
     match projects {
         [] => format!("To make a project in this folder:\n  shadow hub project create {name}"),
@@ -568,7 +569,7 @@ async fn use_project(s: &HubSession, slug: &str, own: Own, json: bool) -> R<Link
         0 => ". It has no code yet.".into(),
         n => format!(": {} on main{envs}.", count(n, "definition")),
     };
-    eprintln!("{} This folder now uses {}{there}", green("✓"), bold(slug));
+    eprintln!("{} {} now uses {}{there}", green("✓"), folder_of(&root), bold(slug));
     eprintln!("{}", dim(&format!("  {}/{slug}", s.url)));
     if l.left {
         eprintln!("  Its own code is still in {}.", root.join("store").display());
@@ -1115,7 +1116,7 @@ async fn create_project(a: &Args, name: Option<&str>) -> R<u8> {
             return Ok(0);
         }
         if let Some(e) = elsewhere {
-            eprintln!("  This folder still uses {e}.");
+            eprintln!("  {} still uses {e}.", folder_of(&root));
         }
         eprintln!("\nTo work on it in a folder:\n  shadow hub use {slug}\n{}", dim(&format!("  {page}")));
         return Ok(0);

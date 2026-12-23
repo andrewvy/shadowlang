@@ -663,7 +663,7 @@ fn parse_origin(t: &str) -> Value {
         return Value::ctor("Err", vec![Value::text("the URL has no host")]);
     }
     let url = u.origin().ascii_serialization();
-    Value::ctor("Ok", vec![Value::Origin(std::sync::Arc::new(OriginVal { h: String::new(), url }))])
+    Value::ctor("Ok", vec![Value::Origin(std::sync::Arc::new(OriginVal { h: String::new(), url, public: true }))])
 }
 
 /// The body as bytes: the bytes it was given, or its text.

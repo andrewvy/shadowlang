@@ -318,6 +318,19 @@ fn normalize(lines: &[String], work: &Path, shared: &HashSet<String>) -> Vec<Str
                 .replace("simulated Email and Payments)", "Http.send answering what it would have sent)");
             // The project's own libraries came to need no registry after it.
             let s = s.replace(r"\n            (shadowlang/* libraries need none: they come from the public one)", "");
+            // So did an upgrade of several libraries at once, and `css@0.3.0`.
+            let s = [
+                ("<owner/name[@version]|std> [--as", "<owner/name|std> [--version 1.2.0] [--as"),
+                ("diff <alias>[@version]..  ", "diff <alias> [--version v]"),
+                ("upgrade <alias>[@version].. [", "upgrade <alias> [--version v] ["),
+                (r";\n                                            libraries that share a type move together (css ui)", ""),
+                ("diff <alias>.. (", "diff <alias> ("),
+                ("upgrade <alias>.. (", "upgrade <alias> ("),
+                (r#"for what breaks; name several, as in \"css ui\", where they share a type)"#, "for what breaks)"),
+                (" it is pinned under; for a version other than the latest, css@0.3.0", " it is pinned under"),
+            ]
+            .iter()
+            .fold(s, |s, (now, then)| s.replace(now, then));
             // S0501 says in its title what happened.
             let s = s.replace("S0501  changed in the meantime", "S0501  stale base");
             // Docs came after it: the shadow_doc tool, its mention in the instructions, and the

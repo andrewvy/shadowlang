@@ -1,0 +1,1461 @@
+# The life of a small shop on this version of Shadowlang, as every later build plays it again.
+# A line with $ is a command, > is a request, and < is the answer it got. ~ asks again until
+# the answer holds that text. `crates/shadow-cli/tests/it/story.rs` reads this, and writes the
+# answers when SHADOW_WRITE_STORY names this folder.
+
+# ---- the examples of the reference, on a branch of their own ----
+
+$ init
+$ fork main examples
+$ edit examples.shd --on examples
+
+# ---- the first version ----
+
+$ lib add shadowlang/db
+$ lib add shadowlang/stock --allow Db
+$ edit v1.shd
+$ env create live --grant Db,Clock,Config,Declassify,Events,Jobs,Log,Seal,Secrets,Workflows --router app.router
+$ secret keygen live
+$ secret set live hookKey --for signing < a key we share
+$ secret set live staffKey --for signing < sesame
+$ promote live
+$ serve live
+
+> PUT /customers/ada
+> content-type: application/json
+>
+> {"name":"Ada","email":"Ada@Example.org","address":{"street":"1 Main Street","city":"London"},"since":"2026-02-28","tags":["new","kind","new"],"notes":null}
+< 201
+< content-type: application/json
+<
+< {"address":{"city":"London","street":"1 Main Street"},"email":"ada@example.org","name":"Ada","notes":null,"since":"2026-02-28","tags":["kind","new"]}
+
+> PUT /customers/bob
+> content-type: application/json
+>
+> {"name":"Bób 👍🏽 <b>","email":"bob@example.org","address":{"street":"2 \"High\" Street\nFlat 3","city":"Łódź"},"since":"2024-02-29","tags":[],"notes":"pays late"}
+< 201
+< content-type: application/json
+<
+< {"address":{"city":"Łódź","street":"2 \"High\" Street\nFlat 3"},"email":"bob@example.org","name":"Bób 👍🏽 <b>","notes":"pays late","since":"2024-02-29","tags":[]}
+
+> PUT /customers/eve
+> content-type: application/json
+>
+> {"name":"Eve","email":"nowhere","address":{"street":"","city":""},"since":"2026-02-28","tags":[]}
+< 400
+< content-type: application/json
+<
+< {"error":{"code":"bad_request","message":"email: expected an email address"}}
+
+> PUT /customers/eve
+> content-type: application/json
+>
+> {"name":"Eve","email":"eve@example.org","address":{"street":"","city":""},"since":"2026-02-30","tags":[]}
+< 400
+< content-type: application/json
+<
+< {"error":{"code":"bad_request","message":"since: expected a date such as 2026-12-20"}}
+
+> GET /customers/ada
+< 200
+< content-type: application/json
+<
+< {"address":{"city":"London","street":"1 Main Street"},"email":"ada@example.org","name":"Ada","notes":null,"since":"2026-02-28","tags":["kind","new"]}
+
+> GET /customers/bob
+< 200
+< content-type: application/json
+<
+< {"address":{"city":"Łódź","street":"2 \"High\" Street\nFlat 3"},"email":"bob@example.org","name":"Bób 👍🏽 <b>","notes":"pays late","since":"2024-02-29","tags":[]}
+
+> GET /customers/eve
+< 404
+< content-type: application/json
+<
+< {"error":{"code":"not_found","message":"not found"}}
+
+> POST /orders
+> content-type: application/json
+>
+> {"number":1,"customer":"ada","placed":"2026-03-01T08:30:00Z","lines":[{"item":"cup","count":2,"price":"3.50"},{"item":"pen","count":1,"price":"0.999"}],"size":"Medium","rates":{"vat":"0.20","city":"-0.005"},"more":{"gift":[1,null,true,-2.5e-7,9007199254740993],"a \"b\"":{}},"stamp":"AAEC/w=="}
+< 201
+< content-type: application/json
+<
+< {"customer":"ada","express":false,"lines":[{"count":2,"item":"cup","price":"3.50"},{"count":1,"item":"pen","price":"0.999"}],"more":{"gift":[1,null,true,-2.5e-7,9007199254740993],"a \"b\"":{}},"number":1,"placed":"2026-03-01T08:30:00.000Z","rates":{"city":"-0.005","vat":"0.20"},"size":"Medium","stamp":"AAEC/w==","status":"Waiting"}
+
+> POST /orders
+> content-type: application/json
+>
+> {"number":2,"customer":"bob","placed":"2026-03-01T08:30:00.001+02:00","lines":[{"item":"pen","count":1,"price":"0.5"},{"item":"cup","count":4,"price":"1000000.10"}],"size":"Large","rates":{},"more":null,"stamp":"","express":true}
+< 201
+< content-type: application/json
+<
+< {"customer":"bob","express":true,"lines":[{"count":1,"item":"pen","price":"0.5"},{"count":4,"item":"cup","price":"1000000.10"}],"more":null,"number":2,"placed":"2026-03-01T06:30:00.001Z","rates":{},"size":"Large","stamp":"","status":"Waiting"}
+
+> POST /orders
+> content-type: application/json
+>
+> {"number":-3,"customer":"ada","placed":"1969-12-31T23:59:59.999Z","lines":[],"size":"Small","rates":{},"more":[],"stamp":"eA=="}
+< 201
+< content-type: application/json
+<
+< {"customer":"ada","express":false,"lines":[],"more":[],"number":-3,"placed":"1969-12-31T23:59:59.999Z","rates":{},"size":"Small","stamp":"eA==","status":"Waiting"}
+
+> POST /orders
+> content-type: application/json
+>
+> {"number":1,"customer":"ada","placed":"2026-03-01T08:30:00Z","lines":[],"size":"Small","rates":{},"more":[],"stamp":"eA=="}
+< 409
+< content-type: application/json
+<
+< {"error":{"code":"conflict","message":"there is an order 1"}}
+
+> POST /orders
+> content-type: application/json
+>
+> {"number":4,"customer":"eve","placed":"2026-03-01T08:30:00Z","lines":[],"size":"Small","rates":{},"more":[],"stamp":"eA=="}
+< 422
+< content-type: application/json
+<
+< {"error":{"code":"invalid","message":"no such customer: eve"}}
+
+> POST /orders
+> content-type: application/json
+>
+> {"number":4,"customer":"ada","placed":"2026-03-01T08:30:00Z","lines":[],"size":"Huge","rates":{},"more":[],"stamp":"eA=="}
+< 400
+< content-type: application/json
+<
+< {"error":{"code":"bad_request","message":"size: expected one of \"Small\", \"Medium\", \"Large\", found \"Huge\""}}
+
+> GET /orders/1
+< 200
+< content-type: application/json
+<
+< {"customer":"ada","express":false,"lines":[{"count":2,"item":"cup","price":"3.50"},{"count":1,"item":"pen","price":"0.999"}],"more":{"gift":[1,null,true,-2.5e-7,9007199254740993],"a \"b\"":{}},"number":1,"placed":"2026-03-01T08:30:00.000Z","rates":{"city":"-0.005","vat":"0.20"},"size":"Medium","stamp":"AAEC/w==","status":"Waiting"}
+
+> GET /orders/2
+< 200
+< content-type: application/json
+<
+< {"customer":"bob","express":true,"lines":[{"count":1,"item":"pen","price":"0.5"},{"count":4,"item":"cup","price":"1000000.10"}],"more":null,"number":2,"placed":"2026-03-01T06:30:00.001Z","rates":{},"size":"Large","stamp":"","status":"Waiting"}
+
+> GET /orders/-3
+< 200
+< content-type: application/json
+<
+< {"customer":"ada","express":false,"lines":[],"more":[],"number":-3,"placed":"1969-12-31T23:59:59.999Z","rates":{},"size":"Small","stamp":"eA==","status":"Waiting"}
+
+> GET /orders/99
+< 404
+< content-type: application/json
+<
+< {"error":{"code":"not_found","message":"not found"}}
+
+# ---- the second version: a column and a table more, and orders that migrate ----
+
+$ rename Order OrderV1
+$ edit v2.shd
+$ test
+$ env set live --schedule "nightly=daily at 03:00 Europe/Paris=notes.nightly"
+$ promote live
+$ serve live --config "shopName=Ada & Sons"
+
+> GET /orders/1
+> x-request-id: one
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "f315ce19e407c1ddf617559f4f00fd4f98d07ad7ef59091b95ed41fd1896c92d"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-request-id: one
+< x-shop: GET /orders/1
+<
+< {"customer":"ada","delivery":"Post","lines":[{"count":2,"item":"cup","price":"3.50"},{"count":1,"item":"pen","price":"0.999"}],"more":{"gift":[1,null,true,-2.5e-7,9007199254740993],"a \"b\"":{}},"number":1,"placed":"2026-03-01T08:30:00.000Z","rates":{"city":"-0.005","vat":"0.20"},"size":"Medium","stamp":"AAEC/w==","status":"Waiting","total":"7.999"}
+
+> GET /orders/2
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "18beda37f4dbde52babee493d3ced5d7305a594ce4a8a24431d94f742bd57fe1"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /orders/2
+<
+< {"customer":"bob","delivery":{"tag":"Courier","values":[9]},"lines":[{"count":1,"item":"pen","price":"0.5"},{"count":4,"item":"cup","price":"1000000.10"}],"more":null,"number":2,"placed":"2026-03-01T06:30:00.001Z","rates":{},"size":"Large","stamp":"","status":"Waiting","total":"4000000.90"}
+
+> GET /orders/-3
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "29427e058e013ccace042a62752dd6709347559067d9e81c40023c3c9cef162a"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /orders/-3
+<
+< {"customer":"ada","delivery":"Post","lines":[],"more":[],"number":-3,"placed":"1969-12-31T23:59:59.999Z","rates":{},"size":"Small","stamp":"eA==","status":"Waiting","total":"0"}
+
+> GET /customers/bob
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "ac6a9b058aacb7b7e16f43995fa9e660127829b3f5a4649131ec94d13a677e40"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /customers/bob
+<
+< {"address":{"city":"Łódź","street":"2 \"High\" Street\nFlat 3"},"email":"bob@example.org","name":"Bób 👍🏽 <b>","notes":"pays late","phone":null,"since":"2024-02-29","tags":[]}
+
+> PATCH /customers/ada
+> content-type: application/json
+>
+> {"phone":"+44 1","notes":"likes cups"}
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: PATCH /customers/ada
+<
+< {"address":{"city":"London","street":"1 Main Street"},"email":"ada@example.org","name":"Ada","notes":"likes cups","phone":"+44 1","since":"2026-02-28","tags":["kind","new"]}
+
+> PATCH /customers/ada
+> content-type: application/json
+>
+> {"address":{"street":"3 Side Street","city":"London"},"notes":null}
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: PATCH /customers/ada
+<
+< {"address":{"city":"London","street":"3 Side Street"},"email":"ada@example.org","name":"Ada","notes":null,"phone":"+44 1","since":"2026-02-28","tags":["kind","new"]}
+
+> PATCH /customers/bob
+> content-type: application/json
+>
+> {"phone":7}
+< 400
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: PATCH /customers/bob
+<
+< {"error":{"code":"bad_request","message":"phone: expected Text, found 7"}}
+
+> PATCH /customers/nobody
+> content-type: application/json
+>
+> {}
+< 404
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: PATCH /customers/nobody
+<
+< {"error":{"code":"not_found","message":"not found"}}
+
+> POST /staff/stock
+> content-type: application/json
+>
+> {"code":"cup","name":"Cup","count":5}
+< 401
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: POST /staff/stock
+<
+< {"error":{"code":"unauthorized","message":"sign in first"}}
+
+> POST /staff/stock
+> authorization: Bearer open
+> content-type: application/json
+>
+> {"code":"cup","name":"Cup","count":5}
+< 403
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: POST /staff/stock
+<
+< {"error":{"code":"forbidden","message":"that is not the key"}}
+
+> POST /staff/stock
+> authorization: Bearer sesame
+> content-type: application/json
+>
+> {"code":"cup","name":"Cup","count":5}
+< 201
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: POST /staff/stock
+<
+< {"left":5,"name":"Cup"}
+
+> POST /staff/stock
+> authorization: Bearer sesame
+> content-type: application/json
+>
+> {"code":"pen","name":"Pen","count":2}
+< 201
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: POST /staff/stock
+<
+< {"left":2,"name":"Pen"}
+
+> POST /orders/1/pay
+> content-type: application/x-www-form-urlencoded
+>
+> on=tomorrow&note=
+< 400
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: POST /orders/1/pay
+<
+< {"error":{"code":"bad_request","message":"expected a date such as 2026-12-20"}}
+
+> POST /orders/1/pay
+> content-type: application/x-www-form-urlencoded
+>
+> on=2026-03-02&note=thank+you%21
+< 302
+< content-security-policy: frame-ancestors 'none'
+< location: /orders/1
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: POST /orders/1/pay
+
+> POST /orders/1/pay
+> content-type: application/x-www-form-urlencoded
+>
+> on=2026-03-02
+< 409
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: POST /orders/1/pay
+<
+< {"error":{"code":"conflict","message":"paid already"}}
+
+# There are pens for the second order, but not enough cups. So it is as if nobody had tried.
+
+> POST /orders/2/pay
+> content-type: application/x-www-form-urlencoded
+>
+> on=2026-03-02
+< 409
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: POST /orders/2/pay
+<
+< {"error":{"code":"conflict","message":"only 3 of Cup left"}}
+
+> GET /orders/2
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "18beda37f4dbde52babee493d3ced5d7305a594ce4a8a24431d94f742bd57fe1"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /orders/2
+<
+< {"customer":"bob","delivery":{"tag":"Courier","values":[9]},"lines":[{"count":1,"item":"pen","price":"0.5"},{"count":4,"item":"cup","price":"1000000.10"}],"more":null,"number":2,"placed":"2026-03-01T06:30:00.001Z","rates":{},"size":"Large","stamp":"","status":"Waiting","total":"4000000.90"}
+
+> GET /staff/stock
+> authorization: Bearer sesame
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "a7fd093b8c05b776d3f6fd19ddcabec3a366e84a47adc1c805b188830b296c7a"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /staff/stock
+<
+< [{"left":3,"name":"Cup"},{"left":1,"name":"Pen"}]
+
+~ 1 is paid
+> GET /news
+> last-event-id: orders@0
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: text/event-stream; charset=utf-8
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /news
+<
+< : open
+<
+< id: orders@1
+< data: 1 is paid
+
+~ thank you
+> GET /notes/thanked%20for%201
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "e0862c63903d11d644479162682e201a174afc0478f94c0259f0841f6eeba797"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /notes/thanked%20for%201
+<
+< {"text":"thank you, ada"}
+
+> POST /hooks/delivered
+> x-signature: 00
+>
+> {"order":1,"on":"2026-03-04","with":"the red van"}
+< 401
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: POST /hooks/delivered
+<
+< {"error":{"code":"unauthorized","message":"the signature is wrong"}}
+
+> POST /hooks/delivered
+> x-signature: a67e84d5b9672bde24d6c084f67c6ca780fcdcb1cfc1b6f00a0ea5f6f680c6d3
+>
+> {"order":1,"on":"2026-03-04","with":"the red van"}
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: text/plain; charset=utf-8
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: POST /hooks/delivered
+<
+< order 1 was sent
+
+> GET /orders
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "af1a1fc110b6094c48582b0ef83553cb7908d7a4365424eef28e76ef6c88d630"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /orders
+<
+< [2,1]
+
+> GET /orders?page=1
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "f22d10a0f23cd917aaa22839ff5f3f338e68500cb8bb447a7bacaf836c63827f"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /orders
+<
+< [-3]
+
+> GET /orders?size=Small
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "f22d10a0f23cd917aaa22839ff5f3f338e68500cb8bb447a7bacaf836c63827f"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /orders
+<
+< [-3]
+
+> GET /orders?from=7.999&before=2026-03-01T08:30:00Z
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "038966de9f6b9a901b20b4c6ca8b2a46009feebe031babc842d43690c0bc222b"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /orders
+<
+< [2]
+
+> GET /orders?size=Huge
+< 400
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /orders
+<
+< {"error":{"code":"bad_request","message":"expected one of \"Small\", \"Medium\", \"Large\", found \"Huge\""}}
+
+> GET /orders?page=two
+< 400
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /orders
+<
+< {"error":{"code":"bad_request","message":"query: page must be a whole number"}}
+
+> GET /orders.csv
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: text/csv
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /orders.csv
+<
+< number,customer,total
+< -3,ada,0
+< 1,ada,7.999
+< 2,bob,4000000.90
+<
+
+> GET /orders/1/page
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: text/html; charset=utf-8
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /orders/1/page
+<
+< <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Order 1: Ada &amp; Sons</title></head><body><link rel="stylesheet" href="/_shadow/a/5e9063ccc24491be39a9c33f7f6f6d6397cedd875422dcb28f479f17592b54b4.css"><h1>Order 1</h1><section class="order"><p title="for &quot;ada&quot; &amp; co">sent on 2026-03-04 with the red van</p><ul><li class="line" data-count="2">2 x cup, 3.50 each</li><li class="line" data-count="1">1 x pen, 0.999 each</li></ul><p>Total: 7.999</p><form method="post" action="/orders/1/pay"><input name="on" type="date" required disabled><button>Pay</button></form></section></body></html>
+
+> GET /orders/2/page
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: text/html; charset=utf-8
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /orders/2/page
+<
+< <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Order 2: Ada &amp; Sons</title></head><body><link rel="stylesheet" href="/_shadow/a/5e9063ccc24491be39a9c33f7f6f6d6397cedd875422dcb28f479f17592b54b4.css"><h1>Order 2</h1><section class="order"><p title="for &quot;bob&quot; &amp; co">waiting</p><ul><li class="line" data-count="1">1 x pen, 0.5 each</li><li class="line" data-count="4">4 x cup, 1000000.10 each</li></ul><p>Total: 4000000.90, by courier</p><form method="post" action="/orders/2/pay"><input name="on" type="date" required><button>Pay</button></form></section></body></html>
+
+> PUT /reviews/a
+> content-type: application/json
+>
+> {"order":1,"by":"ada","stars":5,"text":"good cups"}
+< 201
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: PUT /reviews/a
+<
+< {"by":"ada","order":1,"stars":5,"text":"good cups"}
+
+# Ada has said something about this order, there is no order 77, and there are no six stars.
+
+> PUT /reviews/b
+> content-type: application/json
+>
+> {"order":1,"by":"ada","stars":1,"text":"bad pens"}
+< 409
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: PUT /reviews/b
+<
+< {"error":{"code":"conflict","message":"unique: order and by of reviews"}}
+
+> PUT /reviews/c
+> content-type: application/json
+>
+> {"order":77,"by":null,"stars":1,"text":"never came"}
+< 409
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: PUT /reviews/c
+<
+< {"error":{"code":"conflict","message":"references: order of reviews"}}
+
+> PUT /reviews/d
+> content-type: application/json
+>
+> {"order":2,"by":null,"stars":6,"text":"the best"}
+< 422
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: PUT /reviews/d
+<
+< {"error":{"code":"invalid","message":"five stars are the most"}}
+
+> GET /notes/review%20d
+< 404
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /notes/review%20d
+<
+< {"error":{"code":"not_found","message":"not found"}}
+
+> GET /notes/review%20a
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "fc2b284d4bc46b095b7e0de84ebbd32e27a6a24b2d29d755cd59ad33fa3cd113"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /notes/review%20a
+<
+< {"text":"good cups"}
+
+> PUT /reviews/e
+> content-type: application/json
+>
+> {"order":2,"by":"bob","stars":4,"text":"dear"}
+< 201
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: PUT /reviews/e
+<
+< {"by":"bob","order":2,"stars":4,"text":"dear"}
+
+> PUT /reviews/f
+> content-type: application/json
+>
+> {"order":2,"by":null,"stars":3,"text":""}
+< 201
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: PUT /reviews/f
+<
+< {"by":null,"order":2,"stars":3,"text":""}
+
+> GET /reviews
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "130810898eb300ab560a1617de62fdf5bb63ad80bb7dde860e993104a26a2c43"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /reviews
+<
+< [{"by":"bob","order":2,"stars":4,"text":"dear"},{"by":"ada","order":1,"stars":5,"text":"good cups"}]
+
+> GET /rounded/3.25
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "693035c62049ecc9d1085cf2bab89b9a95d0a255165640bd89a4a07c931400d2"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /rounded/3.25
+<
+< ["3.30","3.20","3.20","3.30","3.20","3.30","3.20"]
+
+> GET /rounded/-0.151
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "a832ce504b1055474136de7fc4faeec288275afbd1b1c96b9e158d3e0ff1b689"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /rounded/-0.151
+<
+< ["-0.20","-0.20","-0.20","-0.20","-0.10","-0.10","-0.20"]
+
+> POST /scale
+>
+> a36474696d65c11a514b67b066776569676874f93e006662726f6b656ef7
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: text/plain; charset=utf-8
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: POST /scale
+<
+< {"tag":"CMap","values":[[{"first":{"tag":"CText","values":["time"]},"second":{"tag":"CTag","values":[1,{"tag":"CInt","values":[1363896240]}]}},{"first":{"tag":"CText","values":["weight"]},"second":{"tag":"CFloat","values":[4609434218613702656]}},{"first":{"tag":"CText","values":["broken"]},"second":{"tag":"CSimple","values":[23]}}]]} a36474696d65c11a514b67b066776569676874f93e006662726f6b656ef7
+
+> POST /scale
+>
+> a1
+< 400
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: POST /scale
+<
+< {"error":{"code":"bad_request","message":"CBOR: truncated"}}
+
+> PUT /customers/ada/card
+> content-type: application/json
+>
+> {"number":"4000 0000 0000 4242"}
+< 204
+< content-security-policy: frame-ancestors 'none'
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: PUT /customers/ada/card
+
+> GET /customers/ada/card
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: text/plain; charset=utf-8
+< etag: "0315b4020af3eccab7706679580ac87a710d82970733b8719e70af9b57e7b9e6"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /customers/ada/card
+<
+< 4242
+
+> GET /customers/bob/card
+< 404
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /customers/bob/card
+<
+< {"error":{"code":"not_found","message":"not found"}}
+
+> POST /files
+> content-type: multipart/form-data; boundary=xx
+>
+> --xx
+> content-disposition: form-data; name="file"; filename="hello.txt"
+> content-type: text/plain
+>
+> Hello, Łódź
+> --xx--
+>
+< 201
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: POST /files
+<
+< {"contentType":"text/plain","field":"file","filename":"hello.txt","sha256":"f12a298c9ad666beb64a0bff66d21b439bd270e74ec88d3e94a3a42b053ecd1d","size":14}
+
+> POST /files
+< 400
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: POST /files
+<
+< {"error":{"code":"bad_request","message":"attach a file"}}
+
+> GET /files/hello.txt
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: text/plain
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /files/hello.txt
+<
+< Hello, Łódź
+
+> GET /files/nothing.txt
+< 404
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /files/nothing.txt
+<
+< {"error":{"code":"not_found","message":"no such file"}}
+
+> GET /staff/summary
+> authorization: Bearer sesame
+> x-name: Cy
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "1952831ee01979511ae38d8267e240d8b5c0dc5c66ce7b34cee1cfcd93b2dc5b"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /staff/summary
+<
+< {"by":"Cy","cities":{"London":1,"Łódź":1},"customers":2,"earned":"4000008.899","largest":2,"orders":3,"sizes":["Small","Medium","Large"]}
+
+> DELETE /orders/1
+< 405
+< allow: GET, HEAD, OPTIONS
+< content-type: application/json
+<
+< {"error":{"code":"method_not_allowed","message":"/orders/1 does not take DELETE; it takes GET, HEAD, OPTIONS"}}
+
+> HEAD /orders/1
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "56edf876c10c740621745fff0e3a58fb2b470db9a77c80c394d0f41a4c99e0b4"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: HEAD /orders/1
+
+> GET /nowhere
+< 404
+< content-type: application/json
+<
+< {"error":{"code":"not_found","message":"there is no page /nowhere"}}
+
+> GET /visits
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: text/plain; charset=utf-8
+< etag: "453e0253bff44ea675ecf16adc3ff1f9ddbb3f0e7c7676f05633455db02799f9"
+< referrer-policy: same-origin
+< set-cookie: last=today; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400
+< set-cookie: seen=1; Path=/; HttpOnly; SameSite=Lax
+< x-frame-options: DENY
+< x-shop: GET /visits
+<
+< visit 1
+
+> GET /visits
+> cookie: a=b; seen=41; last=today
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: text/plain; charset=utf-8
+< etag: "bf8c608ddf196c98a3348035227a6ca2504adf8bfd7e93231e1b23f0b14b9778"
+< referrer-policy: same-origin
+< set-cookie: last=today; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400
+< set-cookie: seen=42; Path=/; HttpOnly; SameSite=Lax
+< x-frame-options: DENY
+< x-shop: GET /visits
+<
+< visit 42
+
+> PUT /sign
+>
+> Back at 3 o'clock
+< 204
+< content-security-policy: frame-ancestors 'none'
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: PUT /sign
+
+> GET /sign
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: text/plain; charset=utf-8
+< etag: "cd33d6b3f56d6ed5493b290a259caf3b25cb3f11c36e2e18b9361a5febbdde0c"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /sign
+<
+< Back at 3 o'clock
+
+> POST /customers/bob/greet
+< 202
+< content-security-policy: frame-ancestors 'none'
+< content-type: text/plain; charset=utf-8
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: POST /customers/bob/greet
+<
+< a letter is on its way
+
+~ is this address yours?
+> GET /letters
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "8ddb9e0127375302b5ac81d7370992bf2bfef06d94ee9f74375034664a0188e0"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /letters
+<
+< [{"text":"Dear Bób 👍🏽 <b>, is this address yours?","to":"bob@example.org"}]
+
+$ serve live --no-background
+
+> POST /orders/-3/remind/1
+< 202
+< content-security-policy: frame-ancestors 'none'
+< content-type: text/plain; charset=utf-8
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: POST /orders/-3/remind/1
+<
+< later
+
+> GET /notes/reminded%20ada
+< 404
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /notes/reminded%20ada
+<
+< {"error":{"code":"not_found","message":"not found"}}
+
+$ stop
+
+# ---- what is in this folder was saved here. Later builds go on from it ----
+
+$ saved
+
+$ same edit v2.shd
+$ same edit examples.shd --on examples
+$ test
+$ test --on examples
+$ lib verify
+$ serve live --config "shopName=Ada & Sons"
+
+> GET /customers/ada
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "eeecbb1aff978e61b11ab801eb8f700553702cf3080702fd9810d3873a1c6f71"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /customers/ada
+<
+< {"address":{"city":"London","street":"3 Side Street"},"email":"ada@example.org","name":"Ada","notes":null,"phone":"+44 1","since":"2026-02-28","tags":["kind","new"]}
+
+> GET /customers/bob
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "ac6a9b058aacb7b7e16f43995fa9e660127829b3f5a4649131ec94d13a677e40"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /customers/bob
+<
+< {"address":{"city":"Łódź","street":"2 \"High\" Street\nFlat 3"},"email":"bob@example.org","name":"Bób 👍🏽 <b>","notes":"pays late","phone":null,"since":"2024-02-29","tags":[]}
+
+> GET /orders/1
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "56edf876c10c740621745fff0e3a58fb2b470db9a77c80c394d0f41a4c99e0b4"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /orders/1
+<
+< {"customer":"ada","delivery":"Post","lines":[{"count":2,"item":"cup","price":"3.50"},{"count":1,"item":"pen","price":"0.999"}],"more":{"gift":[1,null,true,-2.5e-7,9007199254740993],"a \"b\"":{}},"number":1,"placed":"2026-03-01T08:30:00.000Z","rates":{"city":"-0.005","vat":"0.20"},"size":"Medium","stamp":"AAEC/w==","status":{"tag":"Sent","values":["2026-03-04","the red van"]},"total":"7.999"}
+
+> GET /orders/2
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "18beda37f4dbde52babee493d3ced5d7305a594ce4a8a24431d94f742bd57fe1"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /orders/2
+<
+< {"customer":"bob","delivery":{"tag":"Courier","values":[9]},"lines":[{"count":1,"item":"pen","price":"0.5"},{"count":4,"item":"cup","price":"1000000.10"}],"more":null,"number":2,"placed":"2026-03-01T06:30:00.001Z","rates":{},"size":"Large","stamp":"","status":"Waiting","total":"4000000.90"}
+
+> GET /orders/-3
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "29427e058e013ccace042a62752dd6709347559067d9e81c40023c3c9cef162a"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /orders/-3
+<
+< {"customer":"ada","delivery":"Post","lines":[],"more":[],"number":-3,"placed":"1969-12-31T23:59:59.999Z","rates":{},"size":"Small","stamp":"eA==","status":"Waiting","total":"0"}
+
+> GET /orders
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "af1a1fc110b6094c48582b0ef83553cb7908d7a4365424eef28e76ef6c88d630"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /orders
+<
+< [2,1]
+
+> GET /orders?from=7.999&before=2026-03-01T08:30:00Z
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "038966de9f6b9a901b20b4c6ca8b2a46009feebe031babc842d43690c0bc222b"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /orders
+<
+< [2]
+
+> GET /reviews
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "130810898eb300ab560a1617de62fdf5bb63ad80bb7dde860e993104a26a2c43"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /reviews
+<
+< [{"by":"bob","order":2,"stars":4,"text":"dear"},{"by":"ada","order":1,"stars":5,"text":"good cups"}]
+
+> PUT /reviews/g
+> content-type: application/json
+>
+> {"order":1,"by":"ada","stars":2,"text":"again"}
+< 409
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: PUT /reviews/g
+<
+< {"error":{"code":"conflict","message":"unique: order and by of reviews"}}
+
+> GET /orders/1/page
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: text/html; charset=utf-8
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /orders/1/page
+<
+< <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Order 1: Ada &amp; Sons</title></head><body><link rel="stylesheet" href="/_shadow/a/5e9063ccc24491be39a9c33f7f6f6d6397cedd875422dcb28f479f17592b54b4.css"><h1>Order 1</h1><section class="order"><p title="for &quot;ada&quot; &amp; co">sent on 2026-03-04 with the red van</p><ul><li class="line" data-count="2">2 x cup, 3.50 each</li><li class="line" data-count="1">1 x pen, 0.999 each</li></ul><p>Total: 7.999</p><form method="post" action="/orders/1/pay"><input name="on" type="date" required disabled><button>Pay</button></form></section></body></html>
+
+> GET /customers/ada/card
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: text/plain; charset=utf-8
+< etag: "0315b4020af3eccab7706679580ac87a710d82970733b8719e70af9b57e7b9e6"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /customers/ada/card
+<
+< 4242
+
+> GET /files/hello.txt
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: text/plain
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /files/hello.txt
+<
+< Hello, Łódź
+
+> GET /sign
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: text/plain; charset=utf-8
+< etag: "cd33d6b3f56d6ed5493b290a259caf3b25cb3f11c36e2e18b9361a5febbdde0c"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /sign
+<
+< Back at 3 o'clock
+
+> GET /staff/summary
+> authorization: Bearer sesame
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "53c4eb5f87976141eef9170f770ace5db9c686e7cc588d85652780f682d0da3c"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /staff/summary
+<
+< {"by":"someone","cities":{"London":1,"Łódź":1},"customers":2,"earned":"4000008.899","largest":2,"orders":3,"sizes":["Small","Medium","Large"]}
+
+> GET /staff/stock
+> authorization: Bearer sesame
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "a7fd093b8c05b776d3f6fd19ddcabec3a366e84a47adc1c805b188830b296c7a"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /staff/stock
+<
+< [{"left":3,"name":"Cup"},{"left":1,"name":"Pen"}]
+
+~ 1 is paid
+> GET /news
+> last-event-id: orders@0
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: text/event-stream; charset=utf-8
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /news
+<
+< : open
+<
+< id: orders@1
+< data: 1 is paid
+
+# The job that was waiting runs, and the workflow goes on where it was.
+
+~ is due
+> GET /notes/reminded%20ada
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "0cc1dcaffba794d21a02c324234066492cde47494adf6eea2612e4a0582db21a"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /notes/reminded%20ada
+<
+< {"text":"order -3: 0 is due"}
+
+> POST /customers/bob/confirm
+>
+> yes, it is
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: text/plain; charset=utf-8
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: POST /customers/bob/confirm
+<
+< thanks
+
+~ in order
+> GET /notes/welcomed%20bob
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "9a81db9f57fa2cb93bd75589828042ee4aeeb174992f95ce9236db760edb6566"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /notes/welcomed%20bob
+<
+< {"text":"letters Some(1) and Some(2), in order"}
+
+> GET /letters
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "270714d3c4e5161cf6a75738c08a3bcef0a3e51e6c6e6155c481c4c38121fba0"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /letters
+<
+< [{"text":"Dear Bób 👍🏽 <b>, is this address yours?","to":"bob@example.org"},{"text":"Dear Bób 👍🏽 <b>, thank you for writing \"yes, it is\".","to":"bob@example.org"}]
+
+> POST /customers/bob/confirm
+>
+> yes, it is
+< 404
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: POST /customers/bob/confirm
+<
+< {"error":{"code":"not_found","message":"not found"}}
+
+> POST /orders
+> content-type: application/json
+>
+> {"number":5,"customer":"bob","placed":"2026-03-05T00:00:00Z","lines":[{"item":"cup","count":1,"price":"3.50"}],"size":"Small","rates":{},"more":{},"stamp":"","express":true}
+< 201
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: POST /orders
+<
+< {"customer":"bob","delivery":{"tag":"Courier","values":[9]},"lines":[{"count":1,"item":"cup","price":"3.50"}],"more":{},"number":5,"placed":"2026-03-05T00:00:00.000Z","rates":{},"size":"Small","stamp":"","status":"Waiting","total":"3.50"}
+
+> POST /orders/5/pay
+> content-type: application/x-www-form-urlencoded
+>
+> on=2026-03-05
+< 302
+< content-security-policy: frame-ancestors 'none'
+< location: /orders/5
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: POST /orders/5/pay
+
+> DELETE /staff/customers/ada
+> authorization: Bearer sesame
+< 204
+< content-security-policy: frame-ancestors 'none'
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: DELETE /staff/customers/ada
+
+> GET /reviews
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "016aff6d25c3c102766f18cc5825388ed58f1f2c551c337cda18b3559a393357"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /reviews
+<
+< [{"by":"bob","order":2,"stars":4,"text":"dear"},{"by":null,"order":1,"stars":5,"text":"good cups"}]
+
+> GET /customers/ada
+< 404
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /customers/ada
+<
+< {"error":{"code":"not_found","message":"not found"}}
+
+# ---- back to the first version, and forward again ----
+
+$ rollback live
+$ serve live
+
+> GET /orders/1
+< 200
+< content-type: application/json
+<
+< {"customer":"ada","express":false,"lines":[{"count":2,"item":"cup","price":"3.50"},{"count":1,"item":"pen","price":"0.999"}],"more":{"gift":[1,null,true,-2.5e-7,9007199254740993],"a \"b\"":{}},"number":1,"placed":"2026-03-01T08:30:00.000Z","rates":{"city":"-0.005","vat":"0.20"},"size":"Medium","stamp":"AAEC/w==","status":{"tag":"Sent","values":["2026-03-04","the red van"]}}
+
+> GET /orders/2
+< 200
+< content-type: application/json
+<
+< {"customer":"bob","express":true,"lines":[{"count":1,"item":"pen","price":"0.5"},{"count":4,"item":"cup","price":"1000000.10"}],"more":null,"number":2,"placed":"2026-03-01T06:30:00.001Z","rates":{},"size":"Large","stamp":"","status":"Waiting"}
+
+> GET /orders/5
+< 200
+< content-type: application/json
+<
+< {"customer":"bob","express":true,"lines":[{"count":1,"item":"cup","price":"3.50"}],"more":{},"number":5,"placed":"2026-03-05T00:00:00.000Z","rates":{},"size":"Small","stamp":"","status":{"tag":"Paid","values":["2026-03-05"]}}
+
+> GET /customers/bob
+< 200
+< content-type: application/json
+<
+< {"address":{"city":"Łódź","street":"2 \"High\" Street\nFlat 3"},"email":"bob@example.org","name":"Bób 👍🏽 <b>","notes":"pays late","since":"2024-02-29","tags":[]}
+
+> POST /orders
+> content-type: application/json
+>
+> {"number":6,"customer":"bob","placed":"2026-03-06T00:00:00Z","lines":[{"item":"cup","count":3,"price":"3.50"}],"size":"Small","rates":{},"more":{},"stamp":"","express":true}
+< 201
+< content-type: application/json
+<
+< {"customer":"bob","express":true,"lines":[{"count":3,"item":"cup","price":"3.50"}],"more":{},"number":6,"placed":"2026-03-06T00:00:00.000Z","rates":{},"size":"Small","stamp":"","status":"Waiting"}
+
+$ forward live
+$ serve live --config "shopName=Ada & Sons"
+
+> GET /orders/1
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "56edf876c10c740621745fff0e3a58fb2b470db9a77c80c394d0f41a4c99e0b4"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /orders/1
+<
+< {"customer":"ada","delivery":"Post","lines":[{"count":2,"item":"cup","price":"3.50"},{"count":1,"item":"pen","price":"0.999"}],"more":{"gift":[1,null,true,-2.5e-7,9007199254740993],"a \"b\"":{}},"number":1,"placed":"2026-03-01T08:30:00.000Z","rates":{"city":"-0.005","vat":"0.20"},"size":"Medium","stamp":"AAEC/w==","status":{"tag":"Sent","values":["2026-03-04","the red van"]},"total":"7.999"}
+
+> GET /orders/2
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "18beda37f4dbde52babee493d3ced5d7305a594ce4a8a24431d94f742bd57fe1"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /orders/2
+<
+< {"customer":"bob","delivery":{"tag":"Courier","values":[9]},"lines":[{"count":1,"item":"pen","price":"0.5"},{"count":4,"item":"cup","price":"1000000.10"}],"more":null,"number":2,"placed":"2026-03-01T06:30:00.001Z","rates":{},"size":"Large","stamp":"","status":"Waiting","total":"4000000.90"}
+
+> GET /orders/6
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "07d1fc148d78d8f5d3c03cd13f0ee060692d32bef60609c7a123cd8f27266268"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /orders/6
+<
+< {"customer":"bob","delivery":{"tag":"Courier","values":[9]},"lines":[{"count":3,"item":"cup","price":"3.50"}],"more":{},"number":6,"placed":"2026-03-06T00:00:00.000Z","rates":{},"size":"Small","stamp":"","status":"Waiting","total":"10.50"}
+
+> GET /customers/bob
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "ac6a9b058aacb7b7e16f43995fa9e660127829b3f5a4649131ec94d13a677e40"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /customers/bob
+<
+< {"address":{"city":"Łódź","street":"2 \"High\" Street\nFlat 3"},"email":"bob@example.org","name":"Bób 👍🏽 <b>","notes":"pays late","phone":null,"since":"2024-02-29","tags":[]}
+
+> GET /reviews
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "016aff6d25c3c102766f18cc5825388ed58f1f2c551c337cda18b3559a393357"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /reviews
+<
+< [{"by":"bob","order":2,"stars":4,"text":"dear"},{"by":null,"order":1,"stars":5,"text":"good cups"}]
+
+> PUT /reviews/h
+> content-type: application/json
+>
+> {"order":6,"by":"ada","stars":4,"text":"who?"}
+< 409
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: PUT /reviews/h
+<
+< {"error":{"code":"conflict","message":"references: by of reviews"}}
+
+> PUT /reviews/h
+> content-type: application/json
+>
+> {"order":6,"by":"bob","stars":4,"text":"three more"}
+< 201
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: PUT /reviews/h
+<
+< {"by":"bob","order":6,"stars":4,"text":"three more"}
+
+> GET /orders.csv
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: text/csv
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /orders.csv
+<
+< number,customer,total
+< -3,ada,0
+< 1,ada,7.999
+< 2,bob,4000000.90
+< 5,bob,3.50
+< 6,bob,10.50
+<
+
+# ---- on to the newest standard library ----
+
+$ lib upgrade std
+$ test
+$ promote live
+$ serve live --config "shopName=Ada & Sons"
+
+> GET /orders/1
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "56edf876c10c740621745fff0e3a58fb2b470db9a77c80c394d0f41a4c99e0b4"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /orders/1
+<
+< {"customer":"ada","delivery":"Post","lines":[{"count":2,"item":"cup","price":"3.50"},{"count":1,"item":"pen","price":"0.999"}],"more":{"gift":[1,null,true,-2.5e-7,9007199254740993],"a \"b\"":{}},"number":1,"placed":"2026-03-01T08:30:00.000Z","rates":{"city":"-0.005","vat":"0.20"},"size":"Medium","stamp":"AAEC/w==","status":{"tag":"Sent","values":["2026-03-04","the red van"]},"total":"7.999"}
+
+> GET /orders/2
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "18beda37f4dbde52babee493d3ced5d7305a594ce4a8a24431d94f742bd57fe1"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /orders/2
+<
+< {"customer":"bob","delivery":{"tag":"Courier","values":[9]},"lines":[{"count":1,"item":"pen","price":"0.5"},{"count":4,"item":"cup","price":"1000000.10"}],"more":null,"number":2,"placed":"2026-03-01T06:30:00.001Z","rates":{},"size":"Large","stamp":"","status":"Waiting","total":"4000000.90"}
+
+> GET /orders/6
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "07d1fc148d78d8f5d3c03cd13f0ee060692d32bef60609c7a123cd8f27266268"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /orders/6
+<
+< {"customer":"bob","delivery":{"tag":"Courier","values":[9]},"lines":[{"count":3,"item":"cup","price":"3.50"}],"more":{},"number":6,"placed":"2026-03-06T00:00:00.000Z","rates":{},"size":"Small","stamp":"","status":"Waiting","total":"10.50"}
+
+> GET /orders/2/page
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: text/html; charset=utf-8
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /orders/2/page
+<
+< <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Order 2: Ada &amp; Sons</title></head><body><link rel="stylesheet" href="/_shadow/a/5e9063ccc24491be39a9c33f7f6f6d6397cedd875422dcb28f479f17592b54b4.css"><h1>Order 2</h1><section class="order"><p title="for &quot;bob&quot; &amp; co">waiting</p><ul><li class="line" data-count="1">1 x pen, 0.5 each</li><li class="line" data-count="4">4 x cup, 1000000.10 each</li></ul><p>Total: 4000000.90, by courier</p><form method="post" action="/orders/2/pay"><input name="on" type="date" required><button>Pay</button></form></section></body></html>
+
+> GET /customers/bob
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "ac6a9b058aacb7b7e16f43995fa9e660127829b3f5a4649131ec94d13a677e40"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /customers/bob
+<
+< {"address":{"city":"Łódź","street":"2 \"High\" Street\nFlat 3"},"email":"bob@example.org","name":"Bób 👍🏽 <b>","notes":"pays late","phone":null,"since":"2024-02-29","tags":[]}
+
+> GET /reviews
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "9227da1fc2363798bc6d2507fe10b3964c484afbaf20b88e74d23a7ee1228e4f"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /reviews
+<
+< [{"by":"bob","order":2,"stars":4,"text":"dear"},{"by":"bob","order":6,"stars":4,"text":"three more"},{"by":null,"order":1,"stars":5,"text":"good cups"}]
+
+> GET /rounded/3.25
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "693035c62049ecc9d1085cf2bab89b9a95d0a255165640bd89a4a07c931400d2"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /rounded/3.25
+<
+< ["3.30","3.20","3.20","3.30","3.20","3.30","3.20"]
+
+> GET /orders?size=Small
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "eaea8a5749a907fb0ffc3dac2ecee4257f65db514ce2b86b64669e5c3d196aaa"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /orders
+<
+< [6,5]
+
+> GET /staff/summary
+> authorization: Bearer sesame
+< 200
+< content-security-policy: frame-ancestors 'none'
+< content-type: application/json
+< etag: "d5442f4a04e5b5978701de257027a23997d09e122417ee64318eaab00a9e01e4"
+< referrer-policy: same-origin
+< x-frame-options: DENY
+< x-shop: GET /staff/summary
+<
+< {"by":"someone","cities":{"Łódź":1},"customers":1,"earned":"4000022.899","largest":2,"orders":5,"sizes":["Small","Small","Small","Medium","Large"]}
+
+$ stop

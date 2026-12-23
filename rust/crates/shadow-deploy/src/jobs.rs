@@ -9,7 +9,7 @@
 use crate::Result;
 use crate::records::{Entries, EnvRecord, Jobs, align_history};
 use indexmap::{IndexMap, IndexSet};
-use shadow_codebase::{Codebase, NsMap};
+use shadow_codebase::{Codebase, NsMap, readable};
 use shadow_core::ast::{Def, ExprKind, Type};
 use shadow_core::hash::utf16_cmp;
 use shadow_lang::core::{by_hash, direct_deps, later_args, walk_expr};
@@ -84,12 +84,12 @@ pub async fn next(cb: &mut Codebase, cur: &EnvRecord, back_to: Option<usize>, (n
     let earlier = cur.history.len();
     let mut served: Vec<(&String, Option<Entries>)> = cur.history.iter().zip(align_history(earlier, cur.entry_history.as_ref())).collect();
     served.push((now, Some(cur.entries.clone())));
-    let versions = versions(cb, served).await;
-    let mut out = Next { jobs: jobs_in(cb, &versions[..back_to.unwrap_or(earlier + 1)], ns).await, ..Next::default() };
+    let versions = versions(cb, served).await?;
+    let mut out = Next { jobs: jobs_in(cb, &versions[..back_to.unwrap_or(earlier + 1)], ns).await?, ..Next::default() };
     if out.jobs.is_empty() {
         return Ok(out);
     }
-    let now = jobs_in(cb, &versions[..earlier], &versions[earlier].ns).await;
+    let now = jobs_in(cb, &versions[..earlier], &versions[earlier].ns).await?;
     let roots: Vec<String> = entries.values().cloned().collect();
     let reached = cb.closure(&roots).await?;
     for (f, (names, runs)) in &out.jobs {
@@ -113,7 +113,7 @@ pub async fn next(cb: &mut Codebase, cur: &EnvRecord, back_to: Option<usize>, (n
 
 /// What the jobs that these versions queue, the oldest first, run in the version `ns`, by function,
 /// where that doesn't have it.
-async fn jobs_in(cb: &mut Codebase, from: &[Version], ns: &NsMap) -> IndexMap<String, (Vec<String>, Runs)> {
+async fn jobs_in(cb: &mut Codebase, from: &[Version], ns: &NsMap) -> Result<IndexMap<String, (Vec<String>, Runs)>> {
     let there: HashSet<&String> = ns.values().collect();
     let queued: IndexSet<&String> = from.iter().rev().flat_map(|v| &*v.queues).filter(|f| !there.contains(f)).collect();
     // All that each may be called now. A name that is gone where the function has another one was
@@ -140,24 +140,24 @@ async fn jobs_in(cb: &mut Codebase, from: &[Version], ns: &NsMap) -> IndexMap<St
         let runs = match run {
             _ if names.iter().any(|n| ns.get(*n) != run) => Runs::Unclear,
             None => Runs::Nothing,
-            Some(run) if cb.takes_the_same(f, run).await.unwrap_or(false) => Runs::This(run.clone()),
+            Some(run) if readable(cb.takes_the_same(f, run).await)?.unwrap_or(false) => Runs::This(run.clone()),
             Some(_) => Runs::TakesOther,
         };
         out.insert(f.clone(), (names.iter().map(|n| n.to_string()).collect(), runs));
     }
-    out
+    Ok(out)
 }
 
 /// These versions, given with their entry points. One whose code is not in this store any more has
 /// nothing in it: its jobs run what they were queued with.
-async fn versions(cb: &mut Codebase, served: Vec<(&String, Option<Entries>)>) -> Vec<Version> {
+async fn versions(cb: &mut Codebase, served: Vec<(&String, Option<Entries>)>) -> Result<Vec<Version>> {
     let mut out = vec![];
     let mut known = HashMap::new();
     let mut read = HashMap::new();
     for (h, entries) in served {
-        out.push(version(cb, h, entries, &mut known, &mut read).await.unwrap_or_default());
+        out.push(readable(version(cb, h, entries, &mut known, &mut read).await)?.unwrap_or_default());
     }
-    out
+    Ok(out)
 }
 
 /// A definition's code: the terms it uses, and the functions it queues.

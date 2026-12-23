@@ -17,7 +17,7 @@ use shadow_core::text::counted;
 use shadow_deploy::env::{Environments, behind};
 use shadow_deploy::records::EnvRecord;
 use shadow_lang::core::{
-    eff_base, eff_head, grant_covers, granted_effects, is_builtin_type, is_builtin_typedef, library_table, signal_type, table_eff, tables, walk_expr,
+    covers, eff_base, eff_head, granted_effects, is_builtin_type, is_builtin_typedef, library_table, signal_type, table_eff, tables, walk_expr,
     written_builtins,
 };
 use shadow_lang::parser::parse_type;
@@ -310,10 +310,24 @@ impl<'a> Navigator<'a> {
         Ok((hash, ns))
     }
 
+    /// What a definition is, in one line: a function's type, a type's fields.
     pub fn sig_of(cb: &Codebase, naming: &Naming, d: &Def, name: &str) -> String {
         let names = naming.of(cb, name);
         match d {
-            Def::Type(t) => type_summary(t, &names, name),
+            Def::Type(t) => {
+                let word = match &**t {
+                    TypeDef { origin: Some(address), .. } => return format!("origin {address}"),
+                    TypeDef { asset: Some(file), .. } => return format!("asset {}", file.media),
+                    TypeDef { opaque: Some(_), .. } => return "opaque type".into(),
+                    TypeDef { effect: true, .. } => "effect",
+                    TypeDef { trait_: true, .. } => "trait",
+                    _ => "",
+                };
+                match (word, type_summary(t, &names, name)) {
+                    ("", said) if said.is_empty() => "type".into(),
+                    (word, said) => format!("{word} {said}").trim().to_string(),
+                }
+            }
             Def::Test(_) => "test".into(),
             Def::Table(t) => print_type(&Type::Named { h: "Table".into(), args: Some(vec![t.key.clone(), t.row.clone()]) }, &names, None, &[]),
             Def::Lib(l) => format!("library {} {}", l.name, l.version),
@@ -402,7 +416,7 @@ impl<'a> Navigator<'a> {
         let fits = |sig: &Type| -> Option<(f64, String)> {
             let Type::Fn { eff, .. } = sig else { return None };
             if let Some(qe) = &query.effects
-                && !granted_effects(eff).iter().all(|e| grant_covers(qe, e))
+                && !granted_effects(eff).iter().all(|e| covers(qe, e))
             {
                 return None;
             }

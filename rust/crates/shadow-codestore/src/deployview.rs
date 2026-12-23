@@ -49,7 +49,7 @@ use shadow_deploy::requests::{Merged, Request};
 use shadow_deploy::secrets;
 use shadow_deploy::trust::change_id;
 use shadow_deploy::util::iso;
-use shadow_deploy::{NS_TRUST, SignedEntry, Trust};
+use shadow_deploy::{NS_TRUST, SignedEntry, Trust, approved_with};
 use shadow_runtime::router::ROUTER;
 use shadow_runtime::schedule;
 use shadow_store::{ObjectStore, PARALLEL_READS};
@@ -1110,7 +1110,15 @@ async fn one_trust_change(store: &Arc<GuardedStore>, id: &str) -> R<Value> {
     let missing = || err("missing", format!("there is no trust change {id}"));
     let se = get_json::<SignedEntry>(store, &format!("pendingtrust/{id}")).await?.ok_or_else(missing)?;
     let t = store.trust().await.map_err(store_fail)?.ok_or_else(missing)?;
-    trust_change(store, &t, &log_before(&t, seq_of(&se))?, id, &se).await
+    let log = log_before(&t, seq_of(&se))?;
+    let mut v = trust_change(store, &t, &log, id, &se).await?;
+    if v["outcome"].is_null()
+        && let Some(lines) = v["lines"].as_array().cloned()
+    {
+        let more = approved_with(&mut codebase(store), &log, &v["entry"]).await?;
+        v["lines"] = lines.into_iter().chain(more.into_iter().map(Value::from)).collect();
+    }
+    Ok(v)
 }
 
 /// The trust changes that landed or can't any more, the last one asked for first.

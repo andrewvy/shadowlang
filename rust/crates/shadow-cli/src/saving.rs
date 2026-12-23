@@ -29,6 +29,14 @@ pub fn project(ws: &Workspace) -> PathBuf {
     root.parent().map(Path::to_path_buf).unwrap_or(root)
 }
 
+/// A file as commands in the current folder call it: `../app.shd` from a folder inside the project.
+pub fn from_here(full: &Path) -> String {
+    let here = std::env::current_dir().and_then(std::fs::canonicalize).unwrap_or_default();
+    let up = here.ancestors().enumerate().find_map(|(up, dir)| Some((up, full.strip_prefix(dir).ok()?)));
+    let label = up.map(|(up, inside)| (0..up).map(|_| Path::new("..")).chain([inside]).collect::<PathBuf>());
+    label.as_deref().unwrap_or(full).to_string_lossy().into_owned()
+}
+
 /// A file as the project calls it, whatever folder it is named from.
 pub fn path_of(ws: &Workspace, file: &str) -> String {
     let full = std::fs::canonicalize(file).unwrap_or_else(|_| PathBuf::from(file));
@@ -152,9 +160,7 @@ pub async fn pull(ws: &mut Workspace, a: &Args, json: bool, branch: &str, look: 
     let (notes, author, project) = (notes(ws), ws.identity.clone(), project(ws));
     let named: Vec<String> = a.pos[1..].to_vec();
     let files: Vec<String> = if named.is_empty() {
-        let here = std::env::current_dir().and_then(std::fs::canonicalize).unwrap_or_default();
-        let short = |f: String| project.join(&f).strip_prefix(&here).map(|p| p.to_string_lossy().into_owned()).unwrap_or(f);
-        notes.files(branch).into_iter().filter(|f| project.join(f).is_file()).map(short).collect()
+        notes.files(branch).into_iter().map(|f| project.join(f)).filter(|f| f.is_file()).map(|f| from_here(&f)).collect()
     } else {
         named
     };

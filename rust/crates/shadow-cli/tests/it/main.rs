@@ -9,6 +9,7 @@ mod examples;
 
 mod agents;
 mod algorithms;
+mod any_folder;
 mod approve;
 mod changes;
 mod changes_rehash;
@@ -42,4 +43,5 @@ mod story;
 mod surface;
 #[cfg(target_os = "linux")]
 mod terminal;
+mod together;
 mod trust_rules;

@@ -30,29 +30,30 @@ mod workspace;
 
 use admin::{Landed, RuleFlags, env_rule, key_for, list_pending_trust, load_pending_trust, parse_ttl, sign_and_land, trust_init};
 use approve::Change;
-use format::{describe_algorithms, describe_trust, format_changes, format_edit, format_held, format_review, lint_table};
+use format::{Row, describe_algorithms, describe_trust, format_changes, format_edit, format_held, format_review, lint_table, listing, names_only};
 use hublink::count;
 use serde_json::{Map, Value, json};
 use shadow_codebase::fix::{FixOptions, line_diff};
-use shadow_codebase::{EditRequest, NsMap, TableNames};
+use shadow_codebase::{EditRequest, Listed, NsMap, TableNames};
 use shadow_core::ast::{Def, Type};
 use shadow_core::error::{Help, ShadowError};
 use shadow_core::{FsStore, check_object, nested, short_hash};
 use shadow_deploy::brings;
 use shadow_deploy::comments::{self, About};
 use shadow_deploy::env::PromoteOptions;
-use shadow_deploy::keys::expand_home;
-use shadow_deploy::look::{Look, pad};
+use shadow_deploy::keys::{expand_home, write_private};
+use shadow_deploy::look::{Look, pad, table, width};
 use shadow_deploy::records::{EnvRecord, adoption_of};
 use shadow_deploy::renew;
 use shadow_deploy::routes::Router;
 use shadow_deploy::tables::{self, Done};
 use shadow_deploy::trust::AlgPolicy;
 use shadow_deploy::util::{handle, iso_now};
-use shadow_deploy::{Sign, SshKeygenSigner};
+use shadow_deploy::{Sign, SshKeygenSigner, approved_with};
 use shadow_lang::core::table_library;
 use shadow_lang::diagnostics::{RenderOpts, close_matches, diagnostic_json, explain, explain_index, render_all, render_warnings};
 use shadow_lang::lint::{GROUPS, Level, LintConfig, check_lint_name};
+use shadow_tools::nav::{Hit, Navigator};
 use shadow_tools::saved;
 use shadow_tools::workbench::{Diag, SaveOptions, SaveResult, is_workbench, save_workbench, split_doc};
 use std::collections::HashMap;
@@ -62,8 +63,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use term::{look, stderr_color, stdout_color};
 use workspace::{
-    DEV_ENV, Init, R, Workspace, err, err_help, human_keys, human_signer, init_workspace, open_data_store, open_workspace, open_workspace_with,
-    remember_trust_root, workspace_root, write_config,
+    DEV_ENV, Init, R, Workspace, err, err_help, folder_of, human_keys, human_signer, init_workspace, no_project, open_data_store, open_workspace,
+    open_workspace_with, remember_trust_root, root_above, root_here, workspace_root, write_config,
 };
 
 /// What `shadow` says by itself: enough to start with, and where the rest is.
@@ -122,8 +123,8 @@ const HELP: &str = "Codebase
                                             all that you saved to it
   shadow edit <file>                        the same as save
   shadow rename <old> <new> | delete <name>
-  shadow ls [<text>] [--long]               the names, or only those whose name or type has the text; a long
-                                            list leaves types and hashes out unless --long
+  shadow ls [<text>] [--long]               the names and what each is, or only those with the text in their
+                                            name or type; more than 60 are names only, unless --long
   shadow view <name> | deps <name> | callers <name> | pack <name>
   shadow find <query> [--env <env>]         by name, type (': Text -> Int'), effect ('!Net': what can change
                                             things elsewhere) or address ('GET /notes/42': what answers it)
@@ -836,7 +837,7 @@ async fn main_inner(argv: &[String]) -> R<u8> {
         return hubcli::store_command(&a).await;
     }
     if cmd == "init" {
-        let Init { mut ws, new, created_dev } = init_workspace(None, !a.on("no-dev"), !a.on("no-std")).await?;
+        let Init { mut ws, new, created_dev } = init_workspace(Some(root_here()), !a.on("no-dev"), !a.on("no-std")).await?;
         let wrote = starter::write(&ws.root, new && !a.on("no-app"), !a.on("no-agents"))?;
         let look = look(&ws);
         let near = std::env::current_dir().is_ok_and(|d| ws.root == d.join(".shadow"));
@@ -844,6 +845,9 @@ async fn main_inner(argv: &[String]) -> R<u8> {
         let mut text = if new { look.done(&format!("Made a project in {here}")) } else { format!("There is a project in {here} already") };
         if !wrote.is_empty() {
             text += &format!("\n{}", starter::says(&look, &wrote));
+        }
+        if let Some(other) = root_above().filter(|_| new && near) {
+            text += &format!("\n{}", look.dim(&format!("  It is separate from the project in {}", folder_of(&other))));
         }
         if new {
             text += &format!("\n\nNext: {}", look.bold("shadow dev"));
@@ -869,12 +873,7 @@ async fn main_inner(argv: &[String]) -> R<u8> {
             let _ = std::fs::create_dir_all(&root);
         }
         if !root.exists() {
-            return Err(err_help(
-                "missing",
-                format!("no workspace at {}", root.display()),
-                "S0504",
-                &["create one here with `shadow init`, or point SHADOW_HOME at an existing store"],
-            ));
+            return Err(no_project());
         }
         let Workspace { root, store, hub, envs, identity, .. } = open_workspace(None, a.flag("as"))?;
         shadow_lsp::run_stdio(shadow_lsp::LspWorkspace { root, store, hub, envs, identity }, notice).await.map_err(|e| err("io", e.to_string()))?;
@@ -885,12 +884,7 @@ async fn main_inner(argv: &[String]) -> R<u8> {
         let _ = std::fs::create_dir_all(&root);
     }
     if !root.exists() {
-        return Err(err_help(
-            "missing",
-            format!("no workspace at {}", root.display()),
-            "S0504",
-            &["create one here with `shadow init`, or point SHADOW_HOME at an existing store"],
-        ));
+        return Err(no_project());
     }
     if cmd == "call" {
         return call::call_command(&a).await;
@@ -1167,22 +1161,24 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
         "ls" => {
             let ns = ns_of(ws, &branch).await?;
             let all = ws.envs.cb.ls(&ns).await?;
-            let aliases: Vec<String> = all.iter().filter(|r| r.kind == "lib").map(|r| r.name.clone()).collect();
-            let rows: Vec<_> =
-                if a.on("all") { all } else { all.into_iter().filter(|r| !aliases.iter().any(|al| r.name.starts_with(&format!("{al}.")))).collect() };
+            let aliases: Vec<String> = all.iter().filter(|r| r.kind == "lib").map(|r| format!("{}.", r.name)).collect();
+            let naming = ws.envs.cb.naming(&ns);
+            let mut rows = vec![];
+            for r in all.into_iter().filter(|r| a.on("all") || !aliases.iter().any(|lib| r.name.starts_with(lib))) {
+                let is = Navigator::sig_of(&ws.envs.cb, &naming, &ws.envs.cb.def(&r.hash), &r.name);
+                rows.push((r, is));
+            }
             let wanted = p(1).to_lowercase();
-            let rows: Vec<_> = rows.into_iter().filter(|r| format!("{} : {}", r.name, r.sig).to_lowercase().contains(&wanted)).collect();
-            let text = if rows.len() > LONG_LIST && wanted.is_empty() && !a.on("long") {
-                names_only(&rows.iter().map(|r| (r.kind.as_str(), r.name.as_str())).collect::<Vec<_>>())
-            } else if rows.is_empty() && !wanted.is_empty() {
-                format!("(no name or type has `{}`)", p(1))
+            rows.retain(|(r, is)| format!("{} : {is}", r.name).to_lowercase().contains(&wanted));
+            let text = if rows.is_empty() && !wanted.is_empty() {
+                format!("no name or type has `{}`", p(1))
+            } else if rows.len() > LONG_LIST && wanted.is_empty() && !a.on("long") {
+                names_only(&look, &rows.iter().map(|(r, is)| (&*r.kind, &*r.name, &**is)).collect::<Vec<_>>())
             } else {
-                let lines = rows.iter().map(|r| {
-                    let sig = if r.sig.is_empty() { String::new() } else { format!(" : {}", r.sig) };
-                    format!("{} {} {}{sig}", pad(&short_hash(&r.hash), 16), pad(&r.kind, 5), r.name)
-                });
-                lines.collect::<Vec<_>>().join("\n")
+                let row = |(r, is): &(Listed, String)| Row { name: r.name.clone(), hash: Some(r.hash.clone()), is: is.clone(), note: String::new() };
+                listing(&look, &rows.iter().map(row).collect::<Vec<_>>(), a.on("long"))
             };
+            let rows: Vec<Listed> = rows.into_iter().map(|(r, _)| r).collect();
             out(json, &text, to_v(&rows));
             Ok(0)
         }
@@ -1198,8 +1194,11 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
         }
         "deps" | "callers" => {
             let ns = ns_of(ws, &branch).await?;
-            let r = if cmd == "deps" { ws.envs.cb.deps(&ns, p(1)).await? } else { ws.envs.cb.callers(&ns, p(1)).await? };
-            let text = if r.is_empty() { "(none)".to_string() } else { r.join("\n") };
+            let (r, none) = match cmd {
+                "deps" => (ws.envs.cb.deps(&ns, p(1)).await?, format!("{} uses no other definition", p(1))),
+                _ => (ws.envs.cb.callers(&ns, p(1)).await?, format!("nothing uses {}", p(1))),
+            };
+            let text = if r.is_empty() { none } else { r.join("\n") };
             out(json, &text, json!(r));
             Ok(0)
         }
@@ -1890,20 +1889,6 @@ fn adopt_env_key(ws: &Workspace, r: &EnvRecord) {
     }
 }
 
-/// Write a private key readable only by this user (on Unix; Windows ACLs are not set yet).
-fn write_private(path: &std::path::Path, body: &str) -> R<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path).map_err(|e| err("io", e.to_string()))?;
-        f.write_all(body.as_bytes()).map_err(|e| err("io", e.to_string()))?;
-    }
-    #[cfg(not(unix))]
-    std::fs::write(path, body).map_err(|e| err("io", e.to_string()))?;
-    Ok(())
-}
-
 /// What an environment may do after `--grant`: the effects named there, or with a `+` before each,
 /// what it may do now (`has`) and those as well.
 fn granted(has: &[String], given: &[&str]) -> R<Vec<String>> {
@@ -2174,26 +2159,6 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
 const LONG_LIST: usize = 60;
 const LONG_ROUTES: usize = 20;
 
-/// Many definitions by kind and namespace, as `use` writes them: `auth.{login, logout}`.
-fn names_only(rows: &[(&str, &str)]) -> String {
-    let mut kinds: indexmap::IndexMap<&str, indexmap::IndexMap<&str, Vec<&str>>> = indexmap::IndexMap::new();
-    for (kind, name) in rows {
-        let (space, last) = name.rsplit_once('.').unwrap_or(("", name));
-        kinds.entry(kind).or_default().entry(space).or_default().push(last);
-    }
-    let mut lines =
-        vec![format!("{} definitions. `shadow ls <text>` prints those whose name or type has the text, `shadow ls --long` all, with types.", rows.len())];
-    for (kind, spaces) in kinds {
-        let shown = spaces.into_iter().map(|(space, names)| match (space, names.as_slice()) {
-            ("", names) => names.join(", "),
-            (space, [one]) => format!("{space}.{one}"),
-            (space, names) => format!("{space}.{{{}}}", names.join(", ")),
-        });
-        lines.push(format!("{kind}: {}", shown.collect::<Vec<_>>().join(", ")));
-    }
-    lines.join("\n")
-}
-
 #[allow(clippy::too_many_arguments)]
 fn env_show(
     look: &Look,
@@ -2318,7 +2283,7 @@ async fn request_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             let cb = &mut ws.envs.cb;
             let r = match verb {
                 "looks-good" => requests::looks_good(cb.store.as_ref(), n, &who).await?,
-                "revise" => requests::revise(cb, n, &who).await?,
+                "revise" => requests::revise(cb, n, &who, None).await?,
                 _ => requests::close(cb.store.as_ref(), n, &who).await?,
             };
             out(json, &line(&r), to_v(&r));
@@ -2439,20 +2404,22 @@ async fn agent_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
 const DB_DRIVERS: [&shadow_db::DriverModule; 2] = [&shadow_db_sqlite::DRIVER, &shadow_db_postgres::DRIVER];
 
 async fn find_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str) -> R<u8> {
-    use shadow_tools::nav::{Navigator, Query, pad_end, parse_query, route_status};
+    use shadow_tools::nav::{Query, parse_query, route_status};
     let query = a.pos[1..].join(" ");
+    let look = look(ws);
     let mut nav = Navigator::new(&mut ws.envs);
     if let Query::Route { method, path } = parse_query(&query) {
         let hits = nav.find_route(method.as_deref(), &path, a.flag("env"), branch).await?;
-        let text = hits
-            .iter()
-            .map(|h| {
-                let reaches = if h.near { String::new() } else { format!("\n{}reaches: {}", " ".repeat(11), h.reaches.join(", ")) };
-                format!("{} {} -> {}  {}{reaches}", pad_end(&h.env, 10), h.route, h.name, route_status(h))
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        out(json, if text.is_empty() { "(no route matches)" } else { &text }, Value::Array(hits.iter().map(|h| h.to_json()).collect()));
+        let rows: Vec<Vec<String>> = hits.iter().map(|h| vec![h.env.clone(), h.route.clone(), h.name.clone(), route_status(h)]).collect();
+        let under = width(&rows.iter().map(|r| &r[0]).max_by_key(|env| width(env)).cloned().unwrap_or_default()) + 2;
+        let lines = table(&rows);
+        let lines = lines.lines().zip(&hits).flat_map(|(line, h)| {
+            let uses: Vec<String> = h.reaches.iter().filter(|n| **n != h.name).cloned().collect();
+            let uses = (!h.near && !uses.is_empty()).then(|| look.dim(&format!("{}uses {}", " ".repeat(under), look.names(&uses, under + 5))));
+            [Some(line.to_string()), uses].into_iter().flatten()
+        });
+        let text = lines.collect::<Vec<_>>().join("\n");
+        out(json, if text.is_empty() { "no route answers that" } else { &text }, Value::Array(hits.iter().map(|h| h.to_json()).collect()));
         return Ok(0);
     }
     let (_, ns) = nav.ns(branch).await?;
@@ -2463,15 +2430,10 @@ async fn find_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str) ->
         Query::Name(n) => Navigator::find_by_name(cb, &ns, &n, 50),
         Query::Route { .. } => unreachable!(),
     };
-    let text = hits
-        .iter()
-        .map(|h| {
-            let id = h.hash.as_deref().map(|x| short_hash(x).to_string()).unwrap_or_else(|| "builtin".into());
-            format!("{} {} : {}{}", pad_end(&id, 14), h.name, h.sig, h.why.as_ref().map(|w| format!("   ({w})")).unwrap_or_default())
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    out(json, if text.is_empty() { "(nothing found)" } else { &text }, Value::Array(hits.iter().map(|h| h.to_json()).collect()));
+    let row =
+        |h: &Hit| Row { name: h.name.clone(), hash: h.hash.clone(), is: h.sig.clone(), note: h.why.clone().filter(|why| why != "exact").unwrap_or_default() };
+    let text = listing(&look, &hits.iter().map(row).collect::<Vec<_>>(), true);
+    out(json, if text.is_empty() { "nothing found" } else { &text }, Value::Array(hits.iter().map(|h| h.to_json()).collect()));
     Ok(0)
 }
 
@@ -2614,7 +2576,7 @@ async fn doc_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str) -> 
 }
 
 async fn scratch_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str) -> R<u8> {
-    use shadow_tools::nav::{Navigator, Query, parse_query};
+    use shadow_tools::nav::{Query, parse_query};
     use shadow_tools::workbench::{WorkbenchEntry, render_workbench};
     let mut nav = Navigator::new(&mut ws.envs);
     let (_, ns) = nav.ns(branch).await?;
@@ -3120,11 +3082,14 @@ async fn set_env_rule(ws: &mut Workspace, env: &str, a: &Args, json: bool, later
     let entry = trust.next(op, &ws.identity);
     let signers = approvers(ws, a, a.flag("key")).await?;
     let refs: Vec<&dyn Sign> = signers.iter().map(|s| s.as_ref()).collect();
-    if let Some(r) = rule.filter(|_| !refs.is_empty())
-        && let Some(serves) = &r.adopt
-    {
-        let after = if r.approve == "widening" { "" } else { "; every change after it needs approval" };
-        eprintln!("{env} already serves {}. Signing this also approves that version as it is{after}.", term::aside().version(&serves.ns));
+    if let Some(r) = rule.filter(|_| !refs.is_empty()) {
+        if let Some(serves) = &r.adopt {
+            let after = if r.approve == "widening" { "" } else { "; every change after it needs approval" };
+            eprintln!("{env} already serves {}. Signing this also approves that version as it is{after}.", term::aside().version(&serves.ns));
+        }
+        for line in approved_with(&mut ws.envs.cb, &trust, &entry).await? {
+            eprintln!("  {line}");
+        }
     }
     let r = sign_and_land(ws.store.as_ref(), &trust, entry, &refs).await?;
     approve::trust_change(ws, a, json, r, later).await
@@ -3169,7 +3134,7 @@ async fn sign_trust_change(ws: &mut Workspace, a: &Args, id: &str, json: bool) -
     let trust = ws.envs.trust().await?.ok_or_else(|| err("usage", "this store has no trust root yet: shadow trust init"))?;
     let (se, _) = load_pending_trust(ws.store.as_ref(), id).await?.ok_or_else(|| err("missing", format!("no pending trust change {id}")))?;
     let entry = renew::as_of_now(ws.store.as_ref(), &se.entry).await?;
-    let what = trust.describe_change(&entry).join("\n");
+    let what = approve::what_it_does(ws, &trust, &entry).await?.join("\n");
     if json {
         eprintln!("{what}\n")
     } else {

@@ -111,7 +111,7 @@ Next: shadow dev
 
 `AGENTS.md` is a short introduction to Shadowlang for coding agents such as Claude Code or Codex: an example app, the grammar and the most used functions. Add your project's own rules to it. A folder that has an `AGENTS.md` keeps it, and `--no-agents` writes none.
 
-The project itself is the folder `.shadow` beside them, with your code and your signing keys. Set `SHADOW_HOME` to keep it somewhere else. It starts with a branch, `main`, where your code goes, and with the standard library there as `std` (section 13). It also has an environment called `dev`, for running the app on your own computer. An *effect* is something code does to the outside world, such as writing to the database (section 6). `dev` allows every effect that can be undone, and never waits for anyone's approval. Section 9 covers environments. (Pass `--no-dev` to skip making one.)
+The project itself is the folder `.shadow` beside them, with your code and your signing keys. Set `SHADOW_HOME` to keep it somewhere else. Commands work in the folders inside your project too. It starts with a branch, `main`, where your code goes, and with the standard library there as `std` (section 13). It also has an environment called `dev`, for running the app on your own computer. An *effect* is something code does to the outside world, such as writing to the database (section 6). `dev` allows every effect that can be undone, and never waits for anyone's approval. Section 9 covers environments. (Pass `--no-dev` to skip making one.)
 
 > **Windows tip:** in PowerShell, `curl` is an alias for something else. Type `curl.exe` wherever this guide says `curl`.
 
@@ -197,7 +197,7 @@ shadow run greet Ada
 ```
 
 ```
-✓ main is now lucid-yarrow 49fe90
+✓ main is now proud-raven e2654d
   + router, home, greet, greet.works
 Good morning, Ada!
 ```
@@ -213,14 +213,14 @@ shadow ls
 ```
 
 ```
-#6dc7db08b5      fn    greet : fn(Text) -> Text
-#0957566388      test  greet.works : fn() -> Bool
-#b34fb98187      fn    home : fn() -> Html
-#69848d3167      fn    router : fn() -> Router
-#7484ef95f9      lib   std : shadowlang/std 0.6.0
+greet        #6dc7db08b5  fn(Text) -> Text
+greet.works  #0957566388  test
+home         #b34fb98187  fn() -> Html
+router       #69848d3167  fn() -> Router
+std          #1b4a5a53ee  library shadowlang/std 0.7.0
 ```
 
-The table of all your names and their hashes is a *version* of your app, and it has a hash of its own. `lucid-yarrow 49fe90` is a name made from that hash and its first digits, so the same code has the same name on every computer, in the history, on your servers and on a Hub. What you saved is a *change* (a *patch*), which works like a commit: it moved the branch `main` to this version. If you know git, a version is like a tree object, except that the unit is a definition, not a line of text.
+The table of all your names and their hashes is a *version* of your app, and it has a hash of its own. `proud-raven e2654d` is a name made from that hash and its first digits, so the same code has the same name on every computer, in the history, on your servers and on a Hub. What you saved is a *change* (a *patch*), which works like a commit: it moved the branch `main` to this version. If you know git, a version is like a tree object, except that the unit is a definition, not a line of text.
 
 Your `app.shd` is now just a copy to work with. You could delete it. To see the code again, ask the codebase:
 
@@ -246,7 +246,7 @@ shadow serve
 ```
 
 ```
-✓ dev is now lucid-yarrow 49fe90
+✓ dev is now proud-raven e2654d
   + Add router and 2 more
 
   + GET /
@@ -456,7 +456,7 @@ shadow test fizz
 ```
 
 ```
-✓ main is now bronze-clover 8d918b
+✓ main is now starry-basin f686a5
   + squareOfThree, fizzbuzzFirstFifteen, openTasksSkipsDone, shout
   ? hole ?loud in shout has type Text
 ✓ all 4 tests pass (1 cached)
@@ -617,7 +617,7 @@ shadow view sumOfSquares
 ```
 
 ```
-✓ main is now lilting-bamboo 448568
+✓ main is now pearly-robin dbe93f
   ~ square → math.square
 fn sumOfSquares(xs: List<Int>): Int {
   List.fold(xs, 0, fn(total: Int, x: Int) => total + math.square(x))
@@ -643,7 +643,7 @@ fn priorityLabel(p: Priority): Text {
 ```
 
 ```
-✓ main is now mild-glade d1ab9c
+✓ main is now cordial-linden 17c5ec
   ~ priorityLabel
     used by showTask, report
 ```
@@ -665,7 +665,7 @@ fn math.square(n: Int, times: Int): Int {
 ```
 
 ```
-✓ main is now dashing-ridge 9d67b3
+✓ main is now snowy-kestrel 723d6d
   ~ math.square
   ! squareOfThree still uses the old version: `math.square` takes 2 arguments but 1 was given
   ! sumOfSquares still uses the old version: `math.square` takes 2 arguments but 1 was given
@@ -684,17 +684,17 @@ shadow log
 ```
 
 ```
-main  ○  experiment                    you  just now   dashing-ridge 9d67b3
-      ○  calmer labels                 you  2 min ago  mild-glade d1ab9c
-      ○  Rename square to math.square  you  4 min ago  lilting-bamboo 448568
-      ○  Add shout                     you  9 min ago  bronze-clover 8d918b
+main  ○  experiment                    you  just now   snowy-kestrel 723d6d
+      ○  calmer labels                 you  2 min ago  cordial-linden 17c5ec
+      ○  Rename square to math.square  you  4 min ago  pearly-robin dbe93f
+      ○  Add shout                     you  9 min ago  starry-basin f686a5
       ...
-dev   ●  Add router and 2 more         you  1 h ago    lucid-yarrow 49fe90
+dev   ●  Add router and 2 more         you  1 h ago    proud-raven e2654d
 ```
 
 `dev` still serves what you promoted in section 2, so it is beside that change. Add `--intent "why I did this"` when you save to give a change your own words.
 
-A version goes by its name, or by the digits after it, wherever a command takes a branch: `shadow diff lilting-bamboo main` says what changed since that one, and `shadow view math.square --on lilting-bamboo` prints the function as it was. Other useful questions to ask the codebase:
+A version goes by its name, or by the digits after it, wherever a command takes a branch: `shadow diff pearly-robin main` says what changed since that one, and `shadow view math.square --on pearly-robin` prints the function as it was. Other useful questions to ask the codebase:
 
 ```sh
 shadow callers greet       # who uses greet?
@@ -824,7 +824,7 @@ shadow save tidy.shd
 ```
 
 ```
-✓ main is now pearly-spruce dbed58
+✓ main is now melodic-finch 4e25fb
   ~ describe
 
 warning[unused_variable]: unused parameter `unit`
@@ -922,7 +922,7 @@ shadow promote prod
 ```
 created prod: grants {Db, Log}, 3 routes
 note: anyone who works on this project can change prod, agents too. To require a person's approval: shadow trust env prod --strict (needs a Hub)
-✓ prod is now daring-star 9cee05
+✓ prod is now copper-puffin 1661fe
   + Add notes.add and 3 more
   + Change describe
   + experiment
@@ -981,8 +981,8 @@ curl localhost:8080/notes/2                            # note 2 not found
 `shadow env ls` says what each environment serves and how far that is behind `main`. Only `prod` was promoted, so `dev` still has the version from before the edit:
 
 ```
-dev   daring-star 9cee05  main, 1 behind    Add notes.add and 3 more
-prod  happy-ridge b5e758  main, up to date  clearer missing-note message
+dev   copper-puffin 1661fe  main, 1 behind    Add notes.add and 3 more
+prod  cloudy-ridge 14e7fc   main, up to date  clearer missing-note message
 ```
 
 The server never restarted. It reads the pointer again every second, so it was serving the new version before you finished typing. (A script that promotes and then calls the server at once can pass `--notify http://localhost:8080` to `promote`, which tells the server to look now.) A request that was already running when you promoted finishes on the version it started with, and a request never writes anything from a version older than the one live when it arrived.
@@ -995,7 +995,7 @@ curl localhost:8080/notes/2                            # no note 2
 ```
 
 ```
-✓ prod is back on daring-star 9cee05
+✓ prod is back on copper-puffin 1661fe
   - clearer missing-note message
 ```
 
@@ -1441,7 +1441,7 @@ curl localhost:8080/todos       # [{"done":false,"title":"water plants"},{"done"
 The old `Todo` has no room for `due`, so the rows lose it, but the database doesn't. What a migration drops is kept beside the table. Had one of the two been due on Friday, `rollback` would say so:
 
 ```
-✓ dev is back on spry-lynx 75c7b6
+✓ dev is back on candid-island 103798
   - bring the todos along
   - Add TodoV1
   - todos have a due date
@@ -1977,12 +1977,12 @@ shadow promote prod --as agent:helper
 ```
 
 ```
-✓ main is now neat-cliff d60fd9
+✓ main is now balmy-quarry 07e312
   ~ notes.add
   + Chat
     used by notesRoundTrip
   ! notes.addTwice still uses the old version: undeclared effect `Net<Chat>` in `notes.addTwice`
-✗ neat-cliff d60fd9 can't go to prod yet
+✗ balmy-quarry 07e312 can't go to prod yet
   ✗ POST /notes/:id needs Net<https://chat.example>, which prod does not grant
     help: a person can promote it with `--grant 'Net<https://chat.example>'`, which grants that with this version
 ```
@@ -2086,7 +2086,7 @@ Type the code your terminal shows, never one from a message or a link: the code 
 - **Settings** has the tokens that agents, CI and servers use, the people who can approve, and what needs their approval.
 - **Search** (the field at the top of every page, or the `/` key) finds while you type, in the project or library you are looking at or in everything you may see: names, words from docs, types (`: Text -> Int`), effects (`!Net`) and routes (`GET /notes`), as `shadow find` does.
 
-A version has the same name there as in your terminal, such as `lucid-yarrow 49fe90`, with a square in a color of its own to tell it apart.
+A version has the same name there as in your terminal, such as `proud-raven e2654d`, with a square in a color of its own to tell it apart.
 
 **3. Make `prod` strict.**
 
@@ -2095,9 +2095,12 @@ shadow trust env prod --strict
 ```
 
 ```
-prod already serves daring-star 9cee05. Signing this also approves that version as it is; every change after it needs approval.
+prod already serves copper-puffin 1661fe. Signing this also approves that version as it is; every change after it needs approval.
+  prod may use Db and Log.
 Require approvals for prod: trust entry 1 is in the log
 ```
+
+Until now anybody could change what `prod` may use, its secrets and its settings, so what is set by then is listed for whoever signs, and so is code that may do something other than it says. For an environment that serves nothing yet, the approval of its first version shows it.
 
 Now the agent asks for its change, with the grant that it needs:
 
@@ -2158,7 +2161,7 @@ shadow env finish prod req_55cd3cc0ad29b776 --as agent:helper
 ```
 
 ```
-✓ prod is now neat-cliff d60fd9
+✓ prod is now balmy-quarry 07e312
 ```
 
 When you run a command like that `promote` yourself, it opens the page in your browser, waits for you there and carries on as soon as you approved:
@@ -2303,7 +2306,7 @@ A server that follows a Hub tells it which version it runs. `shadow promote prod
 ```
 ✓ prod is now kind-jasmine c2b963
   web1 runs it
-  web2 stays on neat-cliff d60fd9: its shadow is too old for it, `shadow hub server ls` says how to update it
+  web2 stays on balmy-quarry 07e312: its shadow is too old for it, `shadow hub server ls` says how to update it
 ```
 
 Give `shadow check`, `promote`, `rollback` and `jobs` the same `--data` (or `SHADOW_DATA`), so the table checks count the rows where the app keeps them and `shadow jobs` reads the right queue.
@@ -2662,7 +2665,7 @@ fn recent(): List<Todo> / {Db<todos>} { newest(todos, 10) }
 
 `Table<k, r>` is short for `Table<k, r, {Db}>`.
 
-**Addresses known only as the program runs.** A webhook your users register, or a link to preview, has no origin you could declare. `Origin.parse(url)` makes one as the program runs, and a call on it performs `Net<public>` (or `Http<public>` for a read): it may reach any address on the public internet, and nothing else. The server resolves the name itself, refuses loopback, private and link-local addresses (the cloud's metadata service among them) and ports other than 80 and 443, and connects only to the address it checked. A bare `Http` or `Net` grant reaches public addresses in the same way; only a grant that names an origin reaches a private one, such as a database on your internal network. So a strict environment (section 10) asks a person before it gets one, also beside `Http<public>`. Since it is an effect, the escape hatch shows up like any other: in signatures, in `shadow find '!Net'` and in the review before a promote.
+**Addresses known only as the program runs.** A webhook your users register, or a link to preview, has no origin you could declare. `Origin.parse(url)` makes one as the program runs, and a call on it performs `Net<public>` (or `Http<public>` for a read): it may reach any address on the public internet, and nothing else. The server resolves the name itself, refuses loopback, private and link-local addresses (the cloud's metadata service among them) and ports other than 80 and 443, and connects only to the address it checked. A bare `Http` or `Net` grant reaches public addresses in the same way; only a grant that names an origin reaches a private one, such as a database on your internal network. It does so for code that says it: a function that calls the origin by its name (`Net<Db>`), or one that says a bare `Net`, as a driver does that connects to whatever origin it is given. An address made as the program runs never gets there, whatever the environment grants to other code. So a strict environment (section 10) asks a person before it gets one, also beside `Http<public>`. Since it is an effect, the escape hatch shows up like any other: in signatures, in `shadow find '!Net'` and in the review before a promote.
 
 ```shadow
 fn hooks.deliver(url: Text, body: Text): Result<Response, HttpFailure> / {Net<public>} {
@@ -2915,7 +2918,7 @@ An import nothing in the file uses gets an `unused_import` warning. Writing a li
 | `std.Int` | `min`, `max`, `clamp`, `abs`, `sign`, `pow` |
 | `std.Option` | `isNone`, `toList`, `orElse`, `filter`, `okOr` |
 | `std.Result` | `isOk`, `map`, `mapErr`, `andThen`, `withDefault`, `toOption`, `collect` (the first `Err` wins), `ensure(ok, err)` (stop with `err` unless `ok`) |
-| `std.List` | `take`, `drop`, `first`, `last`, `find`, `findIndex`, `any`, `all`, `count`, `flatMap`, `flatten`, `filterMap`, `partition`, `zip`, `indexed`, `chunk`, `repeat`, `sortBy`, `groupBy`, `frequencies`, `unique` |
+| `std.List` | `take`, `drop`, `first`, `last`, `find`, `findIndex`, `any`, `all`, `count`, `flatMap`, `flatten`, `filterMap`, `partition`, `zip`, `indexed`, `chunk`, `repeat`, `sortBy`, `groupBy`, `frequencies` |
 | `std.Text` | `isBlank`, `repeat`, `replace`, `padStart`, `padEnd`, `words`, `lines`, `endsWith`, `truncate`, `slug`, `indexOf`, `containsIgnoreCase`, `isDigits`, `isLetters`, `isOnly` |
 | `std.Map` | an opaque sorted map: `empty`, `insert`, `get`, `remove`, `has`, `size`, `isEmpty`, `keys`, `values`, `toList`, `fromList`, `update`, `map`, `filter`, `merge` |
 | `std.Set` | an opaque sorted set: `empty`, `insert`, `remove`, `has`, `size`, `isEmpty`, `toList`, `fromList`, `union`, `intersect`, `difference` |
@@ -3100,7 +3103,7 @@ greetings: you/greetings 1.0.0 -> 2.0.0, signed by SHA256:GNDke0DT... (software 
 
 When two branches each moved the same library, a merge holds it as one conflict, under its alias. The branch has one of the two releases, whole, and nothing is promoted until `shadow lib upgrade` or `shadow lib remove` settles which one stays.
 
-An upgrade is refused if the new release brings an effect you haven't allowed (`--allow` it on the upgrade), if it doesn't descend from the release you pinned (each release names the one before it, so a registry can't hand you an older or unrelated one as "newer"), or if it is signed by a different key without the old key's handoff (`shadow lib publish --handoff-key <old key>`).
+An upgrade is refused if the new release brings an effect you haven't allowed (`--allow` it on the upgrade), if it doesn't descend from the release you pinned (each release names the one before it, so a registry can't hand you an older or unrelated one as "newer"), or if it is signed by a different key without the old key's handoff (`shadow lib publish --handoff-key <old key>`). A release that was made with a newer `shadow` than yours is refused too (S0612), and the help names the newest one that yours can take.
 
 On a Hub, a release can also wait for a person: `shadow lib propose you/greetings 2.1.0` makes it without signing it and prints a page that shows what it changes, and someone who publishes for `you` approves it there with a passkey. Until then nobody can install it. An agent's project token is enough to propose. If a key signed the earlier releases, `shadow lib handover you/greetings` gives the library to your passkeys first, once, on the machine that has the key.
 
@@ -3118,7 +3121,13 @@ added ui: shadowlang/ui 0.1.0 (#2f126865ee), signed by SHA256:+1Lwvb30... (softw
 also pinned css: shadowlang/css 0.1.0 (#96ebfe2a76), because ui's API uses `css.Color`
 ```
 
-Libraries that share a type must agree on it. They're compared by type hash, not version number, so a newer css next to ui is fine as long as the types ui uses haven't changed, nor the `Eq`, `Order` and `Hash` it uses for them. If they have, the add, upgrade, remove or merge that would break it is refused with S0915. A dependency that never shows in a library's API stays private to it, and can be any version.
+Libraries that share a type must agree on it. They're compared by type hash, not version number, so a newer css next to ui is fine as long as the types ui uses haven't changed, nor the `Eq`, `Order` and `Hash` it uses for them. If they have, the add, upgrade, remove or merge that would break it is refused with S0915. The help then names the releases that fit. Often neither library can go first, and both move in one patch:
+
+```
+shadow lib upgrade css ui
+```
+
+`ui@0.2.0` takes that release instead of the latest one, here and in `shadow lib add`. A dependency that never shows in a library's API stays private to it, and can be any version.
 
 Every library that another one brings along, shown or private, must be the release that its registry has under that name and version, signed by the name's owner. Otherwise the add or upgrade is refused with S0902, and a Hub doesn't take the release at all.
 
@@ -3248,7 +3257,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Warnings and fixes | `shadow fix file.shd [--maybe] [--dry-run]`, `shadow lint [file]`, `shadow lint list`, `shadow lint set <lint> allow/warn/deny`, `-A/-W/-D <lint>` |
 | Explain | `shadow explain S0302`, `shadow explain unused_effect` |
 | Rename / delete | `shadow rename old new` (or `shadow rename '#hash' Name` to name an old version), `shadow delete name` |
-| Look around | `shadow ls` (names only once there are many; `shadow ls <text>` finds some, `--long` prints every type), `shadow find ': Text -> Int'` (by type, or by effect: `'!Net'`), `shadow view name`, `shadow callers name`, `shadow deps name`, `shadow pack name` |
+| Look around | `shadow ls` (once there are many, only their names; `shadow ls <text>` says what those with the text in their name or type are, `--long` what all are), `shadow find ': Text -> Int'` (by type, or by effect: `'!Net'`), `shadow view name`, `shadow callers name`, `shadow deps name`, `shadow pack name` |
 | Run and test | `shadow run name args...`, `shadow test`, `shadow test name` (the tests that use `name`) |
 | Doing things at once | `Task.both(f, g)`, `Task.all(fs)`, `Task.map(xs, f)` (8 at a time), `Task.mapUpTo(xs, limit, f)`, `Task.race(fs)`, `Task.timeout(ms, f)` (an `Option`, adds `Clock`), `Table.getMany(t, keys)`, `Sub.task(key, work, done)` in live views |
 | Docs | `/// text` above a definition (code blocks are checked, `[name]` links follow renames), `doc namespace` for an overview page, guides in `docs/*.md`, `shadow doc name`; `shadow guide words` for this guide |

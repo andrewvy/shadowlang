@@ -27,12 +27,12 @@ shadow run greet Ada
 ```
 
 ```
-✓ main is now fleet-jay 27bb07
+✓ main is now fair-cricket 2498c4
   + greet
 Hello, Ada!
 ```
 
-`shadow save` didn't store a file. It typechecked the definitions and stored each one under a hash of its content. `greet` is just a name that points at its hash, so renaming it never breaks anything, and the file is now only scratch paper. `fleet-jay 27bb07` names this version of the code. The name is made from a hash too, so the same code has the same one on every computer.
+`shadow save` didn't store a file. It typechecked the definitions and stored each one under a hash of its content. `greet` is just a name that points at its hash, so renaming it never breaks anything, and the file is now only scratch paper. `fair-cricket 2498c4` names this version of the code. The name is made from a hash too, so the same code has the same one on every computer.
 
 **Effects are in the type.** Anything that touches the outside world says so after the `/`, and the checker holds you to it:
 

@@ -186,15 +186,6 @@ pub fn List.sortBy<a, k: Order>(xs: List<a>, key: fn(a) -> k): List<a> {
   List.map(List.sort(keyed), fn(p: List.internal.Keyed<k, a>) => p.item)
 }
 
-/// Each item once, where it first came.
-///
-/// ```
-/// List.unique([3, 1, 3, 2, 1]) == [3, 1, 2]
-/// ```
-pub fn List.unique<a: Eq>(xs: List<a>): List<a> {
-  List.fold(xs, [], fn(kept: List<a>, x: a) => if List.contains(kept, x) { kept } else { List.append(kept, x) })
-}
-
 test listsWork {
   List.take([1, 2, 3], 2) == [1, 2] && List.drop([1, 2, 3], 2) == [3] && List.take([1], 5) == [1]
     && List.last([1, 2, 3]) == Some(3) && List.find([1, 2, 3, 4], fn(n: Int) => n > 2) == Some(3)

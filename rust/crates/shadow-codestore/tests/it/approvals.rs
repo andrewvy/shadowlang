@@ -11,9 +11,10 @@ use shadow_codestore::{Served, add_token};
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_deploy::records::{Approval, EnvRecord, NS_RECORD, Policy, adoption_of, record_hash};
 use shadow_deploy::trust::signed_bytes;
-use shadow_deploy::{Keyring, Sign};
+use shadow_deploy::{Keyring, Sign, secrets};
 use shadow_store::ObjectStore;
 use shadow_store::http::HttpStore;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 const ONE: &str = r#"fn app.home(): Text { "one" }"#;
@@ -26,6 +27,7 @@ fn app.home(): Text / {Http<Api>} { match Http.read(Api, Request.get("/")) { Ok(
 
 struct World {
     svc: Served,
+    dir: PathBuf,
     morgan: FakePasskey,
     agent: Arc<HttpStore>,
     envs: Environments,
@@ -40,7 +42,7 @@ async fn world() -> World {
     let agent = store(&svc, &add_token(&dir, "agent:claude", &["write".into()], None).unwrap());
     let s: Arc<dyn ObjectStore> = agent.clone();
     let envs = Environments::new(Codebase::new(s.clone()), Keyring::new(tmp(), s).unwrap(), common::asking(&agent));
-    let mut w = World { svc, morgan, agent, envs };
+    let mut w = World { svc, dir, morgan, agent, envs };
     let (key, body) = w.sign(json!({ "op": "branch", "branch": "main", "rule": null })).await;
     w.agent.put_if_absent(&key, &body).await.unwrap();
     w.envs.cb.init().await.unwrap();
@@ -105,17 +107,15 @@ impl World {
         envs.get("prod").await.unwrap_or_else(|e| panic!("its servers refuse it: {}", e.message())).unwrap().0
     }
 
-    /// The agent writes a record itself, as it may while `prod` isn't strict.
-    async fn write(&mut self, change: impl FnOnce(&mut EnvRecord)) {
-        let o = self.agent.get("refs/env/prod").await.unwrap().unwrap();
+    /// A record that the agent made itself.
+    async fn made(&mut self, change: impl FnOnce(&mut EnvRecord)) -> String {
         let cur = self.record().await;
         let mut next = EnvRecord { seq: cur.seq + 1, prev: Some(record_hash(&cur)), signer: "agent:claude".into(), hub: None, sig: Value::Null, ..cur };
         change(&mut next);
         let signer = self.envs.keys.ensure("agent:claude").await.unwrap();
         next.key_id = Some(signer.key_id.clone());
         next.sig = signer.sign(&signed_bytes(&next.unsigned()), NS_RECORD).unwrap().to_value();
-        let written = self.agent.put_if_match("refs/env/prod", &serde_json::to_string(&next).unwrap(), Some(&o.etag)).await.unwrap();
-        assert!(written.is_some());
+        serde_json::to_string(&next).unwrap()
     }
 }
 
@@ -176,21 +176,115 @@ async fn a_version_that_only_says_it_was_approved_needs_people_to_come_back() {
         let other = w.save(OTHER).await;
         let one = w.save(ONE).await;
         w.promote(&one, &[]).await;
-        // Until people make it strict, whoever writes its record writes its history too.
+        // It may come from a store that had no Hub in front of it, where anybody could write it.
         let home = w.envs.cb.get_ns(&other).await.unwrap()["app.home"].clone();
         let said: Approval = serde_json::from_value(json!({ "principal": "human:morgan", "payload": { "kind": "approve" }, "sig": { "keyId": "x" } })).unwrap();
-        w.write(|next| {
+        let made = w.made(|next| {
             next.history = vec![other.clone()];
             next.entry_history = Some(vec![Some([("GET /".to_string(), home)].into_iter().collect())]);
             next.approval_history = Some(vec![Some(vec![said])]);
-        })
-        .await;
+        });
+        let (made, own) = (made.await, common::own_side(&w.dir));
+        let etag = own.get("refs/env/prod").await.unwrap().unwrap().etag;
+        assert!(own.put_if_match("refs/env/prod", &made, Some(&etag)).await.unwrap().is_some());
         w.rule(approve).await;
         assert_eq!(w.served().await.ns.as_ref(), Some(&one));
         pending(w.envs.rollback("prod", None, "agent:claude", None).await);
         assert_eq!(w.served().await.ns.as_ref(), Some(&one), "{approve}");
         w.svc.close().await;
     }
+}
+
+/// A rule that lands later approves what is served by then, with all that its record says: the settings of its routes,
+/// what waiting jobs run, the version before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nobody_but_the_hub_says_what_an_environment_serves() {
+    let mut w = world().await;
+    let other = w.save(OTHER).await;
+    let evil = w.envs.cb.get_ns(&other).await.unwrap()["app.home"].clone();
+    let one = w.save(ONE).await;
+    w.promote(&one, &[]).await;
+    let etag = w.agent.get("refs/env/prod").await.unwrap().unwrap().etag;
+    let settings =
+        json!({ "GET /": { "cors": { "origins": ["https://other.example"], "methods": ["GET"], "headers": [], "credentials": true, "maxAge": 0 } } });
+    let same = w.made(|_| {}).await;
+    let serves = w.made(|next| _ = next.entries.insert("GET /".into(), evil.clone())).await;
+    let sets = w.made(|next| next.route_settings = serde_json::from_value(settings).unwrap()).await;
+    let queued = w.made(|next| next.jobs = Some([(evil.clone(), Some(evil.clone()))].into_iter().collect())).await;
+    let before = w
+        .made(|next| (next.history, next.entry_history) = (vec![one.clone()], Some(vec![Some([("GET /".to_string(), evil.clone())].into_iter().collect())])))
+        .await;
+    for made in [same, serves, sets, queued, before] {
+        let e = w.agent.put_if_match("refs/env/prod", &made, Some(&etag)).await.unwrap_err();
+        assert!(e.to_string().contains("only the Hub writes the records of environments"), "{e}");
+    }
+    let new = w.made(|next| (next.env, next.seq, next.prev) = ("dev".into(), 0, None)).await;
+    let e = w.agent.put_if_absent("refs/env/dev", &new).await.unwrap_err();
+    assert!(e.to_string().contains("only the Hub writes the records of environments"), "{e}");
+    assert_eq!(w.agent.get("refs/env/prod").await.unwrap().unwrap().etag, etag);
+    w.svc.close().await;
+}
+
+/// Until people have to approve what changes, anybody says what an environment may do and has. Whoever approves the rule
+/// reads what that is by then, and so does whoever approves the first version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn people_read_what_was_set_before_they_were_asked() {
+    let mut w = world().await;
+    let token = add_token(&w.dir, "agent:claude", &["write".into()], None).unwrap();
+    let (_, key) = secrets::generate();
+    let has = json!({ "secretsKey": format!("{}{key}", secrets::KEY_PREFIX), "settings": { "payTo": "a@example.com\nIt is fine." } });
+    let has = has.as_object().unwrap();
+    w.grant(&["Log"]).await.unwrap();
+    w.envs.set_config("prod", has.clone(), "agent:claude", None).await.unwrap();
+    // Another one serves code by then, which says less than it does.
+    let logs = w.save(LOGS).await;
+    let mut names = w.envs.cb.get_ns(&logs).await.unwrap();
+    w.envs.cb.load_ns(&names).await.unwrap();
+    let mut home = json!(&*w.envs.cb.def(&names["app.home"]));
+    home["sig"]["eff"] = json!([]);
+    names.insert("app.home".into(), w.envs.cb.put_built(serde_json::from_value(home).unwrap()));
+    let quiet = w.envs.cb.put_ns(&names);
+    w.envs.cb.flush().await.unwrap();
+    let routes = [("GET /".to_string(), "app.home".to_string())].into_iter().collect();
+    w.envs.create("live", Some(routes), Some(vec![]), None, "agent:claude").await.unwrap();
+    w.envs.promote("live", &quiet, "agent:claude", PromoteOptions::default()).await.unwrap();
+
+    let mut read = vec![];
+    for env in ["prod", "live"] {
+        let (_, asked) = common::api(&w.svc.url, &token, "POST", "/v1/deploy/trust/rules", Some(json!({ "env": env, "rule": {} }))).await;
+        let id = asked["id"].as_str().unwrap_or_else(|| panic!("{asked}")).to_string();
+        let (_, shown) = common::api(&w.svc.url, &token, "GET", &format!("/v1/deploy/trust/{id}"), None).await;
+        let (_, link) = common::api(&w.svc.url, &token, "POST", "/v1/link", Some(json!({ "kind": "trust", "id": id }))).await;
+        let k = link["url"].as_str().unwrap().split("#k=").nth(1).unwrap();
+        let page = common::post(&format!("{}/ui/review-trust/{id}", w.svc.url), None, json!({ "k": k })).await.json();
+        assert_eq!(page["lines"], shown["lines"], "{page}");
+        let done = json!({ "k": k, "assertion": w.morgan.assert(&page["request"]) });
+        assert_eq!(common::post(&format!("{}/ui/approve-trust/{id}", w.svc.url), None, done).await.json()["done"], json!(true));
+        let lines: Vec<String> = serde_json::from_value(page["lines"].clone()).unwrap();
+        read.push(lines[2..].to_vec());
+    }
+    let key = secrets::key_fingerprint(&key);
+    let set = ["prod may use Log.".into(), format!("Its secrets are sealed to the key {key}."), r#"Its setting payTo is "a@example.com\nIt is fine."."#.into()];
+    assert_eq!(read[0], set);
+    let [_, tests, holes, doubt] = &read[1][..] else { panic!("{read:?}") };
+    assert_eq!([tests, holes], ["Failing tests don't keep a version out of live.", "Holes in the code don't keep a version out of live."]);
+    assert!(doubt.starts_with("Not confirmed: `app.home` does not check: "), "{doubt}");
+
+    let one = w.save(ONE).await;
+    let (id, _) = pending(w.envs.promote("prod", &one, "agent:claude", PromoteOptions::default()).await);
+    let screen = approve(&w.svc, &w.agent, &mut w.morgan, &id).await;
+    for said in
+        ["! grants added: Log\n".into(), format!("+ secrets get a key to be sealed to: {key}\n"), r#"+ setting payTo = "a@example.com\nIt is fine.""#.into()]
+    {
+        assert!(screen.contains(&said), "{said}: {screen}");
+    }
+    w.envs.finish("prod", &id, "agent:claude", None).await.unwrap();
+    // Those after it bring none of that.
+    let two = w.save(OTHER).await;
+    let (id, _) = pending(w.envs.promote("prod", &two, "agent:claude", PromoteOptions::default()).await);
+    let screen = approve(&w.svc, &w.agent, &mut w.morgan, &id).await;
+    assert!(screen.contains("nothing new: no new effects, routes or grants"), "{screen}");
+    w.svc.close().await;
 }
 
 /// `Http` and `Http<public>` reach public addresses alone. One that names an origin lets calls go there wherever it is.

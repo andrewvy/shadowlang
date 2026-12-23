@@ -11,42 +11,42 @@
   },
   {
     "code": 0,
-    "stdout": "#c1ec180f44    greet : fn(Text) -> Text\n#35ed8f7ef1    greetsByName : test\n",
+    "stdout": "greet         #c1ec180f44  fn(Text) -> Text\ngreetsByName  #35ed8f7ef1  test\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "#c1ec180f44    greet : fn(Text) -> Text\n#35ed8f7ef1    greetsByName : test\n",
+    "stdout": "greet         #c1ec180f44  fn(Text) -> Text\ngreetsByName  #35ed8f7ef1  test\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "#fd1e596daf    api.getUser : fn(Text) -> Text / {Db}   (exact)\n#ec9a14b5c6    api.hello : fn(Text) -> Text   (exact)\n#c1ec180f44    greet : fn(Text) -> Text   (exact)\n#7095f935de    std.Text.slug : fn(Text) -> Text   (exact)\nbuiltin        Json.encode : fn(a) -> Text   (exact)\nbuiltin        Text.lower : fn(Text) -> Text   (exact)\nbuiltin        Text.of : fn(a) -> Text   (exact)\nbuiltin        Text.trim : fn(Text) -> Text   (exact)\nbuiltin        Text.upper : fn(Text) -> Text   (exact)\n#6518abd86c    api.createUser : fn(Text, Text) -> Text / {Db, Log}   (takes 1 more parameter)\n#24889180ba    std.Result.withDefault : <a, x> fn(Result<a, x>, a) -> a   (takes 1 more parameter)\n#7530657147    std.Text.repeat : fn(Text, Int) -> Text   (takes 1 more parameter)\n#29317a2c1c    std.Text.truncate : fn(Text, Int) -> Text   (takes 1 more parameter)\nbuiltin        asPublic : fn(a, Text) -> a / {Declassify}   (takes 1 more parameter)\nbuiltin        declassify : fn(Secret<a>, Text) -> a / {Declassify}   (takes 1 more parameter)\nbuiltin        Field.get : fn(Field<r, a>, r) -> a   (takes 1 more parameter)\nbuiltin        Option.withDefault : fn(Option<a>, a) -> a   (takes 1 more parameter)\nbuiltin        Seal.seal : fn(Text, Secret<Text>) -> Text / {Seal}   (takes 1 more parameter)\nbuiltin        Secrets.hmacSha256 : fn(Secret<Text>, Text) -> Text / {Secrets}   (takes 1 more parameter)\n#d9693d312f    std.Text.padEnd : fn(Text, Int, Text) -> Text   (takes 2 more parameters)\n#0dec04026a    std.Text.padStart : fn(Text, Int, Text) -> Text   (takes 2 more parameters)\n#e572e47091    std.Text.replace : fn(Text, Text, Text) -> Text   (takes 2 more parameters)\nbuiltin        Text.join : fn(List<Text>, Text) -> Text   (takes 1 more parameter)\nbuiltin        Workflows.start : fn(fn(a) -> b / {Durable, e}, a) -> Text / {Workflows, e}   (takes 1 more parameter)\nbuiltin        Field.set : fn(Field<r, a>, r, a) -> r   (takes 2 more parameters)\nbuiltin        Field.update : fn(Field<r, a>, r, fn(a) -> a / {e}) -> r / {e}   (takes 2 more parameters)\nbuiltin        List.fold : fn(List<a>, b, fn(b, a) -> b / {e}) -> b / {e}   (takes 2 more parameters)\nbuiltin        Text.substring : fn(Text, Int, Int) -> Text   (takes 2 more parameters)\n",
+    "stdout": "api.getUser             #fd1e596daf  fn(Text) -> Text / {Db}\napi.hello               #ec9a14b5c6  fn(Text) -> Text\ngreet                   #c1ec180f44  fn(Text) -> Text\nstd.Text.slug           #7095f935de  fn(Text) -> Text\nJson.encode             built in     fn(a) -> Text\nText.lower              built in     fn(Text) -> Text\nText.of                 built in     fn(a) -> Text\nText.trim               built in     fn(Text) -> Text\nText.upper              built in     fn(Text) -> Text\napi.createUser          #6518abd86c  fn(Text, Text) -> Text / {Db, Log}  (takes 1 more parameter)\nstd.Result.withDefault  #24889180ba  <a, x> fn(Result<a, x>, a) -> a  (takes 1 more parameter)\nstd.Text.repeat         #7530657147  fn(Text, Int) -> Text  (takes 1 more parameter)\nstd.Text.truncate       #29317a2c1c  fn(Text, Int) -> Text  (takes 1 more parameter)\nasPublic                built in     fn(a, Text) -> a / {Declassify}  (takes 1 more parameter)\ndeclassify              built in     fn(Secret<a>, Text) -> a / {Declassify}  (takes 1 more parameter)\nField.get               built in     fn(Field<r, a>, r) -> a  (takes 1 more parameter)\nOption.withDefault      built in     fn(Option<a>, a) -> a  (takes 1 more parameter)\nSeal.seal               built in     fn(Text, Secret<Text>) -> Text / {Seal}  (takes 1 more parameter)\nSecrets.hmacSha256      built in     fn(Secret<Text>, Text) -> Text / {Secrets}  (takes 1 more parameter)\nstd.Text.padEnd         #d9693d312f  fn(Text, Int, Text) -> Text  (takes 2 more parameters)\nstd.Text.padStart       #0dec04026a  fn(Text, Int, Text) -> Text  (takes 2 more parameters)\nstd.Text.replace        #e572e47091  fn(Text, Text, Text) -> Text  (takes 2 more parameters)\nText.join               built in     fn(List<Text>, Text) -> Text  (takes 1 more parameter)\nWorkflows.start         built in     fn(fn(a) -> b / {Durable, e}, a) -> Text / {Workflows, e}  (takes 1 more parameter)\nField.set               built in     fn(Field<r, a>, r, a) -> r  (takes 2 more parameters)\nField.update            built in     fn(Field<r, a>, r, fn(a) -> a / {e}) -> r / {e}  (takes 2 more parameters)\nList.fold               built in     fn(List<a>, b, fn(b, a) -> b / {e}) -> b / {e}  (takes 2 more parameters)\nText.substring          built in     fn(Text, Int, Int) -> Text  (takes 2 more parameters)\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "#ec9a14b5c6    api.hello : fn(Text) -> Text   (exact)\n#c1ec180f44    greet : fn(Text) -> Text   (exact)\n#7095f935de    std.Text.slug : fn(Text) -> Text   (exact)\nbuiltin        Json.encode : fn(a) -> Text   (exact)\nbuiltin        Text.lower : fn(Text) -> Text   (exact)\nbuiltin        Text.of : fn(a) -> Text   (exact)\nbuiltin        Text.trim : fn(Text) -> Text   (exact)\nbuiltin        Text.upper : fn(Text) -> Text   (exact)\n#24889180ba    std.Result.withDefault : <a, x> fn(Result<a, x>, a) -> a   (takes 1 more parameter)\n#7530657147    std.Text.repeat : fn(Text, Int) -> Text   (takes 1 more parameter)\n#29317a2c1c    std.Text.truncate : fn(Text, Int) -> Text   (takes 1 more parameter)\nbuiltin        Field.get : fn(Field<r, a>, r) -> a   (takes 1 more parameter)\nbuiltin        Option.withDefault : fn(Option<a>, a) -> a   (takes 1 more parameter)\n#d9693d312f    std.Text.padEnd : fn(Text, Int, Text) -> Text   (takes 2 more parameters)\n#0dec04026a    std.Text.padStart : fn(Text, Int, Text) -> Text   (takes 2 more parameters)\n#e572e47091    std.Text.replace : fn(Text, Text, Text) -> Text   (takes 2 more parameters)\nbuiltin        Text.join : fn(List<Text>, Text) -> Text   (takes 1 more parameter)\nbuiltin        Field.set : fn(Field<r, a>, r, a) -> r   (takes 2 more parameters)\nbuiltin        Field.update : fn(Field<r, a>, r, fn(a) -> a / {e}) -> r / {e}   (takes 2 more parameters)\nbuiltin        List.fold : fn(List<a>, b, fn(b, a) -> b / {e}) -> b / {e}   (takes 2 more parameters)\nbuiltin        Text.substring : fn(Text, Int, Int) -> Text   (takes 2 more parameters)\n",
+    "stdout": "api.hello               #ec9a14b5c6  fn(Text) -> Text\ngreet                   #c1ec180f44  fn(Text) -> Text\nstd.Text.slug           #7095f935de  fn(Text) -> Text\nJson.encode             built in     fn(a) -> Text\nText.lower              built in     fn(Text) -> Text\nText.of                 built in     fn(a) -> Text\nText.trim               built in     fn(Text) -> Text\nText.upper              built in     fn(Text) -> Text\nstd.Result.withDefault  #24889180ba  <a, x> fn(Result<a, x>, a) -> a  (takes 1 more parameter)\nstd.Text.repeat         #7530657147  fn(Text, Int) -> Text  (takes 1 more parameter)\nstd.Text.truncate       #29317a2c1c  fn(Text, Int) -> Text  (takes 1 more parameter)\nField.get               built in     fn(Field<r, a>, r) -> a  (takes 1 more parameter)\nOption.withDefault      built in     fn(Option<a>, a) -> a  (takes 1 more parameter)\nstd.Text.padEnd         #d9693d312f  fn(Text, Int, Text) -> Text  (takes 2 more parameters)\nstd.Text.padStart       #0dec04026a  fn(Text, Int, Text) -> Text  (takes 2 more parameters)\nstd.Text.replace        #e572e47091  fn(Text, Text, Text) -> Text  (takes 2 more parameters)\nText.join               built in     fn(List<Text>, Text) -> Text  (takes 1 more parameter)\nField.set               built in     fn(Field<r, a>, r, a) -> r  (takes 2 more parameters)\nField.update            built in     fn(Field<r, a>, r, fn(a) -> a / {e}) -> r / {e}  (takes 2 more parameters)\nList.fold               built in     fn(List<a>, b, fn(b, a) -> b / {e}) -> b / {e}  (takes 2 more parameters)\nText.substring          built in     fn(Text, Int, Int) -> Text  (takes 2 more parameters)\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "#6518abd86c    api.createUser : fn(Text, Text) -> Text / {Db, Log}   (exact)\nbuiltin        asPublic : fn(a, Text) -> a / {Declassify}   (exact)\n#d9693d312f    std.Text.padEnd : fn(Text, Int, Text) -> Text   (takes 1 more parameter)\n#0dec04026a    std.Text.padStart : fn(Text, Int, Text) -> Text   (takes 1 more parameter)\n#e572e47091    std.Text.replace : fn(Text, Text, Text) -> Text   (takes 1 more parameter)\nbuiltin        Field.set : fn(Field<r, a>, r, a) -> r   (takes 1 more parameter)\n",
+    "stdout": "api.createUser     #6518abd86c  fn(Text, Text) -> Text / {Db, Log}\nasPublic           built in     fn(a, Text) -> a / {Declassify}\nstd.Text.padEnd    #d9693d312f  fn(Text, Int, Text) -> Text  (takes 1 more parameter)\nstd.Text.padStart  #0dec04026a  fn(Text, Int, Text) -> Text  (takes 1 more parameter)\nstd.Text.replace   #e572e47091  fn(Text, Text, Text) -> Text  (takes 1 more parameter)\nField.set          built in     fn(Field<r, a>, r, a) -> r  (takes 1 more parameter)\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "#ed48a2f27e    std.List.filterMap : <a, b, e> fn(List<a>, fn(a) -> Option<b> / {e}) -> List<b> / {e}   (exact)\n#14e3b5c6f0    std.List.flatMap : <a, b, e> fn(List<a>, fn(a) -> List<b> / {e}) -> List<b> / {e}   (exact)\nbuiltin        List.map : fn(List<a>, fn(a) -> b / {e}) -> List<b> / {e}   (exact)\n",
+    "stdout": "std.List.filterMap  #ed48a2f27e  <a, b, e> fn(List<a>, fn(a) -> Option<b> / {e}) -> List<b> / {e}\nstd.List.flatMap    #14e3b5c6f0  <a, b, e> fn(List<a>, fn(a) -> List<b> / {e}) -> List<b> / {e}\nList.map            built in     fn(List<a>, fn(a) -> b / {e}) -> List<b> / {e}\nTask.map            built in     fn(List<x>, fn(x) -> a / {e}) -> List<a> / {e}\nTask.mapUpTo        built in     fn(List<x>, Int, fn(x) -> a / {e}) -> List<a> / {e}  (takes 1 more parameter)\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "(nothing found)\n",
+    "stdout": "nothing found\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "#a96753ff99    api.countUsers : fn() -> Text / {Db}   (calls Db.keys)\n#6518abd86c    api.createUser : fn(Text, Text) -> Text / {Db, Log}   (calls Db.put)\n#fd1e596daf    api.getUser : fn(Text) -> Text / {Db}   (calls Db.get)\n",
+    "stdout": "api.countUsers  #a96753ff99  fn() -> Text / {Db}  (calls Db.keys)\napi.createUser  #6518abd86c  fn(Text, Text) -> Text / {Db, Log}  (calls Db.put)\napi.getUser     #fd1e596daf  fn(Text) -> Text / {Db}  (calls Db.get)\n",
     "stderr": ""
   },
   {
@@ -76,12 +76,12 @@
   },
   {
     "code": 0,
-    "stdout": "prod       GET /hello/:name -> api.hello  live #ec9a14b5c6; staged: points at greet after the next promote\n           reaches: api.hello, greet\n",
+    "stdout": "prod  GET /hello/:name  api.hello  live #ec9a14b5c6; staged: points at greet after the next promote\n      uses greet\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "prod       GET /users/:id -> api.getUser  live #fd1e596daf\n           reaches: api.getUser, greet\nprod       POST /users/:id -> api.createUser  not live; staged: goes live at the next promote\n           reaches: api.createUser\n",
+    "stdout": "prod  GET /users/:id   api.getUser     live #fd1e596daf\n      uses greet\nprod  POST /users/:id  api.createUser  not live; staged: goes live at the next promote\n",
     "stderr": ""
   },
   {
@@ -91,12 +91,12 @@
   },
   {
     "code": 0,
-    "stdout": "prod       GET /users/:id -> api.getUser  live #fd1e596daf\n           reaches: api.getUser, greet\nprod       POST /users/:id -> api.createUser  not live; staged: goes live at the next promote\n           reaches: api.createUser\n",
+    "stdout": "prod  GET /users/:id   api.getUser     live #fd1e596daf\n      uses greet\nprod  POST /users/:id  api.createUser  not live; staged: goes live at the next promote\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "(no route matches)\n",
+    "stdout": "no route answers that\n",
     "stderr": ""
   },
   {
@@ -196,7 +196,7 @@
   },
   {
     "code": 0,
-    "stdout": "#a96753ff99      fn    api.countUsers : fn() -> Text / {Db}\n#6518abd86c      fn    api.createUser : fn(Text, Text) -> Text / {Db, Log}\n#217db4ea17      fn    api.getUser : fn(Text) -> Text / {Db}\n#f95061a601      fn    api.hello : fn(Text) -> Text\n#52ae4a3a92      test  createThenGet : fn() -> Bool\n#85ed72ea67      fn    greetTwice : fn(Text) -> Text\n#3bd93705e5      fn    greeting : fn(Text) -> Text\n#2c823746d8      test  greetsByName : fn() -> Bool\n#94f5305453      lib   std : shadowlang/std 0.1.0\n",
+    "stdout": "api.countUsers  #a96753ff99  fn() -> Text / {Db}\napi.createUser  #6518abd86c  fn(Text, Text) -> Text / {Db, Log}\napi.getUser     #217db4ea17  fn(Text) -> Text / {Db}\napi.hello       #f95061a601  fn(Text) -> Text\ncreateThenGet   #52ae4a3a92  test\ngreetTwice      #85ed72ea67  fn(Text) -> Text\ngreeting        #3bd93705e5  fn(Text) -> Text\ngreetsByName    #2c823746d8  test\nstd             #94f5305453  library shadowlang/std 0.1.0\n",
     "stderr": ""
   },
   {

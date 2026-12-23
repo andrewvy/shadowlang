@@ -394,9 +394,9 @@ async fn checks(svc: &ProjectService, v: &View) -> R<Option<Checks>> {
     let began = Instant::now();
     let time = || Some(TestTime::of((CHECKS_BUDGET_MS - began.elapsed().as_millis() as i64).max(LEAST_BUDGET_MS)));
     let _turn = tokio::time::timeout(DEADLINE, svc.tests.lock()).await.map_err(|_| too_long())?;
-    let mut tests = reading(svc, async |envs| envs.tests(after).await).await?.run(time()).await;
+    let mut tests = reading(svc, async |envs| envs.tests(after).await).await?.run(time()).await?;
     let before = requests::failing_in(before, &tests);
-    let was = reading(svc, async |envs| envs.tests(&before).await).await?.run(time()).await;
+    let was = reading(svc, async |envs| envs.tests(&before).await).await?.run(time()).await?;
     requests::new_first(&mut tests, &was);
     // Whoever gets on with those that are left finds out why any of them failed.
     if tests.iter().all(|t| !t.late) {
@@ -505,7 +505,7 @@ pub(crate) async fn handle(
                 }
                 "reject" => json!(requests::reject(cb.store.as_ref(), n, said()?).await?),
                 "looks-good" => json!(requests::looks_good(cb.store.as_ref(), n, &who).await?),
-                "revise" => json!(requests::revise(cb, n, &who).await?),
+                "revise" => json!(requests::revise(cb, n, &who, Some(&responsible)).await?),
                 "close" => json!(requests::close(cb.store.as_ref(), n, &who).await?),
                 "reopen" => json!(requests::reopen(cb.store.as_ref(), n, said()?).await?),
                 "merge" => {

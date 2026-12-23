@@ -1965,6 +1965,12 @@ async fn refresh_now(st: &Arc<State>) -> Response<Body> {
     }
 }
 
+/// Follow a topic for a client. One that can't be a topic's name is told in the log.
+async fn follow(st: &State, topic: &str, tx: &mpsc::UnboundedSender<Delivered>, after: Option<i64>) -> Option<crate::events::Subscription> {
+    let followed = st.hub.subscribe(topic, tx.clone(), after).await;
+    followed.inspect_err(|e| (st.log)(&format!("{}: following a topic failed: {e}", st.env))).ok()
+}
+
 /// Server-sent events. Each event has an id, `topic@seq`, which a reconnecting browser sends
 /// back. Events have no name (no `event:` line) unless the route asked for named ones, since
 /// a browser's EventSource.onmessage only sees unnamed events. (Response.namedEvents names
@@ -1990,10 +1996,7 @@ fn serve_events(st: &Arc<State>, topics: Vec<String>, named: bool, headers: Vec<
         let mut subs = Vec::new();
         for topic in &topics {
             let after = last.as_ref().filter(|(t, _)| t == topic).map(|(_, s)| *s);
-            match st2.hub.subscribe(topic, dtx.clone(), after).await {
-                Ok(s) => subs.push(s),
-                Err(e) => (st2.log)(&format!("{}: following {topic} failed: {e}", st2.env)),
-            }
+            subs.extend(follow(&st2, topic, &dtx, after).await);
         }
         let mut beat = tokio::time::interval(Duration::from_secs(15));
         beat.tick().await;
@@ -2234,9 +2237,7 @@ async fn serve_socket(
     let (dtx, mut drx) = mpsc::unbounded_channel::<Delivered>();
     let mut subs = Vec::new();
     for t in &topics {
-        if let Ok(s) = st.hub.subscribe(t, dtx.clone(), None).await {
-            subs.push(s);
-        }
+        subs.extend(follow(&st, t, &dtx, None).await);
     }
     // onOpen runs once, before anything else is sent: topic events wait in the channel until it is done.
     if let Some(f) = &on_open
@@ -2383,7 +2384,7 @@ async fn serve_live(st: Arc<State>, ws: Ws, spec: LiveSpec, rec: Arc<EnvRecord>,
                     for c in std::mem::take(&mut sess.changes) {
                         match c {
                             SubChange::Topic { key, topic } => {
-                                if let Ok(s) = st.hub.subscribe(&topic, dtx.clone(), None).await {
+                                if let Some(s) = follow(&st, &topic, &dtx, None).await {
                                     topics.insert(key, s);
                                 }
                             }

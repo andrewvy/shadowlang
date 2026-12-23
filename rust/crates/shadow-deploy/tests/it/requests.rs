@@ -1,5 +1,6 @@
 //! Merge requests: open, comment, mark, revise, merge and close, against a store in memory.
 
+use crate::away::{Away, no_answer};
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_deploy::comments::{self, About, Comment};
 use shadow_deploy::requests::{self, Opening, Request, Revision};
@@ -209,9 +210,9 @@ async fn revising_offers_the_branch_again_and_clears_marks() {
     edit(&mut cb, "b", "fn f(): Int { 10 }", "ten", "agent:claude").await;
     requests::open(&mut cb, &opening("b", "Ten"), "agent:claude", None).await.unwrap();
     requests::looks_good(cb.store.as_ref(), 1, "human:ada").await.unwrap();
-    assert!(requests::revise(&mut cb, 1, "agent:claude").await.is_err(), "nothing new to offer");
+    assert!(requests::revise(&mut cb, 1, "agent:claude", None).await.is_err(), "nothing new to offer");
     edit(&mut cb, "b", "fn g(): Int { 20 }", "twenty", "agent:claude").await;
-    let r = requests::revise(&mut cb, 1, "agent:claude").await.unwrap();
+    let r = requests::revise(&mut cb, 1, "agent:claude", None).await.unwrap();
     assert_eq!(r.revisions.len(), 2);
     assert!(r.looks_good.is_empty());
     let v = requests::view(&mut cb, None, 1).await.unwrap();
@@ -236,7 +237,7 @@ async fn a_request_offers_only_what_its_branch_adds() {
     cb.back_out(&two.id, "main", false, "human:ada").await.unwrap();
     let v = requests::view(&mut cb, None, 1).await.unwrap();
     assert_eq!((intents(&v), v.source_moved), (vec!["four".to_string()], Some(false)));
-    assert!(requests::revise(&mut cb, 1, "agent:claude").await.is_err(), "the branch did nothing since");
+    assert!(requests::revise(&mut cb, 1, "agent:claude", None).await.is_err(), "the branch did nothing since");
 
     // Nor is what the branch takes from main something new to offer.
     edit(&mut cb, "main", "fn five(): Int { 1 }", "five", "human:ada").await;
@@ -297,10 +298,10 @@ async fn a_request_that_an_older_client_opened_is_read_the_same() {
 
     let v = requests::view(&mut cb, None, 1).await.unwrap();
     assert_eq!((v.changes.len(), v.source_moved), (1, Some(false)));
-    assert!(requests::revise(&mut cb, 1, "agent:claude").await.is_err());
+    assert!(requests::revise(&mut cb, 1, "agent:claude", None).await.is_err());
     edit(&mut cb, "b", "fn four(): Int { 1 }", "four", "agent:claude").await;
     assert_eq!(requests::view(&mut cb, None, 1).await.unwrap().source_moved, Some(true));
-    let r = requests::revise(&mut cb, 1, "agent:claude").await.unwrap();
+    let r = requests::revise(&mut cb, 1, "agent:claude", None).await.unwrap();
     assert_eq!(r.revisions[1].heads.len(), 2);
     assert_eq!(requests::view(&mut cb, None, 1).await.unwrap().changes.len(), 2);
 }
@@ -326,7 +327,7 @@ async fn a_name_changed_two_ways_blocks_the_merge_until_it_is_settled() {
     // What it says settles it.
     cb.merge("main", "b", "agent:claude").await.unwrap();
     edit(&mut cb, "b", "fn f(): Int { 15 }", "both", "agent:claude").await;
-    requests::revise(&mut cb, 1, "agent:claude").await.unwrap();
+    requests::revise(&mut cb, 1, "agent:claude", None).await.unwrap();
     assert!(requests::view(&mut cb, None, 1).await.unwrap().mergeable);
 }
 
@@ -422,7 +423,7 @@ async fn who_asks_for_changes_keeps_agents_from_merging_until_it_looks_good_to_t
     assert_eq!((e.code.as_str(), e.text.contains("human:ada asked for changes")), ("pending", true), "{}", e.text);
     // Revised, it is for whoever asked to say so; someone else's word doesn't count for theirs.
     edit(&mut cb, "ten", "fn f(): Int { 11 }", "Eleven", "agent:claude").await;
-    let r = requests::revise(&mut cb, 1, "agent:claude").await.unwrap();
+    let r = requests::revise(&mut cb, 1, "agent:claude", None).await.unwrap();
     assert_eq!((r.asks.len(), r.asks[0].rev, r.revisions.len()), (1, 1, 2));
     requests::looks_good(store, 1, "human:bo").await.unwrap();
     let e = requests::merge(&mut cb, None, 1, "agent:claude").await.unwrap_err();
@@ -618,7 +619,7 @@ async fn main_takes_an_agents_changes_only_once_a_person_approves_what_was_offer
     assert!(requests::view(&mut cb, Some(&trust), 1).await.unwrap().mergeable);
     // ...but a new revision needs a new one.
     edit(&mut cb, "ten", "fn f(): Int { 11 }", "Eleven", "agent:claude").await;
-    requests::revise(&mut cb, 1, "agent:claude").await.unwrap();
+    requests::revise(&mut cb, 1, "agent:claude", None).await.unwrap();
     let v = requests::view(&mut cb, Some(&trust), 1).await.unwrap();
     assert_eq!(v.approval.as_ref().map(|a| a.covered), Some(false));
     requests::submit_approval(cb.store.as_ref(), &trust, &approve(&bo, &v, NS_MERGE)).await.unwrap();
@@ -648,6 +649,9 @@ async fn a_list_says_where_each_open_request_stands() {
     for (r, state) in list.iter().zip(states) {
         assert_eq!(state, requests::view(&mut cb, Some(&trust), r.n).await.unwrap().approval, "as the page of #{} says", r.n);
     }
+    // One whose changes can't be read doesn't look as if it needed no approval.
+    let mut later = Codebase::new(Arc::new(Away::new(cb.store.clone(), "patches/")));
+    assert!(no_answer(requests::approval_states(&mut later, Some(&trust), &list).await));
 }
 
 #[tokio::test]
@@ -670,6 +674,36 @@ async fn a_persons_own_changes_need_no_approval_unless_the_rule_says_always() {
     assert!(v.approval.as_ref().is_some_and(|a| !a.covered && a.approved_by == ["human:ada"]));
     assert!(v.blocked.as_deref().is_some_and(|b| b.contains("someone other than human:ada")), "{:?}", v.blocked);
     requests::merge(&mut cb, Some(&agent_rule), 1, "human:ada").await.unwrap();
+}
+
+#[tokio::test]
+async fn who_changed_what_a_request_offers_is_not_its_only_approver() {
+    let (ada, bo, cy) = (person("human:ada", 1), person("human:bo", 2), person("human:cy", 3));
+    let trust = root(&[&ada, &bo, &cy], json!({ "main": { "when": "always", "min": 1, "notInitiator": true } }));
+    let mut cb = fresh().await;
+    offered(&mut cb).await;
+    edit(&mut cb, "ten", "fn g(): Int { 20 }", "And g", "agent:b").await;
+    let r = requests::revise(&mut cb, 1, "agent:b", Some("human:bo")).await.unwrap();
+    assert_eq!(r.answered_for_by(), ["human:ada", "human:bo"]);
+    let v = requests::view(&mut cb, Some(&trust), 1).await.unwrap();
+    assert!(
+        requests::review_text(&v).contains("answered for by human:ada\nlast revised by agent:b, answered for by human:bo\n"),
+        "{}",
+        requests::review_text(&v)
+    );
+    let given = [&ada, &bo, &cy].map(|who| approve(who, &v, NS_MERGE));
+    let state = |given: &[Approval]| requests::approval_state(Some(&trust), &v.request, &v.changes, given, shadow_deploy::util::now_ms()).unwrap();
+    // Neither who opened it nor who revised it approves it alone. Both together are two people.
+    for (one, name) in given.iter().zip(["human:ada", "human:bo"]) {
+        let s = state(std::slice::from_ref(one));
+        assert!(!s.covered && s.approved_by == [name], "{s:?}");
+        assert_eq!(requests::waiting_for(&v.request, &s), format!("main needs an approval from someone other than {name}"));
+    }
+    assert!(state(&given[..2]).covered && state(&given[2..]).covered);
+    // Once its opener has offered everything again, it is what they offer.
+    edit(&mut cb, "ten", "fn g(): Int { 30 }", "And g, larger", "agent:claude").await;
+    let r = requests::revise(&mut cb, 1, "agent:claude", Some("human:ada")).await.unwrap();
+    assert_eq!(r.answered_for_by(), ["human:ada", "human:ada"]);
 }
 
 #[test]

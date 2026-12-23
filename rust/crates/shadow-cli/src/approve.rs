@@ -11,7 +11,6 @@ use crate::{Args, out, to_v};
 use serde_json::{Map, Value, json};
 use shadow_core::error::{DiagParts, Help, ShadowError};
 use shadow_core::nested;
-use shadow_deploy::NS_TRUST;
 use shadow_deploy::brings;
 use shadow_deploy::comments::{self, About, Comment, is_person};
 use shadow_deploy::env::Promoted;
@@ -24,6 +23,7 @@ use shadow_deploy::tables::{self, Done};
 use shadow_deploy::trust::{SignedEntry, Trust, trust_seq_key};
 use shadow_deploy::util::{handle, iso_now};
 use shadow_deploy::waiting::brief;
+use shadow_deploy::{NS_TRUST, approved_with};
 use shadow_store::StoreError;
 use std::cell::RefCell;
 use std::io::IsTerminal;
@@ -483,7 +483,7 @@ pub async fn merge(
     };
     let Some(patience) = patience(ws, a, json)? else { return say() };
     eprintln!("{} {}\n", bold(&format!("#{n} {}", r.title)), dim(&format!("· {needs_it}")));
-    let asked = [r.author.as_str(), r.responsible.as_deref().unwrap_or_default()];
+    let asked = r.answered_for_by();
     point(ws, a, &trust, if rule.not_initiator == Some(true) { &asked } else { &[] }, link.as_deref(), &key);
     let seen = marks(&votes(&requests::approvals(ws.store.as_ref(), n).await?));
     let look = async |ws: &mut Workspace, seen: &[String]| {
@@ -578,7 +578,7 @@ pub async fn on_the_page(ws: &mut Workspace, a: &Args, json: bool, about: &About
         About::Trust(id) => {
             let (se, _) = load_pending_trust(ws.store.as_ref(), id).await?.ok_or_else(|| err("missing", format!("no pending trust change {id}")))?;
             let now = renew::as_of_now(ws.store.as_ref(), &se.entry).await?;
-            let mut what = trust.describe_change(&now);
+            let mut what = what_it_does(ws, &trust, &now).await?;
             what.iter_mut().skip(1).for_each(|l| l.insert_str(0, "  "));
             say(ws, &what);
             let seen = seen_of(&se);
@@ -632,6 +632,12 @@ pub fn finish_with(env: &str, id: &str) -> String {
 
 // ---------- the trust log ----------
 
+/// What a trust change does, and what people approve along with it.
+pub async fn what_it_does(ws: &mut Workspace, trust: &Trust, entry: &Value) -> R<Vec<String>> {
+    let more = approved_with(&mut ws.envs.cb, trust, entry).await?;
+    Ok([trust.describe_change(entry), more].concat())
+}
+
 /// A trust change that may still wait for people: says what it does and where they approve it, and
 /// waits for them. Err(code): it isn't in the log yet, and the command said so. `later` is what to
 /// do once it is.
@@ -645,7 +651,8 @@ pub async fn trust_change(ws: &mut Workspace, a: &Args, json: bool, mut r: Lande
     };
     let trust = ws.envs.trust().await?.ok_or_else(|| err("trust", "the trust log is gone"))?;
     let (se, _) = load_pending_trust(ws.store.as_ref(), &r.id).await?.ok_or_else(|| err("missing", format!("no pending trust change {}", r.id)))?;
-    let what = trust.describe_change(&renew::as_of_now(ws.store.as_ref(), &se.entry).await?);
+    let entry = renew::as_of_now(ws.store.as_ref(), &se.entry).await?;
+    let what = what_it_does(ws, &trust, &entry).await?;
     let (first, rest) = what.split_first().map(|(f, r)| (f.as_str(), r)).unwrap_or_default();
     let needs = approvals(trust.policy.threshold);
     let key = format!("shadow approve {}", r.id);

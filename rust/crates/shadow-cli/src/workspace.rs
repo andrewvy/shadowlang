@@ -43,10 +43,74 @@ pub fn env_var(k: &str) -> Option<String> {
     std::env::var(k).ok().filter(|v| !v.is_empty())
 }
 
-pub fn workspace_root() -> PathBuf {
+/// Where a project of the current folder is kept, whether there is one or not.
+pub fn root_here() -> PathBuf {
     match std::env::var_os("SHADOW_HOME") {
         Some(h) => PathBuf::from(h),
         None => std::env::current_dir().unwrap_or_default().join(".shadow"),
+    }
+}
+
+/// Where the project that a command is about is kept: the current folder's, or that of the nearest
+/// folder above it which has one. Without one, where the current folder would keep it.
+pub fn workspace_root() -> PathBuf {
+    let here = root_here();
+    if std::env::var_os("SHADOW_HOME").is_some() || here.exists() {
+        return here;
+    }
+    root_above().filter(|root| is_mine(root)).unwrap_or(here)
+}
+
+/// The project of the nearest folder above this one that has one. The home folder and what is above
+/// it don't count: every folder in it would be part of a project that was made there by mistake.
+pub fn root_above() -> Option<PathBuf> {
+    let here = std::env::current_dir().and_then(std::fs::canonicalize).ok()?;
+    let home = home().and_then(|home| std::fs::canonicalize(home).ok());
+    let inside = here.ancestors().take_while(|dir| home.as_deref() != Some(dir));
+    inside.skip(1).map(|dir| dir.join(".shadow")).find(|root| root.join("store").exists() || root.join("config.json").exists())
+}
+
+pub fn home() -> Option<PathBuf> {
+    env_var("HOME").or_else(|| env_var("USERPROFILE")).map(PathBuf::from)
+}
+
+/// Whether this user made it. What someone else put above this folder says which store and whose
+/// code the commands in here work with, so it is not taken for the user's own project.
+#[cfg(unix)]
+pub fn is_mine(root: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid takes nothing and always succeeds.
+    std::fs::metadata(root).is_ok_and(|m| m.uid() == unsafe { libc::geteuid() })
+}
+
+/// Windows lets everyone make folders at the top of a drive, so only the home folder's are sure.
+#[cfg(not(unix))]
+pub fn is_mine(root: &Path) -> bool {
+    let home = home().and_then(|home| std::fs::canonicalize(home).ok());
+    home.is_some_and(|home| std::fs::canonicalize(root).is_ok_and(|root| root.starts_with(home)))
+}
+
+/// The folder whose project is kept in `root`, as a sentence begins with it.
+pub fn folder_of(root: &Path) -> String {
+    let dir = if root.ends_with(".shadow") { root.parent().unwrap_or(root) } else { root };
+    let here = std::env::current_dir().and_then(std::fs::canonicalize).ok();
+    if here.is_some() && here == std::fs::canonicalize(dir).ok() { "This folder".into() } else { dir.display().to_string() }
+}
+
+/// There is no project to work with.
+pub fn no_project() -> Error {
+    const MAKE: &str = "make one here with `shadow init`";
+    const WHY: &str = if cfg!(unix) { "another user made it" } else { "it is outside your home folder" };
+    if let Some(home) = std::env::var_os("SHADOW_HOME") {
+        let says = format!("there is no project in {}, which SHADOW_HOME names", Path::new(&home).display());
+        return err_help("missing", says, "S0504", &["make one there with `shadow init`"]);
+    }
+    match root_above() {
+        Some(root) => {
+            let anyway = format!("to use it all the same, set SHADOW_HOME={}", root.display());
+            err_help("missing", format!("{} has a project, but {WHY}", folder_of(&root)), "S0504", &[&anyway, MAKE])
+        }
+        None => err_help("missing", "there is no project in this folder or one above it", "S0504", &[MAKE]),
     }
 }
 

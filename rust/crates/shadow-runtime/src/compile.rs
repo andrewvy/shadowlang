@@ -21,6 +21,7 @@
 use crate::eval::{Ctl, R, Runtime, fail, lit, lit_eq};
 use crate::value::*;
 use shadow_core::ast::{Def, Expr, ExprKind, Pat};
+use shadow_lang::core::calls_origin;
 use shadow_lang::regions::Edge;
 use shadow_lang::resolve::js_cmp;
 use std::collections::HashMap;
@@ -79,6 +80,10 @@ pub(crate) enum Ins {
         name: u32,
         args: Reg,
         n: u32,
+    },
+    /// The origin in register r, for a call that may reach it only at a public address.
+    Public {
+        r: Reg,
     },
     /// A two-argument operator (`+`, `<`, `==`, ..) on registers a and b: Ints inline, anything
     /// else as the builtin answers it.
@@ -407,6 +412,7 @@ impl Code {
             Ins::Cap { dst, .. } | Ins::Dict { dst, .. } => r(dst),
             Ins::CallDef { dst, callee, args, n: k, .. } => r(dst) && span(args, k) && (callee as usize) < self.callees.len(),
             Ins::CallBuiltin { dst, name, args, n: k } => r(dst) && span(args, k) && (name as usize) < self.names.len(),
+            Ins::Public { r: x } => r(x),
             Ins::Op2 { dst, a, b, .. } => r(dst) && src(a) && src(b),
             Ins::Compare { dst, a, b, d, .. } => r(dst) && src(a) && src(b) && (d as usize) < self.dictexprs.len(),
             Ins::JumpIfNotOp { a, b, to: t, .. } => src(a) && src(b) && to(t),
@@ -929,6 +935,13 @@ impl<'a> Ctx<'a> {
                 let d = (self.dictexprs.len() - 1) as u32;
                 self.emit(Ins::DictOf { dst, d });
             }
+            // What the code of an impl says is in its trait, which the evaluator looks up.
+            ExprKind::Call { f, .. }
+                if matches!(&f.k, ExprKind::Builtin { name, .. } if calls_origin(name)) && self.owner.as_term().is_some_and(|t| t.impl_.is_some()) =>
+            {
+                self.retract_fuel();
+                self.tree(e, dst);
+            }
             ExprKind::Call { f, args, .. } => self.call(f, args, dst, tail),
             ExprKind::Lam { .. } => {
                 let outer = self.all_locals_for_lambda();
@@ -1115,6 +1128,12 @@ impl<'a> Ctx<'a> {
                     return;
                 }
                 let base = self.args(args);
+                if calls_origin(name)
+                    && let Def::Fn(t) = &**self.owner
+                    && !crate::eval::says_where(&t.sig, name, args)
+                {
+                    self.emit(Ins::Public { r: base });
+                }
                 let name = self.name(name);
                 self.emit(Ins::CallBuiltin { dst, name, args: base, n: args.len() as u32 });
             }
@@ -1515,6 +1534,7 @@ impl Runtime {
                         };
                         pc = if holds { pc + 1 } else { *to as usize };
                     }
+                    Ins::Public { r } => crate::eval::only_public(rgm!(*r)),
                     Ins::CallBuiltin { dst, name, args, n } => {
                         let (k, at) = (*name as usize, *args as usize);
                         let nm = &code.names[k];

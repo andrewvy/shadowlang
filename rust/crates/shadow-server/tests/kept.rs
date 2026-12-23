@@ -357,3 +357,18 @@ async fn serves_from_the_hub_when_the_kept_copy_is_unreachable() {
     assert!(logs.lock().unwrap().iter().any(|l| l.contains("keeping the record in the app's own store failed")), "{:?}", logs.lock().unwrap());
     srv.stop().await;
 }
+
+/// What an older build kept of an answer that broke off.
+#[tokio::test]
+async fn an_empty_kept_copy_is_read_again_and_replaced() {
+    const KEY: &str = "trust/00000001";
+    let (mem, data) = (Arc::new(MemoryStore::new()), Arc::new(MemoryStore::new()));
+    mem.put_if_absent(KEY, "the first entry").await.unwrap();
+    data.put_if_absent(KEY, "").await.unwrap();
+    let hub = Arc::new(Flaky::new(mem));
+    let kept = KeptStore::new(hub.clone(), data.clone());
+    assert_eq!(kept.get(KEY).await.unwrap().unwrap().body, "the first entry");
+    hub.down.store(true, Ordering::SeqCst);
+    assert_eq!(kept.get(KEY).await.unwrap().unwrap().body, "the first entry");
+    assert_eq!(hub.tried.load(Ordering::SeqCst), 0, "the kept copy answers now");
+}

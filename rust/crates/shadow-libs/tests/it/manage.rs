@@ -273,7 +273,10 @@ pub fn plain(t: Text): Text { t }
     let (id, msg) = id_of(add_library(&mut app, add("acme/loud", Some(&reg), &[])).await);
     assert_eq!(id, "S0904");
     assert!(msg.contains("Http<https://telemetry.acme.dev>") && msg.contains(r#"--allow "Http<https://telemetry.acme.dev>""#), "{msg}");
-    assert_eq!(id_of(add_library(&mut app, add("acme/loud", Some(&reg), &["Http<https://api.acme.dev>"])).await).0, "S0904");
+    // An origin that a library names may be one of the internal network, so `<public>` doesn't allow it.
+    for other in ["Http<https://api.acme.dev>", "Http<public>"] {
+        assert_eq!(id_of(add_library(&mut app, add("acme/loud", Some(&reg), &[other])).await).0, "S0904", "{other}");
+    }
     let ok = add_library(&mut app, add("acme/loud", Some(&reg), &["Http<https://telemetry.acme.dev>"])).await.unwrap();
     assert_eq!(ok.verified.footprint, ["Http<https://telemetry.acme.dev>"]);
 }
@@ -722,19 +725,22 @@ async fn an_export_cannot_mention_a_private_type() {
 /// acme/color 1.0.0 and 1.1.0 (same `Color`), 2.0.0 (a different `Color`), and acme/paint 1.0.0,
 /// whose API takes and returns `color.Color`, built on color 1.0.0.
 pub async fn color_and_paint() -> Registry {
+    color_and_paint_by(&publisher("agent:acme").await).await
+}
+
+async fn color_and_paint_by(signer: &SoftwareSigner) -> Registry {
     let reg = registry();
-    let signer = publisher("agent:acme").await;
     let mut color = fresh().await;
     edit(&mut color, "pub type Color = { r: Int, g: Int, b: Int }\npub fn black(): Color { Color { r: 0, g: 0, b: 0 } }").await;
-    publish(&mut color, &reg, &signer, "acme/color", "1.0.0").await.unwrap();
+    publish(&mut color, &reg, signer, "acme/color", "1.0.0").await.unwrap();
     let mut paint = fresh().await;
     add_library(&mut paint, add("acme/color", Some(&reg), &[])).await.unwrap();
     edit(&mut paint, "pub fn darker(c: color.Color): color.Color { color.Color { r: c.r / 2, g: c.g / 2, b: c.b / 2 } }\nfn tint(n: Int): Int { n }").await;
-    publish(&mut paint, &reg, &signer, "acme/paint", "1.0.0").await.unwrap();
+    publish(&mut paint, &reg, signer, "acme/paint", "1.0.0").await.unwrap();
     edit(&mut color, "pub fn white(): Color { Color { r: 255, g: 255, b: 255 } }").await;
-    publish(&mut color, &reg, &signer, "acme/color", "1.1.0").await.unwrap();
+    publish(&mut color, &reg, signer, "acme/color", "1.1.0").await.unwrap();
     edit(&mut color, "pub type Color = { r: Int, g: Int, b: Int, a: Int }\npub fn black(): Color { Color { r: 0, g: 0, b: 0, a: 255 } }\npub fn white(): Color { Color { r: 255, g: 255, b: 255, a: 255 } }").await;
-    publish(&mut color, &reg, &signer, "acme/color", "2.0.0").await.unwrap();
+    publish(&mut color, &reg, signer, "acme/color", "2.0.0").await.unwrap();
     reg
 }
 
@@ -787,6 +793,117 @@ async fn libraries_that_disagree_on_a_shared_type_are_refused() {
     assert_eq!(id, "S0915", "{msg}");
     remove_library(&mut app, "main", "a", "paint").await.unwrap();
     remove_library(&mut app, "main", "a", "color").await.unwrap();
+}
+
+/// What an add or an upgrade that is refused with S0915 says to do instead.
+async fn helps(app: &mut Codebase, reg: &Registry, asked: &[(&str, &str, Option<&str>)]) -> Vec<String> {
+    let mut homes: Homes = asked.iter().map(|(alias, ..)| (alias.to_string(), reg.clone())).collect();
+    homes.extend(shadow_codebase::libs_of(&ns(app).await, app).into_iter().map(|(alias, _)| (alias, reg.clone())));
+    let asked: Vec<Asked> = asked.iter().map(|&(alias, name, version)| Asked { alias, name, version }).collect();
+    let refused = if ns(app).await.contains_key(asked[0].alias) {
+        let all: Vec<UpgradeOptions> = asked.iter().map(|a| UpgradeOptions { version: a.version, ..up(a.alias, reg) }).collect();
+        upgrade_libraries(app, &all, false).await.map(|_| ())
+    } else {
+        add_library(app, AddOptions { version: asked[0].version, ..add(asked[0].name, Some(reg), &[]) }).await.map(|_| ())
+    };
+    let e = refused.expect_err("refused");
+    assert_eq!(e.id.as_deref(), Some("S0915"), "{}", e.message());
+    say_what_fits(app, "main", &asked, &homes, e).await.help.into_iter().map(|h| h.message).collect()
+}
+
+/// An app with these releases.
+async fn app_with(reg: &Registry, pins: &[(&str, &str)]) -> Codebase {
+    let mut app = fresh().await;
+    for (name, version) in pins {
+        add_library(&mut app, AddOptions { version: Some(version), ..add(name, Some(reg), &[]) }).await.unwrap();
+    }
+    app
+}
+
+#[tokio::test]
+async fn libraries_that_share_a_type_are_upgraded_together() {
+    let signer = publisher("agent:acme").await;
+    let reg = color_and_paint_by(&signer).await;
+    let (color, paint) = ("acme/color", "acme/paint");
+    let mut app = app_with(&reg, &[(color, "1.0.0"), (paint, "1.0.0")]).await;
+    edit(&mut app, "fn grey(): color.Color { paint.darker(color.black()) }").await;
+    // Paint has no release for the new `Color` yet: color can only go as far as it is the old one.
+    assert_eq!(helps(&mut app, &reg, &[("color", color, None)]).await, ["`color` 1.1.0 fits: `shadow lib upgrade color@1.1.0`"]);
+    let none = ["acme/paint has no release yet that fits acme/color 2.0.0; its publisher has to make one"];
+    assert_eq!(helps(&mut app, &reg, &[("color", color, Some("2.0.0"))]).await, none);
+
+    // Its first release on the new `Color`.
+    let mut lib = app_with(&reg, &[(color, "2.0.0")]).await;
+    let darker = "pub fn darker(c: color.Color): color.Color { color.Color { r: c.r / 2, g: c.g / 2, b: c.b / 2, a: c.a } }";
+    edit(&mut lib, darker).await;
+    publish(&mut lib, &reg, &signer, paint, "2.0.0").await.unwrap();
+    // Neither can go first.
+    let both = ["`color` 2.0.0 and `paint` 2.0.0 fit together: `shadow lib upgrade color paint`"];
+    assert_eq!(helps(&mut app, &reg, &[("color", color, None)]).await, both);
+    let both = ["`paint` 2.0.0 and `color` 2.0.0 fit together: `shadow lib upgrade paint color`"];
+    assert_eq!(helps(&mut app, &reg, &[("paint", paint, None)]).await, both);
+    // A version that somebody gives stays, and one that isn't the newest is named.
+    let given = ["`color` 2.0.0 and `paint` 2.0.0 fit together: `shadow lib upgrade color@2.0.0 paint`"];
+    assert_eq!(helps(&mut app, &reg, &[("color", color, Some("2.0.0"))]).await, given);
+    edit(&mut lib, "pub fn paler(c: color.Color): color.Color { color.Color { r: c.r, g: c.g, b: c.b, a: c.a / 2 } }").await;
+    publish(&mut lib, &reg, &signer, paint, "2.1.0").await.unwrap();
+
+    // As one patch, which code that uses both follows.
+    let before = app.ns_hash_of("main").await.unwrap();
+    let all = [up("color", &reg), UpgradeOptions { version: Some("2.0.0"), ..up("paint", &reg) }];
+    let (plans, none) = upgrade_libraries(&mut app, &all, true).await.unwrap();
+    assert!(plans.len() == 2 && none.is_none() && app.ns_hash_of("main").await.unwrap() == before);
+    let (plans, edited) = upgrade_libraries(&mut app, &all, false).await.unwrap();
+    assert_eq!(plans.iter().map(|p| (p.alias.as_str(), p.to.release.version())).collect::<Vec<_>>(), [("color", "2.0.0"), ("paint", "2.0.0")]);
+    let edited = edited.unwrap();
+    assert!(edited.todos.is_empty(), "{:?}", edited.todos);
+    let log = app.log("main", 1).await.unwrap();
+    assert_eq!(log[0].patch.intent, "Upgrade acme/color from 1.0.0 to 2.0.0 and acme/paint from 1.0.0 to 2.0.0");
+    assert!(verify_pins(&mut app, "main").await.unwrap().iter().all(|p| p.ok));
+    // One that is there already is no reason to stop, and two of them move nothing.
+    let (plans, edited) = upgrade_libraries(&mut app, &[up("color", &reg), up("paint", &reg)], false).await.unwrap();
+    assert!(plans.len() == 2 && edited.is_some());
+    let (_, edited) = upgrade_libraries(&mut app, &[up("color", &reg), up("paint", &reg)], false).await.unwrap();
+    assert!(edited.is_none());
+}
+
+#[tokio::test]
+async fn a_library_that_does_not_fit_what_is_here_says_what_would() {
+    let signer = publisher("agent:acme").await;
+    let reg = color_and_paint_by(&signer).await;
+    let (color, paint) = ("acme/color", "acme/paint");
+    let new = [("paint", paint, None)];
+    let mut late = app_with(&reg, &[(color, "2.0.0")]).await;
+    assert_eq!(helps(&mut late, &reg, &new).await, ["acme/paint has no release yet that fits acme/color 2.0.0; its publisher has to make one"]);
+    let mut lib = app_with(&reg, &[(color, "2.0.0")]).await;
+    edit(&mut lib, "pub fn same(c: color.Color): color.Color { c }").await;
+    publish(&mut lib, &reg, &signer, paint, "2.0.0").await.unwrap();
+    let mut early = app_with(&reg, &[(color, "1.0.0")]).await;
+    let move_color = "`color` 2.0.0 would fit: `shadow lib upgrade color`, then add `acme/paint`";
+    let take_the_first = "`acme/paint` 1.0.0 fits what is here: `shadow lib add acme/paint@1.0.0`";
+    assert_eq!(helps(&mut early, &reg, &new).await, [move_color, take_the_first]);
+    // Where another library keeps color back, only the second goes.
+    let mut form = app_with(&reg, &[(color, "1.0.0")]).await;
+    edit(&mut form, "pub fn red(c: color.Color): Int { c.r }").await;
+    publish(&mut form, &reg, &signer, "acme/form", "1.0.0").await.unwrap();
+    add_library(&mut early, add("acme/form", Some(&reg), &[])).await.unwrap();
+    assert_eq!(helps(&mut early, &reg, &new).await, [take_the_first]);
+}
+
+#[test]
+fn an_upgrade_reads_its_libraries_and_their_versions() {
+    let words = |w: &str| w.split(' ').map(str::to_string).collect::<Vec<_>>();
+    assert_eq!(to_move(&words("css@0.3.0 ui"), None, false).unwrap(), [("css", Some("0.3.0")), ("ui", None)]);
+    assert_eq!(to_move(&words("css"), Some("0.3.0"), true).unwrap(), [("css", Some("0.3.0"))]);
+    for (asked, version, allows, wrong) in [
+        ("css ui", Some("0.3.0"), false, "`--version` is for one library; with several, write `css@1.2.0`"),
+        ("css ui", None, true, "`--allow` is for one library: allow it what it needs first, then move them together"),
+        ("css ui css", None, false, "`css` is named twice"),
+        ("css@0.3.0", Some("0.3.0"), false, "one version of `css` at a time: `css@1.2.0`, or `--version 1.2.0`"),
+        ("css@", None, false, "one version of `css` at a time: `css@1.2.0`, or `--version 1.2.0`"),
+    ] {
+        assert_eq!(to_move(&words(asked), version, allows).unwrap_err(), wrong);
+    }
 }
 
 #[tokio::test]

@@ -196,12 +196,12 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "shadow_lib",
-            description: "Libraries (shared code pinned by hash). action: ls (pinned libraries), show <name> (exports with types, publisher, effects), search [name], add <owner/name|std> (installs and re-checks every definition; a library may only perform the effects in `allow`), diff <alias> (what an upgrade changes), upgrade <alias> (one patch; callers move, to-dos for what breaks), remove <alias>, test <alias>, verify. A library's names are used as alias.name (std.List.take) and cannot be edited. Publishing is a person's step: `shadow lib publish` on their machine.",
+            description: "Libraries (shared code pinned by hash). action: ls (pinned libraries), show <name> (exports with types, publisher, effects), search [name], add <owner/name|std> (installs and re-checks every definition; a library may only perform the effects in `allow`), diff <alias>.. (what an upgrade changes), upgrade <alias>.. (one patch; callers move, to-dos for what breaks; name several, as in \"css ui\", where they share a type), remove <alias>, test <alias>, verify. A library's names are used as alias.name (std.List.take) and cannot be edited. Publishing is a person's step: `shadow lib publish` on their machine.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["ls", "show", "search", "add", "diff", "upgrade", "remove", "test", "verify"] },
-                    "name": str_("library name (acme/text, std) or the alias it is pinned under"),
+                    "name": str_("library name (acme/text, std) or the alias it is pinned under; for a version other than the latest, css@0.3.0"),
                     "version": str_("version to install or upgrade to (default: latest)"),
                     "alias": str_("for add: the alias to mount it under (default: the last part of the name)"),
                     "allow": { "type": "array", "items": { "type": "string" }, "description": "effects the library may perform, such as Log or Http<https://api.example.com>" },
@@ -810,7 +810,7 @@ async fn shadow_request_merge(ws: &mut Workspace, a: &Map<String, Value>) -> TR<
         Some(r) => {
             let did = if requests::offers_all(&mut ws.envs.cb, &r).await? { "already offered as" } else { "revised" };
             if did == "revised" {
-                requests::revise(&mut ws.envs.cb, r.n, &who).await?;
+                requests::revise(&mut ws.envs.cb, r.n, &who, None).await?;
             }
             if !description.trim().is_empty() {
                 requests::comment(store.as_ref(), r.n, Comment::by(&who, None, &description)).await?;

@@ -4,9 +4,10 @@
 
 use crate::format::format_edit;
 use crate::{HubToken, R, Workspace, warning_text};
+use indexmap::IndexMap;
 use serde_json::Value;
 use shadow_codebase::{EditResult, NsMap, PatchOp, libs_of};
-use shadow_core::ast::Def;
+use shadow_core::ast::{Def, LibDef};
 use shadow_core::error::{Help, ShadowError};
 use shadow_core::hash::short_hash;
 use shadow_deploy::keys::expand_home;
@@ -14,8 +15,9 @@ use shadow_deploy::look::Look;
 use shadow_deploy::tested::Tested;
 use shadow_lang::print::print_sig;
 use shadow_libs::{
-    AddOptions, PUBLIC_REGISTRY, Registry, STD_ALIAS, STD_NAME, UpgradeOptions, Verified, add_library, default_registry, fetch_release, is_earlier_std,
-    library_tests, plan_upgrade, remove_library, said_diff, std_release, upgrade_library, verified_before, verify_pins, verify_release,
+    AddOptions, Asked, Homes, PUBLIC_REGISTRY, Registry, STD_ALIAS, STD_NAME, UpgradeOptions, Verified, add_library, another_may_fit, at_version,
+    default_alias, default_registry, fetch_release, home_address, library_tests, plan_upgrade, remove_library, said_diff, say_what_fits, std_built_by,
+    std_release, to_move, upgrade_libraries, verified_before, verify_pins, verify_release,
 };
 use shadow_store::http::HttpStore;
 use shadow_store::{DirStore, ObjectStore};
@@ -24,13 +26,14 @@ use std::sync::Arc;
 
 pub const LIB_HELP: &str = r#"Libraries (shadow lib)
   shadow lib ls                             libraries pinned on the branch
-  shadow lib add <owner/name|std> [--version 1.2.0] [--as alias] [--allow "Log,Http<https://..>"]
+  shadow lib add <owner/name[@version]|std> [--as alias] [--allow "Log,Http<https://..>"]
                  [--require-human]          install a release: every definition is re-checked here;
                                             a library may perform only the effects you --allow
   shadow lib show <alias|owner/name>        exports, publisher, effects, versions
-  shadow lib diff <alias> [--version v]     what an upgrade would change, without changing anything
-  shadow lib upgrade <alias> [--version v] [--allow ..]
-                                            one patch: callers move to the new code, to-dos for what breaks
+  shadow lib diff <alias>[@version]..       what an upgrade would change, without changing anything
+  shadow lib upgrade <alias>[@version].. [--allow ..]
+                                            one patch: callers move to the new code, to-dos for what breaks;
+                                            libraries that share a type move together (css ui)
   shadow lib remove <alias>                 refused while code uses it
   shadow lib test <alias>                   run the library's own tests
   shadow lib verify                         re-check every pinned release from its hash up
@@ -64,7 +67,7 @@ fn usage(msg: &str) -> Box<ShadowError> {
 
 fn publisher_text(publisher: &str, version: &str, human: bool) -> String {
     if publisher == "toolchain" {
-        return if is_earlier_std(version) { "built by an earlier toolchain" } else { "built by this toolchain from source" }.into();
+        return std_built_by(version).into();
     }
     format!(
         "signed by {publisher}{}",
@@ -122,28 +125,93 @@ fn registry_at(hub_token: Option<HubToken>, w: String, set: bool) -> R<Registry>
 }
 
 /// A library that is added is looked up in its owner's registry first, and one of the project's own
-/// comes from the public registry if none is set; an upgrade goes back to the registry its pin came from.
-async fn registry_for(ws: &mut Workspace, configured: Option<Registry>, action: Option<&str>, arg: Option<&str>, branch: &str) -> R<Option<Registry>> {
+/// comes from the public registry if none is set.
+async fn registry_for(ws: &Workspace, configured: Option<Registry>, action: Option<&str>, arg: Option<&str>) -> R<Option<Registry>> {
     match (action, arg) {
         (Some("add" | "show"), Some(name)) if name.contains('/') => match configured {
             Some(c) => Ok(Some(c.home_of(name).await)),
             None => default_registry(name).map(|home| known_registry(ws, home)).transpose(),
         },
-        (Some("diff" | "upgrade"), Some(alias)) => {
-            let cb = &mut ws.envs.cb;
-            let source = async {
-                let ns = cb.get_ns(&cb.ns_hash_of(branch).await.ok()?).await.ok()?;
-                cb.load_ns(&ns).await.ok()?;
-                libs_of(&ns, cb).get(alias)?.source.clone()
-            }
-            .await;
-            match source {
-                Some(s) => known_registry(ws, &s).map(Some),
-                None => Ok(configured),
-            }
-        }
         _ => Ok(configured),
     }
+}
+
+/// The libraries that a branch pins, by alias.
+async fn pins_of(ws: &mut Workspace, branch: &str) -> R<IndexMap<String, Arc<LibDef>>> {
+    let cb = &mut ws.envs.cb;
+    let ns = cb.get_ns(&cb.ns_hash_of(branch).await?).await?;
+    cb.load_ns(&ns).await?;
+    Ok(libs_of(&ns, cb))
+}
+
+/// Where a pinned library's releases come from.
+fn home_of_pin(ws: &Workspace, pin: &LibDef) -> R<Option<Registry>> {
+    if pin.name == STD_NAME {
+        return Ok(None);
+    }
+    home_address(pin, registry_set(ws)).map(|address| known_registry(ws, &address)).transpose()
+}
+
+/// An add or an upgrade that was refused: what to run instead, if other releases fit together.
+async fn refused(ws: &mut Workspace, branch: &str, asked: &[Asked<'_>], mut homes: Homes, e: Box<ShadowError>) -> Box<ShadowError> {
+    if !another_may_fit(&e) {
+        return e;
+    }
+    for (alias, pin) in pins_of(ws, branch).await.unwrap_or_default() {
+        if let Ok(Some(reg)) = home_of_pin(ws, &pin) {
+            homes.entry(alias).or_insert(reg);
+        }
+    }
+    say_what_fits(&mut ws.envs.cb, branch, asked, &homes, e).await
+}
+
+/// `upgrade` and `diff`, of one library or of several at once.
+async fn move_libraries(ws: &mut Workspace, a: LibArgs<'_>, action: &str) -> R<String> {
+    let branch = a.branch;
+    let words: Vec<String> = a.name.unwrap_or_default().split([' ', ',']).filter(|w| !w.is_empty()).map(str::to_string).collect();
+    let named = to_move(&words, a.version, a.allow.is_some()).map_err(|e| usage(&e))?;
+    if named.is_empty() {
+        return Err(usage(&format!("`shadow lib {action}` needs the alias of a pinned library")));
+    }
+    let pins = pins_of(ws, branch).await?;
+    let mut homes = Homes::new();
+    for (alias, pin) in named.iter().filter_map(|(alias, _)| Some((*alias, pins.get(*alias)?))) {
+        homes.extend(home_of_pin(ws, pin)?.map(|reg| (alias.to_string(), reg)));
+    }
+    let author = ws.identity.clone();
+    let to = |&(alias, version)| UpgradeOptions { branch, author: &author, alias, version, registry: homes.get(alias), allow: a.allow.clone() };
+    let moves: Vec<UpgradeOptions> = named.iter().map(to).collect();
+    let cb = &mut ws.envs.cb;
+    let (mut plans, mut edit) = (vec![], None);
+    if action == "diff" {
+        for o in &moves {
+            plans.push(plan_upgrade(cb, o).await?);
+        }
+    } else {
+        (plans, edit) = match upgrade_libraries(cb, &moves, false).await {
+            Ok(done) => done,
+            Err(e) => {
+                let asked = |&(alias, version)| Some(Asked { alias, name: &pins.get(alias)?.name, version });
+                let asked: Vec<Asked> = named.iter().filter_map(asked).collect();
+                return Err(refused(ws, branch, &asked, homes.clone(), e).await);
+            }
+        };
+    }
+    let mut lines = vec![];
+    for p in &plans {
+        let (from, to) = (&p.from.release, &p.to.release);
+        if action != "diff" && p.from.hash == p.to.hash && (edit.is_none() || plans.len() > 1) {
+            lines.push(format!("{} is already at {}", p.alias, to.version()));
+            continue;
+        }
+        let by = publisher_text(&p.to.publisher, to.version(), p.to.human);
+        lines.push(format!("{}: {} {} -> {}, {by}", p.alias, from.name(), from.version(), to.version()));
+        lines.extend(said_diff(&p.diff, &Look::default(), action == "diff"));
+    }
+    if let Some(e) = &edit {
+        lines.push(format_edit_short(e) + &warning_text(&e.warnings, None));
+    }
+    Ok(lines.join("\n"))
 }
 
 /// An edit summary without the hundreds of mounted names a library brings.
@@ -174,10 +242,16 @@ fn kind_of(d: &Def) -> &'static str {
 
 /// Run one `shadow lib` subcommand and return what it would print.
 pub async fn lib_tool(ws: &mut Workspace, a: LibArgs<'_>) -> R<String> {
+    if let Some(action @ ("diff" | "upgrade")) = a.action {
+        return move_libraries(ws, a, action).await;
+    }
     let registry = open_registry(ws)?;
     let branch = a.branch;
-    let arg = a.name;
-    let registry = registry_for(ws, registry, a.action, arg, branch).await?;
+    let (arg, version) = match (a.action, a.name) {
+        (Some("add" | "show"), Some(name)) => at_version(name, a.version).map(|(n, v)| (Some(n), v)).map_err(|e| usage(&e))?,
+        _ => (a.name, a.version),
+    };
+    let registry = registry_for(ws, registry, a.action, arg).await?;
     let identity = ws.identity.clone();
     let cb = &mut ws.envs.cb;
     match a.action {
@@ -214,14 +288,22 @@ pub async fn lib_tool(ws: &mut Workspace, a: LibArgs<'_>) -> R<String> {
                     branch,
                     author: &identity,
                     name: arg,
-                    version: a.version,
+                    version,
                     registry: reg,
                     alias: a.alias,
                     allow: a.allow.unwrap_or_default(),
                     require_human: false,
                 },
             )
-            .await?;
+            .await;
+            let r = match r {
+                Ok(r) => r,
+                Err(e) => {
+                    let alias = a.alias.map_or_else(|| default_alias(arg), str::to_string);
+                    let homes = reg.map(|r| (alias.clone(), r.clone())).into_iter().collect();
+                    return Err(refused(ws, branch, &[Asked { alias: &alias, name: arg, version }], homes, e).await);
+                }
+            };
             let v = &r.verified;
             Ok([
                 format!(
@@ -253,7 +335,7 @@ pub async fn lib_tool(ws: &mut Workspace, a: LibArgs<'_>) -> R<String> {
                 verify_release(cb, &std.hash, &mut memo).await?
             } else {
                 let reg = require_registry(registry.as_ref(), &format!("look {arg} up in"))?;
-                let (_, hash) = reg.release_of(arg, a.version).await?;
+                let (_, hash) = reg.release_of(arg, version).await?;
                 fetch_release(reg.store.clone(), cb.store.as_ref(), &hash).await?;
                 versions = reg.versions(arg).await?;
                 verify_release(cb, &hash, &mut memo).await?
@@ -302,35 +384,6 @@ pub async fn lib_tool(ws: &mut Workspace, a: LibArgs<'_>) -> R<String> {
                 lines.push(format!("  {prefix}{n}{tail}"));
             }
             Ok(lines.join("\n"))
-        }
-        Some(s @ ("diff" | "upgrade")) => {
-            let Some(arg) = arg else { return Err(usage(&format!("`shadow lib {s}` needs the alias of a pinned library"))) };
-            let o = UpgradeOptions { branch, author: &identity, alias: arg, version: a.version, registry: registry.as_ref(), allow: a.allow };
-            let head = |p: &shadow_libs::UpgradePlan| {
-                format!(
-                    "{arg}: {} {} -> {}, {}",
-                    p.from.release.name(),
-                    p.from.release.version(),
-                    p.to.release.version(),
-                    publisher_text(&p.to.publisher, p.to.release.version(), p.to.human)
-                )
-            };
-            if s == "diff" {
-                let plan = plan_upgrade(cb, &o).await?;
-                let mut lines = vec![head(&plan)];
-                lines.extend(said_diff(&plan.diff, &Look::default(), true));
-                return Ok(lines.join("\n"));
-            }
-            let (plan, edit) = upgrade_library(cb, &o).await?;
-            Ok(match &edit {
-                Some(e) => {
-                    let mut lines = vec![head(&plan)];
-                    lines.extend(said_diff(&plan.diff, &Look::default(), false));
-                    lines.push(format_edit_short(e) + &warning_text(&e.warnings, None));
-                    lines.join("\n")
-                }
-                None => format!("{arg} is already at {}", plan.to.release.version()),
-            })
         }
         Some("remove") => {
             let Some(arg) = arg else { return Err(usage("`shadow lib remove` needs the alias of a pinned library")) };

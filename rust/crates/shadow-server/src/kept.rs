@@ -217,9 +217,14 @@ impl KeptStore {
         Ok(())
     }
 
-    /// Copy objects into the kept store (create-only, so a kept object never changes).
+    /// Copy an object into the kept store. A kept object never changes, but an empty one is none.
     async fn keep(&self, key: &str, body: &str) {
-        let _ = self.data.put_if_absent(key, body).await;
+        if let Ok(false) = self.data.put_if_absent(key, body).await
+            && let Ok(Some(o)) = self.data.get(key).await
+            && o.body.is_empty()
+        {
+            let _ = self.data.put_if_match(key, body, Some(&o.etag)).await;
+        }
     }
 }
 
@@ -238,8 +243,11 @@ impl ObjectStore for KeptStore {
             return self.data.get(key).await;
         }
         if is_immutable(key) {
-            // The kept copy first; if the app's store can't be read, the Hub still can.
-            if let Ok(Some(o)) = self.data.get(key).await {
+            // The kept copy first; if the app's store can't be read, the Hub still can. An empty
+            // copy is what older builds kept of an answer that broke off.
+            if let Ok(Some(o)) = self.data.get(key).await
+                && !o.body.is_empty()
+            {
                 return Ok(Some(o));
             }
             let got = match self.via_hub(self.hub.get(key)).await {

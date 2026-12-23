@@ -199,6 +199,25 @@ async fn an_old_copy_in_a_folder_that_never_saved_it_is_refused() {
 }
 
 #[tokio::test]
+async fn a_copy_with_its_lines_broken_elsewhere_is_still_a_copy() {
+    let mut w = world().await;
+    let (morgan, ada) = (w.folder("morgan"), w.folder("ada"));
+    // Too long for a line, so what the branch has prints with a line and a comma for each.
+    let all = |first: &str| {
+        let others = "hello(\"everyone else in the house\"), hello(\"everyone in the garden\"), hello(\"the moon\")";
+        format!("{FILE}\nfn all(): List<Text> {{ [hello(\"{first}\"), {others}] }}\n")
+    };
+    w.save(&morgan, "app.shd", &all("you")).await;
+    assert!(w.has("all", "[\n    hello(\"you\"),\n").await, "{:?}", w.source("all").await);
+    w.save(&morgan, "app.shd", &all("Kim")).await;
+    let broken = all("you").replace("[hello", "[\n  hello").replace("hello(\"the moon\")", "hello(\"the moon\"),\n");
+    for copy in [all("you"), broken] {
+        let e = w.refused(&ada, "app.shd", &copy).await;
+        assert_eq!((e.text.as_str(), conflicts(&e)), ("app.shd is older than main, so nothing was saved", vec!["all"]), "{copy}");
+    }
+}
+
+#[tokio::test]
 async fn a_changed_copy_says_whose_change_it_replaces_unless_that_was_seen() {
     let mut w = world().await;
     let (morgan, ada, kim) = (w.folder("morgan"), w.folder("ada"), w.folder("kim"));

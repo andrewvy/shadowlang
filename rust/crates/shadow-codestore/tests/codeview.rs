@@ -38,8 +38,9 @@ async fn world() -> World {
         .await
         .unwrap();
     let writer = add_token(&dir, "agent:a", &["write".into()], None).unwrap();
-    let store: Arc<dyn ObjectStore> = Arc::new(HttpStore::new(&svc.url, Some(writer.clone()), true).unwrap());
-    let mut envs = Environments::new(Codebase::new(store.clone()), Keyring::new(tmp(), store).unwrap(), EnvOptions::default());
+    let store = Arc::new(HttpStore::new(&svc.url, Some(writer.clone()), true).unwrap());
+    let opts = EnvOptions { remote: Some(store.clone()), ..Default::default() };
+    let mut envs = Environments::new(Codebase::new(store.clone()), Keyring::new(tmp(), store).unwrap(), opts);
     envs.cb.init().await.unwrap();
     World { svc, dir, envs, writer }
 }

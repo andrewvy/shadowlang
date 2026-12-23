@@ -1,13 +1,14 @@
 //! Runs of a program's tests. A result is kept under the test's hash, so a test runs again only
 //! when it or something it uses changes.
 
+use crate::Result;
 use crate::records::TestResult;
 use crate::util::now_ms;
 use futures::StreamExt;
 use serde_json::{Map, Value, json};
 use shadow_core::hash_of;
 use shadow_runtime::eval::{DEFAULT_FUEL, Runtime, RuntimeOptions};
-use shadow_runtime::handlers::{FrozenDefs, TestHandler};
+use shadow_runtime::handlers::{FrozenDefs, TestHandler, is_unread};
 use shadow_runtime::memory;
 use shadow_runtime::turns::Turns;
 use shadow_runtime::value::Value as RtValue;
@@ -59,11 +60,11 @@ pub struct Tests {
 
 impl Tests {
     /// Their results: those kept from earlier runs, and those of the others, which run now.
-    pub async fn run(self, time: Option<TestTime>) -> Vec<TestResult> {
+    pub async fn run(self, time: Option<TestTime>) -> Result<Vec<TestResult>> {
         let tests = kept(&*self.store, self.tests).await;
-        let results = run_new(&self.defs, tests, time).await;
+        let results = run_new(&self.defs, tests, time).await?;
         keep(&*self.store, &results).await;
-        results
+        Ok(results)
     }
 }
 
@@ -88,7 +89,7 @@ pub(crate) async fn kept(store: &dyn ObjectStore, tests: Vec<Test>) -> Vec<(Test
 
 /// Run those that have no result yet, one after the other. They share what they need: a copy for
 /// each would take as long as the project is large.
-pub(crate) async fn run_new(defs: &Arc<FrozenDefs>, tests: Vec<(Test, Option<TestResult>)>, time: Option<TestTime>) -> Vec<TestResult> {
+pub(crate) async fn run_new(defs: &Arc<FrozenDefs>, tests: Vec<(Test, Option<TestResult>)>, time: Option<TestTime>) -> Result<Vec<TestResult>> {
     let mut turns = Turns::default();
     let mut results = Vec::with_capacity(tests.len());
     for ((name, hash), kept) in tests {
@@ -98,27 +99,29 @@ pub(crate) async fn run_new(defs: &Arc<FrozenDefs>, tests: Vec<(Test, Option<Tes
                 let late = time.filter(|t| t.is_over() && !turns.is_on());
                 let error = match late {
                     Some(t) => Some(format!("out of time: tests may take {} ms in all here", t.ms)),
-                    None => run(&mut turns, defs.clone(), hash.clone()).await.err(),
+                    None => run(&mut turns, defs.clone(), hash.clone()).await?,
                 };
                 TestResult { name, hash, pass: error.is_none(), cached: false, error, late: late.is_some() }
             }
         });
     }
-    results
+    Ok(results)
 }
 
-/// Run a test, which may take as much as a request may, or say why it fails.
-async fn run(turns: &mut Turns, defs: Arc<FrozenDefs>, hash: String) -> Result<(), String> {
+/// Run a test, which may take as much as a request may. Gives why it fails, if it does. It has no
+/// result if something it needs couldn't be read.
+async fn run(turns: &mut Turns, defs: Arc<FrozenDefs>, hash: String) -> Result<Option<String>> {
     let run = turns.run(move || {
         let handler = Arc::new(TestHandler::new(Some(defs.clone())));
         let rt = Runtime::new(defs, RuntimeOptions { handler, granted: None, fuel: None });
         match rt.call(&hash, vec![]) {
-            Ok(RtValue::Bool(true)) => Ok(()),
-            Ok(_) => Err(FALSE.into()),
-            Err(e) => Err(e.message()),
+            Ok(RtValue::Bool(true)) => Ok(None),
+            Ok(_) => Ok(Some(FALSE.into())),
+            Err(e) if is_unread(&e) => Err(e),
+            Err(e) => Ok(Some(e.message())),
         }
     });
-    run.await.unwrap_or_else(|e| Err(format!("the test crashed: {e}")))
+    run.await.unwrap_or_else(|e| Ok(Some(format!("the test crashed: {e}"))))
 }
 
 /// Keep the results of those that ran now, for whoever wants to know next.

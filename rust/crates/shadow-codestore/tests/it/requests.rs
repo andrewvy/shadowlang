@@ -1,11 +1,12 @@
 //! Merge requests below a store: `/v1/requests`, and the guard's rules for raw writes to
 //! `requests/`.
 
+use crate::common::asking;
 use serde_json::{Value, json};
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
 use shadow_deploy::Keyring;
-use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
+use shadow_deploy::env::{Environments, PromoteOptions};
 use shadow_deploy::requests::{Comment, Request};
 use shadow_store::http::HttpStore;
 use shadow_store::{MemoryStore, ObjectStore};
@@ -294,7 +295,8 @@ async fn a_request_links_the_names_people_write_and_says_where_it_is_served() {
     let w = world().await;
     let writer = w.writer.clone();
     let reader = add_token(&w.dir, "human:bob", &["read".into()], None).unwrap();
-    let mut envs = Environments::new(Codebase::new(w.cb.store.clone()), Keyring::new(tmp(), w.cb.store.clone()).unwrap(), EnvOptions::default());
+    let hub = Arc::new(HttpStore::new(&w.svc.url, Some(writer.clone()), true).unwrap());
+    let mut envs = Environments::new(Codebase::new(w.cb.store.clone()), Keyring::new(tmp(), w.cb.store.clone()).unwrap(), asking(&hub));
     let main = async |w: &World| w.cb.ns_hash_of("main").await.unwrap();
     for env in ["dev", "live"] {
         envs.create(env, None, None, None, "agent:a").await.unwrap();
@@ -437,6 +439,22 @@ async fn raw_writes_to_requests_follow_the_same_rules() {
     assert!(older.revisions[0].patch.take().is_some());
     older.looks_good = vec!["agent:a".into()];
     assert!(store.put_if_match("requests/1", &put(&older), Some(&o.etag)).await.unwrap().is_some());
+    // The store says who answers for a revision too, and keeps it when an older client leaves it out.
+    let ada = add_token(&w.dir, "human:ada", &["write".into()], None).unwrap();
+    let mut hers = Codebase::new(Arc::new(HttpStore::new(&w.svc.url, Some(ada), true).unwrap()));
+    let more = EditRequest { source: Some("fn f(): Int { 11 }".into()), author: "human:ada".into(), intent: "Eleven".into(), ..Default::default() };
+    hers.edit("ten", &more).await.unwrap();
+    shadow_deploy::requests::revise(&mut hers, 1, "agent:a", Some("agent:a")).await.unwrap();
+    for older in [false, true] {
+        let o = store.get("requests/1").await.unwrap().unwrap();
+        let mut r: Request = serde_json::from_str(&o.body).unwrap();
+        assert_eq!(r.answered_for_by(), ["agent:a", "human:ada"], "{older}");
+        r.revisions[1].responsible = (!older).then(|| "agent:a".into());
+        r.looks_good = vec!["agent:a".into()];
+        assert!(store.put_if_match("requests/1", &put(&r), Some(&o.etag)).await.unwrap().is_some());
+    }
+    let last = store.get("requests/1").await.unwrap().unwrap();
+    assert_eq!(serde_json::from_str::<Request>(&last.body).unwrap().answered_for_by()[1], "human:ada");
     // A new request is open and unmarked.
     let mut bad = stored.clone();
     bad.n = 2;

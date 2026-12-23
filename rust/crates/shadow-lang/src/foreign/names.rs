@@ -44,7 +44,7 @@ pub const FUNCTIONS: &[(&str, &str, Here)] = &[
     ("List", "every forall allMatch", Named("List.all")),
     ("List", "mapMaybe choose compactMap", Named("List.filterMap")),
     ("List", "compact catMaybes", Written("`List.filterMap(xs, fn(x) => x)` gives what is in a `Some`")),
-    ("List", "distinct uniq nub", Named("List.dedup")),
+    ("List", "distinct unique uniq nub", Named("List.dedup")),
     ("List", "nth at elementAt getAt item", Named("List.get")),
     ("List", "enumerate withIndex zipWithIndex entries", Named("List.indexed")),
     ("List", "mapi mapIndexed mapWithIndex indexedMap", Written("go through `List.indexed(xs)`: of each `p`, `p.first` is the index and `p.second` the item")),
@@ -84,7 +84,7 @@ pub const FUNCTIONS: &[(&str, &str, Here)] = &[
     ("Text", "parseInt toInteger toNumber", Named("Text.toInt")),
     ("Text", "parseFloat toFloat toDecimal toDec", Named("Dec.parse")),
     ("Text", "charAt at get nth", Written("the character at `i` is `List.get(Text.chars(t), i)`")),
-    ("Text", "characters toList toCharArray toChars letters", Named("Text.chars")),
+    ("Text", "characters graphemes toList toCharArray toChars letters", Named("Text.chars")),
     ("Text", "replaceAll gsub", Named("Text.replace")),
     ("Text", "splitLines", Named("Text.lines")),
     ("Text", "times replicate", Named("Text.repeat")),
@@ -208,6 +208,8 @@ pub const FUNCTIONS: &[(&str, &str, Here)] = &[
     ("Dec", "negate", Named("Dec.neg")),
     ("Dec", "ceiling", Named("Dec.ceil")),
     ("Dec", "truncate trunc", Named("Dec.toInt")),
+    ("Dec", "compare compareTo cmp", Named("Order.compare")),
+    ("Dec", "lessThan isLessThan lt", Written("`a < b` says whether `a` is less")),
     ("Http", "get fetch request", Written(READ)),
     ("Http", "post put patch delete", Written(SEND)),
     ("Request", "text getBody content data payload", Named("Request.body")),
@@ -323,6 +325,15 @@ pub(crate) fn plain(name: &str) -> String {
 fn function(module: &str, name: &str) -> Option<Here> {
     let named = |names: &str| names.split(' ').any(|n| if module.is_empty() { n == name } else { plain(n) == plain(name) });
     FUNCTIONS.iter().find(|(m, names, _)| *m == module && named(names)).map(|(.., here)| *here)
+}
+
+/// What to write in place of a function that std had once (`std.List.unique`).
+pub fn now(name: &str) -> Option<String> {
+    let (module, last) = name.strip_prefix("std.")?.rsplit_once('.')?;
+    Some(match function(module, last)? {
+        Named(n) => format!("it is called `{n}` now"),
+        Written(how) => how.into(),
+    })
 }
 
 /// What a type is here that other languages call `name`.

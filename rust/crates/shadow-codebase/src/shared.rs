@@ -146,7 +146,7 @@ pub async fn check_pin_shared(cb: &mut Codebase, alias: &str, pin: &LibDef, pins
                 None => {
                     return Err(shared_error(
                         format!("`{alias}` ({}) uses `{}` from {} in its API, but this codebase does not pin {}", pin.name, st.written(), st.name, st.name),
-                        &[&format!("pin it: `shadow lib add {} --version {}`", st.name, st.version), &format!("or remove `{alias}`")],
+                        &[&format!("pin it: `shadow lib add {}@{}`", st.name, st.version), &format!("or remove `{alias}`")],
                         SAME_TYPES,
                         st,
                         alias,
@@ -166,10 +166,7 @@ pub async fn check_pin_shared(cb: &mut Codebase, alias: &str, pin: &LibDef, pins
                             p2.version,
                             st.ty
                         ),
-                        &[
-                            &format!("move `{a2}` to a release whose `{}` matches (`shadow lib upgrade {a2} --version {}`)", st.ty, st.version),
-                            &format!("or upgrade `{alias}` to a release built on {} {}", p2.name, p2.version),
-                        ],
+                        &[&settle(alias, a2, p2, st)],
                         SAME_TYPES,
                         st,
                         alias,
@@ -204,10 +201,7 @@ pub async fn check_pin_shared(cb: &mut Codebase, alias: &str, pin: &LibDef, pins
                     p2.name,
                     p2.version
                 ),
-                &[
-                    &format!("move `{a2}` to the release it was built on (`shadow lib upgrade {a2} --version {}`)", st.version),
-                    &format!("or upgrade `{alias}` to a release built on {} {}", p2.name, p2.version),
-                ],
+                &[&settle(alias, a2, p2, st)],
                 "all code has to agree on a type's `Eq`, `Order` and `Hash`: a `std.Map` filled in one order can't be read in another",
                 st,
                 alias,
@@ -215,6 +209,17 @@ pub async fn check_pin_shared(cb: &mut Codebase, alias: &str, pin: &LibDef, pins
         }
     }
     Ok(())
+}
+
+/// What to do about `alias`, which was built on another release than `here`, pinned as `a2`: an
+/// upgrade never goes back, so the one that is behind moves.
+fn settle(alias: &str, a2: &str, here: &LibDef, st: &SharedType) -> String {
+    let parts = |v: &str| v.split('.').map(|n| n.parse::<u64>().unwrap_or_default()).collect::<Vec<_>>();
+    if parts(&here.version) < parts(&st.version) {
+        format!("move `{a2}` to the release that `{alias}` was built on: `shadow lib upgrade {a2}@{}`", st.version)
+    } else {
+        format!("move `{alias}` to a release that was built on {} {}", here.name, here.version)
+    }
 }
 
 /// Two hashes of one type differ, unless they were written by different hash versions (a

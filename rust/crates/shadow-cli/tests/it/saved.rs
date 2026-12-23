@@ -78,10 +78,14 @@ async fn a_project_on_std_0_3_0_does_what_it_did_and_upgrades() {
 
     let brings = shadow(w, &["lib", "diff", "std"]);
     assert!(brings.contains("\n  + Encode.Date\n") && brings.contains("\n  + Order.Date\n"), "{brings}");
+    let brings: serde_json::Value = serde_json::from_str(&shadow(w, &["lib", "diff", "std", "--json"])).unwrap();
+    let mut retyped: Vec<&str> = brings["diff"]["retyped"].as_array().unwrap().iter().filter_map(|n| n.as_str()).collect();
+    retyped.retain(|n| n.rsplit('.').next().is_some_and(|last| last.starts_with(char::is_uppercase)));
     let up = shadow(w, &["lib", "upgrade", "std"]);
-    assert!(up.contains("shadowlang/std 0.3.0 -> 0.6.0") && up.contains("  + Crypto.PublicKey.parse, ") && up.contains(" more\n"), "{up}");
-    // No type of std is another one than before, or every row with a date in it would have to migrate.
-    assert!(up.contains("this is a minor change") && !up.contains("type changed"), "{up}");
+    assert!(up.contains("shadowlang/std 0.3.0 -> 0.7.0") && up.contains("  + Crypto.PublicKey.parse, ") && up.contains(" more\n"), "{up}");
+    // Two types of std are others than before, and no row is made of them. With another `Date` or
+    // `Dec`, every row that has one would have to migrate.
+    assert!(up.contains("this is a major change") && retyped == ["Cbor.Value", "Dec.Rounding"], "{retyped:?}");
     let used = up.lines().find(|l| l.starts_with("    used by ")).unwrap_or_default();
     assert!(used.contains("shop.json") && !used.contains("std."), "{up}");
     assert!(up.contains("! items.json still uses the old version: `Sku` is opaque"), "{up}");

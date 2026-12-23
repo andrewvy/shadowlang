@@ -43,7 +43,7 @@ tokio-rustls.workspace = true
 shadow-codebase.workspace = true
 shadow-libs.workspace = true
 indexmap.workspace = true
-tokio = { workspace = true, features = ["net", "signal"] }
+tokio = { workspace = true, features = ["net", "signal", "test-util"] }
 tempfile = "3"
 regex = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }

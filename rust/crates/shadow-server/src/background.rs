@@ -18,8 +18,10 @@
 //! code it was queued with: promote refuses such a change while jobs wait, but a workflow or a
 //! request on the old version can queue one afterwards.
 
+use crate::claim::{Claim, until_answered};
 use crate::handler::{now_ms, rand36};
 use crate::server::{Gated, Held, RESTART, State, background_runtime, error_id, sig_params};
+use shadow_codebase::{is_store_err, readable};
 use shadow_core::ast::Def;
 use shadow_core::hash::short_hash;
 use shadow_core::nested;
@@ -35,7 +37,7 @@ use shadow_runtime::eval::{Defs, Error};
 use shadow_runtime::schedule;
 use shadow_runtime::value::{Value, from_json};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, Semaphore};
@@ -45,6 +47,10 @@ const LEFTOVERS: Duration = Duration::from_secs(60);
 
 /// Between being told of new work and looking for it, so that many jobs queued at once take one look.
 const GATHER: Duration = Duration::from_millis(5);
+
+/// How long the servers that ran something when the store went away have to renew their leases once
+/// it is back.
+const GRACE_MS: i64 = LEASE_MS / 3;
 
 /// What this server remembers between passes (all of it can be rebuilt from the store).
 pub(crate) struct Runner {
@@ -61,6 +67,10 @@ pub(crate) struct Runner {
     finished: Mutex<HashSet<i64>>,
     /// When a missing job entry below head was first noticed.
     missing: Mutex<HashMap<i64, i64>>,
+    /// When a pass last failed, as every pass does while the store is away.
+    failed: AtomicI64,
+    /// Runs whose lease has run out, and since when that is known here. Kept only after a pass failed.
+    late: Mutex<HashMap<String, i64>>,
     /// The effect that adds to a queue -> when nothing waited in it.
     empty: Mutex<HashMap<&'static str, Instant>>,
     permits: Arc<Semaphore>,
@@ -71,6 +81,39 @@ pub(crate) struct Runner {
 }
 
 impl Runner {
+    fn new(machine: String, concurrency: usize, wake: Arc<Notify>) -> Runner {
+        Runner {
+            machine,
+            since: Mutex::new(HashMap::new()),
+            done_upto: Mutex::new(HashMap::new()),
+            running: Mutex::new(HashSet::new()),
+            entries: Mutex::new(HashMap::new()),
+            finished: Mutex::new(HashSet::new()),
+            missing: Mutex::new(HashMap::new()),
+            failed: AtomicI64::new(0),
+            late: Mutex::new(HashMap::new()),
+            empty: Mutex::new(HashMap::new()),
+            permits: Arc::new(Semaphore::new(concurrency.max(1))),
+            next: Mutex::new(None),
+            wake,
+        }
+    }
+
+    /// Whether to start the run at `key` now. One that another server was at is taken over when its
+    /// lease has run out. Right after the store was away that says little, since nobody could
+    /// renew one, so its server gets a while to.
+    fn takes(&self, key: &str, s: &RunState, now: i64) -> bool {
+        if s.state != "running" || !s.claimable(now) {
+            return s.claimable(now);
+        }
+        let mut late = self.late.lock().unwrap();
+        if now - self.failed.load(Relaxed) > GRACE_MS {
+            late.clear();
+            return true;
+        }
+        now - *late.entry(key.to_string()).or_insert(now) > GRACE_MS
+    }
+
     /// Something waits until `at`.
     fn due(&self, at: i64) {
         let mut next = self.next.lock().unwrap();
@@ -111,6 +154,31 @@ enum RunOut {
     },
     /// The code it would run is gone from the version served (a schedule removed, a job's function renamed).
     Gone(String),
+    /// It didn't begin, because the store didn't say what to run.
+    Unread(String),
+}
+
+impl RunOut {
+    /// It didn't begin, because of this.
+    fn without(e: Error) -> RunOut {
+        if is_store_err(&e) { RunOut::Unread(e.message()) } else { RunOut::Gone(e.message()) }
+    }
+}
+
+/// The record of a run that failed: tried again later, unless this was the last of its `tries`.
+fn failed(claim: &RunState, tries: u32, hash: Option<String>, error: String) -> RunState {
+    let now = now_ms();
+    let next = RunState { hash, error: Some(error), ..claim.clone() };
+    if claim.attempt < tries {
+        RunState { state: "retry".into(), retry_at: Some(now + backoff_ms(claim.attempt)), ..next }
+    } else {
+        RunState { state: "failed".into(), finished: Some(now), ..next }
+    }
+}
+
+/// The record of one that didn't begin, because the store gave no answer: that is no try.
+fn waits(claim: &RunState, error: String) -> RunState {
+    RunState { state: "retry".into(), attempt: claim.attempt - 1, retry_at: Some(now_ms() + backoff_ms(1)), error: Some(error), ..claim.clone() }
 }
 
 /// What to run: a schedule (by name, found in the served entries) or a job (by the hash it was queued with).
@@ -134,19 +202,7 @@ pub(crate) fn spawn(st: &Arc<State>, every_ms: u64, concurrency: usize) {
         return;
     }
     let machine = std::env::var("FLY_MACHINE_ID").unwrap_or_else(|_| format!("m-{}", rand36()));
-    let runner = Arc::new(Runner {
-        machine,
-        since: Mutex::new(HashMap::new()),
-        done_upto: Mutex::new(HashMap::new()),
-        running: Mutex::new(HashSet::new()),
-        entries: Mutex::new(HashMap::new()),
-        finished: Mutex::new(HashSet::new()),
-        missing: Mutex::new(HashMap::new()),
-        empty: Mutex::new(HashMap::new()),
-        permits: Arc::new(Semaphore::new(concurrency.max(1))),
-        next: Mutex::new(None),
-        wake: st.handler.queued.clone(),
-    });
+    let runner = Arc::new(Runner::new(machine, concurrency, st.handler.queued.clone()));
     let weak = Arc::downgrade(st);
     let mut stop = st.stop.subscribe();
     let every = Duration::from_millis(every_ms.max(10));
@@ -160,6 +216,7 @@ pub(crate) fn spawn(st: &Arc<State>, every_ms: u64, concurrency: usize) {
             let Some(st) = weak.upgrade() else { break };
             *runner.next.lock().unwrap() = None;
             if let Err(e) = pass(&st, &runner).await {
+                runner.failed.store(now_ms(), Relaxed);
                 (st.log)(&format!("{}: background runner: {e}", st.env));
             }
         }
@@ -259,18 +316,17 @@ async fn schedules(st: &Arc<State>, r: &Arc<Runner>, held: &Held) -> Result<(), 
                 }
                 let Ok(permit) = r.permits.clone().try_acquire_owned() else { return Ok(()) };
                 let claim = RunState::running(&r.machine, 1, now);
-                if store.put_if_absent(&tk, &claim.to_body()).await? {
-                    set_last_planned(store.as_ref(), &env, name, due).await?;
-                    if let Some(o) = store.get(&tk).await? {
-                        start(st, r, tk, o.etag, claim, target, permit);
-                    }
+                if let Some(etag) = store.put_if_match(&tk, &claim.to_body(), None).await? {
+                    let noted = set_last_planned(store.as_ref(), &env, name, due).await;
+                    start(st, r, tk, etag, claim, target, permit);
+                    noted?;
                 }
             }
             Some(o) => {
                 let Some(s) = parse_state(&o.body) else { continue };
                 if s.finished_state() {
                     r.done_upto.lock().unwrap().insert(key.clone(), due);
-                } else if s.claimable(now) {
+                } else if r.takes(&tk, &s, now) {
                     let Ok(permit) = r.permits.clone().try_acquire_owned() else { return Ok(()) };
                     take_over(st, r, tk, o.etag, s, TICK_ATTEMPTS, target, permit).await?;
                 }
@@ -343,10 +399,8 @@ async fn jobs(st: &Arc<State>, r: &Arc<Runner>) -> Result<bool, shadow_store::St
                 prefix = false;
                 let Ok(permit) = r.permits.clone().try_acquire_owned() else { break };
                 let claim = RunState::running(&r.machine, 1, now);
-                if store.put_if_absent(&sk, &claim.to_body()).await?
-                    && let Some(o) = store.get(&sk).await?
-                {
-                    start(st, r, sk, o.etag, claim, target, permit);
+                if let Some(etag) = store.put_if_match(&sk, &claim.to_body(), None).await? {
+                    start(st, r, sk, etag, claim, target, permit);
                 }
             }
             Some(o) => {
@@ -360,7 +414,7 @@ async fn jobs(st: &Arc<State>, r: &Arc<Runner>) -> Result<bool, shadow_store::St
                     continue;
                 }
                 prefix = false;
-                if s.claimable(now) {
+                if r.takes(&sk, &s, now) {
                     let Ok(permit) = r.permits.clone().try_acquire_owned() else { break };
                     take_over(st, r, sk, o.etag, s, JOB_ATTEMPTS, target, permit).await?;
                 } else if let ("retry", Some(at)) = (s.state.as_str(), s.retry_at) {
@@ -408,65 +462,40 @@ async fn take_over(
     Ok(())
 }
 
+/// What this server wrote at `key` (etag `etag`) to claim a run.
+fn hold(st: &State, key: &str, etag: String, claim: &RunState) -> Claim {
+    let (log, env) = (st.log.clone(), st.env.clone());
+    let log = Arc::new(move |line: &str| log(&format!("{env}: {line}")));
+    Claim::hold(st.store.clone(), key.into(), etag, claim.clone(), log, st.stop.subscribe())
+}
+
 /// Run `target` under the claim at `key` (etag `etag`), renewing its lease until it ends.
 fn start(st: &Arc<State>, r: &Arc<Runner>, key: String, etag: String, claim: RunState, target: Target, permit: tokio::sync::OwnedSemaphorePermit) {
     r.running.lock().unwrap().insert(key.clone());
     let (st, r) = (st.clone(), r.clone());
     tokio::spawn(async move {
-        let etag = Arc::new(tokio::sync::Mutex::new(etag));
-        let ended = Arc::new(AtomicBool::new(false));
-        // Renew the lease every third of it while the run goes on.
-        let renew = {
-            let (st, key, etag, ended, claim) = (st.clone(), key.clone(), etag.clone(), ended.clone(), claim.clone());
-            tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(Duration::from_millis((LEASE_MS / 3) as u64)).await;
-                    if ended.load(std::sync::atomic::Ordering::Relaxed) {
-                        break;
-                    }
-                    let mut e = etag.lock().await;
-                    let next = RunState { lease: now_ms() + LEASE_MS, ..claim.clone() };
-                    match st.store.put_if_match(&key, &next.to_body(), Some(&e)).await {
-                        Ok(Some(t)) => *e = t,
-                        _ => {
-                            (st.log)(&format!("{}: lost the claim on {key} while it ran; another server may run it again", st.env));
-                            break;
-                        }
-                    }
-                }
-            })
-        };
-        let out = run(&st, &target).await;
-        ended.store(true, std::sync::atomic::Ordering::Relaxed);
-        renew.abort();
-        let now = now_ms();
-        let attempts = if matches!(target, Target::Schedule { .. }) { TICK_ATTEMPTS } else { JOB_ATTEMPTS };
-        let next = match out {
-            RunOut::Done(h) => RunState { state: "done".into(), finished: Some(now), hash: Some(h), error: None, ..claim.clone() },
+        let held = hold(&st, &key, etag, &claim);
+        let next = match run(&st, &target).await {
+            RunOut::Done(h) => RunState { state: "done".into(), finished: Some(now_ms()), hash: Some(h), error: None, ..claim },
             RunOut::Gone(why) => {
                 (st.log)(&format!("{}: {} not run: {why}", st.env, target.label()));
-                RunState {
-                    state: if matches!(target, Target::Job { .. }) { "failed".into() } else { "skipped".into() },
-                    finished: Some(now),
-                    error: Some(why),
-                    ..claim.clone()
-                }
+                let state = if matches!(target, Target::Job { .. }) { "failed" } else { "skipped" };
+                RunState { state: state.into(), finished: Some(now_ms()), error: Some(why), ..claim }
+            }
+            RunOut::Unread(why) => {
+                (st.log)(&format!("{}: {} waits, because the store didn't say what to run: {why}", st.env, target.label()));
+                waits(&claim, why)
             }
             RunOut::Failed { hash, error } => {
-                if claim.attempt < attempts {
-                    RunState { state: "retry".into(), retry_at: Some(now + backoff_ms(claim.attempt)), hash: Some(hash), error: Some(error), ..claim.clone() }
-                } else {
-                    RunState { state: "failed".into(), finished: Some(now), hash: Some(hash), error: Some(error), ..claim.clone() }
-                }
+                let tries = if matches!(target, Target::Schedule { .. }) { TICK_ATTEMPTS } else { JOB_ATTEMPTS };
+                failed(&claim, tries, Some(hash), error)
             }
         };
-        let e = etag.lock().await.clone();
-        match st.store.put_if_match(&key, &next.to_body(), Some(&e)).await {
-            Ok(Some(_)) => {}
-            Ok(None) => (st.log)(&format!("{}: {} finished, but its claim had moved on; its result was not recorded", st.env, target.label())),
-            Err(e) => (st.log)(&format!("{}: recording how {} went failed: {e}", st.env, target.label())),
-        }
-        if let (Target::Job { seq, .. }, true) = (&target, next.finished_state()) {
+        let stands = held.end(&target.label(), &next).await;
+        if let Target::Job { seq, .. } = &target
+            && stands
+            && next.finished_state()
+        {
             let entry = r.entries.lock().unwrap().get(seq).cloned();
             if let Some(entry) = entry {
                 release_once(st.store.as_ref(), &st.env, &entry).await;
@@ -478,18 +507,18 @@ fn start(st: &Arc<State>, r: &Arc<Runner>, key: String, etag: String, claim: Run
     });
 }
 
-/// The hash to run for a target in a version, or why there is none.
-async fn resolve(st: &Arc<State>, rec: &EnvRecord, target: &Target) -> Result<String, String> {
+/// The hash to run for a target in a version, or what comes of the run without one.
+async fn resolve(st: &Arc<State>, rec: &EnvRecord, target: &Target) -> Result<String, RunOut> {
     match target {
         Target::Schedule { name, .. } => rec
             .entries
             .iter()
             .find(|(k, _)| schedule::split_key(k).is_some_and(|(n, _)| n == name))
             .map(|(_, h)| h.clone())
-            .ok_or_else(|| format!("schedule {name} is no longer configured")),
+            .ok_or_else(|| RunOut::Gone(format!("schedule {name} is no longer configured"))),
         Target::Job { f, .. } => {
-            let Some(ns) = &rec.ns else { return Err("nothing is promoted".into()) };
-            let gone = |name: &str| format!("{name}, the job's function, is not in the version served");
+            let Some(ns) = &rec.ns else { return Err(RunOut::Gone("nothing is promoted".into())) };
+            let gone = |name: &str| RunOut::Gone(format!("{name}, the job's function, is not in the version served"));
             // The promote wrote down what it runs that an older version queued, and nothing else
             // was reviewed for that.
             if let Some(jobs) = &rec.jobs {
@@ -500,13 +529,13 @@ async fn resolve(st: &Arc<State>, rec: &EnvRecord, target: &Target) -> Result<St
                 };
             }
             let mut envs = st.envs.lock().await;
-            let cur = envs.cb.get_ns(ns).await.map_err(|e| e.to_string())?;
+            let cur = envs.cb.get_ns(ns).await.map_err(RunOut::without)?;
             if cur.values().any(|h| h == f) {
                 return Ok(f.clone());
             }
             // An older build promoted this: run what its name is now, if that takes the argument.
             for old in rec.history.iter().rev() {
-                let Ok(m) = envs.cb.get_ns(old).await else { continue };
+                let Some(m) = readable(envs.cb.get_ns(old).await).map_err(RunOut::without)? else { continue };
                 let names = m.names_of(f);
                 let Some(name) = names.first() else { continue };
                 // Names that shared this code and have parted since: the job doesn't say which
@@ -515,7 +544,7 @@ async fn resolve(st: &Arc<State>, rec: &EnvRecord, target: &Target) -> Result<St
                     return Ok(f.clone());
                 }
                 let now = cur.get(*name).ok_or_else(|| gone(name))?;
-                let same = envs.cb.takes_the_same(f, now).await.map_err(|e| e.to_string())?;
+                let same = envs.cb.takes_the_same(f, now).await.map_err(RunOut::without)?;
                 return Ok(if same { now } else { f }.clone());
             }
             // A function with no name in any version kept (a library's, say): run it as queued.
@@ -548,6 +577,8 @@ fn arity(st: &State, h: &str) -> Result<usize, Error> {
 enum Eval {
     Ok,
     Err(Error),
+    /// The function itself could not be loaded.
+    Unread(Error),
     Restart(Held),
 }
 
@@ -559,7 +590,7 @@ async fn run(st: &Arc<State>, target: &Target) -> RunOut {
     for attempt in 0..4u32 {
         let h = match resolve(st, &held.rec, target).await {
             Ok(h) => h,
-            Err(why) => return RunOut::Gone(why),
+            Err(out) => return out,
         };
         let (st2, rec, h2, target2, pin) = (st.clone(), held.rec.clone(), h.clone(), target.clone(), held.etag.clone());
         let out = st
@@ -567,6 +598,7 @@ async fn run(st: &Arc<State>, target: &Target) -> RunOut {
             .run(move || {
                 let n = match arity(&st2, &h2) {
                     Ok(n) => n,
+                    Err(e) if is_store_err(&e) => return Eval::Unread(e),
                     Err(e) => return Eval::Err(e),
                 };
                 let args = match &target2 {
@@ -611,6 +643,7 @@ async fn run(st: &Arc<State>, target: &Target) -> RunOut {
         match out {
             Ok(Eval::Ok) => return RunOut::Done(h),
             Ok(Eval::Restart(now)) => held = now,
+            Ok(Eval::Unread(e)) => return RunOut::Unread(e.message()),
             Ok(Eval::Err(e)) => {
                 let id = error_id();
                 (st.log)(&format!("{} {} failed (error {id}, {}): {}", st.env, target.label(), short_hash(&h), e.text));
@@ -634,6 +667,8 @@ enum FlowOut {
     Done(serde_json::Value),
     Suspended(shadow_runtime::durable::Suspended),
     Failed(String),
+    /// It didn't begin, because the store didn't say what the run is.
+    Unread(String),
 }
 
 /// Go on with the workflow runs that can. Answers whether any had not ended.
@@ -653,7 +688,7 @@ async fn workflows(st: &Arc<State>, r: &Arc<Runner>) -> Result<bool, shadow_stor
             end_flow(store.as_ref(), &env, &id).await;
             continue;
         }
-        if !s.claimable(now) {
+        if !r.takes(&sk, &s, now) {
             match s.state.as_str() {
                 "retry" => s.retry_at.into_iter().for_each(|at| r.due(at)),
                 "sleeping" => s.wake.into_iter().for_each(|at| r.due(at)),
@@ -696,68 +731,44 @@ fn start_flow_run(st: &Arc<State>, r: &Arc<Runner>, id: String, key: String, eta
     r.running.lock().unwrap().insert(key.clone());
     let (st, r) = (st.clone(), r.clone());
     tokio::spawn(async move {
-        let etag = Arc::new(tokio::sync::Mutex::new(etag));
-        let ended = Arc::new(AtomicBool::new(false));
-        let renew = {
-            let (st, key, etag, ended, claim) = (st.clone(), key.clone(), etag.clone(), ended.clone(), claim.clone());
-            tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(Duration::from_millis((LEASE_MS / 3) as u64)).await;
-                    if ended.load(std::sync::atomic::Ordering::Relaxed) {
-                        break;
-                    }
-                    let mut e = etag.lock().await;
-                    let next = RunState { lease: now_ms() + LEASE_MS, ..claim.clone() };
-                    match st.store.put_if_match(&key, &next.to_body(), Some(&e)).await {
-                        Ok(Some(t)) => *e = t,
-                        _ => {
-                            (st.log)(&format!("{}: lost the claim on {key} while it ran; another server may run it again", st.env));
-                            break;
-                        }
-                    }
-                }
-            })
-        };
+        let held = hold(&st, &key, etag, &claim);
         let (hash, out) = run_flow(&st, &id, claim.attempt).await;
-        ended.store(true, std::sync::atomic::Ordering::Relaxed);
-        renew.abort();
-        let now = now_ms();
         let hash = hash.or(claim.hash.clone());
         let next = match &out {
-            FlowOut::Done(v) => RunState { state: "done".into(), finished: Some(now), hash, error: None, result: Some(v.clone()), ..claim.clone() },
-            FlowOut::Suspended(s) => RunState { state: "sleeping".into(), wake: s.until, waits: s.waits.clone(), hash, ..claim.clone() },
-            FlowOut::Failed(error) if claim.attempt < JOB_ATTEMPTS => {
-                RunState { state: "retry".into(), retry_at: Some(now + backoff_ms(claim.attempt)), hash, error: Some(error.clone()), ..claim.clone() }
+            FlowOut::Done(v) => RunState { state: "done".into(), finished: Some(now_ms()), hash, error: None, result: Some(v.clone()), ..claim },
+            FlowOut::Suspended(s) => RunState { state: "sleeping".into(), wake: s.until, waits: s.waits.clone(), hash, ..claim },
+            FlowOut::Unread(why) => {
+                (st.log)(&format!("{}: workflow {id} waits, because the store didn't say what to run: {why}", st.env));
+                waits(&claim, why.clone())
             }
-            FlowOut::Failed(error) => RunState { state: "failed".into(), finished: Some(now), hash, error: Some(error.clone()), ..claim.clone() },
+            FlowOut::Failed(error) => failed(&claim, JOB_ATTEMPTS, hash, error.clone()),
         };
-        let e = etag.lock().await.clone();
-        match st.store.put_if_match(&key, &next.to_body(), Some(&e)).await {
-            Ok(Some(_)) => {
-                if next.finished_state() {
-                    end_flow(st.store.as_ref(), &st.env, &id).await;
-                }
-                // A signal sent while it ran: it was written before the run went to sleep, so it is
-                // found here (the sender, seeing it running, left it alone).
-                if let FlowOut::Suspended(s) = &out {
-                    let mut came = false;
-                    for (name, n) in &s.waits {
-                        if matches!(flow_signal(st.store.as_ref(), &st.env, &id, name, *n).await, Ok(Some(_))) {
-                            came = true;
-                        }
-                    }
-                    if came {
-                        let _ = wake_flow(st.store.as_ref(), &st.env, &id, |_| true).await;
-                    }
-                }
-            }
-            Ok(None) => (st.log)(&format!("{}: workflow {id} stopped, but its claim had moved on; how it went was not recorded", st.env)),
-            Err(e) => (st.log)(&format!("{}: recording how workflow {id} went failed: {e}", st.env)),
+        let stands = held.end(&format!("workflow {id}"), &next).await;
+        if stands && next.finished_state() {
+            end_flow(st.store.as_ref(), &st.env, &id).await;
+        }
+        if let FlowOut::Suspended(s) = &out
+            && stands
+        {
+            until_answered(st.stop.subscribe(), || wake_if_sent(&st, &id, &s.waits)).await;
         }
         r.running.lock().unwrap().remove(&key);
         drop(permit);
         r.wake.notify_one();
     });
+}
+
+/// Wake a run that went to sleep if it waits for a signal that has come. One sent while it ran is
+/// found here: it was written before the run went to sleep, and whoever sent it saw the run going
+/// and left it alone.
+async fn wake_if_sent(st: &State, id: &str, waits: &[(String, u32)]) -> Result<(), shadow_store::StoreError> {
+    for (name, n) in waits {
+        if flow_signal(st.store.as_ref(), &st.env, id, name, *n).await?.is_some() {
+            wake_flow(st.store.as_ref(), &st.env, id, |_| true).await?;
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Run a workflow once from the start, with its journal: the hash it ran, and how it ended.
@@ -766,12 +777,12 @@ async fn run_flow(st: &Arc<State>, id: &str, attempt: u32) -> (Option<String>, F
     let start = match flow_start(store.as_ref(), &st.env, id).await {
         Ok(Some(s)) => s,
         Ok(None) => return (None, FlowOut::Failed("the run's start record is missing".into())),
-        Err(e) => return (None, FlowOut::Failed(format!("reading the run failed: {e}"))),
+        Err(e) => return (None, FlowOut::Unread(e.to_string())),
     };
     let Some(held) = st.current() else { return (Some(start.f), FlowOut::Failed("nothing is served".into())) };
     let entries = match flow_journal(store.as_ref(), &st.env, id).await {
         Ok(e) => e,
-        Err(e) => return (Some(start.f), FlowOut::Failed(format!("reading the run's journal failed: {e}"))),
+        Err(e) => return (Some(start.f), FlowOut::Unread(e.to_string())),
     };
     let journal = Arc::new(StoreJournal {
         store: store.clone(),
@@ -858,5 +869,33 @@ impl Journal for StoreJournal {
     }
     fn nests(&self) -> bool {
         self.nests
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_is_left_to_its_server_for_a_while_after_the_store_was_away() {
+        let r = Runner::new("m-1".into(), 1, Arc::new(Notify::new()));
+        let theirs = RunState::running("m-2", 1, 0);
+        let takes = |now: i64| r.takes("job", &theirs, now);
+        // Its lease goes on, then it has run out, and nothing says that the store was away.
+        assert_eq!([LEASE_MS, LEASE_MS + 1].map(takes), [false, true]);
+
+        // The store was away until now.
+        let back = 10 * LEASE_MS;
+        r.failed.store(back, Relaxed);
+        assert_eq!([back + 100, back + GRACE_MS, back + GRACE_MS + 101].map(takes), [false, false, true]);
+        // What waits for its time is nobody's.
+        assert!(r.takes("job", &RunState { state: "retry".into(), retry_at: Some(back), ..theirs.clone() }, back + 100));
+
+        // A pass that always fails, for whatever reason, doesn't leave a run to a server that is gone.
+        let at = |now: i64| {
+            r.failed.store(now, Relaxed);
+            r.takes("other", &theirs, now)
+        };
+        assert_eq!([back, back + 5_000, back + GRACE_MS, back + GRACE_MS + 1].map(at), [false, false, false, true]);
     }
 }
