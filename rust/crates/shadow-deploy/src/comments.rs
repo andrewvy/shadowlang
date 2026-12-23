@@ -135,6 +135,11 @@ pub fn is_person(principal: &str) -> bool {
     principal.starts_with("human:")
 }
 
+/// Whether it is an agent or a runtime, for which someone else answers.
+pub fn is_machine(principal: &str) -> bool {
+    principal.starts_with("agent:") || principal.starts_with("runtime:")
+}
+
 /// What a comment is about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum About {
@@ -526,7 +531,11 @@ pub async fn versions(cb: &mut Codebase, about: &About) -> Result<[Reviewed; 2]>
 pub async fn line_of(cb: &mut Codebase, of: &Reviewed, name: &str, k: u32) -> Result<String> {
     let source = match (&of.docs, of.get(name)) {
         (Some(_), Some(hash)) if is_page(name) => page_text(cb, &of.ns, name, hash).await?,
-        (Some(docs), _) => cb.view_with_docs(&of.ns, docs, name).await?,
+        (Some(docs), _) => {
+            cb.load_ns(&of.ns).await?;
+            cb.preload_docs(docs.names.get(name).map(|e| e.doc.clone()).into_iter().collect()).await;
+            cb.documented(&cb.with_its_docs(&of.ns, Some(docs)), name)
+        }
         (None, _) => cb.view(&of.ns, name).await?,
     };
     let line = (k as usize).checked_sub(1).and_then(|i| source.lines().nth(i));

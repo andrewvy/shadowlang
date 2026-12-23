@@ -2,7 +2,7 @@
 //! which names are `pub`.
 
 use crate::requests::{approve, edit, fresh, opening, person, root, say};
-use shadow_codebase::{Codebase, DocMap, EditRequest};
+use shadow_codebase::{Codebase, DocEntry, DocMap, DocObj, DocPart, EditRequest};
 use shadow_deploy::comments::{self, About, Comment};
 use shadow_deploy::requests::{self, Request, View};
 use shadow_deploy::{NS_MERGE, default_branch_rules};
@@ -169,6 +169,52 @@ async fn a_request_shows_the_name_of_a_library() {
     assert_eq!(cb.doc_map("main").await.unwrap().lib.as_deref(), Some("acme/shop"));
 }
 
+/// Whoever may write to the store can make docs that no save would give.
+#[tokio::test]
+async fn a_request_shows_all_the_docs_that_it_brings() {
+    let part = |text: &str| DocPart { md: text.into(), ..Default::default() };
+    let mut cb = shop("words", WORDS).await;
+    let made = |cb: &mut Codebase, m: &DocMap| {
+        let mut m = m.clone();
+        // Docs of a parameter that `total` doesn't have, which `shadow doc total` would show.
+        let members = [("b".to_string(), part("The second.")), ("c".to_string(), part("The third.\nNobody\u{200b} sees it."))].into_iter().collect();
+        let total = cb.put_doc(&DocObj { v: 1, part: part("Adds."), members });
+        m.names.insert("total".into(), DocEntry { doc: total, for_: None });
+        let page = cb.put_doc(&DocObj { v: 1, part: part("# Red\n\n\u{1b}[31mor\u{202e} not"), ..Default::default() });
+        for name in ["intro", "README", "a\nb", "../up", ""] {
+            m.guides.insert(name.into(), page.clone());
+        }
+        for name in ["prices", "../up", "a b", ""] {
+            m.pages.insert(name.into(), page.clone());
+        }
+        Ok(m)
+    };
+    cb.update_docs("words", &mut { made }).await.unwrap();
+    requests::open(&mut cb, &opening("words", "Words"), "agent:claude", None).await.unwrap();
+    let v = view(&mut cb).await;
+    assert_eq!(names(&v), ["tax", "total", "doc prices", "doc shop", "guide intro"]);
+    let below = ["+ /// `c`, which it doesn't have: The third.", "+ /// Nobody\\u{200b} sees it."];
+    let total = lines(&v, "total");
+    assert!(total.contains(&"+   /// The second.".to_string()) && total.ends_with(&below.map(String::from)), "{total:#?}");
+    assert_eq!(lines(&v, "guide intro"), ["+ # Red", "+ ", "+ \\u001b[31mor\\u202e not"]);
+
+    // A comment finds such a line again.
+    let on = |name: &str, line: u32| {
+        let hash = v.names.iter().find(|n| n.name == name).unwrap().after.clone();
+        Comment { name: Some(name.into()), hash, line: Some(line), ..say("human:ada", "What is this?") }
+    };
+    let c = comments::quoted(&mut cb, &About::Request(1), on("guide intro", 3)).await.unwrap();
+    assert_eq!(c.quote.as_deref(), Some("\\u001b[31mor\\u202e not"));
+    let below = v.names[1].lines.iter().filter(|l| l.op != "-").position(|l| l.text.contains("`c`")).unwrap() + 1;
+    let c = comments::quoted(&mut cb, &About::Request(1), on("total", below as u32)).await.unwrap();
+    assert_eq!(c.quote.as_deref(), Some("/// `c`, which it doesn't have: The third."));
+
+    requests::merge(&mut cb, None, 1, "human:ada").await.unwrap();
+    let main = cb.doc_map("main").await.unwrap();
+    assert_eq!(said(&main), (vec!["tax", "total"], vec!["tax", "total"], vec!["prices", "shop"], vec!["intro"]));
+    assert!(main.readme.is_none());
+}
+
 #[tokio::test]
 async fn an_approval_covers_the_docs_it_was_given_for() {
     let ada = person("human:ada", 1);
@@ -191,10 +237,16 @@ async fn an_approval_covers_the_docs_it_was_given_for() {
     let v = requests::view(&mut cb, Some(&trust), 1).await.unwrap();
     assert_eq!((v.approval.map(|a| a.covered), v.mergeable), (Some(false), false));
 
-    // A person's own docs need nobody else.
+    // Nor does a server write main's docs by itself.
     requests::close(cb.store.as_ref(), 1, "agent:claude").await.unwrap();
-    requests::open(&mut cb, &opening("words", "Words"), "human:ada", None).await.unwrap();
+    requests::open(&mut cb, &opening("words", "Words"), "runtime:web", None).await.unwrap();
     let v = requests::view(&mut cb, Some(&trust), 2).await.unwrap();
+    assert_eq!((v.approval.map(|a| a.covered), v.mergeable), (Some(false), false));
+
+    // A person's own docs need nobody else.
+    requests::close(cb.store.as_ref(), 2, "agent:claude").await.unwrap();
+    requests::open(&mut cb, &opening("words", "Words"), "human:ada", None).await.unwrap();
+    let v = requests::view(&mut cb, Some(&trust), 3).await.unwrap();
     assert!(v.approval.is_none() && v.mergeable, "{:?}", v.blocked);
 }
 
@@ -213,6 +265,10 @@ async fn an_agent_that_writes_a_record_itself_offers_docs_in_its_own_name() {
     let refused = |new: &Request| requests::speaks_for_people(Some(&r), new);
     assert_eq!(refused(&by("human:ada", true)).as_deref(), Some("only human:ada can offer docs in their name"));
     assert_eq!((refused(&by("agent:claude", true)), refused(&by("human:ada", false))), (None, None));
+    // A rule for what agents write wouldn't know these for one.
+    for nobody in ["claude", "", "Human:ada", "Agent:claude", " agent:claude"] {
+        assert_eq!(refused(&by(nobody, true)), Some(format!("docs that an agent offers are by agent:<name>, not by `{nobody}`")));
+    }
     let new = Request { revisions: by("human:ada", true).revisions.split_off(1), ..r.clone() };
     assert!(requests::speaks_for_people(None, &new).is_some(), "nor on a new one");
 }

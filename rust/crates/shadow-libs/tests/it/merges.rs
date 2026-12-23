@@ -1,9 +1,10 @@
 //! Libraries where branches meet: one that both moved, and one that only one of them has.
 
 use crate::manage::{add, color_and_paint, color_with_order, edit, fresh, id_of, publish, publisher, registry};
-use shadow_codebase::{Codebase, EditRequest, NsMap};
+use shadow_codebase::{Codebase, DocEntry, DocMap, DocObj, DocPart, EditRequest, NsMap};
 use shadow_deploy::env::{Environments, PromoteOptions};
 use shadow_deploy::keys::{Keyring, SoftwareSigner};
+use shadow_deploy::requests::{self, Opening};
 use shadow_libs::*;
 
 fn on(source: &str) -> EditRequest {
@@ -434,4 +435,31 @@ async fn a_library_comes_and_goes_with_the_change_that_pinned_it() {
     assert_eq!(id, "S0910", "{says}");
     back_out(&mut app, &removed, "main", false).await;
     assert_eq!(has(&mut app, "main").await, "acme/hello 1.0.0: hi one");
+}
+
+/// What a library's functions do, its release says. A review leaves its names out, so a request
+/// that says something else of them doesn't bring that.
+#[tokio::test]
+async fn a_request_brings_no_docs_of_a_librarys_names() {
+    let (reg, by) = (registry(), publisher("agent:acme").await);
+    greetings(&reg, &by, "acme/hello").await;
+    let mut app = app(&reg, &["words"]).await;
+    let said = |cb: &mut Codebase, m: &DocMap| {
+        let mut m = m.clone();
+        let doc = cb.put_doc(&DocObj { v: 1, part: DocPart { md: "Says hello.".into(), ..Default::default() }, ..Default::default() });
+        for name in ["greet", "hello", "hello.hi"] {
+            m.names.insert(name.into(), DocEntry { doc: doc.clone(), for_: None });
+            m.public.insert(name.into());
+        }
+        Ok(m)
+    };
+    app.update_docs("words", &mut { said }).await.unwrap();
+    let words = Opening { source: "words".into(), target: "main".into(), title: "Words".into(), description: String::new() };
+    requests::open(&mut app, &words, "agent:claude", None).await.unwrap();
+    let v = requests::view(&mut app, None, 1).await.unwrap();
+    assert_eq!(v.names.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["greet"]);
+    let (_, e) = requests::merge(&mut app, None, 1, "human:ada").await.unwrap();
+    assert_eq!(e.unwrap().docs, ["greet", "pub greet"]);
+    let main = app.doc_map("main").await.unwrap();
+    assert!(main.names.keys().eq(["greet"]) && main.public.iter().eq(["greet"]), "{main:?}");
 }

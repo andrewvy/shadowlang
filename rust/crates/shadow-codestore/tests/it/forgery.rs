@@ -157,10 +157,12 @@ async fn an_agent_cant_rewrite_mains_docs_or_what_it_exports() {
     // They come to main with a request, which waits for a person as code does, and which offers
     // them in nobody else's name.
     let words = Opening { source: "mine".into(), target: "main".into(), title: "Export it".into(), description: String::new() };
-    let e = requests::open(&mut agent, &words, "human:ada", None).await.unwrap_err();
-    assert!(e.message().contains("only human:ada can offer docs in their name"), "{}", e.message());
+    for (by, says) in [("human:ada", "only human:ada can offer docs in their name"), ("claude", "are by agent:<name>, not by `claude`"), ("", "not by ``")] {
+        let e = requests::open(&mut agent, &words, by, None).await.unwrap_err();
+        assert!(e.message().contains(says), "{}", e.message());
+    }
     requests::open(&mut agent, &words, "agent:claude", None).await.unwrap();
-    for n in 1..=2 {
+    for n in 1..=4 {
         let (s, m) = api(&w.svc.url, &w.agent, "POST", &format!("/v1/requests/{n}/merge"), None).await;
         assert_ne!(s, 200, "an agent merged its own docs into main with no approval: {m}");
     }

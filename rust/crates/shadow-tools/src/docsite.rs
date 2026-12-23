@@ -6,6 +6,7 @@ use crate::docview::{DocView, ShownLink, doc_view};
 use shadow_codebase::{Codebase, DocMap, NsMap};
 use shadow_core::ast::Def;
 use shadow_core::error::ShadowError;
+use shadow_core::text::line;
 
 type Result<T> = std::result::Result<T, Box<ShadowError>>;
 
@@ -132,6 +133,10 @@ pub async fn site(envs: &mut shadow_deploy::env::Environments, ns: &NsMap, map: 
         if e.kind == "readme" {
             files.push(("README.md".into(), v.page_markdown(&site_link(&own, 0, "md"))));
             continue;
+        }
+        // The code can have a name that no edit gave it, and each page is a file of that name.
+        if e.name.contains(['/', '\\', ':']) {
+            return Err(Box::new(ShadowError::simple("integrity", format!("the branch has `{}`, which no file can be called", line(&e.name)))));
         }
         let path = site_path(&e.kind, &e.name);
         let depth = path.matches('/').count();

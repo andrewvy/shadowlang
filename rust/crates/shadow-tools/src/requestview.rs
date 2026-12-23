@@ -5,7 +5,7 @@
 use serde_json::{Value, json};
 use shadow_core::error::ShadowError;
 use shadow_core::short_hash;
-use shadow_core::text::plain;
+use shadow_core::text::{self, plain};
 use shadow_deploy::comments::{self, About, Comment, Verdict};
 use shadow_deploy::compare::{Entry, Outline, is_page};
 use shadow_deploy::env::Environments;
@@ -221,20 +221,21 @@ fn outline(o: &Outline, n: u64, reader: Reader) -> Vec<String> {
         if whole {
             t.extend(some.iter().map(|e| format!("{}\n", diff(e, reader))));
         } else {
-            t.extend(some.iter().map(|e| format!("  {:<width$}  {}", e.name, said(e))));
+            t.extend(some.iter().map(|e| format!("  {:<width$}  {}", text::line(&e.name), text::line(&said(e)))));
         }
     }
     if o.more_names > 0 {
         t.push(format!("  ... and {} more", o.more_names));
     }
+    let some = text::line(&o.follows.iter().take(5).map(String::as_str).collect::<Vec<_>>().join(", "));
     match o.follows.len() {
         0 => {}
-        1 => t.push(format!("\n1 only follows what changed: {}", o.follows[0])),
-        k @ 2..=5 => t.push(format!("\n{k} only follow what changed: {}", o.follows.join(", "))),
-        k => t.push(format!("\n{k} only follow what changed: {}, ..", o.follows[..5].join(", "))),
+        1 => t.push(format!("\n1 only follows what changed: {some}")),
+        k @ 2..=5 => t.push(format!("\n{k} only follow what changed: {some}")),
+        k => t.push(format!("\n{k} only follow what changed: {some}, ..")),
     }
     if !whole && let Some(e) = o.names.first() {
-        t.push(format!("\n{}", reader.diffs(n, &e.name)));
+        t.push(format!("\n{}", reader.diffs(n, &text::line(&e.name))));
     }
     t
 }
@@ -267,7 +268,7 @@ fn said(e: &Entry) -> String {
 /// One name's diff: numbered lines, with the ones that stayed the same folded away.
 fn diff(e: &Entry, reader: Reader) -> String {
     let color = reader == Reader::Terminal { color: true };
-    let mut t = vec![format!("{}  {}", e.name, said(e))];
+    let mut t = vec![format!("{}  {}", text::line(&e.name), text::line(&said(e)))];
     let some = e.tested_by.len().min(5);
     if some > 0 {
         let more = e.tests.unwrap_or(some).max(some) - some;
@@ -280,7 +281,7 @@ fn diff(e: &Entry, reader: Reader) -> String {
         }
         for l in &s.lines {
             let text: String = l.s.iter().map(|b| b.t.as_str()).collect();
-            let row = format!("  {} {:>4}  {text}", l.op, l.b.or(l.a).unwrap_or(0)).trim_end().to_string();
+            let row = format!("  {} {:>4}  {}", l.op, l.b.or(l.a).unwrap_or(0), text::line(&text)).trim_end().to_string();
             t.push(match l.op.as_str() {
                 "+" if color => format!("\x1b[32m{row}\x1b[0m"),
                 "-" if color => format!("\x1b[31m{row}\x1b[0m"),

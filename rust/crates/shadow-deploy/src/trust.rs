@@ -10,7 +10,7 @@
 //! Entries are kept as the JSON they were read as, so their hashes are exactly
 //! what their writer computed; typed views are read from them.
 
-use crate::comments::{self, About};
+use crate::comments::{self, About, is_machine};
 use crate::sshsig::parse_public_key;
 use crate::util::{count, iso_now, now_ms, parse_iso, sha256, unknown_field};
 use crate::webauthn::{Assertion, WebAuthnCredential, verify_assertion};
@@ -310,12 +310,9 @@ impl BranchRule {
         Ok(())
     }
 
-    /// Whether changes by these authors need an approval to land.
+    /// Whether what these authors wrote needs an approval to land.
     pub fn applies<'a>(&self, mut authors: impl Iterator<Item = &'a str>) -> bool {
-        if self.when == "always" {
-            return true;
-        }
-        authors.any(|a| a.starts_with("agent:"))
+        self.when == "always" || authors.any(is_machine)
     }
 }
 

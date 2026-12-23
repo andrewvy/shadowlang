@@ -13,6 +13,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 /// Branches that a docs pointer remembers, at most: a branch of a branch of a branch knows a few.
 const REMEMBERED: usize = 8;
 
+/// Doc maps that a branch can have from others: of those, of `main` and of the one it is from.
+const GIVEN: usize = REMEMBERED + 2;
+
 /// What a branch has for another one besides its code.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocsOffer {
@@ -114,14 +117,21 @@ impl Codebase {
     }
 
     async fn theirs(&mut self, offer: &DocsOffer, ns: &NsMap) -> CbResult<Theirs> {
-        let map = self.get_doc_map(&offer.map).await?;
-        let since = match &offer.since {
+        let mut map = self.get_doc_map(&offer.map).await?;
+        let mut since = match &offer.since {
             Some(h) => Some(self.get_doc_map(h).await?),
             None => None,
         };
         let mut given = vec![];
-        for h in &offer.given {
+        for h in offer.given.iter().take(GIVEN) {
             given.push(self.get_doc_map(h).await?);
+        }
+        // What a library says of its names comes with its release, and a review leaves them out.
+        self.load_pins(ns).await?;
+        let naming = self.naming(ns);
+        for m in given.iter_mut().chain(&mut since).chain([&mut map]) {
+            m.names.retain(|n, _| !naming.is_library(n));
+            m.public.retain(|n| !naming.is_library(n));
         }
         let beside = self.get_ns(&offer.ns).await?;
         // Code can be another version here only because what it calls is: its doc still fits.

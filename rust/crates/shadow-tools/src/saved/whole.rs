@@ -7,7 +7,7 @@ use super::parts::{Part, parts_of};
 use crate::nav::Result;
 use indexmap::IndexMap;
 use serde_json::json;
-use shadow_codebase::docs::README;
+use shadow_codebase::docs::{README, is_guide};
 use shadow_codebase::{Codebase, DocMap, NsMap, with_visibility};
 use shadow_core::asset::{ext_for, sha256_hex};
 use shadow_core::ast::{Def, Type};
@@ -57,7 +57,7 @@ impl Written {
 
     /// The file of a guide, in this folder, or of the README.
     pub(super) async fn guide(cb: &mut Codebase, ns: &NsMap, map: &DocMap, guide: &str, folder: &str) -> Result<Written> {
-        if guide != README && !guide.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+        if guide != README && !is_guide(guide) {
             return Err(Box::new(ShadowError::simple("integrity", format!("the branch has a guide called `{guide}`, which no file can be"))));
         }
         let hash = if guide == README { map.readme.as_ref() } else { map.guides.get(guide) };
