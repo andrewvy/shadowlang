@@ -38,7 +38,7 @@ fn f.view(m: Model): Html<Msg> {
     <output id="said">{Text.join(m.said, ", ")}</output>
     <input id="plain"/>
     <input id="upper" value={m.upper} on:input={Upper}/>
-    <input id="wait" live-debounce="300" on:input={Wait}/>
+    <input id="wait" live-debounce="1000" on:input={Wait}/>
     <textarea id="area" on:input={Area}>{m.area}</textarea><b id="area2">{m.area}</b>
     <select id="pick" on:change={Pick}>{List.map(["a", "b", "c"], fn(t: Text) => <option value={t} selected={t == m.pick}>{t}</option>)}</select>
     <input id="tick" type="checkbox" checked={m.ticked} on:click={Tick("box")}/>

@@ -25,9 +25,10 @@ const [, , chrome, file] = process.argv, { csp, code, script, page } = JSON.pars
   await p.run(() => { const n = document.getElementById("pick"); n.value = "c"; n.dispatchEvent(new Event("change", { bubbles: true })); }); is("a list", [await said(), await get("pick", "value")], ["list, ticked true, ticked box, picked c", "c"]);
   await p.click("#clear"); is("after all of it", [await get("plain", "value"), await get("row2", "value"), await get("free", "checked"), await get("upper", "value"), await get("radio-x", "checked"), await get("area", "value")], ["mine", "two", true, "", false, ""]);
   await p.click("#area"); await p.type("hi"); is("a text", [await get("area", "value"), await get("area2", "textContent")], ["hi", "hi"]); await p.click("#clear"); is("a text cleared", await get("area", "value"), "");
-  // Several keys, one message.
-  await p.click("#wait"); await p.type("tea"); await soon(); is("a pause", await said(), "waited tea");
-  await p.type("s"); await p.click("#turn"); is("typed while another message came", await get("wait", "value"), "teas"); await soon(); is("the pause after it", await said(), "waited tea, waited teas"); await p.click("#clear");
+  // Several keys, one message. The pause is over when the test says so, however slowly the keys come.
+  const pause = async () => { await p.run(() => window.tick()); await soon(); };
+  await p.click("#wait"); await p.type("te"); await soon(); await p.type("a"); is("no pause yet", await said(), ""); await pause(); is("a pause", await said(), "waited tea");
+  await p.type("s"); await p.click("#turn"); is("typed while another message came", await get("wait", "value"), "teas"); await pause(); is("the pause after it", await said(), "waited tea, waited teas"); await p.click("#clear");
   // Keys, and events that don't go up.
   await p.click("#keys"); await p.type("a"); await p.key("Escape"); await p.click("#plain"); is("keys", await said(), "focus, key a, key Escape, blur"); await p.click("#clear");
   // The nearest one hears it.
