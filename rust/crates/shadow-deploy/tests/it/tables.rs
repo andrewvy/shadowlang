@@ -2,6 +2,7 @@
 
 use crate::live::Live;
 use serde_json::{Value, json};
+use shadow_codebase::EditRequest;
 use shadow_core::short_hash;
 use shadow_deploy::env::PromoteOptions;
 use shadow_deploy::look::Look;
@@ -62,6 +63,79 @@ async fn a_review_says_which_rules_a_table_gets_and_loses() {
     assert_eq!(of_notes(&live.promote().await), ["rules: +unique on `title`, +index on `by` and `title`"]);
     live.edit(r#"#[on("index", [["title"]]), on("unique", [["title"]])] table notes: Table<Int, Note>"#).await;
     assert_eq!(of_notes(&live.promote().await), ["rules: +index on `title`, -index on `by` and `title`"]);
+}
+
+/// Tables that refer to each other. No route uses `members`.
+const REFERENCES: &str = r#"
+type Plan = { rule: Text, paths: List<List<Text>>, onDelete: Option<Text> }
+fn refers<k, r, t, s, e>(f: Field<r, Option<t>>, to: Table<t, s, {e}>, onDelete: Option<Text>): TableRule<k, r> {
+  TableRule { plan: Json.from(Plan { rule: "references", paths: [Field.path(f)], onDelete }), tables: [Table.ref(to)] }
+}
+type Member = { name: Text }
+table members: Table<Int, Member>
+type Note = { by: Option<Int>, title: Text }
+#[refers(.by, members, None)] table notes: Table<Int, Note>
+fn home(req: Request): Text / {Db<notes>} { "${Table.count(notes)}" }
+"#;
+
+#[tokio::test]
+async fn a_review_says_where_a_reference_leads_and_what_a_delete_does() {
+    let mut live = Live::new(&[("GET /", "home")]).await;
+    live.edit(REFERENCES).await;
+    assert_eq!(of_notes(&live.promote().await), ["rules: +reference from `by` to members"]);
+    live.rename(&[("members", "people")]).await;
+    live.edit(r#"#[refers(.by, people, Some("cascade"))] table notes: Table<Int, Note>"#).await;
+    let deletes = "+reference from `by` to people (a delete there deletes the rows here), -reference from `by` to people";
+    assert_eq!(of_notes(&live.promote().await), [format!("rules: {deletes}")]);
+    live.edit(r#"#[refers(.by, people, Some("clear"))] table notes: Table<Int, Note>"#).await;
+    let clears =
+        "+reference from `by` to people (a delete there empties the field here), -reference from `by` to people (a delete there deletes the rows here)";
+    assert_eq!(of_notes(&live.promote().await), [format!("rules: {clears}")]);
+}
+
+/// Two branches can bring that together, as neither has seen the other's change.
+#[tokio::test]
+async fn a_reference_to_a_table_that_is_gone_is_not_promoted() {
+    let mut live = Live::new(&[("GET /", "home")]).await;
+    live.edit(&REFERENCES.replace("#[refers(.by, members, None)] ", "")).await;
+    live.envs.cb.fork("main", "less").await.unwrap();
+    live.edit("#[refers(.by, members, None)] table notes: Table<Int, Note>").await;
+    let less = EditRequest { deletes: vec!["members".into()], author: "agent:a".into(), intent: "x".into(), ..Default::default() };
+    live.envs.cb.edit("less", &less).await.unwrap_or_else(|e| panic!("{}", e.to_json()));
+    let r = live.envs.cb.merge("less", "main", "agent:a").await.unwrap_or_else(|e| panic!("{}", e.to_json()));
+    assert_eq!(r.todos.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["notes"]);
+    let why = "table notes: it refers to the table members, which this version doesn't have; bring that back, or take the rule away";
+    assert_eq!(live.blocked("live").await, [why]);
+    live.edit("table notes: Table<Int, Note>").await;
+    assert_eq!(live.blocked("live").await, [""; 0]);
+}
+
+/// The database has that too, so its rows have to get to the new version, and back.
+#[tokio::test]
+async fn a_table_that_only_a_rule_names_is_checked_like_the_others() {
+    let mut live = Live::new(&[("GET /", "home")]).await;
+    live.edit(REFERENCES).await;
+    let e = live.promote().await;
+    let named = |e: &Evidence| e.tables.iter().flatten().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(named(&e), ["members", "notes"]);
+    let store = live.envs.cb.store.clone();
+    let of = async |live: &mut Live, name: &str| live.envs.cb.get_ns(&e.to).await.unwrap()[name].clone();
+    let (member, note) = (of(&mut live, "Member").await, of(&mut live, "Note").await);
+    let tables = json!({ "members": { "shape": member, "key": "Int" }, "notes": { "shape": note, "key": "Int" } });
+    say(store.as_ref(), &note, json!({ "version": e.to, "tables": tables })).await;
+
+    live.edit("type Member = { name: Text, age: Int }").await;
+    let blocked = live.blocked("live").await;
+    let why = format!("table members: live holds rows written as an earlier Member ({}), and no migration leads from them to Member", short_hash(&member));
+    assert!(matches!(&blocked[..], [b] if b.starts_with(&why)), "{blocked:?}");
+    live.edit("type Member = { name: Text, age: Option<Int> }").await;
+    let e = live.promote().await;
+    assert_eq!(e.tables.iter().flatten().map(|t| t.get("served") != t.get("row")).collect::<Vec<_>>(), [true, false]);
+
+    // What nothing refers to any more is not used.
+    live.edit("table notes: Table<Int, Note>").await;
+    let e = live.promote().await;
+    assert_eq!((named(&e), e.left.iter().map(|l| l.table.as_str()).collect::<Vec<_>>()), (vec!["notes".to_string()], vec!["members"]));
 }
 
 /// A server's state in the store: its rows of `notes` are in this shape.

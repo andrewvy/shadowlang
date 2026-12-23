@@ -3,13 +3,15 @@
 //! `shadow run` use. A server keeps its tables in a SQL database (shadow-db).
 
 use crate::atomic::Transaction;
+use crate::cells::Cell;
 use crate::eval::{Defs, Error, check_data, rt_error};
-use crate::rules::{Is, Rule, rules_of};
+use crate::plan::Col;
+use crate::rules::{Gone, Is, OnDelete, Referring, Rule, follow, in_use, rules_of};
 use crate::value::*;
 use shadow_core::ast::{Def, TableDef, Type};
 use shadow_core::hash::{hash_of, sha256_hex, short_hash};
 use shadow_store::ObjectStore;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex};
@@ -255,17 +257,80 @@ pub fn check_storable(v: &Value, wher: &str) -> Result<(), Error> {
     storable(v, wher)
 }
 
-/// Rows by table name, then by key (an Int key as `Value::Int`, a Text key as `Value::Text`).
-/// A copy shares each table's rows until one of the two changes them.
-type Rows = HashMap<String, Arc<Vec<(Value, Value)>>>;
+/// The rows of a table by key (an Int key as `Value::Int`, a Text key as `Value::Text`).
+type TableRows = Vec<(Value, Value)>;
+
+/// Rows by table name. A copy shares each table's rows until one of the two changes them.
+type Rows = HashMap<String, Arc<TableRows>>;
 
 /// Tables in memory, for `shadow test` and `shadow run`: each run starts empty, and rows are
 /// kept in the shape the running code uses (there is nothing older to migrate).
 pub struct MemTables {
     defs: Arc<dyn Defs>,
     rows: Mutex<Rows>,
-    /// The rules of each table that has some, by its hash.
-    rules: Mutex<HashMap<String, Arc<[Rule]>>>,
+    rules: Mutex<Rules>,
+}
+
+/// The rules of the tables that a run has used so far. No other table has rows.
+#[derive(Default)]
+struct Rules {
+    /// Of each table that has some, by its hash.
+    of: HashMap<String, Arc<[Rule]>>,
+    /// The references to a table, by its name.
+    to: HashMap<String, Vec<Reference>>,
+}
+
+/// The table that has a reference, and the rule that is one.
+type Reference = (String, Rule);
+
+/// The rows that a delete goes through, with the references to each table.
+struct Deletes<'a> {
+    rows: &'a mut Rows,
+    to: &'a HashMap<String, Vec<Reference>>,
+}
+
+impl Deletes<'_> {
+    /// The rows of the table with a reference, and which of them have one of these keys.
+    fn those(&mut self, (table, rule): &Reference, keys: &[Cell]) -> Option<(&mut TableRows, impl Fn(&Value) -> bool)> {
+        let keys: BTreeSet<Cell> = keys.iter().cloned().collect();
+        let has = move |row: &Value| rule.cells(row).is_some_and(|c| c.iter().any(|c| keys.contains(c)));
+        let rows = self.rows.get_mut(table).filter(|rows| rows.iter().any(|(_, row)| has(row)))?;
+        Some((Arc::make_mut(rows), has))
+    }
+}
+
+impl Referring for Deletes<'_> {
+    type Reference = Reference;
+    fn to(&mut self, table: &str) -> Result<Vec<(OnDelete, Reference)>, Error> {
+        let to = self.to.get(table).into_iter().flatten();
+        Ok(to.filter_map(|r| Some((r.1.to.as_ref()?.on_delete, r.clone()))).collect())
+    }
+    fn delete(&mut self, by: &Reference, keys: &[Cell]) -> Result<Gone, Error> {
+        let mut gone = vec![];
+        if let Some((rows, has)) = self.those(by, keys) {
+            gone = rows.extract_if(.., |(_, row)| has(row)).map(|(k, _)| key_cell(&k)).collect();
+        }
+        Ok((by.0.clone(), gone))
+    }
+    fn clear(&mut self, by: &Reference, keys: &[Cell]) -> Result<(), Error> {
+        let field = by.1.fields().concat();
+        if let Some((rows, has)) = self.those(by, keys) {
+            for (_, row) in rows.iter_mut().filter(|(_, row)| has(row)) {
+                if let Value::Rec(r) = row {
+                    Arc::make_mut(r).insert(field.clone(), Value::none());
+                }
+            }
+        }
+        Ok(())
+    }
+    fn check(&mut self, by: &Reference, keys: &[Cell]) -> Result<(), Error> {
+        self.those(by, keys).map_or(Ok(()), |_| Err(in_use(&by.0, by.1.fields())))
+    }
+}
+
+/// A key as a column has it.
+fn key_cell(key: &Value) -> Cell {
+    crate::plan::cell(key, &Value::Unit, &Col::Key)
 }
 
 /// A table as the running code declares it, with the rules that its rows keep.
@@ -333,15 +398,21 @@ impl MemTables {
         let Value::Fn(f) = t else { return Err(rt_error("runtime", "expected a table")) };
         let d = self.defs.get(&f.h)?;
         let Def::Table(td) = &*d else { return Err(rt_error("runtime", format!("{} is not a table", short_hash(&f.h)))) };
-        Ok(Table { def: td.clone(), rules: if td.rules.is_empty() { Arc::default() } else { self.rules(&f.h)? } })
+        Ok(Table { def: td.clone(), rules: if td.rules.is_empty() { Arc::default() } else { self.rules(&f.h, &td.name)? } })
     }
 
-    fn rules(&self, table: &str) -> Result<Arc<[Rule]>, Error> {
-        if let Some(rules) = self.rules.lock().unwrap().get(table) {
+    fn rules(&self, table: &str, name: &str) -> Result<Arc<[Rule]>, Error> {
+        if let Some(rules) = self.rules.lock().unwrap().of.get(table) {
             return Ok(rules.clone());
         }
         let rules: Arc<[Rule]> = rules_of(&self.defs, table)?.into();
-        self.rules.lock().unwrap().insert(table.into(), rules.clone());
+        let mut all = self.rules.lock().unwrap();
+        for rule in rules.iter() {
+            if let Some(to) = &rule.to {
+                all.to.entry(to.table.clone()).or_default().push((name.into(), rule.clone()));
+            }
+        }
+        all.of.insert(table.into(), rules.clone());
         Ok(rules)
     }
 
@@ -363,29 +434,47 @@ impl MemTables {
 
     /// Put (Some) or delete (None) one row.
     fn set(&self, d: &Table, k: &Value, v: Option<&Value>) -> Result<(), Error> {
-        if let Some(v) = v {
-            check_data(v, "a row")?;
-            storable(v, &format!("table {}", d.name))?;
-            check_texts(&d.name, k, v)?;
-        }
+        let Some(v) = v else { return self.delete(d, k) };
+        check_data(v, "a row")?;
+        storable(v, &format!("table {}", d.name))?;
+        check_texts(&d.name, k, v)?;
         let mut rows = self.rows.lock().unwrap();
-        let t = Arc::make_mut(rows.entry(d.name.clone()).or_default());
+        let has = |table: &str, key: &Cell| rows.get(table).is_some_and(|t| t.iter().any(|(k, _)| key_cell(k) == *key));
+        let t = rows.get(&d.name).map_or(&[][..], |t| t.as_slice());
         for rule in d.rules.iter().filter(|r| r.is == Is::Unique) {
-            let Some(cells) = v.and_then(|v| rule.cells(v)) else { continue };
+            let Some(cells) = rule.cells(v) else { continue };
             if t.iter().any(|(x, row)| rule.cells(row).as_ref() == Some(&cells) && !value_equals(x, k)) {
                 return Err(rule.broken(&d.name));
             }
         }
-        let at = t.iter().position(|(x, _)| value_equals(x, k));
-        match (at, v) {
-            (Some(i), Some(v)) => t[i].1 = v.clone(),
-            (None, Some(v)) => t.push((k.clone(), v.clone())),
-            (Some(i), None) => {
-                t.remove(i);
+        for (rule, to) in d.rules.iter().filter_map(|r| Some((r, r.to.as_ref()?))) {
+            let Some(key) = rule.cells(v).and_then(|mut c| c.pop()) else { continue };
+            // A row can be the one that it refers to.
+            let itself = to.table == d.name && key == key_cell(k);
+            if !itself && !has(&to.table, &key) {
+                return Err(rule.broken(&d.name));
             }
-            (None, None) => {}
+        }
+        let t = Arc::make_mut(rows.entry(d.name.clone()).or_default());
+        match t.iter_mut().find(|(x, _)| value_equals(x, k)) {
+            Some((_, row)) => *row = v.clone(),
+            None => t.push((k.clone(), v.clone())),
         }
         Ok(())
+    }
+
+    fn delete(&self, d: &Table, k: &Value) -> Result<(), Error> {
+        let mut rows = self.rows.lock().unwrap();
+        let Some(at) = rows.get(&d.name).and_then(|t| t.iter().position(|(x, _)| value_equals(x, k))) else { return Ok(()) };
+        let to = &self.rules.lock().unwrap().to;
+        let before = to.contains_key(&d.name).then(|| rows.clone());
+        Arc::make_mut(rows.entry(d.name.clone()).or_default()).remove(at);
+        let Some(before) = before else { return Ok(()) };
+        let done = follow(&mut Deletes { rows: &mut rows, to }, (d.name.clone(), vec![key_cell(k)]));
+        if done.is_err() {
+            *rows = before;
+        }
+        done
     }
 
     /// Every row, in key order.

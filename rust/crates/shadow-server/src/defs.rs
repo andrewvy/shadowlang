@@ -5,6 +5,7 @@
 use shadow_codebase::Codebase;
 use shadow_core::ast::Def;
 use shadow_deploy::env::behind;
+use shadow_deploy::records::Entries;
 use shadow_lang::print::Names;
 use shadow_runtime::co::co_await;
 use shadow_runtime::eval::{Defs, Error};
@@ -58,6 +59,21 @@ impl ServerDefs {
             self.compile_loaded();
         }
         r
+    }
+
+    /// The entry points of the version `ns`, and with them the tables that only a rule of a table
+    /// names ([`Codebase::with_named_tables`]), under their hashes.
+    pub async fn with_named_tables(&self, ns: &str, entries: &Entries) -> Result<Entries, Error> {
+        let mut all = entries.clone();
+        let has_rules = |d: &Arc<Def>| matches!(&**d, Def::Table(t) if !t.rules.is_empty());
+        if self.0.loaded.read().unwrap().values().any(has_rules) {
+            let mut cb = self.0.cb.lock().await;
+            let names = cb.get_ns(ns).await?;
+            let with = cb.with_named_tables(&names, entries.values().cloned().collect()).await?;
+            self.take_loaded(&cb);
+            all.extend(with.into_iter().skip(entries.len()).map(|h| (h.clone(), h)));
+        }
+        Ok(all)
     }
 
     /// Compile every loaded definition not compiled yet (docs/compiling.md, tier 1), so the

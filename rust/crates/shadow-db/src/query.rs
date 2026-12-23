@@ -62,7 +62,7 @@ fn has(l: &Layout, c: &Col) -> bool {
     }
 }
 
-fn value(v: &Cell) -> SqlValue {
+pub(crate) fn value(v: &Cell) -> SqlValue {
     v.clone().into()
 }
 
@@ -154,7 +154,7 @@ pub fn index(l: &Layout, rule: &Rule) -> Result<Vec<Order>, Error> {
     }
     let sorted = |c| col(l, c).map(|(col, kind, nullable)| Order { col, kind, desc: false, nullable, ranks: vec![] });
     let mut columns: Vec<Order> = rule.cols.iter().map(sorted).collect::<Result<_, _>>()?;
-    if rule.is == Is::Index {
+    if rule.is != Is::Unique {
         // Every order ends with the key.
         columns.push(sorted(&Col::Key)?);
     }

@@ -393,10 +393,10 @@ impl State {
         }
         let on = || self.current().and_then(|h| h.rec.ns.clone()).map(|n| short_hash(&n));
         let t0 = Instant::now();
-        let (entries, before, after) = (rec.entries.clone(), rec.history.clone(), rec.rolled_back.clone());
-        let (at, to) = (tables.clone(), ns.clone());
-        let aside = self.aside.get_or_init(|| Pool::new(1));
-        let mut work = std::pin::pin!(aside.run(move || at.prepare(&entries, &to, &before, &after).map_err(|e| (e.message(), told(&e)))));
+        let entries = self.defs.with_named_tables(&ns, &rec.entries).await;
+        let (at, to, before, after) = (tables.clone(), ns.clone(), rec.history.clone(), rec.rolled_back.clone());
+        let work = move || entries.and_then(|e| at.prepare(&e, &to, &before, &after)).map_err(|e| (e.message(), told(&e)));
+        let mut work = std::pin::pin!(self.aside.get_or_init(|| Pool::new(1)).run(work));
         let r = match tokio::time::timeout(MIGRATION_LONG, &mut work).await {
             Ok(r) => r,
             Err(_) => {

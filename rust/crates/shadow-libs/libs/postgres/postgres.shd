@@ -118,11 +118,12 @@ pub fn pg.field(fs: List<pg.Field>, code: Int): Text {
 }
 
 // The server's error, as `ERROR 42P01: relation "x" does not exist`. Where two rows would be alike,
-// the index that says they may not is named at the end, `[x]`: the text before may be in any language.
+// or one would be without the one it refers to, the index or the reference that says they may not
+// is named at the end, `[x]`: the text before may be in any language.
 pub fn pg.errorText(body: Bytes): Text {
   let fs = pg.fields(body);
   let code = pg.field(fs, 67);
-  "${pg.field(fs, 83)} ${code}: ${pg.field(fs, 77)}${if code == "23505" { " [${pg.field(fs, 110)}]" } else { "" }}"
+  "${pg.field(fs, 83)} ${code}: ${pg.field(fs, 77)}${if code == "23505" || code == "23503" { " [${pg.field(fs, 110)}]" } else { "" }}"
 }
 
 // ---------- connecting ----------
@@ -324,16 +325,19 @@ pub type pg.Sent = { bytes: Bytes, count: Int, reads: Bool }
 // meanwhile has to fit in the buffers of the two sockets.
 pub fn pg.ahead(): Int { 65536 }
 
+// What statements gave back, up to the one that failed, if one did.
+pub type pg.Ran<a> = { did: List<a>, error: Option<Text> }
+
 // Run statements in one round trip (or a few, for a lot), and read what each gave back. When one
 // fails, the server skips the rest.
-pub fn pg.ask(c: pg.Conn, all: List<pg.Sent>): Result<pg.Got<List<pg.Rows>>, Text> / {Net} {
+pub fn pg.ask(c: pg.Conn, all: List<pg.Sent>): Result<pg.Got<pg.Ran<pg.Rows>>, Text> / {Net} {
   pg.askOn(c, all, 0, [], -1, 0, [])
 }
 
 // The same from the one at `i` on. Those in `out` wait to be sent along: `ahead` bytes since one
 // that reads (-1: none does), after which `count` will have been run. `got` is what those before
 // `out` gave back.
-pub fn pg.askOn(c: pg.Conn, all: List<pg.Sent>, i: Int, out: List<Bytes>, ahead: Int, count: Int, got: List<pg.Rows>): Result<pg.Got<List<pg.Rows>>, Text> / {Net} {
+pub fn pg.askOn(c: pg.Conn, all: List<pg.Sent>, i: Int, out: List<Bytes>, ahead: Int, count: Int, got: List<pg.Rows>): Result<pg.Got<pg.Ran<pg.Rows>>, Text> / {Net} {
   match List.get(all, i) {
     None => {
       pg.send(c, Bytes.join(List.append(out, pg.sync())))?;
@@ -344,7 +348,7 @@ pub fn pg.askOn(c: pg.Conn, all: List<pg.Sent>, i: Int, out: List<Bytes>, ahead:
       if size > pg.ahead() {
         pg.send(c, Bytes.join(List.append(out, pg.flush())))?;
         let r = pg.reply(c, 0, count, [], [], got, None)?;
-        pg.askOn(r.conn, all, i, [], -1, count, r.value)
+        if Option.isSome(r.value.error) { Ok(r) } else { pg.askOn(r.conn, all, i, [], -1, count, r.value.did) }
       } else {
         pg.askOn(c, all, i + 1, List.append(out, s.bytes), if size < 0 && s.reads { 0 } else { size }, count + s.count, got)
       }
@@ -354,7 +358,10 @@ pub fn pg.askOn(c: pg.Conn, all: List<pg.Sent>, i: Int, out: List<Bytes>, ahead:
 
 pub fn pg.query(c: pg.Conn, sql: Text, params: List<Option<Text>>): Result<pg.Got<pg.Rows>, Text> / {Net} {
   let r = pg.ask(c, [pg.Sent { bytes: pg.statement(sql, params, true), count: 1, reads: true }])?;
-  Ok(pg.Got { conn: r.conn, value: pg.nth(r.value, 0) })
+  match r.value.error {
+    Some(e) => Err(e),
+    None => Ok(pg.Got { conn: r.conn, value: pg.nth(r.value.did, 0) }),
+  }
 }
 
 pub fn pg.nth(all: List<pg.Rows>, i: Int): pg.Rows { Option.withDefault(List.get(all, i), pg.Rows { columns: [], rows: [], tag: "" }) }
@@ -362,7 +369,7 @@ pub fn pg.nth(all: List<pg.Rows>, i: Int): pg.Rows { Option.withDefault(List.get
 // Read the reply from `at` on, until `count` statements have run, or (0) until the server is
 // ready for more: so far `all` that the statements before gave back, and of this one its columns
 // and rows.
-pub fn pg.reply(c: pg.Conn, at: Int, count: Int, columns: List<pg.Column>, rows: List<List<pg.V>>, all: List<pg.Rows>, error: Option<Text>): Result<pg.Got<List<pg.Rows>>, Text> / {Net} {
+pub fn pg.reply(c: pg.Conn, at: Int, count: Int, columns: List<pg.Column>, rows: List<List<pg.V>>, all: List<pg.Rows>, error: Option<Text>): Result<pg.Got<pg.Ran<pg.Rows>>, Text> / {Net} {
   let end = pg.end(c.buf, at);
   if end > Bytes.size(c.buf) {
     match pg.more(c, at, end) {
@@ -382,7 +389,11 @@ pub fn pg.reply(c: pg.Conn, at: Int, count: Int, columns: List<pg.Column>, rows:
       // The statement is done: its command tag.
       67 => {
         let all = List.append(all, pg.Rows { columns: columns, rows: rows, tag: pg.str(c.buf, at + 5).text });
-        if List.length(all) == count { Ok(pg.Got { conn: pg.after(c, end), value: all }) } else { pg.reply(c, end, count, [], [], all, error) }
+        if List.length(all) == count {
+          Ok(pg.Got { conn: pg.after(c, end), value: pg.Ran { did: all, error: None } })
+        } else {
+          pg.reply(c, end, count, [], [], all, error)
+        }
       },
       69 => {
         // The server skips everything up to a Sync.
@@ -390,10 +401,7 @@ pub fn pg.reply(c: pg.Conn, at: Int, count: Int, columns: List<pg.Column>, rows:
         synced?;
         pg.reply(c, end, 0, columns, rows, all, Some(Option.withDefault(error, pg.errorText(Bytes.slice(c.buf, at + 5, end)))))
       },
-      90 => match error {
-        Some(e) => Err(e),
-        None => Ok(pg.Got { conn: pg.after(c, end), value: all }),
-      },
+      90 => Ok(pg.Got { conn: pg.after(c, end), value: pg.Ran { did: all, error: error } }),
       _ => pg.reply(c, end, count, columns, rows, all, error),
     }
   }

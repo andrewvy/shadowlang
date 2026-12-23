@@ -34,7 +34,7 @@ A field can be inside another: `db.eq(.address.city, "Oslo")`.
 
 An opaque type around one value, such as `opaque type Email = { raw: Text }`, is kept as that value. Whether its `Eq` and `Order` go by it too, as a database does, is for its own module to say: `impl Column<Email> {}`, with `Column.Email` in the type's `for` list. Then `db.eq(.billedTo, email)` works, and any code can read the value inside, as a query does. A query on a type that doesn't say so is an error when the code is saved.
 
-No query looks at a field labelled `@Secret`, and no [db.unique] is on one: which rows come back would say what is in there. To find a row by a key, keep the key's hash in a field of its own, without the label, and look for that.
+No query looks at a field labelled `@Secret`, and no [db.unique] or [db.references] is on one: which rows come back would say what is in there. To find a row by a key, keep the key's hash in a field of its own, without the label, and look for that.
 
 A list, a whole record or a constructor with arguments is JSON in a table, which no database compares the way Shadowlang does. A query on such a field is an error when the code is saved: keep what you look for in a field of its own. A function of yours that takes any field says so with `Column`:
 
@@ -106,6 +106,31 @@ If a write breaks several rules, `no` is one of them. Asking with [db.exists] fi
 
 Values are the same if `==` says so, and `Ada@b.c` is not `ada@b.c`. For one account per address, keep addresses in small letters (`Text.lower`).
 
+## References
+
+[db.references] says that a field has the key of a row in another table, and that this row is there:
+
+```text
+#[db.references(.customer, customers)]
+table invoices: Table<Int, Invoice>
+```
+
+An invoice for a customer who doesn't exist isn't written, and the request gets a `409` that says "there is no such customer". A customer who has invoices isn't deleted, and that `409` says "it is still in use". As with a unique field, [db.attempt] gives both to code: `no.rule` is then "references" or "inUse".
+
+A field that may be empty, such as `quote: Option<Int>`, takes [db.mayReference]. None refers to nothing.
+
+A delete can also go on to the rows that refer to the one that goes. With [db.cascade] they are deleted too, and with [db.clear] their field becomes None:
+
+```text
+#[db.references(.invoice, invoices) |> db.cascade]
+table lines: Table<Int, Line>
+
+#[db.mayReference(.quote, quotes) |> db.clear]
+table invoices: Table<Int, Invoice>
+```
+
+Code that deletes an invoice then deletes its lines without having `Db<lines>` among its effects, since the table says so and not the code. The review of a promote counts it among what the route writes.
+
 ## Indexes
 
 Without an index, a database looks at every row to find those with a certain value. From about ten thousand rows on, that is what makes a page slow. An index changes how long a query takes, and never its answer:
@@ -115,7 +140,7 @@ Without an index, a database looks at every row to find those with a certain val
 table invoices: Table<Int, Invoice>
 ```
 
-This one serves a query for a `status`, also when it asks for a range of `due` or sorts by it. It doesn't serve a query for `due` alone. So start with what is compared by [db.eq], and end with what a list is sorted by. A unique field has an index already.
+This one serves a query for a `status`, also when it asks for a range of `due` or sorts by it. It doesn't serve a query for `due` alone. So start with what is compared by [db.eq], and end with what a list is sorted by. A unique field has an index already, and so does a reference.
 
 An index serves [db.eq], [db.isIn], [db.lt] and the like, [db.startsWith] and [db.orderBy]. [db.contains] looks at every row all the same. Each index makes every write a little slower, so have those that your pages ask for.
 
