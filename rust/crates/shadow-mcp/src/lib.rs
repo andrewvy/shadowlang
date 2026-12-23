@@ -16,6 +16,7 @@ use shadow_codebase::{EditRequest, NsMap};
 use shadow_core::ast::{Def, Type};
 use shadow_core::error::{Help, ShadowError};
 use shadow_core::short_hash;
+use shadow_core::text::plain;
 use shadow_deploy::Keyring;
 use shadow_deploy::brings;
 use shadow_deploy::comments::{self, About, Comment};
@@ -937,13 +938,13 @@ fn instructions(ws: &Workspace) -> String {
 /// read), then the next step, and every field as structured content.
 pub fn error_result(e: ToolError) -> Value {
     match e {
-        ToolError::Other(text) => json!({ "content": [{ "type": "text", "text": text }], "isError": true }),
+        ToolError::Other(text) => json!({ "content": [{ "type": "text", "text": plain(&text) }], "isError": true }),
         ToolError::Shadow(e) => {
             let ro = RenderOpts { source: e.source.as_deref(), file: e.file.as_deref(), color: false };
             let mut d = diagnostic_json(&e.to_json(), &ro);
             let rendered = d.as_object_mut().and_then(|m| m.shift_remove("rendered")).map(|v| js_string(Some(&v))).unwrap_or_default();
             let next = js_string(d.get("next"));
-            json!({ "content": [{ "type": "text", "text": format!("{rendered}\nnext: {next}") }], "structuredContent": { "error": d }, "isError": true })
+            json!({ "content": [{ "type": "text", "text": plain(&format!("{rendered}\nnext: {next}")) }], "structuredContent": { "error": d }, "isError": true })
         }
     }
 }
@@ -998,7 +999,7 @@ pub async fn handle_line(ws: &mut Workspace, line: &str) -> Option<Value> {
             };
             match found {
                 None => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32602, "message": format!("unknown tool {}", js_string(name)) } }),
-                Some(Ok(text)) => reply(json!({ "content": [{ "type": "text", "text": text }] })),
+                Some(Ok(text)) => reply(json!({ "content": [{ "type": "text", "text": plain(&text) }] })),
                 Some(Err(e)) => reply(error_result(e)),
             }
         }

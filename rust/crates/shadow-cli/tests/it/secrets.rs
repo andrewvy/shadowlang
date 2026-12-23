@@ -324,7 +324,7 @@ fn sendLeak(_req: Request): Response / {{Net<other>, Secrets}} {{ sent(Http.send
 /// Runs a command at a terminal of its own, types `typed` once it asks for `prompt`, and answers
 /// whether it succeeded and all that the terminal showed.
 #[cfg(target_os = "linux")]
-fn at_a_terminal(work: &Path, args: &[&str], prompt: &str, typed: &str) -> (bool, String) {
+pub fn at_a_terminal(work: &Path, args: &[&str], prompt: &str, typed: &str) -> (bool, String) {
     use std::fs::File;
     use std::io::Read;
     use std::os::fd::{FromRawFd, OwnedFd};

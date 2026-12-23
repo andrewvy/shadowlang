@@ -46,6 +46,30 @@ pub fn joins_cleanly(b: &str) -> bool {
     }
 }
 
+/// Whether a terminal acts on this character instead of showing it, or it turns the direction of
+/// what comes after it, so that text looks like other text than it is. Line ends and tabs do neither.
+pub fn acts(c: char) -> bool {
+    c.is_control() && !matches!(c, '\n' | '\t') || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// What somebody wrote as nothing but text: each character that [`acts`] is written out, `\u001b`,
+/// as JSON and Shadowlang both read it.
+pub fn plain(s: &str) -> Cow<'_, str> {
+    if !s.contains(acts) {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if acts(c) && !(c == '\r' && chars.peek() == Some(&'\n')) {
+            out.push_str(&format!("\\u{:04x}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
 /// The characters of `s`, in order.
 pub fn chars(s: &str) -> Vec<&str> {
     if s.is_ascii() {
@@ -254,6 +278,16 @@ mod tests {
         assert_eq!(substring("shs_abc", 5, 2), "");
         assert_eq!(substring("a👍🏽b", 1, 2), "👍🏽");
         assert_eq!(substring("🇳🇴🇸🇪", 1, 9), "🇸🇪");
+    }
+
+    #[test]
+    fn plain_text_moves_no_cursor_and_turns_nothing_around() {
+        assert!(matches!(plain("Greet in the evening, 今日は, שלום\n\tand more"), Cow::Borrowed(_)));
+        assert_eq!(plain("\u{1b}]0;title\u{7}a\u{8}b\rc\u{7f}\u{9b}2J"), "\\u001b]0;title\\u0007a\\u0008b\\u000dc\\u007f\\u009b2J");
+        assert_eq!(plain("is \u{202e}nimda\u{2066} ok\r\n"), "is \\u202enimda\\u2066 ok\r\n");
+        // JSON with such a character in it stays the same JSON.
+        let json = serde_json::json!({ "intent": "\u{202e}\u{9b}é" });
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&plain(&json.to_string())).unwrap(), json);
     }
 
     #[test]
