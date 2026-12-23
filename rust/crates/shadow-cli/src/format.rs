@@ -69,7 +69,7 @@ pub fn titles(look: &Look, sign: char, changes: &[Said]) -> Vec<String> {
     let title = |c: &Said| {
         let number = number_of(&c.intent).map(|n| format!(" {}", look.dim(n))).unwrap_or_default();
         let room = look.columns.map_or(usize::MAX, |c| c.saturating_sub(4 + width(&number)));
-        format!("  {}", look.signed(sign, &(cut(c.title(), room) + &number)))
+        format!("  {}", look.signed(sign, &(cut(&c.title(), room) + &number)))
     };
     let more = (changes.len() > shown).then(|| look.dim(&format!("    and {} more", changes.len() - shown)));
     changes[..shown].iter().map(title).chain(more).collect()

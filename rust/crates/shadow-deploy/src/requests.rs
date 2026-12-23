@@ -39,7 +39,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shadow_codebase::{BranchPtr, Change, Codebase, EditResult, Held, NsMap, Todo};
 use shadow_core::error::{DiagParts, ShadowError};
+use shadow_core::text::plain;
 use shadow_store::{ObjectStore, PARALLEL_READS};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 pub use crate::comments::{Comment, MAX_COMMENTS, MAX_TEXT, Verdict};
@@ -867,9 +869,9 @@ fn merged_as(n: u64, title: &str) -> String {
 }
 
 /// What a change says that it does, in a line: of one that merged a request, the request's title.
-pub fn title_of(intent: &str) -> &str {
+pub fn title_of(intent: &str) -> Cow<'_, str> {
     let line = intent.lines().next().unwrap_or_default().trim();
-    line.strip_prefix("merge request #").and_then(|t| t.split_once(": ")).map_or(line, |(_, title)| title)
+    plain(line.strip_prefix("merge request #").and_then(|t| t.split_once(": ")).map_or(line, |(_, title)| title))
 }
 
 /// The number of the merge request that a change merged, as people write it: `#2`.
@@ -929,7 +931,7 @@ pub fn review_text(v: &View) -> String {
         t.push(String::new());
         t.push(format!("Not mergeable yet: {b}"));
     }
-    t.join("\n")
+    plain(&t.join("\n")).into()
 }
 
 /// The names a request changes, as text: the code, then its tests (as the page shows them).

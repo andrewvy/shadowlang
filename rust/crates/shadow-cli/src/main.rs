@@ -1,5 +1,8 @@
 //! `shadow`, the command line. Every command takes --json for agents.
 
+#[macro_use]
+mod term;
+
 mod admin;
 mod approve;
 mod background;
@@ -19,7 +22,6 @@ mod saving;
 mod servers;
 mod standing;
 mod storecli;
-mod term;
 mod typed;
 mod vault;
 mod workspace;
@@ -1618,7 +1620,7 @@ async fn lint_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str, li
                 }
                 Err(e) => return Err(with_source(&source, file)(e)),
             };
-            let ro = RenderOpts { source: Some(&source), file: Some(file), color: std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none() };
+            let ro = RenderOpts { source: Some(&source), file: Some(file), color: stdout_color() };
             let tail = regex::Regex::new(r"\n\nFor more information[\s\S]*$").expect("a regex");
             let mut text: Vec<String> = denied.iter().map(|d| tail.replace(&render_all(d, &ro), "").to_string()).collect();
             if !warnings.is_empty() {
