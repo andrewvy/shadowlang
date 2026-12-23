@@ -40,6 +40,7 @@ use shadow_lang::core::{
     normalize_origin, origin_eff, subst_params,
 };
 use shadow_lang::diagnostics::close_matches;
+use shadow_lang::labels::may_be_err;
 use shadow_lang::print::Names;
 use shadow_runtime::eval::{BACKGROUND_FUEL, Runtime, RuntimeOptions};
 use shadow_runtime::handlers::{FrozenDefs, TestHandler, config_name_ok};
@@ -1530,7 +1531,8 @@ impl Environments {
             if shadow_runtime::schedule::is_schedule_key(route) {
                 blocked.extend(route_signature_problem(route, &sig_params(&t.sig)));
                 let secret = t.labels.as_ref().and_then(|l| l.ret).is_some_and(|l| l > Label::Personal);
-                if secret && matches!(&**ret, Type::Named { h, .. } if h == "Result") {
+                let type_def = |h: &str| self.cb.try_def(h).and_then(|d| if let Def::Type(t) = &*d { Some(t.clone()) } else { None });
+                if secret && may_be_err(ret, type_def) {
                     blocked.push(format!(
                         "{} runs again after an `Err`, and what it answers is labelled @Secret, so that would show something secret; if anyone may know what is decided there, say so with asPublic(value, \"reason\")",
                         called(route)

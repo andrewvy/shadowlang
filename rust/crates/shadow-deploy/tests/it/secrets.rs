@@ -51,7 +51,8 @@ async fn no_secret_decides_whether_a_schedule_runs_again() {
     live.edit(MEMBER).await;
     live.edit("fn night(): Result<Int, Text> @Secret { if member().apiKey == \"k\" { Err(\"no\") } else { Ok(1) } }").await;
     let why = "runs again after an `Err`, and what it answers is labelled @Secret, so that would show something secret; if anyone may know what is decided there, say so with asPublic(value, \"reason\")";
-    assert_eq!(live.blocked("live").await, [format!("schedule night (daily at 03:00 Europe/Paris) {why}")]);
+    let blocked = [format!("schedule night (daily at 03:00 Europe/Paris) {why}")];
+    assert_eq!(live.blocked("live").await, blocked);
 
     for fine in [
         "fn night(): Option<Int> @Secret { Text.toInt(member().apiKey) }",
@@ -61,4 +62,9 @@ async fn no_secret_decides_whether_a_schedule_runs_again() {
         live.edit(fine).await;
         assert_eq!(live.blocked("live").await, [""; 0], "{fine}");
     }
+
+    // Any `Err` counts. A type that an earlier version saved may have one of its own.
+    live.saved_before("type Outcome = Fine | Err").await;
+    live.edit("fn night(): Outcome @Secret { if member().apiKey == \"k\" { Outcome.Err } else { Outcome.Fine } }").await;
+    assert_eq!(live.blocked("live").await, blocked);
 }
