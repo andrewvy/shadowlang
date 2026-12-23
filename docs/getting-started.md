@@ -1353,13 +1353,13 @@ fn todos.addLimited(id: Text, title: Text): Response / {Db} {
 }
 ```
 
-`Table.atomic(f)` runs `f` as if nothing else were running. `f` sees the rows as they were at one moment, plus its own changes, and those go in together when it ends. If `f` fails, none of them do.
+`Table.atomic(f)` runs `f` as if nothing else were running. `f` sees the rows as they were at one moment, plus its own changes, and those go in together when it ends. If `f` fails or answers `Err`, none of them do, so it can answer `Err("no room")` after it has written something. Any other answer keeps the changes, `None` too. Something that has to stay although the answer is no, such as a count of failed tries, is written after the transaction.
 
 - **It may run more than once.** When another request changes what `f` read, `f` starts again on the rows as they are now. `Table.atomic` gives `Some` with its result, or `None` if that happened 20 times in a row.
 - **It only touches tables.** Nothing else can be taken back, so `Http.send`, `Db.put` or saving a file inside `f` is an error. Queue a job there instead (section 9, "Work outside requests"): it is queued only if the transaction goes in.
 - **Keep it short.** With SQLite, everyone else who writes to the tables or runs a `Table.atomic` waits until `f` ends. With Postgres they carry on, but the more rows `f` reads, the likelier it has to run again.
 
-A `Table.atomic` inside another is part of it. If the inner one fails and the outer one catches that, only the inner one's changes are taken back. What a function writes that runs later, such as the body of `Response.stream`, is not part of the transaction. The `db` library has `db.atomic`, which gives the result itself and fails instead of giving `None`.
+A `Table.atomic` inside another is part of it. If the inner one answers `Err`, or fails and the outer one catches that, only the inner one's changes are taken back. What a function writes that runs later, such as the body of `Response.stream`, is not part of the transaction. The `db` library has `db.atomic`, which gives the result itself and fails instead of giving `None`.
 
 Serve it and try it:
 
@@ -2732,7 +2732,7 @@ The checker follows labelled data and enforces a few rules:
   ```
 - **A router has no label**, whatever its routes answer. A layer around them sees the answers, so what `next` gives back counts as personal data there: log its status, not its body. What a guard lets through must be Public, or a record with the label on its field.
 - **Questions about personal data are Public.** Lengths and yes/no tests such as `Text.contains(m.email, "@work.example")` or `a == b` don't carry the `@Personal` label, so you can count, compare and branch freely.
-- **What a secret decides is secret** (`S0348`). Asked often enough, yes and no give a whole key away. So `m.apiKey == given` is secret itself, and so is what an `if`, a `match` or a `?` makes of it. While a secret decides, code may compute, but it can't log, touch a table or send a request. Whoever gives a key may know whether it is right, so say that where you check it:
+- **What a secret decides is secret** (`S0348`). Asked often enough, yes and no give a whole key away. So `m.apiKey == given` is secret itself, and so is what an `if`, a `match` or a `?` makes of it. While a secret decides, code may compute, but it can't log, touch a table or send a request. Nor can it decide whether a transaction or a job answers `Err`, since that takes writes back or has the job run again. Whoever gives a key may know whether it is right, so say that where you check it:
 
   ```shadow
   fn enter(m: Member, given: Text): Unit / {Log, Declassify} {

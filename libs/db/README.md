@@ -162,7 +162,7 @@ While the database makes an index, the version before goes on answering, and req
 
 ## Transactions
 
-[db.atomic] runs a function so that everything it does to tables goes in together or not at all, as if nothing else had run meanwhile. `Fail.fail` inside it takes everything back:
+[db.atomic] runs a function so that everything it does to tables goes in together or not at all, as if nothing else had run meanwhile. An answer of `Err` takes everything back, and so does `Fail.fail`:
 
 ```text
 match catch(fn() => db.atomic(fn() => {

@@ -94,7 +94,7 @@ fn tasks.list(_u: User, at: Path<InList>, page: Query<Page>): List<Task> / {Db} 
 
 fn tasks.get(_u: User, at: Path<TaskAt>): Option<Task> / {Db} { Table.get(tasks, at.value.id) }       // None answers 404
 
-// Reads and writes that belong together go in one transaction. None: it kept colliding with others.
+// Reads and writes that belong together go in one transaction. Err: nothing is written. None: it kept colliding with others.
 fn tasks.edit(u: User, at: Path<TaskAt>, body: Body<EditTask>): Result<Task, HttpError> / {Db} {
   let done = Table.atomic(fn() => {
     let old = Option.okOr(Table.get(tasks, at.value.id), HttpError.notFound("no such task"))?;

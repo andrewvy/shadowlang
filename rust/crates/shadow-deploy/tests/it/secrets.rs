@@ -1,4 +1,5 @@
-//! No route answers with secret data, however its handler came to be one.
+//! No route answers with secret data, however its handler came to be one, and none decides whether
+//! a schedule runs again.
 
 use crate::live::Live;
 
@@ -42,4 +43,22 @@ fn again(m: Member, req: Request): Member { m }";
 fn again(m: Member, req: Request): Response { Response.json(200, m.id) }";
     assert_eq!(live.edit(told).await, [""; 0]);
     assert_eq!(live.blocked("live").await, [""; 0]);
+}
+
+#[tokio::test]
+async fn no_secret_decides_whether_a_schedule_runs_again() {
+    let mut live = Live::new(&[("SCHEDULE night daily at 03:00 Europe/Paris", "night")]).await;
+    live.edit(MEMBER).await;
+    live.edit("fn night(): Result<Int, Text> @Secret { if member().apiKey == \"k\" { Err(\"no\") } else { Ok(1) } }").await;
+    let why = "runs again after an `Err`, and what it answers is labelled @Secret, so that would show something secret; if anyone may know what is decided there, say so with asPublic(value, \"reason\")";
+    assert_eq!(live.blocked("live").await, [format!("schedule night (daily at 03:00 Europe/Paris) {why}")]);
+
+    for fine in [
+        "fn night(): Option<Int> @Secret { Text.toInt(member().apiKey) }",
+        "fn night(): Result<Int, Text> / {Declassify} { if asPublic(member().apiKey == \"k\", \"which key it is\") { Err(\"no\") } else { Ok(1) } }",
+        "fn night(): Result<Member, Text> { Ok(member()) }",
+    ] {
+        live.edit(fine).await;
+        assert_eq!(live.blocked("live").await, [""; 0], "{fine}");
+    }
 }

@@ -1050,6 +1050,47 @@ fn go(u: User): Option<Unit> { if u.pin == "1" { Some(()) } else { None } }
 === a failure because of a secret: S0348 | `Fail.fail`
 fn go(u: User): Int @Secret / {Fail<Text>} { if u.pin == "1" { Fail.fail("one") } else { 1 } }
 
+=== whether a transaction stays: S0348 | a secret decides whether what `Table.atomic` did stays | an `Err` takes it all back | in a field that has the label
+table tries: Table<Text, Int>
+fn go(u: User): Option<Result<Int, Text>> @Secret / {Db} { Table.atomic(fn() => { Table.put(tries, "x", 1); if u.pin == "1" { Ok(1) } else { Err("no") } }) }
+
+=== an early return in a transaction: S0348 | a secret decides whether what `Table.attempt` did stays
+table tries: Table<Text, Int>
+fn right(t: Text): Result<Int, Text> { if t == "1" { Ok(1) } else { Err("no") } }
+fn go(u: User): Result<Result<Int, Text>, Json> @Secret / {Db} { Table.attempt(fn() => { Table.put(tries, "x", 1); let n = right(u.pin)?; Ok(n) }) }
+
+=== a secret that comes with `Ok`: S0348 | a secret decides whether what `Table.atomic` did stays
+fn go(u: User): Option<Result<Text, Text>> @Secret / {Db} { Table.atomic(fn() => Ok(u.pin)) }
+
+=== a transaction that is given to another function: S0348 | a secret decides whether what `tx` did stays
+table tries: Table<Text, Int>
+fn tx<a, e>(f: fn() -> a / {Db, e}): Option<a> / {Db, e} { Table.atomic(f) }
+fn go(u: User): Option<Result<Int, Text>> @Secret / {Db} { tx(fn() => { Table.put(tries, "x", 1); if u.pin == "1" { Ok(1) } else { Err("no") } }) }
+
+=== a transaction that is passed on twice: S0348 | a secret decides whether what `outer` did stays
+fn tx<a, e>(f: fn() -> a / {Db, e}): Option<a> / {Db, e} { Table.atomic(f) }
+fn outer<a, e>(f: fn() -> a / {Db, e}): Option<a> / {Db, e} { let t = f; tx(t) }
+fn go(u: User): Option<Result<Text, Text>> @Secret / {Db} { let f = fn() => Ok(u.pin); outer(f) }
+
+=== a transaction around what another function gets: S0348 | secret data passed to `tx`, which decides by what its parameter 1 gives back what it does
+table tries: Table<Text, Int>
+fn tx<a, e>(f: fn() -> a / {Db, e}): Option<a> / {Db, e} { Table.atomic(fn() => { Table.put(tries, "x", 1); f() }) }
+fn go(u: User): Option<Result<Text, Text>> @Secret / {Db} { tx(fn() => Ok(u.pin)) }
+
+=== a transaction that a parameter decides: S0348 | secret data passed to `check`, which decides by its parameter 2 what it does
+table tries: Table<Text, Int>
+fn check(given: Text, key: Text): Option<Result<Int, Text>> / {Db} { Table.atomic(fn() => { Table.put(tries, "x", 1); if given == key { Ok(1) } else { Err("no") } }) }
+fn go(u: User): Option<Result<Int, Text>> @Secret / {Db} { check("1", u.pin) }
+
+=== a function for a transaction in a record: S0348 | whether what `run` did stays
+type Step = { does: fn() -> Result<Text, Text> / {Db}, n: Int }
+fn run(s: Step): Option<Result<Text, Text>> / {Db} { Table.atomic(s.does) }
+fn go(u: User): Option<Result<Text, Text>> @Secret / {Db} { run(Step { does: fn() => Ok(u.pin), n: 1 }) }
+
+=== whether a job runs again: S0348 | a secret decides whether `Jobs.enqueue` runs the job again | it runs again after an `Err`
+fn job(u: User): Result<Int, Text> @Secret / {Log} { Log.info("it ran"); if u.pin == "1" { Ok(1) } else { Err("no") } }
+fn go(u: User): Unit / {Jobs, Log} { Jobs.enqueue(job, u) }
+
 === a handler that resumes because of a secret: S0348 | a secret decides whether a handler resumes
 effect Ask { fn ask(): Unit }
 fn go(u: User): Unit / {Log} { handle { Ask.ask(); Log.info("went on") } with Ask { ask() => if u.pin == "1" { resume(()) } else { () } } }
