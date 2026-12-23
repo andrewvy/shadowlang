@@ -209,7 +209,7 @@ pub fn comment_lines(text: &str, indent: &str) -> String {
 
 /// A printed definition with its doc above it and each member's doc above the member's line.
 /// Members are found by how the printer writes them: `  name: Type`, `  | Name(..)`, `  fn name(`,
-/// and a field with attributes as `  #[..] name: Type`, or with those on a line of their own.
+/// and one with attributes as `  #[..] name: Type`, or with those on a line of their own.
 pub fn with_docs(printed: &str, doc: &str, members: &IndexMap<String, String>) -> String {
     above_lines(printed, doc, members).0
 }
@@ -274,7 +274,7 @@ fn above_lines<'a>(printed: &str, doc: &str, members: &'a IndexMap<String, Strin
         } else if !indent.is_empty() && !is_fn {
             let mut name = t.strip_prefix("| ").or_else(|| t.strip_prefix("fn ")).unwrap_or(t);
             let mut text;
-            if let Some(attributes) = t.strip_prefix("#[") {
+            if let Some(attributes) = name.strip_prefix("#[") {
                 text = attributes.to_string();
                 let mut below = lines.clone();
                 while after_attributes(&text).trim().is_empty()
@@ -414,6 +414,10 @@ mod tests {
         assert_eq!(with_docs("type Box = {\n  w: Int,\n  h: Int\n}", "", &m), "type Box = {\n  /// Width.\n  w: Int,\n  h: Int\n}");
         assert_eq!(with_docs("type Box = {\n  #[was(\"]\")] w: Int\n}", "", &m), "type Box = {\n  /// Width.\n  #[was(\"]\")] w: Int\n}");
         assert_eq!(with_docs("type Box = {\n  #[was(\"x\")]\n  w: Int\n}", "", &m), "type Box = {\n  /// Width.\n  #[was(\"x\")]\n  w: Int\n}");
+        assert_eq!(
+            with_docs("type Shape =\n  | Square(Int)\n  | #[was(\"Square\")] Circle(Int)", "", &m),
+            "type Shape =\n  | Square(Int)\n  /// A round one.\n  | #[was(\"Square\")] Circle(Int)"
+        );
         let all = with_all_docs("type Box = {\n  w: Int\n}", "A box.", &m);
         assert!(all.starts_with("/// A box.\ntype Box = {\n  /// Width.\n  w: Int\n}\n/// `") && all.contains("`, which it doesn't have: "), "{all}");
     }

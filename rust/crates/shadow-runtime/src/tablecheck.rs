@@ -2,7 +2,7 @@
 //! served read every row an environment holds?
 
 use crate::eval::Defs;
-use crate::grown::{Rename, Renamed, grown_edges, renamed, renames_missing};
+use crate::grown::{Find, Member, Renamed, Way, between, grown_edges, new_values, renamed, renames_missing, unsaid_constructors};
 use crate::handlers::FrozenDefs;
 use crate::rules::{Is, OnDelete, Rule, To, listed, rules_of};
 use crate::tables::{Edge, find_path, row_tag, table_edges_in};
@@ -10,7 +10,7 @@ use crate::turns::Turns;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use shadow_codebase::{Codebase, NsMap, TableNames, libs_of};
-use shadow_core::ast::{Def, TableDef, Type};
+use shadow_core::ast::{Def, TableDef, Type, plain_name};
 use shadow_core::error::ShadowError;
 use shadow_core::short_hash;
 use shadow_lang::core::{direct_deps, sql_name};
@@ -50,6 +50,9 @@ pub struct TableEvidence {
     /// The version served now could not read rows the new version writes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub one_way: Option<bool>,
+    /// If that is only so for rows with one of these constructors, which are new.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub nothing_for: Vec<String>,
     /// Fields of the new version's row that the one served now has none of, and those that have
     /// another type in it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -60,9 +63,13 @@ pub struct TableEvidence {
     /// for as long as the environment can go back.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub drops: Vec<String>,
-    /// Fields that have another name in the new version, at any depth.
+    /// Fields and constructors that have another name in the new version, at any depth.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub renamed: Vec<Renamed>,
+    /// The constructors that a value of a row can have since the new version, each with the field
+    /// it is in: `state.Late`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub new_values: Vec<String>,
     /// The version served now doesn't use this table, and the database has it from before: the
     /// new version finds the rows it held then.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -209,7 +216,7 @@ pub async fn deletes_go_on(cb: &mut Codebase, ns: &NsMap) -> Result<GoesOn> {
 }
 
 /// The tables whose rows have another shape in the new version, and whether that is one way: the
-/// served version could not read the new ones back (no `down` path). For what a version is, see
+/// served version could not read all the new ones back. For what a version is, see
 /// [`check_tables`].
 pub async fn moved_tables(cb: &mut Codebase, before: &[String], after: &[String]) -> Result<Vec<(String, bool)>> {
     if before.is_empty() {
@@ -230,9 +237,14 @@ pub async fn moved_tables(cb: &mut Codebase, before: &[String], after: &[String]
         let mut edges = table_edges_in(&cb.store, &list[0].1).await;
         edges.extend(table_edges_in(&cb.store, &was.1).await);
         edges.extend(grown_in(cb, &edges, &was.1.row, &list[0].1.row).await?);
-        out.push((name.clone(), find_path(&edges, &from, &to).is_none()));
+        out.push((name.clone(), !all_go(&edges, &from, &to)));
     }
     Ok(out) // already sorted: BTreeMap order is the same as JavaScript's sort for table names
+}
+
+/// Whether edges lead from one shape to another for every row, whatever is in it.
+fn all_go(edges: &[Edge], from: &str, to: &str) -> bool {
+    find_path(edges, from, to).is_some_and(|way| way.iter().filter_map(|e| Way::read(&e.fn_)).all(|w| w.stops_at().is_empty()))
 }
 
 /// Where an environment's SQL engine says what its tables hold.
@@ -357,7 +369,8 @@ impl Draft {
 const START_EMPTY: &str = "start with an empty database: `shadow dev --empty`";
 
 /// Check that the version about to be served can read every row this environment holds.
-/// Rollback refuses one-way changes outright; promote needs `one_way` acknowledged. A version is
+/// Rollback refuses a version that has no way back to it; promote needs `one_way` acknowledged for
+/// one that leaves none, or none for some rows. A version is
 /// its entry points with its [`Codebase::with_named_tables`]. `name_of` says what a type is called,
 /// and what a definition of the new version is.
 ///
@@ -478,10 +491,12 @@ pub async fn check_tables(
             served_name: None,
             shapes: shapes.clone(),
             one_way: None,
+            nothing_for: vec![],
             adds: vec![],
             changes: vec![],
             drops: vec![],
             renamed: vec![],
+            new_values: vec![],
             back: (was.is_none() && held(made)).then_some(true),
             rules: rule_changes(known(rules_of(list.first())), known(rules_of(old.get(made).and_then(|l| l.first()))), names),
         };
@@ -497,9 +512,12 @@ pub async fn check_tables(
             }));
         }
         if let Some(w) = &was {
-            ev.renamed = renamed(&find_path(&edges, &row_tag(&w.row), &tag).unwrap_or_default());
-            // `lines.sku` is another name in `lines`, and says what changed there.
-            let told = |f: &String| ev.renamed.iter().any(|r| [&r.was, &r.now].iter().any(|n| n.split('.').next() == Some(f)));
+            let way = find_path(&edges, &row_tag(&w.row), &tag).unwrap_or_default();
+            ev.renamed = renamed(&way);
+            ev.new_values = if let [one] = &way[..] { new_values(one) } else { vec![] };
+            // `lines.sku` is another name in `lines`, and says what changed there. So does a new value.
+            let names: Vec<&String> = ev.renamed.iter().flat_map(|r| [&r.was, &r.now]).chain(&ev.new_values).collect();
+            let told = |f: &String| names.iter().any(|n| n.split('.').next() == Some(f));
             ev.adds = not_in(&has, &had).map(|(f, _)| f.clone()).filter(|f| !told(f)).collect();
             ev.changes = retyped(&had, &has).map(|(f, ..)| f.clone()).filter(|f| !told(f)).collect();
             ev.drops = not_in(&had, &has).map(|(f, _)| f.clone()).filter(|f| !told(f)).collect();
@@ -526,7 +544,7 @@ pub async fn check_tables(
             let rn0 = rn.clone().unwrap_or_else(|| "Row".into());
             let base = rn0.rsplit('.').next().unwrap_or(&rn0).to_string();
             let (v1, f) = (format!("{base}V1"), lower(&base));
-            let free = free_if(cb, &Type::Named { h: s.clone(), args: None }, &d.row);
+            let free = free_if(&|h| cb.try_def(h), &Type::Named { h: s.clone(), args: None }, &d.row);
             let write = format!(
                 "name the earlier type (`shadow rename '{}' {v1}`), write functions from {v1} to {base} and back, and declare them in the table: `from {v1} up {f}FromV1 down {f}ToV1`",
                 short_hash(s)
@@ -555,10 +573,11 @@ pub async fn check_tables(
         }
         if ways.contains(made) {
             ev.one_way = Some(true);
+            let back = was.as_ref().and_then(|w| find_path(&edges, &tag, &row_tag(&w.row))).unwrap_or_default();
+            ev.nothing_for = back.iter().filter_map(|e| Way::read(&e.fn_)).flat_map(|w| w.stops_at()).collect();
             if !one_way && !unreadable {
-                blocked.push(format!(
-                    "table {name}: the version served now can't read the rows that this one writes, so there would be no way back. Write a `down` migration for it, or promote it with `--one-way`"
-                ));
+                let new = was.as_ref().map(|w| unsaid_constructors(&|h| cb.try_def(h), &w.row, &d.row)).unwrap_or_default();
+                blocked.push(format!("table {name}: {}, or promote it with `--one-way`", no_way_back(&new, &d.row, cb)));
             }
         }
         tables.push(ev);
@@ -616,40 +635,62 @@ async fn behind(
     ))
 }
 
-/// What would have to be otherwise about a new row type for the rows of an old one to need no
-/// migration, at the start of what to do: `with `due` as an `Option`, the rows need none; otherwise `.
-fn free_if(cb: &Codebase, old: &Type, new: &Type) -> String {
-    let find = |h: &str| cb.try_def(h);
-    let renames = renames_missing(&find, old, new);
+/// What a new row type would have to say, or have otherwise, for the rows of an old one to need no
+/// migration, at the start of what to do:
+/// ``with `#[default(0)]` before `rank` (or as an `Option`), the rows need none; otherwise ``.
+pub fn free_if(find: Find, old: &Type, new: &Type) -> String {
+    let renames = renames_missing(find, old, new);
     if !renames.is_empty() {
-        return rename_hint(&renames);
+        let said = renames.iter().map(|r| {
+            let (now, was) = (&r.now.name, &r.was);
+            format!("if `{now}` in `{}` is what `{was}` was, write `#[was({was:?})] {now}`", r.now.type_)
+        });
+        return format!("{}, and the rows move without a migration; otherwise ", said.collect::<Vec<_>>().join(", and "));
     }
-    let (had, has) = (fields(cb, old), fields(cb, new));
-    if had.is_empty() || has.is_empty() {
-        return String::new();
+    let Some(b) = between(find, old, new) else { return String::new() };
+    let place = |m: &Member| place(m, find, new);
+    let (defaults, options): (Vec<_>, Vec<_>) = b.unsaid.iter().partition(|(_, example)| example.is_some());
+    let mut ways: Vec<String> = defaults.iter().map(|(m, x)| format!("`#[default({})]` before {}", x.as_deref().unwrap_or(".."), place(m))).collect();
+    if let Some(last) = ways.last_mut() {
+        last.push_str(if defaults.len() == 1 { " (or as an `Option`)" } else { " (or as `Option`s)" });
     }
-    let way = |fields: Vec<&String>, one: &str, several: &str| {
-        let fields: Vec<String> = fields.into_iter().cloned().collect();
-        (!fields.is_empty()).then(|| format!("{} {}", listed(&fields, "`"), if fields.len() == 1 { one } else { several }))
+    let all = |of: Vec<&Member>, one: &str, several: &str| {
+        let of: Vec<String> = of.into_iter().map(place).collect();
+        (!of.is_empty()).then(|| format!("{} {}", listed(&of, ""), if of.len() == 1 { one } else { several }))
     };
-    let new_ones = not_in(&has, &had).filter(|(_, t)| !matches!(t, Type::Option { .. })).map(|(f, _)| f).collect();
-    let gone = not_in(&had, &has).map(|(f, _)| f).collect();
-    let other = retyped(&had, &has).filter(|(_, t, u)| grown_edges(&find, t, u).is_none()).map(|(f, ..)| f).collect();
-    let ways = [way(new_ones, "as an `Option`", "as `Option`s"), way(gone, "kept", "kept"), way(other, "as it was", "as they were")];
-    let ways: Vec<String> = ways.into_iter().flatten().collect();
+    ways.extend(all(options.iter().map(|(m, _)| m).collect(), "as an `Option`", "as `Option`s"));
+    ways.extend(b.gone.iter().map(|m| format!("`#[was({:?})]` before the constructor of `{}` that takes its place", m.name, m.type_)));
+    ways.extend(all(b.dropped.iter().collect(), "kept", "kept"));
+    ways.extend(all(b.other.iter().collect(), "as it was", "as they were"));
     if ways.is_empty() { String::new() } else { format!("with {}, the rows need none; otherwise ", listed(&ways, "")) }
+}
+
+/// Where a member of a type is, for who knows the type of the rows.
+fn place(m: &Member, find: Find, row: &Type) -> String {
+    let of_row = matches!(row, Type::Named { h, .. } if find(h).is_some_and(|d| d.as_type().is_some_and(|t| plain_name(&t.name) == m.type_)));
+    if of_row { format!("`{}`", m.name) } else { format!("`{}` in `{}`", m.name, m.type_) }
+}
+
+/// Why there is no way back from a version, and what would make one. `new` are the constructors
+/// that the one before has nothing for, if that is all.
+fn no_way_back(new: &[(Member, Option<String>)], row: &Type, cb: &Codebase) -> String {
+    let find = |h: &str| cb.try_def(h);
+    let names: Vec<String> = new.iter().map(|(m, _)| place(m, &find, row)).collect();
+    let says: Vec<String> = new.iter().filter_map(|(m, like)| Some(format!("`#[was({:?})] {}`", like.as_ref()?, m.name))).collect();
+    if names.is_empty() || says.len() < names.len() {
+        return "the version served now can't read the rows that this one writes, so there would be no way back. Write a `down` migration for it".into();
+    }
+    let it = if names.len() == 1 { "it" } else { "one of them" };
+    format!(
+        "the version served now has nothing for {}, so there would be no way back once a row has {it}. Say what it reads instead, as in {}",
+        listed(&names, ""),
+        says[0]
+    )
 }
 
 fn upper(s: &str) -> String {
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
-}
-
-/// What to write if fields of a new row type are ones of the old type under another name.
-pub fn rename_hint(missing: &[Rename]) -> String {
-    let said: Vec<String> =
-        missing.iter().map(|r| format!("if `{}` in `{}` is what `{}` was, write `#[was({:?})] {}`", r.now, r.type_, r.was, r.was, r.now)).collect();
-    if said.is_empty() { String::new() } else { format!("{}, and the rows move without a migration; otherwise ", said.join(", and ")) }
 }
 
 /// The key type's name, its `t` tag ("Int" or "Text").

@@ -518,6 +518,9 @@ impl Names for WrittenNames<'_, '_> {
     fn written(&self, name: &str) -> String {
         self.short(name)
     }
+    fn declared(&self, h: &str) -> Option<Arc<TypeDef>> {
+        self.ctx.cb.type_def(h)
+    }
     fn reader(&self) -> Option<&dyn NameCtx> {
         Some(&self.ctx)
     }

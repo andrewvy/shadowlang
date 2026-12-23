@@ -319,6 +319,7 @@ impl Codebase {
             asset: Some(meta),
             signal: None,
             was: None,
+            defaults: None,
         })
     }
 }
@@ -731,7 +732,7 @@ impl Retype<'_, '_> {
         }
         let def = Def::Type(nd.into());
         let nh = def_hash(&def);
-        cb.put_def(&nh, StoredDef::One { v: 1, def });
+        cb.put_def(&nh, StoredDef::One { v: def.form(), def });
         self.moved.insert(n.to_string(), nh);
         Ok(())
     }
@@ -1310,7 +1311,7 @@ impl Codebase {
                         h = def_hash(&def);
                     }
                 }
-                self.put_def(&h, StoredDef::One { v: 1, def });
+                self.put_def(&h, StoredDef::One { v: def.form(), def });
                 batch_types.insert(d.name().to_string(), h);
             }
             // What isn't loaded is taken to fit, or to be new, so all types are.

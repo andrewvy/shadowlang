@@ -112,7 +112,7 @@ fn show(v: &Value) -> String {
     fields(v).into_iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ")
 }
 
-fn words(v: &Value) -> &str {
+pub fn words(v: &Value) -> &str {
     let Value::Text(t) = v else { panic!("{v:?}") };
     t
 }
@@ -668,5 +668,162 @@ async fn other_labels_need_no_migration_and_move_no_row() {
         assert_eq!(e.serve(2).len(), 1);
         assert_eq!(e.serve(3).iter().map(|s| s.restored).sum::<usize>(), 1);
         assert_eq!(show_text(&e.call(3, "title", &["a"])), "Title a");
+    }
+}
+
+/// An app with jobs of this type and these states, in versions that say themselves what is new.
+fn jobs(state: &str, fields: &str, given: &str) -> String {
+    format!(
+        r#"
+type State = {state}
+type Note = {{ text: Text }}
+type Job = {{ hits: Int, state: State{fields} }}
+table jobs: Table<Text, Job>
+fn add(k: Text): Unit / {{Db}} {{ Table.put(jobs, k, Job {{ hits: 0, state: Open{given} }}) }}
+fn change(k: Text, f: fn(Job) -> Job): Option<Job> / {{Db}} {{ Table.update(jobs, k, fn(j: Option<Job>) => Option.map(j, f)) }}
+fn hit(k: Text): Option<Job> / {{Db}} {{ change(k, fn(j) => Job {{ ..j, hits: j.hits + 1 }}) }}
+fn finish(k: Text): Option<Job> / {{Db}} {{ change(k, fn(j) => Job {{ ..j, state: Done }}) }}
+fn get(k: Text): Text / {{Db}} {{ Json.encode(Table.get(jobs, k)) }}
+"#
+    )
+}
+
+impl Env {
+    fn jobs(db: (String, Option<tempfile::TempDir>), versions: &[String]) -> Env {
+        let mut e = Env::new(db, &versions[0]);
+        for src in &versions[1..] {
+            edit(&e.fx.defs, src, vec![]);
+            e.versions.push(ns(&e.fx.defs));
+        }
+        e.serve(1);
+        for k in ["a", "b", "c"] {
+            e.call(1, "add", &[k]);
+        }
+        e
+    }
+
+    fn job(&self, v: usize, k: &str) -> String {
+        words(&self.call(v, "get", &[k])).to_string()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_field_with_a_default_needs_no_migration() {
+    let first = jobs("Open | Done", "", "");
+    let fields = r#", #[default(1)] weight: Int, #[default([Note { text: "new" }])] notes: List<Note>, #[default(Some("-"))] by: Option<Text>"#;
+    let second = jobs("Open | Done", fields, r#", weight: 7, notes: [], by: None"#)
+        + r#"fn weigh(k: Text): Option<Job> / {Db} { change(k, fn(j) => Job { ..j, weight: 5, by: None }) }"#;
+    for db in databases() {
+        let e = Env::jobs(db, &[first.clone(), second.clone()]);
+        assert_eq!(counts(&e.serve(2)), [(3, 0, 0)]);
+        assert_eq!(e.job(2, "a"), r#"{"by":"-","hits":0,"notes":[{"text":"new"}],"state":"Open","weight":1}"#);
+        e.call(2, "weigh", &["b"]);
+        e.call(2, "add", &["d"]);
+        // Code that still runs on the first version reads and writes the same rows.
+        e.call(1, "hit", &["b"]);
+        e.call(1, "add", &["e"]);
+        assert_eq!(e.job(2, "b"), r#"{"by":null,"hits":1,"notes":[{"text":"new"}],"state":"Open","weight":5}"#);
+        assert_eq!(e.job(2, "e"), e.job(2, "a"), "a row of the first version's code");
+
+        // Back: what is still the default needs no keeping.
+        assert_eq!(counts(&e.serve(1)), [(5, 2, 0)]);
+        assert_eq!(e.job(1, "b"), r#"{"hits":1,"state":"Open"}"#);
+        e.call(1, "finish", &["b"]);
+        assert_eq!(counts(&e.serve(2)), [(5, 0, 2)]);
+        assert_eq!(e.job(2, "b"), r#"{"by":null,"hits":1,"notes":[{"text":"new"}],"state":"Done","weight":5}"#);
+        assert_eq!(e.job(2, "d"), r#"{"by":null,"hits":0,"notes":[],"state":"Open","weight":7}"#);
+        assert_eq!(e.kept(), 0);
+    }
+}
+
+/// Which table `jobs` is, to the database: another one after its rows were copied.
+fn which(e: &Env) -> Vec<Vec<SqlValue>> {
+    rows(
+        &mut e.fx.peek(),
+        match e.fx.engine() {
+            "postgres" => "SELECT CAST(CAST('jobs' AS regclass) AS oid) || '' AS n",
+            _ => "SELECT CAST(rootpage AS TEXT) AS n FROM sqlite_master WHERE name = 'jobs'",
+        },
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_constructor_needs_no_migration() {
+    let late = r#"fn late(k: Text): Option<Job> / {Db} { change(k, fn(j) => Job { ..j, state: Late }) }"#;
+    let versions = [
+        jobs("Open | Done", "", ""),
+        jobs(r#"Open | #[was("Open")] Late | Done"#, "", "") + late,
+        // `Late` is gone again, and `Done` has another name.
+        jobs(r#"#[was("Late")] Open | #[was("Done")] Closed"#, "", "").replace("state: Done", "state: Closed")
+            + "fn late(k: Text): Option<Job> / {Db} { hit(k) }",
+    ];
+    for db in databases() {
+        let e = Env::jobs(db, &versions);
+        let at_first = which(&e);
+        assert_eq!(counts(&e.serve(2)), [(3, 0, 0)]);
+        assert_eq!(which(&e), at_first, "no row changes, so they stay where they are");
+        e.call(2, "late", &["a"]);
+        e.call(2, "late", &["b"]);
+        // To the code of the first version it is what its type says, and stays what it is.
+        assert_eq!(e.job(1, "a"), r#"{"hits":0,"state":"Open"}"#);
+        e.call(1, "hit", &["a"]);
+        assert_eq!(e.job(2, "a"), r#"{"hits":1,"state":"Late"}"#);
+
+        assert_eq!(counts(&e.serve(1)), [(3, 2, 0)]);
+        assert_eq!(e.job(1, "a"), r#"{"hits":1,"state":"Open"}"#);
+        e.call(1, "finish", &["b"]);
+        assert_eq!(counts(&e.serve(2)), [(3, 0, 1)]);
+        assert_eq!(e.job(2, "a"), r#"{"hits":1,"state":"Late"}"#);
+        assert_eq!(e.job(2, "b"), r#"{"hits":0,"state":"Done"}"#, "changed since");
+
+        assert_eq!(counts(&e.serve(3)), [(3, 1, 0)]);
+        assert_eq!((e.job(3, "a"), e.job(3, "b")), (r#"{"hits":1,"state":"Open"}"#.into(), r#"{"hits":0,"state":"Closed"}"#.into()));
+        e.call(3, "finish", &["c"]);
+        assert_eq!(counts(&e.serve(2)), [(3, 0, 1)]);
+        assert_eq!(e.job(2, "a"), r#"{"hits":1,"state":"Late"}"#);
+        assert_eq!(e.job(2, "c"), r#"{"hits":0,"state":"Done"}"#);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_new_constructor_takes_is_kept_for_it() {
+    // A column of names becomes one of JSON.
+    let versions = [
+        jobs("Open | Done", "", ""),
+        jobs(r#"Open | #[was("Open")] Blocked(Note) | Done"#, "", "")
+            + r#"fn block(k: Text): Option<Job> / {Db} { change(k, fn(j) => Job { ..j, state: Blocked(Note { text: k }) }) }"#,
+    ];
+    for db in databases() {
+        let e = Env::jobs(db, &versions);
+        assert_eq!(counts(&e.serve(2)), [(3, 0, 0)]);
+        e.call(2, "block", &["a"]);
+        let blocked = r#"{"hits":0,"state":{"tag":"Blocked","values":[{"text":"a"}]}}"#;
+        assert_eq!(e.job(2, "a"), blocked);
+        assert_eq!(counts(&e.serve(1)), [(3, 1, 0)]);
+        assert_eq!(e.job(1, "a"), r#"{"hits":0,"state":"Open"}"#);
+        assert_eq!(counts(&e.serve(2)), [(3, 0, 1)]);
+        assert_eq!(e.job(2, "a"), blocked);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_constructor_that_says_nothing_stops_the_way_back_of_its_rows_only() {
+    let late = r#"fn late(k: Text): Option<Job> / {Db} { change(k, fn(j) => Job { ..j, state: Late }) }"#;
+    let versions = [jobs("Open | Done", "", ""), jobs("Open | Late | Done", "", "") + late];
+    for db in databases() {
+        let e = Env::jobs(db, &versions);
+        for v in [2, 1, 2] {
+            assert_eq!(counts(&e.serve(v)), [(3, 0, 0)]);
+        }
+        e.call(2, "late", &["b"]);
+        assert_eq!(e.job(1, "a"), r#"{"hits":0,"state":"Open"}"#);
+        let entries: IndexMap<String, String> = e.versions[0].iter().map(|(n, h)| (n.clone(), h.clone())).collect();
+        let failed = e.fx.tables.prepare(&entries, "v1", &["v2".into()], &[]).unwrap_err();
+        let why = "a row has `Late`, and the version that it goes to has nothing for that";
+        assert_eq!(failed.message(), format!("table jobs: migrating the row with key \"b\" failed: {why}"));
+        assert_eq!(shadow_db::told(&failed), Some(format!("table jobs: {why}")), "without its key");
+        assert_eq!(e.job(2, "b"), r#"{"hits":0,"state":"Late"}"#);
+        e.call(2, "finish", &["b"]);
+        assert_eq!(counts(&e.serve(1)), [(3, 0, 0)]);
     }
 }

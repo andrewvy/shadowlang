@@ -1,5 +1,5 @@
-//! Rows whose type only got more optional fields, other names for its fields, or other labels,
-//! move without a migration written for them.
+//! Rows whose type only got more fields or constructors, other names for them, or other labels, move
+//! without a migration written for them.
 //!
 //! `type Task = { title: Text }` that becomes `type Task = { title: Text, due: Option<Text> }`
 //! has one way up, with `None` for `due`, and one way down, without it. So such a pair of shapes
@@ -9,136 +9,356 @@
 //!
 //!   +{"add":["due"]}                          up: due is None
 //!   -{"add":["due"]}                          down: no due
+//!   +{"fill":{"priority":0}}                  up: priority is 0, the default that its type gives it
 //!   +{"in":{"lines":{"add":["note"]}}}        up: every row's lines get a note
 //!   +{"was":{"code":"sku"}}                   up: what was `sku` is `code`
 //!   -{"was":{"code":"sku"}}                   down: it is `sku` again
+//!   +{"in":{"state":{"to":{"Doing":"Busy"}}}} up: `Doing` is gone, and is `Busy` now
+//!   -{"in":{"state":{"back":{"Late":"Open"}}}} down: `Late` is new, and was `Open` before
+//!   -{"in":{"state":{"none":["Late"]}}}       down: nothing says what it was, so no row that has it
+//!                                             can go
 //!   +{}                                       up: only labels changed, so the rows stay as they are
 //!
-//! That a field has another name now, its type says: `#[was("sku")] code: Text`. A type with a
-//! field less, a field of another type, or a new field that isn't optional has no such edges: what
-//! to do with those is the app's to say.
+//! All of it the new type says: `#[was("sku")] code: Text`, `#[default(0)] priority: Int`,
+//! `#[was("Open")] Late`. A type with a field less, a field of another type, a new field that is
+//! neither optional nor has a default, or a constructor less that no other one was has no such
+//! edges: what to do with those is the app's to say.
 
 use crate::tables::{Edge, row_tag};
-use crate::value::{Str, Value};
+use crate::value::{CtorVal, Str, Value, from_json};
 use serde::{Deserialize, Serialize};
+use serde_json::Value as Json;
 use shadow_core::ast::{Def, Type, TypeDef, plain_name};
 use shadow_lang::core::same_type;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use shadow_lang::defaults;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 /// What a value's type got.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 struct Grown {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// The new fields that are `None` in a row from before.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     add: Vec<String>,
+    /// Those that have a default, with it.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    fill: BTreeMap<String, Given>,
     /// The fields with another name, each with the one it had.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     was: BTreeMap<String, String>,
-    /// The fields with values whose type got something itself, by the names they have now.
-    #[serde(default, rename = "in", skip_serializing_if = "BTreeMap::is_empty")]
+    /// The constructors that are gone, each with the one that its values have now.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    to: BTreeMap<String, String>,
+    /// The new constructors, each with the one that its values have in the type before.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    back: BTreeMap<String, String>,
+    /// Those of them whose arguments that one has no room for.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    bare: BTreeSet<String>,
+    /// The new constructors that have none in the type before.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    none: BTreeSet<String>,
+    /// The fields with values whose type got something itself, by the names they have now, and the
+    /// arguments of constructors that did: `Paid.0`.
+    #[serde(rename = "in", skip_serializing_if = "BTreeMap::is_empty")]
     within: BTreeMap<String, Grown>,
 }
 
+/// A default, as its type has it and as the value that it is.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(try_from = "Json", into = "Json")]
+struct Given(Json, Value);
+
+impl TryFrom<Json> for Given {
+    type Error = String;
+    fn try_from(j: Json) -> Result<Given, String> {
+        let v = from_json(&j)?;
+        Ok(Given(j, v))
+    }
+}
+
+impl From<Given> for Json {
+    fn from(g: Given) -> Json {
+        g.0
+    }
+}
+
+impl PartialEq for Given {
+    fn eq(&self, other: &Given) -> bool {
+        self.0 == other.0
+    }
+}
+
 impl Grown {
-    /// The fields with another name at any depth, each as (what it was, what it is).
-    fn renamed(&self, was: &str, now: &str, out: &mut Vec<(String, String)>) {
-        out.extend(self.was.iter().map(|(n, o)| (format!("{was}{o}"), format!("{now}{n}"))));
+    /// Whether every value stays as it is, on the way up or down.
+    fn keeps(&self, up: bool) -> bool {
+        let fields = self.add.is_empty() && self.fill.is_empty() && self.was.is_empty();
+        let constructors = if up { self.to.is_empty() } else { self.back.is_empty() && self.none.is_empty() };
+        fields && constructors && self.within.values().all(|g| g.keeps(up))
+    }
+
+    /// The new constructors at any depth that have none in the type before.
+    fn stuck(&self) -> impl Iterator<Item = &String> {
+        let within: Box<dyn Iterator<Item = &String>> = Box::new(self.within.values().flat_map(Grown::stuck));
+        self.none.iter().chain(within)
+    }
+
+    /// What a field, or an argument of a constructor, was called in the type before.
+    fn before<'a>(&'a self, now: &'a str) -> Cow<'a, str> {
+        let constructor = || now.split_once('.').and_then(|(c, i)| Some(format!("{}.{i}", self.back.get(c)?).into()));
+        self.was.get(now).map(|o| o.as_str().into()).or_else(constructor).unwrap_or(now.into())
+    }
+
+    /// The fields and constructors with another name at any depth on the way up, or down, each as
+    /// (what it is in the type before, what it is).
+    fn renamed(&self, up: bool, was: &str, now: &str, out: &mut Vec<(String, String)>) {
+        let fields = self.was.iter().map(|(n, o)| (o, n));
+        let gone = self.to.iter().filter(|_| up);
+        let new = self.back.iter().filter(|_| !up).map(|(n, o)| (o, n));
+        out.extend(fields.chain(gone).chain(new).map(|(o, n)| (format!("{was}{o}"), format!("{now}{n}"))));
         for (f, g) in &self.within {
-            let old = self.was.get(f).unwrap_or(f);
-            g.renamed(&format!("{was}{old}."), &format!("{now}{f}."), out);
+            g.renamed(up, &format!("{was}{}.", self.before(f)), &format!("{now}{f}."), out);
         }
+    }
+
+    /// The constructors at any depth that the type before has none for, by any name.
+    fn new_values(&self, at: &str, out: &mut Vec<String>) {
+        let new = self.back.keys().chain(&self.none).filter(|c| !self.to.values().any(|now| now == *c));
+        out.extend(new.map(|c| format!("{at}{c}")));
+        for (f, g) in &self.within {
+            g.new_values(&format!("{at}{f}."), out);
+        }
+    }
+
+    fn convert(&self, up: bool, v: &Value) -> Result<Value, NoWay> {
+        Ok(match v {
+            Value::List(xs) => Value::list(xs.iter().map(|x| self.convert(up, x)).collect::<Result<_, _>>()?),
+            // Of an `Option`: a type of the app that has one of these doesn't grow.
+            Value::Ctor(c) if is_option(&c.c) => Value::ctor(&c.c, c.a.iter().map(|x| self.convert(up, x)).collect::<Result<_, _>>()?),
+            Value::Ctor(c) => self.constructor(up, c)?,
+            Value::Rec(r) => {
+                let gets = |f: &str| self.fill.contains_key(f) || self.add.iter().any(|a| a == f);
+                let mut out = crate::value::Fields::new();
+                for (f, x) in r.iter().filter(|(f, _)| up || !gets(f)) {
+                    let f = f.as_str();
+                    let (now, was) = if up { (self.was.iter().find(|(_, o)| *o == f).map_or(f, |(n, _)| n), f) } else { (f, self.was.get(f).map_or(f, |o| o)) };
+                    let x = self.within.get(now).map_or_else(|| Ok(x.clone()), |g| g.convert(up, x))?;
+                    out.insert(if up { now } else { was }.into(), x);
+                }
+                if up {
+                    out.extend(self.add.iter().map(|f| (Str::from(f.as_str()), Value::none())));
+                    out.extend(self.fill.iter().map(|(f, given)| (Str::from(f.as_str()), given.1.clone())));
+                }
+                Value::rec(out)
+            }
+            other => other.clone(),
+        })
+    }
+
+    fn constructor(&self, up: bool, v: &CtorVal) -> Result<Value, NoWay> {
+        let c = &*v.c;
+        if !up && self.none.contains(c) {
+            return Err(NoWay(c.to_string()));
+        }
+        let next = if up { &self.to } else { &self.back }.get(c).map_or(c, |n| n);
+        // Its arguments go by the name that it has in the type above.
+        let above = if up { next } else { c };
+        let arg = |(i, x): (usize, &Value)| match self.within.get(&format!("{above}.{i}")) {
+            Some(g) => g.convert(up, x),
+            None => Ok(x.clone()),
+        };
+        let args = if !up && self.bare.contains(c) {
+            vec![]
+        } else if self.within.is_empty() {
+            v.a.clone()
+        } else {
+            v.a.iter().enumerate().map(arg).collect::<Result<_, _>>()?
+        };
+        Ok(Value::ctor(next, args))
+    }
+}
+
+fn is_option(constructor: &str) -> bool {
+    matches!(constructor, "Some" | "None")
+}
+
+/// A value has this constructor, and the type that it would go to has nothing for it.
+#[derive(Debug, PartialEq)]
+pub struct NoWay(pub String);
+
+/// What an edge of [`grown_edges`] does to a value.
+#[derive(Clone, Debug)]
+pub struct Way {
+    up: bool,
+    how: Grown,
+}
+
+impl Way {
+    /// None if `f` is a function's hash.
+    pub fn read(f: &str) -> Option<Way> {
+        let (sign, how) = f.split_at_checked(1).filter(|(sign, _)| matches!(*sign, "+" | "-"))?;
+        Some(Way { up: sign == "+", how: serde_json::from_str(how).ok()? })
+    }
+
+    pub fn along(&self, v: &Value) -> Result<Value, NoWay> {
+        self.how.convert(self.up, v)
+    }
+
+    pub fn changes_nothing(&self) -> bool {
+        self.how.keeps(self.up)
+    }
+
+    /// Whether this is the way back from where the other one leads.
+    pub fn undoes(&self, other: &Way) -> bool {
+        self.up != other.up && self.how == other.how
+    }
+
+    /// The constructors that a value can't have to go this way.
+    pub fn stops_at(&self) -> Vec<String> {
+        self.how.stuck().filter(|_| !self.up).cloned().collect()
     }
 }
 
 /// Finds a definition by its hash.
 pub type Find<'a> = &'a dyn Fn(&str) -> Option<Arc<Def>>;
 
-/// The edges between two shapes, if `to` is `from` with more optional fields, or fields that say
-/// what they were called in it, whatever their labels. None if it isn't.
+/// The edges between two shapes, if values of `from` become ones of `to` by what `to` says of its
+/// fields and constructors, whatever their labels. None if they don't.
 pub fn grown_edges(find: Find, from: &Type, to: &Type) -> Option<[Edge; 2]> {
-    let grown = Growing { find, pairs: HashMap::new(), guess: None }.grow(from, to, 0)?;
-    let how = serde_json::to_string(&grown).ok()?;
+    let how = serde_json::to_string(&Growing::new(find, Look::Way).grow(from, to, 0)?).ok()?;
     let (from, to) = (row_tag(from), row_tag(to));
     Some([Edge { from: from.clone(), to: to.clone(), fn_: format!("+{how}") }, Edge { from: to, to: from, fn_: format!("-{how}") }])
 }
 
-/// Whether an edge of [`grown_edges`] leaves every row as it is.
-pub fn changes_nothing(f: &str) -> bool {
-    matches!(f, "+{}" | "-{}")
-}
-
-/// `v` moved along an edge of [`grown_edges`]. None if `f` is a function's hash.
-pub fn along(f: &str, v: &Value) -> Option<Value> {
-    let (up, how) = match f.split_at_checked(1)? {
-        ("+", how) => (true, how),
-        ("-", how) => (false, how),
-        _ => return None,
-    };
-    Some(convert(&serde_json::from_str(how).ok()?, up, v))
-}
-
-/// A field that has another name after a way along edges, with the fields it is in: `lines.sku`
-/// is now `lines.code`.
+/// A field or a constructor that has another name after a way along edges, with the fields it is
+/// in: `lines.sku` is now `lines.code`, and `state.Doing` is `state.Busy`.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Renamed {
     pub was: String,
     pub now: String,
 }
 
-/// The fields that have another name after a way along edges.
+/// The fields and constructors that have another name after a way along edges.
 pub fn renamed<'a>(way: impl IntoIterator<Item = &'a Edge>) -> Vec<Renamed> {
     let mut all: Vec<Renamed> = vec![];
-    for e in way {
-        let Some((up, how)) = e.fn_.split_at_checked(1).filter(|(up, _)| matches!(*up, "+" | "-")) else { continue };
-        let Ok(g) = serde_json::from_str::<Grown>(how) else { continue };
+    for Way { up, how } in way.into_iter().filter_map(|e| Way::read(&e.fn_)) {
         let mut step = vec![];
-        g.renamed("", "", &mut step);
-        for (was, now) in step {
-            let (from, to) = if up == "+" { (was, now) } else { (now, was) };
-            match all.iter_mut().find(|r| r.now == from) {
-                Some(known) => known.now = to,
-                None => all.push(Renamed { was: from, now: to }),
+        how.renamed(up, "", "", &mut step);
+        let step: Vec<Renamed> = step.into_iter().map(|(was, now)| if up { Renamed { was, now } } else { Renamed { was: now, now: was } }).collect();
+        let (on, new): (Vec<_>, Vec<_>) = step.into_iter().partition(|s| all.iter().any(|r| r.now == s.was));
+        for r in &mut all {
+            if let Some(s) = on.iter().find(|s| s.was == r.now) {
+                r.now.clone_from(&s.now);
             }
         }
+        all.extend(new);
     }
     all.retain(|r| r.was != r.now);
     all
 }
 
-/// A field that may be another one under a new name: the type it is in, and its two names.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Rename {
-    pub type_: String,
-    pub was: String,
-    pub now: String,
+/// The constructors that are new after a way up, each with the field it is in: `state.Late`.
+pub fn new_values(way: &Edge) -> Vec<String> {
+    let mut out = vec![];
+    if let Some(Way { up: true, how }) = Way::read(&way.fn_) {
+        how.new_values("", &mut out);
+    }
+    out
 }
 
-/// The fields that would have to be other ones under a new name for rows of `from` to become rows
-/// of `to` without a migration. Empty if that is not all there is between the two, or if it could
-/// be said in more than one way.
+/// A field or a constructor, and the type that has it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Member {
+    pub type_: String,
+    pub name: String,
+}
+
+/// A member that may be one that went, under a new name: `was` is what that was called.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rename {
+    pub now: Member,
+    pub was: String,
+}
+
+/// What of two types is in the way of values that go from one to the other, at any depth.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Between {
+    /// The new fields that say nothing about a row from before, each with a value that could be
+    /// its default, if one can.
+    pub unsaid: Vec<(Member, Option<String>)>,
+    /// The fields that went.
+    pub dropped: Vec<Member>,
+    /// The constructors that went, and that another one could have been.
+    pub gone: Vec<Member>,
+    /// The fields with another type, and the constructors that take something else.
+    pub other: Vec<Member>,
+}
+
+/// The names that members would have to say they had for rows of `from` to become rows of `to`
+/// without a migration. Empty if that is not all there is between the two, or if it could be said
+/// in more than one way.
 pub fn renames_missing(find: Find, from: &Type, to: &Type) -> Vec<Rename> {
-    let mut g = Growing { find, pairs: HashMap::new(), guess: Some(vec![]) };
-    if g.grow(from, to, 0).is_none() {
-        return vec![];
-    }
-    g.guess.unwrap_or_default()
+    let mut g = Growing::new(find, Look::Names(vec![]));
+    let way = g.grow(from, to, 0);
+    if let (Some(_), Look::Names(names)) = (way, g.look) { names } else { vec![] }
+}
+
+/// All that is in the way from `from` to `to`. None if they aren't one type that was edited.
+pub fn between(find: Find, from: &Type, to: &Type) -> Option<Between> {
+    let mut g = Growing::new(find, Look::Between(Between::default()));
+    g.grow(from, to, 0)?;
+    if let Look::Between(b) = g.look { Some(b) } else { None }
+}
+
+/// The constructors of `to` that `from` has nothing for, each with one of `from` that it could say
+/// it was, if there is one.
+pub fn unsaid_constructors(find: Find, from: &Type, to: &Type) -> Vec<(Member, Option<String>)> {
+    let mut g = Growing::new(find, Look::Way);
+    g.grow(from, to, 0).map(|_| g.stuck).unwrap_or_default()
 }
 
 /// Types nested deeper than this are left to the app.
 const DEPTH: usize = 32;
 
+/// What is looked for between two types.
+enum Look {
+    /// A way for their values.
+    Way,
+    /// One that is there if members that came are ones that went, where they don't say so.
+    Names(Vec<Rename>),
+    /// All that is in its way.
+    Between(Between),
+}
+
 struct Growing<'a> {
     find: Find<'a>,
     /// What came out for two types, by their hashes.
     pairs: HashMap<(String, String), Option<Grown>>,
-    /// The new names that fields don't say but may have, when those are looked for.
-    guess: Option<Vec<Rename>>,
+    look: Look,
+    /// The constructors that there is no way back for, as [`unsaid_constructors`] gives them.
+    stuck: Vec<(Member, Option<String>)>,
 }
 
+/// The fields of a type, or its constructors with what they take.
+type Fields = [(String, Type)];
+type Constructors = [(String, Vec<Type>)];
+
 impl Growing<'_> {
+    fn new(find: Find<'_>, look: Look) -> Growing<'_> {
+        Growing { find, pairs: HashMap::new(), look, stuck: vec![] }
+    }
+
     fn types(&self, a: &str, b: &str) -> Option<(Arc<Def>, Arc<Def>)> {
         Some(((self.find)(a)?, (self.find)(b)?))
+    }
+
+    /// There is no way past this. None, unless all such is looked for.
+    fn stops(&mut self, say: impl FnOnce(&mut Between)) -> Option<()> {
+        let Look::Between(b) = &mut self.look else { return None };
+        say(b);
+        Some(())
     }
 
     fn grow(&mut self, from: &Type, to: &Type, depth: usize) -> Option<Grown> {
@@ -154,7 +374,7 @@ impl Growing<'_> {
                 }
                 let (was, now) = self.types(h, h2)?;
                 let grown = match (&*was, &*now) {
-                    (Def::Type(was), Def::Type(now)) => self.grow_record(was, now, depth),
+                    (Def::Type(was), Def::Type(now)) => self.grow_inside(was, now, depth),
                     _ => None,
                 };
                 self.pairs.insert(pair, grown.clone());
@@ -164,49 +384,137 @@ impl Growing<'_> {
         }
     }
 
-    fn grow_record(&mut self, was: &TypeDef, now: &TypeDef, depth: usize) -> Option<Grown> {
+    fn grow_inside(&mut self, was: &TypeDef, now: &TypeDef, depth: usize) -> Option<Grown> {
         if !same_name(was, now) || was.opaque.is_some() || now.opaque.is_some() {
             return None;
         }
-        let (old, new) = (was.record.as_ref()?, now.record.as_ref()?);
+        match (&was.record, &now.record, &was.variants, &now.variants) {
+            (Some(old), Some(new), ..) => self.grow_record(now, old, new, depth),
+            (.., Some(old), Some(new)) => self.grow_variants(now, old, new, depth),
+            _ => None,
+        }
+    }
+
+    fn grow_record(&mut self, now: &TypeDef, old: &Fields, new: &Fields, depth: usize) -> Option<Grown> {
         let mut out = Grown { was: self.new_names(now, old, new), ..Grown::default() };
         for (f, t) in old {
-            let (f2, t2) = new.iter().find(|(f2, _)| out.was.get(f2).unwrap_or(f2) == f)?;
+            let Some((f2, t2)) = new.iter().find(|(f2, _)| out.was.get(f2).unwrap_or(f2) == f) else {
+                self.stops(|b| b.dropped.push(member(now, f)))?;
+                continue;
+            };
             // A type inside itself is another type than before all the way down.
-            if t.names_itself() {
-                return None;
-            }
-            let g = self.grow(t, t2, depth + 1)?;
-            if g != Grown::default() {
-                out.within.insert(f2.clone(), g);
+            match self.grow(t, t2, depth + 1).filter(|_| !t.names_itself()) {
+                Some(g) if g == Grown::default() => {}
+                Some(g) => _ = out.within.insert(f2.clone(), g),
+                None => self.stops(|b| b.other.push(member(now, f2)))?,
             }
         }
         for (f, t) in new.iter().filter(|(f, _)| !has(old, f) && !out.was.contains_key(f)) {
-            if !matches!(t, Type::Option { .. }) {
-                return None;
+            if let Some(j) = now.defaults.as_ref().and_then(|d| d.get(f)) {
+                out.fill.insert(f.clone(), Given::try_from(j.clone()).ok()?);
+            } else if matches!(t, Type::Option { .. }) {
+                out.add.push(f.clone());
+            } else {
+                let find = self.find;
+                self.stops(|b| b.unsaid.push((member(now, f), defaults::example(t, &|h| find(h)?.as_type().cloned()))))?;
             }
-            out.add.push(f.clone());
         }
         Some(out)
     }
 
     /// The fields of `now` that have another name in `old`, each with that name.
-    fn new_names(&mut self, now: &TypeDef, old: &[(String, Type)], new: &[(String, Type)]) -> BTreeMap<String, String> {
-        let said = |f: &String| now.was.as_ref()?.get(f)?.iter().find(|o| has(old, o) && !has(new, o));
+    fn new_names(&mut self, now: &TypeDef, old: &Fields, new: &Fields) -> BTreeMap<String, String> {
+        let said = |f: &String| old_names(now, f).find(|o| has(old, o) && !has(new, o));
         let mut out: BTreeMap<String, String> = new.iter().filter(|(f, _)| !has(old, f)).filter_map(|(f, _)| Some((f.clone(), said(f)?.clone()))).collect();
-        if self.guess.is_none() {
-            return out;
-        }
-        // One field went, and one of those that came has its type: more could go together in several ways.
-        let gone: Vec<_> = old.iter().filter(|(f, _)| !has(new, f) && !out.values().any(|o| o == f)).collect();
-        let [(was, t)] = gone[..] else { return out };
-        let came: Vec<_> = new.iter().filter(|(f, _)| !has(old, f) && !out.contains_key(f)).collect();
-        let came: Vec<_> = came.into_iter().filter(|(_, t2)| self.alike(t, t2, &mut HashSet::new())).collect();
-        if let ([(is, _)], Some(guess)) = (&came[..], &mut self.guess) {
-            guess.push(Rename { type_: plain_name(&now.name).to_string(), was: was.clone(), now: is.clone() });
-            out.insert(is.clone(), was.clone());
+        let gone = old.iter().filter(|(f, _)| !has(new, f) && !out.values().any(|o| o == f));
+        let came = new.iter().filter(|(f, _)| !has(old, f) && !out.contains_key(f));
+        if let Some((was, is)) = self.guess(now, gone, came, |g, t, t2| g.alike(t, t2, &mut HashSet::new())) {
+            out.insert(is, was);
         }
         out
+    }
+
+    /// The member that went and the one that came, which may be that under a new name: if one
+    /// went, and one of those that came is like it. More could go together in several ways.
+    fn guess<'t, T: 't>(
+        &mut self,
+        now: &TypeDef,
+        gone: impl Iterator<Item = &'t (String, T)>,
+        came: impl Iterator<Item = &'t (String, T)>,
+        alike: impl Fn(&Self, &T, &T) -> bool,
+    ) -> Option<(String, String)> {
+        if !matches!(self.look, Look::Names(_)) {
+            return None;
+        }
+        let [(was, t)] = gone.collect::<Vec<_>>()[..] else { return None };
+        let [(is, _)] = came.filter(|(_, t2)| alike(self, t, t2)).collect::<Vec<_>>()[..] else { return None };
+        if let Look::Names(names) = &mut self.look {
+            names.push(Rename { now: member(now, is), was: was.clone() });
+        }
+        Some((was.clone(), is.clone()))
+    }
+
+    fn grow_variants(&mut self, now: &TypeDef, old: &Constructors, new: &Constructors, depth: usize) -> Option<Grown> {
+        // Types can have these from before they were the language's own, and a value doesn't say
+        // whose it is. And a type inside itself is another one all the way down, as in a record.
+        let own = |(c, _): &(String, Vec<Type>)| is_option(c) || matches!(c.as_str(), "Ok" | "Err");
+        if old.iter().chain(new).any(own) || old.iter().flat_map(|(_, ts)| ts).any(Type::names_itself) {
+            return None;
+        }
+        let gone = |(c, _): &&(String, Vec<Type>)| !has(new, c);
+        let said = |c: &String| new.iter().find(|(c2, _)| old_names(now, c2).any(|o| o == c));
+        let mut out = Grown { to: old.iter().filter(gone).filter_map(|(c, _)| Some((c.clone(), said(c)?.0.clone()))).collect(), ..Grown::default() };
+        let unsaid = old.iter().filter(gone).filter(|(c, _)| !out.to.contains_key(c));
+        let came = new.iter().filter(|(c, _)| !has(old, c) && !old_names(now, c).any(|o| has(old, o)));
+        if let Some((was, is)) = self.guess(now, unsaid, came, |g, ts, ts2| g.all_alike(ts, ts2, &mut HashSet::new())) {
+            out.to.insert(was, is);
+        }
+        // What the arguments of each constructor got, by its name now.
+        let mut args: BTreeMap<&str, Vec<Grown>> = BTreeMap::new();
+        for (c, ts) in old {
+            let Some((c2, ts2)) = new.iter().find(|(c2, _)| c2 == out.to.get(c).unwrap_or(c)) else {
+                // One that takes the same could have been it.
+                let could = new.iter().any(|(_, ts2)| self.all_alike(ts, ts2, &mut HashSet::new()));
+                self.stops(|b| if could { &mut b.gone } else { &mut b.dropped }.push(member(now, c)))?;
+                continue;
+            };
+            let got = self.grow_all(ts, ts2, depth);
+            // Two that became one must have got the same.
+            match got.filter(|got| args.get(c2.as_str()).is_none_or(|g| g == got)) {
+                Some(got) => _ = args.insert(c2, got),
+                None => self.stops(|b| b.other.push(member(now, c2)))?,
+            }
+        }
+        for (c2, ts2) in new.iter().filter(|(c2, _)| !has(old, c2)) {
+            let before = old_names(now, c2).find_map(|o| old.iter().find(|(c, _)| c == o));
+            let back = before.and_then(|(c, ts)| {
+                if ts.is_empty() {
+                    if !ts2.is_empty() {
+                        out.bare.insert(c2.clone());
+                    }
+                    return Some(c);
+                }
+                let got = self.grow_all(ts, ts2, depth).filter(|got| args.get(c2.as_str()).is_none_or(|g| g == got))?;
+                args.insert(c2, got);
+                Some(c)
+            });
+            if let Some(c) = back {
+                out.back.insert(c2.clone(), c.clone());
+            } else {
+                let like = old.iter().find(|(_, ts)| ts.is_empty() || self.all_alike(ts, ts2, &mut HashSet::new()));
+                self.stuck.push((member(now, c2), like.map(|(c, _)| c.clone())));
+                out.none.insert(c2.clone());
+            }
+        }
+        let args = args.into_iter().flat_map(|(c, got)| got.into_iter().enumerate().map(move |(i, g)| (format!("{c}.{i}"), g)));
+        out.within = args.filter(|(_, g)| *g != Grown::default()).collect();
+        Some(out)
+    }
+
+    /// What each of these got, if every one is there and has a way.
+    fn grow_all(&mut self, from: &[Type], to: &[Type], depth: usize) -> Option<Vec<Grown>> {
+        (from.len() == to.len()).then_some(())?;
+        from.iter().zip(to).map(|(t, t2)| self.grow(t, t2, depth + 1)).collect()
     }
 
     /// Whether two types have the same values: they, and the types in them, differ in nothing
@@ -236,11 +544,10 @@ impl Growing<'_> {
     }
 
     fn alike_inside(&self, was: &TypeDef, now: &TypeDef, seen: &mut HashSet<(String, String)>) -> bool {
-        let fields = |a: &[(String, Type)], b: &[(String, Type)], seen: &mut _| {
-            a.len() == b.len() && a.iter().all(|(f, t)| b.iter().any(|(f2, t2)| f2 == f && self.alike(t, t2, seen)))
-        };
+        let fields =
+            |a: &Fields, b: &Fields, seen: &mut _| a.len() == b.len() && a.iter().all(|(f, t)| b.iter().any(|(f2, t2)| f2 == f && self.alike(t, t2, seen)));
         // In the same order, which is how values compare: a `Map` in a row is kept in its keys' order.
-        let variants = |a: &[(String, Vec<Type>)], b: &[(String, Vec<Type>)], seen: &mut _| {
+        let variants = |a: &Constructors, b: &Constructors, seen: &mut _| {
             a.len() == b.len() && a.iter().zip(b).all(|((c, ts), (c2, ts2))| c == c2 && self.all_alike(ts, ts2, seen))
         };
         same_name(was, now)
@@ -260,32 +567,17 @@ fn same_name(was: &TypeDef, now: &TypeDef) -> bool {
     plain_name(&was.name) == plain_name(&now.name) && was.params == now.params
 }
 
-fn has(fields: &[(String, Type)], f: &str) -> bool {
-    fields.iter().any(|(f2, _)| f2 == f)
+fn member(of: &TypeDef, name: &str) -> Member {
+    Member { type_: plain_name(&of.name).to_string(), name: name.to_string() }
 }
 
-fn convert(g: &Grown, up: bool, v: &Value) -> Value {
-    match v {
-        Value::List(xs) => Value::list(xs.iter().map(|x| convert(g, up, x)).collect()),
-        // The value of an `Option`: `grow` goes into no other type with constructors.
-        Value::Ctor(c) => Value::ctor(&c.c, c.a.iter().map(|x| convert(g, up, x)).collect()),
-        Value::Rec(r) => {
-            let mut out: crate::value::Fields = r
-                .iter()
-                .filter(|(f, _)| up || !g.add.iter().any(|a| a == f.as_str()))
-                .map(|(f, x)| {
-                    let f = f.as_str();
-                    let (now, was) = if up { (g.was.iter().find(|(_, o)| *o == f).map_or(f, |(n, _)| n), f) } else { (f, g.was.get(f).map_or(f, |o| o)) };
-                    (Str::from(if up { now } else { was }), g.within.get(now).map_or_else(|| x.clone(), |g| convert(g, up, x)))
-                })
-                .collect();
-            if up {
-                out.extend(g.add.iter().map(|f| (Str::from(f.as_str()), Value::none())));
-            }
-            Value::rec(out)
-        }
-        other => other.clone(),
-    }
+/// What a type says that a member of it was.
+fn old_names<'a>(of: &'a TypeDef, member: &str) -> impl Iterator<Item = &'a String> {
+    of.was.as_ref().and_then(|w| w.get(member)).into_iter().flatten()
+}
+
+fn has<T>(members: &[(String, T)], name: &str) -> bool {
+    members.iter().any(|(m, _)| m == name)
 }
 
 #[cfg(test)]
@@ -303,6 +595,19 @@ mod tests {
 
     fn list(a: Type) -> Type {
         Type::List { a: Box::new(a) }
+    }
+
+    /// `v` moved along an edge.
+    fn along(f: &str, v: &Value) -> Result<Value, NoWay> {
+        Way::read(f).unwrap().along(v)
+    }
+
+    fn rec(fields: Vec<(&str, Value)>) -> Value {
+        Value::rec(fields.into_iter().collect())
+    }
+
+    fn same(a: &Value, b: &Value) -> bool {
+        crate::value::value_equals(a, b)
     }
 
     /// A type's hash, name and fields.
@@ -332,14 +637,13 @@ mod tests {
         .unwrap();
         assert_eq!((up.from.as_str(), up.to.as_str(), up.fn_.as_str()), ("old", "new", r#"+{"add":["note"],"in":{"lines":{"add":["size"]}}}"#));
         assert_eq!((down.from.as_str(), down.to.as_str()), ("new", "old"));
-        let rec = |fields: Vec<(&str, Value)>| Value::rec(fields.into_iter().map(|(f, v)| (Str::from(f), v)).collect::<crate::value::Fields>());
         let old = rec(vec![("id", Value::Int(1)), ("lines", Value::list(vec![rec(vec![("sku", Value::text("a"))])]))]);
         let new = along(&up.fn_, &old).unwrap();
         let line = rec(vec![("sku", Value::text("a")), ("size", Value::none())]);
         let want = rec(vec![("id", Value::Int(1)), ("lines", Value::list(vec![line])), ("note", Value::none())]);
-        assert!(crate::value::value_equals(&new, &want));
-        assert!(crate::value::value_equals(&along(&down.fn_, &new).unwrap(), &old));
-        assert!(along("sh2_00", &old).is_none(), "a function's hash is not such an edge");
+        assert!(same(&new, &want));
+        assert!(same(&along(&down.fn_, &new).unwrap(), &old));
+        assert!(Way::read("sh2_00").is_none(), "a function's hash is not such an edge");
     }
 
     /// What the edges between the types `old` and `new` do, given what each hash is the type of.
@@ -397,7 +701,12 @@ mod tests {
         };
         let moved = |was, now| moves(&[("old", row("t1")), ("new", row("t2")), ("t1", was), ("t2", now)]);
         assert!(moved(level(&["Low", "High"], "Personal"), level(&["Low", "High"], "Secret")).is_some());
-        assert_eq!(moved(level(&["Low", "High"], "Personal"), level(&["High", "Low"], "Personal")), None, "constructors in another order");
+        let keyed = |h: &str| json!({ "name": "Row", "record": [["by", Type::Named { h: "Map".into(), args: Some(vec![named(h), Type::Int]) }]] });
+        let map = json!({ "name": "Map", "params": ["k", "v"], "opaque": [], "record": [["raw", list(Type::Param { i: 0 })]] });
+        let (low, high) = (level(&["Low", "High"], "Personal"), level(&["High", "Low"], "Personal"));
+        let types = [("old", keyed("t1")), ("new", keyed("t2")), ("Map", map), ("t1", low.clone()), ("t2", high.clone())];
+        assert_eq!(moves(&types), None, "a map is in the order of its keys");
+        assert_eq!(moved(low, high), Some(["+{}".to_string(), "-{}".to_string()]), "anywhere else a value is the same");
 
         // `Email~2` was made as `Email` too, once the first had another name.
         let email = |made: &str, opaque: bool| json!({ "name": made, "record": [["raw", Type::Text]], "opaque": opaque.then_some([(); 0]) });
@@ -431,12 +740,11 @@ mod tests {
         ];
         let [up, down] = moves(&types).unwrap();
         assert_eq!(up, r#"+{"was":{"items":"lines"},"in":{"items":{"add":["size"],"was":{"code":"sku"}}}}"#);
-        let rec = |fields: Vec<(&str, Value)>| Value::rec(fields.into_iter().map(|(f, v)| (Str::from(f), v)).collect::<crate::value::Fields>());
         let old = rec(vec![("id", Value::Int(1)), ("lines", Value::list(vec![rec(vec![("sku", Value::text("a"))])]))]);
         let new = along(&up, &old).unwrap();
         let item = rec(vec![("code", Value::text("a")), ("size", Value::none())]);
-        assert!(crate::value::value_equals(&new, &rec(vec![("id", Value::Int(1)), ("items", Value::list(vec![item]))])));
-        assert!(crate::value::value_equals(&along(&down, &new).unwrap(), &old));
+        assert!(same(&new, &rec(vec![("id", Value::Int(1)), ("items", Value::list(vec![item]))])));
+        assert!(same(&along(&down, &new).unwrap(), &old));
 
         let edge = |f: &str| Edge { from: String::new(), to: String::new(), fn_: f.into() };
         let said = |way: &[&str]| renamed(&way.iter().map(|f| edge(f)).collect::<Vec<_>>()).into_iter().map(|r| (r.was, r.now)).collect::<Vec<_>>();
@@ -466,7 +774,7 @@ mod tests {
         let ask = |types: &[Made]| {
             let defs = defs(types);
             let found = renames_missing(&|h| defs.get(h).cloned(), &named("old"), &named("new"));
-            found.into_iter().map(|r| format!("{}.{} was {}", r.type_, r.now, r.was)).collect::<Vec<_>>()
+            found.into_iter().map(|r| format!("{}.{} was {}", r.now.type_, r.now.name, r.was)).collect::<Vec<_>>()
         };
         let order = |h: &str| [("lines", list(named(h))), ("total", Type::Int)];
         let nested = |line: &[(&str, Type)]| {
@@ -494,5 +802,171 @@ mod tests {
         let parts = ("parts", list(Type::SelfRef { args: None }));
         let tree = [parts.clone(), ("note", option(Type::Text))];
         assert_eq!(way(&[("old", "Tree", &[parts]), ("new", "Tree", &tree)]), None, "a type inside itself");
+    }
+
+    #[test]
+    fn a_new_field_with_a_default_gets_it() {
+        let line = |fields: serde_json::Value, defaults| json!({ "name": "Line", "record": fields, "defaults": defaults });
+        let order = |h: &str| json!({ "name": "Order", "record": [["lines", list(named(h))]] });
+        let types = |now: serde_json::Value| [("old", order("l1")), ("new", order("l2")), ("l1", line(json!([["sku", Type::Text]]), json!(null))), ("l2", now)];
+        let fields = json!([["qty", Type::Int], ["sku", Type::Text], ["note", option(Type::Text)], ["tags", list(Type::Text)]]);
+        let given = json!({ "qty": 1, "tags": ["new"], "note": { "$": "ctor", "c": "Some", "a": ["-"] } });
+        let [up, down] = moves(&types(line(fields.clone(), given.clone()))).unwrap();
+        assert_eq!(up, r#"+{"in":{"lines":{"fill":{"note":{"$":"ctor","c":"Some","a":["-"]},"qty":1,"tags":["new"]}}}}"#);
+        let lines = |l| rec(vec![("lines", Value::list(vec![l]))]);
+        let old = lines(rec(vec![("sku", Value::text("a"))]));
+        let note = Value::some(Value::text("-"));
+        let line_now = rec(vec![("sku", Value::text("a")), ("qty", Value::Int(1)), ("tags", Value::list(vec![Value::text("new")])), ("note", note)]);
+        let new = along(&up, &old).unwrap();
+        assert!(same(&new, &lines(line_now)), "an `Option` has its default too");
+        assert!(same(&along(&down, &new).unwrap(), &old));
+        assert!(Way::read(&down).unwrap().stops_at().is_empty());
+
+        let less = |f: &str| {
+            let mut given = given.clone();
+            given.as_object_mut().unwrap().remove(f);
+            moves(&types(line(fields.clone(), given))).is_some()
+        };
+        assert!(less("note"), "it is `None` then");
+        assert!(!less("qty"));
+        // One that has another name now, and one from before it was there, both have the field.
+        let now = json!({ "name": "T", "record": [["code", Type::Int]], "was": { "code": ["sku"] }, "defaults": { "code": 7 } });
+        let way = |old: serde_json::Value| moves(&[("old", json!({ "name": "T", "record": old })), ("new", now.clone())]).map(|[up, _]| up);
+        assert_eq!(way(json!([["sku", Type::Int]])).as_deref(), Some(r#"+{"was":{"code":"sku"}}"#));
+        assert_eq!(way(json!([])).as_deref(), Some(r#"+{"fill":{"code":7}}"#));
+    }
+
+    /// The edges between two versions of a type `State`, in the field `state` of a row. Each is
+    /// what its constructors take, and what they were before.
+    fn states(old: serde_json::Value, new: serde_json::Value, was: serde_json::Value) -> Option<[String; 2]> {
+        let row = |h: &str| json!({ "name": "Row", "record": [["state", named(h)]] });
+        let state = |variants, was| json!({ "name": "State", "variants": variants, "was": was });
+        moves(&[("old", row("s1")), ("new", row("s2")), ("s1", state(old, json!(null))), ("s2", state(new, was))])
+    }
+
+    #[test]
+    fn a_new_constructor_leaves_rows_as_they_are_and_says_what_it_was() {
+        let at = |v: Value| rec(vec![("state", v)]);
+        let ctor = |c: &str| at(Value::ctor(c, vec![]));
+        let (two, three) = (json!([["Open", []], ["Done", []]]), json!([["Open", []], ["Late", []], ["Done", []]]));
+        let [up, down] = states(two.clone(), three.clone(), json!({ "Late": ["Open"] })).unwrap();
+        assert_eq!(down, r#"-{"in":{"state":{"back":{"Late":"Open"}}}}"#);
+        let (there, back) = (Way::read(&up).unwrap(), Way::read(&down).unwrap());
+        assert!(there.changes_nothing() && !back.changes_nothing() && back.undoes(&there) && !there.undoes(&there));
+        assert!(same(&back.along(&ctor("Late")).unwrap(), &ctor("Open")));
+        assert!(same(&back.along(&ctor("Done")).unwrap(), &ctor("Done")));
+
+        // One that says nothing has a way up only.
+        let [up, down] = states(two, three, json!(null)).unwrap();
+        assert_eq!(down, r#"-{"in":{"state":{"none":["Late"]}}}"#);
+        let back = Way::read(&down).unwrap();
+        assert!(Way::read(&up).unwrap().changes_nothing());
+        assert_eq!(back.stops_at(), ["Late"]);
+        assert!(same(&back.along(&ctor("Open")).unwrap(), &ctor("Open")));
+        assert_eq!(back.along(&ctor("Late")).err(), Some(NoWay("Late".into())));
+    }
+
+    #[test]
+    fn a_constructor_that_is_gone_is_the_one_that_says_so() {
+        let at = |c: &str, a: Vec<Value>| rec(vec![("state", Value::ctor(c, a))]);
+        let two = json!([["Open", []], ["Doing", [Type::Text]]]);
+        // Under another name, with what it takes.
+        let [up, down] = states(two.clone(), json!([["Open", []], ["Busy", [Type::Text]]]), json!({ "Busy": ["Doing"] })).unwrap();
+        assert_eq!(up, r#"+{"in":{"state":{"to":{"Doing":"Busy"},"back":{"Busy":"Doing"}}}}"#);
+        let (doing, busy) = (at("Doing", vec![Value::text("x")]), at("Busy", vec![Value::text("x")]));
+        assert!(same(&along(&up, &doing).unwrap(), &busy));
+        assert!(same(&along(&down, &busy).unwrap(), &doing));
+        // As one that was there: from then on nobody can tell.
+        let three = json!([["Open", []], ["Late", []], ["Doing", [Type::Text]]]);
+        let [up, down] = states(three.clone(), two.clone(), json!({ "Open": ["Late"] })).unwrap();
+        assert_eq!(up, r#"+{"in":{"state":{"to":{"Late":"Open"}}}}"#);
+        assert!(same(&along(&up, &at("Late", vec![])).unwrap(), &at("Open", vec![])));
+        assert!(Way::read(&down).unwrap().changes_nothing());
+        // Nobody says what it is now, or it took what the other one doesn't.
+        assert_eq!(states(three, two.clone(), json!(null)), None);
+        assert_eq!(states(two.clone(), json!([["Open", []]]), json!({ "Open": ["Doing"] })), None);
+        assert_eq!(states(two, json!([["Open", []], ["Doing", [Type::Text, Type::Int]]]), json!(null)), None);
+
+        let said = |f: &str| renamed([&Edge { from: String::new(), to: String::new(), fn_: f.into() }]).into_iter().map(|r| format!("{} {}", r.was, r.now));
+        assert_eq!(said(r#"+{"in":{"state":{"to":{"Doing":"Busy"},"back":{"Busy":"Doing"}}}}"#).collect::<Vec<_>>(), ["state.Doing state.Busy"]);
+        assert_eq!(said(r#"-{"in":{"state":{"back":{"Late":"Open"}}}}"#).collect::<Vec<_>>(), ["state.Late state.Open"]);
+        assert_eq!(said(r#"+{"in":{"state":{"back":{"Late":"Open"}}}}"#).count(), 0, "no row has it yet");
+    }
+
+    #[test]
+    fn what_constructors_take_grows_with_them() {
+        let note = |fields: serde_json::Value| json!({ "name": "Note", "record": fields });
+        let state = |variants, was| json!({ "name": "State", "variants": variants, "was": was });
+        let types = |old, new, was| {
+            let (n1, n2) = (note(json!([["text", Type::Text]])), note(json!([["text", Type::Text], ["by", option(Type::Text)]])));
+            moves(&[("old", state(old, json!(null))), ("new", state(new, was)), ("n1", n1), ("n2", n2)])
+        };
+        let (open, late) = (json!([["Open", []], ["Late", [named("n1"), Type::Int]]]), json!([["Open", []], ["Slow", [named("n2"), Type::Int]]]));
+        let [up, down] = types(open.clone(), late.clone(), json!({ "Slow": ["Late"] })).unwrap();
+        assert_eq!(up, r#"+{"to":{"Late":"Slow"},"back":{"Slow":"Late"},"in":{"Slow.0":{"add":["by"]}}}"#);
+        let was = Value::ctor("Late", vec![rec(vec![("text", Value::text("x"))]), Value::Int(1)]);
+        let now = Value::ctor("Slow", vec![rec(vec![("text", Value::text("x")), ("by", Value::none())]), Value::Int(1)]);
+        assert!(same(&along(&up, &was).unwrap(), &now));
+        assert!(same(&along(&down, &now).unwrap(), &was));
+        // The one before has no room for what this takes, and the table keeps that.
+        let [_, down] = types(json!([["Open", []]]), late.clone(), json!({ "Slow": ["Open"] })).unwrap();
+        assert_eq!(down, r#"-{"back":{"Slow":"Open"},"bare":["Slow"]}"#);
+        assert!(same(&along(&down, &now).unwrap(), &Value::ctor("Open", vec![])));
+        // Of two that become one, both must have got the same.
+        let both = json!([["Late", [named("n1"), Type::Int]], ["Slow", [named("n2"), Type::Int]]]);
+        assert_eq!(types(both, json!([["Slow", [named("n2"), Type::Int]]]), json!({ "Slow": ["Late"] })), None);
+
+        // A type of the app from before these were the language's own.
+        assert_eq!(types(json!([["Some", []]]), json!([["Some", []], ["Late", []]]), json!(null)), None);
+        let inside = json!([["Leaf", []], ["Node", [list(Type::SelfRef { args: None })]]]);
+        let more = json!([["Leaf", []], ["Node", [list(Type::SelfRef { args: None })]], ["Cut", []]]);
+        assert_eq!(types(inside, more, json!({ "Cut": ["Leaf"] })), None, "a type inside itself");
+    }
+
+    #[test]
+    fn all_that_is_in_the_way_is_found() {
+        let types = [
+            ("old", json!({ "name": "Order", "record": [["lines", list(named("l1"))], ["state", named("s1")], ["topic", Type::Text], ["size", Type::Int]] })),
+            ("new", json!({ "name": "Order", "record": [["lines", list(named("l2"))], ["state", named("s2")], ["size", Type::Text], ["on", Type::Json]] })),
+            ("l1", json!({ "name": "Line", "record": [["sku", Type::Text]] })),
+            ("l2", json!({ "name": "Line", "record": [["sku", Type::Text], ["qty", Type::Int], ["level", named("s2")]] })),
+            ("s1", json!({ "name": "State", "variants": [["Late", []], ["Paid", [Type::Int]], ["Open", []]] })),
+            ("s2", json!({ "name": "State", "variants": [["Open", []], ["Done", []], ["Lost", [Type::Text]]] })),
+        ];
+        let defs: HashMap<String, Arc<Def>> =
+            types.iter().map(|(h, j)| (h.to_string(), Arc::new(Def::Type(serde_json::from_value(j.clone()).unwrap())))).collect();
+        let find = |h: &str| defs.get(h).cloned();
+        let b = between(&find, &named("old"), &named("new")).unwrap();
+        let names = |of: &[Member]| of.iter().map(|m| format!("{}.{}", m.type_, m.name)).collect::<Vec<_>>();
+        let unsaid: Vec<_> = b.unsaid.iter().map(|(m, x)| format!("{} {x:?}", names(std::slice::from_ref(m))[0])).collect();
+        assert_eq!(unsaid, [r#"Line.qty Some("0")"#, r#"Line.level Some("Open")"#, "Order.on None"]);
+        assert_eq!(
+            (names(&b.dropped), names(&b.gone), names(&b.other)),
+            (vec!["State.Paid".into(), "Order.topic".into()], vec!["State.Late".into()], vec!["Order.size".into()])
+        );
+        assert!(between(&find, &named("l1"), &named("s1")).is_none(), "not one type");
+
+        // What could be said of the new constructors: this one was one that takes nothing.
+        let (old, new) = (named("s1"), named("s2"));
+        assert!(unsaid_constructors(&find, &old, &new).is_empty(), "there is no way there either");
+        let more = json!({ "name": "State", "variants": [["Late", []], ["Paid", [Type::Int]], ["Open", []], ["Lost", [Type::Text]]] });
+        let defs = HashMap::from([("s1", defs["s1"].clone()), ("s2", Arc::new(Def::Type(serde_json::from_value(more).unwrap())))]);
+        let found = unsaid_constructors(&|h| defs.get(h).cloned(), &old, &new);
+        assert_eq!(found, [(Member { type_: "State".into(), name: "Lost".into() }, Some("Late".into()))]);
+    }
+
+    #[test]
+    fn a_constructor_that_may_be_one_that_went_is_suggested() {
+        let ask = |old: serde_json::Value, new: serde_json::Value| {
+            let state = |variants| Arc::new(Def::Type(serde_json::from_value(json!({ "name": "State", "variants": variants })).unwrap()));
+            let defs = HashMap::from([("old", state(old)), ("new", state(new))]);
+            let found = renames_missing(&|h| defs.get(h).cloned(), &named("old"), &named("new"));
+            found.into_iter().map(|r| format!("{} was {}", r.now.name, r.was)).collect::<Vec<_>>()
+        };
+        let old = json!([["Open", []], ["Doing", [Type::Text]]]);
+        assert_eq!(ask(old.clone(), json!([["Open", []], ["Busy", [Type::Text]]])), ["Busy was Doing"]);
+        assert!(ask(old.clone(), json!([["Open", []], ["Busy", [Type::Text]], ["Slow", [Type::Text]]])).is_empty(), "either could be it");
+        assert!(ask(old.clone(), json!([["Open", []], ["Busy", []]])).is_empty(), "it takes something else");
+        assert!(ask(old, json!([["Open", []]])).is_empty(), "none came");
     }
 }

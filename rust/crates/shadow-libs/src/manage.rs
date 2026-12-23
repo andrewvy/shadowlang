@@ -243,8 +243,8 @@ pub async fn diff_api(cb: &mut Codebase, before: Option<&Verified>, after: &Veri
 }
 
 /// S0918: apps that use the release before have rows of the types its tables had then. If a table
-/// has another row type now, its migrations must lead from the old one to it, unless all it has
-/// more is optional fields. An app could not add them itself.
+/// has another row type now, its migrations must lead from the old one to it, unless the new one
+/// says all there is to say ([`shadow_runtime::grown`]). An app could not add them itself.
 fn check_rows_move(cb: &Codebase, before: &Verified, after: &Verified) -> Result<()> {
     use shadow_runtime::tables::{def_edges, row_tag};
     let name = after.release.name();
@@ -258,11 +258,12 @@ fn check_rows_move(cb: &Codebase, before: &Verified, after: &Verified) -> Result
         while let Some(e) = edges.iter().find(|e| reached.contains(&e.from) && !reached.contains(&e.to)) {
             reached.insert(e.to.clone());
         }
-        let grew = || shadow_runtime::grown::grown_edges(&|h| cb.try_def(h), &was.row, &now.row).is_some();
+        let find = |h: &str| cb.try_def(h);
+        let grew = || shadow_runtime::grown::grown_edges(&find, &was.row, &now.row).is_some();
         if reached.contains(&row_tag(&now.row)) || grew() {
             continue;
         }
-        let hint = shadow_runtime::tablecheck::rename_hint(&shadow_runtime::grown::renames_missing(&|h| cb.try_def(h), &was.row, &now.row));
+        let hint = shadow_runtime::tablecheck::free_if(&find, &was.row, &now.row);
         let row = match &was.row {
             shadow_core::ast::Type::Named { h, .. } => match cb.try_def(h).as_deref() {
                 Some(Def::Type(t)) => (shadow_core::ast::plain_name(&t.name).to_string(), h.clone()),

@@ -200,13 +200,7 @@ fn news(look: &Look, e: &Evidence, done: bool) -> Vec<New> {
     }));
     out.extend(tables(look, e, done));
     // Until somebody says yes to that, it is in the way.
-    out.extend(
-        e.tables
-            .iter()
-            .flatten()
-            .filter(|t| t["oneWay"] == true && e.blocked.is_empty())
-            .map(|t| new('!', format!("no rollback after this: the version served now can't read the new rows of table {}", name_of(t)))),
-    );
+    out.extend(e.tables.iter().flatten().filter(|t| t["oneWay"] == true && e.blocked.is_empty()).map(|t| new('!', no_rollback(t))));
     out.extend(e.libraries.iter().flatten().filter_map(library));
     out.extend(e.inside.iter().map(|x| new('+', format!("{} may look inside {}", list(&x.by), x.ty))));
     out.extend(e.lowered.iter().map(|x| new('!', lowered_line(x))));
@@ -220,6 +214,14 @@ fn news(look: &Look, e: &Evidence, done: bool) -> Vec<New> {
         out.extend(holes(e).map(|what| new('?', what)));
     }
     out
+}
+
+fn no_rollback(table: &Value) -> String {
+    let only: Vec<String> = table["nothingFor"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect();
+    match &only[..] {
+        [] => format!("no rollback after this: the version served now can't read the new rows of table {}", name_of(table)),
+        only => format!("no rollback once a row of table {} has {}: the version served now can't read that", name_of(table), only.join(" or ")),
+    }
 }
 
 /// `sends to https://api.mail.example, makes public and does with Payments`.
@@ -369,14 +371,21 @@ fn tables(look: &Look, e: &Evidence, done: bool) -> Vec<New> {
     made.into_iter().chain(out).chain(left).collect()
 }
 
-/// `rows get due, lose topic; name is now title`: what becomes of the fields of a table's rows.
+/// `rows get due, lose topic; name is now title; state can be Late`: what becomes of the fields of a
+/// table's rows.
 fn rows(t: &Value) -> String {
     let some = |k: &str| t[k].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
     let fields = [("get", some("adds")), ("lose", some("drops")), ("change", some("changes"))];
     let fields: Vec<String> = fields.iter().filter(|(_, of)| !of.is_empty()).map(|(how, of)| format!("{how} {}", listed(of, ""))).collect();
     let renamed = t["renamed"].as_array().into_iter().flatten();
     let named = renamed.filter_map(|r| Some(format!("{} is now {}", r["was"].as_str()?, r["now"].as_str()?)));
-    let says: Vec<String> = (!fields.is_empty()).then(|| format!("rows {}", fields.join(", "))).into_iter().chain(named).collect();
+    let mut values: IndexMap<String, Vec<String>> = IndexMap::new();
+    for new in some("newValues") {
+        let (at, value) = new.rsplit_once('.').unwrap_or(("rows", &new));
+        values.entry(at.into()).or_default().push(value.into());
+    }
+    let values = values.iter().map(|(at, new)| format!("{at} can be {}", new.join(" or ")));
+    let says: Vec<String> = (!fields.is_empty()).then(|| format!("rows {}", fields.join(", "))).into_iter().chain(named).chain(values).collect();
     // Labels, or the other type of something in them.
     if says.is_empty() { "its rows change".into() } else { says.join("; ") }
 }

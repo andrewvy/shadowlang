@@ -41,7 +41,7 @@ async fn a_draft_is_checked_with_the_rows_that_there_are() {
     assert_eq!((e.blocked, e.tests.len()), (vec![], 0));
     for (rows, are) in [(1, "its row"), (7, "its 7 rows"), (Draft::MANY, "its rows")] {
         let why = blocked(draft(&mut live, &saved.to, rows).await);
-        assert!(why.starts_with(&format!("table todos: no migration leads from {are} to the new Todo. With `rank` as an `Option`, the rows need none; otherwise name the earlier type (`shadow rename '#")), "{why}");
+        assert!(why.starts_with(&format!("table todos: no migration leads from {are} to the new Todo. With `#[default(0)]` before `rank` (or as an `Option`), the rows need none; otherwise name the earlier type (`shadow rename '#")), "{why}");
         assert!(why.ends_with(". Or start with an empty database: `shadow dev --empty`"), "{why}");
     }
 
@@ -51,7 +51,7 @@ async fn a_draft_is_checked_with_the_rows_that_there_are() {
     let why = blocked(draft(&mut live, &now, 2).await);
     assert_eq!(
         why,
-        "table todos: no migration leads from its 2 rows to the new Todo. With `by` and `rank` as `Option`s, the rows need none; otherwise start with an empty database: `shadow dev --empty`"
+        "table todos: no migration leads from its 2 rows to the new Todo. With `#[default(\"\")]` before `by` and `#[default(0)]` before `rank` (or as `Option`s), the rows need none; otherwise start with an empty database: `shadow dev --empty`"
     );
 
     live.edit("type Todo = { title: Text }\ntable todos: Table<Text, Todo>").await;

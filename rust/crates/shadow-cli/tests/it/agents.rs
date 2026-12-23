@@ -63,7 +63,7 @@ fn its_code_saves_and_promotes() {
     let w = &project(dir.path());
     run(w, "shadow lib add ");
     let blocks: Vec<&str> = AGENTS.split("```shadow\n").skip(1).map(|b| b.split("```").next().unwrap()).collect();
-    assert_eq!(blocks.len(), 2, "an app, and a change of a stored type");
+    assert_eq!(blocks.len(), 3, "an app, and two ways to change a stored type");
     for b in blocks {
         std::fs::write(w.join("app.shd"), b).unwrap();
         let said = shadow(w, &["edit", "app.shd"]);
