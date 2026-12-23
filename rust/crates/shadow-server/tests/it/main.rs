@@ -18,6 +18,7 @@ mod socket_open;
 mod sql;
 mod tls;
 mod too_old;
+mod topics;
 #[path = "../web/mod.rs"]
 mod web;
 mod web_assets;
