@@ -4,7 +4,7 @@
 //! and a Response `{$:"resp", status, headers: [[name, value]], body, file?, stream?}`.
 
 use crate::eval::{R, encodable, fail};
-use crate::html::page_headers;
+use crate::html::{is_page_policy, page_headers};
 use crate::receive::{STREAMED, whole_body};
 use crate::value::*;
 use sha2::{Digest, Sha256};
@@ -32,14 +32,42 @@ const RESERVED_HEADERS: &[&str] = &[
     "x-content-type-options",
 ];
 
+/// Headers that have browsers turn to another site, which the policy of a page doesn't cover, and for what.
+const ELSEWHERE_HEADERS: [(&str, &str); 6] = [
+    ("alt-svc", "has browsers connect to another server"),
+    ("nel", REPORTS),
+    ("report-to", REPORTS),
+    ("reporting-endpoints", REPORTS),
+    ("speculation-rules", "has browsers load other pages early"),
+    ("x-dns-prefetch-control", "has browsers look up the sites that links lead to"),
+];
+const REPORTS: &str = "has browsers report on the app's pages to any address";
+
+/// What an answer that isn't a page is sent with. Opened in a tab it loads nothing from another site, whatever its headers
+/// (`Link`) or its body (a playlist) name.
+const PLAIN_POLICY: &str = "default-src 'self'; style-src 'unsafe-inline'";
+/// The policy of a document that runs nothing and loads nothing.
+pub const SEALED_POLICY: &str = "sandbox; default-src 'none'; style-src 'unsafe-inline'";
+
+/// On a response that is another server's word, passed on as it came (`Http.forward`, CodeStore): its pages are its own.
+pub const PASSED_ON: &str = "passedOn";
+/// In what another server answered to `Http.read` or `Http.send`: those of its headers that code can't set. Code reads them
+/// like the others, but an app that answers with this response doesn't say them.
+pub(crate) const THEIRS: &str = "theirs";
+
 fn is_token(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c))
 }
 
-/// Types a browser would run as a page or script: served as downloads, never inline.
+/// Types a browser would run as a page or script, or whose parts may be one: served as downloads, never inline.
 fn active_type(t: &str) -> bool {
     let t = t.to_lowercase();
-    ["html", "xml", "svg", "javascript", "ecmascript"].iter().any(|x| t.contains(x))
+    ["html", "xml", "xsl", "svg", "javascript", "ecmascript", "multipart/"].iter().any(|x| t.contains(x))
+}
+
+/// The type of a body that code wrote. A page is made with markup, which escapes what goes in.
+fn check_type(value: &str) -> R<()> {
+    check_header("content-type", value, true)
 }
 
 pub fn check_header(name: &str, value: &str, for_response: bool) -> R<()> {
@@ -54,15 +82,23 @@ pub fn check_header(name: &str, value: &str, for_response: bool) -> R<()> {
         if RESERVED_HEADERS.contains(&n.as_str()) || n.starts_with("x-shadow-") {
             return fail("runtime", format!("header {name} is set by the server, not by code"));
         }
+        if n.starts_with("access-control-") {
+            return fail("runtime", format!("header {name} says what other sites may do: that is a setting of the route, `Router.cors`, which a review shows"));
+        }
+        let harmless = n == "x-dns-prefetch-control" && value.trim().eq_ignore_ascii_case("off");
+        if let Some((_, what)) = ELSEWHERE_HEADERS.iter().find(|(h, _)| *h == n && !harmless) {
+            return fail("runtime", format!("header {name} {what}, which the policy of a page doesn't cover"));
+        }
         if n == "link" {
-            // As for `rel` in markup. Here it may be quoted, and characters in it escaped.
-            let said = value.replace('\\', "").to_lowercase();
-            if let Some(word) = EARLY_LINKS.iter().find(|w| said.contains(**w)) {
-                let why = "has browsers connect to another site early, which the policy of a page doesn't cover";
+            // As for `rel` and `as` in markup. Here they may be quoted, and characters in them escaped.
+            let said = value.replace(['\\', '"'], "").to_lowercase();
+            let script = said.split_whitespace().collect::<String>().contains("as=script").then_some("as=script");
+            if let Some(word) = EARLY_LINKS.into_iter().find(|w| said.contains(w)).or(script) {
+                let why = "has browsers turn to another site early, which the policy of a page doesn't cover";
                 return fail("runtime", format!("header {name} says {word}, which {why}"));
             }
         }
-        if n == "content-type" && active_type(value) {
+        if n == "content-type" && value.to_lowercase().contains("html") {
             return fail(
                 "runtime",
                 format!("content type {value} would let the body run script: make pages with markup and Response.html, and send files with Response.file"),
@@ -70,6 +106,34 @@ pub fn check_header(name: &str, value: &str, for_response: bool) -> R<()> {
         }
     }
     Ok(())
+}
+
+/// What another server answered, for code to read.
+pub fn answered(status: i64, headers: Vec<(String, String)>, body: &str, mut extra: Vec<(&str, Value)>) -> Value {
+    let (sayable, theirs): (Vec<_>, Vec<_>) = headers.into_iter().partition(|(k, v)| k == "content-type" || check_header(k, v, true).is_ok());
+    if !theirs.is_empty() {
+        extra.push((THEIRS, Value::list(theirs.iter().map(|(k, v)| pair(k, v)).collect())));
+    }
+    resp(status, sayable.iter().map(|(k, v)| (k.as_str(), v.clone())).collect(), body, extra)
+}
+
+/// The headers that a response goes out with: those it has, and for an answer that isn't a page a policy of its own. One
+/// that a browser would run is a download.
+pub fn leaving(r: &Value) -> Vec<(String, String)> {
+    const POLICY: &str = "content-security-policy";
+    let mut hs = headers_of(r);
+    let nothing_shown = matches!(r.field("status"), Some(Value::Int(101 | 204 | 304)));
+    if nothing_shown || r.field(PASSED_ON).is_some() || hs.iter().any(|(k, v)| k == POLICY && is_page_policy(v)) {
+        return hs;
+    }
+    let runs = hs.iter().any(|(k, v)| k == "content-type" && active_type(v));
+    if runs {
+        let named = hs.iter().find(|(k, _)| k == "content-disposition").and_then(|(_, v)| v.split_once(';')).map(|(_, rest)| rest.trim().to_string());
+        hs.retain(|(k, _)| k != "content-disposition");
+        hs.push(("content-disposition".into(), named.map_or("attachment".into(), |n| format!("attachment; {n}"))));
+    }
+    hs.push((POLICY.into(), if runs { SEALED_POLICY } else { PLAIN_POLICY }.into()));
+    hs
 }
 
 pub fn check_status(s: &Value) -> R<i64> {
@@ -490,7 +554,16 @@ fn set_cookie_with(r: &Value, name: &str, value: &str, max_age: Option<&Value>, 
 }
 
 pub(crate) fn headers_of(r: &Value) -> Vec<(String, String)> {
-    r.field("headers")
+    pairs_in(r, "headers")
+}
+
+/// The headers that code reads.
+fn headers_read(r: &Value) -> impl Iterator<Item = (String, String)> {
+    headers_of(r).into_iter().chain(pairs_in(r, THEIRS))
+}
+
+fn pairs_in(r: &Value, field: &str) -> Vec<(String, String)> {
+    r.field(field)
         .and_then(|h| h.as_list())
         .unwrap_or_default()
         .iter()
@@ -767,7 +840,7 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
         "Response.body" => Ok(r.field("body").cloned().unwrap_or_default()),
         "Response.header" => {
             let n = txt(1).to_lowercase();
-            Ok(Value::opt(headers_of(&r).into_iter().find(|(k, _)| *k == n).map(|(_, v)| Value::text(v))))
+            Ok(Value::opt(headers_read(&r).find(|(k, _)| *k == n).map(|(_, v)| Value::text(v))))
         }
 
         "Request.new" => Ok(make_request(&txt(0), &txt(1), &txt(2), vec![], vec![])),
@@ -835,17 +908,17 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
             }))
         }
         "Response.headerNames" => {
-            let names: indexmap::IndexSet<String> = headers_of(&r).into_iter().map(|(k, _)| k).collect();
+            let names: indexmap::IndexSet<String> = headers_read(&r).map(|(k, _)| k).collect();
             Ok(Value::list(names.into_iter().map(Value::text).collect()))
         }
         "Response.headerValues" => {
             let n = txt(1).to_lowercase();
-            Ok(Value::list(headers_of(&r).into_iter().filter(|(k, _)| *k == n).map(|(_, v)| Value::text(v)).collect()))
+            Ok(Value::list(headers_read(&r).filter(|(k, _)| *k == n).map(|(_, v)| Value::text(v)).collect()))
         }
         "Response.isOk" => Ok(Value::Bool(matches!(r.field("status"), Some(Value::Int(s)) if (200..300).contains(s)))),
         "Response.bytes" => (|| {
             let st = check_status(&arg(0))?;
-            check_header("content-type", &txt(1), false)?;
+            check_type(&txt(1))?;
             Ok(resp(st, vec![("content-type", txt(1))], "", vec![(BODY_BYTES, arg(2))]))
         })(),
         "Response.redirectWith" => match arg(0) {
@@ -857,7 +930,7 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
         // The status and type go out at once; the server runs `body`, which writes the rest.
         "Response.stream" => (|| {
             let st = check_status(&arg(0))?;
-            check_header("content-type", &txt(1), false)?;
+            check_type(&txt(1))?;
             let headers = vec![("content-type", txt(1)), ("cache-control", "no-cache".to_string()), ("x-accel-buffering", "no".to_string())];
             Ok(resp(st, headers, "", vec![("stream", stream("body", vec![("body", arg(2))]))]))
         })(),

@@ -3,7 +3,7 @@
 //! `tests/it/parse.rs` checks that over real and mutated programs.
 
 use crate::foreign::{self, Read, What};
-use crate::lexer::{DocLine, EARLY_LINKS, MARKUP_VOID, ONE_TOO_MANY, PResult, T, Tok, check_delimiters, lex_with_docs, perr, too_deep};
+use crate::lexer::{DocLine, MARKUP_VOID, ONE_TOO_MANY, PResult, T, Tok, check_delimiters, early, lex_with_docs, perr, too_deep};
 use crate::resolve::{NoLabel, no_label};
 use crate::surface::*;
 
@@ -1721,13 +1721,11 @@ impl Parser {
                 }
                 let nt = self.p().clone();
                 let v = if nt.t == T::Text {
-                    let early = |w: &str| EARLY_LINKS.contains(&w.to_lowercase().as_str());
-                    if an.eq_ignore_ascii_case("rel")
-                        && let Some(word) = nt.v.split_ascii_whitespace().find(|w| early(w))
-                    {
-                        let why = "it has browsers connect to another site early, which the page's Content-Security-Policy doesn't cover";
+                    let name = an.to_ascii_lowercase();
+                    if let Some(word) = nt.v.split_ascii_whitespace().find(|w| early(&name, w)) {
+                        let why = "it has browsers turn to another site early, which the page's Content-Security-Policy doesn't cover; `live-prefetch` loads the app's own pages early";
                         let parts = DiagParts::default().id("S0111").label("not allowed in markup").note(why);
-                        return self.fail(&nt, format!("`rel` cannot say `{word}`"), parts);
+                        return self.fail(&nt, format!("`{name}` cannot say `{word}`"), parts);
                     }
                     self.next();
                     text(&nt.v, nt.pos)

@@ -154,7 +154,7 @@ pub fn headers(media: &str) -> Vec<(String, String)> {
     ];
     // Opened on its own, an SVG is a document: it may not run anything.
     if media == "image/svg+xml" {
-        hs.push(("content-security-policy".to_string(), "sandbox; default-src 'none'; style-src 'unsafe-inline'".to_string()));
+        hs.push(("content-security-policy".to_string(), shadow_runtime::http::SEALED_POLICY.to_string()));
     }
     hs
 }

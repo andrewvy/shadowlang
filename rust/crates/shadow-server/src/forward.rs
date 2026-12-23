@@ -2,7 +2,8 @@
 //! body) to the same path on an origin the environment is granted (`Http<origin>`), and the
 //! origin's answer as a Response. It is a reverse proxy a program decides about: what to strip
 //! or add before (`Request.withoutHeader`, `Request.withoutCookie`, `Request.withHeader`) and
-//! what to keep of the answer after (`Response.withoutCookie`).
+//! what to keep of the answer after (`Response.withoutCookie`). Its pages come as they are, with
+//! their own scripts and policy ([PASSED_ON]).
 //!
 //! Hop-by-hop headers and `host` never pass, either way; redirects are answered, not followed.
 //! A body the origin sends whole (up to [MAX_WHOLE]) and as UTF-8 is in the Response's body;
@@ -24,6 +25,7 @@ use crate::codestore::{Body, Streams};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::Frame;
+use shadow_runtime::http::PASSED_ON;
 use shadow_runtime::value::Value;
 use std::convert::Infallible;
 use std::sync::OnceLock;
@@ -174,7 +176,8 @@ fn hs_ref(hs: &[(String, String)]) -> Vec<(&str, String)> {
 }
 
 fn unreachable(why: &str) -> Value {
-    shadow_runtime::http::resp(502, vec![("content-type", "text/plain; charset=utf-8".into()), (UNREACHABLE, "1".into())], &format!("{why}\n"), vec![])
+    let headers = vec![("content-type", "text/plain; charset=utf-8".into()), (UNREACHABLE, "1".into())];
+    shadow_runtime::http::resp(502, headers, &format!("{why}\n"), vec![(PASSED_ON, Value::Bool(true))])
 }
 
 /// Send it and answer the origin's response as a Response value (its body kept in `streams` when it isn't whole text).
@@ -213,17 +216,17 @@ pub async fn forward(f: Forward, streams: &Streams) -> Result<Value, (Value, Str
             Err(e) => return Err((unreachable("the origin's answer broke off"), format!("Http.forward to {}: {e}", f.url))),
         };
         return Ok(match String::from_utf8(bytes.to_vec()) {
-            Ok(text) => shadow_runtime::http::resp(status, hs_ref(&hs), &text, vec![]),
+            Ok(text) => shadow_runtime::http::resp(status, hs_ref(&hs), &text, vec![(PASSED_ON, Value::Bool(true))]),
             Err(_) => {
                 let id = streams.keep(Full::new(bytes).boxed());
-                shadow_runtime::http::resp(status, hs_ref(&hs), "", vec![("passthrough", Value::text(id))])
+                shadow_runtime::http::resp(status, hs_ref(&hs), "", vec![("passthrough", Value::text(id)), (PASSED_ON, Value::Bool(true))])
             }
         });
     }
     let stream = futures::StreamExt::map(up.bytes_stream(), |c| Ok::<_, Infallible>(Frame::data(c.unwrap_or_else(|_| Bytes::new()))));
     let body: Body = BodyExt::boxed(StreamBody::new(stream));
     let id = streams.keep(body);
-    Ok(shadow_runtime::http::resp(status, hs_ref(&hs), "", vec![("passthrough", Value::text(id))]))
+    Ok(shadow_runtime::http::resp(status, hs_ref(&hs), "", vec![("passthrough", Value::text(id)), (PASSED_ON, Value::Bool(true))]))
 }
 
 /// Credentials as they go onto the wire (`Request.withAuth`): a header, or a query parameter.
@@ -358,7 +361,7 @@ pub async fn send(client: &reqwest::Client, f: Forward, auth: Option<WireAuth>) 
     }
     let text = String::from_utf8_lossy(&body).to_string();
     let bytes = Value::Bytes(std::sync::Arc::new(body));
-    Ok(Value::ctor("Ok", vec![shadow_runtime::http::resp(status, hs_ref(&hs), &text, vec![(shadow_runtime::http::BODY_BYTES, bytes)])]))
+    Ok(Value::ctor("Ok", vec![shadow_runtime::http::answered(status, hs, &text, vec![(shadow_runtime::http::BODY_BYTES, bytes)])]))
 }
 
 /// Send a request and wait only for the answer's status and headers (`Http.readStream`,
@@ -377,7 +380,7 @@ pub async fn open(client: &reqwest::Client, f: Forward, auth: Option<WireAuth>) 
         Err(_) => return Ok(Err(failure("TimedOut", None))),
     };
     let (status, hs) = head_of(&up);
-    Ok(Ok((up, shadow_runtime::http::resp(status, hs_ref(&hs), "", vec![]))))
+    Ok(Ok((up, shadow_runtime::http::answered(status, hs, "", vec![]))))
 }
 
 /// The next part of an open answer's body: Bytes, Unit at its end, or a failure (`Err(..)`).

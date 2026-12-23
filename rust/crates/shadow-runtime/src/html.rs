@@ -9,7 +9,7 @@ use crate::items::Items;
 use crate::value::*;
 use base64::Engine;
 use sha2::{Digest, Sha256};
-use shadow_lang::lexer::EARLY_LINKS;
+use shadow_lang::lexer::early;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
@@ -126,13 +126,12 @@ pub fn safe_url(u: &str) -> String {
     if scheme_ok(scheme) { u.to_string() } else { "about:invalid#blocked".into() }
 }
 
-/// What `rel` says, without [EARLY_LINKS].
-pub fn safe_rel(rel: &str) -> String {
-    let early = |w: &&str| EARLY_LINKS.contains(&w.to_lowercase().as_str());
-    if !rel.split_ascii_whitespace().any(|w| early(&w)) {
-        return rel.to_string();
+/// What the attribute `name` says, `rel` or `as`, without the words that it can't say ([early]).
+pub fn safe_words(name: &str, says: &str) -> String {
+    if !says.split_ascii_whitespace().any(|w| early(name, w)) {
+        return says.to_string();
     }
-    rel.split_ascii_whitespace().filter(|w| !early(w)).collect::<Vec<_>>().join(" ")
+    says.split_ascii_whitespace().filter(|w| !early(name, w)).collect::<Vec<_>>().join(" ")
 }
 
 pub fn escape_text(s: &str) -> String {
@@ -222,7 +221,7 @@ pub fn attr(name: &str, v: Option<Text>) -> R<Value> {
     let n = lower(name);
     let v = match v {
         Some(v) if URL_ATTRS.contains(&&*n) => Value::text(safe_url(&v)),
-        Some(v) if n == "rel" => Value::text(safe_rel(&v)),
+        Some(v) if n == "rel" || n == "as" => Value::text(safe_words(&n, &v)),
         Some(v) => Value::Text(v),
         None => Value::Unit,
     };
