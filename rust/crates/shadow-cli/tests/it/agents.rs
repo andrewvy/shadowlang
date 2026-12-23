@@ -24,7 +24,7 @@ pub fn project(dir: &Path) -> PathBuf {
     for d in [&lib, &app, &dir.join("registry")] {
         std::fs::create_dir(d).unwrap();
     }
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../libs/db/db.shd");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-libs/db.shd");
     shadow(&lib, &["init", "--no-agents"]);
     shadow(&lib, &["lib", "name", "shadowlang/db"]);
     shadow(&lib, &["edit", source.to_str().unwrap()]);

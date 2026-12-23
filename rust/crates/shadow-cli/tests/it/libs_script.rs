@@ -1,7 +1,7 @@
-//! The blessed libraries in libs/: `libs/test.sh` builds each one with this build of `shadow`, runs
-//! its tests, publishes it and runs the apps that pin them (libs/example and examples/booking).
-//! The libraries in libs/published are downloaded from the Hub's public registry. Offline, run this
-//! with SHADOW_LIBS_REGISTRY= (empty): they are skipped, and so are the apps.
+//! The blessed libraries: `libs/test.sh` downloads the releases that libs/published names from the
+//! Hub's public registry, checks and tests each with this build of `shadow`, builds the ones that
+//! have a folder in libs/, and runs the apps that pin them (libs/example and examples/booking).
+//! Offline, run this with SHADOW_LIBS_REGISTRY= (empty): the published ones and the apps are skipped.
 
 use std::path::Path;
 use std::process::Command;

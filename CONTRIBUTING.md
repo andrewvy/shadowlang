@@ -26,7 +26,7 @@ If you only change `.shd` code or docs, you never need to compile Rust.
 | Path | What it is |
 | --- | --- |
 | `rust/` | The toolchain: the `shadow` command, runtime, language server, MCP server ([rust/README.md](rust/README.md)) |
-| `libs/` | The blessed `shadowlang/*` libraries, written in Shadowlang, except the ones whose source is on the Hub ([libs/README.md](libs/README.md)) |
+| `libs/` | The blessed `shadowlang/*` libraries: which releases CI tests against, and apps that use them. Their source is in their projects on the Hub ([libs/README.md](libs/README.md)) |
 | `docs/` | The getting-started guide and reference docs |
 | `examples/` | The example app, the tutorial files and an end-to-end demo (`examples/demo.sh`) |
 | `editors/vscode/` | The VS Code extension |
@@ -43,8 +43,8 @@ cargo test -p shadow-runtime          # or: cargo nextest run -p shadow-runtime
 ```
 
 New integration tests go in the crate's `tests/it/` folder and are listed in its `main.rs`
-(see "Fast edit, build, test" in [rust/README.md](rust/README.md)). Library changes are
-tested with `libs/test.sh`.
+(see "Fast edit, build, test" in [rust/README.md](rust/README.md)). `libs/test.sh` tests
+the libraries with your build.
 
 CI runs every test on each pull request, and fails it on a compiler warning, a clippy lint or
 unformatted code. Before you push:

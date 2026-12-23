@@ -1,4 +1,4 @@
-//! The blessed library shadowlang/assets (libs/assets): its own tests pass, it publishes, and an
+//! The blessed library shadowlang/assets (rust/test-libs/assets.shd): its own tests pass, it publishes, and an
 //! app that pins it makes thumbnails and a CSS bundle by recipe and links them in a page.
 
 use std::path::Path;
@@ -55,7 +55,7 @@ fn the_assets_library_tests_publishes_and_makes_an_apps_images() {
     for d in [&lib, &app, &reg, &app.join("ui")] {
         std::fs::create_dir_all(d).unwrap();
     }
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../libs/assets/assets.shd");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-libs/assets.shd");
     ok(&lib, &reg, &["init"]);
     let edit = ok(&lib, &reg, &["edit", source.to_str().unwrap()]);
     assert!(!edit.contains("warning"), "{edit}");

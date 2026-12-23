@@ -106,8 +106,8 @@ pub async fn std_tests() -> usize {
 
 pub mod fake;
 
-/// The passkeys library's source (libs/passkeys).
-pub const PASSKEYS: &str = include_str!("../../../../../libs/passkeys/passkeys.shd");
+/// The passkeys library's source (rust/test-libs/).
+pub const PASSKEYS: &str = include_str!("../../../../test-libs/passkeys.shd");
 
 /// A codebase with std and shadowlang/passkeys pinned (published from source to a fresh folder
 /// registry with a software key), then each source edited in.

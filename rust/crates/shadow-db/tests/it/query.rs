@@ -1,4 +1,4 @@
-//! Typed queries: the `db` library (libs/db/db.shd, pure Shadowlang) builds plans, the
+//! Typed queries: the `db` library (rust/test-libs/db.shd, pure Shadowlang) builds plans, the
 //! runtime checks them, and a table's store answers them. The conformance suite: every
 //! query, on bundled SQLite and on tables kept in an object store, must give exactly what
 //! `db.eval` (the library's own Shadowlang meaning of the query) gives over the same rows.

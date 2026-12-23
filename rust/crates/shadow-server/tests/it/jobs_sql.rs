@@ -70,7 +70,7 @@ struct App {
 impl App {
     /// The server reaches the store as `served`.
     async fn new(store: Arc<dyn ObjectStore>, served: Arc<dyn ObjectStore>) -> App {
-        let lib = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../libs/db/db.shd")).unwrap();
+        let lib = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../test-libs/db.shd")).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let mut cb = Codebase::new(store.clone());
         cb.init().await.unwrap();

@@ -1,4 +1,4 @@
-//! db.atomic (libs/db/db.shd) on each database, and on tables in memory: the operations inside
+//! db.atomic (rust/test-libs/db.shd) on each database, and on tables in memory: the operations inside
 //! see each other and go in together, or none does. (races.rs has those that run at once.)
 
 use crate::common;
