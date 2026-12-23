@@ -1,11 +1,12 @@
 //! `shadow store rehash`: move a workspace's store to the hash version this build writes.
 
 use crate::approve::WAITS;
+use crate::term::version;
 use crate::workspace::{R, Workspace, err};
 use crate::{Args, out};
 use serde_json::{Value, json};
 use shadow_codebase::rehash::Rehash;
-use shadow_core::hash::{self, short_hash};
+use shadow_core::hash;
 
 pub async fn rehash_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
     let target = hash::write_version();
@@ -32,7 +33,7 @@ pub async fn rehash_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
         if ns == ptr.ns && head == ptr.head {
             continue;
         }
-        lines.push(format!("  branch {b}: {} -> {}", short_hash(&ptr.ns), short_hash(&ns)));
+        lines.push(format!("  branch {b}: {} -> {}", version(&ptr.ns), version(&ns)));
         branches.push(json!({ "branch": b, "from": ptr.ns, "to": ns }));
         if !dry_run {
             rh.flush().await?;
@@ -49,7 +50,7 @@ pub async fn rehash_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
         match ws.envs.rehash(&env, &mut rh, &ws.identity).await {
             Ok(None) => {}
             Ok(Some(m)) => {
-                lines.push(format!("  env {env}: {} -> {}", short_hash(&m.from), short_hash(&m.to)));
+                lines.push(format!("  env {env}: {} -> {}", version(&m.from), version(&m.to)));
                 envs.push(json!({ "env": env, "from": m.from, "to": m.to }));
             }
             Err(e) if e.code == "pending" => {

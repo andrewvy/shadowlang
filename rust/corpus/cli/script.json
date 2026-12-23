@@ -6,7 +6,7 @@
   },
   {
     "code": 0,
-    "stdout": "initialized <work>\\.shadow (branch main, identity human:local)\npinned the standard library as std (std.List.take, std.Map.insert, ...): see `shadow lib show std`\ncreated environment dev: serves main, grants {Db, Http, Clock, Random, Log, Events}, no approvals needed\n\nnext:\n  write app.shd: fn hello(name: Text): Text { \"Hello, ${name}!\" }\n  shadow edit app.shd                                   add it to main\n  shadow env set dev --route \"GET /hello/:name=hello\"   let it answer an address\n  shadow promote                                        put main on dev\n  shadow serve                                          and open http://localhost:8080/hello/you\n",
+    "stdout": "initialized <work>/.shadow (branch main, identity human:local)\npinned the standard library as std (std.List.take, std.Map.insert, ...): see `shadow lib show std`\nwrote AGENTS.md, which tells coding agents how to work here (CLAUDE.md points to it)\ncreated environment dev: serves main, grants {Db, Http, Clock, Random, Log, Events, Jobs, Derive}, no approvals needed\n\nnext:\n  write app.shd: fn hello(name: Text): Text { \"Hello, ${name}!\" }\n  shadow save app.shd                                   add it to main\n  shadow env set dev --route \"GET /hello/:name=hello\"   let it answer an address\n  shadow promote                                        put main on dev\n  shadow serve                                          and open http://localhost:8080/hello/you\n",
     "stderr": ""
   },
   {
@@ -16,12 +16,12 @@
   },
   {
     "code": 0,
-    "stdout": "patch #e884563084  #e2b336b7aa -> #7390cde14a\n  + greet  #c1ec180f44\n  + api.hello  #ec9a14b5c6\n  + api.createUser  #6518abd86c\n  + api.getUser  #fd1e596daf\n  + api.countUsers  #a96753ff99\n  + greetsByName  #35ed8f7ef1\n  + createThenGet  #c96b60cb4d\n",
+    "stdout": "✓ main is now soaring-cloud 7390cd\n  + greet, api.hello, api.createUser, api.getUser, api.countUsers, greetsByName, createThenGet\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "no change: greet, api.hello, api.createUser, api.getUser, api.countUsers, greetsByName, createThenGet hashed to the same definition(s). Nothing to redeploy.\n",
+    "stdout": "main has all of app.shd already\n",
     "stderr": ""
   },
   {
@@ -91,22 +91,22 @@
   },
   {
     "code": 0,
-    "stdout": "promote prod: (empty) -> #7390cde14a\n  tests: 2/2 pass (0 run, 2 cached by hash)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Log}  (+Db +Log)\n  effects GET /users/:id: {Db}  (+Db)\n  effects GET /users: {Db}  (+Db)\n  routes: +GET /hello/:name, +POST /users/:id, +GET /users/:id, +GET /users\npromoted: prod now serves #7390cde14a\n",
+    "stdout": "promote prod: (empty) -> #7390cde14a\n  tests: 2/2 pass (0 run, 2 cached by hash)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Log}  (+Db +Log)\n    writes the key-value store\n  effects GET /users/:id: {Db}  (+Db)\n    reads the key-value store\n  effects GET /users: {Db}  (+Db)\n    reads the key-value store\n  routes: +GET /hello/:name, +POST /users/:id, +GET /users/:id, +GET /users\n✓ prod is now soaring-cloud 7390cd\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "prod  #7390cde14a  last changed by local\n  main, up to date: users API\n  relaxed: no human approval needed\n  grants {Db, Log}\n  GET /hello/:name -> api.hello  #ec9a14b5c6\n  POST /users/:id -> api.createUser  #6518abd86c\n  GET /users/:id -> api.getUser  #fd1e596daf\n  GET /users -> api.countUsers  #a96753ff99\n  rollback window: (none)\n",
+    "stdout": "prod  soaring-cloud 7390cd  last changed by you\n  main, up to date: users API\n  relaxed: no human approval needed\n  grants {Db, Log}\n  GET /hello/:name -> api.hello\n  POST /users/:id -> api.createUser\n  GET /users/:id -> api.getUser\n  GET /users -> api.countUsers\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "dev   #e2b336b7aa  main, 1 behind    Add shadowlang/std 0.1.0\nprod  #7390cde14a  main, up to date  users API\n",
+    "stdout": "dev   proud-horizon e2b336  main, 1 behind    Add shadowlang/std 0.1.0\nprod  soaring-cloud 7390cd  main, up to date  users API\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "patch #247279e874  #7390cde14a -> #3f05be3ebf\n  → greet renamed to text.greet  (hash unchanged)\n",
+    "stdout": "✓ main is now jovial-bamboo 3f05be\n  ~ greet → text.greet\n",
     "stderr": ""
   },
   {
@@ -116,47 +116,47 @@
   },
   {
     "code": 0,
-    "stdout": "forked main -> feature at #3f05be3ebf\n",
+    "stdout": "✓ Made feature from main, at jovial-bamboo 3f05be\n  --on feature works on it\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "patch #0e17606244  #3f05be3ebf -> #41b2491f89\n  ~ api.hello  #ec9a14b5c6 -> #bcbc4be065\n",
+    "stdout": "✓ feature is now keen-hill 41b249\n  ~ api.hello\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "~ api.hello  #ec9a14b5c6 -> #bcbc4be065\n",
+    "stdout": "~ api.hello\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "main     #3f05be3ebf           Rename greet to text.greet\nfeature  #41b2491f89  1 ahead  warmer hello\n",
+    "stdout": "main     jovial-bamboo 3f05be           Rename greet to text.greet\nfeature  keen-hill 41b249      1 ahead  warmer hello\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "patch #0943b6bcc5  #3f05be3ebf -> #41b2491f89\n  ~ api.hello  #ec9a14b5c6 -> #bcbc4be065\n",
+    "stdout": "✓ main is now keen-hill 41b249\n  ~ api.hello\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "promote prod: #7390cde14a -> #41b2491f89\n  tests: 2/2 pass (0 run, 2 cached by hash)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Log}\n  effects GET /users/:id: {Db}\n  effects GET /users: {Db}\npromoted: prod now serves #41b2491f89\n",
+    "stdout": "promote prod: #7390cde14a -> #41b2491f89\n  tests: 2/2 pass (0 run, 2 cached by hash)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Log}\n  effects GET /users/:id: {Db}\n  effects GET /users: {Db}\n✓ prod is now keen-hill 41b249\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "prod  #41b2491f89  last changed by local\n  main, up to date: Merge feature: warmer hello\n  relaxed: no human approval needed\n  grants {Db, Log}\n  GET /hello/:name -> api.hello  #bcbc4be065\n  POST /users/:id -> api.createUser  #6518abd86c\n  GET /users/:id -> api.getUser  #fd1e596daf\n  GET /users -> api.countUsers  #a96753ff99\n  rollback window: #7390cde14a\n",
+    "stdout": "prod  keen-hill 41b249  last changed by you\n  main, up to date: Merge feature: warmer hello\n  relaxed: no human approval needed\n  grants {Db, Log}\n  GET /hello/:name -> api.hello\n  POST /users/:id -> api.createUser\n  GET /users/:id -> api.getUser\n  GET /users -> api.countUsers\n  can go back to soaring-cloud 7390cd  (shadow rollback prod)\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "rolled back prod to #7390cde14a\n",
+    "stdout": "✓ prod is back on soaring-cloud 7390cd\n  - Merge feature: warmer hello\n  - Rename greet to text.greet\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "prod  #7390cde14a  last changed by local\n  main, 2 behind: users API\n  relaxed: no human approval needed\n  grants {Db, Log}\n  GET /hello/:name -> api.hello  #ec9a14b5c6\n  POST /users/:id -> api.createUser  #6518abd86c\n  GET /users/:id -> api.getUser  #fd1e596daf\n  GET /users -> api.countUsers  #a96753ff99\n  rollback window: (none)\n",
+    "stdout": "prod  soaring-cloud 7390cd  last changed by you\n  main, 2 behind: users API\n  relaxed: no human approval needed\n  grants {Db, Log}\n  GET /hello/:name -> api.hello\n  POST /users/:id -> api.createUser\n  GET /users/:id -> api.getUser\n  GET /users -> api.countUsers\n  was rolled back from keen-hill 41b249  (shadow forward prod)\n",
     "stderr": ""
   },
   {
@@ -171,7 +171,7 @@
   },
   {
     "code": 0,
-    "stdout": "prod  #7390cde14a  last changed by local\n  main, 2 behind: users API\n  relaxed: no human approval needed\n  grants {Db, Log, Clock}\n  GET /hello/:name -> api.hello  #ec9a14b5c6\n  POST /users/:id -> api.createUser  #6518abd86c\n  GET /users/:id -> api.getUser  #fd1e596daf\n  GET /users -> api.countUsers  #a96753ff99\n  GET /bye/:name -> api.hello  (staged: live at the next promote)\n  rollback window: (none)\n",
+    "stdout": "prod  soaring-cloud 7390cd  last changed by you\n  main, 2 behind: users API\n  relaxed: no human approval needed\n  grants {Db, Log, Clock}\n  GET /hello/:name -> api.hello\n  POST /users/:id -> api.createUser\n  GET /users/:id -> api.getUser\n  GET /users -> api.countUsers\n  GET /bye/:name -> api.hello  (staged: live at the next promote)\n  was rolled back from keen-hill 41b249  (shadow forward prod)\n",
     "stderr": ""
   },
   {
@@ -181,27 +181,27 @@
   },
   {
     "code": 0,
-    "stdout": "patch #c15cb8f1aa  #41b2491f89 -> #955442a1fd\n  ~ api.createUser  #6518abd86c -> #512c1d3f80\n  ↻ createThenGet  #c96b60cb4d -> #a33d2b2934  (dependency changed)\n",
+    "stdout": "✓ main is now deft-osprey 1ed680\n  ~ api.createUser\n    used by createThenGet\n",
     "stderr": ""
   },
   {
     "code": 1,
-    "stdout": "promote prod: #7390cde14a -> #955442a1fd\n  tests: 2/2 pass (1 run, 1 cached by hash)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Email, Log}  (+Email)\n  effects GET /users/:id: {Db}\n  effects GET /users: {Db}\n  effects GET /bye/:name: {}\n  routes: +GET /bye/:name\n  irreversible effects reachable: Email\n  BLOCKED (1):\n    - POST /users/:id needs Email, which prod does not grant\n      to unblock (needs a human): promote it with `--grant 'Email'`, which grants that with this version\n      or: remove the Email call from the code behind POST /users/:id\n",
+    "stdout": "promote prod: #7390cde14a -> #1ed6806dac\n  tests: 2/2 pass (1 run, 1 cached by hash)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Declassify, Log}  (+Declassify)\n    writes the key-value store; calls +secret data public (\"send the welcome email\")\n  effects GET /users/:id: {Db}\n  effects GET /users: {Db}\n  effects GET /bye/:name: {}\n  routes: +GET /bye/:name\n  irreversible effects reachable: Declassify\n  BLOCKED (1):\n    - POST /users/:id needs Declassify, which prod does not grant\n      to unblock (needs a human): promote it with `--grant 'Declassify'`, which grants that with this version\n      or: remove the Declassify call from the code behind POST /users/:id\n",
     "stderr": ""
   },
   {
     "code": 2,
-    "stdout": "promote prod: #7390cde14a -> #955442a1fd\n  tests: 2/2 pass (0 run, 2 cached by hash)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Email, Log}  (+Email)\n  effects GET /users/:id: {Db}\n  effects GET /users: {Db}\n  effects GET /bye/:name: {}\n  routes: +GET /bye/:name\n  irreversible effects reachable: Email\n  BLOCKED (1):\n    - POST /users/:id needs Email, which prod does not grant\n      to unblock (needs a human): promote it with `--grant 'Email'`, which grants that with this version\n      or: remove the Email call from the code behind POST /users/:id\n",
+    "stdout": "promote prod: #7390cde14a -> #1ed6806dac\n  tests: 2/2 pass (0 run, 2 cached by hash)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Declassify, Log}  (+Declassify)\n    writes the key-value store; calls +secret data public (\"send the welcome email\")\n  effects GET /users/:id: {Db}\n  effects GET /users: {Db}\n  effects GET /bye/:name: {}\n  routes: +GET /bye/:name\n  irreversible effects reachable: Declassify\n  BLOCKED (1):\n    - POST /users/:id needs Declassify, which prod does not grant\n      to unblock (needs a human): promote it with `--grant 'Declassify'`, which grants that with this version\n      or: remove the Declassify call from the code behind POST /users/:id\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "#c15cb8f1aa  2026-12-19T16:28:16.270Z  human:local  welcome email  (2 ops)\n#0943b6bcc5  2026-12-19T16:28:13.898Z  human:local  Merge feature: warmer hello  (1 op)\n#247279e874  2026-12-19T16:28:12.506Z  human:local  Rename greet to text.greet  (1 op)\n#e884563084  2026-12-19T16:28:08.177Z  human:local  users API  (7 ops)\n#ffdf5a10f6  2026-12-19T16:28:07.663Z  human:local  Add shadowlang/std 0.1.0  (76 ops)\n",
+    "stdout": "main  ○  welcome email                you  just now  deft-osprey 1ed680\n      ○  Merge feature: warmer hello  you  just now  keen-hill 41b249\n      ○  Rename greet to text.greet   you  just now  jovial-bamboo 3f05be\nprod  ●  users API                    you  just now  soaring-cloud 7390cd\ndev   ●  Add shadowlang/std 0.1.0     you  just now  proud-horizon e2b336\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "#c15cb8f1aa  2026-12-19T16:28:16.270Z  human:local  welcome email  (2 ops)\n#0943b6bcc5  2026-12-19T16:28:13.898Z  human:local  Merge feature: warmer hello  (1 op)\n",
+    "stdout": "main  ○  welcome email                you  just now  deft-osprey 1ed680\n      ○  Merge feature: warmer hello  you  just now  keen-hill 41b249\n      ┆  1 more\nprod  ●  users API                    you  just now  soaring-cloud 7390cd\ndev   ●  Add shadowlang/std 0.1.0     you  just now  proud-horizon e2b336\n",
     "stderr": ""
   },
   {
@@ -216,7 +216,7 @@
   },
   {
     "code": 1,
-    "stdout": "error[eq_op]: both sides of `==` are the same expression\n --> linty.shd:3:6  (in `pick`)\n  |\n3 |   if a == a { b } else { b }\n  |      ^^^^^^ this is always `true`\n  |\n  = note: `eq_op` is an error by default (correctness lints); `shadow lint set eq_op warn` makes it a warning\nhelp: one side probably names the wrong value\n\nwarning[unused_variable]: unused binding `unused`\n --> linty.shd:2:7  (in `pick`)\n  |\n2 |   let unused = a;\n  |       ^^^^^^ never used\n  |\n  = note: `unused_variable` is a warning by default (suspicious lints); `shadow lint allow unused_variable --in pick` silences it here\nhelp: remove it; its value has no effects\n  |\n2 |   let unused = a;\n  |   --------------- remove this line\n\nwarning[if_same_then_else]: both branches of this `if` are the same\n --> linty.shd:3:3  (in `pick`)\n  |\n3 |   if a == a { b } else { b }\n  |   ^^^^^^^^^^^^^^^^^^^^^^^^^^ the condition makes no difference\n  |\n  = note: `if_same_then_else` is a warning by default (suspicious lints); `shadow lint allow if_same_then_else --in pick` silences it here\nhelp: if that is intended, use the branch directly; otherwise change one of them\n  |\n3 |   b\n  |   ~\n\nwarning: `linty.shd` generated 2 warnings (run `shadow fix linty.shd` to apply 1 suggestion)\n\nerror: 1 lint error (set to deny): `shadow edit linty.shd` will refuse this file until it is fixed\n",
+    "stdout": "error[eq_op]: both sides of `==` are the same expression\n --> linty.shd:3:6  (in `pick`)\n  |\n3 |   if a == a { b } else { b }\n  |      ^^^^^^ this is always `true`\n  |\n  = note: `eq_op` is an error by default (correctness lints); `shadow lint set eq_op warn` makes it a warning\nhelp: one side probably names the wrong value\n\nwarning[unused_variable]: unused binding `unused`\n --> linty.shd:2:7  (in `pick`)\n  |\n2 |   let unused = a;\n  |       ^^^^^^ never used\n  |\n  = note: `unused_variable` is a warning by default (suspicious lints); `shadow lint allow unused_variable --in pick` silences it here\nhelp: remove it; its value has no effects\n  |\n2 |   let unused = a;\n  |   --------------- remove this line\n\nwarning[if_same_then_else]: both branches of this `if` are the same\n --> linty.shd:3:3  (in `pick`)\n  |\n3 |   if a == a { b } else { b }\n  |   ^^^^^^^^^^^^^^^^^^^^^^^^^^ the condition makes no difference\n  |\n  = note: `if_same_then_else` is a warning by default (suspicious lints); `shadow lint allow if_same_then_else --in pick` silences it here\nhelp: if that is intended, use the branch directly; otherwise change one of them\n  |\n3 |   b\n  |   ~\n\nwarning: `linty.shd` generated 2 warnings (run `shadow fix linty.shd` to apply 1 suggestion)\n\nerror: 1 lint error (set to deny): `shadow save linty.shd` will refuse this file until it is fixed\n",
     "stderr": ""
   },
   {
@@ -226,7 +226,7 @@
   },
   {
     "code": 1,
-    "stdout": "error[unused_variable]: unused binding `unused`\n --> linty.shd:2:7  (in `pick`)\n  |\n2 |   let unused = a;\n  |       ^^^^^^ never used\n  |\n  = note: `unused_variable` is set to deny by the `suspicious` group in this workspace; `shadow lint set unused_variable warn` makes it a warning\nhelp: remove it; its value has no effects\n  |\n2 |   let unused = a;\n  |   --------------- remove this line\n\nerror[if_same_then_else]: both branches of this `if` are the same\n --> linty.shd:3:3  (in `pick`)\n  |\n3 |   if a == a { b } else { b }\n  |   ^^^^^^^^^^^^^^^^^^^^^^^^^^ the condition makes no difference\n  |\n  = note: `if_same_then_else` is set to deny by the `suspicious` group in this workspace; `shadow lint set if_same_then_else warn` makes it a warning\nhelp: if that is intended, use the branch directly; otherwise change one of them\n  |\n3 |   b\n  |   ~\n\nerror[eq_op]: both sides of `==` are the same expression\n --> linty.shd:3:6  (in `pick`)\n  |\n3 |   if a == a { b } else { b }\n  |      ^^^^^^ this is always `true`\n  |\n  = note: `eq_op` is an error by default (correctness lints); `shadow lint set eq_op warn` makes it a warning\nhelp: one side probably names the wrong value\n\nerror: 3 lint errors (set to deny): `shadow edit linty.shd` will refuse this file until they are fixed\n",
+    "stdout": "error[unused_variable]: unused binding `unused`\n --> linty.shd:2:7  (in `pick`)\n  |\n2 |   let unused = a;\n  |       ^^^^^^ never used\n  |\n  = note: `unused_variable` is set to deny by the `suspicious` group in this workspace; `shadow lint set unused_variable warn` makes it a warning\nhelp: remove it; its value has no effects\n  |\n2 |   let unused = a;\n  |   --------------- remove this line\n\nerror[if_same_then_else]: both branches of this `if` are the same\n --> linty.shd:3:3  (in `pick`)\n  |\n3 |   if a == a { b } else { b }\n  |   ^^^^^^^^^^^^^^^^^^^^^^^^^^ the condition makes no difference\n  |\n  = note: `if_same_then_else` is set to deny by the `suspicious` group in this workspace; `shadow lint set if_same_then_else warn` makes it a warning\nhelp: if that is intended, use the branch directly; otherwise change one of them\n  |\n3 |   b\n  |   ~\n\nerror[eq_op]: both sides of `==` are the same expression\n --> linty.shd:3:6  (in `pick`)\n  |\n3 |   if a == a { b } else { b }\n  |      ^^^^^^ this is always `true`\n  |\n  = note: `eq_op` is an error by default (correctness lints); `shadow lint set eq_op warn` makes it a warning\nhelp: one side probably names the wrong value\n\nerror: 3 lint errors (set to deny): `shadow save linty.shd` will refuse this file until they are fixed\n",
     "stderr": ""
   },
   {
@@ -306,12 +306,12 @@
   },
   {
     "code": 0,
-    "stdout": "promote dev: #e2b336b7aa -> #955442a1fd\n  tests: 2/2 pass (0 run, 2 cached by hash)\npromoted: dev now serves #955442a1fd\n",
+    "stdout": "promote dev: #e2b336b7aa -> #1ed6806dac\n  tests: 2/2 pass (0 run, 2 cached by hash)\n✓ dev is now deft-osprey 1ed680\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "dev  #955442a1fd  last changed by local\n  main, up to date: welcome email\n  relaxed: no human approval needed\n  grants {Db, Http, Clock, Random, Log, Events}\n  rollback window: #e2b336b7aa\n",
+    "stdout": "dev  deft-osprey 1ed680  last changed by you\n  main, up to date: welcome email\n  relaxed: no human approval needed\n  grants {Db, Http, Clock, Random, Log, Events, Jobs, Derive}\n  can go back to proud-horizon e2b336  (shadow rollback dev)\n",
     "stderr": ""
   },
   {
@@ -326,12 +326,12 @@
   },
   {
     "code": 0,
-    "stdout": "trust root sh1_9b947eb83ca1cd7431113a21677ac6a2  (DEVELOPMENT: software human keys, no presence check)\n  1 entry; threshold 1 person; touch required\n  keys:\n    human:morgan         human ssh-ed25519 (software)  SHA256:ST6qrYR6VsUlGuvQ9PbkNUuANASDtARtQwaUAadf8Tg\n  hub: none named (clients pin the key their store reports)\n  strict environments: none\npinned in <work>\\.shadow/config.json. Give this root to every machine that verifies: SHADOW_TRUST_ROOT=sh1_9b947eb83ca1cd7431113a21677ac6a2\n",
+    "stdout": "trust root sh1_bcf126385e3efa48e69aaa6c1b0795b4  (DEVELOPMENT: software human keys, no presence check)\n  1 entry; threshold 1 person; touch required\n  keys:\n    human:morgan         human ssh-ed25519 (software)  SHA256:BskbQDIzxxwAtPzpgGRivCWFLcI6qURED1j/9EkL0OI\n  hub: none named (clients pin the key their store reports)\n  strict environments: none\n  branch main: 1 person approves an agent's changes\npinned in <work>/.shadow/config.json. Give this root to every machine that verifies: SHADOW_TRUST_ROOT=sh1_bcf126385e3efa48e69aaa6c1b0795b4\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "trust root sh1_9b947eb83ca1cd7431113a21677ac6a2  (DEVELOPMENT: software human keys, no presence check)\n  1 entry; threshold 1 person; touch required\n  keys:\n    human:morgan         human ssh-ed25519 (software)  SHA256:ST6qrYR6VsUlGuvQ9PbkNUuANASDtARtQwaUAadf8Tg\n  hub: none named (clients pin the key their store reports)\n  strict environments: none\n",
+    "stdout": "trust root sh1_bcf126385e3efa48e69aaa6c1b0795b4  (DEVELOPMENT: software human keys, no presence check)\n  1 entry; threshold 1 person; touch required\n  keys:\n    human:morgan         human ssh-ed25519 (software)  SHA256:BskbQDIzxxwAtPzpgGRivCWFLcI6qURED1j/9EkL0OI\n  hub: none named (clients pin the key their store reports)\n  strict environments: none\n  branch main: 1 person approves an agent's changes\n",
     "stderr": ""
   },
   {
@@ -342,16 +342,16 @@
   {
     "code": 0,
     "stdout": "Require approvals for prod: trust entry 1 is in the log\n",
-    "stderr": "prod already serves #7390cde14a. Signing this also approves that version as it is; every change after it needs approval.\n"
+    "stderr": "prod already serves soaring-cloud 7390cd. Signing this also approves that version as it is; every change after it needs approval.\n"
   },
   {
     "code": 0,
-    "stdout": "trust root sh1_9b947eb83ca1cd7431113a21677ac6a2  (DEVELOPMENT: software human keys, no presence check)\n  2 entries; threshold 1 person; touch required\n  keys:\n    human:morgan         human ssh-ed25519 (software)  SHA256:ST6qrYR6VsUlGuvQ9PbkNUuANASDtARtQwaUAadf8Tg\n  hub: none named (clients pin the key their store reports)\n  strict environments:\n    prod: approve always, 1 person, rollback by anyone\n",
+    "stdout": "trust root sh1_bcf126385e3efa48e69aaa6c1b0795b4  (DEVELOPMENT: software human keys, no presence check)\n  2 entries; threshold 1 person; touch required\n  keys:\n    human:morgan         human ssh-ed25519 (software)  SHA256:BskbQDIzxxwAtPzpgGRivCWFLcI6qURED1j/9EkL0OI\n  hub: none named (clients pin the key their store reports)\n  strict environments:\n    prod: approve always, 1 person, rollback by anyone\n  branch main: 1 person approves an agent's changes\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "prod  #7390cde14a  last changed by local\n  main, 3 behind: users API\n  strict: approve always, 1 person, rollback by anyone\n  grants {Db, Log, Clock}\n  GET /hello/:name -> api.hello  #ec9a14b5c6\n  POST /users/:id -> api.createUser  #6518abd86c\n  GET /users/:id -> api.getUser  #fd1e596daf\n  GET /users -> api.countUsers  #a96753ff99\n  GET /bye/:name -> api.hello  (staged: live at the next promote)\n  rollback window: (none)\n",
+    "stdout": "prod  soaring-cloud 7390cd  last changed by local\n  main, 3 behind: users API\n  strict: approve always, 1 person, rollback by anyone\n  grants {Db, Log, Clock}\n  GET /hello/:name -> api.hello\n  POST /users/:id -> api.createUser\n  GET /users/:id -> api.getUser\n  GET /users -> api.countUsers\n  GET /bye/:name -> api.hello  (staged: live at the next promote)\n  was rolled back from keen-hill 41b249  (shadow forward prod)\n",
     "stderr": ""
   },
   {
@@ -361,7 +361,7 @@
   },
   {
     "code": 0,
-    "stdout": "[\n  {\n    \"name\": \"api.countUsers\",\n    \"hash\": \"sh1_a96753ff99a5671389cbde3daef200e3\",\n    \"kind\": \"fn\",\n    \"sig\": \"fn() -> Text / {Db}\"\n  },\n  {\n    \"name\": \"api.createUser\",\n    \"hash\": \"sh1_512c1d3f803e3ab76b2aff80a8a07ca3\",\n    \"kind\": \"fn\",\n    \"sig\": \"fn(Text, Text) -> Text / {Db, Email, Log}\"\n  },\n  {\n    \"name\": \"api.getUser\",\n    \"hash\": \"sh1_fd1e596daf1389a6852a1d7559863b85\",\n    \"kind\": \"fn\",\n    \"sig\": \"fn(Text) -> Text / {Db}\"\n  },\n  {\n    \"name\": \"api.hello\",\n    \"hash\": \"sh1_bcbc4be0652636d874ab80baa70b81de\",\n    \"kind\": \"fn\",\n    \"sig\": \"fn(Text) -> Text\"\n  },\n  {\n    \"name\": \"createThenGet\",\n    \"hash\": \"sh1_a33d2b29345f3c3fc1d5c22fa1e11b2b\",\n    \"kind\": \"test\",\n    \"sig\": \"fn() -> Bool\"\n  },\n  {\n    \"name\": \"greetsByName\",\n    \"hash\": \"sh1_35ed8f7ef12769fa8e7f1745731ae38c\",\n    \"kind\": \"test\",\n    \"sig\": \"fn() -> Bool\"\n  },\n  {\n    \"name\": \"std\",\n    \"hash\": \"sh1_94f530545309622ce239fc53cd123bd6\",\n    \"kind\": \"lib\",\n    \"sig\": \"shadowlang/std 0.1.0\"\n  },\n  {\n    \"name\": \"text.greet\",\n    \"hash\": \"sh1_c1ec180f449e449e2886edac1510ea6c\",\n    \"kind\": \"fn\",\n    \"sig\": \"fn(Text) -> Text\"\n  }\n]\n",
+    "stdout": "[\n  {\n    \"name\": \"api.countUsers\",\n    \"hash\": \"sh1_a96753ff99a5671389cbde3daef200e3\",\n    \"kind\": \"fn\",\n    \"sig\": \"fn() -> Text / {Db}\"\n  },\n  {\n    \"name\": \"api.createUser\",\n    \"hash\": \"sh1_e767ec7ede42be5642bc4eac193b4fb6\",\n    \"kind\": \"fn\",\n    \"sig\": \"fn(Text, Text) -> Text / {Db, Declassify, Log}\"\n  },\n  {\n    \"name\": \"api.getUser\",\n    \"hash\": \"sh1_fd1e596daf1389a6852a1d7559863b85\",\n    \"kind\": \"fn\",\n    \"sig\": \"fn(Text) -> Text / {Db}\"\n  },\n  {\n    \"name\": \"api.hello\",\n    \"hash\": \"sh1_bcbc4be0652636d874ab80baa70b81de\",\n    \"kind\": \"fn\",\n    \"sig\": \"fn(Text) -> Text\"\n  },\n  {\n    \"name\": \"createThenGet\",\n    \"hash\": \"sh1_c63ce80d53c161f0524b481c34183e83\",\n    \"kind\": \"test\",\n    \"sig\": \"fn() -> Bool\"\n  },\n  {\n    \"name\": \"greetsByName\",\n    \"hash\": \"sh1_35ed8f7ef12769fa8e7f1745731ae38c\",\n    \"kind\": \"test\",\n    \"sig\": \"fn() -> Bool\"\n  },\n  {\n    \"name\": \"std\",\n    \"hash\": \"sh1_94f530545309622ce239fc53cd123bd6\",\n    \"kind\": \"lib\",\n    \"sig\": \"shadowlang/std 0.1.0\"\n  },\n  {\n    \"name\": \"text.greet\",\n    \"hash\": \"sh1_c1ec180f449e449e2886edac1510ea6c\",\n    \"kind\": \"fn\",\n    \"sig\": \"fn(Text) -> Text\"\n  }\n]\n",
     "stderr": ""
   },
   {
@@ -371,7 +371,7 @@
   },
   {
     "code": 0,
-    "stdout": "{\n  \"env\": \"prod\",\n  \"seq\": 5,\n  \"ns\": \"sh1_7390cde14ace607e1fa734d45a1bdee9\",\n  \"entries\": {\n    \"GET /hello/:name\": \"sh1_ec9a14b5c6b16b98851eced85d2e1734\",\n    \"POST /users/:id\": \"sh1_6518abd86cb4655d2e08979c78740203\",\n    \"GET /users/:id\": \"sh1_fd1e596daf1389a6852a1d7559863b85\",\n    \"GET /users\": \"sh1_a96753ff99a5671389cbde3daef200e3\"\n  },\n  \"config\": {\n    \"routes\": {\n      \"GET /hello/:name\": \"api.hello\",\n      \"POST /users/:id\": \"api.createUser\",\n      \"GET /users/:id\": \"api.getUser\",\n      \"GET /users\": \"api.countUsers\",\n      \"GET /bye/:name\": \"api.hello\"\n    },\n    \"grants\": [\n      \"Db\",\n      \"Log\",\n      \"Clock\"\n    ],\n    \"policy\": {\n      \"requireTests\": true,\n      \"blockHoles\": true\n    }\n  },\n  \"history\": [],\n  \"evidence\": \"sh1_b178e39faf472a7c768cba82a2d69db2\",\n  \"prev\": \"sh1_9c29acdaaf1c51e9d50c3685688ebfe7\",\n  \"signer\": \"human:local\",\n  \"v\": 2,\n  \"entryHistory\": [],\n  \"approvalHistory\": [],\n  \"keyId\": \"SHA256:XMlZTeLgblcO0UOZmaaqYXKnZNxXp2P37NW2JXpV4Rk\",\n  \"sig\": {\n    \"keyId\": \"SHA256:XMlZTeLgblcO0UOZmaaqYXKnZNxXp2P37NW2JXpV4Rk\",\n    \"format\": \"sshsig\",\n    \"sig\": \"U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgpv0I+8So6hzN9RMFu5DaQCAyst5Lfr3zR4+zYMRgDzsAAAAOc2hhZG93bGFuZy1lbnYAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAblUHgFEs2SpLxnLTujnJMn5m8WQinilUndf/QQf90V6VvPPGciKSTZgCFcNvLCKILPAN7FuZSgxVqMhhyZq7Cg==\"\n  }\n}\n",
+    "stdout": "{\n  \"v\": 2,\n  \"env\": \"prod\",\n  \"seq\": 5,\n  \"ns\": \"sh1_7390cde14ace607e1fa734d45a1bdee9\",\n  \"entries\": {\n    \"GET /hello/:name\": \"sh1_ec9a14b5c6b16b98851eced85d2e1734\",\n    \"POST /users/:id\": \"sh1_6518abd86cb4655d2e08979c78740203\",\n    \"GET /users/:id\": \"sh1_fd1e596daf1389a6852a1d7559863b85\",\n    \"GET /users\": \"sh1_a96753ff99a5671389cbde3daef200e3\"\n  },\n  \"config\": {\n    \"routes\": {\n      \"GET /hello/:name\": \"api.hello\",\n      \"POST /users/:id\": \"api.createUser\",\n      \"GET /users/:id\": \"api.getUser\",\n      \"GET /users\": \"api.countUsers\",\n      \"GET /bye/:name\": \"api.hello\"\n    },\n    \"grants\": [\n      \"Db\",\n      \"Log\",\n      \"Clock\"\n    ],\n    \"policy\": {\n      \"requireTests\": true,\n      \"blockHoles\": true\n    }\n  },\n  \"history\": [],\n  \"entryHistory\": [],\n  \"approvalHistory\": [],\n  \"evidence\": \"sh1_5b4363069089697ca069fb6fb53322eb\",\n  \"prev\": \"sh1_aab2053ce9c8779ad57d9316a3166142\",\n  \"rolledBack\": [\n    \"sh1_41b2491f8946ad2aedd7200b3913d3f5\"\n  ],\n  \"signer\": \"human:local\",\n  \"keyId\": \"SHA256:+2Xg2FWZIc8ELt6Shw5hOSPW1kyihjebycFyu6mAcdY\",\n  \"sig\": {\n    \"format\": \"sshsig\",\n    \"keyId\": \"SHA256:+2Xg2FWZIc8ELt6Shw5hOSPW1kyihjebycFyu6mAcdY\",\n    \"sig\": \"U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgJU7H/g0PyoTej7/wgRMJYKvmNUkcpnGNkSHzkM0bDoIAAAAOc2hhZG93bGFuZy1lbnYAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAS81eRmUdUxq3UXCXxFbJpSDhk589ibPvFDiIz2dVThqpWrANcYEdd4wtz1AHop34dxwO1/zmdBzqXFv7kxphAg==\",\n    \"alg\": \"ed25519\"\n  }\n}\n",
     "stderr": ""
   },
   {

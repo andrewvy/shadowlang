@@ -1968,7 +1968,7 @@ shadow trust env prod --strict
 ```
 
 ```
-prod already serves #15a42ae966. Signing this also approves that version as it is; every change after it needs approval.
+prod already serves coastal-fern 15a42a. Signing this also approves that version as it is; every change after it needs approval.
 Require approvals for prod: trust entry 1 is in the log
 ```
 
@@ -2130,7 +2130,7 @@ shadow hub server add root@203.0.113.7 --env prod
 ```
 prod of morgan/notes on root@203.0.113.7
 ✓ Joined morgan/notes as web1, a server of prod
-✓ web1 runs #c2b96391f0 at http://203.0.113.7:8080
+✓ web1 runs kind-jasmine c2b963 at http://203.0.113.7:8080
 
   Options  /var/lib/shadow/morgan/notes/prod/env, then systemctl restart shadow-notes-prod
   Data     /var/lib/shadow/morgan/notes/prod/data

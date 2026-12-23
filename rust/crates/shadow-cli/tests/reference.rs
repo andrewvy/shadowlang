@@ -541,23 +541,36 @@ fn a_strict_environment_moves_once_a_human_approves() {
     assert!(ns.starts_with("sh2_") || r[4].stdout.contains("\"ns\": \"sh2_"), "prod serves sh2 now: {}", show(4));
 }
 
-/// This build's run against what is recorded in rust/corpus/cli/<name>.json, or recorded there:
-/// the steps that differ.
+/// This build's run against what is recorded in rust/corpus/cli/<name>.json. With
+/// `SHADOW_WRITE_REFERENCE` set, the steps that differ are recorded there first.
 fn compare_or_record(name: &str, steps: &[Vec<&str>], rs: &[Step], rs_work: &Path) {
     let mut want = reference(name);
     if std::env::var_os("SHADOW_WRITE_REFERENCE").is_some() {
-        let shared: HashSet<String> = tokens(&want).intersection(&tokens(rs)).cloned().collect();
-        let (was, now) = (normalize(&want, &reference_work(), &shared), normalize(rs, rs_work, &shared));
         let path = rs_work.display().to_string();
-        for (i, step) in rs.iter().enumerate().filter(|(i, _)| was[*i] != now[*i]) {
-            let said = |s: &str| s.replace(&path, "<work>");
-            want[i] = Step { code: step.code, stdout: said(&step.stdout), stderr: said(&step.stderr) };
+        let said = |s: &str| s.replace(&path, "<work>");
+        // Where a step that differs names what another step names, by an id made at random, they
+        // are all recorded again.
+        for only_these in [true, false] {
+            let differ = differing(&want, rs, rs_work);
+            if differ.is_empty() {
+                break;
+            }
+            for (i, step) in rs.iter().enumerate().filter(|(i, _)| !only_these || differ.contains(i)) {
+                want[i] = Step { code: step.code, stdout: said(&step.stdout), stderr: said(&step.stderr) };
+            }
         }
         let all: Vec<serde_json::Value> = want.iter().map(|s| serde_json::json!({ "code": s.code, "stdout": s.stdout, "stderr": s.stderr })).collect();
         let to = repo().join("rust/corpus/cli").join(format!("{name}.json"));
         std::fs::write(to, serde_json::to_string_pretty(&all).unwrap() + "\n").unwrap();
     }
     compare(steps, &want, &reference_work(), rs, rs_work);
+}
+
+/// The steps of a run that don't say what is recorded for them.
+fn differing(want: &[Step], rs: &[Step], rs_work: &Path) -> Vec<usize> {
+    let shared: HashSet<String> = tokens(want).intersection(&tokens(rs)).cloned().collect();
+    let (was, now) = (normalize(want, &reference_work(), &shared), normalize(rs, rs_work, &shared));
+    (0..rs.len()).filter(|i| was[*i] != now[*i]).collect()
 }
 
 /// The reference (`want`) against this build's run (`rs`).

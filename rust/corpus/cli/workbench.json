@@ -1,12 +1,12 @@
 [
   {
     "code": 0,
-    "stdout": "initialized <work>\\.shadow (branch main, identity human:local)\npinned the standard library as std (std.List.take, std.Map.insert, ...): see `shadow lib show std`\ncreated environment dev: serves main, grants {Db, Http, Clock, Random, Log, Events}, no approvals needed\n\nnext:\n  write app.shd: fn hello(name: Text): Text { \"Hello, ${name}!\" }\n  shadow edit app.shd                                   add it to main\n  shadow env set dev --route \"GET /hello/:name=hello\"   let it answer an address\n  shadow promote                                        put main on dev\n  shadow serve                                          and open http://localhost:8080/hello/you\n",
+    "stdout": "initialized <work>/.shadow (branch main, identity human:local)\npinned the standard library as std (std.List.take, std.Map.insert, ...): see `shadow lib show std`\nwrote AGENTS.md, which tells coding agents how to work here (CLAUDE.md points to it)\ncreated environment dev: serves main, grants {Db, Http, Clock, Random, Log, Events, Jobs, Derive}, no approvals needed\n\nnext:\n  write app.shd: fn hello(name: Text): Text { \"Hello, ${name}!\" }\n  shadow save app.shd                                   add it to main\n  shadow env set dev --route \"GET /hello/:name=hello\"   let it answer an address\n  shadow promote                                        put main on dev\n  shadow serve                                          and open http://localhost:8080/hello/you\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "patch #8ad34df2c4  #e2b336b7aa -> #7390cde14a\n  + greet  #c1ec180f44\n  + api.hello  #ec9a14b5c6\n  + api.createUser  #6518abd86c\n  + api.getUser  #fd1e596daf\n  + api.countUsers  #a96753ff99\n  + greetsByName  #35ed8f7ef1\n  + createThenGet  #c96b60cb4d\n",
+    "stdout": "✓ main is now soaring-cloud 7390cd\n  + greet, api.hello, api.createUser, api.getUser, api.countUsers, greetsByName, createThenGet\n",
     "stderr": ""
   },
   {
@@ -66,7 +66,7 @@
   },
   {
     "code": 0,
-    "stdout": "promote prod: (empty) -> #7390cde14a\n  tests: 2/2 pass (2 run, 0 cached by hash)\n  effects GET /hello/:name: {}\n  effects GET /users/:id: {Db}  (+Db)\n  routes: +GET /hello/:name, +GET /users/:id\npromoted: prod now serves #7390cde14a\n",
+    "stdout": "promote prod: (empty) -> #7390cde14a\n  tests: 2/2 pass (2 run, 0 cached by hash)\n  effects GET /hello/:name: {}\n  effects GET /users/:id: {Db}  (+Db)\n    reads the key-value store\n  routes: +GET /hello/:name, +GET /users/:id\n✓ prod is now soaring-cloud 7390cd\n",
     "stderr": ""
   },
   {
@@ -146,12 +146,12 @@
   },
   {
     "code": 0,
-    "stdout": "no definitions changed; nothing to patch\n",
+    "stdout": "main has all of wb.shd already\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "no definitions changed; nothing to patch\n",
+    "stdout": "main has all of wb.shd already\n",
     "stderr": ""
   },
   {
@@ -171,27 +171,27 @@
   },
   {
     "code": 0,
-    "stdout": "patched greet on main (#7390cde14a -> #4c117d6052)\npatch #6596a2742f  #7390cde14a -> #4c117d6052\n  ~ greet  #c1ec180f44 -> #3bd93705e5\n  ↻ api.getUser  #fd1e596daf -> #217db4ea17  (dependency changed)\n  ↻ api.hello  #ec9a14b5c6 -> #f95061a601  (dependency changed)\n  ↻ createThenGet  #c96b60cb4d -> #52ae4a3a92  (dependency changed)\n  ↻ greetsByName  #35ed8f7ef1 -> #2c823746d8  (dependency changed)\n",
+    "stdout": "✓ main is now lush-clover 4c117d\n  ~ greet\n    used by api.getUser, api.hello, createThenGet, greetsByName\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "#6596a2742f  2026-12-19T16:28:16.199Z  human:local  warmer  (5 ops)\n",
+    "stdout": "main  ○  warmer                    you  just now  lush-clover 4c117d\nprod  ●  users API                 you  just now  soaring-cloud 7390cd\ndev   ●  Add shadowlang/std 0.1.0  you  just now  proud-horizon e2b336\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "no definitions changed; nothing to patch\n",
+    "stdout": "main has all of wb.shd already\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "patched greeting, api.hello on main (#4c117d6052 -> #ec5100432a)\npatch #c11df25ff0  #4c117d6052 -> #ec5100432a\n  → greet renamed to greeting  (hash unchanged)\n  = unchanged: greeting, api.hello\n",
+    "stdout": "✓ main is now serene-opal ec5100\n  ~ greet → greeting\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "patched greetTwice on main (#ec5100432a -> #44dc5d0df9)\npatch #3fd7e7f106  #ec5100432a -> #44dc5d0df9\n  + greetTwice  #85ed72ea67\n",
+    "stdout": "✓ main is now lilting-planet 44dc5d\n  + greetTwice\n",
     "stderr": ""
   },
   {
@@ -201,7 +201,7 @@
   },
   {
     "code": 0,
-    "stdout": "patch #70b849f234  #44dc5d0df9 -> #a59b0451da\n  ~ greetTwice  #85ed72ea67 -> #d044f47285\n",
+    "stdout": "✓ main is now fancy-deer a59b04\n  ~ greetTwice\n",
     "stderr": "\nwarning[unused_variable]: unused parameter `n`\n --> other.shd:1:15  (in `greetTwice`)\n  |\n1 | fn greetTwice(n: Text): Text { \"twice\" }\n  |               ^ never used in the body\n  |\n  = note: `unused_variable` is a warning by default (suspicious lints); `shadow lint allow unused_variable --in greetTwice` silences it here\nhelp: if it is unused on purpose, name it `_n`\n  |\n1 | fn greetTwice(_n: Text): Text { \"twice\" }\n  |               ~~\n\nwarning: `other.shd` generated 1 warning (run `shadow fix other.shd` to apply 1 suggestion)\n"
   },
   {
@@ -212,6 +212,6 @@
   {
     "code": 1,
     "stdout": "",
-    "stderr": "error: `shadow save` needs `<file>`\n  = note: usage: shadow save <file>\nhelp: `shadow help save` says what it does\n"
+    "stderr": "error: `shadow save` needs `<file>..`\n  = note: usage: shadow save <file>..\nhelp: `shadow help save` says what it does\n"
   }
 ]

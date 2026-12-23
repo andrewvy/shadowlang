@@ -2505,7 +2505,7 @@ async fn doc_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str) -> 
     if let Some(env) = a.flag("app") {
         // What an environment serves: its routes, schedules and tables.
         let app = shadow_tools::appdocs::app_docs(&mut ws.envs, env, &map).await?;
-        let mut lines = vec![format!("{env} #{} serves {}", app.seq, short_hash(&app.ns))];
+        let mut lines = vec![format!("{env} #{} serves {}", app.seq, term::version(&app.ns))];
         if !app.routes.is_empty() {
             lines.push(String::new());
             for r in &app.routes {
@@ -2997,9 +2997,8 @@ async fn notify_servers(arg: Option<&str>) -> String {
         lines.push_str(&match r {
             Ok(r) if !r.status().is_success() => format!("\n  {u}: HTTP {}", r.status().as_u16()),
             Ok(r) => {
-                let ns =
-                    r.text().await.ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|j| j.get("ns").and_then(Value::as_str).map(short_hash));
-                format!("\n  {u}: now serving {}", ns.unwrap_or_else(|| "nothing".into()))
+                let on: Value = r.text().await.ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+                format!("\n  {u}: now serving {}", on["ns"].as_str().map_or_else(|| "nothing".into(), term::version))
             }
             Err(e) => format!("\n  {u}: not reached ({e}); it picks up the change within a second"),
         });
@@ -3177,7 +3176,7 @@ async fn set_env_rule(ws: &mut Workspace, env: &str, a: &Args, json: bool, later
         && let Some(serves) = &r.adopt
     {
         let after = if r.approve == "widening" { "" } else { "; every change after it needs approval" };
-        eprintln!("{env} already serves {}. Signing this also approves that version as it is{after}.", short_hash(&serves.ns));
+        eprintln!("{env} already serves {}. Signing this also approves that version as it is{after}.", term::aside().version(&serves.ns));
     }
     let r = sign_and_land(ws.store.as_ref(), &trust, entry, &refs).await?;
     approve::trust_change(ws, a, json, r, later).await
