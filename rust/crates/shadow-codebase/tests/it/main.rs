@@ -13,6 +13,7 @@ mod changes;
 mod docs;
 mod effect_args;
 mod effects;
+mod fits;
 mod friends;
 mod history;
 mod impls;

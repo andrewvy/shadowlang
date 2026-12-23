@@ -22,7 +22,7 @@ pub(crate) async fn edit(cb: &mut Codebase, src: &str) -> Result<EditResult, Str
     cb.edit("main", &req).await.map_err(|e| e.to_json().to_string())
 }
 
-async fn saved(cb: &mut Codebase, src: &str) -> EditResult {
+pub(crate) async fn saved(cb: &mut Codebase, src: &str) -> EditResult {
     let r = edit(cb, src).await.unwrap_or_else(|e| panic!("{src}\n{e}"));
     holds(cb, src).await;
     r

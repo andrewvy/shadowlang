@@ -673,6 +673,8 @@ fn math.square(n: Int, times: Int): Int {
 
 Nothing is broken. `sumOfSquares` keeps calling the *old* `square` by its hash, so `shadow run sumOfSquares "[1,2,3]"` still prints `14`. You get a to-do list instead of a red build, and you can fix the callers when you're ready by editing them.
 
+Types work the same way. If `type Part` becomes `type Part<a>`, a type or table that uses `Part` stays on the old one, as a to-do, until you write what its parts are of: `Part<Int>`.
+
 New code in the same patch is checked against the version it will really call. If it passes a value of a changed type to a function that stays on the old one, the patch is refused (`S0507`), and the error names the function to change along with it.
 
 ### History

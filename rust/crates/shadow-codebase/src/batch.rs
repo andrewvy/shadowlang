@@ -14,7 +14,7 @@ use indexmap::{IndexMap, IndexSet};
 use serde_json::{Map, Value, json};
 use shadow_core::ast::{Expr, ExprKind, TermDef, TermLabels, Type};
 use shadow_core::error::{DiagParts, Help, Label, ShadowError, Span};
-use shadow_lang::core::{DerivedDict, children, walk_expr};
+use shadow_lang::core::{DerivedDict, children, walk_expr, walk_term_types, walk_type};
 use shadow_lang::flows::{facts_of, worth_storing};
 use shadow_lang::lint::{Finding, LintEnv, lint_recursion, lint_term};
 use shadow_lang::typecheck::{CheckResult, TResult, TypeEnv, check_goes_on, check_term, tick};
@@ -67,8 +67,9 @@ pub(crate) struct Reverted {
 }
 
 impl Reverted {
-    /// A table that keeps the rows it had: `why` it can't have those of the type's new version.
-    pub fn table(name: &str, hash: &str, why: String) -> Reverted {
+    /// A type, or a table with its rows, that stays as it was: `why` it can't follow a type that it
+    /// names to the new version.
+    pub fn data(name: &str, hash: &str, why: String) -> Reverted {
         Reverted { name: name.into(), hash: hash.into(), error: why.clone(), why, moved: true }
     }
 }
@@ -294,7 +295,7 @@ impl Batch {
                 self.pending[n].d = Arc::new(r.def);
             }
             Err(e) if edited => {
-                let e = self.blame(n, &self.pending[n].d, e);
+                let e = self.blame(cx, n, &self.pending[n].d, e);
                 self.errors.insert(n.to_string(), e);
             }
             Err(e) => self.revert(cx, n, &e, todo),
@@ -405,7 +406,7 @@ impl Batch {
 
     /// The error of new code that fits the rest of the edit, but not the old version of something
     /// it calls: `e` says how, and this which.
-    fn blame(&self, n: &str, d: &TermDef, e: Box<ShadowError>) -> Box<ShadowError> {
+    fn blame(&self, cx: &Around, n: &str, d: &TermDef, e: Box<ShadowError>) -> Box<ShadowError> {
         if about_labels(&e) || e.id.as_deref() == Some("S0507") {
             return e;
         }
@@ -414,7 +415,30 @@ impl Batch {
         let used: Vec<&Reverted> = self.reverted.iter().filter(|r| at.contains_key(r.name.as_str())).collect();
         let moved: Vec<&Reverted> = used.iter().copied().filter(|r| r.moved).collect();
         let old = if moved.is_empty() { used } else { moved };
-        if old.is_empty() { e } else { self.stays_behind(n, old.iter().map(|r| (r.name.as_str(), at[r.name.as_str()])).collect()) }
+        if old.is_empty() { self.with_old_types(cx, d, e) } else { self.stays_behind(n, old.iter().map(|r| (r.name.as_str(), at[r.name.as_str()])).collect()) }
+    }
+
+    /// The error `e` of new code, which says as well what became of a type that stays on its old
+    /// version, where the code has values of it: its own types or those of what it calls say so.
+    fn with_old_types(&self, cx: &Around, d: &TermDef, mut e: Box<ShadowError>) -> Box<ShadowError> {
+        let mut named: HashSet<String> = HashSet::new();
+        let mut look = |t: &Type| {
+            if let Type::Named { h, .. } = t {
+                named.insert(h.clone());
+            }
+        };
+        walk_term_types(d, &mut look);
+        let env = self.env(cx);
+        walk_expr(&d.body, &mut |e| {
+            if let Ok(sig) = env.term_sig(e) {
+                walk_type(&sig, &mut look);
+            }
+        });
+        for r in self.reverted.iter().filter(|r| named.contains(&r.hash)) {
+            e.notes.push(format!("{} stays on its old version: {}", tick(&r.name), r.why));
+            e.help.push(Help::msg(format!("change {} in the same edit", tick(&r.name))));
+        }
+        e
     }
 
     /// The error of new code that uses definitions that stay on their old versions (S0507).

@@ -185,6 +185,30 @@ async fn a_merged_table_stays_on_rows_it_can_hold() {
 }
 
 #[tokio::test]
+async fn a_merged_type_stays_on_one_it_fits() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", "type Part = { x: Int }\nfn made(): Part { Part { x: 1 } }", "base").await;
+    cb.fork("main", "work").await.unwrap();
+    edit(&mut cb, "main", "type Part<a> = { x: a }", "parts of anything").await;
+    let line = "type Line = { parts: List<Part> }\ntable lines: Table<Text, Line>\nfn line(): Line { Line { parts: [made()] } }";
+    edit(&mut cb, "work", line, "a line of parts").await;
+    let (_, before) = ns(&mut cb, "work").await;
+    for (from, into, left) in [("work", "main", &["Line"][..]), ("main", "work", &["Line", "made"])] {
+        let r = cb.merge(from, into, "human:me").await.unwrap();
+        assert_eq!(r.todos.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), left, "{from}: {:?}", r.todos);
+        assert!(r.todos.iter().all(|t| t.error == "`Part` takes 1 type argument, found 0"), "{from}: {:?}", r.todos);
+    }
+    let (all, now) = ns(&mut cb, "main").await;
+    assert_eq!(ns(&mut cb, "work").await.0, all);
+    assert!(["Line", "lines", "line", "made"].iter().all(|n| now[*n] == before[*n]) && now["Part"] != before["Part"]);
+    // Once it says which part it means, what uses it follows.
+    let r = edit(&mut cb, "main", "type Line = { parts: List<Part<Int>> }\nfn made(): Part<Int> { Part { x: 1 } }", "of numbers").await;
+    assert!(r.todos.is_empty(), "{:?}", r.todos);
+    let (_, last) = ns(&mut cb, "main").await;
+    assert!(["Line", "lines", "line", "made"].iter().all(|n| last[*n] != before[*n]));
+}
+
+#[tokio::test]
 async fn a_caller_broken_twice_is_reported_once() {
     let mut cb = fresh().await;
     edit(&mut cb, "main", "fn area(w: Int): Int { w * w }\nfn side(): Int { 3 }\nfn room(): Int { area(side()) }\n", "base").await;

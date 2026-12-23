@@ -16,6 +16,7 @@ use crate::core::{
     wrappable_ops,
 };
 use crate::cover;
+use crate::fits::{Misfit, misfit, misfit_in, misfit_said};
 use crate::flows::{facts_in, may_store_flows, worth_storing};
 use crate::kept::{Kept, Sealed, carries, sealed, unkept, why_not_sent};
 use crate::labels::{self, LabelContext, check_labels};
@@ -27,7 +28,7 @@ use serde_json::{Map, Value, json};
 use shadow_core::ast::{Case, Expr, ExprKind, HandleClause, HandleState, NodeSpan, Param, Pat, TermDef, TermLabels, Type, TypeDef};
 use shadow_core::error::{Applicability, DiagParts, Edit, Help, Label, Pos, ShadowError, Span};
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::rc::Rc;
@@ -656,6 +657,8 @@ pub struct Checker<'e> {
     field_effs: HashMap<usize, Vec<Effs>>,
     /// The variables for the effect parameters of the definition that a name stands for.
     eff_vars: HashMap<usize, HashMap<String, String>>,
+    /// The declarations that were opened so far: each fits what it names.
+    opened: RefCell<HashSet<String>>,
     /// How many parts of types may still be looked at.
     parts_left: Cell<u64>,
 }
@@ -717,6 +720,9 @@ fn check_all(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv, look: &m
     };
     c.body = Some(&d.body);
     c.declared = Some(((**sig_ret).clone(), ds.as_ref().map(|ds| ds.ret)));
+    if let Some(bad) = misfit_said(d, &|h| env.type_def(h)) {
+        return Err(diag(c.no_fit(&bad, None)));
+    }
     for e in sig_eff {
         if is_eff_param(e) || is_local_eff(e) {
             continue;
@@ -940,6 +946,7 @@ impl<'e> Checker<'e> {
             never: vec![],
             field_effs: HashMap::new(),
             eff_vars: HashMap::new(),
+            opened: RefCell::default(),
             parts_left: Cell::new(PARTS),
         }
     }
@@ -2268,7 +2275,23 @@ impl<'e> Checker<'e> {
         if let Some(t) = builtin_typedef(h) {
             return Ok(t.clone());
         }
-        self.env.type_def(h).ok_or_else(|| CErr::Diag(Box::new(ShadowError::simple("missing", format!("internal: type {h} is not loaded")))))
+        let td = self.env.type_def(h).ok_or_else(|| CErr::Diag(Box::new(ShadowError::simple("missing", format!("internal: type {h} is not loaded")))))?;
+        if !self.opened.borrow().contains(h) {
+            if let Some(bad) = misfit_in(&td, &|h| self.env.type_def(h)) {
+                return Err(self.no_fit(&bad, Some(&self.env.type_name(h))));
+            }
+            self.opened.borrow_mut().insert(h.to_string());
+        }
+        Ok(td)
+    }
+
+    /// The error of a type that doesn't fit what it names any more: one that the code says, or one
+    /// that `of` says, which the code uses.
+    fn no_fit(&self, bad: &Misfit, of: Option<&str>) -> CErr {
+        let why = bad.says(&self.env.type_name(&bad.of));
+        let Some(of) = of.map(tick) else { return self.fail(bad.id(), why, DiagParts::default(), &[]) };
+        let parts = DiagParts::default().label(format!("this uses {of}")).help(vec![Help::msg(format!("change {of} first"))]);
+        self.fail(bad.id(), format!("{of} doesn't fit what it names: {why}"), parts, &[])
     }
 
     /// Only the definitions an opaque type names may see its representation (S0326).
@@ -2473,6 +2496,9 @@ impl<'e> Checker<'e> {
                 }
                 let (mut m, mut em) = (HashMap::new(), HashMap::new());
                 let sig = self.env.term_sig(e)?;
+                if let Some(bad) = misfit(&sig, &|h| self.env.type_def(h)) {
+                    return Err(self.no_fit(&bad, Some(&self.callee_name(e))));
+                }
                 if self.env.table_name(e).is_some()
                     && let Type::Named { args: Some(args), .. } = &sig
                     && let [key, row, eff] = &args[..]
