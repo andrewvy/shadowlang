@@ -3,6 +3,7 @@
 
 pub mod assets;
 mod background;
+mod claim;
 pub mod codestore;
 pub mod defs;
 mod dev;

@@ -3,6 +3,7 @@
 //! and on the code current when it runs, enqueueOnce keeps one job per key, failures
 //! are retried, and promote checks schedules like routes.
 
+use crate::away::Away;
 use async_trait::async_trait;
 use indexmap::IndexMap;
 use shadow_codebase::{Codebase, EditRequest};
@@ -105,6 +106,11 @@ struct Fx {
 /// (so a run is due at once), served by `n` servers.
 async fn setup(n: usize) -> Fx {
     let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    setup_on(n, store.clone(), store).await
+}
+
+/// The same with this store, which the servers reach as `served`.
+async fn setup_on(n: usize, store: Arc<dyn ObjectStore>, served: Arc<dyn ObjectStore>) -> Fx {
     let dir = tempfile::tempdir().unwrap();
     let mut cb = Codebase::new(store.clone());
     cb.init().await.unwrap();
@@ -120,8 +126,8 @@ async fn setup(n: usize) -> Fx {
     let mut servers = vec![];
     for i in 0..n {
         let server_envs = Environments::new(
-            Codebase::new(store.clone()),
-            Keyring::new(dir.path().join(format!("server-keys-{i}")), store.clone()).unwrap(),
+            Codebase::new(served.clone()),
+            Keyring::new(dir.path().join(format!("server-keys-{i}")), served.clone()).unwrap(),
             EnvOptions::default(),
         );
         let l2 = logs.clone();
@@ -129,7 +135,7 @@ async fn setup(n: usize) -> Fx {
         let db = shadow_db::open_database(&db_url(&dir), &[&shadow_db_sqlite::DRIVER], None, None).unwrap();
         let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 100, background_ms: 40, db: Some(db), ..Default::default() };
         servers.push(
-            serve(Codebase::new(store.clone()), server_envs, "prod", opts, Arc::new(move |m: &str| l2.lock().unwrap().push(m.to_string()))).await.unwrap(),
+            serve(Codebase::new(served.clone()), server_envs, "prod", opts, Arc::new(move |m: &str| l2.lock().unwrap().push(m.to_string()))).await.unwrap(),
         );
     }
     Fx { store, envs, servers, logs, _dir: dir }
@@ -160,6 +166,16 @@ async fn until<T, F: std::future::Future<Output = Option<T>>>(mut f: impl FnMut(
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("timed out")
+}
+
+/// The first try of job `seq` didn't begin, since the store didn't say what to run. The store is
+/// back now, and this doesn't wait for the time of the next try.
+async fn tries_again(fx: &Fx, seq: i64, store: &Away) {
+    let key = bg::job_state_key("prod", seq);
+    let waits = until(|| async { bg::get_state(fx.store.as_ref(), &key).await.unwrap().map(|(s, _)| s).filter(|s| s.state != "running") }).await;
+    assert_eq!((waits.state.as_str(), waits.attempt, waits.error.as_deref()), ("retry", 0, Some("no answer")));
+    store.is_back();
+    assert!(bg::set_job_state(fx.store.as_ref(), "prod", seq, |s| Some(bg::RunState { retry_at: Some(0), ..s? })).await.unwrap());
 }
 
 async fn post(srv: &Server, path: &str) -> (u16, String) {
@@ -219,6 +235,22 @@ async fn jobs_run_outside_the_request_on_current_code() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_waits_until_the_store_says_what_to_run() {
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let away = Away::new(store.clone());
+    let fx = setup_on(1, store, away.clone()).await;
+    away.goes("ns/");
+    assert_eq!(post(&fx.servers[0], "/signup/ada").await.0, 201);
+    tries_again(&fx, 1, &away).await;
+    assert_eq!(until(|| async { kv(&fx.store, "welcomed-ada").await }).await, "v1");
+    let done = until(|| async { bg::get_state(fx.store.as_ref(), &bg::job_state_key("prod", 1)).await.unwrap().filter(|(s, _)| s.state == "done") }).await.0;
+    assert_eq!((done.attempt, done.error), (1, None));
+    for s in fx.servers {
+        s.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_job_queued_by_an_old_version_runs_under_its_name_now() {
     let mut fx = setup(1).await;
     // Queue straight into the store, as v1 would, with v1's hash and a time in the future.
@@ -272,10 +304,12 @@ async fn a_job_whose_code_had_two_names_never_runs_as_the_other() {
 }
 
 /// A job runs what the record says, which is what the promote showed. A record that an older build
-/// wrote says nothing of that, so there it goes by the names in the history.
+/// wrote says nothing of that, so there it goes by the names in the history, once they can be read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_job_runs_what_the_record_says_it_runs() {
-    let mut fx = setup(1).await;
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let away = Away::new(store.clone());
+    let mut fx = setup_on(1, store, away.clone()).await;
     let told = |says: &str| format!("fn tell(id: Text): Unit / {{Db}} {{ Db.put(\"told-\" ++ id, \"{says}\") }}\n");
     // No route queues `tell`, so no review of a new one says that a job would run it.
     let h = edit(&mut fx.envs, &told("v1")).await;
@@ -300,7 +334,10 @@ async fn a_job_runs_what_the_record_says_it_runs() {
     assert!(fx.store.put_if_match("refs/env/prod", &body, Some(&etag)).await.unwrap().is_some());
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(post(&fx.servers[0], "/signup/bob").await.0, 201);
-    bg::enqueue(fx.store.as_ref(), "prod", &queue("cy")).await.unwrap();
+    until(|| async { kv(&fx.store, "welcomed-bob").await }).await;
+    away.goes("ns/");
+    let cy = bg::enqueue(fx.store.as_ref(), "prod", &queue("cy")).await.unwrap().unwrap();
+    tries_again(&fx, cy, &away).await;
     assert_eq!(until(|| async { kv(&fx.store, "told-cy").await }).await, "v2");
     for s in fx.servers {
         s.stop().await;

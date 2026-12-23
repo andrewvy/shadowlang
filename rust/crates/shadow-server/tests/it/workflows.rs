@@ -3,15 +3,18 @@
 //! run stays on the code it started on after a promote, and promote refuses Durable outside
 //! workflows.
 
+use async_trait::async_trait;
 use indexmap::IndexMap;
 use shadow_codebase::{Codebase, EditRequest};
+use shadow_core::StoredObject;
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_runtime::background as bg;
 use shadow_runtime::durable::signal_parts;
 use shadow_server::{ServeOptions, Server, serve};
 use shadow_store::latency::LatencyStore;
-use shadow_store::{MemoryStore, ObjectStore};
+use shadow_store::{MemoryStore, ObjectStore, StoreError};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -202,6 +205,11 @@ async fn setup(n: usize) -> Fx {
 /// The same, where the servers wait so long for each answer of the store.
 async fn setup_with(n: usize, latency: Duration) -> Fx {
     let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    setup_on(n, store.clone(), Arc::new(LatencyStore::new(store, latency))).await
+}
+
+/// The same with this store, which the servers reach as `served`.
+async fn setup_on(n: usize, store: Arc<dyn ObjectStore>, served: Arc<dyn ObjectStore>) -> Fx {
     let dir = tempfile::tempdir().unwrap();
     let mut cb = Codebase::new(store.clone());
     cb.init().await.unwrap();
@@ -213,17 +221,16 @@ async fn setup_with(n: usize, latency: Duration) -> Fx {
     let logs = Arc::new(Mutex::new(vec![]));
     let mut servers = vec![];
     for i in 0..n {
-        let store: Arc<dyn ObjectStore> = Arc::new(LatencyStore::new(store.clone(), latency));
         let server_envs = Environments::new(
-            Codebase::new(store.clone()),
-            Keyring::new(dir.path().join(format!("server-keys-{i}")), store.clone()).unwrap(),
+            Codebase::new(served.clone()),
+            Keyring::new(dir.path().join(format!("server-keys-{i}")), served.clone()).unwrap(),
             EnvOptions::default(),
         );
         let l2 = logs.clone();
         let master_key = Some(shadow_runtime::seal::MasterKey::fixed([7; 32]));
         let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 100, background_ms: 40, master_key, ..Default::default() };
         servers.push(
-            serve(Codebase::new(store.clone()), server_envs, "prod", opts, Arc::new(move |m: &str| l2.lock().unwrap().push(m.to_string()))).await.unwrap(),
+            serve(Codebase::new(served.clone()), server_envs, "prod", opts, Arc::new(move |m: &str| l2.lock().unwrap().push(m.to_string()))).await.unwrap(),
         );
     }
     Fx { api, store, envs, servers, logs, _dir: dir }
@@ -279,6 +286,59 @@ async fn a_workflow_sleeps_waits_for_a_signal_and_finishes_once() {
     // An ended run takes no more signals.
     assert_eq!(post(&fx.servers[0], &format!("/approve/{run}")).await.0, 404);
     assert_eq!(post(&fx.servers[0], "/approve/wf_nope").await.0, 404);
+    for s in fx.servers {
+        s.stop().await;
+    }
+}
+
+/// A store where the signal that a run waits for comes just as the run goes to sleep, and which
+/// gives no answer when it is first asked for one after that.
+struct JustThen {
+    inner: Arc<dyn ObjectStore>,
+    came: AtomicBool,
+    silent: AtomicBool,
+}
+
+#[async_trait]
+impl ObjectStore for JustThen {
+    async fn get(&self, key: &str) -> shadow_store::Result<Option<StoredObject>> {
+        if key.contains("/signals/") && self.silent.swap(false, SeqCst) {
+            return Err(StoreError::Store("no answer".into()));
+        }
+        self.inner.get(key).await
+    }
+    async fn put_if_absent(&self, key: &str, body: &str) -> shadow_store::Result<bool> {
+        self.inner.put_if_absent(key, body).await
+    }
+    async fn put_if_match(&self, key: &str, body: &str, etag: Option<&str>) -> shadow_store::Result<Option<String>> {
+        let put = self.inner.put_if_match(key, body, etag).await?;
+        if let Some((name, n)) = bg::parse_state(body).filter(|s| s.state == "sleeping").and_then(|s| s.waits.first().cloned())
+            && !self.came.swap(true, SeqCst)
+        {
+            let run = key.split('/').rev().nth(1).unwrap();
+            self.inner.put_if_absent(&bg::signal_key("prod", run, &name, n), r#"{"v":true}"#).await?;
+            self.silent.store(true, SeqCst);
+        }
+        Ok(put)
+    }
+    async fn list(&self, prefix: &str) -> shadow_store::Result<Vec<String>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> shadow_store::Result<bool> {
+        self.inner.delete(key).await
+    }
+}
+
+/// Whoever sent it saw the run going and didn't wake it, so nobody else would.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_signal_that_came_as_a_run_went_to_sleep_wakes_it() {
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let served = Arc::new(JustThen { inner: store.clone(), came: AtomicBool::new(false), silent: AtomicBool::new(false) });
+    let fx = setup_on(1, store, served.clone()).await;
+    let (_, run) = post(&fx.servers[0], "/begin/ann").await;
+    assert_eq!(until(|| async { kv(&fx.store, "done-ann").await }).await, "v1");
+    assert!(served.came.load(SeqCst) && !served.silent.load(SeqCst));
+    until(|| async { Some(state(&fx, &run).await).filter(|s| s.state == "done") }).await;
     for s in fx.servers {
         s.stop().await;
     }
