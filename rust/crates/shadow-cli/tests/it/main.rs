@@ -25,6 +25,7 @@ mod guide;
 mod hub_server;
 mod init;
 mod join;
+mod kept_here;
 mod libs_assets;
 mod libs_home;
 #[cfg(unix)]

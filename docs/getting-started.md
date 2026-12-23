@@ -2282,14 +2282,14 @@ From now on it follows `prod`: what you promote runs there a second later, and a
 - **Options.** `--port`, `--db`, `--data` and `--config name=value` mean what they mean for `shadow serve`. The server keeps them as variables in its `env` file, so a restart is all it takes to change one.
 - **HTTPS.** Have a web server in front that looks after certificates, such as [Caddy](https://caddyserver.com): `caddy reverse-proxy --from app.example.com --to :8080`. Add the server with `--config publicUrl=https://app.example.com`, the address that everyone gets to see, and with `--client-ip-header x-forwarded-for`, which has the visitor's.
 - **Secrets.** If `prod` has some, the key that opens them goes along from this folder. If it isn't here, the server asks for it.
-- **More than one.** Servers of one environment share their rows and their job queue in a Postgres, and uploaded files in a bucket: add each with the same `--db` and `--data` (see below).
+- **More than one.** Servers of one environment share their rows in a Postgres, and files and the job queue in a bucket: add each with the same `--db` and `--data` (see below).
 - **Later.** `shadow hub server ls` lists the servers with the version that each one runs, `shadow hub server update root@web1` brings one's `shadow` up to date, and `shadow hub server rm web1` ends its access.
 
 ### Where your app's data lives
 
-A Hub holds your code, your environment records, approvals and the trust log. It never holds your app's data. Rows, events, files and the job queue live with the servers that run the app, on the machine's own disk unless you say otherwise: `shadow serve prod` keeps rows, events and the job queue in a SQLite database, `.shadow/data/prod/app.db`, and uploaded files beside it, in the folder it runs from.
+A Hub holds your code, your environment records, approvals and the trust log. It never holds your app's data, so a token for the Hub doesn't let anyone read or change that. It lives with the servers that run the app, on the machine's own disk unless you say otherwise: `shadow serve prod` keeps the rows of its tables in a SQLite database, `.shadow/data/prod/app.db`, and the rest beside it, in `.shadow/data/prod/files`. That is uploaded files, what `Db.put` stores, events, jobs, schedules and workflow runs.
 
-`--data` (or `SHADOW_DATA`) moves that folder, for example to a mounted volume so it survives a new machine image. `--db` (or `SHADOW_DB`) puts the rows, events and queue in your own managed Postgres instead (section 9).
+`--data` (or `SHADOW_DATA`) moves that folder, for example to a mounted volume so it survives a new machine image. `--db` (or `SHADOW_DB`) puts the rows in your own managed Postgres instead (section 9).
 
 ```sh
 shadow serve prod                                            # .shadow/data/prod/ on this machine
@@ -2297,9 +2297,9 @@ shadow serve prod --data /data/prod                          # a mounted volume
 shadow serve prod --db postgres://app@db.example.com/myapp   # your own managed Postgres
 ```
 
-SQLite serves one machine. To run several servers for one environment, point them all at the same Postgres with `--db`, and at a bucket for uploaded files with `--data s3://myapp-data/prod`: that is how they share rows and the job queue. Two machines with their own SQLite files would each keep their own rows and run their own queue.
+SQLite and a folder serve one machine. To run several servers for one environment, point them all at the same Postgres with `--db`, and at one bucket with `--data s3://myapp-data/prod`: that is how they share rows, and files, events and the job queue. Without `--data`, each would keep its own files, run its own jobs and run every schedule.
 
-The same store also keeps a copy of each version the server verifies: the signed environment record, the trust log and the code it serves. So a request never waits on the Hub. While the Hub is down, running servers keep serving, a machine that restarts or a new one starts from the kept copy, and the Hub is asked again at most once a second. The health check then adds `"hub": {"reachable": false, "downSince": "..."}`, and its status says `Hub unreachable since ...`.
+With `--data`, that store also keeps a copy of each version the server verifies: the signed environment record, the trust log and the code it serves. So a request never waits on the Hub. While the Hub is down, running servers keep serving, a machine that restarts or a new one starts from the kept copy, and the Hub is asked again at most once a second. The health check then adds `"hub": {"reachable": false, "downSince": "..."}`, and its status says `Hub unreachable since ...`.
 
 A server that follows a Hub tells it which version it runs. `shadow promote prod` waits until all of them are on the new one. If some can't go along, it names them and ends with exit code 1:
 
@@ -2309,7 +2309,7 @@ A server that follows a Hub tells it which version it runs. `shadow promote prod
   web2 stays on balmy-quarry 07e312: its shadow is too old for it, `shadow hub server ls` says how to update it
 ```
 
-Give `shadow check`, `promote`, `rollback` and `jobs` the same `--data` (or `SHADOW_DATA`), so the table checks count the rows where the app keeps them and `shadow jobs` reads the right queue.
+Give `shadow check`, `promote`, `rollback`, `jobs` and `gc` the same `--data` (or `SHADOW_DATA`), so the table checks count the rows where the app keeps them, `shadow jobs` reads the right queue and `shadow gc` finds the files. Without it, run `shadow jobs` and `shadow gc` in the folder that the server runs from. A promote made anywhere else can't see which jobs wait. If it removes the function of one, that job fails, and one whose function takes another argument now runs the function that it was queued with.
 
 ### Hashes, signatures and how code is kept
 
@@ -3265,7 +3265,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Branches | `shadow fork new` (from `main`; `shadow fork from new` from another branch), `shadow merge from [into]`, `shadow branches` (what each has now, and how far that is ahead of `main` or behind it), `shadow changes [branch]`, `shadow pick <change> --into <branch>`, `shadow back-out <change>` |
 | Environments | `shadow env ls` (what each serves, and how far that is behind `main`), `shadow env create/set/show`, `shadow env rm <env> [--force]` (deletes its pointer, so `env ls` no longer lists it; its data under `data/<env>/` stays. Strict environments are refused: make one relaxed with `shadow trust env <env> --relaxed` first. One that serves code needs `--force`, since a server following it keeps serving that version until it restarts. Behind a Hub this needs an admin token.) |
 | Ship | `shadow check [env]`, `shadow promote [env] [--grant effect] [--one-way] [--notify url]`, `shadow rollback env [--to version]`, `shadow forward env [--to version]`, `shadow serve [env] --port N [--host 127.0.0.1] [--tls-cert c.pem --tls-key k.pem] [--db postgres://...]` (env defaults to `dev`; health at `/.well-known/shadow/health`) |
-| Where app data lives | SQLite at `.shadow/data/<env>/app.db` on the serving machine, files beside it; `--data <folder or volume>` (or `SHADOW_DATA`) moves the folder, `--db postgres://...` (or `SHADOW_DB`) uses your own managed Postgres, a bucket in `--data` for files when several machines serve one env (tables then need `--db`). Never in the Hub. The same flags for `check`, `promote`, `rollback` and `jobs` |
+| Where app data lives | SQLite at `.shadow/data/<env>/app.db` on the serving machine, files beside it; `--data <folder or volume>` (or `SHADOW_DATA`) moves the folder, `--db postgres://...` (or `SHADOW_DB`) uses your own managed Postgres, a bucket in `--data` for files when several machines serve one env (tables then need `--db`). Never in the Hub. The same flags for `check`, `promote`, `rollback`, `jobs` and `gc` |
 | Routers | `shadow env set env --router function` (its routes come from `function(): Router` at each promote; an environment that never had a route takes those of `router()` by itself), `--no-router`, `--unroute "GET /path"`; `shadow env show env` says what runs for each route, and which answer through an `impl Respond` (more than 20 are only counted: add `--routes`) |
 | Schedules and jobs | `shadow env set env --schedule "name=when=function"`, `--unschedule name`, `shadow schedules [env]`, `shadow jobs [env]`, `shadow jobs retry env n`, `shadow jobs drop env n` (or a function name), `shadow promote --drop-pending function`, `shadow serve --no-background`, `--jobs N` |
 | Workflows | `shadow workflows [env]`, `shadow workflows cancel env run` (grant `Workflows` to start them) |

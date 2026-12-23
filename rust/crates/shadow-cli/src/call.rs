@@ -1,12 +1,12 @@
 //! `shadow call <env> <fn> [args..] --grant <effects>`: run one function of a promoted
 //! environment once, as that environment's server would run it: the code the environment serves
-//! (not the branch), its tables where `shadow serve` keeps them (the workspace's store, `--data` /
+//! (not the branch), its tables where `shadow serve` keeps them (this folder, `--data` /
 //! SHADOW_DATA, or `--db` / SHADOW_DB), its `--config` settings, and only the effects named with
 //! `--grant` (each one the environment itself grants). For an app's one-off tasks on the machine
 //! that holds its data: a first admin token, a backfill, a repair.
 
 use crate::Args;
-use crate::workspace::{R, Workspace, err, open_data_store, open_workspace, open_workspace_with};
+use crate::workspace::{Data, R, Workspace, err, open_data_store, open_workspace, open_workspace_with};
 use shadow_core::ast::{Def, Type};
 use shadow_runtime::Value as V;
 use std::collections::HashSet;
@@ -30,7 +30,7 @@ async fn data_workspace(a: &Args) -> R<(Workspace, Lease)> {
                 data_store = l.clone();
                 lease = Some(l);
             }
-            Ok((open_workspace_with(None, a.flag("as"), |code| Ok(Arc::new(shadow_server::KeptStore::new(code, data_store))))?, lease))
+            Ok((open_workspace_with(None, a.flag("as"), Data::Named, |code| Ok(Arc::new(shadow_server::KeptStore::new(code, data_store))))?, lease))
         }
     }
 }

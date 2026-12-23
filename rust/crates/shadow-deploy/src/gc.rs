@@ -47,6 +47,9 @@ pub struct GcOptions {
     /// (shadow-db SqlTables::texts). Without it, files of such an environment are all kept:
     /// a file only its rows mention would look unused from the store.
     pub sql_rows: Option<Vec<String>>,
+    /// Leave what promotes made (`cache/outputs/`) alone: it is with the code, in a Hub, which
+    /// collects it itself.
+    pub data_only: bool,
     pub now: Option<i64>,
 }
 
@@ -475,8 +478,7 @@ pub async fn collect_garbage(envs: &mut Environments, env: &str, opts: &GcOption
     let store = envs.cb.store.clone();
     let topics = collect_events(store.as_ref(), env, opts).await?;
     let files = collect_files(envs, env, opts).await?;
-    let outputs = collect_outputs(store.as_ref(), opts).await?;
-    let outputs = (outputs.total > 0).then_some(outputs);
+    let outputs = if opts.data_only { None } else { Some(collect_outputs(store.as_ref(), opts).await?).filter(|o| o.total > 0) };
     Ok(GcReport { env: env.into(), dry_run: opts.dry_run, topics, files, outputs })
 }
 

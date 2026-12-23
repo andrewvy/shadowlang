@@ -5,9 +5,8 @@
 //! version it serves, and the sealed secrets its record names. When the Hub cannot be reached the app keeps serving, and
 //! a restarted or new machine starts from the kept copy.
 //!
-//! Keep only (`shadow serve --keep`): the kept copy goes to the app's own store, and its
-//! data stays in the Hub. The app keeps serving and can start while the Hub is down, but
-//! its rows, files and events are out of reach until the Hub is back.
+//! Keep only (`shadow serve --keep`): just the kept copy goes to the app's own store. Its data
+//! is on the server's machine then ([`crate::Apart`]), and not asked for here.
 //!
 //! While the Hub is down, it is asked again at most once a second: other calls use the kept
 //! copy at once instead of each waiting for the Hub to fail (a start with the Hub down took
@@ -54,7 +53,7 @@ pub struct KeptStore {
     pub hub: Arc<dyn ObjectStore>,
     /// The app's own store: the kept copy, and (unless keep only) its data.
     pub data: Arc<dyn ObjectStore>,
-    /// The app's data (data/, outbox/) lives in `data`; false: it stays in the Hub.
+    /// The app's data (data/, outbox/) lives in `data`; false: it stays where the code is.
     own_data: bool,
     /// When the Hub last failed to answer, in ms since the epoch; 0 while it answers.
     down_since: AtomicI64,
@@ -91,7 +90,7 @@ impl KeptStore {
         }
     }
 
-    /// Only the kept copy in `keep`; the app's data stays in the Hub (`shadow serve --keep`).
+    /// Only the kept copy in `keep`; the app's data stays where the code is.
     pub fn keep_only(hub: Arc<dyn ObjectStore>, keep: Arc<dyn ObjectStore>) -> KeptStore {
         KeptStore { own_data: false, ..KeptStore::new(hub, keep) }
     }
@@ -140,7 +139,7 @@ impl KeptStore {
         self
     }
 
-    /// Whether the app's data lives in its own store (false: in the Hub).
+    /// Whether the app's data lives in its own store (false: where the code is).
     pub fn owns_data(&self) -> bool {
         self.own_data
     }
