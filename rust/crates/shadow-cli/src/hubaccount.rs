@@ -148,7 +148,8 @@ pub async fn call_api(url: &str, token: &str, method: &str, p: &str, body: Optio
     }
     let r = rq.send().await.map_err(|e| err("unavailable", format!("can't reach {url}: {e}")))?;
     let status = r.status().as_u16();
-    let j: Value = r.text().await.ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(json!({}));
+    let said = r.text().await.map_err(|e| err("unavailable", format!("the answer of {url} broke off: {e}")))?;
+    let j: Value = serde_json::from_str(&said).unwrap_or(json!({}));
     if !(200..300).contains(&status) {
         let failed = j.pointer("/error/detail/failed").and_then(Value::as_array).cloned().unwrap_or_default();
         let mut msg = j.pointer("/error/message").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| format!("HTTP {status}"));
@@ -268,7 +269,7 @@ fn mmss(ms: i64) -> String {
 pub async fn post_json(http: &reqwest::Client, url: &str, body: Value) -> Result<(u16, Value), reqwest::Error> {
     let r = http.post(url).header("content-type", "application/json").body(body.to_string()).send().await?;
     let status = r.status().as_u16();
-    Ok((status, r.text().await.ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(json!({}))))
+    Ok((status, serde_json::from_str(&r.text().await?).unwrap_or(json!({}))))
 }
 
 /// A Hub's address from what someone typed or copied: `hub.example.com`, `localhost:8080`, or the

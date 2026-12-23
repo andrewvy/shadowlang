@@ -178,6 +178,20 @@ async fn an_evicted_copy_is_read_again_from_the_store() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn an_empty_file_is_no_copy() {
+    let remote = Counting::new();
+    remote.inner.put_if_absent("ns/sh1_e", "{}").await.unwrap();
+    let dir = tmp("empty");
+    std::fs::create_dir_all(dir.join("ns")).unwrap();
+    std::fs::write(dir.join("ns").join("sh1_e"), "").unwrap();
+    let cached = CachedStore::new(remote.clone(), &dir);
+    assert_eq!(cached.get("ns/sh1_e").await.unwrap().unwrap().body, "{}");
+    assert_eq!(cached.get_body("ns/sh1_e").await.unwrap().as_deref(), Some("{}"));
+    assert_eq!(remote.reads("ns/sh1_e"), 1, "the file holds it now");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A pack's or dictionary's name: sh2_ and the sha256 of its bytes.
 fn sha(b: &[u8]) -> String {
     shadow_store::pack::content_name(b)
