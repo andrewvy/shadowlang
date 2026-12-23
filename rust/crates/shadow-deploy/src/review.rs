@@ -14,7 +14,7 @@ use shadow_core::ast::Label;
 use shadow_core::short_hash;
 use shadow_lang::core::{sql_name, table_eff, table_library};
 use shadow_runtime::router::ROUTER;
-use shadow_runtime::rules::{Is, listed};
+use shadow_runtime::rules::{OnDelete, listed};
 use shadow_runtime::schedule;
 use shadow_runtime::tablecheck::RuleChange;
 use std::sync::LazyLock;
@@ -65,14 +65,28 @@ fn table_words(made: &str, called: Option<&str>) -> String {
     }
 }
 
-/// The rules that a table gets and loses, `+unique on `email`, -index on `status` and `due``.
-fn rule_words(t: &Value) -> Option<String> {
-    let rules = t.get("rules").and_then(|r| Vec::<RuleChange>::deserialize(r).ok())?;
-    let word = |r: &RuleChange| {
-        let is = if r.rule == Is::Unique { "unique" } else { "index" };
-        format!("{}{is} on {}", if r.gone { "-" } else { "+" }, listed(&r.fields, "`"))
+/// The rules that a table gets and loses.
+pub(crate) fn rule_changes(t: &Value) -> Vec<RuleChange> {
+    t.get("rules").and_then(|r| Vec::deserialize(r).ok()).unwrap_or_default()
+}
+
+/// `unique on email`, `reference from by to members (a delete there deletes the rows here)`. `quote`
+/// goes around fields.
+pub(crate) fn rule_word(r: &RuleChange, quote: &str) -> String {
+    let on = listed(&r.fields, quote);
+    let Some(to) = &r.to else { return format!("{} on {on}", r.rule.name()) };
+    let also = match to.on_delete {
+        OnDelete::Refuse => "",
+        OnDelete::Cascade => " (a delete there deletes the rows here)",
+        OnDelete::Clear => " (a delete there empties the field here)",
     };
-    Some(rules.iter().map(word).collect::<Vec<_>>().join(", ")).filter(|words| !words.is_empty())
+    format!("reference from {on} to {}{also}", to.table)
+}
+
+/// `+unique on `email`, -index on `status` and `due``.
+fn rule_words(t: &Value) -> Option<String> {
+    let words: Vec<String> = rule_changes(t).iter().map(|r| format!("{}{}", if r.gone { "-" } else { "+" }, rule_word(r, "`"))).collect();
+    (!words.is_empty()).then(|| words.join(", "))
 }
 
 fn left_line(t: &LeftTable) -> String {

@@ -145,6 +145,14 @@
    }
   ],
   [
+   "S0206",
+   {
+    "title": "a name that means something else",
+    "text": "Code is stored by what it means and shown by names, so each name has to stand for one thing. With a trait `Show` and a function called `Show.show`, code that calls the trait's method would read as a call of the function, and would be one as soon as somebody saves what they were shown.\n\nSo a definition can't be given these names:\n\n- that of a method, an operation or a constructor: `Show.show`, `Ask.ask`, `Shape.Circle`\n- for a type, one that always means the language's: `Int`, `Text`, `Bool`, `Unit`, `Json`, `Request`, `Response`, `List` or `Option`; for an effect, one that an environment grants, such as `Db`\n- `resume`, which a handler goes on with, and anything after `builtin.`\n- what code can't use as a name, as `shadow rename` could be given: `two words`, `let`, or a type without a capital letter",
+    "next": "pick another name"
+   }
+  ],
+  [
    "S0301",
    {
     "title": "wrong number of arguments",

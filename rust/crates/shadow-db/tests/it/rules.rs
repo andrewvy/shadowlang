@@ -20,7 +20,7 @@ use shadow_runtime::value::{Value, show_value};
 use std::sync::Arc;
 
 /// An app that pins std and shadowlang/db.
-fn app((url, dir): (String, Option<tempfile::TempDir>), src: &str) -> Fx {
+pub fn app((url, dir): (String, Option<tempfile::TempDir>), src: &str) -> Fx {
     setup_in(url, dir, src, false, |cb| {
         block_on(shadow_libs::add_std(cb, "main", "human:a")).unwrap();
         common::pin_db(cb);
@@ -61,11 +61,19 @@ fn all(): Text / {Db} {
 }
 "#;
 
+/// Make the app's tables, as a command does that runs code of it before a server has.
+pub fn make(fx: &Fx) {
+    let is_table = |h: &String| fx.defs.get(h).is_ok_and(|d| matches!(*d, Def::Table(_)));
+    let tables: Vec<String> = ns(&fx.defs).values().filter(|h| is_table(h)).cloned().collect();
+    fx.tables.make_missing(&tables).unwrap_or_else(|e| panic!("{}", e.message()));
+}
+
 /// The same code gives the same in memory, which is how tests keep their tables, and in each database.
-fn the_same_everywhere(src: &str, f: &str, gives: &[&str]) {
+pub fn the_same_everywhere(src: &str, f: &str, gives: &[&str]) {
     for db in databases() {
         let fx = app(db, src);
         let h = ns(&fx.defs)[f].clone();
+        make(&fx);
         let in_memory: Arc<dyn EffectHandler> = Arc::new(TestHandler::new(Some(fx.defs.clone())));
         for (what, handler) in [("in memory", in_memory), (fx.engine(), fx.tables.clone())] {
             let got = call(&fx, handler, &h, vec![]).unwrap_or_else(|e| panic!("{what}: {}", e.message()));
@@ -289,7 +297,7 @@ fn entries(ns: &NsMap) -> IndexMap<String, String> {
 }
 
 /// What a server does with a database when it goes to a version: what became of rules, or why not.
-fn serve(tables: &SqlTables, to: (&str, &IndexMap<String, String>), before: &[&str], after: &[&str]) -> Result<Vec<String>, String> {
+pub fn serve(tables: &SqlTables, to: (&str, &IndexMap<String, String>), before: &[&str], after: &[&str]) -> Result<Vec<String>, String> {
     let all = |v: &[&str]| v.iter().map(|v| v.to_string()).collect::<Vec<_>>();
     let steps = tables.prepare(to.1, to.0, &all(before), &all(after)).map_err(|e| e.message().to_string())?;
     // The end of an index's name says which one it is, the rest is for people.

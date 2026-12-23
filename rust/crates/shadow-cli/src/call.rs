@@ -71,14 +71,17 @@ async fn served(ws: &mut Workspace, env: &str, name: &str) -> R<Served> {
 pub async fn call_in_env(a: &Args, env: &str, name: &str, args: Vec<V>, grants: &[&str]) -> R<V> {
     let (mut ws, lease) = data_workspace(a).await?;
     let f = served(&mut ws, env, name).await?;
-    let v = run(a, &mut ws, env, &f.hash, None, args, grants).await;
+    let v = run(a, &mut ws, env, &f, None, args, grants).await;
     release(lease).await;
     Ok(v?.0)
 }
 
-/// Calls `h`, and `write` with what it answers (with what is in it, for an `Ok`).
-async fn run(a: &Args, ws: &mut Workspace, env: &str, h: &str, write: Option<String>, args: Vec<V>, grants: &[&str]) -> R<(V, Option<V>)> {
-    ws.envs.cb.storage_closure(std::iter::once(h).chain(write.as_deref())).await?;
+/// Calls `f`, and `write` with what it answers (with what is in it, for an `Ok`).
+async fn run(a: &Args, ws: &mut Workspace, env: &str, f: &Served, write: Option<String>, args: Vec<V>, grants: &[&str]) -> R<(V, Option<V>)> {
+    let h = &f.hash;
+    ws.envs.cb.storage_closure(std::iter::once(h).chain(&write)).await?;
+    // No server may have made these yet.
+    let uses = ws.envs.cb.with_named_tables(&f.ns, vec![h.clone()]).await?;
     let defs: Arc<dyn shadow_runtime::Defs> = shadow_runtime::handlers::FrozenDefs::of(&ws.envs.cb);
     let config = shadow_runtime::handlers::config_from(std::env::vars(), a.all("config")).map_err(|e| err("usage", e))?;
     let store = ws.store.clone();
@@ -86,8 +89,11 @@ async fn run(a: &Args, ws: &mut Workspace, env: &str, h: &str, write: Option<Str
         None => None,
         Some((_, db)) => {
             let (d, st, e) = (defs.clone(), store.clone(), env.to_string());
-            let t = tokio::task::spawn_blocking(move || shadow_db::SqlTables::open(db, d, &e, Some(st))).await.map_err(|e| err("runtime", e.to_string()))??;
-            Some(Arc::new(t))
+            let open = move || {
+                let t = shadow_db::SqlTables::open(db, d, &e, Some(st))?;
+                t.make_missing(&uses).map(|()| t)
+            };
+            Some(Arc::new(tokio::task::spawn_blocking(open).await.map_err(|e| err("runtime", e.to_string()))??))
         }
     };
     let log: shadow_server::handler::Log = Arc::new(|m: &str| eprintln!("{m}"));
@@ -144,7 +150,7 @@ pub async fn call_command(a: &Args) -> R<u8> {
     };
     ws.envs.cb.load_ns(&f.ns).await?;
     let write = ws.envs.cb.json_writer(&f.ns, ret, name).ok();
-    let v = run(a, &mut ws, env, &f.hash, write, args, &g).await;
+    let v = run(a, &mut ws, env, &f, write, args, &g).await;
     release(lease).await;
     let (v, written) = v?;
     let v = match &v {

@@ -200,6 +200,37 @@ async fn a_promote_ends_with_an_error_if_the_server_cannot_change_the_tables() {
     s.stop();
 }
 
+/// The first version, but that the address of a link is the key of an owner.
+const OWNED: &str = r#"type Owner = { name: Text }
+table owners: Table<Text, Owner>
+type Plan = { rule: Text, paths: List<List<Text>> }
+fn references<e>(path: List<Text>, to: Table<Text, Owner, {e}>): TableRule<Text, Link> {
+  TableRule { plan: Json.from(Plan { rule: "references", paths: [path] }), tables: [Table.ref(to)] }
+}
+fn join(name: Text): Bool / {Db} { Table.insert(owners, name, Owner { name: name }) }
+#[references(["url"], owners)]
+table links: Table<Text, Link>
+"#;
+
+/// No server has made the tables yet, and the function that is called doesn't use `owners` itself.
+#[test]
+fn a_call_makes_the_table_that_a_rule_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path();
+    std::fs::write(work.join("links.shd"), [V1, OWNED].concat().replacen("table links: Table<Text, Link>\n", "", 1)).unwrap();
+    shadow(work, &["init", "--no-std"]);
+    shadow(work, &["edit", "links.shd"]);
+    shadow(work, &["env", "create", "live", "--grant", "Db", "--route", "GET /l/:code=get"]);
+    shadow(work, &["promote", "live"]);
+    let call = |args: &[&str]| run(work, &[&["call", "live"], args, &["--grant", "Db"]].concat());
+    let refused = call(&["add", "a", "me"]);
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success() && said.contains("the table links can't take a row whose `url` doesn't exist"), "{said}");
+    for args in [["join", "me"].as_slice(), &["add", "a", "me"]] {
+        assert_eq!(String::from_utf8_lossy(&call(args).stdout).trim(), "true", "{args:?}");
+    }
+}
+
 async fn between_servers(work: &Path, db: &str, engine: &str) {
     std::fs::write(work.join("v1.shd"), V1).unwrap();
     std::fs::write(work.join("v2.shd"), V2).unwrap();

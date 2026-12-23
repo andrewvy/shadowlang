@@ -42,7 +42,11 @@ pub type pg.ColumnValues = { kind: pg.Kind, name: Text, values: List<pg.V> }
 // An index's columns are written as a sort writes them, or it would not serve one.
 pub type pg.Index = { columns: List<pg.Order>, name: Text, table: Text, unique: Bool }
 
-pub type pg.Stmt = SBegin(pg.Lock, Bool) | SCommit | SRollback | SSave(Int) | SUndo(Int) | SKeep(Int) | SCreate(pg.Create) | SDrop(Text, Bool) | SRename(Text, Text) | SCreateIndex(pg.Index) | SDropIndex(Text) | SIndexes(List<Text>) | SCountAlike(Text, List<pg.Order>) | SSelect(pg.Select) | SCount(Text, pg.Expr) | SInsert(pg.Insert) | SInsertMany(Text, List<pg.ColumnValues>) | SDelete(Text, pg.Expr) | SExpect(Text, pg.Expr)
+// What is in `column`, if anything, is the `key` of a row of the table `to`. With `later`, only in
+// rows that are written from now on.
+pub type pg.Reference = { column: Text, key: Text, later: Bool, name: Text, table: Text, to: Text }
+
+pub type pg.Stmt = SBegin(pg.Lock, Bool) | SCommit | SRollback | SSave(Int) | SUndo(Int) | SKeep(Int) | SCreate(pg.Create) | SDrop(Text, Bool) | SRename(Text, Text) | SCreateIndex(pg.Index) | SDropIndex(Text) | SIndexes(List<Text>) | SCountAlike(Text, List<pg.Order>) | SCreateReference(pg.Reference) | SDropReference(Text, Text) | SCountMissing(pg.Reference) | SHoldReferences | SCheckReferences | SSelect(pg.Select) | SCount(Text, pg.Expr) | SInsert(pg.Insert) | SInsertMany(Text, List<pg.ColumnValues>) | SDelete(Text, pg.Expr) | SClear(Text, Text, pg.Expr) | SExpect(Text, pg.Expr)
 
 // One statement as Postgres runs it.
 pub type pg.Sql = { params: List<Option<Text>>, text: Text }
@@ -260,6 +264,19 @@ pub fn pg.countAlikeSql(table: Text, cols: List<pg.Order>): Text {
   "SELECT COALESCE(SUM(c), 0)::BIGINT AS n FROM (${alike}) AS alike"
 }
 
+// The check can wait for the end of a delete that goes on to other tables.
+pub fn pg.referenceSql(r: pg.Reference): Text {
+  let to = "${pg.quote(r.to)} (${pg.quote(r.key)})";
+  let key = "FOREIGN KEY (${pg.quote(r.column)}) REFERENCES ${to} DEFERRABLE INITIALLY IMMEDIATE";
+  "ALTER TABLE ${pg.quote(r.table)} ADD CONSTRAINT ${pg.quote(r.name)} ${key}${if r.later { " NOT VALID" } else { "" }}"
+}
+
+// How many rows are without the one they refer to.
+pub fn pg.countMissingSql(r: pg.Reference): Text {
+  let there = "SELECT 1 FROM ${pg.quote(r.to)} AS b WHERE b.${pg.quote(r.key)} = a.${pg.quote(r.column)}";
+  "SELECT COUNT(*) AS n FROM ${pg.quote(r.table)} AS a WHERE a.${pg.quote(r.column)} IS NOT NULL AND NOT EXISTS (${there})"
+}
+
 pub fn pg.selectSql(s: pg.Select): pg.Sql {
   let w = pg.expr(s.cond, []);
   let by = List.fold(s.order, pg.Part { params: w.params, text: "" }, fn(acc, o) => {
@@ -350,9 +367,17 @@ pub fn pg.render(s: pg.Stmt): List<pg.Sql> {
     SIndexes(tables) => {
       let all = pg.param(VText(pg.array(List.map(tables, fn(t) => VText(t)))), []);
       // A name in the catalog is cut after 63 bytes, and so is one that is cast.
-      let of = "unnest(${all.text}::TEXT[]) AS t(name) JOIN pg_indexes ON tablename = t.name::name AND schemaname = current_schema()";
-      [pg.Sql { params: all.params, text: "SELECT t.name AS \"table\", indexname::text AS \"name\" FROM ${of}" }]
+      let of = "unnest(${all.text}::TEXT[]) AS t(name) JOIN";
+      let indexes = "SELECT t.name AS \"table\", indexname::text AS \"name\" FROM ${of} pg_indexes ON tablename = t.name::name AND schemaname = current_schema()";
+      let here = "pg_class AS c ON relname = t.name::name JOIN pg_namespace AS n ON n.oid = relnamespace AND nspname = current_schema()";
+      let references = "SELECT t.name, conname::text FROM ${of} ${here} JOIN pg_constraint ON conrelid = c.oid AND contype = 'f'";
+      [pg.Sql { params: all.params, text: "${indexes} UNION ALL ${references}" }]
     },
+    SCreateReference(r) => [pg.plain(pg.referenceSql(r))],
+    SDropReference(name, t) => [pg.plain("ALTER TABLE ${pg.quote(t)} DROP CONSTRAINT IF EXISTS ${pg.quote(name)}")],
+    SCountMissing(r) => [pg.plain(pg.countMissingSql(r))],
+    SHoldReferences => [pg.plain("SET CONSTRAINTS ALL DEFERRED")],
+    SCheckReferences => [pg.plain("SET CONSTRAINTS ALL IMMEDIATE")],
     SCountAlike(t, cols) => [pg.plain(pg.countAlikeSql(t, cols))],
     SSelect(q) => [pg.selectSql(q)],
     SCount(t, cond) => {
@@ -364,6 +389,10 @@ pub fn pg.render(s: pg.Stmt): List<pg.Sql> {
     SDelete(t, cond) => {
       let w = pg.expr(cond, []);
       [pg.Sql { params: w.params, text: "DELETE FROM " ++ pg.quote(t) ++ " WHERE " ++ w.text }]
+    },
+    SClear(t, col, cond) => {
+      let w = pg.expr(cond, []);
+      [pg.Sql { params: w.params, text: "UPDATE ${pg.quote(t)} SET ${pg.quote(col)} = NULL WHERE ${w.text}" }]
     },
     // Without such a row this divides by zero, an error, and the server skips what comes after.
     SExpect(t, cond) => {
@@ -398,6 +427,7 @@ pub fn pg.reads(s: pg.Stmt): Bool {
     SSelect(_) => true,
     SCount(_, _) => true,
     SCountAlike(_, _) => true,
+    SCountMissing(_) => true,
     SIndexes(_) => true,
     _ => false,
   }
@@ -407,23 +437,24 @@ pub type pg.Answers = { at: Int, out: List<pg.Answer> }
 
 // Run statements of the engine's at once, each after the one before, until one fails. Outside a
 // transaction they are one of their own.
-pub fn pg.run(c: pg.Conn, all: List<pg.Stmt>): Result<pg.Got<List<pg.Answer>>, Text> / {Net} {
+pub fn pg.run(c: pg.Conn, all: List<pg.Stmt>): Result<pg.Got<pg.Ran<pg.Answer>>, Text> / {Net} {
   let sent = List.map(all, fn(s) => {
     let sql = pg.render(s);
     let reads = pg.reads(s);
     pg.Sent { bytes: Bytes.join(List.map(sql, fn(q) => pg.statement(q.text, q.params, reads))), count: List.length(sql), reads: reads }
   });
   let r = pg.ask(c, sent)?;
-  if List.contains(all, SCommit) && !List.contains(List.map(r.value, fn(x) => x.tag), "COMMIT") {
+  let did = r.value.did;
+  if !Option.isSome(r.value.error) && List.contains(all, SCommit) && !List.contains(List.map(did, fn(x) => x.tag), "COMMIT") {
     // The server answers the COMMIT of a transaction that had failed with ROLLBACK, not an error.
     Err("ERROR 25P02: the transaction had failed, so none of it was written")
   } else {
     // Of a statement that took several in SQL, the last one's answer.
     let answers = List.fold(sent, pg.Answers { at: 0, out: [] }, fn(a, s) => {
       let at = a.at + s.count;
-      pg.Answers { at: at, out: List.append(a.out, pg.answer(pg.nth(r.value, at - 1))) }
+      pg.Answers { at: at, out: if at > List.length(did) { a.out } else { List.append(a.out, pg.answer(pg.nth(did, at - 1))) } }
     });
-    Ok(pg.Got { conn: r.conn, value: answers.out })
+    Ok(pg.Got { conn: r.conn, value: pg.Ran { did: answers.out, error: r.value.error } })
   }
 }
 

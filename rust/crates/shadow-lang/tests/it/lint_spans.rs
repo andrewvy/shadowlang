@@ -176,6 +176,13 @@ fn lint_spans_match_the_reference() {
     assert_eq!(pretty(&warnings), pretty(&want_warnings), "warnings differ");
 }
 
+/// `"${x}"` is a call as well, but of nothing that one would write in its place.
+#[test]
+fn a_lambda_that_puts_its_parameter_in_text_stays() {
+    let (errors, warnings) = rust_lint("fn show(xs: List<Int>): List<Text> { List.map(xs, fn(x: Int) => \"${x}\") }\n");
+    assert_eq!((errors, warnings), (vec![], vec![]));
+}
+
 /// Sub-spans follow `start` and `end`, in the order the resolver writes them (as the reference did).
 #[test]
 fn node_span_key_order() {

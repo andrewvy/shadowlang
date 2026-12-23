@@ -207,6 +207,39 @@ async fn a_rule_names_a_table_by_the_name_it_was_made_with() {
     assert!(view(&mut cb, "invoices").await.contains("#[points(.customer, customers)]"));
 }
 
+/// A database that a version runs on has them all, whoever uses it: `with_named_tables`.
+#[tokio::test]
+async fn a_version_has_the_tables_that_only_a_rule_names() {
+    let mut cb = shop().await;
+    edit(
+        &mut cb,
+        "type Region = { name: Text }
+type Customer = { name: Text, region: Int }
+table regions: Table<Int, Region>
+#[points(.region, regions)] table customers: Table<Int, Customer>
+fn names(): List<Text> / {Db<customers>} { List.map(Table.rows(customers), fn(x) => x.name) }
+fn other(): Int { 1 }",
+    )
+    .await;
+    cb.edit("main", &EditRequest { source: None, renames: vec![("customers".into(), "clients".into())], ..request("") }).await.unwrap();
+    let with = async |cb: &mut Codebase, names: &[&str]| {
+        let ns = ns(cb).await;
+        let is = |h: &String| ns.iter().find(|(_, x)| *x == h).map(|(n, _)| n.clone()).unwrap();
+        // One that has nothing loaded yet, as a server that starts.
+        let entries = names.iter().map(|n| ns[*n].clone()).collect();
+        let all = Codebase::new(cb.store.clone()).with_named_tables(&ns, entries).await.unwrap();
+        all.iter().map(is).collect::<Vec<_>>()
+    };
+    assert_eq!(with(&mut cb, &["other"]).await, ["other"]);
+    assert_eq!(with(&mut cb, &["numbers"]).await, ["numbers", "clients", "regions"]);
+    assert_eq!(with(&mut cb, &["names", "numbers"]).await, ["names", "numbers", "regions"]);
+    // `names` no longer fits, so it stays on the table that it was written for: there is only one.
+    let r = edit(&mut cb, "type Customer = { called: Text, region: Int }").await;
+    assert_eq!(r.todos.len(), 1, "{:?}", r.todos);
+    assert_eq!(with(&mut cb, &["names", "numbers"]).await, ["names", "numbers", "regions"]);
+    assert_eq!(with(&mut cb, &["numbers"]).await, ["numbers", "clients", "regions"]);
+}
+
 #[tokio::test]
 async fn tables_can_point_at_each_other_and_at_themselves() {
     let mut cb = fresh().await;

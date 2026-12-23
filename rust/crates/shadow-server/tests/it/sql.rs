@@ -57,6 +57,18 @@ fn unique(path: List<Text>): TableRule<Text, Link> { TableRule { plan: Json.from
 table links: Table<Text, Link>
 "#;
 
+/// The first version, but that the address of a link is the key of an owner. No code uses those.
+const OWNED: &str = r#"
+type Owner = { name: Text }
+table owners: Table<Text, Owner>
+type Plan = { rule: Text, paths: List<List<Text>> }
+fn references<e>(path: List<Text>, to: Table<Text, Owner, {e}>): TableRule<Text, Link> {
+  TableRule { plan: Json.from(Plan { rule: "references", paths: [path] }), tables: [Table.ref(to)] }
+}
+#[references(["url"], owners)]
+table links: Table<Text, Link>
+"#;
+
 const DRIVERS: [&DriverModule; 1] = [&shadow_db_sqlite::DRIVER];
 
 pub struct Fx {
@@ -219,9 +231,46 @@ async fn a_migration_that_fails_changes_nothing_and_the_server_keeps_its_version
     srv.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_table_that_only_a_rule_names_is_there_too() {
+    let mut fx = setup().await;
+    let (srv, logs, base) = start(&fx).await;
+    let c = reqwest::Client::new();
+    let mut promote = async |source: &str| {
+        edit(&mut fx.envs, source, vec![]).await;
+        let (h, _) = ns(&mut fx.envs).await;
+        fx.envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
+        refresh(&c, &base).await;
+        h
+    };
+    let add = |code: &str, owner: &'static str| text(&c, c.post(format!("{base}/links/{code}")).body(owner));
+    promote(OWNED).await;
+    assert!(add("a", "me").await.contains("there is no such url"), "{:?}", logs.lock().unwrap());
+    peek(&fx.url).inspect("INSERT INTO owners (key, name) VALUES ('me', 'Me')").unwrap();
+    assert_eq!(add("a", "me").await, "true");
+    // Its rows move with the version, as those of any other table do.
+    let h = promote("type Owner = { name: Text, email: Option<Text> }").await;
+    assert_eq!(columns(&fx.url, "owners"), ["key TEXT NOT NULL", "email TEXT", "name TEXT NOT NULL"]);
+    assert!(add("b", "you").await.contains("there is no such url"), "{:?}", logs.lock().unwrap());
+    assert_eq!(add("b", "me").await, "true");
+    let now = state(&fx).await;
+    assert_eq!((now.version, now.failed), (Some(h), None));
+    assert_eq!(now.moved.iter().map(|m| (m.table.as_str(), m.rows)).collect::<Vec<_>>(), [("owners", 1)]);
+    srv.stop().await;
+}
+
 /// What the server says in the store of the tables.
 async fn state(fx: &Fx) -> SqlState {
     read_sql_state(fx.store.as_ref(), "prod").await.unwrap().unwrap()
+}
+
+/// Wait until the server's log says this: it answers as soon as it can, which may be before that.
+async fn logged(logs: &Logs, says: &str) {
+    let t0 = std::time::Instant::now();
+    while !logs.lock().unwrap().iter().any(|l| l.contains(says)) {
+        assert!(t0.elapsed().as_secs() < 8, "no {says:?} in {:?}", logs.lock().unwrap());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -285,7 +334,7 @@ async fn the_version_before_answers_while_tables_take_long() {
     assert_eq!(r.headers()["x-shadow-ns"].to_str().unwrap(), short_hash(&h1));
     assert_eq!(state(&fx).await.going.unwrap(), h2);
     let says = format!("making the tables ready for {} takes a while, and the server stays on {} until then", short_hash(&h2), short_hash(&h1));
-    assert!(logs.lock().unwrap().iter().any(|l| l.contains(&says)), "{:?}", logs.lock().unwrap());
+    logged(&logs, &says).await;
     // What would write waits for the tables, but not for as long as they may take.
     let r = c.post(format!("{base}/links/b")).body("https://b").send().await.unwrap();
     assert_eq!((r.status().as_u16(), r.headers()["retry-after"].to_str().unwrap()), (503, "1"));
@@ -329,7 +378,7 @@ async fn a_server_that_starts_meanwhile_serves_the_version_before() {
     let (srv, logs, base) = tokio::time::timeout(std::time::Duration::from_secs(8), start(&fx)).await.expect("it starts all the same");
     assert_eq!(count(&base).await, (short_hash(&h1), "2".into()));
     let says = format!("making the tables ready for {} takes a while, and the server stays on {} until then", short_hash(&h2), short_hash(&h1));
-    assert!(logs.lock().unwrap().iter().any(|l| l.contains(&says)), "{:?}", logs.lock().unwrap());
+    logged(&logs, &says).await;
     other.inspect("COMMIT").unwrap();
     srv.stop().await;
 
@@ -337,7 +386,7 @@ async fn a_server_that_starts_meanwhile_serves_the_version_before() {
     let (srv, logs, base) = start(&fx).await;
     assert_eq!(count(&base).await, (short_hash(&h1), "2".into()));
     let says = format!("not serving {}: migrating its tables failed, so nothing changed and the server stays on {}: ", short_hash(&h2), short_hash(&h1));
-    assert!(logs.lock().unwrap().iter().any(|l| l.contains(&says)), "{:?}", logs.lock().unwrap());
+    logged(&logs, &says).await;
     assert_eq!(text(&c, c.post(format!("{base}/links/c")).body("https://same")).await, "true");
     assert_eq!((state(&fx).await.version, state(&fx).await.failed.unwrap().version), (Some(h1), h2.clone()));
     srv.stop().await;

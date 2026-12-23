@@ -25,6 +25,7 @@ mod reread;
 mod rules;
 pub mod shared;
 mod shelf;
+mod taken;
 mod unnamed;
 
 pub use changes::{BranchSet, Candidate, Change, ChangeList, ChangeRecord, Graph, Held, Move, Preview, SetInfo, Undo};

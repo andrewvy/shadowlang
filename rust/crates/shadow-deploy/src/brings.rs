@@ -8,18 +8,16 @@ use crate::lineage::{Said, Way};
 use crate::look::{Look, cut, pad, width, wrap};
 use crate::records::{DataUse, EffectDelta, Evidence, LibraryChange, RouteData, TestResult};
 use crate::requests::number_of;
-use crate::review::{data_words, effect_words, lowered_line, served, unconfirmed_lines};
+use crate::review::{data_words, effect_words, lowered_line, rule_changes, rule_word, served, unconfirmed_lines};
 use crate::util::count;
 use crate::waiting::brief;
 use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
-use serde::Deserialize;
 use serde_json::Value;
 use shadow_lang::core::{grant_covers, table_eff};
 use shadow_lang::typecheck::list;
-use shadow_runtime::rules::{Is, listed};
+use shadow_runtime::rules::listed;
 use shadow_runtime::schedule::split_key;
-use shadow_runtime::tablecheck::RuleChange;
 use std::cmp::Reverse;
 use std::sync::LazyLock;
 
@@ -194,8 +192,11 @@ fn routes(look: &Look, e: &Evidence) -> Vec<New> {
         let (name, _) = split_key(key)?;
         of.iter().filter_map(|k| split_key(k)).find(|(n, _)| *n == name).map(|(_, when)| when.to_string())
     };
+    // A table's rules can make code that is as it was delete more.
+    let same = e.data.iter().filter(|x| !e.effect_delta.iter().any(|d| d.route == x.route));
+    let same: Vec<EffectDelta> = same.map(|x| EffectDelta::between(&x.route, vec![], vec![])).collect();
     let (mut out, mut plain, mut told) = (vec![], vec![], IndexSet::new());
-    for d in &e.effect_delta {
+    for d in e.effect_delta.iter().chain(&same) {
         let Some(name) = served(&d.route) else { continue };
         let is_new = added.contains(&d.route);
         let (weight, says) = does(e, d, is_new);
@@ -298,10 +299,7 @@ fn tables(look: &Look, e: &Evidence, done: bool) -> Vec<New> {
                 if t["row"] != was {
                     out.push(New { sign: '~', what: format!("table {name}"), says: rows(t), weight: 0 });
                 }
-                for r in t.get("rules").and_then(|r| Vec::<RuleChange>::deserialize(r).ok()).into_iter().flatten() {
-                    let is = if r.rule == Is::Unique { "unique" } else { "index" };
-                    out.push(new(if r.gone { '-' } else { '+' }, format!("table {name}: {is} on {}", listed(&r.fields, ""))));
-                }
+                out.extend(rule_changes(t).iter().map(|r| new(if r.gone { '-' } else { '+' }, format!("table {name}: {}", rule_word(r, "")))));
             }
         }
     }

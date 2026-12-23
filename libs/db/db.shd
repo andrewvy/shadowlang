@@ -336,7 +336,10 @@ pub fn atomic<a, e>(f: fn() -> a / {e}): a / {Fail<Text>, e} {
   }
 }
 
-/// The rule that a write broke, and the fields it is on. See [db.attempt].
+/// The rule that a write broke, with the table and the fields that it is on. See [db.attempt].
+///
+/// `rule` is "unique", or "references" if the field has a key that the other table doesn't have, or
+/// "inUse" for the delete of a row that others refer to: then `table` and `fields` are of those.
 pub type Refused = { rule: Text, table: Text, fields: List<Text> }
 
 fn internal.refused(rule: Json): Refused {
@@ -361,12 +364,18 @@ pub fn attempt<a, e>(f: fn() -> a / {e}): Result<a, Refused> / {e} {
 // ---------- what a table keeps ----------
 
 // What the runtime reads of a rule. `refused` says why it can't be one.
-type internal.Rule = { rule: Text, paths: List<List<Text>>, refused: Option<Text> }
+type internal.Rule = { rule: Text, paths: List<List<Text>>, onDelete: Option<Text>, refused: Option<Text> }
 
 fn internal.ruleOf(plan: Json): Result<internal.Rule, HttpError> { Json.decode(plan) }
 
+fn internal.rule<k, r>(rule: internal.Rule, tables: List<TableRef>): TableRule<k, r> { TableRule { plan: Json.from(rule), tables } }
+
+fn internal.first<k, r, a: Eq + Column>(rule: Text, f: Field<r, a>): TableRule<k, r> {
+  internal.on(internal.Rule { rule, paths: [], onDelete: None, refused: None }, [], f)
+}
+
 // One more field of a rule. The database compares its values itself.
-fn internal.on<k, r, a: Eq + Column>(rule: internal.Rule, f: Field<r, a>): TableRule<k, r> {
+fn internal.on<k, r, a: Eq + Column>(rule: internal.Rule, tables: List<TableRef>, f: Field<r, a>): TableRule<k, r> {
   let path = Field.path(f);
   let all = Option.withDefault(Field.values(f), []);
   let refused = if rule.rule == "unique" && List.length(List.dedup(all)) < List.length(all) {
@@ -374,7 +383,7 @@ fn internal.on<k, r, a: Eq + Column>(rule: internal.Rule, f: Field<r, a>): Table
   } else {
     rule.refused
   };
-  TableRule { plan: Json.from(internal.Rule { paths: List.append(rule.paths, path), refused, ..rule }), tables: [] }
+  internal.rule(internal.Rule { paths: List.append(rule.paths, path), refused, ..rule }, tables)
 }
 
 /// No two rows of the table have the same in this field, or with [db.then] in all of several. It
@@ -391,7 +400,7 @@ fn internal.on<k, r, a: Eq + Column>(rule: internal.Rule, f: Field<r, a>): Table
 ///
 /// A write that would make two rows alike does not happen: a request gets a 409 that names the
 /// field, and [db.attempt] gives it to code. The same goes for a table in a test.
-pub fn unique<k, r, a: Eq + Column>(f: Field<r, a>): TableRule<k, r> { internal.on(internal.Rule { rule: "unique", paths: [], refused: None }, f) }
+pub fn unique<k, r, a: Eq + Column>(f: Field<r, a>): TableRule<k, r> { internal.first("unique", f) }
 
 /// The database finds rows by this field without looking at all of them, and gives them in its
 /// order. With [db.then] that also goes for those with the same in this one. It stands above the
@@ -404,12 +413,66 @@ pub fn unique<k, r, a: Eq + Column>(f: Field<r, a>): TableRule<k, r> { internal.
 ///
 /// No answer changes, only how fast a query gives it: `status` alone, or `status` with a range or
 /// an order of `due`. That pays from about ten thousand rows on. Each index makes every write a
-/// little slower. A [db.unique] field has one already.
-pub fn index<k, r, a: Eq + Column>(f: Field<r, a>): TableRule<k, r> { internal.on(internal.Rule { rule: "index", paths: [], refused: None }, f) }
+/// little slower. A field with a [db.unique] or a [db.references] has one already.
+pub fn index<k, r, a: Eq + Column>(f: Field<r, a>): TableRule<k, r> { internal.first("index", f) }
 
 /// One more field for a [db.unique] or a [db.index].
 pub fn then<k, r, a: Eq + Column>(rule: TableRule<k, r>, f: Field<r, a>): TableRule<k, r> {
-  match internal.ruleOf(rule.plan) { Ok(r) => internal.on(r, f), Err(_) => rule }
+  match internal.ruleOf(rule.plan) { Ok(r) => internal.on(r, rule.tables, f), Err(_) => rule }
+}
+
+/// The field has the key of a row in another table, and that row is there. It stands above the
+/// table:
+///
+/// ```text
+/// #[db.references(.customer, customers)]
+/// table invoices: Table<Int, Invoice>
+/// ```
+///
+/// An invoice for a customer that doesn't exist is not written, and a customer who has invoices is
+/// not deleted. Either way a request gets a 409, and [db.attempt] gives it to code. With
+/// [db.cascade], the invoices are deleted along with their customer. The field can't be one
+/// labelled `@Secret`: a delete that is refused says that a row has that key.
+///
+/// Where the field may be empty, it is [db.mayReference]. [db.with] gets the rows that a list
+/// refers to.
+pub fn references<k, r, t, s, e>(f: Field<r, t>, to: Table<t, s, {e}>): TableRule<k, r> { internal.to(f, to) }
+
+/// [db.references] for a field that may be None, which refers to nothing. With [db.clear], the
+/// delete of a row makes the field None in those that refer to it.
+///
+/// ```text
+/// #[db.mayReference(.quote, quotes) |> db.clear]
+/// table invoices: Table<Int, Invoice>
+/// ```
+pub fn mayReference<k, r, t, s, e>(f: Field<r, Option<t>>, to: Table<t, s, {e}>): TableRule<k, r> { internal.to(f, to) }
+
+fn internal.to<k, r, a, t, s, e>(f: Field<r, a>, to: Table<t, s, {e}>): TableRule<k, r> {
+  internal.rule(internal.Rule { rule: "references", paths: [Field.path(f)], onDelete: None, refused: None }, [Table.ref(to)])
+}
+
+/// For a [db.references]: a row is deleted along with the one that it refers to, and so are those
+/// that refer to it with `cascade` themselves.
+///
+/// ```text
+/// #[db.references(.invoice, invoices) |> db.cascade]
+/// table lines: Table<Int, Line>
+/// ```
+///
+/// Code that deletes an invoice then also deletes lines, which it may do without `Db<lines>`.
+pub fn cascade<k, r>(rule: TableRule<k, r>): TableRule<k, r> { internal.onDelete(rule, "cascade") }
+
+/// For a [db.mayReference]: when the row that a field refers to is deleted, the field becomes None.
+pub fn clear<k, r>(rule: TableRule<k, r>): TableRule<k, r> { internal.onDelete(rule, "clear") }
+
+fn internal.onDelete<k, r>(rule: TableRule<k, r>, does: Text): TableRule<k, r> {
+  match internal.ruleOf(rule.plan) {
+    Ok(r) => {
+      let refused = if r.rule == "references" { r.refused } else { Some("`db.${does}` is for a reference, not for `${r.rule}`") };
+      internal.rule(internal.Rule { onDelete: Some(does), refused, ..r }, rule.tables)
+    },
+    Err(_) => rule,
+  }
 }
 
 type internal.Size = Small | Medium | Large
@@ -451,7 +514,16 @@ test aCursorIsNotAnyText { std.List.all(["", "nonsense", "e30="], fn(t: Text) =>
 test aRuleNamesItsFields {
   let one: TableRule<Int, internal.Shirt> = index(.size) |> then(.name);
   let rule = internal.ruleOf(one.plan);
-  rule == Ok(internal.Rule { rule: "index", paths: [["size"], ["name"]], refused: None })
+  rule == Ok(internal.Rule { rule: "index", paths: [["size"], ["name"]], onDelete: None, refused: None })
+}
+
+test aReferenceSaysWhatADeleteDoes {
+  let planOf = fn(rule: TableRule<Int, internal.Shirt>) => internal.ruleOf(rule.plan);
+  let rule = internal.Rule { rule: "references", paths: [["name"]], onDelete: None, refused: None };
+  let to: TableRule<Int, internal.Shirt> = internal.rule(rule, []);
+  let onUnique = match planOf(unique(.name) |> cascade) { Ok(r) => r.refused, Err(_) => None };
+  planOf(cascade(to)) == Ok(internal.Rule { onDelete: Some("cascade"), ..rule }) && planOf(clear(to)) == Ok(internal.Rule { onDelete: Some("clear"), ..rule })
+    && onUnique == Some("`db.cascade` is for a reference, not for `unique`")
 }
 
 type internal.Mood = Fine | Good | Bad

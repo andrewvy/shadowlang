@@ -1107,7 +1107,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                         ..Default::default()
                     };
                     let edit = ws.envs.cb.edit(&branch, &req).await.map_err(with_source(&source, file))?;
-                    saved::Outcome { edit, left: vec![], replaced: vec![], gone: vec![] }
+                    saved::Outcome { edit, left: vec![], back: None, replaced: vec![], gone: vec![] }
                 } else {
                     let (author, intent) = (ws.identity.clone(), a.flag("intent").unwrap_or_default());
                     let (lints, replace) = (lints.clone(), replace.clone());

@@ -961,8 +961,8 @@ impl Codebase {
         // Libraries: unmount the old release and mount the new one.
         let mut ops: Vec<PatchOp> = vec![];
         let mut dropped: Vec<(String, String)> = vec![];
-        // Where the edit declares its tables.
-        let mut tables_at: HashMap<String, Pos> = HashMap::new();
+        // Where the edit declares each name.
+        let mut declared_at: HashMap<String, Pos> = HashMap::new();
         let mut unpinned: IndexSet<String> = IndexSet::new();
         // An export the new release holds under another name: code written with the old one uses it.
         let mut renames: Vec<(String, String)> = vec![];
@@ -1111,6 +1111,7 @@ impl Codebase {
                         DiagParts::default().help(vec![Help::msg(format!("to call the table something else: `shadow rename {now} {to}`"))]),
                     ));
                 }
+                self.check_renamed(&h, to)?;
                 ns.insert(to.clone(), h.clone());
                 ops.push(PatchOp::Add { name: to.clone(), hash: h });
                 continue;
@@ -1119,6 +1120,7 @@ impl Codebase {
             if ns.contains_key(to) {
                 return Err(err("exists", format!("cannot rename to '{to}': name already in use")));
             }
+            self.check_renamed(&h, to)?;
             ns.shift_remove(from);
             ns.insert(to.clone(), h.clone());
             self.rename_friend(&mut ns, from, to);
@@ -1146,6 +1148,7 @@ impl Codebase {
                 })?;
             }
             check_imports(self, &ns, &decls, &imports)?;
+            declared_at.extend(decls.iter().map(|d| (d.name().to_string(), d.pos())));
             let lookups = Lookups::default();
             let mut written = TypesWritten::new();
             let mut seen: HashSet<&str> = HashSet::new();
@@ -1169,7 +1172,6 @@ impl Codebase {
             let type_decls: Vec<&Decl> = decls.iter().filter(|d| matches!(d, Decl::Type { .. } | Decl::Trait { .. })).collect();
             let term_decls: Vec<&Decl> = decls.iter().filter(|d| matches!(d, Decl::Fn { .. } | Decl::Test { .. } | Decl::Impl { .. })).collect();
             let table_decls: Vec<&Decl> = decls.iter().filter(|d| matches!(d, Decl::Table { .. })).collect();
-            tables_at.extend(table_decls.iter().map(|d| (d.name().to_string(), d.pos())));
 
             // 1. Types, in dependency order.
             let mut made_types = self.made_as(&ns, Kind::Type, &type_decls);
@@ -1746,13 +1748,14 @@ impl Codebase {
                 }
             }
         }
+        self.check_new_names(refs.before().ns, &ns, &declared_at).await?;
         if deriving {
             self.load_named_by_rules(&ns, &refs).await?;
         } else {
             self.check_named_by_rules(base, &ns)?;
         }
         for (n, table, e) in self.rules_apart(&ns, &refs).await? {
-            if let Some(at) = tables_at.get(&table) {
+            if let Some(at) = declared_at.get(&table) {
                 return Err(Box::new(ShadowError::new(
                     "check",
                     format!("a rule of the table `{n}` names `{table}`, and does not fit its new type"),

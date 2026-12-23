@@ -19,6 +19,7 @@ pub use change::{Became, Change, grouped, newer, on, replacing};
 pub use notes::Notes;
 
 use crate::nav::Result;
+use change::going_back;
 use compare::{Beside, Side, Verdict, beside};
 use indexmap::IndexMap;
 use notes::{At, Saved};
@@ -89,6 +90,8 @@ pub struct Outcome {
     pub edit: EditResult,
     /// What the branch has newer than the file: it stays.
     pub left: Vec<Change>,
+    /// The command that goes back to what the file has of that, if somebody may want to.
+    pub back: Option<String>,
     /// What somebody else changed last and the file replaced. It was never saved here before, so
     /// nothing tells whether it has that change.
     pub replaced: Vec<Change>,
@@ -114,7 +117,7 @@ pub async fn save(envs: &mut Environments, notes: &Notes, file: File<'_>, o: &Op
         let Some(mut b) = beside(&mut *envs, notes, file, o.branch, o.base).await? else {
             // The edit says why.
             let edit = envs.cb.edit(o.branch, &asked(request(&file, file.text.into()))).await?;
-            return Ok(Outcome { edit, left: vec![], replaced: vec![], gone: vec![] });
+            return Ok(Outcome { edit, left: vec![], back: None, replaced: vec![], gone: vec![] });
         };
         let (left, replaced) = if b.undisturbed() { (vec![], vec![]) } else { b.sort_out(o).await? };
         let mut req = asked(b.without(&left));
@@ -123,18 +126,19 @@ pub async fn save(envs: &mut Environments, notes: &Notes, file: File<'_>, o: &Op
             // What is left out may be all that uses a name from the top of the file.
             lints.levels.get_or_insert_default().insert("unused_import".into(), Level::Allow);
         }
-        match b.envs.cb.edit(o.branch, &req).await {
-            Ok(edit) => {
-                let gone = b.remember(&edit, &left).await;
-                return Ok(Outcome { edit, left: left.into_iter().map(|(_, c, _)| c).collect(), replaced, gone });
-            }
+        let done = b.envs.cb.edit(o.branch, &req).await;
+        let gone = if let Ok(edit) = &done { b.remember(edit, &left).await } else { vec![] };
+        let left: Vec<Change> = left.into_iter().map(|(_, c, _)| c).collect();
+        let back = going_back(o.author, matches!(o.replace, Replace::Both), file.label, o.branch, &left);
+        match done {
+            Ok(edit) => return Ok(Outcome { edit, left, back, replaced, gone }),
             // Somebody saved in between.
             Err(e) if e.code == "stale" && tries < 3 => {}
             Err(mut e) => {
-                let left: Vec<Change> = left.into_iter().map(|(_, c, _)| c).collect();
                 if !left.is_empty() {
                     e.notes.extend(newer(&Look { me: Some(o.author.into()), ..Look::default() }, file.label, o.branch, &left, true));
                     e.help.push(Help::msg(format!("`shadow pull {}{}` brings this into the file", file.label, on(o.branch))));
+                    e.help.extend(back.map(|how| Help::msg(format!("`{how}` goes back to what the file has"))));
                 }
                 return Err(e);
             }

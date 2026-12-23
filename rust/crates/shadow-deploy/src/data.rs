@@ -16,7 +16,9 @@ use shadow_lang::labels::{Labelled, Leaves, Source, To, add_labelled, answered, 
 use shadow_lang::print::Names;
 use shadow_lang::uses::{FILES, KEYS, Uses, uses};
 use shadow_runtime::router::ROUTER;
+use shadow_runtime::rules::OnDelete;
 use shadow_runtime::schedule::is_schedule_key;
+use shadow_runtime::tablecheck::{GoesOn, deletes_go_on};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Tables and labelled data named at most in each list of what is new.
@@ -35,12 +37,15 @@ pub struct Change {
 /// What the entry points do that differ between the version served now (`old`, of the namespace
 /// `was`) and another one.
 pub async fn changes(cb: &mut Codebase, (was, old): (&NsMap, &Entries), (is, new): (&NsMap, &Entries)) -> Result<Vec<Change>> {
-    let changed: Vec<Entry> = new.iter().filter(|(r, h)| *r != ROUTER && old.get(*r) != Some(*h)).collect();
-    let before: Vec<Entry> = changed.iter().filter_map(|(r, _)| old.get_key_value(*r)).collect();
+    let same = |r: &String| old.get(r) == new.get(r);
+    // The rules of tables can make the same code delete more, or less.
+    let rules = deletes_go_on(cb, was).await? != deletes_go_on(cb, is).await?;
+    let look: Vec<Entry> = new.iter().filter(|(r, _)| *r != ROUTER && (rules || !same(r))).collect();
+    let before: Vec<Entry> = look.iter().filter_map(|(r, _)| old.get_key_value(*r)).collect();
     let mut did = entry_uses(cb, was, &before).await?;
-    let mut does = entry_uses(cb, is, &changed).await?;
+    let mut does = entry_uses(cb, is, &look).await?;
     let change = |(r, _): Entry| Change { route: r.clone(), now: does.remove(r).unwrap_or_default(), was: did.remove(r) };
-    Ok(changed.into_iter().map(change).collect())
+    Ok(look.into_iter().map(change).filter(|c| !same(&c.route) || c.was.as_ref() != Some(&c.now)).collect())
 }
 
 /// What the entry points of the version served now do that another one, which has the entry points
@@ -86,6 +91,20 @@ async fn entry_uses(cb: &mut Codebase, ns: &NsMap, entries: &[Entry<'_>]) -> Res
     uses_in(cb, ns, &hashes, does).await
 }
 
+/// Add the tables that deletes go on to, as the rules of those say.
+fn go_on(does: &mut Uses, rules: &GoesOn) {
+    let mut due: Vec<String> = does.deletes.iter().filter_map(|e| table_eff(e)).map(String::from).collect();
+    while let Some(table) = due.pop() {
+        for (other, on_delete) in rules.iter().filter(|(to, _)| is_table(to, &table)).flat_map(|(_, from)| from) {
+            let e = format!("Db<{other}>");
+            if *on_delete == OnDelete::Cascade && does.deletes.insert(e.clone()) {
+                due.push(other.clone());
+            }
+            does.writes.insert(e);
+        }
+    }
+}
+
 /// `then` with what each of these definitions of the version `ns` does, and all that they use, by
 /// hash.
 async fn uses_in<T: Default>(cb: &mut Codebase, ns: &NsMap, hashes: &[String], then: impl FnOnce(&Codebase, &Env, &HashMap<String, Uses>) -> T) -> Result<T> {
@@ -94,11 +113,14 @@ async fn uses_in<T: Default>(cb: &mut Codebase, ns: &NsMap, hashes: &[String], t
     }
     cb.load_for_checks(ns).await?;
     cb.preload(hashes).await?;
+    let rules = deletes_go_on(cb, ns).await?;
     let base = EnvBase::new(cb, ns);
     let (pending, tables) = Default::default();
     let env = Env::with_base(cb, ns, &pending, &tables, &base);
     let items = hashes.iter().map(|h| Expr::new(ExprKind::Ref { h: h.to_string(), d: None })).collect();
-    Ok(then(cb, &env, &uses(&Expr::new(ExprKind::List { items }), &env)))
+    let mut all = uses(&Expr::new(ExprKind::List { items }), &env);
+    all.values_mut().for_each(|does| go_on(does, &rules));
+    Ok(then(cb, &env, &all))
 }
 
 /// The labelled data in what the entry point `h` answers: its handler, or a guard or a layer in
@@ -282,7 +304,7 @@ impl<'a> Version<'a> {
     /// What a function does, whichever route it is for. What is in a response or a page that it
     /// makes goes to whoever asked. Code that makes routes does what those do.
     fn does(&self, h: &str) -> DataUse {
-        let Uses { mut reads, mut writes, mut leaves, gives } = self.all.get(h).cloned().unwrap_or_default();
+        let Uses { mut reads, mut writes, mut leaves, gives, .. } = self.all.get(h).cloned().unwrap_or_default();
         let sig = self.called.cb.try_def(h).as_deref().and_then(Def::as_term).map(|d| d.sig.clone());
         if matches!(&sig, Some(Type::Fn { ret, .. }) if is_answer(ret)) {
             leaves.extend(to_asker(gives));

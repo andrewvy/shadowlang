@@ -2,7 +2,9 @@
 //! by name.
 
 use crate::live::{Live, shown};
+use crate::rules::{reasons, widening};
 use serde_json::json;
+use shadow_codebase::Codebase;
 use shadow_deploy::compare::{Comparison, Outline, Wrote, between};
 use shadow_deploy::records::Evidence;
 use shadow_deploy::review::{data_lines, data_news};
@@ -75,6 +77,105 @@ async fn evidence_says_what_each_new_or_changed_route_does_with_data() {
     assert!(shown(&e).contains("\n  ~ GET /list  now writes posts\n"), "{}", shown(&e));
 }
 
+/// Sessions go with their member, and pages with their session. Notes stay, without who wrote them,
+/// and an invoice keeps a member from being deleted.
+const REFERS: &str = r#"
+type Plan = { rule: Text, paths: List<List<Text>>, onDelete: Option<Text> }
+fn refers<k, r, l, t, s, e>(f: Field<r, l>, to: Table<t, s, {e}>, onDelete: Option<Text>): TableRule<k, r> {
+  TableRule { plan: Json.from(Plan { rule: "references", paths: [Field.path(f)], onDelete }), tables: [Table.ref(to)] }
+}
+type Member = { name: Text, visits: Int }
+type Of = { of: Text }
+type Note = { by: Option<Text> }
+table members: Table<Text, Member>
+#[refers(.of, members, Some("cascade"))] table sessions: Table<Text, Of>
+#[refers(.of, sessions, Some("cascade"))] table pages: Table<Text, Of>
+#[refers(.by, members, Some("clear"))] table notes: Table<Text, Note>
+#[refers(.of, members, None)] table invoices: Table<Text, Of>
+fn leave(req: Request): Text / {Db<members>} { Table.delete(members, "a"); "gone" }
+fn use(req: Request): Int / {Db} { Table.count(pages) + Table.count(notes) + Table.count(invoices) }
+"#;
+
+#[tokio::test]
+async fn a_delete_writes_the_tables_that_it_goes_on_to() {
+    let mut live = Live::new(&[("DELETE /member", "leave"), ("GET /", "use")]).await;
+    live.edit(REFERS).await;
+    assert_eq!(said(&live.promote().await), ["DELETE /member: writes members, notes, pages, sessions", "GET /: reads invoices, notes, pages"]);
+
+    // The code of the route is as it was. What it does is not.
+    live.edit(r#"#[refers(.of, members, Some("cascade"))] table invoices: Table<Text, Of>"#).await;
+    assert_eq!(reasons(&mut live, &widening(&[])).await, ["now writes invoices: DELETE /member"]);
+    let e = live.promote().await;
+    assert_eq!(said(&e), ["DELETE /member: now writes invoices", "GET /: nothing new"]);
+    assert!(shown(&e).contains("\n  ~ DELETE /member  now writes invoices\n"), "{}", shown(&e));
+    live.edit("table invoices: Table<Text, Of>").await;
+    assert_eq!(reasons(&mut live, &widening(&[])).await, [""; 0]);
+    assert_eq!(reasons(&mut live, &widening(&["invoices"])).await, ["the code that writes invoices changes: DELETE /member"]);
+}
+
+/// Calls that write a row of `members` or `doors`, and whether one may delete it.
+const WRITES: &[(&str, bool)] = &[
+    ("Table.insert(members, \"a\", ann)", false),
+    ("Table.swap(members, \"a\", None, Some(ann))", false),
+    ("Table.swap(members, \"a\", Some(ann), None)", true),
+    ("Table.update(members, \"a\", fn(m) => Option.map(m, visit))", false),
+    ("Table.update(members, \"a\", fn(m) => m |> Option.map(visit) |> Option.map(visit))", false),
+    ("members |> Table.update(\"a\", fn(m) => Some(ann))", false),
+    ("Table.update(members, \"a\", fn(m) => match m { Some(x) => Some(visit(x)), None => None })", false),
+    ("Table.update(members, \"a\", fn(m) => match m { None => None, Some(x) => if x.visits > 9 { m } else { Some(visit(x)) } })", false),
+    ("Table.update(members, \"a\", fn(m) => { let Some(x) = m else { None }; let more = visit(x); Some(more) })", false),
+    ("Table.update(members, \"a\", fn(m) => Some(visit(m?)))", false),
+    ("Table.update(members, \"a\", fn(m) => None)", true),
+    ("Table.update(members, \"a\", fn(m) => Option.andThen(m, fn(x) => if x.visits > 9 { None } else { m }))", true),
+    ("Table.update(members, \"a\", fn(m) => match m { Some(x) => if x.visits > 9 { None } else { m }, None => None })", true),
+    ("Table.update(members, \"a\", fn(m) => match m { _ => None })", true),
+    ("Table.update(members, \"a\", fn(m) => { let other = other(m); match other { Some(x) => m, None => None } })", true),
+    ("Table.update(members, \"a\", fn(m) => Some(visit(other(m)?)))", true),
+    ("Table.update(members, \"a\", other)", true),
+    ("Table.update(doors, \"a\", fn(d) => match d { Some(Open(n)) => Some(Open(n + 1)), Some(x) => Some(x), _ => None })", false),
+    ("Table.update(doors, \"a\", fn(d) => match d { Some(Open(n)) => Some(Open(n + 1)), _ => None })", true),
+];
+
+#[tokio::test]
+async fn a_write_that_keeps_the_row_is_no_delete() {
+    let routes: Vec<(String, String)> = (0..WRITES.len()).map(|i| (format!("POST /{i}"), format!("write{i}"))).collect();
+    let mut live = Live::new(&routes.iter().map(|(r, f)| (r.as_str(), f.as_str())).collect::<Vec<_>>()).await;
+    live.edit(REFERS).await;
+    live.edit(
+        "fn ann(): Member { Member { name: \"Ann\", visits: 1 } }
+fn visit(m: Member): Member { Member { ..m, visits: m.visits + 1 } }
+fn other(m: Option<Member>): Option<Member> { m }
+type Door = Open(Int) | Shut
+table doors: Table<Text, Door>
+#[refers(.of, doors, Some(\"cascade\"))] table keys: Table<Text, Of>",
+    )
+    .await;
+    for (i, (call, _)) in WRITES.iter().enumerate() {
+        live.edit(&format!("fn write{i}(req: Request): Text / {{Db}} {{ let ann = ann(); let _ = {call}; \"ok\" }}")).await;
+    }
+    let e = live.promote().await;
+    for (i, (call, deletes)) in WRITES.iter().enumerate() {
+        let writes = &e.data.iter().find(|d| d.route == format!("POST /{i}")).unwrap().now.writes;
+        let all: &[&str] = if call.contains("doors") { &["doors", "keys"] } else { &["members", "notes", "pages", "sessions"] };
+        assert_eq!(writes, if *deletes { all } else { &all[..1] }, "{call}");
+    }
+}
+
+#[tokio::test]
+async fn evidence_says_the_same_about_data_when_it_is_worked_out_again() {
+    let mut live = Live::new(&[("ROUTER", "app")]).await;
+    live.edit(APP).await;
+    // Only the code of this one says what of a member is in its answer.
+    live.edit(
+        "fn card(m: Member, req: Request): Response @Personal { Response.text(200, m.email) }
+fn app(): Router { Router.routes([Route.with(caller, Router.routes([Route.get(\"/card\", card)]))]) }",
+    )
+    .await;
+    for _ in 0..3 {
+        assert_eq!(said(&live.evidence("live").await), ["GET /card: answers with Member.email (personal); reads members"]);
+    }
+}
+
 #[tokio::test]
 async fn evidence_says_what_the_code_calls_public_and_why() {
     let mut live = Live::new(&[("GET /key", "key"), ("GET /card", "card"), ("GET /mail", "mail")]).await;
@@ -105,11 +206,16 @@ async fn request(live: &mut Live, source: &str) -> Outline {
     live.edit(source).await;
     let cb = &mut live.envs.cb;
     let to = cb.ns_hash_of("main").await.unwrap();
+    outline(cb, &from, &to).await
+}
+
+/// What a merge request from one version to another one shows.
+async fn outline(cb: &mut Codebase, from: &str, to: &str) -> Outline {
     let mut wrote = vec![];
-    for (id, p) in between(cb, Some(&from), &to).await.unwrap() {
+    for (id, p) in between(cb, Some(from), to).await.unwrap() {
         wrote.push(Wrote::patch(cb, &id, &p).await);
     }
-    let (before, after) = (cb.get_ns(&from).await.unwrap(), cb.get_ns(&to).await.unwrap());
+    let (before, after) = (cb.get_ns(from).await.unwrap(), cb.get_ns(to).await.unwrap());
     Comparison::new(cb, before, after, &wrote).await.outline(cb, 1000, None, None).await
 }
 
@@ -154,4 +260,24 @@ fn fixture.fill(): Unit / {Db<audits>} { Table.put(audits, \"a\", Note { text: \
     );
     let list = json!(o.names.iter().find(|e| e.name == "list").unwrap());
     assert_eq!((&list["data"], &list["dataWas"]), (&json!({ "reads": ["notes"], "writes": ["notes"] }), &json!({ "reads": ["notes"] })));
+}
+
+#[tokio::test]
+async fn a_review_says_the_same_about_data_when_it_is_worked_out_again() {
+    let mut live = Live::new(&[]).await;
+    live.edit(APP).await;
+    let from = live.envs.cb.ns_hash_of("main").await.unwrap();
+    // What these routes do is in code that the request doesn't change.
+    let site = "fn site(): Router { Router.routes([Route.with(caller, Router.routes([Route.get(\"/me\", me), Route.post(\"/backup\", backup)]))]) }";
+    let first = request(&mut live, site).await;
+    let does = "site: answers with Member.email (personal); writes audits; reads members, notes";
+    assert_eq!(entries(&first), [does]);
+    let to = live.envs.cb.ns_hash_of("main").await.unwrap();
+    // Each reader of the code starts with nothing, but this thread knows what most of it does.
+    for _ in 0..2 {
+        let mut reader = Codebase::new(live.store.clone());
+        let again = outline(&mut reader, &from, &to).await;
+        assert_eq!(entries(&again), [does]);
+        assert_eq!(json!(again.data), json!(first.data));
+    }
 }

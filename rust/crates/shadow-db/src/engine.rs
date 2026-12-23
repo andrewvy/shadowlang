@@ -22,12 +22,17 @@
 //! table and gives it back when the table returns ([`crate::kept`]), for as long as
 //! the environment can go back, or forward, to a version that uses it.
 //!
-//! Rules. What a rule above a table asks for (shadow_runtime::rules) is an index of it, which
-//! `prepare` makes once the table has its shape: there and nowhere else, so that a table rewritten
-//! gets it again, and one whose rule is gone loses it. The name says all that it is
-//! ([`index_name`]), so the list of indexes that the database has is all there is to compare with.
+//! Rules. What a rule above a table asks for (shadow_runtime::rules) is an index of it or a
+//! reference, which `prepare` makes once the tables have their shapes: there and nowhere else, so
+//! that a table rewritten gets it again, and one whose rule is gone loses it. The name says all that
+//! it is ([`rule_name`]), so the list that the database has of them is all there is to compare with.
 //! A version with a rule that rows break is refused, unless the environment came back to it: a
 //! rollback waits for nobody.
+//!
+//! References. The database refuses a row that refers to one that isn't there, and the delete of
+//! one that others refer to. What else a delete does with those is up to the engine, which notes
+//! the references to a table along with its shape ([`Held::referred`]): so code of any version
+//! does it, and what is kept of a row goes with it.
 //!
 //! What the database holds besides your tables:
 //!   _shadow_meta        the environment this database belongs to, the form that these tables
@@ -65,10 +70,11 @@ use shadow_core::hash::sha256_hex;
 use shadow_core::short_hash;
 use shadow_lang::core::sql_name;
 use shadow_runtime::atomic::{CONFLICT, TABLE_MADE, Transaction};
+use shadow_runtime::cells::Cell;
 use shadow_runtime::co::co_await;
 use shadow_runtime::eval::{BUSY, Defs, EffectHandler, Error, Runtime, each_reached, rt_error, rt_error_with};
 use shadow_runtime::grown;
-use shadow_runtime::rules::{BROKEN, Is, Rule, broken, listed, rules_of};
+use shadow_runtime::rules::{BROKEN, Gone, Is, OnDelete, Referring, Rule, To, broken, follow, in_use, listed, rules_of};
 use shadow_runtime::tablecheck::{Did, Failed as FailedVersion, Moved, sql_state_key};
 use shadow_runtime::tables::{Edge, IDENTITY, check_texts, def_edges, find_path, has_nul, row_tag, table_edges};
 use shadow_runtime::value::{Value, plain_json, stringify, to_json};
@@ -116,9 +122,9 @@ impl Conn {
         self.try_ask(stmts).map_err(error_of)
     }
 
-    /// The tables that a row waits to go into.
-    pub(crate) fn written(&self) -> impl Iterator<Item = &str> {
-        self.waiting.iter().filter_map(|s| if let Stmt::Insert { table, .. } = s { Some(table.as_str()) } else { None })
+    /// The statements that wait.
+    pub(crate) fn waiting(&self) -> &[Stmt] {
+        &self.waiting
     }
 
     fn try_ask(&mut self, stmts: Vec<Stmt>) -> Result<Vec<Answer>, Failed> {
@@ -163,6 +169,27 @@ pub struct Held {
     pub left: Vec<Left>,
     /// The held one's place among them, by age: a version's shape is newer than those it migrates from.
     pub nth: usize,
+    /// The references to it that the database keeps.
+    pub referred: Vec<Reference>,
+}
+
+/// A reference to a table.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Reference {
+    pub name: String,
+    /// The table that refers to it, and the column that does.
+    pub table: String,
+    pub column: String,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub on_delete: OnDelete,
+    /// Some rows may still be without the one they refer to: it was made on the way back.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub later: bool,
+}
+
+fn is_default<T: Default + PartialEq>(x: &T) -> bool {
+    *x == T::default()
 }
 
 impl Held {
@@ -190,6 +217,8 @@ struct StoredLayout {
     left: Vec<Left>,
     #[serde(default)]
     nth: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    referred: Vec<Reference>,
 }
 
 /// One step along a table's shapes, as a row takes it.
@@ -263,8 +292,8 @@ const META_PREFIX: &str = "_shadow";
 const FORMAT: u32 = 1;
 /// Rows read at a time when a table is rewritten.
 const PAGE: usize = 500;
-/// How many hex digits end the name of an index.
-const INDEX_ID: usize = 10;
+/// How many hex digits end the name of what keeps a rule.
+const RULE_ID: usize = 10;
 
 /// Rows are written that way too, or fewer at a time once they come to this many bytes.
 const WRITE_BYTES: usize = 1 << 20;
@@ -287,8 +316,9 @@ fn error_of(Failed { why, message }: Failed) -> Error {
         Why::Conflict => CONFLICT,
         Why::Locked => BUSY,
         // Its transaction says which rule that is.
-        Why::Alike { index } if names_index(&index) => return rt_error_with(BROKEN, message, &[("index", &index)]),
-        Why::Alike { .. } | Why::Slow | Why::Other => "runtime",
+        Why::Alike { index: name } | Why::Refers { name, deleted: false } if names_rule(&name) => return rt_error_with(BROKEN, message, &[("by", &name)]),
+        Why::Refers { name, .. } if names_rule(&name) => return rt_error_with(BROKEN, message, &[("by", &name), ("deleted", "true")]),
+        Why::Alike { .. } | Why::Refers { .. } | Why::Slow | Why::Other => "runtime",
     };
     rt_error(code, message)
 }
@@ -440,30 +470,70 @@ pub struct SqlTables {
     rules: Mutex<HashMap<String, Arc<[Rule]>>>,
 }
 
-/// An index that a rule of a table asks for.
-struct Indexed<'a> {
+/// What the database keeps a rule of a table with.
+struct Keeper<'a> {
     rule: &'a Rule,
     name: String,
-    columns: Vec<Order>,
+    /// Makes it. That fails if rows break the rule.
+    make: Stmt,
 }
 
-/// What an index is called: after its table and fields, for whoever looks into the database, and
-/// after all that makes it what it is, so that any other has another name.
-fn index_name(table: &str, rule: &Rule, columns: &[Order]) -> String {
+impl Keeper<'_> {
+    /// What it is, for people.
+    fn what(&self) -> String {
+        let fields = listed(&self.rule.fields(), "`");
+        match &self.make {
+            Stmt::CreateReference { to, .. } => format!("a reference from {fields} to the table {to}"),
+            Stmt::CreateIndex { unique: true, .. } => format!("a unique index on {fields}"),
+            _ => format!("an index on {fields}"),
+        }
+    }
+
+    /// Counts the rows that break the rule, if any can.
+    fn count(&self) -> Option<Stmt> {
+        match self.make.clone() {
+            Stmt::CreateIndex { table, columns, unique: true, .. } => Some(Stmt::CountAlike { table, columns }),
+            Stmt::CreateReference { table, column, to, key, .. } => Some(Stmt::CountMissing { table, column, to, key }),
+            _ => None,
+        }
+    }
+
+    /// What so many rows have that break it, and how many may.
+    fn broken_by(&self, n: i64) -> (String, &'static str) {
+        let fields = listed(&self.rule.fields(), "`");
+        match (self.rule.is, n) {
+            (Is::References, 1) => (format!("1 row has a {fields} that doesn't exist"), "none may"),
+            (Is::References, _) => (format!("{n} rows have a {fields} that doesn't exist"), "none may"),
+            _ => (format!("{n} rows have the same {fields} as another row"), "no two may"),
+        }
+    }
+}
+
+/// What the database calls what keeps a rule: after its table and fields, for whoever looks into
+/// it, and after all that makes it `what` it is, so that any other has another name.
+fn rule_name(table: &str, rule: &Rule, what: &str, made_of: Json) -> String {
     const LONGEST: usize = 63; // of a name in Postgres
-    let what = if rule.is == Is::Unique { "unique" } else { "index" };
-    let columns: Vec<Json> = columns.iter().map(|o| json!([o.col.col, o.col.path, o.kind, o.nullable])).collect();
-    let id = sha256_hex(&json!([1, table, what, columns]).to_string());
-    let end = format!("_{what}_{}", &id[..INDEX_ID]);
+    let id = sha256_hex(&json!([1, table, what, made_of]).to_string());
+    let end = format!("_{what}_{}", &id[..RULE_ID]);
     let mut name = format!("{}_{}", sql_name(table), rule.fields().join("_").replace('.', "_"));
     name.truncate(name.floor_char_boundary(LONGEST - end.len()));
     name + &end
 }
 
-/// Whether [`index_name`] gave this name.
-fn names_index(name: &str) -> bool {
-    let (start, id) = name.split_at(name.floor_char_boundary(name.len().saturating_sub(INDEX_ID)));
-    id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) && (start.ends_with("_unique_") || start.ends_with("_index_"))
+/// What a [`rule_name`] says that it is. None if that gave no such name.
+fn named_what(name: &str) -> Option<&'static str> {
+    let (start, id) = name.split_at(name.floor_char_boundary(name.len().saturating_sub(RULE_ID)));
+    let start = start.strip_suffix('_').filter(|_| id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))?;
+    ["unique", "index", "refers"].into_iter().find(|what| start.ends_with(&format!("_{what}")))
+}
+
+fn names_rule(name: &str) -> bool {
+    named_what(name).is_some()
+}
+
+/// Whether this is the name of a reference.
+fn refers(name: &str) -> bool {
+    named_what(name) == Some("refers")
 }
 
 pub(crate) fn txt(s: &str) -> SqlValue {
@@ -476,6 +546,12 @@ fn spec(name: &str, kind: Kind, nullable: bool) -> ColumnSpec {
 
 fn eq(col: &str, kind: Kind, value: SqlValue) -> Expr {
     Expr::Cmp { col: col.into(), kind, op: CmpOp::Eq, value }
+}
+
+/// The rows that have one of these keys in a column.
+fn one_of(col: &str, keys: &[Cell]) -> Expr {
+    let kind = if let Some(Cell::Int(_)) = keys.first() { Kind::Int } else { Kind::Text };
+    Expr::In { col: col.into(), kind, values: keys.iter().map(crate::query::value).collect() }
 }
 
 pub(crate) fn strs(xs: &[&str]) -> Vec<String> {
@@ -686,14 +762,25 @@ impl SqlTables {
         }
         let bad = |what: &str, e: serde_json::Error| db_err(format!("{}: table {name} has an unreadable {what} in _shadow_tables ({e})", self.where_));
         let row_type: Type = serde_json::from_str(&text(r.get("row_type"))).map_err(|e| bad("row type", e))?;
-        let StoredLayout { layout, left, nth } = serde_json::from_str(&stored).map_err(|e| bad("layout", e))?;
+        let StoredLayout { layout, left, nth, referred } = serde_json::from_str(&stored).map_err(|e| bad("layout", e))?;
         self.types.load(&row_type)?;
         let layout = layout.known(&self.types).map_err(|e| db_err(format!("{}: table {name}: {}", self.where_, e.message())))?;
         let cond = Expr::And(vec![eq("name", Kind::Text, txt(name)), eq("shape", Kind::Text, txt(&shape)), eq("layout", Kind::Text, txt(&stored))]);
         let same = Stmt::Expect { table: "_shadow_tables".into(), cond };
-        let held = Arc::new(Held { name: name.into(), shape, def, row_type, layout, left, nth });
+        let held = Arc::new(Held { name: name.into(), shape, def, row_type, layout, left, nth, referred });
         self.known.lock().unwrap().insert(name.into(), Known { held: held.clone(), layout: stored, same });
         Ok(Some(held))
+    }
+
+    /// The same for one that has to be there. What this engine knows of it the database confirms
+    /// along with what is asked of it next.
+    fn held_by_name(&self, c: &mut Conn, name: &str) -> Result<Arc<Held>, Error> {
+        let known = self.known.lock().unwrap().get(name).map(|k| (k.held.clone(), k.same.clone()));
+        if let Some((held, same)) = known {
+            c.later(same)?;
+            return Ok(held);
+        }
+        self.held(c, name)?.ok_or_else(|| db_err(format!("{} has no table {name}", self.where_)))
     }
 
     fn stored_edges(&self, c: &mut Conn, name: &str) -> Result<Vec<Edge>, Error> {
@@ -749,15 +836,21 @@ impl SqlTables {
     fn create(&self, c: &mut Conn, d: &TableDef, h: &str, version: &str) -> Result<Arc<Held>, Error> {
         let layout = self.layout(d)?;
         run(c, Self::create_stmt(&d.name, &layout))?;
-        self.set_held(c, &Held { name: d.name.clone(), shape: row_tag(&d.row), def: h.into(), row_type: d.row.clone(), layout, left: vec![], nth: 0 })?;
+        self.set_held(c, &Self::fresh(d, h, layout))?;
         self.record_edges(c, d)?;
         self.log(c, &d.name, None, &row_tag(&d.row), "created", 0, version)?;
         self.held(c, &d.name)?.ok_or_else(|| db_err(format!("table {} was created but is not recorded", d.name)))
     }
 
+    /// A table with no rows yet, for `d`.
+    fn fresh(d: &TableDef, h: &str, layout: Layout) -> Held {
+        Held { name: d.name.clone(), shape: row_tag(&d.row), def: h.into(), row_type: d.row.clone(), layout, left: vec![], nth: 0, referred: vec![] }
+    }
+
     fn set_held(&self, c: &mut Conn, t: &Held) -> Result<(), Error> {
         let row_type = stringify(&serde_json::to_value(&t.row_type).unwrap_or_default());
-        let layout = stringify(&serde_json::to_value(StoredLayout { layout: t.layout.clone(), left: t.left.clone(), nth: t.nth }).unwrap_or_default());
+        let layout = StoredLayout { layout: t.layout.clone(), left: t.left.clone(), nth: t.nth, referred: t.referred.clone() };
+        let layout = stringify(&serde_json::to_value(layout).unwrap_or_default());
         let key = key_t(&key_type(&t.layout));
         run(
             c,
@@ -961,12 +1054,13 @@ impl SqlTables {
                     &[("table", &d.name), ("from", &cur.shape), ("to", &tag)],
                 ));
             }
+            self.unrefer(c, &d.name)?;
             run(c, Stmt::Drop { table: d.name.clone(), if_exists: false })?;
             run(c, Self::create_stmt(&d.name, &layout))?;
             for l in &cur.left {
                 self.forget_kept(c, &d.name, &l.shape)?;
             }
-            self.set_held(c, &Held { name: d.name.clone(), shape: tag.clone(), def: h.into(), row_type: d.row.clone(), layout, left: vec![], nth: 0 })?;
+            self.set_held(c, &Self::fresh(d, h, layout))?;
             self.log(c, &d.name, Some(&cur.shape), &tag, "recreated", 0, version)?;
             return Ok(vec![did("recreated", Some(&cur.shape), Some(0))]);
         };
@@ -1133,6 +1227,7 @@ impl SqlTables {
             }
             last = keys.last().cloned();
         }
+        self.unrefer(c, name)?;
         run(c, Stmt::Drop { table: name.clone(), if_exists: false })?;
         run(c, Stmt::Rename { from: tmp, to: name.clone() })?;
         Ok((done, kept, restored))
@@ -1181,7 +1276,7 @@ impl SqlTables {
             Some(back) => left.push(Left { shape: at.shape.clone(), row_type: at.row_type.clone(), toward: to.shape.clone(), back: back.clone(), nth: was }),
             None => {}
         }
-        let mut next = Held { name: name.clone(), shape: to.shape, def: at.def.clone(), row_type: to.row_type, layout: to.layout, left, nth };
+        let mut next = Held { shape: to.shape, row_type: to.row_type, layout: to.layout, left, nth, ..at.clone() };
         // With no way back, the shapes behind the one it leaves are out of reach too.
         let (stay, gone): (Vec<Left>, Vec<Left>) = next.left.iter().cloned().partition(|l| next.trail(&l.shape).is_some());
         for l in &gone {
@@ -1203,65 +1298,163 @@ impl SqlTables {
         Ok(rules)
     }
 
-    /// Whether the database may refuse a row of this table because another is like it.
-    pub(crate) fn may_refuse(&self, table: &str) -> bool {
+    /// Whether the database may refuse this write because of a rule.
+    pub(crate) fn may_refuse(&self, write: &Stmt) -> bool {
+        let (table, deletes) = match write {
+            Stmt::Insert { table, .. } => (table, false),
+            Stmt::Delete { table, .. } => (table, true),
+            Stmt::CheckReferences => return true,
+            _ => return false,
+        };
         let held = self.known.lock().unwrap().get(table).map(|k| k.held.clone());
-        held.is_none_or(|t| self.rules(&t.def).is_ok_and(|rules| rules.iter().any(|r| r.is == Is::Unique))) && !table.starts_with(META_PREFIX)
+        let refuses = |t: Arc<Held>| {
+            if deletes { !t.referred.is_empty() } else { self.rules(&t.def).is_ok_and(|rules| rules.iter().any(|r| r.is != Is::Index)) }
+        };
+        held.is_none_or(refuses) && !table.starts_with(META_PREFIX)
     }
 
-    /// The indexes that these rules ask for, on the columns that the database holds the table in.
-    fn indexes<'a>(&self, held: &Held, rules: &'a [Rule]) -> Result<Vec<Indexed<'a>>, Error> {
-        let mut out: Vec<Indexed> = vec![];
-        for rule in rules {
+    /// What the database keeps these rules with, given the columns that it holds the table in: for a
+    /// reference that is an index too, or a delete in the other table would look at every row.
+    fn keepers<'a>(&self, held: &Held, rules: &'a [Rule]) -> Result<Vec<Keeper<'a>>, Error> {
+        let mut out: Vec<Keeper> = vec![];
+        let mut firsts = BTreeSet::new();
+        let (references, indexes): (Vec<&Rule>, Vec<&Rule>) = rules.iter().partition(|r| r.to.is_some());
+        for rule in indexes.into_iter().chain(references) {
             let columns = crate::query::index(&held.layout, rule)?;
-            let name = index_name(&held.name, rule, &columns);
-            if out.iter().all(|i| i.name != name) {
-                out.push(Indexed { rule, name, columns });
+            let first = columns.first().map(|o| (o.col.col.clone(), o.col.path.clone()));
+            if rule.to.is_some() && firsts.contains(&first) {
+                continue;
+            }
+            firsts.insert(first);
+            let unique = rule.is == Is::Unique;
+            let made_of = columns.iter().map(|o| json!([o.col.col, o.col.path, o.kind, o.nullable])).collect();
+            let name = rule_name(&held.name, rule, if unique { "unique" } else { "index" }, made_of);
+            if out.iter().all(|k| k.name != name) {
+                out.push(Keeper { rule, make: Stmt::CreateIndex { name: name.clone(), table: held.name.clone(), columns, unique }, name });
             }
         }
         Ok(out)
     }
 
-    /// The error for a write that this index of the database refused.
-    pub(crate) fn broken(&self, index: &str) -> Error {
-        let known = self.known.lock().unwrap().values().map(|k| k.held.clone()).collect::<Vec<_>>();
-        let rule = known.iter().find_map(|held| {
-            let rules = self.rules(&held.def).ok()?;
-            let by = self.indexes(held, &rules).ok()?.into_iter().find(|i| i.name == index)?;
-            Some(by.rule.broken(&held.name))
-        });
-        // Of a version that this server doesn't know yet.
-        let of = || known.iter().map(|h| h.name.as_str()).filter(|t| index.starts_with(&format!("{}_", sql_name(t)))).max_by_key(|t| t.len());
-        rule.unwrap_or_else(|| broken("unique", of().unwrap_or(index), vec![]))
+    /// The references that these rules are, each with the table that it leads to.
+    fn references<'a>(held: &Held, rules: &'a [Rule]) -> impl Iterator<Item = (&'a Rule, &'a To, Reference)> {
+        let table = held.name.clone();
+        rules.iter().filter_map(move |rule| {
+            let to = rule.to.as_ref()?;
+            let column = rule.fields().concat();
+            let name = rule_name(&table, rule, "refers", json!([column, to.table]));
+            Some((rule, to, Reference { name, table: table.clone(), column, on_delete: to.on_delete, later: false }))
+        })
     }
 
-    /// Give these tables the indexes that their rules ask for, and take those of rules they no
-    /// longer have. If rows break a rule, that fails, or with `anyway` the table goes without.
+    /// The error for a write that broke the rule that the database keeps with this, or for a delete
+    /// of a row that others refer to.
+    pub(crate) fn broken(&self, by: &str, deleted: bool) -> Error {
+        let known = self.known.lock().unwrap().values().map(|k| k.held.clone()).collect::<Vec<_>>();
+        if let Some(r) = known.iter().flat_map(|t| &t.referred).find(|r| r.name == by) {
+            let (table, column) = (r.table.as_str(), vec![r.column.clone()]);
+            return if deleted { in_use(table, column) } else { broken(Is::References.name(), table, column) };
+        }
+        let rule = known.iter().find_map(|held| {
+            let rules = self.rules(&held.def).ok()?;
+            let index = self.keepers(held, &rules).ok()?.into_iter().find(|k| k.name == by).map(|k| k.rule);
+            let rule = index.or_else(|| Self::references(held, &rules).find(|(_, _, r)| r.name == by).map(|(rule, ..)| rule))?;
+            Some(if deleted { in_use(&held.name, rule.fields()) } else { rule.broken(&held.name) })
+        });
+        // Of a version that this server doesn't know yet.
+        let of = known.iter().map(|h| h.name.as_str()).filter(|t| by.starts_with(&format!("{}_", sql_name(t)))).max_by_key(|t| t.len());
+        rule.unwrap_or_else(|| {
+            let is = if refers(by) { Is::References } else { Is::Unique };
+            if deleted { in_use(of.unwrap_or(by), vec![]) } else { broken(is.name(), of.unwrap_or(by), vec![]) }
+        })
+    }
+
+    /// Have the database keep the rules of these tables, and no reference of another. If rows break
+    /// a rule, that fails. With `anyway` the table goes without it, or a reference is only for what
+    /// is written from now on.
     fn keep_rules(&self, c: &mut Conn, found: &FoundTables, anyway: bool) -> Result<Vec<PrepareStep>, Error> {
+        let all: Vec<String> = rows(c, select("_shadow_tables", strs(&["name"]), Expr::True, vec![]))?.iter().map(|r| text(r.get("name"))).collect();
         let mut there: HashMap<String, BTreeSet<String>> = HashMap::new();
-        for r in rows(c, Stmt::Indexes { tables: found.keys().cloned().collect() })? {
+        for r in rows(c, Stmt::Indexes { tables: all.clone() })? {
             let name = text(r.get("name"));
-            if names_index(&name) {
+            if names_rule(&name) {
                 there.entry(text(r.get("table"))).or_default().insert(name);
             }
         }
-        let mut out = vec![];
+        // This version neither reads nor writes the others, so they must not keep it from a delete.
+        for table in all.into_iter().filter(|t| !found.contains_key(t)) {
+            for name in there.remove(&*sql_name(&table)).unwrap_or_default().into_iter().filter(|n| refers(n)) {
+                run(c, Stmt::DropReference { name, table: table.clone() })?;
+            }
+        }
+        let (mut out, mut to) = (vec![], References::new());
         for (name, list) in found {
             let has = there.remove(&*sql_name(name)).unwrap_or_default();
-            out.extend(self.keep_rules_of(c, name, &list[0].0, has, anyway)?);
+            out.extend(self.keep_rules_of(c, name, &list[0].0, has, anyway, &mut to)?);
         }
+        self.note_references(c, to, false)?;
         Ok(out)
     }
 
+    /// Note at each table which references there are to it: these, and with `more` those that were.
+    /// That needs no code of the tables, which may be gone.
+    fn note_references(&self, c: &mut Conn, mut to: References, more: bool) -> Result<(), Error> {
+        let columns = strs(&["name", "shape", "def", "key_kind", "row_type", "layout", "updated"]);
+        for r in rows(c, select("_shadow_tables", columns.clone(), Expr::True, vec![]))? {
+            let Ok(mut layout) = serde_json::from_str::<Map<String, Json>>(&text(r.get("layout"))) else { continue };
+            let had: Vec<Reference> = layout.get("referred").and_then(|r| Vec::deserialize(r).ok()).unwrap_or_default();
+            let mut has = if more { had.clone() } else { vec![] };
+            has.extend(to.remove(&text(r.get("name"))).unwrap_or_default());
+            if has == had {
+                continue;
+            }
+            layout.insert("referred".into(), json!(has));
+            let layout = txt(&stringify(&Json::Object(layout)));
+            let values = columns.iter().map(|n| if n == "layout" { layout.clone() } else { r.get(n).cloned().unwrap_or(SqlValue::Null) }).collect();
+            let (table, columns) = ("_shadow_tables".into(), columns.clone());
+            run(c, Stmt::Insert { table, columns, values, key: strs(&["name"]), conflict: Conflict::Update })?;
+        }
+        Ok(())
+    }
+
     /// The same for one table, which `has` these.
-    fn keep_rules_of(&self, c: &mut Conn, table: &str, h: &str, mut has: BTreeSet<String>, anyway: bool) -> Result<Vec<PrepareStep>, Error> {
+    fn keep_rules_of(
+        &self,
+        c: &mut Conn,
+        table: &str,
+        h: &str,
+        mut has: BTreeSet<String>,
+        anyway: bool,
+        references: &mut References,
+    ) -> Result<Vec<PrepareStep>, Error> {
         let rules = self.rules(h)?;
         if rules.is_empty() && has.is_empty() {
             return Ok(vec![]);
         }
         let Some(held) = self.held(c, table)? else { return Ok(vec![]) };
-        let mut new = self.indexes(&held, &rules)?;
-        new.retain(|i| !has.remove(&i.name));
+        let mut new = self.keepers(&held, &rules)?;
+        for (rule, to, mut by) in Self::references(&held, &rules) {
+            let its = if to.table == table { Some(held.clone()) } else { self.held(c, &to.table)? };
+            let Some(Held { layout: Layout { key, .. }, referred, .. }) = its.as_deref() else {
+                return Err(migration_err(format!("table {table} refers to the table {}, which the database doesn't have", to.table), &[("table", table)]));
+            };
+            let column = held.layout.columns.iter().find(|c| c.name == by.column);
+            if column.is_none_or(|c| c.keeps.kind() != key.kind) {
+                let msg = format!("table {table} refers to the table {} by `{}`, which is not of the type of its keys", to.table, by.column);
+                return Err(migration_err(msg, &[("table", table)]));
+            }
+            let (to, key, name, column) = (to.table.clone(), key.name.clone(), by.name.clone(), by.column.clone());
+            by.later = has.contains(&name) && referred.iter().any(|r| r.name == name && r.later);
+            if by.later && !anyway {
+                // From now on it has to hold for the others too.
+                run(c, Stmt::DropReference { name: name.clone(), table: table.into() })?;
+                has.remove(&name);
+                by.later = false;
+            }
+            new.push(Keeper { rule, make: Stmt::CreateReference { name: name.clone(), table: table.into(), column, to: to.clone(), key, later: false }, name });
+            references.entry(to).or_default().push(by);
+        }
+        new.retain(|k| !has.remove(&k.name));
         let did = |says: String| PrepareStep {
             table: table.into(),
             action: "indexed",
@@ -1275,35 +1468,57 @@ impl SqlTables {
         };
         let mut out = vec![];
         for name in has {
-            out.push(did(format!("the index {name} is gone")));
-            run(c, Stmt::DropIndex { name })?;
+            let (what, drop) = match refers(&name) {
+                true => ("reference", Stmt::DropReference { name: name.clone(), table: table.into() }),
+                false => ("index", Stmt::DropIndex { name: name.clone() }),
+            };
+            out.push(did(format!("the {what} {name} is gone")));
+            run(c, drop)?;
         }
-        for Indexed { rule, name, columns } in new {
-            let (unique, fields) = (rule.is == Is::Unique, listed(&rule.fields(), "`"));
-            let index = format!("{} index on {fields}", if unique { "a unique" } else { "an" });
+        for keeper in new {
+            let what = keeper.what();
             c.later(Stmt::Save(1))?;
-            let create = Stmt::CreateIndex { name, table: table.into(), columns: columns.clone(), unique };
-            let Err(e) = c.try_ask(vec![create, Stmt::Keep(1)]) else {
-                out.push(did(format!("{index} is new")));
+            let Err(e) = c.try_ask(vec![keeper.make.clone(), Stmt::Keep(1)]) else {
+                out.push(did(format!("{what} is new")));
                 continue;
             };
             let failed = || {
-                let told = format!("table {table}: {index} could not be made");
+                let told = format!("table {table}: {what} could not be made");
                 private_err(format!("{told}: {}", e.message), &told, &[("table", table)])
             };
             run(c, Stmt::Undo(1)).map_err(|_| failed())?; // Or the connection is gone.
-            let alike = if unique { counted(Some(run(c, Stmt::CountAlike { table: table.into(), columns })?)) } else { 0 };
-            let alike = Some(alike).filter(|n| *n > 0).map(|n| format!("{n} rows have the same {fields} as another row"));
+            let broken = match keeper.count() {
+                Some(count) => Some(counted(Some(run(c, count)?))).filter(|n| *n > 0).map(|n| keeper.broken_by(n)),
+                None => None,
+            };
             if anyway {
-                let because = alike.is_none().then(|| e.message.clone());
-                let why = alike.unwrap_or_else(|| "it could not be made".into());
-                out.push(PrepareStep { because, ..did(format!("it goes without {index}, because {why}")) });
+                let because = broken.is_none().then(|| e.message.clone());
+                let why = broken.as_ref().map_or("it could not be made", |(rows, _)| rows);
+                let mut says = format!("it goes without {what}, because {why}");
+                if let (Some(_), Stmt::CreateReference { name, table, column, to, key, .. }) = (&broken, keeper.make.clone()) {
+                    references.get_mut(&to).into_iter().flatten().filter(|r| r.name == name).for_each(|r| r.later = true);
+                    run(c, Stmt::CreateReference { name, table, column, to, key, later: true })?;
+                    says = format!("{what} is only for rows written from now on, because {why}");
+                }
+                out.push(PrepareStep { because, ..did(says) });
                 continue;
             }
-            let Some(alike) = alike else { return Err(failed()) };
-            return Err(migration_err(format!("table {table}: {alike}, and the new version says that no two may"), &[("table", table)]));
+            let Some((rows, may)) = broken else { return Err(failed()) };
+            return Err(migration_err(format!("table {table}: {rows}, and the new version says that {may}"), &[("table", table)]));
         }
         Ok(out)
+    }
+
+    /// Take the references from and to a table that is about to be replaced: [`Self::keep_rules`]
+    /// makes them again.
+    fn unrefer(&self, c: &mut Conn, table: &str) -> Result<(), Error> {
+        for r in rows(c, select("_shadow_tables", strs(&["name", "layout"]), Expr::True, vec![]))? {
+            let Ok(StoredLayout { referred, .. }) = serde_json::from_str(&text(r.get("layout"))) else { continue };
+            for by in referred.into_iter().filter(|by| by.table == table || text(r.get("name")) == table) {
+                run(c, Stmt::DropReference { name: by.name, table: by.table })?;
+            }
+        }
+        Ok(())
     }
 
     // ---------- what is kept for the way back ----------
@@ -1467,20 +1682,51 @@ impl SqlTables {
         Ok((td.clone(), f.h.clone(), row_tag(&td.row)))
     }
 
-    /// Make a table nobody prepared yet, in a migration of its own. Says whether it did: another
-    /// connection may have made it while this one waited for the lock. Who calls this tells the
-    /// store ([`Self::publish`]), once it has let go of the connection.
-    pub(crate) fn make(&self, c: &mut Conn, d: &TableDef, h: &str) -> Result<bool, Error> {
-        self.check(d)?;
-        self.rules(h)?;
+    /// Make those of these tables (each with its definition) that nobody prepared yet, in a
+    /// migration of its own. Says whether it did: another connection may have made them while this
+    /// one waited for the lock. Who calls this tells the store ([`Self::publish`]), once it has let
+    /// go of the connection.
+    pub(crate) fn make(&self, c: &mut Conn, all: &[(&TableDef, &str)]) -> Result<bool, Error> {
+        for (d, h) in all {
+            self.check(d)?;
+            self.rules(h)?;
+        }
         self.migrate(c, Lock::Setup, |c| {
-            if self.held(c, &d.name)?.is_some() {
-                return Ok(false);
+            let mut new = vec![];
+            for (d, h) in all {
+                if self.held(c, &d.name)?.is_none() {
+                    self.create(c, d, h, "")?;
+                    new.push((d, h));
+                }
             }
-            self.create(c, d, h, "")?;
-            self.keep_rules_of(c, &d.name, h, BTreeSet::new(), false)?;
-            Ok(true)
+            let mut to = References::new();
+            for (d, h) in &new {
+                self.keep_rules_of(c, &d.name, h, BTreeSet::new(), false, &mut to)?;
+            }
+            if !to.is_empty() {
+                self.note_references(c, to, true)?;
+            }
+            Ok(!new.is_empty())
         })
+    }
+
+    /// Make the tables among these definitions that nobody prepared yet: for code that runs before
+    /// a server does.
+    pub fn make_missing(&self, tables: &[String]) -> Result<(), Error> {
+        let found = tables_in(self.defs.as_ref(), tables)?;
+        let all: Vec<(&TableDef, &str)> = found.values().flatten().map(|(h, d)| (&**d, h.as_str())).collect();
+        let mut c = self.conn()?;
+        for (d, _) in &all {
+            if self.held(&mut c, &d.name)?.is_none() {
+                let made = self.make(&mut c, &all)?;
+                drop(c);
+                if made {
+                    self.publish();
+                }
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// The table as held, with the steps between its shape and the one this code uses (none
@@ -1742,13 +1988,27 @@ impl SqlTables {
             return Ok(());
         }
         let key = encode_key(&held.layout, key)?;
+        let goes_on = held.referred.iter().any(|r| r.on_delete != OnDelete::Refuse);
+        if goes_on {
+            c.later(Stmt::HoldReferences)?;
+        }
         c.later(Stmt::Delete { table: held.name.clone(), cond: Self::by_key(held, &key) })?;
-        if !held.left.is_empty() {
-            // And what is kept of it: a row deleted here doesn't come back with a rollback.
-            let cond = Expr::And(vec![eq("name", Kind::Text, txt(&held.name)), eq("key", Kind::Text, txt(&text(Some(&key))))]);
-            c.later(Stmt::Delete { table: "_shadow_kept".into(), cond })?;
+        self.delete_kept(c, held, std::slice::from_ref(&key))?;
+        if goes_on {
+            let (name, gone) = (held.name.clone(), vec![cell(&key)]);
+            follow(&mut Deletes { tables: self, c, held: HashMap::from([(name.clone(), held.clone())]) }, (name, gone))?;
+            c.later(Stmt::CheckReferences)?;
         }
         Ok(())
+    }
+
+    /// Delete what is kept of rows that are deleted: they don't come back with a rollback.
+    fn delete_kept(&self, c: &mut Conn, held: &Held, keys: &[SqlValue]) -> Result<(), Error> {
+        if held.left.is_empty() {
+            return Ok(());
+        }
+        let keys = Expr::In { col: "key".into(), kind: Kind::Text, values: keys.iter().map(|k| txt(&text(Some(k)))).collect() };
+        c.later(Stmt::Delete { table: "_shadow_kept".into(), cond: Expr::And(vec![eq("name", Kind::Text, txt(&held.name)), keys]) })
     }
 
     /// Leave this under a key: `Some` row, or `None`. (Unit: what is there.)
@@ -1823,6 +2083,80 @@ impl SqlTables {
                 version: text(r.get("version")),
             })
             .collect())
+    }
+}
+
+/// References by the table that they lead to.
+type References = HashMap<String, Vec<Reference>>;
+
+/// A key as the runtime compares it.
+fn cell(key: &SqlValue) -> Cell {
+    if let SqlValue::Int(n) = key { Cell::Int(*n) } else { Cell::Text(text(Some(key))) }
+}
+
+/// A delete that goes on to the rows that refer to the deleted one.
+struct Deletes<'a> {
+    tables: &'a SqlTables,
+    c: &'a mut Conn,
+    /// The tables that it has come to.
+    held: HashMap<String, Arc<Held>>,
+}
+
+impl Deletes<'_> {
+    fn held(&mut self, table: &str) -> Result<Arc<Held>, Error> {
+        if let Some(held) = self.held.get(table) {
+            return Ok(held.clone());
+        }
+        let held = self.tables.held_by_name(self.c, table)?;
+        self.held.insert(table.into(), held.clone());
+        Ok(held)
+    }
+
+    /// The keys of the rows with one of these in the column of a reference, at most so many.
+    fn those(&mut self, by: &Reference, keys: &[Cell], most: Option<i64>) -> Result<Vec<SqlValue>, Error> {
+        let held = self.held(&by.table)?;
+        let key = held.layout.key.name.clone();
+        let (table, columns, cond) = (by.table.clone(), vec![key.clone()], one_of(&by.column, keys));
+        let found = rows(self.c, Stmt::Select { table, columns, cond, order: vec![], limit: most, offset: 0 })?;
+        Ok(found.into_iter().filter_map(|mut r| r.swap_remove(&key)).collect())
+    }
+}
+
+impl Referring for Deletes<'_> {
+    type Reference = Reference;
+    fn to(&mut self, table: &str) -> Result<Vec<(OnDelete, Reference)>, Error> {
+        Ok(self.held(table)?.referred.iter().map(|r| (r.on_delete, r.clone())).collect())
+    }
+    fn delete(&mut self, by: &Reference, keys: &[Cell]) -> Result<Gone, Error> {
+        let held = self.held(&by.table)?;
+        let mut gone = vec![];
+        for keys in keys.chunks(GET_MANY_CHUNK) {
+            if held.referred.is_empty() && held.left.is_empty() {
+                // Nobody has to know which rows these are.
+                self.c.later(Stmt::Delete { table: by.table.clone(), cond: one_of(&by.column, keys) })?;
+                continue;
+            }
+            let those = self.those(by, keys, None)?;
+            for keys in those.chunks(GET_MANY_CHUNK) {
+                let cells: Vec<Cell> = keys.iter().map(cell).collect();
+                self.c.later(Stmt::Delete { table: by.table.clone(), cond: one_of(&held.layout.key.name, &cells) })?;
+                self.tables.delete_kept(self.c, &held, keys)?;
+                gone.extend(cells);
+            }
+        }
+        Ok((by.table.clone(), gone))
+    }
+    fn clear(&mut self, by: &Reference, keys: &[Cell]) -> Result<(), Error> {
+        let clear = |keys| Stmt::Clear { table: by.table.clone(), column: by.column.clone(), cond: one_of(&by.column, keys) };
+        keys.chunks(GET_MANY_CHUNK).try_for_each(|keys| self.c.later(clear(keys)))
+    }
+    fn check(&mut self, by: &Reference, keys: &[Cell]) -> Result<(), Error> {
+        for keys in keys.chunks(GET_MANY_CHUNK) {
+            if !self.those(by, keys, Some(1))?.is_empty() {
+                return Err(in_use(&by.table, vec![by.column.clone()]));
+            }
+        }
+        Ok(())
     }
 }
 

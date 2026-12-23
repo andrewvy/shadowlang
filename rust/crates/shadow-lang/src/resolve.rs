@@ -374,6 +374,24 @@ pub(crate) fn value_named(ctx: &dyn NameCtx, name: &str) -> Option<ExprKind> {
     (used == parts.len()).then_some(e.k)
 }
 
+/// The methods of a trait, the operations of an effect or the constructors of a type: what code
+/// names after it, as `Show.show`.
+pub fn members(t: &TypeDef) -> Vec<&str> {
+    let ops = t.record.iter().flatten().filter(|_| t.trait_ || t.effect).map(|(m, _)| m);
+    ops.chain(t.variants.iter().flatten().map(|(c, _)| c)).map(String::as_str).collect()
+}
+
+/// Does code that says `Show.show` mean the member `show` of `h`, which is called `Show` here?
+pub fn means_member(ctx: &dyn NameCtx, name: &str, h: &str, member: &str) -> bool {
+    let (of, m) = match value_named(ctx, &format!("{name}.{member}")) {
+        Some(ExprKind::Method { trait_, m, .. }) => (trait_, m),
+        Some(ExprKind::Op { eff, op }) => (eff, op),
+        Some(ExprKind::Ctor { type_, ctor, .. }) => (type_, ctor),
+        _ => return false,
+    };
+    of == h && m == member
+}
+
 /// The resolver for one declaration: the context, and the type parameters in scope.
 pub struct Resolver<'a> {
     ctx: &'a dyn NameCtx,
@@ -1378,7 +1396,14 @@ pub struct ResolvedMigration {
 pub fn resolve_table_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<ResolvedTable> {
     let Decl::Table { name, ty, from, rules, pos } = d else { unreachable!() };
     [ty].into_iter().chain(from.iter().map(|m| &m.ty)).try_for_each(|t| no_label(t, NoLabel::Table))?;
-    let t = resolve_type(ty, ctx, None, &[])?;
+    // A program's own type `Table` is not meant here.
+    let mut ty = ty.clone();
+    if let SType::Name { name, .. } = &mut ty
+        && name == "Table"
+    {
+        *name = "builtin.Table".into();
+    }
+    let t = resolve_type(&ty, ctx, None, &[])?;
     let (key, row) = match &t {
         Type::Named { h, args: Some(a) } if h == "Table" && a.len() == 2 => (a[0].clone(), a[1].clone()),
         _ => {
@@ -1855,7 +1880,7 @@ impl<'a> Resolver<'a> {
                     && parts.len() == 1
                     && parts[0] == "resume"
                     && Self::local(scope, "resume").is_none()
-                    && self.ctx.term("resume").is_none()
+                    && (self.in_clause || self.ctx.term("resume").is_none())
                 {
                     if !self.in_clause {
                         return Err(rerr(
