@@ -7,12 +7,63 @@
 //! brings against their signed releases.
 
 use crate::Result;
-use crate::env::behind;
-use crate::records::{Entries, Unconfirmed};
+use crate::env::{behind, get_json};
+use crate::records::{Entries, EnvRecord, Unconfirmed};
+use crate::review::unconfirmed_lines;
+use crate::secrets::{env_public_key, key_fingerprint, refs_of};
+use crate::trust::Trust;
 use indexmap::IndexSet;
+use serde_json::Value;
 use shadow_codebase::{Codebase, NsMap, libs_of, printable};
 use shadow_core::ast::Def;
+use shadow_core::text::plain;
+use shadow_lang::typecheck::list;
 use std::collections::HashSet;
+
+/// What people approve along with a rule for an environment that had none, as far as the rule
+/// doesn't say it: what that may do by now, which anybody could change until then, and code that it
+/// serves and that may not do what it says. A line each.
+pub async fn approved_with(cb: &mut Codebase, log: &Trust, entry: &Value) -> Result<Vec<String>> {
+    let rule = entry.get("op").and_then(Value::as_str) == Some("env") && entry.get("rule").is_some_and(Value::is_object);
+    let Some(env) = entry.get("env").and_then(Value::as_str).filter(|env| rule && log.rule(env).is_none()) else { return Ok(vec![]) };
+    let Some((rec, _)) = get_json::<EnvRecord>(cb, &format!("refs/env/{env}")).await? else { return Ok(vec![]) };
+    let mut out = given(&rec);
+    if let Some(ns) = &rec.ns {
+        let ns = cb.get_ns(ns).await?;
+        cb.load_ns(&ns).await?;
+        let mut serves = rec.entries.clone();
+        serves.extend(rec.jobs.iter().flatten().filter_map(|(queued, runs)| Some((queued.clone(), runs.clone()?))));
+        let doubts = unconfirmed(cb, (&NsMap::new(), &Entries::new()), (&ns, &serves)).await?;
+        out.extend(unconfirmed_lines(&doubts, "Not confirmed: "));
+    }
+    Ok(out.iter().map(|line| plain(line).into()).collect())
+}
+
+/// What an environment may do and was given, in words.
+fn given(rec: &EnvRecord) -> Vec<String> {
+    const SHOWN: usize = 20;
+    let (env, config) = (&rec.env, &rec.config);
+    let mut out = vec![];
+    if !config.grants.is_empty() {
+        out.push(format!("{env} may use {}.", list(&config.grants)));
+    }
+    if !config.policy.require_tests {
+        out.push(format!("Failing tests don't keep a version out of {env}."));
+    }
+    if !config.policy.block_holes {
+        out.push(format!("Holes in the code don't keep a version out of {env}."));
+    }
+    if let Some(key) = env_public_key(rec) {
+        out.push(format!("Its secrets are sealed to the key {}.", key_fingerprint(&key)));
+    }
+    let secrets = refs_of(rec).into_iter().map(|(n, x)| format!("Its secret {} may go to {}.", printable(&n), list(&x.allowed)));
+    let settings = config.extra.get("settings").and_then(Value::as_object).into_iter().flatten().map(|(n, v)| format!("Its setting {} is {v}.", printable(n)));
+    let named: Vec<String> = secrets.chain(settings).collect();
+    let more = named.len().saturating_sub(SHOWN);
+    out.extend(named.into_iter().take(SHOWN));
+    out.extend((more > 0).then(|| format!("It has {more} more secrets and settings.")));
+    out
+}
 
 /// What `does` reaches in the version `ns`, that `did` does not reach in the version before it
 /// (`was`), and that can't be confirmed.

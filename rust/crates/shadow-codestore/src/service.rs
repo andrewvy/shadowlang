@@ -31,8 +31,8 @@ use shadow_deploy::trust::change_id;
 use shadow_deploy::util::{b64url, iso_now, now_ms};
 use shadow_deploy::webauthn::{Assertion, FLAG_UV, Registration, WebAuthnCredential, known_credential, parse_auth_data, verify_registration};
 use shadow_deploy::{
-    Keyring, NS_APPROVE, NS_MERGE, NS_TRUST, SignedEntry, TrustKey, TrustPolicy, adopt_next_hub_key, append_trust, env_allows, load_hub_key, load_next_hub_key,
-    webauthn_challenge,
+    Keyring, NS_APPROVE, NS_MERGE, NS_TRUST, SignedEntry, TrustKey, TrustPolicy, adopt_next_hub_key, append_trust, approved_with, env_allows, load_hub_key,
+    load_next_hub_key, webauthn_challenge,
 };
 use shadow_store::http::SERVING;
 use shadow_store::packhost::{Limits as PackLimits, PackHost, reserved};
@@ -1483,11 +1483,12 @@ impl ProjectService {
             if b.get("signs").and_then(Value::as_str).is_some_and(|s| s != signs) {
                 return Err(if linked.id() == id { moved(&id, e["env"].as_str()) } else { comments::outdated(self.guarded.as_ref(), &linked).await });
             }
-            let lines = trust.describe_change(&e);
+            let mut lines = trust.describe_change(&e);
             // Signatures that were for what its environment served before don't count.
             let (signed_by, _) = trust.humans_who_signed(&e, NS_TRUST, &se.sigs, None);
             let needs = trust.policy.threshold;
             if p.starts_with("/ui/review-trust/") {
+                lines.extend(approved_with(&mut self.envs.lock().await.cb, &trust, &e).await?);
                 let creds: Vec<String> = trust
                     .keys
                     .values()

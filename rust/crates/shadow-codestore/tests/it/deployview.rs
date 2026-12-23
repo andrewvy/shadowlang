@@ -857,7 +857,10 @@ async fn a_rule_is_approved_with_what_its_environment_serves_by_then() {
         Ok((shown, v))
     };
     let pending = async || get("").await["trust"]["pending"].as_array().unwrap().clone();
-    let covers = |v: &Value| v["lines"].as_array().unwrap().last().unwrap().as_str().unwrap().to_string();
+    let covers = |v: &Value| {
+        let lines = v["lines"].as_array().unwrap().iter().filter_map(Value::as_str);
+        lines.filter(|l| l.starts_with("It also approves what dev serves")).collect::<String>()
+    };
 
     assert_eq!(approve(&mut morgan, Some(&id)).await.unwrap().1["done"], json!(false));
     let p = &pending().await[0];

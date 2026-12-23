@@ -204,7 +204,7 @@ async fn a_command_waits_for_an_approval_and_carries_on() {
     // For an agent a promote ends there, and says what a person does.
     let e = w.run("agent:claude", &["promote", "prod"]).with(3);
     let id = e.out.split("Once it is approved: shadow env finish prod ").nth(1).unwrap().trim();
-    let says = format!("This change to prod needs an approval. Request {id} waits for it.\n  + GET /\n  first promotion\n\nA person");
+    let says = format!("This change to prod needs an approval. Request {id} waits for it.\n  + may use Log\n  + GET /\n  first promotion\n\nA person");
     assert!(e.out.starts_with(&says), "{}", e.out);
     assert!(e.out.contains("A person approves it with their passkey:\n  http"), "{}", e.out);
     assert!(e.out.contains("\nOnce it is approved: shadow env finish prod req_"), "{}", e.out);
@@ -215,7 +215,7 @@ async fn a_command_waits_for_an_approval_and_carries_on() {
 
     // A person's waits, says who approved it, and does it.
     let promote = w.waits(&["promote", "prod", "--wait=60s"]);
-    let says = "This change to prod needs an approval\n  + GET /\n  first promotion\n\nmorgan can approve it with a passkey:";
+    let says = "This change to prod needs an approval\n  + may use Log\n  + GET /\n  first promotion\n\nmorgan can approve it with a passkey:";
     assert!(promote.err.starts_with(says), "{}", promote.err);
     w.approve(&promote.link).await;
     let e = promote.end().with(0);
@@ -313,7 +313,7 @@ async fn a_wait_goes_on_after_another_change() {
     assert_ne!(promote.id(), first);
     w.approve(&promote.link).await;
     let e = promote.end().with(0);
-    assert!(e.err.contains(" as prod is now:\n  + GET /, GET /again\n") && e.err.ends_with("✓ Approved by morgan.\n"), "{}", e.err);
+    assert!(e.err.contains(" as prod is now:\n  + may use Log\n  + GET /, GET /again\n") && e.err.ends_with("✓ Approved by morgan.\n"), "{}", e.err);
     assert!(e.out.starts_with("✓ prod is now "), "{}", e.out);
 
     // What someone does with its first id is done with what it goes on as.
