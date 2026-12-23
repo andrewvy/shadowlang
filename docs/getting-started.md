@@ -133,7 +133,7 @@ A few things to notice:
 
 - `fn name(params): ReturnType { body }` defines a function. Top-level functions always spell out their types.
 - A block's value is its last expression. There is no `return`.
-- `++` joins text. `"Hello, ${name}!"` is the same join, written inside the text: `${...}` holds any `Text`, `Int` or `Bool` (or a type with `impl ToText`), and `\${` writes the characters themselves.
+- `++` joins text, and lists. `"Hello, ${name}!"` is the same join, written inside the text: `${...}` holds any `Text`, `Int` or `Bool` (or a type with `impl ToText`), and `\${` writes the characters themselves.
 - `"""` starts **raw text**, which ends at the next `"""`. Inside it, `"` and `\` are plain characters and `${` is not special, so JSON and CSS read as written. It may span lines: a line break right after the opening quotes is dropped, and when the closing quotes sit on their own line, their indent comes off every line.
 
 Now add the file to the codebase and run it:
@@ -2637,7 +2637,7 @@ To define one, say that the values of a type can be attributes, with `impl Field
 ```shadow
 type Measure = { name: Text }
 impl FieldAttribute<Measure> {}
-fn unit(name: Text): Measure { Measure { name: name } }
+fn unit(name: Text): Measure { Measure { name } }
 
 type Parcel = { #[unit("kg")] weight: Int, #[unit("cm")] height: Int, count: Int }
 
@@ -2861,7 +2861,7 @@ pub table visitors: Table<Text, Visitor>
 table counts: Table<Text, Int>
 
 pub fn sign(name: Text): Unit / {Db<visitors>, Db<counts>} {
-  Table.put(visitors, name, Visitor { name: name });
+  Table.put(visitors, name, Visitor { name });
   Table.put(counts, "all", Table.count(visitors))
 }
 pub fn total(): Int / {Db<counts>} { Option.withDefault(Table.get(counts, "all"), 0) }

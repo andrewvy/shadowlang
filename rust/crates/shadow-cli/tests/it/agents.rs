@@ -1,7 +1,8 @@
 //! `shadow init` writes AGENTS.md, which tells coding agents how to write Shadowlang. What it
 //! shows has to be true: its code is saved here, and the functions it lists exist.
 
-use std::collections::BTreeSet;
+use shadow_core::ast::Type;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -77,12 +78,21 @@ fn its_code_saves_and_promotes() {
 fn the_functions_it_lists_exist() {
     let dir = tempfile::tempdir().unwrap();
     let w = &project(dir.path());
-    let mut exports: BTreeSet<String> =
-        shadow(w, &["lib", "show", "std"]).split(|c: char| !(c.is_alphanumeric() || c == '.')).map(|w| w.trim_start_matches("std.").to_string()).collect();
-    exports.extend(shadow(w, &["lib", "show", "shadowlang/db"]).lines().filter_map(|l| Some(format!("db.{}", l.split_once(" : ")?.0.trim()))));
+    // Each function of the libraries, and whether it gives an `Option`.
+    let mut exports: BTreeMap<String, bool> = BTreeMap::new();
+    for (lib, prefix) in [("std", ""), ("shadowlang/db", "db.")] {
+        for (name, of) in shadow(w, &["lib", "show", lib]).lines().filter_map(|l| l.split_once(" : ")) {
+            let option = of.rsplit_once(" -> ").is_some_and(|(_, ret)| ret.starts_with("Option<"));
+            exports.insert(format!("{prefix}{}", name.trim().trim_start_matches("std.")), option);
+        }
+    }
+    let gives_option = |f: &str| match shadow_lang::core::builtin(f) {
+        Some(b) => Some(matches!(&b.sig, Type::Fn { ret, .. } if matches!(**ret, Type::Option { .. }))),
+        None => exports.get(f).copied(),
+    };
     let list = AGENTS.split("\n## Functions\n").nth(1).unwrap();
     let inside = regex::Regex::new(r"\([^()]*\)").unwrap();
-    let mut n = 0;
+    let (mut n, mut wrong) = (0, vec![]);
     for line in list.lines().filter(|l| l.starts_with("- **")) {
         let mut line = line.to_string();
         while inside.is_match(&line) {
@@ -94,10 +104,15 @@ fn the_functions_it_lists_exist() {
             let of = names.split_whitespace().map(|f| format!("{part}.{}", f.trim_end_matches('.'))).filter(|f| !f.ends_with('.'));
             let all: Vec<String> = if part.contains('.') { vec![part.clone()] } else { of.collect() };
             for f in all {
-                assert!(shadow_lang::core::builtin(&f).is_some() || exports.contains(&f), "AGENTS.md lists `{f}`, which does not exist");
+                let name = f.trim_end_matches('?');
+                let Some(option) = gives_option(name) else { panic!("AGENTS.md lists `{name}`, which does not exist") };
+                if part != "Option" && option != f.ends_with('?') {
+                    wrong.push(f.clone());
+                }
                 n += 1;
             }
         }
     }
+    assert!(wrong.is_empty(), "a `?` after a name says that it gives an `Option`; not so for {wrong:?}");
     assert!(n > 150, "only {n} functions found: the list changed its form");
 }

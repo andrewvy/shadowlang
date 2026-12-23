@@ -574,6 +574,8 @@ pub struct Checker<'e> {
     path_hint: Option<Type>,
     /// Field paths used as getter functions, with their record type: elaborated into lambdas.
     getters: HashMap<usize, Type>,
+    /// Each `++` between lists, by its node: it runs as `List.concat`.
+    list_joins: HashSet<usize>,
     /// The dictionaries being made from the structure of a type, for impls inside it that need
     /// another trait of it: what for, and of which type.
     deriving: Vec<(String, Type)>,
@@ -817,6 +819,7 @@ impl<'e> Checker<'e> {
             paths: vec![],
             path_hint: None,
             getters: HashMap::new(),
+            list_joins: HashSet::new(),
             deriving: vec![],
             looked_inside: 0,
             plain: vec![],
@@ -1933,7 +1936,8 @@ impl<'e> Checker<'e> {
             }
         }
         if op == Some("++") {
-            notes.push("`++` joins two `Text` values".into());
+            let lists = [found, expected].iter().any(|t| matches!(t, Type::List { .. }));
+            notes.push(if lists { "`++` joins two lists, or two `Text` values" } else { "`++` joins two `Text` values" }.into());
         }
         let order = op.is_some_and(compares_order);
         if let Some(op) = op.filter(|op| order || matches!(*op, "==" | "!=")) {
@@ -2937,7 +2941,7 @@ impl<'e> Checker<'e> {
         if matches!(&f.k, ExprKind::Builtin { name, .. } if name == "==" || name == "!=") && args.iter().any(holds_nothing) {
             self.wants.remove(&key(f));
         }
-        let ft = self.resolve(&ft0);
+        let mut ft = self.resolve(&ft0);
         if using.is_some_and(|u| !u.is_empty()) {
             self.apply_using(f, using.unwrap())?;
         }
@@ -2983,6 +2987,16 @@ impl<'e> Checker<'e> {
             ExprKind::Builtin { name, .. } if !name.bytes().any(|b| b.is_ascii_alphabetic()) => Some(name.clone()),
             _ => None,
         };
+        // `++` joins two texts, or two lists once either side is known to be one.
+        if op.as_deref() == Some("++")
+            && arg_types.iter().any(|t| matches!(self.resolve(t), Type::List { .. }))
+            && let Type::Fn { params, ret, .. } = &mut ft
+        {
+            let list = Type::List { a: Box::new(self.fresh()) };
+            *params = vec![list.clone(), list.clone()];
+            **ret = list;
+            self.list_joins.insert(key(f));
+        }
         let Type::Fn { params, ret, eff } = &ft else {
             if matches!(ft, Type::Var { .. }) {
                 return Err(self.fail(
@@ -3595,6 +3609,9 @@ impl<'e> Checker<'e> {
 
     /// Fill in the dictionaries the checker chose, once every type is known.
     fn elaborate(&mut self, e: &Expr) -> CR<Expr> {
+        if self.list_joins.contains(&key(e)) {
+            return Ok(Expr { k: ExprKind::Builtin { name: "List.concat".into(), d: None }, span: e.span.clone() });
+        }
         let w = self.wants.get(&key(e)).cloned();
         let r: Expr = if let Some(w) = &w {
             let saved = self.at.clone();

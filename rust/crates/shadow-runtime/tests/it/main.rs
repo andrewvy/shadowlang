@@ -6,6 +6,7 @@ mod atomic;
 mod compiled;
 mod durable;
 mod fields;
+mod joins;
 mod labels;
 mod later;
 mod live_js;
