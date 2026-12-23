@@ -28,13 +28,28 @@ async fn main_of(cb: &mut Codebase) -> NsMap {
     cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap()
 }
 
+/// `ns` with other names, as an older build or a changed client can give them.
+fn called(ns: &NsMap, names: &[(&str, &str)]) -> NsMap {
+    let mut out = ns.clone();
+    for (from, to) in names {
+        let h = out.shift_remove(*from).unwrap();
+        out.insert(to.to_string(), h);
+    }
+    out
+}
+
 /// What `main` and all that its code reaches has that can't be saved again.
 async fn unread(cb: &mut Codebase) -> Vec<(String, Mismatch)> {
     let ns = main_of(cb).await;
-    let all = cb.reached(ns.values()).await.unwrap();
-    let r = cb.unread(&ns, &all).await.unwrap();
+    let r = unread_in(cb, &ns).await;
     assert_eq!(main_of(cb).await, ns, "nothing moves");
-    assert_eq!(cb.unread(&ns, &Default::default()).await.unwrap(), []);
+    r
+}
+
+async fn unread_in(cb: &mut Codebase, ns: &NsMap) -> Vec<(String, Mismatch)> {
+    let all = cb.reached(ns.values()).await.unwrap();
+    let r = cb.unread(ns, &all).await.unwrap();
+    assert_eq!(cb.unread(ns, &Default::default()).await.unwrap(), []);
     r.into_iter().map(|m| (m.name, m.how)).collect()
 }
 
@@ -124,10 +139,11 @@ async fn code_that_its_text_does_not_give_is_found() {
     cb.edit("main", &source("fn shown(k: Key): Text { Show.show(k) }")).await.unwrap();
     assert_eq!(misread(&mut cb).await, None);
 
-    // Nobody can write this name.
-    let mut cb = saved(&[source("fn f(n: Int): Int { n }"), rename("f", "not a name")]).await;
-    let Some((name, Mismatch::Refused(_))) = misread(&mut cb).await else { panic!("the text can't be read") };
-    assert_eq!(name, "not a name");
+    // Nobody can write this name, and no edit gives it.
+    let mut cb = saved(&[source("fn f(n: Int): Int { n }")]).await;
+    let ns = called(&main_of(&mut cb).await, &[("f", "not a name")]);
+    let Some(m) = cb.misread(&ns.for_release()).await.unwrap() else { panic!("the text can't be read") };
+    assert!(m.name == "not a name" && matches!(m.how, Mismatch::Refused(_)));
 }
 
 /// Unlike a release, a codebase has code that was left on what it was saved with.
@@ -157,13 +173,16 @@ fn names(): List<Text> / {Db<items>} { List.map(Table.rows(items), fn(r) => r.na
         vec![source(shown), source("impl Show<Key> { fn show(k: Key): Text { k.name } }"), source("fn shown2(k: Key): Text { Show.show(k) }")],
         vec![source(says), source("trait Says<a> { fn says(x: a, loud: Bool): Text }\nimpl Says<Dog> { fn says(d: Dog, loud: Bool): Text { d.name } }")],
         // Who may look inside an opaque type has the names that code has here.
-        vec![source(email), rename("Email.raw", "not a name"), source("fn mail(t: Text): Text { t }")],
-        vec![source("fn f(n: Int): Int { n }\nfn g(n: Int): Int { f(n) + 1 }"), rename("f", "let"), rename("g", "G")],
+        vec![source(email), rename("Email.raw", "Email.Raw"), source("fn mail(t: Text): Text { t }")],
     ];
     for steps in cases {
         let mut cb = saved(&steps).await;
         assert_eq!(unread(&mut cb).await, [], "{steps:?}");
     }
+    // It is about the code, so names that code can't use are no matter.
+    let mut cb = saved(&[source("fn f(n: Int): Int { n }\nfn g(n: Int): Int { f(n) + 1 }")]).await;
+    let ns = called(&main_of(&mut cb).await, &[("f", "let"), ("g", "not a name")]);
+    assert_eq!(unread_in(&mut cb, &ns).await, []);
 }
 
 /// Stored code whose signature says less than its body does.
