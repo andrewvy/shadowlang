@@ -1687,24 +1687,28 @@ async fn run_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str) -> 
         let handler = Arc::new(shadow_runtime::TestHandler::new(Some(defs.clone())).with_config(config));
         let rt = shadow_runtime::Runtime::new(defs, shadow_runtime::RuntimeOptions { handler, granted: None, fuel });
         let v = rt.call(&h, args);
-        let events: Vec<Value> = rt
-            .events()
+        let events = rt.events();
+        let said: Vec<_> = events.iter().filter_map(|e| shadow_runtime::handlers::logged(&e.op, &e.args)).collect();
+        let events: Vec<Value> = events
             .iter()
             .map(
                 |e| json!({ "op": e.op, "args": e.args.iter().map(shadow_runtime::to_json).collect::<Vec<_>>(), "result": shadow_runtime::to_json(&e.result) }),
             )
             .collect();
-        v.map(|v| {
+        let ran = v.map(|v| {
             let shown = match v.as_str() {
                 Some(s) => s.to_string(),
                 None => shadow_runtime::show_value(&v),
             };
             (shown, shadow_runtime::to_json(&v), events)
-        })
-    })
-    .await
-    .map_err(|e| err("runtime", e.to_string()))?;
-    let (human, value, events) = match res {
+        });
+        (said, ran)
+    });
+    let (said, ran) = res.await.map_err(|e| err("runtime", e.to_string()))?;
+    for line in said.iter().filter(|_| !json) {
+        eprintln!("{}", logs::by_app(&term::aside(), line));
+    }
+    let (human, value, events) = match ran {
         Ok(ran) => ran,
         Err(e) => return Err(ws.envs.cb.located(&ns, e, Some(&name)).await),
     };

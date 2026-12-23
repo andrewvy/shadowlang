@@ -36,18 +36,20 @@ impl Output {
     }
 }
 
+/// `INFO `, `WARN ` or `ERROR`.
+fn level(look: &Look, of: Level) -> String {
+    let name = format!("{:5}", of.name().to_uppercase());
+    match of {
+        Level::Info => name,
+        Level::Warn => look.yellow(&name),
+        Level::Error => look.red(&name),
+    }
+}
+
 /// `2026-12-23T18:05:12.345Z ERROR live: GET / failed (error 1f, #0a1b): too late`.
 fn people() -> Log {
     let look = aside();
-    Log::new(move |line| {
-        let level = format!("{:5}", line.level.name().to_uppercase());
-        let level = match line.level {
-            Level::Info => level,
-            Level::Warn => look.yellow(&level),
-            Level::Error => look.red(&level),
-        };
-        eprintln!("{} {level} {}", look.dim(&iso_now()), line.said());
-    })
+    Log::new(move |line| eprintln!("{} {} {}", look.dim(&iso_now()), level(&look, line.level), line.said()))
 }
 
 /// One JSON object per line.
@@ -55,9 +57,20 @@ fn programs() -> Log {
     Log::new(|line| eprintln!("{}", line.json(&iso_now())))
 }
 
-/// The lines alone, for a command that ends by itself.
+/// The lines without a time, for a command that ends by itself.
 pub fn plainly() -> Log {
-    Log::new(|line| eprintln!("{}", line.said()))
+    let look = aside();
+    Log::new(move |line| eprintln!("{}", unless_info(&look, line.level, line.said())))
+}
+
+/// What the app says, for whoever runs it by hand.
+pub fn by_app(look: &Look, line: &Line) -> String {
+    unless_info(look, line.level, Line { about: None, ..line.clone() }.said())
+}
+
+/// A line that begins with its level, if that is worth a look.
+fn unless_info(look: &Look, of: Level, said: String) -> String {
+    if of == Level::Info { said } else { format!("{} {said}", level(look, of)) }
 }
 
 /// Why `shadow serve` ended, if its log is for programs. Else it is told as every command's error is.

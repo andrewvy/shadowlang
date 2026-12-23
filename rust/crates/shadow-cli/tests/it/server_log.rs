@@ -1,5 +1,6 @@
 //! What `shadow serve` writes to stderr: lines with a time and a level for people, and with
-//! `--log json` nothing but JSON, so that whatever collects logs can read all of it.
+//! `--log json` nothing but JSON, so that whatever collects logs can read all of it. And what
+//! `shadow run` shows of what a function logs.
 
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
@@ -11,6 +12,11 @@ fn share(by: Int): Int { 10 / by }
 fn home(at: Path<At>): Response / {Log} {
   Log.info("by ${at.value.by}\nand more");
   Response.ok("${share(at.value.by)}")
+}
+fn halve(n: Int): Int / {Log} {
+  Log.info("a half");
+  Log.warnWith("of what?", Json.object(["n", "who"], [Json.from(n), Json.from("Ann Lee")]));
+  share(n)
 }
 "#;
 
@@ -114,4 +120,23 @@ async fn programs_read_json_alone() {
     }
     let (code, said) = ends(shadow(work.path(), &["serve", "live", "--log", "xml"]));
     assert!(code == Some(1) && said.contains("a server doesn't write its log as `xml`"), "{said}");
+}
+
+#[test]
+fn whoever_runs_a_function_sees_what_it_logs() {
+    let work = tempfile::tempdir().unwrap();
+    project(work.path());
+    let run = |args: &[&str]| {
+        let o = shadow(work.path(), &[&["run", "halve"], args].concat()).output().unwrap();
+        (String::from_utf8(o.stdout).unwrap(), String::from_utf8(o.stderr).unwrap())
+    };
+    let logged = |n: i32| format!("a half\nWARN  of what? n={n} who=\"Ann Lee\"\n");
+    assert_eq!(run(&["5"]), ("2\n".into(), logged(5)));
+    // Also if it fails.
+    let (value, said) = run(&["0"]);
+    assert!(value.is_empty() && said.starts_with(&(logged(0) + "error")) && said.contains("division by zero"), "{said}");
+    // A program has them among the effects.
+    let (json, said) = run(&["5", "--json"]);
+    let effects = serde_json::from_str::<Value>(&json).unwrap()["effects"].clone();
+    assert_eq!((effects[0]["op"].as_str(), effects[1]["op"].as_str(), said.as_str()), (Some("Log.info"), Some("Log.warnWith"), ""), "{json}");
 }

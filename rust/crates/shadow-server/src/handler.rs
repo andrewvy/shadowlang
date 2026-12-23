@@ -6,7 +6,6 @@ use crate::events::EventHub;
 use crate::files;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use rand::Rng;
-use shadow_core::log::{Level, Line};
 use shadow_core::nested;
 use shadow_db::SqlTables;
 use shadow_runtime::atomic::Transaction;
@@ -18,6 +17,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 pub use shadow_core::log::Log;
+use shadow_core::log::{Level, Line};
 
 /// What encodeURIComponent leaves alone, less `*` (Windows file names cannot hold it).
 const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'!').remove(b'~').remove(b'\'').remove(b'(').remove(b')');
@@ -593,12 +593,13 @@ impl EffectHandler for LiveHandler {
                 rand::rngs::OsRng.try_fill_bytes(&mut out).map_err(|e| rt_error("runtime", format!("the system's random generator failed: {e}")))?;
                 Ok(Value::Bytes(Arc::new(out)))
             }
-            "Log.info" => {
-                let line = Line { by_app: true, ..Line::new(Level::Info, text(0)) };
-                self.log.write(match args.get(1).and_then(Value::as_str) {
-                    Some(request) => line.with("request", request),
-                    None => line,
-                });
+            _ if op.starts_with("Log.") => {
+                if let Some(line) = shadow_runtime::handlers::logged(op, args) {
+                    self.log.write(match args.get(2).and_then(Value::as_str) {
+                        Some(request) => line.with("request", request),
+                        None => line,
+                    });
+                }
                 Ok(Value::Unit)
             }
             "Events.publish" => {

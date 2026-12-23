@@ -8823,6 +8823,110 @@
    }
   ],
   [
+   "Log.warn",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Unit"
+     },
+     "eff": [
+      "Log"
+     ]
+    }
+   }
+  ],
+  [
+   "Log.error",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Unit"
+     },
+     "eff": [
+      "Log"
+     ]
+    }
+   }
+  ],
+  [
+   "Log.infoWith",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Json"
+      }
+     ],
+     "ret": {
+      "t": "Unit"
+     },
+     "eff": [
+      "Log"
+     ]
+    }
+   }
+  ],
+  [
+   "Log.warnWith",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Json"
+      }
+     ],
+     "ret": {
+      "t": "Unit"
+     },
+     "eff": [
+      "Log"
+     ]
+    }
+   }
+  ],
+  [
+   "Log.errorWith",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Json"
+      }
+     ],
+     "ret": {
+      "t": "Unit"
+     },
+     "eff": [
+      "Log"
+     ]
+    }
+   }
+  ],
+  [
    "Http.send",
    {
     "sig": {

@@ -7,6 +7,7 @@ use crate::value::*;
 use shadow_codebase::Codebase;
 use shadow_core::ast::Def;
 use shadow_core::hash::utf16_cmp;
+use shadow_core::log::{Level, Line, OWN_FIELDS};
 use shadow_store::MemoryStore;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
@@ -163,6 +164,21 @@ impl EffectHandler for StaticHandler {
 
 /// Most bytes one `Random.bytes(n)` call gives: plenty for keys, tokens and challenges.
 pub const MAX_RANDOM_BYTES: i64 = 65536;
+
+/// What an operation of `Log` says, as a line of a log.
+pub fn logged(op: &str, args: &[Value]) -> Option<Line> {
+    let how = op.strip_prefix("Log.")?;
+    let level = match how.strip_suffix("With").unwrap_or(how) {
+        "warn" => Level::Warn,
+        "error" => Level::Error,
+        _ => Level::Info,
+    };
+    let line = Line { by_app: true, ..Line::new(level, args.first()?.as_str()?) };
+    Some(match args.get(1) {
+        Some(Value::Json(fields)) => line.with(OWN_FIELDS, (**fields).clone()),
+        _ => line,
+    })
+}
 
 /// How many bytes `Random.bytes` was asked for, checked the same way by every handler.
 pub fn random_bytes_count(args: &[Value]) -> Result<usize, Error> {
@@ -462,7 +478,9 @@ impl EffectHandler for TestHandler {
                 Value::Bytes(Arc::new(self.seeded(random_bytes_count(args)?)))
             }
             // Tests queue jobs but never run them: a test checks what the request did.
-            "Log.info" | "Events.publish" | "Jobs.enqueue" | "Jobs.enqueueAt" => Value::Unit,
+            "Events.publish" | "Jobs.enqueue" | "Jobs.enqueueAt" => Value::Unit,
+            // `shadow run` shows them once the function has ended.
+            _ if op.starts_with("Log.") => Value::Unit,
             "Jobs.enqueueOnce" => Value::Bool(self.once.lock().unwrap().insert(s(0))),
             // Likewise workflows: started and signalled, never run. Called directly in a test, a
             // workflow's sleeps end at once and its waits time out.
