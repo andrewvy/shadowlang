@@ -3,7 +3,7 @@
 
 use super::manage::{MAIL, add, edit, fresh, id_of, name, ns, point_at, publish, publisher, registry};
 use serde_json::{Value, json};
-use shadow_codebase::Codebase;
+use shadow_codebase::{Codebase, EditRequest};
 use shadow_core::ast::Def;
 use shadow_libs::{add_library, fetch_release, verify_pins, wrong_pins};
 
@@ -48,6 +48,21 @@ async fn a_librarys_code_is_what_its_text_gives() {
         let says = refused(&mut lib).await;
         assert!(says.contains("`f` "), "{source}: {says}");
     }
+}
+
+/// A release goes by the version it was made with, where a built-in has changed since.
+#[tokio::test]
+async fn a_release_of_an_earlier_version_installs() {
+    let (reg, mut lib) = (registry(), fresh().await);
+    let source = "pub fn box(inside: Html<Never>): Html { <div>{Html.map(fn(n: Never) => n, inside)}</div> }";
+    let before = EditRequest { source: Some(source.into()), saved_before: true, author: "agent:acme".into(), intent: "box".into(), ..Default::default() };
+    lib.edit("main", &before).await.unwrap();
+    publish(&mut lib, &reg, &publisher("agent:acme").await, "acme/box", "1.0.0").await.unwrap();
+
+    let mut app = fresh().await;
+    add_library(&mut app, add("acme/box", Some(&reg), &[])).await.unwrap();
+    edit(&mut app, "fn page(): Html { box.box(<b>hi</b>) }\ntest itIsThere { Html.render(page()) == \"<div><b>hi</b></div>\" }").await;
+    assert!(verify_pins(&mut app, "main").await.unwrap().iter().all(|p| p.ok));
 }
 
 #[tokio::test]

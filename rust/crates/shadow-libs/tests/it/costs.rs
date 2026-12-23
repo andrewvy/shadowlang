@@ -152,7 +152,7 @@ fn cost.j.decode(k: Int, n: Int): Int { let j = cost.json(n); cost.times(k, fn(i
 // ---------- pages, requests and answers ----------
 fn cost.w.renderText(k: Int, n: Int): Int { let t = cost.text(n); cost.times(k, fn(i: Int) => Html.render(<p>{t}</p>) == "") }
 fn cost.w.renderList(k: Int, n: Int): Int { let xs = cost.items(n / 32); let h = <ul>{xs}</ul>; cost.times(k, fn(i: Int) => Html.render(h) == "") }
-fn cost.w.children(k: Int, n: Int): Int { let xs = cost.items(n); cost.times(k, fn(i: Int) => Html.render(Html.map(fn(m: Never) => m, Html.fragment([Html.el("br", [], []), Html.text("a")]))) == "" || List.isEmpty([Html.el("ul", [], xs)])) }
+fn cost.w.children(k: Int, n: Int): Int { let xs = cost.items(n); cost.times(k, fn(i: Int) => Html.render(Html.map(Html.fragment([Html.el("br", [], []), Html.text("a")]), fn(m: Never) => m)) == "" || List.isEmpty([Html.el("ul", [], xs)])) }
 fn cost.w.attributes(k: Int, n: Int): Int { let xs = List.map(cost.ints(n), fn(i: Int) => Html.attr("data-" ++ Int.toText(i), "v")); cost.times(k, fn(i: Int) => List.isEmpty([Html.el("ul", xs, [])])) }
 fn cost.w.answerHtml(k: Int, n: Int): Int { let xs = cost.items(n / 32); let h = <ul>{xs}</ul>; cost.times(k, fn(i: Int) => Response.status(Response.html(200, h)) == 0) }
 fn cost.w.answerJson(k: Int, n: Int): Int { let xs = cost.records(n / 32); cost.times(k, fn(i: Int) => Response.status(Response.json(200, xs)) == 0) }

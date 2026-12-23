@@ -1250,6 +1250,16 @@ const GONE: [&str; 13] = [
     "Signal.called",
 ];
 
+/// Built-ins that took their arguments in another order before 1.0: which of today's came first,
+/// second, .. Code stored with them still checks ([`crate::typecheck::TypeEnv::saved_before`]) and
+/// runs.
+const TURNED: [(&str, &[usize]); 2] = [("Html.map", &[1, 0]), ("Task.mapUpTo", &[1, 0, 2])];
+
+/// The order in which code of an earlier version may give this built-in its arguments.
+pub fn order_before(name: &str) -> Option<&'static [usize]> {
+    TURNED.iter().find(|(turned, _)| *turned == name).map(|(_, order)| *order)
+}
+
 /// A built-in that this definition uses and no version of Shadowlang up to this one had: a
 /// function, a type, a trait or an effect. So a newer version made the definition.
 pub fn unknown_builtin(d: &Def) -> Option<String> {

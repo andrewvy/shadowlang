@@ -12,7 +12,7 @@ use crate::column::ColumnType;
 use crate::core::{
     DerivedDict, FieldTypes, answers_json, builtin, builtin_typedef, eff_head, eff_param, eff_param_index, effect_info, effect_of_op, effect_params,
     erase_effect_args, flat_bounds, gives_itself, grant_covers, is_eff_param, is_local_eff, later_args, left_out_of, local_eff, map_children, map_type,
-    parse_local_eff, plain_dict, plain_encode, signal_type, subst_params, table_effects, table_of, tables, walk_type, wrappable_ops,
+    order_before, parse_local_eff, plain_dict, plain_encode, signal_type, subst_params, table_effects, table_of, tables, walk_type, wrappable_ops,
 };
 use crate::cover;
 use crate::flows::{facts_in, may_store_flows, worth_storing};
@@ -53,6 +53,11 @@ pub trait TypeEnv {
     /// release of it.
     fn outdated(&self, _h: &str) -> Option<String> {
         None
+    }
+    /// Whether the code being checked was saved before, maybe by an earlier version. A built-in may
+    /// get its arguments in the order it had then ([`crate::core::order_before`]).
+    fn saved_before(&self) -> bool {
+        false
     }
     /// Display name for a ref / bref, for error messages.
     fn term_name(&self, _e: &Expr) -> Option<String> {
@@ -3106,6 +3111,24 @@ impl<'e> Checker<'e> {
         // so it can take its parameter types from the function's signature: `List.map(xs, fn(x) => x.name)`.
         let untyped = |x: &Expr| matches!(&x.k, ExprKind::Lam { params, .. } if params.iter().any(|p| p.inferred));
         let is_path = |x: &Expr| matches!(&x.k, ExprKind::FieldPath { .. });
+        let mut first = None;
+        if built_in
+            && self.env.saved_before()
+            && let Some(order) = order_before(&callee).filter(|order| order.len() == args.len())
+            && let Type::Fn { params, .. } = &mut ft
+        {
+            // The first argument shows which order this is.
+            let turned: Vec<Type> = order.iter().map(|i| params[*i].clone()).collect();
+            let is_turned = if untyped(&args[0]) || is_path(&args[0]) {
+                matches!(turned[0], Type::Fn { .. })
+            } else {
+                let t = first.insert(self.infer(&args[0], locals, effs)?);
+                std::mem::discriminant(self.known(t)) == std::mem::discriminant(&turned[0])
+            };
+            if is_turned {
+                *params = turned;
+            }
+        }
         let sig = match &ft {
             Type::Fn { params, .. } if params.len() == args.len() && args.iter().any(|x| untyped(x) || is_path(x)) => Some(params.clone()),
             _ => None,
@@ -3118,7 +3141,7 @@ impl<'e> Checker<'e> {
             for (i, x) in args.iter().enumerate() {
                 if !waits(self, i) {
                     self.path_hint = is_path(x).then(|| sig[i].clone());
-                    let t = self.infer(x, locals, effs)?;
+                    let t = first.take().map_or_else(|| self.infer(x, locals, effs), Ok)?;
                     let expected = || Expectation::new(Some(x), format!("argument {} of {}", i + 1, said(&callee)));
                     if let Err(wrong) = self.expect(&t, &sig[i], expected()) {
                         // What goes where instead can be said once it is known what the others are.
@@ -3148,7 +3171,7 @@ impl<'e> Checker<'e> {
             arg_types = got.into_iter().map(|t| t.unwrap()).collect();
         } else {
             for x in args {
-                arg_types.push(self.infer(x, locals, effs)?);
+                arg_types.push(first.take().map_or_else(|| self.infer(x, locals, effs), Ok)?);
             }
         }
         let op = match &f.k {

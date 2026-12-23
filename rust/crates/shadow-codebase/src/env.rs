@@ -418,6 +418,8 @@ pub struct Env<'a> {
     done: Option<&'a Done>,
     /// The text that `pending` was read from.
     source: Option<&'a str>,
+    /// See [`TypeEnv::saved_before`].
+    saved_before: bool,
 }
 
 /// The definitions of a patch that have been checked and stay as they are.
@@ -508,12 +510,18 @@ impl<'a> Env<'a> {
             index: OnceCell::new(),
             done: None,
             source: None,
+            saved_before: false,
         }
     }
 
     /// While `pending` is being checked: these of it are done, and it was read from `source`.
     pub(crate) fn checking(self, done: &'a Done, source: Option<&'a str>) -> Env<'a> {
         Env { done: Some(done), source, ..self }
+    }
+
+    /// For code that is in the store, or was: see [`TypeEnv::saved_before`].
+    pub(crate) fn for_saved(self, saved_before: bool) -> Env<'a> {
+        Env { saved_before, ..self }
     }
 
     /// Also seal these opaque types (hash -> owning library), as a dependency's are.
@@ -640,6 +648,9 @@ impl TypeEnv for Env<'_> {
         let d = self.cb.try_def(self.ns.get(alias)?)?;
         // std comes with the toolchain and has its version.
         matches!(&*d, Def::Lib(l) if l.name == "shadowlang/std" && l.version != env!("CARGO_PKG_VERSION")).then(|| alias.to_string())
+    }
+    fn saved_before(&self) -> bool {
+        self.saved_before
     }
     fn term_name(&self, e: &Expr) -> Option<String> {
         match &e.k {

@@ -114,15 +114,20 @@ impl Runtime {
                 Ok(Value::rec(r))
             }
             "Task.map" | "Task.mapUpTo" => {
+                let mut xs = arg();
                 let limit = if name == "Task.mapUpTo" {
-                    match arg() {
+                    let mut limit = arg();
+                    // Code that was saved before 1.0 may give the limit first.
+                    if let Value::Int(_) = xs {
+                        std::mem::swap(&mut xs, &mut limit);
+                    }
+                    match limit {
                         Value::Int(n) if (1..=MAX_WAITING as i64).contains(&n) => n as usize,
                         other => return fail("runtime", format!("Task.mapUpTo: the limit is 1 to {MAX_WAITING}, not {}", show_value(&other))),
                     }
                 } else {
                     MAP_AT_ONCE
                 };
-                let xs = arg();
                 let f = arg();
                 let Some(xs) = xs.as_list() else { return fail("runtime", format!("{name} takes a list")) };
                 let works = xs.iter().map(|x| Work { f: f.clone(), args: vec![x.clone()] }).collect();

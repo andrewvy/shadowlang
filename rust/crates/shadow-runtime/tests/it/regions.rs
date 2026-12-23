@@ -11,11 +11,16 @@ use std::sync::Arc;
 
 /// The functions of `src` by name, checked and saved.
 fn saved(src: &str) -> (Arc<dyn Defs>, HashMap<String, String>) {
+    saved_as(src, false)
+}
+
+/// The same, of code that an earlier version may have saved.
+pub fn saved_as(src: &str, saved_before: bool) -> (Arc<dyn Defs>, HashMap<String, String>) {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
         let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
         cb.init().await.unwrap();
-        let req = EditRequest { source: Some(src.into()), author: "agent:a".into(), intent: "test".into(), ..Default::default() };
+        let req = EditRequest { source: Some(src.into()), saved_before, author: "agent:a".into(), intent: "test".into(), ..Default::default() };
         if let Err(e) = cb.edit("main", &req).await {
             panic!("{}", e.to_json());
         }
@@ -28,7 +33,7 @@ fn saved(src: &str) -> (Arc<dyn Defs>, HashMap<String, String>) {
 }
 
 /// The value and the fuel left, or the error's text, on a thread of its own.
-fn run(defs: &Arc<dyn Defs>, h: &str, fuel: i64, compiled: bool) -> (String, Option<i64>) {
+pub fn run(defs: &Arc<dyn Defs>, h: &str, fuel: i64, compiled: bool) -> (String, Option<i64>) {
     let (defs, h) = (defs.clone(), h.to_string());
     let go = move || {
         let handler = Arc::new(TestHandler::new(Some(defs.clone())));
