@@ -99,7 +99,7 @@ async fn rows_say_how_high_the_code_is_where_lines_wrap() {
     edit(&mut cb, "next", &format!("fn f(): Text {{ \"{}\" }}", "long ".repeat(30)), "Longer").await;
     open(&mut cb).await;
     let diff = requests::compared(&mut cb, None, 1, None).await.unwrap().1.unwrap();
-    let mut rows = async |width| diff.outline(&mut cb, 0, width, None).await.names[0].rows;
+    let mut rows = async |width| diff.outline(&mut cb, 0, width, None).await.unwrap().names[0].rows;
     assert_eq!((rows(None).await, rows(Some(100)).await, rows(Some(50)).await), (4, 5, 7), "the line it adds has 154 characters");
 }
 
@@ -209,14 +209,14 @@ async fn a_review_shows_code_by_namespace_then_tests_and_says_where_each_name_is
     // One of its changes is a review of its own, which says where the rest is.
     let (v, diff) = requests::compared(&mut cb, None, 1, None).await.unwrap();
     let (diff, more) = (diff.unwrap(), v.changes[1].id.as_str());
-    let part = diff.outline(&mut cb, 100, None, Some(more)).await;
+    let part = diff.outline(&mut cb, 100, None, Some(more)).await.unwrap();
     assert_eq!((spots(&part), part.all), (these(&[("a.more", 0, None), ("b.more", 1, None)]), Some(7)));
     assert_eq!((part.more_names, part.follows.len()), (0, 0));
-    let places = diff.places(&mut cb, Some(more)).await;
+    let places = diff.places(&mut cb, Some(more)).await.unwrap();
     let at = |n: &str| (places[n].section, places[n].under.as_deref(), places[n].whole);
     assert_eq!((places.len(), at("a.more"), at("b.more")), (7, (0, None, false), (1, None, false)));
     assert_eq!((at("a.one"), at("isOne")), ((0, Some("b.two"), true), (4, None, true)));
-    let places = diff.places(&mut cb, None).await;
+    let places = diff.places(&mut cb, None).await.unwrap();
     assert!(all.iter().all(|(n, section, under)| (places[*n].section, places[*n].under.as_deref(), places[*n].whole) == (*section, *under, false)));
 }
 
@@ -283,16 +283,17 @@ async fn a_revision_shows_what_is_new_since_the_one_before_and_what_was_seen_sta
     assert!(requests::outline(&mut cb, None, 1, Some(1), 0).await.is_err());
 }
 
-/// A store whose definitions can't be read for a while.
+/// A store that gives no answer for a while when asked for what is under `prefix`.
 struct Away {
     inner: Arc<dyn ObjectStore>,
+    prefix: &'static str,
     away: AtomicBool,
 }
 
 #[async_trait]
 impl ObjectStore for Away {
     async fn get(&self, key: &str) -> shadow_store::Result<Option<StoredObject>> {
-        if key.starts_with("defs/") && self.away.load(SeqCst) {
+        if key.starts_with(self.prefix) && self.away.load(SeqCst) {
             return Err(StoreError::Store("no answer".into()));
         }
         self.inner.get(key).await
@@ -309,20 +310,65 @@ impl ObjectStore for Away {
 }
 
 #[tokio::test]
-async fn a_review_that_could_not_be_read_is_read_again() {
+async fn there_is_no_review_while_the_store_gives_no_answer() {
     let mut cb = fresh().await;
     edit(&mut cb, "main", BASE, "base").await;
     cb.fork("main", "next").await.unwrap();
     edit(&mut cb, "next", "fn price(): Int { 6 }\ntest totalIsTen { total() == 12 }", "Six").await;
     open(&mut cb).await;
     requests::merge(&mut cb, None, 1, "human:ada").await.unwrap();
-    let store = Arc::new(Away { inner: cb.store.clone(), away: AtomicBool::new(true) });
+    let store = Arc::new(Away { inner: cb.store.clone(), prefix: "defs/", away: AtomicBool::new(true) });
     let mut later = Codebase::new(store.clone());
-    let blank = requests::outline(&mut later, None, 1, None, 100).await.unwrap().1;
-    assert!(blank.names.iter().all(|n| n.added == 0), "{blank:?}");
+    // One that shows no code would look as if nothing was written.
+    let refused = [requests::outline(&mut later, None, 1, None, 100).await.err(), requests::entries(&mut later, None, 1, None, &["price"]).await.err()];
+    for e in refused {
+        assert_eq!(e.map(|e| (e.code.clone(), e.message())), Some(("store".into(), "no answer".into())));
+    }
     store.away.store(false, SeqCst);
     let o = outline(&mut later, None, 100).await;
     assert_eq!((names(&o), entry(&o, "price").added, entry(&o, "price").tests), (vec!["price", "totalIsTen"], 1, Some(1)));
+}
+
+#[tokio::test]
+async fn a_review_shows_all_of_the_new_code_when_old_code_is_gone() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", BASE, "base").await;
+    let base = cb.ns_hash_of("main").await.unwrap();
+    let price = cb.get_ns(&base).await.unwrap()["price"].clone();
+    cb.fork("main", "next").await.unwrap();
+    edit(&mut cb, "next", "fn price(): Int { 6 }\ntest totalIsTen { total() == 12 }", "Six").await;
+    open(&mut cb).await;
+    requests::merge(&mut cb, None, 1, "human:ada").await.unwrap();
+    assert!(cb.store.delete(&format!("defs/{price}")).await.unwrap());
+    let mut later = Codebase::new(cb.store.clone());
+    let o = requests::outline(&mut later, None, 1, None, 100).await.unwrap().1;
+    assert_eq!(names(&o), ["price", "totalIsTen"]);
+    assert!(o.names.iter().all(|n| (n.added, n.removed) == (3, 0) && n.code.is_some()), "{o:?}");
+}
+
+#[tokio::test]
+async fn what_a_change_wrote_never_looks_as_if_it_only_followed() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", BASE, "base").await;
+    let served = cb.ns_hash_of("main").await.unwrap();
+    cb.fork("main", "next").await.unwrap();
+    edit(&mut cb, "next", "fn price(): Int { 6 }", "Six").await;
+    edit(&mut cb, "next", "fn count(): Int { 3 }", "Three").await;
+    open(&mut cb).await;
+    requests::merge(&mut cb, None, 1, "human:ada").await.unwrap();
+    let offered = cb.ns_hash_of("main").await.unwrap();
+    let (id, merge) = between(&cb, Some(&served), &offered).await.unwrap().remove(0);
+    let away = Away { inner: cb.store.clone(), prefix: "patches/", away: AtomicBool::new(true) };
+    let e = Wrote::patch(&Codebase::new(Arc::new(away)), &id, &merge).await.unwrap_err();
+    assert_eq!((e.code.as_str(), e.message().as_str()), ("store", "no answer"));
+    // One of its two changes is gone for good.
+    let six = &merge.set.as_ref().unwrap().added[0];
+    assert!(cb.store.delete(&format!("patches/{six}")).await.unwrap());
+    let mut later = Codebase::new(cb.store.clone());
+    let wrote = [Wrote::patch(&later, &id, &merge).await.unwrap()];
+    let (before, after) = (later.get_ns(&served).await.unwrap(), later.get_ns(&offered).await.unwrap());
+    let c = Comparison::new(&mut later, before, after, &wrote).await.unwrap();
+    assert_eq!((c.written, c.follows), (vec!["count".to_string(), "price".into()], vec!["total".to_string(), "totalIsTen".into()]));
 }
 
 #[tokio::test]
@@ -351,21 +397,21 @@ async fn a_type_that_others_may_look_inside_has_changed() {
     let offered = cb.ns_hash_of("main").await.unwrap();
     let mut wrote = vec![];
     for (id, p) in between(&cb, Some(&served), &offered).await.unwrap() {
-        wrote.push(Wrote::patch(&cb, &id, &p).await);
+        wrote.push(Wrote::patch(&cb, &id, &p).await.unwrap());
     }
     let (a, b) = (cb.get_ns(&served).await.unwrap(), cb.get_ns(&offered).await.unwrap());
-    let o = Comparison::new(&mut cb, a.clone(), b.clone(), &wrote).await.outline(&mut cb, 100, None, None).await;
+    let o = Comparison::new(&mut cb, a.clone(), b.clone(), &wrote).await.unwrap().outline(&mut cb, 100, None, None).await.unwrap();
     assert_eq!(names(&o), ["host", "Email"]);
-    let o = Comparison::new(&mut cb, b, a, &[]).await.outline(&mut cb, 100, None, None).await;
+    let o = Comparison::new(&mut cb, b, a, &[]).await.unwrap().outline(&mut cb, 100, None, None).await.unwrap();
     assert_eq!(names(&o), ["Email", "host"]);
 
     // Someone on the list with another name is no news about the type.
     let renames = vec![("host".to_string(), "domain".to_string())];
     let r = cb.edit("main", &EditRequest { author: "human:ada".into(), intent: "Say domain".into(), renames, ..Default::default() }).await.unwrap();
     let patches = between(&cb, Some(&r.base), &r.result).await.unwrap();
-    let wrote = [Wrote::patch(&cb, &patches[0].0, &patches[0].1).await];
+    let wrote = [Wrote::patch(&cb, &patches[0].0, &patches[0].1).await.unwrap()];
     let (a, b) = (cb.get_ns(&r.base).await.unwrap(), cb.get_ns(&r.result).await.unwrap());
-    assert_eq!(names(&Comparison::new(&mut cb, a, b, &wrote).await.outline(&mut cb, 100, None, None).await), ["domain"]);
+    assert_eq!(names(&Comparison::new(&mut cb, a, b, &wrote).await.unwrap().outline(&mut cb, 100, None, None).await.unwrap()), ["domain"]);
 }
 
 #[tokio::test]
@@ -401,14 +447,14 @@ async fn what_lies_between_two_versions_is_what_their_patches_wrote() {
         let patches = between(cb, from, to).await;
         let mut wrote = vec![];
         for (id, p) in patches.iter().flatten() {
-            wrote.push(Wrote::patch(cb, id, p).await);
+            wrote.push(Wrote::patch(cb, id, p).await.unwrap());
         }
         let before = match from {
             Some(f) => cb.get_ns(f).await.unwrap(),
             None => Default::default(),
         };
         let after = cb.get_ns(to).await.unwrap();
-        let o = Comparison::new(cb, before, after, &wrote).await.outline(cb, 100, None, None).await;
+        let o = Comparison::new(cb, before, after, &wrote).await.unwrap().outline(cb, 100, None, None).await.unwrap();
         (patches.map(|ps| ps.iter().map(|(_, p)| p.intent.clone()).collect::<Vec<_>>()), o)
     };
     let (intents, o) = compare(&mut cb, Some(&served), &offered).await;
@@ -430,12 +476,12 @@ async fn what_lies_between_two_versions_is_what_their_patches_wrote() {
     let pinned = cb.get_ns(&offered).await.unwrap();
     let mut own = pinned.clone();
     own.insert("geo.mine".into(), f.clone());
-    let o = Comparison::new(&mut cb, pinned.clone(), own.clone(), &[]).await.outline(&mut cb, 100, None, None).await;
+    let o = Comparison::new(&mut cb, pinned.clone(), own.clone(), &[]).await.unwrap().outline(&mut cb, 100, None, None).await.unwrap();
     assert_eq!(names(&o), ["geo.mine"]);
     own.shift_remove("geo");
     own.shift_remove("geo.side");
     own.insert("geo.area".into(), pinned["price"].clone());
-    let o = Comparison::new(&mut cb, pinned, own, &[]).await.outline(&mut cb, 100, None, None).await;
+    let o = Comparison::new(&mut cb, pinned, own, &[]).await.unwrap().outline(&mut cb, 100, None, None).await.unwrap();
     assert_eq!(names(&o), ["geo", "geo.area", "geo.mine"]);
 }
 
@@ -452,10 +498,10 @@ async fn changes_that_are_taken_back_are_read_the_other_way() {
     let steps = between(&cb, Some(&older), &served).await.unwrap();
     let mut undone = vec![];
     for (id, p) in steps.iter().rev() {
-        undone.push(Wrote::patch(&cb, id, p).await.undone());
+        undone.push(Wrote::patch(&cb, id, p).await.unwrap().undone());
     }
     let (before, after) = (cb.get_ns(&served).await.unwrap(), cb.get_ns(&older).await.unwrap());
-    let o = Comparison::new(&mut cb, before, after, &undone).await.outline(&mut cb, 100, None, None).await;
+    let o = Comparison::new(&mut cb, before, after, &undone).await.unwrap().outline(&mut cb, 100, None, None).await.unwrap();
     assert_eq!((names(&o), o.follows.clone()), (vec!["zebra", "price"], vec!["total".to_string(), "totalIsTen".to_string()]));
     let price = entry(&o, "price");
     assert_eq!((price.renamed_from.as_deref(), &price.by), (Some("cost"), &vec![steps[1].0.clone(), steps[0].0.clone()]));
@@ -488,7 +534,7 @@ async fn a_library_shows_its_version_and_the_names_that_came_and_went() {
         let libs = vec![LibChange { alias: "geo".into(), def: Some(cb.put_lib(def)) }];
         cb.edit("main", &EditRequest { author: "human:ada".into(), intent: "Pin geo".into(), libs, ..Default::default() }).await.unwrap();
         let (before, after) = (cb.get_ns(&from).await.unwrap(), cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap());
-        let o = Comparison::new(&mut cb, before, after, &[]).await.outline(&mut cb, 100, None, None).await;
+        let o = Comparison::new(&mut cb, before, after, &[]).await.unwrap().outline(&mut cb, 100, None, None).await.unwrap();
         let code = json!(entry(&o, "geo").code);
         let lines = code.as_array().unwrap().iter().flat_map(|run| run["lines"].as_array().unwrap());
         let text = |l: &Value| l["s"].as_array().unwrap().iter().map(|p| p["t"].as_str().unwrap()).collect::<String>();
