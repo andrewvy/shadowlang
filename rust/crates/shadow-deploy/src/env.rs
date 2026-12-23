@@ -28,7 +28,7 @@ use async_trait::async_trait;
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Map, Value, json};
 use shadow_codebase::rehash::Rehash;
-use shadow_codebase::{Codebase, EnvBase, Held, NsMap, TableNames, grant_form};
+use shadow_codebase::{Codebase, EnvBase, Held, NsMap, TableNames, grant_form, readable};
 use shadow_core::ast::{Def, Expr, ExprKind, Label, LibDef, Param, TermDef, Type, plain_name};
 use shadow_core::error::{DiagParts, Help, ShadowError};
 use shadow_core::hash::is_hash_like;
@@ -798,8 +798,9 @@ impl Environments {
             return Ok(Some(k));
         }
         if self.hub_key.is_none() {
-            let info = self.store().describe().await.ok();
-            self.hub_key = Some(info.and_then(|i| i.hub_key));
+            // What the store says counts from then on. One that doesn't answer is asked again.
+            let Ok(info) = self.store().describe().await else { return Ok(None) };
+            self.hub_key = Some(info.hub_key);
         }
         Ok(self.hub_key.clone().flatten())
     }
@@ -869,8 +870,7 @@ impl Environments {
 
     /// Strict environments can only live behind a Hub, which checks every write.
     async fn require_guard(&self, env: &str) -> Result<()> {
-        let guarded = self.store().describe().await.map(|i| i.guarded).unwrap_or(false);
-        if !guarded {
+        if !self.store().describe().await.map_err(store_err)?.guarded {
             return Err(err(
                 "policy",
                 format!(
@@ -1757,7 +1757,7 @@ impl Environments {
 
     pub async fn run_tests(&mut self, ns: &NsMap) -> Result<Vec<TestResult>> {
         let tests = self.tests(ns).await?;
-        Ok(tests.run(self.test_budget_ms.map(TestTime::of)).await)
+        tests.run(self.test_budget_ms.map(TestTime::of)).await
     }
 
     /// Every test, run now. Approvers use this so a cached result someone else wrote never decides what they see.
@@ -1799,7 +1799,7 @@ impl Environments {
     async fn run_new(&mut self, tests: Vec<(Test, Option<TestResult>)>, time: Option<TestTime>) -> Result<Vec<TestResult>> {
         let new: Vec<String> = tests.iter().filter(|(_, kept)| kept.is_none()).map(|((_, h), _)| h.clone()).collect();
         self.cb.preload(new).await?;
-        Ok(testruns::run_new(&FrozenDefs::of(&self.cb), tests, time).await)
+        testruns::run_new(&FrozenDefs::of(&self.cb), tests, time).await
     }
 
     /// One test by hash, using and filling the same cache as run_tests.
@@ -1896,7 +1896,7 @@ impl Environments {
     pub async fn version_of(&mut self, from: &str) -> Result<(String, Vec<Held>)> {
         let ns = match self.cb.ns_hash_of(from).await {
             Err(e) if e.code == "missing" => {
-                if let Ok(Some((cur, _))) = self.get(from).await
+                if let Some((cur, _)) = readable(self.get(from).await)?.flatten()
                     && let Some(ns) = &cur.ns
                 {
                     return Ok((ns.clone(), vec![]));

@@ -37,7 +37,7 @@ use crate::{Result, err, store_err};
 use futures::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use shadow_codebase::{BranchPtr, Change, Codebase, EditResult, Held, NsMap, Todo};
+use shadow_codebase::{BranchPtr, Change, Codebase, EditResult, Held, NsMap, Todo, readable};
 use shadow_core::error::{DiagParts, ShadowError};
 use shadow_core::text::plain;
 use shadow_store::{ObjectStore, PARALLEL_READS};
@@ -461,7 +461,7 @@ pub async fn approval_states(cb: &mut Codebase, trust: Option<&Trust>, requests:
     for (i, r) in requests.iter().enumerate().filter(|(_, r)| r.state == "open") {
         let Some(rule) = trust.and_then(|t| t.branch_rule(&r.target)) else { continue };
         let heads = r.revisions.last().map(|l| l.heads.as_slice()).unwrap_or_default();
-        let Ok(incoming) = cb.incoming(&r.target, heads).await else { continue };
+        let Some(incoming) = readable(cb.incoming(&r.target, heads).await)? else { continue };
         if rule.applies(incoming.iter().map(|c| c.author.as_str())) {
             asked.push((i, incoming));
         }

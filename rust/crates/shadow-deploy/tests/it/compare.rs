@@ -1,16 +1,14 @@
 //! What a review is given to read: every name in its author's order, code folded and marked,
 //! a few names at a time, what changed since a revision, and what lies between two versions.
 
-use async_trait::async_trait;
+use crate::away::{Away, no_answer};
 use serde_json::{Value, json};
 use shadow_codebase::{Codebase, EditRequest, LibChange};
-use shadow_core::StoredObject;
 use shadow_core::ast::LibDef;
 use shadow_deploy::compare::{Comparison, Entry, Outline, Wrote, between, json_size};
 use shadow_deploy::requests::{self, Opening};
-use shadow_store::{MemoryStore, ObjectStore, StoreError};
+use shadow_store::MemoryStore;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 async fn fresh() -> Codebase {
     let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
@@ -283,32 +281,6 @@ async fn a_revision_shows_what_is_new_since_the_one_before_and_what_was_seen_sta
     assert!(requests::outline(&mut cb, None, 1, Some(1), 0).await.is_err());
 }
 
-/// A store that gives no answer for a while when asked for what is under `prefix`.
-struct Away {
-    inner: Arc<dyn ObjectStore>,
-    prefix: &'static str,
-    away: AtomicBool,
-}
-
-#[async_trait]
-impl ObjectStore for Away {
-    async fn get(&self, key: &str) -> shadow_store::Result<Option<StoredObject>> {
-        if key.starts_with(self.prefix) && self.away.load(SeqCst) {
-            return Err(StoreError::Store("no answer".into()));
-        }
-        self.inner.get(key).await
-    }
-    async fn put_if_absent(&self, key: &str, body: &str) -> shadow_store::Result<bool> {
-        self.inner.put_if_absent(key, body).await
-    }
-    async fn put_if_match(&self, key: &str, body: &str, etag: Option<&str>) -> shadow_store::Result<Option<String>> {
-        self.inner.put_if_match(key, body, etag).await
-    }
-    async fn list(&self, prefix: &str) -> shadow_store::Result<Vec<String>> {
-        self.inner.list(prefix).await
-    }
-}
-
 #[tokio::test]
 async fn there_is_no_review_while_the_store_gives_no_answer() {
     let mut cb = fresh().await;
@@ -317,14 +289,12 @@ async fn there_is_no_review_while_the_store_gives_no_answer() {
     edit(&mut cb, "next", "fn price(): Int { 6 }\ntest totalIsTen { total() == 12 }", "Six").await;
     open(&mut cb).await;
     requests::merge(&mut cb, None, 1, "human:ada").await.unwrap();
-    let store = Arc::new(Away { inner: cb.store.clone(), prefix: "defs/", away: AtomicBool::new(true) });
+    let store = Arc::new(Away::new(cb.store.clone(), "defs/"));
     let mut later = Codebase::new(store.clone());
     // One that shows no code would look as if nothing was written.
-    let refused = [requests::outline(&mut later, None, 1, None, 100).await.err(), requests::entries(&mut later, None, 1, None, &["price"]).await.err()];
-    for e in refused {
-        assert_eq!(e.map(|e| (e.code.clone(), e.message())), Some(("store".into(), "no answer".into())));
-    }
-    store.away.store(false, SeqCst);
+    assert!(no_answer(requests::outline(&mut later, None, 1, None, 100).await));
+    assert!(no_answer(requests::entries(&mut later, None, 1, None, &["price"]).await));
+    store.is_back();
     let o = outline(&mut later, None, 100).await;
     assert_eq!((names(&o), entry(&o, "price").added, entry(&o, "price").tests), (vec!["price", "totalIsTen"], 1, Some(1)));
 }
@@ -358,9 +328,8 @@ async fn what_a_change_wrote_never_looks_as_if_it_only_followed() {
     requests::merge(&mut cb, None, 1, "human:ada").await.unwrap();
     let offered = cb.ns_hash_of("main").await.unwrap();
     let (id, merge) = between(&cb, Some(&served), &offered).await.unwrap().remove(0);
-    let away = Away { inner: cb.store.clone(), prefix: "patches/", away: AtomicBool::new(true) };
-    let e = Wrote::patch(&Codebase::new(Arc::new(away)), &id, &merge).await.unwrap_err();
-    assert_eq!((e.code.as_str(), e.message().as_str()), ("store", "no answer"));
+    let away = Away::new(cb.store.clone(), "patches/");
+    assert!(no_answer(Wrote::patch(&Codebase::new(Arc::new(away)), &id, &merge).await));
     // One of its two changes is gone for good.
     let six = &merge.set.as_ref().unwrap().added[0];
     assert!(cb.store.delete(&format!("patches/{six}")).await.unwrap());

@@ -223,6 +223,17 @@ pub fn is_store_err(e: &ShadowError) -> bool {
     matches!(e.code.as_str(), "auth" | "guard" | "config" | "store")
 }
 
+/// What was read. None: it can't be, such as code that is not in the store any more, and whoever
+/// asked goes on without it. An error: the store failed or refused ([`is_store_err`]), so nobody
+/// may go on as if it weren't there.
+pub fn readable<T>(read: CbResult<T>) -> CbResult<Option<T>> {
+    match read {
+        Ok(read) => Ok(Some(read)),
+        Err(e) if is_store_err(&e) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
 pub(crate) fn obj(pairs: &[(&str, Value)]) -> Map<String, Value> {
     pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
 }

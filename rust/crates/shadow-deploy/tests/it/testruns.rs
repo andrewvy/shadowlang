@@ -1,5 +1,6 @@
 //! Runs of a program's tests: what they may take, and which results are kept.
 
+use crate::away::{Away, no_answer};
 use crate::live::{Live, shown};
 use serde_json::json;
 use shadow_codebase::{Codebase, EditRequest, NsMap};
@@ -95,6 +96,22 @@ async fn tests_that_waited_for_their_turn_use_it() {
     };
     let (others, ..) = tokio::join!(others, ours, ending);
     assert!(others.into_iter().all(|r| r.unwrap()));
+}
+
+/// No answer from the store says nothing about a test.
+#[tokio::test]
+async fn a_test_that_could_not_read_its_file_has_no_result() {
+    let mut app = app(APP).await;
+    let source = "asset words = \"words.txt\"\ntest readsThem { Asset.text(words) == \"hi\" }";
+    let assets = vec![("words.txt".into(), b"hi".to_vec())];
+    let edit = EditRequest { source: Some(source.into()), assets, author: "agent:a".into(), intent: "Read".into(), ..Default::default() };
+    app.envs.cb.edit("main", &edit).await.unwrap();
+    let store = Arc::new(Away::new(app.store.clone(), "assets/"));
+    let mut envs = app.on(store.clone());
+    let ns = version(&mut envs.cb, "main").await;
+    assert!(no_answer(envs.run_tests(&ns).await));
+    store.is_back();
+    assert_eq!(said(&envs.run_tests(&ns).await.unwrap()), [("oneIsOne", "passed"), ("oneIsTwo", "failed"), ("readsThem", "passed")]);
 }
 
 /// What an approver sees is worked out anew and compared with what was asked for. Without the time

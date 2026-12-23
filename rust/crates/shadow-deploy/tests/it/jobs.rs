@@ -1,10 +1,12 @@
 //! What waiting jobs run after a promote: in the record, and in what people review.
 
+use crate::away::{Away, no_answer};
 use crate::live::{Live, shown};
 use crate::rules::{reasons, widening};
 use shadow_deploy::env::PromoteOptions;
 use shadow_deploy::records::{EnvRecord, Evidence};
 use shadow_runtime::background::{JobEntry, enqueue};
+use std::sync::Arc;
 
 const APP: &str = r#"
 type Member = { name: Text, email: Text @Personal }
@@ -128,6 +130,28 @@ fn total(req: Request): Int { 0 }"#,
     let first = record(&mut live).await.history[0].clone();
     live.envs.rollback("live", Some(&first), "agent:a", None).await.unwrap();
     assert_eq!(record(&mut live).await.jobs, None);
+}
+
+/// Without the code of an earlier version nobody knows which jobs may still wait.
+#[tokio::test]
+async fn a_promote_needs_what_waiting_jobs_were_queued_with() {
+    let mut live = Live::new(ROUTES).await;
+    live.edit(APP).await;
+    live.promote().await;
+    let queued = hash(&mut live, "greet").await;
+    live.edit(CLOSED).await;
+    live.edit("fn greet(id: Text): Unit / {Db<seen>} { Table.put(seen, id, 2) }").await;
+    live.promote().await;
+    live.edit("fn greet(id: Text): Unit / {Db<members>} { Table.delete(members, id) }").await;
+    let next = live.envs.cb.ns_hash_of("main").await.unwrap();
+
+    let store = Arc::new(Away::new(live.store.clone(), &format!("defs/{queued}")));
+    let mut later = live.on(store.clone());
+    assert!(no_answer(later.promote("live", &next, "agent:a", PromoteOptions::default()).await));
+    store.is_back();
+    let e = later.promote("live", &next, "agent:a", PromoteOptions::default()).await.unwrap().evidence;
+    assert_eq!(rows(&e), ["POST /order {}", "GET /total {}", "JOB greet {Db<members>}"]);
+    assert_eq!(runs(&mut live, &queued).await, Some(Some(hash(&mut live, "greet").await)));
 }
 
 #[tokio::test]
