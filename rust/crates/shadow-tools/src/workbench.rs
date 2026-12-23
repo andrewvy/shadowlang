@@ -349,6 +349,11 @@ pub async fn render_workbench(cb: &mut Codebase, branch: &str, entries: &[Workbe
         for n in &e.notes {
             out.push(format!("// {n}"));
         }
+        if ns.get(&e.name) == Some(&hash) {
+            // A type prints by its name, whichever it is.
+            let old = cb.uses_old(&cb.naming(&ns), &e.name).into_iter().filter(|(_, h)| !cb.is_type_hash(h));
+            out.extend(old.map(|(n, h)| format!("// {} is an older {n}: write {n} to use the one of now", short_hash(&h))));
+        }
         out.push(format!("//@ {} {hash}", e.name));
         out.push(render_with_docs(cb, &ns, &map, &e.name, &hash).await?);
         out.push(String::new());

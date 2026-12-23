@@ -816,6 +816,7 @@ shadow check --grant
 shadow check --notify
 shadow check --one-way
 shadow check --to
+shadow clone
 shadow comment
 shadow comment --about
 shadow comment --env

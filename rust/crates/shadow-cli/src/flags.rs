@@ -20,6 +20,7 @@ const COMMANDS: &[(&str, &[&str])] = &[
     ("delete", &["intent"]),
     ("save", EDIT),
     ("pull", &[]),
+    ("clone", &[]),
     ("ls", &["all", "long"]),
     ("view", &[]),
     ("deps", &[]),

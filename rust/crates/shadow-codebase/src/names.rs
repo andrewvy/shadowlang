@@ -589,10 +589,11 @@ impl Codebase {
     }
 
     /// What the code of `name` still uses an older version of, by the names that it was written
-    /// with. Its text can't be read back: that has a hash there, or a name that means another one.
-    pub fn uses_old(&self, naming: &Naming, name: &str) -> Vec<String> {
-        let Some(hash) = naming.ns.get(name) else { return vec![] };
-        let mut old = vec![];
+    /// with, and which. Its text can't be read back: that has a hash there, or a name that means
+    /// another one.
+    pub fn uses_old(&self, naming: &Naming, name: &str) -> IndexMap<String, String> {
+        let mut old = IndexMap::new();
+        let Some(hash) = naming.ns.get(name) else { return old };
         for (h, names) in self.refers(naming, name, hash) {
             if !names.contains(&None) {
                 continue;
@@ -604,9 +605,7 @@ impl Codebase {
                     (None, Some(Def::Type(t))) => plain_name(&t.name).to_string(),
                     (None, _) => short_hash(&h),
                 };
-                if !old.contains(&called) {
-                    old.push(called);
-                }
+                old.insert(called, h.clone());
             }
         }
         old
@@ -657,7 +656,7 @@ impl Codebase {
     }
 
     /// The impl of `ns` that holds the attributes of its type `name`.
-    pub(crate) fn attributes_of(&self, ns: &NsMap, name: &str) -> Option<String> {
+    pub fn attributes_of(&self, ns: &NsMap, name: &str) -> Option<String> {
         let h = ns.get(name).filter(|h| self.is_type_hash(h))?;
         let beside = match name.split_once('.') {
             Some((alias, export)) if self.is_pinned(ns, name) => format!("{alias}.{}", impl_name(export)),

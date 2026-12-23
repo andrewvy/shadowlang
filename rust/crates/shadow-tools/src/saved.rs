@@ -12,13 +12,16 @@
 
 mod change;
 mod compare;
+mod layout;
 mod made;
 mod notes;
 mod parts;
+mod whole;
 
-pub use change::{Became, Change, grouped, newer, on, replacing};
+pub use change::{Became, Change, grouped, newer, older, on, replacing};
 pub use made::Edit;
 pub use notes::Notes;
+pub use whole::{Whole, Written, whole};
 
 use crate::nav::Result;
 use change::going_back;
@@ -131,7 +134,8 @@ pub async fn save(envs: &mut Environments, notes: &Notes, file: File<'_>, o: &Op
             return Ok(Outcome { edit, left: vec![], back: None, replaced: vec![], gone: vec![] });
         };
         let (left, replaced) = if b.undisturbed() { (vec![], vec![]) } else { b.sort_out(o).await? };
-        let mut edit = b.without(&left, &o.lints);
+        let out = left.iter().map(|(i, ..)| *i).chain(b.unread(&o.replace).await?).collect();
+        let mut edit = b.without(&out, &o.lints);
         edit.request = EditRequest { base: Some(b.now.ns.clone()), ..asked(edit.request) };
         let done = edit.make(&mut b.envs.cb, o.branch).await;
         let gone = if let Ok(edit) = &done { b.remember(edit, &left).await } else { vec![] };
@@ -185,14 +189,28 @@ impl Beside<'_> {
         Ok((left, replaced))
     }
 
+    /// What the file says as it did before, where the branch has its docs from an older version of
+    /// the code: to save them beside the code again would say that somebody has looked at them.
+    async fn unread(&mut self, replace: &Replace) -> Result<Vec<usize>> {
+        let Some(saved) = self.saved.clone().filter(|_| self.base.is_none()) else { return Ok(vec![]) };
+        let today = self.side(&self.now.clone()).await?;
+        let old_docs = |p: &Part| p.is_code() && today.map.names.get(&p.name).is_some_and(|e| e.for_.as_ref() != today.ns.get(&p.name));
+        let as_before = |p: &Part| saved.had_the_newest(&p.key()) && saved.of(&p.key()).is_some_and(|(said, _)| said == p.digest);
+        let named = |p: &Part| matches!(replace, Replace::These(names) if names.contains(&p.key()));
+        // Where the code gets a new version, its docs stay the ones of an older one.
+        let stayed = |i: usize| self.stayed.iter().any(|(s, _)| *s == i);
+        let unread = self.parts.iter().enumerate().filter(|(i, p)| old_docs(p) && as_before(p) && !named(p) && !stayed(*i));
+        Ok(unread.map(|(i, _)| i).collect())
+    }
+
     /// The file as an edit, without these parts of it.
-    fn without(&self, left: &[Left], lints: &LintConfig) -> Edit {
-        if self.file.guide.is_some() && !left.is_empty() {
+    fn without(&self, out: &HashSet<usize>, lints: &LintConfig) -> Edit {
+        if self.file.guide.is_some() && !out.is_empty() {
             return Edit::default();
         }
         let place = |i: &usize| self.parts[*i].place.clone();
         let whole = request(&self.file, self.file.text.into(), lints);
-        let request = if left.is_empty() { whole } else { without(&whole, &left.iter().map(|(i, ..)| place(i)).collect::<Vec<_>>()) };
+        let request = if out.is_empty() { whole } else { without(&whole, &out.iter().map(place).collect::<Vec<_>>()) };
         Edit { request, stayed: self.stayed.iter().map(|(i, _)| (self.parts[*i].name.clone(), place(i))).collect() }
     }
 
@@ -344,7 +362,8 @@ pub async fn draft(envs: &mut Environments, notes: &Notes, file: File<'_>, branc
         }
     }
     let kept: Vec<usize> = (0..b.parts.len()).filter(|i| !left.iter().any(|(l, ..)| l == i)).collect();
-    let edit = if !b.stayed.is_empty() || b.differs(&kept).await? { Some(b.without(&left, lints)) } else { None };
+    let out = left.iter().map(|(i, ..)| *i).collect();
+    let edit = if !b.stayed.is_empty() || b.differs(&kept).await? { Some(b.without(&out, lints)) } else { None };
     Ok(Draft { edit, left: left.into_iter().map(|(_, c, _)| c).collect(), both, says })
 }
 
@@ -448,9 +467,9 @@ impl Beside<'_> {
     async fn newest(&mut self, today: &Side, i: usize, change: &mut Change) -> Result<Option<(Option<String>, Option<(String, Vec<u8>)>)>> {
         let name = if let Became::Renamed(to) = &change.became { to.clone() } else { self.parts[i].name.clone() };
         let text = self.text_of(today, i, &name).await?;
-        let old = if self.parts[i].is_code() { self.envs.cb.uses_old(&self.envs.cb.naming(&today.ns), &name) } else { vec![] };
+        let old = if self.parts[i].is_code() { self.envs.cb.uses_old(&self.envs.cb.naming(&today.ns), &name) } else { IndexMap::new() };
         if !old.is_empty() {
-            change.became = Became::Behind(old);
+            change.became = Became::Behind(old.into_keys().collect());
             return Ok(None);
         }
         let (Some(said), Some(path)) = (&text, self.parts[i].asset.clone()) else { return Ok(Some((text, None))) };
