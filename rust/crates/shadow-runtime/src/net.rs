@@ -11,7 +11,10 @@
 use crate::co::co_await;
 use crate::eval::{Error, rt_error};
 use crate::value::{Fields, Value};
+use socket2::{SockRef, TcpKeepalive};
 use std::collections::HashMap;
+use std::io::ErrorKind;
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -23,12 +26,26 @@ use tokio_rustls::client::TlsStream;
 pub const MAX_SOCKETS: usize = 32;
 /// The most bytes one `Net.recv` returns.
 pub const MAX_RECV: usize = 1024 * 1024;
-/// How long a connect, a TLS handshake, a send or a receive may wait.
+/// How long a connect, a TLS handshake, a send or a receive may wait, unless [`NetSockets::wait_for`]
+/// says otherwise.
 pub const IO_TIMEOUT: Duration = Duration::from_secs(30);
+/// After how long without a word the other side is asked whether it is still there, and how often
+/// from then on. This finds one that vanished, and keeps what is between the two from forgetting a
+/// connection that waits for a long answer.
+const ALIVE: [Duration; 2] = [Duration::from_secs(60), Duration::from_secs(15)];
 
 enum Conn {
     Plain(TcpStream),
     Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl Conn {
+    fn socket(&self) -> &TcpStream {
+        match self {
+            Conn::Plain(s) => s,
+            Conn::Tls(s) => s.get_ref().0,
+        }
+    }
 }
 
 struct Entry {
@@ -42,6 +59,8 @@ pub struct NetSockets {
     open: Arc<Mutex<HashMap<u64, Entry>>>,
     next: AtomicU64,
     tls: Arc<rustls::ClientConfig>,
+    /// How long one wait may take.
+    wait: Mutex<Duration>,
 }
 
 impl Default for NetSockets {
@@ -52,7 +71,7 @@ impl Default for NetSockets {
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
             client_config(roots)
         });
-        NetSockets { open: Arc::new(Mutex::new(HashMap::new())), next: AtomicU64::new(1), tls: tls.clone() }
+        NetSockets::new(tls.clone())
     }
 }
 
@@ -70,9 +89,28 @@ fn client_config(roots: rustls::RootCertStore) -> Arc<rustls::ClientConfig> {
 }
 
 impl NetSockets {
+    fn new(tls: Arc<rustls::ClientConfig>) -> NetSockets {
+        NetSockets { open: Arc::default(), next: AtomicU64::new(1), tls, wait: Mutex::new(IO_TIMEOUT) }
+    }
+
     /// Sockets whose TLS trusts only these roots (tests use their own certificate authority).
     pub fn with_roots(roots: rustls::RootCertStore) -> NetSockets {
-        NetSockets { open: Arc::new(Mutex::new(HashMap::new())), next: AtomicU64::new(1), tls: client_config(roots) }
+        NetSockets::new(client_config(roots))
+    }
+
+    /// How long each connect, send or receive may wait from now on (None: [`IO_TIMEOUT`]).
+    pub fn wait_for(&self, up_to: Option<Duration>) {
+        *self.wait.lock().unwrap() = up_to.unwrap_or(IO_TIMEOUT);
+    }
+
+    /// Whether nothing waits to be read on any of them. A socket that the other side closed has an
+    /// end to read, so it isn't quiet.
+    pub fn quiet(&self) -> bool {
+        let nothing = |c: &Conn| {
+            let looked = SockRef::from(c.socket()).peek(&mut [MaybeUninit::uninit()]);
+            looked.is_err_and(|e| e.kind() == ErrorKind::WouldBlock)
+        };
+        self.open.lock().unwrap().values().filter_map(|e| e.conn.as_ref()).all(nothing)
     }
 
     /// Run a Net operation. The evaluator has already checked the grant for the socket's origin.
@@ -161,8 +199,9 @@ impl NetSockets {
         let target = addr.clone();
         let port: u16 = addr.rsplit_once(':').and_then(|(_, p)| p.parse().ok()).unwrap_or(0);
         let checked_host = host.clone();
+        let wait = *self.wait.lock().unwrap();
         let s = co_await(async move {
-            tokio::time::timeout(IO_TIMEOUT, async move {
+            tokio::time::timeout(wait, async move {
                 if public_only {
                     let addrs = crate::netguard::resolve_public(&checked_host, port).await.map_err(std::io::Error::other)?;
                     TcpStream::connect(&addrs[..]).await
@@ -175,6 +214,8 @@ impl NetSockets {
         .map_err(|_| format!("connecting to {addr} timed out"))?
         .map_err(|e| format!("could not connect to {addr}: {e}"))?;
         let _ = s.set_nodelay(true);
+        let [after, every] = ALIVE;
+        let _ = SockRef::from(&s).set_tcp_keepalive(&TcpKeepalive::new().with_time(after).with_interval(every));
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         self.open.lock().unwrap().insert(id, Entry { origin: url.clone(), host, conn: Some(Conn::Plain(s)) });
         Ok(socket_value(id, &url))
@@ -201,7 +242,8 @@ impl NetSockets {
             (e.origin.clone(), e.conn.take().ok_or("that socket is busy")?)
         };
         let fut = f(conn);
-        let out = co_await(async move { tokio::time::timeout(IO_TIMEOUT, fut).await });
+        let wait = *self.wait.lock().unwrap();
+        let out = co_await(async move { tokio::time::timeout(wait, fut).await });
         let mut open = self.open.lock().unwrap();
         match out {
             Ok((back, r)) => {
@@ -220,7 +262,7 @@ impl NetSockets {
             Err(_) => {
                 // The connection is in an unknown state after a timeout: it is dropped.
                 open.remove(&id);
-                Err(format!("{what} on {origin} timed out after {}s; the socket is closed", IO_TIMEOUT.as_secs()))
+                Err(format!("{what} on {origin} timed out after {}s; the socket is closed", wait.as_secs()))
             }
         }
     }

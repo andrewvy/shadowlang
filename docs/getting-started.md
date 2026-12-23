@@ -1335,7 +1335,7 @@ promoted: dev now serves #8e79472f3a
   table todos: 1 row on to Todo (#626d2df8a2)
 ```
 
-Before serving the new version, the server migrated the table: in one transaction, every row went through `todoFromV1`, and no request ran on the new version until that had finished. With many rows that takes a while. Until then the version before goes on answering, and requests that write wait.
+Before serving the new version, the server migrated the table: in one transaction, every row went through `todoFromV1`, and no request ran on the new version until that had finished. With many rows that takes a while. Until then the version before goes on answering, and a write waits for up to 20 seconds. After that it is not made, and its request is answered with `503`.
 
 ```sh
 curl localhost:8080/todos/1     # {"done":false,"due":"","title":"water plants"}
@@ -1409,7 +1409,7 @@ The same types become `BIGINT`, `TEXT`, `BOOLEAN`, `BYTEA` and `JSONB`. This is 
 
 Rows mean the same on every database. `JSONB` keeps the names of an object in an order of its own, so two `Json` values with the same names and values are equal (`==`) in whatever order they are written. Postgres has no text with a NUL character (`\u{0}`), so no table takes one, in a row or in a key.
 
-A password goes in the URL (`postgres://app:secret@db.example.com:5432/myapp`), and signing in uses SCRAM-SHA-256, Postgres's default. The connection uses TLS when the server offers it, and checks the server's certificate. Add `?sslmode=require` to refuse a server without TLS, or `?sslmode=disable` for a database on the same private network that has no TLS. Each server keeps up to 10 connections open and shares them between requests; `?pool=30` changes that.
+A password goes in the URL (`postgres://app:secret@db.example.com:5432/myapp`), and signing in uses SCRAM-SHA-256, Postgres's default. The connection uses TLS when the server offers it, and checks the server's certificate. Add `?sslmode=require` to refuse a server without TLS, or `?sslmode=disable` for a database on the same private network that has no TLS. Each server keeps up to 10 connections open and shares them between requests; `?pool=30` changes that. When the database has restarted, the server connects to it again by itself.
 
 Either way, migrations run on swap as above. If any row fails, nothing changes and the server keeps serving the version it had. `promote` then ends with an error (exit code 1) that says why, and the server's log names the row. The server tries again by itself. `promote` and `rollback` check the migration paths against what the database holds (the server tells the store) without opening it, so a one-way change blocks rollback straight away. Run `shadow gc` with the same `--data` or `--db` as the server, so it can see which stored files the rows use.
 

@@ -142,6 +142,9 @@ impl Sqlite {
         const NAMED: &str = "SELECT i.name FROM sqlite_schema AS t, pragma_index_list(t.name) AS i WHERE t.type = 'table' AND i.\"unique\" \
             AND ?1 = (SELECT group_concat(t.name || '.' || c.name, ', ' ORDER BY c.seqno) FROM pragma_index_info(i.name) AS c)";
         let rusqlite::Error::SqliteFailure(code, Some(message)) = e else { return Why::Other };
+        if code.code == rusqlite::ErrorCode::DatabaseBusy {
+            return Why::Locked;
+        }
         if code.extended_code != rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE {
             return Why::Other;
         }

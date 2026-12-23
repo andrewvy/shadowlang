@@ -8,7 +8,7 @@
 //! This crate only connects the two: it builds the library into a codebase of its own, keeps a
 //! pool of its connections (`shadow_runtime::resources`), turns the engine's statements into
 //! Shadowlang values and the answers back. Driver code runs in the pool's sandbox: its own fuel
-//! and deadline for every call, its own sockets, and only the effects `Net<tcp://host:port>`
+//! and deadline for every call, a socket of its own, and only the effects `Net<tcp://host:port>`
 //! (the one database the URL names) and `Random` (the SCRAM nonce). TLS is done by the runtime
 //! (rustls, certificates checked against the web's roots), never by driver code.
 //!
@@ -21,11 +21,12 @@ use shadow_db::driver::{
     Answer, Cmp, ColumnSpec, Conflict, Database, DriverModule, Expr, Failed, Kind, Lock, Order, Place, SqlDriver, SqlRow, SqlValue, Stmt, Why,
 };
 use shadow_runtime::net::NetSockets;
-use shadow_runtime::resources::{Driver, Lease, Pool, PoolSpec};
+use shadow_runtime::resources::{Driver, DriverHandler, Lease, Pool, PoolSpec};
 use shadow_runtime::value::{Fields, OriginVal};
 use shadow_runtime::{Defs, EffectHandler, Value, rt_error};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 pub const VERSION: &str = "0.5.0";
 
@@ -36,6 +37,8 @@ pub const SOURCES: [&str; 2] = [include_str!("../../shadow-libs/libs/postgres/po
 pub const FUEL: i64 = 20_000_000;
 /// Longest one call of driver code may run.
 pub const CALL_MS: u64 = 60_000;
+/// The same in a migration: for another server's to end, and for an index on many rows.
+const MIGRATION: Duration = Duration::from_secs(6 * 60 * 60);
 /// Most connections a server keeps unless the URL says (`pool=`).
 pub const POOL: usize = 10;
 
@@ -96,9 +99,19 @@ async fn compile() -> Result<Compiled, String> {
     })
 }
 
-/// What driver code may do: open sockets (the pool's own) and draw random bytes.
+/// What the driver code of one connection may do: open sockets and draw random bytes.
+#[derive(Default)]
 struct Handler {
     net: NetSockets,
+}
+
+impl DriverHandler for Handler {
+    fn quiet(&self) -> bool {
+        self.net.quiet()
+    }
+    fn wait_for(&self, up_to: Option<Duration>) {
+        self.net.wait_for(up_to);
+    }
 }
 
 impl EffectHandler for Handler {
@@ -420,6 +433,10 @@ fn failed(message: String) -> Failed {
             Some((_, index)) => Why::Alike { index: index.into() },
             None => Why::Other,
         },
+        // It waited for a lock for longer than it may.
+        Some("55P03") => Why::Locked,
+        // It was at it for longer than the server lets it be.
+        Some("57014") => Why::Slow,
         None if message.contains(" timed out after ") => Why::Slow,
         _ => Why::Other,
     };
@@ -452,7 +469,7 @@ pub fn render(s: &Stmt) -> Result<Vec<Sql>, String> {
     let c = compiled()?;
     let rt = shadow_runtime::Runtime::new(
         c.defs.clone(),
-        shadow_runtime::RuntimeOptions { handler: Arc::new(Handler { net: NetSockets::default() }), granted: Some(HashSet::new()), fuel: Some(FUEL) },
+        shadow_runtime::RuntimeOptions { handler: Arc::new(Handler::default()), granted: Some(HashSet::new()), fuel: Some(FUEL) },
     );
     let out = rt.call(&c.render, vec![stmt(s)]).map_err(|e| e.message().to_string())?;
     Ok(out
@@ -484,6 +501,8 @@ struct Conn {
     lease: Lease,
     c: &'static Compiled,
     in_tx: bool,
+    /// The transaction is a migration.
+    migrates: bool,
     /// The driver stopped part way through a call (out of steps or time). What the server still
     /// sends answers that call, so nothing more can be asked here.
     stopped: bool,
@@ -495,7 +514,7 @@ impl Conn {
         if self.stopped {
             return Err("the Postgres driver stopped in an earlier statement of this connection".into());
         }
-        let out = self.lease.call_for(n, &Value::fn_ref(f), vec![arg]).map_err(|e| {
+        let out = self.lease.call_for(n, self.migrates.then_some(MIGRATION), f, vec![arg]).map_err(|e| {
             self.stopped = true;
             format!("the Postgres driver stopped: {}", e.message())
         })?;
@@ -510,21 +529,27 @@ impl Conn {
 impl SqlDriver for Conn {
     fn run_all(&mut self, all: &[Stmt]) -> Result<Vec<Answer>, Failed> {
         let f = self.c.run.clone();
+        let commits = all.iter().any(|s| matches!(s, Stmt::Commit));
         // Even if this fails: it may have begun, and not got its lock.
         self.in_tx |= all.iter().any(|s| matches!(s, Stmt::Begin { .. }));
+        self.migrates |= all.iter().any(|s| matches!(s, Stmt::Begin { lock: Lock::Migration, .. }));
         if all.len() > 1 && !self.in_tx && self.lease.conn().field("oneMoment").is_some_and(Value::truthy) {
             // The first of them may wait for a migration, and see the tables as of before it.
             return Err("this database shows a transaction one moment, so statements sent together need one that says otherwise".to_string().into());
         }
         let r = self.call(all.len(), &f, Value::list(all.iter().map(stmt).collect())).map_err(|e| {
-            // Any other error is the connection's.
-            if code(&e).is_none() {
+            let mut e = if self.stopped { Failed { message: e, why: Why::Slow } } else { failed(e) };
+            // Any other error is the connection's, and the server never said how far it got.
+            if code(&e.message).is_none() {
                 self.lease.broken();
+                if commits {
+                    e.message += " (what was written may have gone in all the same)";
+                }
             }
-            if self.stopped { Failed { message: e, why: Why::Slow } } else { failed(e) }
+            e
         })?;
         if matches!(all.last(), Some(Stmt::Commit | Stmt::Rollback)) {
-            self.in_tx = false;
+            (self.in_tx, self.migrates) = (false, false);
         }
         Ok(r)
     }
@@ -557,7 +582,7 @@ impl Database for Server {
     }
     fn connect(&self) -> Result<Box<dyn SqlDriver>, String> {
         let lease = self.pool.borrow(None).map_err(|e| format!("{}: {}", self.where_, e.message()))?;
-        Ok(Box::new(Conn { lease, c: self.c, in_tx: false, stopped: false }))
+        Ok(Box::new(Conn { lease, c: self.c, in_tx: false, migrates: false, stopped: false }))
     }
     fn close(&self) -> Result<(), String> {
         self.pool.close();
@@ -578,7 +603,7 @@ fn open(url: &str) -> Result<Box<dyn Database>, String> {
     spec.max = t.pool;
     spec.fuel = FUEL;
     spec.call_ms = CALL_MS;
-    let pool = Pool::new(c.defs.clone(), spec, Box::new(|| Arc::new(Handler { net: NetSockets::default() }) as Arc<dyn EffectHandler>));
+    let pool = Pool::new(c.defs.clone(), spec, Box::new(|| Arc::new(Handler::default())));
     // One connection now, so a bad password or a host that is down is known before anything serves.
     pool.check().map_err(|e| format!("could not connect to {where_}: {}", e.message().trim_start_matches("the driver could not connect: ")))?;
     Ok(Box::new(Server { pool, c, where_ }))
@@ -622,6 +647,7 @@ mod tests {
         assert_eq!(why("FEHLER 40P01: Verklemmung entdeckt"), Why::Conflict);
         assert_eq!(why("ERROR 22012: division by zero"), Why::Unmet);
         assert_eq!(why("ERROR 23505: duplicate key value violates unique constraint \"40001\""), Why::Other);
+        assert_eq!(why("ERROR 55P03: canceling statement due to lock timeout"), Why::Locked);
         assert_eq!(why("receive on tcp://127.0.0.1:5432 timed out after 30s; the socket is closed"), Why::Slow);
         assert_eq!(why("the server closed the connection"), Why::Other);
     }

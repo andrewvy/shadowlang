@@ -3037,6 +3037,7 @@ dependencies = [
  "shadow-store",
  "shadow-webauthn",
  "smallvec",
+ "socket2",
  "stacker",
  "tokio",
  "tokio-rustls",

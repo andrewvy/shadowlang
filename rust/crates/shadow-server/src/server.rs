@@ -41,12 +41,12 @@ use shadow_deploy::records::EnvRecord;
 use shadow_lang::core::walk_type;
 use shadow_runtime::atomic::Transaction;
 use shadow_runtime::co::co_await;
-use shadow_runtime::eval::{Deadline, Defs, EffectHandler, Error, READ_OPS, REQUEST_MS, Runtime, RuntimeOptions, TIMEOUT, rt_error};
+use shadow_runtime::eval::{BUSY, Deadline, Defs, EffectHandler, Error, READ_OPS, REQUEST_MS, Runtime, RuntimeOptions, TIMEOUT, rt_error};
 use shadow_runtime::html::live_page;
-use shadow_runtime::http::{Answers, answers, error_to_response, http_error, make_request, type_tag_of};
+use shadow_runtime::http::{Answers, answers, error_code, error_to_response, http_error, make_request, type_tag_of};
 use shadow_runtime::multipart;
 use shadow_runtime::receive::{self, Incoming as BodySource, Part};
-use shadow_runtime::router::{Routing, timed_out};
+use shadow_runtime::router::{Routing, not_now, timed_out};
 use shadow_runtime::rules;
 use shadow_runtime::value::{Fields, Value, parse_int};
 use shadow_store::ObjectStore;
@@ -67,6 +67,9 @@ pub const REFRESH_PATH: &str = "/.well-known/shadow/refresh";
 pub const HEALTH_PATH: &str = "/.well-known/shadow/health";
 /// A job or a scheduled run has nobody waiting for its answer.
 const JOB_FUEL: i64 = 100_000_000;
+/// How long the write of a request waits while this server makes the tables ready for a newer
+/// version. When another server does, the Postgres driver's transactions wait as long.
+const WRITE_WAITS: Duration = Duration::from_secs(20);
 pub(crate) const RESTART: &str = "restart";
 
 pub struct ServeOptions {
@@ -941,6 +944,9 @@ pub(crate) struct Gated {
     pub(crate) fresh: Mutex<Option<ReadFut>>,
     pub(crate) checked: AtomicBool,
     pub(crate) moved: Mutex<Option<Held>>,
+    /// How long a write waits for the check, which goes on for as long as the tables of a newer
+    /// version take to make ready. None: as long as that is.
+    pub(crate) waits: Option<Duration>,
 }
 
 impl EffectHandler for Gated {
@@ -972,8 +978,12 @@ impl Gated {
         // (`RateLimit.take` changes only the server's own counters, never the store.)
         if !self.checked.load(Ordering::Relaxed) && !READ_OPS.contains(&op) {
             let f = self.fresh.lock().unwrap().get_or_insert_with(|| self.st.pointer_since(self.arrived)).clone();
-            let now = co_await(f).map_err(|e| rt_error("store", e))?;
-            if let Some(now) = now
+            let now = match self.waits {
+                Some(most) => co_await(tokio::time::timeout(most, f))
+                    .map_err(|_| rt_error(BUSY, "the server is still making the tables ready for a newer version, so this wrote nothing"))?,
+                None => co_await(f),
+            };
+            if let Some(now) = now.map_err(|e| rt_error("store", e))?
                 && now.etag != self.pinned
                 && self.attempt < 3
             {
@@ -1097,6 +1107,16 @@ fn failed(st: &State, rt: &Runtime, ns: &str, m: &Match, e: &Error, base: &[(Str
             return own.explained(&title, "Layer.timeout sets another limit.", &view_command(st, ns, &m.hash)).into();
         }
     }
+    if e.code == BUSY
+        && let Ok(r) = not_now(rt, error_code(503), "the app could not write just now, and this request was stopped", 0)
+        && let Ok(r) = render(&r)
+    {
+        (st.log)(&format!("{} {} could not write and was answered with 503: {}", st.env, m.route, e.text));
+        let stays = if header(&r.headers, "retry-after").is_some() { "Try again in a moment." } else { "What it had changed by then stays changed." };
+        let headers = base.iter().cloned().chain(r.headers).collect();
+        let own = Own { says: Some(format!("This could not be saved just now. {stays}")), ..Own::new(503, headers, r.body.into()) };
+        return own.explained(&format!("{} could not write", m.route), &e.text, &view_command(st, ns, &m.hash)).into();
+    }
     if let Some(message) = rules::for_client(e)
         && let Ok(answer) = error_to_response(&http_error(409, &message))
         && let Ok(r) = render(&answer)
@@ -1178,6 +1198,7 @@ fn evaluate(j: Job) -> EvalOut {
         fresh: Mutex::new(j.fresh.clone()),
         checked: AtomicBool::new(false),
         moved: Mutex::new(None),
+        waits: Some(WRITE_WAITS.min(Duration::from_millis(st.request_ms.max(0) as u64))),
     });
     let rt = runtime(&st, gated.clone(), &rec);
     rt.set_deadline(Some(Deadline { at: Instant::now() + Duration::from_millis(st.request_ms.max(0) as u64), default: true }));
@@ -2197,6 +2218,10 @@ impl LiveIo for ServerIo {
     fn fail(&self, wher: &str, e: &Error) -> String {
         if let Some(message) = rules::for_client(e) {
             return sentence(&message);
+        }
+        if e.code == BUSY {
+            (self.st.log)(&format!("{} {} live {wher} could not write: {}", self.st.env, self.route, e.text));
+            return "This could not be saved just now. Try again in a moment.".into();
         }
         let id = error_id();
         (self.st.log)(&format!("{} {} live {wher} failed (error {id}): {}", self.st.env, self.route, e.text));
