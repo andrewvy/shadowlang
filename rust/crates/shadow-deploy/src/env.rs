@@ -51,6 +51,8 @@ use std::sync::Arc;
 /// How many pure page functions promote runs looking for static recipes, and how many recipes it makes.
 const MAX_STATIC_PAGES: usize = 2000;
 const MAX_STATIC_RECIPES: usize = 2000;
+/// What is wrong with a test that answers false, in what is kept of its run.
+pub(crate) const FALSE: &str = "returned false";
 
 /// Whether an environment can take its routes from this function: it takes nothing, performs no
 /// effects and returns a `Router`.
@@ -154,6 +156,7 @@ impl Promoted {
 
 pub struct Review {
     pub request: PendingRequest,
+    /// Rebuilt here, and with why tests failed (`explained`), which is no part of `core`.
     pub evidence: Evidence,
     pub core: String,
     /// The evidence rebuilt here hashes to what the request claims.
@@ -1965,7 +1968,7 @@ impl Environments {
             let rt = Runtime::new(defs, RuntimeOptions { handler, granted: None, fuel: Some(1_000_000) });
             match rt.call(&h, vec![]) {
                 Ok(RtValue::Bool(true)) => (true, None),
-                Ok(_) => (false, Some("returned false".to_string())),
+                Ok(_) => (false, Some(FALSE.to_string())),
                 Err(e) => (false, Some(e.message())),
             }
         });
@@ -2740,7 +2743,9 @@ impl Environments {
             None => DefChanges::default(),
         };
         let approvals = self.approvals_for(env, id).await?;
-        Ok(Review { matches: evidence_core_hash_is(&req.evidence, &evidence), request: req, evidence, core, intents, takes_back, defs, approvals })
+        let matches = evidence_core_hash_is(&req.evidence, &evidence);
+        let evidence = self.explained(&evidence).await;
+        Ok(Review { matches, request: req, evidence, core, intents, takes_back, defs, approvals })
     }
 
     /// The payload a human signs for a request they reviewed.

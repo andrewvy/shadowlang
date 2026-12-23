@@ -538,6 +538,17 @@ fn print_term(name: &str, d: &TermDef, test: bool, h: &str, names: &dyn Names) -
     }
 }
 
+/// `d` with the names that its locals print with: one that would hide a name used in its scope
+/// is called something else.
+pub fn unhidden(d: &TermDef, h: &str, names: &dyn Names) -> TermDef {
+    TermDef { body: Printer::new(names, h, &tps_of(d)).unhidden(d.body.clone()), ..d.clone() }
+}
+
+/// The source of a part of what [`unhidden`] gave, where the locals in `scope` are in scope.
+pub fn print_part(e: &Expr, scope: &[String], h: &str, names: &dyn Names) -> String {
+    Printer::new(names, h, &[]).expr(e, scope, 0)
+}
+
 /// A function's source without its body: what it is called with, and what it gives.
 pub fn print_head(name: &str, d: &TermDef, names: &dyn Names) -> String {
     let tps = tps_of(d);

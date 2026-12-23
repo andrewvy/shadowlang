@@ -916,7 +916,8 @@ impl Server {
     async fn run_test(&mut self, uri: &str, name: &str) -> F<Value> {
         let c = self.ctx(uri, None).await?;
         let Some(h) = c.ns.get(name) else { return Err(shadow("missing", format!("no test named '{name}'"))) };
-        let r = self.ws.envs.run_test(name, h).await?;
+        let mut r = self.ws.envs.run_test(name, h).await?;
+        self.ws.envs.say_why(&c.ns, std::slice::from_mut(&mut r)).await;
         Ok(serde_json::to_value(r).unwrap_or(Value::Null))
     }
 
@@ -945,10 +946,15 @@ impl Server {
                 js_sort(&mut exercised);
                 exercised.dedup();
                 let (pass, error) = match self.ws.envs.run_test(&kname, &hash).await {
-                    Ok(t) => (t.pass, t.error),
+                    Ok(mut t) => {
+                        self.ws.envs.say_why(&c.ns, std::slice::from_mut(&mut t)).await;
+                        (t.pass, t.error)
+                    }
                     Err(e) => (false, Some(e.message())),
                 };
-                let title = if pass { "✓ passes".to_string() } else { format!("✗ fails: {}", error.unwrap_or_else(|| "undefined".into())) };
+                // There is room for one line. The others say what the values were.
+                let why = || error.as_deref().and_then(|e| e.lines().next()).unwrap_or("undefined").to_string();
+                let title = if pass { "✓ passes".to_string() } else { format!("✗ fails: {}", why()) };
                 lenses.push(json!({ "range": r, "command": { "title": title, "command": "shadowlang.noop" } }));
                 lenses.push(json!({
                     "range": r,

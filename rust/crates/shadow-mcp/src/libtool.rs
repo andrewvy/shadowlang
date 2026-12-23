@@ -340,12 +340,11 @@ pub async fn lib_tool(ws: &mut Workspace, a: LibArgs<'_>) -> R<String> {
             let Some(arg) = arg else { return Err(usage("`shadow lib test` needs the alias of a pinned library")) };
             let (_, tests) = library_tests(cb, branch, arg).await?;
             let only: NsMap = tests.into_iter().collect();
-            let results = ws.envs.run_tests(&only).await?;
+            let mut results = ws.envs.run_tests(&only).await?;
+            let ns = crate::ns_of(ws, Some(branch)).await?;
+            ws.envs.say_why(&ns, &mut results).await;
             let bad = results.iter().filter(|t| !t.pass).count();
-            let mut lines: Vec<String> = results
-                .iter()
-                .map(|t| format!("{} {}{}", if t.pass { "ok  " } else { "FAIL" }, t.name, t.error.as_ref().map(|e| format!(": {e}")).unwrap_or_default()))
-                .collect();
+            let mut lines: Vec<String> = results.iter().map(|t| format!("{} {}", if t.pass { "ok  " } else { "FAIL" }, t.says())).collect();
             lines.push(format!("{}/{} pass", results.len() - bad, results.len()));
             Ok(lines.join("\n"))
         }

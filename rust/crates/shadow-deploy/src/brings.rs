@@ -422,10 +422,7 @@ fn fail(e: &Evidence) -> String {
 
 fn failures(e: &Evidence) -> Vec<String> {
     let failing: Vec<&TestResult> = e.tests.iter().filter(|t| !t.pass).collect();
-    let line = |t: &&TestResult| match t.error.as_deref().filter(|e| !e.is_empty()) {
-        Some(e) => format!("      {}: {}", t.name, e.replace('\n', "\n        ")),
-        None => format!("      {}", t.name),
-    };
+    let line = |t: &&TestResult| format!("      {}", t.says().replace('\n', "\n    "));
     let more = failing.len().saturating_sub(SHOWN);
     failing.iter().take(SHOWN).map(line).chain((more > 0).then(|| format!("      and {more} more"))).collect()
 }

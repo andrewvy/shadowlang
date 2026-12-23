@@ -32,6 +32,7 @@ use shadow_lang::core::{
 };
 use shadow_lang::regions::Edge;
 use shadow_lang::resolve::js_cmp;
+use shadow_lang::why::NOTE;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -178,6 +179,16 @@ pub const BUSY: &str = "busy";
 /// How long a server lets a request run where no `Layer.timeout` says otherwise, in ms. An
 /// outbound call may wait 30 s, and proxies commonly give up on an answer after 60 s.
 pub const REQUEST_MS: i64 = 60_000;
+
+/// What a run noted of a part of a test ([`Runtime::noting`]).
+#[derive(Clone, Debug, Default)]
+pub struct Note {
+    /// When the part last had a value, as a number that grows. None: never.
+    pub when: Option<usize>,
+    /// How often that was false.
+    pub falses: usize,
+    pub value: Value,
+}
 
 /// When a run is out of time.
 #[derive(Clone, Copy, Debug)]
@@ -381,6 +392,8 @@ pub struct Runtime {
     /// The (shared) empty dictionary list.
     pub(crate) no_dicts: Arc<[Value]>,
     next_id: Cell<u64>,
+    /// What this run noted of the parts of a test, if it runs a copy that notes them.
+    notes: Option<RefCell<Vec<Note>>>,
     /// Whether this run keeps wall-clock time (a server's), so a deadline can be set.
     keeps_time: bool,
     /// The most memory a call may hold, when the program counts it (memory.rs).
@@ -469,6 +482,7 @@ impl Runtime {
             jets: true,
             no_dicts: Arc::from(Vec::new()),
             next_id: Cell::new(0),
+            notes: None,
             keeps_time: false,
             memory_limit: None,
             deadline: Cell::new(None),
@@ -502,6 +516,17 @@ impl Runtime {
 
     pub fn is_compiled(&self) -> bool {
         self.vm
+    }
+
+    /// A run of a copy of a test that notes what so many parts of it are (`shadow_lang::why`).
+    pub fn noting(mut self, parts: usize) -> Runtime {
+        self.notes = Some(RefCell::new(vec![Note::default(); parts]));
+        self
+    }
+
+    /// What it noted, by the number of each part.
+    pub fn notes(&self) -> Vec<Note> {
+        self.notes.as_ref().map(|n| n.borrow().clone()).unwrap_or_default()
     }
 
     /// A run that keeps wall-clock time: `Layer.timeout` sets a deadline in it. Only a server
@@ -1187,6 +1212,16 @@ impl Runtime {
         }
         if let Some(r) = builtins::call_known(self, name, &args, dicts) {
             return r;
+        }
+        if name == NOTE
+            && let (Some(notes), [part, v]) = (&self.notes, &args[..])
+        {
+            let mut notes = notes.borrow_mut();
+            let when = notes.iter().filter_map(|n| n.when).max().map_or(0, |n| n + 1);
+            if let Some(n) = part.as_int().and_then(|i| notes.get_mut(i as usize)) {
+                *n = Note { when: Some(when), falses: n.falses + usize::from(matches!(v, Value::Bool(false))), value: v.clone() };
+            }
+            return Ok(v.clone());
         }
         if name == "Table.update" {
             return self.update(&args);

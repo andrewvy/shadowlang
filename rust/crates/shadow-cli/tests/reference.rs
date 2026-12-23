@@ -259,6 +259,8 @@ fn normalize(steps: &[Step], work: &Path, shared: &HashSet<String>) -> Vec<(i32,
     // Http.get and Http.fetch became Http.read after it, and Http.forward performs Net now.
     let removed_builtins = Regex::new(r#"(\\n|\n)builtin +(Email\.send|Payments\.charge|Http\.get|Http\.fetch|Http\.forward) :[^\\\n"]*"#).unwrap();
     let rolled_back = Regex::new(r"\n  rolled back from: [^\n]*").unwrap();
+    // A failed test only said "returned false".
+    let why = Regex::new(r"(FAIL \w+: )`[^\n]*` is false(\n    `[^\n]*` is [^\n]*)*").unwrap();
     let mut fix = |s: &str| -> String {
         let s = s.replace(&w, "<work>");
         let s = removed_builtins.replace_all(&s, "").to_string();
@@ -290,6 +292,7 @@ fn normalize(steps: &[Step], work: &Path, shared: &HashSet<String>) -> Vec<(i32,
         // Docs came after it: the stale_docs and missing_docs lints in `shadow lint list`, and so did
         // imports and their unused_import lint, and the endless_recursion lint.
         let s = doc_lints.replace_all(&s, "").to_string();
+        let s = why.replace_all(&s, "${1}returned false").to_string();
         // What a route does with data came after it: in the evidence, on the approval screen, and
         // among the reasons to ask for an approval.
         let s = data.replace_all(&s, "").to_string();

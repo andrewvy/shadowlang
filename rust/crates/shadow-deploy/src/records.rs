@@ -437,6 +437,16 @@ pub struct TestResult {
     pub error: Option<String>,
 }
 
+impl TestResult {
+    /// Its name, and what is wrong with it. The lines after the first are indented.
+    pub fn says(&self) -> String {
+        match self.error.as_deref() {
+            None | Some("") => self.name.clone(),
+            Some(e) => format!("{}: {}", self.name, e.replace('\n', "\n    ")),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct EffectDelta {
     pub route: String,
