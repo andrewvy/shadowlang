@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Write tzdata.shd from the IANA time zone data.
+"""Write tzdata.shd, the source of shadowlang/tzdata, from the IANA time zone data. It goes to the
+folder you are in, for the library's project on the Hub.
 
 The data is PyPI's `tzdata` package, which holds the compiled files of one IANA release:
 
     pip download tzdata --no-deps -d /tmp/tz
-    libs/tzdata/generate.py /tmp/tz/tzdata-*.whl
+    libs/tzdata.py /tmp/tz/tzdata-*.whl
 
 Zones whose files are the same byte for byte share one definition. The tests at the end of the
 file are answers of Python's own zoneinfo, read from the same package.
@@ -20,7 +21,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 HEAD = '''// shadowlang/tzdata: the IANA time zone data, release {iana}, as std.Zone values.
-// Written by generate.py. Don't edit it: run that with a newer release.
+// Written by libs/tzdata.py of andrewvy/shadowlang. Don't edit it: run that with a newer release.
 
 // ---------- finding a zone ----------
 
@@ -129,7 +130,7 @@ def main():
     out += f"  List.map({moments}, fn(s: Int) => std.Zone.offsetAt(z, std.Time.fromSeconds(s)))\n}}\n"
     out += "\n// What Python's zoneinfo answers for the same data, from 1890 to 2100.\ntest agreesWithZoneinfo {\n  std.List.all([\n" + "\n".join(checks).replace("[-", "[0 - ").replace(", -", ", 0 - ") + "\n  ], fn(same) => same)\n}\n"
     out += "\ntest everyNameHasAZone {\n  std.List.all(std.List.take(names(), 40), fn(n) => Option.isSome(zone(n))) && zone(\"\") == None && version() == \"" + iana + "\"\n}\n"
-    Path(__file__).with_name("tzdata.shd").write_text(out.replace("map([-", "map([0 - "))
+    Path("tzdata.shd").write_text(out.replace("map([-", "map([0 - "))
 
 
 main()

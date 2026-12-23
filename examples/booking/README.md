@@ -2,18 +2,18 @@
 
 A shop that takes bookings, in one file, [`booking.shd`](booking.shd): people pick a service and a free time, sign in, pay and get a mail. The owner sees who is coming, and sets services and opening hours.
 
-Most of it is libraries:
+Most of it is libraries (once pinned, `shadow doc <name>` reads their docs):
 
 | Library | What it does here |
 | --- | --- |
-| [accounts](../../libs/accounts/README.md) | Signing in with a code or a passkey, and `accounts.signedIn` in front of the pages that need it |
-| [ui](../../libs/ui/README.md), [parts](../../libs/parts/README.md) | The pages, and changing the day without loading the page again |
-| [form](../../libs/form/README.md) | The owner's forms: adding a service, and the opening hours, one row for each day |
-| [access](../../libs/access/README.md) | Who may see and cancel a booking, asked by the pages and the routes |
-| [db](../../libs/db/README.md) | Which bookings touch a stretch of time |
-| [tzdata](../../libs/tzdata/README.md), format (`shadow doc format` once pinned) | The shop's own clock, dates and prices |
-| [stripe](../../libs/stripe/README.md) | The page where people pay, and refunds |
-| [email](../../libs/email/README.md), [resend](../../libs/resend/README.md) | Mail |
+| accounts | Signing in with a code or a passkey, and `accounts.signedIn` in front of the pages that need it |
+| ui, parts | The pages, and changing the day without loading the page again |
+| form | The owner's forms: adding a service, and the opening hours, one row for each day |
+| access | Who may see and cancel a booking, asked by the pages and the routes |
+| db | Which bookings touch a stretch of time |
+| tzdata, format | The shop's own clock, dates and prices |
+| stripe | The page where people pay, and refunds |
+| email, resend | Mail |
 
 Things worth a look:
 

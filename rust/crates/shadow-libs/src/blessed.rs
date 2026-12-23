@@ -1,4 +1,4 @@
-//! Pinning a blessed library (shadowlang/*, in this repository's libs/) from its source, for code
+//! Pinning a blessed library (shadowlang/*) from its source (rust/test-libs/), for code
 //! that builds a codebase in memory, such as benches and tests. A workspace on disk pins them with
 //! `shadow lib publish` and `shadow lib add` instead. Nothing here includes a file of libs/:
 //! what is built from rust/ depends on rust/ alone.

@@ -1,9 +1,11 @@
 #!/bin/bash
-# Build each blessed library in a fresh workspace, in dependency order, run its tests, publish
-# it to a throwaway registry, and pin it in the next library that needs it. Then the apps in
-# libs/example and examples/booking pin them and run their own tests.
+# Test the blessed libraries with a build of shadow, then the apps in libs/example and
+# examples/booking, which pin them and run their own tests.
 #
-# A library listed in libs/published lives in a project on a Hub, not here. Its release, named
+# A library with a folder here is built in a fresh workspace, in dependency order, tested, and
+# published to a throwaway registry, where the next one that needs it pins it.
+#
+# A library listed in libs/published lives in a project on a Hub. Its release, named
 # there by version and hash, is downloaded from the Hub's public registry (or the one
 # SHADOW_LIBS_REGISTRY names), checked definition by definition with this build, and its own tests
 # run. With SHADOW_LIBS_REGISTRY= (empty, to work offline) these libraries, and the apps that need
@@ -33,35 +35,19 @@ add() {
   $S lib ls --json | tr -d ' \n' | grep -q "\"name\":\"shadowlang/$name\",\"version\":\"$version\",\"release\":\"$release\"" ||
     { echo "$name $version from $FROM is not the release libs/published names ($release)" >&2; return 1; }
 }
-# name deps... ; order matters
+# The ones with a folder here. name:deps ; order matters
 LIBS=(
-  "db:"
-  "css:"
-  "ui:css"
-  "form:ui"
-  "records:db,form,ui"
-  "access:"
-  "highlight:css"
-  "markdown:css"
-  "assets:"
-  "passkeys:"
-  "parts:"
-  "tzdata:"
-  "email:"
-  "resend:email"
-  "postmark:email"
   "ai:"
   "anthropic:ai"
-  "stripe:"
-  "accounts:email,passkeys,ui"
-  "token:db"
 )
 # The effects an app allows a library, the same everywhere.
 allowed() {
   case $1 in
     resend) echo 'Net<https://api.resend.com>' ;;
     anthropic) echo 'Net<https://api.anthropic.com>' ;;
+    postmark) echo 'Net<https://api.postmarkapp.com>' ;;
     stripe) echo 'Net<https://api.stripe.com>,Secrets,Clock' ;;
+    assets) echo 'Derive' ;;
     token) echo 'Clock,Random' ;;
     accounts) echo 'Clock,Log,Random,RateLimit,Test' ;;
   esac
@@ -87,14 +73,25 @@ for entry in "${LIBS[@]}"; do
   tests $name $S test
   $S lib publish shadowlang/$name 0.1.0 | head -2 | sed 's/^/  /'
 done
-# The published ones: each release as an app gets it, and its own tests on this build.
+# One published library: its release as an app gets it, and its own tests on this build.
+one() {
+  local name=$1 version=$2 out
+  W=$ROOT/$name; mkdir -p $W; cd $W; $S init >/dev/null 2>&1
+  out=$(add $name --allow "$(allowed $name)" 2>&1) || { echo "$out" | head -30; echo "ADD FAILED: $name $version"; return 1; }
+  tests "$name $version, published" $S lib test $name
+  return $fail
+}
+# All of them, six at a time: most of the time is the download. Said in the order they are listed.
+ran=()
 while read -r name version _ <&3; do
   case $name in ''|'#'*) continue ;; esac
   if missing $name; then echo "$name $version: skipped, SHADOW_LIBS_REGISTRY is empty"; continue; fi
-  W=$ROOT/$name; mkdir -p $W; cd $W; $S init >/dev/null 2>&1
-  out=$(add $name --allow "$(allowed $name)" 2>&1) || { echo "$out" | head -30; echo "ADD FAILED: $name $version"; exit 1; }
-  tests "$name $version, published" $S lib test $name
+  while [ "$(jobs -rp | wc -l)" -ge 6 ]; do wait -n || true; done
+  { one $name $version >$ROOT/$name.out 2>&1 && touch $ROOT/$name.ok; } &
+  ran+=($name)
 done 3< $HERE/published
+wait || true
+for name in "${ran[@]}"; do cat $ROOT/$name.out; [ -e $ROOT/$name.ok ] || fail=1; done
 # An app that uses them, in a workspace of its own: $1 is its name, $2 its folder, then the
 # libraries it adds.
 app() {
