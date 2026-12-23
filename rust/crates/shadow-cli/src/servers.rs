@@ -2,11 +2,13 @@
 
 use crate::hubaccount::page;
 use crate::hublink::list;
-use crate::term::version;
+use crate::out;
+use crate::term::{answer, version};
 use crate::workspace::{DEV_ENV, Workspace};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use shadow_deploy::records::EnvRecord;
+use shadow_deploy::tables::{self, NOT_CHANGED};
 use shadow_store::http::encode_component;
 use std::time::{Duration, Instant};
 
@@ -40,6 +42,9 @@ pub struct Server {
     /// The newest record that it has read: what `stays` says is about that one.
     newest: Option<i64>,
     stays: Option<String>,
+    /// More about that, in its own words.
+    #[serde(rename = "why")]
+    because: Option<String>,
 }
 
 /// What a server that has taken a change over is said to do, for one of them and for more: it runs
@@ -50,6 +55,8 @@ pub const HAS: Says = ("has it", "have it");
 
 /// How long a command waits for servers to take over what it changed.
 const SWITCHING: Duration = Duration::from_secs(10);
+/// The same for one that is changing its tables.
+const CHANGING: Duration = Duration::from_secs(15 * 60);
 /// Servers named one by one, before they are only counted.
 const NAMED: usize = 5;
 
@@ -63,7 +70,7 @@ impl Server {
     fn why(&self, r: &Wanted) -> Option<String> {
         Some(match self.stays.as_deref().filter(|_| self.newest.is_some_and(|n| n >= r.seq))? {
             "update" => "its shadow is too old for it, `shadow hub server ls` says how to update it".into(),
-            "tables" => "its tables couldn't be changed, its log says why".into(),
+            "tables" => self.because.clone().unwrap_or_else(|| NOT_CHANGED.into()),
             _ => format!("it can't open the secrets of {}, its log says why", r.env),
         })
     }
@@ -133,37 +140,67 @@ fn none(ws: &Workspace, env: &str) -> Option<String> {
     (env != DEV_ENV).then(|| format!("no server runs it yet, add one: {page}"))
 }
 
-/// Once an environment has this record: waits until its servers do as well, and says which ones do
-/// and which ones stay behind.
-pub async fn after(ws: &Workspace, r: &EnvRecord, says: Says, json: bool) {
-    // Who develops sees it in the browser, and without a version there is nothing to run.
-    if !json && r.env != DEV_ENV && r.ns.is_some() {
-        switched(ws, r, says).await.iter().for_each(|l| println!("  {l}"));
+/// Says what a command did, and then what the servers of the environment make of that: a line for
+/// each table that changes and for each server. The exit code is 1 if one of them can't go along.
+pub async fn tell(ws: &Workspace, json: bool, text: &str, mut data: Value, done: tables::Done<'_>, says: Says) -> u8 {
+    let line = |l: &str| {
+        if !json {
+            println!("  {l}");
+        }
+    };
+    if !json {
+        println!("{text}");
     }
+    let (r, got) = (done.record, done.got);
+    let of = tables::after(&*ws.store, done, CHANGING, line).await.unwrap_or_default();
+    of.lines.iter().for_each(|l| line(l));
+    // Who develops sees most changes in the browser, and without a version there is nothing to run.
+    let ask = r.ns.is_some() && (r.env != DEV_ENV || got.is_some_and(tables::change));
+    let (lines, stuck) = if ask { switched(ws, r, says).await } else { Default::default() };
+    lines.iter().for_each(|l| line(l));
+    let mut stay: Vec<Value> = stuck.iter().map(|s| json!({ "server": s.name, "on": s.ns, "why": s.why(&r.into()) })).collect();
+    let mut by_tables = stuck.iter().any(|s| s.stays.as_deref() == Some("tables"));
+    // One that a Hub knows was just named.
+    if let Some(s) = of.stays.filter(|_| !by_tables) {
+        line(&s.line(&answer()));
+        stay.push(json!({ "on": s.on, "why": s.why }));
+        by_tables = true;
+    }
+    if by_tables {
+        let back = if got.is_some_and(|e| e.kind == "rollback") { "forward" } else { "rollback" };
+        line(&format!("Once that is put right, it goes on by itself. To take the change back: shadow {back} {}", r.env));
+    }
+    if json {
+        (data["moved"], data["stays"]) = (json!(of.moved), json!(stay));
+        out(true, "", data);
+    }
+    u8::from(!stay.is_empty())
 }
 
-async fn switched(ws: &Workspace, r: &EnvRecord, says: Says) -> Vec<String> {
+/// Waits until the servers of an environment have this record: a line for those that do and for
+/// each that doesn't, and the ones that can't.
+async fn switched(ws: &Workspace, r: &EnvRecord, says: Says) -> (Vec<String>, Vec<Server>) {
     let (r, t0) = (&Wanted::from(r), Instant::now());
     loop {
-        let Some(mut all) = running(ws, &r.env).await else { return vec![] };
+        let Some(mut all) = running(ws, &r.env).await else { return Default::default() };
         if all.is_empty() {
-            return none(ws, &r.env).into_iter().collect();
+            return (none(ws, &r.env).into_iter().collect(), vec![]);
         }
         all.retain(|s| s.shared.is_some());
-        let (on, off): (Vec<_>, Vec<_>) = all.iter().partition(|s| s.is_on(r));
+        let (on, off): (Vec<_>, Vec<_>) = all.into_iter().partition(|s| s.is_on(r));
         let (stuck, late): (Vec<_>, Vec<_>) = off.into_iter().partition(|s| s.stays(r).is_some());
         if late.is_empty() || t0.elapsed() > SWITCHING {
             let mut lines: Vec<String> = said(&on, says.0, says.1).into_iter().collect();
             lines.extend(stuck.iter().map(|s| line(s, r)));
             lines.extend(said(&late, "is still getting it ready", "are still getting it ready"));
-            return lines;
+            return (lines, stuck);
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 
 /// "web1 runs it", "web1 and web2 run it", "12 servers run it".
-fn said(of: &[&Server], one: &str, more: &str) -> Option<String> {
+fn said(of: &[Server], one: &str, more: &str) -> Option<String> {
     match of {
         [] => None,
         [s] => Some(format!("{} {one}", s.name)),

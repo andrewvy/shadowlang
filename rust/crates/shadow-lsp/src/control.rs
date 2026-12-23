@@ -14,6 +14,8 @@ use shadow_deploy::env::PromoteOptions;
 use shadow_deploy::look::Look;
 use shadow_deploy::records::{Entries, Evidence};
 use shadow_deploy::review::{format_evidence, format_review};
+use shadow_deploy::tables::{self, Done};
+use shadow_deploy::util::iso_now;
 use std::sync::Arc;
 
 type Error = Box<ShadowError>;
@@ -314,8 +316,13 @@ pub async fn control(ws: &mut LspWorkspace, method: &str, p: &Value) -> R<Value>
                 ));
             }
             let opts = PromoteOptions { one_way: truthy(p, "oneWay"), held, ..Default::default() };
+            let since = iso_now();
             match ws.envs.promote(&env, &ns_hash, &me, opts).await {
-                Ok(r) => Ok(json!({ "status": "promoted", "message": r.did(&Look::default()), "text": format_evidence(&r.evidence) })),
+                Ok(r) => {
+                    let done = Done { record: &r.record, got: r.changed().then_some(&r.evidence), since: &since };
+                    let message = [vec![r.did(&Look::default())], tables::lines(&*ws.store, done).await].concat().join("; ");
+                    Ok(json!({ "status": "promoted", "message": message, "text": format_evidence(&r.evidence) }))
+                }
                 Err(e) if e.code == "blocked" => {
                     let h = js_string(e.detail.get("evidence"));
                     let o = ws
@@ -338,8 +345,15 @@ pub async fn control(ws: &mut LspWorkspace, method: &str, p: &Value) -> R<Value>
         }
         "shadow/rollback" => {
             let env = arg(p, "env");
+            let since = iso_now();
             match ws.envs.rollback(&env, None, &me, None).await {
-                Ok(r) => Ok(json!({ "status": "rolledback", "message": format!("rolled back {env} to {}", short_hash(r.ns.as_deref().unwrap_or(""))) })),
+                Ok(r) => {
+                    let got = tables::evidence(&*ws.store, &r).await?;
+                    let done = Done { record: &r, got: got.as_ref(), since: &since };
+                    let did = Look::default().done(&format!("{env} is back on {}", Look::default().version(r.ns.as_deref().unwrap_or_default())));
+                    let message = [vec![did], tables::lines(&*ws.store, done).await].concat().join("; ");
+                    Ok(json!({ "status": "rolledback", "message": message }))
+                }
                 Err(e) if e.code == "pending" => Ok(pending_result(ws, &e).await),
                 Err(e) => Err(e),
             }

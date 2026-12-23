@@ -13,6 +13,7 @@ use shadow_deploy::records::{Evidence, LeftTable};
 use shadow_deploy::review::format_evidence;
 use shadow_runtime::eval::{Runtime, RuntimeOptions};
 use shadow_runtime::handlers::CodebaseDefs;
+use shadow_runtime::tablecheck::{Did, SqlState};
 use shadow_runtime::value::Value;
 use shadow_server::{ServeOptions, Server, serve};
 use shadow_store::{MemoryStore, ObjectStore};
@@ -45,6 +46,14 @@ table links: Table<Text, Link> { from LinkV1 up linkFromV1 down linkToV1 }
 fn add(code: Text, url: Text): Bool / {Db} {
   Table.insert(links, code, Link { url: url, hits: 0, title: "new" })
 }
+"#;
+
+/// The first version, but that no two links may have the same address.
+const UNIQUE: &str = r#"
+type Plan = { rule: Text, paths: List<List<Text>> }
+fn unique(path: List<Text>): TableRule<Text, Link> { TableRule { plan: Json.from(Plan { rule: "unique", paths: [path] }), tables: [] } }
+#[unique(["url"])]
+table links: Table<Text, Link>
 "#;
 
 const DRIVERS: [&DriverModule; 1] = [&shadow_db_sqlite::DRIVER];
@@ -159,7 +168,7 @@ async fn migrate_on_swap_before_serving_and_rollback_runs_down() {
     assert_eq!(h, [("links".into(), "migrated".into(), 2), ("links".into(), "migrated".into(), 1), ("links".into(), "created".into(), 0)]);
     let state = read_sql_state(fx.store.as_ref(), "prod").await.unwrap().unwrap();
     assert_eq!(state.tables["links"].shape, v1["Link"]);
-    let moved = |s: &shadow_runtime::tablecheck::SqlState| s.moved.iter().map(|m| (m.rows, m.kept, m.restored)).collect::<Vec<_>>();
+    let moved = |s: &SqlState| s.moved.iter().map(|m| (m.rows, m.kept, m.restored)).collect::<Vec<_>>();
     assert_eq!((state.version.as_deref(), moved(&state)), (Some(h1.as_str()), vec![(2, 1, 0)]), "it says what the rollback did");
     // forward again: what the first version had no room for is back
     let ahead = fx.envs.forward_version("prod", None).await.unwrap();
@@ -194,6 +203,86 @@ async fn a_migration_that_fails_changes_nothing_and_the_server_keeps_its_version
     assert_eq!(columns(&fx.url, "links"), ["key TEXT NOT NULL", "hits INTEGER NOT NULL", "url TEXT NOT NULL"]);
     let failed = regex::Regex::new(r#"not serving .*migrating its tables failed.*row with key "bad""#).unwrap();
     assert!(logs.lock().unwrap().iter().any(|l| failed.is_match(l)), "{:?}", logs.lock().unwrap());
+    // The store may be on another machine than the rows, so it doesn't get to know which one.
+    let why = state(&fx).await.failed.unwrap().why;
+    assert_eq!(why.as_deref(), Some("table links: the migration of one of its rows failed"));
+    srv.stop().await;
+}
+
+/// What the server says in the store of the tables.
+async fn state(fx: &Fx) -> SqlState {
+    read_sql_state(fx.store.as_ref(), "prod").await.unwrap().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_store_says_what_became_of_a_versions_tables() {
+    let mut fx = setup().await;
+    let (srv, _logs, base) = start(&fx).await;
+    let c = reqwest::Client::new();
+    for code in ["a", "b", "c"] {
+        assert_eq!(text(&c, c.post(format!("{base}/links/{code}")).body("https://same")).await, "true");
+    }
+    let (h1, _) = ns(&mut fx.envs).await;
+    edit(&mut fx.envs, UNIQUE, vec![]).await;
+    let (h2, _) = ns(&mut fx.envs).await;
+    fx.envs.promote("prod", &h2, "human:morgan", PromoteOptions::default()).await.unwrap();
+    refresh(&c, &base).await;
+    let now = state(&fx).await;
+    let failed = now.failed.unwrap();
+    assert_eq!((now.version.as_ref(), &failed.version), (Some(&h1), &h2));
+    assert_eq!(failed.why.unwrap(), "table links: 3 rows have the same `url` as another row, and this version says that no two may");
+    assert_eq!(text(&c, c.post(format!("{base}/links/d")).body("https://same")).await, "true", "the version before goes on");
+
+    // Taken back, it never happened.
+    fx.envs.rollback("prod", None, "human:morgan", None).await.unwrap();
+    refresh(&c, &base).await;
+    let now = state(&fx).await;
+    assert_eq!((now.version.as_ref(), now.failed, now.did), (Some(&h1), None, vec![]));
+
+    peek(&fx.url).inspect("UPDATE links SET url = key").unwrap();
+    fx.envs.promote("prod", &h2, "human:morgan", PromoteOptions::default()).await.unwrap();
+    refresh(&c, &base).await;
+    let now = state(&fx).await;
+    let new = Did { table: "links".into(), what: "a unique index on `url` is new".into() };
+    assert_eq!((now.version.as_ref(), now.failed, now.did), (Some(&h2), None, vec![new]));
+    assert!(text(&c, c.post(format!("{base}/links/e")).body("a")).await.contains("there is already one with the same url"));
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_version_before_answers_while_tables_take_long() {
+    let mut fx = setup().await;
+    let (srv, logs, base) = start(&fx).await;
+    let c = reqwest::Client::new();
+    assert_eq!(text(&c, c.post(format!("{base}/links/a")).body("https://a")).await, "true");
+    let (h1, _) = ns(&mut fx.envs).await;
+    edit(&mut fx.envs, UNIQUE, vec![]).await;
+    let (h2, _) = ns(&mut fx.envs).await;
+    fx.envs.promote("prod", &h2, "human:morgan", PromoteOptions::default()).await.unwrap();
+    // Someone else writes to the database, for longer than a moment.
+    let mut other = peek(&fx.url);
+    other.inspect("BEGIN IMMEDIATE").unwrap();
+    let pushed = tokio::spawn({
+        let (c, base) = (c.clone(), base.clone());
+        async move { refresh(&c, &base).await }
+    });
+    let t0 = std::time::Instant::now();
+    while state(&fx).await.going.is_none() {
+        assert!(t0.elapsed().as_secs() < 8, "{:?}", logs.lock().unwrap());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let r = tokio::time::timeout(std::time::Duration::from_secs(1), c.get(format!("{base}/count")).send()).await.expect("an answer meanwhile").unwrap();
+    assert_eq!(r.headers()["x-shadow-ns"].to_str().unwrap(), short_hash(&h1));
+    assert_eq!(state(&fx).await.going.unwrap(), h2);
+    let says = format!("making the tables ready for {} takes a while, and the server stays on {} until then", short_hash(&h2), short_hash(&h1));
+    assert!(logs.lock().unwrap().iter().any(|l| l.contains(&says)), "{:?}", logs.lock().unwrap());
+
+    other.inspect("COMMIT").unwrap();
+    pushed.await.unwrap();
+    let now = state(&fx).await;
+    assert_eq!((now.version, now.going), (Some(h2.clone()), None));
+    let r = c.get(format!("{base}/count")).send().await.unwrap();
+    assert_eq!(r.headers()["x-shadow-ns"].to_str().unwrap(), short_hash(&h2));
     srv.stop().await;
 }
 

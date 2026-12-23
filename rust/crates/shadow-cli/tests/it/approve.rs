@@ -705,23 +705,32 @@ async fn a_promote_says_which_servers_are_on_it() {
     let _web2 = w.server("runtime:web2", move |r| {
         let back = r["rolledBack"].as_array().is_some_and(|b| !b.is_empty());
         let (on, why) = (if back { r } else { &had }, if r["ns"] == had["ns"] { "secrets" } else { "tables" });
-        json!({ "host": "b", "ns": on["ns"], "seq": on["seq"], "newest": r["seq"], "stays": (r["seq"] != on["seq"]).then_some(why) })
+        let more = (why == "tables").then_some("table notes: 2 rows are alike");
+        json!({ "host": "b", "ns": on["ns"], "seq": on["seq"], "newest": r["seq"], "stays": (r["seq"] != on["seq"]).then_some(why), "why": more })
     });
+    // Then the command ends with an error, for who runs it in a script.
+    let stuck = |args: &[&str]| w.run("human:morgan", args).with(1).out;
     let without = "web2 goes on without the last change to prod: it can't open the secrets of prod, its log says why";
-    assert_eq!(last(&w.ok(&["env", "set", "prod", "--grant", "Clock"])), format!("  web1 has it\n  {without}\n"));
+    assert_eq!(last(&stuck(&["env", "set", "prod", "--grant", "Clock"])), format!("  web1 has it\n  {without}\n"));
     assert_eq!(w.ok(&["env", "show", "prod"]).lines().nth(3), Some(format!("  {without}").as_str()));
     // A route starts with the next version.
     assert!(!w.ok(&["env", "set", "prod", "--route", "GET /again=home"]).contains("web1"));
     edit("two");
-    let stays = format!("web2 stays on {}: its tables couldn't be changed, its log says why", Look::default().version(&first));
-    assert_eq!(last(&w.ok(&["promote", "prod"])), format!("  web1 runs it\n  {stays}\n"));
+    let stays = format!("web2 stays on {}: table notes: 2 rows are alike", Look::default().version(&first));
+    let so = "Once that is put right, it goes on by itself. To take the change back: shadow rollback prod";
+    let said = format!("  web1 runs it\n  {stays}\n  {so}\n");
+    assert_eq!(last(&stuck(&["promote", "prod"])), said);
+    // Once more, it says what still keeps it.
+    let again = stuck(&["promote", "prod"]);
+    assert!(again.contains(" already: nothing to promote\n") && last(&again) == said, "{again}");
+    let v: Value = serde_json::from_str(&stuck(&["promote", "prod", "--json"])).unwrap();
+    assert_eq!(v["stays"], json!([{ "server": "web2", "on": first, "why": "table notes: 2 rows are alike" }]));
     assert_eq!(
         w.ok(&["env", "show", "prod"]).lines().skip(2).take(2).collect::<Vec<_>>(),
         ["  web1 runs it at http://203.0.113.7:8080", &format!("  {stays}")]
     );
     assert_eq!(last(&w.ok(&["rollback", "prod"])), "  web1 and web2 run it\n");
-    // A script gets the change alone.
     edit("three");
     let v: Value = serde_json::from_str(&w.ok(&["promote", "prod", "--json"])).unwrap();
-    assert!(v["record"]["ns"].is_string());
+    assert!(v["record"]["ns"].is_string() && v["stays"] == json!([]), "{v}");
 }

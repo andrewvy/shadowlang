@@ -18,8 +18,9 @@ use shadow_deploy::propose;
 use shadow_deploy::records::{Approval, EnvRecord, PendingRequest, record_hash_is};
 use shadow_deploy::renew;
 use shadow_deploy::requests::{self, Request};
+use shadow_deploy::tables::{self, Done};
 use shadow_deploy::trust::{SignedEntry, Trust, trust_seq_key};
-use shadow_deploy::util::handle;
+use shadow_deploy::util::{handle, iso_now};
 use shadow_deploy::waiting::brief;
 use shadow_store::StoreError;
 use std::cell::RefCell;
@@ -512,6 +513,7 @@ pub async fn on_the_page(ws: &mut Workspace, a: &Args, json: bool, about: &About
         }
         point(ws, a, &trust, &[], Some(&link), "");
     };
+    let since = iso_now();
     // Whether it was done as well, by the page.
     let approved = async |_: &mut Workspace| Ok(None);
     let mut switched = None;
@@ -554,12 +556,14 @@ pub async fn on_the_page(ws: &mut Workspace, a: &Args, json: bool, about: &About
     };
     match done {
         Ok(text) => {
-            out(json, &text, json!({ "url": link, "approved": true }));
+            let data = json!({ "url": link, "approved": true });
             if let Some((env, says)) = switched
                 && let Some((r, _)) = ws.envs.get(env).await?
             {
-                servers::after(ws, &r, says, json).await;
+                let got = if says == servers::RUNS { tables::evidence(&*ws.store, &r).await.unwrap_or_default() } else { None };
+                return Ok(servers::tell(ws, json, &text, data, Done { record: &r, got: got.as_ref(), since: &since }, says).await);
             }
+            out(json, &text, data);
             Ok(0)
         }
         Err(Settled::Rejected(e)) => refused(*e, json),

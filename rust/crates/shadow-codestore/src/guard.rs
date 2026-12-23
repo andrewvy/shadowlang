@@ -22,7 +22,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 use shadow_codebase::Codebase;
 use shadow_core::error::ShadowError;
-use shadow_core::hash::{canonical, hash_of, short_hash};
+use shadow_core::hash::{canonical, hash_of, hashes_to, short_hash};
 use shadow_core::{StoredObject, check_object};
 use shadow_deploy::comments::{self, About, Verdict};
 use shadow_deploy::env::{NextView, approval_needed_for, known_record, known_request, verify_record_sig};
@@ -52,6 +52,13 @@ fn guard(m: impl Into<String>) -> StoreError {
 pub struct HighWater {
     pub seq: i64,
     pub hash: String,
+}
+
+impl HighWater {
+    /// Whether this record is from before it, or another one with its number.
+    fn is_past(&self, rec: &EnvRecord) -> bool {
+        rec.seq < self.seq || (rec.seq == self.seq && !record_hash_is(&self.hash, rec))
+    }
 }
 
 /// The hash a high-water mark holds once the environment was deleted through the hub: no
@@ -118,6 +125,24 @@ const FREE_PREFIXES: [&str; 6] = ["refs/ns/", "refs/docs/", "testcache/", "docre
 /// Prefixes under which a body only has to hash to its key, and what to call what is there.
 const ADDRESSED: [(&str, &str); 5] =
     [("defs/", "definitions"), ("bundles/", "bundles"), ("ns/", "namespaces"), ("patches/", "patches"), ("evidence/", "evidence")];
+
+/// The trust log in the store has every entry that this hub knew of before it read it.
+fn check_seen(entries: &[&Value], known: &[String]) -> R<()> {
+    for (i, k) in known.iter().enumerate() {
+        if !entries.get(i).is_some_and(|e| hashes_to(k, e)) {
+            return Err(guard(if i >= entries.len() {
+                format!(
+                    "the trust log was rolled back outside the hub: it ends at entry {}, but this hub has seen entry {}. Restore trust/{i:06} from a backup",
+                    entries.len() as i64 - 1,
+                    known.len() - 1
+                )
+            } else {
+                format!("trust entry {i} was replaced outside the hub; refusing the store's trust log")
+            }));
+        }
+    }
+    Ok(())
+}
 
 pub struct GuardedStore {
     pub inner: Arc<dyn ObjectStore>,
@@ -245,9 +270,10 @@ impl GuardedStore {
         self.opts.now.as_ref().map(|f| f()).unwrap_or_else(now_ms)
     }
 
-    fn note_trust(&self, t: &Trust) -> R<()> {
+    /// `known` is what this hub had seen of the trust log before it read this one.
+    fn note_trust(&self, t: &Trust, known: &[String]) -> R<()> {
         let entries: Vec<&Value> = t.log.iter().map(|se| &se.entry).collect();
-        self.check_seen(&entries)?;
+        check_seen(&entries, known)?;
         let grew = {
             let mut seen = self.shared.seen.lock().unwrap();
             if entries.len() > seen.len() {
@@ -279,32 +305,28 @@ impl GuardedStore {
         self.save_state();
     }
 
-    fn check_seen(&self, entries: &[&Value]) -> R<()> {
-        let hashes = entries;
-        let known = self.shared.seen.lock().unwrap().clone();
-        for (i, k) in known.iter().enumerate() {
-            if !entries.get(i).is_some_and(|e| shadow_core::hash::hashes_to(k, e)) {
-                return Err(guard(if i >= hashes.len() {
-                    format!(
-                        "the trust log was rolled back outside the hub: it ends at entry {}, but this hub has seen entry {}. Restore trust/{i:06} from a backup",
-                        hashes.len() as i64 - 1,
-                        known.len() - 1
-                    )
-                } else {
-                    format!("trust entry {i} was replaced outside the hub; refusing the store's trust log")
-                }));
-            }
-        }
-        Ok(())
+    // What the store holds is read against what this hub knew before it began to: more can be written
+    // while the answer is on its way.
+
+    /// The hashes of the trust entries that this hub knows of.
+    fn seen(&self) -> Vec<String> {
+        self.shared.seen.lock().unwrap().clone()
+    }
+
+    /// The newest record of an environment that this hub knows of.
+    fn high(&self, env: &str) -> Option<HighWater> {
+        self.shared.high.lock().unwrap().get(env).cloned()
     }
 
     fn note_high(&self, env: &str, rec: &EnvRecord) {
+        self.note(env, rec, |cur| cur.is_none_or(|cur| cur.seq <= rec.seq || cur.hash == DELETED));
+    }
+
+    /// Notes a record as the newest of its environment, if that goes with the one noted now.
+    fn note(&self, env: &str, rec: &EnvRecord, goes: impl FnOnce(Option<&HighWater>) -> bool) {
         {
             let mut high = self.shared.high.lock().unwrap();
-            if let Some(cur) = high.get(env)
-                && cur.seq > rec.seq
-                && cur.hash != DELETED
-            {
+            if !goes(high.get(env)) {
                 return;
             }
             high.insert(env.into(), HighWater { seq: rec.seq, hash: record_hash(rec) });
@@ -367,8 +389,9 @@ impl GuardedStore {
             return Err(guard(format!("{env} is strict: the trust log names it, so it can't be deleted. Make it relaxed there first")));
         }
         let key = format!("refs/env/{env}");
+        let known = self.high(env);
         let Some(cur) = self.inner.get(&key).await? else { return Ok(false) };
-        self.check_read(env, &cur.body)?;
+        self.check_read(env, &cur.body, known)?;
         let seq = serde_json::from_str::<EnvRecord>(&cur.body).map(|r| r.seq).unwrap_or(0);
         let ok = self.inner.delete(&key).await?;
         {
@@ -384,7 +407,8 @@ impl GuardedStore {
     }
 
     /// A pointer read back must be one this hub signed, and never older than the newest it has seen.
-    fn check_read(&self, env: &str, body: &str) -> R<()> {
+    /// `known` is that one as of before the read.
+    fn check_read(&self, env: &str, body: &str, known: Option<HighWater>) -> R<()> {
         let Some(hub) = self.hub() else { return Ok(()) };
         let v: Value = serde_json::from_str(body).map_err(|_| guard(format!("the pointer for {env} is not a record")))?;
         let outside = format!("the pointer for {env} was changed outside the hub");
@@ -396,14 +420,15 @@ impl GuardedStore {
             return Err(guard(format!("{outside}: {why}. Restore it from a backup, or promote again through the hub")));
         }
         let rec: EnvRecord = serde_json::from_value(v).map_err(|_| guard(format!("the pointer for {env} is not a record")))?;
-        let h = self.shared.high.lock().unwrap().get(env).cloned();
-        if let Some(h) = &h
-            && (rec.seq < h.seq || (rec.seq == h.seq && !record_hash_is(&h.hash, &rec)))
+        // Another record, or the first one after a delete, can have been written since.
+        if let Some(h) = self.high(env).filter(|h| h.is_past(&rec))
+            && known.as_ref().is_some_and(|known| known.is_past(&rec))
         {
             return Err(guard(format!("{outside}: it holds record {}, older than record {}, which this hub wrote (a replayed record)", rec.seq, h.seq)));
         }
-        if h.is_none_or(|h| rec.seq > h.seq) {
-            self.note_high(env, &rec);
+        if known.as_ref().is_none_or(|known| rec.seq > known.seq) {
+            // Unless this hub wrote or deleted one since: then the one read can be gone for good.
+            self.note(env, &rec, |cur| cur == known.as_ref());
         }
         Ok(())
     }
@@ -483,6 +508,8 @@ impl GuardedStore {
     }
 
     pub async fn put_if_match_as(&self, key: &str, body: &str, etag: Option<&str>, r#as: Option<&str>) -> R<Option<String>> {
+        let env = key.strip_prefix("refs/env/");
+        let known = env.and_then(|env| self.high(env));
         // Create-only needs no read: if something is there, the store's own compare-and-swap refuses.
         let cur = match etag {
             None => None,
@@ -491,21 +518,19 @@ impl GuardedStore {
         if cur.as_ref().map(|c| c.etag.as_str()) != etag {
             return Ok(None);
         }
-        if let Some(c) = &cur
-            && let Some(env) = key.strip_prefix("refs/env/")
-        {
-            self.check_read(env, &c.body)?;
+        if let (Some(c), Some(env)) = (&cur, env) {
+            self.check_read(env, &c.body, known)?;
         }
         self.check(key, body, cur.as_ref(), etag.is_none(), r#as).await?;
         let mut body = self.stamped(key, body.to_string(), r#as, etag.is_none())?;
-        if key.starts_with("refs/env/") {
+        if env.is_some() {
             body = self.hub_signed(&body)?;
         }
         let t = self.inner.put_if_match(key, &body, etag).await?;
         if t.is_some() {
             self.landed(key, &body);
             self.after_trust_entry(key, &body).await?;
-            if let (Some(env), Some(old)) = (key.strip_prefix("refs/env/"), &cur) {
+            if let (Some(env), Some(old)) = (env, &cur) {
                 self.after_env_record(env, &old.body, &body, r#as).await;
             }
         }
@@ -534,15 +559,11 @@ impl GuardedStore {
         {
             return Ok(cached);
         }
-        let root = self.pinned_root();
+        let (root, known) = (self.pinned_root(), self.seen());
         let t = Trust::load(self.inner.as_ref(), root.as_deref()).await.map_err(|e| guard(e.message()))?;
         match &t {
-            Some(t) => self.note_trust(t)?,
-            None => {
-                if !self.shared.seen.lock().unwrap().is_empty() {
-                    self.check_seen(&[])?;
-                }
-            }
+            Some(t) => self.note_trust(t, &known)?,
+            None => check_seen(&[], &known)?,
         }
         let t = t.map(Arc::new);
         *self.trust_cache.lock().unwrap() = t.clone();
@@ -1016,27 +1037,27 @@ mod erased {
 #[async_trait]
 impl ObjectStore for GuardedStore {
     async fn get(&self, key: &str) -> R<Option<StoredObject>> {
+        let (env, entry) = (key.strip_prefix("refs/env/"), parse_trust_key(key));
+        let known = env.and_then(|env| self.high(env));
+        let seen = entry.map(|_| self.seen()).unwrap_or_default();
         let o = self.inner.get(key).await?;
-        if let (Some(o), Some(env)) = (&o, key.strip_prefix("refs/env/")) {
-            self.check_read(env, &o.body)?;
+        if let (Some(o), Some(env)) = (&o, env) {
+            self.check_read(env, &o.body, known)?;
         }
-        if let Some(seq) = parse_trust_key(key) {
-            let seen = self.shared.seen.lock().unwrap().clone();
-            if (seq as usize) < seen.len() {
-                // Everyone who reads the trust log through the hub gets the log the hub has seen, or an error.
-                let entry = o.as_ref().and_then(|o| serde_json::from_str::<Value>(&o.body).ok()).map(|v| v["entry"].clone());
-                if !entry.as_ref().is_some_and(|e| shadow_core::hash::hashes_to(&seen[seq as usize], e)) {
-                    // Only the length and this entry matter to check_seen's message: earlier entries
-                    // were seen already, so stand in for them with values that hash to what was seen.
-                    return Err(guard(match entry {
-                        None => format!(
-                            "the trust log was rolled back outside the hub: it ends at entry {}, but this hub has seen entry {}. Restore trust/{seq:06} from a backup",
-                            seq - 1,
-                            seen.len() - 1
-                        ),
-                        Some(_) => format!("trust entry {seq} was replaced outside the hub; refusing the store's trust log"),
-                    }));
-                }
+        // Everyone who reads the trust log through the hub gets the log the hub has seen, or an error.
+        if let Some(seq) = entry
+            && let Some(was) = seen.get(seq as usize)
+        {
+            let entry = o.as_ref().and_then(|o| serde_json::from_str::<Value>(&o.body).ok()).map(|v| v["entry"].clone());
+            if !entry.as_ref().is_some_and(|e| hashes_to(was, e)) {
+                return Err(guard(match entry {
+                    None => format!(
+                        "the trust log was rolled back outside the hub: it ends at entry {}, but this hub has seen entry {}. Restore trust/{seq:06} from a backup",
+                        seq - 1,
+                        seen.len() - 1
+                    ),
+                    Some(_) => format!("trust entry {seq} was replaced outside the hub; refusing the store's trust log"),
+                }));
             }
         }
         Ok(o)

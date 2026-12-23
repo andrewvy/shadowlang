@@ -22,6 +22,8 @@ use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_deploy::look::Look;
 use shadow_deploy::requests;
 use shadow_deploy::review::format_evidence;
+use shadow_deploy::tables::{self, Done};
+use shadow_deploy::util::iso_now;
 use shadow_deploy::waiting::Waiting;
 use shadow_lang::diagnostics::{RenderOpts, diagnostic_json, explain, explain_index, render_all, render_warnings};
 use shadow_lang::lint::LintConfig;
@@ -861,23 +863,34 @@ async fn shadow_request_promotion(ws: &mut Workspace, a: &Map<String, Value>) ->
     if !grant.is_empty() && !strict {
         return Err(ToolError::Other(by_hand(&grant)));
     }
+    let since = iso_now();
     let done = match opt(a, "request") {
         Some(id) => {
             let id = comments::newest(ws.envs.cb.store.as_ref(), &About::promotion(&env, &id)).await?.id();
-            let served = |ns: &str| Look::default().done(&format!("{env} is now {}", Look::default().version(ns)));
-            ws.envs.finish(&env, &id, &who, None).await.map(|r| served(r.ns.as_deref().unwrap_or_default()))
+            match ws.envs.finish(&env, &id, &who, None).await {
+                Ok(r) => {
+                    let got = tables::evidence(ws.envs.cb.store.as_ref(), &r).await?;
+                    let on = Look::default().version(r.ns.as_deref().unwrap_or_default());
+                    Ok((Look::default().done(&format!("{env} is now {on}")), r, got))
+                }
+                Err(e) => Err(e),
+            }
         }
         None => {
             let (ns, held) = ws.envs.version_of(opt(a, "branch").as_deref().unwrap_or("main")).await?;
             let opts = PromoteOptions { one_way: truthy(a.get("oneWay")), grant, held, ..Default::default() };
-            ws.envs
-                .promote(&env, &ns, &who, opts)
-                .await
-                .map(|r| if r.changed() { format!("{}\n{}", format_evidence(&r.evidence), r.did(&Look::default())) } else { r.did(&Look::default()) })
+            ws.envs.promote(&env, &ns, &who, opts).await.map(|r| match r.changed() {
+                true => (format!("{}\n{}", format_evidence(&r.evidence), r.did(&Look::default())), r.record, Some(r.evidence)),
+                false => (r.did(&Look::default()), r.record, None),
+            })
         }
     };
     match done {
-        Ok(said) => Ok(said),
+        Ok((said, record, got)) => {
+            let done = Done { record: &record, got: got.as_ref(), since: &since };
+            let more = tables::lines(ws.envs.cb.store.as_ref(), done).await;
+            Ok([vec![said], more].concat().join("\n"))
+        }
         Err(e) if e.code == "pending" => {
             // HP-8: hand back a request a person approves on their own device. Never a command that approves.
             let request = js_string(e.detail.get("request"));
