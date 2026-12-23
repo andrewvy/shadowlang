@@ -522,6 +522,17 @@ fn with_newer_title(want: Value) -> Value {
     want
 }
 
+/// The corpus prints these functions with a type parameter `msg` that their sources don't have: it is
+/// what the bare `Html` that they give stands for.
+fn with_bare_markup(mut want: Value) -> Value {
+    for (name, code) in want.get_mut("printed").and_then(Value::as_object_mut).into_iter().flatten() {
+        if ["book.list", "book.page", "site.home", "todo.list"].contains(&name.as_str()) {
+            *code = code.as_str().unwrap().replacen("<msg>(", "(", 1).replacen("): Html<msg>", "): Html", 1).into();
+        }
+    }
+    want
+}
+
 /// A misspelt name whose closest builtin was one that is gone (`Emal.send` for `Email.send`,
 /// `Htp.fetch` for `Http.fetch`) now has no builtin close enough, so it gets the general help
 /// instead of that suggestion.
@@ -726,7 +737,7 @@ fn edits_match_the_corpus() {
         };
         let (got, want) = if source.contains("\\r") { without_cr_escapes(got, want) } else { (got, want) };
         let (got, want) = without_removed_effects(got, want);
-        let want = with_newer_title(with_named_effects(want));
+        let want = with_bare_markup(with_newer_title(with_named_effects(want)));
         // A newer builtin can be among the three closest names (`Request.id` for `xid`); it is
         // left out above, so the corpus's list may name one more.
         let want = fit_suggestions(want, &got);
