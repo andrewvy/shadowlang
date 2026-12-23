@@ -45,7 +45,7 @@ use checked::{CHECKED, read_from};
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use shadow_core::ast::{DEF_FORM, Def, ExprKind, LibDef, StoredDef, TermDef, Type};
+use shadow_core::ast::{DEF_FORM, Def, ExprKind, LibDef, StoredDef, TermDef, Type, TypeDef};
 use shadow_core::error::{DiagParts, Help, ShadowError};
 use shadow_core::hash::{current_version, split_hash, utf16_cmp};
 use shadow_core::{hash_of, nested, short_hash};
@@ -534,6 +534,10 @@ impl Codebase {
 
     pub(crate) fn term(&self, h: &str) -> Option<Arc<TermDef>> {
         self.defs.get(h)?.as_term().cloned()
+    }
+
+    pub(crate) fn type_def(&self, h: &str) -> Option<Arc<TypeDef>> {
+        if let Def::Type(td) = &**self.defs.get(h)? { Some(td.clone()) } else { None }
     }
 
     /// The function `h`, for what an error says of it. One that isn't loaded is, before the edit

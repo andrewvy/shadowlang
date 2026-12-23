@@ -20,6 +20,7 @@ use shadow_lang::attributes::{any, impl_name, split};
 use shadow_lang::core::{
     def_hash, direct_deps, library_table, map_expr, map_term_types, map_type, rules_in, spread_again, table_library, walk_expr, walk_term_types, walk_type,
 };
+use shadow_lang::fits::{Misfit, misfit, misfit_in};
 use shadow_lang::kept::{Kept, SECRET, unkept};
 use shadow_lang::lint::{Finding, LintConfig, apply_levels, lint_type};
 use shadow_lang::print::print_type;
@@ -607,6 +608,13 @@ fn moved_from(ns: &NsMap, refs: &Refs, n: &str, types: &IndexSet<String>) -> Ind
     types.iter().filter_map(moved).collect()
 }
 
+/// Why `n` can't follow the types that it names where `to` says they went: one doesn't take what
+/// it is given there.
+fn cannot_follow(refs: &Refs, n: &str, to: &IndexMap<String, String>, bad: &Misfit) -> String {
+    let called = to.iter().find(|(_, now)| **now == bad.of).and_then(|(x, _)| refs.follows(n, x, 0));
+    bad.says(called.unwrap_or(&short_hash(&bad.of)))
+}
+
 /// Types hashed again because one they mention by name moved, in dependency order.
 struct Retype<'a, 'b> {
     ns: &'a NsMap,
@@ -617,6 +625,8 @@ struct Retype<'a, 'b> {
     /// The types being hashed, outermost first.
     open: Vec<String>,
     done: HashSet<String>,
+    /// The types that no longer fit one that they name, and stay as they are.
+    stuck: Vec<Reverted>,
 }
 
 impl Retype<'_, '_> {
@@ -657,6 +667,10 @@ impl Retype<'_, '_> {
         nd.record = td.record.as_ref().map(|r| r.iter().map(|(f, t)| (f.clone(), sub_type(t, &m))).collect());
         nd.variants = td.variants.as_ref().map(|v| v.iter().map(|(c, ts)| (c.clone(), ts.iter().map(|t| sub_type(t, &m)).collect())).collect());
         nd.signal = td.signal.as_ref().map(|t| sub_type(t, &m));
+        if let Some(bad) = misfit_in(&nd, &|h| cb.type_def(h)) {
+            self.stuck.push(Reverted::data(n, &h, cannot_follow(self.refs, n, &m, &bad)));
+            return Ok(());
+        }
         let def = Def::Type(nd.into());
         let nh = def_hash(&def);
         cb.put_def(&nh, StoredDef::One { v: 1, def });
@@ -1235,17 +1249,19 @@ impl Codebase {
                 self.put_def(&h, StoredDef::One { v: 1, def });
                 batch_types.insert(d.name().to_string(), h);
             }
-            // 2. Types that mention a type whose name holds another one now are hashed again too.
+            // 2. Types that mention a type whose name holds another one now are hashed again too, where
+            // they fit it. What isn't loaded is taken to fit, so all types are.
+            self.load_shallow(ns.values().filter(|h| self.is_type_hash(h)).cloned().collect::<Vec<_>>()).await?;
             let own_types: Vec<String> =
                 ns.iter().filter(|(n, h)| self.is_type_hash(h) && !batch_types.contains_key(*n) && !self.is_pinned(&ns, n)).map(|(n, _)| n.clone()).collect();
-            let mut retype = Retype { ns: &ns, refs: &refs, written: &written, moved: batch_types.clone(), open: vec![], done: HashSet::new() };
+            let mut retype = Retype { ns: &ns, refs: &refs, written: &written, moved: batch_types.clone(), open: vec![], done: HashSet::new(), stuck: vec![] };
             for n in batch_types.keys().chain(&own_types) {
                 retype.visit(self, n).map_err(|names| {
                     let d = type_decls.iter().find(|d| names.contains(&d.name().to_string()));
                     mutual_types(d.map_or(names[0].as_str(), |d| d.name()), d.map(|d| d.pos()))
                 })?;
             }
-            let moved_types = retype.moved;
+            let (moved_types, stuck_types) = (retype.moved, retype.stuck);
             let types_moved = moved_types.iter().any(|(n, h)| ns.get(n).is_some_and(|old| old != h));
             // What each definition derived again was before.
             let mut old_hash: HashMap<String, String> =
@@ -1262,7 +1278,8 @@ impl Codebase {
 
             // 2b. Tables: declared in this patch, or stored tables whose key or row type moved.
             let mut batch_tables: IndexMap<String, Option<TableDef>> = IndexMap::new();
-            // Tables that stay on their old type: rows of the new one could not be stored.
+            // Tables that stay on their old types: what holds their rows doesn't fit the new ones, or
+            // could not be stored.
             let mut stuck_tables: Vec<Reverted> = vec![];
             for d in &table_decls {
                 batch_tables.insert(d.name().to_string(), None);
@@ -1283,8 +1300,13 @@ impl Codebase {
                 let mut nt = TableDef::clone(t);
                 nt.key = sub_type(&t.key, &m);
                 nt.row = sub_type(&t.row, &m);
-                match self.unkept_row(&nt.row).await? {
-                    Some(why) => stuck_tables.push(Reverted::table(n, h, why)),
+                let bad = [&nt.key, &nt.row].into_iter().find_map(|t| misfit(t, &|h| self.type_def(h)));
+                let why = match bad {
+                    Some(bad) => Some(cannot_follow(&refs, n, &m, &bad)),
+                    None => self.unkept_row(&nt.row).await?,
+                };
+                match why {
+                    Some(why) => stuck_tables.push(Reverted::data(n, h, why)),
                     None => _ = batch_tables.insert(n.clone(), Some(nt)),
                 }
             }
@@ -1366,6 +1388,7 @@ impl Codebase {
                 batch = e.batch;
                 written.extend(e.types);
             }
+            batch.reverted.extend(stuck_types);
             batch.reverted.extend(stuck_tables);
             let pending = &mut batch.pending;
             let mut resolved_tables: IndexMap<String, ResolvedTable> = IndexMap::new();
