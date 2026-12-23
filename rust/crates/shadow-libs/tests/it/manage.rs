@@ -1150,7 +1150,7 @@ test signsUp { signUp("a"); Table.count(users) == 1 }
 "#;
 
 /// Name the branch as `shadow lib name` does.
-async fn name(cb: &mut Codebase, lib: &str) -> Vec<String> {
+pub(crate) async fn name(cb: &mut Codebase, lib: &str) -> Vec<String> {
     cb.update_docs("main", &mut |_, base| {
         let mut m = base.clone();
         m.lib = Some(lib.into());

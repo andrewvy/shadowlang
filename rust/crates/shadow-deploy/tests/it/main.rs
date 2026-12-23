@@ -5,6 +5,7 @@
 mod again;
 mod agility;
 mod compare;
+mod confirm;
 mod data;
 mod entries;
 mod fly;

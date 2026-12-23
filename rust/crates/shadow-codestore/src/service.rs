@@ -484,7 +484,8 @@ impl ProjectService {
             Err(e) => log(&format!("could not move to the next hub key yet: {e}")),
         }
         let gstore: Arc<dyn ObjectStore> = guarded.clone();
-        let cb = Codebase::new(gstore.clone());
+        let mut cb = Codebase::new(gstore.clone());
+        cb.check_pins_with(shadow_libs::wrong_pins);
         let keys = Keyring::new(o.dir.join("service-keys"), gstore)?;
         let envs =
             Environments::new(cb, keys, EnvOptions { trust_root: cfg.trust_root.clone(), hub_key: None, remote: None, test_budget_ms: o.test_budget_ms });
@@ -576,11 +577,9 @@ impl ProjectService {
     pub(crate) fn code_reader(&self) -> R<Environments> {
         let store: Arc<dyn ObjectStore> = self.guarded.clone();
         let keys = Keyring::new(self.o.dir.join("service-keys"), store.clone())?;
-        Ok(Environments::new(
-            Codebase::new(store),
-            keys,
-            EnvOptions { trust_root: self.guarded.pinned_root(), hub_key: None, remote: None, test_budget_ms: None },
-        ))
+        let mut cb = Codebase::new(store);
+        cb.check_pins_with(shadow_libs::wrong_pins);
+        Ok(Environments::new(cb, keys, EnvOptions { trust_root: self.guarded.pinned_root(), hub_key: None, remote: None, test_budget_ms: None }))
     }
 
     pub fn setup_token(&self) -> Option<String> {

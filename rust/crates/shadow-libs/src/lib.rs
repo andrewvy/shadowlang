@@ -5,7 +5,7 @@
 use indexmap::IndexMap;
 use regex::Regex;
 use serde_json::{Value, json};
-use shadow_codebase::{Codebase, EditRequest, EditResult, LibChange, Mismatch, NsMap, Shelf, grant_form};
+use shadow_codebase::{Codebase, EditRequest, EditResult, LibChange, Mismatch, NsMap, Shelf, grant_form, is_store_err};
 use shadow_core::ast::{Def, ExprKind, LibDef};
 use shadow_core::error::ShadowError;
 use shadow_core::hash::{canonical, hash_of, short_hash};
@@ -729,17 +729,73 @@ pub async fn performs(cb: &mut Codebase, r: &Release) -> Result<Vec<String>> {
 /// library, that this toolchain builds the same bytes), its exports and dependency pins, no
 /// tables but its own, and every definition it brings in re-checked to the same bytes.
 pub async fn verify_release(cb: &mut Codebase, h: &str, memo: &mut HashMap<String, Verified>) -> Result<Verified> {
-    read_release(cb, h, memo, true).await
+    read_release(cb, h, memo, Reading::Whole).await
 }
 
-/// A release that was verified before, when it was pinned here or published. Its definitions are
-/// not checked again: a checker that has become stricter since must not keep a codebase from
-/// moving on to the next release.
+/// A release that was verified before, when it was pinned here or published.
 pub async fn verified_before(cb: &mut Codebase, h: &str) -> Result<Verified> {
-    read_release(cb, h, &mut HashMap::new(), false).await
+    read_release(cb, h, &mut HashMap::new(), Reading::Before).await
 }
 
-fn read_release<'a>(cb: &'a mut Codebase, h: &'a str, memo: &'a mut HashMap<String, Verified>, recheck: bool) -> futures_lite::BoxFut<'a, Result<Verified>> {
+/// What is wrong with each of these pins, if anything: its release does not verify, or does not
+/// say what the pin says (`Codebase::check_pins_with`).
+pub fn wrong_pins(cb: &mut Codebase, pins: Vec<Arc<LibDef>>) -> futures_lite::BoxFut<'_, Result<Vec<Option<String>>>> {
+    Box::pin(async move {
+        let mut memo = HashMap::new();
+        let mut out = vec![];
+        for pin in &pins {
+            out.push(if pin.publisher == "toolchain" && !is_toolchain_std(&pin.release).await? {
+                Some(format!("this Shadowlang does not know that release of {}", pin.name))
+            } else {
+                match read_release(cb, &pin.release, &mut memo, Reading::Pinned).await {
+                    Ok(v) => unlike_release(pin, &v),
+                    Err(e) if is_store_err(&e) => return Err(e),
+                    Err(e) => Some(e.message()),
+                }
+            });
+        }
+        Ok(out)
+    })
+}
+
+/// What a pin says otherwise than its release, if anything.
+fn unlike_release(pin: &LibDef, v: &Verified) -> Option<String> {
+    let (r, exports) = (&v.release, v.release.exports());
+    if (pin.name.as_str(), pin.version.as_str()) != (r.name(), r.version()) {
+        return Some(format!("its release is {} {}", r.name(), r.version()));
+    }
+    if (&pin.publisher, pin.human) != (&v.publisher, v.human) {
+        return Some(format!("its release is signed by {}{}", v.publisher, if v.human { ", with a security key" } else { "" }));
+    }
+    if let Some((n, _)) = pin.exports.iter().find(|(n, h)| exports.get(*n) != Some(h)) {
+        return Some(format!("its release exports {} `{n}`", if exports.contains_key(n) { "other code as" } else { "no" }));
+    }
+    if let Some(n) = exports.keys().find(|n| !pin.exports.contains_key(*n)) {
+        return Some(format!("it leaves out `{n}`, which its release exports"));
+    }
+    for (what, says, is) in [("opaque types", &pin.sealed, &v.sealed), ("tables", &pin.tables, &v.tables)] {
+        if says.clone().unwrap_or_default() != *is {
+            return Some(format!("it does not name the {what} of its release"));
+        }
+    }
+    let missing: Vec<&str> = v.footprint.iter().filter(|e| !grant_covers(pin.allow.iter(), e)).map(String::as_str).collect();
+    (!missing.is_empty()).then(|| format!("performs effects the pin does not allow: {}", missing.join(", ")))
+}
+
+/// How much of a release is checked as it is read.
+#[derive(Clone, Copy, PartialEq)]
+enum Reading {
+    /// All of it, as before anyone uses it.
+    Whole,
+    /// Its definitions are not checked again: a checker that has become stricter since must not
+    /// keep a codebase from moving on to the next release.
+    Before,
+    /// All of it, but for whether this toolchain knows a standard library that it is built on. Its
+    /// publisher signed for that one, and its code is checked like any other.
+    Pinned,
+}
+
+fn read_release<'a>(cb: &'a mut Codebase, h: &'a str, memo: &'a mut HashMap<String, Verified>, reading: Reading) -> futures_lite::BoxFut<'a, Result<Verified>> {
     Box::pin(async move {
         if let Some(v) = memo.get(h) {
             return Ok(v.clone());
@@ -747,14 +803,14 @@ fn read_release<'a>(cb: &'a mut Codebase, h: &'a str, memo: &'a mut HashMap<Stri
         let signed = load_release(cb.store.as_ref(), h).await?;
         let r = Release(signed["release"].clone());
         let human = check_signed(&signed)?;
-        read_record(cb, h, r, human, memo, recheck).await
+        read_record(cb, h, r, human, memo, reading).await
     })
 }
 
 /// Verify a release that nobody has signed yet, as verify_release would once someone has.
 pub async fn verify_unsigned(cb: &mut Codebase, release: &Value) -> Result<Verified> {
     let r = Release(release.clone());
-    read_record(cb, &r.hash(), r, false, &mut HashMap::new(), true).await
+    read_record(cb, &r.hash(), r, false, &mut HashMap::new(), Reading::Whole).await
 }
 
 fn read_record<'a>(
@@ -763,11 +819,12 @@ fn read_record<'a>(
     r: Release,
     human: bool,
     memo: &'a mut HashMap<String, Verified>,
-    recheck: bool,
+    reading: Reading,
 ) -> futures_lite::BoxFut<'a, Result<Verified>> {
     Box::pin(async move {
+        let recheck = reading != Reading::Before;
         let who = format!("{} {}", r.name(), r.version());
-        if r.is_toolchain() && !is_toolchain_std(h).await? {
+        if r.is_toolchain() && reading != Reading::Pinned && !is_toolchain_std(h).await? {
             let std = std_release().await?;
             return Err(lib_error(
                 "S0902",
@@ -803,7 +860,7 @@ fn read_record<'a>(
             if &pin.release != drel || &pin.name != dname || &pin.version != dver {
                 return Err(lib_error("S0903", format!("{who}: its pin `{alias}` does not match its record"), &[], &[]));
             }
-            let v = read_release(cb, drel, memo, recheck).await?;
+            let v = read_release(cb, drel, memo, reading).await?;
             if (v.release.name(), v.release.version()) != (dname, dver) {
                 let is = format!("{who}: its pin `{alias}` says {dname} {dver}, but is {} {}", v.release.name(), v.release.version());
                 return Err(lib_error("S0903", is, &["do not install it"], &[]));
@@ -872,6 +929,8 @@ fn read_record<'a>(
                 Mismatch::Left { .. } => "left",
                 Mismatch::Refused(_) => "refused",
                 Mismatch::Moved => "moved",
+                Mismatch::OldHash => "old hash",
+                Mismatch::Skipped => "skipped",
             };
             refused.detail.insert("how".into(), json!(how));
             return Err(refused);

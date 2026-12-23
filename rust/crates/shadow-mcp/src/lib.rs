@@ -99,7 +99,8 @@ pub fn open_at(root: PathBuf, identity: Option<&str>, store: Option<&str>, token
             (shadow_store::packed::packed(h.clone()), Some(h))
         }
     };
-    let cb = shadow_codebase::Codebase::new(store.clone());
+    let mut cb = shadow_codebase::Codebase::new(store.clone());
+    cb.check_pins_with(shadow_libs::wrong_pins);
     let keys = Keyring::new(root.join("keys"), store)?;
     let identity = identity.map(str::to_string).or_else(|| env_var("SHADOW_AS")).or_else(|| cfg("identity")).unwrap_or_else(|| "human:local".into());
     // Behind a Hub, environment changes are one call each, made next to the bucket.
