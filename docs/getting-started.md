@@ -1851,7 +1851,23 @@ The three functions have the shape that a live view's have, with the same messag
 - **Lists stay quick.** What a part of the view reads tells when to draw it again, and a row whose data is the same isn't drawn again. Rows are the same as long as `update` leaves them alone, so give `List.map` the model's own list where you can, and a list made anew for each view (such as `std.List.indexed(m.rows)`) only where it is short.
 - **An error** in `update` or `view`, such as a division by 0, leaves the last page and its model, and says so below. There is no limit on steps in a browser: a loop that never ends hangs the page.
 
-**What runs there.** Records, types, `match`, generics, traits, `?`, regular `Text`, `List`, `Option`, `Json` and `Int` functions, and what `std` and libraries make of them. Effects, `Bytes`, hashes, a type's own `Eq` inside another comparison and a `catch` around a function that was passed in don't. Nor do `live-src` and the other attributes that load or change a part of a page: the island changes its part itself. `shadow promote` makes the script of every island and refuses the ones it can't make, with the reason: `an island: this can't run in a browser: ...`. A script of its own is about 8 KB compressed for a small island, kept by the browser for good.
+**Work in the background.** An island can hand long work to a WebAssembly module, its *engine*, and be told what comes of it. Declare the file as an asset, and let the view say what to ask:
+
+```shadow
+asset solver = "solver.wasm"
+
+<div live-engine={solver} live-ask={m.question} on:answer={Solved} on:broken={Failed}></div>
+```
+
+When `live-ask` changes, the engine gets the new text, and its answer comes as a message with a `Text`. An answer to an older question is dropped, so the last one asked is the last one told. `on:broken` says why there is none: the next question starts the engine anew. All elements with the same asset share one engine, which keeps its memory for as long as one of them is on the page. It runs in a worker beside the page and reaches nothing but a clock and random numbers. The module exports `memory`, `room(size)` for where to write a question in UTF-8, `ask(at, size)` for the size of the answer and `answer()` for where that is; it can be built for `wasm32-wasip1`.
+
+**A page of its own.** `<iframe title="Preview" live-page={m.html} on:visit={Visited}></iframe>` shows HTML that the island made. That page is shut off from yours: its scripts don't run, and it loads nothing. When the reader follows a link or sends a form in it, `on:visit` gets JSON with `method`, `url` and `body`, and the island decides what to show next.
+
+**The address.** `on:address={Opened}` on any element gets what the page's address holds after `#`, as the browser writes it, when the island starts and when it changes. A link such as `<a href={"#" ++ m.name}>` sets it. Browsers don't send that part to a server, so what a reader shares this way stays between them and whoever has the link.
+
+These three do nothing in a live view.
+
+**What runs there.** Records, types, `match`, generics, traits, `?`, regular `Text`, `List`, `Option`, `Json` and `Int` functions, and what `std` and libraries make of them. Effects, `Bytes`, hashes, a type's own `Eq` inside another comparison and a `catch` around a function that was passed in don't. Nor do `live-src` and the other attributes that load or change a part of a page: the island changes its part itself. `live-copy` works as elsewhere. `shadow promote` makes the script of every island and refuses the ones it can't make, with the reason: `an island: this can't run in a browser: ...`. A script of its own is about 8 KB compressed for a small island, kept by the browser for good.
 
 **Testing.** The same functions run on the server, so `shadow test` tests them like any other.
 

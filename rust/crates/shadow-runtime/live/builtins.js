@@ -124,6 +124,48 @@ const showList = show => xs => "[" + xs.map(x => show(x)).join(", ") + "]";
 const showOption = show => x => x == null ? "None" : "Some(" + show(un(x)) + ")";
 const showFields = (name, fields) => x => name + " { " + fields.map(([k, show]) => k + ": " + show(x[k])).join(", ") + " }";
 const showTag = tags => x => { const shows = tags.find(t => t[0] === x.$)[1]; return x.$ + (shows.length ? "(" + shows.map((show, i) => show(x.a[i])).join(", ") + ")" : ""); };
+// JSON read as a value: `read..` gives it back, or throws what is wrong and where.
+const Misread = class { constructor(says) { this.at = ""; this.says = says; } };
+const misread = e => { if (e instanceof Misread) return (e.at && e.at.replace(/^\./, "") + ": ") + e.says; throw e; };
+const readAt = (read, j, at) => { try { return read(j); } catch (e) { if (e instanceof Misread) e.at = at + e.at; throw e; } };
+const found = j => {
+  if (j === null || typeof j == "object") return j ? Array.isArray(j) ? "a list" : "an object" : "null";
+  const t = Json_encode(j);
+  return Text_length(t) > 40 ? Text_substring(t, 0, 40) + "..." : t;
+};
+const expected = (what, j) => { throw new Misread("expected " + what + ", found " + found(j)); };
+const readText = j => typeof j == "string" ? j : expected("Text", j);
+const readBool = j => typeof j == "boolean" ? j : expected("Bool", j);
+const readUnit = j => j === null ? void 0 : expected("null", j);
+const readInt = j => {
+  if (typeof j != "number" && typeof j != "bigint") expected("Int", j);
+  if (Json_int(j) !== null) return j;
+  if (typeof j == "bigint" || Number.isInteger(j)) throw new Misread("expected Int, found a number too big for Int");
+  expected("Int (a whole number)", j);
+};
+const readList = read => j => Array.isArray(j) ? j.map((x, i) => readAt(read, x, "[" + i + "]")) : expected("a list", j);
+const readOption = read => j => j === null ? null : some(read(j));
+const readFields = (name, fields) => j => {
+  if (!isObject(j)) expected("an object (" + name.replace(/~\d+$/, "") + ")", j);
+  return Object.fromEntries(fields.map(([k, read, word]) => [k, readAt(x => {
+    if (Object.hasOwn(j, k)) return read(x);
+    if (word) throw new Misread("missing (expected " + word + ")");
+    return null;
+  }, j[k], "." + k)]));
+};
+const readTag = tags => j => {
+  const bare = typeof j == "string", name = bare ? j : isObject(j) && Object.hasOwn(j, "tag") ? j.tag : 0, it = tags.find(t => t[0] === name);
+  if (!it) expected("one of " + tags.map(([k, reads]) => reads.length ? '{"tag": ' + JSON.stringify(k) + ", ...}" : JSON.stringify(k)).join(", "), j);
+  const reads = it[1], xs = (!bare && Object.hasOwn(j, "values") ? j.values : null) ?? [], n = reads.length;
+  if (!Array.isArray(xs)) readAt(x => expected("a list", x), xs, ".values");
+  if (xs.length !== n) throw new Misread(name + " takes " + n + " value" + (n === 1 ? "" : "s") + ", found " + xs.length);
+  return tag(name, ...reads.map((read, i) => readAt(read, xs[i], ".values[" + i + "]")));
+};
+// By an impl of the type's own. Its messages, and those of a part that is given, name the place from there.
+const readOwn = read => j => { const r = read(j); if (r.$ === "Err") throw new Misread(r.a[0]); return r.a[0]; };
+const readPart = read => readOwn(reading(read));
+const reading = read => j => { try { return tag("Ok", read(j)); } catch (e) { return tag("Err", misread(e)); } };
+const decode = read => j => { const r = reading(read)(j); return r.$ === "Ok" ? r : tag("Err", { code: "bad_request", message: r.a[0], status: 400 }); };
 // A form's fields, as a record has them.
 const form = fields => got => {
   if (!isObject(got)) return tag("Err", "the form sent no fields");
@@ -170,7 +212,17 @@ const reread = t => {
   };
   return next();
 };
-const Json_parse = t => { try { const j = JSON.parse(t); return some(/\d{16}|[eE]\+?\d{3}/.test(t) ? reread(t) : j); } catch { return null; } };
+// What the interpreter refuses as well: half of a character (`"\\ud83d"`), and more than 127 levels.
+const refused = t => {
+  let deep = 0;
+  for (const [x] of t.matchAll(/"(?:[^"\\]|\\.)*"|[[{\]}]/g)) {
+    if (x === "[" || x === "{") { if (++deep > 127) return true; }
+    else if (x === "]" || x === "}") deep--;
+    else if (/\\u[dD][89a-fA-F]/.test(x) && !JSON.parse(x).isWellFormed()) return true;
+  }
+  return false;
+};
+const Json_parse = t => { try { const j = JSON.parse(t); return refused(t) ? null : some(/\d{16}|[eE]\+?\d{3}/.test(t) ? reread(t) : j); } catch { return null; } };
 const Json_encode = j => {
   try { return JSON.stringify(j); } catch { }
   return typeof j == "bigint" ? String(j) : Array.isArray(j) ? "[" + j.map(Json_encode).join() + "]" : "{" + Object.entries(j).map(([k, x]) => JSON.stringify(k) + ":" + Json_encode(x)).join() + "}";

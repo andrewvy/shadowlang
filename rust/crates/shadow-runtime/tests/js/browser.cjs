@@ -53,7 +53,18 @@ const open = async chrome => {
     const mouse = async (q, modifiers = 0) => { const at = await run(q => { const n = document.querySelector(q); n.scrollIntoViewIfNeeded(); const b = n.getClientRects()[0]; return [b.x + b.width / 2, b.y + b.height / 2]; }, q); for (const type of ["mousePressed", "mouseReleased"]) await to("Input.dispatchMouseEvent", { type, x: at[0], y: at[1], button: "left", clickCount: 1, modifiers }); };
     const codes = { Enter: 13, Escape: 27, ArrowUp: 38, ArrowDown: 40 };
     const key = async (key, modifiers = 0) => { const k = { key, modifiers, windowsVirtualKeyCode: codes[key] ?? key.toUpperCase().charCodeAt(0) }; await to("Input.dispatchKeyEvent", { type: "keyDown", ...k, ...(key.length === 1 && !modifiers ? { text: key } : {}) }); await to("Input.dispatchKeyEvent", { type: "keyUp", ...k }); };
-    return { errors, run, click: mouse, key, type: async t => { for (const c of t) await key(c); }, look: () => run(look), files: async (q, files) => { const { result } = await to("Runtime.evaluate", { expression: `document.querySelector(${JSON.stringify(q)})` }); await to("DOM.setFileInputFiles", { objectId: result.objectId, files }); },
+    // A frame with an origin of its own is a target of its own, or shares this one's process.
+    const frame = async q => { const { result } = await to("Runtime.evaluate", { expression: `document.querySelector(${JSON.stringify(q)})` }); return (await to("DOM.describeNode", { objectId: result.objectId })).node.frameId; };
+    const within = async (id, f, ...args) => {
+      const expression = `(${f})(...${JSON.stringify(args)})`;
+      const own = (await send("Target.getTargets", { filter: [{}] })).targetInfos.find(t => t.targetId === id);
+      const at = own ? (await send("Target.attachToTarget", { targetId: id, flatten: true })).sessionId : sessionId;
+      const more = own ? {} : { contextId: (await send("Page.createIsolatedWorld", { frameId: id }, sessionId)).executionContextId };
+      const r = await send("Runtime.evaluate", { expression, returnByValue: true, userGesture: true, ...more }, at);
+      if (r.exceptionDetails) throw Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
+      return r.result.value;
+    };
+    return { errors, run, frame, within, click: mouse, key, type: async t => { for (const c of t) await key(c); }, look: () => run(look), files: async (q, files) => { const { result } = await to("Runtime.evaluate", { expression: `document.querySelector(${JSON.stringify(q)})` }); await to("DOM.setFileInputFiles", { objectId: result.objectId, files }); },
       go: url => new Promise((ok, no) => { loaded = ok; to("Page.navigate", { url }).catch(no); }), close: () => send("Target.disposeBrowserContext", { browserContextId }) };
   };
   return { page, dir, close: () => new Promise(ok => { child.on("exit", () => { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); ok(); }); send("Browser.close").catch(() => { }); }) };

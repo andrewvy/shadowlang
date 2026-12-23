@@ -11,7 +11,7 @@ use bytes::Bytes;
 use shadow_core::asset::{asset_key, ext_for, read_asset_body};
 use shadow_store::ObjectStore;
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub const ASSET_PREFIX: &str = "/_shadow/a/";
 pub const DERIVED_PREFIX: &str = "/_shadow/d/";
@@ -27,9 +27,14 @@ pub fn parse_derived(path: &str) -> Option<(&str, bool)> {
 /// How many bytes of assets a server keeps in memory.
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 
+/// The largest one that it keeps.
+const LARGEST: usize = CACHE_BYTES / 4;
+
 #[derive(Default)]
 pub struct AssetCache {
-    inner: Mutex<Cache>,
+    inner: Arc<Mutex<Cache>>,
+    /// Held by the one compression that is going on.
+    packing: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -51,28 +56,57 @@ pub fn parse(path: &str) -> Option<(&str, &str)> {
     (sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())).then_some((sha, ext))
 }
 
+impl Cache {
+    fn put(&mut self, sha: &str, media: String, body: Bytes) {
+        if body.len() > LARGEST || self.by_sha.contains_key(sha) {
+            return;
+        }
+        self.bytes += body.len();
+        self.by_sha.insert(sha.to_string(), (media, body));
+        self.order.push_back(sha.to_string());
+        while self.bytes > CACHE_BYTES {
+            let Some(old) = self.order.pop_front() else { break };
+            if let Some((_, b)) = self.by_sha.remove(&old) {
+                self.bytes -= b.len();
+            }
+        }
+    }
+}
+
 impl AssetCache {
     fn get(&self, sha: &str) -> Option<(String, Bytes)> {
         self.inner.lock().unwrap().by_sha.get(sha).cloned()
     }
 
     fn put(&self, sha: &str, media: String, body: Bytes) {
-        if body.len() > CACHE_BYTES / 4 {
-            return;
+        self.inner.lock().unwrap().put(sha, media, body);
+    }
+
+    /// An answer with a WebAssembly module in the coding that the client takes, if it takes one. Modules are megabytes, so each
+    /// is compressed once and well, away from other requests, and kept. One that stays too large to keep is sent as it is.
+    pub async fn packed(&self, sha: &str, body: Bytes, coding: &'static str) -> Option<Bytes> {
+        let name = format!("{sha}.{coding}");
+        let kept = || self.get(&name).map(|(_, b)| Some(b).filter(|b| !b.is_empty()));
+        if let Some(b) = kept() {
+            return b;
         }
-        let mut c = self.inner.lock().unwrap();
-        if c.by_sha.contains_key(sha) {
-            return;
+        // Who asks meanwhile waits for it. The work goes on when the client has gone, and is kept all the same.
+        let turn = self.packing.clone().lock_owned().await;
+        if let Some(b) = kept() {
+            return b;
         }
-        c.bytes += body.len();
-        c.by_sha.insert(sha.to_string(), (media, body));
-        c.order.push_back(sha.to_string());
-        while c.bytes > CACHE_BYTES {
-            let Some(old) = c.order.pop_front() else { break };
-            if let Some((_, b)) = c.by_sha.remove(&old) {
-                c.bytes -= b.len();
-            }
-        }
+        let cache = self.inner.clone();
+        let work = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            let out = match coding {
+                "br" => crate::server::brotli(&body, 9),
+                _ => crate::server::gzip(&body),
+            };
+            let out = Some(Bytes::from(out?)).filter(|b| b.len() <= LARGEST);
+            cache.lock().unwrap().put(&name, String::new(), out.clone().unwrap_or_default());
+            out
+        });
+        work.await.ok()?
     }
 
     /// The asset `sha`: a source asset if `declared` says the loaded code names it, else a file

@@ -112,6 +112,7 @@ fn build<m>(parent: Node, x: Laid<m>): Placed<m> / {Page} {
       each(attrs, fn(f: Field) => Page.put(node, f.name, f.value));
       let kids = added(node, inside, None);
       if tag == "textarea" { shown(node, tag, attrs) } else { () };
+      wired(node, tag, [], attrs);
       Placed { node, is: x, kids }
     },
   }
@@ -128,8 +129,24 @@ fn adopted<m>(parent: Node, xs: List<Laid<m>>): List<Placed<m>> / {Page} {
   let fits = List.length(nodes) == List.length(xs) && std.List.all(pairs, fn(p: std.Pair<Node, Laid<m>>) => { let name = Text.lower(Page.text(p.first, "nodeName")); match p.second { Letters(_) => name == "#text", Made(tag, _, _, _) => name == tag } });
   if fits { List.map(pairs, fn(p: std.Pair<Node, Laid<m>>) => match p.second {
     Letters(t) => { if Page.text(p.first, "data") != t { Page.setText(p.first, "data", t) } else { () }; Placed { node: p.first, is: p.second, kids: [] } },
-    Made(_, _, _, inside) => Placed { node: p.first, is: p.second, kids: adopted(p.first, inside) },
+    Made(tag, attrs, _, inside) => { let kids = adopted(p.first, inside); wired(p.first, tag, [], attrs); Placed { node: p.first, is: p.second, kids } },
   }) } else { each(nodes, Page.remove); added(parent, xs, None) }
+}
+
+/// What an element has the browser do for it: ask an engine, or show a page of its own.
+fn wired(n: Node, tag: Text, was: List<Field>, now: List<Field>): Unit / {Page} {
+  let asks = fn(l: List<Field>) => match valueOf(l, "live-engine") { Some(url) => Option.map(valueOf(l, "live-ask"), fn(q: Text) => std.Pair.of(url, q)), None => None };
+  if asks(was) == asks(now) { () } else { match asks(now) { Some(q) => Page.engine(n, q.first, q.second), None => Page.engine(n, "", "") } };
+  if tag == "iframe" {
+    match valueOf(now, "live-page") {
+      Some(page) => Page.frameOf(n, page),
+      None => if Option.isSome(valueOf(was, "live-page")) {
+        // What the view says of the frame counts again, before it goes anywhere else.
+        match valueOf(now, "sandbox") { Some(s) => Page.put(n, "sandbox", s), None => Page.drop(n, "sandbox") };
+        Page.drop(n, "srcdoc")
+      } else { () },
+    }
+  } else { () }
 }
 
 /// A field shows what its attributes say, whatever the reader did with it.
@@ -153,7 +170,8 @@ fn patched<m>(p: Placed<m>, x: Laid<m>, held: List<Node>): Placed<m> / {Page} {
       let same = was == attrs;
       if same { () } else {
         each(attrs, fn(f: Field) => if valueOf(was, f.name) == Some(f.value) { () } else { Page.put(p.node, f.name, f.value) });
-        each(was, fn(f: Field) => if Option.isSome(valueOf(attrs, f.name)) { () } else { Page.drop(p.node, f.name) })
+        each(was, fn(f: Field) => if Option.isSome(valueOf(attrs, f.name)) { () } else { Page.drop(p.node, f.name) });
+        wired(p.node, tag, was, attrs)
       };
       let kids = turned(p.node, p.kids, inside, None, held);
       let free = !std.List.any(held, fn(n: Node) => Page.same(n, p.node));
@@ -291,10 +309,11 @@ fn turn<a, m>(s: Isles<a, m>, root: Node, msg: m, update: fn(a, m) -> a, view: f
 }
 
 fn happened<a, m>(s: Isles<a, m>, p: Part<a, m>, e: Event, n: Node, name: Text, update: fn(a, m) -> a, view: fn(a) -> List<Laid<m>>): Isles<a, m> / {Page} {
-  match askedFor(p.kids, within(p.root, n), name, List.contains(["focus", "blur", "mouseenter", "mouseleave"], name)) {
+  match askedFor(p.kids, within(p.root, n), name, List.contains(["focus", "blur", "mouseenter", "mouseleave", "answer", "broken", "visit"], name)) {
     None => s,
     Some(a) => {
-      if name == "submit" || name == "click" && List.contains(["a", "button"], a.tag) { Page.prevent(e) } else { () };
+      // A `type="button"` sends no form, and may open or close a popover.
+      if name == "submit" || name == "click" && (a.tag == "a" || a.tag == "button" && Page.text(a.el, "type") != "button") { Page.prevent(e) } else { () };
       let wait = Option.withDefault(Option.andThen(Page.attr(a.el, "live-debounce"), Text.toInt), 0);
       let mine = fn(w: Late<m>) => Page.same(w.root, p.root);
       if wait <= 0 && List.contains(["click", "dblclick", "change", "submit"], name) && std.List.any(s.waits, mine) {
@@ -307,7 +326,7 @@ fn happened<a, m>(s: Isles<a, m>, p: Part<a, m>, e: Event, n: Node, name: Text, 
         let said = match a.take {
           Shows => Err(""),
           Says(msg) => Ok(msg),
-          Hears(f) => Ok(f(if Text.startsWith(name, "key") { Page.key(e) } else { valueIn(a.el) })),
+          Hears(f) => Ok(f(if Text.startsWith(name, "key") { Page.key(e) } else if List.contains(["answer", "broken", "visit"], name) { Page.detail(e) } else { valueIn(a.el) })),
           Reads(f) => { let fields = Page.fields(a.el, Page.by(e)); f(Json.object(List.map(fields, fn(x: Field) => x.name), List.map(fields, fn(x: Field) => Json.from(x.value)))) },
         };
         match said {
@@ -326,6 +345,19 @@ fn happened<a, m>(s: Isles<a, m>, p: Part<a, m>, e: Event, n: Node, name: Text, 
       }
     },
   }
+}
+
+/// What `on:address` asks for in a part.
+fn hearers<m>(kids: List<Placed<m>>): List<Take<m>> {
+  List.fold(kids, [], fn(out: List<Take<m>>, p: Placed<m>) => {
+    let all = List.concat(out, hearers(p.kids));
+    match p.is { Made(_, _, ons, _) => match takeOf(ons, "address") { Some(t) => List.append(all, t), None => all }, _ => all }
+  })
+}
+
+/// A part is told what the address holds after its `#`.
+fn addressed<a, m>(s: Isles<a, m>, p: Part<a, m>, update: fn(a, m) -> a, view: fn(a) -> List<Laid<m>>): Isles<a, m> / {Page} {
+  List.fold(hearers(p.kids), s, fn(t: Isles<a, m>, take: Take<m>) => match take { Hears(f) => turn(t, p.root, f(Page.here().hash), update, view), _ => t })
 }
 
 /// A box that the reader clicked shows what the view says, and so do the others of its choice.
@@ -351,13 +383,16 @@ fn island.next<i, a, m>(read: fn(Node) -> i, init: fn(i) -> a, update: fn(a, m) 
         let kids = adopted(root, view(model));
         each(heardEvents(), fn(name: Text) => Page.listen(root, name));
         // Those that the page has dropped are forgotten.
-        Isles { parts: List.append(List.filter(s.parts, fn(p: Part<a, m>) => Page.flag(p.root, "isConnected")), Part { root, model, kids }), ..s }
+        let there = Part { root, model, kids };
+        let t = Isles { parts: List.append(List.filter(s.parts, fn(p: Part<a, m>) => Page.flag(p.root, "isConnected")), there), ..s };
+        addressed(t, there, update, view)
       },
     },
     "done" => match std.List.find(s.waits, fn(w: Late<m>) => w.id == Page.id(e)) {
       Some(w) => turn(Isles { waits: List.filter(s.waits, fn(x: Late<m>) => x.id != w.id), ..s }, w.root, w.msg, update, view),
       None => s,
     },
+    "moved" => List.fold(s.parts, s, fn(t: Isles<a, m>, p: Part<a, m>) => addressed(t, p, update, view)),
     _ => match Page.target(e) {
       None => s,
       Some(n) => match std.List.find(s.parts, fn(p: Part<a, m>) => Page.holds(p.root, n)) { Some(p) => if name == "failed" { note(p.root, "Something went wrong here."); s } else { happened(s, p, e, n, dropStart(name, "app:"), update, view) }, None => s },

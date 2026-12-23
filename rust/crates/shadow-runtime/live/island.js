@@ -39,6 +39,7 @@ const part = site => (held, make) => {
 const begin = (first, next, init, turn, view) => {
   const read = n => given(JSON.parse(n.getAttribute("input")));
   model = first();
+  addEventListener('hashchange', () => send("moved"));
   update = (s, e) => { try { return next(read, init, turn, view, s, e); } catch (y) { console.error(y); return next(read, init, turn, view, s, { ...e, name: "failed" }); } };
   for (const target of doc.currentScript.of) send("begin", { target });
 };

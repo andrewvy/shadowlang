@@ -11,6 +11,11 @@ use std::sync::Arc;
 
 const BILL: &str = include_str!("../../../../../examples/tutorial/18-islands.shd");
 
+/// An engine that is mostly nothing, so that it is worth compressing.
+fn echo() -> Vec<u8> {
+    [include_bytes!("../../../shadow-libs/tests/it/live/echo.wasm").to_vec(), [vec![0, 0x90, 0x4e, 1, b'x'], vec![0; 9998]].concat()].concat()
+}
+
 /// A page with an island that reads a hash, which a browser script can't make.
 const HASHED: &str = r#"
 fn h.init(n: Int): Int { n }
@@ -22,6 +27,8 @@ fn other.view(m: Bill): Html<BillMsg> { <b>{Json.encode(m)}</b> }
 fn more.view(m: Bill): Html<BillMsg> { <i>{Json.encode(m)}</i> }
 
 fn css(n: Int): Asset<Css> / {Derive} { Css.of("b { width: ${n}px }") }
+asset engine = "echo.wasm"
+fn asks(): Response { Response.html(200, <p live-engine={engine}></p>) }
 fn styled(): Response { Response.html(200, <link rel="stylesheet" href={Derived.of(css, 1)}/>) }
 "#;
 
@@ -33,7 +40,13 @@ async fn a_promote_makes_the_scripts_of_islands_and_the_server_has_them() {
     cb.init().await.unwrap();
     shadow_libs::add_std(&mut cb, "main", "human:local").await.unwrap();
     let mut envs = Environments::new(cb, Keyring::new(dir.path().join("keys"), store.clone()).unwrap(), EnvOptions::default());
-    let req = EditRequest { source: Some(format!("{BILL}{HASHED}")), author: "agent:a".into(), intent: "islands".into(), ..Default::default() };
+    let req = EditRequest {
+        source: Some(format!("{BILL}{HASHED}")),
+        author: "agent:a".into(),
+        intent: "islands".into(),
+        assets: vec![("echo.wasm".into(), echo())],
+        ..Default::default()
+    };
     envs.cb.edit("main", &req).await.unwrap();
     let h = envs.cb.ns_hash_of("main").await.unwrap();
     let ns = envs.cb.get_ns(&h).await.unwrap();
@@ -46,7 +59,7 @@ async fn a_promote_makes_the_scripts_of_islands_and_the_server_has_them() {
     let blocked = format!("{:?}", envs.promote("bad", &h, "human:morgan", PromoteOptions::default()).await.err());
     assert!(blocked.contains("this can't run in a browser") && blocked.contains("Hash.of"), "{blocked}");
 
-    envs.create("prod", routes(&[("GET /bill", "bill.page"), ("GET /styled", "styled")]), None, None, "human:morgan").await.unwrap();
+    envs.create("prod", routes(&[("GET /bill", "bill.page"), ("GET /styled", "styled"), ("GET /asks", "asks")]), None, None, "human:morgan").await.unwrap();
     envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
     let server_envs =
         Environments::new(Codebase::new(store.clone()), Keyring::new(dir.path().join("server-keys"), store.clone()).unwrap(), EnvOptions::default());
@@ -78,6 +91,27 @@ async fn a_promote_makes_the_scripts_of_islands_and_the_server_has_them() {
     for path in [format!("/_shadow/i/{styled}"), format!("/_shadow/d/{island}"), format!("/_shadow/i/{}", "0".repeat(64))] {
         assert_eq!(get(&path).await.status().as_u16(), 404, "{path}");
     }
+
+    // An engine is an asset, which is sent compressed. What it runs in has a policy of its own: no other page may run one.
+    let asks = get("/asks").await.text().await.unwrap();
+    let engine = key(&asks, "/_shadow/a/");
+    assert!(asks.contains(&format!("live-engine=\"/_shadow/a/{engine}.wasm\"")), "{asks}");
+    let client = reqwest::Client::new();
+    for (coding, small) in [("br", true), ("gzip", true), ("identity", false), ("br", true)] {
+        let r = client.get(format!("{base}/_shadow/a/{engine}.wasm")).header("accept-encoding", coding).send().await.unwrap();
+        assert_eq!((r.status().as_u16(), &r.headers()["content-type"]), (200, &"application/wasm".parse().unwrap()));
+        assert_eq!(r.headers().get("content-encoding").map(|v| v.to_str().unwrap()), small.then_some(coding));
+        let body = r.bytes().await.unwrap();
+        assert_eq!(body.len() < 1000, small, "{coding}: {}", body.len());
+        if !small {
+            assert_eq!(body, echo());
+        }
+    }
+    let r = get(shadow_runtime::html::ENGINE_PATH).await;
+    assert_eq!(r.headers()["content-security-policy"], "default-src 'none'; script-src 'wasm-unsafe-eval'; connect-src 'self'");
+    assert!(r.headers()["content-type"].to_str().unwrap().starts_with("text/javascript"));
+    assert!(r.text().await.unwrap().contains("onmessage"));
+    assert!(!shadow_runtime::html::csp().contains("wasm"), "a page itself runs none");
 
     // A script that promote didn't make, as after an update of the server: the server makes it from the code, whatever
     // someone else wrote into the environment's data.

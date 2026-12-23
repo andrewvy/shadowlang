@@ -69,7 +69,7 @@ const GIVEN: [(&str, &str); 13] = [
 fn version() -> &'static str {
     static VERSION: OnceLock<String> = OnceLock::new();
     VERSION.get_or_init(|| {
-        let all = STD.iter().chain([&MAKER, &RULES, &TO_JS]).chain(&DRAWING).chain(&BY_HAND);
+        let all = STD.iter().chain([&MAKER, &RULES, &TO_JS]).chain(&DRAWING).chain(&BY_HAND).chain([&crate::html::BRIDGE_JS]);
         shadow_core::asset::sha256_hex(all.map(|s| lines(s)).collect::<Vec<_>>().join("\0").as_bytes())
     })
 }
@@ -128,7 +128,7 @@ async fn checked() -> Result<Kit, String> {
         "assets": [],
         "effect": named("Page")?,
         "builtins": lines(BY_HAND[0]),
-        "page": format!("{}\n{}", lines(BY_HAND[1]), lines(BY_HAND[2])),
+        "page": format!("{}\n{}\n{}", crate::html::bridge(), lines(BY_HAND[1]), lines(BY_HAND[2])),
     });
     let J::Object(program) = program else { unreachable!() };
     Ok(Kit { defs, to_js: named("toJs")?, program })

@@ -67,6 +67,7 @@ pub fn ext_for(media: &str) -> &'static str {
         "application/json" => "json",
         "text/plain" => "txt",
         "application/pdf" => "pdf",
+        "application/wasm" => "wasm",
         _ => "bin",
     }
 }
@@ -159,6 +160,8 @@ pub fn sniff(path: &str, bytes: &[u8]) -> Result<AssetMeta, String> {
         ("Font", "font/otf".into(), None)
     } else if bytes.starts_with(b"%PDF-") {
         ("File", "application/pdf".into(), None)
+    } else if bytes.starts_with(b"\0asm") {
+        ("File", "application/wasm".into(), None)
     } else {
         match ext.as_str() {
             "css" => {

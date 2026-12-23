@@ -1,0 +1,47 @@
+/// Texts that are JSON, or nearly, read as sixteen types.
+type P = { a: Int, b: Text }
+type Q<a> = { x: a, y: Option<a> }
+type V<a> = Leaf | Node(Text, a, Bool)
+type Self = { kids: List<P>, up: Option<P> }
+type Odd = { half: Int }
+type OddIn = Got(Int) | Lost
+impl Decode<OddIn> { fn decode(j: Json): Result<OddIn, Text> { match Json.int(j) { Some(n) => Ok(Got(n)), None => Err("${Json.encode(j)}?") } } }
+type Un = { u: Unit, uu: Option<Unit>, l: List<Unit> }
+type Js = { j: Json, oj: Option<Json> }
+fn text(t: Text): Json { Option.withDefault(Json.parse(t), Json.from("no JSON")) }
+fn show<a: Encode>(r: Result<a, HttpError>): Text { match r { Ok(x) => "ok ${Json.encode(x)}", Err(e) => "${e.status} ${e.code} ${e.message}" } }
+fn all(t: Text): Text {
+  let j = text(t);
+  let a: Result<P, HttpError> = Json.decode(j);
+  let b: Result<Q<Option<Int>>, HttpError> = Json.decode(j);
+  let c: Result<V<Text>, HttpError> = Json.decode(j);
+  let d: Result<Self, HttpError> = Json.decode(j);
+  let e: Result<OddIn, HttpError> = Json.decode(j);
+  let f: Result<Un, HttpError> = Json.decode(j);
+  let g: Result<Js, HttpError> = Json.decode(j);
+  let h: Result<Text, HttpError> = Json.decode(j);
+  let i: Result<Int, HttpError> = Json.decode(j);
+  let k: Result<Bool, HttpError> = Json.decode(j);
+  let l: Result<List<Text>, HttpError> = Json.decode(j);
+  let m: Result<Q<Unit>, HttpError> = Json.decode(j);
+  let n: Result<Q<Json>, HttpError> = Json.decode(j);
+  let o: Result<Option<Option<Int>>, HttpError> = Json.decode(j);
+  let p: Result<V<Option<Unit>>, HttpError> = Json.decode(j);
+  let q: Result<Unit, HttpError> = Json.decode(j);
+  Text.join([show(a), show(b), show(c), show(d), match e { Ok(Got(n)) => "got ${n}", Ok(Lost) => "lost", Err(e) => e.message }, show(f), show(g), show(h), show(i), show(k), show(l), show(m), show(n), show(o), show(p), show(q)], " | ")
+}
+fn texts(): List<Text> {
+  [
+    "\"\\ud83d\"", "\"\\udc00x\"", "\"\\ud83d\\ud83d\"", "\"\\uD83D\\uDE00\"", "\"e\\u0301\"", "{\"a\":1,\"b\":\"e\\u0301\"}", "{\"a\\u0300\":1,\"b\":\"x\"}",
+    "{\"\\u0061\":1,\"b\":\"x\"}", "{\"a\":1,\"a\":\"x\",\"b\":\"y\"}", "{\"a\":\"x\",\"a\":1,\"b\":\"y\"}", "{\"__proto__\":{\"a\":1},\"b\":\"y\"}", "{\"a\":1,\"b\":\"y\",\"__proto__\":null}",
+    "{\"x\":null}", "{\"y\":null}", "{}", "{\"x\":1}", "{\"x\":1,\"y\":2}", "{\"x\":null,\"y\":null}", "{\"x\":{}}", "[]", "[[]]", "[null]", "null", "true", "false", "0", "-0", "-0.0", "0.0", "1e0", "1e-0", "10e-1", "0.5e1", "1e400", "-1e400", "1e-400",
+    "9223372036854775807", "9223372036854775808", "-9223372036854775808", "-9223372036854775809", "9223372036854775807.0", "9.223372036854775807e18", "9007199254740991", "9007199254740992", "9007199254740993", "9007199254740993.0", "1152921504606846976.0", "1e18", "1e19", "123e16", "4611686018427387905",
+    "\"Leaf\"", "{\"tag\":\"Leaf\"}", "{\"tag\":\"Leaf\",\"values\":[]}", "{\"tag\":\"Leaf\",\"values\":null}", "{\"tag\":\"Leaf\",\"values\":{}}", "{\"tag\":\"Leaf\",\"values\":[1]}", "\"Node\"", "{\"tag\":\"Node\"}", "{\"tag\":\"Node\",\"values\":[\"Leaf\",\"m\",\"Leaf\"]}", "{\"tag\":\"Node\",\"values\":[\"Leaf\",null,\"Leaf\"]}", "{\"tag\":\"Node\",\"values\":[\"Leaf\",\"m\"]}", "{\"tag\":\"Node\",\"values\":[\"Leaf\",\"m\",\"Leaf\",1]}", "{\"tag\":\"Node\",\"values\":[\"Leaf\",\"m\",{\"tag\":\"Node\",\"values\":[\"Leaf\",4,\"Leaf\"]}]}", "{\"tag\":\"Le\\u0061f\"}", "{\"tag\":[\"Leaf\"]}", "{\"tag\":1,\"values\":[]}", "{\"tag\":null}", "[\"Leaf\"]", "\"leaf\"", "\"Leaf \"", "\"\"", "\"toString\"", "\"__proto__\"", "\"constructor\"", "{\"tag\":\"__proto__\",\"values\":[]}", "{\"tag\":\"hasOwnProperty\"}", "{\"values\":[]}",
+    "{\"kids\":[]}", "{\"kids\":[{\"kids\":[]},{\"kids\":[{\"kids\":[],\"up\":{\"kids\":[]}}]}]}", "{\"kids\":[{\"kids\":[{\"kids\":1}]}]}", "{\"kids\":[],\"up\":{\"up\":null}}", "{\"kids\":{}}",
+    "{\"u\":null,\"l\":[null,null]}", "{\"u\":null,\"uu\":null,\"l\":[]}", "{\"u\":0,\"l\":[]}", "{\"l\":[]}", "{\"u\":null,\"l\":[0]}", "{\"u\":[],\"l\":[]}",
+    "{\"j\":null}", "{\"j\":1,\"oj\":null}", "{\"j\":{\"b\":1,\"a\":2,\"1\":3,\"0\":4}}", "{\"oj\":1}", "{\"j\":-0,\"oj\":-0.0}", "{\"j\":[1e400]}", "{\"j\":\"\\ud800\"}", "{\"j\":{\"\\ud800\":1}}", "{\"j\":{\"e\\u0301\":1,\"\\u00e9\":2}}", "{\"j\":[1.0,2.50,1e3,1E+2]}",
+    "[\"a\",\"b\"]", "[\"a\",1]", "[\"a\",null]", "[\"a\",[]]", " [ \"a\" ] ", "[\"a\",]", "[,]", "{\"a\":1,}", "'a'", "nul", "NaN", "Infinity", "01", "+1", ".5", "5.", "0x10", "\"\t\"", "\"a\nb\"", "\"\\x41\"", "\"\\u004\"", "\u{feff}1", "1 2", "[1] x", "", " ", "\u{a0}1", "1\u{2028}", "\"\u{2028}\"", "\"\\/\"", "\"\\b\\f\"", "\"\u{1f600}\"", "\"\u{0}\"",
+  ]
+}
+fn t.count(): Int { List.length(texts()) }
+fn t.run(i: Int): Text { all(Option.withDefault(List.get(texts(), i), "")) }

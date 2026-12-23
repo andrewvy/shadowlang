@@ -129,6 +129,60 @@ const Page_island = (code, of) => later((done, id) => {
 let eye = 0;
 const Page_eye = (n, on) => { eye ||= new IntersectionObserver(es => es.forEach(x => { if (x.isIntersecting) send('seen', { target: x.target }); }), { rootMargin: '1000px 0px' }); on ? eye.observe(n) : eye.unobserve(n); };
 
+// ---------- engines and frames ----------
+// WebAssembly that answers questions (engine.js), one worker for each module. It is done with an element's question before it
+// gets that element's next one, and only the newest one waits. It goes when no element on the page asks it anything.
+const engines = new Map();
+const engineOf = url => {
+  if (!/^\/_shadow\/a\/[0-9a-f]{64}\.wasm$/.test(url)) throw Error(url);
+  let g = engines.get(url);
+  if (g) return g;
+  const waits = new Map(), all = new Set();
+  let worker = null, now = null;
+  const stop = () => { worker?.terminate(); worker = now = null; };
+  const next = () => {
+    if (now || !waits.size) return;
+    const [n, question] = waits.entries().next().value;
+    waits.delete(n); now = n;
+    if (!worker) {
+      worker = new Worker('/_shadow/engine.js');
+      worker.onmessage = ({ data: { answer, broken } }) => said(broken == null ? 'app:answer' : 'app:broken', answer ?? broken);
+      worker.onerror = () => said('app:broken', 'The engine did not start');
+    }
+    worker.postMessage({ url, question });
+  };
+  // One that broke starts anew with the next question.
+  const said = (name, t) => { const n = now; now = null; if (name === 'app:broken') stop(); if (all.has(n) && !waits.has(n) && real(n).isConnected) send(name, { target: n, detail: plain(t) }); next(); };
+  const tidy = () => { for (const n of all) if (!real(n).isConnected) { all.delete(n); waits.delete(n); } if (!all.size) { stop(); gone.disconnect(); engines.delete(url); } };
+  const gone = new MutationObserver(tidy);
+  gone.observe(document, { childList: true, subtree: true });
+  engines.set(url, g = { ask: (n, question) => { all.add(n); waits.delete(n); waits.set(n, question); next(); }, leave: n => { if (all.delete(n)) { waits.delete(n); tidy(); } } });
+  return g;
+};
+// An element asks one engine at a time, and none without an address.
+const Page_engine = (n, url, question) => { for (const [u, g] of engines) if (u !== url) g.leave(n); if (url) engineOf(url).ask(n, question); };
+// A page made in the tab, in a frame that shares nothing with this one. Its own policy lets it load nothing and run one script
+// (bridge.js), which tells of the links and forms that the reader uses. Both come before all that the page holds, so nothing in
+// it can take them out.
+const frames = new WeakMap();
+const framed = html => `<!doctype html><meta http-equiv="content-security-policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:; form-action 'none'; base-uri 'none'; script-src '` + bridge[0] + `'">` + '<scr' + 'ipt>' + bridge[1] + '<\/script>' + html;
+const heardFrame = e => {
+  const f = [...doc.querySelectorAll('iframe')].find(f => f.contentWindow === e.source), { method, url, body } = e.data ?? {};
+  if (f && frames.has(f) && f.srcdoc && [method, url, body].every(x => typeof x === 'string')) send('app:visit', { target: f, detail: plain(JSON.stringify({ method, url, body })) });
+};
+const Page_frameOf = (n, html) => {
+  if (!frames.size) { frames.size = 1; addEventListener('message', heardFrame); }
+  const page = framed(html);
+  let f = frames.get(n);
+  if (!f) {
+    frames.set(n, f = {});
+    // A page that loads after this one is one that it went to by itself. This one comes back, but not without end.
+    n.addEventListener('load', () => { if (!n.srcdoc) return; if (!f.there) f.there = 1; else if (f.back++ < 3) { f.there = 0; n.srcdoc = n.srcdoc; } });
+  }
+  n.setAttribute('sandbox', 'allow-scripts allow-forms');
+  if (n.srcdoc !== page) { f.there = f.back = 0; n.srcdoc = page; }
+};
+
 // ---------- the window ----------
 const place = u => ({ href: u.href, origin: u.origin, path: u.pathname, search: u.search, hash: u.hash.slice(1) });
 const Page_here = () => place(location);
