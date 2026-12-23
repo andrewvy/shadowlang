@@ -160,14 +160,20 @@ fn answer(mut c: TcpStream, here: &str, hub: &Mutex<Hub>) {
 }
 
 impl World {
-    /// With an app in `prod` and in `staging`, each saying where it is.
-    pub async fn new() -> World {
+    /// With a project that has nothing yet.
+    pub async fn empty() -> World {
         let dir = tmp();
         let svc = serve_store(ServeStoreOptions { dir: dir.clone(), port: 0, log: Some(Log::none()), ..Default::default() }).await.unwrap();
         let (url, hub) = Hub::start(&svc.url, &dir);
         let w = World { svc, url, hub, work: tmp(), base: tmp().join("servers") };
         let session = json!({ "url": w.url, "token": SESSION, "vault": "file" }).to_string();
         std::fs::write(w.work.join("session.json"), session).unwrap();
+        w
+    }
+
+    /// With an app in `prod` and in `staging`, each saying where it is.
+    pub async fn new() -> World {
+        let w = World::empty().await;
         std::fs::create_dir(w.work.join(".shadow")).unwrap();
         std::fs::write(w.work.join(".shadow/config.json"), json!({ "store": format!("{}/p/ada/web", w.url) }).to_string()).unwrap();
         w.morgan(&["init"]);

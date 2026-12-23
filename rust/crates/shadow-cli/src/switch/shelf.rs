@@ -99,6 +99,27 @@ pub fn recover(ws: &mut Workspace) -> R<()> {
     Ok(())
 }
 
+/// Branches of the project are in another store too now: `names` has each with the name that it has
+/// there. What is noted about their files holds there, and those that were put away go along.
+pub fn go_along(ws: &mut Workspace, store: &str, names: &[(String, String)]) -> R<()> {
+    let mut shelf = Shelf::open(ws)?;
+    let named = |branch: &str| names.iter().find(|(was, _)| was == branch).map(|(_, name)| name.clone());
+    let known = names.iter().map(|(was, name)| Ok((shelf.place(was), shelf.about(was)?, name))).collect::<R<Vec<_>>>()?;
+    let old = std::mem::replace(&mut shelf.store, store.into());
+    Notes::new(&shelf.root, &old).go_along(store, &named);
+    for (was, kept, name) in known {
+        let place = shelf.place(name);
+        if was.is_dir() {
+            rename(&was, &place).map_err(io(&was))?;
+            Notes::new(&place.join(".shadow"), &old).go_along(store, &named);
+        }
+        gone(remove_file(was.with_extension("json"))).map_err(io(&was))?;
+        let from = kept.from.and_then(|(branch, put)| Some((named(&branch)?, put)));
+        shelf.note(name, Kept { from, ..kept })?;
+    }
+    Ok(())
+}
+
 impl Shelf {
     pub fn open(ws: &mut Workspace) -> R<Shelf> {
         let lock = Shelf::lock(&ws.root)?;

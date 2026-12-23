@@ -2,6 +2,7 @@
 //! and what they say that nobody has saved is never lost to it.
 
 use crate::edit_files::{fails, ok, run_in, workspace};
+use crate::join::World;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -339,4 +340,31 @@ fn a_request_offers_the_branch_that_one_is_on() {
     let v = answer(w, &["request", "open", "side", "Count", "them"]);
     assert_eq!((&v["source"], &v["title"]), (&json!("side"), &json!("Count them")));
     assert!(fails(w, &["request", "open", "sied"]).contains("sied"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_not_saved_goes_along_to_a_hub() {
+    let hub = World::empty().await;
+    let dir = project(&[("app.shd", APP), ("docs/plan.md", "# Plan\n\nSay hello.\n")]);
+    let w = dir.path();
+    ok(w, &["save", "docs/plan.md"]);
+    ok(w, &["switch", "idea"]);
+    let louder = APP.replace("Hello, ${name}!", "HELLO, ${name}!").replace("Hello, Ada!", "HELLO, Ada!");
+    write(w, "app.shd", &louder);
+    write(w, "docs/plan.md", "# Plan\n\nShout hello.\n");
+    ok(w, &["switch", "main"]);
+    let there = hub.shadow(&["hub", "use", "ada/web"]).current_dir(w).env("SHADOW_HOME", w.join(".shadow")).output().unwrap();
+    let said = String::from_utf8_lossy(&there.stderr);
+    assert!(there.status.success() && said.contains("their history and branch idea"), "{said}");
+
+    let at_home = |args: &[&str]| {
+        let o = hub.shadow(args).current_dir(w).env("SHADOW_HOME", w.join(".shadow")).output().unwrap();
+        assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).to_string()
+    };
+    assert_eq!(at_home(&["save"]), "main has all of your files already\n");
+    let said = at_home(&["switch", "idea"]);
+    let back = ["✓ You work on idea now", "  ~ app.shd, docs/plan.md", "  hello, hello.works, guide plan aren't saved to idea yet"];
+    assert_eq!(lines(&said), back);
+    assert_eq!((read(w, "app.shd"), read(w, "docs/plan.md")), (louder, "# Plan\n\nShout hello.\n".into()));
 }

@@ -4,7 +4,7 @@
 
 mod shelf;
 
-pub use shelf::{Files, recover};
+pub use shelf::{Files, go_along, recover};
 
 use crate::clone::{check_path, has_no_code, in_the_way, left_out, stayed};
 use crate::saving::{Source, assets_in, from_here, named_by, not_here, notes, project, pull_json, sources, told, write_all};

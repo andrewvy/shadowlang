@@ -64,7 +64,7 @@ impl Saved {
 pub(super) struct Note {
     v: u32,
     file: String,
-    /// The store that the branches are in: a folder that moves to a Hub starts over.
+    /// The store that the branches are in. Those of another one are other branches.
     #[serde(default)]
     store: String,
     pub(super) branches: IndexMap<String, Saved>,
@@ -158,6 +158,19 @@ impl Notes {
             all.seen.extend(seen.map(|seen| (branch.to_string(), seen)));
             self.write(&self.seen_place(), &all);
         }
+    }
+
+    /// Branches are in another store too now, each by the name that `named` gives: what is noted about
+    /// these holds there.
+    pub fn go_along(&self, store: &str, named: &dyn Fn(&str) -> Option<String>) {
+        let there = Notes { dir: self.dir.clone(), project: self.project.clone(), store: store.into() };
+        for note in self.each().collect::<Vec<_>>() {
+            let branches = note.branches.into_iter().filter_map(|(branch, saved)| Some((named(&branch)?, saved))).collect();
+            there.put(Note { store: store.into(), branches, ..note });
+        }
+        let all = self.all_seen();
+        let seen = all.seen.into_iter().filter_map(|(branch, seen)| Some((named(&branch)?, seen))).collect();
+        there.write(&there.seen_place(), &AllSeen { store: store.into(), seen, ..all });
     }
 
     /// The files that were saved to a branch.
