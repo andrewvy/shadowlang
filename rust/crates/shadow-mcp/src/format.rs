@@ -6,7 +6,11 @@ use shadow_core::short_hash;
 
 pub fn format_edit(r: &EditResult) -> String {
     if r.noop {
-        let what = if r.unchanged.is_empty() { "nothing to do".to_string() } else { format!("{} hashed to the same definition(s)", r.unchanged.join(", ")) };
+        let what = if r.unchanged.is_empty() {
+            "nothing to do".to_string()
+        } else {
+            format!("{} hashed to the same definition{}", r.unchanged.join(", "), if r.unchanged.len() == 1 { "" } else { "s" })
+        };
         return format!("no change: {what}. Nothing to redeploy.");
     }
     let rebased = r.rebased_from.as_deref().map(|h| format!("  (auto-rebased from {})", short_hash(h))).unwrap_or_default();

@@ -1945,7 +1945,7 @@ impl Environments {
 
         let holes = self.cb.reachable_holes(&roots).await?;
         if !holes.is_empty() && config.policy.block_holes {
-            blocked.push(format!("{} hole(s) reachable from entry points", holes.len()));
+            blocked.push(format!("{} reachable from entry points", count(holes.len(), "hole")));
         }
         blocked.extend(self.held_back(&opts.held, &ns, &roots).await?);
         ph.done("holes");

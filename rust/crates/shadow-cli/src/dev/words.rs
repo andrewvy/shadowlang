@@ -56,7 +56,7 @@ pub fn first(look: &Look, files: &[(String, usize)], tests: usize) -> String {
         [(label, _)] => label.clone(),
         many => count(many.len(), "file"),
     };
-    let has = count(files.iter().map(|f| f.1).sum(), "definition");
+    let has = count(files.iter().map(|f| f.1).sum::<usize>(), "definition");
     let tests = if tests == 0 { String::new() } else { format!(", {}", tested::pass(tests)) };
     format!("{} {what}  {}", look.green("✓"), look.dim(&(has + &tests)))
 }
@@ -198,8 +198,7 @@ mod tests {
         assert_eq!(said("[dev] table todos: as the app says it").as_deref(), Some("table todos: as the app says it"));
         assert_eq!(said("dev GET /x failed (error 1f2e, #0a1b): Db: no such key").as_deref(), Some("✗ GET /x  Db: no such key"));
         assert_eq!(said("dev: out of disk space").as_deref(), Some("out of disk space"));
-        for own in
-            ["dev: table todos: created", "dev: opened 2 secret(s): a, b", "dev: not serving the newest version: x", "dev / live view moved from #1 to #2"]
+        for own in ["dev: table todos: created", "dev: opened 2 secrets: a, b", "dev: not serving the newest version: x", "dev / live view moved from #1 to #2"]
         {
             assert_eq!(said(own), None, "{own}");
         }

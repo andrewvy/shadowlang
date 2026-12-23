@@ -269,6 +269,12 @@ pub fn takes(cmd: &str, flag: &str) -> bool {
     COMMON.contains(&flag) || own(cmd).is_none_or(|f| f.contains(&flag)) || gone(cmd, flag) || (cmd == "store" && takes("hub", flag))
 }
 
+/// One word for a shell.
+pub fn quoted(s: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:=@%+,".contains(c);
+    if !s.is_empty() && s.chars().all(plain) { s.into() } else { format!("'{}'", s.replace('\'', "'\\''")) }
+}
+
 /// Refuse a flag the command doesn't take, and one that is there without its value.
 pub fn check(a: &Args) -> R<()> {
     let Some(cmd) = a.pos.first().map(String::as_str).filter(|c| own(c).is_some()) else { return Ok(()) };
@@ -279,7 +285,7 @@ pub fn check(a: &Args) -> R<()> {
     // `-m` would be taken for a name or a file. What `run` and `call` pass on may look like one.
     let short = a.pos.iter().skip(1).filter(|p| !matches!(cmd, "run" | "call") && is_short(p)).map(|p| (p.clone(), &p[1..], None));
     if let Some((said, name, value)) = long.chain(short).min() {
-        let value = value.map(|v| format!(" {v}")).unwrap_or_default();
+        let value = value.map(|v| format!(" {}", quoted(v))).unwrap_or_default();
         let known = || COMMON.iter().chain(own(cmd).unwrap_or_default()).map(|f| f.to_string()).collect::<Vec<_>>();
         let mut help = vec![];
         if name == "env" && crate::USAGE.iter().any(|u| u.0 == cmd && u.1.iter().any(|x| x.contains("<env>") || x.starts_with("[env]"))) {

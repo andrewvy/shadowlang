@@ -2,6 +2,7 @@
 //! on such a machine is `shadow hub join` (joining.rs): `add` has it run there over SSH, or gives
 //! the line to run.
 
+use crate::flags::quoted;
 use crate::hubaccount::{client, enc, green, hub_api, hub_session, project_of, red, server_name};
 use crate::hublink::list;
 use crate::servers::{self, Server, Wanted};
@@ -419,12 +420,6 @@ impl Drop for Ssh {
             let _ = std::fs::remove_dir_all(dir);
         }
     }
-}
-
-/// One word for a shell.
-fn quoted(s: &str) -> String {
-    let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:=@%+,".contains(c);
-    if !s.is_empty() && s.chars().all(plain) { s.into() } else { format!("'{}'", s.replace('\'', "'\\''")) }
 }
 
 // ---------- ls and rm ----------

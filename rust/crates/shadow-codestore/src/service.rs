@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 use shadow_codebase::{Codebase, Held};
 use shadow_core::error::{DiagParts, ShadowError};
 use shadow_core::hash::{hash_of, short_hash};
+use shadow_core::text::counted;
 use shadow_deploy::comments::{self, About, Comment, Verdict};
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions, Review};
 use shadow_deploy::gc::{GcOptions, collect_garbage};
@@ -407,7 +408,9 @@ impl ProjectService {
         if o.packs {
             if leases.iter().all(|c| c.leader()) {
                 match packs.enable().await {
-                    Ok(Some(r)) => log(&format!("store is now format 2: packed {} object(s) into {}", r.objects, r.pack.as_deref().unwrap_or("no pack"))),
+                    Ok(Some(r)) => {
+                        log(&format!("store is now format 2: packed {} into {}", counted(r.objects, "object"), r.pack.as_deref().unwrap_or("no pack")))
+                    }
                     Ok(None) => {}
                     // Clients keep writing loose objects; the next start tries again.
                     Err(e) => log(&format!("could not make the store format 2, serving loose objects: {e}")),
@@ -474,7 +477,7 @@ impl ProjectService {
         // Only on the first start: later, an unsigned record can only have come from outside.
         if hub.created {
             match guarded.adopt_records().await {
-                Ok(a) if !a.is_empty() => log(&format!("signed {} existing environment record(s) with the hub key: {}", a.len(), a.join(", "))),
+                Ok(a) if !a.is_empty() => log(&format!("signed {} with the hub key: {}", counted(a.len(), "existing environment record"), a.join(", "))),
                 Ok(_) => {}
                 Err(e) => log(&format!("could not sign existing environment records yet: {e}")),
             }
@@ -482,7 +485,7 @@ impl ProjectService {
         // A move to the next key that the trust log already names (made on another machine, or
         // before a restart) takes effect now, before anything is served.
         match guarded.settle_hub_key().await {
-            Ok(a) if !a.is_empty() => log(&format!("signed {} environment record(s) with the new hub key: {}", a.len(), a.join(", "))),
+            Ok(a) if !a.is_empty() => log(&format!("signed {} with the new hub key: {}", counted(a.len(), "environment record"), a.join(", "))),
             Ok(_) => {}
             Err(e) => log(&format!("could not move to the next hub key yet: {e}")),
         }
@@ -546,8 +549,10 @@ impl ProjectService {
         if self.o.packs {
             match self.packs.repack(24 * 3_600_000).await {
                 Ok(r) if r.packs_deleted + r.loose_deleted > 0 => (self.log)(&format!(
-                    "repack: {} object(s) in one pack; deleted {} pack(s) and {} loose object(s)",
-                    r.objects, r.packs_deleted, r.loose_deleted
+                    "repack: {} in one pack; deleted {} and {}",
+                    counted(r.objects, "object"),
+                    counted(r.packs_deleted, "pack"),
+                    counted(r.loose_deleted, "loose object")
                 )),
                 Ok(_) => {}
                 Err(e) => (self.log)(&format!("repack failed: {e}")),
@@ -559,7 +564,7 @@ impl ProjectService {
                 Ok(r) => {
                     let n: usize = r.topics.iter().map(|t| t.removed).sum();
                     if n > 0 || !r.files.removed.is_empty() {
-                        (self.log)(&format!("gc {env}: removed {n} old event(s) and {} file(s)", r.files.removed.len()));
+                        (self.log)(&format!("gc {env}: removed {} and {}", counted(n, "old event"), counted(r.files.removed.len(), "file")));
                     }
                 }
                 Err(e) => (self.log)(&format!("gc {env} failed: {}", e.message())),
@@ -930,7 +935,7 @@ impl ProjectService {
             return Ok(match self.packs.accept(body.to_bytes().to_vec(), allow).await {
                 Ok(a) => {
                     if a.written > 0 {
-                        (self.log)(&format!("{who} wrote {} object(s) in pack {}", a.written, a.pack.as_deref().unwrap_or("-")));
+                        (self.log)(&format!("{who} wrote {} in pack {}", counted(a.written, "object"), a.pack.as_deref().unwrap_or("-")));
                     }
                     json_res(200, &serde_json::to_value(a).map_err(|e| err("internal", e.to_string()))?)
                 }

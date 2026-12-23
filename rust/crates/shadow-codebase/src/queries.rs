@@ -9,6 +9,7 @@ use indexmap::{IndexMap, IndexSet};
 use serde_json::{Map, json};
 use shadow_core::ast::{Def, ExprKind, StoredDef};
 use shadow_core::error::{DiagParts, Help};
+use shadow_core::text::counted;
 use shadow_core::{nested, short_hash};
 use shadow_lang::core::{by_hash, direct_deps, each_term, signal_type, walk_expr};
 use shadow_lang::lint::{LintConfig, LintEnv, LintReport, apply_levels, lint_recursion, lint_term, lint_type};
@@ -611,7 +612,7 @@ impl Codebase {
             }
         }
         if omitted > 0 {
-            out.push_str(&format!("// {omitted} more definition(s) omitted to fit the budget\n"));
+            out.push_str(&format!("// {} omitted to fit the budget\n", counted(omitted, "more definition")));
         }
         Ok(out)
     }

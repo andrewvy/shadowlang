@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 use shadow_core::ast::{Def, Expr, ExprKind, Label, Migration, StoredDef, TableDef, TermDef, Type, TypeDef};
 use shadow_core::error::{DiagParts, Help, Label as ELabel, Pos, ShadowError, Span};
 use shadow_core::hash::utf16_cmp;
+use shadow_core::text::counted;
 use shadow_core::{canonical, hash_of, short_hash};
 use shadow_lang::attributes::{any, impl_name, split};
 use shadow_lang::core::{
@@ -1396,7 +1397,7 @@ impl Codebase {
                         unresolved.iter().map(|e| format!("  - {}: {}", e.detail.get("def").and_then(|v| v.as_str()).unwrap_or(""), e.message())).collect();
                     return Err(err_with(
                         "check",
-                        format!("patch rejected: {} definition(s) failed to resolve\n{}", errors.len(), lines.join("\n")),
+                        format!("{} failed to resolve; nothing was saved\n{}", counted(errors.len(), "definition"), lines.join("\n")),
                         obj(&[("errors", Value::Array(errors))]),
                         DiagParts::default(),
                     ));
@@ -1495,7 +1496,7 @@ impl Codebase {
                     .collect();
                 return Err(err_with(
                     "check",
-                    format!("patch rejected: {} lint error(s)\n{}", report.denied.len(), lines.join("\n")),
+                    format!("{}; nothing was saved\n{}", counted(report.denied.len(), "lint error"), lines.join("\n")),
                     obj(&[("errors", Value::Array(report.denied.clone())), ("lintDenied", json!(true)), ("warnings", Value::Array(report.warnings.clone()))]),
                     DiagParts::default(),
                 ));
@@ -1517,7 +1518,7 @@ impl Codebase {
                     .collect();
                 return Err(err_with(
                     "check",
-                    format!("patch rejected: {} definition(s) failed to check\n{}", errors.len(), lines.join("\n")),
+                    format!("{} failed to check; nothing was saved\n{}", counted(errors.len(), "definition"), lines.join("\n")),
                     obj(&[("errors", Value::Array(errors))]),
                     DiagParts::default(),
                 ));

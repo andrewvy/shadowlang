@@ -330,9 +330,7 @@ pub async fn link(root: PathBuf, slug: &str, store: &str, handle: &str, own: Own
     Ok(out)
 }
 
-pub fn count(n: usize, one: &str) -> String {
-    format!("{n} {one}{}", if n == 1 { "" } else { "s" })
-}
+pub use shadow_core::text::counted as count;
 
 /// "a", "a and b", "a, b and c".
 pub fn list(items: &[String]) -> String {

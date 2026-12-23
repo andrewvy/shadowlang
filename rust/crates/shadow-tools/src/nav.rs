@@ -13,6 +13,7 @@ use shadow_core::ast::{Def, ExprKind, Type, TypeDef};
 use shadow_core::error::{DiagParts, ShadowError};
 use shadow_core::hash::utf16_cmp;
 use shadow_core::short_hash;
+use shadow_core::text::counted;
 use shadow_deploy::env::{Environments, behind};
 use shadow_deploy::records::EnvRecord;
 use shadow_lang::core::{
@@ -946,7 +947,7 @@ fn match_sig(q: &TypeQuery, sig: &Type) -> Option<(f64, String)> {
         let why = if n == k {
             if in_order { "exact".to_string() } else { "same parameters, another order".to_string() }
         } else {
-            format!("takes {} more parameter(s)", n - k)
+            format!("takes {}", counted(n - k, "more parameter"))
         };
         if best.as_ref().is_none_or(|b| score < b.0) {
             best = Some((score, why));

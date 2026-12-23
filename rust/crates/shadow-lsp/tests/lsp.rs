@@ -313,7 +313,7 @@ async fn controls_branches_environments_promotion_rollback_tests_and_runs_body()
 
     // Route changes are staged: the envs listing and the routes view say so until a promote.
     let set = call!("shadow/env/set", json!({ "env": "prod", "routes": { "GET /hi/:name": "api.hello" } })).unwrap();
-    assert!(set["message"].as_str().unwrap().contains("1 route change(s) staged, live at the next promote"), "{set}");
+    assert!(set["message"].as_str().unwrap().contains("1 route change staged, live at the next promote"), "{set}");
     let envs = call!("shadow/envs").unwrap();
     let prod = envs.as_array().unwrap().iter().find(|e| e["env"] == "prod").unwrap();
     assert_eq!(prod["staged"]["added"], json!(["GET /hi/:name"]));

@@ -2,6 +2,7 @@
 //! check a bucket.
 
 use crate::Args;
+use crate::hublink;
 use crate::workspace::{R, err, err_help, workspace_root};
 use shadow_codestore::tenancy;
 use shadow_codestore::{ServeStoreOptions, add_token, serve_store};
@@ -106,7 +107,7 @@ pub async fn store_command(a: &Args) -> R<u8> {
         }
         let bad = steps.iter().filter(|s| !s.ok).count();
         if bad > 0 {
-            println!("\n{bad} check(s) failed: do not keep a Shadowlang store in this bucket.");
+            println!("\n{} failed: do not keep a Shadowlang store in this bucket.", hublink::count(bad, "check"));
         } else {
             println!("\nThis bucket can hold a Shadowlang store.");
         }
