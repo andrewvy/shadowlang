@@ -387,7 +387,7 @@ fn api.age(req: Request): Result<Int, HttpError> {
     assert!(
         e.contains("S0302")
             && e.contains("this fails with `Text`, but the function's errors are `HttpError`")
-            && e.contains("std.Result.mapErr(r, HttpError.badRequest)?"),
+            && e.contains("Result.mapErr(r, HttpError.badRequest)"),
         "{e}"
     );
 }

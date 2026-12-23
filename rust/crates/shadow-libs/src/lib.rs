@@ -1021,7 +1021,6 @@ pub fn make_pin(cb: &mut Codebase, v: &Verified, allow: &[String], require_human
             &[&format!("if that is what you expect from it, allow it: `--allow \"{}\"`", order.join(","))],
             &[&performs, "libraries are pure unless allowed; environments must still grant whatever they do"],
         );
-        e.label = Some("not allowed".into());
         e.detail.insert("footprint".into(), json!(v.footprint));
         e.detail.insert("missing".into(), json!(missing));
         return Err(e);

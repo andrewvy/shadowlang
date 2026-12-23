@@ -67,7 +67,7 @@
   {
     "code": 1,
     "stdout": "",
-    "stderr": "error[S0904]: acme/text 1.0.0 performs effects this codebase has not allowed it: `Log`\n  = not allowed\n  = note: its exported code performs {Log}\n  = note: libraries are pure unless allowed; environments must still grant whatever they do\nhelp: if that is what you expect from it, allow it: `--allow \"Log\"`\n\nFor more information about this error, try `shadow explain S0904`.\n"
+    "stderr": "error[S0904]: acme/text 1.0.0 performs effects this codebase has not allowed it: `Log`\n  = note: its exported code performs {Log}\n  = note: libraries are pure unless allowed; environments must still grant whatever they do\nhelp: if that is what you expect from it, allow it: `--allow \"Log\"`\n\nFor more information about this error, try `shadow explain S0904`.\n"
   },
   {
     "code": 0,

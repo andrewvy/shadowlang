@@ -2,6 +2,7 @@
 //! an edit that loads the whole namespace does. The same edits run both ways, each partial one
 //! in a fresh codebase (as each `shadow edit` is a new process), and every result must match.
 
+use serde_json::Value;
 use shadow_codebase::{Codebase, EditRequest, NsMap, PatchOp};
 use shadow_store::{MemoryStore, ObjectStore};
 use std::path::PathBuf;
@@ -36,6 +37,11 @@ impl Side {
             }
             Err(e) => Err(e.message()),
         }
+    }
+
+    /// All that is said of an edit that is refused, in a fresh codebase.
+    async fn refused(&self, req: &EditRequest) -> Value {
+        self.codebase().edit("main", req).await.expect_err("the edit is refused").to_json()
     }
 }
 
@@ -94,6 +100,44 @@ async fn partial_edits_match_whole_namespace_edits() {
     }
     // The partial side kept indexes, and its edits read them (no full load after the first).
     assert!(std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0) > 0, "no namespace index was written");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What is said of a mistake names definitions that the edit has no need of, and loads.
+#[tokio::test]
+async fn what_partial_edits_say_matches_whole_ones() {
+    let dir = std::env::temp_dir().join(format!("shadow-nsindex-errors-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let full = Side::new(None).await;
+    let partial = Side::new(Some(dir.clone())).await;
+    let app = source(
+        "type Cart = { items: List<Int> }\n\
+         type State = Open | Closed\n\
+         fn Cart.total(c: Cart): Int { List.length(c.items) }\n\
+         fn put(c: Cart, items: List<Int>, all: Bool): Cart { if all { Cart { items } } else { c } }\n\
+         fn cartOf(items: List<Int>): Cart { Cart { items } }\n",
+    );
+    for side in [&full, &partial] {
+        side.edit(&app).await.unwrap();
+        side.edit(&source("fn other(): Int { 1 }\n")).await.unwrap();
+    }
+    let mistakes = [
+        // Words of the answer, which come from what isn't loaded.
+        ("fn f(c: Cart): Int { c.total() }", "call `Cart.total` with it"),
+        ("fn f(c: Cart): Int { c.totl() }", "Cart.total"),
+        ("fn f(): Cart { cartOff([1]) }", "`cartOf`"),
+        ("fn f(c: Cart): Cart { put(c, [1]) }", "`fn(Cart, List<Int>, Bool) -> Cart`"),
+        ("fn f(c: Cart): Cart { put([1], c, true) }", "`put` has type `fn(Cart, List<Int>, Bool) -> Cart`"),
+        ("fn f(): Cart { Cart([1]) }", "Cart { items: .. }"),
+        ("fn f(s: State): Bool { s == \"open\" }", "write `Open`"),
+        ("fn f(c: Cart): Text { c }", "expected"),
+        ("fn f(c: Crt): Int { 1 }", "`Cart`"),
+    ];
+    for (written, words) in mistakes {
+        let (a, b) = (full.refused(&source(written)).await, partial.refused(&source(written)).await);
+        assert_eq!(a, b, "{written}");
+        assert!(a.to_string().contains(words), "{written}\n{a:#}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

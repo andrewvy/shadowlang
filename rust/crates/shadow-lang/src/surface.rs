@@ -98,7 +98,7 @@ pub enum SStmt {
     },
     /// `let Some(x) = value else { .. };`
     #[serde(rename = "letElse")]
-    LetElse { pat: SPat, value: SExpr, els: SExpr, pos: Pos, end: Option<Pos> },
+    LetElse { pat: SPat, value: SExpr, els: Box<SExpr>, pos: Pos, end: Option<Pos> },
     /// `let { a, b: c } = value;`: (field, name bound, where the field is written).
     #[serde(rename = "letFields")]
     LetFields { fields: Vec<(String, String, Pos)>, value: SExpr, pos: Pos, end: Option<Pos> },
@@ -254,6 +254,12 @@ pub struct SExpr {
     /// [`MAX_LEVELS`], so what recurses over code never runs out of stack.
     #[serde(skip)]
     pub levels: usize,
+    /// Where it stands with the parentheses around it, if there are any.
+    #[serde(skip)]
+    pub outer: Option<Span>,
+    /// Where each part of a path stands, if it has more than one: `a.b` may go over two lines.
+    #[serde(skip)]
+    pub parts_at: Vec<Span>,
 }
 
 /// The most levels that code may nest (S0109). A level is one to three levels of the JSON it is
@@ -306,7 +312,7 @@ impl SExprKind {
 impl SExpr {
     pub fn new(kind: SExprKind, pos: Pos) -> SExpr {
         let levels = kind.levels();
-        SExpr { kind, pos, start: None, end: None, levels }
+        SExpr { kind, pos, start: None, end: None, levels, outer: None, parts_at: vec![] }
     }
     pub fn with_end(mut self, end: Pos) -> SExpr {
         self.end = Some(end);
@@ -319,6 +325,17 @@ impl SExpr {
     /// Where the expression starts: `start` when known, else `pos`.
     pub fn first(&self) -> Pos {
         self.start.unwrap_or(self.pos)
+    }
+    /// From its first character to its last, with the parentheses around it.
+    pub fn whole(&self) -> Span {
+        self.outer.unwrap_or(Span { start: self.first(), end: self.end })
+    }
+    /// Where part `i` of a path stands, and all the parts before it.
+    pub fn part_at(&self, i: usize) -> (Span, Span) {
+        match (self.parts_at.first(), i.checked_sub(1).and_then(|b| self.parts_at.get(b)), self.parts_at.get(i)) {
+            (Some(first), Some(before), Some(at)) => (Span { start: first.start, end: before.end }, *at),
+            _ => (self.whole(), self.whole()),
+        }
     }
 }
 

@@ -7,8 +7,10 @@
 use crate::{CbResult, Codebase, EditRequest, NsMap};
 use serde::Serialize;
 use serde_json::Value;
+use shadow_core::error::Pos;
 use shadow_lang::diagnostics::{apply_edits, to_diag};
-use shadow_lang::lint::LintConfig;
+use shadow_lang::lexer::comments;
+use shadow_lang::lint::{LintConfig, text_at};
 
 #[derive(Debug, Clone, Default)]
 pub struct FixOptions {
@@ -53,18 +55,49 @@ fn offset(lines: &[usize], p: (i64, i64)) -> i64 {
     o as i64 + p.1 - 1
 }
 
+/// Where an edit starts and ends, in a text whose lines are this long.
+fn range(lines: &[usize], edit: &Value) -> (i64, i64) {
+    let start = pos(&edit["span"]["start"]);
+    let end = edit["span"].get("end").filter(|v| !v.is_null()).map(pos).unwrap_or(start);
+    (offset(lines, start), offset(lines, end))
+}
+
+/// A fix never takes a comment out of the file: of a help whose edits would, only the words stay.
+fn keep_comments(source: &str, found: &mut [Value]) {
+    let lines = line_lengths(source);
+    let at = |p: Pos| offset(&lines, (p.line.into(), p.col.into()));
+    let comments: Vec<(i64, i64, String)> = comments(source).iter().map(|c| (at(c.start), at(c.end.unwrap_or(c.start)), text_at(source, c))).collect();
+    for help in found.iter_mut().filter_map(|d| d.get_mut("help")?.as_array_mut()).flatten().filter_map(Value::as_object_mut) {
+        let Some(edits) = help.get("edits").and_then(Value::as_array) else { continue };
+        let ranges: Vec<(i64, i64)> = edits.iter().map(|e| range(&lines, e)).collect();
+        let is_lost = |(from, to, text): &(i64, i64, String)| {
+            ranges.iter().any(|(a, b)| a < to && from < b) && !edits.iter().any(|e| e["text"].as_str().is_some_and(|t| t.contains(text)))
+        };
+        if comments.iter().any(is_lost) {
+            help.remove("edits");
+            help.remove("applicability");
+        }
+    }
+}
+
+fn line_lengths(source: &str) -> Vec<usize> {
+    source.split('\n').map(|l| l.encode_utf16().count()).collect()
+}
+
 impl Codebase {
     async fn diagnose(&mut self, ns: &NsMap, source: &str, lints: &Option<LintConfig>) -> CbResult<(bool, Vec<Value>)> {
         let req =
             EditRequest { source: Some(source.to_string()), author: "shadow fix".into(), intent: "fix".into(), lints: lints.clone(), ..Default::default() };
-        match self.compute_edit(ns, &req).await {
-            Ok(r) => Ok((true, r.warnings)),
+        let (checks, mut found) = match self.compute_edit(ns, &req).await {
+            Ok(r) => (true, r.warnings),
             Err(e) => {
                 let d = to_diag(&e.to_json());
                 let errs = d.get("errors").and_then(|x| x.as_array()).filter(|a| !a.is_empty()).cloned();
-                Ok((false, errs.unwrap_or_else(|| vec![d])))
+                (false, errs.unwrap_or_else(|| vec![d]))
             }
-        }
+        };
+        keep_comments(source, &mut found);
+        Ok((checks, found))
     }
 
     pub async fn fix_source(&mut self, ns: &NsMap, source: &str, opts: &FixOptions) -> CbResult<FixResult> {
@@ -79,7 +112,7 @@ impl Codebase {
                 Some(at) if at > reached => reached = at,
                 _ => rounds += 1,
             }
-            let lines: Vec<usize> = src.split('\n').map(|l| l.encode_utf16().count()).collect();
+            let lines = line_lengths(&src);
             let mut taken: Vec<(i64, i64)> = vec![];
             let mut edits: Vec<Value> = vec![];
             for d in &last.1 {
@@ -88,14 +121,7 @@ impl Codebase {
                     continue;
                 };
                 let hs = h["edits"].as_array().unwrap();
-                let ranges: Vec<(i64, i64)> = hs
-                    .iter()
-                    .map(|e| {
-                        let st = pos(&e["span"]["start"]);
-                        let en = e["span"].get("end").filter(|v| !v.is_null()).map(pos).unwrap_or(st);
-                        (offset(&lines, st), offset(&lines, en))
-                    })
-                    .collect();
+                let ranges: Vec<(i64, i64)> = hs.iter().map(|e| range(&lines, e)).collect();
                 let clash = ranges
                     .iter()
                     .any(|&(a, b)| taken.iter().any(|&(c, d2)| (a < d2 && c < b) || a == c || (a == b && a > c && a < d2) || (c == d2 && c > a && c < b)));

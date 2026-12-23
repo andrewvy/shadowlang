@@ -255,7 +255,7 @@ impl Batch {
     }
 
     fn env<'b>(&'b self, cx: &'b Around) -> Env<'b> {
-        Env::with_base(cx.cb, cx.ns, &self.pending, &self.tables, cx.base).with_done(&self.done)
+        Env::with_base(cx.cb, cx.ns, &self.pending, &self.tables, cx.base).checking(&self.done, cx.source)
     }
 
     /// Check one definition against the others as they are now.
