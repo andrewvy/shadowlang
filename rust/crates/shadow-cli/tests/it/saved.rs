@@ -92,7 +92,7 @@ async fn a_project_on_std_0_3_0_does_what_it_did_and_upgrades() {
     assert_eq!(booking(w, r#""2026-11-30""#), old_form);
     let promoted = shadow(w, &["promote", "live"]);
     // Only code changed: a date, a price and a row type with both are the types they were.
-    assert!(promoted.contains("table orders: rows Order (#83bd35e216)"), "{promoted}");
+    assert!(promoted.contains(" run changed code\n") && !promoted.contains("table"), "{promoted}");
     // A price keeps its zeros, except one that was stored without them.
     assert_eq!(booking(w, r#""2026-11-30""#), r#"{"day":"2026-11-30","nights":2,"price":"3.50"}"#);
     assert_eq!(booking(w, r#"{"day":30,"month":11,"year":2026}"#), r#"{"day":"2026-11-30","nights":2,"price":"3.50"}"#);

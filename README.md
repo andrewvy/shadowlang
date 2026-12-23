@@ -83,20 +83,25 @@ shadow serve prod --port 8080 &
 curl -X POST localhost:8080/notes/1 -d "buy milk"     # saved 1
 ```
 
-**Every deploy is a diff of what the code can do.** Suppose an agent changes one line and points `Stripe` at another host. Saving it lists every function that the change reaches. Then `promote` shows the permissions each route gains and loses, and stops:
+**Every deploy is a diff of what the code can do.** Suppose an agent changes one line and points `Stripe` at another host. Saving it lists every function that the change reaches. `shadow check prod` then says which permissions each route gains and loses, and what is in the way:
 
 ```
 ✓ main is now silver-prairie 6fe04a
   ~ Stripe
     used by billing.charge, charge.show
 
-promote prod: #c61958fbc3 -> #6fe04a681e
-  effects GET /charge/:id: {Http<https://stripe-api.example.net>, Log}  (+Http<https://stripe-api.example.net> -Http<https://api.stripe.com>)
-  BLOCKED (1):
-    - GET /charge/:id needs Http<https://stripe-api.example.net>, which prod does not grant
+✗ silver-prairie 6fe04a can't go to prod yet
+  + Change Stripe
+
+  ~ GET /charge/:id  now uses Http<https://stripe-api.example.net>; no longer uses
+                     Http<https://api.stripe.com>
+
+  ✗ GET /charge/:id needs Http<https://stripe-api.example.net>, which prod does not grant
+    help: a person can promote it with `--grant 'Http<https://stripe-api.example.net>'`,
+          which grants that with this version
 ```
 
-A new effect is caught the same way. If the agent makes `notes.add` post to a chat webhook with `Http.send`, `prod` refuses `+Net<https://chat.example>`, and promote warns that the effect can't be undone.
+`promote` refuses it for the same reason. A new effect is caught the same way. If the agent makes `notes.add` post to a chat webhook with `Http.send`, `prod` refuses `Net<https://chat.example>`, and `check` warns that a rollback can't undo what it sends.
 
 On a strict environment, that waits for a person, who approves the version and its new grant together. The agent can type any name it likes, but it can't touch your security key. You approve the exact change from your own device, and the approval names the code, the routes and the new host or effect. That diff is short enough to read, and it is the whole of what you need to check.
 
