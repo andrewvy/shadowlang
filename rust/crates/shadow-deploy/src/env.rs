@@ -1701,12 +1701,22 @@ impl Environments {
         let env = shadow_codebase::Env::with_base(&self.cb, ns, &pending, &tables, &base);
         let mut made = vec![];
         for (route, h) in entries.iter() {
-            if route == shadow_runtime::router::ROUTER || shadow_runtime::schedule::is_schedule_key(route) {
+            if route == shadow_runtime::router::ROUTER {
                 continue;
             }
             let Some(t) = self.cb.try_def(h).and_then(|d| d.as_term().cloned()) else { continue };
             // What a handler with type parameters returns is not known, and no route may have one.
             let Type::Fn { ret, .. } = &t.sig else { continue };
+            if shadow_runtime::schedule::is_schedule_key(route) {
+                let secret = t.labels.as_ref().and_then(|l| l.ret).is_some_and(|l| l > Label::Personal);
+                if secret && matches!(&**ret, Type::Named { h, .. } if h == "Result") {
+                    blocked.push(format!(
+                        "{} runs again after an `Err`, and what it answers is labelled @Secret, so that would show something secret; if anyone may know what is decided there, say so with asPublic(value, \"reason\")",
+                        called(route)
+                    ));
+                }
+                continue;
+            }
             if t.tparams.is_some() && answers_json(ret).is_some() {
                 continue;
             }

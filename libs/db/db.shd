@@ -321,13 +321,14 @@ fn internal.sortWith<a>(xs: List<a>, cmp: fn(a, a) -> Ordering): List<a> {
 // ---------- transactions ----------
 
 /// db.atomic(f) runs f so that all it does to tables goes in together or not at all, as if
-/// nothing else had run meanwhile. If f fails (Fail.fail), nothing is written. f reads the rows
-/// as of one moment, and its own writes; when another transaction gets in its way (both book the
-/// last seat), it runs again from its start, up to 20 times.
+/// nothing else had run meanwhile. If f answers Err or fails (Fail.fail), nothing is written. f
+/// reads the rows as of one moment, and its own writes; when another transaction gets in its way
+/// (both book the last seat), it runs again from its start, up to 20 times.
 /// Jobs f queues (Jobs.enqueue) go in with its writes: queued once, and only if the writes go in.
 /// What can't be taken back is refused inside f: requests to other services, key-value writes
 /// and saved files. Do those before or after, or in a job that f queues.
-/// A db.atomic inside another is part of it: if it fails, only what it did itself is taken back.
+/// A db.atomic inside another is part of it: if it answers Err or fails, only what it did itself
+/// is taken back.
 /// Keep f short. SQLite runs one transaction at a time, so everyone else waits for f to end.
 pub fn atomic<a, e>(f: fn() -> a / {e}): a / {Fail<Text>, e} {
   match Table.atomic(f) {
