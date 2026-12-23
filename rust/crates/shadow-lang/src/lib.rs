@@ -8,6 +8,7 @@ pub mod column;
 pub mod core;
 mod cover;
 pub mod diagnostics;
+pub mod fits;
 pub mod flows;
 pub mod foreign;
 pub mod kept;
