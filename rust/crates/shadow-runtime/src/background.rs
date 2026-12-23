@@ -8,6 +8,8 @@
 //!                                                 runs planned before it never happen
 //!   data/<env>/schedules/<name>/ticks/<planned>   one run: its RunState (create-only claim, then CAS)
 //!   data/<env>/schedules/<name>/last              the planned time of the newest claimed run
+//!   data/<env>/schedules/<name>/floor             the planned time up to which nothing may be left of
+//!                                                 its runs: they are over (ended.rs)
 //!
 //! Jobs: a log, like event topics.
 //!   data/<env>/jobs/head        the last sequence number (compare-and-swap)
@@ -35,6 +37,8 @@
 //!   data/<env>/workflows/runs/<id>/signals/<name>/<n> the nth send of a signal (create-only)
 //! Sending a signal writes it, then wakes a sleeping run; a run that suspends writes
 //! `sleeping`, then looks for the signals it waits on again: one of the two sees the other.
+//!
+//! What is left of all these goes a while after they have ended (ended.rs).
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -152,8 +156,11 @@ fn seg(s: &str) -> String {
     s.replace('/', "%2F")
 }
 
+pub fn schedules_dir(env: &str) -> String {
+    format!("data/{env}/schedules/")
+}
 pub fn schedule_dir(env: &str, name: &str) -> String {
-    format!("data/{env}/schedules/{}/", seg(name))
+    format!("{}{}/", schedules_dir(env), seg(name))
 }
 pub fn since_key(env: &str, name: &str, key: &str) -> String {
     format!("{}since/{}", schedule_dir(env, name), &sha(key)[..16])
@@ -182,27 +189,44 @@ pub async fn schedule_since(store: &dyn ObjectStore, env: &str, name: &str, key:
         .unwrap_or(now))
 }
 
-pub async fn last_planned(store: &dyn ObjectStore, env: &str, name: &str) -> Result<Option<(i64, String)>> {
-    Ok(store
-        .get(&last_key(env, name))
-        .await?
-        .and_then(|o| serde_json::from_str::<serde_json::Value>(&o.body).ok().and_then(|v| v.get("planned").and_then(|p| p.as_i64())).map(|p| (p, o.etag))))
+fn ticks_floor_key(env: &str, name: &str) -> String {
+    format!("{}floor", schedule_dir(env, name))
 }
 
-/// Move `last` forward to `planned` (never back).
-pub async fn set_last_planned(store: &dyn ObjectStore, env: &str, name: &str, planned: i64) -> Result<()> {
-    let k = last_key(env, name);
+/// A record of a planned time, which only goes forward.
+async fn planned(store: &dyn ObjectStore, key: &str) -> Result<(Option<i64>, Option<String>)> {
+    let Some(o) = store.get(key).await? else { return Ok((None, None)) };
+    let at = serde_json::from_str::<serde_json::Value>(&o.body).ok().and_then(|v| v.get("planned")?.as_i64());
+    Ok((at, Some(o.etag)))
+}
+
+/// Move such a record forward to `to` (never back).
+async fn set_planned(store: &dyn ObjectStore, key: &str, to: i64) -> Result<()> {
     for _ in 0..20 {
-        let cur = store.get(&k).await?;
-        let before = cur.as_ref().and_then(|o| serde_json::from_str::<serde_json::Value>(&o.body).ok()).and_then(|v| v.get("planned").and_then(|p| p.as_i64()));
-        if before.is_some_and(|b| b >= planned) {
-            return Ok(());
-        }
-        if store.put_if_match(&k, &json!({ "planned": planned }).to_string(), cur.as_ref().map(|o| o.etag.as_str())).await?.is_some() {
+        let (at, etag) = planned(store, key).await?;
+        if at.is_some_and(|at| at >= to) || store.put_if_match(key, &json!({ "planned": to }).to_string(), etag.as_deref()).await?.is_some() {
             return Ok(());
         }
     }
     Ok(())
+}
+
+/// The planned time of a schedule's newest claimed run.
+pub async fn last_planned(store: &dyn ObjectStore, env: &str, name: &str) -> Result<Option<i64>> {
+    Ok(planned(store, &last_key(env, name)).await?.0)
+}
+
+pub async fn set_last_planned(store: &dyn ObjectStore, env: &str, name: &str, to: i64) -> Result<()> {
+    set_planned(store, &last_key(env, name), to).await
+}
+
+/// The planned time up to which a schedule's runs are over, whether or not anything is left of them.
+pub async fn ticks_floor(store: &dyn ObjectStore, env: &str, name: &str) -> Result<Option<i64>> {
+    Ok(planned(store, &ticks_floor_key(env, name)).await?.0)
+}
+
+pub async fn raise_ticks_floor(store: &dyn ObjectStore, env: &str, name: &str, to: i64) -> Result<()> {
+    set_planned(store, &ticks_floor_key(env, name), to).await
 }
 
 /// The newest runs of a schedule, newest first (for tooling: it lists the store).
@@ -337,9 +361,10 @@ async fn who_has(store: &dyn ObjectStore, env: &str, key: &str) -> Result<Holder
 }
 
 async fn has_finished(store: &dyn ObjectStore, env: &str, seq: i64) -> Result<bool> {
-    let (sk, fk) = (job_state_key(env, seq), floor_key(env));
-    let (state, floor) = futures::try_join!(get_state(store, &sk), counter(store, &fk))?;
-    Ok(state.is_some_and(|(s, _)| s.finished_state()) || floor.0 >= seq)
+    let (sk, ek) = (job_state_key(env, seq), entry_key(env, seq));
+    let (state, entry, (floor, _)) = futures::try_join!(get_state(store, &sk), store.get(&ek), floor(store, env))?;
+    // Nothing is left of a job that finished a while ago (ended.rs).
+    Ok(state.is_some_and(|(s, _)| s.finished_state()) || floor.seq >= seq || (floor.past >= seq && entry.is_none()))
 }
 
 /// Give a key to the job `seq`, unless another one has it: false. `has` is its record, as just read.
@@ -448,12 +473,11 @@ pub const READS: usize = 32;
 
 /// A queued job's entry and state; None for a missing entry or a hole.
 async fn read_job(store: &dyn ObjectStore, env: &str, seq: i64) -> Result<Option<Pending>> {
-    let Some(entry) = get_entry(store, env, seq).await? else { return Ok(None) };
-    if entry.hole == Some(true) {
-        return Ok(None);
-    }
+    // The state first: of a job that has finished the entry goes before it (ended.rs), and one that
+    // has an entry and no state waits.
     let state = get_state(store, &job_state_key(env, seq)).await?.map(|(s, _)| s);
-    Ok(Some(Pending { seq, entry, state }))
+    let entry = get_entry(store, env, seq).await?.filter(|e| e.hole != Some(true));
+    Ok(entry.map(|entry| Pending { seq, entry, state }))
 }
 
 /// Every job that has not finished, oldest first.
@@ -485,7 +509,7 @@ async fn read_failed(store: &dyn ObjectStore, env: &str, seq: i64) -> Result<Opt
 }
 
 /// Every job that failed and was neither dropped nor retried, oldest first. It reads the state of
-/// every job there ever was.
+/// every job of which anything is left.
 async fn failed(store: &dyn ObjectStore, env: &str) -> Result<Vec<Pending>> {
     let keys = store.list(&format!("{}s/", jobs_dir(env))).await?;
     let mut seqs: Vec<i64> = keys.iter().filter_map(|k| k.rsplit('/').next()?.parse().ok()).collect();

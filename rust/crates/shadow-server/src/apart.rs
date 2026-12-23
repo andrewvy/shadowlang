@@ -7,7 +7,7 @@
 use async_trait::async_trait;
 use shadow_core::StoredObject;
 use shadow_runtime::tablecheck::sql_state_key;
-use shadow_store::{DirStore, ObjectStore, PackAccepted, PackSupport, Result, StoreInfo};
+use shadow_store::{DirStore, ObjectStore, PackAccepted, PackSupport, Result, StoreInfo, read_each};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -59,14 +59,14 @@ impl ObjectStore for Apart {
     }
 
     async fn get_bodies(&self, keys: &[String]) -> Vec<Result<Option<String>>> {
-        if keys.iter().all(|k| here(k).is_none()) {
-            return self.code.get_bodies(keys).await;
+        let files: Vec<String> = keys.iter().filter_map(|k| here(k)).collect();
+        if files.is_empty() {
+            self.code.get_bodies(keys).await
+        } else if files.len() == keys.len() {
+            self.data.get_bodies(&files).await
+        } else {
+            read_each(self, keys).await
         }
-        let mut out = Vec::with_capacity(keys.len());
-        for key in keys {
-            out.push(self.get_body(key).await);
-        }
-        out
     }
 
     async fn put_if_absent(&self, key: &str, body: &str) -> Result<bool> {

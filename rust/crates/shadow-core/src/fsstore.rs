@@ -283,6 +283,21 @@ pub fn decode_fs_key(name: &str) -> String {
     if ESCAPE_FS_KEYS { name.replace("%3A", ":").replace("%25", "%") } else { name.to_string() }
 }
 
+/// Make the folder of `f`, then run `write`, which makes a file in it. Whoever deletes the last
+/// file of a folder removes the folder as well ([`FsStore::delete`]). If that comes between the two,
+/// the folder is made again.
+fn in_its_folder<T>(f: &Path, write: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    let Some(dir) = f.parent() else { return write() };
+    let mut tries = 0;
+    loop {
+        match fs::create_dir_all(dir).and_then(|()| write()) {
+            // `create_dir_all` says that a folder exists if it went while that looked at it.
+            Err(e) if tries < 50 && (matches!(e.kind(), ErrorKind::NotFound | ErrorKind::AlreadyExists) || !dir.is_dir()) => tries += 1,
+            r => return r,
+        }
+    }
+}
+
 fn unique_suffix() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
@@ -428,10 +443,7 @@ impl FsStore {
         if fs::symlink_metadata(&f).is_ok() {
             return Ok(false);
         }
-        if let Some(dir) = f.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let (tmp, stamp) = self.write_new(&f, body)?;
+        let (tmp, stamp) = in_its_folder(&f, || self.write_new(&f, body))?;
         let r = fs::hard_link(&tmp, &f);
         let _ = fs::remove_file(&tmp);
         match r {
@@ -451,26 +463,25 @@ impl FsStore {
     /// Returns the new etag, or None when the precondition failed.
     pub fn put_if_match(&self, key: &str, body: &str, etag: Option<&str>) -> io::Result<Option<String>> {
         let f = self.file(key)?;
-        if let Some(dir) = f.parent() {
-            fs::create_dir_all(dir)?;
-        }
         let lock = PathBuf::from(format!("{}.lock", f.display()));
         let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            match fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
-                Ok(_) => break,
-                // On Windows, creating the lock while another writer is deleting it fails with
-                // "Access is denied" (the old file is still pending deletion): also a held lock.
-                Err(e) if e.kind() == ErrorKind::AlreadyExists || (cfg!(windows) && e.kind() == ErrorKind::PermissionDenied) => {
-                    if Instant::now() > deadline {
-                        let _ = fs::remove_file(&lock); // stale lock from a crashed writer
-                        continue;
+        in_its_folder(&f, || {
+            loop {
+                match fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
+                    Ok(_) => return Ok(()),
+                    // On Windows, creating the lock while another writer is deleting it fails with
+                    // "Access is denied" (the old file is still pending deletion): also a held lock.
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists || (cfg!(windows) && e.kind() == ErrorKind::PermissionDenied) => {
+                        if Instant::now() > deadline {
+                            let _ = fs::remove_file(&lock); // stale lock from a crashed writer
+                            continue;
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
                     }
-                    std::thread::sleep(Duration::from_millis(2));
+                    Err(e) => return Err(e),
                 }
-                Err(e) => return Err(e),
             }
-        }
+        })?;
         let result = (|| {
             let cur = self.get(key)?;
             if cur.as_ref().map(|c| c.etag.as_str()) != etag {
@@ -572,13 +583,22 @@ impl FsStore {
         Ok(out)
     }
 
+    /// Remove an object, and the folders that this leaves empty.
     pub fn delete(&self, key: &str) -> io::Result<bool> {
         self.forget(key);
-        match fs::remove_file(self.file(key)?) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e),
+        let f = self.file(key)?;
+        match fs::remove_file(&f) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
         }
+        // A folder with anything in it can't be removed this way, and stays.
+        for dir in f.ancestors().skip(1).take_while(|dir| *dir != self.root) {
+            if fs::remove_dir(dir).is_err() {
+                break;
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -606,6 +626,33 @@ mod tests {
         assert_eq!(s.list("refs/").unwrap(), vec!["refs/ns/main".to_string()]);
         assert!(s.list("nothing/here/").unwrap().is_empty());
         assert_eq!(s.list("d").unwrap().len(), 4);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_goes_with_its_last_object() {
+        let dir = std::env::temp_dir().join(format!("shadow-fsstore-{}", unique_suffix()));
+        let s = FsStore::open(&dir).unwrap();
+        for k in ["data/t/a/x/1", "data/t/a/x/2", "data/t/b"] {
+            assert!(s.put_if_absent(k, "1").unwrap());
+        }
+        assert!(s.delete("data/t/a/x/1").unwrap() && dir.join("data/t/a/x").is_dir());
+        assert!(s.delete("data/t/a/x/2").unwrap() && !dir.join("data/t/a").exists() && dir.join("data/t").is_dir());
+        assert!(s.delete("data/t/b").unwrap() && !dir.join("data").exists() && dir.is_dir());
+        // Writers find it gone at any moment.
+        std::thread::scope(|on| {
+            for t in 0..4 {
+                let s = &s;
+                on.spawn(move || {
+                    for n in 0..200 {
+                        let k = format!("data/t/a/{t}-{n}");
+                        assert!(if n % 2 == 0 { s.put_if_absent(&k, "1").unwrap() } else { s.put_if_match(&k, "1", None).unwrap().is_some() });
+                        assert!(s.delete(&k).unwrap());
+                    }
+                });
+            }
+        });
+        assert!(!dir.join("data").exists());
         fs::remove_dir_all(dir).unwrap();
     }
 

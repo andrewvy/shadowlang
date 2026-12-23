@@ -1123,7 +1123,8 @@ impl ObjectStore for GuardedStore {
             next_hub_key: self.next_hub().map(|h| h.public.clone()),
         })
     }
-    /// Only app data can be deleted: event logs and files (shadow gc). And the pointer of an environment
+    /// Only app data can be deleted: event logs, files, and what is left of finished jobs, schedules'
+    /// runs and workflows (shadow gc). And the pointer of an environment
     /// that isn't strict, which the hub's own delete call removes (clients never delete
     /// through the store API).
     async fn delete(&self, key: &str) -> R<bool> {
@@ -1131,8 +1132,10 @@ impl ObjectStore for GuardedStore {
         if let Some(env) = key.strip_prefix("refs/env/") {
             return self.delete_pointer(env).await;
         }
-        if key.contains("..") || !re(&DEL, r"^data/[^/]+/(blobs/|filemeta/|events/)").is_match(key) {
-            return Err(guard(format!("{key}: only event logs and stored files (data/<env>/events, blobs, filemeta) can be deleted")));
+        if key.contains("..") || !re(&DEL, r"^data/[^/]+/(blobs/|filemeta/|events/|jobs/|schedules/|workflows/)").is_match(key) {
+            return Err(guard(format!(
+                "{key}: only event logs, stored files and finished work (data/<env>/events, blobs, filemeta, jobs, schedules, workflows) can be deleted"
+            )));
         }
         let ok = self.inner.delete(key).await?;
         if ok && let Some(f) = &self.opts.on_write {

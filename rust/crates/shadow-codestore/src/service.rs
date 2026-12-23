@@ -566,8 +566,9 @@ impl ProjectService {
             match collect_garbage(&mut envs, &env, &GcOptions::default()).await {
                 Ok(r) => {
                     let n: usize = r.topics.iter().map(|t| t.removed).sum();
-                    if n > 0 || !r.files.removed.is_empty() {
-                        (self.log)(&format!("gc {env}: removed {} and {}", counted(n, "old event"), counted(r.files.removed.len(), "file")));
+                    if n > 0 || !r.files.removed.is_empty() || r.ended != Default::default() {
+                        let (events, files) = (counted(n, "old event"), counted(r.files.removed.len(), "file"));
+                        (self.log)(&format!("gc {env}: removed {events}, {files}, and what was left of {}", r.ended));
                     }
                 }
                 Err(e) => (self.log)(&format!("gc {env} failed: {}", e.message())),

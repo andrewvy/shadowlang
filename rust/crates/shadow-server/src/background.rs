@@ -30,7 +30,7 @@ use shadow_deploy::records::EnvRecord;
 use shadow_runtime::background::{
     Floor, HOLE_MS, JOB_ATTEMPTS, JobEntry, LATER_MS, LEASE_MS, READS, RunState, TICK_ATTEMPTS, active_flows, backoff_ms, counter, drop_later, end_flow,
     fill_hole, floor, flow_journal, flow_signal, flow_start, flow_state_key, get_entry, get_state, has_key, head_key, job_state_key, last_planned, list_later,
-    parse_state, put_flow_entry, put_later, raise_floor, release_key, schedule_since, set_last_planned, tick_key, wake_flow,
+    parse_state, put_flow_entry, put_later, raise_floor, release_key, schedule_since, set_last_planned, tick_key, ticks_floor, wake_flow,
 };
 use shadow_runtime::co::co_await;
 use shadow_runtime::durable::{Entry, Journal};
@@ -300,7 +300,7 @@ async fn schedules(st: &Arc<State>, r: &Arc<Runner>, held: &Held) -> Result<(), 
         match store.get(&tk).await? {
             None => {
                 // One run at a time: if the run before is still going, this one is skipped.
-                if let Some((last, _)) = last_planned(store.as_ref(), &env, name).await?
+                if let Some(last) = last_planned(store.as_ref(), &env, name).await?
                     && last < due
                     && let Some((prev, _)) = get_state(store.as_ref(), &tick_key(&env, name, last)).await?
                     && prev.state == "running"
@@ -318,11 +318,19 @@ async fn schedules(st: &Arc<State>, r: &Arc<Runner>, held: &Held) -> Result<(), 
                 }
                 let Ok(permit) = r.permits.clone().try_acquire_owned() else { return Ok(()) };
                 let claim = RunState::running(&r.machine, 1, now);
-                if let Some(etag) = store.put_if_match(&tk, &claim.to_body(), None).await? {
-                    let noted = set_last_planned(store.as_ref(), &env, name, due).await;
-                    start(st, r, tk, etag, claim, target, permit);
-                    noted?;
+                let body = claim.to_body();
+                let (etag, floor) = futures::join!(store.put_if_match(&tk, &body, None), ticks_floor(store.as_ref(), &env, name));
+                let Some(etag) = etag? else { continue };
+                if floor?.is_some_and(|floor| floor >= due) {
+                    // It was over long ago, and nothing is left of it (shadow_runtime::ended). This server
+                    // stood still since then, or the schedule has been at other times.
+                    r.done_upto.lock().unwrap().insert(key.clone(), due);
+                    let _ = store.delete(&tk).await;
+                    continue;
                 }
+                let noted = set_last_planned(store.as_ref(), &env, name, due).await;
+                start(st, r, tk, etag, claim, target, permit);
+                noted?;
             }
             Some(o) => {
                 let Some(s) = parse_state(&o.body) else { continue };
@@ -359,14 +367,20 @@ struct Queue {
 struct Open {
     /// When to look at it.
     at: i64,
-    /// Left out while it waits, as it may be large.
-    entry: Option<JobEntry>,
-    /// What stood in the place of its state when its entry was read, for the first look at it.
-    state: Option<Option<StoredObject>>,
+    /// What it was when this server came to it, for the first look at it.
+    read: Option<Read>,
     /// Since when nothing stands at its number.
     missing: Option<i64>,
     /// It is on the store's list, with this time.
     listed: Option<i64>,
+}
+
+/// A job's entry, and what says how it went.
+type Read = (Option<JobEntry>, Option<StoredObject>);
+
+async fn read_job(store: &dyn ObjectStore, env: &str, seq: i64) -> Result<Read, StoreError> {
+    let sk = job_state_key(env, seq);
+    futures::try_join!(get_entry(store, env, seq), store.get(&sk))
 }
 
 impl Queue {
@@ -385,13 +399,9 @@ impl Queue {
 
     /// Read the jobs that come next.
     async fn read_on(&mut self, store: &dyn ObjectStore, env: &str, head: i64) -> Result<(), StoreError> {
-        let read = async |seq: i64| {
-            let sk = job_state_key(env, seq);
-            let (entry, state) = futures::try_join!(get_entry(store, env, seq), store.get(&sk))?;
-            Ok::<_, StoreError>((seq, Open { entry, state: Some(state), ..Open::default() }))
-        };
-        for (seq, job) in futures::future::try_join_all((self.seen + 1..=head).take(READS).map(read)).await? {
-            self.open.insert(seq, job);
+        let read = async |seq: i64| Ok::<_, StoreError>((seq, read_job(store, env, seq).await?));
+        for (seq, read) in futures::future::try_join_all((self.seen + 1..=head).take(READS).map(read)).await? {
+            self.open.insert(seq, Open { read: Some(read), ..Open::default() });
             self.seen = seq;
         }
         Ok(())
@@ -444,7 +454,7 @@ async fn jobs(st: &Arc<State>, r: &Arc<Runner>, q: &mut Queue) -> Result<bool, S
         *q = Queue::default();
         r.finished.lock().unwrap().clear();
     }
-    if head - q.seen > READS as i64 {
+    if (q.seen == 0 && head > 0) || head - q.seen > READS as i64 {
         q.catch_up(store, env).await?;
     }
     let now = now_ms();
@@ -508,17 +518,21 @@ async fn look_at(st: &Arc<State>, r: &Arc<Runner>, seq: i64, job: &mut Open) -> 
     if r.finished.lock().unwrap().remove(&seq) {
         return Ok(over(store, env, seq, job).await);
     }
-    if job.at <= now && job.entry.is_none() {
-        job.entry = get_entry(store, env, seq).await?;
-    }
     // Before its time nothing has run it, and nothing has to be read to know that.
-    job.at = job.entry.as_ref().map_or(job.at, |entry| job.at.max(entry.at));
     if job.at > now {
-        job.entry = None;
         r.due(job.at);
         return Ok(Look::Waits);
     }
-    let Some(entry) = &job.entry else {
+    let Ok(permit) = r.permits.clone().try_acquire_owned() else { return Ok(Look::Full) };
+    let (entry, state) = match job.read.take() {
+        Some(read) => read,
+        None => read_job(store, env, seq).await?,
+    };
+    let Some(entry) = entry else {
+        // Nothing is left of a job that another server finished a while ago (shadow_runtime::ended).
+        if floor(store, env).await?.0.past >= seq {
+            return Ok(over(store, env, seq, job).await);
+        }
         // Whoever queued it has yet to write it, or has stopped.
         if now - *job.missing.get_or_insert(now) > HOLE_MS {
             fill_hole(store, env, seq).await?;
@@ -528,16 +542,23 @@ async fn look_at(st: &Arc<State>, r: &Arc<Runner>, seq: i64, job: &mut Open) -> 
     if entry.hole == Some(true) {
         return Ok(Look::Over);
     }
-    let state = match job.state.take() {
-        Some(state) => state,
-        None => store.get(&sk).await?,
-    };
+    if entry.at > now {
+        job.at = entry.at;
+        r.due(job.at);
+        return Ok(Look::Waits);
+    }
     let Some(o) = state else {
-        let Ok(permit) = r.permits.clone().try_acquire_owned() else { return Ok(Look::Full) };
-        if has_key(store, env, entry, seq).await? {
+        if has_key(store, env, &entry, seq).await? {
             let claim = RunState::running(&r.machine, 1, now);
-            if let Some(etag) = store.put_if_match(&sk, &claim.to_body(), None).await? {
-                start(st, r, sk, etag, claim, Target::Job { entry: entry.clone(), seq }, permit);
+            let body = claim.to_body();
+            // The entry once more: this server may have stood still for days since it read it.
+            let (etag, still) = futures::join!(store.put_if_match(&sk, &body, None), get_entry(store, env, seq));
+            if let Some(etag) = etag? {
+                if still?.is_none() {
+                    let _ = store.delete(&sk).await;
+                    return Ok(over(store, env, seq, job).await);
+                }
+                start(st, r, sk, etag, claim, Target::Job { entry, seq }, permit);
             }
         }
         return Ok(Look::Waits);
@@ -547,15 +568,13 @@ async fn look_at(st: &Arc<State>, r: &Arc<Runner>, seq: i64, job: &mut Open) -> 
         return Ok(over(store, env, seq, job).await);
     }
     if r.takes(&sk, &s, now) {
-        let Ok(permit) = r.permits.clone().try_acquire_owned() else { return Ok(Look::Full) };
-        if has_key(store, env, entry, seq).await? {
-            take_over(st, r, sk, o.etag, s, JOB_ATTEMPTS, Target::Job { entry: entry.clone(), seq }, permit).await?;
+        if has_key(store, env, &entry, seq).await? {
+            take_over(st, r, sk, o.etag, s, JOB_ATTEMPTS, Target::Job { entry, seq }, permit).await?;
         }
     } else {
         // It is tried again later, or another server is at it until then.
         job.at = if s.state == "retry" { s.retry_at.unwrap_or(0) } else { s.lease };
         if job.at > now {
-            job.entry = None;
             r.due(job.at);
         }
     }

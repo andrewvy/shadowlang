@@ -91,6 +91,7 @@ const COMMANDS: &[(&str, &[&str])] = &[
             "tls-key",
             "no-background",
             "jobs",
+            "events",
             "request-memory",
             "client-ip-header",
             "secure-cookies",

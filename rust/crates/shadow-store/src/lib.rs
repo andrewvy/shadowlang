@@ -29,7 +29,7 @@ pub mod recent;
 pub mod sigv4;
 
 use async_trait::async_trait;
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use shadow_core::{FsStore, StoredObject, etag_of};
 use std::collections::BTreeMap;
@@ -134,13 +134,7 @@ pub trait ObjectStore: Send + Sync {
     }
     /// [`ObjectStore::get_body`] of many keys, results in order, [`PARALLEL_READS`] at a time.
     async fn get_bodies(&self, keys: &[String]) -> Vec<Result<Option<String>>> {
-        // Made up front (a future does nothing until polled): a lazy map here is not `Send` for
-        // every lifetime, which `async_trait` needs.
-        let mut reads = Vec::with_capacity(keys.len());
-        for k in keys {
-            reads.push(self.get_body(k));
-        }
-        futures::stream::iter(reads).buffered(PARALLEL_READS).collect().await
+        read_each(self, keys).await
     }
     /// Create-only write. Returns false if the key already exists.
     async fn put_if_absent(&self, key: &str, body: &str) -> Result<bool>;
@@ -158,6 +152,11 @@ pub trait ObjectStore: Send + Sync {
     }
     /// Listing is only for tooling and GC. Nothing in the runtime discovers state by listing.
     async fn list(&self, prefix: &str) -> Result<Vec<String>>;
+    /// [`ObjectStore::list`] in parts, for what may be too much to hold in memory at once: some of
+    /// the keys, and what to ask for the next ones with, if there are more. A part may be empty.
+    async fn list_part(&self, prefix: &str, _from: Option<&str>) -> Result<(Vec<String>, Option<String>)> {
+        Ok((self.list(prefix).await?, None))
+    }
     async fn describe(&self) -> Result<StoreInfo> {
         Ok(StoreInfo::default())
     }
@@ -194,6 +193,26 @@ pub trait ObjectStore: Send + Sync {
     /// copies of immutable objects keeps these too, so reading them back costs no round trip.
     /// Wrappers over a caching store pass it on; the rest ignore it.
     async fn remember(&self, _items: &[(String, String)]) {}
+}
+
+/// [`ObjectStore::get_bodies`] for a store with no quicker way than to read each key by itself.
+pub async fn read_each<S: ObjectStore + ?Sized>(store: &S, keys: &[String]) -> Vec<Result<Option<String>>> {
+    // Made up front (a future does nothing until polled): a lazy map here is not `Send` for every
+    // lifetime, which `async_trait` needs.
+    let mut reads = Vec::with_capacity(keys.len());
+    for k in keys {
+        reads.push(store.get_body(k));
+    }
+    futures::stream::iter(reads).buffered(PARALLEL_READS).collect().await
+}
+
+/// Everything under a prefix, a part at a time ([`ObjectStore::list_part`]).
+pub fn list_parts<'a>(store: &'a dyn ObjectStore, prefix: &'a str) -> impl Stream<Item = Result<Vec<String>>> + Send + 'a {
+    futures::stream::try_unfold(Some(None), move |at: Option<Option<String>>| async move {
+        let Some(from) = at else { return Ok(None) };
+        let (keys, next) = store.list_part(prefix, from.as_deref()).await?;
+        Ok(Some((keys, next.map(Some))))
+    })
 }
 
 fn no_bytes(key: &str) -> StoreError {

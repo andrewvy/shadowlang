@@ -13,6 +13,7 @@ pub mod compile;
 mod cost;
 pub mod crypto;
 pub mod durable;
+pub mod ended;
 pub mod eval;
 pub mod grown;
 pub mod handlers;

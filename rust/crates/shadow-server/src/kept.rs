@@ -19,7 +19,7 @@
 use async_trait::async_trait;
 use serde_json::Value;
 use shadow_core::StoredObject;
-use shadow_store::{ObjectStore, Result, StoreError, StoreInfo};
+use shadow_store::{ObjectStore, Result, StoreError, StoreInfo, read_each};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -290,8 +290,20 @@ impl ObjectStore for KeptStore {
         if self.mine(key) { self.data.put_if_match(key, body, etag).await } else { self.hub.put_if_match(key, body, etag).await }
     }
 
+    async fn get_body(&self, key: &str) -> Result<Option<String>> {
+        if self.mine(key) { self.data.get_body(key).await } else { Ok(self.get(key).await?.map(|o| o.body)) }
+    }
+
+    async fn get_bodies(&self, keys: &[String]) -> Vec<Result<Option<String>>> {
+        if keys.iter().all(|k| self.mine(k)) { self.data.get_bodies(keys).await } else { read_each(self, keys).await }
+    }
+
     async fn list(&self, prefix: &str) -> Result<Vec<String>> {
         if self.mine(prefix) { self.data.list(prefix).await } else { self.via_hub(self.hub.list(prefix)).await }
+    }
+
+    async fn list_part(&self, prefix: &str, from: Option<&str>) -> Result<(Vec<String>, Option<String>)> {
+        if self.mine(prefix) { self.data.list_part(prefix, from).await } else { Ok((self.list(prefix).await?, None)) }
     }
 
     async fn describe(&self) -> Result<StoreInfo> {

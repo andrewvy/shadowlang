@@ -112,6 +112,11 @@ pub struct ServeOptions {
     pub background_ms: u64,
     /// Most schedule runs and jobs this server runs at once.
     pub background_concurrency: usize,
+    /// How long events stay, in ms (`shadow serve --events 7d`). A topic's newest one always does.
+    pub events_ms: i64,
+    /// When this server first looks whether to clear away what is over (upkeep.rs), in ms from its
+    /// start. One that runs no schedules and jobs never does.
+    pub upkeep_ms: u64,
     /// What serves the `CodeStore` effect (`shadow serve --code-store`): crate shadow-codestore's store service.
     pub code_store: Option<Arc<dyn crate::codestore::CodeStoreHost>>,
     /// What the `Objects` effect reads and writes (`shadow serve --objects <bucket or folder>`).
@@ -158,6 +163,8 @@ impl Default for ServeOptions {
             config: Default::default(),
             background_ms: 1000,
             background_concurrency: 16,
+            events_ms: 7 * 24 * 3_600_000,
+            upkeep_ms: 60_000,
             code_store: None,
             objects: None,
             master_key: None,
@@ -2751,6 +2758,9 @@ pub async fn serve(cb: Codebase, mut envs: Environments, env: &str, mut opts: Se
     });
     // Schedules and jobs run here, in the app's own servers: never on the Hub.
     crate::background::spawn(&st, opts.background_ms, opts.background_concurrency);
+    if opts.background_ms > 0 {
+        crate::upkeep::spawn(&st, Duration::from_millis(opts.upkeep_ms), opts.events_ms);
+    }
     let listener = bind_listener(&opts.host, opts.port).await?;
     let addr = listener.local_addr()?;
     let _ = st.listens.set(addr);

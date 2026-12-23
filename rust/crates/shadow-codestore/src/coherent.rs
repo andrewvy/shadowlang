@@ -433,6 +433,9 @@ impl ObjectStore for CoherentStore {
         }
         Ok(keys)
     }
+    async fn list_part(&self, prefix: &str, from: Option<&str>) -> R<(Vec<String>, Option<String>)> {
+        self.inner.list_part(prefix, from).await
+    }
     async fn delete(&self, key: &str) -> R<bool> {
         self.may_write(key)?;
         let mut writing = self.writing(key);

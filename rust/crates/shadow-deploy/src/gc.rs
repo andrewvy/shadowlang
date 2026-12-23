@@ -3,11 +3,16 @@
 //! Code, history, environment records, approvals and the trust log are never
 //! collected here; the hub refuses to delete them at all. Only these:
 //!
+//! What is left of jobs, schedules' runs and workflows that ended a while ago
+//! (shadow_runtime::ended). An app's servers do this and the next by themselves, once a day.
+//!
 //! Event topics. Entries older than the retention are removed. The collector
 //! first raises the topic's floor (compare-and-swap, only upward), then deletes
 //! entries below it, so a reader that finds an entry missing knows from the floor
 //! that it was collected and moves on. Head and floor stay, so sequence numbers
-//! never restart and Last-Event-ID keeps meaning the same thing.
+//! never restart and Last-Event-ID keeps meaning the same thing. A topic's newest
+//! event stays as well, however old it is: a page that comes back after a long time
+//! hears that one at least, and loads its part again.
 //!
 //! Files. A file (Files.save) is kept while its sha256 appears anywhere in the
 //! environment's data (table rows, event entries, anything else under
@@ -26,12 +31,17 @@
 
 use crate::env::Environments;
 use crate::{Result, err, store_err};
+use futures::TryStreamExt;
+use futures::future::try_join_all;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use shadow_core::nested;
+use shadow_core::{StoredObject, nested};
+use shadow_runtime::background::READS;
+use shadow_runtime::ended::{self, Cleared};
 use shadow_runtime::tablecheck::read_sql_state;
-use shadow_store::ObjectStore;
+use shadow_store::{ObjectStore, PARALLEL_READS, list_parts};
 use std::collections::{BTreeMap, BTreeSet};
+use std::pin::pin;
 
 const DAY: f64 = 24.0 * 3_600_000.0;
 
@@ -86,6 +96,9 @@ pub struct FilesReport {
 pub struct GcReport {
     pub env: String,
     pub dry_run: bool,
+    /// Jobs, schedules' runs and workflows that ended a while ago.
+    #[serde(default)]
+    pub ended: Cleared,
     pub topics: Vec<TopicReport>,
     pub files: FilesReport,
     /// Files promote made for static recipes (`cache/outputs/`), shared by every environment.
@@ -265,65 +278,76 @@ pub fn file_meta_key(env: &str, sha: &str) -> String {
 }
 
 pub async fn collect_events(store: &dyn ObjectStore, env: &str, opts: &GcOptions) -> Result<Vec<TopicReport>> {
-    let now = opts.now.unwrap_or_else(now_ms) as f64;
-    let cutoff = now - opts.events_older_than_ms.unwrap_or(7.0 * DAY);
+    let cutoff = opts.now.unwrap_or_else(now_ms) as f64 - opts.events_older_than_ms.unwrap_or(7.0 * DAY);
     let base = format!("data/{env}/events/");
-    let mut by_topic: IndexMap<String, Vec<String>> = IndexMap::new();
-    for k in store.list(&base).await.map_err(store_err)? {
-        let mut parts = k[base.len()..].split('/');
-        let (Some(topic), Some(leaf)) = (parts.next(), parts.next()) else { continue };
-        if topic.is_empty() {
-            continue;
-        }
-        by_topic.entry(topic.to_string()).or_default().push(leaf.to_string());
-    }
-    by_topic.sort_by(|a, _, b, _| shadow_core::hash::utf16_cmp(a, b));
-    let mut out = vec![];
-    for (topic, leaves) in by_topic {
-        let dir = format!("{base}{topic}/");
-        let head = number(store.get(&format!("{dir}head")).await.map_err(store_err)?.as_ref().map(|o| o.body.as_str())) as i64;
-        let floor_obj = store.get(&format!("{dir}floor")).await.map_err(store_err)?;
-        let floor = (number(floor_obj.as_ref().map(|o| o.body.as_str())) as i64).max(1);
-        // Walk up from the floor while entries are old. Missing entries (holes) are passed
-        // over, but the floor only moves past them when a later entry is old too.
-        let mut next = floor;
-        for seq in floor..=head {
-            let Some(o) = store.get(&format!("{dir}{seq}")).await.map_err(store_err)? else { continue };
-            // damaged: as old as can be
-            let time = serde_json::from_str::<serde_json::Value>(&o.body).ok().and_then(|v| v.get("time").and_then(|t| t.as_f64())).unwrap_or(0.0);
-            if time >= cutoff {
-                break;
+    let mut out: IndexMap<String, TopicReport> = IndexMap::new();
+    let mut parts = pin!(list_parts(store, &base));
+    while let Some(keys) = parts.try_next().await.map_err(store_err)? {
+        let entries: Vec<(&str, &str, &String)> = keys.iter().filter_map(|k| k[base.len()..].split_once('/').map(|(topic, leaf)| (topic, leaf, k))).collect();
+        let topics: BTreeSet<&str> = entries.iter().map(|(topic, ..)| *topic).filter(|t| !t.is_empty() && !out.contains_key(*t)).collect();
+        for some in topics.into_iter().collect::<Vec<_>>().chunks(READS) {
+            for t in try_join_all(some.iter().map(|t| pass_old_events(store, &base, t, cutoff, opts.dry_run))).await? {
+                out.insert(t.topic.clone(), t);
             }
-            next = seq + 1;
         }
-        let stale: Vec<i64> = leaves
-            .iter()
-            .filter(|l| !l.is_empty() && l.bytes().all(|c| c.is_ascii_digit()))
-            .filter_map(|l| l.parse::<i64>().ok())
-            .filter(|n| *n < next)
-            .collect();
+        let mut old = vec![];
+        for (topic, leaf, key) in entries {
+            if let Some(t) = out.get_mut(topic)
+                && leaf.parse().is_ok_and(|seq: i64| seq < t.floor)
+            {
+                t.removed += 1;
+                old.push(key);
+            }
+        }
         if !opts.dry_run {
-            if next > floor {
-                // Raise the floor first, so readers know what is about to go.
-                loop {
-                    let cur = store.get(&format!("{dir}floor")).await.map_err(store_err)?;
-                    let at = number(cur.as_ref().map(|o| o.body.as_str()));
-                    if (if at == 0.0 { 1.0 } else { at }) >= next as f64 {
-                        break;
-                    }
-                    if store.put_if_match(&format!("{dir}floor"), &next.to_string(), cur.as_ref().map(|c| c.etag.as_str())).await.map_err(store_err)?.is_some()
-                    {
-                        break;
-                    }
-                }
-            }
-            for seq in &stale {
-                store.delete(&format!("{dir}{seq}")).await.map_err(store_err)?;
+            for some in old.chunks(READS) {
+                try_join_all(some.iter().map(|k| store.delete(k))).await.map_err(store_err)?;
             }
         }
-        out.push(TopicReport { topic, head, floor: floor.max(next), removed: stale.len() });
     }
-    Ok(out)
+    out.sort_by(|a, _, b, _| shadow_core::hash::utf16_cmp(a, b));
+    Ok(out.into_values().collect())
+}
+
+/// Raise a topic's floor over its events from before `cutoff`, but not over its newest one.
+async fn pass_old_events(store: &dyn ObjectStore, base: &str, topic: &str, cutoff: f64, dry_run: bool) -> Result<TopicReport> {
+    let (head_key, floor_key) = (format!("{base}{topic}/head"), format!("{base}{topic}/floor"));
+    let (head, floor) = futures::try_join!(store.get(&head_key), store.get(&floor_key)).map_err(store_err)?;
+    let at = |o: Option<&StoredObject>| number(o.map(|o| o.body.as_str())) as i64;
+    let (head, floor) = (at(head.as_ref()), at(floor.as_ref()).max(1));
+    // Walk up from the floor. What isn't there (holes) is passed over, but the floor only moves past
+    // it when something later is old too.
+    let (mut next, mut newest, mut seq, mut some) = (floor, None, floor, 1);
+    'walk: while seq <= head {
+        let keys: Vec<String> = (seq..=head).take(some).map(|n| format!("{base}{topic}/{n}")).collect();
+        for body in store.get_bodies(&keys).await {
+            seq += 1;
+            let Some(body) = body.map_err(store_err)? else { continue };
+            let e: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            let is_event = e.get("data").is_some();
+            // Damaged: as old as can be.
+            if e["time"].as_f64().unwrap_or(0.0) < cutoff {
+                next = seq;
+                newest = Some(seq - 1).filter(|_| is_event).or(newest);
+            } else if is_event {
+                newest = None;
+                break 'walk;
+            }
+        }
+        // Most often there is little to go.
+        some = (some * 2).min(PARALLEL_READS);
+    }
+    let next = newest.unwrap_or(next);
+    // The floor first, so that readers know what is about to go.
+    while next > floor && !dry_run {
+        let cur = store.get(&floor_key).await.map_err(store_err)?;
+        if at(cur.as_ref()) >= next
+            || store.put_if_match(&floor_key, &next.to_string(), cur.as_ref().map(|c| c.etag.as_str())).await.map_err(store_err)?.is_some()
+        {
+            break;
+        }
+    }
+    Ok(TopicReport { topic: topic.into(), head, floor: next, removed: 0 })
 }
 
 /// sha256es the code an environment serves, or could roll back to, mentions.
@@ -476,10 +500,12 @@ pub async fn collect_garbage(envs: &mut Environments, env: &str, opts: &GcOption
         return Err(err("missing", format!("no environment {env}")));
     }
     let store = envs.cb.store.clone();
+    // What it was given may name files.
+    let ended = ended::clear(store.as_ref(), env, opts.now.unwrap_or_else(now_ms), opts.dry_run).await.map_err(store_err)?;
     let topics = collect_events(store.as_ref(), env, opts).await?;
     let files = collect_files(envs, env, opts).await?;
     let outputs = if opts.data_only { None } else { Some(collect_outputs(store.as_ref(), opts).await?).filter(|o| o.total > 0) };
-    Ok(GcReport { env: env.into(), dry_run: opts.dry_run, topics, files, outputs })
+    Ok(GcReport { env: env.into(), dry_run: opts.dry_run, ended, topics, files, outputs })
 }
 
 pub fn format_gc(r: &GcReport) -> String {
@@ -512,6 +538,7 @@ pub fn format_gc(r: &GcReport) -> String {
             }
         ));
     }
+    lines.push(format!("  finished work: {verb} what is left of {}", r.ended));
     if let Some(o) = &r.outputs {
         lines.push(format!("  static outputs: {} stored, {} named by live versions, {verb} {}, {} just made", o.total, o.live, o.removed.len(), o.waiting));
     }

@@ -315,17 +315,18 @@ async fn handle(req: Request<Incoming>, sh: Shared) -> Result<Response<Body>, Lo
     let head = method == "HEAD";
     if method == "GET" && key.is_empty() && qp("list-type").as_deref() == Some("2") {
         let prefix = format!("{bucket}/{}", qp("prefix").unwrap_or_default());
-        let all: Vec<String> = objects.lock().unwrap().keys().filter(|k| k.starts_with(&prefix)).cloned().collect();
-        let start: usize = qp("continuation-token").and_then(|t| t.parse().ok()).unwrap_or(0);
-        let page: Vec<&String> = all.iter().skip(start).take(sh.o.page_size.unwrap_or(1000)).collect();
-        let more = start + page.len() < all.len();
+        // The token is the last key of the page before, so what is deleted meanwhile shifts nothing.
+        let after = qp("continuation-token").unwrap_or_default();
+        let all: Vec<String> = objects.lock().unwrap().keys().filter(|k| k.starts_with(&prefix) && **k > after).cloned().collect();
+        let page: Vec<&String> = all.iter().take(sh.o.page_size.unwrap_or(1000)).collect();
+        let more = page.len() < all.len();
         let mut xml = format!(r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><Name>{}</Name><KeyCount>{}</KeyCount>"#, esc(&bucket), page.len());
         for k in &page {
             xml.push_str(&format!("<Contents><Key>{}</Key></Contents>", esc(&k[bucket.len() + 1..])));
         }
         xml.push_str(&format!("<IsTruncated>{more}</IsTruncated>"));
         if more {
-            xml.push_str(&format!("<NextContinuationToken>{}</NextContinuationToken>", start + page.len()));
+            xml.push_str(&format!("<NextContinuationToken>{}</NextContinuationToken>", esc(page[page.len() - 1])));
         }
         xml.push_str("</ListBucketResult>");
         return Ok(reply(200, &[("content-type", "application/xml".into())], xml, false));

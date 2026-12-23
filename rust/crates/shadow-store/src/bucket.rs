@@ -5,7 +5,7 @@
 //!   put_if_absent  PUT with If-None-Match: *        (GCS: x-goog-if-generation-match: 0)
 //!   put_if_match   PUT with If-Match: "<etag>"      (GCS: x-goog-if-generation-match: <generation>)
 //!   get            GET; the ETag (GCS: the generation) is what the next CAS compares
-//!   list           ListObjectsV2, every page
+//!   list           ListObjectsV2, every page (list_part: one)
 //!   delete         HEAD then DELETE (only garbage collection deletes)
 //!
 //! Credentials come only from the environment, never from the address.
@@ -350,36 +350,36 @@ impl ObjectStore for BucketStore {
     }
 
     async fn list(&self, prefix: &str) -> Result<Vec<String>> {
-        let mut out = Vec::new();
-        let mut token: Option<String> = None;
-        loop {
-            let mut u = self.object_url(None);
-            {
-                let mut q = u.query_pairs_mut();
-                q.append_pair("list-type", "2");
-                q.append_pair("prefix", &format!("{}{prefix}", self.opts.prefix));
-                if let Some(t) = &token {
-                    q.append_pair("continuation-token", t);
-                }
-            }
-            let (r, _) = self.request("GET", &u, None, &[]).await?;
-            if !r.ok() {
-                return Err(Self::fail(&r, &format!("LIST {prefix}")));
-            }
-            let xml = r.text();
-            for k in xml_all(&xml, "Key") {
-                if let Some(k) = k.strip_prefix(&self.opts.prefix) {
-                    out.push(k.to_string());
-                }
-            }
-            let truncated = xml_all(&xml, "IsTruncated").first().is_some_and(|t| t.trim().eq_ignore_ascii_case("true"));
-            token = if truncated { xml_all(&xml, "NextContinuationToken").into_iter().next().filter(|t| !t.is_empty()) } else { None };
-            if token.is_none() {
-                break;
-            }
+        let (mut out, mut next) = self.list_part(prefix, None).await?;
+        while let Some(from) = next {
+            let (keys, more) = self.list_part(prefix, Some(&from)).await?;
+            out.extend(keys);
+            next = more;
         }
         out.sort_by(|a, b| shadow_core::hash::utf16_cmp(a, b));
         Ok(out)
+    }
+
+    /// One page of the bucket's answer (1,000 keys).
+    async fn list_part(&self, prefix: &str, from: Option<&str>) -> Result<(Vec<String>, Option<String>)> {
+        let mut u = self.object_url(None);
+        {
+            let mut q = u.query_pairs_mut();
+            q.append_pair("list-type", "2");
+            q.append_pair("prefix", &format!("{}{prefix}", self.opts.prefix));
+            if let Some(t) = from {
+                q.append_pair("continuation-token", t);
+            }
+        }
+        let (r, _) = self.request("GET", &u, None, &[]).await?;
+        if !r.ok() {
+            return Err(Self::fail(&r, &format!("LIST {prefix}")));
+        }
+        let xml = r.text();
+        let keys = xml_all(&xml, "Key").iter().filter_map(|k| Some(k.strip_prefix(&self.opts.prefix)?.to_string())).collect();
+        let truncated = xml_all(&xml, "IsTruncated").first().is_some_and(|t| t.trim().eq_ignore_ascii_case("true"));
+        let next = xml_all(&xml, "NextContinuationToken").into_iter().next().filter(|t| truncated && !t.is_empty());
+        Ok((keys, next))
     }
 
     async fn delete(&self, key: &str) -> Result<bool> {

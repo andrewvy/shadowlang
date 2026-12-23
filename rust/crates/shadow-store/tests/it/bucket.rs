@@ -3,12 +3,13 @@
 
 use crate::s3;
 
+use futures::StreamExt;
 use s3::{FakeBucket, FakeOptions, fake_bucket_with};
 use serde_json::Value;
 use shadow_store::bucket::{BucketOptions, BucketStore, Flavor};
 use shadow_store::check::check_store;
 use shadow_store::sigv4::{self, Credentials};
-use shadow_store::{DirStore, MemoryStore, ObjectStore};
+use shadow_store::{DirStore, MemoryStore, ObjectStore, list_parts};
 use std::path::PathBuf;
 use url::Url;
 
@@ -84,6 +85,18 @@ async fn bucket_passes_the_store_check() {
         }
         let keys = s.list("").await.unwrap();
         assert_eq!(keys, vec!["a b/c+d", "refs/env/human:you", "x/y!'()*", "ünï/😀"]);
+        // A part at a time, while what was listed is deleted.
+        let mut parts = std::pin::pin!(list_parts(&s, "").map(Result::unwrap));
+        let mut seen = vec![];
+        while let Some(part) = parts.next().await {
+            assert!(part.len() <= 2, "{part:?}");
+            for k in part {
+                assert!(s.delete(&k).await.unwrap());
+                seen.push(k);
+            }
+        }
+        assert_eq!(seen, keys);
+        assert!(s.list("").await.unwrap().is_empty());
         f.close().await;
     }
 }

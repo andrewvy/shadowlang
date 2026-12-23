@@ -53,6 +53,7 @@ corosensei = "0.3"
 ravif = { version = "0.13", default-features = false, features = ["threading"] }
 
 [dev-dependencies]
+async-trait.workspace = true
 tokio.workspace = true
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
 p256 = { version = "0.13", features = ["ecdsa"] }

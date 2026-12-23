@@ -22,16 +22,22 @@ pub struct Away {
     inner: Arc<dyn ObjectStore>,
     mood: watch::Sender<Mood>,
     keeps: AtomicBool,
+    full: AtomicBool,
 }
 
 impl Away {
     pub fn new(inner: Arc<dyn ObjectStore>) -> Arc<Away> {
-        Arc::new(Away { inner, mood: watch::Sender::new(Mood::Answers), keeps: AtomicBool::new(false) })
+        Arc::new(Away { inner, mood: watch::Sender::new(Mood::Answers), keeps: AtomicBool::new(false), full: AtomicBool::new(false) })
     }
 
     /// From now on it refuses every delete, as a bucket does if the key doesn't allow any.
     pub fn keeps_all(&self) {
         self.keeps.store(true, Relaxed);
+    }
+
+    /// From now on it takes nothing new, as a disk with no room left.
+    pub fn is_full(&self) {
+        self.full.store(true, Relaxed);
     }
 
     pub fn goes(&self, prefix: &str) {
@@ -54,6 +60,11 @@ impl Away {
             _ => Ok(()),
         }
     }
+
+    async fn takes(&self, key: &str) -> Result<()> {
+        self.answers(key).await?;
+        if self.full.load(Relaxed) { Err(StoreError::Store("no space left on device".into())) } else { Ok(()) }
+    }
 }
 
 #[async_trait]
@@ -63,11 +74,11 @@ impl ObjectStore for Away {
         self.inner.get(key).await
     }
     async fn put_if_absent(&self, key: &str, body: &str) -> Result<bool> {
-        self.answers(key).await?;
+        self.takes(key).await?;
         self.inner.put_if_absent(key, body).await
     }
     async fn put_if_match(&self, key: &str, body: &str, etag: Option<&str>) -> Result<Option<String>> {
-        self.answers(key).await?;
+        self.takes(key).await?;
         self.inner.put_if_match(key, body, etag).await
     }
     async fn list(&self, prefix: &str) -> Result<Vec<String>> {

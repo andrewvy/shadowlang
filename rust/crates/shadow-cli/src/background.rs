@@ -96,6 +96,12 @@ async fn job_names(ws: &mut Workspace, rec: &EnvRecord) -> HashMap<String, Strin
     out
 }
 
+/// The job with a number. There is none if it was never queued, or ended a while ago.
+async fn job(store: &dyn ObjectStore, env: &str, seq: i64) -> R<bg::JobEntry> {
+    let entry = bg::get_entry(store, env, seq).await.map_err(store_err)?.filter(|e| e.hole != Some(true));
+    entry.ok_or_else(|| err("missing", format!("no job {seq} in {env}")))
+}
+
 pub async fn jobs_command(ws: &mut Workspace, pos: &[String], data: Option<&str>) -> R<(String, Value)> {
     let sub = pos.get(1).map(String::as_str).unwrap_or("");
     match sub {
@@ -110,8 +116,7 @@ pub async fn jobs_command(ws: &mut Workspace, pos: &[String], data: Option<&str>
             let now = now_ms();
             if sub == "retry" {
                 let seq: i64 = what.parse().map_err(|_| err("usage", "shadow jobs retry <env> <job number>"))?;
-                let entry =
-                    bg::get_entry(store.as_ref(), &env, seq).await.map_err(store_err)?.ok_or_else(|| err("missing", format!("no job {seq} in {env}")))?;
+                let entry = job(store.as_ref(), &env, seq).await?;
                 // The failed job stays recorded; a fresh copy goes on the queue.
                 let copy = bg::JobEntry { at: now, enqueued: now, key: None, ..entry };
                 let new = bg::enqueue(store.as_ref(), &env, &copy).await.map_err(store_err)?.unwrap_or(0);
@@ -131,7 +136,10 @@ pub async fn jobs_command(ws: &mut Workspace, pos: &[String], data: Option<&str>
             let names = job_names(ws, &rec).await;
             let (pending, failed) = bg::scan(store.as_ref(), &env).await.map_err(store_err)?;
             let targets: Vec<i64> = match what.parse::<i64>() {
-                Ok(seq) => vec![seq],
+                Ok(seq) => {
+                    job(store.as_ref(), &env, seq).await?;
+                    vec![seq]
+                }
                 Err(_) => pending.iter().chain(failed.iter()).filter(|p| names.get(&p.entry.f) == Some(&what)).map(|p| p.seq).collect(),
             };
             let mut dropped = vec![];

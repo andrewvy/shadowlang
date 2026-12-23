@@ -195,7 +195,8 @@ Environments
   shadow schedules [<env>]                  when each schedule runs next, and how its last runs went
   shadow jobs [<env>] | jobs retry <env> <n> | jobs drop <env> <n|function>   the job queue (with --data: the app's own store)
   shadow workflows [<env>] | workflows cancel <env> <run>   workflow runs that have not ended: what each waits for
-  shadow gc [<env>] [--events 7d] [--files 1d] [--dry-run]   delete old events and files that nothing uses
+  shadow gc [<env>] [--events 7d] [--files 1d] [--dry-run]   delete files that nothing uses, old events, and what is
+                                            left of finished work (servers do all but the files, once a day)
   shadow check [env] [--from main] | promote [env] [--from main] [--one-way] [--drop-pending <function>] [--notify <urls>]
                  [--grant Clock,Net<https://..>]   grant what this version needs in the same change
   shadow rollback <env> [--to <version>]    serve the version before again, or an earlier one (env show lists them)
@@ -211,6 +212,7 @@ Environments
                                             and answers reads from memory (one machine; others wait for the lease)
                [--tls-cert c.pem --tls-key k.pem]   HTTP/2 over TLS, HTTP/1.1 on the same port
                [--no-background] [--jobs 16]  run no schedules or jobs here | at most N at once (default 16)
+               [--events 7d]                how long events stay (default 7d)
                [--request-memory 256]       MiB the code of one request or job may hold (default 256; 0: no limit)
                [--db sqlite:app.db]         where typed tables live (or SHADOW_DB; also postgres://..); by default
                                             SQLite in the data folder (<--data folder>/sqlite/<env>.db, else
@@ -2888,6 +2890,12 @@ async fn serve_command(ws: &mut Workspace, a: &Args) -> R<u8> {
     }
     if let Some(n) = a.flag("jobs") {
         opts.background_concurrency = n.parse().ok().filter(|n| *n > 0).ok_or_else(|| err("usage", "--jobs takes a whole number above 0"))?;
+    }
+    if let Some(ms) = duration_flag(a, "events")? {
+        if ms < 60_000.0 {
+            return Err(err("usage", "--events takes at least a minute (1m): a page that connects again asks for what it missed"));
+        }
+        opts.events_ms = ms as i64;
     }
     if let Some(n) = a.flag("request-memory") {
         let mib: usize = n.parse().map_err(|_| err("usage", "--request-memory takes a whole number of MiB, or 0 for no limit"))?;
