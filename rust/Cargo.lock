@@ -3117,6 +3117,7 @@ dependencies = [
 name = "shadow-tools"
 version = "0.6.0"
 dependencies = [
+ "futures",
  "indexmap",
  "regex",
  "serde",

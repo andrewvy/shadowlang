@@ -147,6 +147,15 @@ fn render_matches_the_corpus() {
             }
             continue;
         }
+        // S0501 was only for edits that name their base. A file that is saved is compared too, and
+        // its title says what happened.
+        if e[0] == "S0501" {
+            let got = got.unwrap_or_default();
+            if !got.starts_with("S0501: changed in the meantime\n\n") || !got.contains("`shadow pull <file>`") {
+                bad.push(format!("explain S0501: got {got:?}"));
+            }
+            continue;
+        }
         // S0909 said that libraries can't hold tables; they can, under their own name.
         if e[0] == "S0909" {
             let got = got.unwrap_or_default();
@@ -223,7 +232,7 @@ fn render_matches_the_corpus() {
                 && !l.starts_with("shadowed_impl ")
                 && !l.starts_with("whole_table ")
         })
-        .map(|l| format!("{l}\n"))
+        .map(|l| format!("{l}\n").replace("S0501  changed in the meantime", "S0501  stale base"))
         .collect();
     let index = if explain_index().ends_with('\n') { index } else { index.trim_end_matches('\n').to_string() };
     if index != corpus["index"].as_str().unwrap() {

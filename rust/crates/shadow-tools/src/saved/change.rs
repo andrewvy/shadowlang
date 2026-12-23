@@ -1,0 +1,154 @@
+//! What others changed on a branch, for programs and for people.
+
+use serde_json::{Map, Value, json};
+use shadow_deploy::look::Look;
+use shadow_deploy::requests::title_of;
+
+/// What became of a definition on the branch.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Became {
+    Changed,
+    Deleted,
+    Renamed(String),
+    /// It is new in the file, and the branch has another one.
+    Taken,
+}
+
+/// What somebody did on the branch to a definition that a file has too.
+#[derive(Clone, Debug)]
+pub struct Change {
+    /// What the file calls it.
+    pub name: String,
+    pub became: Became,
+    /// The author, what they said that they did, and when. None if that isn't known.
+    pub by: Option<(String, String, String)>,
+    /// The hash of the version that the file has it from, and of the branch's now.
+    pub from: Option<String>,
+    pub now: Option<String>,
+    /// Only its docs changed, or who may use it.
+    pub docs_only: bool,
+}
+
+impl Change {
+    /// `"Greet in the evening" by ada, 5 min ago`.
+    pub fn said(&self, look: &Look) -> Option<String> {
+        let (author, intent, time) = self.by.as_ref()?;
+        Some(format!("\"{}\" by {}, {}", title_of(intent), look.who(author), look.ago(time)))
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut m = Map::new();
+        m.insert("name".into(), json!(self.name));
+        m.insert("expected".into(), json!(self.from));
+        m.insert("actual".into(), json!(self.now));
+        if let Became::Renamed(to) = &self.became {
+            m.insert("renamedTo".into(), json!(to));
+        }
+        if self.docs_only {
+            m.insert("docsOnly".into(), json!(true));
+        }
+        if let Some((author, intent, time)) = &self.by {
+            m.insert("author".into(), json!(author));
+            m.insert("intent".into(), json!(intent));
+            m.insert("time".into(), json!(time));
+        }
+        Value::Object(m)
+    }
+}
+
+/// `hello`, `hello and home`, `hello, home and 3 more`.
+fn list(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => (*one).into(),
+        [some @ .., last] if names.len() < 6 => format!("{} and {last}", some.join(", ")),
+        some => format!("{} and {} more", some[..4].join(", "), some.len() - 4),
+    }
+}
+
+impl Change {
+    /// What a file has that it calls so. A guide is the file.
+    fn called<'a>(&'a self, label: &'a str) -> &'a str {
+        if self.name.starts_with("guide ") { label } else { &self.name }
+    }
+
+    /// The command that shows what the branch has.
+    pub fn shown_by(&self) -> String {
+        match (self.name.split_once(' '), &self.became) {
+            // A guide or a page.
+            (Some((_, name)), _) => format!("shadow doc {name}"),
+            (None, Became::Renamed(to)) => format!("shadow view {to}"),
+            (None, _) => format!("shadow view {}", self.name),
+        }
+    }
+
+    /// Of one that both changed.
+    pub fn both(&self, label: &str, branch: &str) -> String {
+        let name = self.called(label);
+        match &self.became {
+            Became::Changed => format!("`{name}` was changed here and on {branch}"),
+            Became::Deleted => format!("`{name}` was changed here and deleted on {branch}"),
+            Became::Renamed(to) => format!("`{name}` was changed here, and is called `{to}` on {branch} now"),
+            Became::Taken => format!("{branch} has another `{name}`"),
+        }
+    }
+}
+
+/// The flag that a command takes for a branch.
+pub fn on(branch: &str) -> String {
+    if branch == "main" { String::new() } else { format!(" --on {branch}") }
+}
+
+/// The ones that one change did the same to, together. One that was renamed stands alone.
+pub fn grouped(changes: &[Change]) -> Vec<Vec<&Change>> {
+    // What uses a renamed definition reads differently too, and nobody changed it.
+    let renamed = changes.iter().any(|c| matches!(c.became, Became::Renamed(_)));
+    let mut groups: Vec<Vec<&Change>> = vec![];
+    for c in changes.iter().filter(|c| !renamed || c.by.is_some()) {
+        let alike = |g: &&mut Vec<&Change>| (&g[0].by, &g[0].became, g[0].docs_only) == (&c.by, &c.became, c.docs_only);
+        match groups.iter_mut().find(alike).filter(|_| !matches!(c.became, Became::Renamed(_))) {
+            Some(group) => group.push(c),
+            None => groups.push(vec![c]),
+        }
+    }
+    groups
+}
+
+/// For people: a line for each change, with the names that it did the same to, what `words` says
+/// of them, and who it was by. Of many changes, only how many more names there are.
+fn told(look: &Look, label: &str, changes: &[Change], words: impl Fn(&str, bool, &Change) -> String, so: &str) -> Vec<String> {
+    const LINES: usize = 6;
+    let groups = grouped(changes);
+    let shown = if groups.len() > LINES + 1 { LINES } else { groups.len() };
+    let line = |group: &Vec<&Change>| {
+        let names: Vec<&str> = group.iter().map(|c| c.called(label)).collect();
+        words(&list(&names), names.len() == 1, group[0]) + &group[0].said(look).map(|said| format!(": {said}")).unwrap_or_default()
+    };
+    let more: usize = groups[shown..].iter().map(Vec::len).sum();
+    groups[..shown].iter().map(line).chain((more > 0).then(|| format!("{so} {more} more"))).collect()
+}
+
+/// What a branch has newer than a file. `stays`: that a save leaves it so.
+pub fn newer(look: &Look, label: &str, branch: &str, changes: &[Change], stays: bool) -> Vec<String> {
+    let words = |names: &str, one: bool, c: &Change| {
+        let (what, so) = match &c.became {
+            Became::Renamed(to) => (format!("{names} is called {to} on {branch} now"), ""),
+            Became::Deleted if one => (format!("{names} was deleted on {branch}"), " and stays so"),
+            Became::Deleted => (format!("{names} were deleted on {branch}"), " and stay so"),
+            _ if c.docs_only => (format!("the docs of {names} are newer on {branch}"), " and stay as they are there"),
+            _ if one => (format!("{names} is newer on {branch}"), " and stays as it is there"),
+            _ => (format!("{names} are newer on {branch}"), " and stay as they are there"),
+        };
+        what + if stays { so } else { "" }
+    };
+    told(look, label, changes, words, "so are")
+}
+
+/// What a file replaced on a branch, though nobody knows whether its author had seen it.
+pub fn replacing(look: &Look, label: &str, branch: &str, changes: &[Change]) -> Vec<String> {
+    let words = |names: &str, one: bool, _: &Change| match one {
+        true => format!("{names} replaces the one on {branch}"),
+        false => format!("{names} replace the ones on {branch}"),
+    };
+    told(look, label, changes, words, "so do")
+}

@@ -1,6 +1,7 @@
 //! `shadow edit a.shd b.shd ...`: one edit per file, in order, in one process, ending where
 //! running `shadow edit` once per file ends. The first file that fails stops it, and the files
-//! before it stay saved.
+//! before it stay saved. What somebody else changed since a file was saved stays too, and `shadow
+//! pull` brings it into the file.
 
 use std::path::Path;
 use std::process::{Command, Output};
@@ -112,4 +113,83 @@ fn promote_says_what_changed_and_counts_the_rest() {
     assert!(out.contains("effects: as before on 13 routes"), "{out}");
     assert!(out.contains("effects GET /p3: {Log}  (+Log)"), "{out}");
     assert!(!out.contains("GET /p4"), "{out}");
+}
+
+/// Somebody else's edit on main, from no file of this folder.
+fn ada(work: &Path, source: &str, intent: &str) {
+    use std::io::Write;
+    let mut c = Command::new(env!("CARGO_BIN_EXE_shadow"));
+    c.args(["edit", "-", "--intent", intent]).current_dir(work).env("SHADOW_HOME", work.join(".shadow")).env("SHADOW_AS", "human:ada");
+    let mut c = c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
+    c.stdin.take().unwrap().write_all(source.as_bytes()).unwrap();
+    assert!(c.wait().unwrap().success());
+}
+
+const APP: &str =
+    "fn hello(name: Text): Text { \"Hello, ${name}!\" }\n\nfn home(): Text { hello(\"you\") }\n\nfn count(): Int { 1 }\n\nfn foot(): Text { \"Bye\" }\n";
+
+#[test]
+fn a_save_keeps_what_others_changed_and_a_pull_brings_it() {
+    let dir = workspace(&[("app.shd", APP)]);
+    let w = dir.path();
+    ok(w, &["save", "app.shd"]);
+    ada(w, "fn hello(name: Text): Text { \"Hi, ${name}!\" }\nfn foot(): Text { \"So long\" }", "Say hi");
+    std::fs::write(w.join("app.shd"), APP.replace("{ 1 }", "{ 2 }")).unwrap();
+    let out = ok(w, &["save", "app.shd"]);
+    let says = "  ~ count\n  ! hello and foot are newer on main and stay as they are there: \"Say hi\" by ada, just now\n    shadow pull app.shd brings this into the file\n";
+    assert!(out.starts_with("✓ main is now ") && out.ends_with(says), "{out}");
+    let data: serde_json::Value = serde_json::from_str(&ok(w, &["save", "app.shd", "--json"])).unwrap();
+    assert_eq!((&data["noop"], &data["left"][0]["name"], &data["left"][0]["author"]), (&true.into(), &"hello".into(), &"human:ada".into()));
+
+    // Both changed `hello`.
+    std::fs::write(w.join("app.shd"), APP.replace("{ 1 }", "{ 2 }").replace("Hello", "Hey")).unwrap();
+    let out = fails(w, &["save", "app.shd"]);
+    let says = "error[S0501]: `hello` was changed here and on main\n --> app.shd:1:4\n";
+    assert!(out.starts_with(says) && out.contains("  = note: on main: \"Say hi\" by ada, just now\n"), "{out}");
+    assert!(out.contains("help: put both changes into app.shd, then `shadow save app.shd --replace`"), "{out}");
+    let data: serde_json::Value = serde_json::from_str(&fails(w, &["save", "app.shd", "--json"])).unwrap();
+    assert_eq!((&data["error"]["conflicts"][0]["name"], &data["error"]["file"]), (&"hello".into(), &"app.shd".into()));
+
+    // The rest comes into the file, from whatever folder it is named.
+    std::fs::create_dir(w.join("docs")).unwrap();
+    let pull = Command::new(env!("CARGO_BIN_EXE_shadow"))
+        .args(["pull", "../app.shd"])
+        .current_dir(w.join("docs"))
+        .env("SHADOW_HOME", w.join(".shadow"))
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let out = String::from_utf8(pull.stdout).unwrap();
+    assert_eq!(pull.status.code(), Some(1), "something is left to do: {out}");
+    assert!(out.starts_with("✓ ../app.shd has what changed on main\n  ~ foot  Say hi  ada  just now\n  ! `hello` was changed here and on main: "), "{out}");
+    let text = std::fs::read_to_string(w.join("app.shd")).unwrap();
+    assert!(text.contains("\"So long\"") && text.contains("\"Hey, ${name}!\"") && text.contains("fn count(): Int { 2 }"), "{text}");
+    let out = fails(w, &["save", "app.shd", "--replace=helo"]);
+    assert!(out.contains("--replace: app.shd has no `helo`") && out.contains("a similar name is there: `hello`"), "{out}");
+    assert!(ok(w, &["save", "app.shd", "--replace=hello"]).ends_with("  ~ hello\n    used by home\n"));
+    assert_eq!(ok(w, &["pull"]), "app.shd is up to date with main\n");
+}
+
+#[test]
+fn a_file_with_nothing_to_save_is_said_in_a_word() {
+    let dir = workspace(&[("a.shd", "fn one(): Int { 1 }\n"), ("b.shd", "fn two(): Int { 2 }\n"), ("c.shd", "fn three(): Int { 3 }\n")]);
+    let w = dir.path();
+    let nothing = fails(w, &["pull"]);
+    assert!(nothing.contains("no file here was saved to main yet") && nothing.contains("name the files: `shadow pull app.shd`"), "{nothing}");
+    let all = ["save", "a.shd", "b.shd", "c.shd"];
+    ok(w, &all);
+    std::fs::write(w.join("b.shd"), "fn two(): Int { 1 + 1 }\n").unwrap();
+    let out = ok(w, &all);
+    assert!(out.ends_with("  ~ two\nmain has all of a.shd, c.shd already\n") && out.lines().count() == 3, "{out}");
+    assert_eq!(ok(w, &all), "main has all of a.shd, b.shd, c.shd already\n");
+    assert_eq!(ok(w, &["pull"]), "3 files are up to date with main\n");
+    // Taken out of its file, a definition is still on main.
+    std::fs::write(w.join("a.shd"), "fn one(): Int { 1 }\nfn four(): Int { 4 }\nfn five(): Int { 5 }\n").unwrap();
+    ok(w, &["save", "a.shd"]);
+    std::fs::write(w.join("a.shd"), "fn one(): Int { 1 }\n").unwrap();
+    let out = ok(w, &["save", "a.shd"]);
+    assert_eq!(out, "main has all of a.shd already\n  ! four, five are no longer in a.shd, and still on main\n    shadow delete four five removes them\n");
+    // Another change in the same file is no loss of the one before.
+    std::fs::write(w.join("b.shd"), "fn six(): Int { 6 }\n").unwrap();
+    assert!(ok(w, &["save", "b.shd"]).ends_with("  + six\n"));
 }

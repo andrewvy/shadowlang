@@ -201,7 +201,7 @@
   },
   {
     "code": 0,
-    "stdout": "✓ main is now fancy-deer a59b04\n  ~ greetTwice\n",
+    "stdout": "✓ main is now fancy-deer a59b04\n  ~ greetTwice\n  ! greetTwice replaces the one on main: \"Add greetTwice\" by local, just now\n",
     "stderr": "\nwarning[unused_variable]: unused parameter `n`\n --> other.shd:1:15  (in `greetTwice`)\n  |\n1 | fn greetTwice(n: Text): Text { \"twice\" }\n  |               ^ never used in the body\n  |\n  = note: `unused_variable` is a warning by default (suspicious lints); `shadow lint allow unused_variable --in greetTwice` silences it here\nhelp: if it is unused on purpose, name it `_n`\n  |\n1 | fn greetTwice(_n: Text): Text { \"twice\" }\n  |               ~~\n\nwarning: `other.shd` generated 1 warning (run `shadow fix other.shd` to apply 1 suggestion)\n"
   },
   {

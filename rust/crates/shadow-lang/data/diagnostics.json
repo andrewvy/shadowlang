@@ -539,9 +539,9 @@
   [
    "S0501",
    {
-    "title": "stale base",
-    "text": "The edit was planned against a namespace hash, and since then someone changed a name the edit touches. Edits that touch only unchanged names rebase on their own; this one cannot.",
-    "next": "re-read the changed definitions, re-plan, and resend with the current namespace hash as base"
+    "title": "changed in the meantime",
+    "text": "Since you started from it, somebody else changed the same definition, request or environment. Nothing was saved, so what they did is still there. A file: put both changes into it and save it with `--replace`. `shadow pull <file>` brings in what only others changed. An edit that names its base: read the definition again, and send the edit with the version of now as its base.",
+    "next": "read what they changed and put both changes together; then save the file with --replace, or send the edit with the version of now as its base"
    }
   ],
   [

@@ -826,6 +826,7 @@ fn nothing(branch: &BranchPtr) -> EditResult {
         rebased_from: None,
         warnings: vec![],
         docs: vec![],
+        doc_map: String::new(),
     }
 }
 
@@ -1736,6 +1737,7 @@ impl Codebase {
             rebased_from: None,
             warnings: vec![],
             docs: vec![],
+            doc_map: String::new(),
         }))
     }
 }
