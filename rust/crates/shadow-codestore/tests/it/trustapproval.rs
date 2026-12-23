@@ -12,6 +12,8 @@ use serde_json::{Map, Value, json};
 use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
 use shadow_core::hash_of;
 use shadow_deploy::Trust;
+use shadow_deploy::propose::load_pending_trust;
+use shadow_deploy::trust::trust_seq_key;
 use shadow_store::ObjectStore;
 use shadow_store::http::HttpStore;
 use std::path::PathBuf;
@@ -181,6 +183,39 @@ async fn a_rejected_change_doesnt_land_until_a_person_reopens_it() {
     let done = post(&svc.url, &format!("/ui/approve-trust/{id}"), &k, json!({ "assertion": morgan.assert(&review["request"]) })).await.unwrap();
     assert_eq!(done["done"], json!(true), "{done}");
     assert_eq!(say(&ada, "reject", "Too late").await, 400);
+    svc.close().await;
+}
+
+/// A command that waits lands a change as soon as the signature is there, which can be before the
+/// page where someone gave it does. The page says that it is approved, whoever was first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_page_says_approved_when_a_waiting_command_lands_the_change() {
+    let dir = tmp();
+    let svc = start(dir.clone()).await;
+    let mut morgan = FakePasskey::new(&svc.url);
+    setup(&svc, &mut morgan).await;
+    let token = add_token(&dir, "agent:laptop", &["write".into()], None).unwrap();
+    let agent = store(&svc, &token);
+    for seq in 1..=3 {
+        let op = json!({ "op": "branch", "branch": format!("b{seq}"), "rule": { "when": "always", "min": 1 } });
+        let (id, _) = propose(agent.as_ref(), op.as_object().unwrap().clone(), "agent:laptop").await;
+        let k = key_of(link(&svc, &token, &id).await.1["url"].as_str().unwrap());
+        let review = post(&svc.url, &format!("/ui/review-trust/{id}"), &k, json!({})).await.unwrap();
+        let (waiting, change) = (agent.clone(), id.clone());
+        let command = tokio::spawn(async move {
+            loop {
+                let (se, _) = load_pending_trust(waiting.as_ref(), &change).await.unwrap().unwrap();
+                if !se.sigs.is_empty() {
+                    return waiting.put_if_absent(&trust_seq_key(seq), &json!(se).to_string()).await;
+                }
+            }
+        });
+        let done = post(&svc.url, &format!("/ui/approve-trust/{id}"), &k, json!({ "assertion": morgan.assert(&review["request"]) })).await.unwrap();
+        _ = command.await.unwrap();
+        assert_eq!((&done["done"], &done["seq"]), (&json!(true), &json!(seq)), "{done}");
+        assert!(done["message"].as_str().unwrap().starts_with("Approved by human:morgan."), "{done}");
+    }
+    assert_eq!(Trust::load(agent.as_ref(), None).await.unwrap().unwrap().branches.len(), 4);
     svc.close().await;
 }
 

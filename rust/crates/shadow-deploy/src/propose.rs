@@ -104,7 +104,11 @@ pub async fn sign_and_land(store: &dyn ObjectStore, log: &Trust, entry: Value, s
     }
     let mut copy = Trust::load(store, Some(&log.root)).await?.ok_or_else(|| err("trust", "the trust log is gone"))?;
     let mut probe = Trust::load(store, Some(&log.root)).await?.ok_or_else(|| err("trust", "the trust log is gone"))?;
+    let message = landed(log, &entry);
     if let Err(e) = probe.apply(se.clone()) {
+        if probe.has(&entry) {
+            return Ok(Landed { landed: true, id, message, link: None });
+        }
         let msg = e.message();
         let wait = Regex::new(r"needs \d+ human signature|must sign its own").unwrap();
         if !wait.is_match(&msg) {
@@ -121,7 +125,6 @@ pub async fn sign_and_land(store: &dyn ObjectStore, log: &Trust, entry: Value, s
             link: None,
         });
     }
-    let message = landed(log, &entry);
     append_trust(store, &mut copy, se).await?;
     Ok(Landed { landed: true, id, message, link: None })
 }

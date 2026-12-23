@@ -855,6 +855,11 @@ impl Trust {
         (humans, problems)
     }
 
+    /// Whether this very entry is in the log.
+    pub fn has(&self, entry: &Value) -> bool {
+        self.log.iter().any(|se| se.entry == *entry)
+    }
+
     /// Validate and apply the next entry. Errors if it does not follow or is not signed by enough humans.
     pub fn apply(&mut self, se: SignedEntry) -> Result<()> {
         let e = &se.entry;
@@ -1269,8 +1274,22 @@ pub async fn refuse_over(store: &dyn ObjectStore, entry: &Value) -> Result<()> {
 }
 
 /// Append an entry after checking it locally. Create-only, so two writers cannot both extend the
-/// log. One that someone rejected while it waited doesn't land.
+/// log. One that someone rejected while it waited doesn't land. One that is there already is no
+/// error: a command that waits for a signature lands the entry as soon as it has it, which may be
+/// before the page where it was signed does.
 pub async fn append_trust(store: &dyn ObjectStore, trust: &mut Trust, se: SignedEntry) -> Result<()> {
+    let entry = se.entry.clone();
+    let Err(e) = append(store, trust, se).await else { return Ok(()) };
+    match Trust::load(store, Some(&trust.root)).await {
+        Ok(Some(now)) if now.has(&entry) => {
+            *trust = now;
+            Ok(())
+        }
+        _ => Err(e),
+    }
+}
+
+async fn append(store: &dyn ObjectStore, trust: &mut Trust, se: SignedEntry) -> Result<()> {
     let seq = se.entry.get("seq").and_then(Value::as_i64).unwrap_or(-1);
     let text = entry_text(&se);
     refuse_over(store, &se.entry).await?;
