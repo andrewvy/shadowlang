@@ -43,6 +43,10 @@ effect Page {
   fn put(n: Node, name: Text, value: Text): Unit
   fn drop(n: Node, name: Text): Unit
   fn setText(n: Node, property: Text, value: Text): Unit
+  /// Changes what is typed in a field as if the reader had: it can be undone.
+  fn write(n: Node, value: Text): Unit
+  /// What is typed in a field: before what is chosen (or the caret), what is chosen, and after it.
+  fn parts(n: Node): List<Text>
   fn setFlag(n: Node, property: Text, value: Bool): Unit
   fn scrollBy(n: Node, px: Int): Unit
   fn make(tag: Text): Node
@@ -67,6 +71,8 @@ effect Page {
   fn here(): Address
   fn address(url: Text): Option<Address>
   fn go(how: Text, url: Text): Unit
+  /// The address holds this after its `#` from now on, for as long as `n` is on the page. None leaves it alone.
+  fn keepHash(n: Node, text: Option<Text>): Unit
   fn hidden(): Bool
   fn height(): Int
   fn params(fields: List<Field>): Text

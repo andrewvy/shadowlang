@@ -27,7 +27,7 @@ const emit = e => {
 const send = (name, more) => emit({ name, id: 0, target: null, by: null, key: '', detail: '', held: [], ...more });
 const elementAt = n => { const { nodeType, parentElement } = real(n) ?? {}; return nodeType === 1 ? n : nodeType ? parentElement : null; };
 const heard = (name, e) => send(name, { e, target: elementAt(e.target), by: e.submitter, key: plain(e.key),
-  held: [e.ctrlKey && 'ctrl', e.metaKey && 'meta', e.shiftKey && 'shift', e.altKey && 'alt', e.isComposing && 'composing', !e.button && 'main', e.state?.live && 'live'] });
+  held: [e.ctrlKey && 'ctrl', e.metaKey && 'meta', e.shiftKey && 'shift', e.altKey && 'alt', (e.isComposing || e.keyCode === 229) && 'composing', !e.button && 'main', e.state?.live && 'live'] });
 const Page_name = e => e.name;
 const Page_id = e => e.id;
 const Page_target = e => e.target;
@@ -102,6 +102,28 @@ const Page_setText = quiet((n, k, v) => {
   real(n)[k] = v;
   if (after != null) { const to = Math.max(0, n.value.length - after); n.setSelectionRange(to, to); }
 });
+// What is typed in a field changes with as little as it takes, as if the reader had typed that: it can be undone, and what was
+// chosen stays chosen. No page hears of it, as of any other change that code makes.
+const Page_write = quiet((n, v) => {
+  const was = n.value;
+  if (plain(was) === v) return;
+  if (n !== doc.activeElement || n.selectionEnd == null) { n.value = v; return; }
+  const from = n.selectionStart, after = was.length - n.selectionEnd, chosen = from < n.selectionEnd, most = Math.min(was.length, v.length), still = e => e.stopImmediatePropagation();
+  let a = 0, b = 0;
+  while (a < most && was[a] === v[a]) a++;
+  while (b < most - a && was[was.length - 1 - b] === v[v.length - 1 - b]) b++;
+  const put = v.slice(a, v.length - b);
+  // A browser takes long over a long text.
+  if (put.length < 50000) {
+    addEventListener('input', still, true);
+    try { n.setSelectionRange(a, was.length - b); doc.execCommand(put ? 'insertText' : 'delete', false, put); } finally { removeEventListener('input', still, true); }
+  }
+  if (n.value !== v) n.value = v;
+  const to = Math.max(0, v.length - after);
+  n.setSelectionRange(chosen ? Math.min(from, to) : to, to);
+});
+// What is in a field before what is chosen (or the caret), that, and what comes after it.
+const Page_parts = n => { const { value, selectionStart: a, selectionEnd: b } = real(n), t = String(value ?? ''); return [t.slice(0, a ?? t.length), t.slice(a ?? t.length, b ?? t.length), t.slice(b ?? t.length)].map(plain); };
 const Page_setFlag = (n, k, v) => { at(n, k, /^(hidden|disabled|checked|defaultChecked|selected|defaultSelected)$/); real(n)[k] = v; };
 const Page_scrollBy = (n, px) => { real(n).scrollTop += px; };
 const Page_make = t => doc.createElement(t);
@@ -188,6 +210,9 @@ const place = u => ({ href: u.href, origin: u.origin, path: u.pathname, search: 
 const Page_here = () => place(location);
 const Page_address = u => { try { return place(new URL(u, location.href)); } catch { return null; } };
 const Page_go = quiet((how, u) => { if (how === 'reload') location.reload(); else if (how === 'assign') location.assign(u); else if (how === 'hash') location.hash = u; else if (how === 'push') history.pushState({ live: 1 }, '', u); else history.replaceState({ live: 1 }, '', u || undefined); });
+// A browser takes only so many changes of the address, so it changes once they pause, and only while `n` is on the page.
+let settling = 0;
+const Page_keepHash = (n, t) => { clearTimeout(settling); if (t != null) settling = setTimeout(quiet(() => { const to = t && '#' + t.replace(/[\0- ]/g, escape); if (real(n).isConnected && location.hash !== to) history.replaceState(history.state, '', to || location.pathname + location.search); }), 200); };
 const Page_hidden = () => doc.hidden;
 const Page_height = () => round(innerHeight);
 const Page_escape = encodeURIComponent;

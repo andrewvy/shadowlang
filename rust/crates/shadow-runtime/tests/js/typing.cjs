@@ -1,0 +1,49 @@
+// An island (`typing.shd`) whose text field answers some keys itself, and which keeps its text in the address, in Chrome.
+// Usage: node typing.cjs <chrome> <case.json>. Prints "ok", or what differs.
+"use strict";
+const http = require("http"), fs = require("fs"), { open } = require("./browser.cjs");
+const [, , chrome, file] = process.argv, { csp, code, script, page } = JSON.parse(fs.readFileSync(file, "utf8"));
+
+(async () => {
+  const server = http.createServer((q, r) => { const [type, body] = q.url === code ? ["text/javascript", script] : ["text/html", page]; r.writeHead(200, { "content-type": type + "; charset=utf-8", "content-security-policy": csp }); r.end(body); });
+  await new Promise(ok => server.listen(0, "127.0.0.1", ok));
+  const browser = await open(chrome), p = await browser.page(), wrong = [], url = `http://localhost:${server.address().port}/`, ctrl = 2, shift = 8;
+  const is = (what, now, want) => { if (JSON.stringify(now) !== JSON.stringify(want)) wrong.push(`${what}: ${JSON.stringify(now)}, not ${JSON.stringify(want)}`); };
+  // The text with `|` around what is chosen, or where the caret is; and whether the model has the same.
+  const shown = (id = "text") => p.run(id => { const { value: v, selectionStart: a, selectionEnd: b } = document.getElementById(id); return v.slice(0, a) + "|" + (a < b ? v.slice(a, b) + "|" : "") + v.slice(b) + (v === document.getElementById("model").textContent ? "" : " (not the model's)"); }, id);
+  const choose = (a, b = a, id = "text") => p.run((a, b, id) => { const n = document.getElementById(id); n.focus(); n.setSelectionRange(a, b); }, a, b, id);
+  const undo = () => p.run(() => { document.execCommand("undo"); }), at = () => p.run(() => document.activeElement.id), last = () => p.run(() => JSON.parse(document.getElementById("last").textContent || "null"));
+  const soon = () => p.run(() => new Promise(r => setTimeout(r, 900))), hash = () => p.run(() => location.hash), told = () => p.run(() => [...document.querySelectorAll("#at li")].map(n => n.textContent));
+  await p.go(url + "#first"); for (let i = 0; i < 100 && !(await told()).length; i++) await soon();
+
+  await choose(3); await p.key("Tab"); is("Tab", [await shown(), await at()], ["one  |\ntwo", "text"]); is("what it told", await last(), { key: "Tab", before: "one", chosen: "", after: "\ntwo" });
+  await p.type("x"); is("typed after it", await shown(), "one  x|\ntwo");
+  await undo(); await undo(); is("undone", await shown(), "one|\ntwo");
+  await choose(1, 5); await p.key("Tab"); is("with some of it chosen", await shown(), "o|[ne\n  t]|wo"); is("what that told", await last(), { key: "Tab", before: "o", chosen: "ne\nt", after: "wo" });
+  await undo(); is("that undone", (await shown()).replace(/\|/g, ""), "one\ntwo");
+  await choose(0); await p.key("Tab"); await p.key("Tab", shift); is("Shift and Tab", await shown(), "|one\ntwo"); is("its name", (await last()).key, "Shift+Tab");
+  await p.key("b", ctrl); is("all of it gone", await shown(), "|"); await undo(); is("and back", (await shown()).replace(/\|/g, ""), "one\ntwo");
+  // Letters of several parts, and keys that are the browser's.
+  await choose(7); await p.run(() => { document.execCommand("insertText", false, "\u{1F469}\u200D\u{1F680}e\u0301"); }); await p.key("Tab"); is("other letters", [(await shown()).normalize("NFC"), (await last()).before], ["one\ntwo\u{1F469}\u200D\u{1F680}\u00e9  |", "one\ntwo\u{1F469}\u200D\u{1F680}\u00e9"]);
+  const was = await last(); await p.type("b"); await p.key("Enter"); is("other keys", await last(), was);
+  await p.run(() => { const e = new KeyboardEvent("keydown", { key: "Tab", isComposing: true, bubbles: true, cancelable: true }); document.getElementById("text").dispatchEvent(e); window.kept = !e.defaultPrevented; }); is("a key of a letter in the making", [await p.run(() => window.kept), await last()], [true, was]);
+  // The view says when the browser has its key back.
+  await p.key("Escape"); await p.key("Tab"); is("the way out", await at(), "late");
+  // What was typed before a key comes before it, however long it would have waited.
+  await p.run(() => { const n = document.getElementById("late"); n.value = "abc"; n.setSelectionRange(3, 3); n.dispatchEvent(new InputEvent("input", { bubbles: true })); }); await p.key("Tab"); is("typed before a key", await shown("late"), "abc  |"); await p.run(() => window.tick()); await soon(); is("and not again after it", await shown("late"), "abc  |");
+
+  // The address: nothing while the view says nothing.
+  is("an address that is left alone", [await hash(), await told()], ["#first", ["first"]]);
+  const steps = await p.run(() => history.length);
+  await p.click("#keep"); await soon(); is("an address that is kept", await hash(), "#abc%20%20");
+  await choose(0); await p.type("z"); await soon(); is("with each change", [await hash(), await p.run(() => history.length), await told()], ["#zabc%20%20", steps, ["first"]]);
+  // A link goes where it leads, and the address is the view's again.
+  await p.run(() => { location.hash = "model"; }); await soon(); await soon(); is("after a link", [await hash(), await told()], ["#zabc%20%20", ["first", "model"]]);
+  await p.click("#keep"); await p.run(() => { location.hash = "mine"; }); await soon(); is("left alone again", await hash(), "#mine");
+  await p.click("#keep"); await p.key("b", ctrl); await p.run(() => document.getElementById("text").focus()); await p.key("b", ctrl); await soon(); is("nothing to keep", await p.run(() => location.href), url);
+  // A part that is gone keeps nothing.
+  await p.type("q"); await p.run(() => { document.querySelector("live-island").remove(); history.replaceState(null, "", "/#other"); }); await soon(); is("after the island", await hash(), "#other");
+  is("errors", p.errors, []);
+  await browser.close(); server.closeAllConnections(); server.close();
+  console.log(wrong.length ? wrong.join("\n") : "ok");
+})().catch(e => { console.log(e.stack); process.exit(1); });

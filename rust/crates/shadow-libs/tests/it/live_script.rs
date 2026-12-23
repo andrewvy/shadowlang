@@ -440,6 +440,15 @@ async fn an_island_leaves_the_reader_what_is_theirs() {
     );
 }
 
+/// `live/typing.shd`: a text field whose view takes some keys, and text that the address keeps.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_island_answers_keys_and_keeps_the_address() {
+    let code = load(&[include_str!("live/typing.shd")]).await;
+    let (address, script) = script_of(&code, Value::Int(0)).await;
+    let Ok(Value::Text(page)) = code.call("t.whole", vec![Value::Int(0)]) else { panic!() };
+    in_chrome("tests/js/typing.cjs", json!({ "csp": shadow_runtime::html::csp(), "code": address, "script": script, "page": &*page }));
+}
+
 /// `live/engine.shd`: an engine that answers, a page in a frame, and the address.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_island_asks_an_engine_and_shows_a_page_of_its_own() {
