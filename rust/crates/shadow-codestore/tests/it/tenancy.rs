@@ -11,6 +11,7 @@ use door::{Door, Shared};
 use indexmap::IndexMap;
 use serde_json::{Value, json};
 use shadow_codebase::{Codebase, EditRequest};
+use shadow_codestore::behind::NO_ANSWER;
 use shadow_codestore::coherent::LEASE_KEY;
 use shadow_codestore::limits::UsageRecord;
 use shadow_codestore::tenancy::{HubOptions, StoreCaller, StoreProject, import_project, open_control};
@@ -19,8 +20,9 @@ use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_deploy::records::EnvRecord;
 use shadow_deploy::util::now_ms;
 use shadow_deploy::{Keyring, verify_hub};
+use shadow_server::KeptStore;
 use shadow_store::http::HttpStore;
-use shadow_store::{MemoryStore, ObjectStore};
+use shadow_store::{MemoryStore, ObjectStore, StoreError};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -297,7 +299,8 @@ struct Few {
 impl Few {
     async fn open(o: HubOptions) -> Few {
         let bucket = o.objects.clone().unwrap_or_else(|| Arc::new(MemoryStore::new()));
-        let hub = Door::open(HubOptions { objects: Some(bucket.clone()), log: quiet(), dir: tmp(), ..o }, Shared::default()).await.unwrap();
+        let o = HubOptions { objects: Some(bucket.clone()), log: o.log.clone().or_else(quiet), dir: tmp(), ..o };
+        let hub = Door::open(o, Shared::default()).await.unwrap();
         let mut projects = vec![];
         for slug in ["acme/one", "acme/two", "acme/three"] {
             let (p, token) = hub.project(slug, "free").await;
@@ -449,6 +452,86 @@ async fn a_project_starts_again_only_when_it_has_stopped_and_keeps_what_is_its()
     }
     w.hub.host.close().await;
     assert!(w.loaded().await.is_empty());
+    w.hub.close().await;
+}
+
+/// A bucket that fails, when told to, as it is told to.
+#[derive(Default)]
+struct Failing {
+    inner: MemoryStore,
+    why: Mutex<Option<StoreError>>,
+}
+
+impl Failing {
+    fn fails(&self) -> shadow_store::Result<()> {
+        self.why.lock().unwrap().clone().map_or(Ok(()), Err)
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Failing {
+    async fn get(&self, k: &str) -> shadow_store::Result<Option<shadow_core::StoredObject>> {
+        self.fails()?;
+        self.inner.get(k).await
+    }
+    async fn put_if_absent(&self, k: &str, b: &str) -> shadow_store::Result<bool> {
+        self.fails()?;
+        self.inner.put_if_absent(k, b).await
+    }
+    async fn put_if_match(&self, k: &str, b: &str, e: Option<&str>) -> shadow_store::Result<Option<String>> {
+        self.fails()?;
+        self.inner.put_if_match(k, b, e).await
+    }
+    async fn list(&self, p: &str) -> shadow_store::Result<Vec<String>> {
+        self.fails()?;
+        self.inner.list(p).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_whose_storage_fails_says_that_and_only_its_log_says_why() {
+    let bucket = Arc::new(Failing::default());
+    let log = Arc::new(Mutex::new(vec![]));
+    let l = log.clone();
+    let o = HubOptions {
+        objects: Some(bucket.clone()),
+        log: Some(Arc::new(move |m: &str| l.lock().unwrap().push(m.to_string()))),
+        max_loaded: Some(1),
+        ..Default::default()
+    };
+    let w = Few::open(o).await;
+    let (url, token, _) = &w.projects[0];
+    promote(&mut client_at(url, token), r#"fn hello(): Text { "hi" }"#).await;
+    // A server of its environment keeps a copy of what it serves.
+    let kept = KeptStore::new(Arc::new(HttpStore::new(url, Some(token.clone()), true).unwrap()), Arc::new(MemoryStore::new()));
+    let served = kept.get("refs/env/prod").await.unwrap().unwrap().body;
+    kept.keep_record("prod", &served).await.unwrap();
+
+    for why in [
+        StoreError::Store("GET /shared/p/1: error sending request for url (https://bucket.example/shared/p/1)".into()),
+        StoreError::Auth("GET p/1: the bucket refused the credentials (InvalidAccessKeyId)".into()),
+    ] {
+        // The first project has to start again for its next request, the second one is running.
+        w.ask(1).await;
+        w.until_loaded(&[1]).await;
+        log.lock().unwrap().clear();
+        *bucket.why.lock().unwrap() = Some(why.clone());
+        for i in [0, 1] {
+            let (url, token, _) = &w.projects[i];
+            let failed = json!({ "error": { "code": "store", "message": NO_ANSWER } });
+            for path in ["/v1/o/evidence%2Fnone", "/v1/list?prefix=evidence%2F", "/v1/requests", "/v1/code/names", "/v1/deploy/envs"] {
+                let r = get(&format!("{url}{path}"), Some(token)).await;
+                assert_eq!((r.status, r.json()), (503, failed.clone()), "{path} of project {i}: {why}");
+            }
+            let e = client_at(url, token).store.put_if_absent("data/dev/kv/a", "1").await.unwrap_err();
+            assert_eq!(e, StoreError::Store(format!("PUT data/dev/kv/a: HTTP 503 {NO_ANSWER}")));
+        }
+        assert!(log.lock().unwrap().iter().any(|l| *l == format!("storage: {why}")), "{log:?}");
+        // The server goes on with its copy, also when a refusal is what went wrong.
+        assert_eq!(kept.get("refs/env/prod").await.unwrap().unwrap().body, served);
+        *bucket.why.lock().unwrap() = None;
+        w.ask(0).await;
+    }
     w.hub.close().await;
 }
 

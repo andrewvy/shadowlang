@@ -10,6 +10,7 @@
 //!   forms (`/ui/*`). `page.html` is the page of a store served on its own.
 //! - [coherent], [routed], [prefixed]: a bucket lease with an in-memory copy, a bucket per
 //!   environment, and key prefixes.
+//! - [behind]: what the people a server serves read when its bucket fails.
 //! - `codeview`, `deployview` and `requestview`: read-only JSON views of a store's code,
 //!   environments and merge requests (`/v1/code`, `/v1/deploy`, `/v1/requests`).
 //!
@@ -28,6 +29,7 @@
 //! - `tenancy::import_project`: a single-store Hub's store moved in, as
 //!   `shadow hub project import` runs it.
 
+pub mod behind;
 mod codeview;
 pub mod coherent;
 pub mod control;

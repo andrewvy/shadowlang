@@ -748,7 +748,9 @@ async fn main_inner(argv: &[String]) -> R<u8> {
         take_small_pages();
     }
     if cmd == "version" || (cmd != "lib" && a.on("version")) {
-        println!("shadow {}", env!("CARGO_PKG_VERSION"));
+        // The Release action says which build of this version it is, such as v0.6.0-pre.7.
+        let version = option_env!("SHADOW_RELEASE").and_then(|tag| tag.strip_prefix('v')).unwrap_or(env!("CARGO_PKG_VERSION"));
+        println!("shadow {version}");
         return Ok(0);
     }
     // `shadow help hub`, `shadow hub help`, `shadow hub --help`: that command's lines alone.

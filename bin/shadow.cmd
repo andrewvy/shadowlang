@@ -1,11 +1,11 @@
 @echo off
 rem Shadowlang CLI for Windows: runs the shadow binary for this checkout's Rust workspace.
-rem When rust\ has no local changes, it uses the binary CI built for this exact rust\ folder
+rem When rust\ has no local changes, it uses the release built from this exact rust\ folder
 rem (scripts\fetch-shadow.ps1, cached in %LOCALAPPDATA%\shadowlang\bin by rust\ tree hash), so
-rem nothing compiles. Otherwise, or when no CI build exists yet, it builds with the quick profile
+rem nothing compiles. Otherwise, or when there is no such release, it builds with the quick profile
 rem (optimized without link-time optimization, incremental; a no-op when the build is up to date).
 rem   SHADOW_BUILD=1    always build from source
-rem   SHADOW_NO_BUILD=1 never build: fail when there is no prebuilt binary
+rem   SHADOW_NO_BUILD=1 never build: fail when there is no release of it
 rem Or install shadow on your PATH instead: cargo install --path rust\crates\shadow-cli
 setlocal
 set "ROOT=%~dp0.."

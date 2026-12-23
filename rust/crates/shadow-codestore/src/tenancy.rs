@@ -7,6 +7,7 @@
 //! (each project's sealed files and usage) is in the store directory, or in the
 //! shared bucket under c/ when there is one, so any machine can take a project over.
 
+use crate::behind::Behind;
 use crate::coherent::LEASE_KEY;
 use crate::control::{Control, ControlOptions};
 use crate::limits::{Meter, Plan, UsageRecord};
@@ -781,6 +782,7 @@ pub(crate) const PUBLISH: &str = "publish:";
 /// organizations are another program's (such as Shadow Hub).
 async fn open_hub(o: &HubOptions) -> R<(Arc<Hub>, Arc<Control>, Log)> {
     let log: Log = o.log.clone().unwrap_or_else(|| Arc::new(|m: &str| eprintln!("{m}")));
+    let o = HubOptions { objects: o.objects.clone().map(|b| Behind::servers(b, log.clone())), ..o.clone() };
     std::fs::create_dir_all(&o.dir).map_err(|e| err("io", format!("{}: {e}", o.dir.display())))?;
     let machine_id =
         o.machine_id.clone().or_else(|| std::env::var("FLY_MACHINE_ID").ok().filter(|x| !x.is_empty())).unwrap_or_else(|| format!("m_{}", random_hex(6)));
@@ -857,7 +859,7 @@ fn hub_fail(e: &ShadowError) -> Response<Body> {
         "exists" => 409,
         "guard" => 403,
         "limit" => 429,
-        "unavailable" => 503,
+        "store" | "unavailable" => 503,
         "internal" => 500,
         _ => 400,
     };
@@ -1195,7 +1197,7 @@ impl Hub {
             return Err(err("unavailable", format!("{}/{}'s bucket key was removed; an admin of {} can set one again", p.org, p.name, p.org)));
         };
         let key = open_key(&(self.master)()?, &bucket_binding(&p.id), &b.address, sealed)?;
-        Ok(Arc::new(open_own_bucket(&b.address, &key)?))
+        Ok(Behind::projects(Arc::new(open_own_bucket(&b.address, &key)?)))
     }
 
     fn project_store(&self, p: &ProjectRecord) -> R<Option<Arc<dyn ObjectStore>>> {

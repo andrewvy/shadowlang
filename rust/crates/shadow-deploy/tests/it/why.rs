@@ -4,6 +4,7 @@ use crate::live::Live;
 use shadow_codebase::NsMap;
 use shadow_deploy::env::PromoteOptions;
 use shadow_deploy::records::{TestResult, evidence_core};
+use shadow_deploy::testruns::TestTime;
 use shadow_deploy::why::MOST;
 
 const APP: &str = r#"
@@ -191,8 +192,37 @@ async fn what_a_failed_test_says_has_a_limit() {
 
     // Of many failed tests the first ones say why.
     let many: Vec<String> = (0..MOST + 5).map(|i| format!("order().id == {}", 100 + i)).collect();
-    let (ns, mut results) = run(&mut live, &many.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    let (ns, results) = run(&mut live, &many.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    for _ in 0..2 {
+        let mut results = results.clone();
+        live.envs.say_why(&ns, &mut results).await;
+        let silent = results.iter().position(|r| r.error.as_deref() == Some("returned false"));
+        assert_eq!((silent, results.len()), (Some(MOST), MOST + 5));
+    }
+}
+
+/// A page that shows it may be read many times.
+#[tokio::test]
+async fn why_a_test_failed_is_found_out_once() {
+    let mut live = Live::new(&[]).await;
+    live.edit(APP).await;
+    let (ns, failed) = run(&mut live, &["order().id == 8", "order().paid"]).await;
+    let mut results = failed.clone();
+    let mut asked = live.envs.ask_why(&ns, &mut results).await;
+    assert!(asked.next(Some(TestTime::of(-1))).await.is_none() && !live.envs.knows_why(&ns, &mut results) && results == failed);
+    while let Some(found) = asked.next(Some(TestTime::of(60_000))).await {
+        live.envs.say_found(&asked, found, &mut results);
+    }
+    let first = |r: &TestResult| r.error.as_deref().unwrap().lines().next().unwrap().to_string();
+    assert_eq!(results.iter().map(first).collect::<Vec<_>>(), ["`order().id == 8` is false", "`order().paid` is false"]);
+    let mut again = failed.clone();
+    assert!(live.envs.knows_why(&ns, &mut again) && again == results);
+
+    // It is written with the names that things have now.
+    live.rename(&[("order", "made")]).await;
+    let ns = live.envs.cb.get_ns(&live.envs.cb.ns_hash_of("main").await.unwrap()).await.unwrap();
+    let mut results = failed.clone();
+    assert!(!live.envs.knows_why(&ns, &mut results) && results == failed);
     live.envs.say_why(&ns, &mut results).await;
-    let silent = results.iter().position(|r| r.error.as_deref() == Some("returned false"));
-    assert_eq!((silent, results.len()), (Some(MOST), MOST + 5));
+    assert_eq!(results.iter().map(first).collect::<Vec<_>>(), ["`made().id == 8` is false", "`made().paid` is false"]);
 }

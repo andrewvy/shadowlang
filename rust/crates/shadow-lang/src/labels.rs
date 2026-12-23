@@ -17,7 +17,8 @@
 //! A decision about secret data says something about it, so it is secret too: the answer of a
 //! question, what an `if` or a `match` gives back, and what comes after a `?`. While a secret
 //! decides, code may only compute: it performs nothing, as that would show what was decided
-//! (S0348). Decisions about personal data are Public.
+//! (S0348). A `?` also decides whether the clauses go on that wait in `resume` when it ends the
+//! function. Decisions about personal data are Public.
 //!
 //! A record has no label because of a field that has one: that counts where the field is read, and
 //! where all of the record is turned into text or JSON.
@@ -316,8 +317,9 @@ enum Sym {
     /// what is in the field.
     Which { of: u32, n: u32 },
     /// Something of a `handle` in the function number `of` that is only known once all its clauses
-    /// are: the state, or what `resume` gives back. Or what an operation of the environment is
-    /// given that may be secret, which its result then counts as too.
+    /// are: the state, what `resume` gives back, or what it says that this goes on. Or what an
+    /// operation of the environment is given that may be secret, which its result then counts as
+    /// too.
     Open { of: u32, n: u32 },
     /// All that is in some value of a type that is a type parameter of the definition: only a
     /// caller sees the labels inside it. It counts where a value is turned into text or JSON.
@@ -1062,8 +1064,9 @@ enum What<'a> {
     /// It is what a function gives back, which a type says less of.
     Gives { place: Place<'a>, allowed: Label },
     /// It decides whether this is done, or whether a handler resumes. `by`: where, if the
-    /// definition's own code decides it.
-    Decides { does: Option<&'a Expr>, by: Option<Span> },
+    /// definition's own code decides it. `waits`: this comes after a `resume`, and that is a `?`
+    /// which may end the function before `resume` is done.
+    Decides { does: Option<&'a Expr>, by: Option<Span>, waits: bool },
     /// It decides this about what the built-in function does (see `decided_by`).
     Chooses { name: &'a str, what: &'static str },
     /// A query compares it with what is in the rows, or the other way round.
@@ -1340,6 +1343,8 @@ struct Handler {
     resumed: Sym,
     /// What the operation is given that may be secret.
     secret: Sym,
+    /// What it says that a clause goes on after `resume`: no `?` ended the function meanwhile.
+    went_on: Sym,
 }
 
 /// What the code of one function does, as far as it has been gone through.
@@ -1351,8 +1356,10 @@ struct Frame<'a> {
     /// about a secret by returning.
     early: Data,
     early_at: Option<(Span, &'static str)>,
-    /// What each `?` so far says by not having returned.
+    /// What each `?` so far says by not having returned, and the first one that says something
+    /// about a secret, or about what is still open.
     past: Data,
+    past_at: Option<Span>,
     /// Whether it performs something.
     does: bool,
 }
@@ -1446,6 +1453,7 @@ impl<'a> Walk<'a> {
             early: Data::default(),
             early_at: None,
             past: Data::default(),
+            past_at: None,
             does: false,
         });
         of
@@ -1700,6 +1708,9 @@ impl<'a> Walk<'a> {
                     f.early_at = f.early_at.or_else(|| Some((span_of(e)?, what)));
                 }
                 f.past.join(&by);
+                if by.level > Label::Public || !by.from.is_empty() {
+                    f.past_at = f.past_at.or_else(|| span_of(e));
+                }
                 if by.level > Label::Public {
                     self.after_at = span_of(e);
                 }
@@ -1776,7 +1787,7 @@ impl<'a> Walk<'a> {
         let mut by = by.clone();
         by.join(&self.after);
         let at = does.and_then(span_of);
-        self.unseen(&by, Why { what: What::Decides { does, by: self.after_at }, at, arg: None });
+        self.unseen(&by, Why { what: What::Decides { does, by: self.after_at, waits: false }, at, arg: None });
     }
 
     /// Go on with what follows from a decision that says `by`.
@@ -1920,7 +1931,7 @@ impl<'a> Walk<'a> {
     fn resume(&mut self, v: &'a Expr, s: Option<&'a Expr>, locals: &mut Vec<Local<'a>>) -> TResult<Value<'a>> {
         let given = self.of(v, locals)?;
         let Some(h) = self.handlers.last() else { return Ok(Value::default()) };
-        let (allowed, says, resumed, secret) = (h.gives, h.says.clone(), h.resumed, h.secret);
+        let (allowed, says, resumed, secret, went_on) = (h.gives, h.says.clone(), h.resumed, h.secret, h.went_on);
         let why = Why { what: What::Resumed { allowed }, at: span_of(v), arg: Some(v) };
         self.keep(&given.data.without(|s| s == secret), allowed, why)?;
         self.performs(None, &Data::default());
@@ -1931,6 +1942,11 @@ impl<'a> Walk<'a> {
                 h.state.join(&s.data);
             }
         }
+        // The rest of the handled code has run by now, and maybe more clauses. If a `?` in any of them
+        // had ended the function, this one would not go on.
+        let went_on = Data::of(went_on);
+        self.after.join(&went_on);
+        self.frame().past.join(&went_on);
         // What the rest of the handled code ended with.
         Ok(Value::other(Data::of(resumed)))
     }
@@ -1938,8 +1954,8 @@ impl<'a> Walk<'a> {
     fn handle(&mut self, e: &'a Expr, locals: &mut Vec<Local<'a>>) -> TResult<Value<'a>> {
         let ExprKind::Handle { eff, state, body, ops, ret, .. } = &e.k else { return Ok(Value::default()) };
         let of = self.frame().of;
-        let [kept, resumed, secret] = [0, 1, 2].map(|n| Sym::Open { of, n: self.opened + n });
-        self.opened += 3;
+        let [kept, resumed, secret, went_on] = [0, 1, 2, 3].map(|n| Sym::Open { of, n: self.opened + n });
+        self.opened += 4;
         let first = match state {
             Some(s) => self.of(&s.init, locals)?.data,
             None => Data::default(),
@@ -1951,7 +1967,7 @@ impl<'a> Walk<'a> {
             Some(r) => self.inside(&r.body, locals, before().into_iter().chain([bound(done)]).collect())?.data,
             None => done.data,
         };
-        self.handlers.push(Handler { gives: Label::Public, says: vec![], state: first, resumed, secret });
+        self.handlers.push(Handler { gives: Label::Public, says: vec![], state: first, resumed, secret, went_on });
         for HandleClause { op, names, body } in ops {
             let given = (0..names.len()).map(|n| bound(self.op_param(eff, op, n, secret)));
             let given: Vec<_> = before().into_iter().chain(given).collect();
@@ -1963,12 +1979,13 @@ impl<'a> Walk<'a> {
         }
         let state = self.handlers.pop().map(|h| h.state).unwrap_or_default();
         let to = self.data(Label::Secret, || Source::Effect(eff.as_str().into()));
-        self.close([(kept, state), (resumed, all), (secret, to)])
+        let past = self.frame().past.clone();
+        self.close([(kept, state), (resumed, all), (secret, to), (went_on, past)])
     }
 
     /// The end of the `handle` that these belong to: they are what its clauses make of them. The
     /// second one is what the `handle` gives back.
-    fn close(&mut self, open: [(Sym, Data); 3]) -> TResult<Value<'a>> {
+    fn close(&mut self, open: [(Sym, Data); 4]) -> TResult<Value<'a>> {
         let mut now = open.clone().map(|(s, _)| (s, Data::default()));
         let known = |now: &[(Sym, Data)], s: Sym| now.iter().find(|(of, _)| *of == s).map(|(_, d)| d.clone());
         loop {
@@ -1980,15 +1997,27 @@ impl<'a> Walk<'a> {
         }
         let at_end = |s: Sym| known(&now, s);
         let f = self.frame();
-        let (limits, calls) = (std::mem::take(&mut f.limits), std::mem::take(&mut f.calls));
+        let (limits, calls, past_at) = (std::mem::take(&mut f.limits), std::mem::take(&mut f.calls), f.past_at);
+        // A `?` in a clause may be about these, and then says that to what comes after the `handle`.
         f.early = f.early.put(&at_end);
-        for ((s, max), why) in limits {
+        f.past = f.past.put(&at_end);
+        self.after = self.after.put(&at_end);
+        if self.after.level > Label::Public {
+            self.after_at = self.after_at.or(past_at);
+        }
+        let [.., (went_on, _)] = &open;
+        for ((s, max), mut why) in limits {
+            if let What::Decides { by, waits, .. } = &mut why.what
+                && s == *went_on
+            {
+                (*by, *waits) = (past_at.or(*by), true);
+            }
             self.hold(&Data::of(s).put(&at_end), max, why)?;
         }
         for c in calls.into_values() {
             self.call(c.map(|d| d.put(&at_end)));
         }
-        let [_, (_, all), _] = now;
+        let [_, (_, all), ..] = now;
         Ok(Value::other(all))
     }
 
@@ -3024,8 +3053,8 @@ impl<'a> Walk<'a> {
             _ => self.env.term_name(f).map_or_else(|| "this function".into(), |n| tick(&n)),
         };
         let (msg, label, at) = match why.what {
-            What::Decides { does: Some(f), by } => (format!("a secret decides whether {} is called", name(f)), "this shows what was decided", by),
-            What::Decides { does: None, by } => ("a secret decides whether a handler resumes".to_string(), "the code that asked goes on from here", by),
+            What::Decides { does: Some(f), by, .. } => (format!("a secret decides whether {} is called", name(f)), "this shows what was decided", by),
+            What::Decides { does: None, by, .. } => ("a secret decides whether a handler resumes".to_string(), "the code that asked goes on from here", by),
             What::Chooses { name, what } => {
                 let label = if name == "Table.swap" && what != TABLE {
                     "it does so if all of the row is as expected, and that holds a secret"
@@ -3041,6 +3070,10 @@ impl<'a> Walk<'a> {
             _ => unreachable!("nothing else is decided"),
         };
         let help = match why.what {
+            What::Decides { waits: true, .. } => vec![
+                "`resume` runs the rest of the handled code first, and a `?` that ends the function there skips this: use the `?` after the `handle` instead",
+                "if anyone may know what is decided here, say so: `asPublic(value, \"reason\")?`",
+            ],
             What::Decides { does: None, .. } => vec!["decide what the answer is inside of it, as in `resume(if .. { .. } else { .. })`"],
             What::Chooses { name: "Table.swap", what } if what != TABLE => vec![
                 "`Table.update` sees the row that is there: decide by a field in it without the label, such as a version number",

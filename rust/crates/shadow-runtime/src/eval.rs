@@ -484,7 +484,7 @@ impl Runtime {
             next_id: Cell::new(0),
             notes: None,
             keeps_time: false,
-            memory_limit: None,
+            memory_limit: Some(crate::memory::DEFAULT_LIMIT),
             deadline: Cell::new(None),
             log_prefix: RefCell::new(None),
             request_ids: Cell::new(0),
@@ -536,8 +536,9 @@ impl Runtime {
         self
     }
 
-    /// Stop a call that comes to hold more than `bytes` more memory than when it began. Counted
-    /// only in a program whose allocator is `memory::Counting`.
+    /// Stop a call that comes to hold more than `bytes` more memory than when it began (None: no
+    /// limit), instead of `memory::DEFAULT_LIMIT`. Counted only in a program whose allocator is
+    /// `memory::Counting`.
     pub fn memory_limit(mut self, bytes: Option<usize>) -> Runtime {
         self.memory_limit = bytes;
         self

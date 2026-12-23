@@ -487,6 +487,7 @@ impl Beside<'_> {
             };
             let docs_only = same_code || base.as_ref().is_some_and(|b| b.docs_only);
             let by = newest.filter(|_| !docs_only).map(|v| (v.author.clone(), v.intent.clone(), v.time.clone()));
+            let edit = newest.map(|v| v.patch.clone());
             let there = now.is_some();
             let change = Change { name: p.key(), became, by, from: hash.cloned(), now, docs_only };
             if let Some(b) = base.as_ref().filter(|b| !b.edited) {
@@ -514,17 +515,17 @@ impl Beside<'_> {
             } else if there && self.known() {
                 verdicts[i] = Verdict::Both(change, None);
             } else if there {
-                unknown.push((i, change));
+                unknown.push((i, change, edit));
             }
         }
         self.mean(&anew, &mut verdicts);
         let mut replaced = vec![];
-        for (i, change) in unknown {
+        for (i, change, edit) in unknown {
             let Some((who, _, time)) = &change.by else { continue };
             if before.as_ref().is_some_and(|b| time >= b) {
                 verdicts[i] = Verdict::Both(change, None);
             } else if who != me {
-                replaced.push(change);
+                replaced.push((change, edit));
             }
         }
         if !replaced.is_empty() {
@@ -532,10 +533,12 @@ impl Beside<'_> {
             let same = |(i, p): (usize, &Part)| (p.is_code() && !open_parts.contains(&i) && today.ns.contains_key(&p.name)).then(|| p.name.clone());
             let same: Vec<String> = self.parts.iter().enumerate().filter_map(same).take(TELLING).collect();
             let histories = self.envs.histories(self.branch, &same, VERSIONS).await;
-            let changed = histories.iter().filter_map(|h| h.versions.iter().find(|v| v.op != "propagate"));
-            let after = changed.map(|v| v.time.clone()).max().unwrap_or_default();
-            replaced.retain(|c| c.by.as_ref().is_some_and(|(_, _, time)| *time > after));
+            let seen: Vec<&NameVersion> = histories.iter().filter_map(|h| h.versions.iter().find(|v| v.op != "propagate")).collect();
+            let after = seen.iter().map(|v| v.time.as_str()).max().unwrap_or_default();
+            // Of two edits in one millisecond nobody knows which was first, so it is told.
+            let news = |time: &str, edit: &Option<String>| time > after || time == after && !seen.iter().any(|v| edit.as_ref() == Some(&v.patch));
+            replaced.retain(|(c, edit)| c.by.as_ref().is_some_and(|(_, _, time)| news(time, edit)));
         }
-        Ok((verdicts, replaced))
+        Ok((verdicts, replaced.into_iter().map(|(c, _)| c).collect()))
     }
 }

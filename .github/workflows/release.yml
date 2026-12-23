@@ -1,0 +1,215 @@
+# Release: tags main's newest commit, builds `shadow` for Linux, Windows and macOS, and publishes it.
+#
+#   gh workflow run release.yml          (or Actions > Release > Run workflow)
+#   gh api -X POST repos/andrewvy/shadowlang/actions/workflows/release.yml/dispatches -f ref=main
+#
+# Run it whenever someone needs a build of what is on main: nothing else builds binaries. Each run
+# makes the next build of the version in rust/Cargo.toml: v0.6.0-pre.1, v0.6.0-pre.2, .. With `final`
+# it makes v0.6.0 itself, and the version has to go up before the next release.
+#
+#   - Each binary is there as soon as it is built (Linux first), marked as a prerelease, and
+#     scripts/fetch-shadow.sh finds it by the git tree hash of rust/. It depends on nothing else, so
+#     every commit with that rust/ uses it.
+#   - Once all three are there, download and CI's tests of the commit passed, the release becomes
+#     GitHub's "latest", which scripts/install.sh and install.ps1 install.
+#   - If the newest release already has this rust/, nothing is built, except binaries that are missing.
+#
+# Only runs on main publish. A run on another branch only builds, to try a change to this file.
+#
+# Third-party actions are pinned by commit SHA (the comment says which tag it was).
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      final:
+        description: Release the version in rust/Cargo.toml itself, not another -pre build of it
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  # scripts/fetch-shadow.sh reads runs, jobs and logs to check a build came from main.
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  GH_REPO: ${{ github.repository }}
+  # fetch-shadow.sh looks for releases in this repository, whatever it is named.
+  SHADOW_REPO: ${{ github.repository }}
+
+jobs:
+  plan:
+    name: Tag
+    runs-on: ubuntu-latest
+    # One at a time, so two runs never take the same number.
+    concurrency:
+      group: release-tag
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: read
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0 # The notes list the commits since the last release.
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FINAL: ${{ inputs.final }}
+          PUBLISH: ${{ github.ref == 'refs/heads/main' }}
+        run: scripts/ci-release-plan.sh
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: plan
+    if: needs.plan.outputs.matrix != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: rust
+          shared-key: release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build shadow
+        working-directory: rust
+        env:
+          SHADOW_RELEASE: ${{ needs.plan.outputs.tag }} # `shadow version` says it.
+        # --target for every build, so the Mac one (cross-compiled for arm64) is built the same way.
+        run: cargo build --release --locked -p shadow-cli --target "$TARGET"
+      - name: Package
+        run: |
+          exe=shadow; [ "$RUNNER_OS" = Windows ] && exe=shadow.exe
+          bin=rust/target/$TARGET/release/$exe
+          # A cross-compiled binary can't run here.
+          if [ "$TARGET" = aarch64-apple-darwin ] && [ "$(uname -m)" != arm64 ]; then file "$bin"; else "$bin" version; fi
+          mkdir -p dist
+          name=shadow-$TARGET
+          gzip -9 -c "$bin" > "dist/$name.gz"
+          sum=$( (sha256sum "$bin" || shasum -a 256 "$bin") | cut -d' ' -f1)
+          echo "$sum  $name" > "dist/$name.sha256"
+          ls -l "$bin" dist
+          # The attestation scripts/fetch-shadow.sh looks for: this job's log is written by GitHub
+          # and can't be edited with a token, so it ties this run to this rust/ tree and binary.
+          echo "shadow-build tree=$(git rev-parse HEAD:rust) file=$name sha256=$sum"
+      - name: Publish to ${{ needs.plan.outputs.tag }}
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Runners sometimes time out talking to api.github.com: retry a few times.
+          retry() { for wait in 10 20 40; do "$@" && return 0; echo "retrying in ${wait}s: $*"; sleep "$wait"; done; "$@"; }
+          # The label is how scripts/fetch-shadow.sh finds the binary for a rust/ tree, and the run
+          # whose build log to check.
+          label="run $GITHUB_RUN_ID rust $(git rev-parse HEAD:rust | cut -c1-16)"
+          name=shadow-$TARGET
+          retry gh release upload "$TAG" "dist/$name.gz#$label" "dist/$name.sha256#$label" --clobber
+
+  # The fetch and install scripts find what was just published, on each system.
+  fetch:
+    name: Fetch check (${{ matrix.os }})
+    needs: [plan, build]
+    # (Also when nothing was left to build: a run that stopped halfway is finished by the next.)
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main'
+      && needs.plan.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.build.result)
+    strategy:
+      fail-fast: false
+      matrix:
+        # An Intel Mac, like the build: GitHub is often out of arm64 Mac runners for hours. So it
+        # checks the download and that the binary is for arm64, but can't run it.
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GITHUB_TOKEN: ${{ github.token }}
+      SHADOW_NO_BUILD: "1"
+      SHADOW_RELEASE: ${{ needs.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Fetch the Mac binary
+        if: runner.os == 'macOS'
+        run: |
+          scripts/fetch-shadow.sh --target aarch64-apple-darwin --out "$RUNNER_TEMP/shadow"
+          [ "$(lipo -archs "$RUNNER_TEMP/shadow")" = arm64 ]
+      - name: bin/shadow
+        if: runner.os != 'macOS'
+        shell: bash
+        run: bin/shadow version
+      - name: bin\shadow.cmd
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\fetch-shadow.ps1
+          if errorlevel 1 exit /b 1
+          call bin\shadow.cmd version
+      - name: scripts/install.sh
+        if: runner.os == 'Linux'
+        env:
+          SHADOW_INSTALL_DIR: ${{ runner.temp }}/shadow-install
+        run: |
+          sh scripts/install.sh
+          "$SHADOW_INSTALL_DIR/shadow" version
+      - name: scripts\install.ps1
+        if: runner.os == 'Windows'
+        shell: powershell # Windows PowerShell 5.1, which people have.
+        env:
+          SHADOW_INSTALL_DIR: ${{ runner.temp }}\shadow-install
+        run: |
+          Get-Content -Raw scripts\install.ps1 | Invoke-Expression
+          & "$env:SHADOW_INSTALL_DIR\shadow.exe" version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+  latest:
+    name: Make it the latest release
+    needs: [plan, fetch]
+    if: "!cancelled() && needs.fetch.result == 'success'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          # What people install passed the tests: CI ran them when this commit reached main.
+          while :; do
+            ci=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=push" \
+              -q '.workflow_runs[0] | "\(.status) \(.conclusion)"') || ci=unknown
+            case "$ci" in
+              "completed success") break ;;
+              completed*|"null null") echo "::error::CI on main for $GITHUB_SHA: $ci. $TAG stays a prerelease"; exit 1 ;;
+            esac
+            echo "CI: $ci"; sleep 30
+          done
+          # An older release that finishes late doesn't take over from a newer one.
+          order() { sed 's/-pre/~pre/' | sort -V | tail -1 | sed 's/~pre/-pre/'; }
+          now=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" -q .tag_name 2>/dev/null) || now=""
+          latest=false; [ "$(printf '%s\n' "$TAG" "$now" | order)" = "$TAG" ] && latest=true
+          id=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" -q .id)
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F prerelease=false -f make_latest=$latest -q '"\(.tag_name): \(.html_url)"'

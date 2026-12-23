@@ -135,9 +135,6 @@ pub struct ServeOptions {
     pub tells: Option<crate::tells::Tells>,
 }
 
-/// What a request's code may hold unless `--request-memory` says otherwise: 256 MiB.
-const DEFAULT_REQUEST_MEMORY: usize = 256 << 20;
-
 impl Default for ServeOptions {
     fn default() -> Self {
         ServeOptions {
@@ -161,7 +158,7 @@ impl Default for ServeOptions {
             master_key: None,
             env_key: None,
             env_key_file: None,
-            request_memory: Some(DEFAULT_REQUEST_MEMORY),
+            request_memory: Some(shadow_runtime::memory::DEFAULT_LIMIT),
             request_ms: REQUEST_MS,
             explain: false,
             tells: None,

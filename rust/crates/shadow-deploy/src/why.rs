@@ -1,26 +1,25 @@
 //! Why tests failed that answered false (`shadow_lang::why`). Each runs once more, as a copy of its
 //! code that notes what its parts are.
 
-use crate::env::{Environments, FALSE, Promoted, get_json};
+use crate::env::{Environments, Promoted, get_json};
 use crate::records::{Evidence, TestResult};
+use crate::testruns::{FALSE, Test, TestTime};
 use crate::{Result, err};
 use shadow_codebase::{Env, EnvBase, NsMap, NsNames};
-use shadow_core::ast::{Def, TermDef};
+use shadow_core::ast::{Def, Expr, TermDef};
 use shadow_core::error::ShadowError;
 use shadow_lang::core::direct_deps;
 use shadow_lang::print::{print_part, unhidden};
 use shadow_lang::why::{Notes, Parts};
-use shadow_runtime::eval::{Defs, Runtime, RuntimeOptions};
+use shadow_runtime::eval::{Runtime, RuntimeOptions};
 use shadow_runtime::handlers::{FrozenDefs, NoEffects, TestHandler};
 use shadow_runtime::show_value;
 use shadow_runtime::value::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// So many tests of a run say why. Where more failed, the first ones are enough to begin with.
 pub const MOST: usize = 20;
-/// The steps of that run, and of writing what the parts were.
-const STEPS: i64 = 10_000_000;
 /// The parts of one test are written in this much text together, and the rest is left out.
 const TEXT: usize = 8 << 20;
 
@@ -49,21 +48,115 @@ impl Notes for AllTold {
     }
 }
 
+/// Failed tests, with all it takes to run them once more. As `Tests` do, they run without the
+/// `Environments` they are from.
+pub struct Reruns {
+    ns: NsMap,
+    digest: String,
+    /// With the copies of the tests (`copy_name`), and what shows their parts (`shower_name`).
+    defs: Arc<FrozenDefs>,
+    tests: std::vec::IntoIter<Rerun>,
+}
+
+struct Rerun {
+    hash: String,
+    /// Its code, with the names that its locals print with.
+    code: TermDef,
+    /// Of each part, whether there is a function that shows it.
+    shows: Vec<bool>,
+}
+
+/// What a run noted. None: the test didn't answer false this time.
+pub struct Found {
+    test: Rerun,
+    told: Option<AllTold>,
+}
+
+impl Reruns {
+    /// Run the next one, if there is one and any time left.
+    pub async fn next(&mut self, time: Option<TestTime>) -> Option<Found> {
+        if time.is_some_and(|t| t.is_over()) {
+            return None;
+        }
+        let test = self.tests.next()?;
+        let (defs, hash, shows) = (self.defs.clone(), test.hash.clone(), test.shows.clone());
+        let told = shadow_store::off_thread(move || run(defs, &hash, &shows)).await;
+        Some(Found { test, told: told.unwrap_or_default() })
+    }
+}
+
+/// The copy of a test is compiled, and compiled code is kept by name. So it has one that no other has.
+fn copy_name(test: &str) -> String {
+    format!("why:{test}")
+}
+
+fn shower_name(test: &str, part: usize) -> String {
+    format!("why:{test}:{part}")
+}
+
+/// What stays in memory of why this test failed. It is written with the names of a namespace.
+fn key(ns: &str, test: &str) -> String {
+    format!("why {test} {ns}")
+}
+
 impl Environments {
     /// Of these results of tests in `ns`, let those that only say "returned false" say what was, and
     /// what was in it, as far as that can be found out. It is for whoever reads them now: what is
     /// kept of a run stays as it was.
     pub async fn say_why(&mut self, ns: &NsMap, results: &mut [TestResult]) {
-        let mut failed: Vec<&mut TestResult> = results.iter_mut().filter(|r| r.error.as_deref() == Some(FALSE)).take(MOST).collect();
-        if failed.is_empty() || self.cb.load_for_checks(ns).await.is_err() {
-            return;
+        let mut asked = self.ask_why(ns, results).await;
+        while let Some(found) = asked.next(None).await {
+            self.say_found(&asked, found, results);
         }
-        let base = EnvBase::new(&self.cb, ns);
-        for r in &mut failed {
-            if let Some(why) = self.why(ns, &base, r).await {
-                r.error = Some(why);
+    }
+
+    /// Whether that is known of each already. Those of which it is say it.
+    pub fn knows_why(&self, ns: &NsMap, results: &mut [TestResult]) -> bool {
+        self.say_known(ns, results).1.is_empty()
+    }
+
+    /// `say_why` for what is known already, and what it takes to find out the rest: `say_found` says
+    /// that, while others may use these environments.
+    pub async fn ask_why(&mut self, ns: &NsMap, results: &mut [TestResult]) -> Reruns {
+        let (digest, asked) = self.say_known(ns, results);
+        let (mut tests, mut own) = (vec![], vec![]);
+        if !asked.is_empty() && self.cb.load_for_checks(ns).await.is_ok() {
+            let base = EnvBase::new(&self.cb, ns);
+            for test in asked {
+                if let Some((rerun, defs)) = self.rerun(ns, &base, test).await {
+                    tests.push(rerun);
+                    own.extend(defs);
+                }
             }
         }
+        let mut defs = if tests.is_empty() { HashMap::new() } else { self.cb.defs_snapshot() };
+        defs.extend(own);
+        Reruns { ns: ns.clone(), digest, defs: Arc::new(FrozenDefs(defs, Some(self.cb.store.clone()))), tests: tests.into_iter() }
+    }
+
+    pub fn say_found(&self, asked: &Reruns, Found { test, told }: Found, results: &mut [TestResult]) {
+        let names = NsNames::new(&self.cb, &asked.ns, &[]);
+        let source = |e: &Expr, scope: &[String]| print_part(e, scope, &test.hash, &names);
+        let why = told.and_then(|told| Parts::of(&test.code.body).0.why(&test.code.body, &told, &source));
+        for r in results.iter_mut().filter(|r| r.hash == test.hash) {
+            r.error = why.clone().or(r.error.take());
+        }
+        let bytes = why.as_ref().map_or(0, String::len);
+        self.cb.remember(&key(&asked.digest, &test.hash), Arc::new(why), bytes);
+    }
+
+    /// Let those say why of which it is known. Gives the others, and the digest of the namespace.
+    fn say_known(&self, ns: &NsMap, results: &mut [TestResult]) -> (String, Vec<Test>) {
+        let failed: Vec<&mut TestResult> = results.iter_mut().filter(|r| r.error.as_deref() == Some(FALSE)).take(MOST).collect();
+        let digest = if failed.is_empty() { String::new() } else { ns.digest() };
+        let mut asked = vec![];
+        for r in failed {
+            match self.cb.known::<Option<String>>(&key(&digest, &r.hash)) {
+                Some(why) => r.error = why.as_ref().clone().or(r.error.take()),
+                None => asked.push((r.name.clone(), r.hash.clone())),
+            }
+        }
+        (digest, asked)
     }
 
     /// The evidence as whoever checks, promotes or approves reads it: with why its tests failed.
@@ -88,21 +181,22 @@ impl Environments {
         Ok(self.explained(&evidence).await)
     }
 
-    async fn why(&mut self, ns: &NsMap, base: &EnvBase, r: &TestResult) -> Option<String> {
-        self.cb.preload([&r.hash]).await.ok()?;
-        self.cb.storage_closure([&r.hash]).await.ok()?;
-        let def = self.cb.try_def(&r.hash)?;
+    /// What it takes to run a test once more, and definitions for that which nobody stored: a copy of
+    /// it that notes its parts, and functions that show those.
+    async fn rerun(&mut self, ns: &NsMap, base: &EnvBase, (name, hash): Test) -> Option<(Rerun, Vec<(String, Arc<Def>)>)> {
+        self.cb.preload([&hash]).await.ok()?;
+        self.cb.storage_closure([&hash]).await.ok()?;
+        let def = self.cb.try_def(&hash)?;
         let Def::Test(d) = &*def else { return None };
-        let d = unhidden(d, &r.hash, &NsNames::new(&self.cb, ns, &[]));
-        let (copy, showers) = self.copy_of(ns, base, &r.name, &d);
+        let code = unhidden(d, &hash, &NsNames::new(&self.cb, ns, &[]));
+        let (copy, showers) = self.copy_of(ns, base, &name, &code);
         // Those of an `impl Show` that the test itself doesn't call.
         let calls: Vec<String> = showers.iter().flatten().flat_map(|d| direct_deps(d).0).collect();
         self.cb.storage_closure(calls).await.ok()?;
-        let defs = FrozenDefs::of(&self.cb);
-        let hash = r.hash.clone();
-        let told = shadow_store::off_thread(move || run(&defs, &hash, copy, showers)).await.ok()??;
-        let names = NsNames::new(&self.cb, ns, &[]);
-        Parts::of(&d.body).0.why(&d.body, &told, &|e, scope| print_part(e, scope, &r.hash, &names))
+        let shows = showers.iter().map(Option::is_some).collect();
+        let showers = showers.into_iter().enumerate().filter_map(|(i, d)| Some((shower_name(&hash, i), Arc::new(d?))));
+        let defs = showers.chain([(copy_name(&hash), Arc::new(copy))]).collect();
+        Some((Rerun { hash, code, shows }, defs))
     }
 
     /// A copy of the test that notes its parts, and for each of those the function that shows it.
@@ -115,29 +209,20 @@ impl Environments {
     }
 }
 
-/// What the parts of the test `h` are in a run of the copy that notes them. None if it doesn't
-/// answer false this time.
-fn run(defs: &FrozenDefs, h: &str, copy: Def, showers: Vec<Option<Def>>) -> Option<AllTold> {
-    // The copy is compiled, and compiled code is kept by name. So it has one that no other has.
-    let test = format!("why:{h}");
-    let name = |part: usize| format!("{test}:{part}");
-    let mut all = defs.0.clone();
-    let parts = showers.len();
-    let shows: Vec<bool> = showers.iter().map(Option::is_some).collect();
-    all.extend(showers.into_iter().enumerate().filter_map(|(i, d)| Some((name(i), Arc::new(d?)))));
-    all.insert(test.clone(), Arc::new(copy));
-    let defs: Arc<dyn Defs> = Arc::new(FrozenDefs(all, defs.1.clone()));
+/// What the parts of a test are in a run of the copy that notes them. None if it doesn't answer
+/// false this time.
+fn run(defs: Arc<FrozenDefs>, test: &str, shows: &[bool]) -> Option<AllTold> {
     let handler = Arc::new(TestHandler::new(Some(defs.clone())));
-    let noting = Runtime::new(defs.clone(), RuntimeOptions { handler, granted: None, fuel: Some(STEPS) }).noting(parts);
-    if !matches!(noting.call(&test, vec![]), Ok(Value::Bool(false))) {
+    let noting = Runtime::new(defs.clone(), RuntimeOptions { handler, granted: None, fuel: None }).noting(shows.len());
+    if !matches!(noting.call(&copy_name(test), vec![]), Ok(Value::Bool(false))) {
         return None;
     }
-    let options = RuntimeOptions { handler: Arc::new(NoEffects), granted: Some(HashSet::new()), fuel: Some(STEPS) };
+    let options = RuntimeOptions { handler: Arc::new(NoEffects), granted: Some(HashSet::new()), fuel: None };
     let show = Runtime::new(defs, options).compiled(false);
     let mut left = TEXT;
     let told = noting.notes().into_iter().zip(shows).enumerate().map(|(i, (n, shows))| {
         let says_nothing = n.when.is_none() || left == 0 || matches!(n.value, Value::Fn(_) | Value::Clo(_) | Value::Builtin(_));
-        let shown = (!says_nothing).then(|| match shows.then(|| show.call(&name(i), vec![n.value.clone()])) {
+        let shown = (!says_nothing).then(|| match shows.then(|| show.call(&shower_name(test, i), vec![n.value.clone()])) {
             Some(Ok(Value::Text(t))) => t.to_string(),
             _ => show_value(&n.value),
         });

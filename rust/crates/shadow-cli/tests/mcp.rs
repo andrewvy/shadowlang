@@ -252,7 +252,7 @@ fn normalize(lines: &[String], work: &Path, shared: &HashSet<String>) -> Vec<Str
     // Paths under the workspace, with `/` (the reference was written on Windows, inside JSON).
     let under = Regex::new(r#"<work>(?:[^\s"\\]|\\\\)*"#).unwrap();
     // This build caches test results apart from the reference's (its Int is i64; see
-    // shadow_deploy::env::test_handlers_id), so whether a result was cached is not compared.
+    // shadow_deploy::testruns::test_handlers_id), so whether a result was cached is not compared.
     let cached = Regex::new(r" \(cached\)|\(\d+ run, \d+ cached by hash\)").unwrap();
     // Known difference: the reference's lint spans on a binary operator carry the operator's own
     // span as `op` (an AST field that leaks into the warning) in the "warnings as JSON" tail of

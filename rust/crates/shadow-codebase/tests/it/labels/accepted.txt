@@ -479,6 +479,25 @@ fn go(given: Text): Text / {Secrets} { if handle Secrets.matches(Secrets.get("we
 === early return about personal data
 fn go(u: User): Option<Int> / {Log} { let n = Text.toInt(u.email)?; Log.info("a number"); Some(1) }
 
+=== clauses that go on after `resume` and end early, by what everyone may know
+effect Tell { fn tell(t: Text): Unit }
+fn aged(p: Per): Option<Int> { if p.email == "" { None } else { Some(p.id) } }
+fn go(p: Per, t: Text): Option<Int> / {Log} {
+  handle { Tell.tell("a"); Tell.tell("b"); Some(0) } with Tell { tell(_t) => { let r = resume(()); Log.info("after"); aged(p)?; Text.toInt(t)?; r } }
+}
+
+=== clauses that end early because of a secret, when all is done
+effect Tell { fn tell(t: Text): Unit }
+effect Ask { fn ask(): Int }
+fn inside(u: User): Option<Int> @Secret / {Log} {
+  handle { handle { let n = Ask.ask(); Tell.tell("a"); Tell.tell("b"); Some(n) } with Ask { ask() => { let r = resume(1); Log.info("asked"); r } } } with Tell { tell(t) => { Log.info(t); let r = resume(()); Text.toInt(u.pin)?; r } }
+}
+fn after(u: User): Option<Int> @Secret / {Log} {
+  let r = handle { Tell.tell("a"); Tell.tell("b"); Text.toInt(u.pin) } with Tell { tell(t) => { let r = resume(()); Log.info(t); r } };
+  let n = r?;
+  Some(n + 1)
+}
+
 === take a label off while a secret decides
 fn go(u: User): Text @Secret / {Declassify} { if u.pin == "1" { asPublic(u.pin, "a test") } else { "" } }
 
