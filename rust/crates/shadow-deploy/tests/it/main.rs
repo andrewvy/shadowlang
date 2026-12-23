@@ -20,4 +20,5 @@ mod requests;
 mod rules;
 mod secrets;
 mod tables;
+mod testruns;
 mod waiting;

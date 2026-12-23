@@ -2,10 +2,11 @@
 //! error, not an allocation.
 
 use crate::common::load;
+use shadow_runtime::co::co_await;
 use shadow_runtime::eval::{EffectHandler, Error};
-use shadow_runtime::handlers::{FrozenDefs, TestHandler};
-use shadow_runtime::{Defs, Runtime, RuntimeOptions, Value};
-use std::sync::Arc;
+use shadow_runtime::handlers::{FrozenDefs, NoEffects, TestHandler};
+use shadow_runtime::{Defs, Runtime, RuntimeOptions, Value, memory};
+use std::sync::{Arc, Mutex};
 
 // `tree(40)` holds 2^40 leaves in 41 distinct values, since each level uses the one below twice.
 const SRC: &str = r#"
@@ -94,12 +95,13 @@ async fn a_run_stops_past_its_memory_limit() {
     }
 }
 
-/// A handler whose `Config.get` answers 100 kB that comes from I/O.
-struct Fetches;
+/// A handler whose `Config.get` answers so many bytes that come from I/O.
+struct Fetches(usize);
 
 impl EffectHandler for Fetches {
     fn perform(&self, _op: &str, _args: &[Value]) -> Result<Value, Error> {
-        Ok(Value::some(shadow_runtime::co::co_await(async { Value::text("a".repeat(100_000)) })))
+        let n = self.0;
+        Ok(Value::some(co_await(async move { Value::text("a".repeat(n)) })))
     }
 }
 
@@ -116,7 +118,8 @@ async fn what_io_brings_in_counts_too() {
     let run = |n: i64| {
         let (defs, h) = (defs.clone(), l.ns["mem.fetched"].clone());
         move || {
-            let rt = Runtime::new(defs, RuntimeOptions { handler: Arc::new(Fetches), granted: None, fuel: Some(1_000_000) }).memory_limit(Some(16 << 20));
+            let rt =
+                Runtime::new(defs, RuntimeOptions { handler: Arc::new(Fetches(100_000)), granted: None, fuel: Some(1_000_000) }).memory_limit(Some(16 << 20));
             rt.call(&h, vec![Value::Int(n)]).map(|v| v.as_int()).map_err(|e| e.code.clone())
         }
     };
@@ -124,4 +127,62 @@ async fn what_io_brings_in_counts_too() {
     assert_eq!(run(300)(), Err("limit".into()));
     assert_eq!(shadow_runtime::co::run(run(300)).await.unwrap(), Err("limit".into()));
     assert_eq!(shadow_runtime::co::run(run(100)).await.unwrap(), Ok(Some(100)));
+}
+
+#[tokio::test]
+async fn a_run_may_hold_256_mib_unless_it_says_something_else() {
+    let l = load(&[FETCHED]).await;
+    let run = |n: i64| {
+        let options = RuntimeOptions { handler: Arc::new(Fetches(10_000_000)), granted: None, fuel: None };
+        let rt = Runtime::new(FrozenDefs::of(&l.cb), options);
+        rt.call(&l.ns["mem.fetched"], vec![Value::Int(n)]).map(|v| v.as_int()).map_err(|e| e.message())
+    };
+    assert_eq!(run(26), Ok(Some(26)));
+    assert_eq!(run(30), Err("evaluation used more memory than its limit of 256 MiB".into()));
+}
+
+/// A host that works for all of a server's runs. For each `Config.get` it keeps 1 MB, runs `hoard`
+/// (30 MB, in 16 MiB of its own), and answers so many bytes.
+struct Host {
+    kept: Arc<Mutex<Vec<String>>>,
+    hoard: Arc<dyn Fn() -> Result<Value, Error> + Send + Sync>,
+    answer: usize,
+}
+
+impl EffectHandler for Host {
+    fn perform(&self, _op: &str, _args: &[Value]) -> Result<Value, Error> {
+        let (kept, hoard, answer) = (self.kept.clone(), self.hoard.clone(), self.answer);
+        let text = co_await(memory::apart(async move {
+            kept.lock().unwrap().push("k".repeat(1_000_000));
+            tokio::task::yield_now().await;
+            assert_eq!(hoard().map_err(|e| e.code.clone()).err().as_deref(), Some("limit"));
+            "a".repeat(answer)
+        }));
+        memory::adopt(text.len());
+        Ok(Value::some(Value::text(text)))
+    }
+}
+
+#[tokio::test]
+async fn what_a_host_does_for_all_is_not_the_memory_of_the_run_that_waits() {
+    let l = load(&[MEMORY, FETCHED]).await;
+    let defs: Arc<dyn Defs> = FrozenDefs::of(&l.cb);
+    let call = |handler: Arc<dyn EffectHandler>, name: &str, n: i64| {
+        let (defs, h) = (defs.clone(), l.ns[name].clone());
+        move || {
+            Runtime::new(defs.clone(), RuntimeOptions { handler: handler.clone(), granted: None, fuel: None })
+                .memory_limit(Some(16 << 20))
+                .call(&h, vec![Value::Int(n)])
+        }
+    };
+    let hoard = Arc::new(call(Arc::new(NoEffects), "mem.hoard", 300));
+    let run = |answer: usize| {
+        let kept = Arc::new(Mutex::new(vec![]));
+        let fetched = call(Arc::new(Host { kept: kept.clone(), hoard: hoard.clone(), answer }), "mem.fetched", 20);
+        move || (fetched().map(|v| v.as_int()).map_err(|e| e.code.clone()), kept.lock().unwrap().len())
+    };
+    // The host keeps 20 MB in all, and the run holds the answers alone.
+    assert_eq!(shadow_runtime::co::run(run(10)).await.unwrap(), (Ok(Some(20)), 20));
+    let (r, asked) = shadow_runtime::co::run(run(1_000_000)).await.unwrap();
+    assert_eq!((r, (15..=17).contains(&asked)), (Err("limit".into()), true), "{asked} answers of 1 MB in 16 MiB");
 }

@@ -27,7 +27,7 @@ use futures::StreamExt;
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Map, Value, json};
 use shadow_codebase::rehash::Rehash;
-use shadow_codebase::{Codebase, EnvBase, Held, NsMap, TableNames, grant_form, is_store_err};
+use shadow_codebase::{Codebase, EnvBase, Held, NsMap, TableNames, grant_form};
 use shadow_core::ast::{Def, Expr, ExprKind, Label, LibDef, Param, TermDef, Type, plain_name};
 use shadow_core::error::{DiagParts, Help, ShadowError};
 use shadow_core::hash::is_hash_like;
@@ -1802,7 +1802,7 @@ impl Environments {
                 None => {
                     let r = ran.next().expect("each of them has a result");
                     let (pass, late, error) = (matches!(r, Ran::Passed), matches!(r, Ran::Late), self.why_not(&r));
-                    if !fresh && matches!(r, Ran::Passed | Ran::Failed(_)) {
+                    if !fresh && !late {
                         keep.push((Self::test_key(&hash), test_body(pass, &error)));
                     }
                     TestResult { name, hash, pass, cached: false, error, late }
@@ -1834,25 +1834,12 @@ impl Environments {
         if hashes.is_empty() {
             return Ok(vec![]);
         }
-        let mut unread: HashMap<&String, String> = HashMap::new();
-        if self.cb.preload(hashes).await.is_err() {
-            // Some of it is gone: the tests that don't need it can run.
-            for h in hashes {
-                match self.cb.preload([h]).await {
-                    Ok(()) => {}
-                    Err(e) if is_store_err(&e) => return Err(e),
-                    Err(e) => _ = unread.insert(h, e.message()),
-                }
-            }
-        }
+        self.cb.preload(hashes).await?;
         let defs = FrozenDefs::of(&self.cb);
         let mut out = Vec::with_capacity(hashes.len());
         for h in hashes {
-            out.push(match unread.remove(h) {
-                Some(why) => Ran::Unread(why),
-                None if self.test_deadline.is_some_and(|d| now_ms() > d) => Ran::Late,
-                None => run_one(defs.clone(), h.clone()).await,
-            });
+            let late = self.test_deadline.is_some_and(|d| now_ms() > d);
+            out.push(if late { Ran::Late } else { run_one(defs.clone(), h.clone()).await });
         }
         Ok(out)
     }
@@ -1860,7 +1847,7 @@ impl Environments {
     fn why_not(&self, r: &Ran) -> Option<String> {
         match r {
             Ran::Passed => None,
-            Ran::Failed(why) | Ran::Unread(why) => Some(why.clone()),
+            Ran::Failed(why) => Some(why.clone()),
             Ran::Late => Some(format!("out of time: tests may take {} ms in all here", self.test_budget_ms.unwrap_or(0))),
         }
     }
@@ -2024,10 +2011,10 @@ impl Environments {
             if !failing.is_empty() {
                 blocked.push(format!("failing tests: {}", failing.join(", ")));
             }
-            let late = tests.iter().filter(|t| t.late).count();
-            if late > 0 {
-                blocked.push(format!("{late} of {} tests had no time to run: try again, and only those will", tests.len()));
-            }
+            blocked.extend(no_time(&tests).map(|late| match opts.fresh {
+                true => late,
+                false => format!("{late}: try again, and only those will"),
+            }));
         }
         for (route, h) in &entries {
             let d = self.cb.get_def(h).await?;
@@ -2640,6 +2627,12 @@ impl Environments {
             let Some(ns) = req.ns.clone() else { return Err(err("usage", "a promote request names no namespace")) };
             let asked = PromoteOptions { fresh, one_way: true, drop_pending: vec!["*".into()], grant: grants_asked(cur, req)?, ..Default::default() };
             let (evidence, entries, ..) = self.evaluate(&cur.env, &ns, &asked).await?;
+            // It would look like evidence of something else.
+            if let Some(late) = no_time(&evidence.tests) {
+                let then =
+                    if fresh { format!("`shadow approve {}` gives them all the time they take", req.id) } else { "try again, and only those will".into() };
+                return Err(err("unavailable", format!("{late}: {then}")));
+            }
             if entries != req.entries {
                 return Err(other(&format!("would serve other code than the routes of {} give in version {}", cur.env, short_hash(&ns))));
             }
@@ -3170,14 +3163,18 @@ fn last10<T>(mut v: Vec<T>) -> Vec<T> {
     v
 }
 
-/// What became of a test. Only the first two say something about the code.
+/// What became of a test.
 enum Ran {
     Passed,
     Failed(String),
-    /// What it needs can't be read.
-    Unread(String),
-    /// There was no time left for it.
+    /// There was no time left for it, which says nothing about the code.
     Late,
+}
+
+/// How many of these had no time to run, if any.
+fn no_time(tests: &[TestResult]) -> Option<String> {
+    let late = tests.iter().filter(|t| t.late).count();
+    (late > 0).then(|| format!("{late} of {} had no time to run", count(tests.len() as i64, "test")))
 }
 
 /// Run a test with what it needs loaded. It may take as much as a request may.
