@@ -315,7 +315,8 @@ pub fn standing(v: &View, reader: Reader) -> Vec<String> {
         };
         t.push(format!("\nmerged into {} as it is now ({}): {code}, {tests}", v.request.target, short_hash(&c.against)));
         for f in &c.failing {
-            t.push(format!("  fails{}: {}{}", if f.new { " (new)" } else { "" }, f.name, f.error.as_deref().map(|e| format!(": {e}")).unwrap_or_default()));
+            let why = f.error.as_deref().map(|e| format!(": {}", e.replace('\n', "\n      "))).unwrap_or_default();
+            t.push(format!("  fails{}: {}{why}", if f.new { " (new)" } else { "" }, f.name));
         }
     }
     if let Some(a) = &v.approval {

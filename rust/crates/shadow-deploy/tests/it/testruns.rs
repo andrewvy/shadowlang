@@ -125,6 +125,7 @@ async fn a_request_shows_the_tests_that_it_breaks_first() {
     assert_eq!((c.tests, c.passed, c.ran, c.left, c.failing.len()), (62, 1, 62, 0, 50));
     let new: Vec<(&str, bool)> = c.failing.iter().take(2).map(|f| (f.name.as_str(), f.new)).collect();
     assert_eq!(new, [("priceIsFive", true), ("a00", false)]);
+    assert_eq!(c.failing[0].error.as_deref(), Some("`price() == 5` is false\n`price()` is 6"));
     // On main only those ran that fail with the request.
     assert_eq!(app.store.list("testcache/").await.unwrap().len(), 62 + 61);
 }

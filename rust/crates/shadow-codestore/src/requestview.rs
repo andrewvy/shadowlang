@@ -4,11 +4,11 @@
 //! | --- | --- |
 //! | `GET /v1/requests[?state=open\|merged\|closed][&approvals=1]` | the requests, without their descriptions, the revisions before the last (`revision` is its number), what that one offers (`heads`) and the changes merged ones brought; `approvals=1` adds, for each open one, where its target's rule stands (`approval`), so a list can show who is waiting on whom |
 //! | `GET /v1/requests/<n>` | the request with the first names' whole sources, and the checks on what merging it now gives (typecheck and the tests, through the test cache) |
-//! | `GET /v1/requests/<n>?outline=<lines>` | the request with every name it writes, in the order a review shows them: the code under its namespaces, each where its first name comes up, then the tests. The first names carry their code, as many as show `lines` lines. Each says which of the review's sections is its own (`section`, from 0), or whose it shares because their edits are the same (`under`). A revision says when and by whom, not which changes it offered (`heads`). `checks` only when every test's result is kept already. `about` and each comment's `doc` are the texts as blocks (`shadow_docs`), their names linked. Each candidate of `held` says what its change was made for (`intent`) and whether the request brings it (`here`). Once merged, `envs`: each environment and whether it serves the request (`has`). |
+//! | `GET /v1/requests/<n>?outline=<lines>` | the request with every name it writes, in the order a review shows them: the code under its namespaces, each where its first name comes up, then the tests. The first names carry their code, as many as show `lines` lines. Each says which of the review's sections is its own (`section`, from 0), or whose it shares because their edits are the same (`under`). A revision says when and by whom, not which changes it offered (`heads`). `checks` only when every test's result is kept already, and why the ones that fail do. `about` and each comment's `doc` are the texts as blocks (`shadow_docs`), their names linked. Each candidate of `held` says what its change was made for (`intent`) and whether the request brings it (`here`). Once merged, `envs`: each environment and whether it serves the request (`has`). |
 //! | `GET /v1/requests/<n>/names?of=<name>,<name>` | `{request, names, comments, places}`: these names with their code, and what was said about them |
 //! | `GET /v1/requests/<n>/comments` | `{request, changes, moreChanges, comments, moreComments, places}`: the conversation alone, as the outline has it |
 //! | `GET /v1/requests/<n>/comments?of=<id>,<id>` | `{request, comments, places}`: these comments whole |
-//! | `GET /v1/requests/<n>/checks` | `{request, checks, places}`: runs the tests that have no result yet, for ten seconds. `checks.left` counts those that are left then: asking again gets on with them |
+//! | `GET /v1/requests/<n>/checks` | `{request, checks, places}`: runs the tests that have no result yet, for ten seconds, and then those that answered false once more, to find out what was (`shadow_deploy::why`). `checks.left` counts the tests that are left then: asking again gets on with them |
 //! | `GET /v1/compare?from=<version>&to=<version>&outline=<lines>` | `{changes, takesBack, names, follows, moreNames, moreFollows}`: what lies between two versions, such as the one an environment serves and the one it is offered; `takesBack` are the changes that only the first one has; without `from`, everything is new |
 //! | `GET /v1/compare/names?from=<version>&to=<version>&of=<name>,<name>` | `{names, places}` |
 //! | `POST /v1/requests` | opens one |
@@ -392,14 +392,25 @@ fn too_long() -> Fail {
 async fn checks(svc: &ProjectService, v: &View) -> R<Option<Checks>> {
     let Some((_, before, after)) = &v.result else { return Ok(None) };
     let began = Instant::now();
+    let time = || Some(TestTime::of((CHECKS_BUDGET_MS - began.elapsed().as_millis() as i64).max(LEAST_BUDGET_MS)));
     let _turn = tokio::time::timeout(DEADLINE, svc.tests.lock()).await.map_err(|_| too_long())?;
-    let budget = (CHECKS_BUDGET_MS - began.elapsed().as_millis() as i64).max(LEAST_BUDGET_MS);
-    let tests = reading(svc, async |envs| envs.tests(after).await).await?;
-    let time = Some(TestTime::of(budget));
-    let results = tests.run(time).await;
-    let before = requests::failing_in(before, &results);
-    let was = reading(svc, async |envs| envs.tests(&before).await).await?.run(time).await;
-    Ok(requests::checks_of(v, &results, &was))
+    let mut tests = reading(svc, async |envs| envs.tests(after).await).await?.run(time()).await;
+    let before = requests::failing_in(before, &tests);
+    let was = reading(svc, async |envs| envs.tests(&before).await).await?.run(time()).await;
+    requests::new_first(&mut tests, &was);
+    // Whoever gets on with those that are left finds out why any of them failed.
+    if tests.iter().all(|t| !t.late) {
+        let mut asked = reading(svc, async |envs| Ok(envs.ask_why(after, &mut tests).await)).await?;
+        let time = time();
+        while let Some(found) = asked.next(time).await {
+            let say = async |envs: &mut Environments| {
+                envs.say_found(&asked, found, &mut tests);
+                Ok(())
+            };
+            reading(svc, say).await?;
+        }
+    }
+    Ok(requests::checks_of(v, &tests, &was))
 }
 
 /// Answer `GET /v1/requests/<n>`.

@@ -188,6 +188,8 @@ async fn a_request_is_read_while_its_tests_run() {
         let r = reqwest::Client::new().get(format!("{}/v1/requests/1/{part}", svc.url)).bearer_auth(&token).send();
         async { serde_json::from_str::<Value>(&r.await.unwrap().text().await.unwrap()).unwrap() }
     };
+    // The page itself never waits for them.
+    assert_eq!(get("?outline=10").await.get("checks"), None);
     let held = bucket.results.write().await;
     let checks = tokio::spawn(get("checks"));
     while bucket.waiting.load(SeqCst) == 0 {
@@ -198,7 +200,10 @@ async fn a_request_is_read_while_its_tests_run() {
     assert_eq!(names["names"][0]["name"], "price", "{names}");
     drop(held);
     let c = &checks.await.unwrap()["checks"];
-    assert_eq!((&c["tests"], &c["passed"], &c["left"], &c["failing"][0]["name"]), (&json!(1), &json!(0), &json!(0), &json!("priceIsFive")), "{c}");
+    let fails = json!([{ "name": "priceIsFive", "error": "`price() == 5` is false\n`price()` is 6", "new": true }]);
+    assert_eq!((&c["tests"], &c["passed"], &c["ran"], &c["left"], &c["failing"]), (&json!(1), &json!(0), &json!(1), &json!(0), &fails), "{c}");
+    let page = &get("?outline=10").await["checks"];
+    assert_eq!((&page["ran"], &page["failing"]), (&json!(0), &fails), "{page}");
     svc.close().await;
 }
 

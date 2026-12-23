@@ -42,7 +42,7 @@ use shadow_core::error::{DiagParts, ShadowError};
 use shadow_core::text::plain;
 use shadow_store::{ObjectStore, PARALLEL_READS};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 pub use crate::comments::{Comment, MAX_COMMENTS, MAX_TEXT, Verdict};
 pub use crate::compare::{Entry, NameChange, for_tests};
@@ -260,17 +260,20 @@ pub struct Failing {
 /// cache, so after the first run only tests whose code changed run again.
 pub async fn checks(envs: &mut crate::env::Environments, v: &View) -> Result<Option<Checks>> {
     let Some((_, before, after)) = &v.result else { return Ok(None) };
-    let tests = envs.run_tests(after).await?;
+    let mut tests = envs.run_tests(after).await?;
     let was = envs.run_tests(&failing_in(before, &tests)).await?;
+    new_first(&mut tests, &was);
+    envs.say_why(after, &mut tests).await;
     Ok(checks_of(v, &tests, &was))
 }
 
 /// The same checks from results kept from earlier runs; None when a test would have to run.
 pub async fn kept_checks(envs: &mut crate::env::Environments, v: &View) -> Result<Option<Checks>> {
     let Some((_, before, after)) = &v.result else { return Ok(None) };
-    let Some(tests) = envs.kept_tests(after).await? else { return Ok(None) };
-    let was = envs.kept_tests(&failing_in(before, &tests)).await?;
-    Ok(was.and_then(|was| checks_of(v, &tests, &was)))
+    let Some(mut tests) = envs.kept_tests(after).await? else { return Ok(None) };
+    let Some(was) = envs.kept_tests(&failing_in(before, &tests)).await? else { return Ok(None) };
+    new_first(&mut tests, &was);
+    Ok(if envs.knows_why(after, &mut tests) { checks_of(v, &tests, &was) } else { None })
 }
 
 /// The tests of the target `ns` that fail with the request.
@@ -279,14 +282,23 @@ pub fn failing_in(ns: &NsMap, tests: &[TestResult]) -> NsMap {
     failed.filter_map(|t| Some((t.name.clone(), ns.get(&t.name)?.clone()))).collect()
 }
 
-/// The checks from the results of all tests on the merged code, and from what those that fail there
-/// (`failing_in`) give on the target (`was`).
+/// Whether the request breaks a test that fails with it: it passes on the target, or isn't there.
+/// `was`: what those that fail (`failing_in`) give on the target.
+fn breaks(was: &[TestResult]) -> impl Fn(&TestResult) -> bool {
+    let fail: HashSet<String> = was.iter().filter(|t| t.fails()).map(|t| t.name.clone()).collect();
+    move |t| !fail.contains(&t.name)
+}
+
+/// Put the tests that the request breaks before others that fail: a page has room for some of them.
+pub fn new_first(tests: &mut [TestResult], was: &[TestResult]) {
+    let new = breaks(was);
+    tests.sort_by_key(|t| !new(t));
+}
+
+/// The checks from the results of all tests on the merged code (`new_first`).
 pub fn checks_of(v: &View, tests: &[TestResult], was: &[TestResult]) -> Option<Checks> {
     let (against, _, after) = v.result.as_ref()?;
-    let was: HashMap<&str, bool> = was.iter().filter(|t| !t.late).map(|t| (t.name.as_str(), t.pass)).collect();
-    let new = |t: &TestResult| was.get(t.name.as_str()).is_none_or(|p| *p);
-    let mut failed: Vec<&TestResult> = tests.iter().filter(|t| t.fails()).collect();
-    failed.sort_by_key(|t| !new(t));
+    let new = breaks(was);
     Some(Checks {
         against: against.clone(),
         definitions: after.len(),
@@ -295,8 +307,9 @@ pub fn checks_of(v: &View, tests: &[TestResult], was: &[TestResult]) -> Option<C
         passed: tests.iter().filter(|t| t.pass).count(),
         ran: tests.iter().filter(|t| !t.cached && !t.late).count(),
         left: tests.iter().filter(|t| t.late).count(),
-        failing: failed
-            .into_iter()
+        failing: tests
+            .iter()
+            .filter(|t| t.fails())
             .take(MAX_FAILING)
             .map(|t| Failing { name: t.name.clone(), error: t.error.as_deref().map(|e| begin(e, MAX_ERROR)), new: new(t) })
             .collect(),
