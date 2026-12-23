@@ -2,7 +2,12 @@
 //! in its own coroutine there (shadow_runtime::co): a job that waits on the store or
 //! the network is suspended and the thread runs other jobs meanwhile. Fuel ticks
 //! also let other jobs run, so one long computation does not hold up the rest.
+//!
+//! What a job waits for runs on the thread's own stack, not on the coroutine's. With `CodeStore`
+//! that is a whole code store, which walks through code that people wrote: it needs as much stack
+//! as any other place that does.
 
+use shadow_core::nested;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::{mpsc, oneshot};
@@ -30,8 +35,10 @@ impl Pool {
                 let busy2 = busy.clone();
                 std::thread::Builder::new()
                     .name(format!("shadow-eval-{i}"))
+                    .stack_size(nested::STACK)
                     .spawn(move || {
-                        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("an evaluation runtime");
+                        let rt =
+                            tokio::runtime::Builder::new_current_thread().thread_stack_size(nested::STACK).enable_all().build().expect("an evaluation runtime");
                         let local = tokio::task::LocalSet::new();
                         local.block_on(&rt, async move {
                             while let Some(job) = rx.recv().await {
@@ -96,5 +103,23 @@ mod tests {
         }
         assert_eq!(sum, (0..200u64).map(|i| i * 2).sum::<u64>());
         assert!(t0.elapsed() < std::time::Duration::from_millis(2000), "they waited together, not one after another");
+    }
+
+    /// Half of `nested::STACK` is what the deepest code there may be takes.
+    #[tokio::test]
+    async fn what_a_job_waits_for_has_the_stack_that_deep_code_takes() {
+        fn descend(to: usize) -> usize {
+            let here = std::hint::black_box([0u8; 1024]);
+            let at = here.as_ptr() as usize;
+            if at <= to { at } else { descend(to).min(at) }
+        }
+        let deep = || {
+            let here = std::hint::black_box(0u8);
+            let top = &raw const here as usize;
+            top - descend(top - nested::STACK / 2) >= nested::STACK / 2
+        };
+        let pool = Pool::new(1);
+        assert_eq!(pool.run(move || co_await(async move { deep() })).await, Ok(true));
+        assert_eq!(pool.run(move || co_await(async move { tokio::task::spawn_blocking(deep).await.unwrap() })).await, Ok(true));
     }
 }
