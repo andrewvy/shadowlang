@@ -51,7 +51,7 @@ const open = async chrome => {
     await Promise.all([to("Page.enable"), to("Runtime.enable"), to("Emulation.setFocusEmulationEnabled", { enabled: true }), to("Browser.grantPermissions", { permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"], browserContextId }).catch(() => { }), to("Page.addScriptToEvaluateOnNewDocument", { source: `(${before})()` })]);
     const run = async (f, ...args) => { const r = await to("Runtime.evaluate", { expression: `(${f})(...${JSON.stringify(args)})`, awaitPromise: true, returnByValue: true, userGesture: true }); if (r.exceptionDetails) throw Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text); return r.result.value; };
     const mouse = async (q, modifiers = 0) => { const at = await run(q => { const n = document.querySelector(q); n.scrollIntoViewIfNeeded(); const b = n.getClientRects()[0]; return [b.x + b.width / 2, b.y + b.height / 2]; }, q); for (const type of ["mousePressed", "mouseReleased"]) await to("Input.dispatchMouseEvent", { type, x: at[0], y: at[1], button: "left", clickCount: 1, modifiers }); };
-    const codes = { Enter: 13, Escape: 27, ArrowUp: 38, ArrowDown: 40 };
+    const codes = { Tab: 9, Enter: 13, Escape: 27, ArrowUp: 38, ArrowDown: 40 };
     const key = async (key, modifiers = 0) => { const k = { key, modifiers, windowsVirtualKeyCode: codes[key] ?? key.toUpperCase().charCodeAt(0) }; await to("Input.dispatchKeyEvent", { type: "keyDown", ...k, ...(key.length === 1 && !modifiers ? { text: key } : {}) }); await to("Input.dispatchKeyEvent", { type: "keyUp", ...k }); };
     // A frame with an origin of its own is a target of its own, or shares this one's process.
     const frame = async q => { const { result } = await to("Runtime.evaluate", { expression: `document.querySelector(${JSON.stringify(q)})` }); return (await to("DOM.describeNode", { objectId: result.objectId })).node.frameId; };
@@ -83,7 +83,8 @@ const site = (pages, answers, script) => new Promise(ready => {
     // Chrome asks again by itself where the line was cut.
     if (!x.down || asked.at(-1) !== line) asked.push(line);
     if (url.pathname.startsWith("/events")) { r.writeHead(200, { "content-type": "text/event-stream" }); r.write(":\n\n"); events.push(r); return; }
-    if (x.down) return q.socket.destroy();
+    // As a line that is cut: not before the browser has shown that something was asked.
+    if (x.down) return void setTimeout(() => q.socket.destroy(), 50);
     const answer = answers[url.pathname]; answer ? answer({ send, body, query: url.searchParams, x }) : send(404, "nothing here");
   }); });
   server.on("upgrade", (q, s) => {

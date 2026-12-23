@@ -1,0 +1,42 @@
+// An island whose text field answers some keys itself, and keeps what is typed in the page's address.
+
+type Model = { text: Text, last: Text, free: Bool, away: Bool, at: List<Text> }
+type Msg = Typed(Text) | Pressed(Text) | At(Text) | Keep | Late(Text) | Changed(Text)
+type Press = { key: Text, before: Text, chosen: Text, after: Text }
+
+fn k.init(text: Text): Model { Model { text, last: "", free: false, away: true, at: [] } }
+fn k.pressed(m: Model, p: Press): Model {
+  let whole = p.before ++ p.chosen ++ p.after;
+  match p.key {
+    "Tab" => Model { text: if p.chosen == "" { p.before ++ "  " ++ p.after } else { p.before ++ "[" ++ Text.replace(p.chosen, "\n", "\n  ") ++ "]" ++ p.after }, ..m },
+    "Shift+Tab" => Model { text: Text.replace(whole, "  ", ""), ..m },
+    "Ctrl+e" => Model { text: Text.replace(whole, "two", "three"), ..m },
+    "Enter" => Model { text: p.before ++ "\n" ++ p.after, ..m },
+    "Ctrl+b" => Model { text: "", ..m },
+    "Escape" => Model { free: true, ..m },
+    _ => m,
+  }
+}
+fn k.update(m: Model, msg: Msg): Model {
+  match msg {
+    Typed(text) => Model { text, free: false, ..m },
+    Pressed(t) => {
+      let r: Result<Press, HttpError> = Json.decode(Option.withDefault(Json.parse(t), Json.from(())));
+      match r { Ok(p) => k.pressed(Model { last: t, ..m }, p), Err(_) => m }
+    },
+    At(t) => Model { at: List.append(m.at, t), ..m },
+    Changed(t) => Model { at: List.append(m.at, "changed " ++ Int.toText(Text.length(t))), ..m },
+    Keep => Model { away: !m.away, ..m },
+    Late(text) => Model { text, ..m },
+  }
+}
+fn k.view(m: Model): Html<Msg> {
+  <div on:address={At} live-hash={if m.away { None } else { Some(m.text) }}>
+    <textarea id="text" live-keys={if m.free { "" } else { "Tab Shift+Tab Ctrl+b Ctrl+e Escape" } ++ if Text.startsWith(m.text, "//") { " Enter" } else { "" }} on:input={Typed} on:press={Pressed} on:blur={At("blur")} on:change={Changed}>{m.text}</textarea>
+    <textarea id="late" live-debounce="600" live-keys="Tab" on:input={Late} on:press={Pressed}>{m.text}</textarea>
+    <button id="keep" on:click={Keep}>Keep</button>
+    <pre id="last">{m.last}</pre><pre id="model">{m.text}</pre><ol id="at">{List.map(m.at, fn(t: Text) => <li>{t}</li>)}</ol>
+  </div>
+}
+fn t.page(_n: Int): Html { Html.page("Typing", Island.of(k.init, k.update, k.view, "one\ntwo")) }
+fn t.whole(n: Int): Text { Html.render(t.page(n)) }

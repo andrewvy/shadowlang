@@ -133,10 +133,12 @@ fn adopted<m>(parent: Node, xs: List<Laid<m>>): List<Placed<m>> / {Page} {
   }) } else { each(nodes, Page.remove); added(parent, xs, None) }
 }
 
-/// What an element has the browser do for it: ask an engine, or show a page of its own.
+/// What an element has the browser do for it: ask an engine, keep something in the address, or show a page of its own.
 fn wired(n: Node, tag: Text, was: List<Field>, now: List<Field>): Unit / {Page} {
   let asks = fn(l: List<Field>) => match valueOf(l, "live-engine") { Some(url) => Option.map(valueOf(l, "live-ask"), fn(q: Text) => std.Pair.of(url, q)), None => None };
   if asks(was) == asks(now) { () } else { match asks(now) { Some(q) => Page.engine(n, q.first, q.second), None => Page.engine(n, "", "") } };
+  let address = valueOf(now, "live-hash");
+  if valueOf(was, "live-hash") == address { () } else { Page.keepHash(n, address) };
   if tag == "iframe" {
     match valueOf(now, "live-page") {
       Some(page) => Page.frameOf(n, page),
@@ -153,7 +155,7 @@ fn wired(n: Node, tag: Text, was: List<Field>, now: List<Field>): Unit / {Page} 
 fn shown(n: Node, tag: Text, attrs: List<Field>): Unit / {Page} {
   let is = fn(name: Text) => Option.isSome(valueOf(attrs, name));
   if tag == "input" || tag == "textarea" {
-    match valueOf(attrs, "value") { Some(v) => if Page.text(n, "value") != v && !List.contains(["checkbox", "radio"], Page.text(n, "type")) { Page.setText(n, "value", v) } else { () }, None => () };
+    match valueOf(attrs, "value") { Some(v) => if Page.text(n, "value") != v && !List.contains(["checkbox", "radio"], Page.text(n, "type")) { Page.write(n, v) } else { () }, None => () };
     if tag == "input" { Page.setFlag(n, "checked", is("checked")) } else { () }
   } else if tag == "option" { Page.setFlag(n, "selected", is("selected")) } else { () }
 }
@@ -173,14 +175,15 @@ fn patched<m>(p: Placed<m>, x: Laid<m>, held: List<Node>): Placed<m> / {Page} {
         each(was, fn(f: Field) => if Option.isSome(valueOf(attrs, f.name)) { () } else { Page.drop(p.node, f.name) });
         wired(p.node, tag, was, attrs)
       };
-      let kids = turned(p.node, p.kids, inside, None, held);
       let free = !std.List.any(held, fn(n: Node) => Page.same(n, p.node));
-      if same || !free { () } else { shown(p.node, tag, attrs) };
-      // What a textarea holds is its text only until someone types in it.
+      // What a textarea holds is its text only until someone types in it. It changes first: a field that nobody typed in takes
+      // what it holds by itself, which can't be undone.
       if tag == "textarea" && free {
         let holds = fn(l: List<Laid<m>>) => Option.withDefault(Option.andThen(std.List.first(l), letters), "");
-        if holds(match p.is { Made(_, _, _, old) => old, _ => [] }) == holds(inside) { () } else { Page.setText(p.node, "value", holds(inside)) }
+        if holds(match p.is { Made(_, _, _, old) => old, _ => [] }) == holds(inside) { () } else { Page.write(p.node, holds(inside)) }
       } else { () };
+      let kids = turned(p.node, p.kids, inside, None, held);
+      if same || !free { () } else { shown(p.node, tag, attrs) };
       Placed { node: p.node, is: x, kids }
     },
   } }
@@ -314,9 +317,9 @@ fn happened<a, m>(s: Isles<a, m>, p: Part<a, m>, e: Event, n: Node, name: Text, 
     Some(a) => {
       // A `type="button"` sends no form, and may open or close a popover.
       if name == "submit" || name == "click" && (a.tag == "a" || a.tag == "button" && Page.text(a.el, "type") != "button") { Page.prevent(e) } else { () };
-      let wait = Option.withDefault(Option.andThen(Page.attr(a.el, "live-debounce"), Text.toInt), 0);
+      let wait = if name == "press" { 0 } else { Option.withDefault(Option.andThen(Page.attr(a.el, "live-debounce"), Text.toInt), 0) };
       let mine = fn(w: Late<m>) => Page.same(w.root, p.root);
-      if wait <= 0 && List.contains(["click", "dblclick", "change", "submit"], name) && std.List.any(s.waits, mine) {
+      if wait <= 0 && List.contains(["click", "dblclick", "change", "submit", "press"], name) && std.List.any(s.waits, mine) {
         // What was typed before comes first, and the view may ask for something else then.
         let first = List.filter(s.waits, mine);
         each(first, fn(w: Late<m>) => Page.stop(w.id));
@@ -326,7 +329,7 @@ fn happened<a, m>(s: Isles<a, m>, p: Part<a, m>, e: Event, n: Node, name: Text, 
         let said = match a.take {
           Shows => Err(""),
           Says(msg) => Ok(msg),
-          Hears(f) => Ok(f(if Text.startsWith(name, "key") { Page.key(e) } else if List.contains(["answer", "broken", "visit"], name) { Page.detail(e) } else { valueIn(a.el) })),
+          Hears(f) => Ok(f(if Text.startsWith(name, "key") { Page.key(e) } else if name == "press" { pressed(a.el, e) } else if List.contains(["answer", "broken", "visit"], name) { Page.detail(e) } else { valueIn(a.el) })),
           Reads(f) => { let fields = Page.fields(a.el, Page.by(e)); f(Json.object(List.map(fields, fn(x: Field) => x.name), List.map(fields, fn(x: Field) => Json.from(x.value)))) },
         };
         match said {
@@ -337,7 +340,7 @@ fn happened<a, m>(s: Isles<a, m>, p: Part<a, m>, e: Event, n: Node, name: Text, 
           } else {
             let t = turn(s, p.root, msg, update, view);
             // A field that sends all that is typed shows what became of it.
-            if name == "input" && !Page.held(e, "composing") { match Page.attr(a.el, "value") { Some(v) => if Page.text(a.el, "value") != v && a.tag == "input" && !List.contains(["checkbox", "radio", "file"], Page.text(a.el, "type")) { Page.setText(a.el, "value", v) } else { () }, None => () } } else { () };
+            if name == "input" && !Page.held(e, "composing") { match Page.attr(a.el, "value") { Some(v) => if Page.text(a.el, "value") != v && a.tag == "input" && !List.contains(["checkbox", "radio", "file"], Page.text(a.el, "type")) { Page.write(a.el, v) } else { () }, None => () } } else { () };
             if a.shows { checked(p.root, a.el) } else { () };
             t
           },
@@ -345,6 +348,34 @@ fn happened<a, m>(s: Isles<a, m>, p: Part<a, m>, e: Event, n: Node, name: Text, 
       }
     },
   }
+}
+
+/// A key as `live-keys` has it, such as `Tab` or `Ctrl+Shift+Enter`.
+fn keyWith(e: Event): Text / {Page} {
+  let with = fn(what: Text, says: Text) => if Page.held(e, what) { says } else { "" };
+  with("ctrl", "Ctrl+") ++ with("meta", "Meta+") ++ with("alt", "Alt+") ++ with("shift", "Shift+") ++ Page.key(e)
+}
+
+/// What `on:press` gets: the key, and where in the text it was pressed.
+fn pressed(n: Node, e: Event): Text / {Page} {
+  Json.encode(Json.object(["key", "before", "chosen", "after"], List.map(List.concat([keyWith(e)], Page.parts(n)), fn(t: Text) => Json.from(t))))
+}
+
+/// Whether the view takes this key for itself (`live-keys`). A key that is a part of writing a letter is the reader's. Browsers
+/// send one without a name when they fill in a form.
+fn taken<a, m>(p: Part<a, m>, n: Node, e: Event): Bool / {Page} {
+  match askedFor(p.kids, within(p.root, n), "press", false) {
+    Some(a) => Page.key(e) != "" && !Page.held(e, "composing") && List.contains(Text.split(Option.withDefault(Page.attr(a.el, "live-keys"), ""), " "), keyWith(e)),
+    None => false,
+  }
+}
+
+/// What the view wants in the address.
+fn wanted<m>(kids: List<Placed<m>>): Option<Placed<m>> {
+  List.fold(kids, None, fn(out: Option<Placed<m>>, p: Placed<m>) => match wanted(p.kids) {
+    Some(x) => Some(x),
+    None => match p.is { Made(_, attrs, _, _) => if Option.isSome(valueOf(attrs, "live-hash")) { Some(p) } else { out }, _ => out },
+  })
 }
 
 /// What `on:address` asks for in a part.
@@ -392,10 +423,15 @@ fn island.next<i, a, m>(read: fn(Node) -> i, init: fn(i) -> a, update: fn(a, m) 
       Some(w) => turn(Isles { waits: List.filter(s.waits, fn(x: Late<m>) => x.id != w.id), ..s }, w.root, w.msg, update, view),
       None => s,
     },
-    "moved" => List.fold(s.parts, s, fn(t: Isles<a, m>, p: Part<a, m>) => addressed(t, p, update, view)),
+    "moved" => {
+      let t = List.fold(s.parts, s, fn(t: Isles<a, m>, p: Part<a, m>) => addressed(t, p, update, view));
+      // A view that has nothing else to say about it has its own back.
+      each(t.parts, fn(p: Part<a, m>) => match wanted(p.kids) { Some(x) => match x.is { Made(_, attrs, _, _) => Page.keepHash(x.node, valueOf(attrs, "live-hash")), _ => () }, None => () });
+      t
+    },
     _ => match Page.target(e) {
       None => s,
-      Some(n) => match std.List.find(s.parts, fn(p: Part<a, m>) => Page.holds(p.root, n)) { Some(p) => if name == "failed" { note(p.root, "Something went wrong here."); s } else { happened(s, p, e, n, dropStart(name, "app:"), update, view) }, None => s },
+      Some(n) => match std.List.find(s.parts, fn(p: Part<a, m>) => Page.holds(p.root, n)) { Some(p) => if name == "failed" { note(p.root, "Something went wrong here."); s } else if name == "app:keydown" && taken(p, n, e) { Page.prevent(e); happened(s, p, e, n, "press", update, view) } else { happened(s, p, e, n, dropStart(name, "app:"), update, view) }, None => s },
     },
   }
 }

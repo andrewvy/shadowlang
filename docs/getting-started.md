@@ -1928,7 +1928,17 @@ When `live-ask` changes, the engine gets the new text, and its answer comes as a
 
 **The address.** `on:address={Opened}` on any element gets what the page's address holds after `#`, as the browser writes it, when the island starts and when it changes. A link such as `<a href={"#" ++ m.name}>` sets it. Browsers don't send that part to a server, so what a reader shares this way stays between them and whoever has the link.
 
-These three do nothing in a live view.
+`live-hash={m.code}` keeps a text there: a reload or a bookmark has it, and `on:address` gets it back. It makes no step in the browser's history. `None` leaves the address alone, which is what a view wants until it has read what a link brought. When a server answers a reload with a redirect, browsers take the text along, also to another site, unless the redirect's own address has a `#`.
+
+**Keys in a text field.** `live-keys` names keys that the view answers in place of the browser, and `on:press` gets JSON with `key` and the field's text in three parts: `before` what is chosen (or the caret), `chosen`, and `after`:
+
+```shadow
+<textarea live-keys="Tab Shift+Tab" on:press={Pressed} on:input={Typed}>{m.code}</textarea>
+```
+
+Keys have the names that browsers give them, after `Ctrl+`, `Meta+`, `Alt+` and `Shift+`, in this order. When the new model has another text, the caret stays in front of what comes after it, or else behind what comes before it, and the reader can undo the change, unless it is 200 lines or more. Someone who uses only a keyboard leaves a field with Tab, so give them a way out where you take it, such as Escape.
+
+These do nothing in a live view.
 
 **What runs there.** Records, types, `match`, generics, traits, `?`, regular `Text`, `List`, `Option`, `Json` and `Int` functions, and what `std` and libraries make of them. Effects, `Bytes`, hashes, a type's own `Eq` inside another comparison and a `catch` around a function that was passed in don't. Nor do `live-src` and the other attributes that load or change a part of a page: the island changes its part itself. `live-copy` works as elsewhere. `shadow promote` makes the script of every island and refuses the ones it can't make, with the reason: `an island: this can't run in a browser: ...`. A script of its own is about 8 KB compressed for a small island, kept by the browser for good.
 
