@@ -13,6 +13,7 @@
 //! - `Response.badRequest`, `.unauthorized`, `.forbidden`, `.notFound` and `.conflict` answer
 //!   with the JSON error body (`{"error": {"code", "message"}}`, as `Response.error` does), where
 //!   the corpus has plain text (ERROR_HELPERS below).
+//! - `Live.app` answers with the headers of a page (page_headers below).
 //!
 //! A third is counted too: std definitions with a jet (src/jets.rs) run natively and charge
 //! less fuel, so a call whose definition runs out of fuel may finish. Such a call must still
@@ -74,6 +75,13 @@ fn json_errors(want: &J, got: &J) -> bool {
         }
     }
     same(want, got)
+}
+
+/// Is `got` `want` but for the headers of a live view's first answer? It is a page, and has a page's now.
+fn page_headers(want: &J, got: &J) -> bool {
+    let mut got = got.clone();
+    let of = got.get_mut("result").filter(|r| r["stream"]["kind"] == "live" && r["headers"][0] == json!(["content-type", "text/html; charset=utf-8"]));
+    of.map(|r| r["headers"] = json!([])).is_some() && got == *want
 }
 
 /// Without the reads of a row just before it is swapped: each `Table.update` starts with one,
@@ -167,7 +175,7 @@ fn runtime_matches_the_corpus() {
             int_overflow += 1;
             continue;
         }
-        if &got != c && json_errors(c, &got) {
+        if &got != c && (json_errors(c, &got) || page_headers(c, &got)) {
             known += 1;
             continue;
         }

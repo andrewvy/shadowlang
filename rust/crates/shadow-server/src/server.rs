@@ -1287,11 +1287,8 @@ fn evaluate(j: Job) -> EvalOut {
                 })
             });
             note_linked(&st, &rt);
-            match page.and_then(|p| render(&p)) {
-                Ok(p) => {
-                    headers.extend(p.headers);
-                    EvalOut::Done(Outcome::Plain { status: 200, headers, body: Bytes::from(p.body) })
-                }
+            match page {
+                Ok(p) => EvalOut::Done(Outcome::Plain { status: 200, headers, body: Bytes::from(p) }),
                 Err(e) => EvalOut::Done(failed(&st, &rt, &ns, &j.m, &e, &base)),
             }
         }
