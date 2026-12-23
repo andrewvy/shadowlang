@@ -11,7 +11,7 @@ use bytes::Bytes;
 use hyper::Response;
 use indexmap::IndexMap;
 use sha2::{Digest, Sha256};
-use shadow_runtime::html::{LIVE_JS, csp, is_live_page};
+use shadow_runtime::html::{LIVE_JS, csp, is_live_page, is_page_policy};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -93,9 +93,8 @@ impl Dev {
 
     /// An answer as a page that keeps up: made of `of`, for a browser on this machine or not.
     pub(crate) fn follow(&self, of: &str, here: bool, headers: Vec<(String, String)>, body: Bytes) -> (Vec<(String, String)>, Bytes) {
-        // The policy of a page lets the script run, and nothing but a page has it. What the app adds
-        // to it comes after that.
-        let runs = |(k, v): &(String, String)| k.eq_ignore_ascii_case("content-security-policy") && v.starts_with(csp().trim_end_matches([';', ' ']));
+        // The policy of a page lets the script run, and nothing but a page has it.
+        let runs = |(k, v): &(String, String)| k.eq_ignore_ascii_case("content-security-policy") && is_page_policy(v);
         let Some(page) = std::str::from_utf8(&body).ok().filter(|_| headers.iter().any(runs)) else { return (headers, body) };
         // Markup alone is a page for a browser too, and comes without the script.
         let script = if page.contains(LIVE_JS) { String::new() } else { format!("<script>{LIVE_JS}</script>") };

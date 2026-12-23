@@ -22,6 +22,7 @@ use crate::claim::{Claim, until_answered};
 use crate::handler::{now_ms, rand36};
 use crate::server::{Gated, Held, RESTART, State, background_runtime, error_id, sig_params};
 use shadow_codebase::{is_store_err, readable};
+use shadow_core::StoredObject;
 use shadow_core::ast::Def;
 use shadow_core::hash::short_hash;
 use shadow_core::nested;
@@ -48,6 +49,8 @@ const LEFTOVERS: Duration = Duration::from_secs(60);
 
 /// Between being told of new work and looking for it, so that many jobs queued at once take one look.
 const GATHER: Duration = Duration::from_millis(5);
+/// How often at most a server says how far the queue is worked off, while it works on it.
+const RAISE: Duration = Duration::from_secs(1);
 
 /// How long the servers that ran something when the store went away have to renew their leases once
 /// it is back.
@@ -62,6 +65,8 @@ pub(crate) struct Runner {
     done_upto: Mutex<HashMap<String, i64>>,
     /// Ticks and jobs running on this server.
     running: Mutex<HashSet<String>>,
+    /// Jobs that finished on this server, until the queue is told.
+    finished: Mutex<HashSet<i64>>,
     /// When a pass last failed, as every pass does while the store is away.
     failed: AtomicI64,
     /// Runs whose lease has run out, and since when that is known here. Kept only after a pass failed.
@@ -82,6 +87,7 @@ impl Runner {
             since: Mutex::new(HashMap::new()),
             done_upto: Mutex::new(HashMap::new()),
             running: Mutex::new(HashSet::new()),
+            finished: Mutex::new(HashSet::new()),
             failed: AtomicI64::new(0),
             late: Mutex::new(HashMap::new()),
             empty: Mutex::new(HashMap::new()),
@@ -341,6 +347,8 @@ struct Queue {
     later: BTreeSet<(i64, i64)>,
     /// How far the store says that the queue is worked off.
     floor: Floor,
+    /// When it was told that last.
+    raised: Option<Instant>,
 }
 
 /// A job that has not finished, as far as this server knows.
@@ -350,6 +358,8 @@ struct Open {
     at: i64,
     /// Left out while it waits, as it may be large.
     entry: Option<JobEntry>,
+    /// What stood in the place of its state when its entry was read, for the first look at it.
+    state: Option<Option<StoredObject>>,
     /// Since when nothing stands at its number.
     missing: Option<i64>,
     /// It is on the store's list, with this time.
@@ -370,12 +380,15 @@ impl Queue {
         Ok(())
     }
 
-    /// Read the entries that come next.
+    /// Read the jobs that come next.
     async fn read_on(&mut self, store: &dyn ObjectStore, env: &str, head: i64) -> Result<(), StoreError> {
-        let next: Vec<i64> = (self.seen + 1..=head).take(READS).collect();
-        let entries = futures::future::try_join_all(next.iter().map(|seq| get_entry(store, env, *seq))).await?;
-        for (seq, entry) in next.into_iter().zip(entries) {
-            self.open.insert(seq, Open { entry, ..Open::default() });
+        let read = async |seq: i64| {
+            let sk = job_state_key(env, seq);
+            let (entry, state) = futures::try_join!(get_entry(store, env, seq), store.get(&sk))?;
+            Ok::<_, StoreError>((seq, Open { entry, state: Some(state), ..Open::default() }))
+        };
+        for (seq, job) in futures::future::try_join_all((self.seen + 1..=head).take(READS).map(read)).await? {
+            self.open.insert(seq, job);
             self.seen = seq;
         }
         Ok(())
@@ -404,11 +417,16 @@ impl Queue {
         if past == self.floor.past && !self.later.is_empty() {
             return Ok(());
         }
+        // Only a server that starts reads it, so it can wait while there is more to do.
+        if !self.open.is_empty() && self.raised.is_some_and(|at| at.elapsed() < RAISE) {
+            return Ok(());
+        }
         let first = self.later.iter().map(|(_, seq)| *seq).chain(self.open.keys().next().copied()).min();
         let to = Floor { seq: before(first), past };
         if to != self.floor {
             raise_floor(store, env, to).await?;
             self.floor = to;
+            self.raised = Some(Instant::now());
         }
         Ok(())
     }
@@ -421,6 +439,7 @@ async fn jobs(st: &Arc<State>, r: &Arc<Runner>, q: &mut Queue) -> Result<bool, S
     if head < q.seen {
         // The store has been put back to what it held before.
         *q = Queue::default();
+        r.finished.lock().unwrap().clear();
     }
     if head - q.seen > READS as i64 {
         q.catch_up(store, env).await?;
@@ -436,14 +455,27 @@ async fn jobs(st: &Arc<State>, r: &Arc<Runner>, q: &mut Queue) -> Result<bool, S
     }
     let mut last = 0;
     loop {
-        if let Some((seq, _)) = q.open.range(last + 1..).next() {
-            last = *seq;
-            if !look_at(st, r, q, last).await? {
+        // Several at once, as a bucket answers each call after a round trip.
+        let room = r.permits.available_permits().clamp(1, READS);
+        let next = q.open.range_mut(last + 1..).take(room);
+        let looks = futures::future::join_all(next.map(|(seq, job)| async { (*seq, look_at(st, r, *seq, job).await) })).await;
+        if looks.is_empty() {
+            if q.seen >= head {
                 break;
             }
-        } else if q.seen < head {
             q.read_on(store, env, head).await?;
-        } else {
+            continue;
+        }
+        let mut full = false;
+        for (seq, look) in looks {
+            match look? {
+                Look::Waits => {}
+                Look::Over => _ = q.open.remove(&seq),
+                Look::Full => full = true,
+            }
+            last = seq;
+        }
+        if full {
             break;
         }
     }
@@ -454,14 +486,24 @@ async fn jobs(st: &Arc<State>, r: &Arc<Runner>, q: &mut Queue) -> Result<bool, S
     Ok(q.seen < head || !q.open.is_empty() || !q.later.is_empty())
 }
 
-/// Look at the open job `seq`, and start it if it is due. Answers false if there is no room for
-/// another run.
-async fn look_at(st: &Arc<State>, r: &Arc<Runner>, q: &mut Queue, seq: i64) -> Result<bool, StoreError> {
+/// What a look at a job came to.
+enum Look {
+    /// It has not finished.
+    Waits,
+    Over,
+    /// It is due, but there is no room for another run.
+    Full,
+}
+
+/// Look at the open job `seq`, and start it if it is due.
+async fn look_at(st: &Arc<State>, r: &Arc<Runner>, seq: i64, job: &mut Open) -> Result<Look, StoreError> {
     let (store, env, now) = (st.store.as_ref(), st.env.as_str(), now_ms());
     let sk = job_state_key(env, seq);
-    let Some(job) = q.open.get_mut(&seq) else { return Ok(true) };
     if r.running.lock().unwrap().contains(&sk) {
-        return Ok(true);
+        return Ok(Look::Waits);
+    }
+    if r.finished.lock().unwrap().remove(&seq) {
+        return over(store, env, seq, job).await;
     }
     if job.at <= now && job.entry.is_none() {
         job.entry = get_entry(store, env, seq).await?;
@@ -471,37 +513,38 @@ async fn look_at(st: &Arc<State>, r: &Arc<Runner>, q: &mut Queue, seq: i64) -> R
     if job.at > now {
         job.entry = None;
         r.due(job.at);
-        return Ok(true);
+        return Ok(Look::Waits);
     }
     let Some(entry) = &job.entry else {
         // Whoever queued it has yet to write it, or has stopped.
         if now - *job.missing.get_or_insert(now) > HOLE_MS {
             fill_hole(store, env, seq).await?;
         }
-        return Ok(true);
+        return Ok(Look::Waits);
     };
     if entry.hole == Some(true) {
-        q.open.remove(&seq);
-        return Ok(true);
+        return Ok(Look::Over);
     }
-    let Some(o) = store.get(&sk).await? else {
-        let Ok(permit) = r.permits.clone().try_acquire_owned() else { return Ok(false) };
+    let state = match job.state.take() {
+        Some(state) => state,
+        None => store.get(&sk).await?,
+    };
+    let Some(o) = state else {
+        let Ok(permit) = r.permits.clone().try_acquire_owned() else { return Ok(Look::Full) };
         if has_key(store, env, entry, seq).await? {
             let claim = RunState::running(&r.machine, 1, now);
             if let Some(etag) = store.put_if_match(&sk, &claim.to_body(), None).await? {
                 start(st, r, sk, etag, claim, Target::Job { entry: entry.clone(), seq }, permit);
             }
         }
-        return Ok(true);
+        return Ok(Look::Waits);
     };
-    let Some(s) = parse_state(&o.body) else { return Ok(true) };
+    let Some(s) = parse_state(&o.body) else { return Ok(Look::Waits) };
     if s.finished_state() {
-        if let Some(at) = job.listed {
-            drop_later(store, env, seq, at).await?;
-        }
-        q.open.remove(&seq);
-    } else if r.takes(&sk, &s, now) {
-        let Ok(permit) = r.permits.clone().try_acquire_owned() else { return Ok(false) };
+        return over(store, env, seq, job).await;
+    }
+    if r.takes(&sk, &s, now) {
+        let Ok(permit) = r.permits.clone().try_acquire_owned() else { return Ok(Look::Full) };
         if has_key(store, env, entry, seq).await? {
             take_over(st, r, sk, o.etag, s, JOB_ATTEMPTS, Target::Job { entry: entry.clone(), seq }, permit).await?;
         }
@@ -513,7 +556,15 @@ async fn look_at(st: &Arc<State>, r: &Arc<Runner>, q: &mut Queue, seq: i64) -> R
             r.due(job.at);
         }
     }
-    Ok(true)
+    Ok(Look::Waits)
+}
+
+/// A job has finished: it goes off the store's list.
+async fn over(store: &dyn ObjectStore, env: &str, seq: i64, job: &Open) -> Result<Look, StoreError> {
+    if let Some(at) = job.listed {
+        drop_later(store, env, seq, at).await?;
+    }
+    Ok(Look::Over)
 }
 
 // ---------- running ----------
@@ -584,7 +635,12 @@ fn start(st: &Arc<State>, r: &Arc<Runner>, key: String, etag: String, claim: Run
             // If this fails, the record is left behind, but a job that has finished has no key.
             let _ = release_key(st.store.as_ref(), &st.env, entry, *seq).await;
         }
-        held.end(&target.label(), &next).await;
+        if held.end(&target.label(), &next).await
+            && next.finished_state()
+            && let Target::Job { seq, .. } = target
+        {
+            r.finished.lock().unwrap().insert(seq);
+        }
         r.running.lock().unwrap().remove(&key);
         drop(permit);
         r.wake.notify_one();

@@ -10,6 +10,7 @@
 //! method of a fallback is `FALLBACK` (its pattern is empty).
 
 use crate::eval::{Ctl, Deadline, R, READ_OPS, Runtime, TIMEOUT, fail};
+use crate::html::{FRAMED_BY_NONE, PAGE_REFERRER, is_page_policy};
 use crate::http::{Answers, answers, error_to_response, http_error, render_value, render_value_as, render_value_by};
 use crate::value::*;
 use shadow_core::ast::Type;
@@ -1170,12 +1171,21 @@ fn set_header(r: &Value, k: &str, v: &str) -> Value {
     crate::http::with(r, "headers", Value::list(hs))
 }
 
-/// The headers the handler did not set itself.
+/// The headers the handler did not set itself. Those that every page comes with are none of its own.
 fn add_security_headers(res: &Value, state: &[Value]) -> Value {
     let hsts = state.first().and_then(|h| h.as_int()).unwrap_or_default();
     let frame = state.get(1).and_then(|f| f.as_str()).unwrap_or("'none'").to_string();
     let referrer = state.get(2).and_then(|r| r.as_str()).unwrap_or("no-referrer").to_string();
     let mut r = res.clone();
+    // Where the handler, or a layer inside this one, said who may frame the page, the policy names
+    // them or there is an `x-frame-options`.
+    let unsaid = |policy: &String| is_page_policy(policy) && policy.contains(FRAMED_BY_NONE) && !has_header(&r, "x-frame-options");
+    if let Some(policy) = response_header(&r, "content-security-policy").filter(unsaid) {
+        r = set_header(&r, "content-security-policy", &policy.replace(FRAMED_BY_NONE, &format!("frame-ancestors {frame}")));
+        if response_header(&r, "referrer-policy").as_deref() == Some(PAGE_REFERRER) {
+            r = set_header(&r, "referrer-policy", &referrer);
+        }
+    }
     if hsts > 0 && !has_header(&r, "strict-transport-security") {
         r = add_header(&r, "strict-transport-security", &format!("max-age={hsts}"));
     }
