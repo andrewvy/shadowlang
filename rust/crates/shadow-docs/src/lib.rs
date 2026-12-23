@@ -215,6 +215,8 @@ pub fn with_docs(printed: &str, doc: &str, members: &indexmap::IndexMap<String, 
     let mut lines = printed.split('\n');
     // How many lines belong to the attributes above, whose doc is there already.
     let mut attributed = 0;
+    // Whether these are the parameters of a function whose head is printed on several lines.
+    let mut in_head = false;
     while let Some(line) = lines.next() {
         // A function whose parameters have docs: one parameter a line, each doc above its own.
         if (line.starts_with("fn ") || line.starts_with("pub fn "))
@@ -233,7 +235,14 @@ pub fn with_docs(printed: &str, doc: &str, members: &indexmap::IndexMap<String, 
         }
         let t = line.trim_start();
         let indent = &line[..line.len() - t.len()];
-        if attributed > 0 {
+        if is_fn && line.ends_with('(') && indent.is_empty() {
+            in_head = true;
+        } else if in_head {
+            in_head = !indent.is_empty();
+            if let Some(d) = members.get(param_name(t)).filter(|_| in_head) {
+                out.push(comment_lines(d, indent));
+            }
+        } else if attributed > 0 {
             attributed -= 1;
         } else if !indent.is_empty() && !is_fn {
             let mut name = t.strip_prefix("| ").or_else(|| t.strip_prefix("fn ")).unwrap_or(t);
@@ -321,6 +330,16 @@ mod tests {
         m.insert("g".to_string(), "Called on each.".to_string());
         let out = super::with_docs("fn each<a, b>(xs: List<a>, g: fn(a) -> b / {e}): List<b> {\n  List.map(xs, g)\n}", "Maps.", &m);
         assert_eq!(out, "/// Maps.\nfn each<a, b>(\n  xs: List<a>,\n  /// Called on each.\n  g: fn(a) -> b / {e},\n): List<b> {\n  List.map(xs, g)\n}");
+    }
+
+    #[test]
+    fn also_where_each_parameter_has_its_own_line_already() {
+        let printed = "pub fn each<a>(\n  xs: List<a>,\n  g: fn(a) -> Int,\n): List<Int> {\n  List.map(\n    xs,\n    g,\n  )\n}";
+        let docs = |of: &[&str]| of.iter().map(|p| (p.to_string(), format!("About {p}."))).collect();
+        let out = super::with_docs(printed, "Maps.", &docs(&["g"]));
+        assert_eq!(out, format!("/// Maps.\n{}", printed.replacen("  g:", "  /// About g.\n  g:", 1)));
+        let out = super::with_docs(printed, "", &docs(&["xs", "g"]));
+        assert_eq!(out, printed.replacen("  xs:", "  /// About xs.\n  xs:", 1).replacen("  g:", "  /// About g.\n  g:", 1));
     }
 
     use super::*;
