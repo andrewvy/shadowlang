@@ -427,6 +427,11 @@ pub fn live_page(title: &str, view: &Value) -> R<Value> {
     html_response(&Value::Int(200), &html(Value::obj(page)))
 }
 
+/// Whether an answer is the first one of a live view. No other markup can say that.
+pub fn is_live_page(html: &str) -> bool {
+    html.contains("<div live-app>")
+}
+
 fn handler(k: &str, key: &str, v: Value) -> Value {
     let mut f = Fields::new();
     f.insert("k".into(), Value::text(k));

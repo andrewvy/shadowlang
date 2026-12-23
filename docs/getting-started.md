@@ -203,6 +203,30 @@ A route is `"METHOD /path=function"`. Each `:name` in the path becomes an argume
 
 Change `greet`, run `shadow save hello.shd --promote`, which does both at once, and the running server answers with the new version within a second, without a restart. Stop it with Ctrl-C when you're done. Section 9 builds a small notes API this way, and goes on to status codes, JSON, routers, tables and web pages.
 
+### While you write: `shadow dev`
+
+Saving and promoting every small change gets in the way while you try things out. `shadow dev` serves your app from its files as they are right now:
+
+```sh
+shadow dev
+```
+
+```
+http://localhost:8080 · follows hello.shd · Ctrl-C to stop
+
+✓ hello.shd  2 definitions
+```
+
+Change something in the file, and the app answers with it about half a second later. A web page (section 9) that is open in a browser is loaded again by itself. If there is a mistake, the terminal and the page say what and where, and the app stays as it was until you put it right. Your tests run after each change, and the terminal shows the ones that fail.
+
+None of this is saved. `main`, your environments and everybody else's work stay as they are until you run `shadow save hello.shd`. When you stop `shadow dev`, it says what isn't saved yet.
+
+- It follows all `.shd` files in the project's folder, or only those you name (`shadow dev hello.shd`). The rest of the app comes from `main`, so what somebody else saves there shows up too.
+- Its routes, secrets and settings are those of the `dev` environment. Where `dev` has no routes, a function `router(): Router` in your code gives them (section 9).
+- It has a database of its own, in `.shadow/dev`, and keeps the rows from one run to the next. `shadow dev --empty` starts with an empty one.
+- Code may do everything that can be undone. Anything else, such as a request to another website, needs your word once: `shadow dev --grant 'Net<https://api.example.com>'`.
+- Only your computer reaches it. `--host 0.0.0.0` opens it to your network, to try the app on a phone.
+
 ---
 
 ## 3. Values, functions and lists
@@ -3177,6 +3201,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | --- | --- |
 | Help | `shadow` (the commands to start with), `shadow help <command>`, `shadow help all` |
 | Start | `shadow init` (branch `main` with `std` pinned, and a `dev` environment) |
+| Try it as you write | `shadow dev [file.shd ..]` serves the app from your files and follows them, without saving (`--empty`, `--grant effect`, `--port N`, `--host 0.0.0.0`) |
 | Add or change code | `shadow save file.shd [--intent "why"] [--promote]` (or `shadow edit`, the same command); without a file of it, `shadow scratch name --out edit.shd`, then `shadow save edit.shd` |
 | What others changed | stays when you save a file; `shadow pull [file.shd]` brings it into yours, `shadow save file.shd --replace` when the file has both changes |
 | Warnings and fixes | `shadow fix file.shd [--maybe] [--dry-run]`, `shadow lint [file]`, `shadow lint list`, `shadow lint set <lint> allow/warn/deny`, `-A/-W/-D <lint>` |

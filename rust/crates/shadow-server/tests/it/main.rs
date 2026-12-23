@@ -5,6 +5,7 @@
 mod background;
 mod bind_fallback;
 mod compile_warm;
+mod follow;
 mod gc;
 mod http_client;
 mod jobs_on_time;

@@ -261,6 +261,36 @@ fn a_librarys_long_table_names_stay_apart() {
     assert_eq!(a, "acme_international_organization_accounts_invitatio_9bf944cd5a69");
 }
 
+/// Nothing is lost with an empty table, so any change goes in without a migration.
+#[test]
+fn an_empty_table_is_made_again_with_other_keys_too() {
+    let app = |key: &str, more: &str, with: &str| {
+        format!(
+            "type Todo = {{ title: Text{more} }}\ntable todos: Table<{key}, Todo>\nfn add(k: {key}): Bool / {{Db}} {{ Table.insert(todos, k, Todo {{ title: \"x\"{with} }}) }}"
+        )
+    };
+    for (url, dir) in databases() {
+        let fx = setup_on(url, dir, &app("Int", "", ""), false);
+        let serve = || {
+            let entries: IndexMap<String, String> = ns(&fx.defs).iter().map(|(n, h)| (n.clone(), h.clone())).collect();
+            let steps = fx.tables.prepare(&entries, "", &[], &[]).map_err(|e| e.message())?;
+            Ok::<_, String>(steps.iter().map(|s| s.action).collect::<Vec<_>>())
+        };
+        let rows = |most: usize| fx.tables.rows_up_to(most).unwrap().into_iter().collect::<Vec<_>>();
+        assert_eq!(serve().unwrap(), ["created"]);
+        assert_eq!(rows(3), [("todos".to_string(), 0)]);
+        edit(&fx.defs, &app("Text", ", rank: Int", ", rank: 1"), vec![]);
+        assert_eq!(serve().unwrap(), ["recreated"], "{}", fx.engine());
+        for (k, counted) in [("a", 1), ("b", 2), ("c", 3), ("d", 3)] {
+            assert!(fx.call(&ns(&fx.defs)["add"], vec![t(k)]).truthy());
+            assert_eq!(rows(3)[0].1, counted);
+        }
+        edit(&fx.defs, &app("Int", ", rank: Int", ", rank: 1"), vec![]);
+        assert_eq!(serve().unwrap_err(), "table todos has Text keys, and this version uses Int keys; a table's key type cannot change");
+        assert_eq!(rows(9)[0].1, 4);
+    }
+}
+
 #[test]
 fn concurrent_inserts_and_updates_on_one_row_never_lose_a_write() {
     for (url, dir) in databases() {

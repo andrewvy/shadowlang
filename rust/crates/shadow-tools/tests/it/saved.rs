@@ -6,7 +6,7 @@ use shadow_core::error::ShadowError;
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments};
 use shadow_store::{MemoryStore, ObjectStore};
-use shadow_tools::saved::{Became, Change, File, Notes, Options, Outcome, Pulled, Replace, pull, save};
+use shadow_tools::saved::{Became, Change, Draft, File, Notes, Options, Outcome, Pulled, Replace, draft, pull, save};
 use std::sync::Arc;
 
 const FILE: &str = r#"/// Greets.
@@ -69,6 +69,11 @@ impl World {
         assert_eq!(again.text, new);
         again.keep(&from.notes, path, "main");
         (new.unwrap_or_else(|| text.into()), took, both)
+    }
+
+    async fn draft(&mut self, from: &Folder, path: &str, text: &str) -> Draft {
+        let file = File { path, label: path, text, assets: &[], guide: None };
+        draft(&mut self.envs, &from.notes, file, "main", &from.who, &Default::default()).await.unwrap()
     }
 
     /// The source of a name on main, None if it isn't there.
@@ -480,4 +485,30 @@ async fn an_error_says_what_was_left_out() {
     assert_eq!(e.detail["errors"][0]["pos"]["line"], 6, "{:?}", e.detail);
     assert!(e.notes.iter().any(|n| n.starts_with("hello is newer on main and stays as it is there: ")), "{:?}", e.notes);
     assert!(e.help.iter().any(|h| h.message.starts_with("`shadow pull app.shd`")), "{:?}", e.help);
+}
+
+#[tokio::test]
+async fn a_draft_has_the_newest_of_a_file_and_of_the_branch() {
+    let mut w = world().await;
+    let (ada, morgan) = (w.folder("ada"), w.folder("morgan"));
+    // One that is on no branch yet is all new.
+    let new = w.draft(&morgan, "app.shd", FILE).await;
+    assert!(new.edit.is_some_and(|e| e.source.as_deref() == Some(FILE)) && new.left.is_empty() && new.both.is_empty());
+    w.save(&morgan, "app.shd", FILE).await;
+    w.save(&ada, "app.shd", FILE).await;
+    let saved = w.draft(&morgan, "app.shd", &FILE.replace("{ 1 }", "{\n  1\n}")).await;
+    assert!(saved.edit.is_none());
+    assert_eq!(saved.says.keys().map(String::as_str).filter(|k| !k.contains(' ')).collect::<Vec<_>>(), ["hello", "greets", "home", "old"]);
+
+    // Ada changes two definitions on main, and Morgan's file one of them and a third.
+    w.save(&ada, "app.shd", &FILE.replace("Hello", "Hi").replace("\"you\"", "\"all\"")).await;
+    let text = FILE.replace("\"you\"", "\"me\"").replace("{ 1 }", "{ 2 }");
+    let d = w.draft(&morgan, "app.shd", &text).await;
+    assert_eq!((names(&d.left), names(&d.both)), (vec!["hello"], vec!["home"]));
+    let other = |k: &String| d.says[k] != saved.says[k];
+    assert_eq!(d.says.keys().filter(|k| other(k)).collect::<Vec<_>>(), ["home", "old"]);
+    // It isn't saved by that: what both changed is still to be settled.
+    assert_eq!(conflicts(&*w.refused(&morgan, "app.shd", &text).await), ["home"]);
+    w.edit("human:morgan", d.edit.unwrap()).await;
+    assert!(w.has("hello", "Hi").await && w.has("home", "\"me\"").await && w.has("old", "2").await);
 }

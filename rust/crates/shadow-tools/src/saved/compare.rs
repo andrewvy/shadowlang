@@ -166,6 +166,24 @@ impl Beside<'_> {
         }
     }
 
+    /// The branch has what the file says: it was saved there, and nobody touched either since.
+    pub(super) fn as_saved(&self) -> bool {
+        self.undisturbed() && self.saved.as_ref().is_some_and(|s| self.parts.iter().all(|p| s.of(&p.key()).is_some_and(|(said, _)| *said == p.digest)))
+    }
+
+    /// Whether one of these parts says something else than the branch.
+    pub(super) async fn differs(&mut self, parts: &[usize]) -> Result<bool> {
+        let today = self.side(&self.now.clone()).await?;
+        self.read_docs(&today, parts).await;
+        let naming = self.envs.cb.naming(&today.ns);
+        for p in parts.iter().map(|i| &self.parts[*i]) {
+            if !today.says(&mut self.envs.cb, &naming, p, &self.imports).await?.is_some_and(|there| p.says(&there)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether it is known which version the file has its definitions from.
     fn known(&self) -> bool {
         self.base.is_some() || self.saved.as_ref().is_some_and(|s| !self.lost.contains(&s.at))

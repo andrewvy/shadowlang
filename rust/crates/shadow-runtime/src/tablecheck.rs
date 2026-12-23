@@ -314,11 +314,30 @@ fn lower(s: &str) -> String {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum CheckKind {
+#[derive(Clone, Copy)]
+pub enum CheckKind<'a> {
     Promote,
+    /// A version that somebody is still writing, for a database of its own.
+    Draft(&'a Draft),
     Rollback,
 }
+
+/// What a draft is checked with, beside its code.
+#[derive(Clone, Debug, Default)]
+pub struct Draft {
+    /// The version that it changes. What only an earlier draft had can't be named to migrate from.
+    pub of: String,
+    /// The rows in each table of its database, counted up to [`Draft::MANY`]. A table without any
+    /// needs no migration to become another.
+    pub rows: BTreeMap<String, usize>,
+}
+
+impl Draft {
+    pub const MANY: usize = 100;
+}
+
+/// Always a way on: the rows of a draft's database are there to try it with.
+const START_EMPTY: &str = "start with an empty database: `shadow dev --empty`";
 
 /// Check that the version about to be served can read every row this environment holds.
 /// Rollback refuses one-way changes outright; promote needs `one_way` acknowledged. A version is
@@ -333,7 +352,7 @@ pub async fn check_tables(
     env: &str,
     before: &[String],
     after: &[String],
-    kind: CheckKind,
+    kind: CheckKind<'_>,
     one_way: bool,
     name_of: &(dyn Fn(&str) -> Option<String> + Sync),
     names: &TableNames,
@@ -344,7 +363,8 @@ pub async fn check_tables(
     };
     let old = if before.is_empty() { BTreeMap::new() } else { tables_in(cb, before).await? };
     let next = tables_in(cb, after).await?;
-    let moved = if kind == CheckKind::Promote { moved_tables(cb, before, after).await? } else { vec![] };
+    let forward = !matches!(kind, CheckKind::Rollback);
+    let moved = if forward { moved_tables(cb, before, after).await? } else { vec![] };
     let ways: Vec<String> = moved.into_iter().filter(|(_, one_way)| *one_way).map(|(table, _)| table).collect();
     let mut tables = vec![];
     let mut blocked = vec![];
@@ -368,7 +388,7 @@ pub async fn check_tables(
     let with_rules = [&next, &old].into_iter().flat_map(|t| t.values().flatten()).filter(|(_, t)| !t.rules.is_empty());
     let rules = rules_in(cb, with_rules.map(|(h, _)| h.clone()).collect()).await?;
     let rules_of = |t: Option<&(String, Arc<TableDef>)>| t.and_then(|(h, _)| rules.get(h));
-    if kind == CheckKind::Promote {
+    if forward {
         blocked.extend(next.values().flatten().filter_map(|t| rules_of(Some(t))?.as_ref().err().cloned()));
         for (h, t) in next.values().flatten() {
             let gone = known(rules.get(h)).iter().filter_map(|r| r.to.as_ref()).filter(|to| !next.contains_key(&to.table));
@@ -385,7 +405,7 @@ pub async fn check_tables(
         // People know a table by what it is called, the database by the name it was made with.
         let name = names.called(made);
         let called = names.of(made);
-        if kind == CheckKind::Promote && called.len() > 1 {
+        if forward && called.len() > 1 {
             let again = called.iter().find(|n| *n == made).unwrap_or(&called[0]);
             blocked.push(format!(
                 "table {name}: {} are names of one table here, so what one writes the others read. Save the one that should be a new, empty table again (`shadow view {again} | shadow save -`), or delete the one that isn't used",
@@ -399,7 +419,7 @@ pub async fn check_tables(
         }
         let (shapes, held_edges, key_kind) = match &sql {
             Some(s) => {
-                let t = s.tables.get(made);
+                let t = s.tables.get(made).filter(|_| !matches!(kind, CheckKind::Draft(d) if d.rows.get(made) == Some(&0)));
                 (t.map(|t| vec![t.shape.clone()]).unwrap_or_default(), s.edges.get(made).cloned().unwrap_or_default(), t.map(|t| t.key.clone()))
             }
             None => (vec![], vec![], None),
@@ -452,8 +472,9 @@ pub async fn check_tables(
         }
         let key_t = key_t_name(&d.key).unwrap_or_default();
         if let Some(k) = key_kind.as_ref().filter(|k| **k != key_t) {
+            let or = if matches!(kind, CheckKind::Draft(_)) { format!(". Or {START_EMPTY}") } else { String::new() };
             blocked.push(format!(
-                "table {name}: its rows in {env} have {k} keys, and this version uses {key_t} keys. A table's key type can't change, so make a new table and copy the rows over"
+                "table {name}: its rows in {env} have {k} keys, and this version uses {key_t} keys. A table's key type can't change, so make a new table and copy the rows over{or}"
             ));
         }
         let mut unreadable = false;
@@ -463,24 +484,35 @@ pub async fn check_tables(
                 continue;
             }
             unreadable = true;
-            if kind == CheckKind::Rollback {
-                blocked.push(format!(
+            let rn0 = rn.clone().unwrap_or_else(|| "Row".into());
+            let base = rn0.rsplit('.').next().unwrap_or(&rn0).to_string();
+            let (v1, f) = (format!("{base}V1"), lower(&base));
+            let free = free_if(cb, &Type::Named { h: s.clone(), args: None }, &d.row);
+            let write = format!(
+                "name the earlier type (`shadow rename '{}' {v1}`), write functions from {v1} to {base} and back, and declare them in the table: `from {v1} up {f}FromV1 down {f}ToV1`",
+                short_hash(s)
+            );
+            blocked.push(match kind {
+                CheckKind::Rollback => format!(
                     "table {name}: {env} holds rows written as {}, which the earlier version cannot read (no `down` migration to {}); roll forward with a fix instead",
                     show(s),
                     show(&tag)
-                ));
-            } else {
-                let rn0 = rn.clone().unwrap_or_else(|| "Row".into());
-                let base = rn0.rsplit('.').next().unwrap_or(&rn0).to_string();
-                let (v1, f) = (format!("{base}V1"), lower(&base));
-                let how = free_if(cb, &Type::Named { h: s.clone(), args: None }, &d.row);
-                let how = format!(
-                    "{how}name the earlier type (`shadow rename '{}' {v1}`), write functions from {v1} to {base} and back, and declare them in the table: `from {v1} up {f}FromV1 down {f}ToV1`",
-                    short_hash(s)
-                );
-                let rows = name_of(s).unwrap_or_else(|| short_hash(s));
-                blocked.push(format!("table {name}: {env} holds rows written as {rows}, and no migration leads from them to the new {base}. {}", upper(&how)));
-            }
+                ),
+                CheckKind::Promote => {
+                    let rows = name_of(s).unwrap_or_else(|| short_hash(s));
+                    format!("table {name}: {env} holds rows written as {rows}, and no migration leads from them to the new {base}. {}", upper(&(free + &write)))
+                }
+                CheckKind::Draft(draft) => {
+                    let rows = match draft.rows.get(made) {
+                        Some(1) => "its row".into(),
+                        Some(n) if *n < Draft::MANY => format!("its {n} rows"),
+                        _ => "its rows".to_string(),
+                    };
+                    let named = cb.get_ns(&draft.of).await?.values().any(|h| h == s);
+                    let write = if named { write + ". Or " } else { String::new() };
+                    format!("table {name}: no migration leads from {rows} to the new {base}. {}", upper(&(free + &write + START_EMPTY)))
+                }
+            });
         }
         if ways.contains(made) {
             ev.one_way = Some(true);

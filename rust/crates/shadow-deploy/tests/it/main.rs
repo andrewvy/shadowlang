@@ -8,6 +8,7 @@ mod brings;
 mod compare;
 mod confirm;
 mod data;
+mod draft;
 mod entries;
 mod fly;
 mod inside;
