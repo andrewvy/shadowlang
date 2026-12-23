@@ -35,7 +35,7 @@ Three kinds of fixes may refuse code that was accepted, or change what it does. 
 
 - Versions before 1.0. The notes of 1.0 will say how to move to it.
 - The libraries `shadowlang/*` and others from a registry. Each has its own number, which says what a release breaks.
-- What only tools and libraries use: the interface of database drivers, the plans that `Table.query` takes (a query library writes them for you), `CodeStore`, `Trust` and `Records`, and the messages of `shadow mcp` and `shadow lsp`.
+- What only tools and libraries use: the interface of database drivers, the plans that `Table.query` and a `TableRule` take (a library writes them for you), `CodeStore`, `Trust` and `Records`, and the messages of `shadow mcp` and `shadow lsp`.
 - Changing the files in `.shadow/` by hand. The commands read and write them for you.
 
 ## When an older version meets something newer

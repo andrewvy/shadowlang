@@ -311,7 +311,14 @@ pub fn strip_names_owned(d: Value) -> Value {
             }
             d
         }
-        "table" | "lib" => d,
+        "table" => {
+            let mut d = d;
+            if let Some(Value::Array(rules)) = d.get_mut("rules") {
+                rules.iter_mut().for_each(|r| *r = map_expr_owned(std::mem::take(r), &mut strip_expr));
+            }
+            d
+        }
+        "lib" => d,
         _ => match d {
             Value::Object(mut o) => strip_term(|k| o.remove(k)),
             _ => strip_term(|_| None),

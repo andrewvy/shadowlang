@@ -119,7 +119,7 @@ impl SiteLookup for DocLookup<'_> {
 /// Sites for every parsed chunk in a document.
 pub fn doc_sites(cb: &Codebase, ns: &NsMap, doc: &WorkbenchDoc) -> Vec<Site> {
     let lookup = DocLookup::new(cb, ns, doc);
-    doc.chunks.iter().filter_map(|c| c.decl.as_ref().map(|d| decl_sites(d, &lookup, doc.lines.get(c.line).map(String::as_str)))).flatten().collect()
+    doc.chunks.iter().filter_map(|c| c.decl.as_ref().map(|d| decl_sites(d, &lookup, doc.lines.get(c.keyword).map(String::as_str)))).flatten().collect()
 }
 
 // ---------- an overlay store for dry runs ----------

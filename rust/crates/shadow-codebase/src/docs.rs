@@ -1077,10 +1077,15 @@ impl Codebase {
     }
 }
 
-/// A printed definition as its source says it: `pub ` in front when the name is exported.
-/// Every view that can be edited and saved again prints it, or saving would make it private.
+/// A printed definition as its source says it: `pub ` in front when the name is exported, below
+/// the attributes of a table. Every view that can be edited and saved again prints it, or saving
+/// would make it private.
 pub fn with_visibility(text: String, public: bool) -> String {
-    if public { format!("pub {text}") } else { text }
+    if !public {
+        return text;
+    }
+    let at = if text.starts_with("#[") { text.find("\ntable ").map_or(0, |i| i + 1) } else { 0 };
+    format!("{}pub {}", &text[..at], &text[at..])
 }
 
 /// Hash to first name, for showing links with today's names.

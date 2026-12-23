@@ -427,6 +427,9 @@ pub enum Decl {
         #[serde(rename = "type")]
         ty: SType,
         from: Vec<TableFrom>,
+        /// `#[db.unique(.number)]` above it: the rules its rows keep.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        rules: Vec<SExpr>,
         pos: Pos,
     },
 }

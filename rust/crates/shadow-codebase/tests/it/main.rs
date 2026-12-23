@@ -28,6 +28,7 @@ mod packed;
 mod partial;
 mod reaching;
 mod reread;
+mod rules;
 mod shelf;
 mod signals;
 mod type_size;

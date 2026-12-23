@@ -35,6 +35,7 @@ pub mod receive;
 mod regions;
 pub mod resources;
 pub mod router;
+pub mod rules;
 pub mod schedule;
 pub mod seal;
 pub mod sse;

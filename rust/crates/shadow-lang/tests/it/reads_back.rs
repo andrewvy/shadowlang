@@ -309,7 +309,7 @@ impl Code {
         match self.below(6) {
             0 => format!("P {{ name: {}, n: {} }}", self.expr(d), self.expr(d)),
             1 => format!("P {{ name, n: {} }}", self.expr(d)),
-            2 => "Box { it, }".to_string(),
+            2 => "Box { it }".to_string(),
             3 => format!("P {{ n: {}, ..{} }}", self.expr(d), self.one(&["x", "it"])),
             4 => format!("P {{ n, ..{} }}", self.expr(d)),
             _ => format!("Box {{ it: {} }}", self.expr(d)),

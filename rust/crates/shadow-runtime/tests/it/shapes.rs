@@ -802,7 +802,7 @@ fn count(_t: Text): Int / {Db<links>} { Table.count(links) }
 type App = { c: Conn<{Db<links>}>, n: Int }
 type Of<e> = { a: Conn<{e}>, b: List<Conn<{Db<links>}>> }
 type Box<a> = { x: a }
-impl<a: Eq> Show<Box<a>> { fn show(b: Box<a>): Text { if Eq.eq(b.x, b.x) { "same" } else { "other" } } }
+impl<a: Eq> Show<Box<a>> { fn show(b: Box<a>): Text { let _same = Eq.eq(b.x, b.x); "same" } }
 type Boxed = { x: Box<Conn<{Db<links>}>>, y: Int }
 fn app(): App { App { c: conn("hunter2", count), n: 1 } }
 fn of(): Of<{}> { Of { a: conn("hunter2", fn(_t) => 1), b: [conn("hunter3", count)] } }

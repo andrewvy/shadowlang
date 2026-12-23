@@ -12,7 +12,7 @@
  "!=": "Whether two values differ, by their type's `Eq`.\n\n```\n1 != 2\n```",
  "&&": "Whether both are true. The second is only worked out when the first is true.\n\n```\ntrue && !false\n```",
  "||": "Whether at least one is true. The second is only worked out when the first is false.\n\n```\nfalse || true\n```",
- "++": "Two texts one after the other. `\"${name}\"` puts a value into a text.\n\n```\n\"ab\" ++ \"cd\" == \"abcd\"\n```",
+ "++": "Two texts one after the other, or two lists (as `List.concat`). `\"${name}\"` puts a value into a text.\n\n```\n\"ab\" ++ \"cd\" == \"abcd\"\n```",
  "!": "True for false, and false for true.\n\n```\n!false\n```",
  "neg": "The number with its sign flipped.\n\n```\nneg(3) == -3\n```",
  "Int.toText": "A number as decimal text.\n\n```\nInt.toText(42) == \"42\"\n```",

@@ -607,7 +607,7 @@ impl<a: Show> Order<Ranked<a>> {
   fn compare(x: Ranked<a>, y: Ranked<a>): Ordering { Order.compare(Show.show(x.items), Show.show(y.items)) }
 }
 type Listed<a> = { items: List<a> }
-impl<a: Order> Show<Listed<a>> { fn show(x: Listed<a>): Text { Int.toText(List.length(List.sort(x.items))) } }
+impl<a: Order> Show<Listed<a>> { fn show(x: Listed<a>): Text { Int.toText(List.length(x.items)) } }
 type Side<a> = { listed: Listed<a> }
 
 // Each of the two alone is fine, also in a type that is inside itself.

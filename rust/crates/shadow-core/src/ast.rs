@@ -406,6 +406,10 @@ pub enum ExprKind {
     /// A signal declaration (a type hash), as a value of type Signal<a>.
     #[serde(rename = "signal")]
     Signal { h: String },
+    /// The table made as `name`, in the rules of a table. They say it by that name, as effects do,
+    /// and not by its hash: tables may point at each other, and none changes when another one does.
+    #[serde(rename = "table")]
+    Table { name: String },
     #[serde(rename = "handle")]
     Handle {
         eff: String,
@@ -576,6 +580,10 @@ pub struct TableDef {
     /// by `shadow store rehash` (old tag -> new tag): rows read through them unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aliases: Option<BTreeMap<String, String>>,
+    /// `#[db.unique(.number)]` above the table: the rules its rows keep, each a value of type
+    /// `TableRule<key, row>`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<Expr>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -621,6 +629,14 @@ pub enum Def {
 }
 
 impl Def {
+    /// The form to store it in, so that no version that would leave a part of it out reads it.
+    pub fn form(&self) -> u32 {
+        match self {
+            Def::Table(t) if !t.rules.is_empty() => 2,
+            _ => 1,
+        }
+    }
+
     pub fn as_term(&self) -> Option<&Arc<TermDef>> {
         match self {
             Def::Fn(t) | Def::Test(t) => Some(t),
@@ -633,10 +649,11 @@ impl Def {
     }
 }
 
-/// The form of stored definitions that this version writes, and the newest it reads. A definition
-/// that says something in a way older versions can't read, such as with a kind of expression of its
-/// own, is to be stored with a higher `v`: they then refuse it as newer. The hash leaves `v` out.
-pub const DEF_FORM: u32 = 1;
+/// The newest form of stored definitions that this version reads. A definition that says something
+/// in a way older versions can't read, such as with a kind of expression of its own, is stored with
+/// a higher `v` than the others ([`Def::form`]): they then refuse it as newer. The hash leaves `v`
+/// out.
+pub const DEF_FORM: u32 = 2;
 
 /// What `defs/<hash>` holds: one definition, or the members of a cycle.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

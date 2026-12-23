@@ -208,7 +208,7 @@ type     = Int | Text | Bool | Unit | Bytes | Json | List<t> | Option<t> | Resul
          | "fn(" t, .. ")" "->" t [ "/" "{" Effect, .. "}" ]
 block    = { "let" name [":" type] "=" expr ";" | "let" pattern "=" expr "else" "{" block "}" ";" | expr ";" } expr
 expr     = 12 | "text ${expr}" | true | () | [a, b] | name | path(args) | expr.field | .field (names a field, for `db`) | expr? | expr |> f(rest) | !e
-         | a + b  a - b  a * b  a / b  a % b  a ++ b  a == b  a != b  a < b  a <= b  a && b  a || b
+         | a + b  a - b  a * b  a / b  a % b  a ++ b (two texts, or two lists)  a == b  a != b  a < b  a <= b  a && b  a || b
          | "if" e "{" block "}" "else" ( "{" block "}" | "if" .. )      | "match" e "{" pattern "=>" expr, .. "}"
          | "fn(" name [":" type], .. ")" "=>" expr      | "{" block "}"
          | Type "{" field ":" expr, name, .. , "..old" "}"       (the type's name is required; `name` alone is `name: name`)
@@ -216,19 +216,19 @@ pattern  = Case | Case(pattern, ..) | name | _ | 12 | "text"     (every case mus
 comment  = "//" ..      and "///" above a definition for its docs
 ```
 
-There is no `return`, loop, `null`, `throw`, assignment, method call (`x.f()`), negative literal (write `0 - 1`) or floating-point number (`Dec` is exact: `Dec.parse("9.99")`). `e?` gives what is inside `Ok` or `Some`, and otherwise ends the function with the `Err` or `None`. A block's last expression has no `;`. `test` is a keyword. Only top-level functions can call themselves.
+There is no `return`, loop, `null`, `throw`, assignment, method call (`x.f()`), negative literal (write `0 - 1`) or floating-point number (`Dec` is exact: `Dec.parse("9.99")`). `e?` gives what is inside `Ok` or `Some`, and otherwise ends the function with the `Err` or `None`. A block's last expression has no `;`. `test` is a keyword. A local hides the functions under its name: after `let link = ..`, `link.expired(x)` reads a field of it. Only top-level functions can call themselves.
 
 ## Functions
 
-`shadow doc List.fold` shows a type and an example. The value comes first: `List.map(xs, f)`, `List.fold(xs, start, fn(acc, x) => ..)`.
+`shadow doc List.fold` shows a type and an example. The value comes first: `List.map(xs, f)`, `List.fold(xs, start, fn(acc, x) => ..)`. A `?` marks what gives an `Option` (it isn't part of the name): `Json.parse` gives `Some` or `None`, not a `Result`.
 
-- **List** map filter fold get length isEmpty append concat reverse contains range(from, to) sort sortBy(xs, key) first last take drop find findIndex any all count flatMap flatten filterMap partition zip indexed chunk groupBy dedup sum
-- **Option** map withDefault isSome isNone andThen okOr orElse filter toList. **Result** map mapErr andThen withDefault isOk toOption collect ensure
-- **Text** length trim lower upper split join(list, sep) contains startsWith endsWith replace substring(t, from, to) chars words lines isBlank isDigits isLetters isOnly containsIgnoreCase padStart padEnd repeat truncate slug toInt. **Int** toText min max clamp abs pow
-- **Map** empty insert get remove has size keys values toList(pairs: `.first`, `.second`) fromList update merge. **Set** empty insert remove has toList fromList union intersect difference
-- **Json** parse encode from get text int bool list object isNull. **Bytes** fromText toText hex fromHex base64 fromBase64 base64url size
-- **Table** get getMany(t, keys) put insert(only if new: Bool) delete update(t, key, fn(Option<row>) => Option<row>) rows keys count atomic
-- **db** (a query) from(table) where(q, condition) orderBy(q, order) limit offset (what it gives) all first count rows(with their keys) page(q, size, after) (conditions) eq(.field, value) ne lt le gt ge isIn(.field, list) contains startsWith and or not (orders) asc(.field) desc
-- **Request** header cookie bearer query json body files file fileBytes form method path. **Response** json(status, value) text html(status, page) noContent redirect withHeader withCookieFor expireCookie events status body
+- **List** map filter fold get? length isEmpty append concat reverse contains range(from, to) sort sortBy(xs, key) first? last? take drop find? findIndex? any all count flatMap flatten filterMap partition zip indexed chunk groupBy dedup sum
+- **Option** map withDefault isSome isNone andThen okOr orElse filter toList. **Result** map mapErr andThen withDefault isOk toOption? collect ensure
+- **Text** length trim lower upper split join(list, sep) contains startsWith endsWith replace substring(t, from, to) chars words lines isBlank isDigits isLetters isOnly containsIgnoreCase padStart padEnd repeat truncate slug toInt?. **Int** toText min max clamp abs pow
+- **Map** empty insert get? remove has size keys values toList(pairs: `.first`, `.second`) fromList update merge. **Set** empty insert remove has toList fromList union intersect difference
+- **Json** parse? encode from get? text? int? bool? list? object isNull. **Bytes** fromText toText? hex fromHex? base64 fromBase64? base64url size slice(b, from, to)
+- **Table** get? getMany(t, keys) put insert(only if new: Bool) delete update?(t, key, fn(Option<row>) => Option<row>) rows keys count atomic?
+- **db** (a query) from(table) where(q, condition) orderBy(q, order) limit offset (what it gives) all first? count rows(with their keys) page(q, size, after) (conditions) eq(.field, value) ne lt le gt ge isIn(.field, list) contains startsWith and or not (orders) asc(.field) desc
+- **Request** header? cookie? bearer? query? json? body(Text; at most 1 MiB without `Router.limit(router, Limits { body: 10000000 })`) bodyBytes files file? fileBytes form? method path. **Response** json(status, value) text html(status, page) bytes(status, contentType, bytes) noContent redirect withHeader withCookieFor expireCookie events status body
 - **HttpError** new(status, message) badRequest unauthorized forbidden notFound conflict
-- **Clock.now()** (milliseconds) **Random.bytes(n)** **Date** of parse iso addDays addMonths weekday **Time** iso parseIso **Crypto** sha256 hmacSha256 equal **Password** hash verify **Validate** required maxLength email range all **Url** encode decode parse
+- **Clock.now()** (milliseconds) **Random.bytes(n)** **Date** of? parse? iso addDays addMonths weekday **Time** iso parseIso? **Crypto** sha256(bytes: a Crypto.Digest, for Crypto.Digest.hex) hmacSha256(key, message: Bytes, for Bytes.hex) equal **Password** hash verify **Validate** required maxLength email range all **Url** encode decode? parse?

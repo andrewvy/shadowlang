@@ -689,6 +689,7 @@ error S0344
 error S0345
 error S0346
 error S0347
+error S0348
 error S0401
 error S0402
 error S0403
