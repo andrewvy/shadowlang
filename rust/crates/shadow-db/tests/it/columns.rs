@@ -52,7 +52,7 @@ fn call(fx: &Fx, name: &str) -> String {
 
 fn serve(fx: &Fx) -> Vec<PrepareStep> {
     let entries: IndexMap<String, String> = ns(&fx.defs).iter().map(|(n, h)| (n.clone(), h.clone())).collect();
-    fx.tables.prepare(&entries, "v1", &["v1".into()]).unwrap_or_else(|e| panic!("{}", e.message()))
+    fx.tables.prepare(&entries, "v1", &["v1".into()], &[]).unwrap_or_else(|e| panic!("{}", e.message()))
 }
 
 /// The row that `put` makes, as the database has it.
@@ -206,7 +206,7 @@ fn get(): Option<Bill> / {{Db}} {{ Table.get(bills, "a") }}
         let serve = |fx: &mut Fx, ns: &NsMap, version: &str| {
             let entries: IndexMap<String, String> = ns.iter().map(|(n, h)| (n.clone(), h.clone())).collect();
             fx.restart();
-            let steps = fx.tables.prepare(&entries, version, &["v1".into(), "v2".into()]).unwrap_or_else(|e| panic!("{}", e.message()));
+            let steps = fx.tables.prepare(&entries, version, &["v1".into(), "v2".into()], &[]).unwrap_or_else(|e| panic!("{}", e.message()));
             (steps.iter().map(|s| (s.kept, s.restored)).collect::<Vec<_>>(), rows(&mut fx.peek(), "SELECT * FROM bills"))
         };
         serve(&mut fx, &new, "v2");

@@ -144,10 +144,15 @@ fn path_text(x: &J) -> String {
 impl Checker<'_> {
     /// The column that a condition or a sort is on.
     fn col(&self, x: &J) -> Result<(Col, Compared), Error> {
-        let Some(path) = x.get("path").and_then(|p| p.as_array()) else { return Err(bad("a path is a list of field names")) };
-        let names: Vec<&str> = path.iter().filter_map(|p| p.as_str()).collect();
-        if names.len() != path.len() || names.is_empty() {
-            return Err(bad("a path is a list of field names"));
+        self.at(x.get("path").unwrap_or(&J::Null)).map_err(|e| if e.code == "query" { bad(e.message()) } else { e })
+    }
+
+    /// The column at the end of a path.
+    fn at(&self, path: &J) -> Result<(Col, Compared), Error> {
+        let bad = |msg: String| rt_error("query", msg);
+        let names: Vec<&str> = path.as_array().into_iter().flatten().filter_map(|p| p.as_str()).collect();
+        if names.is_empty() || path.as_array().is_none_or(|p| p.len() != names.len()) {
+            return Err(bad("a path is a list of field names".into()));
         }
         if names == ["$key"] {
             return Ok((Col::Key, self.key.clone()));
@@ -285,6 +290,16 @@ impl Checker<'_> {
     }
 }
 
+/// How the key of a table compares.
+fn key_of(table: &TableDef) -> Compared {
+    Compared { is: if matches!(table.key, Type::Int) { ColumnType::Int } else { ColumnType::Text }, nullable: false }
+}
+
+/// The column that a path leads to in the rows of a table.
+pub(crate) fn column(path: &J, defs: &dyn Defs, table: &TableDef) -> Result<Col, Error> {
+    Ok(Checker { defs, row: &table.row, key: key_of(table), params: 0 }.at(path)?.0)
+}
+
 /// Check a plan against a table's rows and key. The answer is safe to run: every name exists,
 /// every value fits its field, and the limits hold.
 pub fn check(plan: &J, defs: &dyn Defs, table: &TableDef) -> Result<Plan, Error> {
@@ -294,7 +309,7 @@ pub fn check(plan: &J, defs: &dyn Defs, table: &TableDef) -> Result<Plan, Error>
             return Err(bad(format!("unknown part `{k}`")));
         }
     }
-    let key = Compared { is: if matches!(table.key, Type::Int) { ColumnType::Int } else { ColumnType::Text }, nullable: false };
+    let key = key_of(table);
     let mut c = Checker { defs, row: &table.row, key: key.clone(), params: 0 };
     let mut cond = match o.get("cond") {
         None | Some(J::Null) => Cond::All,
@@ -392,6 +407,25 @@ impl OrderBy {
         let is = if self.desc { is.reverse() } else { is };
         Cond::In(self.col.clone(), ranks.iter().map(|(v, _)| v).filter(|v| self.compare(v, pos) == is).cloned().collect())
     }
+
+    /// The rows from `pos` on in this column, if one comparison says that.
+    fn since(&self, pos: &Cell) -> Option<Cond> {
+        let nullable = matches!(&self.col, Col::Field { of, .. } if of.nullable);
+        let op = match (self.desc, pos) {
+            _ if self.ranks.is_some() => return None,
+            // None comes first, so all of them are; or last, after the rest.
+            (false, Cell::None) => return None,
+            (true, v) if nullable && *v != Cell::None => return None,
+            (desc, _) => {
+                if desc {
+                    CmpOp::Le
+                } else {
+                    CmpOp::Ge
+                }
+            }
+        };
+        Some(Cond::Cmp(self.col.clone(), op, pos.clone()))
+    }
 }
 
 /// Rows strictly after `pos` in the order: (a, b, key) after (va, vb, vk), each field in its direction.
@@ -402,7 +436,14 @@ fn after_cond(order: &[OrderBy], pos: &[Cell]) -> Cond {
         ands.push(order[i].rows(Ordering::Greater, &pos[i]));
         ors.push(if ands.len() == 1 { ands.pop().unwrap() } else { Cond::And(ands) });
     }
-    if ors.len() == 1 { ors.pop().unwrap() } else { Cond::Or(ors) }
+    if ors.len() == 1 {
+        return ors.pop().unwrap();
+    }
+    // They all start from here, which an `or` doesn't tell a database that has an index to start in.
+    match order[0].since(&pos[0]) {
+        Some(start) => Cond::And(vec![start, Cond::Or(ors)]),
+        None => Cond::Or(ors),
+    }
 }
 
 /// Run a checked plan over rows held in memory: `get(row, col)` reads a column.

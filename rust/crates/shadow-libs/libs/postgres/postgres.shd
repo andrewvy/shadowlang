@@ -117,10 +117,12 @@ pub fn pg.field(fs: List<pg.Field>, code: Int): Text {
   List.fold(fs, "", fn(acc, f) => if f.code == code { f.text } else { acc })
 }
 
-// The server's error, as `ERROR 42P01: relation "x" does not exist`.
+// The server's error, as `ERROR 42P01: relation "x" does not exist`. Where two rows would be alike,
+// the index that says they may not is named at the end, `[x]`: the text before may be in any language.
 pub fn pg.errorText(body: Bytes): Text {
   let fs = pg.fields(body);
-  "${pg.field(fs, 83)} ${pg.field(fs, 67)}: ${pg.field(fs, 77)}"
+  let code = pg.field(fs, 67);
+  "${pg.field(fs, 83)} ${code}: ${pg.field(fs, 77)}${if code == "23505" { " [${pg.field(fs, 110)}]" } else { "" }}"
 }
 
 // ---------- connecting ----------

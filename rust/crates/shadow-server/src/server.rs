@@ -19,7 +19,7 @@ use crate::files::Saved;
 use crate::handler::{LiveHandler, Log, Uploads, now_ms, rand36};
 use crate::kept::KeptStore;
 use crate::live::{LiveIo, LiveSession, Step, SubChange};
-use crate::own::Own;
+use crate::own::{Own, sentence};
 use crate::pool::Pool;
 use crate::wire::{BODY_METHODS, LiveSpec, MAX_BODY, MAX_UPLOAD, StreamSpec, TEXT, parse_multipart, render, render_as};
 use bytes::Bytes;
@@ -43,10 +43,11 @@ use shadow_runtime::atomic::Transaction;
 use shadow_runtime::co::co_await;
 use shadow_runtime::eval::{Deadline, Defs, EffectHandler, Error, READ_OPS, REQUEST_MS, Runtime, RuntimeOptions, TIMEOUT, rt_error};
 use shadow_runtime::html::live_page;
-use shadow_runtime::http::{Answers, answers, make_request, type_tag_of};
+use shadow_runtime::http::{Answers, answers, error_to_response, http_error, make_request, type_tag_of};
 use shadow_runtime::multipart;
 use shadow_runtime::receive::{self, Incoming as BodySource, Part};
 use shadow_runtime::router::{Routing, timed_out};
+use shadow_runtime::rules;
 use shadow_runtime::value::{Fields, Value, parse_int};
 use shadow_store::ObjectStore;
 use std::collections::{HashMap, HashSet};
@@ -362,9 +363,8 @@ impl State {
         }
         let entries = rec.entries.clone();
         let ns2 = ns.clone();
-        // The versions a rollback, or going forward again, can bring back.
-        let window: Vec<String> = rec.history.iter().chain(&rec.rolled_back).cloned().collect();
-        let r = self.pool.run(move || tables.prepare(&entries, &ns2, &window)).await;
+        let (before, after) = (rec.history.clone(), rec.rolled_back.clone());
+        let r = self.pool.run(move || tables.prepare(&entries, &ns2, &before, &after)).await;
         let r = match r {
             Ok(Ok(steps)) => Ok(steps),
             Ok(Err(e)) => Err(e.message()),
@@ -373,6 +373,10 @@ impl State {
         match r {
             Ok(steps) => {
                 for s in steps.iter().filter(|s| s.action != "kept") {
+                    if let Some(says) = &s.says {
+                        (self.log)(&format!("{}: table {}: {says}", self.env, s.table));
+                        continue;
+                    }
                     let rows = s.rows.map(|n| {
                         let mut out = format!(" ({n} row{}", if n == 1 { "" } else { "s" });
                         if s.restored > 0 {
@@ -1048,6 +1052,16 @@ fn failed(st: &State, rt: &Runtime, ns: &str, m: &Match, e: &Error, base: &[(Str
             let title = format!("{} took longer than {} ms", m.route, st.request_ms);
             return own.explained(&title, "Layer.timeout sets another limit.", &view_command(st, ns, &m.hash)).into();
         }
+    }
+    if let Some(message) = rules::for_client(e)
+        && let Ok(answer) = error_to_response(&http_error(409, &message))
+        && let Ok(r) = render(&answer)
+    {
+        // What was sent doesn't go with what is there, which is for its sender to know.
+        let headers = base.iter().cloned().chain(r.headers).collect();
+        let own = Own { says: Some(sentence(&message)), ..Own::new(409, headers, r.body.into()) };
+        let text = format!("{}\n\nTo answer this in your own words, make the change inside `db.attempt`.", e.text);
+        return own.explained(&format!("{} was refused", m.route), &text, &view_command(st, ns, &m.hash)).into();
     }
     fail_500(st, ns, m, e, base)
 }
@@ -2137,9 +2151,12 @@ impl LiveIo for ServerIo {
         self.out.borrow_mut().push(text);
     }
     fn fail(&self, wher: &str, e: &Error) -> String {
+        if let Some(message) = rules::for_client(e) {
+            return sentence(&message);
+        }
         let id = error_id();
         (self.st.log)(&format!("{} {} live {wher} failed (error {id}): {}", self.st.env, self.route, e.text));
-        id
+        format!("something went wrong (error {id})")
     }
     fn form(&self, fields: serde_json::Map<String, serde_json::Value>, dict: &Value) -> Result<Result<Value, String>, Error> {
         let f = dict.field("fromForm").cloned().unwrap_or_default();

@@ -51,7 +51,7 @@ fn rows_written_many_at_a_time_keep_every_value() {
         let v2 = ns(&fx.defs);
         let serve = |v: &shadow_codebase::NsMap, name: &str| {
             let entries: IndexMap<String, String> = v.iter().map(|(n, h)| (n.clone(), h.clone())).collect();
-            let steps = fx.tables.prepare(&entries, name, &["v1".into(), "v2".into()]).unwrap_or_else(|e| panic!("{}", e.message()));
+            let steps = fx.tables.prepare(&entries, name, &["v1".into(), "v2".into()], &[]).unwrap_or_else(|e| panic!("{}", e.message()));
             steps.iter().map(|s| (s.action, s.rows, s.kept, s.restored)).collect::<Vec<_>>()
         };
         let yes = |h: &str| matches!(fx.call(h, vec![]), Value::Bool(true));

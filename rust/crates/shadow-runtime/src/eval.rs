@@ -805,7 +805,7 @@ impl Runtime {
         self.deadline.get().is_some_and(|d| Instant::now() >= d.at)
     }
 
-    fn check_time(&self) -> R<()> {
+    pub(crate) fn check_time(&self) -> R<()> {
         if self.late() { fail(TIMEOUT, "the request ran out of time") } else { Ok(()) }
     }
 
@@ -1190,6 +1190,9 @@ impl Runtime {
         }
         if name == "Table.atomic" {
             return self.atomic(args);
+        }
+        if name == "Table.attempt" {
+            return self.attempt(args);
         }
         if name == "Derived.url" {
             // The URL a page links (as markup does), noted so the server can make it on first ask.

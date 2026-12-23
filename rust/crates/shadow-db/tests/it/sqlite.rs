@@ -106,7 +106,7 @@ pub fn setup_with_std(url: String, dir: Option<tempfile::TempDir>, src: &str) ->
     })
 }
 
-fn setup_in(url: String, dir: Option<tempfile::TempDir>, src: &str, with_store: bool, pins: impl FnOnce(&mut Codebase)) -> Fx {
+pub fn setup_in(url: String, dir: Option<tempfile::TempDir>, src: &str, with_store: bool, pins: impl FnOnce(&mut Codebase)) -> Fx {
     let store = Arc::new(MemoryStore::new());
     let mut cb = Codebase::new(store.clone());
     block_on(cb.init()).unwrap();
@@ -239,7 +239,7 @@ async fn a_librarys_table_carries_its_name() {
         edit(&fx.defs, "", vec![(n["Link"].clone(), "LinkV1".into())]);
         edit(&fx.defs, V2, vec![]);
         let n = ns(&fx.defs);
-        let steps = fx.tables.prepare(&IndexMap::from([("POST /add".to_string(), n["add"].clone())]), "", &[]).unwrap();
+        let steps = fx.tables.prepare(&IndexMap::from([("POST /add".to_string(), n["add"].clone())]), "", &[], &[]).unwrap();
         assert_eq!(steps.len(), 1);
         assert_eq!(rows(&mut fx.peek(), all), [[txt("a"), SqlValue::Int(1), txt(""), txt("https://a")]]);
         fx.call(&n["add"], vec![t("b"), t("https://b")]);
@@ -449,7 +449,7 @@ fn deep_values_read_back_and_too_deep_ones_are_refused() {
 
 /// How Postgres would run a statement as the driver writes it, with reading a whole table priced
 /// out: a table this small would otherwise be read whole even where an index serves.
-fn pg_plan(db: &mut Box<dyn SqlDriver>, s: &Stmt) -> String {
+pub fn pg_plan(db: &mut Box<dyn SqlDriver>, s: &Stmt) -> String {
     let (text, params) = shadow_db_postgres::render(s).unwrap().remove(0);
     let sql = params.iter().enumerate().rev().fold(text, |sql, (i, p)| sql.replace(&format!("${}", i + 1), &format!("'{}'", p.as_deref().unwrap())));
     db.inspect("SET enable_seqscan = off").unwrap();
@@ -501,7 +501,7 @@ async fn a_request_still_on_the_old_version_writes_through_up_never_a_stale_shap
         edit(&fx.defs, V2, vec![(shadow_core::short_hash(&v1["Link"]), "LinkV1".into())]);
         let v2 = ns(&fx.defs);
         let entries: IndexMap<String, String> = [("add".to_string(), v2["add"].clone()), ("get".to_string(), v2["get"].clone())].into_iter().collect();
-        fx.tables.prepare(&entries, "", &[]).unwrap();
+        fx.tables.prepare(&entries, "", &[], &[]).unwrap();
         // v1 code runs after the table moved to v2's shape
         assert!(fx.call(&v1["add"], vec![t("late"), t("https://late")]).truthy());
         let mut db = fx.peek();
@@ -553,10 +553,10 @@ async fn a_postgres_transaction_that_failed_does_not_commit() {
     let mut c = db.connect().unwrap();
     let gone = Stmt::Drop { table: "nothing".into(), if_exists: false };
     c.run(&Stmt::Begin { lock: Lock::Setup, isolated: true }).unwrap();
-    c.run(&Stmt::Save).unwrap();
+    c.run(&Stmt::Save(1)).unwrap();
     assert!(c.run(&gone).unwrap_err().message.contains("42P01"));
     // A part of it can fail on its own.
-    c.run(&Stmt::Undo).unwrap();
+    c.run(&Stmt::Undo(1)).unwrap();
     c.run(&Stmt::Commit).unwrap();
     c.run(&Stmt::Begin { lock: Lock::Setup, isolated: true }).unwrap();
     c.run(&gone).unwrap_err();

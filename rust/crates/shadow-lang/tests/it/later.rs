@@ -31,6 +31,7 @@ fn every_function_given_to_a_builtin_runs_at_once_or_is_known_to_be_kept() {
         "Option.andThen",
         "Durable.all",
         "Table.atomic",
+        "Table.attempt",
         "Field.update",
         "Http.readStream",
         "Http.sendStream",

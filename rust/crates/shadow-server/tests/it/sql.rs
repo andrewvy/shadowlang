@@ -205,7 +205,7 @@ async fn promote_checks_paths_against_what_the_database_holds_without_opening_it
     cb.init().await.unwrap();
     let defs = CodebaseDefs::new(cb);
     let tables = Arc::new(SqlTables::open(open_database(&fx.url, &DRIVERS, None, None).unwrap(), defs.clone(), "prod", Some(fx.store.clone())).unwrap());
-    tables.prepare(&[("add".to_string(), v1["add"].clone())].into_iter().collect(), "", &[]).unwrap();
+    tables.prepare(&[("add".to_string(), v1["add"].clone())].into_iter().collect(), "", &[], &[]).unwrap();
     let rt = Runtime::new(defs.clone(), RuntimeOptions { handler: tables.clone(), granted: Some(HashSet::from(["Db".to_string()])), fuel: None });
     rt.call(&v1["add"], vec![Value::text("a"), Value::text("https://a")]).unwrap();
     // a shape change with no migration is blocked, even though the store holds no rows
