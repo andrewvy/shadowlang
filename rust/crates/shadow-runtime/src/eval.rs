@@ -2911,7 +2911,7 @@ pub(crate) fn says_where(sig: &Type, op: &str, args: &[Expr]) -> bool {
         Some(ExprKind::Origin { h }) => says(h) || !says(PUBLIC),
         _ => false,
     };
-    named || eff.iter().any(|e| *e == any)
+    named || eff.contains(&any)
 }
 
 /// An origin that a call reaches only at a public address.
