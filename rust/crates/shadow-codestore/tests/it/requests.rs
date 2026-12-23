@@ -408,6 +408,45 @@ async fn a_request_with_a_very_long_conversation_still_fits_a_page() {
 }
 
 #[tokio::test]
+async fn a_request_brings_docs_through_the_store() {
+    let mut w = world().await;
+    let words = "/// Ten, for now.\npub fn f(): Int { 10 }\n\n/// All about it.\ndoc about\n";
+    w.cb.edit("ten", &EditRequest { source: Some(words.into()), author: "agent:a".into(), intent: "Say so".into(), ..Default::default() }).await.unwrap();
+    let (store, writer) = (w.cb.store.clone(), w.writer.clone());
+    call(&w, &writer, "POST", "/v1/requests", Some(json!({ "source": "ten", "title": "Ten" }))).await;
+
+    let (s, v) = call(&w, &writer, "GET", "/v1/requests/1?outline=100", None).await;
+    let names: Vec<(&str, &str)> = v["names"].as_array().unwrap().iter().map(|n| (n["name"].as_str().unwrap(), n["kind"].as_str().unwrap())).collect();
+    assert_eq!((s, names), (200, vec![("f", "fn"), ("doc about", "doc")]), "{v}");
+    let (s, page) = call(&w, &writer, "GET", "/v1/requests/1/names?of=doc%20about", None).await;
+    assert_eq!((s, &page["names"][0]["code"]), (200, &v["names"][1]["code"]), "{page}");
+    let on = json!({ "text": "Which?", "name": "doc about", "hash": page["names"][0]["after"], "line": 1 });
+    let (s, c) = call(&w, &writer, "POST", "/v1/requests/1/comment", Some(on)).await;
+    assert_eq!((s, c["quote"].as_str()), (200, Some("/// All about it.")), "{c}");
+    let (s, c) = call(&w, &writer, "GET", "/v1/requests/1/checks", None).await;
+    assert_eq!((s, c["checks"]["errors"].as_u64()), (200, Some(0)), "{c}");
+
+    // An older client that writes the record back doesn't know the docs it offers.
+    let o = store.get("requests/1").await.unwrap().unwrap();
+    let there: Request = serde_json::from_str(&o.body).unwrap();
+    let mut older = there.clone();
+    assert!(older.revisions[0].docs.take().is_some());
+    older.looks_good = vec!["agent:a".into()];
+    assert!(store.put_if_match("requests/1", &json!(older).to_string(), Some(&o.etag)).await.unwrap().is_some());
+    let o = store.get("requests/1").await.unwrap().unwrap();
+    assert_eq!(serde_json::from_str::<Request>(&o.body).unwrap().revisions, there.revisions);
+    // Nor does anyone offer others in their place.
+    let mut other = there.clone();
+    other.revisions[0].docs.as_mut().unwrap().map = "sh2_x".into();
+    assert!(store.put_if_match("requests/1", &json!(other).to_string(), Some(&o.etag)).await.is_err());
+
+    let (s, m) = call(&w, &writer, "POST", "/v1/requests/1/merge", None).await;
+    assert_eq!((s, &m["merge"]["docs"]), (200, &json!(["f", "pub f", "doc about"])), "{m}");
+    let main = w.cb.doc_map("main").await.unwrap();
+    assert!(main.names.contains_key("f") && main.public.contains("f") && main.pages.contains_key("about"), "{main:?}");
+}
+
+#[tokio::test]
 async fn raw_writes_to_requests_follow_the_same_rules() {
     let mut w = world().await;
     let store = w.cb.store.clone();

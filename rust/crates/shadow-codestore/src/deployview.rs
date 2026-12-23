@@ -225,8 +225,8 @@ async fn said_of(store: &GuardedStore, about: &About, query: &HashMap<String, St
 
 /// The same with where the review of what a promotion brings has the names in it.
 async fn said_of_promotion(store: &GuardedStore, cb: &mut Codebase, about: &About, query: &HashMap<String, String>) -> R<Value> {
-    let (_, names) = comments::versions(cb, about).await?;
-    let said = said_of(store, about, query, &names).await?;
+    let [_, after] = comments::versions(cb, about).await?;
+    let said = said_of(store, about, query, &after.ns).await?;
     let About::Promotion { env, id } = about else { return Ok(said) };
     let asked = get_json::<PendingRequest>(store, &format!("pending/{env}/{id}")).await?;
     let diff = match asked.and_then(|r| r.ns.filter(|to| r.from.as_ref() != Some(to)).map(|to| (r.from, to))) {
@@ -511,6 +511,10 @@ const MAX_SINCE: usize = 300;
 /// request (`has`). It does when it is what the merge made or something its branch became later,
 /// or, from another branch, when every name the merge wrote is as the merge left it.
 pub(crate) async fn served_in(cb: &mut Codebase, tok: &TokenRecord, r: &Request, m: &Merged) -> R<Vec<Value>> {
+    if m.docs.is_some() && m.base == m.result {
+        // No environment serves docs.
+        return Ok(vec![]);
+    }
     let mut later: HashSet<String> = HashSet::new();
     let mut at = cb.get_branch(&r.target).await?.and_then(|(ptr, _)| ptr.head);
     while let Some(h) = at.take_if(|_| later.len() < MAX_SINCE) {

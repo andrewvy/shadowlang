@@ -6,6 +6,10 @@
 //! them; what they call moved). `read` gives names with their diffs. An `outline` lists every
 //! written name with what to know about it, and carries the code of the first ones only, so a
 //! review of hundreds of names opens at once and shows the rest a few at a time (`entries`).
+//!
+//! What a merge request brings has docs too (`with_docs`): each definition is shown as its source
+//! says it, with its docs and `pub`, and so are the pages (`doc todos`), the guides (`guide intro`,
+//! `guide README`) and the name of the library that it is (`library name`), as names of their own.
 
 use crate::Result;
 use crate::data::{self, Compared, News};
@@ -16,7 +20,8 @@ use futures::future::join_all;
 use indexmap::IndexSet;
 use serde::{Serialize, Serializer};
 use serde_json::json;
-use shadow_codebase::{Change, Codebase, Kind, Move, Naming, NsMap, PatchObj, PatchOp, Tests, readable};
+use shadow_codebase::docs::{LIBRARY, README};
+use shadow_codebase::{Change, Codebase, DocMap, Documented, Kind, Move, NsMap, PatchObj, PatchOp, Tests, readable};
 use shadow_core::ast::{Def, LibDef};
 use shadow_core::hash_of;
 use shadow_lang::mark::{Mark, Piece, is_builtin, marked};
@@ -41,7 +46,7 @@ const ALIKE: usize = 3;
 const MAX_PATCHES: usize = 300;
 
 /// One name that differs between the two versions, with its whole source.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NameChange {
     pub name: String,
@@ -50,7 +55,8 @@ pub struct NameChange {
     pub renamed_from: Option<String>,
     pub before: Option<String>,
     pub after: Option<String>,
-    /// What it is: "fn", "test", "type", "table" or "lib" (of what it was, once removed).
+    /// What it is: "fn", "test", "type", "table" or "lib" (of what it was, once removed), "doc"
+    /// (a page), "guide" or "library" (its name).
     pub kind: String,
     /// A test, or a definition kept for tests (`for_tests`): shown apart from the code.
     pub for_tests: bool,
@@ -84,6 +90,13 @@ pub struct NameChange {
     /// The same on names whose edits are the same (`Entry::like`), once a whole outline is read.
     #[serde(skip)]
     pub like: Option<String>,
+}
+
+impl NameChange {
+    /// Its code is the same.
+    pub fn docs_alone(&self) -> bool {
+        self.before == self.after && self.renamed_from.is_none()
+    }
 }
 
 /// One change to a comparison: its id, and the names it wrote and renamed, in order.
@@ -282,7 +295,10 @@ impl History {
 pub struct Comparison {
     before: NsMap,
     after: NsMap,
-    /// Names the changes wrote, in the order their authors wrote them.
+    /// Their docs, where someone reviews those too.
+    docs: Option<Arc<[DocMap; 2]>>,
+    /// Names the changes wrote, in the order their authors wrote them, then those that only the
+    /// docs say otherwise, then pages and guides.
     pub written: Vec<String>,
     /// Names no change wrote: what they call moved. By name.
     pub follows: Vec<String>,
@@ -302,7 +318,16 @@ impl Comparison {
     /// follow, by their source). Each part of a review's page asks for it again, so it stays in
     /// memory.
     pub async fn new(cb: &mut Codebase, before: NsMap, after: NsMap, wrote: &[Wrote]) -> Result<Comparison> {
-        let key = hash_of(&json!([before.digest(), after.digest(), wrote]));
+        Comparison::with_docs(cb, before, after, wrote, None).await
+    }
+
+    /// The same with the docs of both versions.
+    pub async fn with_docs(cb: &mut Codebase, before: NsMap, after: NsMap, wrote: &[Wrote], docs: Option<[DocMap; 2]>) -> Result<Comparison> {
+        let mut of = json!([before.digest(), after.digest(), wrote]);
+        if let (Some(docs), Some(of)) = (&docs, of.as_array_mut()) {
+            of.extend(docs.iter().map(|m| json!(m.hash())));
+        }
+        let key = hash_of(&of);
         if let Some(known) = cb.known::<Comparison>(&key) {
             return Ok(Comparison::clone(&known));
         }
@@ -341,7 +366,7 @@ impl Comparison {
             .chain(after.keys())
             .collect::<HashSet<_>>()
             .into_iter()
-            .filter(|n| before.get(*n) != after.get(*n) || same_hash.contains(*n))
+            .filter(|n| before.get(*n) != after.get(*n) || same_hash.contains(*n) || said_otherwise(docs.as_ref(), n, n))
             // A pinned library is one name (its alias): what it brings along changed with it.
             .filter(|n| !n.contains('.') || [&before, &after].iter().zip(&named).any(|(ns, v)| ns.contains_key(*n) && !v.is_library(n)))
             .collect();
@@ -350,12 +375,17 @@ impl Comparison {
         let old_names: HashSet<&String> = renamed.values().collect();
         // A name that came or went was written by someone, whether or not a change says so.
         let kept = |n: &String| before.contains_key(n) && after.contains_key(n);
-        let (mut written, follows): (Vec<&String>, Vec<&String>) =
-            names.into_iter().filter(|n| !old_names.contains(n)).partition(|n| wrote.is_empty() || by.contains_key(*n) || !kept(n));
+        // Docs come with no change, but someone wrote them as well.
+        let is_written = |n: &String| wrote.is_empty() || by.contains_key(n) || !kept(n) || said_otherwise(docs.as_ref(), n, n);
+        let (mut written, follows): (Vec<&String>, Vec<&String>) = names.into_iter().filter(|n| !old_names.contains(n)).partition(|n| is_written(n));
         written.sort_by_key(|n| order.get(*n).copied().unwrap_or(usize::MAX));
-        let (written, follows) = (written.into_iter().cloned().collect(), follows.into_iter().cloned().collect());
+        let pages = docs.iter().flat_map(|[was, is]| pages_between(was, is));
+        let written = written.into_iter().cloned().chain(pages).collect();
+        let follows = follows.into_iter().cloned().collect();
         let bytes = before.bytes() + after.bytes() + by.iter().map(|(n, ids)| n.len() + ids_bytes(ids)).sum::<usize>();
-        let new = Comparison { before, after, written, follows, renamed, by, whole: None, key: complete.then(|| key.clone()) };
+        let docs_bytes = docs.iter().flatten().map(|m| m.names.iter().map(|(n, e)| 2 * (n.len() + e.doc.len()) + 100).sum::<usize>());
+        let bytes = bytes + docs_bytes.sum::<usize>();
+        let new = Comparison { before, after, docs: docs.map(Arc::new), written, follows, renamed, by, whole: None, key: complete.then(|| key.clone()) };
         if complete {
             cb.remember(&key, Arc::new(new.clone()), bytes);
         }
@@ -374,12 +404,54 @@ impl Comparison {
         self.after.contains_key(name) || self.before.contains_key(name)
     }
 
-    /// The digest of a definition's source on both sides, `new` being the later one. `was`: what
-    /// the version before calls things.
-    fn seen(&self, cb: &Codebase, was: &Naming, name: &str, new: Option<&str>) -> String {
+    /// The digest of a definition's source on both sides, `new` being the later one. `was`: the
+    /// version before.
+    fn seen(&self, cb: &Codebase, was: &Documented, name: &str, new: Option<&str>) -> String {
         let old_name = self.old_name(name);
-        let old = self.before.contains_key(old_name).then(|| cb.source(was, old_name));
+        let old = self.before.contains_key(old_name).then(|| cb.documented(was, old_name));
         seen_of(old.as_deref(), new)
+    }
+
+    /// Both versions, to print names of them.
+    fn printed(&self, cb: &Codebase) -> [Documented<'_>; 2] {
+        let docs = self.docs.as_deref();
+        [cb.with_its_docs(&self.before, docs.map(|d| &d[0])), cb.with_its_docs(&self.after, docs.map(|d| &d[1]))]
+    }
+
+    /// Read the docs of these names, for `printed`.
+    async fn read_docs<S: AsRef<str>>(&self, cb: &mut Codebase, names: &[S]) {
+        let Some([was, is]) = self.docs.as_deref() else { return };
+        let entries = names.iter().map(AsRef::as_ref).flat_map(|n| [was.names.get(self.old_name(n)), is.names.get(n)]);
+        cb.preload_docs(entries.flatten().map(|e| e.doc.clone()).collect()).await;
+    }
+
+    /// A page or guide on both sides.
+    async fn read_page(&self, cb: &mut Codebase, name: &str) -> Result<NameChange> {
+        let mut sides = [(None, String::new()), (None, String::new())];
+        for (side, (docs, ns)) in sides.iter_mut().zip(self.docs.iter().flat_map(|d| d.iter()).zip([&self.before, &self.after])) {
+            if let Some(hash) = page(docs, name) {
+                *side = (Some(hash.clone()), page_text(cb, ns, name, hash).await?);
+            }
+        }
+        let [(before, old), (after, new)] = sides;
+        let old = before.is_some().then_some(old);
+        let new = after.is_some().then_some(new);
+        let read = match self.whole.as_deref() {
+            Some(w) => match w.docs.as_deref().and_then(|[was, _]| page(was, name)) {
+                Some(hash) => Some(page_text(cb, &w.before, name, hash).await?),
+                None => None,
+            },
+            None => old.clone(),
+        };
+        Ok(NameChange {
+            name: name.into(),
+            kind: name.split_once(' ').map_or("doc", |(kind, _)| kind).into(),
+            before,
+            after,
+            lines: line_diff(old.as_deref().unwrap_or_default(), new.as_deref().unwrap_or_default()),
+            seen: seen_of(read.as_deref(), new.as_deref()),
+            ..Default::default()
+        })
     }
 
     /// Does this name differ between the two versions?
@@ -396,8 +468,8 @@ impl Comparison {
     /// What the functions among these names do with the program's data, but for those kept for
     /// tests.
     async fn data(&self, cb: &mut Codebase, names: impl Iterator<Item = &str>) -> Result<Compared> {
-        let names: Vec<_> = names.filter(|n| !for_tests(n, "")).map(|n| (n, self.old_name(n))).collect();
-        let changed: Vec<_> = self.written.iter().chain(&self.follows).map(|n| (n.as_str(), self.old_name(n))).collect();
+        let names: Vec<_> = names.filter(|n| !for_tests(n, "") && !is_page(n)).map(|n| (n, self.old_name(n))).collect();
+        let changed: Vec<_> = self.written.iter().chain(&self.follows).filter(|n| !is_page(n)).map(|n| (n.as_str(), self.old_name(n))).collect();
         data::compare(cb, &self.before, &self.after, &names, &changed).await
     }
 
@@ -447,18 +519,30 @@ impl Comparison {
         for ns in [before, after].into_iter().chain(self.whole.as_deref().map(|w| &w.before)) {
             readable(cb.load_ns(ns).await)?;
         }
+        self.read_docs(cb, names).await;
+        if let Some(w) = self.whole.as_deref() {
+            w.read_docs(cb, names).await;
+        }
+        let mut pages = HashMap::new();
+        for n in names.iter().map(AsRef::as_ref).filter(|n| is_page(n)) {
+            pages.insert(n, self.read_page(cb, n).await?);
+        }
         let cb = &*cb;
-        let (was, is) = (cb.naming(before), cb.naming(after));
-        let whole = self.whole.as_deref().map(|w| (w, cb.naming(&w.before)));
+        let [was, is] = self.printed(cb);
+        let whole = self.whole.as_deref().map(|w| (w, cb.with_its_docs(&w.before, w.docs.as_deref().map(|d| &d[0]))));
         let follows: HashSet<&String> = self.follows.iter().collect();
         let mut out = vec![];
         for name in names.iter().map(|n| n.as_ref().to_string()) {
+            if let Some(page) = pages.remove(name.as_str()) {
+                out.push(page);
+                continue;
+            }
             let from = self.renamed.get(&name).cloned();
             let old_name = from.as_ref().unwrap_or(&name);
             let (b, a) = (before.get(old_name).cloned(), after.get(&name).cloned());
-            let (old, new) = (cb.source(&was, old_name), cb.source(&is, &name));
+            let (old, new) = (cb.documented(&was, old_name), cb.documented(&is, &name));
             let kind = kind_name(a.as_deref().or(b.as_deref()).and_then(|h| cb.kind_of(h)));
-            let facts = (cb.term_facts(&was, old_name), cb.term_facts(&is, &name));
+            let facts = (cb.term_facts(&was.naming, old_name), cb.term_facts(&is.naming, &name));
             // Its type, when it changed (both versions are functions).
             let sig = match &facts {
                 (Some((x, _)), Some((y, _))) if x != y => line_diff(x, y),
@@ -570,6 +654,10 @@ impl Comparison {
     fn code(&self, n: &NameChange) -> Vec<Stretch> {
         let side = |keep: &str, ns: &NsMap| {
             let text: Vec<&str> = n.lines.iter().filter(|l| l.op == " " || l.op == keep).map(|l| l.text.as_str()).collect();
+            if is_page(&n.name) && n.kind != "doc" {
+                // No code: its lines are as they were written.
+                return text.iter().map(|t| vec![Piece { t: t.to_string(), c: None }]).collect();
+            }
             let known = |x: &str| if ns.contains_key(x) { Some(Mark::Name) } else { is_builtin(x).then_some(Mark::Builtin) };
             marked(&text.join("\n"), &known)
         };
@@ -605,17 +693,22 @@ pub struct Spot {
 
 impl Overview {
     /// The names that differ, in the order a review shows them, and where: the code under its
-    /// namespaces, each where its first name comes up, then the tests. Names with the same edit
-    /// share the section of the first. `change`: only the names that this change wrote.
+    /// namespaces, each where its first name comes up, then pages and guides, then the tests. Names
+    /// with the same edit share the section of the first. `change`: only the names that this change
+    /// wrote.
     fn shown(&self, change: Option<&str>) -> Vec<(&NameChange, Spot)> {
         let wrote = |n: &&NameChange| !n.derived && change.is_none_or(|c| n.by.iter().any(|id| id == c));
         let mut names: Vec<&NameChange> = self.names.iter().filter(wrote).collect();
         let mut spaces: HashMap<&str, usize> = HashMap::new();
-        for n in names.iter().filter(|n| !n.for_tests) {
+        for n in names.iter().filter(|n| !n.for_tests && !is_page(&n.name)) {
             let next = spaces.len();
             spaces.entry(namespace(&n.name)).or_insert(next);
         }
-        names.sort_by_key(|n| if n.for_tests { usize::MAX } else { spaces[namespace(&n.name)] });
+        names.sort_by_key(|n| match spaces.get(namespace(&n.name)) {
+            _ if n.for_tests => (2, 0),
+            Some(space) if !is_page(&n.name) => (0, *space),
+            _ => (1, 0),
+        });
         let mut sections = 0;
         let mut first: HashMap<&str, (usize, &str)> = HashMap::new();
         names
@@ -759,7 +852,8 @@ pub struct Entry {
 impl Entry {
     fn of(n: &NameChange, width: Option<usize>) -> Entry {
         let count = |op: &str| n.lines.iter().filter(|l| l.op == op).count();
-        let code_fn = n.kind == "fn" && !n.for_tests && n.after.is_some();
+        // The code of one whose docs alone changed is as well tested as it was.
+        let code_fn = n.kind == "fn" && !n.for_tests && n.after.is_some() && !n.docs_alone();
         Entry {
             name: n.name.clone(),
             renamed_from: n.renamed_from.clone(),
@@ -910,6 +1004,54 @@ fn bits(pieces: &[Piece], l: &Line) -> Vec<Bit> {
         at = end;
     }
     out
+}
+
+/// Whether an entry is a page (`doc todos`), a guide (`guide intro`) or the `library name`: no
+/// definition's name has a space.
+pub fn is_page(name: &str) -> bool {
+    name.contains(' ')
+}
+
+/// The hash of a page or guide, or the library's name.
+pub fn page<'a>(docs: &'a DocMap, name: &str) -> Option<&'a String> {
+    if name == LIBRARY {
+        return docs.lib.as_ref();
+    }
+    match name.split_once(' ')? {
+        ("doc", n) => docs.pages.get(n),
+        ("guide", README) => docs.readme.as_ref(),
+        ("guide", n) => docs.guides.get(n),
+        _ => None,
+    }
+}
+
+/// A page as a file has it, the Markdown of a guide, or the library's name.
+pub async fn page_text(cb: &mut Codebase, ns: &NsMap, name: &str, hash: &str) -> Result<String> {
+    if name == LIBRARY {
+        return Ok(hash.into());
+    }
+    let (kind, called) = name.split_once(' ').unwrap_or(("doc", name));
+    let text = cb.page_source(ns, called, hash).await?;
+    Ok(if kind == "doc" { format!("{}\n{name}", shadow_docs::comment_lines(&text, "")) } else { text })
+}
+
+/// The pages and guides that differ, by name, and `library name`.
+fn pages_between(was: &DocMap, is: &DocMap) -> Vec<String> {
+    let all = |m: &DocMap| {
+        let library = m.lib.iter().map(|_| LIBRARY.to_string());
+        let readme = m.readme.iter().map(|_| format!("guide {README}"));
+        let guides = m.guides.keys().map(|n| format!("guide {n}"));
+        library.chain(m.pages.keys().map(|n| format!("doc {n}"))).chain(readme).chain(guides).collect::<IndexSet<_>>()
+    };
+    let names: IndexSet<String> = all(was).into_iter().chain(all(is)).collect();
+    names.into_iter().filter(|n| page(was, n) != page(is, n)).collect()
+}
+
+/// Do the docs of a name say something else, or is it `pub` in only one of the two versions?
+fn said_otherwise(docs: Option<&[DocMap; 2]>, old: &str, new: &str) -> bool {
+    let Some([was, is]) = docs else { return false };
+    let doc = |m: &DocMap, n: &str| m.names.get(n).map(|e| e.doc.clone());
+    doc(was, old) != doc(is, new) || was.public.contains(old) != is.public.contains(new)
 }
 
 /// What someone has seen who read a definition's source before and after a change.

@@ -132,15 +132,15 @@ pub(crate) async fn say(ws: &mut Workspace, a: &Args, verb: &str, about: &About,
 /// The comment, on a definition as the request has it, or on one of its lines.
 async fn point(ws: &mut Workspace, about: &About, on: &str, c: Comment) -> R<Comment> {
     let cb = &mut ws.envs.cb;
-    let (before, after) = comments::versions(cb, about).await?;
+    let [before, after] = comments::versions(cb, about).await?;
     let (name, line) = match on.rsplit_once(':').map(|(name, k)| (name, k.parse::<u32>())) {
         Some((name, Ok(k))) => (name, Some(k)),
         _ => (on, None),
     };
-    let ns = if after.contains_key(name) { &after } else { &before };
-    let hash = ns.get(name).cloned().ok_or_else(|| err("missing", format!("{} doesn't have {name}", about.said())))?;
+    let of = if after.get(name).is_some() { &after } else { &before };
+    let hash = of.get(name).cloned().ok_or_else(|| err("missing", format!("{} doesn't have {name}", about.said())))?;
     let quote = match line {
-        Some(k) => Some(comments::line_of(cb, ns, name, k).await?),
+        Some(k) => Some(comments::line_of(cb, of, name, k).await?),
         None => None,
     };
     Ok(Comment { name: Some(name.into()), hash: Some(hash), line, quote, ..c })

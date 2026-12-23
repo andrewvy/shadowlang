@@ -7,14 +7,14 @@ use shadow_deploy::requests::{self, Opening, Request, Revision};
 use shadow_store::MemoryStore;
 use std::sync::Arc;
 
-async fn fresh() -> Codebase {
+pub async fn fresh() -> Codebase {
     let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
     cb.init().await.unwrap();
     cb
 }
 
 /// An edit at a time of its own: changes made in the same millisecond go in the order of their ids.
-async fn edit(cb: &mut Codebase, branch: &str, src: &str, intent: &str, author: &str) {
+pub async fn edit(cb: &mut Codebase, branch: &str, src: &str, intent: &str, author: &str) {
     tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     let req = EditRequest { source: Some(src.into()), author: author.into(), intent: intent.into(), ..Default::default() };
     cb.edit(branch, &req).await.unwrap();
@@ -22,11 +22,11 @@ async fn edit(cb: &mut Codebase, branch: &str, src: &str, intent: &str, author: 
 
 const BASE: &str = "fn f(): Int { 1 }\nfn g(): Int { 2 }\nfn c(): Int { f() + g() }\n";
 
-fn say(who: &str, text: &str) -> Comment {
+pub fn say(who: &str, text: &str) -> Comment {
     Comment::by(who, None, text)
 }
 
-fn opening(source: &str, title: &str) -> Opening {
+pub fn opening(source: &str, title: &str) -> Opening {
     Opening { source: source.into(), target: "main".into(), title: title.into(), description: "Why it helps".into() }
 }
 
@@ -566,7 +566,7 @@ pub fn root(humans: &[&SoftwareSigner], branches: Value) -> Trust {
     Trust::from_root(SignedEntry { entry, sigs }).unwrap()
 }
 
-fn approve(s: &SoftwareSigner, v: &requests::View, ns: &str) -> Approval {
+pub fn approve(s: &SoftwareSigner, v: &requests::View, ns: &str) -> Approval {
     let payload = requests::approval_payload(&v.request, &v.changes);
     let sig = sign_payload(s, &payload, ns).unwrap().to_value();
     Approval { principal: s.principal().into(), payload, sig }

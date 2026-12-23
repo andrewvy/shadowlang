@@ -7,7 +7,7 @@ use shadow_core::error::ShadowError;
 use shadow_core::short_hash;
 use shadow_core::text::plain;
 use shadow_deploy::comments::{self, About, Comment, Verdict};
-use shadow_deploy::compare::{Entry, Outline};
+use shadow_deploy::compare::{Entry, Outline, is_page};
 use shadow_deploy::env::Environments;
 use shadow_deploy::propose::load_pending_trust;
 use shadow_deploy::renew::as_of_now;
@@ -156,7 +156,9 @@ async fn merge_request(envs: &mut Environments, n: u64, all: bool, reader: Reade
     if !v.request.description.is_empty() {
         t.push(format!("\n{}", plain(&v.request.description)));
     }
-    t.push(format!("\n{}:", count(v.changes.len() as i64, "change")));
+    if !v.changes.is_empty() || v.request.docs().is_none() {
+        t.push(format!("\n{}:", count(v.changes.len() as i64, "change")));
+    }
     t.extend(v.changes.iter().map(|c| format!("  {}  {}  {}", short_hash(&c.id), plain(&c.author), plain(&c.intent))));
     t.extend(outline(&o, n, reader));
     t.extend(v.comments.iter().map(|c| format!("\n{}", comment(c))));
@@ -210,8 +212,8 @@ fn outline(o: &Outline, n: u64, reader: Reader) -> Vec<String> {
         t.push("\nNew uses of data".into());
         t.extend(data_lines(&o.data).iter().map(|l| format!("  {l}")));
     }
-    for (title, tests) in [("Code", false), ("Tests", true)] {
-        let some: Vec<&Entry> = o.names.iter().filter(|e| e.for_tests == tests).collect();
+    for (title, tests, pages) in [("Code", false, false), ("Docs", false, true), ("Tests", true, false)] {
+        let some: Vec<&Entry> = o.names.iter().filter(|e| e.for_tests == tests && is_page(&e.name) == pages).collect();
         if some.is_empty() {
             continue;
         }

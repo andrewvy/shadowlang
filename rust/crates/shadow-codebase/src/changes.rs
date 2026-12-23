@@ -69,6 +69,7 @@ pub use undo::Undo;
 use crate::edit::{Arrived, PatchObj, PatchOp, Todo};
 use crate::friends::{Lists, in_pair, is_pair, pair};
 use crate::names::Came;
+use crate::offer::DocsOffer;
 use crate::{BranchPtr, Called, CbResult, Codebase, EditResult, Edited, Naming, NsMap, Written, err, err_with, key_of, newer, obj, store_err};
 use futures::future::join_all;
 use indexmap::{IndexMap, IndexSet};
@@ -361,6 +362,12 @@ pub struct Preview {
 }
 
 impl Preview {
+    /// How the target's code becomes what it is after the merge.
+    pub fn ops(&self) -> Vec<PatchOp> {
+        let written = self.changes.iter().flat_map(Change::names).collect();
+        ns_ops(&self.before, &self.ns, &written, |n| self.before.written().get(n) != self.ns.written().get(n))
+    }
+
     /// About how much memory it takes.
     fn bytes(&self) -> usize {
         self.before.bytes() + self.ns.bytes() + written_bytes(&(&self.changes, &self.held, &self.todos))
@@ -1477,26 +1484,43 @@ impl Codebase {
     /// sides moved independently is held as a conflict instead of refusing the merge.
     pub async fn merge(&mut self, from: &str, into: &str, author: &str) -> CbResult<EditResult> {
         let Some((src, _)) = self.get_branch(from).await? else { return Err(err("missing", format!("no branch named '{from}'"))) };
+        let docs = self.docs_offer(from, into).await?;
         let heads = self.branch_heads(&src).await?;
         let name = from.to_string();
-        let mut r = self
+        let r = self
             .bring(into, &heads, author, &move |cs: &[&Change]| {
                 let first = cs.first().map(|c| c.intent.as_str()).unwrap_or_default();
                 let more = if cs.len() > 1 { format!(" and {} more", cs.len() - 1) } else { String::new() };
                 format!("Merge {name}: {first}{more}")
             })
             .await?;
-        if !r.noop {
-            r.docs = self.merge_docs(Some(from), into, &r.result, &r.ops).await?;
-        }
-        Ok(r)
+        Ok(self.bring_docs(r, [from, into], docs.as_ref()).await?.0)
     }
 
-    /// Add the changes `heads` reach (and what they depend on) to branch `into`: a merge of
-    /// exactly what a request offered, whatever its branch holds now.
-    pub async fn merge_heads(&mut self, into: &str, heads: &[String], author: &str, intent: &str) -> CbResult<EditResult> {
+    /// Add the changes `heads` reach (and what they depend on) to branch `into`, and the docs that
+    /// came with them: a merge of exactly what a request offered, whatever its branch `from` holds
+    /// now. The branch's doc maps before and after come along.
+    pub async fn merge_offered(
+        &mut self,
+        [from, into]: [&str; 2],
+        heads: &[String],
+        docs: Option<&DocsOffer>,
+        author: &str,
+        intent: &str,
+    ) -> CbResult<(EditResult, [String; 2])> {
         let intent = intent.to_string();
-        self.bring(into, heads, author, &move |_: &[&Change]| intent.clone()).await
+        let r = self.bring(into, heads, author, &move |_: &[&Change]| intent.clone()).await?;
+        self.bring_docs(r, [from, into], docs).await
+    }
+
+    /// The docs of a merge, whose code is where it goes.
+    async fn bring_docs(&mut self, mut r: EditResult, [from, into]: [&str; 2], docs: Option<&DocsOffer>) -> CbResult<(EditResult, [String; 2])> {
+        let maps = self.merge_docs(docs, into, &mut r).await?;
+        if let Some(d) = docs {
+            // All is merged already: without the note, the next merge looks at more docs.
+            self.note_merged(from, into, &d.map).await.ok();
+        }
+        Ok((r, maps))
     }
 
     /// The changes a branch pointer moving from `old` to `new` would add, as stored (a branch
@@ -1597,7 +1621,7 @@ impl Codebase {
             })
             .await?;
         if !r.noop {
-            r.docs = self.merge_docs(None, into, &r.result, &r.ops).await?;
+            self.merge_docs(None, into, &mut r).await?;
         }
         Ok(r)
     }

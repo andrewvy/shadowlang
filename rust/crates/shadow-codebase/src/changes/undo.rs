@@ -463,7 +463,7 @@ impl Codebase {
             };
             let (r, title, info) = made.inspect_err(|_| self.unsent.clear())?;
             if let Some(mut r) = self.move_branch(branch, &dst, &etag, r.ns, r.ops, r.todos, author, title, info).await? {
-                r.docs = self.merge_docs(None, branch, &r.result, &r.ops).await?;
+                self.merge_docs(None, branch, &mut r).await?;
                 return Ok(r);
             }
         }

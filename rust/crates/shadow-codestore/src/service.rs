@@ -1163,8 +1163,8 @@ impl ProjectService {
     ///
     /// A branch's docs pointer (`refs/docs/<branch>`) follows its code: its doc map holds the
     /// branch's docs and its `pub` names, what a release of it exports. On a branch with a rule,
-    /// an agent's or a runtime's token can't move it; docs reach the branch with the changes a
-    /// request merges.
+    /// an agent's or a runtime's token can't move it; docs reach the branch with a request that
+    /// offers them.
     async fn check_branch_move(&self, tok: &TokenRecord, key: &str, body: &str) -> R<()> {
         if let Some(branch) = key.strip_prefix(shadow_codebase::docs::DOCS_REF) {
             if !machine_principal(tok) {
@@ -1178,7 +1178,7 @@ impl ProjectService {
             return Err(err(
                 "guard",
                 format!(
-                    "{branch}'s docs and `pub` names change only with its code, through an approved request: write them on your branch, then shadow request open <your branch> --into {branch}"
+                    "{branch}'s docs and `pub` names change only through an approved request: write them on your branch, then shadow request open <your branch> --into {branch}"
                 ),
             ));
         }

@@ -15,7 +15,8 @@
 //! effect, an error code or a lint by name. A link to a definition keeps the name
 //! it was written with too, so it is found again after the target is edited.
 
-use crate::{CbResult, Codebase, NsMap, PatchOp, err, err_with, obj, store_err};
+use crate::offer::remembered;
+use crate::{CbResult, Codebase, Naming, NsMap, PatchOp, err, err_with, obj, store_err};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -162,6 +163,9 @@ impl DocMap {
 /// The guide name that is the README.
 pub const README: &str = "README";
 
+/// What a branch's docs say with `DocMap::lib`, among the names of what changed in them.
+pub const LIBRARY: &str = "library name";
+
 /// The alias a library is pinned under by default: the part of its name after the owner, in
 /// camel case (`acme/rate-limit` is `rateLimit`).
 pub fn lib_alias(name: &str) -> String {
@@ -280,6 +284,18 @@ impl Codebase {
 pub struct DocsPtr {
     pub v: u32,
     pub map: String,
+    pub seq: u64,
+    /// By other branches: what both said when this one was made from it, or when they were last
+    /// merged. A merge brings what one of them says otherwise since (`offer`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub since: BTreeMap<String, Agreed>,
+}
+
+/// The docs that two branches had in common.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Agreed {
+    pub map: String,
+    /// The other branch's `seq` by then: of two moments of one branch, which was first.
     pub seq: u64,
 }
 
@@ -541,7 +557,8 @@ impl Codebase {
     async fn move_docs(&mut self, branch: &str, map: &DocMap, prev: Option<(&DocsPtr, &str)>) -> CbResult<bool> {
         let h = self.put_doc_map(map);
         self.flush().await?;
-        let next = DocsPtr { v: 1, map: h, seq: prev.map_or(0, |p| p.0.seq + 1) };
+        let since = prev.map(|p| p.0.since.clone()).unwrap_or_default();
+        let next = DocsPtr { v: 1, map: h, seq: prev.map_or(0, |p| p.0.seq + 1), since };
         let moved = self
             .store
             .put_if_match(&format!("{DOCS_REF}{branch}"), &serde_json::to_string(&next).expect("ptr json"), prev.map(|p| p.1))
@@ -570,66 +587,20 @@ impl Codebase {
     }
 
     /// Give a new branch the docs of the one it was forked from.
-    pub async fn fork_docs(&self, from: &str, to: &str) -> CbResult<()> {
-        let Some((p, _)) = self.docs_ptr(from).await? else { return Ok(()) };
-        let next = DocsPtr { v: 1, map: p.map, seq: 0 };
+    pub async fn fork_docs(&mut self, from: &str, to: &str) -> CbResult<()> {
+        let p = match self.docs_ptr(from).await? {
+            Some((p, _)) => p,
+            // Both know from here on that there were none.
+            None => {
+                let map = self.put_doc_map(&DocMap { v: 1, ..Default::default() });
+                self.flush().await?;
+                DocsPtr { v: 1, map, seq: 0, since: BTreeMap::new() }
+            }
+        };
+        let since = remembered(&p.since, from, Agreed { map: p.map.clone(), seq: p.seq });
+        let next = DocsPtr { v: 1, map: p.map, seq: 0, since };
         self.store.put_if_match(&format!("{DOCS_REF}{to}"), &serde_json::to_string(&next).expect("ptr json"), None).await.map_err(store_err)?;
         Ok(())
-    }
-
-    /// Docs after a merge or pick moved `into` to namespace `result`: renames, deletes and
-    /// propagation carry over, and a name that now has `from`'s version takes `from`'s doc.
-    pub async fn merge_docs(&mut self, from: Option<&str>, into: &str, result: &str, ops: &[PatchOp]) -> CbResult<Vec<String>> {
-        let ns = self.get_ns(result).await?;
-        let src = match from {
-            Some(f) => Some((self.doc_map(f).await?, self.get_ns(&self.ns_hash_of(f).await?).await?)),
-            None => None,
-        };
-        let mut changed = vec![];
-        self.update_docs(into, &mut |cb, base| {
-            let (mut m, saved) = cb.next_doc_map(&ns, base, &BuiltDocs::default(), ops)?;
-            changed = saved.changed;
-            if let Some((sm, sns)) = &src {
-                for (n, e) in &sm.names {
-                    if ns.get(n).is_some() && ns.get(n) == sns.get(n) && m.names.get(n) != Some(e) {
-                        m.names.insert(n.clone(), e.clone());
-                        changed.push(n.clone());
-                    }
-                }
-                for n in sns.keys() {
-                    if ns.get(n).is_some() && ns.get(n) == sns.get(n) && sm.public.contains(n) != m.public.contains(n) {
-                        if sm.public.contains(n) {
-                            m.public.insert(n.clone());
-                        } else {
-                            m.public.remove(n);
-                        }
-                        changed.push(format!("{} {n}", if sm.public.contains(n) { "pub" } else { "private" }));
-                    }
-                }
-                for (n, h) in &sm.pages {
-                    if !m.pages.contains_key(n) {
-                        m.pages.insert(n.clone(), h.clone());
-                        changed.push(format!("doc {n}"));
-                    }
-                }
-                for (n, h) in &sm.guides {
-                    if !m.guides.contains_key(n) {
-                        m.guides.insert(n.clone(), h.clone());
-                        changed.push(format!("guide {n}"));
-                    }
-                }
-                if m.readme.is_none() && sm.readme.is_some() {
-                    m.readme = sm.readme.clone();
-                    changed.push("README".into());
-                }
-                if m.lib.is_none() {
-                    m.lib = sm.lib.clone();
-                }
-            }
-            Ok(m)
-        })
-        .await?;
-        Ok(changed)
     }
 
     // ---------- links ----------
@@ -1069,15 +1040,40 @@ impl Codebase {
     /// members' texts. Empty when it has no doc.
     pub async fn doc_source(&mut self, ns: &NsMap, map: &DocMap, name: &str) -> CbResult<Option<(String, IndexMap<String, String>)>> {
         let Some(f) = self.find_doc(ns, map, name).await? else { return Ok(None) };
-        let rev = reverse(ns);
-        let members = f.obj.members.iter().map(|(k, p)| (k.clone(), self.part_source(ns, &rev, &format!("{name}.{k}"), p))).collect();
-        Ok(Some((self.part_source(ns, &rev, name, &f.obj.part), members)))
+        Ok(Some(self.texts(ns, &reverse(ns), name, &f.obj)))
     }
 
     /// The text of the page or guide `name` that is stored as `hash`, as its source says it.
     pub async fn page_source(&mut self, ns: &NsMap, name: &str, hash: &str) -> CbResult<String> {
         let doc = self.get_doc(hash).await?;
         Ok(self.part_source(ns, &reverse(ns), name, &doc.part))
+    }
+
+    /// A version of the code for [`Codebase::documented`], with its docs where there are any to
+    /// show.
+    pub fn with_its_docs<'a>(&self, ns: &'a NsMap, docs: Option<&'a DocMap>) -> Documented<'a> {
+        Documented { naming: self.naming(ns), docs: docs.map(|m| (m, reverse(ns))) }
+    }
+
+    /// [`Codebase::source`] as [`Codebase::view_with_docs`] has it, for someone who reads many names
+    /// of one version and has loaded its code (`load_ns`) and their docs (`preload_docs`). A doc
+    /// that isn't there is said to be missing.
+    pub fn documented(&self, v: &Documented, name: &str) -> String {
+        let text = self.source(&v.naming, name);
+        let Some((map, rev)) = v.docs.as_ref().filter(|_| !text.is_empty()) else { return text };
+        let text = with_visibility(text, map.public.contains(name));
+        let Some(e) = map.names.get(name) else { return text };
+        let Some(doc) = self.known_doc(&format!("docs/{}", e.doc)).and_then(|d| DocObj::deserialize(d).ok()) else {
+            return shadow_docs::with_docs(&text, &format!("(the doc {} can't be read)", short_hash(&e.doc)), &IndexMap::new());
+        };
+        let (doc, members) = self.texts(v.naming.ns, rev, name, &doc);
+        shadow_docs::with_docs(&text, &doc, &members)
+    }
+
+    /// What a doc says of a definition, and of its members.
+    fn texts(&self, ns: &NsMap, rev: &HashMap<&str, &str>, name: &str, doc: &DocObj) -> (String, IndexMap<String, String>) {
+        let members = doc.members.iter().map(|(k, p)| (k.clone(), self.part_source(ns, rev, &format!("{name}.{k}"), p))).collect();
+        (self.part_source(ns, rev, name, &doc.part), members)
     }
 
     fn part_source(&self, ns: &NsMap, rev: &HashMap<&str, &str>, owner: &str, p: &DocPart) -> String {
@@ -1092,6 +1088,13 @@ impl Codebase {
         let Some((doc, members)) = self.doc_source(ns, map, &name).await? else { return Ok(text) };
         Ok(shadow_docs::with_docs(&text, &doc, &members))
     }
+}
+
+/// One version of the code, to print names of it as their source says them.
+pub struct Documented<'a> {
+    pub naming: Naming<'a>,
+    /// Its docs, and the first name of each hash.
+    docs: Option<(&'a DocMap, HashMap<&'a str, &'a str>)>,
 }
 
 /// A printed definition as its source says it: `pub ` in front when the name is exported, below
