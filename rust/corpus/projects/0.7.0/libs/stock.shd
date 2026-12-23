@@ -1,0 +1,25 @@
+/// What is on the shelf. A library with a table of its own.
+pub type Item = { name: Text, left: Int }
+table shelf: Table<Text, Item>
+
+/// Put more of something on the shelf.
+pub fn add(code: Text, name: Text, count: Int): Item / {Db} {
+  let left = match Table.get(shelf, code) { Some(i) => i.left, None => 0 };
+  let item = Item { name: name, left: left + count };
+  Table.put(shelf, code, item);
+  item
+}
+/// Take some, unless fewer are left.
+pub fn take(code: Text, count: Int): Result<Item, Text> / {Db} {
+  match Table.get(shelf, code) {
+    Some(i) => if i.left < count { Err("only ${i.left} of ${i.name} left") } else {
+      let item = Item { ..i, left: i.left - count };
+      Table.put(shelf, code, item);
+      Ok(item)
+    },
+    None => Err("no ${code}")
+  }
+}
+/// Everything there is, by its code.
+pub fn all(): List<Item> / {Db} { Table.rows(shelf) }
+test shelf.isCounted { add("cup", "Cup", 2); take("cup", 3) == Err("only 2 of Cup left") }

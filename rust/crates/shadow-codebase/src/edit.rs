@@ -1750,7 +1750,8 @@ impl Codebase {
                 ));
             }
             for (n, u) in users {
-                let error = format!("uses `{u}`, which the new release no longer exports; it keeps running the old version until you change it");
+                let now = shadow_lang::foreign::names::now(&u).map(|n| format!(" ({n})")).unwrap_or_default();
+                let error = format!("uses `{u}`, which the new release no longer exports{now}; it keeps running the old version until you change it");
                 // It may not fit the rest of the new release either: this is what to begin with.
                 match todos.iter_mut().find(|t| t.name == n) {
                     Some(t) => t.error = error,

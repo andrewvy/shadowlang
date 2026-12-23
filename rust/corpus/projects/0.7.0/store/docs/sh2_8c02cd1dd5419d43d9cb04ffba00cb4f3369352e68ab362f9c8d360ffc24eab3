@@ -1,0 +1,1 @@
+{"v":1,"md":"For a [](shadow:0): when the row that a field refers to is deleted, the field becomes None.","links":[{"name":"db.mayReference","to":{"k":"def","h":"sh2_492ac8b647fb2dad70200c6bfc2b1cf6ffe92d3614033226fe1c387c1bc98b72"}}]}

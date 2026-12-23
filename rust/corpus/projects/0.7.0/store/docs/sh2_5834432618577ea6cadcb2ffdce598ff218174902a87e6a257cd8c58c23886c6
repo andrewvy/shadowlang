@@ -1,0 +1,1 @@
+{"v":1,"md":"Keep the rows whose field equals the value, or every row if there is no value. For a filter that\nmay be left empty: `db.whereSome(.status, Request.query(req, \"status\"))`."}

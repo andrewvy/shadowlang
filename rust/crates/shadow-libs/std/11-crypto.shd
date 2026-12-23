@@ -72,22 +72,22 @@ pub fn Crypto.Digest.matches(d: Crypto.Digest, data: Bytes): Bool {
 }
 
 /// The SHA-256 digest of `b`.
-pub fn Crypto.sha256(b: Bytes): Crypto.Digest { Crypto.Digest.known("sha256", b) }
+pub fn Crypto.sha256(b: Bytes): Crypto.Digest { Crypto.internal.known("sha256", b) }
 
 /// The SHA-384 digest of `b`.
-pub fn Crypto.sha384(b: Bytes): Crypto.Digest { Crypto.Digest.known("sha384", b) }
+pub fn Crypto.sha384(b: Bytes): Crypto.Digest { Crypto.internal.known("sha384", b) }
 
 /// The SHA-512 digest of `b`.
-pub fn Crypto.sha512(b: Bytes): Crypto.Digest { Crypto.Digest.known("sha512", b) }
+pub fn Crypto.sha512(b: Bytes): Crypto.Digest { Crypto.internal.known("sha512", b) }
 
 /// The SHA3-256 digest of `b`.
-pub fn Crypto.sha3of256(b: Bytes): Crypto.Digest { Crypto.Digest.known("sha3-256", b) }
+pub fn Crypto.sha3of256(b: Bytes): Crypto.Digest { Crypto.internal.known("sha3-256", b) }
 
 /// The SHA3-512 digest of `b`.
-pub fn Crypto.sha3of512(b: Bytes): Crypto.Digest { Crypto.Digest.known("sha3-512", b) }
+pub fn Crypto.sha3of512(b: Bytes): Crypto.Digest { Crypto.internal.known("sha3-512", b) }
 
-/// A hash every runtime has.
-pub fn Crypto.Digest.known(alg: Text, b: Bytes): Crypto.Digest {
+// A hash every runtime has.
+fn Crypto.internal.known(alg: Text, b: Bytes): Crypto.Digest {
   Crypto.internal.digest(alg, Option.withDefault(Crypto.hash(alg, b), Bytes.empty()))
 }
 
@@ -206,7 +206,7 @@ pub fn Crypto.fromCoseKey(key: Cbor.Value): Result<Crypto.PublicKey, Text> {
     if alg != 0 - 257 {
       Err("an RSA key must use RS256 (alg -257)")
     } else {
-      Crypto.publicKey("rsa-pkcs1-sha256", Crypto.rsaKey(need(0 - 1)?, need(0 - 2)?))
+      Crypto.publicKey("rsa-pkcs1-sha256", Crypto.internal.rsaKey(need(0 - 1)?, need(0 - 2)?))
     }
   } else if kty == 7 {
     match Crypto.schemeOfCose(alg) {
@@ -237,7 +237,7 @@ pub fn Crypto.fromJwk(jwk: Json, alg: Int): Result<Crypto.PublicKey, Text> {
   } else if kty == "OKP" && crv == "Ed25519" && alg == 0 - 8 {
     Crypto.publicKey("ed25519", part("x")?)
   } else if kty == "RSA" && alg == 0 - 257 {
-    Crypto.publicKey("rsa-pkcs1-sha256", Crypto.rsaKey(part("n")?, part("e")?))
+    Crypto.publicKey("rsa-pkcs1-sha256", Crypto.internal.rsaKey(part("n")?, part("e")?))
   } else if kty == "AKP" && Option.andThen(field("alg"), fn(a: Text) => Crypto.coseAlgOf(a)) == Some(alg) {
     Crypto.publicKey(Option.withDefault(field("alg"), ""), part("pub")?)
   } else {
@@ -247,25 +247,25 @@ pub fn Crypto.fromJwk(jwk: Json, alg: Int): Result<Crypto.PublicKey, Text> {
 
 // ---------- DER, for RSA keys ----------
 
-/// An RSA public key as DER RSAPublicKey (RFC 8017 A.1.1), from its big-endian modulus and exponent.
-pub fn Crypto.rsaKey(n: Bytes, e: Bytes): Bytes {
-  Crypto.der(48, Bytes.concat(Crypto.derInteger(n), Crypto.derInteger(e)))
+// An RSA public key as DER RSAPublicKey (RFC 8017 A.1.1), from its big-endian modulus and exponent.
+fn Crypto.internal.rsaKey(n: Bytes, e: Bytes): Bytes {
+  Crypto.internal.der(48, Bytes.concat(Crypto.internal.derInteger(n), Crypto.internal.derInteger(e)))
 }
 
-/// A DER item: tag, length, contents.
-pub fn Crypto.der(tag: Int, contents: Bytes): Bytes {
+// A DER item: tag, length, contents.
+fn Crypto.internal.der(tag: Int, contents: Bytes): Bytes {
   let n = Bytes.size(contents);
   let len = if n < 128 { [n] } else if n < 256 { [129, n] } else if n < 65536 { [130, n / 256, n % 256] } else { [131, n / 65536, n / 256 % 256, n % 256] };
   Bytes.concat(Option.withDefault(Bytes.fromList(List.concat([tag], len)), Bytes.empty()), contents)
 }
 
-/// A non-negative DER INTEGER from big-endian bytes: no leading zero bytes, and a 0 in front of a
-/// first byte with its top bit set.
-pub fn Crypto.derInteger(b: Bytes): Bytes {
+// A non-negative DER INTEGER from big-endian bytes: no leading zero bytes, and a 0 in front of a
+// first byte with its top bit set.
+fn Crypto.internal.derInteger(b: Bytes): Bytes {
   let lead = Option.withDefault(List.findIndex(Bytes.toList(b), fn(x: Int) => x != 0), Bytes.size(b));
   let trimmed = Bytes.slice(b, lead, Bytes.size(b));
   let body = if Bytes.size(trimmed) == 0 || Bytes.byteAt(trimmed, 0) > 127 { Bytes.concat(Option.withDefault(Bytes.fromList([0]), Bytes.empty()), trimmed) } else { trimmed };
-  Crypto.der(2, body)
+  Crypto.internal.der(2, body)
 }
 
 test cryptoWorks {
@@ -276,7 +276,7 @@ test cryptoWorks {
     && Crypto.Digest.parse("sha256:BA78") == None && Crypto.Digest.parse("md5:00") == None && Crypto.Digest.parse("sha256:" ++ Crypto.Digest.hex(Crypto.sha512(abc))) == None
     && Crypto.sha3of256(abc) != Crypto.internal.digest("sha256", Crypto.Digest.bytes(Crypto.sha3of256(abc)))
     && Bytes.hex(Crypto.hmacSha256(Bytes.fromText("Jefe"), Bytes.fromText("what do ya want for nothing?"))) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-    && Bytes.hex(Crypto.derInteger(Option.withDefault(Bytes.fromList([0, 0, 128]), Bytes.empty()))) == "02020080"
+    && Bytes.hex(Crypto.internal.derInteger(Option.withDefault(Bytes.fromList([0, 0, 128]), Bytes.empty()))) == "02020080"
     && Crypto.schemeOfCose(0 - 49) == Some("mldsa65") && !Result.isOk(Crypto.publicKey("ed25519", abc))
 }
 

@@ -95,10 +95,12 @@ impl Resolver<'_> {
         let name = parts.join(".");
         let span = Span { start: path.first(), end: path.end };
         let values = Values::of(self.ctx);
-        let meant = match name.rsplit_once('.') {
+        // What std has goes by this name too.
+        let short = name.strip_prefix("std.").unwrap_or(&name);
+        let meant = match short.rsplit_once('.') {
             Some((module, last)) => names::meant(module, last, &values),
             // `size` may as well be a parameter that somebody forgot, where it isn't called.
-            None if called.is_some() || starts_upper(&name) => names::meant_alone(&name, &values),
+            None if called.is_some() || starts_upper(short) => names::meant_alone(short, &values),
             None => None,
         };
         let (mut help, mut notes, mut close) = (vec![], vec![], vec![]);
@@ -123,11 +125,11 @@ impl Resolver<'_> {
                     close.push(n);
                 }
                 // `shop.view`, where there is a `shopView`.
-                Some(Meant::NoneOf(module, inside)) => match values.all.iter().find(|n| same_letters(n, &name)) {
+                Some(Meant::NoneOf(module, inside)) => match values.all.iter().find(|n| same_letters(n, short)) {
                     Some(n) => help.push(similar(n, scope, span)),
                     None => notes.push(names::what_it_has(&module, &inside)),
                 },
-                None => (help, close) = self.like(path, &name, scope, &values, called.is_some()),
+                None => (help, close) = self.like(path, short, scope, &values, called.is_some()),
             }
         }
         help.extend(from_library(&name, values.all.iter()));
@@ -170,7 +172,7 @@ impl Resolver<'_> {
         }
         // `taks.title`, where `task` is a parameter: what comes first is the unknown name.
         let SExprKind::Path { parts } = &path.kind else { return (vec![], vec![]) };
-        let heads: Vec<String> = scope.iter().chain(values.all.iter().filter(|n| !n.contains('.'))).cloned().collect();
+        let heads: Vec<String> = scope.iter().chain(values.all.iter().filter(|n| !n.contains('.'))).filter(|n| **n != parts[0]).cloned().collect();
         match (suggest(&parts[0], &heads).first(), path.parts_at.first()) {
             (Some(n), Some(at)) if parts.len() > 1 => (vec![similar(n, scope, *at)], vec![n.clone()]),
             _ => (vec![], vec![]),

@@ -1205,20 +1205,13 @@ std Cbor.bytesAt : fn(Cbor.Value, Int) -> Option<Bytes>
 std Cbor.decode : fn(Bytes) -> Result<Cbor.Value, Text>
 std Cbor.decodePrefix : fn(Bytes) -> Result<Pair<Cbor.Value, Int>, Text>
 std Cbor.encode : fn(Cbor.Value) -> Bytes
-std Cbor.encodeHead : fn(Int, Int) -> Bytes
 std Cbor.get : fn(Cbor.Value, Cbor.Value) -> Option<Cbor.Value>
-std Cbor.head : fn(Bytes, Int) -> Result<Cbor.Head, Text>
 std Cbor.int : fn(Cbor.Value) -> Option<Int>
 std Cbor.intAt : fn(Cbor.Value, Int) -> Option<Int>
-std Cbor.ints : fn(List<Int>) -> Bytes
-std Cbor.item : fn(Bytes, Int, Int) -> Result<Cbor.Item, Text>
-std Cbor.items : fn(Bytes, Int, Int, Int) -> Result<Cbor.Items, Text>
-std Cbor.string : fn(Bytes, Cbor.Head) -> Result<Bytes, Text>
 std Cbor.text : fn(Cbor.Value) -> Option<Text>
 std Crypto.Digest.alg : fn(Crypto.Digest) -> Text
 std Crypto.Digest.bytes : fn(Crypto.Digest) -> Bytes
 std Crypto.Digest.hex : fn(Crypto.Digest) -> Text
-std Crypto.Digest.known : fn(Text, Bytes) -> Crypto.Digest
 std Crypto.Digest.matches : fn(Crypto.Digest, Bytes) -> Bool
 std Crypto.Digest.parse : fn(Text) -> Option<Crypto.Digest>
 std Crypto.Digest.text : fn(Crypto.Digest) -> Text
@@ -1230,14 +1223,11 @@ std Crypto.PublicKey.scheme : fn(Crypto.PublicKey) -> Text
 std Crypto.PublicKey.text : fn(Crypto.PublicKey) -> Text
 std Crypto.PublicKey.verify : fn(Crypto.PublicKey, Bytes, Bytes) -> Bool
 std Crypto.coseAlgOf : fn(Text) -> Option<Int>
-std Crypto.der : fn(Int, Bytes) -> Bytes
-std Crypto.derInteger : fn(Bytes) -> Bytes
 std Crypto.digest : fn(Text, Bytes) -> Option<Crypto.Digest>
 std Crypto.fromCoseKey : fn(Cbor.Value) -> Result<Crypto.PublicKey, Text>
 std Crypto.fromJwk : fn(Json, Int) -> Result<Crypto.PublicKey, Text>
 std Crypto.hmacSha256 : fn(Bytes, Bytes) -> Bytes
 std Crypto.publicKey : fn(Text, Bytes) -> Result<Crypto.PublicKey, Text>
-std Crypto.rsaKey : fn(Bytes, Bytes) -> Bytes
 std Crypto.schemeOfCose : fn(Int) -> Option<Text>
 std Crypto.sha256 : fn(Bytes) -> Crypto.Digest
 std Crypto.sha384 : fn(Bytes) -> Crypto.Digest
@@ -1267,7 +1257,6 @@ std DateTime.toLocalMs : fn(DateTime) -> Int
 std Dec.abs : fn(Dec) -> Dec
 std Dec.add : fn(Dec, Dec) -> Dec
 std Dec.ceil : fn(Dec) -> Dec
-std Dec.compare : fn(Dec, Dec) -> Ordering
 std Dec.div : fn(Dec, Dec, Int) -> Option<Dec>
 std Dec.divWith : fn(Dec, Dec, Int, Dec.Rounding) -> Option<Dec>
 std Dec.fixed : fn(Dec, Int) -> Text
@@ -1275,7 +1264,6 @@ std Dec.floor : fn(Dec) -> Dec
 std Dec.fromInt : fn(Int) -> Dec
 std Dec.fromJson : fn(Json) -> Option<Dec>
 std Dec.isZero : fn(Dec) -> Bool
-std Dec.lessThan : fn(Dec, Dec) -> Bool
 std Dec.max : fn(Dec, Dec) -> Dec
 std Dec.min : fn(Dec, Dec) -> Dec
 std Dec.mul : fn(Dec, Dec) -> Dec
@@ -1375,7 +1363,6 @@ std List.partition : <a, e> fn(List<a>, fn(a) -> Bool / {e}) -> Pair<List<a>, Li
 std List.repeat : <a> fn(a, Int) -> List<a>
 std List.sortBy : <a, k: Order> fn(List<a>, fn(a) -> k) -> List<a>
 std List.take : <a> fn(List<a>, Int) -> List<a>
-std List.unique : <a: Eq> fn(List<a>) -> List<a>
 std List.zip : <a, b> fn(List<a>, List<b>) -> List<Pair<a, b>>
 std Map.empty : <k, v> fn() -> Map<k, v>
 std Map.filter : <k, v, e> fn(Map<k, v>, fn(k, v) -> Bool / {e}) -> Map<k, v> / {e}
@@ -1444,7 +1431,6 @@ std Show.Zone : fn() -> Show<Zone>
 std Text.bytes : fn(Text) -> Bytes
 std Text.containsIgnoreCase : fn(Text, Text) -> Bool
 std Text.endsWith : fn(Text, Text) -> Bool
-std Text.graphemes : fn(Text) -> List<Text>
 std Text.indexOf : fn(Text, Text) -> Option<Int>
 std Text.isBlank : fn(Text) -> Bool
 std Text.isDigits : fn(Text) -> Bool
@@ -1507,8 +1493,6 @@ std Weekday.name : fn(Weekday) -> Text
 std Weekday.number : fn(Weekday) -> Int
 std Weekday.short : fn(Weekday) -> Text
 std Zone.abbrAt : fn(Zone, Instant) -> Text
-std Zone.changes : fn(Zone) -> List<Zone.Change>
-std Zone.first : fn(Zone) -> Zone.Period
 std Zone.fixed : fn(Text, Int) -> Zone
 std Zone.isDst : fn(Zone, Instant) -> Bool
 std Zone.make : fn(Text, Zone.Period, List<Zone.Change>, Text) -> Option<Zone>
@@ -1516,7 +1500,6 @@ std Zone.name : fn(Zone) -> Text
 std Zone.offsetAt : fn(Zone, Instant) -> Int
 std Zone.periodAt : fn(Zone, Instant) -> Zone.Period
 std Zone.posix : fn(Text, Text) -> Option<Zone>
-std Zone.rule : fn(Zone) -> Option<Zone.Rule>
 std Zone.utc : fn() -> Zone
 std opaque type Crypto.Digest #4f70f76b6a
 std opaque type Crypto.PublicKey #5d2f7d1508
@@ -1527,17 +1510,12 @@ std opaque type Instant #b39b03a4a4
 std opaque type Map #e563362f28
 std opaque type Set #009d1a0c1d
 std opaque type Zone #1f81834f66
-std type Cbor.Head = { arg: Int, major: Int, next: Int } #8ea18a9244
-std type Cbor.Item = { next: Int, value: Cbor.Value } #3d5d71f4bb
-std type Cbor.Items = { next: Int, values: List<Cbor.Value> } #29212c6efe
-std type Cbor.Value = | CInt(Int) | CBytes(Bytes) | CText(Text) | CArray(List<Cbor.Value>) | CMap(List<Pair<Cbor.Value, Cbor.Value>>) | CBool(Bool) | CNull #bf9c806c5f
+std type Cbor.Value = | CInt(Int) | CBytes(Bytes) | CText(Text) | CArray(List<Cbor.Value>) | CMap(List<Pair<Cbor.Value, Cbor.Value>>) | CTag(Int, Cbor.Value) | CBool(Bool) | CNull | CSimple(Int) | CFloat(Int) #27732d076c
 std type DateTime = { date: Date, hour: Int, minute: Int, ms: Int, second: Int } #225207e8f1
-std type Dec.Rounding = | HalfUp | HalfEven | Down | Floor | Ceiling #f975c0d47d
+std type Dec.Rounding = | HalfUp | HalfEven | HalfDown | Up | Down | Ceiling | Floor #4c9b8d4bfe
 std type Pair<a, b> = { first: a, second: b } #142e388ce1
 std type Url.Parts = { fragment: Text, host: Text, path: Text, port: Option<Int>, query: Text, scheme: Text, user: Text } #b0ea484f53
 std type Validate.Problem = { field: Text, message: Text } #878d04bf63
 std type Weekday = | Monday | Tuesday | Wednesday | Thursday | Friday | Saturday | Sunday #006e17ff18
 std type Zone.Change = { at: Instant, period: Zone.Period } #4e9bff0f07
 std type Zone.Period = { abbr: Text, dst: Bool, offset: Int } #139950703c
-std type Zone.Rule = { dst: Option<Zone.Period>, end: Zone.When, start: Zone.When, std: Zone.Period } #0c267d33b2
-std type Zone.When = { month: Int, seconds: Int, week: Int, weekday: Int } #06341aac5a

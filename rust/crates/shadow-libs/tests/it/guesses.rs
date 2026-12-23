@@ -58,9 +58,15 @@ const NAMES: &[Guess] = &[
     ("Int / {Log}", "console.log(t); 1", "it is called `Log.info` here", "Log.info(t); 1"),
     ("Int / {Clock}", "Date.now()", "it is called `Clock.now` here", "Clock.now()"),
     ("Unit / {Db}", "Table.set(users, t, u)", "it is called `Table.put` here", "Table.put(users, t, u)"),
+    // Names that std had before.
+    ("List<Int>", "List.unique(xs)", "it is called `List.dedup` here", "List.dedup(xs)"),
+    ("List<Text>", "std.Text.graphemes(t)", "it is called `Text.chars` here", "Text.chars(t)"),
+    ("Ordering", "Dec.compare(d, d)", "it is called `Order.compare` here", "Order.compare(d, d)"),
     // Slips.
     ("List<Text>", "Text.splt(t, \",\")", "a builtin with a similar name exists: `Text.split`", "Text.split(t, \",\")"),
     ("List<Int>", "List.fitler(xs, fn(x) => x > 1)", "with a similar name exists: `List.filter`", "List.filter(xs, fn(x) => x > 1)"),
+    ("List<Int>", "std.List.tkae(xs, 1)", "with a similar name exists: `List.take`", "List.take(xs, 1)"),
+    ("List<Int>", "std.Lsit.take(xs, 1)", "with a similar name exists: `List.take`", "List.take(xs, 1)"),
     ("Int", "twcie(n)", "a definition with a similar name exists: `twice`", "twice(n)"),
     ("Int", "cart.total(c)", "it is called `Cart.total` here", "Cart.total(c)"),
     ("Html", "shop.view()", "a definition with a similar name exists: `shopView`", "shopView()"),
@@ -78,6 +84,7 @@ const WORDS: &[Guess] = &[
     ("Int", "panic(\"no\")", "a function that can fail gives a `Result<Int, Text>`", ""),
     ("Response", "Http.post(\"https://example.com\", \"a\")", "declare `origin Api = \"https://api.example.com\"`, then call `Http.send(", ""),
     ("Bool", "Text.isEmpty(t)", "`t == \"\"`", ""),
+    ("Bool", "std.Dec.lessThan(d, d)", "`a < b` says whether `a` is less", ""),
     ("List<Int>", "List.compact([o])", "`List.filterMap(xs, fn(x) => x)`", ""),
     ("Int", "len(t)", "`List.length(xs)`, or `Text.length(t)`", ""),
     ("Int", "max(n, 2)", "write the one that is meant in full: `Dec.max`, `Int.max`, `List.max`", ""),
@@ -419,7 +426,7 @@ async fn the_tables_of_other_names_fit_the_names_here() {
     let is_std_type = |n: &str| names.get(&format!("std.{n}")).is_some_and(|h| cb.is_type_hash(h));
     let is_type = |n: &str| n == "Never" || is_builtin_type(n) || is_builtin_typedef(n) || is_std_type(n);
     let ours = names.keys().map(|n| n.strip_prefix("std.").unwrap_or(n).to_string()).filter(|n| !is_type(n));
-    let functions: BTreeSet<String> = ours.chain(function_names().chain(["Ok", "Err", "Some", "Fail.fail"]).map(String::from)).collect();
+    let functions: BTreeSet<String> = ours.chain(function_names().chain(["Ok", "Err", "Some", "Fail.fail", "Order.compare"]).map(String::from)).collect();
     let is_module = |n: &str| functions.iter().any(|f| f.strip_prefix(n).is_some_and(|rest| rest.starts_with('.')));
     let code = regex::Regex::new(r"\b[A-Z][A-Za-z]*\.[a-z][A-Za-z]*").unwrap();
     let (mut wrong, mut seen) = (vec![], BTreeSet::new());

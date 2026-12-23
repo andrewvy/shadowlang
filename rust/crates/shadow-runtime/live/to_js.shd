@@ -85,7 +85,7 @@ fn next(s: Scope): Text / {Fail<Text>} { Text.join(locals(s, 1), "") }
 fn around(e: Json, binders: Int, s: Scope): List<Text> {
   let n = List.length(s.names);
   let read = std.List.filterMap(std.List.indexed(s.names), fn(p: std.Pair<Int, Local>) => if p.second.js != "" && uses(e, binders + n - 1 - p.first) > 0 { Some(p.second.js) } else { None });
-  std.List.unique(std.List.flatMap(read, words))
+  List.dedup(std.List.flatMap(read, words))
 }
 
 /// The words of some JavaScript.
@@ -873,7 +873,7 @@ fn reach(defs: Map<Text, Text>, seen: Found, hash: Text): Found / {Fail<Text>} {
     let core = match std.Map.get(defs, hash) { Some(d) => match Json.parse(d) { Some(j) => j, None => Fail.fail("not a core: " ++ hash) }, None => Fail.fail("not there: " ++ hash) };
     if word(core, "kind") == "fn" { () } else { Fail.fail(word(core, "kind") ++ " does not run in the browser") };
     let used = refs(get(core, "body"), hash);
-    List.fold(std.List.unique(used), Found { fns: std.Map.insert(seen.fns, hash, core), refs: List.concat(seen.refs, used) }, fn(f: Found, h: Text) => reach(defs, f, h))
+    List.fold(List.dedup(used), Found { fns: std.Map.insert(seen.fns, hash, core), refs: List.concat(seen.refs, used) }, fn(f: Found, h: Text) => reach(defs, f, h))
   }
 }
 
@@ -984,7 +984,7 @@ fn write(hand: List<Piece>, hashes: List<Text>, world: World, todo: List<Int>, d
         },
       };
       let more = marks(js);
-      write(hand, hashes, world, List.concat(std.List.drop(todo, 1), std.List.unique(more)), Written { js: std.Map.insert(done.js, i, js), used: List.concat(done.used, more) })
+      write(hand, hashes, world, List.concat(std.List.drop(todo, 1), List.dedup(more)), Written { js: std.Map.insert(done.js, i, js), used: List.concat(done.used, more) })
     },
   }
 }
