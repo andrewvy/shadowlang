@@ -128,12 +128,13 @@ pub fn pg.errorText(body: Bytes): Text {
 
 // ---------- connecting ----------
 
-// Open a connection and sign in. The origin is the one the runtime made from --db.
+// Open a connection and sign in. The origin is the one the runtime made from --db. Text goes both
+// ways as UTF-8, even if the database or the user is set to another encoding.
 pub fn pg.connect(o: Origin, s: pg.Settings): Result<pg.Conn, Text> / {Net, Random} {
   let sock = Net.connect(o)?;
   let c = pg.Conn { socket: sock, buf: pg.empty(), tls: false, oneMoment: false };
   let c = pg.startTls(c, s.tls)?;
-  let body = Bytes.join([pg.i32(196608), pg.cstr("user"), pg.cstr(s.user), pg.cstr("database"), pg.cstr(s.database), pg.cstr("application_name"), pg.cstr("shadowlang"), pg.zero()]);
+  let body = Bytes.join([pg.i32(196608), pg.cstr("user"), pg.cstr(s.user), pg.cstr("database"), pg.cstr(s.database), pg.cstr("application_name"), pg.cstr("shadowlang"), pg.cstr("client_encoding"), pg.cstr("UTF8"), pg.zero()]);
   pg.send(c, Bytes.join([pg.i32(4 + Bytes.size(body)), body]))?;
   let c = pg.signIn(c, s)?;
   let r = pg.query(c, "SHOW default_transaction_isolation", [])?;
@@ -436,8 +437,10 @@ pub fn pg.row(b: Bytes, at: Int, columns: List<pg.Column>, out: List<pg.V>): Lis
 
 // ---------- values ----------
 
-// A value as the driver gives it: by its column's type, or as the text the server sent.
-pub type pg.V = VNull | VInt(Int) | VText(Text) | VBool(Bool) | VBytes(Bytes)
+// A value as the driver gives it: by its column's type, or as the text the server sent. Bytes are
+// sent as VBytes and come back as VBytea, the text that the server writes them as: to read a few MB
+// of it here, digit by digit, would take more steps than a call has.
+pub type pg.V = VNull | VInt(Int) | VText(Text) | VBool(Bool) | VBytes(Bytes) | VBytea(Text)
 
 pub fn pg.value(oid: Int, t: Text): pg.V {
   match oid {
@@ -446,7 +449,7 @@ pub fn pg.value(oid: Int, t: Text): pg.V {
     21 => pg.whole(t),
     23 => pg.whole(t),
     16 => VBool(t == "t"),
-    17 => VBytes(pg.unhex(t)),
+    17 => VBytea(t),
     _ => VText(t),
   }
 }
@@ -456,22 +459,6 @@ pub fn pg.whole(t: Text): pg.V {
     Some(n) => VInt(n),
     None => VText(t),
   }
-}
-
-pub fn pg.nibble(c: Int): Int {
-  if c >= 97 { c - 87 } else { if c >= 65 { c - 55 } else { c - 48 } }
-}
-
-// bytea in Postgres's hex output: `\x` and two hex digits a byte.
-pub fn pg.unhex(t: Text): Bytes {
-  let b = Bytes.fromText(t);
-  let n = (Bytes.size(b) - 2) / 2;
-  let digits = List.map(List.range(0, n), fn(i) => {
-    let hi = Option.withDefault(Bytes.get(b, 2 + 2 * i), 48);
-    let lo = Option.withDefault(Bytes.get(b, 3 + 2 * i), 48);
-    pg.nibble(hi) * 16 + pg.nibble(lo)
-  });
-  Option.withDefault(Bytes.fromList(digits), pg.empty())
 }
 
 // ---------- the connection ----------

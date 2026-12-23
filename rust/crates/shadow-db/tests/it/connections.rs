@@ -327,6 +327,39 @@ fn a_read_whose_connection_is_gone() {
     assert_eq!(get(), Some(2));
 }
 
+/// What a row holds comes back, a lot of it too, however the database is set to write bytes and to
+/// take text. And others find the same text there.
+#[test]
+fn what_a_row_holds_whatever_the_settings() {
+    let Some(url) = common::postgres_url() else { return common::skipped() };
+    let name = url.rsplit('/').next().and_then(|n| n.split('?').next()).unwrap();
+    let app = r#"
+type Blob = { data: Bytes, text: Text }
+table blobs: Table<Text, Blob>
+
+fn put(k: Text, data: Bytes, text: Text): Unit / {Db} { Table.put(blobs, k, Blob { data, text }) }
+fn same(k: Text, data: Bytes, text: Text): Bool / {Db} { Table.get(blobs, k) == Some(Blob { data, text }) }
+fn count(): Int / {Db} { List.length(Table.rows(blobs)) }
+"#;
+    let all: Vec<u8> = (0..=255).collect();
+    let rows = [("all", all, "ÉCOLE \\ '😀'"), ("none", vec![], ""), ("like hex", br"\x41\\101".to_vec(), r"\x41"), ("big", vec![b'\\'; 3 << 20], "")];
+    for set in ["bytea_output = 'hex'", "bytea_output = 'escape'", "client_encoding = 'LATIN1'"] {
+        let admin = open_database(&url, &DRIVERS, None, None).unwrap();
+        admin.connect().unwrap().inspect(&format!("ALTER DATABASE {name} SET {set}")).unwrap();
+        let fx = setup_on(url.clone(), None, app, false);
+        let ns = ns(&fx.defs);
+        for f in ["put", "same"] {
+            for (k, data, text) in &rows {
+                let did = fx.call(&ns[f], vec![t(k), Value::Bytes(Arc::new(data.clone())), t(text)]);
+                assert!(f == "put" || did.truthy(), "{set}: {k}");
+            }
+        }
+        assert_eq!(fx.call(&ns["count"], vec![]).as_int(), Some(4), "{set}");
+        let letters = fx.peek().inspect("SELECT length(text) AS n FROM blobs WHERE key = 'all'").unwrap();
+        assert_eq!(letters[0]["n"], SqlValue::Int(11), "{set}");
+    }
+}
+
 /// Ends the connections of others to this database, and waits until they are gone.
 const END_ALL: &str = "SELECT pg_terminate_backend(pid, 5000) AS gone FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()";
 

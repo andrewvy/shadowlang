@@ -2868,6 +2868,7 @@ dependencies = [
 name = "shadow-db-postgres"
 version = "0.3.0"
 dependencies = [
+ "hex",
  "rand 0.8.8",
  "shadow-codebase",
  "shadow-db",
