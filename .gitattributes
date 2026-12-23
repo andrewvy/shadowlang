@@ -1,2 +1,5 @@
 * text=auto eol=lf
 *.cmd text eol=crlf
+# Made from rust/crates/shadow-runtime/live (tests/it/live_script.rs in shadow-libs writes and checks them).
+rust/crates/shadow-runtime/data/live.js linguist-generated
+rust/crates/shadow-runtime/data/island.json linguist-generated
