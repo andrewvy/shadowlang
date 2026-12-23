@@ -1351,6 +1351,8 @@ Table operations use the `Db` effect, so the same grants apply. `Table.get`, `pu
 - `Table.insert` only creates. If two requests insert the same key at the same moment, exactly one gets `true`.
 - `Table.update` and `Table.swap` only write if the row is still what they read, so concurrent updates never lose a write. A counter bumped by 20 requests at once ends at 20.
 
+Give tables, and the fields of a row, names that differ in more than their case. `user` and `User` are one table to SQLite, so `promote` refuses a version that has both.
+
 **Some of the rows.** `todos.open` loads the whole table and keeps some of it. That is fine for a few hundred rows. For more, have the database look: with the library `shadowlang/db` you write a query, and only the rows that it finds are loaded.
 
 ```sh
