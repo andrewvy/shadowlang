@@ -238,6 +238,8 @@ Same code, same hash, nothing to do. That stays true if you reformat the file, a
 
 Alone, `shadow save` is for all `.shd` files of the project, the same that `shadow dev` follows. They are saved as one change, so they may use each other, and if one has an error, nothing is saved. `shadow save app.shd` saves only that file.
 
+What you take out of a file stays on `main`, and `shadow save` names it. `shadow delete greet` removes it there. For a file that you deleted, `shadow delete old.shd` removes all that it had.
+
 ### Serving a version
 
 `shadow dev` is for you. Other people get a version that you picked, which an environment points at. Point `dev` at what `main` has now, and run its server:
@@ -3378,7 +3380,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | What others changed | stays when you save; `shadow pull` brings it into your files, with what is new on the branch (`--all`: with everything that no file has), `shadow pull file.shd` only into one; `shadow save file.shd --replace` when the file has both changes; in a folder without code, `shadow pull` writes all of the project's |
 | Warnings and fixes | `shadow fix file.shd [--maybe] [--dry-run]`, `shadow lint [file]`, `shadow lint list`, `shadow lint set <lint> allow/warn/deny`, `-A/-W/-D <lint>` |
 | Explain | `shadow explain S0302`, `shadow explain unused_effect` |
-| Rename / delete | `shadow rename old new` (or `shadow rename '#hash' Name` to name an old version), `shadow delete name` |
+| Rename / delete | `shadow rename old new` (or `shadow rename '#hash' Name` to name an old version), `shadow delete name`, `shadow delete old.shd` for all that a file had which is gone |
 | Look around | `shadow ls` (once there are many, only their names; `shadow ls <text>` says what those with the text in their name or type are, `--long` what all are), `shadow find ': Text -> Int'` (by type, or by effect: `'!Net'`), `shadow view name`, `shadow callers name`, `shadow deps name`, `shadow pack name` |
 | Run and test | `shadow run name args...`, `shadow test`, `shadow test name` (the tests that use `name`) |
 | Doing things at once | `Task.both(f, g)`, `Task.all(fs)`, `Task.map(xs, f)` (8 at a time), `Task.mapUpTo(xs, limit, f)`, `Task.race(fs)`, `Task.timeout(ms, f)` (an `Option`, adds `Clock`), `Table.getMany(t, keys)`, `Sub.task(key, work, done)` in live views |

@@ -32,14 +32,14 @@ pub(super) struct News {
 }
 
 /// A version of a branch, and the keys of what it is made of.
-struct Version {
+pub(super) struct Version {
     ns: NsMap,
     map: DocMap,
-    keys: HashSet<String>,
+    pub(super) keys: HashSet<String>,
 }
 
 impl Version {
-    async fn read(cb: &mut Codebase, at: &At) -> Result<Version> {
+    pub(super) async fn read(cb: &mut Codebase, at: &At) -> Result<Version> {
         // The one before its first change has nothing.
         let ns = if at.ns.is_empty() { NsMap::new() } else { cb.get_ns(&at.ns).await? };
         let map = if at.docs.is_empty() { DocMap::default() } else { cb.get_doc_map(&at.docs).await? };

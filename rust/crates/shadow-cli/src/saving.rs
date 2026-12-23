@@ -3,9 +3,11 @@
 //! brings that into the files.
 
 use crate::clone::{Made, has_another, has_no_code, in_the_way, left_out, says as wrote_says, stayed, write_branch};
+use crate::flags::quoted;
 use crate::workspace::{R, Workspace, env_var, err, err_help};
 use crate::{Args, asset_files, close_matches, label, out, read_source};
 use serde_json::{Value, json};
+use shadow_codebase::EditRequest;
 use shadow_codebase::docs::README;
 use shadow_core::text::counted as count;
 use shadow_deploy::look::{Look, fit, table};
@@ -22,6 +24,8 @@ use std::path::{Path, PathBuf};
 const LOOKED_AT: usize = 2000;
 /// Its folders that are looked into, at most: a project can be made in a home folder by mistake.
 const LOOKED_INTO: usize = 20_000;
+/// Names in a command that is there to be copied, at most.
+const NAMED: usize = 30;
 
 /// What is noted about this project's files. The branches of another store are other ones.
 pub fn notes(ws: &Workspace) -> Notes {
@@ -51,7 +55,14 @@ pub fn from_here(full: &Path) -> String {
 
 /// A file as the project calls it, whatever folder it is named from.
 pub fn path_of(ws: &Workspace, file: &str) -> String {
-    let full = std::fs::canonicalize(file).unwrap_or_else(|_| PathBuf::from(file));
+    let file = Path::new(file);
+    // One that is gone is where it would be in the nearest folder that is there.
+    let full = file.ancestors().find_map(|there| {
+        let rest = file.strip_prefix(there).ok()?;
+        let there = std::fs::canonicalize(if there.as_os_str().is_empty() { Path::new(".") } else { there }).ok()?;
+        Some(if rest.as_os_str().is_empty() { there } else { there.join(rest) })
+    });
+    let full = full.unwrap_or_else(|| file.into());
     let inside = full.strip_prefix(project(ws)).unwrap_or(&full);
     inside.to_string_lossy().replace('\\', "/")
 }
@@ -169,7 +180,44 @@ pub async fn save(ws: &mut Workspace, files: &[Source], o: &Options<'_>) -> R<Ou
         names.retain(|n| !moved.contains(n));
     }
     done.gone.retain(|(_, names)| !names.is_empty());
+    for (path, names) in &mut done.away {
+        let moved = defined_beside(&project, path, names);
+        names.retain(|n| !moved.contains(n));
+        *path = from_here(&project.join(&*path));
+    }
+    done.away.retain(|(_, names)| !names.is_empty());
     Ok(done)
+}
+
+/// The edit that `shadow delete` makes: names, and what files had that are gone. A `doc` page and
+/// a guide go by the names that a save has for them.
+pub async fn to_delete(ws: &mut Workspace, named: &[String], branch: &str) -> R<EditRequest> {
+    let mut these: Vec<String> = vec![];
+    for name in named {
+        let is_file = name.contains(['/', '\\']) || [".shd", ".md"].iter().any(|end| name.to_lowercase().ends_with(end));
+        if !is_file || is_name(ws, name, branch).await? {
+            these.push(name.clone());
+            continue;
+        }
+        let (notes, path) = (notes(ws), path_of(ws, name));
+        let Some(mut left) = saved::left_of(&mut ws.envs.cb, &notes, &path, branch).await? else {
+            if Path::new(name).exists() {
+                let help = format!("`shadow delete {}` takes what it had off {branch} once the file is gone", quoted(name));
+                return Err(err_help("usage", format!("{name} is still there"), "S0801", &[&help]));
+            }
+            return Err(err_help("missing", format!("{name} was never saved to {branch} here"), "S0504", &["`shadow ls` lists the names that can be deleted"]));
+        };
+        let moved = defined_beside(&project(ws), &path, &left);
+        left.retain(|n| !moved.contains(n) && !these.contains(n));
+        these.extend(left);
+    }
+    Ok(saved::without(&these))
+}
+
+/// Whether a branch calls something so: `app.shd` is a name like any other.
+async fn is_name(ws: &mut Workspace, name: &str, branch: &str) -> R<bool> {
+    let ns = ws.envs.cb.ns_hash_of(branch).await?;
+    Ok(ws.envs.cb.get_ns(&ns).await?.contains_key(name))
 }
 
 /// The `.shd` files in the folder of a project, but not those of another project inside it.
@@ -210,12 +258,26 @@ pub fn beside_it(look: &Look, branch: &str, files: &[Source], done: &Outcome) ->
         lines.extend(done.back.iter().map(|how| look.dim(&format!("    {how} goes back to what the {file} {has}"))));
     }
     lines.extend(replacing(look, branch, &done.replaced).into_iter().map(note));
+    let few = |all: &[&String]| {
+        let shown: Vec<String> = all.iter().take(NAMED).map(|n| quoted(n)).collect();
+        shown.join(" ") + if all.len() > NAMED { " .." } else { "" }
+    };
+    let are = |n: usize| if n == 1 { ("is", "it") } else { ("are", "them") };
     for (i, gone) in &done.gone {
-        let names = look.names(gone, 40);
-        let (are, them) = if gone.len() == 1 { ("is", "it") } else { ("are", "them") };
-        lines.push(note(format!("{names} {are} no longer in {}, and still on {branch}", files[*i].file)));
-        let all = if gone.len() < 9 { gone.join(" ") } else { format!("{} ..", gone[0]) };
-        lines.push(look.dim(&format!("    shadow delete {all}{} removes {them}", on(branch))));
+        let (file, (are, them)) = (&files[*i].file, are(gone.len()));
+        let names = look.names(gone, " are no longer in , and still on ".len() + file.len() + branch.len() + 4);
+        lines.push(note(format!("{names} {are} no longer in {file}, and still on {branch}")));
+        lines.push(look.dim(&format!("    shadow delete {}{} removes {them}", few(&gone.iter().collect::<Vec<_>>()), on(branch))));
+    }
+    if !done.away.is_empty() {
+        let away: Vec<&String> = done.away.iter().map(|(file, _)| file).collect();
+        let had: Vec<String> = done.away.iter().flat_map(|(_, names)| names.clone()).collect();
+        let (gone, (are, them)) = (are(away.len()).0, are(had.len()));
+        let gone = format!("{} {gone} gone, and ", fit(&away.iter().map(|f| f.to_string()).collect::<Vec<_>>(), 40));
+        let names = look.names(&had, gone.len() + branch.len() + 20);
+        lines.push(note(format!("{gone}{names} {are} still on {branch}")));
+        let on = on(branch);
+        lines.push(look.dim(&format!("    shadow delete {}{on} removes {them}, shadow pull --all{on} brings {them} back", few(&away))));
     }
     lines
 }
@@ -223,7 +285,8 @@ pub fn beside_it(look: &Look, branch: &str, files: &[Source], done: &Outcome) ->
 /// The same for programs, in the fields of the edit.
 pub fn add_json(data: &mut Value, files: &[Source], done: &Outcome) {
     let changes = |c: &[Change]| Value::Array(c.iter().map(Change::to_json).collect());
-    let gone = done.gone.iter().flat_map(|(i, names)| names.iter().map(|n| json!({ "name": n, "file": files[*i].file })));
+    let gone = done.gone.iter().map(|(i, names)| (&files[*i].file, names)).chain(done.away.iter().map(|(file, names)| (file, names)));
+    let gone = gone.flat_map(|(file, names)| names.iter().map(move |n| json!({ "name": n, "file": file })));
     for (key, value) in [("left", changes(&done.left)), ("replaced", changes(&done.replaced)), ("gone", gone.collect())] {
         if value.as_array().is_some_and(|a| !a.is_empty()) {
             data[key] = value;

@@ -1769,7 +1769,7 @@ impl Codebase {
             // Whatever uses an impl for an earlier version of its type was left behind with it.
             let old = |n: &String, h: &String| gone.contains_key(n) && self.term(h).is_some_and(|d| self.outdated(&ns, &refs, n, &d).is_some());
             let deleted: IndexMap<&String, &String> = deleted.iter().filter(|(n, h)| !old(n, h)).collect();
-            let mut users: Vec<String> = vec![];
+            let mut users: Vec<(String, String)> = vec![];
             let mut why: Option<String> = None;
             for (n, h) in &ns {
                 if self.is_pinned(&ns, n) {
@@ -1787,7 +1787,7 @@ impl Codebase {
                     let gone = |w: &&Option<String>| w.as_ref().filter(|_| !by_hash).map_or(!live.contains(&x), |w| names.contains(&w));
                     let Some(called) = calls(n, &x).iter().find(gone).cloned() else { continue };
                     let name = called.as_ref().filter(|w| names.contains(w)).unwrap_or(names[0]);
-                    users.push(format!("{n} uses `{name}`"));
+                    users.push((n.clone(), name.to_string()));
                     // It was checked without the impl.
                     if let Some(t) = todos.iter().find(|t| why.is_none() && t.name == *n && self.kind_of(&x) == Some(Kind::Impl)) {
                         why = Some(format!("`{n}` doesn't check without `{name}`: {}", t.error));
@@ -1795,12 +1795,7 @@ impl Codebase {
                 }
             }
             if !users.is_empty() {
-                return Err(err_with(
-                    "dangling",
-                    format!("cannot delete: still referenced ({}). Replace or delete the dependents in the same patch.", users.join("; ")),
-                    obj(&[("dependents", json!(users))]),
-                    DiagParts::default().notes(why.into_iter().collect()),
-                ));
+                return Err(still_used(&users, &req.deletes, why));
             }
         }
         // Code that uses something a library no longer exports: removing the library is refused,
@@ -2721,6 +2716,31 @@ impl Codebase {
             .await?;
         Ok((changed, now.hash()))
     }
+}
+
+/// Why nothing was deleted: `users` still use some of these, each with what it uses.
+fn still_used(users: &[(String, String)], deletes: &[String], why: Option<String>) -> Box<ShadowError> {
+    const SHOWN: usize = 12;
+    const IN_A_COMMAND: usize = 8;
+    let used: IndexSet<&String> = users.iter().map(|(_, name)| name).collect();
+    let by: IndexSet<&String> = users.iter().map(|(user, _)| user).collect();
+    let says = match used.len() {
+        1 => format!("`{}` is", used[0]),
+        2..=3 => format!("{} are", used.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ")),
+        n => format!("{n} of these are"),
+    };
+    let all: Vec<String> = users.iter().map(|(user, name)| format!("{user} uses `{name}`")).collect();
+    let mut notes: Vec<String> = all.iter().take(SHOWN).cloned().collect();
+    notes.extend((all.len() > SHOWN).then(|| format!("and {} more", counted(all.len() - SHOWN, "use"))));
+    notes.extend(why);
+    let (these, them) = if by.len() == 1 { (format!("`{}`", by[0]), "it") } else { ("these".into(), "them") };
+    let with: Vec<&str> = deletes.iter().chain(by).map(String::as_str).collect();
+    // A name with anything else in it could mean something to a shell.
+    let plain = with.iter().all(|n| n.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '_')));
+    let how = if plain && with.len() <= IN_A_COMMAND { format!(": `shadow delete {}`", with.join(" ")) } else { String::new() };
+    let help = format!("change {these} first, or delete {them} at the same time{how}");
+    let parts = DiagParts::default().notes(notes).help(vec![Help::msg(help)]);
+    err_with("dangling", format!("{says} still used, so nothing was deleted"), obj(&[("dependents", json!(all))]), parts)
 }
 
 /// `stale_docs` warnings for definitions that changed while their docs did not.

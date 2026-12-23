@@ -129,7 +129,7 @@ async fn an_impl_that_nothing_replaces_cannot_be_deleted() {
     for (name, user) in [("Show.money.Money", "shown"), ("Encode.money.Money", "written")] {
         let req = EditRequest { deletes: vec![name.into()], author: "a".into(), intent: "x".into(), ..Default::default() };
         let e = cb.edit("main", &req).await.map(|_| ()).unwrap_err().to_json().to_string();
-        assert!(e.contains(&format!("cannot delete: still referenced ({user} uses `{name}`)")) && e.contains("`money.Money` is opaque"), "{e}");
+        assert!(e.contains(&format!("{user} uses `{name}`")) && e.contains("so nothing was deleted") && e.contains("`money.Money` is opaque"), "{e}");
     }
     assert_eq!(ns(&mut cb).await, before);
     // Both go with the code.

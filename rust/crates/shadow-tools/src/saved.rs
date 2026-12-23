@@ -12,6 +12,7 @@
 
 mod change;
 mod compare;
+mod gone;
 mod layout;
 mod made;
 mod news;
@@ -22,6 +23,7 @@ mod pulled;
 mod whole;
 
 pub use change::{Became, Change, grouped, newer, older, on, pulls, replacing, who_has};
+pub use gone::{left_of, without};
 pub use made::Edit;
 pub use notes::Notes;
 pub use placed::by_file;
@@ -31,6 +33,7 @@ pub use whole::{Whole, Written, whole};
 use crate::nav::Result;
 use change::{files_of, going_back, list, saves};
 use compare::{Beside, Side, Verdict, beside, now};
+use gone::remember;
 use indexmap::IndexMap;
 use notes::{At, Saved};
 use parts::{Part, blank, name_span};
@@ -107,8 +110,12 @@ pub struct Outcome {
     /// What somebody else changed last and a file replaced that was never saved here before, so
     /// that nothing tells whether it has that change.
     pub replaced: Vec<Change>,
-    /// What each file, by its place among them, had once and has no more. The branch still does.
+    /// What each file, by its place among them, had once and has no more. The branch still does,
+    /// and no other file. It is told once.
     pub gone: Vec<(usize, Vec<String>)>,
+    /// The same for files that are gone themselves, by their paths, if these are all of the
+    /// project.
+    pub away: Vec<(String, Vec<String>)>,
 }
 
 /// A file that is saved, and what becomes of its parts.
@@ -162,9 +169,9 @@ pub async fn save(envs: &mut Environments, notes: &Notes, files: &[File<'_>], o:
         match done {
             Ok(edit) => {
                 notes.begin(o.branch, &now.unwrap_or_default());
-                let gone = remember(&mut envs.cb, notes, files, &all, &edit, o.branch).await;
+                let (gone, away) = remember(&mut envs.cb, notes, files, &all, &edit, o).await;
                 let back = going_back(&saves(&files_of(&left), o.branch), o.author, asked, &left);
-                return Ok(Outcome { edit, left, back, replaced: all.into_iter().flat_map(|f| f.replaced).collect(), gone });
+                return Ok(Outcome { edit, left, back, replaced: all.into_iter().flat_map(|f| f.replaced).collect(), gone, away });
             }
             // Somebody saved in between.
             Err(e) if e.code == "stale" && tries < 3 => {}
@@ -358,52 +365,6 @@ fn refusal(files: &[File<'_>], all: &[Sorted], now: &At, me: &Look, o: &Options<
         e.help.push(Help::msg(format!("to go back to what the {file} {has}, `{again} --replace`")));
     }
     Box::new(e)
-}
-
-/// Note what the files say now that this edit is on the branch. Returns what they have no more,
-/// though the branch does.
-async fn remember(cb: &mut Codebase, notes: &Notes, files: &[File<'_>], all: &[Sorted], edit: &EditResult, branch: &str) -> Vec<(usize, Vec<String>)> {
-    let at = At { ns: edit.result.clone(), docs: edit.doc_map.clone() };
-    let mut new = vec![];
-    for (i, f) in all.iter().enumerate() {
-        let Some(said) = f.said.clone() else { continue };
-        let stays = f.stayed.iter().filter(|(name, ..)| edit.todos.iter().any(|t| t.name == *name)).map(|(_, key, at)| (key, at));
-        let behind = f.left.iter().map(|(c, at)| (&c.name, at)).chain(stays).map(|(key, at)| (key.clone(), at.clone()));
-        let note = Saved { at: at.clone(), said, behind: behind.collect(), ..Default::default() };
-        notes.keep(files[i].path, branch, note.clone());
-        new.push((i, note));
-    }
-    // What moved from one of them to another is not gone, and by now the notes say so.
-    let mut gone = vec![];
-    for (i, mut note) in new {
-        let Some(old) = &all[i].saved else { continue };
-        let newly = went(cb, notes, files[i].path, branch, old, &mut note).await;
-        if !note.gone.is_empty() {
-            notes.keep(files[i].path, branch, note);
-        }
-        if !newly.is_empty() {
-            gone.push((i, newly));
-        }
-    }
-    gone
-}
-
-/// Note what a file has no more, though the branch does. Returns what it lost since the last time.
-async fn went(cb: &mut Codebase, notes: &Notes, path: &str, branch: &str, old: &Saved, new: &mut Saved) -> Vec<String> {
-    let known = |name: &String| Some((name.clone(), old.gone.get(name).or_else(|| Some(old.of(name)?.1))?.clone()));
-    let mut gone: IndexMap<String, At> = old.gone.keys().chain(old.said.keys()).filter(|n| !new.said.contains_key(*n)).filter_map(known).collect();
-    if gone.is_empty() {
-        return vec![];
-    }
-    let Ok(ns) = cb.get_ns(&new.at.ns).await else { return vec![] };
-    let others = notes.others(path, branch);
-    gone.retain(|name, _| ns.contains_key(name) && !others.iter().any(|o| o.said.contains_key(name)));
-    new.gone = gone;
-    let newly: Vec<String> = new.gone.keys().filter(|n| !old.gone.contains_key(*n)).cloned().collect();
-    // One that has the rest as it was lost them. One with something else in it was only ever a
-    // place to write a change down.
-    let kept: Vec<bool> = old.said.iter().filter_map(|(n, said)| Some(new.said.get(n)? == said)).collect();
-    if kept.contains(&true) || kept.len() > newly.len() { newly } else { vec![] }
 }
 
 fn indent(text: &str) -> String {

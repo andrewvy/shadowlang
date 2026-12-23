@@ -280,7 +280,12 @@ fn other(a: Key): Key { a }";
     let mut cb = codebase(&[types, code]).await;
     let req = EditRequest { deletes: vec!["Eq.Token".into()], author: "agent:a".into(), intent: "x".into(), ..Default::default() };
     let e = cb.edit("main", &req).await.map(|_| ()).map_err(|e| e.to_json().to_string()).unwrap_err();
-    assert!(e.contains("cannot delete: still referenced (tokens uses `Eq.Token`)") && e.contains("`tokens` doesn't check without `Eq.Token`"), "{e}");
+    assert!(
+        e.contains("`Eq.Token` is still used, so nothing was deleted")
+            && e.contains("tokens uses `Eq.Token`")
+            && e.contains("`tokens` doesn't check without `Eq.Token`"),
+        "{e}"
+    );
 }
 
 /// Code comes to the same whether the impl of a type was written before it, after it or on
