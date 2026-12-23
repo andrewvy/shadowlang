@@ -113,26 +113,25 @@ async fn a_type_is_no_second_name_for_another() {
     let mut cb = codebase(APP).await;
     let was = ns(&mut cb).await;
     let fixes = [
-        ("type UserId = Text", Some("type UserId = UserId(Text)")),
-        ("type shop.UserId = Text", Some("type shop.UserId = UserId(Text)")),
-        ("type Look = Shape", Some("type Look = Look(Shape)")),
-        ("type Page = Html", Some("type Page = Page(Html)")),
-        ("type Box<a> = a", Some("type Box<a> = Box(a)")),
-        ("type Nobody = Never", Some("type Nobody = Nobody(Never)")),
+        ("type UserId = Text", "type UserId = UserId(Text)"),
+        ("type shop.UserId = Text", "type shop.UserId = UserId(Text)"),
+        ("type Look = Shape", "type Look = Look(Shape)"),
+        ("type Page = Html", "type Page = Page(Html)"),
+        ("type Box<a> = a", "type Box<a> = Box(a)"),
+        ("type Nobody = Never", "type Nobody = Nobody(Never)"),
         // Both in one file, whichever comes first.
-        ("type Mail = Email\ntype Email = { to: Text }", Some("type Mail = Mail(Email)\ntype Email = { to: Text }")),
-        ("type Found = Option", None),
-        ("type Both = Pair", None),
+        ("type Mail = Email\ntype Email = { to: Text }", "type Mail = Mail(Email)\ntype Email = { to: Text }"),
     ];
     for (src, fixed) in fixes {
         let Err(e) = edit(&mut cb, "main", src).await else { panic!("{src}") };
         let d = to_diag(&e.to_json());
         assert_eq!((&d["id"], &d["message"]), (&"S0102".into(), &"a type has no second name".into()), "{d}");
-        assert_eq!(d["help"][1]["edits"].as_array().map(|edits| apply_edits(src, edits)).as_deref(), fixed, "{d}");
+        assert_eq!(d["help"][1]["edits"].as_array().map(|edits| apply_edits(src, edits)).as_deref(), Some(fixed), "{d}");
     }
     assert_eq!(ns(&mut cb).await, was);
-    // What is no type can be a constructor, and so can a type's name beside others or with something in it.
-    let fine = "type Unit1 = Unit1\ntype shop.Open = Open\ntype Level = Says\ntype Kind = Text | Shape\ntype Block = Shape(Text)";
+    // What is no type as it stands can be a constructor, and so can a type's name beside others or
+    // with something in it.
+    let fine = "type Unit1 = Unit1\ntype shop.Open = Open\ntype Level = Says\ntype Msg = Step\ntype Kind = Text | Shape\ntype Block = Shape(Text)";
     edit(&mut cb, "main", fine).await.unwrap_or_else(|e| panic!("{}", e.to_json()));
     reads_back(&mut cb, fine).await;
 }

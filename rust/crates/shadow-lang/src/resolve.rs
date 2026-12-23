@@ -426,18 +426,18 @@ pub struct Resolver<'a> {
 /// The type being declared, for self-references: its name and parameters.
 type SelfTy<'s> = Option<(&'s str, &'s [TParam])>;
 
-/// Is this what a type is called here, and can it stand without type arguments? None: it is no
-/// type, or the name of a trait, an effect or something that is named like a value.
-fn type_called(ctx: &dyn NameCtx, name: &str, params: &[String]) -> Option<bool> {
+/// Is this a type here as it is written, without type arguments? A trait, an effect and what is
+/// named like a value are none.
+fn is_type(ctx: &dyn NameCtx, name: &str, params: &[String]) -> bool {
     if name != "Never" && !params.iter().any(|p| p == name) && !is_builtin_type(name) {
-        let h = ctx.type_(name).or_else(|| builtin_key(name, false).map(str::to_string))?;
-        let t = builtin_typedef(&h).cloned().or_else(|| ctx.type_def(&h))?;
+        let h = ctx.type_(name).or_else(|| builtin_key(name, false).map(str::to_string));
+        let Some(t) = h.and_then(|h| builtin_typedef(&h).cloned().or_else(|| ctx.type_def(&h))) else { return false };
         if t.trait_ || t.effect || t.origin.is_some() || t.asset.is_some() || t.signal.is_some() {
-            return None;
+            return false;
         }
     }
     let alone = SType::Name { name: name.into(), args: vec![], pos: Pos::new(1, 1), end: None, label: None };
-    Some(resolve_type(&alone, ctx, None, params).is_ok())
+    resolve_type(&alone, ctx, None, params).is_ok()
 }
 
 /// The constructors that a value is known by whatever its type is: a job whose function answers
@@ -456,20 +456,15 @@ pub fn check_constructors(d: &Decl, was: Option<&TypeDef>, ctx: &dyn NameCtx) ->
             let parts = DiagParts::default().id(id).span(span).label(label).help(help);
             Err(rerr(text, at, parts))
         };
-        if variants.len() == 1
-            && args.is_empty()
-            && c != called
-            && let Some(alone) = type_called(ctx, c, params)
-        {
+        if variants.len() == 1 && args.is_empty() && c != called && is_type(ctx, c, params) {
             let shown = if params.is_empty() { name.clone() } else { format!("{name}<{}>", params.join(", ")) };
-            let own = |holds: &str| format!("or make it a type of its own, with a constructor: `type {shown} = {called}({holds})`");
-            let help = if alone {
-                Help::fix(own(c), vec![Edit { span, text: format!("{called}({c})") }], Applicability::Maybe)
-            } else {
-                Help::msg(own(&format!("{c}<..>")))
-            };
-            let itself = Help::msg(format!("write `{c}` itself where it is used"));
-            return refused("S0102", "a type has no second name".into(), format!("this would be a constructor called `{c}`"), vec![itself, help]);
+            let own = format!("or make it a type of its own, with a constructor: `type {shown} = {called}({c})`");
+            let help = vec![
+                Help::msg(format!("write `{c}` itself where it is used")),
+                Help::fix(own, vec![Edit { span, text: format!("{called}({c})") }], Applicability::Maybe),
+                Help::msg("or, for a constructor without anything in it, pick a name that no type has"),
+            ];
+            return refused("S0102", "a type has no second name".into(), format!("this would be a constructor called `{c}`"), help);
         }
         if KNOWN.contains(&c.as_str()) {
             let theirs = match c.as_str() {
