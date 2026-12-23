@@ -8,6 +8,7 @@ pub mod column;
 pub mod core;
 mod cover;
 pub mod diagnostics;
+pub mod fits;
 pub mod flows;
 pub mod foreign;
 pub mod kept;
@@ -23,6 +24,7 @@ pub mod regions;
 pub mod resolve;
 pub mod surface;
 pub mod typecheck;
+mod unseen;
 pub mod uses;
 pub mod why;
 

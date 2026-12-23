@@ -1,7 +1,10 @@
 //! What a type says about its values when code runs: derived traits and typed JSON walk a value
 //! by the type's declaration, and a table's rows fit its type also where they come as JSON.
 
-use crate::regions::{check, check_stops};
+use crate::regions::{check, check_stops, run, saved_as};
+use shadow_core::ast::Def;
+use shadow_runtime::Defs;
+use std::sync::Arc;
 
 #[test]
 fn a_type_inside_itself_has_arguments_of_its_own() {
@@ -34,6 +37,43 @@ fn back(): Bool { let found: Result<Two<Int, Text>, HttpError> = Json.decode(Jso
             ("back", "true"),
         ],
     );
+}
+
+/// The type `line` as an earlier version could leave it, once the type of its field had got a
+/// parameter: it gives that nothing.
+struct Older {
+    defs: Arc<dyn Defs>,
+    line: String,
+}
+
+impl Defs for Older {
+    fn get(&self, h: &str) -> Result<Arc<Def>, shadow_runtime::Error> {
+        let d = self.defs.get(h)?;
+        if h != self.line {
+            return Ok(d);
+        }
+        let mut td = serde_json::to_value(&*d).unwrap();
+        *td.pointer_mut("/record/0/1/args").unwrap() = serde_json::Value::Null;
+        Ok(Arc::new(serde_json::from_value(td).unwrap()))
+    }
+}
+
+#[test]
+fn a_type_that_an_earlier_version_left_without_an_argument_stops_the_code() {
+    let src = r#"
+type Part<a> = { x: a }
+type Line = { part: Part<Int> }
+fn read<a: Decode>(t: Text, _like: a): Result<Line, HttpError> { Json.decode(Option.withDefault(Json.parse(t), Json.from(0))) }
+fn text(): Text { match read("{\"part\": {\"x\": \"a\"}}", "b") { Ok(l) => Json.encode(l), Err(e) => e.message } }
+"#;
+    let (defs, ns) = saved_as(src, false);
+    let older: Arc<dyn Defs> = Arc::new(Older { defs: defs.clone(), line: ns["Line"].clone() });
+    for (defs, want) in [(defs, r#""part.x: expected Int, found \"a\"""#), (older, "Part is given 0 of the types it takes: save the code that names it again")]
+    {
+        for compiled in [true, false] {
+            assert_eq!(run(&defs, &ns["text"], 10_000_000, compiled).0, want, "compiled: {compiled}");
+        }
+    }
 }
 
 #[test]

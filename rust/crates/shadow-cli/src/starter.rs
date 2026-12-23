@@ -2,7 +2,7 @@
 
 use crate::saving::sources;
 use crate::workspace::{R, err};
-use shadow_deploy::look::{Look, table};
+use shadow_deploy::look::Look;
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
@@ -38,13 +38,12 @@ pub fn write(store: &Path, app: bool, agents: bool) -> R<Vec<&'static str>> {
     Ok(wrote)
 }
 
-/// What each of these files is for.
-pub fn says(look: &Look, wrote: &[&str]) -> String {
+/// What each of these files is for, as rows of a table.
+pub fn rows(look: &Look, wrote: &[&str]) -> Vec<Vec<String>> {
     let what = |name: &str| match name {
         "app.shd" => Some("a page to start from"),
         "AGENTS.md" => Some("tells coding agents how to work here"),
         _ => None,
     };
-    let rows: Vec<_> = wrote.iter().filter_map(|name| Some(vec![format!("  {name}"), format!(" {}", look.dim(what(name)?))])).collect();
-    table(&rows)
+    wrote.iter().filter_map(|name| Some(vec![format!("  {name}"), format!(" {}", look.dim(what(name)?))])).collect()
 }

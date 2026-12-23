@@ -171,7 +171,7 @@ pub(super) fn sides(e: &Expr) -> Option<(u32, &str, &Expr, &Expr)> {
 /// Whether `e` has lines of its own between brackets, the first on the line where it starts.
 fn braces(e: &Expr) -> bool {
     match &e.k {
-        ExprKind::Lit { v: Value::String(t), raw: true } => t.contains('\n'),
+        ExprKind::Lit { v: Value::String(t), raw: true } => t.contains('\n') && fits_raw(t),
         ExprKind::Lam { .. } => getter(e).is_none(),
         ExprKind::Let { .. } | ExprKind::Match { .. } | ExprKind::Handle { .. } => true,
         ExprKind::Record { fields, .. } => !fields.is_empty(),
@@ -231,7 +231,7 @@ impl Printer<'_> {
     /// Whether `e` is a text, a name or a number, which stay on one line however long they are.
     fn whole(&self, e: &Expr, scope: &[String]) -> bool {
         match &e.k {
-            ExprKind::Lit { v: Value::String(t), raw: true } => !t.contains('\n'),
+            ExprKind::Lit { v: Value::String(t), raw: true } => !t.contains('\n') || !fits_raw(t),
             ExprKind::Lam { .. } => getter(e).is_some(),
             ExprKind::Field { e, .. } | ExprKind::Try { e } => self.whole(e, scope),
             ExprKind::Ctor { args, .. } => args.is_empty(),

@@ -1,5 +1,5 @@
 //! `shadow hub join`: a machine becomes a server of an environment, with a token that a Hub takes
-//! once. The Hub here knows a project's servers and its store service, no more.
+//! once. The Hub here knows its one project, that one's servers and its store service, no more.
 
 use crate::common::{client, tmp};
 use serde_json::{Value, json};
@@ -97,6 +97,7 @@ impl Hub {
                 let token = self.invite(env);
                 ("200 OK", json!({ "token": token, "env": env, "install": format!("curl -fsSL {here}/install.sh | sh -s -- join {token}"), "expires": "soon" }))
             }
+            ("GET", _) if path == "/v1/hub/me" => ("200 OK", json!({ "handle": "morgan", "orgs": [{ "slug": "ada", "projects": ["web"] }] })),
             ("GET", ["tokens"]) => ("200 OK", self.tokens.iter().map(|(shown, _)| shown.clone()).collect()),
             ("DELETE", ["tokens", id]) => {
                 self.tokens.retain(|(shown, _)| shown["id"] != json!(id));

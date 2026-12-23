@@ -94,6 +94,26 @@ async fn a_key_hands_its_library_over_once_and_is_not_needed_again() {
 }
 
 #[tokio::test]
+async fn a_library_handed_over_again_takes_every_passkey_named_since() {
+    let mut lib = fresh().await;
+    edit(&mut lib, "pub fn shout(t: Text): Text { Text.upper(t) }").await;
+    let reg = registry();
+    let key = publisher("agent:acme").await;
+    publish(&mut lib, &reg, &key, "acme/text", "1.0.0").await.unwrap();
+    let mut keys: Vec<Fake> = (1..=6).map(passkey).collect();
+    let all: Vec<WebAuthnCredential> = keys.iter().map(cred).collect();
+    // Handoffs are listed by hash, so with six to one passkey each the last one is rarely first.
+    for one in &all {
+        hand_over(&reg, "acme/text", &key, std::slice::from_ref(one)).await.unwrap();
+    }
+    hand_over(&reg, "acme/text", &key, &all).await.unwrap();
+    assert_eq!(reg.may_sign("acme/text", &all).await.unwrap().0, all);
+    // One of them alone still may, and its release stands.
+    edit(&mut lib, "pub fn shout(t: Text): Text { Text.upper(t) ++ \"!\" }").await;
+    approve(&mut lib, &reg, "1.0.1", &all, &mut keys[5]).await.unwrap();
+}
+
+#[tokio::test]
 async fn a_passkey_signature_counts_only_as_the_release_says() {
     let mut lib = fresh().await;
     edit(&mut lib, "pub fn shout(t: Text): Text { Text.upper(t) }").await;

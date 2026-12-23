@@ -13,6 +13,7 @@ mod any_folder;
 mod approve;
 mod changes;
 mod changes_rehash;
+mod clone;
 mod dev;
 mod edit_files;
 mod effects;

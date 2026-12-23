@@ -30,6 +30,7 @@ use shadow_lang::core::{
     DerivedDict, FieldTypes, PUBLIC, builtin_typedef, calls_origin, direct_deps, effect_of_op, erase_effect_args, flat_bounds, grant_covers,
     is_builtin_typedef, is_effect_op, table_core, walk_expr,
 };
+use shadow_lang::fits::leaves_open;
 use shadow_lang::regions::Edge;
 use shadow_lang::resolve::js_cmp;
 use shadow_lang::why::NOTE;
@@ -1019,7 +1020,7 @@ impl Runtime {
     }
 
     fn column_type(&self, t: &Type) -> R<ColumnType> {
-        let def = &mut |h: &str| Ok::<_, Ctl>(Some(self.shape_of(h, &[])?.td.clone()));
+        let def = &mut |h: &str| Ok::<_, Ctl>(Some(self.type_def(h)?));
         ColumnType::of(t, def)?.map_or_else(|| fail("runtime", "not the type of a column"), Ok)
     }
 
@@ -2622,18 +2623,26 @@ impl Runtime {
 
     // ---------- structural Eq, Order, Show, Hash, Render and forms ----------
 
+    fn type_def(&self, h: &str) -> R<Arc<TypeDef>> {
+        match builtin_typedef(h) {
+            Some(td) => Ok(td.clone()),
+            None => match &*self.defs.get(h)? {
+                Def::Type(td) => Ok(td.clone()),
+                _ => fail("runtime", format!("{} is not a type", short_hash(h))),
+            },
+        }
+    }
+
     /// The shape of the named type `h<args>`, found once per run.
     pub(crate) fn shape_of(&self, h: &str, args: &[Type]) -> R<Rc<Shape>> {
         if let Some(s) = self.shapes.borrow().get(h).and_then(|ss| ss.iter().find(|s| s.args == args)) {
             return Ok(s.clone());
         }
-        let td = match builtin_typedef(h) {
-            Some(td) => td.clone(),
-            None => match &*self.defs.get(h)? {
-                Def::Type(td) => td.clone(),
-                _ => return fail("runtime", format!("{} is not a type", short_hash(h))),
-            },
-        };
+        let td = self.type_def(h)?;
+        // A parameter that is given nothing would be taken for one of the code around it.
+        if !is_builtin_typedef(h) && leaves_open(&td, args) {
+            return fail("runtime", format!("{} is given {} of the types it takes: save the code that names it again", td.name, args.len()));
+        }
         let s = Rc::new(Shape { args: args.to_vec(), fields: FieldTypes::of(&td, h, args), td });
         self.shapes.borrow_mut().entry(h.to_string()).or_default().push(s.clone());
         Ok(s)

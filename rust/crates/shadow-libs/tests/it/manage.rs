@@ -323,6 +323,35 @@ async fn an_upgrade_moves_callers_and_leaves_todos_for_what_no_longer_checks() {
     assert!(upgrade_library(&mut app, &up("text", &reg)).await.unwrap().1.is_none());
 }
 
+#[tokio::test]
+async fn an_upgrade_leaves_types_that_no_longer_fit_on_the_old_version() {
+    let mut lib = fresh().await;
+    edit(&mut lib, "pub type Part = { x: Int }\npub fn part(n: Int): Part { Part { x: n } }").await;
+    let (reg, signer) = (registry(), publisher("agent:acme").await);
+    publish(&mut lib, &reg, &signer, "acme/parts", "1.0.0").await.unwrap();
+    let mut app = fresh().await;
+    add_library(&mut app, add("acme/parts", Some(&reg), &[])).await.unwrap();
+    edit(
+        &mut app,
+        "type Line = { parts: List<parts.Part> }\ntable lines: Table<Text, Line>\nfn line(): Line { Line { parts: [parts.part(1)] } }\nfn sum(l: Line): Int { List.fold(l.parts, 0, fn(n, p) => n + p.x) }",
+    )
+    .await;
+    let before = ns(&mut app).await;
+
+    // 2.0.0: parts are of anything.
+    edit(&mut lib, "pub type Part<a> = { x: a }\npub fn part<a>(x: a): Part<a> { Part { x: x } }").await;
+    publish(&mut lib, &reg, &signer, "acme/parts", "2.0.0").await.unwrap();
+    let r = upgrade_library(&mut app, &up("parts", &reg)).await.unwrap().1.expect("an edit");
+    let [line, made] = &r.todos[..] else { panic!("{:?}", r.todos) };
+    assert_eq!((line.name.as_str(), line.error.as_str()), ("Line", "`parts.Part` takes 1 type argument, found 0"));
+    assert!(made.name == "line" && made.error.starts_with("mismatched types"), "{made:?}");
+    let after = ns(&mut app).await;
+    assert!(["Line", "lines", "line", "sum"].iter().all(|n| after[*n] == before[*n]) && after["parts.Part"] != before["parts.Part"]);
+    edit(&mut app, "type Line = { parts: List<parts.Part<Int>> }").await;
+    let last = ns(&mut app).await;
+    assert!(["Line", "lines", "sum"].iter().all(|n| last[*n] != before[*n]));
+}
+
 /// The names that hold other code than before.
 fn moved(before: &shadow_codebase::NsMap, after: &shadow_codebase::NsMap) -> Vec<String> {
     after.iter().filter(|(n, h)| before.get(*n) != Some(h)).map(|(n, _)| n.clone()).collect()

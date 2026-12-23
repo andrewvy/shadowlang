@@ -5,7 +5,7 @@ use indexmap::IndexMap;
 use serde_json::Value;
 use shadow_core::ast::{Def, Expr, ExprKind, TypeDef};
 use shadow_core::strip::strip_names_owned;
-use shadow_core::text::acts;
+use shadow_core::text::unseen;
 use shadow_lang::core::is_builtin_typedef;
 use shadow_lang::parse_program;
 use shadow_lang::print::{Names, print_def, print_def_in};
@@ -475,10 +475,27 @@ fn printed_code_reads_back_as_what_it_was() {
 #[test]
 fn a_text_never_looks_like_the_code_around_it() {
     let p = Program::new(&[]);
-    let code = "fn g(x: Text): Html { <p title=\"\u{202e}<\u{1b}\">a\u{2066}b\u{9b}{x ++ \"\u{202e}\u{7f}${x}\u{2069}\"}</p> }";
+    let code = r#"fn g(x: Text): Html { <p title="&#x202e;&lt;&#x1b;1&#xfe0f;">a&#x2066;b&#x9b;{x ++ "\u{202e}\u{7f}\b${x}\u{200d}👩\u{200d}👩"}</p> }"#;
     let read = p.read(code).unwrap();
     let text = p.print(&read);
-    assert!(!text.contains(acts), "{text:?}");
-    assert!(text.contains("title=\"&#x202e;&lt;&#x1b;\"") && text.contains(r#""\u202e\u007f${x}\u2069""#), "{text}");
+    assert_eq!(unseen(&text).next(), None, "{text:?}");
+    let attribute = r#"title="&#x202e;&lt;&#x1b;1&#xfe0f;""#;
+    assert!(text.contains(attribute) && text.contains("\"\\u{202e}\\u{7f}\\b${x}\\u{200d}👩\u{200d}👩\""), "{text}");
     assert_eq!(hashed(&p.read(&text).unwrap()), hashed(&read), "{text}");
+}
+
+/// Earlier versions read raw text with such characters in it, which has no way to write them out.
+#[test]
+fn raw_text_with_what_nobody_sees_prints_as_a_text() {
+    let p = Program::new(&[]);
+    for (inside, prints) in [("a\u{1b}b", r#""a\u{1b}b""#), ("one\ntwo\r\nthree", r#""one\ntwo\r\nthree""#), ("a\nb", "\"\"\"\n  a\n  b\n  \"\"\"")] {
+        let (name, def) = p.read("fn f(): Text { \"\"\"X\"\"\" }").unwrap();
+        let mut stored = serde_json::to_value(&def).unwrap();
+        assert_eq!(stored["body"]["body"]["v"], "X", "{stored}");
+        stored["body"]["body"]["v"] = inside.into();
+        let def: Def = serde_json::from_value(stored).unwrap();
+        let text = p.print(&(name, def));
+        assert!(text.contains(prints), "{text}");
+        p.read(&text).unwrap();
+    }
 }

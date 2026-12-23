@@ -6,6 +6,7 @@
 use crate::surface::MAX_LEVELS;
 use serde_json::{Map, json};
 use shadow_core::error::{Applicability, DiagParts, Edit, Help, Label, Pos, ShadowError, Span};
+use shadow_core::text::shows_nothing;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum T {
@@ -213,6 +214,8 @@ struct Lexer {
     docs: Vec<(Pos, String)>,
     /// Where each comment is, the `///` lines too.
     comments: Vec<Span>,
+    /// Each character between tokens that nobody sees.
+    hidden: Vec<(Pos, char)>,
     /// How many elements and texts with `${..}` parts are being read, each inside the one before.
     open: usize,
 }
@@ -226,7 +229,7 @@ pub struct DocLine {
 
 impl Lexer {
     fn new(src: &str) -> Lexer {
-        Lexer { src: src.encode_utf16().collect(), i: 0, line: 1, col: 1, toks: vec![], docs: vec![], comments: vec![], open: 0 }
+        Lexer { src: src.encode_utf16().collect(), i: 0, line: 1, col: 1, toks: vec![], docs: vec![], comments: vec![], hidden: vec![], open: 0 }
     }
 
     fn all(&mut self) -> PResult<()> {
@@ -578,14 +581,17 @@ impl Lexer {
             return Err(Box::new(ShadowError::new("parse", format!("`{sym}` is not a Shadowlang operator"), Some(pos), detail, parts)));
         }
         let Some(sym) = SYMS.iter().find(|s| self.starts_with(s, self.i)) else {
+            // What nobody sees is read over here, and refused with all others like it at the end.
+            let whole = char::decode_utf16(self.src[self.i..].iter().copied()).next().and_then(Result::ok);
+            if let Some(c) = whole.filter(|c| shows_nothing(*c)) {
+                self.hidden.push((pos, c));
+                self.adv(c.len_utf16());
+                return Ok(());
+            }
             if let Some(e) = crate::foreign::character(pos, self.toks.last(), &self.slice(self.i, self.src.len())) {
                 return Err(e);
             }
-            return Err(perr(
-                format!("unexpected character `{}`", String::from_utf16_lossy(&[c])),
-                pos,
-                DiagParts::default().id("S0101").span(Span::new(pos, Pos::new(pos.line, pos.col + 1))).label("not part of the language"),
-            ));
+            return Err(unexpected(pos, &String::from_utf16_lossy(&[c])));
         };
         self.emit(T::Sym, sym.to_string(), 0, pos, sym.len());
         Ok(())
@@ -801,11 +807,22 @@ pub fn lex(src: &str) -> PResult<Vec<Tok>> {
     Ok(lex_with_docs(src)?.0)
 }
 
+fn unexpected(pos: Pos, c: &str) -> Box<ShadowError> {
+    let span = Span::new(pos, Pos::new(pos.line, pos.col + 1));
+    perr(format!("unexpected character `{c}`"), pos, DiagParts::default().id("S0101").span(span).label("not part of the language"))
+}
+
 /// The tokens and the `///` doc lines.
 pub fn lex_with_docs(src: &str) -> PResult<(Vec<Tok>, Vec<DocLine>)> {
     let mut l = Lexer::new(src);
-    l.all()?;
+    let read = l.all();
     let here = l.here();
+    crate::unseen::check(src, &l.toks, &l.comments, &l.hidden, read.is_err().then_some(here))?;
+    // One that belongs to a character that is seen, as in `1` and what makes it a key.
+    if let Some(&(pos, c)) = l.hidden.first() {
+        return Err(unexpected(pos, &c.to_string()));
+    }
+    read?;
     l.toks.push(Tok { t: T::Eof, v: String::new(), num: 0, pos: here, end: here });
     let docs = l.docs.into_iter().map(|(pos, text)| DocLine { pos, text }).collect();
     Ok((l.toks, docs))

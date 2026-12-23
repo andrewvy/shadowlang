@@ -141,6 +141,35 @@ async fn a_save_leaves_what_others_changed_since() {
 }
 
 #[tokio::test]
+async fn docs_are_not_read_again_by_saving_the_file_they_are_in() {
+    let mut w = world().await;
+    let morgan = w.folder("morgan");
+    w.save(&morgan, "app.shd", FILE).await;
+    let louder = "pub fn hello(name: Text): Text { \"Hello, ${name}!!\" }";
+    w.edit("human:ada", EditRequest { source: Some(louder.into()), ..Default::default() }).await;
+    async fn old_docs(w: &mut World) -> bool {
+        let cb = &mut w.envs.cb;
+        let main = cb.ns_hash_of("main").await.unwrap();
+        let hash = cb.get_ns(&main).await.unwrap().get("hello").cloned();
+        cb.doc_map("main").await.unwrap().names["hello"].for_ != hash
+    }
+    let (text, took, _) = w.pull(&morgan, "app.shd", FILE).await;
+    assert!(names(&took) == ["hello"] && text.contains("!!") && old_docs(&mut w).await);
+
+    // Nobody has looked at `hello` yet, whatever else changes in the file.
+    let same = w.save(&morgan, "app.shd", &text).await;
+    assert!(same.edit.noop && same.edit.docs.is_empty() && same.left.is_empty(), "{:?}", same.edit.docs);
+    let text = text.replace("hello(\"you\")", "hello(\"all\")");
+    assert_eq!(w.save(&morgan, "app.shd", &text).await.edit.docs, [""; 0]);
+    assert!(w.has("home", "all").await && old_docs(&mut w).await);
+
+    // Who has says so, or changes it.
+    let read = Options { replace: Replace::These(vec!["hello".into()]), ..to("main") };
+    assert_eq!(w.try_save(&morgan, "app.shd", &text, read).await.unwrap().edit.docs, ["hello"]);
+    assert!(!old_docs(&mut w).await);
+}
+
+#[tokio::test]
 async fn what_both_changed_is_refused_until_the_file_has_both() {
     let mut w = world().await;
     let (morgan, ada) = (w.folder("morgan"), w.folder("ada"));

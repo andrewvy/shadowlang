@@ -343,7 +343,7 @@ There are no loops and no variables that change. Where you'd write a loop, use `
 
 **An `Int` has 64 bits.** It runs from -9223372036854775808 to 9223372036854775807, and keeps every digit in a table and in JSON. Arithmetic that would leave that range stops with an error instead of wrapping around. A browser's JavaScript rounds the whole numbers above 2^53 in the JSON it reads, so send it longer ids as `Text`.
 
-**Text is Unicode.** A character is what a person sees as one character, so emoji, flags and accented letters are never cut in half: `Text.length("👍🏽") == 1`, `Text.length("🇳🇴🇸🇪") == 2`, and `Text.substring`, `Text.split` and `Text.contains` work in whole characters. Text is also kept in one canonical form (Unicode NFC), so "é" typed as one character or as "e" plus an accent is the same Text, compares equal and gives the same hash. When you need the lower levels, `Text.codePoints(t)` gives the Unicode code points as `Int`s and `std.Text.bytes(t)` the UTF-8 bytes. Escapes in text are `\n`, `\t`, `\r`, `\"`, `\\` and `\u{1F600}` for any code point.
+**Text is Unicode.** A character is what a person sees as one character, so emoji, flags and accented letters are never cut in half: `Text.length("👍🏽") == 1`, `Text.length("🇳🇴🇸🇪") == 2`, and `Text.substring`, `Text.split` and `Text.contains` work in whole characters. Text is also kept in one canonical form (Unicode NFC), so "é" typed as one character or as "e" plus an accent is the same Text, compares equal and gives the same hash. When you need the lower levels, `Text.codePoints(t)` gives the Unicode code points as `Int`s and `std.Text.bytes(t)` the UTF-8 bytes. Escapes in text are `\n`, `\t`, `\r`, `\"`, `\\` and `\u{1F600}` for any code point. Source can't hold a character that nobody sees, such as a zero-width space or one that turns the direction of the text around it, since code with one could read differently from what it does (`S0113`). Write it as an escape, `"\u{200b}"`, or have `shadow fix` do that.
 
 **Raw text** starts with `"""` and ends at the next `"""`. Inside it, `"` and `\` are plain characters and `${` is not special, so JSON and CSS read as written. It may span lines: a line break right after the opening quotes is dropped, and when the closing quotes sit on their own line, their indent comes off every line.
 
@@ -506,7 +506,7 @@ shadow doc square
 
 Because the codebase knows exactly what each doc describes, a lot comes for free:
 
-- **Docs can't silently go stale.** A doc records the hash of the definition it was written for. Change `square` and the doc is flagged as possibly out of date, in `shadow doc`, in the patch and on the Hub, until someone looks at it again. Fixing a typo in a doc changes no code hash, reruns no test and needs no promote.
+- **Docs can't silently go stale.** A doc records the hash of the definition it was written for. Change `square` and the doc is flagged as possibly out of date, in `shadow doc`, in the patch and on the Hub, until someone looks at it again: they change it or, when it is still right, say so with `shadow save basics.shd --replace=square`. Fixing a typo in a doc changes no code hash, reruns no test and needs no promote.
 - **Examples are tests.** Each `==` line in a code block runs with `shadow test`, cached by hash like any other test, so an example that stops being true fails the build. A plain expression shows its computed result, and an example with effects is typechecked.
 - **Links follow the code.** `[sumOfSquares]` is saved as a hash, so a rename never breaks it and the doc always shows the current name.
 - **Generated in every form, from one source.** The same doc becomes `shadow doc` in the terminal, your editor's hover, answers for agents over MCP, the Hub's pages and plain Markdown or a static site (`shadow doc --out`). Each one fills in what the code already knows: the signature, the effects, the labels, and the version a name first appeared in. For an app, the Hub also builds pages from its routes, tables and environments, so your API reference writes itself from the code you ship.
@@ -672,6 +672,8 @@ fn math.square(n: Int, times: Int): Int {
 ```
 
 Nothing is broken. `sumOfSquares` keeps calling the *old* `square` by its hash, so `shadow run sumOfSquares "[1,2,3]"` still prints `14`. You get a to-do list instead of a red build, and you can fix the callers when you're ready by editing them.
+
+Types work the same way. If `type Part` becomes `type Part<a>`, a type or table that uses `Part` stays on the old one, as a to-do, until you write what its parts are of: `Part<Int>`.
 
 New code in the same patch is checked against the version it will really call. If it passes a value of a changed type to a function that stays on the old one, the patch is refused (`S0507`), and the error names the function to change along with it.
 
@@ -2089,12 +2091,32 @@ shadow hub project create myapp
 
 ```
 ✓ Created you/myapp.
-✓ Brought 12 definitions, their history and environment dev.
+✓ Brought 11 definitions, their history and environment dev.
 ✓ This folder now uses you/myapp.
   https://hub.example.com/you/myapp
 ```
 
-What the folder already holds goes along: its branches with their history, its docs, and its environments with their routes and grants. Rows your app saved stay on your machine. On another machine, `shadow hub use you/myapp` in an empty folder is all it takes, and `shadow hub` says where you are: who is signed in, the project this folder uses, and your other projects.
+What the folder already holds goes along: its branches with their history, its docs, and its environments with their routes and grants. Rows your app saved stay on your machine. `shadow hub` says where you are: who is signed in, the project this folder uses, and your other projects.
+
+On another machine, or to work on a project that somebody else made, clone it by the address of its page:
+
+```sh
+shadow clone hub.example.com/you/myapp
+```
+
+```
+✓ Cloned you/myapp into myapp: 11 definitions on main, environment dev.
+  https://hub.example.com/you/myapp
+
+  app.shd     Note, router, home, greet and 7 more
+  AGENTS.md   tells coding agents how to work here
+
+Next:
+  cd myapp
+  shadow dev
+```
+
+It signs you in on the way if this terminal isn't yet, and from then on `shadow clone you/myapp` will do. A Hub keeps definitions, not files, so a clone writes them into files anew: one file for a small project, and for a bigger one a file for each first part of the names, so that `notes.add` is in `notes.shd`. Guides are in `docs/`. Move definitions to other files as you like, they are known by their names. `shadow hub use you/myapp` is for a folder that has your files already.
 
 Type the code your terminal shows, never one from a message or a link: the code is what ties this browser to this terminal, and if a confirm page asks about a sign-in you didn't start, press Deny. The session lives in your operating system's keychain, never in the workspace, and `shadow hub logout` ends it. Over SSH or in a terminal with no browser, open the printed link on any device. An agent, CI or a server doesn't sign in: `shadow hub token create agent:helper` makes a token for this folder's project (`runtime:web1` for a server that only runs its code) and prints the lines that use it.
 
@@ -2390,7 +2412,7 @@ error[S0501]: `greet` was changed here and on main
 help: put both changes into app.shd, then `shadow save app.shd --replace`
 ```
 
-A file that was never saved in your folder, such as one in a fresh clone, is compared with what `main` had before. If it has a definition as that was before, it may be an old copy, so nothing is saved either. `shadow pull` brings it up to date. If you went back on purpose, `--replace` saves it as it is.
+A file that was never saved in your folder, such as one that came with git, is compared with what `main` had before. If it has a definition as that was before, it may be an old copy, so nothing is saved either. `shadow pull` brings it up to date. If you went back on purpose, `--replace` saves it as it is.
 
 An agent that reads the code at some version and sends its edit later says so with `--base <version>`, by the version's name or its digits. What others changed since is then kept or refused in the same way.
 
@@ -3271,10 +3293,10 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Task | Command |
 | --- | --- |
 | Help | `shadow` (the commands to start with), `shadow help <command>`, `shadow help all` |
-| Start | `shadow init` (a page to start from in `app.shd`, `AGENTS.md`, branch `main` with `std` pinned, and a `dev` environment; `--no-app`, `--no-agents` and `--no-dev` leave one out) |
+| Start | `shadow init` (a page to start from in `app.shd`, `AGENTS.md`, branch `main` with `std` pinned, and a `dev` environment; `--no-app`, `--no-agents` and `--no-dev` leave one out); `shadow clone <org>/<project> [folder]` for one that is on a Hub |
 | Try it as you write | `shadow dev [file.shd ..]` serves the app from your files and follows them, without saving (`--empty`, `--grant effect`, `--port N`, `--host 0.0.0.0`) |
 | Add or change code | `shadow save file.shd [--intent "why"] [--promote]` (or `shadow edit`, the same command); without a file of it, `shadow scratch name --out edit.shd`, then `shadow save edit.shd` |
-| What others changed | stays when you save a file; `shadow pull [file.shd]` brings it into yours, `shadow save file.shd --replace` when the file has both changes |
+| What others changed | stays when you save a file; `shadow pull [file.shd]` brings it into yours, `shadow save file.shd --replace` when the file has both changes; in a folder without code, `shadow pull` writes all of the project's |
 | Warnings and fixes | `shadow fix file.shd [--maybe] [--dry-run]`, `shadow lint [file]`, `shadow lint list`, `shadow lint set <lint> allow/warn/deny`, `-A/-W/-D <lint>` |
 | Explain | `shadow explain S0302`, `shadow explain unused_effect` |
 | Rename / delete | `shadow rename old new` (or `shadow rename '#hash' Name` to name an old version), `shadow delete name` |
@@ -3296,7 +3318,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Store in a bucket | `SHADOW_STORE=s3://bucket/prefix` (or `r2://`, `gs://`, or `?endpoint=` for any S3-compatible service) with `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, `shadow hub check`, `shadow hub serve --objects <bucket>` |
 | Secrets | `shadow secret keygen env`, `shadow secret set env name --for https://api.example` (or `--for signing`; type the value when asked, or give a file: `< key.txt`), `shadow secret ls env`, `shadow secret rm env name` |
 | Strict environments | `shadow hub serve`, `shadow trust init --human human:you --key <key>`, `shadow trust env env --strict [--approve widening] [--writes table]`, `shadow trust hub`, `shadow trust show`, `shadow hub token <who> --env dev` |
-| Shadow Hub | `shadow hub login <address>`, `shadow hub`, `shadow hub project create [<org>/<name>]`, `shadow hub project ls`, `shadow hub use <org>/<name>`, `shadow hub open`, `shadow hub token create <agent:name>`, `shadow hub logout`; in a browser: `/signup`, `/signin`, `/account`, `/<org>`, `/<org>/<project>` (environments, promotions, tokens, trust), `/<org>/<project>/code`, `/search` |
+| Shadow Hub | `shadow hub login <address>`, `shadow hub`, `shadow hub project create [<org>/<name>]`, `shadow hub project ls`, `shadow clone <org>/<name>`, `shadow hub use <org>/<name>`, `shadow hub open`, `shadow hub token create <agent:name>`, `shadow hub logout`; in a browser: `/signup`, `/signin`, `/account`, `/<org>`, `/<org>/<project>` (environments, promotions, tokens, trust), `/<org>/<project>/code`, `/search` |
 | Servers | `shadow hub server add [<user@host>] [--env prod]` (over SSH, or a line to run there), `shadow hub server ls`, `shadow hub server update <user@host>`, `shadow hub server rm <name>`, `shadow hub join <token> --hub <address>` on the machine itself |
 | Libraries | `shadow lib ls`, `shadow lib add owner/name [--allow "Log"]`, `shadow lib show std`, `shadow lib diff/upgrade/remove alias`, `shadow lib test alias`, `shadow lib verify`, `shadow lib publish owner/name 1.0.0`, `shadow lib propose owner/name 1.0.0`, `shadow lib proposed`, `shadow lib handover owner/name`, `shadow lib search` (registry from `SHADOW_REGISTRY` or `--registry`; `shadowlang/*` needs none) |
 | Agents | `shadow mcp` |

@@ -14,7 +14,7 @@ use crate::resolve::{NameCtx, value_named};
 use serde_json::Value;
 use shadow_core::ast::{Case, Def, Expr, ExprKind, HandleClause, HandleState, Label, LibDef, Param, Pat, TParam, TableDef, TermDef, Type, TypeDef};
 use shadow_core::short_hash;
-use shadow_core::text::{acts, plain};
+use shadow_core::text::{escape, unseen, written_out};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -251,17 +251,36 @@ fn js_len(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
-/// `JSON.stringify` of a literal: numbers as JavaScript writes them, and nothing in a text that
-/// makes the code around it look like other code.
+/// A literal as source writes it.
 fn lit_text(v: &Value) -> String {
     if let Value::Number(n) = v {
         // Builds before 1.0 stored a number above 2^53 as the nearest double. It runs as this Int.
         return n.as_i64().unwrap_or_else(|| n.as_f64().unwrap_or_default() as i64).to_string();
     }
-    let t = shadow_core::canonical(v);
+    let Value::String(s) = v else { return shadow_core::canonical(v) };
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
     // `${` inside text starts an interpolation, so text that holds those characters escapes them.
-    let t = if v.is_string() && t.contains("${") { t.replace("${", "\\${") } else { t };
-    plain(&t).into_owned()
+    let out = if out.contains("${") { out.replace("${", "\\${") } else { out };
+    written_out(&out, escape).into_owned()
+}
+
+/// Whether raw text can hold `s`, which has no way to write anything out.
+fn fits_raw(s: &str) -> bool {
+    !s.contains("\"\"\"") && !s.contains('\r') && unseen(s).next().is_none()
 }
 
 fn tps_of(d: &TermDef) -> Vec<String> {
@@ -400,8 +419,8 @@ fn print_table_def(name: &str, d: &TableDef, h: &str, names: &dyn Names) -> Stri
     format!("{head} {{\n{}\n}}", lines.join("\n"))
 }
 
-/// Text as markup writes it: `<`, entity-like `&` and what [`acts`] escaped, so it lexes back to the
-/// same text.
+/// Text as markup writes it: `<`, entity-like `&` and what nobody sees escaped, so it lexes back to
+/// the same text.
 fn markup_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let b = s.as_bytes();
@@ -423,14 +442,12 @@ fn markup_escape(s: &str) -> String {
             out.push_str(if entity { "&amp;" } else { "&" });
         } else if c == '<' {
             out.push_str("&lt;");
-        } else if acts(c) {
-            out.push_str(&format!("&#x{:x};", c as u32));
         } else {
             out.push(c);
         }
         i += c.len_utf8();
     }
-    out
+    written_out(&out, |c| format!("&#x{:x};", c as u32)).into_owned()
 }
 
 /// A sensitivity label as written after a type: ` @Personal`. Public is never written.
@@ -678,10 +695,10 @@ fn call_of<'e>(x: &'e Expr, name: &str) -> Option<&'e [Expr]> {
     }
 }
 
-/// Text on one line, which markup can hold. Raw text stays raw text.
+/// Text on one line, which markup can hold (it has no way to write a NUL). Raw text stays raw text.
 fn str_of(x: Option<&Expr>) -> Option<&str> {
     match x.map(|x| &x.k) {
-        Some(ExprKind::Lit { v: Value::String(s), raw: false }) if !s.contains(['\r', '\n']) => Some(s),
+        Some(ExprKind::Lit { v: Value::String(s), raw: false }) if !s.contains(['\r', '\n', '\0']) => Some(s),
         _ => None,
     }
 }
@@ -1268,7 +1285,7 @@ impl<'a> Printer<'a> {
 
     fn expr_inner(&self, e: &Expr, scope: &[String], at: At) -> String {
         match &e.k {
-            ExprKind::Lit { v: Value::String(t), raw: true } if !t.contains("\"\"\"") => self.raw_text(t, at.depth),
+            ExprKind::Lit { v: Value::String(t), raw: true } if fits_raw(t) => self.raw_text(t, at.depth),
             ExprKind::Lit { v, .. } => {
                 if v.is_null() {
                     "()".into()

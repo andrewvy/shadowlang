@@ -1,10 +1,12 @@
 //! Whole files and a branch that others change too: `shadow save` keeps what they did
 //! ([`shadow_tools::saved`]) and says so, and `shadow pull` brings it into the files.
 
+use crate::clone::{has_no_code, says as wrote_says, write_branch};
 use crate::workspace::{R, Workspace, env_var, err, err_help};
 use crate::{Args, asset_files, close_matches, label, out, read_source, with_source};
 use serde_json::{Value, json};
 use shadow_codebase::docs::README;
+use shadow_core::text::counted as count;
 use shadow_deploy::look::{Look, fit, table};
 use shadow_deploy::requests::title_of;
 use shadow_tools::saved::{self, Became, Change, File, Notes, Options, Outcome, Pulled, Replace, grouped, newer, on, replacing};
@@ -156,6 +158,7 @@ pub fn add_json(data: &mut Value, done: &Outcome) {
 }
 
 /// `shadow pull [file]..`: what others changed on the branch, in the files that have it from before.
+/// In a folder without code: all that the branch has.
 pub async fn pull(ws: &mut Workspace, a: &Args, json: bool, branch: &str, look: &Look) -> R<u8> {
     let (notes, author, project) = (notes(ws), ws.identity.clone(), project(ws));
     let named: Vec<String> = a.pos[1..].to_vec();
@@ -164,6 +167,9 @@ pub async fn pull(ws: &mut Workspace, a: &Args, json: bool, branch: &str, look: 
     } else {
         named
     };
+    if files.is_empty() && a.pos.len() == 1 && has_no_code(&ws.root) {
+        return pull_all(ws, json, branch, look).await;
+    }
     if files.is_empty() {
         let help = "name the files: `shadow pull app.shd`";
         return Err(err_help("usage", format!("no file here was saved to {branch} yet"), "S0801", &[help]));
@@ -194,6 +200,27 @@ pub async fn pull(ws: &mut Workspace, a: &Args, json: bool, branch: &str, look: 
     }
     out(json, &said.join("\n"), json!(data));
     Ok(u8::from(open))
+}
+
+async fn pull_all(ws: &mut Workspace, json: bool, branch: &str, look: &Look) -> R<u8> {
+    let mut wrote = write_branch(ws, branch).await?;
+    let folder = project(ws);
+    for path in wrote.files.iter_mut().map(|(path, _)| path).chain(&mut wrote.kept) {
+        *path = from_here(&folder.join(&*path));
+    }
+    let data: Vec<Value> = wrote.files.iter().map(|(file, names)| json!({ "file": file, "took": [], "both": [], "wrote": names })).collect();
+    let first = match &wrote.files[..] {
+        [] => format!("{branch} has no code yet"),
+        [(file, _)] => look.done(&format!("Wrote {branch}'s code to {file}")),
+        files => look.done(&format!("Wrote {branch}'s code to {}", count(files.len(), "file"))),
+    };
+    let mut lines = vec![first];
+    lines.extend(wrote_says(look, branch, &wrote, vec![]));
+    if wrote.app && !wrote.files.is_empty() {
+        lines.push(format!("\nNext: {}", look.bold(&format!("shadow dev{}", on(branch)))));
+    }
+    out(json, &lines.join("\n"), json!(data));
+    Ok(0)
 }
 
 /// What a pull did to a file, and what is left to its reader. Nothing if it had all of it.
