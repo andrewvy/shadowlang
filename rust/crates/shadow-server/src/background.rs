@@ -20,7 +20,7 @@
 
 use crate::claim::{Claim, until_answered};
 use crate::handler::{now_ms, rand36};
-use crate::server::{Gated, Held, RESTART, State, background_runtime, error_id, sig_params};
+use crate::server::{Gated, Held, RESTART, State, background_runtime, below, error_id, sig_params};
 use shadow_codebase::{is_store_err, readable};
 use shadow_core::StoredObject;
 use shadow_core::ast::Def;
@@ -719,6 +719,17 @@ async fn name_of(st: &State, rec: &EnvRecord, f: &str) -> Option<String> {
     None
 }
 
+/// The newest version that has the function `f`: a workflow's run stays on the code it began with.
+async fn version_with(st: &State, rec: &EnvRecord, f: &str) -> String {
+    let mut envs = st.envs.lock().await;
+    for ns in rec.ns.iter().chain(rec.history.iter().rev()) {
+        if envs.cb.get_ns(ns).await.is_ok_and(|names| !names.names_of(f).is_empty()) {
+            return ns.clone();
+        }
+    }
+    rec.ns.clone().unwrap_or_default()
+}
+
 fn arity(st: &State, h: &str) -> Result<usize, Error> {
     let d = st.defs.get(h)?;
     Ok(match &*d {
@@ -799,7 +810,8 @@ async fn run(st: &Arc<State>, target: &Target) -> RunOut {
             Ok(Eval::Unread(e)) => return RunOut::Unread(e.message()),
             Ok(Eval::Err(e)) => {
                 let id = error_id();
-                (st.log)(&format!("{} {} failed (error {id}, {}): {}", st.env, target.label(), short_hash(&h), e.text));
+                let at = st.defs.places(held.rec.ns.as_deref().unwrap_or_default(), &e).await;
+                (st.log)(&format!("{} {} failed (error {id}, {}): {}{}", st.env, target.label(), short_hash(&h), e.text, below(&at)));
                 return RunOut::Failed { hash: h, error: format!("error {id}: {}", e.text) };
             }
             Err(e) => return RunOut::Failed { hash: h, error: e },
@@ -976,7 +988,9 @@ async fn run_flow(st: &Arc<State>, id: &str, attempt: u32) -> (Option<String>, F
             Some(s) => FlowOut::Suspended(s),
             None => {
                 let eid = error_id();
-                (st.log)(&format!("{} workflow {id} failed (error {eid}, {}): {}", st.env, short_hash(&start.f), e.text));
+                let ns = version_with(st, &held.rec, &start.f).await;
+                let at = st.defs.places(&ns, &e).await;
+                (st.log)(&format!("{} workflow {id} failed (error {eid}, {}): {}{}", st.env, short_hash(&start.f), e.text, below(&at)));
                 FlowOut::Failed(format!("error {eid}: {}", e.text))
             }
         },

@@ -223,7 +223,7 @@ async fn a_migration_that_fails_changes_nothing_and_the_server_keeps_its_version
     assert_eq!(r.headers()["x-shadow-ns"].to_str().unwrap(), short_hash(&v1ns));
     assert_eq!(serde_json::from_str::<serde_json::Value>(&r.text().await.unwrap()).unwrap(), serde_json::json!({ "url": "https://ok", "hits": 0 }));
     assert_eq!(columns(&fx.url, "links"), ["key TEXT NOT NULL", "hits INTEGER NOT NULL", "url TEXT NOT NULL"]);
-    let failed = regex::Regex::new(r#"not serving .*migrating its tables failed.*row with key "bad""#).unwrap();
+    let failed = regex::Regex::new(r#"(?s)not serving .*migrating its tables failed.*row with key "bad".*\n  in `spin`, line 2: `[^\n]*`\n  called from `linkFromV1`, line 2: `spin\(0\)`$"#).unwrap();
     assert!(logs.lock().unwrap().iter().any(|l| failed.is_match(l)), "{:?}", logs.lock().unwrap());
     // The store may be on another machine than the rows, so it doesn't get to know which one.
     let why = state(&fx).await.failed.unwrap().why;

@@ -12,6 +12,7 @@ mod labels;
 mod later;
 mod live_js;
 mod net;
+mod places;
 mod postgres;
 mod recipes;
 mod regions;

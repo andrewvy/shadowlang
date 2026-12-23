@@ -18,6 +18,7 @@ mod impls;
 pub mod index;
 mod names;
 mod pins;
+pub mod places;
 mod queries;
 pub mod rehash;
 pub mod release;

@@ -232,10 +232,10 @@ impl<'a> RenderOpts<'a> {
     }
 
     /// The file that a diagnostic is in, and its text.
-    fn file_of(&self, d: &Value) -> (&'a str, Option<&'a str>) {
+    fn file_of(&self, d: &Value) -> (Option<&'a str>, Option<&'a str>) {
         match s(d, "file").and_then(|name| self.files.iter().find(|(file, _)| file == name)) {
-            Some((file, text)) => (file, Some(text)),
-            None => (self.file.unwrap_or("<input>"), self.source),
+            Some((file, text)) => (Some(file), Some(text)),
+            None => (self.file, self.source),
         }
     }
 }
@@ -449,13 +449,10 @@ pub fn render(input: &Value, opts: &RenderOpts) -> String {
     let pads = " ".repeat(pad);
     let def = s(&d, "def").filter(|x| !x.is_empty());
     if let Some(sp) = sp {
-        out.push(format!(
-            "{pads}{} {file}:{}:{}{}",
-            paint(c, Style::Blue, "-->"),
-            sp.start.line,
-            sp.start.col,
-            def.map_or(String::new(), |d| format!("  (in `{d}`)"))
-        ));
+        // Without a file, it is the lines of the definition.
+        let within = file.and(def).map_or(String::new(), |d| format!("  (in `{d}`)"));
+        let of = file.or(def).unwrap_or("<input>");
+        out.push(format!("{pads}{} {of}:{}:{}{within}", paint(c, Style::Blue, "-->"), sp.start.line, sp.start.col));
     } else if let Some(def) = def {
         out.push(format!("{pads}{} in `{def}`", paint(c, Style::Blue, "-->")));
     }

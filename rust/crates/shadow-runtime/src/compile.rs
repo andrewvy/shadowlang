@@ -21,10 +21,12 @@
 use crate::eval::{Ctl, R, Runtime, fail, lit, lit_eq};
 use crate::value::*;
 use shadow_core::ast::{Def, Expr, ExprKind, Pat};
+use shadow_core::trace::{Trace, address};
 use shadow_lang::core::calls_origin;
 use shadow_lang::regions::Edge;
 use shadow_lang::resolve::js_cmp;
 use std::collections::HashMap;
+use std::mem::MaybeUninit;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -352,6 +354,9 @@ pub(crate) struct Callee {
 
 pub struct Code {
     pub(crate) ins: Vec<Ins>,
+    /// The address of the expression in `owner` that each instruction is for, which says where an
+    /// error comes from.
+    at: Arc<[usize]>,
     pub(crate) nregs: u32,
     pub(crate) nparams: u32,
     pub(crate) consts: Vec<Value>,
@@ -398,7 +403,7 @@ impl Code {
             Loc::Reg(x) => x < n,
             Loc::Cap(_) => true,
         };
-        if self.nparams > n || !matches!(self.ins.last(), Some(Ins::Ret { .. })) {
+        if self.nparams > n || self.at.len() != self.ins.len() || !matches!(self.ins.last(), Some(Ins::Ret { .. })) {
             return false;
         }
         let tree_ok = |node: u32| self.trees.get(node as usize).is_some_and(|t| t.env.iter().all(loc));
@@ -539,6 +544,7 @@ impl Code {
         }
         Code {
             ins: self.ins.clone(),
+            at: self.at.clone(),
             nregs: self.nregs,
             nparams: self.nparams,
             consts: self.consts.iter().map(fresh).collect(),
@@ -563,7 +569,7 @@ impl Code {
 /// Fold each `Fuel` that comes right before an operator or a comparison jump into it, so the
 /// pair takes one dispatch. The same steps are charged at the same point, so fuel and errors
 /// stay exactly as they were; the second instruction stays in place for jumps that land on it.
-fn fuse(ins: &mut [Ins]) {
+fn fuse(ins: &mut [Ins], at: &mut [usize]) {
     for i in 0..ins.len().saturating_sub(2) {
         let Ins::Fuel(n) = ins[i] else { continue };
         let Ok(fuel) = u16::try_from(n) else { continue };
@@ -572,6 +578,7 @@ fn fuse(ins: &mut [Ins]) {
             Ins::JumpIfNotOp { op, a, b, to } => Ins::FuelJumpIfNotOp { fuel, op, a, b, to },
             _ => continue,
         };
+        at[i] = at[i + 1];
     }
     // A jump to a return returns at once, and a move into the register that the next
     // instruction returns returns its source. Neither skips a Fuel instruction, so fuel is the
@@ -622,6 +629,9 @@ struct Ctx<'a> {
     owner: &'a Arc<Def>,
     comp: &'a Str,
     ins: Vec<Ins>,
+    /// `Code::at`, and the expression that is being compiled.
+    at: Vec<usize>,
+    now: usize,
     consts: Vec<Value>,
     names: Vec<Str>,
     name_ix: HashMap<String, u32>,
@@ -658,6 +668,8 @@ fn compile_body(n: u32, body: &Expr, owner: &Arc<Def>, comp: &Str, outer: Vec<Lo
         owner,
         comp,
         ins: Vec::new(),
+        at: Vec::new(),
+        now: address(body),
         consts: Vec::new(),
         names: Vec::new(),
         name_ix: HashMap::new(),
@@ -680,11 +692,12 @@ fn compile_body(n: u32, body: &Expr, owner: &Arc<Def>, comp: &Str, outer: Vec<Lo
     let dst = cx.reg();
     cx.expr(body, dst, true);
     cx.emit(Ins::Ret { src: dst });
-    fuse(&mut cx.ins);
+    fuse(&mut cx.ins, &mut cx.at);
     let caps = cx.caps;
     let around = caps.iter().map(|&at| (cx.outer.len() - 1 - at) as u32).collect();
     let code = Code {
         ins: cx.ins,
+        at: cx.at.into(),
         nregs: cx.max,
         nparams: n,
         consts: cx.consts,
@@ -758,13 +771,11 @@ impl<'a> Ctx<'a> {
                 return;
             }
             self.open_fuel = Some(self.ins.len());
-            self.ins.push(i);
-            return;
-        }
-        if !keeps_open {
+        } else if !keeps_open {
             self.open_fuel = None;
         }
         self.ins.push(i);
+        self.at.push(self.now);
     }
 
     /// Take back the step just charged for a node that goes to the evaluator after all.
@@ -870,6 +881,12 @@ impl<'a> Ctx<'a> {
 
     /// Compile `e` so its value ends up in `dst`. `tail`: its value is the function's result.
     fn expr(&mut self, e: &Expr, dst: Reg, tail: bool) {
+        let around = std::mem::replace(&mut self.now, address(e));
+        self.node(e, dst, tail);
+        self.now = around;
+    }
+
+    fn node(&mut self, e: &Expr, dst: Reg, tail: bool) {
         // Every operation charges its step where it starts, as the evaluator does.
         if crate::eval::costs_fuel(&e.k) && !matches!(e.k, ExprKind::Resume { .. } | ExprKind::BRef { .. } | ExprKind::Method { d: None, .. }) {
             self.emit(Ins::Fuel(1));
@@ -1164,10 +1181,12 @@ impl<'a> Ctx<'a> {
             && let Some(op) = Op2::of(name).filter(|o| o.compares())
         {
             // The call's own step, as `expr` would charge it.
+            let around = std::mem::replace(&mut self.now, address(c));
             self.emit(Ins::Fuel(1));
             let (a, b) = self.operands(args);
             let at = self.ins.len();
             self.emit(Ins::JumpIfNotOp { op, a, b, to: 0 });
+            self.now = around;
             return at;
         }
         let cr = self.reg();
@@ -1287,7 +1306,7 @@ impl Runtime {
     fn enter(&self, f: impl FnOnce() -> R<Value>) -> R<Value> {
         let d = self.depth.get();
         if d >= MAX_CALL_DEPTH {
-            return fail("runtime", "Maximum call stack size exceeded");
+            return fail("runtime", crate::eval::TOO_DEEP);
         }
         self.depth.set(d + 1);
         if d + 1 > self.max_depth.get() {
@@ -1327,6 +1346,7 @@ impl Runtime {
         // against MAX_CALL_DEPTH. An error returns from `exec` at once (`run_code` drops the
         // stack), as it did when each call was its own `exec`.
         let mut frames: Vec<Saved> = Vec::new();
+        let mut left = Trails::new();
         // Registers are read through `regs`, a pointer to this frame, without bounds checks:
         // `verify` checked when the code was compiled that every register named is below
         // `nregs`, and the frame always holds `nregs`. The pointer is taken again whenever the
@@ -1381,7 +1401,16 @@ impl Runtime {
             }};
         }
         loop {
-            let r = loop {
+            let r = 'run: loop {
+                // What an instruction answers; an error leaves the loop to be told where it was.
+                macro_rules! ok {
+                    ($r:expr) => {
+                        match $r {
+                            Ok(v) => v,
+                            Err(e) => break 'run Err(e),
+                        }
+                    };
+                }
                 // SAFETY: `verify` checked that every jump lands inside the code and that it ends
                 // with Ret, so `pc` never runs past the end.
                 // SAFETY: see `cp` and `dp` above.
@@ -1390,7 +1419,7 @@ impl Runtime {
                 let i = unsafe { code.ins.get_unchecked(pc) };
                 pc += 1;
                 match i {
-                    Ins::Fuel(n) => self.charge_steps(*n as i64)?,
+                    Ins::Fuel(n) => ok!(self.charge_steps(*n as i64)),
                     // `verify` checked the index.
                     Ins::Const { dst, k } => put!((*dst), dup(unsafe { code.consts.get_unchecked(*k as usize) })),
                     Ins::Move { dst, src } => put!((*dst), dup(rg!(*src))),
@@ -1408,7 +1437,7 @@ impl Runtime {
                                 let t = self.target_of(&c.h, *n);
                                 if matches!(t, Target::General) {
                                     let a = take!(*args, *n);
-                                    let v = self.apply_def_general(&c.h, a)?;
+                                    let v = ok!(self.apply_def_general(&c.h, a));
                                     if *tail {
                                         break Ok(v);
                                     }
@@ -1424,27 +1453,30 @@ impl Runtime {
                             Target::Code(_, Kind::Plain) => true,
                             Target::Code(_, Kind::Edge(e)) => {
                                 // SAFETY: as in CallBuiltin, and `stays` only reads.
-                                self.stays(e, unsafe { std::slice::from_raw_parts(regs.add(at), n) })?
+                                ok!(self.stays(e, unsafe { std::slice::from_raw_parts(regs.add(at), n) }))
                             }
                             _ => false,
                         };
                         let v = match target {
                             Target::Jet(j) => {
                                 let a = take!(at, n);
-                                j(self, &a, &[])?
+                                ok!(j(self, &a, &[]))
                             }
                             Target::Code(c2, _) if plain => {
                                 let nr = c2.nregs as usize;
                                 if *tail {
                                     // Reuse this frame: the arguments move to the front.
-                                    if own.is_some() || clo.is_some() {
-                                        // This frame owns its code, and `c2` lives in it.
-                                        let keep = c2.clone();
-                                        cp = &*keep;
-                                        own = Some(keep);
-                                        clo = None;
-                                    } else {
-                                        cp = &**c2;
+                                    let next: *const Code = &**c2;
+                                    // A function that ends with a call of itself is a loop, and
+                                    // goes on with the code it has.
+                                    if !std::ptr::eq(cp, next) {
+                                        if own.is_some() || clo.is_some() {
+                                            // This frame owns its code, and `c2` lives in it.
+                                            left.at_owned(cp, pc, held(cp, root, own.replace(c2.clone()), clo.take()));
+                                        } else {
+                                            left.at(cp, pc);
+                                        }
+                                        cp = next;
                                     }
                                     dp = &self.no_dicts;
                                     self.move_args(stack, base, at, n, nr);
@@ -1455,10 +1487,10 @@ impl Runtime {
                                 // The callee's frame goes on top: its arguments, then Unit.
                                 let callee: *const Code = &**c2;
                                 let dst = *dst;
-                                self.push_frame()?;
+                                ok!(self.push_frame());
                                 let top = stack.len();
                                 open_frame(stack, base + at, n, nr);
-                                frames.push(Saved { cp, own: own.take(), clo: clo.take(), dp, pc, base, dst });
+                                frames.push(Saved { cp, own: own.take(), clo: clo.take(), dp, pc, base, dst, trail: left.enter() });
                                 cp = callee;
                                 dp = &self.no_dicts;
                                 base = top;
@@ -1468,15 +1500,15 @@ impl Runtime {
                             }
                             Target::Code(c2, Kind::Edge(e)) => {
                                 let (c2, e, a) = (c2.clone(), e.clone(), take!(at, n));
-                                self.in_region(&e, a, |a| self.run_code(c2, None, self.no_dicts(), a))?
+                                ok!(self.in_region(&e, a, |a| self.run_code(c2, None, self.no_dicts(), a)))
                             }
                             Target::Code(c2, _) => {
                                 let c2 = c2.clone();
-                                self.constant_of(&c.h, || self.run_code(c2.clone(), None, self.no_dicts(), vec![]))?
+                                ok!(self.constant_of(&c.h, || self.run_code(c2.clone(), None, self.no_dicts(), vec![])))
                             }
                             Target::General => {
                                 let a = take!(at, n);
-                                self.apply_def_general(&c.h, a)?
+                                ok!(self.apply_def_general(&c.h, a))
                             }
                         };
                         if *tail {
@@ -1492,26 +1524,26 @@ impl Runtime {
                         };
                         let v = match v {
                             Some(v) => v,
-                            None => self.op2_slow(*op, x, y)?,
+                            None => ok!(self.op2_slow(*op, x, y)),
                         };
                         put!((*dst), v);
                     }
                     Ins::Compare { d, dst, op, a, b } => {
-                        let by = self.eval_dict(code.dictexprs[*d as usize].get(), &code.comp, dicts, &code.owner)?;
-                        put!((*dst), crate::ordered::compare(self, op.name(), src!(*a), src!(*b), &[by])?);
+                        let by = ok!(self.eval_dict(code.dictexprs[*d as usize].get(), &code.comp, dicts, &code.owner));
+                        put!((*dst), ok!(crate::ordered::compare(self, op.name(), src!(*a), src!(*b), &[by])));
                     }
                     Ins::JumpIfNotOp { op, a, b, to } => {
                         let (x, y) = (src!(*a), src!(*b));
                         let holds = match (x, y) {
                             (Value::Int(x), Value::Int(y)) => op.holds(*x, *y),
-                            _ => self.op2_slow(*op, x, y)?.truthy(),
+                            _ => ok!(self.op2_slow(*op, x, y)).truthy(),
                         };
                         if !holds {
                             pc = *to as usize;
                         }
                     }
                     Ins::FuelOp2 { fuel, dst, op, a, b } => {
-                        self.charge_steps(*fuel as i64)?;
+                        ok!(self.charge_steps(*fuel as i64));
                         let (x, y) = (src!(*a), src!(*b));
                         let v = match (x, y) {
                             (Value::Int(x), Value::Int(y)) => op.ints(*x, *y),
@@ -1519,18 +1551,18 @@ impl Runtime {
                         };
                         let v = match v {
                             Some(v) => v,
-                            None => self.op2_slow(*op, x, y)?,
+                            None => ok!(self.op2_slow(*op, x, y)),
                         };
                         put!((*dst), v);
                         // Past the Op2 this one stands for (`verify` checked it is there).
                         pc += 1;
                     }
                     Ins::FuelJumpIfNotOp { fuel, op, a, b, to } => {
-                        self.charge_steps(*fuel as i64)?;
+                        ok!(self.charge_steps(*fuel as i64));
                         let (x, y) = (src!(*a), src!(*b));
                         let holds = match (x, y) {
                             (Value::Int(x), Value::Int(y)) => op.holds(*x, *y),
-                            _ => self.op2_slow(*op, x, y)?.truthy(),
+                            _ => ok!(self.op2_slow(*op, x, y)).truthy(),
                         };
                         pc = if holds { pc + 1 } else { *to as usize };
                     }
@@ -1543,12 +1575,12 @@ impl Runtime {
                             // that they lie inside the frame; nothing below touches this stack.
                             let a = unsafe { std::slice::from_raw_parts(regs.add(at), *n as usize) };
                             if let Some(r) = crate::builtins::answer(self, g, nm, a, &[]) {
-                                put!((*dst), r?);
+                                put!((*dst), ok!(r));
                                 continue;
                             }
                         }
                         let a = take!(at, *n);
-                        let v = self.builtin(nm, a, &[])?;
+                        let v = ok!(self.builtin(nm, a, &[]));
                         if let Some(g) = crate::builtins::answers_of(nm) {
                             let _ = code.known[k].set(g);
                         }
@@ -1564,8 +1596,10 @@ impl Runtime {
                                 let vm = c.vm.as_ref().unwrap();
                                 let (callee, cdp, nr): (*const Code, *const Arc<[Value]>, usize) = (&*vm.code, &c.dicts, vm.code.nregs as usize);
                                 if *tail {
-                                    clo = Some(c);
-                                    own = None;
+                                    let (own, clo) = (own.take(), clo.replace(c));
+                                    if !std::ptr::eq(cp, callee) {
+                                        left.at_owned(cp, pc, held(cp, root, own, clo));
+                                    }
                                     cp = callee;
                                     dp = cdp;
                                     self.move_args(stack, base, at, n, nr);
@@ -1574,10 +1608,10 @@ impl Runtime {
                                     continue;
                                 }
                                 let dst = *dst;
-                                self.push_frame()?;
+                                ok!(self.push_frame());
                                 let top = stack.len();
                                 open_frame(stack, base + at, n, nr);
-                                frames.push(Saved { cp, own: own.take(), clo: clo.replace(c), dp, pc, base, dst });
+                                frames.push(Saved { cp, own: own.take(), clo: clo.replace(c), dp, pc, base, dst, trail: left.enter() });
                                 cp = callee;
                                 dp = cdp;
                                 base = top;
@@ -1588,7 +1622,7 @@ impl Runtime {
                             fv => fv,
                         };
                         let a = take!(*args, *n);
-                        let v = self.apply(&fv, a)?;
+                        let v = ok!(self.apply(&fv, a));
                         if *tail {
                             break Ok(v);
                         }
@@ -1702,7 +1736,7 @@ impl Runtime {
                         let exprs = &code.dictlists[*ds as usize];
                         let mut vs = Vec::with_capacity(exprs.len());
                         for e in exprs {
-                            vs.push(self.eval_dict(e.get(), &code.comp, dicts, &code.owner)?);
+                            vs.push(ok!(self.eval_dict(e.get(), &code.comp, dicts, &code.owner)));
                         }
                         let name = code.names[*name as usize].to_string();
                         *rgm!(*dst) = if *builtin {
@@ -1712,11 +1746,11 @@ impl Runtime {
                         };
                     }
                     Ins::Method { dst, name, d } => {
-                        let dict = self.eval_dict(code.dictexprs[*d as usize].get(), &code.comp, dicts, &code.owner)?;
+                        let dict = ok!(self.eval_dict(code.dictexprs[*d as usize].get(), &code.comp, dicts, &code.owner));
                         put!((*dst), dict.field(&code.names[*name as usize]).cloned().unwrap_or_default());
                     }
                     Ins::DictOf { dst, d } => {
-                        put!((*dst), self.eval_dict(code.dictexprs[*d as usize].get(), &code.comp, dicts, &code.owner)?);
+                        put!((*dst), ok!(self.eval_dict(code.dictexprs[*d as usize].get(), &code.comp, dicts, &code.owner)));
                     }
                     Ins::Tree { dst, node } => {
                         let t = &code.trees[*node as usize];
@@ -1728,7 +1762,7 @@ impl Runtime {
                             };
                             env = env.push(v);
                         }
-                        let v = self.eval_tree(t.expr.get(), &env, &code.comp, dicts, &code.owner)?;
+                        let v = ok!(self.eval_tree(t.expr.get(), &env, &code.comp, dicts, &code.owner));
                         put!((*dst), v);
                     }
                     Ins::Handle { dst, init, node, body } => {
@@ -1760,10 +1794,7 @@ impl Runtime {
                         let fr = crate::eval::Frame { comp: code.comp.clone(), dicts: dicts.clone(), owner: Some(code.owner.clone()) };
                         let first = std::mem::take(rgm!(*init));
                         let v = self.handle(t.expr.get(), &env, &fr, first, || self.run_code(l.code.clone(), Some(thunk.clone()), dicts.clone(), vec![]));
-                        match v {
-                            Ok(v) => put!((*dst), v),
-                            Err(e) => break Err(e),
-                        }
+                        put!((*dst), ok!(v));
                     }
                     Ins::Ret { src } => {
                         let v = std::mem::take(rgm!(*src));
@@ -1771,6 +1802,7 @@ impl Runtime {
                             // Straight back to the caller (the same as below, without the trip).
                             Some(s) => {
                                 clear(stack, base);
+                                left.back(s.trail);
                                 self.depth.set(self.depth.get() - 1);
                                 cp = s.cp;
                                 dp = s.dp;
@@ -1793,9 +1825,25 @@ impl Runtime {
                 Ok(v) => v,
                 // SAFETY: see `cp`.
                 Err(Ctl::Early(v)) if !unsafe { &*cp }.thunk => v,
+                Err(Ctl::Err(mut e)) => {
+                    let t = e.trace_mut();
+                    // SAFETY: each frame's code is alive, as it is while the frame runs.
+                    left.tell(t, unsafe { &*cp }, pc);
+                    for s in frames.iter().rev() {
+                        t.leave();
+                        left.back(s.trail);
+                        left.tell(t, unsafe { &*s.cp }, s.pc);
+                    }
+                    // The body of a `handle` is in the function that the `handle` is in.
+                    if !root.thunk {
+                        t.leave();
+                    }
+                    return Err(Ctl::Err(e));
+                }
                 Err(e) => return Err(e),
             };
             let Some(s) = frames.pop() else { return Ok(v) };
+            left.back(s.trail);
             self.depth.set(self.depth.get() - 1);
             cp = s.cp;
             dp = s.dp;
@@ -1813,7 +1861,7 @@ impl Runtime {
     fn push_frame(&self) -> R<()> {
         let d = self.depth.get();
         if d >= MAX_CALL_DEPTH {
-            return fail("runtime", "Maximum call stack size exceeded");
+            return fail("runtime", crate::eval::TOO_DEEP);
         }
         self.depth.set(d + 1);
         if d + 1 > self.max_depth.get() {
@@ -1977,6 +2025,127 @@ pub(crate) struct FieldSlot {
     at: std::sync::atomic::AtomicUsize,
 }
 
+/// A place that a frame went on from with other code, by a call in tail position.
+#[derive(Clone, Copy)]
+struct Left {
+    code: *const Code,
+    /// After the call.
+    pc: u32,
+    /// So many places of the frame before this one are not kept.
+    skipped: u32,
+}
+
+/// So many of a frame's places are kept: the first ones, and the last.
+const PLACES: u32 = 8;
+
+/// Where the frames of a run went on from with other code. A call in tail position reuses the
+/// frame, so an error could not say otherwise how it got to the code that failed.
+struct Trails {
+    /// The places of every frame that has some, the innermost frame's last. Those from `own` to
+    /// `top` are of the frame that runs.
+    near: [MaybeUninit<Left>; PLACES as usize],
+    /// Those that don't fit there, and what keeps code alive that nothing else does.
+    far: Option<Box<Far>>,
+    own: u32,
+    top: u32,
+}
+
+#[derive(Default)]
+struct Far {
+    places: Vec<Left>,
+    held: Vec<(usize, Arc<Code>)>,
+}
+
+impl Trails {
+    fn new() -> Trails {
+        Trails { near: [const { MaybeUninit::uninit() }; PLACES as usize], far: None, own: 0, top: 0 }
+    }
+
+    /// The frame that runs goes on with other code, from before `pc` of `code`.
+    #[inline(always)]
+    fn at(&mut self, code: *const Code, pc: usize) {
+        let mut left = Left { code, pc: pc as u32, skipped: 0 };
+        if self.top - self.own == PLACES {
+            // The last one gives way.
+            self.top -= 1;
+            left.skipped = self.place(self.top as usize).skipped + 1;
+        }
+        match self.near.get_mut(self.top as usize) {
+            Some(slot) => _ = slot.write(left),
+            None => self.put_far(left),
+        }
+        self.top += 1;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn put_far(&mut self, left: Left) {
+        let places = &mut self.far.get_or_insert_default().places;
+        places.truncate(self.top as usize - self.near.len());
+        places.push(left);
+    }
+
+    /// As `at`, for code that `held` keeps alive if anything has to.
+    #[inline(never)]
+    fn at_owned(&mut self, code: *const Code, pc: usize, held: Option<Arc<Code>>) {
+        self.at(code, pc);
+        if let Some(code) = held {
+            let (n, all) = (self.top as usize - 1, &mut self.far.get_or_insert_default().held);
+            // Those from there on are of places that are gone.
+            all.truncate(all.partition_point(|(of, _)| *of < n));
+            all.push((n, code));
+        }
+    }
+
+    /// A call puts a frame on top. Gives what `back` takes when that one returns.
+    #[inline(always)]
+    fn enter(&mut self) -> u32 {
+        std::mem::replace(&mut self.own, self.top)
+    }
+
+    #[inline(always)]
+    fn back(&mut self, own: u32) {
+        self.top = self.own;
+        self.own = own;
+    }
+
+    fn place(&self, n: usize) -> Left {
+        match self.near.get(n) {
+            // SAFETY: those below `top` are written, and only they are asked for.
+            Some(left) => unsafe { left.assume_init() },
+            None => self.far.as_ref().map(|far| far.places[n - self.near.len()]).unwrap(),
+        }
+    }
+
+    /// Say that an error comes out of the frame that runs, which is before `pc` of `code`.
+    #[cold]
+    fn tell(&self, t: &mut Trace, code: &Code, pc: usize) {
+        let mut at = |code: &Code, pc: usize, skipped| {
+            if let Some(&address) = code.at.get(pc.wrapping_sub(1)) {
+                t.calls(&code.comp, &code.owner, address, skipped);
+            }
+            t.leave();
+        };
+        at(code, pc, 0);
+        let mut skipped = 0;
+        for n in (self.own..self.top).rev() {
+            let left = self.place(n as usize);
+            // SAFETY: `held` keeps the code alive, or what holds the code of the frame does.
+            at(unsafe { &*left.code }, left.pc as usize, skipped as usize);
+            skipped = left.skipped;
+        }
+    }
+}
+
+/// What keeps `code` alive after the frame that ran it as `own` or as that of `clo` went on with
+/// other code. None if something else does: whoever runs `root`, or what holds the frame's code.
+fn held(code: *const Code, root: &Code, own: Option<Arc<Code>>, clo: Option<Arc<Closure>>) -> Option<Arc<Code>> {
+    if std::ptr::eq(code, root) {
+        return None;
+    }
+    own.or_else(|| clo?.vm.as_ref().map(|vm| vm.code.clone()))
+}
+
 /// A caller's state while a compiled call it made runs (see `exec`).
 struct Saved {
     cp: *const Code,
@@ -1986,6 +2155,7 @@ struct Saved {
     pc: usize,
     base: usize,
     dst: Reg,
+    trail: u32,
 }
 
 fn pooled() -> Vec<Value> {

@@ -347,6 +347,26 @@ There are no loops and no variables that change. Where you'd write a loop, use `
 
 **An `Int` has 64 bits.** It runs from -9223372036854775808 to 9223372036854775807, and keeps every digit in a table and in JSON. Arithmetic that would leave that range stops with an error instead of wrapping around. A browser's JavaScript rounds the whole numbers above 2^53 in the JSON it reads, so send it longer ids as `Text`.
 
+**When code stops with an error**, the error shows the line it was on, and the notes below say which calls led there:
+
+```sh
+shadow run sumOfSquares "[3, 5000000000]"
+```
+
+```
+error[S0704]: Int overflow: 5000000000 * 5000000000 does not fit in a 64-bit whole number
+ --> square:2:3
+  |
+2 |   n * n
+  |   ^^^^^
+  |
+  = note: called from `sumOfSquares`, line 2: `square(x)`
+
+For more information about this error, try `shadow explain S0704`.
+```
+
+Lines count from the start of each function, as `shadow view square` prints it. A test that stops with an error says the same, and so does a server's log.
+
 **Text is Unicode.** A character is what a person sees as one character, so emoji, flags and accented letters are never cut in half: `Text.length("👍🏽") == 1`, `Text.length("🇳🇴🇸🇪") == 2`, and `Text.substring`, `Text.split` and `Text.contains` work in whole characters. Text is also kept in one canonical form (Unicode NFC), so "é" typed as one character or as "e" plus an accent is the same Text, compares equal and gives the same hash. When you need the lower levels, `Text.codePoints(t)` gives the Unicode code points as `Int`s and `std.Text.bytes(t)` the UTF-8 bytes. Escapes in text are `\n`, `\t`, `\r`, `\"`, `\\` and `\u{1F600}` for any code point. Source can't hold a character that nobody sees, such as a zero-width space or one that turns the direction of the text around it, since code with one could read differently from what it does (`S0113`). Write it as an escape, `"\u{200b}"`, or have `shadow fix` do that.
 
 **Raw text** starts with `"""` and ends at the next `"""`. Inside it, `"` and `\` are plain characters and `${` is not special, so JSON and CSS read as written. It may span lines: a line break right after the opening quotes is dropped, and when the closing quotes sit on their own line, their indent comes off every line.
@@ -1089,7 +1109,7 @@ The server keeps you safe from a few classic mistakes:
 - A request body over 1 MiB (or the route's `Router.limit`, below) gets `413` before any code runs.
 - Header values with line breaks are refused (no header injection), and code can't set the headers the server owns, such as `content-length` or `x-shadow-*`, `content-security-policy` or `x-content-type-options` (every response is sent with `nosniff`). What other sites may do is said with [`Router.cors`](#one-router-for-the-whole-app-guards-layers-and-a-fallback), and headers that have browsers turn to another site, such as `reporting-endpoints`, are refused. So is HTML as a `Content-Type`: make pages with markup and `Response.html`, which escapes what goes in. Anything else that a browser would run, such as SVG, XML or JavaScript, is sent as a download.
 - An answer that isn't a page has a Content-Security-Policy too, so nothing in it loads from another site when somebody opens it in a tab. What `Http.read` or `Http.send` gave you can be returned as it is, and follows the same rules: the headers that code can't set are left out, and a page is a download.
-- If your code fails, the client gets a `500` that says only `internal error (error <id>)`; a browser gets a page with that id. The real error goes to the server log under the same id, so you can find it. On `dev`, opened on your own machine, the page also says what went wrong and in which function.
+- If your code fails, the client gets a `500` that says only `internal error (error <id>)`; a browser gets a page with that id. The real error goes to the server log under the same id, with the line it was on and the calls that led there. On `dev`, opened on your own machine, the page says all of that too.
 
 `Response`, `Request` and `Json` are ordinary values, so tests can check them. `shadow run` takes a request as text, like `shadow run notes.search "GET /search?q=1"`, or as JSON with `method`, `path`, `headers` and `body`:
 

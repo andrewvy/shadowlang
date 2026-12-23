@@ -6,8 +6,8 @@ mod lines;
 
 use crate::attributes;
 use crate::core::{
-    copied_from, eff_param_index, is_eff_param, is_local_eff, map_children, msg_only_param, parse_local_eff, pat_binds, spread_from, typedef_name, unversioned,
-    walk_expr, walk_type, written_scalar,
+    children, copied_from, eff_param_index, is_eff_param, is_local_eff, map_children, msg_only_param, parse_local_eff, pat_binds, spread_from, typedef_name,
+    unversioned, walk_expr, walk_type, written_scalar,
 };
 use crate::parser::bin_prec;
 use crate::resolve::{NameCtx, value_named};
@@ -17,6 +17,7 @@ use shadow_core::short_hash;
 use shadow_core::text::{escape, unseen, written_out};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 
 use lines::{Arg, At, Line};
 
@@ -298,13 +299,52 @@ pub fn print_def(name: &str, d: &Def, h: &str, names: &dyn Names) -> String {
 
 /// The same, with functions in lines of at most `width` characters, where they can break.
 pub fn print_def_in(width: usize, name: &str, d: &Def, h: &str, names: &dyn Names) -> String {
+    print_hiding(None, width, name, d, h, names)
+}
+
+/// [`print_def`], and where in it the expression is that `path` leads to from the definition's
+/// body: at each step, the child ([`children`]) that is next. For one that prints as a part of the
+/// code around it, as `Text.of(x)` does in `"${x}"`, it is where that code is.
+pub fn print_def_at(name: &str, d: &Def, h: &str, names: &dyn Names, path: &[usize]) -> (String, Option<Range<usize>>) {
+    let text = print_def(name, d, h, names);
+    let hiding = |path: &[usize]| print_hiding(Some(path), WIDTH, name, d, h, names);
+    let at = (0..=path.len()).rev().find_map(|n| hidden_part(&text, &hiding(&path[..n])));
+    (text, at)
+}
+
+/// Prints in the place of each character of an expression that is looked for. Code has the same
+/// layout then, and differs from what it is otherwise only where that expression is.
+const HIDDEN: char = '\u{e000}';
+
+/// `s` with all but its line breaks and the spaces that lines start with hidden.
+fn hide(s: &str) -> String {
+    let mut starts = false;
+    let hidden = s.chars().flat_map(|c| {
+        starts = c == '\n' || starts && c == ' ';
+        std::iter::repeat_n(if starts { c } else { HIDDEN }, if starts { 1 } else { c.len_utf16() })
+    });
+    hidden.collect()
+}
+
+/// The part of `text` that is hidden in `hiding`, which is the same otherwise.
+fn hidden_part(text: &str, hiding: &str) -> Option<Range<usize>> {
+    let same = |(a, b): &(char, char)| a == b;
+    let from: usize = text.chars().zip(hiding.chars()).take_while(same).map(|(c, _)| c.len_utf8()).sum();
+    let (rest, hidden) = (&text[from..], &hiding[from..]);
+    let after: usize = rest.chars().rev().zip(hidden.chars().rev()).take_while(same).map(|(c, _)| c.len_utf8()).sum();
+    let hidden = &hidden[..hidden.len() - after];
+    let only = hidden.contains(HIDDEN) && hidden.chars().all(|c| matches!(c, HIDDEN | '\n' | ' '));
+    only.then_some(from..text.len() - after)
+}
+
+fn print_hiding(hide: Option<&[usize]>, width: usize, name: &str, d: &Def, h: &str, names: &dyn Names) -> String {
     match d {
         Def::Type(t) if t.trait_ || t.effect => print_trait(name, t, names),
         Def::Type(t) => print_type_def(name, t, names),
         Def::Table(t) => print_table_def(name, t, h, names),
         Def::Lib(l) => print_lib_def(name, l),
         Def::Fn(t) | Def::Test(t) => {
-            let p = Printer { width, ..Printer::new(names, h, &tps_of(t)) };
+            let p = Printer { width, hide, ..Printer::new(names, h, &tps_of(t)) };
             if t.impl_.is_some() { print_impl(name, t, &p) } else { print_term(name, t, matches!(d, Def::Test(_)), &p) }
         }
     }
@@ -372,6 +412,7 @@ fn print_trait(name: &str, d: &TypeDef, names: &dyn Names) -> String {
 fn print_impl(name: &str, d: &TermDef, p: &Printer) -> String {
     let (tps, names) = (&p.tps, p.names);
     let d = &TermDef { body: p.unhidden(d.body.clone()), ..d.clone() };
+    p.look_in(&d.body);
     let Type::Fn { ret, .. } = &d.sig else { return String::new() };
     let Type::Named { h: th, args } = &**ret else { return String::new() };
     let arg0 = args.as_ref().and_then(|a| a.first()).map(|a| print_type(a, names, None, tps)).unwrap_or_default();
@@ -600,6 +641,7 @@ fn implicit_msg_param(d: &TermDef) -> Option<usize> {
 
 fn print_term(name: &str, d: &TermDef, test: bool, p: &Printer) -> String {
     let d = &TermDef { body: p.unhidden(d.body.clone()), ..d.clone() };
+    p.look_in(&d.body);
     let ExprKind::Lam { params, body } = &d.body.k else { return String::new() };
     let scope: Vec<String> = params.iter().map(|x| x.n.clone()).collect();
     let text = p.block_body(body, &scope, 1);
@@ -688,6 +730,9 @@ struct Printer<'a> {
     parts: RefCell<HashMap<*const Expr, Option<String>>>,
     /// How each value that has a name is written here, by what it is.
     values: RefCell<HashMap<Named, String>>,
+    /// Which expression prints [`HIDDEN`] (`print_def_at`), and where that is once it is known.
+    hide: Option<&'a [usize]>,
+    hidden: Cell<*const Expr>,
 }
 
 fn call_of<'e>(x: &'e Expr, name: &str) -> Option<&'e [Expr]> {
@@ -943,7 +988,20 @@ impl<'a> Printer<'a> {
             line: Cell::new(Line::Any),
             parts: RefCell::default(),
             values: RefCell::default(),
+            hide: None,
+            hidden: Cell::new(std::ptr::null()),
         }
+    }
+
+    /// Find what to hide in the body that prints now.
+    fn look_in(&self, body: &Expr) {
+        let found = self.hide.and_then(|path| path.iter().try_fold(body, |e, i| children(e).get(*i).copied()));
+        self.hidden.set(found.map_or(std::ptr::null(), std::ptr::from_ref));
+    }
+
+    /// `s`, which is how `e` prints, unless that is what to hide.
+    fn shown(&self, e: &Expr, s: String) -> String {
+        if std::ptr::eq(self.hidden.get(), e) { hide(&s) } else { s }
     }
 
     /// A value that has a name, as it is written here: `builtin.Text.split` and `Shape.Circle`
@@ -1123,7 +1181,7 @@ impl<'a> Printer<'a> {
                 _ => true,
             };
         let f = after_word(self.operand(f, VALUE, scope, at));
-        if bare { f } else { self.among(&format!("{f}("), &args, ")", scope, at) }
+        self.shown(e, if bare { f } else { self.among(&format!("{f}("), &args, ")", scope, at) })
     }
 
     /// A `++` chain of text and Text.of calls prints back as the text it came from
@@ -1286,6 +1344,12 @@ impl<'a> Printer<'a> {
     }
 
     fn expr_inner(&self, e: &Expr, scope: &[String], at: At) -> String {
+        let s = self.code(e, scope, at);
+        // Of a pipe, only the last step is this call.
+        if is_pipe(e) { s } else { self.shown(e, s) }
+    }
+
+    fn code(&self, e: &Expr, scope: &[String], at: At) -> String {
         match &e.k {
             ExprKind::Lit { v: Value::String(t), raw: true } if fits_raw(t) => self.raw_text(t, at.depth),
             ExprKind::Lit { v, .. } => {

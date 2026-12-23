@@ -6,7 +6,7 @@
 //! that holds its data: a first admin token, a backfill, a repair.
 
 use crate::Args;
-use crate::workspace::{Data, R, Workspace, err, open_data_store, open_workspace, open_workspace_with};
+use crate::workspace::{Data, Error, R, Workspace, err, open_data_store, open_workspace, open_workspace_with};
 use shadow_core::ast::{Def, Type};
 use shadow_runtime::Value as V;
 use std::collections::HashSet;
@@ -44,6 +44,7 @@ async fn release(lease: Lease) {
 
 /// What a function of an environment takes: its hash and parameter types.
 pub struct Served {
+    name: String,
     pub hash: String,
     pub params: Vec<Type>,
     ret: Type,
@@ -55,7 +56,7 @@ async fn served(ws: &mut Workspace, env: &str, name: &str) -> R<Served> {
     let (rec, _) = ws.envs.get(env).await?.ok_or_else(|| err("missing", format!("no environment {env} in this workspace")))?;
     let Some(ns_hash) = rec.ns.clone() else { return Err(err("missing", format!("{env} serves nothing yet: promote it first"))) };
     let ns = ws.envs.cb.get_ns(&ns_hash).await?;
-    let (_, h) =
+    let (name, h) =
         ws.envs.cb.lookup(&ns, name).await.map_err(|_| err("missing", format!("{env} does not serve {name}: promote the version that has it first")))?;
     let def = ws.envs.cb.get_def(&h).await?;
     let Def::Fn(td) = &*def else { return Err(err("usage", format!("{name} is not a function"))) };
@@ -63,7 +64,7 @@ async fn served(ws: &mut Workspace, env: &str, name: &str) -> R<Served> {
         Type::Fn { params, ret, .. } => (params.clone(), (**ret).clone()),
         t => (vec![], t.clone()),
     };
-    Ok(Served { hash: h, params, ret, ns })
+    Ok(Served { name, hash: h, params, ret, ns })
 }
 
 /// Call `name` as the environment `env` serves it, with its tables where `shadow serve` keeps them
@@ -104,18 +105,21 @@ async fn run(a: &Args, ws: &mut Workspace, env: &str, f: &Served, write: Option<
     let h = h.to_string();
     let res = tokio::task::spawn_blocking(move || {
         let rt = shadow_runtime::Runtime::new(defs, shadow_runtime::RuntimeOptions { handler, granted: Some(granted), fuel: Some(4_000_000_000) });
-        let v = rt.call(&h, args).map_err(|e| e.message())?;
+        let v = rt.call(&h, args)?;
         let written = match (&write, &v) {
             (None, _) => None,
             (_, V::Ctor(c)) if &*c.c == "Err" => None,
             (Some(w), V::Ctor(c)) if &*c.c == "Ok" => Some(rt.call(w, c.a.to_vec())),
             (Some(w), v) => Some(rt.call(w, vec![v.clone()])),
         };
-        Ok::<_, String>((v, written.transpose().map_err(|e| e.message())?))
+        Ok::<_, Error>((v, written.transpose()?))
     })
     .await
     .map_err(|e| err("runtime", e.to_string()))?;
-    res.map_err(|m| err("runtime", m))
+    match res {
+        Err(e) => Err(ws.envs.cb.located(&f.ns, e, Some(&f.name)).await),
+        ok => ok,
+    }
 }
 
 /// `shadow call <env> <fn> [args..] --grant A,B [--data ..] [--db ..] [--config k=v ..]`.

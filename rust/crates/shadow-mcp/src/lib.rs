@@ -720,7 +720,7 @@ async fn shadow_lint(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
 async fn shadow_run(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
     let ns = ns_of(ws, opt(a, "branch").as_deref()).await?;
     let cb = &mut ws.envs.cb;
-    let (_, hash) = cb.lookup(&ns, &need(a, "name")).await?;
+    let (name, hash) = cb.lookup(&ns, &need(a, "name")).await?;
     let def = cb.get_def(&hash).await?;
     let raw: Vec<Value> = a.get("args").and_then(Value::as_array).cloned().unwrap_or_default();
     let (params, fuel): (Vec<Type>, _) = match &*def {
@@ -748,7 +748,10 @@ async fn shadow_run(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
     })
     .await
     .map_err(|e| ToolError::Other(format!("Error: {e}")))?;
-    Ok(res?)
+    match res {
+        Err(e) => Err(cb.located(&ns, e, Some(&name)).await.into()),
+        Ok(shown) => Ok(shown),
+    }
 }
 
 async fn shadow_test(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {

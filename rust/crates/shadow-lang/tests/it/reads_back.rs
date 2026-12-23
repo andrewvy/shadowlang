@@ -3,12 +3,12 @@
 
 use indexmap::IndexMap;
 use serde_json::Value;
-use shadow_core::ast::{Def, Expr, ExprKind, TypeDef};
+use shadow_core::ast::{Def, Expr, ExprKind, TermDef, TypeDef};
 use shadow_core::strip::strip_names_owned;
 use shadow_core::text::unseen;
-use shadow_lang::core::is_builtin_typedef;
+use shadow_lang::core::{children, is_builtin_typedef, map_children};
 use shadow_lang::parse_program;
-use shadow_lang::print::{Names, print_def, print_def_in};
+use shadow_lang::print::{Names, print_def, print_def_at, print_def_in};
 use shadow_lang::resolve::{NameCtx, resolve_term_decl, resolve_type_decl, type_named};
 use shadow_lang::surface::Decl;
 use std::sync::Arc;
@@ -470,6 +470,71 @@ fn printed_code_reads_back_as_what_it_was() {
         }
     }
     assert!(read > 1000, "only {read} of the programs are code");
+}
+
+/// The way from `e` to each expression in it: at each step, the child that is next.
+fn ways<'a>(e: &'a Expr, way: &mut Vec<usize>, all: &mut Vec<(Vec<usize>, &'a Expr)>) {
+    all.push((way.clone(), e));
+    for (i, c) in children(e).into_iter().enumerate() {
+        way.push(i);
+        ways(c, way, all);
+        way.pop();
+    }
+}
+
+/// `e` with a hole where `way` leads. What a pipe passes on goes to the hole that is there.
+fn with_a_hole(e: Expr, way: &[usize]) -> Expr {
+    let Some((next, rest)) = way.split_first() else {
+        let hole = Expr::new(ExprKind::Hole { name: "here".into() });
+        return match e.k {
+            ExprKind::Call { mut args, pipe: true, .. } => {
+                args.truncate(1);
+                Expr::new(ExprKind::Call { f: hole.into(), args, using: None, pipe: true })
+            }
+            _ => hole,
+        };
+    };
+    let mut i = 0..;
+    map_children(e, &mut |c| if i.next() == Some(*next) { with_a_hole(c, rest) } else { c })
+}
+
+/// An error says where it came from with the code that an expression prints as in its definition.
+#[test]
+fn a_hole_written_over_an_expression_is_read_in_its_place() {
+    let p = Program::new(&[]);
+    let (mut calls, mut exact) = (0, 0);
+    for seed in 1..=1500 {
+        let Ok(t) = p.read(&code(seed)) else { continue };
+        let Some(d) = t.1.as_term() else { continue };
+        let mut all = vec![];
+        ways(&d.body, &mut vec![], &mut all);
+        let text = p.print(&t);
+        for (way, e) in all.iter().skip(seed as usize % 16).step_by(16) {
+            let (same, at) = print_def_at(&t.0, &t.1, "", &p, way);
+            assert_eq!(same, text);
+            // Nothing prints as the function itself, or as a `let` of its own body.
+            let Some(at) = at else { continue };
+            // A name is all that can be there.
+            if text[..at.start].ends_with("using ") {
+                continue;
+            }
+            let hole = if text[..at.start].ends_with("else ") { "{ ?here }" } else { "?here" };
+            let holed = [&text[..at.start], hole, &text[at.end..]].concat();
+            let read = hashed(&p.read(&holed).unwrap_or_else(|e| panic!("seed {seed} {way:?}: {e}\n{text}\nwith a hole is\n{holed}")));
+            // What prints as a part of the code around it is said to be where that is.
+            let found = (0..=way.len()).rev().find(|n| {
+                let holed = TermDef { body: with_a_hole(d.body.clone(), &way[..*n]), ..TermDef::clone(d) }.into();
+                hashed(&(t.0.clone(), if matches!(t.1, Def::Test(_)) { Def::Test(holed) } else { Def::Fn(holed) })) == read
+            });
+            let found = found.unwrap_or_else(|| panic!("seed {seed} {way:?}: `{}` is something else in\n{text}", &text[at]));
+            if matches!(e.k, ExprKind::Call { .. }) {
+                calls += 1;
+                exact += usize::from(found == way.len());
+            }
+        }
+    }
+    // The others are written as text with code in it, or as markup.
+    assert!(calls > 100 && exact * 3 > calls * 2, "{exact} of {calls} calls have a place of their own");
 }
 
 #[test]

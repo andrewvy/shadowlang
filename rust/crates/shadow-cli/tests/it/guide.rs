@@ -36,6 +36,20 @@ fn the_guide_answers_by_topic() {
     assert!(!ok && typo.contains("S0504"), "{typo}");
 }
 
+/// The guide shows what code says that stops with an error, for a command that it gives.
+#[test]
+fn its_error_is_the_one_that_the_code_stops_with() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path();
+    assert!(shadow(work, &["init", "--no-std", "--no-agents", "--no-dev", "--no-app"]).0);
+    assert!(shadow(work, &["edit", &format!("{ROOT}/examples/tutorial/02-basics.shd")]).0);
+    let guide = std::fs::read_to_string(format!("{ROOT}/docs/getting-started.md")).unwrap();
+    let part = guide.split("**When code stops with an error**").nth(1).unwrap();
+    let blocks: Vec<&str> = part.split("```").collect();
+    assert_eq!(blocks[1], "sh\nshadow run sumOfSquares \"[3, 5000000000]\"\n");
+    assert_eq!(shadow(work, &["run", "sumOfSquares", "[3, 5000000000]"]), (false, blocks[3].trim_start().to_string()));
+}
+
 const SEARCH: &str = r#"test searchFindsSome {
   List.map(["water plants", "call mom", "call dad", "call Ann"], fn(title) => todos.add(title, title));
   todos.finish("call mom");

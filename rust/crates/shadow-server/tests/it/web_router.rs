@@ -566,7 +566,7 @@ fn oops(req: Request): Result<Text, Text> { Err("no") }
     assert!(e.contains("GET /a returns a Result whose error is Text") && e.contains("GET /b returns a Result whose error is Text"), "{e}");
     // A bad pattern is an error of the router's evaluation.
     let e = blocked(&with(r#"Router.routes([Route.get("a", page)])"#), &[("ROUTER", "r")], &[]).await;
-    assert!(e.contains("the router r could not be evaluated: Route.get \"a\" must start with /"), "{e}");
+    assert!(e.contains("the router r could not be evaluated: Route.get \"a\" must start with /, in `r`, line 2: `Route.get(\"a\", page)`"), "{e}");
     let e = blocked(&with(r#"Router.fallback(Router.fallback(Router.routes([]), page), other)"#), &[("ROUTER", "r")], &[]).await;
     assert!(e.contains("this router already has a fallback"), "{e}");
     // The router function itself: no parameters, no effects, a Router.

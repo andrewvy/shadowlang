@@ -3,6 +3,7 @@
 //! The JSON form (`to_json`) is stable field for field: agents and the editor
 //! read it, and the corpus tests compare it.
 
+use crate::trace::Trace;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::fmt;
@@ -147,6 +148,8 @@ pub struct ShadowError {
     pub file: Option<String>,
     /// The texts of the files that the errors in `detail` name, by those names.
     pub files: Vec<(String, String)>,
+    /// Where a run failed, if it was one.
+    pub trace: Option<Box<Trace>>,
 }
 
 impl ShadowError {
@@ -166,7 +169,13 @@ impl ShadowError {
             source: None,
             file: None,
             files: vec![],
+            trace: None,
         }
+    }
+
+    /// The places that the error came through, to add one.
+    pub fn trace_mut(&mut self) -> &mut Trace {
+        self.trace.get_or_insert_default()
     }
 
     pub fn simple(code: &str, message: impl Into<String>) -> ShadowError {

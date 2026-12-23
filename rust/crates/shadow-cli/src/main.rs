@@ -1699,11 +1699,13 @@ async fn run_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str) -> 
             };
             (shown, shadow_runtime::to_json(&v), events)
         })
-        .map_err(|e| e.message())
     })
     .await
     .map_err(|e| err("runtime", e.to_string()))?;
-    let (human, value, events) = res.map_err(|m| err("runtime", m))?;
+    let (human, value, events) = match res {
+        Ok(ran) => ran,
+        Err(e) => return Err(ws.envs.cb.located(&ns, e, Some(&name)).await),
+    };
     if json {
         out(true, "", json!({ "value": value, "effects": events }));
     } else {

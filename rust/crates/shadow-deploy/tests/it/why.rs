@@ -151,15 +151,15 @@ async fn only_what_is_shown_of_a_failed_test_says_more() {
     let bodies = ["total(order()) == 340", "1 / (total(order()) - 340) == 1", "total(order()) == 1"];
     let said = said(&mut live, &bodies).await;
     assert_eq!(said[0].error, None);
-    assert_eq!(said[1].error.as_deref(), Some("division by zero"));
+    assert_eq!(said[1].error.as_deref(), Some("division by zero\nin `t001`, line 2: `1 / (total(order()) - 340)`"));
     assert!(said[2].error.as_deref().is_some_and(|e| e.starts_with("`total(order()) == 1` is false\n")), "{said:?}");
 
     // Whoever promotes them reads the same, and approves what they would without it.
     let ns = live.envs.cb.ns_hash_of("main").await.unwrap();
     let (evidence, ..) = live.envs.evaluate("live", &ns, &PromoteOptions::default()).await.unwrap();
     let explained = live.envs.explained(&evidence).await;
-    assert_eq!(evidence.tests[2].error.as_deref(), Some("returned false"));
-    assert_eq!(explained.tests[2].error, said[2].error);
+    assert_eq!([1, 2].map(|i| evidence.tests[i].error.as_deref()), [Some("division by zero"), Some("returned false")]);
+    assert_eq!([1, 2].map(|i| &explained.tests[i].error), [1, 2].map(|i| &said[i].error));
     assert_eq!(evidence_core(&explained), evidence_core(&evidence));
 
     // What is kept of the runs is what it was.

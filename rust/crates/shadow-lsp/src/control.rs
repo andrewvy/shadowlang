@@ -443,7 +443,10 @@ pub async fn control(ws: &mut LspWorkspace, method: &str, p: &Value) -> R<Value>
             })
             .await
             .map_err(|e| err("runtime", e))?;
-            let (value, effects) = res?;
+            let (value, effects) = match res {
+                Ok(ran) => ran,
+                Err(e) => return Err(ws.envs.cb.located(&ns, e, Some(&name)).await),
+            };
             Ok(json!({ "value": value, "effects": effects }))
         }
         "shadow/rename" => {
