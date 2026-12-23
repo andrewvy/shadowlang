@@ -22,6 +22,7 @@ pub mod requests;
 pub mod review;
 pub mod routes;
 pub mod secrets;
+pub mod settings;
 pub mod sigs;
 pub mod sshsig;
 pub mod tables;

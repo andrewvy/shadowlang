@@ -2,13 +2,15 @@
 //! served, and say what is wrong with one that can't be.
 
 use crate::web;
+use serde_json::json;
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
+use shadow_server::handler::Log;
 use shadow_server::{ServeOptions, Server};
 use shadow_store::{MemoryStore, ObjectStore};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const APP: &str = r#"
@@ -178,6 +180,44 @@ async fn open_pages_leave_the_browser_connections_for_others() {
     };
     let (first, ()) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(first, more) }).await.unwrap();
     assert_eq!((first.status, first.body.as_str()), (200, ""));
+    srv.stop().await;
+}
+
+/// A browser says so itself, and once for each page is enough.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_log_says_which_pictures_are_left_out() {
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let heard = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = heard.clone();
+    let log: Log = Arc::new(move |l: &str| log.lock().unwrap().push(l.to_string()));
+    let opts = ServeOptions { explain: true, follow: true, ..web::local() };
+    let (srv, dir) = web::serve_app_heard(store.clone(), APP, ROUTES, &["Db"], opts, log).await;
+    for path in ["/", "/live"] {
+        let page = get(&srv, path, &[PAGE]).await;
+        let policy = page.headers["content-security-policy"].to_str().unwrap();
+        assert!(policy.contains("; img-src 'self' data:; ") && policy.ends_with("; report-uri /.well-known/shadow/dev"), "{policy}");
+    }
+    let left_out = async |page: &str, picture: &str, how: &[(&str, &str)]| {
+        let said = json!({ "document-uri": format!("http://localhost{page}"), "effective-directive": "img-src", "blocked-uri": picture });
+        let mut r = reqwest::Client::new().post(format!("http://{}/.well-known/shadow/dev", srv.addr)).body(json!({ "csp-report": said }).to_string());
+        for (k, v) in how {
+            r = r.header(*k, *v);
+        }
+        assert_eq!(r.send().await.unwrap().status(), 204);
+        std::mem::take(&mut *heard.lock().unwrap()).into_iter().filter(|l| l.contains("picture")).collect::<Vec<_>>()
+    };
+    let browser = ("content-type", "application/csp-report");
+    let says = "prod: /photos shows no pictures from https://a.example until app.router names that site: Router.images(.., [\"https://a.example\"])";
+    assert_eq!(left_out("/photos?page=2", "https://a.example/1.png?x", &[browser]).await, [says]);
+    let nothing: [&str; 0] = [];
+    assert_eq!(left_out("/photos", "https://a.example/2.png", &[browser]).await, nothing);
+    assert_eq!(left_out("/more", "https://a.example/2.png", &[browser]).await.len(), 1);
+    // A page of another site can make a browser send something here, but not this. Nor does somebody elsewhere.
+    assert_eq!(left_out("/", "https://a.example/2.png", &[("content-type", "text/plain")]).await, nothing);
+    assert_eq!(left_out("/", "https://a.example/2.png", &[browser, ("x-forwarded-for", "203.0.113.9")]).await, nothing);
+    // Another version may have named it.
+    write(&store, &dir.path().join("keys"), &srv, "second").await;
+    assert_eq!(left_out("/photos", "https://a.example/2.png", &[browser]).await, [says]);
     srv.stop().await;
 }
 

@@ -120,12 +120,14 @@ fn approvals(min: i64, not_initiator: bool) -> String {
 
 /// The reasons for an approval that what is new doesn't tell.
 fn reasons(why: &[String]) -> Vec<String> {
-    const TOLD: [&str; 8] = [
+    const TOLD: [&str; 10] = [
         "new routes: ",
         "routes pointed at other code: ",
         "effects widen: ",
         "grants widen: ",
         "now ",
+        "pictures from ",
+        "calls by pages of ",
         "one-way table change: ",
         "code from a new publisher: ",
         "code that may not do what it says: ",
@@ -186,6 +188,16 @@ fn news(look: &Look, e: &Evidence, done: bool) -> Vec<New> {
         out.extend(may('-', "may no longer use", &g.removed));
     }
     out.extend(routes(look, e));
+    out.extend(e.settings_change.iter().map(|x| {
+        let sign = if x.gone {
+            '-'
+        } else if x.wider {
+            '+'
+        } else {
+            '~'
+        };
+        new(sign, format!("{}: {}", x.what, look.names(&x.routes, 6 + width(&x.what))))
+    }));
     out.extend(tables(look, e, done));
     // Until somebody says yes to that, it is in the way.
     out.extend(

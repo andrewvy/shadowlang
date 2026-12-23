@@ -1,5 +1,5 @@
-//! HTTP library phase 6: route settings that act before any code runs (`Router.limit`,
-//! `Router.cors`), carried in the signed environment record; the builtin layers
+//! HTTP library phase 6: route settings that the server applies whatever the code does (`Router.limit`,
+//! `Router.cors`, `Router.images`), carried in the signed environment record; the builtin layers
 //! `Layer.requestId`, `Layer.securityHeaders` and `Layer.etag`; and the server's compression.
 
 use serde_json::json;
@@ -300,6 +300,79 @@ async fn a_layer_says_who_may_frame_a_page() {
     srv.stop().await;
 }
 
+/// A page shows its own pictures, and those of the sites that the routers around it name.
+const PICTURES: &str = r#"
+type app.Msg = Up
+fn app.next(n: Int, m: app.Msg): Int { n + 1 }
+fn app.view(n: Int): Html<app.Msg> { <button on:click={Up}>{n}</button> }
+fn app.page(_req: Request): Html { Html.page("Home", <h1>Hi</h1>) }
+fn app.live(_req: Request): Response { Live.app("Count", fn() => 0, app.next, app.view) }
+fn app.text(_req: Request): Text { "Hi" }
+fn app.none(_req: Request): Response { Response.html(404, <p>Hi</p>) }
+fn app.routes(): Router { Router.routes([Route.get("/page", app.page), Route.get("/live", app.live), Route.get("/text", app.text)]) |> Router.fallback(app.none) }
+fn app.router(): Router {
+  Router.merge(
+    Router.images(Router.layer(app.routes(), Layer.securityHeaders(SecurityHeaders { hsts: 0, frameAncestors: ["self"], referrerPolicy: "no-referrer" })), ["https://a.example"]),
+    Router.routes([Route.get("/own", app.page)]),
+  )
+}
+
+fn app.policy(r: Router, path: Text): Text / {Test} {
+  Option.withDefault(Response.header(Router.handle(r, Request.get(path)), "content-security-policy"), "none")
+}
+fn app.shows(r: Router, pictures: Text): Bool / {Test} {
+  let part = fn(path: Text) => Text.contains(app.policy(r, path), "; ${pictures}; object-src 'none'; ");
+  part("/page") && part("/live") && part("/nowhere") && app.policy(r, "/text") == "none"
+}
+
+test app.itsOwn { app.shows(app.routes(), "img-src 'self' data:") }
+test app.namedOnes {
+  app.shows(Router.images(app.routes(), ["https://a.example", "http://localhost:9000", "https://a.example"]), "img-src 'self' data: https://a.example http://localhost:9000")
+}
+test app.eachRouterNamesSome {
+  app.shows(Router.images(Router.images(app.routes(), ["https://a.example"]), ["https://*.b.example", "https://a.example"]), "img-src 'self' data: https://a.example https://*.b.example")
+}
+test app.any { app.shows(Router.images(Router.images(app.routes(), ["https://a.example"]), ["*"]), "img-src 'self' data: *") }
+test app.onlyInTheRouter {
+  Text.contains(app.policy(app.router(), "/page"), "img-src 'self' data: https://a.example;") && Text.contains(app.policy(app.router(), "/page"), "frame-ancestors 'self'")
+    && Text.contains(app.policy(app.router(), "/own"), "img-src 'self' data:;")
+}
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_router_names_the_sites_whose_pictures_its_pages_show() {
+    let (mut envs, h, store, dir) = codebase(PICTURES).await;
+    let ns = envs.cb.get_ns(&h).await.unwrap();
+    let results = envs.run_tests(&ns).await.unwrap();
+    assert_eq!(results.len(), 5);
+    for r in &results {
+        assert!(r.pass, "{}: {:?}", r.name, r.error);
+    }
+
+    envs.create("prod", routes(), Some(vec![]), None, "human:morgan").await.unwrap();
+    let promoted = envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
+    let settings = serde_json::to_value(promoted.record.route_settings.as_ref().unwrap()).unwrap();
+    assert_eq!((&settings["GET /page"], settings.get("GET /own")), (&json!({"images": ["https://a.example"]}), None));
+    let page = promoted.evidence.routed.unwrap().into_iter().find(|r| r.route == "GET /page").unwrap();
+    assert!(page.describe().ends_with("app.page; pictures from https://a.example"), "{}", page.describe());
+
+    let server_envs =
+        Environments::new(Codebase::new(store.clone()), Keyring::new(dir.path().join("server-keys"), store.clone()).unwrap(), EnvOptions::default());
+    let srv = serve(Codebase::new(store), server_envs, "prod", crate::web::local(), Arc::new(|_: &str| {})).await.unwrap();
+    for (path, status, pictures) in [
+        ("page", 200, "img-src 'self' data: https://a.example"),
+        ("live", 200, "img-src 'self' data: https://a.example"),
+        ("nowhere", 404, "img-src 'self' data: https://a.example"),
+        ("own", 200, "img-src 'self' data:"),
+    ] {
+        let r = reqwest::Client::new().get(format!("http://{}/{path}", srv.addr)).header("accept", "text/html").send().await.unwrap();
+        let policies: Vec<&str> = r.headers().get_all("content-security-policy").iter().map(|v| v.to_str().unwrap()).collect();
+        let has = policies.len() == 1 && policies[0].split("; ").any(|p| p == pictures);
+        assert!(r.status().as_u16() == status && has, "/{path}: {} {policies:?}", r.status());
+    }
+    srv.stop().await;
+}
+
 const TWO_POLICIES: &str = r#"
 fn two.a(_req: Request): Text { "a" }
 fn two.b(_req: Request): Text { "b" }
@@ -334,6 +407,38 @@ async fn promote_refuses_settings_that_cannot_hold() {
         (
             r#"Router.layer(Router.routes([Route.get("/x", two.a)]), Layer.securityHeaders(SecurityHeaders { hsts: 0, frameAncestors: ["none"], referrerPolicy: "sometimes" }))"#,
             "referrerPolicy \"sometimes\" is not one of",
+        ),
+        (
+            r#"Router.cors(Router.routes([Route.get("/x", two.a)]), Cors { origins: ["https://*.a.example"], methods: ["GET"], headers: [], credentials: false, maxAge: 0 })"#,
+            "\"https://*.a.example\" is not an origin: name each one, or allow any with [\"*\"]",
+        ),
+        (
+            r#"Router.images(Router.routes([Route.get("/x", two.a)]), [])"#,
+            "Router.images needs at least one site, as in [\"https://images.example\"], or [\"*\"] for any",
+        ),
+        (r#"Router.images(Router.routes([Route.get("/x", two.a)]), ["*", "https://a.example"])"#, "\"*\" already means every site, so list it alone"),
+        (
+            r#"Router.images(Router.routes([Route.get("/x", two.a)]), ["https://a.example/photos"])"#,
+            "\"https://a.example/photos\" is not a site: write \"https://a.example\"",
+        ),
+        (r#"Router.images(Router.routes([Route.get("/x", two.a)]), ["A.example"])"#, "\"A.example\" is not a site: write \"https://a.example\""),
+        (r#"Router.images(Router.routes([Route.get("/x", two.a)]), ["https://*.A.example:443"])"#, "is not a site: write \"https://*.a.example\""),
+        (
+            r#"Router.images(Router.routes([Route.get("/x", two.a)]), ["https://*.com"])"#,
+            "\"https://*.com\" is not a site: a site is scheme://host[:port], with no path",
+        ),
+        (
+            r#"Router.images(Router.routes([Route.get("/x", two.a)]), ["https://a.example; script-src *"])"#,
+            "is not a site: a site is scheme://host[:port], with no path",
+        ),
+        (
+            r#"Router.images(Router.routes([Route.get("/x", two.a)]), ["https://a.example;script-src"])"#,
+            "is not a site: a site is scheme://host[:port], with no path",
+        ),
+        (r#"Router.images(Router.routes([Route.get("/x", two.a)]), ["data:"])"#, "\"data:\" is not a site"),
+        (
+            r#"Router.images(Router.routes([Route.get("/x", two.a)]), List.map(List.range(0, 101), fn(n) => "https://a${n}.example"))"#,
+            "101 sites are more than the 100 that a page can name: write \"https://*.example.com\" for all those of one domain",
         ),
     ] {
         let src = format!("fn two.router(): Router {{ {bad} }}");

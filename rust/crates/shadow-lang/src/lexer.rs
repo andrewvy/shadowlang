@@ -79,6 +79,9 @@ const FOREIGN_SYMS: [(&str, &str, &str); 5] = [
 /// Elements that never have children, so `<br>` needs no `/>`.
 pub const MARKUP_VOID: [&str; 13] = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"];
 
+/// What `rel` can't say: it has browsers connect to another site early, which the policy of a page doesn't cover.
+pub const EARLY_LINKS: [&str; 3] = ["dns-prefetch", "preconnect", "prerender"];
+
 const ENTITIES: [(&str, &str); 15] = [
     ("amp", "&"),
     ("lt", "<"),

@@ -48,7 +48,7 @@ use shadow_runtime::html::live_page;
 use shadow_runtime::http::{Answers, answers, error_code, error_to_response, http_error, make_request, says_nothing, type_tag_of};
 use shadow_runtime::multipart;
 use shadow_runtime::receive::{self, Incoming as BodySource, Part};
-use shadow_runtime::router::{Routing, not_now, timed_out};
+use shadow_runtime::router::{RouteSettings, Routing, not_now, timed_out};
 use shadow_runtime::rules;
 use shadow_runtime::value::{Fields, Value, parse_int};
 use shadow_store::ObjectStore;
@@ -647,8 +647,8 @@ pub struct Match {
     pub params: Vec<(String, String)>,
     /// A HEAD answered by the path's GET route: the body is not sent.
     pub head: bool,
-    /// The route's body limit and CORS policy (`Router.limit`, `Router.cors`).
-    pub settings: shadow_runtime::router::RouteSettings,
+    /// What `Router.limit`, `Router.cors` and `Router.images` say of the route.
+    pub settings: RouteSettings,
 }
 
 /// The route a request reaches, by the table's rules (`shadow_runtime::router::route_request`):
@@ -682,7 +682,7 @@ fn found(rec: &EnvRecord, r: &Routing) -> Option<Match> {
     }
 }
 
-fn settings_of(rec: &EnvRecord, key: &str) -> shadow_runtime::router::RouteSettings {
+fn settings_of(rec: &EnvRecord, key: &str) -> RouteSettings {
     rec.route_settings.as_ref().and_then(|m| m.get(key)).cloned().unwrap_or_default()
 }
 
@@ -697,29 +697,14 @@ fn preflight(rec: &EnvRecord, method: &str, path: &str, headers: &[(String, Stri
     Some(Outcome::Plain { status: a.status, headers: hs, body: Bytes::new() })
 }
 
-/// The outcome with these headers added (a route's CORS headers).
-fn with_headers(o: Outcome, extra: &[(String, String)]) -> Outcome {
-    if extra.is_empty() {
-        return o;
-    }
-    match o {
-        Outcome::Plain { status, mut headers, body } => {
-            headers.extend(extra.iter().cloned());
-            Outcome::Plain { status, headers, body }
-        }
-        Outcome::Own(mut own) => {
-            own.headers.extend(extra.iter().cloned());
-            Outcome::Own(own)
-        }
-        Outcome::Body { status, mut headers, body } => {
-            headers.extend(extra.iter().cloned());
-            Outcome::Body { status, headers, body }
-        }
-        Outcome::Stream { spec, mut headers, rec, route, incoming } => {
-            headers.extend(extra.iter().cloned());
-            Outcome::Stream { spec, headers, rec, route, incoming }
-        }
-    }
+/// The outcome as it is sent to a page on `origin`: with the headers that its route's settings add to and change.
+fn with_settings(mut o: Outcome, settings: &RouteSettings, origin: Option<&str>) -> Outcome {
+    let headers = match &mut o {
+        Outcome::Plain { headers, .. } | Outcome::Body { headers, .. } | Outcome::Stream { headers, .. } => headers,
+        Outcome::Own(own) => &mut own.headers,
+    };
+    settings.sent(headers, origin);
+    o
 }
 
 /// The server's own answer for a request no route takes: `405` with `Allow`, `204` for
@@ -1503,8 +1488,6 @@ impl State {
             let base = vec![h("x-shadow-env", env), h("x-shadow-ns", short_hash(held.rec.ns.as_deref().unwrap_or_default()))];
             return Ok(unrouted(&held.rec, &routed, &method, &path, base));
         };
-        // The route's CORS headers, for an answer to a page on another origin.
-        let cors = m.settings.cors.as_ref().map(|p| p.answer_headers(header(&req.headers, "origin"))).unwrap_or_default();
         let mut sent = match self.load_body(req.body, &req.headers, &m, &held.rec).await {
             Ok(s) => s,
             Err(o) => return Ok(*o),
@@ -1541,14 +1524,14 @@ impl State {
             shadow_runtime::profile::add_global("server pool.run", t0.elapsed());
             shadow_runtime::profile::add_global("server answer until run", t0.duration_since(arrived));
             match out {
-                EvalOut::Done(o) => return Ok(with_headers(o, &cors)),
+                EvalOut::Done(o) => return Ok(with_settings(o, &m.settings, header(&req.headers, "origin"))),
                 EvalOut::File { status, headers, sha } => {
                     let o = match crate::files::find(self.store.as_ref(), &self.env, &sha).await? {
                         None => return Ok(refused(404, "no such file", headers.into_iter().filter(|(k, _)| k.starts_with("x-shadow-")).collect())),
                         Some(Saved::Whole(bytes)) => Outcome::Plain { status, headers, body: Bytes::from(bytes) },
                         Some(Saved::Parts(parts)) => self.send_parts(status, headers, &sha, parts, method == "HEAD"),
                     };
-                    return Ok(with_headers(o, &cors));
+                    return Ok(with_settings(o, &m.settings, header(&req.headers, "origin")));
                 }
                 EvalOut::Restart(now) => {
                     held = now;
@@ -1758,8 +1741,17 @@ async fn handle(st: Arc<State>, req: Request<Incoming>) -> Result<Response<Body>
     let mut headers = lower_headers(req.headers());
     let relax = plain_loopback(&st, conn, &headers);
     let explain = st.explain && relax;
-    if let Some(dev) = st.dev.as_ref().filter(|_| method == "GET" && uri.split('?').next() == Some(DEV_PATH)) {
-        return Ok(crate::dev::answer(&st, dev, &uri, &headers, explain).await);
+    if let Some(dev) = st.dev.as_ref().filter(|_| uri.split('?').next() == Some(DEV_PATH)) {
+        if method == "GET" {
+            return Ok(crate::dev::answer(&st, dev, &uri, &headers, explain).await);
+        }
+        if method == "POST" {
+            const LONGEST: usize = 64 * 1024;
+            if let Some(report) = read_body(Some(req.into_body()), &headers, LONGEST).await.filter(|_| explain) {
+                crate::dev::reported(&st, dev, &headers, &report);
+            }
+            return Ok(response(204, &[], full(Bytes::new())));
+        }
     }
     let ip = client_ip(&st, conn, &headers);
     let wants_upgrade = header(&headers, "upgrade").is_some_and(|u| u.eq_ignore_ascii_case("websocket"));
@@ -2110,6 +2102,7 @@ async fn upgrade(st: Arc<State>, mut req: Request<Incoming>, method: String, uri
         h("connection", "Upgrade"),
         h("sec-websocket-accept", tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes())),
     ];
+    let policy = policy_of(&out_headers);
     hs.extend(out_headers.into_iter().filter(|(k, _)| k.starts_with("x-shadow-") || k == "set-cookie"));
     let st2 = st.clone();
     tokio::spawn(async move {
@@ -2118,7 +2111,7 @@ async fn upgrade(st: Arc<State>, mut req: Request<Incoming>, method: String, uri
         let cfg = WebSocketConfig { max_message_size: Some(16 * 1024 * 1024), max_frame_size: Some(16 * 1024 * 1024), ..Default::default() };
         let ws = WebSocketStream::from_raw_socket(TokioIo::new(up), Role::Server, Some(cfg)).await;
         match spec {
-            StreamSpec::Live(spec) => serve_live(st2, ws, spec, rec, route, Req { method, uri, headers, body: None, client_ip }).await,
+            StreamSpec::Live(spec) => serve_live(st2, ws, spec, policy, rec, route, Req { method, uri, headers, body: None, client_ip }).await,
             StreamSpec::Socket { topics, on_open, on_message, binary } => serve_socket(st2, ws, topics, on_open, on_message, binary, rec, route).await,
             StreamSpec::Events { .. } | StreamSpec::Body { .. } => {}
         }
@@ -2344,7 +2337,12 @@ fn keeps_model(defs: &ServerDefs, was: &LiveSpec, now: &LiveSpec) -> bool {
     before == after && (!open || same(&was.update, &now.update) && same(&was.view, &now.view) && subs())
 }
 
-async fn serve_live(st: Arc<State>, ws: Ws, spec: LiveSpec, rec: Arc<EnvRecord>, route: String, again: Req) {
+/// What a page may load and who may frame it, which a browser goes by until it loads the page again.
+fn policy_of(headers: &[(String, String)]) -> Option<String> {
+    header(headers, "content-security-policy").map(String::from)
+}
+
+async fn serve_live(st: Arc<State>, ws: Ws, spec: LiveSpec, policy: Option<String>, rec: Arc<EnvRecord>, route: String, again: Req) {
     let (out, mut input) = split(ws);
     let (dtx, mut drx) = mpsc::unbounded_channel::<Delivered>();
     let (ttx, mut trx) = mpsc::unbounded_channel::<String>();
@@ -2457,15 +2455,19 @@ async fn serve_live(st: Arc<State>, ws: Ws, spec: LiveSpec, rec: Arc<EnvRecord>,
                 Some((k, run, out)) = krx.recv() => { if !step!(Step::Task(k, run, out)) { break; } }
                 Ok(()) = held_rx.changed() => {
                     // A promote moves the view to the new version. If update still takes the same model and
-                    // message types, the model carries over and the browser gets only what the new view
-                    // changed. Otherwise the page reloads and starts again from init.
+                    // message types, and the page keeps its policy, the model carries over and the browser gets
+                    // only what the new view changed. Otherwise the page reloads and starts again from init.
                     let next = held_rx.borrow_and_update().clone();
                     let Some(next) = next else { continue };
                     if next.rec.ns.is_none() || next.rec.ns == rec.ns { continue; }
                     let was = rec.clone();
                     rec = next.rec.clone();
                     let o2 = st.answer(Req { method: again.method.clone(), uri: again.uri.clone(), headers: again.headers.clone(), body: None, client_ip: again.client_ip.clone() }, true).await;
-                    let Ok(Outcome::Stream { spec: StreamSpec::Live(spec2), .. }) = o2 else {
+                    let same = |headers: &[(String, String)]| policy_of(headers) == policy;
+                    let Some(spec2) = (match o2 {
+                        Ok(Outcome::Stream { spec: StreamSpec::Live(spec2), headers, .. }) if same(&headers) => Some(spec2),
+                        _ => None,
+                    }) else {
                         let _ = out.send(Message::Text(r#"{"t":"reload"}"#.into()));
                         continue;
                     };

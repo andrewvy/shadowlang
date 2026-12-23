@@ -4,21 +4,28 @@
 //! for any part with `live-when="every 1s"`. The server holds the answer until there is news. If
 //! that is another version, the answer loads the page again: a `<meta http-equiv="refresh">`,
 //! which a browser obeys wherever it comes in. If the newest code can't be served, it says why.
+//!
+//! Browsers leave out pictures from sites that the app doesn't name, and say so only to whoever
+//! looks for it. So a page also asks them to report these to the server, for its log.
 
 use crate::own::{Own, escape};
 use crate::server::{Body, State, full, h, header, path_and_query, response, stopped};
 use bytes::Bytes;
 use hyper::Response;
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use sha2::{Digest, Sha256};
 use shadow_runtime::html::{LIVE_JS, csp, is_live_page, is_page_policy};
+use shadow_runtime::router::ROUTER;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Notify, watch};
 
-/// GET, from the script of a page: what is new since that page was made.
+/// GET, from the script of a page: what is new since that page was made. POST, from the browser:
+/// what the page's policy kept it from loading.
 pub(crate) const DEV_PATH: &str = "/.well-known/shadow/dev";
+/// What browsers report with, which a page of another site can't send by itself.
+const REPORT: &str = "application/csp-report";
 
 /// How long an answer is held while nothing is new.
 const HELD: Duration = Duration::from_secs(20);
@@ -37,6 +44,8 @@ box-shadow:0 8px 30px rgb(0 0 0/.2);font:13px/1.55 ui-monospace,Menlo,Consolas,m
 pub(crate) struct Dev {
     news: watch::Sender<News>,
     pages: Mutex<Pages>,
+    /// The pictures left out that the log has: of which version, on which page and from which site.
+    missing: Mutex<IndexSet<[String; 3]>>,
 }
 
 /// Why the newest code is not served, and how often that changed.
@@ -56,7 +65,7 @@ struct Pages {
 
 impl Dev {
     pub(crate) fn new() -> Dev {
-        Dev { news: watch::Sender::new(News::default()), pages: Default::default() }
+        Dev { news: watch::Sender::new(News::default()), pages: Default::default(), missing: Default::default() }
     }
 
     /// Why the newest code can't be served. None: it is.
@@ -104,6 +113,9 @@ impl Dev {
         // A copy that the browser keeps would be of the code before.
         let stale = |k: &str| ["cache-control", "etag", "last-modified", "expires"].iter().any(|x| k.eq_ignore_ascii_case(x));
         let mut headers: Vec<_> = headers.into_iter().filter(|(k, _)| !stale(k)).collect();
+        for policy in headers.iter_mut().filter(|x| runs(x)) {
+            policy.1 += &format!("; report-uri {DEV_PATH}");
+        }
         headers.push(h("cache-control", "no-store"));
         (headers, page.into())
     }
@@ -115,6 +127,31 @@ impl Dev {
         headers.push(h("content-security-policy", csp()));
         Own::new(own.status, headers, format!("{page}{}", self.part(of, here)).into())
     }
+}
+
+/// A browser says that it left something out of a page. If that is a picture of a site that the app
+/// doesn't name, the log says so, once for each page of a version.
+pub(crate) fn reported(st: &State, dev: &Dev, headers: &[(String, String)], report: &[u8]) {
+    let asked = header(headers, "content-type").is_some_and(|t| t.starts_with(REPORT));
+    let Some((page, site)) = left_out(report).filter(|_| asked) else { return };
+    let mut missing = dev.missing.lock().unwrap();
+    if missing.len() >= PAGES {
+        missing.shift_remove_index(0);
+    }
+    if missing.insert([version(st), page.clone(), site.clone()]) {
+        let router = st.current().and_then(|h| h.rec.config.routes.get(ROUTER).cloned()).unwrap_or_else(|| "the router".into());
+        (st.log)(&format!("{}: {page} shows no pictures from {site} until {router} names that site: Router.images(.., [\"{site}\"])", st.env));
+    }
+}
+
+/// The page that a browser reports of, and the site of the picture that it left out.
+fn left_out(report: &[u8]) -> Option<(String, String)> {
+    let all: serde_json::Value = serde_json::from_slice(report).ok()?;
+    let said = |k: &str| all["csp-report"][k].as_str();
+    let at = |k: &str| url::Url::parse(said(k)?).ok().filter(|u| matches!(u.scheme(), "http" | "https"));
+    let of_pictures = said("effective-directive").or(said("violated-directive"))?.starts_with("img-src");
+    of_pictures.then_some(())?;
+    Some((at("document-uri")?.path().into(), at("blocked-uri")?.origin().ascii_serialization()))
 }
 
 /// What is wrong, to read in the page. Only somebody at this machine reads more than that.
@@ -214,6 +251,22 @@ mod tests {
             assert_eq!(from(other), r#"<meta http-equiv="refresh" content="0">"#, "{other}");
         }
         assert_eq!(again(&[]), r#"<meta http-equiv="refresh" content="0">"#);
+    }
+
+    #[test]
+    fn a_browser_says_which_picture_it_left_out() {
+        let of = |directive: &str, picture: &str| {
+            let said = serde_json::json!({ "document-uri": "http://localhost:8080/photos?all", "effective-directive": directive, "blocked-uri": picture });
+            left_out(serde_json::json!({ "csp-report": said }).to_string().as_bytes())
+        };
+        let named = |site: &str| Some(("/photos".to_string(), site.to_string()));
+        assert_eq!(of("img-src", "https://images.example.com/a.png?b=c"), named("https://images.example.com"));
+        assert_eq!(of("img-src", "http://localhost:9000/a.png"), named("http://localhost:9000"));
+        assert_eq!(of("script-src-elem", "https://images.example.com/a.js"), None);
+        assert_eq!(of("img-src", "blob"), None);
+        for other in ["", "{}", "[]", "{\"csp-report\":1}", "{\"csp-report\":{\"effective-directive\":\"img-src\"}}"] {
+            assert_eq!(left_out(other.as_bytes()), None, "{other}");
+        }
     }
 
     #[test]

@@ -9442,6 +9442,43 @@
    }
   ],
   [
+   "Router.images",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Router",
+       "args": [
+        {
+         "t": "gen",
+         "n": "c"
+        }
+       ]
+      },
+      {
+       "t": "List",
+       "a": {
+        "t": "Text"
+       }
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Router",
+      "args": [
+       {
+        "t": "gen",
+        "n": "c"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
    "Layer.sameOrigin",
    {
     "sig": {

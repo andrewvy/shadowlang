@@ -3,6 +3,7 @@
 //! hashes and signatures stay exactly the same.
 
 use crate::err;
+use crate::settings::SettingsChange;
 use crate::trust::{Adopt, EnvRule, NS_APPROVE, Trust, signed_bytes};
 use crate::util::parse_iso;
 use indexmap::{IndexMap, IndexSet};
@@ -93,9 +94,9 @@ pub struct EnvRecord {
     pub approvals: Option<Vec<Approval>>,
     pub evidence: Option<String>,
     pub prev: Option<String>,
-    /// What the server applies to routes of the router before any code runs (`Router.limit`,
-    /// `Router.cors`), by route key. Left out when no route has any, so such records hash as
-    /// they did before route settings existed.
+    /// What the server applies to routes of the router whatever their code does (`Router.limit`,
+    /// `Router.cors`, `Router.images`), by route key. Left out when no route has any, so such
+    /// records hash as they did before route settings existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_settings: Option<RouteSettingsMap>,
     /// `history`-aligned: the route settings served with each earlier namespace, for rollback.
@@ -126,6 +127,10 @@ pub struct EnvRecord {
 }
 
 impl EnvRecord {
+    /// The route settings that the version at `at` in the history was served with.
+    pub fn settings_at(&self, at: usize) -> Option<RouteSettingsMap> {
+        align_history(self.history.len(), self.route_settings_history.as_ref()).swap_remove(at)
+    }
     pub fn to_value(&self) -> Value {
         serde_json::to_value(self).unwrap_or(Value::Null)
     }
@@ -647,9 +652,12 @@ pub struct Evidence {
     /// outputs (kept by hash under `cache/outputs/`) without making them again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outputs: Option<Vec<Value>>,
-    /// The route settings the record will carry (`Router.limit`, `Router.cors`), if any.
+    /// The route settings the record will carry (`Router.limit`, `Router.cors`, `Router.images`), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_settings: Option<RouteSettingsMap>,
+    /// What of them differs from the version served now. It follows from the two versions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settings_change: Vec<SettingsChange>,
     pub time: String,
 }
 
@@ -836,6 +844,7 @@ impl Evidence {
             responds: None,
             outputs: None,
             route_settings: None,
+            settings_change: vec![],
             time: crate::util::iso_now(),
         }
     }

@@ -358,7 +358,7 @@ pub(crate) fn of(name: &str) -> Cost {
         "Layer.sameOrigin" => before(|a| len(a, 0).saturating_mul(512)),
         "Layer.requireHeader" => before(|a| copied(text(a, 0)) + copied(text(a, 1))),
         "Router.nest" | "Route.with" => before(|a| entries(a, 1, "routes").saturating_mul(256)),
-        "Router.layer" | "Router.limit" | "Router.cors" | "Router.fallback" => before(|a| entries(a, 0, "routes").saturating_mul(256)),
+        "Router.layer" | "Router.limit" | "Router.cors" | "Router.images" | "Router.fallback" => before(|a| entries(a, 0, "routes").saturating_mul(256)),
         "Router.merge" => before(|a| (entries(a, 0, "routes") + entries(a, 1, "routes")).saturating_mul(16)),
         "Router.routes" | "Router.all" => after(|v| match v.field("routes") {
             Some(Value::List(l)) => l.len().saturating_mul(16),

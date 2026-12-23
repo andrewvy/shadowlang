@@ -14,6 +14,7 @@ origin Api = "https://api.example.com"
 signal approved: Bool
 
 fn home(_r: Request): Text { "home" }
+fn page(_r: Request): Html { Html.page("Notes", <p>Hi</p>) }
 fn note(r: Request): Text { "note " ++ Option.withDefault(Request.param(r, "id"), "") }
 fn nothingHere(_r: Request): Response { Response.notFound("nothing here") }
 fn signedIn(r: Request): Result<Text, HttpError> {

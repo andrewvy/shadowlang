@@ -18,8 +18,9 @@ use crate::keys::{Keyring, Sign, published_key};
 use crate::lineage::{self, Moves};
 use crate::look::Look;
 use crate::records::*;
-use crate::review::{called, data_lines, lowered_line, served};
+use crate::review::{called, data_lines, lowered_line, served, settings_line};
 use crate::routes::gives_routes;
+use crate::settings;
 use crate::testruns::{self, Test, TestTime, Tests};
 use crate::trust::{EnvRule, NS_APPROVE, Signature, Trust, parse_signature, signed_bytes};
 use crate::util::{count, iso, iso_now, now_ms, people, unknown_field};
@@ -2129,6 +2130,7 @@ impl Environments {
         if !route_settings.is_empty() {
             evidence.route_settings = Some(route_settings);
         }
+        evidence.settings_change = settings::changes((&old_entries, cur.route_settings.as_ref()), (&entries, evidence.route_settings.as_ref()));
         if let Some(rule) = self.rule(env).await? {
             // Whoever approves the first version approves with it what its environment was given before.
             if cur.ns.is_none() {
@@ -2138,7 +2140,7 @@ impl Environments {
             let trust = self.trust().await?.ok_or_else(|| err("internal", "no trust log"))?;
             let mut history = cur.history.clone();
             history.extend(cur.ns.clone());
-            let next = NextView { ns: Some(ns_hash), entries: &entries, config: &config, history: &history };
+            let next = NextView { ns: Some(ns_hash), entries: &entries, config: &config, history: &history, settings: evidence.route_settings.as_ref() };
             let need = approval_needed_for(&mut self.cb, &trust, &rule, &cur, &next).await?;
             evidence.unconfirmed = need.unconfirmed;
             if need.needed {
@@ -2463,14 +2465,7 @@ impl Environments {
             return Ok(Promoted { record, evidence, evidence_hash });
         };
         self.require_guard(&env).await?;
-        let need = approval_needed_for(
-            &mut self.cb,
-            &trust,
-            &rule,
-            cur,
-            &NextView { ns: next.ns.as_deref(), entries: &next.entries, config: &next.config, history: &next.history },
-        )
-        .await?;
+        let need = approval_needed_for(&mut self.cb, &trust, &rule, cur, &NextView::of(&next)).await?;
         if !need.needed {
             next.approvals = need.carry;
             let record = self.write(next, Some(etag)).await?;
@@ -2620,7 +2615,7 @@ impl Environments {
         }
         match req.kind.as_str() {
             "rollback" => match self.goes_back_to(cur, req).await? {
-                Some(_) => self.rollback_evidence(cur, ns, &req.entries).await,
+                Some(at) => self.rollback_evidence(cur, at, &req.entries).await,
                 None => Err(other(&format!("would serve something that {} never served as version {}", cur.env, short_hash(ns)))),
             },
             "rehash" => {
@@ -2651,7 +2646,7 @@ impl Environments {
 
     /// Why a request needs people, and how many: by the rule and what the request would do, not by
     /// what whoever wrote it says.
-    pub async fn needs_of(&mut self, cur: &EnvRecord, req: &PendingRequest) -> Result<Needs> {
+    pub async fn needs_of(&mut self, cur: &EnvRecord, req: &PendingRequest, evidence: &Evidence) -> Result<Needs> {
         let trust = self.trust().await?;
         let Some((trust, rule)) = trust.as_ref().and_then(|t| Some((t, t.rule(&cur.env)?))) else { return Ok(req.needs.clone()) };
         let back = if req.kind == "rollback" { self.goes_back_to(cur, req).await? } else { None };
@@ -2659,7 +2654,8 @@ impl Environments {
             Some(at) => cur.history[..at].to_vec(),
             None => cur.history.iter().chain(&cur.ns).cloned().collect(),
         };
-        let next = NextView { ns: req.ns.as_deref(), entries: &req.entries, config: &req.config, history: &history };
+        let settings = settings_after(cur, back, evidence);
+        let next = NextView { ns: req.ns.as_deref(), entries: &req.entries, config: &req.config, history: &history, settings: settings.as_ref() };
         Ok(approval_needed_for(&mut self.cb, trust, rule, cur, &next).await?.needs())
     }
 
@@ -2676,7 +2672,7 @@ impl Environments {
         }
         comments::refuse_over(self.store().as_ref(), &About::promotion(env, id)).await?;
         let evidence = self.evidence_of(&cur, &req, true).await?;
-        req.needs = self.needs_of(&cur, &req).await?;
+        req.needs = self.needs_of(&cur, &req, &evidence).await?;
         let core = evidence_core_hash(&evidence);
         let moves = Moves::of(&self.cb, &mut History::default(), &req).await;
         let (intents, takes_back) = (lineage::said(&moves.brings), lineage::said(&moves.takes_back));
@@ -2860,7 +2856,7 @@ impl Environments {
         };
         let target = cur.history[at].clone();
         let entries = self.restored(&cur, at).await?;
-        let mut evidence = self.rollback_evidence(&cur, &target, &entries).await?;
+        let mut evidence = self.rollback_evidence(&cur, at, &entries).await?;
         // The version comes back with its static outputs: kept ones are reused, collected ones made again.
         let after: Vec<String> = entries.values().cloned().collect();
         self.cb.preload(after.iter()).await?;
@@ -2939,9 +2935,8 @@ impl Environments {
         let left: Vec<String> = cur.history[at + 1..].iter().cloned().chain(cur.ns.clone()).collect();
         next.rolled_back = left_versions(&cur.rolled_back, &left, &cur.history[at]);
         if cur.route_settings_history.is_some() || cur.route_settings.is_some() {
-            let settings = align_history(cur.history.len(), cur.route_settings_history.as_ref());
-            next.route_settings = settings[at].clone();
-            next.route_settings_history = Some(settings[..at].to_vec());
+            next.route_settings = cur.settings_at(at);
+            next.route_settings_history = Some(align_history(cur.history.len(), cur.route_settings_history.as_ref())[..at].to_vec());
         }
         Ok(next)
     }
@@ -2968,10 +2963,12 @@ impl Environments {
         self.resolve_entries(&cur.env, &ns, &live).await
     }
 
-    /// Evidence of a rollback to `target`, serving `entries`: what it does to the tables, whose
-    /// rows, those written since included, the version restored must be able to read.
-    pub(crate) async fn rollback_evidence(&mut self, cur: &EnvRecord, target: &str, entries: &Entries) -> Result<Evidence> {
-        let mut evidence = Evidence::new(&cur.env, cur.ns.clone(), target.to_string(), "rollback", Some(entries.clone()));
+    /// Evidence of a rollback to the version at `at` in the history, serving `entries`: what it does to
+    /// the tables, whose rows, those written since included, the version restored must be able to read.
+    pub(crate) async fn rollback_evidence(&mut self, cur: &EnvRecord, at: usize, entries: &Entries) -> Result<Evidence> {
+        let target = &cur.history[at];
+        let mut evidence = Evidence::new(&cur.env, cur.ns.clone(), target.clone(), "rollback", Some(entries.clone()));
+        evidence.settings_change = settings::changes((&cur.entries, cur.route_settings.as_ref()), (entries, cur.settings_at(at).as_ref()));
         let tns = self.cb.get_ns(target).await?;
         self.cb.load_ns(&tns).await?;
         let type_names = self.type_names(&tns);
@@ -3400,6 +3397,23 @@ pub struct NextView<'a> {
     pub entries: &'a Entries,
     pub config: &'a EnvConfig,
     pub history: &'a [String],
+    pub settings: Option<&'a RouteSettingsMap>,
+}
+
+impl<'a> NextView<'a> {
+    pub fn of(next: &'a EnvRecord) -> NextView<'a> {
+        NextView { ns: next.ns.as_deref(), entries: &next.entries, config: &next.config, history: &next.history, settings: next.route_settings.as_ref() }
+    }
+}
+
+/// The route settings that `cur` has once a change with this evidence is made, which goes back to the version at `back` in
+/// its history if it is a rollback.
+pub(crate) fn settings_after(cur: &EnvRecord, back: Option<usize>, evidence: &Evidence) -> Option<RouteSettingsMap> {
+    match back {
+        Some(at) => cur.settings_at(at),
+        None if evidence.kind == "promote" => evidence.route_settings.clone(),
+        None => cur.route_settings.clone(),
+    }
 }
 
 /// Whether the approvals that a version had still cover all that it is served with when it comes back. The servers ask
@@ -3426,7 +3440,7 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
             None => NsMap::new(),
         })
     }
-    let same_served = next.ns == old.ns.as_deref() && same_json(next.entries, &old.entries);
+    let same_served = next.ns == old.ns.as_deref() && same_json(next.entries, &old.entries) && same_json(&next.settings, &old.route_settings.as_ref());
     let narrower = next.config.grants.iter().all(|g| grant_includes(&old.config.grants, g));
     let same_policy = same_json(&next.config.policy, &old.config.policy);
     // Secrets, the key they are sealed to, and settings: a change to any of them changes what
@@ -3440,6 +3454,7 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
         && next.ns == Some(old.history[at].as_str())
         && same_json(&next.history.to_vec(), &old.history[..at].to_vec())
         && same_json(&Some(next.entries.clone()), &eh[at])
+        && same_json(&next.settings, &old.settings_at(at).as_ref())
         && narrower
         && same_policy
         && same_config;
@@ -3538,6 +3553,9 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
         let changes = data::changes(cb, (&old_ns, &did), (&next_ns, &does)).await?;
         let wider = data::wider(&data::told(cb, &old_ns, &next_ns, &changes));
         reasons.extend(data_lines(&wider).into_iter().map(|line| format!("now {line}")));
+        // A page's pictures can take data to the sites that they come from.
+        let settings = settings::changes((&old.entries, old.route_settings.as_ref()), (next.entries, next.settings));
+        reasons.extend(settings.iter().filter(|x| x.wider).map(settings_line));
         // Nothing says any more where data goes that has lost its label, so this is when to ask.
         reasons.extend(data::lowered(cb, (&old_ns, &did), (&next_ns, &does)).await?.iter().map(lowered_line));
         let before = cb.with_named_tables(&old_ns, old.entries.values().cloned().collect()).await?;
