@@ -1,6 +1,6 @@
 //! One project's service: its store, guard, environments, tokens and passkey pages.
 
-use crate::behind::Behind;
+use crate::behind::{Behind, whole};
 use crate::coherent::{CoherentOptions, CoherentStore, UNAVAILABLE};
 use crate::guard::{GuardOptions, GuardedStore};
 use crate::releaseview::{RegistryOf, is_pending};
@@ -675,10 +675,11 @@ impl ProjectService {
     /// Handle a request at path `p`. `as_` is a caller a Hub already authenticated, used instead of the request's token.
     /// The body can be a connection's (hyper's `Incoming`) or one made in memory (the CodeStore effect).
     pub async fn handle<B: ReqBody>(self: &Arc<Self>, req: Request<B>, p: &str, as_: Option<TokenRecord>) -> Response<Body> {
-        match self.route(req, p, as_).await {
-            Ok(r) => r,
-            Err(e) => fail(&e),
-        }
+        let reads = req.method() == "GET";
+        let answer = Box::pin(self.route(req, p, as_));
+        // What was changed stays changed, whatever can't be read after it.
+        let answer = if reads { whole(answer).await } else { answer.await };
+        answer.unwrap_or_else(|e| fail(&e))
     }
 
     async fn route<B: ReqBody>(self: &Arc<Self>, req: Request<B>, p: &str, as_: Option<TokenRecord>) -> R<Response<Body>> {
