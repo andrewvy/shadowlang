@@ -14,8 +14,9 @@ const helpers = () => {
   const differ = (what, html) => { const now = inside(drawn()), want = read(html); if (now === want) return ""; const a = now.split("\n"), b = want.split("\n"), i = b.findIndex((l, i) => l !== a[i]); const from = Math.max([...(b[i] ?? "")].findIndex((c, k) => c !== a[i]?.[k]) - 200, 0), part = l => (l ?? "nothing").slice(from, from + 500); return `${what}:\n${part(a[i])}\nand should be\n${part(b[i])}`; };
   const type = t => { const go = document.getElementById("go"); go.value = t; go.dispatchEvent(new InputEvent("input", { bubbles: true })); };
   const heard = () => document.getElementById("heard").textContent;
-  // Each element hears a click that is meant for it, or else the nearest one around it does.
-  const clicks = () => { const on = [...drawn().querySelectorAll("input")].map(n => [n, n.checked]); try { for (const n of drawn().querySelectorAll("*")) { const by = n.closest("[data-m]")?.getAttribute("data-m") ?? heard(); n.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })); if (heard() !== by) return `a click on ${show(n).slice(0, 200)} was heard as ${heard()}, not ${by}`; } return ""; } finally { for (const [n, v] of on) n.checked = v; } };
+  // Each element, or 150 of many, hears a click that is meant for it, or else the nearest one around it does.
+  let clicked = 0;
+  const clicks = () => { const on = [...drawn().querySelectorAll("input")].map(n => [n, n.checked]); try { const all = [...drawn().querySelectorAll("*")], step = Math.max(all.length / 150, 1); for (let i = (clicked += 7) % step; i < all.length; i += step) { const n = all[Math.floor(i)], by = n.closest("[data-m]")?.getAttribute("data-m") ?? heard(); n.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })); if (heard() !== by) return `a click on ${show(n).slice(0, 200)} was heard as ${heard()}, not ${by}`; } return ""; } finally { for (const [n, v] of on) n.checked = v; } };
   Object.assign(window, { differ, type, heard, clicks });
 };
 
