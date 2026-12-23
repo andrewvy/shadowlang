@@ -209,7 +209,8 @@ async fn promote_checks_the_rows_a_server_keeps_in_its_own_store() {
     shadow(&work, &["edit", "todos.shd"]);
     let (code, out) = shadow_status(&work, &["promote", "prod"], Some(&data));
     assert_eq!(code, 0, "{out}");
-    assert!(out.contains(", title is now name") && !out.contains("without") && !out.contains("one-way"), "{out}");
+    let moves = "table todos: its rows move to the new Todo when a server serves this version; title is now name\n";
+    assert!(out.contains(moves) && !out.contains("no rollback"), "{out}");
 }
 
 /// How many of the two tests ran for this promote, by its `--json`. The others' results were kept.

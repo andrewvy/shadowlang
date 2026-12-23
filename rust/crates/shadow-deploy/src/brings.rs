@@ -38,6 +38,10 @@ pub fn checked(look: &Look, e: &Evidence, way: Option<&Way>) -> String {
     }];
     lines.extend(told(look, titled(look, way), news(look, e, false)));
     if blocked {
+        // An environment that doesn't ask for tests to pass still gets told which ones don't.
+        if e.tests.iter().any(|t| !t.pass) && !in_the_way(e, &FAILING) {
+            lines.extend(tests(look, e));
+        }
         lines.push(String::new());
         lines.extend(blockers(look, e));
     } else {
@@ -168,20 +172,25 @@ fn news(look: &Look, e: &Evidence, done: bool) -> Vec<New> {
         out.push(new('!', format!("a rollback can't undo what it {}", for_good_words(&for_good))));
     }
     out.extend(unconfirmed_lines(&e.unconfirmed, "not confirmed: ").into_iter().map(|l| new('!', l)));
-    if e.blocked.is_empty() {
+    if !in_the_way(e, &HOLES) {
         out.extend(holes(e).map(|what| new('?', what)));
     }
     out
 }
 
-/// `sends to https://api.mail.example and does with Payments`.
+/// `sends to https://api.mail.example, makes public and does with Payments`.
 fn for_good_words(effects: &[String]) -> String {
-    let address = |x: &String| x.strip_prefix("Net<")?.strip_suffix('>').filter(|to| to.contains("://")).map(str::to_string);
-    let sends: Vec<String> = effects.iter().filter_map(address).collect();
-    let does: Vec<String> = effects.iter().filter(|x| address(x).is_none()).cloned().collect();
-    let words = [("sends to", sends), ("does with", does)];
-    let words: Vec<String> = words.iter().filter(|(_, of)| !of.is_empty()).map(|(how, of)| format!("{how} {}", listed(of, ""))).collect();
-    words.join(" and ")
+    let (mut sends, mut does, mut public) = (vec![], vec![], None);
+    for x in effects {
+        match address(x) {
+            Some(to) => sends.push(to.to_string()),
+            None if x == "Declassify" => public = Some("makes public".to_string()),
+            None => does.push(x.clone()),
+        }
+    }
+    let words = |how: &str, of: Vec<String>| (!of.is_empty()).then(|| format!("{how} {}", listed(&of, "")));
+    let words: Vec<String> = [words("sends to", sends), public, words("does with", does)].into_iter().flatten().collect();
+    list(&words)
 }
 
 /// What entry points do that they didn't. Those that only run other code share a line.
@@ -239,10 +248,11 @@ fn routes(look: &Look, e: &Evidence) -> Vec<New> {
 fn does(e: &Evidence, d: &EffectDelta, is_new: bool) -> (u8, String) {
     let data = e.data.iter().find(|x| x.route == d.route).map(RouteData::news).unwrap_or_default();
     let mut says = data_words(&data);
-    // `Db<notes>` instead of `Db` is less than before.
+    // `Db<notes>` instead of `Db` is less than before, and `Db` instead of `Db<notes>` more.
     let less = |x: &String| d.removed.iter().any(|was| grant_covers([was], x));
     let (only, more): (Vec<String>, Vec<String>) = besides(&data, &d.added).into_iter().partition(less);
-    let gone = d.removed.iter().filter(|was| !d.added.iter().any(|x| grant_covers([*was], x))).cloned().collect();
+    let kept = |was: &String| d.added.iter().any(|x| grant_covers([was], x) || grant_covers([x], was));
+    let gone = d.removed.iter().filter(|was| !kept(was)).cloned().collect();
     let words = |how: &str, effects: Vec<String>| {
         let effects: Vec<String> = effects.iter().map(|x| effect_word(e, x)).collect();
         (!effects.is_empty()).then(|| format!("{how} {}", effects.join(", ")))
@@ -271,9 +281,15 @@ fn besides(data: &DataUse, effects: &[String]) -> Vec<String> {
     effects.iter().filter(|x| !said(x)).cloned().collect()
 }
 
-/// An effect beside what code does with tables, which has their names: `table notes` for `Db<notes>`.
+/// The server that `Net<https://pay.example.com>` lets code reach.
+fn address(effect: &str) -> Option<&str> {
+    effect.strip_prefix("Net<")?.strip_suffix('>').filter(|to| to.contains("://"))
+}
+
+/// An effect beside what code does with data, in the same words: `table notes` for `Db<notes>`,
+/// and a server's address.
 fn effect_word(e: &Evidence, effect: &str) -> String {
-    let Some(made) = table_eff(effect) else { return effect.into() };
+    let Some(made) = table_eff(effect) else { return address(effect).unwrap_or(effect).into() };
     if let Some(library) = made.strip_suffix(".*") {
         return format!("the tables of {library}");
     }
@@ -429,6 +445,11 @@ re!(TABLE_NOTE, r" \(the table `[^`]*`\)");
 re!(TABLE, r"^(tables? (?s:.)*?)\. ([A-Z](?s:.)*)$");
 re!(TWICE, r"^(.+) is both a --route of this environment and a route of (\S+);");
 
+/// Whether one of the things in the way is this.
+fn in_the_way(e: &Evidence, what: &Regex) -> bool {
+    e.blocked.iter().any(|b| what.is_match(b))
+}
+
 /// `✗ keen-meadow 29cf17 can't go to prod yet`.
 fn stays(look: &Look, e: &Evidence) -> String {
     format!("{} {} can't go to {} yet", look.red("✗"), look.bold_version(&e.to), e.env)
@@ -504,7 +525,8 @@ fn granted(look: &Look, e: &Evidence) -> String {
             .collect();
         return format!("`shadow env set {env} --grant '{}'` grants it", all.into_iter().collect::<Vec<_>>().join(","));
     }
-    let grants = e.ungranted.join(",");
+    let covered = |g: &String| e.ungranted.iter().any(|x| x != g && grant_covers([x], g));
+    let grants = e.ungranted.iter().filter(|g| !covered(g)).cloned().collect::<Vec<_>>().join(",");
     // Where people approve every change, whoever asks for both leaves the choice to them.
     if e.approval.is_some() {
         return format!("promote it with `--grant '{grants}'`: one approval covers both");
@@ -526,6 +548,8 @@ mod tests {
             "sends to https://a.example and https://b.example and does with Payments"
         );
         assert_eq!(said(&["Net<public>"]), "does with Net<public>");
+        assert_eq!(said(&["Declassify"]), "makes public");
+        assert_eq!(said(&["Declassify", "Net<https://a.example>", "Payments"]), "sends to https://a.example, makes public and does with Payments");
     }
 
     #[test]

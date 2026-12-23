@@ -1338,11 +1338,13 @@ table todos: Table<Text, Todo> {
 ```
 
 ```
-promote dev: #586c7c0157 -> #5c06b0c81b
-  ...
-  table todos: rows TodoV1 (#b7faa7078c) -> Todo (#626d2df8a2)
 ✓ dev is now placid-basin 5c06b0
-  table todos: 1 row on to Todo (#626d2df8a2)
+  + bring the todos along
+  + Add TodoV1
+  + todos have a due date
+  ~ POST /todos/:id, GET /todos/:id, GET /todos run changed code
+  all 5 tests pass
+  table todos: 1 row moved to the new Todo
 ```
 
 Before serving the new version, the server migrated the table: in one transaction, every row went through `todoFromV1`, and no request ran on the new version until that had finished. With many rows that takes a while. Until then the version before goes on answering, also on a server that starts meanwhile, and a write waits for up to 20 seconds. After that it is not made, and its request is answered with `503`.
@@ -1366,7 +1368,7 @@ The old `Todo` has no room for `due`, so the rows lose it, but the database does
   - bring the todos along
   - Add TodoV1
   - todos have a due date
-  table todos: 2 rows back to Todo (#b7faa7078c); 1 had fields it has no room for (due), kept for `shadow forward dev`
+  table todos: 2 rows moved back to the earlier Todo; 1 had fields it has no room for (due), kept for `shadow forward dev`
 ```
 
 `shadow forward dev` then gives the row its Friday back. It works in both directions: if the new type leaves out a field, a rollback brings its values back. Changes made in between win. A field that was changed keeps the change, and a row that was deleted stays deleted. A kept field goes for good once no version you can roll back or go forward to uses it.

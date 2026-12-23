@@ -5,6 +5,7 @@
 use crate::Result;
 use crate::look::Look;
 use crate::records::{EnvRecord, Evidence};
+use crate::util::count;
 use serde_json::Value;
 use shadow_core::{nested, short_hash};
 use shadow_runtime::tablecheck::{Did, Moved, SqlState, read_sql_state};
@@ -160,18 +161,18 @@ impl Change {
         })
     }
 
-    fn shape(&self, tag: &str) -> String {
-        match self.row_name.as_ref().filter(|_| self.to.as_deref() == Some(tag)) {
-            Some(n) => format!("{n} ({})", short_hash(tag)),
-            None => short_hash(tag),
-        }
+    /// `to the new Todo`, `back to the earlier Todo`. A shape on the way there has no name any more.
+    fn way(&self, tag: &str, back: bool) -> String {
+        let named = self.row_name.as_ref().filter(|_| self.to.as_deref() == Some(tag));
+        let shape = named.map_or_else(|| short_hash(tag), |n| format!("the {} {n}", if back { "earlier" } else { "new" }));
+        format!("{} {shape}", if back { "back to" } else { "to" })
     }
 
     /// A line for each step of its rows and for each index, as the server that did it says.
     fn did(&self, env: &str, back: bool, moved: &[Moved], did: &[Did]) -> Vec<String> {
         let steps: Vec<&Moved> = moved.iter().filter(|m| m.table == self.made).collect();
         let step = |m: &&Moved| {
-            let mut out = format!("table {}: {} row{} {} {}", self.name, m.rows, if m.rows == 1 { "" } else { "s" }, way(back), self.shape(&m.to));
+            let mut out = format!("table {}: {} moved {}", self.name, count(m.rows as i64, "row"), self.way(&m.to, back));
             if steps.len() == 1 {
                 out += &self.renamed;
             }
@@ -192,15 +193,11 @@ impl Change {
     fn to_come(&self, env: &str, back: bool) -> Vec<String> {
         let rows = self.to.as_ref().map(|to| {
             let without = if self.drops.is_empty() { String::new() } else { format!("; without {}, which is kept for `{}`", self.drops, again(env, back)) };
-            format!("table {}: its rows go {} {} when a server serves this version{}{without}", self.name, way(back), self.shape(to), self.renamed)
+            format!("table {}: its rows move {} when a server serves this version{}{without}", self.name, self.way(to, back), self.renamed)
         });
         let rules = self.rules.then(|| format!("table {}: its rules change when a server serves this version", self.name));
         rows.into_iter().chain(rules).collect()
     }
-}
-
-fn way(back: bool) -> &'static str {
-    if back { "back to" } else { "on to" }
 }
 
 /// The command that undoes this.

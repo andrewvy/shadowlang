@@ -3,7 +3,6 @@
 use crate::live::{Live, shown};
 use serde_json::{Value, json};
 use shadow_codebase::EditRequest;
-use shadow_core::short_hash;
 use shadow_deploy::env::PromoteOptions;
 use shadow_deploy::look::Look;
 use shadow_deploy::records::Evidence;
@@ -169,17 +168,17 @@ async fn a_promotion_waits_for_what_a_server_makes_of_the_tables() {
     let since = iso_now();
     let p = live.envs.promote("live", &v2, "agent:a", PromoteOptions::default()).await.unwrap_or_else(|e| panic!("{}", e.to_json()));
     let promoted = || Done { record: &p.record, got: Some(&p.evidence), since: &since };
-    let (on, to) = (Look::default().version(&v1), format!("Note ({})", short_hash(&new)));
+    let on = Look::default().version(&v1);
     let soon = |s: u64| tokio::time::sleep(Duration::from_secs(s));
 
     // Nobody serves it.
-    let to_come = ["table notes: its rows go on to", "table notes: its rules change"];
     let (lines, waits) = told(store, promoted(), async {}).await;
-    assert_eq!(lines, [format!("{} {to} when a server serves this version", to_come[0]), format!("{} when a server serves this version", to_come[1])]);
+    let to_come = ["its rows move to the new Note", "its rules change"];
+    assert_eq!(lines, to_come.map(|what| format!("table notes: {what} when a server serves this version")));
     assert_eq!(waits, [""; 0]);
     // Somebody does.
     let did = json!({ "version": v2, "moved": [{ "table": "notes", "from": old, "to": new, "rows": 2, "kept": 0, "restored": 0 }], "did": [{ "table": "notes", "what": "a unique index on `title` is new" }] });
-    let does = [format!("table notes: 2 rows on to {to}"), "table notes: a unique index on `title` is new".into()];
+    let does = ["table notes: 2 rows moved to the new Note", "table notes: a unique index on `title` is new"].map(String::from);
     let meanwhile = async {
         soon(2).await;
         say(store, &new, did.clone()).await;

@@ -263,7 +263,7 @@ async fn between_servers(work: &Path, db: &str, engine: &str) {
 
     // Roll back: the table goes back down through `down`, and the title that has no room for is kept.
     let said = shadow(work, &["rollback", "dev"]);
-    assert!(said.contains("table links: 2 rows back to Link (#"), "{said}");
+    assert!(said.contains("table links: 2 rows moved back to the earlier Link"), "{said}");
     assert!(said.contains("; 1 had fields it has no room for (title), kept for `shadow forward dev`"), "{said}");
     s.soon("/l/y", serde_json::json!({ "url": "https://y", "hits": 0 })).await;
     assert!(s.logged("(2 rows, 1 with fields kept for the way back)"), "{:?}", s.stop());
@@ -273,7 +273,7 @@ async fn between_servers(work: &Path, db: &str, engine: &str) {
 
     // Forward again: the title is back.
     let said = shadow(work, &["forward", "dev"]);
-    assert!(said.contains("table links: 2 rows on to Link (#") && said.contains("; 1 got its kept fields back"), "{said}");
+    assert!(said.contains("table links: 2 rows moved to the new Link") && said.contains("; 1 got its kept fields back"), "{said}");
     s.soon("/l/y", serde_json::json!({ "url": "https://y", "hits": 0, "title": "new" })).await;
     s.stop();
 
