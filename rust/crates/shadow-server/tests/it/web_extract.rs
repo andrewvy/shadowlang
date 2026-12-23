@@ -268,3 +268,36 @@ fn bad.router(): Router { Router.routes([Route.get("/me", bad.me)]) }
     .unwrap_err();
     assert!(e.contains("`fn(Request, Who) -> Text` is not a handler a router can call"), "{e}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_impl_fills_only_the_type_that_it_is_for() {
+    let src = r#"
+type Session<role> = { who: Text, role: role }
+type Member = { since: Int }
+type Admin = { level: Int }
+impl Extract<Session<Member>> {
+  fn extract(req: Request): Result<Session<Member>, HttpError> {
+    Ok(Session { who: Option.withDefault(Request.header(req, "x-who"), "?"), role: Member { since: 7 } })
+  }
+}
+fn mine(s: Session<Member>): Text { "${s.who} ${s.role.since}" }
+fn all(s: Session<Admin>): Text { "${s.who} ${s.role.level}" }
+fn also(b: Body<Text>, s: Session<Admin>): Text { "${s.who} ${b.value}" }
+"#;
+    let (srv, _dir) = web::serve_app(src, &[("GET /mine", "mine")], web::local()).await;
+    let r = reqwest::Client::new().get(format!("http://{}/mine", srv.addr)).header("x-who", "bo").send().await.unwrap();
+    assert_eq!(parts(r).await, (200, json!("bo 7")));
+    srv.stop().await;
+
+    let (mut envs, h) = crate::web_respond::env_with(src, &[("GET /all", "all"), ("POST /also", "also")]).await;
+    let e = envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.err().expect("the promote is refused").to_string();
+    for want in [
+        "GET /all: the handler all takes Session<Admin> first, but no guard (Route.with) is in front of it to pass one on, and Session<Admin> has no `impl Extract`",
+        "POST /also: the handler also takes Session<Admin>, which no extractor fills",
+    ] {
+        assert!(e.contains(want), "{want}\n{e}");
+    }
+    let router = "fn app(): Router { Router.routes([Route.get(\"/all\", all)]) }";
+    let e = promote(&format!("{src}{router}").replace("app()", "bad.router()")).await.unwrap_err();
+    assert!(e.contains("expected `Router`, found `Router<Session<Admin>>`"), "{e}");
+}

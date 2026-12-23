@@ -884,6 +884,13 @@ pub fn dictionary(trait_: &str, t: &Type, via: &str, env: &dyn TypeEnv) -> TResu
     within_limit(via, || Checker::new(via, env, vec![]).dict_for(trait_, t, &w).map_err(diag))
 }
 
+/// The program's own impl of `trait_` that code gets for a `t`, for a use outside of any definition:
+/// one for `Box<Int>` is none for a `Box<Text>`.
+pub fn own_impl(trait_: &str, t: &Type, env: &dyn TypeEnv) -> Option<Expr> {
+    let w = Want { items: vec![], at: None, via: trait_.to_string(), around: None };
+    Checker::new(trait_, env, vec![]).own_impl(trait_, t, &w).ok().flatten().map(|(r, _)| r)
+}
+
 fn obj(pairs: &[(&str, Value)]) -> Map<String, Value> {
     pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
 }
@@ -3488,7 +3495,8 @@ impl<'e> Checker<'e> {
     fn handler_ctx(&self, t: &Type) -> Option<Type> {
         let Type::Fn { params, .. } = t else { return None };
         let wrapper = |p: &Type| matches!(p, Type::Named { h, args: Some(a) } if a.len() == 1 && matches!(h.as_str(), "Body" | "Query" | "Path" | "FormBody"));
-        let extracted = |p: &Type| head_key(p).is_some_and(|k| self.env.impl_for("Extract", &k).is_some());
+        let w = Want { items: vec![], at: None, via: "Extract".to_string(), around: None };
+        let extracted = |p: &Type| !matches!(self.own_impl("Extract", p, &w), Ok(None));
         // Not a handler at all: the Handler bound says why, so say nothing of guards here.
         if params.iter().skip(1).map(|p| self.zonk(p)).any(|p| !(matches!(p, Type::Request | Type::Var { .. }) || wrapper(&p) || extracted(&p))) {
             return None;

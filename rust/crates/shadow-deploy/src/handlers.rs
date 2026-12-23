@@ -8,9 +8,7 @@ use shadow_core::short_hash;
 use shadow_lang::core::{answers_json, answers_own, plain_encode, respond_dict};
 use shadow_lang::labels;
 use shadow_lang::print::{Names, print_type};
-use shadow_lang::typecheck::impl_head;
 use shadow_runtime::http::return_problem;
-use std::collections::HashMap;
 use std::result::Result;
 
 /// An impl of a trait for a type of the program.
@@ -19,28 +17,6 @@ struct Impl {
     name: String,
     /// It has trait bounds of its own, and a route has no dictionaries to give it.
     bounded: bool,
-}
-
-/// The impls that the code of a version goes by for its routes, each by the hash of its type.
-pub(crate) struct Impls {
-    respond: HashMap<String, Impl>,
-    extract: HashMap<String, Impl>,
-}
-
-impl Impls {
-    /// Those of `ns`, which is loaded.
-    pub fn of(cb: &Codebase, ns: &NsMap) -> Impls {
-        let all = |trait_: &str| {
-            let of = |(name, h): (&str, &str)| {
-                let t = cb.try_def(h).and_then(|d| d.as_term().cloned())?;
-                let Some(Type::Named { h: ty, .. }) = impl_head(&t) else { return None };
-                let bounded = t.tparams.iter().flatten().any(|p| p.bounds.as_ref().is_some_and(|b| !b.is_empty()));
-                Some((ty.clone(), Impl { h: h.to_string(), name: name.to_string(), bounded }))
-            };
-            cb.impls_of(ns, trait_).into_iter().filter_map(of).collect()
-        };
-        Impls { respond: all("Respond"), extract: all("Extract") }
-    }
 }
 
 /// A part of a handler's value (`value`, `ok`, `err`), and the dictionary it is answered through.
@@ -63,7 +39,6 @@ pub(crate) struct Handlers<'a, 'e> {
     base: &'a EnvBase,
     env: &'a Env<'e>,
     names: NsNames<'a>,
-    impls: &'a Impls,
 }
 
 pub(crate) fn ref_to(h: &str) -> Expr {
@@ -94,8 +69,16 @@ fn said(e: &ShadowError) -> String {
 }
 
 impl<'a, 'e> Handlers<'a, 'e> {
-    pub fn new(cb: &'a Codebase, ns: &'a NsMap, base: &'a EnvBase, env: &'a Env<'e>, impls: &'a Impls) -> Handlers<'a, 'e> {
-        Handlers { cb, ns, base, env, names: cb.names(ns), impls }
+    pub fn new(cb: &'a Codebase, ns: &'a NsMap, base: &'a EnvBase, env: &'a Env<'e>) -> Handlers<'a, 'e> {
+        Handlers { cb, ns, base, env, names: cb.names(ns) }
+    }
+
+    /// The impl of `trait_` that code gets for a `t`, by the checker's rules.
+    fn own_impl(&self, trait_: &str, t: &Type) -> Option<Impl> {
+        let (name, h) = self.env.own_impl(trait_, t)?;
+        let d = self.cb.try_def(&h)?;
+        let bounded = d.as_term()?.tparams.iter().flatten().any(|p| p.bounds.as_ref().is_some_and(|b| !b.is_empty()));
+        Some(Impl { h, name, bounded })
     }
 
     pub fn name(&self, h: &str) -> String {
@@ -132,7 +115,7 @@ impl<'a, 'e> Handlers<'a, 'e> {
         let mut problems: Vec<String> = self.answers_secrets("handler", h).map(|m| format!("{at}: {m}")).into_iter().collect();
         let mut out = Answered::default();
         for (role, t, own) in answers_own(ret) {
-            let Some(i) = (if let Type::Named { h, .. } = own { self.impls.respond.get(h) } else { None }) else { continue };
+            let Some(i) = self.own_impl("Respond", own) else { continue };
             if i.bounded {
                 problems.push(format!(
                     "{route} answers through {}, which has trait bounds of its own; a route has no dictionaries to give it, so write an impl for the concrete type",
@@ -174,16 +157,17 @@ impl<'a, 'e> Handlers<'a, 'e> {
                 continue;
             }
             let wrapped = shadow_runtime::router::wrapper(p);
+            let own = if wrapped.is_none() { self.own_impl("Extract", p) } else { None };
             let inner = match p {
                 Type::Named { args: Some(a), .. } if wrapped.is_some() => a[0].clone(),
                 _ => Type::Unit,
             };
-            match (p, wrapped) {
-                (Type::Request, _) => {
+            match (p, wrapped, own) {
+                (Type::Request, ..) => {
                     reads.push("the request".into());
                     out.push(no_dict());
                 }
-                (_, Some(w)) => {
+                (_, Some(w), _) => {
                     let trait_ = if w == "Body" { "Decode" } else { "Form" };
                     let d = self.cb.dictionary(self.ns, self.base, trait_, &inner, &format!("{w}<{}>", show(&inner)));
                     out.push(d.map_err(|e| format!("reads {}: {}", show(p), said(&e)))?);
@@ -211,34 +195,27 @@ impl<'a, 'e> Handlers<'a, 'e> {
                     };
                     reads.push(format!("{what} {}", show(&inner)));
                 }
-                _ => match p {
-                    Type::Named { h, .. } if self.impls.extract.contains_key(h) => {
-                        let i = &self.impls.extract[h];
-                        if i.bounded {
-                            return Err(format!(
-                                "takes {} through {}, which has trait bounds of its own; write an impl for the concrete type",
-                                show(p),
-                                i.name
-                            ));
-                        }
-                        reads.push(show(p));
-                        out.push(ref_to(&i.h));
+                (_, _, Some(own)) => {
+                    if own.bounded {
+                        return Err(format!("takes {} through {}, which has trait bounds of its own; write an impl for the concrete type", show(p), own.name));
                     }
-                    Type::Text | Type::Int => return Err(self.not_by_place(key, params, p)),
-                    _ if i == 0 => {
-                        return Err(format!(
-                            "takes {} first, but no guard (Route.with) is in front of it to pass one on, and {} has no `impl Extract`",
-                            show(p),
-                            show(p)
-                        ));
-                    }
-                    _ => {
-                        return Err(format!(
-                            "takes {}, which no extractor fills: use Body<T>, Query<T>, Path<T>, FormBody<T>, Request, or a type with `impl Extract`",
-                            show(p)
-                        ));
-                    }
-                },
+                    reads.push(show(p));
+                    out.push(ref_to(&own.h));
+                }
+                (Type::Text | Type::Int, ..) => return Err(self.not_by_place(key, params, p)),
+                _ if i == 0 => {
+                    return Err(format!(
+                        "takes {} first, but no guard (Route.with) is in front of it to pass one on, and {} has no `impl Extract`",
+                        show(p),
+                        show(p)
+                    ));
+                }
+                _ => {
+                    return Err(format!(
+                        "takes {}, which no extractor fills: use Body<T>, Query<T>, Path<T>, FormBody<T>, Request, or a type with `impl Extract`",
+                        show(p)
+                    ));
+                }
             }
         }
         Ok((out, reads))

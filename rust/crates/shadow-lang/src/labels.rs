@@ -789,7 +789,8 @@ impl<'e> Inside<'e> {
             if for_every_use(head) {
                 return;
             }
-        } else if trait_ != inside {
+        }
+        if trait_ != inside {
             return self.through(inside, t);
         }
         let Some(td) = self.env.type_def(h) else { return };

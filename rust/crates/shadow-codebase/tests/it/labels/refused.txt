@@ -698,6 +698,15 @@ impl<a: Encode> Respond<Box<a>> { fn respond(b: Box<a>): Response { Response.jso
 fn show(r: Request): Box<Card> { Box { item: Card { name: "a", pin: "1" } } }
 fn app(): Router { Router.routes([Route.get("/me", show)]) }
 
+=== own Respond for another use of the type: S0346 | `show` answers requests with secret data | holds `Card.pin`, which is secret
+type Card = { name: Text, pin: Text @Secret }
+type Box<a> = { item: a }
+impl Encode<Card> { fn encode(c: Card): Json { Json.from(c.name) } }
+impl<a: Hash> Encode<Box<a>> { fn encode(b: Box<a>): Json { Json.from(Hash.hash(b.item)) } }
+impl Respond<Box<Int>> { fn respond(b: Box<Int>): Response { Response.text(200, "${b.item}") } }
+fn show(r: Request): Box<Card> { Box { item: Card { name: "a", pin: "1" } } }
+fn app(): Router { Router.routes([Route.get("/me", show)]) }
+
 === own Encode that asks for another trait: S0340 | secret data reaches `Log.info`
 type Card = { name: Text, pin: Text @Secret }
 type Box<a> = { item: a }
