@@ -2,7 +2,7 @@
 //! the Hub writes, the environment's servers can read.
 
 use crate::common;
-use crate::secrets::{approve, branch_off, pending, setup, start, store};
+use crate::secrets::{approve, pending, setup, start, store};
 
 use common::{FakePasskey, tmp};
 use serde_json::{Map, Value, json};
@@ -41,8 +41,8 @@ async fn world() -> World {
     let s: Arc<dyn ObjectStore> = agent.clone();
     let envs = Environments::new(Codebase::new(s.clone()), Keyring::new(tmp(), s).unwrap(), common::asking(&agent));
     let mut w = World { svc, morgan, agent, envs };
-    let trust = w.envs.trust().await.unwrap().unwrap();
-    w.sign(branch_off(&trust)).await;
+    let (key, body) = w.sign(json!({ "op": "branch", "branch": "main", "rule": null })).await;
+    w.agent.put_if_absent(&key, &body).await.unwrap();
     w.envs.cb.init().await.unwrap();
     let routes = [("GET /".to_string(), "app.home".to_string())].into_iter().collect();
     w.envs.create("prod", Some(routes), Some(vec![]), None, "agent:claude").await.unwrap();
@@ -50,21 +50,18 @@ async fn world() -> World {
 }
 
 impl World {
-    /// morgan signs a change of the trust log, and the agent hands it in.
-    async fn sign(&mut self, entry: Value) {
-        let (seq, sigs) = (entry["seq"].as_i64().unwrap(), [self.morgan.sign_entry(&entry)]);
-        self.agent.put_if_absent(&format!("trust/{seq:06}"), &json!({ "entry": entry, "sigs": sigs }).to_string()).await.unwrap();
+    /// morgan signs a change of the trust log.
+    async fn sign(&mut self, op: Value) -> (String, String) {
+        let entry = self.envs.trust().await.unwrap().unwrap().next(op.as_object().unwrap().clone(), "human:morgan");
+        let sigs = [self.morgan.sign_entry(&entry)];
+        (format!("trust/{:06}", entry["seq"].as_i64().unwrap()), json!({ "entry": entry, "sigs": sigs }).to_string())
     }
 
     /// The rule for `prod`, which vouches for what that serves now.
     async fn rule(&mut self, approve: &str) {
-        let mut rule = json!({ "approve": approve });
-        if let Some(adopt) = adoption_of(&self.record().await) {
-            rule["adopt"] = json!(adopt);
-        }
-        let op: Map<String, Value> = json!({ "op": "env", "env": "prod", "rule": rule }).as_object().unwrap().clone();
-        let entry = self.envs.trust().await.unwrap().unwrap().next(op, "human:morgan");
-        self.sign(entry).await;
+        let op = json!({ "op": "env", "env": "prod", "rule": { "approve": approve, "adopt": adoption_of(&self.record().await) } });
+        let (key, body) = self.sign(op).await;
+        self.agent.put_if_absent(&key, &body).await.unwrap();
     }
 
     async fn save(&mut self, source: &str) -> String {
@@ -255,4 +252,26 @@ async fn a_version_does_not_come_back_without_what_it_needs() {
     let back = w.served().await;
     assert_eq!((back.ns, back.config.grants), (Some(one), vec![API.to_string()]));
     w.svc.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rule_only_lands_on_what_its_people_saw() {
+    for approve in ["always", "widening"] {
+        let mut w = world().await;
+        let one = w.save(ONE).await;
+        w.promote(&one, &[]).await;
+        let rule = json!({ "approve": approve, "adopt": adoption_of(&w.record().await) });
+        let (key, body) = w.sign(json!({ "op": "env", "env": "prod", "rule": rule })).await;
+        let other = w.save(OTHER).await;
+        w.promote(&other, &[]).await;
+        let (_, unsaid) = w.sign(json!({ "op": "env", "env": "prod", "rule": { "approve": approve } })).await;
+        for body in [body, unsaid] {
+            let e = w.agent.put_if_absent(&key, &body).await.unwrap_err();
+            assert!(e.to_string().contains("prod serves something else now than what this rule approves"), "{approve}: {e}");
+        }
+        assert!(w.envs.trust().await.unwrap().unwrap().rule("prod").is_none());
+        w.rule(approve).await;
+        assert_eq!(w.served().await.ns.as_ref(), Some(&other));
+        w.svc.close().await;
+    }
 }
