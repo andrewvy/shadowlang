@@ -335,6 +335,18 @@ async fn a_functions_parameters_take_their_own_docs() {
 }
 
 #[tokio::test]
+async fn parameters_keep_their_docs_where_the_head_takes_several_lines() {
+    let mut cb = fresh().await;
+    let src = "fn parcels.labelFor(\n  recipientsName: Text,\n  /// Without the postal code.\n  recipientsAddress: Text,\n  recipientsPostalCode: Text,\n): Text {\n  recipientsName\n}";
+    edit(&mut cb, src).await;
+    let (n, m) = (ns(&mut cb, "main").await, cb.doc_map("main").await.unwrap());
+    assert!(cb.view(&n, "parcels.labelFor").await.unwrap().starts_with("fn parcels.labelFor(\n"));
+    let v = cb.view_with_docs(&n, &m, "parcels.labelFor").await.unwrap();
+    assert_eq!(v.trim_end(), src);
+    assert!(edit(&mut cb, &v).await.noop);
+}
+
+#[tokio::test]
 async fn docs_read_together_are_checked_like_any() {
     let store = Arc::new(MemoryStore::new());
     let mut cb = Codebase::new(store.clone());
