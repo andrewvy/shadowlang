@@ -5,6 +5,7 @@ use crate::common::{client, tmp};
 use serde_json::{Value, json};
 use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
 use shadow_core::hash::sha256_hex;
+use shadow_core::log::Log;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -162,7 +163,7 @@ impl World {
     /// With an app in `prod` and in `staging`, each saying where it is.
     pub async fn new() -> World {
         let dir = tmp();
-        let svc = serve_store(ServeStoreOptions { dir: dir.clone(), port: 0, log: Some(Arc::new(|_: &str| {})), ..Default::default() }).await.unwrap();
+        let svc = serve_store(ServeStoreOptions { dir: dir.clone(), port: 0, log: Some(Log::none()), ..Default::default() }).await.unwrap();
         let (url, hub) = Hub::start(&svc.url, &dir);
         let w = World { svc, url, hub, work: tmp(), base: tmp().join("servers") };
         let session = json!({ "url": w.url, "token": SESSION, "vault": "file" }).to_string();

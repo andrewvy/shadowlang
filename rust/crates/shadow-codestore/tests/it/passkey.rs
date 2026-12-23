@@ -1,6 +1,7 @@
 //! The Hub's passkey pages and the attacks on its trust root.
 
 use crate::common;
+use shadow_core::log::Log;
 
 use common::{FakePasskey, tmp};
 use serde_json::{Map, Value, json};
@@ -26,7 +27,7 @@ async fn post(base: &str, p: &str, k: &str, body: Value) -> Result<Value, String
 }
 
 async fn start(dir: PathBuf, objects: Option<Arc<dyn ObjectStore>>, no_memory: bool) -> Served {
-    serve_store(ServeStoreOptions { dir, port: 0, objects, no_memory, log: Some(Arc::new(|_: &str| {})), ..Default::default() }).await.unwrap()
+    serve_store(ServeStoreOptions { dir, port: 0, objects, no_memory, log: Some(Log::none()), ..Default::default() }).await.unwrap()
 }
 
 fn store(s: &Served, token: &str) -> Arc<HttpStore> {
@@ -122,9 +123,7 @@ async fn a_hub_on_another_machine_tokens_passkey_setup_approval_page_and_a_runti
     let rt_envs =
         Environments::new(Codebase::new(s.clone()), Keyring::new(tmp(), s).unwrap(), EnvOptions { trust_root: Some(trust.root.clone()), ..Default::default() });
     let srv =
-        serve(Codebase::new(rt.clone()), rt_envs, "prod", ServeOptions { host: "127.0.0.1".into(), port: 0, ..Default::default() }, Arc::new(|_: &str| {}))
-            .await
-            .unwrap();
+        serve(Codebase::new(rt.clone()), rt_envs, "prod", ServeOptions { host: "127.0.0.1".into(), port: 0, ..Default::default() }, Log::none()).await.unwrap();
     assert_eq!(reqwest::get(format!("http://{}/hello/Ada", srv.addr)).await.unwrap().text().await.unwrap(), "Hello, Ada!");
     srv.stop().await;
     // The runtime token cannot move pointers.

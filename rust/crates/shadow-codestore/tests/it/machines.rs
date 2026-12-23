@@ -6,6 +6,7 @@
 
 use crate::common;
 use crate::door;
+use shadow_core::log::Log;
 
 use bytes::Bytes;
 use common::{get, raw, tmp};
@@ -160,7 +161,7 @@ async fn machine(id: &str, bucket: Arc<MemoryStore>, proxy: &FlyProxy, master_ke
         machine_id: Some(id.into()),
         master_key: Some(master_key),
         poll_ms: Some(50),
-        log: Some(Arc::new(|_: &str| {})),
+        log: Some(Log::none()),
         ..Default::default()
     };
     let mut h = Door::open(o, dir.clone()).await?;
@@ -338,7 +339,7 @@ async fn a_server_follows_its_environment_after_the_hubs_machine_is_replaced() {
     let ks: Arc<dyn ObjectStore> = kept.clone();
     let srv_envs = Environments::new(Codebase::new(ks.clone()), Keyring::new(tmp(), ks.clone()).unwrap(), EnvOptions::default());
     let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 100, kept: Some(kept.clone()), watch: Some(hub), ..Default::default() };
-    let srv = serve(Codebase::new(ks), srv_envs, "live", opts, Arc::new(|_: &str| {})).await.unwrap();
+    let srv = serve(Codebase::new(ks), srv_envs, "live", opts, Log::none()).await.unwrap();
     let page = format!("http://{}/", srv.addr);
     assert_eq!(get(&page, None).await.text, "two");
 

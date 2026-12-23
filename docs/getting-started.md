@@ -579,7 +579,7 @@ test notesRoundTrip {
 - Effects travel upward. `notes.addTwice` calls `notes.add`, so it needs `{Db, Log}` too.
 - `expr;` runs something for its effect and throws the result away. `let _ = expr;` does the same thing.
 - Dotted names like `notes.add` are just names. They group related code; there are no modules to import.
-- Tests may use any effect. They run against fake, in-memory handlers, so `notesRoundTrip` never touches a real database. `shadow run` uses the same fakes.
+- Tests may use any effect. They run against fake, in-memory handlers, so `notesRoundTrip` never touches a real database. `shadow run` uses the same fakes, and shows what the function logs.
 
 The built-in effects are listed below. The last column says whether an effect can be taken back once it has happened: a bad database write can be corrected, but a request that sent an email or charged a card can't be unsent. Effects that can't be undone get extra checks before they ship (section 10).
 
@@ -589,7 +589,7 @@ The built-in effects are listed below. The last column says whether an effect ca
 | `Http` | `Http.read` (GET and HEAD requests, which change nothing elsewhere) | Yes (reads only) |
 | `Clock` | `Clock.now` | Yes |
 | `Random` | `Random.int`, `Random.bytes` | Yes |
-| `Log` | `Log.info` | Yes |
+| `Log` | `Log.info`, `Log.warn`, `Log.error`, and each with fields: `Log.infoWith`, `Log.warnWith`, `Log.errorWith` | Yes |
 | `Config` | `Config.get` (settings the operator gave the server) | Yes |
 | `RateLimit` | `RateLimit.take` (counters the server keeps) | Yes |
 | `Objects` | `Objects.get`, `Objects.putIfAbsent`, `Objects.putIfMatch`, `Objects.list`, `Objects.delete` (an object store the server names) | Yes |
@@ -985,6 +985,22 @@ curl localhost:8080/notes/2                            # no note 2
 
 `shadow serve` listens on every address the machine has, IPv6 and IPv4, so other machines on your network can reach it too. On a machine with no IPv6 it falls back to IPv4 (`0.0.0.0`) by itself, and on Windows it always uses IPv4. Pass `--host 127.0.0.1` to keep it to this machine. `GET /.well-known/shadow/health` says which version is being served (`{"env":"prod","ns":"sh1_...","seq":1,"stays":null,"status":"serving #15a42ae966",...}`), and answers `503` until there is one, so it is the path to give a load balancer's health check. `stays` names what keeps it from a newer version: `"update"` (its `shadow` is too old for it), `"tables"` (they couldn't be changed) or `"secrets"` (it can't open them).
 
+**The server's log.** The server's terminal now shows what `notes.add` logged:
+
+```
+2026-12-23T18:05:12.345Z INFO  [prod] saved note 1
+```
+
+What the server says itself starts with `prod:`, such as which request failed, why, and in which line of your code. It is a `WARN` if the server carries on without your help, and an `ERROR` if somebody should look at it. For whatever collects your logs, `shadow serve prod --log json` writes each line as one JSON object. It has the `time`, the `level`, the `env`, `by` (`app` for what your code logs, else `server`) and the `message`, and besides that what there is to search for: `route`, `request` (the id from `Layer.requestId`), `error` (the id that the visitor got), `at` (where in the code), `version`, `def`, `job`, `schedule`, `workflow` or `table`.
+
+Your code writes the other levels with `Log.warn(message)` and `Log.error(message)`. `Log.infoWith`, `Log.warnWith` and `Log.errorWith` also take fields, for what you'll search the log by:
+
+```shadow
+Log.infoWith("saved note", Json.object(["id", "size"], [Json.from(id), Json.from(Text.length(body))]))
+```
+
+That is `[prod] saved note id=1 size=5` in the terminal. As JSON its `message` is `saved note`, and its `fields` are `{"id":"1","size":5}`.
+
 Now change the missing-note message. Save this as `notes-get.shd`:
 
 ```shadow
@@ -1275,7 +1291,7 @@ shadow promote dev
   - `Layer.rateLimit(key, perMinute, burst)`, with `key` a function from the request to a text, such as `fn app.ip(req: Request): Text { "ip:" ++ Request.clientIp(req) }`. Over the limit it answers `429` with `retry-after`, and the routes need the `RateLimit` grant. `Layer.rateLimitBy(rule, refuse)` does the same with the bucket and rate from `rule: fn(Request) -> RateRule` per request (which may have effects such as `Config`), and the refusal from `refuse: fn(Int) -> HttpError`, given the seconds to wait.
   - `Layer.sameOrigin(["https://app.example"])` refuses a state-changing request whose `Origin` header is not listed: the rule against cross-site form posts riding on a cookie. `Layer.requireHeader("x-app-page", "1")` refuses a request without that header.
   - `Layer.timeout(2000)` stops what it wraps after 2000 ms of wall time and answers `503`, with `retry-after` only if nothing had been changed yet. Writes already made are not undone. It only counts time when serving: in tests it does nothing. A request without this layer is stopped the same way after 60 seconds, and the layer takes the place of that limit, so it can also allow more (up to 600000 ms). The limit is for working out the answer: a streamed body, a socket, an open live view and work in the background go on for as long as they need.
-  - `Layer.requestId` takes `x-request-id` from the request (if your proxy sets one) or makes one, puts it on the response, and starts every `Log` line of that request with it. `Request.id(req)` reads it (`None` without the layer). In tests the ids are numbered, `req-1`, `req-2`, so answers stay the same from run to run.
+  - `Layer.requestId` takes `x-request-id` from the request (if your proxy sets one) or makes one, puts it on the response and on every line of the log that is about that request. `Request.id(req)` reads it (`None` without the layer). In tests the ids are numbered, `req-1`, `req-2`, so answers stay the same from run to run.
   - `Layer.securityHeaders(SecurityHeaders { hsts, frameAncestors, referrerPolicy })` adds the headers pages usually want, with checked values, unless the handler set them itself: `hsts` is the `Strict-Transport-Security` max-age in seconds (0 for none), `frameAncestors` lists who may show the page in a frame (`["none"]`, `["self"]` or origins), and `referrerPolicy` is a `Referrer-Policy` value such as `"strict-origin-when-cross-origin"`. Without the layer nobody may show a page in a frame, and its `Referrer-Policy` is `same-origin`. `nosniff` and a Content-Security-Policy are always set.
   - `Layer.etag` gives a `200` answer to `GET` an `ETag` (the body's sha256) and answers `304` when the browser already has it. Because handlers are pure, the same code and request give the same body, so this is exact.
 - The server compresses text, JSON and HTML answers of 1 KiB or more with `gzip` or `br` when the client accepts it. Event streams, sockets and files that are already compressed are left alone. A compressed answer's `ETag` becomes weak (`W/"..."`), and `Layer.etag` still matches it.
@@ -1401,7 +1417,7 @@ The database keeps these rules, so they also hold when two requests write at the
 {"error":{"code":"conflict","message":"there is already one with the same email"}}
 ```
 
-To answer in your own words, write inside `db.attempt`. Its `Err` has the `rule`, the `table` and the `fields`:
+To answer in your own words, write inside `db.attempt`. Its `Err` has the `rule`, the `table` and the `fields` (of one rule, if the write breaks several):
 
 ```shadow
 fn customers.join(id: Int, customer: Customer): Response / {Db} {
@@ -1417,6 +1433,8 @@ A table that has rows already can get a rule. If some of them break it, `promote
 ```
   the server stays on lively-brook c68ccf: table customers: 2 rows have the same `email` as another row, and the new version says that no two may
 ```
+
+A rollback waits for nobody. If rows written since then break a rule of the version it goes back to, that version runs without the rule, and the server's log says so. A reference still holds there for every row that is written from then on. The next version that you promote is held to all of its rules again.
 
 **Joins.** `db.with` adds to each row of a list the one that it refers to, and reads all of those at once:
 
@@ -1680,7 +1698,7 @@ id: room.lobby@1
 data: ada: anyone around?
 ```
 
-Topics live in the store, so every server of an environment delivers every message, whichever server it was published on. Each event has an id. A browser that reconnects sends the last one back and gets what it missed, as long as `shadow gc` hasn't removed it yet (below). Only pages from your own site can open a WebSocket, because browsers send cookies along with cross-site sockets. A socket stays on the version that accepted it, like a request that is still running.
+Topics live in the store, so every server of an environment delivers every message, whichever server it was published on. Each event has an id. A browser that reconnects sends the last one back and gets what it missed, as long as `shadow gc` hasn't removed it yet (below). Only pages from your own site can open a WebSocket, because browsers send cookies along with cross-site sockets. A socket stays on the version that accepted it, like a request that is still running. The server asks each open one for a sign of life every 25 seconds, so that proxies don't close it, and lets go of one that gives none.
 
 **Binary messages.** `Response.socket` takes text only. `Response.binarySocket(topics, onMessage)` also takes binary messages: `onMessage` gets a `SocketMessage`, either `TextMessage(text)` or `BinaryMessage(bytes)`, and returns a list of them. `Bytes` is raw data: `Bytes.fromText` and `Bytes.toText` (UTF-8, `None` if it isn't), `Bytes.size`, `Bytes.get(b, i)`, `Bytes.slice(b, from, to)`, `Bytes.concat`, `Bytes.fromList`/`toList` (numbers 0 to 255), `Bytes.base64`/`fromBase64` and `Bytes.hex`, plus `std.Bytes` and `std.Crypto` for base64url and hashes. Tables can hold `Bytes`, and JSON shows them as base64. Messages of either kind are capped at 64 KiB.
 
@@ -1890,7 +1908,13 @@ fn shop.page(): Response / {Events} {
 - **Keys.** Give list rows a `key` attribute and a row keeps its element (and its focus) when rows are added, removed or reordered.
 - `live-debounce="300"` on an input waits for a pause in typing before sending.
 
-**How it runs.** The first `GET` runs `init` and `view` and answers a plain page, so the page shows before any script runs. The live script then opens a WebSocket to the same URL; the server runs `init` again for that connection and keeps the model in memory. Each event goes to the server, `update` makes the new model, and the server sends only what changed in the page. Every connection has its own model, and a lost connection reconnects and starts from `init`.
+**How it runs.** The first `GET` runs `init` and `view` and answers a plain page, so the page shows before any script runs. The live script then opens a WebSocket to the same URL; the server runs `init` again for that connection and keeps the model in memory. Each event goes to the server, `update` makes the new model, and the server sends only what changed in the page. Every open page has a model of its own.
+
+**When the connection is lost.** In a tunnel, or when a proxy starts again, the page stays as it is and the script looks for another connection. The view waits on the server for five minutes and goes on following its topics and timers. When its browser is back, the page shows what changed meanwhile, and what was typed and clicked is sent then, each thing once. After that time, or when it finds a server that was started again or another one, the page starts from `init`; what was typed stays in its fields, and the new view is told. So what must not be lost belongs in a table, and not only in the model.
+
+- Read the time, a random value or a fresh token in `init`, not in the route's function. A view goes on only for a browser that the route gives the same view, so that somebody who signed out meanwhile, or in as somebody else, doesn't get it back. The log says so when a view starts anew for that reason.
+- Give fields that ask for different things different names or labels: that is how the script finds the field that something was typed in.
+- Without a connection, the element around the view has the attribute `live-offline`, for your CSS: `[live-offline] { opacity: 0.6 }`.
 
 **Events are capabilities.** The page never holds a message. An event is sent as a number naming a handler of a recent render, and the server looks the message up in its own table, so a browser can only trigger what the view offered it, with the values the view chose. Numbers from a render too old to remember get the current page back instead. Text from the browser (a field, a form) is checked, size-limited and decoded on the server.
 
@@ -2075,7 +2099,7 @@ fn onboarding.activate(run: Text, body: Text): Response / {Workflows} {
 
 Every promote gathers *evidence* before the pointer moves: the tests, which effects each route gains or loses, what it does with your data, holes still reachable from a route, route changes, and which definitions may newly look inside an opaque type. You've seen it print each time. Failing tests, holes and effects the environment doesn't grant all block a promote to `prod`.
 
-Shadowlang doesn't record or replay production traffic. For logs, metrics and request traces, use the observability tools you already have; `Log.info` writes to the server's log like any other program.
+Shadowlang doesn't record or replay production traffic. For metrics and request traces, use the observability tools you already have. The server's log goes to stderr, and with `--log json` they can read that too ([section 9](#9-shipping-environments-promote-and-rollback)).
 
 ### Approvals: "should this code be allowed to do that?"
 
@@ -3119,7 +3143,7 @@ The standard library is built from the toolchain's source on your machine, so it
 
 ### Publishing a library
 
-Any branch can be published. Its exports are the names written `pub`; everything else is private: the library's own code can use it, but others can't. Marking a name `pub` never changes its hash, and an export can't mention a private type in its signature (S0914). A library can keep tables of its own ("Libraries that keep data" below). All of its code has to be up to date: what an edit left on an older version, as a to-do, has to be changed before you publish.
+Any branch can be published: `shadow lib publish` takes `main`, or another one with `--on`. Its exports are the names written `pub`; everything else is private: the library's own code can use it, but others can't. Marking a name `pub` never changes its hash, and an export can't mention a private type in its signature (S0914). A library can keep tables of its own ("Libraries that keep data" below). All of its code has to be up to date: what an edit left on an older version, as a to-do, has to be changed before you publish.
 
 Libraries live in a **registry**: a folder, a bucket, or a Hub (section 10). Tell `shadow` where it is once:
 
@@ -3397,7 +3421,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Passkeys and crypto | The shadowlang/passkeys library checks passkey sign-up and sign-in (WebAuthn), and refuses a passkey that did not verify the user; `std.Crypto` has digests, HMAC and signature checks over the `Crypto.*` builtins |
 | Json | `Json.parse`, `Json.encode(value)`, `Json.from(value)`, `Json.object(names, values)`, `Json.get(j, key)`, `Json.at(j, i)`, `Json.text`, `Json.int`, `Json.bool`, `Json.list`, `Json.keys`, `Json.isNull`, `Json.decode(j)` (into the record the caller wants, `Result<a, HttpError>`) |
 | Table (effect `Db`) | `Table.get`, `.getMany(t, keys)` (a list of `Option`s, in the keys' order), `.put`, `.insert` (create only, returns `Bool`), `.delete`, `.keys`, `.rows`, `.count`, `.update(t, key, fn)` (retries on conflict), `.swap(t, key, expected, next)`, `.atomic(f)` (a transaction: `f`'s changes go in together or not at all; `None` if others kept getting in its way) |
-| Effects | `Db.get/put/delete/keys`, `Http.read(origin, req)` (GET or HEAD; `Ok(response)`, or `Err` with an `HttpFailure` such as `TimedOut` after 30 s, or after the time in `Request.withTimeout`, up to 10 minutes), `Clock.now`, `Random.int`, `Random.bytes(n)` (n bytes, 0 to 65536, from the system's secure generator when served; seeded in tests), `Config.get(name)` (an `Option<Text>`: `shadow serve --config name=value` or `SHADOW_CONFIG_<name>`, fixed while the server runs; none in tests unless `shadow run --config`), `RateLimit.take(key, perMinute, burst)` (0 to go ahead, else seconds to wait; buckets kept by the server), `Objects.get/putIfAbsent/putIfMatch/list/delete` (the store `shadow serve --objects` names; `Objects<prefix/>` grants narrow it), `Seal.seal(context, secret)` and `Seal.open(context, sealed)` (the master key `SHADOW_MASTER_KEY` or `--master-key-file`), `CodeStore.serve(req, store, path, caller)`, `CodeStore.create(store)` and `CodeStore.usage(store)` (a Shadowlang code store with its write checks, environments, trust and passkey pages, served by the runtime's store service: only with `shadow serve --code-store <dir>`; the Shadowlang Hub in `hub/` serves its projects with them), `Log.info`, `Http.send(origin, req)` (a request that changes something elsewhere: performs `Net<origin>`, which can't be undone; the answer is read whole, up to 1 MiB, as text and `Response.bodyBytes`; redirects are answered, not followed), requests built with `Request.get/post/put/patch/delete/head` and `Request.withJson/withBody/withBytes/withFormField/withQuery/withHeader/withAuth/withTimeout`, `Origin.parse(url)` for an address known only as the program runs (`Net<public>`: public addresses only), and `Http.readStream/sendStream(origin, req, start, step)` to read an answer part by part (`Continue(state)` or `Stop(state)`; no size limit) |
+| Effects | `Db.get/put/delete/keys`, `Http.read(origin, req)` (GET or HEAD; `Ok(response)`, or `Err` with an `HttpFailure` such as `TimedOut` after 30 s, or after the time in `Request.withTimeout`, up to 10 minutes), `Clock.now`, `Random.int`, `Random.bytes(n)` (n bytes, 0 to 65536, from the system's secure generator when served; seeded in tests), `Config.get(name)` (an `Option<Text>`: `shadow serve --config name=value` or `SHADOW_CONFIG_<name>`, fixed while the server runs; none in tests unless `shadow run --config`), `RateLimit.take(key, perMinute, burst)` (0 to go ahead, else seconds to wait; buckets kept by the server), `Objects.get/putIfAbsent/putIfMatch/list/delete` (the store `shadow serve --objects` names; `Objects<prefix/>` grants narrow it), `Seal.seal(context, secret)` and `Seal.open(context, sealed)` (the master key `SHADOW_MASTER_KEY` or `--master-key-file`), `CodeStore.serve(req, store, path, caller)`, `CodeStore.create(store)` and `CodeStore.usage(store)` (a Shadowlang code store with its write checks, environments, trust and passkey pages, served by the runtime's store service: only with `shadow serve --code-store <dir>`; the Shadowlang Hub in `hub/` serves its projects with them), `Log.info(message)`, `Log.warn` and `Log.error`, `Log.infoWith(message, fields)`, `Log.warnWith` and `Log.errorWith` (`fields` is a `Json`), `Http.send(origin, req)` (a request that changes something elsewhere: performs `Net<origin>`, which can't be undone; the answer is read whole, up to 1 MiB, as text and `Response.bodyBytes`; redirects are answered, not followed), requests built with `Request.get/post/put/patch/delete/head` and `Request.withJson/withBody/withBytes/withFormField/withQuery/withHeader/withAuth/withTimeout`, `Origin.parse(url)` for an address known only as the program runs (`Net<public>`: public addresses only), and `Http.readStream/sendStream(origin, req, start, step)` to read an answer part by part (`Continue(state)` or `Stop(state)`; no size limit) |
 | Streaming | `Response.stream(status, type, fn() => ...)` (a body written as it goes, with `Stream.write`, `Stream.writeBytes` and `Stream.event(name, data)`), `EventDecoder.new()` and `EventDecoder.feed(decoder, bytes)` (server-sent events back out of the parts of a stream: `{ decoder, events }`); `Request.readStream(req, start, step)` and `Request.readForm(req, start, step)` (effect `Receive`) to read a request's body as it arrives |
 | Traits and data | `Eq.eq`, `Order.compare`, `Hash.hash`, `Show.show`, `List.sort`, `List.contains`, `List.dedup`, `List.max`, `List.min`, `Secret.wrap`, `Secret.pick(s, name)`, `Secret.equals(s, text)`, `Secret.map(s, f)` (effect `Declassify`), `declassify(s, "reason")` and `asPublic(x, "reason")` (effect `Declassify`) |
 
@@ -3420,7 +3444,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | History | `shadow log [branch]`, `shadow diff a b`. A version goes by its name (`keen-meadow`), the first digits of its hash, or a branch or environment that has it |
 | Branches | `shadow switch name` (work on it here, a new one or one that is there: your files go along), `shadow fork [from] new` (make one and stay on yours), `shadow merge from [into]`, `shadow branches` (what each has now, and how far that is ahead of `main` or behind it), `shadow changes [branch]`, `shadow pick <change> --into <branch>`, `shadow back-out <change>` |
 | Environments | `shadow env ls` (what each serves, and how far that is behind `main`), `shadow env create/set/show`, `shadow env rm <env> [--force]` (deletes its pointer, so `env ls` no longer lists it; its data under `data/<env>/` stays. Strict environments are refused: make one relaxed with `shadow trust env <env> --relaxed` first. One that serves code needs `--force`, since a server following it keeps serving that version until it restarts. Behind a Hub this needs an admin token.) |
-| Ship | `shadow check [env]`, `shadow promote [env] [--grant effect] [--one-way] [--notify url]`, `shadow rollback env [--to version]`, `shadow forward env [--to version]`, `shadow serve [env] --port N [--host 127.0.0.1] [--tls-cert c.pem --tls-key k.pem] [--db postgres://...]` (env defaults to `dev`; health at `/.well-known/shadow/health`) |
+| Ship | `shadow check [env]`, `shadow promote [env] [--grant effect] [--one-way] [--notify url]`, `shadow rollback env [--to version]`, `shadow forward env [--to version]`, `shadow serve [env] --port N [--host 127.0.0.1] [--log json] [--tls-cert c.pem --tls-key k.pem] [--db postgres://...]` (env defaults to `dev`; health at `/.well-known/shadow/health`) |
 | Where app data lives | SQLite at `.shadow/data/<env>/app.db` on the serving machine, files beside it; `--data <folder or volume>` (or `SHADOW_DATA`) moves the folder, `--db postgres://...` (or `SHADOW_DB`) uses your own managed Postgres, a bucket in `--data` for files when several machines serve one env (tables then need `--db`). Never in the Hub. The same flags for `check`, `promote`, `rollback`, `jobs` and `gc` |
 | Routers | `shadow env set env --router function` (its routes come from `function(): Router` at each promote; an environment that never had a route takes those of `router()` by itself), `--no-router`, `--unroute "GET /path"`; `shadow env show env` says what runs for each route, and which answer through an `impl Respond` (more than 20 are only counted: add `--routes`) |
 | Schedules and jobs | `shadow env set env --schedule "name=when=function"`, `--unschedule name`, `shadow schedules [env]`, `shadow jobs [env]`, `shadow jobs retry env n`, `shadow jobs drop env n` (or a function name), `shadow promote --drop-pending function`, `shadow serve --no-background`, `--jobs N` |
@@ -3442,4 +3466,4 @@ Common flags: `--on <branch>` (another than the one you are on), `--as <principa
 
 Until 1.0, a new version can ask you to change your code. [What stays the same in 1.x](compatibility.md) says what 1.0 will promise.
 
-A handler's clause resumes at most once, so you can't write backtracking search with handlers yet, and a producer can't be paused and picked up later from outside its `handle` (as zipping two generators would need). A live view's model lives in the server's memory for each connection: a reconnect starts again from `init`, and a promote that changes the model's type reloads open pages (there is no model migration yet). Labels don't follow time: how long code takes, and whether it fails on its own, may say something about a secret. Two types can't refer to each other. A derived `Decode` reports only the first field that doesn't fit. There's no shared audit log of releases yet: a registry you don't run can still withhold a new version from you (it can't forge one). A table's key type can't change. Outside a transaction, jobs are queued separately from table writes, so a request that fails after `Jobs.enqueue` still leaves the job queued, and promote's check of waiting jobs sees the queue only when the Hub and the servers share the environment's store.
+A handler's clause resumes at most once, so you can't write backtracking search with handlers yet, and a producer can't be paused and picked up later from outside its `handle` (as zipping two generators would need). A live view's model lives in the memory of one server: when that starts again, open pages start from `init`, and a promote that changes the model's type loads them again (there is no model migration yet). Labels don't follow time: how long code takes, and whether it fails on its own, may say something about a secret. Two types can't refer to each other. There's no shared audit log of releases yet: a registry you don't run can still withhold a new version from you (it can't forge one). A table's key type can't change. Outside a transaction, jobs are queued separately from table writes, so a request that fails after `Jobs.enqueue` still leaves the job queued, and promote's check of waiting jobs sees the queue only when the Hub and the servers share the environment's store.

@@ -4,6 +4,7 @@
 
 use indexmap::IndexMap;
 use shadow_codebase::{Codebase, EditRequest, NsMap};
+use shadow_core::log::Log;
 use shadow_core::short_hash;
 use shadow_db::driver::{DriverModule, SqlDriver, SqlValue, open_database};
 use shadow_db::{SqlTables, read_sql_state};
@@ -126,7 +127,7 @@ async fn start_with(fx: &Fx, opts: ServeOptions) -> (Server, Logs, String) {
     let l2 = logs.clone();
     let db = open_database(&fx.url, &DRIVERS, None, None).unwrap();
     let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 60_000, db: Some(db), ..opts };
-    let srv = serve(Codebase::new(fx.store.clone()), envs, "prod", opts, Arc::new(move |m: &str| l2.lock().unwrap().push(m.to_string()))).await.unwrap();
+    let srv = serve(Codebase::new(fx.store.clone()), envs, "prod", opts, Log::new(move |line| l2.lock().unwrap().push(line.said()))).await.unwrap();
     let base = format!("http://{}", srv.addr);
     (srv, logs, base)
 }

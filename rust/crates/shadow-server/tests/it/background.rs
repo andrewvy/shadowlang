@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use indexmap::IndexMap;
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_core::StoredObject;
+use shadow_core::log::Log;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_deploy::records::NS_RECORD;
 use shadow_deploy::{Keyring, Sign, signed_bytes};
@@ -138,7 +139,7 @@ impl Fx {
         // The servers share one database, as servers of one environment do.
         let db = shadow_db::open_database(&db_url(&self._dir), &[&shadow_db_sqlite::DRIVER], None, None).unwrap();
         let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 100, background_ms: 40, db: Some(db), ..Default::default() };
-        let log = Arc::new(move |m: &str| logs.lock().unwrap().push(m.to_string()));
+        let log = Log::new(move |line| logs.lock().unwrap().push(line.said()));
         self.servers.push(serve(Codebase::new(served), envs, "prod", opts, log).await.unwrap());
     }
 
@@ -697,7 +698,7 @@ async fn a_queue_nothing_can_add_to_is_left_alone_once_it_is_empty() {
     let server_envs = Environments::new(Codebase::new(store.clone()), Keyring::new(dir.path().join("server"), store.clone()).unwrap(), EnvOptions::default());
     let db = shadow_db::open_database(&db_url(&dir), &[&shadow_db_sqlite::DRIVER], None, None).unwrap();
     let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 50, background_ms: 10, db: Some(db), ..Default::default() };
-    let server = serve(Codebase::new(store.clone()), server_envs, "prod", opts, Arc::new(|_: &str| ())).await.unwrap();
+    let server = serve(Codebase::new(store.clone()), server_envs, "prod", opts, Log::none()).await.unwrap();
     // The job still runs. Once it is finished nobody asks for more.
     until(|| async { kv(&store, "welcomed-ada").await }).await;
     until(|| async { (bg::counter(store.as_ref(), &bg::floor_key("prod")).await.unwrap().0 == 1).then_some(()) }).await;

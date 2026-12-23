@@ -5,6 +5,7 @@
 //! its own origin.
 
 use crate::common;
+use shadow_core::log::Log;
 
 use common::{FakePasskey, api, tmp};
 use serde_json::{Map, Value, json};
@@ -32,7 +33,7 @@ async fn post(base: &str, p: &str, k: &str, body: Value) -> Result<Value, String
 }
 
 pub(crate) async fn start(dir: PathBuf) -> Served {
-    serve_store(ServeStoreOptions { dir, port: 0, log: Some(Arc::new(|_: &str| {})), ..Default::default() }).await.unwrap()
+    serve_store(ServeStoreOptions { dir, port: 0, log: Some(Log::none()), ..Default::default() }).await.unwrap()
 }
 
 pub(crate) fn store(s: &Served, token: &str) -> Arc<HttpStore> {
@@ -264,7 +265,7 @@ async fn on_a_strict_environment_secrets_wait_for_a_human_who_approves_exactly_w
         rt_envs,
         "prod",
         ServeOptions { host: "127.0.0.1".into(), port: 0, env_key: Some(private.clone()), ..Default::default() },
-        Arc::new(|_: &str| {}),
+        Log::none(),
     )
     .await
     .unwrap();

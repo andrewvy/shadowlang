@@ -75,6 +75,11 @@ fn separated(n: usize) -> String {
     groups.join(",")
 }
 
+/// The places for programs, from where it failed outwards.
+pub fn to_json(told: &[Told]) -> Value {
+    told.iter().map(Told::to_json).collect()
+}
+
 /// The places as lines of text, from where it failed outwards.
 pub fn lines(told: &[Told]) -> Vec<String> {
     let Some((first, outer)) = told.split_first() else { return vec![] };
@@ -228,7 +233,7 @@ impl Codebase {
         let main = told.iter().position(|t| t.own).unwrap_or(0);
         let Some(here) = told.get(main) else { return e };
         e.detail.insert("def".into(), json!(here.def));
-        e.detail.insert("trace".into(), told.iter().map(Told::to_json).collect());
+        e.detail.insert("trace".into(), to_json(&told));
         if let Some((span, _)) = &here.at {
             e.span = Some(*span);
             e.source = Some(here.source.clone());

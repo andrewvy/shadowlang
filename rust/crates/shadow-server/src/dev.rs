@@ -140,7 +140,7 @@ pub(crate) fn reported(st: &State, dev: &Dev, headers: &[(String, String)], repo
     }
     if missing.insert([version(st), page.clone(), site.clone()]) {
         let router = st.current().and_then(|h| h.rec.config.routes.get(ROUTER).cloned()).unwrap_or_else(|| "the router".into());
-        (st.log)(&format!("{}: {page} shows no pictures from {site} until {router} names that site: Router.images(.., [\"{site}\"])", st.env));
+        st.log.warn(format!("{page} shows no pictures from {site} until {router} names that site: Router.images(.., [\"{site}\"])"));
     }
 }
 

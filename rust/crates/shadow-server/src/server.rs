@@ -19,32 +19,38 @@ use crate::events::{Delivered, EventHub, HOLE_MS};
 use crate::files::Saved;
 use crate::handler::{LiveHandler, Log, Uploads, files_in, now_ms, rand36};
 use crate::kept::KeptStore;
-use crate::live::{LiveIo, LiveSession, Step, SubChange};
+use crate::line::{self, Heard, close_msg};
+use crate::live::LiveIo;
+use crate::lives::{self, Lives};
 use crate::own::{Own, sentence};
 use crate::pool::Pool;
 use crate::wire::{BODY_METHODS, LiveSpec, MAX_BODY, MAX_UPLOAD, StreamSpec, parse_multipart, render, render_as};
 use bytes::Bytes;
+use futures::StreamExt;
 use futures::future::{BoxFuture, FutureExt, Shared};
-use futures::{SinkExt, StreamExt};
 use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};
 use hyper::body::{Frame, Incoming};
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use shadow_codebase::places::{Told, lines};
+use shadow_codebase::places::{Told, lines, to_json};
 use shadow_codebase::{Codebase, is_store_err};
 use shadow_core::ast::{Def, ExprKind, Type};
 use shadow_core::hash::short_hash;
+use shadow_core::log::{Level, Line};
 use shadow_core::nested;
 use shadow_core::text::counted;
 use shadow_db::{Database, SqlTables, told};
 use shadow_deploy::env::Environments;
 use shadow_deploy::gc::FileParts;
+use shadow_deploy::look::Look;
 use shadow_deploy::records::EnvRecord;
 use shadow_lang::core::walk_type;
 use shadow_runtime::atomic::Transaction;
 use shadow_runtime::co::co_await;
-use shadow_runtime::eval::{BACKGROUND_FUEL, BUSY, Deadline, Defs, EffectHandler, Error, READ_OPS, REQUEST_MS, Runtime, RuntimeOptions, TIMEOUT, rt_error};
+use shadow_runtime::eval::{
+    BACKGROUND_FUEL, BUSY, Deadline, Defs, EffectHandler, Error, READ_OPS, REQUEST_MS, Runtime, RuntimeOptions, TIMEOUT, request_of, rt_error,
+};
 use shadow_runtime::html::live_page;
 use shadow_runtime::http::{Answers, answers, error_code, error_to_response, http_error, make_request, says_nothing, type_tag_of};
 use shadow_runtime::multipart;
@@ -53,7 +59,7 @@ use shadow_runtime::router::{RouteSettings, Routing, not_now, timed_out};
 use shadow_runtime::rules;
 use shadow_runtime::value::{Fields, Value, parse_int};
 use shadow_store::ObjectStore;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -63,7 +69,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig, frame::coding::CloseCode};
+use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
 pub const REFRESH_PATH: &str = "/.well-known/shadow/refresh";
 /// GET: what this server serves, and whether it can reach the Hub.
@@ -71,6 +77,8 @@ pub const HEALTH_PATH: &str = "/.well-known/shadow/health";
 /// How long the write of a request waits while this server makes the tables ready for a newer
 /// version. When another server does, the Postgres driver's transactions wait as long.
 const WRITE_WAITS: Duration = Duration::from_secs(20);
+/// How the log begins to say why the server stays on a version though there is a newer one.
+pub const NOT_NEWEST: &str = "not serving the newest version";
 
 /// How many recipes that pages link may wait to be made.
 const RECIPES_WAITING: usize = 1000;
@@ -87,6 +95,10 @@ pub struct ServeOptions {
     pub poll_ms: u64,
     /// Most open event streams and sockets at once.
     pub max_streams: usize,
+    /// How often an open socket is asked for a sign of life.
+    pub socket_beat: Duration,
+    /// How long a live view waits for its browser after the connection was lost.
+    pub live_waits: Duration,
     /// How often to read the pointer again in the background.
     pub pointer_ms: u64,
     /// Evaluation threads (0: one per CPU).
@@ -152,6 +164,8 @@ impl Default for ServeOptions {
             port: 8080,
             poll_ms: 500,
             max_streams: 1000,
+            socket_beat: line::BEAT,
+            live_waits: lives::WAITS,
             pointer_ms: 1000,
             eval_threads: 0,
             kept: None,
@@ -200,8 +214,12 @@ pub(crate) struct State {
     pub(crate) held: watch::Sender<Option<Held>>,
     pub(crate) check: Mutex<Option<(Instant, ReadFut)>>,
     pub(crate) pushed: Mutex<Option<Shared<BoxFuture<'static, ()>>>>,
-    pub(crate) open: AtomicUsize,
-    pub(crate) max_streams: usize,
+    open: AtomicUsize,
+    max_streams: usize,
+    socket_beat: Duration,
+    /// The live views that are open here, and those that wait for their browser.
+    pub(crate) lives: Lives,
+    pub(crate) live_waits: Duration,
     pub(crate) stop: watch::Sender<bool>,
     pub(crate) rt: tokio::runtime::Handle,
     pub(crate) kept: Option<Arc<KeptStore>>,
@@ -290,9 +308,9 @@ impl State {
         let (outputs, recipes) = match envs.outputs(rec).await {
             Ok(outputs) => (outputs, vec![]),
             Err(e) => {
-                (self.log)(&format!("{}: this server makes the files itself that the promote made for its pages: {}", self.env, e.message()));
+                self.log.warn(format!("this server makes the files itself that the promote made for its pages: {}", e.message()));
                 let recipes = envs.recipes_of(rec).await;
-                (vec![], recipes.map_err(|e| (self.log)(&format!("{}: finding out which those are failed: {}", self.env, e.message()))).unwrap_or_default())
+                (vec![], recipes.map_err(|e| self.log.warn(format!("finding out which those are failed: {}", e.message()))).unwrap_or_default())
             }
         };
         drop(envs);
@@ -303,13 +321,13 @@ impl State {
         };
         for sha in files {
             if let Err(e) = self.store.get(&shadow_runtime::handlers::cache_output_key(&sha)).await {
-                (self.log)(&format!("{}: reading output {} ahead of requests failed ({e})", self.env, &sha[..12.min(sha.len())]));
+                self.log.warn(format!("reading output {} ahead of requests failed ({e})", &sha[..12.min(sha.len())]));
             }
         }
         // Read every asset the version declares, so pull and keep holds them before the swap.
         for sha in self.defs.asset_shas() {
             if let Err(e) = self.store.get(&shadow_core::asset::asset_key(&sha)).await {
-                (self.log)(&format!("{}: reading asset {} ahead of requests failed ({e})", self.env, &sha[..12]));
+                self.log.warn(format!("reading asset {} ahead of requests failed ({e})", &sha[..12]));
             }
         }
         match warmed {
@@ -321,9 +339,8 @@ impl State {
                     let _ = defs.put_bundle(&entries).await;
                 });
             }
-            Err(e) => (self.log)(&format!(
-                "{}: loading code for {} ahead of requests failed ({}); it loads as requests need it",
-                self.env,
+            Err(e) => self.log.warn(format!(
+                "loading code for {} ahead of requests failed ({}); it loads as requests need it",
                 short_hash(rec.ns.as_deref().unwrap_or_default()),
                 e.text
             )),
@@ -396,7 +413,7 @@ impl State {
     fn too_old(&self, etag: &str, why: &Error) -> Read {
         *self.too_old.lock().unwrap() = Some(etag.to_string());
         let on = self.current().and_then(|h| h.rec.ns.clone()).map_or("nothing".into(), |n| short_hash(&n));
-        (self.log)(&format!("{}: not serving the newest version: {}; the server stays on {on} until it is updated", self.env, why.text));
+        self.log.error(format!("{NOT_NEWEST}: {}; the server stays on {on} until it is updated", why.text));
         Ok(self.current())
     }
 
@@ -420,7 +437,7 @@ impl State {
             Err(_) => {
                 self.serve_before(etag, rec).await;
                 let until = on().map(|on| format!(", and the server stays on {on} until then")).unwrap_or_default();
-                (self.log)(&format!("{}: making the tables ready for {} takes a while{until}", self.env, short_hash(&ns)));
+                self.log.info(format!("making the tables ready for {} takes a while{until}", short_hash(&ns)));
                 self.slow.send_replace(true);
                 let to = ns.clone();
                 let _ = self.pool.run(move || tables.takes_long(&to)).await;
@@ -434,7 +451,7 @@ impl State {
                 for s in steps.iter().filter(|s| s.action != "kept") {
                     if let Some(says) = &s.says {
                         let because = s.because.as_ref().map(|e| format!(" ({e})")).unwrap_or_default();
-                        (self.log)(&format!("{}: table {}: {says}{because}", self.env, s.table));
+                        self.log.write(Line::new(Level::Info, format!("table {}: {says}{because}", s.table)).with("table", &*s.table));
                         continue;
                     }
                     let rows = s.rows.map(|n| {
@@ -452,22 +469,23 @@ impl State {
                         (action, Some(from)) => format!("{action} from {} to {}", short_hash(from), short_hash(&s.to)),
                         (action, None) => format!("{action} as {}", short_hash(&s.to)),
                     };
-                    (self.log)(&format!("{}: table {} {did}{} for {}", self.env, s.table, rows.unwrap_or_default(), short_hash(&ns)));
+                    let made = format!("table {} {did}{} for {}", s.table, rows.unwrap_or_default(), short_hash(&ns));
+                    self.log.write(Line::new(Level::Info, made).with("table", &*s.table));
                 }
                 *self.migration_failed.lock().unwrap() = None;
                 true
             }
             Err(e) => {
-                let message = format!("{}{}", e.message(), below(&self.defs.places(&ns, &e).await));
+                let at = self.defs.places(&ns, &e).await;
+                let message = format!("{}{}", e.message(), below(&at));
                 self.serve_before(etag, rec).await;
                 let mut f = self.migration_failed.lock().unwrap();
                 if f.as_ref().is_none_or(|f| f.etag != etag || f.message != message) {
-                    (self.log)(&format!(
-                        "{}: not serving {}: migrating its tables failed, so nothing changed and the server stays on {}: {message}",
-                        self.env,
-                        short_hash(&ns),
-                        on().as_deref().unwrap_or("nothing")
-                    ));
+                    let stays = on().unwrap_or_else(|| "nothing".into());
+                    let version = short_hash(&ns);
+                    let why =
+                        format!("not serving {version}: migrating its tables failed, so nothing changed and the server stays on {stays}: {}", e.message());
+                    self.log.write(traced(Line::new(Level::Error, why), &e, &at));
                 }
                 let again = Instant::now() + MIGRATION_RETRY.max(t0.elapsed() * MIGRATION_REST);
                 *f = Some(MigrationFailed { etag: etag.into(), again, message, told: told(&e) });
@@ -485,7 +503,7 @@ impl State {
         let was = match self.envs.lock().await.before(rec, &at).await {
             Ok(Some(was)) => was,
             Ok(None) => return,
-            Err(e) => return (self.log)(&format!("{}: {} can't be served meanwhile: {}", self.env, short_hash(&at), e.message())),
+            Err(e) => return self.log.warn(format!("{} can't be served meanwhile: {}", short_hash(&at), e.message())),
         };
         if self.warm(&was).await.is_ok() && self.open_secrets(&was).await {
             // It is no record of its own, so whoever reads the pointer next finds another.
@@ -505,7 +523,7 @@ impl State {
             match routes {
                 Ok(routes) => rec.route_settings = Some(routes.into_iter().filter(|r| !r.settings.is_empty()).map(|r| (r.key, r.settings)).collect()),
                 Err(e) if is_store_err(&e) => return Err(e.message()),
-                Err(e) => (self.log)(&format!("{}: its routes go without their settings, as its router can't be read: {}", self.env, e.message())),
+                Err(e) => self.log.error(format!("its routes go without their settings, as its router can't be read: {}", e.message())),
             }
         }
         Ok(rec)
@@ -532,7 +550,7 @@ impl State {
         match shadow_deploy::secrets::SecretSet::load(self.store.as_ref(), &self.env, rec, || self.private_key()).await {
             Ok(set) => {
                 if !set.names().is_empty() {
-                    (self.log)(&format!("{}: opened {}: {}", self.env, counted(set.names().len(), "secret"), set.names().join(", ")));
+                    self.log.info(format!("opened {}: {}", counted(set.names().len(), "secret"), set.names().join(", ")));
                 }
                 *self.handler.secrets.write().unwrap() = Arc::new(set);
                 *self.secrets_failed.lock().unwrap() = None;
@@ -542,7 +560,7 @@ impl State {
                 let mut f = self.secrets_failed.lock().unwrap();
                 if f.as_ref().is_none_or(|(failed, _)| *failed != fp) {
                     let on = self.current().and_then(|h| h.rec.ns.clone()).map_or("nothing".into(), |ns| short_hash(&ns));
-                    (self.log)(&format!("{}: not serving the newest version: {}; the server stays on {on}", self.env, e.message()));
+                    self.log.error(format!("{NOT_NEWEST}: {}; the server stays on {on}", e.message()));
                     *f = Some((fp, e.message()));
                 }
                 false
@@ -599,7 +617,7 @@ impl State {
             && etag == o.etag
             && let Err(e) = k.keep_record(&self.env, &o.body).await
         {
-            (self.log)(&format!("{}: keeping the record in the app's own store failed: {e}", self.env));
+            self.log.warn(format!("keeping the record in the app's own store failed: {e}"));
         }
         *self.too_old.lock().unwrap() = None;
         *self.secrets_failed.lock().unwrap() = None;
@@ -839,6 +857,14 @@ pub struct Req {
     pub body: Option<Incoming>,
     /// The caller's address (see `client_ip`).
     pub client_ip: String,
+}
+
+impl Req {
+    /// The same request once more, without its body.
+    pub(crate) fn again(&self) -> Req {
+        let Req { method, uri, headers, client_ip, .. } = self;
+        Req { method: method.clone(), uri: uri.clone(), headers: headers.clone(), body: None, client_ip: client_ip.clone() }
+    }
 }
 
 fn lower_headers(hm: &hyper::HeaderMap) -> Vec<(String, String)> {
@@ -1131,9 +1157,26 @@ pub(crate) fn background_runtime(st: &State, handler: Arc<dyn EffectHandler>, re
         .memory_limit(st.request_memory)
 }
 
-/// Where a run failed ([`ServerDefs::places`]), for the log: below what it says of the error.
-pub(crate) fn below(at: &[Told]) -> String {
+/// Where a run failed ([`ServerDefs::places`]), below what is said of the error.
+fn below(at: &[Told]) -> String {
     lines(at).iter().map(|l| format!("\n  {l}")).collect()
+}
+
+/// A line of the log about `e`, with where in the code the run failed and which request it was.
+pub(crate) fn traced(line: Line, e: &Error, at: &[Told]) -> Line {
+    let line = request_of(e).into_iter().fold(line, |line, id| line.with("request", id));
+    if at.is_empty() { line } else { Line { below: lines(at), ..line.with("at", to_json(at)) } }
+}
+
+/// What the log says of `what` in version `ns` that failed under the id that its answer names. `hash`
+/// is the function that ran.
+pub(crate) fn failure(what: impl Into<String>, id: &str, ns: &str, hash: Option<&str>, e: &Error, at: &[Told]) -> Line {
+    let line = Line::failed(what, id, &e.text).with("version", Look::default().version(ns));
+    let line = match hash {
+        Some(h) => line.with("def", short_hash(h)),
+        None => line,
+    };
+    traced(line, e, at)
 }
 
 /// The same for the developer who reads `text` in the browser.
@@ -1159,7 +1202,7 @@ fn fail_500(st: &State, ns: &str, m: &Match, e: &Error, base: &[(String, String)
     // The message stays in the server log under an id; clients get the id and no internals.
     let id = error_id();
     let at = co_await(st.defs.places(ns, e));
-    (st.log)(&format!("{} {} failed (error {id}, {}): {}{}", st.env, m.route, short_hash(&m.hash), e.text, below(&at)));
+    st.log.write(failure(&m.route, &id, ns, Some(&m.hash), e, &at).with("route", m.route.as_str()));
     let mut hs = base.to_vec();
     hs.push(h("x-shadow-error", id.clone()));
     let own = Own::error(500, &format!("internal error (error {id})"), hs);
@@ -1169,14 +1212,17 @@ fn fail_500(st: &State, ns: &str, m: &Match, e: &Error, base: &[(String, String)
 /// The answer to a request whose run failed: `503 timeout` if it ran out of the time a request
 /// has, as a `Layer.timeout` answers, else 500.
 fn failed(st: &State, rt: &Runtime, ns: &str, m: &Match, e: &Error, base: &[(String, String)]) -> Outcome {
+    // As `Layer.requestId` has it on what a handler answers.
+    let base: Vec<_> = base.iter().cloned().chain(request_of(e).map(|id| h("x-request-id", id))).collect();
+    let base = &base[..];
     if e.code == TIMEOUT && rt.late() {
         rt.set_deadline(None);
         if let Ok(r) = timed_out(rt, st.request_ms, 0)
             && let Ok(r) = render(&r)
         {
             let at = co_await(st.defs.places(ns, e));
-            let stopped = format!("{} {} took longer than {} ms and was stopped (Layer.timeout sets another limit)", st.env, m.route, st.request_ms);
-            (st.log)(&format!("{stopped}{}", below(&at)));
+            let stopped = format!("{} took longer than {} ms and was stopped (Layer.timeout sets another limit)", m.route, st.request_ms);
+            st.log.write(traced(Line::new(Level::Warn, stopped).with("route", m.route.as_str()), e, &at));
             // It says when to try again if it had only read until then.
             let stays = if header(&r.headers, "retry-after").is_some() { "" } else { " What it had changed by then stays changed." };
             let mut headers = base.to_vec();
@@ -1193,7 +1239,8 @@ fn failed(st: &State, rt: &Runtime, ns: &str, m: &Match, e: &Error, base: &[(Str
         && let Ok(r) = render(&r)
     {
         let at = co_await(st.defs.places(ns, e));
-        (st.log)(&format!("{} {} could not write and was answered with 503: {}{}", st.env, m.route, e.text, below(&at)));
+        let busy = format!("{} could not write and was answered with 503: {}", m.route, e.text);
+        st.log.write(traced(Line::new(Level::Warn, busy).with("route", m.route.as_str()), e, &at));
         let stays = if header(&r.headers, "retry-after").is_some() { "Try again in a moment." } else { "What it had changed by then stays changed." };
         let headers = base.iter().cloned().chain(r.headers).collect();
         let own = Own { says: Some(format!("This could not be saved just now. {stays}")), ..Own::new(503, headers, r.body.into()) };
@@ -1315,8 +1362,10 @@ fn evaluate(j: Job) -> EvalOut {
     match r.stream {
         Some(StreamSpec::Live(spec)) if !j.upgrade => {
             // A live view's first answer is a plain page: init and view once, in this request.
-            let page = rt.call_value(&spec.init, vec![]).and_then(|model| rt.call_value(&spec.view, vec![model])).and_then(|h| {
-                live_page(&spec.title, h.field("n").unwrap_or(&Value::Unit)).map_err(|c| match c {
+            let page = rt.for_request(header(&headers, "x-request-id"), || {
+                let model = rt.call_value(&spec.init, vec![])?;
+                let page = rt.call_value(&spec.view, vec![model])?;
+                live_page(&spec.title, page.field("n").unwrap_or(&Value::Unit)).map_err(|c| match c {
                     shadow_runtime::eval::Ctl::Err(e) => e,
                     _ => rt_error("runtime", "a handler ended outside its handle"),
                 })
@@ -1378,7 +1427,7 @@ fn note_linked(st: &Arc<State>, rt: &Runtime) {
         Ok::<_, shadow_store::StoreError>(())
     });
     if let Err(e) = wrote {
-        (st.log)(&format!("{}: could not note a linked recipe: {e}", st.env));
+        st.log.warn(format!("could not note a linked recipe: {e}"));
     }
 }
 
@@ -1474,13 +1523,14 @@ impl State {
         tokio::spawn(async move {
             let (st2, key) = (st.clone(), d.key.clone());
             let r = st.pool.run(move || background_runtime(&st2, st2.handler.clone(), &rec).realize(&d).map(|_| ())).await;
+            let what = format!("recipe {}", short_hash(&key));
             let failed = match r {
                 Ok(Ok(())) => None,
-                Ok(Err(e)) => Some(format!("{}{}", e.text, below(&st.defs.places(&ns, &e).await))),
-                Err(e) => Some(e),
+                Ok(Err(e)) => Some(failure(&what, &error_id(), &ns, None, &e, &st.defs.places(&ns, &e).await)),
+                Err(e) => Some(Line::failed(&what, &error_id(), e)),
             };
-            if let Some(why) = failed {
-                (st.log)(&format!("{}: recipe {} failed: {why}", st.env, short_hash(&key)));
+            if let Some(line) = failed {
+                st.log.write(line.with("recipe", short_hash(&key)));
                 tokio::time::sleep(RECIPE_REST).await;
             }
             st.realizing.lock().unwrap().remove(&key);
@@ -1488,7 +1538,7 @@ impl State {
     }
 
     /// Run the route for one request and decide the answer; nothing is written yet.
-    async fn answer(self: &Arc<Self>, req: Req, upgrade: bool) -> Result<Outcome, String> {
+    pub(crate) async fn answer(self: &Arc<Self>, req: Req, upgrade: bool) -> Result<Outcome, String> {
         let arrived = Instant::now();
         let method = req.method.clone();
         // Requests that usually write start the pointer check now, so it is done by their first write.
@@ -1719,7 +1769,7 @@ impl State {
             return Outcome::Body { status, headers, body: full(Bytes::new()) };
         }
         let (st, sha) = (self.clone(), sha.to_string());
-        let failed = move |e: &str| (st.log)(&format!("{}: sending file {} stopped: {e}", st.env, short_hash(&sha)));
+        let failed = move |e: &str| st.log.warn(format!("sending file {} stopped: {e}", short_hash(&sha)));
         let body = crate::files::stream(self.store.clone(), self.env.clone(), parts, failed);
         Outcome::Body { status, headers, body: BodyExt::boxed(StreamBody::new(body.map(|b| Ok::<_, Infallible>(Frame::data(b))))) }
     }
@@ -1728,19 +1778,32 @@ impl State {
 // ---------- connections ----------
 
 /// Counts an open stream or socket while it lives.
-struct OpenGuard(Arc<State>);
+pub(crate) struct OpenGuard(Arc<State>);
 impl Drop for OpenGuard {
     fn drop(&mut self) {
         self.0.open.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
+/// A place for another stream or socket. A live view that waits for its browser gives its own up for it.
 fn open_one(st: &Arc<State>) -> Option<OpenGuard> {
+    let place = take_place(st)?;
+    st.make_room();
+    Some(place)
+}
+
+fn take_place(st: &Arc<State>) -> Option<OpenGuard> {
     if st.open.fetch_add(1, Ordering::Relaxed) >= st.max_streams {
         st.open.fetch_sub(1, Ordering::Relaxed);
         return None;
     }
     Some(OpenGuard(st.clone()))
+}
+
+impl State {
+    pub(crate) fn make_room(&self) {
+        self.lives.make_room(self.open.load(Ordering::Relaxed), self.max_streams);
+    }
 }
 
 /// How a request reached this server: put in its extensions as it is accepted.
@@ -1882,7 +1945,7 @@ async fn handle(st: Arc<State>, req: Request<Incoming>) -> Result<Response<Body>
         }
         Ok(Outcome::Stream { .. }) => Ok(said(Own::error(500, "internal error", vec![]))),
         Err(e) => {
-            (st.log)(&format!("{}: {e}", st.env));
+            st.log.error(&e);
             Ok(said(Own::error(500, "internal error", vec![]).explained(&format!("{} can't answer", st.env), &e, "")))
         }
     }
@@ -2031,16 +2094,16 @@ async fn refresh_now(st: &Arc<State>) -> Response<Body> {
             response(200, &[h("content-type", "application/json"), h("cache-control", "no-store")], full(body))
         }
         Err(e) => {
-            (st.log)(&format!("{}: refresh failed: {e}", st.env));
+            st.log.warn(format!("refresh failed: {e}"));
             error_response(502, "could not read the pointer")
         }
     }
 }
 
 /// Follow a topic for a client. One that can't be a topic's name is told in the log.
-async fn follow(st: &State, topic: &str, tx: &mpsc::UnboundedSender<Delivered>, after: Option<i64>) -> Option<crate::events::Subscription> {
+pub(crate) async fn follow(st: &State, topic: &str, tx: &mpsc::UnboundedSender<Delivered>, after: Option<i64>) -> Option<crate::events::Subscription> {
     let followed = st.hub.subscribe(topic, tx.clone(), after).await;
-    followed.inspect_err(|e| (st.log)(&format!("{}: following a topic failed: {e}", st.env))).ok()
+    followed.inspect_err(|e| st.log.warn(format!("following a topic failed: {e}"))).ok()
 }
 
 /// Server-sent events. Each event has an id, `topic@seq`, which a reconnecting browser sends
@@ -2113,6 +2176,7 @@ fn serve_body(
     let (tx, rx) = mpsc::channel::<Bytes>(16);
     let st2 = st.clone();
     let ns = rec.ns.clone().unwrap_or_default();
+    let request = header(&headers, "x-request-id").map(String::from);
     tokio::spawn(async move {
         let _guard = guard;
         let st3 = st2.clone();
@@ -2131,7 +2195,7 @@ fn serve_body(
                 });
                 let rt = runtime(&st3, st3.handler.clone(), &rec);
                 rt.set_incoming(incoming.map(|b| b as Arc<dyn BodySource>));
-                rt.run_stream_body(&body, sink)
+                rt.for_request(request.as_deref(), || rt.run_stream_body(&body, sink))
             })
             .await;
         match r {
@@ -2139,9 +2203,9 @@ fn serve_body(
             Ok(Err(e)) if e.code == shadow_runtime::eval::CLIENT_GONE => {}
             Ok(Err(e)) => {
                 let at = st2.defs.places(&ns, &e).await;
-                (st2.log)(&format!("{} {route} streamed body failed (error {}): {}{}", st2.env, error_id(), e.text, below(&at)));
+                st2.log.write(failure(format!("{route} streamed body"), &error_id(), &ns, None, &e, &at).with("route", route));
             }
-            Err(e) => (st2.log)(&format!("{} {route} streamed body failed: {e}", st2.env)),
+            Err(e) => st2.log.write(Line::failed(format!("{route} streamed body"), &error_id(), e).with("route", route)),
         }
     });
     let stream = futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|b| (Ok::<_, Infallible>(Frame::data(b)), rx)) });
@@ -2169,12 +2233,16 @@ async fn upgrade(st: Arc<State>, mut req: Request<Incoming>, method: String, uri
     {
         return error_response(403, "WebSocket from another origin");
     }
-    let Some(guard) = open_one(&st) else { return error_response(503, "too many open sockets") };
+    let own = lives::comes_back(&uri);
+    let back = own.is_some();
+    let req_again = Req { method, uri: own.unwrap_or(uri), headers, body: None, client_ip };
+    // The view that a browser comes back to has a place already.
+    let Some(open) = (if back { take_place(&st) } else { open_one(&st) }) else { return error_response(503, "too many open sockets") };
     let on_upgrade = hyper::upgrade::on(&mut req);
-    let o = match st.answer(Req { method: method.clone(), uri: uri.clone(), headers: headers.clone(), body: None, client_ip: client_ip.clone() }, true).await {
+    let o = match st.answer(req_again.again(), true).await {
         Ok(o) => o,
         Err(e) => {
-            (st.log)(&format!("{}: {e}", st.env));
+            st.log.error(&e);
             return error_response(500, "internal error");
         }
     };
@@ -2193,41 +2261,19 @@ async fn upgrade(st: Arc<State>, mut req: Request<Incoming>, method: String, uri
     hs.extend(out_headers.into_iter().filter(|(k, _)| k.starts_with("x-shadow-") || k == "set-cookie"));
     let st2 = st.clone();
     tokio::spawn(async move {
-        let _guard = guard;
         let Ok(up) = on_upgrade.await else { return };
         let cfg = WebSocketConfig { max_message_size: Some(16 * 1024 * 1024), max_frame_size: Some(16 * 1024 * 1024), ..Default::default() };
         let ws = WebSocketStream::from_raw_socket(TokioIo::new(up), Role::Server, Some(cfg)).await;
+        let line = line::Line::new(ws, st2.socket_beat, open);
         match spec {
-            StreamSpec::Live(spec) => serve_live(st2, ws, spec, policy, rec, route, Req { method, uri, headers, body: None, client_ip }).await,
-            StreamSpec::Socket { topics, on_open, on_message, binary } => serve_socket(st2, ws, topics, on_open, on_message, binary, rec, route).await,
+            StreamSpec::Live(spec) => lives::serve(st2, lives::Visit { line, req: req_again, spec, policy, rec, route }, back).await,
+            StreamSpec::Socket { topics, on_open, on_message, binary } => serve_socket(st2, line, topics, on_open, on_message, binary, rec, route).await,
             StreamSpec::Events { .. } | StreamSpec::Body { .. } => {}
         }
     });
     let mut r = response(101, &hs, full(Bytes::new()));
     r.headers_mut().remove("x-content-type-options");
     r
-}
-
-type Ws = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
-
-fn close_msg(code: u16, reason: &str) -> Message {
-    Message::Close(Some(CloseFrame { code: CloseCode::from(code), reason: reason.to_string().into() }))
-}
-
-/// Split a socket: a writer task takes messages from a channel, so topic events and replies can be sent from anywhere.
-fn split(ws: Ws) -> (mpsc::UnboundedSender<Message>, futures::stream::SplitStream<Ws>) {
-    let (mut sink, stream) = ws.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
-    tokio::spawn(async move {
-        while let Some(m) = rx.recv().await {
-            let closing = matches!(m, Message::Close(_));
-            if sink.send(m).await.is_err() || closing {
-                break;
-            }
-        }
-        let _ = sink.close().await;
-    });
-    (tx, stream)
 }
 
 /// What a socket handler returned, as messages to send: a list of them, a single one, or Unit for none.
@@ -2287,14 +2333,16 @@ async fn socket_step(
         }
         Ok(Err(e)) => {
             let id = error_id();
-            let at = st.defs.places(rec.ns.as_deref().unwrap_or_default(), &e).await;
-            (st.log)(&format!("{} {route} socket {what} failed (error {id}): {}{}", st.env, e.text, below(&at)));
+            let ns = rec.ns.as_deref().unwrap_or_default();
+            let at = st.defs.places(ns, &e).await;
+            st.log.write(failure(format!("{route} socket {what}"), &id, ns, None, &e, &at).with("route", route));
             let _ = out.send(close_msg(1011, &format!("internal error (error {id})")));
             false
         }
         Err(e) => {
-            (st.log)(&format!("{} {route} socket {what} failed: {e}", st.env));
-            let _ = out.send(close_msg(1011, "internal error"));
+            let id = error_id();
+            st.log.write(Line::failed(format!("{route} socket {what}"), &id, e).with("route", route));
+            let _ = out.send(close_msg(1011, &format!("internal error (error {id})")));
             false
         }
     }
@@ -2303,7 +2351,7 @@ async fn socket_step(
 #[allow(clippy::too_many_arguments)]
 async fn serve_socket(
     st: Arc<State>,
-    ws: Ws,
+    mut line: line::Line,
     topics: Vec<String>,
     on_open: Option<Value>,
     on_message: Value,
@@ -2311,7 +2359,7 @@ async fn serve_socket(
     rec: Arc<EnvRecord>,
     route: String,
 ) {
-    let (out, mut input) = split(ws);
+    let out = line.out.clone();
     let (dtx, mut drx) = mpsc::unbounded_channel::<Delivered>();
     let mut subs = Vec::new();
     for t in &topics {
@@ -2335,17 +2383,17 @@ async fn serve_socket(
     // Messages run one at a time, in order, on the version that accepted the socket.
     loop {
         let arg = tokio::select! {
-            m = input.next() => match m {
-                Some(Ok(Message::Text(t))) => if binary { Value::ctor("TextMessage", vec![Value::text(t)]) } else { Value::text(t) },
-                Some(Ok(Message::Binary(b))) => {
+            heard = line.hear() => match heard {
+                Heard::Text(t) => if binary { Value::ctor("TextMessage", vec![Value::text(t)]) } else { Value::text(t) },
+                Heard::Binary(b) => {
                     if !binary { let _ = out.send(close_msg(1003, "this socket takes text messages")); break; }
-                    match shadow_runtime::bytes::bytes_value(b.to_vec()) {
+                    match shadow_runtime::bytes::bytes_value(b) {
                         Ok(v) => Value::ctor("BinaryMessage", vec![v]),
                         Err(_) => { let _ = out.send(close_msg(1009, "message too big")); break; }
                     }
                 }
-                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                Some(Ok(_)) => continue,
+                Heard::Has(_) => continue,
+                Heard::Closed | Heard::Lost => break,
             },
             _ = stopped(&mut stop) => { let _ = out.send(close_msg(1001, "server stopping")); break; }
         };
@@ -2358,18 +2406,11 @@ async fn serve_socket(
 }
 
 /// What a live session's step needs: a fresh runtime per call.
-struct ServerIo {
-    st: Arc<State>,
-    rec: Arc<EnvRecord>,
-    route: String,
-    out: std::cell::RefCell<Vec<String>>,
-}
-
-impl ServerIo {
-    /// Where a run failed, for the log.
-    fn at(&self, e: &Error) -> String {
-        below(&co_await(self.st.defs.places(self.rec.ns.as_deref().unwrap_or_default(), e)))
-    }
+pub(crate) struct ServerIo {
+    pub(crate) st: Arc<State>,
+    pub(crate) rec: Arc<EnvRecord>,
+    pub(crate) route: String,
+    pub(crate) out: std::cell::RefCell<Vec<String>>,
 }
 
 impl LiveIo for ServerIo {
@@ -2383,12 +2424,15 @@ impl LiveIo for ServerIo {
         if let Some(message) = rules::for_client(e) {
             return sentence(&message);
         }
+        let ns = self.rec.ns.as_deref().unwrap_or_default();
+        let at = co_await(self.st.defs.places(ns, e));
         if e.code == BUSY {
-            (self.st.log)(&format!("{} {} live {wher} could not write: {}{}", self.st.env, self.route, e.text, self.at(e)));
+            let busy = format!("{} live {wher} could not write: {}", self.route, e.text);
+            self.st.log.write(traced(Line::new(Level::Warn, busy).with("route", self.route.as_str()), e, &at));
             return "This could not be saved just now. Try again in a moment.".into();
         }
         let id = error_id();
-        (self.st.log)(&format!("{} {} live {wher} failed (error {id}): {}{}", self.st.env, self.route, e.text, self.at(e)));
+        self.st.log.write(failure(format!("{} live {wher}", self.route), &id, ns, None, e, &at).with("route", self.route.as_str()));
         format!("something went wrong (error {id})")
     }
     fn form(&self, fields: serde_json::Map<String, serde_json::Value>, dict: &Value) -> Result<Result<Value, String>, Error> {
@@ -2418,7 +2462,7 @@ fn live_types(defs: &ServerDefs, update: &Value) -> Option<Vec<Type>> {
 /// messages still on their way: `update` takes the same types. A helper that takes any model
 /// (`fn page<m>(init: fn() -> m, ...)`) doesn't say which types those are. There the model stays
 /// only when the new page is made of the same functions.
-fn keeps_model(defs: &ServerDefs, was: &LiveSpec, now: &LiveSpec) -> bool {
+pub(crate) fn keeps_model(defs: &ServerDefs, was: &LiveSpec, now: &LiveSpec) -> bool {
     let (Some(before), Some(after)) = (live_types(defs, &was.update), live_types(defs, &now.update)) else { return false };
     let mut open = false;
     for t in &after {
@@ -2433,159 +2477,8 @@ fn keeps_model(defs: &ServerDefs, was: &LiveSpec, now: &LiveSpec) -> bool {
 }
 
 /// What a page may load and who may frame it, which a browser goes by until it loads the page again.
-fn policy_of(headers: &[(String, String)]) -> Option<String> {
+pub(crate) fn policy_of(headers: &[(String, String)]) -> Option<String> {
     header(headers, "content-security-policy").map(String::from)
-}
-
-async fn serve_live(st: Arc<State>, ws: Ws, spec: LiveSpec, policy: Option<String>, rec: Arc<EnvRecord>, route: String, again: Req) {
-    let (out, mut input) = split(ws);
-    let (dtx, mut drx) = mpsc::unbounded_channel::<Delivered>();
-    let (ttx, mut trx) = mpsc::unbounded_channel::<String>();
-    let mut topics: HashMap<String, crate::events::Subscription> = HashMap::new();
-    let mut timers: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
-    let (ktx, mut krx) = mpsc::unbounded_channel::<(String, u64, Result<Value, Error>)>();
-    let mut tasks: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
-    let mut session = Some(LiveSession::new(spec));
-    let mut rec = rec;
-    let mut held_rx = st.held.subscribe();
-    held_rx.mark_unchanged();
-    let mut stop = st.stop.subscribe();
-
-    // One step at a time, in order, in an evaluation coroutine.
-    macro_rules! step {
-        ($s:expr) => {{
-            let (st2, rec2, route2) = (st.clone(), rec.clone(), route.clone());
-            let mut sess = session.take().expect("a session between steps");
-            let s = $s;
-            match st
-                .pool
-                .run(move || {
-                    let io = ServerIo { st: st2, rec: rec2, route: route2, out: Default::default() };
-                    sess.run(&io, s);
-                    let msgs = io.out.into_inner();
-                    (sess, msgs)
-                })
-                .await
-            {
-                Ok((mut sess, msgs)) => {
-                    for m in msgs {
-                        let _ = out.send(Message::Text(m));
-                    }
-                    for c in std::mem::take(&mut sess.changes) {
-                        match c {
-                            SubChange::Topic { key, topic } => {
-                                if let Some(s) = follow(&st, &topic, &dtx, None).await {
-                                    topics.insert(key, s);
-                                }
-                            }
-                            SubChange::Every { key, ms } => {
-                                let (ttx, k) = (ttx.clone(), key.clone());
-                                let t = tokio::spawn(async move {
-                                    let mut iv = tokio::time::interval(Duration::from_millis(ms));
-                                    iv.tick().await;
-                                    loop {
-                                        iv.tick().await;
-                                        if ttx.send(k.clone()).is_err() {
-                                            break;
-                                        }
-                                    }
-                                });
-                                if let Some(old) = timers.insert(key, t) {
-                                    old.abort();
-                                }
-                            }
-                            SubChange::Task { key, run, work } => {
-                                // Its own coroutine, so the page keeps answering while it runs.
-                                let (st3, rec3, route3, ktx, k) = (st.clone(), rec.clone(), route.clone(), ktx.clone(), key.clone());
-                                let t = tokio::spawn(async move {
-                                    let pool = st3.pool.clone();
-                                    let out = pool.run(move || {
-                                        let io = ServerIo { st: st3, rec: rec3, route: route3, out: Default::default() };
-                                        io.apply(&work, vec![])
-                                    });
-                                    let out = match out.await {
-                                        Ok(r) => r,
-                                        Err(e) => Err(shadow_runtime::eval::rt_error("runtime", e)),
-                                    };
-                                    let _ = ktx.send((k, run, out));
-                                });
-                                if let Some(old) = tasks.insert(key, t) {
-                                    old.abort();
-                                }
-                            }
-                            SubChange::Stop { key } => {
-                                topics.remove(&key);
-                                if let Some(t) = timers.remove(&key) {
-                                    t.abort();
-                                }
-                                if let Some(t) = tasks.remove(&key) {
-                                    t.abort();
-                                }
-                            }
-                        }
-                    }
-                    session = Some(sess);
-                    true
-                }
-                Err(e) => {
-                    (st.log)(&format!("{} {} live view stopped: {e}", st.env, route));
-                    let _ = out.send(close_msg(1011, "internal error"));
-                    false
-                }
-            }
-        }};
-    }
-
-    if step!(Step::Start) {
-        loop {
-            tokio::select! {
-                m = input.next() => match m {
-                    Some(Ok(Message::Text(t))) => { if !step!(Step::Receive(t)) { break; } }
-                    Some(Ok(Message::Binary(_))) => { let _ = out.send(close_msg(1003, "a live view takes text messages")); break; }
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                    Some(Ok(_)) => {}
-                },
-                Some(e) = drx.recv() => { if !step!(Step::Topic(format!("topic:{}", e.topic), e.data)) { break; } }
-                Some(k) = trx.recv() => { if !step!(Step::Every(k)) { break; } }
-                Some((k, run, out)) = krx.recv() => { if !step!(Step::Task(k, run, out)) { break; } }
-                Ok(()) = held_rx.changed() => {
-                    // A promote moves the view to the new version. If update still takes the same model and
-                    // message types, and the page keeps its policy, the model carries over and the browser gets
-                    // only what the new view changed. Otherwise the page reloads and starts again from init.
-                    let next = held_rx.borrow_and_update().clone();
-                    let Some(next) = next else { continue };
-                    if next.rec.ns.is_none() || next.rec.ns == rec.ns { continue; }
-                    let was = rec.clone();
-                    rec = next.rec.clone();
-                    let o2 = st.answer(Req { method: again.method.clone(), uri: again.uri.clone(), headers: again.headers.clone(), body: None, client_ip: again.client_ip.clone() }, true).await;
-                    let same = |headers: &[(String, String)]| policy_of(headers) == policy;
-                    let Some(spec2) = (match o2 {
-                        Ok(Outcome::Stream { spec: StreamSpec::Live(spec2), headers, .. }) if same(&headers) => Some(spec2),
-                        _ => None,
-                    }) else {
-                        let _ = out.send(Message::Text(r#"{"t":"reload"}"#.into()));
-                        continue;
-                    };
-                    let before = session.as_ref().map(|s| s.spec.clone());
-                    let (after, defs) = (spec2.clone(), st.defs.clone());
-                    let keep = st.pool.run(move || before.is_some_and(|b| keeps_model(&defs, &b, &after))).await.unwrap_or(false);
-                    if !keep {
-                        let _ = out.send(Message::Text(r#"{"t":"reload"}"#.into()));
-                        continue;
-                    }
-                    (st.log)(&format!("{} {route} live view moved from {} to {}, keeping its model", st.env, short_hash(was.ns.as_deref().unwrap_or_default()), short_hash(next.rec.ns.as_deref().unwrap_or_default())));
-                    if !step!(Step::Swap(spec2)) { break; }
-                }
-                _ = stopped(&mut stop) => { let _ = out.send(close_msg(1001, "server stopping")); break; }
-            }
-        }
-    }
-    if let Some(mut s) = session {
-        s.close();
-    }
-    for (_, t) in timers.into_iter().chain(tasks) {
-        t.abort();
-    }
 }
 
 // ---------- TLS ----------
@@ -2746,12 +2639,15 @@ pub async fn serve(cb: Codebase, mut envs: Environments, env: &str, mut opts: Se
             hub,
             uploads,
             pool: Pool::new(opts.eval_threads),
-            log: log.clone(),
+            log: log.about("env", env),
             held,
             check: Mutex::new(None),
             pushed: Mutex::new(None),
             open: AtomicUsize::new(0),
             max_streams: opts.max_streams,
+            socket_beat: opts.socket_beat,
+            lives: Lives::default(),
+            live_waits: opts.live_waits,
             stop,
             rt: tokio::runtime::Handle::current(),
             kept: opts.kept.clone(),
@@ -2787,7 +2683,7 @@ pub async fn serve(cb: Codebase, mut envs: Environments, env: &str, mut opts: Se
     tokio::select! {
         biased;
         r = st.read_pointer() => if let Err(e) = r {
-            log(&format!("{env}: reading the pointer failed: {e}"));
+            st.log.warn(format!("reading the pointer failed: {e}"));
         },
         _ = held.wait_for(Option::is_some) => {}
     }
@@ -2833,13 +2729,12 @@ pub async fn serve(cb: Codebase, mut envs: Environments, env: &str, mut opts: Se
             let Some(st) = timer_st.upgrade() else { break };
             let f = st.read_pointer();
             let log = st.log.clone();
-            let env = st.env.clone();
             drop(st);
             match f.await {
                 Ok(_) => wait = every,
                 Err(e) => {
                     if wait == every {
-                        log(&format!("{env}: reading the pointer failed: {e}"));
+                        log.warn(format!("reading the pointer failed: {e}"));
                     }
                     wait = (wait * 2).min(Duration::from_secs(30)).max(every);
                 }

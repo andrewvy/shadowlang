@@ -6,6 +6,7 @@
 use crate::away::Away;
 use indexmap::IndexMap;
 use shadow_codebase::{Codebase, EditRequest};
+use shadow_core::log::Log;
 use shadow_db::driver::{DriverModule, SqlDriver, open_database};
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
@@ -96,7 +97,7 @@ impl App {
             db: Some(open_database(&db, &DRIVERS, None, None).unwrap()),
             ..Default::default()
         };
-        let srv = serve(Codebase::new(served), server_envs, "prod", opts, Arc::new(move |m: &str| l2.lock().unwrap().push(m.to_string()))).await.unwrap();
+        let srv = serve(Codebase::new(served), server_envs, "prod", opts, Log::new(move |line| l2.lock().unwrap().push(line.said()))).await.unwrap();
         App { srv, store, logs, db, _dir: dir }
     }
 

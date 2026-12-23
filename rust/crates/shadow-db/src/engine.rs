@@ -27,7 +27,8 @@
 //! that a table rewritten gets it again, and one whose rule is gone loses it. The name says all that
 //! it is ([`rule_name`]), so the list that the database has of them is all there is to compare with.
 //! A version with a rule that rows break is refused, unless the environment came back to it: a
-//! rollback waits for nobody.
+//! rollback waits for nobody. It is new, and held to its rules, if the tables were never made ready
+//! for it.
 //!
 //! References. The database refuses a row that refers to one that isn't there, and the delete of
 //! one that others refer to. What else a delete does with those is up to the engine, which notes
@@ -957,9 +958,11 @@ impl SqlTables {
         found.values().flatten().try_for_each(|(h, _)| self.rules(h).map(|_| ()))?;
         let mut c = self.conn()?;
         self.migrate(&mut c, Lock::Migration, |c| {
-            // It ran on this version, or on one it was rolled back from.
+            // It ran on this version, or was rolled back to it from the one it ran on. One that it
+            // never ran on is new, also if the rollback was to another, before anybody looked.
             let last = meta(c, "version")?;
-            let back = last.as_ref().is_some_and(|l| l == version || after.contains(l));
+            let known = self.count(c, "_shadow_versions", eq("version", Kind::Text, txt(version)))? > 0;
+            let back = last.as_ref().is_some_and(|l| l == version || known && after.contains(l));
             self.note_earlier(c, window)?;
             let mut out = vec![];
             for (name, list) in &found {

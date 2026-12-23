@@ -3,6 +3,7 @@
 
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_codestore::{ServeStoreOptions, serve_store};
+use shadow_core::log::Log;
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions, RemoteEnvs};
 use shadow_server::{ServeOptions, serve};
@@ -33,21 +34,16 @@ async fn a_promote_through_the_hub_reaches_a_watching_server() {
     for (k, v) in c["store"].as_object().unwrap() {
         plain.put_if_absent(k, v.as_str().unwrap()).await.unwrap();
     }
-    let served = serve_store(ServeStoreOptions {
-        dir: tmp.path().join("hub"),
-        port: 0,
-        objects_dir: Some(objects),
-        log: Some(Arc::new(|_: &str| {})),
-        ..Default::default()
-    })
-    .await
-    .unwrap();
+    let served =
+        serve_store(ServeStoreOptions { dir: tmp.path().join("hub"), port: 0, objects_dir: Some(objects), log: Some(Log::none()), ..Default::default() })
+            .await
+            .unwrap();
     let token = served.svc.admin_token.clone().expect("a first admin token");
     let hub = Arc::new(HttpStore::new(&served.url, Some(token), true).unwrap());
 
     // The server reads the pointer only once a minute by itself: the watch stream must carry the promote.
     let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 60_000, poll_ms: 60_000, watch: Some(hub.clone()), ..Default::default() };
-    let srv = serve(Codebase::new(hub.clone()), envs_over(&hub, tmp.path().join("a")), "live", opts, Arc::new(|_: &str| {})).await.unwrap();
+    let srv = serve(Codebase::new(hub.clone()), envs_over(&hub, tmp.path().join("a")), "live", opts, Log::none()).await.unwrap();
     let base = format!("http://{}", srv.addr);
     let client = reqwest::Client::new();
     let r = client.get(format!("{base}/chat/whoami")).send().await.unwrap();

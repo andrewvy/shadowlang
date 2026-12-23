@@ -21,6 +21,16 @@ fn go(us: List<User>): Unit / {Log} { List.map(List.map(us, .email), fn(e) => Lo
 fn pick(p: Field<User, Text>): fn(User) -> Text { fn(u) => Field.get(p, u) }
 fn go(us: List<User>): Unit / {Log} { List.map(List.map(us, pick(.email)), Log.info); () }
 
+=== fields of a line: S0340 | personal data reaches `Log.warnWith`
+fn go(u: User): Unit / {Log} { Log.warnWith("no answer", Json.from([u.name, u.email])) }
+
+=== message of a line with fields: S0340 | personal data reaches `Log.errorWith`
+fn go(u: User): Unit / {Log} { Log.errorWith("no answer from ${u.email}", Json.from(u.id)) }
+
+=== fields given to a function that logs them: S0340 | personal data reaches `say`, which logs or publishes its parameter 1
+fn say(fields: Json): Unit / {Log} { Log.infoWith("a user", fields) }
+fn go(u: User): Unit / {Log} { say(Json.object(["email"], [Json.from(u.email)])) }
+
 === variable: S0340 | personal data reaches `note`, which logs or publishes its parameter 1
 fn go(u: User): Unit / {Log} { let say = note; say(u.email) }
 

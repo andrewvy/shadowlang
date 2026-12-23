@@ -67,7 +67,7 @@
   {
     "code": 0,
     "stdout": "created 1\n",
-    "stderr": ""
+    "stderr": "created user 1\n"
   },
   {
     "code": 0,

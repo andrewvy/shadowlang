@@ -3,6 +3,7 @@
 //! the bytes, cached for good. Only assets the code declares are served.
 
 use shadow_codebase::{Codebase, EditRequest};
+use shadow_core::log::Log;
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_server::{ServeOptions, serve};
@@ -51,7 +52,7 @@ async fn declared_assets_are_served_by_hash_with_immutable_caching() {
     let server_envs =
         Environments::new(Codebase::new(store.clone()), Keyring::new(dir.path().join("server-keys"), store.clone()).unwrap(), EnvOptions::default());
     let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 60_000, ..Default::default() };
-    let srv = serve(Codebase::new(store.clone()), server_envs, "prod", opts, Arc::new(|_: &str| {})).await.unwrap();
+    let srv = serve(Codebase::new(store.clone()), server_envs, "prod", opts, Log::none()).await.unwrap();
     let base = format!("http://{}", srv.addr);
     let c = reqwest::Client::new();
 

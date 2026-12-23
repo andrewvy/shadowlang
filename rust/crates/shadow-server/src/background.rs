@@ -20,11 +20,12 @@
 
 use crate::claim::{Claim, until_answered};
 use crate::handler::{now_ms, rand36};
-use crate::server::{Gated, Held, RESTART, State, background_runtime, below, error_id, sig_params};
+use crate::server::{Gated, Held, RESTART, State, background_runtime, error_id, failure, sig_params};
 use shadow_codebase::{is_store_err, readable};
 use shadow_core::StoredObject;
 use shadow_core::ast::Def;
 use shadow_core::hash::short_hash;
+use shadow_core::log::{Level, Line};
 use shadow_core::nested;
 use shadow_deploy::records::EnvRecord;
 use shadow_runtime::background::{
@@ -196,6 +197,18 @@ impl Target {
             Target::Job { seq, .. } => format!("job {seq}"),
         }
     }
+
+    /// The line of the log with what programs find it by.
+    fn field(&self, line: Line) -> Line {
+        match self {
+            Target::Schedule { name, .. } => line.with("schedule", name.as_str()),
+            Target::Job { seq, .. } => line.with("job", *seq),
+        }
+    }
+
+    fn line(&self, level: Level, message: String) -> Line {
+        self.field(Line::new(level, message))
+    }
 }
 
 pub(crate) fn spawn(st: &Arc<State>, every_ms: u64, concurrency: usize) {
@@ -219,7 +232,7 @@ pub(crate) fn spawn(st: &Arc<State>, every_ms: u64, concurrency: usize) {
             *runner.next.lock().unwrap() = None;
             if let Err(e) = pass(&st, &runner, &mut queue).await {
                 runner.failed.store(now_ms(), Relaxed);
-                (st.log)(&format!("{}: background runner: {e}", st.env));
+                st.log.warn(format!("background runner: {e}"));
             }
         }
     });
@@ -233,7 +246,7 @@ async fn pass(st: &Arc<State>, r: &Arc<Runner>, q: &mut Queue) -> Result<(), Str
     schedules(st, r, &held).await.map_err(|e| e.to_string())?;
     if r.looks_for("Jobs", &held) {
         if let Err(e) = forward(st).await {
-            (st.log)(&format!("{}: background runner: jobs queued in the database: {e}", st.env));
+            st.log.warn(format!("background runner: jobs queued in the database: {e}"));
         }
         r.looked("Jobs", jobs(st, r, q).await.map_err(|e| e.to_string())?);
     }
@@ -262,7 +275,7 @@ async fn forward(st: &Arc<State>) -> Result<(), String> {
                 entry.enqueued = now;
                 shadow_runtime::background::enqueue(st.store.as_ref(), &st.env, &entry).await.map_err(|e| e.to_string())?;
             }
-            Err(e) => (st.log)(&format!("{}: background runner: job {id} queued in the database does not read back ({e}); dropped", st.env)),
+            Err(e) => st.log.error(format!("background runner: job {id} queued in the database does not read back ({e}); dropped")),
         }
         let s2 = sql.clone();
         st.pool.run(move || s2.forget_job(&id)).await?.map_err(|e| e.message())?;
@@ -607,9 +620,7 @@ async fn take_over(
 
 /// What this server wrote at `key` (etag `etag`) to claim a run.
 fn hold(st: &State, key: &str, etag: String, claim: &RunState) -> Claim {
-    let (log, env) = (st.log.clone(), st.env.clone());
-    let log = Arc::new(move |line: &str| log(&format!("{env}: {line}")));
-    Claim::hold(st.store.clone(), key.into(), etag, claim.clone(), log, st.stop.subscribe())
+    Claim::hold(st.store.clone(), key.into(), etag, claim.clone(), st.log.clone(), st.stop.subscribe())
 }
 
 /// Run `target` under the claim at `key` (etag `etag`), renewing its lease until it ends.
@@ -621,12 +632,12 @@ fn start(st: &Arc<State>, r: &Arc<Runner>, key: String, etag: String, claim: Run
         let next = match run(&st, &target).await {
             RunOut::Done(h) => RunState { state: "done".into(), finished: Some(now_ms()), hash: Some(h), error: None, ..claim },
             RunOut::Gone(why) => {
-                (st.log)(&format!("{}: {} not run: {why}", st.env, target.label()));
+                st.log.write(target.line(Level::Error, format!("{} not run: {why}", target.label())));
                 let state = if matches!(target, Target::Job { .. }) { "failed" } else { "skipped" };
                 RunState { state: state.into(), finished: Some(now_ms()), error: Some(why), ..claim }
             }
             RunOut::Unread(why) => {
-                (st.log)(&format!("{}: {} waits, because the store didn't say what to run: {why}", st.env, target.label()));
+                st.log.write(target.line(Level::Warn, format!("{} waits, because the store didn't say what to run: {why}", target.label())));
                 waits(&claim, why)
             }
             RunOut::Failed { hash, error } => {
@@ -810,8 +821,9 @@ async fn run(st: &Arc<State>, target: &Target) -> RunOut {
             Ok(Eval::Unread(e)) => return RunOut::Unread(e.message()),
             Ok(Eval::Err(e)) => {
                 let id = error_id();
-                let at = st.defs.places(held.rec.ns.as_deref().unwrap_or_default(), &e).await;
-                (st.log)(&format!("{} {} failed (error {id}, {}): {}{}", st.env, target.label(), short_hash(&h), e.text, below(&at)));
+                let ns = held.rec.ns.as_deref().unwrap_or_default();
+                let at = st.defs.places(ns, &e).await;
+                st.log.write(target.field(failure(target.label(), &id, ns, Some(&h), &e, &at)));
                 return RunOut::Failed { hash: h, error: format!("error {id}: {}", e.text) };
             }
             Err(e) => return RunOut::Failed { hash: h, error: e },
@@ -913,7 +925,8 @@ fn start_flow_run(st: &Arc<State>, r: &Arc<Runner>, id: String, key: String, eta
             FlowOut::Done(v) => RunState { state: "done".into(), finished: Some(now_ms()), hash, error: None, result: Some(v.clone()), ..claim },
             FlowOut::Suspended(s) => RunState { state: "sleeping".into(), wake: s.until, waits: s.waits.clone(), hash, ..claim },
             FlowOut::Unread(why) => {
-                (st.log)(&format!("{}: workflow {id} waits, because the store didn't say what to run: {why}", st.env));
+                let line = Line::new(Level::Warn, format!("workflow {id} waits, because the store didn't say what to run: {why}"));
+                st.log.write(line.with("workflow", id.as_str()));
                 waits(&claim, why.clone())
             }
             FlowOut::Failed(error) => failed(&claim, JOB_ATTEMPTS, hash, error.clone()),
@@ -990,7 +1003,7 @@ async fn run_flow(st: &Arc<State>, id: &str, attempt: u32) -> (Option<String>, F
                 let eid = error_id();
                 let ns = version_with(st, &held.rec, &start.f).await;
                 let at = st.defs.places(&ns, &e).await;
-                (st.log)(&format!("{} workflow {id} failed (error {eid}, {}): {}{}", st.env, short_hash(&start.f), e.text, below(&at)));
+                st.log.write(failure(format!("workflow {id}"), &eid, &ns, Some(&start.f), &e, &at).with("workflow", id));
                 FlowOut::Failed(format!("error {eid}: {}", e.text))
             }
         },

@@ -397,7 +397,8 @@ pub(crate) fn of(name: &str) -> Cost {
         }),
         "Records.keyPath" | "Records.hash" => before(|a| digested(arg(a, 0)).saturating_mul(2)),
         // Effects the run does itself, with a secret it may not see.
-        "Secrets.hmac" => before(|a| hashed(bytes(a, 2))),
+        "Secrets.hmac" => before(|a| hashed(bytes(a, 2)).saturating_add(crate::crypto::work_of_recipes(arg(a, 1)))),
+        "Secrets.deriveHmac" => before(crate::crypto::work_of_derive),
         "Image.crop" => before(crate::images::work_of_crop),
         "Image.resize@1" => before(crate::images::work_of_resize),
         "Secrets.hmacSha256" | "Secrets.matches" => before(|a| hashed(text(a, 1).len())),
@@ -423,7 +424,7 @@ mod tests {
         Request.method Request.path Request.body Request.clientIp Request.id Request.withTimeout Request.withAuth
         Response.status Response.body Response.isOk Response.file Response.events Response.namedEvents
         Response.socket Response.binarySocket Response.socketWith Response.binarySocketWith
-        Auth.bearer Secrets.deriveHmac Layer.requestId Layer.securityHeaders
+        Auth.bearer Layer.requestId Layer.securityHeaders
         Field.get Field.set Field.update Field.path Field.values Field.attach Table.ref
         Asset.url Asset.size Asset.mediaType Asset.sha256 Asset.width Asset.height Asset.fromFile
         Derived.key Derived.url Image.width Image.height";

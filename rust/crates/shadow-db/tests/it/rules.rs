@@ -378,6 +378,36 @@ fn rows_that_break_a_new_rule_keep_the_version_out() {
     }
 }
 
+/// What is new is held to its rules, whichever way the environment came to it. Only a version that
+/// the tables were at can be come back to.
+#[test]
+fn a_rollback_lets_in_no_version_that_never_ran() {
+    for db in databases() {
+        let fx = app(db, V1);
+        let v1 = entries(&ns(&fx.defs));
+        let v2 = version(&fx, "#[db.unique(.email)] table people: Table<Int, Person>");
+        let engine = fx.engine();
+        let ok = |says: &[&str]| Ok(says.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let refused = Err("table people: 2 rows have the same `email` as another row, and the new version says that no two may".to_string());
+        assert_eq!(serve(&fx.tables, ("v1", &v1), &[], &[]), ok(&[]));
+        add(&fx, &v1, 1, "a").unwrap();
+        assert_eq!(serve(&fx.tables, ("ruled", &v2), &["v1"], &[]), ok(&["a unique index on `email` is new"]), "{engine}");
+        let gone = ok(&["the index people_email_unique is gone"]);
+        assert_eq!(serve(&fx.tables, ("without", &v1), &["v1", "ruled"], &[]), gone, "{engine}");
+        add(&fx, &v1, 2, "a").unwrap();
+
+        // Rolled back from there, and on to a new version, before the server looked.
+        assert_eq!(serve(&fx.tables, ("next", &v2), &["v1", "ruled"], &["without"]), refused, "{engine}");
+        // Back to one that was refused when it was new.
+        assert_eq!(serve(&fx.tables, ("refused", &v2), &["v1", "ruled", "without"], &[]), refused, "{engine}");
+        assert_eq!(serve(&fx.tables, ("last", &v1), &["v1", "ruled", "without", "refused"], &[]), ok(&[]), "{engine}");
+        assert_eq!(serve(&fx.tables, ("refused", &v2), &["v1", "ruled", "without"], &["last"]), refused, "{engine}");
+        // Back to one that ran.
+        let without = ok(&["it goes without a unique index on `email`, because 2 rows have the same `email` as another row"]);
+        assert_eq!(serve(&fx.tables, ("ruled", &v2), &["v1"], &["without", "refused", "last"]), without, "{engine}");
+    }
+}
+
 /// A migration that writes every row again puts another table in the old one's place.
 #[test]
 fn a_table_has_its_indexes_after_a_migration() {

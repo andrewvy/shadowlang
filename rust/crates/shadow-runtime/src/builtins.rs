@@ -411,6 +411,10 @@ fn higher(rt: &Runtime, name: &str, a: &[Value]) -> Option<R<Value>> {
                         v.env_secret_name().unwrap_or_default()
                     ),
                 ),
+                v if let Some(n) = crate::crypto::derived_from(v) => fail(
+                    "runtime",
+                    format!("this key is derived from secret {n}, which is sealed to the environment, so it can't be mapped: sign with Secrets.hmac"),
+                ),
                 // The function sees the value, so this reads the secret as surely as declassify:
                 // a prefix compared with Secret.equals, a value that fails or not, a key whose
                 // public half shows, would each tell the program what it holds.

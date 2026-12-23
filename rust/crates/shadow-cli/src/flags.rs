@@ -94,6 +94,7 @@ const COMMANDS: &[(&str, &[&str])] = &[
             "no-background",
             "jobs",
             "request-memory",
+            "log",
             "client-ip-header",
             "secure-cookies",
             "env-key-file",

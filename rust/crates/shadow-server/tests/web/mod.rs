@@ -37,7 +37,7 @@ pub async fn serve_app_granting(app: &str, routes: &[(&str, &str)], grants: &[&s
 /// The same, keeping everything in this store.
 #[allow(dead_code)]
 pub async fn serve_app_in(store: Arc<dyn ObjectStore>, app: &str, routes: &[(&str, &str)], grants: &[&str], opts: ServeOptions) -> (Server, tempfile::TempDir) {
-    serve_app_heard(store, app, routes, grants, opts, Arc::new(|_: &str| {})).await
+    serve_app_heard(store, app, routes, grants, opts, Log::none()).await
 }
 
 /// The same, with what the server logs.

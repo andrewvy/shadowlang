@@ -16,7 +16,8 @@ use shadow_store::ObjectStore;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
-pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
+pub use shadow_core::log::Log;
+use shadow_core::log::{Level, Line};
 
 /// What encodeURIComponent leaves alone, less `*` (Windows file names cannot hold it).
 const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'!').remove(b'~').remove(b'\'').remove(b'(').remove(b')');
@@ -206,7 +207,7 @@ impl LiveHandler {
             signals: Default::default(),
             events,
             uploads,
-            log,
+            log: log.about("env", env),
             config: Default::default(),
             limits: Default::default(),
             code_store: None,
@@ -282,9 +283,15 @@ impl LiveHandler {
             }
             "Secrets.reveal" => {
                 // declassify, which the environment granted on purpose (Declassify is irreversible).
-                let name = text(0);
-                let (v, _) = set.value(&name).ok_or_else(|| rt_error("runtime", format!("secret {name} is not set in {}", self.env)))?;
-                Ok(Value::text(String::from_utf8_lossy(v)))
+                let value = |name: &str| match set.value(name) {
+                    Some((v, _)) => Ok(v.to_vec()),
+                    None => Err(rt_error("runtime", format!("secret {name} is not set in {}", self.env))),
+                };
+                let sealed = args.first().unwrap_or(&Value::Unit);
+                match sealed.env_secret_name() {
+                    Some(name) => Ok(Value::text(String::from_utf8_lossy(&value(name)?))),
+                    None => Ok(Value::Bytes(Arc::new(shadow_runtime::crypto::secret_bytes(sealed, &value)?))),
+                }
             }
             _ => Err(rt_error("runtime", format!("no secret operation {op}"))),
         }
@@ -541,7 +548,7 @@ impl EffectHandler for LiveHandler {
                 let f = crate::forward::request_of(args);
                 let streams = self.streams.clone();
                 Ok(co_await(async move { crate::forward::forward(f, &streams).await }).unwrap_or_else(|(answer, why)| {
-                    (self.log)(&format!("[{}] {why}", self.env));
+                    self.log.warn(why);
                     answer
                 }))
             }
@@ -592,8 +599,13 @@ impl EffectHandler for LiveHandler {
                 rand::rngs::OsRng.try_fill_bytes(&mut out).map_err(|e| rt_error("runtime", format!("the system's random generator failed: {e}")))?;
                 Ok(Value::Bytes(Arc::new(out)))
             }
-            "Log.info" => {
-                (self.log)(&format!("[{}] {}", self.env, text(0)));
+            _ if op.starts_with("Log.") => {
+                if let Some(line) = shadow_runtime::handlers::logged(op, args) {
+                    self.log.write(match args.get(2).and_then(Value::as_str) {
+                        Some(request) => line.with("request", request),
+                        None => line,
+                    });
+                }
                 Ok(Value::Unit)
             }
             "Events.publish" => {
@@ -796,10 +808,8 @@ impl EffectHandler for LiveHandler {
                 self.queued.notify_one();
                 if sent == Sent::NotForIt {
                     let (name, _) = signal_parts(&signal);
-                    (self.log)(&format!(
-                        "{}: workflow {id} can't take the signal {name}: in the code it started on, {name} isn't there or carries another type",
-                        self.env
-                    ));
+                    let refused = format!("workflow {id} can't take the signal {name}: in the code it started on, {name} isn't there or carries another type");
+                    self.log.write(Line::new(Level::Warn, refused).with("workflow", id));
                 }
                 Ok(Value::Bool(sent == Sent::Yes))
             }

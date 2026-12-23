@@ -4,6 +4,7 @@
 use http_body_util::{BodyExt, Full};
 use shadow_codestore::service::{Handler, listen, listen_tls};
 use shadow_codestore::{ServeStoreOptions, serve_store};
+use shadow_core::log::Log;
 use std::sync::Arc;
 
 fn self_signed() -> (String, String) {
@@ -39,7 +40,7 @@ async fn serve_store_over_tls() {
         port: 0,
         tls_cert: Some(c),
         tls_key: Some(k),
-        log: Some(Arc::new(|_: &str| {})),
+        log: Some(Log::none()),
         ..Default::default()
     })
     .await
@@ -66,7 +67,7 @@ async fn serve_store_refuses_a_missing_certificate() {
         port: 0,
         tls_cert: Some(missing),
         tls_key: Some(k),
-        log: Some(Arc::new(|_: &str| {})),
+        log: Some(Log::none()),
         ..Default::default()
     })
     .await

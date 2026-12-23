@@ -6,6 +6,7 @@
 use crate::web::serve_app_with;
 use indexmap::IndexMap;
 use shadow_codebase::{Codebase, EditRequest};
+use shadow_core::log::Log;
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_server::{ServeOptions, serve};
@@ -77,7 +78,7 @@ async fn recipes_are_made_once_by_jobs_and_never_by_requests() {
     let server_envs =
         Environments::new(Codebase::new(store.clone()), Keyring::new(dir.path().join("server-keys"), store.clone()).unwrap(), EnvOptions::default());
     let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 100, background_ms: 40, ..Default::default() };
-    let srv = serve(Codebase::new(store.clone()), server_envs, "prod", opts, Arc::new(|_: &str| {})).await.unwrap();
+    let srv = serve(Codebase::new(store.clone()), server_envs, "prod", opts, Log::none()).await.unwrap();
     let base = format!("http://{}", srv.addr);
     let c = reqwest::Client::new();
 
@@ -160,7 +161,7 @@ async fn a_thumbnail_linked_in_a_page_is_made_on_first_ask_and_then_served_for_g
     let server_envs =
         Environments::new(Codebase::new(store.clone()), Keyring::new(dir.path().join("server-keys"), store.clone()).unwrap(), EnvOptions::default());
     let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 100, ..Default::default() };
-    let srv = serve(Codebase::new(store.clone()), server_envs, "prod", opts, Arc::new(|_: &str| {})).await.unwrap();
+    let srv = serve(Codebase::new(store.clone()), server_envs, "prod", opts, Log::none()).await.unwrap();
     let base = format!("http://{}", srv.addr);
     let c = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
 
@@ -204,7 +205,7 @@ async fn a_thumbnail_linked_in_a_page_is_made_on_first_ask_and_then_served_for_g
 }
 
 /// `IMAGES` on a server with one thread for all requests, and how it answers `GET` of a path.
-async fn one_thread(log: shadow_server::handler::Log) -> (shadow_server::Server, tempfile::TempDir, impl AsyncFn(&str) -> u16) {
+async fn one_thread(log: Log) -> (shadow_server::Server, tempfile::TempDir, impl AsyncFn(&str) -> u16) {
     let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, eval_threads: 1, ..Default::default() };
     let app = (IMAGES, vec![("ui/photo.png".into(), png())]);
     let (srv, dir) = serve_app_with(Arc::new(MemoryStore::new()), app, &[("GET /t/:size", "home")], &["Derive"], opts, log).await;
@@ -215,7 +216,7 @@ async fn one_thread(log: shadow_server::handler::Log) -> (shadow_server::Server,
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn requests_go_on_while_a_picture_is_made() {
-    let (srv, _dir, get) = one_thread(Arc::new(|_: &str| {})).await;
+    let (srv, _dir, get) = one_thread(Log::none()).await;
     let url = recipe_url(&reqwest::Client::new(), format!("http://{}/t/700", srv.addr)).await;
     // A second or more of work, and the page answers before it is done.
     assert_eq!(get(&url).await, 307);
@@ -228,7 +229,7 @@ async fn requests_go_on_while_a_picture_is_made() {
 async fn a_recipe_that_failed_is_left_alone_for_a_while() {
     let said = Arc::new(Mutex::new(vec![]));
     let heard = said.clone();
-    let (srv, _dir, get) = one_thread(Arc::new(move |line: &str| heard.lock().unwrap().push(line.to_string()))).await;
+    let (srv, _dir, get) = one_thread(Log::new(move |line| heard.lock().unwrap().push(line.said()))).await;
     let failed = || said.lock().unwrap().iter().filter(|l| l.contains("the width must be 1 to 16384 (got 0)")).count();
     let url = recipe_url(&reqwest::Client::new(), format!("http://{}/t/0", srv.addr)).await;
     assert_eq!(get(&url).await, 307);
@@ -295,7 +296,7 @@ async fn promote_makes_static_outputs_so_the_first_visitor_gets_them() {
     let server_envs =
         Environments::new(Codebase::new(store.clone()), Keyring::new(dir.path().join("server-keys"), store.clone()).unwrap(), EnvOptions::default());
     let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 100, ..Default::default() };
-    let srv = serve(Codebase::new(store.clone()), server_envs, "prod", opts, Arc::new(|_: &str| {})).await.unwrap();
+    let srv = serve(Codebase::new(store.clone()), server_envs, "prod", opts, Log::none()).await.unwrap();
     let base = format!("http://{}", srv.addr);
     let c = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
     let page = c.get(format!("{base}/")).send().await.unwrap().text().await.unwrap();
@@ -388,7 +389,7 @@ async fn an_uploads_variants_are_warmed_when_it_is_saved_and_others_made_on_firs
     let server_envs =
         Environments::new(Codebase::new(store.clone()), Keyring::new(dir.path().join("server-keys"), store.clone()).unwrap(), EnvOptions::default());
     let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 100, background_ms: 40, ..Default::default() };
-    let srv = serve(Codebase::new(store.clone()), server_envs, "prod", opts, Arc::new(|_: &str| {})).await.unwrap();
+    let srv = serve(Codebase::new(store.clone()), server_envs, "prod", opts, Log::none()).await.unwrap();
     let base = format!("http://{}", srv.addr);
     let c = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
 

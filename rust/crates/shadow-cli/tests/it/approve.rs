@@ -4,12 +4,12 @@
 use crate::common::{FakePasskey, client, tmp};
 use serde_json::{Value, json};
 use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
+use shadow_core::log::Log;
 use shadow_deploy::look::Look;
 use shadow_store::http::SERVING;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
@@ -42,7 +42,7 @@ struct Waiting {
 impl World {
     async fn new() -> World {
         let dir = tmp();
-        let svc = serve_store(ServeStoreOptions { dir: dir.clone(), port: 0, log: Some(Arc::new(|_: &str| {})), ..Default::default() }).await.unwrap();
+        let svc = serve_store(ServeStoreOptions { dir: dir.clone(), port: 0, log: Some(Log::none()), ..Default::default() }).await.unwrap();
         let people = [("human:morgan", "admin"), ("human:ada", "write"), ("agent:claude", "write"), ("runtime:web1", "runtime"), ("runtime:web2", "runtime")];
         let tokens = people.map(|(who, scope)| (who, add_token(&dir, who, &[scope.into()], None).unwrap())).to_vec();
         let passkey = FakePasskey::new(&svc.url);

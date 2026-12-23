@@ -5,6 +5,7 @@
 use serde_json::Value;
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
+use shadow_core::log::Log;
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_store::http::HttpStore;
@@ -34,9 +35,7 @@ struct World {
 async fn world() -> World {
     let dir = tmp();
     let bucket: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
-    let svc = serve_store(ServeStoreOptions { dir: dir.clone(), port: 0, objects: Some(bucket), log: Some(Arc::new(|_: &str| {})), ..Default::default() })
-        .await
-        .unwrap();
+    let svc = serve_store(ServeStoreOptions { dir: dir.clone(), port: 0, objects: Some(bucket), log: Some(Log::none()), ..Default::default() }).await.unwrap();
     let writer = add_token(&dir, "agent:a", &["write".into()], None).unwrap();
     let store = Arc::new(HttpStore::new(&svc.url, Some(writer.clone()), true).unwrap());
     let opts = EnvOptions { remote: Some(store.clone()), ..Default::default() };

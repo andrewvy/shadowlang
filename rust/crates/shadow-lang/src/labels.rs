@@ -1,6 +1,6 @@
 //! Sensitivity labels: which values carry personal or secret data, and where that data may go.
 //!
-//! Data that reaches `Log.info` or `Events.publish` must be Public (S0340). What a route answers,
+//! Data that reaches the log or `Events.publish` must be Public (S0340). What a route answers,
 //! and what goes to another server, may be Personal but not Secret (S0346). A row of a table holds
 //! labelled data only in fields with that label (S0347). A function's result may carry its
 //! parameters' labels, but anything more sensitive must be declared on the result, so callers can
@@ -151,7 +151,8 @@ fn compared_by(name: &str) -> impl Iterator<Item = (usize, Option<&'static str>)
 /// Builtins that take only Public data: what they get leaves the program's control.
 pub fn sinks_of(name: &str) -> Option<&'static [usize]> {
     match name {
-        "Log.info" => Some(&[0]),
+        "Log.info" | "Log.warn" | "Log.error" => Some(&[0]),
+        "Log.infoWith" | "Log.warnWith" | "Log.errorWith" => Some(&[0, 1]),
         "Events.publish" => Some(&[0, 1]),
         _ => None,
     }

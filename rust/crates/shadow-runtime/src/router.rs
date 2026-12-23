@@ -9,7 +9,7 @@
 //! `{$: "route", method, pattern, handler, chain: [[kind, f]]}`, outermost step first. The
 //! method of a fallback is `FALLBACK` (its pattern is empty).
 
-use crate::eval::{Ctl, Deadline, Defs, Error, R, READ_OPS, Runtime, TIMEOUT, fail, rt_error};
+use crate::eval::{Ctl, Deadline, Defs, Error, R, READ_OPS, Runtime, TIMEOUT, fail, of_request, request_of, rt_error};
 use crate::html::{FRAMED_BY_NONE, OWN_IMAGES, PAGE_REFERRER, is_page_policy};
 use crate::http::{Answers, answers, error_to_response, headers_of, http_error, render_value, render_value_as, render_value_by};
 use crate::value::*;
@@ -758,7 +758,7 @@ fn answer(rt: &Runtime, route: &FlatRoute, params: &[(String, String)], head: bo
     let steps: Vec<Value> = route.chain.iter().map(|(k, f)| Value::list(vec![Value::text(k), f.clone()])).collect();
     let mut res = match serve(rt, &steps, &route.handler, None, req, &rs) {
         Err(Ctl::Err(e)) => match crate::rules::for_client(&e) {
-            Some(why) => error_to_response(&http_error(409, &why))?,
+            Some(why) => request_of(&e).into_iter().fold(error_to_response(&http_error(409, &why))?, |res, id| add_header(&res, "x-request-id", id)),
             None => return Err(Ctl::Err(e)),
         },
         res => res?,
@@ -1314,19 +1314,22 @@ fn usable_id(s: &str) -> bool {
 }
 
 /// `Layer.requestId`: the request's id is its `x-request-id` (when a proxy set a usable one)
-/// or a new one; `Request.id` reads it, it prefixes every `Log` line of the request, and the
-/// answer carries it back in `x-request-id`. A run that does not keep time (a test) numbers
-/// its ids, so its answers stay a function of its inputs.
+/// or a new one; `Request.id` reads it, the lines that the request logs and an error that ends
+/// it have it, and the answer carries it back in `x-request-id`. A run that does not keep time
+/// (a test) numbers its ids, so its answers stay a function of its inputs.
 fn request_id(rt: &Runtime, req: Value, next: Value) -> R<Value> {
     let id = match header(&req, "x-request-id").filter(|v| usable_id(v)) {
         Some(v) => v,
         None => rt.new_request_id(),
     };
     let req = crate::http::with(&req, "id", Value::text(&id));
-    let outer = rt.set_log_prefix(Some(id.clone()));
+    let outer = rt.set_request(Some(id.clone()));
     let out = rt.apply(&next, vec![req]);
-    rt.set_log_prefix(outer);
-    let res = out?;
+    rt.set_request(outer);
+    let res = out.map_err(|c| match c {
+        Ctl::Err(e) => Ctl::Err(of_request(e, &id)),
+        c => c,
+    })?;
     Ok(if has_header(&res, "x-request-id") { res } else { add_header(&res, "x-request-id", &id) })
 }
 

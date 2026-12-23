@@ -5,6 +5,7 @@ use indexmap::IndexMap;
 use shadow_codebase::{Codebase, EditRequest, NsMap};
 use shadow_core::StoredObject;
 use shadow_core::hash::sha256_hex;
+use shadow_core::log::Log;
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_deploy::gc::{GcOptions, blob_key, collect_events, collect_files, collect_garbage, file_meta_key, parse_duration};
@@ -101,7 +102,7 @@ async fn start(fx: &Fx) -> (Server, String) {
     let envs =
         Environments::new(Codebase::new(fx.store.clone()), Keyring::new(fx.dir.path().join("server-keys"), fx.store.clone()).unwrap(), EnvOptions::default());
     let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 60_000, db: Some(db(fx)), ..Default::default() };
-    let srv = serve(Codebase::new(fx.store.clone()), envs, "prod", opts, Arc::new(|_: &str| {})).await.unwrap();
+    let srv = serve(Codebase::new(fx.store.clone()), envs, "prod", opts, Log::none()).await.unwrap();
     let base = format!("http://{}", srv.addr);
     (srv, base)
 }

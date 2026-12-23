@@ -6,6 +6,7 @@ use futures::{SinkExt, StreamExt};
 use regex::Regex;
 use serde_json::Value;
 use shadow_codebase::Codebase;
+use shadow_core::log::Log;
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments};
 use shadow_server::{ServeOptions, serve};
@@ -116,7 +117,7 @@ async fn answers_as_recorded() {
         envs,
         c["env"].as_str().unwrap(),
         ServeOptions { host: "127.0.0.1".into(), port: 0, ..Default::default() },
-        Arc::new(move |m: &str| logs2.lock().unwrap().push(m.to_string())),
+        Log::new(move |line| logs2.lock().unwrap().push(line.said())),
     )
     .await
     .unwrap();
@@ -236,6 +237,10 @@ async fn answers_as_recorded() {
         }
     }
     let _ = ws.close(None).await;
+    // The recorded server gave a view no key.
+    let key = Regex::new(r#""k":"[0-9a-f]{32}","#).unwrap();
+    assert!(key.is_match(&live[0]), "{}", live[0]);
+    live[0] = key.replace(&live[0], "").into_owned();
     let want_live: Vec<String> = c["live"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
     for (i, (g, w)) in live.iter().zip(&want_live).enumerate() {
         if g != w {

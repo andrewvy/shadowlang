@@ -7,6 +7,7 @@ use crate::value::*;
 use shadow_codebase::Codebase;
 use shadow_core::ast::Def;
 use shadow_core::hash::utf16_cmp;
+use shadow_core::log::{Level, Line, OWN_FIELDS};
 use shadow_store::MemoryStore;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
@@ -164,6 +165,21 @@ impl EffectHandler for StaticHandler {
 /// Most bytes one `Random.bytes(n)` call gives: plenty for keys, tokens and challenges.
 pub const MAX_RANDOM_BYTES: i64 = 65536;
 
+/// What an operation of `Log` says, as a line of a log.
+pub fn logged(op: &str, args: &[Value]) -> Option<Line> {
+    let how = op.strip_prefix("Log.")?;
+    let level = match how.strip_suffix("With").unwrap_or(how) {
+        "warn" => Level::Warn,
+        "error" => Level::Error,
+        _ => Level::Info,
+    };
+    let line = Line { by_app: true, ..Line::new(level, args.first()?.as_str()?) };
+    Some(match args.get(1) {
+        Some(Value::Json(fields)) => line.with(OWN_FIELDS, (**fields).clone()),
+        _ => line,
+    })
+}
+
 /// How many bytes `Random.bytes` was asked for, checked the same way by every handler.
 pub fn random_bytes_count(args: &[Value]) -> Result<usize, Error> {
     match args.first().and_then(|v| v.as_int()) {
@@ -273,6 +289,12 @@ pub struct TestHandler {
     streams: Mutex<HashMap<i64, Vec<u8>>>,
 }
 
+/// What tests have for the value of an environment's secret, so that they can check the right key
+/// goes to the right place.
+fn placeholder(name: &str) -> Result<Vec<u8>, Error> {
+    Ok(format!("<secret {name}>").into_bytes())
+}
+
 /// The master key tests seal with (never a real one).
 pub const TEST_MASTER_KEY: [u8; 32] = [0x5e; 32];
 
@@ -368,12 +390,10 @@ impl EffectHandler for TestHandler {
                 keys.sort_by(|a, b| utf16_cmp(a, b));
                 Value::list(keys.into_iter().map(Value::text).collect())
             }
-            // Tests hold no real secret: each is a placeholder named for its secret, so a test
-            // can check the right key goes to the right place without any value.
+            // Tests hold no real secret ([placeholder]).
             "Secrets.get" => Value::env_secret(&s(0)),
             "Secrets.hmac" => {
-                // Tests hold placeholders: an environment secret's bytes are `<secret name>`.
-                let key = crate::crypto::secret_bytes(args.get(1).unwrap_or(&Value::Unit), &|n| Ok(format!("<secret {n}>").into_bytes()))?;
+                let key = crate::crypto::secret_bytes(args.get(1).unwrap_or(&Value::Unit), &placeholder)?;
                 let data = match args.get(2) {
                     Some(Value::Bytes(b)) => b.to_vec(),
                     _ => vec![],
@@ -384,16 +404,14 @@ impl EffectHandler for TestHandler {
                 Value::Bytes(Arc::new(mac))
             }
             "Secrets.hmacSha256" | "Secrets.matches" | "Secrets.reveal" => {
-                let key = match args.first() {
-                    Some(k) if k.env_secret_name().is_some() => format!("<secret {}>", k.env_secret_name().unwrap_or_default()),
-                    Some(Value::Secret(v)) => v.as_str().unwrap_or_default().to_string(),
-                    Some(Value::Text(n)) => format!("<secret {n}>"),
-                    _ => String::new(),
-                };
+                let secret = args.first().unwrap_or(&Value::Unit);
+                let key = crate::crypto::secret_bytes(secret, &placeholder)?;
                 match op {
-                    "Secrets.hmacSha256" => Value::text(hmac_sha256_hex(key.as_bytes(), s(1).as_bytes())),
-                    "Secrets.matches" => Value::Bool(crate::platform::same_bytes(key.as_bytes(), s(1).as_bytes())),
-                    _ => Value::text(key),
+                    "Secrets.hmacSha256" => Value::text(hmac_sha256_hex(&key, s(1).as_bytes())),
+                    "Secrets.matches" => Value::Bool(crate::platform::same_bytes(&key, s(1).as_bytes())),
+                    _ if secret.env_secret_name().is_some() => Value::text(String::from_utf8_lossy(&key)),
+                    // A key derived from one is bytes.
+                    _ => Value::Bytes(Arc::new(key)),
                 }
             }
             // Tests reach no other server: forward answers what it would have sent, as JSON, so
@@ -462,7 +480,9 @@ impl EffectHandler for TestHandler {
                 Value::Bytes(Arc::new(self.seeded(random_bytes_count(args)?)))
             }
             // Tests queue jobs but never run them: a test checks what the request did.
-            "Log.info" | "Events.publish" | "Jobs.enqueue" | "Jobs.enqueueAt" => Value::Unit,
+            "Events.publish" | "Jobs.enqueue" | "Jobs.enqueueAt" => Value::Unit,
+            // `shadow run` shows them once the function has ended.
+            _ if op.starts_with("Log.") => Value::Unit,
             "Jobs.enqueueOnce" => Value::Bool(self.once.lock().unwrap().insert(s(0))),
             // Likewise workflows: started and signalled, never run. Called directly in a test, a
             // workflow's sleeps end at once and its waits time out.

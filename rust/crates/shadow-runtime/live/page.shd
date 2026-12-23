@@ -25,6 +25,8 @@ effect Page {
   fn all(n: Node, what: Text): List<Node>
   fn active(): Option<Node>
   fn same(a: Node, b: Node): Bool
+  /// Whether both are written the same, with all that is in them.
+  fn equal(a: Node, b: Node): Bool
   fn holds(a: Node, b: Node): Bool
   // Reading
   fn attr(n: Node, name: Text): Option<Text>
@@ -84,7 +86,7 @@ effect Page {
   /// Ends a request: it answers that it did not arrive.
   fn abort(id: Int): Unit
   fn later(ms: Int): Int
-  /// Ends a wait: its event never comes.
+  /// Ends a wait, whose event never comes, or a connection.
   fn stop(id: Int): Unit
   fn frame(): Unit
   fn copy(text: Text): Int
