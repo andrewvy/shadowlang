@@ -1078,6 +1078,19 @@ asks GET /n live
 +   <b>
 +    1
 
+## seen: open /seen-busy
+at /seen-busy
+
+## seen: no answer now
+asks GET /later live
+waits 3000
+
+## seen: an answer
+asks GET /later live
+-   wait
++   <b>
++    here
+
 ## seen: open /spy
 at /spy
 
