@@ -308,10 +308,6 @@ fn normalize(steps: &[Step], work: &Path, shared: &HashSet<String>) -> Vec<(i32,
             // The project's own libraries came to need no registry after it.
             .replace("\n            (shadowlang/* libraries need none: they come from the public one)", "")
             .replace("  no README: a README.md says what the library is for and how to start, on the registry and in `shadow doc` (`shadow save README.md`)\n", "");
-        // `shadow init` writes an AGENTS.md since then.
-        let s = s
-            .replace("wrote AGENTS.md, which tells coding agents how to work here (CLAUDE.md points to it)\n", "")
-            .replace("wrote AGENTS.md, which tells coding agents how to work here (CLAUDE.md points to it)\\n", "");
         // Branch rules came after it: a new trust root asks for a person's approval before an
         // agent's changes land on main, and describing the root says so.
         let s = s.replace("  branch main: 1 person approves an agent's changes\n", "").replace("  branch main: 1 person approves an agent's changes\\n", "");

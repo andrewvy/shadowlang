@@ -357,12 +357,12 @@ mod tests {
     #[test]
     fn a_page_says_what_a_reader_needs() {
         let all = pages();
-        let hello = all.page("hello-web", &known).unwrap();
-        assert_eq!((&hello["id"], &hello["section"], &hello["back"]["id"]), (&json!("hello-world"), &json!("hello-web"), &json!("set-up")));
+        let hello = all.page("serving-a-version", &known).unwrap();
+        assert_eq!((&hello["id"], &hello["section"], &hello["back"]["id"]), (&json!("hello-world"), &json!("serving-a-version"), &json!("set-up")));
         let code = hello["blocks"].as_array().unwrap().iter().find(|b| b.get("marked").is_some()).unwrap();
         assert_eq!(code["marked"][0][0], json!({ "t": "fn", "c": "k" }));
         // What a command prints is not code.
-        assert!(hello["blocks"].as_array().unwrap().iter().any(|b| b["lang"] == "text" && b["code"].as_str().unwrap().contains("Hello, world!")));
+        assert!(hello["blocks"].as_array().unwrap().iter().any(|b| b["lang"] == "text" && b["code"].as_str().unwrap().contains("follows app.shd")));
         assert!(hello["blocks"].as_array().unwrap().iter().filter(|b| b["k"] == "h").all(|b| b["level"] == 2 && b["id"].is_string()));
 
         // A chapter that only holds sections leads to the first, and counts lead to a chapter.

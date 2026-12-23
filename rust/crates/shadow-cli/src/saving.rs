@@ -9,11 +9,13 @@ use shadow_deploy::look::{Look, fit, table};
 use shadow_deploy::requests::title_of;
 use shadow_tools::saved::{self, Became, Change, File, Notes, Options, Outcome, Pulled, Replace, grouped, newer, on, replacing};
 use shadow_tools::workbench::is_workbench;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 /// `.shd` files of a project that are looked at, at most.
 const LOOKED_AT: usize = 2000;
+/// Its folders that are looked into, at most: a project can be made in a home folder by mistake.
+const LOOKED_INTO: usize = 20_000;
 
 /// What is noted about this project's files. The branches of another store are other ones.
 pub fn notes(ws: &Workspace) -> Notes {
@@ -89,15 +91,16 @@ pub async fn save(ws: &mut Workspace, file: &str, source: &str, o: &Options<'_>)
 
 /// The `.shd` files in the folder of a project, but not those of another project inside it.
 pub fn sources(project: &Path) -> Vec<PathBuf> {
-    let (mut folders, mut found) = (vec![project.to_path_buf()], vec![]);
-    while let Some(folder) = folders.pop() {
+    let (mut folders, mut found) = (VecDeque::from([project.to_path_buf()]), vec![]);
+    for _ in 0..LOOKED_INTO {
+        let Some(folder) = folders.pop_front() else { break };
         for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
             let (path, name) = (entry.path(), entry.file_name().to_string_lossy().into_owned());
             let is_folder = entry.file_type().is_ok_and(|t| t.is_dir());
             if name.starts_with('.') {
                 continue;
             } else if is_folder && name != "node_modules" && name != "target" && !path.join(".shadow").is_dir() {
-                folders.push(path);
+                folders.push_back(path);
             } else if !is_folder && name.ends_with(".shd") && found.len() < LOOKED_AT {
                 found.push(path);
             }

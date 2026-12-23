@@ -1,0 +1,82 @@
+//! Which function gives an app its routes, where nobody said it.
+
+use crate::live::Live;
+use shadow_deploy::env::PromoteOptions;
+use shadow_deploy::look::Look;
+
+const SHOP: &str = r#"
+fn shop.routes(): Router { Router.routes([Route.get("/shop", shop.home)]) }
+fn shop.home(): Text { "shop" }
+"#;
+const BLOG: &str = r#"
+fn blog.routes(): Router { Router.routes([Route.get("/blog", blog.home)]) }
+fn blog.home(): Text { "blog" }
+"#;
+const NOTES: &str = r#"
+type User = { name: Text }
+fn notes.routes(): Router<User> { Router.routes([Route.get("/notes", notes.home)]) }
+fn notes.home(u: User): Text { u.name }
+"#;
+
+/// What promoting `main` to `live` says after its first line, and the router that `live` has then.
+async fn promoted(live: &mut Live) -> (String, Option<String>) {
+    let ns = live.envs.cb.ns_hash_of("main").await.unwrap();
+    let p = live.envs.promote("live", &ns, "agent:a", PromoteOptions::default()).await.unwrap_or_else(|e| panic!("{}", e.to_json()));
+    let said = live.envs.did(&Look::default(), &p, false).await;
+    let more = said.split_once('\n').map(|(_, more)| more.to_string()).unwrap_or_default();
+    (more, p.record.config.routes.get("ROUTER").cloned())
+}
+
+#[tokio::test]
+async fn an_environment_without_routes_takes_those_of_the_app() {
+    let mut live = Live::new(&[]).await;
+    live.edit("fn start(): Html { Html.page(\"Start\", <p>hi</p>) }").await;
+    let (said, router) = promoted(&mut live).await;
+    assert_eq!(router, None);
+    assert!(
+        said.ends_with(
+            "\n\n  ! live has no routes yet: nothing says which function answers which address\n    \
+             help: add `fn router(): Router { Router.routes([Route.get(\"/\", start)]) }`"
+        ),
+        "{said}"
+    );
+
+    // Any of these could be the app. One whose routes wait for a guard is a part of one.
+    live.edit(&[SHOP, BLOG, NOTES].concat()).await;
+    let (said, router) = promoted(&mut live).await;
+    assert_eq!(router, None);
+    assert!(
+        said.ends_with(
+            "\n\n  ! live has no routes yet: blog.routes and shop.routes each give some\n    \
+             help: join them, `fn router(): Router { Router.all([blog.routes(), shop.routes()]) }`, or say which one it takes: `shadow env set live --router blog.routes`"
+        ),
+        "{said}"
+    );
+
+    live.edit("fn everything(): Router { Router.all([blog.routes(), shop.routes()]) }").await;
+    let (said, router) = promoted(&mut live).await;
+    assert_eq!(router.as_deref(), Some("everything"));
+    assert!(said.contains("  + GET /blog, GET /shop\n") && !said.contains("no routes yet"), "{said}");
+
+    // From then on it is up to whoever sets its routes.
+    live.edit("fn router(): Router { shop.routes() }").await;
+    assert_eq!(promoted(&mut live).await.1.as_deref(), Some("everything"));
+}
+
+#[tokio::test]
+async fn the_one_called_router_is_the_app() {
+    let mut live = Live::new(&[]).await;
+    live.edit(&[SHOP, BLOG, "fn router(): Router { blog.routes() }"].concat()).await;
+    // What it would do is told before it does it.
+    assert_eq!(live.evidence("live").await.routes.unwrap().added, ["ROUTER", "GET /blog"]);
+    assert_eq!(promoted(&mut live).await.1.as_deref(), Some("router"));
+
+    // Without it on purpose.
+    live.envs.configure("live", Some(Default::default()), None, None, "agent:a", None).await.unwrap();
+    let (said, router) = promoted(&mut live).await;
+    assert_eq!(router, None);
+    assert!(said.contains("  - GET /blog"), "{said}");
+    assert!(said.ends_with("nobody said that it takes those of `router`\n    help: `shadow env set live --router router`"), "{said}");
+    live.edit("fn more(): Int { 1 }").await;
+    assert_eq!(promoted(&mut live).await.1, None);
+}

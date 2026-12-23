@@ -49,3 +49,21 @@ fn a_rule_names_tables_that_exist_by_what_they_were_made_with() {
     let env = ok(work, &["env", "show", "prod"]);
     assert!(env.contains("strict: approve widening and changes to the code that writes payments or notes, 1 person"), "{env}");
 }
+
+#[test]
+fn people_who_approve_what_is_served_say_where_its_routes_come_from() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path();
+    ok(work, &["init"]);
+    ok(work, &["env", "create", "prod"]);
+    ok(work, &["trust", "init", "--human", "human:morgan", "--dev"]);
+    ok(work, &["trust", "env", "prod", "--strict"]);
+    ok(work, &["save", "app.shd"]);
+    assert!(ok(work, &["check", "dev"]).contains("+ GET /\n"));
+    let prod = ok(work, &["check", "prod"]);
+    assert!(prod.contains(" can go to prod with an approval") && !prod.contains("GET /"), "{prod}");
+    assert!(
+        prod.ends_with("\n\n  ! prod has no routes yet: nobody said that it takes those of `router`\n    help: `shadow env set prod --router router`\n"),
+        "{prod}"
+    );
+}

@@ -5,9 +5,8 @@ use super::store::Drafts;
 use crate::with_source;
 use crate::workspace::{Error, R, err};
 use indexmap::IndexMap;
-use shadow_codebase::{EditRequest, Hole, NsMap, Todo, libs_of};
-use shadow_core::ast::{Def, Type};
-use shadow_deploy::env::{Environments, gives_routes};
+use shadow_codebase::{EditRequest, Hole, NsMap, Todo};
+use shadow_deploy::env::Environments;
 use shadow_deploy::records::TestResult;
 use shadow_lang::lint::LintConfig;
 use shadow_tools::saved::{self, File, Notes};
@@ -46,22 +45,6 @@ pub struct Drafted {
     /// What still uses the version before of something, and what isn't filled in yet.
     pub todos: Vec<Todo>,
     pub holes: Vec<Hole>,
-}
-
-/// The function that gives the routes.
-pub enum Router {
-    Is(String),
-    /// There is none, and maybe a function that can answer a request.
-    Missing(Option<String>),
-    /// Any of these could be it.
-    Several(Vec<String>),
-}
-
-/// Whether a function with this type can answer a browser that asks for a page.
-fn is_page(sig: &Type) -> bool {
-    let Type::Fn { params, ret, .. } = sig else { return false };
-    let page = matches!(&**ret, Type::Response) || matches!(&**ret, Type::Named { h, .. } if h == "Html");
-    page && matches!(params.as_slice(), [] | [Type::Request])
 }
 
 pub fn store_err(e: shadow_store::StoreError) -> Error {
@@ -172,37 +155,6 @@ impl Drafter {
             out.holes.extend(done.holes);
         }
         Ok(beside)
-    }
-
-    /// The function that gives the routes, where nobody said which.
-    pub async fn router(&mut self, names: &NsMap) -> R<Router> {
-        let cb = &mut self.envs.cb;
-        cb.load_ns(names).await?;
-        let libs = libs_of(names, cb);
-        let own = |name: &str| !name.split_once('.').is_some_and(|(alias, _)| libs.contains_key(alias));
-        let (mut all, mut pages) = (vec![], vec![]);
-        for (name, hash) in names.iter().filter(|(name, _)| own(name)) {
-            let Def::Fn(f) = &*cb.def(hash) else { continue };
-            if gives_routes(f) {
-                all.push((name.clone(), hash.clone()));
-            } else if is_page(&f.sig) {
-                pages.push(name.clone());
-            }
-        }
-        if all.iter().any(|(name, _)| name == "router") {
-            return Ok(Router::Is("router".into()));
-        }
-        // One can put others together.
-        let mut under: HashSet<String> = HashSet::new();
-        for (name, hash) in all.iter().filter(|_| all.len() > 1) {
-            under.extend(cb.reach(names, name, hash).await?.into_iter().map(|(used, _)| used).filter(|used| used != name));
-        }
-        let top: Vec<String> = all.into_iter().map(|(name, _)| name).filter(|name| !under.contains(name)).collect();
-        Ok(match top.len() {
-            0 => Router::Missing(pages.iter().find(|p| *p == "home").or(pages.first()).cloned()),
-            1 => Router::Is(top[0].clone()),
-            _ => Router::Several(top),
-        })
     }
 
     /// How the tests of a version do, and why some fail.

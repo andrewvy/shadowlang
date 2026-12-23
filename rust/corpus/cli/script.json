@@ -6,12 +6,12 @@
   },
   {
     "code": 0,
-    "stdout": "initialized <work>/.shadow (branch main, identity human:local)\npinned the standard library as std (std.List.take, std.Map.insert, ...): see `shadow lib show std`\nwrote AGENTS.md, which tells coding agents how to work here (CLAUDE.md points to it)\ncreated environment dev: serves main, grants {Db, Http, Clock, Random, Log, Events, Jobs, Derive}, no approvals needed\n\nnext:\n  write app.shd: fn hello(name: Text): Text { \"Hello, ${name}!\" }\n  shadow save app.shd                                   add it to main\n  shadow env set dev --route \"GET /hello/:name=hello\"   let it answer an address\n  shadow promote                                        put main on dev\n  shadow serve                                          and open http://localhost:8080/hello/you\n",
+    "stdout": "✓ Made a project in this folder\n  AGENTS.md   tells coding agents how to work here\n\nNext: shadow dev\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "initialized <work>\\.shadow (branch main, identity human:local)\n",
+    "stdout": "There is a project in this folder already\n",
     "stderr": ""
   },
   {
@@ -306,7 +306,7 @@
   },
   {
     "code": 0,
-    "stdout": "✓ dev is now deft-osprey 1ed680\n  + welcome email\n  + Merge feature: warmer hello\n  + Rename greet to text.greet\n  + users API\n  both tests pass\n",
+    "stdout": "✓ dev is now deft-osprey 1ed680\n  + welcome email\n  + Merge feature: warmer hello\n  + Rename greet to text.greet\n  + users API\n  both tests pass\n\n  ! dev has no routes yet: nothing says which function answers which address\n    help: add `fn router(): Router { Router.routes([Route.get(\"/\", home)]) }`\n",
     "stderr": ""
   },
   {

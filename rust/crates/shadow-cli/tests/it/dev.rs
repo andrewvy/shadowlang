@@ -29,7 +29,7 @@ fn ok(work: &Path, args: &[&str]) -> String {
 
 fn project(files: &[(&str, &str)]) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    ok(dir.path(), &["init"]);
+    ok(dir.path(), &["init", "--no-app"]);
     for (name, text) in files {
         write(dir.path(), name, text);
     }

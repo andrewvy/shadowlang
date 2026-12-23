@@ -305,10 +305,9 @@ pub async fn control(ws: &mut LspWorkspace, method: &str, p: &Value) -> R<Value>
         }
         "shadow/check" => {
             let (ns_hash, held) = ws.envs.version_of(&arg_or(p, "from", "main")).await?;
-            let (evidence, ..) = ws.envs.evaluate(&arg(p, "env"), &ns_hash, &PromoteOptions { held, ..Default::default() }).await?;
-            let evidence = ws.envs.explained(&evidence).await;
-            let way = ws.envs.way(evidence.from.as_deref(), &evidence.to).await;
-            Ok(json!({ "blocked": evidence.blocked, "text": brings::checked(&look, &evidence, way.as_ref()), "evidence": to_v(&evidence) }))
+            let opts = PromoteOptions { held, ..Default::default() };
+            let (evidence, text) = ws.envs.checks(&look, &arg(p, "env"), &ns_hash, &opts).await?;
+            Ok(json!({ "blocked": evidence.blocked, "text": text, "evidence": to_v(&evidence) }))
         }
         "shadow/promote" => {
             let env = arg(p, "env");
@@ -325,8 +324,7 @@ pub async fn control(ws: &mut LspWorkspace, method: &str, p: &Value) -> R<Value>
                 Ok(r) => {
                     let done = Done { record: &r.record, got: r.changed().then_some(&r.evidence), since: &since };
                     let message = [vec![r.did(&look)], tables::lines(&*ws.store, done).await].concat().join("; ");
-                    let way = if r.changed() { ws.envs.way(r.evidence.from.as_deref(), &r.evidence.to).await } else { None };
-                    Ok(json!({ "status": "promoted", "message": message, "text": brings::done(&look, &ws.envs.told(&r).await, way.as_ref(), false) }))
+                    Ok(json!({ "status": "promoted", "message": message, "text": ws.envs.did(&look, &r, false).await }))
                 }
                 Err(e) if e.code == "blocked" => {
                     let evidence = ws.envs.blocked_by(&e).await?;

@@ -2,11 +2,12 @@
 //! and agents' tools say it: the changes that it brings, what is new for the world outside, and what
 //! keeps it from going there. The evidence itself has all of that.
 
+use crate::Result;
 use crate::comments::is_person;
-use crate::env::Promoted;
+use crate::env::{Environments, PromoteOptions, Promoted};
 use crate::lineage::{Said, Way};
 use crate::look::{Look, cut, pad, width, wrap};
-use crate::records::{DataUse, EffectDelta, Evidence, LibraryChange, RouteData, TestResult, no_time};
+use crate::records::{DataUse, EffectDelta, Entries, Evidence, LibraryChange, RouteData, TestResult, no_time};
 use crate::requests::number_of;
 use crate::review::{data_words, effect_words, lowered_line, rule_changes, rule_word, served, unconfirmed_lines};
 use crate::util::count;
@@ -69,6 +70,36 @@ pub fn done(look: &Look, p: &Promoted, way: Option<&Way>, asked: bool) -> String
         }
     }
     lines.join("\n")
+}
+
+impl Environments {
+    /// What a promote would do, and whether it can ([`checked`]).
+    pub async fn checks(&mut self, look: &Look, env: &str, ns: &str, opts: &PromoteOptions) -> Result<(Evidence, String)> {
+        let (evidence, entries, ..) = self.evaluate(env, ns, opts).await?;
+        let evidence = self.explained(&evidence).await;
+        let way = self.way(evidence.from.as_deref(), &evidence.to).await;
+        let said = checked(look, &evidence, way.as_ref());
+        let more = self.unrouted(look, env, Some(ns), &entries).await;
+        Ok((evidence, [vec![said], more].concat().join("\n")))
+    }
+
+    /// What a promote did ([`done`]).
+    pub async fn did(&mut self, look: &Look, p: &Promoted, asked: bool) -> String {
+        let way = if p.changed() { self.way(p.evidence.from.as_deref(), &p.evidence.to).await } else { None };
+        let said = done(look, &self.told(p).await, way.as_ref(), asked);
+        let more = self.unrouted(look, &p.record.env, p.record.ns.as_deref(), &p.record.entries).await;
+        [vec![said], more].concat().join("\n")
+    }
+
+    /// Why an environment that serves these entry points of a version answers nothing, and what
+    /// helps, after an empty line. Nothing if it has some.
+    pub async fn unrouted(&mut self, look: &Look, env: &str, ns: Option<&str>, entries: &Entries) -> Vec<String> {
+        let Some(ns) = ns.filter(|_| entries.is_empty()) else { return vec![] };
+        let Ok(names) = self.cb.get_ns(ns).await else { return vec![] };
+        let Ok(why) = self.router_in(&names).await else { return vec![] };
+        let says = marked(look, &look.yellow("!"), &format!("{env} has no routes yet: {}", why.why()), &[], Some(why.help(Some(env))));
+        [vec![String::new()], says].concat()
+    }
 }
 
 /// What a promotion that needs an approval would do, and why it needs one if that doesn't say so.
@@ -506,10 +537,14 @@ fn lacking(look: &Look, env: &str, lacks: &IndexMap<String, Vec<String>>) -> Vec
 }
 
 fn blocker(look: &Look, what: &str, details: &[String], help: Option<String>) -> Vec<String> {
+    marked(look, &look.red("✗"), what, details, help)
+}
+
+fn marked(look: &Look, mark: &str, what: &str, details: &[String], help: Option<String>) -> Vec<String> {
     let lines = |s: &str, before: usize| wrap(s, look.columns.map_or(usize::MAX, |c| c.saturating_sub(before).max(20)));
     let what = lines(what, 4);
     let help = help.map(|h| lines(&h, 10)).unwrap_or_default();
-    let mark = |i: usize| if i == 0 { format!("  {} ", look.red("✗")) } else { "    ".into() };
+    let mark = |i: usize| if i == 0 { format!("  {mark} ") } else { "    ".into() };
     let says = |i: usize| if i == 0 { format!("    {}: ", look.cyan("help")) } else { " ".repeat(10) };
     let what = what.iter().enumerate().map(|(i, l)| mark(i) + l);
     what.chain(details.iter().cloned()).chain(help.iter().enumerate().map(|(i, l)| says(i) + l)).collect()

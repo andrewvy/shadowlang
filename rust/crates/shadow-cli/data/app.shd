@@ -1,0 +1,21 @@
+// `shadow dev` serves this app, and follows the file as you save it.
+
+fn router(): Router {
+  Router.routes([
+    Route.get("/", home),
+  ])
+}
+
+fn home(): Html {
+  Html.page("Hello", <main>
+    <h1>{greet("world")}</h1>
+  </main>)
+}
+
+fn greet(name: Text): Text {
+  "Hello, ${name}!"
+}
+
+test greet.works {
+  greet("Ada") == "Hello, Ada!"
+}

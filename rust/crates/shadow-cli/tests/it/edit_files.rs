@@ -89,7 +89,8 @@ fn an_edit_can_go_on_to_promote() {
     ok(w, &["init"]);
     std::fs::write(w.join("a.shd"), "fn hi(): Text { \"hi\" }\ntest greets { hi() == \"hi\" }\n").unwrap();
     let out = ok(w, &["edit", "a.shd", "--promote"]);
-    assert!(out.contains("+ hi") && out.contains("✓ dev is now ") && out.ends_with("  1 test passes\n"), "{out}");
+    assert!(out.contains("+ hi") && out.contains("✓ dev is now ") && out.contains("  1 test passes\n"), "{out}");
+    assert!(out.contains("\n  ! dev has no routes yet: nothing says which function answers which address\n    help: add `fn router(): Router "), "{out}");
     // A failing test keeps the edit and stops the promote.
     std::fs::write(w.join("a.shd"), "fn hi(): Text { \"ho\" }\n").unwrap();
     ok(w, &["env", "create", "prod"]);

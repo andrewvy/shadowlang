@@ -7,6 +7,7 @@ use serde_json::Value;
 use shadow_deploy::brings;
 use shadow_deploy::look::{Look, width};
 use shadow_deploy::records::{Evidence, TestResult};
+use shadow_deploy::routes::Router;
 use shadow_lang::diagnostics::{RenderOpts, render, to_diag};
 use std::sync::LazyLock;
 
@@ -15,10 +16,8 @@ const ERRORS: usize = 10;
 
 /// Why the newest version isn't the one that is served.
 pub enum Stays {
-    /// Nothing gives the routes. Maybe there is a function that could answer one.
-    NoRoutes(Option<String>),
-    /// Any of these could.
-    Which(Vec<String>),
+    /// Nobody said which function gives the routes.
+    NoRoutes(Router),
     Blocked(Box<Evidence>),
     Failed(Error),
     /// The server's own words.
@@ -96,11 +95,7 @@ fn errors(look: &Look, e: &Error) -> String {
 /// Why the newest version isn't the one that is served, and what helps.
 pub fn stays(look: &Look, why: &Stays) -> String {
     let (what, help) = match why {
-        Stays::NoRoutes(page) => (
-            "nothing says which function answers which address".to_string(),
-            format!("add `fn router(): Router {{ Router.routes([Route.get(\"/\", {})]) }}`", page.as_deref().unwrap_or("home")),
-        ),
-        Stays::Which(names) => (format!("{} give routes", list(names)), "call the one that is the whole app `router`".to_string()),
+        Stays::NoRoutes(router) => (router.why(), router.help(None)),
         Stays::Blocked(e) => {
             let grant = format!("start it with `shadow dev --grant '{}'`, which allows that here from now on", brings::lacks(e));
             return outdented(&brings::blockers(look, e, &grant), 2);

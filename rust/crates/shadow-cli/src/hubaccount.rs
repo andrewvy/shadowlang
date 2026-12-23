@@ -6,10 +6,10 @@
 //! passkey, and the terminal, which has been polling, receives a session. No password or token
 //! is ever typed or pasted.
 
-use crate::Args;
 use crate::hublink::{Linked, Own, count, link, list};
 use crate::term::aside;
 use crate::workspace::{R, err, err_help, read_config, workspace_root, write_config};
+use crate::{Args, starter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::IsTerminal;
@@ -519,8 +519,11 @@ async fn status(json: bool) -> R<u8> {
 /// Point this folder at a project (hublink.rs), and say what came along and what is there.
 async fn use_project(s: &HubSession, slug: &str, own: Own, json: bool) -> R<Linked> {
     let root = workspace_root();
+    let new = !root.exists();
     let store = format!("{}/p/{slug}", s.url);
     let l = link(root.clone(), slug, &store, s.handle.as_deref().unwrap_or_default(), own).await?;
+    let empty = l.definitions == 0 && l.brought.is_none();
+    let wrote = if new { starter::write(&root, empty, true)? } else { vec![] };
     // A token kept beside the workspace would be used before the session; one that only copies it goes.
     let old = root.join("store-token");
     if std::fs::read_to_string(&old).is_ok_and(|t| t.trim() == s.token) {
@@ -538,6 +541,7 @@ async fn use_project(s: &HubSession, slug: &str, own: Own, json: bool) -> R<Link
                 "environments": l.environments,
                 "brought": b.map(|b| json!({ "definitions": b.definitions, "branches": b.branches, "environments": b.environments, "review": b.to_review })),
                 "notes": l.notes,
+                "files": wrote,
             }))
             .unwrap_or_default()
         );
@@ -574,6 +578,12 @@ async fn use_project(s: &HubSession, slug: &str, own: Own, json: bool) -> R<Link
     }
     if let Some(b) = l.brought.as_ref().and_then(|b| b.to_review.as_ref()) {
         eprintln!("\nTo review and merge it into main:\n  shadow request open {b} --title \"First code\"");
+    }
+    if !wrote.is_empty() {
+        eprintln!("{}", starter::says(&aside(), &wrote));
+    }
+    if empty {
+        eprintln!("\nNext: {}", bold("shadow dev"));
     }
     Ok(l)
 }
@@ -1113,12 +1123,7 @@ async fn create_project(a: &Args, name: Option<&str>) -> R<u8> {
         return Ok(0);
     }
     match use_project(&s, &slug, Own::Ask, json).await {
-        Ok(l) => {
-            if !json && l.definitions == 0 && l.brought.is_none() {
-                eprintln!("\nTo add code to it and serve it:\n  shadow save app.shd\n  shadow promote\n  shadow serve");
-            }
-            Ok(0)
-        }
+        Ok(_) => Ok(0),
         Err(mut e) => {
             e.help.push(shadow_core::error::Help::msg(format!("{slug} is made. To carry on from here: `shadow hub use {slug}`")));
             Err(e)

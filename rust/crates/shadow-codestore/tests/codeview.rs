@@ -681,7 +681,7 @@ async fn the_guide_and_the_error_codes_are_pages() {
     assert!(pieces.iter().any(|p| p["c"] == "n" && p["t"].as_str().is_some_and(|n| n.starts_with("std."))), "{pieces:?}");
     assert!(pieces.iter().all(|p| p["c"] != "n" || p["t"].as_str().is_some_and(|n| n.starts_with("std."))), "{pieces:?}");
     assert!(page["on"]["id"].is_string() && page["chapters"] == contents["chapters"], "{page}");
-    assert_eq!(ok(&w, &t, "/v1/code/guide?page=hello-web").await["section"], "hello-web");
+    assert_eq!(ok(&w, &t, "/v1/code/guide?page=serving-a-version").await["section"], "serving-a-version");
     assert_eq!(get(&w, &t, "/v1/code/guide?page=nope").await.0, 404);
     let hits = ok(&w, &t, &format!("/v1/code/guide?q={}", enc("roll back"))).await;
     assert!(hits["hits"][0]["page"].is_string(), "{hits}");
