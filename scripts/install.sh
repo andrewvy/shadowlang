@@ -1,10 +1,9 @@
 #!/bin/sh
-# Install the `shadow` command from the binaries CI publishes on GitHub, with nothing to compile.
+# Install the `shadow` command from its latest release on GitHub, with nothing to compile.
 #
 #   curl -fsSL https://raw.githubusercontent.com/andrewvy/shadowlang/main/scripts/install.sh | sh
 #
-# It picks the build of main's current rust/ folder (the newest build, if main's is still being
-# made), checks the download against the SHA-256 published beside it, and puts `shadow` in
+# It checks the download against the SHA-256 published beside it, and puts `shadow` in
 # ~/.local/bin. Builds exist for Linux x86_64 (glibc 2.39 or newer), macOS on Apple Silicon and
 # Windows x86_64 (use scripts/install.ps1 there). Anywhere else, build from source:
 #   cargo install --locked --git https://github.com/andrewvy/shadowlang shadow-cli
@@ -16,8 +15,7 @@
 #
 # Settings, as environment variables (with `curl ... | VAR=value sh`):
 #   SHADOW_INSTALL_DIR  where to put `shadow` (default ~/.local/bin)
-#   SHADOW_RELEASE      a release tag to install, such as shadow-f78bc7526bfd27b2
-#   GITHUB_TOKEN        sent to the GitHub API if set, for its higher rate limit
+#   SHADOW_RELEASE      a release to install instead of the latest, such as v0.6.0-pre.1
 set -eu
 { # Nothing runs before the whole script is here.
 
@@ -56,46 +54,25 @@ esac
 asset="shadow-$triple"
 
 if command -v curl >/dev/null 2>&1; then
-  get() { curl -fsSL ${2:+-H "$2"} "$1"; }
+  get() { curl -fsSL "$1"; }
 elif command -v wget >/dev/null 2>&1; then
-  get() { wget -q -O - ${2:+--header="$2"} "$1"; }
+  get() { wget -q -O - "$1"; }
 else
   die "needs curl or wget"
 fi
 command -v gzip >/dev/null 2>&1 || die "needs gzip"
-auth=""
-[ -n "${GITHUB_TOKEN:-}" ] && auth="Authorization: Bearer $GITHUB_TOKEN"
-api() { get "https://api.github.com/repos/$REPO/$1" "$auth"; }
 
-# Releases are named shadow-<first 16 hex digits of the git tree hash of rust/>.
-if [ -n "${SHADOW_RELEASE:-}" ]; then
-  tags="$SHADOW_RELEASE"
-else
-  main="$(api git/trees/main 2>/dev/null \
-    | awk '/"path": *"rust",/ { f = 1 } f && /"sha":/ { gsub(/[^0-9a-f]/, "", $2); print substr($2, 1, 16); exit }')" || main=""
-  newest="$(api 'releases?per_page=30' 2>/dev/null \
-    | awk -F'"' '/"tag_name":/ { t = $4 } t != "" && /"created_at":/ { print $4, t; t = "" }' \
-    | grep ' shadow-' | sort -r | cut -d' ' -f2 | head -5)" || newest=""
-  tags="$( { [ -n "$main" ] && echo "shadow-$main"; echo "$newest"; } | awk 'NF && !seen[$0]++')"
-  [ -n "$tags" ] || die "couldn't list the releases of $REPO (GitHub's API rate limit? set GITHUB_TOKEN)"
-fi
-
+from="https://github.com/$REPO/releases/latest/download"
+[ -z "${SHADOW_RELEASE:-}" ] || from="https://github.com/$REPO/releases/download/$SHADOW_RELEASE"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-base="https://github.com/$REPO/releases/download"
-found=""
-for tag in $tags; do
-  if get "$base/$tag/$asset.sha256" > "$tmp/sha256" 2>/dev/null \
-    && get "$base/$tag/$asset.gz" > "$tmp/shadow.gz" 2>/dev/null; then
-    found="$tag"; break
-  fi
-done
-[ -n "$found" ] || die "no release has $asset yet (tried: $(echo $tags))"
+get "$from/$asset.sha256" > "$tmp/sha256" && get "$from/$asset.gz" > "$tmp/shadow.gz" \
+  || die "couldn't download $from/$asset.gz"
 
 gzip -dc "$tmp/shadow.gz" > "$tmp/shadow"
 want="$(cut -d' ' -f1 < "$tmp/sha256")"
 got="$( (sha256sum "$tmp/shadow" 2>/dev/null || shasum -a 256 "$tmp/shadow") | cut -d' ' -f1)"
-[ -n "$want" ] && [ "$want" = "$got" ] || die "$found/$asset does not match its published SHA-256, so it was not installed"
+[ -n "$want" ] && [ "$want" = "$got" ] || die "$asset does not match its published SHA-256, so it was not installed"
 
 # It has to run here before it takes the place of the one you have.
 first=""
@@ -111,7 +88,7 @@ version="$("$new" version 2>&1)" || die "the build for $triple doesn't run on th
 On Linux it needs glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40). Elsewhere, build it from source:
   cargo install --locked --git https://github.com/$REPO shadow-cli"
 $as_root mv -f "$new" "$DIR/shadow"
-say "installed $version ($found, $triple) to $DIR/shadow"
+say "installed $version ($triple) to $DIR/shadow"
 
 case "$for_server" in
   join)

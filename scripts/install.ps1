@@ -1,18 +1,16 @@
-# Install the `shadow` command on Windows from the binaries CI publishes on GitHub, with nothing
-# to compile. In PowerShell:
+# Install the `shadow` command on Windows from its latest release on GitHub, with nothing to
+# compile. In PowerShell:
 #
 #   irm https://raw.githubusercontent.com/andrewvy/shadowlang/main/scripts/install.ps1 | iex
 #
-# The same as scripts/install.sh: it picks the build of main's current rust/ folder (the newest
-# build, if main's is still being made), checks the download against the SHA-256 published beside
-# it, puts shadow.exe in %LOCALAPPDATA%\Programs\shadow and adds that folder to your user PATH.
+# The same as scripts/install.sh: it checks the download against the SHA-256 published beside it,
+# puts shadow.exe in %LOCALAPPDATA%\Programs\shadow and adds that folder to your user PATH.
 # Builds exist for Windows x86_64 only; elsewhere, build from source:
 #   cargo install --locked --git https://github.com/andrewvy/shadowlang shadow-cli
 #
 # Settings, as environment variables:
 #   SHADOW_INSTALL_DIR  where to put shadow.exe
-#   SHADOW_RELEASE      a release tag to install, such as shadow-f78bc7526bfd27b2
-#   GITHUB_TOKEN        sent to the GitHub API if set, for its higher rate limit
+#   SHADOW_RELEASE      a release to install instead of the latest, such as v0.6.0-pre.1
 & {
   $ErrorActionPreference = "Stop"
   $ProgressPreference = "SilentlyContinue"
@@ -26,28 +24,8 @@
     throw "there is no prebuilt shadow for Windows on $arch; build it from source with: cargo install --locked --git https://github.com/$repo shadow-cli"
   }
   $asset = "shadow-x86_64-pc-windows-msvc"
-  $headers = @{ "User-Agent" = "shadow-install" }
-  if ($env:GITHUB_TOKEN) { $headers["Authorization"] = "Bearer $env:GITHUB_TOKEN" }
-  function Api($path) { Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/$repo/$path" }
-
-  # Releases are named shadow-<first 16 hex digits of the git tree hash of rust/>.
-  $tags = @()
-  if ($env:SHADOW_RELEASE) {
-    $tags = @($env:SHADOW_RELEASE)
-  } else {
-    try {
-      $rust = (Api "git/trees/main").tree | Where-Object { $_.path -eq "rust" } | Select-Object -First 1
-      if ($rust) { $tags += "shadow-" + $rust.sha.Substring(0, 16) }
-    } catch {}
-    try {
-      # Invoke-RestMethod hands back a JSON array as one object; take it apart first.
-      $releases = foreach ($r in (Api "releases?per_page=30")) { $r }
-      $tags += $releases | Where-Object { $_.tag_name -like "shadow-*" } |
-        Sort-Object { [DateTime]$_.created_at } -Descending | Select-Object -First 5 | ForEach-Object { $_.tag_name }
-    } catch {}
-    $tags = @($tags | Select-Object -Unique)
-    if ($tags.Count -eq 0) { throw "couldn't list the releases of $repo (GitHub's API rate limit? set GITHUB_TOKEN)" }
-  }
+  $from = "https://github.com/$repo/releases/latest/download"
+  if ($env:SHADOW_RELEASE) { $from = "https://github.com/$repo/releases/download/$env:SHADOW_RELEASE" }
 
   $tmp = Join-Path ([IO.Path]::GetTempPath()) ("shadow-install-" + [Guid]::NewGuid())
   New-Item -ItemType Directory $tmp | Out-Null
@@ -55,16 +33,10 @@
   $gzFile = Join-Path $tmp "shadow.gz"
   $exeFile = Join-Path $tmp "shadow.exe"
   try {
-    $found = $null
-    foreach ($tag in $tags) {
-      $base = "https://github.com/$repo/releases/download/$tag/$asset"
-      try {
-        Invoke-WebRequest -UseBasicParsing -Headers @{ "User-Agent" = "shadow-install" } -Uri "$base.sha256" -OutFile $sumFile
-        Invoke-WebRequest -UseBasicParsing -Headers @{ "User-Agent" = "shadow-install" } -Uri "$base.gz" -OutFile $gzFile
-        $found = $tag; break
-      } catch {}
-    }
-    if (-not $found) { throw "no release has $asset yet (tried: $($tags -join ', '))" }
+    try {
+      Invoke-WebRequest -UseBasicParsing -Headers @{ "User-Agent" = "shadow-install" } -Uri "$from/$asset.sha256" -OutFile $sumFile
+      Invoke-WebRequest -UseBasicParsing -Headers @{ "User-Agent" = "shadow-install" } -Uri "$from/$asset.gz" -OutFile $gzFile
+    } catch { throw "couldn't download $from/$asset.gz: $_" }
 
     $in = [IO.File]::OpenRead($gzFile)
     $out = [IO.File]::Create($exeFile)
@@ -74,7 +46,7 @@
     } finally { $out.Dispose(); $in.Dispose() }
     $want = ((Get-Content $sumFile -Raw).Trim() -split '\s+')[0].ToLower()
     $got = (Get-FileHash -Algorithm SHA256 $exeFile).Hash.ToLower()
-    if ($want -ne $got) { throw "$found/$asset does not match its published SHA-256, so it was not installed" }
+    if ($want -ne $got) { throw "$asset does not match its published SHA-256, so it was not installed" }
 
     $version = & $exeFile version
     if (-not $version) { throw "the build for Windows doesn't run on this machine, so it was not installed" }
@@ -84,7 +56,7 @@
   } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
   }
-  Say "installed $version ($found) to $(Join-Path $dir 'shadow.exe')"
+  Say "installed $version to $(Join-Path $dir 'shadow.exe')"
 
   $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
   if (-not (($userPath -split ';') -contains $dir)) {
