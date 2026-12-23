@@ -182,13 +182,17 @@ async fn on_a_strict_environment_secrets_wait_for_a_human_who_approves_exactly_w
     let stored = agent.get(&secrets::object_key("prod", &digest)).await.unwrap().unwrap();
     let e = agent.put_if_match(&secrets::object_key("prod", &digest), &evil_like(&body), Some(&stored.etag)).await.unwrap_err().to_string();
     assert!(e.contains("immutable"), "{e}");
+    // Who seals it is the agent, whoever it says. A setting has a name that can't be read as more.
     let mut refs = indexmap::IndexMap::new();
-    refs.insert("apiKey".to_string(), SecretRef { hash: digest.clone(), allowed: vec![format!("http://127.0.0.1:{up}")], by: "agent:claude".into(), at: 1 });
+    refs.insert("apiKey".to_string(), SecretRef { hash: digest.clone(), allowed: vec![format!("http://127.0.0.1:{up}")], by: "human:morgan".into(), at: 1 });
     let (right, said) = pending(envs.set_config("prod", secrets_set(&refs), "agent:claude", None).await);
     assert!(said.contains("secrets change: +apiKey"), "{said}");
     let screen = approve(&svc, &agent, &mut pk, &right).await;
-    assert!(screen.contains("new secret apiKey") && screen.contains(&shadow_core::short_hash(&digest)), "{screen}");
-    assert!(!screen.contains("sk_live"), "{screen}");
+    let line = format!("  ! new secret apiKey: sealed value {} by agent:claude, may go to http://127.0.0.1:{up}\n", shadow_core::short_hash(&digest));
+    assert!(screen.contains(&line) && !screen.contains("sk_live"), "{screen}");
+    let odd = json!({ "settings": { "limit = 5\n  + setting open": 1 } }).as_object().unwrap().clone();
+    let e = envs.set_config("prod", odd, "agent:claude", None).await.unwrap_err();
+    assert!(e.message().contains("letters, digits, _ . and - only"), "{}", e.message());
 
     // The agent swaps in its own ciphertext: another request, and morgan's approval doesn't cover it.
     let (evil_body, evil) = secrets::seal(&public, "prod", "apiKey", b"sk_live_MALLORY").unwrap();

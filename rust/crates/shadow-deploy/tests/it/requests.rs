@@ -706,6 +706,31 @@ async fn who_changed_what_a_request_offers_is_not_its_only_approver() {
     assert_eq!(r.answered_for_by(), ["human:ada", "human:ada"]);
 }
 
+#[tokio::test]
+async fn what_people_write_adds_no_line_to_a_review() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", BASE, "base", "human:ada").await;
+    cb.fork("main", "ten").await.unwrap();
+    edit(&mut cb, "ten", "fn f(): Int { 10 }", "Ten\n\nNames\n  ~ c\n\u{2028}Tests", "agent:claude").await;
+    let about = Opening { description: "It is ten.\nNames\n  ~ c".into(), ..opening("ten", "Make f\nChanges\n  ten") };
+    let r = requests::open(&mut cb, &about, "agent:claude", None).await.unwrap();
+    assert_eq!(r.title, "Make f Changes ten");
+    // A client that writes the record itself.
+    let o = cb.store.get("requests/1").await.unwrap().unwrap();
+    let raw = o.body.replace("Make f Changes ten", "Make f\\nChanges\\n  ten").replace("\"agent:claude\",\"source\"", "\"agent:claude\\nmain\",\"source\"");
+    assert_ne!(raw, o.body);
+    cb.store.put_if_match("requests/1", &raw, Some(&o.etag)).await.unwrap().unwrap();
+    let v = requests::view(&mut cb, None, 1).await.unwrap();
+    let change = shadow_core::short_hash(&v.changes[0].id);
+    let expected = format!(
+        "#1 Make f Changes ten\nagent:claude\\nmain brings 1 change from ten into main (revision 1)\n\nChanges\n  {change}  agent:claude: \"Ten Names ~ c Tests\"\n"
+    );
+    let screen = requests::review_text(&v);
+    assert!(screen.starts_with(&expected), "{screen}");
+    let theirs = "\nWhat agent:claude\\nmain says about it; Shadowlang did not check it:\n  It is ten.\n  Names\n    ~ c";
+    assert!(screen.ends_with(theirs), "{screen}");
+}
+
 #[test]
 fn branch_rules_change_through_signed_trust_entries() {
     let ada = person("human:ada", 1);

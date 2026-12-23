@@ -70,6 +70,20 @@ pub fn plain(s: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// What somebody wrote as part of one line: [`plain`], and what ends a line is written out too. So
+/// nothing in it can look like a line that they didn't write.
+pub fn line(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            c if acts(c) || matches!(c, '\u{2028}' | '\u{2029}') => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// The characters of `s`, in order.
 pub fn chars(s: &str) -> Vec<&str> {
     if s.is_ascii() {
@@ -297,6 +311,7 @@ mod tests {
         assert!(matches!(plain("Greet in the evening, 今日は, שלום\n\tand more"), Cow::Borrowed(_)));
         assert_eq!(plain("\u{1b}]0;title\u{7}a\u{8}b\rc\u{7f}\u{9b}2J"), "\\u001b]0;title\\u0007a\\u0008b\\u000dc\\u007f\\u009b2J");
         assert_eq!(plain("is \u{202e}nimda\u{2066} ok\r\n"), "is \\u202enimda\\u2066 ok\r\n");
+        assert_eq!(line("one\r\n  + two\tב\u{2028}\u{1b}["), "one\\u000d\\n  + two\tב\\u2028\\u001b[");
         // JSON with such a character in it stays the same JSON.
         let json = serde_json::json!({ "intent": "\u{202e}\u{9b}é" });
         assert_eq!(serde_json::from_str::<serde_json::Value>(&plain(&json.to_string())).unwrap(), json);

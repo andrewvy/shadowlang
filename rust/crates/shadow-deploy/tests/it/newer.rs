@@ -41,6 +41,24 @@ fn a_trust_entry_that_says_more_is_refused_and_not_shown_as_less() {
         assert_eq!((trust.seq, trust.log.len()), (0, 1), "{what}");
     }
 
+    // What is known is said in full, in lines that nothing in the entry adds to.
+    let trust = root(&[&ada], json!({}));
+    let shown = |op: Value| trust.describe_change(&trust.next(op.as_object().unwrap().clone(), "human:ada"));
+    assert_eq!(
+        shown(json!({ "op": "policy", "policy": { "requireUV": true, "approvalTtlMinutes": 129_600, "unenrolled": "deny" } })),
+        [
+            "Change how trust entries are signed",
+            "A key counts only when it was unlocked with a PIN, a fingerprint or a face.",
+            "An approval counts for 90 days (now 60 minutes).",
+            "Only keys that were added may sign, also for environments without approvals.",
+        ]
+    );
+    let rule = shown(env(json!({ "irreversibleMin": 0, "notInitiator": false })));
+    for line in ["One that can do something that can't be undone needs no more than that.", "The person who asked for a change can be its only approver."] {
+        assert!(rule.iter().any(|l| l == line), "{rule:?}");
+    }
+    assert_eq!(shown(json!({ "op": "revoke", "keyId": "k", "reason": "lost\nNobody loses a key." }))[2], "Why: lost\\nNobody loses a key.");
+
     let mut entry = root(&[&ada], json!({})).log[0].entry.clone();
     entry["branches"] = json!({ "main": { "when": "agent", "files": ["a"] } });
     let sigs = vec![sign_payload(&ada, &entry, NS_TRUST).unwrap().to_value()];

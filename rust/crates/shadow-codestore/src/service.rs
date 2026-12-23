@@ -26,7 +26,7 @@ use shadow_deploy::gc::{GcOptions, collect_garbage};
 use shadow_deploy::records::{Approval, Entries, Policy};
 use shadow_deploy::renew::{as_of_now, same_change};
 use shadow_deploy::requests;
-use shadow_deploy::review::format_review;
+use shadow_deploy::review::{format_review, screen};
 use shadow_deploy::trust::change_id;
 use shadow_deploy::util::{b64url, iso_now, now_ms};
 use shadow_deploy::webauthn::{Assertion, FLAG_UV, Registration, WebAuthnCredential, known_credential, parse_auth_data, verify_registration};
@@ -1750,8 +1750,8 @@ fn trust_screen(id: &str, e: &Value, lines: &[String], signed_by: &[String], nee
     });
     out.push(String::new());
     out.push("The exact entry you sign:".into());
-    out.push(serde_json::to_string_pretty(e).unwrap_or_default());
-    out.join("\n")
+    out.extend(serde_json::to_string_pretty(e).unwrap_or_default().lines().map(str::to_string));
+    screen(&out)
 }
 
 /// What someone saw isn't what they would sign by now: its environment changed, or something else

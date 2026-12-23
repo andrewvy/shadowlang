@@ -42,7 +42,7 @@ use shadow_lang::labels;
 use shadow_lang::print::Names;
 use shadow_lang::typecheck::{TResult, TypeEnv, impl_head};
 use shadow_runtime::eval::{Runtime, RuntimeOptions};
-use shadow_runtime::handlers::{FrozenDefs, TestHandler};
+use shadow_runtime::handlers::{FrozenDefs, TestHandler, config_name_ok};
 use shadow_runtime::http::{ambiguous_routes, return_problem, route_signature_problem, type_tag_of};
 use shadow_runtime::schedule::split_key;
 use shadow_runtime::tablecheck::{CheckKind, Draft, check_tables, moved_tables};
@@ -1038,6 +1038,7 @@ impl Environments {
             if v.is_null() {
                 config.extra.remove(&k);
             } else {
+                let v = if k == "secrets" { crate::secrets::brought_by(v, &cur, signer) } else { v };
                 config.extra.insert(k, v);
             }
         }
@@ -3337,8 +3338,9 @@ fn check_config_extra(set: &Map<String, Value>) -> Result<()> {
             }
             "secrets" => crate::secrets::check_refs(v)?,
             _ => {
-                if !v.is_object() {
-                    return Err(err("usage", format!("{k} is an object")));
+                let Some(set) = v.as_object() else { return Err(err("usage", format!("{k} is an object"))) };
+                if let Some(name) = set.keys().find(|n| !config_name_ok(n)) {
+                    return Err(err("usage", format!("bad name {name:?} in {k}: letters, digits, _ . and - only, up to 128")));
                 }
             }
         }

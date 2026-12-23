@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use shadow_core::ast::Label;
 use shadow_core::short_hash;
-use shadow_core::text::plain;
+use shadow_core::text;
 use shadow_lang::core::{sql_name, table_eff, table_library};
 use shadow_runtime::router::ROUTER;
 use shadow_runtime::rules::{OnDelete, listed};
@@ -99,11 +99,22 @@ pub(crate) fn lowered_line(x: &Lowered) -> String {
     format!("{} is no longer {}{}", x.what, word(x.was), x.now.map(|l| format!(", only {}", word(l))).unwrap_or_default())
 }
 
+/// A screen that people approve by, of these lines. What is quoted in one, such as a name or a
+/// message, can't add another.
+pub fn screen(lines: &[String]) -> String {
+    lines.iter().map(|l| text::line(l)).collect::<Vec<_>>().join("\n")
+}
+
+/// The lines of `text`, the first after `mark` and the others after `indent`.
+fn indented(text: &str, mark: &str, indent: &str) -> Vec<String> {
+    text.split('\n').enumerate().map(|(i, l)| format!("{}{l}", if i == 0 { mark } else { indent })).collect()
+}
+
 /// Why each part can't be confirmed, each after `mark`.
 pub(crate) fn unconfirmed_lines(xs: &[Unconfirmed], mark: &str) -> Vec<String> {
     const SHOWN: usize = 20;
     let more = xs.len().saturating_sub(SHOWN);
-    let lines = xs.iter().take(SHOWN).map(|x| format!("{mark}{}", x.why.replace('\n', "\n      ")));
+    let lines = xs.iter().take(SHOWN).flat_map(|x| indented(&x.why, mark, "      "));
     lines.chain((more > 0).then(|| format!("{mark}and {more} more"))).collect()
 }
 
@@ -295,7 +306,8 @@ pub fn format_review(r: &Review) -> String {
         out.push(String::new());
     }
     if q.kind == "rollback" {
-        out.push("Rolls back to a version served before. Nothing is rebuilt.\n".into());
+        out.push("Rolls back to a version served before. Nothing is rebuilt.".into());
+        out.push(String::new());
     }
     let why = q.needs.reasons.join("; ");
     out.push(format!("Why it is needed: {}", if why.is_empty() { "policy" } else { &why }));
@@ -309,25 +321,28 @@ pub fn format_review(r: &Review) -> String {
     if !r.takes_back.is_empty() {
         let whose = if r.takes_back.len() == 1 { "its author's" } else { "their authors'" };
         let changes = count(r.takes_back.len() as i64, "change");
-        out.push(format!("\nIt takes back {changes} that {} has now. The words are {whose}; Shadowlang did not check them:", q.env));
+        out.push(String::new());
+        out.push(format!("It takes back {changes} that {} has now. The words are {whose}; Shadowlang did not check them:", q.env));
         out.extend(in_their_words(&r.takes_back));
     }
     if !r.matches {
         out.push(String::new());
         out.push("WARNING: the evidence rebuilt here does not match what the request recorded. Do not approve.".into());
     }
-    plain(&out.join("\n")).into()
+    screen(&out)
 }
 
-/// What the newest of these changes say, each in a line that can't be taken for one of the screen's.
+/// What a change says that it does, in a line that can't be taken for one of the screen's.
+pub(crate) fn quoted(author: &str, intent: &str) -> String {
+    static WS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
+    let cut: String = WS.replace_all(intent.trim(), " ").chars().take(200).collect();
+    format!("{author}: \"{cut}\"")
+}
+
+/// What the newest of these changes say.
 fn in_their_words(changes: &[Value]) -> Vec<String> {
     const MOST: usize = 12;
-    static WS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
-    let line = |c: &Value| {
-        let text = WS.replace_all(c["intent"].as_str().unwrap_or(""), " ");
-        let cut: String = text.chars().take(200).collect();
-        format!("  {}: \"{cut}\"", c["author"].as_str().unwrap_or(""))
-    };
+    let line = |c: &Value| format!("  {}", quoted(c["author"].as_str().unwrap_or(""), c["intent"].as_str().unwrap_or("")));
     let more = changes.len().saturating_sub(MOST);
     changes.iter().take(MOST).map(line).chain((more > 0).then(|| format!("  and {more} more"))).collect()
 }
@@ -390,5 +405,5 @@ pub fn config_change_lines(c: &crate::records::ConfigChange) -> Vec<String> {
 
 /// The tests that failed, and what each says.
 pub fn failed_tests(e: &Evidence) -> Vec<String> {
-    e.tests.iter().filter(|t| t.fails()).map(|t| format!("    ✗ {}", t.says().replace('\n', "\n    "))).collect()
+    e.tests.iter().filter(|t| t.fails()).flat_map(|t| indented(&t.says(), "    ✗ ", "    ")).collect()
 }
