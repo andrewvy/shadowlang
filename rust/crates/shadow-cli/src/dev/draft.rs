@@ -5,7 +5,7 @@ use super::store::Drafts;
 use crate::with_source;
 use crate::workspace::{Error, R, err};
 use indexmap::IndexMap;
-use shadow_codebase::{EditRequest, Hole, NsMap, Todo};
+use shadow_codebase::{Hole, NsMap, Todo};
 use shadow_deploy::env::Environments;
 use shadow_deploy::records::TestResult;
 use shadow_lang::lint::LintConfig;
@@ -40,6 +40,8 @@ pub struct Drafted {
     pub names: NsMap,
     /// What each file changes. None: it is gone, or not there as it is now.
     pub files: Vec<Option<Rc<saved::Draft>>>,
+    /// The files that the branch doesn't have as they are.
+    pub unsaved: Vec<usize>,
     /// The files that don't fit, and why.
     pub wrong: Vec<(usize, Error)>,
     /// What still uses the version before of something, and what isn't filled in yet.
@@ -83,13 +85,16 @@ impl Drafter {
         waiting.sort_by_key(|(i, _)| self.nth(&files[*i].path));
         let mut fitted = IndexMap::new();
         let mut earlier: HashSet<usize> = HashSet::new();
+        // Whether all has to fit that the branch left on older versions of what the files change.
+        let mut all = true;
         while !waiting.is_empty() {
             let (before, mut wrong, mut still) = (waiting.len(), vec![], vec![]);
             for (i, text) in waiting {
-                match self.put(&files[i], &text, &mut out).await {
-                    Ok(beside) => {
+                match self.put(&files[i], &text, all, &mut out).await {
+                    Ok((beside, changes)) => {
                         fitted.insert(files[i].path.clone(), text);
                         out.files[i] = Some(beside);
+                        out.unsaved.extend(changes.then_some(i));
                     }
                     Err(e) if e.code == "store" => return Err(e),
                     Err(e) => {
@@ -100,6 +105,11 @@ impl Drafter {
             }
             waiting = still;
             if waiting.len() < before {
+                all = true;
+                continue;
+            }
+            if all && waiting.iter().any(|(i, text)| self.may_stay(&files[*i].path, text)) {
+                all = false;
                 continue;
             }
             // Nothing more fits. What one of them said before may be all that another needs.
@@ -111,7 +121,7 @@ impl Drafter {
             earlier.insert(i);
             let text = self.fitted[&files[i].path].clone();
             // By now it may not fit any more either.
-            _ = self.put(&files[i], &text, &mut out).await;
+            _ = self.put(&files[i], &text, false, &mut out).await;
         }
         for (path, text) in std::mem::take(&mut self.fitted) {
             fitted.entry(path).or_insert(text);
@@ -136,11 +146,21 @@ impl Drafter {
         self.fitted.get_index_of(path).unwrap_or(usize::MAX)
     }
 
-    /// Put what a file changes into the draft.
-    async fn put(&mut self, w: &Written, text: &Rc<Text>, out: &mut Drafted) -> R<Rc<saved::Draft>> {
-        let known = self.beside.get(&w.path).and_then(|of| of.iter().find(|(t, _)| Rc::ptr_eq(t, text)));
-        let beside = match known {
-            Some((_, beside)) => beside.clone(),
+    /// What a text changes on the branch, once that is known.
+    fn known(&self, path: &str, text: &Rc<Text>) -> Option<&Rc<saved::Draft>> {
+        self.beside.get(path)?.iter().find(|(t, _)| Rc::ptr_eq(t, text)).map(|(_, beside)| beside)
+    }
+
+    /// Whether something in a text was left on an older version of what it uses.
+    fn may_stay(&self, path: &str, text: &Rc<Text>) -> bool {
+        self.known(path, text).and_then(|beside| beside.edit.as_ref()).is_some_and(saved::Edit::may_stay)
+    }
+
+    /// Put what a file changes into the draft. `all`: also where the branch has left something on
+    /// an older version of what it uses. Returns whether that changed anything.
+    async fn put(&mut self, w: &Written, text: &Rc<Text>, all: bool, out: &mut Drafted) -> R<(Rc<saved::Draft>, bool)> {
+        let beside = match self.known(&w.path, text) {
+            Some(beside) => beside.clone(),
             None => {
                 let file = File { path: &w.path, label: &w.label, text: &text.source, assets: &text.assets, guide: None };
                 let beside = Rc::new(saved::draft(&mut self.envs, &self.notes, file, &self.branch, &self.me, &self.lints).await?);
@@ -148,13 +168,18 @@ impl Drafter {
                 beside
             }
         };
+        let mut changes = false;
         if let Some(edit) = &beside.edit {
-            let edit = EditRequest { author: self.me.clone(), ..edit.clone() };
-            let done = self.envs.cb.edit(&self.draft, &edit).await.map_err(with_source(&text.source, &w.label))?;
+            let mut edit = edit.clone();
+            edit.request.author.clone_from(&self.me);
+            let cb = &mut self.envs.cb;
+            let done = if all { cb.edit(&self.draft, &edit.request).await } else { edit.make(cb, &self.draft).await };
+            let done = done.map_err(with_source(&text.source, &w.label))?;
+            changes = !done.noop || !edit.may_stay();
             out.todos.extend(done.todos);
             out.holes.extend(done.holes);
         }
-        Ok(beside)
+        Ok((beside, changes))
     }
 
     /// How the tests of a version do, and why some fail.

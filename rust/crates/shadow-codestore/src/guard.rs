@@ -928,15 +928,7 @@ impl GuardedStore {
             return Ok(());
         };
         check_history(old, next)?;
-        let need = approval_needed_for(
-            &mut cb,
-            &trust,
-            rule,
-            old,
-            &NextView { ns: next.ns.as_deref(), entries: &next.entries, config: &next.config, history: &next.history },
-        )
-        .await
-        .map_err(|e| guard(e.message()))?;
+        let need = approval_needed_for(&mut cb, &trust, rule, old, &NextView::of(next)).await.map_err(|e| guard(e.message()))?;
         drop(cb);
         if !need.needed {
             let a = serde_json::to_value(&next.approvals).unwrap_or(Value::Null);

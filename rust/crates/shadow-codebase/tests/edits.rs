@@ -111,6 +111,7 @@ fn without_rust_builtins(v: Value) -> Value {
         "Layer.etag",
         "Router.limit",
         "Router.cors",
+        "Router.images",
         "Limits",
         "Cors",
         "SecurityHeaders",

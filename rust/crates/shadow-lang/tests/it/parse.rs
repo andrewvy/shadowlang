@@ -54,6 +54,20 @@ fn first_diff(path: &str, a: &Value, b: &Value) -> Option<String> {
     }
 }
 
+/// What the policy of a page doesn't cover can't be written into one.
+#[test]
+fn a_rel_that_connects_early_is_refused() {
+    let of = |rel: &str| ours(&format!("fn f(): Html {{ <link rel=\"{rel}\" href=\"https://a.example\"/> }}"));
+    for fine in ["icon", "noopener external", "my-preconnect", ""] {
+        assert!(of(fine).get("decls").is_some(), "{fine}: {}", of(fine));
+    }
+    for (rel, says) in [("preconnect", "`rel` cannot say `preconnect`"), ("icon DNS-Prefetch", "`rel` cannot say `DNS-Prefetch`")] {
+        let e = &of(rel)["error"];
+        assert_eq!((&e["message"], &e["id"]), (&says.into(), &"S0111".into()), "{e}");
+    }
+    assert!(ours("fn f(): Html { <a title=\"preconnect\">x</a> }").get("decls").is_some());
+}
+
 fn show(v: Option<&Value>) -> String {
     match v {
         None => "(absent)".into(),

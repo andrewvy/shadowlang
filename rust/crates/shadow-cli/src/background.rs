@@ -1,5 +1,5 @@
 //! `shadow schedules`, `shadow jobs` and `shadow workflows`: what runs outside requests, read
-//! from the environment's store (the app's own data store with --data or SHADOW_DATA).
+//! where the environment's server keeps it (this folder, or what --data or SHADOW_DATA names).
 
 use crate::workspace::{DEV_ENV, Error, R, Workspace, err, open_data_store};
 use serde_json::{Value, json};
@@ -21,7 +21,7 @@ fn store_err(e: impl std::fmt::Display) -> Error {
     err("store", e.to_string())
 }
 
-/// Where the environment's data lives: the app's own store if one is named, else the workspace's.
+/// Where the environment's data lives: the app's own store if one is named, else this folder.
 fn data_store(ws: &Workspace, data: Option<&str>) -> R<Arc<dyn ObjectStore>> {
     let d = data.map(str::to_string).or_else(|| std::env::var("SHADOW_DATA").ok()).filter(|d| !d.is_empty());
     match d {
@@ -240,7 +240,8 @@ pub async fn workflows_command(ws: &mut Workspace, pos: &[String], data: Option<
         if !done {
             return Err(err("conflict", format!("{run} kept changing; try again")));
         }
-        bg::end_flow(store.as_ref(), &env, &run).await;
+        // If this fails, the servers find that it has ended.
+        let _ = bg::end_flow(store.as_ref(), &env, &run).await;
         return Ok((format!("cancelled {run}"), json!({ "run": run, "state": "cancelled" })));
     }
     let env = if sub.is_empty() { DEV_ENV.to_string() } else { sub.to_string() };

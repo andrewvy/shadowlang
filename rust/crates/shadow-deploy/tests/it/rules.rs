@@ -31,10 +31,10 @@ pub async fn needed(live: &mut Live, rule: &EnvRule) -> Need {
         log: vec![],
     };
     let ns = live.envs.cb.ns_hash_of("main").await.unwrap();
-    let (_, entries, cur, _) = live.envs.evaluate("live", &ns, &PromoteOptions::default()).await.unwrap_or_else(|e| panic!("{}", e.to_json()));
+    let (evidence, entries, cur, _) = live.envs.evaluate("live", &ns, &PromoteOptions::default()).await.unwrap_or_else(|e| panic!("{}", e.to_json()));
     let config: EnvConfig = cur.config.clone();
     let history: Vec<String> = cur.history.iter().chain(&cur.ns).cloned().collect();
-    let next = NextView { ns: Some(&ns), entries: &entries, config: &config, history: &history };
+    let next = NextView { ns: Some(&ns), entries: &entries, config: &config, history: &history, settings: evidence.route_settings.as_ref() };
     let need = approval_needed_for(&mut live.envs.cb, &trust, rule, &cur, &next).await.unwrap_or_else(|e| panic!("{}", e.to_json()));
     assert_eq!(need.needed, !need.reasons.is_empty());
     need

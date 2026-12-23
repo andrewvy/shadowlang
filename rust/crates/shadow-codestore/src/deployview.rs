@@ -896,7 +896,7 @@ async fn review(store: &Arc<GuardedStore>, envs: &tokio::sync::Mutex<Environment
             let mut envs = envs.lock().await;
             match envs.evidence_of(c, &r, false).await {
                 Ok(e) => {
-                    r.needs = envs.needs_of(c, &r).await?;
+                    r.needs = envs.needs_of(c, &r, &e).await?;
                     (Some(envs.explained(&e).await), None)
                 }
                 Err(e) => (None, Some(e.message())),

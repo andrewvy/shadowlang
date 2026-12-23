@@ -63,7 +63,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use term::{look, stderr_color, stdout_color};
 use workspace::{
-    DEV_ENV, Init, R, Workspace, err, err_help, folder_of, human_keys, human_signer, init_workspace, no_project, open_data_store, open_workspace,
+    DEV_ENV, Data, Init, R, Workspace, err, err_help, folder_of, human_keys, human_signer, init_workspace, no_project, open_data_store, open_workspace,
     open_workspace_with, remember_trust_root, root_above, root_here, workspace_root, write_config,
 };
 
@@ -205,8 +205,8 @@ Environments
     (what changes an environment waits for its servers: exit code 1 if one can't go along, and why)
   shadow serve [env] [--port 8080] [--host 0.0.0.0] [--data <bucket or folder>]   (or SHADOW_DATA: keep verified
     versions in the app's own store and keep serving while the Hub is down; health at /.well-known/shadow/health)
-               [--keep <bucket or folder>]  (or SHADOW_KEEP) the same, keeping only the versions there: events
-                                            and files stay in the Hub (unreachable while it is down)
+               [--keep <bucket or folder>]  (or SHADOW_KEEP) the same, keeping only the versions there: files
+                                            and jobs stay on this machine
                [--data-lease]               this server alone writes the --data bucket: it holds a lease there
                                             and answers reads from memory (one machine; others wait for the lease)
                [--tls-cert c.pem --tls-key k.pem]   HTTP/2 over TLS, HTTP/1.1 on the same port
@@ -904,18 +904,19 @@ async fn main_inner(argv: &[String]) -> R<u8> {
     }
     // check, promote, rollback and forward see the environment's rows (and queued jobs) where its server
     // keeps them (--data / SHADOW_DATA, as `shadow serve` takes it), so the table checks count them.
-    let sees_rows = matches!(cmd.as_str(), "check" | "promote" | "rollback" | "forward") || (cmd == "edit" && a.has("promote"));
+    // gc finds its files there.
+    let sees_rows = matches!(cmd.as_str(), "check" | "promote" | "rollback" | "forward" | "gc") || (cmd == "edit" && a.has("promote"));
     let data = || a.flag("data").map(str::to_string).or_else(|| std::env::var("SHADOW_DATA").ok()).filter(|d| !d.is_empty());
     let mut ws = match sees_rows.then(data).flatten() {
         Some(d) => {
             let data_store = shadow_deploy::timing::data_store(open_data_store(&d)?);
             // Code in this workspace's own folder is read from there first (the kept copy is often a bucket).
             let near = workspace::code_is_local(None);
-            open_workspace_with(None, a.flag("as"), |code| {
+            open_workspace_with(None, a.flag("as"), Data::Named, |code| {
                 Ok(Arc::new(shadow_server::KeptStore::new(shadow_deploy::timing::code_store(code), data_store).near(near)))
             })?
         }
-        None => open_workspace_with(None, a.flag("as"), |code| Ok(shadow_deploy::timing::code_store(code)))?,
+        None => open_workspace_with(None, a.flag("as"), Data::Beside, |code| Ok(shadow_deploy::timing::code_store(code)))?,
     };
     // SHADOW_TIMING=1: where the time goes, for any command (start is from the process's start).
     let ph = shadow_deploy::timing::Phases::new(&format!("shadow {cmd}"));
@@ -1105,7 +1106,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                     results.push(data);
                 } else {
                     let beside = saving::beside_it(&look, &branch, label(file), &done);
-                    if r.noop && beside.is_empty() && files.len() > 1 {
+                    if r.noop && beside.is_empty() && r.todos.is_empty() && files.len() > 1 {
                         same.push(file.into());
                     } else {
                         let said = format_edit(&mut ws.envs.cb, &look, &branch, label(file), r).await?;
@@ -2732,6 +2733,7 @@ async fn gc_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
         events_older_than_ms: duration_flag(a, "events")?,
         files_grace_ms: duration_flag(a, "files")?,
         dry_run: a.on("dry-run"),
+        data_only: ws.hub.is_some(),
         ..Default::default()
     };
     let sql = match open_db(a, &ws.root, &env, false)? {
@@ -2746,7 +2748,7 @@ async fn gc_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
         }
     };
     let r: GcReport = match (&ws.hub, &sql) {
-        // Behind a hub the collection runs there: clients can't delete anything.
+        // The environment's server is elsewhere: what it once kept in the hub is collected there.
         (Some(hub), None) => {
             let mut body = json!({ "dryRun": o.dry_run });
             if let Some(v) = o.events_older_than_ms {
@@ -2805,10 +2807,13 @@ async fn serve_command(ws: &mut Workspace, a: &Args) -> R<u8> {
     // With a data store (SHADOW_DATA or --data), the app keeps each verified version there and keeps
     // serving, and can start, while the Hub is down. Events and files live there too (and the tables' SQLite, when the folder is one).
     let data = a.flag("data").map(str::to_string).or_else(|| std::env::var("SHADOW_DATA").ok()).filter(|d| !d.is_empty());
-    // With --keep (SHADOW_KEEP) only the kept copy goes there: events and files stay in the Hub.
+    // With --keep (SHADOW_KEEP) only the kept copy goes there: files and jobs stay on this machine.
     let keep = a.flag("keep").map(str::to_string).or_else(|| std::env::var("SHADOW_KEEP").ok()).filter(|d| !d.is_empty());
     if data.is_some() && keep.is_some() {
-        return Err(err("usage", "use --data (data and the kept copy in the app's own store) or --keep (only the kept copy; data stays in the Hub), not both"));
+        return Err(err(
+            "usage",
+            "use --data (data and the kept copy in the app's own store) or --keep (only the kept copy; data stays on this machine), not both",
+        ));
     }
     let mut kept: Option<Arc<shadow_server::KeptStore>> = None;
     if a.on("data-lease") && data.is_none() {
@@ -2825,7 +2830,8 @@ async fn serve_command(ws: &mut Workspace, a: &Args) -> R<u8> {
                 lease = Some(l);
             }
             let near = workspace::code_is_local(Some(&ws.root));
-            open_workspace_with(Some(ws.root.clone()), a.flag("as"), |code| {
+            let at = if d.is_some() { Data::Named } else { Data::Beside };
+            open_workspace_with(Some(ws.root.clone()), a.flag("as"), at, |code| {
                 let k =
                     Arc::new(if d.is_some() { shadow_server::KeptStore::new(code, own) } else { shadow_server::KeptStore::keep_only(code, own) }.near(near));
                 kept = Some(k.clone());
@@ -2834,6 +2840,9 @@ async fn serve_command(ws: &mut Workspace, a: &Args) -> R<u8> {
         }
     };
     let Some((record, _)) = fresh.envs.get(&env).await? else { return Err(err("missing", format!("no environment {env}"))) };
+    if data.is_none() && !workspace::code_is_local(Some(&ws.root)) {
+        say_where_data_is(&fresh, &env, shared).await;
+    }
     // Now, and not when it stops: that may be the machine's power.
     remember_trust_root(&mut fresh).await;
     let unrouted = fresh.envs.unrouted(&term::aside(), &env, record.ns.as_deref(), &record.entries).await;
@@ -2924,6 +2933,29 @@ async fn serve_command(ws: &mut Workspace, a: &Args) -> R<u8> {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), l.stop()).await;
     }
     Ok(0)
+}
+
+/// What to know about the data that a server keeps on its machine while its code comes from
+/// elsewhere: other servers don't have it, and older builds kept it with the code.
+async fn say_where_data_is(ws: &Workspace, env: &str, shared: bool) {
+    let folder = ws.root.join("data").join(env).join("files");
+    if shared {
+        eprintln!(
+            "note: only the tables of {env} are in the database. Its files, what Db.put stores, events, jobs, schedules and workflow runs are on this machine, in {}. If more servers run {env}, start each with the same --data <bucket>: without it, every one of them has its own and runs each schedule",
+            folder.display()
+        );
+    }
+    // Asked once: from then on the folder is there.
+    let Some(hub) = ws.hub.as_ref().filter(|_| !folder.exists()) else { return };
+    let there = shadow_store::ObjectStore::list(hub.as_ref(), &format!("data/{env}/")).await.unwrap_or_default();
+    let _ = std::fs::create_dir_all(&folder);
+    let n = there.iter().filter(|k| **k != shadow_runtime::tablecheck::sql_state_key(env)).count();
+    if n > 0 {
+        eprintln!(
+            "note: the Hub has {n} files and records under data/{env}/, from when servers kept what isn't in a table there. This one doesn't read them: it keeps its own in {}",
+            folder.display()
+        );
+    }
 }
 
 async fn wait_for_stop() {

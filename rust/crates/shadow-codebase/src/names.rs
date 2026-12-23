@@ -588,6 +588,35 @@ impl Codebase {
         used.chain(tables).collect()
     }
 
+    /// What the code of `name` still uses an older version of, by the names that it was written
+    /// with. Its text can't be read back: that has a hash there, or a name that means another one.
+    pub fn uses_old(&self, naming: &Naming, name: &str) -> Vec<String> {
+        let Some(hash) = naming.ns.get(name) else { return vec![] };
+        let mut old = vec![];
+        for (h, names) in self.refers(naming, name, hash) {
+            if !names.contains(&None) {
+                continue;
+            }
+            for called in naming.called(name, &h) {
+                let called = match (called, self.try_def(&h).as_deref()) {
+                    (Some(n), _) if naming.ns.get(n) == Some(&h) => continue,
+                    (Some(n), _) => n.to_string(),
+                    (None, Some(Def::Type(t))) => plain_name(&t.name).to_string(),
+                    (None, _) => short_hash(&h),
+                };
+                if !old.contains(&called) {
+                    old.push(called);
+                }
+            }
+        }
+        old
+    }
+
+    /// Whether the code of `name` still uses an older version of something ([`Codebase::uses_old`]).
+    pub fn is_behind(&self, naming: &Naming, name: &str) -> bool {
+        !self.uses_old(naming, name).is_empty()
+    }
+
     /// The names whose code refers to `hash` directly, in order. With `name`, only the code that
     /// calls it that: another name may hold the same code.
     pub(crate) fn callers_of(&self, naming: &Naming, name: Option<&str>, hash: &str) -> Vec<String> {

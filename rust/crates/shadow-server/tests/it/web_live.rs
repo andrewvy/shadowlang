@@ -40,6 +40,38 @@ async fn hear(ws: &mut Ws, text: &str) {
     tokio::time::timeout(Duration::from_secs(10), wait).await.unwrap_or_else(|_| panic!("nothing with {text}"));
 }
 
+/// A browser goes by the policy that a page came with, so one that allows less, or more, takes a new page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_with_another_policy_is_loaded_again() {
+    const ROUTER: &str = r#"
+fn shown.cart(_req: Request): Response { cart() }
+fn shown.count(_req: Request): Response { count() }
+fn router(): Router {
+  Router.merge(Router.images(Router.routes([Route.get("/cart", shown.cart)]), ["https://a.example"]), Router.routes([Route.get("/count", shown.count)]))
+}
+"#;
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let (srv, dir) = crate::web::serve_app_in(
+        store.clone(),
+        &format!("{APP}{ROUTER}"),
+        &[("ROUTER", "router")],
+        &[],
+        ServeOptions { pointer_ms: 100, ..crate::web::local() },
+    )
+    .await;
+    let mut envs = Environments::new(Codebase::new(store.clone()), Keyring::new(dir.path().join("keys"), store.clone()).unwrap(), EnvOptions::default());
+    let open = async |path: &str| tokio_tungstenite::connect_async(format!("ws://{}/{path}", srv.addr)).await.unwrap().0;
+    let (mut cart, mut count) = (open("cart").await, open("count").await);
+    hear(&mut cart, "cart 1").await;
+    hear(&mut count, "count 1").await;
+    let v2 = edit(&mut envs, &ROUTER.replace("a.example", "b.example")).await;
+    envs.promote("prod", &v2, "human:morgan", PromoteOptions::default()).await.unwrap();
+    hear(&mut cart, r#""t":"reload""#).await;
+    count.send(Message::Text(r#"{"t":"ev","v":2,"id":0,"n":1}"#.into())).await.unwrap();
+    hear(&mut count, "count 2").await;
+    srv.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_page_from_a_generic_helper_keeps_a_model_that_still_fits() {
     let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());

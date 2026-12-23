@@ -34,7 +34,7 @@ fn beside<m>(xs: List<Laid<m>>): Bool { List.fold(xs, 0, fn(n: Int, x: Laid<m>) 
 fn island.attr<m>(name: Text, value: Option<Text>): Attr<m> / {Page} {
   let n = Text.lower(name);
   match rules.island(name) { Some(why) => Page.refuse(why), None => () };
-  Is(n, if rules.links(n) { Option.map(value, rules.link) } else { value })
+  Is(n, if rules.links(n) { Option.map(value, rules.link) } else if n == "rel" { Option.map(value, rules.rel) } else { value })
 }
 
 /// An attribute whose name needs no check, because the translator saw it.

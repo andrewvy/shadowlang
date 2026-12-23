@@ -3,6 +3,7 @@
 //! run stays on the code it started on after a promote, and promote refuses Durable outside
 //! workflows.
 
+use crate::away::Away;
 use async_trait::async_trait;
 use indexmap::IndexMap;
 use shadow_codebase::{Codebase, EditRequest};
@@ -398,6 +399,26 @@ async fn a_workflow_keeps_deep_values() {
     let (status, run) = post(&fx.servers[0], "/deep").await;
     assert_eq!(status, 201, "{run}");
     assert_eq!(until(|| async { kv(&fx.store, "measured").await }).await, "400 given, 400 read");
+    for s in fx.servers {
+        s.stop().await;
+    }
+}
+
+/// It stays on the list of those that go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_that_has_ended_is_left_alone_when_nothing_can_be_deleted() {
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let served = Away::new(store.clone());
+    served.keeps_all();
+    let fx = setup_on(1, store.clone(), served.clone()).await;
+    let (_, run) = post(&fx.servers[0], "/deep").await;
+    until(|| async { Some(state(&fx, &run).await).filter(|s| s.state == "done") }).await;
+    // A look at it would fail from now on, and the log would say so.
+    served.goes(&bg::flow_state_key("prod", &run));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let logs = fx.logs.lock().unwrap().join("\n");
+    assert!(!logs.contains("background runner"), "{logs}");
+    assert_eq!(bg::active_flows(&*store, "prod").await.unwrap(), [run]);
     for s in fx.servers {
         s.stop().await;
     }

@@ -5,6 +5,7 @@ use crate::data::{By, News, SentNews, TableNews};
 use crate::env::Review;
 use crate::jobs;
 use crate::records::{DataUse, Evidence, Inside, LeftTable, LibraryChange, Lowered, Sent, Unconfirmed};
+use crate::settings::SettingsChange;
 use crate::util::count;
 use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
@@ -92,6 +93,14 @@ fn rule_words(t: &Value) -> Option<String> {
 
 fn left_line(t: &LeftTable) -> String {
     format!("{} is not used any more; its rows stay in the database", table_words(&t.table, t.called.as_deref()))
+}
+
+/// `pictures from https://images.example: GET /, GET /notes and 12 more`.
+pub(crate) fn settings_line(x: &SettingsChange) -> String {
+    const SOME: usize = 10;
+    let some: Vec<&str> = x.routes.iter().take(SOME).map(String::as_str).collect();
+    let more = if x.routes.len() > SOME { format!(" and {} more", x.routes.len() - SOME) } else { String::new() };
+    format!("{}: {}{more}", x.what, some.join(", "))
 }
 
 pub(crate) fn lowered_line(x: &Lowered) -> String {
@@ -215,6 +224,7 @@ pub fn format_review(r: &Review) -> String {
         && e.left.is_empty()
         && e.inside.is_empty()
         && e.lowered.is_empty()
+        && e.settings_change.is_empty()
         && back.is_empty()
         && rules.is_empty()
         && e.data.iter().all(|d| d.news().is_empty())
@@ -251,6 +261,19 @@ pub fn format_review(r: &Review) -> String {
             let news = d.news();
             out.push(format!("  {} {} {does}", if news.writes.is_empty() && news.sends.is_empty() { "~" } else { "!" }, called(&d.route)));
         }
+    }
+    for x in &e.settings_change {
+        out.push(format!(
+            "  {} {}",
+            if x.wider {
+                "!"
+            } else if x.gone {
+                "-"
+            } else {
+                "~"
+            },
+            settings_line(x)
+        ));
     }
     for x in &e.lowered {
         out.push(format!("  ! {}", lowered_line(x)));

@@ -6,7 +6,7 @@
 //! carries on.
 
 use crate::workspace::{
-    R, Workspace, code_is_local, env_var, err, err_help, fill_workspace, open_configured, open_workspace, read_config, remember_trust_root, write_config,
+    Data, R, Workspace, code_is_local, env_var, err, err_help, fill_workspace, open_configured, open_workspace, read_config, remember_trust_root, write_config,
 };
 use indexmap::IndexSet;
 use serde_json::{Map, Value, json};
@@ -273,7 +273,7 @@ pub async fn link(root: PathBuf, slug: &str, store: &str, handle: &str, own: Own
         None => vec![],
     };
     let cfg = linked_config(read_config(&root), store, handle);
-    let mut there = open_configured(root.clone(), cfg.clone(), None, Ok)?;
+    let mut there = open_configured(root.clone(), cfg.clone(), None, Data::Beside, Ok)?;
     let mut out = Linked { brought: None, left: false, definitions: 0, environments: vec![], notes: vec![] };
     match (&mut here, own) {
         (Some(here), Own::As(branch)) if !mine.is_empty() => {

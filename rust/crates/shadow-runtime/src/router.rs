@@ -10,8 +10,8 @@
 //! method of a fallback is `FALLBACK` (its pattern is empty).
 
 use crate::eval::{Ctl, Deadline, R, READ_OPS, Runtime, TIMEOUT, fail};
-use crate::html::{FRAMED_BY_NONE, PAGE_REFERRER, is_page_policy};
-use crate::http::{Answers, answers, error_to_response, http_error, render_value, render_value_as, render_value_by};
+use crate::html::{FRAMED_BY_NONE, OWN_IMAGES, PAGE_REFERRER, is_page_policy};
+use crate::http::{Answers, answers, error_to_response, headers_of, http_error, render_value, render_value_as, render_value_by};
 use crate::value::*;
 use shadow_core::ast::Type;
 pub use shadow_lang::core::{ROUTER_RESPOND as RESPOND, ROUTER_SERVE as SERVE};
@@ -186,6 +186,7 @@ pub(crate) fn call(rt: &Runtime, name: &str, a: &[Value], dicts: &[Value]) -> Op
         }
         "Router.limit" => limit_routes(&arg(0), &arg(1)),
         "Router.cors" => cors_routes(&arg(0), &arg(1)),
+        "Router.images" => images_routes(&arg(0), &arg(1)),
         "Route.with" => no_fallback(&arg(1), "Route.with").map(|_| router(with_step(&arg(1), "guard", &arg(0)))),
         "Router.layer" => Ok(router(with_step(&arg(0), "layer", &arg(1)))),
         "Router.fallback" => {
@@ -759,10 +760,10 @@ fn answer(rt: &Runtime, route: &FlatRoute, params: &[(String, String)], head: bo
     if let Some(body) = res.field("stream").filter(|s| s.field("kind").and_then(|k| k.as_str()) == Some("body")).and_then(|s| s.field("body")).cloned() {
         res = collect_stream(rt, &res, &body)?;
     }
-    if let Some(p) = &route.settings.cors {
-        for (k, v) in p.answer_headers(origin) {
-            res = add_header(&res, &k, &v);
-        }
+    if !route.settings.is_empty() {
+        let mut sent = headers_of(&res);
+        route.settings.sent(&mut sent, origin);
+        res = crate::http::with(&res, "headers", Value::list(sent.iter().map(|(k, v)| Value::list(vec![Value::text(k), Value::text(v)])).collect()));
     }
     Ok(if head { crate::http::with(&res, "body", Value::text("")) } else { res })
 }
@@ -816,7 +817,7 @@ pub struct FlatRoute {
     pub answers: Vec<Value>,
     /// The handler's extractor dictionaries, one per parameter, if it has extractors.
     pub extract: Vec<Value>,
-    /// Its body limit and CORS policy (`Router.limit`, `Router.cors`), if it has any.
+    /// What `Router.limit`, `Router.cors` and `Router.images` say of it.
     pub settings: RouteSettings,
 }
 
@@ -846,7 +847,7 @@ pub fn flatten(v: &Value) -> Result<Vec<FlatRoute>, String> {
     Ok(out)
 }
 
-// ---------- route settings (phase 6): body limits and CORS ----------
+// ---------- route settings (phase 6): body limits, CORS and other sites' pictures ----------
 
 /// The largest body a route reads unless `Router.limit` says otherwise: 1 MiB.
 pub const DEFAULT_BODY: u64 = 1024 * 1024;
@@ -856,11 +857,13 @@ pub const MAX_ROUTE_BODY: i64 = 32 * 1024 * 1024;
 pub const MAX_STREAMED_BODY: i64 = 1 << 40;
 /// The longest `maxAge` of a CORS policy, in seconds: a day.
 const MAX_CORS_AGE: i64 = 86_400;
+/// The most sites that a route may show pictures from by their names. Each of its pages is sent with all of them.
+const MAX_IMAGE_SITES: usize = 100;
 const CORS_METHODS: [&str; 6] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
 
-/// What the server applies to a route before any code runs: the largest body it reads, and
-/// its CORS policy. Promote writes them into the environment record (`routeSettings`), signed
-/// with the routes they belong to.
+/// What the server applies to a route, whatever its code does: the largest body it reads, its CORS
+/// policy, and the sites that its pages show pictures from. Promote writes them into the environment
+/// record (`routeSettings`), signed with the routes they belong to.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteSettings {
@@ -868,13 +871,16 @@ pub struct RouteSettings {
     pub body: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cors: Option<CorsPolicy>,
+    /// Sites besides the app's own, or `*` alone for any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
 }
 
 impl RouteSettings {
     pub fn is_empty(&self) -> bool {
-        self.body.is_none() && self.cors.is_none()
+        self.body.is_none() && self.cors.is_none() && self.images.is_empty()
     }
-    /// For the evidence: `reads up to 8 MiB`, `cors https://app.example`.
+    /// For the evidence: `reads up to 8 MiB`, `cors https://app.example`, `pictures from https://images.example`.
     pub fn describe(&self) -> Vec<String> {
         let mut out = vec![];
         if let Some(b) = self.body {
@@ -883,11 +889,27 @@ impl RouteSettings {
         if let Some(c) = &self.cors {
             out.push(format!("cors {}{}", c.origins.join(" "), if c.credentials { " with credentials" } else { "" }));
         }
+        if !self.images.is_empty() {
+            let any = self.images.iter().any(|s| s == "*");
+            out.push(format!("pictures from {}", if any { "any site".to_string() } else { self.images.join(" ") }));
+        }
         out
+    }
+
+    /// The headers of an answer to this route as they are sent. That of a page names the sites that it shows pictures
+    /// from, and the CORS policy adds its own for the `Origin` that asks.
+    pub fn sent(&self, headers: &mut Vec<(String, String)>, origin: Option<&str>) {
+        if !self.images.is_empty() {
+            for (_, policy) in headers.iter_mut().filter(|(k, v)| k == "content-security-policy" && is_page_policy(v)) {
+                *policy = policy.replacen(OWN_IMAGES, &format!("{OWN_IMAGES} {}", self.images.join(" ")), 1);
+            }
+        }
+        headers.extend(self.cors.iter().flat_map(|p| p.answer_headers(origin)));
     }
 }
 
-fn bytes_text(b: u64) -> String {
+/// `8 MiB`, `1500 bytes`.
+pub fn bytes_text(b: u64) -> String {
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
     if b >= GIB && b.is_multiple_of(GIB) {
@@ -919,8 +941,28 @@ fn texts(v: Option<&Value>) -> Vec<String> {
 /// An origin as a browser sends it: scheme://host[:port], nothing else. The canonical spelling
 /// if `t` is close to one, for the message.
 fn check_origin(t: &str) -> Result<(), Option<String>> {
-    let canon = url::Url::parse(t).ok().filter(|u| matches!(u.scheme(), "http" | "https")).map(|u| u.origin().ascii_serialization());
+    let of = |t: &str| url::Url::parse(t).ok().filter(|u| matches!(u.scheme(), "http" | "https")).map(|u| u.origin().ascii_serialization());
+    // A URL may have more in its host than a name that somebody has, such as the `;` that ends a part of a page's policy.
+    let named = |o: &String| o.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._:/[]".contains(&b));
+    let canon = of(t).or_else(|| if t.contains("://") { None } else { of(&format!("https://{t}")) }).filter(named);
     if canon.as_deref() == Some(t) { Ok(()) } else { Err(canon) }
+}
+
+/// An origin, or all below one: `https://*.example.com`.
+fn check_site(t: &str) -> Result<(), Option<String>> {
+    let Some((scheme, rest)) = t.split_once("://*.") else { return check_origin(t) };
+    let below = |o: String| o.replacen("://", "://*.", 1);
+    match check_origin(&format!("{scheme}://{rest}")) {
+        // Nobody has all of `*.com`.
+        Ok(()) if rest.split(':').next().is_some_and(|host| host.contains('.')) => Ok(()),
+        Ok(()) => Err(None),
+        Err(canon) => Err(canon.map(below)),
+    }
+}
+
+/// `: write "https://app.example"`, or what it should be.
+fn instead(canon: Option<String>, is: &str) -> String {
+    canon.map(|c| format!(": write {}", quote(&c))).unwrap_or_else(|| format!(": {is}"))
 }
 
 impl CorsPolicy {
@@ -941,8 +983,8 @@ impl CorsPolicy {
                 continue;
             }
             if let Err(canon) = check_origin(o) {
-                let hint = canon.map(|c| format!(": write {}", quote(&c))).unwrap_or_else(|| ": an origin is scheme://host[:port], with no path".to_string());
-                return Err(format!("Router.cors: {} is not an origin{hint}", quote(o)));
+                let is = if o.contains("://*.") { "name each one, or allow any with [\"*\"]" } else { "an origin is scheme://host[:port], with no path" };
+                return Err(format!("Router.cors: {} is not an origin{}", quote(o), instead(canon, is)));
             }
         }
         if credentials && origins.iter().any(|o| o == "*") {
@@ -967,7 +1009,8 @@ impl CorsPolicy {
         self.origins.iter().any(|o| o == "*")
     }
 
-    fn allows(&self, origin: &str) -> bool {
+    /// Whether pages of `origin` may call the route from the browser.
+    pub fn allows(&self, origin: &str) -> bool {
         self.any_origin() || self.origins.iter().any(|o| o == origin)
     }
 
@@ -1041,10 +1084,56 @@ fn cors_routes(r: &Value, c: &Value) -> R<Value> {
     Ok(router(out))
 }
 
+/// `Router.images(r, sites)`: the other sites whose pictures the pages of `r` show. Those that a router inside `r`
+/// names count too.
+fn images_routes(r: &Value, sites: &Value) -> R<Value> {
+    let few = |n: usize| {
+        if n <= MAX_IMAGE_SITES {
+            return Ok(());
+        }
+        fail(
+            "runtime",
+            format!(
+                "Router.images: {n} sites are more than the {MAX_IMAGE_SITES} that a page can name: write \"https://*.example.com\" for all those of one domain, or [\"*\"] for any site"
+            ),
+        )
+    };
+    few(sites.as_list().unwrap_or_default().len())?;
+    let named = texts(Some(sites));
+    if named.is_empty() {
+        return fail("runtime", "Router.images needs at least one site, as in [\"https://images.example\"], or [\"*\"] for any");
+    }
+    for s in &named {
+        if s == "*" {
+            if named.len() > 1 {
+                return fail("runtime", "Router.images: \"*\" already means every site, so list it alone");
+            }
+        } else if let Err(canon) = check_site(s) {
+            return fail("runtime", format!("Router.images: {} is not a site{}", quote(s), instead(canon, "a site is scheme://host[:port], with no path")));
+        }
+    }
+    let mut out = vec![];
+    for route in routes_of(r) {
+        let mut all = texts(route.field("images"));
+        for s in &named {
+            if !all.contains(s) {
+                all.push(s.clone());
+            }
+        }
+        if all.iter().any(|s| s == "*") {
+            all = vec!["*".to_string()];
+        }
+        few(all.len())?;
+        out.push(crate::http::with(&route, "images", Value::list(all.into_iter().map(Value::text).collect())));
+    }
+    Ok(router(out))
+}
+
 fn settings_of(route: &Value) -> RouteSettings {
     RouteSettings {
         body: route.field("limit").and_then(|b| b.as_int()).map(|b| b.max(0) as u64),
         cors: route.field("cors").and_then(|c| CorsPolicy::of(c).ok()),
+        images: texts(route.field("images")),
     }
 }
 
@@ -1126,9 +1215,7 @@ fn security_headers(v: &Value) -> R<Vec<Value>> {
             o => match check_origin(o) {
                 Ok(()) => o.to_string(),
                 Err(canon) => {
-                    let hint = canon
-                        .map(|c| format!(": write {}", quote(&c)))
-                        .unwrap_or_else(|| ": write \"none\", \"self\", or an origin such as \"https://example.com\"".to_string());
+                    let hint = instead(canon, "write \"none\", \"self\", or an origin such as \"https://example.com\"");
                     return fail("runtime", format!("Layer.securityHeaders: frameAncestors {} is not an origin{hint}", quote(o)));
                 }
             },

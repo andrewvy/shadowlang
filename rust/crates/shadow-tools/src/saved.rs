@@ -12,10 +12,12 @@
 
 mod change;
 mod compare;
+mod made;
 mod notes;
 mod parts;
 
 pub use change::{Became, Change, grouped, newer, on, replacing};
+pub use made::Edit;
 pub use notes::Notes;
 
 use crate::nav::Result;
@@ -111,6 +113,14 @@ fn request(file: &File<'_>, text: String, lints: &LintConfig) -> EditRequest {
     }
 }
 
+/// An edit without these places of its text.
+fn without(edit: &EditRequest, places: &[Range<usize>]) -> EditRequest {
+    // What is left out may be all that uses a name from the top of the file.
+    let mut lints = edit.lints.clone().unwrap_or_default();
+    lints.levels.get_or_insert_default().insert("unused_import".into(), Level::Allow);
+    EditRequest { source: edit.source.as_ref().map(|text| blank(text, places)), lints: Some(lints), ..edit.clone() }
+}
+
 /// Save a file to a branch: what it changed, and nothing of what somebody else did since.
 pub async fn save(envs: &mut Environments, notes: &Notes, file: File<'_>, o: &Options<'_>) -> Result<Outcome> {
     let asked = |req: EditRequest| EditRequest { author: o.author.into(), intent: o.intent.into(), ..req };
@@ -121,8 +131,9 @@ pub async fn save(envs: &mut Environments, notes: &Notes, file: File<'_>, o: &Op
             return Ok(Outcome { edit, left: vec![], back: None, replaced: vec![], gone: vec![] });
         };
         let (left, replaced) = if b.undisturbed() { (vec![], vec![]) } else { b.sort_out(o).await? };
-        let req = EditRequest { base: Some(b.now.ns.clone()), ..asked(b.without(&left, &o.lints)) };
-        let done = b.envs.cb.edit(o.branch, &req).await;
+        let mut edit = b.without(&left, &o.lints);
+        edit.request = EditRequest { base: Some(b.now.ns.clone()), ..asked(edit.request) };
+        let done = edit.make(&mut b.envs.cb, o.branch).await;
         let gone = if let Ok(edit) = &done { b.remember(edit, &left).await } else { vec![] };
         let left: Vec<Change> = left.into_iter().map(|(_, c, _)| c).collect();
         let back = going_back(o.author, matches!(o.replace, Replace::Both), file.label, o.branch, &left);
@@ -175,18 +186,14 @@ impl Beside<'_> {
     }
 
     /// The file as an edit, without these parts of it.
-    fn without(&self, left: &[Left], lints: &LintConfig) -> EditRequest {
-        if left.is_empty() {
-            return request(&self.file, self.file.text.into(), lints);
+    fn without(&self, left: &[Left], lints: &LintConfig) -> Edit {
+        if self.file.guide.is_some() && !left.is_empty() {
+            return Edit::default();
         }
-        if self.file.guide.is_some() {
-            return EditRequest::default();
-        }
-        // What is left out may be all that uses a name from the top of the file.
-        let mut lints = lints.clone();
-        lints.levels.get_or_insert_default().insert("unused_import".into(), Level::Allow);
-        let places: Vec<Range<usize>> = left.iter().map(|(i, ..)| self.parts[*i].place.clone()).collect();
-        request(&self.file, blank(self.file.text, &places), &lints)
+        let place = |i: &usize| self.parts[*i].place.clone();
+        let whole = request(&self.file, self.file.text.into(), lints);
+        let request = if left.is_empty() { whole } else { without(&whole, &left.iter().map(|(i, ..)| place(i)).collect::<Vec<_>>()) };
+        Edit { request, stayed: self.stayed.iter().map(|(i, _)| (self.parts[*i].name.clone(), place(i))).collect() }
     }
 
     /// What both changed, each at its place, with who did it on the branch and what that has now;
@@ -202,7 +209,7 @@ impl Beside<'_> {
                 Became::Deleted => Some(format!("take it out of {label} too, or bring it back with `shadow save {label}{on} --replace`")),
                 Became::Renamed(to) => Some(format!("call it `{to}` in {label} too, or declare another `{}` with `shadow save {label}{on} --replace`", c.name)),
                 Became::Taken => Some(format!("give yours another name, or put it in the place of that with `shadow save {label}{on} --replace`")),
-                Became::Changed => None,
+                Became::Changed | Became::Behind(_) => None,
             };
             let mut notes: Vec<String> = c.said(&look).into_iter().map(|said| format!("on {branch}: {said}")).collect();
             let name = if let Became::Renamed(to) = &c.became { to.clone() } else { self.parts[*i].name.clone() };
@@ -270,7 +277,9 @@ impl Beside<'_> {
     async fn remember(&mut self, edit: &EditResult, left: &[Left]) -> Vec<String> {
         let mut new = Saved { at: At { ns: edit.result.clone(), docs: edit.doc_map.clone() }, ..Default::default() };
         new.said = self.parts.iter().map(|p| (p.key(), p.digest.clone())).collect();
-        new.behind = left.iter().map(|(i, _, at)| (self.parts[*i].key(), at.clone())).collect();
+        let stays = self.stayed.iter().filter(|(i, _)| edit.todos.iter().any(|t| t.name == self.parts[*i].name));
+        let behind = left.iter().map(|(i, _, at)| (i, at)).chain(stays.map(|(i, at)| (i, at)));
+        new.behind = behind.map(|(i, at)| (self.parts[*i].key(), at.clone())).collect();
         let gone = self.gone(&mut new).await;
         self.notes.keep(self.file.path, self.branch, new);
         gone
@@ -306,7 +315,7 @@ fn indent(text: &str) -> String {
 /// A file as it would be on a branch, for whoever tries it out before saving it.
 pub struct Draft {
     /// What it changes there. None: the branch has all of it.
-    pub edit: Option<EditRequest>,
+    pub edit: Option<Edit>,
     /// What the file has as it was on the branch before. The draft has it as it is there now.
     pub left: Vec<Change>,
     /// What both changed. The draft has it as it is in the file.
@@ -319,7 +328,8 @@ pub struct Draft {
 /// It says what is wrong with the file only when that is made.
 pub async fn draft(envs: &mut Environments, notes: &Notes, file: File<'_>, branch: &str, me: &str, lints: &LintConfig) -> Result<Draft> {
     let Some(mut b) = beside(envs, notes, file, branch, None).await? else {
-        return Ok(Draft { edit: Some(request(&file, file.text.into(), lints)), left: vec![], both: vec![], says: IndexMap::new() });
+        let edit = Edit { request: request(&file, file.text.into(), lints), stayed: vec![] };
+        return Ok(Draft { edit: Some(edit), left: vec![], both: vec![], says: IndexMap::new() });
     };
     let says = b.parts.iter().map(|p| (p.key(), p.digest.clone())).collect();
     if b.as_saved() {
@@ -334,7 +344,7 @@ pub async fn draft(envs: &mut Environments, notes: &Notes, file: File<'_>, branc
         }
     }
     let kept: Vec<usize> = (0..b.parts.len()).filter(|i| !left.iter().any(|(l, ..)| l == i)).collect();
-    let edit = if b.differs(&kept).await? { Some(b.without(&left, lints)) } else { None };
+    let edit = if !b.stayed.is_empty() || b.differs(&kept).await? { Some(b.without(&left, lints)) } else { None };
     Ok(Draft { edit, left: left.into_iter().map(|(_, c, _)| c).collect(), both, says })
 }
 
@@ -375,13 +385,14 @@ pub async fn pull(envs: &mut Environments, notes: &Notes, file: File<'_>, branch
     let nl = if file.text.contains("\r\n") { "\r\n" } else { "\n" };
     let (mut text, mut assets) = (file.text.to_string(), vec![]);
     // What the note says of a part that the branch has a newer one of: since which version.
-    let mut since: HashMap<String, Option<At>> = unsure.iter().map(|c| (c.name.clone(), None)).collect();
+    let stayed = b.stayed.iter().map(|(i, at)| (b.parts[*i].key(), Some(at.clone())));
+    let mut since: HashMap<String, Option<At>> = unsure.iter().map(|c| (c.name.clone(), None)).chain(stayed).collect();
     let (mut took, mut both) = (vec![], vec![]);
     // From the end, so that the places before it stay right.
     for (i, whose) in verdicts.into_iter().enumerate().rev() {
         let (change, at) = match whose {
             Verdict::Ours => continue,
-            Verdict::Theirs(change, at) | Verdict::Older(change, at) => match b.newest(&today, i, &change).await? {
+            Verdict::Theirs(mut change, at) | Verdict::Older(mut change, at) => match b.newest(&today, i, &mut change).await? {
                 Some((new, asset)) => {
                     let place = b.parts[i].place.clone();
                     match new {
@@ -434,9 +445,14 @@ pub async fn pull(envs: &mut Environments, notes: &Notes, file: File<'_>, branch
 impl Beside<'_> {
     /// What the branch has for a part, as the file would say it, None where that is gone; and the
     /// file that it is, if it is one. None if the file can't say it.
-    async fn newest(&mut self, today: &Side, i: usize, change: &Change) -> Result<Option<(Option<String>, Option<(String, Vec<u8>)>)>> {
+    async fn newest(&mut self, today: &Side, i: usize, change: &mut Change) -> Result<Option<(Option<String>, Option<(String, Vec<u8>)>)>> {
         let name = if let Became::Renamed(to) = &change.became { to.clone() } else { self.parts[i].name.clone() };
         let text = self.text_of(today, i, &name).await?;
+        let old = if self.parts[i].is_code() { self.envs.cb.uses_old(&self.envs.cb.naming(&today.ns), &name) } else { vec![] };
+        if !old.is_empty() {
+            change.became = Became::Behind(old);
+            return Ok(None);
+        }
         let (Some(said), Some(path)) = (&text, self.parts[i].asset.clone()) else { return Ok(Some((text, None))) };
         let Some((meta, bytes)) = self.envs.cb.asset(&today.ns[&name]).await? else { return Ok(None) };
         // Under a name that says something else, it would be read as that.

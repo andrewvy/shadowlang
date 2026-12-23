@@ -10,6 +10,7 @@ use crate::value::*;
 use sha2::{Digest, Sha256};
 use shadow_core::ast::Type;
 use shadow_core::text::counted;
+use shadow_lang::lexer::EARLY_LINKS;
 use std::collections::HashSet;
 
 /// Request bodies larger than this are refused with 413 before any code runs.
@@ -51,6 +52,14 @@ pub fn check_header(name: &str, value: &str, for_response: bool) -> R<()> {
         let n = name.to_lowercase();
         if RESERVED_HEADERS.contains(&n.as_str()) || n.starts_with("x-shadow-") {
             return fail("runtime", format!("header {name} is set by the server, not by code"));
+        }
+        if n == "link" {
+            // As for `rel` in markup. Here it may be quoted, and characters in it escaped.
+            let said = value.replace('\\', "").to_lowercase();
+            if let Some(word) = EARLY_LINKS.iter().find(|w| said.contains(**w)) {
+                let why = "has browsers connect to another site early, which the policy of a page doesn't cover";
+                return fail("runtime", format!("header {name} says {word}, which {why}"));
+            }
         }
         if n == "content-type" && active_type(value) {
             return fail(
@@ -479,7 +488,7 @@ fn set_cookie_with(r: &Value, name: &str, value: &str, max_age: Option<&Value>, 
     Ok(with(r, "headers", Value::list(headers)))
 }
 
-fn headers_of(r: &Value) -> Vec<(String, String)> {
+pub(crate) fn headers_of(r: &Value) -> Vec<(String, String)> {
     r.field("headers")
         .and_then(|h| h.as_list())
         .unwrap_or_default()
