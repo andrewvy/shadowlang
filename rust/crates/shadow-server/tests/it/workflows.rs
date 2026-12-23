@@ -10,6 +10,7 @@ use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_runtime::background as bg;
 use shadow_runtime::durable::signal_parts;
 use shadow_server::{ServeOptions, Server, serve};
+use shadow_store::latency::LatencyStore;
 use shadow_store::{MemoryStore, ObjectStore};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -43,6 +44,15 @@ fn begin(id: Text, body: Text): Response / {Db, Net<mail>, Workflows} {
 fn approve(run: Text, body: Text): Response / {Workflows} {
   if Workflows.signal(run, approved, true) { Response.ok("sent") } else { Response.notFound("no such run") }
 }
+
+signal vote: Text
+
+fn elect(place: Text): Unit / {Db, Durable} {
+  let one = fn() => Option.withDefault(Durable.wait(vote, 60000), "nobody");
+  Db.put(place, Text.join(Durable.all([one, one]), " and "))
+}
+fn poll(place: Text, body: Text): Response / {Db, Workflows} { Response.created(Workflows.start(elect, place)) }
+fn cast(run: Text, who: Text, body: Text): Response / {Workflows} { Response.ok("${Workflows.signal(run, vote, who)}") }
 
 type Nest = End | In(Nest)
 type Kept = { nest: Nest }
@@ -98,7 +108,7 @@ fn see(body: Text): Response / {Db} { Response.ok("${left()} left, ${Table.count
 "#;
 
 fn routes() -> IndexMap<String, String> {
-    let own = ["begin/:id", "approve/:run", "deep", "sale/:id", "restock", "see"];
+    let own = ["begin/:id", "approve/:run", "poll/:place", "cast/:run/:who", "deep", "sale/:id", "restock", "see"];
     own.iter().map(|path| (format!("POST /{path}"), path.split('/').next().unwrap().to_string())).collect()
 }
 
@@ -186,6 +196,11 @@ struct Fx {
 }
 
 async fn setup(n: usize) -> Fx {
+    setup_with(n, Duration::ZERO).await
+}
+
+/// The same, where the servers wait so long for each answer of the store.
+async fn setup_with(n: usize, latency: Duration) -> Fx {
     let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
     let dir = tempfile::tempdir().unwrap();
     let mut cb = Codebase::new(store.clone());
@@ -198,6 +213,7 @@ async fn setup(n: usize) -> Fx {
     let logs = Arc::new(Mutex::new(vec![]));
     let mut servers = vec![];
     for i in 0..n {
+        let store: Arc<dyn ObjectStore> = Arc::new(LatencyStore::new(store.clone(), latency));
         let server_envs = Environments::new(
             Codebase::new(store.clone()),
             Keyring::new(dir.path().join(format!("server-keys-{i}")), store.clone()).unwrap(),
@@ -263,6 +279,23 @@ async fn a_workflow_sleeps_waits_for_a_signal_and_finishes_once() {
     // An ended run takes no more signals.
     assert_eq!(post(&fx.servers[0], &format!("/approve/{run}")).await.0, 404);
     assert_eq!(post(&fx.servers[0], "/approve/wf_nope").await.0, 404);
+    for s in fx.servers {
+        s.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_that_wait_at_once_need_a_signal_each() {
+    let fx = setup_with(1, Duration::from_millis(2)).await;
+    let (_, run) = post(&fx.servers[0], "/poll/paris").await;
+    let waits_for =
+        async |n: u32| until(|| async { Some(state(&fx, &run).await).filter(|s| s.state == "sleeping" && s.waits.iter().all(|(_, m)| *m == n)) }).await;
+    waits_for(1).await;
+    assert_eq!(post(&fx.servers[0], &format!("/cast/{run}/ann")).await.1, "true");
+    waits_for(2).await;
+    assert_eq!(kv(&fx.store, "paris").await, None);
+    assert_eq!(post(&fx.servers[0], &format!("/cast/{run}/bo")).await.1, "true");
+    assert_eq!(until(|| async { kv(&fx.store, "paris").await }).await, "ann and bo");
     for s in fx.servers {
         s.stop().await;
     }
