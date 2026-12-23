@@ -289,7 +289,7 @@
  "Derived.of": "A recipe: a function and what it works on. Nothing runs yet. The output is made once, when something asks for it ([Derive.get], [Derived.url]), and kept under the recipe's key.\n\n```\nDerive.get(Derived.of(shout, \"hi\")) == \"HI\"\n```",
  "Derived.key": "The key that a recipe's output is kept under: a hash of the function and what it works on.\n\n```\nDerived.key(Derived.of(shout, \"a\")) != Derived.key(Derived.of(shout, \"b\"))\n```",
  "Island.of": "A part of a page that the reader's browser runs: `init` makes the model from the input, `update` changes it for each message, and the page shows `view(model)`. The server sends the first view and a script made from these three, which have to be named functions and pure. Anyone can read that script and the input.\n\n```\nHtml.render(Island.of(started, added, shown, 0)) != Html.render(shown(0))\n```",
- "Derive.get": "What a recipe makes. It runs if its output isn't kept already.\n\n```\nDerive.get(Derived.of(shout, \"hi\")) == \"HI\"\n```",
+ "Derive.get": "What a recipe makes. If that isn't kept already, its function runs now, and the steps it takes count for the run that waits.\n\n```\nDerive.get(Derived.of(shout, \"hi\")) == \"HI\"\n```",
  "Image.decode@1": "The pixels of a picture (JPEG, PNG, WebP, or the first frame of a GIF), turned upright, to work on in a recipe.",
  "Image.width": "How many pixels wide it is.",
  "Image.height": "How many pixels high it is.",

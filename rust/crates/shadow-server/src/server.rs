@@ -43,7 +43,7 @@ use shadow_deploy::records::EnvRecord;
 use shadow_lang::core::walk_type;
 use shadow_runtime::atomic::Transaction;
 use shadow_runtime::co::co_await;
-use shadow_runtime::eval::{BUSY, Deadline, Defs, EffectHandler, Error, READ_OPS, REQUEST_MS, Runtime, RuntimeOptions, TIMEOUT, rt_error};
+use shadow_runtime::eval::{BACKGROUND_FUEL, BUSY, Deadline, Defs, EffectHandler, Error, READ_OPS, REQUEST_MS, Runtime, RuntimeOptions, TIMEOUT, rt_error};
 use shadow_runtime::html::live_page;
 use shadow_runtime::http::{Answers, answers, error_code, error_to_response, http_error, make_request, says_nothing, type_tag_of};
 use shadow_runtime::multipart;
@@ -67,8 +67,6 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig
 pub const REFRESH_PATH: &str = "/.well-known/shadow/refresh";
 /// GET: what this server serves, and whether it can reach the Hub.
 pub const HEALTH_PATH: &str = "/.well-known/shadow/health";
-/// A job or a scheduled run has nobody waiting for its answer.
-const JOB_FUEL: i64 = 100_000_000;
 /// How long the write of a request waits while this server makes the tables ready for a newer
 /// version. When another server does, the Postgres driver's transactions wait as long.
 const WRITE_WAITS: Duration = Duration::from_secs(20);
@@ -1120,7 +1118,7 @@ pub(crate) fn runtime(st: &State, handler: Arc<dyn EffectHandler>, rec: &EnvReco
 
 /// A runtime for a job or a scheduled run: the environment's grants as they are.
 pub(crate) fn background_runtime(st: &State, handler: Arc<dyn EffectHandler>, rec: &EnvRecord) -> Runtime {
-    Runtime::new(Arc::new(st.defs.clone()) as Arc<dyn Defs>, RuntimeOptions { handler, granted: Some(grants(rec)), fuel: Some(JOB_FUEL) })
+    Runtime::new(Arc::new(st.defs.clone()) as Arc<dyn Defs>, RuntimeOptions { handler, granted: Some(grants(rec)), fuel: Some(BACKGROUND_FUEL) })
         .keeping_time()
         .memory_limit(st.request_memory)
 }

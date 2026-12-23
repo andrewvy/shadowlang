@@ -13,6 +13,7 @@ mod later;
 mod live_js;
 mod net;
 mod postgres;
+mod recipes;
 mod regions;
 mod resources;
 mod rules;

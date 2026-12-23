@@ -41,7 +41,7 @@ use shadow_lang::core::{
 };
 use shadow_lang::diagnostics::close_matches;
 use shadow_lang::print::Names;
-use shadow_runtime::eval::{Runtime, RuntimeOptions};
+use shadow_runtime::eval::{BACKGROUND_FUEL, Runtime, RuntimeOptions};
 use shadow_runtime::handlers::{FrozenDefs, TestHandler, config_name_ok};
 use shadow_runtime::http::{ambiguous_routes, route_signature_problem, type_tag_of};
 use shadow_runtime::schedule::split_key;
@@ -2247,7 +2247,7 @@ impl Environments {
         for d in recipes {
             let (defs, handler, recipe) = (defs.clone(), handler.clone(), d.clone());
             let made = turns.run(move || {
-                let rt = Runtime::new(defs, RuntimeOptions { handler, granted: None, fuel: None });
+                let rt = Runtime::new(defs, RuntimeOptions { handler, granted: None, fuel: Some(BACKGROUND_FUEL) });
                 rt.realize(&recipe).map(|v| shadow_runtime::value::to_json(&v))
             });
             match made.await.map_err(|e| err("internal", e))? {
