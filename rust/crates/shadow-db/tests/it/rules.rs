@@ -317,7 +317,7 @@ fn rows_that_break_a_new_rule_keep_the_version_out() {
         for (k, email) in [(1, "a"), (2, "b"), (3, "a"), (4, "a"), (5, "b"), (6, "c")] {
             add(&fx, &v1, k, email).unwrap();
         }
-        let refused = Err("table people: 5 rows have the same `email` as another row, and this version says that no two may".to_string());
+        let refused = Err("table people: 5 rows have the same `email` as another row, and the new version says that no two may".to_string());
         assert_eq!(serve(&fx.tables, ("v2", &v2), &["v1"], &[]), refused, "{engine}");
         assert_eq!(indexes(&fx), [""; 0], "{engine}: nothing has changed");
         add(&fx, &v1, 7, "c").unwrap();
@@ -344,7 +344,7 @@ fn rows_that_break_a_new_rule_keep_the_version_out() {
 
         // Forward again: rows of the time between are held to the rule.
         add(&fx, &v1, 8, "a").unwrap();
-        let refused = Err("table people: 2 rows have the same `email` as another row, and this version says that no two may".to_string());
+        let refused = Err("table people: 2 rows have the same `email` as another row, and the new version says that no two may".to_string());
         assert_eq!(serve(&fx.tables, ("v2", &v2), &["v1"], &["v3"]), refused, "{engine}");
         add(&fx, &v1, 8, "h").unwrap();
         assert_eq!(serve(&fx.tables, ("v2", &v2), &["v1"], &["v3"]), ok(&["a unique index on `email` is new"]), "{engine}");

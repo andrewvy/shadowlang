@@ -1301,7 +1301,7 @@ impl SqlTables {
                 continue;
             }
             let Some(alike) = alike else { return Err(failed()) };
-            return Err(migration_err(format!("table {table}: {alike}, and this version says that no two may"), &[("table", table)]));
+            return Err(migration_err(format!("table {table}: {alike}, and the new version says that no two may"), &[("table", table)]));
         }
         Ok(out)
     }
@@ -1407,6 +1407,11 @@ impl SqlTables {
             }
         }
         Ok(())
+    }
+
+    /// The version that the tables were made for last.
+    pub fn version(&self) -> Result<Option<String>, Error> {
+        meta(&mut self.reader()?, "version")
     }
 
     /// What the database holds, as the store learns it (data/<env>/sql/state).
@@ -1637,6 +1642,11 @@ impl SqlTables {
     /// waits, and what is said of the table right after them is true of them.
     pub(crate) fn read_at_once(&self, op: &str, args: &[Value]) -> Result<Option<Value>, Error> {
         let (d, _, tag) = self.def(args.first().unwrap_or(&Value::Unit))?;
+        if !self.known.lock().unwrap().contains_key(&d.name) {
+            // This engine has only started. A migration would keep the transaction waiting that
+            // looks otherwise. If this fails, that finds out.
+            let _ = self.reader().and_then(|mut c| self.held(&mut c, &d.name));
+        }
         let Some((held, same)) = self.known(&d.name, &tag) else { return Ok(None) };
         let found = (held, vec![]);
         let Read { mut ask, take } = self.read(op, args, &d, &found)?;

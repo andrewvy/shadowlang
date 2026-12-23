@@ -26,10 +26,9 @@ fn quiet(name: Text): Response {
   Response.socketWith([], fn() => [], fn(m: Text) => ["echo " ++ m])
 }
 
-fn spin(n: Int): Int { spin(n + 1) }
-
+// More than a list holds.
 fn broken(name: Text): Response {
-  Response.socketWith([], fn() => [Int.toText(spin(0))], fn(m: Text) => [m])
+  Response.socketWith([], fn() => List.map(List.range(0, 1000000000), Int.toText), fn(m: Text) => [m])
 }
 
 fn room(name: Text): Response / {Events} {

@@ -127,7 +127,7 @@ A rule holds from the next promote on, for the rows that are there too. If some 
 
 ```text
 ✓ live is now solar-birch f40910
-  the server stays on bronze-eagle 8da022: table invoices: 3 rows have the same `number` as another row, and this version says that no two may
+  the server stays on bronze-eagle 8da022: table invoices: 3 rows have the same `number` as another row, and the new version says that no two may
   Once that is put right, it goes on by itself. To take the change back: shadow rollback live
 ```
 
