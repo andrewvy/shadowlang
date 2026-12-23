@@ -6,6 +6,7 @@ use crate::sqlite::{V1, V2, databases, edit, ns, rows, setup_on, t, txt};
 use indexmap::IndexMap;
 use shadow_db::SqlTables;
 use shadow_db::driver::{Answer, Cmp, ColumnSpec, Conflict, Database, Expr, Failed, Kind, Lock, SqlDriver, SqlRow, SqlValue, Stmt, Why, open_database};
+use shadow_runtime::co;
 use shadow_runtime::eval::BUSY;
 use shadow_runtime::net::IO_TIMEOUT;
 use shadow_runtime::value::{Value, show_value};
@@ -325,6 +326,34 @@ fn a_read_whose_connection_is_gone() {
     assert_eq!(get(), Some(1));
     fx.call(&ns["set"], vec![t("a"), Value::Int(2)]);
     assert_eq!(get(), Some(2));
+}
+
+/// A read is dropped while it waits, as in a branch of a `Task` that is stopped. What is left of
+/// its answer isn't the next one's: that has a connection of its own.
+#[test]
+fn a_read_that_is_dropped_part_way() {
+    let Some(url) = common::postgres_url() else { return common::skipped() };
+    let db: Arc<dyn Database> = Arc::from(open_database(&format!("{url}&pool=1"), &DRIVERS, None, None).unwrap());
+    let columns = vec![column("k", Kind::Int), column("n", Kind::Int)];
+    let rows = (2..=6_000).map(|k| vec![SqlValue::Int(k), SqlValue::Int(k)]).collect();
+    db.connect().unwrap().run_all(&[&make("n")[..], &[Stmt::InsertMany { table: "t".into(), columns, rows }]].concat()).unwrap();
+    let tokio = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    tokio.block_on(async {
+        let (t0, mut stopped) = (Instant::now(), 0);
+        for ms in 0..12 {
+            let (of, next) = (db.clone(), db.clone());
+            let read = co::run(move || of.connect().unwrap().run(&select("n", Expr::True)).unwrap().rows.len());
+            match tokio::time::timeout(Duration::from_millis(ms), read).await {
+                Ok(all) => assert_eq!(all.unwrap(), 6_000),
+                Err(_) => stopped += 1,
+            }
+            let one = co::run(move || next.connect().unwrap().run(&select("n", is("k", Kind::Int, SqlValue::Int(1)))).unwrap());
+            assert_eq!(numbers(&one.await.unwrap(), "n"), [SqlValue::Int(10)], "after {ms} ms");
+        }
+        assert!(stopped > 0);
+        // Nobody waits for what the driver can't make sense of.
+        assert!(t0.elapsed() < Duration::from_secs(4), "{:?}", t0.elapsed());
+    });
 }
 
 /// Ends the connections of others to this database, and waits until they are gone.

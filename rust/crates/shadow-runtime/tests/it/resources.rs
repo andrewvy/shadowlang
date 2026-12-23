@@ -33,6 +33,18 @@ fn d.query(c: Int, q: Text): Text / {Log} {
   Log.info("query " ++ Int.toText(c));
   q ++ " on " ++ Int.toText(c)
 }
+// Asks, and is still at it when others get their turn.
+fn d.slow(c: Int, q: Text): Text / {Log} {
+  Log.info("ask " ++ Int.toText(c));
+  let n = d.spin(c, 20000);
+  Log.info("answer " ++ Int.toText(c));
+  q
+}
+// One that says how the connection is afterwards.
+fn d.next(c: Int): Result<Int, Text> / {Log} {
+  Log.info("ping " ++ Int.toText(c));
+  if c > 11 { Err("gone") } else { Ok(c + 10) }
+}
 fn d.sneaky(c: Int): Unit / {Db} { Db.put("x", "y") }
 fn d.spin(c: Int, n: Int): Int { if n == 0 { 0 } else { 1 + d.spin(c, n - 1) } }
 "#;
@@ -183,6 +195,38 @@ fn a_pool_reuses_connections_and_pings_old_ones() {
     assert_eq!(log(&io), vec!["up to 5s", "ping 1", "close 1", "open 3 to tcp://db.test:5432", "up to 90s", "query 3"]);
     // Each has a handler of its own.
     assert_eq!((p.open_count(), io.made.load(Ordering::SeqCst)), (1, 3));
+}
+
+/// The run is dropped while it waits, as that of a `Task` branch is once another has won: what it
+/// asked may not have been answered yet.
+#[test]
+fn a_connection_whose_call_was_dropped_is_closed() {
+    let f = fixture();
+    let (p, io) = pool(&f, "ok", 1);
+    let (p2, slow, query) = (p.clone(), f.ns["d.slow"].clone(), f.ns["d.query"].clone());
+    let tokio = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let run = co::run(move || p2.borrow(None).unwrap().call(&slow, vec![Value::text("one")]).map(|v| v.as_str().map(str::to_string)));
+    let ended = tokio.block_on(async { tokio::time::timeout(Duration::ZERO, run).await.is_ok() });
+    assert!(!ended && log(&io) == ["open 1 to tcp://db.test:5432", "ask 1"]);
+    assert_eq!((p.open_count(), p.idle_count(), p.lent_count()), (0, 0, 0));
+
+    let p2 = p.clone();
+    let next = served(move || p2.borrow(None).unwrap().call(&query, vec![Value::text("two")]).unwrap());
+    assert_eq!(next.as_str(), Some("two on 2"));
+    assert_eq!(log(&io), ["open 2 to tcp://db.test:5432", "query 2"]);
+    assert_eq!((p.open_count(), p.idle_count()), (1, 1));
+}
+
+#[test]
+fn a_ping_says_how_the_connection_is_afterwards() {
+    let f = fixture();
+    let io = Arc::new(DriverIo::default());
+    let mut spec = spec(&f, "ok", 1);
+    spec.driver.ping = Some(f.ns["d.next"].clone());
+    let p = Pool::new(f.defs.clone(), spec, handlers(&io));
+    io.spoke.store(true, Ordering::SeqCst);
+    let conns = served(move || [(); 4].map(|_| p.borrow(None).unwrap().conn().as_int().unwrap()));
+    assert_eq!(conns, [1, 11, 21, 2]);
 }
 
 #[test]
