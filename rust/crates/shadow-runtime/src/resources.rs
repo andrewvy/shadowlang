@@ -5,7 +5,8 @@
 //!
 //! A driver is Shadowlang code: `connect(origin, settings): Result<c, Text>` makes a
 //! connection value (a socket plus its session state), and optional `ping(c)` and `close(c)`
-//! check one before reuse and close it. The pool keeps those values. Driver code runs in a
+//! check one before reuse and close it. A ping says whether it still works, or gives it back as it
+//! is afterwards: `Bool`, or `Result<c, Text>`. The pool keeps those values. Driver code runs in a
 //! runtime of its own, with its own fuel and an effect handler of the connection (so the sockets
 //! it opens belong to that, not to the request that borrowed it) and only the grants the
 //! pool was given, such as `Net<tcp://db:5432>`. The app's fuel and grants are not touched.
@@ -203,9 +204,9 @@ impl Pool {
         };
         loop {
             let next = self.idle.lock().unwrap().pop();
-            let Some(Idle { link, since }) = next else { break };
+            let Some(Idle { mut link, since }) = next else { break };
             let fresh = since.elapsed() < Duration::from_millis(PING_AFTER_MS) && link.io.quiet();
-            if fresh || (Instant::now() < until && self.healthy(&link)) {
+            if fresh || (Instant::now() < until && self.healthy(&mut link)) {
                 return Ok(self.lend(link, permit));
             }
             self.close_link(link);
@@ -228,15 +229,19 @@ impl Pool {
 
     fn lend(self: &Arc<Self>, link: Link, permit: OwnedSemaphorePermit) -> Lease {
         self.lent.fetch_add(1, Ordering::SeqCst);
-        Lease { pool: self.clone(), link: Some(link), broken: false, _permit: Some(permit) }
+        Lease { pool: self.clone(), link: Some(link), broken: false, calling: false, _permit: Some(permit) }
     }
 
-    /// Whether the driver's `ping` says this connection still works (true with no ping).
-    fn healthy(&self, link: &Link) -> bool {
+    /// Whether the driver's `ping` says this connection still works (true with no ping). What the
+    /// ping read ahead is in the value that it gives back.
+    fn healthy(&self, link: &mut Link) -> bool {
         let Some(ping) = &self.spec.driver.ping else { return true };
         match self.run(&link.io, 1, Some(PING_WAIT), ping, vec![link.conn.clone()]) {
             Ok(Value::Bool(b)) => b,
-            Ok(Value::Ctor(c)) => c.c.as_ref() == "Ok",
+            Ok(Value::Ctor(c)) if c.c.as_ref() == "Ok" => {
+                link.conn = c.a.first().cloned().unwrap_or_default();
+                true
+            }
             _ => false,
         }
     }
@@ -281,6 +286,8 @@ pub struct Lease {
     pool: Arc<Pool>,
     link: Option<Link>,
     broken: bool,
+    /// A call on it has begun and not ended.
+    calling: bool,
     _permit: Option<OwnedSemaphorePermit>,
 }
 
@@ -309,7 +316,9 @@ impl Lease {
     /// work on them for longer than a call usually takes, `up_to` says how long.
     pub fn call_for(&mut self, n: usize, up_to: Option<Duration>, f: &str, mut args: Vec<Value>) -> Result<Value, Error> {
         args.insert(0, self.conn().clone());
+        self.calling = true;
         let r = self.pool.run(&self.link().io, n, up_to, f, args);
+        self.calling = false;
         if r.is_err() {
             self.broken = true;
         }
@@ -327,7 +336,13 @@ impl Drop for Lease {
     fn drop(&mut self) {
         let Some(link) = self.link.take() else { return };
         self.pool.lent.fetch_sub(1, Ordering::SeqCst);
-        if self.broken || self.pool.is_closing() {
+        if self.calling {
+            // The run was dropped while it waited, as in a branch of a `Task` that is stopped. What
+            // the other side still sends would answer the next question, so nothing more is asked
+            // here, not even to close: its sockets go with its handler.
+            drop(link);
+            self.pool.open.fetch_sub(1, Ordering::SeqCst);
+        } else if self.broken || self.pool.is_closing() {
             self.pool.close_link(link);
         } else {
             self.pool.idle.lock().unwrap().push(Idle { link, since: Instant::now() });

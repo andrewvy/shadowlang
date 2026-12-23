@@ -8,7 +8,7 @@
 //! Events are capabilities: each `on:click={Add}` is sent as a number that names a
 //! handler of a recent render, and the server looks the message up in its own table.
 //!
-//! The session here is plain data and synchronous; the server runs each step in an
+//! The session here is plain data and synchronous; the server (lives.rs) runs each step in an
 //! evaluation coroutine and starts and stops the subscriptions it asks for.
 
 use crate::wire::LiveSpec;
@@ -16,7 +16,7 @@ use serde_json::{Value as J, json};
 use shadow_runtime::eval::{Error, check_size, rt_error};
 use shadow_runtime::island::TAG;
 use shadow_runtime::value::{Value, stringify, utf16_len};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 /// A node as the browser builds it: text, or [tag, attributes, children].
@@ -276,8 +276,13 @@ fn diff_node(a: &LNode, b: &LNode, path: &[usize], ops: &mut Vec<Op>) {
     }
 }
 
-/// How many renders' events stay valid: a click on a page a few changes old still means what it showed.
+/// How many renders' events stay valid: a click on a page a few changes old still means what it showed. A browser that is
+/// that many behind gets no more until it has caught up.
 const KEEP_RENDERS: u64 = 16;
+/// The same for a browser that comes back, maybe more than once before the server hears of what was done there.
+const KEEP_BEFORE: usize = 64;
+/// The bytes of patches that are kept for a browser that comes back, or as many as the page has if that is more.
+const KEEP_PATCHES: usize = 16 * 1024;
 /// The longest text an event may carry (an input's value, a form's fields together).
 const MAX_EVENT_TEXT: usize = 32 * 1024;
 /// Sub.every waits at least this long between messages.
@@ -323,13 +328,29 @@ struct SubEntry {
     run: u64,
 }
 
-/// One browser's connection to a live view: its model, and the events of its recent renders.
+/// What a render hears, by the numbers that the page has for it.
+type Events = HashMap<usize, Bound>;
+
+/// What one browser has of a live view: its model, and the events of its recent renders.
 pub struct LiveSession {
     pub model: Value,
     pub spec: LiveSpec,
+    /// Goes to the browser with the first page. With it, it can come back when its connection was lost.
+    key: String,
+    /// Nobody is there to see it: the model goes on, and nothing is drawn.
+    pub unseen: bool,
     v: u64,
+    /// The newest render that the browser is known to have.
+    got: u64,
+    /// The browser is too far behind for another render. Once it isn't it gets all of the page (true), or what changed.
+    owes: Option<bool>,
     nodes: Vec<LNode>,
-    renders: HashMap<u64, HashMap<usize, Bound>>,
+    renders: BTreeMap<u64, Events>,
+    /// The renders that a browser may have shown when its connection was lost. The events that it made then still have to
+    /// come, and each of them makes another render.
+    before: BTreeMap<u64, Events>,
+    /// The last patches as they were sent, each from one render to the next. A lost connection may not have brought them.
+    patches: VecDeque<String>,
     /// The browser's count of the last event handled, sent back with each render.
     ack: i64,
     subs: indexmap::IndexMap<String, SubEntry>,
@@ -351,16 +372,26 @@ pub enum Step {
     Task(String, u64, Result<Value, Error>),
     /// Carry on with a new version's functions and the same model.
     Swap(LiveSpec),
+    /// The browser is back after its connection was lost, and shows this render.
+    Back(u64),
+    /// The browser has caught up, and can get what it wasn't sent.
+    More,
 }
 
 impl LiveSession {
-    pub fn new(spec: LiveSpec) -> LiveSession {
+    pub fn new(spec: LiveSpec, key: String) -> LiveSession {
         LiveSession {
             model: Value::Unit,
             spec,
+            key,
+            unseen: false,
             v: 0,
+            got: 0,
+            owes: None,
             nodes: vec![],
-            renders: HashMap::new(),
+            renders: BTreeMap::new(),
+            before: BTreeMap::new(),
+            patches: VecDeque::new(),
             ack: 0,
             subs: indexmap::IndexMap::new(),
             runs: 0,
@@ -391,15 +422,41 @@ impl LiveSession {
                 self.spec = spec;
                 self.show(io, false).and_then(|_| self.resubscribe(io))
             }
+            Step::Back(shown) => {
+                self.unseen = false;
+                // The first of the patches that it hasn't got, if all of those are still here.
+                let missed = self.v.checked_sub(shown).and_then(|n| self.patches.len().checked_sub(n as usize));
+                let newest = if missed.is_some() { self.v } else { shown };
+                self.before.append(&mut self.renders);
+                self.before.retain(|r, _| *r <= newest);
+                while self.before.len() > KEEP_BEFORE {
+                    self.before.pop_first();
+                }
+                self.got = self.got.max(shown.min(self.v));
+                // What it did meanwhile comes next, from the first event that isn't handled yet.
+                io.send(json!({ "t": "back", "ack": self.ack }).to_string());
+                for patch in missed.into_iter().flat_map(|n| self.patches.range(n..)) {
+                    io.send(patch.clone());
+                }
+                self.draw(io, missed.is_none())
+            }
+            Step::More if self.owes.is_some() => self.show(io, false),
+            Step::More => Ok(()),
         };
         if let Err(e) = r {
             io.send(json!({ "t": "error", "text": io.fail("live view", &e) }).to_string());
         }
     }
 
-    /// Stop every subscription (the connection is gone).
-    pub fn close(&mut self) -> Vec<String> {
-        self.subs.drain(..).map(|(k, _)| k).collect()
+    /// The number of the last render. 0: there is none yet, so there is nothing to come back to.
+    pub fn drawn(&self) -> u64 {
+        self.v
+    }
+
+    /// The browser has this render. Whether it waits for more.
+    pub fn has(&mut self, v: u64) -> bool {
+        self.got = self.got.max(v.min(self.v));
+        self.owes.is_some()
     }
 
     fn start(&mut self, io: &dyn LiveIo) -> Result<(), Error> {
@@ -464,8 +521,22 @@ impl LiveSession {
         Ok(())
     }
 
-    /// Render the model; send all of it, or only what changed since the last render.
+    /// Draws, if there is somebody to see it. A browser that is far behind would only fall further back: it gets the model as
+    /// it is once it has caught up.
     fn show(&mut self, io: &dyn LiveIo, full: bool) -> Result<(), Error> {
+        if self.unseen {
+            return Ok(());
+        }
+        if self.v >= self.got + KEEP_RENDERS {
+            self.owes = Some(full || self.owes == Some(true));
+            return Ok(());
+        }
+        self.draw(io, full)
+    }
+
+    /// Render the model; send all of it, or only what changed since the last render.
+    fn draw(&mut self, io: &dyn LiveIo, full: bool) -> Result<(), Error> {
+        let mut full = self.owes.take() == Some(true) || full;
         let h = io.apply(&self.spec.view, vec![self.model.clone()])?;
         if h.tag() != Some("html") {
             return Err(rt_error("runtime", "view did not return Html"));
@@ -479,10 +550,8 @@ impl LiveSession {
         self.v += 1;
         let v = self.v;
         self.renders.insert(v, handlers);
-        if v > KEEP_RENDERS {
-            self.renders.remove(&(v - KEEP_RENDERS));
-        }
-        let mut full = full;
+        let got = self.got;
+        self.renders.retain(|r, _| r + KEEP_RENDERS > got);
         let mut ops = Vec::new();
         if !full {
             diff_children(&self.nodes, &nodes, &[], &mut ops);
@@ -490,16 +559,28 @@ impl LiveSession {
         let page = nodes_json(&nodes);
         let ops_json = J::Array(ops.iter().map(Op::to_json).collect());
         // A patch bigger than the page is not worth it.
-        if !full && utf16_len(&stringify(&ops_json)) > utf16_len(&stringify(&page)) {
+        let size = if full { 0 } else { utf16_len(&stringify(&page)) };
+        if !full && utf16_len(&stringify(&ops_json)) > size {
             full = true;
         }
         self.nodes = nodes;
-        let msg = if full {
+        let msg = if from == 0 {
+            json!({ "t": "full", "v": v, "ack": self.ack, "k": self.key, "c": page })
+        } else if full {
             json!({ "t": "full", "v": v, "ack": self.ack, "c": page })
         } else {
             json!({ "t": "patch", "from": from, "v": v, "ack": self.ack, "ops": ops_json })
         };
-        io.send(stringify(&msg));
+        let msg = stringify(&msg);
+        if full {
+            self.patches.clear();
+        } else {
+            self.patches.push_back(msg.clone());
+            while self.patches.len() > KEEP_RENDERS as usize || self.patches.iter().map(String::len).sum::<usize>() > size.max(KEEP_PATCHES) {
+                self.patches.pop_front();
+            }
+        }
+        io.send(msg);
         Ok(())
     }
 
@@ -535,9 +616,14 @@ impl LiveSession {
             self.ack = f as i64;
         }
         let as_index = |x: &serde_json::Number| x.as_f64().filter(|f| f.fract() == 0.0 && *f >= 0.0).map(|f| f as u64);
+        let from = as_index(v).unwrap_or(0);
         // Too old to trust: send the page as it is now.
-        let Some(table) = as_index(v).and_then(|v| self.renders.get(&v)) else { return self.show(io, true) };
-        let Some(b) = as_index(id).and_then(|i| table.get(&(i as usize))).cloned() else { return Ok(()) };
+        let Some(table) = self.renders.get(&from).or_else(|| self.before.get(&from)) else { return self.show(io, true) };
+        let b = as_index(id).and_then(|i| table.get(&(i as usize))).cloned();
+        if !self.before.contains_key(&from) {
+            self.before.clear();
+        }
+        let Some(b) = b else { return Ok(()) };
         let kind = b.h.field("k").and_then(|k| k.as_str()).unwrap_or_default().to_string();
         let mut msg = match kind.as_str() {
             "msg" => b.h.field("v").cloned().unwrap_or_default(),
@@ -649,7 +735,7 @@ mod tests {
         };
         let model = |s: &LiveSession| s.model.as_str().unwrap().to_string();
         let answer = |t: &str| Ok(Value::text(t));
-        let mut s = LiveSession::new(spec(Some("subs 1")));
+        let mut s = LiveSession::new(spec(Some("subs 1")), "key".into());
         s.run(&Named, Step::Start);
         let (key, first) = started(&mut s);
 
@@ -671,6 +757,94 @@ mod tests {
         // A version that follows nothing stops what the one before followed.
         s.run(&Named, Step::Swap(spec(None)));
         assert!(matches!(&s.changes[..], [SubChange::Stop { key: k }] if *k == key));
+    }
+
+    /// A button, and how often it was pressed. What goes to the browser is kept.
+    #[derive(Default)]
+    struct Pressed(std::cell::RefCell<Vec<J>>);
+
+    impl LiveIo for Pressed {
+        fn apply(&self, f: &Value, args: Vec<Value>) -> Result<Value, Error> {
+            Ok(match f.as_str().unwrap() {
+                "init" => Value::text(""),
+                "update" => Value::text(format!("{}{}", args[0].as_str().unwrap(), args[1].as_str().unwrap())),
+                _ => {
+                    let msg = Value::obj([("k", Value::text("msg")), ("v", Value::text("+"))].into_iter().collect());
+                    let on = Value::list(vec![Value::list(vec![Value::text("click"), msg])]);
+                    let label = Value::text(format!("pressed {}", args[0].as_str().unwrap()));
+                    let button = [("e", Value::text("button")), ("on", on), ("c", Value::list(vec![label]))];
+                    Value::obj([("$", Value::text("html")), ("n", Value::obj(button.into_iter().collect()))].into_iter().collect())
+                }
+            })
+        }
+        fn send(&self, text: String) {
+            self.0.borrow_mut().push(serde_json::from_str(&text).unwrap());
+        }
+        fn fail(&self, wher: &str, e: &Error) -> String {
+            panic!("{wher}: {}", e.text)
+        }
+        fn form(&self, _: serde_json::Map<String, J>, _: &Value) -> Result<Result<Value, String>, Error> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_browser_comes_back_to_the_render_that_it_shows() {
+        let spec = LiveSpec { title: String::new(), init: Value::text("init"), update: Value::text("update"), view: Value::text("view"), subs: None };
+        let mut s = LiveSession::new(spec, "key".into());
+        let io = Pressed::default();
+        let press = |s: &mut LiveSession, v: u64, n: u64| s.run(&io, Step::Receive(json!({ "t": "ev", "v": v, "id": 0, "n": n }).to_string()));
+        let said = || std::mem::take(&mut *io.0.borrow_mut());
+        s.run(&io, Step::Start);
+        let page = |text: &str| json!([["button", [["live-on", "click:0"]], [text]]]);
+        assert_eq!(said(), [json!({ "t": "full", "v": 1, "ack": 0, "k": "key", "c": page("pressed ") })]);
+
+        // Pressed many times in a stall, on the page that was there before it. It gets no more until it has some of that.
+        let patch = |from: u64, ack: u64, text: &str| json!({ "t": "patch", "from": from, "v": from + 1, "ack": ack, "ops": [["t", [0, 0], text]] });
+        for n in 1..=20 {
+            press(&mut s, 1, n);
+        }
+        assert_eq!(said().last().unwrap(), &patch(15, 15, "pressed +++++++++++++++"));
+        assert!(s.has(4));
+        s.run(&io, Step::More);
+        assert_eq!(said(), [patch(16, 20, "pressed ++++++++++++++++++++")]);
+        assert!(!s.has(16));
+
+        // Nothing is drawn while nobody is there, and nothing is lost.
+        s.unseen = true;
+        s.dispatch(&io, Value::text("a")).unwrap();
+        assert_eq!(said(), [J::Null; 0]);
+        s.run(&io, Step::Back(17));
+        let text = "pressed ++++++++++++++++++++a";
+        assert_eq!(said(), [json!({ "t": "back", "ack": 20 }), patch(17, 20, text)]);
+
+        // Patches that a browser didn't get are sent again as they were. It can press on what those show, too.
+        s.unseen = true;
+        s.run(&io, Step::Back(16));
+        let nothing = json!({ "t": "patch", "from": 18, "v": 19, "ack": 20, "ops": [] });
+        assert_eq!(said(), [json!({ "t": "back", "ack": 20 }), patch(16, 20, &text[..28]), patch(17, 20, text), nothing]);
+        assert!(s.before.contains_key(&18));
+
+        // A browser that shows an older render gets the page whole. What it did on that one still counts, also after more
+        // renders than are kept, and after another connection was lost.
+        s.unseen = true;
+        s.run(&io, Step::Back(2));
+        assert_eq!(said(), [json!({ "t": "back", "ack": 20 }), json!({ "t": "full", "v": 20, "ack": 20, "c": page(text) })]);
+        s.unseen = true;
+        s.run(&io, Step::Back(2));
+        for n in 21..=60 {
+            press(&mut s, 2, n);
+        }
+        assert_eq!(s.model.as_str().unwrap().len(), 61);
+        // Not on one that it can't have shown. It is sent the page whole, once it has caught up.
+        press(&mut s, 20, 61);
+        assert_eq!((s.model.as_str().unwrap().len(), s.v), (61, 33));
+        assert!(s.has(33));
+        said();
+        s.run(&io, Step::More);
+        assert_eq!(said(), [json!({ "t": "full", "v": 34, "ack": 61, "c": page(&format!("{text}{}", "+".repeat(40))) })]);
+        press(&mut s, 34, 62);
+        assert_eq!((s.model.as_str().unwrap().len(), s.before.len()), (62, 0));
     }
 
     #[test]

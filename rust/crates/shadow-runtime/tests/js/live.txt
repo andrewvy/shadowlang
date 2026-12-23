@@ -1229,6 +1229,7 @@ asks POST /none live application/x-www-form-urlencoded
 
 ## accents: open /app
 asks socket http-status.localhost/app
+waits 60000
 at /app
 focus none
 
@@ -1410,9 +1411,11 @@ focus deny
 
 ## app: open /app
 asks socket /app
+waits 60000
 at /app
 
 ## app: all of it
+waits 60000
 -   <p>
 -    old
 +   hi
@@ -1454,10 +1457,12 @@ focus i
 +   <input id="i" value="a" live-on="input:3 keydown:4 focus:5"> = "abc"
 
 ## app: a value the server hadn't heard about
+waits 60000
 -   <input id="i" value="a" live-on="input:3 keydown:4 focus:5"> = "abc"
 +   <input id="i" value="server" live-on="input:3 keydown:4 focus:5"> = "abc"
 
 ## app: a value after it had
+waits 60000
 -   hi
 -   <input id="i" value="server" live-on="input:3 keydown:4 focus:5"> = "abc"
 -   <p id="p">
@@ -1479,17 +1484,18 @@ focus c
 +   <input type="checkbox" id="c" checked="" live-on="change:11"> = false
 
 ## app: write
-asks sent {"t":"ev","v":3,"id":12,"n":11,"x":"textxyz"}
+asks sent {"t":"ev","v":3,"id":12,"n":9,"x":"textxyz"}
 waits 60, 60, 60
 focus ta
 -   <textarea id="ta" live-on="input:12" live-debounce="60"> = "text"
 +   <textarea id="ta" live-on="input:12" live-debounce="60"> = "textxyz"
 
 ## app: link
-asks sent {"t":"ev","v":3,"id":13,"n":12}
+asks sent {"t":"ev","v":3,"id":13,"n":10}
 focus a
 
 ## app: children
+waits 60000
 -   ho
 +   <h1>
 +    title
@@ -1504,6 +1510,7 @@ focus a
 +     new
 
 ## app: text
+waits 60000
 -   <textarea id="ta" live-on="input:12" live-debounce="60"> = "textxyz"
 -    text
 +   <textarea id="ta" live-on="input:12" live-debounce="60"> = "from the server"
@@ -1511,11 +1518,14 @@ focus a
 
 ## app: a patch for another version
 asks sent {"t":"resync"}
+waits 60000
 
 ## app: a patch that doesn't fit
 asks sent {"t":"resync"}
+waits 60000
 
 ## app: all of it again
+waits 60000
 focus none
 -   <h1>
 -    title
@@ -1547,19 +1557,249 @@ focus none
 +   x
 
 ## app: an error
+waits 60000
 +  <p class="live-error" live-note="" role="alert">
 +   oh no
 
 ## app: hang up
 asks socket /app
-waits 500
--  <p class="live-error" live-note="" role="alert">
--   oh no
-+  <p class="live-error" live-note="" role="alert" hidden="">
+waits 500, 60000
+-  <main live-app="">
++  <main live-app="" live-offline="">
 
 ## app: reload
 asks socket /app
--  <p class="live-error" live-note="" role="alert" hidden="">
+waits 60000
+-  <p class="live-error" live-note="" role="alert">
+-   oh no
+-  <main live-app="" live-offline="">
 -   x
++  <main live-app="">
 +   <p>
 +    old
+
+## lost: open /order-page
+asks socket /order-page
+waits 60000
+at /order-page
+
+## lost: type before the view is there
+focus <input name="name" value="">
+-    <input name="name" value=""> = ""
++    <input name="name" value=""> = "ad"
+
+## lost: the view is there
+asks sent {"t":"ev","v":1,"id":1,"n":1,"x":"ad"}
+waits 60000
+focus <input name="name" value="" live-on="input:1">
+-    <input name="name" value=""> = "ad"
+-   <textarea name="why"> = ""
+-   <select name="size"> = "S"
++    <input name="name" value="" live-on="input:1"> = "ad"
++   <textarea name="why" live-on="change:2"> = ""
++   <select name="size" live-on="change:3"> = "S"
+-    <input type="checkbox" id="gift"> = false
++    <input type="checkbox" id="gift" live-on="click:4"> = false
+-   <input type="radio" name="color" id="red" value="red"> = "red"
+-   <input type="radio" name="color" id="blue" value="blue"> = "blue"
++   <input type="radio" name="color" id="red" value="red" live-on="change:5"> = "red"
++   <input type="radio" name="color" id="blue" value="blue" live-on="change:6"> = "blue"
+-   <button id="ok">
++   <button id="ok" live-on="click:7">
+
+## lost: it heard that
+waits 60000
+focus <input name="name" value="ad" live-on="input:1">
+-    <input name="name" value="" live-on="input:1"> = "ad"
++    <input name="name" value="ad" live-on="input:1"> = "ad"
+
+## lost: open something
+focus more
+-   <details>
++   <details open="">
+
+## lost: pick
+asks sent {"t":"ev","v":2,"id":3,"n":4,"x":"M"}
+asks sent {"t":"ev","v":2,"id":4,"n":2}
+asks sent {"t":"ev","v":2,"id":6,"n":3,"x":"true"}
+focus blue
+-   <select name="size" live-on="change:3"> = "S"
++   <select name="size" live-on="change:3"> = "M"
+-    <input type="checkbox" id="gift" live-on="click:4"> = false
++    <input type="checkbox" id="gift" live-on="click:4"> = true
+
+## lost: type in a row
+focus <input name="row">
+-     <input name="row"> = ""
++     <input name="row"> = "ro"
+
+## lost: the rows move
+waits 60000
+-    <li key="1">
++    <li key="3">
++    <li key="1">
++     <input name="row"> = ""
+
+## lost: all of it, the same view
+waits 60000
+-    Order
++    Order now
+-    <option>
++    <option selected="">
+-    <input type="checkbox" id="gift" live-on="click:4"> = true
++    <input type="checkbox" id="gift" live-on="click:4" checked=""> = true
+-   <input type="radio" name="color" id="blue" value="blue" live-on="change:6"> = "blue"
++   <input type="radio" name="color" id="blue" value="blue" live-on="change:6" checked=""> = "blue"
++    <li key="4">
++     <input name="row"> = ""
+-    <li key="1">
+-     <input name="row"> = ""
+
+## lost: type a moment before it is gone
+asks sent {"t":"ev","v":4,"id":1,"n":5,"x":"ada"}
+focus <input name="name" value="ad" live-on="input:1">
+-    <input name="name" value="ad" live-on="input:1"> = "ad"
++    <input name="name" value="ad" live-on="input:1"> = "ada"
+
+## lost: hang up
+asks sent {"t":"back","k":"one","v":4}
+asks socket /order-page?live-back=1
+waits 500, 60000
+-  <main live-app="">
++  <main live-app="" live-offline="">
+
+## lost: type meanwhile
+-    <input name="name" value="ad" live-on="input:1"> = "ada"
++    <input name="name" value="ad" live-on="input:1"> = "ada l"
+
+## lost: press meanwhile
+focus ok
+
+## lost: write meanwhile
+-   <textarea name="why" live-on="change:2"> = ""
++   <textarea name="why" live-on="change:2"> = "why"
+
+## lost: it is back, and has heard the first letter
+asks sent {"t":"ev","v":4,"id":1,"n":7,"x":"ada l"}
+asks sent {"t":"ev","v":4,"id":2,"n":10,"x":"why"}
+asks sent {"t":"ev","v":4,"id":7,"n":11}
+asks sent {"t":"ev","v":4,"id":7,"n":8}
+asks sent {"t":"ev","v":4,"id":7,"n":9}
+waits 60000
+-  <main live-app="" live-offline="">
++  <main live-app="">
+
+## lost: what came meanwhile
+waits 60000
+-    Order now
++    Order again
+-    <input name="name" value="ad" live-on="input:1"> = "ada l"
++    <input name="name" value="ada" live-on="input:1"> = "ada l"
+
+## lost: and what it makes of the rest
+waits 60000
+-    Order again
++    Ordered
+-    <input name="name" value="ada" live-on="input:1"> = "ada l"
++    <input name="name" value="ada l" live-on="input:1"> = "ada l"
+
+## lost: no sign of life
+asks goodbye 4000
+asks sent {"t":"back","k":"one","v":6}
+asks socket /order-page?live-back=1
+waits 500, 60000
+-  <main live-app="">
++  <main live-app="" live-offline="">
+
+## lost: type
+focus <input name="name" value="ada l" live-on="input:1">
+-    <input name="name" value="ada l" live-on="input:1"> = "ada l"
++    <input name="name" value="ada l" live-on="input:1"> = "ada lo"
+
+## lost: it is another view now
+asks sent {"t":"ev","v":1,"id":21,"n":13,"x":"ada lo"}
+asks sent {"t":"ev","v":1,"id":22,"n":14,"x":"why"}
+asks sent {"t":"ev","v":1,"id":23,"n":15,"x":"M"}
+asks sent {"t":"ev","v":1,"id":24,"n":16}
+asks sent {"t":"ev","v":1,"id":26,"n":17,"x":"true"}
+waits 60000
+focus <input name="name" value="" live-on="input:21">
+-  <main live-app="" live-offline="">
++  <main live-app="">
+-    Ordered
++    Order
+-    <input name="name" value="ada l" live-on="input:1"> = "ada lo"
+-   <textarea name="why" live-on="change:2"> = "why"
+-   <select name="size" live-on="change:3"> = "M"
++    <input name="name" value="" live-on="input:21"> = "ada lo"
++   <textarea name="why" live-on="change:22"> = "why"
++   <select name="size" live-on="change:23"> = "M"
+-    <option selected="">
++    <option>
+-    <input type="checkbox" id="gift" live-on="click:4" checked=""> = true
++    <input type="checkbox" id="gift" live-on="click:24"> = true
+-   <input type="radio" name="color" id="red" value="red" live-on="change:5"> = "red"
+-   <input type="radio" name="color" id="blue" value="blue" live-on="change:6" checked=""> = "blue"
++   <input type="radio" name="color" id="red" value="red" live-on="change:25" checked=""> = "red"
++   <input type="radio" name="color" id="blue" value="blue" live-on="change:26"> = "blue"
+-    <li key="4">
+-     <input name="row"> = ""
+-    <li key="3">
+-     <input name="row"> = ""
+-   <button id="ok" live-on="click:7">
++    <li key="5">
++     <input name="row"> = ""
++   <button id="ok" live-on="click:27">
+
+## lost: it heard that
+waits 60000
+focus <input name="name" value="ada lo" live-on="input:21">
+-    <input name="name" value="" live-on="input:21"> = "ada lo"
++    <input name="name" value="ada lo" live-on="input:21"> = "ada lo"
+
+## lost: hang up
+asks sent {"t":"back","k":"two","v":2}
+asks socket /order-page?live-back=1
+waits 500, 60000
+-  <main live-app="">
++  <main live-app="" live-offline="">
+
+## lost: a view that asks something else
+waits 60000
+focus none
+-  <main live-app="" live-offline="">
++  <main live-app="">
+-    Order
+-   <svg viewBox="0 0 10 10" width="20">
+-    <circle r="4">
+-   <label>
+-    Name
+-    <input name="name" value="ada lo" live-on="input:21"> = "ada lo"
+-   <textarea name="why" live-on="change:22"> = "why"
+-   <select name="size" live-on="change:23"> = "M"
+-    <option>
+-     S
+-    <option>
+-     M
+-    <option>
+-     L
++    Hello
+-    <input type="checkbox" id="gift" live-on="click:24"> = true
+-    Gift
+-   <input type="radio" name="color" id="red" value="red" live-on="change:25" checked=""> = "red"
+-   <input type="radio" name="color" id="blue" value="blue" live-on="change:26"> = "blue"
+-   <details open="">
+-    <summary id="more">
+-     More
+-    text
+-   <ul>
+-    <li key="2">
+-     <input name="row"> = "ro"
+-    <li key="5">
+-     <input name="row"> = ""
+-   <button id="ok" live-on="click:27">
+-    Order
++    Your name
++    <input name="name" value="" live-on="input:1"> = ""
++   <textarea name="why" live-on="input:2"> = ""
++   <textarea name="why" live-on="input:3"> = ""
