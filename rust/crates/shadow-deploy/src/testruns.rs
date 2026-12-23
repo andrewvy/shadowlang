@@ -38,6 +38,10 @@ impl TestTime {
     pub fn of(ms: i64) -> TestTime {
         TestTime { ms, until: now_ms() + ms }
     }
+
+    pub(crate) fn is_over(&self) -> bool {
+        now_ms() > self.until
+    }
 }
 
 /// A test: its name and its hash.
@@ -88,7 +92,7 @@ pub(crate) async fn run_new(defs: &Arc<FrozenDefs>, tests: Vec<(Test, Option<Tes
         results.push(match kept {
             Some(r) => r,
             None => {
-                let late = time.filter(|t| now_ms() > t.until);
+                let late = time.filter(TestTime::is_over);
                 let error = match late {
                     Some(t) => Some(format!("out of time: tests may take {} ms in all here", t.ms)),
                     None => run(defs.clone(), hash.clone()).await.err(),
