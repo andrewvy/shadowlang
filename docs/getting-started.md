@@ -797,7 +797,7 @@ Every lint has a level: `allow` (off), `warn`, or `deny` (the patch is rejected)
 | Group | Default | What it catches |
 |---|---|---|
 | `correctness` | deny | code that is almost certainly wrong, such as `a.day == a.day` (`eq_op`) |
-| `suspicious` | warn | unused parameters, bindings and effects, unreachable match arms, statements with no effect, `if` with two equal branches |
+| `suspicious` | warn | unused parameters, bindings and effects, unreachable match arms, statements with no effect, `if` with two equal branches, a whole table read for some of its rows |
 | `style` | warn | names in the wrong case, `let x = e; x`, `fn(n: Int) => f(n)` where `f` would do |
 | `complexity` | warn | `ok == true`, `if c { true } else { false }` |
 | `pedantic` | allow | stricter rules you turn on yourself, such as `shadowed_name` |
@@ -1230,6 +1230,30 @@ Table operations use the `Db` effect, so the same grants apply. `Table.get`, `pu
 
 - `Table.insert` only creates. If two requests insert the same key at the same moment, exactly one gets `true`.
 - `Table.update` and `Table.swap` only write if the row is still what they read, so concurrent updates never lose a write. A counter bumped by 20 requests at once ends at 20.
+
+**Some of the rows.** `todos.open` loads the whole table and keeps some of it. That is fine for a few hundred rows. For more, have the database look: with the library `shadowlang/db` you write a query, and only the rows that it finds are loaded.
+
+```sh
+shadow lib add shadowlang/db
+```
+
+```shadow
+type Search = { q: Option<Text> }
+
+/// The first twenty open todos with this in the title, by title.
+fn todos.search(search: Query<Search>): List<Todo> / {Db} {
+  db.from(todos)
+    |> db.where(db.eq(.done, false))
+    |> db.where(db.contains(.title, Option.withDefault(search.value.q, "")))
+    |> db.orderBy(db.asc(.title))
+    |> db.limit(20)
+    |> db.all
+}
+```
+
+`.title` names a field of the row, and the checker knows its type, so `db.eq(.done, "no")` is an error. Several `db.where` must all hold; `db.or` and `db.not` make other conditions. In place of `db.all`, `db.first` gives one row or `None`, `db.count` how many there are, and `db.page` a page and where the next one starts. `shadow doc db` has the rest. For a row whose key you know, `Table.get` is quicker still.
+
+Once the library is there, `shadow edit` warns about code that loads a whole table to use some of its rows (`whole_table`, section 8).
 
 **Several rows at once.** Those change one row each. When what you write depends on other rows, or several changes belong together, put it all in one **transaction** ([`examples/tutorial/17-transactions.shd`](../examples/tutorial/17-transactions.shd)):
 

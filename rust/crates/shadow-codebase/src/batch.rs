@@ -307,7 +307,8 @@ impl Batch {
             Type::Fn { eff, .. } => Some(eff.clone()),
             _ => None,
         };
-        let lints = LintEnv { effects_of: &effects_of, source: cx.source, performed: Some(&r.performed), never: &r.never, names: &env };
+        let lints =
+            LintEnv { effects_of: &effects_of, source: cx.source, performed: Some(&r.performed), never: &r.never, names: &env, queries: cx.base.queries() };
         let mut found = lint_term(n, &p.d, p.test, &lints);
         found.extend(lint_recursion(n, &r.def, None, &lints));
         (holes, found)
