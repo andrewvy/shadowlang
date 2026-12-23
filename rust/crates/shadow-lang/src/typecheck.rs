@@ -11,8 +11,9 @@
 use crate::column::ColumnType;
 use crate::core::{
     DerivedDict, FieldTypes, answers_json, builtin, builtin_typedef, calls_origin, covers, eff_head, eff_param, eff_param_index, effect_info, effect_of_op,
-    effect_params, erase_effect_args, flat_bounds, gives_itself, is_eff_param, is_local_eff, later_args, left_out_of, local_eff, map_children, map_type,
-    order_before, parse_local_eff, plain_dict, plain_encode, signal_type, subst_params, table_effects, table_of, tables, walk_type, wrappable_ops,
+    effect_params, erase_effect_args, flat_bounds, gives_itself, is_eff_param, is_local_eff, is_pair, later_args, left_out_of, local_eff, map_children,
+    map_type, order_before, parse_local_eff, plain_dict, plain_encode, same_type, signal_type, subst_params, table_effects, table_of, tables, walk_type,
+    wrappable_ops,
 };
 use crate::cover;
 use crate::flows::{facts_in, may_store_flows, worth_storing};
@@ -1892,7 +1893,7 @@ impl<'e> Checker<'e> {
         match (&*a, &*b) {
             (Type::List { a: x }, Type::List { a: y }) | (Type::Option { a: x }, Type::Option { a: y }) => return self.unify(x, y, pol),
             (Type::Named { h: ha, args: aa }, Type::Named { h: hb, args: ba }) => {
-                if ha != hb {
+                if !same_type(ha, hb) {
                     return Err(CErr::Mismatch);
                 }
                 // Type arguments are invariant; Html and Attribute only produce their messages, so theirs are covariant.
@@ -3727,7 +3728,7 @@ impl<'e> Checker<'e> {
 
     /// A type that comes with a library keeps the `Eq`, `Order` and `Hash` it has there, or has
     /// none: the library's own code can't use one written here, and may get one later. It keeps a
-    /// built-in `Encode` and `Decode` too.
+    /// built-in `Encode` and `Decode` too. So does the language's `Pair`, whoever declares it.
     fn check_impl(&mut self, d: &TermDef) -> CR<()> {
         if let Some(im) = d.impl_.as_ref().filter(|im| im.trait_ == "Column")
             && let Type::Fn { ret, .. } = &d.sig
@@ -3743,9 +3744,11 @@ impl<'e> Checker<'e> {
         let Type::Fn { ret, .. } = &d.sig else { return Ok(()) };
         let Type::Named { args: Some(args), .. } = &**ret else { return Ok(()) };
         let Some(head @ Type::Named { h, .. }) = args.first() else { return Ok(()) };
-        if !self.env.in_library(h) {
-            return Ok(());
-        }
+        let (whose, label) = match self.env.in_library(h) {
+            true => ("a library", "a library's type"),
+            false if is_pair(h) => ("the language", "a type of the language"),
+            false => return Ok(()),
+        };
         let w = Want { items: vec![], at: self.at.clone(), via: String::new(), around: None };
         let built_in = self.check_derivable(&im.trait_, h, &mut HashSet::new(), &w).is_ok();
         if !built_in && !only_from_its_library(&im.trait_) {
@@ -3755,7 +3758,7 @@ impl<'e> Checker<'e> {
         let (what, note) = if built_in {
             (
                 format!("{} already has {}", tick(&name), tick(&tn)),
-                format!("{} comes with a library, whose code uses the built-in {} for it", tick(&name), tick(&tn)),
+                format!("{} comes with {whose}, whose code uses the built-in {} for it", tick(&name), tick(&tn)),
             )
         } else {
             (
@@ -3766,7 +3769,7 @@ impl<'e> Checker<'e> {
         Err(self.fail(
             "S0323",
             what,
-            DiagParts { span: d.spans.as_ref().map(|s| s.name), ..Default::default() }.label("a library's type").note(note).help(vec![Help::msg(format!(
+            DiagParts { span: d.spans.as_ref().map(|s| s.name), ..Default::default() }.label(label).note(note).help(vec![Help::msg(format!(
                 "name the impl, as in {}, and pass it with `using`, or wrap the type in one of your own",
                 tick(&format!("impl mine: {tn}<{}>", self.show(head)))
             ))]),

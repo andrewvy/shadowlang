@@ -8,7 +8,7 @@
 
 use crate::core::{
     builtin, builtin_ctor, builtin_typedef, eff_param, eff_param_index, effect_info, effect_params, is_builtin_type, is_builtin_typedef, is_eff_param,
-    local_eff, normalize_origin, rules_as_term, subst_params, table_of, tables, versioned_builtin, wrappable_ops, written_as_json,
+    local_eff, normalize_origin, rules_as_term, subst_params, table_of, tables, typedef_key, versioned_builtin, wrappable_ops, written_as_json,
 };
 use crate::kept::{Kept, unkept, why_not_sent};
 use crate::parser::{LABEL_OR_ATTRIBUTE, parse_type};
@@ -23,7 +23,7 @@ use shadow_core::hash::utf16_cmp;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
-use unknown::{Called, unknown_type};
+use unknown::{Called, unknown_record, unknown_type};
 
 mod unknown;
 
@@ -266,15 +266,22 @@ fn sort_by_name<T>(v: &mut [(String, T)]) {
 
 /// What `builtin.Result` names: `Result`, also where the program has a `Result` of its own.
 fn builtin_named(name: &str) -> Option<&str> {
-    name.strip_prefix("builtin.").filter(|b| *b == "Never" || is_builtin_type(b) || is_builtin_typedef(b))
+    name.strip_prefix("builtin.").filter(|b| *b == "Never" || is_builtin_type(b) || builtin_key(b, true).is_some())
+}
+
+/// The key of the language's own type, trait or effect `name`. `said`: `builtin.` stands before it.
+/// That is how code shows a type which it was stored with and which has another name by now.
+fn builtin_key(name: &str, said: bool) -> Option<&str> {
+    typedef_key(name).or_else(|| (said && is_builtin_typedef(name)).then_some(name))
 }
 
 /// The type, trait or effect that a name stands for: its hash, or a builtin's name.
 pub fn type_named(ctx: &dyn NameCtx, name: &str) -> Option<String> {
-    match builtin_named(name) {
-        Some(b) => is_builtin_typedef(b).then(|| b.to_string()),
-        None => ctx.type_(name).or_else(|| is_builtin_typedef(name).then(|| name.to_string())),
-    }
+    let key = match builtin_named(name) {
+        Some(b) => builtin_key(b, true),
+        None => return ctx.type_(name).or_else(|| builtin_key(name, false).map(str::to_string)),
+    };
+    key.map(str::to_string)
 }
 
 /// A trait's declaration by key: a user trait's hash or a builtin name.
@@ -518,7 +525,7 @@ pub fn resolve_type(st: &SType, ctx: &dyn NameCtx, self_ty: SelfTy, params: &[St
     if !builtin && let Some(e) = ambiguous_err(ctx, name, pos) {
         return Err(e);
     }
-    let h = own().or_else(|| builtin_typedef(name).map(|_| name.to_string()));
+    let h = own().or_else(|| builtin_key(name, builtin).map(str::to_string));
     if let Some(h) = &h {
         if effect_def_of(ctx, h).is_some() {
             return Err(err(
@@ -1986,24 +1993,8 @@ impl<'a> Resolver<'a> {
                 // A builtin record anyone may build (Passkey, CookieOptions), unless a type of the program has its name.
                 let may_build = |h: &String| builtin_typedef(h).is_none_or(|td| td.record.is_some() && td.opaque.is_none() && !td.trait_ && !td.effect);
                 let Some(h) = type_named(self.ctx, type_name).filter(may_build) else {
-                    let cands: Vec<String> = self.ctx.all_names().into_iter().filter(|n| self.ctx.type_(n).is_some()).collect();
-                    let s = suggest(type_name, &cands);
                     let span = Span::new(e.pos, Pos::new(e.pos.line, e.pos.col + jlen(type_name)));
-                    return Err(err(
-                        "resolve",
-                        format!("unknown record type `{type_name}`"),
-                        Some(e.pos),
-                        detail(&[("name", json!(type_name)), ("suggestions", json!(s))]),
-                        DiagParts::default().id("S0202").span(span).label("not found on this branch").help(if s.is_empty() {
-                            vec![]
-                        } else {
-                            vec![Help::fix(
-                                format!("a type with a similar name exists: `{}`", s[0]),
-                                vec![Edit { span, text: s[0].clone() }],
-                                Applicability::Maybe,
-                            )]
-                        }),
-                    ));
+                    return Err(unknown_record(self.ctx, type_name, span));
                 };
                 if let Some(b) = base {
                     return self.record_update(e, type_name, fields, b, &h, scope, short);

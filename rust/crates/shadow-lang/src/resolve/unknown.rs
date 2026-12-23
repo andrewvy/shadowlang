@@ -239,6 +239,26 @@ fn a_value_of(name: &str, t: &TypeDef, path: &SExpr, called: Option<Called>) -> 
     }
 }
 
+/// The error for a value of a record type that nothing here has. `span` is where its name stands.
+pub(super) fn unknown_record(ctx: &dyn NameCtx, name: &str, span: Span) -> Box<ShadowError> {
+    let is_record = |n: &str| declared(ctx, n).is_some_and(|t| t.record.is_some());
+    let (help, close) = match names::type_(name) {
+        Some(Here::Named(n)) if is_record(n) => (Some(rename(format!("it is called `{n}` here"), span, n)), vec![n.to_string()]),
+        _ => {
+            let types: Vec<String> = ctx.all_names().into_iter().filter(|n| ctx.type_(n).is_some()).collect();
+            let close = suggest(name, &types);
+            (close.first().map(|n| rename(format!("a type with a similar name exists: `{n}`"), span, n)), close)
+        }
+    };
+    err(
+        "resolve",
+        format!("unknown record type `{name}`"),
+        Some(span.start),
+        detail(&[("name", json!(name)), ("suggestions", json!(close))]),
+        DiagParts::default().id("S0202").span(span).label("not found on this branch").help(help.into_iter().collect()),
+    )
+}
+
 /// The error for a type that nothing here has. `args` is how many types it was given, and `span`
 /// is where its name stands.
 pub(super) fn unknown_type(ctx: &dyn NameCtx, name: &str, args: usize, span: Span) -> Option<Box<ShadowError>> {

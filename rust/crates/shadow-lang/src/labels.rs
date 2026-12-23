@@ -29,7 +29,7 @@
 
 use crate::core::{
     FieldTypes, PUBLIC, PUBLIC_EFFECTS, builtin, builtin_typedef, by_hash, eff_base, eff_index, effect_info, flat_bounds, is_eff_param, is_local_eff,
-    parse_local_eff, seen_args, subst_params, walk_expr, walk_term_types, walk_type,
+    parse_local_eff, seen_args, subst_params, typedef_name, walk_expr, walk_term_types, walk_type, written_typedef,
 };
 use crate::kept;
 use crate::reach::{self, def_of, name_of};
@@ -3609,7 +3609,7 @@ fn parts_of(t: &Type) -> (BTreeSet<String>, bool) {
             Type::Unit | Type::Never | Type::Fn { .. } => {}
             Type::Named { h, args } => {
                 let args = args.as_deref().unwrap_or(&[]);
-                match builtin_typedef(h) {
+                match typedef_name(h).and_then(written_typedef) {
                     Some(td) if td.record.is_some() || td.variants.is_some() => {
                         let parts = td.record.iter().flatten().map(|(_, t)| t).chain(td.variants.iter().flatten().flat_map(|(_, ts)| ts));
                         parts.for_each(|t| go(&subst_params(t, args), params, data));

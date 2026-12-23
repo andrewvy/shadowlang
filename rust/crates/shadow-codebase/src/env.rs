@@ -6,7 +6,7 @@ use indexmap::{IndexMap, IndexSet};
 use shadow_core::ast::{Def, Expr, ExprKind, Param, TermDef, Type, TypeDef, plain_name};
 use shadow_core::error::Span;
 use shadow_core::short_hash;
-use shadow_lang::core::{function_names, is_builtin_typedef, library_table, map_expr, plain_encode, table_of, written_builtin};
+use shadow_lang::core::{function_names, is_builtin_typedef, library_table, map_expr, plain_encode, table_of, typedef_key, written_builtin};
 use shadow_lang::print::{Names, print_sig, print_type};
 use shadow_lang::resolve::NameCtx;
 use shadow_lang::typecheck::{Named, TResult, TypeEnv, dictionary};
@@ -71,6 +71,12 @@ impl<'a> NsNames<'a> {
         }
         for (h, n) in extra {
             rev.insert(h.clone(), n.clone());
+        }
+        // The language's own types that something else here is called like.
+        for (n, _) in shadow_lang::core::tables().typedefs.iter().filter(|(n, _)| ns.contains_key(n)) {
+            if let Some(key) = typedef_key(n) {
+                rev.entry(key.to_string()).or_insert_with(|| format!("builtin.{n}"));
+            }
         }
         NsNames { cb, rev: Arc::new(rev), tables: Arc::new(TableNames::new(cb, ns)) }
     }
@@ -245,7 +251,7 @@ impl NameCtx for Ctx<'_> {
         let mut cands: Vec<String> = vec![];
         if self.exists_direct(name) {
             cands.push(name.to_string());
-        } else if shadow_lang::core::builtin(name).is_some() || shadow_lang::core::builtin_typedef(name).is_some() {
+        } else if shadow_lang::core::builtin(name).is_some() || typedef_key(name).is_some_and(is_builtin_typedef) {
             cands.push(format!("builtin.{name}"));
         }
         cands.extend(through);

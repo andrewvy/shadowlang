@@ -6,8 +6,8 @@ mod lines;
 
 use crate::attributes;
 use crate::core::{
-    copied_from, eff_param_index, is_builtin_typedef, is_eff_param, is_local_eff, map_children, msg_only_param, parse_local_eff, pat_binds, spread_from,
-    unversioned, walk_expr, walk_type, written_scalar,
+    copied_from, eff_param_index, is_eff_param, is_local_eff, map_children, msg_only_param, parse_local_eff, pat_binds, spread_from, typedef_name, unversioned,
+    walk_expr, walk_type, written_scalar,
 };
 use crate::parser::bin_prec;
 use crate::resolve::{NameCtx, value_named};
@@ -216,7 +216,7 @@ pub fn type_name(key: &str, names: &dyn Names) -> String {
     if crate::core::effect_info(key).is_some() {
         return key.to_string();
     }
-    names.type_(key).unwrap_or_else(|| if is_builtin_typedef(key) { key.to_string() } else { short_hash(key) })
+    names.type_(key).unwrap_or_else(|| typedef_name(key).map_or_else(|| short_hash(key), str::to_string))
 }
 
 /// A function's signature as a type, with its type parameters in front: `<a: Show> fn(List<a>) -> Option<a>`.

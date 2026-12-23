@@ -8,6 +8,7 @@ use shadow_codebase::def_key_with;
 use shadow_core::ast::StoredDef;
 use shadow_core::hash::VERSIONS;
 use shadow_lang::column::{ColumnType, STD_TYPES, StdType};
+use shadow_lang::core::pairs;
 use shadow_runtime::Value;
 use shadow_runtime::cells::Cell;
 use std::cmp::Ordering;
@@ -34,6 +35,15 @@ async fn std_types_are_known_by_their_hashes() {
     let known: Vec<_> = STD_TYPES.iter().map(|(h, name, t)| (h.to_string(), *name, *t)).collect();
     let lines: Vec<String> = right.iter().map(|(h, name, t)| format!("    ({h:?}, {name:?}, StdType::{t:?}),")).collect();
     assert_eq!(known, right, "STD_TYPES should be\n{}", lines.join("\n"));
+}
+
+/// `Task.both` gives the language's own `Pair`, which is the one that std declares.
+#[tokio::test]
+async fn the_language_has_the_pair_of_std() {
+    let l = load(&["fn swapped(): std.Pair<Text, Int> { std.Pair.swap(Task.both(fn() => 1, fn() => \"a\")) }"]).await;
+    let def = (*l.cb.def(&l.ns["std.Pair"])).clone();
+    let right: Vec<_> = VERSIONS.iter().map(|v| def_key_with(v, &StoredDef::One { v: 1, def: def.clone() })).collect();
+    assert_eq!(pairs().map(|(h, _)| h.to_string()).collect::<Vec<_>>(), right, "`PAIRS` in core.rs should have these");
 }
 
 const SRC: &str = r#"

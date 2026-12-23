@@ -1520,10 +1520,10 @@
    }
   ],
   [
-   "Both",
+   "Pair",
    {
     "kind": "type",
-    "name": "Both",
+    "name": "Pair",
     "params": [
      "a",
      "b"
@@ -3042,7 +3042,7 @@
      ],
      "ret": {
       "t": "named",
-      "h": "Both",
+      "h": "Pair",
       "args": [
        {
         "t": "gen",
