@@ -979,6 +979,7 @@ impl Codebase {
         // A name this edit adds shows as added already; only a change to an existing name's
         // visibility is worth a line of its own.
         let added: HashSet<&str> = ops.iter().filter_map(|o| if let PatchOp::Add { name, .. } = o { Some(name.as_str()) } else { None }).collect();
+        let rewritten: HashSet<&str> = ops.iter().filter_map(|o| if let PatchOp::Replace { name, .. } = o { Some(name.as_str()) } else { None }).collect();
         for (name, public) in &built.visibility {
             let changed = if *public { m.public.insert(name.clone()) } else { m.public.remove(name) };
             if changed && !added.contains(name.as_str()) {
@@ -995,7 +996,9 @@ impl Codebase {
                 }
                 Some(o) => {
                     let entry = DocEntry { doc: self.put_doc(o), for_: ns.get(name).cloned() };
-                    if m.names.get(name) != Some(&entry) {
+                    // The same words beside code that this edit changes are no change of theirs.
+                    let as_it_was = m.names.get(name).is_some_and(|e| e.doc == entry.doc && (e.for_ == entry.for_ || rewritten.contains(name.as_str())));
+                    if !as_it_was {
                         saved.changed.push(name.clone());
                     }
                     m.names.insert(name.clone(), entry);
