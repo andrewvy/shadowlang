@@ -2609,7 +2609,16 @@ The checker follows labelled data and enforces a few rules:
   effect Mail { fn mail(to: Text @Personal, body: Text): Unit }
   ```
 - **A router has no label**, whatever its routes answer. A layer around them sees the answers, so what `next` gives back counts as personal data there: log its status, not its body. What a guard lets through must be Public, or a record with the label on its field.
-- **Questions about data are Public.** Lengths and yes/no tests such as `Text.contains(m.email, "@work.example")` or `a == b` don't carry the label, so you can count, compare and branch freely.
+- **Questions about personal data are Public.** Lengths and yes/no tests such as `Text.contains(m.email, "@work.example")` or `a == b` don't carry the `@Personal` label, so you can count, compare and branch freely.
+- **What a secret decides is secret** (`S0348`). Asked often enough, yes and no give a whole key away. So `m.apiKey == given` is secret itself, and so is what an `if`, a `match` or a `?` makes of it. While a secret decides, code may compute, but it can't log, touch a table or send a request. Whoever gives a key may know whether it is right, so say that where you check it:
+
+  ```shadow
+  fn enter(m: Member, given: Text): Unit / {Log, Declassify} {
+    if asPublic(m.apiKey == given, "whoever signs in learns whether the key is right") { Log.info("${m.id} is in") } else { () }
+  }
+  ```
+
+  `Secrets.matches` and `Secret.equals` compare a whole environment secret, so they need no `asPublic`. How long code takes, and whether it fails on its own, as in a division by zero, is not checked.
 
 Printing a value with a derived `Show` masks labelled fields: `Member { apiKey: <masked>, email: <masked>, id: "m1" }`. When labelled data really may go somewhere, say why in the code with `asPublic(value, "reason")`, as in `asPublic(Response.json(201, m), "a new key, shown once to its owner")`. It performs the irreversible `Declassify` effect, so it appears in the effect delta, and in approvals on strict environments. The reason is recorded, never the value.
 

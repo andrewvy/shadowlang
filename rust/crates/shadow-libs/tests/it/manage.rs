@@ -175,7 +175,7 @@ async fn a_librarys_type_says_what_leaves_the_server() {
     let mut lib = fresh().await;
     let source = "pub opaque type Key = { raw: Text @Secret } for key, shown
 pub fn key(raw: Text): Key { Key { raw: raw } }
-fn shown(k: Key): Text { \"a key of ${Text.length(k.raw)} letters\" }
+fn shown(_k: Key): Text { \"a key\" }
 impl Encode<Key> { fn encode(k: Key): Text { shown(k) } }
 pub opaque type Open = { raw: Text @Secret } for open, Encode.Open
 pub fn open(raw: Text): Open { Open { raw: raw } }

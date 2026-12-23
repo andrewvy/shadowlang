@@ -96,7 +96,7 @@ fn go(u: User): Unit / {Log} {
 }
 
 === fail: S0345 | personal data is given to `Fail.fail`
-fn go(u: User): Int / {Fail<Text>} { Fail.fail(u.email) }
+fn go(u: User): Int @Secret / {Fail<Text>} { Fail.fail(u.email) }
 
 === generic whole: S0340
 fn toText<a: Encode>(x: a): Text { Json.encode(x) }
@@ -869,3 +869,189 @@ fn go(u: User): Text / {Secrets} {
 
 === secret that is compared, in a handler of whatever it is given: S0340 | secret data reaches `note`
 fn go<a, e>(f: fn() -> a / {Secrets, e}): a / {Secrets, Log, e} { handle f() with Secrets { matches(s, given) => { note(given); resume(true) } } }
+
+=== a question about a secret: S0341 | `right` returns secret data, but its result is unlabelled | asPublic
+fn right(u: User, given: Text): Bool { u.pin == given }
+
+=== a length of a secret: S0340 | secret data reaches `Log.info`
+fn go(u: User): Unit / {Log} { Log.info("${Text.length(u.pin)}") }
+
+=== a comparison of bytes: S0341
+fn right(u: User, given: Text): Bool { Crypto.equal(Bytes.fromText(u.pin), Bytes.fromText(given)) }
+
+=== a question through a function: S0340
+fn is<a: Eq>(x: a, y: a): Bool { x == y }
+fn go(u: User): Unit / {Log} { Log.info("${is(u.pin, "1")}") }
+
+=== a branch about a secret: S0341
+fn go(u: User): Text { if u.pin == "1" { "one" } else { "other" } }
+
+=== a match on a secret: S0340
+fn go(u: User): Unit / {Log} { Log.info(match u.pin { "1" => "one", _ => "other" }) }
+
+=== a log because of a secret: S0348 | a secret decides whether `Log.info` is called | this is secret, and decides it
+fn go(u: User): Unit / {Log} { if u.pin == "1" { Log.info("one") } else { () } }
+
+=== a row because of a secret: S0348 | `Table.put`
+table seen: Table<Text, Int>
+fn go(u: User): Unit / {Db<seen>} { match Text.toInt(u.pin) { Some(_) => Table.put(seen, "a", 1), None => () } }
+
+=== a function that logs because of a secret: S0348 | a secret decides whether `note` is called
+fn go(u: User): Unit / {Log} { if u.pin == "1" { note("one") } else { () } }
+
+=== a parameter that decides: S0348 | secret data passed to `may`, which decides by its parameter 1 what it does
+fn may(t: Text): Unit / {Log} { if t == "1" { Log.info("one") } else { () } }
+fn go(u: User): Unit / {Log} { may(u.pin) }
+
+=== a parameter that decides, deeper: S0348 | `outer`, which decides by its parameter 2
+fn may(b: Bool): Unit / {Log} { if b { Log.info("one") } else { () } }
+fn outer(n: Int, t: Text): Unit / {Log} { may(Text.contains(t, "a")) }
+fn go(u: User): Unit / {Log} { outer(1, u.pin) }
+
+=== a function that is called because of a secret: S0348
+fn when<e>(b: Bool, f: fn() -> Unit / {e}): Unit / {e} { if b { f() } else { () } }
+fn go(u: User): Unit / {Log} { when(u.pin == "1", fn() => Log.info("one")) }
+
+=== a function that is called because of a secret, by name: S0348
+fn when<e>(b: Bool, f: fn(Text) -> Unit / {e}): Unit / {e} { if b { f("x") } else { () } }
+fn go(u: User): Unit / {Log} { when(u.pin == "1", note) }
+
+=== a loop that ends because of a secret: S0348
+fn first<a, e>(xs: List<a>, n: Int, is: fn(a) -> Bool / {e}): Option<a> / {e} { match List.get(xs, n) { None => None, Some(x) => if is(x) { Some(x) } else { first(xs, n + 1, is) } } }
+fn go(us: List<User>): Unit / {Log} { first(us, 0, fn(u) => { Log.info("next"); u.pin == "1" }); () }
+
+=== a function that a secret chose: S0348
+fn other(t: Text): Unit / {Log} { () }
+fn go(u: User): Unit / {Log} { let say = if u.pin == "1" { note } else { other }; say("x") }
+
+=== a function that a secret chose, passed on: S0348
+fn other(t: Text): Unit / {Log} { () }
+fn call(f: fn(Text) -> Unit / {Log}): Unit / {Log} { f("x") }
+fn go(u: User): Unit / {Log} { call(if u.pin == "1" { note } else { other }) }
+
+=== a function in a record that a secret chose: S0348
+fn go(u: User): Unit / {Log} { let l = if u.pin == "1" { Logger { log: note, n: 1 } } else { Logger { log: fn(t) => (), n: 1 } }; l.log("x") }
+
+=== a function made before the decision: S0348
+fn go(u: User): Unit / {Log} { let say = fn() => Log.info("one"); if u.pin == "1" { say() } else { () } }
+
+=== as often as a secret is long: S0348
+fn go(u: User): Unit / {Log} { List.map(Text.chars(u.pin), fn(c) => Log.info("one more")); () }
+
+=== an option of a secret: S0348
+fn go(u: User): Unit / {Log} { Option.map(Text.toInt(u.pin), fn(n) => Log.info("a number")); () }
+
+=== a log after an early return: S0348 | this is secret, and decides it
+fn go(u: User): Option<Int> @Secret / {Log} { let n = Text.toInt(u.pin)?; Log.info("a number"); Some(1) }
+
+=== an early return: S0341 | `?` returns early here, which says something that is secret
+fn go(u: User): Option<Int> { let n = Text.toInt(u.pin)?; Some(1) }
+
+=== an early return in a branch: S0348
+fn go(u: User, b: Bool): Option<Int> @Secret / {Log} { let n = if b { Text.toInt(u.pin)? } else { 1 }; Log.info("a number"); Some(1) }
+
+=== whether there is a unit: S0341
+fn go(u: User): Option<Unit> { if u.pin == "1" { Some(()) } else { None } }
+
+=== a failure because of a secret: S0348 | `Fail.fail`
+fn go(u: User): Int @Secret / {Fail<Text>} { if u.pin == "1" { Fail.fail("one") } else { 1 } }
+
+=== a handler that resumes because of a secret: S0348 | a secret decides whether a handler resumes
+effect Ask { fn ask(): Unit }
+fn go(u: User): Unit / {Log} { handle { Ask.ask(); Log.info("went on") } with Ask { ask() => if u.pin == "1" { resume(()) } else { () } } }
+
+=== an operation because of a secret: S0348 | `Tell.tell`
+effect Tell { fn tell(t: Text): Unit }
+fn go(u: User): Unit / {Tell} { if u.pin == "1" { Tell.tell("one") } else { () } }
+
+=== records that hold a secret: S0340
+fn go(a: User, b: User): Unit / {Log} { Log.info("${a == b}") }
+
+=== a record that is made to guess: S0341
+fn right(u: User, given: Text): Bool { User { pin: given, ..u } == u }
+
+=== records with a secret in a list: S0341
+fn has(us: List<User>, u: User): Bool { List.contains(us, u) }
+
+=== records compared in a function: S0341
+fn is<a: Eq>(x: a, y: a): Bool { x == y }
+fn go(a: User, b: User): Bool { is(a, b) }
+
+=== the largest by a secret: S0341
+type Bid = { of: Int @Secret, name: Text }
+fn go(bs: List<Bid>): Option<Bid> { List.max(bs) }
+
+=== a comparison of its own: S0341
+type Card = { name: Text, pin: Text @Secret }
+impl Eq<Card> { fn eq(a: Card, b: Card): Bool { a.pin == b.pin } }
+fn go(a: Card, b: Card): Bool { a == b }
+
+=== a status because of a secret: S0346
+fn mk(): User { User { id: 1, name: "a", email: "b", pin: "c" } }
+fn app(): Router { Router.routes([Route.get("/me", fn(r) => if mk().pin == "1" { Response.ok("yes") } else { Response.notFound("no") })]) }
+
+=== a request because of a secret: S0348 | `Http.send`
+origin crm = "https://crm.example.org"
+fn go(u: User): Unit / {Net<crm>} { if u.pin == "1" { Http.send(crm, Request.post("/")); () } else { () } }
+
+=== rows that are found by a secret: S0341
+type Session = { by: Text, token: Text @Secret }
+table sessions: Table<Text, Session>
+fn go(t: Text): Bool / {Db<sessions>} { let at: Field<Session, Text> = .token; List.isEmpty(Table.query(sessions, Field.cell(at, t))) }
+
+=== items that stay because of a secret: S0341
+fn go(us: List<User>): List<User> { List.filter(us, fn(u) => u.pin == "1") }
+
+=== as many as a secret is long: S0341
+fn go(u: User): List<Int> { List.map(Text.chars(u.pin), fn(c) => 1) }
+
+=== the item at a secret place: S0341
+type Bid = { of: Int @Secret }
+fn go(b: Bid): Option<Text> { List.get(["a", "b"], b.of) }
+
+=== a trait method that compares values of any type: S0341 | by comparing values of any type | fn same<a: Eq>
+type Box<a> = { it: a }
+trait Same<a> { fn same(x: a, y: a): Bool }
+impl<a: Eq> Same<Box<a>> { fn same(x: Box<a>, y: Box<a>): Bool { x.it == y.it } }
+
+=== a trait method that reads values of any type from outside and compares them: S0341 | by comparing values of any type
+type Kept<a> = { it: a, same: Bool }
+trait Load<a> { fn load(id: Text): a / {Db} }
+impl<a: Load + Eq> Load<Kept<a>> {
+  fn load(id: Text): Kept<a> / {Db} { let x: a = Load.load(id); let y: a = Load.load("first"); Kept { it: x, same: x == y } }
+}
+
+=== a trait method that a function gives values of any type to compare: S0341 | by comparing values of any type
+type Kept<a> = { it: a, same: Bool }
+trait Tell<a> { fn tell(get: fn(Text) -> a): Bool }
+impl<a: Eq> Tell<Kept<a>> { fn tell(get: fn(Text) -> Kept<a>): Bool { get("x").it == get("y").it } }
+
+=== the name of a field that a secret chose: S0341
+fn go(u: User): List<Text> { let at: Field<User, Text> = if u.pin == "1" { .name } else { .pin }; Field.path(at) }
+
+=== the name of a field that a function chose by a secret: S0341
+fn pick(u: User): Field<User, Text> @Secret { if u.pin == "1" { .name } else { .pin } }
+fn go(u: User): List<Text> { Field.path(pick(u)) }
+
+=== the name of a field that a secret chose, by way of a function: S0341
+fn named<r, a>(at: Field<r, a>): Text { Text.join(Field.path(at), ".") }
+fn go(u: User): Text { let at: Field<User, Text> = if u.pin == "1" { .name } else { .pin }; named(at) }
+
+=== the name of a field that a secret picked from a list: S0341
+fn go(u: User): List<Text> {
+  let all: List<Field<User, Text>> = [.name, .pin];
+  let first: Field<User, Text> = .name;
+  Field.path(Option.withDefault(List.get(all, Text.length(u.pin)), first))
+}
+
+=== a function that a secret picked from a list does something: S0348
+fn go(u: User): Unit / {Log} {
+  let f: fn() -> Unit / {Log} = Option.withDefault(List.get([fn() => Log.info("a"), fn() => Log.info("b")], Text.length(u.pin)), fn() => Log.info("c"));
+  f()
+}
+
+=== a function that a secret picked from a list says which one it is: S0341
+fn go(u: User): Text {
+  let f: fn() -> Text = Option.withDefault(List.get([fn() => "a", fn() => "b"], Text.length(u.pin)), fn() => "c");
+  f()
+}

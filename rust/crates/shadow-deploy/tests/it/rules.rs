@@ -200,8 +200,8 @@ fn token(req: Request): Text @Secret { Option.withDefault(Request.header(req, "a
 fn keyOf(m: Member): Text @Secret { m.key }
 fn member(): Member { Member { name: "a", email: "a@b.c", key: "k", codes: [] } }
 fn opened(): Text @Secret { handle Vault.open("a") with Vault { open(name) => resume("x") } }
-fn me(req: Request): Text { if token(req) == keyOf(member()) { member().name } else { "who?" } }
-fn size(req: Request): Int { Text.length(opened()) + List.length(member().codes) }
+fn me(req: Request): Text { let _same = token(req) == keyOf(member()); member().name }
+fn size(req: Request): Int { let _size = Text.length(opened()) + List.length(member().codes); 1 }
 "#;
 
 /// An app with labels, promoted, then changed like this.
