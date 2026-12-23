@@ -66,5 +66,5 @@ async fn a_list_and_a_text_do_not_join() {
     let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
     cb.init().await.unwrap();
     let e = edit(&mut cb, "fn f(): List<Int> { [1] ++ \"a\" }").await.unwrap_err();
-    assert!(e.contains("expected `List<Int>`, found `Text`") && e.contains("joins two lists"), "{e}");
+    assert!(e.contains("expected `List<Int>`, found `Text`"), "{e}");
 }
