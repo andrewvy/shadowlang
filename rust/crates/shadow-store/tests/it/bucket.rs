@@ -3,13 +3,19 @@
 
 use crate::s3;
 
+use bytes::Bytes;
+use http_body_util::Full;
+use hyper::{Request, Response, body::Incoming, service::service_fn};
 use s3::{FakeBucket, FakeOptions, fake_bucket_with};
 use serde_json::Value;
 use shadow_store::bucket::{BucketOptions, BucketStore, Flavor};
 use shadow_store::check::check_store;
 use shadow_store::sigv4::{self, Credentials};
 use shadow_store::{DirStore, MemoryStore, ObjectStore};
+use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use url::Url;
 
 fn rust_dir() -> PathBuf {
@@ -54,18 +60,22 @@ fn sigv4_matches_the_reference_vectors() {
     }
 }
 
-fn store(f: &FakeBucket, flavor: Flavor, prefix: &str) -> BucketStore {
-    BucketStore::new(BucketOptions {
-        endpoint: f.url.clone(),
+fn options(endpoint: &str) -> BucketOptions {
+    BucketOptions {
+        endpoint: endpoint.into(),
         bucket: "test-bucket".into(),
-        prefix: prefix.into(),
+        prefix: String::new(),
         region: "us-east-1".into(),
-        flavor,
+        flavor: Flavor::S3,
         virtual_host: false,
         credentials: Credentials { access_key_id: s3::FAKE_KEY_ID.into(), secret_access_key: s3::FAKE_SECRET.into(), session_token: None },
         retries: 4,
-    })
-    .unwrap()
+        reach: None,
+    }
+}
+
+fn store(f: &FakeBucket, flavor: Flavor, prefix: &str) -> BucketStore {
+    BucketStore::new(BucketOptions { flavor, prefix: prefix.into(), ..options(&f.url) }).unwrap()
 }
 
 #[tokio::test]
@@ -110,6 +120,66 @@ async fn retries_and_lost_responses() {
     let err = s.get("k1").await.unwrap_err();
     assert!(err.to_string().contains("HTTP 403") || err.to_string().contains("refused"), "{err}");
     f.close().await;
+}
+
+/// A server that gives every request this answer, where it is, and how often it was asked.
+async fn answering(status: u16, location: Option<String>) -> (String, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (count, location) = (count.clone(), location.clone());
+            let answer = service_fn(move |_: Request<Incoming>| {
+                count.fetch_add(1, Ordering::SeqCst);
+                let answer = Response::builder().status(status).header("etag", "\"t\"");
+                let answer = location.iter().fold(answer, |a, to| a.header("location", to));
+                std::future::ready(answer.body(Full::new(Bytes::from("inside"))))
+            });
+            tokio::spawn(hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(stream), answer));
+        }
+    });
+    (url, asked)
+}
+
+#[tokio::test]
+async fn a_bucket_that_sends_elsewhere_is_not_followed() {
+    let (elsewhere, asked) = answering(200, None).await;
+    for status in [301, 302, 303, 307, 308] {
+        let (url, _) = answering(status, Some(format!("{elsewhere}/x"))).await;
+        let s = BucketStore::new(options(&url)).unwrap();
+        for e in [
+            s.get("k").await.map(|_| ()).unwrap_err(),
+            s.get_bytes("k").await.map(|_| ()).unwrap_err(),
+            s.list("").await.map(|_| ()).unwrap_err(),
+            s.put_if_absent("k", "v").await.map(|_| ()).unwrap_err(),
+            s.put_if_match("k", "v", Some("t")).await.map(|_| ()).unwrap_err(),
+            s.delete("k").await.map(|_| ()).unwrap_err(),
+        ] {
+            assert!(e.to_string().contains(&format!("HTTP {status}")), "{e}");
+        }
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_bucket_is_reached_only_where_it_may_be() {
+    let (url, asked) = answering(200, None).await;
+    let named = url.replace("127.0.0.1", "localhost");
+    let to = |endpoint: &str, reach: fn(IpAddr) -> bool| BucketStore::new(BucketOptions { reach: Some(reach), retries: 1, ..options(endpoint) });
+    // An address says where it is, and a name says so when it is looked up.
+    for literal in [&url, "https://10.1.2.3", "https://[::1]:9000"] {
+        let e = to(literal, |_| false).err().unwrap();
+        assert!(e.to_string().contains("is not at an address that this store may reach"), "{literal}: {e}");
+    }
+    let e = to(&named, |_| false).unwrap().get("k").await.unwrap_err();
+    assert!(e.to_string().contains("localhost is not at an address that this store may reach"), "{e}");
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+    for endpoint in [&url, &named] {
+        assert_eq!(to(endpoint, |ip| ip.is_loopback()).unwrap().get("k").await.unwrap().unwrap().body, "inside");
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

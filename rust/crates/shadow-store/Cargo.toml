@@ -20,7 +20,7 @@ serde_json.workspace = true
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 # Buckets, the Hub and packs: a store in a browser tab is memory.
 reqwest.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "fs"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "fs", "net"] }
 zstd = "0.14.5"
 
 [dev-dependencies]
