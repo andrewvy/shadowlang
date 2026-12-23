@@ -37,7 +37,7 @@ fn t.both(): Text / {Http<t.Site>, Db} {
   got.first ++ ":" ++ Int.toText(got.second)
 }
 fn t.map(n: Int): Int / {Http<t.Site>} { List.length(Task.map(List.range(0, n), fn(i: Int) => t.get(20))) }
-fn t.mapUpTo(n: Int): Int / {Http<t.Site>} { List.length(Task.mapUpTo(3, List.range(0, n), fn(i: Int) => t.get(20))) }
+fn t.mapUpTo(n: Int): Int / {Http<t.Site>} { List.length(Task.mapUpTo(List.range(0, n), 3, fn(i: Int) => t.get(20))) }
 fn t.wide(n: Int): Int / {Http<t.Site>} { List.length(Task.all(List.map(List.range(0, n), fn(i: Int) => fn() => t.get(20)))) }
 fn t.nested(): List<List<Text>> / {Http<t.Site>} {
   Task.all([fn() => Task.all([fn() => t.get(60), fn() => t.get(60)]), fn() => Task.all([fn() => t.get(60)])])

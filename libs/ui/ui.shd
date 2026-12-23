@@ -524,7 +524,7 @@ pub fn searchIcon(): Html {
 
 pub fn topBar(b: TopBar): Html {
   <header class={styles.topbar()}><div class={styles.topbarIn()}>
-    <a class={styles.logo()} href={b.home}>{Html.map(fn(n: Never) => n, b.logo)}<span>{b.brand}</span></a>
+    <a class={styles.logo()} href={b.home}>{Html.map(b.logo, fn(n: Never) => n)}<span>{b.brand}</span></a>
     {match b.search {
       Some(s) => <a class={if s.query == "" { styles.search() } else { styles.searchQuery() }} href={s.href} aria-label="Search">
         {searchIcon()}<span>{if s.query == "" { s.placeholder } else { s.query }}</span>
@@ -699,7 +699,7 @@ pub fn item(href: Text, name: Text, when: Text, desc: Text): Item { Item { href,
 
 pub fn items(rows: List<Item>): Html {
   <div class={styles.items()}>{List.map(rows, fn(r) => <a href={r.href}>
-    <div class={styles.itemTop()}><span class={styles.itemName()}>{r.name}</span>{List.map(r.badges, fn(b) => Html.map(fn(n: Never) => n, b))}{if r.when == "" { none() } else { <span class={styles.itemWhen()}>{r.when}</span> }}</div>
+    <div class={styles.itemTop()}><span class={styles.itemName()}>{r.name}</span>{List.map(r.badges, fn(b) => Html.map(b, fn(n: Never) => n))}{if r.when == "" { none() } else { <span class={styles.itemWhen()}>{r.when}</span> }}</div>
     {if r.desc == "" { none() } else { <div class={styles.itemDesc()}>{r.desc}</div> }}
   </a>)}</div>
 }
@@ -866,7 +866,7 @@ pub fn gridRow<r>(g: Grid<r>, x: r): Html {
 
 fn internal.cell<r>(c: Column<r>, x: r): Html {
   let draw = c.cell;
-  <td class={if c.end { Some(styles.end()) } else { None }}>{Html.map(fn(n: Never) => n, draw(x))}</td>
+  <td class={if c.end { Some(styles.end()) } else { None }}>{Html.map(draw(x), fn(n: Never) => n)}</td>
 }
 
 fn internal.heading<r>(c: Column<r>, now: Sort, href: fn(Sort) -> Text): Html {

@@ -664,6 +664,8 @@ impl<'e> Checker<'e> {
         // A function that takes its types from the call is checked after the other arguments.
         let goes = |a: &Expr, p: &Type| match (&a.k, self.known(p), self.types.get(&key(a))) {
             (ExprKind::Lam { params, .. }, Type::Fn { params: takes, .. }, None) => params.len() == takes.len(),
+            // `.name` is also the function that reads that field.
+            (ExprKind::FieldPath { .. }, Type::Fn { params: takes, .. }, _) => takes.len() == 1,
             (_, p, Some(t)) => self.goes_with(p, t),
             _ => false,
         };

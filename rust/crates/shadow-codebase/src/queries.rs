@@ -210,7 +210,7 @@ impl Codebase {
         let pending = Pending::new();
         let tables = IndexMap::new();
         let base = EnvBase::new(self, ns);
-        let env = Env::with_base(self, ns, &pending, &tables, &base);
+        let env = Env::with_base(self, ns, &pending, &tables, &base).for_saved(true);
         let naming = Naming::new(self, ns);
         names.retain(|(n, _)| !naming.is_library(n));
         let effects_of = |f: &shadow_core::ast::Expr| -> Option<Vec<String>> {

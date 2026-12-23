@@ -256,7 +256,7 @@ impl Codebase {
         };
         let allowed = GROUPS.iter().map(|(g, ..)| (g.to_string(), Level::Allow)).collect();
         let lints = Some(LintConfig { levels: Some(allowed), allow: None });
-        let edit = EditRequest { source: Some(text), lints, skip_docs: true, ..Default::default() };
+        let edit = EditRequest { source: Some(text), saved_before: true, lints, skip_docs: true, ..Default::default() };
         // Its tables keep the names they were made with, whichever library this branch is.
         let (library, unsent) = (self.library.take(), std::mem::take(&mut self.unsent));
         let saved = self.compute_edit_held(ns, &edit).await;

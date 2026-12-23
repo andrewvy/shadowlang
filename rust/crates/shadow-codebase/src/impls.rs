@@ -288,7 +288,7 @@ impl Codebase {
                 // version may not pass: that compared all types so.
                 let env = (Pending::default(), PendingTables::default());
                 let d = tables_by_name(by_hash(h, &d), &|made| tables.of(made).first().cloned());
-                match check_term(n, &d, self.kind_of(h) == Some(Kind::Test), &Env::new(self, ns, &env.0, &env.1)) {
+                match check_term(n, &d, self.kind_of(h) == Some(Kind::Test), &Env::new(self, ns, &env.0, &env.1).for_saved(true)) {
                     Ok(r) => find(&|k| r.plain.iter().any(|(trait_, ty, _)| self.goes_by_structure(trait_, ty, &[], k.iter().copied()))),
                     Err(_) => Some(may),
                 }
