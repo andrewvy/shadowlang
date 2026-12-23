@@ -2446,7 +2446,7 @@ fn outline(): Text {
 }
 ```
 
-If `steps` enters `"load"` and then `"save"` and ends with `42`, `outline()` is `"load(save(42))"`: each clause finishes after everything that ran after it, the innermost first. The code after `resume` runs where the `handle` is, so it may use effects from outside it, such as `Log`. A clause resumes at most once on any path (`S0332`), so the rest of the handled code never runs twice.
+If `steps` enters `"load"` and then `"save"` and ends with `42`, `outline()` is `"load(save(42))"`: each clause finishes after everything that ran after it, the innermost first. The code after `resume` runs where the `handle` is, so it may use effects from outside it, such as `Log`. A clause resumes at most once on any path (`S0332`), so the rest of the handled code never runs twice. A `?` in the handled code or in a clause ends the whole function, and then no clause that still waits in `resume` carries on.
 
 A handler's state takes its type from its starting value. When that is an empty list, write the type: `with Users(seen: List<User> = [])`.
 
