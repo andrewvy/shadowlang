@@ -41,7 +41,7 @@ use shadow_deploy::comments::{self, About};
 use shadow_deploy::env::PromoteOptions;
 use shadow_deploy::keys::expand_home;
 use shadow_deploy::look::{Look, pad};
-use shadow_deploy::records::{EnvRecord, Evidence, adoption_of};
+use shadow_deploy::records::{EnvRecord, adoption_of};
 use shadow_deploy::renew;
 use shadow_deploy::tables::{self, Done};
 use shadow_deploy::trust::AlgPolicy;
@@ -1231,18 +1231,9 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             let mut r = ws.envs.run_tests(&ns).await?;
             let map = ws.envs.cb.doc_map(&branch).await?;
             r.extend(ws.envs.run_doc_tests(&map).await?);
-            let lines: Vec<String> = r
-                .iter()
-                .map(|t| {
-                    format!(
-                        "{} {}{}{}",
-                        if t.pass { "✓" } else { "✗" },
-                        t.name,
-                        if t.cached { "  (cached)" } else { "" },
-                        t.error.as_ref().map(|e| format!(": {e}")).unwrap_or_default()
-                    )
-                })
-                .collect();
+            ws.envs.say_why(&ns, &mut r).await;
+            let lines: Vec<String> =
+                r.iter().map(|t| format!("{} {}{}", if t.pass { "✓" } else { "✗" }, t.says(), if t.pass && t.cached { "  (cached)" } else { "" })).collect();
             out(json, &if lines.is_empty() { "(no tests)".into() } else { lines.join("\n") }, to_v(&r));
             Ok(if r.iter().all(|t| t.pass) { 0 } else { 1 })
         }
@@ -1315,6 +1306,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             let opts = PromoteOptions { one_way: a.has("one-way"), drop_pending: drop_pending.clone(), grant, held, ..Default::default() };
             if cmd == "check" {
                 let (evidence, ..) = ws.envs.evaluate(&env, &ns_hash, &opts).await?;
+                let evidence = ws.envs.explained(&evidence).await;
                 let way = if json { None } else { ws.envs.way(evidence.from.as_deref(), &evidence.to).await };
                 out(json, &brings::checked(&look, &evidence, way.as_ref()), to_v(&evidence));
                 return Ok(if evidence.blocked.is_empty() { 0 } else { 1 });
@@ -1349,19 +1341,12 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                     }
                     let data = json!({ "record": to_v(&r.record), "evidence": to_v(&r.evidence), "evidenceHash": r.evidence_hash });
                     let way = if json || !r.changed() { None } else { ws.envs.way(r.evidence.from.as_deref(), &r.evidence.to).await };
-                    let text = brings::done(&look, &r, way.as_ref(), asked) + &notified;
+                    let text = brings::done(&look, &ws.envs.told(&r).await, way.as_ref(), asked) + &notified;
                     let done = Done { record: &r.record, got: r.changed().then_some(&r.evidence), since: &since };
                     Ok(servers::tell(ws, json, &text, data, done, servers::RUNS).await)
                 }
                 Err(e) if e.code == "blocked" => {
-                    let h = e.detail.get("evidence").and_then(Value::as_str).unwrap_or("").to_string();
-                    let o = ws
-                        .store
-                        .get(&format!("evidence/{h}"))
-                        .await
-                        .map_err(|e| err("store", e.to_string()))?
-                        .ok_or_else(|| err("missing", format!("no evidence {h}")))?;
-                    let evidence: Evidence = nested::from_str(&o.body).map_err(|e| err("integrity", e.to_string()))?;
+                    let evidence = ws.envs.blocked_by(&e).await?;
                     out(json, &brings::blocked(&look, &evidence), json!({ "blocked": true, "evidence": to_v(&evidence) }));
                     Ok(2)
                 }

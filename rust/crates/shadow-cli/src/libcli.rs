@@ -11,6 +11,7 @@ use shadow_core::ast::Def;
 use shadow_core::error::{Help, ShadowError};
 use shadow_core::hash::short_hash;
 use shadow_deploy::keys::{Sign, SshKeygenSigner, expand_home};
+use shadow_deploy::records::TestResult;
 use shadow_lang::diagnostics::{RenderOpts, render_warnings};
 use shadow_lang::lint::Level;
 use shadow_lang::print::print_sig;
@@ -253,16 +254,12 @@ fn about_release(r: &Release, undocumented: &[String], readme: bool) -> Vec<Stri
 /// What stops a release before it is made: docs whose examples fail or whose links lead nowhere.
 /// Answers the release notes (`--notes <file>`).
 async fn ready_to_release(ws: &mut Workspace, a: &Args, branch: &str, name: &str, version: &str) -> R<Option<String>> {
+    let ns_now = ws.envs.cb.get_ns(&ws.envs.cb.ns_hash_of(branch).await?).await?;
     // Doc examples that are checks must pass: a release's docs say what its code does.
     let map = ws.envs.cb.doc_map(branch).await?;
-    let failing: Vec<String> = ws
-        .envs
-        .run_doc_tests(&map)
-        .await?
-        .into_iter()
-        .filter(|t| !t.pass)
-        .map(|t| format!("{}{}", t.name, t.error.map(|e| format!(": {e}")).unwrap_or_default()))
-        .collect();
+    let mut examples = ws.envs.run_doc_tests(&map).await?;
+    ws.envs.say_why(&ns_now, &mut examples).await;
+    let failing: Vec<String> = examples.iter().filter(|t| !t.pass).map(TestResult::says).collect();
     if !failing.is_empty() {
         let mut e = ShadowError::simple(
             "lib",
@@ -274,7 +271,6 @@ async fn ready_to_release(ws: &mut Workspace, a: &Args, branch: &str, name: &str
         return Err(Box::new(e));
     }
     // Links in its docs must lead somewhere: readers of a release can't follow a broken one.
-    let ns_now = ws.envs.cb.get_ns(&ws.envs.cb.ns_hash_of(branch).await?).await?;
     let dangling: Vec<String> =
         shadow_tools::docview::check_docs(&mut ws.envs.cb, &ns_now, &map).await?.into_iter().filter(|p| p.kind == "dangling").map(|p| p.message).collect();
     if !dangling.is_empty() {
@@ -569,12 +565,11 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
             let Some(arg) = arg else { return Err(usage("`shadow lib test` needs the alias of a pinned library")) };
             let (_, tests) = library_tests(cb, branch, arg).await?;
             let only: NsMap = tests.into_iter().collect();
-            let results = ws.envs.run_tests(&only).await?;
+            let mut results = ws.envs.run_tests(&only).await?;
+            let ns = crate::ns_of(ws, branch).await?;
+            ws.envs.say_why(&ns, &mut results).await;
             let bad = results.iter().filter(|t| !t.pass).count();
-            let mut lines: Vec<String> = results
-                .iter()
-                .map(|t| format!("{} {}{}", if t.pass { "ok  " } else { "FAIL" }, t.name, t.error.as_ref().map(|e| format!(": {e}")).unwrap_or_default()))
-                .collect();
+            let mut lines: Vec<String> = results.iter().map(|t| format!("{} {}", if t.pass { "ok  " } else { "FAIL" }, t.says())).collect();
             lines.push(format!("{}/{} pass", results.len() - bad, results.len()));
             out(json, &lines.join("\n"), to_v(&results));
             Ok(if bad > 0 { 1 } else { 0 })

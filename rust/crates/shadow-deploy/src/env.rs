@@ -148,6 +148,7 @@ impl Promoted {
 
 pub struct Review {
     pub request: PendingRequest,
+    /// Rebuilt here, and with why tests failed (`explained`), which is no part of `core`.
     pub evidence: Evidence,
     pub core: String,
     /// The evidence rebuilt here hashes to what the request claims.
@@ -2652,7 +2653,9 @@ impl Environments {
             None => DefChanges::default(),
         };
         let approvals = self.approvals_for(env, id).await?;
-        Ok(Review { matches: evidence_core_hash_is(&req.evidence, &evidence), request: req, evidence, core, intents, takes_back, defs, approvals })
+        let matches = evidence_core_hash_is(&req.evidence, &evidence);
+        let evidence = self.explained(&evidence).await;
+        Ok(Review { matches, request: req, evidence, core, intents, takes_back, defs, approvals })
     }
 
     /// The payload a human signs for a request they reviewed.

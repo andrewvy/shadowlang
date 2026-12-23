@@ -94,7 +94,7 @@ fn an_edit_can_go_on_to_promote() {
     std::fs::write(w.join("a.shd"), "fn hi(): Text { \"ho\" }\n").unwrap();
     ok(w, &["env", "create", "prod"]);
     let out = fails(w, &["edit", "a.shd", "--promote=prod"]);
-    assert!(out.contains("~ hi") && out.ends_with(" can't go to prod yet\n  ✗ its test fails\n      greets: returned false\n"), "{out}");
+    assert!(out.contains("~ hi") && out.contains(" can't go to prod yet\n  ✗ its test fails\n      greets: `hi() == \"hi\"` is false\n"), "{out}");
 }
 
 #[test]

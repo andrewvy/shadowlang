@@ -272,11 +272,8 @@ pub fn format_review(r: &Review) -> String {
     out.push(String::new());
     if q.kind == "promote" {
         out.push("Checks (run just now, not taken from a cache)".into());
-        let fail: Vec<_> = e.tests.iter().filter(|t| !t.pass).collect();
-        out.push(format!("  tests: {}/{} pass", e.tests.len() - fail.len(), e.tests.len()));
-        for t in fail {
-            out.push(format!("  ✗ {}: {}", t.name, t.error.as_deref().unwrap_or("failed")));
-        }
+        out.push(format!("  tests: {}/{} pass", e.tests.iter().filter(|t| t.pass).count(), e.tests.len()));
+        out.extend(failed_tests(e));
         if !e.holes.is_empty() {
             out.push(format!("  ! holes reachable: {}", e.holes.iter().map(|h| format!("?{}", h.name)).collect::<Vec<_>>().join(", ")));
         }
@@ -389,4 +386,9 @@ pub fn config_change_lines(c: &crate::records::ConfigChange) -> Vec<String> {
         }
     }
     out
+}
+
+/// The tests that failed, and what each says.
+pub fn failed_tests(e: &Evidence) -> Vec<String> {
+    e.tests.iter().filter(|t| t.fails()).map(|t| format!("    ✗ {}", t.says().replace('\n', "\n    "))).collect()
 }

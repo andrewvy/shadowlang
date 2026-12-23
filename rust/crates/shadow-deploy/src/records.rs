@@ -444,6 +444,14 @@ impl TestResult {
     pub fn fails(&self) -> bool {
         !self.pass && !self.late
     }
+
+    /// Its name, and what is wrong with it. The lines after the first are indented.
+    pub fn says(&self) -> String {
+        match self.error.as_deref() {
+            None | Some("") => self.name.clone(),
+            Some(e) => format!("{}: {}", self.name, e.replace('\n', "\n    ")),
+        }
+    }
 }
 
 /// `2 of 4 tests had no time to run`, if that is so.

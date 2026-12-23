@@ -403,6 +403,16 @@ shadow test
 
 **Why the second run says "cached".** A test's hash includes the hashes of everything it calls, all the way down. If the hash hasn't changed, nothing the test depends on has changed, so its old result is still right. Change `fizz` and only the tests that reach `fizz` run again.
 
+**When a test fails**, it says which part of it was false and what the values in that part were. With a 3 in place of the 2, `openTasksSkipsDone` gives:
+
+```
+✗ openTasksSkipsDone: `List.length(openTasks(sampleTasks())) == 3` is false
+    `List.length(openTasks(sampleTasks()))` is 2
+    `openTasks(sampleTasks())` is [Task { done: false, priority: Medium, title: "Add generics" }, Task { done: false, priority: Low, title: "Pick a logo" }]
+```
+
+So a test needs no messages of its own: write plain comparisons, and join several with `&&`. It then names the one that was false.
+
 **Holes.** `?loud` is a typed hole: a placeholder for code you haven't written yet. The program still typechecks, the patch tells you the hole needs a `Text`, and everything that doesn't reach the hole runs normally. If a running program does reach it, you get a clear `reached hole ?loud` error. Holes let you (or an agent) sketch a design top-down and fill it in later. You can't ship a hole that live traffic could reach; section 9 covers that.
 
 

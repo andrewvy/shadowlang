@@ -91,6 +91,21 @@ async fn m3_tools_let_an_agent_read_patch_test_and_request_promotion() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_failed_test_says_what_was_false() {
+    let mut w = deployed("agent:mcp", "").await;
+    let ws = &mut w.ws;
+    call(ws, "shadow_edit", json!({ "source": "test greetsLoudly { greet(\"Ada\") == \"HELLO, ADA\" }", "intent": "loud" })).await;
+    let tested = call(ws, "shadow_test", json!({})).await;
+    let why = "greetsLoudly: `greet(\"Ada\") == \"HELLO, ADA\"` is false\n    `greet(\"Ada\")` is \"Hello, Ada!\"";
+    assert!(tested.contains(&format!("FAIL {why}")), "{tested}");
+    // It blocks a promotion, which says it too.
+    for (tool, mark) in [("shadow_check", "  "), ("shadow_request_promotion", "✗ ")] {
+        let said = call(ws, tool, json!({ "env": "prod" })).await + "\n";
+        assert!(said.contains(&format!("\n    {mark}{}\n", why.replace('\n', "\n    "))), "{said}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_conflict_that_a_branch_holds_is_not_promoted() {
     let mut w = deployed("agent:mcp", "").await;
     let ws = &mut w.ws;

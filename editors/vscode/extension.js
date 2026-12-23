@@ -813,7 +813,7 @@ async function serveEnv(context, node) {
 async function runTests() {
   const r = await act("shadow/test", { branch: branch() });
   if (!r) return;
-  const lines = r.results.map((/** @type {any} */ t) => `${t.pass ? "✓" : "✗"} ${t.name}${t.cached ? "  (cached by hash)" : ""}${t.error ? `: ${t.error}` : ""}`);
+  const lines = r.results.map((/** @type {any} */ t) => `${t.pass ? "✓" : "✗"} ${t.name}${t.cached ? "  (cached by hash)" : ""}${t.error ? `: ${t.error.replaceAll("\n", "\n    ")}` : ""}`);
   output.info(`tests on ${branch()}:\n${lines.join("\n")}`);
   if (r.results.some((/** @type {any} */ t) => !t.pass)) output.show(true);
 }

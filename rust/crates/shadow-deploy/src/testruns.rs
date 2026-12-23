@@ -24,6 +24,9 @@ pub fn test_handlers_id() -> String {
     ID.clone()
 }
 
+/// What is wrong with a test that answers false, in what is kept of its run.
+pub(crate) const FALSE: &str = "returned false";
+
 /// How long tests may take in all, from now on. Past it the rest don't run (`TestResult::late`).
 #[derive(Debug, Clone, Copy)]
 pub struct TestTime {
@@ -104,7 +107,7 @@ async fn run(defs: Arc<FrozenDefs>, hash: String) -> Result<(), String> {
         let rt = Runtime::new(defs, RuntimeOptions { handler, granted: None, fuel: None });
         match rt.call(&hash, vec![]) {
             Ok(RtValue::Bool(true)) => Ok(()),
-            Ok(_) => Err("returned false".into()),
+            Ok(_) => Err(FALSE.into()),
             Err(e) => Err(e.message()),
         }
     });
