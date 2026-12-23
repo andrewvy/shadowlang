@@ -12,6 +12,7 @@ use shadow_codebase::{Codebase, EditRequest};
 use shadow_runtime::handlers::FrozenDefs;
 use shadow_runtime::{Defs, Runtime, RuntimeOptions, TestHandler, to_json};
 use shadow_store::MemoryStore;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 const HELPERS: &str = r#"
@@ -869,6 +870,376 @@ async fn no_accepted_program_shows_what_a_secret_is() {
     wrong.sort_by_key(|w| w.len());
     assert!(wrong.is_empty(), "{}", wrong[..wrong.len().min(8)].join("\n\n"));
     assert!(refused > count / 5 && asked > count / 20, "it tries too little");
+}
+
+const GENERIC: &str = r#"
+type User = { name: Text, pin: Int @Secret }
+fn one(): User { User { name: "Ann", pin: 4711 } }
+fn two(): User { User { name: "Ann", pin: 4712 } }
+trait Same<a> { fn same(x: a, y: a): Bool }
+trait Tell<a> { fn tell(x: a, y: a): Text }
+trait Kit<a> { fn kit(): fn(a, a) -> Bool }
+trait Mark<a> { fn mark(x: a, y: a): Unit / {Log} }
+trait Give<a> { fn give(x: a, y: a): a }
+trait From<a> { fn from(u: User): a }
+trait New<a> { fn new(n: Int): a }
+impl Same<User> { fn same(x: User, y: User): Bool { x.name == y.name } }
+impl Tell<User> { fn tell(x: User, y: User): Text { x.name } }
+impl Kit<User> { fn kit(): fn(User, User) -> Bool { fn(x: User, y: User) => x.name == y.name } }
+impl Mark<User> { fn mark(x: User, y: User): Unit / {Log} { Log.info(x.name) } }
+impl Give<User> { fn give(x: User, y: User): User { x } }
+impl From<User> { fn from(u: User): User { u } }
+impl New<User> { fn new(n: Int): User { User { name: "Ann", pin: n } } }
+fn is<a: Eq>(x: a, y: a): Bool { x == y }
+fn json<a: Encode>(x: a): Text { Json.encode(x) }
+fn work<a>(x: a): Text / {Derive} { "x" }
+fn keyOf<a>(x: a): Text { Derived.key(Derived.of(work, x)) }
+"#;
+
+/// Every type has the first five. The others are those of `GENERIC`.
+const TRAITS: [&str; 12] = ["Eq", "Order", "Hash", "Show", "Encode", "Same", "Tell", "Kit", "Mark", "Give", "From", "New"];
+
+type Bounds = BTreeSet<&'static str>;
+
+#[derive(Clone, PartialEq)]
+enum Ty {
+    /// The type parameter `a`.
+    Param,
+    User,
+    Int,
+    List(Box<Ty>),
+    /// A type of the program, such as `T0<a>`: it holds an `a`, something made of that as `more`, and a number that
+    /// everyone may know.
+    Own(usize, Box<Ty>),
+}
+
+impl Ty {
+    /// The same with `a` for the type parameter.
+    fn of(&self, a: &Ty) -> Ty {
+        match self {
+            Ty::Param => a.clone(),
+            Ty::User | Ty::Int => self.clone(),
+            Ty::List(t) => Ty::List(Box::new(t.of(a))),
+            Ty::Own(i, t) => Ty::Own(*i, Box::new(t.of(a))),
+        }
+    }
+}
+
+impl std::fmt::Display for Ty {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Ty::Param => write!(f, "a"),
+            Ty::User => write!(f, "User"),
+            Ty::Int => write!(f, "Int"),
+            Ty::List(t) => write!(f, "List<{t}>"),
+            Ty::Own(i, t) => write!(f, "T{i}<{t}>"),
+        }
+    }
+}
+
+/// Generic types with impls of their own, and generic functions, which compare what they hold and say what that is in
+/// every way there is.
+struct Generics {
+    g: Gen,
+    /// What each of the types holds as `more`.
+    types: Vec<Ty>,
+    /// The impls that the types have of their own, and what these ask of `a`. None: it isn't written yet.
+    impls: BTreeMap<(usize, &'static str), Option<Bounds>>,
+    /// What the functions `g0`, `g1`, ... ask of `a`. Every other one gives back a function that compares.
+    fns: Vec<Bounds>,
+    /// What is in scope, and what the code asks of `a` so far.
+    vars: Vec<(String, Ty)>,
+    asked: Bounds,
+}
+
+impl Generics {
+    fn new(seed: u64) -> Generics {
+        let mut g = Gen { seed: seeded(seed), names: 0, of: Of::Labelled };
+        let a = || Box::new(Ty::Param);
+        let more = |g: &mut Gen, i: usize| match g.n(4) {
+            0 => Ty::Int,
+            1 => Ty::List(a()),
+            2 if i > 0 => Ty::Own(g.n(i), a()),
+            _ => Ty::Param,
+        };
+        let types = (0..3).map(|i| more(&mut g, i)).collect();
+        let impls = (0..3).flat_map(|i| TRAITS.map(|t| (i, t))).filter(|_| g.n(2) == 0).map(|at| (at, None)).collect();
+        Generics { g, types, impls, fns: vec![], vars: vec![], asked: Bounds::new() }
+    }
+
+    /// What `a` has to have for a value of type `t` to have all of `traits`, if it can.
+    fn needs(&self, traits: &Bounds, t: &Ty) -> Option<Bounds> {
+        traits.iter().map(|b| self.needs_one(b, t)).try_fold(Bounds::new(), |all, b| Some(&all | &b?))
+    }
+
+    fn needs_one(&self, trait_: &'static str, t: &Ty) -> Option<Bounds> {
+        let derived = TRAITS[..5].contains(&trait_);
+        match t {
+            Ty::Param => Some([trait_].into()),
+            Ty::User => Some(Bounds::new()),
+            Ty::Int => derived.then(Bounds::new),
+            Ty::List(t) => self.needs_one(trait_, t).filter(|_| derived),
+            Ty::Own(i, a) => match self.impls.get(&(*i, trait_)) {
+                Some(asks) => self.needs(asks.as_ref()?, a),
+                None if derived => Some(&self.needs_one(trait_, a)? | &self.needs_one(trait_, &self.types[*i].of(a))?),
+                None => None,
+            },
+        }
+    }
+
+    /// Whether `t` has all of `traits`. The code asks for what that takes.
+    fn has(&mut self, traits: Bounds, t: &Ty) -> bool {
+        let needs = self.needs(&traits, t);
+        let has = needs.is_some();
+        self.asked.extend(needs.into_iter().flatten());
+        has
+    }
+
+    /// A value of type `t` that is made of the `a` that `x` is.
+    fn make(&self, t: &Ty, x: &str, n: usize) -> String {
+        match t {
+            Ty::Int => "1".into(),
+            Ty::List(t) => format!("[{}]", self.make(t, x, n)),
+            Ty::Own(i, t) => {
+                let it = self.make(t, x, n);
+                format!("(T{i} {{ it: {it}, n: {n}, more: {} }})", self.make(&self.types[*i], &it, n))
+            }
+            _ => x.into(),
+        }
+    }
+
+    /// Two values of one type.
+    fn two(&mut self) -> (String, String, Ty) {
+        let (mut x, mut t) = self.vars[self.g.n(self.vars.len())].clone();
+        let like: Vec<String> = self.vars.iter().filter(|(_, u)| *u == t).map(|(y, _)| y.clone()).collect();
+        let mut y = like[self.g.n(like.len())].clone();
+        for _ in 0..self.g.n(3) {
+            let n = 1 + self.g.n(2);
+            (x, y, t) = match (self.g.n(5), &t) {
+                (0 | 1, Ty::Own(_, a)) => (format!("{x}.it"), format!("{y}.it"), (**a).clone()),
+                (2, Ty::Own(i, a)) => (format!("{x}.more"), format!("{y}.more"), self.types[*i].of(a)),
+                (3, t) if self.has(["Give"].into(), &t.clone()) => (format!("Give.give({x}, {y})"), y, t.clone()),
+                (how, _) => {
+                    let a = Box::new(Ty::Param);
+                    let of = if how == 0 { Ty::List(a) } else { Ty::Own(self.g.n(self.types.len()), a) };
+                    (self.make(&of, &x, 1), self.make(&of, &y, n), of.of(&t))
+                }
+            };
+        }
+        (x, y, t)
+    }
+
+    /// Whether two values are the same, or something like that, by one of the traits.
+    fn by(&mut self, trait_: &str, x: &str, y: &str, t: &Ty) -> String {
+        match (trait_, self.g.n(2)) {
+            ("Eq", 0) => format!("{x} == {y}"),
+            ("Eq", _) => format!("is({x}, {y})"),
+            ("Order", 0) => format!("{x} < {y}"),
+            ("Order", _) => format!("Order.compare({x}, {y}) == Equal"),
+            ("Hash", _) => format!("Hash.hash({x}) == Hash.hash({y})"),
+            ("Show", _) => format!("Show.show({x}) == Show.show({y})"),
+            ("Encode", _) => format!("json({x}) == json({y})"),
+            ("Same", _) => format!("Same.same({x}, {y})"),
+            ("Tell", _) => format!("Tell.tell({x}, {y}) == \"a\""),
+            ("Kit", _) => format!("{{ let f: fn({t}, {t}) -> Bool = Kit.kit(); f({x}, {y}) }}"),
+            _ => "true".into(),
+        }
+    }
+
+    fn asks(&mut self) -> String {
+        loop {
+            let (x, y, t) = self.two();
+            match self.g.n(13) {
+                n @ 0..8 if self.has([TRAITS[n]].into(), &t) => return self.by(TRAITS[n], &x, &y, &t),
+                8 => return format!("keyOf({x}) == keyOf({y})"),
+                9 => return ["true", "false"][self.g.n(2)].into(),
+                10.. if !self.fns.is_empty() => {
+                    let i = self.g.n(self.fns.len());
+                    if self.has(self.fns[i].clone(), &t) {
+                        return self.call(i, &x, &y, &t);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn call(&self, i: usize, x: &str, y: &str, t: &Ty) -> String {
+        if i.is_multiple_of(2) { format!("g{i}({x}, {y})") } else { format!("{{ let f: fn({t}, {t}) -> Bool = g{i}(); f({x}, {y}) }}") }
+    }
+
+    /// A text that says something about two values.
+    fn says(&mut self) -> String {
+        loop {
+            let (x, y, t) = self.two();
+            match self.g.n(7) {
+                0 if self.has(["Encode"].into(), &t) => return format!("json({x})"),
+                1 if self.has(["Tell"].into(), &t) => return format!("Tell.tell({x}, {y})"),
+                2 if self.has(["Show"].into(), &t) => return format!("Show.show({x})"),
+                3 => return format!("keyOf({x})"),
+                4 if matches!(t, Ty::Own(..)) => return format!("Int.toText({x}.n)"),
+                5.. => return format!("(if {} {{ \"a\" }} else {{ \"b\" }})", self.asks()),
+                _ => {}
+            }
+        }
+    }
+
+    fn does(&mut self) -> String {
+        let (x, y, t) = self.two();
+        if self.g.n(2) == 0 && self.has(["Mark"].into(), &t) { format!("Mark.mark({x}, {y})") } else { format!("Log.info({})", self.says()) }
+    }
+
+    /// `<a: ..>` with what the code asks for that was written since the last time.
+    fn bounds(&mut self) -> (String, Bounds) {
+        let asked = std::mem::take(&mut self.asked);
+        let bounds: Vec<&str> = asked.iter().copied().collect();
+        (if bounds.is_empty() { "<a>".into() } else { format!("<a: {}>", bounds.join(" + ")) }, asked)
+    }
+
+    /// The impl of `trait_` for the type `i`.
+    fn own(&mut self, i: usize, trait_: &'static str) -> (String, Bounds) {
+        self.asked.clear();
+        let t = Ty::Own(i, Box::new(Ty::Param));
+        let one = matches!(trait_, "Hash" | "Show" | "Encode");
+        self.vars = ["x", "y"][..if one { 1 } else { 2 }].iter().map(|x| (x.to_string(), t.clone())).collect();
+        let method = match trait_ {
+            "Eq" => format!("eq(x: {t}, y: {t}): Bool {{ {} }}", self.asks()),
+            "Order" => format!("compare(x: {t}, y: {t}): Ordering {{ if {} {{ Equal }} else {{ Less }} }}", self.asks()),
+            "Hash" => format!("hash(x: {t}): Int {{ if {} {{ 1 }} else {{ 2 }} }}", self.asks()),
+            "Show" => format!("show(x: {t}): Text {{ {} }}", self.says()),
+            "Encode" => format!("encode(x: {t}): Json {{ Json.from({}) }}", self.says()),
+            "Same" => format!("same(x: {t}, y: {t}): Bool {{ {} }}", self.asks()),
+            "Tell" => format!("tell(x: {t}, y: {t}): Text {{ {} }}", self.says()),
+            "Kit" => format!("kit(): fn({t}, {t}) -> Bool {{ fn(x: {t}, y: {t}) => {} }}", self.asks()),
+            "Mark" => format!("mark(x: {t}, y: {t}): Unit / {{Log}} {{ {} }}", self.does()),
+            "Give" if self.g.n(3) == 0 => format!("give(x: {t}, y: {t}): {t} {{ if {} {{ x }} else {{ y }} }}", self.asks()),
+            "Give" => {
+                self.asked.insert(trait_);
+                format!("give(x: {t}, y: {t}): {t} {{ T{i} {{ ..x, it: Give.give(x.it, y.it) }} }}")
+            }
+            _ => {
+                self.vars = vec![("x".into(), Ty::Param), ("y".into(), Ty::Param)];
+                self.asked.insert(trait_);
+                let (name, param, of) = if trait_ == "From" { ("from", "u: User", ["u", "two()"]) } else { ("new", "n: Int", ["n", "4712"]) };
+                let [x, y] = of.map(|v| format!("let v: a = {trait_}.{name}({v}); v"));
+                let (made, asks) = (self.make(&t, "x", 1), self.asks());
+                format!("{name}({param}): {t} {{ let x = {{ {x} }}; let y = {{ {y} }}; T{i} {{ ..{made}, n: if {asks} {{ 1 }} else {{ 2 }} }} }}")
+            }
+        };
+        let (bounds, asked) = self.bounds();
+        (format!("impl{bounds} {trait_}<{t}> {{ fn {method} }}\n"), asked)
+    }
+
+    fn function(&mut self) -> (String, Bounds) {
+        self.asked.clear();
+        self.vars = vec![("x".into(), Ty::Param), ("y".into(), Ty::Param)];
+        let (i, asks) = (self.fns.len(), self.asks());
+        let (bounds, asked) = self.bounds();
+        let code =
+            if i.is_multiple_of(2) { format!("(x: a, y: a): Bool {{ {asks} }}") } else { format!("(): fn(a, a) -> Bool {{ fn(x: a, y: a) => {asks} }}") };
+        (format!("fn g{i}{bounds}{code}\n"), asked)
+    }
+
+    /// It logs something about the user that it gets and another one, mostly by one of the impls or functions.
+    fn go(&mut self) -> String {
+        self.vars = vec![("u".into(), Ty::User), ("two()".into(), Ty::User)];
+        let own: Vec<(usize, &'static str)> = self.impls.keys().copied().collect();
+        let (n, i, j) = (self.g.n(own.len() + self.fns.len() + 8), self.g.n(self.types.len()), 1 + self.g.n(2));
+        let of = |i: usize, t: Ty| Ty::Own(i, Box::new(t));
+        let user = if self.g.n(3) == 0 { of(i, Ty::User) } else { Ty::User };
+        let values = |me: &Generics, t: &Ty| (me.make(t, "u", 1), me.make(t, "two()", j));
+        let mut does = None;
+        if let Some((i, trait_)) = own.get(n) {
+            let t = of(*i, user);
+            let (x, y) = values(self, &t);
+            does = self.has([*trait_].into(), &t).then(|| match *trait_ {
+                "Mark" => format!("Mark.mark({x}, {y})"),
+                "Tell" => format!("Log.info(Tell.tell({x}, {y}))"),
+                "Show" => format!("Log.info(Show.show({x}))"),
+                "Encode" => format!("Log.info(json({x}))"),
+                "Give" => format!("Log.info(Int.toText(Give.give({x}, {y}).n))"),
+                "From" => format!("let v: {t} = From.from(u); Log.info(Int.toText(v.n))"),
+                "New" => format!("let v: {t} = New.new({}); Log.info(Int.toText(v.n))", ["u.pin", "4711"][self.g.n(2)]),
+                _ => format!("Log.info(if {} {{ \"a\" }} else {{ \"b\" }})", self.by(trait_, &x, &y, &t)),
+            });
+        } else if n < own.len() + self.fns.len() {
+            let i = n - own.len();
+            let (x, y) = values(self, &user);
+            does = self.has(self.fns[i].clone(), &user).then(|| format!("Log.info(if {} {{ \"a\" }} else {{ \"b\" }})", self.call(i, &x, &y, &user)));
+        }
+        let does = does.unwrap_or_else(|| self.does());
+        format!("fn go(u: User): Unit / {{Log}} {{ {does} }}")
+    }
+}
+
+#[tokio::test]
+async fn no_accepted_generic_code_shows_what_a_secret_is() {
+    const LABELS: [&str; 3] = ["S0340", "S0341", "S0348"];
+    // `x == x`, which a lint is against, two functions in one place that don't do the same, and a trait that it asks `a`
+    // for though only a type around it needs one.
+    let harmless = |e: &str| ["eq_op", "S0403", "S0321"].iter().any(|c| e.contains(c));
+    let (seed, count) = (of("LABELS_SEED", 1), of("LABELS_COUNT", 40));
+    let (mut wrong, mut refused, mut own, mut ran) = (vec![], [0, 0], 0, 0);
+    for i in 0..count {
+        let mut g = Generics::new(seed + i);
+        let types: String = g.types.iter().enumerate().map(|(i, t)| format!("type T{i}<a> = {{ it: a, n: Int, more: {t} }}\n")).collect();
+        let mut src = format!("{GENERIC}{types}");
+        let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
+        cb.init().await.unwrap();
+        edit(&mut cb, &src).await.unwrap();
+        let mut todo: Vec<(usize, &'static str)> = g.impls.keys().copied().collect();
+        while !todo.is_empty() || g.fns.len() < 4 {
+            // An impl, or a function that later ones can call. What is refused isn't there.
+            let at = if todo.is_empty() || g.fns.len() < 4 && g.g.n(4) == 0 { None } else { Some(todo.swap_remove(g.g.n(todo.len()))) };
+            let (code, asked) = match at {
+                Some((i, trait_)) => g.own(i, trait_),
+                None => g.function(),
+            };
+            match (edit(&mut cb, &code).await, at) {
+                (Ok(()), at) => {
+                    src += &code;
+                    own += u64::from(at.is_some());
+                    match at {
+                        Some(at) => _ = g.impls.insert(at, Some(asked)),
+                        None => g.fns.push(asked),
+                    }
+                }
+                (Err(e), at) => {
+                    at.and_then(|at| g.impls.remove(&at));
+                    match LABELS.iter().any(|c| e.contains(c)) {
+                        true => refused[0] += 1,
+                        false if harmless(&e) => {}
+                        false => wrong.push(format!("REFUSED {src}{code}\n    {e}")),
+                    }
+                }
+            }
+        }
+        // The same when all of it is new.
+        if i % 2 == 0 {
+            cb = Codebase::new(Arc::new(MemoryStore::new()));
+            cb.init().await.unwrap();
+            edit(&mut cb, &src).await.unwrap_or_else(|e| wrong.push(format!("REFUSED {src}\n    {e}")));
+        }
+        for _ in 0..12 {
+            let go = g.go();
+            match edit(&mut cb, &go).await {
+                Ok(()) => {
+                    let (a, b) = (run(&mut cb, &["one", "go"]).await, run(&mut cb, &["two", "go"]).await);
+                    ran += 1;
+                    if a != b {
+                        wrong.push(format!("SHOWN {src}{go}\n    {a:?}\n    {b:?}"));
+                    }
+                }
+                Err(e) if LABELS.iter().any(|c| e.contains(c)) => refused[1] += 1,
+                Err(e) if harmless(&e) => {}
+                Err(e) => wrong.push(format!("REFUSED {src}{go}\n    {e}")),
+            }
+        }
+    }
+    println!("{own} impls, {} definitions refused, {ran} programs, {} refused, {} wrong", refused[0], refused[1], wrong.len());
+    wrong.sort_by_key(|w| w.len());
+    assert!(wrong.is_empty(), "{}", wrong[..wrong.len().min(4)].join("\n\n"));
+    assert!(own > 5 * count && refused[0] > count && ran > 2 * count && refused[1] > 2 * count, "it tries too little");
 }
 
 /// The checker can't read a plan that code writes itself, so the runtime looks for the labels.

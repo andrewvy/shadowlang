@@ -27,8 +27,8 @@
 //! others.
 
 use crate::core::{
-    FieldTypes, PUBLIC, PUBLIC_EFFECTS, builtin, builtin_typedef, by_hash, eff_base, eff_index, effect_info, is_eff_param, is_local_eff, parse_local_eff,
-    seen_args, subst_params, walk_expr, walk_term_types, walk_type,
+    FieldTypes, PUBLIC, PUBLIC_EFFECTS, builtin, builtin_typedef, by_hash, eff_base, eff_index, effect_info, flat_bounds, is_eff_param, is_local_eff,
+    parse_local_eff, seen_args, subst_params, walk_expr, walk_term_types, walk_type,
 };
 use crate::kept;
 use crate::reach::{self, def_of, name_of};
@@ -143,11 +143,6 @@ fn compared_by(name: &str) -> impl Iterator<Item = (usize, Option<&'static str>)
     // It holds the row that is there against all of the one that is expected.
     let row = (name == "Table.swap").then_some((2, None));
     by_trait.chain(row)
-}
-
-/// Whether a built-in function looks at all that is inside a value, and asks for no trait.
-fn sees_whole(name: &str) -> bool {
-    matches!(name, "Derived.of" | "Table.swap")
 }
 
 /// Builtins that take only Public data: what they get leaves the program's control.
@@ -338,13 +333,18 @@ enum By {
 }
 
 impl By {
+    /// How this trait gets at all that is in a value, if it does.
+    fn of(trait_: &str) -> Option<By> {
+        match trait_ {
+            t if is_comparing(t) => Some(By::Comparing),
+            t if takes_all(t) || t == "Handler" => Some(By::Asking),
+            _ => None,
+        }
+    }
+
     /// Whether it needs this trait.
     fn asks(self, trait_: &str) -> bool {
-        match self {
-            By::Any => false,
-            By::Asking => takes_all(trait_) || trait_ == "Handler",
-            By::Comparing => is_comparing(trait_),
-        }
+        By::of(trait_) == Some(self)
     }
 }
 
@@ -664,29 +664,48 @@ struct Inside<'e> {
     /// The types whose dictionary of a trait was, by that trait and with their arguments.
     turned: HashSet<String>,
     found: Labelled,
+    /// How it gets at values of the type parameters in there. What they hold only a caller knows.
+    open: BTreeSet<By>,
+    /// How impls can do that where the code is: by the traits that it asks for.
+    asked: BTreeSet<By>,
 }
 
 impl<'e> Inside<'e> {
     fn new(env: &'e dyn TypeEnv) -> Inside<'e> {
-        Inside { env, seen: HashSet::new(), turned: HashSet::new(), found: Labelled::new() }
+        Inside { env, seen: HashSet::new(), turned: HashSet::new(), found: Labelled::new(), open: BTreeSet::new(), asked: BTreeSet::new() }
     }
 
     /// Add what is in a value of type `t`. For a function, that is what is in what it gives back.
     fn all(&mut self, t: &Type) {
+        if is_open(t) {
+            self.open.insert(By::Any);
+        }
+        self.held(t);
+    }
+
+    /// Add what an impl may give out of such a value if nothing is known of the impl.
+    fn any(&mut self, t: &Type) {
+        if is_open(t) {
+            self.open.extend(&self.asked);
+        }
+        self.held(t);
+    }
+
+    fn held(&mut self, t: &Type) {
         match t {
-            Type::List { a } | Type::Option { a } => self.all(a),
-            Type::Fn { ret, .. } => self.all(ret),
+            Type::List { a } | Type::Option { a } => self.held(a),
+            Type::Fn { ret, .. } => self.held(ret),
             // The messages of a page stay on the server.
             Type::Named { h, .. } if h == "Html" => {}
             Type::Named { h, args } => {
-                args.iter().flatten().for_each(|a| self.all(a));
+                args.iter().flatten().for_each(|a| self.held(a));
                 if !labelled(t, self.env) || !self.seen.insert(h.clone()) {
                     return;
                 }
                 let Some(td) = self.env.type_def(h) else { return };
                 self.fields(h, &td);
                 let parts = td.record.iter().flatten().map(|(_, t)| t).chain(td.variants.iter().flatten().flat_map(|(_, ts)| ts));
-                parts.for_each(|t| self.all(&unself(t, h)));
+                parts.for_each(|t| self.held(&unself(t, h)));
             }
             _ => {}
         }
@@ -697,9 +716,16 @@ impl<'e> Inside<'e> {
     /// parameters stand for through the traits that it asks for.
     fn through(&mut self, trait_: &str, t: &Type) {
         const MOST: usize = 1000;
-        // An impl of this one only says that a query may compare what is inside.
-        if trait_ == "Column" {
-            return self.all(t);
+        if matches!(t, Type::Param { .. } | Type::Gen { .. }) {
+            self.open.extend(By::of(trait_).filter(|_| is_open(t)));
+            return;
+        }
+        match (trait_, t) {
+            ("Handler", Type::Fn { ret, .. }) => return self.answered(ret, false),
+            ("Handler", _) => return,
+            // An impl of this one only says that a query may compare what is inside.
+            ("Column", _) => return self.any(t),
+            _ => {}
         }
         // Only the type of what is answered has an impl of `Respond`. All else is written as JSON.
         let inside = if trait_ == "Respond" { "Encode" } else { trait_ };
@@ -709,12 +735,12 @@ impl<'e> Inside<'e> {
             Type::Named { h, args } if h != "Html" => (h, args.as_deref().unwrap_or_default()),
             _ => return,
         };
-        if !names_labels(t, self.env) || !self.turned.insert(format!("{trait_} {h}{args:?}")) {
+        if !(names_labels(t, self.env) || is_open(t)) || !self.turned.insert(format!("{trait_} {h}{args:?}")) {
             return;
         }
         // A type that has itself inside for larger arguments has no end.
         if self.turned.len() > MOST || too_large(t) {
-            return self.all(t);
+            return self.any(t);
         }
         if builtin_typedef(h).is_some() {
             return args.iter().for_each(|a| self.through(inside, a));
@@ -740,6 +766,15 @@ impl<'e> Inside<'e> {
         FieldTypes::of(&td, h, args).all().for_each(|t| self.through(inside, t));
     }
 
+    /// Add what a route answers with, as [`answered`] says.
+    fn answered(&mut self, ret: &Type, guard: bool) {
+        match ret {
+            Type::Named { h, args: Some(a) } if h == "Result" && a.len() == 2 => a.iter().skip(usize::from(guard)).for_each(|t| self.through("Respond", t)),
+            t if !guard => self.through("Respond", t),
+            _ => {}
+        }
+    }
+
     fn fields(&mut self, h: &str, td: &TypeDef) {
         let h: Arc<str> = h.into();
         self.found.extend(td.labels.iter().flatten().map(|(at, l)| (Source::Field(h.clone(), at.as_str().into()), *l)));
@@ -749,18 +784,9 @@ impl<'e> Inside<'e> {
 /// What a route answers with that has a label, if its handler returns `ret`. `guard`: that is what
 /// a guard returns, which answers only where it refuses.
 pub fn answered(ret: &Type, guard: bool, env: &dyn TypeEnv) -> Labelled {
-    let mut found = Labelled::new();
-    let mut part = |t: &Type| {
-        let mut inside = Inside::new(env);
-        inside.through("Respond", t);
-        add_labelled(&mut found, inside.found);
-    };
-    match ret {
-        Type::Named { h, args: Some(a) } if h == "Result" && a.len() == 2 => a.iter().skip(usize::from(guard)).for_each(&mut part),
-        t if !guard => part(t),
-        _ => {}
-    }
-    found
+    let mut inside = Inside::new(env);
+    inside.answered(ret, guard);
+    inside.found
 }
 
 thread_local! {
@@ -1168,7 +1194,7 @@ thread_local! {
 /// What the definitions do that `code` names.
 fn named(code: &Expr, env: &dyn TypeEnv) -> HashMap<String, Known> {
     reach::named(code, env, &KNOWN, &|f, known| {
-        let mut w = Walk::new(env, known, f.cycle(), &f.def, None);
+        let mut w = Walk { checked: f.is_checked(env), ..Walk::new(env, known, f.cycle(), &f.def, None) };
         // Nothing is an error without types.
         w.definition().map(|v| w.known(&v)).unwrap_or_default()
     })
@@ -1376,6 +1402,8 @@ struct Walk<'a> {
     quiet: bool,
     /// It has type parameters.
     generic: bool,
+    /// Its code was checked before, so it names the impls that it uses.
+    checked: bool,
     /// What the types of its parameters say about labels.
     says: Vec<Vec<Rc<Says>>>,
     /// The function that the code is in, after those that this one is written in.
@@ -1418,6 +1446,7 @@ impl<'a> Walk<'a> {
             cx,
             quiet: eff.is_empty() && !handles && d.impl_.is_none(),
             generic: d.tparams.iter().flatten().any(|p| !p.eff),
+            checked: false,
             says: (0..params.len()).map(|n| param_says(d, n).1).collect(),
             frames: vec![],
             params: vec![],
@@ -1584,7 +1613,10 @@ impl<'a> Walk<'a> {
             let closed = |t: &Type| !is_open(t) && !names_labels(t, self.env) && plain(t);
             let given = f.does || !params.iter().all(|p| closed(&p.t)) || !self.method_gives(m).is_some_and(|t| plain(&t));
             let typed = |d: &Data| d.from.keys().any(|s| s.is_typed() && (given || *s != Sym::Typed { by: By::Comparing }));
-            let returns = !shows_all && (typed(&r.data) || typed(&f.early));
+            // Whoever looks into a value by a trait that sees all of it is told what its impl shows by
+            // the traits that this one asks for.
+            let whole = |d: &Data| d.from.contains_key(&Sym::Typed { by: By::Any });
+            let returns = [&r.data, &f.early].into_iter().any(|d| if shows_all { whole(d) } else { typed(d) });
             let passes_on = f.limits.keys().any(|(s, _)| typed(&Data::of(*s))) || f.calls.values().any(|c| c.data().any(typed));
             if returns || passes_on {
                 let (id, does) = if returns { ("S0341", "returns") } else { ("S0340", "passes on") };
@@ -2535,7 +2567,7 @@ impl<'a> Walk<'a> {
             }
         }
         // What is in a type parameter only a caller sees.
-        let open = Data { from: self.content(e, Inner::Arg(n), site).from, ..Data::default() };
+        let open = Data { from: self.content_by(e, Inner::Arg(n), Some("Handler"), site).from, ..Data::default() };
         self.keep(given, Label::Personal, why)?;
         self.keep(&open, Label::Personal, why)
     }
@@ -2835,59 +2867,36 @@ impl<'a> Walk<'a> {
         self.content_by(f, of, by, site)
     }
 
-    /// The same, where `f` looks into its argument by the trait `through`.
+    /// The same, where `f` looks into its argument by the trait `through`, or at all of it without
+    /// one.
     fn content_by(&self, f: &Expr, of: Inner, through: Option<&str>, site: Site<'a>) -> Data {
         let (def, t) = (self.def_of(f), self.cx.and_then(|cx| (cx.type_of)(f)));
         let is_closed = |n: usize| n < 64 && site.closed_args & (1 << n) != 0;
-        let (mut held, mut open) = (Labelled::new(), false);
-        let inside = |t: &Type, by: Option<&str>| {
-            let mut inside = Inside::new(self.env);
-            match by.filter(|_| !site.using) {
-                Some(trait_) => inside.through(trait_, t),
-                None => inside.all(t),
-            }
-            inside.found
-        };
-        let by = match (of, through) {
-            (Inner::Params { by }, _) => by,
-            (_, Some(t)) if is_comparing(t) => By::Comparing,
-            _ if matches!(&f.k, ExprKind::Builtin { name, .. } if sees_whole(name)) => By::Any,
-            _ => By::Asking,
-        };
-        let asks = |p: &TParam| p.bounds.iter().flatten().any(|b| by.asks(b));
+        let mut inside = Inside { asked: self.asked(), ..Inside::new(self.env) };
+        let by_trait = |inside: &mut Inside, trait_: &str, t: &Type| if site.using { inside.any(t) } else { inside.through(trait_, t) };
         match (of, &t, &def) {
-            (Inner::Arg(n), Some(Type::Fn { params, .. }), _) if n < params.len() => {
-                (held, open) = (inside(&params[n], through), is_open(&params[n]));
-            }
-            (Inner::Params { by: By::Any }, Some(t), Some(def)) => stands_for(&def.sig, t, &mut |_, t| {
-                add_labelled(&mut held, inside(t, None));
-                open |= is_open(t);
-            }),
-            (Inner::Params { .. }, Some(t), Some(def)) => stands_for(&def.sig, t, &mut |i, t| {
+            (Inner::Arg(n), Some(Type::Fn { params, .. }), _) if n < params.len() => match through {
+                Some(trait_) => by_trait(&mut inside, trait_, &params[n]),
+                None => inside.all(&params[n]),
+            },
+            (Inner::Params { by: By::Any }, Some(t), Some(def)) => stands_for(&def.sig, t, &mut |_, t| inside.all(t)),
+            (Inner::Params { by }, Some(t), Some(def)) => stands_for(&def.sig, t, &mut |i, t| {
                 let Some(p) = def.tparams.iter().flatten().nth(i as usize) else {
                     // It may be any of them.
-                    add_labelled(&mut held, inside(t, None));
-                    open |= is_open(t);
-                    return;
+                    return inside.any(t);
                 };
-                if !asks(p) {
-                    return;
-                }
-                for b in p.bounds.iter().flatten().filter(|b| by.asks(b)) {
-                    match t {
-                        Type::Fn { ret, .. } if b == "Handler" => {
-                            if self.noted.is_none() {
-                                add_labelled(&mut held, answered(ret, false, self.env));
-                            }
-                        }
-                        t if sees_all(b) => _ = add_labelled(&mut held, inside(t, Some(b))),
-                        _ => {}
-                    }
-                }
-                open |= is_open(t);
+                // What routes answer that the code makes is for `answered`.
+                let counts = |b: &&String| by.asks(b) && !(self.noted.is_some() && *b == "Handler");
+                p.bounds.iter().flatten().filter(counts).for_each(|b| by_trait(&mut inside, b, t));
             }),
-            (Inner::Arg(n), None, _) => open = !is_closed(n),
-            (Inner::Params { .. }, None, Some(def)) => {
+            (Inner::Arg(n), None, _) if is_closed(n) => {}
+            (Inner::Arg(_), None, _) if through.is_some() => inside.open = self.by_impls(f, |_| true),
+            // The code names the impl for each trait that the definition asks for.
+            (Inner::Params { by: by @ (By::Asking | By::Comparing) }, None, Some(def)) if self.checked => {
+                let bounds = flat_bounds(def.tparams.as_deref());
+                inside.open = self.by_impls(f, |n| bounds.get(n).is_none_or(|(_, b)| by.asks(b)));
+            }
+            (Inner::Params { by }, None, Some(def)) => {
                 // Those of its type parameters that such an argument is for stand for nothing open.
                 let mut settled = HashSet::new();
                 if let Type::Fn { params, .. } = &def.sig {
@@ -2899,16 +2908,49 @@ impl<'a> Walk<'a> {
                         });
                     }
                 }
-                let counts = |p: &TParam| !p.eff && (by == By::Any || asks(p));
-                open = def.tparams.iter().flatten().enumerate().any(|(i, p)| counts(p) && !settled.contains(&(i as u32)));
+                let counts = |p: &TParam| !p.eff && (by == By::Any || p.bounds.iter().flatten().any(|b| by.asks(b)));
+                if def.tparams.iter().flatten().enumerate().any(|(i, p)| counts(p) && !settled.contains(&(i as u32))) {
+                    inside.open = if by == By::Any { [By::Any].into() } else { self.asked() };
+                }
             }
-            _ => open = true,
+            _ => inside.open = [By::Any].into(),
         }
+        let Inside { found, open, .. } = inside;
         Data {
-            level: highest(&held),
-            names: if self.noted.is_some() { held } else { Labelled::new() },
-            from: if open && self.generic { Data::of(Sym::Typed { by }).from } else { BTreeMap::new() },
+            level: highest(&found),
+            names: if self.noted.is_some() { found } else { Labelled::new() },
+            from: open.into_iter().filter(|_| self.generic).map(|by| (Sym::Typed { by }, Label::Public)).collect(),
         }
+    }
+
+    /// How impls can get at values of the definition's type parameters: by the traits that it asks
+    /// for. An impl that gets at them without one is refused.
+    fn asked(&self) -> BTreeSet<By> {
+        self.d.tparams.iter().flatten().flat_map(|p| p.bounds.iter().flatten()).filter_map(|b| By::of(b)).collect()
+    }
+
+    /// How the impls do that which `f` is called with here. `counts` says which of them are asked
+    /// about, by number.
+    fn by_impls(&self, f: &Expr, counts: impl Fn(usize) -> bool) -> BTreeSet<By> {
+        if !self.checked {
+            return self.asked();
+        }
+        let impls = match &f.k {
+            ExprKind::Method { d: Some(d), .. } => std::slice::from_ref(&**d),
+            ExprKind::Ref { d: Some(d), .. } | ExprKind::CRef { d: Some(d), .. } | ExprKind::BRef { d: Some(d), .. } | ExprKind::Builtin { d: Some(d), .. } => {
+                d
+            }
+            _ => &[],
+        };
+        let (bounds, mut by) = (flat_bounds(self.d.tparams.as_deref()), BTreeSet::new());
+        for (_, d) in impls.iter().enumerate().filter(|(n, _)| counts(*n)) {
+            walk_expr(d, &mut |e| {
+                if let ExprKind::Dict { i } = &e.k {
+                    by.extend(bounds.get(*i as usize).and_then(|(_, b)| By::of(b)));
+                }
+            });
+        }
+        by
     }
 
     /// The label of what a field path (`.by.email`) leads to, where it is written, and what its
