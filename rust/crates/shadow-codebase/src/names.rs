@@ -393,6 +393,11 @@ impl<'a> Refs<'a> {
         Refs { before, now, was, came }
     }
 
+    /// The namespace before the edit.
+    pub(crate) fn before(&self) -> &Naming<'a> {
+        &self.before
+    }
+
     fn now<'b>(&'b self, name: &'b str) -> &'b str {
         self.now.get(name).map_or(name, String::as_str)
     }

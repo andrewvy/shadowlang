@@ -576,7 +576,7 @@ patch #bee9eab9ed  #007cecbc82 -> #f5ba15fdfb
 
 Without a file that has the function, `shadow scratch priorityLabel --out edit.shd` writes its source to one, and `shadow save edit.shd` saves what you change there.
 
-`~` is your change. Each `↻` line is a definition that *uses* `priorityLabel`, directly or indirectly. They were updated to point at the new version automatically, which gives them new hashes too. You didn't touch them, and you didn't have to.
+`~` is your change. Each `↻` line is a definition that *uses* `priorityLabel`, directly or indirectly. They were updated to point at the new version automatically, which gives them new hashes too. You didn't touch them, and you didn't have to. That holds for a file with all of them too: only what reads differently is your change, so two people who each save the whole file only get in each other's way where both changed the same definition.
 
 Two functions with the same body have the same hash, but they are still two functions. A caller stays with the name it was written with: editing one of them moves that one's callers and leaves the other's alone.
 
