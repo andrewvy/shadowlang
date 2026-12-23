@@ -526,6 +526,45 @@ async fn a_server_goes_on_where_the_queue_is() {
     }
 }
 
+/// Three servers work on one queue, and one of them starts later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_job_runs_once_across_servers() {
+    let mut fx = setup(2).await;
+    let f = fx.hash("bump").await;
+    let (store, now) = (fx.store.clone(), now());
+    for i in 0..200 {
+        let at = if i % 5 == 0 { now + i * 10 } else { 0 };
+        bg::enqueue(&*store, "prod", &bg::JobEntry { at, ..job(&f, &format!("job-{i}"), None) }).await.unwrap();
+        if i == 100 {
+            fx.serve(store.clone()).await;
+        }
+    }
+    until(|| async { bg::pending(&*store, "prod").await.unwrap().is_empty().then_some(()) }).await;
+    let ran: Vec<String> = rows(&fx).await.into_iter().filter(|r| r.contains("job-")).collect();
+    assert_eq!(ran.len(), 200);
+    assert!(ran.iter().all(|r| r.contains("\"n\":1")), "{ran:?}");
+    for s in fx.servers {
+        s.stop().await;
+    }
+}
+
+/// Each call of a bucket takes a while, so a server doesn't start one job after the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn several_jobs_start_at_once() {
+    let store = Arc::new(Watched::default());
+    let mut fx = setup_on(0, store.clone(), store.clone()).await;
+    let f = fx.hash("bump").await;
+    for i in 0..40 {
+        bg::enqueue(&*store, "prod", &job(&f, &format!("job-{i}"), None)).await.unwrap();
+    }
+    fx.serve(store.clone()).await;
+    until(|| async { bg::pending(&*store, "prod").await.unwrap().is_empty().then_some(()) }).await;
+    // 16 may run at a time, and one of them can be the schedule's.
+    let at_once = store.at_once.load(Relaxed);
+    assert!((8..=16).contains(&at_once), "{at_once}");
+    fx.servers.remove(0).stop().await;
+}
+
 /// Two jobs with one key are in the queue, as whoever queued the second stopped before it could
 /// see that the first has the key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -574,12 +613,14 @@ async fn a_job_that_answers_err_is_tried_again() {
     }
 }
 
-/// A store that counts how often the queues are looked into.
+/// A store that counts how often the queues are looked into, and how many jobs are started at once.
 #[derive(Default)]
 struct Watched {
     inner: MemoryStore,
     jobs: AtomicUsize,
     workflows: AtomicUsize,
+    starting: AtomicUsize,
+    at_once: AtomicUsize,
 }
 
 #[async_trait]
@@ -594,6 +635,11 @@ impl ObjectStore for Watched {
         self.inner.put_if_absent(key, body).await
     }
     async fn put_if_match(&self, key: &str, body: &str, etag: Option<&str>) -> shadow_store::Result<Option<String>> {
+        if etag.is_none() && key.contains("/jobs/s/") {
+            self.at_once.fetch_max(self.starting.fetch_add(1, Relaxed) + 1, Relaxed);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            self.starting.fetch_sub(1, Relaxed);
+        }
         self.inner.put_if_match(key, body, etag).await
     }
     async fn list(&self, prefix: &str) -> shadow_store::Result<Vec<String>> {
