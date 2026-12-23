@@ -10,6 +10,7 @@
 //! `shadow-libs/tests/it/jets.rs` checks that every hash below is the std definition it names, and
 //! that each jet answers as its definition does over a corpus of inputs.
 
+use crate::builtins::overflow;
 use crate::cost::{chars, copied, cut, items, pairs, pieces, repeated, sought};
 use crate::eval::{MAX_LIST, R, Runtime, fail, joined_size, repeated_size, sized};
 use crate::items::Items;
@@ -312,7 +313,7 @@ fn native(name: &str) -> Jet {
                 return Ok(arg(a, 0).clone());
             }
             fits(len)?;
-            let keep = (n.max(3) - 3) as usize;
+            let keep = less(n, 3)?.max(0) as usize;
             sized(Value::text(format!("{}...", text::chars(t)[..keep.min(len)].concat())))
         },
         "std.Text.words" => |rt, a, _| {
@@ -419,6 +420,11 @@ fn repeat_count(n: i64) -> R<usize> {
     Ok(n.max(0) as usize)
 }
 
+/// `a - b`, which must fit in an Int.
+fn less(a: i64, b: i64) -> R<i64> {
+    a.checked_sub(b).map_or_else(|| overflow(&format!("{a} - {b}")), Ok)
+}
+
 /// `Text.join(List.take(Text.chars(Text.repeat(fill, width)), width - Text.length(t)), "")`.
 fn padding(rt: &Runtime, t: &str, width: i64, fill: &str) -> R<String> {
     let n = repeat_count(width)?;
@@ -429,7 +435,7 @@ fn padding(rt: &Runtime, t: &str, width: i64, fill: &str) -> R<String> {
     if !cs.is_empty() {
         fits(cs.len())?;
     }
-    let need = width.saturating_sub(text::count(t) as i64).max(0) as usize;
+    let need = less(width, text::count(t) as i64)?.max(0) as usize;
     Ok(cs[..need.min(cs.len())].concat())
 }
 

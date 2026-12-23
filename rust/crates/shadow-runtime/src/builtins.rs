@@ -169,7 +169,7 @@ fn group(rt: &Runtime, g: u8, name: &str, args: &[Value], dicts: &[Value]) -> Op
     }
 }
 
-fn overflow<T>(what: &str) -> R<T> {
+pub(crate) fn overflow<T>(what: &str) -> R<T> {
     fail("runtime", format!("Int overflow: {what} does not fit in a 64-bit whole number"))
 }
 
