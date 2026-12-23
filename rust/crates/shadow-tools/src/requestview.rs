@@ -5,6 +5,7 @@
 use serde_json::{Value, json};
 use shadow_core::error::ShadowError;
 use shadow_core::short_hash;
+use shadow_core::text::plain;
 use shadow_deploy::comments::{self, About, Comment, Verdict};
 use shadow_deploy::compare::{Entry, Outline};
 use shadow_deploy::env::Environments;
@@ -153,10 +154,10 @@ async fn merge_request(envs: &mut Environments, n: u64, all: bool, reader: Reade
     v.checks = requests::checks(envs, &v).await?;
     let mut t = vec![line(&v.request)];
     if !v.request.description.is_empty() {
-        t.push(format!("\n{}", v.request.description));
+        t.push(format!("\n{}", plain(&v.request.description)));
     }
     t.push(format!("\n{}:", count(v.changes.len() as i64, "change")));
-    t.extend(v.changes.iter().map(|c| format!("  {}  {}  {}", short_hash(&c.id), c.author, c.intent)));
+    t.extend(v.changes.iter().map(|c| format!("  {}  {}  {}", short_hash(&c.id), plain(&c.author), plain(&c.intent))));
     t.extend(outline(&o, n, reader));
     t.extend(v.comments.iter().map(|c| format!("\n{}", comment(c))));
     t.extend(standing(&v, reader));
@@ -179,7 +180,7 @@ pub fn line(r: &Request) -> String {
     if !again.is_empty() {
         asks.push_str(&format!("  revised for {}", names(again)));
     }
-    format!("#{:<4} {state:<8} {} -> {}  {}  by {}{asks}", r.n, r.source, r.target, r.title, r.author)
+    plain(&format!("#{:<4} {state:<8} {} -> {}  {}  by {}{asks}", r.n, r.source, r.target, r.title, r.author)).into()
 }
 
 /// What someone said, with what they decided and what it is about.
@@ -197,7 +198,7 @@ pub fn comment(c: &Comment) -> String {
     let line = c.line.map(|k| format!(":{k}")).unwrap_or_default();
     let on = c.name.as_deref().map(|n| format!(" on {n}{line}")).unwrap_or_default();
     let text = if c.text.is_empty() { String::new() } else { format!(": {}", c.text) };
-    format!("{} {}{did}{on}{text}", c.at, c.author)
+    plain(&format!("{} {}{did}{on}{text}", c.at, c.author)).into()
 }
 
 /// Every diff when all of them were read, else a line per name and how to read one.

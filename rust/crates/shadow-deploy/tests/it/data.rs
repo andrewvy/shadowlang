@@ -213,10 +213,10 @@ async fn request(live: &mut Live, source: &str) -> Outline {
 async fn outline(cb: &mut Codebase, from: &str, to: &str) -> Outline {
     let mut wrote = vec![];
     for (id, p) in between(cb, Some(from), to).await.unwrap() {
-        wrote.push(Wrote::patch(cb, &id, &p).await);
+        wrote.push(Wrote::patch(cb, &id, &p).await.unwrap());
     }
     let (before, after) = (cb.get_ns(from).await.unwrap(), cb.get_ns(to).await.unwrap());
-    Comparison::new(cb, before, after, &wrote).await.outline(cb, 1000, None, None).await
+    Comparison::new(cb, before, after, &wrote).await.unwrap().outline(cb, 1000, None, None).await.unwrap()
 }
 
 fn entries(o: &Outline) -> Vec<String> {

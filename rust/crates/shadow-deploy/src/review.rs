@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use shadow_core::ast::Label;
 use shadow_core::short_hash;
+use shadow_core::text::plain;
 use shadow_lang::core::{sql_name, table_eff, table_library};
 use shadow_runtime::router::ROUTER;
 use shadow_runtime::rules::{OnDelete, listed};
@@ -315,7 +316,7 @@ pub fn format_review(r: &Review) -> String {
         out.push(String::new());
         out.push("WARNING: the evidence rebuilt here does not match what the request recorded. Do not approve.".into());
     }
-    out.join("\n")
+    plain(&out.join("\n")).into()
 }
 
 /// What the newest of these changes say, each in a line that can't be taken for one of the screen's.

@@ -39,7 +39,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shadow_codebase::{BranchPtr, Change, Codebase, EditResult, Held, NsMap, Todo};
 use shadow_core::error::{DiagParts, ShadowError};
+use shadow_core::text::plain;
 use shadow_store::{ObjectStore, PARALLEL_READS};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 pub use crate::comments::{Comment, MAX_COMMENTS, MAX_TEXT, Verdict};
@@ -867,9 +869,9 @@ fn merged_as(n: u64, title: &str) -> String {
 }
 
 /// What a change says that it does, in a line: of one that merged a request, the request's title.
-pub fn title_of(intent: &str) -> &str {
+pub fn title_of(intent: &str) -> Cow<'_, str> {
     let line = intent.lines().next().unwrap_or_default().trim();
-    line.strip_prefix("merge request #").and_then(|t| t.split_once(": ")).map_or(line, |(_, title)| title)
+    plain(line.strip_prefix("merge request #").and_then(|t| t.split_once(": ")).map_or(line, |(_, title)| title))
 }
 
 /// The number of the merge request that a change merged, as people write it: `#2`.
@@ -929,7 +931,7 @@ pub fn review_text(v: &View) -> String {
         t.push(String::new());
         t.push(format!("Not mergeable yet: {b}"));
     }
-    t.join("\n")
+    plain(&t.join("\n")).into()
 }
 
 /// The names a request changes, as text: the code, then its tests (as the page shows them).
@@ -1000,7 +1002,7 @@ pub async fn view(cb: &mut Codebase, trust: Option<&Trust>, n: u64) -> Result<Vi
     if let Some(d) = diff {
         let names: Vec<&String> = d.written.iter().chain(&d.follows).collect();
         v.more_names = names.len().saturating_sub(MAX_NAMES);
-        v.names = d.read(cb, &names[..names.len().min(MAX_NAMES)]).await;
+        v.names = d.read(cb, &names[..names.len().min(MAX_NAMES)]).await?;
     }
     Ok(v)
 }
@@ -1011,7 +1013,7 @@ pub async fn outline(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Op
     let (mut v, diff) = compared(cb, trust, n, since).await?;
     confirm(cb, &mut v).await?;
     let o = match diff {
-        Some(d) => d.outline(cb, room, None, None).await,
+        Some(d) => d.outline(cb, room, None, None).await?,
         None => Outline::default(),
     };
     Ok((v, o))
@@ -1021,10 +1023,10 @@ pub async fn outline(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Op
 /// Names it doesn't change are left out.
 pub async fn entries(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Option<usize>, names: &[&str]) -> Result<Vec<Entry>> {
     let (_, diff) = compared(cb, trust, n, since).await?;
-    Ok(match diff {
+    match diff {
         Some(d) => d.entries(cb, names).await,
-        None => vec![],
-    })
+        None => Ok(vec![]),
+    }
 }
 
 /// Look for what `unconfirmed` says, in all of the request's code. Only for a review as a whole:
@@ -1080,7 +1082,7 @@ pub async fn compared(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: O
         v.changes = cb.get_changes(&m.changes).await?;
         let (before, after) = (cb.get_ns(&m.base).await?, cb.get_ns(&m.result).await?);
         let wrote: Vec<Wrote> = v.changes.iter().map(Wrote::change).collect();
-        let diff = Comparison::new(cb, before, after, &wrote).await;
+        let diff = Comparison::new(cb, before, after, &wrote).await?;
         lay_out(&mut v, Some(&diff));
         return Ok((v, Some(diff)));
     }
@@ -1107,13 +1109,13 @@ pub async fn compared(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: O
         Err(e) => return Err(e),
     };
     let wrote: Vec<Wrote> = p.changes.iter().map(Wrote::change).collect();
-    let whole = Comparison::new(cb, p.before.clone(), p.ns.clone(), &wrote).await;
+    let whole = Comparison::new(cb, p.before.clone(), p.ns.clone(), &wrote).await?;
     let diff = match earlier {
         Some(heads) => match cb.preview(&v.request.target, &heads).await {
             Ok(was) => {
                 let read: HashSet<&String> = was.changes.iter().map(|c| &c.id).collect();
                 let wrote: Vec<Wrote> = p.changes.iter().filter(|c| !read.contains(&c.id)).map(Wrote::change).collect();
-                Comparison::new(cb, was.ns, p.ns.clone(), &wrote).await.part_of(whole)
+                Comparison::new(cb, was.ns, p.ns.clone(), &wrote).await?.part_of(whole)
             }
             // That revision couldn't be applied, so nobody has read a result of it.
             Err(e) if e.id.is_some() => whole,

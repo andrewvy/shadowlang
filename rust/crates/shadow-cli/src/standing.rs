@@ -92,7 +92,7 @@ fn laid_out(look: &Look, rows: &[Row]) -> Vec<String> {
     let mut after: Vec<Vec<String>> = rows.iter().map(made).collect();
     let mut room = usize::MAX;
     if let Some(columns) = look.columns {
-        let longest = rows.iter().map(|r| width(r.said.title()) + width(&tail(r))).max().unwrap_or(0);
+        let longest = rows.iter().map(|r| width(&r.said.title()) + width(&tail(r))).max().unwrap_or(0);
         let left = |after: &[Vec<String>]| columns.saturating_sub(taken(&before) + taken(after));
         for i in 0..2 {
             if left(&after) < longest.min(TELLING) {
@@ -103,7 +103,7 @@ fn laid_out(look: &Look, rows: &[Row]) -> Vec<String> {
     }
     let row = |((r, mut cells), after): ((&Row, Vec<String>), Vec<String>)| {
         let tail = tail(r);
-        cells.push(cut(r.said.title(), room.saturating_sub(width(&tail)).max(TELLING / 2)) + &tail);
+        cells.push(cut(&r.said.title(), room.saturating_sub(width(&tail)).max(TELLING / 2)) + &tail);
         cells.extend(after);
         cells
     };
@@ -142,7 +142,7 @@ pub(crate) async fn environments(ws: &mut Workspace, on: Option<&str>, json: boo
 pub(crate) async fn of(ws: &mut Workspace, env: &str, on: Option<&str>) -> R<Option<String>> {
     let branch = beside(ws, on).await?;
     let place = ws.envs.places(branch).await?.into_iter().find(|(e, _)| e == env).map(|(_, x)| x);
-    let said = |x: Place| [stands(&x, branch), x.change().map(|c| cut(c, WIDE)).unwrap_or_default()];
+    let said = |x: Place| [stands(&x, branch), x.change().map(|c| cut(&c, WIDE)).unwrap_or_default()];
     Ok(place.map(|x| said(x).into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(": ")))
 }
 
@@ -192,7 +192,7 @@ fn with_changes(look: &Look, mut rows: Vec<Vec<String>>, all: &[(String, Place)]
     let before: usize = widths(&rows).iter().filter(|w| **w > 0).map(|w| w + 2).sum();
     let room = look.columns.map_or(WIDE, |c| c.saturating_sub(before).clamp(WIDE / 3, WIDE));
     for (row, (_, x)) in rows.iter_mut().zip(all) {
-        row.extend(x.change().map(|c| cut(c, room)));
+        row.extend(x.change().map(|c| cut(&c, room)));
     }
     table(&rows)
 }

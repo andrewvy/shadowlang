@@ -2,6 +2,7 @@
 //! reads it, and color at a terminal. Anywhere else the words are the same, without the color.
 
 use crate::util::{day, handle, now_ms, parse_iso};
+use shadow_core::text::plain;
 use shadow_core::version::{color_of, digits_of, name_of};
 
 /// The colors of versions among a terminal's 256: blue, orange, pink and green, as on a Hub.
@@ -82,7 +83,7 @@ impl Look {
 
     /// `you`, `ada`, `agent:claude`.
     pub fn who(&self, principal: &str) -> String {
-        if self.me.as_deref() == Some(principal) { "you".into() } else { handle(principal).into() }
+        if self.me.as_deref() == Some(principal) { "you".into() } else { plain(handle(principal)).into() }
     }
 
     /// As many of these names as fit in a line after `before` columns of something else, and how
@@ -222,6 +223,7 @@ mod tests {
         assert_eq!(color.version(V), "\x1b[38;5;71m■\x1b[39m fluent-oasis \x1b[2m29cf17\x1b[22m");
         assert_eq!((plain.version("(empty)"), plain.done("dev")), ("(empty)".into(), "✓ dev".into()));
         assert_eq!((plain.who("human:ada"), color.who("human:ada"), color.who("agent:claude")), ("ada".into(), "you".into(), "agent:claude".into()));
+        assert_eq!(color.who("agent:\x1b[31mclaude"), "agent:\\u001b[31mclaude");
         assert_eq!(plain.signed('-', "GET /old"), "- GET /old");
         assert_eq!(color.dim(""), "");
     }

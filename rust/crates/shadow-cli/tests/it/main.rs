@@ -37,4 +37,6 @@ mod standing;
 mod std_upgrade;
 mod story;
 mod surface;
+#[cfg(target_os = "linux")]
+mod terminal;
 mod trust_rules;
