@@ -9,6 +9,7 @@ mod examples;
 
 mod agents;
 mod algorithms;
+mod any_folder;
 mod approve;
 mod changes;
 mod changes_rehash;

@@ -1,7 +1,7 @@
 //! The files that `shadow dev` follows, and what they say once somebody has written to one. It
 //! looks at them several times a second, which works on every file system.
 
-use crate::saving::{path_of, project, sources};
+use crate::saving::{from_here, path_of, project, sources};
 use crate::workspace::{R, Workspace, err, err_help};
 use crate::{assets_named, saving};
 use shadow_tools::workbench::is_workbench;
@@ -115,18 +115,15 @@ impl Written {
 pub struct Files {
     /// The folder of which all are followed. None: only those that were named.
     folder: Option<PathBuf>,
-    /// The one that their labels start from.
-    here: PathBuf,
     pub all: Vec<Written>,
     walks: Instant,
 }
 
 impl Files {
     pub fn new(ws: &Workspace, named: &[String]) -> R<Files> {
-        let here = std::env::current_dir().and_then(std::fs::canonicalize).unwrap_or_default();
         // A store that is kept somewhere else says nothing about where the project is.
-        let folder = if ws.root.ends_with(".shadow") { project(ws) } else { here.clone() };
-        let mut files = Files { folder: named.is_empty().then_some(folder), here, all: vec![], walks: Instant::now() };
+        let folder = || if ws.root.ends_with(".shadow") { project(ws) } else { std::env::current_dir().and_then(std::fs::canonicalize).unwrap_or_default() };
+        let mut files = Files { folder: named.is_empty().then(folder), all: vec![], walks: Instant::now() };
         for name in named {
             if saving::guide_of(name)?.is_some() {
                 return Err(err_help(
@@ -154,8 +151,7 @@ impl Files {
         let Some(folder) = self.folder.as_ref().filter(|_| began >= self.walks) else { return };
         for full in sources(folder) {
             if !self.all.iter().any(|w| w.full == full) {
-                let label = full.strip_prefix(&self.here).map(|p| p.to_string_lossy().into_owned());
-                let label = label.unwrap_or_else(|_| path_of(ws, &full.to_string_lossy()));
+                let label = from_here(&full);
                 self.all.push(Written::new(ws, full, label));
             }
         }

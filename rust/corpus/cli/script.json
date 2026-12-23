@@ -2,7 +2,7 @@
   {
     "code": 1,
     "stdout": "",
-    "stderr": "error[S0504]: no workspace at <work>\\.shadow\nhelp: create one here with `shadow init`, or point SHADOW_HOME at an existing store\n\nFor more information about this error, try `shadow explain S0504`.\n"
+    "stderr": "error[S0504]: there is no project in <work>/.shadow, which SHADOW_HOME names\nhelp: make one there with `shadow init`\n\nFor more information about this error, try `shadow explain S0504`.\n"
   },
   {
     "code": 0,
