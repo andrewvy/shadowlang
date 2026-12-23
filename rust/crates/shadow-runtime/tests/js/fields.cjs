@@ -2,11 +2,11 @@
 // Usage: node fields.cjs <chrome> <case.json>. Prints "ok", or what differs.
 "use strict";
 const http = require("http"), fs = require("fs"), { open } = require("./browser.cjs");
-const [, , chrome, file] = process.argv, { csp, code, script, page, kinds } = JSON.parse(fs.readFileSync(file, "utf8"));
+const [, , chrome, file] = process.argv, { csp, code, script, page, kinds, names } = JSON.parse(fs.readFileSync(file, "utf8"));
 
 (async () => {
   // `/slow` stops in the middle of the first island for a while.
-  const half = page.indexOf('<ul') + 40, server = http.createServer((q, r) => { if (q.url === "/slow") { r.writeHead(200, { "content-type": "text/html; charset=utf-8", "content-security-policy": csp }); r.write(page.slice(0, half)); return setTimeout(() => r.end(page.slice(half)), 400); } const [type, body] = q.url === code ? ["text/javascript", script] : q.url === kinds.code ? ["text/javascript", kinds.script] : q.url === "/kinds" ? ["text/html", kinds.page] : ["text/html", q.url === "/" ? page : "elsewhere"]; r.writeHead(200, { "content-type": type + "; charset=utf-8", "content-security-policy": csp }); r.end(body); });
+  const half = page.indexOf('<ul') + 40, server = http.createServer((q, r) => { if (q.url === "/slow") { r.writeHead(200, { "content-type": "text/html; charset=utf-8", "content-security-policy": csp }); r.write(page.slice(0, half)); return setTimeout(() => r.end(page.slice(half)), 400); } const [type, body] = q.url === code ? ["text/javascript", script] : q.url === kinds.code ? ["text/javascript", kinds.script] : q.url === "/kinds" ? ["text/html", kinds.page] : q.url === names.code ? ["text/javascript", names.script] : q.url === "/names" ? ["text/html", names.page] : ["text/html", q.url === "/" ? page : "elsewhere"]; r.writeHead(200, { "content-type": type + "; charset=utf-8", "content-security-policy": csp }); r.end(body); });
   await new Promise(ok => server.listen(0, "127.0.0.1", ok));
   const browser = await open(chrome), p = await browser.page(), wrong = [];
   const is = (what, now, want) => { if (JSON.stringify(now) !== JSON.stringify(want)) wrong.push(`${what}: ${JSON.stringify(now)}, not ${JSON.stringify(want)}`); };
@@ -52,6 +52,11 @@ const [, , chrome, file] = process.argv, { csp, code, script, page, kinds } = JS
   // What the server put in the input is the same thing in the browser.
   const k = await browser.page(); await k.go(`http://localhost:${server.address().port}/kinds`); await k.run(() => new Promise(r => setTimeout(r, 300))); await k.click("#go");
   const [here, there] = await k.run(() => ["live-island li, live-island p", "main > ul > li, main > p"].map(q => [...document.querySelectorAll(q)].map(n => n.textContent))); is("rows of the input", here.length, 5); is("the input", here, there);
+  // Forms and fields may be called what they like. What the test asks the page for is hidden by those names as well.
+  const n = await browser.page(); await n.go(`http://localhost:${server.address().port}/names`); await n.run(() => new Promise(r => setTimeout(r, 300)));
+  const byId = (id, does) => n.run((id, does) => { const get = id => Document.prototype.getElementById.call(document, id), x = get(id); if (does === "type") { const f = HTMLFormElement.prototype[Symbol.iterator].call(get("f")).next().value; f.value = "2"; f.dispatchEvent(new InputEvent("input", { bubbles: true })); } else if (does) x.click(); const y = get(id); return y instanceof HTMLFormElement ? "form" : y?.textContent ?? "none"; }, id, does);
+  await byId("send", "click"); is("a form with names of its own", await byId("said"), '{"action":"1","children":1,"elements":1,"remove":"1"}'); await byId("f", "type"); is("a field in it", await byId("said"), "typed 2");
+  await byId("turn", "click"); is("the form is gone", [await byId("gone"), await byId("f")], ["gone", "none"]); await byId("turn", "click"); is("the form is back", [await byId("gone"), await byId("f")], ["none", "form"]); is("errors with names", n.errors, []);
   await browser.close(); server.closeAllConnections(); server.close();
   console.log(wrong.length ? wrong.join("\n") : "ok");
 })().catch(e => { console.log(e.stack); process.exit(1); });

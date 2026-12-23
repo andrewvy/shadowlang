@@ -1150,6 +1150,30 @@ at /spy-pages
 - <body>
 + <body title="90">
 
+## names: open /names
+at /names
+
+## names: click ok
+asks GET /n live
+asks POST /json application/json {"action":"1","addEventListener":"1","closest":"1","contains":"1","elements":"1","getAttribute":"1","id":"1","insertBefore":"1","nextElementSibling":"1","parentElement":"1","querySelectorAll":"1","remove":"1","setAttribute":"1"}
+-   0
++   <b>
++    1
+
+## names: click no
+asks POST /no application/json {"action":"1","addEventListener":"1","closest":"1","contains":"1","elements":"1","getAttribute":"1","id":"1","insertBefore":"1","nextElementSibling":"1","parentElement":"1","querySelectorAll":"1","remove":"1","setAttribute":"1"}
++   <p class="live-error" live-error="" role="alert">
++    too short
+
+## names: click ok
+asks GET /n live
+asks POST /json application/json {"action":"1","addEventListener":"1","closest":"1","contains":"1","elements":"1","getAttribute":"1","id":"1","insertBefore":"1","nextElementSibling":"1","parentElement":"1","querySelectorAll":"1","remove":"1","setAttribute":"1"}
+-    1
++    2
+-   <p class="live-error" live-error="" role="alert">
+-    too short
++   <p class="live-error" live-error="" role="alert" hidden="">
+
 ## accents: open /accents-page#a=1&b=2&c=3
 asks GET /accent live
 waits 2000

@@ -1,7 +1,10 @@
 // The browser's side of `Page` (page.shd): one short function for each operation, `Page_` and its name, and the queue that
 // hands events to live.shd one at a time. What comes out has the type it says; text is NFC, as all Text is, but HTML is left
 // as it came. One `const` or `let` at the start of a line for each; the script gets those that it uses.
-const doc = document;
+// A form gives its fields by their names before its own properties, and so does the document with its forms and pictures: a
+// field may be called `remove`. This gives what the browser means by a name.
+const real = n => n === document || n instanceof HTMLFormElement ? new Proxy(n, { get: (_, k) => { const x = Reflect.get(Object.getPrototypeOf(n), k, n); return typeof x == 'function' ? x.bind(n) : x; }, set: (_, k, v) => Reflect.set(Object.getPrototypeOf(n), k, v, n) }) : n;
+const doc = real(document);
 const plain = t => { t = String(t ?? ''); return joins.test(t) ? t.toWellFormed().normalize('NFC') : t; };
 const orNone = t => t == null ? null : plain(t);
 const round = x => Math.round(Number(x) || 0);
@@ -22,7 +25,8 @@ const emit = e => {
   } finally { busy = false; }
 };
 const send = (name, more) => emit({ name, id: 0, target: null, by: null, key: '', detail: '', held: [], ...more });
-const heard = (name, e) => send(name, { e, target: e.target?.nodeType ? e.target.nodeType === 1 ? e.target : e.target.parentElement : null, by: e.submitter, key: plain(e.key),
+const elementAt = n => { const { nodeType, parentElement } = real(n) ?? {}; return nodeType === 1 ? n : nodeType ? parentElement : null; };
+const heard = (name, e) => send(name, { e, target: elementAt(e.target), by: e.submitter, key: plain(e.key),
   held: [e.ctrlKey && 'ctrl', e.metaKey && 'meta', e.shiftKey && 'shift', e.altKey && 'alt', e.isComposing && 'composing', !e.button && 'main', e.state?.live && 'live'] });
 const Page_name = e => e.name;
 const Page_id = e => e.id;
@@ -34,7 +38,7 @@ const Page_detail = e => e.detail;
 const Page_answer = e => e.answer;
 const Page_prevented = e => !!e.e?.defaultPrevented;
 const Page_prevent = e => e.e?.preventDefault();
-const Page_listen = (n, name) => n.addEventListener(name, e => heard('app:' + name, e), true);
+const Page_listen = (n, name) => real(n).addEventListener(name, e => heard('app:' + name, e), true);
 
 // ---------- what answers later: a number now, an event "done" with that number when it is over ----------
 const jobs = new Map();
@@ -63,56 +67,56 @@ const Page_tell = (id, t) => { const s = jobs.get(id); if (s?.readyState === 1) 
 
 // ---------- the page ----------
 // A property that `Page` may read or change. The name of any other is an error.
-const at = (n, k, allowed) => { if (!allowed.test(k)) throw Error(k); return n[k]; };
+const at = (n, k, allowed) => { if (!allowed.test(k)) throw Error(k); return real(n)[k]; };
 // What the browser refuses to change stays as it is, and the rest of the event goes on.
 const quiet = f => (...a) => { try { f(...a); } catch (y) { console.error(y); } };
-const Page_find = (n, q) => [...(n ?? doc).querySelectorAll(q)];
-const Page_closest = (n, q) => n.closest?.(q);
+const Page_find = (n, q) => [...real(n ?? doc).querySelectorAll(q)];
+const Page_closest = (n, q) => real(n).closest?.(q);
 const Page_byId = id => doc.getElementById(id);
 const Page_near = (n, k) => at(n, k, /^(parentElement|firstChild|firstElementChild|nextSibling|nextElementSibling|previousElementSibling|content|form)$/);
 const Page_all = (n, k) => [...at(n, k, /^(children|childNodes|elements|options)$/) ?? []];
 const Page_active = () => doc.activeElement;
 const Page_same = (a, b) => a === b;
-const Page_holds = (a, b) => a.contains(b);
-const Page_attr = (n, k) => orNone(n.getAttribute?.(k));
-const Page_attrs = n => [...n.attributes].map(x => ({ name: x.name, value: plain(x.value) }));
+const Page_holds = (a, b) => real(a).contains(b);
+const Page_attr = (n, k) => orNone(real(n).getAttribute?.(k));
+const Page_attrs = n => [...real(n).attributes].map(x => ({ name: x.name, value: plain(x.value) }));
 const Page_text = (n, k) => plain(at(n, k, /^(nodeName|textContent|data|value|defaultValue|type|name|href|target|action|formAction|enctype)$/));
 const Page_flag = (n, k) => !!at(n, k, /^(isConnected|isContentEditable|attributes|checked|defaultChecked|selected|defaultSelected)$/);
 const Page_number = (n, k) => round(at(n, k, /^(scroll|client)Height$/));
-const Page_box = n => { const b = n.getBoundingClientRect(); return { top: round(b.top), bottom: round(b.bottom) }; };
+const Page_box = n => { const b = real(n).getBoundingClientRect(); return { top: round(b.top), bottom: round(b.bottom) }; };
 const Page_style = (n, k) => plain(getComputedStyle(n)[k]);
 const fields = l => l.map(([name, value]) => ({ name: plain(name), value: plain(value) }));
 const Page_fields = (f, by) => fields([...new FormData(f, by)].filter(x => typeof x[1] === 'string'));
 const Page_files = (f, by) => fields([...new FormData(f, by)].map(([k, v]) => [k, v.name ?? v]));
-const Page_set = quiet((n, k, v) => n.setAttribute(k, v));
+const Page_set = quiet((n, k, v) => real(n).setAttribute(k, v));
 const cases = new Map();
-const cased = (n, k) => { if (/xhtml$/.test(n.namespaceURI)) return k; if (!cases.has(k)) cases.set(k, inner('<svg ' + k + '>').attributes[0].name); return cases.get(k); };
-const Page_put = quiet((n, k, v) => n.setAttribute(cased(n, k), v));
-const Page_drop = (n, k) => n.removeAttribute(cased(n, k));
+const cased = (n, k) => { if (/xhtml$/.test(real(n).namespaceURI)) return k; if (!cases.has(k)) cases.set(k, inner('<svg ' + k + '>').attributes[0].name); return cases.get(k); };
+const Page_put = quiet((n, k, v) => real(n).setAttribute(cased(n, k), v));
+const Page_drop = (n, k) => real(n).removeAttribute(cased(n, k));
 const Page_refuse = why => { throw Error(why); };
-const Page_unset = (n, k) => n.removeAttribute(k);
+const Page_unset = (n, k) => real(n).removeAttribute(k);
 // The caret stays as far from the end as it was.
 const Page_setText = quiet((n, k, v) => {
   at(n, k, /^(textContent|data|value|defaultValue)$/);
   const after = k === 'value' && n === doc.activeElement && n.selectionEnd != null ? n.value.length - n.selectionEnd : null;
-  n[k] = v;
+  real(n)[k] = v;
   if (after != null) { const to = Math.max(0, n.value.length - after); n.setSelectionRange(to, to); }
 });
-const Page_setFlag = (n, k, v) => { at(n, k, /^(hidden|disabled|checked|defaultChecked|selected|defaultSelected)$/); n[k] = v; };
-const Page_scrollBy = (n, px) => { n.scrollTop += px; };
+const Page_setFlag = (n, k, v) => { at(n, k, /^(hidden|disabled|checked|defaultChecked|selected|defaultSelected)$/); real(n)[k] = v; };
+const Page_scrollBy = (n, px) => { real(n).scrollTop += px; };
 const Page_make = t => doc.createElement(t);
 // Drawings and formulas have elements of their own, whose names and attributes the browser knows best: `viewbox` is `viewBox`.
 const inner = p => { const t = doc.createElement('template'); t.innerHTML = p; return t.content.firstChild; };
-const Page_makeIn = (p, t) => { const of = /[^/]*$/.exec(p.namespaceURI)[0]; return (t === 'svg' || t === 'math' ? inner('<' + t + '>') : of === 'svg' ? inner('<svg><' + t + '>').firstChild : of === 'MathML' ? inner('<math><' + t + '>').firstChild : 0) || doc.createElement(t); };
+const Page_makeIn = (p, t) => { const of = /[^/]*$/.exec(real(p).namespaceURI)[0]; return (t === 'svg' || t === 'math' ? inner('<' + t + '>') : of === 'svg' ? inner('<svg><' + t + '>').firstChild : of === 'MathML' ? inner('<math><' + t + '>').firstChild : 0) || doc.createElement(t); };
 const Page_words = t => doc.createTextNode(t);
 const Page_mark = () => doc.createComment('');
-const Page_insert = quiet((p, n, before) => p.insertBefore(n, before));
-const Page_replace = quiet((n, by) => n.replaceWith(by));
-const Page_remove = n => n.remove();
-const Page_html = (n, t) => { n.innerHTML = t; };
+const Page_insert = quiet((p, n, before) => real(p).insertBefore(n, before));
+const Page_replace = quiet((n, by) => real(n).replaceWith(by));
+const Page_remove = n => real(n).remove();
+const Page_html = (n, t) => { real(n).innerHTML = t; };
 const Page_parse = t => { const x = doc.createElement('template'); x.innerHTML = t; return x.content; };
 const Page_mentions = (t, letters) => t.toLowerCase().includes(letters);
-const Page_act = (n, what) => { if (/^(click|requestSubmit)$/.test(what)) after.push(() => n[what]()); else if (what === 'focusStill') n.focus({ preventScroll: true }); else if (what === 'selectAll') getSelection().selectAllChildren(n); else if (/^(focus|blur|select|reset|close|hidePopover)$/.test(what)) try { n[what](); } catch { } };
+const Page_act = (n, what) => { if (/^(click|requestSubmit)$/.test(what)) after.push(() => real(n)[what]()); else if (what === 'focusStill') real(n).focus({ preventScroll: true }); else if (what === 'selectAll') getSelection().selectAllChildren(n); else if (/^(focus|blur|select|reset|close|hidePopover)$/.test(what)) try { real(n)[what](); } catch { } };
 const notes = new WeakMap();
 const Page_kept = (n, k) => notes.get(n)?.[k] ?? 0;
 const Page_keep = (n, k, v) => { notes.set(n, { ...notes.get(n), [k]: v }); };

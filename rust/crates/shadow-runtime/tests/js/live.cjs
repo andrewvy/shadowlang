@@ -54,6 +54,7 @@ const pages = {
     ["enroll", 'live-passkey="register" live-hash="k" action="/up/begin" live-finish="/enroll" live-next="/sign" live-done="/other"'], ["stays", 'live-passkey="register" live-hash="k" action="/up/begin" live-finish="/enroll" live-next="/sign/stays" live-done="/other"'], ["off", 'live-passkey="register" action="/up/begin" live-finish="/enroll" live-next="https://elsewhere.test/"']]
     .map(([id, how]) => form(id, `live method="post" ${how}`, '<input name="handle" value="ada"><input name="label">' + button("b-" + id) + (id === "in" ? button("deny", 'formaction="/silent" formnovalidate') : ""))).join(""),
   "/accents-page": `<div id="seen" live-src="/accent" live-when="seen">wait</div><div id="every" live-src="/accent" live-when="every 2s">wait</div><ul id="list"></ul><div id="side"></div>${form("f", 'live="parts" method="post" action="/accents"', button("add") + button("clear", 'formaction="/none"'))}${form("g", 'live method="post" action="/json" live-refresh="\n seen\r\n\tevery " live-hash="a\tb\nc"', button("names"))}`,
+  "/names": count + ["createElement", "createTextNode", "createComment", "addEventListener", "hidden"].map(n => `<form name="${n}"></form>`).join("") + form("f", 'live method="post" action="/json" live-refresh="count"', ["action", "addEventListener", "closest", "contains", "elements", "getAttribute", "id", "insertBefore", "nextElementSibling", "parentElement", "querySelectorAll", "remove", "setAttribute"].map(n => `<input name="${n}" value="1">`).join("") + button("ok") + button("no", 'formaction="/no"')),
   "/app": "<p>before</p><main live-app><p>old</p></main>",
 };
 const el = (tag, at, ...c) => [tag, Object.entries(at), c];
@@ -111,6 +112,7 @@ const visits = {
     const to = y => step("at " + y, () => p.run(y => { scrollTo(0, y); return new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))).then(() => { document.body.title = document.getElementById("spy").scrollTop; }); }, y));
     await go("/spy"); for (const y of [0, 1000, 1800, 2700, 0]) await to(y); await go("/spy-short"); await step("the one asked for", () => p.click("#to1")); await to(60); await step("another one", () => p.click("#to2")); await go("/spy-pages"); await to(0);
   },
+  async names({ p, step, go }) { await go("/names"); for (const b of ["ok", "no", "ok"]) await step("click " + b, () => p.click("#" + b)); },
   async accents({ p, step, go }) {
     await go("/accents-page#a=1&b=2&c=3"); await step("every", () => p.run(() => tick())); await step("add", () => p.click("#add")); await step("names", () => p.click("#names"));
     await step("a long list goes", () => p.run(() => { document.getElementById("list").innerHTML = '<li id="i">.</li>'.repeat(20000); document.getElementById("clear").click(); }));
