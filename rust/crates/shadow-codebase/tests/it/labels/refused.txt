@@ -195,7 +195,7 @@ fn go(u: User): Unit / {Log} { let t = u.email; let f = fn() => t; Log.info(f())
 === alias: S0340
 fn go(u: User): Unit / {Log} { let g = email; Log.info(g(u)) }
 
-=== job: S0340
+=== job: S0347
 fn go(u: User): Unit / {Jobs, Log} { Jobs.enqueue(note, u.email); () }
 
 === tasks: S0340
@@ -1223,3 +1223,26 @@ fn go(u: User, a: Socket, b: Socket): Unit / {Net} { Net.close(if u.pin == "1" {
 
 === a connection that is read as far as a secret says: S0348 | a secret decides how much `Net.recv` reads
 fn go(u: User, s: Socket): Result<Bytes, Text> / {Net} { Net.recv(s, Text.length(u.pin)); Net.recv(s, 1) }
+
+=== a job that doesn't say that it gets a secret: S0347 | `Jobs.enqueue` would keep secret data without its label | label the job's parameter `@Secret`, or the field that it is in
+fn quiet(t: Text): Unit { () }
+fn go(u: User): Unit / {Jobs} { Jobs.enqueue(quiet, u.pin) }
+
+=== a job that says that it gets less than a secret: S0347 | `Jobs.enqueueAt` would keep secret data without its label
+fn mailed(t: Text @Personal): Unit { () }
+fn go(u: User): Unit / {Jobs} { Jobs.enqueueAt(1, mailed, u.pin) }
+
+=== a job with a record without the label: S0347 | `Jobs.enqueueOnce` would keep personal data without its label | `Note.text` has no label that says so
+type Note = { text: Text }
+fn noted(n: Note): Unit { () }
+fn go(u: User): Unit / {Jobs} { Jobs.enqueueOnce("a", noted, Note { text: u.email }); () }
+
+=== a job without the label, by another: S0347 | personal data passed to `later`, which keeps its parameter 1 for a job without its label
+fn quiet(t: Text): Unit { () }
+fn later(t: Text): Unit / {Jobs} { Jobs.enqueue(quiet, t) }
+fn go(u: User): Unit / {Jobs} { later(u.email) }
+
+=== a job with all of a value: S0347 | secret data passed to `later`, which keeps all of a value that it gets for a job without its label
+fn quiet(t: Text): Unit { () }
+fn later<a: Encode>(x: a): Unit / {Jobs} { Jobs.enqueue(quiet, Json.encode(x)) }
+fn go(u: User): Unit / {Jobs} { later(u) }

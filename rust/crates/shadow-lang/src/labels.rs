@@ -185,6 +185,15 @@ fn kept_by(name: &str) -> &'static [(usize, Kept)] {
     }
 }
 
+/// The argument of a built-in function that is a job. The one after it is what the job gets.
+fn queues(name: &str) -> Option<usize> {
+    match name {
+        "Jobs.enqueue" => Some(0),
+        "Jobs.enqueueAt" | "Jobs.enqueueOnce" => Some(1),
+        _ => None,
+    }
+}
+
 const READS: &str = "which table {} reads";
 const TABLE: &str = "which table {} changes";
 
@@ -215,6 +224,14 @@ fn may_be_secret(name: &str, n: usize) -> bool {
     matches!((name, n), ("Secrets.matches" | "Secrets.hmacSha256" | "Seal.open", 1)) || !seen_args(name).contains(&n)
 }
 
+/// Whether nothing is said about a secret that a built-in function is given as argument `n`. Then
+/// what comes out has to be as secret as that.
+pub fn takes_secret(name: &str, n: usize) -> bool {
+    let seen = seen_args(name).contains(&n) && !may_be_secret(name, n);
+    let kept = kept_by(name).iter().any(|(at, _)| *at == n) || queues(name).is_some_and(|job| job + 1 == n);
+    !(seen || kept || sinks_of(name).is_some_and(|s| s.contains(&n)) || leaves_by(name).1.contains(&n) || decided_by(name).iter().any(|(at, _)| *at == n))
+}
+
 /// How data is kept.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Kept {
@@ -222,6 +239,9 @@ enum Kept {
     Row,
     /// What a signal carries: whoever waits for it sees those of its fields.
     Signal,
+    /// What a job gets. It runs later, maybe as newer code, which sees the label of its parameter
+    /// and those of the fields in there.
+    Job,
     /// A key, a text or a file, which has no place for a label. It may be Personal, but not Secret.
     Bare,
 }
@@ -2290,6 +2310,11 @@ impl<'a> Walk<'a> {
         for &(n, kept) in kept_by(name) {
             self.stored(&args[n].data, kept, self.why(What::Kept(name, kept), site, n))?;
         }
+        if let Some(n) = queues(name) {
+            let kept = Kept::Job;
+            let why = self.why(What::Kept(name, kept), site, n + 1);
+            self.kept_with(&args[n + 1].data, kept.allows().max(self.takes(&args[n])), why)?;
+        }
         for &n in seen_args(name).iter().filter(|n| !may_be_secret(name, **n)) {
             let allowed = Label::Personal;
             self.keep(&args[n].data, allowed, self.why(What::Untold { f: Untold::Env(name), n, allowed: Some(allowed) }, site, n))?;
@@ -2475,8 +2500,19 @@ impl<'a> Walk<'a> {
     /// Data that is kept. In what a generic function keeps of a value of any type, personal data
     /// is fine: the type that this is read back into has the labels.
     fn stored(&mut self, d: &Data, kept: Kept, why: Why<'a>) -> TResult<()> {
-        self.keep(&d.without(Sym::is_typed), kept.allows(), why)?;
-        self.keep(&d.only(Sym::is_typed), Label::Personal, why)
+        self.kept_with(d, kept.allows(), why)
+    }
+
+    /// The same, where the label `allowed` says what it is.
+    fn kept_with(&mut self, d: &Data, allowed: Label, why: Why<'a>) -> TResult<()> {
+        self.keep(&d.without(Sym::is_typed), allowed, why)?;
+        self.keep(&d.only(Sym::is_typed), allowed.max(Label::Personal), why)
+    }
+
+    /// The label of the parameter of the definition that `job` is.
+    fn takes(&self, job: &Value<'a>) -> Label {
+        let label = |f: &Fun<'a>| if let Fun::Named(e) = f { param_says(&*self.def_of(e)?, 0).0 } else { None };
+        job.funs.iter().map(|f| label(f).unwrap_or(Label::Public)).min().unwrap_or(Label::Public)
     }
 
     // ---- what is recorded ----
@@ -3066,6 +3102,7 @@ impl<'a> Walk<'a> {
                 let place = match kept {
                     Kept::Row => "in a table without its label",
                     Kept::Signal => "in a signal without its label",
+                    Kept::Job => "for a job without its label",
                     Kept::Bare => "where nothing has a label",
                 };
                 format!("{data} data passed to {name}, which keeps {} {place}", self.given_text(f, what))
@@ -3076,6 +3113,7 @@ impl<'a> Walk<'a> {
         let note = match kept {
             Kept::Row => "what is read back from a table has the labels of its row's fields, and no others",
             Kept::Signal => "whoever waits for a signal sees the labels of the type that it carries, and no others",
+            Kept::Job => "a job runs later, maybe as newer code, which sees the labels of its parameter and of the fields in there, and no others",
             Kept::Bare => "a key, a text or a file has no place for a label, so nothing would say any more that this is secret",
         };
         let Some((type_, field, x)) = why.arg.filter(|_| kept != Kept::Bare).and_then(|e| self.bare_field(e)) else {
@@ -3084,6 +3122,7 @@ impl<'a> Walk<'a> {
                     "keep it in a table, in a field labelled `@Secret`, or seal it and say so: `asPublic(Seal.seal(..), \"only this server can open it\")`"
                         .to_string()
                 }
+                Kept::Job => format!("label the job's parameter {}, or the field that it is in", written(l)),
                 _ => format!("put it in a field labelled {}, or label the field that it is in", written(l)),
             };
             return self.fail("S0347", why.at, msg, this, vec![note.into()], vec![Help::msg(help), Help::msg(say_why)]);
