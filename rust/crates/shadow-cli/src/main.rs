@@ -1704,7 +1704,11 @@ async fn run_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str) -> 
     .await
     .map_err(|e| err("runtime", e.to_string()))?;
     let (human, value, events) = res.map_err(|m| err("runtime", m))?;
-    out(json, &human, json!({ "value": value, "effects": events }));
+    if json {
+        out(true, "", json!({ "value": value, "effects": events }));
+    } else {
+        term::value(&human);
+    }
     Ok(0)
 }
 

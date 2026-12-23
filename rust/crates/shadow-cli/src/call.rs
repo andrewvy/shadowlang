@@ -169,7 +169,7 @@ pub async fn call_command(a: &Args) -> R<u8> {
     if a.on("json") {
         println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "value": wire })).unwrap_or_default());
     } else if !matches!(v, V::Unit) {
-        println!("{}", v.as_str().unwrap_or(&shown));
+        crate::term::value(v.as_str().unwrap_or(&shown));
     }
     Ok(0)
 }

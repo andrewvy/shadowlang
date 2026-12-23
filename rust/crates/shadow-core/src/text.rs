@@ -46,42 +46,17 @@ pub fn joins_cleanly(b: &str) -> bool {
     }
 }
 
-/// Whether a terminal acts on this character instead of showing it, or it turns the direction of
-/// what comes after it, so that text looks like other text than it is. Line ends and tabs do neither.
-pub fn acts(c: char) -> bool {
-    c.is_control() && !matches!(c, '\n' | '\t') || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-}
-
-/// What somebody wrote as nothing but text: each character that [`acts`] is written out, `\u001b`,
-/// as JSON and Shadowlang both read it.
+/// What somebody wrote as nothing but text: each character that nobody sees ([`unseen`]) is written
+/// out as JSON does it, `\u001b`, so JSON stays the same JSON. A terminal acts on nothing of it, and
+/// a program that reads it is told nothing that people don't see.
 pub fn plain(s: &str) -> Cow<'_, str> {
-    if !s.contains(acts) {
-        return Cow::Borrowed(s);
-    }
-    let mut out = String::with_capacity(s.len() + 16);
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if acts(c) && !(c == '\r' && chars.peek() == Some(&'\n')) {
-            out.push_str(&format!("\\u{:04x}", c as u32));
-        } else {
-            out.push(c);
-        }
-    }
-    Cow::Owned(out)
+    written_out(s, |c| c.encode_utf16(&mut [0; 2]).iter().map(|unit| format!("\\u{unit:04x}")).collect())
 }
 
 /// What somebody wrote as part of one line: [`plain`], and what ends a line is written out too. So
 /// nothing in it can look like a line that they didn't write.
 pub fn line(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '\n' => out.push_str("\\n"),
-            c if acts(c) || matches!(c, '\u{2028}' | '\u{2029}') => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
+    plain(s).replace('\r', "\\u000d").replace('\n', "\\n")
 }
 
 /// Whether nothing shows where `c` is: controls, what Unicode has programs show nothing for
@@ -391,8 +366,9 @@ mod tests {
         assert_eq!(plain("\u{1b}]0;title\u{7}a\u{8}b\rc\u{7f}\u{9b}2J"), "\\u001b]0;title\\u0007a\\u0008b\\u000dc\\u007f\\u009b2J");
         assert_eq!(plain("is \u{202e}nimda\u{2066} ok\r\n"), "is \\u202enimda\\u2066 ok\r\n");
         assert_eq!(line("one\r\n  + two\tב\u{2028}\u{1b}["), "one\\u000d\\n  + two\tב\\u2028\\u001b[");
+        assert_eq!(plain("a\u{200b}b 👍\u{e0041}"), "a\\u200bb 👍\\udb40\\udc41");
         // JSON with such a character in it stays the same JSON.
-        let json = serde_json::json!({ "intent": "\u{202e}\u{9b}é" });
+        let json = serde_json::json!({ "intent": "\u{202e}\u{9b}é\u{200b}\u{e0041}" });
         assert_eq!(serde_json::from_str::<serde_json::Value>(&plain(&json.to_string())).unwrap(), json);
     }
 

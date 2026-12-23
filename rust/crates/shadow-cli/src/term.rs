@@ -1,8 +1,8 @@
-//! What a command prints to: with color or without, for whom, and how wide. A terminal gets nothing
-//! that it would act on, so nobody's words can change what else it shows.
+//! What a command prints to: with color or without, for whom, and how wide. Nothing that somebody
+//! wrote changes what else a terminal shows, or tells the agent that reads it what no person sees.
 
 use crate::workspace::Workspace;
-use shadow_core::text::{acts, plain};
+use shadow_core::text::{plain, shows_nothing};
 use shadow_deploy::look::Look;
 use std::borrow::Cow;
 use std::io::IsTerminal;
@@ -29,19 +29,22 @@ const COLORS: [&str; 20] =
     ["0", "1", "2", "3", "4", "22", "31", "32", "33", "36", "39", "1;31", "1;32", "1;33", "1;34", "1;36", "38;5;68", "38;5;71", "38;5;168", "38;5;172"];
 
 pub fn print(text: &str) {
-    let terminal = std::io::stdout().is_terminal();
-    std::print!("{}", if terminal { shown(text, stdout_color()) } else { text.into() });
+    std::print!("{}", shown(text, stdout_color()));
 }
 
 pub fn eprint(text: &str) {
-    let terminal = std::io::stderr().is_terminal();
-    std::eprint!("{}", if terminal { shown(text, stderr_color()) } else { text.into() });
+    std::eprint!("{}", shown(text, stderr_color()));
 }
 
-/// What a terminal gets: the color that Shadowlang sets, and the rest as nothing but text. Titles,
-/// names, docs, logs and the rows of a table can come from anybody.
+/// The value that a program gave. A file or another program gets every byte as it is.
+pub fn value(text: &str) {
+    if std::io::stdout().is_terminal() { println!("{text}") } else { std::println!("{text}") }
+}
+
+/// The color that Shadowlang sets, and the rest as nothing but text. Titles, names, docs, logs and
+/// the rows of a table can come from anybody.
 fn shown(s: &str, color: bool) -> Cow<'_, str> {
-    if !s.contains(acts) {
+    if !s.contains(shows_nothing) {
         return s.into();
     }
     let (mut out, mut from) = (String::with_capacity(s.len()), 0);
@@ -120,6 +123,8 @@ mod tests {
         assert_eq!(shown(&told, true), format!("{} \\u001b[2J\\u001b[8mhidden\\u001b]0;title\\u0007 \\u202eko\n", look.green("✓")));
         assert_eq!(shown("\x1b[32mok\x1b[0m\n", false), "\\u001b[32mok\\u001b[0m\n");
         assert_eq!(shown("\x1b[32\x1b[\x1b[1m\x1b[1", true), "\\u001b[32\\u001b[\x1b[1m\\u001b[1");
+        assert_eq!(shown("\x1b[2mhi\u{200b}\x1b[0m\n", true), "\x1b[2mhi\\u200b\x1b[0m\n");
+        assert_eq!(shown("👩\u{200d}👧 ❤\u{fe0f}\r\n", true), "👩\u{200d}👧 ❤\u{fe0f}\r\n");
         assert!(matches!(shown("今日は\tשלום\n", true), Cow::Borrowed(_)));
     }
 }
