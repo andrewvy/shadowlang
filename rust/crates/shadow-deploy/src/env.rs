@@ -2188,7 +2188,7 @@ impl Environments {
         opts: &PromoteOptions,
     ) -> Result<(Vec<String>, Vec<String>)> {
         let store = self.store();
-        let (pending, _) = shadow_runtime::background::scan(&*store, env).await.map_err(store_err)?;
+        let pending = shadow_runtime::background::pending(&*store, env).await.map_err(store_err)?;
         let mut waiting: IndexMap<&(Vec<String>, Runs), usize> = IndexMap::new();
         for job in pending.iter().filter_map(|p| next.jobs.get(&p.entry.f)) {
             *waiting.entry(job).or_insert(0) += 1;

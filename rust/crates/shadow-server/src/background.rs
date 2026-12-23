@@ -27,16 +27,17 @@ use shadow_core::hash::short_hash;
 use shadow_core::nested;
 use shadow_deploy::records::EnvRecord;
 use shadow_runtime::background::{
-    HOLE_MS, JOB_ATTEMPTS, JobEntry, LEASE_MS, RunState, TICK_ATTEMPTS, WINDOW, active_flows, backoff_ms, counter, end_flow, fill_hole, floor_key,
-    flow_journal, flow_signal, flow_start, flow_state_key, get_entry, get_state, has_key, head_key, job_state_key, last_planned, parse_state, put_flow_entry,
-    raise_floor, release_key, schedule_since, set_last_planned, tick_key, wake_flow,
+    Floor, HOLE_MS, JOB_ATTEMPTS, JobEntry, LATER_MS, LEASE_MS, READS, RunState, TICK_ATTEMPTS, active_flows, backoff_ms, counter, drop_later, end_flow,
+    fill_hole, floor, flow_journal, flow_signal, flow_start, flow_state_key, get_entry, get_state, has_key, head_key, job_state_key, last_planned, list_later,
+    parse_state, put_flow_entry, put_later, raise_floor, release_key, schedule_since, set_last_planned, tick_key, wake_flow,
 };
 use shadow_runtime::co::co_await;
 use shadow_runtime::durable::{Entry, Journal};
 use shadow_runtime::eval::{Defs, Error};
 use shadow_runtime::schedule;
 use shadow_runtime::value::{Value, from_json};
-use std::collections::{HashMap, HashSet};
+use shadow_store::{ObjectStore, StoreError};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -61,12 +62,6 @@ pub(crate) struct Runner {
     done_upto: Mutex<HashMap<String, i64>>,
     /// Ticks and jobs running on this server.
     running: Mutex<HashSet<String>>,
-    /// Job entries are written once, so they are kept once read.
-    entries: Mutex<HashMap<i64, JobEntry>>,
-    /// Jobs known to be finished.
-    finished: Mutex<HashSet<i64>>,
-    /// When a missing job entry below head was first noticed.
-    missing: Mutex<HashMap<i64, i64>>,
     /// When a pass last failed, as every pass does while the store is away.
     failed: AtomicI64,
     /// Runs whose lease has run out, and since when that is known here. Kept only after a pass failed.
@@ -87,9 +82,6 @@ impl Runner {
             since: Mutex::new(HashMap::new()),
             done_upto: Mutex::new(HashMap::new()),
             running: Mutex::new(HashSet::new()),
-            entries: Mutex::new(HashMap::new()),
-            finished: Mutex::new(HashSet::new()),
-            missing: Mutex::new(HashMap::new()),
             failed: AtomicI64::new(0),
             late: Mutex::new(HashMap::new()),
             empty: Mutex::new(HashMap::new()),
@@ -207,6 +199,7 @@ pub(crate) fn spawn(st: &Arc<State>, every_ms: u64, concurrency: usize) {
     let mut stop = st.stop.subscribe();
     let every = Duration::from_millis(every_ms.max(10));
     tokio::spawn(async move {
+        let mut queue = Queue::default();
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(runner.wait(every)) => {}
@@ -215,7 +208,7 @@ pub(crate) fn spawn(st: &Arc<State>, every_ms: u64, concurrency: usize) {
             }
             let Some(st) = weak.upgrade() else { break };
             *runner.next.lock().unwrap() = None;
-            if let Err(e) = pass(&st, &runner).await {
+            if let Err(e) = pass(&st, &runner, &mut queue).await {
                 runner.failed.store(now_ms(), Relaxed);
                 (st.log)(&format!("{}: background runner: {e}", st.env));
             }
@@ -223,7 +216,7 @@ pub(crate) fn spawn(st: &Arc<State>, every_ms: u64, concurrency: usize) {
     });
 }
 
-async fn pass(st: &Arc<State>, r: &Arc<Runner>) -> Result<(), String> {
+async fn pass(st: &Arc<State>, r: &Arc<Runner>, q: &mut Queue) -> Result<(), String> {
     let Some(held) = st.current() else { return Ok(()) };
     if held.rec.ns.is_none() {
         return Ok(());
@@ -233,7 +226,7 @@ async fn pass(st: &Arc<State>, r: &Arc<Runner>) -> Result<(), String> {
         if let Err(e) = forward(st).await {
             (st.log)(&format!("{}: background runner: jobs queued in the database: {e}", st.env));
         }
-        r.looked("Jobs", jobs(st, r).await.map_err(|e| e.to_string())?);
+        r.looked("Jobs", jobs(st, r, q).await.map_err(|e| e.to_string())?);
     }
     if r.looks_for("Workflows", &held) {
         r.looked("Workflows", workflows(st, r).await.map_err(|e| e.to_string())?);
@@ -270,7 +263,7 @@ async fn forward(st: &Arc<State>) -> Result<(), String> {
 
 // ---------- schedules ----------
 
-async fn schedules(st: &Arc<State>, r: &Arc<Runner>, held: &Held) -> Result<(), shadow_store::StoreError> {
+async fn schedules(st: &Arc<State>, r: &Arc<Runner>, held: &Held) -> Result<(), StoreError> {
     let store = st.store.clone();
     let env = st.env.clone();
     let now = now_ms();
@@ -338,98 +331,189 @@ async fn schedules(st: &Arc<State>, r: &Arc<Runner>, held: &Held) -> Result<(), 
 
 // ---------- jobs ----------
 
+/// The queue, as far as this server has gone through it.
+#[derive(Default)]
+struct Queue {
+    /// Every job up to this one has finished, or is in `open` or `later`.
+    seen: i64,
+    open: BTreeMap<i64, Open>,
+    /// Jobs that wait for their time, with it, and that the store has on its list of those.
+    later: BTreeSet<(i64, i64)>,
+    /// How far the store says that the queue is worked off.
+    floor: Floor,
+}
+
+/// A job that has not finished, as far as this server knows.
+#[derive(Default)]
+struct Open {
+    /// When to look at it.
+    at: i64,
+    /// Left out while it waits, as it may be large.
+    entry: Option<JobEntry>,
+    /// Since when nothing stands at its number.
+    missing: Option<i64>,
+    /// It is on the store's list, with this time.
+    listed: Option<i64>,
+}
+
+impl Queue {
+    /// Go on from where the servers have got to, if that is further than this one.
+    async fn catch_up(&mut self, store: &dyn ObjectStore, env: &str) -> Result<(), StoreError> {
+        // The floor first: what it has passed by now is on the list.
+        let (floor, _) = floor(store, env).await?;
+        if floor.past > self.seen {
+            let waits = list_later(store, env).await?.into_iter().filter(|(seq, _)| (self.seen + 1..=floor.past).contains(seq));
+            self.later.extend(waits.map(|(seq, at)| (at, seq)));
+            self.seen = floor.past;
+        }
+        self.floor = floor;
+        Ok(())
+    }
+
+    /// Read the entries that come next.
+    async fn read_on(&mut self, store: &dyn ObjectStore, env: &str, head: i64) -> Result<(), StoreError> {
+        let next: Vec<i64> = (self.seen + 1..=head).take(READS).collect();
+        let entries = futures::future::try_join_all(next.iter().map(|seq| get_entry(store, env, *seq))).await?;
+        for (seq, entry) in next.into_iter().zip(entries) {
+            self.open.insert(seq, Open { entry, ..Open::default() });
+            self.seen = seq;
+        }
+        Ok(())
+    }
+
+    /// Put jobs that wait long on the store's list, some at a time. Answers whether that was all.
+    async fn put_aside(&mut self, store: &dyn ObjectStore, env: &str) -> Result<bool, StoreError> {
+        let far = now_ms() + LATER_MS;
+        let long = |(seq, job): (&i64, &Open)| (job.at > far && job.listed.is_none()).then_some((job.at, *seq));
+        let mut waits: Vec<(i64, i64)> = self.open.iter().filter_map(long).collect();
+        let all = waits.len() <= READS;
+        waits.truncate(READS);
+        futures::future::try_join_all(waits.iter().map(|(at, seq)| put_later(store, env, *seq, *at))).await?;
+        for (at, seq) in waits {
+            self.open.remove(&seq);
+            self.later.insert((at, seq));
+        }
+        Ok(all)
+    }
+
+    /// Tell the store how far the queue is worked off, if that is further than it says.
+    async fn raise(&mut self, store: &dyn ObjectStore, env: &str) -> Result<(), StoreError> {
+        let before = |seq: Option<i64>| seq.map_or(self.seen, |seq| seq - 1);
+        let past = before(self.open.iter().find(|(_, job)| job.listed.is_none()).map(|(seq, _)| *seq));
+        // Looking through all that wait is not worth it for nothing but them.
+        if past == self.floor.past && !self.later.is_empty() {
+            return Ok(());
+        }
+        let first = self.later.iter().map(|(_, seq)| *seq).chain(self.open.keys().next().copied()).min();
+        let to = Floor { seq: before(first), past };
+        if to != self.floor {
+            raise_floor(store, env, to).await?;
+            self.floor = to;
+        }
+        Ok(())
+    }
+}
+
 /// Start the jobs that are due. Answers whether any is left that has not finished.
-async fn jobs(st: &Arc<State>, r: &Arc<Runner>) -> Result<bool, shadow_store::StoreError> {
-    let store = st.store.clone();
-    let env = st.env.clone();
+async fn jobs(st: &Arc<State>, r: &Arc<Runner>, q: &mut Queue) -> Result<bool, StoreError> {
+    let (store, env) = (st.store.as_ref(), st.env.as_str());
+    let (head, _) = counter(store, &head_key(env)).await?;
+    if head < q.seen {
+        // The store has been put back to what it held before.
+        *q = Queue::default();
+    }
+    if head - q.seen > READS as i64 {
+        q.catch_up(store, env).await?;
+    }
     let now = now_ms();
-    let (head, _) = counter(store.as_ref(), &head_key(&env)).await?;
-    let (floor, _) = counter(store.as_ref(), &floor_key(&env)).await?;
-    let mut new_floor = floor;
-    let mut prefix = true;
-    for seq in (floor + 1)..=head.min(floor + WINDOW) {
-        let done = |r: &Runner, prefix: &mut bool, new_floor: &mut i64| {
-            r.finished.lock().unwrap().insert(seq);
-            if *prefix {
-                *new_floor = seq;
-            }
-        };
-        if r.finished.lock().unwrap().contains(&seq) {
-            if prefix {
-                new_floor = seq;
-            }
-            continue;
+    while let Some((at, seq)) = q.later.first().copied() {
+        if at > now {
+            r.due(at);
+            break;
         }
-        let cached = r.entries.lock().unwrap().get(&seq).cloned();
-        let entry = match cached {
-            Some(e) => e,
-            None => match get_entry(store.as_ref(), &env, seq).await? {
-                Some(e) => {
-                    r.entries.lock().unwrap().insert(seq, e.clone());
-                    e
-                }
-                None => {
-                    let first = *r.missing.lock().unwrap().entry(seq).or_insert(now);
-                    if now - first > HOLE_MS {
-                        fill_hole(store.as_ref(), &env, seq).await?;
-                    }
-                    prefix = false;
-                    continue;
-                }
-            },
-        };
-        if entry.hole == Some(true) {
-            done(r, &mut prefix, &mut new_floor);
-            continue;
-        }
-        let sk = job_state_key(&env, seq);
-        if r.running.lock().unwrap().contains(&sk) {
-            prefix = false;
-            continue;
-        }
-        // Its time has not come: nothing has run it, and nothing has to be read to know that.
-        if entry.at > now {
-            r.due(entry.at);
-            prefix = false;
-            continue;
-        }
-        match store.get(&sk).await? {
-            None => {
-                prefix = false;
-                let Ok(permit) = r.permits.clone().try_acquire_owned() else { break };
-                if !has_key(store.as_ref(), &env, &entry, seq).await? {
-                    continue;
-                }
-                let claim = RunState::running(&r.machine, 1, now);
-                if let Some(etag) = store.put_if_match(&sk, &claim.to_body(), None).await? {
-                    start(st, r, sk, etag, claim, Target::Job { entry, seq }, permit);
-                }
+        q.later.pop_first();
+        q.open.insert(seq, Open { listed: Some(at), ..Open::default() });
+    }
+    let mut last = 0;
+    loop {
+        if let Some((seq, _)) = q.open.range(last + 1..).next() {
+            last = *seq;
+            if !look_at(st, r, q, last).await? {
+                break;
             }
-            Some(o) => {
-                let Some(s) = parse_state(&o.body) else {
-                    prefix = false;
-                    continue;
-                };
-                if s.finished_state() {
-                    done(r, &mut prefix, &mut new_floor);
-                    continue;
-                }
-                prefix = false;
-                if r.takes(&sk, &s, now) {
-                    let Ok(permit) = r.permits.clone().try_acquire_owned() else { break };
-                    if has_key(store.as_ref(), &env, &entry, seq).await? {
-                        take_over(st, r, sk, o.etag, s, JOB_ATTEMPTS, Target::Job { entry, seq }, permit).await?;
-                    }
-                } else if let ("retry", Some(at)) = (s.state.as_str(), s.retry_at) {
-                    r.due(at);
-                }
-            }
+        } else if q.seen < head {
+            q.read_on(store, env, head).await?;
+        } else {
+            break;
         }
     }
-    if new_floor > floor {
-        raise_floor(store.as_ref(), &env, new_floor).await?;
+    if !q.put_aside(store, env).await? {
+        r.due(now);
     }
-    Ok(new_floor < head)
+    q.raise(store, env).await?;
+    Ok(q.seen < head || !q.open.is_empty() || !q.later.is_empty())
+}
+
+/// Look at the open job `seq`, and start it if it is due. Answers false if there is no room for
+/// another run.
+async fn look_at(st: &Arc<State>, r: &Arc<Runner>, q: &mut Queue, seq: i64) -> Result<bool, StoreError> {
+    let (store, env, now) = (st.store.as_ref(), st.env.as_str(), now_ms());
+    let sk = job_state_key(env, seq);
+    let Some(job) = q.open.get_mut(&seq) else { return Ok(true) };
+    if r.running.lock().unwrap().contains(&sk) {
+        return Ok(true);
+    }
+    if job.at <= now && job.entry.is_none() {
+        job.entry = get_entry(store, env, seq).await?;
+    }
+    // Before its time nothing has run it, and nothing has to be read to know that.
+    job.at = job.entry.as_ref().map_or(job.at, |entry| job.at.max(entry.at));
+    if job.at > now {
+        job.entry = None;
+        r.due(job.at);
+        return Ok(true);
+    }
+    let Some(entry) = &job.entry else {
+        // Whoever queued it has yet to write it, or has stopped.
+        if now - *job.missing.get_or_insert(now) > HOLE_MS {
+            fill_hole(store, env, seq).await?;
+        }
+        return Ok(true);
+    };
+    if entry.hole == Some(true) {
+        q.open.remove(&seq);
+        return Ok(true);
+    }
+    let Some(o) = store.get(&sk).await? else {
+        let Ok(permit) = r.permits.clone().try_acquire_owned() else { return Ok(false) };
+        if has_key(store, env, entry, seq).await? {
+            let claim = RunState::running(&r.machine, 1, now);
+            if let Some(etag) = store.put_if_match(&sk, &claim.to_body(), None).await? {
+                start(st, r, sk, etag, claim, Target::Job { entry: entry.clone(), seq }, permit);
+            }
+        }
+        return Ok(true);
+    };
+    let Some(s) = parse_state(&o.body) else { return Ok(true) };
+    if s.finished_state() {
+        if let Some(at) = job.listed {
+            drop_later(store, env, seq, at).await?;
+        }
+        q.open.remove(&seq);
+    } else if r.takes(&sk, &s, now) {
+        let Ok(permit) = r.permits.clone().try_acquire_owned() else { return Ok(false) };
+        if has_key(store, env, entry, seq).await? {
+            take_over(st, r, sk, o.etag, s, JOB_ATTEMPTS, Target::Job { entry: entry.clone(), seq }, permit).await?;
+        }
+    } else {
+        // It is tried again later, or another server is at it until then.
+        job.at = if s.state == "retry" { s.retry_at.unwrap_or(0) } else { s.lease };
+        if job.at > now {
+            job.entry = None;
+            r.due(job.at);
+        }
+    }
+    Ok(true)
 }
 
 // ---------- running ----------
@@ -445,7 +529,7 @@ async fn take_over(
     attempts: u32,
     target: Target,
     permit: tokio::sync::OwnedSemaphorePermit,
-) -> Result<(), shadow_store::StoreError> {
+) -> Result<(), StoreError> {
     let now = now_ms();
     if s.state == "running" && s.attempt >= attempts {
         // The last try's server stopped mid-run: that try counts.
@@ -672,7 +756,7 @@ enum FlowOut {
 }
 
 /// Go on with the workflow runs that can. Answers whether any had not ended.
-async fn workflows(st: &Arc<State>, r: &Arc<Runner>) -> Result<bool, shadow_store::StoreError> {
+async fn workflows(st: &Arc<State>, r: &Arc<Runner>) -> Result<bool, StoreError> {
     let store = st.store.clone();
     let env = st.env.clone();
     let active = active_flows(store.as_ref(), &env).await?;
@@ -761,7 +845,7 @@ fn start_flow_run(st: &Arc<State>, r: &Arc<Runner>, id: String, key: String, eta
 /// Wake a run that went to sleep if it waits for a signal that has come. One sent while it ran is
 /// found here: it was written before the run went to sleep, and whoever sent it saw the run going
 /// and left it alone.
-async fn wake_if_sent(st: &State, id: &str, waits: &[(String, u32)]) -> Result<(), shadow_store::StoreError> {
+async fn wake_if_sent(st: &State, id: &str, waits: &[(String, u32)]) -> Result<(), StoreError> {
     for (name, n) in waits {
         if flow_signal(st.store.as_ref(), &st.env, id, name, *n).await?.is_some() {
             wake_flow(st.store.as_ref(), &st.env, id, |_| true).await?;
@@ -824,7 +908,7 @@ async fn run_flow(st: &Arc<State>, id: &str, attempt: u32) -> (Option<String>, F
 
 /// A run's journal in the environment's store, read once when the run is claimed.
 struct StoreJournal {
-    store: Arc<dyn shadow_store::ObjectStore>,
+    store: Arc<dyn ObjectStore>,
     env: String,
     id: String,
     attempt: u32,
