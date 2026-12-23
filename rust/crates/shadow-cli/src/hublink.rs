@@ -5,6 +5,7 @@
 //! project last, so a failure on the way leaves it as it was, and running the command again
 //! carries on.
 
+use crate::switch::go_along;
 use crate::workspace::{
     Data, R, Workspace, code_is_local, env_var, err, err_help, fill_workspace, open_configured, open_workspace, read_config, remember_trust_root, write_config,
 };
@@ -14,6 +15,7 @@ use shadow_codebase::BranchPtr;
 use shadow_codebase::docs::{DOCS_REF, DocsPtr};
 use shadow_deploy::env::PromoteOptions;
 use shadow_store::{ObjectStore, StoreError};
+use shadow_tools::folder;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -272,19 +274,24 @@ pub async fn link(root: PathBuf, slug: &str, store: &str, handle: &str, own: Own
         Some(ws) => own_branches(ws).await?,
         None => vec![],
     };
-    let cfg = linked_config(read_config(&root), store, handle);
+    let mut cfg = linked_config(read_config(&root), store, handle);
     let mut there = open_configured(root.clone(), cfg.clone(), None, Data::Beside, Ok)?;
     let mut out = Linked { brought: None, left: false, definitions: 0, environments: vec![], notes: vec![] };
+    // The branch whose files the folder has.
+    let was = folder::branch(&cfg).to_string();
+    // The folder's own branches that the project has, by the names that they have there.
+    let mut names: Vec<(String, String)> = vec![];
     match (&mut here, own) {
         (Some(here), Own::As(branch)) if !mine.is_empty() => {
             if there.envs.cb.get_branch(&branch).await?.is_some() {
                 return Err(err_help("exists", format!("{slug} already has a branch {branch}"), "S0801", &["pick another name for yours: --bring <branch>"]));
             }
-            let main: Vec<Branch> = mine.into_iter().filter(|b| b.name == "main").collect();
-            let Some(b) = main.first() else { return Err(err("missing", "this folder's main has nothing of its own to bring")) };
-            send(here.store.as_ref(), there.store.as_ref(), &main).await?;
+            let its: Vec<Branch> = mine.into_iter().filter(|b| b.name == was).collect();
+            let Some(b) = its.first() else { return Err(err("missing", format!("this folder's {was} has nothing of its own to bring"))) };
+            send(here.store.as_ref(), there.store.as_ref(), &its).await?;
             fill_workspace(&mut there, false, true).await?;
             point(there.store.as_ref(), &branch, b).await?;
+            names.push((was.clone(), branch.clone()));
             out.brought = Some(Brought { definitions: b.own, branches: vec![branch.clone()], environments: vec![], to_review: Some(branch) });
         }
         (_, Own::As(_)) => return Err(err("missing", "this folder has no code of its own to bring")),
@@ -311,6 +318,12 @@ pub async fn link(root: PathBuf, slug: &str, store: &str, handle: &str, own: Own
                     ],
                 ));
             }
+            let review = out.brought.as_ref().and_then(|b| b.to_review.clone());
+            let its = there.envs.cb.branches().await?;
+            for name in here.envs.cb.branches().await? {
+                let there = review.clone().filter(|_| name == "main").unwrap_or_else(|| name.clone());
+                names.extend(its.contains(&there).then_some((name, there)));
+            }
         }
         (_, _) => {
             out.left = !mine.is_empty();
@@ -319,6 +332,14 @@ pub async fn link(root: PathBuf, slug: &str, store: &str, handle: &str, own: Own
             let none = bare && there.envs.list().await?.is_empty();
             fill_workspace(&mut there, none, true).await?;
         }
+    }
+    if let Some(here) = here.as_mut().filter(|_| !names.is_empty()) {
+        go_along(here, store, &names)?;
+    }
+    match names.iter().find(|(name, _)| *name == was) {
+        Some((_, name)) => folder::set_branch(&mut cfg, name),
+        None if there.envs.cb.get_branch(&was).await?.is_none() => folder::set_branch(&mut cfg, "main"),
+        None => {}
     }
     write_config(&root, &cfg)?;
     remember_trust_root(&mut there).await;

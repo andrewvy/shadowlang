@@ -2,9 +2,9 @@
 //! environment or into the trust log. `shadow request show`, `comment`, `reject` and `reopen`: one
 //! of them, by its id.
 
-use crate::term::stdout_color;
-use crate::workspace::{R, Workspace, err};
-use crate::{Args, approve, hubaccount, out, to_v};
+use crate::term::{look, stdout_color};
+use crate::workspace::{R, Workspace, err, err_help};
+use crate::{Args, approve, hubaccount, out, switch, to_v};
 use serde_json::{Value, json};
 use shadow_deploy::comments::{self, About, Comment, is_id};
 use shadow_deploy::requests;
@@ -66,24 +66,43 @@ fn entry(w: &Waiting) -> String {
     format!("{}\n    go on: {next}", w.text())
 }
 
-/// Offer the changes of a branch. Without a title it has the message of the only change it brings.
-pub(crate) async fn open(ws: &mut Workspace, a: &Args, branch: &str, json: bool) -> R<u8> {
-    if branch.is_empty() {
-        return Err(err("usage", "shadow request open <branch> [--into main] [--title ..] [--description ..]"));
-    }
-    let o = requests::Opening {
-        source: branch.into(),
-        target: a.flag("into").unwrap_or("main").into(),
-        title: a.flag("title").unwrap_or_default().into(),
-        description: a.flag("description").unwrap_or_default().into(),
+/// Offer the changes of a branch: of the one that is named, or else of the one that the folder is
+/// on. Other words are the title. Without any it has the message of the only change it brings.
+pub(crate) async fn open(ws: &mut Workspace, a: &Args, words: &[String], json: bool) -> R<u8> {
+    let target = a.flag("into").unwrap_or("main").to_string();
+    let named = match words {
+        [] => false,
+        // One word that is no branch is one with a mistake in it.
+        [one] if !one.contains(' ') => true,
+        [first, ..] => ws.envs.cb.get_branch(first).await?.is_some(),
     };
+    let here = a.flag("on").unwrap_or_else(|| ws.branch()).to_string();
+    let (source, title) = if named { (words[0].clone(), words[1..].join(" ")) } else { (here, words.join(" ")) };
+    if source == target && !named {
+        let help = "`shadow request open <branch>` offers one, and `shadow branches` lists them";
+        return Err(err_help("usage", format!("this folder is on {target} itself, so say which branch to offer"), "S0801", &[help]));
+    }
+    if a.has("title") && !title.is_empty() {
+        return Err(err("usage", format!("it has two titles: \"{title}\", and the one after --title")));
+    }
+    let title = a.flag("title").map_or(title, str::to_string);
+    let o = requests::Opening { source, target, title, description: a.flag("description").unwrap_or_default().into() };
     let who = ws.identity.clone();
     let r = requests::open(&mut ws.envs.cb, &o, &who, None).await?;
     let page = ws.hub.as_ref().and_then(|h| hubaccount::page(&h.url, &format!("/requests/{}", r.n)));
     let mut v = to_v(&r);
     v["url"] = json!(page);
     let next = page.unwrap_or_else(|| format!("shadow request show {}", r.n));
-    out(json, &format!("opened #{}  {}\n  {next}", r.n, r.title), v);
+    let look = look(ws);
+    let mut lines = vec![look.done(&format!("Opened #{}  {}", r.n, r.title)), format!("  {next}")];
+    if !json
+        && r.source == ws.branch()
+        && let Some((names, are)) = switch::not_saved_here(ws).await?
+    {
+        let then = format!("shadow save, then shadow request revise {}", r.n);
+        lines.push(format!("  {} {names} {are} saved, and not in it: {then}", look.yellow("!")));
+    }
+    out(json, &lines.join("\n"), v);
     Ok(0)
 }
 

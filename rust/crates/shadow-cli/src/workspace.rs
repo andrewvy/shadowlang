@@ -11,6 +11,7 @@ use shadow_store::bucket::{is_bucket_url, open_bucket};
 use shadow_store::cache::{CachedStore, cache_dir_for};
 use shadow_store::http::HttpStore;
 use shadow_store::{DirStore, ObjectStore};
+use shadow_tools::folder;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -38,6 +39,13 @@ pub struct Workspace {
     pub identity: String,
     /// config.json as read, kept whole so fields this build does not know survive a write.
     pub config: Map<String, Value>,
+}
+
+impl Workspace {
+    /// The branch that this folder works on: what a command is about when it names none.
+    pub fn branch(&self) -> &str {
+        folder::branch(&self.config)
+    }
 }
 
 pub fn env_var(k: &str) -> Option<String> {
@@ -129,7 +137,24 @@ pub fn read_config(root: &Path) -> Map<String, Value> {
 pub fn write_config(root: &Path, c: &Map<String, Value>) -> R<()> {
     std::fs::create_dir_all(root).map_err(|e| err("io", format!("{}: {e}", root.display())))?;
     let text = serde_json::to_string_pretty(c).unwrap_or_default() + "\n";
-    std::fs::write(root.join("config.json"), text).map_err(|e| err("io", format!("{}: {e}", root.display())))
+    put(&root.join("config.json"), text.as_bytes())
+}
+
+/// Have a file say this, at once: nobody reads half of it meanwhile.
+pub fn put(path: &Path, bytes: &[u8]) -> R<()> {
+    let part = path.with_extension(format!("{}.part", std::process::id()));
+    let done = std::fs::write(&part, bytes).and_then(|()| std::fs::rename(&part, path));
+    done.map_err(|e| {
+        let _ = std::fs::remove_file(&part);
+        err("io", format!("{}: {e}", path.display()))
+    })
+}
+
+/// Have the folder whose workspace is `root` work on a branch from now on.
+pub fn work_on(root: &Path, branch: &str) -> R<()> {
+    let mut config = read_config(root);
+    folder::set_branch(&mut config, branch);
+    write_config(root, &config)
 }
 
 fn cfg_str<'a>(c: &'a Map<String, Value>, k: &str) -> Option<&'a str> {

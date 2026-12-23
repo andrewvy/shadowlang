@@ -116,7 +116,7 @@
   },
   {
     "code": 0,
-    "stdout": "✓ Made feature from main, at jovial-bamboo 3f05be\n  --on feature works on it\n",
+    "stdout": "✓ Made feature from main, at jovial-bamboo 3f05be\n  shadow switch feature works on it here, --on feature from any branch\n",
     "stderr": ""
   },
   {
@@ -131,12 +131,12 @@
   },
   {
     "code": 0,
-    "stdout": "main     jovial-bamboo 3f05be           Rename greet to text.greet\nfeature  keen-hill 41b249      1 ahead  warmer hello\n",
+    "stdout": "* main     jovial-bamboo 3f05be           Rename greet to text.greet\n  feature  keen-hill 41b249      1 ahead  warmer hello\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "✓ main is now keen-hill 41b249\n  ~ api.hello\n",
+    "stdout": "✓ main is now keen-hill 41b249\n  ~ api.hello\n\nNext: shadow pull\n",
     "stderr": ""
   },
   {
@@ -297,7 +297,7 @@
   {
     "code": 1,
     "stdout": "",
-    "stderr": "error[S0504]: no branch named 'nobranch'\n  = note: branches: feature, main\nhelp: fork one with `shadow fork main nobranch`\n\nFor more information about this error, try `shadow explain S0504`.\n"
+    "stderr": "error[S0504]: no branch named 'nobranch'\n  = note: branches: feature, main\nhelp: `shadow fork nobranch` makes it, and `shadow switch nobranch` makes it and works on it here\n\nFor more information about this error, try `shadow explain S0504`.\n"
   },
   {
     "code": 1,

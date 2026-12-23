@@ -415,8 +415,8 @@
         },
         "shadowlang.branch": {
           "type": "string",
-          "default": "main",
-          "description": "The branch you browse and edit."
+          "default": "",
+          "description": "The branch you browse and edit. Empty: the one that the folder is on, which `shadow switch` changes."
         },
         "shadowlang.identity": {
           "type": "string",

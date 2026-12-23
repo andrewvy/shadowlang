@@ -2488,9 +2488,11 @@ Give `shadow check`, `promote`, `rollback`, `jobs` and `gc` the same `--data` (o
 
 Shadowlang is built so that people and AI agents can edit the same codebase safely.
 
-**Branches.** `shadow fork sandbox/me` makes a private copy of `main` instantly, because it only copies a pointer. Work there with `--on sandbox/me`, compare with `shadow diff main sandbox/me`, and bring the work back with `shadow merge sandbox/me`. A merge only conflicts when both sides changed the *same definition*. Editing nearby lines never causes one. Docs, guides and what is `pub` come along: if both sides changed the same doc, the branch you merge wins. A branch is a set of changes, so you can also move one change at a time: `shadow changes` lists a branch's changes, `shadow pick <change> --into main` brings one over with whatever it depends on, and `shadow back-out <change>` takes one back while later work stays. A back-out is a change too: `shadow request open` can offer it, and merging a branch that still has the old change doesn't bring that back. To have it again, pick it. When both sides changed the same name, the branch keeps both versions as a held conflict, `shadow changes` shows it, and promote refuses a version that reaches it until a later edit to that name settles it. To keep the version the branch has, save that one again. When code from one side uses something that the other side deleted, the merge gives you a to-do: that code keeps running what it was written with until you change it.
+**Branches.** What isn't ready for `main` goes on a branch. `shadow switch louder` makes one and has your folder work on it, in no time, because a branch only points to a version. From then on every command is about `louder`: `save`, `test`, `run`, `log`, and a `shadow dev` that runs goes along. `shadow promote` puts it on your `dev` environment, while `shadow promote prod` still takes `main`.
 
-Try it by filling in the `?loud` hole from section 5 on a branch. Save this as `shout.shd`:
+`shadow switch main` goes back, with your files: each branch has its own. What you haven't saved stays with the branch that you wrote it on, and is there when you come back.
+
+Try it by filling in the `?loud` hole from section 5. Save this as `shout.shd`:
 
 ```shadow
 fn shout(t: Text): Text {
@@ -2499,11 +2501,19 @@ fn shout(t: Text): Text {
 ```
 
 ```sh
-shadow fork sandbox/me
-shadow save shout.shd --on sandbox/me --intent "fill the hole"
-shadow run shout hey --on sandbox/me        # HEY!
-shadow merge sandbox/me
+shadow switch louder        # makes the branch, and works on it
+shadow save shout.shd --intent "Fill the hole"
+shadow run shout hey        # HEY!
+shadow switch main          # shout has its hole again, in your files too
+shadow merge louder
+shadow pull                 # and now it is filled here as well
 ```
+
+`shadow branches` lists them, with how far each is ahead of `main` or behind it, and `shadow diff main louder` compares two. When somebody should look at the changes first, `shadow request open` offers those of the branch you are on (more below). For one command about another branch, add `--on louder`. An agent that works in your folder does it that way too, since a switch is for everybody who uses the folder: `shadow fork agent/x` makes a branch and stays on yours.
+
+**Merging.** A merge only conflicts when both sides changed the *same definition*. Editing nearby lines never causes one. Docs, guides and what is `pub` come along: if both sides changed the same doc, the branch you merge wins. When both sides changed the same name, the branch keeps both versions as a held conflict, `shadow changes` shows it, and promote refuses a version that reaches it until a later edit to that name settles it. To keep the version the branch has, save that one again. When code from one side uses something that the other side deleted, the merge gives you a to-do: that code keeps running what it was written with until you change it.
+
+A branch is a set of changes, so you can also move one change at a time: `shadow changes` lists a branch's changes, `shadow pick <change> --into main` brings one over with whatever it depends on, and `shadow back-out <change>` takes one back while later work stays. A back-out is a change too: `shadow request open` can offer it, and merging a branch that still has the old change doesn't bring that back. To have it again, pick it.
 
 **Files that others change too.** Your file has more in it than your change: also what somebody else, or an agent, has changed on `main` since you last saved it. `shadow save` remembers what the file said then. So it saves what you changed, and leaves the rest as it is on `main`:
 
@@ -2558,7 +2568,7 @@ Nobody's work is silently overwritten, and lines that only stand next to each ot
 
 The agent acts as `agent:claude`. It can do everything you've done in this guide, and on a strict environment its promotes become requests: the MCP tool hands back the request and the approval link to pass on to you, never a command that approves. Only your key or passkey can do that.
 
-**Requests into main.** Once a project has a trust root, an agent's changes reach `main` through a request that a person approves. The agent works on its own branch and runs `shadow request open agent/x`, with a `--title` when the branch has more than one change. The request gets a number, and the same commands take it as for a promotion: `shadow request show <n>` shows the changes, with their docs, and whether the result typechecks and passes its tests, you approve it with `shadow approve <n>` or on its page, and `shadow reject <n> "why"` closes it. Then `shadow request merge <n>` merges it. When something should change first, `shadow request ask <n> "what to change" --about notes.add:12` says so on that line: no agent can merge the request until you say it looks good. Your own edits to `main` need no approval. A change records who wrote it, and the Hub takes from an agent's token only changes an agent wrote: give an agent with its own token the same name in `SHADOW_AS` (as above). `shadow trust branch main --approvals 2 --always` asks for two people on every change, and `shadow trust branch main --off` drops the rule.
+**Requests into main.** Once a project has a trust root, an agent's changes reach `main` through a request that a person approves. The agent works on its own branch and runs `shadow request open agent/x`, with a title when the branch has more than one change: `shadow request open agent/x "Remind people of their todos"`. The request gets a number, and the same commands take it as for a promotion: `shadow request show <n>` shows the changes, with their docs, and whether the result typechecks and passes its tests, you approve it with `shadow approve <n>` or on its page, and `shadow reject <n> "why"` closes it. Then `shadow request merge <n>` merges it. When something should change first, `shadow request ask <n> "what to change" --about notes.add:12` says so on that line: no agent can merge the request until you say it looks good. Your own edits to `main` need no approval. A change records who wrote it, and the Hub takes from an agent's token only changes an agent wrote: give an agent with its own token the same name in `SHADOW_AS` (as above). `shadow trust branch main --approvals 2 --always` asks for two people on every change, and `shadow trust branch main --off` drops the rule.
 
 ---
 
@@ -3133,7 +3143,7 @@ The standard library is built from the toolchain's source on your machine, so it
 
 ### Publishing a library
 
-Any branch can be published. Its exports are the names written `pub`; everything else is private: the library's own code can use it, but others can't. Marking a name `pub` never changes its hash, and an export can't mention a private type in its signature (S0914). A library can keep tables of its own ("Libraries that keep data" below). All of its code has to be up to date: what an edit left on an older version, as a to-do, has to be changed before you publish.
+Any branch can be published: `shadow lib publish` takes `main`, or another one with `--on`. Its exports are the names written `pub`; everything else is private: the library's own code can use it, but others can't. Marking a name `pub` never changes its hash, and an export can't mention a private type in its signature (S0914). A library can keep tables of its own ("Libraries that keep data" below). All of its code has to be up to date: what an edit left on an older version, as a to-do, has to be changed before you publish.
 
 Libraries live in a **registry**: a folder, a bucket, or a Hub (section 10). Tell `shadow` where it is once:
 
@@ -3432,7 +3442,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Doing things at once | `Task.both(f, g)`, `Task.all(fs)`, `Task.map(xs, f)` (8 at a time), `Task.mapUpTo(xs, limit, f)`, `Task.race(fs)`, `Task.timeout(ms, f)` (an `Option`, adds `Clock`), `Table.getMany(t, keys)`, `Sub.task(key, work, done)` in live views |
 | Docs | `/// text` above a definition (code blocks are checked, `[name]` links follow renames), `doc namespace` for an overview page, guides in `docs/*.md`, `shadow doc name`; `shadow guide words` for this guide |
 | History | `shadow log [branch]`, `shadow diff a b`. A version goes by its name (`keen-meadow`), the first digits of its hash, or a branch or environment that has it |
-| Branches | `shadow fork new` (from `main`; `shadow fork from new` from another branch), `shadow merge from [into]`, `shadow branches` (what each has now, and how far that is ahead of `main` or behind it), `shadow changes [branch]`, `shadow pick <change> --into <branch>`, `shadow back-out <change>` |
+| Branches | `shadow switch name` (work on it here, a new one or one that is there: your files go along), `shadow fork [from] new` (make one and stay on yours), `shadow merge from [into]`, `shadow branches` (what each has now, and how far that is ahead of `main` or behind it), `shadow changes [branch]`, `shadow pick <change> --into <branch>`, `shadow back-out <change>` |
 | Environments | `shadow env ls` (what each serves, and how far that is behind `main`), `shadow env create/set/show`, `shadow env rm <env> [--force]` (deletes its pointer, so `env ls` no longer lists it; its data under `data/<env>/` stays. Strict environments are refused: make one relaxed with `shadow trust env <env> --relaxed` first. One that serves code needs `--force`, since a server following it keeps serving that version until it restarts. Behind a Hub this needs an admin token.) |
 | Ship | `shadow check [env]`, `shadow promote [env] [--grant effect] [--one-way] [--notify url]`, `shadow rollback env [--to version]`, `shadow forward env [--to version]`, `shadow serve [env] --port N [--host 127.0.0.1] [--log json] [--tls-cert c.pem --tls-key k.pem] [--db postgres://...]` (env defaults to `dev`; health at `/.well-known/shadow/health`) |
 | Where app data lives | SQLite at `.shadow/data/<env>/app.db` on the serving machine, files beside it; `--data <folder or volume>` (or `SHADOW_DATA`) moves the folder, `--db postgres://...` (or `SHADOW_DB`) uses your own managed Postgres, a bucket in `--data` for files when several machines serve one env (tables then need `--db`). Never in the Hub. The same flags for `check`, `promote`, `rollback`, `jobs` and `gc` |
@@ -3440,7 +3450,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Schedules and jobs | `shadow env set env --schedule "name=when=function"`, `--unschedule name`, `shadow schedules [env]`, `shadow jobs [env]`, `shadow jobs retry env n`, `shadow jobs drop env n` (or a function name), `shadow promote --drop-pending function`, `shadow serve --no-background`, `--jobs N` |
 | Workflows | `shadow workflows [env]`, `shadow workflows cancel env run` (grant `Workflows` to start them) |
 | Data upkeep | `shadow gc [env] [--events 7d] [--files 1d] [--dry-run]` (with the server's `--data` or `--db`) |
-| Requests | `shadow requests [env]` (merge requests, changes to environments and to who approves what), `shadow request show <id>`, `shadow approve <id>`, `shadow comment/reject/reopen <id>`, `shadow request open <branch>`, `shadow request revise/ask/looks-good/merge/close <n>` |
+| Requests | `shadow requests [env]` (merge requests, changes to environments and to who approves what), `shadow request show <id>`, `shadow approve <id>`, `shadow comment/reject/reopen <id>`, `shadow request open [<branch>] ["title"]` (by itself the one you are on), `shadow request revise/ask/looks-good/merge/close <n>` |
 | Approvals | `--wait` or `--no-wait` on any command that needs one, `shadow env finish <env> <id>` once it is approved, `shadow trust branch <branch> [--approvals N] [--always] [--not-initiator] \| --off` |
 | Store in a bucket | `SHADOW_STORE=s3://bucket/prefix` (or `r2://`, `gs://`, or `?endpoint=` for any S3-compatible service) with `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, `shadow hub check`, `shadow hub serve --objects <bucket>` |
 | Secrets | `shadow secret keygen env`, `shadow secret set env name --for https://api.example` (or `--for signing`; type the value when asked, or give a file: `< key.txt`), `shadow secret ls env`, `shadow secret rm env name` |
@@ -3450,7 +3460,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Libraries | `shadow lib ls`, `shadow lib add owner/name [--allow "Log"]`, `shadow lib show std`, `shadow lib diff/upgrade/remove alias`, `shadow lib test alias`, `shadow lib verify`, `shadow lib publish owner/name 1.0.0`, `shadow lib propose owner/name 1.0.0`, `shadow lib proposed`, `shadow lib handover owner/name`, `shadow lib search` (registry from `SHADOW_REGISTRY` or `--registry`; `shadowlang/*` needs none) |
 | Agents | `shadow mcp` |
 
-Common flags: `--on <branch>`, `--as <principal>` (a label for who acted; it grants nothing), `--json`.
+Common flags: `--on <branch>` (another than the one you are on), `--as <principal>` (a label for who acted; it grants nothing), `--json`.
 
 ### Limits of the prototype
 

@@ -45,9 +45,10 @@ pub const LIB_HELP: &str = r#"Libraries (shadow lib)
   shadow lib name <owner/name>              this branch is that library: its docs (README, guides, `///`)
                                             write its names as users do, `ui.page` for shadowlang/ui
   shadow lib publish <owner/name> <version> [--key ~/.ssh/id_ed25519_sk] [--handoff-key <old key>]
-                 [--notes <changes.md>]     sign this branch as a release; the version number must
-                                            match the API change (removed or retyped = major); the
-                                            README's first paragraph is its summary, --notes its release notes
+                 [--notes <changes.md>]     sign main as a release, or another branch with --on; the version
+                                            number must match the API change (removed or retyped = major);
+                                            the README's first paragraph is its summary, --notes its
+                                            release notes
   shadow lib propose <owner/name> <version> [--notes <changes.md>]
                                             make the same release for a person to sign: they read what
                                             it changes on the Hub and approve it with their passkey
@@ -391,6 +392,8 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
     let registry = open_registry(ws, a.flag("registry"))?;
     let sub = a.pos.get(1).map(String::as_str);
     let arg = a.pos.get(2).map(String::as_str);
+    // What others get is main, as on any environment but `dev`, unless somebody names a branch.
+    let branch = if matches!(sub, Some("publish" | "propose")) && !a.has("on") { "main" } else { branch };
     let (arg, version) = match (sub, arg) {
         (Some("add" | "show"), Some(name)) => at_version(name, a.flag("version")).map(|(n, v)| (Some(n), v)).map_err(|e| usage(&e))?,
         _ => (arg, a.flag("version")),

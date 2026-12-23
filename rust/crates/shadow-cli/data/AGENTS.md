@@ -17,6 +17,8 @@ shadow serve dev --port 8080     # serves dev, and picks up each promote by itse
 
 An edit replaces the definitions it names and leaves the others alone, so a file needs only what changes, and `shadow save file.shd` saves that one alone. What others changed since you saved a file stays as it is, and `shadow pull` brings it, and what they added, into your files. An error means nothing was saved, and comes with the fix. A line with `!` names code that still uses the old version: change it in the next edit. What you take out of a file stays on the branch until `shadow delete name` removes it. Lint warnings don't block. A failed test says which part of it was false and what the values in it were, so write tests as plain comparisons joined with `&&`. Without `--promote` (or `shadow promote`), dev keeps serving the old code.
 
+The folder is on one branch, `main` until `shadow switch name` makes another or goes to it, which changes the files here for everybody who works in them. To leave them as they are, make a branch with `shadow fork name` and add `--on name` to each command. `shadow request open name "What it does"` offers its changes for review.
+
 Exit code 3 means that a person has to approve the change first, for example one to `prod`. Give them the link the command printed. Its last line says what to run once they approved.
 
 ## A whole app

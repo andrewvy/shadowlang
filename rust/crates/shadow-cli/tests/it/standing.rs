@@ -46,7 +46,7 @@ fn environments_and_branches_say_how_far_behind_main_they_are() {
     );
     assert_eq!(ok(w, &["env"]), ok(w, &["env", "ls"]));
     let long = "A greeting that goes on for longer than anyone would want t…";
-    assert_eq!(listed(w, &["branches"]), [format!("main  V  {long}"), "agent/next  V  1 ahead, 1 behind  Say goodbye".into()]);
+    assert_eq!(listed(w, &["branches"]), [format!("* main  V  {long}"), "  agent/next  V  1 ahead, 1 behind  Say goodbye".into()]);
     assert_eq!(
         listed(w, &["env", "ls", "--on", "agent/next"]),
         ["dev  V  agent/next, up to date  Say goodbye", "prod  V  agent/next, 1 behind  Greet people", "staging  nothing yet"]
@@ -67,7 +67,7 @@ fn environments_and_branches_say_how_far_behind_main_they_are() {
 
     // Once main has what the branch did, the list says so, and the version runs there already.
     ok(w, &["merge", "agent/next", "main"]);
-    assert_eq!(listed(w, &["branches"])[1], "agent/next  V  main has all of it  Say goodbye");
+    assert_eq!(listed(w, &["branches"])[1], "  agent/next  V  main has all of it  Say goodbye");
     ok(w, &["promote", "prod"]);
     assert_eq!(listed(w, &["promote", "prod"]), ["prod is on V already: nothing to promote"]);
 }
@@ -143,9 +143,9 @@ fn versions_are_typed_by_name() {
 
     // The change that made it.
     let out = ok(w, &["back-out", &hello]);
-    assert_eq!(out, format!("✓ main is now {hi} {hi_digits}\n  ~ home\n"));
+    assert_eq!(out, format!("✓ main is now {hi} {hi_digits}\n  ~ home\n\nNext: shadow pull\n"));
     let picked = ok(w, &["pick", &bye]);
-    assert!(picked.starts_with("✓ main is now ") && picked.ends_with("\n  + bye\n"), "{picked}");
+    assert!(picked.starts_with("✓ main is now ") && picked.ends_with("\n  + bye\n\nNext: shadow pull\n"), "{picked}");
 
     // What nothing here is called.
     for asked in [&["diff", "main", "keen-nobody"][..], &["promote", "prod", "--from", "keen-nobody"], &["rollback", "prod", "--to", "keen-nobody"]] {

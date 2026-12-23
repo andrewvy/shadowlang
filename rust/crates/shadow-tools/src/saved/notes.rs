@@ -64,7 +64,7 @@ impl Saved {
 pub(super) struct Note {
     v: u32,
     file: String,
-    /// The store that the branches are in: a folder that moves to a Hub starts over.
+    /// The store that the branches are in. Those of another one are other branches.
     #[serde(default)]
     store: String,
     pub(super) branches: IndexMap<String, Saved>,
@@ -126,10 +126,51 @@ impl Notes {
         self.read(&self.place(path)).filter(|n| n.file == path).unwrap_or_else(new)
     }
 
+    fn each(&self) -> impl Iterator<Item = Note> {
+        let files = std::fs::read_dir(&self.dir).into_iter().flatten().flatten();
+        files.filter_map(|f| self.read(&f.path()))
+    }
+
+    /// What a file was saved to a branch as.
+    pub(super) fn saved(&self, path: &str, branch: &str) -> Option<Saved> {
+        self.of(path).branches.swap_remove(branch)
+    }
+
     /// Each file that was saved to a branch, and as what.
     pub(super) fn all(&self, branch: &str) -> Vec<(String, Saved)> {
-        let files = std::fs::read_dir(&self.dir).into_iter().flatten().flatten();
-        files.filter_map(|f| self.read(&f.path())).filter_map(|mut n| Some((n.file, n.branches.swap_remove(branch)?))).collect()
+        self.each().filter_map(|mut n| Some((n.file, n.branches.swap_remove(branch)?))).collect()
+    }
+
+    /// Have as much noted about a branch as about the one that it is made from, or nothing.
+    pub fn renew(&self, branch: &str, from: Option<&str>) {
+        for mut note in self.each().collect::<Vec<_>>() {
+            let was = note.branches.shift_remove(branch);
+            let saved = from.and_then(|from| note.branches.get(from).cloned());
+            if was.is_some() || saved.is_some() {
+                note.branches.extend(saved.map(|saved| (branch.to_string(), saved)));
+                self.put(note);
+            }
+        }
+        let mut all = self.all_seen();
+        let was = all.seen.shift_remove(branch);
+        let seen = from.and_then(|from| all.seen.get(from).cloned());
+        if was.is_some() || seen.is_some() {
+            all.seen.extend(seen.map(|seen| (branch.to_string(), seen)));
+            self.write(&self.seen_place(), &all);
+        }
+    }
+
+    /// Branches are in another store too now, each by the name that `named` gives: what is noted about
+    /// these holds there.
+    pub fn go_along(&self, store: &str, named: &dyn Fn(&str) -> Option<String>) {
+        let there = Notes { dir: self.dir.clone(), project: self.project.clone(), store: store.into() };
+        for note in self.each().collect::<Vec<_>>() {
+            let branches = note.branches.into_iter().filter_map(|(branch, saved)| Some((named(&branch)?, saved))).collect();
+            there.put(Note { store: store.into(), branches, ..note });
+        }
+        let all = self.all_seen();
+        let seen = all.seen.into_iter().filter_map(|(branch, seen)| Some((named(&branch)?, seen))).collect();
+        there.write(&there.seen_place(), &AllSeen { store: store.into(), seen, ..all });
     }
 
     /// The files that were saved to a branch.
@@ -177,6 +218,13 @@ impl Notes {
         self.all_seen().seen.swap_remove(branch)
     }
 
+    /// The version of a branch that any file of the project had last.
+    pub(super) fn last(&self, branch: &str) -> Option<At> {
+        let seen = self.seen(branch).map(|seen| (seen.time, seen.at));
+        let saved = self.all(branch).into_iter().map(|(_, saved)| (saved.time, saved.at));
+        saved.chain(seen).max_by_key(|(time, _)| *time).map(|(_, at)| at)
+    }
+
     pub(super) fn see(&self, branch: &str, at: At, left: Vec<String>) {
         let mut all = self.all_seen();
         if all.seen.get(branch).is_none_or(|was| (&was.at, &was.left) != (&at, &left)) {
@@ -198,9 +246,13 @@ impl Notes {
         let mut note = self.of(path);
         note.branches.shift_remove(branch);
         note.branches.insert(branch.into(), Saved { time: now(), ..saved });
+        self.put(note);
+    }
+
+    fn put(&self, mut note: Note) {
         let old = note.branches.len().saturating_sub(BRANCHES);
         note.branches.drain(..old);
-        self.write(&self.place(path), &note);
+        self.write(&self.place(&note.file), &note);
     }
 
     /// Without its note the next save knows less, and nothing else fails.

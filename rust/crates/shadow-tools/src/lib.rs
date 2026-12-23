@@ -5,6 +5,7 @@ pub mod appdocs;
 pub mod collate;
 pub mod docsite;
 pub mod docview;
+pub mod folder;
 pub mod guide;
 pub mod nav;
 pub mod requestview;

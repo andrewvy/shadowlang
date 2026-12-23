@@ -26,6 +26,7 @@ mod servers;
 mod standing;
 mod starter;
 mod storecli;
+mod switch;
 mod typed;
 mod vault;
 mod workspace;
@@ -90,14 +91,14 @@ Write
 
 Serve
   shadow dev [file]                   serve the app from your files, and follow them
-  shadow promote [env]                put main on an environment (dev, unless you name one)
+  shadow promote [env]                put your code on an environment (dev, unless you name one)
   shadow serve [env]                  run its server on this machine
   shadow rollback <env>               go back to the version before
 
 Share
   shadow hub login <address>          sign in to a Hub, then `shadow hub project create`
-  shadow fork main <branch>           make a branch; `--on <branch>` works on it
-  shadow request open <branch>        offer its changes for review
+  shadow switch <branch>              work on a branch, a new one or one that is there
+  shadow request open                 offer its changes for review
   shadow pull [file]                  bring what others changed and added into your files
   shadow lib add <owner/name>         use a library; `shadow lib search` finds one
 
@@ -160,13 +161,19 @@ Changes and branches
   environment that has it. A change goes by its id, or by the version it made.
   shadow log [branch] [--limit 20]          a branch's changes, newest first, and which of them each environment has
   shadow changes [branch] [--limit 20]      what each of them changed, their ids, and the conflicts the branch holds
+  shadow switch <branch> [--new]            work on this branch here from now on: commands are about it, and the
+                                            files become its files. What isn't saved stays with the branch you
+                                            leave, and is there when you come back. A branch that isn't there
+                                            is made (--new: also when another has a name like it), and takes
+                                            along what isn't saved
   shadow branches [--on main]               what each branch has now, and how far that is ahead of main or behind it
-  shadow fork [<from>] <new>                a new branch, from main or another one; `--on <new>` works on it
-  shadow merge <from> [into]                add the changes <from> has to main, or to another branch
-  shadow pick <change> [--into main]        add a change, and what it depends on, to a branch, or bring
+  shadow fork [<from>] <new>                make a branch and stay on yours; `--on <new>` works on it
+  shadow merge <from> [into]                add the changes <from> has to the branch you are on, or to another; the
+                                            changes of your own go to main
+  shadow pick <change> [--into <branch>]    add a change, and what it depends on, to a branch, or bring
                                             back one that was backed out there
-  shadow back-out <change> [--on main] [--with-dependents]   take one change back; later work stays. This
-                                            is a change too, which a request can offer
+  shadow back-out <change> [--with-dependents]   take one change back; later work stays. This is a change
+                                            too, which a request can offer
   shadow diff <version> <version>           what is different between two
 
 Requests
@@ -178,7 +185,8 @@ Requests
   shadow approve <id> [--key <security key>]   approve it (on a Hub without a key: with a passkey)
   shadow comment <id> <text> [--about <name>[:<line>]]
   shadow reject <id> [why] | reopen <id>    a rejected one can't land until it is opened again
-  shadow request open <branch> [--into main] [--title ..] [--description ..]   offer a branch's changes
+  shadow request open [<branch>] [<title>] [--into main] [--description ..]   offer the changes of a branch, by
+                                            itself of the one you are on
   shadow request revise <n> | merge <n> | close <n>   offer what the branch has now | merge it | take it back
   shadow request ask <n> <what should change> [--about ..]   no agent can merge it until you say it looks good
   shadow request looks-good <n>
@@ -204,7 +212,8 @@ Environments
   shadow jobs [<env>] | jobs retry <env> <n> | jobs drop <env> <n|function>   the job queue (with --data: the app's own store)
   shadow workflows [<env>] | workflows cancel <env> <run>   workflow runs that have not ended: what each waits for
   shadow gc [<env>] [--events 7d] [--files 1d] [--dry-run]   delete old events and files that nothing uses
-  shadow check [env] [--from main] | promote [env] [--from main] [--one-way] [--drop-pending <function>] [--notify <urls>]
+  shadow check [env] [--from <branch>] | promote [env] [--from <branch>] [--one-way] [--drop-pending <function>]
+                 [--notify <urls>]          dev gets the branch you are on, and any other environment main
                  [--grant Clock,Net<https://..>]   grant what this version needs in the same change
   shadow rollback <env> [--to <version>]    serve the version before again, or an earlier one (env show lists them)
   shadow forward <env> [--to <version>]     serve a version again that a rollback left (a promote: checks, approvals)
@@ -326,7 +335,7 @@ Running a Hub: the service in front of a store (shadow store is the old name)
                                             write fly.toml and Dockerfiles (images that build shadow from this toolchain's source)
                                             (Shadow Hub keeps its own Fly files)
 
-Common flags: --on <branch> (default main), --as <principal>, --json";
+Common flags: --on <branch> (another than the one you are on), --as <principal>, --json";
 
 /// The part of HELP about one command: its entries with the lines that continue them; for `hub`,
 /// what a person does with one (running a Hub is in the full help).
@@ -391,6 +400,7 @@ impl Args {
 /// Flags that take no value, so what follows one is an argument of the command.
 const SWITCHES: &[&str] = &[
     "json",
+    "new",
     "help",
     "wait",
     "no-wait",
@@ -518,6 +528,7 @@ const USAGE: &[(&str, &[&str], usize)] = &[
     ("pack", &["<name>"], 1),
     ("run", &["<name>", "[args..]"], 1),
     ("call", &["<env>", "<function>", "[args..]"], 2),
+    ("switch", &["[branch]"], 0),
     ("fork", &["[from]", "<new>"], 1),
     ("merge", &["<from>", "[into]"], 1),
     ("pick", &["<change>"], 1),
@@ -727,6 +738,8 @@ async fn run_main(argv: &[String]) -> R<u8> {
                 if e.text.contains("no environment") {
                     let known = ws.envs.list().await.unwrap_or_default();
                     add_close_matches(&mut e, "environment", &known);
+                } else if e.text == format!("no branch named '{}'", ws.branch()) && ws.branch() != "main" {
+                    e = switch::is_gone(ws.branch());
                 } else if e.text.contains("no branch named") {
                     let known = ws.envs.cb.branches().await.unwrap_or_default();
                     add_close_matches(&mut e, "branch", &known);
@@ -764,7 +777,7 @@ fn add_close_matches(e: &mut ShadowError, kind: &str, known: &[String]) {
     } else if m == "main" {
         "start it with `shadow init`".into()
     } else {
-        format!("fork one with `shadow fork main {m}`")
+        format!("`shadow fork {m}` makes it, and `shadow switch {m}` makes it and works on it here")
     }));
 }
 
@@ -871,7 +884,7 @@ async fn main_inner(argv: &[String]) -> R<u8> {
             text += &format!("\n\nNext: {}", look.bold("shadow dev"));
         }
         let env = if created_dev { json!(DEV_ENV) } else { Value::Null };
-        let v = json!({ "root": ws.root.display().to_string(), "branch": "main", "identity": ws.identity, "env": env, "files": wrote });
+        let v = json!({ "root": ws.root.display().to_string(), "branch": ws.branch(), "identity": ws.identity, "env": env, "files": wrote });
         out(json, &text, v);
         remember_trust_root(&mut ws).await;
         return Ok(0);
@@ -944,6 +957,7 @@ async fn main_inner(argv: &[String]) -> R<u8> {
     {
         eprintln!("timing: shadow {cmd} start and open workspace: {} ms", t.elapsed().as_millis());
     }
+    switch::recover(&mut ws)?;
     let r = command(&mut ws, &cmd, &a, json).await;
     ph.done("command");
     remember_trust_root(&mut ws).await;
@@ -1057,7 +1071,7 @@ fn request_from_arg(a: &str) -> R<shadow_runtime::Value> {
 }
 
 async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
-    let branch = a.flag("on").unwrap_or("main").to_string();
+    let branch = a.flag("on").unwrap_or_else(|| ws.branch()).to_string();
     let pos = &a.pos;
     let p = |i: usize| pos.get(i).map(String::as_str).unwrap_or("");
     // `shadow lib --allow` names effects and `shadow trust --allow` algorithms, not lints.
@@ -1097,7 +1111,8 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                         }
                         files => {
                             let replace = saving::replace(a, files)?;
-                            let o = saved::Options { branch: &branch, base: base.as_deref(), author: &author, intent, lints, replace, all };
+                            let here = ws.branch().to_string();
+                            let o = saved::Options { branch: &branch, here: &here, base: base.as_deref(), author: &author, intent, lints, replace, all };
                             saving::save(ws, files, &o).await?
                         }
                     };
@@ -1213,19 +1228,25 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             Ok(if tested.passes() { 0 } else { 1 })
         }
         "log" => standing::log(ws, pos.get(1).unwrap_or(&branch), limit(a), json).await,
-        "branches" => standing::branches(ws, a.flag("on"), json).await,
+        "switch" if pos.len() > 1 => switch::command(ws, a, json, &look).await,
+        "switch" if a.on("new") => Err(err_help("usage", "name the new branch", "S0801", &["`shadow switch --new feat/new-cart`"])),
+        "switch" | "branches" => standing::branches(ws, a.flag("on"), json).await,
         "fork" => {
-            let (from, new) = if pos.len() > 2 { (p(1), p(2)) } else { ("main", p(1)) };
+            let (from, new) = if pos.len() > 2 { (p(1), p(2)) } else { (&*branch, p(1)) };
+            switch::check_name(new)?;
             let ptr = ws.envs.cb.fork(from, new).await?;
+            // The files are to the new branch what they are to the one that it comes from.
+            saving::notes(ws).renew(new, Some(from));
             let made = look.done(&format!("Made {new} from {from}, at {}", look.version(&ptr.ns)));
-            out(json, &format!("{made}\n  {}", look.dim(&format!("--on {new} works on it"))), to_v(&ptr));
+            out(json, &format!("{made}\n  {}", look.dim(&format!("shadow switch {new} works on it here, --on {new} from any branch"))), to_v(&ptr));
             Ok(0)
         }
         "merge" | "pick" | "back-out" => {
             let who = ws.identity.clone();
             let (r, target, what) = match cmd {
                 "merge" => {
-                    let into = pos.get(2).map(String::as_str).unwrap_or("main");
+                    // Into the branch that the folder is on, unless it is that one.
+                    let into = pos.get(2).map(String::as_str).unwrap_or(if p(1) == branch { "main" } else { &branch });
                     (ws.envs.cb.merge(p(1), into, &who).await?, into.to_string(), p(1))
                 }
                 "pick" => {
@@ -1243,6 +1264,9 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             if !held.is_empty() {
                 text.push_str("\n\n");
                 text.push_str(&format_held(&mut ws.envs.cb, &look, &held).await?);
+            }
+            if !r.noop {
+                text.push_str(&switch::next(ws, &look, if cmd == "merge" { p(1) } else { "" }, &target));
             }
             let mut v = to_v(&r);
             if let Some(o) = v.as_object_mut() {
@@ -1264,7 +1288,14 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             let env = pos.get(1).map(String::as_str).unwrap_or(DEV_ENV).to_string();
             let from = match cmd {
                 "forward" => ws.envs.forward_version(&env, a.flag("to")).await?,
-                _ => a.flag("from").unwrap_or(&branch).to_string(),
+                _ if env == DEV_ENV || a.has("from") || a.has("on") => a.flag("from").unwrap_or(&branch).to_string(),
+                // Any other gets main, whatever somebody works on.
+                _ => {
+                    if branch != "main" {
+                        eprintln!("{}", term::aside().dim(&format!("{env} gets main. For {branch} instead: --from {branch}")));
+                    }
+                    "main".into()
+                }
             };
             let (ns_hash, held) = ws.envs.version_of(&from).await?;
             if a.has("approve-as") {
@@ -2241,7 +2272,7 @@ async fn request_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
     let line = shadow_tools::requestview::line;
     match p(1) {
         "" => requestcli::list(ws, a, "", json).await,
-        "open" => requestcli::open(ws, a, p(2), json).await,
+        "open" => requestcli::open(ws, a, after(2), json).await,
         "ls" => {
             let state = a.flag("state").unwrap_or("open");
             let list = requests::list(ws.envs.cb.store.as_ref(), (state != "all").then_some(state)).await?;
@@ -2272,7 +2303,7 @@ async fn request_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
                     }
                     merged => merged?,
                 };
-                out(json, &line(&r), v);
+                out(json, &format!("{}{}", line(&r), switch::next(ws, &look(ws), &r.source, &r.target)), v);
                 return Ok(0);
             }
             let cb = &mut ws.envs.cb;
@@ -2643,14 +2674,16 @@ struct Scratch {
 }
 
 async fn save_scratch(ws: &mut Workspace, a: &Args, file: &str, text: &str, lints: LintConfig) -> R<Scratch> {
+    // The branch that it was written from, where it says so.
+    let branch = split_doc(text, a.flag("on").unwrap_or_else(|| ws.branch())).branch;
     let opts = SaveOptions {
-        branch: a.flag("on").map(str::to_string),
+        branch: Some(branch.clone()),
         author: ws.identity.clone(),
         intent: a.flag("intent").map(str::to_string),
         opened: None,
         lints: Some(lints),
     };
-    let (look, branch) = (look(ws), split_doc(text, a.flag("on").unwrap_or("main")).branch);
+    let look = look(ws);
     let r = save_workbench(&mut ws.envs.cb, text, &opts).await?;
     let (done, said) = match &r {
         SaveResult::Noop { .. } => (true, format!("{branch} has all of {file} already")),

@@ -124,6 +124,29 @@ async fn a_conflict_that_a_branch_holds_is_not_promoted() {
     }
 }
 
+/// An agent in a folder that is on a branch works on that one, but where it names another. What it
+/// asks for on `prod` is main.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_branch_of_the_folder_is_the_default() {
+    let mut w = deployed("agent:mcp", "").await;
+    let ws = &mut w.ws;
+    call(ws, "shadow_fork", json!({ "from": "main", "to": "formal" })).await;
+    std::fs::write(ws.root.join("config.json"), r#"{ "branch": "formal" }"#).unwrap();
+    let formal = json!({ "source": "fn greet(name: Text): Text { \"Good day, \" ++ name }", "intent": "formal" });
+    assert!(call(ws, "shadow_edit", formal).await.contains("\nformal is now sh"));
+    let greet = |branch: &str| json!({ "names": ["greet"], "branch": branch });
+    let here = call(ws, "shadow_view", json!({ "names": ["greet"] })).await;
+    assert!(here.contains("Good day, ") && here == call(ws, "shadow_view", greet("formal")).await, "{here}");
+    assert!(!call(ws, "shadow_view", greet("main")).await.contains("Good day, "));
+    let said = call(ws, "shadow_check", json!({ "env": "prod" })).await;
+    assert!(!said.contains("greet"), "{said}");
+    let said = call(ws, "shadow_check", json!({ "env": "prod", "branch": "formal" })).await;
+    assert!(said.contains("greet"), "{said}");
+    // Somebody may switch while the agent works.
+    std::fs::write(ws.root.join("config.json"), "{}").unwrap();
+    assert!(!call(ws, "shadow_view", json!({ "names": ["greet"] })).await.contains("Good day, "));
+}
+
 /// What an environment may do is for people to say: by approving it, or by hand where nobody
 /// approves changes.
 #[tokio::test(flavor = "multi_thread")]

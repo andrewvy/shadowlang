@@ -18,6 +18,7 @@ use shadow_deploy::review::format_review;
 use shadow_deploy::tables::{self, Done};
 use shadow_deploy::tested;
 use shadow_deploy::util::{count, iso_now};
+use shadow_tools::folder::{branch_for, branch_now};
 use std::sync::Arc;
 
 type Error = Box<ShadowError>;
@@ -77,6 +78,11 @@ fn arg_or(p: &Value, k: &str, dflt: &str) -> String {
         None | Some(Value::Null) => dflt.to_string(),
         v => js_string(v),
     }
+}
+
+/// The branch that a request names, or the one that the project's folder is on.
+fn branch_of(ws: &LspWorkspace, p: &Value) -> String {
+    arg_or(p, "branch", &branch_now(&ws.root))
 }
 
 /// `!!p[k]`.
@@ -242,7 +248,7 @@ pub async fn control(ws: &mut LspWorkspace, method: &str, p: &Value) -> R<Value>
                     .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
                     .map_or(usize::MAX, |f| if f.is_nan() { usize::MAX } else { f.max(0.0).ceil() as usize }),
             };
-            let log = ws.envs.cb.log(&arg_or(p, "branch", "main"), limit).await?;
+            let log = ws.envs.cb.log(&branch_of(ws, p), limit).await?;
             let rows: Vec<Value> = log
                 .iter()
                 .map(|x| {
@@ -305,14 +311,15 @@ pub async fn control(ws: &mut LspWorkspace, method: &str, p: &Value) -> R<Value>
             Ok(json!({ "message": format!("updated {env}: grants {{{}}}{tail}", r.config.grants.join(", ")), "staged": to_v(&st) }))
         }
         "shadow/check" => {
-            let (ns_hash, held) = ws.envs.version_of(&arg_or(p, "from", "main")).await?;
+            let env = arg(p, "env");
+            let (ns_hash, held) = ws.envs.version_of(&arg_or(p, "from", &branch_for(&ws.root, &env))).await?;
             let opts = PromoteOptions { held, ..Default::default() };
-            let (evidence, text) = ws.envs.checks(&look, &arg(p, "env"), &ns_hash, &opts).await?;
+            let (evidence, text) = ws.envs.checks(&look, &env, &ns_hash, &opts).await?;
             Ok(json!({ "blocked": evidence.blocked, "text": text, "evidence": to_v(&evidence) }))
         }
         "shadow/promote" => {
             let env = arg(p, "env");
-            let (ns_hash, held) = ws.envs.version_of(&arg_or(p, "from", "main")).await?;
+            let (ns_hash, held) = ws.envs.version_of(&arg_or(p, "from", &branch_for(&ws.root, &env))).await?;
             if truthy(p, "approve") {
                 return Err(err(
                     "auth",
@@ -387,7 +394,7 @@ pub async fn control(ws: &mut LspWorkspace, method: &str, p: &Value) -> R<Value>
 
         // ---------- codebase ----------
         "shadow/test" => {
-            let ns = ns_of(ws, &arg_or(p, "branch", "main")).await?;
+            let ns = ns_of(ws, &branch_of(ws, p)).await?;
             let mut r = ws.envs.run_tests(&ns).await?;
             ws.envs.say_why(&ns, &mut r).await;
             let failed: Vec<&str> = r.iter().filter(|t| t.fails()).map(|t| t.name.as_str()).collect();
@@ -395,7 +402,7 @@ pub async fn control(ws: &mut LspWorkspace, method: &str, p: &Value) -> R<Value>
             Ok(json!({ "results": to_v(&r), "message": message }))
         }
         "shadow/run" => {
-            let ns = ns_of(ws, &arg_or(p, "branch", "main")).await?;
+            let ns = ns_of(ws, &branch_of(ws, p)).await?;
             let (name, hash) = ws.envs.cb.lookup(&ns, &arg(p, "name")).await?;
             let def = ws.envs.cb.get_def(&hash).await?;
             let td = match &*def {
@@ -452,13 +459,13 @@ pub async fn control(ws: &mut LspWorkspace, method: &str, p: &Value) -> R<Value>
         "shadow/rename" => {
             let (from, to) = (arg(p, "from"), arg(p, "to"));
             let req = EditRequest { renames: vec![(from.clone(), to.clone())], author: me, ..Default::default() };
-            let r = ws.envs.cb.edit(&arg_or(p, "branch", "main"), &req).await?;
+            let r = ws.envs.cb.edit(&branch_of(ws, p), &req).await?;
             Ok(json!({ "message": format!("renamed {from} to {to}; no hash changed"), "text": format_edit(&r) }))
         }
         "shadow/delete" => {
             let name = arg(p, "name");
             let req = EditRequest { deletes: vec![name.clone()], author: me, ..Default::default() };
-            let r = ws.envs.cb.edit(&arg_or(p, "branch", "main"), &req).await?;
+            let r = ws.envs.cb.edit(&branch_of(ws, p), &req).await?;
             Ok(json!({ "message": format!("deleted {name}"), "text": format_edit(&r) }))
         }
         _ => Err(err("usage", format!("unknown control {method}"))),

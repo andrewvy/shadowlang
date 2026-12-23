@@ -35,6 +35,7 @@ const COMMANDS: &[(&str, &[&str])] = &[
     ("test", &[]),
     ("log", &["limit"]),
     ("branches", &[]),
+    ("switch", &["new"]),
     ("fork", &[]),
     ("merge", &["into"]),
     ("changes", &["limit"]),
@@ -214,7 +215,8 @@ const COMMANDS: &[(&str, &[&str])] = &[
 const GONE: &[(&str, &[&str])] = &[("serve", &["hub-store", "hub-store-objects", "hub-store-packs"]), ("hub", &["shadowlang", "rust", "systemd"])];
 
 /// What people call one of ours, from other tools or from another command.
-const OTHER_NAMES: &[(&str, &str)] = &[("branch", "on"), ("message", "intent"), ("m", "intent"), ("identity", "as"), ("output", "out"), ("allow", "grant")];
+const OTHER_NAMES: &[(&str, &str)] =
+    &[("branch", "on"), ("message", "intent"), ("m", "intent"), ("identity", "as"), ("output", "out"), ("allow", "grant"), ("c", "new"), ("create", "new")];
 
 fn own(cmd: &str) -> Option<&'static [&'static str]> {
     COMMANDS.iter().find(|c| c.0 == cmd).map(|c| c.1)

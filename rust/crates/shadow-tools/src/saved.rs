@@ -22,7 +22,7 @@ mod placed;
 mod pulled;
 mod whole;
 
-pub use change::{Became, Change, grouped, newer, older, on, pulls, replacing, who_has};
+pub use change::{Became, Change, grouped, newer, older, pulls, replacing, who_has};
 pub use gone::{left_of, without};
 pub use made::Edit;
 pub use notes::Notes;
@@ -35,8 +35,9 @@ use change::{files_of, going_back, list, saves};
 use compare::{Beside, Side, Verdict, beside, now};
 use gone::remember;
 use indexmap::IndexMap;
+use news::Version;
 use notes::{At, Saved};
-use parts::{Part, blank, name_span};
+use parts::{Part, blank, name_span, parts_of};
 use serde_json::{Map, Value, json};
 use shadow_codebase::{Codebase, DocMap, EditRequest, EditResult, NsMap, with_visibility};
 use shadow_core::error::{DiagParts, Help, ShadowError, Span};
@@ -90,6 +91,8 @@ impl Replace {
 
 pub struct Options<'a> {
     pub branch: &'a str,
+    /// The branch that a command is about when it names none.
+    pub here: &'a str,
     /// The version that the files were changed from, for whoever says it.
     pub base: Option<&'a str>,
     pub author: &'a str,
@@ -147,7 +150,7 @@ struct Conflict {
 /// Save files to a branch as one change: what they change, and nothing of what somebody else did
 /// since.
 pub async fn save(envs: &mut Environments, notes: &Notes, files: &[File<'_>], o: &Options<'_>) -> Result<Outcome> {
-    let (me, asked) = (Look { me: Some(o.author.into()), ..Look::default() }, matches!(o.replace, Replace::Both));
+    let (me, asked) = (o.look(), matches!(o.replace, Replace::Both));
     for tries in 0.. {
         let now = now(&mut envs.cb, o.branch).await?;
         let mut all = vec![];
@@ -170,7 +173,7 @@ pub async fn save(envs: &mut Environments, notes: &Notes, files: &[File<'_>], o:
             Ok(edit) => {
                 notes.begin(o.branch, &now.unwrap_or_default());
                 let (gone, away) = remember(&mut envs.cb, notes, files, &all, &edit, o).await;
-                let back = going_back(&saves(&files_of(&left), o.branch), o.author, asked, &left);
+                let back = going_back(&saves(&me, &files_of(&left), o.branch), o.author, asked, &left);
                 return Ok(Outcome { edit, left, back, replaced: all.into_iter().flat_map(|f| f.replaced).collect(), gone, away });
             }
             // Somebody saved in between.
@@ -179,7 +182,7 @@ pub async fn save(envs: &mut Environments, notes: &Notes, files: &[File<'_>], o:
                 if !left.is_empty() {
                     let (file, has) = who_has(&left);
                     e.notes.extend(newer(&me, o.branch, &left, true));
-                    e.help.push(Help::msg(format!("`{}` brings this into the {file}", pulls(o.branch, &left))));
+                    e.help.push(Help::msg(format!("`{}` brings this into the {file}", pulls(&me, o.branch, &left))));
                     let back = going_back(&o.again(files), o.author, asked, &left);
                     e.help.extend(back.map(|how| Help::msg(format!("`{how}` goes back to what the {file} {has}"))));
                 }
@@ -191,10 +194,15 @@ pub async fn save(envs: &mut Environments, notes: &Notes, files: &[File<'_>], o:
 }
 
 impl Options<'_> {
+    /// How what it says looks to whoever saves.
+    fn look(&self) -> Look {
+        Look { me: Some(self.author.into()), branch: Some(self.here.into()), ..Look::default() }
+    }
+
     /// The command that saves the same files.
     fn again(&self, files: &[File<'_>]) -> String {
         let labels: Vec<&str> = files.iter().filter(|_| !self.all).map(|f| f.label).collect();
-        saves(&labels, self.branch)
+        saves(&self.look(), &labels, self.branch)
     }
 }
 
@@ -299,7 +307,7 @@ async fn code_of(cb: &mut Codebase, ns: &NsMap, map: &DocMap, name: &str, import
 /// Why nothing was saved: what both changed, each at its place, with who did it on the branch and
 /// what that has now; and what is older in the files.
 fn refusal(files: &[File<'_>], all: &[Sorted], now: &At, me: &Look, o: &Options<'_>) -> Box<ShadowError> {
-    let (branch, on, again) = (o.branch, on(o.branch), o.again(files));
+    let (branch, on, again) = (o.branch, me.on(o.branch), o.again(files));
     let both: Vec<(&File, &Conflict)> = files.iter().zip(all).flat_map(|(f, s)| s.both.iter().map(move |c| (f, c))).collect();
     let older: Vec<Change> = all.iter().flat_map(|s| s.older.clone()).collect();
     let alone = both.len() == 1 && older.is_empty();
@@ -355,7 +363,7 @@ fn refusal(files: &[File<'_>], all: &[Sorted], now: &At, me: &Look, o: &Options<
     e.detail.insert("conflicts".into(), Value::Array(conflicts));
     e.detail.insert("current".into(), json!(now.ns));
     if !older.is_empty() {
-        e.help.push(Help::msg(format!("`{}` brings what is newer into the {}", pulls(branch, &older), who_has(&older).0)));
+        e.help.push(Help::msg(format!("`{}` brings what is newer into the {}", pulls(me, branch, &older), who_has(&older).0)));
     }
     let changed = files_of(both.iter().map(|(_, c)| &c.change).filter(|c| c.became == Became::Changed));
     if !changed.is_empty() {
@@ -431,9 +439,57 @@ pub async fn draft(envs: &mut Environments, notes: &Notes, file: File<'_>, branc
         }
     }
     let kept: Vec<usize> = (0..b.parts.len()).filter(|i| !out.contains(i)).collect();
-    let news = b.differs(&kept).await?;
+    let news = !b.differing(&kept).await?.is_empty();
     let edit = Edit { there: !news && b.stayed.is_empty(), ..b.edit(&out) };
     Ok(Draft { edit, left, both, says, news, parts: b.parts })
+}
+
+/// Whether it is clear what is in a file: it parses, and has nothing twice.
+pub fn reads(file: &File<'_>) -> bool {
+    parts_of(file).is_some()
+}
+
+/// Whether a branch has all that these files say, and they all that its own files said and it still
+/// has: when the project goes over to it, they can stay as they are. `theirs`: the notes about its own.
+pub async fn covers(envs: &mut Environments, notes: &Notes, files: &[File<'_>], branch: &str, theirs: &Notes, me: &str) -> Result<bool> {
+    if unsaved(envs, notes, files, branch, me).await?.iter().any(|names| names.as_ref().is_none_or(|n| !n.is_empty())) {
+        return Ok(false);
+    }
+    let here: HashSet<String> = files.iter().filter_map(parts_of).flat_map(|(parts, _)| parts.into_iter().map(|p| p.key())).collect();
+    let at = now(&mut envs.cb, branch).await?.unwrap_or_default();
+    let there = Version::read(&mut envs.cb, &at).await?.keys;
+    Ok(theirs.here(branch, None).iter().all(|name| here.contains(name) || !there.contains(name)))
+}
+
+/// What each of these files says that the branch doesn't have, by name: definitions, `doc` pages and
+/// guides. None of a file that can't be read. If the branch is gone, that is what it didn't have when
+/// the files were last saved to it.
+pub async fn unsaved(envs: &mut Environments, notes: &Notes, files: &[File<'_>], branch: &str, me: &str) -> Result<Vec<Option<Vec<String>>>> {
+    let now = now(&mut envs.cb, branch).await?;
+    let at = now.clone().or_else(|| notes.last(branch));
+    let mut all = vec![];
+    for file in files {
+        let Some(mut b) = beside(&mut *envs, notes, *file, branch, at.clone().unwrap_or_default(), None) else {
+            all.push(None);
+            continue;
+        };
+        if at.is_none() {
+            all.push(Some(b.parts.iter().map(Part::called).collect()));
+            continue;
+        }
+        if b.as_saved() {
+            all.push(Some(vec![]));
+            continue;
+        }
+        let mut own: Vec<usize> = (0..b.parts.len()).collect();
+        if now.is_some() {
+            let verdicts = b.verdicts(me).await?.0;
+            own.retain(|i| matches!(verdicts[*i], Verdict::Ours | Verdict::Both(..)));
+        }
+        let unsaved = b.unsaved(&own).await?;
+        all.push(Some(unsaved.into_iter().map(|i| b.parts[i].called()).collect()));
+    }
+    Ok(all)
 }
 
 /// An error in a file.

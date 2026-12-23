@@ -18,6 +18,8 @@ pub struct Look {
     pub me: Option<String>,
     /// The columns of the terminal it is for. None: it goes to a file or a program.
     pub columns: Option<usize>,
+    /// The branch that a command is about when it names none. None: `main`.
+    pub branch: Option<String>,
 }
 
 /// How a part of a line looks: [`Look::dim`], or any other of them.
@@ -26,6 +28,11 @@ pub type Paint = fn(&Look, &str) -> String;
 impl Look {
     fn paint(&self, on: &str, off: u8, s: &str) -> String {
         if self.color && !s.is_empty() { format!("\x1b[{on}m{s}\x1b[{off}m") } else { s.into() }
+    }
+
+    /// What a command for a branch has besides, where another one is meant without it.
+    pub fn on(&self, branch: &str) -> String {
+        if branch == self.branch.as_deref().unwrap_or("main") { String::new() } else { format!(" --on {branch}") }
     }
 
     /// As most text is.
@@ -251,7 +258,7 @@ mod tests {
 
     #[test]
     fn the_same_words_with_color_and_without() {
-        let (plain, color) = (Look::default(), Look { color: true, me: Some("human:ada".into()), columns: None });
+        let (plain, color) = (Look::default(), Look { color: true, me: Some("human:ada".into()), ..Look::default() });
         assert_eq!(plain.version(V), "fluent-oasis 29cf17");
         assert_eq!(color.version(V), "\x1b[38;5;71m■\x1b[39m fluent-oasis \x1b[2m29cf17\x1b[22m");
         assert_eq!((plain.version("(empty)"), plain.done("dev")), ("(empty)".into(), "✓ dev".into()));
@@ -259,6 +266,13 @@ mod tests {
         assert_eq!(color.who("agent:\x1b[31mclaude"), "agent:\\u001b[31mclaude");
         assert_eq!(plain.signed('-', "GET /old"), "- GET /old");
         assert_eq!(color.dim(""), "");
+    }
+
+    #[test]
+    fn a_command_names_a_branch_that_it_would_not_take_by_itself() {
+        let on = |here: Option<&str>, branch: &str| Look { branch: here.map(str::to_string), ..Look::default() }.on(branch);
+        assert_eq!([on(None, "main"), on(None, "louder")], ["", " --on louder"]);
+        assert_eq!([on(Some("louder"), "main"), on(Some("louder"), "louder")], [" --on main", ""]);
     }
 
     #[test]
@@ -294,7 +308,7 @@ mod tests {
     #[test]
     fn a_line_in_parts_goes_on_under_itself() {
         let parts: [(Paint, &str); 3] = [(Look::dim, "Note.text is"), (Look::usual, " "), (Look::red, "\"some long text\"")];
-        let at = |columns: Option<usize>, color: bool| Look { color, me: None, columns }.flow(4, &parts);
+        let at = |columns: Option<usize>, color: bool| Look { color, columns, ..Look::default() }.flow(4, &parts);
         assert_eq!(at(None, false), ["    Note.text is \"some long text\""]);
         assert_eq!(at(Some(30), false), ["    Note.text is \"some long", "      text\""]);
         assert_eq!(at(Some(30), true), ["    \x1b[2mNote.text is\x1b[22m \x1b[31m\"some long\x1b[39m", "      \x1b[31mtext\"\x1b[39m"]);

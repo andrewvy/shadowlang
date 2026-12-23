@@ -17,6 +17,7 @@ use shadow_core::text::counted;
 use shadow_lang::core::{builtin, effect_info, granted_effects, tables, unversioned, written_builtins};
 use shadow_lang::print::print_type;
 use shadow_tools::collate::locale_cmp;
+use shadow_tools::folder::branch_now;
 use shadow_tools::nav::{Callers, Hit, Navigator, Query, parse_query, route_status};
 use shadow_tools::workbench::{
     Diag, SaveOptions, SaveResult, WorkbenchDoc, WorkbenchEntry, name_impls, opened_texts, render_def, render_workbench, save_workbench, split_doc,
@@ -168,7 +169,10 @@ pub struct Server {
     /// The diagnostics last published for each document, for "fix all".
     last_diags: HashMap<String, Vec<Diag>>,
     timers: HashMap<String, Instant>,
-    default_branch: String,
+    /// The branch that the editor browses, if it names one.
+    browses: Option<String>,
+    /// The branch that the open files are looked at beside.
+    beside: String,
     /// Shown to the person once the editor has connected (e.g. "created an empty store").
     pub notice: Option<String>,
     callers: HashMap<String, Arc<Callers>>,
@@ -181,6 +185,7 @@ pub struct Server {
 impl Server {
     pub fn new(ws: LspWorkspace) -> Server {
         let dry = Codebase::new(Arc::new(OverlayStore::new(ws.store.clone())));
+        let beside = branch_now(&ws.root);
         Server {
             ws,
             dry,
@@ -188,12 +193,35 @@ impl Server {
             docs: HashMap::new(),
             last_diags: HashMap::new(),
             timers: HashMap::new(),
-            default_branch: "main".into(),
+            browses: None,
+            beside,
             notice: None,
             callers: HashMap::new(),
             tests: HashMap::new(),
             reach: ReachCache::default(),
             outbox: vec![],
+        }
+    }
+
+    /// The branch of a file or a request that names none: the one that the project's folder is on,
+    /// unless the editor browses another.
+    fn default_branch(&self) -> String {
+        self.browses.clone().unwrap_or_else(|| branch_now(&self.ws.root))
+    }
+
+    /// The branch that a document is about: its address or its first lines can name one.
+    fn branch_of(&self, uri: &str, text: &str) -> String {
+        parse_shadow_uri(uri).and_then(|s| s.branch).unwrap_or_else(|| split_doc(text, &self.default_branch()).branch)
+    }
+
+    /// Look at the open files again once somebody has switched to another branch.
+    fn go_along(&mut self) {
+        let now = self.default_branch();
+        if now != self.beside {
+            self.beside = now;
+            for uri in self.docs.keys().cloned().collect::<Vec<_>>() {
+                self.schedule(&uri);
+            }
         }
     }
 
@@ -248,6 +276,7 @@ impl Server {
         }
         let method = method.and_then(Value::as_str).unwrap_or("undefined").to_string();
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
+        self.go_along();
         let Some(id) = id else {
             match self.notification(&method, &params).await {
                 Ok(f) => return f,
@@ -280,7 +309,7 @@ impl Server {
             None => self.read(uri).await?.0,
         };
         let su = parse_shadow_uri(uri);
-        let default_branch = self.default_branch.clone();
+        let default_branch = self.default_branch();
         if let Some(su) = su.as_ref().filter(|s| truthy(&s.ns) || truthy(&s.hash)) {
             let ns_hash = match &su.ns {
                 Some(n) if !n.is_empty() => n.clone(),
@@ -337,7 +366,7 @@ impl Server {
         let name = su.name.clone().unwrap_or_default();
         if let Some(hash) = su.hash.clone().filter(|h| !h.is_empty()) {
             self.cb().preload([&hash]).await?;
-            let db = self.default_branch.clone();
+            let db = self.default_branch();
             let h = self.cb().ns_hash_of(&db).await?;
             let ns = self.cb().get_ns(&h).await?;
             self.cb().load_ns(&ns).await?;
@@ -442,7 +471,8 @@ impl Server {
         if self.dry_uses > 200 {
             self.fresh_dry();
         }
-        let opts = CheckOptions { branch: su.as_ref().and_then(|s| s.branch.as_deref()), opened: Some(&opened), lints: read_lints(&self.ws.root) };
+        let branch = self.branch_of(uri, &text);
+        let opts = CheckOptions { branch: Some(&branch), opened: Some(&opened), lints: read_lints(&self.ws.root) };
         let diags = match check_workbench(&mut self.dry, &text, &opts).await {
             Ok(d) => d,
             Err(e) => vec![Diag {
@@ -514,7 +544,7 @@ impl Server {
         match method {
             "initialize" => {
                 if let Some(b) = p.get("initializationOptions").and_then(|o| o.get("branch")).and_then(Value::as_str).filter(|b| !b.is_empty()) {
-                    self.default_branch = b.to_string();
+                    self.browses = Some(b.to_string());
                 }
                 Ok(json!({
                     "serverInfo": { "name": "shadowlang", "version": "0.1.0" },
@@ -559,13 +589,13 @@ impl Server {
                 self.list(&str_at(p, &["uri"])?, filter.as_deref()).await
             }
             "shadow/routes" => {
-                let branch = opt_str(p, "branch").unwrap_or_else(|| self.default_branch.clone());
+                let branch = opt_str(p, "branch").unwrap_or_else(|| self.default_branch());
                 self.routes(&branch, opt_str(p, "env").as_deref()).await
             }
             "shadow/runTest" => self.run_test(&str_at(p, &["uri"])?, &str_at(p, &["name"])?).await,
             "shadow/save" => self.save(&str_at(p, &["uri"])?, &str_at(p, &["text"])?).await,
             "shadow/find" => {
-                let branch = opt_str(p, "branch").unwrap_or_else(|| self.default_branch.clone());
+                let branch = opt_str(p, "branch").unwrap_or_else(|| self.default_branch());
                 let q = str_at(p, &["query"])?;
                 let (kind, items) = self.find(&q, &branch, opt_str(p, "env").as_deref()).await?;
                 Ok(json!({ "kind": kind, "items": items }))
@@ -777,7 +807,8 @@ impl Server {
                 let name = if c.ns.get(&name) == Some(&hash) { name } else { c.ns.iter().find(|(_, h)| **h == hash).map(|(n, _)| n.clone()).unwrap_or(name) };
                 if c.ns.get(&name) == Some(&hash) {
                     shadow_tools::docview::use_toolchain_docs(&mut self.ws.envs.cb).await?;
-                    let map = self.ws.envs.cb.doc_map(c.branch.as_deref().unwrap_or("main")).await?;
+                    let branch = c.branch.clone().unwrap_or_else(|| self.default_branch());
+                    let map = self.ws.envs.cb.doc_map(&branch).await?;
                     if let Some(f) = self.ws.envs.cb.find_doc(&c.ns, &map, &name).await? {
                         let shown = shadow_tools::docview::show_part(&self.ws.envs.cb, &c.ns, &name, &f.obj.part);
                         if !f.obj.part.md.is_empty() {
@@ -869,7 +900,7 @@ impl Server {
     }
 
     async fn workspace_symbols(&mut self, query: &str) -> Value {
-        let db = self.default_branch.clone();
+        let db = self.default_branch();
         match self.find(query, &db, None).await {
             Ok((_, items)) => Value::Array(
                 items
@@ -925,7 +956,7 @@ impl Server {
     async fn code_lens(&mut self, uri: &str) -> F<Value> {
         static TEST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^test\b").unwrap());
         let c = self.ctx(uri, None).await?;
-        let branch = c.branch.clone().unwrap_or_else(|| self.default_branch.clone());
+        let branch = c.branch.clone().unwrap_or_else(|| self.default_branch());
         let mut lenses: Vec<Value> = vec![];
         for k in &c.doc.chunks {
             let Some(kname) = k.name.clone().filter(|n| !n.is_empty()) else { continue };
@@ -1183,7 +1214,7 @@ impl Server {
             return Err(shadow("readonly", "this is a read-only view of an older version; open it on a branch to edit"));
         }
         let opts = SaveOptions {
-            branch: su.and_then(|s| s.branch),
+            branch: Some(self.branch_of(uri, text)),
             author: self.ws.identity.clone(),
             intent: None,
             opened: self.docs.get(uri).map(|d| d.opened.clone()),
@@ -1265,7 +1296,7 @@ impl Server {
 
     async fn workbench(&mut self, p: &Value) -> F<Value> {
         static SLUG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^A-Za-z0-9.]+").unwrap());
-        let branch = opt_str(p, "branch").unwrap_or_else(|| self.default_branch.clone());
+        let branch = opt_str(p, "branch").unwrap_or_else(|| self.default_branch());
         let (_, ns) = Navigator::new(&mut self.ws.envs).ns(&branch).await?;
         let mut entries: Vec<WorkbenchEntry> = vec![];
         let title;

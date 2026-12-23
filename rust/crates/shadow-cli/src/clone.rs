@@ -7,13 +7,13 @@ use crate::hubaccount::{
     HubSession, Joined, can_see, folder_project, host_of, hub_session, hub_url, joined, named_hub, project_slug, read_hub_session, sign_in, slug_ok, typed,
 };
 use crate::hublink::{Own, link};
-use crate::saving::{notes, project, sources};
-use crate::workspace::{DEV_ENV, R, Workspace, env_var, err, err_help, open_workspace, read_config};
+use crate::saving::{notes, project, sources, store_of};
+use crate::workspace::{DEV_ENV, R, Workspace, env_var, err, err_help, open_workspace, read_config, work_on};
 use serde_json::Value;
 use shadow_core::error::ShadowError;
 use shadow_deploy::look::{Look, fit, table};
 use shadow_deploy::util::count;
-use shadow_tools::saved::{Written, older, on, whole};
+use shadow_tools::saved::{Written, older, whole};
 use std::fs::{File, create_dir, read, read_dir, remove_dir, remove_dir_all, remove_file};
 use std::io::{ErrorKind, IsTerminal, Write};
 use std::path::{Component, Path, PathBuf};
@@ -49,11 +49,7 @@ impl Made {
             let beside = f.path.rsplit_once('/').map(|(folder, _)| format!("{folder}/")).unwrap_or_default();
             let assets = f.assets.iter().map(|(path, bytes)| (format!("{beside}{path}"), &bytes[..], vec![]));
             for (path, bytes, names) in std::iter::once((f.path.clone(), f.text.as_bytes(), f.names.clone())).chain(assets) {
-                // Somebody else's names must not lead out of the folder, or into what is hidden in it.
-                let plain = |c| matches!(c, Component::Normal(part) if !part.to_string_lossy().starts_with('.'));
-                if !Path::new(&path).components().all(plain) {
-                    return Err(err("integrity", format!("{branch} has something that can't be a file here: {path}")));
-                }
+                check_path(&path, branch)?;
                 let full = project.join(&path);
                 match self.file(&full, bytes) {
                     Ok(()) => wrote.push((path, names)),
@@ -101,6 +97,12 @@ impl Drop for Made {
     }
 }
 
+/// Somebody else's names must not lead out of the folder, or into what is hidden in it.
+pub fn check_path(path: &str, branch: &str) -> R<()> {
+    let plain = |c| matches!(c, Component::Normal(part) if !part.to_string_lossy().starts_with('.'));
+    if Path::new(path).components().all(plain) { Ok(()) } else { Err(err("integrity", format!("{branch} has something that can't be a file here: {path}"))) }
+}
+
 /// Another file is where one is to be written.
 pub fn in_the_way(path: &str, branch: &str) -> Box<ShadowError> {
     let help = "move it somewhere else, then run this again";
@@ -124,8 +126,8 @@ pub fn is_empty(folder: &Path) -> bool {
 
 /// What a project is called: as on its Hub, or else as its folder.
 fn called(ws: &Workspace) -> String {
-    let store = env_var("SHADOW_STORE").or_else(|| ws.config.get("store").and_then(Value::as_str).map(str::to_string));
-    let on_hub = store.as_deref().and_then(|s| s.split_once("/p/")?.1.split('/').nth(1)).filter(|name| slug_ok(name)).map(str::to_string);
+    let store = store_of(ws);
+    let on_hub = store.split_once("/p/").and_then(|(_, slug)| slug.split('/').nth(1)).filter(|name| slug_ok(name)).map(str::to_string);
     on_hub.or_else(|| folder_project(&ws.root)).unwrap_or_else(|| "main".into())
 }
 
@@ -161,7 +163,7 @@ pub fn left_out(look: &Look, branch: &str, behind: &[(String, Vec<String>)]) -> 
         let first = format!("  {mark} {} are in no file, as they still use older versions", count(behind.len(), "definition"));
         std::iter::once(first).chain(table(&rows).lines().map(str::to_string)).collect()
     };
-    let how = format!("shadow scratch {}{} --out edit.shd", quoted(first), on(branch));
+    let how = format!("shadow scratch {}{} --out edit.shd", quoted(first), look.on(branch));
     lines.push(format!("    {how}{}", look.dim("  to bring it up to date")));
     lines
 }
@@ -243,6 +245,7 @@ pub async fn clone_command(a: &Args) -> R<u8> {
     let cloning = async {
         let linked = link(root.clone(), &slug, &store, s.handle.as_deref().unwrap_or_default(), Own::Ask).await?;
         let wrote = write_branch(&mut open_workspace(Some(root.clone()), None)?, branch).await?;
+        work_on(&root, branch)?;
         R::Ok((linked, wrote))
     };
     let (linked, wrote) = tokio::select! {

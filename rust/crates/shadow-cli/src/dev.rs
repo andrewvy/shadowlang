@@ -8,7 +8,7 @@ mod store;
 mod words;
 
 use crate::workspace::{DEV_ENV, R, Workspace, err, open_data_store};
-use crate::{Args, FIRST_PORT, env_key_path, open_db_url, port_flag, saving, term, wait_for_stop};
+use crate::{Args, FIRST_PORT, env_key_path, open_db_url, port_flag, saving, switch, term, wait_for_stop};
 use draft::{Drafted, Drafter, store_err};
 use files::{Files, Written};
 use indexmap::IndexMap;
@@ -27,6 +27,7 @@ use shadow_runtime::seal::MasterKey;
 use shadow_runtime::tablecheck::Draft;
 use shadow_server::{ServeOptions, Server};
 use shadow_store::ObjectStore;
+use shadow_tools::folder::branch_now;
 use shadow_tools::saved;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, TryLockError};
@@ -170,6 +171,8 @@ struct Session {
     /// Whether an empty line came last.
     apart: bool,
     unsaved: Vec<usize>,
+    /// Whether it goes along when somebody switches to another branch here.
+    along: bool,
 }
 
 /// An environment and what makes its versions, both on their own store.
@@ -277,6 +280,7 @@ pub async fn command(ws: &mut Workspace, a: &Args, branch: &str) -> R<u8> {
         told: HashSet::new(),
         apart: true,
         unsaved: vec![],
+        along: !a.has("on"),
     };
     let ended = tokio::select! {
         ended = session.run(ws, &mut files, every) => ended,
@@ -284,7 +288,7 @@ pub async fn command(ws: &mut Workspace, a: &Args, branch: &str) -> R<u8> {
     };
     let unsaved: Vec<&str> = session.unsaved.iter().filter_map(|i| Some(files.all.get(*i)?.label.as_str())).collect();
     if ended.is_ok() && !unsaved.is_empty() {
-        println!("\n{}", words::unsaved(&unsaved, files.are_all(), branch));
+        println!("\n{}", words::unsaved(&session.look, &unsaved, files.are_all(), &session.drafter.branch));
     }
     session.server.stop().await;
     ended.map(|_| 0)
@@ -299,6 +303,10 @@ impl Session {
         let mut looked = Instant::now();
         loop {
             let mut wait = files.look(ws);
+            if self.along && self.went(ws, files).await? {
+                nth = files.nth();
+                self.update(&files.all).await?;
+            }
             let moved = looked.elapsed() >= every && {
                 looked = Instant::now();
                 // A Hub that doesn't answer right now will do so later.
@@ -326,6 +334,31 @@ impl Session {
                 tokio::time::sleep(wait).await;
             }
         }
+    }
+
+    /// Go along if somebody has switched to another branch here: its files are other ones.
+    async fn went(&mut self, ws: &mut Workspace, files: &mut Files) -> R<bool> {
+        switch::recover(ws)?;
+        let branch = branch_now(&ws.root);
+        if branch == self.drafter.branch {
+            return Ok(false);
+        }
+        match self.drafter.go_to(&branch).await {
+            Ok(()) => {}
+            Err(e) if e.code == "missing" => return Err(switch::is_gone(&branch)),
+            // A Hub that doesn't answer right now will do so later.
+            Err(_) => return Ok(false),
+        }
+        files.renew(ws);
+        let at = self.drafter.at().await?;
+        self.look.branch = Some(branch.clone());
+        self.say(&[self.look.done(&format!("You work on {} now, at {}", self.look.bold(&branch), self.look.version(&at)))]);
+        (self.at, self.before, self.first, self.stays, self.due) = (Some(at), None, None, false, true);
+        self.wrong.clear();
+        self.waits.clear();
+        self.told.clear();
+        self.failing.clear();
+        Ok(true)
     }
 
     /// Have the environment as the project has its own now. Whether that is another way than before.
@@ -513,7 +546,7 @@ impl Session {
         for (w, d) in files.iter().zip(&now.files).filter_map(|(w, d)| Some((w, d.as_ref()?))) {
             let newer = saved::newer(look, branch, &d.left, true);
             if !newer.is_empty() {
-                all.push(format!("{}\n  {}", newer.join("\n"), look.dim(&format!("{} brings that into the file", saved::pulls(branch, &d.left)))));
+                all.push(format!("{}\n  {}", newer.join("\n"), look.dim(&format!("{} brings that into the file", saved::pulls(look, branch, &d.left)))));
             }
             all.extend(d.both.iter().map(|c| format!("{} {}: the page has what {} says", look.yellow("!"), c.both(branch), w.label)));
         }

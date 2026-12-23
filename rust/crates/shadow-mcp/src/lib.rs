@@ -30,6 +30,7 @@ use shadow_lang::diagnostics::{RenderOpts, diagnostic_json, explain, explain_ind
 use shadow_lang::lint::LintConfig;
 use shadow_store::http::HttpStore;
 use shadow_store::{DirStore, ObjectStore};
+use shadow_tools::folder::{branch_for, branch_now};
 use shadow_tools::requestview::{self, Reader};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -133,12 +134,16 @@ fn str_(description: &str) -> Value {
     json!({ "type": "string", "description": description })
 }
 
+fn branch_() -> Value {
+    str_("branch, default the one that the project's folder is on")
+}
+
 pub fn tools() -> Vec<Tool> {
     vec![
         Tool {
             name: "shadow_ls",
             description: "List every definition on a branch with its hash, kind and type signature. Each pinned library is one `lib` row; shadow_lib show <alias> lists its names (or pass all=true).",
-            input_schema: json!({ "type": "object", "properties": { "branch": str_("branch name, default main"), "all": { "type": "boolean", "description": "include every library's mounted names" } } }),
+            input_schema: json!({ "type": "object", "properties": { "branch": branch_(), "all": { "type": "boolean", "description": "include every library's mounted names" } } }),
         },
         Tool {
             name: "shadow_view",
@@ -148,7 +153,7 @@ pub fn tools() -> Vec<Tool> {
         Tool {
             name: "shadow_doc",
             description: "Read the docs for a name: a definition (its `///` doc, its fields' and variants' docs, signature and effects), a namespace page (`doc List`, with every name under it and its one-line summary), a pinned library by its alias (`ui`: its README, guides in reading order such as `ui.getting-started`, and exports with summaries; start here to integrate a library), a guide, a built-in, an effect, an error code, or a topic of the language's guide in a few words (`migrations`, `sign in with a cookie`). With no name: the codebase's README and guides. `stale: true` means the code changed after the doc was written. To write docs, put `///` lines above a definition in shadow_edit's source; a doc-only edit changes no hash and needs no promote. Links are written [Name] and are checked.",
-            input_schema: json!({ "type": "object", "properties": { "name": str_("a definition, namespace, library alias, guide, built-in, effect, error code or guide topic; leave out for the README"), "branch": str_("branch, default main") }, "required": [] }),
+            input_schema: json!({ "type": "object", "properties": { "name": str_("a definition, namespace, library alias, guide, built-in, effect, error code or guide topic; leave out for the README"), "branch": branch_() }, "required": [] }),
         },
         Tool {
             name: "shadow_query",
@@ -162,7 +167,7 @@ pub fn tools() -> Vec<Tool> {
         Tool {
             name: "shadow_find",
             description: "Find definitions. query is a name (\"notes.add\", fuzzy), a type (\": Text -> Option<Note>\", parameters in any order, lowercase letters are type variables, \"/ {Db}\" limits effects), an effect (\"!Net\": who performs it and through what), or a route (\"GET /links/42\": which handler serves it in each environment and what it reaches).",
-            input_schema: json!({ "type": "object", "properties": { "query": str_("the query"), "branch": str_("branch, default main"), "env": str_("environment, for route queries") }, "required": ["query"] }),
+            input_schema: json!({ "type": "object", "properties": { "query": str_("the query"), "branch": branch_(), "env": str_("environment, for route queries") }, "required": ["query"] }),
         },
         Tool {
             name: "shadow_edit",
@@ -172,7 +177,7 @@ pub fn tools() -> Vec<Tool> {
                 "properties": {
                     "source": str_("Shadowlang definitions"),
                     "intent": str_("why this change is being made; stored with the patch"),
-                    "branch": str_("branch, default main"),
+                    "branch": branch_(),
                     "base": str_("namespace hash this edit was built against"),
                     "renames": { "type": "array", "items": { "type": "array", "items": { "type": "string" } } },
                     "deletes": { "type": "array", "items": { "type": "string" } },
@@ -187,7 +192,7 @@ pub fn tools() -> Vec<Tool> {
                 "type": "object",
                 "properties": {
                     "source": str_("Shadowlang definitions"),
-                    "branch": str_("branch to check against, default main"),
+                    "branch": branch_(),
                     "maybe": { "type": "boolean", "description": "also apply fixes marked maybe" },
                     "holes": { "type": "boolean", "description": "also apply fixes that insert a typed hole" },
                 },
@@ -205,7 +210,7 @@ pub fn tools() -> Vec<Tool> {
                     "version": str_("version to install or upgrade to (default: latest)"),
                     "alias": str_("for add: the alias to mount it under (default: the last part of the name)"),
                     "allow": { "type": "array", "items": { "type": "string" }, "description": "effects the library may perform, such as Log or Http<https://api.example.com>" },
-                    "branch": str_("branch, default main"),
+                    "branch": branch_(),
                 },
                 "required": ["action"],
             }),
@@ -213,7 +218,7 @@ pub fn tools() -> Vec<Tool> {
         Tool {
             name: "shadow_lint",
             description: "Lint warnings: code that checks but is probably not what you meant (unused names and effects, unreachable arms, comparisons with true, ...). With `source`, lints that source as a dry run of shadow_edit, with exact fixes; without it, lints every definition on the branch. Levels (allow/warn/deny) come from the workspace; shadow_explain <lint> gives the long form.",
-            input_schema: json!({ "type": "object", "properties": { "source": str_("Shadowlang definitions (optional)"), "branch": str_("branch, default main") } }),
+            input_schema: json!({ "type": "object", "properties": { "source": str_("Shadowlang definitions (optional)"), "branch": branch_() } }),
         },
         Tool {
             name: "shadow_run",
@@ -239,7 +244,7 @@ pub fn tools() -> Vec<Tool> {
         Tool {
             name: "shadow_check",
             description: "Gather promotion evidence for an environment without moving it: tests, effect delta, and reachable holes.",
-            input_schema: json!({ "type": "object", "properties": { "env": str_("environment"), "branch": str_("branch to evaluate") }, "required": ["env"] }),
+            input_schema: json!({ "type": "object", "properties": { "env": str_("environment"), "branch": str_("branch to evaluate, default main; for dev, the one that the project's folder is on") }, "required": ["env"] }),
         },
         Tool {
             name: "shadow_requests",
@@ -279,7 +284,7 @@ pub fn tools() -> Vec<Tool> {
                 "type": "object",
                 "properties": {
                     "env": str_("environment"),
-                    "branch": str_("branch"),
+                    "branch": str_("branch, default main; for dev, the one that the project's folder is on"),
                     "grant": { "type": "array", "items": { "type": "string" }, "description": "effects the environment should allow too, because this version needs them, such as [\"Clock\", \"Net<https://api.example.com>\"]. Only on a strict environment, where the human approves them with the version" },
                     "oneWay": { "type": "boolean", "description": "accept a table change the served version could not read back" },
                     "request": str_("a request that was approved, to finish it: with env, and nothing else"),
@@ -381,8 +386,23 @@ fn agent(ws: &Workspace) -> String {
     if ws.identity.starts_with("agent:") { ws.identity.clone() } else { "agent:mcp".into() }
 }
 
-async fn ns_of(ws: &mut Workspace, branch: Option<&str>) -> R<NsMap> {
-    let h = ws.envs.cb.ns_hash_of(branch.unwrap_or("main")).await?;
+/// The branch that a call names.
+fn named_branch(a: &Map<String, Value>) -> Option<String> {
+    opt(a, "branch").filter(|b| !b.is_empty())
+}
+
+/// The branch that a call is about: without a name, the one that the project's folder is on now.
+fn branch_of(ws: &Workspace, a: &Map<String, Value>) -> String {
+    named_branch(a).unwrap_or_else(|| branch_now(&ws.root))
+}
+
+/// The branch that a call has for an environment.
+fn branch_to(ws: &Workspace, a: &Map<String, Value>, env: &str) -> String {
+    named_branch(a).unwrap_or_else(|| branch_for(&ws.root, env))
+}
+
+async fn ns_of(ws: &mut Workspace, branch: &str) -> R<NsMap> {
+    let h = ws.envs.cb.ns_hash_of(branch).await?;
     ws.envs.cb.get_ns(&h).await
 }
 
@@ -491,8 +511,9 @@ pub async fn call_tool(ws: &mut Workspace, name: &str, a: &Map<String, Value>) -
 }
 
 async fn shadow_ls(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
+    let branch = branch_of(ws, a);
     let cb = &mut ws.envs.cb;
-    let hash = cb.ns_hash_of(opt(a, "branch").as_deref().unwrap_or("main")).await?;
+    let hash = cb.ns_hash_of(&branch).await?;
     let ns = cb.get_ns(&hash).await?;
     let every = cb.ls(&ns).await?;
     let aliases: Vec<String> = every.iter().filter(|r| r.kind == "lib").map(|r| format!("{}.", r.name)).collect();
@@ -505,13 +526,14 @@ async fn shadow_ls(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
 }
 
 async fn shadow_view(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
-    let ns = ns_of(ws, opt(a, "branch").as_deref()).await?;
+    let branch = branch_of(ws, a);
+    let ns = ns_of(ws, &branch).await?;
     let names = match a.get("names") {
         Some(Value::Array(xs)) => xs.iter().map(|x| js_string(Some(x))).collect::<Vec<_>>(),
         Some(Value::String(s)) => s.chars().map(String::from).collect(),
         _ => return Err(ToolError::Other("TypeError: a.names is not iterable".into())),
     };
-    let map = ws.envs.cb.doc_map(opt(a, "branch").as_deref().unwrap_or("main")).await?;
+    let map = ws.envs.cb.doc_map(&branch).await?;
     let mut out = vec![];
     for n in &names {
         out.push(ws.envs.cb.view_with_docs(&ns, &map, n).await?);
@@ -520,8 +542,8 @@ async fn shadow_view(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
 }
 
 async fn shadow_doc(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
-    let branch = opt(a, "branch").unwrap_or_else(|| "main".into());
-    let ns = ns_of(ws, Some(&branch)).await?;
+    let branch = branch_of(ws, a);
+    let ns = ns_of(ws, &branch).await?;
     let map = ws.envs.cb.doc_map(&branch).await?;
     let name = opt(a, "name").unwrap_or_default();
     match shadow_tools::docview::doc_view(&mut ws.envs, &ns, &map, &name).await {
@@ -534,7 +556,7 @@ async fn shadow_doc(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
 }
 
 async fn shadow_query(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
-    let ns = ns_of(ws, opt(a, "branch").as_deref()).await?;
+    let ns = ns_of(ws, &branch_of(ws, a)).await?;
     let name = need(a, "name");
     let cb = &mut ws.envs.cb;
     let none = |v: Vec<String>| if v.is_empty() { "(none)".to_string() } else { v.join("\n") };
@@ -555,7 +577,7 @@ async fn shadow_query(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> 
 async fn shadow_find(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
     use shadow_tools::nav::{Navigator, Query, parse_query, route_status};
     let query = need(a, "query");
-    let branch = opt(a, "branch").unwrap_or_else(|| "main".into());
+    let branch = branch_of(ws, a);
     let mut nav = Navigator::new(&mut ws.envs);
     let q = parse_query(&query);
     if let Query::Route { method, path } = &q {
@@ -616,7 +638,7 @@ async fn shadow_edit(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
         lints: Some(lints(ws)),
         ..Default::default()
     };
-    let branch = opt(a, "branch").unwrap_or_else(|| "main".into());
+    let branch = branch_of(ws, a);
     let r = match ws.envs.cb.edit(&branch, &req).await {
         Ok(r) => r,
         Err(mut e) if e.code == "guard" && ws.envs.trust().await?.is_some_and(|t| t.branch_rule(&branch).is_some()) => {
@@ -634,12 +656,12 @@ async fn shadow_edit(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
             .into());
         }
     };
-    Ok(format!("{}\nnamespace is now {}{}", format_edit(&r), r.result, warning_text(&r.warnings, source.as_deref())))
+    Ok(format!("{}\n{branch} is now {}{}", format_edit(&r), r.result, warning_text(&r.warnings, source.as_deref())))
 }
 
 async fn shadow_fix(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
     use shadow_codebase::fix::FixOptions;
-    let ns = ns_of(ws, opt(a, "branch").as_deref()).await?;
+    let ns = ns_of(ws, &branch_of(ws, a)).await?;
     let source = need(a, "source");
     let opts = FixOptions { maybe: truthy(a.get("maybe")), holes: truthy(a.get("holes")), lints: Some(lints(ws)) };
     let r = ws.envs.cb.fix_source(&ns, &source, &opts).await?;
@@ -670,7 +692,7 @@ async fn shadow_lib(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
     let name = opt(a, "name").filter(|n| !n.is_empty());
     let version = opt(a, "version");
     let alias = opt(a, "alias");
-    let branch = opt(a, "branch").unwrap_or_else(|| "main".into());
+    let branch = branch_of(ws, a);
     let allow = match a.get("allow") {
         Some(Value::Array(_)) => Some(strings(a.get("allow"))),
         _ => None,
@@ -682,7 +704,7 @@ async fn shadow_lib(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
 
 async fn shadow_lint(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
     let source = opt(a, "source").filter(|s| !s.is_empty());
-    let ns = ns_of(ws, opt(a, "branch").as_deref()).await?;
+    let ns = ns_of(ws, &branch_of(ws, a)).await?;
     let cfg = lints(ws);
     if let Some(source) = source {
         let req = EditRequest { source: Some(source.clone()), author: agent(ws), intent: "lint".into(), lints: Some(cfg), ..Default::default() };
@@ -718,7 +740,7 @@ async fn shadow_lint(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
 }
 
 async fn shadow_run(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
-    let ns = ns_of(ws, opt(a, "branch").as_deref()).await?;
+    let ns = ns_of(ws, &branch_of(ws, a)).await?;
     let cb = &mut ws.envs.cb;
     let (name, hash) = cb.lookup(&ns, &need(a, "name")).await?;
     let def = cb.get_def(&hash).await?;
@@ -755,9 +777,9 @@ async fn shadow_run(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
 }
 
 async fn shadow_test(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
-    let branch = opt(a, "branch");
-    let ns = ns_of(ws, branch.as_deref()).await?;
-    let docs = ws.envs.cb.doc_map(branch.as_deref().unwrap_or("main")).await?;
+    let branch = branch_of(ws, a);
+    let ns = ns_of(ws, &branch).await?;
+    let docs = ws.envs.cb.doc_map(&branch).await?;
     Ok(ws.envs.test(&ns, &docs, &strings(a.get("names"))).await?.text(&Look::default()))
 }
 
@@ -768,9 +790,10 @@ async fn shadow_fork(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
 }
 
 async fn shadow_check(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
-    let (ns, held) = ws.envs.version_of(opt(a, "branch").as_deref().unwrap_or("main")).await?;
+    let env = need(a, "env");
+    let (ns, held) = ws.envs.version_of(&branch_to(ws, a, &env)).await?;
     let opts = PromoteOptions { held, ..Default::default() };
-    Ok(ws.envs.checks(&Look::default(), &need(a, "env"), &ns, &opts).await?.1)
+    Ok(ws.envs.checks(&Look::default(), &env, &ns, &opts).await?.1)
 }
 
 async fn shadow_requests(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
@@ -877,7 +900,7 @@ async fn shadow_request_promotion(ws: &mut Workspace, a: &Map<String, Value>) ->
             }
         }
         None => {
-            let (ns, held) = ws.envs.version_of(opt(a, "branch").as_deref().unwrap_or("main")).await?;
+            let (ns, held) = ws.envs.version_of(&branch_to(ws, a, &env)).await?;
             let opts = PromoteOptions { one_way: truthy(a.get("oneWay")), grant, held, ..Default::default() };
             match ws.envs.promote(&env, &ns, &who, opts).await {
                 Ok(r) => {
