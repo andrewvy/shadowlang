@@ -525,6 +525,29 @@ async fn an_approved_promotion_that_someone_rejects_doesnt_land() {
     svc.close().await;
 }
 
+/// Why its tests fail is on the page of a promotion too, and no part of what is approved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promotion_says_why_its_tests_fail() {
+    let (svc, dir, mut pk, mut envs, _, _) = project().await;
+    let reader = add_token(&dir, "agent:reader", &["read".into()], None).unwrap();
+    // dev has a rule from now on, and still takes code whose tests fail.
+    let agent = store(&svc, &add_token(&dir, "agent:asks", &["write".into()], None).unwrap());
+    let rule = EnvRule { adopt: adoption_of(&envs.get("dev").await.unwrap().unwrap().0), ..Default::default() };
+    let entry = next_entry(&agent, json!({ "op": "env", "env": "dev", "rule": rule })).await;
+    let signed = json!({ "entry": entry, "sigs": [pk.sign_entry(&entry)] }).to_string();
+    assert!(agent.put_if_absent(&trust_seq_key(entry["seq"].as_i64().unwrap()), &signed).await.unwrap());
+    let source = Some(r#"fn api.hello(name: Text): Text { "Hej, " ++ name ++ "!" }"#.to_string());
+    envs.cb.edit("main", &EditRequest { source, author: "agent:claude".into(), intent: "Say hej".into(), ..Default::default() }).await.unwrap();
+    let ns = envs.cb.ns_hash_of("main").await.unwrap();
+    let e = envs.promote("dev", &ns, "agent:claude", PromoteOptions::default()).await.err().expect("a pending request");
+    let id = e.detail["request"].as_str().unwrap();
+    let (_, v) = api(&svc.url, &reader, "GET", &format!("/v1/deploy/review?env=dev&id={id}"), None).await;
+    let why = "`api.hello(\"Ada\") == \"Hi, Ada!\"` is false\n`api.hello(\"Ada\")` is \"Hej, Ada!\"";
+    let test = &v["evidence"]["tests"][0];
+    assert_eq!((&test["name"], &test["pass"], &test["error"], &v["matches"]), (&json!("helloGreets"), &json!(false), &json!(why), &json!(true)), "{v}");
+    svc.close().await;
+}
+
 /// The Hub believes no signature that a client stored: whoever approves is told where the code
 /// does something else than it says.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
