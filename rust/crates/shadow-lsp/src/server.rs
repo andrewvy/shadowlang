@@ -839,10 +839,10 @@ impl Server {
                 } else {
                     SYM_FUNCTION
                 };
-                let name_site = c.sites.iter().find(|s| s.kind == SiteKind::Decl && s.line as i64 - 1 == k.line as i64);
+                let name_site = c.sites.iter().find(|s| s.kind == SiteKind::Decl && s.line as i64 - 1 == k.keyword as i64);
                 let sel = match name_site {
-                    Some(s) => range(k.line as i64, s.col as i64 - 1, s.len as i64),
-                    None => range(k.line as i64, 0, 0),
+                    Some(s) => range(k.keyword as i64, s.col as i64 - 1, s.len as i64),
+                    None => range(k.keyword as i64, 0, 0),
                 };
                 let last_len = k.end.checked_sub(1).and_then(|i| c.doc.lines.get(i)).map_or(0, |l| len16(l));
                 json!({
@@ -928,8 +928,8 @@ impl Server {
         for k in &c.doc.chunks {
             let Some(kname) = k.name.clone().filter(|n| !n.is_empty()) else { continue };
             let Some(hash) = k.marker.as_ref().map(|m| m.hash.clone()).or_else(|| c.ns.get(&kname).cloned()) else { continue };
-            let name_site = c.sites.iter().find(|s| s.kind == SiteKind::Decl && s.line as i64 - 1 == k.line as i64);
-            let at_pos = json!({ "line": k.line, "character": name_site.map_or(0, |s| s.col as i64 - 1) });
+            let name_site = c.sites.iter().find(|s| s.kind == SiteKind::Decl && s.line as i64 - 1 == k.keyword as i64);
+            let at_pos = json!({ "line": k.keyword, "character": name_site.map_or(0, |s| s.col as i64 - 1) });
             let r = range(k.line as i64, 0, 0);
             let is_test = matches!(k.decl, Some(shadow_lang::surface::Decl::Test { .. })) || TEST.is_match(&k.text);
             if is_test {

@@ -8,7 +8,7 @@
 
 use crate::core::{
     builtin, builtin_ctor, builtin_typedef, eff_param, eff_param_index, effect_info, effect_params, is_builtin_type, is_builtin_typedef, is_eff_param,
-    local_eff, normalize_origin, subst_params, table_of, tables, versioned_builtin, wrappable_ops, written_as_json,
+    local_eff, normalize_origin, rules_as_term, subst_params, table_of, tables, versioned_builtin, wrappable_ops, written_as_json,
 };
 use crate::kept::{Kept, unkept, why_not_sent};
 use crate::parser::{LABEL_OR_ATTRIBUTE, parse_type};
@@ -1363,6 +1363,8 @@ pub struct ResolvedTable {
     pub key: Type,
     pub row: Type,
     pub from: Vec<ResolvedMigration>,
+    /// Its rules, as the function that gives them ([`rules_as_term`]).
+    pub rules: Option<TermDef>,
 }
 
 #[derive(Debug, Clone)]
@@ -1374,7 +1376,7 @@ pub struct ResolvedMigration {
 }
 
 pub fn resolve_table_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<ResolvedTable> {
-    let Decl::Table { name, ty, from, pos } = d else { unreachable!() };
+    let Decl::Table { name, ty, from, rules, pos } = d else { unreachable!() };
     [ty].into_iter().chain(from.iter().map(|m| &m.ty)).try_for_each(|t| no_label(t, NoLabel::Table))?;
     let t = resolve_type(ty, ctx, None, &[])?;
     let (key, row) = match &t {
@@ -1433,7 +1435,26 @@ pub fn resolve_table_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<ResolvedTable>
         let down = m.down.as_ref().map(|d| func(d, m.pos)).transpose()?;
         out.push(ResolvedMigration { from: f, up, down, pos: m.pos });
     }
-    Ok(ResolvedTable { name: name.clone(), key, row, from: out })
+    let mut r = Resolver::new(ctx);
+    let rules = rules.iter().map(|x| above_table(x, ctx).and_then(|()| r.expr(x, &[]))).collect::<RResult<Vec<_>>>()?;
+    let rules = (!rules.is_empty()).then(|| rules_as_term(&key, &row, rules));
+    Ok(ResolvedTable { name: name.clone(), key, row, from: out, rules })
+}
+
+/// Refuse `#[was("sku")]` above a table, which has no field that was called so.
+fn above_table(x: &SExpr, ctx: &dyn NameCtx) -> RResult<()> {
+    let f = if let SExprKind::Call { f, .. } = &x.kind { f } else { x };
+    match &f.kind {
+        SExprKind::Path { parts } if parts[..] == ["was"] && ctx.term("was").is_none() => Err(rerr(
+            "`was` is an attribute of a field, not of a table",
+            x.pos,
+            DiagParts::default().id("S0328").span(sp(x)).label("no field below this").help(vec![
+                Help::msg("write it before the field in the type of the row: `type Product = { #[was(\"sku\")] code: Text }`"),
+                Help::msg("a table is renamed by `shadow rename`, and keeps its rows"),
+            ]),
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Builtin types with a context parameter (what a guard passes on), which may be written bare

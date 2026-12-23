@@ -1353,6 +1353,7 @@ impl<'a> Walk<'a> {
             | ExprKind::Origin { .. }
             | ExprKind::Asset { .. }
             | ExprKind::Signal { .. }
+            | ExprKind::Table { .. }
             | ExprKind::Hole { .. } => Value::default(),
             ExprKind::Lam { params, body } => self.lambda(params, body, locals)?,
             ExprKind::Let { value, t, body, .. } => {

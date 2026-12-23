@@ -431,3 +431,44 @@ async fn names_with_the_same_code_are_told_apart_body() {
         assert_eq!(lenses[0]["command"]["title"], "1 caller", "{lenses}");
     }
 }
+
+#[test]
+fn the_rules_above_a_table_are_code_like_any_other() {
+    big_stack(the_rules_above_a_table_are_code_like_any_other_body);
+}
+
+async fn the_rules_above_a_table_are_code_like_any_other_body() {
+    let home = tempfile::tempdir().unwrap();
+    let mut ws = init(home.path(), "human:morgan").await;
+    let points = "fn points<k, r, l, o, e>(f: Field<r, l>, t: Table<l, o, {e}>): TableRule<k, r> { TableRule { plan: Json.from(Field.path(f)), tables: [Table.ref(t)] } }";
+    let tables = "type Customer = { name: Text }\ntype Invoice = { customer: Int }\ntable customers: Table<Int, Customer>\n#[points(.customer, customers)]\ntable invoices: Table<Int, Invoice>";
+    edit(&mut ws, &format!("{points}\n{tables}"), "human:morgan", "invoices").await;
+    let mut c = Client::in_process(home.path(), "human:morgan", None);
+    c.request("initialize", json!({ "capabilities": {} })).await;
+    c.notify("initialized", json!({})).await;
+    let uri = "shadow://main/invoices.shd";
+    let text = c.request("shadow/read", json!({ "uri": uri })).await["text"].as_str().unwrap().to_string();
+    c.notify("textDocument/didOpen", json!({ "textDocument": { "uri": uri, "languageId": "shadowlang", "version": 1, "text": text } })).await;
+    assert_eq!(c.diagnostics(uri).await, Vec::<Value>::new());
+    for name in ["points", "customers"] {
+        let r = c.request("textDocument/definition", json!({ "textDocument": { "uri": uri }, "position": at(&text, name, 0) })).await;
+        assert_eq!(r["uri"], format!("shadow://main/{name}.shd"), "{text}");
+    }
+    let of = "shadow://main/customers.shd";
+    let customers = c.request("shadow/read", json!({ "uri": of })).await["text"].as_str().unwrap().to_string();
+    c.notify("textDocument/didOpen", json!({ "textDocument": { "uri": of, "languageId": "shadowlang", "version": 1, "text": customers } })).await;
+    let ask = json!({ "textDocument": { "uri": of }, "position": at(&customers, "customers", 1), "context": { "includeDeclaration": false } });
+    let refs = c.request("textDocument/references", ask).await;
+    assert_eq!((refs[0]["uri"].as_str(), refs[1].as_object()), (Some(uri), None), "{refs}");
+    // The definition begins with its rules, and is named by the line below.
+    let line = |s: &str| text.lines().position(|l| l.starts_with(s)).unwrap();
+    let symbols = c.request("textDocument/documentSymbol", json!({ "textDocument": { "uri": uri } })).await;
+    assert_eq!(symbols[0]["range"]["start"]["line"], line("#["), "{symbols}");
+    assert_eq!(symbols[0]["selectionRange"]["start"], json!({ "line": line("table"), "character": 6 }), "{symbols}");
+    // What is wrong with one is said where it is.
+    let wrong = text.replace(".customer,", ".client,");
+    c.notify("textDocument/didChange", json!({ "textDocument": { "uri": uri, "version": 2 }, "contentChanges": [{ "text": wrong }] })).await;
+    let found = c.diagnostics(uri).await;
+    assert!(found.len() == 1 && found[0]["message"].as_str().is_some_and(|m| m.contains("`Invoice` has no field `client`")), "{found:?}");
+    assert_eq!(found[0]["range"]["start"], json!({ "line": line("#["), "character": 9 }), "{found:?}");
+}

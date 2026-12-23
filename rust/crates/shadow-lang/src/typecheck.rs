@@ -345,11 +345,13 @@ struct Expectation {
     /// The builtin operator this is an argument of, for operator-specific help.
     op: Option<String>,
     op_args: Option<Vec<Type>>,
+    /// Whether it is the type of the field that a path names: there is no value to convert.
+    path: bool,
 }
 
 impl Expectation {
     fn new(node: Option<&Expr>, what: impl Into<String>) -> Expectation {
-        Expectation { node: node.and_then(|n| n.span.clone()), what: what.into(), because: None, op: None, op_args: None }
+        Expectation { node: node.and_then(|n| n.span.clone()), what: what.into(), because: None, op: None, op_args: None, path: false }
     }
     fn because(mut self, f: impl Fn(&str) -> Option<Label> + 'static) -> Expectation {
         self.because = Some(Rc::new(f));
@@ -675,6 +677,9 @@ pub fn check_and_look(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv,
     // A local effect must be handled, in a test too.
     let checked: Vec<String> = if is_test { performed.iter().filter(|e| is_local_eff(e)).cloned().collect() } else { performed.clone() };
     let extra = c.uncovered(&checked, sig_eff).map_err(diag)?;
+    if !extra.is_empty() && env.table_name(&Expr::new(ExprKind::BRef { name: name.into(), d: None })).is_some() {
+        return Err(c.rule_performs(&extra));
+    }
     if !extra.is_empty() {
         let mut all: Vec<String> = sig_eff.clone();
         for e in &extra {
@@ -756,6 +761,15 @@ pub fn check_and_look(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv,
         c.never.iter().filter_map(|(m, arm)| Some((matches.iter().position(|e| *e as usize == *m)?, *arm))).collect()
     };
     Ok(CheckResult { effects: declared, performed: perf, holes, never, plain: c.plain, gives, def })
+}
+
+/// Is this a rule of a table, or a function that makes one?
+fn gives_rule(t: &Type) -> bool {
+    match t {
+        Type::Named { h, .. } => h == "TableRule",
+        Type::Fn { ret, .. } => gives_rule(ret),
+        _ => false,
+    }
 }
 
 /// The dictionary of `trait_` for `t` that code gets where `via` needs it, for a use outside of any
@@ -840,11 +854,31 @@ impl<'e> Checker<'e> {
         let holes = std::mem::take(&mut self.html_holes);
         for (node, arg, ret) in holes {
             if let Some(msg) = msg_of(self, &arg) {
-                let x = Expectation { node, what: "the `{...}` in markup".into(), because: None, op: None, op_args: None };
+                let x = Expectation { node, ..Expectation::new(None, "the `{...}` in markup") };
                 self.expect(&Type::Named { h: "Html".into(), args: Some(vec![msg]) }, &ret, x)?;
             }
         }
         Ok(())
+    }
+
+    /// The error of a table whose rules perform effects. They have no signature to declare them in.
+    fn rule_performs(&mut self, extra: &[String]) -> Box<ShadowError> {
+        let origins = self.effect_origins();
+        let shown: Vec<String> = extra.iter().map(|e| self.show_effect(e)).collect();
+        let table = self.def_name.clone();
+        let mut parts = DiagParts::default().id("S0401").notes(vec![
+            "the rules of a table are worked out before the app runs, by `shadow promote` and by each server, and nothing is granted there".into(),
+        ]);
+        if let Some((_, (span, what))) = origins.iter().find(|(e, _)| *e == extra[0]) {
+            parts = DiagParts { span: Some(*span), ..parts }.label(format!("{} performs {}", tick(what), tick(&shown[0])));
+        }
+        Box::new(ShadowError::new(
+            "effect",
+            format!("the rules of a table can't perform effects, and those of {} perform {}", tick(&table), list(&ticks(&shown))),
+            None,
+            obj(&[("def", json!(table)), ("effects", json!(shown))]),
+            parts,
+        ))
     }
 
     /// Where each effect was first performed. Effect variables count for what they were solved to.
@@ -1877,6 +1911,9 @@ impl<'e> Checker<'e> {
     fn mismatch_help(&self, found: &Type, expected: &Type, span: Option<&NodeSpan>, x: &Expectation) -> (Vec<Help>, Vec<String>) {
         let mut help = vec![];
         let mut notes = vec![];
+        if x.path {
+            return (help, notes);
+        }
         let wrap = |pre: &str, post: &str| -> Option<Vec<Edit>> {
             span.and_then(|s| s.end.map(|end| vec![Edit { span: at(s.start), text: pre.into() }, Edit { span: at(end), text: post.into() }]))
         };
@@ -1884,6 +1921,13 @@ impl<'e> Checker<'e> {
         let f = self.show(found);
         let e = self.show(expected);
         let op = x.op.as_deref();
+        if matches!(expected, Type::Named { h, .. } if h == "TableRule")
+            && let Some(k) = head_key(found)
+            && self.env.impl_for("FieldAttribute", &k).is_some()
+        {
+            help.push(Help::msg(format!("{} says something about a field: write it before one, in the type of the rows", tick(&f))));
+            return (help, notes);
+        }
         // Router<c>: a handler or routers under the wrong guard, or none.
         if x.what.starts_with("the value a guard passes on")
             || x.what.starts_with("the routes under this guard")
@@ -2107,6 +2151,9 @@ impl<'e> Checker<'e> {
                     continue;
                 }
                 self.paths.extend(pending[i + 1..].iter().cloned());
+                if let Some(e) = self.rule_before_a_field() {
+                    return Err(e);
+                }
                 let path: String = p.names.iter().map(|n| format!(".{n}")).collect();
                 let span = p.at.clone().or_else(|| self.at.clone());
                 return Err(self.fail(
@@ -2124,7 +2171,7 @@ impl<'e> Checker<'e> {
             let r = match found {
                 Ok(ft) => {
                     let path: String = p.names.iter().map(|n| format!(".{n}")).collect();
-                    self.expect(&ft, &p.t, Expectation::new(None, format!("the field path {}", tick(&path))))
+                    self.expect(&ft, &p.t, Expectation { path: true, ..Expectation::new(None, format!("the field path {}", tick(&path))) })
                 }
                 Err(e) => Err(e),
             };
@@ -2795,6 +2842,11 @@ impl<'e> Checker<'e> {
                     ));
                 }
                 Ok(signal_type(&t))
+            }
+            ExprKind::Table { name } => {
+                // One that has a name here was put in as that.
+                let what = format!("the table {} is gone", tick(name));
+                Err(self.fail("S0201", what, DiagParts::default().label("a rule points at it"), &[("name", json!(name))]))
             }
             ExprKind::Op { eff, op } => {
                 // `Fail.fail` as a function value: its parameters, its result, and the effect itself with fresh type arguments.
@@ -4378,19 +4430,30 @@ impl<'e> Checker<'e> {
         }
         let shown = self.show(t);
         let (label, help) = match t {
+            _ if gives_rule(t) => {
+                ("this is a rule of a table".to_string(), "write it above the table, as in `#[db.unique(.code)] table products: Table<Text, Product>`".to_string())
+            }
             Type::Fn { params, .. } => (
                 "a function".to_string(),
                 format!("call it, as in `#[form.label({})]`", if params.is_empty() { "" } else { "\"In stock\"" }),
             ),
-            Type::Named { h, .. } if h == "TableRule" => {
-                ("this is a rule of a table".to_string(), "write it above the table, as in `#[db.unique(.code)] table products: Table<Text, Product>`".to_string())
-            }
             _ => (
                 format!("this is {}", tick(&shown)),
                 "a field takes `#[was(\"oldName\")]`, and values that a library made for it, such as `form.label(\"In stock\")`. The library of a type says so with `impl FieldAttribute<Label> {}`".to_string(),
             ),
         };
         Err(self.fail("S0328", format!("{} is not an attribute of a field", tick(&shown)), DiagParts::default().label(label).help(vec![Help::msg(help)]), &[]))
+    }
+
+    /// The error of a rule that is written before a field, where it belongs above the table. A path
+    /// in it, as in `db.unique(.number)`, starts from no record there.
+    fn rule_before_a_field(&mut self) -> Option<CErr> {
+        let rule =
+            |w: &Want| w.items.iter().map(|it| (it, self.zonk_ro(&it.ty))).find(|(it, t)| it.trait_ == "FieldAttribute" && gives_rule(t)).map(|(_, t)| t);
+        let found = self.wants.values().filter_map(|w| Some((rule(w)?, w.clone())));
+        let (t, w) = found.min_by_key(|(_, w)| w.at.as_ref().map(|at| (at.start.line, at.start.col)))?;
+        self.at = w.at.clone();
+        self.attribute_dict(&t, &w).err()
     }
 
     /// The type of an attribute at a field of type `of`: known, and if it has a type parameter, as

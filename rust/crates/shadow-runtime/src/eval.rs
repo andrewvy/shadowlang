@@ -814,6 +814,11 @@ impl Runtime {
         self.log_prefix.replace(p)
     }
 
+    /// A run that can do nothing but compute, for the code of a table: its migrations and rules.
+    pub fn pure(defs: Arc<dyn Defs>) -> Runtime {
+        Runtime::new(defs, RuntimeOptions { handler: Arc::new(crate::handlers::NoEffects), granted: Some(HashSet::new()), fuel: Some(1_000_000) })
+    }
+
     /// A new request id: random in a run that keeps time (a server's), numbered otherwise
     /// (`req-1`, `req-2`, ...), so a test's answers stay a function of its inputs.
     pub fn new_request_id(&self) -> String {
@@ -862,6 +867,17 @@ impl Runtime {
             Err(Ctl::Err(e)) => Err(e),
             Err(Ctl::Early(v)) => Ok(v),
             Err(Ctl::Abort { .. } | Ctl::Raise { .. }) => Err(rt_error("runtime", "a handler ended outside its handle")),
+        }
+    }
+
+    /// The values of the rules above the table `h`.
+    pub(crate) fn rules(&self, h: &str, table: &Arc<Def>) -> Result<Vec<Value>, Error> {
+        let Def::Table(t) = &**table else { return Ok(vec![]) };
+        let fr = Frame { comp: Arc::from(h), dicts: self.no_dicts.clone(), owner: Some(table.clone()) };
+        match crate::memory::limited(self.memory_limit, || self.eval_args(&t.rules, &Env::default(), &fr)) {
+            Ok(rules) => Ok(rules),
+            Err(Ctl::Err(e)) => Err(e),
+            Err(_) => Err(rt_error("runtime", "a rule ended before it gave a value")),
         }
     }
 
@@ -2460,6 +2476,8 @@ impl Runtime {
                     None => fail("runtime", format!("{} is not a signal", short_hash(h))),
                 }
             }
+            // Only in the rules of a table, where nothing reads or writes the one it names.
+            ExprKind::Table { name } => Ok(Value::fn_ref(name)),
             ExprKind::Resume { v, s } => {
                 let v = self.eval(v, env, fr)?;
                 let s = match s {
@@ -2520,6 +2538,7 @@ pub(crate) fn costs_fuel(k: &ExprKind) -> bool {
             | ExprKind::Origin { .. }
             | ExprKind::Asset { .. }
             | ExprKind::Signal { .. }
+            | ExprKind::Table { .. }
             | ExprKind::Let { .. }
             | ExprKind::Ctor { as_fn: true, .. }
     )

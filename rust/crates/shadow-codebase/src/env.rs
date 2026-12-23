@@ -471,6 +471,11 @@ impl EnvBase {
     pub(crate) fn impls(&self) -> &[(String, String)] {
         &self.impls
     }
+
+    /// What the tables of the namespace are called.
+    pub(crate) fn tables(&self) -> &TableNames {
+        &self.tables
+    }
 }
 
 impl<'a> Env<'a> {
@@ -612,6 +617,8 @@ impl TypeEnv for Env<'_> {
     }
     fn term_def(&self, e: &Expr) -> Option<Arc<TermDef>> {
         match &e.k {
+            // What is pending under a table's name is its rules.
+            ExprKind::BRef { name, .. } if self.tables.contains_key(name) => None,
             ExprKind::BRef { name, .. } if self.pending.contains_key(name) => self.pending.get(name).map(|p| p.d.clone()),
             _ => self.cb.term(self.stored(e)?),
         }

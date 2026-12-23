@@ -13,6 +13,7 @@ mod net;
 mod postgres;
 mod regions;
 mod resources;
+mod rules;
 mod runtime;
 mod shapes;
 mod streams;

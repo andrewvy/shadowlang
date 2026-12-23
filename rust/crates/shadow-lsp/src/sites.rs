@@ -111,7 +111,10 @@ pub fn decl_sites(d: &Decl, lookup: &dyn SiteLookup, first_line: Option<&str>) -
                 }
             }
         }
-        Decl::Table { ty, from, .. } => {
+        Decl::Table { ty, from, rules, .. } => {
+            for r in rules {
+                w.expr(r, &[]);
+            }
             w.ty(ty, None);
             for m in from {
                 w.ty(&m.ty, None);

@@ -21,11 +21,11 @@ use crate::env::{Ctx, Lookups};
 use crate::{Codebase, Kind, NsMap};
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
-use shadow_core::ast::{Def, Expr, ExprKind, TermDef, TypeDef, plain_name};
+use shadow_core::ast::{Def, Expr, ExprKind, TableDef, TermDef, TypeDef, plain_name};
 use shadow_core::hash::{is_hash_like, utf16_cmp};
 use shadow_core::short_hash;
 use shadow_lang::attributes::{impl_name, of_impl};
-use shadow_lang::core::{direct_deps, is_builtin_typedef, library_table, map_expr, origin_eff, table_eff, table_library};
+use shadow_lang::core::{direct_deps, is_builtin_typedef, library_table, map_expr, origin_eff, rules_in, rules_term, table_eff, table_library};
 use shadow_lang::print::{Names, print_def, print_head, print_type_with, shorten, values_of};
 use shadow_lang::resolve::{NameCtx, type_named};
 use shadow_lang::surface::Import;
@@ -223,6 +223,11 @@ impl<'a> Naming<'a> {
         let (alias, export) = name.split_once('.').map_or((name, None), |(a, n)| (a, Some(n)));
         let (alias, lib) = self.libs.iter().find(|(a, _)| *a == alias)?;
         export.is_none_or(|n| exports(lib.as_deref(), n, self.ns.get(name))).then_some(*alias)
+    }
+
+    /// What the tables are called.
+    pub(crate) fn tables(&self, cb: &Codebase) -> &TableNames {
+        self.tables.get_or_init(|| TableNames::new(cb, self.ns))
     }
 
     /// Is this name a pinned library's: its alias, or one that it exports?
@@ -443,6 +448,12 @@ impl<'a> Refs<'a> {
         self.before.ns.get(self.was(name))
     }
 
+    /// The table that was made as `made`, before the edit: what that name is now, and its hash.
+    pub(crate) fn table(&self, cb: &Codebase, made: &str) -> Option<(&str, &str)> {
+        let (n, h) = self.before.ns.get_key_value(self.before.tables(cb).of(made).first()?)?;
+        Some((self.now(n), h))
+    }
+
     /// Is this the name that code which says nothing else is taken to call `h` by?
     pub(crate) fn stands_for(&self, name: &str, h: &str) -> bool {
         self.before.first.get(h).is_some_and(|n| *n == self.was(name))
@@ -496,7 +507,7 @@ impl Names for WrittenNames<'_, '_> {
         Some(ways.swap_remove(ways.iter().position(reads).unwrap_or(0)))
     }
     fn table(&self, made: &str) -> Option<String> {
-        Some(self.short(&self.naming.tables.get_or_init(|| TableNames::new(self.ctx.cb, self.naming.ns)).called(made)))
+        Some(self.short(&self.naming.tables(self.ctx.cb).called(made)))
     }
     fn written(&self, name: &str) -> String {
         self.short(name)
@@ -567,14 +578,17 @@ impl Codebase {
     /// code calls it by now, None where it is left on a version no name holds.
     pub fn refers<'a>(&self, naming: &Naming<'a>, name: &str, hash: &str) -> Vec<(String, Vec<Option<&'a str>>)> {
         let of = Codebase::reads_as(naming, name, hash);
-        self.refers_to(hash).into_iter().map(|h| (naming.names(of, &h), h)).map(|(names, h)| (h, names)).collect()
+        let used = self.refers_to(hash).into_iter().map(|h| (naming.names(of, &h), h)).map(|(names, h)| (h, names));
+        let tables = self.tables_named(naming, hash).into_iter().map(|(n, h)| (h.to_string(), vec![Some(n)]));
+        used.chain(tables).collect()
     }
 
     /// The names whose code refers to `hash` directly, in order. With `name`, only the code that
     /// calls it that: another name may hold the same code.
     pub(crate) fn callers_of(&self, naming: &Naming, name: Option<&str>, hash: &str) -> Vec<String> {
         let calls = |n: &str| name.is_none_or(|name| naming.names(n, hash).contains(&Some(name)));
-        naming.ns.iter().filter(|(n, h)| self.refers_to(h).iter().any(|x| x == hash) && calls(n)).map(|(n, _)| n.clone()).collect()
+        let refers = |n: &str, h: &str| self.refers_to(h).iter().any(|x| x == hash) && calls(n) || self.tables_named(naming, h).iter().any(|(_, x)| *x == hash);
+        naming.ns.iter().filter(|(n, h)| refers(n, h)).map(|(n, _)| n.clone()).collect()
     }
 
     /// How the source of the function `name` at `hash` begins: its parameters, and what it gives.
@@ -630,6 +644,9 @@ impl Codebase {
         Some(match &*d {
             Def::Fn(t) => Def::Fn(by_name(t, hash, &mut named).into()),
             Def::Test(t) => Def::Test(by_name(t, hash, &mut named).into()),
+            Def::Table(t) if let Some(rules) = rules_term(t) => {
+                Def::Table(TableDef { rules: rules_in(by_name(&rules, hash, &mut named)), ..TableDef::clone(t) }.into())
+            }
             // Who may look inside is up to the namespace; for a library's type, to the library.
             Def::Type(t) if t.opaque.is_some() && !self.sealed_types(naming.ns).contains_key(hash) => {
                 Def::Type(TypeDef { opaque: Some(naming.ns.friends_of(t).to_vec()), ..TypeDef::clone(t) }.into())
