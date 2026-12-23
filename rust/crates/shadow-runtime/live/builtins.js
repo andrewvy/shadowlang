@@ -84,7 +84,7 @@ const List_filter = (xs, keep) => xs.filter(x => keep(x));
 const List_fold = (xs, from, f) => xs.reduce((a, x) => f(a, x), from);
 const List_get = (xs, i) => i >= 0 && i < xs.length ? some(xs[i]) : null;
 const List_map = (xs, f) => xs.map(x => f(x));
-const List_range = (from, to) => { const out = []; for (let i = from; i < to; i++) out.push(i); return out; };
+const List_range = (from, to) => { const out = []; for (let i = from; i < to; i = add(i, 1)) out.push(i); return out; };
 
 // ---------- options ----------
 const Option_andThen = (o, f) => o == null ? o : f(un(o));

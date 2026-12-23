@@ -96,6 +96,8 @@ fn same(code: &Loaded, run: &str, count: &str, said: &str, source: &str) {
         let here = match code.call(run, vec![Value::Int(i as i64)]) {
             Ok(Value::Text(t)) => serde_json::to_string(&*t).unwrap(),
             Ok(other) => panic!("{}", show_value(&other)),
+            // How long a list or a text may get is a limit of servers.
+            Err(e) if e.contains(" grew past ") => continue,
             Err(_) => "failed".into(),
         };
         // Both are JSON, but not all writers escape the same characters.
@@ -224,6 +226,41 @@ async fn what_does_not_run_in_the_browser_is_refused() {
         match made(&mut code, "go", "go", "", "const begin = 0;").await {
             Ok(js) => panic!("{source}\nbecame\n{js}"),
             Err(said) => assert!(said.contains(why), "{source}\nwas refused with: {said}"),
+        }
+    }
+}
+
+/// What an expression says to `Say` and how it fails stay, also where its value is read only sometimes, or never.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_that_happens_is_left_out() {
+    let head = "effect Say { fn say(n: Int): Int }\nfn yes(b: Bool): Text { if b { \"yes\" } else { \"no\" } }\nfn id<a>(x: a): a { x }\nfn both(b: Bool, x: Bool): Bool { b && x }\nfn t.run(k: Int): Text { handle go(k) with Say(log = []) { say(n) => resume(n, List.append(log, n)), return(x) => Text.join(List.map(log, Int.toText), \" \") ++ \": \" ++ x } }\nfn count(): Int { 3 }\n";
+    let programs = [
+        // The right side of `&&` and `||` runs only sometimes, so a value from before can't move there.
+        "fn go(k: Int): Text / {Say} { let b = k == 1; let x = Say.say(1) == 1; yes(b && x) }",
+        "fn go(k: Int): Text / {Say} { let b = k == 1; let x = Say.say(1) == 1; yes(b || x) }",
+        "fn go(k: Int): Text / {Say} { let b = k == 1; yes(both(b, Say.say(1) == 1)) ++ yes(b) }",
+        "fn go(k: Int): Text { let b = k == 1; let x = 1 / k == 1; yes(b && x) }",
+        // Nobody reads the value, but it is made.
+        "fn go(k: Int): Text / {Say} { let _ = { let v = Say.say(k); v }; \"done\" }",
+        "fn go(k: Int): Text / {Say} { let _ = id(Say.say(k)); \"done\" }",
+        "fn go(k: Int): Text { let _ = { let v = 1 / k; v }; \"done\" }",
+        "fn hush(k: Int): Unit / {Say} { let _ = Say.say(k); let _ = Say.say(k + 1); () }\nfn more(k: Int): Unit / {Say} { let u = hush(k); u }\nfn go(k: Int): Text / {Say} { let _ = more(k); let _ = more(k + 5); \"done\" }",
+        // A type that holds itself with other arguments.
+        "type Two<a, b> = { x: a, y: b, next: Option<Two<b, a>> }\nfn show(o: Option<Option<Int>>): Text { match o { None => \"none\", Some(None) => \"some none\", Some(Some(n)) => Int.toText(n) } }\nfn next(t: Two<Int, Option<Int>>): Option<Option<Int>> { match t.next { Some(n) => Some(n.x), None => None } }\nfn go(k: Int): Text { show(next(Two { x: 1, y: Some(2), next: Some(Two { x: if k == 0 { None } else { Some(k) }, y: 3, next: None }) })) }",
+        // A record taken apart.
+        "type R = { a: Int, b: Text }\nfn made(k: Int): R / {Say} { R { a: Say.say(k), b: \"x\" } }\nfn go(k: Int): Text / {Say} { let { a, b: c } = made(k); let { a: d } = made(k + 1); c ++ Int.toText(a) ++ c ++ Int.toText(d) }",
+        "fn go(k: Int): Text { let n = 9007199254740990; Text.join(List.map(List.range(n, n + k + 2), Int.toText), \",\") }",
+    ];
+    let page = r#"let log = [];
+const Say_say = n => { log.push(n); return n; };
+const begin = (count, run) => { for (let i = 0; i < count(); i++) { let said; log = []; try { said = run(i); said = JSON.stringify(log.join(" ") + ": " + said); } catch { said = "failed"; } console.log(said); } };"#;
+    for program in programs {
+        let source = format!("{head}{program}\n");
+        let mut code = load(&[&source]).await;
+        let effect = code.ns["Say"].clone();
+        let js = script(&mut code, "count", "go", &effect, page).await;
+        if let Some(said) = node(&js) {
+            same(&code, "t.run", "count", &said, &source);
         }
     }
 }

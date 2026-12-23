@@ -24,3 +24,19 @@ fn sV(x: V): Text { match x { One => "One", Two(n) => "Two" ++ sInt(n), Three(t,
 fn sListV(x: List<V>): Text { Text.join(List.map(x, sV), ";") }
 fn sPInt(p: P<Int>): Text { sInt(p.x) ++ sOptionInt(p.y) }
 fn sPText(p: P<Text>): Text { sText(p.x) ++ sOptionText(p.y) }
+fn id<a>(x: a): a { x }
+fn first2<a, b>(x: a, _y: b): a { x }
+fn second2<a, b>(_x: a, y: b): b { y }
+fn app<a, b, e>(f: fn(a) -> b / {e}, x: a): b / {e} { f(x) }
+fn choose<a>(b: Bool, x: a, y: a): a { if b { x } else { y } }
+fn both(b: Bool, x: Bool): Bool { b && x }
+fn any2(b: Bool, x: Bool): Bool { b || x }
+fn unless(b: Bool, x: Bool): Bool { if b { false } else { x } }
+fn hush(x: Int): Unit { let _ = x; () }
+fn over(x: Int): Bool { 1 / x == 0 }
+type Q<a, b> = { l: a, r: b, q: Option<Q<b, a>> }
+fn qq(x: Int, y: Option<Int>, z: Option<Int>, w: Int): Q<Int, Option<Int>> { Q { l: x, r: y, q: Some(Q { l: z, r: w, q: None }) } }
+type T<a> = Leaf | Node(a, List<T<a>>)
+fn tops<a>(t: T<a>): Option<a> { match t { Leaf => None, Node(x, _) => Some(x) } }
+fn kids<a>(t: T<a>): List<a> { match t { Leaf => [], Node(x, more) => List.append(std.List.flatMap(more, kids), x) } }
+fn wrapT<a>(x: a): T<a> { Node(x, []) }

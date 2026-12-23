@@ -142,7 +142,7 @@ fn ret(t: Json): Json { Option.withDefault(Json.get(t, "ret"), unknown()) }
 fn filled(t: Json, with: List<Bound>, me: Json): Json {
   match head(t) {
     "param" => match Option.andThen(Json.get(t, "i"), Json.int) { Some(i) => List.fold(with, unknown(), fn(a: Json, b: Bound) => if b.i == i { join(a, b.to) } else { a }), None => unknown() },
-    "self" => me,
+    "self" => if items(t, "args") == [] { me } else { Json.object(["t", "h", "args"], [Json.from("named"), Json.from(hashOf(me)), Json.from(List.map(items(t, "args"), fn(a: Json) => filled(a, with, me)))]) },
     "Option" => of("Option", filled(within(t), with, me)),
     "List" => of("List", filled(within(t), with, me)),
     "named" => if items(t, "args") == [] { t } else { Json.object(["t", "h", "args"], [Json.from("named"), Json.from(hashOf(t)), Json.from(List.map(items(t, "args"), fn(a: Json) => filled(a, with, me)))]) },
@@ -699,7 +699,8 @@ fn stmts(e: Json, s: Scope, then: Then): List<Line> / {Fail<Text>} {
 fn value(e: Json, s: Scope, then: Then): List<Line> / {Fail<Text>} {
   let once = Scope { loop: [], ..s };
   match then {
-    Drop => if List.contains(["lit", "local"], kind(e)) { [] } else { [Run(made(e, once))] },
+    // A name says nothing, but it may stand for something that is written here.
+    Drop => if kind(e) == "lit" || kind(e) == "local" && calm(e, s) { [] } else { [Run(made(e, once))] },
     Keep(name) => [Set(name, made(e, once))],
     Return => if nothing(e) { [Flow("return;")] }
       else if kind(e) == "call" && s.loop != [] && called(get(e, "f"), s.me) == Some(s.me) { again(std.List.zip(s.loop, List.map(items(e, "args"), fn(a: Json) => open(a, once)))) }
@@ -728,7 +729,12 @@ fn leads(e: Json, i: Int): Int {
     "builtin" => 0,
     "op" => 0,
     "field" => at("e"),
-    "call" => { let n = then(items(e, "args"), at("f")); if n == 0 { 2 } else { n } },
+    // What is right of && or || happens only sometimes.
+    "call" => {
+      let halves = match Json.get(e, "f") { Some(f) => kind(f) == "builtin" && List.contains(["&&", "||"], Option.withDefault(Option.andThen(Json.get(f, "name"), Json.text), "")), None => false };
+      let n = then(if halves { std.List.take(items(e, "args"), 1) } else { items(e, "args") }, at("f"));
+      if n == 0 { 2 } else { n }
+    },
     "if" => { let n = at("c"); if n == 0 { 2 } else { n } },
     "match" => { let n = at("scrut"); if n == 1 && !Option.isSome(Option.andThen(Json.get(e, "scrut"), fn(x: Json) => if kind(x) == "local" { None } else { Some(x) })) { 2 } else if n == 0 { 2 } else { n } },
     "let" => { let n = at("value"); if n == 0 { 2 } else { n } },
@@ -742,7 +748,7 @@ fn bind(e: Json, s: Scope, then: Then): List<Line> / {Fail<Text>} {
   let v = get(e, "value");
   let body = get(e, "body");
   let quiet = Scope { loop: [], ..s };
-  if word(e, "n") == "_" || calm(v, s) && uses(body, 0) == 0 {
+  if uses(body, 0) == 0 && (word(e, "n") == "_" || calm(v, s)) {
     // Nothing reads it, so only what the value does is left.
     List.concat(closedIn(stmts(v, quiet, Drop)), stmts(body, inside(s, [Local { js: "", is: unknown(), does: false }], 0), then))
   } else {

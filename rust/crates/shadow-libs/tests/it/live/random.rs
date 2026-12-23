@@ -43,10 +43,13 @@ const TEXTS: [&str; 38] = [
 ];
 const INTS: [&str; 12] =
     ["0", "1", "2", "3", "7", "10", "(0 - 1)", "(0 - 5)", "9007199254740991", "9007199254740992", "4611686018427387904", "9223372036854775807"];
-const TYPES: [&str; 17] = [
+const TYPES: [&str; 20] = [
     "Int",
     "Text",
     "Bool",
+    "Bool",
+    "Bool",
+    "Unit",
     "List<Int>",
     "List<Text>",
     "Option<Int>",
@@ -82,6 +85,11 @@ fn inner(t: &str) -> &str {
 /// The name of the function that shows a `t`.
 fn shows(t: &str) -> String {
     format!("s{}", t.replace(['<', '>'], ""))
+}
+
+/// An expression without its brackets, and with one way to write an accent.
+fn bare(x: &str) -> String {
+    x.replace("e\\u{301}", "é").replace(['{', '}', '(', ')', ' '], "")
 }
 
 impl Random {
@@ -127,6 +135,7 @@ impl Random {
                     format!("Some({})", self.literal(inner(t)))
                 }
             }
+            _ if t.starts_with("T<") => "Leaf".into(),
             _ => format!("P {{ x: {}, y: None }}", self.literal(inner(t))),
         }
     }
@@ -140,7 +149,44 @@ impl Random {
             return self.literal(t);
         }
         let d = deep - 1;
-        match self.below(20) {
+        match self.below(27) {
+            20 => format!("id({})", self.expr(t, env, d)),
+            21 => format!("choose({}, {}, {})", self.expr("Bool", env, d), self.expr(t, env, d), self.expr(t, env, d)),
+            22 => {
+                let w = self.pick(&TYPES);
+                format!("app({}, {})", self.lambda(&[w], t, env, d), self.expr(w, env, d))
+            }
+            23 => {
+                let w = self.pick(&TYPES);
+                format!("first2({}, {})", self.expr(t, env, d), self.expr(w, env, d))
+            }
+            24 => {
+                let w = self.pick(&TYPES);
+                format!("second2({}, {})", self.expr(w, env, d), self.expr(t, env, d))
+            }
+            25 => {
+                let (w, x) = (self.pick(&["Int", "Text", "Bool", "Option<Int>", "Unit"]), self.name());
+                let mut inside = env.clone();
+                inside.push((x.clone(), w.into()));
+                format!(
+                    "{{ let Some({x}) = {} else {{ {} }}; {} }}",
+                    self.expr(&format!("Option<{w}>"), env, d),
+                    self.block(t, env, d / 2),
+                    self.expr(t, &inside, d)
+                )
+            }
+            26 => {
+                let (w, f) = (self.pick(&TYPES), self.name());
+                let made = self.lambda(&[w], t, env, d);
+                format!(
+                    "{{ let {f} = {made}; {} }}",
+                    if self.below(2) == 0 {
+                        format!("{f}({})", self.expr(w, env, d))
+                    } else {
+                        format!("choose({}, {f}({}), {f}({}))", self.expr("Bool", env, d / 2), self.expr(w, env, d), self.expr(w, env, d / 2))
+                    }
+                )
+            }
             0 | 1 => format!("(if {} {{ {} }} else {{ {} }})", self.expr("Bool", env, d), self.block(t, env, d), self.block(t, env, d)),
             2 | 3 => self.matching(t, env, d),
             4 => format!("{{ {} }}", self.block(t, env, d)),
@@ -163,8 +209,44 @@ impl Random {
         for _ in 0..self.below(3) {
             let u = self.pick(&TYPES);
             let value = self.expr(u, &env, deep.saturating_sub(1));
-            if self.below(8) == 0 {
+            let how = self.below(14);
+            if how >= 12 {
+                let (a, b, r) = (self.name(), self.name(), self.expr("R", &env, deep.saturating_sub(1)));
+                match self.below(3) {
+                    0 => out += &format!("let {{ a: {a}, d: {b} }} = {r}; "),
+                    1 => out += &format!("let {{ d: {b}, a: {a} }} = {r}; "),
+                    _ => {
+                        out += &format!("let {{ a: {a} }} = {r}; ");
+                        env.push((a, "Int".into()));
+                        continue;
+                    }
+                }
+                env.push((a, "Int".into()));
+                env.push((b, "Option<Int>".into()));
+                continue;
+            }
+            if how == 0 {
                 out += &format!("let _ = {value}; ");
+            } else if how == 1 {
+                let inner = self.block(u, &env, deep.saturating_sub(1));
+                out += &format!("let _ = {{ {inner} }}; ");
+            } else if how < 5 && t == "Bool" {
+                // Read once, and last.
+                let (x, b, value) = (self.name(), self.expr("Bool", &env, deep.saturating_sub(1)), self.expr("Bool", &env, deep.saturating_sub(1)));
+                let form = self
+                    .pick(&[
+                        "(B && X)",
+                        "(B || X)",
+                        "both(B, X)",
+                        "any2(B, X)",
+                        "unless(B, X)",
+                        "(X && B)",
+                        "(X || B)",
+                        "(if B { X } else { false })",
+                        "(if X { B } else { true })",
+                    ])
+                    .to_string();
+                return out + &format!("let {x}: Bool = {value}; {}", form.replace('X', &x).replace('B', &b));
             } else {
                 let x = self.name();
                 out += &format!("let {x}: {u} = {value}; ");
@@ -182,6 +264,9 @@ impl Random {
                     1 => return format!("Two({})", self.pattern("Int", deep - 1, binds)),
                     _ => return format!("Three({}, {})", self.pattern("Text", deep - 1, binds), self.pattern("V", deep - 1, binds)),
                 },
+                _ if t.starts_with("T<") => {
+                    return if self.below(3) == 0 { "Leaf".into() } else { format!("Node({}, _)", self.pattern(inner(t), deep - 1, binds)) };
+                }
                 "Int" => return self.pick(&["0", "1", "2", "7"]).into(),
                 "Text" => return format!("\"{}\"", self.pick(&TEXTS)),
                 "Bool" => return self.pick(&["true", "false"]).into(),
@@ -204,6 +289,10 @@ impl Random {
             "V",
             "V",
             "Option<Int>",
+            "T<Option<Int>>",
+            "T<Int>",
+            "T<Text>",
+            "T<Option<Unit>>",
             "Option<Text>",
             "Option<Option<Int>>",
             "Option<Unit>",
@@ -245,17 +334,18 @@ impl Random {
     fn signed(&mut self, signs: &[&str], t: &str, env: &Env, d: usize) -> String {
         let (a, mut b) = (self.expr(t, env, d), self.expr(t, env, d));
         for _ in 0..9 {
-            if a != b {
+            if bare(&a) != bare(&b) {
                 return format!("({a} {} {b})", self.pick(signs));
             }
             b = self.literal(t);
         }
-        a
+        // A type with few values, and always the same one.
+        if signs[0] == "==" { "true".into() } else { a }
     }
 
     /// Something that makes a `t`: `#Type` stands for an expression of that type, and `%A>B%` for a function between them.
     fn made(&mut self, t: &str, env: &Env, d: usize) -> String {
-        if t == "Int" && self.says && self.below(4) == 0 {
+        if t == "Int" && self.says && self.below(3) == 0 {
             return format!("Say.say({})", self.expr("Int", env, d));
         }
         let w = self.pick(&["Int", "Text"]);
@@ -270,6 +360,7 @@ impl Random {
                 "std.Int.max(#Int, #Int)",
                 "std.List.count(#List<Int>, %Int>Bool%)",
                 "(#P<Int>).x",
+                "qq(#Int, #Option<Int>, #Option<Int>, #Int).l",
                 "+",
                 "+",
                 "+",
@@ -295,6 +386,12 @@ impl Random {
             "Bool" => [
                 "(!#Bool)",
                 "List.contains(#List<W>, #W)",
+                "(Say.say(#Int) == 1)",
+                "over(#Int)",
+                "both(#Bool, #Bool)",
+                "any2(#Bool, #Bool)",
+                "&",
+                "&",
                 "Text.contains(#Text, #Text)",
                 "Text.startsWith(#Text, #Text)",
                 "Option.isSome(#Option<W>)",
@@ -308,7 +405,7 @@ impl Random {
             ]
             .map(String::from)
             .to_vec(),
-            "Unit" => vec!["{ let _ = #Int; () }".into()],
+            "Unit" => vec!["{ let _ = #Int; () }".into(), "hush(#Int)".into(), "{ let _ = #Bool; hush(#Int) }".into()],
             "Json" => ["Int", "Text", "Option<Int>", "R", "Option<Option<Int>>", "List<Text>"].iter().map(|u| format!("Json.from(#{u})")).collect(),
             "R" => [
                 "R { a: #Int, b: #Text, c: #List<Int>, d: #Option<Int> }",
@@ -319,6 +416,7 @@ impl Random {
             .map(String::from)
             .to_vec(),
             "V" => ["Two(#Int)", "Three(#Text, #V)", "(#Int |> Two)"].map(String::from).to_vec(),
+            _ if t.starts_with("T<") => ["Node(#U, [])", "Node(#U, [#T])", "Node(#U, [Leaf, #T])", "wrapT(#U)"].map(String::from).to_vec(),
             _ if t.starts_with("P<") => vec![format!("P {{ x: #{of}, y: #Option<{of}> }}"), format!("wrap(#{of})"), format!("P {{ x: #{of}, ..#{t} }}")],
             _ if t.starts_with("List") => [
                 "List.append(#T, #U)",
@@ -353,11 +451,21 @@ impl Random {
                 &["List.get(#List<Int>, #Int)", "Text.toInt(#Text)", "Json.int(#Json)", "(#R).d", "(#P<Int>).y", "std.List.find(#List<Int>, %Int>Bool%)"]
             }
             "Option<Text>" => &["List.get(#List<Text>, #Int)", "(#P<Text>).y", "std.List.first(#List<Text>)"],
-            "Option<Option<Int>>" => &["(#P<Option<Int>>).y", "List.get([#Option<Int>, #Option<Int>], #Int)"],
+            "Option<Option<Int>>" => &[
+                "(#P<Option<Int>>).y",
+                "List.get([#Option<Int>, #Option<Int>], #Int)",
+                "Option.map(qq(#Int, #Option<Int>, #Option<Int>, #Int).q, fn(n: Q<Option<Int>, Int>) => n.l)",
+                "(match qq(#Int, #Option<Int>, #Option<Int>, #Int).q { Some(n) => Some(n.l), None => None })",
+                "tops(Node(#Option<Int>, []))",
+                "List.get(kids(Node(#Option<Int>, [Leaf, Node(#Option<Int>, [])])), #Int)",
+            ],
             "Option<Json>" => &["Json.parse(#Text)", "Json.get(Json.object([\"a\"], [#Json]), \"a\")", "Json.at(Json.from(#List<Int>), #Int)"],
             _ => &[],
         };
         forms.extend(more.iter().map(|f| f.to_string()));
+        if !self.says {
+            forms.retain(|f| !f.contains("Say."));
+        }
         let form = forms[self.below(forms.len())].clone();
         match &*form {
             "+" => return self.signed(&["+", "-", "*", "/", "%"], "Int", env, d),
@@ -365,7 +473,8 @@ impl Random {
             "&" => return self.signed(&["&&", "||"], "Bool", env, d),
             "=" => {
                 let u = self.pick(&TYPES);
-                return self.signed(&["==", "!="], u, env, d);
+                // There is only one `()`.
+                return if u == "Unit" { format!("({} == [(), (), (), ()])", self.expr("List<Unit>", env, d)) } else { self.signed(&["==", "!="], u, env, d) };
             }
             _ => {}
         }
@@ -418,7 +527,13 @@ impl Random {
     fn round(&mut self, name: &str) -> (String, String) {
         let (u, w) = (self.pick(&TYPES), self.pick(&TYPES));
         let env: Env = [("n", "Int"), ("acc", u), ("x", w)].map(|(a, b)| (a.into(), b.into())).to_vec();
-        let (a, b) = (self.expr(u, &env, 3), self.expr(w, &env, 2));
+        // A list or a text that grows with its own length every time soon takes minutes.
+        let short = |t: &str, x: String| match t {
+            "Text" => format!("Text.substring({x}, 0, 50)"),
+            _ if t.starts_with("List") => format!("std.List.take({x}, 20)"),
+            _ => x,
+        };
+        let (a, b) = (short(u, self.expr(u, &env, 3)), short(w, self.expr(w, &env, 2)));
         self.says = false;
         let f = self.lambda(&["Int"], "Int", &env, 4);
         self.says = true;
@@ -441,7 +556,7 @@ impl Random {
             out += &format!("fn j.f{i}({shown}): {gives} / {{Say}} {{ {} }}\n", self.block(&gives, &env, deep));
             self.fns.push((format!("j.f{i}"), params, gives));
         }
-        for _ in 0..6 {
+        for _ in 0..12 {
             let at = self.below(self.fns.len());
             let (name, params, gives) = self.fns[at].clone();
             let args: Vec<_> = params.iter().map(|u| self.expr(u, &vec![], 1)).collect();
