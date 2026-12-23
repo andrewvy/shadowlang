@@ -12,6 +12,7 @@ use shadow_core::error::{Help, ShadowError};
 use shadow_core::hash::short_hash;
 use shadow_deploy::keys::{Sign, SshKeygenSigner, expand_home};
 use shadow_deploy::records::TestResult;
+use shadow_deploy::tested::Tested;
 use shadow_lang::diagnostics::{RenderOpts, render_warnings};
 use shadow_lang::lint::Level;
 use shadow_lang::print::print_sig;
@@ -563,16 +564,13 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
         }
         Some("test") => {
             let Some(arg) = arg else { return Err(usage("`shadow lib test` needs the alias of a pinned library")) };
-            let (_, tests) = library_tests(cb, branch, arg).await?;
+            let (its, tests) = library_tests(cb, branch, arg).await?;
             let only: NsMap = tests.into_iter().collect();
             let mut results = ws.envs.run_tests(&only).await?;
-            let ns = crate::ns_of(ws, branch).await?;
-            ws.envs.say_why(&ns, &mut results).await;
-            let bad = results.iter().filter(|t| !t.pass).count();
-            let mut lines: Vec<String> = results.iter().map(|t| format!("{} {}", if t.pass { "ok  " } else { "FAIL" }, t.says())).collect();
-            lines.push(format!("{}/{} pass", results.len() - bad, results.len()));
-            out(json, &lines.join("\n"), to_v(&results));
-            Ok(if bad > 0 { 1 } else { 0 })
+            ws.envs.say_why(&its, &mut results).await;
+            let tested = Tested { tests: results, ..Tested::default() };
+            out(json, &tested.library(&look, arg), to_v(&tested.tests));
+            Ok(if tested.passes() { 0 } else { 1 })
         }
         Some("verify") => {
             let rows = verify_pins(cb, branch).await?;

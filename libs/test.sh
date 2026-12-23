@@ -67,6 +67,11 @@ allowed() {
   esac
 }
 fail=0
+# Run tests with the command after the name: their last line when all pass (there has to be one), else all it says.
+tests() {
+  local name=$1 res; shift
+  if res=$("$@" 2>&1) && [[ $res = *✓* ]]; then echo "$name: $(echo "$res" | tail -1)"; else echo "$name:"; echo "$res"; fail=1; fi
+}
 for entry in "${LIBS[@]}"; do
   name=${entry%%:*}; deps=${entry#*:}
   [ -d $HERE/$name ] || continue
@@ -79,10 +84,7 @@ for entry in "${LIBS[@]}"; do
   # in this order, in one `shadow edit`.
   files=($HERE/$name/*.shd $HERE/$name/docs/*.md $HERE/$name/README.md)
   out=$($S edit "${files[@]}" 2>&1) || { echo "$out" | grep -v "^  [+~-] " | head -${LINES_PER:-30}; echo "EDIT FAILED: $name"; exit 1; }
-  res=$($S test 2>&1) || true
-  pass=$(echo "$res" | grep -c '^✓' || true); bad=$(echo "$res" | grep -v '^✓' | grep -c . || true)
-  echo "$name: $pass tests pass$( [ $bad -gt 0 ] && echo ", $bad failing" )"
-  [ $bad -gt 0 ] && { echo "$res" | grep -v '^✓'; fail=1; }
+  tests $name $S test
   $S lib publish shadowlang/$name 0.1.0 | head -2 | sed 's/^/  /'
 done
 # The published ones: each release as an app gets it, and its own tests on this build.
@@ -91,11 +93,7 @@ while read -r name version _ <&3; do
   if missing $name; then echo "$name $version: skipped, SHADOW_LIBS_REGISTRY is empty"; continue; fi
   W=$ROOT/$name; mkdir -p $W; cd $W; $S init >/dev/null 2>&1
   out=$(add $name --allow "$(allowed $name)" 2>&1) || { echo "$out" | head -30; echo "ADD FAILED: $name $version"; exit 1; }
-  res=$($S lib test $name 2>&1) || true
-  # Its last line counts them ("5/5 pass").
-  count=$(echo "$res" | tail -1)
-  echo "$name $version, published: $count"
-  [[ $count =~ ^([1-9][0-9]*)/([0-9]+)\ pass$ && ${BASH_REMATCH[1]} = "${BASH_REMATCH[2]}" ]] || { echo "$res" | grep -v '^ok'; fail=1; }
+  tests "$name $version, published" $S lib test $name
 done 3< $HERE/published
 # An app that uses them, in a workspace of its own: $1 is its name, $2 its folder, then the
 # libraries it adds.
@@ -112,10 +110,7 @@ app() {
   done
   files=($dir/*.shd)
   out=$($S edit "${files[@]}" 2>&1) || { echo "$out" | grep -v "^  [+~-] " | head -30; echo "EDIT FAILED: $name"; exit 1; }
-  res=$($S test 2>&1) || true
-  echo "$name: $(echo "$res" | grep -c '^✓') tests pass"
-  echo "$res" | grep -v '^✓' && fail=1
-  return 0
+  tests $name $S test
 }
 app example $HERE/example ui form highlight markdown format parts db token records resend anthropic stripe accounts
 app booking $HERE/../examples/booking ui form access format parts db tzdata resend stripe accounts

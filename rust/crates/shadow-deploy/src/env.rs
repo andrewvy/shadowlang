@@ -1780,14 +1780,14 @@ impl Environments {
     }
 
     /// The tests of a namespace, by name.
-    fn tests_of(&self, ns: &NsMap) -> Vec<Test> {
+    pub(crate) fn tests_of(&self, ns: &NsMap) -> Vec<Test> {
         let mut tests: Vec<Test> = ns.iter().filter(|(_, h)| matches!(*self.cb.def(h), Def::Test(_))).map(|(n, h)| (n.clone(), h.clone())).collect();
         tests.sort_by(|a, b| shadow_core::hash::utf16_cmp(&a.0, &b.0).then(shadow_core::hash::utf16_cmp(&a.1, &b.1)));
         tests
     }
 
     /// The results of these tests: kept ones, and those of the others, which run now.
-    async fn results(&mut self, tests: Vec<Test>) -> Result<Vec<TestResult>> {
+    pub(crate) async fn results(&mut self, tests: Vec<Test>) -> Result<Vec<TestResult>> {
         let tests = testruns::kept(&*self.store(), tests).await;
         let results = self.run_new(tests, None).await?;
         testruns::keep(&*self.store(), &results).await;

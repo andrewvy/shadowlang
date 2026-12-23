@@ -4,10 +4,10 @@ use crate::hublink::{count, list};
 use crate::workspace::Error;
 use regex::Regex;
 use serde_json::Value;
-use shadow_deploy::brings;
 use shadow_deploy::look::{Look, width};
 use shadow_deploy::records::{Evidence, TestResult};
 use shadow_deploy::routes::Router;
+use shadow_deploy::{brings, tested};
 use shadow_lang::diagnostics::{RenderOpts, render, to_diag};
 use std::sync::LazyLock;
 
@@ -57,7 +57,7 @@ pub fn first(look: &Look, files: &[(String, usize)], tests: usize) -> String {
         many => count(many.len(), "file"),
     };
     let has = count(files.iter().map(|f| f.1).sum(), "definition");
-    let tests = if tests == 0 { String::new() } else { format!(", {}", brings::pass(tests)) };
+    let tests = if tests == 0 { String::new() } else { format!(", {}", tested::pass(tests)) };
     format!("{} {what}  {}", look.green("✓"), look.dim(&(has + &tests)))
 }
 
@@ -108,8 +108,8 @@ pub fn stays(look: &Look, why: &Stays) -> String {
 
 /// `✗ 1 of 4 tests fails`, and with `why` which one it is and what is wrong with it.
 pub fn failing(look: &Look, tests: &[TestResult], why: bool) -> String {
-    let what = format!("{} {}", look.red("✗"), brings::fail(tests));
-    if why { format!("{what}\n{}", outdented(&brings::failures(tests), 4)) } else { what }
+    let what = format!("{} {}", look.red("✗"), tested::fail(tests));
+    if why { format!("{what}\n{}", outdented(&tested::failures(look, tests), 4)) } else { what }
 }
 
 /// What stands under something else elsewhere, by itself.

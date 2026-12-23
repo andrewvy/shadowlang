@@ -17,19 +17,19 @@ fn run(work: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
-fn ok(work: &Path, args: &[&str]) -> String {
+pub fn ok(work: &Path, args: &[&str]) -> String {
     let o = run(work, args);
     assert!(o.status.success(), "shadow {}: {}{}", args.join(" "), String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
     String::from_utf8_lossy(&o.stdout).into()
 }
 
-fn fails(work: &Path, args: &[&str]) -> String {
+pub fn fails(work: &Path, args: &[&str]) -> String {
     let o = run(work, args);
     assert!(!o.status.success(), "shadow {} should fail: {}", args.join(" "), String::from_utf8_lossy(&o.stdout));
     format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
 }
 
-fn workspace(files: &[(&str, &str)]) -> tempfile::TempDir {
+pub fn workspace(files: &[(&str, &str)]) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     ok(dir.path(), &["init", "--no-dev"]);
     for (name, text) in files {
@@ -67,7 +67,7 @@ fn several_files_edit_as_one_edit_each() {
     };
     assert_eq!(patches(one.path()), patches(many.path()));
     assert!(patches(many.path()).len() >= 3);
-    assert!(ok(many.path(), &["test"]).contains("quadruples"));
+    assert!(ok(many.path(), &["test", "quadruples"]).contains("✓ quadruples"));
 }
 
 #[test]
@@ -95,7 +95,7 @@ fn an_edit_can_go_on_to_promote() {
     std::fs::write(w.join("a.shd"), "fn hi(): Text { \"ho\" }\n").unwrap();
     ok(w, &["env", "create", "prod"]);
     let out = fails(w, &["edit", "a.shd", "--promote=prod"]);
-    assert!(out.contains("~ hi") && out.contains(" can't go to prod yet\n  ✗ its test fails\n      greets: `hi() == \"hi\"` is false\n"), "{out}");
+    assert!(out.contains("~ hi") && out.contains(" can't go to prod yet\n  ✗ 1 test fails\n      greets: `hi() == \"hi\"` is false\n"), "{out}");
 }
 
 #[test]

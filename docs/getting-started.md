@@ -168,7 +168,7 @@ Leave the page open, change `Hello` to `Good morning` in `greet`, and save the f
 ```
 ✓ app.shd  ~ greet
 
-✗ its test fails
+✗ 1 test fails
   greet.works: `greet("Ada") == "Hello, Ada!"` is false
     `greet("Ada")` is "Good morning, Ada!"
 ```
@@ -452,29 +452,30 @@ fn shout(t: Text): Text {
 ```sh
 shadow save 04-tests.shd
 shadow test
-shadow test
+shadow test fizz
 ```
 
 ```
 ✓ main is now bronze-clover 8d918b
   + squareOfThree, fizzbuzzFirstFifteen, openTasksSkipsDone, shout
   ? hole ?loud in shout has type Text
-✓ fizzbuzzFirstFifteen
-✓ openTasksSkipsDone
-✓ squareOfThree
+✓ all 4 tests pass (1 cached)
 ✓ fizzbuzzFirstFifteen  (cached)
-✓ openTasksSkipsDone  (cached)
-✓ squareOfThree  (cached)
 ```
 
-**Why the second run says "cached".** A test's hash includes the hashes of everything it calls, all the way down. If the hash hasn't changed, nothing the test depends on has changed, so its old result is still right. Change `fizz` and only the tests that reach `fizz` run again.
+`shadow test` runs all tests: these three and `greet.works` from section 2. With a name it runs the tests that use that definition, directly or through others, and those with the name in their own.
+
+**What "cached" means.** A test's hash includes the hashes of everything it calls, all the way down. If the hash hasn't changed, nothing the test depends on has changed, so its old result is still right and the test doesn't run again. `greet.works` ran when you promoted. Change `fizz`, and only the tests that `shadow test fizz` lists run again.
 
 **When a test fails**, it says which part of it was false and what the values in that part were. With a 3 in place of the 2, `openTasksSkipsDone` gives:
 
 ```
-✗ openTasksSkipsDone: `List.length(openTasks(sampleTasks())) == 3` is false
+✗ openTasksSkipsDone
+  `List.length(openTasks(sampleTasks())) == 3` is false
     `List.length(openTasks(sampleTasks()))` is 2
     `openTasks(sampleTasks())` is [Task { done: false, priority: Medium, title: "Add generics" }, Task { done: false, priority: Low, title: "Pick a logo" }]
+
+1 of 4 tests fails
 ```
 
 So a test needs no messages of its own: write plain comparisons, and join several with `&&`. It then names the one that was false.
@@ -3203,7 +3204,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Explain | `shadow explain S0302`, `shadow explain unused_effect` |
 | Rename / delete | `shadow rename old new` (or `shadow rename '#hash' Name` to name an old version), `shadow delete name` |
 | Look around | `shadow ls` (names only once there are many; `shadow ls <text>` finds some, `--long` prints every type), `shadow find ': Text -> Int'` (by type, or by effect: `'!Net'`), `shadow view name`, `shadow callers name`, `shadow deps name`, `shadow pack name` |
-| Run and test | `shadow run name args...`, `shadow test` |
+| Run and test | `shadow run name args...`, `shadow test`, `shadow test name` (the tests that use `name`) |
 | Doing things at once | `Task.both(f, g)`, `Task.all(fs)`, `Task.map(xs, f)` (8 at a time), `Task.mapUpTo(n, xs, f)`, `Task.race(fs)`, `Task.timeout(ms, f)` (an `Option`, adds `Clock`), `Table.getMany(t, keys)`, `Sub.task(key, work, done)` in live views |
 | Docs | `/// text` above a definition (code blocks are checked, `[name]` links follow renames), `doc namespace` for an overview page, guides in `docs/*.md`, `shadow doc name`; `shadow guide words` for this guide |
 | History | `shadow log [branch]`, `shadow diff a b`. A version goes by its name (`keen-meadow`), the first digits of its hash, or a branch or environment that has it |
