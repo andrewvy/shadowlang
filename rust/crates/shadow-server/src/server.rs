@@ -19,13 +19,15 @@ use crate::events::{Delivered, EventHub, HOLE_MS};
 use crate::files::Saved;
 use crate::handler::{LiveHandler, Log, Uploads, files_in, now_ms, rand36};
 use crate::kept::KeptStore;
-use crate::live::{LiveIo, LiveSession, Step, SubChange};
+use crate::line::{self, Heard, close_msg};
+use crate::live::LiveIo;
+use crate::lives::{self, Lives};
 use crate::own::{Own, sentence};
 use crate::pool::Pool;
 use crate::wire::{BODY_METHODS, LiveSpec, MAX_BODY, MAX_UPLOAD, StreamSpec, parse_multipart, render, render_as};
 use bytes::Bytes;
+use futures::StreamExt;
 use futures::future::{BoxFuture, FutureExt, Shared};
-use futures::{SinkExt, StreamExt};
 use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};
 use hyper::body::{Frame, Incoming};
 use hyper::header::{HeaderName, HeaderValue};
@@ -57,7 +59,7 @@ use shadow_runtime::router::{RouteSettings, Routing, not_now, timed_out};
 use shadow_runtime::rules;
 use shadow_runtime::value::{Fields, Value, parse_int};
 use shadow_store::ObjectStore;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -67,7 +69,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig, frame::coding::CloseCode};
+use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
 pub const REFRESH_PATH: &str = "/.well-known/shadow/refresh";
 /// GET: what this server serves, and whether it can reach the Hub.
@@ -93,6 +95,10 @@ pub struct ServeOptions {
     pub poll_ms: u64,
     /// Most open event streams and sockets at once.
     pub max_streams: usize,
+    /// How often an open socket is asked for a sign of life.
+    pub socket_beat: Duration,
+    /// How long a live view waits for its browser after the connection was lost.
+    pub live_waits: Duration,
     /// How often to read the pointer again in the background.
     pub pointer_ms: u64,
     /// Evaluation threads (0: one per CPU).
@@ -158,6 +164,8 @@ impl Default for ServeOptions {
             port: 8080,
             poll_ms: 500,
             max_streams: 1000,
+            socket_beat: line::BEAT,
+            live_waits: lives::WAITS,
             pointer_ms: 1000,
             eval_threads: 0,
             kept: None,
@@ -206,8 +214,12 @@ pub(crate) struct State {
     pub(crate) held: watch::Sender<Option<Held>>,
     pub(crate) check: Mutex<Option<(Instant, ReadFut)>>,
     pub(crate) pushed: Mutex<Option<Shared<BoxFuture<'static, ()>>>>,
-    pub(crate) open: AtomicUsize,
-    pub(crate) max_streams: usize,
+    open: AtomicUsize,
+    max_streams: usize,
+    socket_beat: Duration,
+    /// The live views that are open here, and those that wait for their browser.
+    pub(crate) lives: Lives,
+    pub(crate) live_waits: Duration,
     pub(crate) stop: watch::Sender<bool>,
     pub(crate) rt: tokio::runtime::Handle,
     pub(crate) kept: Option<Arc<KeptStore>>,
@@ -845,6 +857,14 @@ pub struct Req {
     pub body: Option<Incoming>,
     /// The caller's address (see `client_ip`).
     pub client_ip: String,
+}
+
+impl Req {
+    /// The same request once more, without its body.
+    pub(crate) fn again(&self) -> Req {
+        let Req { method, uri, headers, client_ip, .. } = self;
+        Req { method: method.clone(), uri: uri.clone(), headers: headers.clone(), body: None, client_ip: client_ip.clone() }
+    }
 }
 
 fn lower_headers(hm: &hyper::HeaderMap) -> Vec<(String, String)> {
@@ -1518,7 +1538,7 @@ impl State {
     }
 
     /// Run the route for one request and decide the answer; nothing is written yet.
-    async fn answer(self: &Arc<Self>, req: Req, upgrade: bool) -> Result<Outcome, String> {
+    pub(crate) async fn answer(self: &Arc<Self>, req: Req, upgrade: bool) -> Result<Outcome, String> {
         let arrived = Instant::now();
         let method = req.method.clone();
         // Requests that usually write start the pointer check now, so it is done by their first write.
@@ -1758,19 +1778,32 @@ impl State {
 // ---------- connections ----------
 
 /// Counts an open stream or socket while it lives.
-struct OpenGuard(Arc<State>);
+pub(crate) struct OpenGuard(Arc<State>);
 impl Drop for OpenGuard {
     fn drop(&mut self) {
         self.0.open.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
+/// A place for another stream or socket. A live view that waits for its browser gives its own up for it.
 fn open_one(st: &Arc<State>) -> Option<OpenGuard> {
+    let place = take_place(st)?;
+    st.make_room();
+    Some(place)
+}
+
+fn take_place(st: &Arc<State>) -> Option<OpenGuard> {
     if st.open.fetch_add(1, Ordering::Relaxed) >= st.max_streams {
         st.open.fetch_sub(1, Ordering::Relaxed);
         return None;
     }
     Some(OpenGuard(st.clone()))
+}
+
+impl State {
+    pub(crate) fn make_room(&self) {
+        self.lives.make_room(self.open.load(Ordering::Relaxed), self.max_streams);
+    }
 }
 
 /// How a request reached this server: put in its extensions as it is accepted.
@@ -2068,7 +2101,7 @@ async fn refresh_now(st: &Arc<State>) -> Response<Body> {
 }
 
 /// Follow a topic for a client. One that can't be a topic's name is told in the log.
-async fn follow(st: &State, topic: &str, tx: &mpsc::UnboundedSender<Delivered>, after: Option<i64>) -> Option<crate::events::Subscription> {
+pub(crate) async fn follow(st: &State, topic: &str, tx: &mpsc::UnboundedSender<Delivered>, after: Option<i64>) -> Option<crate::events::Subscription> {
     let followed = st.hub.subscribe(topic, tx.clone(), after).await;
     followed.inspect_err(|e| st.log.warn(format!("following a topic failed: {e}"))).ok()
 }
@@ -2200,9 +2233,13 @@ async fn upgrade(st: Arc<State>, mut req: Request<Incoming>, method: String, uri
     {
         return error_response(403, "WebSocket from another origin");
     }
-    let Some(guard) = open_one(&st) else { return error_response(503, "too many open sockets") };
+    let own = lives::comes_back(&uri);
+    let back = own.is_some();
+    let req_again = Req { method, uri: own.unwrap_or(uri), headers, body: None, client_ip };
+    // The view that a browser comes back to has a place already.
+    let Some(open) = (if back { take_place(&st) } else { open_one(&st) }) else { return error_response(503, "too many open sockets") };
     let on_upgrade = hyper::upgrade::on(&mut req);
-    let o = match st.answer(Req { method: method.clone(), uri: uri.clone(), headers: headers.clone(), body: None, client_ip: client_ip.clone() }, true).await {
+    let o = match st.answer(req_again.again(), true).await {
         Ok(o) => o,
         Err(e) => {
             st.log.error(&e);
@@ -2224,41 +2261,19 @@ async fn upgrade(st: Arc<State>, mut req: Request<Incoming>, method: String, uri
     hs.extend(out_headers.into_iter().filter(|(k, _)| k.starts_with("x-shadow-") || k == "set-cookie"));
     let st2 = st.clone();
     tokio::spawn(async move {
-        let _guard = guard;
         let Ok(up) = on_upgrade.await else { return };
         let cfg = WebSocketConfig { max_message_size: Some(16 * 1024 * 1024), max_frame_size: Some(16 * 1024 * 1024), ..Default::default() };
         let ws = WebSocketStream::from_raw_socket(TokioIo::new(up), Role::Server, Some(cfg)).await;
+        let line = line::Line::new(ws, st2.socket_beat, open);
         match spec {
-            StreamSpec::Live(spec) => serve_live(st2, ws, spec, policy, rec, route, Req { method, uri, headers, body: None, client_ip }).await,
-            StreamSpec::Socket { topics, on_open, on_message, binary } => serve_socket(st2, ws, topics, on_open, on_message, binary, rec, route).await,
+            StreamSpec::Live(spec) => lives::serve(st2, lives::Visit { line, req: req_again, spec, policy, rec, route }, back).await,
+            StreamSpec::Socket { topics, on_open, on_message, binary } => serve_socket(st2, line, topics, on_open, on_message, binary, rec, route).await,
             StreamSpec::Events { .. } | StreamSpec::Body { .. } => {}
         }
     });
     let mut r = response(101, &hs, full(Bytes::new()));
     r.headers_mut().remove("x-content-type-options");
     r
-}
-
-type Ws = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
-
-fn close_msg(code: u16, reason: &str) -> Message {
-    Message::Close(Some(CloseFrame { code: CloseCode::from(code), reason: reason.to_string().into() }))
-}
-
-/// Split a socket: a writer task takes messages from a channel, so topic events and replies can be sent from anywhere.
-fn split(ws: Ws) -> (mpsc::UnboundedSender<Message>, futures::stream::SplitStream<Ws>) {
-    let (mut sink, stream) = ws.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
-    tokio::spawn(async move {
-        while let Some(m) = rx.recv().await {
-            let closing = matches!(m, Message::Close(_));
-            if sink.send(m).await.is_err() || closing {
-                break;
-            }
-        }
-        let _ = sink.close().await;
-    });
-    (tx, stream)
 }
 
 /// What a socket handler returned, as messages to send: a list of them, a single one, or Unit for none.
@@ -2336,7 +2351,7 @@ async fn socket_step(
 #[allow(clippy::too_many_arguments)]
 async fn serve_socket(
     st: Arc<State>,
-    ws: Ws,
+    mut line: line::Line,
     topics: Vec<String>,
     on_open: Option<Value>,
     on_message: Value,
@@ -2344,7 +2359,7 @@ async fn serve_socket(
     rec: Arc<EnvRecord>,
     route: String,
 ) {
-    let (out, mut input) = split(ws);
+    let out = line.out.clone();
     let (dtx, mut drx) = mpsc::unbounded_channel::<Delivered>();
     let mut subs = Vec::new();
     for t in &topics {
@@ -2368,17 +2383,17 @@ async fn serve_socket(
     // Messages run one at a time, in order, on the version that accepted the socket.
     loop {
         let arg = tokio::select! {
-            m = input.next() => match m {
-                Some(Ok(Message::Text(t))) => if binary { Value::ctor("TextMessage", vec![Value::text(t)]) } else { Value::text(t) },
-                Some(Ok(Message::Binary(b))) => {
+            heard = line.hear() => match heard {
+                Heard::Text(t) => if binary { Value::ctor("TextMessage", vec![Value::text(t)]) } else { Value::text(t) },
+                Heard::Binary(b) => {
                     if !binary { let _ = out.send(close_msg(1003, "this socket takes text messages")); break; }
-                    match shadow_runtime::bytes::bytes_value(b.to_vec()) {
+                    match shadow_runtime::bytes::bytes_value(b) {
                         Ok(v) => Value::ctor("BinaryMessage", vec![v]),
                         Err(_) => { let _ = out.send(close_msg(1009, "message too big")); break; }
                     }
                 }
-                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                Some(Ok(_)) => continue,
+                Heard::Has(_) => continue,
+                Heard::Closed | Heard::Lost => break,
             },
             _ = stopped(&mut stop) => { let _ = out.send(close_msg(1001, "server stopping")); break; }
         };
@@ -2391,11 +2406,11 @@ async fn serve_socket(
 }
 
 /// What a live session's step needs: a fresh runtime per call.
-struct ServerIo {
-    st: Arc<State>,
-    rec: Arc<EnvRecord>,
-    route: String,
-    out: std::cell::RefCell<Vec<String>>,
+pub(crate) struct ServerIo {
+    pub(crate) st: Arc<State>,
+    pub(crate) rec: Arc<EnvRecord>,
+    pub(crate) route: String,
+    pub(crate) out: std::cell::RefCell<Vec<String>>,
 }
 
 impl LiveIo for ServerIo {
@@ -2447,7 +2462,7 @@ fn live_types(defs: &ServerDefs, update: &Value) -> Option<Vec<Type>> {
 /// messages still on their way: `update` takes the same types. A helper that takes any model
 /// (`fn page<m>(init: fn() -> m, ...)`) doesn't say which types those are. There the model stays
 /// only when the new page is made of the same functions.
-fn keeps_model(defs: &ServerDefs, was: &LiveSpec, now: &LiveSpec) -> bool {
+pub(crate) fn keeps_model(defs: &ServerDefs, was: &LiveSpec, now: &LiveSpec) -> bool {
     let (Some(before), Some(after)) = (live_types(defs, &was.update), live_types(defs, &now.update)) else { return false };
     let mut open = false;
     for t in &after {
@@ -2462,159 +2477,8 @@ fn keeps_model(defs: &ServerDefs, was: &LiveSpec, now: &LiveSpec) -> bool {
 }
 
 /// What a page may load and who may frame it, which a browser goes by until it loads the page again.
-fn policy_of(headers: &[(String, String)]) -> Option<String> {
+pub(crate) fn policy_of(headers: &[(String, String)]) -> Option<String> {
     header(headers, "content-security-policy").map(String::from)
-}
-
-async fn serve_live(st: Arc<State>, ws: Ws, spec: LiveSpec, policy: Option<String>, rec: Arc<EnvRecord>, route: String, again: Req) {
-    let (out, mut input) = split(ws);
-    let (dtx, mut drx) = mpsc::unbounded_channel::<Delivered>();
-    let (ttx, mut trx) = mpsc::unbounded_channel::<String>();
-    let mut topics: HashMap<String, crate::events::Subscription> = HashMap::new();
-    let mut timers: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
-    let (ktx, mut krx) = mpsc::unbounded_channel::<(String, u64, Result<Value, Error>)>();
-    let mut tasks: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
-    let mut session = Some(LiveSession::new(spec));
-    let mut rec = rec;
-    let mut held_rx = st.held.subscribe();
-    held_rx.mark_unchanged();
-    let mut stop = st.stop.subscribe();
-
-    // One step at a time, in order, in an evaluation coroutine.
-    macro_rules! step {
-        ($s:expr) => {{
-            let (st2, rec2, route2) = (st.clone(), rec.clone(), route.clone());
-            let mut sess = session.take().expect("a session between steps");
-            let s = $s;
-            match st
-                .pool
-                .run(move || {
-                    let io = ServerIo { st: st2, rec: rec2, route: route2, out: Default::default() };
-                    sess.run(&io, s);
-                    let msgs = io.out.into_inner();
-                    (sess, msgs)
-                })
-                .await
-            {
-                Ok((mut sess, msgs)) => {
-                    for m in msgs {
-                        let _ = out.send(Message::Text(m));
-                    }
-                    for c in std::mem::take(&mut sess.changes) {
-                        match c {
-                            SubChange::Topic { key, topic } => {
-                                if let Some(s) = follow(&st, &topic, &dtx, None).await {
-                                    topics.insert(key, s);
-                                }
-                            }
-                            SubChange::Every { key, ms } => {
-                                let (ttx, k) = (ttx.clone(), key.clone());
-                                let t = tokio::spawn(async move {
-                                    let mut iv = tokio::time::interval(Duration::from_millis(ms));
-                                    iv.tick().await;
-                                    loop {
-                                        iv.tick().await;
-                                        if ttx.send(k.clone()).is_err() {
-                                            break;
-                                        }
-                                    }
-                                });
-                                if let Some(old) = timers.insert(key, t) {
-                                    old.abort();
-                                }
-                            }
-                            SubChange::Task { key, run, work } => {
-                                // Its own coroutine, so the page keeps answering while it runs.
-                                let (st3, rec3, route3, ktx, k) = (st.clone(), rec.clone(), route.clone(), ktx.clone(), key.clone());
-                                let t = tokio::spawn(async move {
-                                    let pool = st3.pool.clone();
-                                    let out = pool.run(move || {
-                                        let io = ServerIo { st: st3, rec: rec3, route: route3, out: Default::default() };
-                                        io.apply(&work, vec![])
-                                    });
-                                    let out = match out.await {
-                                        Ok(r) => r,
-                                        Err(e) => Err(shadow_runtime::eval::rt_error("runtime", e)),
-                                    };
-                                    let _ = ktx.send((k, run, out));
-                                });
-                                if let Some(old) = tasks.insert(key, t) {
-                                    old.abort();
-                                }
-                            }
-                            SubChange::Stop { key } => {
-                                topics.remove(&key);
-                                if let Some(t) = timers.remove(&key) {
-                                    t.abort();
-                                }
-                                if let Some(t) = tasks.remove(&key) {
-                                    t.abort();
-                                }
-                            }
-                        }
-                    }
-                    session = Some(sess);
-                    true
-                }
-                Err(e) => {
-                    st.log.write(Line::new(Level::Error, format!("{route} live view stopped: {e}")).with("route", route.as_str()));
-                    let _ = out.send(close_msg(1011, "internal error"));
-                    false
-                }
-            }
-        }};
-    }
-
-    if step!(Step::Start) {
-        loop {
-            tokio::select! {
-                m = input.next() => match m {
-                    Some(Ok(Message::Text(t))) => { if !step!(Step::Receive(t)) { break; } }
-                    Some(Ok(Message::Binary(_))) => { let _ = out.send(close_msg(1003, "a live view takes text messages")); break; }
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                    Some(Ok(_)) => {}
-                },
-                Some(e) = drx.recv() => { if !step!(Step::Topic(format!("topic:{}", e.topic), e.data)) { break; } }
-                Some(k) = trx.recv() => { if !step!(Step::Every(k)) { break; } }
-                Some((k, run, out)) = krx.recv() => { if !step!(Step::Task(k, run, out)) { break; } }
-                Ok(()) = held_rx.changed() => {
-                    // A promote moves the view to the new version. If update still takes the same model and
-                    // message types, and the page keeps its policy, the model carries over and the browser gets
-                    // only what the new view changed. Otherwise the page reloads and starts again from init.
-                    let next = held_rx.borrow_and_update().clone();
-                    let Some(next) = next else { continue };
-                    if next.rec.ns.is_none() || next.rec.ns == rec.ns { continue; }
-                    let was = rec.clone();
-                    rec = next.rec.clone();
-                    let o2 = st.answer(Req { method: again.method.clone(), uri: again.uri.clone(), headers: again.headers.clone(), body: None, client_ip: again.client_ip.clone() }, true).await;
-                    let same = |headers: &[(String, String)]| policy_of(headers) == policy;
-                    let Some(spec2) = (match o2 {
-                        Ok(Outcome::Stream { spec: StreamSpec::Live(spec2), headers, .. }) if same(&headers) => Some(spec2),
-                        _ => None,
-                    }) else {
-                        let _ = out.send(Message::Text(r#"{"t":"reload"}"#.into()));
-                        continue;
-                    };
-                    let before = session.as_ref().map(|s| s.spec.clone());
-                    let (after, defs) = (spec2.clone(), st.defs.clone());
-                    let keep = st.pool.run(move || before.is_some_and(|b| keeps_model(&defs, &b, &after))).await.unwrap_or(false);
-                    if !keep {
-                        let _ = out.send(Message::Text(r#"{"t":"reload"}"#.into()));
-                        continue;
-                    }
-                    st.log.info(format!("{route} live view moved from {} to {}, keeping its model", short_hash(was.ns.as_deref().unwrap_or_default()), short_hash(next.rec.ns.as_deref().unwrap_or_default())));
-                    if !step!(Step::Swap(spec2)) { break; }
-                }
-                _ = stopped(&mut stop) => { let _ = out.send(close_msg(1001, "server stopping")); break; }
-            }
-        }
-    }
-    if let Some(mut s) = session {
-        s.close();
-    }
-    for (_, t) in timers.into_iter().chain(tasks) {
-        t.abort();
-    }
 }
 
 // ---------- TLS ----------
@@ -2781,6 +2645,9 @@ pub async fn serve(cb: Codebase, mut envs: Environments, env: &str, mut opts: Se
             pushed: Mutex::new(None),
             open: AtomicUsize::new(0),
             max_streams: opts.max_streams,
+            socket_beat: opts.socket_beat,
+            lives: Lives::default(),
+            live_waits: opts.live_waits,
             stop,
             rt: tokio::runtime::Handle::current(),
             kept: opts.kept.clone(),
