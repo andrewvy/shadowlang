@@ -34,7 +34,7 @@ fn arith(x: Int, y: Int, k: Int): Text {
     _ => b(List.contains([x], y)) ++ b(R { a: x, b: "" } == R { a: y, b: "" }) ++ i(9223372036854775807) ++ i(0 - 9007199254740993),
   }
 }
-/// JSON as it is written, read and written again. (Its numbers are the browser's own: past 2^53 they lose digits.)
+/// JSON as it is written, read and written again.
 fn written(s: Text): Text {
   let j = Json.object(["t", "n", "l", "b", "s", "u", "__proto__"], [Json.from(s), Json.from(None), Json.from([1, 0 - 2]), Json.from(true), Json.from(Some("x")), Json.from(()), Json.from("p")]);
   let again = Option.withDefault(Json.parse(Json.encode(j)), Json.from("broken"));
@@ -62,9 +62,15 @@ fn mixed(k: Int): Text {
   let r = update(Big { a: k, b: k * 2, c: i(k), d: List.range(0, k), e: late(k * 9) });
   l([matches(tree(k), match k % 4 { 0 => None, 1 => Some(None), 2 => Some(Some(0)), _ => Some(Some(k)) }, at(["a", "<b>", "é", "x"], k % 4)), i(times(tree(k))), li(mutual(k, [])), i(r.a + r.b) ++ r.c ++ li(r.d) ++ oi(r.e), b(update(r) == r), std.Text.replace("a<b<c", "<", i(k)), li(std.List.drop(List.range(0, k), 3)), oi(late(k * 100000)), tails(), i(List.fold(List.filter(List.range(0, 100), fn(x: Int) => x % (k + 2) == 1), 0, fn(a: Int, x: Int) => a * 3 % 1000 + x)), oi(Option.andThen(late(k), fn(x: Int) => if x > 3 { Some(x) } else { None })), b(Option.isSome(Option.map(late(k), i)))])
 }
+/// Numbers in JSON, alone and inside of more.
+fn numbers(): List<Text> { Text.split("0|-0|1.0|1.50|-2.5|0.1|1e3|1E+3|1e-7|1e21|123456789012345680000|1e400|-1e+400|1" ++ std.Text.repeat("0", 400) ++ "|\"1e400\"|Infinity|9007199254740991|9007199254740992|9007199254740993|-9007199254740993|9007199254740993.0|9223372036854775807|9223372036854775808|-9223372036854775808|-9223372036854775809|18446744073709551615|18446744073709551616|1234567890123456789012|0.30000000000000004|5e-324|100000000000000000000000|1234567890.1234567|01|1.|.5|+1|-|--1|1 2|\"9007199254740993\"", "|") }
+fn number(t: Text): Text {
+  let whole = fn(x: Text) => match Json.parse(x) { Some(j) => l([Json.encode(j), oi(Json.int(j)), b(j == Json.from(1)), Json.encode(Json.from([Some(j), None]))]), None => "no JSON" };
+  l([whole(t), whole(" [ " ++ t ++ " ,{\"a\\\"}\" : " ++ t ++ ", \"1\":[], \"__proto__\": 1234567890123456789 , \"0\":{}, \"a\\\"}\":" ++ t ++ "}]"), oi(Option.andThen(Json.parse("[7," ++ t ++ "]"), fn(j: Json) => Option.andThen(Json.at(j, 1), Json.int)))])
+}
 fn countOf(): Int { List.length(texts()) }
 /// Every case has a number, so that one that fails doesn't stop the others.
-fn edges.count(): Int { let n = countOf(); n + n * n + 9 * 14 * 14 + 5 + 12 }
+fn edges.count(): Int { let n = countOf(); n + n * n + 9 * 14 * 14 + 5 + 12 + List.length(numbers()) }
 fn edges.run(k: Int): Text {
   let n = countOf();
   let sums = n + n * n;
@@ -72,5 +78,6 @@ fn edges.run(k: Int): Text {
   else if k < sums { two(at(texts(), (k - n) / n), at(texts(), k % n)) }
   else if k < sums + 1764 { let c = k - sums; arith(ia(c / 9 / 14), ia(c / 9 % 14), c % 9) }
   else if k < sums + 1769 { shared(k - sums - 1764) }
-  else { mixed(k - sums - 1769) }
+  else if k < sums + 1781 { mixed(k - sums - 1769) }
+  else { number(at(numbers(), k - sums - 1781)) }
 }

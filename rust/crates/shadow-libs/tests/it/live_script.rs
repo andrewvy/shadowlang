@@ -8,6 +8,9 @@ use serde_json::{Value as Json, json};
 use shadow_runtime::{Value, show_value};
 use std::path::PathBuf;
 
+#[path = "live/random.rs"]
+mod random;
+
 fn runtime(file: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../shadow-runtime").join(file)
 }
@@ -79,12 +82,18 @@ fn node(js: &str) -> Option<String> {
 /// `<of>.run` of 0 up to `<of>.count()`, in both. A case may also fail.
 async fn compare(source: &str, of: &str) {
     let mut code = load(&[source]).await;
-    let (count, run) = (format!("{of}.count"), format!("{of}.run"));
-    let page = "const { page, begin } = { page: {}, begin: (count, run) => { for (let i = 0; i < count(); i++) { let said; try { said = JSON.stringify(run(i)); } catch { said = \"failed\"; } console.log(said); } } };";
-    let Some(said) = node(&script(&mut code, &count, &run, "", page).await) else { return };
+    let page = "const begin = (count, run) => { for (let i = 0; i < count(); i++) { let said; try { said = JSON.stringify(run(i)); } catch { said = \"failed\"; } console.log(said); } };";
+    let js = script(&mut code, &format!("{of}.count"), &format!("{of}.run"), "", page).await;
+    if let Some(said) = node(&js) {
+        same(&code, &format!("{of}.run"), &format!("{of}.count"), &said, source);
+    }
+}
+
+/// Whether each line that JavaScript said is what the interpreter says.
+fn same(code: &Loaded, run: &str, count: &str, said: &str, source: &str) {
     let mut off = vec![];
     for (i, js) in said.lines().enumerate() {
-        let here = match code.call(&run, vec![Value::Int(i as i64)]) {
+        let here = match code.call(run, vec![Value::Int(i as i64)]) {
             Ok(Value::Text(t)) => serde_json::to_string(&*t).unwrap(),
             Ok(other) => panic!("{}", show_value(&other)),
             Err(_) => "failed".into(),
@@ -95,9 +104,10 @@ async fn compare(source: &str, of: &str) {
             off.push(format!("case {i}\n  JavaScript:  {js}\n  interpreter: {here}"));
         }
     }
-    let Value::Int(count) = code.call(&count, vec![]).unwrap() else { panic!() };
-    assert_eq!(said.lines().count() as i64, count);
-    assert!(off.is_empty(), "{} of {count} cases differ:\n{}", off.len(), off[..off.len().min(5)].join("\n"));
+    let shown = if source.len() < 20_000 { source } else { "" };
+    let Value::Int(all) = code.call(count, vec![]).unwrap() else { panic!() };
+    assert_eq!(said.lines().count() as i64, all);
+    assert!(off.is_empty(), "{} of {all} cases differ:\n{}\n{shown}", off.len(), off[..off.len().min(5)].join("\n"));
 }
 
 /// `live/edges.shd`: thousands of small cases.
@@ -116,6 +126,10 @@ async fn small_programs_answer_the_same() {
         "fn t.run(i: Int): Text { yes([Two(i)] == [Two(1)]) ++ yes(Two(i) == One) }",
         "fn t.run(i: Int): Text { yes(Int.toText(i) ++ \"\\u{ffff}\" < \"1\\u{10000}\") }",
         "fn t.run(i: Int): Text { Text.join(Text.split(\"e\\u{301}a1e\\u{301}b2\", Int.toText(i)), \"|\") }",
+        // A Some of what could be taken for a None.
+        "fn wrap<a>(x: a): Option<a> { Some(x) }\nfn say(o: Option<Option<Unit>>): Text { match o { Some(Some(_)) => \"two\", Some(None) => \"one\", None => \"none\" } }\nfn t.run(i: Int): Text { say(match i { 0 => None, 1 => wrap(None), 2 => wrap(wrap(())), _ => Option.map(wrap(1), fn(_n: Int) => wrap(())) }) ++ yes(wrap(None) == Some(wrap(()))) }",
+        // A list that grows in place is nobody else's.
+        "fn t.run(i: Int): Text { let all = List.range(0, i); let more = List.fold(all, [9], fn(out: List<Int>, x: Int) => if x == 1 { out } else { List.append(out, x) }); let twice = List.fold(all, all, fn(out: List<Int>, x: Int) => List.append(out, List.length(all) + x)); let nested = List.fold([all, all], [], fn(out: List<List<Int>>, x: List<Int>) => List.append(out, List.map([x], fn(y: List<Int>) => List.length(List.append(y, 1))))); Json.encode(Json.from([more, twice, all, List.concat([], List.fold(nested, [], fn(o: List<Int>, x: List<Int>) => List.concat(o, x)))])) }",
         // A record as a statement, before a dot, and given back.
         "fn rec(i: Int): R { R { a: i, b: \"x\" } }\nfn t.run(i: Int): Text { let _ = R { a: 1 / i, b: \"y\" }; Int.toText(R { a: i, b: \"z\" }.a + rec(i).a) }",
         "fn t.run(i: Int): Text { let f = fn(x: Int) => R { a: x, b: \"q\" }.b; f(i) }",
@@ -130,13 +144,57 @@ async fn small_programs_answer_the_same() {
     }
 }
 
+/// Random programs, with nested Options, functions that call themselves last, and effects whose order shows. For a longer run:
+/// `LIVE_SEED=100 LIVE_COUNT=500 cargo test -p shadow-libs --test it random_programs`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn random_programs_answer_the_same() {
+    let from = |name: &str, or: u64| std::env::var(name).map_or(or, |v| v.parse().unwrap());
+    let (seed, count) = (from("LIVE_SEED", 1), from("LIVE_COUNT", 12));
+    let page = r#"let log = [];
+const Say_say = n => { log.push(n); return n; };
+const begin = (count, run) => { for (let i = 0; i < count(); i++) { let said; log = []; try { said = run(i); said = JSON.stringify(log.join(" ") + ": " + said); } catch { said = "failed"; } console.log(said); } };"#;
+    let next = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(seed));
+    let work = (0..4)
+        .map(|_| {
+            let next = next.clone();
+            // Debug builds need more stack for deep programs than a worker has.
+            std::thread::Builder::new()
+                .stack_size(64 << 20)
+                .spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                    loop {
+                        let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if at >= seed + count {
+                            return;
+                        }
+                        let source = random::Random::new(at).program();
+                        rt.block_on(async {
+                            let mut code = load(&[&source]).await;
+                            let effect = code.ns["Say"].clone();
+                            let js = script(&mut code, "j.count", "j.run", &effect, page).await;
+                            if let Some(said) = node(&js) {
+                                same(&code, "t.run", "j.count", &said, &format!("LIVE_SEED={at}\n{source}"));
+                            }
+                        });
+                    }
+                })
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    for w in work {
+        if let Err(why) = w.join() {
+            std::panic::resume_unwind(why);
+        }
+    }
+}
+
 /// The left side of an operator, and the first argument, before the second.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_happens_keeps_its_order() {
     let source = "effect Say { fn say(n: Int): Int }\nfn two(a: Int, b: Int): Int { a - b }\nfn go(): Bool / {Say} { let _ = two(Say.say(1), Say.say(2)); let _ = Say.say(3) + Say.say(4); let _ = Say.say(5) == Say.say(6); Say.say(7) > Say.say(8) && Say.say(10) >= Say.say(9) || Say.say(11) < Say.say(12) }";
     let mut code = load(&[source]).await;
     let effect = code.ns["Say"].clone();
-    let page = "const { page, begin } = { page: { say: n => { console.log(n); return n; } }, begin: go => go() };";
+    let page = "const Say_say = n => { console.log(n); return n; };\nconst begin = go => go();";
     let js = script(&mut code, "go", "go", &effect, page).await;
     if let Some(said) = node(&js) {
         assert_eq!(said.split_whitespace().collect::<Vec<_>>().join(" "), "1 2 3 4 5 6 7 8 11 12");
@@ -163,7 +221,7 @@ async fn what_does_not_run_in_the_browser_is_refused() {
     ];
     for (source, why) in cases {
         let mut code = load(&[source]).await;
-        match made(&mut code, "go", "go", "", "const { page, begin } = {};").await {
+        match made(&mut code, "go", "go", "", "const begin = 0;").await {
             Ok(js) => panic!("{source}\nbecame\n{js}"),
             Err(said) => assert!(said.contains(why), "{source}\nwas refused with: {said}"),
         }

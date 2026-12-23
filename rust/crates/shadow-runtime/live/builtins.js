@@ -5,9 +5,11 @@
 // ---------- values: a list is an Array, a record an object, and anything a type makes by name is a Tag ----------
 const Tag = class { constructor($, a) { this.$ = $; this.a = a; } };
 const tag = ($, ...a) => new Tag($, a);
-const none = tag("None");
-const some = x => tag("Some", x);
-const listOf = a => a;
+// None is null, or undefined where that is what the browser says. `Some(x)` is x itself; only what could be taken for a None,
+// or for such a box, is put in a box. A type's own names are texts, so 0 is none of them.
+const boxed = x => x instanceof Tag && x.$ === 0;
+const some = x => x == null || boxed(x) ? tag(0, x) : x;
+const un = x => boxed(x) ? x.a[0] : x;
 
 // ---------- whole numbers: numbers while they are exact, BigInt past 2^53, an error past 64 bits ----------
 const whole = b => { if (b !== BigInt.asIntN(64, b)) throw Error("Int overflow"); const n = Number(b); return Number.isSafeInteger(n) ? n : b; };
@@ -23,8 +25,9 @@ const Int_toText = String;
 // ---------- comparing ----------
 // What isn't made of values, such as an element of the page, can't be compared.
 const equal = (a, b) => {
+  if (a == null || b == null) return a == b;
   if (a === b) return true;
-  if (typeof a != "object" || typeof b != "object" || !a || !b) return false;
+  if (typeof a != "object" || typeof b != "object") return false;
   const kind = Object.getPrototypeOf(a);
   if (kind !== Object.getPrototypeOf(b)) return false;
   if (kind === Array.prototype) return a.length === b.length && a.every((x, i) => equal(x, b[i]));
@@ -68,43 +71,64 @@ const Text_startsWith = (s, part) => s.startsWith(part) && (!part || !joins.test
 const Text_trim = s => { if (!joins.test(s)) return s.trim(); const x = Text_chars(s), ink = c => c.trim(); return x.slice(x.findIndex(ink), x.findLastIndex(ink) + 1).join(""); };
 const Text_lower = s => s.toLowerCase().normalize("NFC");
 const Text_upper = s => s.toUpperCase().normalize("NFC");
-const Text_toInt = s => { s = Text_trim(s); if (!/^-?\d+$/.test(s)) return none; const b = BigInt(s); return b === BigInt.asIntN(64, b) ? some(whole(b)) : none; };
+const Text_toInt = s => { s = Text_trim(s); if (!/^-?\d+$/.test(s)) return null; const b = BigInt(s); return b === BigInt.asIntN(64, b) ? whole(b) : null; };
 
 // ---------- lists ----------
 const List_append = (xs, x) => [...xs, x];
-const List_concat = (xs, ys) => xs.concat(ys);
+const List_concat = (xs, ys) => [...xs, ...ys];
+const List_length = xs => xs.length;
+// Only for a list that nobody else has.
+const List_extend = (xs, ys) => { for (const y of ys) xs.push(y); return xs; };
 const List_contains = (xs, x) => xs.some(y => equal(x, y));
 const List_filter = (xs, keep) => xs.filter(x => keep(x));
 const List_fold = (xs, from, f) => xs.reduce((a, x) => f(a, x), from);
-const List_get = (xs, i) => i >= 0 && i < xs.length ? some(xs[i]) : none;
-const List_length = xs => xs.length;
+const List_get = (xs, i) => i >= 0 && i < xs.length ? some(xs[i]) : null;
 const List_map = (xs, f) => xs.map(x => f(x));
 const List_range = (from, to) => { const out = []; for (let i = from; i < to; i++) out.push(i); return out; };
 
 // ---------- options ----------
-const Option_andThen = (o, f) => o === none ? o : f(o.a[0]);
-const Option_isSome = o => o !== none;
-const Option_map = (o, f) => o === none ? o : some(f(o.a[0]));
-const Option_withDefault = (o, other) => o === none ? other : o.a[0];
+const Option_andThen = (o, f) => o == null ? o : f(un(o));
+const Option_isSome = o => o != null;
+const Option_map = (o, f) => o == null ? o : some(f(un(o)));
+const Option_withDefault = (o, other) => o == null ? other : un(o);
 
 // ---------- JSON ----------
 const isObject = j => typeof j == "object" && j !== null && !Array.isArray(j);
-const Json_parse = t => { try { return some(JSON.parse(t)); } catch { return none; } };
-const Json_encode = j => JSON.stringify(j);
-const Json_get = (j, key) => isObject(j) && Object.hasOwn(j, key) ? some(j[key]) : none;
-const Json_at = (j, i) => Array.isArray(j) ? List_get(j, i) : none;
+// Whole numbers past 2^53 stay exact, in what is read and in what is written, and one too large for any number is no JSON.
+// JavaScript's own JSON would lose digits, and make it infinite.
+const exact = x => { const b = BigInt(x); return Number.isSafeInteger(Number(b)) || b !== BigInt.asIntN(64, b) && b !== BigInt.asUintN(64, b) ? Number(x) : b; };
+const reread = t => {
+  const ts = t.match(/"(?:[^"\\]|\\.)*"|[-\w.+]+|[^\s,:]/g);
+  let i = 0;
+  const next = () => {
+    const x = ts[i++], out = [];
+    if (x === "[") { while (ts[i] !== "]") out.push(next()); i++; return out; }
+    if (x === "{") { while (ts[i] !== "}") out.push([next(), next()]); i++; return Object.fromEntries(out); }
+    const j = /^-?\d+$/.test(x) ? exact(x) : JSON.parse(x);
+    if (j === 1 / 0 || j === -1 / 0) throw j;
+    return j;
+  };
+  return next();
+};
+const Json_parse = t => { try { const j = JSON.parse(t); return some(/\d{16}|[eE]\+?\d{3}/.test(t) ? reread(t) : j); } catch { return null; } };
+const Json_encode = j => {
+  try { return JSON.stringify(j); } catch { }
+  return typeof j == "bigint" ? String(j) : Array.isArray(j) ? "[" + j.map(Json_encode).join() + "]" : "{" + Object.entries(j).map(([k, x]) => JSON.stringify(k) + ":" + Json_encode(x)).join() + "}";
+};
+const Json_get = (j, key) => isObject(j) && Object.hasOwn(j, key) ? some(j[key]) : null;
+const Json_at = (j, i) => Array.isArray(j) ? List_get(j, i) : null;
 const Json_keys = j => isObject(j) ? Object.keys(j) : [];
-const Json_list = j => Array.isArray(j) ? some(j) : none;
-const Json_text = j => typeof j == "string" ? some(j) : none;
-const Json_int = j => Number.isSafeInteger(j) ? some(j) : none;
-const Json_bool = j => typeof j == "boolean" ? some(j) : none;
+const Json_list = j => Array.isArray(j) ? j : null;
+const Json_text = j => typeof j == "string" ? j : null;
+const Json_int = j => Number.isSafeInteger(j) || typeof j == "bigint" && j === BigInt.asIntN(64, j) ? j : null;
+const Json_bool = j => typeof j == "boolean" ? j : null;
 const Json_isNull = j => j === null;
 const Json_object = (keys, values) => Object.fromEntries(keys.map((k, i) => [k, values[i]]));
 // `()` and None are null; what a type makes by any other name isn't used, and refused.
 const Json_from = x => {
-  if (x === undefined || x === none) return null;
+  if (x == null) return null;
   if (Array.isArray(x)) return x.map(Json_from);
-  if (typeof x != "object" || x === null) return x;
-  if (x instanceof Tag) { if (x.$ === "Some") return Json_from(x.a[0]); throw Error("not JSON"); }
+  if (typeof x != "object") return x;
+  if (x instanceof Tag) { if (boxed(x)) return Json_from(un(x)); throw Error("not JSON"); }
   return Object.fromEntries(Object.entries(x).map(([k, y]) => [k, Json_from(y)]));
 };

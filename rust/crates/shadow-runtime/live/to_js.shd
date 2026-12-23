@@ -1,5 +1,9 @@
 // Checked Shadowlang to JavaScript. What comes in is the core the checker made, as JSON: names are resolved and types hold.
 // What this doesn't know, it refuses by name: a kind of expression, a field of one, a built-in, an effect.
+//
+// The result is meant to be small and quick, so what the types say is used. `Some(x)` is `x` itself, where `x` can't be taken
+// for a None; what operators of JavaScript answer rightly is written with them; a function that is used once, or that is
+// as short as a call to it, is written where it is used.
 
 /// A definition: its hash, and its checked core as JSON.
 type Def = { hash: Text, core: Text }
@@ -7,10 +11,15 @@ type Def = { hash: Text, core: Text }
 /// All that goes in. `builtins` and `page` are the parts written by hand; `effect` is the hash of the effect that `page` answers.
 type Program = { defs: List<Def>, start: Text, next: Text, effect: Text, builtins: Text, page: Text }
 
-/// Where an expression is. `names` holds what each binder is called, the innermost last, with its type where that is written;
-/// `level` counts the names in use, `me` is the function, and `loop` its parameters where calling itself is going round again.
-type Scope = { names: List<Local>, level: Int, me: Text, loop: List<Text>, known: Map<Text, Text> }
-type Local = { js: Text, is: Text }
+/// What is known of the whole program: the functions and types that it reaches, how each symbol is written, and the functions
+/// that are used once. `page` is the name of `effect`.
+type World = { fns: Map<Text, Json>, types: Map<Text, Json>, known: Map<Text, Text>, once: List<Text>, effect: Text, page: Text }
+
+/// Where an expression is. `names` holds what each binder is called, the innermost last, with its type;
+/// `does` where what stands for it is more than a name, and is written once; `level` counts the names that this function
+/// has given, `held` are those from around it that it reads, `me` is the function, and `loop` its parameters where calling itself is going round again.
+type Scope = { names: List<Local>, level: Int, held: List<Text>, me: Text, loop: List<Text>, grows: Text, world: World }
+type Local = { js: Text, is: Json, does: Bool }
 
 // ---------- reading the core ----------
 
@@ -32,8 +41,9 @@ fn plain(name: Text): Text / {Fail<Text>} {
   if std.Text.isOnly(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") && name != "" && !std.Text.isDigits(Text.substring(name, 0, 1)) { name } else { Fail.fail(name ++ " can't be a name in the browser") }
 }
 
-/// A text as JavaScript, which is also inside a page: `<` could end the script.
-fn quoted(t: Text): Text { std.Text.replace(Json.encode(t), "<", "\\u003c") }
+/// A text as JavaScript, which is also inside a page: `<` could end the script. An `@` stands around a number until all have
+/// names, and a `;` before a `}` is left out of the script.
+fn quoted(t: Text): Text { std.Text.replace(std.Text.replace(std.Text.replace(Json.encode(t), "<", "\\u003c"), "@", "\\u0040"), ";}", ";\\u007d") }
 
 /// Definitions that call each other share a hash and count: `#hash.0`, `#hash.1`.
 fn beside(me: Text, i: Int): Text { Option.withDefault(std.List.first(Text.split(me, ".")), me) ++ "." ++ Int.toText(i) }
@@ -63,16 +73,221 @@ fn local(i: Int): Text / {Fail<Text>} {
   if i < 26 { letter(all, i) } else if i < 286 { letter(all, (i - 26) / 10) ++ Int.toText((i - 26) % 10) } else { Fail.fail("a function binds too much") }
 }
 
-fn locals(s: Scope, n: Int): List<Text> / {Fail<Text>} { List.map(List.range(s.level, s.level + n), local) }
-
-/// The type of a parameter, where it is one with a name and nothing between `<` and `>`.
-fn typeOf(p: Json): Text {
-  match Json.get(p, "t") { Some(t) => if List.length(Json.keys(t)) == 2 { Option.withDefault(Option.andThen(Json.get(t, "h"), Json.text), "") } else { "" }, None => "" }
+/// The next `n` names. Those from around a function that it doesn't read are free again: short scripts repeat themselves.
+fn locals(s: Scope, n: Int): List<Text> / {Fail<Text>} {
+  let all = List.map(List.range(0, s.level + n + List.length(s.held)), local);
+  std.List.take(std.List.drop(List.filter(all, fn(l: Text) => !List.contains(s.held, l)), s.level), n)
 }
+
+fn next(s: Scope): Text / {Fail<Text>} { Text.join(locals(s, 1), "") }
+
+/// What a function reads from around it, as names: `binders` of what `e` reads are its own.
+fn around(e: Json, binders: Int, s: Scope): List<Text> {
+  let n = List.length(s.names);
+  let read = std.List.filterMap(std.List.indexed(s.names), fn(p: std.Pair<Int, Local>) => if p.second.js != "" && uses(e, binders + n - 1 - p.first) > 0 { Some(p.second.js) } else { None });
+  std.List.unique(std.List.flatMap(read, words))
+}
+
+/// The words of some JavaScript.
+fn words(js: Text): List<Text> { List.filter(Text.split(Text.join(List.map(Text.chars(js), fn(c: Text) => if wordy(c) { c } else { " " }), ""), " "), fn(w: Text) => w != "") }
 
 fn inside(s: Scope, names: List<Local>, taken: Int): Scope { Scope { names: List.concat(s.names, names), level: s.level + taken, ..s } }
 
-fn named(s: Scope, symbol: Text): Text / {Fail<Text>} { match std.Map.get(s.known, symbol) { Some(js) => js, None => Fail.fail(symbol ++ " does not run in the browser") } }
+/// A built-in, by the name that Shadowlang has for it or that builtins.js has.
+fn named(s: Scope, name: Text): Text / {Fail<Text>} { match std.Map.get(s.world.known, infix(name)) { Some(js) => js, None => Fail.fail(name ++ " does not run in the browser") } }
+
+// ---------- types ----------
+// `null` where a type isn't known. What is written then works for every type.
+
+fn unknown(): Json { Json.from(None) }
+
+fn simply(t: Text): Json { Json.object(["t"], [Json.from(t)]) }
+
+fn of(t: Text, a: Json): Json { Json.object(["t", "a"], [Json.from(t), a]) }
+
+fn head(t: Json): Text { match Json.get(t, "t") { Some(x) => Option.withDefault(Json.text(x), ""), None => "" } }
+
+fn within(t: Json): Json { Option.withDefault(Json.get(t, "a"), unknown()) }
+
+fn hashOf(t: Json): Text { Option.withDefault(Option.andThen(Json.get(t, "h"), Json.text), "") }
+
+/// What two types of the same value say together.
+fn join(a: Json, b: Json): Json {
+  if head(a) == "" { b } else if List.contains(["Option", "List"], head(a)) && head(a) == head(b) { of(head(a), join(within(a), within(b))) } else { a }
+}
+
+/// Values of these types compare rightly with JavaScript's `==`.
+fn alike(t: Json): Bool { List.contains(["Text", "Int", "Bool"], head(t)) }
+
+/// A value of this type is never null, undefined or a Box: a Some of it is the value itself.
+fn solid(t: Json): Bool { List.contains(["Text", "Int", "Bool", "List", "named", "fn"], head(t)) }
+
+type Bound = { i: Int, to: Json }
+
+/// What the parameters of a type have to be, for `t` to be `is`.
+fn unify(t: Json, is: Json, found: List<Bound>): List<Bound> {
+  match head(t) {
+    "param" => match Option.andThen(Json.get(t, "i"), Json.int) { Some(i) => if head(is) == "" { found } else { List.append(found, Bound { i, to: is }) }, None => found },
+    "Option" => unify(within(t), within(is), found),
+    "List" => unify(within(t), within(is), found),
+    "named" => List.fold(std.List.zip(items(t, "args"), items(is, "args")), found, fn(b: List<Bound>, p: std.Pair<Json, Json>) => unify(p.first, p.second, b)),
+    "fn" => unify(ret(t), ret(is), List.fold(std.List.zip(items(t, "params"), items(is, "params")), found, fn(b: List<Bound>, p: std.Pair<Json, Json>) => unify(p.first, p.second, b))),
+    _ => found,
+  }
+}
+
+fn ret(t: Json): Json { Option.withDefault(Json.get(t, "ret"), unknown()) }
+
+/// `t` with its parameters filled in, and `me` for the type it is inside of.
+fn filled(t: Json, with: List<Bound>, me: Json): Json {
+  match head(t) {
+    "param" => match Option.andThen(Json.get(t, "i"), Json.int) { Some(i) => List.fold(with, unknown(), fn(a: Json, b: Bound) => if b.i == i { join(a, b.to) } else { a }), None => unknown() },
+    "self" => me,
+    "Option" => of("Option", filled(within(t), with, me)),
+    "List" => of("List", filled(within(t), with, me)),
+    "named" => if items(t, "args") == [] { t } else { Json.object(["t", "h", "args"], [Json.from("named"), Json.from(hashOf(t)), Json.from(List.map(items(t, "args"), fn(a: Json) => filled(a, with, me)))]) },
+    "fn" => Json.object(["t", "params", "ret"], [Json.from("fn"), Json.from(List.map(items(t, "params"), fn(a: Json) => filled(a, with, me))), filled(ret(t), with, me)]),
+    _ => t,
+  }
+}
+
+/// The arguments of a named type, as what its parameters are.
+fn given(t: Json): List<Bound> { List.map(std.List.indexed(items(t, "args")), fn(p: std.Pair<Int, Json>) => Bound { i: p.first, to: p.second }) }
+
+/// The type at `name` in a list of `[name, type]`.
+fn entryOf(l: List<Json>, name: Text): Json { Option.withDefault(Option.andThen(std.List.find(l, fn(x: Json) => Option.andThen(Json.at(x, 0), Json.text) == Some(name)), fn(x: Json) => Json.at(x, 1)), unknown()) }
+
+fn declared(w: World, t: Json): Json { Option.withDefault(std.Map.get(w.types, hashOf(t)), unknown()) }
+
+fn fieldType(w: World, t: Json, name: Text): Json { if head(t) == "named" { filled(entryOf(items(declared(w, t), "record"), name), given(t), t) } else { unknown() } }
+
+/// Whether a pattern's constructor is one of Option, which is written unlike other types.
+fn optional(t: Json, ctor: Text): Bool { head(t) == "Option" || head(t) == "" && (ctor == "Some" || ctor == "None") }
+
+/// What a pattern's constructor holds, where the value is a `t`.
+fn heldBy(w: World, t: Json, ctor: Text): List<Json> {
+  if optional(t, ctor) { if ctor == "Some" { [within(t)] } else { [] } }
+  else { List.map(Option.withDefault(Json.list(entryOf(items(declared(w, t), "variants"), ctor)), []), fn(a: Json) => filled(a, given(t), t)) }
+}
+
+fn typesOf(es: List<Json>, s: Scope): List<Json> { List.map(es, fn(e: Json) => typeOf(e, s)) }
+
+fn joined(ts: List<Json>): Json { List.fold(ts, unknown(), join) }
+
+fn typeOf(e: Json, s: Scope): Json {
+  let at = fn(key: Text) => Option.withDefault(Json.get(e, key), unknown());
+  match kind(e) {
+    "lit" => { let v = at("v"); simply(if Option.isSome(Json.text(v)) { "Text" } else if Option.isSome(Json.int(v)) { "Int" } else if Option.isSome(Json.bool(v)) { "Bool" } else if Json.isNull(v) { "Unit" } else { "" }) },
+    "local" => match localAt(e, s) { Some(l) => l.is, None => unknown() },
+    "let" => typeOf(at("body"), inside(s, [Local { js: "", is: join(typeOf(at("value"), s), at("t")), does: false }], 0)),
+    "if" => join(typeOf(at("t"), s), typeOf(at("e"), s)),
+    "match" => { let on = typeOf(at("scrut"), s); joined(List.map(items(e, "cases"), fn(c: Json) => match Json.get(c, "body") { Some(b) => typeOf(b, inside(s, List.map(bound(Option.withDefault(Json.get(c, "pat"), unknown()), on, s.world), fn(t: Json) => Local { js: "", is: t, does: false }), 0)), None => unknown() })) },
+    "record" => { let h = Option.withDefault(Json.text(at("type")), ""); recordType(h, items(e, "fields"), s) },
+    "field" => fieldType(s.world, typeOf(at("e"), s), Option.withDefault(Json.text(at("name")), "")),
+    "ctor" => if Json.text(at("type")) == Some("Option") { of("Option", joined(typesOf(items(e, "args"), s))) } else { Json.object(["t", "h"], [Json.from("named"), at("type")]) },
+    "list" => of("List", joined(typesOf(items(e, "items"), s))),
+    "lam" => Json.object(["t", "params", "ret"], [Json.from("fn"), Json.from(List.map(items(e, "params"), paramType)), typeOf(at("body"), inside(s, List.map(items(e, "params"), fn(p: Json) => Local { js: "", is: paramType(p), does: false }), 0))]),
+    "ref" => sigOf(s.world, hashOf(e)),
+    "builtin" => Json.object(["t", "ret"], [Json.from("fn"), answers(Option.withDefault(Json.text(at("name")), ""), [], s)]),
+    "cref" => match Option.andThen(Json.get(e, "i"), Json.int) { Some(i) => sigOf(s.world, beside(s.me, i)), None => unknown() },
+    "op" => entryOf(items(Option.withDefault(std.Map.get(s.world.types, Option.withDefault(Json.text(at("eff")), "")), unknown()), "record"), Option.withDefault(Json.text(at("op")), "")),
+    "call" => {
+      let f = at("f");
+      let args = items(e, "args");
+      if kind(f) == "builtin" { answers(Option.withDefault(Option.andThen(Json.get(f, "name"), Json.text), ""), args, s) } else {
+        let t = typeOf(f, s);
+        filled(ret(t), List.fold(std.List.zip(items(t, "params"), typesOf(args, s)), [], fn(b: List<Bound>, p: std.Pair<Json, Json>) => unify(p.first, p.second, b)), unknown())
+      }
+    },
+    _ => unknown(),
+  }
+}
+
+fn paramType(p: Json): Json { Option.withDefault(Json.get(p, "t"), unknown()) }
+
+fn sigOf(w: World, hash: Text): Json { Option.withDefault(Option.andThen(std.Map.get(w.fns, hash), fn(c: Json) => Json.get(c, "sig")), unknown()) }
+
+fn recordType(h: Text, fields: List<Json>, s: Scope): Json {
+  let t = Json.object(["t", "h"], [Json.from("named"), Json.from(h)]);
+  let d = declared(s.world, t);
+  let n = List.length(items(d, "params"));
+  if n == 0 { t } else {
+    let with = List.fold(fields, [], fn(b: List<Bound>, f: Json) => unify(entryOf(items(d, "record"), Option.withDefault(Option.andThen(Json.at(f, 0), Json.text), "")), typeOf(Option.withDefault(Json.at(f, 1), unknown()), s), b));
+    Json.object(["t", "h", "args"], [Json.from("named"), Json.from(h), Json.from(List.map(List.range(0, n), fn(i: Int) => filled(Json.object(["t", "i"], [Json.from("param"), Json.from(i)]), with, t)))])
+  }
+}
+
+/// What a built-in answers.
+fn answers(name: Text, args: List<Json>, s: Scope): Json {
+  let arg = fn(i: Int) => match List.get(args, i) { Some(a) => typeOf(a, s), None => unknown() };
+  let text = simply("Text");
+  let json = simply("Json");
+  match name {
+    "List.get" => of("Option", within(arg(0))),
+    "List.append" => join(arg(0), of("List", arg(1))),
+    "List.concat" => join(arg(0), arg(1)),
+    "List.filter" => arg(0),
+    "List.map" => of("List", ret(arg(1))),
+    "List.fold" => join(arg(1), ret(arg(2))),
+    "List.range" => of("List", simply("Int")),
+    "Option.withDefault" => join(within(arg(0)), arg(1)),
+    "Option.map" => of("Option", ret(arg(1))),
+    "Option.andThen" => ret(arg(1)),
+    "Text.split" => of("List", text),
+    "Text.chars" => of("List", text),
+    "Text.toInt" => of("Option", simply("Int")),
+    "Json.text" => of("Option", text),
+    "Json.int" => of("Option", simply("Int")),
+    "Json.bool" => of("Option", simply("Bool")),
+    "Json.list" => of("Option", of("List", json)),
+    "Json.parse" => of("Option", json),
+    "Json.get" => of("Option", json),
+    "Json.at" => of("Option", json),
+    "Json.keys" => of("List", text),
+    "Json.from" => json,
+    "Json.object" => json,
+    "Json.encode" => text,
+    "++" => text,
+    _ => if List.contains(["==", "!=", "<", ">", "<=", ">=", "&&", "||", "!", "List.contains", "Option.isSome", "Json.isNull", "Text.contains", "Text.startsWith"], name) { simply("Bool") }
+      else if List.contains(["+", "-", "*", "/", "%", "neg", "List.length", "Text.length"], name) { simply("Int") }
+      else if List.contains(["Text.join", "Text.substring", "Text.trim", "Text.lower", "Text.upper", "Int.toText"], name) { text } else { unknown() },
+  }
+}
+
+/// The types of the names that a pattern gives, in order.
+fn bound(p: Json, t: Json, w: World): List<Json> {
+  match Option.withDefault(Option.andThen(Json.get(p, "p"), Json.text), "") {
+    "bind" => [t],
+    "ctor" => {
+      let held = heldBy(w, t, Option.withDefault(Option.andThen(Json.get(p, "ctor"), Json.text), ""));
+      std.List.flatMap(std.List.indexed(items(p, "args")), fn(x: std.Pair<Int, Json>) => bound(x.second, Option.withDefault(List.get(held, x.first), unknown()), w))
+    },
+    _ => [],
+  }
+}
+
+/// How often the name `i` binders out is read.
+fn uses(e: Json, i: Int): Int {
+  let more = fn(key: Text, by: Int) => match Json.get(e, key) { Some(x) => uses(x, i + by), None => 0 };
+  match kind(e) {
+    "local" => if Option.andThen(Json.get(e, "i"), Json.int) == Some(i) { 1 } else { 0 },
+    "let" => more("value", 0) + more("body", 1),
+    "lam" => more("body", List.length(items(e, "params"))),
+    "match" => more("scrut", 0) + List.fold(items(e, "cases"), 0, fn(n: Int, c: Json) => n + (match Json.get(c, "body") { Some(b) => uses(b, i + names(Option.withDefault(Json.get(c, "pat"), unknown()))), None => 0 })),
+    _ => match Json.list(e) { Some(xs) => List.fold(xs, 0, fn(n: Int, x: Json) => n + uses(x, i)), None => List.fold(Json.keys(e), 0, fn(n: Int, k: Text) => n + (match Json.get(e, k) { Some(x) => uses(x, i), None => 0 })) },
+  }
+}
+
+fn backwards<a>(xs: List<a>): List<a> { List.fold(xs, [], fn(out: List<a>, x: a) => List.concat([x], out)) }
+
+/// How many names a pattern gives.
+fn names(p: Json): Int { if Option.andThen(Json.get(p, "p"), Json.text) == Some("bind") { 1 } else { List.fold(items(p, "args"), 0, fn(n: Int, a: Json) => n + names(a)) } }
+
+/// How many expressions there are in `e`.
+fn weight(e: Json): Int {
+  let own = if kind(e) == "" { 0 } else { 1 };
+  match Json.list(e) { Some(xs) => List.fold(xs, 0, fn(n: Int, x: Json) => n + weight(x)), None => List.fold(Json.keys(e), own, fn(n: Int, k: Text) => n + (match Json.get(e, k) { Some(x) => weight(x), None => 0 })) }
+}
 
 // ---------- expressions ----------
 
@@ -83,110 +298,219 @@ fn literal(v: Json): Text / {Fail<Text>} {
       Some(b) => if b { "true" } else { "false" },
       None => match Json.int(v) {
         // Past 2^53 a number loses its last digits, so it is a BigInt; the built-ins take both.
-        Some(n) => { let js = if std.Int.abs(n) <= 9007199254740991 { Int.toText(n) } else { Int.toText(n) ++ "n" }; if n < 0 { "(" ++ js ++ ")" } else { js } },
+        Some(n) => { if std.Int.abs(n) <= 9007199254740991 { Int.toText(n) } else { Int.toText(n) ++ "n" } },
         None => if Json.isNull(v) { "void 0" } else { Fail.fail("no such literal: " ++ Json.encode(v)) },
       },
     },
   }
 }
 
-/// A literal that `==` compares rightly: both sides have the same type, and a number equals the same BigInt.
-fn simple(e: Json): Bool { kind(e) == "lit" && match Json.get(e, "v") { Some(v) => !Json.isNull(v), None => false } }
-
-fn number(e: Json): Bool { kind(e) == "lit" && match Json.get(e, "v") { Some(v) => Option.isSome(Json.int(v)), None => false } }
-
 fn nothing(e: Json): Bool { kind(e) == "lit" && match Json.get(e, "v") { Some(v) => Json.isNull(v), None => false } }
 
 /// Only the comparisons that every program has: a type's own `Eq` would have to be called.
-fn builtin(e: Json, s: Scope): Text / {Fail<Text>} {
+fn builtin(e: Json): Text / {Fail<Text>} {
   only(e, ["k", "name", "d"]);
   List.map(items(e, "d"), fn(d: Json) => {
     let of = match Json.get(d, "ty") { Some(t) => Json.encode(t), None => "" };
     if kind(d) == "derive" && List.contains(["{\"t\":\"Text\"}", "{\"t\":\"Int\"}", "{\"t\":\"Bool\"}"], of) { () } else { Fail.fail("comparing by " ++ Json.encode(d) ++ " does not run in the browser") }
   });
-  named(s, "b " ++ word(e, "name"))
+  word(e, "name")
 }
 
-/// JavaScript, and whether it holds together beside an operator or before a call.
-type Js = { js: Text, tight: Bool }
+/// JavaScript, and how tight it holds together: 0 between commas, 1 `??`, 2 `||`, 3 `&&`, 4 `==`, 5 `<`, 6 `+`, 7 `!`, 8 all the rest.
+type Js = { js: Text, holds: Int }
 
-fn tight(js: Text): Js { Js { js, tight: true } }
+fn whole(js: Text): Js { Js { js, holds: 8 } }
 
-fn loose(js: Text): Js { Js { js, tight: false } }
-
-/// An expression that stands beside an operator or before a call.
-fn expr(e: Json, s: Scope): Text / {Fail<Text>} { let x = made(e, s); if x.tight { x.js } else { "(" ++ x.js ++ ")" } }
+/// An expression that has to hold together as tight as `holds`.
+fn expr(e: Json, s: Scope, holds: Int): Text / {Fail<Text>} { let x = made(e, s); if x.holds >= holds { x.js } else { "(" ++ x.js ++ ")" } }
 
 /// An expression that stands between commas, or is given back.
 fn open(e: Json, s: Scope): Text / {Fail<Text>} { made(e, s).js }
 
 fn all(es: List<Json>, s: Scope): Text / {Fail<Text>} { Text.join(List.map(es, fn(e: Json) => open(e, s)), ",") }
 
+/// At the start of a statement or a function's body, a `{` would begin a block.
+fn first(js: Text): Text { if Text.startsWith(js, "{") { "(" ++ js ++ ")" } else { js } }
+
 fn made(e: Json, outer: Scope): Js / {Fail<Text>} {
   let s = Scope { loop: [], ..outer };
   match kind(e) {
-    "lit" => { only(e, ["k", "v", "raw"]); tight(literal(get(e, "v"))) },
-    "local" => { only(e, ["k", "i"]); tight(variable(e, s).js) },
-    "ref" => { only(e, ["k", "h"]); tight(named(s, "f " ++ word(e, "h"))) },
-    "cref" => { only(e, ["k", "i"]); tight(named(s, "f " ++ Option.withDefault(called(e, s.me), ""))) },
-    "builtin" => tight(builtin(e, s)),
-    "op" => { only(e, ["k", "eff", "op"]); tight(named(s, "o " ++ word(e, "eff") ++ " " ++ word(e, "op"))) },
+    "lit" => { only(e, ["k", "v", "raw"]); let js = literal(get(e, "v")); Js { js, holds: if Text.startsWith(js, "-") || js == "void 0" { 7 } else { 8 } } },
+    "local" => { only(e, ["k", "i"]); whole(variable(e, s).js) },
+    "ref" => { only(e, ["k", "h"]); whole(mark(s.world, "f " ++ word(e, "h"))) },
+    "cref" => { only(e, ["k", "i"]); whole(mark(s.world, "f " ++ Option.withDefault(called(e, s.me), ""))) },
+    "builtin" => whole(named(s, builtin(e))),
+    "op" => { only(e, ["k", "eff", "op"]); if word(e, "eff") == s.world.effect { whole(named(s, s.world.page ++ "." ++ word(e, "op"))) } else { Fail.fail(word(e, "op") ++ " does not run in the browser") } },
     "call" => { only(e, ["k", "f", "args", "pipe"]); call(get(e, "f"), items(e, "args"), s) },
-    "lam" => { only(e, ["k", "params", "body"]); loose(lambda(e, outer)) },
-    "let" => tight("(()=>{" ++ ret(e, s) ++ "})()"),
-    "match" => tight("(()=>{" ++ ret(e, s) ++ "})()"),
-    "if" => { only(e, ["k", "c", "t", "e"]); loose(expr(get(e, "c"), s) ++ "?" ++ open(get(e, "t"), s) ++ ":" ++ open(get(e, "e"), s)) },
-    "record" => { only(e, ["k", "type", "fields", "short"]); loose(record(e, s)) },
-    "field" => { only(e, ["k", "e", "name"]); tight(expr(get(e, "e"), s) ++ "." ++ plain(word(e, "name"))) },
-    "ctor" => { only(e, ["k", "type", "ctor", "args", "fn"]); tight(constructed(word(e, "ctor"), items(e, "args"), Option.isSome(Json.get(e, "fn")), s)) },
-    "list" => { only(e, ["k", "items"]); tight(named(s, "b listOf") ++ "([" ++ all(items(e, "items"), s) ++ "])") },
+    "lam" => { only(e, ["k", "params", "body"]); Js { js: lambda(e, outer), holds: 0 } },
+    "let" => later(e, s),
+    "match" => if flat(e, s) { chosen(e, s) } else { later(e, s) },
+    "if" => {
+      only(e, ["k", "c", "t", "e"]);
+      either(made(get(e, "c"), s), made(get(e, "t"), s), made(get(e, "e"), s))
+    },
+    "record" => { only(e, ["k", "type", "fields", "short"]); whole(record(e, s)) },
+    "field" => { only(e, ["k", "e", "name"]); whole(expr(get(e, "e"), s, 8) ++ "." ++ plain(word(e, "name"))) },
+    "ctor" => { only(e, ["k", "type", "ctor", "args", "fn"]); constructed(e, s) },
+    "list" => { only(e, ["k", "items"]); whole("[" ++ all(items(e, "items"), s) ++ "]") },
     other => Fail.fail(other ++ " does not run in the browser"),
   }
 }
 
+/// What takes statements, as an expression.
+fn later(e: Json, s: Scope): Js / {Fail<Text>} { whole("(()=>{" ++ give(e, s) ++ "})()") }
+
+fn tightened(x: Js, holds: Int): Text { if x.holds >= holds { x.js } else { "(" ++ x.js ++ ")" } }
+
+/// `c ? a : b`, or shorter where one of them says yes or no itself.
+fn either(c: Js, a: Js, b: Js): Js {
+  if b.js == "false" { Js { js: tightened(c, 3) ++ "&&" ++ tightened(a, 3), holds: 3 } }
+  else if a.js == "true" { Js { js: tightened(c, 2) ++ "||" ++ tightened(b, 2), holds: 2 } }
+  else if a.js == "false" && b.js == "true" { flipped(c) }
+  else { Js { js: tightened(c, 1) ++ "?" ++ a.js ++ ":" ++ b.js, holds: 0 } }
+}
+
+fn flipped(x: Js): Js {
+  if x.holds == 4 { let ps = Text.split(x.js, "!="); let qs = Text.split(x.js, "=="); if List.length(ps) == 2 && List.length(qs) == 1 && !Text.contains(x.js, "\"") { Js { js: Text.join(ps, "=="), holds: 4 } } else if List.length(qs) == 2 && List.length(ps) == 1 && !Text.contains(x.js, "\"") { Js { js: Text.join(qs, "!="), holds: 4 } } else { Js { js: "!(" ++ x.js ++ ")", holds: 7 } } }
+  else { Js { js: "!" ++ tightened(x, 7), holds: 7 } }
+}
+
+fn localAt(e: Json, s: Scope): Option<Local> { Option.andThen(Option.andThen(Json.get(e, "i"), Json.int), fn(i: Int) => List.get(s.names, List.length(s.names) - 1 - i)) }
+
 fn variable(e: Json, s: Scope): Local / {Fail<Text>} {
-  match Option.andThen(Json.int(get(e, "i")), fn(i: Int) => List.get(s.names, List.length(s.names) - 1 - i)) {
+  match localAt(e, s) {
     Some(l) => if l.js == "" { Fail.fail("something reads what has no name") } else { l },
     None => Fail.fail("no such local"),
   }
 }
 
+/// ASCII, so nothing before it in a text joins with it.
+fn separate(e: Json): Bool { match Option.andThen(Json.get(e, "v"), Json.text) { Some(t) => kind(e) == "lit" && std.Text.isOnly(t, " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz\{|}~\n"), None => false } }
+
+/// Reading it does nothing else and can't fail, now or later.
+fn calm(e: Json, s: Scope): Bool {
+  match kind(e) { "lit" => true, "local" => match localAt(e, s) { Some(l) => !l.does, None => false }, "ref" => true, "field" => match Json.get(e, "e") { Some(x) => calm(x, s), None => false }, "list" => items(e, "items") == [], "ctor" => items(e, "args") == [], _ => false }
+}
+
+fn isFn(e: Json): Bool { kind(e) == "lam" || kind(e) == "ref" }
+
+/// Whether `e` gives back the list that the name `i` binders out has, with more at its end or as it is, and reads it nowhere
+/// else. Then nobody else has that list, and it can grow where it is: a copy for each new item would take far longer.
+fn growing(e: Json, i: Int): Bool {
+  let at = fn(key: Text) => Option.withDefault(Json.get(e, key), unknown());
+  let is = fn(x: Json) => kind(x) == "local" && Option.andThen(Json.get(x, "i"), Json.int) == Some(i);
+  match kind(e) {
+    "local" => is(e),
+    "call" => { let args = items(e, "args"); let more = Option.withDefault(List.get(args, 1), unknown());
+      kind(at("f")) == "builtin" && List.contains(["List.append", "List.concat"], Option.withDefault(Option.andThen(Json.get(at("f"), "name"), Json.text), "")) && std.List.any(std.List.take(args, 1), is) && uses(more, i) == 0 },
+    "let" => uses(at("value"), i) == 0 && growing(at("body"), i + 1),
+    "if" => uses(at("c"), i) == 0 && growing(at("t"), i) && growing(at("e"), i),
+    "match" => uses(at("scrut"), i) == 0 && std.List.all(items(e, "cases"), fn(c: Json) => growing(Option.withDefault(Json.get(c, "body"), unknown()), i + names(Option.withDefault(Json.get(c, "pat"), unknown())))),
+    _ => false,
+  }
+}
+
+fn grown(e: Json, s: Scope): Bool { kind(e) == "local" && match localAt(e, s) { Some(l) => l.js == s.grows, None => false } }
+
+/// A call of a built-in that JavaScript has a sign or a method for.
+fn direct(name: Text, args: List<Json>, s: Scope): Option<Js> / {Fail<Text>} {
+  let x = Option.withDefault(List.get(args, 0), unknown());
+  let y = Option.withDefault(List.get(args, 1), unknown());
+  let sign = fn(js: Text, holds: Int) => Some(Js { js: expr(x, s, holds) ++ js ++ expr(y, s, holds + 1), holds });
+  let same = fn(js: Text) => {
+    let t = join(typeOf(x, s), typeOf(y, s));
+    let none = fn(e: Json) => kind(e) == "ctor" && items(e, "args") == [] && Option.andThen(Json.get(e, "ctor"), Json.text) == Some("None");
+    if none(y) { Some(Js { js: expr(x, s, 4) ++ js ++ "null", holds: 4 }) }
+    else if alike(t) || head(t) == "Option" && alike(within(t)) { sign(js, 4) }
+    else if kind(y) == "list" && items(y, "items") == [] { Some(Js { js: expr(x, s, 8) ++ ".length" ++ js ++ "0", holds: 4 }) }
+    else { None }
+  };
+  match name {
+    "&&" => Some(Js { js: expr(x, s, 3) ++ "&&" ++ expr(y, s, 3), holds: 3 }),
+    "||" => Some(Js { js: expr(x, s, 2) ++ "||" ++ expr(y, s, 2), holds: 2 }),
+    "!" => Some(flipped(made(x, s))),
+    "==" => same("=="),
+    "!=" => match same("!=") { Some(js) => Some(js), None => Some(Js { js: "!" ++ named(s, "==") ++ "(" ++ all(args, s) ++ ")", holds: 7 }) },
+    "neg" => match Option.andThen(Json.get(x, "v"), Json.int) { Some(n) => if n > 0 { Some(Js { js: literal(Json.from(0 - n)), holds: 7 }) } else { None }, None => None },
+    "++" => if separate(y) { sign("+", 6) } else { None },
+    "List.length" => Some(whole(expr(x, s, 8) ++ ".length")),
+    "List.append" => if grown(x, s) { Some(whole("(" ++ open(x, s) ++ ".push(" ++ open(y, s) ++ ")," ++ open(x, s) ++ ")")) } else { Some(whole("[..." ++ open(x, s) ++ "," ++ open(y, s) ++ "]")) },
+    "List.concat" => if grown(x, s) { None } else { Some(whole("[..." ++ open(x, s) ++ ",..." ++ open(y, s) ++ "]")) },
+    "List.map" => if isFn(y) { Some(whole(expr(x, s, 8) ++ ".map(" ++ open(y, s) ++ ")")) } else { None },
+    "List.filter" => if isFn(y) { Some(whole(expr(x, s, 8) ++ ".filter(" ++ open(y, s) ++ ")")) } else { None },
+    "List.fold" => match List.get(args, 2) { Some(f) => if isFn(f) { Some(whole(expr(x, s, 8) ++ ".reduce(" ++ (if kind(y) == "list" && kind(f) == "lam" && List.length(items(f, "params")) == 2 && growing(get(f, "body"), 1) { lambda(f, Scope { grows: "*", ..s }) } else { open(f, s) }) ++ "," ++ open(y, s) ++ ")")) } else { None }, None => None },
+    "List.contains" => if alike(join(within(typeOf(x, s)), typeOf(y, s))) { Some(whole(expr(x, s, 8) ++ ".includes(" ++ open(y, s) ++ ")")) } else { None },
+    "List.get" => if solid(within(typeOf(x, s))) { Some(whole(expr(x, s, 8) ++ "[" ++ open(y, s) ++ "]")) } else { None },
+    "Option.isSome" => Some(Js { js: expr(x, s, 4) ++ "!=null", holds: 4 }),
+    "Option.withDefault" => if solid(join(within(typeOf(x, s)), typeOf(y, s))) && calm(y, s) { Some(Js { js: expr(x, s, 4) ++ "??" ++ expr(y, s, 4), holds: 1 }) } else { None },
+    "Json.isNull" => Some(Js { js: expr(x, s, 4) ++ "===null", holds: 4 }),
+    _ => if List.contains(["<", ">", "<=", ">="], name) && head(join(typeOf(x, s), typeOf(y, s))) == "Int" { sign(name, 5) } else { None },
+  }
+}
+
 fn call(f: Json, args: List<Json>, s: Scope): Js / {Fail<Text>} {
-  let name = if kind(f) == "builtin" { word(f, "name") } else { "" };
-  let first = std.List.first(args);
-  let second = List.get(args, 1);
-  match second {
-    None => match first {
-      Some(x) => if name == "!" { loose("!" ++ expr(x, s)) } else { plainly(f, args, s) },
-      None => plainly(f, args, s),
-    },
-    Some(y) => match first {
-      None => plainly(f, args, s),
-      Some(x) => {
-        let sign = if List.contains(["&&", "||"], name) { name }
-          else if simple(x) || simple(y) { match name { "==" => "==", "!=" => "!=", _ => if (number(x) || number(y)) && List.contains(["<", ">", "<=", ">="], name) { name } else { "" } } }
-          else { "" };
-        if sign != "" { loose((if operator(x) == sign { open(x, s) } else { expr(x, s) }) ++ sign ++ expr(y, s)) }
-        else { match name {
-          "!=" => loose("!" ++ named(s, "b ==") ++ "(" ++ all(args, s) ++ ")"),
-          _ => plainly(f, args, s),
-        } }
-      },
+  if kind(f) == "builtin" {
+    let name = builtin(f);
+    match direct(name, args, s) { Some(js) => js, None => if name == "List.concat" { whole(named(s, "List.extend") ++ "(" ++ all(args, s) ++ ")") } else { plainly(f, args, s) } }
+  } else {
+    match opened(f, args, s, false) { Some(o) => if flat(o.body, o.scope) { made(o.body, o.scope) } else { plainly(f, args, s) }, None => plainly(f, args, s) }
+  }
+}
+
+fn plainly(f: Json, args: List<Json>, s: Scope): Js / {Fail<Text>} { whole(expr(f, s, 8) ++ "(" ++ all(args, s) ++ ")") }
+
+type Opened = { names: List<Text>, body: Json, scope: Scope }
+
+/// A call of a function that is written where it is called: its body, with the arguments for its parameters. An argument that
+/// does something gets a name first, where that is possible.
+fn opened(f: Json, args: List<Json>, s: Scope, naming: Bool): Option<Opened> / {Fail<Text>} {
+  let hash = if kind(f) == "ref" { word(f, "h") } else { "" };
+  match std.Map.get(s.world.fns, hash) {
+    None => None,
+    Some(core) => {
+      let lam = get(core, "body");
+      let n = List.length(items(lam, "params"));
+      let body = if kind(lam) == "lam" { get(lam, "body") } else { lam };
+      let once = List.contains(s.world.once, hash);
+      if kind(lam) != "lam" || n != List.length(args) || Text.contains(hash, ".") || !(once || weight(body) <= 6) { None } else {
+        let quiet = Scope { loop: [], ..s };
+        let busy = List.length(List.filter(args, fn(a: Json) => !calm(a, s)));
+        let ready = List.map(std.List.indexed(args), fn(p: std.Pair<Int, Json>) => {
+          let read = uses(body, n - 1 - p.first);
+          calm(p.second, s) && (read < 2 || kind(p.second) == "local" || kind(p.second) == "lit" && Text.length(Json.encode(p.second)) < 24)
+            || busy == 1 && read == 1 && flat(p.second, s) && leads(body, n - 1 - p.first) == 1
+        });
+        let all = std.List.all(ready, fn(b: Bool) => b);
+        if !all && !(naming && once) { None } else {
+          let start = Opened { names: [], body, scope: Scope { names: [], me: hash, loop: [], ..s } };
+          // With names, all that does something keeps its order.
+          Some(List.fold(std.List.indexed(std.List.zip(args, items(lam, "params"))), start, fn(o: Opened, p: std.Pair<Int, std.Pair<Json, Json>>) => {
+            let arg = p.second.first;
+            let is = join(typeOf(arg, s), filled(paramType(p.second.second), [], unknown()));
+            if all || calm(arg, s) && Option.withDefault(List.get(ready, p.first), false) { Opened { scope: inside(o.scope, [Local { js: expr(arg, quiet, 8), is, does: !calm(arg, s) }], 0), ..o } } else {
+              let name = next(o.scope);
+              Opened { names: List.append(o.names, name ++ "=" ++ open(arg, Scope { level: o.scope.level + 1, ..quiet })), scope: inside(o.scope, [Local { js: name, is, does: false }], 1), ..o }
+            }
+          }))
+        }
+      }
     },
   }
 }
 
-/// The built-in that an expression calls.
-fn operator(e: Json): Text { match Json.get(e, "f") { Some(f) => if kind(f) == "builtin" { Option.withDefault(Option.andThen(Json.get(f, "name"), Json.text), "") } else { "" }, None => "" } }
-
-fn plainly(f: Json, args: List<Json>, s: Scope): Js / {Fail<Text>} { tight(expr(f, s) ++ "(" ++ all(args, s) ++ ")") }
-
-/// `None` and `Some(x)` are as the built-ins make them; what else a type has is its name and what it holds.
-fn constructed(name: Text, args: List<Json>, itself: Bool, s: Scope): Text / {Fail<Text>} {
-  if name == "Some" { if itself { named(s, "b some") } else { named(s, "b some") ++ "(" ++ all(args, s) ++ ")" } }
-  else if name == "None" { if args == [] && !itself { named(s, "b none") } else { Fail.fail("a None that holds something does not run in the browser") } }
-  else if itself { named(s, "b tag") ++ ".bind(0," ++ quoted(name) ++ ")" }
-  else { named(s, "b tag") ++ "(" ++ Text.join(List.concat([quoted(name)], List.map(args, fn(e: Json) => open(e, s))), ",") ++ ")" }
+/// `Some(x)` is x, or a Box of it where x could be taken for a None. What else a type has is its name and what it holds.
+fn constructed(e: Json, s: Scope): Js / {Fail<Text>} {
+  let name = word(e, "ctor");
+  let args = items(e, "args");
+  let itself = Option.isSome(Json.get(e, "fn"));
+  if word(e, "type") == "Option" {
+    if itself { whole(named(s, "some")) } else {
+      match std.List.first(args) { None => whole("null"), Some(x) => if solid(typeOf(x, s)) { made(x, s) } else { whole(named(s, "some") ++ "(" ++ all(args, s) ++ ")") } }
+    }
+  }
+  else if itself { whole(named(s, "tag") ++ ".bind(0," ++ quoted(name) ++ ")") }
+  else { whole(named(s, "tag") ++ "(" ++ Text.join(List.concat([quoted(name)], List.map(args, fn(e: Json) => open(e, s))), ",") ++ ")") }
 }
 
 type Entry = { name: Text, value: Json }
@@ -205,7 +529,7 @@ fn record(e: Json, s: Scope): Text / {Fail<Text>} {
   let olds = List.map(fields, fn(f: Entry) => match copied(f, of, s) { Some(js) => js, None => "" });
   let old = Option.withDefault(std.List.find(olds, fn(js: Text) => js != ""), "");
   let same = std.List.count(olds, fn(js: Text) => js == old);
-  let kept = if old != "" && same > 2 { ["..." ++ old] } else { [] };
+  let kept = if old != "" && same > 1 { ["..." ++ old] } else { [] };
   let rest = List.filter(std.List.zip(fields, olds), fn(p: std.Pair<Entry, Text>) => kept == [] || p.second != old);
   "{" ++ Text.join(List.concat(kept, List.map(rest, fn(p: std.Pair<Entry, Text>) => {
     let js = open(p.first.value, s);
@@ -217,20 +541,26 @@ fn record(e: Json, s: Scope): Text / {Fail<Text>} {
 fn copied(f: Entry, of: Text, s: Scope): Option<Text> / {Fail<Text>} {
   if kind(f.value) != "field" { None } else {
     let from = get(f.value, "e");
-    if word(f.value, "name") == f.name && kind(from) == "local" { let l = variable(from, s); if l.is == of { Some(l.js) } else { None } } else { None }
+    if word(f.value, "name") == f.name && calm(from, s) && hashOf(typeOf(from, s)) == of { Some(expr(from, s, 8)) } else { None }
   }
 }
 
 fn lambda(e: Json, s: Scope): Text / {Fail<Text>} {
   let params = items(e, "params");
-  let names = locals(s, List.length(params));
-  let t = inside(s, List.map(std.List.zip(names, params), fn(p: std.Pair<Text, Json>) => Local { js: p.first, is: typeOf(p.second) }), List.length(names));
-  let again = s.loop == ["*"] && repeats(get(e, "body"), s.me);
-  if !again { arrow(names, get(e, "body"), Scope { loop: [], ..t }) } else {
-    // Calling itself last is going round again, so a long list takes no more room than a short one.
-    let own = locals(t, List.length(names));
-    let u = inside(s, List.map(std.List.zip(own, params), fn(p: std.Pair<Text, Json>) => Local { js: p.first, is: typeOf(p.second) }), 2 * List.length(names));
-    brackets(names) ++ "=>{for(;;){const " ++ Text.join(List.map(std.List.zip(own, names), fn(p: std.Pair<Text, Text>) => p.first ++ "=" ++ p.second), ",") ++ ";" ++ ret(get(e, "body"), Scope { loop: names, ..u }) ++ "}}"
+  let new = Scope { level: 0, held: around(get(e, "body"), List.length(params), s), ..s };
+  let names = locals(new, List.length(params));
+  let as = fn(names: List<Text>) => List.map(std.List.zip(names, params), fn(p: std.Pair<Text, Json>) => Local { js: p.first, is: filled(paramType(p.second), [], unknown()), does: false });
+  let t = Scope { grows: if s.grows == "*" { Option.withDefault(std.List.first(names), "") } else { "" }, ..inside(new, as(names), List.length(names)) };
+  let body = get(e, "body");
+  if !(s.loop == ["*"] && repeats(body, s.me)) { arrow(names, body, Scope { loop: [], ..t }) } else {
+    // Calling itself last is going round again, so a long list takes no more room than a short one. A function made on
+    // the way keeps the names of its own round.
+    let js = give(body, Scope { loop: names, ..t });
+    if !Text.contains(js, "=>") { brackets(names) ++ "=>{for(;;){" ++ js ++ "}}" } else {
+      let own = locals(t, List.length(names));
+      let u = inside(new, as(own), 2 * List.length(names));
+      brackets(names) ++ "=>{for(;;){let " ++ Text.join(List.map(std.List.zip(own, names), fn(p: std.Pair<Text, Text>) => p.first ++ "=" ++ p.second), ",") ++ ";" ++ give(body, Scope { loop: names, ..u }) ++ "}}"
+    }
   }
 }
 
@@ -239,17 +569,39 @@ fn brackets(names: List<Text>): Text { if List.length(names) == 1 { Text.join(na
 fn arrow(names: List<Text>, body: Json, s: Scope): Text / {Fail<Text>} {
   brackets(names) ++ "=>" ++ (
     if nothing(body) { "{}" }
-    else if List.contains(["let", "match"], kind(body)) || (kind(body) == "if" && branches(body)) { "{" ++ ret(body, s) ++ "}" }
-    else if kind(body) == "record" { "(" ++ open(body, s) ++ ")" }
-    else { open(body, s) }
+    // Nobody reads what a function gives back that has nothing to say.
+    else if head(typeOf(body, s)) == "Unit" && kind(body) != "call" { "{" ++ lines(stmts(body, s, Drop)) ++ "}" }
+    else if flat(body, s) { first(open(body, s)) }
+    else { "{" ++ give(body, s) ++ "}" }
   )
 }
 
-/// Whether what an `if` chooses from takes statements.
-fn branches(e: Json): Bool {
-  let parts = std.List.filterMap(["t", "e"], fn(k: Text) => Json.get(e, k));
-  std.List.any(parts, fn(p: Json) => nothing(p) || List.contains(["let", "match"], kind(p)) || (kind(p) == "if" && branches(p)))
+/// Whether an expression is written without statements, where it stands last.
+fn flat(e: Json, s: Scope): Bool / {Fail<Text>} {
+  match kind(e) {
+    "let" => false,
+    "if" => !nothing(get(e, "t")) && !nothing(get(e, "e")) && flat(get(e, "t"), s) && flat(get(e, "e"), s),
+    "match" => kind(get(e, "scrut")) == "local" && std.List.all(arms(e, variable(get(e, "scrut"), s).js, s), fn(a: Arm) => a.names == [] && !nothing(a.body) && flat(a.body, a.scope)),
+    "call" => match opened(get(e, "f"), items(e, "args"), s, false) { Some(o) => flat(o.body, o.scope), None => true },
+    _ => true,
+  }
 }
+
+/// A `match` as `a ? b : c`.
+fn chosen(e: Json, s: Scope): Js / {Fail<Text>} {
+  only(e, ["k", "scrut", "cases", "let_else"]);
+  let as = arms(e, variable(get(e, "scrut"), s).js, s);
+  match std.List.first(List.range(0, List.length(as))) {
+    None => Fail.fail("a match without arms"),
+    Some(_) => {
+      let end = List.length(as) - 1;
+      let last = match List.get(as, end) { Some(a) => made(a.body, a.scope), None => Fail.fail("a match without arms") };
+      List.fold(backwards(std.List.take(as, end)), last, fn(no: Js, a: Arm) => either(fitting(a), made(a.body, a.scope), no))
+    },
+  }
+}
+
+fn fitting(a: Arm): Js { if List.length(a.tests) == 1 { Js { js: Text.join(a.tests, ""), holds: 4 } } else { Js { js: Text.join(a.tests, "&&"), holds: 3 } } }
 
 /// Whether a function calls itself as the last thing it does.
 fn repeats(e: Json, me: Text): Bool / {Fail<Text>} {
@@ -264,116 +616,227 @@ fn repeats(e: Json, me: Text): Bool / {Fail<Text>} {
 
 // ---------- statements ----------
 
-/// What to do with a value: give it back, or only have what happens on the way.
-type Then = Return | Drop
+/// What to do with a value: give it back, keep it under a name, or only have what happens on the way.
+type Then = Return | Keep(Text) | Drop
 
-/// Statements that give back what `e` is. Nothing after them runs.
-fn ret(e: Json, s: Scope): Text / {Fail<Text>} { stmts(e, s, Return) }
+/// One statement: `return x;`, `name=x;`, `x;`, `let a=x,b;`, or any other as it is.
+type Line = Give(Js) | Set(Text, Js) | Run(Js) | Names(List<Text>) | Flow(Text)
 
-fn stmts(e: Json, s: Scope, then: Then): Text / {Fail<Text>} {
-  match kind(e) {
-    "let" => { only(e, ["k", "n", "t", "value", "body", "fields"]); bind(e, s, then) },
-    "if" => { only(e, ["k", "c", "t", "e"]); choose(e, s, then) },
-    "match" => { only(e, ["k", "scrut", "cases", "let_else"]); cases(e, s, then) },
-    _ => match then {
-      Drop => if List.contains(["lit", "local"], kind(e)) { "" } else if kind(e) == "record" { "(" ++ open(e, s) ++ ");" } else { open(e, s) ++ ";" },
-      Return => if nothing(e) { "return;" }
-        else if kind(e) == "call" && s.loop != [] && called(get(e, "f"), s.me) == Some(s.me) { "[" ++ Text.join(s.loop, ",") ++ "]=[" ++ all(items(e, "args"), Scope { loop: [], ..s }) ++ "];continue;" }
-        else { "return " ++ open(e, s) ++ ";" },
-    },
+fn isDrop(t: Then): Bool { match t { Drop => true, _ => false } }
+
+fn isReturn(t: Then): Bool { match t { Return => true, _ => false } }
+
+fn line(l: Line): Text {
+  match l {
+    Give(x) => "return" ++ (if Text.startsWith(x.js, "[") || Text.startsWith(x.js, "(") || Text.startsWith(x.js, "\"") || Text.startsWith(x.js, "!") || Text.startsWith(x.js, "{") { "" } else { " " }) ++ x.js ++ ";",
+    Set(name, x) => name ++ "=" ++ x.js ++ ";",
+    Run(x) => first(x.js) ++ ";",
+    Names(ns) => "let " ++ Text.join(ns, ",") ++ ";",
+    Flow(js) => js,
   }
 }
 
-fn isDrop(t: Then): Bool { match t { Drop => true, Return => false } }
+fn lines(ls: List<Line>): Text { Text.join(List.map(ls, line), "") }
 
-fn bind(e: Json, s: Scope, then: Then): Text / {Fail<Text>} {
-  let value = get(e, "value");
-  if word(e, "n") == "_" {
-    // Nothing can read a `_`, so only what its value does is left.
-    let before = stmts(value, Scope { loop: [], ..s }, Drop);
-    (if kind(value) == "let" { block(before) } else { before }) ++ stmts(get(e, "body"), inside(s, [Local { js: "", is: "" }], 0), then)
-  } else {
-    let name = local(s.level);
-    let is = if kind(value) == "record" { word(value, "type") } else { typeOf(e) };
-    constant(name ++ "=" ++ open(value, s), stmts(get(e, "body"), inside(s, [Local { js: name, is }], 1), then))
+fn single(ls: List<Line>): Option<Line> { if List.length(ls) == 1 { std.List.first(ls) } else { None } }
+
+/// What stands after a condition. `more` says whether an `else` follows, which an `if` in front of it would take.
+fn block(ls: List<Line>, more: Bool): Text {
+  match single(ls) {
+    Some(Flow(js)) => if more && Text.startsWith(js, "if(") { "{" ++ js ++ "}" } else { js },
+    Some(Names(_)) => "{" ++ lines(ls) ++ "}",
+    Some(l) => line(l),
+    None => "{" ++ lines(ls) ++ "}",
   }
 }
 
 /// Names for values, together with the names right after them.
-fn constant(names: Text, then: Text): Text {
-  "const " ++ names ++ (if Text.startsWith(then, "const ") { "," ++ Text.substring(then, 6, Text.length(then)) } else { ";" ++ then })
+fn constant(names: List<Text>, then: List<Line>): List<Line> {
+  match std.List.first(then) { Some(Names(more)) => List.concat([Names(List.concat(names, more))], std.List.drop(then, 1)), _ => if names == [] { then } else { List.concat([Names(names)], then) } }
 }
 
-fn block(js: Text): Text { "{" ++ js ++ "}" }
+/// Lines whose names end with them, before others.
+fn closedIn(ls: List<Line>): List<Line> { if std.List.any(ls, fn(l: Line) => match l { Names(_) => true, _ => false }) { [Flow("{" ++ lines(ls) ++ "}")] } else { ls } }
 
-/// What an `if` does: in a block, unless it is one statement that begins with no other `if`.
-fn body(e: Json, js: Text): Text { if js == "" || List.contains(["let", "if", "match"], kind(e)) || Text.contains(js, "continue;") { block(js) } else { js } }
+/// `if`, and in short where both ways do the same with a value. After a `return` no `else` is needed.
+fn branch(c: Js, yes: List<Line>, no: List<Line>, then: Then): List<Line> {
+  let short = match single(yes) {
+    Some(Give(a)) => match single(no) { Some(Give(b)) => Some(Give(either(c, a, b))), _ => None },
+    Some(Set(n, a)) => match single(no) { Some(Set(_, b)) => Some(Set(n, either(c, a, b))), _ => None },
+    _ => None,
+  };
+  match short {
+    Some(l) => [l],
+    None => if isReturn(then) { List.concat([Flow("if(" ++ c.js ++ ")" ++ block(yes, false))], no) }
+      else if yes == [] { if no == [] { [Run(c)] } else { [Flow("if(" ++ flipped(c).js ++ ")" ++ block(no, false))] } }
+      else if no == [] { [Flow("if(" ++ c.js ++ ")" ++ block(yes, false))] }
+      else {
+        let other = block(no, false);
+        [Flow("if(" ++ c.js ++ ")" ++ block(yes, true) ++ "else" ++ (if Text.startsWith(other, "{") { "" } else { " " }) ++ other)]
+      },
+  }
+}
 
-fn choose(e: Json, s: Scope, then: Then): Text / {Fail<Text>} {
-  let yes = stmts(get(e, "t"), s, then);
-  let no = stmts(get(e, "e"), s, then);
-  let c = get(e, "c");
+/// Statements that give back what `e` is. Nothing after them runs.
+fn give(e: Json, s: Scope): Text / {Fail<Text>} { lines(stmts(e, s, Return)) }
+
+fn stmts(e: Json, s: Scope, then: Then): List<Line> / {Fail<Text>} {
+  let short = !isDrop(then) && (s.loop == [] || !repeats(e, s.me)) && List.contains(["if", "match"], kind(e)) && flat(e, s);
+  match if short { "" } else { kind(e) } {
+    "let" => { only(e, ["k", "n", "t", "value", "body", "fields"]); bind(e, s, then) },
+    "if" => { only(e, ["k", "c", "t", "e"]); branch(made(get(e, "c"), Scope { loop: [], ..s }), stmts(get(e, "t"), s, then), stmts(get(e, "e"), s, then), then) },
+    "match" => { only(e, ["k", "scrut", "cases", "let_else"]); cases(e, s, then) },
+    "call" => if s.loop != [] && called(get(e, "f"), s.me) == Some(s.me) && !isDrop(then) { value(e, s, then) } else {
+      match opened(get(e, "f"), items(e, "args"), s, true) {
+        Some(o) => constant(o.names, if flat(o.body, o.scope) && !(isDrop(then) && List.contains(["if", "match"], kind(o.body))) { value(o.body, o.scope, then) } else { stmts(o.body, o.scope, then) }),
+        None => value(e, s, then),
+      }
+    },
+    _ => value(e, s, then),
+  }
+}
+
+fn value(e: Json, s: Scope, then: Then): List<Line> / {Fail<Text>} {
+  let once = Scope { loop: [], ..s };
   match then {
-    Return => "if(" ++ open(c, s) ++ ")" ++ body(get(e, "t"), yes) ++ no,
-    Drop => if yes == "" { if no == "" { open(c, s) ++ ";" } else { "if(!" ++ expr(c, s) ++ ")" ++ body(get(e, "e"), no) } }
-      else { "if(" ++ open(c, s) ++ ")" ++ body(get(e, "t"), yes) ++ (if no == "" { "" } else { "else " ++ body(get(e, "e"), no) }) },
+    Drop => if List.contains(["lit", "local"], kind(e)) { [] } else { [Run(made(e, once))] },
+    Keep(name) => [Set(name, made(e, once))],
+    Return => if nothing(e) { [Flow("return;")] }
+      else if kind(e) == "call" && s.loop != [] && called(get(e, "f"), s.me) == Some(s.me) { again(std.List.zip(s.loop, List.map(items(e, "args"), fn(a: Json) => open(a, once)))) }
+      else { [Give(made(e, if kind(e) == "lam" { s } else { once }))] },
+  }
+}
+
+/// The next round: only what changes gets a new value, all at once.
+fn again(all: List<std.Pair<Text, Text>>): List<Line> {
+  let new = List.filter(all, fn(p: std.Pair<Text, Text>) => p.first != p.second);
+  let side = fn(js: Text) => if List.length(new) == 1 { js } else { "[" ++ js ++ "]" };
+  let set = side(Text.join(List.map(new, fn(p: std.Pair<Text, Text>) => p.first), ",")) ++ "=" ++ side(Text.join(List.map(new, fn(p: std.Pair<Text, Text>) => p.second), ","));
+  List.concat(if new == [] { [] } else { [Run(Js { js: set, holds: 0 })] }, [Flow("continue;")])
+}
+
+/// Whether the name `i` binders out is read once, before anything else happens in `e`: 1 if so, 0 if nothing happened yet
+/// and it wasn't read, 2 if something else came first.
+fn leads(e: Json, i: Int): Int {
+  let at = fn(key: Text) => match Json.get(e, key) { Some(x) => leads(x, i), None => 0 };
+  let then = fn(es: List<Json>, from: Int) => List.fold(es, from, fn(n: Int, x: Json) => if n == 0 { leads(x, i) } else { n });
+  match kind(e) {
+    "local" => if Option.andThen(Json.get(e, "i"), Json.int) == Some(i) { 1 } else { 0 },
+    "lit" => 0,
+    "ref" => 0,
+    "cref" => 0,
+    "builtin" => 0,
+    "op" => 0,
+    "field" => at("e"),
+    "call" => { let n = then(items(e, "args"), at("f")); if n == 0 { 2 } else { n } },
+    "if" => { let n = at("c"); if n == 0 { 2 } else { n } },
+    "match" => { let n = at("scrut"); if n == 1 && !Option.isSome(Option.andThen(Json.get(e, "scrut"), fn(x: Json) => if kind(x) == "local" { None } else { Some(x) })) { 2 } else if n == 0 { 2 } else { n } },
+    "let" => { let n = at("value"); if n == 0 { 2 } else { n } },
+    "ctor" => then(items(e, "args"), 0),
+    "list" => then(items(e, "items"), 0),
+    _ => 2,
+  }
+}
+
+fn bind(e: Json, s: Scope, then: Then): List<Line> / {Fail<Text>} {
+  let v = get(e, "value");
+  let body = get(e, "body");
+  let quiet = Scope { loop: [], ..s };
+  if word(e, "n") == "_" || calm(v, s) && uses(body, 0) == 0 {
+    // Nothing reads it, so only what the value does is left.
+    List.concat(closedIn(stmts(v, quiet, Drop)), stmts(body, inside(s, [Local { js: "", is: unknown(), does: false }], 0), then))
+  } else {
+    let is = join(typeOf(v, s), match Json.get(e, "t") { Some(t) => filled(t, [], unknown()), None => unknown() });
+    let after = fn(js: Text, taken: Int, does: Bool) => stmts(body, inside(s, [Local { js, is, does }], taken), then);
+    if calm(v, s) && (kind(v) == "local" || uses(body, 0) == 1) { after(expr(v, s, 8), 0, false) }
+    else if flat(v, s) && kind(v) != "lam" && uses(body, 0) == 1 && leads(body, 0) == 1 { after(expr(v, quiet, 8), 0, true) }
+    else {
+      let name = next(s);
+      let rest = after(name, 1, false);
+      if flat(v, s) || kind(v) == "lam" { constant([name ++ "=" ++ open(v, quiet)], rest) } else {
+        // What it is takes statements: they come first, and give it the name.
+        let ls = stmts(v, inside(quiet, [], 1), Keep(name));
+        match std.List.last(ls) {
+          Some(Set(_, x)) => if List.length(ls) == 1 { constant([name ++ "=" ++ x.js], rest) } else { constant([name], List.concat(closedIn(ls), rest)) },
+          _ => constant([name], List.concat(closedIn(ls), rest)),
+        }
+      }
+    }
   }
 }
 
 /// The arms one after another. The checker made sure that one of them fits, so the last needs no test.
-fn cases(e: Json, s: Scope, then: Then): Text / {Fail<Text>} {
+fn cases(e: Json, s: Scope, then: Then): List<Line> / {Fail<Text>} {
   let on = get(e, "scrut");
-  let js = open(on, s);
-  let ready = kind(on) == "local";
-  let at = if ready { js } else { local(s.level) };
-  let t = if ready { s } else { inside(s, [], 1) };
-  let arms = items(e, "cases");
-  // Where every arm is a Some or a None, the type has no more than these: what isn't None is a Some.
-  let option = std.List.all(arms, fn(a: Json) => isOption(a));
-  let fits = fn(a: Json) => tests(get(a, "pat"), at, option, s);
-  let last = Option.withDefault(std.List.findIndex(arms, fn(a: Json) => fits(a) == []), List.length(arms) - 1);
-  let all = List.map(std.List.indexed(std.List.take(arms, last + 1)), fn(p: std.Pair<Int, Json>) => {
-    only(p.second, ["pat", "body"]);
-    let u = List.fold(bindings(get(p.second, "pat"), at), Arm { names: [], scope: t }, taken);
-    let does = stmts(get(p.second, "body"), u.scope, then);
-    let whole = if u.names == [] { does } else { constant(Text.join(u.names, ","), does) };
-    if p.first == last { if isDrop(then) && whole != "" { block(whole) } else { whole } }
-    else { "if(" ++ Text.join(fits(p.second), "&&") ++ ")" ++ (if u.names == [] { body(get(p.second, "body"), whole) } else { block(whole) }) ++ (if isDrop(then) { "else " } else { "" }) }
-  });
-  let whole = if isDrop(then) { withoutElse(Text.join(all, "")) } else { Text.join(all, "") };
-  if ready { whole } else { let js = constant(at ++ "=" ++ js, whole); if isDrop(then) { block(js) } else { js } }
+  let ready = calm(on, s);
+  let at = if ready { expr(on, s, 8) } else { next(s) };
+  let as = arms(e, at, if ready { s } else { inside(s, [], 1) });
+  let end = List.length(as) - 1;
+  let does = fn(a: Arm) => constant(a.names, stmts(a.body, a.scope, then));
+  let last = match List.get(as, end) { Some(a) => does(a), None => Fail.fail("a match without arms") };
+  let all = List.fold(backwards(std.List.take(as, end)), last, fn(no: List<Line>, a: Arm) => branch(fitting(a), does(a), no, then));
+  if ready { all } else { constant([at ++ "=" ++ open(on, Scope { loop: [], ..s })], all) }
 }
 
-fn isOption(arm: Json): Bool / {Fail<Text>} { let p = get(arm, "pat"); word(p, "p") == "ctor" && List.contains(["Some", "None"], word(p, "ctor")) }
+/// One arm of a `match`: what must hold for it, the names it takes, and its body with them.
+type Arm = { tests: List<Text>, names: List<Text>, body: Json, scope: Scope }
 
-/// Where the last arm does nothing, the one before has an `else` too many.
-fn withoutElse(js: Text): Text { if std.Text.endsWith(js, "else ") { Text.substring(js, 0, Text.length(js) - 5) } else { js } }
+/// The arms up to the first that always fits. `at` is what is matched.
+fn arms(e: Json, at: Text, s: Scope): List<Arm> / {Fail<Text>} {
+  let t = typeOf(get(e, "scrut"), s);
+  let as = items(e, "cases");
+  // Where every arm is a Some or a None, what isn't None is a Some.
+  let tested = List.map(as, fn(a: Json) => {
+    only(a, ["pat", "body"]);
+    let body = get(a, "body");
+    let n = names(get(a, "pat"));
+    let places = places(get(a, "pat"), at, t, s);
+    let with = List.fold(std.List.indexed(places), Arm { tests: tests(get(a, "pat"), at, t, s), names: [], body, scope: s }, fn(arm: Arm, p: std.Pair<Int, Local>) => {
+      let l = p.second;
+      if !Text.contains(l.js, ".") && !Text.contains(l.js, "(") || uses(body, n - 1 - p.first) < 2 { Arm { scope: inside(arm.scope, [l], 0), ..arm } } else {
+        let name = next(arm.scope);
+        Arm { names: List.append(arm.names, name ++ "=" ++ l.js), scope: inside(arm.scope, [Local { js: name, is: l.is, does: false }], 1), ..arm }
+      }
+    });
+    with
+  });
+  let end = Option.withDefault(std.List.findIndex(tested, fn(a: Arm) => a.tests == []), List.length(tested) - 1);
+  std.List.take(tested, end + 1)
+}
 
-type Arm = { names: List<Text>, scope: Scope }
+/// Where the parts of a pattern are, with their types.
+fn parts(p: Json, at: Text, t: Json, s: Scope): List<std.Pair<Json, Local>> / {Fail<Text>} {
+  let ctor = word(p, "ctor");
+  let held = heldBy(s.world, t, ctor);
+  List.map(std.List.indexed(items(p, "args")), fn(x: std.Pair<Int, Json>) => {
+    let is = Option.withDefault(List.get(held, x.first), unknown());
+    std.Pair.of(x.second, Local { js: if optional(t, ctor) { if solid(join(is, patternType(x.second))) { at } else { named(s, "un") ++ "(" ++ at ++ ")" } } else { at ++ ".a[" ++ Int.toText(x.first) ++ "]" }, is, does: false })
+  })
+}
 
-/// A name for a part of what was matched. All of it has one already.
-fn taken(a: Arm, path: Text): Arm / {Fail<Text>} {
-  if !Text.contains(path, ".") { Arm { scope: inside(a.scope, [Local { js: path, is: "" }], 0), ..a } } else {
-    let name = local(a.scope.level);
-    Arm { names: List.append(a.names, name ++ "=" ++ path), scope: inside(a.scope, [Local { js: name, is: "" }], 1) }
+/// What a pattern says of the type of what it fits.
+fn patternType(p: Json): Json {
+  match Option.andThen(Json.get(p, "p"), Json.text) {
+    Some("lit") => match Json.get(p, "v") { Some(v) => if Option.isSome(Json.text(v)) { simply("Text") } else if Option.isSome(Json.int(v)) { simply("Int") } else if Option.isSome(Json.bool(v)) { simply("Bool") } else { unknown() }, None => unknown() },
+    _ => unknown(),
   }
 }
 
-fn parts(p: Json, at: Text): List<std.Pair<Json, Text>> { List.map(std.List.indexed(items(p, "args")), fn(x: std.Pair<Int, Json>) => std.Pair.of(x.second, at ++ ".a[" ++ Int.toText(x.first) ++ "]")) }
-
 /// What must hold for a pattern to fit.
-fn tests(p: Json, at: Text, option: Bool, s: Scope): List<Text> / {Fail<Text>} {
+fn tests(p: Json, at: Text, t: Json, s: Scope): List<Text> / {Fail<Text>} {
   match word(p, "p") {
     "wild" => { only(p, ["p"]); [] },
     "bind" => { only(p, ["p", "n"]); [] },
     "lit" => { only(p, ["p", "v"]); [at ++ "==" ++ small(get(p, "v"))] },
     "ctor" => {
       only(p, ["p", "ctor", "args"]);
-      let is = match word(p, "ctor") {
-        "None" => if items(p, "args") == [] { at ++ "==" ++ named(s, "b none") } else { Fail.fail("a None that holds something does not run in the browser") },
-        name => if option { at ++ "!=" ++ named(s, "b none") } else { at ++ ".$==" ++ quoted(name) },
-      };
-      List.concat([is], std.List.flatMap(parts(p, at), fn(x: std.Pair<Json, Text>) => tests(x.first, x.second, false, s)))
+      let more = std.List.flatMap(parts(p, at, t, s), fn(x: std.Pair<Json, Local>) => tests(x.first, x.second.js, x.second.is, s));
+      match if optional(t, word(p, "ctor")) { word(p, "ctor") } else { "" } {
+        "None" => if items(p, "args") == [] { [at ++ "==null"] } else { Fail.fail("a None that holds something does not run in the browser") },
+        // What equals a literal isn't null.
+        "Some" => if std.List.any(more, fn(x: Text) => Text.startsWith(x, at ++ "==") && x != at ++ "==null") { more } else { List.concat([at ++ "!=null"], more) },
+        _ => List.concat([at ++ ".$==" ++ quoted(word(p, "ctor"))], more),
+      }
     },
     other => Fail.fail("a pattern like " ++ other ++ " does not run in the browser"),
   }
@@ -383,107 +846,141 @@ fn tests(p: Json, at: Text, option: Bool, s: Scope): List<Text> / {Fail<Text>} {
 fn small(v: Json): Text / {Fail<Text>} { let js = literal(v); if Option.isSome(Json.int(v)) && std.Text.endsWith(js, "n") { Fail.fail("a pattern with an Int past 2^53 does not run in the browser") } else { js } }
 
 /// Where the parts are that a pattern gives a name, in order.
-fn bindings(p: Json, at: Text): List<Text> / {Fail<Text>} {
-  match word(p, "p") { "bind" => [at], "ctor" => std.List.flatMap(parts(p, at), fn(x: std.Pair<Json, Text>) => bindings(x.first, x.second)), _ => [] }
+fn places(p: Json, at: Text, t: Json, s: Scope): List<Local> / {Fail<Text>} {
+  match word(p, "p") { "bind" => [Local { js: at, is: t, does: false }], "ctor" => std.List.flatMap(parts(p, at, t, s), fn(x: std.Pair<Json, Local>) => places(x.first, x.second.js, x.second.is, s)), _ => [] }
 }
 
 // ---------- the program ----------
 
-/// Every function, built-in and operation that some core names, as often as it does.
-fn symbols(j: Json, me: Text): List<Text> / {Fail<Text>} {
-  let own = match kind(j) {
-    "ref" => ["f " ++ word(j, "h")],
-    "cref" => ["f " ++ Option.withDefault(called(j, me), "")],
-    "builtin" => ["b " ++ word(j, "name")],
-    "op" => ["o " ++ word(j, "eff") ++ " " ++ word(j, "op")],
-    "list" => ["b listOf"],
-    "ctor" => [match word(j, "ctor") { "Some" => "b some", "None" => "b none", _ => "b tag" }],
-    _ => match Json.get(j, "p") { Some(p) => if Json.text(p) == Some("ctor") { ["b none"] } else { [] }, None => [] },
-  };
-  // `a != b` is written with `==`.
-  let also = if own == ["b !="] { ["b =="] } else { own };
+/// The functions that some core names, as often as it does.
+fn refs(j: Json, me: Text): List<Text> / {Fail<Text>} {
+  let own = if kind(j) == "ref" || kind(j) == "cref" { match called(j, me) { Some(h) => [h], None => [] } } else { [] };
   let within = match Json.list(j) { Some(xs) => xs, None => std.List.filterMap(Json.keys(j), fn(k: Text) => Json.get(j, k)) };
-  List.concat(also, std.List.flatMap(within, fn(x: Json) => symbols(x, me)))
+  List.concat(own, std.List.flatMap(within, fn(x: Json) => refs(x, me)))
 }
 
-type Found = { cores: Map<Text, Json>, used: List<Text> }
+type Found = { fns: Map<Text, Json>, refs: List<Text> }
 
 /// The functions that `hash` reaches, itself among them.
-fn reach(p: Program, seen: Found, hash: Text): Found / {Fail<Text>} {
-  if std.Map.has(seen.cores, hash) { seen } else {
-    let core = match std.List.find(p.defs, fn(d: Def) => d.hash == hash) { Some(d) => match Json.parse(d.core) { Some(j) => j, None => Fail.fail("not a core: " ++ hash) }, None => Fail.fail("not there: " ++ hash) };
+fn reach(defs: Map<Text, Text>, seen: Found, hash: Text): Found / {Fail<Text>} {
+  if std.Map.has(seen.fns, hash) { seen } else {
+    let core = match std.Map.get(defs, hash) { Some(d) => match Json.parse(d) { Some(j) => j, None => Fail.fail("not a core: " ++ hash) }, None => Fail.fail("not there: " ++ hash) };
     if word(core, "kind") == "fn" { () } else { Fail.fail(word(core, "kind") ++ " does not run in the browser") };
-    let body = get(core, "body");
-    let used = symbols(body, hash);
-    List.fold(std.List.filterMap(std.List.unique(used), hashIn), Found { cores: std.Map.insert(seen.cores, hash, body), used: List.concat(seen.used, used) }, fn(f: Found, h: Text) => reach(p, f, h))
+    let used = refs(get(core, "body"), hash);
+    List.fold(std.List.unique(used), Found { fns: std.Map.insert(seen.fns, hash, core), refs: List.concat(seen.refs, used) }, fn(f: Found, h: Text) => reach(defs, f, h))
   }
 }
 
-fn hashIn(symbol: Text): Option<Text> { if Text.startsWith(symbol, "f ") { Some(Text.substring(symbol, 2, Text.length(symbol))) } else { None } }
+/// Handwritten JavaScript is in pieces: each is one `const name = ..;` or `let name = ..;` at the start of a line. Only its
+/// value is kept, without spaces and comments, and `@n@` stands where the name of piece `n` is used.
+type Piece = { name: Text, js: Text }
 
-/// Handwritten JavaScript without its comments and indentation.
-fn dense(js: Text): Text { Text.join(List.filter(List.map(std.Text.lines(js), Text.trim), fn(l: Text) => l != "" && !Text.startsWith(l, "//")), "\n") }
+fn wordy(c: Text): Bool { Text.contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$", c) }
 
-/// The words of some JavaScript.
-fn words(js: Text): List<Text> {
-  List.filter(Text.split(List.fold(Text.chars("(){}[]<>=!?:;,.+-*/%&|^~\"'`\n"), js, fn(t: Text, c: Text) => std.Text.replace(t, c, " ")), " "), fn(w: Text) => w != "")
-}
+fn run(cs: List<Text>, i: Int, is: fn(Text) -> Bool): Int { match List.get(cs, i) { Some(c) => if is(c) { run(cs, i + 1, is) } else { i }, None => i } }
 
-type Piece = { name: Text, js: Text, words: List<Text> }
-
-/// The built-ins, one for each `const` at the start of a line.
-fn pieces(js: Text): List<Piece> {
-  List.map(std.List.drop(Text.split("\n" ++ js, "\nconst "), 1), fn(t: Text) => Piece { name: Option.withDefault(std.List.first(Text.split(t, " ")), ""), js: "const " ++ dense(t), words: words(dense(t)) })
-}
-
-/// The built-ins in `wanted`, and what those need.
-fn needed(all: List<Piece>, have: List<Text>, wanted: List<Text>): List<Text> {
-  let more = List.filter(List.map(all, fn(p: Piece) => p.name), fn(n: Text) => List.contains(wanted, n) && !List.contains(have, n));
-  if more == [] { have } else {
-    needed(all, List.concat(have, more), std.List.flatMap(List.filter(all, fn(p: Piece) => List.contains(more, p.name)), fn(p: Piece) => p.words))
+/// Where a text or a regular expression ends that `by` closes. Between `[` and `]` a `/` closes nothing.
+fn closed(cs: List<Text>, i: Int, by: Text, set: Bool): Int {
+  match List.get(cs, i) {
+    None => i,
+    Some(c) => if c == "\\" { closed(cs, i + 2, by, set) } else if c == by && !set { i + 1 } else { closed(cs, i + 1, by, by == "/" && (c == "[" || set && c != "]")) },
   }
+}
+
+/// A word, a sign, or a whole text, and whether there was space before it.
+type Token = { js: Text, apart: Bool }
+
+fn tokens(line: Text, cs: List<Text>, i: Int, out: List<Token>): List<Token> {
+  let start = run(cs, i, fn(c: Text) => c == " ");
+  match List.get(cs, start) {
+    None => out,
+    Some(c) => {
+      let before = match List.get(out, List.length(out) - 1) { Some(t) => t.js, None => ";" };
+      let end = if List.contains(["'", "\"", "`"], c) || c == "/" && Text.contains("(,=:[!&|?{};>", before) { closed(cs, start + 1, c, false) }
+        else if wordy(c) { run(cs, start, wordy) } else { start + 1 };
+      tokens(line, cs, end, List.append(out, Token { js: Text.substring(line, start, end), apart: start > i }))
+    },
+  }
+}
+
+/// The pieces of some handwritten JavaScript, numbered from `n`.
+fn pieces(js: Text, n: Int): List<Piece> / {Fail<Text>} {
+  if Text.contains(js, "@") { Fail.fail("an @ in JavaScript written by hand") } else { () };
+  let lines = List.filter(std.Text.lines(js), fn(l: Text) => Text.trim(l) != "" && !Text.startsWith(Text.trim(l), "//"));
+  let read = List.map(lines, fn(l: Text) => { let ts = tokens(l, Text.chars(l), 0, []); if Text.startsWith(l, " ") || Text.startsWith(l, "}") { ts } else { List.concat([Token { js: "", apart: false }], ts) } });
+  let all = std.List.flatten(read);
+  let names = std.List.filterMap(std.List.indexed(all), fn(p: std.Pair<Int, Token>) => if p.second.js == "" { Option.map(List.get(all, p.first + 2), fn(t: Token) => t.js) } else { None });
+  let numbers = std.Map.fromList(List.map(std.List.indexed(names), fn(p: std.Pair<Int, Text>) => std.Pair.of(p.second, n + p.first)));
+  let texts = List.map(std.List.indexed(all), fn(p: std.Pair<Int, Token>) => {
+    let t = p.second;
+    let near = fn(by: Int) => match List.get(all, p.first + by) { Some(x) => x.js, None => "" };
+    let before = near(-1);
+    // A property has a name of its own, even if a piece is called the same.
+    let own = before == "." && near(-3) != "." || near(1) == ":" && List.contains(["{", ","], before);
+    let js = match std.Map.get(numbers, t.js) { Some(i) => if own { t.js } else { "@" ++ Int.toText(i) ++ "@" }, None => t.js };
+    if t.js == "" { "\n" } else if t.apart && before != "" && (wordy(Text.substring(t.js, 0, 1)) && wordy(Text.substring(before, 0, 1)) || t.js == before) { " " ++ js } else { js }
+  });
+  // `const @n@=value;`, of which the value is kept.
+  List.map(std.List.zip(names, std.List.drop(Text.split(Text.join(texts, ""), "\n"), 1)), fn(p: std.Pair<Text, Text>) => {
+    let js = Text.join(std.List.drop(Text.split(p.second, "="), 1), "=");
+    Piece { name: p.first, js: Text.substring(js, 0, Text.length(js) - 1) }
+  })
 }
 
 fn infix(name: Text): Text {
-  match name { "+" => "add", "-" => "sub", "*" => "mul", "/" => "div", "%" => "rem", "neg" => "neg", "==" => "equal", "<" => "less", ">" => "more", "<=" => "atMost", ">=" => "atLeast", "++" => "cat", _ => std.Text.replace(name, ".", "_") }
+  match name { "+" => "add", "-" => "sub", "*" => "mul", "/" => "div", "%" => "rem", "==" => "equal", "<" => "less", ">" => "more", "<=" => "atMost", ">=" => "atLeast", "++" => "cat", _ => std.Text.replace(name, ".", "_") }
 }
 
-type Symbol = { is: Text, js: Text, from: Text }
+/// What has been written, by number, and every use of a number.
+type Written = { js: Map<Int, Text>, used: List<Int> }
+
+fn marks(js: Text): List<Int> { std.List.filterMap(std.List.indexed(Text.split(js, "@")), fn(p: std.Pair<Int, Text>) => if p.first % 2 == 1 { Text.toInt(p.second) } else { None }) }
 
 /// One script: the built-ins it needs, the browser's side of the effect, and the program.
 fn script(p: Program): Text / {Fail<Text>} {
-  let found = reach(p, reach(p, Found { cores: std.Map.empty(), used: [] }, p.start), p.next);
-  let written = ["b &&", "b ||", "b !", "b !="];
-  // What is used most gets the shortest name.
-  let counts = List.map(std.Map.toList(std.List.frequencies(List.concat(["f " ++ p.start, "f " ++ p.next], List.filter(found.used, fn(u: Text) => !List.contains(written, u))))), fn(c: std.Pair<Text, Int>) => std.Pair.of(0 - c.second, c.first));
-  let order = List.map(std.List.sortBy(counts, fn(c: std.Pair<Int, Text>) => c.first), fn(c: std.Pair<Int, Text>) => c.second);
-  let known = std.Map.fromList(List.map(std.List.indexed(order), fn(x: std.Pair<Int, Text>) => std.Pair.of(x.second, global(x.first))));
-  let js = fn(symbol: Text) => Option.withDefault(std.Map.get(known, symbol), "");
-  let all = pieces(p.builtins);
-  let builtins = std.List.filterMap(order, fn(u: Text) => if Text.startsWith(u, "b ") {
-    let name = Text.substring(u, 2, Text.length(u));
-    if std.List.any(all, fn(x: Piece) => x.name == infix(name)) { Some(std.Pair.of(js(u), infix(name))) } else { Fail.fail(name ++ " does not run in the browser") }
-  } else { None });
-  let page = dense(p.page);
-  let within = words(page);
-  let mine = "o " ++ p.effect ++ " ";
-  let ops = std.List.filterMap(order, fn(u: Text) => if Text.startsWith(u, "o ") {
-    let name = Text.substring(u, Text.length(mine), Text.length(u));
-    if Text.startsWith(u, mine) && List.contains(within, name) { Some(plain(name) ++ ":" ++ js(u)) } else { Fail.fail(u ++ " does not run in the browser") }
-  } else { None });
-  let have = needed(all, [], List.concat(within, List.map(builtins, fn(b: std.Pair<Text, Text>) => b.second)));
-  let functions = List.map(std.Map.toList(found.cores), fn(f: std.Pair<Text, Json>) => js("f " ++ f.first) ++ "=" ++ open(f.second, Scope { names: [], level: 0, me: f.first, loop: ["*"], known }));
-  let out = Text.join([
-    "(()=>{\"use strict\";",
-    Text.join(List.map(List.filter(all, fn(x: Piece) => List.contains(have, x.name)), fn(x: Piece) => x.js), "\n"),
-    page,
-    Text.join(List.concat(["{const {" ++ Text.join(ops, ",") ++ "}=page" ++ Text.join(List.map(builtins, fn(b: std.Pair<Text, Text>) => "," ++ b.first ++ "=" ++ b.second), "")], functions), ",\n") ++ ";",
-    "begin(" ++ js("f " ++ p.start) ++ "," ++ js("f " ++ p.next) ++ ")}",
-    "})()",
-    "",
-  ], "\n");
+  let defs = std.Map.fromList(List.map(p.defs, fn(d: Def) => std.Pair.of(d.hash, d.core)));
+  let found = reach(defs, reach(defs, Found { fns: std.Map.empty(), refs: [] }, p.start), p.next);
+  let types = std.Map.fromList(std.List.filterMap(p.defs, fn(d: Def) => if std.Map.has(found.fns, d.hash) || !Text.contains(d.core, "\"kind\":\"type\"") { None } else { Option.map(Json.parse(d.core), fn(j: Json) => std.Pair.of(d.hash, j)) }));
+  let hand = pieces(p.builtins ++ "\n" ++ p.page, 0);
+  let names = std.Map.fromList(List.map(std.List.indexed(hand), fn(x: std.Pair<Int, Piece>) => std.Pair.of(x.second.name, "@" ++ Int.toText(x.first) ++ "@")));
+  // A function comes after the pieces, in the order of its hash.
+  let hashes = std.Map.keys(found.fns);
+  let known = List.fold(std.List.indexed(hashes), names, fn(m: Map<Text, Text>, x: std.Pair<Int, Text>) => std.Map.insert(m, "f " ++ x.second, "@" ++ Int.toText(List.length(hand) + x.first) ++ "@"));
+  let effect = match std.Map.get(types, p.effect) { Some(t) => Option.withDefault(Option.andThen(Json.get(t, "name"), Json.text), ""), None => "" };
+  let entries = [p.start, p.next];
+  let often = std.List.frequencies(List.concat(entries, found.refs));
+  let once = List.filter(hashes, fn(h: Text) => std.Map.get(often, h) == Some(1) && !List.contains(entries, h));
+  let world = World { fns: found.fns, types, known, once, effect: p.effect, page: effect };
+  let begin = Text.join([mark(world, "begin"), "(", mark(world, "f " ++ p.start), ",", mark(world, "f " ++ p.next), ")"], "");
+  let written = write(hand, hashes, world, marks(begin), Written { js: std.Map.empty(), used: marks(begin) });
+  // The shortest names for what is used most.
+  let order = std.List.sortBy(std.Map.toList(std.List.frequencies(written.used)), fn(c: std.Pair<Int, Int>) => 0 - c.second);
+  let short = std.Map.fromList(List.map(std.List.indexed(order), fn(x: std.Pair<Int, std.Pair<Int, Int>>) => std.Pair.of(x.second.first, global(x.first))));
+  let finished = fn(t: Text) => Text.join(List.map(std.List.indexed(Text.split(t, "@")), fn(x: std.Pair<Int, Text>) => if x.first % 2 == 1 { Option.withDefault(Option.andThen(Text.toInt(x.second), fn(i: Int) => std.Map.get(short, i)), "") } else { x.second }), "");
+  let all = List.map(std.Map.toList(written.js), fn(f: std.Pair<Int, Text>) => "@" ++ Int.toText(f.first) ++ "@=" ++ f.second);
+  let out = std.Text.replace(finished("(()=>{\"use strict\";let " ++ Text.join(all, ",\n") ++ ";\n" ++ begin ++ "})()\n"), ";}", "}");
   // In a page, these would end the script or hide what follows.
   if std.List.any(["</", "<!--", "<script"], fn(t: Text) => Text.contains(Text.lower(out), t)) { Fail.fail("a page can't hold this script") } else { out }
+}
+
+fn mark(w: World, symbol: Text): Text / {Fail<Text>} { match std.Map.get(w.known, symbol) { Some(js) => js, None => Fail.fail(symbol ++ " does not run in the browser") } }
+
+/// Each piece and function that is used, and those that it uses.
+fn write(hand: List<Piece>, hashes: List<Text>, world: World, todo: List<Int>, done: Written): Written / {Fail<Text>} {
+  match std.List.first(todo) {
+    None => done,
+    Some(i) => if std.Map.has(done.js, i) { write(hand, hashes, world, std.List.drop(todo, 1), done) } else {
+      let js = match List.get(hand, i) {
+        Some(p) => p.js,
+        None => {
+          let hash = Option.withDefault(List.get(hashes, i - List.length(hand)), "");
+          open(match std.Map.get(world.fns, hash) { Some(c) => get(c, "body"), None => Fail.fail("not there: " ++ hash) }, Scope { names: [], level: 0, held: [], me: hash, loop: ["*"], grows: "", world })
+        },
+      };
+      let more = marks(js);
+      write(hand, hashes, world, List.concat(std.List.drop(todo, 1), std.List.unique(more)), Written { js: std.Map.insert(done.js, i, js), used: List.concat(done.used, more) })
+    },
+  }
 }
 
 /// The script for a `Program`, or why there is none.
