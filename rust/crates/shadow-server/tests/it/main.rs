@@ -14,6 +14,7 @@ mod jobs_sql;
 mod library_tables;
 mod own_pages;
 mod serve;
+mod slow_clients;
 mod socket_open;
 mod sql;
 mod steps;

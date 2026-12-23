@@ -6,7 +6,7 @@
 //! has to give them the same view: the same functions with the same values in them. So somebody who signed out meanwhile,
 //! or in as another user, gets a view of their own.
 
-use crate::events::{Delivered, Subscription};
+use crate::events::{Mailbox, Subscription};
 use crate::line::{Heard, Line, close_msg};
 use crate::live::{LiveIo, LiveSession, Step, SubChange};
 use crate::server::{Held, Outcome, Req, ServerIo, State, follow, keeps_model, policy_of, stopped};
@@ -147,7 +147,7 @@ async fn run(st: Arc<State>, visit: Visit) {
     rand::rngs::OsRng.fill_bytes(&mut key);
     let key = hex::encode(key);
     let mut door = st.lives.begin(&key);
-    let (events, mut event) = mpsc::unbounded_channel::<Delivered>();
+    let (events, mut event) = Mailbox::new();
     let (steps, mut step) = mpsc::unbounded_channel::<Step>();
     let mut stop = st.stop.subscribe();
     let mut held = st.held.subscribe();
@@ -184,7 +184,7 @@ async fn run(st: Arc<State>, visit: Visit) {
                 Heard::Closed => false,
                 Heard::Lost => view.wait(),
             },
-            Some(e) = event.recv() => view.step(Step::Topic(format!("topic:{}", e.topic), e.data)).await,
+            Some(e) = event.recv() => view.step(Step::Topic(format!("topic:{}", e.it.topic), e.it.data.to_string())).await,
             Some(s) = step.recv() => view.step(s).await,
             Ok(()) = held.changed() => {
                 let now = held.borrow_and_update().clone();
@@ -237,7 +237,7 @@ struct View {
     line: Option<Line>,
     /// Without a connection: until when it waits for one, and its ticket in [Lives].
     waits: Option<(Instant, u64)>,
-    events: mpsc::UnboundedSender<Delivered>,
+    events: Mailbox,
     steps: mpsc::UnboundedSender<Step>,
     topics: HashMap<String, Subscription>,
     timers: HashMap<String, JoinHandle<()>>,
@@ -248,7 +248,7 @@ struct View {
 impl View {
     fn say(&self, m: Message) {
         if let Some(line) = &self.line {
-            let _ = line.out.send(m);
+            line.out.send(m);
         }
     }
 

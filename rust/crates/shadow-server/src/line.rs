@@ -1,11 +1,13 @@
 //! One WebSocket: what is said on it, what comes in, and whether the other side is still there.
 
+use crate::queue::{EACH, WAITS};
 use crate::server::OpenGuard;
 use futures::stream::SplitStream;
 use futures::{SinkExt, StreamExt};
 use hyper_util::rt::TokioIo;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at};
 use tokio_tungstenite::WebSocketStream;
@@ -21,19 +23,54 @@ const UNANSWERED: u32 = 2;
 /// After so many renders the other side is asked whether it has them.
 const RENDERS: u64 = 4;
 
+/// Whatever is put in here is sent, so events and answers can come from anywhere.
+#[derive(Clone)]
+pub(crate) struct Out {
+    to: mpsc::UnboundedSender<Message>,
+    waiting: Arc<watch::Sender<Waiting>>,
+}
+
+/// What the other side hasn't taken yet.
+#[derive(Clone, Copy, Default)]
+struct Waiting {
+    bytes: usize,
+    /// How many messages it has taken so far.
+    taken: u64,
+}
+
+impl Out {
+    pub(crate) fn send(&self, m: Message) {
+        let bytes = m.len() + EACH;
+        self.waiting.send_modify(|w| w.bytes += bytes);
+        if self.to.send(m).is_err() {
+            // The connection is gone.
+            self.waiting.send_modify(|w| w.bytes = 0);
+        }
+    }
+
+    /// Waits as long as more than enough is on its way.
+    pub(crate) async fn room(&self) {
+        let _ = self.waiting.subscribe().wait_for(|w| w.bytes <= WAITS).await;
+    }
+}
+
 pub(crate) struct Line {
-    /// Whatever is put in here is sent, so events and answers can come from anywhere.
-    pub(crate) out: mpsc::UnboundedSender<Message>,
+    pub(crate) out: Out,
     writer: JoinHandle<()>,
+    /// The writer hears when this is dropped.
+    _last: oneshot::Sender<()>,
+    /// The writer has it too, so the place is taken until the last word is out.
+    open: Arc<Mutex<Option<OpenGuard>>>,
     input: SplitStream<Ws>,
     beat: Interval,
     unanswered: u32,
+    /// How many messages the other side had taken at the last beat.
+    taken: u64,
     /// Goes out with each beat. A page's script doesn't hear of pings.
     pub(crate) sign: Option<Message>,
     /// The last render of a live view that went out here, and the last one that was asked for. 0: none.
     render: u64,
     asked: u64,
-    _open: OpenGuard,
 }
 
 pub(crate) enum Heard {
@@ -54,28 +91,47 @@ pub(crate) fn close_msg(code: u16, reason: &str) -> Message {
 impl Line {
     pub(crate) fn new(ws: Ws, beat: Duration, open: OpenGuard) -> Line {
         let (mut sink, input) = ws.split();
-        let (out, mut rx) = mpsc::unbounded_channel::<Message>();
-        let writer = tokio::spawn(async move {
+        let open = Arc::new(Mutex::new(Some(open)));
+        let (to, mut rx) = mpsc::unbounded_channel::<Message>();
+        let waiting = Arc::new(watch::Sender::new(Waiting::default()));
+        let (_last, last) = oneshot::channel::<()>();
+        let left = waiting.clone();
+        let sends = async move {
             while let Some(m) = rx.recv().await {
-                let closing = matches!(m, Message::Close(_));
-                if sink.send(m).await.is_err() || closing {
+                let (bytes, closing) = (m.len() + EACH, matches!(m, Message::Close(_)));
+                let sent = sink.send(m).await.is_ok();
+                left.send_modify(|w| *w = Waiting { bytes: w.bytes - bytes, taken: w.taken + 1 });
+                if !sent || closing {
                     break;
                 }
             }
+            // Nothing waits here any more, so what comes in says that the connection is gone.
+            drop(rx);
+            left.send_modify(|w| w.bytes = 0);
             let _ = sink.close().await;
+        };
+        let place = open.clone();
+        let writer = tokio::spawn(async move {
+            let _place = place;
+            // Once nothing more is said, what is left has one more beat to go out.
+            tokio::select! {
+                _ = sends => {}
+                _ = async { let _ = last.await; tokio::time::sleep(beat).await } => {}
+            }
         });
         let mut beat = interval_at(Instant::now() + beat, beat);
         beat.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        Line { out, writer, input, beat, unanswered: 0, sign: None, render: 0, asked: 0, _open: open }
+        Line { out: Out { to, waiting }, writer, _last, open, input, beat, unanswered: 0, taken: 0, sign: None, render: 0, asked: 0 }
     }
 
-    /// What comes in next. Nothing is lost when this is dropped before it has an answer.
+    /// What comes in next. While a lot waits to be sent nothing is read, so who never listens gets no more answers. Nothing
+    /// is lost when this is dropped before it has one.
     pub(crate) async fn hear(&mut self) -> Heard {
         loop {
             tokio::select! {
                 // An answer that is there already counts, however late it is read.
                 biased;
-                m = self.input.next() => {
+                m = async { self.out.room().await; self.input.next().await } => {
                     self.unanswered = 0;
                     match m {
                         Some(Ok(Message::Text(t))) => return Heard::Text(t),
@@ -93,13 +149,19 @@ impl Line {
                     }
                 }
                 _ = self.beat.tick() => {
+                    let Waiting { bytes, taken } = *self.out.waiting.borrow();
+                    // It is there and takes what it is sent, but hasn't come to the question yet.
+                    if bytes > 0 && taken > self.taken {
+                        self.unanswered = 0;
+                    }
+                    self.taken = taken;
                     if self.unanswered == UNANSWERED {
                         return Heard::Lost;
                     }
                     self.unanswered += 1;
                     self.ask();
                     if let Some(sign) = &self.sign {
-                        let _ = self.out.send(sign.clone());
+                        self.out.send(sign.clone());
                     }
                 }
             }
@@ -109,7 +171,7 @@ impl Line {
     fn ask(&mut self) {
         self.asked = self.render;
         let what = if self.render == 0 { vec![] } else { self.render.to_be_bytes().to_vec() };
-        let _ = self.out.send(Message::Ping(what));
+        self.out.send(Message::Ping(what));
     }
 
     /// This render of a live view has gone out. Now and then the other side is asked whether it has it.
@@ -123,5 +185,6 @@ impl Line {
     /// Lets go of a connection that is gone, with what still waits to be sent there.
     pub(crate) fn cut(self) {
         self.writer.abort();
+        drop(self.open.lock().unwrap().take());
     }
 }
