@@ -258,12 +258,8 @@ pub async fn as_of_now(store: &dyn ObjectStore, entry: &Value) -> Result<Value> 
     let rec = store.get(&format!("refs/env/{env}")).await.map_err(store_err)?;
     let rec = rec.map(|o| known_record(env, serde_json::from_str(&o.body).unwrap_or_default())).transpose()?;
     let serves = rec.as_ref().and_then(adoption_of);
-    let same = match &rec {
-        Some(r) if serves.is_some() => adopted(&rule, r.ns.as_deref(), &r.entries, &r.config),
-        _ => rule.adopt.is_none(),
-    };
     let mut now = entry.clone();
-    if let Some(r) = now.get_mut("rule").and_then(Value::as_object_mut).filter(|_| !same) {
+    if let Some(r) = now.get_mut("rule").and_then(Value::as_object_mut).filter(|_| rule.adopt != serves) {
         match serves {
             Some(a) => r.insert("adopt".into(), json!(a)),
             None => r.shift_remove("adopt"),

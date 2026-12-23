@@ -3154,7 +3154,8 @@ async fn landed(ws: &mut Workspace, a: &Args, json: bool, r: Landed) -> R<u8> {
 async fn sign_trust_change(ws: &mut Workspace, a: &Args, id: &str, json: bool) -> R<u8> {
     let trust = ws.envs.trust().await?.ok_or_else(|| err("usage", "this store has no trust root yet: shadow trust init"))?;
     let (se, _) = load_pending_trust(ws.store.as_ref(), id).await?.ok_or_else(|| err("missing", format!("no pending trust change {id}")))?;
-    let what = trust.describe_change(&renew::as_of_now(ws.store.as_ref(), &se.entry).await?).join("\n");
+    let entry = renew::as_of_now(ws.store.as_ref(), &se.entry).await?;
+    let what = trust.describe_change(&entry).join("\n");
     if json {
         eprintln!("{what}\n")
     } else {
@@ -3162,7 +3163,7 @@ async fn sign_trust_change(ws: &mut Workspace, a: &Args, id: &str, json: bool) -
     }
     let signers = approvers(ws, a, a.flag("key")).await?;
     let refs: Vec<&dyn Sign> = signers.iter().map(|s| s.as_ref()).collect();
-    let r = sign_and_land(ws.store.as_ref(), &trust, se.entry, &refs).await?;
+    let r = sign_and_land(ws.store.as_ref(), &trust, entry, &refs).await?;
     landed(ws, a, json, r).await
 }
 
