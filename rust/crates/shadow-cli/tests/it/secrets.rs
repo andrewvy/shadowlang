@@ -126,6 +126,9 @@ fn leak(_req: Request): Text / {{Http<other>, Secrets}} {{ body(Http.read(other,
 fn signBytes(req: Request): Text / {{Secrets}} {{ Bytes.hex(Secrets.hmac("sha256", Secrets.get("hookKey"), Bytes.fromText(Option.withDefault(Request.param(req, "msg"), "")))) }}
 fn sign(req: Request): Text / {{Secrets}} {{ Secrets.hmacSha256(Secrets.get("hookKey"), Option.withDefault(Request.param(req, "msg"), "")) }}
 fn signWithApi(_req: Request): Text / {{Secrets}} {{ Secrets.hmacSha256(Secrets.get("apiKey"), "x") }}
+fn dayKey(name: Text): Secret<Bytes> / {{Secrets}} {{ Secrets.deriveHmac("sha256", Secrets.get(name), Bytes.fromText("v1"), Bytes.fromText("day")) }}
+fn signDerived(req: Request): Text / {{Secrets}} {{ Bytes.hex(Secrets.hmac("sha256", dayKey("hookKey"), Bytes.fromText(Option.withDefault(Request.param(req, "msg"), "")))) }}
+fn revealDerived(_req: Request): Text / {{Secrets, Declassify}} {{ Bytes.hex(declassify(dayKey("apiKey"), "show it")) }}
 fn hookMatches(req: Request): Text / {{Secrets}} {{ if Secrets.matches(Secrets.get("hookKey"), Option.withDefault(Request.param(req, "t"), "")) {{ "yes" }} else {{ "no" }} }}
 fn picked(_req: Request): Text / {{Secrets}} {{ if Secret.equals(Secret.pick(Secrets.get("apiKey"), "k"), "s") {{ "picked" }} else {{ "no" }} }}
 fn resealed(_req: Request): Text / {{Secrets, Seal}} {{ Seal.seal("again", Secrets.get("apiKey")) }}
@@ -159,6 +162,8 @@ fn sendLeak(_req: Request): Response / {{Net<other>, Secrets}} {{ sent(Http.send
             "GET /sign/:msg=sign",
             "--route",
             "GET /signb/:msg=signBytes",
+            "--route",
+            "GET /signd/:msg=signDerived",
             "--route",
             "GET /signapi=signWithApi",
             "--route",
@@ -241,11 +246,15 @@ fn sendLeak(_req: Request): Response / {{Net<other>, Secrets}} {{ sent(Http.send
     let (status, body) = get("/sendleak").await;
     assert_eq!(status, 500);
     assert!(!body.contains("sk_live"));
-    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(b"whsec_HOOK").unwrap();
-    m.update(b"hello");
-    let mac = hex::encode(m.finalize().into_bytes());
+    let hmac = |key: &[u8], data: &[u8]| {
+        let mut m = <Hmac<Sha256> as Mac>::new_from_slice(key).unwrap();
+        m.update(data);
+        m.finalize().into_bytes()
+    };
+    let mac = hex::encode(hmac(b"whsec_HOOK", b"hello"));
     assert_eq!(get("/sign/hello").await, (200, mac.clone()));
     assert_eq!(get("/signb/hello").await, (200, mac));
+    assert_eq!(get("/signd/hello").await, (200, hex::encode(hmac(&hmac(b"v1whsec_HOOK", b"day"), b"hello"))));
     assert_eq!(get("/matches/whsec_HOOK").await, (200, "yes".to_string()));
     assert_eq!(get("/matches/whsec_NOPE").await, (200, "no".to_string()));
     // The program can't read it a character at a time, or seal a copy that forgets where it may go.
@@ -306,7 +315,7 @@ fn sendLeak(_req: Request): Response / {{Net<other>, Secrets}} {{ sent(Http.send
     }
 
     // Reading a value takes declassify, so the environment must grant Declassify on purpose.
-    let e = shadow_in(work, &["env", "create", "audit", "--grant", "Secrets", "--route", "GET /reveal=reveal"], None);
+    let e = shadow_in(work, &["env", "create", "audit", "--grant", "Secrets", "--route", "GET /reveal=reveal", "--route", "GET /derived=revealDerived"], None);
     assert!(e.status.success());
     let o = shadow_in(work, &["promote", "audit"], None);
     let said = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
@@ -318,6 +327,9 @@ fn sendLeak(_req: Request): Response / {{Net<other>, Secrets}} {{ sent(Http.send
     let (child, base, _log) = serve_env(work, "audit", Some(&work.join(".shadow/env-keys/audit.key")));
     let r = c.get(format!("{base}/reveal")).send().await.unwrap();
     assert_eq!(r.text().await.unwrap(), "sk_audit_1");
+    // A key derived from it is the bytes of that key.
+    let r = c.get(format!("{base}/derived")).send().await.unwrap();
+    assert_eq!(r.text().await.unwrap(), hex::encode(hmac(b"v1sk_audit_1", b"day")));
     drop(child);
 }
 

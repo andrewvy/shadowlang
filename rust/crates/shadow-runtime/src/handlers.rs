@@ -289,6 +289,12 @@ pub struct TestHandler {
     streams: Mutex<HashMap<i64, Vec<u8>>>,
 }
 
+/// What tests have for the value of an environment's secret, so that they can check the right key
+/// goes to the right place.
+fn placeholder(name: &str) -> Result<Vec<u8>, Error> {
+    Ok(format!("<secret {name}>").into_bytes())
+}
+
 /// The master key tests seal with (never a real one).
 pub const TEST_MASTER_KEY: [u8; 32] = [0x5e; 32];
 
@@ -384,12 +390,10 @@ impl EffectHandler for TestHandler {
                 keys.sort_by(|a, b| utf16_cmp(a, b));
                 Value::list(keys.into_iter().map(Value::text).collect())
             }
-            // Tests hold no real secret: each is a placeholder named for its secret, so a test
-            // can check the right key goes to the right place without any value.
+            // Tests hold no real secret ([placeholder]).
             "Secrets.get" => Value::env_secret(&s(0)),
             "Secrets.hmac" => {
-                // Tests hold placeholders: an environment secret's bytes are `<secret name>`.
-                let key = crate::crypto::secret_bytes(args.get(1).unwrap_or(&Value::Unit), &|n| Ok(format!("<secret {n}>").into_bytes()))?;
+                let key = crate::crypto::secret_bytes(args.get(1).unwrap_or(&Value::Unit), &placeholder)?;
                 let data = match args.get(2) {
                     Some(Value::Bytes(b)) => b.to_vec(),
                     _ => vec![],
@@ -400,16 +404,14 @@ impl EffectHandler for TestHandler {
                 Value::Bytes(Arc::new(mac))
             }
             "Secrets.hmacSha256" | "Secrets.matches" | "Secrets.reveal" => {
-                let key = match args.first() {
-                    Some(k) if k.env_secret_name().is_some() => format!("<secret {}>", k.env_secret_name().unwrap_or_default()),
-                    Some(Value::Secret(v)) => v.as_str().unwrap_or_default().to_string(),
-                    Some(Value::Text(n)) => format!("<secret {n}>"),
-                    _ => String::new(),
-                };
+                let secret = args.first().unwrap_or(&Value::Unit);
+                let key = crate::crypto::secret_bytes(secret, &placeholder)?;
                 match op {
-                    "Secrets.hmacSha256" => Value::text(hmac_sha256_hex(key.as_bytes(), s(1).as_bytes())),
-                    "Secrets.matches" => Value::Bool(crate::platform::same_bytes(key.as_bytes(), s(1).as_bytes())),
-                    _ => Value::text(key),
+                    "Secrets.hmacSha256" => Value::text(hmac_sha256_hex(&key, s(1).as_bytes())),
+                    "Secrets.matches" => Value::Bool(crate::platform::same_bytes(&key, s(1).as_bytes())),
+                    _ if secret.env_secret_name().is_some() => Value::text(String::from_utf8_lossy(&key)),
+                    // A key derived from one is bytes.
+                    _ => Value::Bytes(Arc::new(key)),
                 }
             }
             // Tests reach no other server: forward answers what it would have sent, as JSON, so

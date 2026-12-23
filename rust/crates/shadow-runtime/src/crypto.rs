@@ -46,7 +46,7 @@ pub(crate) fn call(rt: &Runtime, name: &str, a: &[Value]) -> Option<R<Value>> {
             }
             "Crypto.hmac" => {
                 let (alg, key, data) = (text_of(a.first()), bytes_of(a.get(1))?, bytes_of(a.get(2))?);
-                rt.charge((shadow_crypto::hash_cost(alg, key.len()) + shadow_crypto::hash_cost(alg, data.len()) + 2) as usize)?;
+                rt.charge(steps_of_hmac(alg, key.len(), data.len()))?;
                 match shadow_crypto::hmac(alg, key, data) {
                     Some(d) => Ok(Value::opt(Some(bytes_value(d)?))),
                     None => Ok(Value::none()),
@@ -88,7 +88,8 @@ pub(crate) fn call(rt: &Runtime, name: &str, a: &[Value]) -> Option<R<Value>> {
     })())
 }
 
-/// The tag of a key derived from a secret by `Secrets.deriveHmac`: [algorithm, secret, key prefix, data].
+/// The tag of a key that `Secrets.deriveHmac` made from a secret of the environment: a recipe,
+/// [algorithm, secret, key prefix, data].
 pub const DERIVED_SECRET: &str = "#derivedSecret";
 
 /// HMAC algorithms `Secrets.hmac` and `Secrets.deriveHmac` take: the `Crypto.hmac` ones, and
@@ -103,46 +104,103 @@ pub fn secrets_hmac(alg: &str, key: &[u8], data: &[u8]) -> Option<Vec<u8>> {
     shadow_crypto::hmac(alg, key, data)
 }
 
-/// `Secrets.deriveHmac(alg, key, keyPrefix, data)`: a sealed recipe; its bytes are made only
-/// where a handler uses the key ([secret_bytes]).
-pub fn derive_hmac(a: &[Value]) -> crate::eval::R<Value> {
-    let alg = a.first().and_then(|v| v.as_str()).unwrap_or_default().to_string();
-    if secrets_hmac(&alg, b"", b"").is_none() {
-        return crate::eval::fail("runtime", format!("Secrets.deriveHmac: {alg:?} is not an HMAC algorithm (sha1, sha256, sha384, sha512)"));
+/// `Secrets.deriveHmac(alg, key, keyPrefix, data)`. From a secret that the program holds itself it
+/// makes the new key at once. What comes from a secret of the environment stays sealed like it, a
+/// recipe: only a handler makes its bytes, where it uses them ([secret_bytes]).
+pub fn derive_hmac(a: &[Value]) -> R<Value> {
+    let alg = text_of(a.first());
+    if secrets_hmac(alg, b"", b"").is_none() {
+        return fail("runtime", format!("Secrets.deriveHmac: {alg:?} is not an HMAC algorithm (sha1, sha256, sha384, sha512)"));
     }
-    let key = match a.get(1) {
-        Some(k @ Value::Secret(_)) => k.clone(),
-        _ => return crate::eval::fail("runtime", "Secrets.deriveHmac derives from a Secret"),
+    let Some(key @ Value::Secret(_)) = a.get(1) else { return fail("runtime", "Secrets.deriveHmac derives from a Secret") };
+    let (prefix, data) = (bytes_of(a.get(2))?, bytes_of(a.get(3))?);
+    let made = match is_sealed(key) {
+        true => Value::ctor(DERIVED_SECRET, vec![Value::text(alg), key.clone(), bytes_value(prefix.to_vec())?, bytes_value(data.to_vec())?]),
+        false => bytes_value(secrets_hmac(alg, &[prefix, held(key)?].concat(), data).unwrap_or_default())?,
     };
-    let bytes = |i: usize| match a.get(i) {
-        Some(b @ Value::Bytes(_)) => b.clone(),
-        _ => Value::Bytes(std::sync::Arc::new(vec![])),
-    };
-    Ok(Value::Secret(std::sync::Arc::new(Value::ctor(DERIVED_SECRET, vec![Value::text(alg), key, bytes(2), bytes(3)]))))
+    Ok(Value::Secret(std::sync::Arc::new(made)))
 }
 
-/// A secret's bytes where a handler uses it: an environment secret through `env` (which checks
-/// what it is for), a derived key by running its recipe, a program's own as it holds it.
-pub fn secret_bytes(v: &Value, env: &dyn Fn(&str) -> Result<Vec<u8>, crate::eval::Error>) -> Result<Vec<u8>, crate::eval::Error> {
-    if let Some(n) = v.env_secret_name() {
-        return env(n);
-    }
+/// Whether the environment keeps what is in this secret: it is one of its own, or a key derived
+/// from one.
+pub(crate) fn is_sealed(v: &Value) -> bool {
+    v.env_secret_name().is_some() || recipe(v).is_some()
+}
+
+/// The recipe of a key derived from a secret of the environment.
+fn recipe(v: &Value) -> Option<&CtorVal> {
     match v {
         Value::Secret(x) => match &**x {
-            Value::Ctor(c) if &*c.c == DERIVED_SECRET => {
-                let alg = c.a.first().and_then(|v| v.as_str()).unwrap_or_default();
-                let base = secret_bytes(c.a.get(1).unwrap_or(&Value::Unit), env)?;
-                let raw = |i: usize| match c.a.get(i) {
-                    Some(Value::Bytes(b)) => b.to_vec(),
-                    _ => vec![],
-                };
-                let key = [raw(2), base].concat();
-                secrets_hmac(alg, &key, &raw(3)).ok_or_else(|| crate::eval::rt_error("runtime", format!("{alg:?} is not an HMAC algorithm")))
-            }
-            Value::Text(t) => Ok(t.as_str().as_bytes().to_vec()),
-            Value::Bytes(b) => Ok(b.to_vec()),
+            Value::Ctor(c) if &*c.c == DERIVED_SECRET => Some(c),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The recipes of a derived key, the last one first, and the secret that the first began with. A
+/// program can make as many as it likes, so whoever goes through them does it in a loop.
+fn recipes(v: &Value) -> (Vec<&CtorVal>, &Value) {
+    let (mut found, mut at) = (vec![], v);
+    while let Some(c) = recipe(at) {
+        found.push(c);
+        at = c.a.get(1).unwrap_or(&Value::Unit);
+    }
+    (found, at)
+}
+
+/// What a recipe says of the HMAC it makes: the algorithm, what goes before the key, and the data.
+fn parts(c: &CtorVal) -> (&str, &[u8], &[u8]) {
+    let bytes = |i: usize| bytes_of(c.a.get(i)).unwrap_or_default();
+    (text_of(c.a.first()), bytes(2), bytes(3))
+}
+
+/// The name of the environment's secret that a derived key comes from.
+pub(crate) fn derived_from(v: &Value) -> Option<&str> {
+    recipe(v)?;
+    recipes(v).1.env_secret_name()
+}
+
+/// The bytes of a secret that the program holds itself.
+fn held(v: &Value) -> Result<&[u8], crate::eval::Error> {
+    match v {
+        Value::Secret(x) => match &**x {
+            Value::Text(t) => Ok(t.as_str().as_bytes()),
+            Value::Bytes(b) => Ok(b),
             _ => Err(crate::eval::rt_error("runtime", "this secret holds neither text nor bytes")),
         },
         _ => Err(crate::eval::rt_error("runtime", "expected a Secret")),
     }
+}
+
+/// A secret's bytes where a handler uses it: an environment secret through `env` (which checks
+/// what it is for), a derived key by running its recipes, a program's own as it holds it.
+pub fn secret_bytes(v: &Value, env: &dyn Fn(&str) -> Result<Vec<u8>, crate::eval::Error>) -> Result<Vec<u8>, crate::eval::Error> {
+    let (recipes, first) = recipes(v);
+    let mut key = match first.env_secret_name() {
+        Some(n) => env(n)?,
+        None => held(first)?.to_vec(),
+    };
+    for (alg, prefix, data) in recipes.into_iter().rev().map(parts) {
+        key = secrets_hmac(alg, &[prefix, &key].concat(), data).ok_or_else(|| crate::eval::rt_error("runtime", format!("{alg:?} is not an HMAC algorithm")))?;
+    }
+    Ok(key)
+}
+
+/// The steps of an HMAC with a key and data of these lengths.
+fn steps_of_hmac(alg: &str, key: usize, data: usize) -> usize {
+    (shadow_crypto::hash_cost(alg, key) + shadow_crypto::hash_cost(alg, data) + 2) as usize
+}
+
+/// What `Secrets.deriveHmac` takes: an HMAC, though from a sealed secret it only keeps a recipe.
+pub(crate) fn work_of_derive(a: &[Value]) -> usize {
+    let size = |i: usize| bytes_of(a.get(i)).map_or(0, <[u8]>::len);
+    let key = a.get(1).and_then(|k| held(k).ok()).map_or(0, <[u8]>::len);
+    steps_of_hmac(text_of(a.first()), size(2).saturating_add(key), size(3)) * crate::cost::STEP
+}
+
+/// What it takes to make the bytes of a derived key, nothing for any other secret.
+pub(crate) fn work_of_recipes(v: &Value) -> usize {
+    let steps = recipes(v).0.into_iter().map(parts).map(|(alg, prefix, data)| steps_of_hmac(alg, prefix.len(), data.len()));
+    steps.fold(0, usize::saturating_add).saturating_mul(crate::cost::STEP)
 }
