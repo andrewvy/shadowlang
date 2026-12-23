@@ -4,17 +4,28 @@
 //! writes: create-only puts (If-None-Match: *), compare-and-swap puts
 //! (If-Match), reads, and listing for tools and GC. The same code then runs on
 //! memory, a local directory, or a bucket.
+//!
+//! Built for WebAssembly there are no threads and no sockets, so only memory is
+//! left: buckets, packs and the Hub's client are not compiled, and [`off_thread`] runs in place.
 
+#[cfg(not(target_family = "wasm"))]
 pub mod bucket;
+#[cfg(not(target_family = "wasm"))]
 pub mod cache;
+#[cfg(not(target_family = "wasm"))]
 pub mod check;
+#[cfg_attr(target_family = "wasm", path = "http_none.rs")]
 pub mod http;
 pub mod latency;
 pub mod nsdelta;
+#[cfg(not(target_family = "wasm"))]
 pub mod pack;
+#[cfg(not(target_family = "wasm"))]
 pub mod packed;
+#[cfg(not(target_family = "wasm"))]
 pub mod packhost;
 pub mod recent;
+#[cfg(not(target_family = "wasm"))]
 pub mod sigv4;
 
 use async_trait::async_trait;
@@ -29,6 +40,9 @@ use std::sync::Mutex;
 /// in tens of milliseconds and many in about the same time, so the few hundred definitions
 /// behind a page take a handful of waits.
 pub const PARALLEL_READS: usize = 64;
+
+/// How many create-only writes a store has in flight at once ([`ObjectStore::put_many`]).
+pub const PUT_MANY_IN_FLIGHT: usize = 16;
 
 /// How many threads a folder store spreads a batch of reads or writes over: each file costs a
 /// few system calls (and, on Windows, a virus scanner's look), which other threads can overlap.
@@ -278,8 +292,30 @@ fn split_even<T>(items: Vec<T>, n: usize) -> Vec<Vec<T>> {
     out
 }
 
+/// Percent-encode like JavaScript's encodeURIComponent.
+pub fn encode_component(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Run `f`, which computes or blocks, on a thread where that holds up nobody else. The error says
+/// that it panicked, and how. WebAssembly has one thread, so there `f` runs right here.
+pub async fn off_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> std::result::Result<T, String> {
+    #[cfg(not(target_family = "wasm"))]
+    return tokio::task::spawn_blocking(f).await.map_err(|e| e.to_string());
+    #[cfg(target_family = "wasm")]
+    Ok(f())
+}
+
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> std::io::Result<T> + Send + 'static) -> Result<T> {
-    tokio::task::spawn_blocking(f).await.map_err(|e| StoreError::Store(e.to_string()))?.map_err(StoreError::from)
+    off_thread(f).await.map_err(StoreError::Store)?.map_err(StoreError::from)
 }
 
 #[async_trait]
@@ -297,13 +333,13 @@ impl ObjectStore for DirStore {
         let parts = split_even(keys.to_vec(), FOLDER_THREADS);
         let tasks = parts.into_iter().map(|part| {
             let s = self.0.clone();
-            tokio::task::spawn_blocking(move || part.iter().map(|k| read_body(&s, k)).collect::<Vec<_>>())
+            off_thread(move || part.iter().map(|k| read_body(&s, k)).collect::<Vec<_>>())
         });
         let mut out = Vec::with_capacity(keys.len());
         for t in futures::future::join_all(tasks).await {
             match t {
                 Ok(rs) => out.extend(rs),
-                Err(e) => return keys.iter().map(|_| Err(StoreError::Store(e.to_string()))).collect(),
+                Err(e) => return keys.iter().map(|_| Err(StoreError::Store(e.clone()))).collect(),
             }
         }
         out

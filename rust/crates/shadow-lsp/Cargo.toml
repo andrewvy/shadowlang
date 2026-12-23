@@ -15,10 +15,13 @@ shadow-deploy.workspace = true
 shadow-tools.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "io-util", "io-std"] }
+tokio.workspace = true
 async-trait.workspace = true
 indexmap.workspace = true
 regex = "1"
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+tokio = { workspace = true, features = ["io-std"] }
 
 [dev-dependencies]
 shadow-libs.workspace = true

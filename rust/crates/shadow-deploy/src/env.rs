@@ -1236,7 +1236,7 @@ impl Environments {
         }
         let defs = FrozenDefs::of(&self.cb);
         let h2 = h.clone();
-        let run = tokio::task::spawn_blocking(move || {
+        let run = shadow_store::off_thread(move || {
             let handler = Arc::new(TestHandler::new(Some(defs.clone())));
             let rt = Runtime::new(defs, RuntimeOptions { handler, granted: Some(std::collections::HashSet::new()), fuel: Some(ROUTER_FUEL) });
             rt.call(&h2, vec![]).map_err(|e| e.message()).and_then(|v| flatten(&v))
@@ -1892,7 +1892,7 @@ impl Environments {
             }
             let defs = FrozenDefs::of(&self.cb);
             let hh = h.clone();
-            let r = tokio::task::spawn_blocking(move || {
+            let r = shadow_store::off_thread(move || {
                 let handler = Arc::new(TestHandler::new(Some(defs.clone())));
                 let rt = Runtime::new(defs, RuntimeOptions { handler, granted: Some(Default::default()), fuel: Some(1_000_000) });
                 rt.call(&hh, vec![]).map(|v| shadow_runtime::show_value(&v)).map_err(|e| e.message())
@@ -1923,7 +1923,7 @@ impl Environments {
         }
         let defs = FrozenDefs::of(&self.cb);
         let h = h.to_string();
-        let run = tokio::task::spawn_blocking(move || {
+        let run = shadow_store::off_thread(move || {
             let handler = Arc::new(TestHandler::new(Some(defs.clone())));
             let rt = Runtime::new(defs, RuntimeOptions { handler, granted: None, fuel: Some(1_000_000) });
             match rt.call(&h, vec![]) {
@@ -2408,7 +2408,7 @@ impl Environments {
             }
         }
         let store = self.store();
-        let made = tokio::task::spawn_blocking(move || {
+        let made = shadow_store::off_thread(move || {
             let handler = Arc::new(shadow_runtime::handlers::StaticHandler::new(store, before));
             let mut linked: Vec<Arc<shadow_runtime::value::DerivedVal>> = vec![];
             for h in cands.iter().take(MAX_STATIC_PAGES) {
@@ -3537,6 +3537,7 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
 }
 
 /// A Hub changes environments itself: one call each, made next to the bucket.
+#[cfg(not(target_family = "wasm"))]
 #[async_trait::async_trait]
 impl RemoteEnvs for shadow_store::http::HttpStore {
     async fn env_call(&self, env: &str, op: &str, body: Value) -> Result<Value> {
@@ -3552,6 +3553,7 @@ impl RemoteEnvs for shadow_store::http::HttpStore {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn refused(e: std::result::Result<shadow_store::http::HubError, shadow_store::StoreError>) -> crate::Error {
     match e {
         Ok(h) => Box::new(ShadowError::new(&h.code, h.message, None, h.detail, DiagParts::default())),

@@ -108,6 +108,17 @@ pub fn deep_enough_to_stop() -> bool {
     stack_room().is_some_and(|r| r < RED_ZONE)
 }
 
+/// Run `f`, one level deeper on the Rust stack, or None when there is no room for it. A
+/// coroutine's stack is a large reservation, so stop before it runs out; elsewhere the stack
+/// grows instead of overflowing.
+#[inline(always)]
+pub(crate) fn with_room<T>(f: impl FnOnce() -> T) -> Option<T> {
+    if in_coroutine() {
+        return if deep_enough_to_stop() { None } else { Some(f()) };
+    }
+    Some(stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, f))
+}
+
 struct Restore {
     current: *const CoYielder,
     limit: usize,
