@@ -115,7 +115,7 @@ pub async fn data(envs: &mut Environments, about: &About, names: &[&str]) -> R<V
         }
         About::Promotion { env, id } => {
             let r = envs.review(env, id).await?;
-            json!({ "request": r.request, "evidence": r.evidence, "matches": r.matches, "changes": r.intents, "approvals": r.approvals })
+            json!({ "request": r.request, "evidence": r.evidence, "matches": r.matches, "changes": r.intents, "takesBack": r.takes_back, "approvals": r.approvals })
         }
         About::Trust(id) => {
             let (what, by, signed) = trust_change(envs, id).await?;
