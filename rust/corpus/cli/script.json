@@ -316,7 +316,7 @@
   },
   {
     "code": 0,
-    "stdout": "(no open requests)\n",
+    "stdout": "No open requests\n",
     "stderr": ""
   },
   {

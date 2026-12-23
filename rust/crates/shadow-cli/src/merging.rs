@@ -82,7 +82,8 @@ impl Coming {
             _ => return Ok(Coming { into: branch.into(), from: String::new(), heads: vec![], changes: vec![], ns: NsMap::new() }),
         };
         let heads = if from.is_empty() {
-            vec![ws.envs.change_meant(named).await?]
+            let meant = ws.envs.change_meant(named).await?;
+            vec![ws.envs.cb.change_id(&meant).await?]
         } else {
             match ws.envs.cb.get_branch(from).await? {
                 Some((ptr, _)) => ws.envs.cb.branch_heads(&ptr).await?,

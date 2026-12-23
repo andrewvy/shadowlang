@@ -1078,6 +1078,7 @@ shadow request reopen
 shadow request revise
 shadow request show
 shadow requests
+shadow requests --all
 shadow requests --env
 shadow rollback
 shadow rollback --data
@@ -1153,6 +1154,8 @@ shadow store serve
 shadow store token
 shadow store upgrade
 shadow store verify
+shadow switch
+shadow switch --new
 shadow test
 shadow trust
 shadow trust --agent
