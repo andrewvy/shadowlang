@@ -234,6 +234,80 @@ async fn a_changed_copy_says_whose_change_it_replaces_unless_that_was_seen() {
     assert_eq!(conflicts(&e), ["hello"]);
 }
 
+const PARTS: &str = "fn waiting(names: List<Text>): Text { Text.join(names, \", \") }\n";
+
+const PAGE: &str = r#"type View = { open: List<Text> }
+
+fn body(v: View): Text { waiting(v.open) }
+
+fn page(): Text { body(View { open: ["one"] }) }
+"#;
+
+#[tokio::test]
+async fn a_file_brings_what_stayed_on_an_older_version_to_the_one_of_now() {
+    let mut w = world().await;
+    let ada = w.folder("ada");
+    w.save(&ada, "parts.shd", PARTS).await;
+    w.save(&ada, "page.shd", PAGE).await;
+    let done = w.save(&ada, "parts.shd", "fn waiting(n: Int): Text { Int.toText(n) }\n").await;
+    assert_eq!(done.edit.todos.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["body"]);
+
+    // `body` reads as before. Nobody changed it, so it isn't newer on main.
+    let page = PAGE.replace("open: List<Text>", "open: Int").replace(r#"["one"]"#, "1");
+    let tried = w.draft(&ada, "page.shd", &page).await;
+    assert!(tried.edit.is_some() && tried.left.is_empty());
+    let done = w.save(&ada, "page.shd", &page).await;
+    assert!(done.left.is_empty() && done.edit.todos.is_empty());
+    assert!(w.has("body", "waiting(v.open)").await && w.has("page", "open: 1").await);
+}
+
+#[tokio::test]
+async fn what_stayed_on_an_older_version_goes_on_so_where_it_does_not_fit() {
+    let mut w = world().await;
+    let (ada, kim) = (w.folder("ada"), w.folder("kim"));
+    w.save(&ada, "parts.shd", PARTS).await;
+    w.save(&ada, "page.shd", PAGE).await;
+    w.save(&ada, "parts.shd", "fn waiting(n: Int): Text { Int.toText(n) }\n").await;
+    let left = |done: &Outcome| done.edit.todos.iter().map(|t| (t.name.clone(), t.error.clone())).collect::<Vec<_>>();
+    let body = [("body".to_string(), "mismatched types, expected `Int`, found `List<Text>` (line 3, col 34)".to_string())];
+
+    // Something else in the file changed, also in a folder that never saved it. And nothing did.
+    for (who, word) in [(&ada, "two"), (&kim, "three"), (&kim, "three")] {
+        let done = w.save(who, "page.shd", &PAGE.replace("one", word)).await;
+        assert_eq!(left(&done), body);
+        assert!(done.left.is_empty() && w.has("body", "#").await && w.has("page", word).await);
+    }
+    // What has to be changed is what doesn't fit, also where that is seen only elsewhere.
+    let e = w.refused(&kim, "page.shd", &PAGE.replace("List<Text>", "Option<Text>").replace("[\"one\"]", "None")).await;
+    assert!(e.text.contains("- body: ") && !e.text.contains("- page: "), "{}", e.text);
+    let e = w.refused(&kim, "page.shd", &PAGE.replace("waiting(v.open)", "waiting(v.open) ++ \".\"")).await;
+    assert!(e.text.contains("- body: mismatched types: expected `Int`, found `List<Text>`"), "{}", e.text);
+    let page = PAGE.replace("waiting(v.open)", "waiting(List.length(v.open))");
+    assert!(left(&w.save(&kim, "page.shd", &page).await).is_empty());
+}
+
+#[tokio::test]
+async fn a_pull_leaves_what_no_file_can_say() {
+    let mut w = world().await;
+    let (morgan, ada) = (w.folder("morgan"), w.folder("ada"));
+    for who in [&morgan, &ada] {
+        w.save(who, "parts.shd", PARTS).await;
+        w.save(who, "page.shd", PAGE).await;
+    }
+    w.save(&ada, "page.shd", &PAGE.replace("waiting(v.open)", "\"Open: \" ++ waiting(v.open)")).await;
+    w.save(&ada, "parts.shd", "fn waiting(n: Int): Text { Int.toText(n) }\n").await;
+    assert!(w.has("body", "\"Open: \" ++ #").await);
+
+    let (text, took, both) = w.pull(&morgan, "page.shd", PAGE).await;
+    assert_eq!((text.as_str(), names(&took), names(&both)), (PAGE, vec![], vec!["body"]));
+    assert_eq!(both[0].became, Became::Behind(vec!["waiting".into()]));
+    assert_eq!(both[0].both("page.shd", "main"), "`body` is newer on main, where it still uses an older waiting");
+    // It stays newer there.
+    let done = w.save(&morgan, "page.shd", &PAGE.replace("one", "two")).await;
+    assert_eq!(names(&done.left), ["body"]);
+    assert!(w.has("body", "\"Open: \" ++ #").await && w.has("page", "two").await);
+}
+
 #[tokio::test]
 async fn a_renamed_definition_does_not_come_back_under_its_old_name() {
     let mut w = world().await;
@@ -512,7 +586,7 @@ async fn a_draft_has_the_newest_of_a_file_and_of_the_branch() {
     let (ada, morgan) = (w.folder("ada"), w.folder("morgan"));
     // One that is on no branch yet is all new.
     let new = w.draft(&morgan, "app.shd", FILE).await;
-    assert!(new.edit.is_some_and(|e| e.source.as_deref() == Some(FILE)) && new.left.is_empty() && new.both.is_empty());
+    assert!(new.edit.is_some_and(|e| e.request.source.as_deref() == Some(FILE)) && new.left.is_empty() && new.both.is_empty());
     w.save(&morgan, "app.shd", FILE).await;
     w.save(&ada, "app.shd", FILE).await;
     let saved = w.draft(&morgan, "app.shd", &FILE.replace("{ 1 }", "{\n  1\n}")).await;
@@ -528,6 +602,6 @@ async fn a_draft_has_the_newest_of_a_file_and_of_the_branch() {
     assert_eq!(d.says.keys().filter(|k| other(k)).collect::<Vec<_>>(), ["home", "old"]);
     // It isn't saved by that: what both changed is still to be settled.
     assert_eq!(conflicts(&*w.refused(&morgan, "app.shd", &text).await), ["home"]);
-    w.edit("human:morgan", d.edit.unwrap()).await;
+    w.edit("human:morgan", d.edit.unwrap().request).await;
     assert!(w.has("hello", "Hi").await && w.has("home", "\"me\"").await && w.has("old", "2").await);
 }

@@ -3103,7 +3103,7 @@ greetings: you/greetings 1.0.0 -> 2.0.0, signed by SHA256:GNDke0DT... (software 
 ```
 ✓ main is now plush-beaver df0873
   ~ greetings (1 name)
-  ! greetAll still uses the old version: mismatched types
+  ! greetAll still uses the old version: mismatched types, expected `fn(Text) -> _`, found `fn(Text, Text) -> Text`
 ```
 
 When two branches each moved the same library, a merge holds it as one conflict, under its alias. The branch has one of the two releases, whole, and nothing is promoted until `shadow lib upgrade` or `shadow lib remove` settles which one stays.

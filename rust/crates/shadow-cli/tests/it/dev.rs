@@ -230,6 +230,30 @@ async fn what_others_save_shows_too() {
 }
 
 #[tokio::test]
+async fn what_the_branch_left_on_an_older_version_goes_on_so_until_it_fits() {
+    let sums = "fn total(xs: List<Int>): Text { Int.toText(List.fold(xs, 0, fn(a, b) => a + b)) }\n";
+    let app = "fn home(): Html { <p>{total([1, 2])}</p> }\nfn router(): Router { Router.routes([Route.get(\"/\", home)]) }\n";
+    let dir = project(&[("sums.shd", sums), ("app.shd", app)]);
+    let work = dir.path();
+    ok(work, &["save", "sums.shd", "app.shd"]);
+    write(work, "sums.shd", "fn total(xs: List<Text>): Text { Text.join(xs, \"+\") }\n");
+    let why = "! home still uses the old version: mismatched types, expected `List<Text>`, found `List<Int>`";
+    let said = ok(work, &["save", "sums.shd"]);
+    assert!(said.contains(why), "{said}");
+
+    let dev = Dev::start(work, &[]);
+    dev.until(why);
+    assert!(dev.page("/").await.contains("<p>3</p>"));
+    write(work, "app.shd", &app.replace("[1, 2]", "[\"1\", \"2\"]"));
+    dev.until("✓ app.shd  ~ home");
+    assert!(dev.page("/").await.contains("<p>1+2</p>"));
+    // Said once, and again when it is so again.
+    write(work, "app.shd", app);
+    dev.until(why);
+    assert!(dev.page("/").await.contains("<p>3</p>"));
+}
+
+#[tokio::test]
 async fn it_has_the_routes_and_settings_of_the_projects_own_environment() {
     let app = "fn hello(): Html / {Config} { <h1>{Option.withDefault(Config.get(\"greeting\"), \"Hello\")}</h1> }\n";
     let dir = project(&[("app.shd", app)]);
