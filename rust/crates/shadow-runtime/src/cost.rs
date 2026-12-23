@@ -415,14 +415,14 @@ mod tests {
         Response.status Response.body Response.isOk Response.file Response.events Response.namedEvents
         Response.socket Response.binarySocket Response.socketWith Response.binarySocketWith
         Auth.bearer Secrets.deriveHmac Layer.requestId Layer.securityHeaders
-        Field.get Field.set Field.update Field.path Field.values Table.ref
+        Field.get Field.set Field.update Field.path Field.values Field.attach Table.ref
         Asset.url Asset.size Asset.mediaType Asset.sha256 Asset.width Asset.height Asset.fromFile
         Derived.key Derived.url Image.width Image.height";
 
     /// They charge as they go.
     const COUNTING: &str = "
         == != List.sort List.contains List.dedup List.max List.min
-        Text.of Html.of Html.attr Json.decode
+        Text.of Html.of Html.attr Json.decode Field.attributes
         Task.all Task.map Task.mapUpTo Task.race
         Crypto.hash Crypto.hmac Crypto.verify Crypto.checkKey Crypto.equal Crypto.pbkdf2
         Image.crop Image.resize@1 Layer.etag";

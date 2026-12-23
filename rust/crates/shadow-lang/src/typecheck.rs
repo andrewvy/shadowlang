@@ -163,7 +163,7 @@ pub struct CheckResult {
 /// reads (`Encode` and `Decode`). The other built-in traits say how a value is shown, and code may
 /// differ on that. What a trait of your own is for, only you know.
 pub fn has_to_agree(trait_: &str) -> bool {
-    matches!(trait_, "Encode" | "Decode") || values_depend_on(trait_)
+    matches!(trait_, "Encode" | "Decode" | "Attributes") || values_depend_on(trait_)
 }
 
 /// A `Patch` is written as what it sets, not as the variant it is: only its type says so.
@@ -1462,6 +1462,11 @@ impl<'e> Checker<'e> {
                             &[],
                         ));
                     }
+                }
+                "Field.attach" | "Field.attributes" => {
+                    let Some(Type::Named { args: Some(field), .. }) = params.first() else { continue };
+                    let attribute = if let Type::List { a } = &*ret { a } else { &params[1] };
+                    self.check_attribute(attribute, &field[1], at(params.len() - 1))?;
                 }
                 name if carries(name) => {
                     let whose = if r.name.starts_with("Jobs.") {
@@ -3530,6 +3535,9 @@ impl<'e> Checker<'e> {
         {
             return self.check_column_impl(d, im.named, head);
         }
+        if let Some(im) = d.impl_.as_ref().filter(|im| matches!(im.trait_.as_str(), "FieldAttribute" | "Attributes")) {
+            return self.check_attribute_impl(d, im.trait_ == "FieldAttribute", im.named);
+        }
         let Some(im) = d.impl_.as_ref().filter(|im| !im.named && has_to_agree(&im.trait_) && builtin_typedef(&im.trait_).is_some()) else { return Ok(()) };
         let Type::Fn { ret, .. } = &d.sig else { return Ok(()) };
         let Type::Named { args: Some(args), .. } = &**ret else { return Ok(()) };
@@ -3563,6 +3571,26 @@ impl<'e> Checker<'e> {
             ))]),
             &[],
         ))
+    }
+
+    /// The impls behind attributes say nothing about their type parameters, and that a type is an
+    /// attribute is true of all its values.
+    fn check_attribute_impl(&mut self, d: &TermDef, marker: bool, named: bool) -> CR<()> {
+        let head = impl_head(d).cloned().unwrap_or(Type::Unit);
+        let args = if let Type::Named { args: Some(args), .. } = &head { &args[..] } else { &[] };
+        let plain = args.iter().enumerate().all(|(i, a)| *a == Type::Param { i: i as u32 });
+        let (tn, shown) = (if marker { "FieldAttribute" } else { "Attributes" }, self.show(&head));
+        let (msg, label) = if marker && named {
+            (format!("an impl of `{tn}` has no name"), "a type is an attribute or isn't")
+        } else if !flat_bounds(d.tparams.as_deref()).is_empty() || !plain {
+            (format!("an impl of `{tn}` is for a type with any type parameters"), "not for every use of the type")
+        } else if marker && args.len() > 1 {
+            (format!("{} can't be an attribute", tick(&shown)), "an attribute has at most one type parameter, the type of the field")
+        } else {
+            return Ok(());
+        };
+        let parts = DiagParts { span: d.spans.as_ref().map(|s| s.name), ..Default::default() }.label(label);
+        Err(self.fail("S0323", msg, parts, &[]))
     }
 
     /// Fill in the dictionaries the checker chose, once every type is known.
@@ -3780,8 +3808,11 @@ impl<'e> Checker<'e> {
                 &[],
             ));
         }
-        if trait_ == "Column" {
-            return self.column_dict(&t, w);
+        match trait_ {
+            "Column" => return self.column_dict(&t, w),
+            "Attributes" => return self.attributes_dict(&t, w),
+            "FieldAttribute" => return self.attribute_dict(&t, w),
+            _ => {}
         }
         if let Some(i) = self.impl_of(trait_, &t, w)? {
             return Ok(i);
@@ -4293,6 +4324,95 @@ impl<'e> Checker<'e> {
             DiagParts::default().label(format!("{} needs {}", tick(&w.via), tick(&format!("Column<{shown}>")))).note(note).help(vec![Help::msg(help)]),
             &[],
         ))
+    }
+
+    /// Attributes: what the fields of a record have before them, and those of the records inside
+    /// it. Every type has it, most with nothing to say. The impls are part of the dictionary, so
+    /// that code which reads a type's attributes changes when they do.
+    fn attributes_dict(&mut self, t: &Type, w: &Want) -> CR<Expr> {
+        let (mut seen, mut impls, mut params) = (vec![], vec![], vec![]);
+        self.attributes_inside(t, w, &mut seen, &mut impls, &mut params)?;
+        let slots: Vec<u32> = params.iter().map(|(i, _)| *i).collect();
+        // What it doesn't look into may as well be anything.
+        let ty = map_type(t.clone(), &mut |x| match x {
+            Type::Param { i } => slots.iter().position(|s| *s == i).map_or(Type::Unit, |i| Type::Param { i: i as u32 }),
+            Type::Var { .. } => Type::Unit,
+            x => x,
+        });
+        let dicts = params.into_iter().map(|(_, d)| d).collect();
+        Ok(Expr::new(ExprKind::Derive { trait_: "Attributes".into(), ty, d: DerivedDict::join(dicts, impls, vec![]) }))
+    }
+
+    fn attributes_inside(&mut self, t: &Type, w: &Want, seen: &mut Vec<Type>, impls: &mut Vec<Expr>, params: &mut Vec<(u32, Expr)>) -> CR<()> {
+        let t = self.zonk(t);
+        let (h, args) = match &t {
+            Type::Param { i } if params.iter().all(|(x, _)| x != i) => {
+                let d = self.dict_for("Attributes", &t, w)?;
+                params.push((*i, d));
+                return Ok(());
+            }
+            Type::Named { h, args } if !seen.contains(&t) => (h, args.as_deref().unwrap_or_default()),
+            _ => return Ok(()),
+        };
+        seen.push(t.clone());
+        if let Some((r, _)) = self.own_impl("Attributes", &t, w)?
+            && !impls.contains(&r)
+        {
+            impls.push(r);
+        }
+        let td = self.type_def(h)?;
+        if td.opaque.is_some() || td.trait_ || td.effect {
+            return Ok(());
+        }
+        let fields = FieldTypes::of(&td, h, args).record.unwrap_or_default();
+        fields.iter().try_for_each(|(_, x)| self.attributes_inside(x, w, seen, impls, params))
+    }
+
+    /// FieldAttribute: a type whose values can stand before a field, because its library says so.
+    fn attribute_dict(&mut self, t: &Type, w: &Want) -> CR<Expr> {
+        if let Some((r, _)) = self.own_impl("FieldAttribute", t, w)? {
+            // Which type it is, whatever its type parameter: that one is the field's type.
+            let Type::Named { h, args } = t else { unreachable!("an impl for {t:?}") };
+            let ty = Type::Named { h: h.clone(), args: args.as_ref().map(|a| vec![Type::Unit; a.len()]) };
+            return Ok(Expr::new(ExprKind::Derive { trait_: "FieldAttribute".into(), ty, d: DerivedDict::join(vec![], vec![r], vec![]) }));
+        }
+        let shown = self.show(t);
+        let (label, help) = match t {
+            Type::Fn { params, .. } => (
+                "a function".to_string(),
+                format!("call it, as in `#[form.label({})]`", if params.is_empty() { "" } else { "\"In stock\"" }),
+            ),
+            Type::Named { h, .. } if h == "TableRule" => {
+                ("this is a rule of a table".to_string(), "write it above the table, as in `#[db.unique(.code)] table products: Table<Text, Product>`".to_string())
+            }
+            _ => (
+                format!("this is {}", tick(&shown)),
+                "a field takes `#[was(\"oldName\")]`, and values that a library made for it, such as `form.label(\"In stock\")`. The library of a type says so with `impl FieldAttribute<Label> {}`".to_string(),
+            ),
+        };
+        Err(self.fail("S0328", format!("{} is not an attribute of a field", tick(&shown)), DiagParts::default().label(label).help(vec![Help::msg(help)]), &[]))
+    }
+
+    /// The type of an attribute at a field of type `of`: known, and if it has a type parameter, as
+    /// `Rule<a>` has, that one is the field's type. So whoever reads the attributes of a
+    /// `Field<r, a>` gets `Rule<a>` without looking at what `a` is.
+    fn check_attribute(&mut self, attribute: &Type, of: &Type, at: Option<Arc<NodeSpan>>) -> CR<()> {
+        let parts = || DiagParts { span: at.as_deref().map(span_of_node), ..Default::default() };
+        let t = self.zonk(attribute);
+        if matches!(t, Type::Param { .. } | Type::Var { .. }) {
+            let parts =
+                parts().label("which attribute is not known here").note("a type parameter doesn't say which: a field can have attributes of several types");
+            let help = "say it in the type, as in `let labels: List<form.Label> = Field.attributes(at);`";
+            return Err(self.fail("S0328", "an attribute needs a type of its own", parts.help(vec![Help::msg(help)]), &[]));
+        }
+        let Type::Named { args: Some(args), .. } = &t else { return Ok(()) };
+        let Some(arg) = args.first() else { return Ok(()) };
+        if self.unify(arg, of, 0).is_ok() {
+            return Ok(());
+        }
+        let (shown, of) = (self.show(&t), self.show(of));
+        let parts = parts().label(format!("this is {}", tick(&shown)));
+        Err(self.fail("S0328", format!("{} is not for a field of type {}", tick(&shown), tick(&of)), parts, &[]))
     }
 
     fn column_type(&self, t: &Type) -> CR<Option<ColumnType>> {
@@ -4834,6 +4954,8 @@ fn has_rule(name: &str) -> bool {
         || matches!(
             name,
             "Durable.all"
+                | "Field.attach"
+                | "Field.attributes"
                 | "Secrets.hmac"
                 | "Secrets.deriveHmac"
                 | "Derived.of"

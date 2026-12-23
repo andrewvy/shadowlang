@@ -18,7 +18,7 @@ pub opaque type Records<k, r, e> = {
   shown: List<internal.Shown<r>>, name: Option<fn(r) -> Text>, search: List<fn(Text) -> db.Cond<r>>, only: db.Cond<r>, order: Option<db.Sort<r>>, size: Int,
   edits: Option<fn(r) -> form.Form<r>>, adds: Option<internal.Adding<k, r, {e}>>, removes: Bool, tells: Option<fn(Change<k, r>) -> Unit / {e}>,
   toKey: fn(Text) -> Option<k>, fromKey: fn(k) -> Text, mark: fn(r) -> Text, has: fn(db.Cond<r>, k, r) -> Bool,
-} for over, column, drawn, computed, search, only, orderBy, perPage, edits, adds, removes, tell, pages, internal.find, internal.asksNew, internal.adding, internal.asksChange, internal.changing, internal.removing, internal.listed, internal.titled, internal.write, internal.back, internal.formPage, internal.newForm, internal.editForm, internal.open
+} for over, show, column, drawn, computed, search, only, orderBy, perPage, edits, adds, removes, tell, pages, internal.find, internal.asksNew, internal.adding, internal.asksChange, internal.changing, internal.removing, internal.listed, internal.titled, internal.write, internal.back, internal.formPage, internal.newForm, internal.editForm, internal.open
 
 /// Pages over a table. `at` is the address that [routes] is mounted at, `title` the heading, and
 /// `page` your app's own page around a title and what is in it.
@@ -31,8 +31,11 @@ pub fn over<k: Input + Order, r: Encode, e>(table: Table<k, r, {e}>, at: Text, t
   }
 }
 
-/// A column for a field, whose heading sorts the list. The first one names the row: it links to
-/// the row's form.
+/// A column for a field, whose heading sorts the list. The heading is the field's `form.label`,
+/// or else its name in words. The first column names the row: it links to the row's form.
+pub fn show<k, r: Attributes, a: Input + Order + Column, e>(rs: Records<k, r, {e}>, at: Field<r, a>): Records<k, r, {e}> { column(rs, at, form.labelOf(at)) }
+
+/// [show] with a heading of your own.
 pub fn column<k, r, a: Input + Order + Column, e>(rs: Records<k, r, {e}>, at: Field<r, a>, label: Text): Records<k, r, {e}> {
   let text = fn(x: r) => Input.write(Field.get(at, x));
   let shown = internal.Shown { column: ui.sortable(Text.join(Field.path(at), "."), label, fn(x: r) => <>{text(x)}</>), up: Some(db.asc(at)), down: Some(db.desc(at)) };

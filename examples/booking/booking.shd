@@ -459,12 +459,12 @@ impl Input<booking.Clock> {
 }
 
 /// One day of the opening hours, as the owner fills it in.
-type booking.Day = { open: Option<booking.Clock>, close: Option<booking.Clock> }
+type booking.Day = { #[form.label("Opens")] open: Option<booking.Clock>, #[form.label("Closes")] close: Option<booking.Clock> }
 
 fn booking.dayForm(d: std.Weekday, now: booking.Day): form.Form<booking.Day> {
   form.over(now) |> form.named(std.Weekday.name(d))
-    |> form.field(.open, "Opens", [])
-    |> form.field(.close, "Closes", [])
+    |> form.ask(.open)
+    |> form.ask(.close)
     |> form.also(.close, "Give both times, or neither, and close after opening", fn(x) => match x.open {
       Some(o) => match x.close { Some(c) => o.minutes < c.minutes, None => false },
       None => x.close == None,
@@ -484,13 +484,17 @@ fn booking.hoursForm(days: List<Pair<std.Weekday, form.Form<booking.Day>>>): Htm
 }
 
 /// A service as the owner types it. The price is an amount, such as 25.50.
-type booking.NewService = { name: Text, minutes: Int, price: std.Dec }
+type booking.NewService = {
+  #[form.longest(80)] name: Text,
+  #[form.between(5, 480)] minutes: Int,
+  #[form.atLeast(std.Dec.of(0, 0))] price: std.Dec,
+}
 
 fn booking.serviceForm(shop: booking.Shop): form.Form<booking.NewService> {
   form.over(booking.NewService { name: "", minutes: 30, price: std.Dec.of(0, 0) })
-    |> form.field(.name, "Name", [form.longest(80)])
-    |> form.field(.minutes, "Minutes", [form.between(5, 480)])
-    |> form.field(.price, "Price", [form.atLeast(std.Dec.of(0, 0))]) |> form.help("In ${shop.currency}, such as 25 or 25.50.")
+    |> form.ask(.name)
+    |> form.ask(.minutes)
+    |> form.ask(.price) |> form.help("In ${shop.currency}, such as 25 or 25.50.")
 }
 
 /// A form of the owner's page on a page of its own, with what is wrong next to the fields.

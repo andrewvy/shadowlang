@@ -14,6 +14,7 @@ use shadow_core::ast::{Def, Expr, ExprKind, Label, Migration, StoredDef, TableDe
 use shadow_core::error::{DiagParts, Help, Label as ELabel, ShadowError, Span};
 use shadow_core::hash::utf16_cmp;
 use shadow_core::{canonical, hash_of, short_hash};
+use shadow_lang::attributes::{any, impl_name, split};
 use shadow_lang::core::{
     def_hash, direct_deps, library_table, map_expr, map_term_types, map_type, spread_again, table_library, walk_expr, walk_term_types, walk_type,
 };
@@ -24,6 +25,7 @@ use shadow_lang::resolve::{ResolvedTable, impl_for, resolve_table_decl, resolve_
 use shadow_lang::surface::{Decl, DocTarget, Import, SType};
 use shadow_lang::typecheck::{check_term, has_to_agree};
 use shadow_lang::{parse_program, parse_program_imports};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -491,6 +493,9 @@ fn touched_names(req: &EditRequest) -> CbResult<Vec<String>> {
     if let Some(s) = req.source.as_deref().filter(|s| !s.is_empty()) {
         for d in parse_program(s)? {
             out.insert(d.name().to_string());
+            if let Decl::Type { name, .. } = &d {
+                out.insert(impl_name(name));
+            }
         }
     }
     for (a, b) in &req.renames {
@@ -834,6 +839,24 @@ impl Codebase {
         )))
     }
 
+    /// `req`, which deletes the attributes too of a type that it deletes, or writes without any.
+    fn attributes_gone<'r>(&self, base: &NsMap, req: &'r EditRequest) -> CbResult<Cow<'r, EditRequest>> {
+        let decls = parse_program(req.source.as_deref().unwrap_or_default())?;
+        let without = decls.iter().filter(|d| matches!(d, Decl::Type { .. }) && !any(d)).map(Decl::name);
+        let mut gone: IndexSet<String> = req.deletes.iter().filter_map(|n| self.attributes_of(base, n)).collect();
+        for name in without {
+            let was = req.renames.iter().find(|(_, to)| to == name).map_or(name, |(from, _)| from.as_str());
+            gone.extend(self.attributes_of(base, was).filter(|n| decls.iter().all(|d| d.name() != n)));
+        }
+        gone.retain(|n| !req.deletes.contains(n));
+        if gone.is_empty() {
+            return Ok(Cow::Borrowed(req));
+        }
+        let mut req = req.clone();
+        req.deletes.extend(gone);
+        Ok(Cow::Owned(req))
+    }
+
     /// [`Codebase::compute_edit`], but what it stores is held back until the next `flush`.
     pub(crate) async fn compute_edit_held(&mut self, base: &NsMap, req: &EditRequest) -> CbResult<Edited> {
         self.compute_edit_inner(base, req, None).await
@@ -853,6 +876,7 @@ impl Codebase {
         if !self.load_partial(base, &names).await? {
             self.load_ns(base).await?;
         }
+        let req = &*self.attributes_gone(base, req)?;
         let lib_defs: Vec<String> = req.libs.iter().filter_map(|l| l.def.clone()).collect();
         if !lib_defs.is_empty() {
             self.preload(lib_defs).await?;
@@ -1041,6 +1065,8 @@ impl Codebase {
         let source = req.source.as_deref().unwrap_or("");
         if !source.is_empty() || !req.libs.is_empty() || deriving || !gone.is_empty() {
             let (mut decls, imports) = parse_program_imports(source)?;
+            let attributes: Vec<Decl> = decls.iter_mut().filter_map(|d| split(d).transpose()).collect::<Result<_, _>>()?;
+            decls.extend(attributes);
             impls = self.name_impls(&ns, &mut decls, &imports);
             for d in &decls {
                 if !moved_names.iter().any(|(_, to)| to == d.name()) {
@@ -1275,6 +1301,11 @@ impl Codebase {
                         }
                         Err(mut e) => {
                             e.detail.entry("def").or_insert(json!(d.name()));
+                            if e.id.as_deref() == Some("S0201") && decls.iter().any(|t| matches!(t, Decl::Type { name, .. } if impl_name(name) == d.name())) {
+                                e.help.push(Help::msg(
+                                    "before a field stands `#[was(\"oldName\")]`, or what a library made for it, such as `#[form.label(\"In stock\")]`",
+                                ));
+                            }
                             unresolved.push(e);
                         }
                     }

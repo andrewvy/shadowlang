@@ -38,18 +38,22 @@ fn app.reply(ticket: Text): Text / {Model} {
 Say what the answer must look like, and read it into a record:
 
 ```text
-type Bill = { sender: Text, total: Text, due: Option<Text> }
+type Bill = {
+  #[ai.about("Who sent it")] sender: Text,
+  #[ai.about("The amount, such as 12.50")] total: Text,
+  #[ai.about("The last day to pay, as 2026-11-30")] due: Option<Text>,
+}
 
 fn app.bill(mail: Text): Result<Bill, ai.Problem> / {Model} {
-  ai.read(ai.ask(mail) |> ai.withSystem("Read the bill in this mail."), ai.record([
-    ai.field("sender", "Who sent it", ai.words()),
-    ai.field("total", "The amount, such as 12.50", ai.words()),
-    ai.field("due", "The last day to pay, as 2026-11-30", ai.maybe(ai.words())),
-  ]))
+  ai.answer(ai.ask(mail) |> ai.withSystem("Read the bill in this mail."), [
+    ai.part(.sender, ai.words()),
+    ai.part(.total, ai.words()),
+    ai.part(.due, ai.maybe(ai.words())),
+  ])
 }
 ```
 
-The provider holds the model to the shape, and [ai.read] checks the answer against your type again. Use [ai.maybe] for whatever the text might not say, or the model has to make something up.
+What [ai.about] says stands before the field in its type, and [ai.part] sends it to the model. A field that the type doesn't have is an error when the code is saved. The provider holds the model to the shape, and [ai.answer] checks the answer against your type again. [ai.read] takes a shape that you put together yourself. Use [ai.maybe] for whatever the text might not say, or the model has to make something up.
 
 ## Tools
 

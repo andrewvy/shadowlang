@@ -19,7 +19,7 @@ use crate::atomic::{Atomic, Transaction};
 use crate::builtins;
 use crate::receive::{Incoming, step_of};
 use crate::regions::{HNode, Handlers, Mark};
-use crate::structural::structural_dict;
+use crate::structural::{attributes_dict, structural_dict};
 use crate::value::*;
 use indexmap::IndexMap;
 use shadow_core::ast::{Def, Expr, ExprKind, HandleClause, Pat, TermDef, Type, TypeDef};
@@ -906,6 +906,10 @@ impl Runtime {
                     Value::rec(f)
                 } else if trait_ == "Column" {
                     self.column_dict(ty)?
+                } else if trait_ == "FieldAttribute" {
+                    // Which type it is, for `Field.attributes` to find those of that type.
+                    let Type::Named { h, .. } = ty else { return fail("runtime", "expected the type of an attribute") };
+                    Value::rec(Fields::from_iter([("kind", Value::text(h.as_str()))]))
                 } else {
                     let impls = parts.impls.iter().map(|i| self.impl_inside(i, fr)).collect::<R<_>>()?;
                     let others = parts.others.iter().zip(&ds[parts.params.len()..]).filter_map(|(o, v)| match &o.k {
@@ -913,7 +917,7 @@ impl Runtime {
                         _ => None,
                     });
                     let with = With { params: ds[..parts.params.len()].to_vec(), impls, others: others.collect() };
-                    structural_dict(trait_, ty, &Arc::new(with))?
+                    if trait_ == "Attributes" { attributes_dict(self, ty, &with)? } else { structural_dict(trait_, ty, &Arc::new(with))? }
                 };
                 self.derived.borrow_mut().insert(node, (ds, v.clone()));
                 return Ok(v);
