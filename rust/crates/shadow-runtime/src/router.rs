@@ -756,7 +756,13 @@ fn answer(rt: &Runtime, route: &FlatRoute, params: &[(String, String)], head: bo
     let mut rs = Responders::of_answers(&route.answers);
     rs.args = route.extract.clone();
     let steps: Vec<Value> = route.chain.iter().map(|(k, f)| Value::list(vec![Value::text(k), f.clone()])).collect();
-    let mut res = serve(rt, &steps, &route.handler, None, req, &rs)?;
+    let mut res = match serve(rt, &steps, &route.handler, None, req, &rs) {
+        Err(Ctl::Err(e)) => match crate::rules::for_client(&e) {
+            Some(why) => error_to_response(&http_error(409, &why))?,
+            None => return Err(Ctl::Err(e)),
+        },
+        res => res?,
+    };
     if let Some(body) = res.field("stream").filter(|s| s.field("kind").and_then(|k| k.as_str()) == Some("body")).and_then(|s| s.field("body")).cloned() {
         res = collect_stream(rt, &res, &body)?;
     }
