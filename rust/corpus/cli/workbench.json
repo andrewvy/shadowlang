@@ -66,7 +66,7 @@
   },
   {
     "code": 0,
-    "stdout": "promote prod: (empty) -> #7390cde14a\n  tests: 2/2 pass (2 run, 0 cached by hash)\n  effects GET /hello/:name: {}\n  effects GET /users/:id: {Db}  (+Db)\n    reads the key-value store\n  routes: +GET /hello/:name, +GET /users/:id\n✓ prod is now soaring-cloud 7390cd\n",
+    "stdout": "✓ prod is now soaring-cloud 7390cd\n  + users API\n  + Add shadowlang/std 0.1.0\n\n  + GET /hello/:name\n  + GET /users/:id  reads the key-value store\n  both tests pass\n",
     "stderr": ""
   },
   {

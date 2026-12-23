@@ -183,13 +183,14 @@ async fn a_promote_ends_with_an_error_if_the_server_cannot_change_the_tables() {
     };
     let (code, said) = ends(&["promote", "live"]);
     let why = "table links: 2 rows have the same `url` as another row, and the new version says that no two may";
-    let end = format!(
-        "\n    rules: +unique on `url`\n✓ live is now {}\n  the server stays on {}: {why}\n  \
-         Once that is put right, it goes on by itself. To take the change back: shadow rollback live\n",
+    // The server says itself what becomes of the rule.
+    let all = format!(
+        "✓ live is now {}\n  + Add Plan and unique, change links\n  ~ POST /l/:code, GET /l/:code run changed code\n  no tests\n  \
+         the server stays on {}: {why}\n  Once that is put right, it goes on by itself. To take the change back: shadow rollback live\n",
         name(&version()),
         name(&v1)
     );
-    assert!(code == Some(1) && said.ends_with(&end), "{code:?} {said}");
+    assert_eq!((code, said), (Some(1), all));
     assert_eq!(json(&s.get("/l/x").await), serde_json::json!({ "url": "https://same", "hits": 0 }));
 
     // The tables never left the version that it goes back to.
@@ -262,7 +263,7 @@ async fn between_servers(work: &Path, db: &str, engine: &str) {
 
     // Roll back: the table goes back down through `down`, and the title that has no room for is kept.
     let said = shadow(work, &["rollback", "dev"]);
-    assert!(said.contains("table links: 2 rows back to Link (#"), "{said}");
+    assert!(said.contains("table links: 2 rows moved back to the earlier Link"), "{said}");
     assert!(said.contains("; 1 had fields it has no room for (title), kept for `shadow forward dev`"), "{said}");
     s.soon("/l/y", serde_json::json!({ "url": "https://y", "hits": 0 })).await;
     assert!(s.logged("(2 rows, 1 with fields kept for the way back)"), "{:?}", s.stop());
@@ -272,7 +273,7 @@ async fn between_servers(work: &Path, db: &str, engine: &str) {
 
     // Forward again: the title is back.
     let said = shadow(work, &["forward", "dev"]);
-    assert!(said.contains("table links: 2 rows on to Link (#") && said.contains("; 1 got its kept fields back"), "{said}");
+    assert!(said.contains("table links: 2 rows moved to the new Link") && said.contains("; 1 got its kept fields back"), "{said}");
     s.soon("/l/y", serde_json::json!({ "url": "https://y", "hits": 0, "title": "new" })).await;
     s.stop();
 

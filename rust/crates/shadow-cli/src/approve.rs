@@ -5,17 +5,19 @@
 use crate::admin::{Landed, load_pending_trust, parse_ttl, sign_and_land};
 use crate::hubaccount::{bold, dim, green, open_browser, red};
 use crate::servers;
-use crate::term::{answer, look};
+use crate::term::{answer, aside, look};
 use crate::workspace::{R, Workspace, err, err_help, remember_trust_root};
 use crate::{Args, out, to_v};
 use serde_json::{Map, Value, json};
 use shadow_core::error::{DiagParts, Help, ShadowError};
 use shadow_core::nested;
 use shadow_deploy::NS_TRUST;
+use shadow_deploy::brings;
 use shadow_deploy::comments::{self, About, Comment, is_person};
 use shadow_deploy::env::Promoted;
+use shadow_deploy::look::Look;
 use shadow_deploy::propose;
-use shadow_deploy::records::{Approval, EnvRecord, PendingRequest, record_hash_is};
+use shadow_deploy::records::{Approval, EnvRecord, Evidence, PendingRequest, record_hash_is};
 use shadow_deploy::renew;
 use shadow_deploy::requests::{self, Request};
 use shadow_deploy::tables::{self, Done};
@@ -298,14 +300,22 @@ pub async fn change(
         None => None,
     };
     let Some(patience) = patience(ws, a, json)? else {
-        waits(e, link.as_deref(), &finish(id), json);
+        let says = match ws.envs.pending(env, id).await? {
+            Some(req) if !json => {
+                let them = if req.needs.min > 1 { "them" } else { "it" };
+                let first = format!("{}. Request {id} waits for {them}.", needs(&req));
+                [vec![first], does(ws, &look(ws), &req).await].concat().join("\n")
+            }
+            _ => e.message(),
+        };
+        waits(e, &says, link.as_deref(), &finish(id), json);
         return Ok(Change::Waits(WAITS));
     };
     let req = ws.envs.pending(env, id).await?.ok_or_else(|| err("missing", format!("{env} has no request {id}")))?;
     let trust = ws.envs.trust().await?.ok_or_else(|| err("trust", "the trust log is gone"))?;
-    eprintln!("{}", bold(&format!("This change to {env} needs {}", approvals(req.needs.min))));
-    for why in brief(&req.needs.reasons) {
-        eprintln!("  {why}");
+    eprintln!("{}", bold(&needs(&req)));
+    for line in does(ws, &aside(), &req).await {
+        eprintln!("{line}");
     }
     eprintln!();
     let asked = [req.initiator.as_str(), req.responsible.as_deref().unwrap_or_default()];
@@ -324,10 +334,26 @@ pub async fn change(
         Settled::Rejected(e) => Ok(Change::Waits(refused(*e, json)?)),
         Settled::Stopped => Ok(Change::Waits(unsettled(true, &later))),
         Settled::Over if json => {
-            waits(e, link.as_deref(), &later, json);
+            waits(e, "", link.as_deref(), &later, json);
             Ok(Change::Waits(WAITS))
         }
         Settled::Over => Ok(Change::Waits(unsettled(false, &later))),
+    }
+}
+
+fn needs(req: &PendingRequest) -> String {
+    format!("This change to {} needs {}", req.env, approvals(req.needs.min))
+}
+
+/// What a change to an environment would do there, and why it needs an approval.
+async fn does(ws: &Workspace, look: &Look, req: &PendingRequest) -> Vec<String> {
+    let kept = match &req.kept {
+        Some(h) if req.kind == "promote" => evidence(ws, h).await.ok(),
+        _ => None,
+    };
+    match kept {
+        Some(e) => brings::asks(look, &e, &req.needs.reasons),
+        None => brief(&req.needs.reasons).iter().map(|why| format!("  {why}")).collect(),
     }
 }
 
@@ -386,7 +412,8 @@ async fn change_now(ws: &mut Workspace, on: &RefCell<Asked<PendingRequest>>, see
             None => None,
         };
         let there = link.unwrap_or_else(|| format!("shadow approve {}", next.id));
-        eprintln!("{changed} meanwhile. This goes on, to be approved as {env} is now:\n  {there}");
+        let does = does(ws, &aside(), &next).await.join("\n");
+        eprintln!("{changed} meanwhile. This goes on, to be approved as {env} is now:\n{does}\n  {there}");
     }
     *on.borrow_mut() = Asked { what: next, moved: None };
     Ok(free.then(|| Found::Approved(vec![])))
@@ -397,24 +424,28 @@ fn more<T>(given: Vec<Vote>, seen: &[String]) -> Option<Found<T>> {
     (!new.is_empty()).then_some(Found::Approved(new))
 }
 
-/// A change waits, and nobody here waits for it: what an agent or a script reads.
-fn waits(e: &ShadowError, link: Option<&str>, later: &str, json: bool) {
+/// A change waits, and nobody here waits for it: what an agent or a script reads. `says`: what it
+/// would do.
+fn waits(e: &ShadowError, says: &str, link: Option<&str>, later: &str, json: bool) {
     let text = |k: &str| e.detail.get(k).and_then(Value::as_str).unwrap_or_default();
     let mut data = Map::new();
     data.insert("pending".into(), json!(true));
     data.extend(e.detail.clone());
     data.insert("link".into(), json!(link));
     let how = how(link, &format!("shadow approve {}", text("request")));
-    out(json, &format!("{}\n\n{how}\n{later}", e.message()), Value::Object(data));
+    out(json, &format!("{says}\n\n{how}\n{later}"), Value::Object(data));
 }
 
 /// What a promote did, from the record it left.
 pub async fn promoted(ws: &Workspace, record: EnvRecord) -> R<Promoted> {
     let evidence_hash = record.evidence.clone().unwrap_or_default();
-    let o = ws.store.get(&format!("evidence/{evidence_hash}")).await.map_err(|e| err("store", e.to_string()))?;
-    let o = o.ok_or_else(|| err("missing", format!("no evidence {evidence_hash}")))?;
-    let evidence = nested::from_str(&o.body).map_err(|e| err("integrity", e.to_string()))?;
-    Ok(Promoted { record, evidence, evidence_hash })
+    Ok(Promoted { record, evidence: evidence(ws, &evidence_hash).await?, evidence_hash })
+}
+
+async fn evidence(ws: &Workspace, hash: &str) -> R<Evidence> {
+    let o = ws.store.get(&format!("evidence/{hash}")).await.map_err(|e| err("store", e.to_string()))?;
+    let o = o.ok_or_else(|| err("missing", format!("no evidence {hash}")))?;
+    nested::from_str(&o.body).map_err(|e| err("integrity", e.to_string()))
 }
 
 // ---------- a merge request ----------
@@ -508,7 +539,7 @@ pub async fn on_the_page(ws: &mut Workspace, a: &Args, json: bool, about: &About
     let say = |ws: &Workspace, what: &[String]| {
         if let Some((first, rest)) = what.split_first() {
             eprintln!("{}", bold(first));
-            rest.iter().for_each(|l| eprintln!("  {l}"));
+            rest.iter().for_each(|l| eprintln!("{l}"));
             eprintln!();
         }
         point(ws, a, &trust, &[], Some(&link), "");
@@ -526,7 +557,7 @@ pub async fn on_the_page(ws: &mut Workspace, a: &Args, json: bool, about: &About
                 "rollback" => format!("{env} is back on {version}"),
                 _ => format!("{env} is now {version}"),
             };
-            say(ws, &[vec![ws.envs.title(&req).await?], brief(&req.needs.reasons)].concat());
+            say(ws, &[vec![ws.envs.title(&req).await?], does(ws, &aside(), &req).await].concat());
             let seen = marks(&votes(&ws.envs.approvals_for(env, id).await?));
             let on = Asked::new(req);
             let look = async |ws: &mut Workspace, seen: &[String]| Ok(change_now(ws, &on, seen).await?.map(done_there));
@@ -546,7 +577,9 @@ pub async fn on_the_page(ws: &mut Workspace, a: &Args, json: bool, about: &About
         About::Trust(id) => {
             let (se, _) = load_pending_trust(ws.store.as_ref(), id).await?.ok_or_else(|| err("missing", format!("no pending trust change {id}")))?;
             let now = renew::as_of_now(ws.store.as_ref(), &se.entry).await?;
-            say(ws, &trust.describe_change(&now));
+            let mut what = trust.describe_change(&now);
+            what.iter_mut().skip(1).for_each(|l| l.insert_str(0, "  "));
+            say(ws, &what);
             let seen = seen_of(&se);
             let on = Asked::new(id.clone());
             let look = async |ws: &mut Workspace, seen: &[String]| Ok(trust_now(ws, &on, seen).await?.map(done_there));

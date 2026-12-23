@@ -323,7 +323,7 @@ async fn controls_branches_environments_promotion_rollback_tests_and_runs_body()
     assert_eq!(hi["staged"], "added");
     assert_eq!(hi["live"], false);
     let live = call!("shadow/promote", json!({ "env": "prod", "from": "main" })).unwrap();
-    assert!(live["text"].as_str().unwrap().contains("routes: +GET /hi/:name"), "{live}");
+    assert!(live["text"].as_str().unwrap().contains("\n  + GET /hi/:name\n"), "{live}");
 
     // Tests and runs, with test handlers; an agent cannot approve.
     let t = call!("shadow/test", json!({ "branch": "main" })).unwrap();

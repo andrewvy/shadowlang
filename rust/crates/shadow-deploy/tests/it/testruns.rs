@@ -1,10 +1,10 @@
 //! Runs of a program's tests: what they may take, and which results are kept.
 
-use crate::live::Live;
+use crate::live::{Live, shown};
 use serde_json::json;
 use shadow_codebase::{Codebase, EditRequest, NsMap};
 use shadow_deploy::env::PromoteOptions;
-use shadow_deploy::records::{EnvConfig, PendingRequest, Policy, TestResult};
+use shadow_deploy::records::{EnvConfig, Evidence, PendingRequest, Policy, TestResult};
 use shadow_deploy::requests::{self, Checks, Opening};
 
 const APP: &str = r#"
@@ -56,6 +56,11 @@ async fn tests_that_had_no_time_run_when_they_are_asked_for_again() {
     let main = app.envs.cb.ns_hash_of("main").await.unwrap();
     let evidence = app.envs.evaluate("prod", &main, &fresh).await.unwrap().0;
     assert_eq!((said(&evidence.tests), evidence.blocked), (vec![("oneIsOne", "late"), ("oneIsTwo", "late")], vec!["2 of 2 tests had no time to run".into()]));
+    // An environment that doesn't ask for them to pass is told too, and so is whoever reads it elsewhere.
+    app.create("next", &[("GET /", "page")]).await;
+    let evidence: Evidence = serde_json::from_value(json!(app.evidence("next").await)).unwrap();
+    let told = shown(&evidence);
+    assert!(told.contains("can go to next") && told.ends_with("\n  ! 1 of 2 tests had no time to run"), "{told}");
 
     app.envs.set_test_budget(Some(60_000));
     let r = app.envs.run_tests(&ns).await.unwrap();

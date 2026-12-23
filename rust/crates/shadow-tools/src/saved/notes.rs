@@ -3,9 +3,9 @@
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use shadow_core::hash::sha256_hex;
-use shadow_deploy::util::now_ms;
 use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Branches that a note keeps, the ones saved last.
 const BRANCHES: usize = 20;
@@ -23,7 +23,7 @@ pub(super) struct At {
 pub(super) struct Saved {
     #[serde(flatten)]
     pub(super) at: At,
-    /// When that was, in milliseconds.
+    /// When that was, in microseconds: a script saves several files in one millisecond.
     #[serde(default)]
     pub(super) time: i64,
     /// What it said for each of its definitions, as a digest.
@@ -59,6 +59,10 @@ pub(super) struct Note {
     #[serde(default)]
     store: String,
     pub(super) branches: IndexMap<String, Saved>,
+}
+
+fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_micros() as i64)
 }
 
 /// The notes about the files of a project.
@@ -108,7 +112,7 @@ impl Notes {
     pub(super) fn keep(&self, path: &str, branch: &str, saved: Saved) {
         let mut note = self.of(path);
         note.branches.shift_remove(branch);
-        note.branches.insert(branch.into(), Saved { time: now_ms(), ..saved });
+        note.branches.insert(branch.into(), Saved { time: now(), ..saved });
         let old = note.branches.len().saturating_sub(BRANCHES);
         note.branches.drain(..old);
         self.write(&note);
@@ -120,5 +124,21 @@ impl Notes {
         let part = place.with_extension(format!("{}.part", std::process::id()));
         let text = serde_json::to_string(note).unwrap_or_default();
         let _ = std::fs::create_dir_all(&self.dir).and_then(|()| std::fs::write(&part, text)).and_then(|()| std::fs::rename(&part, &place));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_saved_right_after_each_other_are_in_that_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = Notes::new(dir.path(), "");
+        for n in 0..9 {
+            notes.keep(&format!("fix{n}.shd"), "main", Saved { unsure: vec![n.to_string()], ..Default::default() });
+        }
+        let order: String = notes.others("app.shd", "main").into_iter().flat_map(|s| s.unsure).collect();
+        assert_eq!(order, "876543210");
     }
 }

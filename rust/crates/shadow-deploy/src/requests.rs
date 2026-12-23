@@ -273,7 +273,7 @@ pub async fn kept_checks(envs: &mut crate::env::Environments, v: &View) -> Resul
 
 /// The tests of the target `ns` that fail with the request.
 fn failing_in(ns: &NsMap, tests: &[TestResult]) -> NsMap {
-    let failed = tests.iter().filter(|t| !t.pass && !t.late);
+    let failed = tests.iter().filter(|t| t.fails());
     failed.filter_map(|t| Some((t.name.clone(), ns.get(&t.name)?.clone()))).collect()
 }
 
@@ -282,7 +282,7 @@ fn checks_of(v: &View, tests: &[TestResult], was: &[TestResult]) -> Option<Check
     let (against, _, after) = v.result.as_ref()?;
     let was: HashMap<&str, bool> = was.iter().filter(|t| !t.late).map(|t| (t.name.as_str(), t.pass)).collect();
     let new = |t: &TestResult| was.get(t.name.as_str()).is_none_or(|p| *p);
-    let mut failed: Vec<&TestResult> = tests.iter().filter(|t| !t.pass && !t.late).collect();
+    let mut failed: Vec<&TestResult> = tests.iter().filter(|t| t.fails()).collect();
     failed.sort_by_key(|t| !new(t));
     Some(Checks {
         against: against.clone(),

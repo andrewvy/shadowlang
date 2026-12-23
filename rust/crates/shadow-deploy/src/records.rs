@@ -435,9 +435,21 @@ pub struct TestResult {
     pub cached: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// There was no time left for it (`EnvOptions::test_budget_ms`): it may pass yet.
-    #[serde(skip)]
+    /// There was no time left for it (`EnvOptions::test_budget_ms`): nobody knows yet if it passes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub late: bool,
+}
+
+impl TestResult {
+    pub fn fails(&self) -> bool {
+        !self.pass && !self.late
+    }
+}
+
+/// `2 of 4 tests had no time to run`, if that is so.
+pub fn no_time(tests: &[TestResult]) -> Option<String> {
+    let late = tests.iter().filter(|t| t.late).count();
+    (late > 0).then(|| format!("{late} of {} had no time to run", crate::util::count(tests.len() as i64, "test")))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -567,6 +579,10 @@ pub struct Evidence {
     pub blocked: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routes: Option<RouteChanges>,
+    /// Entry points that the version served now has too, and that run other code in this one. It
+    /// follows from the two versions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_code: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entries: Option<Entries>,
     /// What the environment may do from then on, when that changes. A promote only ever adds to it.
@@ -790,6 +806,7 @@ impl Evidence {
             approvals: vec![],
             blocked: vec![],
             routes: None,
+            changed_code: vec![],
             entries,
             grants: None,
             ungranted: vec![],
