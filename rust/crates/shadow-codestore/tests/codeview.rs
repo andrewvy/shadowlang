@@ -370,6 +370,20 @@ async fn find_by_name_type_effect_and_route() {
     assert_eq!(get(&w, &t, "/v1/code/find").await.0, 400);
 }
 
+/// Whoever opens the first page reads the same as everybody after them.
+#[tokio::test]
+async fn the_first_definition_read_says_what_names_of_std_do() {
+    let mut w = world().await;
+    let t = w.writer.clone();
+    shadow_libs::add_std(&mut w.envs.cb, "main", "agent:a").await.unwrap();
+    let source = Some("fn firstTwo(xs: List<Int>): List<Int> { std.List.take(xs, 2) }".into());
+    edit(&mut w, EditRequest { source, intent: "two".into(), ..Default::default() }).await;
+    let first = ok(&w, &t, "/v1/code/def?name=firstTwo&marked=1").await;
+    let take = first["about"].as_array().unwrap().iter().find(|a| a["name"] == "std.List.take").expect("std.List.take");
+    assert!(take["says"].as_str().unwrap().contains("\n\nThe first n items"), "{take}");
+    assert_eq!(ok(&w, &t, "/v1/code/def?name=firstTwo&marked=1").await["about"], first["about"]);
+}
+
 /// What a search by name finds reads as it does in a list, the project's own before its libraries'.
 #[tokio::test]
 async fn a_search_by_name_lists_the_projects_own_names_first() {
