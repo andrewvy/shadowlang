@@ -35,7 +35,7 @@ table tasks: Table<Int, Task>            // keys are Int or Text
 table counters: Table<Text, Int>
 
 type SignIn = { name: Text, password: Text }
-type NewTask = { title: Text, note: Option<Text> }                        // an Option field may be missing or null
+type NewTask = { title: Text, note: Option<Text> }                        // may be missing: an Option (or null), a field with #[default(0)]
 type EditTask = { title: Patch<Text>, note: Patch<Option<Text>> }         // Patch: Keep when missing, else Set(value)
 type InList = { list: Text }
 type TaskAt = { id: Int }
@@ -197,7 +197,7 @@ type State = Open | Done | #[was("Open")] Late            // a new value: what o
 type Note = {
   id: Int,
   #[was("text")] body: Text,                              // renamed
-  #[default(0)] rank: Int,                                // new: plain data, for rows from before
+  #[default(0)] rank: Int,                                // new: plain data, for rows from before and requests without it
   due: Option<Text>,                                      // new: `None` in rows from before
   state: State,
 }

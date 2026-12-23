@@ -25,7 +25,7 @@
 //! edges: what to do with those is the app's to say.
 
 use crate::tables::{Edge, row_tag};
-use crate::value::{CtorVal, Str, Value, from_json};
+use crate::value::{CtorVal, Str, Value, from_json, to_json};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use shadow_core::ast::{Def, Type, TypeDef, plain_name};
@@ -66,7 +66,8 @@ struct Grown {
     within: BTreeMap<String, Grown>,
 }
 
-/// A default, as its type has it and as the value that it is.
+/// A default as JSON and as the value that it is. Two stored types with the same hash can have the
+/// fields of a record in another order, and the JSON is as the value has them.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(try_from = "Json", into = "Json")]
 struct Given(Json, Value);
@@ -75,7 +76,7 @@ impl TryFrom<Json> for Given {
     type Error = String;
     fn try_from(j: Json) -> Result<Given, String> {
         let v = from_json(&j)?;
-        Ok(Given(j, v))
+        Ok(Given(to_json(&v), v))
     }
 }
 
@@ -876,6 +877,16 @@ mod tests {
         let way = |old: serde_json::Value| moves(&[("old", json!({ "name": "T", "record": old })), ("new", now.clone())]).map(|[up, _]| up);
         assert_eq!(way(json!([["sku", Type::Int]])).as_deref(), Some(r#"+{"was":{"code":"sku"}}"#));
         assert_eq!(way(json!([])).as_deref(), Some(r#"+{"fill":{"code":7}}"#));
+        // Equal types are the same edge, in whatever order one of them was written down.
+        let one = |f: &str| {
+            let size: serde_json::Value = serde_json::from_str(&format!(r#"{{"$":"rec","f":{f}}}"#)).unwrap();
+            let now = json!({ "name": "T", "record": [["size", named("size")]], "defaults": { "size": size } });
+            let size = json!({ "name": "Size", "record": [["high", Type::Int], ["wide", Type::Int]] });
+            moves(&[("old", json!({ "name": "T", "record": [] })), ("new", now), ("size", size)]).unwrap()
+        };
+        let said = one(r#"{"high":2,"wide":1}"#);
+        assert_eq!(said[0], r#"+{"fill":{"size":{"$":"rec","f":{"high":2,"wide":1}}}}"#);
+        assert_eq!(one(r#"{"wide":1,"high":2}"#), said);
     }
 
     /// The edges between two versions of a type `State`, in the field `state` of a row. Each is

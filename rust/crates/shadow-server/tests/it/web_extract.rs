@@ -98,6 +98,84 @@ async fn forms_paths_and_a_guards_value_fill_handlers_over_http_and_in_tests() {
     srv.stop().await;
 }
 
+const DEFAULTS: &str = r#"
+type Level = Low | High
+type Money = { cents: Int }
+type Size = S(Int)
+impl Decode<Size> { fn decode(j: Json): Result<Size, Text> { match Json.int(j) { Some(n) => Ok(S(n)), None => Err("not a size") } } }
+type NewTask = {
+  title: Text,
+  #[default(Low)] level: Level,
+  #[default(["a"])] tags: List<Text>,
+  #[default(Money { cents: 5 })] price: Money,
+  #[default(Some(3))] days: Option<Int>,
+  #[default(true)] open: Bool,
+  #[default(S(4))] size: Size,
+}
+type Find = { #[default("*")] q: Text, #[default(1)] page: Int, #[default(Some(20))] per: Option<Int>, #[default(true)] open: Bool }
+
+fn app.add(b: Body<NewTask>): NewTask { b.value }
+fn app.all(b: Body<List<NewTask>>): Text { Text.join(List.map(b.value, fn(t) => t.title ++ Int.toText(t.price.cents)), ",") }
+fn app.find(q: Query<Find>): Find { q.value }
+fn app.send(f: FormBody<Find>): Find { f.value }
+fn app.router(): Router {
+  Router.routes([Route.post("/tasks", app.add), Route.post("/all", app.all), Route.get("/find", app.find), Route.post("/find", app.send)])
+}
+"#;
+
+/// JSON, a query and a form may leave out what has a default. A `null` is what it always is, and so
+/// is a text that is sent empty. Browsers leave out a box that isn't checked, so that is `false`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_field_that_a_request_leaves_out_is_its_default() {
+    let (srv, _dir) = web::serve_app_granting(DEFAULTS, &[("ROUTER", "app.router")], &[], web::local()).await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", srv.addr);
+    let whole = |more: Value| {
+        let mut task =
+            json!({ "title": "t", "level": "Low", "tags": ["a"], "price": { "cents": 5 }, "days": 3, "open": true, "size": { "tag": "S", "values": [4] } });
+        more.as_object().unwrap().iter().for_each(|(k, v)| task[k] = v.clone());
+        task
+    };
+    for (path, body, want) in [
+        ("tasks", json!({ "title": "t" }), Ok(whole(json!({})))),
+        (
+            "tasks",
+            json!({ "title": "t", "level": "High", "tags": [], "days": null, "open": false }),
+            Ok(whole(json!({ "level": "High", "tags": [], "days": null, "open": false }))),
+        ),
+        (
+            "tasks",
+            json!({ "title": "t", "size": 9, "price": { "cents": 0 } }),
+            Ok(whole(json!({ "price": { "cents": 0 }, "size": { "tag": "S", "values": [9] } }))),
+        ),
+        (
+            "tasks",
+            json!({ "level": null, "price": {} }),
+            Err(r#"level: expected one of "Low", "High", found null; price.cents: missing (expected Int); title: missing (expected Text)"#),
+        ),
+        ("all", json!([{ "title": "a" }, { "title": "b", "price": { "cents": 1 } }, { "title": "c" }]), Ok(json!("a5,b1,c5"))),
+    ] {
+        let r = c.post(format!("{base}/{path}")).header("content-type", "application/json").body(body.to_string()).send().await.unwrap();
+        let want = want.map_or_else(|message| (400, err("bad_request", message)), |v| (200, v));
+        assert_eq!(parts(r).await, want, "{path} {body}");
+    }
+    let found = |q: &str, page: i64, per: Option<i64>, open: bool| Ok(json!({ "open": open, "page": page, "per": per, "q": q }));
+    for (sent, want) in [
+        ("", found("*", 1, Some(20), false)),
+        ("q=&page=&per=&open=", found("", 1, None, true)),
+        ("q=+x&page=+2&per=5&open=false", found(" x", 2, Some(5), false)),
+        ("page=two", Err("page must be a whole number")),
+    ] {
+        let asked = c.get(format!("{base}/find?{sent}")).send().await.unwrap();
+        let form = c.post(format!("{base}/find")).header("content-type", "application/x-www-form-urlencoded").body(sent).send().await.unwrap();
+        for (what, r) in [("query", asked), ("form", form)] {
+            let want = want.clone().map_or_else(|message| (400, err("bad_request", &format!("{what}: {message}"))), |v| (200, v));
+            assert_eq!(parts(r).await, want, "{what} {sent}");
+        }
+    }
+    srv.stop().await;
+}
+
 /// Only `at.email` and `at.page` make an Email and a Page.
 const TYPES_INSIDE: &str = r#"
 opaque type Email = { raw: Text } for at.email, at.raw

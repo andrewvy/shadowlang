@@ -789,6 +789,8 @@ impl<'a> S<'a> {
     }
 
     /// A submitted form (field name to text) read into a record of type t; see typecheck formDict.
+    /// A field that it leaves out is its default. A number that is empty is too, but a text is `""`
+    /// then, and an `Option` is `None`.
     fn read_form(&self, fields: &serde_json::Value, t: &Type) -> R<Value> {
         let (Type::Named { h, args }, serde_json::Value::Object(got)) = (t, fields) else {
             return Ok(read(Value::Unit, vec!["the form sent no fields".into()]));
@@ -800,8 +802,11 @@ impl<'a> S<'a> {
             self.pay(STEP + raw.map_or(0, str::len))?;
             let given = raw.filter(|r| !js_trim(r).is_empty());
             let int = |r: &str| parse_int(js_trim(r)).map(Value::Int).ok_or_else(|| format!("{n} must be a whole number"));
+            let left_out = if matches!(ty, Type::Int) { given.is_none() } else { raw.is_none() };
             let v = match ty {
+                // Browsers leave out a box that isn't checked, whatever it was at first.
                 Type::Bool => Ok(Value::Bool(raw.is_some_and(|r| r != "false"))),
+                _ if let Some(default) = left_out.then(|| sh.default_of(n)).flatten() => Ok(default),
                 Type::Text => Ok(Value::text(raw.unwrap_or_default())),
                 Type::Int => given.ok_or_else(|| format!("{n} is required")).and_then(int),
                 Type::Option { a } => match given {
@@ -880,7 +885,8 @@ impl S<'_> {
     /// Decode from a type's structure: JSON read into a value of type t, or an `Err` that names
     /// each place that is wrong (`scopes[1]: expected Text, found 7; title: missing (expected Text)`).
     /// The inverse of `Json.from`: records are objects (extra fields ignored, Option fields
-    /// may be missing or null), variants are `"Name"` or `{"tag": "Name", "values": [...]}`.
+    /// may be missing or null, and those with a default missing), variants are `"Name"` or
+    /// `{"tag": "Name", "values": [...]}`.
     fn decode(&self, j: &serde_json::Value, t: &Type) -> R<Value> {
         let mut wrong = vec![];
         let v = self.part(j, t, At::Top, &mut wrong)?;
@@ -987,6 +993,7 @@ impl S<'_> {
                     for (n, x) in rec {
                         let p = At::Field(&at, n);
                         let v = match o.get(n) {
+                            None if let Some(default) = sh.default_of(n) => default,
                             None if matches!(x, Type::Option { .. }) => Value::none(),
                             None if patched(x).is_some() => Value::ctor("Keep", vec![]),
                             None => {

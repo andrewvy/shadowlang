@@ -538,9 +538,10 @@ pub struct TypeDef {
     /// `#[was("Open")] Paused`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub was: Option<BTreeMap<String, Vec<String>>>,
-    /// `#[default(0)] priority: Int`: what a field is in rows from before it was there. Each is
-    /// plain data, as the JSON that the runtime writes for a value: it says no definition by its
-    /// hash, so it stays the same whatever becomes of the types in it.
+    /// `#[default(0)] priority: Int`: what a field is in rows from before it was there, and in
+    /// requests that leave it out. Each is plain data, as the JSON that the runtime writes for a
+    /// value: it says no definition by its hash, so it stays the same whatever becomes of the types
+    /// in it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub defaults: Option<BTreeMap<String, Value>>,
 }

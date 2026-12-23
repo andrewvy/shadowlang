@@ -215,6 +215,14 @@ fn render_matches_the_corpus() {
             }
             continue;
         }
+        // S0304: a literal gives a field that has a default too.
+        if e[0] == "S0304" {
+            let got = got.unwrap_or_default();
+            if !got.starts_with(e[1].as_str().unwrap_or_default()) || !got.contains("`#[default(..)]`") {
+                bad.push(format!("explain {}: got {got:?}", e[0]));
+            }
+            continue;
+        }
         // S0322 is also for two libraries that bring an impl for a type of a third.
         if e[0] == "S0322" {
             let got = got.unwrap_or_default();
