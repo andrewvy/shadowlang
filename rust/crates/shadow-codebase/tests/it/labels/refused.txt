@@ -1143,3 +1143,83 @@ fn go(u: User): Text {
   let f: fn() -> Text = Option.withDefault(List.get([fn() => "a", fn() => "b"], Text.length(u.pin)), fn() => "c");
   f()
 }
+
+=== a row that a secret deletes: S0348 | a secret decides which row `Table.delete` deletes | this is secret | say so: `asPublic(value
+table seen: Table<Text, Int>
+fn go(u: User): List<Text> / {Db} { Table.delete(seen, u.pin); Table.keys(seen) }
+
+=== a row that a secret deletes, by another: S0348 | secret data passed to `gone`, which decides by its parameter 1 what it does
+table seen: Table<Text, Int>
+fn gone(id: Text): Unit / {Db} { Table.delete(seen, id) }
+fn go(u: User): Unit / {Db} { gone(u.pin) }
+
+=== a table that a secret chose is changed: S0348 | a secret decides which table `Table.put` changes
+table seen: Table<Text, Int>
+table done: Table<Text, Int>
+fn go(u: User): Unit / {Db} { Table.put(if u.pin == "1" { seen } else { done }, "a", 1) }
+
+=== a table that a secret chose is read: S0348 | a secret decides which table `Table.count` reads
+table seen: Table<Text, Int>
+table done: Table<Text, Int>
+fn go(u: User): Int @Secret / {Db} { let t = if u.pin == "1" { seen } else { done }; Table.count(t) }
+
+=== a table that a secret chose, by a function that reads it: S0348 | secret data passed to `every`, which decides by its parameter 1 what it does
+table seen: Table<Text, Int>
+table done: Table<Text, Int>
+fn which(u: User): Table<Text, Int> @Secret { if u.pin == "1" { seen } else { done } }
+fn every(t: Table<Text, Int>): List<Int> / {Db} { Table.rows(t) }
+fn go(u: User): List<Int> @Secret / {Db} { every(which(u)) }
+
+=== a table that a secret chose, in a record: S0348 | a secret decides which table `Table.keys` reads
+type Asked = { of: Table<Text, Int>, by: Text }
+table seen: Table<Text, Int>
+table done: Table<Text, Int>
+fn go(u: User): List<Text> @Secret / {Db} { let q = Asked { of: if u.pin == "1" { seen } else { done }, by: "" }; Table.keys(q.of) }
+
+=== what a table holds that is in a record next to a secret: S0341
+type Asked = { of: Table<Text, Int>, by: Text }
+table seen: Table<Text, Int>
+fn all(q: Asked): List<Int> / {Db} { Table.rows(q.of) }
+fn go(u: User): List<Int> / {Db} { all(Asked { of: seen, by: u.pin }) }
+
+=== swap a row with a secret: S0348 | a secret decides whether `Table.swap` changes the row | if all of the row is as expected | `Table.update` sees the row that is there
+type Row = { n: Int, pin: Text @Secret }
+table rows: Table<Text, Row>
+fn go(r: Row): Bool @Secret / {Db<rows>} { Table.swap(rows, "a", Some(r), Some(Row { n: r.n + 1, ..r })) }
+
+=== swap a row with a secret, in one for any: S0348 | secret data passed to `swapped`, which decides by all of a value that it gets what it does
+type Row = { n: Int, pin: Text @Secret }
+table rows: Table<Text, Row>
+fn swapped<k, r>(t: Table<k, r>, key: k, was: r, now: r): Bool / {Db} { Table.swap(t, key, Some(was), Some(now)) }
+fn go(r: Row): Bool @Secret / {Db} { swapped(rows, "a", r, Row { n: r.n + 1, ..r }) }
+
+=== a job at a secret time: S0348 | a secret decides when `Jobs.enqueueAt` runs its job
+type Pin = { n: Int @Secret }
+fn quiet(n: Int): Unit { () }
+fn go(p: Pin): Unit / {Jobs} { Jobs.enqueueAt(p.n, quiet, 1) }
+
+=== a job queued once for a secret: S0348 | a secret decides whether `Jobs.enqueueOnce` queues its job
+fn quiet(n: Int): Unit { () }
+fn go(u: User): Unit / {Jobs} { Jobs.enqueueOnce(u.pin, quiet, 1); () }
+
+=== a signal to a run that a secret chose: S0348 | a secret decides which run `Workflows.signal` signals
+signal told: Text
+fn go(u: User, runs: List<Text>): Unit / {Workflows} { Workflows.signal(Option.withDefault(List.get(runs, Text.length(u.pin)), ""), told, "x"); () }
+
+=== a wait for a signal that a secret chose: S0348 | a secret decides which signal `Durable.wait` waits for
+signal told: Text
+signal asked: Text
+fn go(u: User): Unit / {Durable} { Durable.wait(if u.pin == "1" { told } else { asked }, 1000); () }
+
+=== a stylesheet with a secret: S0347 | `Css.of` would keep secret data without its label
+fn go(u: User): Unit / {Derive} { Css.of(u.pin); () }
+
+=== a stylesheet with a secret, by a recipe: S0347 | secret data passed to `work`, which keeps its parameter 1 where nothing has a label
+fn work(t: Text): Asset<Css> / {Derive} { Css.of(t) }
+fn go(u: User): Derived<Asset<Css>> @Secret { Derived.of(work, u.pin) }
+
+=== a connection that a secret chose is closed: S0348 | a secret decides which connection `Net.close` closes
+fn go(u: User, a: Socket, b: Socket): Unit / {Net} { Net.close(if u.pin == "1" { a } else { b }) }
+
+=== a connection that is read as far as a secret says: S0348 | a secret decides how much `Net.recv` reads
+fn go(u: User, s: Socket): Result<Bytes, Text> / {Net} { Net.recv(s, Text.length(u.pin)); Net.recv(s, 1) }
