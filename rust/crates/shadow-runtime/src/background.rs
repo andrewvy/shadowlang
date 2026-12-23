@@ -14,9 +14,16 @@
 //!   data/<env>/jobs/q/<seq>     the job: function, argument, when (create-only)
 //!   data/<env>/jobs/s/<seq>     its RunState (create-only claim, then CAS)
 //!   data/<env>/jobs/floor       every job at or below it has finished
-//!   data/<env>/jobs/once/<sha>  a key given to Jobs.enqueueOnce, while its job is unfinished
+//!   data/<env>/jobs/once/<sha>  a key given to Jobs.enqueueOnce: which job has it (compare-and-swap)
 //! Enqueueing bumps head, then writes the entry. A writer that dies in between
-//! leaves a hole; after HOLE_MS a reader fills it with a create-only hole entry.
+//! leaves a hole; after HOLE_MS a reader fills it with a create-only hole entry. One that
+//! was only slow finds that in the place of its entry, and takes another number.
+//!
+//! A job has its key until it has finished, and starts only if it has it. The key is
+//! written after the entry, so nothing that goes wrong in between leaves it with a job
+//! that isn't there. Of several jobs that were queued with one key at the same time, one
+//! gets it and the others are dropped by whoever queued them. If that can't be done, they
+//! wait until it is free.
 //!
 //! Workflows (durable.rs): a run is pinned to the hash of the function it started.
 //!   data/<env>/workflows/active/<id>                  a run that has not ended (removed when it does)
@@ -261,22 +268,99 @@ pub async fn counter(store: &dyn ObjectStore, key: &str) -> Result<(i64, Option<
     })
 }
 
-/// Queue a job. None if `key` is given and a job with that key is still unfinished.
+/// Queue a job. The answer is its number, or None if another job that waits or runs has its key.
 pub async fn enqueue(store: &dyn ObjectStore, env: &str, entry: &JobEntry) -> Result<Option<i64>> {
-    if let Some(k) = &entry.key
-        && !store.put_if_absent(&once_key(env, k), &json!({ "at": entry.enqueued }).to_string()).await?
-    {
+    let Some(key) = &entry.key else { return append(store, env, entry).await.map(Some) };
+    let has = who_has(store, env, key).await?;
+    if has.job.is_some() {
         return Ok(None);
     }
-    let hk = head_key(env);
-    let seq = loop {
-        let (n, etag) = counter(store, &hk).await?;
-        if store.put_if_match(&hk, &json!({ "seq": n + 1 }).to_string(), etag.as_deref()).await?.is_some() {
-            break n + 1;
-        }
+    let seq = append(store, env, entry).await?;
+    if give_key(store, env, key, has, seq).await? {
+        return Ok(Some(seq));
+    }
+    let dropped = RunState {
+        state: "dropped".into(),
+        by: None,
+        lease: 0,
+        finished: Some(entry.enqueued),
+        error: Some("another job has its key".into()),
+        ..RunState::running("", 0, entry.enqueued)
     };
-    store.put_if_absent(&entry_key(env, seq), &serde_json::to_string(entry).unwrap_or_default()).await?;
-    Ok(Some(seq))
+    let sk = job_state_key(env, seq);
+    let runs = !store.put_if_absent(&sk, &dropped.to_body()).await? && get_state(store, &sk).await?.is_some_and(|(s, _)| s.state != "dropped");
+    // One that a server has started already did have the key in between.
+    Ok(runs.then_some(seq))
+}
+
+/// Put a job at the end of the queue. The answer is its number.
+async fn append(store: &dyn ObjectStore, env: &str, entry: &JobEntry) -> Result<i64> {
+    let (hk, body) = (head_key(env), serde_json::to_string(entry).unwrap_or_default());
+    loop {
+        let (n, etag) = counter(store, &hk).await?;
+        if store.put_if_match(&hk, &json!({ "seq": n + 1 }).to_string(), etag.as_deref()).await?.is_none() {
+            continue;
+        }
+        // If something stands there, it is this entry, as the store's answer to an earlier try got
+        // lost, or a hole.
+        let k = entry_key(env, n + 1);
+        if store.put_if_absent(&k, &body).await? || store.get(&k).await?.is_some_and(|o| o.body == body) {
+            return Ok(n + 1);
+        }
+    }
+}
+
+/// A key's record.
+struct Holder {
+    /// The job that has the key: one that has not finished.
+    job: Option<i64>,
+    etag: Option<String>,
+}
+
+async fn who_has(store: &dyn ObjectStore, env: &str, key: &str) -> Result<Holder> {
+    let Some(o) = store.get(&once_key(env, key)).await? else { return Ok(Holder { job: None, etag: None }) };
+    // Older builds didn't write which job it is, and sometimes left the record behind.
+    let job = serde_json::from_str::<serde_json::Value>(&o.body).ok().and_then(|v| v.get("job")?.as_i64());
+    let job = match job {
+        Some(seq) if !has_finished(store, env, seq).await? => Some(seq),
+        _ => None,
+    };
+    Ok(Holder { job, etag: Some(o.etag) })
+}
+
+async fn has_finished(store: &dyn ObjectStore, env: &str, seq: i64) -> Result<bool> {
+    let (sk, fk) = (job_state_key(env, seq), floor_key(env));
+    let (state, floor) = futures::try_join!(get_state(store, &sk), counter(store, &fk))?;
+    Ok(state.is_some_and(|(s, _)| s.finished_state()) || floor.0 >= seq)
+}
+
+/// Give a key to the job `seq`, unless another one has it: false. `has` is its record, as just read.
+async fn give_key(store: &dyn ObjectStore, env: &str, key: &str, mut has: Holder, seq: i64) -> Result<bool> {
+    let (k, body) = (once_key(env, key), json!({ "job": seq }).to_string());
+    while has.job.is_none() {
+        if store.put_if_match(&k, &body, has.etag.as_deref()).await?.is_some() {
+            return Ok(true);
+        }
+        has = who_has(store, env, key).await?;
+    }
+    Ok(has.job == Some(seq))
+}
+
+/// Whether a job may start: it has its key, or none was given. A key that nobody has goes to it.
+pub async fn has_key(store: &dyn ObjectStore, env: &str, entry: &JobEntry, seq: i64) -> Result<bool> {
+    let Some(key) = &entry.key else { return Ok(true) };
+    give_key(store, env, key, who_has(store, env, key).await?, seq).await
+}
+
+/// Take a job's key from it: before the job is recorded as finished, as another job can have the
+/// key from then on.
+pub async fn release_key(store: &dyn ObjectStore, env: &str, entry: &JobEntry, seq: i64) -> Result<()> {
+    if let Some(key) = &entry.key
+        && who_has(store, env, key).await?.job == Some(seq)
+    {
+        store.delete(&once_key(env, key)).await?;
+    }
+    Ok(())
 }
 
 pub async fn get_entry(store: &dyn ObjectStore, env: &str, seq: i64) -> Result<Option<JobEntry>> {
@@ -302,13 +386,6 @@ pub async fn raise_floor(store: &dyn ObjectStore, env: &str, to: i64) -> Result<
         }
     }
     Ok(())
-}
-
-/// Release a finished job's enqueueOnce key, so the key can be used again.
-pub async fn release_once(store: &dyn ObjectStore, env: &str, entry: &JobEntry) {
-    if let Some(k) = &entry.key {
-        let _ = store.delete(&once_key(env, k)).await;
-    }
 }
 
 /// A job that has not finished, for tooling and promote's checks.

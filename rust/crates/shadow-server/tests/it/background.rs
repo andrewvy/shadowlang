@@ -400,6 +400,94 @@ async fn enqueue_once_and_failures() {
     }
 }
 
+/// A job to queue.
+fn job(f: &str, arg: &str, key: Option<&str>) -> bg::JobEntry {
+    bg::JobEntry { f: f.into(), arg: serde_json::json!(arg), at: 0, key: key.map(Into::into), enqueued: 0, hole: None }
+}
+
+#[tokio::test]
+async fn a_key_is_free_if_its_job_did_not_go_in() {
+    let store = Away::new(Arc::new(MemoryStore::new()));
+    let queue = || async { bg::enqueue(&*store, "prod", &job("f", "ada", Some("k"))).await };
+    for part in ["once/", "head", "q/"] {
+        store.goes(&format!("data/prod/jobs/{part}"));
+        assert!(queue().await.is_err(), "{part}");
+    }
+    store.is_back();
+    assert!(queue().await.unwrap().is_some());
+    assert_eq!(queue().await.unwrap(), None);
+}
+
+/// Readers give up on a number whose entry isn't there after a while.
+#[tokio::test]
+async fn a_job_that_was_written_slowly_takes_another_number() {
+    let inner: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let store = Away::new(inner.clone());
+    store.hangs("data/prod/jobs/q/");
+    let slow = store.clone();
+    let queued = tokio::spawn(async move { bg::enqueue(&*slow, "prod", &job("f", "ada", Some("k"))).await });
+    until(|| async { (bg::counter(&*inner, &bg::head_key("prod")).await.unwrap().0 == 1).then_some(()) }).await;
+    bg::fill_hole(&*inner, "prod", 1).await.unwrap();
+    store.is_back();
+    assert_eq!(queued.await.unwrap().unwrap(), Some(2));
+    assert_eq!(bg::get_entry(&*inner, "prod", 2).await.unwrap(), Some(job("f", "ada", Some("k"))));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_of_many_jobs_gets_a_key() {
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let queue = |arg: i32| {
+        let store = store.clone();
+        tokio::spawn(async move { bg::enqueue(&*store, "prod", &job("f", &arg.to_string(), Some("k"))).await.unwrap() })
+    };
+    let told: Vec<_> = futures::future::join_all((0..20).map(queue)).await.into_iter().filter_map(Result::unwrap).collect();
+    let (waiting, _) = bg::scan(&*store, "prod").await.unwrap();
+    assert_eq!((told.len(), told), (1, waiting.iter().map(|p| p.seq).collect()));
+}
+
+/// An older job may let go of the key late, or more than once.
+#[tokio::test]
+async fn a_key_is_taken_only_from_the_job_that_has_it() {
+    let store = MemoryStore::new();
+    let job = job("f", "ada", Some("k"));
+    let queue = || async { bg::enqueue(&store, "prod", &job).await.unwrap() };
+    assert_eq!((queue().await, queue().await), (Some(1), None));
+    assert!(bg::set_job_state(&store, "prod", 1, |_| Some(bg::RunState { state: "done".into(), ..bg::RunState::running("m", 1, 0) })).await.unwrap());
+    assert_eq!(queue().await, Some(2));
+    bg::release_key(&store, "prod", &job, 1).await.unwrap();
+    assert_eq!(queue().await, None);
+    bg::release_key(&store, "prod", &job, 2).await.unwrap();
+    assert_eq!(store.get(&bg::once_key("prod", "k")).await.unwrap().map(|o| o.body), None);
+}
+
+/// Two jobs with one key are in the queue, as whoever queued the second stopped before it could
+/// see that the first has the key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jobs_with_one_key_run_one_after_the_other() {
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let served = Away::new(store.clone());
+    let mut fx = setup_on(2, store.clone(), served.clone()).await;
+    let h = fx.envs.cb.ns_hash_of("main").await.unwrap();
+    let f = fx.envs.cb.get_ns(&h).await.unwrap()["welcome"].clone();
+    served.hangs("data/prod/kv/welcomed-ada");
+    for (seq, arg) in [(1, "ada"), (2, "bob")] {
+        let entry = serde_json::to_string(&job(&f, arg, Some("k"))).unwrap();
+        assert!(store.put_if_absent(&bg::entry_key("prod", seq), &entry).await.unwrap());
+    }
+    assert!(store.put_if_absent(&bg::head_key("prod"), r#"{"seq":2}"#).await.unwrap());
+    let state = async |seq| bg::get_state(&*store, &bg::job_state_key("prod", seq)).await.unwrap().map(|(s, _)| s);
+    until(async || state(1).await).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!((state(1).await.unwrap().state.as_str(), state(2).await), ("running", None));
+    served.is_back();
+    let done = async |seq| state(seq).await.filter(|s| s.state == "done");
+    let (first, second) = (until(async || done(1).await).await, until(async || done(2).await).await);
+    assert!(first.finished.unwrap() <= second.started, "{first:?} {second:?}");
+    for s in fx.servers {
+        s.stop().await;
+    }
+}
+
 /// A job that answers `Err` failed and is tried again; one that answers `Ok` is done. What the
 /// `Err` holds is in neither the job's record nor the log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

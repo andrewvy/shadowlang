@@ -28,8 +28,8 @@ use shadow_core::nested;
 use shadow_deploy::records::EnvRecord;
 use shadow_runtime::background::{
     HOLE_MS, JOB_ATTEMPTS, JobEntry, LEASE_MS, RunState, TICK_ATTEMPTS, WINDOW, active_flows, backoff_ms, counter, end_flow, fill_hole, floor_key,
-    flow_journal, flow_signal, flow_start, flow_state_key, get_entry, get_state, head_key, job_state_key, last_planned, parse_state, put_flow_entry,
-    raise_floor, release_once, schedule_since, set_last_planned, tick_key, wake_flow,
+    flow_journal, flow_signal, flow_start, flow_state_key, get_entry, get_state, has_key, head_key, job_state_key, last_planned, parse_state, put_flow_entry,
+    raise_floor, release_key, schedule_since, set_last_planned, tick_key, wake_flow,
 };
 use shadow_runtime::co::co_await;
 use shadow_runtime::durable::{Entry, Journal};
@@ -185,7 +185,7 @@ fn waits(claim: &RunState, error: String) -> RunState {
 #[derive(Clone)]
 enum Target {
     Schedule { name: String, planned: i64 },
-    Job { f: String, arg: serde_json::Value, seq: i64 },
+    Job { entry: JobEntry, seq: i64 },
 }
 
 impl Target {
@@ -393,14 +393,16 @@ async fn jobs(st: &Arc<State>, r: &Arc<Runner>) -> Result<bool, shadow_store::St
             prefix = false;
             continue;
         }
-        let target = Target::Job { f: entry.f.clone(), arg: entry.arg.clone(), seq };
         match store.get(&sk).await? {
             None => {
                 prefix = false;
                 let Ok(permit) = r.permits.clone().try_acquire_owned() else { break };
+                if !has_key(store.as_ref(), &env, &entry, seq).await? {
+                    continue;
+                }
                 let claim = RunState::running(&r.machine, 1, now);
                 if let Some(etag) = store.put_if_match(&sk, &claim.to_body(), None).await? {
-                    start(st, r, sk, etag, claim, target, permit);
+                    start(st, r, sk, etag, claim, Target::Job { entry, seq }, permit);
                 }
             }
             Some(o) => {
@@ -409,14 +411,15 @@ async fn jobs(st: &Arc<State>, r: &Arc<Runner>) -> Result<bool, shadow_store::St
                     continue;
                 };
                 if s.finished_state() {
-                    release_once(store.as_ref(), &env, &entry).await;
                     done(r, &mut prefix, &mut new_floor);
                     continue;
                 }
                 prefix = false;
                 if r.takes(&sk, &s, now) {
                     let Ok(permit) = r.permits.clone().try_acquire_owned() else { break };
-                    take_over(st, r, sk, o.etag, s, JOB_ATTEMPTS, target, permit).await?;
+                    if has_key(store.as_ref(), &env, &entry, seq).await? {
+                        take_over(st, r, sk, o.etag, s, JOB_ATTEMPTS, Target::Job { entry, seq }, permit).await?;
+                    }
                 } else if let ("retry", Some(at)) = (s.state.as_str(), s.retry_at) {
                     r.due(at);
                 }
@@ -491,16 +494,13 @@ fn start(st: &Arc<State>, r: &Arc<Runner>, key: String, etag: String, claim: Run
                 failed(&claim, tries, Some(hash), error)
             }
         };
-        let stands = held.end(&target.label(), &next).await;
-        if let Target::Job { seq, .. } = &target
-            && stands
+        if let Target::Job { entry, seq } = &target
             && next.finished_state()
         {
-            let entry = r.entries.lock().unwrap().get(seq).cloned();
-            if let Some(entry) = entry {
-                release_once(st.store.as_ref(), &st.env, &entry).await;
-            }
+            // If this fails, the record is left behind, but a job that has finished has no key.
+            let _ = release_key(st.store.as_ref(), &st.env, entry, *seq).await;
         }
+        held.end(&target.label(), &next).await;
         r.running.lock().unwrap().remove(&key);
         drop(permit);
         r.wake.notify_one();
@@ -516,7 +516,7 @@ async fn resolve(st: &Arc<State>, rec: &EnvRecord, target: &Target) -> Result<St
             .find(|(k, _)| schedule::split_key(k).is_some_and(|(n, _)| n == name))
             .map(|(_, h)| h.clone())
             .ok_or_else(|| RunOut::Gone(format!("schedule {name} is no longer configured"))),
-        Target::Job { f, .. } => {
+        Target::Job { entry: JobEntry { f, .. }, .. } => {
             let Some(ns) = &rec.ns else { return Err(RunOut::Gone("nothing is promoted".into())) };
             let gone = |name: &str| RunOut::Gone(format!("{name}, the job's function, is not in the version served"));
             // The promote wrote down what it runs that an older version queued, and nothing else
@@ -609,7 +609,7 @@ async fn run(st: &Arc<State>, target: &Target) -> RunOut {
                             vec![]
                         }
                     }
-                    Target::Job { arg, .. } => match from_json(arg) {
+                    Target::Job { entry, .. } => match from_json(&entry.arg) {
                         Ok(v) => vec![v],
                         Err(e) => return Eval::Err(shadow_runtime::eval::rt_error("runtime", format!("the job's argument does not read back: {e}"))),
                     },
