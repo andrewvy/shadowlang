@@ -359,7 +359,7 @@ impl Batch {
         todo.extend(self.reaching(n).into_iter().filter(|u| uses(&self.pending[*u].d, n) || goes_on(&self.pending[*u])).cloned());
         let moved = old.is_none_or(|old| old.sig != p.d.sig);
         let why = e.label.iter().fold(e.text.clone(), |t, l| format!("{t}, {l}"));
-        self.reverted.push(Reverted { name: n.to_string(), hash, error: e.message(), why, moved });
+        self.reverted.push(Reverted { name: n.to_string(), hash, error: e.in_a_line(), why, moved });
     }
 
     /// Note the impl `d`, one of this codebase's own, if it is for an earlier version of its trait or

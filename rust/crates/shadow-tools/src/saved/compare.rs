@@ -127,6 +127,10 @@ pub(super) struct Beside<'a> {
     /// Other files as they were saved to this branch, the last one first.
     pub(super) others: Vec<Saved>,
     pub(super) sides: HashMap<At, Arc<Side>>,
+    /// The parts that nobody changed, and that the branch left on older versions of what they use
+    /// (a file can't say so: in it, that means the ones of now). Each with a version from before
+    /// that. Known once there are verdicts.
+    pub(super) stayed: Vec<(usize, At)>,
     /// Versions in notes that the store has no more.
     lost: HashSet<At>,
 }
@@ -152,7 +156,8 @@ pub(super) async fn beside<'a>(
     // Docs have no versions of their own.
     let base = base.map(|ns| At { ns: ns.into(), docs: docs.clone() });
     let now = At { ns: ptr.ns, docs };
-    Ok(Some(Beside { envs, notes, file, branch, now, parts, imports, base, saved, elsewhere, others: vec![], sides: HashMap::new(), lost: HashSet::new() }))
+    let (others, sides, stayed, lost) = (vec![], HashMap::new(), vec![], HashSet::new());
+    Ok(Some(Beside { envs, notes, file, branch, now, parts, imports, base, saved, elsewhere, others, sides, stayed, lost }))
 }
 
 impl Beside<'_> {
@@ -321,13 +326,13 @@ impl Beside<'_> {
                     let public = |s: &Side| s.map.public.contains(&p.name);
                     let both = was.as_ref().zip(there.as_ref());
                     let beside_code = !p.is_code() || both.is_some_and(|(a, b)| a.docs != b.docs) || public(&side) != public(&today);
-                    // Nobody changed it, it stayed on an older version of something that it uses. What
-                    // the file says means the one of now.
-                    if !beside_code && side.hash_of(p) == today.hash_of(p) && !self.envs.cb.uses_old(&naming, &p.name).is_empty() {
+                    let same = side.hash_of(p) == today.hash_of(p);
+                    let docs_only = p.is_code() && both.is_some() && beside_code && same;
+                    let edited = said.as_ref() != Some(&p.digest) && !was.is_some_and(|w| p.says(&w));
+                    if same && !edited && !beside_code && self.envs.cb.is_behind(&naming, &p.name) {
+                        self.stayed.push((i, at.clone()));
                         continue;
                     }
-                    let docs_only = p.is_code() && both.is_some() && beside_code && side.ns.get(&p.name) == today.ns.get(&p.name);
-                    let edited = said.as_ref() != Some(&p.digest) && !was.is_some_and(|w| p.says(&w));
                     let base = Base { at: at.clone(), name: p.name.clone(), hash: side.hash_of(p).cloned(), edited, beside_code, docs_only };
                     match there {
                         Some(there) => news.push((i, Some(base), there)),
@@ -385,9 +390,10 @@ impl Beside<'_> {
 
     /// The one of these versions, newest first, that the file has a part from, with its hash, and
     /// when the next one took its place. None for that: the branch still has it, only something
-    /// that it uses is called something else now.
+    /// that it uses is called something else now, or is a newer one that it was not made to fit.
     async fn one_of(&mut self, i: usize, written: &[&NameVersion], alone: &mut usize) -> Result<Option<(At, String, Option<String>)>> {
         let today = self.side(&self.now.clone()).await?;
+        let behind = self.envs.cb.is_behind(&self.envs.cb.naming(&today.ns), &self.parts[i].name);
         let mut read = vec![];
         for (k, v) in written.iter().enumerate() {
             let (ns, name, until) = match (&*v.op, k) {
@@ -401,7 +407,7 @@ impl Beside<'_> {
             }
             let at = At { ns: ns.clone(), docs: self.now.docs.clone() };
             let side = self.side(&at).await?;
-            if until.is_none() && side.ns.keys().all(|n| today.ns.contains_key(n)) {
+            if until.is_none() && !behind && side.ns.keys().all(|n| today.ns.contains_key(n)) {
                 continue;
             }
             let p = &self.parts[i];
@@ -516,6 +522,10 @@ impl Beside<'_> {
             if let Some(b) = base.as_ref().filter(|b| !b.edited) {
                 verdicts[i] = Verdict::Theirs(change, b.at.clone());
             } else if let Some((at, hash, until)) = self.one_of(i, &written, &mut alone).await? {
+                if until.is_none() && self.envs.cb.is_behind(&self.envs.cb.naming(&today.ns), &change.name) {
+                    self.stayed.push((i, at));
+                    continue;
+                }
                 // Nobody changed it where only a name that it uses is new.
                 let by = change.by.filter(|_| until.is_some());
                 let change = Change { from: Some(hash), by, ..change };

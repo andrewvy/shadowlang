@@ -1105,7 +1105,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                     results.push(data);
                 } else {
                     let beside = saving::beside_it(&look, &branch, label(file), &done);
-                    if r.noop && beside.is_empty() && files.len() > 1 {
+                    if r.noop && beside.is_empty() && r.todos.is_empty() && files.len() > 1 {
                         same.push(file.into());
                     } else {
                         let said = format_edit(&mut ws.envs.cb, &look, &branch, label(file), r).await?;

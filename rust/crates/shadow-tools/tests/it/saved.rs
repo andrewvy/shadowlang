@@ -262,6 +262,31 @@ async fn a_file_brings_what_stayed_on_an_older_version_to_the_one_of_now() {
 }
 
 #[tokio::test]
+async fn what_stayed_on_an_older_version_goes_on_so_where_it_does_not_fit() {
+    let mut w = world().await;
+    let (ada, kim) = (w.folder("ada"), w.folder("kim"));
+    w.save(&ada, "parts.shd", PARTS).await;
+    w.save(&ada, "page.shd", PAGE).await;
+    w.save(&ada, "parts.shd", "fn waiting(n: Int): Text { Int.toText(n) }\n").await;
+    let left = |done: &Outcome| done.edit.todos.iter().map(|t| (t.name.clone(), t.error.clone())).collect::<Vec<_>>();
+    let body = [("body".to_string(), "mismatched types, expected `Int`, found `List<Text>` (line 3, col 34)".to_string())];
+
+    // Something else in the file changed, also in a folder that never saved it. And nothing did.
+    for (who, word) in [(&ada, "two"), (&kim, "three"), (&kim, "three")] {
+        let done = w.save(who, "page.shd", &PAGE.replace("one", word)).await;
+        assert_eq!(left(&done), body);
+        assert!(done.left.is_empty() && w.has("body", "#").await && w.has("page", word).await);
+    }
+    // What has to be changed is what doesn't fit, also where that is seen only elsewhere.
+    let e = w.refused(&kim, "page.shd", &PAGE.replace("List<Text>", "Option<Text>").replace("[\"one\"]", "None")).await;
+    assert!(e.text.contains("- body: ") && !e.text.contains("- page: "), "{}", e.text);
+    let e = w.refused(&kim, "page.shd", &PAGE.replace("waiting(v.open)", "waiting(v.open) ++ \".\"")).await;
+    assert!(e.text.contains("- body: mismatched types: expected `Int`, found `List<Text>`"), "{}", e.text);
+    let page = PAGE.replace("waiting(v.open)", "waiting(List.length(v.open))");
+    assert!(left(&w.save(&kim, "page.shd", &page).await).is_empty());
+}
+
+#[tokio::test]
 async fn a_pull_leaves_what_no_file_can_say() {
     let mut w = world().await;
     let (morgan, ada) = (w.folder("morgan"), w.folder("ada"));
@@ -561,7 +586,7 @@ async fn a_draft_has_the_newest_of_a_file_and_of_the_branch() {
     let (ada, morgan) = (w.folder("ada"), w.folder("morgan"));
     // One that is on no branch yet is all new.
     let new = w.draft(&morgan, "app.shd", FILE).await;
-    assert!(new.edit.is_some_and(|e| e.source.as_deref() == Some(FILE)) && new.left.is_empty() && new.both.is_empty());
+    assert!(new.edit.is_some_and(|e| e.request.source.as_deref() == Some(FILE)) && new.left.is_empty() && new.both.is_empty());
     w.save(&morgan, "app.shd", FILE).await;
     w.save(&ada, "app.shd", FILE).await;
     let saved = w.draft(&morgan, "app.shd", &FILE.replace("{ 1 }", "{\n  1\n}")).await;
@@ -577,6 +602,6 @@ async fn a_draft_has_the_newest_of_a_file_and_of_the_branch() {
     assert_eq!(d.says.keys().filter(|k| other(k)).collect::<Vec<_>>(), ["home", "old"]);
     // It isn't saved by that: what both changed is still to be settled.
     assert_eq!(conflicts(&*w.refused(&morgan, "app.shd", &text).await), ["home"]);
-    w.edit("human:morgan", d.edit.unwrap()).await;
+    w.edit("human:morgan", d.edit.unwrap().request).await;
     assert!(w.has("hello", "Hi").await && w.has("home", "\"me\"").await && w.has("old", "2").await);
 }

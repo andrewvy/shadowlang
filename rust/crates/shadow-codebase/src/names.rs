@@ -612,6 +612,11 @@ impl Codebase {
         old
     }
 
+    /// Whether the code of `name` still uses an older version of something ([`Codebase::uses_old`]).
+    pub fn is_behind(&self, naming: &Naming, name: &str) -> bool {
+        !self.uses_old(naming, name).is_empty()
+    }
+
     /// The names whose code refers to `hash` directly, in order. With `name`, only the code that
     /// calls it that: another name may hold the same code.
     pub(crate) fn callers_of(&self, naming: &Naming, name: Option<&str>, hash: &str) -> Vec<String> {

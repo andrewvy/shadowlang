@@ -343,7 +343,7 @@ impl Session {
     async fn update(&mut self, files: &[Written]) -> R<()> {
         let first = self.before.is_none();
         let now = self.drafter.make(files).await?;
-        self.unsaved = (0..files.len()).filter(|i| now.files[*i].as_ref().is_some_and(|d| d.edit.is_some())).collect();
+        self.unsaved.clone_from(&now.unsaved);
         // Saved in this order, each finds what it needs.
         self.unsaved.sort_by_key(|i| self.drafter.nth(&files[*i].path));
         // For the terminal, and without color for the pages.
@@ -492,7 +492,7 @@ impl Session {
         Ok(None)
     }
 
-    /// What somebody who writes these files should know, each once.
+    /// What somebody who writes these files should know, each once for as long as it is so.
     fn notes(&mut self, files: &[Written], now: &Drafted) -> Vec<String> {
         let (look, branch) = (&self.look, &self.drafter.branch);
         let mut all = vec![];
@@ -508,7 +508,8 @@ impl Session {
             all.push(format!("{} {} still uses the old version: {why}", look.yellow("!"), t.name));
         }
         all.extend(now.holes.iter().map(|h| format!("{} hole ?{} in {} has type {}", look.yellow("?"), h.name, h.def, h.ty)));
-        all.retain(|n| self.told.insert(n.clone()));
+        let told = std::mem::replace(&mut self.told, all.iter().cloned().collect());
+        all.retain(|n| !told.contains(n));
         all
     }
 

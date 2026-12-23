@@ -195,6 +195,11 @@ impl ShadowError {
         }
     }
 
+    /// The message for a line that shows no code. See [`in_a_line`].
+    pub fn in_a_line(&self) -> String {
+        in_a_line(&self.text, self.label.as_deref(), self.pos)
+    }
+
     /// `ShadowError.toJSON()`.
     pub fn to_json(&self) -> Value {
         let mut out = Map::new();
@@ -226,6 +231,14 @@ impl ShadowError {
         }
         Value::Object(out)
     }
+}
+
+/// What is wrong, for a line that shows no code: the message, which types those are that differ,
+/// and the position.
+pub fn in_a_line(text: &str, label: Option<&str>, pos: Option<Pos>) -> String {
+    let types = label.filter(|_| text == "mismatched types").map(|l| format!(", {l}")).unwrap_or_default();
+    let at = pos.map(|p| format!(" (line {}, col {})", p.line, p.col)).unwrap_or_default();
+    format!("{text}{types}{at}")
 }
 
 impl fmt::Display for ShadowError {
