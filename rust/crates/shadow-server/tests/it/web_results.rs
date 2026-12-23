@@ -174,3 +174,28 @@ fn fine(t: Text): Result<Int, HttpError> { Ok(1) }
     assert!(e.contains("std.Result.mapErr(r, HttpError.badRequest)"), "{e}");
     assert!(!e.contains("/fine/"), "{e}");
 }
+
+/// Nor one with an error further inside, which would go out as data.
+#[tokio::test]
+async fn promote_refuses_an_error_that_would_go_out_as_data() {
+    let src = r#"
+type Me = { name: Text }
+fn a(t: Text): Option<Result<Me, HttpError>> { Some(Err(HttpError.notFound("nobody"))) }
+fn b(t: Text): Option<HttpError> { Some(HttpError.notFound("nobody")) }
+fn c(t: Text): Result<Result<Me, Text>, HttpError> { Ok(Err("nobody")) }
+fn d(t: Text): Result<Option<Result<Me, HttpError>>, HttpError> { Ok(None) }
+fn fine(t: Text): List<Result<Me, Text>> { [Ok(Me { name: t }), Err("nobody")] }
+"#;
+    let routes = [("GET /a/:t", "a"), ("GET /b/:t", "b"), ("GET /c/:t", "c"), ("GET /d/:t", "d"), ("GET /fine/:t", "fine")];
+    let (mut envs, h) = crate::web_respond::env_with(src, &routes).await;
+    let e = envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.err().expect("the promote is refused").to_string();
+    for want in [
+        "GET /a/:t returns Option<Result<Me, HttpError>>, whose inner error would go out as data, with a 200; put the Result on the outside: Result<Option<Me>, HttpError>",
+        "GET /b/:t returns Option<HttpError>, whose inner error would go out as data, with a 200; return it as an Err, as in Result<Text, HttpError>",
+        "GET /c/:t returns Result<Result<Me, Text>, HttpError>, whose inner error would go out as data, with a 200; take the inner Result apart first, as in `std.Result.mapErr(r, HttpError.badRequest)?`",
+        "whose inner error would go out as data, with a 200; take the inner Result apart first, as in `r?`",
+    ] {
+        assert!(e.contains(want), "{want}\n{e}");
+    }
+    assert!(!e.contains("/fine/"), "a list of results is data: {e}");
+}

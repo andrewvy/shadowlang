@@ -12,6 +12,7 @@ use crate::comments::{self, About};
 use crate::compare::History;
 use crate::confirm::unconfirmed;
 use crate::data;
+use crate::handlers::{Answer, Answered, Handlers, Impls, by_place, ref_to};
 use crate::hub::verify_hub;
 use crate::jobs::{self, Runs};
 use crate::keys::{Keyring, Sign, published_key};
@@ -36,19 +37,17 @@ use shadow_core::hash::is_hash_like;
 use shadow_core::{canonical, nested, short_hash};
 use shadow_lang::core::{
     answers_json, eff_base, eff_index, eff_param, eff_param_index, effect_info, grant_includes, granted_effects, is_eff_param, is_local_eff, msg_only_param,
-    normalize_origin, origin_eff, plain_encode, subst_params,
+    normalize_origin, origin_eff, subst_params,
 };
 use shadow_lang::diagnostics::close_matches;
-use shadow_lang::labels;
 use shadow_lang::print::Names;
-use shadow_lang::typecheck::{TResult, TypeEnv, impl_head};
-use shadow_runtime::eval::{Runtime, RuntimeOptions};
+use shadow_runtime::eval::{BACKGROUND_FUEL, Runtime, RuntimeOptions};
 use shadow_runtime::handlers::{FrozenDefs, TestHandler, config_name_ok};
-use shadow_runtime::http::{ambiguous_routes, return_problem, route_signature_problem, type_tag_of};
+use shadow_runtime::http::{ambiguous_routes, route_signature_problem, type_tag_of};
 use shadow_runtime::schedule::split_key;
 use shadow_runtime::tablecheck::{CheckKind, Draft, check_tables, moved_tables};
 use shadow_runtime::turns::{Turns, in_turn};
-use shadow_runtime::value::Value as RtValue;
+use shadow_runtime::value::{DerivedVal, Value as RtValue};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -323,9 +322,6 @@ fn uniq(v: impl IntoIterator<Item = String>) -> Vec<String> {
     s.into_iter().collect()
 }
 
-/// Fuel for evaluating an environment's router function at promote.
-const ROUTER_FUEL: i64 = 1_000_000;
-
 fn lit_text(s: &str) -> Expr {
     Expr::new(ExprKind::Lit { v: json!(s), raw: false })
 }
@@ -358,10 +354,6 @@ enum Step {
         shown: String,
         uses: Vec<String>,
     },
-}
-
-fn ref_to(h: &str) -> Expr {
-    Expr::new(ExprKind::Ref { h: h.to_string(), d: None })
 }
 
 /// A guard or a handler as it runs in one route, behind a guard that passes on a `ctx`: with the
@@ -517,7 +509,12 @@ pub fn behind<'a>(cb: &Codebase, d: &'a Def) -> Option<Behind<'a>> {
         Some(ExprKind::List { items }) => items.as_slice(),
         _ => &[],
     };
-    let own = |d: &Expr| matches!(&d.k, ExprKind::Ref { h, .. } if cb.try_def(h).is_some_and(|d| d.as_term().and_then(|t| t.impl_.as_ref()).is_some_and(|i| i.trait_ == "Respond")));
+    let own = |d: &Expr| match &d.k {
+        ExprKind::Ref { h, .. } => cb.try_def(h).is_some_and(|d| d.as_term().and_then(|t| t.impl_.as_ref()).is_some_and(|i| i.trait_ == "Respond")),
+        // The one for an `Option` goes by the impl for what that holds (`respond_dict`).
+        ExprKind::Derive { trait_, .. } => trait_ == "Respond",
+        _ => false,
+    };
     let responds = roles.iter().zip(d.iter().flatten()).filter(|(_, d)| own(d)).filter_map(|(r, _)| text(r)).collect();
     Some(Behind { handler, layered: guards.len() < steps.len(), guards, layers: named("layer"), responds, chain })
 }
@@ -527,7 +524,7 @@ pub fn behind<'a>(cb: &Codebase, d: &'a Def) -> Option<Behind<'a>> {
 /// leaves out what a handler reads and the route's settings.
 pub async fn routed_of(cb: &mut Codebase, rec: &EnvRecord) -> Result<Vec<Routed>> {
     let said = match &rec.evidence {
-        Some(h) => get_json::<Evidence>(cb, &format!("evidence/{h}")).await?.and_then(|(e, _)| e.routed),
+        Some(h) => evidence(&*cb.store, h).await?.and_then(|e| e.routed),
         None => None,
     };
     let (None, Some(router), Some(ns)) = (&said, rec.config.routes.get(shadow_runtime::router::ROUTER), &rec.ns) else {
@@ -553,72 +550,18 @@ pub async fn routed_of(cb: &mut Codebase, rec: &EnvRecord) -> Result<Vec<Routed>
     Ok(routed.collect())
 }
 
-/// An empty dictionary, for a handler parameter no dictionary fills (a `Request`, or the
-/// value a guard passes on).
-fn no_dict() -> Expr {
-    Expr::new(ExprKind::Derive { trait_: "Handler".into(), ty: Type::Unit, d: vec![] })
-}
-
-/// The `:name` and `*name` parameters of a route's pattern (`GET /notes/:id`).
-fn pattern_params(key: &str) -> Vec<String> {
-    let pattern = key.split_once(' ').map(|(_, p)| p).unwrap_or_default();
-    pattern.split('/').filter_map(|s| s.strip_prefix(':').or_else(|| s.strip_prefix('*'))).map(str::to_string).collect()
-}
-
-fn bounded_impl(route: &str, name: &str) -> String {
-    format!("{route} answers through {name}, which has trait bounds of its own; a route has no dictionaries to give it, so write an impl for the concrete type")
-}
-
-/// A canonical `impl Respond<T>` of the namespace: its hash and name, and whether it has trait
-/// bounds of its own (a route has no dictionaries to give it).
-struct RespondImpl {
-    h: String,
-    name: String,
-    bounded: bool,
-}
-
-/// The impls of `Respond` a handler's declared return type answers through, by role: the
-/// whole value, else the `Ok` and the `Err` of a `Result`. Only the program's own types are
-/// looked up: a builtin type (Text, HttpError, Option ...) keeps its builtin answer.
-fn responders<'a>(ret: &Type, impls: &'a HashMap<String, RespondImpl>) -> Vec<(&'static str, &'a RespondImpl)> {
-    let own = |t: &Type| match t {
-        Type::Named { h, .. } if !shadow_lang::core::is_builtin_typedef(h) => impls.get(h),
-        _ => None,
-    };
-    if let Some(i) = own(ret) {
-        return vec![("value", i)];
-    }
-    match ret {
-        Type::Named { h, args: Some(a) } if h == "Result" && a.len() == 2 => {
-            [("ok", own(&a[0])), ("err", own(&a[1]))].into_iter().filter_map(|(r, i)| i.map(|i| (r, i))).collect()
-        }
-        _ => vec![],
-    }
-}
-
-/// A part of a handler's value (`value`, `ok`, `err`), and the dictionary it is answered through.
-type Answer = (&'static str, Expr);
-
-/// What the value of a handler that returns `ret` is answered through: the program's impls of
-/// `Respond` for it (`found`), and the `Encode` of what is answered as JSON. Plain data is written
-/// the same without one, so there is none for it. Fails with why it can't be written.
-fn answered_through(ret: &Type, found: &[(&'static str, &RespondImpl)], encode: &dyn Fn(&Type) -> TResult<Expr>) -> std::result::Result<Vec<Answer>, String> {
-    let mut out: Vec<Answer> = found.iter().map(|(r, i)| (*r, ref_to(&i.h))).collect();
-    if let Some((role, t)) = answers_json(ret)
-        && !found.iter().any(|(r, _)| *r == role || *r == "value")
-    {
-        let d = encode(t).map_err(|e| std::iter::once(e.message()).chain(e.notes.iter().cloned()).collect::<Vec<_>>().join("; "))?;
-        if plain_encode(&d).is_none() {
-            out.insert(0, (role, d));
-        }
-    }
-    Ok(out)
-}
-
 pub(crate) async fn get_json<T: serde::de::DeserializeOwned>(cb: &Codebase, key: &str) -> Result<Option<(T, String)>> {
     let Some(o) = cb.store.get(key).await.map_err(store_err)? else { return Ok(None) };
     let v = nested::from_str(&o.body).map_err(|e| err("integrity", format!("{key} is not readable: {e}")))?;
     Ok(Some((v, o.etag)))
+}
+
+/// The evidence with this hash, if the store has it. Whoever can write to the store could have put something else there.
+pub async fn evidence(store: &dyn shadow_store::ObjectStore, h: &str) -> Result<Option<Evidence>> {
+    let key = format!("evidence/{h}");
+    let Some(o) = store.get(&key).await.map_err(store_err)? else { return Ok(None) };
+    shadow_core::verify::check_object(&key, &o.body).map_err(|e| err("integrity", e))?;
+    nested::from_str(&o.body).map(Some).map_err(|e| err("integrity", format!("{key} is not readable: {e}")))
 }
 
 /// Libraries whose exported code is reachable from these entry points, by alias.
@@ -1241,11 +1184,11 @@ impl Environments {
         routes: &Entries,
         entries: &mut Entries,
         blocked: &mut Vec<String>,
-        impls: &HashMap<String, RespondImpl>,
+        impls: &Impls,
         responds: &mut Vec<Responds>,
         settings: &mut RouteSettingsMap,
     ) -> Result<Vec<Routed>> {
-        use shadow_runtime::router::{ROUTER, check_settings, flatten};
+        use shadow_runtime::router::{ROUTER, check_settings, routes_by};
         let (Some(name), Some(h)) = (routes.get(ROUTER).cloned(), entries.get(ROUTER).cloned()) else { return Ok(vec![]) };
         self.cb.preload([h.as_str()]).await?;
         let d = self.cb.get_def(&h).await?;
@@ -1267,11 +1210,7 @@ impl Environments {
         }
         let defs = FrozenDefs::of(&self.cb);
         let h2 = h.clone();
-        let run = in_turn(move || {
-            let handler = Arc::new(TestHandler::new(Some(defs.clone())));
-            let rt = Runtime::new(defs, RuntimeOptions { handler, granted: Some(std::collections::HashSet::new()), fuel: Some(ROUTER_FUEL) });
-            rt.call(&h2, vec![]).map_err(|e| e.message()).and_then(|v| flatten(&v))
-        });
+        let run = in_turn(move || routes_by(defs, &h2).map_err(|e| e.message()));
         let flat = match run.await {
             Ok(Ok(f)) => f,
             Ok(Err(m)) => {
@@ -1287,13 +1226,39 @@ impl Environments {
             blocked.push(format!("{name}: {m}"));
             return Ok(vec![]);
         }
-        let names = self.cb.names(ns);
-        let fn_name = |h: &str| shadow_lang::print::Names::term(&names, h).unwrap_or_else(|| short_hash(h));
-        let show = |t: &Type| shadow_lang::print::print_type(t, &names, None, &[]);
-        let extract_impls = self.trait_impls(ns, "Extract");
+        let (routed, built) = self.look_at_routes(ns, &name, flat, entries, blocked, impls, responds, settings)?;
+        // In the router's order: the handler itself, or the definition made for its chain.
+        for (key, target) in built {
+            let h = match target {
+                Ok(h) => h,
+                Err(def) => self.cb.put_built(def),
+            };
+            entries.insert(key, h);
+        }
+        self.cb.flush().await?;
+        Ok(routed)
+    }
+
+    /// What each route of the router `name` runs, for the evidence, and what it is served by: its
+    /// handler, or a definition for its chain, which is still to be stored.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn look_at_routes(
+        &self,
+        ns: &NsMap,
+        name: &str,
+        flat: Vec<shadow_runtime::router::FlatRoute>,
+        entries: &Entries,
+        blocked: &mut Vec<String>,
+        impls: &Impls,
+        responds: &mut Vec<Responds>,
+        settings: &mut RouteSettingsMap,
+    ) -> Result<(Vec<Routed>, Vec<(String, std::result::Result<String, Def>)>)> {
         let base = EnvBase::new(&self.cb, ns);
         let (pending, tables) = Default::default();
         let env = shadow_codebase::Env::with_base(&self.cb, ns, &pending, &tables, &base);
+        let handlers = Handlers::new(&self.cb, ns, &base, &env, impls);
+        let fn_name = |h: &str| handlers.name(h);
+        let show = |t: &Type| handlers.show(t);
         let mut routed = vec![];
         let mut built: Vec<(String, std::result::Result<String, Def>)> = vec![];
         let mut seen = std::collections::HashSet::new();
@@ -1415,7 +1380,7 @@ impl Environments {
                 };
                 let (t, known) = after_guard(t, &ctx);
                 self.entry_problem(ns, &key, &fname, &t, &|i| kind == "layer" || known.contains(&i))?;
-                problems.extend(self.answers_secrets(&env, kind, &h).map(|m| format!("{key} in {name}: {m}")));
+                problems.extend(handlers.answers_secrets(kind, &h).map(|m| format!("{key} in {name}: {m}")));
                 let Type::Fn { params, ret, eff } = &t.sig else { continue };
                 effects.extend(eff.iter().filter(|e| !shadow_lang::core::is_eff_param(e)).cloned());
                 if kind == "guard" {
@@ -1456,8 +1421,7 @@ impl Environments {
             if let Type::Fn { params, .. } = &t.sig
                 && !classic
             {
-                let decode = |t: &Type| self.cb.dictionary(ns, &base, "Decode", t, &format!("Body<{}>", show(t)));
-                match self.extractors(&key, params, &ctx, &extract_impls, &decode, &show) {
+                match handlers.extractors(&key, params, ctx.as_ref()) {
                     Ok((x, r)) => {
                         extract = x;
                         reads = r;
@@ -1466,33 +1430,19 @@ impl Environments {
                 }
             }
             if let Type::Fn { params, ret, eff } = &t.sig {
-                if chain.is_empty() && plain {
-                    // Served as a --route would be; the checks every entry gets run later. Only
-                    // the shape that needs a guard is caught here, with its own message.
-                    if let [_, Type::Request] = &params[..] {
-                        problems.push(format!("{key} in {name}: the handler {hname} takes a guard's value first, but no guard (Route.with) is in front of it"));
-                    }
-                } else {
+                // One with nothing in front of it is looked at as a --route would be, later.
+                if !(chain.is_empty() && plain) {
                     if classic && let Err(m) = takes(params, &ctx) {
                         problems.push(format!("{key} in {name}: the handler {hname} {m}"));
                     }
-                    problems.extend(self.answers_secrets(&env, "handler", &handler).map(|m| format!("{key} in {name}: {m}")));
-                    let found = responders(ret, impls);
-                    problems.extend(found.iter().filter(|(_, i)| i.bounded).map(|(_, i)| bounded_impl(&key, &i.name)));
-                    if !found.iter().any(|(r, _)| *r == "err") {
-                        problems.extend(return_problem(&key, ret, |e| show(e)));
-                    }
-                    if !found.is_empty() {
-                        responds.push(Responds {
-                            route: key.clone(),
-                            handler: hname.clone(),
-                            impls: found.iter().map(|(r, i)| format!("{r} {}", i.name)).collect(),
-                        });
-                    }
-                    let encode = |t: &Type| self.cb.dictionary(ns, &base, "Encode", t, &hname);
-                    match answered_through(ret, &found, &encode) {
-                        Ok(r) => resp = r,
-                        Err(m) => problems.push(format!("{key} in {name}: what the handler {hname} returns can't be answered: {m}")),
+                    match handlers.answered(&key, &format!("{key} in {name}"), &handler, ret) {
+                        Ok(a) => {
+                            if !a.impls.is_empty() {
+                                responds.push(Responds { route: key.clone(), handler: hname.clone(), impls: a.impls });
+                            }
+                            resp = a.through;
+                        }
+                        Err(m) => problems.extend(m),
                     }
                 }
                 effects.extend(eff.iter().cloned());
@@ -1507,19 +1457,10 @@ impl Environments {
             if !r.settings.is_empty() {
                 settings.insert(key.clone(), r.settings.clone());
             }
-            routed.push(Routed { route: key.clone(), router: name.clone(), handler: hname, chain: shown_chain, reads, settings: r.settings.describe() });
+            routed.push(Routed { route: key.clone(), router: name.to_string(), handler: hname, chain: shown_chain, reads, settings: r.settings.describe() });
             built.push((key, if chain.is_empty() && plain { Ok(handler) } else { Err(chain_def(steps, &handler, dedup_sorted(effects), &resp, &extract)) }));
         }
-        // In the router's order: the handler itself, or the definition made for its chain.
-        for (key, target) in built {
-            let h = match target {
-                Ok(h) => h,
-                Err(def) => self.cb.put_built(def),
-            };
-            entries.insert(key, h);
-        }
-        self.cb.flush().await?;
-        Ok(routed)
+        Ok((routed, built))
     }
 
     /// The layers of a route with a handler of their own around something that runs once the route
@@ -1551,166 +1492,43 @@ impl Environments {
         problems
     }
 
-    /// Why a route can't answer with what `h` gives back, its handler, or a guard or layer in front
-    /// of that: there is secret data in it. An edit refuses the same where code makes the route. This
-    /// is for a `--route`, and for an impl that was changed since.
-    fn answers_secrets(&self, env: &shadow_codebase::Env, kind: &str, h: &str) -> Option<String> {
-        let d = self.cb.try_def(h)?;
-        let t = d.as_term()?;
-        let Type::Fn { ret, .. } = &t.sig else { return None };
-        let why = if t.labels.as_ref().and_then(|l| l.ret).is_some_and(|l| l > Label::Personal) {
-            "its result is labelled @Secret".to_string()
-        } else {
-            let (what, _) = labels::answered(ret, kind == "guard", env).into_iter().find(|(_, l)| *l > Label::Personal)?;
-            let name = what.show(&|h| Some(env.type_name(h))).unwrap_or_default();
-            if matches!(what, labels::Source::Impl(_)) { format!("the impl for {name} gives it out") } else { format!("it holds {name}") }
-        };
-        let name = shadow_lang::print::Names::term(env, h).unwrap_or_else(|| short_hash(h));
-        Some(format!(
-            "the {kind} {name} answers with secret data: {why}; leave it out, or say why it may leave with asPublic(Response.json(200, value), \"reason\")"
-        ))
-    }
-
-    /// The dictionaries `Router.serve` fills a handler's parameters with, one per parameter, and
-    /// what they read, for the evidence. The first parameter is the guard's value when a guard is
-    /// in front of the handler; the others are `Body<T>` (the JSON body, through `Decode`),
-    /// `Query<T>`, `Path<T>`, `FormBody<T>` (through `Form`), `Request`, or a type with an
-    /// `impl Extract`. `Path<T>` must name only the route's own parameters.
-    #[allow(clippy::too_many_arguments)]
-    fn extractors(
-        &self,
-        key: &str,
-        params: &[Type],
-        ctx: &Option<Type>,
-        extract: &HashMap<String, RespondImpl>,
-        decode: &dyn Fn(&Type) -> TResult<Expr>,
-        show: &dyn Fn(&Type) -> String,
-    ) -> std::result::Result<(Vec<Expr>, Vec<String>), String> {
-        let mut out = vec![];
-        let mut reads = vec![];
-        for (i, p) in params.iter().enumerate() {
-            if i == 0
-                && let Some(c) = ctx
-            {
-                if p != c {
-                    return Err(format!("takes {} first, but the guard in front of it passes on {}", show(p), show(c)));
-                }
-                out.push(no_dict());
-                continue;
-            }
-            let wrapped = shadow_runtime::router::wrapper(p);
-            let inner = match p {
-                Type::Named { args: Some(a), .. } if wrapped.is_some() => a[0].clone(),
-                _ => Type::Unit,
-            };
-            match (p, wrapped) {
-                (Type::Request, _) => {
-                    reads.push("the request".into());
-                    out.push(no_dict());
-                }
-                (_, Some("Body")) => {
-                    reads.push(format!("body {}", show(&inner)));
-                    out.push(decode(&inner).map_err(|e| format!("reads {}: {}", show(p), e.message()))?);
-                }
-                (_, Some(w)) => {
-                    if w == "Path" {
-                        let have = pattern_params(key);
-                        let fields: Vec<String> = match &inner {
-                            Type::Named { h, .. } => match self.cb.try_def(h).as_deref() {
-                                Some(Def::Type(td)) => td.record.iter().flatten().map(|(n, _)| n.clone()).collect(),
-                                _ => vec![],
-                            },
-                            _ => vec![],
-                        };
-                        let missing: Vec<&String> = fields.iter().filter(|f| !have.contains(f)).collect();
-                        if !missing.is_empty() {
-                            let names: Vec<String> = missing.iter().map(|m| format!(":{m}")).collect();
-                            let has = if have.is_empty() { "none".to_string() } else { have.iter().map(|h| format!(":{h}")).collect::<Vec<_>>().join(", ") };
-                            return Err(format!("reads {} from the path, but the route has no {} (it has {has})", show(p), names.join(", ")));
-                        }
-                    }
-                    let what = match w {
-                        "Query" => "query",
-                        "Path" => "path",
-                        _ => "form",
-                    };
-                    reads.push(format!("{what} {}", show(&inner)));
-                    out.push(Expr::new(ExprKind::Derive { trait_: "Form".into(), ty: inner.clone(), d: vec![] }));
-                }
-                _ => match p {
-                    Type::Named { h, .. } if extract.contains_key(h) => {
-                        let i = &extract[h];
-                        if i.bounded {
-                            return Err(format!(
-                                "takes {} through {}, which has trait bounds of its own; write an impl for the concrete type",
-                                show(p),
-                                i.name
-                            ));
-                        }
-                        reads.push(show(p));
-                        out.push(ref_to(&i.h));
-                    }
-                    _ if i == 0 => {
-                        return Err(format!(
-                            "takes {} first, but no guard (Route.with) is in front of it to pass one on, and {} has no `impl Extract`",
-                            show(p),
-                            show(p)
-                        ));
-                    }
-                    _ => {
-                        return Err(format!(
-                            "takes {}, which no extractor fills: use Body<T>, Query<T>, Path<T>, FormBody<T>, Request, or a type with `impl Extract`",
-                            show(p)
-                        ));
-                    }
-                },
-            }
-        }
-        Ok((out, reads))
-    }
-
-    /// The impls of `Respond` that the code of a namespace goes by, by the hash of the type they
-    /// answer for.
-    fn respond_impls(&self, ns: &NsMap) -> HashMap<String, RespondImpl> {
-        self.trait_impls(ns, "Respond")
-    }
-
-    /// The impls of a builtin trait that the code of a namespace goes by, by the hash of their type.
-    fn trait_impls(&self, ns: &NsMap, trait_: &str) -> HashMap<String, RespondImpl> {
-        let of = |(name, h): (&str, &str)| {
-            let t = self.cb.try_def(h).and_then(|d| d.as_term().cloned())?;
-            let Some(Type::Named { h: ty, .. }) = impl_head(&t) else { return None };
-            let bounded = t.tparams.iter().flatten().any(|p| p.bounds.as_ref().is_some_and(|b| !b.is_empty()));
-            Some((ty.clone(), RespondImpl { h: h.to_string(), name: name.to_string(), bounded }))
-        };
-        self.cb.impls_of(ns, trait_).into_iter().filter_map(of).collect()
-    }
-
-    /// Routes with nothing in front of their handler (`--route`s, and a router's plain routes)
-    /// whose handler's value is answered through dictionaries, an impl of `Respond` or the
-    /// `Encode` of more than plain data: each is served by a definition made for it
-    /// (`respond_def`) instead of the handler itself. Other routes point at their handler.
-    async fn answer_through_impls(
+    /// The handlers with nothing in front of them: those of `--route`s, and of a router's plain
+    /// routes. Whatever stands in the way of serving one blocks. One that takes typed parameters is
+    /// served by a definition made for it, as a route behind a guard is (`chain_def`), and so is one
+    /// whose value is answered through dictionaries, an impl of `Respond` or the `Encode` of more
+    /// than plain data (`respond_def`). Any other route points at its handler.
+    async fn serve_handlers(
         &mut self,
         ns: &NsMap,
         entries: &mut Entries,
         blocked: &mut Vec<String>,
-        impls: &HashMap<String, RespondImpl>,
+        impls: &Impls,
         responds: &mut Vec<Responds>,
     ) -> Result<()> {
-        let names = self.cb.names(ns);
+        self.cb.preload(entries.values()).await?;
+        for (route, def) in self.made_for_handlers(ns, entries, blocked, impls, responds) {
+            let h = self.cb.put_built(def);
+            entries.insert(route, h);
+        }
+        self.cb.flush().await?;
+        Ok(())
+    }
+
+    /// The definitions that such handlers are served by, by route.
+    fn made_for_handlers(&self, ns: &NsMap, entries: &Entries, blocked: &mut Vec<String>, impls: &Impls, responds: &mut Vec<Responds>) -> Vec<(String, Def)> {
         let base = EnvBase::new(&self.cb, ns);
         let (pending, tables) = Default::default();
         let env = shadow_codebase::Env::with_base(&self.cb, ns, &pending, &tables, &base);
+        let handlers = Handlers::new(&self.cb, ns, &base, &env, impls);
         let mut made = vec![];
-        for (route, h) in entries.iter() {
-            if route == shadow_runtime::router::ROUTER {
+        for (route, h) in entries.iter().filter(|(route, _)| *route != shadow_runtime::router::ROUTER) {
+            let Some(d) = self.cb.try_def(h) else { continue };
+            let Some((t, Type::Fn { params, ret, eff })) = d.as_term().map(|t| (t, &t.sig)) else {
+                blocked.push(format!("{route} points at a {}, not a function", def_kind(&d)));
                 continue;
-            }
-            let Some(t) = self.cb.try_def(h).and_then(|d| d.as_term().cloned()) else { continue };
-            // What a handler with type parameters returns is not known, and no route may have one.
-            let Type::Fn { ret, .. } = &t.sig else { continue };
+            };
             if shadow_runtime::schedule::is_schedule_key(route) {
+                blocked.extend(route_signature_problem(route, &sig_params(&t.sig)));
                 let secret = t.labels.as_ref().and_then(|l| l.ret).is_some_and(|l| l > Label::Personal);
                 if secret && matches!(&**ret, Type::Named { h, .. } if h == "Result") {
                     blocked.push(format!(
@@ -1720,39 +1538,40 @@ impl Environments {
                 }
                 continue;
             }
+            // What a handler with type parameters returns is not known, and no route may have one.
             if t.tparams.is_some() && answers_json(ret).is_some() {
                 continue;
             }
-            if let Some(m) = self.answers_secrets(&env, "handler", h) {
-                blocked.push(format!("{route}: {m}"));
-                continue;
-            }
-            let found = responders(ret, impls);
-            if let Some((_, i)) = found.iter().find(|(_, i)| i.bounded) {
-                blocked.push(bounded_impl(route, &i.name));
-                continue;
-            }
-            let handler = shadow_lang::print::Names::term(&names, h).unwrap_or_else(|| short_hash(h));
-            let resp = match answered_through(ret, &found, &|t| self.cb.dictionary(ns, &base, "Encode", t, &handler)) {
-                Ok(r) if r.is_empty() => continue,
-                Ok(r) => r,
-                Err(m) => {
-                    blocked.push(format!("{route}: what {handler} returns can't be answered: {m}"));
-                    continue;
+            let handler = handlers.name(h);
+            let mut problems = vec![];
+            let mut extract = None;
+            if by_place(params) {
+                problems.extend(route_signature_problem(route, &sig_params(&t.sig)));
+            } else {
+                match handlers.extractors(route, params, None) {
+                    Ok((dicts, _)) => extract = Some(dicts),
+                    Err(m) => problems.push(format!("{route}: the handler {handler} {m}")),
                 }
-            };
-            let Some(def) = respond_def(h, &t, &resp) else { continue };
-            if !found.is_empty() {
-                responds.push(Responds { route: route.clone(), handler, impls: found.iter().map(|(r, i)| format!("{r} {}", i.name)).collect() });
             }
-            made.push((route.clone(), def));
+            let a = handlers.answered(route, route, h, ret).unwrap_or_else(|m| {
+                problems.extend(m);
+                Answered::default()
+            });
+            if !problems.is_empty() {
+                blocked.extend(problems);
+                continue;
+            }
+            let def = match extract {
+                Some(dicts) => Some(chain_def(vec![], h, dedup_sorted(eff.clone()), &a.through, &dicts)),
+                None if a.through.is_empty() => None,
+                None => respond_def(h, t, &a.through),
+            };
+            if !a.impls.is_empty() {
+                responds.push(Responds { route: route.clone(), handler, impls: a.impls });
+            }
+            made.extend(def.map(|def| (route.clone(), def)));
         }
-        for (route, def) in made {
-            let h = self.cb.put_built(def);
-            entries.insert(route, h);
-        }
-        self.cb.flush().await?;
-        Ok(())
+        made
     }
 
     // ---------- evidence ----------
@@ -1979,20 +1798,6 @@ impl Environments {
                 false => format!("{late}: try again, and only those will"),
             }));
         }
-        for (route, h) in &entries {
-            let d = self.cb.get_def(h).await?;
-            let problem = match &*d {
-                Def::Fn(t) | Def::Test(t) => route_signature_problem(route, &sig_params(&t.sig)).or_else(|| match &t.sig {
-                    Type::Fn { ret, .. } if !shadow_runtime::schedule::is_schedule_key(route) => return_problem(route, ret, |e| match e {
-                        Type::Named { h, .. } => self.type_names(&ns).get(h).cloned().unwrap_or_else(|| h.clone()),
-                        other => type_tag_of(other),
-                    }),
-                    _ => None,
-                }),
-                other => Some(format!("{route} points at a {}, not a function", def_kind(other))),
-            };
-            blocked.extend(problem);
-        }
         let routes: Vec<&String> = entries.keys().collect();
         for (a, b) in ambiguous_routes(&routes) {
             blocked.push(format!("{a} and {b} match the same requests; drop one, or give one a literal path segment"));
@@ -2158,11 +1963,11 @@ impl Environments {
         let mut entries = self.resolve_entries(env, ns, &config.routes).await?;
         let mut blocked = vec![];
         blocked.extend(mixed_hash_versions(ns, &self.cb));
-        let impls = self.respond_impls(ns);
+        let impls = Impls::of(&self.cb, ns);
         let mut responds = vec![];
         let mut settings = RouteSettingsMap::new();
         let routed = self.expand_router(ns, &config.routes, &mut entries, &mut blocked, &impls, &mut responds, &mut settings).await?;
-        self.answer_through_impls(ns, &mut entries, &mut blocked, &impls, &mut responds).await?;
+        self.serve_handlers(ns, &mut entries, &mut blocked, &impls, &mut responds).await?;
         Ok(EntryPoints { entries, routed, responds, settings, blocked })
     }
 
@@ -2351,15 +2156,37 @@ impl Environments {
     /// has it: what answers each route, and the outputs of recipes. That of an older build can lack some.
     async fn has_what_it_makes(&self, rec: &EnvRecord, e: &Evidence) -> Result<bool> {
         let Some(h) = &rec.evidence else { return Ok(false) };
-        let Some((had, _)) = get_json::<Evidence>(&self.cb, &format!("evidence/{h}")).await? else { return Ok(false) };
-        Ok(same_json(&(&had.routed, &had.responds, &had.outputs), &(&e.routed, &e.responds, &e.outputs)))
+        let had = match evidence(&*self.store(), h).await {
+            // What takes its place is made again.
+            Err(e) if e.code == "integrity" => None,
+            had => had?,
+        };
+        Ok(had.is_some_and(|had| same_json(&(&had.routed, &had.responds, &had.outputs), &(&e.routed, &e.responds, &e.outputs))))
     }
 
-    /// The outputs of the recipes a version's pages link with inputs fixed in the code, made now
-    /// on this machine: every pure definition that takes nothing and can give a page or a recipe
-    /// is run, the recipes it links are made (or taken from the version served now), and their
-    /// files are kept by hash under `cache/outputs/`. So are the scripts of all islands. One that fails blocks the promote.
-    async fn static_outputs(&mut self, roots: &[String], cur: &EnvRecord) -> Result<(Vec<Value>, Vec<String>)> {
+    /// The outputs of recipes that the promote of what `rec` serves made, for its servers. People don't approve them, so where
+    /// they approve the rest, a Hub has to say that they are.
+    pub async fn outputs(&mut self, rec: &EnvRecord) -> Result<Vec<Value>> {
+        let Some(h) = &rec.evidence else { return Ok(vec![]) };
+        let made = evidence(&*self.store(), h).await?.and_then(|e| e.outputs).unwrap_or_default();
+        let trust = self.trust().await?;
+        let strict = trust.as_ref().is_some_and(|t| t.rule(&rec.env).is_some());
+        if strict && !made.is_empty() && self.hub(trust.as_deref()).await?.is_none() {
+            return Err(err("auth", "nobody approved those, and no Hub that vouches for them is known here (`shadow trust hub`)"));
+        }
+        Ok(made)
+    }
+
+    /// The recipes that the pages of what `rec` serves always link, for a server that has to make them itself.
+    pub async fn recipes_of(&mut self, rec: &EnvRecord) -> Result<Vec<Arc<DerivedVal>>> {
+        let roots: Vec<String> = rec.entries.values().cloned().collect();
+        self.cb.preload(&roots).await?;
+        self.recipes(&roots).await
+    }
+
+    /// The recipes whose inputs are fixed in the code behind these definitions: those that its pages link, for which every pure
+    /// definition is run that takes nothing and can give a page or a recipe, and those of the scripts of its islands.
+    async fn recipes(&mut self, roots: &[String]) -> Result<Vec<Arc<DerivedVal>>> {
         fn gives_page(t: &Type) -> bool {
             match t {
                 Type::Response => true,
@@ -2384,41 +2211,43 @@ impl Environments {
         let ours = |h: &str| reached.contains(h.split('.').next().unwrap_or(h));
         let mut islands: Vec<_> = defs.0.iter().filter(|(h, _)| ours(h)).flat_map(|(h, d)| shadow_runtime::island::recipes_in(h, d)).collect();
         islands.sort_by(|a, b| a.key.cmp(&b.key));
-        if cands.is_empty() && islands.is_empty() {
-            return Ok((vec![], vec![]));
-        }
-        // What the version served now already made: kept, not made again.
-        let mut before = HashMap::new();
-        if let Some(eh) = &cur.evidence
-            && let Ok(Some(o)) = self.store().get(&format!("evidence/{eh}")).await
-            && let Ok(e) = nested::from_str::<Evidence>(&o.body)
-        {
-            for x in e.outputs.unwrap_or_default() {
-                if let (Some(k), Some(v)) = (x["key"].as_str(), x.get("value")) {
-                    before.insert(k.to_string(), v.clone());
-                }
-            }
-        }
-        let handler = Arc::new(shadow_runtime::handlers::StaticHandler::new(self.store(), before));
-        let mut turns = Turns::default();
         let mut linked: Vec<_> = islands.into_iter().map(Arc::new).collect();
+        let mut turns = Turns::default();
         for h in cands.into_iter().take(MAX_STATIC_PAGES) {
-            let (defs, handler) = (defs.clone(), handler.clone());
-            // Pages are pure: run with nothing granted, and keep the recipes they link.
+            let defs = defs.clone();
             let links = turns.run(move || {
-                let rt = Runtime::new(defs, RuntimeOptions { handler, granted: Some(HashSet::new()), fuel: Some(1_000_000) });
+                let rt = Runtime::pure(defs);
                 let itself = if let Ok(RtValue::Derived(d)) = rt.call(&h, vec![]) { Some(d) } else { None };
                 itself.into_iter().chain(rt.take_linked()).collect::<Vec<_>>()
             });
             linked.extend(links.await.map_err(|e| err("internal", e))?);
         }
         let mut seen = HashSet::new();
+        linked.retain(|d| seen.insert(d.key.clone()));
+        linked.truncate(MAX_STATIC_RECIPES);
+        Ok(linked)
+    }
+
+    /// The outputs of the recipes that a version always links ([Self::recipes]), made now on this
+    /// machine or taken from the version served now. Their files are kept by hash under
+    /// `cache/outputs/`. One that fails blocks the promote.
+    async fn static_outputs(&mut self, roots: &[String], cur: &EnvRecord) -> Result<(Vec<Value>, Vec<String>)> {
+        let recipes = self.recipes(roots).await?;
+        if recipes.is_empty() {
+            return Ok((vec![], vec![]));
+        }
+        // What the version served now already made: kept, not made again.
+        let before = self.outputs(cur).await.unwrap_or_default();
+        let before = before.iter().filter_map(|x| Some((x["key"].as_str()?.to_string(), x.get("value")?.clone()))).collect();
+        let handler = Arc::new(shadow_runtime::handlers::StaticHandler::new(self.store(), before));
+        let defs = FrozenDefs::of(&self.cb);
+        let mut turns = Turns::default();
         let mut outputs = vec![];
         let mut problems = vec![];
-        for d in linked.into_iter().filter(|d| seen.insert(d.key.clone())).take(MAX_STATIC_RECIPES) {
+        for d in recipes {
             let (defs, handler, recipe) = (defs.clone(), handler.clone(), d.clone());
             let made = turns.run(move || {
-                let rt = Runtime::new(defs, RuntimeOptions { handler, granted: None, fuel: None });
+                let rt = Runtime::new(defs, RuntimeOptions { handler, granted: None, fuel: Some(BACKGROUND_FUEL) });
                 rt.realize(&recipe).map(|v| shadow_runtime::value::to_json(&v))
             });
             match made.await.map_err(|e| err("internal", e))? {
@@ -2942,12 +2771,21 @@ impl Environments {
     }
 
     /// What a server serves that can't serve `cur` yet, as its tables are still at an earlier
-    /// `version`: that one, as after a rollback to it. None if `cur` can't go back to it.
+    /// `version`: that one, as after a rollback to it. None if `cur` can't go back to it, or people would have to approve that.
     pub async fn before(&mut self, cur: &EnvRecord, version: &str) -> Result<Option<EnvRecord>> {
         let Some(at) = cur.history.iter().rposition(|h| h == version) else { return Ok(None) };
         let entries = self.restored(cur, at).await?;
         let mut was = self.back_at(cur, at, entries).await?;
         was.seq = cur.seq - 1;
+        let trust = self.trust().await?;
+        if let Some((trust, rule)) = trust.as_ref().and_then(|t| Some((t, t.rule(&cur.env)?))) {
+            self.cb.preload(was.entries.values()).await?;
+            was.approvals = align_history(cur.history.len(), cur.approval_history.as_ref()).swap_remove(at);
+            was.config.grants = self.granted_before(cur, at, &was).await?;
+            if check_vouched_for(trust, rule, &was).is_err() {
+                return Ok(None);
+            }
+        }
         Ok(Some(was))
     }
 

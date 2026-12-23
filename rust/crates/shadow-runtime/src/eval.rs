@@ -349,6 +349,8 @@ pub(crate) struct Own {
     effects: u32,
     /// The transaction it runs in, if it is in one (atomic.rs).
     transaction: Option<Rc<Atomic>>,
+    /// The recipes being made here, innermost last, so one that waits on itself fails.
+    making: Vec<Str>,
 }
 
 /// Where a `Task` call is made: what each of its branches starts with. It is noted when the call
@@ -363,6 +365,7 @@ pub(crate) struct Caller {
     /// The call's position: the path of the branch that makes it, and the call's number there.
     at: String,
     transaction: Option<Rc<Atomic>>,
+    making: Vec<Str>,
 }
 
 impl Caller {
@@ -381,6 +384,7 @@ impl Caller {
             calls: 0,
             effects: 0,
             transaction: self.transaction.clone(),
+            making: self.making.clone(),
         }
     }
 }
@@ -447,13 +451,13 @@ pub struct Runtime {
     /// A register stack kept for the next closure that a builtin calls (`call_vm`), so a
     /// `List.map` over many items doesn't fetch one from the thread's pool each time.
     pub(crate) spare: Cell<Vec<Value>>,
-    /// The recipes being made now, innermost last, so one that waits on itself fails.
-    deriving: RefCell<Vec<String>>,
     /// Recipes this run linked in markup (`<img src={recipe}>`), for the server to note so it
     /// can make them when their URL is asked for.
     linked: RefCell<Vec<Arc<DerivedVal>>>,
+    /// How many constants are being computed, and every recipe linked since the first of them began.
+    linking: RefCell<(usize, Vec<Arc<DerivedVal>>)>,
     /// The running branch's own state (see `Own`): the handlers around its `Task` call, whether
-    /// it is a branch, its stop flag, what it waits on, its position and its `Task` calls so far.
+    /// it is a branch, its stop flag, what it waits on, its position, its `Task` calls so far, ...
     boundary: RefCell<Handlers>,
     in_branch: Cell<bool>,
     stop: RefCell<Option<Rc<Stop>>>,
@@ -462,6 +466,7 @@ pub struct Runtime {
     calls: Cell<u32>,
     effects: Cell<u32>,
     transaction: RefCell<Option<Rc<Atomic>>>,
+    making: RefCell<Vec<Str>>,
     /// Branches of this run started and not yet ended, for the cap on them (task.rs).
     pub(crate) branches: Cell<usize>,
     /// A workflow's journal (durable.rs): with one, every granted effect is answered from it or recorded in it.
@@ -481,11 +486,13 @@ pub type Sink = Arc<dyn Fn(Vec<u8>) -> Result<(), String> + Send + Sync>;
 /// The error a body gets when its client has gone; the server stops it quietly.
 pub const CLIENT_GONE: &str = "clientGone";
 
-/// The fuel a recipe's work gets, apart from the run that waits on it: what the waiting run
-/// pays is the same whether the output was made already or not.
-pub const DERIVE_FUEL: i64 = 50_000_000;
+/// The fuel of a run that no request waits for: a job, a scheduled run, or the making of a recipe
+/// that a page links. What such a run waits for itself, it pays for (`Derive.get`).
+pub const BACKGROUND_FUEL: i64 = 100_000_000;
 /// How deep recipes may wait on recipes.
 pub const MAX_DERIVE_DEPTH: usize = 64;
+
+const OUT_OF_FUEL: &str = "evaluation ran out of fuel: an endless loop, or too much data for one run";
 
 /// Whether runs use compiled code unless told otherwise: yes, unless `SHADOW_COMPILE=0`.
 pub(crate) fn compile_default() -> bool {
@@ -505,8 +512,8 @@ impl Runtime {
             defs,
             handler: opts.handler,
             granted: opts.granted,
-            deriving: RefCell::new(Vec::new()),
             linked: RefCell::new(Vec::new()),
+            linking: Default::default(),
             fuel: Cell::new(opts.fuel.unwrap_or(DEFAULT_FUEL)),
             events: RefCell::new(Vec::new()),
             handlers: RefCell::new(None),
@@ -535,6 +542,7 @@ impl Runtime {
             calls: Cell::new(0),
             effects: Cell::new(0),
             transaction: RefCell::new(None),
+            making: RefCell::new(Vec::new()),
             branches: Cell::new(0),
             journal: None,
             queued: RefCell::new(std::collections::HashMap::new()),
@@ -636,7 +644,7 @@ impl Runtime {
     #[cold]
     fn out_of_fuel<T>(&self) -> R<T> {
         self.fuel.set(-1);
-        fail("fuel", "evaluation ran out of fuel: an endless loop, or too much data for one run")
+        fail("fuel", OUT_OF_FUEL)
     }
 
     /// `a == b`: a step for every eight pairs of values it compares, and it stops with the run.
@@ -669,6 +677,7 @@ impl Runtime {
             stop: self.stop_flag(),
             at: if at.is_empty() { call.to_string() } else { format!("{at}.{call}") },
             transaction: self.transaction(),
+            making: self.making.borrow().clone(),
         }
     }
 
@@ -685,6 +694,31 @@ impl Runtime {
         o.calls = self.calls.replace(o.calls);
         o.effects = self.effects.replace(o.effects);
         std::mem::swap(&mut *self.transaction.borrow_mut(), &mut o.transaction);
+        std::mem::swap(&mut *self.making.borrow_mut(), &mut o.making);
+    }
+
+    /// Run a recipe's work: with the run's fuel, memory, time and stop flag, and none of its
+    /// handlers. The run's journal and the positions in it are left as they were: a workflow that
+    /// runs again finds the output made and does none of this.
+    fn as_recipe<T>(&self, key: &str, work: impl FnOnce() -> T) -> T {
+        let mut own = Own {
+            handlers: None,
+            boundary: None,
+            in_branch: self.in_branch.get(),
+            deadline: self.deadline.get(),
+            depth: self.depth.get(),
+            stop: self.stop_flag(),
+            wait: self.wait.get(),
+            at: self.at_path(),
+            calls: 0,
+            effects: 0,
+            transaction: self.transaction(),
+            making: self.making.borrow().iter().cloned().chain([Arc::from(key)]).collect(),
+        };
+        self.swap_own(&mut own);
+        let r = work();
+        self.swap_own(&mut own);
+        r
     }
 
     // ---------- transactions (atomic.rs) ----------
@@ -871,7 +905,8 @@ impl Runtime {
         self.log_prefix.replace(p)
     }
 
-    /// A run that can do nothing but compute, for the code of a table: its migrations and rules.
+    /// A run that can do nothing but compute, for code that runs before anybody asks for something: a table's migrations and
+    /// rules, a router, the pages that are always the same.
     pub fn pure(defs: Arc<dyn Defs>) -> Runtime {
         Runtime::new(defs, RuntimeOptions { handler: Arc::new(crate::handlers::NoEffects), granted: Some(HashSet::new()), fuel: Some(1_000_000) })
     }
@@ -1183,22 +1218,41 @@ impl Runtime {
     /// The value of a pure definition that takes nothing: the same every time, since it is
     /// named by its hash and can do nothing but compute. It is computed once per thread, and
     /// each later call charges the fuel that computing it took, so a run takes the same fuel
-    /// (and runs out at the same call) whether or not it was computed before.
+    /// (and runs out at the same call) whether or not it was computed before. It notes the
+    /// recipes that the value links too.
     fn constant(&self, h: &str, compute: impl FnOnce() -> R<Value>) -> R<Value> {
-        /// Constants by hash: each value and the fuel computing it took.
-        type Constants = CodeMap<Box<str>, (Value, i64)>;
+        /// Constants by hash: each value, the fuel computing it took and the recipes linked in it.
+        type Constants = CodeMap<Box<str>, (Value, i64, Option<Arc<[Arc<DerivedVal>]>>)>;
         thread_local! {
             /// With and without jets (which take less fuel).
             static CONSTANTS: RefCell<[Constants; 2]> = RefCell::default();
         }
         const CONSTANTS_MAX: usize = 4096;
         let known = CONSTANTS.with(|c| c.borrow()[usize::from(self.jets)].get(h).cloned());
-        if let Some((v, used)) = known {
+        if let Some((v, used, links)) = known {
             self.charge_steps(used)?;
+            links.iter().flat_map(|l| l.iter()).for_each(|d| self.link(d));
             return Ok(v);
         }
         let before = self.fuel.get();
-        let v = compute()?;
+        let from = {
+            let mut l = self.linking.borrow_mut();
+            l.0 += 1;
+            l.1.len()
+        };
+        let v = compute();
+        let links = {
+            let mut l = self.linking.borrow_mut();
+            l.0 -= 1;
+            // Another branch of a `Task` may have linked some meanwhile: noting those too does no harm.
+            let mut seen = HashSet::new();
+            let links: Vec<_> = l.1[from..].iter().filter(|d| seen.insert(&d.key)).cloned().collect();
+            if l.0 == 0 {
+                l.1.clear();
+            }
+            links
+        };
+        let v = v?;
         let used = before - self.fuel.get();
         CONSTANTS.with(|c| {
             let mut c = c.borrow_mut();
@@ -1206,7 +1260,7 @@ impl Runtime {
             if m.len() >= CONSTANTS_MAX {
                 m.clear();
             }
-            m.insert(h.into(), (v.clone(), used));
+            m.insert(h.into(), (v.clone(), used, (!links.is_empty()).then(|| links.into())));
         });
         Ok(v)
     }
@@ -1338,6 +1392,7 @@ impl Runtime {
             Some(a) => a.journal(),
             None => self.journal.clone(),
         };
+        let journal = journal.filter(|_| self.making.borrow().is_empty());
         // What a handler in the program answers is not journaled: it runs again as any code
         // does, and the effects it performs itself are.
         let here = self.answered_here(op);
@@ -1549,7 +1604,17 @@ impl Runtime {
             "Derive.get" => {
                 let Some(Value::Derived(d)) = args.first() else { return fail("runtime", "Derive.get needs a recipe") };
                 let d = d.clone();
-                let v = self.derive(&d)?;
+                let v = self.derive(&d).map_err(|e| match e {
+                    // The one that took it, not those that wait for it.
+                    Ctl::Err(e) if e.code == "fuel" && e.text.starts_with(OUT_OF_FUEL) => Ctl::Err(rt_error(
+                        "fuel",
+                        format!(
+                            "evaluation ran out of fuel while it made a recipe (its work is {}). Making one counts as work of the run that waits for it, so if there are many, queue a job for each",
+                            short_hash(&d.work)
+                        ),
+                    )),
+                    e => e,
+                })?;
                 // The event names the recipe by its key; its output can be large.
                 self.record(op, vec![Value::text(&d.key)], Value::Unit);
                 Ok(v)
@@ -1650,6 +1715,10 @@ impl Runtime {
 
     /// Note a recipe linked in markup.
     pub(crate) fn link(&self, d: &Arc<DerivedVal>) {
+        let mut constants = self.linking.borrow_mut();
+        if constants.0 > 0 {
+            constants.1.push(d.clone());
+        }
         let mut l = self.linked.borrow_mut();
         if !l.iter().any(|x| x.key == d.key) {
             l.push(d.clone());
@@ -1661,8 +1730,8 @@ impl Runtime {
         std::mem::take(&mut *self.linked.borrow_mut())
     }
 
-    /// Make (or find) a recipe's output, as `Derive.get` would: for a server making one whose
-    /// URL was asked for.
+    /// Make (or find) a recipe's output, as `Derive.get` would: for promote, and for a server when
+    /// its URL is asked for. The run is for this alone.
     pub fn realize(&self, d: &DerivedVal) -> Result<Value, Error> {
         crate::memory::limited(self.memory_limit, || self.derive(d)).map_err(|c| match c {
             Ctl::Err(e) => e,
@@ -1670,8 +1739,8 @@ impl Runtime {
         })
     }
 
-    /// A recipe's output: the one the environment kept for its key, or else made now, by running
-    /// the work on its own fuel, and handed to the environment to keep (whoever keeps one first wins).
+    /// A recipe's output: the one the environment kept for its key, or else made now, and handed to
+    /// the environment to keep (whoever keeps one first wins).
     fn derive(&self, d: &DerivedVal) -> R<Value> {
         let key = Value::text(&d.key);
         // An island's script is an asset that only this makes: anything else kept by its key is not one.
@@ -1682,26 +1751,19 @@ impl Runtime {
         {
             return Ok(c.a.first().cloned().unwrap_or_default());
         }
-        {
-            let mut making = self.deriving.borrow_mut();
-            if making.contains(&d.key) {
-                return fail("runtime", format!("recipe {} waits on its own output", d.key));
-            }
-            if making.len() >= MAX_DERIVE_DEPTH {
-                return fail("runtime", format!("recipes wait on recipes more than {MAX_DERIVE_DEPTH} deep"));
-            }
-            making.push(d.key.clone());
+        if self.making.borrow().iter().any(|k| **k == *d.key) {
+            return fail("runtime", format!("recipe {} waits on its own output", d.key));
         }
-        let fuel = self.fuel.replace(DERIVE_FUEL);
-        let out = if d.work == crate::island::WORK {
-            self.island_script(&d.input)
-        } else {
+        if self.making.borrow().len() >= MAX_DERIVE_DEPTH {
+            return fail("runtime", format!("recipes wait on recipes more than {MAX_DERIVE_DEPTH} deep"));
+        }
+        let out = self.as_recipe(&d.key, || {
+            if d.work == crate::island::WORK {
+                return self.island_script(&d.input);
+            }
             let work = Value::Fn(Arc::new(FnVal { h: d.work.clone(), dicts: None }));
             self.apply(&work, vec![d.input.clone()])
-        };
-        self.fuel.set(fuel);
-        self.deriving.borrow_mut().pop();
-        let out = out?;
+        })?;
         writable(&out, "a recipe's output")?;
         if let Err(e) = recipe_json(&out) {
             return fail("runtime", format!("recipe {}: its output must be plain data ({e})", d.key));

@@ -179,17 +179,21 @@ fn is_named(t: &Type, n: &str) -> bool {
 fn answers_of(ret: &Type, responds: &[&str], show: &dyn Fn(&Type) -> String) -> Vec<Answer> {
     let a = |status: u16, kind: &str, ty: Option<String>| Answer { status, kind: kind.into(), ty };
     match ret {
+        // `None` is answered the same whatever the rest is answered through.
+        Type::Option { a: inner } => {
+            let mut out = answers_of(inner, responds, show);
+            let none = a(404, "error", None);
+            if !out.contains(&none) {
+                out.push(none);
+            }
+            out
+        }
         _ if responds.contains(&"value") => vec![a(0, "any", None)],
         Type::Unit => vec![a(204, "empty", None)],
         Type::Text => vec![a(200, "text", None)],
         Type::Response => vec![a(0, "any", None)],
         t if is_named(t, "Html") => vec![a(200, "html", None)],
         t if is_named(t, "HttpError") => vec![a(0, "error", None)],
-        Type::Option { a: inner } => {
-            let mut out = answers_of(inner, &[], show);
-            out.push(a(404, "text", None));
-            out
-        }
         Type::Named { h, args: Some(args) } if h == "Result" && args.len() == 2 => {
             let mut out = answers_of(&args[0], if responds.contains(&"ok") { &["value"] } else { &[] }, show);
             if is_named(&args[1], "HttpError") {
@@ -530,7 +534,12 @@ pub async fn openapi(envs: &mut Environments, env: &str, map: &DocMap, title: &s
                 _ => break,
             }
         }
-        let http_error = |says: &str| json!({ "description": says, "content": { "application/json": { "schema": { "type": "object", "properties": { "error": { "type": "object" } } } } } });
+        let http_error = |says: &str| {
+            let text = json!({ "type": "string" });
+            let error = json!({ "type": "object", "properties": { "code": text, "message": text }, "required": ["code", "message"] });
+            let body = json!({ "type": "object", "properties": { "error": error }, "required": ["error"] });
+            json!({ "description": says, "content": { "application/json": { "schema": body } } })
+        };
         for a in &r.answers {
             let (code, v) = match (a.status, a.kind.as_str()) {
                 (200, "json") => (
@@ -541,7 +550,7 @@ pub async fn openapi(envs: &mut Environments, env: &str, map: &DocMap, title: &s
                 (200, "html") => ("200".into(), json!({ "description": "A page", "content": { "text/html": {} } })),
                 (204, _) => ("204".into(), json!({ "description": "No content" })),
                 (400, _) => ("400".into(), http_error("The request isn't what it takes")),
-                (404, _) => ("404".into(), json!({ "description": "Not found" })),
+                (404, _) => ("404".into(), http_error("Not found")),
                 (_, "error") => ("4XX".into(), http_error("An HttpError")),
                 _ => ("default".into(), json!({ "description": "A Response that the handler, or a guard in front of it, builds" })),
             };

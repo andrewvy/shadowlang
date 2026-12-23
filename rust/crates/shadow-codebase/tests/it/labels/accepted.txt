@@ -323,6 +323,15 @@ impl<a: Encode> Respond<Box<a>> { fn respond(b: Box<a>): Response { Response.jso
 fn show(r: Request): Box<Card> { Box { item: Card { name: "a", pin: "1" } } }
 fn app(): Router { Router.routes([Route.get("/me", show)]) }
 
+=== own Respond without it, for what an Option holds
+type Card = { name: Text, pin: Text @Secret }
+type Refused = { why: Text, detail: Text @Secret }
+impl Respond<Card> { fn respond(c: Card): Response { Response.text(200, c.name) } }
+impl Respond<Refused> { fn respond(r: Refused): Response { Response.text(403, r.why) } }
+fn show(r: Request): Option<Card> { None }
+fn other(r: Request): Result<Option<Option<Card>>, Refused> { Ok(None) }
+fn app(): Router { Router.routes([Route.get("/me", show), Route.get("/other", other)]) }
+
 === type that is only named
 type Id<a> = { id: Int }
 fn show(r: Request): Id<User> { Id { id: 1 } }

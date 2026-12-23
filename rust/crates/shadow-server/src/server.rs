@@ -17,7 +17,7 @@ use crate::defs::ServerDefs;
 use crate::dev::{DEV_PATH, Dev};
 use crate::events::{Delivered, EventHub, HOLE_MS};
 use crate::files::Saved;
-use crate::handler::{LiveHandler, Log, Uploads, now_ms, rand36};
+use crate::handler::{LiveHandler, Log, Uploads, files_in, now_ms, rand36};
 use crate::kept::KeptStore;
 use crate::live::{LiveIo, LiveSession, Step, SubChange};
 use crate::own::{Own, sentence};
@@ -31,7 +31,7 @@ use hyper::body::{Frame, Incoming};
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use shadow_codebase::Codebase;
+use shadow_codebase::{Codebase, is_store_err};
 use shadow_core::ast::{Def, ExprKind, Type};
 use shadow_core::hash::short_hash;
 use shadow_core::nested;
@@ -43,7 +43,7 @@ use shadow_deploy::records::EnvRecord;
 use shadow_lang::core::walk_type;
 use shadow_runtime::atomic::Transaction;
 use shadow_runtime::co::co_await;
-use shadow_runtime::eval::{BUSY, Deadline, Defs, EffectHandler, Error, READ_OPS, REQUEST_MS, Runtime, RuntimeOptions, TIMEOUT, rt_error};
+use shadow_runtime::eval::{BACKGROUND_FUEL, BUSY, Deadline, Defs, EffectHandler, Error, READ_OPS, REQUEST_MS, Runtime, RuntimeOptions, TIMEOUT, rt_error};
 use shadow_runtime::html::live_page;
 use shadow_runtime::http::{Answers, answers, error_code, error_to_response, http_error, make_request, says_nothing, type_tag_of};
 use shadow_runtime::multipart;
@@ -67,8 +67,6 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig
 pub const REFRESH_PATH: &str = "/.well-known/shadow/refresh";
 /// GET: what this server serves, and whether it can reach the Hub.
 pub const HEALTH_PATH: &str = "/.well-known/shadow/health";
-/// A job or a scheduled run has nobody waiting for its answer.
-const JOB_FUEL: i64 = 100_000_000;
 /// How long the write of a request waits while this server makes the tables ready for a newer
 /// version. When another server does, the Postgres driver's transactions wait as long.
 const WRITE_WAITS: Duration = Duration::from_secs(20);
@@ -268,8 +266,8 @@ impl State {
         self.held.borrow().clone()
     }
 
-    /// Load a version's code before any request runs on it. Fails only when a newer version of
-    /// Shadowlang made that code, and this server can't run it.
+    /// Load a version's code before any request runs on it, and what its promote made for it. Fails only when
+    /// a newer version of Shadowlang made that code, and this server can't run it.
     async fn warm(&self, rec: &EnvRecord) -> Result<(), Error> {
         if rec.ns.is_none() {
             return Ok(());
@@ -281,22 +279,22 @@ impl State {
         };
         // The outputs promote made for the version's static recipes: noted, and their files read
         // ahead of requests like the assets.
-        let mut outputs = vec![];
-        if let Some(eh) = &rec.evidence
-            && let Ok(Some(o)) = self.store.get(&format!("evidence/{eh}")).await
-            && let Ok(e) = nested::from_str::<serde_json::Value>(&o.body)
-        {
-            let mut statics = self.handler.statics.write().unwrap();
-            for x in e["outputs"].as_array().into_iter().flatten() {
-                if let (Some(k), Some(v)) = (x["key"].as_str(), x.get("value")) {
-                    if let Some(sha) = v["meta"]["sha256"].as_str() {
-                        outputs.push(sha.to_string());
-                    }
-                    statics.insert(k.to_string(), v.clone());
-                }
+        let mut envs = self.envs.lock().await;
+        let (outputs, recipes) = match envs.outputs(rec).await {
+            Ok(outputs) => (outputs, vec![]),
+            Err(e) => {
+                (self.log)(&format!("{}: this server makes the files itself that the promote made for its pages: {}", self.env, e.message()));
+                let recipes = envs.recipes_of(rec).await;
+                (vec![], recipes.map_err(|e| (self.log)(&format!("{}: finding out which those are failed: {}", self.env, e.message()))).unwrap_or_default())
             }
-        }
-        for sha in outputs {
+        };
+        drop(envs);
+        let files = {
+            let mut made = self.handler.made.write().unwrap();
+            made.recipes.extend(recipes.into_iter().map(|d| (d.hex().to_string(), d)));
+            made.add(&outputs)
+        };
+        for sha in files {
             if let Err(e) = self.store.get(&shadow_runtime::handlers::cache_output_key(&sha)).await {
                 (self.log)(&format!("{}: reading output {} ahead of requests failed ({e})", self.env, &sha[..12.min(sha.len())]));
             }
@@ -483,8 +481,26 @@ impl State {
         };
         if self.warm(&was).await.is_ok() && self.open_secrets(&was).await {
             // It is no record of its own, so whoever reads the pointer next finds another.
-            self.hold(Held { etag: format!("before {etag}"), rec: Arc::new(was) });
+            if let Ok(was) = self.with_its_settings(was).await {
+                self.hold(Held { etag: format!("before {etag}"), rec: Arc::new(was) });
+            }
         }
+    }
+
+    /// The record with the settings that its own router gives its routes. What it says itself is for people to look at: they
+    /// approve its code, and that alone. Err if the store didn't answer.
+    async fn with_its_settings(&self, mut rec: EnvRecord) -> Result<EnvRecord, String> {
+        rec.route_settings = None;
+        if let Some(router) = rec.entries.get(shadow_runtime::router::ROUTER).cloned() {
+            let defs = self.defs.clone();
+            let routes = self.pool.run(move || shadow_runtime::router::routes_by(Arc::new(defs), &router)).await?;
+            match routes {
+                Ok(routes) => rec.route_settings = Some(routes.into_iter().filter(|r| !r.settings.is_empty()).map(|r| (r.key, r.settings)).collect()),
+                Err(e) if is_store_err(&e) => return Err(e.message()),
+                Err(e) => (self.log)(&format!("{}: its routes go without their settings, as its router can't be read: {}", self.env, e.message())),
+            }
+        }
+        Ok(rec)
     }
 
     /// Serve this, unless a newer one is by now.
@@ -539,7 +555,7 @@ impl State {
             Err(e) if e.code == "newer" => return self.too_old(&o.etag, &e),
             r => r.map_err(|e| e.text.clone())?,
         };
-        let Some((rec, etag)) = got else { return Ok(None) };
+        let Some((mut rec, etag)) = got else { return Ok(None) };
         // Two reads can overlap; never go back to an older record.
         if let Some(h) = &cur
             && rec.seq < h.rec.seq
@@ -553,6 +569,7 @@ impl State {
             if let Err(e) = self.warm(&rec).await {
                 return self.too_old(&etag, &e);
             }
+            rec = self.with_its_settings(rec).await?;
             // Reads that come during a long migration wait for it here, not on a database lock
             // that gives up on them, and find the version served.
             _one = self.migrating.lock().await;
@@ -564,6 +581,8 @@ impl State {
             if !self.prepare_tables(&etag, &rec).await {
                 return Ok(self.current());
             }
+        } else if let Some(h) = cur {
+            rec.route_settings = h.rec.route_settings.clone();
         }
         if !self.open_secrets(&rec).await {
             return Ok(self.current());
@@ -1099,7 +1118,7 @@ pub(crate) fn runtime(st: &State, handler: Arc<dyn EffectHandler>, rec: &EnvReco
 
 /// A runtime for a job or a scheduled run: the environment's grants as they are.
 pub(crate) fn background_runtime(st: &State, handler: Arc<dyn EffectHandler>, rec: &EnvRecord) -> Runtime {
-    Runtime::new(Arc::new(st.defs.clone()) as Arc<dyn Defs>, RuntimeOptions { handler, granted: Some(grants(rec)), fuel: Some(JOB_FUEL) })
+    Runtime::new(Arc::new(st.defs.clone()) as Arc<dyn Defs>, RuntimeOptions { handler, granted: Some(grants(rec)), fuel: Some(BACKGROUND_FUEL) })
         .keeping_time()
         .memory_limit(st.request_memory)
 }
@@ -1332,31 +1351,21 @@ fn note_linked(st: &Arc<State>, rt: &Runtime) {
     }
 }
 
-/// The first source asset in a recipe's input: what a page shows until the output is made.
-fn first_asset(v: &Value) -> Option<Arc<shadow_runtime::value::AssetVal>> {
-    // Depth first and in order, from a list: an input built by recursion nests deeply.
-    let mut next = vec![v];
-    while let Some(v) = next.pop() {
-        match v {
-            Value::Asset(a) => return Some(a.clone()),
-            Value::Derived(d) => next.push(&d.input),
-            Value::List(xs) => next.extend(xs.iter().rev()),
-            Value::Ctor(c) => next.extend(c.a.iter().rev()),
-            Value::Rec(r) => next.extend(r.values().collect::<Vec<_>>().into_iter().rev()),
-            _ => {}
-        }
-    }
-    None
-}
-
 impl State {
+    /// What the served code or its promote says of the file whose bytes hash to `sha`.
+    fn named(&self, sha: &str) -> Option<crate::assets::Named> {
+        let declared = self.defs.asset_media(sha).map(|media| crate::assets::Named { key: shadow_core::asset::asset_key(sha), media });
+        let made = || self.handler.made.read().unwrap().files.get(sha).cloned();
+        declared.or_else(|| Some(crate::assets::Named { key: shadow_runtime::handlers::cache_output_key(sha), media: made()? }))
+    }
+
     /// `GET /_shadow/d/<key>`, or `/_shadow/i/<key>` for an island's script: a recipe's output, served for good once it is made. Before then the
     /// page gets the source image for a minute while the output is made, so no request waits.
     async fn derived(self: &Arc<Self>, hex: &str, script: bool, rec: &Arc<EnvRecord>, head: bool) -> Result<Outcome, String> {
         let env = self.env.clone();
         let not_found = || refused(404, "no such recipe", vec![h("x-shadow-env", env.as_str())]);
         let read = |o: Option<shadow_core::StoredObject>| o.and_then(|o| nested::from_str::<serde_json::Value>(&o.body).ok());
-        let made = self.handler.statics.read().unwrap().get(hex).cloned();
+        let made = self.handler.made.read().unwrap().outputs.get(hex).cloned();
         let made = match made {
             Some(j) => Some(j),
             // Only what promote or this server made says which script an island has.
@@ -1369,9 +1378,8 @@ impl State {
                 return Ok(not_found());
             }
             let sha = a.meta.sha256.clone();
-            let declared = self.defs.declares_asset(&sha);
             let ext = shadow_core::asset::ext_for(&a.meta.media);
-            return Ok(match self.assets.serve(self.store.as_ref(), &sha, ext, declared, &env).await? {
+            return Ok(match self.assets.serve(self.store.as_ref(), &sha, ext, || self.named(&sha), &env).await? {
                 crate::assets::Served::Found { media, body } => {
                     let body = if head { Bytes::new() } else { body };
                     Outcome::Plain { status: 200, headers: crate::assets::headers(&media), body }
@@ -1379,14 +1387,27 @@ impl State {
                 crate::assets::Served::NotFound => not_found(),
             });
         }
-        let Some(j) = read(self.store.get(&crate::handler::recipe_key(&env, hex)).await.map_err(|e| e.to_string())?) else { return Ok(not_found()) };
-        let input = shadow_runtime::value::from_json(&j["input"])?;
-        let d = shadow_runtime::value::DerivedVal::new(j["work"].as_str().unwrap_or_default().to_string(), input)?;
+        let always = self.handler.made.read().unwrap().recipes.get(hex).cloned();
+        let mut rec = rec.clone();
+        let d = match always {
+            // Made as a promote makes it, whatever the environment grants.
+            Some(d) => {
+                Arc::make_mut(&mut rec).config.grants.push("Derive".into());
+                d
+            }
+            None => {
+                let noted = self.store.get(&crate::handler::recipe_key(&env, hex)).await.map_err(|e| e.to_string())?;
+                let Some(j) = read(noted) else { return Ok(not_found()) };
+                let input = shadow_runtime::value::from_json(&j["input"])?;
+                Arc::new(shadow_runtime::value::DerivedVal::new(j["work"].as_str().unwrap_or_default().to_string(), input)?)
+            }
+        };
         if d.hex() != hex || script != (d.work == shadow_runtime::island::WORK) {
             return Ok(not_found());
         }
-        let fallback = first_asset(&d.input);
-        self.realize_later(d, rec.clone());
+        // What a page shows until the output is made.
+        let fallback = files_in(&d.input).into_iter().next();
+        self.realize_later(d.clone(), rec);
         // An upload has no URL of its own: show its bytes here for now, if they are an image.
         if let Some(a) = fallback.as_ref().filter(|a| a.h == "file") {
             let saved = crate::files::read(self.store.as_ref(), &env, &a.meta.sha256, MAX_UPLOAD as i64).await.unwrap_or_default();
@@ -1409,7 +1430,7 @@ impl State {
     }
 
     /// Make a recipe in the background, once at a time per key, as a job would.
-    fn realize_later(self: &Arc<Self>, d: shadow_runtime::value::DerivedVal, rec: Arc<EnvRecord>) {
+    fn realize_later(self: &Arc<Self>, d: Arc<shadow_runtime::value::DerivedVal>, rec: Arc<EnvRecord>) {
         if !self.realizing.lock().unwrap().insert(d.key.clone()) {
             return;
         }
@@ -1465,8 +1486,7 @@ impl State {
         if (method == "GET" || method == "HEAD")
             && let Some((sha, ext)) = crate::assets::parse(&path)
         {
-            let declared = self.defs.declares_asset(sha);
-            return Ok(match self.assets.serve(self.store.as_ref(), sha, ext, declared, &env).await? {
+            return Ok(match self.assets.serve(self.store.as_ref(), sha, ext, || self.named(sha), &env).await? {
                 crate::assets::Served::Found { media, body } => {
                     let mut headers = crate::assets::headers(&media);
                     let coding = if media == "application/wasm" { header(&req.headers, "accept-encoding").and_then(coding_for) } else { None };
@@ -2900,7 +2920,7 @@ mod route_tests {
         use shadow_runtime::http::route_signature_problem as sig;
         assert!(sig("ANY /x", &["Request".into()]).is_none());
         assert!(sig("ANY /x/:id", &["Text".into()]).unwrap().contains("ANY /x/:id answers any method, so its handler takes one Request"));
-        assert!(sig("FALLBACK", &[]).unwrap().contains("takes one Request; this one takes nothing"));
+        assert!(sig("FALLBACK", &[]).unwrap().contains("takes one Request, or typed parameters such as Path<T>; this one takes nothing"));
         assert!(sig("ROUTER", &[]).is_none());
     }
 }

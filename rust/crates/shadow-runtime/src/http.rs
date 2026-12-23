@@ -10,6 +10,7 @@ use crate::value::*;
 use sha2::{Digest, Sha256};
 use shadow_core::ast::Type;
 use shadow_core::text::counted;
+use shadow_lang::core::{in_options, is_builtin_typedef};
 use shadow_lang::lexer::EARLY_LINKS;
 use std::collections::HashSet;
 
@@ -1056,8 +1057,9 @@ pub fn type_tag_of(t: &Type) -> String {
     serde_json::to_value(t).ok().and_then(|v| v.get("t").and_then(|x| x.as_str()).map(str::to_string)).unwrap_or_default()
 }
 
-/// Why a definition cannot serve `route`, or None if it can. A handler takes either one
-/// Request, or one Text per `:param` in the path plus the body (Text) for POST/PUT/PATCH.
+/// Why a definition cannot serve `route`, or None if it can. It takes either one Request, or one
+/// Text per `:param` in the path plus the body (Text) for POST/PUT/PATCH. (A handler that takes
+/// typed parameters is served by a definition that takes the Request.)
 pub fn route_signature_problem(route: &str, params: &[String]) -> Option<String> {
     if crate::schedule::is_schedule_key(route) {
         return crate::schedule::signature_problem(route, params);
@@ -1075,7 +1077,7 @@ pub fn route_signature_problem(route: &str, params: &[String]) -> Option<String>
     if method == "ANY" || route == crate::router::FALLBACK {
         let what = if method == "ANY" { "answers any method" } else { "answers what no route matches" };
         let takes = if params.is_empty() { "nothing".to_string() } else { params.join(", ") };
-        return Some(format!("{route} {what}, so its handler takes one Request; this one takes {takes}"));
+        return Some(format!("{route} {what}, so its handler takes one Request, or typed parameters such as Path<T>; this one takes {takes}"));
     }
     // `:name` parts, and a last `*name` that takes the rest of the path.
     let names: Vec<&str> = pattern.split('/').filter(|p| p.starts_with(':') || p.starts_with('*')).collect();
@@ -1097,7 +1099,7 @@ pub fn route_signature_problem(route: &str, params: &[String]) -> Option<String>
     let bad = params.iter().enumerate().any(|(i, p)| !(p == "Text" || (p == "Int" && i < names.len() && !names[i].starts_with('*'))));
     if params.len() != want || bad {
         let takes = if params.is_empty() { "nothing".to_string() } else { params.join(", ") };
-        return Some(format!("{route} needs a handler that takes one Request, or {want_text}; this one takes {takes}"));
+        return Some(format!("{route} needs a handler that takes one Request, typed parameters such as Path<T>, or {want_text}; this one takes {takes}"));
     }
     None
 }
@@ -1116,13 +1118,19 @@ fn is_named(t: &Type, name: &str) -> bool {
     matches!(t, Type::Named { h, .. } if h == name)
 }
 
+/// What the `Ok` and the `Err` of a `Result` hold.
+fn result_of(t: &Type) -> Option<(&Type, &Type)> {
+    match t {
+        Type::Named { h, args: Some(a) } if h == "Result" && a.len() == 2 => Some((&a[0], &a[1])),
+        _ => None,
+    }
+}
+
 /// The rule for a handler's declared return type (see `Answers`).
 pub fn answers(ret: &Type) -> Answers {
-    match ret {
-        Type::Named { h, args: Some(a) } if h == "Result" && a.len() == 2 && (is_named(&a[1], "HttpError") || matches!(a[1], Type::Response)) => {
-            Answers::Result
-        }
-        t if is_named(t, "HttpError") => Answers::HttpError,
+    match result_of(ret) {
+        Some((_, e)) if is_named(e, "HttpError") || *e == Type::Response => Answers::Result,
+        None if is_named(ret, "HttpError") => Answers::HttpError,
         _ => Answers::ByValue,
     }
 }
@@ -1130,6 +1138,11 @@ pub fn answers(ret: &Type) -> Answers {
 /// What the answer to a `None` says. A person whose browser asks for a page gets one instead
 /// (`says_nothing`).
 const NOT_FOUND: &str = "not found";
+
+/// The answer to a `None`.
+pub(crate) fn not_found() -> R<Value> {
+    error_response(&Value::Int(404), NOT_FOUND)
+}
 
 /// Whether an answer says no more than a `None` does.
 pub fn says_nothing(status: u16, body: &str) -> bool {
@@ -1152,7 +1165,7 @@ pub(crate) fn render_value_by(v: &Value, json: &dyn Fn(&Value) -> R<Value>) -> R
         Value::Unit => Ok(resp(204, vec![], "", vec![])),
         Value::Obj(_) if v.tag() == Some("resp") => Ok(v.clone()),
         Value::Obj(_) if v.tag() == Some("html") => crate::html::html_response(&Value::Int(200), v),
-        Value::Ctor(c) if &*c.c == "None" => error_response(&Value::Int(404), NOT_FOUND),
+        Value::Ctor(c) if &*c.c == "None" => not_found(),
         Value::Ctor(c) if &*c.c == "Some" => render_value_by(&c.a[0], json),
         other => Ok(resp(200, vec![("content-type", "application/json".to_string())], &json_text(&json(other)?), vec![])),
     }
@@ -1171,21 +1184,40 @@ pub fn render_value_as(v: &Value, rule: Answers) -> R<Value> {
     }
 }
 
-/// Why `promote` refuses a handler's return type, or None. A `Result` whose error is neither an
-/// `HttpError` nor a `Response` has no answer of its own for `Err` (it would go out as a 200).
-/// (Promote does not ask this of a route whose `Err` answers through an `impl Respond`.)
-pub fn return_problem(route: &str, ret: &Type, shown_err: impl Fn(&Type) -> String) -> Option<String> {
-    match ret {
-        Type::Named { h, args: Some(a) } if h == "Result" && a.len() == 2 && answers(ret) == Answers::ByValue => {
-            let e = shown_err(&a[1]);
-            let own = matches!(&a[1], Type::Named { h, .. } if !shadow_lang::core::is_builtin_typedef(h));
-            let or_impl = if own { format!(", or answer it with `impl Respond<{e}> {{ fn respond(e: {e}): Response {{ ... }} }}`") } else { String::new() };
-            Some(format!(
-                "{route} returns a Result whose error is {e}; a handler's Err must be an HttpError or a Response, so map it first, as in `std.Result.mapErr(r, HttpError.badRequest)?`{or_impl}"
-            ))
-        }
-        _ => None,
+/// Why `promote` refuses what a route's handler returns, or None. `own_err`: its `Err` is answered
+/// through an `impl Respond`.
+///
+/// An error is answered as one where the type has it on the outside: as the `Err` of a `Result`, if
+/// that is an `HttpError`, a `Response` or has an impl, or as a bare `HttpError`. Anywhere else it
+/// would go out as data, with a 200.
+pub fn return_problem(route: &str, ret: &Type, own_err: bool, show: &dyn Fn(&Type) -> String) -> Option<String> {
+    let result = result_of(ret);
+    if let Some((_, err)) = result.filter(|_| !own_err && answers(ret) == Answers::ByValue) {
+        let e = show(err);
+        let own = matches!(err, Type::Named { h, .. } if !is_builtin_typedef(h));
+        let or_impl = if own { format!(", or answer it with `impl Respond<{e}> {{ fn respond(e: {e}): Response {{ ... }} }}`") } else { String::new() };
+        return Some(format!(
+            "{route} returns a Result whose error is {e}; a handler's Err must be an HttpError or a Response, so map it first, as in `std.Result.mapErr(r, HttpError.badRequest)?`{or_impl}"
+        ));
     }
+    let inside = match (result, ret) {
+        (Some((ok, _)), _) => in_options(ok),
+        (None, Type::Option { a }) => in_options(a),
+        _ => return None,
+    };
+    let instead = match result_of(inside) {
+        Some((_, err)) if result.is_some() => {
+            let of = if is_named(err, "HttpError") { "r?" } else { "std.Result.mapErr(r, HttpError.badRequest)?" };
+            format!("take the inner Result apart first, as in `{of}`")
+        }
+        Some((ok, err)) => {
+            let ok = Type::Option { a: Box::new(ok.clone()) };
+            format!("put the Result on the outside: {}", show(&Type::Named { h: "Result".into(), args: Some(vec![ok, err.clone()]) }))
+        }
+        None if is_named(inside, "HttpError") => "return it as an Err, as in Result<Text, HttpError>".to_string(),
+        None => return None,
+    };
+    Some(format!("{route} returns {}, whose inner error would go out as data, with a 200; {instead}", show(ret)))
 }
 
 /// Pairs of routes that match exactly the same paths, like `GET /:code` and `GET /:id`.

@@ -161,6 +161,76 @@ async fn promote(app: &str) -> Result<(), String> {
     envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.map(|_| ()).map_err(|e| e.message())
 }
 
+/// A route that is given one by one, with no router around it.
+const BY_ITSELF: &str = r#"
+type Who = { name: Text }
+type At = { list: Text, n: Int }
+type Item = { title: Text }
+type Find = { q: Text, most: Option<Int> }
+impl Extract<Who> {
+  fn extract(req: Request): Result<Who, HttpError> {
+    match Request.header(req, "x-who") { Some(n) => Ok(Who { name: n }), None => Err(HttpError.unauthorized("who?")) }
+  }
+}
+impl Respond<Item> { fn respond(i: Item): Response { Response.text(201, i.title) } }
+
+fn add(w: Who, at: Path<At>, b: Body<Item>): Item { Item { title: "${w.name} ${at.value.list} ${at.value.n} ${b.value.title}" } }
+fn find(q: Query<Find>): Text { q.value.q ++ " " ++ Int.toText(Option.withDefault(q.value.most, 10)) }
+fn sent(f: FormBody<Item>, req: Request): Option<Item> { if Request.method(req) == "POST" { Some(f.value) } else { None } }
+fn any(w: Who, req: Request): Text { w.name ++ " " ++ Request.method(req) }
+fn byPlace(list: Text, n: Int, body: Text): Text { list ++ Int.toText(n) ++ body }
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_route_by_itself_takes_typed_parameters_too() {
+    let routes = [("POST /lists/:list/:n", "add"), ("GET /find", "find"), ("POST /sent", "sent"), ("ANY /any", "any"), ("PUT /place/:list/:n", "byPlace")];
+    let (srv, _dir) = web::serve_app_granting(BY_ITSELF, &routes, &[], web::local()).await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", srv.addr);
+    let post = |path: &str, body: &str| c.post(format!("{base}{path}")).header("x-who", "ann").body(body.to_string()).send();
+    assert_eq!(parts(post("/lists/home/2", r#"{ "title": "milk" }"#).await.unwrap()).await, (201, json!("ann home 2 milk")));
+    assert_eq!(parts(post("/lists/home/two", r#"{ "title": "milk" }"#).await.unwrap()).await.0, 400);
+    assert_eq!(parts(post("/lists/home/2", "{}").await.unwrap()).await, (400, err("bad_request", "title: missing (expected Text)")));
+    let anybody = c.post(format!("{base}/lists/home/2")).body("{}").send().await.unwrap();
+    assert_eq!(parts(anybody).await, (401, err("unauthorized", "who?")), "from left to right");
+    assert_eq!(parts(c.get(format!("{base}/find?q=milk&most=3")).send().await.unwrap()).await, (200, json!("milk 3")));
+    assert_eq!(parts(c.get(format!("{base}/find?q=milk&most=few")).send().await.unwrap()).await.0, 400);
+    let form = c.post(format!("{base}/sent")).header("content-type", "application/x-www-form-urlencoded").body("title=milk").send().await.unwrap();
+    assert_eq!(parts(form).await, (201, json!("milk")));
+    assert_eq!(parts(c.delete(format!("{base}/any")).header("x-who", "bo").send().await.unwrap()).await, (200, json!("bo DELETE")));
+    assert_eq!(parts(c.put(format!("{base}/place/home/2")).body("x").send().await.unwrap()).await, (200, json!("home2x")));
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn promote_says_what_a_route_by_itself_can_not_take() {
+    let src = r#"
+type Who = { name: Text }
+type Item = { title: Text }
+type Find = { q: List<Text> }
+fn mixed(list: Text, n: Int, b: Body<Item>): Text { list }
+fn raw(b: Body<Item>, whole: Text): Text { whole }
+fn who(w: Who): Text { w.name }
+fn later(b: Body<Item>, w: Who): Text { w.name }
+fn wrong(q: Query<Find>): Text { "" }
+fn few(a: Text): Text { a }
+"#;
+    let routes =
+        [("POST /l/:list/:n", "mixed"), ("POST /raw", "raw"), ("GET /who", "who"), ("POST /later", "later"), ("GET /wrong", "wrong"), ("GET /few", "few")];
+    let (mut envs, h) = crate::web_respond::env_with(src, &routes).await;
+    let e = envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.err().expect("the promote is refused").to_string();
+    for want in [
+        "POST /l/:list/:n: the handler mixed takes Text next to Body<Item>, and only a handler that takes nothing else gets parts of the path or the body by place: with `type At = { list: Text, n: Int }`, take `at: Path<At>` and read `at.value.list`",
+        "POST /raw: the handler raw takes Text next to Body<Item>, and only a handler that takes nothing else gets parts of the path or the body by place: for the body as it came, take `req: Request` and use `Request.body(req)`",
+        "GET /who: the handler who takes Who first, but no guard (Route.with) is in front of it to pass one on, and Who has no `impl Extract`",
+        "POST /later: the handler later takes Who, which no extractor fills: use Body<T>, Query<T>, Path<T>, FormBody<T>, Request, or a type with `impl Extract`",
+        "GET /wrong: the handler wrong reads Query<Find>: `Find` has no `Form`",
+        "GET /few needs a handler that takes one Request, typed parameters such as Path<T>, or no parameters; this one takes Text",
+    ] {
+        assert!(e.contains(want), "{want}\n{e}");
+    }
+}
+
 #[tokio::test]
 async fn promote_checks_what_extractors_read() {
     // Path<T> may only name the route's own parameters.

@@ -1,7 +1,7 @@
 //! Why tests failed that answered false (`shadow_lang::why`). Each runs once more, as a copy of its
 //! code that notes what its parts are.
 
-use crate::env::{Environments, Promoted, get_json};
+use crate::env::{Environments, Promoted, evidence};
 use crate::records::{Evidence, TestResult};
 use crate::testruns::{FALSE, Test, TestTime};
 use crate::{Result, err};
@@ -177,8 +177,7 @@ impl Environments {
     /// The same for the promotion that ended with `e`, as something blocked it.
     pub async fn blocked_by(&mut self, e: &ShadowError) -> Result<Evidence> {
         let h = e.detail.get("evidence").and_then(serde_json::Value::as_str).unwrap_or_default();
-        let kept = get_json::<Evidence>(&self.cb, &format!("evidence/{h}")).await?;
-        let (evidence, _) = kept.ok_or_else(|| err("missing", format!("no evidence {h}")))?;
+        let evidence = evidence(&*self.cb.store, h).await?.ok_or_else(|| err("missing", format!("no evidence {h}")))?;
         Ok(self.explained(&evidence).await)
     }
 
