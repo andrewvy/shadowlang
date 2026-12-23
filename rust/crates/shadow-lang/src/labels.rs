@@ -73,8 +73,10 @@ pub fn is_question(name: &str) -> bool {
 }
 
 /// Those questions and more, whose answers say something about a secret that they are asked about.
+/// So does a sealed text: how long it is, and what comes out when this server opens it again.
 fn asks_about(name: &str) -> bool {
-    is_question(name) || matches!(name, "Response.status" | "Bytes.size" | "Table.count" | "Table.queryCount" | "RateLimit.take" | "Workflows.start")
+    is_question(name)
+        || matches!(name, "Response.status" | "Bytes.size" | "Table.count" | "Table.queryCount" | "RateLimit.take" | "Workflows.start" | "Seal.seal")
 }
 
 /// Questions about a field itself. The answer says which one it is, and nothing of what is in it.
@@ -82,13 +84,9 @@ fn says_which(name: &str) -> bool {
     matches!(name, "Field.path" | "Field.values" | "Field.attributes")
 }
 
-/// Functions whose answers are Public whatever they are given: they only say that
-/// something was done, or give a text that only this server can read. Two compare all of a sealed
-/// secret with a text, and one all of a row with another. That takes knowing the whole of it, so
-/// nobody finds a secret out piece by piece with them.
+/// Functions that only say that something was done, whatever they are given.
 fn says_nothing(name: &str) -> bool {
-    matches!(name, "Seal.seal" | "Secrets.matches" | "Secret.equals" | "Table.swap")
-        || matches!(builtin(name).map(|b| &b.sig), Some(Type::Fn { ret, .. }) if matches!(**ret, Type::Unit | Type::Never))
+    matches!(builtin(name).map(|b| &b.sig), Some(Type::Fn { ret, .. }) if matches!(**ret, Type::Unit | Type::Never))
 }
 
 /// What a decision about `d` says. For personal data that is Public: how many members there are,
@@ -125,17 +123,25 @@ fn does_with_inner(t: &Type) -> bool {
 /// The arguments of a built-in function whose values it compares, and by which trait. What it
 /// gives back depends on all that this trait looks at. One that performs something asks for `Eq`
 /// only so that no function gets in.
-fn compared_by(name: &str) -> impl Iterator<Item = (usize, &'static str)> + use<> {
+fn compared_by(name: &str) -> impl Iterator<Item = (usize, Option<&'static str>)> + use<> {
     let b = builtin(name);
     let params = match b.map(|b| &b.sig) {
         Some(Type::Fn { params, eff, .. }) if eff.is_empty() => &params[..],
         _ => &[],
     };
     let bounds = b.and_then(|b| b.bounds.as_ref()).into_iter().flatten().filter(|(_, t)| is_comparing(t));
-    bounds.flat_map(move |(of, t)| {
+    let by_trait = bounds.flat_map(move |(of, t)| {
         let holds = move |p: &Type| parts_of(p).0.contains(of);
-        params.iter().enumerate().filter(move |(_, p)| holds(p)).map(move |(n, _)| (n, t.as_str()))
-    })
+        params.iter().enumerate().filter(move |(_, p)| holds(p)).map(move |(n, _)| (n, Some(t.as_str())))
+    });
+    // It holds the row that is there against all of the one that is expected.
+    let row = (name == "Table.swap").then_some((2, None));
+    by_trait.chain(row)
+}
+
+/// Whether a built-in function looks at all that is inside a value, and asks for no trait.
+fn sees_whole(name: &str) -> bool {
+    matches!(name, "Derived.of" | "Table.swap")
 }
 
 /// Builtins that take only Public data: what they get leaves the program's control.
@@ -173,10 +179,11 @@ fn kept_by(name: &str) -> &'static [(usize, Kept)] {
     }
 }
 
-/// The argument of an operation of the environment that may be Secret: it is compared, signed or
-/// opened. Of all others, a handler sees no label, so they may be Personal at most.
-fn may_be_secret(name: &str) -> Option<usize> {
-    matches!(name, "Secrets.matches" | "Secrets.hmacSha256" | "Seal.open").then_some(1)
+/// Whether argument `n` of an operation of the environment may be Secret: its type says so, or it
+/// is compared, signed or opened. A handler sees no label on the others, so they may be Personal at
+/// most.
+fn may_be_secret(name: &str, n: usize) -> bool {
+    matches!((name, n), ("Secrets.matches" | "Secrets.hmacSha256" | "Seal.open", 1)) || !seen_args(name).contains(&n)
 }
 
 /// How data is kept.
@@ -1119,7 +1126,10 @@ pub fn matter(d: &TermDef, env: &dyn TypeEnv) -> bool {
         ExprKind::Builtin { name, .. } => serializes |= serialize_arg(name).is_some() || compared_by(name).next().is_some(),
         ExprKind::Method { trait_, .. } => serializes |= sees_all(trait_),
         // Its clause is given what may be a secret elsewhere.
-        ExprKind::Handle { eff, ops, .. } => matter |= ops.iter().any(|c| may_be_secret(&format!("{eff}.{}", c.op)).is_some()),
+        ExprKind::Handle { eff, ops, .. } => {
+            let secret = |c: &HandleClause| (0..c.names.len()).any(|n| may_be_secret(&format!("{eff}.{}", c.op), n));
+            matter |= effect_info(eff).is_some() && ops.iter().any(secret);
+        }
         ExprKind::Ref { .. } | ExprKind::BRef { .. } | ExprKind::CRef { .. } if !matter => match env.term_def(e) {
             Some(def) => {
                 matter = signed(&def) || typed(&def.sig);
@@ -1599,14 +1609,19 @@ impl<'a> Walk<'a> {
             ExprKind::List { items } => self.each(items, locals)?,
             ExprKind::Try { e: x } => {
                 let v = self.of(x, locals)?;
-                // Even if it returns nothing, that it does says something.
-                let by = told(&v.data);
-                let (returns, what) = match self.fails_with_data(x, locals) {
-                    true => (&v.data, "`?` returns what this fails with, which is"),
-                    false => (&by, "`?` returns early here, which says something that is"),
+                // Even if it returns nothing, that it does says something, also of what led here.
+                let mut by = told(&v.data);
+                by.join(&self.after);
+                let what = match self.fails_with_data(x, locals) {
+                    true if v.data.level > Label::Public => "`?` returns what this fails with, which is",
+                    _ => "`?` returns early here, which says something that is",
                 };
+                let mut returns = by.clone();
+                if self.fails_with_data(x, locals) {
+                    returns.join(&v.data);
+                }
                 let f = self.frame();
-                f.early.join(returns);
+                f.early.join(&returns);
                 if returns.level > Label::Public {
                     f.early_at = f.early_at.or_else(|| Some((span_of(e)?, what)));
                 }
@@ -1619,6 +1634,13 @@ impl<'a> Walk<'a> {
             }
             ExprKind::Resume { v, s } => self.resume(v, s.as_deref(), locals)?,
             ExprKind::Handle { .. } => self.handle(e, locals)?,
+            ExprKind::Call { f, args, .. } if args.len() == 2 && matches!(&f.k, ExprKind::Builtin { name, .. } if name == "&&" || name == "||") => {
+                // The left side decides whether the right one runs.
+                let left = self.of(&args[0], locals)?;
+                let mut both = self.decided(told(&left.data), span_of(&args[0]), |w| Ok(vec![w.of(&args[1], locals)?]))?;
+                both.join(&left);
+                both
+            }
             ExprKind::Call { f, args: xs, using, .. } => {
                 let mut args = Vec::with_capacity(xs.len());
                 let (mut quiet_args, mut closed_args) = (0, 0);
@@ -1666,15 +1688,8 @@ impl<'a> Walk<'a> {
         self.after_at = before_at;
         let past = self.frame().past.clone();
         self.after.join(&past);
-        let all = all?;
-        // A handler of the environment's effect decides about the secret that it is given what the
-        // operation answers. That is Public, as it is where nobody handles it.
-        let by = match self.handlers.last() {
-            Some(h) if all.iter().all(|v| v.data.from.contains_key(&h.resumed)) => by.without(|s| s == h.secret),
-            _ => by,
-        };
         let mut joined = Value::default();
-        for v in all {
+        for v in all? {
             joined.join(&v.chosen(&by));
         }
         Ok(joined)
@@ -1686,12 +1701,6 @@ impl<'a> Walk<'a> {
         self.frame().does = true;
         let mut by = by.clone();
         by.join(&self.after);
-        if does.is_none()
-            && let Some(h) = self.handlers.last()
-        {
-            let secret = h.secret;
-            by = by.without(|s| s == secret);
-        }
         let at = does.and_then(span_of);
         self.unseen(&by, Why { what: What::Decides { does, by: self.after_at }, at, arg: None });
     }
@@ -1826,7 +1835,7 @@ impl<'a> Walk<'a> {
     fn compared(&self, e: &Expr, name: &str, site: Site<'a>) -> Data {
         let mut all = Data::default();
         for (n, trait_) in compared_by(name) {
-            all.join(&told(&self.content_by(e, Inner::Arg(n), Some(trait_), site)));
+            all.join(&told(&self.content_by(e, Inner::Arg(n), trait_, site)));
         }
         all
     }
@@ -2221,7 +2230,7 @@ impl<'a> Walk<'a> {
         for &(n, kept) in kept_by(name) {
             self.stored(&args[n].data, kept, self.why(What::Kept(name, kept), site, n))?;
         }
-        for &n in seen_args(name).iter().filter(|n| may_be_secret(name) != Some(**n)) {
+        for &n in seen_args(name).iter().filter(|n| !may_be_secret(name, **n)) {
             let allowed = Label::Personal;
             self.keep(&args[n].data, allowed, self.why(What::Untold { f: Untold::Env(name), n, allowed: Some(allowed) }, site, n))?;
         }
@@ -2506,7 +2515,7 @@ impl<'a> Walk<'a> {
     /// in the operation's result where it is performed, so a clause can resume with that.
     fn op_param(&self, eff: &str, op: &str, n: usize, secret: Sym) -> Value<'a> {
         if effect_info(eff).is_some() {
-            let may = may_be_secret(&format!("{eff}.{op}")) == Some(n);
+            let may = may_be_secret(&format!("{eff}.{op}"), n);
             return Value::other(if may { Data::of(secret) } else { Data::default() });
         }
         let (label, says) = self.op_part(eff, op, Some(n));
@@ -2685,7 +2694,7 @@ impl<'a> Walk<'a> {
         let by = match (of, through) {
             (Inner::Params { by }, _) => by,
             (_, Some(t)) if is_comparing(t) => By::Comparing,
-            _ if matches!(&f.k, ExprKind::Builtin { name, .. } if matches!(serialize_arg(name), Some((_, None)))) => By::Any,
+            _ if matches!(&f.k, ExprKind::Builtin { name, .. } if sees_whole(name)) => By::Any,
             _ => By::Asking,
         };
         let asks = |p: &TParam| p.bounds.iter().flatten().any(|b| by.asks(b));
@@ -2895,17 +2904,20 @@ impl<'a> Walk<'a> {
             }
             _ => unreachable!("nothing else is decided"),
         };
-        let help = [
-            "compute a value in there, and use it afterwards where secret data may go",
-            "if anyone may know what is decided here, say so: `if asPublic(Crypto.equal(given, key), \"reason\") { .. }`",
-        ];
+        let help = match why.what {
+            What::Decides { does: None, .. } => vec!["decide what the answer is inside of it, as in `resume(if .. { .. } else { .. })`"],
+            _ => vec![
+                "compute a value in there, and use it afterwards where secret data may go",
+                "if anyone may know what is decided here, say so: `if asPublic(Crypto.equal(given, key), \"reason\") { .. }`",
+            ],
+        };
         let mut e = self.fail(
             "S0348",
             why.at.or(at),
             msg,
             label.into(),
             vec!["what code does can be seen from outside, so it would show something about the secret".into()],
-            help.map(Help::msg).into(),
+            help.into_iter().map(Help::msg).collect(),
         );
         if let Some(span) = at.filter(|at| why.at.is_some_and(|w| w != *at)) {
             e.labels.push(diag::Label { span, message: "this is secret, and decides it".into() });
@@ -2965,7 +2977,10 @@ impl<'a> Walk<'a> {
         };
         let Some((type_, field, x)) = why.arg.filter(|_| kept != Kept::Bare).and_then(|e| self.bare_field(e)) else {
             let help = match kept {
-                Kept::Bare => "keep it in a table, in a field labelled `@Secret`, or seal it with `Seal.seal`".to_string(),
+                Kept::Bare => {
+                    "keep it in a table, in a field labelled `@Secret`, or seal it and say so: `asPublic(Seal.seal(..), \"only this server can open it\")`"
+                        .to_string()
+                }
                 _ => format!("put it in a field labelled {}, or label the field that it is in", written(l)),
             };
             return self.fail("S0347", why.at, msg, this, vec![note.into()], vec![Help::msg(help), Help::msg(say_why)]);
