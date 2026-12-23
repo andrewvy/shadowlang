@@ -37,7 +37,7 @@ env:
   RUSTC_WRAPPER: sccache
 
 jobs:
-  test:
+  tests:
     # Two runners with half of the tests each. Both compile everything: less would only save a
     # little, since most of it is in every test program.
     name: Test ${{ matrix.part }}/2
@@ -120,6 +120,15 @@ jobs:
       - name: sccache stats
         if: always() && steps.scope.outputs.filter != 'none()'
         run: sccache --show-stats
+
+  # The check that main's rules require, by this name.
+  test:
+    name: Test (Linux)
+    needs: tests
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: '[ "${{ needs.tests.result }}" = success ]'
 
   lint:
     name: Lint (rustfmt, clippy)
