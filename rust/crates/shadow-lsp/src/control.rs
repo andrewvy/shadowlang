@@ -427,11 +427,12 @@ pub async fn control(ws: &mut LspWorkspace, method: &str, p: &Value) -> R<Value>
                     }
                 });
             }
+            let fuel = Some(shadow_runtime::eval::fuel_by_hand(&td.sig));
             ws.envs.cb.storage_closure([hash.as_str()]).await?;
             let defs = shadow_runtime::handlers::FrozenDefs::of(&ws.envs.cb);
             let res = shadow_store::off_thread(move || {
                 let handler = Arc::new(shadow_runtime::TestHandler::new(Some(defs.clone())));
-                let rt = shadow_runtime::Runtime::new(defs, shadow_runtime::RuntimeOptions { handler, granted: None, fuel: None });
+                let rt = shadow_runtime::Runtime::new(defs, shadow_runtime::RuntimeOptions { handler, granted: None, fuel });
                 let v = rt.call(&hash, args)?;
                 let value = match v.as_str() {
                     Some(s) => s.to_string(),

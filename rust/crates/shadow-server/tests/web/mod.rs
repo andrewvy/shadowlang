@@ -50,11 +50,24 @@ pub async fn serve_app_heard(
     opts: ServeOptions,
     log: Log,
 ) -> (Server, tempfile::TempDir) {
+    serve_app_with(store, (app, vec![]), routes, grants, opts, log).await
+}
+
+/// The same, with files beside the source, for the assets it declares.
+#[allow(dead_code)]
+pub async fn serve_app_with(
+    store: Arc<dyn ObjectStore>,
+    (app, assets): (&str, Vec<(String, Vec<u8>)>),
+    routes: &[(&str, &str)],
+    grants: &[&str],
+    opts: ServeOptions,
+    log: Log,
+) -> (Server, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let mut cb = Codebase::new(store.clone());
     cb.init().await.unwrap();
     let mut envs = Environments::new(cb, Keyring::new(dir.path().join("keys"), store.clone()).unwrap(), EnvOptions::default());
-    let req = EditRequest { source: Some(app.into()), author: "agent:a".into(), intent: "x".into(), ..Default::default() };
+    let req = EditRequest { source: Some(app.into()), author: "agent:a".into(), intent: "x".into(), assets, ..Default::default() };
     envs.cb.edit("main", &req).await.unwrap();
     let h = envs.cb.ns_hash_of("main").await.unwrap();
     let routes = routes.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();

@@ -3,13 +3,14 @@
 //! environment by that key. A request never waits: promote refuses a route that does, and the
 //! server refuses `Derive` in requests.
 
+use crate::web::serve_app_with;
 use indexmap::IndexMap;
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_server::{ServeOptions, serve};
 use shadow_store::{MemoryStore, ObjectStore};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const APP: &str = r#"
@@ -199,6 +200,50 @@ async fn a_thumbnail_linked_in_a_page_is_made_on_first_ask_and_then_served_for_g
     let r = c.get(format!("{base}/_shadow/a/{}.avif", meta.sha256)).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 200);
     assert_eq!(r.bytes().await.unwrap(), avif);
+    srv.stop().await;
+}
+
+/// `IMAGES` on a server with one thread for all requests, and how it answers `GET` of a path.
+async fn one_thread(log: shadow_server::handler::Log) -> (shadow_server::Server, tempfile::TempDir, impl AsyncFn(&str) -> u16) {
+    let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, eval_threads: 1, ..Default::default() };
+    let app = (IMAGES, vec![("ui/photo.png".into(), png())]);
+    let (srv, dir) = serve_app_with(Arc::new(MemoryStore::new()), app, &[("GET /t/:size", "home")], &["Derive"], opts, log).await;
+    let (base, c) = (format!("http://{}", srv.addr), reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap());
+    let get = async move |path: &str| c.get(format!("{base}{path}")).send().await.unwrap().status().as_u16();
+    (srv, dir, get)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requests_go_on_while_a_picture_is_made() {
+    let (srv, _dir, get) = one_thread(Arc::new(|_: &str| {})).await;
+    let url = recipe_url(&reqwest::Client::new(), format!("http://{}/t/700", srv.addr)).await;
+    // A second or more of work, and the page answers before it is done.
+    assert_eq!(get(&url).await, 307);
+    assert_eq!([get("/t/8").await, get("/t/9").await], [200, 200]);
+    assert_eq!(get(&url).await, 307, "the page waited until the picture was made");
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recipe_that_failed_is_left_alone_for_a_while() {
+    let said = Arc::new(Mutex::new(vec![]));
+    let heard = said.clone();
+    let (srv, _dir, get) = one_thread(Arc::new(move |line: &str| heard.lock().unwrap().push(line.to_string()))).await;
+    let failed = || said.lock().unwrap().iter().filter(|l| l.contains("the width must be 1 to 16384 (got 0)")).count();
+    let url = recipe_url(&reqwest::Client::new(), format!("http://{}/t/0", srv.addr)).await;
+    assert_eq!(get(&url).await, 307);
+    for _ in 0..500 {
+        if failed() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Whoever asks again gets the source, and nothing is done for them.
+    for _ in 0..10 {
+        assert_eq!(get(&url).await, 307);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(failed(), 1, "{:?}", said.lock().unwrap());
     srv.stop().await;
 }
 

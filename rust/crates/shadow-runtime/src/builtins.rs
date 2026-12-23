@@ -164,7 +164,7 @@ fn group(rt: &Runtime, g: u8, name: &str, args: &[Value], dicts: &[Value]) -> Op
         6 => crate::router::call(rt, name, args, dicts),
         7 => crate::platform::call(name, args),
         8 => crate::crypto::call(rt, name, args),
-        9 => crate::assets::call(name, args),
+        9 => crate::assets::call(rt, name, args),
         _ => higher(rt, name, args),
     }
 }

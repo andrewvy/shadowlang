@@ -723,12 +723,12 @@ async fn shadow_run(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
     let (_, hash) = cb.lookup(&ns, &need(a, "name")).await?;
     let def = cb.get_def(&hash).await?;
     let raw: Vec<Value> = a.get("args").and_then(Value::as_array).cloned().unwrap_or_default();
-    let params: Vec<Type> = match &*def {
+    let (params, fuel): (Vec<Type>, _) = match &*def {
         Def::Fn(t) | Def::Test(t) => match &t.sig {
-            Type::Fn { params, .. } => params.clone(),
-            _ => vec![],
+            Type::Fn { params, .. } => (params.clone(), Some(shadow_runtime::eval::fuel_by_hand(&t.sig))),
+            _ => (vec![], None),
         },
-        _ => vec![],
+        _ => (vec![], None),
     };
     let mut args = vec![];
     for (i, x) in raw.iter().enumerate() {
@@ -741,7 +741,7 @@ async fn shadow_run(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
     let defs = shadow_runtime::handlers::FrozenDefs::of(cb);
     let res = tokio::task::spawn_blocking(move || {
         let handler = Arc::new(shadow_runtime::TestHandler::new(Some(defs.clone())));
-        let rt = shadow_runtime::Runtime::new(defs, shadow_runtime::RuntimeOptions { handler, granted: None, fuel: None });
+        let rt = shadow_runtime::Runtime::new(defs, shadow_runtime::RuntimeOptions { handler, granted: None, fuel });
         let v = rt.call(&hash, args)?;
         let ops: Vec<String> = rt.events().iter().map(|e| e.op.clone()).collect();
         Ok::<_, Box<ShadowError>>(format!("{}\neffects: {}", shadow_runtime::show_value(&v), if ops.is_empty() { "none".into() } else { ops.join(", ") }))
