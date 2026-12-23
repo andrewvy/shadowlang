@@ -3,7 +3,8 @@
 //!
 //! LIVE_SCRIPT=write cargo test -p shadow-libs --test it live_script
 
-use crate::common::{Loaded, load, load_as};
+use crate::common::{Loaded, load, load_as, load_with};
+use base64::Engine;
 use serde_json::{Value as Json, json};
 use shadow_core::asset::read_asset_body;
 use shadow_runtime::handlers::{FrozenDefs, StaticHandler};
@@ -414,6 +415,24 @@ async fn an_island_leaves_the_reader_what_is_theirs() {
     in_chrome(
         "tests/js/fields.cjs",
         json!({ "csp": shadow_runtime::html::csp(), "code": address, "script": script, "page": &*page, "kinds": kinds, "names": names }),
+    );
+}
+
+/// `live/engine.shd`: an engine that answers, a page in a frame, and the address.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_island_asks_an_engine_and_shows_a_page_of_its_own() {
+    let wasm = include_bytes!("live/echo.wasm");
+    let code = load_with(&[include_str!("live/engine.shd")], false, vec![("echo.wasm".into(), wasm.to_vec())]).await;
+    let (address, script) = script_of(&code, Value::Int(0)).await;
+    let Ok(Value::Text(page)) = code.call("t.whole", vec![Value::Int(0)]) else { panic!() };
+    in_chrome(
+        "tests/js/engine.cjs",
+        json!({
+            "csp": shadow_runtime::html::csp(), "code": address, "script": script, "page": &*page,
+            "engine": format!("/_shadow/a/{}.wasm", shadow_core::asset::sha256_hex(wasm)),
+            "wasm": base64::engine::general_purpose::STANDARD.encode(wasm),
+            "worker": shadow_runtime::html::ENGINE_JS, "workerCsp": shadow_runtime::html::ENGINE_CSP,
+        }),
     );
 }
 

@@ -92,6 +92,11 @@ effect Page {
   /// Starts the script at the address in `code` for these islands. Its event has "ok" once it runs.
   fn island(code: Text, of: List<Node>): Int
   fn listen(n: Node, event: Text): Unit
+  /// Asks the engine at `url` for this element: "app:answer" or "app:broken" comes with what it says, unless it was asked
+  /// something newer meanwhile.
+  fn engine(n: Node, url: Text, question: Text): Unit
+  /// Shows a page in this frame. "app:visit" comes with what the reader follows or sends there.
+  fn frameOf(n: Node, page: Text): Unit
   // An event
   fn name(e: Event): Text
   fn id(e: Event): Int

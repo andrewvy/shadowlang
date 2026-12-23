@@ -31,7 +31,7 @@ pub(crate) fn bin_prec(op: &str) -> Option<u32> {
 }
 
 /// Events markup can listen to, and what the value in `on:x={...}` is.
-pub const MARKUP_EVENTS: [(&str, &str); 11] = [
+pub const MARKUP_EVENTS: [(&str, &str); 15] = [
     ("click", "msg"),
     ("dblclick", "msg"),
     ("focus", "msg"),
@@ -43,6 +43,11 @@ pub const MARKUP_EVENTS: [(&str, &str); 11] = [
     ("keydown", "text"),
     ("keyup", "text"),
     ("submit", "form"),
+    // In an island: an engine's answer, a page in a frame, and the address.
+    ("answer", "text"),
+    ("broken", "text"),
+    ("visit", "text"),
+    ("address", "text"),
 ];
 
 /// Elements markup cannot build, with why (kept in step with the runtime's html module).

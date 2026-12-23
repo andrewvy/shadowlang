@@ -1486,11 +1486,32 @@ impl State {
             let declared = self.defs.declares_asset(sha);
             return Ok(match self.assets.serve(self.store.as_ref(), sha, ext, declared, &env).await? {
                 crate::assets::Served::Found { media, body } => {
+                    let mut headers = crate::assets::headers(&media);
+                    let coding = if media == "application/wasm" { header(&req.headers, "accept-encoding").and_then(coding_for) } else { None };
+                    let packed = match coding {
+                        Some(c) => self.assets.packed(sha, body.clone(), c).await.map(|b| (c, b)),
+                        None => None,
+                    };
+                    let body = match packed {
+                        Some((c, b)) => {
+                            headers.extend([h("content-encoding", c), h("vary", "accept-encoding")]);
+                            b
+                        }
+                        None => body,
+                    };
                     let body = if method == "HEAD" { Bytes::new() } else { body };
-                    Outcome::Plain { status: 200, headers: crate::assets::headers(&media), body }
+                    Outcome::Plain { status: 200, headers, body }
                 }
                 crate::assets::Served::NotFound => refused(404, "no such asset", vec![h("x-shadow-env", env)]),
             });
+        }
+        if (method == "GET" || method == "HEAD") && path == shadow_runtime::html::ENGINE_PATH {
+            let body = if method == "HEAD" { Bytes::new() } else { Bytes::from_static(shadow_runtime::html::ENGINE_JS.as_bytes()) };
+            let mut headers = crate::assets::headers("text/javascript");
+            // It is another one with another `shadow`.
+            headers.retain(|(k, _)| k != "cache-control");
+            headers.extend([h("cache-control", "no-cache"), h("content-security-policy", shadow_runtime::html::ENGINE_CSP)]);
+            return Ok(Outcome::Plain { status: 200, headers, body });
         }
         if (method == "GET" || method == "HEAD")
             && let Some((hex, script)) = crate::assets::parse_derived(&path)
@@ -1861,20 +1882,26 @@ fn coding_for(accept: &str) -> Option<&'static str> {
     }
 }
 
-/// `body` in brotli, at a quality that suits a page made for one request.
+/// `body` in brotli: quality 5 suits a page made for one request.
 ///
 /// The encoder gets all of it at once, and the smallest window that holds it. Given the body in
 /// pieces and its usual window, it first clears 8 MB for what may still come, which takes nearly
 /// as long as compressing a page. The answer is as small either way.
-fn brotli(body: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn brotli(body: &[u8], quality: i32) -> Option<Vec<u8>> {
     // Not under 18: up to 16 the encoder looks for matches in another, far slower way.
     let lgwin = (18..22).find(|w| body.len() <= (1 << w) - 16).unwrap_or(22);
-    let params = brotli::enc::BrotliEncoderParams { quality: 5, lgwin, ..Default::default() };
+    let params = brotli::enc::BrotliEncoderParams { quality, lgwin, ..Default::default() };
     let mut out = Vec::with_capacity(body.len() / 3);
     let (mut input, mut output) = (vec![0; body.len()], [0; 4096]);
     let alloc = brotli::enc::StandardAlloc::default();
     brotli::BrotliCompressCustomAlloc(&mut &body[..], &mut out, &mut input, &mut output, &params, alloc).ok()?;
     Some(out)
+}
+
+pub(crate) fn gzip(body: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Write;
+    let mut enc = flate2::write::GzEncoder::new(Vec::with_capacity(body.len() / 3), flate2::Compression::new(6));
+    enc.write_all(body).ok().and_then(|_| enc.finish().ok())
 }
 
 /// Compress an answer's body for a client that accepts it (decision D7: on for text of 1 KiB
@@ -1892,12 +1919,8 @@ fn compress(status: u16, mut headers: Vec<(String, String)>, body: Bytes, accept
     headers.push(h("vary", "accept-encoding"));
     let Some(coding) = accept.and_then(coding_for) else { return (headers, body) };
     let out = match coding {
-        "br" => brotli(&body),
-        _ => {
-            use std::io::Write;
-            let mut enc = flate2::write::GzEncoder::new(Vec::with_capacity(body.len() / 3), flate2::Compression::new(6));
-            enc.write_all(&body).ok().and_then(|_| enc.finish().ok())
-        }
+        "br" => brotli(&body, 5),
+        _ => gzip(&body),
     };
     let Some(out) = out.filter(|o| o.len() < body.len()) else { return (headers, body) };
     for (k, v) in headers.iter_mut() {
@@ -2897,7 +2920,7 @@ mod compress_tests {
         // Around the encoder's first block (64 KiB) and the smallest window.
         for n in [1, 1024, 65_535, 65_536, 65_537, (1 << 18) - 16, (1 << 18) - 15, 1 << 20] {
             let body = &text.as_bytes()[..n];
-            let ours = super::brotli(body).unwrap();
+            let ours = super::brotli(body, 5).unwrap();
             let mut back = vec![];
             brotli::BrotliDecompress(&mut &ours[..], &mut back).unwrap();
             assert!(back == body, "{n} bytes come back as they were");

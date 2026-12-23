@@ -20,11 +20,23 @@ pub async fn load(sources: &[&str]) -> Loaded {
 
 /// The same, of code that an earlier version may have saved.
 pub async fn load_as(sources: &[&str], saved_before: bool) -> Loaded {
+    load_with(sources, saved_before, vec![]).await
+}
+
+/// With these files beside the sources, for the assets they declare.
+pub async fn load_with(sources: &[&str], saved_before: bool, assets: Vec<(String, Vec<u8>)>) -> Loaded {
     let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
     cb.init().await.unwrap();
     shadow_libs::add_std(&mut cb, "main", "human:local").await.unwrap();
     for src in sources {
-        let req = EditRequest { source: Some(src.to_string()), saved_before, author: "agent:test".into(), intent: "test".into(), ..Default::default() };
+        let req = EditRequest {
+            source: Some(src.to_string()),
+            assets: assets.clone(),
+            saved_before,
+            author: "agent:test".into(),
+            intent: "test".into(),
+            ..Default::default()
+        };
         if let Err(e) = cb.edit("main", &req).await {
             panic!("edit refused: {}", serde_json::to_string_pretty(&e.to_json()).unwrap_or_default());
         }

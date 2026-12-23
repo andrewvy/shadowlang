@@ -1,0 +1,32 @@
+// An island that asks an engine, shows a page of its own in a frame, and hears the address. The test's module gives a question
+// back, takes its time over one that begins with "slow", and breaks at one that begins with "!".
+
+asset engine = "echo.wasm"
+
+type Model = { ask: Text, page: Text, said: List<Text>, there: Bool }
+type Msg = Ask(Text) | Said(Text) | Broke(Text) | Visit(Text) | At(Text) | Page(Text) | Away
+
+fn note(m: Model, t: Text): Model { Model { said: List.append(m.said, t), ..m } }
+
+fn w.init(ask: Text): Model { Model { ask, page: "<!doctype html><p id=\"p\">first</p>", said: [], there: true } }
+fn w.update(m: Model, msg: Msg): Model {
+  match msg {
+    Ask(t) => Model { ask: t, ..m },
+    Said(t) => note(m, "said ${t}"),
+    Broke(_) => note(m, "broke"),
+    Visit(t) => note(m, t),
+    At(t) => note(m, "at ${t}"),
+    Page(t) => Model { page: t, ..m },
+    Away => Model { there: !m.there, ..m },
+  }
+}
+fn w.view(m: Model): Html<Msg> {
+  <div on:address={At}>
+    <input id="ask" on:input={Ask} /><input id="page" on:input={Page} /><button id="away" on:click={Away}>Away</button>
+    {if m.there { <p id="engine" live-engine={engine} live-ask={m.ask} on:answer={Said} on:broken={Broke}></p> } else { Html.fragment([]) }}
+    <iframe id="frame" title="A page" live-page={m.page} on:visit={Visit}></iframe>
+    <ol id="said">{List.map(m.said, fn(t: Text) => <li>{t}</li>)}</ol>
+  </div>
+}
+fn t.page(_n: Int): Html { Html.page("Engine", Island.of(w.init, w.update, w.view, "first")) }
+fn t.whole(n: Int): Text { Html.render(t.page(n)) }

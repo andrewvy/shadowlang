@@ -75,6 +75,22 @@ impl AssetCache {
         }
     }
 
+    /// An answer with a WebAssembly module in the coding that the client takes, if it takes one. Modules are megabytes, so each
+    /// is compressed once and well, away from other requests, and kept.
+    pub async fn packed(&self, sha: &str, body: Bytes, coding: &'static str) -> Option<Bytes> {
+        let name = format!("{sha}.{coding}");
+        if let Some((_, b)) = self.get(&name) {
+            return Some(b);
+        }
+        let out = tokio::task::spawn_blocking(move || match coding {
+            "br" => crate::server::brotli(&body, 9),
+            _ => crate::server::gzip(&body),
+        });
+        let out = Bytes::from(out.await.ok()??);
+        self.put(&name, String::new(), out.clone());
+        Some(out)
+    }
+
     /// The asset `sha`: a source asset if `declared` says the loaded code names it, else a file
     /// a recipe made in environment `env`.
     pub async fn serve(&self, store: &dyn ObjectStore, sha: &str, ext: &str, declared: bool, env: &str) -> Result<Served, String> {

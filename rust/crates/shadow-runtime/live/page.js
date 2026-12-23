@@ -129,6 +129,48 @@ const Page_island = (code, of) => later((done, id) => {
 let eye = 0;
 const Page_eye = (n, on) => { eye ||= new IntersectionObserver(es => es.forEach(x => { if (x.isIntersecting) send('seen', { target: x.target }); }), { rootMargin: '1000px 0px' }); on ? eye.observe(n) : eye.unobserve(n); };
 
+// ---------- engines and frames ----------
+// WebAssembly that answers questions (engine.js), one worker for each module. It is done with an element's question before it
+// gets that element's next one, and only the newest one waits. It goes when no element on the page asks it anything.
+const engines = new Map();
+const engineOf = url => {
+  if (!/^\/_shadow\/a\/[0-9a-f]{64}\.wasm$/.test(url)) throw Error(url);
+  let g = engines.get(url);
+  if (g) return g;
+  const waits = new Map(), all = new Set();
+  let worker = null, now = null;
+  const stop = () => { worker?.terminate(); worker = now = null; };
+  const next = () => {
+    if (now || !waits.size) return;
+    const [n, question] = waits.entries().next().value;
+    waits.delete(n); now = n;
+    if (!worker) {
+      worker = new Worker('/_shadow/engine.js');
+      worker.onmessage = ({ data: { answer, broken } }) => said(broken == null ? 'app:answer' : 'app:broken', answer ?? broken);
+      worker.onerror = () => said('app:broken', 'The engine did not start');
+    }
+    worker.postMessage({ url, question });
+  };
+  // One that broke starts anew with the next question.
+  const said = (name, t) => { const n = now; now = null; if (name === 'app:broken') stop(); if (!waits.has(n) && real(n).isConnected) send(name, { target: n, detail: plain(t) }); next(); };
+  const gone = new MutationObserver(() => { for (const n of all) if (!real(n).isConnected) { all.delete(n); waits.delete(n); } if (!all.size) { stop(); gone.disconnect(); engines.delete(url); } });
+  gone.observe(document, { childList: true, subtree: true });
+  engines.set(url, g = { ask: (n, question) => { all.add(n); waits.delete(n); waits.set(n, question); next(); } });
+  return g;
+};
+const Page_engine = (n, url, question) => engineOf(url).ask(n, question);
+// A page made in the tab, in a frame that shares nothing with this one. Its own policy lets it load nothing and run one script
+// (bridge.js), which tells of the links and forms that the reader uses.
+const frames = new Set();
+const framed = html => { const start = /^\s*<!doctype[^>]*>/i.exec(html)?.[0] ?? '<!doctype html>'; return start + `<meta http-equiv="content-security-policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:; form-action 'none'; base-uri 'none'; script-src '` + bridge[0] + `'">` + html.slice(html.startsWith(start) ? start.length : 0) + '<scr' + 'ipt>' + bridge[1] + '<\/script>'; };
+const Page_frameOf = (n, html) => {
+  if (!frames.size) addEventListener('message', e => { for (const f of frames) if (!f.isConnected) frames.delete(f); else if (f.contentWindow === e.source) { const { method, url, body } = e.data ?? {}; if ([method, url, body].every(x => typeof x === 'string')) send('app:visit', { target: f, detail: plain(JSON.stringify({ method, url, body })) }); } });
+  frames.add(n);
+  n.setAttribute('sandbox', 'allow-scripts allow-forms');
+  const page = framed(html);
+  if (n.srcdoc !== page) n.srcdoc = page;
+};
+
 // ---------- the window ----------
 const place = u => ({ href: u.href, origin: u.origin, path: u.pathname, search: u.search, hash: u.hash.slice(1) });
 const Page_here = () => place(location);

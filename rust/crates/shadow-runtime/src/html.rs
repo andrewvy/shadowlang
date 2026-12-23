@@ -377,15 +377,34 @@ fn page_start(title: &str) -> String {
     )
 }
 
+/// The one script in a page that an island shows in a frame (`live-page`): it tells the island of links and forms. The frame has
+/// an origin of its own and can load nothing.
+pub(crate) const BRIDGE_JS: &str = include_str!("../live/bridge.js");
+
+fn sha(s: &str) -> String {
+    format!("sha256-{}", base64::engine::general_purpose::STANDARD.encode(Sha256::digest(s.as_bytes())))
+}
+
+/// The bridge as an island's script has it: its hash and itself.
+pub(crate) fn bridge() -> String {
+    format!("const bridge = {};", serde_json::json!([sha(BRIDGE_JS.trim()), BRIDGE_JS.trim()]))
+}
+
+/// What an engine (`live-engine`) runs in, served at [ENGINE_PATH] with [ENGINE_CSP]: only there may a page's code be
+/// WebAssembly.
+pub const ENGINE_JS: &str = include_str!("../live/engine.js");
+pub const ENGINE_PATH: &str = "/_shadow/engine.js";
+pub const ENGINE_CSP: &str = "default-src 'none'; script-src 'wasm-unsafe-eval'; connect-src 'self'";
+
 /// The policy every HTML response carries: no script but the live script (and the page's
 /// speculation rules) and what that one loads (`strict-dynamic`), which is islands' scripts; no plugins, no <base>, no framing, forms post only here. Styles may be inline.
 pub fn csp() -> &'static str {
     static CSP: OnceLock<String> = OnceLock::new();
     CSP.get_or_init(|| {
-        let sha = |s: &str| base64::engine::general_purpose::STANDARD.encode(Sha256::digest(s.as_bytes()));
         [
             "default-src 'self'".to_string(),
-            format!("script-src 'sha256-{}' 'sha256-{}' 'strict-dynamic'", sha(LIVE_JS), sha(PREFETCH_RULES)),
+            format!("script-src '{}' '{}' '{}' 'strict-dynamic'", sha(LIVE_JS), sha(PREFETCH_RULES), sha(BRIDGE_JS.trim())),
+            "worker-src 'self'".into(),
             "style-src 'self' 'unsafe-inline'".into(),
             "img-src 'self' data: https:".into(),
             "object-src 'none'".into(),
@@ -504,7 +523,7 @@ mod page_tests {
         let sha = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(PREFETCH_RULES.as_bytes()));
         assert!(csp().contains(&format!("'sha256-{sha}'")), "{}", csp());
         let scripts = csp().split("; ").find(|d| d.starts_with("script-src")).unwrap();
-        assert!(!scripts.contains("unsafe") && scripts.matches("'sha256-").count() == 2, "scripts stay hash-only: {scripts}");
+        assert!(!scripts.contains("unsafe") && scripts.matches("'sha256-").count() == 3, "scripts stay hash-only: {scripts}");
     }
 }
 
