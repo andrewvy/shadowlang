@@ -26,10 +26,9 @@ fn read(file: &str) -> String {
     std::fs::read_to_string(runtime(file)).unwrap().replace("\r\n", "\n")
 }
 
-/// What the translator is given. `entries` are the functions that `begin` gets, and `given` stand for built-ins.
+/// What the translator is given. `entries` are the functions that `begin` gets.
 struct Program<'a> {
     entries: Vec<&'a str>,
-    given: Vec<(&'a str, &'a str)>,
     effect: &'a str,
     page: &'a str,
 }
@@ -40,7 +39,7 @@ async fn script(code: &mut Loaded, start: &str, next: &str, effect: &str, page: 
 }
 
 async fn made(code: &mut Loaded, start: &str, next: &str, effect: &str, page: &str) -> Result<String, String> {
-    translated(code, Program { entries: vec![start, next], given: vec![], effect, page }).await
+    translated(code, Program { entries: vec![start, next], effect, page }).await
 }
 
 async fn translator() -> Loaded {
@@ -50,13 +49,11 @@ async fn translator() -> Loaded {
 impl Program<'_> {
     /// With all the code that it reaches.
     fn json(&self, code: &Loaded) -> Json {
-        let hashes = |names: &mut dyn Iterator<Item = &str>| names.map(|n| code.ns[n].clone()).collect::<Vec<_>>();
-        let entries = hashes(&mut self.entries.iter().copied());
-        let all = [entries.clone(), hashes(&mut self.given.iter().map(|(_, is)| *is))].concat();
+        let entries: Vec<_> = self.entries.iter().map(|n| code.ns[*n].clone()).collect();
         json!({
-            "defs": cores(&*FrozenDefs::of(&code.cb), &all).unwrap(),
+            "defs": cores(&*FrozenDefs::of(&code.cb), &entries).unwrap(),
             "entries": entries,
-            "given": self.given.iter().map(|(name, is)| json!({ "name": name, "is": code.ns[*is] })).collect::<Vec<_>>(),
+            "given": [],
             "assets": [],
             "effect": self.effect,
             "builtins": read("live/builtins.js"),
@@ -79,44 +76,12 @@ async fn translated(code: &mut Loaded, p: Program<'_>) -> Result<String, String>
     }
 }
 
-/// The built-ins that island.shd has.
-const GIVEN: [(&str, &str); 12] = [
-    ("Html.text", "island.text"),
-    ("Html.fragment", "island.fragment"),
-    ("Html.attr", "island.attr"),
-    ("Html.on", "island.on"),
-    ("Html.onText", "island.onText"),
-    ("Html.onSubmit", "island.onSubmit"),
-    ("Html.el", "island.el"),
-    ("Html.map", "island.map"),
-    ("Html.static", "island.static"),
-    ("a safe attribute", "island.is"),
-    ("a safe element", "island.element"),
-    ("one and the same", "island.one"),
-];
-
 /// `made`, unless it is to be written to `file` first.
 fn up_to_date(file: &str, made: &str) {
     if std::env::var("LIVE_SCRIPT").is_ok_and(|v| v == "write") {
         std::fs::write(runtime(file), made).unwrap();
     }
     assert!(made == read(file), "{file} is not what live/ makes: LIVE_SCRIPT=write cargo test -p shadow-libs --test it live_script");
-}
-
-/// What `shadow` makes the script of an island with: the translator, and the part that draws and hears events.
-#[tokio::test(flavor = "multi_thread")]
-async fn what_makes_islands_is_up_to_date() {
-    let translator = translator().await;
-    let to_js = &translator.ns["toJs"];
-    let code = load(&[&read("live/page.shd"), &read("live/dom.shd"), &read("live/rules.shd"), &read("live/island.shd")]).await;
-    let page = format!("{}\n{}", read("live/page.js"), read("live/island.js"));
-    let program = Program { entries: vec!["island.start", "island.next"], given: GIVEN.to_vec(), effect: &code.ns["Page"], page: &page };
-    let kit = json!({
-        "toJs": to_js,
-        "translator": cores(&*FrozenDefs::of(&translator.cb), std::slice::from_ref(to_js)).unwrap(),
-        "program": program.json(&code),
-    });
-    up_to_date("data/island.json", &format!("{kit}\n"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

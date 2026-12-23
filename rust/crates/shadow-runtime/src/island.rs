@@ -3,18 +3,20 @@
 //!
 //! The script is a recipe's output like any other (`Derived.of`), with the work [WORK] and what it is made from as its input.
 //! The work itself is `live/to_js.shd`, a translator from checked code to JavaScript, in Shadowlang. It and the part that
-//! draws and hears events (`live/island.shd`) are here as checked code, in data/island.json (tests/it/live_script.rs in
-//! shadow-libs writes it). Apps can't write a script for an island, nor name another one.
+//! draws and hears events (`live/island.shd`) are here as source, which is checked when the first script is made. Apps can't
+//! write a script for an island, nor name another one.
 
 use crate::eval::{Defs, Error, R, Runtime, RuntimeOptions, fail, rt_error};
 use crate::handlers::{FrozenDefs, NoEffects};
 use crate::html::html;
 use crate::value::*;
 use serde_json::{Map, Value as J, json};
+use shadow_codebase::{Codebase, EditRequest};
 use shadow_core::ast::{Def, ExprKind};
-use shadow_core::nested;
+use shadow_core::error::ShadowError;
 use shadow_lang::core::{builtin_typedef, direct_deps, walk_expr};
-use std::collections::{HashMap, HashSet};
+use shadow_store::MemoryStore;
+use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
 /// The element an island is in. No program can make one by itself.
@@ -29,35 +31,105 @@ pub const ASSET: &str = "island";
 /// The steps that making a script may take.
 const FUEL: i64 = 3_000_000_000;
 
-const KIT: &str = include_str!("../data/island.json");
+/// Which way scripts are made, beside the sources below: count it up when a change to this file or the checker makes another
+/// script of the same code.
+const MAKER: &str = "1";
 
-/// data/island.json.
+/// What of std the sources below use.
+const STD: [&str; 4] = [
+    include_str!("../../shadow-libs/std/01-basics.shd"),
+    include_str!("../../shadow-libs/std/02-list.shd"),
+    include_str!("../../shadow-libs/std/03-text.shd"),
+    include_str!("../../shadow-libs/std/04-map.shd"),
+];
+const RULES: &str = include_str!("../live/rules.shd");
+const TO_JS: &str = include_str!("../live/to_js.shd");
+const DRAWING: [&str; 3] = [include_str!("../live/page.shd"), include_str!("../live/dom.shd"), include_str!("../live/island.shd")];
+const BY_HAND: [&str; 3] = [include_str!("../live/builtins.js"), include_str!("../live/page.js"), include_str!("../live/island.js")];
+
+/// What island.shd has in place of built-ins.
+const GIVEN: [(&str, &str); 12] = [
+    ("Html.text", "island.text"),
+    ("Html.fragment", "island.fragment"),
+    ("Html.attr", "island.attr"),
+    ("Html.on", "island.on"),
+    ("Html.onText", "island.onText"),
+    ("Html.onSubmit", "island.onSubmit"),
+    ("Html.el", "island.el"),
+    ("Html.map", "island.map"),
+    ("Html.static", "island.static"),
+    ("a safe attribute", "island.is"),
+    ("a safe element", "island.element"),
+    ("one and the same", "island.one"),
+];
+
+/// Which translator this is: scripts that another one made have other addresses.
+fn version() -> &'static str {
+    static VERSION: OnceLock<String> = OnceLock::new();
+    VERSION.get_or_init(|| {
+        let all = STD.iter().chain([&MAKER, &RULES, &TO_JS]).chain(&DRAWING).chain(&BY_HAND);
+        shadow_core::asset::sha256_hex(all.map(|s| lines(s)).collect::<Vec<_>>().join("\0").as_bytes())
+    })
+}
+
+/// The same on Windows, where git may write other line ends.
+fn lines(source: &str) -> String {
+    source.replace("\r\n", "\n")
+}
+
 struct Kit {
     /// The translator.
     defs: Arc<FrozenDefs>,
     to_js: String,
     /// What goes in beside the app's code: the part that draws, and the parts written by hand.
     program: Map<String, J>,
-    /// Which one this is: scripts that another one made have other addresses.
-    version: String,
 }
 
-fn kit() -> &'static Kit {
-    static KIT_: OnceLock<Kit> = OnceLock::new();
-    KIT_.get_or_init(|| {
-        let mut j: J = nested::from_str(KIT).expect("data/island.json is JSON");
-        let read = |d: &J| -> (String, Arc<Def>) {
-            let core = nested::from_str(d["core"].as_str().unwrap_or_default()).expect("data/island.json holds definitions");
-            (d["hash"].as_str().unwrap_or_default().to_string(), Arc::new(core))
-        };
-        let defs: HashMap<_, _> = j["translator"].as_array().into_iter().flatten().map(read).collect();
-        Kit {
-            defs: Arc::new(FrozenDefs(defs, None)),
-            to_js: j["toJs"].as_str().unwrap_or_default().to_string(),
-            program: j["program"].as_object_mut().map(std::mem::take).unwrap_or_default(),
-            version: shadow_core::asset::sha256_hex(KIT.as_bytes()),
-        }
-    })
+fn kit() -> Result<&'static Kit, Error> {
+    static KIT: OnceLock<Result<Kit, String>> = OnceLock::new();
+    KIT.get_or_init(on_big_stack).as_ref().map_err(|e| rt_error("runtime", format!("what makes islands doesn't check: {e}")))
+}
+
+/// Deep code takes the checker more stack than a server's threads have.
+#[cfg(not(target_family = "wasm"))]
+fn on_big_stack() -> Result<Kit, String> {
+    let run = std::thread::Builder::new().name("islands".into()).stack_size(256 << 20).spawn(|| futures::executor::block_on(checked()));
+    run.map_err(|e| e.to_string())?.join().unwrap_or_else(|_| Err("it stopped part way".into()))
+}
+
+#[cfg(target_family = "wasm")]
+fn on_big_stack() -> Result<Kit, String> {
+    futures::executor::block_on(checked())
+}
+
+async fn checked() -> Result<Kit, String> {
+    let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
+    let said = |e: Box<ShadowError>| e.message().to_string();
+    cb.init().await.map_err(said)?;
+    // std's own sources call what is in them by its name there.
+    let ours = [RULES, TO_JS].into_iter().chain(DRAWING).map(|s| lines(s).replace("std.", ""));
+    for source in STD.into_iter().map(lines).chain(ours) {
+        let req = EditRequest { source: Some(source), author: "toolchain".into(), intent: "islands".into(), skip_docs: true, ..Default::default() };
+        cb.edit("main", &req).await.map_err(said)?;
+    }
+    let ns = cb.get_ns(&cb.ns_hash_of("main").await.map_err(said)?).await.map_err(said)?;
+    cb.load_ns(&ns).await.map_err(said)?;
+    let named = |name: &str| ns.get(name).map(|h| h.to_string()).ok_or_else(|| format!("there is no {name}"));
+    let entries = vec![named("island.start")?, named("island.next")?];
+    let given = GIVEN.iter().map(|(name, is)| Ok((*name, named(is)?))).collect::<Result<Vec<_>, String>>()?;
+    let all: Vec<String> = entries.iter().chain(given.iter().map(|(_, h)| h)).cloned().collect();
+    let defs = FrozenDefs::of(&cb);
+    let program = json!({
+        "defs": cores(&*defs, &all).map_err(|e| e.text.clone())?,
+        "entries": entries,
+        "given": given.iter().map(|(name, is)| json!({ "name": name, "is": is })).collect::<Vec<_>>(),
+        "assets": [],
+        "effect": named("Page")?,
+        "builtins": lines(BY_HAND[0]),
+        "page": format!("{}\n{}", lines(BY_HAND[1]), lines(BY_HAND[2])),
+    });
+    let J::Object(program) = program else { unreachable!() };
+    Ok(Kit { defs, to_js: named("toJs")?, program })
 }
 
 /// All that `entries` reach, types too, each as the translator reads it: its hash, and its checked core as JSON.
@@ -103,7 +175,7 @@ fn each_core(defs: &dyn Defs, entries: &[String], see: &mut dyn FnMut(&str, &Def
 
 /// The recipe of the script for these three functions.
 pub fn recipe(init: &str, update: &str, view: &str) -> Result<DerivedVal, String> {
-    DerivedVal::new(WORK.into(), Value::list([init, update, view, &kit().version].map(Value::text).into()))
+    DerivedVal::new(WORK.into(), Value::list([init, update, view, version()].map(Value::text).into()))
 }
 
 /// The recipes of all the islands that `d` names.
@@ -129,12 +201,12 @@ pub fn recipes_in(h: &str, d: &Def) -> Vec<DerivedVal> {
 
 /// What [recipe] is a recipe for: the script, or why there can't be one.
 pub(crate) fn script(defs: &dyn Defs, input: &Value) -> Result<String, Error> {
-    let kit = kit();
     let named: Vec<String> = input.as_list().unwrap_or_default().iter().filter_map(|v| v.as_str().map(String::from)).collect();
     let [app @ .., version] = &named[..] else { return Err(rt_error("runtime", "an island is made from three functions")) };
-    if app.len() != 3 || *version != kit.version {
+    if app.len() != 3 || *version != self::version() {
         return Err(rt_error("runtime", "this island's script is for another build of shadow"));
     }
+    let kit = kit()?;
     let mut code = vec![];
     let mut assets = vec![];
     each_core(defs, app, &mut |h, d| {
