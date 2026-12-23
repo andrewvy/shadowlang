@@ -47,6 +47,7 @@ const pages = {
   "/events-page": '<div id="a" live-src="/n" live-events="/events" live-topic="issues more">a</div><div id="b" live-src="/n" live-events="/events">b</div><div id="c" live-src="/n" live-events="/events2">c</div><div id="back" live-src="/n" live-when="back">back <input id="i"></div>',
   "/every-page": '<div id="e" live-src="/every" live-when="every 2s"><p id="name">web1</p><p id="state">starting</p></div>', "/seen": tall(12) + '<div id="late" live-src="/n" live-when="seen">wait</div>',
   "/spy": `<div id="spy" live-spy style="position:fixed;top:0;right:0;height:100px;overflow:auto">${[0, 0, 1, 2, 9, 3].map(i => `<a style="display:block;height:50px" href="#s${i}">${i}</a>`).join("")}</div><div style="height:200px"></div>${[0, 1, 2, 3].map(i => `<section id="s${i}" style="height:900px"></section>`).join("")}`,
+  "/spy-short": `<div id="spy" live-spy style="position:fixed;top:0;right:0">${[0, 1, 2, 3].map(i => `<a style="display:block" id="to${i}" href="#s${i}">${i}</a>`).join("")}</div>${[0, 1, 2, 3].map(i => `<section id="s${i}" style="height:${i === 3 ? 3000 : 40}px"></section>`).join("")}`,
   "/spy-pages": `<div id="spy" live-spy style="height:100px;overflow:auto">${[0, 1, 2, 3].map(i => `<a style="display:block;height:50px" href="/p${i}"${i === 2 ? ' aria-current="page"' : ""}>${i}</a>`).join("")}</div>`,
   "/keysigns": [["up", 'live-passkey="register" action="/up/begin" live-finish="/finish" live-done="/other"'], ["in", 'live-passkey="login" action="/in/begin" live-finish="/finish" live-done="https://elsewhere.test/"'], ["fails", 'live-passkey="login" action="/in/begin" live-finish="/finish/no"'], ["again", 'live-passkey="register" action="/again/begin" live-finish="/finish"'], ["stop", 'live-passkey="register" action="/stop/begin" live-finish="/finish"'],
     ["enroll", 'live-passkey="register" live-hash="k" action="/up/begin" live-finish="/enroll" live-next="/sign" live-done="/other"'], ["stays", 'live-passkey="register" live-hash="k" action="/up/begin" live-finish="/enroll" live-next="/sign/stays" live-done="/other"'], ["off", 'live-passkey="register" action="/up/begin" live-finish="/enroll" live-next="https://elsewhere.test/"']]
@@ -106,7 +107,7 @@ const visits = {
   async seen({ p, step, go, x }) {
     await go("/seen"); await step("not yet", () => p.run(() => scrollTo(0, 500))); await step("out of reach", async () => { x.down = true; await p.run(() => scrollTo(0, 3000)); }); x.down = false; await step("in reach", () => p.run(() => tick()));
     const to = y => step("at " + y, () => p.run(y => { scrollTo(0, y); return new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))).then(() => { document.body.title = document.getElementById("spy").scrollTop; }); }, y));
-    await go("/spy"); for (const y of [0, 1000, 1800, 2700, 0]) await to(y); await go("/spy-pages"); await to(0);
+    await go("/spy"); for (const y of [0, 1000, 1800, 2700, 0]) await to(y); await go("/spy-short"); await step("the one asked for", () => p.click("#to1")); await to(60); await step("another one", () => p.click("#to2")); await go("/spy-pages"); await to(0);
   },
   async accents({ p, step, go }) {
     await go("/accents-page#a=1&b=2&c=3"); await step("every", () => p.run(() => tick())); await step("add", () => p.click("#add")); await step("names", () => p.click("#names"));
