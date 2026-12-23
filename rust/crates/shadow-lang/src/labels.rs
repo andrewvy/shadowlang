@@ -755,10 +755,12 @@ impl<'e> Inside<'e> {
             ("Column", _) => return self.any(t),
             _ => {}
         }
-        // Only the type of what is answered has an impl of `Respond`. All else is written as JSON.
+        // Only the type of what is answered, or of what an `Option` of that holds, has an impl of
+        // `Respond`. All else is written as JSON.
         let inside = if trait_ == "Respond" { "Encode" } else { trait_ };
         let (h, args) = match t {
-            Type::List { a } | Type::Option { a } => return self.through(inside, a),
+            Type::Option { a } => return self.through(trait_, a),
+            Type::List { a } => return self.through(inside, a),
             Type::Fn { ret, .. } => return self.through(inside, ret),
             Type::Named { h, args } if h != "Html" => (h, args.as_deref().unwrap_or_default()),
             _ => return,

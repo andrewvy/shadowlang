@@ -51,17 +51,19 @@ async fn a_route_is_documented_from_its_handler() {
         type Note = { id: Int, by: Token }
         type Teapot = { size: Int }
         impl Respond<Teapot> { fn respond(t: Teapot): Response { Response.text(418, "short") } }
+        type Pour = { cups: Int }
 
         /// Reads one note.
         fn api.note(req: Request): Option<Note> { Some(Note { id: 1, by: token.make("a") }) }
         fn api.tea(req: Request): Teapot { Teapot { size: 1 } }
+        fn api.pour(p: Body<Pour>): Result<Option<Teapot>, HttpError> { Ok(None) }
         fn api.signedIn(req: Request): Result<Text, HttpError> { Ok("me") }
         fn api.mine(me: Text, req: Request): List<Note> { [] }
         fn api.router(): Router { Router.routes([
           Route.get("/notes/:id", api.note), Route.get("/tea", api.tea), Route.with(api.signedIn, Router.routes([Route.get("/mine", api.mine)]))
         ]) }
     "#;
-    let (mut envs, _dir) = promoted(APP, &[("ROUTER", "api.router")], &[]).await;
+    let (mut envs, _dir) = promoted(APP, &[("ROUTER", "api.router"), ("POST /tea", "api.pour")], &[]).await;
     let map = envs.cb.doc_map("main").await.unwrap();
     let app = shadow_tools::appdocs::app_docs(&mut envs, "prod", &map).await.unwrap();
     let r: Vec<String> = app
@@ -72,7 +74,16 @@ async fn a_route_is_documented_from_its_handler() {
             format!("{} {}: {} {}", r.path, r.handler, r.request, answers.join(", "))
         })
         .collect();
-    assert_eq!(r, ["/mine api.mine: true 200 List<Note>, 0 error", "/notes/:id api.note: true 200 Note, 404 text", "/tea api.tea: true 0 any"]);
+    assert_eq!(
+        r,
+        [
+            "/mine api.mine: true 200 List<Note>, 0 error",
+            "/notes/:id api.note: true 200 Note, 404 error",
+            "/tea api.tea: true 0 any",
+            "/tea api.pour: false 400 error, 404 error, 0 any",
+        ]
+    );
+    assert_eq!(app.routes[3].takes().as_deref(), Some("body Pour"), "a route by itself says what it takes too");
     assert_eq!(app.routes[0].guards, ["api.signedIn"]);
     assert_eq!((app.routes[1].summary.as_str(), app.routes[1].sig.as_str()), ("Reads one note.", "fn(Request) -> Option<Note>"));
 
@@ -80,6 +91,9 @@ async fn a_route_is_documented_from_its_handler() {
     let oa = shadow_tools::appdocs::openapi(&mut envs, "prod", &map, "Notes").await.unwrap();
     let note = &oa["paths"]["/notes/{id}"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["properties"];
     assert_eq!((note["by"]["type"].as_str(), note["by"]["title"].as_str(), note["id"]["type"].as_str()), (Some("string"), Some("Token"), Some("integer")));
+    let missing = &oa["paths"]["/notes/{id}"]["get"]["responses"]["404"]["content"]["application/json"]["schema"]["properties"]["error"];
+    assert_eq!(missing["required"].to_string(), r#"["code","message"]"#);
+    assert_eq!(oa["paths"]["/tea"]["post"]["requestBody"]["content"]["application/json"]["schema"]["title"], "Pour");
 }
 
 /// What a caller sends is in the types of a handler's parameters, so the docs say it: the fields of

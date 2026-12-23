@@ -9,6 +9,7 @@ pub mod diff;
 pub mod env;
 pub mod fly;
 pub mod gc;
+mod handlers;
 pub mod hub;
 pub mod jobs;
 pub mod keys;

@@ -143,10 +143,10 @@ fn fine(_req: Request): Text { \"\" }";
     let e = envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.err().unwrap().to_string();
     let token = "`Token` is opaque, so it has no structural `Encode`; writing its structure would show what only the functions the type names may see: write `impl Encode<Token> { fn encode(x: Token): Text { ... } }`";
     for part in [
-        format!("GET /a: what a returns can't be answered: {token}"),
-        format!("GET /b: what b returns can't be answered: {token}"),
-        "GET /c: what c returns can't be answered: `Secret` is opaque, so it has no structural `Encode`; a secret cannot be written as JSON".into(),
-        "GET /d: what d returns can't be answered: `fn(Int) -> Int` has no `Encode`".into(),
+        format!("GET /a: what the handler a returns can't be answered: {token}"),
+        format!("GET /b: what the handler b returns can't be answered: {token}"),
+        "GET /c: what the handler c returns can't be answered: `Secret` is opaque, so it has no structural `Encode`; a secret cannot be written as JSON".into(),
+        "GET /d: what the handler d returns can't be answered: `fn(Int) -> Int` has no `Encode`".into(),
     ] {
         assert!(e.contains(&part), "wants {part}\ngot {e}");
     }

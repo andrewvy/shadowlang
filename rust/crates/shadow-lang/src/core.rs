@@ -841,18 +841,46 @@ pub fn plain_encode(d: &Expr) -> Option<&Type> {
 /// of its value (`value`, all of it, or `ok`, a `Result`'s `Ok`), and the type of that, or of what an
 /// `Option` holds. None for text, a page, a `Response` and the like, which are answered as they are.
 pub fn answers_json(ret: &Type) -> Option<(&'static str, &Type)> {
-    let (role, mut t) = match ret {
+    let (role, t) = match ret {
         Type::Named { h, args: Some(a) } if h == "Result" && a.len() == 2 => ("ok", &a[0]),
         t => ("value", t),
     };
-    while let Type::Option { a } = t {
-        t = a;
-    }
-    match t {
+    match in_options(t) {
         Type::Text | Type::Unit | Type::Response => None,
         Type::Named { h, .. } if h == "Html" || h == "HttpError" => None,
         t => Some((role, t)),
     }
+}
+
+/// The parts of its value (`value`, all of it, or a `Result`'s `ok` and `err`) that a handler which
+/// returns `ret` answers through the program's `impl Respond`, where it has one: the type of that
+/// part, and the type of the program's own that it is, or that an `Option` in an answer holds.
+pub fn answers_own(ret: &Type) -> impl Iterator<Item = (&'static str, &Type, &Type)> {
+    let parts = match ret {
+        Type::Named { h, args: Some(a) } if h == "Result" && a.len() == 2 => [Some(("ok", &a[0], in_options(&a[0]))), Some(("err", &a[1], &a[1]))],
+        t => [Some(("value", t, in_options(t))), None],
+    };
+    parts.into_iter().flatten().filter(|(_, _, own)| matches!(own, Type::Named { h, .. } if !is_builtin_typedef(h)))
+}
+
+/// The dictionary of `Respond` that answers a value of type `t`, where `d` answers what is in the
+/// `Option`s of that. Without one, that is `d` itself.
+pub fn respond_dict(t: &Type, d: Expr) -> Expr {
+    fn around(t: &Type) -> Type {
+        if let Type::Option { a } = t { Type::Option { a: Box::new(around(a)) } } else { Type::Param { i: 0 } }
+    }
+    match t {
+        Type::Option { .. } => Expr::new(ExprKind::Derive { trait_: "Respond".into(), ty: around(t), d: vec![d] }),
+        _ => d,
+    }
+}
+
+/// What the `Option`s around it hold, if there are any.
+pub fn in_options(mut t: &Type) -> &Type {
+    while let Type::Option { a } = t {
+        t = a;
+    }
+    t
 }
 
 /// The definition `h`, with what it says of the others in its cycle by their hashes instead of

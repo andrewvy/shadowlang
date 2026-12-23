@@ -2900,7 +2900,7 @@ mod route_tests {
         use shadow_runtime::http::route_signature_problem as sig;
         assert!(sig("ANY /x", &["Request".into()]).is_none());
         assert!(sig("ANY /x/:id", &["Text".into()]).unwrap().contains("ANY /x/:id answers any method, so its handler takes one Request"));
-        assert!(sig("FALLBACK", &[]).unwrap().contains("takes one Request; this one takes nothing"));
+        assert!(sig("FALLBACK", &[]).unwrap().contains("takes one Request, or typed parameters such as Path<T>; this one takes nothing"));
         assert!(sig("ROUTER", &[]).is_none());
     }
 }
