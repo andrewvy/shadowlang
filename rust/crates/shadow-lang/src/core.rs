@@ -267,6 +267,14 @@ pub fn public_only<'a>(grants: impl IntoIterator<Item = &'a String>, e: &str) ->
     PUBLIC_EFFECTS.contains(&eff_base(e)) && !grants.into_iter().any(|g| g == e)
 }
 
+/// Do these grants already let code do all that one more, `g`, would? As [grant_covers], but one that
+/// names an origin is included by no other: only by its name may a call reach a private address (see
+/// [public_only]).
+pub fn grant_includes<'a>(grants: impl IntoIterator<Item = &'a String> + Clone, g: &str) -> bool {
+    let names_origin = PUBLIC_EFFECTS.contains(&eff_base(g)) && eff_index(g).is_some_and(|x| x != PUBLIC);
+    grants.clone().into_iter().any(|x| x == g) || (!names_origin && grant_covers(grants, g))
+}
+
 /// Does a set of grants allow code whose type says it performs `e`? As [grant_covers], and a bare
 /// prefix effect (`Objects`) is allowed by any of its prefix grants: which keys a call names is
 /// known only when it runs, where the grant is checked again.
