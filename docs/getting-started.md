@@ -1912,7 +1912,7 @@ fn shop.page(): Response / {Events} {
 
 **When the connection is lost.** In a tunnel, or when a proxy starts again, the page stays as it is and the script looks for another connection. The view waits on the server for five minutes and goes on following its topics and timers. When its browser is back, the page shows what changed meanwhile, and what was typed and clicked is sent then, each thing once. After that time, or when it finds a server that was started again or another one, the page starts from `init`; what was typed stays in its fields, and the new view is told. So what must not be lost belongs in a table, and not only in the model.
 
-- Read the time, a random value or a fresh token in `init`, not in the route's function. A view goes on only for a browser that the route gives the same view, so that somebody who signed out meanwhile, or in as somebody else, doesn't get it back. The log says so when a view starts anew for that reason.
+- Read the time, a random value, a fresh token or a row that changes often in `init`, not in the route's function. A view goes on only for a browser that the route gives the same view, with the same values in its functions, so that somebody who signed out meanwhile, or in as somebody else, doesn't get it back. The log says so when a view starts anew for that reason.
 - Give fields that ask for different things different names or labels: that is how the script finds the field that something was typed in.
 - Without a connection, the element around the view has the attribute `live-offline`, for your CSS: `[live-offline] { opacity: 0.6 }`.
 

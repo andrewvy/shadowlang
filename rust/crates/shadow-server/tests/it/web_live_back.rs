@@ -63,9 +63,13 @@ fn pay(_req: Request): Response / {Db<users>} {
   Table.put(users, "ada", User { name: "ada", plan: "paid" });
   Response.text(200, "ok")
 }
+fn out(_req: Request): Response / {Db<users>} {
+  Table.put(users, "ada", User { name: "guest", plan: "free" });
+  Response.text(200, "ok")
+}
 fn echo(_req: Request): Response { Response.socket([], fn(t: Text) => [t]) }
 "#;
-const ROUTES: &[(&str, &str)] = &[("GET /", "page"), ("GET /tell", "tell"), ("GET /pay", "pay"), ("GET /echo", "echo")];
+const ROUTES: &[(&str, &str)] = &[("GET /", "page"), ("GET /tell", "tell"), ("GET /pay", "pay"), ("GET /out", "out"), ("GET /echo", "echo")];
 const GRANTS: &[&str] = &["Db", "Events"];
 const LONG: Duration = Duration::from_secs(10);
 
@@ -271,20 +275,35 @@ async fn somebody_else_gets_a_view_of_their_own() {
     srv.stop().await;
 }
 
+/// A session ends on the server, whether its cookie is gone or not. The route gives any browser the view of a guest then, also
+/// for the request that opened the view.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_view_ends_with_the_session_of_its_reader() {
+    for then in ["ada", "guest"] {
+        let (srv, _dir) = serving(local()).await;
+        let mut b = Browser::open(srv.addr, "ada").await;
+        b.click().await;
+        b.sees("ada free: n=1").await;
+        b.lose().await;
+        get(srv.addr, "/out").await;
+        b.name = then;
+        assert_eq!(b.back(srv.addr).await["t"], "full", "{then}");
+        b.sees("guest free: n=0").await;
+        srv.stop().await;
+    }
+}
+
 /// The route gives the view a row, which is another one now.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_row_that_the_route_read_may_change_meanwhile() {
+async fn a_view_starts_anew_with_what_the_route_reads_now() {
     let (srv, _dir) = serving(local()).await;
     let mut b = Browser::open(srv.addr, "ada").await;
     b.click().await;
     b.sees("n=1").await;
     b.lose().await;
     get(srv.addr, "/pay").await;
-    assert_eq!(b.back(srv.addr).await, json!({ "t": "back", "ack": 1 }));
-    b.click().await;
-    b.sees("ada free: n=2").await;
-    // A page that is opened now starts with the row as it is.
-    Browser::open(srv.addr, "ada").await.sees("ada paid: n=0").await;
+    assert_eq!(b.back(srv.addr).await["t"], "full");
+    b.sees("ada paid: n=0").await;
     srv.stop().await;
 }
 
@@ -298,7 +317,7 @@ async fn a_view_without_a_connection_moves_to_a_new_version() {
         envs.cb.edit("main", &req).await.unwrap();
         let v = envs.cb.ns_hash_of("main").await.unwrap();
         envs.promote("prod", &v, "human:morgan", PromoteOptions::default()).await.unwrap();
-        while get(srv.addr, "/pay").await.headers()["x-shadow-ns"] != short_hash(&v) {
+        while get(srv.addr, "/").await.headers()["x-shadow-ns"] != short_hash(&v) {
             sleep(Duration::from_millis(20)).await;
         }
     };
@@ -311,6 +330,13 @@ async fn a_view_without_a_connection_moves_to_a_new_version() {
     b.sees("ada free: count=1").await;
     b.click().await;
     b.sees("count=2").await;
+
+    // Whoever signed out before a promote doesn't get the view from before with the functions of a guest.
+    b.lose().await;
+    get(srv.addr, "/out").await;
+    promote(APP.replace("n=${m.n}", "number=${m.n}")).await;
+    assert_eq!(b.back(srv.addr).await["t"], "full");
+    b.sees("guest free: number=0").await;
 
     // The next one has no use for the model.
     b.lose().await;

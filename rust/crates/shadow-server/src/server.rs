@@ -1543,7 +1543,13 @@ impl State {
     }
 
     /// Run the route for one request and decide the answer; nothing is written yet.
-    pub(crate) async fn answer(self: &Arc<Self>, req: Req, upgrade: bool) -> Result<Outcome, String> {
+    async fn answer(self: &Arc<Self>, req: Req, upgrade: bool) -> Result<Outcome, String> {
+        self.answer_on(None, req, upgrade).await
+    }
+
+    /// The same on a version that was served before, if one is given. It goes on with the one that is served now where the
+    /// route writes something.
+    pub(crate) async fn answer_on(self: &Arc<Self>, version: Option<Arc<EnvRecord>>, req: Req, upgrade: bool) -> Result<Outcome, String> {
         let arrived = Instant::now();
         let method = req.method.clone();
         // Requests that usually write start the pointer check now, so it is done by their first write.
@@ -1556,7 +1562,7 @@ impl State {
         if self.check.lock().unwrap().is_none() {
             drop(self.read_pointer());
         }
-        let mut pin = match self.current() {
+        let mut pin = match version.map(|rec| Held { etag: String::new(), rec }).or_else(|| self.current()) {
             Some(h) => Some(h),
             None => fresh.get_or_insert_with(|| self.pointer_since(arrived)).clone().await?,
         };
