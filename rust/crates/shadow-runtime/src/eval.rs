@@ -24,9 +24,10 @@ use crate::structural::{attributes_dict, structural_dict};
 use crate::turns::{self, aside};
 use crate::value::*;
 use indexmap::IndexMap;
-use shadow_core::ast::{Def, Expr, ExprKind, HandleClause, Pat, TermDef, Type, TypeDef};
+use shadow_core::ast::{Def, Expr, ExprKind, HandleClause, Pat, TermDef, Type, TypeDef, plain_name};
 use shadow_core::error::ShadowError;
 use shadow_core::hash::short_hash;
+use shadow_core::trace::address;
 use shadow_lang::column::ColumnType;
 use shadow_lang::core::{
     DerivedDict, FieldTypes, PUBLIC, builtin_typedef, calls_origin, direct_deps, effect_of_op, erase_effect_args, flat_bounds, grant_covers,
@@ -250,6 +251,22 @@ pub type R<T> = Result<T, Ctl>;
 
 pub(crate) fn fail<T>(code: &str, msg: impl Into<String>) -> R<T> {
     Err(Ctl::Err(rt_error(code, msg)))
+}
+
+/// An error that came out of a function has left it, for the one that called it.
+#[cold]
+fn left(stop: &mut Ctl) {
+    if let Ctl::Err(e) = stop {
+        e.trace_mut().leave();
+    }
+}
+
+/// An error that came out of `e` was there.
+#[cold]
+fn at(stop: &mut Ctl, e: &Expr, fr: &Frame) {
+    if let (Ctl::Err(err), Some(owner)) = (stop, &fr.owner) {
+        err.trace_mut().at(&fr.comp, owner, address(e));
+    }
 }
 
 /// What a running definition can see besides its locals: its cycle (for cref), its
@@ -1286,10 +1303,13 @@ impl Runtime {
         for a in args {
             env = env.push(a);
         }
-        match self.eval(body, &env, &fr) {
-            Err(Ctl::Early(v)) => Ok(v),
-            r => r,
+        let mut r = self.eval(body, &env, &fr);
+        match &mut r {
+            Err(Ctl::Early(v)) => return Ok(std::mem::take(v)),
+            Err(stop) => left(stop),
+            Ok(_) => {}
         }
+        r
     }
 
     pub(crate) fn call_method(&self, dict: &Value, m: &str, args: Vec<Value>) -> R<Value> {
@@ -2222,7 +2242,7 @@ impl Runtime {
             if self.never_returns(eff, op)? {
                 return Err(Ctl::Raise { id: h.id, op: op.to_string(), args });
             }
-            let name = if is_builtin_typedef(eff) { eff.to_string() } else { short_hash(eff) };
+            let name = self.effect_name(eff);
             return Err(Ctl::Err(rt_error_with(
                 "runtime",
                 format!(
@@ -2232,7 +2252,7 @@ impl Runtime {
             )));
         }
         let Some((node, _)) = found else {
-            let name = if is_builtin_typedef(eff) { eff.to_string() } else { short_hash(eff) };
+            let name = self.effect_name(eff);
             let shown = args.iter().map(show_value).collect::<Vec<_>>().join(", ");
             return Err(Ctl::Err(rt_error_with(
                 "runtime",
@@ -2241,6 +2261,15 @@ impl Runtime {
             )));
         };
         self.run_at(node, op, args)
+    }
+
+    /// What a local effect was called when it was made.
+    fn effect_name(&self, eff: &str) -> String {
+        match self.defs.get(eff).as_deref() {
+            Ok(Def::Type(td)) => plain_name(&td.name).to_string(),
+            _ if is_builtin_typedef(eff) => eff.to_string(),
+            _ => short_hash(eff),
+        }
     }
 
     /// Whether operation `op` of a local effect never returns: it can only end the `handle` it is for.
@@ -2324,7 +2353,11 @@ impl Runtime {
         }
         match self.eval_clause(h, href, &c.body, env) {
             Err(Ctl::Early(v)) => Err(Ctl::Abort { id: h.id, value: v, early: true }),
-            r => r,
+            Err(mut stop) => {
+                left(&mut stop);
+                Err(stop)
+            }
+            ok => ok,
         }
     }
 
@@ -2436,10 +2469,17 @@ impl Runtime {
     pub(crate) fn eval(&self, e: &Expr, env: &Env, fr: &Frame) -> R<Value> {
         // Fuel counts operations of the canonical bytecode (docs/compiling.md): one step per node
         // that is an operation; operands (literals, locals, references, `let` itself) are free.
-        if costs_fuel(&e.k) {
-            self.step()?;
+        if costs_fuel(&e.k)
+            && let Err(mut stop) = self.step()
+        {
+            at(&mut stop, e, fr);
+            return Err(stop);
         }
-        crate::co::with_room(|| self.eval_node(e, env, fr)).unwrap_or_else(too_deep)
+        let mut r = crate::co::with_room(|| self.eval_node(e, env, fr)).unwrap_or_else(too_deep);
+        if let Err(stop) = &mut r {
+            at(stop, e, fr);
+        }
+        r
     }
 
     /// Take one step of fuel, failing when it runs out; between steps, check the deadline and let
@@ -2844,10 +2884,13 @@ pub(crate) fn deeper<T>(f: impl FnOnce() -> R<T>) -> R<T> {
     crate::co::with_room(f).unwrap_or_else(too_deep)
 }
 
+/// What a run fails with when too many calls wait for one more.
+pub const TOO_DEEP: &str = "calls are nested too deeply; one that is the last thing its function does takes no room";
+
 /// What a run fails with when the stack has no room for one more level.
 #[cold]
 pub(crate) fn too_deep<T>() -> R<T> {
-    fail("runtime", "Maximum call stack size exceeded")
+    fail("runtime", TOO_DEEP)
 }
 
 /// The `t` tag of a type, as messages name it.

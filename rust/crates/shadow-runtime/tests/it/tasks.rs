@@ -4,6 +4,7 @@
 
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_runtime::co;
+use shadow_runtime::eval::TOO_DEEP;
 use shadow_runtime::handlers::{FrozenDefs, TestHandler};
 use shadow_runtime::{Defs, EffectHandler, Error, Runtime, RuntimeOptions, Value};
 use shadow_store::MemoryStore;
@@ -472,9 +473,9 @@ fn calls_inside_one_another_come_to_an_end() {
         let _in = tokio.enter();
         assert_eq!(served(&f, "t.inside", vec![Value::Int(500)]).0.unwrap(), "500");
         let (r, _, _) = served(&f, "t.endless", vec![]);
-        assert_eq!(r.unwrap_err(), "runtime: Maximum call stack size exceeded");
+        assert_eq!(r.unwrap_err(), format!("runtime: {TOO_DEEP}"));
         let e = runtime(&f, slow(&f)).call(&f.ns["t.endless"], vec![]).unwrap_err();
-        assert_eq!(e.message(), "Maximum call stack size exceeded");
+        assert_eq!(e.message(), TOO_DEEP);
     };
     // With the stack that a server's evaluation threads have.
     std::thread::Builder::new().stack_size(shadow_core::nested::STACK).spawn(test).unwrap().join().unwrap();

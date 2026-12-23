@@ -3,14 +3,27 @@
 //! fetch suspends only the request that needs it.
 
 use shadow_codebase::Codebase;
+use shadow_codebase::places::Told;
 use shadow_core::ast::Def;
+use shadow_core::trace::Trace;
 use shadow_deploy::env::behind;
 use shadow_deploy::records::Entries;
 use shadow_lang::print::Names;
 use shadow_runtime::co::co_await;
 use shadow_runtime::eval::{Defs, Error};
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+/// How long a run that failed waits for the store to learn where in the code it was.
+const PLACES_WAIT: Duration = Duration::from_secs(2);
+/// Of so many failures it is kept where they were.
+const PLACES_KEPT: usize = 64;
+
+/// The version that failed, and [`Trace::key`].
+type Failure = (String, Vec<(usize, usize, usize)>);
+/// Where that was, with its trace, whose definitions stay in memory with it.
+type Known = (Box<Trace>, Arc<Vec<Told>>);
 
 struct Inner {
     /// The code store, for work that needs no lock on the codebase (`shape_tags`).
@@ -18,6 +31,9 @@ struct Inner {
     /// The codebase is only touched by one fetch at a time; it is never locked while evaluating.
     cb: tokio::sync::Mutex<Codebase>,
     loaded: RwLock<HashMap<String, Arc<Def>>>,
+    /// Where runs failed lately: when every request meets the same error, only the first looks for
+    /// it in the code.
+    failed: Mutex<HashMap<Failure, Known>>,
 }
 
 #[derive(Clone)]
@@ -26,7 +42,7 @@ pub struct ServerDefs(Arc<Inner>);
 impl ServerDefs {
     pub fn new(cb: Codebase) -> ServerDefs {
         let loaded = cb.defs_snapshot();
-        ServerDefs(Arc::new(Inner { store: cb.store.clone(), cb: tokio::sync::Mutex::new(cb), loaded: RwLock::new(loaded) }))
+        ServerDefs(Arc::new(Inner { store: cb.store.clone(), cb: tokio::sync::Mutex::new(cb), loaded: RwLock::new(loaded), failed: Mutex::default() }))
     }
 
     fn take_loaded(&self, cb: &Codebase) {
@@ -92,6 +108,33 @@ impl ServerDefs {
         let d = cb.get_def(h).await.ok()?;
         let handler = behind(&cb, &d).map_or(h, |b| b.handler);
         cb.names(&names).term(handler)
+    }
+
+    /// Where in the code of the version `ns` a run failed with `e`, from there outwards
+    /// ([`Codebase::places`]). Nothing if the store doesn't say in time what is in the version.
+    pub fn places(&self, ns: &str, e: &Error) -> impl Future<Output = Arc<Vec<Told>>> + use<> {
+        let (me, ns, trace) = (self.clone(), ns.to_string(), e.trace.clone());
+        async move {
+            let Some(trace) = trace else { return Arc::default() };
+            let key = (ns, trace.key());
+            if let Some((_, told)) = me.0.failed.lock().unwrap().get(&key) {
+                return told.clone();
+            }
+            let look = async {
+                let mut cb = me.0.cb.lock().await;
+                let names = cb.get_ns(&key.0).await.ok()?;
+                // Without them, a library's code is taken for the app's.
+                let _ = cb.load_pins(&names).await;
+                Some(Arc::new(cb.places(&names, &trace, None)))
+            };
+            let Ok(Some(told)) = tokio::time::timeout(PLACES_WAIT, look).await else { return Arc::default() };
+            let mut failed = me.0.failed.lock().unwrap();
+            if failed.len() >= PLACES_KEPT {
+                failed.clear();
+            }
+            failed.insert(key, (trace, told.clone()));
+            told
+        }
     }
 
     /// What kind of file the asset is whose bytes hash to `sha`, if the loaded code declares one.

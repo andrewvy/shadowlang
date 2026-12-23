@@ -19,7 +19,7 @@
 //! less fuel, so a call whose definition runs out of fuel may finish. Such a call must still
 //! match the corpus, fuel and all, when evaluated as written (`without_jets`).
 //!
-//! What a run that is out of fuel says has been reworded since (`OUT_OF_FUEL`).
+//! Some messages have been reworded since (`REWORDED`).
 
 use serde_json::{Value as J, json};
 use shadow_codebase::Codebase;
@@ -29,7 +29,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 /// The corpus's words, and today's.
-const OUT_OF_FUEL: (&str, &str) = ("ran out of fuel (possible infinite loop)", "ran out of fuel: an endless loop, or too much data for one run");
+const REWORDED: [(&str, &str); 2] = [
+    ("ran out of fuel (possible infinite loop)", "ran out of fuel: an endless loop, or too much data for one run"),
+    ("unhandled effect: #adcaa138ed.next", "unhandled effect: Counter.next"),
+];
 
 fn corpus() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus")
@@ -102,7 +105,8 @@ fn without_update_reads(mut case: J) -> J {
 #[test]
 fn runtime_matches_the_corpus() {
     let recorded = std::fs::read_to_string(corpus().join("runtime.json")).unwrap();
-    let data: J = serde_json::from_str(&recorded.replace(OUT_OF_FUEL.0, OUT_OF_FUEL.1)).unwrap();
+    let recorded = REWORDED.iter().fold(recorded, |all, (then, now)| all.replace(then, now));
+    let data: J = serde_json::from_str(&recorded).unwrap();
     let ns_hash = data["ns"].as_str().unwrap().to_string();
     let fuel = data["fuel"].as_i64().unwrap();
 

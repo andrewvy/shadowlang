@@ -1207,11 +1207,13 @@ impl SqlTables {
                         Value::Text(s) => s.to_string(),
                         other => stringify(&to_json(other)),
                     };
-                    private_err(
+                    let mut failed = private_err(
                         format!("table {name}: migrating the row with key {ks} failed: {}", e.message()),
                         &format!("table {name}: the migration of one of its rows failed"),
                         &[("table", name), ("key", &kt)],
-                    )
+                    );
+                    failed.trace = e.trace;
+                    failed
                 })?;
                 let mut values = vec![encode_key(&to.layout, &k)?];
                 values.extend(encode_row(&self.types, &to.layout, &next)?);

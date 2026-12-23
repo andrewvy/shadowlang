@@ -80,3 +80,21 @@ async fn the_one_called_router_is_the_app() {
     live.edit("fn more(): Int { 1 }").await;
     assert_eq!(promoted(&mut live).await.1, None);
 }
+
+/// What a promote works out of a version can stop with an error, as any code can. It says where.
+#[tokio::test]
+async fn code_that_stops_as_it_is_promoted_says_where() {
+    let mut live = Live::new(&[("ROUTER", "routes"), ("GET /", "home")]).await;
+    let source = r#"
+fn share(all: Int, by: Int): Int { all / by }
+fn wide(by: Int): Asset<Css> / {Derive} { Css.of("main { width: ${share(100, by)}% }") }
+fn page(by: Int): Html { <main><link rel="stylesheet" href={Derived.of(wide, by)} /></main> }
+fn home(): Html { page(0) }
+fn routes(): Router { Router.routes([Route.get("/${share(1, 0)}", home)]) }
+"#;
+    live.edit(source).await;
+    let blocked = live.blocked("live").await;
+    let share = "division by zero, in `share`, line 2: `all / by`, called from";
+    assert_eq!(blocked[0], format!("the router routes could not be evaluated: {share} `routes`, line 2: `share(1, 0)`"));
+    assert!(blocked[1].starts_with("recipe #") && blocked[1].ends_with(&format!(" (wide) failed: {share} `wide`, line 2: `share(100, by)`")), "{blocked:?}");
+}

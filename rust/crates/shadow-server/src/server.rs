@@ -31,6 +31,7 @@ use hyper::body::{Frame, Incoming};
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use shadow_codebase::places::{Told, lines};
 use shadow_codebase::{Codebase, is_store_err};
 use shadow_core::ast::{Def, ExprKind, Type};
 use shadow_core::hash::short_hash;
@@ -412,7 +413,7 @@ impl State {
         let t0 = Instant::now();
         let entries = self.defs.with_named_tables(&ns, &rec.entries).await;
         let (at, to, before, after) = (tables.clone(), ns.clone(), rec.history.clone(), rec.rolled_back.clone());
-        let work = move || entries.and_then(|e| at.prepare(&e, &to, &before, &after)).map_err(|e| (e.message(), told(&e)));
+        let work = move || entries.and_then(|e| at.prepare(&e, &to, &before, &after));
         let mut work = std::pin::pin!(self.aside.get_or_init(|| Pool::new(1)).run(work));
         let r = match tokio::time::timeout(MIGRATION_LONG, &mut work).await {
             Ok(r) => r,
@@ -428,7 +429,7 @@ impl State {
                 r
             }
         };
-        match r.unwrap_or_else(|e| Err((e, None))) {
+        match r.unwrap_or_else(|e| Err(rt_error("runtime", e))) {
             Ok(steps) => {
                 for s in steps.iter().filter(|s| s.action != "kept") {
                     if let Some(says) = &s.says {
@@ -456,7 +457,8 @@ impl State {
                 *self.migration_failed.lock().unwrap() = None;
                 true
             }
-            Err((message, told)) => {
+            Err(e) => {
+                let message = format!("{}{}", e.message(), below(&self.defs.places(&ns, &e).await));
                 self.serve_before(etag, rec).await;
                 let mut f = self.migration_failed.lock().unwrap();
                 if f.as_ref().is_none_or(|f| f.etag != etag || f.message != message) {
@@ -468,7 +470,7 @@ impl State {
                     ));
                 }
                 let again = Instant::now() + MIGRATION_RETRY.max(t0.elapsed() * MIGRATION_REST);
-                *f = Some(MigrationFailed { etag: etag.into(), again, message, told });
+                *f = Some(MigrationFailed { etag: etag.into(), again, message, told: told(&e) });
                 false
             }
         }
@@ -1129,10 +1131,24 @@ pub(crate) fn background_runtime(st: &State, handler: Arc<dyn EffectHandler>, re
         .memory_limit(st.request_memory)
 }
 
-/// The command that shows a route's code to its developer.
-fn view_command(st: &State, ns: &str, hash: &str) -> String {
+/// Where a run failed ([`ServerDefs::places`]), for the log: below what it says of the error.
+pub(crate) fn below(at: &[Told]) -> String {
+    lines(at).iter().map(|l| format!("\n  {l}")).collect()
+}
+
+/// The same for the developer who reads `text` in the browser.
+fn with_places(text: &str, at: &[Told]) -> String {
+    if at.is_empty() { text.into() } else { format!("{text}\n\n{}", lines(at).join("\n")) }
+}
+
+/// The command that shows the developer of the route that `hash` serves the code where it failed,
+/// or else the route's own.
+fn view_command(st: &State, ns: &str, hash: &str, at: &[Told]) -> String {
     if !st.explain {
         return String::new();
+    }
+    if let Some(place) = at.iter().find(|place| place.own) {
+        return format!("shadow view {}", place.def);
     }
     let (defs, ns, h) = (st.defs.clone(), ns.to_string(), hash.to_string());
     let name = co_await(async move { defs.name(&ns, &h).await });
@@ -1142,11 +1158,12 @@ fn view_command(st: &State, ns: &str, hash: &str) -> String {
 fn fail_500(st: &State, ns: &str, m: &Match, e: &Error, base: &[(String, String)]) -> Outcome {
     // The message stays in the server log under an id; clients get the id and no internals.
     let id = error_id();
-    (st.log)(&format!("{} {} failed (error {id}, {}): {}", st.env, m.route, short_hash(&m.hash), e.text));
+    let at = co_await(st.defs.places(ns, e));
+    (st.log)(&format!("{} {} failed (error {id}, {}): {}{}", st.env, m.route, short_hash(&m.hash), e.text, below(&at)));
     let mut hs = base.to_vec();
     hs.push(h("x-shadow-error", id.clone()));
     let own = Own::error(500, &format!("internal error (error {id})"), hs);
-    own.explained(&format!("{} failed", m.route), &e.text, &view_command(st, ns, &m.hash)).into()
+    own.explained(&format!("{} failed", m.route), &with_places(&e.text, &at), &view_command(st, ns, &m.hash, &at)).into()
 }
 
 /// The answer to a request whose run failed: `503 timeout` if it ran out of the time a request
@@ -1157,7 +1174,9 @@ fn failed(st: &State, rt: &Runtime, ns: &str, m: &Match, e: &Error, base: &[(Str
         if let Ok(r) = timed_out(rt, st.request_ms, 0)
             && let Ok(r) = render(&r)
         {
-            (st.log)(&format!("{} {} took longer than {} ms and was stopped (Layer.timeout sets another limit)", st.env, m.route, st.request_ms));
+            let at = co_await(st.defs.places(ns, e));
+            let stopped = format!("{} {} took longer than {} ms and was stopped (Layer.timeout sets another limit)", st.env, m.route, st.request_ms);
+            (st.log)(&format!("{stopped}{}", below(&at)));
             // It says when to try again if it had only read until then.
             let stays = if header(&r.headers, "retry-after").is_some() { "" } else { " What it had changed by then stays changed." };
             let mut headers = base.to_vec();
@@ -1165,18 +1184,20 @@ fn failed(st: &State, rt: &Runtime, ns: &str, m: &Match, e: &Error, base: &[(Str
             let says = Some(format!("This took too long and was stopped.{stays}"));
             let own = Own { says, ..Own::new(r.status, headers, r.body.into()) };
             let title = format!("{} took longer than {} ms", m.route, st.request_ms);
-            return own.explained(&title, "Layer.timeout sets another limit.", &view_command(st, ns, &m.hash)).into();
+            let text = with_places("Layer.timeout sets another limit.", &at);
+            return own.explained(&title, &text, &view_command(st, ns, &m.hash, &at)).into();
         }
     }
     if e.code == BUSY
         && let Ok(r) = not_now(rt, error_code(503), "the app could not write just now, and this request was stopped", 0)
         && let Ok(r) = render(&r)
     {
-        (st.log)(&format!("{} {} could not write and was answered with 503: {}", st.env, m.route, e.text));
+        let at = co_await(st.defs.places(ns, e));
+        (st.log)(&format!("{} {} could not write and was answered with 503: {}{}", st.env, m.route, e.text, below(&at)));
         let stays = if header(&r.headers, "retry-after").is_some() { "Try again in a moment." } else { "What it had changed by then stays changed." };
         let headers = base.iter().cloned().chain(r.headers).collect();
         let own = Own { says: Some(format!("This could not be saved just now. {stays}")), ..Own::new(503, headers, r.body.into()) };
-        return own.explained(&format!("{} could not write", m.route), &e.text, &view_command(st, ns, &m.hash)).into();
+        return own.explained(&format!("{} could not write", m.route), &with_places(&e.text, &at), &view_command(st, ns, &m.hash, &at)).into();
     }
     if let Some(message) = rules::for_client(e)
         && let Ok(answer) = error_to_response(&http_error(409, &message))
@@ -1185,8 +1206,9 @@ fn failed(st: &State, rt: &Runtime, ns: &str, m: &Match, e: &Error, base: &[(Str
         // What was sent doesn't go with what is there, which is for its sender to know.
         let headers = base.iter().cloned().chain(r.headers).collect();
         let own = Own { says: Some(sentence(&message)), ..Own::new(409, headers, r.body.into()) };
-        let text = format!("{}\n\nTo answer this in your own words, make the change inside `db.attempt`.", e.text);
-        return own.explained(&format!("{} was refused", m.route), &text, &view_command(st, ns, &m.hash)).into();
+        let at = if st.explain { co_await(st.defs.places(ns, e)) } else { Arc::default() };
+        let text = format!("{}\n\nTo answer this in your own words, make the change inside `db.attempt`.", with_places(&e.text, &at));
+        return own.explained(&format!("{} was refused", m.route), &text, &view_command(st, ns, &m.hash, &at)).into();
     }
     fail_500(st, ns, m, e, base)
 }
@@ -1319,7 +1341,7 @@ fn evaluate(j: Job) -> EvalOut {
             (_, Some(body)) => EvalOut::Done(Outcome::Body { status: r.status, headers, body }),
             (Some(sha), None) => EvalOut::File { status: r.status, headers, sha },
             (None, None) if says_nothing(r.status, &r.body) => {
-                let run = view_command(&st, &ns, &j.m.hash);
+                let run = view_command(&st, &ns, &j.m.hash, &[]);
                 EvalOut::Done(Own::new(r.status, headers, r.body.into()).explained(&format!("{} answered None", j.m.route), "", &run).into())
             }
             (None, None) => {
@@ -1445,12 +1467,13 @@ impl State {
             }
         }
         let st = self.clone();
+        let ns = rec.ns.clone().unwrap_or_default();
         tokio::spawn(async move {
             let (st2, key) = (st.clone(), d.key.clone());
             let r = st.pool.run(move || background_runtime(&st2, st2.handler.clone(), &rec).realize(&d).map(|_| ())).await;
             let failed = match r {
                 Ok(Ok(())) => None,
-                Ok(Err(e)) => Some(e.text),
+                Ok(Err(e)) => Some(format!("{}{}", e.text, below(&st.defs.places(&ns, &e).await))),
                 Err(e) => Some(e),
             };
             if let Some(why) = failed {
@@ -2086,6 +2109,7 @@ fn serve_body(
     let guard = open_one(st).ok_or_else(|| Box::new(Own::error(503, "too many open streams", vec![])))?;
     let (tx, rx) = mpsc::channel::<Bytes>(16);
     let st2 = st.clone();
+    let ns = rec.ns.clone().unwrap_or_default();
     tokio::spawn(async move {
         let _guard = guard;
         let st3 = st2.clone();
@@ -2110,7 +2134,10 @@ fn serve_body(
         match r {
             Ok(Ok(())) => {}
             Ok(Err(e)) if e.code == shadow_runtime::eval::CLIENT_GONE => {}
-            Ok(Err(e)) => (st2.log)(&format!("{} {route} streamed body failed (error {}): {}", st2.env, error_id(), e.text)),
+            Ok(Err(e)) => {
+                let at = st2.defs.places(&ns, &e).await;
+                (st2.log)(&format!("{} {route} streamed body failed (error {}): {}{}", st2.env, error_id(), e.text, below(&at)));
+            }
             Err(e) => (st2.log)(&format!("{} {route} streamed body failed: {e}", st2.env)),
         }
     });
@@ -2257,7 +2284,8 @@ async fn socket_step(
         }
         Ok(Err(e)) => {
             let id = error_id();
-            (st.log)(&format!("{} {route} socket {what} failed (error {id}): {}", st.env, e.text));
+            let at = st.defs.places(rec.ns.as_deref().unwrap_or_default(), &e).await;
+            (st.log)(&format!("{} {route} socket {what} failed (error {id}): {}{}", st.env, e.text, below(&at)));
             let _ = out.send(close_msg(1011, &format!("internal error (error {id})")));
             false
         }
@@ -2334,6 +2362,13 @@ struct ServerIo {
     out: std::cell::RefCell<Vec<String>>,
 }
 
+impl ServerIo {
+    /// Where a run failed, for the log.
+    fn at(&self, e: &Error) -> String {
+        below(&co_await(self.st.defs.places(self.rec.ns.as_deref().unwrap_or_default(), e)))
+    }
+}
+
 impl LiveIo for ServerIo {
     fn apply(&self, f: &Value, args: Vec<Value>) -> Result<Value, Error> {
         runtime(&self.st, self.st.handler.clone(), &self.rec).call_value(f, args)
@@ -2346,11 +2381,11 @@ impl LiveIo for ServerIo {
             return sentence(&message);
         }
         if e.code == BUSY {
-            (self.st.log)(&format!("{} {} live {wher} could not write: {}", self.st.env, self.route, e.text));
+            (self.st.log)(&format!("{} {} live {wher} could not write: {}{}", self.st.env, self.route, e.text, self.at(e)));
             return "This could not be saved just now. Try again in a moment.".into();
         }
         let id = error_id();
-        (self.st.log)(&format!("{} {} live {wher} failed (error {id}): {}", self.st.env, self.route, e.text));
+        (self.st.log)(&format!("{} {} live {wher} failed (error {id}): {}{}", self.st.env, self.route, e.text, self.at(e)));
         format!("something went wrong (error {id})")
     }
     fn form(&self, fields: serde_json::Map<String, serde_json::Value>, dict: &Value) -> Result<Result<Value, String>, Error> {

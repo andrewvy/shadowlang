@@ -120,14 +120,14 @@ async fn its_developer_reads_on_the_page_what_went_wrong() {
     let at = |path: &str| format!("http://{}{path}", srv.addr);
     let page = [("accept", BROWSER)];
 
-    // The function's name is that of the route's own code, also behind a guard.
-    for (path, route, name) in [("/tenth/0", "/tenth/:n", "app.tenth"), ("/mine", "/mine", "app.mine")] {
+    for (path, route, call) in [("/tenth/0", "/tenth/:n", "`app.tenth`, line 2: `app.divide(n)`"), ("/mine", "/mine", "`app.mine`, line 2: `app.divide(0)`")] {
         let (_, _, body) = ask(&at(path), M::GET, &page, "x").await;
-        let why = format!("<section><h2>GET {route} failed</h2><pre>division by zero</pre><pre>shadow view {name}</pre></section>");
-        assert!(body.contains(&why), "{body}");
+        let why = format!("<pre>division by zero\n\nin `app.divide`, line 2: `10 / n`\ncalled from {call}</pre><pre>shadow view app.divide</pre>");
+        assert!(body.contains(&format!("<section><h2>GET {route} failed</h2>{why}</section>")), "{body}");
     }
     let (_, _, body) = ask(&at("/tenth/x"), M::GET, &page, "x").await;
     assert!(body.contains("<section><h2>n must be a whole number</h2></section>"), "{body}");
+    // The function's name is that of the route's own code, also behind a guard.
     for (path, route, name) in [("/notes/b", "/notes/:id", "app.find"), ("/kept/b", "/kept/:id", "app.kept")] {
         let (_, _, body) = ask(&at(path), M::GET, &page, "x").await;
         assert!(body.contains(&format!("<section><h2>GET {route} answered None</h2><pre>shadow view {name}</pre></section>")), "{body}");
@@ -154,7 +154,8 @@ async fn a_page_that_took_too_long_says_whether_anything_changed() {
     let (status, _, body) = ask(&at, M::GET, &page, "x").await;
     assert_eq!(status, 503);
     assert!(body.contains("<h1>Not available right now</h1><p>This took too long and was stopped.</p>"), "{body}");
-    assert!(body.contains("<h2>GET /slow took longer than 20 ms</h2><pre>Layer.timeout sets another limit.</pre><pre>shadow view app.slow</pre>"), "{body}");
+    assert!(body.contains("<h2>GET /slow took longer than 20 ms</h2><pre>Layer.timeout sets another limit.\n\nin `app.reads`, line "), "{body}");
+    assert!(body.contains("\ncalled from `app.slow`, line 2: `app.reads(100000, 0)`</pre><pre>shadow view app.reads</pre>"), "{body}");
     let (_, _, body) = ask(&at, M::POST, &page, "x").await;
     assert!(body.contains("<p>This took too long and was stopped. What it had changed by then stays changed.</p>"), "{body}");
     srv.stop().await;

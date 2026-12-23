@@ -12,6 +12,7 @@ pub mod hash;
 pub mod nested;
 pub mod strip;
 pub mod text;
+pub mod trace;
 pub mod verify;
 pub mod version;
 

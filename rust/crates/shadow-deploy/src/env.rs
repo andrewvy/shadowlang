@@ -30,7 +30,7 @@ use async_trait::async_trait;
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Map, Value, json};
 use shadow_codebase::rehash::Rehash;
-use shadow_codebase::{Codebase, EnvBase, Held, NsMap, TableNames, grant_form, readable};
+use shadow_codebase::{Codebase, EnvBase, Held, NsMap, TableNames, grant_form, places, readable};
 use shadow_core::ast::{Def, Expr, ExprKind, Label, LibDef, Param, TermDef, Type, plain_name};
 use shadow_core::error::{DiagParts, Help, ShadowError};
 use shadow_core::hash::is_hash_like;
@@ -1210,11 +1210,10 @@ impl Environments {
         }
         let defs = FrozenDefs::of(&self.cb);
         let h2 = h.clone();
-        let run = in_turn(move || routes_by(defs, &h2).map_err(|e| e.message()));
-        let flat = match run.await {
+        let flat = match in_turn(move || routes_by(defs, &h2)).await {
             Ok(Ok(f)) => f,
-            Ok(Err(m)) => {
-                blocked.push(format!("the router {name} could not be evaluated: {m}"));
+            Ok(Err(e)) => {
+                blocked.push(format!("the router {name} could not be evaluated: {}", self.stopped(ns, &e)));
                 return Ok(vec![]);
             }
             Err(e) => {
@@ -1771,7 +1770,7 @@ impl Environments {
             false => self.run_tests(&ns).await?,
         };
         // Static recipes: made here, before the swap, so no visitor waits for one.
-        let (outputs, recipe_problems) = self.static_outputs(&roots, &cur).await?;
+        let (outputs, recipe_problems) = self.static_outputs(&ns, &roots, &cur).await?;
         // What runs a recipe knows code by its hash.
         let named = |word: &str| match ns.iter().find(|(_, h)| h.as_str() == word) {
             Some((name, _)) => name.to_string(),
@@ -2220,10 +2219,15 @@ impl Environments {
         Ok(linked)
     }
 
+    /// What an error of code in `ns` says, and where in the code that was.
+    fn stopped(&self, ns: &NsMap, e: &crate::Error) -> String {
+        places::behind(&e.text, &e.trace.as_ref().map(|t| self.cb.places(ns, t, None)).unwrap_or_default())
+    }
+
     /// The outputs of the recipes that a version always links ([Self::recipes]), made now on this
     /// machine or taken from the version served now. Their files are kept by hash under
-    /// `cache/outputs/`. One that fails blocks the promote.
-    async fn static_outputs(&mut self, roots: &[String], cur: &EnvRecord) -> Result<(Vec<Value>, Vec<String>)> {
+    /// `cache/outputs/`. One that fails blocks the promote, and is said by the names in `ns`.
+    async fn static_outputs(&mut self, ns: &NsMap, roots: &[String], cur: &EnvRecord) -> Result<(Vec<Value>, Vec<String>)> {
         let recipes = self.recipes(roots).await?;
         if recipes.is_empty() {
             return Ok((vec![], vec![]));
@@ -2245,7 +2249,10 @@ impl Environments {
             match made.await.map_err(|e| err("internal", e))? {
                 Ok(v) => outputs.push(json!({ "key": d.hex(), "value": v })),
                 Err(e) if d.work == shadow_runtime::island::WORK => problems.push(format!("an island: {}", e.text)),
-                Err(e) => problems.push(format!("recipe {} ({}) failed: {}", short_hash(&d.key), short_hash(&d.work), e.text)),
+                Err(e) => {
+                    let work = self.cb.naming(ns).name("", &d.work, 0).map_or_else(|| short_hash(&d.work), str::to_string);
+                    problems.push(format!("recipe {} ({work}) failed: {}", short_hash(&d.key), self.stopped(ns, &e)));
+                }
             }
         }
         Ok((outputs, problems))
@@ -2681,7 +2688,8 @@ impl Environments {
         // The version comes back with its static outputs: kept ones are reused, collected ones made again.
         let after: Vec<String> = entries.values().cloned().collect();
         self.cb.preload(after.iter()).await?;
-        let (outputs, recipe_problems) = self.static_outputs(&after, &cur).await?;
+        let names = self.cb.get_ns(&target).await?;
+        let (outputs, recipe_problems) = self.static_outputs(&names, &after, &cur).await?;
         evidence.blocked.extend(recipe_problems);
         if !outputs.is_empty() {
             evidence.outputs = Some(outputs);

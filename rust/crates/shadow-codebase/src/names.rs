@@ -26,10 +26,11 @@ use shadow_core::hash::{is_hash_like, utf16_cmp};
 use shadow_core::short_hash;
 use shadow_lang::attributes::{impl_name, of_impl};
 use shadow_lang::core::{direct_deps, library_table, map_expr, origin_eff, rules_in, rules_term, table_eff, table_library, typedef_name};
-use shadow_lang::print::{Names, print_def, print_head, print_type_with, shorten, values_of};
+use shadow_lang::print::{Names, print_def, print_def_at, print_head, print_type_with, shorten, values_of};
 use shadow_lang::resolve::{NameCtx, type_named};
 use shadow_lang::surface::Import;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 /// What a definition calls one hash it refers to.
@@ -639,6 +640,13 @@ impl Codebase {
     pub fn print(&self, naming: &Naming, name: &str, hash: &str, imports: &[Import]) -> Option<String> {
         let of = Codebase::reads_as(naming, name, hash);
         Some(print_def(name, &self.named_def(naming, name, hash)?, hash, &naming.imported(self, of, imports)))
+    }
+
+    /// [`Codebase::print`], and where in the text the expression is that `path` leads to
+    /// (`print_def_at`).
+    pub(crate) fn print_at(&self, naming: &Naming, name: &str, hash: &str, path: &[usize]) -> Option<(String, Option<Range<usize>>)> {
+        let of = Codebase::reads_as(naming, name, hash);
+        Some(print_def_at(name, &self.named_def(naming, name, hash)?, hash, &naming.imported(self, of, &[]), path))
     }
 
     /// [`Codebase::print`] for someone who may save the text again: a type has its attributes in

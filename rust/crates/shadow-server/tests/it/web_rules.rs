@@ -78,7 +78,9 @@ async fn its_developer_reads_which_table_and_how_to_answer() {
     send(&srv, M::POST, "/people/1", "a@b.c", true).await;
     let (_, body) = send(&srv, M::POST, "/people/2", "a@b.c", true).await;
     let why = "<section><h2>POST /people/:k was refused</h2><pre>the table people already has a row with the same `email`\n\n\
-               To answer this in your own words, make the change inside `db.attempt`.</pre><pre>shadow view add</pre></section>";
+               in `put`, line 2: `Table.put(people, k, Person { email, home: Home { city: city } })`\n\
+               called from `add`, line 2: `put(k, email, &quot;city of ${k}&quot;)`\n\n\
+               To answer this in your own words, make the change inside `db.attempt`.</pre><pre>shadow view put</pre></section>";
     assert!(body.contains(why), "{body}");
     srv.stop().await;
 }
