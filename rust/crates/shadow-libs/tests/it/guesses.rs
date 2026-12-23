@@ -6,7 +6,7 @@ use crate::common::{Loaded, load};
 use serde_json::{Value, json};
 use shadow_codebase::fix::FixOptions;
 use shadow_codebase::{Codebase, EditRequest};
-use shadow_lang::core::{function_names, is_builtin_type, is_builtin_typedef};
+use shadow_lang::core::{function_names, is_builtin_type, typedef_key};
 use shadow_lang::diagnostics::to_diag;
 use shadow_lang::foreign::names::{FUNCTIONS, Here, MODULES, TYPES};
 use shadow_lang::lint::{Level, LintConfig};
@@ -424,7 +424,7 @@ async fn a_type_from_elsewhere_is_known() {
 async fn the_tables_of_other_names_fit_the_names_here() {
     let Loaded { cb, ns: names } = load(&[]).await;
     let is_std_type = |n: &str| names.get(&format!("std.{n}")).is_some_and(|h| cb.is_type_hash(h));
-    let is_type = |n: &str| n == "Never" || is_builtin_type(n) || is_builtin_typedef(n) || is_std_type(n);
+    let is_type = |n: &str| n == "Never" || is_builtin_type(n) || typedef_key(n).is_some() || is_std_type(n);
     let ours = names.keys().map(|n| n.strip_prefix("std.").unwrap_or(n).to_string()).filter(|n| !is_type(n));
     let functions: BTreeSet<String> = ours.chain(function_names().chain(["Ok", "Err", "Some", "Fail.fail", "Order.compare"]).map(String::from)).collect();
     let is_module = |n: &str| functions.iter().any(|f| f.strip_prefix(n).is_some_and(|rest| rest.starts_with('.')));
