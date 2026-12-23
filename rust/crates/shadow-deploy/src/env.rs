@@ -34,7 +34,7 @@ use shadow_core::error::{DiagParts, Help, ShadowError};
 use shadow_core::hash::is_hash_like;
 use shadow_core::{canonical, nested, short_hash};
 use shadow_lang::core::{
-    answers_json, eff_base, eff_index, eff_param, eff_param_index, effect_info, grant_covers, granted_effects, is_eff_param, is_local_eff, msg_only_param,
+    answers_json, eff_base, eff_index, eff_param, eff_param_index, effect_info, grant_includes, granted_effects, is_eff_param, is_local_eff, msg_only_param,
     normalize_origin, origin_eff, plain_encode, subst_params,
 };
 use shadow_lang::diagnostics::close_matches;
@@ -227,7 +227,7 @@ fn with_grants(rec: &EnvRecord, more: &[String]) -> Result<EnvConfig> {
     let mut config = rec.config.clone();
     for g in more {
         check_grant(g)?;
-        if !grant_covers(&config.grants, g) {
+        if !grant_includes(&config.grants, g) {
             config.grants.push(g.clone());
         }
     }
@@ -2881,7 +2881,14 @@ impl Environments {
         let let_do = had.iter().flatten().map(Approval::grants).chain(rule.adopt.iter().map(|a| a.grants.clone()));
         let lacks = |grants: &[String]| -> Vec<String> { next.entries.values().flat_map(|h| not_granted(grants, &self.effects_of(h))).collect() };
         for may in let_do {
-            let config = EnvConfig { grants: now.iter().filter(|g| may.contains(g)).cloned().collect(), ..next.config.clone() };
+            // What both let it do.
+            let mut grants: Vec<String> = now.iter().filter(|g| grant_includes(&may, g)).cloned().collect();
+            for g in may.iter().filter(|g| grant_includes(now, g)) {
+                if !grant_includes(&grants, g) {
+                    grants.push(g.clone());
+                }
+            }
+            let config = EnvConfig { grants, ..next.config.clone() };
             let served = Served { env: &cur.env, ns: next.ns.as_deref(), entries: &next.entries, config: &config };
             let vouched_for = approved_before(trust, rule, &served, had.as_deref()) || adopted(rule, served.ns, served.entries, &config);
             // A version that would stop working without a grant it has now is for people to look at.
@@ -3392,7 +3399,7 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
         })
     }
     let same_served = next.ns == old.ns.as_deref() && same_json(next.entries, &old.entries);
-    let narrower = next.config.grants.iter().all(|g| grant_covers(&old.config.grants, g));
+    let narrower = next.config.grants.iter().all(|g| grant_includes(&old.config.grants, g));
     let same_policy = same_json(&next.config.policy, &old.config.policy);
     // Secrets, the key they are sealed to, and settings: a change to any of them changes what
     // the code does or where a key may go as surely as a code change, so it needs humans.
@@ -3423,7 +3430,7 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
         }
     }
     // So does newly granting one: the grant is the permission the code will use.
-    if next.config.grants.iter().any(|g| !grant_covers(&old.config.grants, g) && effect_info(g).is_some_and(|i| !i.reversible)) {
+    if next.config.grants.iter().any(|g| !grant_includes(&old.config.grants, g) && effect_info(g).is_some_and(|i| !i.reversible)) {
         irreversible = true;
     }
     let min = if irreversible { rule.min.max(rule.irreversible_min.unwrap_or(2).min(humans)) } else { rule.min };
@@ -3453,7 +3460,7 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
         );
     }
     if !narrower {
-        let w: Vec<&String> = next.config.grants.iter().filter(|g| !grant_covers(&old.config.grants, g)).collect();
+        let w: Vec<&String> = next.config.grants.iter().filter(|g| !grant_includes(&old.config.grants, g)).collect();
         reasons.push(format!("grants widen: +{}", w.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", +")));
     }
     if !same_policy {

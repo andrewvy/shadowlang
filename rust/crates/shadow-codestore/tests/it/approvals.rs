@@ -19,6 +19,10 @@ use std::sync::Arc;
 const ONE: &str = r#"fn app.home(): Text { "one" }"#;
 const LOGS: &str = r#"fn app.home(): Text / {Log} { Log.info("two"); "two" }"#;
 const OTHER: &str = r#"fn app.home(): Text { "other" }"#;
+const READS: &str = r#"
+origin Api = "https://api.example.com"
+fn app.home(): Text / {Http<Api>} { match Http.read(Api, Request.get("/")) { Ok(_) => "there", Err(_) => "gone" } }
+"#;
 
 struct World {
     svc: Served,
@@ -77,6 +81,19 @@ impl World {
             approve(&self.svc, &self.agent, &mut self.morgan, &id).await;
             self.envs.promote("prod", ns, "agent:claude", opts).await.unwrap();
         }
+    }
+
+    /// The agent sets what `prod` may do.
+    async fn grant(&mut self, grants: &[&str]) -> Result<EnvRecord, shadow_deploy::Error> {
+        let grants = grants.iter().map(|g| g.to_string()).collect();
+        self.envs.configure("prod", None, Some(grants), None, "agent:claude", None).await
+    }
+
+    /// The same, approved by morgan.
+    async fn grant_with_approval(&mut self, grants: &[&str]) {
+        let (id, _) = pending(self.grant(grants).await);
+        approve(&self.svc, &self.agent, &mut self.morgan, &id).await;
+        self.envs.finish("prod", &id, "agent:claude", None).await.unwrap();
     }
 
     /// What `prod` serves, by the store alone.
@@ -177,4 +194,65 @@ async fn a_version_that_only_says_it_was_approved_needs_people_to_come_back() {
         assert_eq!(w.served().await.ns.as_ref(), Some(&one), "{approve}");
         w.svc.close().await;
     }
+}
+
+/// `Http` and `Http<public>` reach public addresses alone. One that names an origin lets calls go there wherever it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn people_are_asked_before_a_grant_names_an_origin() {
+    const INSIDE: &str = "Http<http://10.0.0.5>";
+    for (approve, had) in [("always", "Http<public>"), ("widening", "Http<public>"), ("widening", "Http")] {
+        let mut w = world().await;
+        w.rule(approve).await;
+        let one = w.save(ONE).await;
+        w.promote(&one, &[had]).await;
+        let (_, said) = pending(w.grant(&[had, INSIDE]).await);
+        assert!(said.contains(&format!("grants widen: +{INSIDE}")), "{said}");
+        let two = w.save(OTHER).await;
+        let opts = PromoteOptions { grant: vec![INSIDE.into()], ..Default::default() };
+        let (_, said) = pending(w.envs.promote("prod", &two, "agent:claude", opts).await);
+        assert!(said.contains(&format!("grants widen: +{INSIDE}")), "{said}");
+        assert_eq!(w.served().await.config.grants, [had], "{approve}");
+        w.svc.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn servers_read_what_goes_on_with_smaller_grants() {
+    let mut w = world().await;
+    w.rule("always").await;
+    let one = w.save(ONE).await;
+    w.promote(&one, &["Objects", "Http"]).await;
+    let two = w.save(OTHER).await;
+    w.promote(&two, &[]).await;
+    // Less than what people approved asks nobody, and servers take it.
+    const LESS: [&str; 2] = ["Objects<pictures/>", "Http<public>"];
+    w.grant(&LESS).await.unwrap();
+    assert_eq!(w.served().await.config.grants, LESS);
+    w.envs.rollback("prod", None, "agent:claude", None).await.unwrap();
+    let back = w.served().await;
+    assert_eq!((back.ns, back.config.grants), (Some(one), LESS.map(String::from).to_vec()));
+    // Nor does it where they made it strict with more.
+    w.rule("always").await;
+    w.grant(&LESS[..1]).await.unwrap();
+    assert_eq!(w.served().await.config.grants, LESS[..1]);
+    w.svc.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_version_does_not_come_back_without_what_it_needs() {
+    const API: &str = "Http<https://api.example.com>";
+    let mut w = world().await;
+    w.rule("always").await;
+    let one = w.save(READS).await;
+    w.promote(&one, &["Http"]).await;
+    let two = w.save(OTHER).await;
+    w.promote(&two, &[]).await;
+    w.grant_with_approval(&[API]).await;
+    // People let the first one do that with another grant, so they are asked about this one.
+    let (id, _) = pending(w.envs.rollback("prod", None, "agent:claude", None).await);
+    approve(&w.svc, &w.agent, &mut w.morgan, &id).await;
+    w.envs.rollback("prod", None, "agent:claude", None).await.unwrap();
+    let back = w.served().await;
+    assert_eq!((back.ns, back.config.grants), (Some(one), vec![API.to_string()]));
+    w.svc.close().await;
 }

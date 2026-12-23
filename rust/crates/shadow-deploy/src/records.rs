@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use shadow_core::ast::Label;
 use shadow_core::version::is_meant;
 use shadow_core::{canonical, hash_of, short_hash};
-use shadow_lang::core::grant_covers;
+use shadow_lang::core::grant_includes;
 
 pub const NS_RECORD: &str = "shadowlang-env";
 
@@ -326,7 +326,7 @@ pub fn approvals_cover(trust: &Trust, rule: &EnvRule, rec: &Served, approvals: O
             continue;
         }
         let pg = a.grants();
-        let missing: Vec<&String> = want.grants.iter().filter(|g| !pg.contains(g)).collect();
+        let missing: Vec<&String> = want.grants.iter().filter(|g| !grant_includes(&pg, g)).collect();
         if !missing.is_empty() {
             problems.push(format!(
                 "approval by {} did not cover grants {{{}}}",
@@ -504,7 +504,7 @@ pub struct GrantChange {
 
 impl GrantChange {
     pub fn between(before: &[String], after: &[String]) -> GrantChange {
-        let added = after.iter().filter(|g| !grant_covers(before, g)).cloned().collect();
+        let added = after.iter().filter(|g| !grant_includes(before, g)).cloned().collect();
         let removed = before.iter().filter(|g| !after.contains(g)).cloned().collect();
         GrantChange { before: before.to_vec(), after: after.to_vec(), added, removed }
     }
@@ -966,7 +966,7 @@ pub fn adoption_of(rec: &EnvRecord) -> Option<Adopt> {
 pub fn adopted(rule: &EnvRule, ns: Option<&str>, entries: &Entries, config: &EnvConfig) -> bool {
     let Some(a) = &rule.adopt else { return false };
     let same_config = a.config.as_ref().map_or(config.extra.is_empty(), |h| config_extra_hash_is(h, &config.extra));
-    ns == Some(a.ns.as_str()) && entries_hash_is(&a.entries, entries) && config.grants.iter().all(|g| a.grants.contains(g)) && same_config
+    ns == Some(a.ns.as_str()) && entries_hash_is(&a.entries, entries) && config.grants.iter().all(|g| grant_includes(&a.grants, g)) && same_config
 }
 
 /// Err unless people approved what this strict environment serves, or vouched for it when they made
