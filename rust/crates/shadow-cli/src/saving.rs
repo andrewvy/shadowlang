@@ -265,9 +265,12 @@ async fn is_name(ws: &mut Workspace, name: &str, branch: &str) -> R<bool> {
     Ok(ws.envs.cb.get_ns(&ns).await?.contains_key(name))
 }
 
-/// The `.shd` files in the folder of a project, but not those of another project inside it.
+/// The `.shd` files in the folder of a project, but not those of another project or repository
+/// inside it: what isn't written here is neither saved nor changed, unless a command names it.
 pub fn sources(project: &Path) -> Vec<PathBuf> {
     let (mut folders, mut found) = (VecDeque::from([project.to_path_buf()]), vec![]);
+    // The `.git` of a submodule is a file.
+    let is_others = |folder: &Path| folder.join(".shadow").is_dir() || folder.join(".git").exists();
     for _ in 0..LOOKED_INTO {
         let Some(folder) = folders.pop_front() else { break };
         for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
@@ -275,7 +278,7 @@ pub fn sources(project: &Path) -> Vec<PathBuf> {
             let is_folder = entry.file_type().is_ok_and(|t| t.is_dir());
             if name.starts_with('.') {
                 continue;
-            } else if is_folder && name != "node_modules" && name != "target" && !path.join(".shadow").is_dir() {
+            } else if is_folder && name != "node_modules" && name != "target" && !is_others(&path) {
                 folders.push_back(path);
             } else if !is_folder && name.ends_with(".shd") && found.len() < LOOKED_AT {
                 found.push(path);

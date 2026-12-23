@@ -38,6 +38,9 @@ pub struct HttpStore {
 
 type Says = Box<dyn Fn() -> Option<String> + Send + Sync>;
 
+/// How long it may take until a Hub takes a call.
+const CONNECTS: Duration = Duration::from_secs(10);
+
 /// The header a server says what it serves in, whenever it reads its environment's record: JSON
 /// with the `host` it runs on, the version (`ns`) and the number (`seq`) of the record that has it,
 /// `at` which address, whether its rows are `shared` with other servers, the `newest` record it has
@@ -59,6 +62,37 @@ fn error_message(text: &str) -> String {
         .ok()
         .and_then(|j| j.pointer("/error/message").and_then(Value::as_str).map(str::to_string))
         .unwrap_or_else(|| begins(text).to_string())
+}
+
+/// The host of an address, as a person knows it: `hub.example.com`, `localhost:8080`.
+pub fn host_of(url: &str) -> String {
+    let at = url::Url::parse(url).ok().and_then(|u| Some((u.host_str()?.to_string(), u.port())));
+    match at {
+        Some((host, Some(port))) => format!("{host}:{port}"),
+        Some((host, None)) => host,
+        None => url.into(),
+    }
+}
+
+/// Why a call to `url` got no answer, for the person who waits for it.
+pub fn no_answer(url: &str, e: &reqwest::Error) -> String {
+    let mut why: &(dyn std::error::Error + 'static) = e;
+    let mut unknown = false;
+    while let Some(next) = why.source() {
+        why = next;
+        unknown |= why.to_string().starts_with("dns error");
+    }
+    let refused = why.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused);
+    let why = if e.is_timeout() {
+        "it took too long to answer".into()
+    } else if unknown {
+        "this computer is offline, or there is no such address".into()
+    } else if refused {
+        "nothing answers there".into()
+    } else {
+        why.to_string()
+    };
+    format!("can't reach {}: {why}", host_of(url))
 }
 
 /// What a Hub said when it refused an environment change: its error code, message and detail.
@@ -90,6 +124,12 @@ impl Answer {
 
     fn retry_after(&self) -> Option<f64> {
         self.header("retry-after").and_then(|v| v.parse().ok())
+    }
+
+    /// Whether a Hub wrote it, and not what stands before one that is away or starts again.
+    fn is_a_hubs(&self) -> bool {
+        let said = self.body.as_ref().ok().and_then(|b| serde_json::from_slice::<Value>(b).ok());
+        said.is_some_and(|j| j.get("error").is_some())
     }
 
     /// The object that a read got.
@@ -133,7 +173,7 @@ impl HttpStore {
         if u.scheme() != "http" && u.scheme() != "https" {
             return Err(StoreError::Config(format!("not a store address: {url}")));
         }
-        let client = reqwest::Client::builder().build().map_err(|e| StoreError::Config(e.to_string()))?;
+        let client = reqwest::Client::builder().connect_timeout(CONNECTS).build().map_err(|e| StoreError::Config(e.to_string()))?;
         Ok(HttpStore {
             url: url.trim_end_matches('/').to_string(),
             token,
@@ -180,7 +220,7 @@ impl HttpStore {
                         attempt += 1;
                         continue;
                     }
-                    return Err(StoreError::Store(format!("{method} {path}: {e}")));
+                    return Err(StoreError::Store(no_answer(&self.url, &e)));
                 }
             };
             let (status, headers) = (r.status().as_u16(), r.headers().clone());
@@ -220,6 +260,9 @@ impl HttpStore {
             && m.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
         {
             *self.machine.lock().unwrap() = Some(m.to_string());
+        }
+        if matches!(r.status, 502..=504) && !r.is_a_hubs() {
+            return Err(StoreError::Store(format!("{} isn't up right now (HTTP {}), try again in a moment", host_of(&self.url), r.status)));
         }
         if r.status == 401 || r.status == 403 {
             let refused = if r.status == 401 { StoreError::Auth } else { StoreError::Guard };

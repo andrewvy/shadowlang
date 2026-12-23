@@ -692,8 +692,8 @@
    "S0610",
    {
     "title": "store unreachable",
-    "text": "The remote store did not answer as expected. `SHADOW_STORE` (or `store` in .shadow/config.json) names it and `SHADOW_STORE_TOKEN` (or .shadow/store-token) holds the token.",
-    "next": "check the URL, the token and that `shadow hub serve` is running"
+    "text": "The place where this project's code is kept didn't answer as expected. For a project on a Hub, the message says which Hub that is and why it didn't answer. What you wrote in your files stays as it is, and servers go on with the version that they have.\n\n`SHADOW_STORE` (or `store` in .shadow/config.json) names the address and `SHADOW_STORE_TOKEN` (or .shadow/store-token) holds the token.",
+    "next": "check that you are online, and that the address is right"
    }
   ],
   [

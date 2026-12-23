@@ -11,7 +11,7 @@
 //! As root on a machine that runs systemd it becomes a service. Anywhere else it serves until it is
 //! stopped. The same line again starts what is there already, so a container can have it as its command.
 
-use crate::hubaccount::{client, dim, green, host_of, post_json, red, server_name};
+use crate::hubaccount::{client, dim, green, post_json, red, server_name};
 use crate::term::version;
 use crate::workspace::{R, env_var, err, err_help, read_config, write_config};
 use crate::{Args, DB_DRIVERS, FIRST_PORT, db_url, env_key_path, flags, open_db_url, port_flag, typed, write_private};
@@ -20,7 +20,7 @@ use shadow_core::hash::sha256_hex;
 use shadow_deploy::secrets::key_opens;
 use shadow_runtime::netguard::is_public;
 use shadow_server::{HEALTH_PATH, tells};
-use shadow_store::http::{HttpStore, encode_component};
+use shadow_store::http::{HttpStore, encode_component, no_answer};
 use std::net::{IpAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -189,8 +189,7 @@ async fn enter(a: &Args, hub: &str, token: &str, id: &str, base: &Path) -> R<Ser
     // Another machine of the same name gets a second one. This one is known by the tokens it has.
     let had: Vec<String> = Server::all(base).iter().flat_map(|s| s.tokens(true)).map(|t| sha256_hex(&t)).collect();
     let asks = json!({ "token": token, "name": server_name(a.flag("name")), "had": had });
-    let (status, j) =
-        post_json(&client()?, &format!("{hub}/v1/hub/join"), asks).await.map_err(|e| err("unavailable", format!("can't reach {}: {e}", host_of(hub))))?;
+    let (status, j) = post_json(&client()?, &format!("{hub}/v1/hub/join"), asks).await.map_err(|e| err("unavailable", no_answer(hub, &e)))?;
     if !(200..300).contains(&status) {
         return Err(err("auth", j.pointer("/error/message").and_then(Value::as_str).unwrap_or("the Hub refused this join token")));
     }
