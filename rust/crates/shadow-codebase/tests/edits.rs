@@ -533,6 +533,18 @@ fn with_bare_markup(mut want: Value) -> Value {
     want
 }
 
+/// The corpus prints a function's parameters, a call and a condition on one line however long they
+/// are, and an `if` always on several. Where the lines break is left out here, with the commas at the
+/// end of a list on lines of its own. `reads_back.rs` in shadow-lang checks what they mean.
+fn without_layout(mut v: Value) -> Value {
+    let bare = |code: &str| code.split_whitespace().collect::<String>().replace(",)", ")").replace(",]", "]").replace(",}", "}");
+    for (_, code) in v.get_mut("printed").and_then(Value::as_object_mut).into_iter().flatten() {
+        let printed = bare(code.as_str().unwrap());
+        *code = SAYS_SO.iter().fold(printed, |s, (old, new)| s.replace(&bare(new), &bare(old))).into();
+    }
+    v
+}
+
 /// A misspelt name whose closest builtin was one that is gone (`Emal.send` for `Email.send`,
 /// `Htp.fetch` for `Http.fetch`) now has no builtin close enough, so it gets the general help
 /// instead of that suggestion.
@@ -738,6 +750,7 @@ fn edits_match_the_corpus() {
         let (got, want) = if source.contains("\\r") { without_cr_escapes(got, want) } else { (got, want) };
         let (got, want) = without_removed_effects(got, want);
         let want = with_bare_markup(with_newer_title(with_named_effects(want)));
+        let (got, want) = (without_layout(got), without_layout(want));
         // A newer builtin can be among the three closest names (`Request.id` for `xid`); it is
         // left out above, so the corpus's list may name one more.
         let want = fit_suggestions(want, &got);

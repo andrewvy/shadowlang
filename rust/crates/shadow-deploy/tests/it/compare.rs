@@ -115,12 +115,12 @@ async fn code_is_numbered_folded_and_marked() {
     edit(&mut cb, "next", &body("adding now"), "Say it better").await;
     open(&mut cb).await;
     let o = outline(&mut cb, None, 100).await;
-    assert_eq!(entry(&o, "sum").rows, 13, "the first line, a fold, and the 11 lines around the change");
+    assert_eq!(entry(&o, "sum").rows, 9, "the first line, a fold, and the 7 lines around the change");
     let v = json!(entry(&o, "sum").code);
     let runs = v.as_array().unwrap();
     assert_eq!(
         runs.iter().map(|r| (r["folded"] == true, r["lines"].as_array().unwrap().len(), r["more"].as_u64().unwrap())).collect::<Vec<_>>(),
-        [(false, 1, 0), (true, 9, 0), (false, 11, 0)]
+        [(false, 1, 0), (true, 9, 0), (false, 7, 0)]
     );
     let lines: Vec<&Value> = runs.iter().flat_map(|r| r["lines"].as_array().unwrap()).collect();
     let find = |op: &str, text: &str| -> &Value {

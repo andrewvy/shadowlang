@@ -2,6 +2,8 @@
 //! source. Names are resolved at view time, so a
 //! rename shows up everywhere at once.
 
+mod lines;
+
 use crate::attributes;
 use crate::core::{
     copied_from, eff_param_index, is_builtin_typedef, is_eff_param, is_local_eff, map_children, msg_only_param, parse_local_eff, pat_binds, spread_from,
@@ -15,6 +17,11 @@ use shadow_core::short_hash;
 use shadow_core::text::{acts, plain};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+use lines::{Arg, At, Line};
+
+/// Lines are at most this long where the code in them can break.
+const WIDTH: usize = 100;
 
 /// Names for hashes, at view time.
 pub trait Names {
@@ -267,15 +274,20 @@ fn comp_of(h: &str) -> &str {
 
 /// A stored definition as source text, as `shadow view` shows it.
 pub fn print_def(name: &str, d: &Def, h: &str, names: &dyn Names) -> String {
+    print_def_in(WIDTH, name, d, h, names)
+}
+
+/// The same, with functions in lines of at most `width` characters, where they can break.
+pub fn print_def_in(width: usize, name: &str, d: &Def, h: &str, names: &dyn Names) -> String {
     match d {
         Def::Type(t) if t.trait_ || t.effect => print_trait(name, t, names),
         Def::Type(t) => print_type_def(name, t, names),
         Def::Table(t) => print_table_def(name, t, h, names),
         Def::Lib(l) => print_lib_def(name, l),
-        Def::Fn(t) if t.impl_.is_some() => print_impl(name, t, h, names),
-        Def::Test(t) if t.impl_.is_some() => print_impl(name, t, h, names),
-        Def::Fn(t) => print_term(name, t, false, h, names),
-        Def::Test(t) => print_term(name, t, true, h, names),
+        Def::Fn(t) | Def::Test(t) => {
+            let p = Printer { width, ..Printer::new(names, h, &tps_of(t)) };
+            if t.impl_.is_some() { print_impl(name, t, &p) } else { print_term(name, t, matches!(d, Def::Test(_)), &p) }
+        }
     }
 }
 
@@ -338,16 +350,15 @@ fn print_trait(name: &str, d: &TypeDef, names: &dyn Names) -> String {
 }
 
 /// An impl, as written: each method's declared return type is the annotation the resolver wrapped its body in.
-fn print_impl(name: &str, d: &TermDef, h: &str, names: &dyn Names) -> String {
-    let tps = tps_of(d);
-    let p = Printer::new(names, h, &tps);
+fn print_impl(name: &str, d: &TermDef, p: &Printer) -> String {
+    let (tps, names) = (&p.tps, p.names);
     let d = &TermDef { body: p.unhidden(d.body.clone()), ..d.clone() };
     let Type::Fn { ret, .. } = &d.sig else { return String::new() };
     let Type::Named { h: th, args } = &**ret else { return String::new() };
-    let arg0 = args.as_ref().and_then(|a| a.first()).map(|a| print_type(a, names, None, &tps)).unwrap_or_default();
+    let arg0 = args.as_ref().and_then(|a| a.first()).map(|a| print_type(a, names, None, tps)).unwrap_or_default();
     let head = format!("{}<{arg0}>", type_name(th, names));
     let named = d.impl_.as_ref().is_some_and(|i| i.named);
-    let intro = format!("impl{} {}{head}", print_tparams(&tps, d.tparams.as_deref(), Some(names)), if named { format!("{name}: ") } else { String::new() });
+    let intro = format!("impl{} {}{head}", print_tparams(tps, d.tparams.as_deref(), Some(names)), if named { format!("{name}: ") } else { String::new() });
     let ExprKind::Lam { body: rec, .. } = &d.body.k else { return intro };
     let fields: &[(String, Expr)] = match &rec.k {
         ExprKind::Record { fields, .. } => fields,
@@ -356,18 +367,16 @@ fn print_impl(name: &str, d: &TermDef, h: &str, names: &dyn Names) -> String {
     let ms: Vec<String> = fields
         .iter()
         .map(|(m, lam)| {
-            let ExprKind::Lam { params, body: b } = &lam.k else { return format!("  fn {m}(): _ {{ {} }}", p.expr(lam, &[], 2)) };
-            let ps: Vec<String> = params.iter().map(|x| format!("{}: {}", x.n, print_type(&x.t, names, None, &tps))).collect();
+            let ExprKind::Lam { params, body: b } = &lam.k else { return format!("  fn {m}(): _ {{ {} }}", p.flat(lam, &[], 2)) };
+            let ps: Vec<String> = params.iter().map(|x| format!("{}: {}", x.n, print_type(&x.t, names, None, tps))).collect();
             let scope: Vec<String> = params.iter().map(|x| x.n.clone()).collect();
             let scalar = if th == "Encode" { written_scalar(b) } else { None };
             let (rt, inner) = match (&b.k, scalar) {
-                (_, Some((t, value))) => (print_type(t, names, None, &tps), value),
-                (ExprKind::Let { t: Some(t), value, body, .. }, _) if matches!(body.k, ExprKind::Local { i: 0 }) => {
-                    (print_type(t, names, None, &tps), &**value)
-                }
+                (_, Some((t, value))) => (print_type(t, names, None, tps), value),
+                (ExprKind::Let { t: Some(t), value, body, .. }, _) if matches!(body.k, ExprKind::Local { i: 0 }) => (print_type(t, names, None, tps), &**value),
                 _ => ("_".to_string(), &**b),
             };
-            format!("  fn {m}({}): {rt} {{\n{}\n  }}", ps.join(", "), p.block_body(inner, &scope, 2))
+            format!("{} {{\n{}\n  }}", p.head(1, &format!("fn {m}"), &ps, &format!(": {rt}")), p.block_body(inner, &scope, 2))
         })
         .collect();
     if ms.is_empty() {
@@ -378,7 +387,7 @@ fn print_impl(name: &str, d: &TermDef, h: &str, names: &dyn Names) -> String {
 
 fn print_table_def(name: &str, d: &TableDef, h: &str, names: &dyn Names) -> String {
     let p = Printer::new(names, h, &[]);
-    let rules: String = d.rules.iter().map(|r| format!("#[{}]\n", p.expr(&p.unhidden(r.clone()), &[], 0))).collect();
+    let rules: String = d.rules.iter().map(|r| format!("#[{}]\n", p.flat(&p.unhidden(r.clone()), &[], 0))).collect();
     let head = format!("{rules}table {name}: Table<{}, {}>", print_type(&d.key, names, None, &[]), print_type(&d.row, names, None, &[]));
     let Some(from) = d.from.as_ref().filter(|f| !f.is_empty()) else { return head };
     let f = |h: &str| names.term(h).unwrap_or_else(|| short_hash(h));
@@ -456,7 +465,7 @@ pub fn print_type_with(name: &str, d: &TypeDef, names: &dyn Names, attributes: &
 pub fn values_of(d: &TermDef, h: &str, names: &dyn Names) -> Option<Vec<(String, String)>> {
     let p = Printer::new(names, h, &tps_of(d));
     let d = &TermDef { body: p.unhidden(d.body.clone()), ..d.clone() };
-    Some(attributes::of_impl(d)?.into_iter().map(|(f, value)| (f.to_string(), p.expr(value, &[], 2))).collect())
+    Some(attributes::of_impl(d)?.into_iter().map(|(f, value)| (f.to_string(), p.flat(value, &[], 1))).collect())
 }
 
 fn print_type_def(name: &str, d: &TypeDef, names: &dyn Names) -> String {
@@ -571,9 +580,7 @@ fn implicit_msg_param(d: &TermDef) -> Option<usize> {
     (!written).then_some(i)
 }
 
-fn print_term(name: &str, d: &TermDef, test: bool, h: &str, names: &dyn Names) -> String {
-    let tps = tps_of(d);
-    let p = Printer::new(names, h, &tps);
+fn print_term(name: &str, d: &TermDef, test: bool, p: &Printer) -> String {
     let d = &TermDef { body: p.unhidden(d.body.clone()), ..d.clone() };
     let ExprKind::Lam { params, body } = &d.body.k else { return String::new() };
     let scope: Vec<String> = params.iter().map(|x| x.n.clone()).collect();
@@ -581,9 +588,9 @@ fn print_term(name: &str, d: &TermDef, test: bool, h: &str, names: &dyn Names) -
     if test {
         return format!("test {name} {{\n{text}\n}}");
     }
-    match print_head(name, d, names) {
-        head if head.is_empty() => head,
-        head => format!("{head} {{\n{text}\n}}"),
+    match head_of(name, d, p.names) {
+        Some((name, ps, gives)) => format!("{} {{\n{text}\n}}", p.head(0, &name, &ps, &gives)),
+        None => String::new(),
     }
 }
 
@@ -595,13 +602,18 @@ pub fn unhidden(d: &TermDef, h: &str, names: &dyn Names) -> TermDef {
 
 /// The source of a part of what [`unhidden`] gave, where the locals in `scope` are in scope.
 pub fn print_part(e: &Expr, scope: &[String], h: &str, names: &dyn Names) -> String {
-    Printer::new(names, h, &[]).expr(e, scope, 0)
+    Printer::new(names, h, &[]).flat(e, scope, 0)
 }
 
-/// A function's source without its body: what it is called with, and what it gives.
+/// A function's source without its body, on one line: what it is called with, and what it gives.
 pub fn print_head(name: &str, d: &TermDef, names: &dyn Names) -> String {
-    let ExprKind::Lam { params, .. } = &d.body.k else { return String::new() };
-    let Type::Fn { ret, eff, .. } = &d.sig else { return String::new() };
+    head_of(name, d, names).map_or(String::new(), |(name, ps, gives)| format!("{name}({}){gives}", ps.join(", ")))
+}
+
+/// What a function's source starts with: its name, its parameters, and what it gives.
+fn head_of(name: &str, d: &TermDef, names: &dyn Names) -> Option<(String, Vec<String>, String)> {
+    let ExprKind::Lam { params, .. } = &d.body.k else { return None };
+    let Type::Fn { ret, eff, .. } = &d.sig else { return None };
     let reads = Reads::new(d);
     let labels = d.labels.as_ref();
     let inside = labels.and_then(|l| l.inside.as_ref());
@@ -613,13 +625,9 @@ pub fn print_head(name: &str, d: &TermDef, names: &dyn Names) -> String {
             format!("{}: {}", x.n, print_labelled(&x.t, names, None, &reads.params, Some(Labels::new(inside, format!("({i})"), whole))))
         })
         .collect();
-    format!(
-        "fn {name}{}({}): {}{}",
-        print_tparams(&reads.own, d.tparams.as_deref(), Some(names)),
-        ps.join(", "),
-        print_labelled(ret, names, None, &reads.ret, Some(Labels::new(inside, "()".into(), labels.and_then(|l| l.ret)))),
-        effs(ret, eff, &reads.all, Some(names))
-    )
+    let gives = print_labelled(ret, names, None, &reads.ret, Some(Labels::new(inside, "()".into(), labels.and_then(|l| l.ret))));
+    let name = format!("fn {name}{}", print_tparams(&reads.own, d.tparams.as_deref(), Some(names)));
+    Some((name, ps, format!(": {gives}{}", effs(ret, eff, &reads.all, Some(names)))))
 }
 
 /// An Html.el or Html.fragment call as markup writes it. A fragment has no tag.
@@ -652,32 +660,16 @@ struct Printer<'a> {
     names: &'a dyn Names,
     comp: String,
     tps: Vec<String>,
+    /// How long lines are at most, where they can break.
+    width: usize,
     line: Cell<Line>,
-    /// What goes in `${...}`, by the expression and how far it is indented. Whether the text around
-    /// it can print as one is only known afterwards, and printing it again for each text around it
-    /// would take twice as long at every level.
-    parts: RefCell<HashMap<(*const Expr, usize), String>>,
+    /// What goes in `${...}`, by the expression: None if it takes several lines. Whether the text
+    /// around it can print as one is only known afterwards, and printing it again for each text
+    /// around it would take twice as long at every level.
+    parts: RefCell<HashMap<*const Expr, Option<String>>>,
     /// How each value that has a name is written here, by what it is.
     values: RefCell<HashMap<Named, String>>,
 }
-
-/// Markup prints on one line where it fits. It is tried on one, and given up as soon as it is too
-/// long: printing all of it to see would take longer with every element around it.
-#[derive(Clone, Copy, PartialEq)]
-enum Line {
-    /// Nothing is being tried, and lines break where they need to.
-    Any,
-    /// What prints now goes on one line, with room for this many characters.
-    One(usize),
-    /// It didn't fit. What prints now is not used.
-    Full,
-}
-
-/// Markup goes on one line if that is at most this long.
-const WIDTH: usize = 100;
-
-/// The most levels that code is indented. Further in, a line would be more indent than code.
-const MAX_INDENT: usize = WIDTH / 2;
 
 fn call_of<'e>(x: &'e Expr, name: &str) -> Option<&'e [Expr]> {
     match &x.k {
@@ -924,11 +916,15 @@ fn each_name(e: Expr, f: &mut dyn FnMut(Met)) -> Expr {
 
 impl<'a> Printer<'a> {
     fn new(names: &'a dyn Names, h: &str, tps: &[String]) -> Printer<'a> {
-        Printer { names, comp: comp_of(h).to_string(), tps: tps.to_vec(), line: Cell::new(Line::Any), parts: RefCell::default(), values: RefCell::default() }
-    }
-
-    fn ind(&self, n: usize) -> String {
-        "  ".repeat(n.min(MAX_INDENT))
+        Printer {
+            names,
+            comp: comp_of(h).to_string(),
+            tps: tps.to_vec(),
+            width: WIDTH,
+            line: Cell::new(Line::Any),
+            parts: RefCell::default(),
+            values: RefCell::default(),
+        }
     }
 
     /// A value that has a name, as it is written here: `builtin.Text.split` and `Shape.Circle`
@@ -1008,44 +1004,29 @@ impl<'a> Printer<'a> {
     }
 
     /// An expression next to something that holds what is beside it `least` this tightly.
-    fn operand(&self, e: &Expr, least: u32, scope: &[String], depth: usize) -> String {
-        if let Some(t) = self.interpolation(e, scope, depth) {
+    fn operand(&self, e: &Expr, least: u32, scope: &[String], at: At) -> String {
+        if self.line.get() == Line::Full {
+            return String::new();
+        }
+        if let Some(t) = self.interpolation(e, scope) {
             return t;
         }
-        let s = self.expr(e, scope, depth);
-        if holds(e) < least { format!("({s})") } else { s }
-    }
-
-    /// Whether there is room for `s` on the line that is being tried, if one is. `s` then takes
-    /// its place there if it is not part of something that will.
-    fn fits(&self, s: &str, place: bool) {
-        if let Line::One(room) = self.line.get() {
-            self.line.set(match room.checked_sub(js_len(s)) {
-                Some(left) if !s.contains('\n') => Line::One(if place { left } else { room }),
-                _ => Line::Full,
-            });
-        }
-    }
-
-    /// Whether a line is being tried, which is full now, as what comes next has several.
-    fn breaks_line(&self) -> bool {
-        let trying = self.line.get() != Line::Any;
-        if trying {
-            self.line.set(Line::Full);
-        }
-        trying
+        if holds(e) < least { self.grouped(e, scope, at) } else { self.expr(e, scope, at) }
     }
 
     fn block_body(&self, e: &Expr, scope: &[String], depth: usize) -> String {
         let mut lines: Vec<String> = vec![];
         let mut cur = e;
         let mut sc: Vec<String> = scope.to_vec();
+        let line = At::line(depth, 1);
         loop {
             if let ExprKind::Match { scrut, cases, let_else: true } = &cur.k
                 && let [first, other] = &cases[..]
             {
-                let els = self.block(&other.body, &sc, depth);
-                lines.push(format!("{}let {} = {} else {els};", self.ind(depth), self.pat(&first.pat), before_else(before_word(self.expr(scrut, &sc, depth)))));
+                let els = self.block(&other.body, &sc, line);
+                let head = format!("let {} = ", self.pat(&first.pat));
+                let v = self.expr(scrut, &sc, line.after(&head).ends(" else {".len()));
+                lines.push(format!("{}{head}{} else {els};", self.ind(depth), before_else(before_word(v))));
                 sc.extend(pat_binds(&first.pat));
                 cur = &first.body;
                 continue;
@@ -1053,7 +1034,6 @@ impl<'a> Printer<'a> {
             let ExprKind::Let { n, t, value, body, fields } = &cur.k else { break };
             if *fields > 0 {
                 // `let { a, b: c } = value;`: the next lets read the fields.
-                let v = self.expr(value, &sc, depth);
                 sc.push(n.clone());
                 let mut parts = vec![];
                 let mut inner = &**body;
@@ -1067,78 +1047,71 @@ impl<'a> Printer<'a> {
                     sc.push(name.clone());
                     inner = b;
                 }
-                lines.push(format!("{}let {{ {} }} = {v};", self.ind(depth), parts.join(", ")));
+                let before = &sc[..sc.len() - parts.len() - 1];
+                let head = format!("let {{ {} }} =", parts.join(", "));
+                lines.push(format!("{}{};", self.ind(depth), self.lead(&head, value, before, line)));
                 cur = inner;
                 continue;
             }
-            let v = self.expr(value, &sc, depth);
             // The annotation is part of the definition (and can choose a trait impl, as for
             // `let body: NewNote = Request.decode(req)?`), so it prints.
             let ann = t.as_ref().map(|t| format!(": {}", print_type(t, self.names, None, &self.tps))).unwrap_or_default();
-            if n == "_" && ann.is_empty() {
-                lines.push(format!("{}{v};", self.ind(depth)));
+            let v = if n == "_" && ann.is_empty() {
+                self.expr(value, &sc, line)
             } else {
-                lines.push(format!("{}let {}{ann} = {v};", self.ind(depth), if n.is_empty() { "x" } else { n }));
-            }
+                self.lead(&format!("let {}{ann} =", if n.is_empty() { "x" } else { n }), value, &sc, line)
+            };
+            lines.push(format!("{}{v};", self.ind(depth)));
             sc.push(n.clone());
             cur = body;
         }
         if !(matches!(&cur.k, ExprKind::Lit { v: Value::Null, .. }) && !lines.is_empty()) {
-            lines.push(self.ind(depth) + &self.expr(cur, &sc, depth));
+            lines.push(self.ind(depth) + &self.expr(cur, &sc, line.ends(0)));
         }
         lines.join("\n")
     }
 
-    /// A call written as a pipe prints back as one: `x |> f(a)`, or `x |> f` when nothing else is
-    /// passed.
-    fn pipe(&self, e: &Expr, scope: &[String], depth: usize) -> Option<String> {
-        let ExprKind::Call { f, args, using, .. } = &e.k else { return None };
-        if !is_pipe(e) {
-            return None;
-        }
-        let first = &args[0];
-        let left = match &first.k {
-            ExprKind::Call { pipe: true, .. } => self.expr(first, scope, depth),
-            _ => {
-                let s = self.expr(first, scope, depth);
-                // Anything looser than `||` (a lambda, an if, a match) is wrapped.
-                let tight = matches!(
-                    &first.k,
-                    ExprKind::Call { .. }
-                        | ExprKind::Lit { .. }
-                        | ExprKind::Local { .. }
-                        | ExprKind::Ref { .. }
-                        | ExprKind::BRef { .. }
-                        | ExprKind::CRef { .. }
-                        | ExprKind::Builtin { .. }
-                        | ExprKind::Field { .. }
-                        | ExprKind::Record { .. }
-                        | ExprKind::List { .. }
-                        | ExprKind::Ctor { .. }
-                );
-                if tight { s } else { format!("({s})") }
-            }
-        };
-        let fs = after_word(self.operand(f, VALUE, scope, depth));
-        let mut rest: Vec<String> = args[1..].iter().map(|a| self.expr(a, scope, depth)).collect();
-        for u in using.iter().flatten() {
-            rest.push(format!("using {}", self.expr(u, scope, depth)));
-        }
+    /// What a pipe passes on.
+    fn piped(&self, e: &Expr, scope: &[String], at: At) -> String {
+        // Anything looser than `||` (a lambda, an if, a match) is wrapped.
+        let tight = matches!(
+            &e.k,
+            ExprKind::Call { .. }
+                | ExprKind::Lit { .. }
+                | ExprKind::Local { .. }
+                | ExprKind::Ref { .. }
+                | ExprKind::BRef { .. }
+                | ExprKind::CRef { .. }
+                | ExprKind::Builtin { .. }
+                | ExprKind::Field { .. }
+                | ExprKind::Record { .. }
+                | ExprKind::List { .. }
+                | ExprKind::Ctor { .. }
+        );
+        if tight { self.expr(e, scope, at) } else { self.grouped(e, scope, at) }
+    }
+
+    /// The call that a pipe passes its value to, as it stands after `|>`: `f(a)`, or `f` when
+    /// nothing else is passed.
+    fn pipe_into(&self, e: &Expr, scope: &[String], at: At) -> String {
+        let ExprKind::Call { f, args, using, .. } = &e.k else { return String::new() };
+        let args = args_of(&args[1..], using);
         // The value goes to the last call on the right, so a function that is one itself is called.
-        let bare = rest.is_empty()
+        let bare = args.is_empty()
             && match &f.k {
                 ExprKind::Call { .. } | ExprKind::Try { .. } => false,
                 ExprKind::Ctor { args, .. } => args.is_empty(),
                 _ => true,
             };
-        Some(if bare { format!("{left} |> {fs}") } else { format!("{left} |> {fs}({})", rest.join(", ")) })
+        let f = after_word(self.operand(f, VALUE, scope, at));
+        if bare { f } else { self.among(&format!("{f}("), &args, ")", scope, at) }
     }
 
     /// A `++` chain of text and Text.of calls prints back as the text it came from
     /// (`"Hi ${name}"`), when that text would parse to exactly the same chain: nested to the
     /// left, at least one Text.of, no empty text and no two texts side by side, and every
     /// `${...}` on one line.
-    fn interpolation(&self, e: &Expr, scope: &[String], depth: usize) -> Option<String> {
+    fn interpolation(&self, e: &Expr, scope: &[String]) -> Option<String> {
         let mut leaves: Vec<&Expr> = Vec::new();
         let mut cur = e;
         while let Some(a) = call_of(cur, "++") {
@@ -1157,10 +1130,7 @@ impl<'a> Printer<'a> {
                 if a.len() != 1 {
                     return None;
                 }
-                let inner = self.part(&a[0], scope, depth);
-                if inner.contains(['\n', '\r']) || inner.starts_with('<') {
-                    return None;
-                }
+                let inner = self.part(&a[0], scope).filter(|inner| !inner.starts_with('<'))?;
                 out.push_str("${");
                 out.push_str(&inner);
                 out.push('}');
@@ -1184,109 +1154,54 @@ impl<'a> Printer<'a> {
         Some(out)
     }
 
-    /// What `${e}` holds, printed once.
-    fn part(&self, e: &Expr, scope: &[String], depth: usize) -> String {
-        let at = (std::ptr::from_ref(e), depth);
-        if let Some(s) = self.parts.borrow().get(&at) {
-            return s.clone();
+    /// `e` on one line, as `${e}` holds it, printed once. None if it takes several, or more than
+    /// the line that is being tried has room for.
+    fn part(&self, e: &Expr, scope: &[String]) -> Option<String> {
+        let of = std::ptr::from_ref(e);
+        if let Some(known) = self.parts.borrow().get(&of) {
+            return known.clone();
         }
-        let s = self.expr(e, scope, depth);
-        if self.line.get() != Line::Full {
-            self.parts.borrow_mut().insert(at, s.clone());
+        let before = self.line.get();
+        if before == Line::Any {
+            self.line.set(Line::One(usize::MAX));
         }
-        s
-    }
-
-    /// Html.el and Html.fragment calls print back as the markup they came from, when
-    /// the markup would parse to exactly the same calls ([`is_markup`]); otherwise as calls.
-    fn markup(&self, e: &Expr, scope: &[String], depth: usize) -> String {
-        let Some(m) = markup_of(e) else { return String::new() };
-        let close = if m.kids.is_empty() && !m.tag.is_empty() { " />".into() } else { format!("</{}>", m.tag) };
-        // On one line, unless it is too long for that or something in it takes several.
-        let trying = self.line.get();
-        let room = match trying {
-            Line::Any => WIDTH.checked_sub(depth * 2),
-            Line::One(room) => WIDTH.checked_sub(depth * 2).map(|w| w.min(room)),
-            Line::Full => return String::new(),
-        };
-        if m.kids.is_empty() {
-            let s = self.open(&m, scope, depth) + &close;
-            self.fits(&s, false);
-            return s;
+        let endless = matches!(self.line.get(), Line::One(room) if room > usize::MAX / 2);
+        let s = self.expr(e, scope, At::line(0, 0));
+        let s = (self.line.get() != Line::Full).then_some(s);
+        if before == Line::Any {
+            self.line.set(before);
         }
-        if let Some(room) = room {
-            self.line.set(Line::One(room));
-            self.fits(&close, true);
-            let mut s = self.open(&m, scope, depth);
-            self.fits(&s, true);
-            for k in &m.kids {
-                if self.line.get() == Line::Full {
-                    break;
-                }
-                let kid = self.kid(k, scope, depth, depth);
-                self.fits(&kid, true);
-                s += &kid;
-            }
-            if self.line.get() != Line::Full {
-                self.line.set(trying);
-                return s + &close;
-            }
-        }
-        if trying != Line::Any {
-            self.line.set(Line::Full);
-            return String::new();
-        }
-        self.line.set(Line::Any);
-        // One child per line, where a line break does not change the text: JSX trims
-        // whitespace next to line breaks, so a text that starts or ends with a space
-        // stays on the line of its neighbour.
-        let open = self.open(&m, scope, depth);
-        let lead = |k: &Kid| matches!(k, Kid::Text(t) if t.chars().next().is_some_and(js_space));
-        let trail = |k: &Kid| matches!(k, Kid::Text(t) if t.chars().last().is_some_and(js_space));
-        let kids = &m.kids;
-        if lead(&kids[0]) || trail(&kids[kids.len() - 1]) {
-            return format!("{open}{}{close}", kids.iter().map(|k| self.kid(k, scope, depth, depth)).collect::<String>());
-        }
-        let pad = self.ind(depth + 1);
-        let mut out = open;
-        for (i, k) in kids.iter().enumerate() {
-            let together = i > 0 && {
-                let before = &kids[i - 1];
-                trail(before) || lead(k) || (!matches!(before, Kid::El(_)) && !matches!(k, Kid::El(_)))
-            };
-            if !together {
-                out += "\n";
-                out += &pad;
-            }
-            out += &self.kid(k, scope, depth, depth + 1);
-        }
-        format!("{out}\n{}{close}", self.ind(depth))
-    }
-
-    /// The tag that opens `m`. One with nothing inside still needs its ` />`.
-    fn open(&self, m: &Markup, scope: &[String], depth: usize) -> String {
-        let mut s = format!("<{}", m.tag);
-        for a in &m.attrs {
-            s.push(' ');
-            match a {
-                Attr::Flag(n) => s += n,
-                Attr::Text(n, t) => s += &format!("{n}=\"{}\"", markup_escape(t).replace('"', "&quot;")),
-                Attr::Hole(n, x) => s += &format!("{n}={{{}}}", self.expr(x, scope, depth + 1)),
-            }
-        }
-        if !m.kids.is_empty() || m.tag.is_empty() {
-            s.push('>');
+        if endless || s.is_some() {
+            self.parts.borrow_mut().insert(of, s.clone());
         }
         s
     }
 
-    /// A child of markup at `depth`, which prints at `at` if it is an element.
-    fn kid(&self, k: &Kid, scope: &[String], depth: usize, at: usize) -> String {
-        match k {
-            Kid::Text(t) => markup_escape(t).replace('{', "&#123;").replace('}', "&#125;"),
-            Kid::Hole(x) => format!("{{{}}}", self.expr(x, scope, depth + 1)),
-            Kid::El(x) => self.markup(x, scope, at),
+    /// `e` on one line however long that is, if it can go on one.
+    fn flat(&self, e: &Expr, scope: &[String], depth: usize) -> String {
+        self.part(e, scope).unwrap_or_else(|| self.expr(e, scope, At::line(depth, 0)))
+    }
+
+    /// The first line of a function, up to its body: with a line for each parameter if it is long.
+    fn head(&self, depth: usize, name: &str, params: &[String], gives: &str) -> String {
+        let pad = self.ind(depth);
+        let row = format!("{pad}{name}({}){gives}", params.join(", "));
+        if params.is_empty() || js_len(&row) + 2 <= self.width {
+            return row;
         }
+        let lines: String = params.iter().map(|p| format!("{}{p},\n", self.ind(depth + 1))).collect();
+        format!("{pad}{name}(\n{lines}{pad}){gives}")
+    }
+
+    /// The parameters of `fn(a, b: Int) => ..`.
+    fn params(&self, params: &[Param]) -> String {
+        let one = |p: &Param| if p.inferred { p.n.clone() } else { format!("{}: {}", p.n, print_type(&p.t, self.names, None, &self.tps)) };
+        params.iter().map(one).collect::<Vec<_>>().join(", ")
+    }
+
+    /// Whether `e` prints as an element.
+    fn is_element(&self, e: &Expr) -> bool {
+        (call_of(e, "Html.el").is_some() || call_of(e, "Html.fragment").is_some()) && is_markup(e) && self.plain(MARKUP)
     }
 
     /// Raw text as written: on one line, or with each line at the indent of the closing quotes.
@@ -1299,11 +1214,16 @@ impl<'a> Printer<'a> {
         format!("\"\"\"\n{}\n{ind}\"\"\"", lines.join("\n"))
     }
 
-    fn block(&self, e: &Expr, scope: &[String], depth: usize) -> String {
-        if self.breaks_line() {
-            return String::new();
+    /// `{ e }`: on one line where one is being tried, else `e` is on lines of its own.
+    fn block(&self, e: &Expr, scope: &[String], at: At) -> String {
+        if self.breaks() {
+            return format!("{{\n{}\n{}}}", self.block_body(e, scope, at.depth + 1), self.ind(at.depth));
         }
-        format!("{{\n{}\n{}}}", self.block_body(e, scope, depth + 1), self.ind(depth))
+        // Statements go one below the other.
+        if matches!(e.k, ExprKind::Let { .. } | ExprKind::Match { let_else: true, .. }) {
+            return self.full();
+        }
+        format!("{{ {} }}", self.expr(e, scope, at))
     }
 
     fn pat(&self, p: &Pat) -> String {
@@ -1331,19 +1251,24 @@ impl<'a> Printer<'a> {
         self.names.term(h).unwrap_or_else(|| short_hash(h))
     }
 
-    fn expr(&self, e: &Expr, scope: &[String], depth: usize) -> String {
+    fn expr(&self, e: &Expr, scope: &[String], at: At) -> String {
         if self.line.get() == Line::Full {
             return String::new();
         }
-        let s = self.expr_inner(e, scope, depth);
+        if self.breaks()
+            && !alone(e)
+            && let Some(s) = self.one(at, || self.expr_inner(e, scope, at))
+        {
+            return s;
+        }
+        let s = self.expr_inner(e, scope, at);
         self.fits(&s, false);
         s
     }
 
-    fn expr_inner(&self, e: &Expr, scope: &[String], depth: usize) -> String {
-        let all = |xs: &[Expr], sc: &[String], d: usize| xs.iter().map(|a| self.expr(a, sc, d)).collect::<Vec<_>>();
+    fn expr_inner(&self, e: &Expr, scope: &[String], at: At) -> String {
         match &e.k {
-            ExprKind::Lit { v: Value::String(t), raw: true } if !t.contains("\"\"\"") => self.raw_text(t, depth),
+            ExprKind::Lit { v: Value::String(t), raw: true } if !t.contains("\"\"\"") => self.raw_text(t, at.depth),
             ExprKind::Lit { v, .. } => {
                 if v.is_null() {
                     "()".into()
@@ -1366,135 +1291,140 @@ impl<'a> Printer<'a> {
             | ExprKind::Signal { .. }
             | ExprKind::Table { .. } => self.value(e).unwrap_or_default(),
             ExprKind::FieldPath { names } => names.iter().map(|n| format!(".{n}")).collect(),
-            ExprKind::Call { f, args, using, pipe } => {
-                if *pipe && let Some(t) = self.pipe(e, scope, depth) {
-                    return t;
+            ExprKind::Call { f, args, using, .. } => {
+                if is_pipe(e) {
+                    return self.pipes(e, scope, at);
                 }
                 if let ExprKind::Builtin { name, .. } = &f.k {
                     if (name == "++" || name == "Text.of")
-                        && let Some(t) = self.interpolation(e, scope, depth)
+                        && let Some(t) = self.interpolation(e, scope)
                     {
                         return t;
                     }
-                    if let (Some(p), [l, r]) = (bin_prec(name), &args[..]) {
-                        let right = self.operand(r, p + 1, scope, depth);
-                        let right = if name == "==" || name == "!=" { right } else { after_word(right) };
-                        return format!("{} {name} {right}", self.operand(l, p, scope, depth));
+                    if let Some(s) = self.operators(e, scope, at) {
+                        return s;
                     }
                     if let ("neg" | "!", [x]) = (name.as_str(), &args[..]) {
-                        return format!("{}{}", if name == "!" { "!" } else { "-" }, after_word(self.operand(x, UNARY, scope, depth)));
+                        let sign = if name == "!" { "!" } else { "-" };
+                        return format!("{sign}{}", after_word(self.operand(x, UNARY, scope, at.after(sign))));
                     }
-                    if (name == "Html.el" || name == "Html.fragment") && is_markup(e) && self.plain(MARKUP) {
-                        return self.markup(e, scope, depth);
-                    }
-                    if name == "Text.of"
-                        && let ([x], None) = (args.as_slice(), using)
-                    {
-                        return format!("{}({})", self.expr(f, scope, depth), self.part(x, scope, depth));
+                    if self.is_element(e) {
+                        return self.markup(e, scope, at);
                     }
                 }
-                let mut parts = all(args, scope, depth);
-                for u in using.iter().flatten() {
-                    parts.push(format!("using {}", self.expr(u, scope, depth)));
-                }
-                format!("{}({})", self.operand(f, VALUE, scope, depth), parts.join(", "))
+                self.among(&format!("{}(", self.operand(f, VALUE, scope, at.ends(1))), &args_of(args, using), ")", scope, at)
             }
             ExprKind::Dict { .. } | ExprKind::Derive { .. } => "?dictionary".into(),
             ExprKind::Lam { params, body } => {
                 if let Some(path) = getter(e) {
-                    return self.expr(path, scope, depth);
+                    return self.expr(path, scope, at);
                 }
                 let mut sc = scope.to_vec();
                 sc.extend(params.iter().map(|p| p.n.clone()));
-                format!(
-                    "fn({}) => {}",
-                    params
-                        .iter()
-                        .map(|p| if p.inferred { p.n.clone() } else { format!("{}: {}", p.n, print_type(&p.t, self.names, None, &self.tps)) })
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    self.expr(body, &sc, depth)
-                )
-            }
-            ExprKind::Let { .. } | ExprKind::Match { let_else: true, .. } => self.block(e, scope, depth),
-            ExprKind::If { c, t, e: el } => format!(
-                "if {} {} else {}",
-                after_word(self.expr(c, scope, depth)),
-                self.block(t, scope, depth),
-                if matches!(el.k, ExprKind::If { .. }) { self.expr(el, scope, depth) } else { self.block(el, scope, depth) }
-            ),
-            ExprKind::Match { scrut, cases, .. } => {
-                if self.breaks_line() {
-                    return String::new();
+                let mut head = format!("fn({}) =>", self.params(params));
+                if self.breaks() && at.after(&head).col > self.width {
+                    let line = self.ind(at.depth + 1);
+                    let each: String = params.iter().map(|p| format!("{line}{},\n", self.params(std::slice::from_ref(p)))).collect();
+                    head = format!("fn(\n{each}{}) =>", self.ind(at.depth));
                 }
-                let arms: Vec<String> = cases
-                    .iter()
-                    .map(|c| {
-                        let mut sc = scope.to_vec();
-                        sc.extend(pat_binds(&c.pat));
-                        format!("{}{} => {},", self.ind(depth + 1), self.pat(&c.pat), self.expr(&c.body, &sc, depth + 1))
-                    })
-                    .collect();
-                format!("match {} {{\n{}\n{}}}", after_word(self.expr(scrut, scope, depth)), arms.join("\n"), self.ind(depth))
+                self.lead(&head, body, &sc, at)
+            }
+            ExprKind::Let { .. } | ExprKind::Match { let_else: true, .. } => self.block(e, scope, at),
+            ExprKind::If { c, t, e: el } => {
+                let head = self.before_brace("if ", c, scope, at);
+                let then = self.block(t, scope, at);
+                // One way on lines of its own, all of them.
+                let after = At::line(at.depth, 0).after("} else ");
+                let other = if matches!(el.k, ExprKind::If { .. }) { self.expr_inner(el, scope, after) } else { self.block(el, scope, at) };
+                format!("{head}{then} else {other}")
+            }
+            ExprKind::Match { scrut, cases, .. } => {
+                let head = self.before_brace("match ", scrut, scope, at);
+                let arm = |c: &Case, at: At| {
+                    let mut sc = scope.to_vec();
+                    sc.extend(pat_binds(&c.pat));
+                    self.lead(&format!("{} =>", self.pat(&c.pat)), &c.body, &sc, at)
+                };
+                if !self.breaks() {
+                    return format!("{head}{{ {} }}", cases.iter().map(|c| arm(c, at)).collect::<Vec<_>>().join(", "));
+                }
+                let line = At::line(at.depth + 1, 1);
+                let arms: String = cases.iter().map(|c| format!("{}{},\n", self.ind(line.depth), arm(c, line))).collect();
+                format!("{head}{{\n{arms}{}}}", self.ind(at.depth))
             }
             ExprKind::Record { type_, fields, short } => {
                 // Fields copied from one local (`g: m.g`) print as `..m`, the way `T { f: x, ..m }` resolves.
                 let best = spread_from(fields);
-                let mut parts: Vec<String> = fields
-                    .iter()
-                    .filter(|(f, x)| !(best.is_some() && copied_from(f, x) == best))
-                    .map(|(f, x)| {
-                        let v = self.expr(x, scope, depth);
-                        if short.contains(f) && &v == f { f.clone() } else { format!("{f}: {v}") }
-                    })
-                    .collect();
+                let name = |x: &Expr| match &x.k {
+                    ExprKind::Local { .. } => Some(self.expr_inner(x, scope, at)),
+                    _ => self.value(x),
+                };
+                let own = fields.iter().filter(|(f, x)| !(best.is_some() && copied_from(f, x) == best));
+                let heads: Vec<(String, &Expr)> =
+                    own.map(|(f, x)| if short.contains(f) && name(x).as_ref() == Some(f) { (String::new(), x) } else { (format!("{f}:"), x) }).collect();
+                let mut args: Vec<Arg> = heads.iter().map(|(head, x)| Arg::Of(head, x)).collect();
                 if let Some(b) = best {
-                    parts.push(format!("..{}", self.expr(&Expr::new(ExprKind::Local { i: b }), scope, depth)));
+                    args.push(Arg::As(format!("..{}", self.expr_inner(&Expr::new(ExprKind::Local { i: b }), scope, at))));
                 }
-                format!("{} {{ {} }}", type_name(type_, self.names), parts.join(", "))
+                self.among(&format!("{} {{", type_name(type_, self.names)), &args, "}", scope, at)
             }
             ExprKind::Field { e: x, name } => {
                 // `.a.b` is one path, not a field of `.a`.
                 let path = matches!(x.k, ExprKind::FieldPath { .. }) || getter(x).is_some();
-                format!("{}.{name}", self.operand(x, if path { VALUE + 1 } else { VALUE }, scope, depth))
+                format!("{}.{name}", self.operand(x, if path { VALUE + 1 } else { VALUE }, scope, at.before(js_len(name) + 1)))
             }
             ExprKind::Ctor { ctor, args, .. } => {
                 let name = self.value(e).unwrap_or_else(|| ctor.clone());
-                if args.is_empty() { name } else { format!("{name}({})", all(args, scope, depth).join(", ")) }
+                if args.is_empty() { name } else { self.among(&format!("{name}("), &args_of(args, &None), ")", scope, at) }
             }
-            ExprKind::List { items } => format!("[{}]", all(items, scope, depth).join(", ")),
+            ExprKind::List { items } => self.among("[", &args_of(items, &None), "]", scope, at),
             ExprKind::Hole { name } => format!("?{}", if name.is_empty() { "hole" } else { name }),
             ExprKind::Resume { v, s } => {
-                format!("resume({}{})", self.expr(v, scope, depth), s.as_ref().map_or(String::new(), |s| format!(", {}", self.expr(s, scope, depth))))
+                let args: Vec<Arg> = [Some(v), s.as_ref()].into_iter().flatten().map(|e| Arg::Of("", e)).collect();
+                self.among("resume(", &args, ")", scope, at)
             }
             ExprKind::Handle { eff, args, state, body, ops, ret } => {
-                if self.breaks_line() {
-                    return String::new();
+                if !self.breaks() {
+                    return self.full();
                 }
                 let st: Vec<String> = state.iter().map(|s| if s.n.is_empty() { "s".to_string() } else { s.n.clone() }).collect();
                 let targs = match args {
                     Some(a) if !a.is_empty() => format!("<{}>", a.iter().map(|t| print_type(t, self.names, None, &self.tps)).collect::<Vec<_>>().join(", ")),
                     _ => String::new(),
                 };
+                let with = format!(" with {}{targs}", type_name(eff, self.names));
+                let b = after_word(before_word(self.expr(body, scope, at.after("handle ").ends(js_len(&with) + 2))));
+                let head = format!("handle {b}{with}");
                 let init = state.as_ref().map_or(String::new(), |s| {
                     let ty = s.t.as_ref().map_or(String::new(), |t| format!(": {}", print_type(t, self.names, None, &self.tps)));
-                    format!("({}{ty} = {})", st[0], self.expr(&s.init, scope, depth))
+                    let name = format!("({}{ty} = ", st[0]);
+                    format!("{name}{})", self.expr(&s.init, scope, at.after(&head).after(&name).ends(3)))
                 });
+                let line = At::line(at.depth + 1, 1);
                 let clause = |c: &shadow_core::ast::HandleClause| {
                     let ns: Vec<String> = c.names.iter().enumerate().map(|(i, n)| if n.is_empty() { format!("x{i}") } else { n.clone() }).collect();
                     let mut sc = scope.to_vec();
                     sc.extend(st.iter().cloned());
                     sc.extend(ns.iter().cloned());
-                    format!("{}{}({}) => {},", self.ind(depth + 1), c.op, ns.join(", "), self.expr(&c.body, &sc, depth + 1))
+                    format!("{}{},\n", self.ind(line.depth), self.lead(&format!("{}({}) =>", c.op, ns.join(", ")), &c.body, &sc, line))
                 };
-                let lines: Vec<String> = ops.iter().chain(ret.as_deref()).map(clause).collect();
-                let b = after_word(before_word(self.expr(body, scope, depth)));
-                format!("handle {b} with {}{targs}{init} {{\n{}\n{}}}", type_name(eff, self.names), lines.join("\n"), self.ind(depth))
+                let clauses: String = ops.iter().chain(ret.as_deref()).map(clause).collect();
+                format!("{head}{init} {{\n{clauses}{}}}", self.ind(at.depth))
             }
             ExprKind::Try { e: x } => {
                 let least = if holds(x) == PIPE { PIPE } else { VALUE };
-                format!("{}?", self.operand(x, least, scope, depth))
+                format!("{}?", self.operand(x, least, scope, at.before(1)))
             }
         }
     }
+}
+
+/// Whether `e` is on lines of its own also where one would do. A match is read arm by arm.
+fn alone(e: &Expr) -> bool {
+    matches!(e.k, ExprKind::Match { .. })
+}
+
+/// The arguments of a call, as they stand between its brackets.
+fn args_of<'e>(args: &'e [Expr], using: &'e Option<Vec<Expr>>) -> Vec<Arg<'e>> {
+    args.iter().map(|a| Arg::Of("", a)).chain(using.iter().flatten().map(|u| Arg::Of("using", u))).collect()
 }

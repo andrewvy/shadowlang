@@ -8,7 +8,7 @@ use shadow_core::strip::strip_names_owned;
 use shadow_core::text::acts;
 use shadow_lang::core::is_builtin_typedef;
 use shadow_lang::parse_program;
-use shadow_lang::print::{Names, print_def};
+use shadow_lang::print::{Names, print_def, print_def_in};
 use shadow_lang::resolve::{NameCtx, resolve_term_decl, resolve_type_decl, type_named};
 use shadow_lang::surface::Decl;
 use std::sync::Arc;
@@ -79,6 +79,11 @@ impl Program {
 
     fn print(&self, (name, def): &(String, Def)) -> String {
         print_def(name, def, "", self)
+    }
+
+    /// Its source in lines of at most `width` characters, as far as they can break.
+    fn print_in(&self, width: usize, (name, def): &(String, Def)) -> String {
+        print_def_in(width, name, def, "", self)
     }
 }
 
@@ -452,12 +457,13 @@ fn printed_code_reads_back_as_what_it_was() {
         // Some of it says what no program may.
         let Ok(t) = written.read(&code) else { continue };
         read += 1;
-        for p in [&written, &renamed] {
-            let text = p.print(&t);
+        // In narrow lines all of it breaks somewhere.
+        for (p, width) in [(&written, 100), (&renamed, 100), (&written, 50), (&renamed, 20), (&written, 1)] {
+            let text = p.print_in(width, &t);
             match p.read(&text) {
                 Ok(again) => {
                     assert_eq!(hashed(&again), hashed(&t), "seed {seed}\n{code}\nprints as\n{text}\nwhich reads as\n{}", p.print(&again));
-                    assert_eq!(p.print(&again), text, "seed {seed}: it prints another way the second time");
+                    assert_eq!(p.print_in(width, &again), text, "seed {seed}: it prints another way the second time");
                 }
                 Err(e) => panic!("seed {seed}: {e}\n{code}\nprints as\n{text}"),
             }
