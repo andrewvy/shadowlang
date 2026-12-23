@@ -92,9 +92,9 @@ Once a library is pinned, `shadow doc <alias>` reads its docs and `shadow lib te
 
 `libs/test.sh` checks the libraries with a build of `shadow`, as CI does on every pull request. It downloads
 each release that [`published`](published) names, by version and hash, from the Hub's public
-registry, checks every definition, and runs the tests that came with it. It builds the libraries that have
-a folder here, runs their tests and publishes them to a throwaway registry. Then the apps in `example` and
-[`examples/booking`](../examples/booking) pin them all and run their own tests. `SHADOW_LIBS_REGISTRY`
+registry into one workspace, checks every definition, and runs the tests that came with it. It builds the
+libraries that have a folder here, runs their tests and publishes them to a throwaway registry. Then the apps in
+`example` and [`examples/booking`](../examples/booking) run their own tests in a copy of that workspace. `SHADOW_LIBS_REGISTRY`
 names another registry; set to nothing (`SHADOW_LIBS_REGISTRY= libs/test.sh`), for working offline, it skips
 the published libraries and the apps.
 

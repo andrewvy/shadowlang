@@ -25,15 +25,17 @@ FROM=${SHADOW_LIBS_REGISTRY-https://shadowlang-hub.fly.dev/r/public}
 published() { sed -n "s/^$1  *//p" $HERE/published; }
 # Whether this run can't have a library: it's published, and there is no registry to get it from.
 missing() { [ -z "$FROM" ] && [ -n "$(published $1)" ]; }
-# Pin a library in this workspace; the arguments after its name go to `shadow lib add`. A
-# published one must be the very release libs/published names.
+# Whether this workspace pins the very release libs/published names.
+pinned() { $S lib ls --json | tr -d ' \n' | grep -q "\"name\":\"shadowlang/$1\",\"version\":\"$2\",\"release\":\"$3\""; }
+# Pin a library in this workspace, with the effects it may have. One that another brought along
+# already is left as it is.
 add() {
   local name=$1 version release; shift
   read -r version release <<<"$(published $name)" || true
-  [ -n "$version" ] || { $S lib add shadowlang/$name "$@"; return; }
-  $S lib add shadowlang/$name "$@" --version $version --registry $FROM || return 1
-  $S lib ls --json | tr -d ' \n' | grep -q "\"name\":\"shadowlang/$name\",\"version\":\"$version\",\"release\":\"$release\"" ||
-    { echo "$name $version from $FROM is not the release libs/published names ($release)" >&2; return 1; }
+  [ -n "$version" ] || { $S lib add shadowlang/$name --allow "$(allowed $name)"; return; }
+  pinned $name $version $release && return
+  $S lib add shadowlang/$name --allow "$(allowed $name)" --version $version --registry $FROM || return 1
+  pinned $name $version $release || { echo "$name $version from $FROM is not the release libs/published names ($release)" >&2; return 1; }
 }
 # The ones with a folder here. name:deps ; order matters
 LIBS=(
@@ -73,43 +75,30 @@ for entry in "${LIBS[@]}"; do
   tests $name $S test
   $S lib publish shadowlang/$name 0.1.0 | head -2 | sed 's/^/  /'
 done
-# One published library: its release as an app gets it, and its own tests on this build.
-one() {
-  local name=$1 version=$2 out
-  W=$ROOT/$name; mkdir -p $W; cd $W; $S init >/dev/null 2>&1
-  out=$(add $name --allow "$(allowed $name)" 2>&1) || { echo "$out" | head -30; echo "ADD FAILED: $name $version"; return 1; }
-  tests "$name $version, published" $S lib test $name
-  return $fail
-}
-# All of them, six at a time: most of the time is the download. Said in the order they are listed.
-ran=()
+# The published ones, all in one workspace, so that what they share is downloaded once: each
+# release as an app gets it, and its own tests on this build.
+W=$ROOT/all; mkdir -p $W; cd $W; $S init >/dev/null 2>&1
 while read -r name version _ <&3; do
   case $name in ''|'#'*) continue ;; esac
   if missing $name; then echo "$name $version: skipped, SHADOW_LIBS_REGISTRY is empty"; continue; fi
-  while [ "$(jobs -rp | wc -l)" -ge 6 ]; do wait -n || true; done
-  { one $name $version >$ROOT/$name.out 2>&1 && touch $ROOT/$name.ok; } &
-  ran+=($name)
+  out=$(add $name 2>&1) || { echo "$out" | head -30; echo "ADD FAILED: $name $version"; exit 1; }
+  tests "$name $version, published" $S lib test $name
 done 3< $HERE/published
-wait || true
-for name in "${ran[@]}"; do cat $ROOT/$name.out; [ -e $ROOT/$name.ok ] || fail=1; done
-# An app that uses them, in a workspace of its own: $1 is its name, $2 its folder, then the
-# libraries it adds.
+if [ -n "$FROM" ]; then
+  for entry in "${LIBS[@]}"; do
+    name=${entry%%:*}
+    out=$(add $name 2>&1) || { echo "$out" | head -30; echo "ADD FAILED: $name"; exit 1; }
+  done
+fi
+# An app that uses them, in a copy of that workspace: $1 is its name, $2 its folder.
 app() {
-  local name=$1 dir=$2; shift 2
-  for d in "$@"; do
-    if missing $d; then echo "$name: skipped, it needs $d, which is published, and SHADOW_LIBS_REGISTRY is empty"; return 0; fi
-  done
-  W=$ROOT/$name; mkdir -p $W; cd $W; $S init >/dev/null 2>&1
-  for d in "$@"; do
-    # css comes with ui (its API uses css types), email with resend and ai with anthropic.
-    out=$(add $d --allow "$(allowed $d)" 2>&1) || { echo "$out" | head -30; echo "ADD FAILED: $d"; exit 1; }
-    echo "$out" | grep "^also" | sed "s/^/  /" || true
-  done
-  files=($dir/*.shd)
-  out=$($S edit "${files[@]}" 2>&1) || { echo "$out" | grep -v "^  [+~-] " | head -30; echo "EDIT FAILED: $name"; exit 1; }
+  local name=$1 dir=$2 out
+  if [ -z "$FROM" ]; then echo "$name: skipped, it needs published libraries, and SHADOW_LIBS_REGISTRY is empty"; return 0; fi
+  cp -r $ROOT/all $ROOT/$name; cd $ROOT/$name
+  out=$($S edit $dir/*.shd 2>&1) || { echo "$out" | grep -v "^  [+~-] " | head -30; echo "EDIT FAILED: $name"; exit 1; }
   tests $name $S test
 }
-app example $HERE/example ui form highlight markdown format parts db token records resend anthropic stripe accounts
-app booking $HERE/../examples/booking ui form access format parts db tzdata resend stripe accounts
+app example $HERE/example
+app booking $HERE/../examples/booking
 echo "workspaces: $ROOT"
 exit $fail
