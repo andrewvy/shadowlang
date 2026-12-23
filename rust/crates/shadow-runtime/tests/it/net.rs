@@ -5,10 +5,13 @@
 use serde_json::{Value as J, json};
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_runtime::net::NetSockets;
+use shadow_runtime::value::OriginVal;
 use shadow_runtime::{CodebaseDefs, Defs, EffectHandler, Runtime, RuntimeOptions, TestHandler, Value, to_json};
 use shadow_store::MemoryStore;
 use std::collections::HashSet;
+use std::io::Write;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// The test handler, with real sockets for Net.
@@ -230,4 +233,46 @@ async fn tls_is_started_on_an_open_socket_and_checked_by_the_runtime() {
     let r = run(&defs, h, NetSockets::default(), None, false).await;
     assert_eq!(ctor(&r).0, "Err", "{r}");
     assert!(ctor(&r).1.as_str().unwrap().contains("start TLS"), "{r}");
+}
+
+/// What a pool of connections asks of one that nobody uses, and how long one waits for the other
+/// side.
+#[test]
+fn a_socket_is_quiet_until_the_other_side_speaks_or_hangs_up() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = Value::Origin(Arc::new(OriginVal { h: String::new(), url: format!("tcp://{}", l.local_addr().unwrap()) }));
+    let net = NetSockets::default();
+    let ask = |op: &str, args: &[Value]| net.perform(op, args).unwrap_or_else(|e| panic!("{}", e.message()));
+    let connect = || {
+        let Value::Ctor(ok) = ask("Net.connect", std::slice::from_ref(&origin)) else { panic!("not a Result") };
+        (ok.a[0].clone(), l.accept().unwrap().0)
+    };
+    let recv = |s: &Value| ctor(&to_json(&ask("Net.recv", &[s.clone(), Value::Int(10)])));
+    // What the other side does takes a moment to arrive.
+    let speaks = || {
+        for _ in 0..400 {
+            if !net.quiet() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    };
+
+    let (s, mut other) = connect();
+    assert!(net.quiet());
+    other.write_all(b"hi").unwrap();
+    assert!(speaks());
+    assert_eq!(recv(&s).0, "Ok");
+    assert!(net.quiet());
+    drop(other);
+    assert!(speaks());
+    ask("Net.close", &[s]);
+
+    let (s, _other) = connect();
+    net.wait_for(Some(Duration::from_millis(1_500)));
+    let t0 = Instant::now();
+    let (c, why) = recv(&s);
+    assert!(c == "Err" && why.as_str().unwrap().contains("timed out after 1s"), "{c} {why}");
+    assert!(t0.elapsed() < Duration::from_secs(10));
 }

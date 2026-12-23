@@ -83,8 +83,9 @@ const ABOUT_LINES: usize = 16;
 const MAX_HISTORY: usize = 200;
 /// Search hits.
 const MAX_FIND: usize = 50;
-/// Longest query parameter accepted.
+/// Longest query parameter accepted, and the longest list of names.
 const MAX_PARAM: usize = 300;
+const MAX_LIST: usize = 4_000;
 /// A library's versions, newest first, read back this far.
 const MAX_VERSIONS: usize = 100;
 /// A request that takes longer is dropped.
@@ -117,7 +118,8 @@ pub(crate) async fn handle(svc: &ProjectService, tok: &TokenRecord, p: &str, que
     ) {
         return Ok(json_res(404, &json!({ "error": { "code": "missing", "message": format!("no such endpoint {p}") } })));
     }
-    if let Some((k, _)) = query.iter().find(|(k, v)| k.len() > 40 || v.len() > MAX_PARAM) {
+    let room = |k: &str| if k == "names" { MAX_LIST } else { MAX_PARAM };
+    if let Some((k, _)) = query.iter().find(|(k, v)| k.len() > 40 || v.len() > room(k)) {
         return Err(err("usage", format!("query parameter {} is too long", k.chars().take(40).collect::<String>())));
     }
     // Read from this program alone, so they need no reader.
@@ -364,6 +366,7 @@ async fn answer(envs: &mut Environments, tok: &TokenRecord, what: &str, q: &Hash
             add_docs(&mut v, &d);
             v
         }
+        "history" if q.contains_key("names") => histories(envs, &at, need("names")?, q.get("limit")).await?,
         "history" => history(envs, &at, &ns, &need_name()?, q.get("limit")).await?,
         "lib" => lib(envs, &ns, &map, need("alias")?, q.get("release").map(String::as_str).filter(|s| !s.is_empty())).await?,
         "release" => match &at.release {
@@ -900,12 +903,25 @@ fn functions_under(ty: &str) -> Vec<Value> {
 
 // ---------- history ----------
 
-async fn history(envs: &mut Environments, at: &At, ns: &NsMap, asked: &str, limit: Option<&String>) -> R<Value> {
+/// The branch that a history is asked of, and how many versions.
+fn asked_of<'a>(at: &'a At, limit: Option<&String>) -> R<(&'a str, usize)> {
     let Some(branch) = &at.branch else { return Err(err("usage", "history follows a branch: pass at=<branch> (default main)")) };
     let limit = match limit {
         None => 50,
         Some(l) => l.parse::<usize>().map_err(|_| err("usage", "limit is a number"))?.clamp(1, MAX_HISTORY),
     };
+    Ok((branch, limit))
+}
+
+/// Of several names at once, `names=a,b`: one that never was has no versions.
+async fn histories(envs: &mut Environments, at: &At, names: &str, limit: Option<&String>) -> R<Value> {
+    let (branch, limit) = asked_of(at, limit)?;
+    let names: Vec<String> = names.split(',').map(str::to_string).collect();
+    Ok(json!({ "names": envs.cb.name_histories(branch, &names, limit).await? }))
+}
+
+async fn history(envs: &mut Environments, at: &At, ns: &NsMap, asked: &str, limit: Option<&String>) -> R<Value> {
+    let (branch, limit) = asked_of(at, limit)?;
     // A name, or a hash in this namespace (a deleted name has a history too).
     let name = if ns.contains_key(asked) || !(asked.starts_with('#') || shadow_core::hash::has_hash_prefix(asked)) {
         asked.to_string()

@@ -66,7 +66,7 @@ use shadow_core::short_hash;
 use shadow_lang::core::sql_name;
 use shadow_runtime::atomic::{CONFLICT, TABLE_MADE, Transaction};
 use shadow_runtime::co::co_await;
-use shadow_runtime::eval::{Defs, EffectHandler, Error, Runtime, each_reached, rt_error, rt_error_with};
+use shadow_runtime::eval::{BUSY, Defs, EffectHandler, Error, Runtime, each_reached, rt_error, rt_error_with};
 use shadow_runtime::grown;
 use shadow_runtime::rules::{BROKEN, Is, Rule, broken, listed, rules_of};
 use shadow_runtime::tablecheck::{Did, Failed as FailedVersion, Moved, sql_state_key};
@@ -113,17 +113,7 @@ impl Conn {
 
     /// Run what waits and then these: what these did.
     pub(crate) fn ask(&mut self, stmts: Vec<Stmt>) -> Result<Vec<Answer>, Error> {
-        self.try_ask(stmts).map_err(|Failed { why, message }| {
-            let code = match why {
-                // Who asked runs again, and looks at its tables anew.
-                Why::Unmet => TABLE_MADE,
-                Why::Conflict => CONFLICT,
-                // Its transaction says which rule that is.
-                Why::Alike { index } if names_index(&index) => return rt_error_with(BROKEN, message, &[("index", &index)]),
-                Why::Alike { .. } | Why::Slow | Why::Other => "runtime",
-            };
-            rt_error(code, message)
-        })
+        self.try_ask(stmts).map_err(error_of)
     }
 
     /// The tables that a row waits to go into.
@@ -287,6 +277,20 @@ const GET_MANY_CHUNK: usize = 500;
 
 fn db_err(e: String) -> Error {
     rt_error("runtime", e)
+}
+
+/// A statement's failure as whoever asked for it can tell it from others.
+fn error_of(Failed { why, message }: Failed) -> Error {
+    let code = match why {
+        // Who asked runs again, and looks at its tables anew.
+        Why::Unmet => TABLE_MADE,
+        Why::Conflict => CONFLICT,
+        Why::Locked => BUSY,
+        // Its transaction says which rule that is.
+        Why::Alike { index } if names_index(&index) => return rt_error_with(BROKEN, message, &[("index", &index)]),
+        Why::Alike { .. } | Why::Slow | Why::Other => "runtime",
+    };
+    rt_error(code, message)
 }
 
 /// `msg` is of names and counts alone ([`told`]).
@@ -562,6 +566,13 @@ fn own_tables() -> [Stmt; 7] {
     ]
 }
 
+fn has_own_tables(c: &mut Conn) -> bool {
+    own_tables().into_iter().all(|s| {
+        let Stmt::Create { table, .. } = s else { return false };
+        run(c, Stmt::Count { table, cond: Expr::False }).is_ok()
+    })
+}
+
 impl SqlTables {
     /// Set up the engine's own tables, and bind the database to one environment: a
     /// database that holds another environment's tables is refused, so dev and prod
@@ -581,25 +592,41 @@ impl SqlTables {
             rules: Mutex::default(),
         };
         let mut c = t.conn()?;
-        t.migrate(&mut c, Lock::Setup, |c| {
-            let [meta, rest @ ..] = own_tables();
-            run(c, meta)?;
-            let holds = kept_meta(c, "format", &FORMAT.to_string())?;
-            if holds.parse().is_ok_and(|f: u32| f > FORMAT) {
-                return Err(Box::new(ShadowError::newer(format!("{} is in a form that", t.where_))));
+        // Another server may be at a migration, which can take long: one that finds all it needs
+        // doesn't wait for that.
+        let ready = match ["format", "env"].map(|k| meta(&mut c, k).ok().flatten()) {
+            [Some(format), Some(of)] => {
+                t.fits("format", &format)?;
+                t.fits("env", &of)?;
+                has_own_tables(&mut c)
             }
-            for s in rest {
-                run(c, s)?;
-            }
-            let of = kept_meta(c, "env", env)?;
-            if of != env {
-                let why = format!("{} holds the tables of environment {of}, not {env}; give each environment its own database", t.where_);
-                return Err(rt_error("config", why));
-            }
-            Ok(())
-        })?;
+            _ => false,
+        };
+        if !ready {
+            t.migrate(&mut c, Lock::Setup, |c| {
+                let [meta, rest @ ..] = own_tables();
+                run(c, meta)?;
+                t.fits("format", &kept_meta(c, "format", &FORMAT.to_string())?)?;
+                for s in rest {
+                    run(c, s)?;
+                }
+                t.fits("env", &kept_meta(c, "env", env)?)
+            })?;
+        }
         drop(c);
         Ok(t)
+    }
+
+    /// Refuses a database that says of itself what this build, or this environment, can't use.
+    fn fits(&self, key: &str, holds: &str) -> Result<(), Error> {
+        match key {
+            "format" if holds.parse().is_ok_and(|f: u32| f > FORMAT) => Err(Box::new(ShadowError::newer(format!("{} is in a form that", self.where_)))),
+            "env" if holds != self.env => {
+                let why = format!("{} holds the tables of environment {holds}, not {}; give each environment its own database", self.where_, self.env);
+                Err(rt_error("config", why))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Where the database is, without credentials.
@@ -1274,7 +1301,7 @@ impl SqlTables {
                 continue;
             }
             let Some(alike) = alike else { return Err(failed()) };
-            return Err(migration_err(format!("table {table}: {alike}, and this version says that no two may"), &[("table", table)]));
+            return Err(migration_err(format!("table {table}: {alike}, and the new version says that no two may"), &[("table", table)]));
         }
         Ok(out)
     }
@@ -1382,6 +1409,11 @@ impl SqlTables {
         Ok(())
     }
 
+    /// The version that the tables were made for last.
+    pub fn version(&self) -> Result<Option<String>, Error> {
+        meta(&mut self.reader()?, "version")
+    }
+
     /// What the database holds, as the store learns it (data/<env>/sql/state).
     pub fn state(&self) -> Result<Json, Error> {
         let mut c = self.reader()?;
@@ -1441,7 +1473,7 @@ impl SqlTables {
     pub(crate) fn make(&self, c: &mut Conn, d: &TableDef, h: &str) -> Result<bool, Error> {
         self.check(d)?;
         self.rules(h)?;
-        self.migrate(c, Lock::Migration, |c| {
+        self.migrate(c, Lock::Setup, |c| {
             if self.held(c, &d.name)?.is_some() {
                 return Ok(false);
             }
@@ -1610,6 +1642,11 @@ impl SqlTables {
     /// waits, and what is said of the table right after them is true of them.
     pub(crate) fn read_at_once(&self, op: &str, args: &[Value]) -> Result<Option<Value>, Error> {
         let (d, _, tag) = self.def(args.first().unwrap_or(&Value::Unit))?;
+        if !self.known.lock().unwrap().contains_key(&d.name) {
+            // This engine has only started. A migration would keep the transaction waiting that
+            // looks otherwise. If this fails, that finds out.
+            let _ = self.reader().and_then(|mut c| self.held(&mut c, &d.name));
+        }
         let Some((held, same)) = self.known(&d.name, &tag) else { return Ok(None) };
         let found = (held, vec![]);
         let Read { mut ask, take } = self.read(op, args, &d, &found)?;
@@ -1617,7 +1654,7 @@ impl SqlTables {
         let did = self.reader()?.try_ask(ask);
         match did {
             Ok(did) => take(&mut did.into_iter()).map(Some),
-            Err(e) if e.why == Why::Slow => Err(db_err(e.message)),
+            Err(e) if matches!(e.why, Why::Slow | Why::Locked) => Err(error_of(e)),
             // The table has other columns, the connection is gone, or the database can't do this
             // at once: the long way finds out.
             Err(_) => Ok(None),

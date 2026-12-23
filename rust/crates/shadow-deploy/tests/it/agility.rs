@@ -9,7 +9,7 @@ use shadow_deploy::sshsig::parse_public_key;
 use shadow_deploy::trust::{Signature, parse_signature};
 use shadow_deploy::{NS_APPROVE, NS_TRUST, Sign, SignedEntry, SoftwareSigner, Trust, TrustKey, sign_payload};
 
-fn ed(n: u8) -> SigningKey {
+pub fn ed(n: u8) -> SigningKey {
     SigningKey::from_bytes(&[n; 32])
 }
 
@@ -17,7 +17,7 @@ fn hybrid(principal: &str, n: u8) -> SoftwareSigner {
     SoftwareSigner::hybrid(principal, ed(n), [n.wrapping_add(100); 32])
 }
 
-fn key_of(s: &SoftwareSigner, kind: &str) -> TrustKey {
+pub fn key_of(s: &SoftwareSigner, kind: &str) -> TrustKey {
     let p = parse_public(s.public_key()).unwrap();
     TrustKey {
         key_id: p.key_id,
@@ -38,7 +38,7 @@ fn sign(s: &SoftwareSigner, v: &Value, ns: &str) -> Value {
 }
 
 /// A development root (software human keys) held by `humans`, threshold 1.
-fn root(humans: &[&SoftwareSigner], policy: Value) -> Trust {
+pub fn root(humans: &[&SoftwareSigner], policy: Value) -> Trust {
     let keys: Vec<TrustKey> = humans.iter().map(|h| key_of(h, "human")).collect();
     let mut p = json!({ "threshold": 1, "requireUV": false, "unenrolled": "relaxed", "approvalTtlMinutes": 60 });
     if let (Value::Object(m), Value::Object(extra)) = (&mut p, policy) {

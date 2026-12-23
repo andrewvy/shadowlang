@@ -21,6 +21,22 @@ use std::sync::{Arc, Mutex};
 /// A store that notes what it is asked.
 struct Asks(Arc<HttpStore>, Mutex<Vec<String>>);
 
+/// One from before a history could be asked for many names.
+struct Older(Asks);
+
+#[async_trait::async_trait]
+impl RemoteEnvs for Older {
+    async fn env_call(&self, env: &str, op: &str, body: Value) -> shadow_deploy::Result<Value> {
+        self.0.env_call(env, op, body).await
+    }
+    async fn ask(&self, path: &str) -> shadow_deploy::Result<Value> {
+        match path.contains("names=") {
+            true => Err(Box::new(shadow_core::error::ShadowError::simple("usage", "name the definition: ?name="))),
+            false => self.0.ask(path).await,
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl RemoteEnvs for Asks {
     async fn env_call(&self, env: &str, op: &str, body: Value) -> shadow_deploy::Result<Value> {
@@ -279,6 +295,47 @@ async fn pages_read_environments_requests_reviews_and_the_trust_log() {
     let (st, _) = api(&svc.url, &reader, "POST", "/v1/deploy/envs", Some(json!({}))).await;
     assert_eq!(st, 404);
     svc.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_histories_of_many_names_are_asked_for_in_one_call() {
+    let dir = tmp();
+    let svc = start(dir.clone()).await;
+    let its = || store(&svc, &add_token(&dir, "agent:claude", &["write".into()], None).unwrap());
+    let with = |remote: Option<Arc<dyn RemoteEnvs>>| {
+        let s: Arc<dyn ObjectStore> = its();
+        Environments::new(Codebase::new(s.clone()), Keyring::new(tmp(), s).unwrap(), EnvOptions { remote, ..Default::default() })
+    };
+    let asks = Arc::new(Asks(its(), Mutex::new(vec![])));
+    let mut envs = with(Some(asks.clone()));
+    envs.cb.init().await.unwrap();
+    for (n, intent) in [(1, "One"), (2, "Two")] {
+        let source = Some(format!("fn a.one(): Int {{ {n} }}\nfn b(): Int {{ a.one() }}"));
+        let req = EditRequest { source, intent: intent.into(), author: "agent:claude".into(), ..Default::default() };
+        envs.cb.edit("main", &req).await.unwrap();
+    }
+    let names: Vec<String> = ["a.one", "b", "nope"].map(String::from).into();
+    let told = envs.histories("main", &names, 40).await;
+    let said = |h: &shadow_codebase::NameHistory| h.versions.iter().map(|v| format!("{} {}", v.op, v.intent)).collect::<Vec<_>>().join(", ");
+    assert_eq!(told.iter().map(said).collect::<Vec<_>>(), ["replace Two, add One", "propagate Two, add One", ""]);
+    assert_eq!(*asks.1.lock().unwrap(), ["/v1/code/history?at=main&names=a.one,b,nope&limit=40"]);
+
+    // An older Hub is asked for one after the other, and without one it is worked out here.
+    let older = Arc::new(Older(Asks(its(), Mutex::new(vec![]))));
+    let json = |all: Vec<shadow_codebase::NameHistory>| serde_json::to_value(all).unwrap();
+    let told = json(told);
+    assert_eq!(json(with(None).histories("main", &names, 40).await), told);
+    let one_by_one = with(Some(older.clone())).histories("main", &names, 40).await;
+    assert_eq!((one_by_one[2].complete, one_by_one[2].versions.len()), (false, 0), "it says nothing of a name that never was");
+    assert_eq!(json(one_by_one[..2].to_vec()).as_array().unwrap()[..], told.as_array().unwrap()[..2]);
+    assert_eq!(older.0.1.lock().unwrap().len(), 3);
+
+    // As many in one as an address holds.
+    let many: Vec<String> = (0..400).map(|n| format!("some.long.name.{n}")).collect();
+    asks.1.lock().unwrap().clear();
+    assert_eq!(envs.histories("main", &many, 40).await.into_iter().map(|h| h.name).collect::<Vec<_>>(), many);
+    let asked = asks.1.lock().unwrap();
+    assert!(asked.len() > 2 && asked.iter().all(|a| a.len() < 2000), "{}", asked.len());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

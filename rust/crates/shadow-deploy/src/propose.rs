@@ -41,10 +41,17 @@ pub struct Landed {
     pub link: Option<String>,
 }
 
-/// The same change, when it waits already: asking for it again doesn't add another one.
+/// The same change, when it waits already: asking for it again doesn't add another one. Anyone who
+/// writes to the store can leave one there, so it isn't one made later than this one: a key in it
+/// would count for longer than whoever signs it asks for.
 async fn asked_before(store: &dyn ObjectStore, log: &Trust, entry: &Value) -> Result<Option<Value>> {
-    let what = timeless(entry);
-    Ok(list_pending_trust(store, log).await?.into_iter().map(|p| p.se.entry).find(|e| timeless(e) == what))
+    let (what, now) = (timeless(entry), made(entry));
+    let same = |e: &Value| made(e).is_some_and(|m| Some(m) <= now) && timeless(e) == what;
+    Ok(list_pending_trust(store, log).await?.into_iter().map(|p| p.se.entry).find(same))
+}
+
+fn made(entry: &Value) -> Option<i64> {
+    entry.get("time").and_then(Value::as_str).and_then(parse_iso)
 }
 
 /// An entry without when it was made, and what the environment served then. An agent's key counts for
@@ -54,7 +61,7 @@ fn timeless(entry: &Value) -> Value {
     if let Some(r) = e.get_mut("rule").and_then(Value::as_object_mut) {
         r.remove("adopt");
     }
-    let made = e.get("time").and_then(Value::as_str).and_then(parse_iso);
+    let made = made(entry);
     if let Some(m) = e.as_object_mut() {
         m.remove("time");
     }
@@ -73,11 +80,17 @@ pub fn landed(log: &Trust, entry: &Value) -> String {
 /// Add signatures to an entry and land it once enough humans signed; otherwise keep it in
 /// pendingtrust/<id> for the others.
 pub async fn sign_and_land(store: &dyn ObjectStore, log: &Trust, entry: Value, signers: &[&dyn Sign]) -> Result<Landed> {
+    let vouches_for = |e: &Value| e.pointer("/rule/adopt").cloned();
+    let shown = vouches_for(&entry);
     let mut entry = asked_before(store, log, &entry).await?.unwrap_or(entry);
     trust::known_entry(&entry)?;
     trust::refuse_over(store, &entry).await?;
     if !signers.is_empty() {
         entry = as_of_now(store, &entry).await?;
+        if vouches_for(&entry) != shown {
+            let env = entry.get("env").and_then(Value::as_str).unwrap_or_default();
+            return Err(err("raced", format!("{env} changed while it was shown, and signing this vouches for what it serves: run the command again")));
+        }
     }
     let id = change_id(&entry);
     let existing = load_pending_trust(store, &id).await?;

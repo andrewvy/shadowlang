@@ -573,7 +573,7 @@ fn priorityLabel(p: Priority): Text {
 
 Without a file that has the function, `shadow scratch priorityLabel --out edit.shd` writes its source to one, and `shadow save edit.shd` saves what you change there.
 
-`~` is your change. `report` uses `showTask`, which uses `priorityLabel`, so both of them use the new one from now on, which gives them new hashes too. You didn't touch them, and you didn't have to. That holds for a file with all of them too: only what reads differently is your change, so two people who each save the whole file only get in each other's way where both changed the same definition.
+`~` is your change. `report` uses `showTask`, which uses `priorityLabel`, so both of them use the new one from now on, which gives them new hashes too. You didn't touch them, and you didn't have to. That holds for a file with all of them too: only what reads differently is your change. Section 11 says what happens when somebody else changes `main` in the meantime.
 
 Two functions with the same body have the same hash, but they are still two functions. A caller stays with the name it was written with: editing one of them moves that one's callers and leaves the other's alone.
 
@@ -1337,7 +1337,7 @@ promote dev: #586c7c0157 -> #5c06b0c81b
   table todos: 1 row on to Todo (#626d2df8a2)
 ```
 
-Before serving the new version, the server migrated the table: in one transaction, every row went through `todoFromV1`, and no request ran on the new version until that had finished. With many rows that takes a while. Until then the version before goes on answering, and requests that write wait.
+Before serving the new version, the server migrated the table: in one transaction, every row went through `todoFromV1`, and no request ran on the new version until that had finished. With many rows that takes a while. Until then the version before goes on answering, also on a server that starts meanwhile, and a write waits for up to 20 seconds. After that it is not made, and its request is answered with `503`.
 
 ```sh
 curl localhost:8080/todos/1     # {"done":false,"due":"","title":"water plants"}
@@ -1414,9 +1414,9 @@ The same types become `BIGINT`, `TEXT`, `BOOLEAN`, `BYTEA` and `JSONB`. This is 
 
 Rows mean the same on every database. `JSONB` keeps the names of an object in an order of its own, so two `Json` values with the same names and values are equal (`==`) in whatever order they are written. Postgres has no text with a NUL character (`\u{0}`), so no table takes one, in a row or in a key.
 
-A password goes in the URL (`postgres://app:secret@db.example.com:5432/myapp`), and signing in uses SCRAM-SHA-256, Postgres's default. The connection uses TLS when the server offers it, and checks the server's certificate. Add `?sslmode=require` to refuse a server without TLS, or `?sslmode=disable` for a database on the same private network that has no TLS. Each server keeps up to 10 connections open and shares them between requests; `?pool=30` changes that.
+A password goes in the URL (`postgres://app:secret@db.example.com:5432/myapp`), and signing in uses SCRAM-SHA-256, Postgres's default. The connection uses TLS when the server offers it, and checks the server's certificate. Add `?sslmode=require` to refuse a server without TLS, or `?sslmode=disable` for a database on the same private network that has no TLS. Each server keeps up to 10 connections open and shares them between requests; `?pool=30` changes that. When the database has restarted, the server connects to it again by itself.
 
-Either way, migrations run on swap as above. If any row fails, nothing changes and the server keeps serving the version it had. `promote` then ends with an error (exit code 1) that says why, and the server's log names the row. The server tries again by itself. `promote` and `rollback` check the migration paths against what the database holds (the server tells the store) without opening it, so a one-way change blocks rollback straight away. Run `shadow gc` with the same `--data` or `--db` as the server, so it can see which stored files the rows use.
+Either way, migrations run on swap as above. If any row fails, nothing changes and the server keeps serving the version it had, also after a restart. `promote` then ends with an error (exit code 1) that says why, and the server's log names the row. The server tries again by itself. `promote` and `rollback` check the migration paths against what the database holds (the server tells the store) without opening it, so a one-way change blocks rollback straight away. Run `shadow gc` with the same `--data` or `--db` as the server, so it can see which stored files the rows use.
 
 A database belongs to one environment: pointing `dev` at `prod`'s database is refused. Database support comes in separate **drivers**, versioned on their own, so a new database release never waits for a new Shadowlang. The SQLite and Postgres drivers are built into `shadow`, and a URL's scheme picks the driver.
 
@@ -2204,13 +2204,39 @@ shadow run shout hey --on sandbox/me        # HEY!
 shadow merge sandbox/me
 ```
 
-**Hash-guarded edits.** An agent reads the codebase at some version and later sends an edit with `--base <version>`, by the version's name or its digits. If someone else changed *other* definitions in the meantime, the edit is replayed on top automatically. If someone changed a definition this edit also touches, it is rejected:
+**Files that others change too.** Your file has more in it than your change: also what somebody else, or an agent, has changed on `main` since you last saved it. `shadow save` remembers what the file said then. So it saves what you changed, and leaves the rest as it is on `main`:
 
 ```
-error[S0501]: stale base: greet changed since #5a3ac92270. Re-read and re-plan.
+✓ main is now lofty-maple c749a1
+  ~ home
+  ! greet is newer on main and stays as it is there: "Greet in the evening" by agent:helper, 5 min ago
+    shadow pull hello.shd brings this into the file
 ```
 
-Nobody's work is silently overwritten, and there are never text-merge conflicts to untangle.
+`shadow pull hello.shd` writes the newer `greet` into your file, and `shadow pull` alone does so in every file that you saved. If you both changed `greet`, nothing is saved, and the error shows what `main` has:
+
+```
+error[S0501]: `greet` was changed here and on main
+ --> hello.shd:1:4
+  |
+1 | fn greet(name: Text): Text { "Hey, ${name}!" }
+  |    ^^^^^
+  |
+  = note: on main: "Greet in the evening" by agent:helper, 5 min ago
+  = note: main has it as
+
+      fn greet(name: Text): Text {
+        "Good evening, ${name}!"
+      }
+
+help: put both changes into hello.shd, then `shadow save hello.shd --replace`
+```
+
+A file that was never saved in your folder, such as one in a fresh clone, is compared with what `main` had before. If it has a definition as that was before, it may be an old copy, so nothing is saved either. `shadow pull` brings it up to date. If you went back on purpose, `--replace` saves it as it is.
+
+An agent that reads the code at some version and sends its edit later says so with `--base <version>`, by the version's name or its digits. What others changed since is then kept or refused in the same way.
+
+Nobody's work is silently overwritten, and lines that only stand next to each other never conflict.
 
 **Connecting an agent.** `shadow mcp` runs an MCP server that any MCP-capable agent (Claude Code, for example) can use. It provides tools to list, view and query the code, submit edits, run tests, check evidence, and request a promotion. Add it to the agent's MCP config:
 
@@ -2605,7 +2631,7 @@ The checker follows labelled data and enforces a few rules:
   ```
 
   The same goes for a streamed answer, a socket, a live view and a guard's refusal. Promote checks it again, for a handler that only the environment names (`--route`) and for an impl that has changed since. A key that another server asks for is best kept as an environment secret: `Request.withAuth` sends it without your code reading it.
-- **What is stored keeps its label** (`S0347`). A row that is read back has the labels of its type's fields, and no others. So labelled data goes into a table only in a field with that label. `Table.put(notes, id, Note { by: m.email })` is an error until `Note` says `by: Text @Personal`. The same goes for what a table's migrations give back and for what `Workflows.signal` sends. A key, a text in `Db.put`, an object and a file have no place for a label: they may hold personal data, but no secrets. `Seal.seal` makes a text of a secret that may go anywhere.
+- **What is stored keeps its label** (`S0347`). A row that is read back has the labels of its type's fields, and no others. So labelled data goes into a table only in a field with that label. `Table.put(notes, id, Note { by: m.email })` is an error until `Note` says `by: Text @Personal`. The same goes for what a table's migrations give back and for what `Workflows.signal` sends. A job runs later, maybe as newer code, so its parameter needs the label, as in `fn remind(email: Text @Personal)`. A key, a text in `Db.put`, an object, a file and an asset have no place for a label: they may hold personal data, but no secrets. Seal it to keep it there: `asPublic(Seal.seal("keys", Secret.wrap(m.apiKey)), "only this server can open it")`.
 - **Results say what they carry** (`S0341`). A function may pass on what its parameters carry, but if it reads a labelled field and returns it, the result's label must say so, as `contact` does. The error's help shows you the label to add.
 - **A labelled parameter limits what it accepts** (`S0342`). `fn mail(to: Text @Personal)` refuses `@Secret` data.
 - **A function that comes as a value says what it takes** (`S0345`). Of a parameter such as `send`, the checker knows only the type, and it may log what it is given. So it takes labelled data only if its type has the label, and then nobody can pass a function there that logs it. The same goes for the operations of your own effects, which any handler may answer. Those of the environment that a handler may answer, such as `Db.get` and `RateLimit.take`, may be given personal data, but no secrets. A function type that performs nothing, such as `fn(Text) -> Int`, needs no label: all it can do is give the data back.
@@ -2625,7 +2651,11 @@ The checker follows labelled data and enforces a few rules:
   }
   ```
 
-  `Secrets.matches` and `Secret.equals` compare a whole environment secret, so they need no `asPublic`. How long code takes, and whether it fails on its own, as in a division by zero, is not checked.
+  Which rows a query finds is decided too. So no query looks for rows by a `@Secret` field, or sorts by one. To find a member by a key, keep the key's hash in a field without the label, and look for that.
+
+  The same goes for what an operation is asked to do. A secret can't choose the table that is read or written, the row that `Table.delete` deletes, the run that `Workflows.signal` goes to, or when a job runs. `Table.swap` changes a row only if all of it is as expected, so it isn't for rows with a `@Secret` field. `Table.update` sees the row that is there, and can go by another field, such as a version number.
+
+  `Secrets.matches(Secrets.get("webhook"), given)` needs no `asPublic`: nothing there has a label, and code can't take a `Secret` apart. Wrapping labelled data in a `Secret` doesn't take its label off, and neither does sealing it. How long code takes, and whether it fails on its own, as in a division by zero, is not checked.
 
 Printing a value with a derived `Show` masks labelled fields: `Member { apiKey: <masked>, email: <masked>, id: "m1" }`. When labelled data really may go somewhere, say why in the code with `asPublic(value, "reason")`, as in `asPublic(Response.json(201, m), "a new key, shown once to its owner")`. It performs the irreversible `Declassify` effect, so it appears in the effect delta, and in approvals on strict environments. The reason is recorded, never the value.
 
@@ -3080,6 +3110,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Help | `shadow` (the commands to start with), `shadow help <command>`, `shadow help all` |
 | Start | `shadow init` (branch `main` with `std` pinned, and a `dev` environment) |
 | Add or change code | `shadow save file.shd [--intent "why"] [--promote]` (or `shadow edit`, the same command); without a file of it, `shadow scratch name --out edit.shd`, then `shadow save edit.shd` |
+| What others changed | stays when you save a file; `shadow pull [file.shd]` brings it into yours, `shadow save file.shd --replace` when the file has both changes |
 | Warnings and fixes | `shadow fix file.shd [--maybe] [--dry-run]`, `shadow lint [file]`, `shadow lint list`, `shadow lint set <lint> allow/warn/deny`, `-A/-W/-D <lint>` |
 | Explain | `shadow explain S0302`, `shadow explain unused_effect` |
 | Rename / delete | `shadow rename old new` (or `shadow rename '#hash' Name` to name an old version), `shadow delete name` |
@@ -3112,4 +3143,4 @@ Common flags: `--on <branch>`, `--as <principal>` (a label for who acted; it gra
 
 Until 1.0, a new version can ask you to change your code. [What stays the same in 1.x](compatibility.md) says what 1.0 will promise.
 
-A handler's clause resumes at most once, so you can't write backtracking search with handlers yet, and a producer can't be paused and picked up later from outside its `handle` (as zipping two generators would need). A live view's model lives in the server's memory for each connection: a reconnect starts again from `init`, and a promote that changes the model's type reloads open pages (there is no model migration yet). Labels follow data, not what can be concluded from it: whether a secret equals some text is Public. Two types can't refer to each other. A derived `Decode` reports only the first field that doesn't fit. There's no shared audit log of releases yet: a registry you don't run can still withhold a new version from you (it can't forge one). Tables have no indexes yet. A table's key type can't change. Outside a transaction, jobs are queued separately from table writes, so a request that fails after `Jobs.enqueue` still leaves the job queued, and promote's check of waiting jobs sees the queue only when the Hub and the servers share the environment's store.
+A handler's clause resumes at most once, so you can't write backtracking search with handlers yet, and a producer can't be paused and picked up later from outside its `handle` (as zipping two generators would need). A live view's model lives in the server's memory for each connection: a reconnect starts again from `init`, and a promote that changes the model's type reloads open pages (there is no model migration yet). Labels don't follow time: how long code takes, and whether it fails on its own, may say something about a secret. Two types can't refer to each other. A derived `Decode` reports only the first field that doesn't fit. There's no shared audit log of releases yet: a registry you don't run can still withhold a new version from you (it can't forge one). A table's key type can't change. Outside a transaction, jobs are queued separately from table writes, so a request that fails after `Jobs.enqueue` still leaves the job queued, and promote's check of waiting jobs sees the queue only when the Hub and the servers share the environment's store.

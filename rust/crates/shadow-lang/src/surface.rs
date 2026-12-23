@@ -491,6 +491,15 @@ pub enum DocTarget {
     Guide { name: String },
 }
 
+impl DocTarget {
+    /// The definition, namespace or guide that it is about.
+    pub fn name(&self) -> &str {
+        match self {
+            DocTarget::Def { name } | DocTarget::Member { name, .. } | DocTarget::Page { name } | DocTarget::Guide { name } => name,
+        }
+    }
+}
+
 /// A `///` block as written: its text with the `///` taken off, and where it starts.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SourceDoc {
@@ -519,4 +528,7 @@ pub struct ParsedFile {
     pub imports: Vec<Import>,
     /// The declarations written `pub`.
     pub public: Vec<String>,
+    /// Where each definition stands, and each `doc Name`, in the order of the file: from its first
+    /// token, which may be of an attribute, to its last.
+    pub places: Vec<(DocTarget, Span)>,
 }

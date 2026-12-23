@@ -182,7 +182,7 @@ async fn a_promote_ends_with_an_error_if_the_server_cannot_change_the_tables() {
         (o.status.code(), String::from_utf8_lossy(&o.stdout).into_owned())
     };
     let (code, said) = ends(&["promote", "live"]);
-    let why = "table links: 2 rows have the same `url` as another row, and this version says that no two may";
+    let why = "table links: 2 rows have the same `url` as another row, and the new version says that no two may";
     let end = format!(
         "\n    rules: +unique on `url`\n✓ live is now {}\n  the server stays on {}: {why}\n  \
          Once that is put right, it goes on by itself. To take the change back: shadow rollback live\n",

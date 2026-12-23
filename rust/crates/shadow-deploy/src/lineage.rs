@@ -12,10 +12,11 @@ use crate::env::Environments;
 use crate::records::{PendingRequest, find_version};
 use crate::requests::title_of;
 use crate::{Result, err};
+use futures::StreamExt;
 use futures::future::join_all;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use shadow_codebase::{BranchPtr, Codebase, PatchObj};
+use shadow_codebase::{BranchPtr, Codebase, NameHistory, PatchObj};
 use shadow_core::version::is_name;
 use shadow_store::PARALLEL_READS;
 use shadow_store::http::encode_component;
@@ -562,6 +563,49 @@ impl Environments {
         let m = moves(&self.cb, &mut History::default(), from, to).await?;
         let some = |all: &[Step]| all.iter().map(|(_, p)| Said::of(p)).collect();
         Some((some(&m.brings), some(&m.takes_back)))
+    }
+
+    /// What was done to each of these names on a branch ([`Codebase::name_histories`]), asked of
+    /// the Hub where there is one. A history that can't be read is empty, and not complete.
+    pub async fn histories(&self, branch: &str, names: &[String], limit: usize) -> Vec<NameHistory> {
+        let unread = |name: &String| NameHistory { name: name.clone(), ..Default::default() };
+        let Some(hub) = self.remote() else {
+            return match self.cb.name_histories(branch, names, limit).await {
+                Ok(all) => all,
+                Err(_) => names.iter().map(unread).collect(),
+            };
+        };
+        // Many in one call, as long as an address may be.
+        const LONGEST: usize = 1500;
+        let mut groups: Vec<Vec<&String>> = vec![];
+        let mut long = LONGEST;
+        for name in names {
+            long += name.len() + 3;
+            if long > LONGEST {
+                groups.push(vec![]);
+                long = name.len();
+            }
+            groups.last_mut().expect("just pushed").push(name);
+        }
+        let hub = &hub;
+        let of = |what: String| async move { hub.ask(&format!("/v1/code/history?at={}&{what}&limit={limit}", encode_component(branch))).await };
+        let mut out = vec![];
+        for group in groups {
+            let all: Vec<String> = group.iter().map(|n| encode_component(n)).collect();
+            let all = of(format!("names={}", all.join(","))).await.ok().and_then(|v| Vec::<NameHistory>::deserialize(&v["names"]).ok());
+            match all.filter(|all| all.len() == group.len()) {
+                Some(all) => out.extend(all),
+                // An older Hub answers for one at a time.
+                None => {
+                    let each = group.iter().map(|name| async {
+                        let one = of(format!("name={}", encode_component(name))).await.ok().and_then(|v| NameHistory::deserialize(v).ok());
+                        one.unwrap_or_else(|| unread(name))
+                    });
+                    out.extend(futures::stream::iter(each).buffered(8).collect::<Vec<_>>().await);
+                }
+            }
+        }
+        out
     }
 
     /// What a Hub says about a branch's changes and what stands beside them, in one call. None

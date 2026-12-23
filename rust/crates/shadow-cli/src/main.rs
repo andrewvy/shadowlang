@@ -15,6 +15,7 @@ mod libcli;
 mod machines;
 mod rehash;
 mod requestcli;
+mod saving;
 mod servers;
 mod standing;
 mod storecli;
@@ -46,6 +47,7 @@ use shadow_deploy::{Sign, SshKeygenSigner};
 use shadow_lang::core::table_library;
 use shadow_lang::diagnostics::{RenderOpts, close_matches, diagnostic_json, explain, explain_index, render_all, render_warnings};
 use shadow_lang::lint::{GROUPS, Level, LintConfig, check_lint_name};
+use shadow_tools::saved;
 use shadow_tools::workbench::{Diag, SaveOptions, SaveResult, is_workbench, save_workbench, split_doc};
 use std::collections::HashMap;
 use std::io::IsTerminal;
@@ -86,6 +88,7 @@ Share
   shadow hub login <address>          sign in to a Hub, then `shadow hub project create`
   shadow fork main <branch>           make a branch; `--on <branch>` works on it
   shadow request open <branch>        offer its changes for review
+  shadow pull [file]                  bring what others changed into your files
   shadow lib add <owner/name>         use a library; `shadow lib search` finds one
 
 shadow help <command>                 all that a command does
@@ -95,9 +98,14 @@ const HELP: &str = "Codebase
   shadow init [--no-dev] [--no-std]         create a workspace in ./.shadow (or $SHADOW_HOME), and an
               [--no-agents]                 AGENTS.md that tells coding agents how to work in it
   shadow save <file|-> [--intent ..] [--base <version>]   add or change what a file defines (a Markdown file,
-                                            docs/intro.md, is the guide `intro`; README.md is the front page)
+                                            docs/intro.md, is the guide `intro`; README.md is the front page);
+                                            what others changed since stays as it is on the branch
   shadow save <file> <file>...              one change per file, in order, in one process
   shadow save <file> --promote[=<env>]      then run the tests and promote the branch (to dev, or <env>)
+  shadow save <file> --replace[=<name>,..]  save it although others changed the same: it has both changes, or
+                                            goes back on purpose; with names, these as the file has them
+  shadow pull [<file>..]                    bring what others changed on the branch into these files, or into
+                                            all that you saved to it
   shadow edit <file>                        the same as save
   shadow rename <old> <new> | delete <name>
   shadow ls [<text>] [--long]               the names, or only those whose name or type has the text; a long
@@ -376,6 +384,7 @@ const SWITCHES: &[&str] = &[
     "any",
     "check",
     "promote",
+    "replace",
     "md",
     "with-dependents",
     "no-browser",
@@ -496,6 +505,7 @@ const USAGE: &[(&str, &[&str], usize)] = &[
     ("workflows", &["[env]|cancel"], 0),
     ("find", &["<query>"], 1),
     ("save", &["<file>.."], 1),
+    ("pull", &["[file].."], 0),
     ("store", &["serve|token|verify|rehash|upgrade|repack|info"], 1),
     ("hub", &["login|logout|me|sessions|project|use|open|token|org|registry|bucket|server|join|serve|check|operator|plan|invite|fly"], 0),
     ("trust", &["init|show|pending|sign|add-key|revoke|env|branch|hub|algorithms"], 1),
@@ -663,10 +673,14 @@ fn cli_main() -> ExitCode {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
             let v = e.to_json();
+            let opts = RenderOpts { source: e.source.as_deref(), file: e.file.as_deref(), color: stderr_color() };
             if json {
-                println!("{}", serde_json::to_string_pretty(&json!({ "error": diagnostic_json(&v, &RenderOpts::default()) })).unwrap_or_default());
+                let mut d = diagnostic_json(&v, &opts);
+                if let Some(file) = &e.file {
+                    d["file"] = json!(file);
+                }
+                println!("{}", serde_json::to_string_pretty(&json!({ "error": d })).unwrap_or_default());
             } else {
-                let opts = RenderOpts { source: e.source.as_deref(), file: e.file.as_deref(), color: stderr_color() };
                 eprintln!("{}", render_all(&v, &opts));
             }
             ExitCode::from(1)
@@ -1060,7 +1074,10 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                 Some(version) => Some(ws.envs.version_of(version).await?.0),
                 None => None,
             };
+            let replace = saving::replace(a, &files)?;
             let (mut results, mut branch) = (vec![], branch);
+            // The files of which there was nothing to save.
+            let mut same: Vec<String> = vec![];
             for file in files.iter().copied() {
                 let source = read_source(file)?;
                 // What `shadow scratch` wrote says which versions it was changed from.
@@ -1077,43 +1094,41 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                     branch = saved.branch;
                     continue;
                 }
-                // A Markdown file is a guide, named by its file: `docs/intro.md` is `intro`, and
-                // `README.md` (any case) is the branch's README, its front page.
-                let guide = file
-                    .strip_suffix(".md")
-                    .or_else(|| file.strip_suffix(".MD"))
-                    .map(|f| f.rsplit(['/', '\\']).next().unwrap_or(f).to_string())
-                    .map(|g| if g.eq_ignore_ascii_case("readme") { shadow_codebase::docs::README.to_string() } else { g });
-                if let Some(g) = &guide
-                    && g != shadow_codebase::docs::README
-                    && (g.is_empty() || !g.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'))
-                {
-                    return Err(err_help(
-                        "usage",
-                        format!("a guide's file name must be lower case letters, digits and dashes, like `getting-started.md` (not `{g}.md`)"),
-                        "S0802",
-                        &[],
-                    ));
-                }
-                let req = EditRequest {
-                    source: if guide.is_some() { None } else { Some(source.clone()) },
-                    guides: guide.iter().map(|g| (g.clone(), source.clone())).collect(),
-                    author: ws.identity.clone(),
-                    intent: a.flag("intent").unwrap_or_default().to_string(),
-                    base: base.clone(),
-                    lints: Some(lints.clone()),
-                    assets: asset_files(&source, file),
-                    ..Default::default()
+                let done = if file == "-" {
+                    // Nothing says what it was changed from.
+                    let req = EditRequest {
+                        source: Some(source.clone()),
+                        author: ws.identity.clone(),
+                        intent: a.flag("intent").unwrap_or_default().to_string(),
+                        base: base.clone(),
+                        lints: Some(lints.clone()),
+                        assets: asset_files(&source, file),
+                        ..Default::default()
+                    };
+                    let edit = ws.envs.cb.edit(&branch, &req).await.map_err(with_source(&source, file))?;
+                    saved::Outcome { edit, left: vec![], replaced: vec![], gone: vec![] }
+                } else {
+                    let (author, intent) = (ws.identity.clone(), a.flag("intent").unwrap_or_default());
+                    let (lints, replace) = (lints.clone(), replace.clone());
+                    let o = saved::Options { branch: &branch, base: base.as_deref(), author: &author, intent, lints, replace };
+                    saving::save(ws, file, &source, &o).await?
                 };
-                let r = ws.envs.cb.edit(&branch, &req).await.map_err(with_source(&source, file))?;
+                let r = &done.edit;
                 let ro = RenderOpts { source: Some(&source), file: Some(label(file)), color: false };
                 let warnings: Vec<Value> = r.warnings.iter().map(|w| diagnostic_json(w, &ro)).collect();
-                let mut data = to_v(&r);
+                let mut data = to_v(r);
                 data["warnings"] = json!(warnings);
+                saving::add_json(&mut data, &done);
                 if json && files.len() > 1 {
                     results.push(data);
                 } else {
-                    out(json, &format_edit(&mut ws.envs.cb, &look, &branch, label(file), &r).await?, data);
+                    let beside = saving::beside_it(&look, &branch, label(file), &done);
+                    if r.noop && beside.is_empty() && files.len() > 1 {
+                        same.push(file.into());
+                    } else {
+                        let said = format_edit(&mut ws.envs.cb, &look, &branch, label(file), r).await?;
+                        out(json, &std::iter::once(said).chain(beside).collect::<Vec<_>>().join("\n"), data);
+                    }
                 }
                 if !json && !r.warnings.is_empty() {
                     let ro = RenderOpts { color, ..ro };
@@ -1122,6 +1137,8 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             }
             if json && files.len() > 1 {
                 out(json, "", json!(results));
+            } else if !same.is_empty() {
+                println!("{branch} has all of {} already", look.names(&same, branch.len() + 20));
             }
             if a.has("promote") {
                 // `--promote` alone is for dev, `--promote=prod` for another.
@@ -1134,6 +1151,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             }
             Ok(0)
         }
+        "pull" => saving::pull(ws, a, json, &branch, &look).await,
         "fix" => fix_command(ws, a, json, &branch, lints).await,
         "lint" => lint_command(ws, a, json, &branch, lints).await,
         "rename" => {
@@ -3154,7 +3172,8 @@ async fn landed(ws: &mut Workspace, a: &Args, json: bool, r: Landed) -> R<u8> {
 async fn sign_trust_change(ws: &mut Workspace, a: &Args, id: &str, json: bool) -> R<u8> {
     let trust = ws.envs.trust().await?.ok_or_else(|| err("usage", "this store has no trust root yet: shadow trust init"))?;
     let (se, _) = load_pending_trust(ws.store.as_ref(), id).await?.ok_or_else(|| err("missing", format!("no pending trust change {id}")))?;
-    let what = trust.describe_change(&renew::as_of_now(ws.store.as_ref(), &se.entry).await?).join("\n");
+    let entry = renew::as_of_now(ws.store.as_ref(), &se.entry).await?;
+    let what = trust.describe_change(&entry).join("\n");
     if json {
         eprintln!("{what}\n")
     } else {
@@ -3162,7 +3181,7 @@ async fn sign_trust_change(ws: &mut Workspace, a: &Args, id: &str, json: bool) -
     }
     let signers = approvers(ws, a, a.flag("key")).await?;
     let refs: Vec<&dyn Sign> = signers.iter().map(|s| s.as_ref()).collect();
-    let r = sign_and_land(ws.store.as_ref(), &trust, se.entry, &refs).await?;
+    let r = sign_and_land(ws.store.as_ref(), &trust, entry, &refs).await?;
     landed(ws, a, json, r).await
 }
 

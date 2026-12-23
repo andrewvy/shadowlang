@@ -415,21 +415,20 @@ fn timeout(rt: &Runtime, ms: i64, req: Value, next: Value) -> R<Value> {
     }
 }
 
-/// The answer to a request stopped after `ms`: `503 timeout`. Effects already performed are not
-/// undone (a timeout is not a transaction): when the run had changed something since its event
-/// number `since` (an effect other than a read), the message says so and there is no
-/// `retry-after`; when it had only read, `retry-after: 1`.
+/// The answer to a request stopped after `ms`: `503 timeout`.
 pub fn timed_out(rt: &Runtime, ms: i64, since: usize) -> R<Value> {
+    not_now(rt, TIMEOUT, &format!("this request took longer than {ms} ms and was stopped"), since)
+}
+
+/// A 503 to a request that ended early. Effects already performed are not undone (this is not a
+/// transaction): when the run had changed something since its event number `since` (an effect
+/// other than a read), the message says so and there is no `retry-after`; when it had only read,
+/// `retry-after: 1`.
+pub fn not_now(rt: &Runtime, code: &str, message: &str, since: usize) -> R<Value> {
     let changed = rt.events()[since..].iter().any(|ev| !READ_OPS.contains(&ev.op.as_str()));
     let mut f = Fields::new();
-    f.insert("code".into(), Value::text(TIMEOUT));
-    f.insert(
-        "message".into(),
-        Value::text(format!(
-            "this request took longer than {ms} ms and was stopped{}",
-            if changed { " after it had already changed something, which is not undone" } else { "" }
-        )),
-    );
+    f.insert("code".into(), Value::text(code));
+    f.insert("message".into(), Value::text(format!("{message}{}", if changed { " after it had already changed something, which is not undone" } else { "" })));
     f.insert("status".into(), Value::Int(503));
     let res = error_to_response(&Value::rec(f))?;
     if changed {

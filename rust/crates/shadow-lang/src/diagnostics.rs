@@ -555,8 +555,17 @@ pub fn render_all(input: &Value, opts: &RenderOpts) -> String {
         }
         let n = errors.len();
         let pl = if n == 1 { "" } else { "s" };
-        let what = if truthy(&d, "lintDenied") { format!("{n} lint error{pl} (set to deny)") } else { format!("{n} definition{pl} failed to check") };
-        parts.push(format!("{}{}", paint(c, Style::Red, "error"), paint(c, Style::Bold, &format!(": patch rejected: {what}; nothing was written"))));
+        let what = match s(&d, "message") {
+            Some(m) if s(&d, "code") == Some("stale") => m.into(),
+            _ if truthy(&d, "lintDenied") => format!("patch rejected: {n} lint error{pl} (set to deny); nothing was written"),
+            _ => format!("patch rejected: {n} definition{pl} failed to check; nothing was written"),
+        };
+        let mut end = vec![format!("{}{}", paint(c, Style::Red, "error"), paint(c, Style::Bold, &format!(": {what}")))];
+        end.extend(
+            arr(&d, "notes").iter().map(|n| format!("  {} {}: {}", paint(c, Style::Blue, "="), paint(c, Style::Bold, "note"), n.as_str().unwrap_or(""))),
+        );
+        end.extend(arr(&d, "help").iter().map(|h| format!("{}: {}", paint(c, Style::Cyan, "help"), s(h, "message").unwrap_or(""))));
+        parts.push(end.join("\n"));
     } else {
         parts.push(render(&d, opts));
         add(s(&d, "id"));

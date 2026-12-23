@@ -98,12 +98,16 @@ pub async fn setup() -> Fx {
 pub type Logs = Arc<Mutex<Vec<String>>>;
 
 pub async fn start(fx: &Fx) -> (Server, Logs, String) {
+    start_with(fx, ServeOptions::default()).await
+}
+
+async fn start_with(fx: &Fx, opts: ServeOptions) -> (Server, Logs, String) {
     let envs =
         Environments::new(Codebase::new(fx.store.clone()), Keyring::new(fx.dir.path().join("server-keys"), fx.store.clone()).unwrap(), EnvOptions::default());
     let logs: Logs = Arc::new(Mutex::new(vec![]));
     let l2 = logs.clone();
     let db = open_database(&fx.url, &DRIVERS, None, None).unwrap();
-    let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 60_000, db: Some(db), ..Default::default() };
+    let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 60_000, db: Some(db), ..opts };
     let srv = serve(Codebase::new(fx.store.clone()), envs, "prod", opts, Arc::new(move |m: &str| l2.lock().unwrap().push(m.to_string()))).await.unwrap();
     let base = format!("http://{}", srv.addr);
     (srv, logs, base)
@@ -230,7 +234,7 @@ async fn the_store_says_what_became_of_a_versions_tables() {
     let now = state(&fx).await;
     let failed = now.failed.unwrap();
     assert_eq!((now.version.as_ref(), &failed.version), (Some(&h1), &h2));
-    assert_eq!(failed.why.unwrap(), "table links: 3 rows have the same `url` as another row, and this version says that no two may");
+    assert_eq!(failed.why.unwrap(), "table links: 3 rows have the same `url` as another row, and the new version says that no two may");
     assert_eq!(text(&c, c.post(format!("{base}/links/d")).body("https://same")).await, "true", "the version before goes on");
 
     // Taken back, it never happened.
@@ -252,7 +256,7 @@ async fn the_store_says_what_became_of_a_versions_tables() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_version_before_answers_while_tables_take_long() {
     let mut fx = setup().await;
-    let (srv, logs, base) = start(&fx).await;
+    let (srv, logs, base) = start_with(&fx, ServeOptions { request_ms: 2_000, ..Default::default() }).await;
     let c = reqwest::Client::new();
     assert_eq!(text(&c, c.post(format!("{base}/links/a")).body("https://a")).await, "true");
     let (h1, _) = ns(&mut fx.envs).await;
@@ -276,13 +280,65 @@ async fn the_version_before_answers_while_tables_take_long() {
     assert_eq!(state(&fx).await.going.unwrap(), h2);
     let says = format!("making the tables ready for {} takes a while, and the server stays on {} until then", short_hash(&h2), short_hash(&h1));
     assert!(logs.lock().unwrap().iter().any(|l| l.contains(&says)), "{:?}", logs.lock().unwrap());
+    // What would write waits for the tables, but not for as long as they may take.
+    let r = c.post(format!("{base}/links/b")).body("https://b").send().await.unwrap();
+    assert_eq!((r.status().as_u16(), r.headers()["retry-after"].to_str().unwrap()), (503, "1"));
+    let why = "the app could not write just now, and this request was stopped";
+    assert_eq!(r.text().await.unwrap(), serde_json::json!({ "error": { "code": "unavailable", "message": why } }).to_string());
+    assert_eq!(state(&fx).await.going.unwrap(), h2);
 
     other.inspect("COMMIT").unwrap();
     pushed.await.unwrap();
     let now = state(&fx).await;
     assert_eq!((now.version, now.going), (Some(h2.clone()), None));
+    assert_eq!(text(&c, c.get(format!("{base}/count"))).await, "1");
     let r = c.get(format!("{base}/count")).send().await.unwrap();
     assert_eq!(r.headers()["x-shadow-ns"].to_str().unwrap(), short_hash(&h2));
+    srv.stop().await;
+}
+
+/// With the tables not ready for the newest version, a server that has only started serves the one
+/// that they are at, as one that ran on it goes on to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_that_starts_meanwhile_serves_the_version_before() {
+    let mut fx = setup().await;
+    let (srv, _, base) = start(&fx).await;
+    let c = reqwest::Client::new();
+    for code in ["a", "b"] {
+        assert_eq!(text(&c, c.post(format!("{base}/links/{code}")).body("https://same")).await, "true");
+    }
+    srv.stop().await;
+    let (h1, _) = ns(&mut fx.envs).await;
+    edit(&mut fx.envs, UNIQUE, vec![]).await;
+    let (h2, _) = ns(&mut fx.envs).await;
+    fx.envs.promote("prod", &h2, "human:morgan", PromoteOptions::default()).await.unwrap();
+    let count = async |base: &str| {
+        let r = c.get(format!("{base}/count")).send().await.unwrap();
+        (r.headers()["x-shadow-ns"].to_str().unwrap().to_string(), r.text().await.unwrap())
+    };
+
+    // Someone else writes to the database, so what will come of it is still open.
+    let mut other = peek(&fx.url);
+    other.inspect("BEGIN IMMEDIATE").unwrap();
+    let (srv, logs, base) = tokio::time::timeout(std::time::Duration::from_secs(8), start(&fx)).await.expect("it starts all the same");
+    assert_eq!(count(&base).await, (short_hash(&h1), "2".into()));
+    let says = format!("making the tables ready for {} takes a while, and the server stays on {} until then", short_hash(&h2), short_hash(&h1));
+    assert!(logs.lock().unwrap().iter().any(|l| l.contains(&says)), "{:?}", logs.lock().unwrap());
+    other.inspect("COMMIT").unwrap();
+    srv.stop().await;
+
+    // Rows are in the way.
+    let (srv, logs, base) = start(&fx).await;
+    assert_eq!(count(&base).await, (short_hash(&h1), "2".into()));
+    let says = format!("not serving {}: migrating its tables failed, so nothing changed and the server stays on {}: ", short_hash(&h2), short_hash(&h1));
+    assert!(logs.lock().unwrap().iter().any(|l| l.contains(&says)), "{:?}", logs.lock().unwrap());
+    assert_eq!(text(&c, c.post(format!("{base}/links/c")).body("https://same")).await, "true");
+    assert_eq!((state(&fx).await.version, state(&fx).await.failed.unwrap().version), (Some(h1), h2.clone()));
+    srv.stop().await;
+
+    peek(&fx.url).inspect("UPDATE links SET url = key").unwrap();
+    let (srv, _, base) = start(&fx).await;
+    assert_eq!(count(&base).await, (short_hash(&h2), "3".into()));
     srv.stop().await;
 }
 

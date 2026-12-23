@@ -3040,6 +3040,7 @@ dependencies = [
  "shadow-store",
  "shadow-webauthn",
  "smallvec",
+ "socket2",
  "stacker",
  "tokio",
  "tokio-rustls",
@@ -3116,6 +3117,7 @@ dependencies = [
 name = "shadow-tools"
 version = "0.6.0"
 dependencies = [
+ "futures",
  "indexmap",
  "regex",
  "serde",

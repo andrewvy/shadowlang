@@ -8,4 +8,5 @@ pub mod docview;
 pub mod guide;
 pub mod nav;
 pub mod requestview;
+pub mod saved;
 pub mod workbench;

@@ -20,11 +20,12 @@ use std::collections::{HashMap, HashSet};
 /// left to do. `what` was to go there: a file, a branch.
 pub async fn format_edit(cb: &mut Codebase, look: &Look, branch: &str, what: &str, r: &EditResult) -> CbResult<String> {
     let todo = |what: String| format!("  {} {what}", look.yellow("!"));
+    let mut docs: Vec<String> = r.docs.iter().map(|n| n.strip_prefix("doc ").unwrap_or(n).to_string()).collect();
     let mut lines = vec![];
     if r.noop {
         lines.push(format!("{branch} has all of {what} already"));
     } else if r.patch.is_none() {
-        lines.push(look.done(&format!("Saved the docs of {}. The code is the same, so there is nothing to promote.", look.names(&r.docs, 0))));
+        lines.push(look.done(&format!("Saved the docs of {}. The code is the same, so there is nothing to promote.", look.names(&docs, 0))));
     } else {
         let meanwhile = if r.rebased_from.is_some() { look.dim(", on top of what changed there meanwhile") } else { String::new() };
         lines.push(look.done(&format!("{branch} is now {}{meanwhile}", look.bold_version(&r.result))));
@@ -41,8 +42,10 @@ pub async fn format_edit(cb: &mut Codebase, look: &Look, branch: &str, what: &st
         if !follow.is_empty() {
             lines.push(look.dim(&format!("    used by {}", look.names(&follow, 12))));
         }
-        if !r.docs.is_empty() {
-            lines.push(format!("  {}", look.signed('~', &format!("docs of {}", look.names(&r.docs, 12)))));
+        // What is new or reads differently says so for its docs too.
+        docs.retain(|n| !wrote.contains(n.as_str()));
+        if !docs.is_empty() {
+            lines.push(format!("  {}", look.signed('~', &format!("docs of {}", look.names(&docs, 12)))));
         }
     }
     if !r.held.is_empty() {

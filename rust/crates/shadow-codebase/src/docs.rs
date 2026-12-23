@@ -152,6 +152,13 @@ pub struct DocMap {
     pub public: BTreeSet<String>,
 }
 
+impl DocMap {
+    /// The hash it is stored under; empty for a branch that has no docs.
+    pub fn hash(&self) -> String {
+        if *self == (DocMap { v: 1, ..Default::default() }) { String::new() } else { hash_of(&serde_json::to_value(self).expect("doc map json")) }
+    }
+}
+
 /// The guide name that is the README.
 pub const README: &str = "README";
 
@@ -1063,11 +1070,18 @@ impl Codebase {
     pub async fn doc_source(&mut self, ns: &NsMap, map: &DocMap, name: &str) -> CbResult<Option<(String, IndexMap<String, String>)>> {
         let Some(f) = self.find_doc(ns, map, name).await? else { return Ok(None) };
         let rev = reverse(ns);
-        let text = |owner: &str, p: &DocPart| {
-            shadow_docs::decode(&p.md, &|i| p.links.get(i).map(|l| self.link_name(ns, &rev, owner, l).unwrap_or_else(|| l.name.clone())).unwrap_or_default())
-        };
-        let members = f.obj.members.iter().map(|(k, p)| (k.clone(), text(&format!("{name}.{k}"), p))).collect();
-        Ok(Some((text(name, &f.obj.part), members)))
+        let members = f.obj.members.iter().map(|(k, p)| (k.clone(), self.part_source(ns, &rev, &format!("{name}.{k}"), p))).collect();
+        Ok(Some((self.part_source(ns, &rev, name, &f.obj.part), members)))
+    }
+
+    /// The text of the page or guide `name` that is stored as `hash`, as its source says it.
+    pub async fn page_source(&mut self, ns: &NsMap, name: &str, hash: &str) -> CbResult<String> {
+        let doc = self.get_doc(hash).await?;
+        Ok(self.part_source(ns, &reverse(ns), name, &doc.part))
+    }
+
+    fn part_source(&self, ns: &NsMap, rev: &HashMap<&str, &str>, owner: &str, p: &DocPart) -> String {
+        shadow_docs::decode(&p.md, &|i| p.links.get(i).map(|l| self.link_name(ns, rev, owner, l).unwrap_or_else(|| l.name.clone())).unwrap_or_default())
     }
 
     /// A definition's printed source with its docs above it and above its members.

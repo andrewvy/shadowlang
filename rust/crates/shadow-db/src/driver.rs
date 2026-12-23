@@ -164,8 +164,8 @@ pub enum Lock {
     /// A migration takes it alone, so no request runs on a table while it is rewritten, and two
     /// servers never migrate at once.
     Migration,
-    /// The same for a server that makes the engine's own tables, `_shadow_tables` among them: a
-    /// driver can't lock one of those yet.
+    /// To make tables, and change none: one server at a time, and not during a migration. Requests
+    /// go on. (The engine's own may be among them, so a driver can't lock one of those yet.)
     Setup,
 }
 
@@ -327,6 +327,9 @@ pub enum Why {
     Alike {
         index: String,
     },
+    /// It gave up waiting for what another transaction holds. None of it went in, and it may in a
+    /// moment.
+    Locked,
     /// It took longer than the driver waits, or more steps than it may take, and would again.
     Slow,
     Other,

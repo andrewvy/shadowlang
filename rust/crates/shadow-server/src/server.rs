@@ -41,12 +41,12 @@ use shadow_deploy::records::EnvRecord;
 use shadow_lang::core::walk_type;
 use shadow_runtime::atomic::Transaction;
 use shadow_runtime::co::co_await;
-use shadow_runtime::eval::{Deadline, Defs, EffectHandler, Error, READ_OPS, REQUEST_MS, Runtime, RuntimeOptions, TIMEOUT, rt_error};
+use shadow_runtime::eval::{BUSY, Deadline, Defs, EffectHandler, Error, READ_OPS, REQUEST_MS, Runtime, RuntimeOptions, TIMEOUT, rt_error};
 use shadow_runtime::html::live_page;
-use shadow_runtime::http::{Answers, answers, error_to_response, http_error, make_request, type_tag_of};
+use shadow_runtime::http::{Answers, answers, error_code, error_to_response, http_error, make_request, type_tag_of};
 use shadow_runtime::multipart;
 use shadow_runtime::receive::{self, Incoming as BodySource, Part};
-use shadow_runtime::router::{Routing, timed_out};
+use shadow_runtime::router::{Routing, not_now, timed_out};
 use shadow_runtime::rules;
 use shadow_runtime::value::{Fields, Value, parse_int};
 use shadow_store::ObjectStore;
@@ -67,6 +67,9 @@ pub const REFRESH_PATH: &str = "/.well-known/shadow/refresh";
 pub const HEALTH_PATH: &str = "/.well-known/shadow/health";
 /// A job or a scheduled run has nobody waiting for its answer.
 const JOB_FUEL: i64 = 100_000_000;
+/// How long the write of a request waits while this server makes the tables ready for a newer
+/// version. When another server does, the Postgres driver's transactions wait as long.
+const WRITE_WAITS: Duration = Duration::from_secs(20);
 pub(crate) const RESTART: &str = "restart";
 
 pub struct ServeOptions {
@@ -385,9 +388,10 @@ impl State {
     async fn prepare_tables(&self, etag: &str, rec: &EnvRecord) -> bool {
         let (Some(tables), Some(ns)) = (self.tables.clone(), rec.ns.clone()) else { return true };
         if self.migration_failed.lock().unwrap().as_ref().is_some_and(|f| f.etag == etag && Instant::now() < f.again) {
+            self.serve_before(etag, rec).await;
             return false;
         }
-        let on = self.current().and_then(|h| h.rec.ns.clone()).map(|n| short_hash(&n));
+        let on = || self.current().and_then(|h| h.rec.ns.clone()).map(|n| short_hash(&n));
         let t0 = Instant::now();
         let (entries, before, after) = (rec.entries.clone(), rec.history.clone(), rec.rolled_back.clone());
         let (at, to) = (tables.clone(), ns.clone());
@@ -396,7 +400,8 @@ impl State {
         let r = match tokio::time::timeout(MIGRATION_LONG, &mut work).await {
             Ok(r) => r,
             Err(_) => {
-                let until = on.as_ref().map(|on| format!(", and the server stays on {on} until then")).unwrap_or_default();
+                self.serve_before(etag, rec).await;
+                let until = on().map(|on| format!(", and the server stays on {on} until then")).unwrap_or_default();
                 (self.log)(&format!("{}: making the tables ready for {} takes a while{until}", self.env, short_hash(&ns)));
                 self.slow.send_replace(true);
                 let to = ns.clone();
@@ -435,17 +440,74 @@ impl State {
                 true
             }
             Err((message, told)) => {
+                self.serve_before(etag, rec).await;
                 let mut f = self.migration_failed.lock().unwrap();
                 if f.as_ref().is_none_or(|f| f.etag != etag || f.message != message) {
                     (self.log)(&format!(
                         "{}: not serving {}: migrating its tables failed, so nothing changed and the server stays on {}: {message}",
                         self.env,
                         short_hash(&ns),
-                        on.as_deref().unwrap_or("nothing")
+                        on().as_deref().unwrap_or("nothing")
                     ));
                 }
                 let again = Instant::now() + MIGRATION_RETRY.max(t0.elapsed() * MIGRATION_REST);
                 *f = Some(MigrationFailed { etag: etag.into(), again, message, told });
+                false
+            }
+        }
+    }
+
+    /// A server that has only started has no version to stay on while the tables can't be made
+    /// ready for this one, or not yet. The one that they are at does, if the environment came
+    /// from there: whatever ran last on them served that.
+    async fn serve_before(&self, etag: &str, rec: &EnvRecord) {
+        let (None, Some(tables)) = (self.current(), self.tables.clone()) else { return };
+        let Ok(Ok(Some(at))) = self.pool.run(move || tables.version()).await else { return };
+        let was = match self.envs.lock().await.before(rec, &at).await {
+            Ok(Some(was)) => was,
+            Ok(None) => return,
+            Err(e) => return (self.log)(&format!("{}: {} can't be served meanwhile: {}", self.env, short_hash(&at), e.message())),
+        };
+        if self.warm(&was).await.is_ok() && self.open_secrets(&was).await {
+            // It is no record of its own, so whoever reads the pointer next finds another.
+            self.hold(Held { etag: format!("before {etag}"), rec: Arc::new(was) });
+        }
+    }
+
+    /// Serve this, unless a newer one is by now.
+    fn hold(&self, new: Held) {
+        self.held.send_if_modified(|h| match h {
+            Some(x) if new.rec.seq < x.rec.seq => false,
+            _ => {
+                *h = Some(new);
+                true
+            }
+        });
+    }
+
+    /// Open the secrets that the record names, before it is served. A secret that can't be fetched,
+    /// checked or opened keeps the last good version serving, as a failed migration does.
+    async fn open_secrets(&self, rec: &EnvRecord) -> bool {
+        let fp = shadow_deploy::secrets::SecretSet::fingerprint_of(rec);
+        if self.handler.secrets.read().unwrap().fingerprint == fp {
+            return true;
+        }
+        match shadow_deploy::secrets::SecretSet::load(self.store.as_ref(), &self.env, rec, || self.private_key()).await {
+            Ok(set) => {
+                if !set.names().is_empty() {
+                    (self.log)(&format!("{}: opened {} secret(s): {}", self.env, set.names().len(), set.names().join(", ")));
+                }
+                *self.handler.secrets.write().unwrap() = Arc::new(set);
+                *self.secrets_failed.lock().unwrap() = None;
+                true
+            }
+            Err(e) => {
+                let mut f = self.secrets_failed.lock().unwrap();
+                if f.as_deref() != Some(fp.as_str()) {
+                    let on = self.current().and_then(|h| h.rec.ns.clone()).map_or("nothing".into(), |ns| short_hash(&ns));
+                    (self.log)(&format!("{}: not serving the newest version: {}; the server stays on {on}", self.env, e.message()));
+                    *f = Some(fp);
+                }
                 false
             }
         }
@@ -490,28 +552,8 @@ impl State {
                 return Ok(self.current());
             }
         }
-        // Open the secrets the record names before serving it. A secret that can't be fetched,
-        // checked or opened keeps the last good version serving, as a failed migration does.
-        let fp = shadow_deploy::secrets::SecretSet::fingerprint_of(&rec);
-        if self.handler.secrets.read().unwrap().fingerprint != fp {
-            match shadow_deploy::secrets::SecretSet::load(self.store.as_ref(), &self.env, &rec, || self.private_key()).await {
-                Ok(set) => {
-                    if !set.names().is_empty() {
-                        (self.log)(&format!("{}: opened {} secret(s): {}", self.env, set.names().len(), set.names().join(", ")));
-                    }
-                    *self.handler.secrets.write().unwrap() = Arc::new(set);
-                    *self.secrets_failed.lock().unwrap() = None;
-                }
-                Err(e) => {
-                    let mut f = self.secrets_failed.lock().unwrap();
-                    if f.as_deref() != Some(fp.as_str()) {
-                        let on = cur.as_ref().and_then(|h| h.rec.ns.as_deref()).map_or("nothing".into(), short_hash);
-                        (self.log)(&format!("{}: not serving the newest version: {}; the server stays on {on}", self.env, e.message()));
-                        *f = Some(fp);
-                    }
-                    return Ok(self.current());
-                }
-            }
+        if !self.open_secrets(&rec).await {
+            return Ok(self.current());
         }
         if let Some(k) = &self.kept
             && etag == o.etag
@@ -521,14 +563,7 @@ impl State {
         }
         *self.too_old.lock().unwrap() = None;
         *self.secrets_failed.lock().unwrap() = None;
-        let new = Held { etag, rec: Arc::new(rec) };
-        self.held.send_if_modified(|h| match h {
-            Some(x) if new.rec.seq < x.rec.seq => false,
-            _ => {
-                *h = Some(new.clone());
-                true
-            }
-        });
+        self.hold(Held { etag, rec: Arc::new(rec) });
         Ok(self.current())
     }
 
@@ -945,6 +980,9 @@ pub(crate) struct Gated {
     pub(crate) fresh: Mutex<Option<ReadFut>>,
     pub(crate) checked: AtomicBool,
     pub(crate) moved: Mutex<Option<Held>>,
+    /// How long a write waits for the check, which goes on for as long as the tables of a newer
+    /// version take to make ready. None: as long as that is.
+    pub(crate) waits: Option<Duration>,
 }
 
 impl EffectHandler for Gated {
@@ -976,8 +1014,12 @@ impl Gated {
         // (`RateLimit.take` changes only the server's own counters, never the store.)
         if !self.checked.load(Ordering::Relaxed) && !READ_OPS.contains(&op) {
             let f = self.fresh.lock().unwrap().get_or_insert_with(|| self.st.pointer_since(self.arrived)).clone();
-            let now = co_await(f).map_err(|e| rt_error("store", e))?;
-            if let Some(now) = now
+            let now = match self.waits {
+                Some(most) => co_await(tokio::time::timeout(most, f))
+                    .map_err(|_| rt_error(BUSY, "the server is still making the tables ready for a newer version, so this wrote nothing"))?,
+                None => co_await(f),
+            };
+            if let Some(now) = now.map_err(|e| rt_error("store", e))?
                 && now.etag != self.pinned
                 && self.attempt < 3
             {
@@ -1101,6 +1143,16 @@ fn failed(st: &State, rt: &Runtime, ns: &str, m: &Match, e: &Error, base: &[(Str
             return own.explained(&title, "Layer.timeout sets another limit.", &view_command(st, ns, &m.hash)).into();
         }
     }
+    if e.code == BUSY
+        && let Ok(r) = not_now(rt, error_code(503), "the app could not write just now, and this request was stopped", 0)
+        && let Ok(r) = render(&r)
+    {
+        (st.log)(&format!("{} {} could not write and was answered with 503: {}", st.env, m.route, e.text));
+        let stays = if header(&r.headers, "retry-after").is_some() { "Try again in a moment." } else { "What it had changed by then stays changed." };
+        let headers = base.iter().cloned().chain(r.headers).collect();
+        let own = Own { says: Some(format!("This could not be saved just now. {stays}")), ..Own::new(503, headers, r.body.into()) };
+        return own.explained(&format!("{} could not write", m.route), &e.text, &view_command(st, ns, &m.hash)).into();
+    }
     if let Some(message) = rules::for_client(e)
         && let Ok(answer) = error_to_response(&http_error(409, &message))
         && let Ok(r) = render(&answer)
@@ -1182,6 +1234,7 @@ fn evaluate(j: Job) -> EvalOut {
         fresh: Mutex::new(j.fresh.clone()),
         checked: AtomicBool::new(false),
         moved: Mutex::new(None),
+        waits: Some(WRITE_WAITS.min(Duration::from_millis(st.request_ms.max(0) as u64))),
     });
     let rt = runtime(&st, gated.clone(), &rec);
     rt.set_deadline(Some(Deadline { at: Instant::now() + Duration::from_millis(st.request_ms.max(0) as u64), default: true }));
@@ -2202,6 +2255,10 @@ impl LiveIo for ServerIo {
         if let Some(message) = rules::for_client(e) {
             return sentence(&message);
         }
+        if e.code == BUSY {
+            (self.st.log)(&format!("{} {} live {wher} could not write: {}", self.st.env, self.route, e.text));
+            return "This could not be saved just now. Try again in a moment.".into();
+        }
         let id = error_id();
         (self.st.log)(&format!("{} {} live {wher} failed (error {id}): {}", self.st.env, self.route, e.text));
         format!("something went wrong (error {id})")
@@ -2566,9 +2623,15 @@ pub async fn serve(cb: Codebase, mut envs: Environments, env: &str, mut opts: Se
     if let Some(t) = opts.tells.take() {
         crate::tells::start(&st, t, if acceptor.is_some() { "https" } else { "http" }).await;
     }
-    // Read the pointer and load the served code before taking requests, so the first one is as quick as any.
-    if let Err(e) = st.read_pointer().await {
-        log(&format!("{env}: reading the pointer failed: {e}"));
+    // Read the pointer and load the served code before taking requests, so the first one is as
+    // quick as any. If the tables take long, the version before serves until they are ready.
+    let mut held = st.held.subscribe();
+    tokio::select! {
+        biased;
+        r = st.read_pointer() => if let Err(e) = r {
+            log(&format!("{env}: reading the pointer failed: {e}"));
+        },
+        _ = held.wait_for(Option::is_some) => {}
     }
     // Behind a hub: on (re)connecting, read everything again in case something was missed.
     if let Some(h) = &opts.watch {

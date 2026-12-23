@@ -162,7 +162,7 @@ async fn a_server_that_cannot_change_its_tables_says_why_and_goes_on() {
     .await;
     let two = prod.promote().await;
     let mut stays = on(&srv, &one, two.1, json!("tables"));
-    stays[0]["why"] = json!("table links: 2 rows have the same `url` as another row, and this version says that no two may");
+    stays[0]["why"] = json!("table links: 2 rows have the same `url` as another row, and the new version says that no two may");
     prod.lists(stays).await;
     assert_eq!(home().await, "3");
     srv.stop().await;

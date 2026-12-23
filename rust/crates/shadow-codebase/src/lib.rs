@@ -809,6 +809,16 @@ impl Codebase {
         Ok(())
     }
 
+    /// Load what it takes to read these names in `ns`, stored as `ns_hash`: to print them
+    /// ([`Codebase::written`]), and to tell which impl a text without a name means.
+    pub async fn load_to_read(&mut self, ns_hash: &str, ns: &NsMap, names: &[String]) -> CbResult<()> {
+        self.read_index(ns_hash, ns);
+        if !self.load_partial(ns, names).await? {
+            self.load_ns(ns).await?;
+        }
+        Ok(())
+    }
+
     /// Load what an edit of `ns` needs when the index describes the namespace: every type,
     /// table, library pin and trait impl, the definitions behind `names`, and every type those
     /// use. False, with nothing loaded, when the index does not cover the namespace.

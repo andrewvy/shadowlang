@@ -34,6 +34,8 @@ A field can be inside another: `db.eq(.address.city, "Oslo")`.
 
 An opaque type around one value, such as `opaque type Email = { raw: Text }`, is kept as that value. Whether its `Eq` and `Order` go by it too, as a database does, is for its own module to say: `impl Column<Email> {}`, with `Column.Email` in the type's `for` list. Then `db.eq(.billedTo, email)` works, and any code can read the value inside, as a query does. A query on a type that doesn't say so is an error when the code is saved.
 
+No query looks at a field labelled `@Secret`, and no [db.unique] is on one: which rows come back would say what is in there. To find a row by a key, keep the key's hash in a field of its own, without the label, and look for that.
+
 A list, a whole record or a constructor with arguments is JSON in a table, which no database compares the way Shadowlang does. A query on such a field is an error when the code is saved: keep what you look for in a field of its own. A function of yours that takes any field says so with `Column`:
 
 ```text
@@ -125,7 +127,7 @@ A rule holds from the next promote on, for the rows that are there too. If some 
 
 ```text
 ✓ live is now solar-birch f40910
-  the server stays on bronze-eagle 8da022: table invoices: 3 rows have the same `number` as another row, and this version says that no two may
+  the server stays on bronze-eagle 8da022: table invoices: 3 rows have the same `number` as another row, and the new version says that no two may
   Once that is put right, it goes on by itself. To take the change back: shadow rollback live
 ```
 

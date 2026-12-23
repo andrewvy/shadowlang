@@ -161,6 +161,8 @@ pub struct Parser {
     imports: Vec<Import>,
     /// The declarations marked `pub`.
     public: Vec<String>,
+    /// Where each declaration and each `doc Name` stands.
+    places: Vec<(DocTarget, Span)>,
     /// How many constructs that hold another one are being parsed.
     open: usize,
 }
@@ -178,6 +180,7 @@ impl Parser {
             param_starts: Vec::new(),
             imports: Vec::new(),
             public: Vec::new(),
+            places: Vec::new(),
             open: 0,
         })
     }
@@ -386,11 +389,12 @@ impl Parser {
             // `doc List`: a page for a namespace, made only of the `///` lines above it.
             if self.is_kw("doc") && self.peek(1).t == T::Ident {
                 self.next();
-                let name = self.dotted_name("a namespace name")?;
-                self.anchors.push((at, DocTarget::Page { name }));
+                let page = DocTarget::Page { name: self.dotted_name("a namespace name")? };
+                self.anchors.push((at, page.clone()));
                 if self.is_sym(";") {
                     self.next();
                 }
+                self.stands(page, at);
                 continue;
             }
             if self.is_kw("use") && self.peek(1).t == T::Ident && !KEYWORDS.contains(&self.peek(1).v.as_str()) {
@@ -449,9 +453,16 @@ impl Parser {
             for (i, m) in std::mem::take(&mut self.members) {
                 self.anchors.push((i, DocTarget::Member { name: name.clone(), member: m }));
             }
+            self.stands(DocTarget::Def { name }, at);
             decls.push(d);
         }
         Ok(decls)
+    }
+
+    /// What was read last is `what`, from the token `first` on.
+    fn stands(&mut self, what: DocTarget, first: usize) {
+        let span = Span::new(self.toks[first].pos, self.last_end());
+        self.places.push((what, span));
     }
 
     /// `use ui.{page, notice as note}`, `use std.List`, `use ui.button as uiButton`.
@@ -2236,7 +2247,7 @@ pub fn parse_file(src: &str) -> PResult<ParsedFile> {
     let mut p = Parser::new(src)?;
     let decls = p.program()?;
     let docs = p.docs()?;
-    let f = ParsedFile { decls, docs, imports: p.imports(), public: p.public() };
+    let f = ParsedFile { decls, docs, imports: p.imports(), public: p.public(), places: p.places.clone() };
     LAST_PARSED.with(|l| *l.borrow_mut() = Some((src.to_string(), f.clone())));
     Ok(f)
 }
@@ -2276,7 +2287,7 @@ fn remember(src: &str, p: &Parser, decls: &[Decl]) {
         return;
     }
     if let Ok(docs) = p.docs() {
-        let f = ParsedFile { decls: decls.to_vec(), docs, imports: p.imports(), public: p.public() };
+        let f = ParsedFile { decls: decls.to_vec(), docs, imports: p.imports(), public: p.public(), places: p.places.clone() };
         LAST_PARSED.with(|l| *l.borrow_mut() = Some((src.to_string(), f)));
     }
 }

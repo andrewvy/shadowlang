@@ -41,7 +41,7 @@
   },
   {
     "code": 0,
-    "stdout": "✓ main is now lively-orca 46d3de\n  ~ api.createUser\n    used by createThenGet\n",
+    "stdout": "✓ main is now lively-orca 46d3de\n  ~ api.createUser\n    used by createThenGet\n  ! api.createUser replaces the one on main: \"Add greet and 4 more\" by local, just now\n",
     "stderr": ""
   },
   {
