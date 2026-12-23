@@ -2842,6 +2842,11 @@ impl Environments {
         if !outputs.is_empty() {
             evidence.outputs = Some(outputs);
         }
+        let mut next = self.back_at(&cur, at, entries).await?;
+        next.config.grants = self.granted_before(&cur, at, &next).await?;
+        if next.config.grants != cur.config.grants {
+            evidence.grants = Some(GrantChange::between(&cur.config.grants, &next.config.grants));
+        }
         let evidence_hash = evidence.hash();
         self.put_evidence(&evidence_hash, &evidence).await?;
         if !evidence.blocked.is_empty() {
@@ -2856,13 +2861,35 @@ impl Environments {
                 DiagParts::default(),
             )));
         }
-        let mut next = self.back_at(&cur, at, entries).await?;
         next.seq = cur.seq + 1;
         next.evidence = Some(evidence_hash);
         next.prev = Some(record_hash(&cur));
         next.signer = signer.into();
         next.key_id = None;
         Ok(self.commit(&cur, &etag, next, evidence, signer, "rollback", responsible).await?.record)
+    }
+
+    /// What `next` may do, which goes back to the version at `at` in the history of `cur`. Where anyone may go back to
+    /// what people approved, that is no more than they let that version do: what they granted since then was for the
+    /// versions after it, and with that one it would need a new approval.
+    async fn granted_before(&mut self, cur: &EnvRecord, at: usize, next: &EnvRecord) -> Result<Vec<String>> {
+        let now = &next.config.grants;
+        let trust = self.trust().await?;
+        let rule = trust.as_ref().and_then(|t| Some((t, t.rule(&cur.env).filter(|r| r.rollback == "anyone")?)));
+        let Some((trust, rule)) = rule else { return Ok(now.clone()) };
+        let had = align_history(cur.history.len(), cur.approval_history.as_ref()).swap_remove(at);
+        let let_do = had.iter().flatten().map(Approval::grants).chain(rule.adopt.iter().map(|a| a.grants.clone()));
+        let lacks = |grants: &[String]| -> Vec<String> { next.entries.values().flat_map(|h| not_granted(grants, &self.effects_of(h))).collect() };
+        for may in let_do {
+            let config = EnvConfig { grants: now.iter().filter(|g| may.contains(g)).cloned().collect(), ..next.config.clone() };
+            let served = Served { env: &cur.env, ns: next.ns.as_deref(), entries: &next.entries, config: &config };
+            let vouched_for = approved_before(trust, rule, &served, had.as_deref()) || adopted(rule, served.ns, served.entries, &config);
+            // A version that would stop working without a grant it has now is for people to look at.
+            if vouched_for && lacks(&config.grants) == lacks(now) {
+                return Ok(config.grants);
+            }
+        }
+        Ok(now.clone())
     }
 
     /// `cur` gone back to the version at `at` in its history, with the `entries` it had then.
@@ -3340,6 +3367,12 @@ pub struct NextView<'a> {
     pub history: &'a [String],
 }
 
+/// Whether the approvals that a version had still cover all that it is served with when it comes back. The servers ask
+/// the same of the record before they serve it, so these come back with it only then.
+fn approved_before(trust: &Trust, rule: &EnvRule, served: &Served, approvals: Option<&[Approval]>) -> bool {
+    approvals.is_some_and(|a| !a.is_empty()) && approvals_cover(trust, rule, served, approvals, &CoverOpts::default()).ok
+}
+
 /// The approval rule, shared by clients and the Hub. A change needs humans unless it only
 /// stages routes or narrows grants, or it is a rollback to a version in the rollback window
 /// and the rule lets anyone roll back.
@@ -3402,19 +3435,12 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
     }
     if is_rollback && rule.rollback == "anyone" {
         let carry = align_history(old.history.len(), old.approval_history.as_ref())[at].clone();
-        // The approvals of the version being restored bind the secrets and settings it was
-        // approved with; they carry over only if those are still the ones served.
-        let want = hash_config_extra(&next.config.extra);
-        let covers_config = |a: &Approval| match (a.payload.get("config").and_then(Value::as_str), &want) {
-            (None, None) => true,
-            (Some(h), Some(_)) => config_extra_hash_is(h, &next.config.extra),
-            _ => false,
-        };
-        if carry.as_ref().is_some_and(|c| !c.is_empty() && c.iter().all(covers_config)) {
+        let served = Served { env: &old.env, ns: next.ns, entries: next.entries, config: next.config };
+        if approved_before(trust, rule, &served, carry.as_deref()) {
             return Ok(need(false, vec![], carry));
         }
         // Back to the version the environment served when it became strict, which its humans vouched for.
-        if rule.adopt.is_some() && adopted(rule, next.ns, next.entries, next.config) {
+        if adopted(rule, next.ns, next.entries, next.config) {
             return Ok(need(false, vec![], None));
         }
     }
@@ -3422,7 +3448,8 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
     let (mut reasons, mut doubts) = (vec![], vec![]);
     if is_rollback {
         reasons.push(
-            "rollback (the rule asks for a human, or the version being restored was never approved with the secrets and settings served now)".to_string(),
+            "rollback (the rule asks for a human, or the version being restored was never approved with the policy, secrets and settings served now)"
+                .to_string(),
         );
     }
     if !narrower {

@@ -69,6 +69,10 @@ impl Approval {
     pub fn key_id(&self) -> String {
         self.sig.get("keyId").and_then(Value::as_str).unwrap_or("undefined").to_string()
     }
+    /// What it lets the environment do.
+    pub fn grants(&self) -> Vec<String> {
+        str_list(self.payload.get("grants"))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -321,7 +325,7 @@ pub fn approvals_cover(trust: &Trust, rule: &EnvRule, rec: &Served, approvals: O
             problems.push(format!("approval by {} is for a different change", a.principal));
             continue;
         }
-        let pg = str_list(p.get("grants"));
+        let pg = a.grants();
         let missing: Vec<&String> = want.grants.iter().filter(|g| !pg.contains(g)).collect();
         if !missing.is_empty() {
             problems.push(format!(

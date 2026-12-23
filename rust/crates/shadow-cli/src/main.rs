@@ -1355,6 +1355,9 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                     if !json && let Some((_, gone)) = ws.envs.way(r.rolled_back.last().map(String::as_str), ns).await {
                         lines.extend(brings::titles(&look, '-', &gone));
                     }
+                    if let Some(grants) = evidence.as_ref().and_then(|e| e.grants.as_ref()) {
+                        lines.push(look.dim(&format!("  no longer granted, as people approved this version without it: {}", grants.removed.join(", "))));
+                    }
                     let done = Done { record: &r, got: evidence.as_ref(), since: &since };
                     Ok(servers::tell(ws, json, &(lines.join("\n") + &notified), to_v(&r), done, servers::RUNS).await)
                 }
