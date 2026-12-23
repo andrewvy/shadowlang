@@ -18,6 +18,9 @@ mod env_like;
 mod env_rm;
 mod flags;
 mod guide;
+#[cfg(target_os = "linux")]
+mod hub_server;
+mod join;
 mod libs_assets;
 mod libs_home;
 #[cfg(unix)]
