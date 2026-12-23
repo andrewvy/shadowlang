@@ -6,14 +6,92 @@ use shadow_codebase::changes::authored_moves;
 use shadow_codebase::{CbResult, ChangeList, Codebase, EditResult, Held, Move, PatchOp};
 use shadow_core::ast::plain_name;
 use shadow_core::hash::split_hash;
+use shadow_core::short_hash;
 use shadow_deploy::Trust;
-use shadow_deploy::look::{Look, cut, pad, table, width, widths};
+use shadow_deploy::look::{Look, cut, pad, table, width, widths, wrap};
 use shadow_deploy::requests::title_of;
 pub use shadow_deploy::review::format_review;
 use shadow_deploy::sshsig::parse_public_key;
 use shadow_deploy::util::people;
 use shadow_lang::lint::{From, GROUPS, LINTS, LintConfig, level_of};
 use std::collections::{HashMap, HashSet};
+
+/// One of a list of definitions.
+pub struct Row {
+    pub name: String,
+    /// None for what the language has itself.
+    pub hash: Option<String>,
+    /// What it is: a function's type, a type's fields.
+    pub is: String,
+    /// What else there is to say of it.
+    pub note: String,
+}
+
+/// Definitions in columns: what each is called, its hash where there is room for it, and what it
+/// is. At a terminal that is as much of it as fits in a line; `whole` goes on in the next one.
+pub fn listing(look: &Look, rows: &[Row], whole: bool) -> String {
+    const WIDEST: usize = 32;
+    const HASH: usize = 11;
+    const NARROW: usize = 80;
+    let columns = look.columns.unwrap_or(usize::MAX);
+    let names = rows.iter().map(|r| width(&r.name)).max().unwrap_or(0).min(WIDEST);
+    let at = if columns < NARROW { names + 2 } else { names + HASH + 4 };
+    let line = |r: &Row| {
+        let hash = r.hash.as_deref().map_or("built in".into(), short_hash);
+        let hash = if columns < NARROW { String::new() } else { format!("{}  ", look.dim(&pad(&hash, HASH))) };
+        let start = format!("{}  {hash}", pad(&r.name, names));
+        if !whole && look.columns.is_some() {
+            return format!("{start}{}", cut(&r.is, columns.saturating_sub(width(&start)).max(HASH)));
+        }
+        let mut lines = look.flow(at, &[(Look::usual, &r.is)]);
+        lines[0] = format!("{start}{}", lines[0].trim_start());
+        let last = lines.last_mut().expect("a definition is something");
+        let note = format!("({})", r.note);
+        match r.note.is_empty() {
+            true => {}
+            false if width(last) + 2 + width(&note) <= columns => *last += &format!("  {}", look.dim(&note)),
+            false => lines.push(format!("{}{}", " ".repeat(at), look.dim(&note))),
+        }
+        lines.join("\n")
+    };
+    rows.iter().map(|r| line(r).trim_end().to_string()).collect::<Vec<_>>().join("\n")
+}
+
+/// Many definitions by what is before the last dot of their names. Each is a kind, a name and what
+/// it is.
+pub fn names_only(look: &Look, rows: &[(&str, &str, &str)]) -> String {
+    /// More names than these are cut at the end of a line, at a terminal.
+    const MANY: usize = 600;
+    const WIDEST: usize = 24;
+    let mut spaces: IndexMap<&str, Vec<String>> = IndexMap::from([("", vec![])]);
+    let of = |kind: &str| rows.iter().filter(|r| r.0 == kind).count();
+    let (tests, libs) = (of("test"), of("lib"));
+    for (_, name, _) in rows.iter().filter(|r| !matches!(r.0, "test" | "lib")) {
+        let (space, last) = name.rsplit_once('.').unwrap_or(("", name));
+        spaces.entry(space).or_default().push(last.into());
+    }
+    for (_, name, is) in rows.iter().filter(|r| r.0 == "lib") {
+        spaces.insert(name, vec![is.to_string()]);
+    }
+    spaces.retain(|_, names| !names.is_empty());
+    let label = spaces.keys().map(|s| width(s)).max().unwrap_or(0).min(WIDEST);
+    let at = if label == 0 { 0 } else { label + 2 };
+    let mut lines = vec![];
+    for (space, names) in &spaces {
+        let start = if at == 0 { String::new() } else { format!("{}  ", pad(space, label)) };
+        if look.columns.is_some() && rows.len() > MANY {
+            lines.push(format!("{}{}", start, look.names(names, width(&start))));
+            continue;
+        }
+        let all = names.join(", ");
+        for (i, line) in look.columns.map_or(vec![all.clone()], |c| wrap(&all, c.saturating_sub(at).max(20))).into_iter().enumerate() {
+            lines.push(if i == 0 { format!("{start}{line}") } else { format!("{}{line}", " ".repeat(at)) });
+        }
+    }
+    let and = if tests == 0 { String::new() } else { format!(" and {}", count(tests, "test")) };
+    let more = look.dim("`shadow ls <text>` or `shadow ls --long` says what they are");
+    format!("{}\n\n{}{and}. {more}", lines.join("\n"), count(rows.len() - tests - libs, "definition"))
+}
 
 /// What an edit did to a branch: the version that it has now, the names that changed, and what is
 /// left to do. `what` was to go there: a file, a branch.
