@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use shadow_core::hash::hash_of;
 use shadow_store::http::HttpStore;
 use shadow_store::nsdelta::{self, Names, Parts};
-use shadow_store::pack::{Pack, builtin_dictionary, write_pack};
+use shadow_store::pack::{Pack, builtin_dictionary, content_name, write_pack};
 use shadow_store::packed::{FORMAT_KEY, INDEX_KEY, PackedStore};
 use shadow_store::packhost::Limits;
 use shadow_store::{ObjectStore, StoreError};
@@ -374,4 +374,35 @@ async fn a_namespace_written_again_is_not_a_change_from_itself() {
     let b = ns_object(&nth_ns(1));
     c.put_many(std::slice::from_ref(&b)).await.unwrap();
     assert_eq!(w.changes(), vec![(b.0.clone(), a.0[3..].to_string())]);
+}
+
+/// Whichever call fails, its error has what the Hub said went wrong, and only the start of a page
+/// that a proxy sent instead.
+#[tokio::test]
+async fn a_failed_call_says_what_went_wrong() {
+    let hub = fake_hub(FakeHubOptions { packs: true, ..Default::default() }).await;
+    let h = http(&hub.url, "writer");
+    let failures = async || {
+        let (key, body) = ("refs/ns/main", r#"{"ns":"x"}"#);
+        [
+            h.get(key).await.unwrap_err(),
+            h.get(INDEX_KEY).await.unwrap_err(),
+            h.get_bytes(&format!("packs/{}", content_name(b"pack"))).await.unwrap_err(),
+            h.list("refs/").await.unwrap_err(),
+            h.put_if_absent(key, body).await.unwrap_err(),
+            h.put_if_match(key, body, Some("x")).await.unwrap_err(),
+            h.put_many(&[(key.into(), body.into())]).await.unwrap_err(),
+            h.put_pack(b"pack").await.unwrap_err(),
+            h.delete(key).await.unwrap_err(),
+        ]
+        .map(|e| e.to_string())
+    };
+    hub.fail_with(500, r#"{"error":{"code":"store","message":"the bucket took too long"}}"#);
+    for e in failures().await {
+        assert!(e.ends_with(": HTTP 500 the bucket took too long"), "{e}");
+    }
+    hub.fail_with(500, &"é".repeat(5000));
+    for e in failures().await {
+        assert!(e.ends_with(&format!(": HTTP 500 {}", "é".repeat(200))) && e.len() < 600, "{e}");
+    }
 }

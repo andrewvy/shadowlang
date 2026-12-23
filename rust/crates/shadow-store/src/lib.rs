@@ -59,6 +59,12 @@ impl fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
+/// How the text of a failed answer begins: enough to say what went wrong, where a proxy sent a
+/// whole page.
+pub(crate) fn begins(text: &str) -> &str {
+    text.char_indices().nth(200).map_or(text, |(end, _)| &text[..end])
+}
+
 impl From<std::io::Error> for StoreError {
     fn from(e: std::io::Error) -> Self {
         StoreError::Store(e.to_string())

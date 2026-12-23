@@ -11,7 +11,7 @@
 //! Credentials come only from the environment, never from the address.
 
 use crate::sigv4::{self, Credentials, EMPTY_SHA};
-use crate::{ObjectStore, Result, StoreError, StoreInfo};
+use crate::{ObjectStore, Result, StoreError, StoreInfo, begins};
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
 use shadow_core::StoredObject;
@@ -223,7 +223,7 @@ impl BucketStore {
             match self.send(method, url, body, extra).await {
                 Ok(r) if r.status == 429 || r.status >= 500 => {
                     let t = r.text();
-                    last = format!("{method} {}: HTTP {} {}", url.path(), r.status, &t[..t.len().min(200)]);
+                    last = format!("{method} {}: HTTP {} {}", url.path(), r.status, begins(&t));
                 }
                 Ok(r) => return Ok((r, i > 0)),
                 Err(e) => last = format!("{method} {}: {e}", url.path()),

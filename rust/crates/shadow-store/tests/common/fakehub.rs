@@ -35,6 +35,7 @@ struct Shared {
     view: Arc<dyn ObjectStore>,
     packs: bool,
     latency: Duration,
+    failing: Arc<Mutex<Option<(u16, String)>>>,
     counts: Arc<Mutex<BTreeMap<String, u64>>>,
     bytes: Arc<[AtomicU64; 2]>,
 }
@@ -43,6 +44,7 @@ pub struct FakeHub {
     pub url: String,
     pub bucket: Arc<MemoryStore>,
     pub host: Arc<PackHost>,
+    failing: Arc<Mutex<Option<(u16, String)>>>,
     counts: Arc<Mutex<BTreeMap<String, u64>>>,
     bytes: Arc<[AtomicU64; 2]>,
     task: tokio::task::JoinHandle<()>,
@@ -65,6 +67,11 @@ impl FakeHub {
     /// Request and response body bytes since the last reset.
     pub fn bytes(&self) -> (u64, u64) {
         (self.bytes[0].load(Ordering::Relaxed), self.bytes[1].load(Ordering::Relaxed))
+    }
+
+    /// From now on every request but `/v1/info` gets this status and body.
+    pub fn fail_with(&self, status: u16, body: &str) {
+        *self.failing.lock().unwrap() = Some((status, body.into()));
     }
 
     pub fn reset(&self) {
@@ -145,6 +152,9 @@ async fn route(
             info["packs"] = serde_json::to_value(s).unwrap();
         }
         return json_reply(200, &info);
+    }
+    if let Some((status, said)) = sh.failing.lock().unwrap().clone() {
+        return reply(status, &[], said);
     }
     if let Some(rest) = path.strip_prefix("/v1/o/") {
         let key = rest.split('/').map(decode).collect::<Vec<_>>().join("/");
@@ -256,9 +266,19 @@ pub async fn fake_hub(o: FakeHubOptions) -> FakeHub {
     }
     let host = Arc::new(host);
     let view: Arc<dyn ObjectStore> = if o.packs { host.store() } else { bucket.clone() };
+    let failing = Arc::new(Mutex::new(None));
     let counts = Arc::new(Mutex::new(BTreeMap::new()));
     let bytes = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
-    let sh = Shared { bucket: bucket.clone(), host: host.clone(), view, packs: o.packs, latency: o.latency, counts: counts.clone(), bytes: bytes.clone() };
+    let sh = Shared {
+        bucket: bucket.clone(),
+        host: host.clone(),
+        view,
+        packs: o.packs,
+        latency: o.latency,
+        failing: failing.clone(),
+        counts: counts.clone(),
+        bytes: bytes.clone(),
+    };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let task = tokio::spawn(async move {
@@ -271,5 +291,5 @@ pub async fn fake_hub(o: FakeHubOptions) -> FakeHub {
             });
         }
     });
-    FakeHub { url: format!("http://127.0.0.1:{port}"), bucket, host, counts, bytes, task }
+    FakeHub { url: format!("http://127.0.0.1:{port}"), bucket, host, failing, counts, bytes, task }
 }
