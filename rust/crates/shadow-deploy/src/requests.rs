@@ -272,13 +272,14 @@ pub async fn kept_checks(envs: &mut crate::env::Environments, v: &View) -> Resul
 }
 
 /// The tests of the target `ns` that fail with the request.
-fn failing_in(ns: &NsMap, tests: &[TestResult]) -> NsMap {
+pub fn failing_in(ns: &NsMap, tests: &[TestResult]) -> NsMap {
     let failed = tests.iter().filter(|t| t.fails());
     failed.filter_map(|t| Some((t.name.clone(), ns.get(&t.name)?.clone()))).collect()
 }
 
-/// `was` holds the target's own results of the tests that fail.
-fn checks_of(v: &View, tests: &[TestResult], was: &[TestResult]) -> Option<Checks> {
+/// The checks from the results of all tests on the merged code, and from what those that fail there
+/// (`failing_in`) give on the target (`was`).
+pub fn checks_of(v: &View, tests: &[TestResult], was: &[TestResult]) -> Option<Checks> {
     let (against, _, after) = v.result.as_ref()?;
     let was: HashMap<&str, bool> = was.iter().filter(|t| !t.late).map(|t| (t.name.as_str(), t.pass)).collect();
     let new = |t: &TestResult| was.get(t.name.as_str()).is_none_or(|p| *p);
