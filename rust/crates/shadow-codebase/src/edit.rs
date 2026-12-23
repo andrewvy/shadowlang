@@ -23,7 +23,7 @@ use shadow_lang::core::{
 use shadow_lang::kept::{Kept, SECRET, unkept};
 use shadow_lang::lint::{Finding, LintConfig, apply_levels, lint_type};
 use shadow_lang::print::print_type;
-use shadow_lang::resolve::{ResolvedTable, impl_for, resolve_table_decl, resolve_term_decl, resolve_type_decl};
+use shadow_lang::resolve::{ResolvedTable, check_constructors, impl_for, resolve_table_decl, resolve_term_decl, resolve_type_decl};
 use shadow_lang::surface::{Decl, DocTarget, Import, SType};
 use shadow_lang::typecheck::{TResult, check_term, has_to_agree};
 use shadow_lang::{parse_program, parse_program_imports};
@@ -1234,6 +1234,13 @@ impl Codebase {
                 }
                 self.put_def(&h, StoredDef::One { v: 1, def });
                 batch_types.insert(d.name().to_string(), h);
+            }
+            // Text of a version that is saved can have what an older build let through.
+            for d in type_decls.iter().filter(|_| !req.saved_before) {
+                let was = refs.before().ns.get(d.name()).and_then(|h| self.try_def(h));
+                let was = was.as_deref().and_then(|d| if let Def::Type(t) = d { Some(&**t) } else { None });
+                let any = Lookups::default();
+                check_constructors(d, was, &self.name_ctx(&ns, &none_terms, &batch_types, &made_tables, &imports, &any))?;
             }
             // 2. Types that mention a type whose name holds another one now are hashed again too.
             let own_types: Vec<String> =

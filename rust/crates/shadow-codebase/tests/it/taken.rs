@@ -1,6 +1,7 @@
 //! A definition can't be called what code would take for something else.
 
 use shadow_codebase::{CbResult, Codebase, EditRequest, EditResult, NsMap};
+use shadow_lang::diagnostics::{apply_edits, to_diag};
 use shadow_store::MemoryStore;
 use std::sync::Arc;
 
@@ -60,7 +61,9 @@ async fn no_definition_gets_a_name_that_means_something_else() {
         // Those that a function has already, and one that is the language's.
         ("fn Says.loudly(x: Int): Int { x }\ntrait Says<a> { fn says(x: a): Text\nfn loudly(x: a): Text }", "`Says.loudly` is a method"),
         ("trait Json<a> { fn encode(x: a): Text }", "the trait `Json` can't have a method `encode`: `Json.encode` is the language's own"),
-        ("type Http = read | Other", "the type `Http` can't have a constructor `read`"),
+        ("type Http = Read | other", "the constructor `other` needs a capital letter"),
+        ("type Found = None | Got(Int)", "the type `Found` can't have a constructor `None`: that is always the language's own"),
+        ("type Done = Ok | Failed(Text)", "the type `Done` can't have a constructor `Ok`"),
         ("test Says.says { true }", "`Says.says` is a method of the trait `Says`"),
         ("type Text = { n: Int }", "a type can't be called `Text`"),
         ("type List<a> = { all: a }", "a type can't be called `List`"),
@@ -102,6 +105,36 @@ async fn no_definition_gets_a_name_that_means_something_else() {
     edit(&mut cb, "main", "fn Says.loudly(x: Int): Int { x }").await.unwrap();
     let Err(e) = edit(&mut cb, "main", "trait Says<a> { fn says(x: a): Text\nfn loudly(x: a): Text }").await else { panic!("two of a name") };
     assert!(e.message().contains("the trait `Says` can't have a method `loudly`"), "{}", e.to_json());
+}
+
+/// `type UserId = Text` would be a type with one value, called `Text`.
+#[tokio::test]
+async fn a_type_is_no_second_name_for_another() {
+    let mut cb = codebase(APP).await;
+    let was = ns(&mut cb).await;
+    let fixes = [
+        ("type UserId = Text", Some("type UserId = UserId(Text)")),
+        ("type shop.UserId = Text", Some("type shop.UserId = UserId(Text)")),
+        ("type Look = Shape", Some("type Look = Look(Shape)")),
+        ("type Page = Html", Some("type Page = Page(Html)")),
+        ("type Box<a> = a", Some("type Box<a> = Box(a)")),
+        ("type Nobody = Never", Some("type Nobody = Nobody(Never)")),
+        // Both in one file, whichever comes first.
+        ("type Mail = Email\ntype Email = { to: Text }", Some("type Mail = Mail(Email)\ntype Email = { to: Text }")),
+        ("type Found = Option", None),
+        ("type Both = Pair", None),
+    ];
+    for (src, fixed) in fixes {
+        let Err(e) = edit(&mut cb, "main", src).await else { panic!("{src}") };
+        let d = to_diag(&e.to_json());
+        assert_eq!((&d["id"], &d["message"]), (&"S0102".into(), &"a type has no second name".into()), "{d}");
+        assert_eq!(d["help"][1]["edits"].as_array().map(|edits| apply_edits(src, edits)).as_deref(), fixed, "{d}");
+    }
+    assert_eq!(ns(&mut cb).await, was);
+    // What is no type can be a constructor, and so can a type's name beside others or with something in it.
+    let fine = "type Unit1 = Unit1\ntype shop.Open = Open\ntype Level = Says\ntype Kind = Text | Shape\ntype Block = Shape(Text)";
+    edit(&mut cb, "main", fine).await.unwrap_or_else(|e| panic!("{}", e.to_json()));
+    reads_back(&mut cb, fine).await;
 }
 
 /// Any other name can be given, also one that the language has.

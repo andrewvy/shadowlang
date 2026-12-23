@@ -211,6 +211,7 @@ const FILES: &[Habit] = &[
     ("type A = Red(x: Int, y: Text) | Blue", "has no names", "type A = Red(Int, Text) | Blue"),
     ("tpye A = Red | Blue", "did you mean `type`?", "type A = Red | Blue"),
     ("type A = List<Int>", "no second name", ""),
+    ("type A = std.Dec", "no second name", ""),
     ("type A = fn(Int) -> Int", "no second name", ""),
     ("type alias A = Int", "no second name", ""),
     ("table notes: { text: Text }", "`Table<Key, Row>`", ""),

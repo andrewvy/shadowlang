@@ -786,6 +786,7 @@ fn edits_match_the_corpus() {
             || param_had_a_number(&got, &want)
             || trait_was_elsewhere(&got, &want)
             || type_was_counted(&got, &want)
+            || constructor_was_small(&got, &source)
         {
             ok += 1;
         } else if says_more(&got, &want) {
@@ -882,6 +883,13 @@ fn trait_was_elsewhere(got: &Value, want: &Value) -> bool {
 fn std_name_now_unknown(got: &Value, want: &Value, source: &str) -> bool {
     let name = got["error"]["name"].as_str().unwrap_or_default();
     want.get("error").is_some() && got["error"]["id"] == "S0201" && name.starts_with("std.") && source.contains(name)
+}
+
+/// `type C = R | c`: a constructor could start with a small letter. Its type is refused now, before
+/// anything that uses it is looked at.
+fn constructor_was_small(got: &Value, source: &str) -> bool {
+    let name = got["error"]["message"].as_str().and_then(|m| m.strip_prefix("the constructor `")?.strip_suffix("` needs a capital letter"));
+    got["error"]["id"] == "S0206" && name.is_some_and(|n| n.starts_with(char::is_lowercase) && source.contains(n))
 }
 
 /// The corpus printed `opaque type Token = { .. } for issue, spend` without `opaque` and the
