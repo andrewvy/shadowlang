@@ -283,9 +283,15 @@ impl LiveHandler {
             }
             "Secrets.reveal" => {
                 // declassify, which the environment granted on purpose (Declassify is irreversible).
-                let name = text(0);
-                let (v, _) = set.value(&name).ok_or_else(|| rt_error("runtime", format!("secret {name} is not set in {}", self.env)))?;
-                Ok(Value::text(String::from_utf8_lossy(v)))
+                let value = |name: &str| match set.value(name) {
+                    Some((v, _)) => Ok(v.to_vec()),
+                    None => Err(rt_error("runtime", format!("secret {name} is not set in {}", self.env))),
+                };
+                let sealed = args.first().unwrap_or(&Value::Unit);
+                match sealed.env_secret_name() {
+                    Some(name) => Ok(Value::text(String::from_utf8_lossy(&value(name)?))),
+                    None => Ok(Value::Bytes(Arc::new(shadow_runtime::crypto::secret_bytes(sealed, &value)?))),
+                }
             }
             _ => Err(rt_error("runtime", format!("no secret operation {op}"))),
         }

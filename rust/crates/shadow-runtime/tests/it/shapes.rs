@@ -736,6 +736,61 @@ fn ofItsLength(): Bool / {Declassify} { Secret.equals(Secret.map(Secret.map(Secr
 }
 
 #[test]
+fn a_key_derived_from_a_secret_opens_as_its_bytes() {
+    const KEYS: &str = r#"
+fn b(t: Text): Bytes { Bytes.fromText(t) }
+fn next(k: Secret<Bytes>, data: Text): Secret<Bytes> { Secrets.deriveHmac("sha256", k, b(""), b(data)) }
+fn own(): Secret<Bytes> { next(Secrets.deriveHmac("sha256", Secret.wrap("abc"), b("v1"), b("day")), "region") }
+fn sealed(): Secret<Bytes> / {Secrets} { next(Secrets.deriveHmac("sha256", Secrets.get("stripe"), b("v1"), b("day")), "region") }
+"#;
+    check(
+        &format!(
+            r#"{KEYS}
+fn mac(key: Bytes, data: Text): Bytes {{ Option.withDefault(Crypto.hmac("sha256", key, b(data)), b("")) }}
+fn right(key: Text): Bytes {{ mac(mac(b(key), "day"), "region") }}
+fn opened(k: Secret<Bytes>, key: Text): List<Bool> / {{Declassify}} {{
+  let bytes = declassify(k, "to compare it");
+  [bytes == right(key), Bytes.size(bytes) == 32, Bytes.hex(bytes) == Bytes.hex(right(key)), Json.encode(bytes) == Json.encode(right(key))]
+}}
+fn openedOwn(): List<Bool> / {{Declassify}} {{ opened(own(), "v1abc") }}
+fn openedSealed(): List<Bool> / {{Declassify, Secrets}} {{ opened(sealed(), "v1<secret stripe>") }}
+fn mapped(): Bool / {{Declassify}} {{ Secret.equals(Secret.map(own(), Bytes.hex), Bytes.hex(right("v1abc"))) }}
+fn signs(): List<Bool> / {{Secrets}} {{
+  [Secrets.hmac("sha256", own(), b("m")) == mac(right("v1abc"), "m"), Secrets.hmac("sha256", sealed(), b("m")) == mac(right("v1<secret stripe>"), "m")]
+}}
+"#
+        ),
+        &[("openedOwn", "[true, true, true, true]"), ("openedSealed", "[true, true, true, true]"), ("mapped", "true"), ("signs", "[true, true]")],
+    );
+    // What comes from a secret of the environment stays with the server like the secret itself.
+    check_stops(
+        &format!("{KEYS}\nfn mapped(): Secret<Text> / {{Declassify, Secrets}} {{ Secret.map(sealed(), Bytes.hex) }}"),
+        &[("mapped", "this key is derived from secret stripe, which is sealed to the environment, so it can't be mapped: sign with Secrets.hmac")],
+    );
+}
+
+#[test]
+fn a_key_derived_many_times_takes_steps_and_no_stack() {
+    let (defs, ns) = saved_as(
+        r#"
+fn b(t: Text): Bytes { Bytes.fromText(t) }
+fn next(k: Secret<Bytes>): Secret<Bytes> { Secrets.deriveHmac("sha256", k, b(""), b("day")) }
+fn chain(k: Secret<Bytes>, n: Int): Secret<Bytes> { if n == 0 { k } else { chain(next(k), n - 1) } }
+fn sealed(n: Int): Secret<Bytes> / {Secrets} { chain(Secrets.deriveHmac("sha256", Secrets.get("stripe"), b("v1"), b("day")), n) }
+fn long(): Int / {Secrets} { Bytes.size(Secrets.hmac("sha256", sealed(50000), b("m"))) }
+fn sign(k: Secret<Bytes>, n: Int): Int / {Secrets} { if n == 0 { 0 } else { Bytes.size(Secrets.hmac("sha256", k, b("m"))); sign(k, n - 1) } }
+fn often(): Int / {Secrets} { sign(sealed(1000), 100) }
+"#,
+        false,
+    );
+    for compiled in [true, false] {
+        assert_eq!(run(&defs, &ns["long"], 10_000_000, compiled).0, "32", "compiled: {compiled}");
+        let (said, _) = run(&defs, &ns["often"], 100_000, compiled);
+        assert!(said.contains("ran out of fuel"), "compiled: {compiled}: {said}");
+    }
+}
+
+#[test]
 fn events_and_uploads_are_values_like_any_other() {
     check(
         r#"

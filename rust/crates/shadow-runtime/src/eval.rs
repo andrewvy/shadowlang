@@ -1736,11 +1736,13 @@ impl Runtime {
             "declassify" => {
                 let reason = args.get(1).cloned().unwrap_or_default();
                 self.record(op, vec![Value::text("<secret>"), reason], Value::text("<declassified>"));
-                // An environment secret's value is with the server: it hands it over only here.
-                if let Some(n) = args.first().and_then(Value::env_secret_name) {
-                    return Ok(self.handler.perform("Secrets.reveal", &[Value::text(n)])?);
-                }
                 match args.into_iter().next() {
+                    // An environment secret's value is with the server: it hands it over only here,
+                    // and with it what a key derived from it is.
+                    Some(k) if crate::crypto::is_sealed(&k) => {
+                        self.work(crate::crypto::work_of_recipes(&k))?;
+                        Ok(self.handler.perform("Secrets.reveal", &[k])?)
+                    }
                     Some(Value::Secret(v)) => Ok((*v).clone()),
                     _ => Ok(Value::Unit),
                 }
