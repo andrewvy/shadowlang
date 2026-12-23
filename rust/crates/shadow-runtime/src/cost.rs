@@ -71,6 +71,11 @@ fn entries(a: &[Value], i: usize, field: &str) -> usize {
     }
 }
 
+/// How many headers a response has for code to read.
+fn headers_read(a: &[Value]) -> usize {
+    entries(a, 0, "headers").saturating_add(entries(a, 0, crate::http::THEIRS))
+}
+
 /// The length of a request's or response's body.
 fn body(a: &[Value], i: usize) -> usize {
     match a.get(i) {
@@ -342,9 +347,9 @@ pub(crate) fn of(name: &str) -> Cost {
         | "Response.withCookieFor"
         | "Response.withCookieOpts"
         | "Response.expireCookie"
-        | "Response.withoutCookie"
-        | "Response.headerNames" => before(|a| (entries(a, 0, "headers").saturating_mul(128)).saturating_add(copied(text(a, 2)))),
-        "Response.header" | "Response.headerValues" => before(|a| entries(a, 0, "headers").saturating_mul(32)),
+        | "Response.withoutCookie" => before(|a| (entries(a, 0, "headers").saturating_mul(128)).saturating_add(copied(text(a, 2)))),
+        "Response.headerNames" => before(|a| headers_read(a).saturating_mul(128)),
+        "Response.header" | "Response.headerValues" => before(|a| headers_read(a).saturating_mul(32)),
         "EventDecoder.feed" => before(|a| {
             let kept = a.first().map_or(0, |d| {
                 let pending = if let Some(Value::Bytes(b)) = d.field("pending") { b.len() } else { 0 };

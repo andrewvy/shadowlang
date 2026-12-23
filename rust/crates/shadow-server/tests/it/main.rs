@@ -37,6 +37,7 @@ mod web_islands;
 mod web_live;
 mod web_methods;
 mod web_objects;
+mod web_policy;
 mod web_random;
 mod web_rate_limit;
 mod web_receive;
