@@ -101,7 +101,8 @@ impl World {
             }
             said += &format!("{l}\n");
         }
-        panic!("it ended: {said}");
+        let how = child.wait().unwrap();
+        panic!("it ended ({how}): {said}");
     }
 
     /// The Hub, for someone who may write code.
