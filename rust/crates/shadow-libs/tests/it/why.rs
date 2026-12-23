@@ -38,7 +38,7 @@ async fn turned_around(mut cb: Codebase, ns: &NsMap) -> Vec<(String, String)> {
         let ExprKind::Lam { params, body } = &d.body.k else { panic!("{name} has no body") };
         let body = Expr::new(ExprKind::Lam { params: params.clone(), body: Box::new(turned(body)) });
         let hash = cb.put_built(Def::Test(TermDef { body, ..(**d).clone() }.into()));
-        failed.push(TestResult { name: name.to_string(), hash, pass: false, cached: false, error: Some("returned false".into()) });
+        failed.push(TestResult { name: name.to_string(), hash, pass: false, cached: false, error: Some("returned false".into()), late: false });
     }
     let keys = tempfile::tempdir().unwrap();
     let keys = Keyring::new(keys.path(), Arc::new(MemoryStore::new())).unwrap();
