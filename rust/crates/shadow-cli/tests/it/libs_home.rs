@@ -31,7 +31,7 @@ fn the_projects_own_libraries_need_no_registry_to_be_set() {
     offline(&app, None, &["init", "--no-agents"]);
     for verb in ["add", "show"] {
         let out = offline(&app, None, &["lib", verb, "shadowlang/db"]);
-        assert!(out.contains("shadowlang-hub.fly.dev/r/public") && !out.contains("no registry"), "{out}");
+        assert!(out.contains("can't reach shadowlang-hub.fly.dev: ") && !out.contains("no registry"), "{out}");
         let out = offline(&app, None, &["lib", verb, "acme/db"]);
         assert!(out.contains("S0906") && out.contains("no registry to"), "{out}");
         // One that is set is asked, and no other.

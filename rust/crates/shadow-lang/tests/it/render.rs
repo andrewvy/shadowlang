@@ -206,6 +206,15 @@ fn render_matches_the_corpus() {
             }
             continue;
         }
+        // S0610 also says what goes on while a Hub doesn't answer.
+        if e[0] == "S0610" {
+            let got = got.unwrap_or_default();
+            let title = e[1].as_str().unwrap_or_default().split("\n\n").next().unwrap_or_default();
+            if !got.starts_with(title) || !got.contains("servers go on with the version that they have") {
+                bad.push(format!("explain {}: got {got:?}", e[0]));
+            }
+            continue;
+        }
         // S0322 is also for two libraries that bring an impl for a type of a third.
         if e[0] == "S0322" {
             let got = got.unwrap_or_default();
