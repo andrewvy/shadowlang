@@ -261,17 +261,31 @@ pub fn format_review(r: &Review) -> String {
     out.push(String::new());
     let words = if r.intents.is_empty() { "" } else { ". Their own words follow; Shadowlang did not check them:" };
     out.push(format!("Asked for by {} (key {}){words}", q.initiator, q.initiator_key));
-    static WS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
-    for i in r.intents.iter().take(12) {
-        let text = WS.replace_all(i.get("intent").and_then(Value::as_str).unwrap_or(""), " ");
-        let cut: String = text.chars().take(200).collect();
-        out.push(format!("  {}: \"{cut}\"", i.get("author").and_then(Value::as_str).unwrap_or("")));
+    out.extend(in_their_words(&r.intents));
+    if !r.takes_back.is_empty() {
+        let whose = if r.takes_back.len() == 1 { "its author's" } else { "their authors'" };
+        let changes = count(r.takes_back.len() as i64, "change");
+        out.push(format!("\nIt takes back {changes} that {} has now. The words are {whose}; Shadowlang did not check them:", q.env));
+        out.extend(in_their_words(&r.takes_back));
     }
     if !r.matches {
         out.push(String::new());
         out.push("WARNING: the evidence rebuilt here does not match what the request recorded. Do not approve.".into());
     }
     out.join("\n")
+}
+
+/// What the newest of these changes say, each in a line that can't be taken for one of the screen's.
+fn in_their_words(changes: &[Value]) -> Vec<String> {
+    const MOST: usize = 12;
+    static WS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
+    let line = |c: &Value| {
+        let text = WS.replace_all(c["intent"].as_str().unwrap_or(""), " ");
+        let cut: String = text.chars().take(200).collect();
+        format!("  {}: \"{cut}\"", c["author"].as_str().unwrap_or(""))
+    };
+    let more = changes.len().saturating_sub(MOST);
+    changes.iter().take(MOST).map(line).chain((more > 0).then(|| format!("  and {more} more"))).collect()
 }
 
 /// The approval screen's lines for a change to secrets and settings. A secret shows as the

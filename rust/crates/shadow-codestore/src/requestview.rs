@@ -39,8 +39,9 @@ use serde_json::{Value, json};
 use shadow_codebase::Codebase;
 use shadow_core::error::ShadowError;
 use shadow_deploy::comments::{self, About, Comment, is_person};
-use shadow_deploy::compare::{Comparison, Outline, Wrote, between, json_size};
+use shadow_deploy::compare::{Comparison, History, Outline, Wrote, json_size};
 use shadow_deploy::env::Environments;
+use shadow_deploy::lineage::{Step, moves};
 use shadow_deploy::requests::{self, Opening, Request, Revision};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -254,17 +255,20 @@ async fn compare(envs: &mut Environments, p: &str, parts: &[&str], query: &HashM
         None => Default::default(),
     };
     let after = cb.get_ns(to).await?;
-    let patches = between(cb, from, to).await.unwrap_or_default();
+    let moves = moves(cb, &mut History::default(), from, to).await.unwrap_or_default();
     let mut wrote = vec![];
-    for (id, p) in &patches {
+    for (id, p) in moves.brings.iter().rev() {
         wrote.push(Wrote::patch(cb, id, p).await);
+    }
+    for (id, p) in &moves.takes_back {
+        wrote.push(Wrote::patch(cb, id, p).await.undone());
     }
     let diff = Comparison::new(cb, before, after, &wrote).await;
     match parts {
         [] => {
             let o = diff.outline(cb, count(query, "outline")?.unwrap_or(0).min(MAX_ROOM), count(query, "width")?).await;
-            let changes = patches.iter().map(|(id, p)| change_json(id, &p.author, &p.intent, &p.time, patches.len())).collect();
-            Ok(outline_json(json!({}), o, changes))
+            let told = |some: &[Step]| -> Vec<Value> { some.iter().rev().map(|(id, p)| change_json(id, &p.author, &p.intent, &p.time, wrote.len())).collect() };
+            Ok(outline_json(json!({ "takesBack": told(&moves.takes_back) }), o, told(&moves.brings)))
         }
         ["names"] => Ok(json!({ "names": diff.entries(cb, &names_of(query)?).await })),
         _ => Err(err("missing", format!("no such endpoint {p}"))),

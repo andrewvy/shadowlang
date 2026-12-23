@@ -2,10 +2,11 @@
 //! what of their own.
 
 use crate::live::Live;
+use serde_json::json;
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_deploy::compare::{History, between};
 use shadow_deploy::env::PromoteOptions;
-use shadow_deploy::lineage::{Line, Place, Stand, branches, branches_stand, stands};
+use shadow_deploy::lineage::{Line, Moves, Place, Stand, Step, branches, branches_stand, stands};
 use shadow_deploy::requests::{self, Opening};
 use shadow_store::MemoryStore;
 use std::sync::Arc;
@@ -23,7 +24,7 @@ fn said(line: &Line, s: &Stand) -> String {
     let Some(at) = s.at else { return format!("{b}: too far back") };
     let own: Vec<&str> = s.ahead.iter().flatten().map(|(_, p)| p.intent.as_str()).collect();
     let own = if own.is_empty() { String::new() } else { format!(", ahead with {}", own.join(" and ")) };
-    format!("{b}: {}, {} behind{own}", line.steps[at].1.intent, s.behind.unwrap())
+    format!("{b}: {}, {} behind{own}", line.steps[at].1.intent, s.behind().unwrap())
 }
 
 async fn main_line(cb: &Codebase) -> Line {
@@ -83,7 +84,7 @@ async fn versions_stand_on_main_or_on_the_branch_that_has_them() {
     // Every branch, as it is now.
     let all = branches(&cb).await.unwrap();
     let got = branches_stand(&cb, &mut History::default(), &mut main_line(&cb).await, &all).await;
-    let now: Vec<(String, usize, usize)> = all.iter().zip(&got).map(|((b, _), s)| (b.clone(), s.ahead.as_ref().unwrap().len(), s.behind.unwrap())).collect();
+    let now: Vec<(String, usize, usize)> = all.iter().zip(&got).map(|((b, _), s)| (b.clone(), s.ahead.as_ref().unwrap().len(), s.behind().unwrap())).collect();
     let want = [("a-later-one", 1, 3), ("agent/next", 0, 3), ("main", 0, 0), ("side", 1, 1)];
     assert_eq!(now, want.map(|(b, ahead, behind)| (b.to_string(), ahead, behind)));
 }
@@ -113,7 +114,7 @@ async fn versions_are_known_by_the_change_that_made_them() {
     let nobody = format!("sh2_{}", "0".repeat(64));
     let asked = [&start, &one, &two, &three, &nobody].map(String::clone);
     let made = History::default().made(&cb, asked.clone()).await;
-    let said: Vec<Option<&str>> = asked.iter().map(|v| made.get(v).map(|(_, p)| p.intent.as_str())).collect();
+    let said: Vec<Option<&str>> = asked.iter().map(|v| made.get(v).map(|(_, (_, p))| p.intent.as_str())).collect();
     assert_eq!(said, [None, Some("One"), Some("Two"), Some("Three again"), None]);
     let brought = async |from: &str, to: &str| {
         let steps = between(&cb, Some(from), to).await?;
@@ -122,6 +123,77 @@ async fn versions_are_known_by_the_change_that_made_them() {
     assert_eq!(brought(&one, &two).await, Some(vec!["Two".to_string()]));
     assert_eq!(brought(&start, &two).await, Some(vec!["One".to_string(), "Two".to_string()]));
     assert_eq!(brought(&two, &three).await, None);
+}
+
+/// What a request to an environment that serves `from` says of going to `to`: "+" before what it
+/// brings, "-" before what it takes back, the newest of each first.
+async fn asks(cb: &Codebase, kind: &str, from: Option<&str>, to: &str) -> Vec<String> {
+    let r = json!({
+        "v": 2, "id": "req_1", "env": "prod", "kind": kind, "prev": "p", "from": from, "ns": to, "entries": {},
+        "config": {"routes": {}, "grants": [], "policy": {"requireTests": true, "blockHoles": true}}, "evidence": "e", "initiator": "agent:claude",
+        "initiatorKey": "k", "created": "", "needs": {"min": 1, "notInitiator": false, "reasons": []},
+    });
+    let m = Moves::of(cb, &mut History::default(), &serde_json::from_value(r).unwrap()).await;
+    let each = |sign: &str, some: &[Step]| some.iter().map(|(_, p)| format!("{sign} {}", p.intent)).collect::<Vec<_>>();
+    [each("+", &m.brings), each("-", &m.takes_back)].concat()
+}
+
+#[tokio::test]
+async fn a_request_says_what_it_brings_and_what_it_takes_back() {
+    let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
+    cb.init().await.unwrap();
+    let request = async |cb: &mut Codebase, n: u64, source: &str, title: &str| {
+        let o = Opening { source: source.into(), target: "main".into(), title: title.into(), description: String::new() };
+        requests::open(cb, &o, "human:ada", None).await.unwrap();
+        requests::merge(cb, None, n, "human:ada").await.unwrap();
+        cb.ns_hash_of("main").await.unwrap()
+    };
+    let one = edit(&mut cb, "main", "fn price(): Int { 5 }\nfn count(): Int { 2 }", "One").await;
+    // A name before `main` in the alphabet, as an agent's branch has.
+    cb.fork("main", "agent/next").await.unwrap();
+    edit(&mut cb, "agent/next", "fn price(): Int { 6 }", "Six").await;
+    let seven = edit(&mut cb, "agent/next", "fn price(): Int { 7 }", "No, seven").await;
+    let raised = request(&mut cb, 1, "agent/next", "Raise the price").await;
+    // The branch made that version first: what it says is the merge.
+    assert_eq!(raised, seven);
+    let merge = "+ merge request #1: Raise the price";
+    assert_eq!(asks(&cb, "promote", Some(&one), &raised).await, [merge]);
+    assert_eq!(asks(&cb, "promote", None, &raised).await, [merge, "+ One"]);
+    // The same version again, as when only routes or schedules change.
+    assert!(asks(&cb, "promote", Some(&raised), &raised).await.is_empty());
+
+    // To an older version, whichever way that is asked for.
+    let three = edit(&mut cb, "main", "fn count(): Int { 3 }", "Three of them").await;
+    assert_eq!(asks(&cb, "promote", Some(&one), &raised).await, [merge]);
+    for kind in ["promote", "rollback"] {
+        assert_eq!(asks(&cb, kind, Some(&three), &one).await, ["- Three of them", "- merge request #1: Raise the price"]);
+        assert_eq!(asks(&cb, kind, Some(&three), &raised).await, ["- Three of them"]);
+    }
+
+    // A fix that only its branch has goes with what main brings, until main has it as well.
+    cb.fork("main", "agent/fix").await.unwrap();
+    let fixed = edit(&mut cb, "agent/fix", "fn login(): Int { 1 }", "Fix the login").await;
+    let four = edit(&mut cb, "main", "fn count(): Int { 4 }", "Four of them").await;
+    assert_eq!(asks(&cb, "promote", Some(&three), &fixed).await, ["+ Fix the login"]);
+    assert_eq!(asks(&cb, "promote", Some(&fixed), &four).await, ["+ Four of them", "- Fix the login"]);
+    assert_eq!(asks(&cb, "promote", Some(&fixed), &three).await, ["- Fix the login"]);
+    assert_eq!(asks(&cb, "rollback", Some(&fixed), &four).await, ["- Fix the login"]);
+    let both = request(&mut cb, 2, "agent/fix", "Fix it").await;
+    assert_eq!(asks(&cb, "promote", Some(&fixed), &both).await, ["+ Four of them"]);
+
+    // Taking a change back out makes the version from before it again. A promotion brings that; a
+    // roll back is what takes the change back.
+    let five = edit(&mut cb, "main", "fn count(): Int { 5 }", "Five of them").await;
+    let id = cb.changes("main", 1).await.unwrap().changes[0].id.clone();
+    assert_eq!(cb.back_out(&id, "main", false, "human:ada").await.unwrap().result, both);
+    assert_eq!(asks(&cb, "promote", Some(&five), &both).await, ["+ Back out \"Five of them\""]);
+    assert_eq!(asks(&cb, "rollback", Some(&five), &both).await, ["- Five of them"]);
+
+    // From a version that no branch has, all that is known is what made the other one.
+    let nowhere = format!("sh2_{}", "0".repeat(64));
+    assert_eq!(asks(&cb, "promote", Some(&nowhere), &raised).await, [merge]);
+    assert!(asks(&cb, "rollback", Some(&nowhere), &raised).await.is_empty());
+    assert!(asks(&cb, "configure", Some(&three), &one).await.is_empty());
 }
 
 /// As `shadow env ls` and `shadow branches` print them: "<name>: <branch>, <how far>: <its newest change>".

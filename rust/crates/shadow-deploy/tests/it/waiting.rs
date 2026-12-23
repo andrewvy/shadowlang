@@ -1,6 +1,7 @@
 //! What waits, in words: the title of each change and how it stands.
 
 use serde_json::{Value, json};
+use shadow_deploy::lineage::{Moves, Step};
 use shadow_deploy::records::{EnvConfig, EnvRecord, Needs, PendingRequest};
 use shadow_deploy::waiting::{Asked, Waiting, brief, title};
 
@@ -27,7 +28,13 @@ fn change(kind: &str, was: &EnvConfig, config: &EnvConfig) -> (PendingRequest, E
 
 fn configures(was: &EnvConfig, now: &EnvConfig) -> String {
     let (r, cur) = change("configure", was, now);
-    title(&r, &cur, &[])
+    title(&r, &cur, &Moves::default())
+}
+
+/// Changes that say this.
+fn steps(intents: &[&str]) -> Vec<Step> {
+    let patch = |intent: &&str| json!({"v": 1, "base": "", "result": "", "parent": null, "author": "human:ada", "intent": intent, "time": "", "ops": [], "todos": [], "holes": []});
+    intents.iter().map(|i| (String::new(), serde_json::from_value(patch(i)).unwrap())).collect()
 }
 
 #[test]
@@ -65,13 +72,18 @@ fn a_configuration_says_what_it_changes() {
 fn a_promotion_is_called_what_it_brings() {
     let c = config(&["Db"], json!({}));
     let (r, cur) = change("promote", &c, &c);
-    let called = |brings: &[&str]| title(&r, &cur, &brings.iter().map(|b| b.to_string()).collect::<Vec<_>>());
-    assert_eq!(called(&["Say hello"]), "Promote prod: Say hello");
-    assert_eq!(called(&["merge request #12: Say hello", "Add a page"]), "Promote prod: Say hello and 1 more");
+    let called = |brings: &[&str], back: &[&str]| title(&r, &cur, &Moves { brings: steps(brings), takes_back: steps(back) });
+    assert_eq!(called(&["Say hello"], &[]), "Promote prod: Say hello");
+    assert_eq!(called(&["merge request #12: Say hello", "Add a page"], &[]), "Promote prod: Say hello and 1 more");
+    // One to an older version is called what it takes back.
+    assert_eq!(called(&[], &["merge request #12: Say hello"]), "Roll back \"Say hello\" on prod");
+    assert_eq!(called(&["Fix the login"], &["Say hello"]), "Promote prod: Fix the login");
     // With no change to name it by, its version does.
-    assert_eq!(called(&[]), "Promote #ab12cd34ef to prod");
+    assert_eq!(called(&[], &[]), "Promote #ab12cd34ef to prod");
     let (r, cur) = change("rollback", &c, &c);
-    assert_eq!(title(&r, &cur, &["Say hello".into()]), "Roll prod back to #ab12cd34ef");
+    let called = |back: &[&str]| title(&r, &cur, &Moves { takes_back: steps(back), ..Moves::default() });
+    assert_eq!(called(&["Say hello", "Add a page", "Start"]), "Roll back \"Say hello\" and 2 more on prod");
+    assert_eq!(called(&[]), "Roll prod back to #ab12cd34ef");
 }
 
 #[test]
