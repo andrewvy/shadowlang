@@ -534,8 +534,15 @@ fn first<a, e>(xs: List<a>, n: Int, f: fn(a) -> Bool / {e}): Option<a> / {e} { m
 fn start<e>(k: Kit<{e}>): Unit / {e} { k.run() }
 fn call<a, e>(f: fn() -> a / {e}): a / {e} { f() }
 fn named<r, a>(at: Field<r, a>): Text { Text.join(Field.path(at), "/") }
+type Held = { it: Table<Text, User>, by: Text }
 fn need(b: Bool): Result<Int, Text> { if b { Ok(1) } else { Err("no") } }
 table users: Table<Text, User>
+table others: Table<Text, User>
+table seen: Table<Text, Int>
+fn kept(): Unit / {Log, Db} {
+  let texts = Table.keys(users) ++ List.map(Table.rows(users), .name) ++ [";"] ++ Table.keys(others) ++ List.map(Table.rows(seen), Int.toText);
+  Log.info(Text.join(texts, ","))
+}
 type Cond = { op: Text, path: List<Text>, value: Text }
 type Plan = { cond: Cond }
 fn by(at: Text, v: Text): Json { Json.from(Plan { cond: Cond { op: "eq", path: [at], value: v } }) }
@@ -588,8 +595,38 @@ impl Decider {
             "(match Seal.open(\"k\", Seal.seal(\"k\", Secret.wrap(u.pin))) { Ok(pin) => Secret.equals(pin, \"4711\"), Err(_) => false })",
             "(Table.queryCount(users, by(\"pin\", \"4711\")) > 1)",
             "(Table.queryCount(users, by(\"name\", u.pin)) > 0)",
-        ][g.n(22)]
+            "Option.isSome(Table.get(users, u.pin))",
+        ][g.n(23)]
         .into()
+    }
+
+    /// One of two tables.
+    fn table(&mut self, d: usize) -> String {
+        match self.0.n(5) {
+            0 => format!("(if {} {{ users }} else {{ others }})", self.asks(d)),
+            1 => format!("pick({}, users, others)", self.asks(d)),
+            2 => format!("Option.withDefault(List.get([users, others], {}), users)", ["0", "u.id - 6", "Text.length(u.pin) - 4"][self.0.n(3)]),
+            3 => format!("(Held {{ it: (if {} {{ users }} else {{ others }}), by: {} }}).it", self.asks(d), self.key()),
+            _ => "others".into(),
+        }
+    }
+
+    fn key(&mut self) -> &'static str {
+        ["u.pin", "u.name", "\"a\"", "\"b\""][self.0.n(4)]
+    }
+
+    /// A change of a table.
+    fn write(&mut self, d: usize) -> String {
+        let (t, key) = (self.table(d), self.key());
+        match self.0.n(7) {
+            0 => format!("Table.put({t}, \"c\", u)"),
+            1 => format!("Table.delete({t}, {key})"),
+            2 => format!("{{ Table.swap({t}, \"a\", Some(one()), Some(User {{ ..one(), name: \"swapped\" }})); () }}"),
+            3 => format!("{{ Table.swap(seen, \"a\", {}, Some(2)); () }}", self.some(d)),
+            4 => format!("{{ Table.update({t}, \"a\", fn(x) => {}); () }}", ["x", "None", "Some(two())", "Some(u)"][self.0.n(4)]),
+            5 => format!("{{ Table.update(seen, \"a\", fn(n) => {}); () }}", self.some(d)),
+            _ => format!("{{ Table.insert({t}, {key}, u); () }}"),
+        }
     }
 
     /// Something there may be more or less of.
@@ -620,7 +657,9 @@ impl Decider {
 
     /// What is logged.
     fn text(&mut self, d: usize) -> String {
-        match self.0.n(10) {
+        match self.0.n(12) {
+            10 => format!("Json.encode(Table.count({}))", self.table(d)),
+            11 => format!("Text.join(Table.keys({}), \",\")", self.table(d)),
             8 => format!("named({})", self.field(d)),
             9 => format!("Text.join(Field.path({}), \".\")", self.field(d)),
             0 => format!("(if {} {{ \"a\" }} else {{ \"b\" }})", self.asks(d)),
@@ -637,7 +676,8 @@ impl Decider {
         }
         let d = d - 1;
         let (x, f) = (self.0.name(), self.0.name());
-        match self.0.n(29) {
+        match self.0.n(33) {
+            29..=32 => self.write(d),
             27 => {
                 let clause = self.clause(d, &f, "given == \"4711\"", ["true", "false"]);
                 format!(
@@ -747,7 +787,7 @@ impl Decider {
     fn program(&mut self) -> String {
         let d = 1 + self.0.n(3);
         let (step, asks) = (self.step(d), self.asks(2));
-        let step = format!("Table.put(users, \"a\", one()); Table.put(users, \"b\", u); {step}");
+        let step = format!("Table.put(users, \"a\", one()); Table.put(users, \"b\", u); {step}; kept()");
         match self.0.n(6) {
             0 => format!("fn go(u: User): Bool / {DOES} {{ {step}; {asks} }}"),
             // What it gives back may be secret, but not what it logs.
@@ -785,7 +825,7 @@ async fn no_accepted_program_shows_what_a_secret_is() {
                     wrong.push(format!("SHOWN {src}\n    {a:?}\n    {b:?}"));
                 }
             }
-            Err(e) if about && ["S0340", "S0341", "S0343", "S0345", "S0348"].iter().any(|c| e.contains(c)) => refused += 1,
+            Err(e) if about && ["S0340", "S0341", "S0343", "S0345", "S0347", "S0348"].iter().any(|c| e.contains(c)) => refused += 1,
             // `a && a`, which a lint is against, and two functions in one place that don't do the same.
             Err(e) if e.contains("eq_op") || e.contains("S0403") => {}
             Err(e) => wrong.push(format!("REFUSED {src}\n    {e}")),

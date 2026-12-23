@@ -482,11 +482,12 @@ fn go(u: User): Option<Int> / {Log} { let n = Text.toInt(u.email)?; Log.info("a 
 === take a label off while a secret decides
 fn go(u: User): Text @Secret / {Declassify} { if u.pin == "1" { asPublic(u.pin, "a test") } else { "" } }
 
-=== swap a row with a secret
+=== change a row with a secret if it is still the same
 type Row = { n: Int, pin: Text @Secret }
 table rows: Table<Text, Row>
-fn go(r: Row): Bool @Secret / {Db<rows>} { Table.swap(rows, "a", Some(r), Some(Row { n: r.n + 1, ..r })) }
-fn said(r: Row): Bool / {Db<rows>, Declassify} { asPublic(go(r), "whether someone else was faster") }
+fn next(was: Row, r: Row): Row { if r.n == was.n { Row { n: r.n + 1, ..r } } else { r } }
+fn go(was: Row): Unit / {Db<rows>} { Table.update(rows, "a", fn(r) => Option.map(r, fn(r) => next(was, r))); () }
+fn first(pin: Text): Bool / {Db<rows>} { Table.insert(rows, "a", Row { n: 1, pin }) }
 
 === swap a row without a secret
 type Row = { n: Int, email: Text @Personal }
@@ -526,3 +527,21 @@ fn go(u: User): Unit / {Log} {
   let f: fn() -> Unit / {Log} = Option.withDefault(List.get([fn() => Log.info("a"), fn() => Log.info("b")], Text.length(u.email)), fn() => Log.info("c"));
   f()
 }
+
+=== personal data says which row, and when
+table seen: Table<Text, Int>
+fn quiet(n: Int): Unit { () }
+fn go(u: User): Bool / {Db<seen>, Jobs} { Table.delete(seen, u.email); Jobs.enqueueOnce(u.email, quiet, 1) }
+
+=== what a table holds that is in a record next to a secret
+type Asked = { of: Table<Text, Int>, by: Text }
+table seen: Table<Text, Int>
+fn all(q: Asked): List<Int> / {Db} { Table.rows(q.of) }
+fn every(t: Table<Text, Int>): List<Int> / {Db} { Table.rows(t) }
+fn go(u: User): List<Int> @Secret / {Db} { let q = Asked { of: seen, by: u.pin }; all(q) ++ every(q.of) }
+
+=== one of two tables, as everyone may know
+table seen: Table<Text, Int>
+table done: Table<Text, Int>
+fn which(b: Bool): Table<Text, Int> { if b { seen } else { done } }
+fn go(u: User): Int / {Db} { Table.put(which(u.id > 1), "a", 1); Table.count(which(Text.length(u.email) > 9)) }

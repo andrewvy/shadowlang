@@ -54,6 +54,10 @@ fn serialize_arg(name: &str) -> Option<(usize, Option<&'static str>)> {
     }
 }
 
+fn is_table(t: &Type) -> bool {
+    matches!(t, Type::Named { h, .. } if h == "Table")
+}
+
 /// Whether a built-in function gives back a router or a part of one. What a route answers goes to
 /// whoever asked, so a router has no label because of it.
 fn makes_routes(ret: &Type) -> bool {
@@ -174,7 +178,32 @@ fn kept_by(name: &str) -> &'static [(usize, Kept)] {
         "Table.update" => &[(1, Bare)],
         "Workflows.signal" => &[(2, Signal)],
         "Db.put" | "Objects.putIfAbsent" | "Objects.putIfMatch" => &[(0, Bare), (1, Bare)],
-        "Files.save" => &[(0, Bare)],
+        // The server hands out what is in an asset to whoever knows its hash.
+        "Files.save" | "Files.receive" | "Css.of" | "Js.of" => &[(0, Bare)],
+        "Image.encode@1" => &[(0, Bare), (1, Bare), (2, Bare)],
+        _ => &[],
+    }
+}
+
+const READS: &str = "which table {} reads";
+const TABLE: &str = "which table {} changes";
+
+/// What a built-in function does that these arguments decide, where others can see it. `{}` stands
+/// for its name.
+fn decided_by(name: &str) -> &'static [(usize, &'static str)] {
+    match name {
+        "Table.get" | "Table.getMany" | "Table.keys" | "Table.rows" | "Table.count" | "Table.query" | "Table.queryCount" => &[(0, READS)],
+        "Table.put" | "Table.insert" | "Table.update" => &[(0, TABLE)],
+        "Table.delete" => &[(0, TABLE), (1, "which row {} deletes")],
+        "Table.swap" => &[(0, TABLE), (2, "whether {} changes the row")],
+        "Workflows.signal" => &[(0, "which run {} signals"), (1, "which signal {} sends")],
+        "Durable.wait" => &[(0, "which signal {} waits for"), (1, "how long {} waits")],
+        "Jobs.enqueueAt" => &[(0, "when {} runs its job")],
+        "Jobs.enqueueOnce" => &[(0, "whether {} queues its job")],
+        "Derive.get" => &[(0, "what {} makes")],
+        "Net.recv" => &[(0, "which connection {} reads"), (1, "how much {} reads")],
+        "Net.startTls" => &[(0, "which connection {} secures")],
+        "Net.close" => &[(0, "which connection {} closes")],
         _ => &[],
     }
 }
@@ -441,6 +470,9 @@ enum Fun<'a> {
     In(&'a str, Rc<Fun<'a>>),
     /// One that a secret chose: calling it may show which one it is.
     Chosen(Rc<Data>, Rc<Fun<'a>>),
+    /// No function, but a table: which one it is may be chosen too. What the value carries may come
+    /// from the rest of the record that it was in, such as what a query looks for.
+    Table,
     /// One from elsewhere, such as the field of a record that came in, with what its type says
     /// about labels.
     Other(Option<Rc<Says>>),
@@ -455,6 +487,7 @@ impl PartialEq for Fun<'_> {
             (Fun::In(f, a), Fun::In(g, b)) => f == g && a == b,
             (Fun::Chosen(c, a), Fun::Chosen(d, b)) => c == d && a == b,
             (Fun::Other(a), Fun::Other(b)) => a == b,
+            (Fun::Table, Fun::Table) => true,
             _ => false,
         }
     }
@@ -467,6 +500,14 @@ impl<'a> Fun<'a> {
             Fun::In(f, g) => (f == name).then(|| (*g).clone()),
             Fun::Chosen(by, g) => Some(Fun::Chosen(by, Rc::new((*g).clone().in_field(name)?))),
             g => Some(g),
+        }
+    }
+
+    /// The same, where the type says that it is a table.
+    fn table(self) -> Fun<'a> {
+        match self {
+            Fun::Chosen(by, g) => Fun::Chosen(by, Rc::new((*g).clone().table())),
+            _ => Fun::Table,
         }
     }
 }
@@ -1001,6 +1042,8 @@ enum What<'a> {
     /// It decides whether this is done, or whether a handler resumes. `by`: where, if the
     /// definition's own code decides it.
     Decides { does: Option<&'a Expr>, by: Option<Span> },
+    /// It decides this about what the built-in function does (see `decided_by`).
+    Chooses { name: &'a str, what: &'static str },
     /// A query compares it with what is in the rows, or the other way round.
     Compared,
 }
@@ -1054,7 +1097,7 @@ impl What<'_> {
             What::Labelled { .. } | What::Gives { .. } => How::Taken,
             What::Untold { .. } => How::Untold,
             What::Resumed { .. } => How::Resumed,
-            What::Decides { .. } => How::Decides,
+            What::Decides { .. } | What::Chooses { .. } => How::Decides,
             What::Compared => How::Compared,
         }
     }
@@ -1608,6 +1651,9 @@ impl<'a> Walk<'a> {
                     if !says.is_empty() {
                         v.funs = says.into_iter().map(|s| Fun::Other(Some(s))).collect();
                     }
+                    if field_type(&td, name).is_some_and(is_table) {
+                        v.funs = v.funs.into_iter().map(Fun::table).collect();
+                    }
                 }
                 v
             }
@@ -1791,7 +1837,10 @@ impl<'a> Walk<'a> {
             ExprKind::FieldPath { .. } => self.path_data(e).0,
             ExprKind::Op { eff, op } => self.op_result(eff, op).data,
             _ => {
-                let Some(def) = self.def_of(e) else { return Ok(Value::other(Data::default())) };
+                let Some(def) = self.def_of(e) else {
+                    let table = self.env.table_name(e).is_some();
+                    return Ok(if table { Value { data: Data::default(), funs: vec![Fun::Table] } } else { Value::other(Data::default()) });
+                };
                 // Nobody gives it anything here. But whoever does gives it something of its type.
                 let known = self.known_of(e);
                 let typed = self.typed(e, &known, Site::of(e));
@@ -1960,6 +2009,7 @@ impl<'a> Walk<'a> {
             },
             Fun::Given(s) => self.given(*s, args, site),
             Fun::In(_, f) => self.apply_one(f, carries, args, site),
+            Fun::Table => Ok(Value::default()),
             Fun::Chosen(by, f) => {
                 let mut r = self.under(by, |w| w.apply_one(f, carries, args, site))?;
                 r.data.join(by);
@@ -2244,6 +2294,15 @@ impl<'a> Walk<'a> {
             let allowed = Label::Personal;
             self.keep(&args[n].data, allowed, self.why(What::Untold { f: Untold::Env(name), n, allowed: Some(allowed) }, site, n))?;
         }
+        for &(n, what) in decided_by(name) {
+            // Of a table that is only read, what is known to have chosen it counts here. The rows
+            // are as secret as all that it carries.
+            let mut by = if what == READS { self.which(&args[n]) } else { args[n].data.clone() };
+            if name == "Table.swap" && n == 2 {
+                by.join(&self.compared(e, name, site));
+            }
+            self.unseen(&by, self.why(What::Chooses { name, what }, site, n));
+        }
         if name == "Field.cell" {
             // A query compares the field with this. Which rows it finds would say what is in the
             // field, so for a secret one the runtime refuses it.
@@ -2285,10 +2344,12 @@ impl<'a> Walk<'a> {
                 if !routes {
                     flow.all.join(&a.data);
                 }
-            } else if matches!(t, Type::Named { h, .. } if h == "Table") {
+            } else if is_table(t) {
                 // This only says which table: its rows have the labels of their own fields, not
-                // those of what a query that holds both looks for.
+                // those of what a query that holds both looks for. A secret may have chosen it.
                 flow.put(t, &Value::default());
+                flow.all.join(&told(&a.data));
+                decides.join(&told(&a.data));
             } else if !(routes && matches!(t, Type::Gen { .. })) {
                 flow.put(t, a);
                 flow.given.join(&a.data);
@@ -2792,10 +2853,10 @@ impl<'a> Walk<'a> {
         all
     }
 
-    /// What it says about a secret which field path `v` is: what decided that. The label of what is
-    /// in the field doesn't count, as everyone may know what a field is called.
+    /// What it says about a secret which field path or table `v` is: what decided that. The label of
+    /// what is in the field doesn't count, as everyone may know what a field is called.
     fn which(&self, v: &Value<'a>) -> Data {
-        let (mut by, mut inside, mut given) = (Data::default(), Label::Public, BTreeSet::new());
+        let (mut by, mut inside, mut given, mut table) = (Data::default(), Label::Public, BTreeSet::new(), false);
         for f in &v.funs {
             let mut f = f;
             while let Fun::Chosen(d, g) = f {
@@ -2808,8 +2869,12 @@ impl<'a> Walk<'a> {
                     given.insert(*s);
                     by.join(&Data::of(Sym::Which { of: *of, n: *n }));
                 }
+                Fun::Table => table = true,
                 _ => return told(&v.data),
             }
+        }
+        if table {
+            return told(&by);
         }
         // Whatever else the value carries counts too.
         let mut rest = v.data.without(|s| given.contains(&s));
@@ -2835,7 +2900,7 @@ impl<'a> Walk<'a> {
         let this = if why.arg.is_some() { format!("this is {data}") } else { format!("it is given {data} data") };
         let name = |f: &Expr| tick(&self.env.term_name(f).unwrap_or_else(|| "this function".into()));
         match why.what {
-            What::Decides { .. } | What::Passed { how: How::Decides, .. } => self.decides(why),
+            What::Decides { .. } | What::Chooses { .. } | What::Passed { how: How::Decides, .. } => self.decides(why),
             What::Shown(_) | What::Passed { how: How::Shown, .. } => {
                 let (what, note) = match why.what {
                     What::Shown("Events.publish") => {
@@ -2923,6 +2988,14 @@ impl<'a> Walk<'a> {
         let (msg, label, at) = match why.what {
             What::Decides { does: Some(f), by } => (format!("a secret decides whether {} is called", name(f)), "this shows what was decided", by),
             What::Decides { does: None, by } => ("a secret decides whether a handler resumes".to_string(), "the code that asked goes on from here", by),
+            What::Chooses { name, what } => {
+                let label = if name == "Table.swap" && what != TABLE {
+                    "it does so if all of the row is as expected, and that holds a secret"
+                } else {
+                    "this is secret"
+                };
+                (format!("a secret decides {}", what.replace("{}", &tick(name))), label, None)
+            }
             What::Passed { f, what, .. } => {
                 let msg = format!("secret data passed to {}, which decides by {} what it does", name(f), self.given_text(f, what));
                 (msg, "this is secret", None)
@@ -2931,6 +3004,11 @@ impl<'a> Walk<'a> {
         };
         let help = match why.what {
             What::Decides { does: None, .. } => vec!["decide what the answer is inside of it, as in `resume(if .. { .. } else { .. })`"],
+            What::Chooses { name: "Table.swap", what } if what != TABLE => vec![
+                "`Table.update` sees the row that is there: decide by a field in it without the label, such as a version number",
+                "in `Table.atomic`, no one else changes a row between reading and writing it, so `Table.get` and `Table.put` are enough",
+            ],
+            What::Chooses { .. } => vec!["if anyone may know what is decided here, say so: `asPublic(value, \"reason\")`"],
             _ => vec![
                 "compute a value in there, and use it afterwards where secret data may go",
                 "if anyone may know what is decided here, say so: `if asPublic(Crypto.equal(given, key), \"reason\") { .. }`",
