@@ -124,10 +124,10 @@ fn norm(v: &Value) -> Value {
     }
 }
 
-/// What the corpus says of a migration that is missing, and what that says now that optional fields
-/// need none: first what is wrong, and after a full stop the ways out.
+/// What the corpus says of a migration that is missing, and what that says now that fields
+/// with a default need none: first what is wrong, and after a full stop the ways out.
 const MISSING: &str = "written as an earlier Todo (#b7faa7078c), and no migration leads from them to Todo (#28f330e021); name the old shape (`shadow rename #b7faa7078c TodoV1`), write `up` and `down` functions between TodoV1 and Todo, and declare";
-const MISSING_NOW: &str = "written as an earlier Todo, and no migration leads from them to the new Todo. With `due` as an `Option`, the rows need none; otherwise name the earlier type (`shadow rename '#b7faa7078c' TodoV1`), write functions from TodoV1 to Todo and back, and declare";
+const MISSING_NOW: &str = "written as an earlier Todo, and no migration leads from them to the new Todo. With `#[default(0)]` before `due` (or as an `Option`), the rows need none; otherwise name the earlier type (`shadow rename '#b7faa7078c' TodoV1`), write functions from TodoV1 to Todo and back, and declare";
 
 #[tokio::test(flavor = "multi_thread")]
 async fn records_and_evidence_match() {

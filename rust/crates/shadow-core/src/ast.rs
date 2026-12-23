@@ -534,9 +534,15 @@ pub struct TypeDef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal: Option<Type>,
     /// `#[was("sku")] code: Text`: what fields were called before, newest first. Stored rows that
-    /// have a field by such a name move by it.
+    /// have a field by such a name move by it. For a constructor it is what a value was before:
+    /// `#[was("Open")] Paused`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub was: Option<BTreeMap<String, Vec<String>>>,
+    /// `#[default(0)] priority: Int`: what a field is in rows from before it was there. Each is
+    /// plain data, as the JSON that the runtime writes for a value: it says no definition by its
+    /// hash, so it stays the same whatever becomes of the types in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defaults: Option<BTreeMap<String, Value>>,
 }
 
 impl TypeDef {
@@ -638,6 +644,7 @@ impl Def {
     pub fn form(&self) -> u32 {
         match self {
             Def::Table(t) if !t.rules.is_empty() => 2,
+            Def::Type(t) if t.defaults.is_some() || t.was.is_some() && t.variants.is_some() => 3,
             _ => 1,
         }
     }
@@ -658,7 +665,7 @@ impl Def {
 /// in a way older versions can't read, such as with a kind of expression of its own, is stored with
 /// a higher `v` than the others ([`Def::form`]): they then refuse it as newer. The hash leaves `v`
 /// out.
-pub const DEF_FORM: u32 = 2;
+pub const DEF_FORM: u32 = 3;
 
 /// What `defs/<hash>` holds: one definition, or the members of a cycle.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

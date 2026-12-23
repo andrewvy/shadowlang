@@ -64,7 +64,8 @@ pub const STD_TYPES: &[(&str, &str, StdType)] = &[
     ("sh2_5d2f7d1508528edd47ff997e2c753facdba8ee4b36242f31404db086b476cde4", "Crypto.PublicKey", StdType::PublicKey),
 ];
 
-fn std_type(h: &str) -> Option<StdType> {
+/// Which of these types has this hash.
+pub fn std_type(h: &str) -> Option<StdType> {
     STD_TYPES.iter().find(|(x, ..)| *x == h).map(|(.., t)| *t)
 }
 

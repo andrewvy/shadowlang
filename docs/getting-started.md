@@ -1490,7 +1490,22 @@ curl -X POST localhost:8080/todos/1 -d "again"          # todo 1 already exists 
 curl localhost:8080/todos                               # [{"done":false,"title":"water plants"}]
 ```
 
-**Changing the row type.** Rows written today will still be there after the next deploy. A new field that may be missing needs no plan for them: had `Todo` got a `due: Option<Text>`, `promote` would give every row `None`, and a rollback would take the field away again. Other labels on the fields (section 12) leave the rows as they are, too. A field with a new name needs only its old one ("Renaming a field", below). Any other change needs a plan. Give todos a due date by editing the type in place, along with the functions that build a `Todo`:
+**Changing the row type.** Rows written today will still be there after the next deploy. For most changes, the new type itself says what becomes of them:
+
+```shadow
+type State = Open | Done | #[was("Open")] Late    // a new value, which the version before reads as `Open`
+
+type Todo = {
+  #[was("title")] text: Text,                     // a field with another name
+  #[default(0)] rank: Int,                        // a new field, which is 0 in rows from before
+  due: Option<Text>,                              // a new field that may be missing
+  state: State,
+}
+```
+
+The rows move by that at the next `promote`, and a rollback takes them back. "Renaming a field", "A new field with a default" and "New values", below, have the details. Other labels on the fields (section 12) leave the rows as they are.
+
+Any other change needs a migration: two functions, one for the way there and one for the way back. To see how, give todos a due date. Edit the type in place, along with the functions that build a `Todo`:
 
 ```shadow
 type Todo = { title: Text, done: Bool, due: Text }
@@ -1502,12 +1517,12 @@ The edit goes through, but `promote` stops it:
 ✗ gallant-crane ac16ad can't go to dev yet
   ✗ table todos: dev holds rows written as an earlier Todo, and no migration leads from them to the
     new Todo
-    help: with `due` as an `Option`, the rows need none; otherwise name the earlier type
-          (`shadow rename '#b7faa7078c' TodoV1`), write functions from TodoV1 to Todo and back, and
-          declare them in the table: `from TodoV1 up todoFromV1 down todoToV1`
+    help: with `#[default("")]` before `due` (or as an `Option`), the rows need none; otherwise name
+          the earlier type (`shadow rename '#b7faa7078c' TodoV1`), write functions from TodoV1 to
+          Todo and back, and declare them in the table: `from TodoV1 up todoFromV1 down todoToV1`
 ```
 
-The old `Todo` still exists under its hash. Give it a name, then write the two conversions and list them in the table:
+Here a default would do. When the new field has to be worked out from the others, write the migration. The old `Todo` still exists under its hash. Give it a name, then write the two conversions and list them in the table:
 
 ```sh
 shadow rename '#b7faa7078c' TodoV1
@@ -1577,7 +1592,25 @@ type Todo = { #[was("title")] text: Text, done: Bool }
 
 A rollback gives the field its old name back, with the values the new version wrote. If you rename it again, name both, the newest first: `#[was("text"), was("title")] summary: Text`. If you leave `was` out, `promote` stops the change and suggests it when one field went and one of the same type came. It works for a record inside a row too, but not for an opaque type or a type that contains itself. Once no environment has rows with the old name, you can take `was` out again; that moves no rows.
 
-`#[..]` is an **attribute**: it says something about the field, for whoever looks at the type. `was` is built in, and libraries define others (section 12). Above a table, `#[..]` holds the rules that its rows keep.
+`#[..]` is an **attribute**: it says something about the field, for whoever looks at the type. `was` and `default` are built in, and libraries define others (section 12). Above a table, `#[..]` holds the rules that its rows keep.
+
+**A new field with a default.** `#[default(..)]` says what a new field is in the rows from before:
+
+```shadow
+type Todo = { title: Text, done: Bool, #[default(0)] rank: Int }
+```
+
+A default is plain data, written as in code: a number, a text, a list, a record, or a constructor such as `Low` or `Some("later")`. For a date, a time or a decimal, write what JSON has for it: `#[default("2026-01-01")] since: Date`, `#[default("0.00")] price: Dec`. It is only for the rows. Code that makes a `Todo` still writes every field, so you can't forget the new one. Once every environment has the field, you can take the default out again; that moves no rows.
+
+**New values.** A type such as `Open | Done` can get another value, and the rows stay as they are. But after a rollback, the version before would find a value in them that it doesn't know. So say what it reads instead:
+
+```shadow
+type State = Open | Done | #[was("Open")] Late
+```
+
+After a rollback, a todo that is `Late` is `Open`, and `shadow forward` makes it `Late` again. That also holds for what a value has with it, as in `#[was("Open")] Blocked(Text)`. Without `was`, `promote` stops and asks for it. If no value fits, promote with `--one-way`: then a rollback works as long as no row has the new value.
+
+`was` also says what became of a value that is gone. `#[was("Done")] Closed` is its new name, and with `#[was("Late")] Open` the late ones are open from now on.
 
 **Where the rows are.** Tables live in a SQLite database next to the server, `.shadow/data/<env>/app.db` (or inside the folder `--data` names, section 10). There is nothing to install or run. Each table is an ordinary SQL table with one column per field, so `sqlite3`, backups and any SQL tool see your data as it is:
 
@@ -3015,7 +3048,7 @@ test withUnitAsksTheField { withUnit(Parcel { weight: 3, height: 20, count: 1 },
 
 `Field.attributes` gives those of the type that you ask for, here `Measure`, in the order they are written, and an empty list if there are none. The bound `r: Attributes` says that a function reads them, and every record type has it. An attribute with a type parameter has to fit the field: `form.atLeast(0)` is a `Rule<Int>`, so before a `Text` it is an error.
 
-A library's attributes are not part of the type's hash. They are kept beside it as `Attributes.Item`, which is what a review shows when one changes, along with the functions that read it. Stored rows and functions that only use the field stay as they are. `was` is the exception: old names are part of the type.
+A library's attributes are not part of the type's hash. They are kept beside it as `Attributes.Item`, which is what a review shows when one changes, along with the functions that read it. Stored rows and functions that only use the field stay as they are. `was` and `default` are the exceptions: they say how rows move to the type, and are part of it.
 
 **A label or an attribute?** Ask whether it is still true after the value is copied somewhere else. An e-mail address is personal wherever it goes, so `@Personal` is a label, and the checker follows it. That a form calls it "E-mail" is about the field, so `#[form.label("E-mail")]` is an attribute, and only the code that asks for it knows. The error for a mix-up shows the right form.
 
@@ -3261,7 +3294,7 @@ fn visitorToV1(v: Visitor): VisitorV1 { VisitorV1 { name: v.name } }
 pub table visitors: Table<Text, Visitor> { from VisitorV1 up visitorFromV1 down visitorToV1 }
 ```
 
-An app that upgrades gets new tables and migrations with the release, and its rows move at the next `promote`, like those of its own tables. New `Option` fields, fields renamed with `#[was("old")]` and other labels need no migration, as in an app. A release that would leave rows behind can't be published (S0918).
+An app that upgrades gets new tables and migrations with the release, and its rows move at the next `promote`, like those of its own tables. New `Option` fields, other labels, and what `#[was(..)]` and `#[default(..)]` say need no migration, as in an app. A release that would leave rows behind can't be published (S0918).
 
 ### Upgrading
 
@@ -3365,6 +3398,8 @@ effect Counter { fn next(): Int }                    // your own effect
 origin Stripe = "https://api.stripe.com"             // a website, for Http<Stripe> (Net<public>: any public address)
 type Member = { id: Text, email: Text @Personal }    // labelled field (@Personal, @Secret)
 type Todo = { #[was("title")] text: Text }           // renamed field: stored rows move without a migration
+type Todo = { #[default(0)] rank: Int }              // new field: what it is in stored rows from before
+type State = Open | #[was("Open")] Late              // new value: what the version before reads instead
 type Item = { #[form.atLeast(0)] count: Int }        // attribute of a library, read with Field.attributes(at)
 opaque type Token = { raw: Text } for issue, spend   // only issue and spend see inside
 std.List.take(xs, 2)  List.take(xs, 2)               // a library's name in full; std's also without `std.`

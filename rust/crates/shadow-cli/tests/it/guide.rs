@@ -67,6 +67,17 @@ fn code_after(heading: &str, n: usize) -> String {
     code.join("\n")
 }
 
+/// The types that the guide shows for changes that need no functions.
+#[test]
+fn its_types_say_what_rows_become() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = &agents::project(tmp.path());
+    for heading in ["Changing the row type", "Renaming a field", "A new field with a default", "New values"] {
+        std::fs::write(app.join("row.shd"), code_after(&format!("**{heading}.**"), 1)).unwrap();
+        assert!(!agents::shadow(app, &["edit", "row.shd"]).contains("warning"), "{heading}");
+    }
+}
+
 /// The query that the guide shows for some of a table's rows, beside the table it asks.
 #[test]
 fn its_query_finds_some_of_the_rows() {

@@ -46,6 +46,34 @@ async fn the_language_has_the_pair_of_std() {
     assert_eq!(pairs().map(|(h, _)| h.to_string()).collect::<Vec<_>>(), right, "`PAIRS` in core.rs should have these");
 }
 
+/// `#[default("2026-01-31")] a: Date` is written as JSON has it, and is the value that std makes of it.
+#[tokio::test]
+async fn defaults_of_std_types_are_the_values_that_std_makes() {
+    let l = load(&[r#"
+use std.{Date, Dec, Duration, Instant, Time}
+type T = {
+  #[default("2026-01-31")] a: Date,
+  #[default("2026-01-31T09:00:00Z")] b: Instant,
+  #[default(60000)] c: Duration,
+  #[default("-9.90")] d: Dec,
+  #[default([Some("1.5"), None])] e: List<Option<Dec>>
+}
+fn t.a(): Option<Date> { Date.parse("2026-01-31") }
+fn t.b(): Option<Instant> { Json.decode(Json.from("2026-01-31T09:00:00.000Z")) |> Result.toOption }
+fn t.c(): Option<Duration> { Some(Duration.ms(60000)) }
+fn t.d(): Option<Dec> { Dec.parse("-9.90") }
+fn t.e(): Option<List<Option<Dec>>> { Some([Dec.parse("1.5"), None]) }
+"#])
+    .await;
+    let def = l.cb.def(&l.ns["T"]);
+    let given = def.as_type().unwrap().defaults.clone().unwrap();
+    assert_eq!(given.len(), 5);
+    for (f, j) in given {
+        let made = l.call(&format!("t.{f}"), vec![]).unwrap();
+        assert!(shadow_runtime::value_equals(&made, &Value::some(shadow_runtime::from_json(&j).unwrap())), "{f}: {j} is not {made:?}");
+    }
+}
+
 const SRC: &str = r#"
 use std.{Date, Dec, Duration, Instant, Time}
 use std.Crypto.{Digest, PublicKey}

@@ -40,9 +40,9 @@
 //!                       and the columns are in (`FORMAT`), and the version it was prepared for last
 //!   _shadow_jobs        jobs queued by transactions that went in, until the runner queues them
 //!   _shadow_tables      each table's current shape, key type, row type and columns
-//!   _shadow_edges       every migration a version declared, or that its optional fields needed
-//!                       (shadow_runtime::grown), so an older version rolled back to can use a
-//!                       newer one's `down`
+//!   _shadow_edges       every migration a version declared, or that follows from what its types
+//!                       say of new fields and constructors (shadow_runtime::grown), so an older
+//!                       version rolled back to can use a newer one's `down`
 //!   _shadow_kept        fields a migration dropped, by table, key and shape, for the way back
 //!   _shadow_versions    the row shapes each version uses that the environment can go to
 //!   _shadow_migrations  a log of what migrated, when, and how many rows
@@ -74,7 +74,7 @@ use shadow_runtime::atomic::{CONFLICT, TABLE_MADE, Transaction};
 use shadow_runtime::cells::Cell;
 use shadow_runtime::co::co_await;
 use shadow_runtime::eval::{BUSY, Defs, EffectHandler, Error, Runtime, each_reached, rt_error, rt_error_with};
-use shadow_runtime::grown;
+use shadow_runtime::grown::{self, NoWay};
 use shadow_runtime::rules::{BROKEN, Gone, Is, OnDelete, Referring, Rule, To, broken, follow, in_use, listed, rules_of};
 use shadow_runtime::tablecheck::{Did, Failed as FailedVersion, Moved, sql_state_key};
 use shadow_runtime::tables::{Edge, IDENTITY, check_texts, def_edges, find_path, has_nul, row_tag, table_edges};
@@ -228,15 +228,43 @@ pub(crate) struct Step {
     row_type: Type,
     layout: Layout,
     /// The migrations to this shape from the one before it, and back (None: there is no way back).
-    there: Vec<String>,
-    back: Option<Vec<String>>,
+    there: Vec<Call>,
+    back: Option<Vec<Call>>,
     /// If the table left this shape: the migrations that what it kept is compared by.
-    left: Option<Vec<String>>,
+    left: Option<Vec<Call>>,
 }
 
-/// The functions a path of migrations calls: rows pass along an identity edge unchanged.
-fn calls(path: &[Edge]) -> Vec<String> {
-    path.iter().filter(|e| e.fn_ != IDENTITY).map(|e| e.fn_.clone()).collect()
+/// A migration as rows pass through it: a function by its hash, or what stands in its place, read
+/// once for all of them.
+#[derive(Clone)]
+struct Call {
+    f: String,
+    way: Option<Arc<grown::Way>>,
+}
+
+impl Call {
+    fn of(f: &str) -> Call {
+        Call { f: f.into(), way: grown::Way::read(f).map(Arc::new) }
+    }
+
+    fn changes_nothing(&self) -> bool {
+        self.way.as_ref().is_some_and(|w| w.changes_nothing())
+    }
+
+    fn undoes(&self, other: &Call) -> bool {
+        matches!((&self.way, &other.way), (Some(a), Some(b)) if a.undoes(b))
+    }
+}
+
+impl PartialEq for Call {
+    fn eq(&self, other: &Call) -> bool {
+        self.f == other.f
+    }
+}
+
+/// What rows pass on a path of migrations: they stay the same along an identity edge.
+fn calls(path: &[Edge]) -> Vec<Call> {
+    path.iter().filter(|e| e.fn_ != IDENTITY).map(|e| Call::of(&e.fn_)).collect()
 }
 
 /// What prepare() did to one table.
@@ -793,8 +821,8 @@ impl SqlTables {
         self.record(c, &d.name, &def_edges(d))
     }
 
-    /// The edges to `row` from the shapes a table has or had that lack only optional fields of it,
-    /// or have other labels.
+    /// The edges to `row` from the shapes a table has or had whose rows become it by what its type
+    /// says.
     fn grown(&self, held: &Held, row: &Type) -> Vec<Edge> {
         let find = |h: &str| self.defs.get(h).ok();
         let shapes = held.left.iter().map(|l| &l.row_type).chain([&held.row_type]);
@@ -889,16 +917,14 @@ impl SqlTables {
         Ok(())
     }
 
-    fn pure(&self, f: &str, v: Value) -> Result<Value, Error> {
-        if let Some(v) = grown::along(f, &v) {
-            return Ok(v);
-        }
-        Runtime::pure(self.defs.clone()).call(f, vec![v])
-    }
-
-    fn along(&self, calls: &[String], mut v: Value) -> Result<Value, Error> {
-        for f in calls {
-            v = self.pure(f, v)?;
+    fn along(&self, calls: &[Call], mut v: Value) -> Result<Value, Error> {
+        for Call { f, way } in calls {
+            v = match way {
+                Some(way) => {
+                    way.along(&v).map_err(|NoWay(c)| migration_err(format!("a row has `{c}`, and the version that it goes to has nothing for that"), &[]))?
+                }
+                None => Runtime::pure(self.defs.clone()).call(f, vec![v])?,
+            };
         }
         Ok(v)
     }
@@ -1090,7 +1116,8 @@ impl SqlTables {
         let back = if there.is_empty() { Some(vec![]) } else { find_path(edges, to, from).map(|p| calls(&p)) };
         self.types.load(row_type)?;
         let layout = layout_of(&self.types, &key_type(&held.layout), row_type)?;
-        Ok(Some(Step { shape: to.into(), row_type: row_type.clone(), layout, there, back, left: left.map(|l| l.back.clone()) }))
+        let left = left.map(|l| l.back.iter().map(|f| Call::of(f)).collect());
+        Ok(Some(Step { shape: to.into(), row_type: row_type.clone(), layout, there, back, left }))
     }
 
     /// The steps out to `to`, a shape the table left. None if it can't come back to it.
@@ -1138,7 +1165,7 @@ impl SqlTables {
 
     /// `row` with these fields put in, as far as the shape it comes from can't tell: sent there
     /// (`back`, to the layout `l`), it must read as the row it came from (`from`), or as `row` does.
-    fn put_in(&self, row: Value, fields: Fields, back: &[String], l: &Layout, from: &Value) -> Result<(Value, bool), Error> {
+    fn put_in(&self, row: Value, fields: Fields, back: &[Call], l: &Layout, from: &Value) -> Result<(Value, bool), Error> {
         if fields.is_empty() {
             return Ok((row, false));
         }
@@ -1210,9 +1237,10 @@ impl SqlTables {
                         Value::Text(s) => s.to_string(),
                         other => stringify(&to_json(other)),
                     };
+                    let why = told(&e).unwrap_or_else(|| "the migration of one of its rows failed".into());
                     let mut failed = private_err(
                         format!("table {name}: migrating the row with key {ks} failed: {}", e.message()),
-                        &format!("table {name}: the migration of one of its rows failed"),
+                        &format!("table {name}: {why}"),
                         &[("table", name), ("key", &kt)],
                     );
                     failed.trace = e.trace;
@@ -1245,11 +1273,12 @@ impl SqlTables {
         let name = &at.name;
         // Nothing is kept for the shape it leaves, unless a build that didn't know of this left some.
         self.forget_kept(c, name, &at.shape)?;
-        let same = |fns: &[String]| fns.iter().all(|f| grown::changes_nothing(f));
-        // The types differ in their tag or in labels only, and nothing waits to be given back, so
-        // the rows can stay where they are.
+        let same = |calls: &[Call]| calls.iter().all(Call::changes_nothing);
+        let undone = |back: &[Call]| back.len() == to.there.len() && back.iter().rev().zip(&to.there).all(|(b, t)| b.undoes(t));
+        // The types differ in their tag, in labels, or in values that no row has yet, and nothing
+        // waits to be given back, so the rows can stay where they are.
         let stay = same(&to.there)
-            && to.back.as_deref().is_some_and(same)
+            && to.back.as_deref().is_some_and(|back| same(back) || undone(back))
             && at.layout.writes_as(&to.layout)
             && (to.left.is_none() || self.count(c, "_shadow_kept", Self::kept_for(name, &to.shape))? == 0);
         let (done, kept, restored) = if stay { (self.count(c, name, Expr::True)? as usize, 0, 0) } else { self.copy(c, at, &to)? };
@@ -1279,7 +1308,10 @@ impl SqlTables {
                     l.toward = to.shape.clone();
                 }
             }
-            Some(back) => left.push(Left { shape: at.shape.clone(), row_type: at.row_type.clone(), toward: to.shape.clone(), back: back.clone(), nth: was }),
+            Some(back) => {
+                let back = back.iter().map(|c| c.f.clone()).collect();
+                left.push(Left { shape: at.shape.clone(), row_type: at.row_type.clone(), toward: to.shape.clone(), back, nth: was });
+            }
             None => {}
         }
         let mut next = Held { shape: to.shape, row_type: to.row_type, layout: to.layout, left, nth, ..at.clone() };
