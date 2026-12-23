@@ -773,14 +773,7 @@ impl ProjectService {
                         (_, None) => return Ok(json_res(428, &json!({ "error": { "code": "usage", "message": "PUT needs If-None-Match: * or If-Match" } }))),
                         (_, Some(im)) => Some(im),
                     };
-                    let was = match key.strip_prefix("refs/env/") {
-                        Some(env) => self.envs.lock().await.get(env).await.ok().flatten(),
-                        None => None,
-                    };
                     let tag = store.put_if_match_as(&key, &body, etag.as_deref(), Some(tok.responsible())).await.map_err(store_fail)?;
-                    if let (Some((was, _)), Some(_)) = (was, &tag) {
-                        self.envs.lock().await.renew_waiting(&was).await;
-                    }
                     return Ok(match tag {
                         Some(t) => json_res(200, &json!({ "etag": t })),
                         None => empty(412),

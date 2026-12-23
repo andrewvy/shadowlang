@@ -14,6 +14,7 @@ use shadow_deploy::trust::signed_bytes;
 use shadow_deploy::{Keyring, Sign};
 use shadow_store::ObjectStore;
 use shadow_store::http::HttpStore;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 const ONE: &str = r#"fn app.home(): Text { "one" }"#;
@@ -26,6 +27,7 @@ fn app.home(): Text / {Http<Api>} { match Http.read(Api, Request.get("/")) { Ok(
 
 struct World {
     svc: Served,
+    dir: PathBuf,
     morgan: FakePasskey,
     agent: Arc<HttpStore>,
     envs: Environments,
@@ -40,7 +42,7 @@ async fn world() -> World {
     let agent = store(&svc, &add_token(&dir, "agent:claude", &["write".into()], None).unwrap());
     let s: Arc<dyn ObjectStore> = agent.clone();
     let envs = Environments::new(Codebase::new(s.clone()), Keyring::new(tmp(), s).unwrap(), common::asking(&agent));
-    let mut w = World { svc, morgan, agent, envs };
+    let mut w = World { svc, dir, morgan, agent, envs };
     let (key, body) = w.sign(json!({ "op": "branch", "branch": "main", "rule": null })).await;
     w.agent.put_if_absent(&key, &body).await.unwrap();
     w.envs.cb.init().await.unwrap();
@@ -105,17 +107,15 @@ impl World {
         envs.get("prod").await.unwrap_or_else(|e| panic!("its servers refuse it: {}", e.message())).unwrap().0
     }
 
-    /// The agent writes a record itself, as it may while `prod` isn't strict.
-    async fn write(&mut self, change: impl FnOnce(&mut EnvRecord)) {
-        let o = self.agent.get("refs/env/prod").await.unwrap().unwrap();
+    /// A record that the agent made itself.
+    async fn made(&mut self, change: impl FnOnce(&mut EnvRecord)) -> String {
         let cur = self.record().await;
         let mut next = EnvRecord { seq: cur.seq + 1, prev: Some(record_hash(&cur)), signer: "agent:claude".into(), hub: None, sig: Value::Null, ..cur };
         change(&mut next);
         let signer = self.envs.keys.ensure("agent:claude").await.unwrap();
         next.key_id = Some(signer.key_id.clone());
         next.sig = signer.sign(&signed_bytes(&next.unsigned()), NS_RECORD).unwrap().to_value();
-        let written = self.agent.put_if_match("refs/env/prod", &serde_json::to_string(&next).unwrap(), Some(&o.etag)).await.unwrap();
-        assert!(written.is_some());
+        serde_json::to_string(&next).unwrap()
     }
 }
 
@@ -176,21 +176,53 @@ async fn a_version_that_only_says_it_was_approved_needs_people_to_come_back() {
         let other = w.save(OTHER).await;
         let one = w.save(ONE).await;
         w.promote(&one, &[]).await;
-        // Until people make it strict, whoever writes its record writes its history too.
+        // It may come from a store that had no Hub in front of it, where anybody could write it.
         let home = w.envs.cb.get_ns(&other).await.unwrap()["app.home"].clone();
         let said: Approval = serde_json::from_value(json!({ "principal": "human:morgan", "payload": { "kind": "approve" }, "sig": { "keyId": "x" } })).unwrap();
-        w.write(|next| {
+        let made = w.made(|next| {
             next.history = vec![other.clone()];
             next.entry_history = Some(vec![Some([("GET /".to_string(), home)].into_iter().collect())]);
             next.approval_history = Some(vec![Some(vec![said])]);
-        })
-        .await;
+        });
+        let (made, own) = (made.await, common::own_side(&w.dir));
+        let etag = own.get("refs/env/prod").await.unwrap().unwrap().etag;
+        assert!(own.put_if_match("refs/env/prod", &made, Some(&etag)).await.unwrap().is_some());
         w.rule(approve).await;
         assert_eq!(w.served().await.ns.as_ref(), Some(&one));
         pending(w.envs.rollback("prod", None, "agent:claude", None).await);
         assert_eq!(w.served().await.ns.as_ref(), Some(&one), "{approve}");
         w.svc.close().await;
     }
+}
+
+/// A rule that lands later approves what is served by then, with all that its record says: the settings of its routes,
+/// what waiting jobs run, the version before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nobody_but_the_hub_says_what_an_environment_serves() {
+    let mut w = world().await;
+    let other = w.save(OTHER).await;
+    let evil = w.envs.cb.get_ns(&other).await.unwrap()["app.home"].clone();
+    let one = w.save(ONE).await;
+    w.promote(&one, &[]).await;
+    let etag = w.agent.get("refs/env/prod").await.unwrap().unwrap().etag;
+    let settings =
+        json!({ "GET /": { "cors": { "origins": ["https://other.example"], "methods": ["GET"], "headers": [], "credentials": true, "maxAge": 0 } } });
+    let same = w.made(|_| {}).await;
+    let serves = w.made(|next| _ = next.entries.insert("GET /".into(), evil.clone())).await;
+    let sets = w.made(|next| next.route_settings = serde_json::from_value(settings).unwrap()).await;
+    let queued = w.made(|next| next.jobs = Some([(evil.clone(), Some(evil.clone()))].into_iter().collect())).await;
+    let before = w
+        .made(|next| (next.history, next.entry_history) = (vec![one.clone()], Some(vec![Some([("GET /".to_string(), evil.clone())].into_iter().collect())])))
+        .await;
+    for made in [same, serves, sets, queued, before] {
+        let e = w.agent.put_if_match("refs/env/prod", &made, Some(&etag)).await.unwrap_err();
+        assert!(e.to_string().contains("only the Hub writes the records of environments"), "{e}");
+    }
+    let new = w.made(|next| (next.env, next.seq, next.prev) = ("dev".into(), 0, None)).await;
+    let e = w.agent.put_if_absent("refs/env/dev", &new).await.unwrap_err();
+    assert!(e.to_string().contains("only the Hub writes the records of environments"), "{e}");
+    assert_eq!(w.agent.get("refs/env/prod").await.unwrap().unwrap().etag, etag);
+    w.svc.close().await;
 }
 
 /// `Http` and `Http<public>` reach public addresses alone. One that names an origin lets calls go there wherever it is.

@@ -1,11 +1,12 @@
 //! Merge requests below a store: `/v1/requests`, and the guard's rules for raw writes to
 //! `requests/`.
 
+use crate::common::asking;
 use serde_json::{Value, json};
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
 use shadow_deploy::Keyring;
-use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
+use shadow_deploy::env::{Environments, PromoteOptions};
 use shadow_deploy::requests::{Comment, Request};
 use shadow_store::http::HttpStore;
 use shadow_store::{MemoryStore, ObjectStore};
@@ -294,7 +295,8 @@ async fn a_request_links_the_names_people_write_and_says_where_it_is_served() {
     let w = world().await;
     let writer = w.writer.clone();
     let reader = add_token(&w.dir, "human:bob", &["read".into()], None).unwrap();
-    let mut envs = Environments::new(Codebase::new(w.cb.store.clone()), Keyring::new(tmp(), w.cb.store.clone()).unwrap(), EnvOptions::default());
+    let hub = Arc::new(HttpStore::new(&w.svc.url, Some(writer.clone()), true).unwrap());
+    let mut envs = Environments::new(Codebase::new(w.cb.store.clone()), Keyring::new(tmp(), w.cb.store.clone()).unwrap(), asking(&hub));
     let main = async |w: &World| w.cb.ns_hash_of("main").await.unwrap();
     for env in ["dev", "live"] {
         envs.create(env, None, None, None, "agent:a").await.unwrap();

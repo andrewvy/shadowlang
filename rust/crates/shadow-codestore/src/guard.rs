@@ -10,9 +10,9 @@
 //!    published keys) are create-only and must hash to their key.
 //!  - The trust log only grows by entries signed by enough enrolled humans,
 //!    and its root is pinned.
-//!  - Environment records chain, are signed by a key allowed to sign them, and,
-//!    on strict environments, every change to what is served carries fresh
-//!    human approvals that bind exactly that change.
+//!  - Environment records are the Hub's own, chain, are signed by a key allowed
+//!    to sign them, and, on strict environments, every change to what is served
+//!    carries fresh human approvals that bind exactly that change.
 //!  - Approvals are stored only if they verify as a human's.
 
 use crate::releaseview::RegistryOf;
@@ -695,15 +695,16 @@ impl GuardedStore {
             return Err(guard(format!("bad trust key {key}")));
         }
         if let Some(env) = key.strip_prefix("refs/env/") {
+            // What an environment serves, and may go back to, is what this Hub worked out itself (`/v1/envs`): a
+            // rule that lands later approves all of it.
+            if r#as.is_some() {
+                return Err(guard(format!("only the Hub writes the records of environments: ask it to promote, configure or roll back {env}")));
+            }
             let old = match cur {
                 Some(c) => Some(serde_json::from_str::<EnvRecord>(&c.body).map_err(|_| guard(format!("the pointer for {env} is not a record")))?),
                 None => None,
             };
             let next = known_record(env, value).map_err(|e| guard(e.message()))?;
-            // What goes live there is what this Hub worked out and checked itself (`/v1/envs`).
-            if r#as.is_some() && self.trust().await?.is_some_and(|t| t.rule(env).is_some()) {
-                return Err(guard(format!("{env} is strict, so only the Hub writes its record: ask the Hub to promote, configure or roll back {env}")));
-            }
             return self.check_env(env, old.as_ref(), &next).await;
         }
         // A secret sealed to an environment's key: create-only and named by its digest, so a

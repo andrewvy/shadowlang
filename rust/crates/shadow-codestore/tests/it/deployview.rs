@@ -521,7 +521,7 @@ async fn an_approved_promotion_that_someone_rejects_doesnt_land() {
     let e = common::own_side(&dir).put_if_match("refs/env/prod", &next, Some(&before.etag)).await.unwrap_err();
     assert!(e.to_string().contains("human:ada rejected request"), "{e}");
     let e = envs.cb.store.put_if_match("refs/env/prod", &next, Some(&before.etag)).await.unwrap_err();
-    assert!(e.to_string().contains("prod is strict, so only the Hub writes its record"), "{e}");
+    assert!(e.to_string().contains("only the Hub writes the records of environments"), "{e}");
     svc.close().await;
 }
 
