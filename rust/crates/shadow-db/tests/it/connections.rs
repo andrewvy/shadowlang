@@ -367,8 +367,8 @@ fn a_pool_that_was_kept_out() {
 }
 
 /// While another server is at a migration, for longer than the driver waits for any other answer:
-/// a server that starts finds its tables, a write fails and doesn't go in later, and the next
-/// migration waits its turn.
+/// a server that starts finds its tables and reads them, a write fails and doesn't go in later, and
+/// the next migration waits its turn.
 #[test]
 fn a_long_migration_by_another_server() {
     let Some(url) = common::postgres_url() else { return common::skipped() };
@@ -382,7 +382,8 @@ fn a_long_migration_by_another_server() {
     let t0 = Instant::now();
     std::thread::scope(|s| {
         let waits = s.spawn(|| next.run_all(&[begin.clone(), Stmt::Rollback]).map(|_| t0.elapsed()));
-        SqlTables::open(fx.open(), fx.defs.clone(), "prod", None).unwrap_or_else(|e| panic!("{}", e.message()));
+        let new = SqlTables::open(fx.open(), fx.defs.clone(), "prod", None).unwrap_or_else(|e| panic!("{}", e.message()));
+        assert_eq!(call(&fx, Arc::new(new), &ns["get"], vec![t("a")]).unwrap().as_int(), Some(1));
         assert!(t0.elapsed() < Duration::from_secs(10));
         let e = call(&fx, fx.tables.clone(), &ns["set"], vec![t("a"), Value::Int(2)]).unwrap_err();
         assert_eq!(e.code, BUSY, "{}", e.message());

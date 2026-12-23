@@ -2881,9 +2881,6 @@ impl Environments {
             },
         };
         let target = cur.history[at].clone();
-        let entry_history = align_history(cur.history.len(), cur.entry_history.as_ref());
-        let approval_history = align_history(cur.history.len(), cur.approval_history.as_ref());
-        let settings_history = align_history(cur.history.len(), cur.route_settings_history.as_ref());
         let entries = self.restored(&cur, at).await?;
         let mut evidence = self.rollback_evidence(&cur, &target, &entries).await?;
         // The version comes back with its static outputs: kept ones are reused, collected ones made again.
@@ -2908,26 +2905,43 @@ impl Environments {
                 DiagParts::default(),
             )));
         }
-        let ns = self.cb.get_ns(&target).await?;
-        let mut next = cur.clone();
+        let mut next = self.back_at(&cur, at, entries).await?;
         next.seq = cur.seq + 1;
-        next.ns = Some(target);
-        next.jobs = jobs::next(&mut self.cb, &cur, Some(at), (&ns, &entries)).await?.for_record(&cur.history[..at]);
-        next.entries = entries;
-        next.history = cur.history[..at].to_vec();
-        next.entry_history = Some(entry_history[..at].to_vec());
-        next.approval_history = Some(approval_history[..at].to_vec());
-        let left: Vec<String> = cur.history[at + 1..].iter().cloned().chain(cur.ns.clone()).collect();
-        next.rolled_back = left_versions(&cur.rolled_back, &left, &cur.history[at]);
-        if cur.route_settings_history.is_some() || cur.route_settings.is_some() {
-            next.route_settings = settings_history[at].clone();
-            next.route_settings_history = Some(settings_history[..at].to_vec());
-        }
         next.evidence = Some(evidence_hash);
         next.prev = Some(record_hash(&cur));
         next.signer = signer.into();
         next.key_id = None;
         Ok(self.commit(&cur, &etag, next, evidence, signer, "rollback", responsible).await?.record)
+    }
+
+    /// `cur` gone back to the version at `at` in its history, with the `entries` it had then.
+    async fn back_at(&mut self, cur: &EnvRecord, at: usize, entries: Entries) -> Result<EnvRecord> {
+        let ns = self.cb.get_ns(&cur.history[at]).await?;
+        let mut next = cur.clone();
+        next.ns = Some(cur.history[at].clone());
+        next.jobs = jobs::next(&mut self.cb, cur, Some(at), (&ns, &entries)).await?.for_record(&cur.history[..at]);
+        next.entries = entries;
+        next.history = cur.history[..at].to_vec();
+        next.entry_history = Some(align_history(cur.history.len(), cur.entry_history.as_ref())[..at].to_vec());
+        next.approval_history = Some(align_history(cur.history.len(), cur.approval_history.as_ref())[..at].to_vec());
+        let left: Vec<String> = cur.history[at + 1..].iter().cloned().chain(cur.ns.clone()).collect();
+        next.rolled_back = left_versions(&cur.rolled_back, &left, &cur.history[at]);
+        if cur.route_settings_history.is_some() || cur.route_settings.is_some() {
+            let settings = align_history(cur.history.len(), cur.route_settings_history.as_ref());
+            next.route_settings = settings[at].clone();
+            next.route_settings_history = Some(settings[..at].to_vec());
+        }
+        Ok(next)
+    }
+
+    /// What a server serves that can't serve `cur` yet, as its tables are still at an earlier
+    /// `version`: that one, as after a rollback to it. None if `cur` can't go back to it.
+    pub async fn before(&mut self, cur: &EnvRecord, version: &str) -> Result<Option<EnvRecord>> {
+        let Some(at) = cur.history.iter().rposition(|h| h == version) else { return Ok(None) };
+        let entries = self.restored(cur, at).await?;
+        let mut was = self.back_at(cur, at, entries).await?;
+        was.seq = cur.seq - 1;
+        Ok(Some(was))
     }
 
     /// The entry points that a rollback to the version at `at` in the history brings back: exactly

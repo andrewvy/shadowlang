@@ -388,9 +388,10 @@ impl State {
     async fn prepare_tables(&self, etag: &str, rec: &EnvRecord) -> bool {
         let (Some(tables), Some(ns)) = (self.tables.clone(), rec.ns.clone()) else { return true };
         if self.migration_failed.lock().unwrap().as_ref().is_some_and(|f| f.etag == etag && Instant::now() < f.again) {
+            self.serve_before(etag, rec).await;
             return false;
         }
-        let on = self.current().and_then(|h| h.rec.ns.clone()).map(|n| short_hash(&n));
+        let on = || self.current().and_then(|h| h.rec.ns.clone()).map(|n| short_hash(&n));
         let t0 = Instant::now();
         let (entries, before, after) = (rec.entries.clone(), rec.history.clone(), rec.rolled_back.clone());
         let (at, to) = (tables.clone(), ns.clone());
@@ -399,7 +400,8 @@ impl State {
         let r = match tokio::time::timeout(MIGRATION_LONG, &mut work).await {
             Ok(r) => r,
             Err(_) => {
-                let until = on.as_ref().map(|on| format!(", and the server stays on {on} until then")).unwrap_or_default();
+                self.serve_before(etag, rec).await;
+                let until = on().map(|on| format!(", and the server stays on {on} until then")).unwrap_or_default();
                 (self.log)(&format!("{}: making the tables ready for {} takes a while{until}", self.env, short_hash(&ns)));
                 self.slow.send_replace(true);
                 let to = ns.clone();
@@ -438,17 +440,74 @@ impl State {
                 true
             }
             Err((message, told)) => {
+                self.serve_before(etag, rec).await;
                 let mut f = self.migration_failed.lock().unwrap();
                 if f.as_ref().is_none_or(|f| f.etag != etag || f.message != message) {
                     (self.log)(&format!(
                         "{}: not serving {}: migrating its tables failed, so nothing changed and the server stays on {}: {message}",
                         self.env,
                         short_hash(&ns),
-                        on.as_deref().unwrap_or("nothing")
+                        on().as_deref().unwrap_or("nothing")
                     ));
                 }
                 let again = Instant::now() + MIGRATION_RETRY.max(t0.elapsed() * MIGRATION_REST);
                 *f = Some(MigrationFailed { etag: etag.into(), again, message, told });
+                false
+            }
+        }
+    }
+
+    /// A server that has only started has no version to stay on while the tables can't be made
+    /// ready for this one, or not yet. The one that they are at does, if the environment came
+    /// from there: whatever ran last on them served that.
+    async fn serve_before(&self, etag: &str, rec: &EnvRecord) {
+        let (None, Some(tables)) = (self.current(), self.tables.clone()) else { return };
+        let Ok(Ok(Some(at))) = self.pool.run(move || tables.version()).await else { return };
+        let was = match self.envs.lock().await.before(rec, &at).await {
+            Ok(Some(was)) => was,
+            Ok(None) => return,
+            Err(e) => return (self.log)(&format!("{}: {} can't be served meanwhile: {}", self.env, short_hash(&at), e.message())),
+        };
+        if self.warm(&was).await.is_ok() && self.open_secrets(&was).await {
+            // It is no record of its own, so whoever reads the pointer next finds another.
+            self.hold(Held { etag: format!("before {etag}"), rec: Arc::new(was) });
+        }
+    }
+
+    /// Serve this, unless a newer one is by now.
+    fn hold(&self, new: Held) {
+        self.held.send_if_modified(|h| match h {
+            Some(x) if new.rec.seq < x.rec.seq => false,
+            _ => {
+                *h = Some(new);
+                true
+            }
+        });
+    }
+
+    /// Open the secrets that the record names, before it is served. A secret that can't be fetched,
+    /// checked or opened keeps the last good version serving, as a failed migration does.
+    async fn open_secrets(&self, rec: &EnvRecord) -> bool {
+        let fp = shadow_deploy::secrets::SecretSet::fingerprint_of(rec);
+        if self.handler.secrets.read().unwrap().fingerprint == fp {
+            return true;
+        }
+        match shadow_deploy::secrets::SecretSet::load(self.store.as_ref(), &self.env, rec, || self.private_key()).await {
+            Ok(set) => {
+                if !set.names().is_empty() {
+                    (self.log)(&format!("{}: opened {} secret(s): {}", self.env, set.names().len(), set.names().join(", ")));
+                }
+                *self.handler.secrets.write().unwrap() = Arc::new(set);
+                *self.secrets_failed.lock().unwrap() = None;
+                true
+            }
+            Err(e) => {
+                let mut f = self.secrets_failed.lock().unwrap();
+                if f.as_deref() != Some(fp.as_str()) {
+                    let on = self.current().and_then(|h| h.rec.ns.clone()).map_or("nothing".into(), |ns| short_hash(&ns));
+                    (self.log)(&format!("{}: not serving the newest version: {}; the server stays on {on}", self.env, e.message()));
+                    *f = Some(fp);
+                }
                 false
             }
         }
@@ -493,28 +552,8 @@ impl State {
                 return Ok(self.current());
             }
         }
-        // Open the secrets the record names before serving it. A secret that can't be fetched,
-        // checked or opened keeps the last good version serving, as a failed migration does.
-        let fp = shadow_deploy::secrets::SecretSet::fingerprint_of(&rec);
-        if self.handler.secrets.read().unwrap().fingerprint != fp {
-            match shadow_deploy::secrets::SecretSet::load(self.store.as_ref(), &self.env, &rec, || self.private_key()).await {
-                Ok(set) => {
-                    if !set.names().is_empty() {
-                        (self.log)(&format!("{}: opened {} secret(s): {}", self.env, set.names().len(), set.names().join(", ")));
-                    }
-                    *self.handler.secrets.write().unwrap() = Arc::new(set);
-                    *self.secrets_failed.lock().unwrap() = None;
-                }
-                Err(e) => {
-                    let mut f = self.secrets_failed.lock().unwrap();
-                    if f.as_deref() != Some(fp.as_str()) {
-                        let on = cur.as_ref().and_then(|h| h.rec.ns.as_deref()).map_or("nothing".into(), short_hash);
-                        (self.log)(&format!("{}: not serving the newest version: {}; the server stays on {on}", self.env, e.message()));
-                        *f = Some(fp);
-                    }
-                    return Ok(self.current());
-                }
-            }
+        if !self.open_secrets(&rec).await {
+            return Ok(self.current());
         }
         if let Some(k) = &self.kept
             && etag == o.etag
@@ -524,14 +563,7 @@ impl State {
         }
         *self.too_old.lock().unwrap() = None;
         *self.secrets_failed.lock().unwrap() = None;
-        let new = Held { etag, rec: Arc::new(rec) };
-        self.held.send_if_modified(|h| match h {
-            Some(x) if new.rec.seq < x.rec.seq => false,
-            _ => {
-                *h = Some(new.clone());
-                true
-            }
-        });
+        self.hold(Held { etag, rec: Arc::new(rec) });
         Ok(self.current())
     }
 
@@ -2591,9 +2623,15 @@ pub async fn serve(cb: Codebase, mut envs: Environments, env: &str, mut opts: Se
     if let Some(t) = opts.tells.take() {
         crate::tells::start(&st, t, if acceptor.is_some() { "https" } else { "http" }).await;
     }
-    // Read the pointer and load the served code before taking requests, so the first one is as quick as any.
-    if let Err(e) = st.read_pointer().await {
-        log(&format!("{env}: reading the pointer failed: {e}"));
+    // Read the pointer and load the served code before taking requests, so the first one is as
+    // quick as any. If the tables take long, the version before serves until they are ready.
+    let mut held = st.held.subscribe();
+    tokio::select! {
+        biased;
+        r = st.read_pointer() => if let Err(e) = r {
+            log(&format!("{env}: reading the pointer failed: {e}"));
+        },
+        _ = held.wait_for(Option::is_some) => {}
     }
     // Behind a hub: on (re)connecting, read everything again in case something was missed.
     if let Some(h) = &opts.watch {
