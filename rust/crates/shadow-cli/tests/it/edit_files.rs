@@ -76,8 +76,8 @@ fn the_first_failing_file_stops_the_rest() {
     let out = fails(w.path(), &["edit", "a.shd", "bad.shd", "c.shd"]);
     assert!(out.contains("bad.shd"), "the error names the file: {out}");
     let ls = ok(w.path(), &["ls"]);
-    assert!(ls.contains(" one"), "a.shd stays saved: {ls}");
-    assert!(!ls.contains(" three"), "c.shd is not edited: {ls}");
+    assert!(ls.starts_with("one "), "a.shd stays saved: {ls}");
+    assert!(!ls.contains("three "), "c.shd is not edited: {ls}");
     let out = fails(w.path(), &["edit", "a.shd", "c.shd", "--intent", "both"]);
     assert!(out.contains("several files"), "{out}");
 }

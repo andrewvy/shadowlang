@@ -60,7 +60,7 @@ async fn rows_written_before_a_rehash_read_after_it() {
     shadow(work, "sh1", &["edit", "notes.shd"]);
     shadow(work, "sh1", &["env", "create", "prod", "--grant", "Db", "--route", "POST /notes/:id=notes.put", "--route", "GET /notes/:id=notes.read"]);
     shadow(work, "sh1", &["promote", "prod"]);
-    let old_put = shadow(work, "sh1", &["ls"]).lines().find(|l| l.contains("notes.put")).and_then(|l| l.split_whitespace().next()).unwrap().to_string();
+    let old_put = shadow(work, "sh1", &["ls"]).lines().find(|l| l.starts_with("notes.put ")).and_then(|l| l.split_whitespace().nth(1)).unwrap().to_string();
     assert!(old_put.starts_with('#'), "{old_put}");
     let data = work.join("app-data");
     let c = reqwest::Client::new();
