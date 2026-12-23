@@ -13,7 +13,8 @@ use indexmap::IndexSet;
 use serde_json::{Map, Value, json};
 use shadow_codebase::BranchPtr;
 use shadow_codebase::docs::{DOCS_REF, DocsPtr};
-use shadow_deploy::env::PromoteOptions;
+use shadow_deploy::env::{PromoteOptions, SetConfig};
+use shadow_deploy::limits;
 use shadow_store::{ObjectStore, StoreError};
 use shadow_tools::folder;
 use std::collections::HashMap;
@@ -185,8 +186,8 @@ async fn point(to: &dyn ObjectStore, name: &str, b: &Branch) -> R<()> {
     Ok(())
 }
 
-/// Make the folder's environments in the project, as they are: routes, schedules, grants and the
-/// version each serves. The project has no code, so one it has already serves nothing yet. One
+/// Make the folder's environments in the project, as they are: routes, schedules, grants, limits and
+/// the version each serves. The project has no code, so one it has already serves nothing yet. One
 /// that can't be made there is no reason to stop; it becomes a note.
 async fn bring_environments(here: &mut Workspace, there: &mut Workspace, notes: &mut Vec<String>) -> R<Vec<String>> {
     let mut made = vec![];
@@ -199,9 +200,10 @@ async fn bring_environments(here: &mut Workspace, there: &mut Workspace, notes: 
         let Some((rec, _)) = here.envs.get(&name).await? else { continue };
         let r = async {
             let (routes, grants) = (Some(rec.config.routes.clone()), Some(rec.config.grants.clone()));
+            let same = SetConfig { routes, grants, extra: limits::alone(&rec.config), ..Default::default() };
             match there.envs.get(&name).await? {
-                Some(_) => there.envs.configure(&name, routes, grants, None, &who, None).await?,
-                None => there.envs.create(&name, routes, grants, None, &who).await?,
+                Some(_) => there.envs.reconfigure(&name, same, &who, None).await?,
+                None => there.envs.create_with(&name, same, &who).await?,
             };
             if let Some(ns) = &rec.ns {
                 there.envs.promote(&name, ns, &who, PromoteOptions::default()).await?;
@@ -382,7 +384,8 @@ mod tests {
         save(&mut ws, "sketch", "fn site.idea(): Text { \"not for everyone yet\" }").await;
         let who = ws.identity.clone();
         let routes = [("GET /hello/:name".to_string(), "site.hello".to_string())].into_iter().collect();
-        ws.envs.configure("dev", Some(routes), None, None, &who, None).await.unwrap();
+        let extra = [(limits::KEY.to_string(), json!({ "requestSteps": 50_000_000 }))].into_iter().collect();
+        ws.envs.reconfigure("dev", SetConfig { routes: Some(routes), extra, ..Default::default() }, &who, None).await.unwrap();
         let ns = ws.envs.cb.ns_hash_of("main").await.unwrap();
         ws.envs.promote("dev", &ns, &who, PromoteOptions::default()).await.unwrap();
         ws
@@ -409,6 +412,7 @@ mod tests {
         let (dev, _) = there.envs.get("dev").await.unwrap().unwrap();
         assert_eq!(dev.ns, Some(there.envs.cb.ns_hash_of("main").await.unwrap()));
         assert!(dev.entries.contains_key("GET /hello/:name"));
+        assert_eq!(dev.config.extra[limits::KEY], json!({ "requestSteps": 50_000_000 }));
         // The code there is whole: it takes another change.
         save(&mut there, "main", "fn site.bye(): Text { site.hello(\"nobody\") }").await;
         assert!(has_code(&mut there).await.unwrap());

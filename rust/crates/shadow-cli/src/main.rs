@@ -43,8 +43,9 @@ use shadow_core::error::{Help, ShadowError};
 use shadow_core::{FsStore, check_object, nested, short_hash};
 use shadow_deploy::brings;
 use shadow_deploy::comments::{self, About};
-use shadow_deploy::env::PromoteOptions;
+use shadow_deploy::env::{PromoteOptions, SetConfig};
 use shadow_deploy::keys::{expand_home, write_private};
+use shadow_deploy::limits;
 use shadow_deploy::look::{Look, pad, table, width};
 use shadow_deploy::records::{EnvRecord, adoption_of};
 use shadow_deploy::renew;
@@ -199,6 +200,8 @@ Environments
   shadow env set <env> [--grant +Clock,+Random] [--route ..] [--schedule \"<name>=<when>=<function>\"] [--unschedule <name>]
                [--router <fn>] [--no-router] [--unroute \"GET /path\"]   routes from a router function (fn(): Router),
                                             flattened and checked at each promote | stop using it | drop a --route
+               [--request-steps 50000000] [--job-steps 5000000000]   how much a request or a job may compute
+                                            before it is stopped: 20 million steps and 1 billion, unless set
   shadow env ls [--on main]                 what each environment serves, and how far that is behind main
   shadow env show <env> [--routes]          one of them; a long list of routes is counted, not printed, without --routes
   shadow env finish <env> <request>         carry out an approved request, as it was asked for
@@ -1999,6 +2002,13 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
         }
         routes.insert(router.to_string(), f.to_string());
     }
+    // --request-steps 50000000 --job-steps default
+    let mut steps = vec![];
+    for of in limits::ALL {
+        if let Some(says) = a.flag(of.flag()) {
+            steps.push((of, limits::asked(of, says)?));
+        }
+    }
     let grants = a.flags.get("grant").map(|gs| gs.iter().flat_map(|g| g.split(',')).map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>());
     let who = ws.identity.clone();
     match sub {
@@ -2011,14 +2021,15 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             }
             // Like another environment, and what is named here on top.
             let mut own_secrets = vec![];
-            let mut has = vec![];
+            let mut first = SetConfig::default();
             if let Some(other) = a.flag("like") {
-                let (same, may) = ws.envs.like(other).await?;
-                routes = same.into_iter().chain(routes).collect();
-                has = may;
+                first = ws.envs.like(other).await?;
+                routes = first.routes.take().into_iter().flatten().chain(routes).collect();
                 own_secrets = secrets_to_set(&name, other, &ws.envs.get(other).await?.map(|(r, _)| r.config.extra).unwrap_or_default());
             }
+            let has = first.grants.unwrap_or_default();
             let grants = grants.map_or(Ok(has.clone()), |g| granted(&has, &g))?;
+            let may_take = limits::with(&first.extra, &steps);
             if routes.is_empty() {
                 let main = ws.envs.cb.ns_hash_of("main").await?;
                 let main = ws.envs.cb.get_ns(&main).await?;
@@ -2026,7 +2037,8 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
                     routes.insert(router.to_string(), name);
                 }
             }
-            let r = ws.envs.create(&name, Some(routes), Some(grants), None, &who).await?;
+            let extra = (!may_take.is_null()).then(|| (limits::KEY.to_string(), may_take)).into_iter().collect();
+            let r = ws.envs.create_with(&name, SetConfig { routes: Some(routes), grants: Some(grants), policy: None, extra }, &who).await?;
             let strict = ws.envs.rule(&name).await?.is_some();
             let warn = if !strict && regex::Regex::new(r"^prod(uction)?$").expect("a regex").is_match(&name) {
                 format!(
@@ -2039,10 +2051,11 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             out(
                 json,
                 &format!(
-                    "created {name}{}: grants {{{}}}, {}{warn}{}",
+                    "created {name}{}: grants {{{}}}, {}{}{warn}{}",
                     if strict { " (strict: changes need human approval)" } else { "" },
                     r.config.grants.join(", "),
                     to_serve(&r.config.routes),
+                    limits::told(&r.config).map(|limits| format!("\n{limits}")).unwrap_or_default(),
                     own_secrets.iter().map(|l| format!("\n{l}")).collect::<String>()
                 ),
                 to_v(&r),
@@ -2081,7 +2094,9 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
                 cur.config.routes.clone()
             };
             let grants = grants.map_or(Ok(cur.config.grants.clone()), |g| granted(&cur.config.grants, &g))?;
-            let r = match ws.envs.configure(&name, Some(new_routes), Some(grants), None, &who, None).await {
+            let extra = if steps.is_empty() { Map::new() } else { Map::from_iter([(limits::KEY.to_string(), limits::with(&cur.config.extra, &steps))]) };
+            let change = SetConfig { routes: Some(new_routes), grants: Some(grants), policy: None, extra };
+            let r = match ws.envs.reconfigure(&name, change, &who, None).await {
                 Ok(r) => r,
                 Err(e) if e.code == "pending" => match finish_when_approved(ws, a, json, &e).await? {
                     Change::Done(record) => *record,
@@ -2108,7 +2123,9 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
                 )
             };
             let done = if r.seq == cur.seq { format!("{name} is like that already") } else { format!("updated {name}") };
-            let text = format!("{done}: grants {{{}}}{tail}", r.config.grants.join(", "));
+            let of = |r: &EnvRecord| r.config.extra.get(limits::KEY).cloned().unwrap_or_default();
+            let may_take: String = limits::changes(&of(&cur), &of(&r)).iter().map(|line| format!("\n{line}")).collect();
+            let text = format!("{done}: grants {{{}}}{may_take}{tail}", r.config.grants.join(", "));
             if r.seq != cur.seq && staged.is_empty() {
                 return Ok(servers::tell(ws, json, &text, to_v(&r), Done { record: &r, got: None, since: &since }, servers::HAS).await);
             }
@@ -2209,6 +2226,7 @@ fn env_show(
         lines.push(format!("  approved by {}", who.into_iter().collect::<Vec<_>>().join(", ")));
     }
     lines.push(format!("  grants {{{}}}", r.config.grants.join(", ")));
+    lines.extend(limits::told(&r.config).map(|limits| format!("  {limits}")));
     for (k, v) in &r.config.routes {
         let shown = match shadow_runtime::schedule::split_key(k) {
             Some((n, when)) => format!("schedule {n}: {when} -> {v}"),

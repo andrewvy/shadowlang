@@ -14,6 +14,7 @@ use crate::Result;
 use crate::comments::{self, About, Verdict};
 use crate::compare::History;
 use crate::env::{Environments, NextView, PromoteOptions, approval_needed_for, config_evidence, known_record, known_request, settings_after};
+use crate::limits;
 use crate::records::*;
 use crate::store_err;
 use crate::trust::{BranchRule, EnvRule, SignedEntry, Trust, change_id, known_entry};
@@ -24,7 +25,7 @@ use shadow_runtime::schedule;
 use shadow_store::ObjectStore;
 
 /// The parts of a configuration whose entries are changed one by one, by name.
-const NAMED: [&str; 3] = ["routes", "secrets", "settings"];
+const NAMED: [&str; 4] = ["routes", "secrets", "settings", limits::KEY];
 
 /// Why a change is over that the environment or the trust log has already.
 const SAME: &str = "Something else did the same first.";
@@ -56,7 +57,8 @@ pub fn reapply(was: &EnvConfig, asked: &EnvConfig, now: &EnvConfig) -> std::resu
     for k in NAMED {
         let part = |c: &Map<String, Value>| c.get(k).and_then(Value::as_object).cloned().unwrap_or_default();
         let all = merged(k, [&part(&w), &part(&a), &part(&n)])?;
-        if !all.is_empty() || n.contains_key(k) {
+        // No limits at all are none, not an empty part.
+        if !all.is_empty() || (n.contains_key(k) && k != limits::KEY) {
             to.insert(k.into(), Value::Object(all));
         }
     }
@@ -99,6 +101,7 @@ fn named(of: &str, k: &str) -> String {
         ("routes", None) => format!("the route {k}"),
         ("secrets", _) => format!("the secret {k}"),
         ("settings", _) => format!("the setting {k}"),
+        (limits::KEY, _) => limits::called(k),
         _ if k == "secretsKey" => "the key that secrets are sealed to".into(),
         _ => format!("the {k}"),
     }
@@ -373,6 +376,14 @@ mod tests {
         let to = to.expect("a change of its own");
         assert_eq!((&to["routes"], &to["grants"]), (&json!({}), &json!(["Clock"])), "{to}");
         assert!(to["secrets"].as_object().is_none_or(|s| s.is_empty()), "{to}");
+
+        // One limit, while the other was set, and the only one that there was.
+        let with = |grants: Value, limits: Value| json!({ "routes": {}, "grants": grants, "limits": limits });
+        let one = with(json!([]), json!({ "requestSteps": 5 }));
+        let to = again(one.clone(), with(json!([]), json!({ "requestSteps": 7 })), with(json!([]), json!({ "requestSteps": 5, "jobSteps": 9 })));
+        assert_eq!(to.unwrap()["limits"], json!({ "requestSteps": 7, "jobSteps": 9 }));
+        let to = again(one, json!({ "routes": {}, "grants": [] }), with(json!(["Log"]), json!({ "requestSteps": 5 }))).unwrap();
+        assert_eq!((to.get("limits"), &to["grants"]), (None, &json!(["Log"])));
     }
 
     #[test]
@@ -390,6 +401,9 @@ mod tests {
         assert_eq!(over(key("a1"), key("a2")), "Something else changed the secret A first.");
         let home = |f: &str| with("routes", json!({ "GET /": f }));
         assert_eq!(over(home("b"), home("c")), "Something else changed the route GET / first.");
+        let limit = |k: &str, n: i64| with("limits", json!({ k: n }));
+        assert_eq!(over(limit("requestSteps", 5), limit("requestSteps", 7)), "Something else changed how many steps a request may take first.");
+        assert!(again(was.clone(), limit("requestSteps", 5), limit("jobSteps", 7)).is_ok());
         // Another secret is another matter.
         assert!(again(was.clone(), key("a1"), with("secrets", json!({ "B": secret("b1") }))).is_ok());
         // A new key can't open what was sealed to the one before, nor the other way around.

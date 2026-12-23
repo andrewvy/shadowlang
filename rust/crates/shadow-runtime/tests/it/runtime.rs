@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 /// The corpus's words, and today's.
 const REWORDED: [(&str, &str); 2] = [
-    ("ran out of fuel (possible infinite loop)", "ran out of fuel: an endless loop, or too much data for one run"),
+    ("ran out of fuel (possible infinite loop)", "ran out of fuel after 200,000 steps: an endless loop, or too much data for one run"),
     ("unhandled effect: #adcaa138ed.next", "unhandled effect: Counter.next"),
 ];
 

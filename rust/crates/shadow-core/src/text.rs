@@ -162,6 +162,16 @@ pub fn counted(n: impl std::fmt::Display, one: &str) -> String {
     format!("{n} {one}{s}")
 }
 
+/// A large number to read: "20,000,000".
+pub fn grouped(n: i64) -> String {
+    let digits = n.unsigned_abs().to_string();
+    let first = digits.len() % 3;
+    let (lead, rest) = digits.split_at(first);
+    let threes = rest.as_bytes().chunks(3).map(|c| std::str::from_utf8(c).unwrap_or_default());
+    let parts: Vec<&str> = (!lead.is_empty()).then_some(lead).into_iter().chain(threes).collect();
+    format!("{}{}", if n < 0 { "-" } else { "" }, parts.join(","))
+}
+
 /// How many characters `s` has.
 pub fn count(s: &str) -> usize {
     if s.is_ascii() {
@@ -294,6 +304,14 @@ mod tests {
     #[test]
     fn one_is_counted_without_an_s() {
         assert_eq!([0, 1, 2, 11].map(|n| counted(n, "test")), ["0 tests", "1 test", "2 tests", "11 tests"]);
+    }
+
+    #[test]
+    fn large_numbers_are_told_in_groups() {
+        for (n, says) in [(0, "0"), (7, "7"), (999, "999"), (1000, "1,000"), (20_000_000, "20,000,000"), (123_456_789, "123,456,789"), (-1000, "-1,000")] {
+            assert_eq!(grouped(n), says);
+        }
+        assert_eq!(grouped(i64::MIN), "-9,223,372,036,854,775,808");
     }
 
     #[test]

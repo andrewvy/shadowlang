@@ -153,6 +153,14 @@ fn render_matches_the_corpus() {
             }
             continue;
         }
+        // An environment can have other limits (S0703).
+        if e[0] == "S0703" {
+            let got = got.unwrap_or_default();
+            if !got.starts_with(e[1].as_str().unwrap_or_default()) || !got.contains("shadow env set <env> --request-steps") {
+                bad.push(format!("explain {}: got {got:?}", e[0]));
+            }
+            continue;
+        }
         // S0501 was only for edits that name their base. A file that is saved is compared too, and
         // its title says what happened.
         if e[0] == "S0501" {

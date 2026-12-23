@@ -350,7 +350,10 @@ fn a_table_is_not_used_without_one_of_its_rules() {
             ("inNewer", newer),
             ("reads", newer),
             ("inOdd", &newer.replace("newer has", "odd has").replace("`newer`", "[1]")),
-            ("inStuck", "the rules of the table stuck could not be worked out: evaluation ran out of fuel: an endless loop, or too much data for one run"),
+            (
+                "inStuck",
+                "the rules of the table stuck could not be worked out: evaluation ran out of fuel after 1,000,000 steps: an endless loop, or too much data for one run",
+            ),
         ],
     );
 }

@@ -732,7 +732,7 @@
    "S0703",
    {
     "title": "out of fuel",
-    "text": "Evaluation took more steps than the limit, which usually means unbounded recursion. Check that each recursive call moves toward a base case.",
+    "text": "Evaluation took more steps than the limit, which usually means unbounded recursion. Check that each recursive call moves toward a base case. If it is too much data for one run, a job may take more steps than a request, and an environment can have other limits: `shadow env set <env> --request-steps 50000000`, or `--job-steps`.",
     "next": "check the recursion's base case"
    }
   ],
