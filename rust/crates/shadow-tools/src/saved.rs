@@ -202,7 +202,7 @@ impl Beside<'_> {
                 Became::Deleted => Some(format!("take it out of {label} too, or bring it back with `shadow save {label}{on} --replace`")),
                 Became::Renamed(to) => Some(format!("call it `{to}` in {label} too, or declare another `{}` with `shadow save {label}{on} --replace`", c.name)),
                 Became::Taken => Some(format!("give yours another name, or put it in the place of that with `shadow save {label}{on} --replace`")),
-                Became::Changed => None,
+                Became::Changed | Became::Behind(_) => None,
             };
             let mut notes: Vec<String> = c.said(&look).into_iter().map(|said| format!("on {branch}: {said}")).collect();
             let name = if let Became::Renamed(to) = &c.became { to.clone() } else { self.parts[*i].name.clone() };
@@ -381,7 +381,7 @@ pub async fn pull(envs: &mut Environments, notes: &Notes, file: File<'_>, branch
     for (i, whose) in verdicts.into_iter().enumerate().rev() {
         let (change, at) = match whose {
             Verdict::Ours => continue,
-            Verdict::Theirs(change, at) | Verdict::Older(change, at) => match b.newest(&today, i, &change).await? {
+            Verdict::Theirs(mut change, at) | Verdict::Older(mut change, at) => match b.newest(&today, i, &mut change).await? {
                 Some((new, asset)) => {
                     let place = b.parts[i].place.clone();
                     match new {
@@ -434,9 +434,14 @@ pub async fn pull(envs: &mut Environments, notes: &Notes, file: File<'_>, branch
 impl Beside<'_> {
     /// What the branch has for a part, as the file would say it, None where that is gone; and the
     /// file that it is, if it is one. None if the file can't say it.
-    async fn newest(&mut self, today: &Side, i: usize, change: &Change) -> Result<Option<(Option<String>, Option<(String, Vec<u8>)>)>> {
+    async fn newest(&mut self, today: &Side, i: usize, change: &mut Change) -> Result<Option<(Option<String>, Option<(String, Vec<u8>)>)>> {
         let name = if let Became::Renamed(to) = &change.became { to.clone() } else { self.parts[i].name.clone() };
         let text = self.text_of(today, i, &name).await?;
+        let old = if self.parts[i].is_code() { self.envs.cb.uses_old(&self.envs.cb.naming(&today.ns), &name) } else { vec![] };
+        if !old.is_empty() {
+            change.became = Became::Behind(old);
+            return Ok(None);
+        }
         let (Some(said), Some(path)) = (&text, self.parts[i].asset.clone()) else { return Ok(Some((text, None))) };
         let Some((meta, bytes)) = self.envs.cb.asset(&today.ns[&name]).await? else { return Ok(None) };
         // Under a name that says something else, it would be read as that.

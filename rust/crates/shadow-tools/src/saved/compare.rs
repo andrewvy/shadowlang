@@ -321,6 +321,11 @@ impl Beside<'_> {
                     let public = |s: &Side| s.map.public.contains(&p.name);
                     let both = was.as_ref().zip(there.as_ref());
                     let beside_code = !p.is_code() || both.is_some_and(|(a, b)| a.docs != b.docs) || public(&side) != public(&today);
+                    // Nobody changed it, it stayed on an older version of something that it uses. What
+                    // the file says means the one of now.
+                    if !beside_code && side.hash_of(p) == today.hash_of(p) && !self.envs.cb.uses_old(&naming, &p.name).is_empty() {
+                        continue;
+                    }
                     let docs_only = p.is_code() && both.is_some() && beside_code && side.ns.get(&p.name) == today.ns.get(&p.name);
                     let edited = said.as_ref() != Some(&p.digest) && !was.is_some_and(|w| p.says(&w));
                     let base = Base { at: at.clone(), name: p.name.clone(), hash: side.hash_of(p).cloned(), edited, beside_code, docs_only };

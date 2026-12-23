@@ -234,6 +234,55 @@ async fn a_changed_copy_says_whose_change_it_replaces_unless_that_was_seen() {
     assert_eq!(conflicts(&e), ["hello"]);
 }
 
+const PARTS: &str = "fn waiting(names: List<Text>): Text { Text.join(names, \", \") }\n";
+
+const PAGE: &str = r#"type View = { open: List<Text> }
+
+fn body(v: View): Text { waiting(v.open) }
+
+fn page(): Text { body(View { open: ["one"] }) }
+"#;
+
+#[tokio::test]
+async fn a_file_brings_what_stayed_on_an_older_version_to_the_one_of_now() {
+    let mut w = world().await;
+    let ada = w.folder("ada");
+    w.save(&ada, "parts.shd", PARTS).await;
+    w.save(&ada, "page.shd", PAGE).await;
+    let done = w.save(&ada, "parts.shd", "fn waiting(n: Int): Text { Int.toText(n) }\n").await;
+    assert_eq!(done.edit.todos.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["body"]);
+
+    // `body` reads as before. Nobody changed it, so it isn't newer on main.
+    let page = PAGE.replace("open: List<Text>", "open: Int").replace(r#"["one"]"#, "1");
+    let tried = w.draft(&ada, "page.shd", &page).await;
+    assert!(tried.edit.is_some() && tried.left.is_empty());
+    let done = w.save(&ada, "page.shd", &page).await;
+    assert!(done.left.is_empty() && done.edit.todos.is_empty());
+    assert!(w.has("body", "waiting(v.open)").await && w.has("page", "open: 1").await);
+}
+
+#[tokio::test]
+async fn a_pull_leaves_what_no_file_can_say() {
+    let mut w = world().await;
+    let (morgan, ada) = (w.folder("morgan"), w.folder("ada"));
+    for who in [&morgan, &ada] {
+        w.save(who, "parts.shd", PARTS).await;
+        w.save(who, "page.shd", PAGE).await;
+    }
+    w.save(&ada, "page.shd", &PAGE.replace("waiting(v.open)", "\"Open: \" ++ waiting(v.open)")).await;
+    w.save(&ada, "parts.shd", "fn waiting(n: Int): Text { Int.toText(n) }\n").await;
+    assert!(w.has("body", "\"Open: \" ++ #").await);
+
+    let (text, took, both) = w.pull(&morgan, "page.shd", PAGE).await;
+    assert_eq!((text.as_str(), names(&took), names(&both)), (PAGE, vec![], vec!["body"]));
+    assert_eq!(both[0].became, Became::Behind(vec!["waiting".into()]));
+    assert_eq!(both[0].both("page.shd", "main"), "`body` is newer on main, where it still uses an older waiting");
+    // It stays newer there.
+    let done = w.save(&morgan, "page.shd", &PAGE.replace("one", "two")).await;
+    assert_eq!(names(&done.left), ["body"]);
+    assert!(w.has("body", "\"Open: \" ++ #").await && w.has("page", "two").await);
+}
+
 #[tokio::test]
 async fn a_renamed_definition_does_not_come_back_under_its_old_name() {
     let mut w = world().await;

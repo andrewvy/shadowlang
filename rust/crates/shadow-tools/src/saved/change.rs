@@ -12,6 +12,8 @@ pub enum Became {
     Renamed(String),
     /// It is new in the file, and the branch has another one.
     Taken,
+    /// It changed, and still uses older versions of these, which a file can't say.
+    Behind(Vec<String>),
 }
 
 /// What somebody did on the branch to a definition that a file has too.
@@ -66,6 +68,14 @@ fn list(names: &[&str]) -> String {
     }
 }
 
+/// `an older sum`, `older versions of sum and Row`.
+pub fn older(names: &[String]) -> String {
+    match names {
+        [one] => format!("an older {one}"),
+        some => format!("older versions of {}", list(&some.iter().map(String::as_str).collect::<Vec<_>>())),
+    }
+}
+
 impl Change {
     /// What a file has that it calls so. A guide is the file.
     fn called<'a>(&'a self, label: &'a str) -> &'a str {
@@ -90,6 +100,7 @@ impl Change {
             Became::Deleted => format!("`{name}` was changed here and deleted on {branch}"),
             Became::Renamed(to) => format!("`{name}` was changed here, and is called `{to}` on {branch} now"),
             Became::Taken => format!("{branch} has another `{name}`"),
+            Became::Behind(old) => format!("`{name}` is newer on {branch}, where it still uses {}", older(old)),
         }
     }
 }
