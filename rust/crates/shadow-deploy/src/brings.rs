@@ -40,12 +40,12 @@ pub fn checked(look: &Look, e: &Evidence, way: Option<&Way>) -> String {
     if blocked {
         // An environment that doesn't ask for tests to pass still gets told which ones don't.
         if e.tests.iter().any(TestResult::fails) && !in_the_way(e, &FAILING) {
-            lines.extend(tests(look, e));
+            lines.extend(tests(look, &e.tests));
         }
         lines.push(String::new());
-        lines.extend(blockers(look, e));
+        lines.extend(blockers(look, e, &granted(look, e)));
     } else {
-        lines.extend(tests(look, e));
+        lines.extend(tests(look, &e.tests));
         lines.extend(needs.iter().flat_map(|a| reasons(&a.reasons)));
     }
     lines.join("\n")
@@ -53,7 +53,7 @@ pub fn checked(look: &Look, e: &Evidence, way: Option<&Way>) -> String {
 
 /// What keeps a version from its environment, and nothing else.
 pub fn blocked(look: &Look, e: &Evidence) -> String {
-    [vec![stays(look, e)], blockers(look, e)].concat().join("\n")
+    [vec![stays(look, e)], blockers(look, e, &granted(look, e))].concat().join("\n")
 }
 
 /// What a promote did. `asked`: what is new was said when it asked for its approval ([`asks`]).
@@ -62,7 +62,7 @@ pub fn done(look: &Look, p: &Promoted, way: Option<&Way>, asked: bool) -> String
     let mut lines = vec![p.did(look)];
     if p.changed() {
         lines.extend(told(look, titled(look, way), if asked { vec![] } else { news(look, e, true) }));
-        lines.extend(tests(look, e));
+        lines.extend(tests(look, &e.tests));
         if !asked && !e.approvals.is_empty() {
             let who: IndexSet<String> = e.approvals.iter().map(|a| look.who(&a.principal)).collect();
             lines.push(format!("  approved by {}", list(&who.into_iter().collect::<Vec<_>>())));
@@ -396,26 +396,27 @@ fn shown(look: &Look, news: &[New]) -> Vec<String> {
 // ---------- the tests ----------
 
 /// `all 4 tests pass`, or the ones that don't.
-fn tests(look: &Look, e: &Evidence) -> Vec<String> {
-    let late = no_time(&e.tests).map(|late| format!("  {} {late}", look.yellow("!")));
-    if !e.tests.iter().any(TestResult::fails) {
-        if let Some(late) = late {
-            return vec![late];
-        }
-        let all = match e.tests.len() {
-            0 => "no tests".into(),
-            1 => "1 test passes".into(),
-            2 => "both tests pass".into(),
-            n => format!("all {n} tests pass"),
-        };
-        return vec![format!("  {}", look.dim(&all))];
+fn tests(look: &Look, tests: &[TestResult]) -> Vec<String> {
+    let late = no_time(tests).map(|late| format!("  {} {late}", look.yellow("!")));
+    if !tests.iter().any(TestResult::fails) {
+        return vec![late.unwrap_or_else(|| format!("  {}", look.dim(&pass(tests.len()))))];
     }
-    [vec![format!("  {} {}", look.red("✗"), fail(e))], failures(e), Vec::from_iter(late)].concat()
+    [vec![format!("  {} {}", look.red("✗"), fail(tests))], failures(tests), Vec::from_iter(late)].concat()
+}
+
+/// `all 4 tests pass`.
+pub fn pass(tests: usize) -> String {
+    match tests {
+        0 => "no tests".into(),
+        1 => "1 test passes".into(),
+        2 => "both tests pass".into(),
+        n => format!("all {n} tests pass"),
+    }
 }
 
 /// `1 of 4 tests fails`.
-fn fail(e: &Evidence) -> String {
-    match (e.tests.iter().filter(|t| t.fails()).count(), e.tests.len()) {
+pub fn fail(tests: &[TestResult]) -> String {
+    match (tests.iter().filter(|t| t.fails()).count(), tests.len()) {
         (1, 1) => "its test fails".into(),
         (2, 2) => "both tests fail".into(),
         (n, all) if n == all => format!("all {n} tests fail"),
@@ -423,8 +424,9 @@ fn fail(e: &Evidence) -> String {
     }
 }
 
-fn failures(e: &Evidence) -> Vec<String> {
-    let failing: Vec<&TestResult> = e.tests.iter().filter(|t| t.fails()).collect();
+/// The tests that fail, each with what is wrong with it.
+pub fn failures(tests: &[TestResult]) -> Vec<String> {
+    let failing: Vec<&TestResult> = tests.iter().filter(|t| t.fails()).collect();
     let line = |t: &&TestResult| format!("      {}", t.says().replace('\n', "\n    "));
     let more = failing.len().saturating_sub(SHOWN);
     failing.iter().take(SHOWN).map(line).chain((more > 0).then(|| format!("      and {more} more"))).collect()
@@ -455,8 +457,9 @@ fn stays(look: &Look, e: &Evidence) -> String {
     format!("{} {} can't go to {} yet", look.red("✗"), look.bold_version(&e.to), e.env)
 }
 
-/// Each thing that is in the way, with what helps where that doesn't say so itself.
-fn blockers(look: &Look, e: &Evidence) -> Vec<String> {
+/// Each thing that is in the way, with what helps where that doesn't say so itself. `grant`: how it
+/// gets what its environment doesn't let it do.
+pub fn blockers(look: &Look, e: &Evidence, grant: &str) -> Vec<String> {
     let env = &e.env;
     let mut lacks: IndexMap<String, Vec<String>> = IndexMap::new();
     for m in e.blocked.iter().filter_map(|b| NEEDS_GRANT.captures(b)) {
@@ -468,13 +471,13 @@ fn blockers(look: &Look, e: &Evidence) -> Vec<String> {
             // All that lack something are said at the first of them, and helped with one command.
             let says = lacking(look, env, &std::mem::take(&mut lacks));
             for (i, what) in says.iter().enumerate() {
-                let help = (i + 1 == says.len()).then(|| granted(look, e));
+                let help = (i + 1 == says.len()).then(|| grant.to_string());
                 out.extend(blocker(look, what, &[], help));
             }
         } else if HOLES.is_match(b) {
             out.extend(blocker(look, &holes(e).unwrap_or_else(|| b.clone()), &[], None));
         } else if FAILING.is_match(b) {
-            out.extend(blocker(look, &fail(e), &failures(e), None));
+            out.extend(blocker(look, &fail(&e.tests), &failures(&e.tests), None));
         } else if let Some(m) = TABLE.captures(b) {
             let how = format!("{}{}", m[2][..1].to_lowercase(), &m[2][1..]);
             out.extend(blocker(look, &m[1], &[], Some(how)));
@@ -525,14 +528,19 @@ fn granted(look: &Look, e: &Evidence) -> String {
             .collect();
         return format!("`shadow env set {env} --grant '{}'` grants it", all.into_iter().collect::<Vec<_>>().join(","));
     }
-    let covered = |g: &String| e.ungranted.iter().any(|x| x != g && grant_covers([x], g));
-    let grants = e.ungranted.iter().filter(|g| !covered(g)).cloned().collect::<Vec<_>>().join(",");
+    let grants = lacks(e);
     // Where people approve every change, whoever asks for both leaves the choice to them.
     if e.approval.is_some() {
         return format!("promote it with `--grant '{grants}'`: one approval covers both");
     }
     let who = if look.me.as_deref().is_some_and(is_person) { "" } else { "a person can " };
     format!("{who}promote it with `--grant '{grants}'`, which grants that with this version")
+}
+
+/// What a version does and its environment doesn't grant, as `--grant` takes it.
+pub fn lacks(e: &Evidence) -> String {
+    let covered = |g: &String| e.ungranted.iter().any(|x| x != g && grant_covers([x], g));
+    e.ungranted.iter().filter(|g| !covered(g)).cloned().collect::<Vec<_>>().join(",")
 }
 
 #[cfg(test)]

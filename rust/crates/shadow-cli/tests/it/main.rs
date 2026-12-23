@@ -12,6 +12,7 @@ mod algorithms;
 mod approve;
 mod changes;
 mod changes_rehash;
+mod dev;
 mod edit_files;
 mod effects;
 mod env_like;

@@ -44,7 +44,7 @@ use shadow_runtime::eval::{Runtime, RuntimeOptions};
 use shadow_runtime::handlers::{FrozenDefs, TestHandler};
 use shadow_runtime::http::{ambiguous_routes, return_problem, route_signature_problem, type_tag_of};
 use shadow_runtime::schedule::split_key;
-use shadow_runtime::tablecheck::{CheckKind, check_tables, moved_tables};
+use shadow_runtime::tablecheck::{CheckKind, Draft, check_tables, moved_tables};
 use shadow_runtime::value::Value as RtValue;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -55,7 +55,7 @@ const MAX_STATIC_RECIPES: usize = 2000;
 
 /// Whether an environment can take its routes from this function: it takes nothing, performs no
 /// effects and returns a `Router`.
-fn gives_routes(t: &TermDef) -> bool {
+pub fn gives_routes(t: &TermDef) -> bool {
     matches!(&t.sig, Type::Fn { params, ret, eff } if params.is_empty() && eff.is_empty() && matches!(&**ret, Type::Named { h, .. } if h == "Router"))
 }
 
@@ -125,6 +125,9 @@ pub struct PromoteOptions {
     /// version whose entry points reach a held name, or any of its candidates, is blocked until a
     /// change resolves it. So is every version of a branch that holds which library an alias is.
     pub held: Vec<Held>,
+    /// The version is one that somebody is still writing (`shadow dev`), for an environment on
+    /// their own machine. Its tests are left to them.
+    pub draft: Option<Draft>,
 }
 
 pub struct Promoted {
@@ -1941,7 +1944,12 @@ impl Environments {
         }
         blocked.extend(self.held_back(&opts.held, &ns, &roots).await?);
         ph.done("holes");
-        let tests = if opts.fresh { self.run_tests_fresh(&ns).await? } else { self.run_tests(&ns).await? };
+        let tests = match opts.fresh {
+            // Whoever writes it sees it first, and then how its tests do.
+            _ if opts.draft.is_some() => vec![],
+            true => self.run_tests_fresh(&ns).await?,
+            false => self.run_tests(&ns).await?,
+        };
         // Static recipes: made here, before the swap, so no visitor waits for one.
         let (outputs, recipe_problems) = self.static_outputs(&roots, &cur).await?;
         blocked.extend(recipe_problems);
@@ -2035,7 +2043,8 @@ impl Environments {
         let store = self.store();
         let named = |h: &str| ns.iter().find(|(_, x)| *x == h).map(|(n, _)| n.clone());
         let name_of = |h: &str| type_names.get(h).cloned().or_else(|| named(h));
-        let found = check_tables(&mut self.cb, &*store, env, &before_roots, &roots, CheckKind::Promote, opts.one_way, &name_of, &table_names).await?;
+        let kind = opts.draft.as_ref().map_or(CheckKind::Promote, CheckKind::Draft);
+        let found = check_tables(&mut self.cb, &*store, env, &before_roots, &roots, kind, opts.one_way, &name_of, &table_names).await?;
         blocked.extend(found.blocked);
         let left = self.left_tables(cur.ns.as_deref(), found.left).await?;
         ph.done("tables");

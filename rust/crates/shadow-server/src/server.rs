@@ -14,6 +14,7 @@
 //! (crate::pool): waiting on the store or the network holds no thread.
 
 use crate::defs::ServerDefs;
+use crate::dev::{DEV_PATH, Dev};
 use crate::events::{Delivered, EventHub, HOLE_MS};
 use crate::files::Saved;
 use crate::handler::{LiveHandler, Log, Uploads, now_ms, rand36};
@@ -50,7 +51,7 @@ use shadow_runtime::router::{Routing, not_now, timed_out};
 use shadow_runtime::rules;
 use shadow_runtime::value::{Fields, Value, parse_int};
 use shadow_store::ObjectStore;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -131,6 +132,9 @@ pub struct ServeOptions {
     /// Whether a page that says what went wrong also says why, to a browser on this machine: for an
     /// environment that somebody develops in.
     pub explain: bool,
+    /// Whether open pages are loaded again when another version is served, and show what is wrong
+    /// with the newest one: for whoever is writing it.
+    pub follow: bool,
     /// The Hub that is told what this server serves.
     pub tells: Option<crate::tells::Tells>,
 }
@@ -161,6 +165,7 @@ impl Default for ServeOptions {
             request_memory: Some(shadow_runtime::memory::DEFAULT_LIMIT),
             request_ms: REQUEST_MS,
             explain: false,
+            follow: false,
             tells: None,
         }
     }
@@ -219,8 +224,9 @@ pub(crate) struct State {
     request_memory: Option<usize>,
     request_ms: i64,
     explain: bool,
-    /// The secrets fingerprint that last failed to open, so the reason is logged once.
-    secrets_failed: Mutex<Option<String>>,
+    dev: Option<Dev>,
+    /// The secrets that last failed to open, by their fingerprint, and why. That is logged once.
+    secrets_failed: Mutex<Option<(String, String)>>,
     /// The record as last read, which this server may not serve (yet): its etag and its number.
     newest: Mutex<Option<(String, Option<i64>)>>,
     /// The address it listens on, once it does.
@@ -341,6 +347,15 @@ impl State {
             return None;
         }
         self.migration_failed.lock().unwrap().as_ref()?.told.clone()
+    }
+
+    /// The same for whoever is at this machine, who may read all of it.
+    fn held_back(&self) -> Option<String> {
+        Some(match self.stays()? {
+            "tables" => self.migration_failed.lock().unwrap().as_ref()?.message.clone(),
+            "secrets" => self.secrets_failed.lock().unwrap().as_ref()?.1.clone(),
+            _ => "it needs a newer version of Shadowlang".into(),
+        })
     }
 
     /// The number of the newest record that it has read.
@@ -500,10 +515,10 @@ impl State {
             }
             Err(e) => {
                 let mut f = self.secrets_failed.lock().unwrap();
-                if f.as_deref() != Some(fp.as_str()) {
+                if f.as_ref().is_none_or(|(failed, _)| *failed != fp) {
                     let on = self.current().and_then(|h| h.rec.ns.clone()).map_or("nothing".into(), |ns| short_hash(&ns));
                     (self.log)(&format!("{}: not serving the newest version: {}; the server stays on {on}", self.env, e.message()));
-                    *f = Some(fp);
+                    *f = Some((fp, e.message()));
                 }
                 false
             }
@@ -743,7 +758,7 @@ fn reads_body(d: &Def) -> bool {
 
 // ---------- answers ----------
 
-type Body = BoxBody<Bytes, Infallible>;
+pub(crate) type Body = BoxBody<Bytes, Infallible>;
 
 pub enum Outcome {
     Plain {
@@ -773,15 +788,15 @@ fn plain(status: u16, body: &str, extra: Vec<(String, String)>) -> Outcome {
     Own::text(status, body, extra).into()
 }
 
-fn h(k: &str, v: impl Into<String>) -> (String, String) {
+pub(crate) fn h(k: &str, v: impl Into<String>) -> (String, String) {
     (k.to_string(), v.into())
 }
 
-fn full(b: impl Into<Bytes>) -> Body {
+pub(crate) fn full(b: impl Into<Bytes>) -> Body {
     Full::new(b.into()).boxed()
 }
 
-fn response(status: u16, headers: &[(String, String)], body: Body) -> Response<Body> {
+pub(crate) fn response(status: u16, headers: &[(String, String)], body: Body) -> Response<Body> {
     let mut r = Response::new(body);
     *r.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let hm = r.headers_mut();
@@ -826,7 +841,7 @@ fn lower_headers(hm: &hyper::HeaderMap) -> Vec<(String, String)> {
     out
 }
 
-fn header<'a>(hs: &'a [(String, String)], k: &str) -> Option<&'a str> {
+pub(crate) fn header<'a>(hs: &'a [(String, String)], k: &str) -> Option<&'a str> {
     hs.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str())
 }
 
@@ -950,7 +965,7 @@ impl BodySource for GatedBody {
     }
 }
 
-fn path_and_query(uri: &str) -> (String, String) {
+pub(crate) fn path_and_query(uri: &str) -> (String, String) {
     let base = url::Url::parse("http://x").expect("base url");
     match base.join(uri) {
         Ok(u) => (u.path().to_string(), u.query().map(|q| format!("?{q}")).unwrap_or_default()),
@@ -1438,6 +1453,11 @@ impl State {
         let env = self.env.clone();
         let Some(mut held) = pin.take().filter(|p| p.rec.ns.is_some()) else {
             let failed = self.migration_failed.lock().unwrap().is_some();
+            if self.dev.is_some() {
+                let mut own = Own::text(503, "there is nothing to show yet\n", vec![]);
+                own.says = Some("There is nothing to show yet.".into());
+                return Ok(own.into());
+            }
             let msg = if self.too_old.lock().unwrap().is_some() {
                 format!("{env} cannot serve yet: it needs a newer version of Shadowlang on this server (see the server log)\n")
             } else if failed {
@@ -1733,7 +1753,12 @@ async fn handle(st: Arc<State>, req: Request<Incoming>) -> Result<Response<Body>
     if method == "GET" && uri.split('?').next() == Some(HEALTH_PATH) {
         return Ok(health(&st));
     }
-    let headers = lower_headers(req.headers());
+    let mut headers = lower_headers(req.headers());
+    let relax = plain_loopback(&st, conn, &headers);
+    let explain = st.explain && relax;
+    if let Some(dev) = st.dev.as_ref().filter(|_| method == "GET" && uri.split('?').next() == Some(DEV_PATH)) {
+        return Ok(crate::dev::answer(&st, dev, &uri, &headers, explain).await);
+    }
     let ip = client_ip(&st, conn, &headers);
     let wants_upgrade = header(&headers, "upgrade").is_some_and(|u| u.eq_ignore_ascii_case("websocket"));
     if wants_upgrade {
@@ -1741,14 +1766,23 @@ async fn handle(st: Arc<State>, req: Request<Incoming>) -> Result<Response<Body>
     }
     let body = Some(req.into_body());
     let last_event = header(&headers, "last-event-id").map(String::from);
-    let relax = plain_loopback(&st, conn, &headers);
     let cookies = |hs: Vec<(String, String)>| if relax { without_secure(hs) } else { hs };
     let accept = header(&headers, "accept-encoding").map(String::from);
     // Who reads what the server says itself: a person, if a browser asks for a page.
     let page = shadow_runtime::router::prefers_html(header(&headers, "accept")).then(|| (method.clone(), path_and_query(&uri).0));
+    // One made of this version, or a newer one, is loaded again when there is another.
+    let dev = st.dev.as_ref().filter(|_| page.is_some() && method == "GET" && header(&headers, "x-live").is_none());
+    let follows = dev.map(|dev| (dev, crate::dev::version(&st)));
+    if follows.is_some() {
+        // What the browser still has may be a page from before that doesn't.
+        headers.retain(|(k, _)| k != "if-none-match" && k != "if-modified-since");
+    }
     let said = |own: Own| {
         let own = match &page {
-            Some((method, path)) if own.status >= 400 => own.page(method, path, st.explain && relax),
+            Some((method, path)) if own.status >= 400 => match (own.page(method, path, explain), &follows) {
+                (page, Some((dev, of))) => dev.follow_own(of, explain, page),
+                (page, None) => page,
+            },
             _ => own,
         };
         let (headers, body) = compress(own.status, cookies(own.headers), own.body, accept.as_deref());
@@ -1756,6 +1790,10 @@ async fn handle(st: Arc<State>, req: Request<Incoming>) -> Result<Response<Body>
     };
     match st.answer(Req { method, uri, headers, body, client_ip: ip }, false).await {
         Ok(Outcome::Plain { status, headers, body }) => {
+            let (headers, body) = match &follows {
+                Some((dev, of)) => dev.follow(of, explain, headers, body),
+                None => (headers, body),
+            };
             let (headers, body) = compress(status, cookies(headers), body, accept.as_deref());
             Ok(response(status, &headers, full(body)))
         }
@@ -2528,6 +2566,26 @@ impl Server {
     pub fn serving(&self) -> Option<Held> {
         self.st.current()
     }
+
+    /// Read the pointer now. Why the newest version isn't served after that, if it isn't.
+    pub async fn refresh(&self) -> Result<Option<String>, String> {
+        self.st.push().await?;
+        Ok(self.st.held_back())
+    }
+
+    /// The rows in each table, counted up to `most`.
+    pub async fn rows_up_to(&self, most: usize) -> Result<BTreeMap<String, usize>, String> {
+        let Some(tables) = self.tables() else { return Ok(BTreeMap::new()) };
+        self.st.pool.run(move || tables.rows_up_to(most)).await?.map_err(|e| e.message())
+    }
+
+    /// Why the newest code isn't what is served, for the pages that are open (with
+    /// `ServeOptions::follow`). None: it is.
+    pub fn says(&self, wrong: Option<&str>) {
+        if let Some(dev) = &self.st.dev {
+            dev.says(wrong);
+        }
+    }
 }
 
 /// Resolves once the server is stopping, even if the stop was sent before this was called.
@@ -2612,6 +2670,7 @@ pub async fn serve(cb: Codebase, mut envs: Environments, env: &str, mut opts: Se
             request_memory: opts.request_memory,
             request_ms: opts.request_ms,
             explain: opts.explain,
+            dev: opts.follow.then(Dev::new),
             secrets_failed: Mutex::new(None),
             newest: Mutex::new(None),
             listens: OnceLock::new(),

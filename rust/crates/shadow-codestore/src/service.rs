@@ -1121,6 +1121,8 @@ impl ProjectService {
                     drop_pending: list("dropPending"),
                     grant: list("grant"),
                     held,
+                    // Nobody's draft reaches an environment that others use.
+                    draft: None,
                 },
             )
             .await?;

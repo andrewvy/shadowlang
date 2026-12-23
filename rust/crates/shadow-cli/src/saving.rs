@@ -12,23 +12,23 @@ use shadow_tools::workbench::is_workbench;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-/// `.shd` files looked at, at most, to find where a definition went.
+/// `.shd` files of a project that are looked at, at most.
 const LOOKED_AT: usize = 2000;
 
 /// What is noted about this project's files. The branches of another store are other ones.
-fn notes(ws: &Workspace) -> Notes {
+pub fn notes(ws: &Workspace) -> Notes {
     let store = env_var("SHADOW_STORE").or_else(|| ws.config.get("store").and_then(Value::as_str).map(str::to_string));
     Notes::new(&ws.root, &store.unwrap_or_default())
 }
 
 /// The folder that the project's files are in.
-fn project(ws: &Workspace) -> PathBuf {
+pub fn project(ws: &Workspace) -> PathBuf {
     let root = std::fs::canonicalize(&ws.root).unwrap_or_else(|_| ws.root.clone());
     root.parent().map(Path::to_path_buf).unwrap_or(root)
 }
 
 /// A file as the project calls it, whatever folder it is named from.
-fn path_of(ws: &Workspace, file: &str) -> String {
+pub fn path_of(ws: &Workspace, file: &str) -> String {
     let full = std::fs::canonicalize(file).unwrap_or_else(|_| PathBuf::from(file));
     let inside = full.strip_prefix(project(ws)).unwrap_or(&full);
     inside.to_string_lossy().replace('\\', "/")
@@ -87,25 +87,31 @@ pub async fn save(ws: &mut Workspace, file: &str, source: &str, o: &Options<'_>)
     Ok(done)
 }
 
-/// The ones of these names that other files of a project define.
-fn defined_beside(project: &Path, file: &str, names: &[String]) -> HashSet<String> {
-    let (mut folders, mut looked_at, mut found) = (vec![project.to_path_buf()], 0, HashSet::new());
+/// The `.shd` files in the folder of a project, but not those of another project inside it.
+pub fn sources(project: &Path) -> Vec<PathBuf> {
+    let (mut folders, mut found) = (vec![project.to_path_buf()], vec![]);
     while let Some(folder) = folders.pop() {
         for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
             let (path, name) = (entry.path(), entry.file_name().to_string_lossy().into_owned());
             let is_folder = entry.file_type().is_ok_and(|t| t.is_dir());
-            if is_folder && !name.starts_with('.') && name != "node_modules" && name != "target" {
+            if name.starts_with('.') {
+                continue;
+            } else if is_folder && name != "node_modules" && name != "target" && !path.join(".shadow").is_dir() {
                 folders.push(path);
-            } else if !is_folder && name.ends_with(".shd") && path != project.join(file) && looked_at < LOOKED_AT {
-                looked_at += 1;
-                let text = std::fs::read_to_string(path).unwrap_or_default();
-                if names.iter().any(|n| text.contains(n.as_str())) {
-                    found.extend(defined_in(&text));
-                }
+            } else if !is_folder && name.ends_with(".shd") && found.len() < LOOKED_AT {
+                found.push(path);
             }
         }
     }
+    found.sort();
     found
+}
+
+/// The ones of these names that other files of a project define.
+fn defined_beside(project: &Path, file: &str, names: &[String]) -> HashSet<String> {
+    let others = sources(project).into_iter().filter(|path| *path != project.join(file));
+    let texts = others.map(|path| std::fs::read_to_string(path).unwrap_or_default());
+    texts.filter(|text| names.iter().any(|n| text.contains(n.as_str()))).flat_map(|text| defined_in(&text)).collect()
 }
 
 /// What a save says besides what it changed.

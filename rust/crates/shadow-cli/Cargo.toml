@@ -10,6 +10,7 @@ name = "shadow"
 path = "src/main.rs"
 
 [dependencies]
+async-trait.workspace = true
 shadow-core.workspace = true
 shadow-store.workspace = true
 shadow-lang.workspace = true

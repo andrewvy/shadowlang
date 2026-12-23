@@ -5,6 +5,7 @@ pub mod assets;
 mod background;
 pub mod codestore;
 pub mod defs;
+mod dev;
 pub mod events;
 pub mod files;
 pub mod forward;

@@ -1,0 +1,217 @@
+//! What `shadow dev` says, in the terminal and in the open pages.
+
+use crate::hublink::{count, list};
+use crate::workspace::Error;
+use regex::Regex;
+use serde_json::Value;
+use shadow_deploy::brings;
+use shadow_deploy::look::{Look, width};
+use shadow_deploy::records::{Evidence, TestResult};
+use shadow_lang::diagnostics::{RenderOpts, render, to_diag};
+use std::sync::LazyLock;
+
+/// The errors of a file that are shown. The rest often follow from them.
+const ERRORS: usize = 10;
+
+/// Why the newest version isn't the one that is served.
+pub enum Stays {
+    /// Nothing gives the routes. Maybe there is a function that could answer one.
+    NoRoutes(Option<String>),
+    /// Any of these could.
+    Which(Vec<String>),
+    Blocked(Box<Evidence>),
+    Failed(Error),
+    /// The server's own words.
+    Server(String),
+}
+
+/// What a file changes, by the names of its definitions.
+#[derive(Default)]
+pub struct Changes {
+    pub new: Vec<String>,
+    pub other: Vec<String>,
+    pub gone: Vec<String>,
+    /// Those of which only the docs are others.
+    pub docs: Vec<String>,
+}
+
+impl Changes {
+    pub fn is_empty(&self) -> bool {
+        [&self.new, &self.other, &self.gone, &self.docs].iter().all(|names| names.is_empty())
+    }
+}
+
+/// `http://localhost:8080 · follows app.shd · Ctrl-C to stop`.
+pub fn started(look: &Look, url: &str, labels: &[&str], branch: &str) -> String {
+    let follows = match labels {
+        [] => format!("serves {branch}, no .shd files here yet"),
+        [_, _, _, _, ..] => format!("follows {} files", labels.len()),
+        few => format!("follows {}", list(&few.iter().map(|l| l.to_string()).collect::<Vec<_>>())),
+    };
+    format!("{} {}\n", look.bold(url), look.dim(&format!("· {follows} · Ctrl-C to stop")))
+}
+
+/// `✓ app.shd  4 definitions, all 2 tests pass`: what the files have, and how many tests pass.
+pub fn first(look: &Look, files: &[(String, usize)], tests: usize) -> String {
+    let what = match files {
+        [(label, _)] => label.clone(),
+        many => count(many.len(), "file"),
+    };
+    let has = count(files.iter().map(|f| f.1).sum(), "definition");
+    let tests = if tests == 0 { String::new() } else { format!(", {}", brings::pass(tests)) };
+    format!("{} {what}  {}", look.green("✓"), look.dim(&(has + &tests)))
+}
+
+/// `✓ app.shd  ~ home  + about`.
+pub fn changed(look: &Look, label: &str, gone: bool, c: &Changes) -> String {
+    let mut line = format!("{} {label}{}", look.green("✓"), if gone { " is gone" } else { "" });
+    let mut taken = width(label) + 12;
+    for (sign, names) in [('~', &c.other), ('+', &c.new), ('-', &c.gone)] {
+        if !names.is_empty() {
+            let names = look.names(names, taken);
+            taken += width(&names) + 4;
+            line += &format!("  {}", look.signed(sign, &names));
+        }
+    }
+    if !c.docs.is_empty() {
+        line += &format!("  {}", look.signed('~', &format!("docs of {}", look.names(&c.docs, taken + 8))));
+    }
+    line
+}
+
+/// What is wrong with a file, and where.
+pub fn wrong(look: &Look, label: &str, e: &Error) -> String {
+    format!("{} {label}\n{}", look.red("✗"), errors(look, e))
+}
+
+fn errors(look: &Look, e: &Error) -> String {
+    let all = to_diag(&e.to_json());
+    let several = all.get("errors").and_then(Value::as_array).filter(|l| !l.is_empty()).cloned();
+    let list = several.unwrap_or_else(|| vec![all]);
+    let opts = RenderOpts { source: e.source.as_deref(), file: e.file.as_deref(), color: look.color };
+    let more = (list.len() > ERRORS).then(|| format!("and {}", count(list.len() - ERRORS, "more error")));
+    list.iter().take(ERRORS).map(|d| render(d, &opts)).chain(more).collect::<Vec<_>>().join("\n\n")
+}
+
+/// Why the newest version isn't the one that is served, and what helps.
+pub fn stays(look: &Look, why: &Stays) -> String {
+    let (what, help) = match why {
+        Stays::NoRoutes(page) => (
+            "nothing says which function answers which address".to_string(),
+            format!("add `fn router(): Router {{ Router.routes([Route.get(\"/\", {})]) }}`", page.as_deref().unwrap_or("home")),
+        ),
+        Stays::Which(names) => (format!("{} give routes", list(names)), "call the one that is the whole app `router`".to_string()),
+        Stays::Blocked(e) => {
+            let grant = format!("start it with `shadow dev --grant '{}'`, which allows that here from now on", brings::lacks(e));
+            return outdented(&brings::blockers(look, e, &grant), 2);
+        }
+        Stays::Failed(e) => return errors(look, e),
+        Stays::Server(why) => return format!("{} {why}", look.red("✗")),
+    };
+    format!("{} {what}\n{} {help}", look.red("✗"), look.cyan("help:"))
+}
+
+/// `✗ 1 of 4 tests fails`, and with `why` which one it is and what is wrong with it.
+pub fn failing(look: &Look, tests: &[TestResult], why: bool) -> String {
+    let what = format!("{} {}", look.red("✗"), brings::fail(tests));
+    if why { format!("{what}\n{}", outdented(&brings::failures(tests), 4)) } else { what }
+}
+
+/// What stands under something else elsewhere, by itself.
+fn outdented(lines: &[String], by: usize) -> String {
+    let all = lines.join("\n");
+    all.split('\n').map(|l| &l[l.bytes().take(by).take_while(|b| *b == b' ').count()..]).collect::<Vec<_>>().join("\n")
+}
+
+/// The files that nobody has saved, and how to.
+pub fn unsaved(labels: &[&str], branch: &str) -> String {
+    let on = if branch == "main" { String::new() } else { format!(" --on {branch}") };
+    match labels {
+        [one] => format!("{one} isn't saved yet: shadow save {one}{on}"),
+        [_, _, _, _, ..] => format!("{} files aren't saved yet", labels.len()),
+        few => format!("{} aren't saved yet: shadow save {}{on}", list(&few.iter().map(|l| l.to_string()).collect::<Vec<_>>()), few.join(" ")),
+    }
+}
+
+/// A line of the server's log for whoever writes the app. None: it says how far the server is with
+/// a version, which shows in the page.
+pub fn logged(look: &Look, env: &str, line: &str) -> Option<String> {
+    static FAILED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)^(.+?) failed \(error [^)]*\): (.*)$").unwrap());
+    const OWN: [&str; 4] = ["table ", "opened ", "not serving the newest version", "making the tables ready"];
+    // What the app itself logs.
+    if let Some(said) = line.strip_prefix(&format!("[{env}] ")) {
+        return Some(said.into());
+    }
+    let rest = line.strip_prefix(env).unwrap_or(line).trim_start_matches(':').trim_start();
+    if OWN.iter().any(|o| rest.starts_with(o)) || rest.contains(" live view moved from ") {
+        return None;
+    }
+    Some(match FAILED.captures(rest) {
+        Some(m) => format!("{} {}  {}", look.red("✗"), &m[1], &m[2]),
+        None => rest.into(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::err;
+    use serde_json::json;
+
+    fn names(all: &[&str]) -> Vec<String> {
+        all.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn a_line_says_what_there_is_and_what_changed() {
+        let look = Look::default();
+        let follows = |labels: &[&str]| started(&look, "http://localhost:8080", labels, "main");
+        assert_eq!(follows(&[]), "http://localhost:8080 · serves main, no .shd files here yet · Ctrl-C to stop\n");
+        assert_eq!(follows(&["a.shd", "b.shd"]), "http://localhost:8080 · follows a.shd and b.shd · Ctrl-C to stop\n");
+        assert_eq!(follows(&["a.shd", "b.shd", "c.shd", "d.shd"]), "http://localhost:8080 · follows 4 files · Ctrl-C to stop\n");
+        assert_eq!(first(&look, &[("app.shd".into(), 1)], 0), "✓ app.shd  1 definition");
+        assert_eq!(first(&look, &[("a.shd".into(), 1), ("b.shd".into(), 3)], 2), "✓ 2 files  4 definitions, both tests pass");
+        let c = Changes { new: names(&["about"]), other: names(&["home", "router"]), gone: names(&["old"]), docs: names(&["title"]) };
+        assert_eq!(changed(&look, "app.shd", false, &c), "✓ app.shd  ~ home, router  + about  - old  ~ docs of title");
+        assert_eq!(changed(&look, "app.shd", true, &Changes { gone: names(&["home"]), ..Default::default() }), "✓ app.shd is gone  - home");
+        assert!(Changes::default().is_empty() && !c.is_empty());
+    }
+
+    #[test]
+    fn it_ends_with_how_to_save() {
+        assert_eq!(unsaved(&["app.shd"], "main"), "app.shd isn't saved yet: shadow save app.shd");
+        assert_eq!(unsaved(&["b.shd", "a.shd"], "sketch"), "b.shd and a.shd aren't saved yet: shadow save b.shd a.shd --on sketch");
+        assert_eq!(unsaved(&["a", "b", "c", "d"], "main"), "4 files aren't saved yet");
+    }
+
+    #[test]
+    fn a_file_with_many_errors_shows_the_first_ones() {
+        let one = |i: usize| json!({ "code": "resolve", "message": format!("unknown name `x{i}`") });
+        let of = |n: usize| {
+            let mut e = err("patch", format!("{n} wrong"));
+            e.detail.insert("errors".into(), (0..n).map(one).collect());
+            wrong(&Look::default(), "app.shd", &e)
+        };
+        assert!(of(2).starts_with("✗ app.shd\nerror") && of(2).ends_with("unknown name `x1`"), "{}", of(2));
+        assert!(of(ERRORS + 1).ends_with("unknown name `x9`\n\nand 1 more error"), "{}", of(ERRORS + 1));
+    }
+
+    #[test]
+    fn the_log_has_what_the_app_says_and_not_how_the_server_gets_there() {
+        let said = |line: &str| logged(&Look::default(), "dev", line);
+        assert_eq!(said("[dev] hello").as_deref(), Some("hello"));
+        assert_eq!(said("[dev] table todos: as the app says it").as_deref(), Some("table todos: as the app says it"));
+        assert_eq!(said("dev GET /x failed (error 1f2e, #0a1b): Db: no such key").as_deref(), Some("✗ GET /x  Db: no such key"));
+        assert_eq!(said("dev: out of disk space").as_deref(), Some("out of disk space"));
+        for own in
+            ["dev: table todos: created", "dev: opened 2 secret(s): a, b", "dev: not serving the newest version: x", "dev / live view moved from #1 to #2"]
+        {
+            assert_eq!(said(own), None, "{own}");
+        }
+    }
+
+    #[test]
+    fn what_was_under_a_heading_starts_a_line() {
+        assert_eq!(outdented(&["      a\n        b".into(), "  c".into()], 4), "  a\n    b\nc");
+    }
+}

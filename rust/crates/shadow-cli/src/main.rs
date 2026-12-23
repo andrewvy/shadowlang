@@ -7,6 +7,7 @@ mod admin;
 mod approve;
 mod background;
 mod call;
+mod dev;
 mod flags;
 mod format;
 mod hubaccount;
@@ -82,6 +83,7 @@ Write
   shadow log                          what changed, and which version each environment has
 
 Serve
+  shadow dev [file]                   serve the app from your files, and follow them
   shadow env set dev --route "GET /hello/:name=hello"    which function answers an address
   shadow promote [env]                put main on an environment (dev, unless you name one)
   shadow serve [env]                  run its server on this machine
@@ -100,6 +102,13 @@ shadow help all                       every command"#;
 const HELP: &str = "Codebase
   shadow init [--no-dev] [--no-std]         create a workspace in ./.shadow (or $SHADOW_HOME), and an
               [--no-agents]                 AGENTS.md that tells coding agents how to work in it
+  shadow dev [<file>..]                     serve the app from its files, all of this folder's or only these, and
+                                            bring each change to the open pages. It saves nothing: what it tries
+                                            out has a database of its own, in .shadow/dev
+             [--port 8080] [--host 0.0.0.0]   the next free port and this machine alone, unless you say so
+             [--grant Net<https://..>]      allow what can't be undone, in this folder from now on
+             [--empty] | [--db sqlite:app.db]   start with an empty database | use this one
+             [--config name=value ..]       settings Config.get answers
   shadow save <file|-> [--intent ..] [--base <version>]   add or change what a file defines (a Markdown file,
                                             docs/intro.md, is the guide `intro`; README.md is the front page);
                                             what others changed since stays as it is on the branch
@@ -376,6 +385,7 @@ const SWITCHES: &[&str] = &[
     "next",
     "dev",
     "no-dev",
+    "empty",
     "no-std",
     "no-memory",
     "maybe",
@@ -502,6 +512,7 @@ const USAGE: &[(&str, &[&str], usize)] = &[
     ("promote", &["[env]"], 0),
     ("rollback", &["<env>"], 1),
     ("forward", &["<env>"], 1),
+    ("dev", &["[file].."], 0),
     ("serve", &["[env]"], 0),
     ("schedules", &["[env]"], 0),
     ("jobs", &["[env]|retry|drop"], 0),
@@ -523,22 +534,21 @@ const USAGE: &[(&str, &[&str], usize)] = &[
     ("lint", &["[file]|list|set|reset|allow"], 0),
 ];
 
-/// The files a source file's `asset name = "path"` declarations name, read relative to the
-/// source file (or the current folder, for stdin). A file that can't be read is left out, and
-/// the edit says which one is missing.
+/// The files that a source names in its `asset name = "path"` declarations. None: it doesn't parse.
+fn assets_named(source: &str) -> Option<Vec<String>> {
+    let named = |d| match d {
+        shadow_lang::surface::Decl::Type { asset: Some(p), .. } if !p.starts_with("sha256:") => Some(p),
+        _ => None,
+    };
+    Some(shadow_lang::parse_program(source).ok()?.into_iter().filter_map(named).collect())
+}
+
+/// These files, read relative to the source file (or the current folder, for stdin). One that can't
+/// be read is left out, and the edit says which one is missing.
 fn asset_files(source: &str, file: &str) -> Vec<(String, Vec<u8>)> {
-    let Ok(decls) = shadow_lang::parse_program(source) else { return vec![] };
     let dir = if file == "-" { std::path::PathBuf::from(".") } else { std::path::Path::new(file).parent().map(|p| p.to_path_buf()).unwrap_or_default() };
-    let mut out = vec![];
-    for d in decls {
-        if let shadow_lang::surface::Decl::Type { asset: Some(p), .. } = d
-            && !p.starts_with("sha256:")
-            && let Ok(bytes) = std::fs::read(dir.join(&p))
-        {
-            out.push((p, bytes));
-        }
-    }
-    out
+    let read = |p: String| std::fs::read(dir.join(&p)).ok().map(|bytes| (p, bytes));
+    assets_named(source).unwrap_or_default().into_iter().filter_map(read).collect()
 }
 
 const OTHER_COMMANDS: &[&str] =
@@ -1384,6 +1394,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             }
         }
         "serve" => serve_command(ws, a).await,
+        "dev" => dev::command(ws, a, &branch).await,
         "schedules" | "jobs" | "workflows" => {
             let (human, data) = match cmd {
                 "schedules" => background::schedules_command(ws, pos, a.flag("data")).await?,

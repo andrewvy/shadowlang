@@ -139,7 +139,7 @@ fn tag(name: &str, text: &str) -> String {
     if text.is_empty() { String::new() } else { format!("<{name}>{}</{name}>", escape(text)) }
 }
 
-fn escape(text: &str) -> String {
+pub(crate) fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
