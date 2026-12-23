@@ -11,11 +11,11 @@ shadow ls                        # what is there; shadow ls text finds names and
 shadow view name other           # prints code; shadow callers name says who uses it
 shadow lib add shadowlang/db     # once: the db.* functions, which ask a table for some of its rows
 shadow env set dev --router app.router --grant "Db,Clock,Random,Events,Jobs,Net<https://hooks.example.com>"   # once
-shadow save app.shd --promote    # check and save the file's definitions, run the tests, serve them on dev
+shadow save --promote            # check and save all .shd files here as one change, run the tests, serve them on dev
 shadow serve dev --port 8080     # serves dev, and picks up each promote by itself
 ```
 
-An edit replaces the definitions it names and leaves the others alone, so a file needs only what changes. What others changed since you saved a file stays as it is, and `shadow pull app.shd` brings it into the file. An error means nothing was saved, and comes with the fix. A line with `!` names code that still uses the old version: change it in the next edit. `shadow delete name` removes a definition. Lint warnings don't block. A failed test says which part of it was false and what the values in it were, so write tests as plain comparisons joined with `&&`. Without `--promote` (or `shadow promote`), dev keeps serving the old code.
+An edit replaces the definitions it names and leaves the others alone, so a file needs only what changes, and `shadow save file.shd` saves that one alone. What others changed since you saved a file stays as it is, and `shadow pull` brings it into your files. An error means nothing was saved, and comes with the fix. A line with `!` names code that still uses the old version: change it in the next edit. `shadow delete name` removes a definition. Lint warnings don't block. A failed test says which part of it was false and what the values in it were, so write tests as plain comparisons joined with `&&`. Without `--promote` (or `shadow promote`), dev keeps serving the old code.
 
 Exit code 3 means that a person has to approve the change first, for example one to `prod`. Give them the link the command printed. Its last line says what to run once they approved.
 

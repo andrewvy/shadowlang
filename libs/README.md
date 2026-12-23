@@ -129,9 +129,7 @@ shadow hub project create shadowlang/ui        # once; this folder then uses the
 export SHADOW_REGISTRY=$HUB/r/public
 shadow lib add shadowlang/css                  # what it pins, from the public registry
 shadow lib name shadowlang/ui                  # its docs write its names as users do (ui.page)
-shadow save ui.shd --intent "shadowlang/ui"
-shadow save docs/building-a-page.md            # each guide, then the README that links them
-shadow save README.md
+shadow save ui.shd docs/*.md README.md --intent "shadowlang/ui"   # its code, guides and front page
 shadow test
 shadow lib publish shadowlang/ui 0.1.0
 ```

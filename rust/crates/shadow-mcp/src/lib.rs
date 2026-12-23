@@ -391,7 +391,7 @@ fn warning_text(ws_: &[Value], source: Option<&str>) -> String {
     if ws_.is_empty() {
         return String::new();
     }
-    let ro = RenderOpts { source, file: Some("source"), color: false };
+    let ro = RenderOpts { source, file: Some("source"), ..Default::default() };
     let compact: Vec<Value> = ws_
         .iter()
         .map(|w| {
@@ -643,7 +643,7 @@ async fn shadow_fix(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
     let source = need(a, "source");
     let opts = FixOptions { maybe: truthy(a.get("maybe")), holes: truthy(a.get("holes")), lints: Some(lints(ws)) };
     let r = ws.envs.cb.fix_source(&ns, &source, &opts).await?;
-    let ro = RenderOpts { source: Some(&r.source), file: Some("source"), color: false };
+    let ro = RenderOpts { source: Some(&r.source), file: Some("source"), ..Default::default() };
     let left: Vec<String> = r.remaining.iter().map(|d| strip_more(&render_all(d, &ro))).collect();
     let mut lines = vec![format!("{} fix(es) applied{}", r.applied.len(), if r.checks { "; the source checks" } else { "; the source does not check yet" })];
     for x in &r.applied {
@@ -694,7 +694,7 @@ async fn shadow_lint(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
             }
             Err(e) => return Err(with_source(&source)(e).into()),
         };
-        let ro = RenderOpts { source: Some(&source), file: Some("source"), color: false };
+        let ro = RenderOpts { source: Some(&source), file: Some("source"), ..Default::default() };
         let mut parts: Vec<String> = denied.iter().map(|d| strip_more(&render_all(d, &ro))).collect();
         if parts.is_empty() && warnings.is_empty() {
             return Ok("no warnings".into());
@@ -935,7 +935,7 @@ pub fn error_result(e: ToolError) -> Value {
     match e {
         ToolError::Other(text) => json!({ "content": [{ "type": "text", "text": plain(&text) }], "isError": true }),
         ToolError::Shadow(e) => {
-            let ro = RenderOpts { source: e.source.as_deref(), file: e.file.as_deref(), color: false };
+            let ro = RenderOpts::of(&e, false);
             let mut d = diagnostic_json(&e.to_json(), &ro);
             let rendered = d.as_object_mut().and_then(|m| m.shift_remove("rendered")).map(|v| js_string(Some(&v))).unwrap_or_default();
             let next = js_string(d.get("next"));

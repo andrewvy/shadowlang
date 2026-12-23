@@ -105,8 +105,8 @@ async fn a_folder_with_them_has_saved_them() {
     let mine = text.replace("<main>", "<main><h1>\"To do\"</h1>");
     let assets = [("logo.svg".to_string(), LOGO.to_vec())];
     let file = File { path: "app.shd", label: "app.shd", text: &mine, assets: &assets, guide: None };
-    let o = Options { branch: "main", base: None, author: "human:grace", intent: "", lints: Default::default(), replace: Replace::Nothing };
-    let saved = save(&mut envs, &notes, file, &o).await.unwrap();
+    let o = Options { branch: "main", base: None, author: "human:grace", intent: "", lints: Default::default(), replace: Replace::Nothing, all: false };
+    let saved = save(&mut envs, &notes, &[file], &o).await.unwrap();
     assert_eq!(saved.left.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["greet", "greet.works"]);
     assert_eq!(saved.edit.ops.iter().flat_map(|op| op.names()).collect::<BTreeSet<_>>(), BTreeSet::from(["home", "router"]));
 }

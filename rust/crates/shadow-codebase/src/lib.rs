@@ -30,7 +30,7 @@ mod unnamed;
 
 pub use changes::{BranchSet, Candidate, Change, ChangeList, ChangeRecord, Graph, Held, Move, Preview, SetInfo, Undo};
 pub use docs::{BuiltDocs, DocCtx, DocEntry, DocLink, DocMap, DocObj, DocPart, DocsPtr, DocsSaved, Example, FoundDoc, LinkTo, lib_alias, with_visibility};
-pub use edit::{EditRequest, EditResult, Edited, Hole, LibChange, PatchObj, PatchOp, Todo};
+pub use edit::{EditRequest, EditResult, Edited, Hole, LibChange, PatchObj, PatchOp, SourceFile, Todo};
 pub use env::{Env, EnvBase, NsNames, Pend, PendTable, Pending, PendingTables, table_type};
 pub use friends::{Friends, Opaque};
 pub use index::Kind;

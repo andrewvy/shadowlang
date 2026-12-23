@@ -186,13 +186,13 @@ More about `shadow dev`:
 Stop it with Ctrl-C. It says that there is something left to do:
 
 ```
-app.shd isn't saved yet: shadow save app.shd
+app.shd isn't saved yet: shadow save
 ```
 
 So far your project has none of this code. `shadow dev` only tries it out, and `shadow save` adds it to the project. Then any function can be run by its name:
 
 ```sh
-shadow save app.shd
+shadow save
 shadow run greet Ada
 ```
 
@@ -228,13 +228,15 @@ Your `app.shd` is now just a copy to work with. You could delete it. To see the 
 shadow view greet
 ```
 
-Try running `shadow save app.shd` a second time:
+Try running `shadow save` a second time:
 
 ```
 main has all of app.shd already
 ```
 
 Same code, same hash, nothing to do. That stays true if you reformat the file, add comments, or rename a parameter (`name` to `who`). None of those change what the code means, so none of them change the hash.
+
+Alone, `shadow save` is for all `.shd` files of the project, the same that `shadow dev` follows. They are saved as one change, so they may use each other, and if one has an error, nothing is saved. `shadow save app.shd` saves only that file.
 
 ### Serving a version
 
@@ -265,7 +267,7 @@ curl localhost:8080/hello/Ada         # Good morning, Ada!
 
 A route is `"METHOD /path=function"`. Each `:name` in the path becomes an argument, so `/hello/Ada` calls `greet("Ada")`, and a function that returns `Text` answers `200 OK` with plain text. The server got the new version within a second, without a restart. Stop it with Ctrl-C when you're done.
 
-`shadow save app.shd --promote` saves and promotes at once. Section 9 builds a small notes API this way, and goes on to status codes, JSON, routers, tables and web pages.
+`shadow save --promote` saves and promotes at once. Section 9 builds a small notes API this way, and goes on to status codes, JSON, routers, tables and web pages.
 
 ---
 
@@ -3309,8 +3311,8 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Help | `shadow` (the commands to start with), `shadow help <command>`, `shadow help all` |
 | Start | `shadow init` (a page to start from in `app.shd`, `AGENTS.md`, branch `main` with `std` pinned, and a `dev` environment; `--no-app`, `--no-agents` and `--no-dev` leave one out); `shadow clone <org>/<project> [folder]` for one that is on a Hub |
 | Try it as you write | `shadow dev [file.shd ..]` serves the app from your files and follows them, without saving (`--empty`, `--grant effect`, `--port N`, `--host 0.0.0.0`) |
-| Add or change code | `shadow save file.shd [--intent "why"] [--promote]` (or `shadow edit`, the same command); without a file of it, `shadow scratch name --out edit.shd`, then `shadow save edit.shd` |
-| What others changed | stays when you save a file; `shadow pull [file.shd]` brings it into yours, `shadow save file.shd --replace` when the file has both changes; in a folder without code, `shadow pull` writes all of the project's |
+| Add or change code | `shadow save [--intent "why"] [--promote]` for all your files as one change, `shadow save a.shd b.shd` for some (or `shadow edit`, the same command); without a file of it, `shadow scratch name --out edit.shd`, then `shadow save edit.shd` |
+| What others changed | stays when you save; `shadow pull [file.shd]` brings it into your files, `shadow save file.shd --replace` when the file has both changes; in a folder without code, `shadow pull` writes all of the project's |
 | Warnings and fixes | `shadow fix file.shd [--maybe] [--dry-run]`, `shadow lint [file]`, `shadow lint list`, `shadow lint set <lint> allow/warn/deny`, `-A/-W/-D <lint>` |
 | Explain | `shadow explain S0302`, `shadow explain unused_effect` |
 | Rename / delete | `shadow rename old new` (or `shadow rename '#hash' Name` to name an old version), `shadow delete name` |

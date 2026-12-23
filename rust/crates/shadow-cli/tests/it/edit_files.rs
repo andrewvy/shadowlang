@@ -1,15 +1,19 @@
-//! `shadow edit a.shd b.shd ...`: one edit per file, in order, in one process, ending where
-//! running `shadow edit` once per file ends. The first file that fails stops it, and the files
-//! before it stay saved. What somebody else changed since a file was saved stays too, and `shadow
-//! pull` brings it into the file.
+//! `shadow save a.shd b.shd ..`, and `shadow save` alone for all files of the project: one change,
+//! in which files may need each other and which is saved as a whole or not at all. What somebody
+//! else changed since a file was saved stays, and `shadow pull` brings it into the file.
 
 use std::path::Path;
 use std::process::{Command, Output};
 
 fn run(work: &Path, args: &[&str]) -> Output {
+    run_in(work, "", args)
+}
+
+/// In a folder inside the project.
+fn run_in(work: &Path, folder: &str, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_shadow"))
         .args(args)
-        .current_dir(work)
+        .current_dir(work.join(folder))
         .env("SHADOW_HOME", work.join(".shadow"))
         .env("SHADOW_CACHE_DIR", work.join("cache"))
         .env("NO_COLOR", "1")
@@ -38,48 +42,102 @@ pub fn workspace(files: &[(&str, &str)]) -> tempfile::TempDir {
     dir
 }
 
-const FILES: &[(&str, &str)] = &[
-    ("a.shd", "fn double(n: Int): Int { n * 2 }\n"),
-    ("b.shd", "fn quad(n: Int): Int { double(double(n)) }\ntest quadruples { quad(1) == 4 }\n"),
-    ("guide.md", "# Doubling\n\n`quad` is `double` twice.\n"),
-    ("c.shd", "fn double(n: Int): Int { n + n }\n"),
-];
-
-#[test]
-fn several_files_edit_as_one_edit_each() {
-    let one = workspace(FILES);
-    for (f, _) in FILES {
-        ok(one.path(), &["edit", f]);
-    }
-    let many = workspace(FILES);
-    ok(many.path(), &["edit", "a.shd", "b.shd", "guide.md", "c.shd"]);
-    assert_eq!(ok(one.path(), &["ls", "--all"]), ok(many.path(), &["ls", "--all"]));
-    assert_eq!(ok(one.path(), &["doc", "--list"]), ok(many.path(), &["doc", "--list"]));
-    let ns = |w: &Path| -> String {
-        let r: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(w.join(".shadow/store/refs/ns/main")).unwrap()).unwrap();
-        r["ns"].as_str().unwrap().to_string()
-    };
-    assert_eq!(ns(one.path()), ns(many.path()));
-    // One patch per code file, as one by one.
-    let patches = |w: &Path| -> Vec<String> {
-        let log: Vec<serde_json::Value> = serde_json::from_str(&ok(w, &["log", "--json"])).unwrap();
-        log.iter().map(|l| l["patch"]["intent"].as_str().unwrap_or_default().to_string()).collect()
-    };
-    assert_eq!(patches(one.path()), patches(many.path()));
-    assert!(patches(many.path()).len() >= 3);
-    assert!(ok(many.path(), &["test", "quadruples"]).contains("✓ quadruples"));
+/// What the changes on main are called, the newest first.
+fn titles(work: &Path) -> Vec<String> {
+    let log: Vec<serde_json::Value> = serde_json::from_str(&ok(work, &["log", "--json"])).unwrap();
+    log.iter().map(|l| l["intent"].as_str().unwrap().to_string()).collect()
 }
 
 #[test]
-fn the_first_failing_file_stops_the_rest() {
-    let w = workspace(&[("a.shd", "fn one(): Int { 1 }\n"), ("bad.shd", "fn two(): Int { nope }\n"), ("c.shd", "fn three(): Int { 3 }\n")]);
-    let out = fails(w.path(), &["edit", "a.shd", "bad.shd", "c.shd"]);
-    assert!(out.contains("bad.shd"), "the error names the file: {out}");
-    let ls = ok(w.path(), &["ls"]);
-    assert!(ls.starts_with("one "), "a.shd stays saved: {ls}");
-    assert!(!ls.contains("three "), "c.shd is not edited: {ls}");
-    let out = fails(w.path(), &["edit", "a.shd", "c.shd", "--intent", "both"]);
-    assert!(out.contains("several files"), "{out}");
+fn files_that_need_each_other_are_one_change() {
+    let dir = workspace(&[
+        ("a.shd", "fn half(n: Int): Int { n / two() }\n\ntest halves { quarter(8) == 2 }\n"),
+        ("b.shd", "fn two(): Int { 2 }\n\nfn quarter(n: Int): Int { half(half(n)) }\n"),
+        ("guide.md", "# Halving\n\n[quarter] is [half] twice.\n"),
+    ]);
+    let w = dir.path();
+    let before = titles(w);
+    let out = ok(w, &["save", "a.shd", "b.shd", "guide.md", "--intent", "Halve numbers"]);
+    assert!(out.starts_with("✓ main is now ") && out.contains("  + half, halves, two, quarter\n"), "{out}");
+    let after = [vec!["Halve numbers".to_string()], before].concat();
+    assert_eq!(titles(w), after);
+    assert_eq!((ok(w, &["test", "halves"]), ok(w, &["doc", "--list"])), ("✓ halves\n".into(), "guide guide\n".into()));
+    assert_eq!(ok(w, &["save", "guide.md", "b.shd", "a.shd", "./a.shd"]), "main has all of guide.md, b.shd, a.shd already\n");
+
+    // An error says which file it is in, and nothing is saved.
+    std::fs::write(w.join("a.shd"), "fn half(n: Int): Int { n / 2 }\n").unwrap();
+    std::fs::write(w.join("b.shd"), "fn quarter(n: Int): Int { half(half(n)) }\n\nfn third(n: Int): Int { n / three }\n").unwrap();
+    let out = fails(w, &["save", "a.shd", "b.shd"]);
+    assert!(
+        out.contains("error[S0201]: unknown name `three`") && out.contains("\n --> b.shd:3:29  (in `third`)\n") && out.contains("\n3 | fn third("),
+        "{out}"
+    );
+    let e: serde_json::Value = serde_json::from_str(&fails(w, &["save", "a.shd", "b.shd", "--json"])).unwrap();
+    assert_eq!((&e["error"]["file"], &e["error"]["span"]["start"]["line"]), (&"b.shd".into(), &3.into()));
+    assert_eq!(titles(w), after);
+
+    // A name that is in both, too.
+    std::fs::write(w.join("b.shd"), "\nfn half(n: Int): Int { n - n / 2 }\n").unwrap();
+    let out = fails(w, &["save", "a.shd", "b.shd"]);
+    assert!(out.contains("`half` is defined in two files\n --> b.shd:2:1\n") && out.contains("first defined here: a.shd:1:1"), "{out}");
+}
+
+#[test]
+fn a_save_alone_is_for_all_files_of_the_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = dir.path();
+    ok(w, &["init", "--no-dev", "--no-app"]);
+    let out = fails(w, &["save"]);
+    assert!(out.contains("there are no .shd files here yet") && out.contains("`shadow pull` writes the code that main has into files"), "{out}");
+    for (file, text) in [
+        ("app.shd", "fn home(): Text { greet(\"you\") }\n"),
+        ("lib/greet.shd", "fn greet(who: Text): Text { \"Hello, ${who}!\" }\n"),
+        ("docs/start.md", "# Start\n\nCall [home].\n"),
+        ("notes.md", "Nobody saves this one: [no.such.thing]\n"),
+        ("other/.shadow/config.json", "{}"),
+        ("other/app.shd", "fn home(): Text { \"another project\" }\n"),
+    ] {
+        std::fs::create_dir_all(w.join(file).parent().unwrap()).unwrap();
+        std::fs::write(w.join(file), text).unwrap();
+    }
+    let out = ok(w, &["save"]);
+    assert!(out.starts_with("✓ main is now ") && out.ends_with("\n  + home, greet\n"), "{out}");
+    assert_eq!(ok(w, &["save"]), "main has all of your files already\n");
+
+    // A guide goes along once it was saved, a scratch file never does.
+    ok(w, &["save", "docs/start.md"]);
+    std::fs::write(w.join("docs/start.md"), "# Start\n\nCall [greet].\n").unwrap();
+    ok(w, &["scratch", "greet", "--out", "edit.shd"]);
+    let scratch = std::fs::read_to_string(w.join("edit.shd")).unwrap();
+    std::fs::write(w.join("edit.shd"), scratch.replace("Hello", "Bye")).unwrap();
+    let out = run_in(w, "lib", &["save"]).stdout;
+    assert!(String::from_utf8_lossy(&out).contains("guide start"), "{}", String::from_utf8_lossy(&out));
+    assert!(ok(w, &["view", "greet"]).contains("Hello") && ok(w, &["doc", "start"]).contains("greet"));
+    let out = fails(w, &["save", "app.shd", "edit.shd"]);
+    assert!(out.contains("edit.shd is a scratch file, which is saved by itself: `shadow save edit.shd`"), "{out}");
+    let out = fails(w, &["save", "app.shd", "-"]);
+    assert!(out.contains("`-` can't be saved with files"), "{out}");
+}
+
+#[test]
+fn what_programs_read_says_which_file_it_is_about() {
+    let dir = workspace(&[("a.shd", "fn one(): Int { 1 }\n\nfn two(): Int { 2 }\n\nfn four(): Int { 4 }\n"), ("b.shd", "fn three(): Int { 3 }\n")]);
+    let w = dir.path();
+    let json = |args: &[&str]| -> serde_json::Value { serde_json::from_str(&ok(w, args)).unwrap() };
+    let saved = json(&["save", "a.shd", "b.shd", "--json"]);
+    assert_eq!((saved["ops"].as_array().unwrap().len(), &saved["noop"]), (4, &false.into()));
+    let version = saved["result"].as_str().unwrap().to_string();
+    ada(w, "fn three(): Int { 1 + 2 }", "Add it up");
+    std::fs::write(w.join("a.shd"), "fn one(): Int { let x = 1; 1 }\n\nfn four(): Int { 4 }\n").unwrap();
+    for args in [&["save", "--json"][..], &["save", "a.shd", "b.shd", "--base", &version, "--json"]] {
+        let saved = json(args);
+        let left = &saved["left"];
+        assert_eq!((left.as_array().unwrap().len(), &left[0]["name"], &left[0]["file"]), (1, &"three".into(), &"b.shd".into()), "{saved}");
+        if !saved["noop"].as_bool().unwrap() {
+            assert_eq!((&saved["warnings"][0]["lint"], &saved["warnings"][0]["file"]), (&"unused_variable".into(), &"a.shd".into()), "{saved}");
+            assert_eq!(saved["gone"], serde_json::json!([{ "name": "two", "file": "a.shd" }]));
+        }
+    }
 }
 
 #[test]
@@ -151,13 +209,7 @@ fn a_save_keeps_what_others_changed_and_a_pull_brings_it() {
 
     // The rest comes into the file, from whatever folder it is named.
     std::fs::create_dir(w.join("docs")).unwrap();
-    let pull = Command::new(env!("CARGO_BIN_EXE_shadow"))
-        .args(["pull", "../app.shd"])
-        .current_dir(w.join("docs"))
-        .env("SHADOW_HOME", w.join(".shadow"))
-        .env("NO_COLOR", "1")
-        .output()
-        .unwrap();
+    let pull = run_in(w, "docs", &["pull", "../app.shd"]);
     let out = String::from_utf8(pull.stdout).unwrap();
     assert_eq!(pull.status.code(), Some(1), "something is left to do: {out}");
     assert!(out.starts_with("✓ ../app.shd has what changed on main\n  ~ foot  Say hi  ada  just now\n  ! `hello` was changed here and on main: "), "{out}");
@@ -179,7 +231,7 @@ fn a_file_with_nothing_to_save_is_said_in_a_word() {
     ok(w, &all);
     std::fs::write(w.join("b.shd"), "fn two(): Int { 1 + 1 }\n").unwrap();
     let out = ok(w, &all);
-    assert!(out.ends_with("  ~ two\nmain has all of a.shd, c.shd already\n") && out.lines().count() == 3, "{out}");
+    assert!(out.ends_with("\n  ~ two\n") && out.lines().count() == 2, "{out}");
     assert_eq!(ok(w, &all), "main has all of a.shd, b.shd, c.shd already\n");
     assert_eq!(ok(w, &["pull"]), "3 files are up to date with main\n");
     // Taken out of its file, a definition is still on main.
