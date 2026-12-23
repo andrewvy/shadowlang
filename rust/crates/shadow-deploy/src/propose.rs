@@ -5,7 +5,7 @@ use crate::keys::{Sign, sign_payload};
 use crate::records::{EnvRecord, adoption_of};
 use crate::renew::{as_of_now, waiting};
 use crate::trust::{self, BranchRule, EnvRule, NS_TRUST, SignedEntry, Trust, append_trust, branch_name_ok, change_id};
-use crate::util::parse_iso;
+use crate::util::{now_ms, parse_iso};
 use crate::{Result, err, store_err};
 use regex::Regex;
 use serde::Serialize;
@@ -105,7 +105,7 @@ pub async fn sign_and_land(store: &dyn ObjectStore, log: &Trust, entry: Value, s
     let mut copy = Trust::load(store, Some(&log.root)).await?.ok_or_else(|| err("trust", "the trust log is gone"))?;
     let mut probe = Trust::load(store, Some(&log.root)).await?.ok_or_else(|| err("trust", "the trust log is gone"))?;
     let message = landed(log, &entry);
-    if let Err(e) = probe.apply(se.clone()) {
+    if let Err(e) = probe.land(se.clone(), now_ms()) {
         if probe.has(&entry) {
             return Ok(Landed { landed: true, id, message, link: None });
         }

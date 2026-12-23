@@ -134,7 +134,7 @@ async fn trust_change(envs: &mut Environments, id: &str) -> R<(Vec<String>, Stri
     let store = envs.cb.store.clone();
     let (se, _) = load_pending_trust(store.as_ref(), id).await?.ok_or_else(missing)?;
     let now = as_of_now(store.as_ref(), &se.entry).await?;
-    let (signed, _) = trust.humans_who_signed(&now, shadow_deploy::NS_TRUST, &se.sigs, None);
+    let signed = trust.signed_so_far(&now, &se.sigs);
     Ok((trust.describe_change(&now), now["by"].as_str().unwrap_or_default().into(), signed))
 }
 
