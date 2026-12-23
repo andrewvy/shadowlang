@@ -9,7 +9,7 @@ use crate::index::Info;
 use crate::names::{Naming, Refs, TableNames};
 use crate::{CbResult, Codebase, Kind, NsMap, err_with, libs_of, obj};
 use serde_json::json;
-use shadow_core::ast::{Def, ExprKind, TermDef};
+use shadow_core::ast::{Def, ExprKind, LibDef, TermDef};
 use shadow_core::error::DiagParts;
 use shadow_lang::core::{direct_deps, map_expr, rules_term, tables_in_rules};
 use std::collections::{BTreeMap, BTreeSet};
@@ -64,8 +64,8 @@ impl Codebase {
         }
     }
 
-    /// The tables among `code` (what code in `ns` reaches), and those that a rule of one of them
-    /// names: `ns` has them, or a library that it pins keeps them. All of it has to be loaded.
+    /// The tables among `code` (what code in `ns` reaches), and those that only a rule names of one
+    /// of them: `ns` has them, or a library that it pins keeps them. All of it has to be loaded.
     pub fn tables_used<'a>(&self, ns: &NsMap, code: impl IntoIterator<Item = &'a String>) -> TablesUsed {
         let (names, pins) = (TableNames::new(self, ns), libs_of(ns, self));
         let named = |made: &str| {
@@ -73,22 +73,62 @@ impl Codebase {
             here.or_else(|| pins.values().find_map(|p| p.tables.as_ref()?.get(made))).cloned()
         };
         let mut out = TablesUsed::default();
-        let mut next: Vec<String> = code.into_iter().cloned().collect();
-        while let Some(h) = next.pop() {
-            let d = self.try_def(&h);
-            let Some(Def::Table(t)) = d.as_deref() else { continue };
-            if !out.tables.entry(t.name.clone()).or_default().insert(h) {
-                continue;
+        let mut next: Vec<Arc<Def>> = vec![];
+        for h in code {
+            if let Some(d) = self.try_def(h)
+                && let Def::Table(t) = &*d
+                && out.tables.entry(t.name.clone()).or_default().insert(h.clone())
+            {
+                next.push(d.clone());
             }
-            for made in tables_in_rules(t).into_iter().filter(|made| **made != t.name) {
+        }
+        while let Some(d) = next.pop() {
+            let Def::Table(t) = &*d else { continue };
+            for made in tables_in_rules(t) {
+                if out.tables.contains_key(made) {
+                    continue;
+                }
                 match named(made) {
-                    Some(h) => next.push(h),
+                    Some(h) => {
+                        next.extend(self.try_def(&h));
+                        out.tables.insert(made.clone(), [h].into());
+                    }
                     None => out.gone.push((t.name.clone(), made.clone())),
                 }
             }
         }
         out.gone.sort();
         out
+    }
+
+    /// `entries` of the version `ns`, and after them the tables that only a rule names of one that
+    /// their code uses: a database that this version runs on has those as well.
+    pub async fn with_named_tables(&mut self, ns: &NsMap, mut entries: Vec<String>) -> CbResult<Vec<String>> {
+        let code = self.closure(&entries).await?;
+        if !code.iter().any(|h| self.points_at_others(h)) {
+            return Ok(entries);
+        }
+        // Most tables are called what they were made as. To find another takes every name.
+        let mut look: Vec<String> = code.iter().cloned().collect();
+        while !look.is_empty() {
+            let named = look.iter().filter_map(|h| self.try_def(h)).flat_map(|d| match &*d {
+                Def::Table(t) => tables_in_rules(t).into_iter().filter_map(|made| ns.get(made).cloned()).collect(),
+                _ => vec![],
+            });
+            look = named.filter(|h| !self.is_loaded(h)).collect();
+            self.load_defs(look.clone()).await?;
+        }
+        let mut found = self.tables_used(ns, &code);
+        if !found.gone.is_empty() {
+            self.load_defs(ns.values().cloned().collect()).await?;
+            let kept = |p: &Arc<LibDef>| p.tables.iter().flatten().map(|(_, h)| h.clone()).collect::<Vec<_>>();
+            self.load_defs(libs_of(ns, self).values().flat_map(kept).collect()).await?;
+            found = self.tables_used(ns, &code);
+        }
+        let named: Vec<String> = found.tables.into_values().flatten().filter(|h| !code.contains(h)).collect();
+        self.preload(&named).await?;
+        entries.extend(named);
+        Ok(entries)
     }
 
     /// The other tables that the rules of the table `h` name, by what they are called now.
@@ -109,7 +149,7 @@ impl Codebase {
     }
 
     /// Do the rules of `h` name another table?
-    pub(crate) fn points_at_others(&self, h: &str) -> bool {
+    pub fn points_at_others(&self, h: &str) -> bool {
         matches!(self.try_def(h).as_deref(), Some(Def::Table(t)) if tables_in_rules(t).into_iter().any(|made| *made != t.name))
     }
 

@@ -42,7 +42,7 @@ const MIGRATION: Duration = Duration::from_secs(6 * 60 * 60);
 /// Most connections a server keeps unless the URL says (`pool=`).
 pub const POOL: usize = 10;
 
-pub static DRIVER: DriverModule = DriverModule { api: 9, name: "postgres", version: VERSION, schemes: &["postgres", "postgresql"], open };
+pub static DRIVER: DriverModule = DriverModule { api: 10, name: "postgres", version: VERSION, schemes: &["postgres", "postgresql"], open };
 
 /// The glue the pool calls to connect: settings in as a record of text.
 const GLUE: &str = r#"
@@ -309,6 +309,11 @@ fn order(o: &Order) -> Value {
     ])
 }
 
+fn reference(name: &str, table: &str, column: &str, (to, key): (&str, &str), later: bool) -> Value {
+    let texts = [("column", column), ("key", key), ("name", name), ("table", table), ("to", to)].map(|(k, v)| (k, Value::text(v)));
+    rec(texts.into_iter().chain([("later", Value::Bool(later))]).collect())
+}
+
 /// A statement as the library's `pg.Stmt`.
 pub fn stmt(s: &Stmt) -> Value {
     match s {
@@ -348,6 +353,13 @@ pub fn stmt(s: &Stmt) -> Value {
         Stmt::DropIndex { name } => Value::ctor("SDropIndex", vec![Value::text(name)]),
         Stmt::Indexes { tables } => Value::ctor("SIndexes", vec![texts(tables)]),
         Stmt::CountAlike { table, columns } => Value::ctor("SCountAlike", vec![Value::text(table), Value::list(columns.iter().map(order).collect())]),
+        Stmt::CreateReference { name, table, column, to, key, later } => {
+            Value::ctor("SCreateReference", vec![reference(name, table, column, (to, key), *later)])
+        }
+        Stmt::DropReference { name, table } => Value::ctor("SDropReference", vec![Value::text(name), Value::text(table)]),
+        Stmt::CountMissing { table, column, to, key } => Value::ctor("SCountMissing", vec![reference("", table, column, (to, key), false)]),
+        Stmt::HoldReferences => Value::ctor("SHoldReferences", vec![]),
+        Stmt::CheckReferences => Value::ctor("SCheckReferences", vec![]),
         Stmt::Select { table, columns, cond, order: o, limit, offset } => Value::ctor(
             "SSelect",
             vec![rec(vec![
@@ -388,6 +400,7 @@ pub fn stmt(s: &Stmt) -> Value {
             Value::ctor("SInsertMany", vec![Value::text(table), Value::list(columns.iter().enumerate().map(column).collect())])
         }
         Stmt::Delete { table, cond } => Value::ctor("SDelete", vec![Value::text(table), expr(cond)]),
+        Stmt::Clear { table, column, cond } => Value::ctor("SClear", vec![Value::text(table), Value::text(column), expr(cond)]),
         Stmt::Expect { table, cond } => Value::ctor("SExpect", vec![Value::text(table), expr(cond)]),
     }
 }
@@ -422,22 +435,24 @@ fn code(message: &str) -> Option<&str> {
     (code.len() == 5 && code.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())).then_some(code)
 }
 
-fn failed(message: String) -> Failed {
-    let why = match code(&message) {
+/// What the server refused, `at` this statement of the engine's.
+fn failed(message: String, at: Option<&Stmt>) -> Failed {
+    // `pg.errorText` puts the name of the index or the reference at the end.
+    let named = message.strip_suffix(']').and_then(|m| m.rsplit_once(" [")).map(|(_, name)| name.to_string());
+    let why = match (code(&message), named) {
         // A serialization failure, and a deadlock.
-        Some("40001" | "40P01") => Why::Conflict,
+        (Some("40001" | "40P01"), _) => Why::Conflict,
         // A division by zero: only a [`Stmt::Expect`] divides, by the number of rows it found.
-        Some("22012") => Why::Unmet,
-        // A unique violation: `pg.errorText` puts the name of what it is of at the end.
-        Some("23505") => match message.strip_suffix(']').and_then(|m| m.rsplit_once(" [")) {
-            Some((_, index)) => Why::Alike { index: index.into() },
-            None => Why::Other,
-        },
+        (Some("22012"), _) => Why::Unmet,
+        (Some("23505"), Some(index)) => Why::Alike { index },
+        // The error is the same for a row that refers to a missing one and for a delete, but for
+        // its words, which are in the server's language.
+        (Some("23503"), Some(name)) => Why::Refers { name, deleted: matches!(at, Some(Stmt::Delete { .. } | Stmt::CheckReferences)) },
         // It waited for a lock for longer than it may.
-        Some("55P03") => Why::Locked,
+        (Some("55P03"), _) => Why::Locked,
         // It was at it for longer than the server lets it be.
-        Some("57014") => Why::Slow,
-        None if message.contains(" timed out after ") => Why::Slow,
+        (Some("57014"), _) => Why::Slow,
+        (None, _) if message.contains(" timed out after ") => Why::Slow,
         _ => Why::Other,
     };
     Failed { message, why }
@@ -460,6 +475,14 @@ fn answer(v: &Value) -> Answer {
     Answer { rows, changed: v.field("changed").and_then(Value::as_int).unwrap_or_default().max(0) as usize }
 }
 
+fn answers(v: Option<&Value>) -> Vec<Answer> {
+    v.and_then(Value::as_list).unwrap_or_default().iter().map(answer).collect()
+}
+
+fn some(v: &Value) -> Option<&Value> {
+    if let Value::Ctor(o) = v { o.a.first() } else { None }
+}
+
 /// One SQL statement's text and its parameters (None is NULL).
 pub type Sql = (String, Vec<Option<String>>);
 
@@ -478,16 +501,8 @@ pub fn render(s: &Stmt) -> Result<Vec<Sql>, String> {
         .iter()
         .map(|q| {
             let text = q.field("text").and_then(Value::as_str).unwrap_or_default().to_string();
-            let params = q
-                .field("params")
-                .and_then(Value::as_list)
-                .unwrap_or_default()
-                .iter()
-                .map(|p| match p {
-                    Value::Ctor(o) if &*o.c == "Some" => o.a.first().and_then(Value::as_str).map(str::to_string),
-                    _ => None,
-                })
-                .collect();
+            let params =
+                q.field("params").and_then(Value::as_list).unwrap_or_default().iter().map(|p| some(p).and_then(Value::as_str).map(str::to_string)).collect();
             (text, params)
         })
         .collect())
@@ -510,7 +525,7 @@ struct Conn {
 
 impl Conn {
     /// Call `f` with the fuel for `n` statements.
-    fn call(&mut self, n: usize, f: &str, arg: Value) -> Result<Vec<Answer>, String> {
+    fn call(&mut self, n: usize, f: &str, arg: Value) -> Result<Value, String> {
         if self.stopped {
             return Err("the Postgres driver stopped in an earlier statement of this connection".into());
         }
@@ -522,7 +537,7 @@ impl Conn {
         if let Some(conn) = got.field("conn") {
             self.lease.replace(conn.clone());
         }
-        Ok(got.field("value").and_then(Value::as_list).unwrap_or_default().iter().map(answer).collect())
+        Ok(got.field("value").cloned().unwrap_or_default())
     }
 }
 
@@ -537,8 +552,17 @@ impl SqlDriver for Conn {
             // The first of them may wait for a migration, and see the tables as of before it.
             return Err("this database shows a transaction one moment, so statements sent together need one that says otherwise".to_string().into());
         }
-        let r = self.call(all.len(), &f, Value::list(all.iter().map(stmt).collect())).map_err(|e| {
-            let mut e = if self.stopped { Failed { message: e, why: Why::Slow } } else { failed(e) };
+        let r = self.call(all.len(), &f, Value::list(all.iter().map(stmt).collect())).map_err(|e| failed(e, None)).and_then(|ran| {
+            let did = answers(ran.field("did"));
+            match ran.field("error").and_then(some).and_then(Value::as_str) {
+                Some(e) => Err(failed(e.into(), all.get(did.len()))),
+                None => Ok(did),
+            }
+        });
+        let r = r.map_err(|mut e| {
+            if self.stopped {
+                e.why = Why::Slow;
+            }
             // Any other error is the connection's, and the server never said how far it got.
             if code(&e.message).is_none() {
                 self.lease.broken();
@@ -555,7 +579,7 @@ impl SqlDriver for Conn {
     }
     fn inspect(&mut self, sql: &str) -> Result<Vec<SqlRow>, String> {
         let f = self.c.inspect.clone();
-        Ok(self.call(1, &f, Value::text(sql))?.pop().unwrap_or_default().rows)
+        Ok(answers(Some(&self.call(1, &f, Value::text(sql))?)).pop().unwrap_or_default().rows)
     }
 }
 
@@ -641,7 +665,7 @@ mod tests {
 
     #[test]
     fn failures_are_told_by_their_code() {
-        let why = |m: &str| failed(m.to_string()).why;
+        let why = |m: &str| failed(m.to_string(), None).why;
         assert_eq!(why("ERROR 40001: could not serialize access due to concurrent update"), Why::Conflict);
         // The severity comes in the server's language.
         assert_eq!(why("FEHLER 40P01: Verklemmung entdeckt"), Why::Conflict);
