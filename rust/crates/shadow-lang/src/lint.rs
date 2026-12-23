@@ -205,8 +205,16 @@ pub struct LintEnv<'a> {
     pub never: &'a [(usize, usize)],
     /// How the code being linted names types and tables, to print effects as it writes them.
     pub names: &'a dyn Names,
-    /// What the library that asks a database for some of a table's rows is pinned as, if it is.
-    pub queries: Option<&'a str>,
+    /// The library that asks a database for some of a table's rows, if it is pinned.
+    pub queries: Option<&'a Queries>,
+}
+
+/// The library that asks a database for some of a table's rows, as it is pinned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Queries {
+    pub alias: String,
+    /// Whether it has `exists`, which its first version has not.
+    pub exists: bool,
 }
 
 fn tick(s: &str) -> String {
@@ -596,7 +604,7 @@ impl Linter<'_> {
     /// Every row of a table is read (at `rows`) for what the function `used` takes of them, or,
     /// where they are `filtered` first, of those that are left.
     fn whole_table(&mut self, rows: &Expr, used: &str, filtered: bool) {
-        let (Some(db), Some(table)) = (self.env.queries, self.all_rows(rows)) else { return };
+        let (Some(Queries { alias: db, exists }), Some(table)) = (self.env.queries, self.all_rows(rows)) else { return };
         if self.is_test || !self.whole.insert(rows) {
             return;
         }
@@ -605,14 +613,16 @@ impl Linter<'_> {
             format!("Table.count({table})")
         } else {
             let some = if filtered || !(one || used == "List.take") { format!(" |> {db}.where(..)") } else { String::new() };
-            let end = match used {
-                "List.length" | "List.isEmpty" | "List.all" | "List.any" | "List.count" => format!("{db}.count"),
-                "List.find" | "List.findIndex" => format!("{db}.first"),
-                "List.first" | "List.get" | "List.last" => format!("{db}.orderBy(..) |> {db}.first"),
-                "List.take" => format!("{db}.orderBy(..) |> {db}.limit(..) |> {db}.all"),
-                _ => format!("{db}.all"),
-            };
-            format!("{db}.from({table}){some} |> {end}")
+            let rows = format!("{db}.from({table}){some}");
+            match used {
+                "List.any" if *exists => format!("{rows} |> {db}.exists"),
+                "List.isEmpty" if *exists => format!("!{db}.exists({rows})"),
+                "List.length" | "List.isEmpty" | "List.all" | "List.any" | "List.count" => format!("{rows} |> {db}.count"),
+                "List.find" | "List.findIndex" => format!("{rows} |> {db}.first"),
+                "List.first" | "List.get" | "List.last" => format!("{rows} |> {db}.orderBy(..) |> {db}.first"),
+                "List.take" => format!("{rows} |> {db}.orderBy(..) |> {db}.limit(..) |> {db}.all"),
+                _ => format!("{rows} |> {db}.all"),
+            }
         };
         let why = if count && !filtered { "only to count them" } else { "and uses only some" };
         let f = Finding::new(

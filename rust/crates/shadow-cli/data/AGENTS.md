@@ -28,6 +28,7 @@ type Task = { id: Int, list: Text, title: Text, note: Option<Text>, status: Stat
 
 table users: Table<Text, User>
 table sessions: Table<Text, Text>
+#[db.index(.list) |> db.then(.at)]       // an index, for the tasks of one list by time
 table tasks: Table<Int, Task>            // keys are Int or Text
 table counters: Table<Text, Int>
 
@@ -86,7 +87,7 @@ fn tasks.create(u: User, at: Path<InList>, body: Body<NewTask>): Result<Response
 fn tasks.list(_u: User, at: Path<InList>, page: Query<Page>): List<Task> / {Db} {
   db.from(tasks)
     |> db.where(db.eq(.list, at.value.list))
-    |> db.where(db.contains(.title, Option.withDefault(page.value.q, "")))
+    |> db.where(db.containsIgnoreCase(.title, Option.withDefault(page.value.q, "")))
     |> db.orderBy(db.desc(.at))
     |> db.limit(Int.clamp(Option.withDefault(page.value.limit, 50), 1, 100))
     |> db.all
@@ -181,7 +182,8 @@ fn board.page(u: User, at: Path<InList>): Response / {Db, Clock, Events} {
 
 - **Handlers** return a `Response`, a `Result<_, HttpError>`, an `Option` (`None` is a 404), `Html`, or any other value (200 with JSON: a record is an object with exactly its fields, `None` is `null`, `Open` is `"Open"`). `Body<T>`, `Query<T>`, `Path<T>` and `FormBody<T>` answer 400 and name the field when a request doesn't fit `T`; the record is in `.value`. Take `req: Request` for anything else.
 - **Effects** come after `/`: every effect a function performs, those of the functions it calls included. An environment has to grant them: `shadow promote` names the ones that are missing, and how to ask for them.
-- **Tables**: `Table.get` finds a row by its key. To find rows by anything else, write a query (`db.from`), which loads only those. `Table.rows` loads the whole table. `db.contains` minds capital letters; for a search that doesn't, filter what the query gives with `Text.containsIgnoreCase`.
+- **Tables**: `Table.get` finds a row by its key. To find rows by anything else, write a query (`db.from`), which loads only those. `Table.rows` loads the whole table. `db.with(rows, .customer, customers)` adds to each row the one that its field refers to: each has a `row` and an `other`, an `Option`.
+- **Rules of a table** stand above it, and the database keeps them. `#[db.unique(.email)]`: no two rows have the same. `#[db.references(.customer, customers)]`: the field is the key of a row that exists, and deleting that row is refused, or with `|> db.cascade` deletes these along. `#[db.index(.status)]`: queries by this field don't look at every row. A write that breaks a rule answers 409 and names the field, so don't look for a double yourself first. `db.attempt(fn() => Table.insert(..))` gives an `Err` instead, whose `fields` say which.
 - **Pages**: `Html.page(title, body)` is a whole page that doesn't react. Text in markup is always escaped. Pictures from other sites show only if the router names the site: `Router.images(router, ["https://images.example.com"])`. Server-sent events: `Response.events(["list.a"])`. WebSockets: `Response.socketWith(topics, onOpen, onMessage)`.
 
 ## Changing a stored type
@@ -228,7 +230,7 @@ There is no `return`, loop, `null`, `throw`, assignment, method call (`x.f()`), 
 - **Map** empty insert get? remove has size keys values toList(pairs: `.first`, `.second`) fromList update merge. **Set** empty insert remove has toList fromList union intersect difference
 - **Json** parse? encode from get? text? int? bool? list? object isNull. **Bytes** fromText toText? hex fromHex? base64 fromBase64? base64url size slice(b, from, to)
 - **Table** get? getMany(t, keys) put insert(only if new: Bool) delete update?(t, key, fn(Option<row>) => Option<row>) rows keys count atomic?
-- **db** (a query) from(table) where(q, condition) orderBy(q, order) limit offset (what it gives) all first? count rows(with their keys) page(q, size, after) (conditions) eq(.field, value) ne lt le gt ge isIn(.field, list) contains startsWith and or not (orders) asc(.field) desc
+- **db** (a query) from(table) where(q, condition) whereSome(q, .field, option: every row if `None`) orderBy(q, order) limit offset (what it gives) all first? count exists rows(with their keys) page(q, size, after) (conditions) eq(.field, value) ne lt le gt ge isIn(.field, list) contains containsIgnoreCase startsWith and or not (orders) asc(.field) desc (for a list of rows) with(rows, .field, table) (rules) unique(.field) index(.field) then(rule, .field) references(.field, table) mayReference(an `Option` field) cascade clear (writes) attempt(f)
 - **Request** header? cookie? bearer? query? json? body(Text; at most 1 MiB without `Router.limit(router, Limits { body: 10000000 })`) bodyBytes files file? fileBytes form? method path. **Response** json(status, value) text html(status, page) bytes(status, contentType, bytes) noContent redirect withHeader withCookieFor expireCookie events status body
 - **HttpError** new(status, message) badRequest unauthorized forbidden notFound conflict
 - **Clock.now()** (milliseconds) **Random.bytes(n)** **Date** of? parse? iso addDays addMonths weekday **Time** iso parseIso? **Crypto** sha256(bytes: a Crypto.Digest, for Crypto.Digest.hex) hmacSha256(key, message: Bytes, for Bytes.hex) equal **Password** hash verify **Validate** required maxLength email range all **Url** encode decode? parse?

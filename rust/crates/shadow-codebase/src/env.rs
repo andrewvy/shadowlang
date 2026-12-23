@@ -7,6 +7,7 @@ use shadow_core::ast::{Def, Expr, ExprKind, Param, TermDef, Type, TypeDef, plain
 use shadow_core::error::{Pos, Span};
 use shadow_core::short_hash;
 use shadow_lang::core::{function_names, is_builtin_typedef, library_table, map_expr, plain_encode, table_of, typedef_key, written_builtin};
+use shadow_lang::lint::Queries;
 use shadow_lang::print::{Names, print_sig, print_type};
 use shadow_lang::resolve::NameCtx;
 use shadow_lang::typecheck::{Named, TResult, TypeEnv, dictionary};
@@ -467,8 +468,7 @@ pub struct EnvBase {
     tables: Arc<TableNames>,
     sealed: Arc<HashMap<String, String>>,
     impls: Arc<Vec<(String, String)>>,
-    /// What the library that writes queries is pinned as.
-    queries: Option<String>,
+    queries: Option<Queries>,
 }
 
 /// The library that asks a database for some of a table's rows.
@@ -476,15 +476,17 @@ const QUERIES: &str = "shadowlang/db";
 
 impl EnvBase {
     pub fn new(cb: &Codebase, ns: &NsMap) -> EnvBase {
-        let is_queries = |h: &String| matches!(cb.try_def(h).as_deref(), Some(Def::Lib(l)) if l.name == QUERIES);
-        let queries = ns.iter().find(|(n, h)| !n.contains('.') && cb.is_lib_hash(h) && is_queries(h)).map(|(n, _)| n.clone());
+        let queries = ns.iter().filter(|(n, h)| !n.contains('.') && cb.is_lib_hash(h)).find_map(|(n, h)| match cb.try_def(h).as_deref() {
+            Some(Def::Lib(l)) if l.name == QUERIES => Some(Queries { alias: n.clone(), exists: l.exports.contains_key("exists") }),
+            _ => None,
+        });
         let impls = ns.iter().filter(|(_, h)| cb.kind_of(h) == Some(crate::Kind::Impl)).map(|(n, h)| (n.clone(), h.clone())).collect();
         let NsNames { rev, tables, .. } = NsNames::new(cb, ns, &[]);
         EnvBase { rev, tables, sealed: Arc::new(cb.sealed_types(ns)), impls: Arc::new(impls), queries }
     }
 
-    pub(crate) fn queries(&self) -> Option<&str> {
-        self.queries.as_deref()
+    pub(crate) fn queries(&self) -> Option<&Queries> {
+        self.queries.as_ref()
     }
 
     /// The namespace's trait impls (name, hash), in namespace order.
