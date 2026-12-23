@@ -259,7 +259,7 @@ async fn a_revision_shows_what_is_new_since_the_one_before_and_what_was_seen_sta
     open(&mut cb).await;
     let first = outline(&mut cb, None, 100).await;
     edit(&mut cb, "next", "fn count(): Int { 4 }\ntest totalIsTen { total() == 25 }", "Even more").await;
-    requests::revise(&mut cb, 1, "human:ada").await.unwrap();
+    requests::revise(&mut cb, 1, "human:ada", None).await.unwrap();
     let now = outline(&mut cb, None, 100).await;
     assert_eq!(names(&now), ["price", "count", "total", "totalIsTen"]);
     // `total` has another hash by now (it calls count), and still reads the same.

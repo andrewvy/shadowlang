@@ -505,7 +505,7 @@ pub(crate) async fn handle(
                 }
                 "reject" => json!(requests::reject(cb.store.as_ref(), n, said()?).await?),
                 "looks-good" => json!(requests::looks_good(cb.store.as_ref(), n, &who).await?),
-                "revise" => json!(requests::revise(cb, n, &who).await?),
+                "revise" => json!(requests::revise(cb, n, &who, Some(&responsible)).await?),
                 "close" => json!(requests::close(cb.store.as_ref(), n, &who).await?),
                 "reopen" => json!(requests::reopen(cb.store.as_ref(), n, said()?).await?),
                 "merge" => {

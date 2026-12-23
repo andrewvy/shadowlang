@@ -2283,7 +2283,7 @@ async fn request_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             let cb = &mut ws.envs.cb;
             let r = match verb {
                 "looks-good" => requests::looks_good(cb.store.as_ref(), n, &who).await?,
-                "revise" => requests::revise(cb, n, &who).await?,
+                "revise" => requests::revise(cb, n, &who, None).await?,
                 _ => requests::close(cb.store.as_ref(), n, &who).await?,
             };
             out(json, &line(&r), to_v(&r));

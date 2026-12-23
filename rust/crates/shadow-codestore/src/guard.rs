@@ -433,18 +433,37 @@ impl GuardedStore {
         Ok(())
     }
 
-    /// A new merge request and a comment carry the person the Hub says wrote them, whatever the
-    /// client put there (a merge request keeps the person who opened it: `check` refuses an update
-    /// that changes it).
-    fn stamped(&self, key: &str, body: String, r#as: Option<&str>, create: bool) -> R<String> {
-        let Some(who) = r#as else { return Ok(body) };
-        if !create || (requests::number_of_key(key).is_none() && comments::place(key).is_none()) {
+    /// A new merge request, each new revision of one and a comment carry the person the Hub says
+    /// wrote them, whatever the client put there. What is there keeps the person it has: `check`
+    /// refuses an update that changes who opened a request, and its revisions get theirs back here,
+    /// as an older client leaves them out.
+    fn stamped(&self, key: &str, body: String, r#as: Option<&str>, cur: Option<&StoredObject>) -> R<String> {
+        let request = requests::number_of_key(key).is_some();
+        if !request && (cur.is_some() || comments::place(key).is_none()) {
             return Ok(body);
         }
+        fn set(of: &mut Value, who: Option<&Value>) {
+            if let Value::Object(m) = of {
+                m.shift_remove("responsible");
+                m.extend(who.map(|who| ("responsible".to_string(), who.clone())));
+            }
+        }
         let mut v: Value = serde_json::from_str(&body).map_err(|_| guard(format!("{key}: body is not JSON")))?;
-        if let Value::Object(m) = &mut v {
-            m.shift_remove("responsible");
-            m.insert("responsible".into(), json!(who));
+        let who = r#as.map(|who| json!(who));
+        let Some(cur) = cur else {
+            if who.is_some() {
+                set(&mut v, who.as_ref());
+            }
+            return Ok(v.to_string());
+        };
+        let old: Value = serde_json::from_str(&cur.body).map_err(|_| guard(format!("{key}: the request there is unreadable")))?;
+        let there = old["revisions"].as_array().map_or(&[][..], Vec::as_slice);
+        for (i, r) in v["revisions"].as_array_mut().into_iter().flatten().enumerate() {
+            match there.get(i) {
+                Some(old) => set(r, old.get("responsible")),
+                None if who.is_some() => set(r, who.as_ref()),
+                None => {}
+            }
         }
         Ok(v.to_string())
     }
@@ -465,7 +484,7 @@ impl GuardedStore {
     /// `as`: on a Hub, the person answerable for the caller making this write.
     pub async fn put_if_absent_as(&self, key: &str, body: &str, r#as: Option<&str>) -> R<bool> {
         self.check(key, body, None, true, r#as).await?;
-        let mut body = self.stamped(key, body.to_string(), r#as, true)?;
+        let mut body = self.stamped(key, body.to_string(), r#as, None)?;
         if key.starts_with("refs/env/") {
             body = self.hub_signed(&body)?;
         }
@@ -522,7 +541,7 @@ impl GuardedStore {
             self.check_read(env, &c.body, known)?;
         }
         self.check(key, body, cur.as_ref(), etag.is_none(), r#as).await?;
-        let mut body = self.stamped(key, body.to_string(), r#as, etag.is_none())?;
+        let mut body = self.stamped(key, body.to_string(), r#as, cur.as_ref())?;
         if env.is_some() {
             body = self.hub_signed(&body)?;
         }
@@ -1175,8 +1194,12 @@ fn check_request(key: &str, value: &Value, cur: Option<&StoredObject>, create_on
         && r.source == old.source
         && r.target == old.target
         && r.created == old.created;
-    // An older client leaves the patch out when it writes a record back.
-    let kept = |r: &Revision, old: &Revision| r == old || *r == Revision { patch: None, ..old.clone() };
+    // An older client leaves the patch out when it writes a record back, and who answers for the
+    // revision, which `stamped` puts back.
+    let kept = |r: &Revision, old: &Revision| {
+        let r = Revision { responsible: old.responsible.clone(), ..r.clone() };
+        r == *old || r == Revision { patch: None, ..old.clone() }
+    };
     if !same || r.revisions.len() < old.revisions.len() || !r.revisions.iter().zip(&old.revisions).all(|(r, old)| kept(r, old)) {
         return Err(guard(format!("request #{n}: who opened it, its branches and its revisions don't change")));
     }
