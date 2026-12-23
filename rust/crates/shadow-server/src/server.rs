@@ -34,7 +34,7 @@ use shadow_codebase::Codebase;
 use shadow_core::ast::{Def, ExprKind, Type};
 use shadow_core::hash::short_hash;
 use shadow_core::nested;
-use shadow_db::{Database, SqlTables};
+use shadow_db::{Database, SqlTables, told};
 use shadow_deploy::env::Environments;
 use shadow_deploy::gc::FileParts;
 use shadow_deploy::records::EnvRecord;
@@ -188,7 +188,7 @@ pub(crate) struct State {
     pub(crate) log: Log,
     pub(crate) held: watch::Sender<Option<Held>>,
     pub(crate) check: Mutex<Option<(Instant, ReadFut)>>,
-    pub(crate) pushed: Mutex<Option<ReadFut>>,
+    pub(crate) pushed: Mutex<Option<Shared<BoxFuture<'static, ()>>>>,
     pub(crate) open: AtomicUsize,
     pub(crate) max_streams: usize,
     pub(crate) stop: watch::Sender<bool>,
@@ -197,8 +197,12 @@ pub(crate) struct State {
     pub(crate) tables: Option<Arc<SqlTables>>,
     /// Held while tables go to another version's shapes, until that version serves.
     migrating: tokio::sync::Mutex<()>,
-    /// The last version whose tables failed to migrate: its record's etag, when, and why.
-    pub(crate) migration_failed: Mutex<Option<(String, Instant, String)>>,
+    /// Where that is done, away from requests: a database in a file keeps the thread that waits for
+    /// it. The connections that are opened there live as long as this does.
+    aside: OnceLock<Arc<Pool>>,
+    /// Whether that takes long.
+    slow: watch::Sender<bool>,
+    pub(crate) migration_failed: Mutex<Option<MigrationFailed>>,
     /// The etag of the newest record, while this server is too old for what that asks of it.
     too_old: Mutex<Option<String>>,
     pub(crate) always_secure_cookies: bool,
@@ -223,8 +227,24 @@ pub(crate) struct State {
     pub(crate) listens: OnceLock<SocketAddr>,
 }
 
-/// How long a version whose tables failed to migrate waits before the next try (at once when the pointer moves again).
-const MIGRATION_RETRY: Duration = Duration::from_secs(30);
+/// A version whose tables could not be made what it needs.
+pub(crate) struct MigrationFailed {
+    /// Its record.
+    etag: String,
+    /// When to try once more. With a new record that is at once.
+    again: Instant,
+    /// Why, as this server's log says it, and for others.
+    message: String,
+    told: Option<String>,
+}
+
+/// How long a server waits at least before it tries once more to make a version's tables.
+const MIGRATION_RETRY: Duration = Duration::from_secs(10);
+/// The same as a part of what the last try took: a try can keep requests from writing.
+const MIGRATION_REST: u32 = 20;
+/// How long making a version's tables takes before the store is told that a server is at it, and
+/// requests go on with the version before.
+const MIGRATION_LONG: Duration = Duration::from_secs(1);
 
 fn same_version(a: &EnvRecord, b: &EnvRecord) -> bool {
     a.ns == b.ns && a.entries.iter().eq(b.entries.iter())
@@ -307,11 +327,16 @@ impl State {
             None
         } else if self.too_old.lock().unwrap().as_ref() == Some(&newest) {
             Some("update")
-        } else if self.migration_failed.lock().unwrap().as_ref().is_some_and(|(etag, ..)| *etag == newest) {
+        } else if self.migration_failed.lock().unwrap().as_ref().is_some_and(|f| f.etag == newest) {
             Some("tables")
         } else {
             self.secrets_failed.lock().unwrap().as_ref().map(|_| "secrets")
         }
+    }
+
+    /// The same in words, if there is more to say about it.
+    pub(crate) fn why(&self) -> Option<String> {
+        self.migration_failed.lock().unwrap().as_ref().filter(|_| self.stays() == Some("tables"))?.told.clone()
     }
 
     /// The number of the newest record that it has read.
@@ -352,29 +377,37 @@ impl State {
 
     /// Migrate on swap: bring the SQL tables to the version's shapes before any request
     /// runs on it. If that fails, nothing changed in the database and the server keeps
-    /// the version it serves (retrying every 30 s, or at once when the pointer moves again).
+    /// the version it serves, until it tries again or the pointer moves.
     async fn prepare_tables(&self, etag: &str, rec: &EnvRecord) -> bool {
         let (Some(tables), Some(ns)) = (self.tables.clone(), rec.ns.clone()) else { return true };
-        if let Some((e, at, _)) = &*self.migration_failed.lock().unwrap()
-            && e == etag
-            && at.elapsed() < MIGRATION_RETRY
-        {
+        if self.migration_failed.lock().unwrap().as_ref().is_some_and(|f| f.etag == etag && Instant::now() < f.again) {
             return false;
         }
-        let entries = rec.entries.clone();
-        let ns2 = ns.clone();
-        let (before, after) = (rec.history.clone(), rec.rolled_back.clone());
-        let r = self.pool.run(move || tables.prepare(&entries, &ns2, &before, &after)).await;
-        let r = match r {
-            Ok(Ok(steps)) => Ok(steps),
-            Ok(Err(e)) => Err(e.message()),
-            Err(e) => Err(e),
+        let on = self.current().and_then(|h| h.rec.ns.clone()).map(|n| short_hash(&n));
+        let t0 = Instant::now();
+        let (entries, before, after) = (rec.entries.clone(), rec.history.clone(), rec.rolled_back.clone());
+        let (at, to) = (tables.clone(), ns.clone());
+        let aside = self.aside.get_or_init(|| Pool::new(1));
+        let mut work = std::pin::pin!(aside.run(move || at.prepare(&entries, &to, &before, &after).map_err(|e| (e.message(), told(&e)))));
+        let r = match tokio::time::timeout(MIGRATION_LONG, &mut work).await {
+            Ok(r) => r,
+            Err(_) => {
+                let until = on.as_ref().map(|on| format!(", and the server stays on {on} until then")).unwrap_or_default();
+                (self.log)(&format!("{}: making the tables ready for {} takes a while{until}", self.env, short_hash(&ns)));
+                self.slow.send_replace(true);
+                let to = ns.clone();
+                let _ = self.pool.run(move || tables.takes_long(&to)).await;
+                let r = work.await;
+                self.slow.send_replace(false);
+                r
+            }
         };
-        match r {
+        match r.unwrap_or_else(|e| Err((e, None))) {
             Ok(steps) => {
                 for s in steps.iter().filter(|s| s.action != "kept") {
                     if let Some(says) = &s.says {
-                        (self.log)(&format!("{}: table {}: {says}", self.env, s.table));
+                        let because = s.because.as_ref().map(|e| format!(" ({e})")).unwrap_or_default();
+                        (self.log)(&format!("{}: table {}: {says}{because}", self.env, s.table));
                         continue;
                     }
                     let rows = s.rows.map(|n| {
@@ -397,17 +430,18 @@ impl State {
                 *self.migration_failed.lock().unwrap() = None;
                 true
             }
-            Err(message) => {
+            Err((message, told)) => {
                 let mut f = self.migration_failed.lock().unwrap();
-                if f.as_ref().is_none_or(|(e, _, _)| e != etag) {
-                    let on = self.current().and_then(|h| h.rec.ns.clone()).map(|n| short_hash(&n)).unwrap_or_else(|| "nothing".into());
+                if f.as_ref().is_none_or(|f| f.etag != etag || f.message != message) {
                     (self.log)(&format!(
-                        "{}: not serving {}: migrating its tables failed, so nothing changed and the server stays on {on}: {message}",
+                        "{}: not serving {}: migrating its tables failed, so nothing changed and the server stays on {}: {message}",
                         self.env,
-                        short_hash(&ns)
+                        short_hash(&ns),
+                        on.as_deref().unwrap_or("nothing")
                     ));
                 }
-                *f = Some((etag.to_string(), Instant::now(), message));
+                let again = Instant::now() + MIGRATION_RETRY.max(t0.elapsed() * MIGRATION_REST);
+                *f = Some(MigrationFailed { etag: etag.into(), again, message, told });
                 false
             }
         }
@@ -434,7 +468,9 @@ impl State {
             return Ok(cur);
         }
         let _one;
-        if cur.as_ref().is_none_or(|h| !same_version(&h.rec, &rec)) {
+        // It can be the version served, after one whose tables could not be made.
+        let failed = self.migration_failed.lock().unwrap().is_some();
+        if failed || cur.as_ref().is_none_or(|h| !same_version(&h.rec, &rec)) {
             if let Err(e) = self.warm(&rec).await {
                 return self.too_old(&etag, &e);
             }
@@ -522,14 +558,22 @@ impl State {
         self.read_pointer()
     }
 
-    /// The pointer has just moved: requests that arrive while it is read again wait for it.
+    /// The pointer has just moved: requests that arrive while it is read again wait for it, but not
+    /// for tables that take long to change.
     fn push(self: &Arc<Self>) -> ReadFut {
         let p = self.pointer_since(Instant::now());
-        *self.pushed.lock().unwrap() = Some(p.clone());
+        let (read, mut slow) = (p.clone(), self.slow.subscribe());
+        let done = async move {
+            tokio::select! {
+                _ = read => {}
+                _ = slow.wait_for(|slow| *slow) => {}
+            }
+        };
+        let done = done.boxed().shared();
+        *self.pushed.lock().unwrap() = Some(done.clone());
         let me = Arc::downgrade(self);
-        let done = p.clone();
         self.rt.spawn(async move {
-            let _ = done.clone().await;
+            done.clone().await;
             if let Some(me) = me.upgrade() {
                 let mut c = me.pushed.lock().unwrap();
                 if c.as_ref().is_some_and(|f| f.ptr_eq(&done)) {
@@ -1327,7 +1371,7 @@ impl State {
         let mut fresh: Option<ReadFut> = if method == "GET" || method == "HEAD" || upgrade { None } else { Some(self.pointer_since(arrived)) };
         let pushed = self.pushed.lock().unwrap().clone();
         if let Some(p) = pushed {
-            let _ = p.await;
+            p.await;
         }
         // Read the pointer again in the background, so the next request sees a promote that just landed.
         if self.check.lock().unwrap().is_none() {
@@ -2495,6 +2539,8 @@ pub async fn serve(cb: Codebase, mut envs: Environments, env: &str, mut opts: Se
             kept: opts.kept.clone(),
             tables,
             migrating: tokio::sync::Mutex::new(()),
+            aside: OnceLock::new(),
+            slow: watch::Sender::new(false),
             migration_failed: Mutex::new(None),
             too_old: Mutex::new(None),
             always_secure_cookies: opts.always_secure_cookies,

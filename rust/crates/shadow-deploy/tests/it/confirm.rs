@@ -185,6 +185,12 @@ async fn a_merge_request_says_which_of_its_code_is_not_confirmed() {
     let screen = requests::review_text(&v);
     let (top, _) = screen.split_once("\nChanges\n").expect(&screen);
     assert!(top.contains("NOT CONFIRMED: these may do something else than this review says\n  ! `wipe` does not check: "), "{screen}");
+    // An outline says it too. Its parts, which come later and one by one, don't look at all of the
+    // code again.
+    let (v, _) = requests::outline(cb, Some(&trust), r.n, None, 0).await.unwrap();
+    assert_eq!(v.unconfirmed.len(), 1);
+    let (v, _) = requests::compared(cb, Some(&trust), r.n, None).await.unwrap();
+    assert!(v.approval.is_some() && v.unconfirmed.is_empty());
     // Where nobody has to approve it, nobody waits for this either.
     assert!(requests::view(cb, None, r.n).await.unwrap().unconfirmed.is_empty());
 }

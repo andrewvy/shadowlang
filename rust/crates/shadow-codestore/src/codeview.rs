@@ -725,6 +725,7 @@ fn mark_code(ns: &NsMap, v: &Value) -> Option<Vec<Vec<Piece>>> {
 /// What the names in a definition's code are, but for its own: a function's head, the source of a
 /// type or a table, and the start of its doc.
 async fn about(envs: &mut Environments, ns: &NsMap, map: &DocMap, own: &str, code: &[Vec<Piece>]) -> Vec<Value> {
+    let _ = docview::use_toolchain_docs(&mut envs.cb).await;
     let named = code.iter().flatten().filter(|p| matches!(p.c, Some(Mark::Name | Mark::Builtin)) && p.t != own);
     let names: Vec<&str> = named.map(|p| p.t.as_str()).collect::<IndexSet<_>>().into_iter().take(MAX_ABOUT).collect();
     let docs = envs.cb.docs_of(ns, map, names.iter().filter(|n| ns.contains_key(**n)).map(|n| n.to_string()).collect()).await;

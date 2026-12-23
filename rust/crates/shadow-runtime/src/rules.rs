@@ -19,6 +19,7 @@ use crate::cells::Cell;
 use crate::eval::{Defs, Error, Runtime, rt_error, rt_error_with};
 use crate::plan::{Col, cell, column};
 use crate::value::{Value, plain_json};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value as J, json};
 use shadow_core::ast::{Def, TableDef};
 use std::sync::Arc;
@@ -37,7 +38,8 @@ pub struct Rule {
     pub cols: Vec<Col>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Is {
     Unique,
     Index,

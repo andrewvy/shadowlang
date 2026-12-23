@@ -4,7 +4,7 @@
 use crate::eval::Defs;
 use crate::grown::{Rename, Renamed, grown_edges, renamed, renames_missing};
 use crate::handlers::FrozenDefs;
-use crate::rules::rules_of;
+use crate::rules::{Is, Rule, rules_of};
 use crate::tables::{Edge, find_path, row_tag, table_edges_in};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
@@ -14,7 +14,7 @@ use shadow_core::error::ShadowError;
 use shadow_core::short_hash;
 use shadow_lang::core::sql_name;
 use shadow_store::ObjectStore;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 type Result<T> = std::result::Result<T, Box<ShadowError>>;
@@ -57,6 +57,20 @@ pub struct TableEvidence {
     /// new version finds the rows it held then.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub back: Option<bool>,
+    /// The rules that the new version has for it and the one served now doesn't, and the other way
+    /// round.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<RuleChange>,
+}
+
+/// A rule that a table gets with a change of version, or loses.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct RuleChange {
+    pub rule: Is,
+    /// The fields it is on, as code writes them.
+    pub fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gone: bool,
 }
 
 /// What a change of version means for an environment's tables.
@@ -77,9 +91,12 @@ fn fields(cb: &Codebase, row: &Type) -> Vec<String> {
     }
 }
 
-/// Tables reachable from these entry points, by name (sorted), each with every definition found.
-pub async fn tables_in(cb: &mut Codebase, entries: &[String]) -> Result<BTreeMap<String, Vec<(String, Arc<TableDef>)>>> {
-    let mut out: BTreeMap<String, Vec<(String, Arc<TableDef>)>> = BTreeMap::new();
+/// Tables by name (sorted), each with every definition found.
+type Tables = BTreeMap<String, Vec<(String, Arc<TableDef>)>>;
+
+/// The tables reachable from these entry points.
+pub async fn tables_in(cb: &mut Codebase, entries: &[String]) -> Result<Tables> {
+    let mut out = Tables::new();
     for h in cb.closure(entries).await? {
         let d = cb.def(&h);
         let Def::Table(t) = &*d else { continue };
@@ -108,15 +125,30 @@ async fn grown_in(cb: &mut Codebase, edges: &[Edge], from: &Type, to: &Type) -> 
     Ok(grown_edges(&|h| cb.try_def(h), from, to).into_iter().flatten().collect())
 }
 
-/// What is wrong with the rules of `tables`, whose code is loaded.
-async fn unknown_rules(cb: &Codebase, tables: &BTreeMap<String, Vec<(String, Arc<TableDef>)>>) -> Result<Vec<String>> {
-    let with_rules: Vec<String> = tables.values().flatten().filter(|(_, t)| !t.rules.is_empty()).map(|(h, _)| h.clone()).collect();
+/// The rules of every table in these, by its definition, or what is wrong with them. The code of the
+/// tables is loaded.
+async fn rules_in(cb: &Codebase, all: [&Tables; 2]) -> Result<HashMap<String, std::result::Result<Vec<Rule>, String>>> {
+    let with_rules: Vec<String> = all.iter().flat_map(|t| t.values().flatten()).filter(|(_, t)| !t.rules.is_empty()).map(|(h, _)| h.clone()).collect();
     if with_rules.is_empty() {
-        return Ok(vec![]);
+        return Ok(HashMap::new());
     }
     let defs: Arc<dyn Defs> = FrozenDefs::of(cb);
-    let wrong = move || with_rules.iter().filter_map(|h| rules_of(&defs, h).err()).map(|e| e.message()).collect();
-    tokio::task::spawn_blocking(wrong).await.map_err(|e| Box::new(ShadowError::simple("internal", e.to_string())))
+    let read = move || with_rules.into_iter().map(|h| (h.clone(), rules_of(&defs, &h).map_err(|e| e.message()))).collect();
+    tokio::task::spawn_blocking(read).await.map_err(|e| Box::new(ShadowError::simple("internal", e.to_string())))
+}
+
+/// No rules for a table without any, and for one with some that this version can't read.
+fn known<E>(rules: Option<&std::result::Result<Vec<Rule>, E>>) -> &[Rule] {
+    rules.and_then(|r| r.as_ref().ok()).map_or(&[], Vec::as_slice)
+}
+
+fn rule_changes(has: &[Rule], had: &[Rule]) -> Vec<RuleChange> {
+    // The same fields can have other types: that is a change of the row.
+    let only = |a: &[Rule], b: &[Rule], gone: bool| {
+        let new = a.iter().filter(|r| !b.iter().any(|x| x.is == r.is && x.fields() == r.fields()));
+        new.map(|r| RuleChange { rule: r.is, fields: r.fields(), gone }).collect::<Vec<_>>()
+    };
+    [only(has, had, false), only(had, has, true)].concat()
 }
 
 /// The tables whose rows have another shape in the new version, and whether that is one way: the
@@ -168,13 +200,42 @@ pub struct Moved {
     pub restored: usize,
 }
 
+/// What else a server did to a table for a version, such as an index that it made.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Did {
+    pub table: String,
+    pub what: String,
+}
+
+/// A version whose tables a server could not make: it goes on with the one before.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Failed {
+    pub version: String,
+    /// In names and counts, never with what is in a row: this can be kept where the code is. None:
+    /// only the server's log says it.
+    pub why: Option<String>,
+    pub at: String,
+}
+
 pub struct SqlState {
     pub engine: String,
     pub tables: BTreeMap<String, SqlTable>,
     pub edges: BTreeMap<String, Vec<Edge>>,
-    /// The version (its namespace) whose tables were migrated last, and what that did.
+    /// The version (its namespace) that the tables are at, and what bringing them there did.
     pub version: Option<String>,
     pub moved: Vec<Moved>,
+    pub did: Vec<Did>,
+    /// The version that a server tried since, and could not bring them to.
+    pub failed: Option<Failed>,
+    /// The version that a server is bringing them to, if that takes more than a moment.
+    pub going: Option<String>,
+    /// When a server said all this.
+    pub at: String,
+}
+
+/// A part of the state. Without it, or with one from another build, there is nothing.
+fn read<T: serde::de::DeserializeOwned + Default>(state: &Json, part: &str) -> T {
+    state.get(part).and_then(|v| T::deserialize(v).ok()).unwrap_or_default()
 }
 
 pub async fn read_sql_state(store: &dyn ObjectStore, env: &str) -> Result<Option<SqlState>> {
@@ -182,9 +243,18 @@ pub async fn read_sql_state(store: &dyn ObjectStore, env: &str) -> Result<Option
     let Ok(j) = serde_json::from_str::<Json>(&o.body) else { return Ok(None) };
     let Some(tables) = j.get("tables").filter(|t| !t.is_null() && t.as_bool() != Some(false)) else { return Ok(None) };
     let s = |v: Option<&Json>| v.and_then(Json::as_str).unwrap_or("").to_string();
-    let moved = j.get("moved").and_then(|m| serde_json::from_value(m.clone()).ok()).unwrap_or_default();
-    let version = j.get("version").and_then(Json::as_str).map(str::to_string);
-    let mut out = SqlState { engine: s(j.get("engine")), tables: BTreeMap::new(), edges: BTreeMap::new(), version, moved };
+    let text = |k: &str| j.get(k).and_then(Json::as_str).map(str::to_string);
+    let mut out = SqlState {
+        engine: s(j.get("engine")),
+        tables: BTreeMap::new(),
+        edges: BTreeMap::new(),
+        version: text("version"),
+        moved: read(&j, "moved"),
+        did: read(&j, "did"),
+        failed: read(&j, "failed"),
+        going: text("going"),
+        at: s(j.get("at")),
+    };
     for (name, t) in tables.as_object().into_iter().flatten() {
         out.tables.insert(name.clone(), SqlTable { shape: s(t.get("shape")), key: s(t.get("key")) });
     }
@@ -250,8 +320,10 @@ pub async fn check_tables(
             ));
         }
     }
+    let rules = rules_in(cb, [&next, &old]).await?;
+    let rules_of = |t: Option<&(String, Arc<TableDef>)>| t.and_then(|(h, _)| rules.get(h));
     if kind == CheckKind::Promote {
-        blocked.extend(unknown_rules(cb, &next).await?);
+        blocked.extend(next.values().flatten().filter_map(|t| rules_of(Some(t))?.as_ref().err().cloned()));
     }
     for (made, list) in &next {
         // People know a table by what it is called, the database by the name it was made with.
@@ -309,6 +381,7 @@ pub async fn check_tables(
             drops: vec![],
             renamed: vec![],
             back: (was.is_none() && held(made)).then_some(true),
+            rules: rule_changes(known(rules_of(list.first())), known(rules_of(old.get(made).and_then(|l| l.first())))),
         };
         if let Some(w) = &was {
             let kept = fields(cb, &d.row);

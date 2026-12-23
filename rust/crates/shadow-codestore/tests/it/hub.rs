@@ -3,9 +3,11 @@
 //! goes backwards, so a raw write to the bucket can neither put unapproved code live nor
 //! replay an older record.
 
+use crate::hubkey::{ada, root};
 use serde_json::{Value, json};
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_codestore::coherent::{CoherentOptions, CoherentStore, LEASE_KEY};
+use shadow_codestore::guard::{GuardOptions, GuardedStore};
 use shadow_codestore::routed::{RoutedStore, bucket_env_for};
 use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions, RemoteEnvs};
@@ -217,6 +219,93 @@ async fn an_older_signed_record_put_back_is_a_replay() {
     let e = smsg(promote(&mut w, "prod", APP).await);
     assert!(e.contains("replayed record") || e.contains("changed outside"), "{e}");
     w.svc.close().await;
+}
+
+/// A bucket that answers the next read of a key late: with what was there when it was asked.
+#[derive(Default)]
+struct Late {
+    inner: MemoryStore,
+    key: Mutex<Option<String>>,
+    asked: tokio::sync::Notify,
+    answer: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Late {
+    async fn get(&self, k: &str) -> shadow_store::Result<Option<shadow_core::StoredObject>> {
+        let found = self.inner.get(k).await;
+        let late = self.key.lock().unwrap().take_if(|key| key == k).is_some();
+        if late {
+            self.asked.notify_one();
+            self.answer.notified().await;
+        }
+        found
+    }
+    async fn put_if_absent(&self, k: &str, b: &str) -> shadow_store::Result<bool> {
+        self.inner.put_if_absent(k, b).await
+    }
+    async fn put_if_match(&self, k: &str, b: &str, e: Option<&str>) -> shadow_store::Result<Option<String>> {
+        self.inner.put_if_match(k, b, e).await
+    }
+    async fn list(&self, p: &str) -> shadow_store::Result<Vec<String>> {
+        self.inner.list(p).await
+    }
+    async fn delete(&self, k: &str) -> shadow_store::Result<bool> {
+        self.inner.delete(k).await
+    }
+}
+
+/// What lands while the answer to a read is on its way does not make that answer a replay.
+#[tokio::test]
+async fn a_read_can_be_overtaken_by_a_write() {
+    let bucket = Arc::new(Late::default());
+    let hub = Some(Arc::new(load_hub_key(&tmp()).unwrap()));
+    let opts = GuardOptions { hub, allow_trust_init: true, allow_dev_root: true, ..Default::default() };
+    let store = Arc::new(GuardedStore::new(bucket.clone(), opts));
+    // Reads a key, and once the bucket has looked, has `write` done before it answers.
+    let overtaken = async |key: &str, write: std::pin::Pin<Box<dyn Future<Output = ()> + '_>>| {
+        *bucket.key.lock().unwrap() = Some(key.into());
+        let (read, key) = (store.clone(), key.to_string());
+        let read = tokio::spawn(async move { read.get(&key).await });
+        bucket.asked.notified().await;
+        write.await;
+        bucket.answer.notify_one();
+        read.await.unwrap()
+    };
+
+    let mut envs = envs_on(store.clone(), EnvOptions::default());
+    envs.cb.init().await.unwrap();
+    envs.cb.edit("main", &EditRequest { source: Some(APP.into()), author: "agent:a".into(), intent: "x".into(), ..Default::default() }).await.unwrap();
+    let was = envs.create("dev", Some(routes()), None, None, "agent:a").await.unwrap();
+    let ns = envs.cb.ns_hash_of("main").await.unwrap();
+    let promoted = async {
+        envs.promote("dev", &ns, "agent:a", PromoteOptions::default()).await.unwrap();
+    };
+    let got = overtaken("refs/env/dev", Box::pin(promoted)).await.unwrap().unwrap();
+    assert_eq!(serde_json::from_str::<EnvRecord>(&got.body).unwrap().seq, was.seq);
+    // The same when it is deleted, and made anew.
+    let anew = async {
+        assert!(store.delete("refs/env/dev").await.unwrap());
+        envs.create("dev", Some(routes()), None, None, "agent:a").await.unwrap();
+    };
+    assert!(overtaken("refs/env/dev", Box::pin(anew)).await.unwrap().is_some());
+    // The answer after that is of now, and an older one is a replay.
+    let old = got.body;
+    let cur = store.get("refs/env/dev").await.unwrap().unwrap();
+    let next = envs.promote("dev", &ns, "agent:a", PromoteOptions::default()).await.unwrap().record;
+    assert!(next.seq > serde_json::from_str::<EnvRecord>(&cur.body).unwrap().seq);
+    let etag = bucket.get("refs/env/dev").await.unwrap().unwrap().etag;
+    bucket.put_if_match("refs/env/dev", &old, Some(&etag)).await.unwrap();
+    assert!(msg(store.get("refs/env/dev").await).contains("replayed record"));
+
+    // An entry of the trust log that comes while somebody looks whether there is one.
+    let root = async {
+        assert!(store.put_if_absent("trust/000000", &root(&ada())).await.unwrap());
+    };
+    assert_eq!(overtaken("trust/000000", Box::pin(root)).await.unwrap(), None);
+    assert!(store.get("trust/000000").await.unwrap().is_some());
+    bucket.delete("trust/000000").await.unwrap();
+    assert!(msg(store.get("trust/000000").await).contains("rolled back outside the hub"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -21,6 +21,7 @@ pub mod review;
 pub mod secrets;
 pub mod sigs;
 pub mod sshsig;
+pub mod tables;
 pub mod timing;
 pub mod trust;
 pub mod util;

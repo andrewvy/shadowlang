@@ -37,19 +37,18 @@ use shadow_deploy::env::PromoteOptions;
 use shadow_deploy::keys::expand_home;
 use shadow_deploy::records::{EnvRecord, Evidence, adoption_of};
 use shadow_deploy::renew;
+use shadow_deploy::tables::{self, Done};
 use shadow_deploy::trust::AlgPolicy;
-use shadow_deploy::util::handle;
+use shadow_deploy::util::{handle, iso_now};
 use shadow_deploy::{Sign, SshKeygenSigner};
 use shadow_lang::core::table_library;
 use shadow_lang::diagnostics::{RenderOpts, close_matches, diagnostic_json, explain, explain_index, render_all, render_warnings};
 use shadow_lang::lint::{GROUPS, Level, LintConfig, check_lint_name};
-use shadow_runtime::tablecheck::{Moved, read_sql_state};
 use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Instant;
 use workspace::{
     DEV_ENV, R, Workspace, err, err_help, human_keys, human_signer, init_workspace, open_data_store, open_workspace, open_workspace_with, remember_trust_root,
     workspace_root, write_config,
@@ -168,6 +167,7 @@ Environments
   shadow forward <env> [--to <version>]     serve a version again that a rollback left (a promote: checks, approvals)
     (check, promote, rollback, forward: --notify <urls>; --data <bucket or folder> or SHADOW_DATA
     where the server keeps the environment's rows, so the table checks see them)
+    (what changes an environment waits for its servers: exit code 1 if one can't go along, and why)
   shadow serve [env] [--port 8080] [--host 0.0.0.0] [--data <bucket or folder>]   (or SHADOW_DATA: keep verified
     versions in the app's own store and keep serving while the Hub is down; health at /.well-known/shadow/health)
                [--keep <bucket or folder>]  (or SHADOW_KEEP) the same, keeping only the versions there: events
@@ -1301,6 +1301,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                 return Ok(if evidence.blocked.is_empty() { 0 } else { 1 });
             }
             let who = ws.identity.clone();
+            let since = iso_now();
             let promoted = match ws.envs.promote(&env, &ns_hash, &who, opts.clone()).await {
                 Err(e) if e.code == "pending" => {
                     let again = async |ws: &mut Workspace, _: &str| Ok(ws.envs.promote(&env, &ns_hash, &who, opts.clone()).await?.record);
@@ -1323,18 +1324,10 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                             eprintln!("warning: dropping queued {name} jobs failed: {}", e.text);
                         }
                     }
-                    let mut data = json!({ "record": to_v(&r.record), "evidence": to_v(&r.evidence), "evidenceHash": r.evidence_hash });
-                    let mut rows = String::new();
-                    if cmd == "forward" {
-                        let (text, moved) = tables_moved(ws, &r.evidence).await;
-                        (rows, data["moved"]) = (text, json!(moved));
-                    }
+                    let data = json!({ "record": to_v(&r.record), "evidence": to_v(&r.evidence), "evidenceHash": r.evidence_hash });
                     let evidence = if r.changed() { format!("{}\n", format_evidence(&r.evidence)) } else { String::new() };
-                    out(json, &format!("{evidence}{}{notified}{rows}", r.did()), data);
-                    if r.changed() {
-                        servers::after(ws, &r.record, servers::RUNS, json).await;
-                    }
-                    Ok(0)
+                    let done = Done { record: &r.record, got: r.changed().then_some(&r.evidence), since: &since };
+                    Ok(servers::tell(ws, json, &format!("{evidence}{}{notified}", r.did()), data, done, servers::RUNS).await)
                 }
                 Err(e) if e.code == "blocked" => {
                     let h = e.detail.get("evidence").and_then(Value::as_str).unwrap_or("").to_string();
@@ -1353,6 +1346,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
         }
         "rollback" => {
             let who = ws.identity.clone();
+            let since = iso_now();
             let back = match ws.envs.rollback(p(1), a.flag("to"), &who, None).await {
                 Err(e) if e.code == "pending" => {
                     let again = async |ws: &mut Workspace, _: &str| ws.envs.rollback(p(1), a.flag("to"), &who, None).await;
@@ -1366,20 +1360,10 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             match back {
                 Ok(r) => {
                     let notified = notify_servers(a.flag("notify")).await;
-                    let evidence: Option<Evidence> = match &r.evidence {
-                        Some(h) => ws.store.get(&format!("evidence/{h}")).await.ok().flatten().and_then(|o| nested::from_str(&o.body).ok()),
-                        None => None,
-                    };
-                    let (rows, moved) = match &evidence {
-                        Some(e) => tables_moved(ws, e).await,
-                        None => (String::new(), vec![]),
-                    };
-                    let mut data = to_v(&r);
-                    data["moved"] = json!(moved);
+                    let evidence = tables::evidence(&*ws.store, &r).await.unwrap_or_default();
                     let to = short_hash(r.ns.as_deref().unwrap_or(""));
-                    out(json, &format!("rolled back {} to {to}{notified}{rows}", p(1)), data);
-                    servers::after(ws, &r, servers::RUNS, json).await;
-                    Ok(0)
+                    let done = Done { record: &r, got: evidence.as_ref(), since: &since };
+                    Ok(servers::tell(ws, json, &format!("rolled back {} to {to}{notified}", p(1)), to_v(&r), done, servers::RUNS).await)
                 }
                 Err(e) => Err(e),
             }
@@ -1720,6 +1704,7 @@ async fn secret_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
     }
     let (rec, _) = ws.envs.get(&env).await?.ok_or_else(|| err("missing", format!("no environment {env}")))?;
     let who = ws.identity.clone();
+    let since = iso_now();
     let key_path = env_key_path(&ws.root, &env);
     adopt_env_key(ws, &rec);
     match sub {
@@ -1802,12 +1787,9 @@ async fn secret_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
                 Change::Done(r) => r,
                 Change::Waits(code) => return Ok(code),
             };
-            out(
-                json,
-                &format!("{env}: {version} secret {name} ({}), for {}", short_hash(&digest), allowed.join(", ")),
-                json!({ "env": env, "name": name, "hash": digest, "for": allowed, "seq": r.seq }),
-            );
-            servers::after(ws, &r, servers::HAS, json).await;
+            let text = format!("{env}: {version} secret {name} ({}), for {}", short_hash(&digest), allowed.join(", "));
+            let data = json!({ "env": env, "name": name, "hash": digest, "for": allowed, "seq": r.seq });
+            return Ok(servers::tell(ws, json, &text, data, Done { record: &r, got: None, since: &since }, servers::HAS).await);
         }
         "ls" => {
             let refs = sec::refs_of(&rec);
@@ -1845,8 +1827,10 @@ async fn secret_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
                 Change::Done(r) => r,
                 Change::Waits(code) => return Ok(code),
             };
-            out(json, &format!("{env}: removed secret {name}"), json!({ "env": env, "removed": name }));
-            servers::after(ws, &r, servers::HAS, json).await;
+            let data = json!({ "env": env, "removed": name });
+            return Ok(
+                servers::tell(ws, json, &format!("{env}: removed secret {name}"), data, Done { record: &r, got: None, since: &since }, servers::HAS).await
+            );
         }
         _ => return Err(err("usage", "shadow secret keygen|set|ls|rm <env> [name]")),
     }
@@ -1936,6 +1920,7 @@ fn secrets_to_set(env: &str, other: &str, extra: &Map<String, Value>) -> Vec<Str
 }
 
 async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
+    let since = iso_now();
     let sub = a.pos.get(1).map(String::as_str).unwrap_or("");
     let name = a.pos.get(2).cloned().unwrap_or_default();
     let mut routes = shadow_deploy::records::Entries::new();
@@ -2070,10 +2055,11 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
                 )
             };
             let done = if r.seq == cur.seq { format!("{name} is like that already") } else { format!("updated {name}") };
-            out(json, &format!("{done}: grants {{{}}}{tail}", r.config.grants.join(", ")), to_v(&r));
+            let text = format!("{done}: grants {{{}}}{tail}", r.config.grants.join(", "));
             if r.seq != cur.seq && staged.is_empty() {
-                servers::after(ws, &r, servers::HAS, json).await;
+                return Ok(servers::tell(ws, json, &text, to_v(&r), Done { record: &r, got: None, since: &since }, servers::HAS).await);
             }
+            out(json, &text, to_v(&r));
         }
         "show" => {
             let (r, _) = ws.envs.get(&name).await?.ok_or_else(|| err("missing", format!("no environment {name}")))?;
@@ -2129,8 +2115,11 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
                 "rollback" => format!("rolled back {name} to {version}"),
                 _ => format!("updated {name}, as {id} asked for"),
             };
-            out(json, &did, to_v(&r));
-            servers::after(ws, &r, if kind == "configure" { servers::HAS } else { servers::RUNS }, json).await;
+            let (got, says) = match kind.as_str() {
+                "configure" => (None, servers::HAS),
+                _ => (tables::evidence(&*ws.store, &r).await.unwrap_or_default(), servers::RUNS),
+            };
+            return Ok(servers::tell(ws, json, &did, to_v(&r), Done { record: &r, got: got.as_ref(), since: &since }, says).await);
         }
         "rm" | "delete" => {
             if name.is_empty() {
@@ -2957,74 +2946,18 @@ async fn notify_servers(arg: Option<&str>) -> String {
         lines.push_str(&match r {
             Ok(r) if !r.status().is_success() => format!("\n  {u}: HTTP {}", r.status().as_u16()),
             Ok(r) => {
-                let ns =
-                    r.text().await.ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|j| j.get("ns").and_then(Value::as_str).map(short_hash));
-                format!("\n  {u}: now serving {}", ns.unwrap_or_else(|| "nothing".into()))
+                let said: Value = r.text().await.ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+                let on = said["ns"].as_str().map_or("nothing".into(), short_hash);
+                match (said["migrationFailed"] == true, said["serverTooOld"] == true) {
+                    (true, _) => format!("\n  {u}: stays on {on}: {}", tables::NOT_CHANGED),
+                    (_, true) => format!("\n  {u}: stays on {on}: its shadow is too old for more"),
+                    _ => format!("\n  {u}: now serving {on}"),
+                }
             }
             Err(e) => format!("\n  {u}: not reached ({e}); it picks up the change within a second"),
         });
     }
     format!("\nnotified:{lines}")
-}
-
-/// How long `rollback` and `forward` wait for a server to say what it did to the tables.
-const MOVED_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
-
-/// What going to another version did to an environment's tables, a line for each: in rows, as
-/// the server that migrated them reports it, or in words if none does so soon.
-async fn tables_moved(ws: &Workspace, e: &Evidence) -> (String, Vec<Moved>) {
-    let text = |t: &Value, k: &str| t.get(k).and_then(Value::as_str).map(str::to_string);
-    let list = |t: &Value, k: &str| t.get(k).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
-    let changed: Vec<&Value> = e.tables.iter().flatten().filter(|t| list(t, "shapes").iter().any(|s| Some(s) != text(t, "row").as_ref())).collect();
-    if changed.is_empty() {
-        return (String::new(), vec![]);
-    }
-    let back = e.kind == "rollback";
-    let again = format!("shadow {} {}", if back { "forward" } else { "rollback" }, e.env);
-    let t0 = Instant::now();
-    let moved = loop {
-        match read_sql_state(&*ws.store, &e.env).await {
-            Ok(Some(s)) if s.version.as_deref() == Some(e.to.as_str()) => break s.moved,
-            _ if t0.elapsed() > MOVED_WAIT => break vec![],
-            _ => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
-        }
-    };
-    let mut out = String::new();
-    for t in changed {
-        let (made, row) = (text(t, "name").unwrap_or_default(), text(t, "row").unwrap_or_default());
-        let name = text(t, "called").unwrap_or_else(|| made.clone());
-        let shape = |tag: &str| match text(t, "rowName").filter(|_| tag == row) {
-            Some(n) => format!("{n} ({})", short_hash(tag)),
-            None => short_hash(tag),
-        };
-        let drops = list(t, "drops").join(", ");
-        let renamed: String =
-            t["renamed"].as_array().into_iter().flatten().filter_map(|r| Some(format!("; {} is now {}", r["was"].as_str()?, r["now"].as_str()?))).collect();
-        let steps: Vec<&Moved> = moved.iter().filter(|m| m.table == made).collect();
-        for m in &steps {
-            out +=
-                &format!("\n  table {name}: {} row{} {} {}", m.rows, if m.rows == 1 { "" } else { "s" }, if back { "back to" } else { "on to" }, shape(&m.to));
-            if steps.len() == 1 {
-                out += &renamed;
-            }
-            if m.restored > 0 {
-                out += &format!("; {} got {} kept fields back", m.restored, if m.restored == 1 { "its" } else { "their" });
-            }
-            if m.kept > 0 {
-                let what = if drops.is_empty() || steps.len() > 1 { String::new() } else { format!(" ({drops})") };
-                out += &format!("; {} had fields it has no room for{what}, kept for `{again}`", m.kept);
-            }
-        }
-        if steps.is_empty() {
-            let what = if drops.is_empty() { String::new() } else { format!("; without {drops}, which is kept for `{again}`") };
-            out += &format!(
-                "\n  table {name}: its rows go {} {} when a server serves this version{renamed}{what}",
-                if back { "back to" } else { "on to" },
-                shape(&row)
-            );
-        }
-    }
-    (out, moved)
 }
 
 /// What to do about a change that waits for approval, when the command does more than that.
