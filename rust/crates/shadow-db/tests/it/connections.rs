@@ -327,8 +327,8 @@ fn a_read_whose_connection_is_gone() {
     assert_eq!(get(), Some(2));
 }
 
-/// Ends the connections of others to this database.
-const END_ALL: &str = "SELECT pg_terminate_backend(pid) AS gone FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()";
+/// Ends the connections of others to this database, and waits until they are gone.
+const END_ALL: &str = "SELECT pg_terminate_backend(pid, 5000) AS gone FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()";
 
 /// The database closed every connection of the pool a moment ago, as when it restarts.
 #[test]
