@@ -246,15 +246,21 @@ impl Registry {
             }
             Some(PublisherNow::Key(id)) => id,
         };
+        // A library may be handed over again, after a passkey was added: the handoff that lets the
+        // most of them sign counts, whatever order the store lists them in.
+        let mut best: Option<(Vec<WebAuthnCredential>, Value)> = None;
         for key in self.store.list(&handoffs_prefix(name)).await.map_err(store_err)? {
             let Some(handoff) = get_json(self.store.as_ref(), &key).await? else { continue };
             if handoff["from"]["keyId"].as_str() != Some(from.as_str()) || check_kept_handoff(&key, &handoff).is_err() {
                 continue;
             }
             let mine = among(&passkeys_in(&handoff["to"]).unwrap_or_default());
-            if !mine.is_empty() {
-                return Ok((mine, Some(handoff)));
+            if mine.len() > best.as_ref().map_or(0, |(most, _)| most.len()) {
+                best = Some((mine, handoff));
             }
+        }
+        if let Some((mine, handoff)) = best {
+            return Ok((mine, Some(handoff)));
         }
         Err(lib_error(
             "S0902",
