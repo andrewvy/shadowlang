@@ -189,7 +189,8 @@ fn spy(): Unit / {Page} {
   match std.List.first(anywhere("[live-spy]")) {
     None => (),
     Some(list) => {
-      let on = List.fold(Page.find(Some(list), "a[href^=\"#\"]"), Reading { on: None, last: None }, reading).on;
+      let start = Reading { on: None, last: None, asked: Page.unescape(Page.here().hash), found: false };
+      let on = List.fold(Page.find(Some(list), "a[href^=\"#\"]"), start, reading).on;
       let was = std.List.first(Page.find(Some(list), "[aria-current=location]"));
       let stays = match was { Some(w) => match on { Some(o) => Page.same(w, o), None => false }, None => !Option.isSome(on) };
       if stays { () } else {
@@ -200,14 +201,22 @@ fn spy(): Unit / {Page} {
   }
 }
 
-/// The link marked so far, and the part the link before led to.
-type Reading = { on: Option<Node>, last: Option<Node> }
+/// The link marked so far, and the part the link before led to. asked: the part that the address names, and whether the
+/// marked link leads there.
+type Reading = { on: Option<Node>, last: Option<Node>, asked: Text, found: Bool }
 
-/// A link after another one to the same part is left out: the first is the one that gets marked.
+/// The last part that starts near the top is the one being read, or the one the reader asked for while its start is there:
+/// after a short one others start near the top, too. A link after another one to the same part is left out: the first is
+/// the one that gets marked.
 fn reading(r: Reading, a: Node): Reading / {Page} {
-  match Page.byId(Page.unescape(dropStart(attrOr(a, "href", ""), "#"))) {
+  let id = Page.unescape(dropStart(attrOr(a, "href", ""), "#"));
+  match Page.byId(id) {
     None => r,
-    Some(part) => if isNode(r.last, part) { r } else { Reading { on: if Page.box(part).top * 4 < Page.height() { Some(a) } else { r.on }, last: Some(part) } },
+    Some(part) => if isNode(r.last, part) { r } else {
+      let top = Page.box(part).top;
+      let near = !r.found && top * 4 < Page.height();
+      Reading { ..r, on: if near { Some(a) } else { r.on }, last: Some(part), found: r.found || near && id == r.asked && top >= 0 }
+    },
   }
 }
 
