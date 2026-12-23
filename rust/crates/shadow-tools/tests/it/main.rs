@@ -5,6 +5,7 @@
 mod appdocs;
 mod builtins;
 mod docsite;
+mod news;
 mod saved;
 mod together;
 mod whole;

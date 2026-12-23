@@ -225,15 +225,13 @@ fn a_save_keeps_what_others_changed_and_a_pull_brings_it() {
 fn a_file_with_nothing_to_save_is_said_in_a_word() {
     let dir = workspace(&[("a.shd", "fn one(): Int { 1 }\n"), ("b.shd", "fn two(): Int { 2 }\n"), ("c.shd", "fn three(): Int { 3 }\n")]);
     let w = dir.path();
-    let nothing = fails(w, &["pull"]);
-    assert!(nothing.contains("no file here was saved to main yet") && nothing.contains("name the files: `shadow pull app.shd`"), "{nothing}");
     let all = ["save", "a.shd", "b.shd", "c.shd"];
     ok(w, &all);
     std::fs::write(w.join("b.shd"), "fn two(): Int { 1 + 1 }\n").unwrap();
     let out = ok(w, &all);
     assert!(out.ends_with("\n  ~ two\n") && out.lines().count() == 2, "{out}");
     assert_eq!(ok(w, &all), "main has all of a.shd, b.shd, c.shd already\n");
-    assert_eq!(ok(w, &["pull"]), "3 files are up to date with main\n");
+    assert_eq!(ok(w, &["pull"]), "4 files are up to date with main\n");
     // Taken out of its file, a definition is still on main.
     std::fs::write(w.join("a.shd"), "fn one(): Int { 1 }\nfn four(): Int { 4 }\nfn five(): Int { 5 }\n").unwrap();
     ok(w, &["save", "a.shd"]);

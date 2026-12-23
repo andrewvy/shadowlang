@@ -4,6 +4,9 @@
 //! a small project is one file, and in a large one what is called `todos.…` is in `todos.shd`. In
 //! a file the types come first, then the tables, then the functions from the one that gives the
 //! routes on: each above what it uses, with its tests below it.
+//!
+//! Files that are there already keep their own order. What is new goes into the one that has what
+//! is called like it, a test below its function and all else at the end.
 
 use std::collections::{HashMap, HashSet};
 
@@ -11,6 +14,8 @@ use std::collections::{HashMap, HashSet};
 const LONG: usize = 600;
 /// Lines that are worth a file of their own.
 const WORTH: usize = 40;
+/// And in a project whose files are called after what is in them.
+const WORTH_THERE: usize = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -37,6 +42,13 @@ pub(super) struct Piece {
     pub(super) public: bool,
     /// It gives an app its routes.
     pub(super) routes: bool,
+}
+
+impl Piece {
+    /// What a note calls it.
+    pub(super) fn key(&self) -> String {
+        if self.kind == Kind::Page { format!("doc {}", self.name) } else { self.name.clone() }
+    }
 }
 
 /// Those of these names that stand in the code, in their order.
@@ -69,6 +81,95 @@ pub(super) fn arrange(pieces: &[Piece], main: &str) -> Vec<(String, Vec<usize>)>
     }
     files.sort_by(|(a, _), (b, _)| (a != main, a).cmp(&(b != main, b)));
     files
+}
+
+/// A file of a project, and the keys of what it has, in order.
+pub(super) struct There<'a> {
+    /// Its path, without `.shd`.
+    pub(super) file: String,
+    pub(super) keys: Vec<&'a str>,
+}
+
+/// A new piece for a file.
+#[derive(Debug, PartialEq)]
+pub(super) struct Joins<'a> {
+    pub(super) piece: usize,
+    /// The key of what it goes right below. None: it goes to the end.
+    pub(super) below: Option<&'a str>,
+}
+
+/// Which file each of the `new` pieces goes into, by their keys, and where in it. A file that
+/// isn't there yet is to be made.
+pub(super) fn join<'a>(pieces: &[Piece], new: &HashSet<String>, there: &[There<'a>]) -> Vec<(String, Vec<Joins<'a>>)> {
+    let all = Pieces::new(pieces);
+    let keys: Vec<String> = pieces.iter().map(Piece::key).collect();
+    let places = there.iter().enumerate().flat_map(|(f, t)| t.keys.iter().enumerate().map(move |(k, key)| (*key, (f, k))));
+    let places: HashMap<&str, (usize, usize)> = places.collect();
+    let here: Vec<Option<(usize, usize)>> = keys.iter().map(|k| places.get(&**k).copied()).collect();
+    let is_new = |i: usize| here[i].is_none() && new.contains(&keys[i]);
+    let above = |i: usize| all.above[i].filter(|a| is_new(*a) || here[*a].is_some());
+    let files = all.places_beside(there, &here, (0..pieces.len()).filter(|i| is_new(*i) && above(*i).is_none()).collect());
+    let mut to: Vec<Option<(&str, Option<&str>)>> = vec![None; pieces.len()];
+    let mut out: Vec<(String, Vec<Joins>)> = vec![];
+    for i in all.sorted().into_iter().filter(|i| is_new(*i)) {
+        // Below the last one of its kind there, such as the other tests of a function.
+        let below = |a: usize| {
+            let beside = all.below[a].iter().filter(|b| pieces[**b].kind == pieces[i].kind).filter_map(|b| here[*b]).max();
+            beside.or(here[a]).map(|(f, k)| (&*there[f].file, Some(there[f].keys[k])))
+        };
+        let place = above(i).and_then(|a| to[a].or_else(|| below(a))).unwrap_or((&files[i], None));
+        to[i] = Some(place);
+        let joins = Joins { piece: i, below: place.1 };
+        match out.iter_mut().find(|(file, _)| file == place.0) {
+            Some((_, its)) => its.push(joins),
+            None => out.push((place.0.into(), vec![joins])),
+        }
+    }
+    out
+}
+
+/// The file that has the most of what is called like this one: `shop.cart.…` for `shop.cart.add`,
+/// or else `shop.…`.
+fn nearest<'t, 'a>(p: &Piece, there: &'t [There<'a>]) -> Option<&'t There<'a>> {
+    // `doc shop` is about all that is called so.
+    let mut so = if p.kind == Kind::Page { &*p.name } else { p.name.rsplit_once('.')?.0 };
+    loop {
+        // Those right beside it count before those further on, which may have a file of their own.
+        let count = |t: &There| {
+            let on = t.keys.iter().filter_map(|k| k.rsplit(' ').next()?.strip_prefix(so)).filter(|on| on.is_empty() || on.starts_with('.'));
+            on.fold((0, 0), |(beside, all), on| (beside + usize::from(on.matches('.').count() < 2), all + 1))
+        };
+        let most = there.iter().map(|t| (count(t), t)).filter(|((_, all), _)| *all > 0);
+        // The first one of several.
+        if let Some((_, t)) = most.rev().max_by_key(|(count, _)| *count) {
+            return Some(t);
+        }
+        so = so.rsplit_once('.')?.0;
+    }
+}
+
+/// The file for what no name puts elsewhere: the one that gives the routes, or `app.shd`, or else
+/// the one that has the most.
+fn main_of<'t>(pieces: &[Piece], here: &[Option<(usize, usize)>], there: &'t [There]) -> &'t str {
+    let routes = pieces.iter().zip(here).filter(|(p, _)| p.routes).find_map(|(_, at)| Some(at.as_ref()?.0));
+    let app = || there.iter().position(|t| t.file.rsplit('/').next() == Some("app"));
+    let most = || (0..there.len()).rev().max_by_key(|f| there[*f].keys.len());
+    routes.or_else(app).or_else(most).map_or("app", |f| &there[f].file)
+}
+
+/// Whether a file is called after what is in it: `todos.shd`, with `todos.row`.
+fn by_name(t: &There) -> bool {
+    let name = t.file.rsplit('/').next().unwrap_or_default();
+    t.keys.iter().filter_map(|k| k.split_once('.')).any(|(part, _)| file_name(part) == name)
+}
+
+/// The folder that all of a project's files are in: `src/`.
+fn folder_of(there: &[There]) -> String {
+    let mut folders = there.iter().map(|t| t.file.rsplit_once('/').map_or("", |(folder, _)| folder));
+    let first = folders.next().unwrap_or_default();
+    let all = |a: &str, b: &str| a.split('/').zip(b.split('/')).take_while(|(a, b)| a == b).map(|(a, _)| a).collect::<Vec<_>>().join("/");
+    let folder = folders.fold(first.to_string(), |shared, one| all(&shared, one));
+    if folder.is_empty() { folder } else { folder + "/" }
 }
 
 /// The text of a file with these pieces.
@@ -215,13 +316,17 @@ impl<'a> Pieces<'a> {
         out
     }
 
+    /// The lines of one and what stands below it.
+    fn lines(&self, i: usize) -> usize {
+        self.with_below(i).iter().map(|b| self.all[*b].text.lines().count() + 1).sum()
+    }
+
     /// The file of each.
     fn places(&self, main: &str) -> Vec<String> {
-        let lines = |i: usize| self.with_below(i).iter().map(|b| self.all[*b].text.lines().count() + 1).sum::<usize>();
-        let tops: Vec<(usize, usize)> = (0..self.all.len()).filter(|i| self.above[*i].is_none()).map(|i| (i, lines(i))).collect();
+        let tops: Vec<(usize, usize)> = (0..self.all.len()).filter(|i| self.above[*i].is_none()).map(|i| (i, self.lines(i))).collect();
         let mut places = vec![main.to_string(); self.all.len()];
         if tops.iter().map(|(_, lines)| lines).sum::<usize>() > LONG {
-            self.split(&tops, 0, "", &mut places);
+            self.split(&tops, WORTH, 0, "", &mut places);
             self.follow_users(&tops, main, &mut places);
         }
         for (i, _) in tops {
@@ -232,9 +337,30 @@ impl<'a> Pieces<'a> {
         places
     }
 
+    /// The file of each of these, which stand below nothing, beside the ones that are there.
+    fn places_beside(&self, there: &[There], here: &[Option<(usize, usize)>], these: Vec<usize>) -> Vec<String> {
+        let mut places: Vec<String> = here.iter().map(|at| at.map_or_else(String::new, |(f, _)| there[f].file.clone())).collect();
+        let mut rest = vec![];
+        for i in these {
+            match nearest(&self.all[i], there) {
+                Some(t) => places[i].clone_from(&t.file),
+                None => rest.push((i, self.lines(i))),
+            }
+        }
+        if there.len() > 1 || rest.iter().map(|(_, lines)| lines).sum::<usize>() > LONG {
+            let worth = if there.iter().any(by_name) { WORTH_THERE } else { WORTH };
+            self.split(&rest, worth, 0, &folder_of(there), &mut places);
+        }
+        rest.retain(|(i, _)| places[*i].is_empty());
+        let main = main_of(self.all, here, there);
+        rest.iter().for_each(|(i, _)| places[*i] = main.into());
+        self.follow_users(&rest, main, &mut places);
+        places
+    }
+
     /// Give the parts of a file that is too long files of their own, by the next word of their
-    /// names. `folder` is where they go.
-    fn split(&self, these: &[(usize, usize)], depth: usize, folder: &str, places: &mut [String]) {
+    /// names. `worth`: the lines that are enough for one. `folder` is where they go.
+    fn split(&self, these: &[(usize, usize)], worth: usize, depth: usize, folder: &str, places: &mut [String]) {
         let mut parts: Vec<(String, Vec<(usize, usize)>)> = vec![];
         for one in these {
             let p = &self.all[one.0];
@@ -253,13 +379,13 @@ impl<'a> Pieces<'a> {
         }
         for (part, its) in parts {
             let lines: usize = its.iter().map(|(_, lines)| lines).sum();
-            if lines < WORTH {
+            if lines < worth {
                 continue;
             }
             let file = format!("{folder}{part}");
             its.iter().for_each(|(i, _)| places[*i] = file.clone());
             if lines > LONG {
-                self.split(&its, depth + 1, &format!("{file}/"), places);
+                self.split(&its, worth, depth + 1, &format!("{file}/"), places);
             }
         }
     }
@@ -268,7 +394,8 @@ impl<'a> Pieces<'a> {
     fn follow_users(&self, tops: &[(usize, usize)], main: &str, places: &mut [String]) {
         let top = |i: usize| std::iter::successors(Some(i), |i| self.above[*i]).last().unwrap_or(i);
         let users = |i: usize| self.with_below(i).into_iter().flat_map(|b| &self.users[b]).map(|u| top(*u)).filter(move |u| *u != i);
-        let mut here: Vec<(usize, Vec<usize>)> = tops.iter().map(|(i, _)| (*i, users(*i).collect())).collect();
+        // Not those that are in no file.
+        let mut here: Vec<(usize, Vec<usize>)> = tops.iter().map(|(i, _)| (*i, users(*i).filter(|u| !places[*u].is_empty()).collect())).collect();
         here.retain(|(i, users)| !users.is_empty() && !self.all[*i].routes && !self.all[*i].name.contains('.'));
         // One that went there can have been the last user here of another.
         loop {
@@ -408,6 +535,89 @@ mod tests {
         assert_eq!(has("shop"), "shop shop.log");
         assert_eq!(has("shop/cart"), "shop.cart Cart shop.cart.add shop.cart.total shop.cart.total.works");
         assert_eq!(has("shop/pay"), "shop.pay.late shop.Pay.now onlyForPaying");
+    }
+
+    /// Where the ones that no file has go: the file, and what each stands below.
+    fn joined(there: &[(&str, &str)], texts: &[(&str, usize)]) -> Vec<(String, Vec<String>)> {
+        let all = pieces(texts);
+        let there: Vec<There> = there.iter().map(|(file, keys)| There { file: (*file).into(), keys: keys.split(", ").collect() }).collect();
+        let new = all.iter().map(Piece::key).filter(|k| there.iter().all(|t| !t.keys.contains(&&**k))).collect();
+        let says = |j: &Joins| all[j.piece].key() + &j.below.map(|b| format!(" below {b}")).unwrap_or_default();
+        join(&all, &new, &there).into_iter().map(|(file, its)| (file, its.iter().map(says).collect())).collect()
+    }
+
+    fn to(file: &str, its: &[&str]) -> (String, Vec<String>) {
+        (file.into(), its.iter().map(ToString::to_string).collect())
+    }
+
+    const APP: &[(&str, usize)] = &[
+        ("fn router(): Router { home shop.cart }", 2),
+        ("fn home(): Html { cents }", 2),
+        ("fn cents(n: Int): Text { n }", 2),
+        ("test cents.works { cents }", 1),
+        ("type Cart = { items: List<Int> }", 1),
+        ("fn shop.cart(c: Cart): Html { c }", 1),
+    ];
+
+    #[test]
+    fn what_is_new_goes_into_the_one_file() {
+        let new = [
+            ("test cents.zero { cents }", 1),
+            ("fn shop.pay(c: Cart): Int { late.fee }", 9),
+            ("test shop.pay.works { shop.pay }", 1),
+            ("fn late.fee(): Int { 3 }", 90),
+            ("impl Show<Cart> {", 3),
+            ("test Show.Cart.works { Show.Cart }", 3),
+        ];
+        let all = [APP, &new].concat();
+        let its = joined(&[("app", "router, home, Cart, cents, shop.cart, cents.works")], &all);
+        // The test of `cents` is where its other test is.
+        let here = ["Show.Cart below Cart", "Show.Cart.works below Cart", "shop.pay", "shop.pay.works", "late.fee", "cents.zero below cents.works"];
+        let mut its = its;
+        its[0].1.sort_by_key(|n| here.iter().position(|h| h == n));
+        assert_eq!(its, [to("app", &here)]);
+    }
+
+    #[test]
+    fn what_is_new_goes_where_its_like_is() {
+        let there =
+            [("src/app", "router, home, cents, cents.works, Cart"), ("src/shop", "shop.cart, doc shop"), ("src/shop/pay", "shop.pay.now, shop.pay.late")];
+        let new = [
+            ("fn shop.pay.now(): Int { 3 }", 1),
+            ("fn shop.pay.late(): Int { 3 }", 1),
+            ("fn shop.pay.never(): Int { 3 }", 1),
+            ("fn shop.empty(): Html { onlyForShops }", 1),
+            ("fn onlyForShops(): Html { 3 }", 1),
+            ("fn mail.send(): Int { 3 }", 3),
+            ("fn stock.of(): Int { 3 }", 12),
+            ("fn users.find(): Int { User }", 60),
+            ("type User = { name: Text }", 1),
+            ("test users.find.works { users.find }", 3),
+            ("doc shop", 1),
+            ("doc shop.empty", 1),
+        ];
+        let its = joined(&there, &[APP, &new].concat());
+        let of = |file: &str| its.iter().find(|(f, _)| f == file).map(|(_, its)| its.join(", ")).unwrap_or_default();
+        assert_eq!(of("src/shop"), "doc shop.empty, shop.empty, onlyForShops");
+        assert_eq!(of("src/shop/pay"), "shop.pay.never");
+        // Too little for a file of its own, and enough for one.
+        assert_eq!(of("src/app"), "mail.send");
+        assert_eq!((of("src/users"), of("src/stock")), ("User, users.find, users.find.works".into(), "stock.of".into()));
+        assert_eq!(its.len(), 5);
+        // Where the files aren't called after what is in them, there has to be more of it.
+        let its = joined(&[("src/app", "router, home, cents"), ("src/shop", "Cart, cart.works")], &[APP, &new].concat());
+        assert_eq!(its.iter().map(|(f, _)| &**f).collect::<Vec<_>>(), ["src/app", "src/users"]);
+    }
+
+    #[test]
+    fn what_no_file_has_on_purpose_stays_out() {
+        let all =
+            pieces(&[("fn a.one(): Int { a.two }", 1), ("fn a.two(): Int { 3 }", 1), ("test a.two.works { a.two }", 1), ("fn three(): Int { a.two }", 1)]);
+        let there = [There { file: "app".into(), keys: vec!["a.one"] }];
+        let new = ["a.two.works".to_string(), "three".into()].into();
+        let its = join(&all, &new, &there);
+        assert_eq!(its.len(), 1);
+        assert_eq!(its[0].1.iter().map(|j| (all[j.piece].name.as_str(), j.below)).collect::<Vec<_>>(), [("a.two.works", None), ("three", None)]);
     }
 
     #[test]

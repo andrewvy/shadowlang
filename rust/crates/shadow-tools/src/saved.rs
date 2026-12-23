@@ -14,15 +14,18 @@ mod change;
 mod compare;
 mod layout;
 mod made;
+mod news;
 mod notes;
 mod parts;
 mod placed;
+mod pulled;
 mod whole;
 
 pub use change::{Became, Change, grouped, newer, older, on, pulls, replacing, who_has};
 pub use made::Edit;
 pub use notes::Notes;
 pub use placed::by_file;
+pub use pulled::{Bring, Pull, Pulled, Pulling, pull};
 pub use whole::{Whole, Written, whole};
 
 use crate::nav::Result;
@@ -30,15 +33,15 @@ use change::{files_of, going_back, list, saves};
 use compare::{Beside, Side, Verdict, beside, now};
 use indexmap::IndexMap;
 use notes::{At, Saved};
-use parts::{Part, blank, name_span, parts_of};
+use parts::{Part, blank, name_span};
 use serde_json::{Map, Value, json};
-use shadow_codebase::{Codebase, EditRequest, EditResult, with_visibility};
+use shadow_codebase::{Codebase, DocMap, EditRequest, EditResult, NsMap, with_visibility};
 use shadow_core::error::{DiagParts, Help, ShadowError, Span};
 use shadow_deploy::env::Environments;
 use shadow_deploy::look::Look;
 use shadow_lang::lint::LintConfig;
-use std::collections::{HashMap, HashSet};
-use std::ops::Range;
+use shadow_lang::surface::Import;
+use std::collections::HashSet;
 
 /// Lines of the branch's version that a refusal shows.
 const SHOWN: usize = 12;
@@ -151,13 +154,14 @@ pub async fn save(envs: &mut Environments, notes: &Notes, files: &[File<'_>], o:
         if all.iter().any(|f| !f.both.is_empty() || !f.older.is_empty()) {
             return Err(refusal(files, &all, &now.unwrap_or_default(), &me, o));
         }
-        let with =
-            EditRequest { author: o.author.into(), intent: o.intent.into(), lints: Some(o.lints.clone()), base: now.map(|now| now.ns), ..Default::default() };
+        let base = now.as_ref().map(|now| now.ns.clone());
+        let with = EditRequest { author: o.author.into(), intent: o.intent.into(), lints: Some(o.lints.clone()), base, ..Default::default() };
         let edits: Vec<&Edit> = all.iter().map(|f| &f.edit).collect();
         let done = Edit::make(&edits, &mut envs.cb, o.branch, &with).await;
         let left: Vec<Change> = all.iter().flat_map(|f| f.left.iter().map(|(c, _)| c.clone())).collect();
         match done {
             Ok(edit) => {
+                notes.begin(o.branch, &now.unwrap_or_default());
                 let gone = remember(&mut envs.cb, notes, files, &all, &edit, o.branch).await;
                 let back = going_back(&saves(&files_of(&left), o.branch), o.author, asked, &left);
                 return Ok(Outcome { edit, left, back, replaced: all.into_iter().flat_map(|f| f.replaced).collect(), gone });
@@ -267,17 +271,22 @@ impl Beside<'_> {
     async fn text_of(&mut self, side: &Side, i: usize, name: &str) -> Result<Option<String>> {
         let p = &self.parts[i];
         let cb = &mut self.envs.cb;
-        if !p.is_code() {
-            let Some(hash) = side.doc_of(&p.what) else { return Ok(None) };
-            let text = cb.page_source(&side.ns, name, hash).await?;
-            return Ok(Some(if self.file.guide.is_some() { text + "\n" } else { shadow_docs::with_docs(&format!("doc {name}"), &text, &IndexMap::new()) }));
+        if p.is_code() {
+            return code_of(cb, &side.ns, &side.map, name, &self.imports).await;
         }
-        let Some(hash) = side.ns.get(name) else { return Ok(None) };
-        cb.preload([hash]).await?;
-        let Some(text) = cb.written(&cb.naming(&side.ns), name, hash, &self.imports) else { return Ok(None) };
-        let (docs, members) = cb.doc_source(&side.ns, &side.map, name).await?.unwrap_or_default();
-        Ok(Some(shadow_docs::with_docs(&with_visibility(text, side.map.public.contains(name)), &docs, &members)))
+        let Some(hash) = side.doc_of(&p.what) else { return Ok(None) };
+        let text = cb.page_source(&side.ns, name, hash).await?;
+        Ok(Some(if self.file.guide.is_some() { text + "\n" } else { shadow_docs::with_docs(&format!("doc {name}"), &text, &IndexMap::new()) }))
     }
+}
+
+/// What a file with these imports says for a definition of a version, its docs included.
+async fn code_of(cb: &mut Codebase, ns: &NsMap, map: &DocMap, name: &str, imports: &[Import]) -> Result<Option<String>> {
+    let Some(hash) = ns.get(name) else { return Ok(None) };
+    cb.preload([hash]).await?;
+    let Some(text) = cb.written(&cb.naming(ns), name, hash, imports) else { return Ok(None) };
+    let (docs, members) = cb.doc_source(ns, map, name).await?.unwrap_or_default();
+    Ok(Some(shadow_docs::with_docs(&with_visibility(text, map.public.contains(name)), &docs, &members)))
 }
 
 /// Why nothing was saved: what both changed, each at its place, with who did it on the branch and
@@ -292,7 +301,7 @@ fn refusal(files: &[File<'_>], all: &[Sorted], now: &At, me: &Look, o: &Options<
             Became::Deleted => Some(format!("take it out of {} too, or bring it back with `{again} --replace`", file.label)),
             Became::Renamed(to) => Some(format!("call it `{to}` in {} too, or declare another `{}` with `{again} --replace`", file.label, c.name)),
             Became::Taken => Some(format!("give yours another name, or put it in the place of that with `{again} --replace`")),
-            Became::Changed | Became::Behind(_) => None,
+            Became::Changed | Became::Behind(_) | Became::New => None,
         };
         let mut notes: Vec<String> = c.said(me).into_iter().map(|said| format!("on {branch}: {said}")).collect();
         notes.extend(theirs.as_ref().map(|text| match text.lines().count() {
@@ -470,140 +479,4 @@ pub async fn draft(envs: &mut Environments, notes: &Notes, file: File<'_>, branc
 fn of(file: &File<'_>, mut e: Box<ShadowError>) -> Box<ShadowError> {
     (e.file, e.source) = (Some(file.label.into()), Some(file.text.into()));
     e
-}
-
-// ---------- pulling ----------
-
-/// What others changed on a branch, for a file that has it from before.
-#[derive(Default)]
-pub struct Pulled {
-    /// What the file is to be now. None: it has all that is new.
-    pub text: Option<String>,
-    /// The files of its assets that are to be written, by the paths that it names them with.
-    pub assets: Vec<(String, Vec<u8>)>,
-    /// What it takes from the branch.
-    pub took: Vec<Change>,
-    /// What both changed: it stays as the file has it.
-    pub both: Vec<Change>,
-    note: Option<Saved>,
-}
-
-impl Pulled {
-    /// Note that the file has it now.
-    pub fn keep(self, notes: &Notes, path: &str, branch: &str) {
-        if let Some(saved) = self.note {
-            notes.keep(path, branch, saved);
-        }
-    }
-}
-
-/// What a file that somebody saves to a branch doesn't have of what others changed there.
-pub async fn pull(envs: &mut Environments, notes: &Notes, file: File<'_>, branch: &str, me: &str) -> Result<Pulled> {
-    let Some(at) = now(&mut envs.cb, branch).await? else {
-        return Err(Box::new(ShadowError::simple("missing", format!("no branch named '{branch}'"))));
-    };
-    let Some(mut b) = beside(envs, notes, file, branch, at, None) else {
-        shadow_lang::parse_file(file.text).map_err(|e| of(&file, e))?;
-        return Err(Box::new(ShadowError::simple("missing", format!("{} has a definition twice", file.label))));
-    };
-    let (verdicts, unsure) = b.verdicts(me).await?;
-    let today = b.side(&b.now.clone()).await?;
-    let nl = if file.text.contains("\r\n") { "\r\n" } else { "\n" };
-    let (mut text, mut assets) = (file.text.to_string(), vec![]);
-    // What the note says of a part that the branch has a newer one of: since which version.
-    let stayed = b.stayed.iter().map(|(i, at)| (b.parts[*i].key(), Some(at.clone())));
-    let mut since: HashMap<String, Option<At>> = unsure.iter().map(|c| (c.name.clone(), None)).chain(stayed).collect();
-    let (mut took, mut both) = (vec![], vec![]);
-    // From the end, so that the places before it stay right.
-    for (i, whose) in verdicts.into_iter().enumerate().rev() {
-        let (change, at) = match whose {
-            Verdict::Ours => continue,
-            Verdict::Theirs(mut change, at) | Verdict::Older(mut change, at) => match b.newest(&today, i, &mut change).await? {
-                Some((new, asset)) => {
-                    let place = b.parts[i].place.clone();
-                    match new {
-                        Some(new) => text.replace_range(place, &new.trim_end().replace('\n', nl)),
-                        None => text.replace_range(whole_lines(&text, place), ""),
-                    }
-                    assets.extend(asset);
-                    took.push(change);
-                    continue;
-                }
-                None => (change, Some(at)),
-            },
-            Verdict::Both(change, at) => (change, at),
-        };
-        since.insert(change.name.clone(), at);
-        both.push(change);
-    }
-    if took.iter().any(|c| c.became == Became::Deleted) && !text.trim().is_empty() {
-        // The last one leaves no empty lines at the end.
-        text.truncate(text.trim_end().len());
-        text.push_str(nl);
-    }
-    took.reverse();
-    both.extend(unsure);
-    both.reverse();
-    let mut note = Saved { at: b.now.clone(), ..Default::default() };
-    let known: Vec<(String, Vec<u8>)> = assets.iter().chain(file.assets).cloned().collect();
-    let Some((parts, _)) = parts_of(&File { text: &text, assets: &known, ..file }) else { return Ok(Pulled { both, ..Default::default() }) };
-    let taken: HashSet<&str> = took.iter().map(|c| if let Became::Renamed(to) = &c.became { to } else { &*c.name }).collect();
-    for p in &parts {
-        let key = p.key();
-        match since.remove(&key) {
-            // So a save asks.
-            Some(None) => {
-                note.unsure.push(key);
-                continue;
-            }
-            Some(Some(at)) => _ = note.behind.insert(key.clone(), at),
-            None => {}
-        }
-        // What the file changed itself is not what the branch has.
-        let as_there = taken.contains(&*key) || b.noted(p).is_some_and(|(said, _)| said.as_ref() == Some(&p.digest));
-        note.said.insert(key, if as_there { p.digest.clone() } else { String::new() });
-    }
-    if let Some(old) = b.saved.take() {
-        went(&mut b.envs.cb, notes, file.path, branch, &old, &mut note).await;
-    }
-    let text = (text != file.text).then_some(text);
-    Ok(Pulled { text, assets, took, both, note: Some(note) })
-}
-
-impl Beside<'_> {
-    /// What the branch has for a part, as the file would say it, None where that is gone; and the
-    /// file that it is, if it is one. None if the file can't say it.
-    async fn newest(&mut self, today: &Side, i: usize, change: &mut Change) -> Result<Option<(Option<String>, Option<(String, Vec<u8>)>)>> {
-        let name = if let Became::Renamed(to) = &change.became { to.clone() } else { self.parts[i].name.clone() };
-        let text = self.text_of(today, i, &name).await?;
-        let old = if self.parts[i].is_code() { self.envs.cb.uses_old(&self.envs.cb.naming(&today.ns), &name) } else { IndexMap::new() };
-        if !old.is_empty() {
-            change.became = Became::Behind(old.into_keys().collect());
-            return Ok(None);
-        }
-        let (Some(said), Some(path)) = (&text, self.parts[i].asset.clone()) else { return Ok(Some((text, None))) };
-        let Some((meta, bytes)) = self.envs.cb.asset(&today.ns[&name]).await? else { return Ok(None) };
-        // Under a name that says something else, it would be read as that.
-        let ext = path.rsplit('.').next().unwrap_or_default().to_lowercase();
-        let its = shadow_core::asset::ext_for(&meta.media);
-        if path.starts_with("sha256:") {
-            return Ok(Some((text, None)));
-        }
-        if its != "bin" && its != ext.replace("jpeg", "jpg") {
-            return Ok(None);
-        }
-        let said = said.replace(&json!(format!("sha256:{}", meta.sha256)).to_string(), &json!(path).to_string());
-        Ok(Some((Some(said), Some((path, bytes)))))
-    }
-}
-
-/// The lines that a place takes up, with the empty ones after it.
-fn whole_lines(text: &str, place: Range<usize>) -> Range<usize> {
-    let from = text[..place.start].rfind('\n').map_or(0, |i| i + 1);
-    if !text[from..place.start].trim().is_empty() {
-        return place;
-    }
-    let after = &text[place.end..];
-    let empty: usize = after.split_inclusive('\n').take_while(|l| l.trim().is_empty()).map(str::len).sum();
-    from..place.end + empty
 }

@@ -61,6 +61,28 @@ pub(super) struct Note {
     pub(super) branches: IndexMap<String, Saved>,
 }
 
+/// The version of a branch that a project has all of, but for what it had in no file then.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(super) struct Seen {
+    #[serde(flatten)]
+    pub(super) at: At,
+    /// When that was: a file that was saved before it says nothing more about what is new.
+    #[serde(default)]
+    pub(super) time: i64,
+    /// What no file could have, as it still used older versions: that is to come yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) left: Vec<String>,
+}
+
+/// These, for each branch.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct AllSeen {
+    v: u32,
+    #[serde(default)]
+    store: String,
+    seen: IndexMap<String, Seen>,
+}
+
 fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_micros() as i64)
 }
@@ -91,21 +113,54 @@ impl Notes {
         self.read(&self.place(path)).filter(|n| n.file == path).unwrap_or_else(new)
     }
 
+    /// Each file that was saved to a branch, and as what.
+    pub(super) fn all(&self, branch: &str) -> Vec<(String, Saved)> {
+        let files = std::fs::read_dir(&self.dir).into_iter().flatten().flatten();
+        files.filter_map(|f| self.read(&f.path())).filter_map(|mut n| Some((n.file, n.branches.swap_remove(branch)?))).collect()
+    }
+
     /// The files that were saved to a branch.
     pub fn files(&self, branch: &str) -> Vec<String> {
-        let files = std::fs::read_dir(&self.dir).into_iter().flatten().flatten();
-        let mut names: Vec<String> = files.filter_map(|f| self.read(&f.path())).filter(|n| n.branches.contains_key(branch)).map(|n| n.file).collect();
+        let mut names: Vec<String> = self.all(branch).into_iter().map(|(file, _)| file).collect();
         names.sort();
         names
     }
 
     /// What the other files of the project were saved as on a branch, the last one first.
     pub(super) fn others(&self, path: &str, branch: &str) -> Vec<Saved> {
-        let files = std::fs::read_dir(&self.dir).into_iter().flatten().flatten();
-        let notes = files.filter_map(|f| self.read(&f.path())).filter(|n| n.file != path);
-        let mut others: Vec<Saved> = notes.filter_map(|mut n| n.branches.swap_remove(branch)).collect();
+        let mut others: Vec<Saved> = self.all(branch).into_iter().filter(|(file, _)| file != path).map(|(_, saved)| saved).collect();
         others.sort_by_key(|s| Reverse(s.time));
         others
+    }
+
+    fn seen_place(&self) -> PathBuf {
+        self.dir.join("seen.json")
+    }
+
+    fn all_seen(&self) -> AllSeen {
+        let seen = std::fs::read_to_string(self.seen_place()).ok().and_then(|text| serde_json::from_str::<AllSeen>(&text).ok());
+        seen.filter(|s| s.v == 1 && s.store == self.store).unwrap_or_else(|| AllSeen { v: 1, store: self.store.clone(), ..Default::default() })
+    }
+
+    /// The version of a branch that the project was last brought up to date with, as a whole.
+    pub(super) fn seen(&self, branch: &str) -> Option<Seen> {
+        self.all_seen().seen.swap_remove(branch)
+    }
+
+    pub(super) fn see(&self, branch: &str, at: At, left: Vec<String>) {
+        let mut all = self.all_seen();
+        if all.seen.get(branch).is_none_or(|was| (&was.at, &was.left) != (&at, &left)) {
+            all.seen.insert(branch.into(), Seen { at, left, time: now() });
+            self.write(&self.seen_place(), &all);
+        }
+    }
+
+    /// Before files are saved to a branch that none was saved to yet: what it has now is new to
+    /// the project only if somebody asks for it.
+    pub(super) fn begin(&self, branch: &str, at: &At) {
+        if self.seen(branch).is_none() && self.all(branch).is_empty() {
+            self.see(branch, at.clone(), vec![]);
+        }
     }
 
     /// Note what a file is on a branch.
@@ -115,15 +170,14 @@ impl Notes {
         note.branches.insert(branch.into(), Saved { time: now(), ..saved });
         let old = note.branches.len().saturating_sub(BRANCHES);
         note.branches.drain(..old);
-        self.write(&note);
+        self.write(&self.place(path), &note);
     }
 
     /// Without its note the next save knows less, and nothing else fails.
-    fn write(&self, note: &Note) {
-        let place = self.place(&note.file);
+    fn write(&self, place: &Path, note: &impl Serialize) {
         let part = place.with_extension(format!("{}.part", std::process::id()));
         let text = serde_json::to_string(note).unwrap_or_default();
-        let _ = std::fs::create_dir_all(&self.dir).and_then(|()| std::fs::write(&part, text)).and_then(|()| std::fs::rename(&part, &place));
+        let _ = std::fs::create_dir_all(&self.dir).and_then(|()| std::fs::write(&part, text)).and_then(|()| std::fs::rename(&part, place));
     }
 }
 

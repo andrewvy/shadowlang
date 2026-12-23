@@ -23,6 +23,7 @@ pub struct Whole {
     /// Whether it is an app: something in it gives the routes.
     pub app: bool,
     at: At,
+    left: Vec<String>,
 }
 
 /// One of them, with what it is made of.
@@ -43,14 +44,42 @@ impl Written {
         let said = parts.map(|(parts, _)| parts.iter().map(|p: &Part| (p.key(), p.digest.clone())).collect()).unwrap_or_default();
         Written { path, text, names, assets, said }
     }
+
+    /// A file with these pieces, in their order. `file`: its path without `.shd`.
+    pub(super) async fn of(cb: &mut Codebase, ns: &NsMap, places: &mut Places, file: &str, mut its: Vec<Piece>) -> Result<Written> {
+        let mut assets: Vec<(String, Vec<u8>)> = vec![];
+        for p in its.iter_mut().filter(|p| p.kind == Kind::Outside) {
+            assets.extend(places.asset(cb, ns, file, &p.name, &mut p.text).await?.filter(|(path, _)| assets.iter().all(|(there, _)| there != path)));
+        }
+        let names = its.iter().filter(|p| p.kind != Kind::Page).map(|p| p.name.clone()).collect();
+        Ok(Written::new(format!("{file}.shd"), text_of(its.iter()), names, assets, None))
+    }
+
+    /// The file of a guide, in this folder, or of the README.
+    pub(super) async fn guide(cb: &mut Codebase, ns: &NsMap, map: &DocMap, guide: &str, folder: &str) -> Result<Written> {
+        if guide != README && !guide.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+            return Err(Box::new(ShadowError::simple("integrity", format!("the branch has a guide called `{guide}`, which no file can be"))));
+        }
+        let hash = if guide == README { map.readme.as_ref() } else { map.guides.get(guide) };
+        let hash = hash.ok_or_else(|| ShadowError::simple("missing", format!("no guide named '{guide}'")))?;
+        let text = cb.page_source(ns, guide, hash).await? + "\n";
+        let path = if guide == README { "README.md".into() } else { format!("{folder}{guide}.md") };
+        Ok(Written::new(path, text, vec![], vec![], Some(guide)))
+    }
+
+    /// Note that the project has it now, as if it had been saved at this version.
+    pub(super) fn keep(self, notes: &Notes, branch: &str, at: &At) {
+        notes.keep(&self.path, branch, Saved { at: at.clone(), said: self.said, ..Default::default() });
+    }
 }
 
 impl Whole {
     /// Note that the project has these files now, as if it had saved them.
     pub fn keep(self, notes: &Notes, branch: &str) {
         for file in self.files {
-            notes.keep(&file.path, branch, Saved { at: self.at.clone(), said: file.said, ..Default::default() });
+            file.keep(notes, branch, &self.at);
         }
+        notes.see(branch, self.at, self.left);
     }
 }
 
@@ -67,41 +96,24 @@ pub async fn whole(envs: &mut Environments, branch: &str, name: &str) -> Result<
     let docs: Vec<String> = docs.cloned().collect();
     cb.load_ns(&ns).await?;
     cb.preload_docs(docs).await;
-    let (pieces, behind) = pieces(cb, &ns, &map).await?;
+    let (pieces, behind) = pieces(cb, &ns, &map, None).await?;
     let app = pieces.iter().any(|p| p.routes);
     let main = if app { "app" } else { name };
     let mut files = vec![];
     let mut places = Places::default();
     for (file, its) in arrange(&pieces, main) {
-        let its: Vec<&Piece> = its.into_iter().map(|i| &pieces[i]).collect();
-        let mut text = text_of(its.iter().copied());
-        let mut assets = vec![];
-        for p in its.iter().filter(|p| p.kind == Kind::Outside) {
-            let Some((meta, bytes)) = cb.asset(&ns[&p.name]).await? else { continue };
-            let path = places.of(&file, &p.name, ext_for(&meta.media), &sha256_hex(&bytes));
-            let named = |path: &str| format!("asset {} = {}", p.name, json!(path));
-            text = text.replacen(&named(&format!("sha256:{}", meta.sha256)), &named(&path), 1);
-            if !assets.iter().any(|(there, _)| *there == path) {
-                assets.push((path, bytes));
-            }
-        }
-        let names = its.iter().filter(|p| p.kind != Kind::Page).map(|p| p.name.clone()).collect();
-        files.push(Written::new(format!("{file}.shd"), text, names, assets, None));
+        files.push(Written::of(cb, &ns, &mut places, &file, its.into_iter().map(|i| pieces[i].clone()).collect()).await?);
     }
-    for (guide, hash) in map.readme.iter().map(|h| (README, h)).chain(map.guides.iter().map(|(n, h)| (n.as_str(), h))) {
-        if guide != README && !guide.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
-            return Err(Box::new(ShadowError::simple("integrity", format!("{branch} has a guide called `{guide}`, which no file can be"))));
-        }
-        let text = cb.page_source(&ns, guide, hash).await? + "\n";
-        let path = if guide == README { "README.md".into() } else { format!("docs/{guide}.md") };
-        files.push(Written::new(path, text, vec![], vec![], Some(guide)));
+    for guide in map.readme.iter().map(|_| README).chain(map.guides.keys().map(String::as_str)) {
+        files.push(Written::guide(cb, &ns, &map, guide, "docs/").await?);
     }
-    Ok(Whole { files, behind, app, at })
+    let left = behind.iter().map(|(name, _)| name.clone()).collect();
+    Ok(Whole { files, behind, app, at, left })
 }
 
-/// What a file says for each of the branch's own definitions and pages. And the definitions that no
-/// file can say, with what they use older versions of.
-async fn pieces(cb: &mut Codebase, ns: &NsMap, map: &DocMap) -> Result<(Vec<Piece>, Vec<(String, Vec<String>)>)> {
+/// What a file says for each of the branch's own definitions and pages, with the docs of these or
+/// of all. And the definitions that no file can say, with what they use older versions of.
+pub(super) async fn pieces(cb: &mut Codebase, ns: &NsMap, map: &DocMap, these: Option<&HashSet<String>>) -> Result<(Vec<Piece>, Vec<(String, Vec<String>)>)> {
     let own = cb.own_names(ns).await?;
     // A type is printed with its attributes.
     let attributes: HashMap<&String, String> = own.iter().filter_map(|n| Some((n, cb.attributes_of(ns, n)?))).collect();
@@ -114,8 +126,9 @@ async fn pieces(cb: &mut Codebase, ns: &NsMap, map: &DocMap) -> Result<(Vec<Piec
     let own: Vec<&String> = own.iter().filter(|n| !beside.contains(n) && !left.contains(n)).collect();
     let known: HashSet<&str> = own.iter().map(|n| n.as_str()).collect();
     let mut pieces = vec![];
+    let read = |key: &str| these.is_none_or(|these| these.contains(key));
     for (name, hash) in &map.pages {
-        let text = cb.page_source(ns, name, hash).await?;
+        let text = if read(&format!("doc {name}")) { cb.page_source(ns, name, hash).await? } else { String::new() };
         let text = shadow_docs::with_docs(&format!("doc {name}"), &text, &IndexMap::new());
         pieces.push(Piece { name: name.clone(), kind: Kind::Page, text, uses: vec![], public: false, routes: false });
     }
@@ -140,7 +153,7 @@ async fn pieces(cb: &mut Codebase, ns: &NsMap, map: &DocMap) -> Result<(Vec<Piec
             Def::Fn(f) => (Kind::Fn, matches!(&f.sig, Type::Fn { ret, .. } if matches!(&**ret, Type::Named { h, .. } if h == "Router"))),
         };
         let public = map.public.contains(name);
-        let (docs, members) = cb.doc_source(ns, map, name).await?.unwrap_or_default();
+        let (docs, members) = if read(name) { cb.doc_source(ns, map, name).await?.unwrap_or_default() } else { Default::default() };
         let text = shadow_docs::with_docs(&with_visibility(code, public), &docs, &members);
         pieces.push(Piece { name: name.clone(), kind, text, uses, public, routes });
     }
@@ -149,19 +162,37 @@ async fn pieces(cb: &mut Codebase, ns: &NsMap, map: &DocMap) -> Result<(Vec<Piec
 
 /// Where the assets of a project are kept, so that no two take one place.
 #[derive(Default)]
-struct Places(HashMap<String, String>);
+pub(super) struct Places(HashMap<String, String>);
 
 impl Places {
+    fn at(file: &str, path: &str) -> String {
+        format!("{}/{path}", file.rsplit_once('/').map_or("", |(folder, _)| folder)).to_lowercase()
+    }
+
+    /// One that `file` has already.
+    pub(super) fn taken(&mut self, file: &str, path: &str, bytes: &[u8]) {
+        self.0.insert(Places::at(file, path), sha256_hex(bytes));
+    }
+
     /// The path of an asset that `file` declares as `name`: beside the file, `ui.logo` as
     /// `logo.svg`.
     fn of(&mut self, file: &str, name: &str, ext: &str, sha256: &str) -> String {
-        let folder = file.rsplit_once('/').map_or("", |(folder, _)| folder);
         let last = file_name(name.rsplit('.').next().unwrap_or(name));
         let tries = [last.clone(), file_name(name), format!("{last}-{}", &sha256[..8])];
-        let free = |path: &String| self.0.get(&format!("{folder}/{path}").to_lowercase()).is_none_or(|there| there == sha256);
+        let free = |path: &String| self.0.get(&Places::at(file, path)).is_none_or(|there| there == sha256);
         let mut paths = tries.into_iter().map(|stem| format!("{stem}.{ext}"));
         let path = paths.find(free).unwrap_or_else(|| format!("{sha256}.{ext}"));
-        self.0.insert(format!("{folder}/{path}").to_lowercase(), sha256.into());
+        self.0.insert(Places::at(file, &path), sha256.into());
         path
+    }
+
+    /// The asset that `file` declares as `name`, and its path, which `text` names from then on.
+    /// None: it is no file.
+    pub(super) async fn asset(&mut self, cb: &mut Codebase, ns: &NsMap, file: &str, name: &str, text: &mut String) -> Result<Option<(String, Vec<u8>)>> {
+        let Some((meta, bytes)) = cb.asset(&ns[name]).await? else { return Ok(None) };
+        let path = self.of(file, name, ext_for(&meta.media), &sha256_hex(&bytes));
+        let named = |path: &str| format!("asset {name} = {}", json!(path));
+        *text = text.replacen(&named(&format!("sha256:{}", meta.sha256)), &named(&path), 1);
+        Ok(Some((path, bytes)))
     }
 }

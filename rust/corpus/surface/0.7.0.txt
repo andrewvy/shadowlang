@@ -1046,6 +1046,7 @@ shadow promote --notify
 shadow promote --one-way
 shadow promote --to
 shadow pull
+shadow pull --all
 shadow reject
 shadow reject --about
 shadow reject --env

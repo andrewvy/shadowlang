@@ -19,7 +19,7 @@ const COMMANDS: &[(&str, &[&str])] = &[
     ("rename", &["intent"]),
     ("delete", &["intent"]),
     ("save", EDIT),
-    ("pull", &[]),
+    ("pull", &["all"]),
     ("clone", &[]),
     ("ls", &["all", "long"]),
     ("view", &[]),
