@@ -193,13 +193,6 @@ impl Codebase {
         chosen.into_values().filter(|c| !c.over.is_empty()).map(|c| c.name.to_string()).collect()
     }
 
-    /// The impl of `trait_` that the code of `ns`, which is loaded, goes by for each type: its name
-    /// and its hash.
-    pub fn impls_of<'n>(&self, ns: &'n NsMap, trait_: &str) -> Vec<(&'n str, &'n str)> {
-        let of_trait = |(n, h): (&'n String, &'n String)| Some((n.as_str(), impl_key(&*self.term(h)?).filter(|k| is_for(k, trait_))?, h.as_str()));
-        self.choose(ns, ns.iter().filter_map(of_trait)).into_values().map(|c| (c.name, c.what)).collect()
-    }
-
     /// What `h` is an impl for, if all code has to agree on it.
     fn agreed(&self, h: &str) -> Option<String> {
         let d = self.term(h).filter(|d| d.impl_.as_ref().is_some_and(|im| has_to_agree(&im.trait_)))?;
