@@ -693,7 +693,7 @@ fn request_with_body(r: &Value, content_type: &str, body: &str) -> R<Value> {
 }
 
 /// `r` without field `k`.
-fn without(r: &Value, k: &str) -> Value {
+pub(crate) fn without(r: &Value, k: &str) -> Value {
     match r {
         Value::Obj(f) if f.contains_key(k) => {
             let mut f = (**f).clone();
