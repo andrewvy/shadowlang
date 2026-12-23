@@ -172,6 +172,60 @@ async fn recipes_are_named_and_hold_only_data() {
 }
 
 #[tokio::test]
+async fn islands_are_named_and_pure_and_start_with_data() {
+    let app = "fn start(n: Int): Int { n }\nfn turn(n: Int, more: Int): Int { n + more }\nfn draw(n: Int): Html<Int> { <b on:click={1}>{n}</b> }\n";
+    let with = |src: &str| format!("{app}{src}");
+    let card = "opaque type Card = { digits: Text } for card.make, card.shown\nfn card.make(n: Text): Card { Card { digits: n } }\n";
+    let refused: Vec<(String, Vec<&str>)> = vec![
+        (
+            with("fn f(by: Int): Html<Never> { Island.of(start, fn(n: Int, more: Int) => n + more * by, draw, 1) }"),
+            vec!["S0409", "`Island.of` needs named functions", "goes in the input"],
+        ),
+        (with("fn f(view: fn(Int) -> Html<Int>): Html<Never> { Island.of(start, turn, view, 1) }"), vec!["S0409", "not a top-level function"]),
+        (with("fn f(): Html<Never> { let of = Island.of; of(start, turn, draw, 1) }"), vec!["S0409", "`Island.of` can only be called"]),
+        (
+            with("fn any<a: ToText>(x: a): Int { Text.length(\"${x}\") }\nfn f(): Html<Never> { Island.of(any, turn, draw, 1) }"),
+            vec!["S0409", "`Island.of` needs a function without trait bounds"],
+        ),
+        (
+            with("fn from(g: fn(Int) -> Int): Int { g(1) }\nfn f(g: fn(Int) -> Int): Html<Never> { Island.of(from, turn, draw, g) }"),
+            vec!["S0409", "an island's input must be plain data", "holds a function"],
+        ),
+        (
+            with("fn from(b: Bytes): Int { Bytes.size(b) }\nfn f(b: Bytes): Html<Never> { Island.of(from, turn, draw, b) }"),
+            vec!["S0409", "holds a value of type `Bytes`"],
+        ),
+        (with("fn from(s: Secret<Text>): Int { 1 }\nfn f(s: Secret<Text>): Html<Never> { Island.of(from, turn, draw, s) }"), vec!["S0409", "holds a secret"]),
+        (
+            with("fn now(n: Int): Int / {Clock} { Clock.now() }\nfn f(): Html<Never> / {Clock} { Island.of(now, turn, draw, 1) }"),
+            vec!["S0403", "performs `Clock`"],
+        ),
+        (
+            with("fn from<a>(x: a): Int { 1 }\nfn f<a>(x: a): Html<Never> { Island.of(from, turn, draw, x) }"),
+            vec!["S0409", "there for every reader to see", "of any type"],
+        ),
+        (with("fn from<a>(x: a): Int { 1 }\nfn f<a>(x: a): Html<Never> { Island.of(from, turn, draw, [Some(x)]) }"), vec!["S0409", "of any type"]),
+        (
+            with(&format!("{card}fn from(c: Card): Int {{ 1 }}\nfn f(c: Card): Html<Never> {{ Island.of(from, turn, draw, c) }}")),
+            vec!["S0409", "holds a `Card`, which is opaque"],
+        ),
+        (
+            with(&format!(
+                "{card}type Box<a> = {{ it: Option<a> }}\ntype Deck = {{ all: List<Box<Card>> }}\nfn from(d: Deck): Int {{ 1 }}\nfn f(d: Deck): Html<Never> {{ Island.of(from, turn, draw, d) }}"
+            )),
+            vec!["S0409", "holds a `Card`, which is opaque"],
+        ),
+    ];
+    let refused: Vec<(&str, &[&str])> = refused.iter().map(|(src, says)| (src.as_str(), says.as_slice())).collect();
+    all_refused(&refused).await;
+    all_fine(&[&with("type In = { from: Option<Int>, all: List<Json>, by: Result<Text, Bool> }\nfn from(i: In): Int { Option.withDefault(i.from, 0) }\nfn f(i: In): Html<Never> { Island.of(from, turn, draw, i) }"),
+        &with("type Box<a> = { it: Option<a> }\nfn from(b: Box<List<Int>>): Int { 1 }\nfn f(): Html<Never> { Island.of(from, turn, draw, Box { it: Some([1]) }) }"),
+        // The type names the function with the call.
+        &with(&format!("{card}fn from(c: Card): Int {{ 1 }}\nfn card.shown(c: Card): Html<Never> {{ Island.of(from, turn, draw, c) }}")),
+    ]).await;
+}
+
+#[tokio::test]
 async fn jobs_and_workflows_are_named_and_carry_only_data() {
     all_refused(&[
         ("fn work<a: Show>(x: a): Unit { () }\nfn f(): Unit / {Jobs} { Jobs.enqueue(work, 1) }", &["S0406", "`Jobs.enqueue` needs a function without trait bounds"]),

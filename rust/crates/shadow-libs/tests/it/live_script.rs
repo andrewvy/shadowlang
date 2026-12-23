@@ -3,13 +3,20 @@
 //!
 //! LIVE_SCRIPT=write cargo test -p shadow-libs --test it live_script
 
-use crate::common::{Loaded, load};
+use crate::common::{Loaded, load, load_as};
 use serde_json::{Value as Json, json};
-use shadow_runtime::{Value, show_value};
+use shadow_core::asset::read_asset_body;
+use shadow_runtime::handlers::{FrozenDefs, StaticHandler};
+use shadow_runtime::island::cores;
+use shadow_runtime::{Runtime, RuntimeOptions, Value, show_value};
+use shadow_store::{MemoryStore, ObjectStore};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[path = "live/random.rs"]
 mod random;
+#[path = "live/views.rs"]
+mod views;
 
 fn runtime(file: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../shadow-runtime").join(file)
@@ -19,15 +26,11 @@ fn read(file: &str) -> String {
     std::fs::read_to_string(runtime(file)).unwrap().replace("\r\n", "\n")
 }
 
-/// Every function of `code`, as the JSON the translator reads. Functions that call each other have a hash together.
-async fn cores(code: &mut Loaded) -> Vec<Json> {
-    let all = code.cb.storage_closure(code.ns.values().cloned()).await.unwrap();
-    let hashes = all.iter().flat_map(|h| std::iter::once(h.to_string()).chain((0..40).map(move |i| format!("{h}.{i}"))));
-    let defs = hashes.filter_map(|hash| {
-        let core = serde_json::to_string(&*code.cb.try_def(&hash)?).unwrap();
-        Some(json!({ "hash": hash, "core": core }))
-    });
-    defs.collect()
+/// What the translator is given. `entries` are the functions that `begin` gets.
+struct Program<'a> {
+    entries: Vec<&'a str>,
+    effect: &'a str,
+    page: &'a str,
 }
 
 /// The script that starts with `start` and goes on with `next`. `page` answers the operations of `effect`.
@@ -36,15 +39,32 @@ async fn script(code: &mut Loaded, start: &str, next: &str, effect: &str, page: 
 }
 
 async fn made(code: &mut Loaded, start: &str, next: &str, effect: &str, page: &str) -> Result<String, String> {
-    let translator = load(&[&read("live/to_js.shd")]).await;
-    let program = json!({
-        "defs": cores(code).await,
-        "start": code.ns[start],
-        "next": code.ns[next],
-        "effect": effect,
-        "builtins": read("live/builtins.js"),
-        "page": page,
-    });
+    translated(code, Program { entries: vec![start, next], effect, page }).await
+}
+
+async fn translator() -> Loaded {
+    load(&[&read("live/rules.shd"), &read("live/to_js.shd")]).await
+}
+
+impl Program<'_> {
+    /// With all the code that it reaches.
+    fn json(&self, code: &Loaded) -> Result<Json, String> {
+        let entries: Vec<_> = self.entries.iter().map(|n| code.ns[*n].clone()).collect();
+        Ok(json!({
+            "defs": cores(&*FrozenDefs::of(&code.cb), &entries).map_err(|e| e.text.clone())?,
+            "entries": entries,
+            "given": [],
+            "assets": [],
+            "effect": self.effect,
+            "builtins": read("live/builtins.js"),
+            "page": self.page,
+        }))
+    }
+}
+
+async fn translated(code: &mut Loaded, p: Program<'_>) -> Result<String, String> {
+    let translator = translator().await;
+    let program = p.json(code)?;
     let made = translator.runtime(20_000_000_000).call(&translator.ns["toJs"], vec![Value::json(program)]).map_err(|e| e.text.clone()).unwrap();
     match &made {
         Value::Ctor(c) => match (&*c.c, &c.a[0]) {
@@ -56,15 +76,20 @@ async fn made(code: &mut Loaded, start: &str, next: &str, effect: &str, page: &s
     }
 }
 
+/// `made`, unless it is to be written to `file` first.
+fn up_to_date(file: &str, made: &str) {
+    if std::env::var("LIVE_SCRIPT").is_ok_and(|v| v == "write") {
+        std::fs::write(runtime(file), made).unwrap();
+    }
+    assert!(made == read(file), "{file} is not what live/ makes: LIVE_SCRIPT=write cargo test -p shadow-libs --test it live_script");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_live_script_is_what_its_source_makes() {
-    let mut code = load(&[&read("live/page.shd"), &read("live/live.shd")]).await;
+    let mut code = load(&[&read("live/page.shd"), &read("live/dom.shd"), &read("live/live.shd")]).await;
     let effect = code.ns["Page"].clone();
-    let made = script(&mut code, "live.start", "live.next", &effect, &read("live/page.js")).await;
-    if std::env::var("LIVE_SCRIPT").is_ok_and(|v| v == "write") {
-        std::fs::write(runtime("data/live.js"), &made).unwrap();
-    }
-    assert!(made == read("data/live.js"), "data/live.js is not what live/ makes: LIVE_SCRIPT=write cargo test -p shadow-libs --test it live_script");
+    let made = script(&mut code, "live.start", "live.next", &effect, &format!("{}\n{}", read("live/page.js"), read("live/begin.js"))).await;
+    up_to_date("data/live.js", &made);
 }
 
 /// Runs a script in Node: what it prints, or None where Node is not installed.
@@ -146,6 +171,76 @@ async fn small_programs_answer_the_same() {
     }
 }
 
+/// What `live/rules.shd` lets markup hold in the browser is what the server lets it hold.
+#[tokio::test(flavor = "multi_thread")]
+async fn markup_may_hold_the_same_in_the_browser() {
+    use shadow_runtime::html;
+    let source = "fn t.tag(t: Text): Bool { !Option.isSome(rules.tag(t)) }\nfn t.attr(t: Text): Bool { !Option.isSome(rules.attr(t)) }";
+    let code = load(&[&read("live/rules.shd"), source]).await;
+    let yes = |name: &str, x: &str| match code.call(name, vec![Value::text(x)]) {
+        Ok(Value::Bool(b)) => b,
+        other => panic!("{name} of {x:?}: {:?}", other.map(|v| show_value(&v))),
+    };
+    let mut names: Vec<String> = "script base object embed applet frame frameset iframe animate animatetransform set handler listener foreignobject template style svg math form a p h1 x-y x- -x x--y 1a a1 a-1 a_b a.b é SCRIPT Script live-island live-island-x onclick ONCLICK OnClick on o only srcdoc srcDoc live-on live-app live-src live LIVE-ON http-equiv HTTP-EQUIV :a _a a: a=b a>b a/b"
+        .split(' ')
+        .map(String::from)
+        .chain(["", " ", "a b", "a\n", "a\0", "\u{212a}ey", "on\u{212a}", "\u{17f}rc", "ſcript", "scr\u{131}pt", "a\u{301}"].map(String::from))
+        .chain(html::VOID.iter().chain(html::URL_ATTRS).flat_map(|n| [n.to_string(), n.to_uppercase()]))
+        .collect();
+    // Every character alone, after an `a`, and before one.
+    names.extend((0..0x180u32).filter_map(char::from_u32).flat_map(|c| [c.to_string(), format!("a{c}"), format!("{c}a")]));
+    for x in &names {
+        // A Text is NFC.
+        let Value::Text(x) = Value::text(x.as_str()) else { panic!() };
+        let nothing = Value::list(vec![]);
+        let Value::List(none) = &nothing else { panic!() };
+        assert_eq!(yes("t.tag", &x), html::element(&x, none, none).is_ok(), "<{x:?}>");
+        assert_eq!(yes("t.attr", &x), html::attr(&x, None).is_ok(), "{x:?}=");
+        assert_eq!(yes("rules.void", &x), html::VOID.contains(&&*x), "{x:?} is empty");
+        assert_eq!(yes("rules.links", &x), html::URL_ATTRS.contains(&&*x), "{x:?} is a link");
+    }
+    let (schemes, marks) = (
+        [
+            "javascript",
+            "JavaScript",
+            "java script",
+            "data",
+            "http",
+            "HTTPS",
+            "mailto",
+            "tel",
+            "vbscript",
+            "",
+            "x",
+            "1x",
+            "a+b.c-d",
+            "ｊavascript",
+            "é",
+            "/a",
+            "?a",
+            "#a",
+            ".",
+        ],
+        ["", " ", "\t", "\n", "\0", "\u{7f}", "\u{85}", "\u{a0}", "\u{ad}", "\u{200b}", "\u{feff}", "\u{2028}", "/", "&"],
+    );
+    for s in schemes {
+        for m in marks {
+            for url in [
+                format!("{m}{s}:alert(1)"),
+                format!("{s}{m}:alert(1)"),
+                format!("{s}:{m}//a.b/c?d=e:f"),
+                format!("{s}{m}"),
+                format!("j{m}{s}:{m}x"),
+                format!("{m}{m}{s}{m}:"),
+            ] {
+                let Value::Text(url) = Value::text(url.as_str()) else { panic!() };
+                let Ok(Value::Text(link)) = code.call("rules.link", vec![Value::Text(url.clone())]) else { panic!("{url:?}") };
+                assert_eq!(&*link, html::safe_url(&url), "{url:?}");
+            }
+        }
+    }
+}
+
 /// Random programs, with nested Options, functions that call themselves last, and effects whose order shows. For a longer run:
 /// `LIVE_SEED=100 LIVE_COUNT=500 cargo test -p shadow-libs --test it random_programs`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -203,23 +298,31 @@ async fn what_happens_keeps_its_order() {
     }
 }
 
+/// Generic functions, traits, `?`, `Fail` and the rest of the language.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rest_of_the_language_answers_the_same() {
+    compare(include_str!("live/language.shd"), "language").await;
+}
+
 /// What the translator doesn't know, it names: nothing is left out without a word.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_does_not_run_in_the_browser_is_refused() {
     let cases = [
         (
-            "type Card = { id: Int, note: Text }\nimpl Eq<Card> { fn eq(a: Card, b: Card): Bool { a.id == b.id } }\nfn go(n: Int): Bool { List.contains([Card { id: n, note: \"a\" }], Card { id: 1, note: \"b\" }) }",
-            "comparing by",
+            "type Card = { id: Int, note: Text }\nimpl Eq<Card> { fn eq(a: Card, b: Card): Bool { a.id == b.id } }\ntype Deck = { top: Card }\nfn go(n: Int): Bool { Deck { top: Card { id: n, note: \"a\" } } == Deck { top: Card { id: 1, note: \"b\" } } }",
+            "with an impl of its own inside",
         ),
-        ("fn same<a: Eq>(x: a, y: a): Bool { x == y }\nfn go(n: Int): Bool { same(n, 1) }", "does not run in the browser"),
+        ("fn go(n: Int): Bool { Option.isSome(Text.toInt(Hash.of(Json.from(n)))) }", "Hash.of does not run in the browser"),
         ("table notes: Table<Text, Text>\nfn go(n: Int): Option<Text> / {Db<notes>} { Table.get(notes, Int.toText(n)) }", "does not run in the browser"),
         ("fn go(n: Int): Unit / {Log} { Log.info(Int.toText(n)) }", "Log.info does not run in the browser"),
-        ("fn go(n: Int): Result<Int, Text> { catch(fn() => if n == 1 { Fail.fail(\"no\") } else { n }) }", "does not run in the browser"),
+        // JavaScript's `try` takes what `f` fails with, which is for the caller of `quiet`.
         (
-            "fn half(n: Int): Option<Int> { if n % 2 == 0 { Some(n / 2) } else { None } }\nfn go(n: Int): Option<Int> { Some(half(n)? + 1) }",
-            "try does not run in the browser",
+            "fn quiet<a, e>(f: fn() -> a / {e}, n: Int): Result<a, Text> / {e} { catch(fn() => if n > 100 { Fail.fail(\"big\") } else { f() }) }\nfn go(n: Int): Result<Text, Text> { catch(fn() => match quiet(fn() => if n > 1 { Fail.fail(\"mine\") } else { n }, n) { Ok(x) => \"${x}\", Err(why) => why }) }",
+            "catches failures around a function that it is given",
         ),
-        ("fn go(n: Int): Text { Show.show([n]) }", "does not run in the browser"),
+        ("fn key(): Text @Secret { \"k\" }\nfn go(n: Int): Int { let _ = key(); n }", "gives a @Secret"),
+        ("type Kept = { n: Int, key: Text @Secret }\nfn go(n: Int): Int { Kept { n, key: \"k\" }.n }", "key of Kept is a @Secret"),
+        ("fn go(n: Int): Html<Int> { <p live-src=\"/part\">{n}</p> }", "attribute live-src does nothing in an island"),
     ];
     for (source, why) in cases {
         let mut code = load(&[source]).await;
@@ -228,6 +331,146 @@ async fn what_does_not_run_in_the_browser_is_refused() {
             Err(said) => assert!(said.contains(why), "{source}\nwas refused with: {said}"),
         }
     }
+}
+
+/// `CHROME`, or one that is installed.
+fn chrome() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("CHROME") {
+        return Some(path.into());
+    }
+    let names = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"];
+    std::env::split_paths(&std::env::var_os("PATH")?).flat_map(|dir| names.map(|n| dir.join(n))).find(|p| p.is_file())
+}
+
+/// The script of an island on a page: where it is, and what it is.
+async fn script_of(code: &Loaded, page: Value) -> (String, String) {
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let handler = Arc::new(StaticHandler::new(store.clone(), Default::default()));
+    let rt = Runtime::new(FrozenDefs::of(&code.cb), RuntimeOptions { handler, granted: None, fuel: Some(50_000_000) });
+    rt.call(&code.ns["t.page"], vec![page]).unwrap_or_else(|e| panic!("{}", e.text));
+    let recipe = rt.take_linked().remove(0);
+    let Value::Asset(made) = rt.realize(&recipe).unwrap_or_else(|e| panic!("{}", e.text)) else { panic!() };
+    let key = shadow_runtime::handlers::cache_output_key(&made.meta.sha256);
+    let bytes = read_asset_body(&key, &store.get(&key).await.unwrap().unwrap().body).unwrap().1;
+    (format!("/_shadow/i/{}", recipe.hex()), String::from_utf8(bytes).unwrap())
+}
+
+/// Runs a script of `tests/js` in Chrome with this case, unless there is no Chrome here.
+fn in_chrome(js: &str, case: serde_json::Value) {
+    let must = cfg!(target_os = "linux") && std::env::var_os("CI").is_some();
+    let Some(chrome) = chrome() else {
+        assert!(!must, "CI has to have Chrome for this test");
+        eprintln!("Chrome is not installed: skipping");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("case.json");
+    std::fs::write(&file, case.to_string()).unwrap();
+    let Ok(out) = std::process::Command::new("node").arg(runtime(js)).arg(chrome).arg(&file).output() else {
+        assert!(!must, "CI has to have Node for this test");
+        eprintln!("Node is not installed: skipping");
+        return;
+    };
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && said.trim() == "ok", "{said}");
+}
+
+/// Browsers keep a script for good, so another script has another address. What makes one is part of its address, but for the
+/// Rust side: count up `MAKER` in shadow-runtime/src/island.rs when that is what changed.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_script_has_another_address() {
+    let mut now = serde_json::Map::new();
+    for (name, source) in [("fields", include_str!("live/fields.shd")), ("kinds", include_str!("live/kinds.shd"))] {
+        let (address, script) = script_of(&load(&[source]).await, Value::Int(1)).await;
+        now.insert(name.into(), json!({ "address": address, "sha256": shadow_core::asset::sha256_hex(script.as_bytes()) }));
+    }
+    let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/it/live/scripts.json");
+    let was: Json = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    for (name, is) in &now {
+        let same = was[name]["address"] == is["address"] && was[name]["sha256"] != is["sha256"];
+        assert!(!same, "{name} is another script at the same address: count up MAKER in shadow-runtime/src/island.rs");
+    }
+    let now = Json::Object(now);
+    if std::env::var("LIVE_SCRIPT").is_ok_and(|v| v == "write") {
+        std::fs::write(&file, format!("{}\n", serde_json::to_string_pretty(&now).unwrap())).unwrap();
+    } else {
+        assert!(now == was, "islands have other scripts now, at other addresses. Note them: LIVE_SCRIPT=write cargo test -p shadow-libs --test it live_script");
+    }
+}
+
+/// `live/fields.shd`: typing, waiting for a pause, boxes, lists, rows that move, two islands on one page.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_island_leaves_the_reader_what_is_theirs() {
+    let code = load(&[include_str!("live/fields.shd")]).await;
+    let (address, script) = script_of(&code, Value::Int(5)).await;
+    let Ok(Value::Text(page)) = code.call("t.whole", vec![Value::Int(5)]) else { panic!() };
+    let kinds = load(&[include_str!("live/kinds.shd")]).await;
+    let (at, does) = script_of(&kinds, Value::Int(0)).await;
+    let Ok(Value::Text(whole)) = kinds.call("t.whole", vec![Value::Int(0)]) else { panic!() };
+    let kinds = json!({ "code": at, "script": does, "page": &*whole });
+    in_chrome("tests/js/fields.cjs", json!({ "csp": shadow_runtime::html::csp(), "code": address, "script": script, "page": &*page, "kinds": kinds }));
+}
+
+/// `live/drawing.shd` draws a random page for each number. What the browser has after some of them, one after the other, is
+/// what the interpreter renders for the last. For a longer run: `LIVE_SEED=1000 LIVE_COUNT=600`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_island_draws_what_the_interpreter_renders() {
+    let from = |name: &str, or: i64| std::env::var(name).map_or(or, |v| v.parse().unwrap());
+    let (seed, count) = (from("LIVE_SEED", 1), from("LIVE_COUNT", 120));
+    let code = load_as(&[include_str!("live/drawing.shd")], true).await;
+    let text = |name: &str, n: i64| match code.call(name, vec![Value::Int(n)]) {
+        Ok(Value::Text(t)) => t.to_string(),
+        other => panic!("{name} of {n}: {:?}", other.map(|v| show_value(&v))),
+    };
+    let (address, script) = script_of(&code, Value::Int(seed)).await;
+    let states: Vec<_> = (seed..seed + count).map(|n| json!({ "n": n, "html": text("t.drawn", n) })).collect();
+    let starts: Vec<_> = (0..count / 6)
+        .map(|i| {
+            let then: Vec<_> = (0..10).map(|k| states[((i * 6 + k * 7 + 1) % count) as usize].clone()).collect();
+            json!({ "of": format!("page {i}"), "code": address, "script": script, "page": text("t.whole", seed + i), "html": text("t.drawn", seed + i), "states": then })
+        })
+        .collect();
+    in_chrome("tests/js/island.cjs", json!({ "csp": shadow_runtime::html::csp(), "starts": starts }));
+}
+
+/// Random views of a model that lives on: only what a change touches is drawn again, and that has to be enough. For a longer
+/// run: `LIVE_SEED=1000 LIVE_COUNT=200`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_island_draws_again_what_changed() {
+    let from = |name: &str, or: u64| std::env::var(name).map_or(or, |v| v.parse().unwrap());
+    let (seed, count) = (from("LIVE_SEED", 1), from("LIVE_COUNT", 8));
+    let mut work = (seed..seed + count).map(|at| {
+        // Debug builds need more stack for deep programs than a worker has.
+        let run = std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                let source = views::Views::new(at).program();
+                let code = load(&[&source]).await;
+                let mut r = random::Random::new(at);
+                let (first, then) = (r.below(1000) as i64, (0..30).map(|_| r.below(100_000) as i64).collect::<Vec<_>>());
+                let args = vec![Value::Int(first), Value::list(then.iter().map(|n| Value::Int(*n)).collect())];
+                let drawn = match code.call("t.after", args) {
+                    Ok(Value::List(all)) => all.iter().map(|t| if let Value::Text(t) = t { t.to_string() } else { panic!() }).collect::<Vec<_>>(),
+                    other => panic!("LIVE_SEED={at}: {:?}\n{source}", other.map(|v| show_value(&v))),
+                };
+                let Ok(Value::Text(page)) = code.call("t.whole", vec![Value::Int(first)]) else { panic!() };
+                let (address, script) = script_of(&code, Value::Int(first)).await;
+                let states: Vec<_> = then.iter().zip(&drawn[1..]).map(|(n, html)| json!({ "n": n, "html": html })).collect();
+                json!({ "of": format!("LIVE_SEED={at}"), "code": address, "script": script, "page": &*page, "html": drawn[0], "states": states })
+            })
+        });
+        run.unwrap()
+    });
+    let mut starts = vec![];
+    loop {
+        // Four at once.
+        let now: Vec<_> = work.by_ref().take(4).collect();
+        if now.is_empty() {
+            break;
+        }
+        starts.extend(now.into_iter().map(|w| w.join().unwrap_or_else(|why| std::panic::resume_unwind(why))));
+    }
+    in_chrome("tests/js/island.cjs", json!({ "csp": shadow_runtime::html::csp(), "starts": starts }));
 }
 
 /// What an expression says to `Say` and how it fails stay, also where its value is read only sometimes, or never.

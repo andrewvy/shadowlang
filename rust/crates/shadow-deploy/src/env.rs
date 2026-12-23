@@ -1959,7 +1959,13 @@ impl Environments {
         };
         // Static recipes: made here, before the swap, so no visitor waits for one.
         let (outputs, recipe_problems) = self.static_outputs(&roots, &cur).await?;
-        blocked.extend(recipe_problems);
+        // What runs a recipe knows code by its hash.
+        let named = |word: &str| match ns.iter().find(|(_, h)| h.as_str() == word) {
+            Some((name, _)) => name.to_string(),
+            None if word.starts_with("sh2_") => short_hash(word).to_string(),
+            None => word.to_string(),
+        };
+        blocked.extend(recipe_problems.iter().map(|p| p.split(' ').map(named).collect::<Vec<_>>().join(" ")));
         ph.done("static recipes");
         ph.done("tests");
         if config.policy.require_tests {
@@ -2182,7 +2188,7 @@ impl Environments {
         opts: &PromoteOptions,
     ) -> Result<(Vec<String>, Vec<String>)> {
         let store = self.store();
-        let (pending, _) = shadow_runtime::background::scan(&*store, env).await.map_err(store_err)?;
+        let pending = shadow_runtime::background::pending(&*store, env).await.map_err(store_err)?;
         let mut waiting: IndexMap<&(Vec<String>, Runs), usize> = IndexMap::new();
         for job in pending.iter().filter_map(|p| next.jobs.get(&p.entry.f)) {
             *waiting.entry(job).or_insert(0) += 1;
@@ -2350,7 +2356,7 @@ impl Environments {
     /// The outputs of the recipes a version's pages link with inputs fixed in the code, made now
     /// on this machine: every pure definition that takes nothing and can give a page or a recipe
     /// is run, the recipes it links are made (or taken from the version served now), and their
-    /// files are kept by hash under `cache/outputs/`. A recipe that fails blocks the promote.
+    /// files are kept by hash under `cache/outputs/`. So are the scripts of all islands. One that fails blocks the promote.
     async fn static_outputs(&mut self, roots: &[String], cur: &EnvRecord) -> Result<(Vec<Value>, Vec<String>)> {
         fn gives_page(t: &Type) -> bool {
             match t {
@@ -2372,7 +2378,11 @@ impl Environments {
             .map(|(h, _)| h.clone())
             .collect();
         cands.sort();
-        if cands.is_empty() {
+        // The scripts of islands are made from the code alone, whatever page they are on.
+        let ours = |h: &str| reached.contains(h.split('.').next().unwrap_or(h));
+        let mut islands: Vec<_> = defs.0.iter().filter(|(h, _)| ours(h)).flat_map(|(h, d)| shadow_runtime::island::recipes_in(h, d)).collect();
+        islands.sort_by(|a, b| a.key.cmp(&b.key));
+        if cands.is_empty() && islands.is_empty() {
             return Ok((vec![], vec![]));
         }
         // What the version served now already made: kept, not made again.
@@ -2389,7 +2399,7 @@ impl Environments {
         }
         let handler = Arc::new(shadow_runtime::handlers::StaticHandler::new(self.store(), before));
         let mut turns = Turns::default();
-        let mut linked = vec![];
+        let mut linked: Vec<_> = islands.into_iter().map(Arc::new).collect();
         for h in cands.into_iter().take(MAX_STATIC_PAGES) {
             let (defs, handler) = (defs.clone(), handler.clone());
             // Pages are pure: run with nothing granted, and keep the recipes they link.
@@ -2411,6 +2421,7 @@ impl Environments {
             });
             match made.await.map_err(|e| err("internal", e))? {
                 Ok(v) => outputs.push(json!({ "key": d.hex(), "value": v })),
+                Err(e) if d.work == shadow_runtime::island::WORK => problems.push(format!("an island: {}", e.text)),
                 Err(e) => problems.push(format!("recipe {} ({}) failed: {}", short_hash(&d.key), short_hash(&d.work), e.text)),
             }
         }

@@ -1,0 +1,59 @@
+// Islands: a part of a page that runs in the browser. Splitting a bill needs no
+// server, so nothing you type here leaves the page. Stands on its own.
+
+type Guest = { id: Int, name: Text, items: Int }
+
+type Bill = { guests: List<Guest>, next: Int, draft: Text, cents: Int }
+
+type NewGuest = { name: Text }
+
+type BillMsg = Total(Text) | Typed(Text) | Joined(NewGuest) | More(Int) | Less(Int)
+
+// What the server gives the island goes in here: any plain data.
+fn bill.init(names: List<Text>): Bill {
+  let guests = List.map(std.List.indexed(names), fn(p) => Guest { id: p.first, name: p.second, items: 1 });
+  Bill { guests, next: List.length(names), draft: "", cents: 6000 }
+}
+
+fn bill.change(m: Bill, id: Int, by: Int): Bill {
+  Bill { guests: List.map(m.guests, fn(g) => if g.id == id { Guest { items: std.Int.max(g.items + by, 0), ..g } } else { g }), ..m }
+}
+
+// Pure, as an island's update has to be: it can't reach a table or another server.
+fn bill.update(m: Bill, msg: BillMsg): Bill {
+  match msg {
+    Total(t) => Bill { cents: Option.withDefault(Text.toInt(t), 0) * 100, ..m },
+    Typed(t) => Bill { draft: t, ..m },
+    Joined(g) => if Text.trim(g.name) == "" { m } else {
+      Bill { guests: List.append(m.guests, Guest { id: m.next, name: Text.trim(g.name), items: 1 }), next: m.next + 1, draft: "", ..m }
+    },
+    More(id) => bill.change(m, id, 1),
+    Less(id) => bill.change(m, id, 0 - 1),
+  }
+}
+
+fn bill.share(m: Bill, g: Guest): Int {
+  let all = List.sum(List.map(m.guests, fn(x) => x.items));
+  if all == 0 { 0 } else { m.cents * g.items / all }
+}
+
+fn bill.money(cents: Int): Text { "${cents / 100}." ++ std.Text.padStart(Int.toText(cents % 100), 2, "0") }
+
+fn bill.view(m: Bill): Html<BillMsg> {
+  <section>
+    <label>Total <input type="number" value={m.cents / 100} on:input={Total} /></label>
+    <ul>{List.map(m.guests, fn(g) =>
+      <li key={g.id}>{g.name}: {bill.money(bill.share(m, g))} <button on:click={Less(g.id)}>-</button> {g.items} <button on:click={More(g.id)}>+</button></li>)}</ul>
+    <form on:submit={Joined}><input name="name" value={m.draft} on:input={Typed} /><button>Add</button></form>
+  </section>
+}
+
+// The page itself is made by the server; the island is one part of it.
+fn bill.page(): Response {
+  Response.html(200, Html.page("Split the bill", <main><h1>Split the bill</h1>{Island.of(bill.init, bill.update, bill.view, ["Ada", "Grace"])}</main>))
+}
+
+test everyonePaysForWhatTheyHad {
+  let m = List.fold([Total("90"), Joined(NewGuest { name: "Edsger" }), More(0)], bill.init(["Ada", "Grace"]), bill.update);
+  List.map(m.guests, fn(g) => bill.money(bill.share(m, g))) == ["45.00", "22.50", "22.50"]
+}

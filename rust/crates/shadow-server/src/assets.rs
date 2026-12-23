@@ -1,5 +1,6 @@
 //! Serving assets: `GET /_shadow/a/<sha256>.<ext>` for source assets and the files recipes made,
-//! and `GET /_shadow/d/<key>` for a recipe linked in a page, by its key.
+//! `GET /_shadow/d/<key>` for a recipe linked in a page, by its key, and `GET /_shadow/i/<key>` for
+//! the script of an island. The page's own script adds one from there, and no app can put anything there.
 //!
 //! An asset's URL is the hash of its bytes, so its answer never changes: it is served with a
 //! year of `immutable` caching. Only assets the loaded code declares are served, and the bytes
@@ -15,10 +16,12 @@ use std::sync::Mutex;
 pub const ASSET_PREFIX: &str = "/_shadow/a/";
 pub const DERIVED_PREFIX: &str = "/_shadow/d/";
 
-/// The recipe key (64 hex digits) a request path names, if it is a recipe URL.
-pub fn parse_derived(path: &str) -> Option<&str> {
-    let hex = path.strip_prefix(DERIVED_PREFIX)?;
-    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())).then_some(hex)
+/// The recipe key (64 hex digits) a request path names, if it is a recipe URL, and whether it is
+/// that of an island's script.
+pub fn parse_derived(path: &str) -> Option<(&str, bool)> {
+    let script = path.strip_prefix(shadow_runtime::island::PREFIX);
+    let hex = script.or_else(|| path.strip_prefix(DERIVED_PREFIX))?;
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())).then_some((hex, script.is_some()))
 }
 
 /// How many bytes of assets a server keeps in memory.

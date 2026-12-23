@@ -1416,3 +1416,30 @@ fn go(h: MailLogger): MailLogger { let at: Field<MailLogger, fn(Text) -> Unit / 
 === a path to a labelled function put together: S0345 | `.log` leads to a function whose type has a label
 type Mailer = { logger: MailLogger }
 fn go(m: Mailer): Mailer { Field.set(Field.then(.logger, .log), m, note) }
+
+=== a secret that an island's view leaves out: S0341 | `page` returns secret data
+fn start(u: User): Text { u.name }
+fn turn(m: Text, t: Text): Text { t }
+fn draw(m: Text): Html<Text> { <p>{m}</p> }
+fn page(u: User): Response { Response.html(200, Island.of(start, turn, draw, u)) }
+
+=== personal data in an island: S0341 | : Response @Personal
+fn start(t: Text): Text { t }
+fn turn(m: Text, t: Text): Text { t }
+fn draw(m: Text): Html<Text> { <p>{m}</p> }
+fn page(u: User): Response { Response.html(200, <main>{Island.of(start, turn, draw, u.email)}</main>) }
+
+=== an island with an input of any type: S0341 | `page` returns secret data
+type Msg = Next
+fn start<a>(x: a): List<a> { [x] }
+fn turn<a>(m: List<a>, _n: Msg): List<a> { m }
+fn draw<a>(m: List<a>): Html<Msg> { <p>{List.length(m)}</p> }
+fn part<a>(x: a): Html<Never> { Island.of(start, turn, draw, x) }
+fn page(u: User): Response { Response.html(200, part(u)) }
+
+=== an island whose view answers something secret: S0341
+fn start(n: Int): Int { n }
+fn turn(m: Int, t: Int): Int { t }
+fn hide(t: Text): Text @Secret { t }
+fn draw(m: Int): Html<Int> @Secret { <p>{hide("x")}</p> }
+fn page(): Response { Response.html(200, Island.of(start, turn, draw, 1)) }

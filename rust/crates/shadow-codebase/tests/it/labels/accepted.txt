@@ -634,3 +634,9 @@ fn go(m: Mailer, u: User): Mailer / {Log} { Field.get(.logger.log, m)(u.email); 
 === a path to another field of its record given away
 fn put<r, a>(p: Field<r, a>, x: r, v: a): r { Field.set(p, x, v) }
 fn go(h: MailLogger): MailLogger { put(.n, h, 2) }
+
+=== an island that starts with what anyone may see
+fn start(t: Text): Text { t }
+fn turn(m: Text, t: Text): Text { t }
+fn draw(m: Text): Html<Text> { <p>{m}</p> }
+fn page(u: User): Response { Response.html(200, Island.of(start, turn, draw, u.name)) }

@@ -624,6 +624,14 @@ impl EffectHandler for LiveHandler {
                 {
                     return Ok(Value::opt(shadow_runtime::value::from_json(j).ok()));
                 }
+                // Which script an island has is never read from the environment's data, where others may write.
+                let script = |v: &Value| matches!(v, Value::Asset(a) if a.h == shadow_runtime::island::ASSET);
+                if op == "Derive.keep"
+                    && let Some(v) = args.get(1).filter(|v| script(v))
+                {
+                    self.statics.write().unwrap().insert(text(0).trim_start_matches("sh2_").to_string(), shadow_runtime::value::to_json(v));
+                    return Ok(v.clone());
+                }
                 let key = derived_key(&self.env, &text(0));
                 let store = self.store.clone();
                 let body = (op == "Derive.keep").then(|| shadow_runtime::value::to_json(args.get(1).unwrap_or(&Value::Unit)).to_string());
@@ -640,6 +648,7 @@ impl EffectHandler for LiveHandler {
                     Some(b) => Some(nested::from_str(&b).map_err(store_err).and_then(|j| shadow_runtime::value::from_json(&j).map_err(store_err))?),
                     None => None,
                 };
+                let v = v.filter(|v| !script(v));
                 Ok(if op == "Derive.keep" { v.unwrap_or_else(|| args.get(1).cloned().unwrap_or_default()) } else { Value::opt(v) })
             }
             "Jobs.enqueue" | "Jobs.enqueueAt" | "Jobs.enqueueOnce" => {

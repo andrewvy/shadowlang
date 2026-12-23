@@ -1803,6 +1803,50 @@ fn shop.page(): Response / {Events} {
 
 **Testing.** `update` and `view` are plain functions: call them in tests, and use `Html.render(view(m))` to look at the page as text.
 
+### Islands: parts of a page that run in the browser
+
+A live view asks the server about every click. Some parts of a page don't need it: a calculator, a filter over a list that is already there, a form that shows more fields as you go. Make such a part an **island**: `Island.of(init, update, view, input)` puts it in any page, and from then on it runs in the browser, in Shadowlang. There is no JavaScript to write and nothing to build. [`examples/tutorial/18-islands.shd`](../examples/tutorial/18-islands.shd) splits a bill:
+
+```sh
+shadow save 18-islands.shd --intent "split a bill"
+shadow env set dev --route "GET /bill=bill.page"
+shadow promote
+shadow serve
+```
+
+```shadow
+fn bill.init(names: List<Text>): Bill { ... }
+fn bill.update(m: Bill, msg: BillMsg): Bill { ... }
+fn bill.view(m: Bill): Html<BillMsg> { ... }
+
+fn bill.page(): Response {
+  Response.html(200, Html.page("Split the bill", <main>
+    <h1>Split the bill</h1>
+    {Island.of(bill.init, bill.update, bill.view, ["Ada", "Grace"])}
+  </main>))
+}
+```
+
+The three functions have the shape that a live view's have, with the same messages, events, `key` and `live-debounce`. What differs:
+
+| | Live view | Island |
+| --- | --- | --- |
+| Runs | on the server, over a WebSocket | in the browser, also when the connection is gone |
+| `update` may | perform the route's effects | only make the next model: `init`, `update` and `view` are pure, and each has a name of its own |
+| Is | a whole page | a part of any page, also of a live view, as often as you like |
+| Starts with | what the server knows | `input`, which `init` takes: any plain data |
+
+- **The page is there at once.** The server draws the first view, and the browser takes it up as it is.
+- **Everything in an island is public.** Whoever opens the page can read its code and its `input`, and can change what it does. So check what it sends you, as with any request. A secret in the input is refused, and so are code that makes one and an opaque type that the function with the call can't open. Say what type the input has: a type parameter could be anything.
+- **To the server and back.** Let a plain form in the island send what was made: `<form method="post" action="/bills"><input type="hidden" name="cents" value={m.cents} />...`. Or use a live view for the part that needs tables.
+- **An island in a live view** keeps its state while the page around it changes. It starts again when its `input` is another one.
+- **Lists stay quick.** What a part of the view reads tells when to draw it again, and a row whose data is the same isn't drawn again. Rows are the same as long as `update` leaves them alone, so give `List.map` the model's own list where you can, and a list made anew for each view (such as `std.List.indexed(m.rows)`) only where it is short.
+- **An error** in `update` or `view`, such as a division by 0, leaves the last page and its model, and says so below. There is no limit on steps in a browser: a loop that never ends hangs the page.
+
+**What runs there.** Records, types, `match`, generics, traits, `?`, regular `Text`, `List`, `Option`, `Json` and `Int` functions, and what `std` and libraries make of them. Effects, `Bytes`, hashes, a type's own `Eq` inside another comparison and a `catch` around a function that was passed in don't. Nor do `live-src` and the other attributes that load or change a part of a page: the island changes its part itself. `shadow promote` makes the script of every island and refuses the ones it can't make, with the reason: `an island: this can't run in a browser: ...`. A script of its own is about 8 KB compressed for a small island, kept by the browser for good.
+
+**Testing.** The same functions run on the server, so `shadow test` tests them like any other.
+
 ### Work outside requests: schedules and jobs
 
 Some work shouldn't make a request wait (sending a welcome mail), and some work has no request at all (a nightly report). Jobs and schedules cover both. They run inside your own `shadow serve` processes, on your own infrastructure: the servers share the work through the app's data store (section 10), so any number of them can run and each job or scheduled run happens once. Nothing runs on the Hub, and a Hub that is down doesn't stop them. [`examples/tutorial/13-background.shd`](../examples/tutorial/13-background.shd) has both:
@@ -3190,6 +3234,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Jobs (effect `Jobs`) | `Jobs.enqueue(f, x)`, `Jobs.enqueueAt(at, f, x)`, `Jobs.enqueueOnce(key, f, x)` (returns `Bool`) |
 | Workflows | `Workflows.start(f, x)` (the run's id), `Workflows.signal(run, signal, value)` (returns `Bool`), `signal name: Type` (declares a `Signal<Type>`); in a workflow (effect `Durable`): `Durable.sleep(ms)`, `Durable.wait(signal, ms)` (an `Option`), `Durable.all(fs)` |
 | Live views | `Live.app(title, init, update, view)`, `Live.appWith(title, init, update, view, subscriptions)`, `Sub.topic(topic, f)`, `Sub.every(ms, msg)`, `Sub.task(key, work, done)` |
+| Islands | `Island.of(init, update, view, input)` (a part of a page that runs in the browser) |
 | Task | `Task.both(f, g)` (a `Pair`), `Task.all(fs)`, `Task.map(xs, f)` (8 at once), `Task.mapUpTo(xs, limit, f)` (1 to 16), `Task.race(fs)`, `Task.timeout(ms, f)` (an `Option`, effect `Clock`); at most 16 functions of one request wait at once |
 | Bytes | `Bytes.fromText`, `.toText` (returns `Option`), `.size`, `.get(b, i)`, `.slice(b, from, to)`, `.concat`, `.fromList`, `.toList`, `.base64`, `.fromBase64`, `.hex`, `.readUint(b, at, n)` and `.readInt` (big-endian, n = 1, 2, 4 or 8; `None` past the end); `std.Bytes.base64url`, `.fromBase64url`, `.fromHex`, `.startsWith` |
 | Keys, hashes, trust | `Signing.newKey()` (effect `Random`), `Signing.publicKey(key)`, `Signing.sign(key, bytes)`, `Signing.verify(publicKey, bytes, sig)`, `Signing.sshsig(key, bytes, namespace)`, `Sshsig.verify(sig, bytes, namespace, publicKeyLine)` (keys are `Secret<Text>`); `Json.canonical`, `Json.without(j, field)`, `Hash.of(j)`, `Hash.matches(h, j)`; `Trust.verify(log, pinnedRoot)`, `Trust.checkSig(log, pinnedRoot, payload, namespace, sig, now)`, `Records.verify(record, log, pinnedRoot, publishedKey)`, `Records.keyPath`, `Records.hash` |

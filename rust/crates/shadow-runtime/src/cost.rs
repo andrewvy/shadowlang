@@ -280,6 +280,7 @@ pub(crate) fn of(name: &str) -> Cost {
         "Json.encode" | "Json.from" | "Json.canonical" => before(|a| written(arg(a, 0))),
         "Response.json" | "Request.withJson" | "Field.cell" => before(|a| written(arg(a, 1))),
         "Hash.of" => before(|a| digested(arg(a, 0))),
+        "Island.of" => before(|a| written(arg(a, 3)).saturating_mul(2)),
         "Hash.matches" | "Derived.of" => before(|a| digested(arg(a, 1))),
         "Json.without" | "Json.list" => before(|a| cloned(arg(a, 0))),
         "Json.object" => before(|a| cloned(arg(a, 0)).saturating_add(cloned(arg(a, 1)))),

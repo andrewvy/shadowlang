@@ -1,0 +1,48 @@
+// What an island's input can hold: each value is the same in the browser as on the server, and so is what a form is read from.
+
+type Way = Up | Down(Int) | Both(Way, Option<Way>)
+type Row = { name: Text, more: Option<Option<Int>>, j: Json, way: Way, big: Int, opt: Option<Json>, deep: List<Option<Option<Option<Bool>>>>, at: std.Map<Text, Int>, constructor: Option<Text>, toString: Int }
+type Model = { rows: List<Row>, there: Bool }
+type Msg = Go
+
+fn row(name: Text, more: Option<Option<Int>>, j: Text, way: Way, big: Int): Row {
+  Row { name, more, j: Option.withDefault(Json.parse(j), Json.from("bad")), way, big, opt: Json.parse(j), deep: [None, Some(None), Some(Some(None)), Some(Some(Some(true)))], at: std.Map.insert(std.Map.empty(), name, big), constructor: Some(name), toString: 7 }
+}
+
+fn rows(): List<Row> {
+  [
+    row("null", None, "null", Up, 9007199254740991),
+    row("some none", Some(None), "[null, 12345678901234567890, 0.1, \"\\u0000\"]", Down(-1), 9007199254740992),
+    row("some some", Some(Some(0)), "{\"$\": 0, \"a\": \"null\", \"constructor\": 3}", Both(Up, Some(Down(9223372036854775807))), -9223372036854775807),
+    row("text", None, "\"$\"", Both(Both(Up, None), None), 0),
+  ]
+}
+
+fn way(w: Way): Text { match w { Up => "up", Down(n) => "down ${n}", Both(a, b) => "(" ++ way(a) ++ ", " ++ Option.withDefault(Option.map(b, way), "-") ++ ")" } }
+
+type One = { n: Int }
+type Names = { constructor: Text, toString: Option<Text>, hasOwnProperty: Bool, valueOf: Option<Int> }
+
+/// A form's fields come as a record of texts, but any `Json` can be read as one.
+fn forms(): Text {
+  let all = [Json.object([], []), Json.from([1]), Json.from("x"), Json.from(5), Json.from(None), Json.object(["n"], [Json.from(5)]), Json.object(["n"], [Json.from(true)]), Json.object(["n"], [Json.from("12")])];
+  Text.join(List.map(all, fn(j: Json) => {
+    let one: Result<One, Text> = Form.fromForm(j);
+    let names: Result<Names, Text> = Form.fromForm(j);
+    (match one { Ok(x) => "ok ${x.n}", Err(why) => why }) ++ ", " ++ (match names { Ok(x) => Json.encode(x), Err(why) => why })
+  }), "; ")
+}
+
+fn show(r: Row): Text {
+  let more = match r.more { None => "none", Some(None) => "some none", Some(Some(n)) => "some some ${n}" };
+  let opt = match r.opt { None => "none", Some(j) => "some " ++ Json.encode(j) };
+  let deep = Text.join(List.map(r.deep, fn(d: Option<Option<Option<Bool>>>) => match d { None => "0", Some(None) => "1", Some(Some(None)) => "2", Some(Some(Some(b))) => if b { "3 yes" } else { "3 no" } }), " ");
+  "${r.name}: ${more} | ${Json.encode(r.j)} | ${opt} | ${way(r.way)} | ${r.big} | ${deep} | ${Option.withDefault(std.Map.get(r.at, r.name), 1)} | ${Option.withDefault(r.constructor, "no")} ${r.toString}"
+}
+
+fn k.init(rows: List<Row>): Model { Model { rows, there: false } }
+fn k.update(m: Model, msg: Msg): Model { match msg { Go => Model { there: true, ..m } } }
+fn k.view(m: Model): Html<Msg> { <section><button id="go" on:click={Go}>go</button><ul>{List.map(m.rows, fn(r: Row) => <li>{if m.there { show(r) } else { "" }}</li>)}</ul><p>{if m.there { forms() } else { "" }}</p></section> }
+
+fn t.page(_n: Int): Html { Html.page("k", <main>{Island.of(k.init, k.update, k.view, rows())}<ul>{List.map(rows(), fn(r: Row) => <li>{show(r)}</li>)}</ul><p>{forms()}</p></main>) }
+fn t.whole(n: Int): Text { Html.render(t.page(n)) }

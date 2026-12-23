@@ -279,6 +279,8 @@ fn normalize(steps: &[Step], work: &Path, shared: &HashSet<String>) -> Vec<(i32,
             .replace("`Derive`, ", "")
             .replace("S0407  a recipe must be named and plain data\\n", "")
             .replace("S0407  a recipe must be named and plain data\n", "")
+            .replace("S0409  an island must be named functions and plain data\\n", "")
+            .replace("S0409  an island must be named functions and plain data\n", "")
             .replace("S0406  a job must be a named function\\n", "")
             .replace("S0406  a job must be a named function\n", "");
         // Docs came after it: the stale_docs and missing_docs lints in `shadow lint list`, and so did

@@ -15,13 +15,17 @@ pub struct Loaded {
 
 /// A codebase with std pinned and each source edited in, in order.
 pub async fn load(sources: &[&str]) -> Loaded {
+    load_as(sources, false).await
+}
+
+/// The same, of code that an earlier version may have saved.
+pub async fn load_as(sources: &[&str], saved_before: bool) -> Loaded {
     let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
     cb.init().await.unwrap();
     shadow_libs::add_std(&mut cb, "main", "human:local").await.unwrap();
     for src in sources {
-        if let Err(e) =
-            cb.edit("main", &EditRequest { source: Some(src.to_string()), author: "agent:test".into(), intent: "test".into(), ..Default::default() }).await
-        {
+        let req = EditRequest { source: Some(src.to_string()), saved_before, author: "agent:test".into(), intent: "test".into(), ..Default::default() };
+        if let Err(e) = cb.edit("main", &req).await {
             panic!("edit refused: {}", serde_json::to_string_pretty(&e.to_json()).unwrap_or_default());
         }
     }

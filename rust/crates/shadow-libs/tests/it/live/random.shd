@@ -40,3 +40,31 @@ type T<a> = Leaf | Node(a, List<T<a>>)
 fn tops<a>(t: T<a>): Option<a> { match t { Leaf => None, Node(x, _) => Some(x) } }
 fn kids<a>(t: T<a>): List<a> { match t { Leaf => [], Node(x, more) => List.append(std.List.flatMap(more, kids), x) } }
 fn wrapT<a>(x: a): T<a> { Node(x, []) }
+type Own = { x: Int, y: Text }
+impl Order<Own> { fn compare(a: Own, b: Own): Ordering { Order.compare(b.x, a.x) } }
+impl Eq<Own> { fn eq(a: Own, b: Own): Bool { a.x == b.x } }
+impl Show<Own> { fn show(o: Own): Text { "own " ++ Int.toText(o.x) } }
+impl ToText<Own> { fn toText(o: Own): Text { "<${o.y}>" } }
+fn sOwn(o: Own): Text { sInt(o.x) ++ sText(o.y) }
+trait Size<a> { fn size(x: a): Int }
+impl Size<Int> { fn size(x: Int): Int { x % 100 } }
+impl Size<Text> { fn size(x: Text): Int { Text.length(x) } }
+impl Size<Own> { fn size(x: Own): Int { sized(x.x) + sized(x.y) } }
+impl<a: Size> Size<List<a>> { fn size(x: List<a>): Int { List.fold(x, 1, fn(n: Int, y: a) => n + Size.size(y)) } }
+impl<a: Size> Size<Option<a>> { fn size(x: Option<a>): Int { match x { Some(y) => 2 * sized(y), None => 0 - 1 } } }
+fn sized<a: Size>(x: a): Int { Size.size(x) + 1 }
+fn biggest<a: Order>(xs: List<a>): Option<a> { List.fold(xs, None, fn(m: Option<a>, x: a) => match m { None => Some(x), Some(y) => if y < x { Some(x) } else { Some(y) } }) }
+fn ranked<a: Order + Show>(xs: List<a>): Text { Show.show(List.sort(xs)) ++ Show.show(biggest(xs)) ++ Show.show(List.min(xs)) }
+fn told<a: Order>(x: a, y: a): Text { match Order.compare(x, y) { Less => "less", Equal => "equal", Greater => "greater" } }
+fn signs<a: Order + Eq>(x: a, y: a): Text { Text.join(List.map([x < y, x <= y, x > y, x >= y, x == y, x != y], sBool), " ") }
+fn ask<a>(x: Option<a>): Option<a> { x }
+fn some<a>(n: Int, x: a): Option<a> { if n % 3 == 0 { None } else { Some(x) } }
+fn risk<a>(n: Int, x: a): a / {Fail<Text>} { if n % 3 == 0 { Fail.fail("risk ${n}") } else { x } }
+fn sameZ<a: Eq>(x: a, y: a): Bool { x == y }
+// With the type written down, which an impl is chosen by.
+fn bigInt(xs: List<Int>): Option<Int> { biggest(xs) }
+fn bigOwn(xs: List<Own>): Option<Own> { biggest(xs) }
+fn sortInts(xs: List<Int>): List<Int> { List.sort(xs) }
+fn sortTexts(xs: List<Text>): List<Text> { List.sort(xs) }
+fn dedupInts(xs: List<Int>): List<Int> { List.dedup(xs) }
+fn dedupTexts(xs: List<Text>): List<Text> { List.dedup(xs) }

@@ -122,23 +122,31 @@ async fn setup_on(n: usize, store: Arc<dyn ObjectStore>, served: Arc<dyn ObjectS
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
     let key = "SCHEDULE ticker every minute";
     store.put_if_absent(&bg::since_key("prod", "ticker", key), &serde_json::json!({ "since": now - ago, "key": key }).to_string()).await.unwrap();
-    let logs = Arc::new(Mutex::new(vec![]));
-    let mut servers = vec![];
-    for i in 0..n {
-        let server_envs = Environments::new(
-            Codebase::new(served.clone()),
-            Keyring::new(dir.path().join(format!("server-keys-{i}")), served.clone()).unwrap(),
-            EnvOptions::default(),
-        );
-        let l2 = logs.clone();
-        // The servers share one database, as servers of one environment do.
-        let db = shadow_db::open_database(&db_url(&dir), &[&shadow_db_sqlite::DRIVER], None, None).unwrap();
-        let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 100, background_ms: 40, db: Some(db), ..Default::default() };
-        servers.push(
-            serve(Codebase::new(served.clone()), server_envs, "prod", opts, Arc::new(move |m: &str| l2.lock().unwrap().push(m.to_string()))).await.unwrap(),
-        );
+    let mut fx = Fx { store, envs, servers: vec![], logs: Arc::default(), _dir: dir };
+    for _ in 0..n {
+        fx.serve(served.clone()).await;
     }
-    Fx { store, envs, servers, logs, _dir: dir }
+    fx
+}
+
+impl Fx {
+    /// One more server, which reaches the store as `served`.
+    async fn serve(&mut self, served: Arc<dyn ObjectStore>) {
+        let keys = self._dir.path().join(format!("server-keys-{}", self.servers.len()));
+        let envs = Environments::new(Codebase::new(served.clone()), Keyring::new(keys, served.clone()).unwrap(), EnvOptions::default());
+        let logs = self.logs.clone();
+        // The servers share one database, as servers of one environment do.
+        let db = shadow_db::open_database(&db_url(&self._dir), &[&shadow_db_sqlite::DRIVER], None, None).unwrap();
+        let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 100, background_ms: 40, db: Some(db), ..Default::default() };
+        let log = Arc::new(move |m: &str| logs.lock().unwrap().push(m.to_string()));
+        self.servers.push(serve(Codebase::new(served), envs, "prod", opts, log).await.unwrap());
+    }
+
+    /// The hash of a function of `main`.
+    async fn hash(&mut self, name: &str) -> String {
+        let h = self.envs.cb.ns_hash_of("main").await.unwrap();
+        self.envs.cb.get_ns(&h).await.unwrap()[name].clone()
+    }
 }
 
 fn db_url(dir: &tempfile::TempDir) -> String {
@@ -169,13 +177,14 @@ async fn until<T, F: std::future::Future<Output = Option<T>>>(mut f: impl FnMut(
 }
 
 /// The first try of job `seq` didn't begin, since the store didn't say what to run. The store is
-/// back now, and this doesn't wait for the time of the next try.
-async fn tries_again(fx: &Fx, seq: i64, store: &Away) {
+/// back now, and another server doesn't wait for the time of the next try.
+async fn tries_again(fx: &mut Fx, seq: i64, store: &Away) {
     let key = bg::job_state_key("prod", seq);
     let waits = until(|| async { bg::get_state(fx.store.as_ref(), &key).await.unwrap().map(|(s, _)| s).filter(|s| s.state != "running") }).await;
     assert_eq!((waits.state.as_str(), waits.attempt, waits.error.as_deref()), ("retry", 0, Some("no answer")));
     store.is_back();
     assert!(bg::set_job_state(fx.store.as_ref(), "prod", seq, |s| Some(bg::RunState { retry_at: Some(0), ..s? })).await.unwrap());
+    fx.serve(fx.store.clone()).await;
 }
 
 async fn post(srv: &Server, path: &str) -> (u16, String) {
@@ -238,10 +247,10 @@ async fn jobs_run_outside_the_request_on_current_code() {
 async fn a_job_waits_until_the_store_says_what_to_run() {
     let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
     let away = Away::new(store.clone());
-    let fx = setup_on(1, store, away.clone()).await;
+    let mut fx = setup_on(1, store, away.clone()).await;
     away.goes("ns/");
     assert_eq!(post(&fx.servers[0], "/signup/ada").await.0, 201);
-    tries_again(&fx, 1, &away).await;
+    tries_again(&mut fx, 1, &away).await;
     assert_eq!(until(|| async { kv(&fx.store, "welcomed-ada").await }).await, "v1");
     let done = until(|| async { bg::get_state(fx.store.as_ref(), &bg::job_state_key("prod", 1)).await.unwrap().filter(|(s, _)| s.state == "done") }).await.0;
     assert_eq!((done.attempt, done.error), (1, None));
@@ -337,7 +346,7 @@ async fn a_job_runs_what_the_record_says_it_runs() {
     until(|| async { kv(&fx.store, "welcomed-bob").await }).await;
     away.goes("ns/");
     let cy = bg::enqueue(fx.store.as_ref(), "prod", &queue("cy")).await.unwrap().unwrap();
-    tries_again(&fx, cy, &away).await;
+    tries_again(&mut fx, cy, &away).await;
     assert_eq!(until(|| async { kv(&fx.store, "told-cy").await }).await, "v2");
     for s in fx.servers {
         s.stop().await;
@@ -460,6 +469,63 @@ async fn a_key_is_taken_only_from_the_job_that_has_it() {
     assert_eq!(store.get(&bg::once_key("prod", "k")).await.unwrap().map(|o| o.body), None);
 }
 
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64
+}
+
+/// The state of a job that has run.
+fn done() -> String {
+    bg::RunState { state: "done".into(), ..bg::RunState::running("m", 1, 0) }.to_body()
+}
+
+/// A job waits for a time next month, and thousands are queued after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_set_for_later_holds_up_no_other() {
+    let mut fx = setup(1).await;
+    let f = fx.hash("welcome").await;
+    let (store, at) = (fx.store.clone(), now() + 30 * 24 * 3_600_000);
+    bg::enqueue(&*store, "prod", &bg::JobEntry { at, ..job(&f, "eve", None) }).await.unwrap();
+    for seq in 2..3_000 {
+        store.put_if_absent(&bg::job_state_key("prod", seq), &done()).await.unwrap();
+        bg::enqueue(&*store, "prod", &job(&f, "bob", None)).await.unwrap();
+    }
+    assert_eq!(post(&fx.servers[0], "/signup/ada").await.0, 201);
+    until(|| async { kv(&store, "welcomed-ada").await }).await;
+    // The queue is worked off, but for that job.
+    until(|| async { (bg::floor(&*store, "prod").await.unwrap().0 == bg::Floor { seq: 0, past: 3_000 }).then_some(()) }).await;
+    assert_eq!(bg::list_later(&*store, "prod").await.unwrap(), [(1, at)]);
+    assert_eq!(bg::pending(&*store, "prod").await.unwrap().iter().map(|p| p.seq).collect::<Vec<_>>(), [1]);
+    for s in fx.servers {
+        s.stop().await;
+    }
+}
+
+/// A server that starts reads none of the jobs that have finished, and runs those that wait on time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_goes_on_where_the_queue_is() {
+    let mut fx = setup(0).await;
+    let f = fx.hash("welcome").await;
+    let (store, at) = (fx.store.clone(), now() + 1_500);
+    bg::enqueue(&*store, "prod", &bg::JobEntry { at, ..job(&f, "eve", None) }).await.unwrap();
+    bg::put_later(&*store, "prod", 1, at).await.unwrap();
+    for seq in 2..=60 {
+        store.put_if_absent(&bg::job_state_key("prod", seq), &done()).await.unwrap();
+        bg::enqueue(&*store, "prod", &job(&f, "bob", None)).await.unwrap();
+    }
+    bg::raise_floor(&*store, "prod", bg::Floor { seq: 0, past: 60 }).await.unwrap();
+    // Were the entry of one that has finished read, the queue would wait for it.
+    let served = Away::new(store.clone());
+    served.goes(&bg::entry_key("prod", 2));
+    fx.serve(served).await;
+    until(|| async { kv(&store, "welcomed-eve").await }).await;
+    assert!(now() >= at);
+    until(|| async { (bg::floor(&*store, "prod").await.unwrap().0 == bg::Floor { seq: 60, past: 60 }).then_some(()) }).await;
+    assert_eq!(bg::list_later(&*store, "prod").await.unwrap(), []);
+    for s in fx.servers {
+        s.stop().await;
+    }
+}
+
 /// Two jobs with one key are in the queue, as whoever queued the second stopped before it could
 /// see that the first has the key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -467,8 +533,7 @@ async fn jobs_with_one_key_run_one_after_the_other() {
     let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
     let served = Away::new(store.clone());
     let mut fx = setup_on(2, store.clone(), served.clone()).await;
-    let h = fx.envs.cb.ns_hash_of("main").await.unwrap();
-    let f = fx.envs.cb.get_ns(&h).await.unwrap()["welcome"].clone();
+    let f = fx.hash("welcome").await;
     served.hangs("data/prod/kv/welcomed-ada");
     for (seq, arg) in [(1, "ada"), (2, "bob")] {
         let entry = serde_json::to_string(&job(&f, arg, Some("k"))).unwrap();

@@ -43,7 +43,9 @@ const TEXTS: [&str; 38] = [
 ];
 const INTS: [&str; 12] =
     ["0", "1", "2", "3", "7", "10", "(0 - 1)", "(0 - 5)", "9007199254740991", "9007199254740992", "4611686018427387904", "9223372036854775807"];
-const TYPES: [&str; 20] = [
+const TYPES: [&str; 22] = [
+    "Own",
+    "Own",
     "Int",
     "Text",
     "Bool",
@@ -65,6 +67,8 @@ const TYPES: [&str; 20] = [
     "Option<Json>",
     "P<Option<Int>>",
 ];
+/// Types that can be shown, put in order and measured.
+const ORDERED: [&str; 9] = ["Int", "Text", "Own", "Own", "Option<Int>", "List<Int>", "Option<Own>", "List<Own>", "Option<Option<Int>>"];
 const HEAD: &str = include_str!("random.shd");
 
 type Env = Vec<(String, String)>;
@@ -75,6 +79,10 @@ pub struct Random {
     fns: Vec<(String, Vec<String>, String)>,
     /// Whether code may use `Say` where it stands.
     says: bool,
+    /// Whether `?` may stand here, for an Option.
+    tries: bool,
+    /// Whether what stands here may fail.
+    fails: bool,
 }
 
 /// What is between the brackets of `List<..>`, `Option<..>` or `P<..>`.
@@ -94,10 +102,10 @@ fn bare(x: &str) -> String {
 
 impl Random {
     pub fn new(seed: u64) -> Random {
-        Random { state: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5851_f42d_4c95_7f2d, names: 0, fns: vec![], says: true }
+        Random { state: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5851_f42d_4c95_7f2d, names: 0, fns: vec![], says: true, tries: false, fails: false }
     }
 
-    fn below(&mut self, n: usize) -> usize {
+    pub fn below(&mut self, n: usize) -> usize {
         self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.state;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -105,11 +113,11 @@ impl Random {
         ((z ^ (z >> 31)) % n as u64) as usize
     }
 
-    fn pick<'a>(&mut self, of: &[&'a str]) -> &'a str {
+    pub fn pick<'a>(&mut self, of: &[&'a str]) -> &'a str {
         of[self.below(of.len())]
     }
 
-    fn name(&mut self) -> String {
+    pub fn name(&mut self) -> String {
         self.names += 1;
         format!("v{}", self.names)
     }
@@ -122,6 +130,7 @@ impl Random {
             "Unit" => "()".into(),
             "Json" => self.pick(&["Json.from(None)", "Json.from(1)", "Json.from(\"a\")"]).into(),
             "R" => format!("R {{ a: {}, b: {}, c: [{}], d: None }}", self.literal("Int"), self.literal("Text"), self.literal("Int")),
+            "Own" => format!("Own {{ x: {}, y: {} }}", self.literal("Int"), self.literal("Text")),
             "V" => match self.below(3) {
                 0 => "One".into(),
                 1 => format!("Two({})", self.literal("Int")),
@@ -149,7 +158,36 @@ impl Random {
             return self.literal(t);
         }
         let d = deep - 1;
-        match self.below(27) {
+        if self.tries && self.below(7) == 0 {
+            let (x, of) = (self.name(), self.expr(&format!("Option<{t}>"), env, d));
+            return format!(
+                "{{ let {x}: {t} = {}?; {x} }}",
+                if self.below(2) == 0 { format!("ask({of})") } else { format!("some({}, {})", self.expr("Int", env, d), self.expr(t, env, d)) }
+            );
+        }
+        if self.fails && self.below(7) == 0 {
+            return if self.below(2) == 0 {
+                format!("risk({}, {})", self.expr("Int", env, d), self.expr(t, env, d))
+            } else {
+                format!("(if {} {{ Fail.fail({}) }} else {{ {} }})", self.expr("Bool", env, d), self.expr("Text", env, d), self.block(t, env, d))
+            };
+        }
+        match self.below(30) {
+            27 if t.starts_with("Option") => {
+                let (x, w) = (self.name(), self.pick(&TYPES));
+                let mut inside = env.clone();
+                inside.push((x.clone(), w.into()));
+                let body = self.within(true, false, |r| r.block(t, &inside, d));
+                format!("(fn({x}: {w}) => {{ {body} }})({})", self.expr(w, env, d / 2))
+            }
+            28 | 29 => {
+                let (x, why, u) = (self.name(), self.name(), self.pick(&TYPES));
+                let body = self.within(false, true, |r| format!("risk({}, {{ {} }})", r.expr("Int", env, d / 2), r.block(u, env, d)));
+                let (mut well, mut ill) = (env.clone(), env.clone());
+                well.push((x.clone(), u.into()));
+                ill.push((why.clone(), "Text".into()));
+                format!("(match catch(fn() => {body}) {{ Ok({x}) => {}, Err({why}) => {} }})", self.expr(t, &well, d / 2), self.expr(t, &ill, d / 2))
+            }
             20 => format!("id({})", self.expr(t, env, d)),
             21 => format!("choose({}, {}, {})", self.expr("Bool", env, d), self.expr(t, env, d), self.expr(t, env, d)),
             22 => {
@@ -202,6 +240,15 @@ impl Random {
             8 => format!("Option.withDefault({}, {})", self.expr(&format!("Option<{t}>"), env, d), self.expr(t, env, d / 2)),
             _ => self.made(t, env, d),
         }
+    }
+
+    /// What `f` writes, where `?` or a failure may or may not stand.
+    fn within(&mut self, tries: bool, fails: bool, f: impl FnOnce(&mut Random) -> String) -> String {
+        let before = (self.tries, self.fails);
+        (self.tries, self.fails) = (tries, fails);
+        let out = f(self);
+        (self.tries, self.fails) = before;
+        out
     }
 
     fn block(&mut self, t: &str, env: &Env, deep: usize) -> String {
@@ -322,7 +369,8 @@ impl Random {
         let mut inside = env.clone();
         inside.extend(params.iter().map(|(x, u)| (x.clone(), u.to_string())));
         let shown: Vec<_> = params.iter().map(|(x, u)| format!("{x}: {u}")).collect();
-        format!("fn({}) => {}", shown.join(", "), self.expr(t, &inside, deep / 2))
+        let body = self.within(false, false, |r| r.expr(t, &inside, deep / 2));
+        format!("fn({}) => {body}", shown.join(", "))
     }
 
     fn lambda(&mut self, params: &[&str], t: &str, env: &Env, deep: usize) -> String {
@@ -348,7 +396,7 @@ impl Random {
         if t == "Int" && self.says && self.below(3) == 0 {
             return format!("Say.say({})", self.expr("Int", env, d));
         }
-        let w = self.pick(&["Int", "Text"]);
+        let (w, z) = (self.pick(&["Int", "Text"]), self.pick(&ORDERED));
         let of = if t.contains('<') { inner(t).to_string() } else { String::new() };
         let mut forms: Vec<String> = match t {
             "Int" => [
@@ -357,6 +405,9 @@ impl Random {
                 "List.length(#List<W>)",
                 "List.fold(#List<W>, #Int, %Int,W>Int%)",
                 "(#R).a",
+                "(#Own).x",
+                "sized(#Z)",
+                "sized([#Z, #Z])",
                 "std.Int.max(#Int, #Int)",
                 "std.List.count(#List<Int>, %Int>Bool%)",
                 "(#P<Int>).x",
@@ -377,6 +428,12 @@ impl Random {
                 "Int.toText(#Int)",
                 "std.Text.replace(#Text, #Text, #Text)",
                 "(#R).b",
+                "(#Own).y",
+                "\"${#Own}\"",
+                "Show.show(#Z)",
+                "ranked([#Z, #Z, #Z])",
+                "told(#Z, #Z)",
+                "signs(#Z, #Z)",
                 "(#P<Text>).x",
                 "Json.encode(#Json)",
                 "Option.withDefault(Option.map(Json.parse(#Text), Json.encode), \"no\")",
@@ -388,6 +445,8 @@ impl Random {
                 "List.contains(#List<W>, #W)",
                 "(Say.say(#Int) == 1)",
                 "over(#Int)",
+                "sameZ(#Z, #Z)",
+                "List.contains([#Z, #Z], #Z)",
                 "both(#Bool, #Bool)",
                 "any2(#Bool, #Bool)",
                 "&",
@@ -415,6 +474,7 @@ impl Random {
             ]
             .map(String::from)
             .to_vec(),
+            "Own" => ["Own { x: #Int, y: #Text }", "Own { y: #Text, ..#Own }", "Option.withDefault(bigOwn([#Own, #Own]), #Own)"].map(String::from).to_vec(),
             "V" => ["Two(#Int)", "Three(#Text, #V)", "(#Int |> Two)"].map(String::from).to_vec(),
             _ if t.starts_with("T<") => ["Node(#U, [])", "Node(#U, [#T])", "Node(#U, [Leaf, #T])", "wrapT(#U)"].map(String::from).to_vec(),
             _ if t.starts_with("P<") => vec![format!("P {{ x: #{of}, y: #Option<{of}> }}"), format!("wrap(#{of})"), format!("P {{ x: #{of}, ..#{t} }}")],
@@ -430,6 +490,7 @@ impl Random {
                 "std.List.flatMap(#List<W>, %W>T%)",
                 "List.fold(#List<W>, [], %T,W>T%)",
                 "[#U, #U]",
+                "List.reverse(#T)",
             ]
             .map(String::from)
             .to_vec(),
@@ -445,11 +506,17 @@ impl Random {
             .to_vec(),
         };
         let more: &[&str] = match t {
-            "List<Int>" => &["List.range(0 - 2, 3)", "List.range(3, 1)", "(#R).c"],
-            "List<Text>" => &["Text.split(#Text, #Text)", "Text.chars(#Text)"],
-            "Option<Int>" => {
-                &["List.get(#List<Int>, #Int)", "Text.toInt(#Text)", "Json.int(#Json)", "(#R).d", "(#P<Int>).y", "std.List.find(#List<Int>, %Int>Bool%)"]
-            }
+            "List<Int>" => &["sortInts(#List<Int>)", "dedupInts(#List<Int>)", "List.range(0 - 2, 3)", "List.range(3, 1)", "(#R).c"],
+            "List<Text>" => &["sortTexts(#List<Text>)", "dedupTexts(#List<Text>)", "Text.split(#Text, #Text)", "Text.chars(#Text)"],
+            "Option<Int>" => &[
+                "bigInt(#List<Int>)",
+                "List.get(#List<Int>, #Int)",
+                "Text.toInt(#Text)",
+                "Json.int(#Json)",
+                "(#R).d",
+                "(#P<Int>).y",
+                "std.List.find(#List<Int>, %Int>Bool%)",
+            ],
             "Option<Text>" => &["List.get(#List<Text>, #Int)", "(#P<Text>).y", "std.List.first(#List<Text>)"],
             "Option<Option<Int>>" => &[
                 "(#P<Option<Int>>).y",
@@ -482,6 +549,7 @@ impl Random {
             "T" => t.to_string(),
             "U" => of.clone(),
             "W" => w.to_string(),
+            "Z" => z.to_string(),
             _ => u.replace("<W>", &format!("<{w}>")).replace("<U>", &format!("<{of}>")),
         };
         let (mut out, mut rest) = (String::new(), &*form);
@@ -492,7 +560,10 @@ impl Random {
                 rest = &rest[at + 1..];
             } else if rest[at..].starts_with('#') {
                 let end = at + 1 + rest[at + 1..].find(|c: char| !(c.is_alphanumeric() || c == '<' || c == '>')).unwrap_or(rest.len() - at - 1);
-                out += &self.expr(&real(&rest[at + 1..end]), env, d);
+                let of = real(&rest[at + 1..end]);
+                let part = self.expr(&of, env, d);
+                // An impl is chosen by the type, so that is written down.
+                out += &if &rest[at + 1..end] == "Z" { format!("{{ let v: {of} = {part}; v }}") } else { part };
                 rest = &rest[end..];
             } else {
                 let end = at + 1 + rest[at + 1..].find('%').unwrap();
@@ -553,7 +624,8 @@ impl Random {
             let env: Env = params.iter().enumerate().map(|(i, u)| (format!("p{i}"), u.clone())).collect();
             let gives = self.pick(&TYPES).to_string();
             let (deep, shown) = (4 + self.below(2), env.iter().map(|(n, u)| format!("{n}: {u}")).collect::<Vec<_>>().join(", "));
-            out += &format!("fn j.f{i}({shown}): {gives} / {{Say}} {{ {} }}\n", self.block(&gives, &env, deep));
+            out +=
+                &format!("fn j.f{i}({shown}): {gives} / {{Say}} {{ {} }}\n", self.within(gives.starts_with("Option"), false, |r| r.block(&gives, &env, deep)));
             self.fns.push((format!("j.f{i}"), params, gives));
         }
         for _ in 0..12 {
