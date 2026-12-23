@@ -1,10 +1,11 @@
 //! What the server says itself, where no code of the app answers: there is no such page, the code
-//! failed, nothing is promoted yet. A program gets it as text or JSON, a person whose browser asks
-//! for a page gets a page. Its developer also reads there what went wrong, on their own machine.
+//! failed, nothing is promoted yet. A program gets it as every error, in JSON, a person whose
+//! browser asks for a page gets a page. Its developer also reads there what went wrong, on their
+//! own machine.
 
 use crate::server::Outcome;
-use crate::wire::TEXT;
 use bytes::Bytes;
+use shadow_runtime::http::{error_body, error_code};
 
 /// An answer in the server's own words, as a program gets it.
 pub struct Own {
@@ -51,10 +52,10 @@ impl Own {
         Own { status, headers, body, says: None, dev: None, routes: vec![] }
     }
 
-    pub fn text(status: u16, text: &str, headers: Vec<(String, String)>) -> Own {
-        let mut all = vec![("content-type".to_string(), TEXT.to_string())];
+    pub fn error(status: u16, message: &str, headers: Vec<(String, String)>) -> Own {
+        let mut all = vec![("content-type".to_string(), "application/json".to_string())];
         all.extend(headers);
-        Own::new(status, all, Bytes::from(text.to_string()))
+        Own::new(status, all, error_body(error_code(status.into()), message).into()).explained(message, "", "")
     }
 
     pub fn explained(mut self, title: &str, text: &str, run: &str) -> Own {
@@ -102,16 +103,13 @@ impl Own {
     }
 
     fn for_dev(&self) -> String {
-        let (title, text, run) = match &self.dev {
-            Some(d) => (d.title.clone(), d.text.as_str(), d.run.as_str()),
-            None => (String::from_utf8_lossy(&self.body).trim().to_string(), "", ""),
-        };
+        let Some(ForDev { title, text, run }) = &self.dev else { return String::new() };
         let mut routes: String = self.routes.iter().take(SOME_ROUTES).map(|r| format!("<li>{}</li>", route(r))).collect();
         if self.routes.len() > SOME_ROUTES {
             routes += &format!("<li>and {} more</li>", self.routes.len() - SOME_ROUTES);
         }
         let routes = if routes.is_empty() { routes } else { format!("<ul>{routes}</ul>") };
-        format!("<section>{}{}{routes}{}</section>", tag("h2", &title), tag("pre", text), tag("pre", run))
+        format!("<section>{}{}{routes}{}</section>", tag("h2", title), tag("pre", text), tag("pre", run))
     }
 }
 
@@ -154,7 +152,7 @@ mod tests {
     #[test]
     fn a_page_says_what_a_person_can_do() {
         let failed = || {
-            let own = Own::text(500, "internal error (error 1-a)\n", vec![("x-shadow-error".into(), "1-a".into())]);
+            let own = Own::error(500, "internal error (error 1-a)", vec![("x-shadow-error".into(), "1-a".into())]);
             own.explained("GET /notes failed", "no <b>", "shadow view notes.list")
         };
         let p = page(failed(), "GET", "/notes", false);
@@ -165,15 +163,15 @@ mod tests {
         // Sending it again could do it twice.
         let p = page(failed(), "POST", "/", false);
         assert!(p.contains("<p>What you sent may not have been saved.</p><p class=\"small\">") && !p.contains("<a "), "{p}");
-        // Without more to say, the developer reads what a program gets.
-        let large = || Own::text(413, "request body larger than 10 bytes\n", vec![]);
+        // Without more to say, the developer reads what a program is told.
+        let large = || Own::error(413, "request body larger than 10 bytes", vec![]);
         assert!(!page(large(), "POST", "/", false).contains("10 bytes"));
         assert!(page(large(), "POST", "/", true).contains("<section><h2>request body larger than 10 bytes</h2></section>"));
     }
 
     #[test]
     fn a_page_that_is_not_there_names_the_routes_to_its_developer() {
-        let none = |routes: Vec<String>| Own { routes, ..Own::text(404, "no route\n", vec![]).explained("No route takes GET /<x>", "", "") };
+        let none = |routes: Vec<String>| Own { routes, ..Own::error(404, "no route", vec![]).explained("No route takes GET /<x>", "", "") };
         let some = || ["GET /", "GET /notes/:id", "POST /notes"].map(String::from).to_vec();
         let p = page(none(some()), "GET", "/<x>", false);
         assert!(p.contains("<h1>Page not found</h1><p>There is nothing at /&lt;x&gt;.</p><nav><a href=\"/\">Home</a></nav></main>"), "{p}");

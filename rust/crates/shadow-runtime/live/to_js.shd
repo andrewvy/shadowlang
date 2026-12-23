@@ -69,7 +69,7 @@ fn resolved(e: Json, me: Text, with: List<Json>, given: Map<Text, Text>): Json /
   match Json.list(e) {
     Some(xs) => Json.from(List.map(xs, all)),
     None => match kind(e) {
-      "ref" => { only(e, ["k", "h", "d"]); if std.Map.get(given, "one and the same") == Some(word(e, "h")) { builtinAs("identical", []) } else { refOf(word(e, "h"), impls(e), "") } },
+      "ref" => { only(e, ["k", "h", "d"]); match std.List.find(["identical", "dataFirst"], fn(name: Text) => std.Map.get(given, name) == Some(word(e, "h"))) { Some(name) => builtinAs(name, []), None => refOf(word(e, "h"), impls(e), "") } },
       "cref" => { only(e, ["k", "i", "d"]); refOf(beside(me, Option.withDefault(Json.int(get(e, "i")), 0)), impls(e), "") },
       "dict" => match Option.andThen(Json.int(get(e, "i")), fn(i: Int) => List.get(with, i)) { Some(d) => d, None => Fail.fail("an impl is missing") },
       "derive" => { only(e, ["k", "trait", "ty", "d"]); Json.object(["k", "trait", "ty", "d"], [Json.from("derive"), get(e, "trait"), get(e, "ty"), Json.from(List.map(impls(e), fn(d: Json) => ready(word(e, "trait"), d)))]) },

@@ -45,6 +45,7 @@ a name can be forall
 a name can be forbid
 a name can be foreign
 a name can be friend
+a name can be from
 a name can be get
 a name can be given
 a name can be global
@@ -258,6 +259,8 @@ built-in Durable.wait : fn(Signal<a>, Int) -> Option<a> / {Durable}
 built-in EventDecoder.feed : fn(EventDecoder, Bytes) -> DecodedEvents
 built-in EventDecoder.new : fn() -> EventDecoder
 built-in Events.publish : fn(Text, Text) -> Unit / {Events}
+built-in Field.attach : fn(Field<r, a>, t) -> Attached<r>
+built-in Field.attributes : fn(Field<r, a>) -> List<t>
 built-in Field.cell : fn(Field<r, a>, a) -> Json
 built-in Field.get : fn(Field<r, a>, r) -> a
 built-in Field.path : fn(Field<r, a>) -> List<Text>
@@ -272,7 +275,7 @@ built-in Hash.of : fn(Json) -> Text
 built-in Html.attr : fn(Text, a) -> Attribute<m>
 built-in Html.el : fn(Text, List<Attribute<m>>, List<Html<m>>) -> Html<m>
 built-in Html.fragment : fn(List<Html<m>>) -> Html<m>
-built-in Html.map : fn(fn(a) -> b, Html<a>) -> Html<b>
+built-in Html.map : fn(Html<a>, fn(a) -> b) -> Html<b>
 built-in Html.of : fn(a) -> Html<m>
 built-in Html.on : fn(Text, m) -> Attribute<m>
 built-in Html.onSubmit : fn(fn(r) -> m) -> Attribute<m>
@@ -488,6 +491,7 @@ built-in Sub.every : fn(Int, msg) -> Sub<msg>
 built-in Sub.task : fn(Text, fn() -> a / {e}, fn(a) -> msg) -> Sub<msg> / {e}
 built-in Sub.topic : fn(Text, fn(Text) -> msg) -> Sub<msg>
 built-in Table.atomic : fn(fn() -> a / {e}) -> Option<a> / {e}
+built-in Table.attempt : fn(fn() -> a / {e}) -> Result<a, Json> / {e}
 built-in Table.count : fn(Table<k, r>) -> Int / {Db}
 built-in Table.delete : fn(Table<k, r>, k) -> Unit / {Db}
 built-in Table.get : fn(Table<k, r>, k) -> Option<r> / {Db}
@@ -504,7 +508,7 @@ built-in Table.update : fn(Table<k, r>, k, fn(Option<r>) -> Option<r>) -> Option
 built-in Task.all : fn(List<fn() -> a / {e}>) -> List<a> / {e}
 built-in Task.both : fn(fn() -> a / {e}, fn() -> b / {e}) -> Both<a, b> / {e}
 built-in Task.map : fn(List<x>, fn(x) -> a / {e}) -> List<a> / {e}
-built-in Task.mapUpTo : fn(Int, List<x>, fn(x) -> a / {e}) -> List<a> / {e}
+built-in Task.mapUpTo : fn(List<x>, Int, fn(x) -> a / {e}) -> List<a> / {e}
 built-in Task.race : fn(List<fn() -> a / {e}>) -> a / {e}
 built-in Task.timeout : fn(Int, fn() -> a / {e}) -> Option<a> / {Clock, e}
 built-in Text.chars : fn(Text) -> List<Text>
@@ -552,6 +556,7 @@ built-in effect Test, which can be undone
 built-in effect Workflows, which can be undone
 built-in neg : fn(Int) -> Int
 built-in opaque type Asset<k>
+built-in opaque type Attached<r>
 built-in opaque type Attribute<msg>
 built-in opaque type Auth
 built-in opaque type Bytes
@@ -576,11 +581,13 @@ built-in opaque type Socket
 built-in opaque type Sub<msg>
 built-in opaque type TableRef
 built-in trait AttributeValue<a> { fn attributeValue(x: a): Option<Text> }
+built-in trait Attributes<r> { fn attached(): List<Attached<r>> }
 built-in trait Column<a> {}
 built-in trait Decode<a> { fn decode(x: Json): Result<a, Text> }
 built-in trait Encode<a> { fn encode(x: a): Json }
 built-in trait Eq<a> { fn eq(x: a, y: a): Bool }
 built-in trait Extract<a> { fn extract(x: Request): Result<a, HttpError> }
+built-in trait FieldAttribute<t> {}
 built-in trait Form<a> { fn fromForm(x: Json): Result<a, Text> }
 built-in trait Handler<a> {}
 built-in trait Hash<a> { fn hash(x: a): Int }
@@ -629,6 +636,7 @@ built-in type Step<s> = | Continue(s) | Stop(s)
 built-in type StoredObject = { body: Text, etag: Text }
 built-in type Table<k, r>
 built-in type TableRow<k, r> = { key: k, value: r }
+built-in type TableRule<k, r> = { plan: Json, tables: List<TableRef> }
 built-in type Text
 built-in type Unit
 built-in type Upload = { field: Text, filename: Text, contentType: Text, size: Int, sha256: Text }
@@ -651,6 +659,7 @@ error S0202
 error S0203
 error S0204
 error S0205
+error S0206
 error S0301
 error S0302
 error S0303
@@ -665,6 +674,7 @@ error S0311
 error S0312
 error S0313
 error S0314
+error S0315
 error S0320
 error S0321
 error S0322
@@ -673,6 +683,7 @@ error S0324
 error S0325
 error S0326
 error S0327
+error S0328
 error S0330
 error S0331
 error S0332
@@ -771,6 +782,7 @@ lint unused_effect (suspicious)
 lint unused_import (suspicious)
 lint unused_value (suspicious)
 lint unused_variable (suspicious)
+lint whole_table (suspicious)
 lints that refuse code: eq_op, endless_recursion
 shadow agent
 shadow agent --by
@@ -810,6 +822,13 @@ shadow comment --env
 shadow delete
 shadow delete --intent
 shadow deps
+shadow dev
+shadow dev --config
+shadow dev --db
+shadow dev --empty
+shadow dev --grant
+shadow dev --host
+shadow dev --port
 shadow diff
 shadow doc
 shadow doc --app
@@ -831,6 +850,7 @@ shadow edit --intent
 shadow edit --notify
 shadow edit --one-way
 shadow edit --promote
+shadow edit --replace
 shadow edit --warn
 shadow env
 shadow env --approve
@@ -957,6 +977,7 @@ shadow hub token
 shadow hub use
 shadow init
 shadow init --no-agents
+shadow init --no-app
 shadow init --no-dev
 shadow init --no-std
 shadow jobs
@@ -1023,6 +1044,7 @@ shadow promote --grant
 shadow promote --notify
 shadow promote --one-way
 shadow promote --to
+shadow pull
 shadow reject
 shadow reject --about
 shadow reject --env
@@ -1064,8 +1086,17 @@ shadow run
 shadow run --config
 shadow save
 shadow save --allow
+shadow save --approve-as
+shadow save --base
+shadow save --data
+shadow save --db
 shadow save --deny
+shadow save --drop-pending
 shadow save --intent
+shadow save --notify
+shadow save --one-way
+shadow save --promote
+shadow save --replace
 shadow save --warn
 shadow schedules
 shadow schedules --data

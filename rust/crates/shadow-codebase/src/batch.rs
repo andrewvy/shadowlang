@@ -33,6 +33,8 @@ pub(crate) struct Around<'a, 'r> {
     /// The terms the edit writes, and the tables with rules. The others in the batch are their
     /// dependents.
     pub edited: &'a IndexSet<String>,
+    /// What the edit writes was saved before, too.
+    pub saved_before: bool,
     pub source: Option<&'a str>,
 }
 
@@ -261,8 +263,8 @@ impl Batch {
     /// Check one definition against the others as they are now.
     fn check_one(&self, cx: &Around, n: &str) -> TResult<CheckResult> {
         let p = &self.pending[n];
-        let r = check_term(n, &p.d, p.test, &self.env(cx))?;
         let edited = cx.edited.contains(n);
+        let r = check_term(n, &p.d, p.test, &self.env(cx).for_saved(cx.saved_before || !edited))?;
         let plain = || r.plain.iter().find_map(|(trait_, ty, at)| Some(Instead { of: self.stranded_in(cx, trait_, ty, &[])?, by: None, at: *at }));
         match self.instead(cx, &r.def.body, None).or_else(plain) {
             Some(Instead { of, by, at }) if edited && of.behind => {

@@ -168,7 +168,7 @@ Leave the page open, change `Hello` to `Good morning` in `greet`, and save the f
 ```
 ✓ app.shd  ~ greet
 
-✗ its test fails
+✗ 1 test fails
   greet.works: `greet("Ada") == "Hello, Ada!"` is false
     `greet("Ada")` is "Good morning, Ada!"
 ```
@@ -215,7 +215,7 @@ shadow ls
 ```
 #6dc7db08b5      fn    greet : fn(Text) -> Text
 #0957566388      test  greet.works : fn() -> Bool
-#b34fb98187      fn    home : <msg> fn() -> Html<msg>
+#b34fb98187      fn    home : fn() -> Html
 #69848d3167      fn    router : fn() -> Router
 #7484ef95f9      lib   std : shadowlang/std 0.6.0
 ```
@@ -452,29 +452,30 @@ fn shout(t: Text): Text {
 ```sh
 shadow save 04-tests.shd
 shadow test
-shadow test
+shadow test fizz
 ```
 
 ```
 ✓ main is now bronze-clover 8d918b
   + squareOfThree, fizzbuzzFirstFifteen, openTasksSkipsDone, shout
   ? hole ?loud in shout has type Text
-✓ fizzbuzzFirstFifteen
-✓ openTasksSkipsDone
-✓ squareOfThree
+✓ all 4 tests pass (1 cached)
 ✓ fizzbuzzFirstFifteen  (cached)
-✓ openTasksSkipsDone  (cached)
-✓ squareOfThree  (cached)
 ```
 
-**Why the second run says "cached".** A test's hash includes the hashes of everything it calls, all the way down. If the hash hasn't changed, nothing the test depends on has changed, so its old result is still right. Change `fizz` and only the tests that reach `fizz` run again.
+`shadow test` runs all tests: these three and `greet.works` from section 2. With a name it runs the tests that use that definition, directly or through others, and those with the name in their own.
+
+**What "cached" means.** A test's hash includes the hashes of everything it calls, all the way down. If the hash hasn't changed, nothing the test depends on has changed, so its old result is still right and the test doesn't run again. `greet.works` ran when you promoted. Change `fizz`, and only the tests that `shadow test fizz` lists run again.
 
 **When a test fails**, it says which part of it was false and what the values in that part were. With a 3 in place of the 2, `openTasksSkipsDone` gives:
 
 ```
-✗ openTasksSkipsDone: `List.length(openTasks(sampleTasks())) == 3` is false
+✗ openTasksSkipsDone
+  `List.length(openTasks(sampleTasks())) == 3` is false
     `List.length(openTasks(sampleTasks()))` is 2
     `openTasks(sampleTasks())` is [Task { done: false, priority: Medium, title: "Add generics" }, Task { done: false, priority: Low, title: "Pick a logo" }]
+
+1 of 4 tests fails
 ```
 
 So a test needs no messages of its own: write plain comparisons, and join several with `&&`. It then names the one that was false.
@@ -729,7 +730,7 @@ help: convert the number to text
 2 |   Int.toText(n + 1)
   |   ~~~~~~~~~~~~~~~~~
 
-error: patch rejected: 1 definition failed to check; nothing was written
+error: 1 definition failed to check; nothing was saved
 
 For more information about this error, try `shadow explain S0302`.
 ```
@@ -1071,7 +1072,7 @@ What a handler returns decides the answer:
 | `HttpError` | its JSON error, `{"error": {"code": ..., "message": ...}}`, with its status |
 | anything else (records, lists, numbers, variants) | `200`, JSON |
 
-Errors answer with a JSON body in the shape Shadow Hub uses for its own errors, `{"error": {"code": "not_found", "message": "no note n7"}}`, and `content-type: application/json`. That goes for `Response.badRequest`, `.unauthorized`, `.forbidden`, `.notFound` and `.conflict`, and for `Response.error(status, message)`, which takes any status from 400 to 599. For a page, answer with HTML instead (`Response.html`, below). The code is a short word for the status: `bad_request` (400), `unauthorized` (401), `forbidden` (403), `not_found` (404), `method_not_allowed` (405), `timeout` (408), `conflict` (409), `gone` (410), `too_large` (413), `invalid` (422), `rate_limited` (429), `internal` (500), `not_implemented` (501), `bad_gateway` (502), `unavailable` (503), `gateway_timeout` (504) and a few more; any other status gets `client_error` or `server_error`.
+Every error is JSON in one form, `{"error": {"code": "not_found", "message": "no note n7"}}`. `Response.badRequest`, `.unauthorized`, `.forbidden`, `.notFound` and `.conflict` make one, and so does `Response.error(status, message)`, which takes any status from 400 to 599. What the server answers itself has this form too: for a `None`, for a body that is too large, or when your code fails. A browser that asks for a page gets those as a page. For a page of your own, answer with HTML (`Response.html`, below). The code is a short word for the status: `bad_request` (400), `unauthorized` (401), `forbidden` (403), `not_found` (404), `method_not_allowed` (405), `timeout` (408), `conflict` (409), `gone` (410), `too_large` (413), `invalid` (422), `rate_limited` (429), `internal` (500), `not_implemented` (501), `bad_gateway` (502), `unavailable` (503), `gateway_timeout` (504) and a few more; any other status gets `client_error` or `server_error`.
 
 A handler takes either one `Text` or `Int` per `:param` (plus the body, as `Text`, for `POST`, `PUT` and `PATCH`), or a single `Request`. `promote` refuses a route whose handler takes anything else, and two routes that match the same requests, like `GET /:code` and `GET /:id`. A literal path wins over a parameter, so `GET /notes` and `GET /:code` can live side by side. Routes in a router can instead ask for typed parameters such as `Body<T>` and `Path<T>`, as the next part shows.
 
@@ -1079,7 +1080,7 @@ The server keeps you safe from a few classic mistakes:
 
 - A request body over 1 MiB (or the route's `Router.limit`, below) gets `413` before any code runs.
 - Header values with line breaks are refused (no header injection), and code can't set the headers the server owns, such as `content-length` or `x-shadow-*`, `content-security-policy` or `x-content-type-options` (every response is sent with `nosniff`). A `Content-Type` that a browser would run, such as HTML, SVG, XML or JavaScript, is refused too: make pages with markup and `Response.html`, which escapes what goes in, and send files with `Response.file`.
-- If your code fails, the client sees only `500 internal error (error <id>)`; a browser gets a page with that id. The real error goes to the server log under the same id, so you can find it. On `dev`, opened on your own machine, the page also says what went wrong and in which function.
+- If your code fails, the client gets a `500` that says only `internal error (error <id>)`; a browser gets a page with that id. The real error goes to the server log under the same id, so you can find it. On `dev`, opened on your own machine, the page also says what went wrong and in which function.
 
 `Response`, `Request` and `Json` are ordinary values, so tests can check them. `shadow run` takes a request as text, like `shadow run notes.search "GET /search?q=1"`, or as JSON with `method`, `path`, `headers` and `body`:
 
@@ -1273,7 +1274,7 @@ test deleteNeedsAToken {
 }
 ```
 
-`Router.handle` flattens the router exactly as promote does and runs the matching route with the test's fake effects. It performs the `Test` effect, which no environment can grant, so only tests can call it.
+`Router.handle` flattens the router exactly as promote does and runs the matching route with the test's fake effects. It answers as the server answers a program, so an error is JSON there, never a page. It performs the `Test` effect, which no environment can grant, so only tests can call it.
 
 ### Data that outlives a deploy: typed tables
 
@@ -1353,13 +1354,13 @@ fn todos.addLimited(id: Text, title: Text): Response / {Db} {
 }
 ```
 
-`Table.atomic(f)` runs `f` as if nothing else were running. `f` sees the rows as they were at one moment, plus its own changes, and those go in together when it ends. If `f` fails, none of them do.
+`Table.atomic(f)` runs `f` as if nothing else were running. `f` sees the rows as they were at one moment, plus its own changes, and those go in together when it ends. If `f` fails or answers `Err`, none of them do, so it can answer `Err("no room")` after it has written something. Any other answer keeps the changes, `None` too. Something that has to stay although the answer is no, such as a count of failed tries, is written after the transaction.
 
 - **It may run more than once.** When another request changes what `f` read, `f` starts again on the rows as they are now. `Table.atomic` gives `Some` with its result, or `None` if that happened 20 times in a row.
 - **It only touches tables.** Nothing else can be taken back, so `Http.send`, `Db.put` or saving a file inside `f` is an error. Queue a job there instead (section 9, "Work outside requests"): it is queued only if the transaction goes in.
 - **Keep it short.** With SQLite, everyone else who writes to the tables or runs a `Table.atomic` waits until `f` ends. With Postgres they carry on, but the more rows `f` reads, the likelier it has to run again.
 
-A `Table.atomic` inside another is part of it. If the inner one fails and the outer one catches that, only the inner one's changes are taken back. What a function writes that runs later, such as the body of `Response.stream`, is not part of the transaction. The `db` library has `db.atomic`, which gives the result itself and fails instead of giving `None`.
+A `Table.atomic` inside another is part of it. If the inner one answers `Err`, or fails and the outer one catches that, only the inner one's changes are taken back. What a function writes that runs later, such as the body of `Response.stream`, is not part of the transaction. The `db` library has `db.atomic`, which gives the result itself and fails instead of giving `None`.
 
 Serve it and try it:
 
@@ -1788,7 +1789,7 @@ fn shop.page(): Response / {Events} {
 - **Messages are typed.** `Html<ShopMsg>` is a page whose events send `ShopMsg` values. `on:click={Cleared}` sends a message; `on:input={Typed}` and `on:keydown={Pressed}` send a function of the text (the field's value, the key's name); `on:submit={Added}` reads the form's fields into a record, here `NewItem { text: Text }`, and an `Int` field that isn't a number is an error the page shows. A message of the wrong type is a type error. Events: `click`, `dblclick`, `focus`, `blur`, `mouseenter`, `mouseleave`, `input`, `change`, `keydown`, `keyup`, `submit`.
 - **A constructor is a function** when it isn't called, so `Typed` is a `fn(Text) -> ShopMsg`. This works everywhere: `List.map(xs, Some)`.
 - **`T { f: x, ..m }`** is `m` with `f` changed: every field not written is copied from `m`, and so is one that the type gets later.
-- **Helpers stay simple.** In a function that returns markup, bare `Html` means "any message type": `fn heading(n: Int): Html` has no events and fits in any view, and `fn card(body: Html): Html` passes on whatever events `body` has. Everywhere else (a function that returns something else, like `fn shell(body: Html): Response`, a record field, a `let`) bare `Html` has no events at all, and `Response.html` takes only that kind. A part with its own message type goes in through `Html.map(Wrapped, part)`.
+- **Helpers stay simple.** In a function that returns markup, bare `Html` means "any message type": `fn heading(n: Int): Html` has no events and fits in any view, and `fn card(body: Html): Html` passes on whatever events `body` has. Everywhere else (a function that returns something else, like `fn shell(body: Html): Response`, a record field, a `let`) bare `Html` has no events at all, and `Response.html` takes only that kind. A part with its own message type goes in through `Html.map(part, Wrapped)`.
 - **`update` does the work.** It may perform the route's effects (`Db`, `Events`, `Log`...), declared in its signature as usual. There is no command type to learn. `view` must be pure.
 - **Subscriptions.** `Live.appWith` takes a fifth function, `subscriptions(model)`, listing what else sends messages: `Sub.topic("issues", Changed)` for each event on a topic, `Sub.every(5000, Tick)` for a timer, `Sub.task("search:" ++ q, fn() => search(q), Found)` for slow work whose result comes back as a message (the page keeps answering meanwhile). It is asked again after every update, so a view can start and stop following things: a task starts when its key appears, its result goes to the function it was started with, and when its key goes its answer is dropped. Subscriptions may name the route's effects, for the work their tasks do.
 - **Keys.** Give list rows a `key` attribute and a row keeps its element (and its focus) when rows are added, removed or reordered.
@@ -1936,7 +1937,7 @@ fn onboarding.activate(run: Text, body: Text): Response / {Workflows} {
 ```
 
 - **Starting one.** `Workflows.start(f, x)` starts `f(x)` and returns the run's id. Like a job, `f` must be a top-level function of one argument, `x` and what `f` returns must be plain data, and the workflow's effects count as the caller's, so the environment must grant them. A new workspace's `dev` doesn't grant `Workflows` yet: `shadow env show dev` lists what it grants, and `shadow env set dev --grant` with that list plus `Workflows` adds it.
-- **Sleeping and waiting.** `Durable.sleep(ms)` pauses the run. `Durable.wait(signal, ms)` waits until someone sends that signal to the run, and gives `Some(value)`, or `None` if `ms` passes first. A signal is declared with the type of what is sent with it (`signal onboarding.activated: Bool`), so the sender and the waiter agree. That type must be plain data, like the argument of a job. `Workflows.signal(run, signal, value)` sends one, and returns `false` if the run has ended or its code has no such signal.
+- **Sleeping and waiting.** `Durable.sleep(ms)` pauses the run. `Durable.wait(signal, ms)` waits until someone sends that signal to the run, and gives `Some(value)`, or `None` if `ms` passes first. A signal is declared with the type of what is sent with it (`signal onboarding.activated: Bool`), so the sender and the waiter agree. That type must be plain data, like the argument of a job. `Workflows.signal(run, signal, value)` sends one, and returns `false` if the run has ended or its code has no such signal. Each send goes to one wait. One that comes while nothing waits for it, early or after a wait gave up, is kept for the next.
 - **Changing what a signal carries.** A signal declared with another type is another signal, also under the same name, so a run that started before is never sent what its code doesn't expect. To reach those runs too, keep the old signal under another name: `shadow rename onboarding.activated onboarding.activatedV1`, declare the new one, and send whichever the run takes: `Workflows.signal(run, onboarding.activated, by) || Workflows.signal(run, onboarding.activatedV1, true)`.
 - **Only workflows have `Durable`.** No environment grants it, so a route or a job that sleeps is refused at promote.
 - **How it survives a restart.** The server records the result of every effect a run performs. To carry on after a sleep, a wait or a crash, it runs the function again from the start, and each effect that already happened answers from that record instead of happening again. Your code is pure between effects, so it takes the same path. There's nothing extra to write: no step names, no rules to remember. An effect that was cut off by a crash before it was recorded runs again, so `Http.send` carries an `Idempotency-Key` header that is the same when a call runs again: an API that honours it, as Stripe and most email services do, acts once.
@@ -2188,7 +2189,8 @@ What makes this hold:
 - **The touch is the proof.** The service only counts signatures that carry the key's "a person was present" flag, from keys in the trust log. An agent can mint as many keys named `human:you` as it likes; none of them are enrolled.
 - **The service makes the change itself.** `shadow promote`, `rollback` and `env set` only ask it to. It works out what `prod` would serve, checks that, and writes both the request that waits for you and, once you approved, the new version. It takes neither from a client.
 - **What a review says is checked first.** Before it asks, the service saves the code that a change brings again from its own text, and holds each new library against its signed release. What doesn't come out the same is at the top of the review, under `NOT CONFIRMED`, and needs an approval under every rule. A merge request into a branch that needs approvals says it too.
-- **Readers check too.** `shadow serve` and every other command refuse a strict environment whose record isn't covered by approvals, so writing around the service doesn't help. Going back to a version that was approved before needs no new approval.
+- **Readers check too.** `shadow serve` and every other command refuse a strict environment whose record isn't covered by approvals, so writing around the service doesn't help.
+- **Going back needs no new approval** when people approved that version with the policy, settings and secrets that `prod` has now. It comes back with what they approved for it: a grant that a later version was given goes with that version, and `rollback` says so. If the policy, a setting or a secret changed since, going back waits for a person too.
 - **No is an answer too.** `shadow reject req_55cd3cc0ad29b776 "not before Monday"` closes a request: approvals no longer count for it, and asking again says who rejected it and why. Only a person can open it again with `shadow reopen`, when a person rejected it.
 - **Riskier changes need more people.** Once two or more people are enrolled, code that can reach an effect that can't be undone (`Net`, `Declassify`) needs two of them, and the person who asked for the change can't be the only one who approves it. Add a person with `shadow trust add-key human:sam --key <their key>`.
 
@@ -2660,7 +2662,7 @@ fn recent(): List<Todo> / {Db<todos>} { newest(todos, 10) }
 
 `Table<k, r>` is short for `Table<k, r, {Db}>`.
 
-**Addresses known only as the program runs.** A webhook your users register, or a link to preview, has no origin you could declare. `Origin.parse(url)` makes one as the program runs, and a call on it performs `Net<public>` (or `Http<public>` for a read): it may reach any address on the public internet, and nothing else. The server resolves the name itself, refuses loopback, private and link-local addresses (the cloud's metadata service among them) and ports other than 80 and 443, and connects only to the address it checked. A bare `Http` or `Net` grant reaches public addresses in the same way; only a grant that names an origin reaches a private one, such as a database on your internal network. Since it is an effect, the escape hatch shows up like any other: in signatures, in `shadow find '!Net'` and in the review before a promote.
+**Addresses known only as the program runs.** A webhook your users register, or a link to preview, has no origin you could declare. `Origin.parse(url)` makes one as the program runs, and a call on it performs `Net<public>` (or `Http<public>` for a read): it may reach any address on the public internet, and nothing else. The server resolves the name itself, refuses loopback, private and link-local addresses (the cloud's metadata service among them) and ports other than 80 and 443, and connects only to the address it checked. A bare `Http` or `Net` grant reaches public addresses in the same way; only a grant that names an origin reaches a private one, such as a database on your internal network. So a strict environment (section 10) asks a person before it gets one, also beside `Http<public>`. Since it is an effect, the escape hatch shows up like any other: in signatures, in `shadow find '!Net'` and in the review before a promote.
 
 ```shadow
 fn hooks.deliver(url: Text, body: Text): Result<Response, HttpFailure> / {Net<public>} {
@@ -2775,7 +2777,7 @@ The checker follows labelled data and enforces a few rules:
   ```
 - **A router has no label**, whatever its routes answer. A layer around them sees the answers, so what `next` gives back counts as personal data there: log its status, not its body. What a guard lets through must be Public, or a record with the label on its field.
 - **Questions about personal data are Public.** Lengths and yes/no tests such as `Text.contains(m.email, "@work.example")` or `a == b` don't carry the `@Personal` label, so you can count, compare and branch freely.
-- **What a secret decides is secret** (`S0348`). Asked often enough, yes and no give a whole key away. So `m.apiKey == given` is secret itself, and so is what an `if`, a `match` or a `?` makes of it. While a secret decides, code may compute, but it can't log, touch a table or send a request. Whoever gives a key may know whether it is right, so say that where you check it:
+- **What a secret decides is secret** (`S0348`). Asked often enough, yes and no give a whole key away. So `m.apiKey == given` is secret itself, and so is what an `if`, a `match` or a `?` makes of it. While a secret decides, code may compute, but it can't log, touch a table or send a request. Nor can it decide whether a transaction or a job answers `Err`, since that takes writes back or has the job run again. Whoever gives a key may know whether it is right, so say that where you check it:
 
   ```shadow
   fn enter(m: Member, given: Text): Unit / {Log, Declassify} {
@@ -3219,12 +3221,12 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Request | `Request.method`, `.path`, `.param`, `.query`, `.header`, `.body`, `.json`, `.cookie`, `.form`, `.files`, `.bearer` (the token of `Authorization: Bearer`, an `Option`), `.need(req, name)` (a path parameter as `Result<Text, HttpError>`), `.decode` (the JSON body as the record the caller wants, `Result<a, HttpError>`), `.decodeQuery` (the query string as one), `.clientIp` (the caller's address: from the header named by `shadow serve --client-ip-header`, else the socket's peer; `""` in tests); for tests `Request.new(method, path, body)`, `.withHeader`, `.withParam`, `.withCookie`, `.withFile(req, field, filename, type, content)`, `.withClientIp(req, ip)` |
 | Routers | `Route.get/post/put/patch/delete/any(pattern, handler)`, `Router.routes(list)`, `Router.nest(prefix, r)`, `Router.all(list)`, `Router.merge(a, b)`, `Route.with(guard, r)`, `Router.layer(r, layer)`, `Router.fallback(r, handler)`, `Router.limit(r, Limits { body })`, `Router.cors(r, Cors { origins, methods, headers, credentials, maxAge })`, `Router<c>` (a bare `Router` is `Router<Unit>`); in tests `Router.handle(r, req)` (effect `Test`); handler parameters `Body<T>`, `Query<T>`, `Path<T>`, `FormBody<T>`, `Request`, or your own type with `impl Extract<T> { fn extract(req: Request): Result<T, HttpError> { ... } }`; builtin layers `Layer.rateLimit(key, perMinute, burst)` (effect `RateLimit`), `Layer.rateLimitBy(rule, refuse)` (with `RateRule { key, perMinute, burst }`), `Layer.sameOrigin(origins)`, `Layer.requireHeader(name, value)`, `Layer.timeout(ms)` (`503` when serving takes longer), `Layer.requestId` (with `Request.id(req)`), `Layer.securityHeaders(SecurityHeaders { hsts, frameAncestors, referrerPolicy })`, `Layer.etag`; `impl Respond<T> { fn respond(x: T): Response { ... } }` answers a handler's `T` (or a `Result`'s `Ok`/`Err` type) |
 | Live and files | `Response.withCookie(r, name, value)`, `.withCookieFor(r, name, value, seconds)`, `.expireCookie(r, name)`, `.withCookieOpts(r, name, value, opts)` with a `CookieOptions { path, sameSite, httpOnly, maxAge }` record (`Cookie.defaults()` is `Path=/`, `SameSite=Lax`, `HttpOnly`, no `Max-Age`; `sameSite` is `Strict`, `Lax` or `None`; a `__Host-` cookie needs path `/`; Secure as for every cookie), `.file(sha, type)`, `.events(topics)`, `.namedEvents(topics)`, `.socket(topics, onMessage)`, `.binarySocket(topics, onMessage)`, `.socketWith(topics, onOpen, onMessage)`, `.binarySocketWith(topics, onOpen, onMessage)`; `Request.file(req, field)` and `Request.fileBytes(req, upload)` read an upload, `Files.save(upload)` (effect `Db`) keeps it, `Files.receive(req)` (effects `Db` and `Receive`) saves a request's files as they arrive, `Events.publish(topic, text)` (effect `Events`) |
-| Html | `Html.page(title, body)`, `Html.render(html)`, `Html.map(f, html)`, `Html.static(html)`, `Response.html(status, html)`; markup turns into `Html.el`, `Html.attr`, `Html.text`, `Html.of`, `Html.fragment`, `Html.on`, `Html.onText` and `Html.onSubmit` |
+| Html | `Html.page(title, body)`, `Html.render(html)`, `Html.map(html, f)`, `Html.static(html)`, `Response.html(status, html)`; markup turns into `Html.el`, `Html.attr`, `Html.text`, `Html.of`, `Html.fragment`, `Html.on`, `Html.onText` and `Html.onSubmit` |
 | Jobs (effect `Jobs`) | `Jobs.enqueue(f, x)`, `Jobs.enqueueAt(at, f, x)`, `Jobs.enqueueOnce(key, f, x)` (returns `Bool`) |
 | Workflows | `Workflows.start(f, x)` (the run's id), `Workflows.signal(run, signal, value)` (returns `Bool`), `signal name: Type` (declares a `Signal<Type>`); in a workflow (effect `Durable`): `Durable.sleep(ms)`, `Durable.wait(signal, ms)` (an `Option`), `Durable.all(fs)` |
 | Live views | `Live.app(title, init, update, view)`, `Live.appWith(title, init, update, view, subscriptions)`, `Sub.topic(topic, f)`, `Sub.every(ms, msg)`, `Sub.task(key, work, done)` |
 | Islands | `Island.of(init, update, view, input)` (a part of a page that runs in the browser) |
-| Task | `Task.both(f, g)` (a record `{ first, second }`), `Task.all(fs)`, `Task.map(xs, f)` (8 at once), `Task.mapUpTo(n, xs, f)` (1 to 16), `Task.race(fs)`, `Task.timeout(ms, f)` (an `Option`, effect `Clock`); at most 16 functions of one request wait at once |
+| Task | `Task.both(f, g)` (a record `{ first, second }`), `Task.all(fs)`, `Task.map(xs, f)` (8 at once), `Task.mapUpTo(xs, limit, f)` (1 to 16), `Task.race(fs)`, `Task.timeout(ms, f)` (an `Option`, effect `Clock`); at most 16 functions of one request wait at once |
 | Bytes | `Bytes.fromText`, `.toText` (returns `Option`), `.size`, `.get(b, i)`, `.slice(b, from, to)`, `.concat`, `.fromList`, `.toList`, `.base64`, `.fromBase64`, `.hex`, `.readUint(b, at, n)` and `.readInt` (big-endian, n = 1, 2, 4 or 8; `None` past the end); `std.Bytes.base64url`, `.fromBase64url`, `.fromHex`, `.startsWith` |
 | Keys, hashes, trust | `Signing.newKey()` (effect `Random`), `Signing.publicKey(key)`, `Signing.sign(key, bytes)`, `Signing.verify(publicKey, bytes, sig)`, `Signing.sshsig(key, bytes, namespace)`, `Sshsig.verify(sig, bytes, namespace, publicKeyLine)` (keys are `Secret<Text>`); `Json.canonical`, `Json.without(j, field)`, `Hash.of(j)`, `Hash.matches(h, j)`; `Trust.verify(log, pinnedRoot)`, `Trust.checkSig(log, pinnedRoot, payload, namespace, sig, now)`, `Records.verify(record, log, pinnedRoot, publishedKey)`, `Records.keyPath`, `Records.hash` |
 | Passkeys and crypto | The shadowlang/passkeys library checks passkey sign-up and sign-in (WebAuthn), and refuses a passkey that did not verify the user; `std.Crypto` has digests, HMAC and signature checks over the `Crypto.*` builtins |
@@ -3247,8 +3249,8 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Explain | `shadow explain S0302`, `shadow explain unused_effect` |
 | Rename / delete | `shadow rename old new` (or `shadow rename '#hash' Name` to name an old version), `shadow delete name` |
 | Look around | `shadow ls` (names only once there are many; `shadow ls <text>` finds some, `--long` prints every type), `shadow find ': Text -> Int'` (by type, or by effect: `'!Net'`), `shadow view name`, `shadow callers name`, `shadow deps name`, `shadow pack name` |
-| Run and test | `shadow run name args...`, `shadow test` |
-| Doing things at once | `Task.both(f, g)`, `Task.all(fs)`, `Task.map(xs, f)` (8 at a time), `Task.mapUpTo(n, xs, f)`, `Task.race(fs)`, `Task.timeout(ms, f)` (an `Option`, adds `Clock`), `Table.getMany(t, keys)`, `Sub.task(key, work, done)` in live views |
+| Run and test | `shadow run name args...`, `shadow test`, `shadow test name` (the tests that use `name`) |
+| Doing things at once | `Task.both(f, g)`, `Task.all(fs)`, `Task.map(xs, f)` (8 at a time), `Task.mapUpTo(xs, limit, f)`, `Task.race(fs)`, `Task.timeout(ms, f)` (an `Option`, adds `Clock`), `Table.getMany(t, keys)`, `Sub.task(key, work, done)` in live views |
 | Docs | `/// text` above a definition (code blocks are checked, `[name]` links follow renames), `doc namespace` for an overview page, guides in `docs/*.md`, `shadow doc name`; `shadow guide words` for this guide |
 | History | `shadow log [branch]`, `shadow diff a b`. A version goes by its name (`keen-meadow`), the first digits of its hash, or a branch or environment that has it |
 | Branches | `shadow fork new` (from `main`; `shadow fork from new` from another branch), `shadow merge from [into]`, `shadow branches` (what each has now, and how far that is ahead of `main` or behind it), `shadow changes [branch]`, `shadow pick <change> --into <branch>`, `shadow back-out <change>` |

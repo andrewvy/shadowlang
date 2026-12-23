@@ -28,6 +28,7 @@ mod libs_assets;
 mod libs_home;
 #[cfg(unix)]
 mod libs_script;
+mod named_tests;
 mod own_impls;
 mod rehash;
 mod saved;

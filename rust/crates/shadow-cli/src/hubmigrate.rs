@@ -7,6 +7,7 @@
 //! CodeStore effect's store service (`shadow serve --code-store <dir>`).
 
 use crate::Args;
+use crate::hublink::count;
 use crate::workspace::{R, err};
 use serde_json::{Value, json};
 use shadow_codestore::control::Control;
@@ -140,7 +141,11 @@ pub async fn command(a: &Args, ctl: impl Fn() -> R<Arc<Control>>) -> R<Option<u8
         let v = call_in_env(a, &env, "hub.migrate.addProject", vec![V::json(doc)], &["Db"]).await?;
         let tokens = ok_of(v, "the Shadowlang Hub refused the project")?.as_int().unwrap_or(0);
         let name = format!("{}/{}", r.project.org, r.project.name);
-        eprintln!("✓ Imported {name}: {} objects and {tokens} token(s). Its Hub key is unchanged, so servers that pin it keep working.", r.objects);
+        eprintln!(
+            "✓ Imported {name}: {} and {}. Its Hub key is unchanged, so servers that pin it keep working.",
+            count(r.objects, "object"),
+            count(tokens, "token")
+        );
         eprintln!("Point its apps at <hub url>/p/{name} with the tokens they already have.");
         return Ok(Some(0));
     }

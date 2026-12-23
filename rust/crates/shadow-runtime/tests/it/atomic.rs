@@ -41,7 +41,9 @@ fn a.faked(): List<Int> / {Db} {
   handle {
     Table.put(a.rows, "x", 5);
     let r = catch(fn() => Table.atomic(fn() => { Table.put(a.rows, "x", 6); Fail.fail("no") }));
-    [a.n("x")]
+    let n = a.n("x");
+    let no: Option<Result<Int, Text>> = Table.atomic(fn() => { Table.put(a.rows, "x", 6); Err("no") });
+    [n, a.n("x")]
   } with Db(rows: List<DbChange> = []) {
     read(t, plan) => resume(match List.get(List.reverse(rows), 0) {
       Some(c) => match c.then { ThenPut(v) => [DbRow { key: c.key, value: v }], _ => [] },
@@ -81,6 +83,33 @@ fn a.queuesNothing(): Result<Option<Int>, Text> / {Db, Jobs, Events} {
   catch(fn() => Table.atomic(fn() => { Jobs.enqueue(a.job, "x"); Events.publish("rows", "changed"); Fail.fail("no") }))
 }
 
+// One that answers `Err` has come to nothing, like one that fails. `None` is an answer like others.
+fn a.refuses(): Option<Result<Int, Text>> / {Db, Jobs, Events} {
+  Table.atomic(fn() => { Jobs.enqueue(a.job, "z"); Events.publish("rows", "changed"); a.add("x"); a.checked(a.add("y"))? + 1 |> Ok })
+}
+fn a.checked(n: Int): Result<Int, Text> { if n < 2 { Err("too few") } else { Ok(n) } }
+fn a.refusesInside(): Option<Text> / {Db, Jobs} {
+  Table.atomic(fn() => {
+    a.add("x");
+    let no: Option<Result<Int, Text>> = Table.atomic(fn() => { Jobs.enqueue(a.job, "z"); a.add("y"); Err("no") });
+    a.add("z");
+    match no { Some(Err(why)) => why, _ => "went in" }
+  })
+}
+fn a.keeps(): List<Bool> / {Db} {
+  let none: Option<Option<Int>> = Table.atomic(fn() => { a.add("x"); None });
+  let held: Option<List<Result<Int, Text>>> = Table.atomic(fn() => { a.add("y"); [Err("no")] });
+  [none == Some(None), held == Some([Err("no")])]
+}
+fn a.attempts(): Result<Result<Int, Text>, Json> / {Db} { Table.attempt(fn() => { a.sit("x", "ann"); Err("no") }) }
+fn a.attemptsBroken(): Result<Result<Int, Text>, Json> / {Db} { Table.attempt(fn() => { a.plain(); Err("no") }) }
+// A row may be an `Err`, and changing one to that is no refusal.
+table a.checks: Table<Text, Result<Int, Text>>
+fn a.fails(): List<Option<Result<Int, Text>>> / {Db} {
+  let next = Table.update(a.checks, "x", fn(was) => Some(Err("down")));
+  [next, Table.get(a.checks, "x")]
+}
+
 fn a.reads(): Option<Int> / {Db, Http<a.site>} { Table.atomic(fn() => { Http.read(a.site, Request.get("/")); 1 }) }
 fn a.sends(): Option<Int> / {Db, Net<a.site>} { Table.atomic(fn() => { Http.send(a.site, Request.get("/")); 1 }) }
 fn a.puts(): Option<Int> / {Db} { Table.atomic(fn() => { Db.put("k", "v"); 1 }) }
@@ -88,6 +117,13 @@ fn a.starts(): Option<Int> / {Db, Workflows} { Table.atomic(fn() => { Workflows.
 
 fn a.branches(): Option<List<Int>> / {Db} {
   Table.atomic(fn() => Task.all([fn() => a.add("x"), fn() => a.add("y"), fn() => match Table.atomic(fn() => a.add("z")) { Some(n) => n, None => 0 }]))
+}
+// The transaction is a branch's own, and has branches of its own.
+fn a.inBranch(): List<Text> / {Db} {
+  Task.all([
+    fn() => match catch(fn() => Table.atomic(fn() => { Task.all([fn() => a.add("x"), fn() => a.add("x")]); Fail.fail("no") })) { Ok(_) => "went in", Err(e) => e },
+    fn() => match Table.atomic(fn() => Task.all([fn() => a.add("y"), fn() => a.add("y")])) { Some(ns) => Text.join(List.map(ns, Int.toText), ","), None => "gave up" },
+  ])
 }
 // The branch that fails is not the race's answer, but its transaction can't go in.
 fn a.race(): Option<Int> / {Db} { Table.atomic(fn() => Task.race([fn() => a.add("x"), fn() => { a.add("y"); 7 }])) }
@@ -129,12 +165,12 @@ fn a.returns(): Result<Int, Text> / {Db} {
 }
 fn a.stops(): Result<Int, Json> / {Db} { Table.attempt(fn() => a.plain() / (a.n("x") * 0)) }
 fn a.other(): Result<Int, Json> / {Db} { Table.attempt(fn() => a.sit("x", "ann") / 0) }
-fn a.goesOn(): Option<Result<Int, Json>> / {Db} {
+fn a.goesOn(): Option<Text> / {Db} {
   Table.atomic(fn() => {
     a.sit("x", "ann");
     let r = Table.attempt(fn() => { a.sit("y", "bob"); a.sit("z", "ann") });
     a.sit("w", "cid");
-    r
+    a.said(r)
   })
 }
 fn a.earlier(): Option<Result<Int, Json>> / {Db} { Table.atomic(fn() => { a.plain(); Table.attempt(fn() => 1) }) }
@@ -144,7 +180,7 @@ fn a.later(): Result<Int, Json> / {Db} {
 fn a.deep(): Result<Int, Json> / {Db} {
   Table.attempt(fn() => { a.sit("x", "ann"); Table.atomic(fn() => { a.sit("y", "bob"); a.sit("z", "ann") }); 5 })
 }
-fn a.deeper(): Option<Result<Int, Json>> / {Db} {
+fn a.deeper(): Option<Text> / {Db} {
   Table.atomic(fn() => {
     a.sit("x", "ann");
     let r = Table.attempt(fn() => {
@@ -153,7 +189,7 @@ fn a.deeper(): Option<Result<Int, Json>> / {Db} {
       5
     });
     a.sit("y", "dan");
-    r
+    a.said(r)
   })
 }
 fn a.inner(): Result<Text, Json> / {Db} {
@@ -198,6 +234,11 @@ fn a.flowFails(): Text / {Db, Durable} {
   let r = catch(fn() => Table.atomic(fn() => if a.add("x") == 1 { Fail.fail("first") } else { "went on" }));
   Durable.sleep(100);
   match r { Ok(_) => "went in", Err(e) => e }
+}
+fn a.flowRefuses(): Text / {Db, Durable} {
+  let r = Table.atomic(fn() => if a.add("x") == 1 { Err("first") } else { Ok("went on") });
+  Durable.sleep(100);
+  match r { Some(Err(e)) => e, _ => "went in" }
 }
 "#;
 
@@ -475,8 +516,36 @@ fn an_update_is_a_transaction_of_its_row() {
 fn a_programs_own_tables_are_undone_too() {
     let f = fixture();
     let ((r, _), h) = ran(&f, "a.faked", &[]);
-    assert_eq!(r.unwrap(), "[5]");
+    assert_eq!(r.unwrap(), "[5, 5]");
     assert_eq!(log(&h), [""; 0], "the program's handler answered all of it");
+}
+
+#[test]
+fn an_answer_of_err_takes_it_all_back() {
+    let f = fixture();
+    let ((r, events), h) = ran(&f, "a.refuses", &[]);
+    assert_eq!(r.unwrap(), r#"Some(Err("too few"))"#, "and is the answer");
+    assert_eq!(log(&h), ["begin 0", "Table.get x", "Table.put x", "Table.get y", "Table.put y", "rollback"], "no job, no event");
+    assert_eq!(events, [r#"Table.get "x""#, r#"Table.get "y""#], "what was taken back is not logged as done");
+    assert_eq!(rows(&f, &h), "[0, 0, 0]");
+
+    // It still runs again if others got in its way, which it may only hear at the end.
+    let ((r, _), h) = ran(&f, "a.refuses", &[(CONFLICT, 3)]);
+    assert_eq!(r.unwrap(), r#"Some(Err("too few"))"#);
+    assert_eq!(log(&h).iter().filter(|l| l.starts_with("begin")).count(), 2);
+
+    // Inside another, only its own part is undone.
+    let ((r, _), h) = ran(&f, "a.refusesInside", &[]);
+    assert_eq!(r.unwrap(), r#"Some("no")"#);
+    assert_eq!(log(&h), ["begin 0", "Table.get x", "Table.put x", "save 1", "Table.get y", "Table.put y", "undo 1", "Table.get z", "Table.put z", "commit"]);
+    assert_eq!(rows(&f, &h), "[1, 0, 1]");
+
+    let ((r, _), h) = ran(&f, "a.keeps", &[]);
+    assert_eq!(r.unwrap(), "[true, true]", "any other answer is one");
+    assert_eq!(rows(&f, &h), "[1, 1, 0]");
+    let ((r, _), h) = ran(&f, "a.fails", &[]);
+    assert_eq!(r.unwrap(), r#"[Some(Err("down")), Some(Err("down"))]"#, "what an update gives is a row");
+    assert_eq!(log(&h).iter().filter(|l| *l == "commit").count(), 1);
 }
 
 #[test]
@@ -546,6 +615,13 @@ fn branches_take_turns_in_it() {
     assert_eq!(done[from..=to], ["save 1", "Table.get z", "Table.put z", "keep 1"], "{done:?}");
     assert_eq!(rows(&f, &h), "[1, 1, 1]");
 
+    let h = Arc::new(racing(&f, &[]));
+    let (r, _) = served(&f, &h, "a.inBranch");
+    assert_eq!(r.unwrap(), r#"["no", "1,2"]"#);
+    assert!(log(&h).iter().all(|l| !l.starts_with("outside")), "{:?}", log(&h));
+    assert_eq!(rows(&f, &h), "[0, 2, 0]", "what a branch of a branch wrote is taken back with the transaction around it");
+    assert_eq!(ran(&f, "a.inBranch", &[]).0.0.unwrap(), r#"["no", "1,2"]"#);
+
     // A conflict in a branch that lost runs all of it again.
     let ((r, _), h) = ran(&f, "a.race", &[(CONFLICT, 1)]);
     assert_eq!(r.unwrap(), "Some(1)");
@@ -584,6 +660,7 @@ fn seated(f: &Fixture, h: &Arc<Racing>) -> String {
 fn an_attempt_gives_the_rule_that_a_write_broke() {
     let f = fixture();
     let refused = r#"Err(Json({"rule":"unique","table":"a.seats","fields":["who"]}))"#;
+    let said = r#"Some("{\"rule\":\"unique\",\"table\":\"a.seats\",\"fields\":[\"who\"]}")"#;
     let error = "brokenRule: the table a.seats already has a row with the same `who`";
     let cases: &[(&str, Result<&str, &str>, &str)] = &[
         ("a.plain", Err(error), "[\"ann\"]"),
@@ -594,11 +671,13 @@ fn an_attempt_gives_the_rule_that_a_write_broke() {
         ("a.failsAlone", Ok("Err(\"no\")"), "[]"),
         ("a.stops", Ok(refused), "[]"),
         ("a.other", Err("runtime: division by zero"), "[]"),
-        ("a.goesOn", Ok(&format!("Some({refused})")), "[\"cid\", \"ann\"]"),
+        ("a.attempts", Ok("Ok(Err(\"no\"))"), "[]"),
+        ("a.attemptsBroken", Ok(refused), "[]"),
+        ("a.goesOn", Ok(said), "[\"cid\", \"ann\"]"),
         ("a.earlier", Err(error), "[]"),
         ("a.later", Ok(refused), "[]"),
         ("a.deep", Ok(refused), "[]"),
-        ("a.deeper", Ok(&format!("Some({refused})")), "[\"ann\", \"dan\"]"),
+        ("a.deeper", Ok(said), "[\"ann\", \"dan\"]"),
         ("a.inBranches", Ok(refused), "[]"),
         ("a.ticks", Ok("1"), "[]"),
         ("a.queuesTried", Ok(refused), "[]"),
@@ -644,13 +723,16 @@ fn a_workflow_runs_it_once() {
     assert_eq!(flow(&f, &h, &j, "a.flow").unwrap(), "[1, 1, 1, 1]");
     assert_eq!(log(&h)[first.len()..], ["outside: Table.get", "outside: Table.get", "outside: Table.get"]);
 
-    // One that failed fails again the same way, whatever the rows are now.
-    let (h, j) = (Arc::new(racing(&f, &[])), Arc::new(Mem::default()));
-    assert_eq!(flow(&f, &h, &j, "a.flowFails").unwrap(), "asleep");
-    call(&runtime(&f, &h, true), &f, "a.move").0.unwrap();
-    j.now.store(100, Ordering::SeqCst);
-    assert_eq!(flow(&f, &h, &j, "a.flowFails").unwrap(), r#""first""#);
-    assert_eq!(rows(&f, &h), "[1, 1, 0]");
+    // One that failed fails again the same way, whatever the rows are now, and so does one that
+    // answered `Err`.
+    for name in ["a.flowFails", "a.flowRefuses"] {
+        let (h, j) = (Arc::new(racing(&f, &[])), Arc::new(Mem::default()));
+        assert_eq!(flow(&f, &h, &j, name).unwrap(), "asleep");
+        call(&runtime(&f, &h, true), &f, "a.move").0.unwrap();
+        j.now.store(100, Ordering::SeqCst);
+        assert_eq!(flow(&f, &h, &j, name).unwrap(), r#""first""#, "{name}");
+        assert_eq!(rows(&f, &h), "[1, 1, 0]", "{name}");
+    }
 }
 
 #[test]

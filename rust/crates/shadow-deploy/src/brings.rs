@@ -10,6 +10,7 @@ use crate::look::{Look, cut, pad, width, wrap};
 use crate::records::{DataUse, EffectDelta, Entries, Evidence, LibraryChange, RouteData, TestResult, no_time};
 use crate::requests::number_of;
 use crate::review::{data_words, effect_words, lowered_line, rule_changes, rule_word, served, unconfirmed_lines};
+use crate::tested::{fail, failures, pass};
 use crate::util::count;
 use crate::waiting::brief;
 use indexmap::{IndexMap, IndexSet};
@@ -432,35 +433,7 @@ fn tests(look: &Look, tests: &[TestResult]) -> Vec<String> {
     if !tests.iter().any(TestResult::fails) {
         return vec![late.unwrap_or_else(|| format!("  {}", look.dim(&pass(tests.len()))))];
     }
-    [vec![format!("  {} {}", look.red("✗"), fail(tests))], failures(tests), Vec::from_iter(late)].concat()
-}
-
-/// `all 4 tests pass`.
-pub fn pass(tests: usize) -> String {
-    match tests {
-        0 => "no tests".into(),
-        1 => "1 test passes".into(),
-        2 => "both tests pass".into(),
-        n => format!("all {n} tests pass"),
-    }
-}
-
-/// `1 of 4 tests fails`.
-pub fn fail(tests: &[TestResult]) -> String {
-    match (tests.iter().filter(|t| t.fails()).count(), tests.len()) {
-        (1, 1) => "its test fails".into(),
-        (2, 2) => "both tests fail".into(),
-        (n, all) if n == all => format!("all {n} tests fail"),
-        (n, all) => format!("{n} of {all} tests fail{}", if n == 1 { "s" } else { "" }),
-    }
-}
-
-/// The tests that fail, each with what is wrong with it.
-pub fn failures(tests: &[TestResult]) -> Vec<String> {
-    let failing: Vec<&TestResult> = tests.iter().filter(|t| t.fails()).collect();
-    let line = |t: &&TestResult| format!("      {}", t.says().replace('\n', "\n    "));
-    let more = failing.len().saturating_sub(SHOWN);
-    failing.iter().take(SHOWN).map(line).chain((more > 0).then(|| format!("      and {more} more"))).collect()
+    [vec![format!("  {} {}", look.red("✗"), fail(tests))], failures(look, tests), Vec::from_iter(late)].concat()
 }
 
 // ---------- what is in the way ----------
@@ -508,7 +481,7 @@ pub fn blockers(look: &Look, e: &Evidence, grant: &str) -> Vec<String> {
         } else if HOLES.is_match(b) {
             out.extend(blocker(look, &holes(e).unwrap_or_else(|| b.clone()), &[], None));
         } else if FAILING.is_match(b) {
-            out.extend(blocker(look, &fail(&e.tests), &failures(&e.tests), None));
+            out.extend(blocker(look, &fail(&e.tests), &failures(look, &e.tests), None));
         } else if let Some(m) = TABLE.captures(b) {
             let how = format!("{}{}", m[2][..1].to_lowercase(), &m[2][1..]);
             out.extend(blocker(look, &m[1], &[], Some(how)));

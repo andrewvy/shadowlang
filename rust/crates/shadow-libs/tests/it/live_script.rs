@@ -3,7 +3,7 @@
 //!
 //! LIVE_SCRIPT=write cargo test -p shadow-libs --test it live_script
 
-use crate::common::{Loaded, load};
+use crate::common::{Loaded, load, load_as};
 use serde_json::{Value as Json, json};
 use shadow_core::asset::read_asset_body;
 use shadow_runtime::handlers::{FrozenDefs, StaticHandler};
@@ -382,7 +382,7 @@ async fn an_island_leaves_the_reader_what_is_theirs() {
 async fn an_island_draws_what_the_interpreter_renders() {
     let from = |name: &str, or: i64| std::env::var(name).map_or(or, |v| v.parse().unwrap());
     let (seed, count) = (from("LIVE_SEED", 1), from("LIVE_COUNT", 120));
-    let code = load(&[include_str!("live/drawing.shd")]).await;
+    let code = load_as(&[include_str!("live/drawing.shd")], true).await;
     let text = |name: &str, n: i64| match code.call(name, vec![Value::Int(n)]) {
         Ok(Value::Text(t)) => t.to_string(),
         other => panic!("{name} of {n}: {:?}", other.map(|v| show_value(&v))),

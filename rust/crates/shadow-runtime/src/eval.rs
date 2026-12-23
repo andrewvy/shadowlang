@@ -350,6 +350,40 @@ pub(crate) struct Own {
     transaction: Option<Rc<Atomic>>,
 }
 
+/// Where a `Task` call is made: what each of its branches starts with. It is noted when the call
+/// is made, because a branch starts while the call waits, and what the branch that made the call
+/// has of its own is not in the runtime then.
+pub(crate) struct Caller {
+    pub(crate) in_branch: bool,
+    handlers: Handlers,
+    deadline: Option<Deadline>,
+    depth: u32,
+    pub(crate) stop: Option<Rc<Stop>>,
+    /// The call's position: the path of the branch that makes it, and the call's number there.
+    at: String,
+    transaction: Option<Rc<Atomic>>,
+}
+
+impl Caller {
+    /// The state of the call's `i`th branch (from 0): it starts where the call is (handlers,
+    /// deadline, call depth, transaction) and is stopped with it.
+    pub(crate) fn branch(&self, i: usize) -> Own {
+        Own {
+            handlers: self.handlers.clone(),
+            boundary: self.handlers.clone(),
+            in_branch: true,
+            deadline: self.deadline,
+            depth: self.depth + crate::task::BRANCH_CALLS,
+            stop: Some(Stop::new(self.stop.clone())),
+            wait: Wait::Free,
+            at: Arc::from(format!("{}.{}", self.at, i + 1)),
+            calls: 0,
+            effects: 0,
+            transaction: self.transaction.clone(),
+        }
+    }
+}
+
 /// Where a transaction started: what is put back before its function runs again.
 pub(crate) struct Start {
     calls: u32,
@@ -623,23 +657,16 @@ impl Runtime {
 
     // ---------- branches (task.rs) ----------
 
-    /// The state of a new branch of the `Task` call being made now, its `i`th (from 0): it
-    /// starts where the call is (handlers, deadline, call depth) and is stopped with it.
-    pub(crate) fn branch_own(&self, call: u32, i: usize) -> Own {
+    /// The running branch, as the one that makes the `Task` call with this number now.
+    pub(crate) fn caller(&self, call: u32) -> Caller {
         let at = self.at.borrow();
-        let at: Str = if at.is_empty() { Arc::from(format!("{call}.{}", i + 1)) } else { Arc::from(format!("{at}.{call}.{}", i + 1)) };
-        let handlers = self.handlers.borrow().clone();
-        Own {
-            boundary: handlers.clone(),
-            handlers,
-            in_branch: true,
+        Caller {
+            in_branch: self.in_branch.get(),
+            handlers: self.handlers.borrow().clone(),
             deadline: self.deadline.get(),
             depth: self.depth.get(),
-            stop: Some(Stop::new(self.stop.borrow().clone())),
-            wait: Wait::Free,
-            at,
-            calls: 0,
-            effects: 0,
+            stop: self.stop_flag(),
+            at: if at.is_empty() { call.to_string() } else { format!("{at}.{call}") },
             transaction: self.transaction(),
         }
     }

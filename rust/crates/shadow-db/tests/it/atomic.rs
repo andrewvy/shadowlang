@@ -37,6 +37,34 @@ fn move(src: Text, dst: Text, n: Int): Int / {Db, Fail<Text>} {
 fn transfer30(): Result<Int, Text> / {Db} { catch(fn() => db.atomic(fn() => move("ada", "bob", 30))) }
 fn transfer500(): Result<Int, Text> / {Db} { catch(fn() => db.atomic(fn() => move("ada", "bob", 500))) }
 
+// The same, said by the answer.
+fn pay(n: Int): Result<Int, Text> / {Db, Fail<Text>} {
+  db.atomic(fn() => {
+    Table.update(accounts, "ada", fn(a) => Option.map(a, fn(x) => Account { balance: x.balance - n, ..x }));
+    let left = balance("ada");
+    if left < 0 { Err("only ${Int.toText(left + n)} in ada") } else { Ok(left) }
+  })
+}
+fn pay500(): Result<Int, Text> / {Db} { match catch(fn() => pay(500)) { Ok(r) => r, Err(e) => Err(e) } }
+
+// Inside another, only what it did itself is taken back.
+fn payOrNote(): List<Bool> / {Db} {
+  let r = catch(fn() => db.atomic(fn() => {
+    Table.put(accounts, "note", Account { owner: "note", balance: 1 });
+    let no = pay(500);
+    Table.put(accounts, "note", Account { owner: "note", balance: balance("note") + 1 });
+    no
+  }));
+  let undone = balance("note") == 0 - 1;
+  let noted = catch(fn() => db.atomic(fn() => {
+    Table.put(accounts, "note", Account { owner: "note", balance: 1 });
+    match pay(500) { Err(why) => balance("ada") == 70 && why == "only 70 in ada", Ok(_) => false }
+  }));
+  let kept = balance("note") == 1;
+  Table.delete(accounts, "note");
+  [r == Ok(Err("only 70 in ada")), undone, noted == Ok(true), kept]
+}
+
 fn balances(): List<Int> / {Db} { [balance("ada"), balance("bob")] }
 
 // Insert sees the transaction's own rows; a new row and a delete in one go.
@@ -93,6 +121,9 @@ fn run_all(defs: &Arc<CodebaseDefs>, handler: Arc<dyn EffectHandler>, ns: &NsMap
     assert_eq!(c("balances"), json!([70, 35]), "{what}");
     // A failure inside the transaction writes nothing, though both updates ran before it.
     assert_eq!(c("transfer500"), json!({"$":"ctor","c":"Err","a":["only 70 in ada"]}), "{what}");
+    assert_eq!(c("balances"), json!([70, 35]), "{what}");
+    assert_eq!(c("pay500"), json!({"$":"ctor","c":"Err","a":["only 70 in ada"]}), "{what}");
+    assert_eq!(c("payOrNote"), json!([true, true, true, true]), "{what}");
     assert_eq!(c("balances"), json!([70, 35]), "{what}");
     assert_eq!(c("shuffle"), json!([false, true, true, true]), "{what}");
     assert_eq!(c("after"), json!([true, true, true]), "{what}");

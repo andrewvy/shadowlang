@@ -4,10 +4,10 @@ use crate::hublink::{count, list};
 use crate::workspace::Error;
 use regex::Regex;
 use serde_json::Value;
-use shadow_deploy::brings;
 use shadow_deploy::look::{Look, width};
 use shadow_deploy::records::{Evidence, TestResult};
 use shadow_deploy::routes::Router;
+use shadow_deploy::{brings, tested};
 use shadow_lang::diagnostics::{RenderOpts, render, to_diag};
 use std::sync::LazyLock;
 
@@ -56,8 +56,8 @@ pub fn first(look: &Look, files: &[(String, usize)], tests: usize) -> String {
         [(label, _)] => label.clone(),
         many => count(many.len(), "file"),
     };
-    let has = count(files.iter().map(|f| f.1).sum(), "definition");
-    let tests = if tests == 0 { String::new() } else { format!(", {}", brings::pass(tests)) };
+    let has = count(files.iter().map(|f| f.1).sum::<usize>(), "definition");
+    let tests = if tests == 0 { String::new() } else { format!(", {}", tested::pass(tests)) };
     format!("{} {what}  {}", look.green("✓"), look.dim(&(has + &tests)))
 }
 
@@ -108,8 +108,8 @@ pub fn stays(look: &Look, why: &Stays) -> String {
 
 /// `✗ 1 of 4 tests fails`, and with `why` which one it is and what is wrong with it.
 pub fn failing(look: &Look, tests: &[TestResult], why: bool) -> String {
-    let what = format!("{} {}", look.red("✗"), brings::fail(tests));
-    if why { format!("{what}\n{}", outdented(&brings::failures(tests), 4)) } else { what }
+    let what = format!("{} {}", look.red("✗"), tested::fail(tests));
+    if why { format!("{what}\n{}", outdented(&tested::failures(look, tests), 4)) } else { what }
 }
 
 /// What stands under something else elsewhere, by itself.
@@ -198,8 +198,7 @@ mod tests {
         assert_eq!(said("[dev] table todos: as the app says it").as_deref(), Some("table todos: as the app says it"));
         assert_eq!(said("dev GET /x failed (error 1f2e, #0a1b): Db: no such key").as_deref(), Some("✗ GET /x  Db: no such key"));
         assert_eq!(said("dev: out of disk space").as_deref(), Some("out of disk space"));
-        for own in
-            ["dev: table todos: created", "dev: opened 2 secret(s): a, b", "dev: not serving the newest version: x", "dev / live view moved from #1 to #2"]
+        for own in ["dev: table todos: created", "dev: opened 2 secrets: a, b", "dev: not serving the newest version: x", "dev / live view moved from #1 to #2"]
         {
             assert_eq!(said(own), None, "{own}");
         }

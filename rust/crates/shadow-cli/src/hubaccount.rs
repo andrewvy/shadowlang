@@ -673,8 +673,7 @@ async fn operator_command(a: &Args) -> R<Option<u8>> {
         }
         let r = call_api(&o.url, &o.token, "DELETE", &format!("/v1/hub/projects/{}/{}", enc(org), enc(name)), Some(json!({ "confirm": slug }))).await?;
         let n = |k: &str| r[k].as_i64().unwrap_or(0);
-        let plural = |n: i64, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
-        eprintln!("{} Deleted {} ({}, {}).", green("✓"), bold(slug), plural(n("objects"), "object"), plural(n("tokens"), "token"));
+        eprintln!("{} Deleted {} ({}, {}).", green("✓"), bold(slug), count(n("objects"), "object"), count(n("tokens"), "token"));
         if let Some(b) = r["ownBucket"].as_str() {
             eprintln!("Its objects in its org's own bucket {b} were left there; the Hub no longer keeps that bucket's key.");
         }
@@ -697,16 +696,15 @@ async fn operator_command(a: &Args) -> R<Option<u8>> {
         }
         let r = call_api(&o.url, &o.token, "DELETE", &format!("/v1/hub/operator/orgs/{}", enc(org)), Some(json!({ "confirm": org }))).await?;
         let n = |k: &str| r[k].as_i64().unwrap_or(0);
-        let plural = |n: i64, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
         let projects: Vec<&str> = r["projects"].as_array().map(|l| l.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
         eprintln!(
             "{} Deleted {} ({}{}, {}, {}).",
             green("✓"),
             bold(org),
-            plural(projects.len() as i64, "project"),
+            count(projects.len(), "project"),
             if projects.is_empty() { String::new() } else { format!(": {}", projects.join(", ")) },
-            plural(n("objects") + n("libraryObjects"), "object"),
-            plural(n("tokens"), "token")
+            count(n("objects") + n("libraryObjects"), "object"),
+            count(n("tokens"), "token")
         );
         eprintln!("{}", dim(&format!("  Its name stays taken, so nobody else can become {org}.")));
         return Ok(Some(0));
@@ -949,7 +947,7 @@ pub async fn hub_account_command(a: &Args) -> R<Option<u8>> {
         if let (Some("rm"), Some(org), Some(handle)) = (op, org, handle) {
             let r = hub_api("DELETE", &format!("/v1/hub/orgs/{}/members/{}", enc(org), enc(handle)), None).await?;
             let n = r["revokedTokens"].as_u64().unwrap_or(0);
-            println!("removed {handle} from {org}{}", if n > 0 { format!("; revoked {n} token(s) issued to them") } else { String::new() });
+            println!("removed {handle} from {org}{}", if n > 0 { format!("; revoked {} issued to them", count(n, "token")) } else { String::new() });
             return Ok(Some(0));
         }
         return Err(err("usage", "shadow hub member add <org> <handle> [--role owner|admin|member|viewer] | member rm <org> <handle>"));

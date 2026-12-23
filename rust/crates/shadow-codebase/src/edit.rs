@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 use shadow_core::ast::{Def, Expr, ExprKind, Label, Migration, StoredDef, TableDef, TermDef, Type, TypeDef};
 use shadow_core::error::{DiagParts, Help, Label as ELabel, Pos, ShadowError, Span};
 use shadow_core::hash::utf16_cmp;
+use shadow_core::text::counted;
 use shadow_core::{canonical, hash_of, short_hash};
 use shadow_lang::attributes::{any, impl_name, split};
 use shadow_lang::core::{
@@ -161,6 +162,9 @@ pub struct EditRequest {
     /// Store who may look inside an opaque type with the type, as part of its hash, instead of
     /// with the namespace. Only for building what older versions built, to the same hashes.
     pub lists_in_types: bool,
+    /// `source` is the text of code that was saved before, maybe by an earlier version. A built-in
+    /// may get its arguments in the order it had then.
+    pub saved_before: bool,
 }
 
 fn asset_error(msg: String, pos: shadow_core::error::Pos, label: &str) -> Box<ShadowError> {
@@ -1396,7 +1400,7 @@ impl Codebase {
                         unresolved.iter().map(|e| format!("  - {}: {}", e.detail.get("def").and_then(|v| v.as_str()).unwrap_or(""), e.message())).collect();
                     return Err(err_with(
                         "check",
-                        format!("patch rejected: {} definition(s) failed to resolve\n{}", errors.len(), lines.join("\n")),
+                        format!("{} failed to resolve; nothing was saved\n{}", counted(errors.len(), "definition"), lines.join("\n")),
                         obj(&[("errors", Value::Array(errors))]),
                         DiagParts::default(),
                     ));
@@ -1467,7 +1471,8 @@ impl Codebase {
             self.load_reached_by(&ns, &batch.pending, &batch.tables, &env_base, &[]).await?;
             let has_code = |n: &str| edited.contains(n) || resolved_tables.get(n).is_some_and(|t| t.rules.is_some());
             let own_code = decls.iter().map(|d| d.name()).filter(|n| has_code(n)).map(str::to_string).collect();
-            let around = Around { cb: self, ns: &ns, refs: &refs, base: &env_base, edited: &own_code, source: req.source.as_deref() };
+            let around =
+                Around { cb: self, ns: &ns, refs: &refs, base: &env_base, edited: &own_code, saved_before: req.saved_before, source: req.source.as_deref() };
             if !checked {
                 batch.check_edited(&around);
             }
@@ -1495,7 +1500,7 @@ impl Codebase {
                     .collect();
                 return Err(err_with(
                     "check",
-                    format!("patch rejected: {} lint error(s)\n{}", report.denied.len(), lines.join("\n")),
+                    format!("{}; nothing was saved\n{}", counted(report.denied.len(), "lint error"), lines.join("\n")),
                     obj(&[("errors", Value::Array(report.denied.clone())), ("lintDenied", json!(true)), ("warnings", Value::Array(report.warnings.clone()))]),
                     DiagParts::default(),
                 ));
@@ -1517,7 +1522,7 @@ impl Codebase {
                     .collect();
                 return Err(err_with(
                     "check",
-                    format!("patch rejected: {} definition(s) failed to check\n{}", errors.len(), lines.join("\n")),
+                    format!("{} failed to check; nothing was saved\n{}", counted(errors.len(), "definition"), lines.join("\n")),
                     obj(&[("errors", Value::Array(errors))]),
                     DiagParts::default(),
                 ));
@@ -1892,7 +1897,7 @@ impl Codebase {
         self.load_callees(ns, [&d]).await?;
         self.load_reached_by(ns, pending, tables, base, &[&d]).await?;
         let test = self.kind_of(h) == Some(Kind::Test);
-        Ok(check_term(n, &d, test, &Env::with_base(self, ns, pending, tables, base)).map(|_| ()))
+        Ok(check_term(n, &d, test, &Env::with_base(self, ns, pending, tables, base).for_saved(true)).map(|_| ()))
     }
 
     /// The tables with a rule that no longer fits a table that it names, each with that one and
@@ -2100,7 +2105,7 @@ impl Codebase {
         let to_check: Vec<Arc<TermDef>> = batch.pending.values().map(|p| p.d.clone()).collect();
         self.load_callees(ns, to_check.iter().map(|d| &**d)).await?;
         self.load_reached_by(ns, &batch.pending, &batch.tables, env_base, &[]).await?;
-        let around = Around { cb: self, ns, refs, base: env_base, edited, source: req.source.as_deref() };
+        let around = Around { cb: self, ns, refs, base: env_base, edited, saved_before: req.saved_before, source: req.source.as_deref() };
         batch.check_edited(&around);
         if !batch.errors(&around).is_empty() {
             return Ok(None);

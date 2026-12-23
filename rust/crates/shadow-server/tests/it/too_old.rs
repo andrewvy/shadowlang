@@ -54,7 +54,8 @@ async fn a_server_too_old_for_a_version_stays_on_the_one_it_serves() {
     let (late, _, there) = start(&fx).await;
     let got = c.get(format!("{there}/count")).send().await.unwrap();
     assert_eq!(got.status(), 503);
-    assert_eq!(got.text().await.unwrap(), "prod cannot serve yet: it needs a newer version of Shadowlang on this server (see the server log)\n");
+    let why = "prod cannot serve yet: it needs a newer version of Shadowlang on this server (see the server log)";
+    assert_eq!(got.text().await.unwrap(), json!({ "error": { "code": "unavailable", "message": why } }).to_string());
     late.stop().await;
 
     // The environment asks for something that it doesn't know.

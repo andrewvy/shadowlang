@@ -1,20 +1,22 @@
 //! What a page about code reads from the bucket the first time, and what a merge writes there. A
 //! bucket takes tens of milliseconds to answer, so a page asks for all it shows at once, and a
-//! merge writes all it makes at once.
+//! merge writes all it makes at once. When it doesn't answer, the page says that.
 
 use serde_json::{Value, json};
 use shadow_codebase::{Codebase, EditRequest};
-use shadow_codestore::{ServeStoreOptions, add_token, serve_store};
+use shadow_codestore::behind::NO_ANSWER;
+use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
 use shadow_core::StoredObject;
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_deploy::requests::{self, Opening};
+use shadow_libs::manage::{PublishOptions, Registry, publish_library};
 use shadow_store::http::HttpStore;
 use shadow_store::packed::packed;
-use shadow_store::{MemoryStore, ObjectStore, Result};
+use shadow_store::{MemoryStore, ObjectStore, Result, StoreError};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 use tokio::sync::RwLock;
 
@@ -26,6 +28,8 @@ struct Waits {
     slow: &'static [&'static str],
     /// While a test holds this, the results of tests can't be read.
     results: RwLock<()>,
+    /// What is slow doesn't answer at all now.
+    away: AtomicBool,
     waiting: AtomicUsize,
     waits: AtomicUsize,
 }
@@ -51,6 +55,9 @@ impl ObjectStore for Waits {
     async fn get(&self, k: &str) -> Result<Option<StoredObject>> {
         if self.slow.iter().any(|p| k.starts_with(p)) {
             self.wait(tokio::time::sleep(Duration::from_millis(20))).await;
+            if self.away.load(SeqCst) {
+                return Err(StoreError::Store(format!("GET {k}: connection refused")));
+            }
         }
         if k.starts_with("testcache/") {
             self.wait(async { drop(self.results.read().await) }).await;
@@ -100,15 +107,76 @@ async fn a_page_reads_its_docs_together() {
 
 /// What a store service that has just started answers, and how often that waited for the bucket.
 async fn first_view(bucket: &Arc<Waits>, dir: &Path, page: &str) -> (String, usize) {
-    let o = ServeStoreOptions { dir: dir.into(), port: 0, objects: Some(bucket.clone()), log: Some(Arc::new(|_: &str| {})), ..Default::default() };
-    let svc = serve_store(o).await.unwrap();
-    let token = add_token(dir, "agent:r", &["read".into()], None).unwrap();
+    let (svc, token) = started(bucket, dir).await;
     bucket.waits.store(0, SeqCst);
-    let r = reqwest::Client::new().get(format!("{}/v1/{page}", svc.url)).bearer_auth(token).send().await.unwrap();
-    let v: Value = serde_json::from_str(&r.text().await.unwrap()).unwrap();
+    let said = get(&svc, &token, page).await.1;
     let waits = bucket.waits.load(SeqCst);
     svc.close().await;
-    (v.to_string(), waits)
+    (said, waits)
+}
+
+async fn started(bucket: &Arc<Waits>, dir: &Path) -> (Served, String) {
+    let o = ServeStoreOptions { dir: dir.into(), port: 0, objects: Some(bucket.clone()), log: Some(Arc::new(|_: &str| {})), ..Default::default() };
+    let svc = serve_store(o).await.unwrap();
+    (svc, add_token(dir, "agent:r", &["read".into()], None).unwrap())
+}
+
+async fn get(svc: &Served, token: &str, page: &str) -> (u16, String) {
+    let r = reqwest::Client::new().get(format!("{}/v1/{page}", svc.url)).bearer_auth(token).send().await.unwrap();
+    let status = r.status().as_u16();
+    (status, serde_json::from_str::<Value>(&r.text().await.unwrap()).unwrap().to_string())
+}
+
+/// Code whose docs aren't there any more is shown without them. While the bucket doesn't answer,
+/// nobody would see that they are missing, and what is said of a release is kept.
+#[tokio::test]
+async fn a_page_misses_nothing_while_the_bucket_doesnt_answer() {
+    let bucket = Arc::new(Waits { slow: &["docs/", "patches/"], ..Default::default() });
+    let mut cb = Codebase::new(bucket.inner.clone());
+    cb.init().await.unwrap();
+    let source = (0..40).map(|i| format!("/// Adds {i} to it.\npub fn add{i}(n: Int): Int {{ n + {i} }}\n\n")).collect::<String>();
+    let guides = vec![("README".into(), "# Sums\n\nThings to add.\n".into())];
+    let before = cb.ns_hash_of("main").await.unwrap();
+    cb.edit("main", &EditRequest { source: Some(source), guides, author: "agent:a".into(), intent: "sums".into(), ..Default::default() }).await.unwrap();
+    let after = cb.ns_hash_of("main").await.unwrap();
+    let release = publish(&mut cb, bucket.inner.clone()).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut pages = vec![(format!("compare?from={before}&to={after}&outline=0"), "\"author\":\"agent:a\"")];
+    for at in ["main", &format!("release:{release}")] {
+        pages.extend(
+            ["names?", "tree?kind=fn", "find?q=to%20it&", "llms?", "def?name=add1&", "doc?name=add1&", "md?name=add1&"]
+                .map(|p| (format!("code/{p}&at={at}"), "Adds 1 to it")),
+        );
+    }
+    for (page, shows) in pages {
+        let (svc, token) = started(&bucket, dir.path()).await;
+        bucket.away.store(true, SeqCst);
+        bucket.waits.store(0, SeqCst);
+        let (status, said) = get(&svc, &token, &page).await;
+        assert!(status == 503 && said.contains(NO_ANSWER), "{page}: {status} {said}");
+        assert_eq!(bucket.waits.load(SeqCst), 1, "{page} didn't ask for the rest");
+        bucket.away.store(false, SeqCst);
+        let (status, said) = get(&svc, &token, &page).await;
+        assert!(status == 200 && said.contains(shows), "{page}: {status} {said}");
+        svc.close().await;
+    }
+}
+
+async fn publish(cb: &mut Codebase, store: Arc<dyn ObjectStore>) -> String {
+    let keys = tempfile::tempdir().unwrap();
+    let signer = Keyring::new(keys.path(), Arc::new(MemoryStore::new())).unwrap().ensure("agent:acme").await.unwrap();
+    let o = PublishOptions {
+        branch: "main",
+        name: "acme/sums",
+        version: "1.0.0",
+        registry: &Registry::new(store, "this registry"),
+        signer: &signer,
+        handoff: None,
+        time: None,
+        notes: None,
+    };
+    publish_library(cb, o).await.unwrap().hash
 }
 
 /// A project with a branch for each of many tasks, as agents make them.

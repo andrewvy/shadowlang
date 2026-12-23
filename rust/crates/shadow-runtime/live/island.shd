@@ -70,7 +70,13 @@ fn valueOf(fields: List<Field>, name: Text): Option<Text> { List.fold(fields, No
 fn takeOf<m>(ons: List<On<m>>, name: Text): Option<Take<m>> { List.fold(ons, None, fn(t: Option<Take<m>>, o: On<m>) => if o.name == name { Some(o.take) } else { t }) }
 
 /// `Html.map`: what an event sends goes through `f`.
-fn island.map<a, b>(f: fn(a) -> b, xs: List<Laid<a>>): List<Laid<b>> {
+fn island.map<a, b>(xs: List<Laid<a>>, f: fn(a) -> b): List<Laid<b>> { let given = island.dataFirst(xs, f); mapped(given.first, given.second) }
+
+/// Code that was saved before 1.0 may give `Html.map` the function first. `dataFirst` in island.js, which is there in place of
+/// this, puts that right.
+fn island.dataFirst<a, b>(xs: a, f: b): std.Pair<a, b> { std.Pair.of(xs, f) }
+
+fn mapped<a, b>(xs: List<Laid<a>>, f: fn(a) -> b): List<Laid<b>> {
   List.map(xs, fn(x: Laid<a>) => match x {
     Letters(t) => Letters(t),
     Made(tag, attrs, ons, kids) => Made(tag, attrs, List.map(ons, fn(o: On<a>) => On { name: o.name, take: match o.take {
@@ -78,7 +84,7 @@ fn island.map<a, b>(f: fn(a) -> b, xs: List<Laid<a>>): List<Laid<b>> {
       Hears(g) => Hears(fn(t: Text) => f(g(t))),
       Reads(g) => Reads(fn(j: Json) => match g(j) { Ok(msg) => Ok(f(msg)), Err(why) => Err(why) }),
       Shows => Shows,
-    } }), island.map(f, kids)),
+    } }), mapped(kids, f)),
   })
 }
 

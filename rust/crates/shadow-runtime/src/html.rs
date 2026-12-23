@@ -477,9 +477,11 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
         "Html.on" => Ok(event_attr(&txt(0), handler("msg", "v", arg(1)))),
         "Html.onText" => Ok(event_attr(&txt(0), handler("text", "f", arg(1)))),
         "Html.map" => {
+            // Code that was saved before 1.0 may give the function first.
+            let (of, change) = if arg(0).tag() == Some("html") { (arg(0), arg(1)) } else { (arg(1), arg(0)) };
             let mut f = Fields::new();
-            f.insert("map".into(), arg(0));
-            f.insert("c".into(), n_of(&arg(1)));
+            f.insert("map".into(), change);
+            f.insert("c".into(), n_of(&of));
             Ok(html(Value::obj(f)))
         }
         "Html.static" => Ok(arg(0)),

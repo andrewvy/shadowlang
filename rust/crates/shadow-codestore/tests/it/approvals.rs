@@ -1,0 +1,277 @@
+//! What a strict environment serves is what people approved, however it gets there. And whatever
+//! the Hub writes, the environment's servers can read.
+
+use crate::common;
+use crate::secrets::{approve, pending, setup, start, store};
+
+use common::{FakePasskey, tmp};
+use serde_json::{Map, Value, json};
+use shadow_codebase::{Codebase, EditRequest};
+use shadow_codestore::{Served, add_token};
+use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
+use shadow_deploy::records::{Approval, EnvRecord, NS_RECORD, Policy, adoption_of, record_hash};
+use shadow_deploy::trust::signed_bytes;
+use shadow_deploy::{Keyring, Sign};
+use shadow_store::ObjectStore;
+use shadow_store::http::HttpStore;
+use std::sync::Arc;
+
+const ONE: &str = r#"fn app.home(): Text { "one" }"#;
+const LOGS: &str = r#"fn app.home(): Text / {Log} { Log.info("two"); "two" }"#;
+const OTHER: &str = r#"fn app.home(): Text { "other" }"#;
+const READS: &str = r#"
+origin Api = "https://api.example.com"
+fn app.home(): Text / {Http<Api>} { match Http.read(Api, Request.get("/")) { Ok(_) => "there", Err(_) => "gone" } }
+"#;
+
+struct World {
+    svc: Served,
+    morgan: FakePasskey,
+    agent: Arc<HttpStore>,
+    envs: Environments,
+}
+
+/// The environment `prod`, which an agent works on and morgan approves changes of.
+async fn world() -> World {
+    let dir = tmp();
+    let svc = start(dir.clone()).await;
+    let mut morgan = FakePasskey::new(&svc.url);
+    setup(&svc, &mut morgan).await;
+    let agent = store(&svc, &add_token(&dir, "agent:claude", &["write".into()], None).unwrap());
+    let s: Arc<dyn ObjectStore> = agent.clone();
+    let envs = Environments::new(Codebase::new(s.clone()), Keyring::new(tmp(), s).unwrap(), common::asking(&agent));
+    let mut w = World { svc, morgan, agent, envs };
+    let (key, body) = w.sign(json!({ "op": "branch", "branch": "main", "rule": null })).await;
+    w.agent.put_if_absent(&key, &body).await.unwrap();
+    w.envs.cb.init().await.unwrap();
+    let routes = [("GET /".to_string(), "app.home".to_string())].into_iter().collect();
+    w.envs.create("prod", Some(routes), Some(vec![]), None, "agent:claude").await.unwrap();
+    w
+}
+
+impl World {
+    /// morgan signs a change of the trust log.
+    async fn sign(&mut self, op: Value) -> (String, String) {
+        let entry = self.envs.trust().await.unwrap().unwrap().next(op.as_object().unwrap().clone(), "human:morgan");
+        let sigs = [self.morgan.sign_entry(&entry)];
+        (format!("trust/{:06}", entry["seq"].as_i64().unwrap()), json!({ "entry": entry, "sigs": sigs }).to_string())
+    }
+
+    /// The rule for `prod`, which vouches for what that serves now.
+    async fn rule(&mut self, approve: &str) {
+        let op = json!({ "op": "env", "env": "prod", "rule": { "approve": approve, "adopt": adoption_of(&self.record().await) } });
+        let (key, body) = self.sign(op).await;
+        self.agent.put_if_absent(&key, &body).await.unwrap();
+    }
+
+    async fn save(&mut self, source: &str) -> String {
+        let edit = EditRequest { source: Some(source.into()), author: "agent:claude".into(), intent: "x".into(), ..Default::default() };
+        self.envs.cb.edit("main", &edit).await.unwrap();
+        self.envs.cb.ns_hash_of("main").await.unwrap()
+    }
+
+    /// Promote a version with these grants, approved by morgan where that is asked for.
+    async fn promote(&mut self, ns: &str, grant: &[&str]) {
+        let opts = PromoteOptions { grant: grant.iter().map(|g| g.to_string()).collect(), ..Default::default() };
+        if let Err(e) = self.envs.promote("prod", ns, "agent:claude", opts.clone()).await {
+            let (id, _) = pending::<()>(Err(e));
+            approve(&self.svc, &self.agent, &mut self.morgan, &id).await;
+            self.envs.promote("prod", ns, "agent:claude", opts).await.unwrap();
+        }
+    }
+
+    /// The agent sets what `prod` may do.
+    async fn grant(&mut self, grants: &[&str]) -> Result<EnvRecord, shadow_deploy::Error> {
+        let grants = grants.iter().map(|g| g.to_string()).collect();
+        self.envs.configure("prod", None, Some(grants), None, "agent:claude", None).await
+    }
+
+    /// The same, approved by morgan.
+    async fn grant_with_approval(&mut self, grants: &[&str]) {
+        let (id, _) = pending(self.grant(grants).await);
+        approve(&self.svc, &self.agent, &mut self.morgan, &id).await;
+        self.envs.finish("prod", &id, "agent:claude", None).await.unwrap();
+    }
+
+    /// What `prod` serves, by the store alone.
+    async fn record(&self) -> EnvRecord {
+        serde_json::from_str(&self.agent.get("refs/env/prod").await.unwrap().unwrap().body).unwrap()
+    }
+
+    /// The same as a server reads it that starts now.
+    async fn served(&self) -> EnvRecord {
+        let s: Arc<dyn ObjectStore> = self.agent.clone();
+        let mut envs = Environments::new(Codebase::new(s.clone()), Keyring::new(tmp(), s).unwrap(), EnvOptions::default());
+        envs.get("prod").await.unwrap_or_else(|e| panic!("its servers refuse it: {}", e.message())).unwrap().0
+    }
+
+    /// The agent writes a record itself, as it may while `prod` isn't strict.
+    async fn write(&mut self, change: impl FnOnce(&mut EnvRecord)) {
+        let o = self.agent.get("refs/env/prod").await.unwrap().unwrap();
+        let cur = self.record().await;
+        let mut next = EnvRecord { seq: cur.seq + 1, prev: Some(record_hash(&cur)), signer: "agent:claude".into(), hub: None, sig: Value::Null, ..cur };
+        change(&mut next);
+        let signer = self.envs.keys.ensure("agent:claude").await.unwrap();
+        next.key_id = Some(signer.key_id.clone());
+        next.sig = signer.sign(&signed_bytes(&next.unsigned()), NS_RECORD).unwrap().to_value();
+        let written = self.agent.put_if_match("refs/env/prod", &serde_json::to_string(&next).unwrap(), Some(&o.etag)).await.unwrap();
+        assert!(written.is_some());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_version_comes_back_with_no_more_than_people_let_it_do() {
+    let mut w = world().await;
+    w.rule("always").await;
+    let one = w.save(ONE).await;
+    w.promote(&one, &[]).await;
+    let two = w.save(LOGS).await;
+    w.promote(&two, &["Log"]).await;
+    assert_eq!(w.served().await.config.grants, ["Log"]);
+
+    // Nobody has to be asked, and what was granted for the version after it goes with that.
+    let back = w.envs.rollback("prod", None, "agent:claude", None).await.unwrap();
+    assert_eq!((back.ns.as_ref(), back.config.grants.len(), back.approvals.map(|a| a.len())), (Some(&one), 0, Some(1)));
+    assert_eq!(w.served().await.ns.as_ref(), Some(&one));
+    let evidence = w.agent.get(&format!("evidence/{}", back.evidence.unwrap())).await.unwrap().unwrap().body;
+    let evidence: Value = serde_json::from_str(&evidence).unwrap();
+    assert_eq!(evidence["grants"], json!({ "before": ["Log"], "after": [], "added": [], "removed": ["Log"] }), "it says so");
+
+    // Forward again, with that, is for people to say.
+    let next = w.envs.forward_version("prod", None).await.unwrap();
+    let opts = PromoteOptions { grant: vec!["Log".into()], ..Default::default() };
+    let (_, said) = pending(w.envs.promote("prod", &next, "agent:claude", opts).await);
+    assert!(said.contains("grants widen: +Log"), "{said}");
+    w.promote(&next, &["Log"]).await;
+    assert_eq!((w.served().await.ns, w.served().await.config.grants), (Some(two), vec!["Log".to_string()]));
+    w.svc.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_version_that_was_approved_under_another_policy_needs_people_to_come_back() {
+    let mut w = world().await;
+    w.rule("always").await;
+    let one = w.save(ONE).await;
+    w.promote(&one, &[]).await;
+    let two = w.save(OTHER).await;
+    w.promote(&two, &[]).await;
+    let policy = Policy { require_tests: false, block_holes: true, extra: Map::new() };
+    let (id, _) = pending(w.envs.configure("prod", None, None, Some(policy), "agent:claude", None).await);
+    approve(&w.svc, &w.agent, &mut w.morgan, &id).await;
+    w.envs.finish("prod", &id, "agent:claude", None).await.unwrap();
+
+    let (id, said) = pending(w.envs.rollback("prod", None, "agent:claude", None).await);
+    assert!(said.contains("never approved with the policy, secrets and settings served now"), "{said}");
+    assert_eq!(w.served().await.ns.as_ref(), Some(&two), "it goes on until then");
+    approve(&w.svc, &w.agent, &mut w.morgan, &id).await;
+    w.envs.rollback("prod", None, "agent:claude", None).await.unwrap();
+    assert_eq!(w.served().await.ns.as_ref(), Some(&one));
+    w.svc.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_version_that_only_says_it_was_approved_needs_people_to_come_back() {
+    for approve in ["always", "widening"] {
+        let mut w = world().await;
+        let other = w.save(OTHER).await;
+        let one = w.save(ONE).await;
+        w.promote(&one, &[]).await;
+        // Until people make it strict, whoever writes its record writes its history too.
+        let home = w.envs.cb.get_ns(&other).await.unwrap()["app.home"].clone();
+        let said: Approval = serde_json::from_value(json!({ "principal": "human:morgan", "payload": { "kind": "approve" }, "sig": { "keyId": "x" } })).unwrap();
+        w.write(|next| {
+            next.history = vec![other.clone()];
+            next.entry_history = Some(vec![Some([("GET /".to_string(), home)].into_iter().collect())]);
+            next.approval_history = Some(vec![Some(vec![said])]);
+        })
+        .await;
+        w.rule(approve).await;
+        assert_eq!(w.served().await.ns.as_ref(), Some(&one));
+        pending(w.envs.rollback("prod", None, "agent:claude", None).await);
+        assert_eq!(w.served().await.ns.as_ref(), Some(&one), "{approve}");
+        w.svc.close().await;
+    }
+}
+
+/// `Http` and `Http<public>` reach public addresses alone. One that names an origin lets calls go there wherever it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn people_are_asked_before_a_grant_names_an_origin() {
+    const INSIDE: &str = "Http<http://10.0.0.5>";
+    for (approve, had) in [("always", "Http<public>"), ("widening", "Http<public>"), ("widening", "Http")] {
+        let mut w = world().await;
+        w.rule(approve).await;
+        let one = w.save(ONE).await;
+        w.promote(&one, &[had]).await;
+        let (_, said) = pending(w.grant(&[had, INSIDE]).await);
+        assert!(said.contains(&format!("grants widen: +{INSIDE}")), "{said}");
+        let two = w.save(OTHER).await;
+        let opts = PromoteOptions { grant: vec![INSIDE.into()], ..Default::default() };
+        let (_, said) = pending(w.envs.promote("prod", &two, "agent:claude", opts).await);
+        assert!(said.contains(&format!("grants widen: +{INSIDE}")), "{said}");
+        assert_eq!(w.served().await.config.grants, [had], "{approve}");
+        w.svc.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn servers_read_what_goes_on_with_smaller_grants() {
+    let mut w = world().await;
+    w.rule("always").await;
+    let one = w.save(ONE).await;
+    w.promote(&one, &["Objects", "Http"]).await;
+    let two = w.save(OTHER).await;
+    w.promote(&two, &[]).await;
+    // Less than what people approved asks nobody, and servers take it.
+    const LESS: [&str; 2] = ["Objects<pictures/>", "Http<public>"];
+    w.grant(&LESS).await.unwrap();
+    assert_eq!(w.served().await.config.grants, LESS);
+    w.envs.rollback("prod", None, "agent:claude", None).await.unwrap();
+    let back = w.served().await;
+    assert_eq!((back.ns, back.config.grants), (Some(one), LESS.map(String::from).to_vec()));
+    // Nor does it where they made it strict with more.
+    w.rule("always").await;
+    w.grant(&LESS[..1]).await.unwrap();
+    assert_eq!(w.served().await.config.grants, LESS[..1]);
+    w.svc.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_version_does_not_come_back_without_what_it_needs() {
+    const API: &str = "Http<https://api.example.com>";
+    let mut w = world().await;
+    w.rule("always").await;
+    let one = w.save(READS).await;
+    w.promote(&one, &["Http"]).await;
+    let two = w.save(OTHER).await;
+    w.promote(&two, &[]).await;
+    w.grant_with_approval(&[API]).await;
+    // People let the first one do that with another grant, so they are asked about this one.
+    let (id, _) = pending(w.envs.rollback("prod", None, "agent:claude", None).await);
+    approve(&w.svc, &w.agent, &mut w.morgan, &id).await;
+    w.envs.rollback("prod", None, "agent:claude", None).await.unwrap();
+    let back = w.served().await;
+    assert_eq!((back.ns, back.config.grants), (Some(one), vec![API.to_string()]));
+    w.svc.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rule_only_lands_on_what_its_people_saw() {
+    for approve in ["always", "widening"] {
+        let mut w = world().await;
+        let one = w.save(ONE).await;
+        w.promote(&one, &[]).await;
+        let rule = json!({ "approve": approve, "adopt": adoption_of(&w.record().await) });
+        let (key, body) = w.sign(json!({ "op": "env", "env": "prod", "rule": rule })).await;
+        let other = w.save(OTHER).await;
+        w.promote(&other, &[]).await;
+        let (_, unsaid) = w.sign(json!({ "op": "env", "env": "prod", "rule": { "approve": approve } })).await;
+        for body in [body, unsaid] {
+            let e = w.agent.put_if_absent(&key, &body).await.unwrap_err();
+            assert!(e.to_string().contains("prod serves something else now than what this rule approves"), "{approve}: {e}");
+        }
+        assert!(w.envs.trust().await.unwrap().unwrap().rule("prod").is_none());
+        w.rule(approve).await;
+        assert_eq!(w.served().await.ns.as_ref(), Some(&other));
+        w.svc.close().await;
+    }
+}

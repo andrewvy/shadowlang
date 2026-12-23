@@ -43,7 +43,12 @@ fn drawn(s: Int, deep: Int, at: Text, wrap: Text): Html<Msg> {
     3 => <br class={words(s)}/>,
     4 => Html.fragment(inside(s)),
     5 => <ul>{rows(s, deep, at, wrap)}</ul>,
-    6 => Html.map(fn(m: Msg) => match m { Hit(t) => Hit("m" ++ t), other => other }, drawn(mix(s, 7), deep + 1, at, "m" ++ wrap)),
+    6 => {
+      let f = fn(m: Msg) => match m { Hit(t) => Hit("m" ++ t), other => other };
+      let inside = drawn(mix(s, 7), deep + 1, at, "m" ++ wrap);
+      // The second is how code from before 1.0 may have it.
+      if one(s, 8, 2) == 0 { Html.map(inside, f) } else { Html.map(f, inside) }
+    },
     7 => <svg viewBox="0 0 5 5"><g>{List.map(List.range(0, one(s, 8, 3)), fn(i: Int) => <path d={"M0 ${i}"} pathLength={"9"}/>)}<lineargradient id={at}/></g><text>{words(s)}</text></svg>,
     8 => <table><tbody>{List.map(List.range(0, one(s, 8, 4)), fn(i: Int) => <tr><td>{words(mix(s, i))}</td></tr>)}</tbody></table>,
     9 => <label><input type={pick(s, 9, ["text", "checkbox", "radio"])} name={at} value={words(mix(s, 3))} checked={one(s, 10, 2) == 0} disabled={one(s, 11, 2) == 0}/>{words(s)}</label>,

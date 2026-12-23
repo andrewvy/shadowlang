@@ -1050,6 +1050,47 @@ fn go(u: User): Option<Unit> { if u.pin == "1" { Some(()) } else { None } }
 === a failure because of a secret: S0348 | `Fail.fail`
 fn go(u: User): Int @Secret / {Fail<Text>} { if u.pin == "1" { Fail.fail("one") } else { 1 } }
 
+=== whether a transaction stays: S0348 | a secret decides whether what `Table.atomic` did stays | an `Err` takes it all back | in a field that has the label
+table tries: Table<Text, Int>
+fn go(u: User): Option<Result<Int, Text>> @Secret / {Db} { Table.atomic(fn() => { Table.put(tries, "x", 1); if u.pin == "1" { Ok(1) } else { Err("no") } }) }
+
+=== an early return in a transaction: S0348 | a secret decides whether what `Table.attempt` did stays
+table tries: Table<Text, Int>
+fn right(t: Text): Result<Int, Text> { if t == "1" { Ok(1) } else { Err("no") } }
+fn go(u: User): Result<Result<Int, Text>, Json> @Secret / {Db} { Table.attempt(fn() => { Table.put(tries, "x", 1); let n = right(u.pin)?; Ok(n) }) }
+
+=== a secret that comes with `Ok`: S0348 | a secret decides whether what `Table.atomic` did stays
+fn go(u: User): Option<Result<Text, Text>> @Secret / {Db} { Table.atomic(fn() => Ok(u.pin)) }
+
+=== a transaction that is given to another function: S0348 | a secret decides whether what `tx` did stays
+table tries: Table<Text, Int>
+fn tx<a, e>(f: fn() -> a / {Db, e}): Option<a> / {Db, e} { Table.atomic(f) }
+fn go(u: User): Option<Result<Int, Text>> @Secret / {Db} { tx(fn() => { Table.put(tries, "x", 1); if u.pin == "1" { Ok(1) } else { Err("no") } }) }
+
+=== a transaction that is passed on twice: S0348 | a secret decides whether what `outer` did stays
+fn tx<a, e>(f: fn() -> a / {Db, e}): Option<a> / {Db, e} { Table.atomic(f) }
+fn outer<a, e>(f: fn() -> a / {Db, e}): Option<a> / {Db, e} { let t = f; tx(t) }
+fn go(u: User): Option<Result<Text, Text>> @Secret / {Db} { let f = fn() => Ok(u.pin); outer(f) }
+
+=== a transaction around what another function gets: S0348 | secret data passed to `tx`, which decides by what its parameter 1 gives back what it does
+table tries: Table<Text, Int>
+fn tx<a, e>(f: fn() -> a / {Db, e}): Option<a> / {Db, e} { Table.atomic(fn() => { Table.put(tries, "x", 1); f() }) }
+fn go(u: User): Option<Result<Text, Text>> @Secret / {Db} { tx(fn() => Ok(u.pin)) }
+
+=== a transaction that a parameter decides: S0348 | secret data passed to `check`, which decides by its parameter 2 what it does
+table tries: Table<Text, Int>
+fn check(given: Text, key: Text): Option<Result<Int, Text>> / {Db} { Table.atomic(fn() => { Table.put(tries, "x", 1); if given == key { Ok(1) } else { Err("no") } }) }
+fn go(u: User): Option<Result<Int, Text>> @Secret / {Db} { check("1", u.pin) }
+
+=== a function for a transaction in a record: S0348 | whether what `run` did stays
+type Step = { does: fn() -> Result<Text, Text> / {Db}, n: Int }
+fn run(s: Step): Option<Result<Text, Text>> / {Db} { Table.atomic(s.does) }
+fn go(u: User): Option<Result<Text, Text>> @Secret / {Db} { run(Step { does: fn() => Ok(u.pin), n: 1 }) }
+
+=== whether a job runs again: S0348 | a secret decides whether `Jobs.enqueue` runs the job again | it runs again after an `Err`
+fn job(u: User): Result<Int, Text> @Secret / {Log} { Log.info("it ran"); if u.pin == "1" { Ok(1) } else { Err("no") } }
+fn go(u: User): Unit / {Jobs, Log} { Jobs.enqueue(job, u) }
+
 === a handler that resumes because of a secret: S0348 | a secret decides whether a handler resumes
 effect Ask { fn ask(): Unit }
 fn go(u: User): Unit / {Log} { handle { Ask.ask(); Log.info("went on") } with Ask { ask() => if u.pin == "1" { resume(()) } else { () } } }
@@ -1335,6 +1376,38 @@ fn go(u: User): Unit / {Jobs} { later(u.email) }
 fn quiet(t: Text): Unit { () }
 fn later<a: Encode>(x: a): Unit / {Jobs} { Jobs.enqueue(quiet, Json.encode(x)) }
 fn go(u: User): Unit / {Jobs} { later(u) }
+
+=== a field set to a logger: S0340 | personal data reaches `note`, which logs or publishes its parameter 1
+fn go(h: MailLogger): MailLogger { Field.set(.log, h, note) }
+
+=== a field updated to a logger: S0345 | personal data is given to a function, whose type has no label | write the new function in `Field.set(.log, x, f)`
+fn go(h: MailLogger): MailLogger { Field.update(.log, h, fn(_l) => fn(t) => Log.info(t)) }
+
+=== a field set to a function without the label: S0345 | personal data is given to `f`, whose type has no label
+fn go(h: MailLogger, f: fn(Text) -> Unit / {Log}): MailLogger { Field.set(.log, h, f) }
+
+=== a field set to another without the label: S0345 | secret data is given to
+type Two = { a: fn(Text) -> Unit / {Log}, b: fn(Text @Secret) -> Unit / {Log} }
+fn go(p: Two): Two { Field.set(.b, p, p.a) }
+
+=== a field set to what gives back more than it says: S0342 | secret data
+type Reader = { read: fn() -> Text @Personal }
+fn go(r: Reader, u: User): Reader { Field.set(.read, r, fn() => u.pin) }
+
+=== a path to a labelled function given away: S0345 | `.log` leads to a function whose type has a label
+fn put<r, a>(p: Field<r, a>, x: r, v: a): r { Field.set(p, x, v) }
+fn go(h: MailLogger): MailLogger { put(.log, h, note) }
+
+=== a path to a labelled function given to a closure: S0345 | `.log` leads to a function whose type has a label
+fn setter<r, a>(p: Field<r, a>): fn(r, a) -> r { fn(x, v) => Field.set(p, x, v) }
+fn go(h: MailLogger): MailLogger { setter(.log)(h, note) }
+
+=== a path to a labelled function in a variable: S0345 | `.log` leads to a function whose type has a label
+fn go(h: MailLogger): MailLogger { let at: Field<MailLogger, fn(Text) -> Unit / {Log}> = .log; Field.set(at, h, note) }
+
+=== a path to a labelled function put together: S0345 | `.log` leads to a function whose type has a label
+type Mailer = { logger: MailLogger }
+fn go(m: Mailer): Mailer { Field.set(Field.then(.logger, .log), m, note) }
 
 === a secret that an island's view leaves out: S0341 | `page` returns secret data
 fn start(u: User): Text { u.name }

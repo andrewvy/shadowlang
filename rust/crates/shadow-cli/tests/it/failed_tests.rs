@@ -28,9 +28,9 @@ fn it_says_why_wherever_it_is_shown() {
     assert_eq!(shadow(work, &["edit", "app.shd"]).0, Some(0));
 
     // A test that failed is told in full from the kept result too.
-    for cached in ["", "  (cached)"] {
-        let (code, said) = shadow(work, &["test"]);
-        assert_eq!((code, said), (Some(1), format!("✗ isCheap: {}\n✓ isFirst{cached}\n", WHY.replace('\n', "\n    "))));
+    let told = format!("✗ isCheap\n  {}\n\n1 of 2 tests fails\n", WHY.replace('\n', "\n    "));
+    for _ in 0..2 {
+        assert_eq!(shadow(work, &["test"]), (Some(1), told.clone()));
     }
     let results: serde_json::Value = serde_json::from_str(&shadow(work, &["test", "--json"]).1).unwrap();
     assert_eq!(results[0]["error"], WHY);

@@ -149,7 +149,8 @@ async fn records_and_evidence_match() {
                 continue;
             }
             let (ev, ..) = r.unwrap_or_else(|x| panic!("{what}: {}", x.message()));
-            let blocked: Vec<_> = e["blocked"].as_array().unwrap().iter().map(|b| b.as_str().unwrap().replace(MISSING, MISSING_NOW)).collect();
+            let blocked: Vec<_> =
+                e["blocked"].as_array().unwrap().iter().map(|b| b.as_str().unwrap().replace(MISSING, MISSING_NOW).replace("1 hole(s) ", "1 hole ")).collect();
             assert_eq!(ev.blocked, blocked, "{what}: blocked");
             assert_eq!(norm(&evidence_core(&ev)), norm(&e["core"]), "{what}: evidence core");
             assert_eq!(norm(&json!(ev.approval)), norm(&e["approval"]), "{what}: approval");

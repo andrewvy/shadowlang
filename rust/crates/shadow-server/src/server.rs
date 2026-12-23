@@ -22,7 +22,7 @@ use crate::kept::KeptStore;
 use crate::live::{LiveIo, LiveSession, Step, SubChange};
 use crate::own::{Own, sentence};
 use crate::pool::Pool;
-use crate::wire::{BODY_METHODS, LiveSpec, MAX_BODY, MAX_UPLOAD, StreamSpec, TEXT, parse_multipart, render, render_as};
+use crate::wire::{BODY_METHODS, LiveSpec, MAX_BODY, MAX_UPLOAD, StreamSpec, parse_multipart, render, render_as};
 use bytes::Bytes;
 use futures::future::{BoxFuture, FutureExt, Shared};
 use futures::{SinkExt, StreamExt};
@@ -35,6 +35,7 @@ use shadow_codebase::Codebase;
 use shadow_core::ast::{Def, ExprKind, Type};
 use shadow_core::hash::short_hash;
 use shadow_core::nested;
+use shadow_core::text::counted;
 use shadow_db::{Database, SqlTables, told};
 use shadow_deploy::env::Environments;
 use shadow_deploy::gc::FileParts;
@@ -44,7 +45,7 @@ use shadow_runtime::atomic::Transaction;
 use shadow_runtime::co::co_await;
 use shadow_runtime::eval::{BUSY, Deadline, Defs, EffectHandler, Error, READ_OPS, REQUEST_MS, Runtime, RuntimeOptions, TIMEOUT, rt_error};
 use shadow_runtime::html::live_page;
-use shadow_runtime::http::{Answers, answers, error_code, error_to_response, http_error, make_request, type_tag_of};
+use shadow_runtime::http::{Answers, answers, error_code, error_to_response, http_error, make_request, says_nothing, type_tag_of};
 use shadow_runtime::multipart;
 use shadow_runtime::receive::{self, Incoming as BodySource, Part};
 use shadow_runtime::router::{Routing, not_now, timed_out};
@@ -507,7 +508,7 @@ impl State {
         match shadow_deploy::secrets::SecretSet::load(self.store.as_ref(), &self.env, rec, || self.private_key()).await {
             Ok(set) => {
                 if !set.names().is_empty() {
-                    (self.log)(&format!("{}: opened {} secret(s): {}", self.env, set.names().len(), set.names().join(", ")));
+                    (self.log)(&format!("{}: opened {}: {}", self.env, counted(set.names().len(), "secret"), set.names().join(", ")));
                 }
                 *self.handler.secrets.write().unwrap() = Arc::new(set);
                 *self.secrets_failed.lock().unwrap() = None;
@@ -723,11 +724,11 @@ fn with_headers(o: Outcome, extra: &[(String, String)]) -> Outcome {
 
 /// The server's own answer for a request no route takes: `405` with `Allow`, `204` for
 /// `OPTIONS`, or the `404`.
-fn unrouted(rec: &EnvRecord, r: &Routing, method: &str, path: &str, accept: Option<&str>, base: Vec<(String, String)>) -> Outcome {
-    let v = shadow_runtime::router::method_answer(r, method, path).unwrap_or_else(|| shadow_runtime::router::no_route(method, path, accept));
+fn unrouted(rec: &EnvRecord, r: &Routing, method: &str, path: &str, base: Vec<(String, String)>) -> Outcome {
+    let v = shadow_runtime::router::method_answer(r, method, path).unwrap_or_else(|| shadow_runtime::router::no_route(method, path));
     let mut own = match v.ok().and_then(|v| render(&v).ok()) {
         Some(a) => Own::new(a.status, a.headers, a.body.into()),
-        None => Own::text(404, "no route\n", vec![]),
+        None => Own::error(404, "no route", vec![]),
     };
     own.headers.extend(base);
     own.routes = rec.entries.keys().filter(|k| k.contains(' ') && !shadow_runtime::schedule::is_schedule_key(k)).cloned().collect();
@@ -784,8 +785,8 @@ pub enum Outcome {
     },
 }
 
-fn plain(status: u16, body: &str, extra: Vec<(String, String)>) -> Outcome {
-    Own::text(status, body, extra).into()
+fn refused(status: u16, message: &str, headers: Vec<(String, String)>) -> Outcome {
+    Own::error(status, message, headers).into()
 }
 
 pub(crate) fn h(k: &str, v: impl Into<String>) -> (String, String) {
@@ -812,8 +813,10 @@ pub(crate) fn response(status: u16, headers: &[(String, String)], body: Body) ->
     r
 }
 
-fn text_response(status: u16, body: &str) -> Response<Body> {
-    response(status, &[h("content-type", TEXT)], full(body.to_string()))
+/// An error for a program, where no browser asks for a page.
+fn error_response(status: u16, message: &str) -> Response<Body> {
+    let own = Own::error(status, message, vec![]);
+    response(status, &own.headers, full(own.body))
 }
 
 /// A request as `answer` needs it; the body is read only once a route matched.
@@ -1132,7 +1135,7 @@ fn fail_500(st: &State, ns: &str, m: &Match, e: &Error, base: &[(String, String)
     (st.log)(&format!("{} {} failed (error {id}, {}): {}", st.env, m.route, short_hash(&m.hash), e.text));
     let mut hs = base.to_vec();
     hs.push(h("x-shadow-error", id.clone()));
-    let own = Own::text(500, &format!("internal error (error {id})\n"), hs);
+    let own = Own::error(500, &format!("internal error (error {id})"), hs);
     own.explained(&format!("{} failed", m.route), &e.text, &view_command(st, ns, &m.hash)).into()
 }
 
@@ -1233,7 +1236,7 @@ fn evaluate(j: Job) -> EvalOut {
             }
             let Some(n) = parse_int(&j.m.args[i]) else {
                 let name = j.m.params.get(i).map(|p| p.0.clone()).unwrap_or_default();
-                return EvalOut::Done(plain(400, &format!("{name} must be a whole number\n"), base));
+                return EvalOut::Done(refused(400, &format!("{name} must be a whole number"), base));
             };
             args[i] = Value::Int(n);
         }
@@ -1295,19 +1298,23 @@ fn evaluate(j: Job) -> EvalOut {
         Some(StreamSpec::Socket { .. }) if !j.upgrade => {
             let mut hs = base;
             hs.push(h("upgrade", "websocket"));
-            EvalOut::Done(plain(426, "this route answers WebSocket connections\n", hs))
+            EvalOut::Done(refused(426, "this route answers WebSocket connections", hs))
         }
-        Some(StreamSpec::Events { .. }) if j.upgrade => EvalOut::Done(plain(400, "this route answers server-sent events, not WebSockets\n", base)),
-        Some(StreamSpec::Body { .. }) if j.upgrade => EvalOut::Done(plain(400, "this route answers a streamed body, not WebSockets\n", base)),
+        Some(StreamSpec::Events { .. }) if j.upgrade => EvalOut::Done(refused(400, "this route answers server-sent events, not WebSockets", base)),
+        Some(StreamSpec::Body { .. }) if j.upgrade => EvalOut::Done(refused(400, "this route answers a streamed body, not WebSockets", base)),
         Some(StreamSpec::Body { body, .. }) => {
             let spec = StreamSpec::Body { status: r.status, body };
             EvalOut::Done(Outcome::Stream { spec, headers, rec, route: j.m.route.clone(), incoming: j.incoming.clone() })
         }
         Some(spec) => EvalOut::Done(Outcome::Stream { spec, headers, rec, route: j.m.route.clone(), incoming: None }),
-        None if j.upgrade => EvalOut::Done(plain(400, "this route does not answer WebSocket connections\n", base)),
+        None if j.upgrade => EvalOut::Done(refused(400, "this route does not answer WebSocket connections", base)),
         None => match (r.file, r.passthrough.and_then(|id| st.handler.streams.take(&id))) {
             (_, Some(body)) => EvalOut::Done(Outcome::Body { status: r.status, headers, body }),
             (Some(sha), None) => EvalOut::File { status: r.status, headers, sha },
+            (None, None) if says_nothing(r.status, &r.body) => {
+                let run = view_command(&st, &ns, &j.m.hash);
+                EvalOut::Done(Own::new(r.status, headers, r.body.into()).explained(&format!("{} answered None", j.m.route), "", &run).into())
+            }
             (None, None) => {
                 let body = match r.bytes {
                     Some(b) => Bytes::from(b.to_vec()),
@@ -1365,7 +1372,7 @@ impl State {
     /// page gets the source image for a minute while the output is made, so no request waits.
     async fn derived(self: &Arc<Self>, hex: &str, script: bool, rec: &Arc<EnvRecord>, head: bool) -> Result<Outcome, String> {
         let env = self.env.clone();
-        let not_found = || plain(404, "no such recipe\n", vec![h("x-shadow-env", env.as_str())]);
+        let not_found = || refused(404, "no such recipe", vec![h("x-shadow-env", env.as_str())]);
         let read = |o: Option<shadow_core::StoredObject>| o.and_then(|o| nested::from_str::<serde_json::Value>(&o.body).ok());
         let made = self.handler.statics.read().unwrap().get(hex).cloned();
         let made = match made {
@@ -1408,12 +1415,12 @@ impl State {
                     hs.push(h("cache-control", "public, max-age=60"));
                     Outcome::Plain { status: 200, headers: hs, body: if head { Bytes::new() } else { Bytes::from(b) } }
                 }
-                _ => plain(503, "not made yet\n", vec![h("retry-after", "2"), h("cache-control", "no-store")]),
+                _ => refused(503, "not made yet", vec![h("retry-after", "2"), h("cache-control", "no-store")]),
             });
         }
         Ok(match fallback {
             Some(a) => Outcome::Plain { status: 307, headers: vec![h("location", a.url()), h("cache-control", "public, max-age=60")], body: Bytes::new() },
-            None => plain(503, "not made yet\n", vec![h("retry-after", "2"), h("cache-control", "no-store")]),
+            None => refused(503, "not made yet", vec![h("retry-after", "2"), h("cache-control", "no-store")]),
         })
     }
 
@@ -1457,19 +1464,18 @@ impl State {
         let Some(mut held) = pin.take().filter(|p| p.rec.ns.is_some()) else {
             let failed = self.migration_failed.lock().unwrap().is_some();
             if self.dev.is_some() {
-                let mut own = Own::text(503, "there is nothing to show yet\n", vec![]);
-                own.says = Some("There is nothing to show yet.".into());
-                return Ok(own.into());
+                let message = "there is nothing to show yet";
+                return Ok(Own { says: Some(sentence(message)), ..Own::error(503, message, vec![]) }.into());
             }
             let msg = if self.too_old.lock().unwrap().is_some() {
-                format!("{env} cannot serve yet: it needs a newer version of Shadowlang on this server (see the server log)\n")
+                format!("{env} cannot serve yet: it needs a newer version of Shadowlang on this server (see the server log)")
             } else if failed {
-                format!("{env} cannot serve yet: migrating its tables failed (see the server log)\n")
+                format!("{env} cannot serve yet: migrating its tables failed (see the server log)")
             } else {
-                format!("{env} has nothing promoted yet\n")
+                format!("{env} has nothing promoted yet")
             };
             let run = if failed { String::new() } else { format!("shadow promote {env}") };
-            return Ok(Own::text(503, &msg, vec![]).explained(msg.trim_end(), "", &run).into());
+            return Ok(Own::error(503, &msg, vec![]).explained(&msg, "", &run).into());
         };
         let (path, query) = path_and_query(&req.uri);
         if (method == "GET" || method == "HEAD")
@@ -1481,7 +1487,7 @@ impl State {
                     let body = if method == "HEAD" { Bytes::new() } else { body };
                     Outcome::Plain { status: 200, headers: crate::assets::headers(&media), body }
                 }
-                crate::assets::Served::NotFound => plain(404, "no such asset\n", vec![h("x-shadow-env", env)]),
+                crate::assets::Served::NotFound => refused(404, "no such asset", vec![h("x-shadow-env", env)]),
             });
         }
         if (method == "GET" || method == "HEAD")
@@ -1496,7 +1502,7 @@ impl State {
         let routed = routing(&held.rec, &method, &path);
         let Some(mut m) = found(&held.rec, &routed) else {
             let base = vec![h("x-shadow-env", env), h("x-shadow-ns", short_hash(held.rec.ns.as_deref().unwrap_or_default()))];
-            return Ok(unrouted(&held.rec, &routed, &method, &path, header(&req.headers, "accept"), base));
+            return Ok(unrouted(&held.rec, &routed, &method, &path, base));
         };
         // The route's CORS headers, for an answer to a page on another origin.
         let cors = m.settings.cors.as_ref().map(|p| p.answer_headers(header(&req.headers, "origin"))).unwrap_or_default();
@@ -1539,7 +1545,7 @@ impl State {
                 EvalOut::Done(o) => return Ok(with_headers(o, &cors)),
                 EvalOut::File { status, headers, sha } => {
                     let o = match crate::files::find(self.store.as_ref(), &self.env, &sha).await? {
-                        None => return Ok(plain(404, "no such file\n", headers.into_iter().filter(|(k, _)| k.starts_with("x-shadow-")).collect())),
+                        None => return Ok(refused(404, "no such file", headers.into_iter().filter(|(k, _)| k.starts_with("x-shadow-")).collect())),
                         Some(Saved::Whole(bytes)) => Outcome::Plain { status, headers, body: Bytes::from(bytes) },
                         Some(Saved::Parts(parts)) => self.send_parts(status, headers, &sha, parts, method == "HEAD"),
                     };
@@ -1561,14 +1567,8 @@ impl State {
                             };
                         }
                         _ => {
-                            return Ok(unrouted(
-                                &held.rec,
-                                &routed,
-                                &method,
-                                &path,
-                                header(&req.headers, "accept"),
-                                vec![h("x-shadow-env", self.env.clone()), h("x-shadow-ns", ns)],
-                            ));
+                            let base = vec![h("x-shadow-env", self.env.clone()), h("x-shadow-ns", ns)];
+                            return Ok(unrouted(&held.rec, &routed, &method, &path, base));
                         }
                     }
                 }
@@ -1594,18 +1594,18 @@ impl State {
         let env = || vec![h("x-shadow-env", self.env.clone())];
         let multipart = multipart::is_form(header(headers, "content-type").unwrap_or_default());
         let limit = self.body_limit(m, rec, multipart);
-        let too_large = || Box::new(plain(413, &format!("request body larger than {limit} bytes\n"), env()));
+        let too_large = || Box::new(refused(413, &format!("request body larger than {limit} bytes"), env()));
         // A definition that can't be loaded fails when it is run.
         if !self.defs.fetch(&m.hash).await.is_ok_and(|d| reads_body(&d)) {
             let raw = read_body(body, headers, limit).await.ok_or_else(too_large)?;
-            return self.hold_body(raw, headers, rec).ok_or_else(|| Box::new(plain(400, "malformed multipart form\n", env())));
+            return self.hold_body(raw, headers, rec).ok_or_else(|| Box::new(refused(400, "malformed multipart form", env())));
         }
         let declared: f64 = header(headers, "content-length").and_then(|v| v.trim().parse().ok()).unwrap_or(0.0);
         if declared > limit as f64 {
             let _ = read_body(body, headers, limit).await;
             return Err(too_large());
         }
-        let Some(open) = open_one(self) else { return Err(Box::new(plain(503, "too many open streams\n", env()))) };
+        let Some(open) = open_one(self) else { return Err(Box::new(refused(503, "too many open streams", env()))) };
         let arriving = Arc::new(Arriving {
             rest: tokio::sync::Mutex::new(body.map(|b| (b, 0))),
             begun: AtomicBool::new(false),
@@ -1802,14 +1802,16 @@ async fn handle(st: Arc<State>, req: Request<Incoming>) -> Result<Response<Body>
         }
         Ok(Outcome::Own(own)) => Ok(said(*own)),
         Ok(Outcome::Body { status, headers, body }) => Ok(response(status, &cookies(headers), body)),
-        Ok(Outcome::Stream { spec: StreamSpec::Events { topics, named }, headers, .. }) => Ok(serve_events(&st, topics, named, cookies(headers), last_event)),
-        Ok(Outcome::Stream { spec: StreamSpec::Body { status, body }, headers, rec, route, incoming }) => {
-            Ok(serve_body(&st, status, body, cookies(headers), rec, route, incoming))
+        Ok(Outcome::Stream { spec: StreamSpec::Events { topics, named }, headers, .. }) => {
+            Ok(serve_events(&st, topics, named, cookies(headers), last_event).unwrap_or_else(|own| said(*own)))
         }
-        Ok(Outcome::Stream { .. }) => Ok(said(Own::text(500, "internal error\n", vec![]))),
+        Ok(Outcome::Stream { spec: StreamSpec::Body { status, body }, headers, rec, route, incoming }) => {
+            Ok(serve_body(&st, status, body, cookies(headers), rec, route, incoming).unwrap_or_else(|own| said(*own)))
+        }
+        Ok(Outcome::Stream { .. }) => Ok(said(Own::error(500, "internal error", vec![]))),
         Err(e) => {
             (st.log)(&format!("{}: {e}", st.env));
-            Ok(said(Own::text(500, "internal error\n", vec![]).explained(&format!("{} can't answer", st.env), &e, "")))
+            Ok(said(Own::error(500, "internal error", vec![]).explained(&format!("{} can't answer", st.env), &e, "")))
         }
     }
 }
@@ -1956,7 +1958,7 @@ async fn refresh_now(st: &Arc<State>) -> Response<Body> {
         }
         Err(e) => {
             (st.log)(&format!("{}: refresh failed: {e}", st.env));
-            text_response(502, "could not read the pointer\n")
+            error_response(502, "could not read the pointer")
         }
     }
 }
@@ -1965,8 +1967,8 @@ async fn refresh_now(st: &Arc<State>) -> Response<Body> {
 /// back. Events have no name (no `event:` line) unless the route asked for named ones, since
 /// a browser's EventSource.onmessage only sees unnamed events. (Response.namedEvents names
 /// them after their topic.)
-fn serve_events(st: &Arc<State>, topics: Vec<String>, named: bool, headers: Vec<(String, String)>, last: Option<String>) -> Response<Body> {
-    let Some(guard) = open_one(st) else { return text_response(503, "too many open streams\n") };
+fn serve_events(st: &Arc<State>, topics: Vec<String>, named: bool, headers: Vec<(String, String)>, last: Option<String>) -> Result<Response<Body>, Box<Own>> {
+    let guard = open_one(st).ok_or_else(|| Box::new(Own::error(503, "too many open streams", vec![])))?;
     let (tx, rx) = mpsc::channel::<Bytes>(64);
     let st2 = st.clone();
     // Last-Event-ID is "topic@seq": resume that topic after seq.
@@ -2014,7 +2016,7 @@ fn serve_events(st: &Arc<State>, topics: Vec<String>, named: bool, headers: Vec<
     hs.push(h("content-type", "text/event-stream; charset=utf-8"));
     hs.push(h("cache-control", "no-cache"));
     hs.push(h("x-accel-buffering", "no"));
-    response(200, &hs, BodyExt::boxed(StreamBody::new(stream)))
+    Ok(response(200, &hs, BodyExt::boxed(StreamBody::new(stream))))
 }
 
 /// A body the program writes as it goes (Response.stream). The status and headers go out at
@@ -2029,8 +2031,8 @@ fn serve_body(
     rec: Arc<EnvRecord>,
     route: String,
     incoming: Option<Arc<Arriving>>,
-) -> Response<Body> {
-    let Some(guard) = open_one(st) else { return text_response(503, "too many open streams\n") };
+) -> Result<Response<Body>, Box<Own>> {
+    let guard = open_one(st).ok_or_else(|| Box::new(Own::error(503, "too many open streams", vec![])))?;
     let (tx, rx) = mpsc::channel::<Bytes>(16);
     let st2 = st.clone();
     tokio::spawn(async move {
@@ -2062,7 +2064,7 @@ fn serve_body(
         }
     });
     let stream = futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|b| (Ok::<_, Infallible>(Frame::data(b)), rx)) });
-    response(status, &headers, BodyExt::boxed(StreamBody::new(stream)))
+    Ok(response(status, &headers, BodyExt::boxed(StreamBody::new(stream))))
 }
 
 fn same_origin(origin: &str, host: Option<&str>) -> bool {
@@ -2077,22 +2079,22 @@ fn same_origin(origin: &str, host: Option<&str>) -> bool {
 
 async fn upgrade(st: Arc<State>, mut req: Request<Incoming>, method: String, uri: String, headers: Vec<(String, String)>, client_ip: String) -> Response<Body> {
     let Some(key) = header(&headers, "sec-websocket-key").filter(|_| method == "GET").map(String::from) else {
-        return text_response(400, "not a WebSocket upgrade\n");
+        return error_response(400, "not a WebSocket upgrade");
     };
     // Browsers send cookies with cross-site WebSocket requests, so a page on another site could
     // act as the user. Only pages from this host may open a socket.
     if let Some(origin) = header(&headers, "origin")
         && !same_origin(origin, header(&headers, "host"))
     {
-        return text_response(403, "WebSocket from another origin\n");
+        return error_response(403, "WebSocket from another origin");
     }
-    let Some(guard) = open_one(&st) else { return text_response(503, "too many open sockets\n") };
+    let Some(guard) = open_one(&st) else { return error_response(503, "too many open sockets") };
     let on_upgrade = hyper::upgrade::on(&mut req);
     let o = match st.answer(Req { method: method.clone(), uri: uri.clone(), headers: headers.clone(), body: None, client_ip: client_ip.clone() }, true).await {
         Ok(o) => o,
         Err(e) => {
             (st.log)(&format!("{}: {e}", st.env));
-            return text_response(500, "internal error\n");
+            return error_response(500, "internal error");
         }
     };
     let (spec, out_headers, rec, route) = match o {

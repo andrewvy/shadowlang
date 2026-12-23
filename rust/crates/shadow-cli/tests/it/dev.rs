@@ -122,7 +122,7 @@ async fn a_page_follows_its_file_and_the_project_does_not() {
     // It shows what a test finds wrong.
     write(work, "app.shd", &APP.replace("Hello, $", "Hi, $"));
     let said = dev.until("is \"Hi, you!\"");
-    assert!(said.contains("✓ app.shd  ~ hello\n") && said.contains("✗ its test fails\n  hello.works: "), "{said}");
+    assert!(said.contains("✓ app.shd  ~ hello\n") && said.contains("✗ 1 test fails\n  hello.works: "), "{said}");
     let page = dev.page("/").await;
     assert!(page.contains("<h1>Hi, you!</h1>") && !page.contains("unknown name"), "{page}");
     write(work, "app.shd", &APP.replace("Hello, ", "Hi, "));

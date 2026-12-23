@@ -525,7 +525,7 @@ impl Session {
         if let Some(waits) = self.first.take() {
             said.push(words::first(&self.look, &waits, if failing.is_empty() { tests.len() } else { 0 }));
         } else if failing.is_empty() && !self.failing.is_empty() {
-            said.push(format!("{} {}", self.look.green("✓"), shadow_deploy::brings::pass(tests.len())));
+            said.push(format!("{} {}", self.look.green("✓"), shadow_deploy::tested::pass(tests.len())));
         }
         if !failing.is_empty() {
             said.push(words::failing(&self.look, &tests, failing != self.failing));

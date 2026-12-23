@@ -9,6 +9,7 @@ use indexmap::{IndexMap, IndexSet};
 use serde_json::{Map, json};
 use shadow_core::ast::{Def, ExprKind, StoredDef};
 use shadow_core::error::{DiagParts, Help};
+use shadow_core::text::counted;
 use shadow_core::{nested, short_hash};
 use shadow_lang::core::{by_hash, direct_deps, each_term, signal_type, walk_expr};
 use shadow_lang::lint::{LintConfig, LintEnv, LintReport, apply_levels, lint_recursion, lint_term, lint_type};
@@ -209,7 +210,7 @@ impl Codebase {
         let pending = Pending::new();
         let tables = IndexMap::new();
         let base = EnvBase::new(self, ns);
-        let env = Env::with_base(self, ns, &pending, &tables, &base);
+        let env = Env::with_base(self, ns, &pending, &tables, &base).for_saved(true);
         let naming = Naming::new(self, ns);
         names.retain(|(n, _)| !naming.is_library(n));
         let effects_of = |f: &shadow_core::ast::Expr| -> Option<Vec<String>> {
@@ -611,7 +612,7 @@ impl Codebase {
             }
         }
         if omitted > 0 {
-            out.push_str(&format!("// {omitted} more definition(s) omitted to fit the budget\n"));
+            out.push_str(&format!("// {} omitted to fit the budget\n", counted(omitted, "more definition")));
         }
         Ok(out)
     }

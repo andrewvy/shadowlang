@@ -78,7 +78,7 @@ fn the_assets_library_tests_publishes_and_makes_an_apps_images() {
     assert!(!good && refused.contains("Derive"), "{refused}");
     ok(&app, &reg, &["lib", "add", "shadowlang/assets", "--allow", "Derive"]);
     ok(&app, &reg, &["edit", "app.shd"]);
-    let tests = ok(&app, &reg, &["test"]);
+    let tests = ok(&app, &reg, &["test", "recipesAreMade"]);
     assert!(tests.contains("✓ recipesAreMade"), "{tests}");
     let page = ok(&app, &reg, &["run", "home"]);
     assert!(

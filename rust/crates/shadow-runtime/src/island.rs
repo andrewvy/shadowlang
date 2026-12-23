@@ -48,7 +48,7 @@ const DRAWING: [&str; 3] = [include_str!("../live/page.shd"), include_str!("../l
 const BY_HAND: [&str; 3] = [include_str!("../live/builtins.js"), include_str!("../live/page.js"), include_str!("../live/island.js")];
 
 /// What island.shd has in place of built-ins.
-const GIVEN: [(&str, &str); 12] = [
+const GIVEN: [(&str, &str); 13] = [
     ("Html.text", "island.text"),
     ("Html.fragment", "island.fragment"),
     ("Html.attr", "island.attr"),
@@ -60,7 +60,9 @@ const GIVEN: [(&str, &str); 12] = [
     ("Html.static", "island.static"),
     ("a safe attribute", "island.is"),
     ("a safe element", "island.element"),
-    ("one and the same", "island.one"),
+    // These two are functions of live/island.js in the script.
+    ("identical", "island.one"),
+    ("dataFirst", "island.dataFirst"),
 ];
 
 /// Which translator this is: scripts that another one made have other addresses.

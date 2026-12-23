@@ -3,7 +3,7 @@
 
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_runtime::co;
-use shadow_runtime::durable::{Entry, Journal, REPLAY, Suspended, signal_parts, signals_of, suspended};
+use shadow_runtime::durable::{Entry, Journal, REPLAY, Suspended, next_send, signal_parts, signals_of, suspended};
 use shadow_runtime::handlers::{FrozenDefs, TestHandler};
 use shadow_runtime::{Defs, EffectHandler, Error, Runtime, RuntimeOptions, Value};
 use shadow_store::MemoryStore;
@@ -50,6 +50,21 @@ fn w.send(run: Text): Bool / {Workflows} { Workflows.signal(run, w.sent, true) }
 fn w.both(): List<Text> / {Db, Durable} {
   Durable.all([fn() => { Durable.sleep(100); Db.put("a", "1"); "a" }, fn() => { Durable.sleep(300); "b" }])
 }
+
+// A read in a branch, and one in a branch of the branch beside it.
+fn w.inside(): Text / {Db, Durable} {
+  let got = Task.both(fn() => Db.get("a"), fn() => Task.all([fn() => Db.get("b"), fn() => Text.join(Db.keys(""), ",") |> Some]));
+  Durable.sleep(100);
+  Text.join(List.map(List.concat([got.first], got.second), fn(o) => match o { Some(v) => v, None => "none" }), ";")
+}
+
+// Two that wait for the same signal, at once and one after the other.
+signal w.vote: Text
+fn w.said(v: Option<Text>): Text { match v { Some(who) => who, None => "nobody" } }
+fn w.votes(): List<Text> / {Durable} {
+  List.map(Durable.all([fn() => Durable.wait(w.vote, 1000), fn() => Durable.wait(w.vote, 5000)]), w.said)
+}
+fn w.again(): List<Text> / {Durable} { [w.said(Durable.wait(w.vote, 1000)), w.said(Durable.wait(w.vote, 1000))] }
 
 fn w.flaky(): Text / {Db} {
   match Db.get("flaky") {
@@ -139,6 +154,8 @@ pub struct Mem {
     signals: Mutex<HashMap<(String, u32), serde_json::Value>>,
     pub now: AtomicI64,
     pub attempt: AtomicU32,
+    /// As the journal of a run that a build started which mixed up branches of branches.
+    mixed: bool,
 }
 
 impl Journal for Mem {
@@ -152,24 +169,32 @@ impl Journal for Mem {
         self.entries.lock().unwrap().get(pos).map(|e| serde_json::from_str(&serde_json::to_string(e).unwrap()).unwrap())
     }
     fn put(&self, pos: &str, e: Entry, replace: bool) -> Result<Entry, Error> {
-        let mut m = self.entries.lock().unwrap();
-        if !replace && let Some(old) = m.get(pos) {
-            return Ok(old.clone());
+        {
+            let mut m = self.entries.lock().unwrap();
+            if !replace && let Some(old) = m.get(pos) {
+                return Ok(old.clone());
+            }
+            m.insert(pos.to_string(), e.clone());
         }
-        m.insert(pos.to_string(), e.clone());
+        // Other branches go on while a store writes.
+        co::tick();
         Ok(e)
     }
     fn len(&self) -> usize {
         self.entries.lock().unwrap().len()
     }
     fn next_index(&self, signal: &str) -> u32 {
-        1 + self.entries.lock().unwrap().values().filter(|e| e.signal.as_deref() == Some(signal)).filter_map(|e| e.index).max().unwrap_or(0)
+        next_send(self.entries.lock().unwrap().values(), signal)
     }
     fn signal(&self, signal: &str, index: u32) -> Result<Option<serde_json::Value>, Error> {
+        co::tick();
         Ok(self.signals.lock().unwrap().get(&(signal.to_string(), index)).cloned())
     }
     fn now(&self) -> i64 {
         self.now.load(Ordering::SeqCst)
+    }
+    fn nests(&self) -> bool {
+        !self.mixed
     }
 }
 
@@ -336,6 +361,42 @@ fn a_wait_that_times_out_gives_none() {
 }
 
 #[test]
+fn each_send_goes_to_one_wait_and_none_is_lost() {
+    let f = fixture();
+    let h = counting(&f);
+    let vote = signals(&f, "w.votes").pop().unwrap();
+    // Run it again at `at`, when these have been sent: what it gives, or how many waits go on.
+    let go = |j: &Arc<Mem>, name: &str, at: i64, sent: &[&str]| {
+        for (n, who) in sent.iter().enumerate() {
+            j.signals.lock().unwrap().insert((vote.clone(), n as u32 + 1), serde_json::json!(who));
+        }
+        j.now.store(at, Ordering::SeqCst);
+        match run(&f, &h, j, name, vec![]) {
+            Out::Done(v) => v,
+            Out::Suspended(s) => format!("until {}", s.until.unwrap()),
+            Out::Failed(e) => panic!("{e}"),
+        }
+    };
+    let j = Arc::new(Mem::default());
+    assert_eq!(go(&j, "w.votes", 0, &[]), "until 1000");
+    assert_eq!(go(&j, "w.votes", 1, &["ann"]), "until 5000", "one vote isn't two");
+    assert_eq!(go(&j, "w.votes", 2, &["ann", "bo"]), r#"["ann","bo"]"#);
+
+    let j = Arc::new(Mem::default());
+    assert_eq!(go(&j, "w.votes", 0, &[]), "until 1000");
+    assert_eq!(go(&j, "w.votes", 1000, &[]), "until 5000");
+    assert_eq!(go(&j, "w.votes", 1001, &["ann"]), r#"["nobody","ann"]"#, "the first gave up, so it goes to the other");
+
+    let j = Arc::new(Mem::default());
+    assert_eq!(go(&j, "w.again", 0, &[]), "until 1000");
+    assert_eq!(go(&j, "w.again", 1000, &[]), "until 2000");
+    assert_eq!(go(&j, "w.again", 1001, &["ann"]), r#"["nobody","ann"]"#);
+
+    let j = Arc::new(Mem::default());
+    assert_eq!(go(&j, "w.again", 0, &["ann", "bo", "cy"]), r#"["ann","bo"]"#, "what is sent early is kept");
+}
+
+#[test]
 fn durable_all_lets_branches_sleep_without_stopping_each_other() {
     let f = fixture();
     let (h, j) = (counting(&f), Arc::new(Mem::default()));
@@ -353,6 +414,29 @@ fn durable_all_lets_branches_sleep_without_stopping_each_other() {
     let mut keys: Vec<String> = j.entries.lock().unwrap().keys().cloned().collect();
     keys.sort();
     assert_eq!(keys, vec!["1.1#1", "1.1#2", "1.2#1"]);
+}
+
+#[test]
+fn an_effect_in_a_branch_of_a_branch_has_a_position_of_its_own() {
+    let f = fixture();
+    let (h, j) = (counting(&f), Arc::new(Mem::default()));
+    for (k, v) in [("a", "1"), ("b", "2")] {
+        h.inner.perform("Db.put", &[Value::text(k), Value::text(v)]).unwrap();
+    }
+    assert!(matches!(run(&f, &h, &j, "w.inside", vec![]), Out::Suspended(_)));
+    j.now.store(100, Ordering::SeqCst);
+    let Out::Done(v) = run(&f, &h, &j, "w.inside", vec![]) else { panic!("should finish") };
+    assert_eq!(v, r#""1;2;a,b""#, "each read has its own answer");
+    assert_eq!(log(&h).len(), 3, "and none runs again");
+    let mut keys: Vec<String> = j.entries.lock().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(keys, ["#1", "1.1#1", "1.2.1.1#1", "1.2.1.2#1"]);
+
+    // An older build mixed them up, so a run that it started doesn't go on there.
+    let old = || Arc::new(Mem { mixed: true, ..Mem::default() });
+    let Out::Failed(e) = run(&f, &h, &old(), "w.inside", vec![]) else { panic!("should be refused") };
+    assert!(e.starts_with(&format!("{REPLAY}: this workflow was started by an older build")), "{e}");
+    assert!(matches!(run(&f, &h, &old(), "w.both", vec![]), Out::Suspended(_)), "branches alone are as they were");
 }
 
 #[test]

@@ -13,6 +13,7 @@ use shadow_codebase::{Codebase, NsMap};
 use shadow_core::ast::{Def, Type};
 use shadow_core::error::ShadowError;
 use shadow_core::short_hash;
+use shadow_core::text::counted;
 use shadow_lang::core::{builtin, effect_info, granted_effects, tables, unversioned, written_builtins};
 use shadow_lang::print::print_type;
 use shadow_tools::collate::locale_cmp;
@@ -1211,7 +1212,7 @@ impl Server {
                     let uri = h.hash.as_ref().map(|hash| if ns.get(&h.name) == Some(hash) { def_uri(branch, &h.name) } else { version_uri(hash, &h.name) });
                     let mut m = Map::new();
                     m.insert("label".into(), json!(format!("{} → {}", h.route, h.name)));
-                    let reaches = if h.near { String::new() } else { format!(" · reaches {} definition(s)", h.reaches.len()) };
+                    let reaches = if h.near { String::new() } else { format!(" · reaches {}", counted(h.reaches.len(), "definition")) };
                     m.insert("description".into(), json!(format!("{} · {}{reaches}", h.env, route_status(h))));
                     m.insert("kind".into(), json!(SYM_EVENT));
                     m.insert("name".into(), json!(h.name));

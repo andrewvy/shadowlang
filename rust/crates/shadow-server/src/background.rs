@@ -773,8 +773,14 @@ async fn run_flow(st: &Arc<State>, id: &str, attempt: u32) -> (Option<String>, F
         Ok(e) => e,
         Err(e) => return (Some(start.f), FlowOut::Failed(format!("reading the run's journal failed: {e}"))),
     };
-    let journal =
-        Arc::new(StoreJournal { store: store.clone(), env: st.env.clone(), id: id.to_string(), attempt, entries: Mutex::new(entries.into_iter().collect()) });
+    let journal = Arc::new(StoreJournal {
+        store: store.clone(),
+        env: st.env.clone(),
+        id: id.to_string(),
+        attempt,
+        nests: start.nests,
+        entries: Mutex::new(entries.into_iter().collect()),
+    });
     let (st2, rec, h, arg) = (st.clone(), held.rec.clone(), start.f.clone(), start.arg.clone());
     let out = st
         .pool
@@ -811,6 +817,7 @@ struct StoreJournal {
     env: String,
     id: String,
     attempt: u32,
+    nests: bool,
     entries: Mutex<HashMap<String, Entry>>,
 }
 
@@ -825,17 +832,22 @@ impl Journal for StoreJournal {
         self.entries.lock().unwrap().get(pos).cloned()
     }
     fn put(&self, pos: &str, e: Entry, replace: bool) -> Result<Entry, Error> {
-        let (store, env, id, p, e2) = (self.store.clone(), self.env.clone(), self.id.clone(), pos.to_string(), e.clone());
-        let stood = co_await(async move { put_flow_entry(store.as_ref(), &env, &id, &p, &e2, replace).await })
-            .map_err(|e| shadow_runtime::eval::rt_error("store", e.to_string()))?;
-        self.entries.lock().unwrap().insert(pos.to_string(), stood.clone());
-        Ok(stood)
+        let before = self.entries.lock().unwrap().insert(pos.to_string(), e.clone());
+        let (store, env, id, p) = (self.store.clone(), self.env.clone(), self.id.clone(), pos.to_string());
+        let stood = co_await(async move { put_flow_entry(store.as_ref(), &env, &id, &p, &e, replace).await });
+        let mut entries = self.entries.lock().unwrap();
+        match (&stood, before) {
+            (Ok(e), _) => _ = entries.insert(pos.to_string(), e.clone()),
+            (Err(_), Some(e)) => _ = entries.insert(pos.to_string(), e),
+            (Err(_), None) => _ = entries.remove(pos),
+        }
+        stood.map_err(|e| shadow_runtime::eval::rt_error("store", e.to_string()))
     }
     fn len(&self) -> usize {
         self.entries.lock().unwrap().len()
     }
     fn next_index(&self, signal: &str) -> u32 {
-        1 + self.entries.lock().unwrap().values().filter(|e| e.signal.as_deref() == Some(signal)).filter_map(|e| e.index).max().unwrap_or(0)
+        shadow_runtime::durable::next_send(self.entries.lock().unwrap().values(), signal)
     }
     fn signal(&self, signal: &str, index: u32) -> Result<Option<serde_json::Value>, Error> {
         let (store, env, id, name) = (self.store.clone(), self.env.clone(), self.id.clone(), signal.to_string());
@@ -843,5 +855,8 @@ impl Journal for StoreJournal {
     }
     fn now(&self) -> i64 {
         now_ms()
+    }
+    fn nests(&self) -> bool {
+        self.nests
     }
 }

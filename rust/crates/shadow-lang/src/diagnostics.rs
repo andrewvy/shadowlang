@@ -557,8 +557,8 @@ pub fn render_all(input: &Value, opts: &RenderOpts) -> String {
         let pl = if n == 1 { "" } else { "s" };
         let what = match s(&d, "message") {
             Some(m) if s(&d, "code") == Some("stale") => m.into(),
-            _ if truthy(&d, "lintDenied") => format!("patch rejected: {n} lint error{pl} (set to deny); nothing was written"),
-            _ => format!("patch rejected: {n} definition{pl} failed to check; nothing was written"),
+            _ if truthy(&d, "lintDenied") => format!("{n} lint error{pl} (set to deny); nothing was saved"),
+            _ => format!("{n} definition{pl} failed to check; nothing was saved"),
         };
         let mut end = vec![format!("{}{}", paint(c, Style::Red, "error"), paint(c, Style::Bold, &format!(": {what}")))];
         end.extend(

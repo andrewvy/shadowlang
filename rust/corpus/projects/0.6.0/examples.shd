@@ -1,7 +1,9 @@
 type Todo = { title: Text, done: Bool }
 table todos: Table<Text, Todo>
 type State = Open | Closed
-type Person = { name: Text, city: Text }
+type Hint = { text: Text }
+impl FieldAttribute<Hint> {}
+type Person = { name: Text, #[Hint { text: "Where they live" }] city: Text }
 type Ticket = { state: State, by: Person }
 origin Api = "https://api.example.com"
 signal approved: Bool
@@ -83,7 +85,7 @@ test example.catch.n2 { catch(fn() => if 1 < 2 { Fail.fail("no") } else { 1 }) =
 test example.Task.both { Task.both(fn() => 1, fn() => "a") == Both { first: 1, second: "a" } }
 test example.Task.all { Task.all([fn() => 1, fn() => 2]) == [1, 2] }
 test example.Task.map { Task.map([1, 2, 3], fn(n: Int) => n * 10) == [10, 20, 30] }
-test example.Task.mapUpTo { Task.mapUpTo(2, [1, 2, 3], fn(n: Int) => n * 10) == [10, 20, 30] }
+test example.Task.mapUpTo { Task.mapUpTo([1, 2, 3], 2, fn(n: Int) => n * 10) == [10, 20, 30] }
 test example.Task.race { Task.race([fn() => 1, fn() => 2]) == 1 }
 test example.Task.timeout { Task.timeout(800, fn() => 1) == Some(1) }
 test example.Option.withDefault { Option.withDefault(Some(1), 0) == 1 }
@@ -126,7 +128,7 @@ test example.Html.page { Text.contains(Html.render(Html.page("Notes", <p>Hi</p>)
 test example.Html.render { Html.render(<p>{"a < b"}</p>) == "<p>a &lt; b</p>" }
 test example.Html.on { Html.el("button", [Html.on("click", "add")], [Html.text("Add")]) == <button on:click={"add"}>Add</button> }
 test example.Html.onText { Html.el("input", [Html.onText("input", Text.trim)], []) == <input on:input={Text.trim} /> }
-test example.Html.map { Html.render(Html.map(Text.upper, <button on:click={"add"}>Add</button>)) == "<button>Add</button>" }
+test example.Html.map { Html.render(Html.map(<button on:click={"add"}>Add</button>, Text.upper)) == "<button>Add</button>" }
 test example.Html.static { Html.render(Html.static(<p>Hi</p>)) == "<p>Hi</p>" }
 test example.Html.onSubmit { Html.el("form", [Html.onSubmit(titleOf)], []) == <form on:submit={titleOf}></form> }
 test example.Live.app { Response.status(Live.app("Counter", fn() => 0, fn(n: Int, add: Int) => n + add, fn(n: Int) => <button on:click={1}>{n}</button>)) == 200 }
@@ -233,6 +235,7 @@ test example.Table.count { Table.put(todos, "1", Todo { title: "Write", done: fa
 test example.Table.swap { Table.swap(todos, "1", None, Some(Todo { title: "Write", done: false })) && !Table.swap(todos, "1", None, Some(Todo { title: "Write", done: false })) }
 test example.Table.update { Table.put(todos, "1", Todo { title: "Write", done: false }); Table.update(todos, "1", fn(t: Option<Todo>) => Option.map(t, fn(x: Todo) => Todo { done: true, ..x })) == Some(Todo { title: "Write", done: true }) }
 test example.Table.atomic { Table.atomic(fn() => { Table.put(todos, "1", Todo { title: "Write", done: false }); Table.count(todos) }) == Some(1) }
+test example.Table.attempt { Table.attempt(fn() => { Table.put(todos, "1", Todo { title: "Write", done: false }); Table.count(todos) }) == Ok(1) }
 test example.Field.get { Field.get(.title, Todo { title: "Write", done: false }) == "Write" }
 test example.Field.set { Field.set(.done, Todo { title: "Write", done: false }, true) == Todo { title: "Write", done: true } }
 test example.Field.update { Field.update(.title, Todo { title: "Write", done: false }, Text.upper) == Todo { title: "WRITE", done: false } }
@@ -240,6 +243,7 @@ test example.Field.then { let by: Field<Ticket, Person> = .by; let city: Field<P
 test example.Field.path { let f: Field<Ticket, Text> = .by.city; Field.path(f) == ["by", "city"] }
 test example.Field.cell { let f: Field<Ticket, State> = .state; Field.cell(f, Open) == Json.from("Open") }
 test example.Field.values { let f: Field<Ticket, State> = .state; Field.values(f) == Some([Open, Closed]) }
+test example.Field.attributes { let f: Field<Ticket, Text> = .by.city; let hints: List<Hint> = Field.attributes(f); List.map(hints, fn(h) => h.text) == ["Where they live"] }
 test example.Clock.now { Clock.now() == 0 }
 test example.Random.int { Random.int(6) < 6 }
 test example.Random.bytes { Bytes.size(Random.bytes(16)) == 16 }

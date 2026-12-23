@@ -10,6 +10,7 @@ const given = j => {
   return Object.fromEntries(Object.entries(j).map(([k, x]) => [k, given(x)]));
 };
 const identical = (a, b) => a === b;
+const dataFirst = (a, b) => Array.isArray(a) ? { first: a, second: b } : { first: b, second: a };
 // What `f` made of the things in a list, kept for the next time: a view is pure, so the same thing looks the same as long as
 // what `f` reads around it (`held`) is the same. `site` is another one for each place in the code (a template's strings are).
 const drawn = new WeakMap();

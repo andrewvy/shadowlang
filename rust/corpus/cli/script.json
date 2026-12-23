@@ -26,7 +26,7 @@
   },
   {
     "code": 0,
-    "stdout": "✓ createThenGet\n✓ greetsByName\n",
+    "stdout": "✓ both tests pass\n",
     "stderr": ""
   },
   {
@@ -77,7 +77,7 @@
   {
     "code": 1,
     "stdout": "",
-    "stderr": "error: greet takes 1 argument(s), got 0\n"
+    "stderr": "error: greet takes 1 argument, got 0\n"
   },
   {
     "code": 0,
@@ -257,7 +257,7 @@
   {
     "code": 1,
     "stdout": "",
-    "stderr": "error[S0302]: mismatched types\n --> bad.shd:2:3  (in `broken`)\n  |\n2 |   x ++ \"!\"\n  |   ^ expected `Text`, found `Int`\n  |\n  = note: `++` joins two `Text` values\nhelp: convert the number to text\n  |\n2 |   Int.toText(x) ++ \"!\"\n  |   ~~~~~~~~~~~~~\n\nerror: patch rejected: 1 definition failed to check; nothing was written\n\nFor more information about this error, try `shadow explain S0302`.\n"
+    "stderr": "error[S0302]: mismatched types\n --> bad.shd:2:3  (in `broken`)\n  |\n2 |   x ++ \"!\"\n  |   ^ expected `Text`, found `Int`\n  |\n  = note: `++` joins two `Text` values\nhelp: convert the number to text\n  |\n2 |   Int.toText(x) ++ \"!\"\n  |   ~~~~~~~~~~~~~\n\nerror: 1 definition failed to check; nothing was saved\n\nFor more information about this error, try `shadow explain S0302`.\n"
   },
   {
     "code": 0,
@@ -356,7 +356,7 @@
   },
   {
     "code": 0,
-    "stdout": "✓ createThenGet  (cached)\n✓ greetsByName  (cached)\n",
+    "stdout": "✓ both tests pass (cached)\n",
     "stderr": ""
   },
   {

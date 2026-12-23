@@ -191,6 +191,40 @@ async fn a_table_passed_on_keeps_its_effect() {
 }
 
 #[tokio::test]
+async fn a_field_path_has_the_type_of_its_field() {
+    const TYPES: &str = "type Hook = { run: fn() -> Int }\ntype Outer = { hook: Hook }\ntype Loud = { run: fn() -> Int / {Db<links>} }\nfn loud(): Int / {Db<links>} { save(\"x\"); 0 }\n";
+    let with = |src: &str| format!("{TYPES}{src}");
+    // What performs something doesn't go in a field whose type says that it performs nothing.
+    let (value, path) = ("a function that performs `Db<links>` is used where", "the effects of these types differ");
+    for (src, says) in [
+        ("fn go(h: Hook): Hook { Field.set(.run, h, loud) }", value),
+        ("fn go(h: Hook): Hook { Field.set(.run, h, fn() => { save(\"x\"); 0 }) }", value),
+        ("fn go(h: Hook): Hook { let f = fn() => loud(); Field.set(.run, h, f) }", value),
+        ("fn go(h: Hook): Hook { Field.update(.run, h, fn(_f) => loud) }", value),
+        ("fn go(o: Outer): Outer { Field.set(.hook.run, o, loud) }", value),
+        ("fn go(h: Hook): Hook { let p: Field<Hook, fn() -> Int / {Db<links>}> = .run; Field.set(p, h, loud) }", path),
+        ("fn go(h: Hook): Hook { let p = .run; Field.set(p, h, loud) }", path),
+        ("fn go<r, a>(p: Field<r, a>, x: r, v: a): r { Field.set(p, x, v) }\nfn uses(h: Hook): Hook { go(.run, h, loud) }", value),
+        ("fn go<r, a>(v: a, p: Field<r, a>, x: r): r { Field.set(p, x, v) }\nfn uses(h: Hook): Hook { go(loud, .run, h) }", path),
+        ("fn go(p: Field<Hook, fn() -> Int / {Db<links>}>, h: Hook): Hook { Field.set(p, h, loud) }\nfn uses(h: Hook): Hook { go(.run, h) }", path),
+        ("fn go<e>(h: Hook, f: fn() -> Int / {e}): Hook { Field.set(.run, h, f) }", "S0403"),
+    ] {
+        refused(&[(&with(src), &["S0403", says])]).await;
+    }
+    // Never has no values, so what is read from the field fits anywhere, but nothing may go in.
+    let cast = "type Hole = { x: Option<Never> }\nfn cast<a, b>(x: a): Option<b> { match Field.set(.x, Hole { x: None }, Some(x)).x { Some(n) => Some(n), None => None } }";
+    refused(&[(cast, &["S0302", "found `Option<a>`"])]).await;
+    // One that performs less than the field allows, and a field that is only read.
+    let ok = "fn quiet(l: Loud): Loud { Field.set(.run, l, fn() => 1) }
+fn one(): Int { 1 }
+fn less(l: Loud): Loud { Field.set(.run, l, one) }
+fn same(l: Loud): Loud { Field.set(.run, l, loud) }
+fn read(h: Hook): Int { let run = Field.get(.run, h); run() }
+fn runs(hs: List<Hook>): List<fn() -> Int / {Db<links>}> { List.map(hs, .run) }";
+    fine(&[&with(ok)]).await;
+}
+
+#[tokio::test]
 async fn what_takes_effects_prints_as_it_was_written() {
     let mut cb = codebase().await;
     let src = r#"

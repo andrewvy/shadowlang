@@ -174,7 +174,7 @@ impl Views {
                 self.quiet = false;
                 let said = self.expr("Text", env, 1);
                 format!(
-                    "Html.map(fn(t: Text) => Hit(t ++ {said}), <article data-m={{{said}}} on:click={{\"\"}}>{{Html.map(fn(_t: Msg) => \"\", {inside})}}</article>)"
+                    "Html.map(<article data-m={{{said}}} on:click={{\"\"}}>{{Html.map({inside}, fn(_t: Msg) => \"\")}}</article>, fn(t: Text) => Hit(t ++ {said}))"
                 )
             }
             _ => format!("Html.fragment([{}, {}])", self.html(env, d), self.html(env, d)),

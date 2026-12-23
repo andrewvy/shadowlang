@@ -85,7 +85,7 @@ async fn what_is_in_the_way_is_said_once_with_what_helps() {
   + tables notes, orders
   ! a rollback can't undo what it sends to https://pay.example.com";
     let hole = "hole ?many is not filled in yet";
-    let fails = "  ✗ its test fails\n      some.counts: returned false";
+    let fails = "  ✗ 1 test fails\n      some.counts: returned false";
     for (env, policy) in [("strict", Policy::strict()), ("relaxed", Policy::relaxed())] {
         let routes = [("GET /", "home"), ("GET /all", "list"), ("POST /notes", "note"), ("POST /orders", "buy")];
         let routes = routes.iter().map(|(r, f)| (r.to_string(), f.to_string())).collect();

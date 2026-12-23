@@ -34,7 +34,7 @@ use shadow_core::error::{DiagParts, Help, ShadowError};
 use shadow_core::hash::is_hash_like;
 use shadow_core::{canonical, nested, short_hash};
 use shadow_lang::core::{
-    answers_json, eff_base, eff_index, eff_param, eff_param_index, effect_info, grant_covers, granted_effects, is_eff_param, is_local_eff, msg_only_param,
+    answers_json, eff_base, eff_index, eff_param, eff_param_index, effect_info, grant_includes, granted_effects, is_eff_param, is_local_eff, msg_only_param,
     normalize_origin, origin_eff, plain_encode, subst_params,
 };
 use shadow_lang::diagnostics::close_matches;
@@ -46,6 +46,7 @@ use shadow_runtime::handlers::{FrozenDefs, TestHandler};
 use shadow_runtime::http::{ambiguous_routes, return_problem, route_signature_problem, type_tag_of};
 use shadow_runtime::schedule::split_key;
 use shadow_runtime::tablecheck::{CheckKind, Draft, check_tables, moved_tables};
+use shadow_runtime::turns::{Turns, in_turn};
 use shadow_runtime::value::Value as RtValue;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -227,7 +228,7 @@ fn with_grants(rec: &EnvRecord, more: &[String]) -> Result<EnvConfig> {
     let mut config = rec.config.clone();
     for g in more {
         check_grant(g)?;
-        if !grant_covers(&config.grants, g) {
+        if !grant_includes(&config.grants, g) {
             config.grants.push(g.clone());
         }
     }
@@ -1264,7 +1265,7 @@ impl Environments {
         }
         let defs = FrozenDefs::of(&self.cb);
         let h2 = h.clone();
-        let run = shadow_store::off_thread(move || {
+        let run = in_turn(move || {
             let handler = Arc::new(TestHandler::new(Some(defs.clone())));
             let rt = Runtime::new(defs, RuntimeOptions { handler, granted: Some(std::collections::HashSet::new()), fuel: Some(ROUTER_FUEL) });
             rt.call(&h2, vec![]).map_err(|e| e.message()).and_then(|v| flatten(&v))
@@ -1701,12 +1702,22 @@ impl Environments {
         let env = shadow_codebase::Env::with_base(&self.cb, ns, &pending, &tables, &base);
         let mut made = vec![];
         for (route, h) in entries.iter() {
-            if route == shadow_runtime::router::ROUTER || shadow_runtime::schedule::is_schedule_key(route) {
+            if route == shadow_runtime::router::ROUTER {
                 continue;
             }
             let Some(t) = self.cb.try_def(h).and_then(|d| d.as_term().cloned()) else { continue };
             // What a handler with type parameters returns is not known, and no route may have one.
             let Type::Fn { ret, .. } = &t.sig else { continue };
+            if shadow_runtime::schedule::is_schedule_key(route) {
+                let secret = t.labels.as_ref().and_then(|l| l.ret).is_some_and(|l| l > Label::Personal);
+                if secret && matches!(&**ret, Type::Named { h, .. } if h == "Result") {
+                    blocked.push(format!(
+                        "{} runs again after an `Err`, and what it answers is labelled @Secret, so that would show something secret; if anyone may know what is decided there, say so with asPublic(value, \"reason\")",
+                        called(route)
+                    ));
+                }
+                continue;
+            }
             if t.tparams.is_some() && answers_json(ret).is_some() {
                 continue;
             }
@@ -1770,14 +1781,14 @@ impl Environments {
     }
 
     /// The tests of a namespace, by name.
-    fn tests_of(&self, ns: &NsMap) -> Vec<Test> {
+    pub(crate) fn tests_of(&self, ns: &NsMap) -> Vec<Test> {
         let mut tests: Vec<Test> = ns.iter().filter(|(_, h)| matches!(*self.cb.def(h), Def::Test(_))).map(|(n, h)| (n.clone(), h.clone())).collect();
         tests.sort_by(|a, b| shadow_core::hash::utf16_cmp(&a.0, &b.0).then(shadow_core::hash::utf16_cmp(&a.1, &b.1)));
         tests
     }
 
     /// The results of these tests: kept ones, and those of the others, which run now.
-    async fn results(&mut self, tests: Vec<Test>) -> Result<Vec<TestResult>> {
+    pub(crate) async fn results(&mut self, tests: Vec<Test>) -> Result<Vec<TestResult>> {
         let tests = testruns::kept(&*self.store(), tests).await;
         let results = self.run_new(tests, None).await?;
         testruns::keep(&*self.store(), &results).await;
@@ -1854,7 +1865,7 @@ impl Environments {
             }
             let defs = FrozenDefs::of(&self.cb);
             let hh = h.clone();
-            let r = shadow_store::off_thread(move || {
+            let r = in_turn(move || {
                 let handler = Arc::new(TestHandler::new(Some(defs.clone())));
                 let rt = Runtime::new(defs, RuntimeOptions { handler, granted: Some(Default::default()), fuel: Some(1_000_000) });
                 rt.call(&hh, vec![]).map(|v| shadow_runtime::show_value(&v)).map_err(|e| e.message())
@@ -1935,7 +1946,7 @@ impl Environments {
 
         let holes = self.cb.reachable_holes(&roots).await?;
         if !holes.is_empty() && config.policy.block_holes {
-            blocked.push(format!("{} hole(s) reachable from entry points", holes.len()));
+            blocked.push(format!("{} reachable from entry points", count(holes.len(), "hole")));
         }
         blocked.extend(self.held_back(&opts.held, &ns, &roots).await?);
         ph.done("holes");
@@ -2374,37 +2385,35 @@ impl Environments {
                 }
             }
         }
-        let store = self.store();
-        let made = shadow_store::off_thread(move || {
-            let handler = Arc::new(shadow_runtime::handlers::StaticHandler::new(store, before));
-            let mut linked: Vec<Arc<shadow_runtime::value::DerivedVal>> = islands.into_iter().map(Arc::new).collect();
-            for h in cands.iter().take(MAX_STATIC_PAGES) {
-                // Pages are pure: run with nothing granted, and keep the recipes they link.
-                let rt = Runtime::new(
-                    defs.clone(),
-                    RuntimeOptions { handler: handler.clone(), granted: Some(std::collections::HashSet::new()), fuel: Some(1_000_000) },
-                );
-                if let Ok(RtValue::Derived(d)) = rt.call(h, vec![]) {
-                    linked.push(d);
-                }
-                linked.extend(rt.take_linked());
+        let handler = Arc::new(shadow_runtime::handlers::StaticHandler::new(self.store(), before));
+        let mut turns = Turns::default();
+        let mut linked: Vec<_> = islands.into_iter().map(Arc::new).collect();
+        for h in cands.into_iter().take(MAX_STATIC_PAGES) {
+            let (defs, handler) = (defs.clone(), handler.clone());
+            // Pages are pure: run with nothing granted, and keep the recipes they link.
+            let links = turns.run(move || {
+                let rt = Runtime::new(defs, RuntimeOptions { handler, granted: Some(HashSet::new()), fuel: Some(1_000_000) });
+                let itself = if let Ok(RtValue::Derived(d)) = rt.call(&h, vec![]) { Some(d) } else { None };
+                itself.into_iter().chain(rt.take_linked()).collect::<Vec<_>>()
+            });
+            linked.extend(links.await.map_err(|e| err("internal", e))?);
+        }
+        let mut seen = HashSet::new();
+        let mut outputs = vec![];
+        let mut problems = vec![];
+        for d in linked.into_iter().filter(|d| seen.insert(d.key.clone())).take(MAX_STATIC_RECIPES) {
+            let (defs, handler, recipe) = (defs.clone(), handler.clone(), d.clone());
+            let made = turns.run(move || {
+                let rt = Runtime::new(defs, RuntimeOptions { handler, granted: None, fuel: None });
+                rt.realize(&recipe).map(|v| shadow_runtime::value::to_json(&v))
+            });
+            match made.await.map_err(|e| err("internal", e))? {
+                Ok(v) => outputs.push(json!({ "key": d.hex(), "value": v })),
+                Err(e) if d.work == shadow_runtime::island::WORK => problems.push(format!("an island: {}", e.text)),
+                Err(e) => problems.push(format!("recipe {} ({}) failed: {}", short_hash(&d.key), short_hash(&d.work), e.text)),
             }
-            let mut seen = std::collections::HashSet::new();
-            let mut outputs = vec![];
-            let mut problems = vec![];
-            for d in linked.into_iter().filter(|d| seen.insert(d.key.clone())).take(MAX_STATIC_RECIPES) {
-                let rt = Runtime::new(defs.clone(), RuntimeOptions { handler: handler.clone(), granted: None, fuel: None });
-                match rt.realize(&d) {
-                    Ok(v) => outputs.push(json!({ "key": d.hex(), "value": shadow_runtime::value::to_json(&v) })),
-                    Err(e) if d.work == shadow_runtime::island::WORK => problems.push(format!("an island: {}", e.text)),
-                    Err(e) => problems.push(format!("recipe {} ({}) failed: {}", short_hash(&d.key), short_hash(&d.work), e.text)),
-                }
-            }
-            (outputs, problems)
-        })
-        .await
-        .map_err(|e| err("internal", e.to_string()))?;
-        Ok(made)
+        }
+        Ok((outputs, problems))
     }
 
     pub(crate) async fn put_evidence(&self, h: &str, e: &Evidence) -> Result<()> {
@@ -2847,6 +2856,11 @@ impl Environments {
         if !outputs.is_empty() {
             evidence.outputs = Some(outputs);
         }
+        let mut next = self.back_at(&cur, at, entries).await?;
+        next.config.grants = self.granted_before(&cur, at, &next).await?;
+        if next.config.grants != cur.config.grants {
+            evidence.grants = Some(GrantChange::between(&cur.config.grants, &next.config.grants));
+        }
         let evidence_hash = evidence.hash();
         self.put_evidence(&evidence_hash, &evidence).await?;
         if !evidence.blocked.is_empty() {
@@ -2861,13 +2875,42 @@ impl Environments {
                 DiagParts::default(),
             )));
         }
-        let mut next = self.back_at(&cur, at, entries).await?;
         next.seq = cur.seq + 1;
         next.evidence = Some(evidence_hash);
         next.prev = Some(record_hash(&cur));
         next.signer = signer.into();
         next.key_id = None;
         Ok(self.commit(&cur, &etag, next, evidence, signer, "rollback", responsible).await?.record)
+    }
+
+    /// What `next` may do, which goes back to the version at `at` in the history of `cur`. Where anyone may go back to
+    /// what people approved, that is no more than they let that version do: what they granted since then was for the
+    /// versions after it, and with that one it would need a new approval.
+    async fn granted_before(&mut self, cur: &EnvRecord, at: usize, next: &EnvRecord) -> Result<Vec<String>> {
+        let now = &next.config.grants;
+        let trust = self.trust().await?;
+        let rule = trust.as_ref().and_then(|t| Some((t, t.rule(&cur.env).filter(|r| r.rollback == "anyone")?)));
+        let Some((trust, rule)) = rule else { return Ok(now.clone()) };
+        let had = align_history(cur.history.len(), cur.approval_history.as_ref()).swap_remove(at);
+        let let_do = had.iter().flatten().map(Approval::grants).chain(rule.adopt.iter().map(|a| a.grants.clone()));
+        let lacks = |grants: &[String]| -> Vec<String> { next.entries.values().flat_map(|h| not_granted(grants, &self.effects_of(h))).collect() };
+        for may in let_do {
+            // What both let it do.
+            let mut grants: Vec<String> = now.iter().filter(|g| grant_includes(&may, g)).cloned().collect();
+            for g in may.iter().filter(|g| grant_includes(now, g)) {
+                if !grant_includes(&grants, g) {
+                    grants.push(g.clone());
+                }
+            }
+            let config = EnvConfig { grants, ..next.config.clone() };
+            let served = Served { env: &cur.env, ns: next.ns.as_deref(), entries: &next.entries, config: &config };
+            let vouched_for = approved_before(trust, rule, &served, had.as_deref()) || adopted(rule, served.ns, served.entries, &config);
+            // A version that would stop working without a grant it has now is for people to look at.
+            if vouched_for && lacks(&config.grants) == lacks(now) {
+                return Ok(config.grants);
+            }
+        }
+        Ok(now.clone())
     }
 
     /// `cur` gone back to the version at `at` in its history, with the `entries` it had then.
@@ -3345,6 +3388,12 @@ pub struct NextView<'a> {
     pub history: &'a [String],
 }
 
+/// Whether the approvals that a version had still cover all that it is served with when it comes back. The servers ask
+/// the same of the record before they serve it, so these come back with it only then.
+fn approved_before(trust: &Trust, rule: &EnvRule, served: &Served, approvals: Option<&[Approval]>) -> bool {
+    approvals.is_some_and(|a| !a.is_empty()) && approvals_cover(trust, rule, served, approvals, &CoverOpts::default()).ok
+}
+
 /// The approval rule, shared by clients and the Hub. A change needs humans unless it only
 /// stages routes or narrows grants, or it is a rollback to a version in the rollback window
 /// and the rule lets anyone roll back.
@@ -3364,7 +3413,7 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
         })
     }
     let same_served = next.ns == old.ns.as_deref() && same_json(next.entries, &old.entries);
-    let narrower = next.config.grants.iter().all(|g| grant_covers(&old.config.grants, g));
+    let narrower = next.config.grants.iter().all(|g| grant_includes(&old.config.grants, g));
     let same_policy = same_json(&next.config.policy, &old.config.policy);
     // Secrets, the key they are sealed to, and settings: a change to any of them changes what
     // the code does or where a key may go as surely as a code change, so it needs humans.
@@ -3395,7 +3444,7 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
         }
     }
     // So does newly granting one: the grant is the permission the code will use.
-    if next.config.grants.iter().any(|g| !grant_covers(&old.config.grants, g) && effect_info(g).is_some_and(|i| !i.reversible)) {
+    if next.config.grants.iter().any(|g| !grant_includes(&old.config.grants, g) && effect_info(g).is_some_and(|i| !i.reversible)) {
         irreversible = true;
     }
     let min = if irreversible { rule.min.max(rule.irreversible_min.unwrap_or(2).min(humans)) } else { rule.min };
@@ -3407,19 +3456,12 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
     }
     if is_rollback && rule.rollback == "anyone" {
         let carry = align_history(old.history.len(), old.approval_history.as_ref())[at].clone();
-        // The approvals of the version being restored bind the secrets and settings it was
-        // approved with; they carry over only if those are still the ones served.
-        let want = hash_config_extra(&next.config.extra);
-        let covers_config = |a: &Approval| match (a.payload.get("config").and_then(Value::as_str), &want) {
-            (None, None) => true,
-            (Some(h), Some(_)) => config_extra_hash_is(h, &next.config.extra),
-            _ => false,
-        };
-        if carry.as_ref().is_some_and(|c| !c.is_empty() && c.iter().all(covers_config)) {
+        let served = Served { env: &old.env, ns: next.ns, entries: next.entries, config: next.config };
+        if approved_before(trust, rule, &served, carry.as_deref()) {
             return Ok(need(false, vec![], carry));
         }
         // Back to the version the environment served when it became strict, which its humans vouched for.
-        if rule.adopt.is_some() && adopted(rule, next.ns, next.entries, next.config) {
+        if adopted(rule, next.ns, next.entries, next.config) {
             return Ok(need(false, vec![], None));
         }
     }
@@ -3427,11 +3469,12 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
     let (mut reasons, mut doubts) = (vec![], vec![]);
     if is_rollback {
         reasons.push(
-            "rollback (the rule asks for a human, or the version being restored was never approved with the secrets and settings served now)".to_string(),
+            "rollback (the rule asks for a human, or the version being restored was never approved with the policy, secrets and settings served now)"
+                .to_string(),
         );
     }
     if !narrower {
-        let w: Vec<&String> = next.config.grants.iter().filter(|g| !grant_covers(&old.config.grants, g)).collect();
+        let w: Vec<&String> = next.config.grants.iter().filter(|g| !grant_includes(&old.config.grants, g)).collect();
         reasons.push(format!("grants widen: +{}", w.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", +")));
     }
     if !same_policy {

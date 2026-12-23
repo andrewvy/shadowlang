@@ -267,6 +267,14 @@ pub fn public_only<'a>(grants: impl IntoIterator<Item = &'a String>, e: &str) ->
     PUBLIC_EFFECTS.contains(&eff_base(e)) && !grants.into_iter().any(|g| g == e)
 }
 
+/// Do these grants already let code do all that one more, `g`, would? As [grant_covers], but one that
+/// names an origin is included by no other: only by its name may a call reach a private address (see
+/// [public_only]).
+pub fn grant_includes<'a>(grants: impl IntoIterator<Item = &'a String> + Clone, g: &str) -> bool {
+    let names_origin = PUBLIC_EFFECTS.contains(&eff_base(g)) && eff_index(g).is_some_and(|x| x != PUBLIC);
+    grants.clone().into_iter().any(|x| x == g) || (!names_origin && grant_covers(grants, g))
+}
+
 /// Does a set of grants allow code whose type says it performs `e`? As [grant_covers], and a bare
 /// prefix effect (`Objects`) is allowed by any of its prefix grants: which keys a call names is
 /// known only when it runs, where the grant is checked again.
@@ -1241,6 +1249,16 @@ const GONE: [&str; 13] = [
     "Payments.charge",
     "Signal.called",
 ];
+
+/// Built-ins that took their arguments in another order before 1.0: which of today's came first,
+/// second, .. Code stored with them still checks ([`crate::typecheck::TypeEnv::saved_before`]) and
+/// runs.
+const TURNED: [(&str, &[usize]); 2] = [("Html.map", &[1, 0]), ("Task.mapUpTo", &[1, 0, 2])];
+
+/// The order in which code of an earlier version may give this built-in its arguments.
+pub fn order_before(name: &str) -> Option<&'static [usize]> {
+    TURNED.iter().find(|(turned, _)| *turned == name).map(|(_, order)| *order)
+}
 
 /// A built-in that this definition uses and no version of Shadowlang up to this one had: a
 /// function, a type, a trait or an effect. So a newer version made the definition.

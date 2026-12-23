@@ -59,7 +59,7 @@ async fn a_project_on_std_0_3_0_does_what_it_did_and_upgrades() {
         shadow(w, &["call", "live", "booking.read", &json, "--grant", "none"]).trim().to_string()
     };
     // Its code runs as it was checked then.
-    assert!(shadow(w, &["test"]).contains("shop.jsonReads"));
+    assert!(shadow(w, &["test", "shop.jsonReads"]).contains("✓ shop.jsonReads"));
     assert!(shadow(w, &["lib", "show", "std"]).contains("shadowlang/std 0.3.0"));
     assert!(shadow(w, &["lib", "verify"]).contains("ok   std"));
     assert_eq!(item(w), r#"{"name":"Cup","price":{"places":1,"units":35},"sku":{"code":"CUP-1"}}"#);

@@ -14,7 +14,7 @@ use crate::limits::{Meter, Plan, UsageRecord};
 use crate::ownbucket::{BucketKey, OwnBucket, buckets_overlap, canonical_bucket, check_bucket_address, load_master_key, open_key, open_own_bucket, seal_key};
 use crate::prefixed::PrefixedStore;
 use crate::releaseview::RegistryOf;
-use crate::service::{Body, Log, ProjectService, ReqBody, ServeStoreOptions, TokenRecord, full, json_res, page};
+use crate::service::{Body, Log, ProjectService, ReqBody, ServeStoreOptions, TokenRecord, json_res, page};
 use bytes::Bytes;
 use futures::future::{BoxFuture, FutureExt, Shared, join_all};
 use http_body_util::BodyExt;
@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shadow_core::error::ShadowError;
 use shadow_deploy::util::{b64url, iso_now, now_ms};
+use shadow_runtime::memory;
 use shadow_server::codestore::{CodeStoreBucket, CodeStoreBucketRequest, CodeStoreRef, KIND_CODE, KIND_REGISTRY};
 use shadow_store::{DirStore, ObjectStore};
 use std::collections::{HashMap, HashSet};
@@ -368,15 +369,6 @@ const LOADED_BYTES: u64 = 8 << 20;
 
 /// How many projects stay loaded on a machine that doesn't say how much memory it has.
 const LOADED: usize = 1024;
-
-/// How much memory this machine has, or its container may use, where the system says (Linux).
-fn machine_memory() -> Option<u64> {
-    let read = |f: &str| std::fs::read_to_string(f).ok();
-    let kib = read("/proc/meminfo")?.lines().find_map(|l| l.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse::<u64>().ok())?;
-    let limit = read("/sys/fs/cgroup/memory.max").or_else(|| read("/sys/fs/cgroup/memory/memory.limit_in_bytes"));
-    let limit = limit.and_then(|l| l.trim().parse::<u64>().ok()).unwrap_or(u64::MAX);
-    Some(limit.min(kib << 10))
-}
 
 /// One project or registry served on this machine while it holds its lease.
 struct Running {
@@ -828,7 +820,7 @@ async fn open_hub(o: &HubOptions) -> R<(Arc<Hub>, Arc<Control>, Log)> {
         machine_id: machine_id.clone(),
         public_url: public_url.clone(),
         running: Mutex::new(HashMap::new()),
-        max_loaded: o.max_loaded.unwrap_or_else(|| machine_memory().map_or(LOADED, |m| (m / LOADED_BYTES) as usize)),
+        max_loaded: o.max_loaded.unwrap_or_else(|| memory::of_machine().map_or(LOADED, |m| (m / LOADED_BYTES) as usize)),
         closing: AtomicBool::new(false),
         lease_cache: Mutex::new(HashMap::new()),
         meter,
@@ -1368,10 +1360,7 @@ impl Hub {
             if m == hyper::Method::POST && sub.starts_with("/ui/") {
                 return Ok(error_json(401, "auth", "this link is not valid"));
             }
-            let mut r = Response::new(full("not found\n"));
-            *r.status_mut() = StatusCode::NOT_FOUND;
-            set_header(&mut r, "content-type", "text/plain");
-            return Ok(r);
+            return Ok(error_json(404, "missing", &format!("no such page {sub}")));
         }
         let project = project.cloned().ok_or_else(|| err("missing", "no such project"))?;
         let (url, max_streams) = at.ok_or_else(|| err("internal", "a store's request came without where it is reached"))?;

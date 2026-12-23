@@ -71,10 +71,9 @@ $ serve live
 
 > GET /customers/eve
 < 404
-< content-type: text/plain; charset=utf-8
+< content-type: application/json
 <
-< not found
-<
+< {"error":{"code":"not_found","message":"not found"}}
 
 > POST /orders
 > content-type: application/json
@@ -150,10 +149,9 @@ $ serve live
 
 > GET /orders/99
 < 404
-< content-type: text/plain; charset=utf-8
+< content-type: application/json
 <
-< not found
-<
+< {"error":{"code":"not_found","message":"not found"}}
 
 # ---- the second version: a column and a table more, and orders that migrate ----
 
@@ -255,13 +253,12 @@ $ serve live --config "shopName=Ada & Sons"
 > {}
 < 404
 < content-security-policy: frame-ancestors 'none'
-< content-type: text/plain; charset=utf-8
+< content-type: application/json
 < referrer-policy: same-origin
 < x-frame-options: DENY
 < x-shop: PATCH /customers/nobody
 <
-< not found
-<
+< {"error":{"code":"not_found","message":"not found"}}
 
 > POST /staff/stock
 > content-type: application/json
@@ -568,13 +565,12 @@ $ serve live --config "shopName=Ada & Sons"
 > GET /customers/bob/card
 < 404
 < content-security-policy: frame-ancestors 'none'
-< content-type: text/plain; charset=utf-8
+< content-type: application/json
 < referrer-policy: same-origin
 < x-frame-options: DENY
 < x-shop: GET /customers/bob/card
 <
-< not found
-<
+< {"error":{"code":"not_found","message":"not found"}}
 
 > POST /files
 > content-type: multipart/form-data; boundary=xx
@@ -744,13 +740,12 @@ $ serve live --no-background
 > GET /notes/reminded%20ada
 < 404
 < content-security-policy: frame-ancestors 'none'
-< content-type: text/plain; charset=utf-8
+< content-type: application/json
 < referrer-policy: same-origin
 < x-frame-options: DENY
 < x-shop: GET /notes/reminded%20ada
 <
-< not found
-<
+< {"error":{"code":"not_found","message":"not found"}}
 
 $ stop
 
@@ -977,13 +972,12 @@ $ serve live --config "shopName=Ada & Sons"
 > yes, it is
 < 404
 < content-security-policy: frame-ancestors 'none'
-< content-type: text/plain; charset=utf-8
+< content-type: application/json
 < referrer-policy: same-origin
 < x-frame-options: DENY
 < x-shop: POST /customers/bob/confirm
 <
-< not found
-<
+< {"error":{"code":"not_found","message":"not found"}}
 
 > POST /orders
 > content-type: application/json
@@ -1020,13 +1014,12 @@ $ serve live --config "shopName=Ada & Sons"
 > GET /customers/ada
 < 404
 < content-security-policy: frame-ancestors 'none'
-< content-type: text/plain; charset=utf-8
+< content-type: application/json
 < referrer-policy: same-origin
 < x-frame-options: DENY
 < x-shop: GET /customers/ada
 <
-< not found
-<
+< {"error":{"code":"not_found","message":"not found"}}
 
 # ---- back to the first version, and forward again ----
 

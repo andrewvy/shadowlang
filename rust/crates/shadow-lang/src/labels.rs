@@ -18,7 +18,8 @@
 //! question, what an `if` or a `match` gives back, and what comes after a `?`. While a secret
 //! decides, code may only compute: it performs nothing, as that would show what was decided
 //! (S0348). A `?` also decides whether the clauses go on that wait in `resume` when it ends the
-//! function. Decisions about personal data are Public.
+//! function, and an answer of `Err` whether what a transaction did stays and whether a job runs
+//! again. Decisions about personal data are Public.
 //!
 //! A record has no label because of a field that has one: that counts where the field is read, and
 //! where all of the record is turned into text or JSON.
@@ -213,6 +214,31 @@ fn decided_by(name: &str) -> &'static [(usize, &'static str)] {
         "Net.startTls" => &[(0, "which connection {} secures")],
         "Net.close" => &[(0, "which connection {} closes")],
         _ => &[],
+    }
+}
+
+/// What the function given to a built-in function decides by answering `Err`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Ended {
+    /// Whether what a transaction did stays.
+    Transaction,
+    /// Whether a job runs again.
+    Job,
+}
+
+/// What an `Err` decides there, and the argument that is the function.
+fn ended_by(name: &str) -> Option<(usize, Ended)> {
+    match name {
+        "Table.atomic" | "Table.attempt" => Some((0, Ended::Transaction)),
+        _ => queues(name).map(|n| (n, Ended::Job)),
+    }
+}
+
+/// Whether a value of type `t` may be an `Err`. Of a type parameter nobody knows.
+fn may_be_err(t: &Type) -> bool {
+    match t {
+        Type::Named { h, .. } => h == "Result",
+        t => matches!(t, Type::Param { .. } | Type::Gen { .. } | Type::Var { .. }),
     }
 }
 
@@ -991,6 +1017,8 @@ struct Lambda<'a> {
     gives: Data,
     /// Whether it may give back functions.
     funs: bool,
+    /// Whether it may answer `Err`, as far as the code shows that. The check itself goes by types.
+    errs: bool,
     /// How sensitive data from its parameters may be at most.
     limits: Vec<(Sym, Label, Why<'a>)>,
     calls: Vec<Called<'a>>,
@@ -1096,6 +1124,9 @@ enum What<'a> {
     Decides { does: Option<&'a Expr>, by: Option<Span>, waits: bool },
     /// It decides this about what the built-in function does (see `decided_by`).
     Chooses { name: &'a str, what: &'static str },
+    /// It is what the function given to `f` answers, and an `Err` decides this (see `ended_by`).
+    /// `given`: that is a function which came in, so a caller knows whether it may be one.
+    Ends { f: &'a Expr, what: Ended, given: bool },
     /// A query compares it with what is in the rows, or the other way round.
     Compared,
 }
@@ -1112,11 +1143,13 @@ enum Untold<'a> {
     Value(&'a Expr),
 }
 
-/// Where a function goes whose type says something about labels.
+/// Where a function goes whose type says something about labels. `Path`: into the field that the
+/// path leads to.
 #[derive(Clone, Copy)]
 enum Place<'a> {
     Param { f: &'a Expr, n: usize },
     Field { type_: &'a str, name: &'a str },
+    Path(&'a Expr),
     Op { eff: &'a str, op: &'a str },
     Result,
 }
@@ -1128,6 +1161,8 @@ enum How {
     /// This one is only about what an argument is, and the others also about what comes out of a
     /// function that is given.
     Compared,
+    /// This counts only where what comes out may be an `Err`.
+    Ends(Ended),
     Decides,
     Resumed,
     Taken,
@@ -1149,7 +1184,8 @@ impl What<'_> {
             What::Labelled { .. } | What::Gives { .. } => How::Taken,
             What::Untold { .. } => How::Untold,
             What::Resumed { .. } => How::Resumed,
-            What::Decides { .. } | What::Chooses { .. } => How::Decides,
+            What::Ends { what, given: true, .. } => How::Ends(*what),
+            What::Decides { .. } | What::Chooses { .. } | What::Ends { .. } => How::Decides,
             What::Compared => How::Compared,
         }
     }
@@ -1658,13 +1694,13 @@ impl<'a> Walk<'a> {
     fn of(&mut self, e: &'a Expr, locals: &mut Vec<Local<'a>>) -> TResult<Value<'a>> {
         Ok(match &e.k {
             ExprKind::Local { i } => locals.len().checked_sub(1 + *i as usize).map(|at| locals[at].v.clone()).unwrap_or_default(),
-            ExprKind::Ref { .. }
-            | ExprKind::CRef { .. }
-            | ExprKind::BRef { .. }
-            | ExprKind::Builtin { .. }
-            | ExprKind::Method { .. }
-            | ExprKind::Op { .. }
-            | ExprKind::FieldPath { .. } => self.name(e)?,
+            ExprKind::Ref { .. } | ExprKind::CRef { .. } | ExprKind::BRef { .. } | ExprKind::Builtin { .. } | ExprKind::Method { .. } | ExprKind::Op { .. } => {
+                self.name(e)?
+            }
+            ExprKind::FieldPath { .. } => {
+                self.leaves_its_place(e)?;
+                self.name(e)?
+            }
             ExprKind::Ctor { as_fn: true, .. } => Value { data: Data::default(), funs: vec![Fun::Named(e)] },
             ExprKind::Lit { .. }
             | ExprKind::Dict { .. }
@@ -1776,7 +1812,10 @@ impl<'a> Walk<'a> {
                 let mut args = Vec::with_capacity(xs.len());
                 let (mut quiet_args, mut closed_args) = (0, 0);
                 for (n, x) in xs.iter().enumerate() {
-                    args.push(self.of(x, locals)?);
+                    args.push(match &x.k {
+                        ExprKind::FieldPath { .. } if n == 0 && uses_field(f) => self.name(x)?,
+                        _ => self.of(x, locals)?,
+                    });
                     if n < 64 && !args[n].funs.is_empty() && self.type_of(x, locals).is_some_and(|t| self.performs_nothing(t)) {
                         quiet_args |= 1 << n;
                     }
@@ -1872,13 +1911,18 @@ impl<'a> Walk<'a> {
             let s = Sym::Param { of, n: n as u32 };
             Local { v: Value { data: Data::of(s), funs: vec![Fun::Given(s)] }, t: (!p.inferred).then(|| p.t.clone()) }
         });
-        let mut r = self.inside(body, locals, bound.collect())?;
+        let had = locals.len();
+        locals.extend(bound);
+        let errs = self.cx.is_some() || self.shows_err(body, locals);
+        let mut r = self.of(body, locals)?;
+        locals.truncate(had);
         let f = self.frames.pop().expect("the lambda's");
         (self.after, self.after_at) = (before, before_at);
         r.data.join(&f.early);
         let own = |s: Sym| matches!(s, Sym::Param { of: f, .. } | Sym::Which { of: f, .. } if f == of);
         let rest = |d: &Data| d.without(own);
-        let mut l = Lambda { of, params: params.len(), gives: r.data.clone(), funs: !r.funs.is_empty(), limits: vec![], calls: vec![], does: f.does };
+        let gives = r.data.clone();
+        let mut l = Lambda { of, params: params.len(), gives, funs: !r.funs.is_empty(), errs, limits: vec![], calls: vec![], does: f.does };
         for ((s, max), why) in f.limits {
             if own(s) {
                 l.limits.push((s, max, why));
@@ -2236,6 +2280,34 @@ impl<'a> Walk<'a> {
         Ok(())
     }
 
+    /// Refuse a path to a function whose type has a label, except where a built-in function uses
+    /// the field. Its own type, `Field<r, a>`, has no labels. So whoever gets it, also from a
+    /// variable, couldn't tell what a function has to take that goes into the field.
+    fn leaves_its_place(&self, e: &Expr) -> TResult<()> {
+        // As a function, it only reads.
+        let reads = matches!(self.cx.and_then(|cx| (cx.type_of)(e)), Some(Type::Fn { .. }));
+        if reads || self.path_data(e).1.is_empty() {
+            return Ok(());
+        }
+        let path = path_text(e);
+        Err(self.fail(
+            "S0345",
+            span_of(e),
+            format!("{} leads to a function whose type has a label, which the path doesn't say", tick(&path)),
+            "it is passed on here".into(),
+            vec!["whoever gets the path could put a function in that field that logs what it is given".into()],
+            vec![Help::msg(format!("write the path where the field is used, as in `Field.get({path}, x)` or `Field.set({path}, x, f)`"))],
+        ))
+    }
+
+    /// What goes into the field that `path` leads to has to take what the field's type says, as in
+    /// a record that is written.
+    fn put_in(&mut self, path: Option<&'a Expr>, v: &Value<'a>, site: Site<'a>) -> TResult<()> {
+        let Some(path) = path else { return Ok(()) };
+        let says = self.path_data(path).1;
+        self.accepts(v, &says, Place::Path(path), site)
+    }
+
     /// A call of a function by its name.
     fn named(&mut self, e: &'a Expr, args: &[Value<'a>], site: Site<'a>) -> TResult<Value<'a>> {
         match &e.k {
@@ -2346,6 +2418,10 @@ impl<'a> Walk<'a> {
         }
         for (&(what, allowed), &how) in &known.limits {
             let n = if let Sym::Param { n, .. } | Sym::Which { n, .. } = what { n as usize } else { usize::MAX };
+            if let (How::Ends(ended), Some(a)) = (how, args.get(n)) {
+                self.ends(e, (n, ended), a, &put(&given, &Data::of(what)), site);
+                continue;
+            }
             let of = if how == How::Compared { &own } else { &given };
             self.hold(&put(of, &Data::of(what)), allowed, self.why(What::Passed { f: e, what, how, allowed }, site, n))?;
         }
@@ -2430,6 +2506,10 @@ impl<'a> Walk<'a> {
             // What a guard lets through goes to handlers, which are in the router by now.
             self.keep(&args[0].data, Label::Public, self.why(What::Untold { f: Untold::Guarded, n: 0, allowed: None }, site, 0))?;
         }
+        let field = site.args.and_then(|a| a.first());
+        if name == "Field.set" {
+            self.put_in(field, &args[2], site.arg(2, false))?;
+        }
         let routes = makes_routes(ret);
         let mut shapes = Vec::new();
         let mut flow = Flow::default();
@@ -2489,6 +2569,17 @@ impl<'a> Walk<'a> {
                 if name == "Table.update" {
                     self.stored(&r.data, Kept::Row, self.why(What::Kept(name, Kept::Row), site, s.arg))?;
                 }
+                if let Some(ended) = ended_by(name).filter(|(n, _)| *n == s.arg) {
+                    self.ends(e, ended, &args[s.arg], &r.data, site);
+                }
+                if name == "Field.update" && s.arg == 2 {
+                    // Of a function that another one makes, only the type is known.
+                    self.put_in(field, &r, Site::of(site.arg(s.arg, false).f)).map_err(|mut e| {
+                        let path = field.map(path_text).unwrap_or_default();
+                        e.help.push(Help::msg(format!("write the new function in `Field.set({path}, x, f)`, where the checker can read it")));
+                        e
+                    })?;
+                }
                 if !matches!(s.ret, Type::Gen { .. }) {
                     answers.join(&told(&r.data));
                 }
@@ -2524,12 +2615,63 @@ impl<'a> Walk<'a> {
         }
         if name == "Field.set" || name == "Field.update" {
             // What goes into a field with a label stays in it.
-            let label = site.args.and_then(|a| a.first()).map_or(Label::Public, |p| self.path_data(p).0.level);
+            let label = field.map_or(Label::Public, |p| self.path_data(p).0.level);
             if let Some(v) = flow.by.get("a") {
                 r.join(&Value { data: v.data.clone().covered(label), funs: v.funs.clone() });
             }
         }
         Ok(r)
+    }
+
+    /// `f` is given the function `a` as argument `n`, which answers `d`: if that may be an `Err`,
+    /// it decides `what`.
+    fn ends(&mut self, f: &'a Expr, (n, what): (usize, Ended), a: &Value<'a>, d: &Data, site: Site<'a>) {
+        let errs = |t: &Type| !matches!(t, Type::Fn { ret, .. } if !may_be_err(ret));
+        let may = match self.cx.and_then(|cx| (cx.type_of)(f)) {
+            Some(Type::Fn { params, .. }) => params.get(n).is_none_or(errs),
+            _ => a.funs.is_empty() || a.funs.iter().any(|g| self.may_err(g)),
+        };
+        if may {
+            let given = matches!(a.funs[..], [Fun::Given(Sym::Param { of: 0, .. })]);
+            self.unseen(d, self.why(What::Ends { f, what, given }, site, n));
+        }
+    }
+
+    /// Whether a function may answer `Err`, as far as the code shows that.
+    fn may_err(&self, g: &Fun<'a>) -> bool {
+        match g {
+            Fun::Written(l) => l.errs,
+            Fun::Named(e) => self.def_of(e).is_none_or(|d| !matches!(&d.sig, Type::Fn { ret, .. } if !may_be_err(ret))),
+            Fun::Chosen(_, g) => self.may_err(g),
+            _ => true,
+        }
+    }
+
+    /// Whether `e` may be an `Err`, as far as the code shows that.
+    fn shows_err(&self, e: &Expr, locals: &mut Vec<Local<'a>>) -> bool {
+        let bound = |v: &Expr, t: Option<Type>, locals: &[Local]| (t.or_else(|| self.easy_type(v, locals)), locals.len());
+        match &e.k {
+            ExprKind::Let { value, t, body, .. } => {
+                let (t, had) = bound(value, t.clone(), locals);
+                locals.push(Local { v: Value::default(), t });
+                let r = self.shows_err(body, locals);
+                locals.truncate(had);
+                r
+            }
+            ExprKind::If { t, e, .. } => self.shows_err(t, locals) || self.shows_err(e, locals),
+            ExprKind::Match { scrut, cases, .. } => {
+                let (t, had) = bound(scrut, None, locals);
+                cases.iter().any(|c| {
+                    self.bound(&c.pat, &Value::default(), t.as_ref(), locals);
+                    let r = self.shows_err(&c.body, locals);
+                    locals.truncate(had);
+                    r
+                })
+            }
+            ExprKind::Ctor { ctor, as_fn: false, .. } => matches!(&**ctor, "Ok" | "Err"),
+            ExprKind::Lit { .. } | ExprKind::Lam { .. } | ExprKind::List { .. } | ExprKind::Record { .. } => false,
+            _ => self.easy_type(e, locals).is_none_or(|t| may_be_err(&t)),
+        }
     }
 
     /// What a value of type `t` holds that a built-in function makes or passes on. Text and
@@ -2601,8 +2743,13 @@ impl<'a> Walk<'a> {
 
     fn limit(&mut self, s: Sym, max: Label, why: Why<'a>) {
         let had = self.frame().limits.entry((s, max)).or_insert(why);
+        let lower = why.what.how().min(had.what.how());
         if why.what.how() > had.what.how() {
             *had = why;
+        }
+        // One of the two counts whatever comes out.
+        if let What::Ends { given, .. } = &mut had.what {
+            *given &= lower != How::Compared;
         }
     }
 
@@ -2648,7 +2795,7 @@ impl<'a> Walk<'a> {
 
     /// Data from one of these places, which may be as sensitive as `max` there.
     fn hold(&mut self, d: &Data, max: Label, why: Why<'a>) -> TResult<()> {
-        if why.what.how() != How::Decides {
+        if !matches!(why.what.how(), How::Decides | How::Ends(_)) {
             return self.keep(d, max, why);
         }
         self.unseen(d, why);
@@ -3023,7 +3170,7 @@ impl<'a> Walk<'a> {
         let this = if why.arg.is_some() { format!("this is {data}") } else { format!("it is given {data} data") };
         let name = |f: &Expr| tick(&self.env.term_name(f).unwrap_or_else(|| "this function".into()));
         match why.what {
-            What::Decides { .. } | What::Chooses { .. } | What::Passed { how: How::Decides, .. } => self.decides(why),
+            What::Decides { .. } | What::Chooses { .. } | What::Ends { .. } | What::Passed { how: How::Decides, .. } => self.decides(why),
             What::Shown(_) | What::Passed { how: How::Shown, .. } => {
                 let (what, note) = match why.what {
                     What::Shown("Events.publish") => {
@@ -3091,6 +3238,7 @@ impl<'a> Walk<'a> {
                 let place = match place {
                     Place::Param { f, n } => format!("parameter {} of {}", n + 1, name(f)),
                     Place::Field { type_, name } => format!("the field {} of {}", tick(name), tick(&self.env.type_name(type_))),
+                    Place::Path(e) => format!("the field {}", tick(&path_text(e))),
                     Place::Op { eff, op } => format!("the operation {}", tick(&format!("{}.{op}", self.type_name(eff)))),
                     Place::Result => "the result".to_string(),
                 };
@@ -3119,6 +3267,12 @@ impl<'a> Walk<'a> {
                 };
                 (format!("a secret decides {}", what.replace("{}", &tick(name))), label, None)
             }
+            What::Ends { f, what: Ended::Transaction, .. } => {
+                (format!("a secret decides whether what {} did stays", name(f)), "an `Err` takes it all back, and this answers with something secret", None)
+            }
+            What::Ends { f, what: Ended::Job, .. } => {
+                (format!("a secret decides whether {} runs the job again", name(f)), "it runs again after an `Err`, and answers with something secret", None)
+            }
             What::Passed { f, what, .. } => {
                 let msg = format!("secret data passed to {}, which decides by {} what it does", name(f), self.given_text(f, what));
                 (msg, "this is secret", None)
@@ -3136,6 +3290,10 @@ impl<'a> Walk<'a> {
                 "in `Table.atomic`, no one else changes a row between reading and writing it, so `Table.get` and `Table.put` are enough",
             ],
             What::Chooses { .. } => vec!["if anyone may know what is decided here, say so: `asPublic(value, \"reason\")`"],
+            What::Ends { .. } => vec![
+                "give a secret back in a field that has the label, as in `Ok(NewKey { key: key })`: then only whether it is an `Err` counts",
+                "if anyone may know what is decided here, say so: `if asPublic(Crypto.equal(given, key), \"reason\") { .. }`",
+            ],
             _ => vec![
                 "compute a value in there, and use it afterwards where secret data may go",
                 "if anyone may know what is decided here, say so: `if asPublic(Crypto.equal(given, key), \"reason\") { .. }`",
@@ -3378,6 +3536,18 @@ fn stands_for(sig: &Type, t: &Type, f: &mut dyn FnMut(u32, &Type)) {
         }
         _ => {}
     }
+}
+
+/// Whether this is a built-in function that uses the field which its first argument leads to.
+/// `Field.then` only makes another path of it.
+fn uses_field(f: &Expr) -> bool {
+    matches!(&f.k, ExprKind::Builtin { name, .. } if name.starts_with("Field.") && name != "Field.then")
+}
+
+/// A field path as it is written: `.by.email`.
+fn path_text(e: &Expr) -> String {
+    let ExprKind::FieldPath { names } = &e.k else { return String::new() };
+    names.iter().map(|n| format!(".{n}")).collect()
 }
 
 /// The name of a built-in function, and what its type takes and gives back.

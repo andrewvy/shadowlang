@@ -65,7 +65,7 @@ pub struct Entry {
     /// Sleep and wait: until when.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<i64>,
-    /// Wait: the signal, and which of its sends this wait takes (from 1).
+    /// Wait: the signal, and which of its sends this wait took (from 1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -73,6 +73,21 @@ pub struct Entry {
     /// A transaction that is in (atomic.rs): the answers of its effects, by their positions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inside: Option<BTreeMap<String, Entry>>,
+}
+
+impl Entry {
+    /// Which send of `signal` this is a wait for that took it. One that still waits or that gave
+    /// up took none (older builds gave it a number too).
+    fn took(&self, signal: &str) -> Option<u32> {
+        let some = self.ok.as_ref().is_some_and(|v| v["c"] == "Some");
+        self.index.filter(|_| some && self.signal.as_deref() == Some(signal))
+    }
+}
+
+/// The first send of a signal that no wait among these entries took (from 1).
+pub fn next_send<'a>(entries: impl IntoIterator<Item = &'a Entry>, signal: &str) -> u32 {
+    let taken: BTreeSet<u32> = entries.into_iter().filter_map(|e| e.took(signal)).collect();
+    (1..).find(|n| !taken.contains(n)).unwrap_or(1)
 }
 
 /// A field that is there, also when it is `null`: that is Unit's JSON, a result like any other.
@@ -90,7 +105,8 @@ pub trait Journal: Send + Sync {
     /// The entry at a position, if one is recorded.
     fn get(&self, pos: &str) -> Option<Entry>;
     /// Record an entry. Create-only unless `replace`: if another server wrote this position
-    /// first, its entry stands and is returned.
+    /// first, its entry stands and is returned. The run's other branches see it at once, also
+    /// while it is being written.
     fn put(&self, pos: &str, e: Entry, replace: bool) -> Result<Entry, Error>;
     /// Entries recorded so far.
     fn len(&self) -> usize;
@@ -98,12 +114,17 @@ pub trait Journal: Send + Sync {
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    /// The next send of a signal no wait has taken yet (from 1).
+    /// The next send of a signal no wait has taken yet ([`next_send`]).
     fn next_index(&self, signal: &str) -> u32;
     /// The `index`th send of a signal, if it has come.
     fn signal(&self, signal: &str, index: u32) -> Result<Option<serde_json::Value>, Error>;
     /// The time now, in ms since the epoch.
     fn now(&self) -> i64;
+    /// Whether the branches of a `Task` call that another call's branch makes have positions of
+    /// their own in it. In a run that an older build started, they had those of other branches.
+    fn nests(&self) -> bool {
+        true
+    }
     /// Whether all that ran is in it, so that an effect it has no entry for can't be one that
     /// comes next (a transaction's journal, once the transaction is in).
     fn complete(&self) -> bool {
@@ -353,30 +374,29 @@ impl Runtime {
                     Some(e) => e,
                     None => {
                         let until = j.now() + ms(args.get(1))?;
-                        let e = Entry {
-                            op: name.into(),
-                            until: Some(until),
-                            signal: Some(signal.clone()),
-                            index: Some(j.next_index(&signal)),
-                            attempt: j.attempt(),
-                            ..Default::default()
-                        };
+                        let e = Entry { op: name.into(), until: Some(until), signal: Some(signal.clone()), attempt: j.attempt(), ..Default::default() };
                         j.put(&pos, e, false).map_err(Ctl::Err)?
                     }
                 };
                 if let Some(ok) = &e.ok {
                     return from_json(ok).map_err(|m| Ctl::Err(rt_error(REPLAY, m)));
                 }
-                let index = e.index.unwrap_or(1);
-                let got = j.signal(&signal, index).map_err(Ctl::Err)?;
+                // While this one reads a send, another branch may take it.
+                let (index, got) = loop {
+                    let n = j.next_index(&signal);
+                    let got = j.signal(&signal, n).map_err(Ctl::Err)?;
+                    if j.next_index(&signal) == n {
+                        break (n, got);
+                    }
+                };
                 let answer = match got {
-                    Some(v) => Some(json!({ "$": "ctor", "c": "Some", "a": [v] })),
-                    None if j.now() >= e.until.unwrap_or(0) => Some(json!({ "$": "ctor", "c": "None", "a": [] })),
+                    Some(v) => Some((json!({ "$": "ctor", "c": "Some", "a": [v] }), Some(index))),
+                    None if j.now() >= e.until.unwrap_or(0) => Some((json!({ "$": "ctor", "c": "None", "a": [] }), None)),
                     None => None,
                 };
                 match answer {
-                    Some(a) => {
-                        let done = Entry { ok: Some(a.clone()), ..e };
+                    Some((a, index)) => {
+                        let done = Entry { ok: Some(a.clone()), index, ..e };
                         j.put(&pos, done, true).map_err(Ctl::Err)?;
                         from_json(&a).map_err(|m| Ctl::Err(rt_error(REPLAY, m)))
                     }

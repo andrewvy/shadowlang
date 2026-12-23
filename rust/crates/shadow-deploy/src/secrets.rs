@@ -22,6 +22,7 @@
 //! associated data binds the environment, the secret's name and the recipient key, so a
 //! ciphertext can't be replayed under another name or environment.
 
+use crate::util::count;
 use crate::{Result, err, store_err};
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -259,7 +260,7 @@ impl std::fmt::Debug for SecretSet {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut names: Vec<&String> = self.values.keys().collect();
         names.sort();
-        write!(f, "SecretSet {{ {} secret(s): {names:?} }}", names.len())
+        write!(f, "SecretSet {{ {}: {names:?} }}", count(names.len(), "secret"))
     }
 }
 
