@@ -57,8 +57,9 @@ use shadow_core::error::ShadowError;
 use shadow_core::short_hash;
 use shadow_runtime::atomic::{CONFLICT, TABLE_MADE, Transaction};
 use shadow_runtime::co::co_await;
-use shadow_runtime::eval::{Defs, EffectHandler, Error, Runtime, RuntimeOptions, each_reached, rt_error, rt_error_with};
+use shadow_runtime::eval::{Defs, EffectHandler, Error, Runtime, each_reached, rt_error, rt_error_with};
 use shadow_runtime::grown;
+use shadow_runtime::rules::check_rules;
 use shadow_runtime::tablecheck::{Moved, sql_state_key};
 use shadow_runtime::tables::{Edge, IDENTITY, check_texts, def_edges, find_path, has_nul, row_tag, table_edges};
 use shadow_runtime::value::{Value, plain_json, stringify, to_json};
@@ -294,13 +295,6 @@ fn key_t(t: &Type) -> &'static str {
 
 fn key_type(l: &Layout) -> Type {
     if l.key.kind == Kind::Int { Type::Int } else { Type::Text }
-}
-
-struct NoEffects;
-impl EffectHandler for NoEffects {
-    fn perform(&self, op: &str, _args: &[Value]) -> Result<Value, Error> {
-        Err(rt_error("runtime", format!("migrations cannot use effects (called {op})")))
-    }
 }
 
 /// `new Date().toISOString()`.
@@ -690,8 +684,7 @@ impl SqlTables {
         if let Some(v) = grown::along(f, &v) {
             return Ok(v);
         }
-        let rt = Runtime::new(self.defs.clone(), RuntimeOptions { handler: Arc::new(NoEffects), granted: Some(HashSet::new()), fuel: Some(1_000_000) });
-        rt.call(f, vec![v])
+        Runtime::pure(self.defs.clone()).call(f, vec![v])
     }
 
     fn along(&self, calls: &[String], mut v: Value) -> Result<Value, Error> {
@@ -717,6 +710,7 @@ impl SqlTables {
             return Ok(vec![]);
         }
         let found = tables_in(self.defs.as_ref(), entries.values())?;
+        found.values().flatten().try_for_each(|(h, _)| check_rules(&self.defs, h))?;
         let mut c = self.conn()?;
         let steps = self.migrate(&mut c, Lock::Migration, |c| {
             self.note_earlier(c, window)?;
@@ -1197,6 +1191,7 @@ impl SqlTables {
     /// store ([`Self::publish`]), once it has let go of the connection.
     pub(crate) fn make(&self, c: &mut Conn, d: &TableDef, h: &str) -> Result<bool, Error> {
         self.check(d)?;
+        check_rules(&self.defs, h)?;
         self.migrate(c, Lock::Migration, |c| {
             if self.held(c, &d.name)?.is_some() {
                 return Ok(false);

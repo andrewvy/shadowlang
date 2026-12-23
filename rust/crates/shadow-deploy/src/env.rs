@@ -9,11 +9,13 @@
 //! enrolled humans over a payload that binds the exact change.
 
 use crate::comments::{self, About};
+use crate::compare::History;
 use crate::confirm::unconfirmed;
 use crate::data;
 use crate::hub::verify_hub;
 use crate::jobs::{self, Runs};
 use crate::keys::{Keyring, Sign, published_key};
+use crate::lineage::{self, Moves};
 use crate::records::*;
 use crate::review::{called, data_lines, lowered_line, served};
 use crate::trust::{EnvRule, NS_APPROVE, Signature, Trust, parse_signature, signed_bytes};
@@ -147,8 +149,10 @@ pub struct Review {
     pub core: String,
     /// The evidence rebuilt here hashes to what the request claims.
     pub matches: bool,
-    /// Patch intents between the served namespace and the candidate. Not checked.
+    /// What the changes say that it brings, and the ones that it takes back, newest first
+    /// (`lineage::Moves`). Not checked.
     pub intents: Vec<Value>,
+    pub takes_back: Vec<Value>,
     pub defs: DefChanges,
     pub approvals: Vec<Approval>,
 }
@@ -2686,16 +2690,14 @@ impl Environments {
         let evidence = self.evidence_of(&cur, &req, true).await?;
         req.needs = self.needs_of(&cur, &req).await?;
         let core = evidence_core_hash(&evidence);
-        let intents = match (&req.kind[..], &req.ns) {
-            ("promote", Some(ns)) => crate::compare::History::default().said(&self.cb, req.from.as_deref(), ns).await,
-            _ => vec![],
-        };
+        let moves = Moves::of(&self.cb, &mut History::default(), &req).await;
+        let (intents, takes_back) = (lineage::said(&moves.brings), lineage::said(&moves.takes_back));
         let defs = match &req.ns {
             Some(ns) => self.def_changes(req.from.as_deref(), ns).await?,
             None => DefChanges::default(),
         };
         let approvals = self.approvals_for(env, id).await?;
-        Ok(Review { matches: evidence_core_hash_is(&req.evidence, &evidence), request: req, evidence, core, intents, defs, approvals })
+        Ok(Review { matches: evidence_core_hash_is(&req.evidence, &evidence), request: req, evidence, core, intents, takes_back, defs, approvals })
     }
 
     /// The payload a human signs for a request they reviewed.

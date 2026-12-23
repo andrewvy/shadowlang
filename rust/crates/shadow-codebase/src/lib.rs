@@ -22,6 +22,7 @@ mod queries;
 pub mod rehash;
 pub mod release;
 mod reread;
+mod rules;
 pub mod shared;
 mod shelf;
 mod unnamed;
@@ -36,6 +37,7 @@ pub use names::{Called, Naming, TableNames, Written, WrittenNames, grant_form, h
 pub use queries::{HISTORY_WALK, Listed, Logged, NameHistory, NameVersion, Tests, bundle_key};
 pub use release::CheckPins;
 pub use reread::{Mismatch, Misread, printable};
+pub use rules::TablesUsed;
 pub use shelf::Shelf;
 
 use checked::{CHECKED, read_from};

@@ -5,25 +5,26 @@ use crate::batch::{Around, Batch, Reverted};
 use crate::changes::Undo;
 use crate::env::{Ctx, Env, EnvBase, Lookups, NsNames, Pend, PendTable, Pending, PendingTables, chosen_impls, key_for, table_value_type};
 use crate::names::{Came, Naming, Refs, TableNames, Uses, by_name, exports, hash_in, renamed};
+use crate::rules::tables_by_name;
 use crate::unnamed::unnamed;
 use crate::{BranchPtr, CbResult, Codebase, Kind, NsMap, Opaque, Written, err, err_with, lib_alias_of, obj, store_err};
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use shadow_core::ast::{Def, Expr, ExprKind, Label, Migration, StoredDef, TableDef, TermDef, Type, TypeDef};
-use shadow_core::error::{DiagParts, Help, Label as ELabel, ShadowError, Span};
+use shadow_core::error::{DiagParts, Help, Label as ELabel, Pos, ShadowError, Span};
 use shadow_core::hash::utf16_cmp;
 use shadow_core::{canonical, hash_of, short_hash};
 use shadow_lang::attributes::{any, impl_name, split};
 use shadow_lang::core::{
-    def_hash, direct_deps, library_table, map_expr, map_term_types, map_type, spread_again, table_library, walk_expr, walk_term_types, walk_type,
+    def_hash, direct_deps, library_table, map_expr, map_term_types, map_type, rules_in, spread_again, table_library, walk_expr, walk_term_types, walk_type,
 };
 use shadow_lang::kept::{Kept, SECRET, unkept};
 use shadow_lang::lint::{Finding, LintConfig, apply_levels, lint_type};
 use shadow_lang::print::print_type;
 use shadow_lang::resolve::{ResolvedTable, impl_for, resolve_table_decl, resolve_term_decl, resolve_type_decl};
 use shadow_lang::surface::{Decl, DocTarget, Import, SType};
-use shadow_lang::typecheck::{check_term, has_to_agree};
+use shadow_lang::typecheck::{TResult, check_term, has_to_agree};
 use shadow_lang::{parse_program, parse_program_imports};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -706,6 +707,33 @@ fn followed(ns: &NsMap, refs: &Refs, n: &str, x: &str) -> (String, Option<String
     }
 }
 
+/// The names of the definitions that code refers to.
+fn called_in(d: &TermDef) -> IndexSet<String> {
+    let mut out = IndexSet::new();
+    walk_expr(&d.body, &mut |e| out.extend(if let ExprKind::BRef { name, .. } = &e.k { Some(name.clone()) } else { None }));
+    out
+}
+
+/// The names of the functions that a declared table migrates its rows with.
+fn migrations_of(t: &ResolvedTable) -> impl Iterator<Item = String> + '_ {
+    let fns = t.from.iter().flat_map(|m| std::iter::once(&m.up).chain(&m.down));
+    fns.filter_map(|f| if let ExprKind::BRef { name, .. } = &f.k { Some(name.clone()) } else { None })
+}
+
+/// The terms that use one of `tables`, directly or through each other.
+fn reaching(terms: &Pending, tables: &IndexSet<&String>) -> IndexSet<String> {
+    let calls: Vec<(&String, IndexSet<String>)> = terms.iter().map(|(n, p)| (n, called_in(&p.d))).collect();
+    let mut out: IndexSet<String> = IndexSet::new();
+    loop {
+        let more = |(n, called): &&(&String, IndexSet<String>)| !out.contains(*n) && called.iter().any(|c| tables.contains(c) || out.contains(c));
+        let more: Vec<String> = calls.iter().filter(more).map(|(n, _)| n.to_string()).collect();
+        if more.is_empty() {
+            return out;
+        }
+        out.extend(more);
+    }
+}
+
 /// What the code of a checked definition refers to: by name, or on a hash it was left on, which
 /// `left` names.
 fn uses_in(d: &TermDef, ns: &NsMap, left: &mut dyn FnMut(&str) -> Option<String>) -> Uses {
@@ -900,6 +928,8 @@ impl Codebase {
         // Libraries: unmount the old release and mount the new one.
         let mut ops: Vec<PatchOp> = vec![];
         let mut dropped: Vec<(String, String)> = vec![];
+        // Where the edit declares its tables.
+        let mut tables_at: HashMap<String, Pos> = HashMap::new();
         let mut unpinned: IndexSet<String> = IndexSet::new();
         // An export the new release holds under another name: code written with the old one uses it.
         let mut renames: Vec<(String, String)> = vec![];
@@ -1106,6 +1136,7 @@ impl Codebase {
             let type_decls: Vec<&Decl> = decls.iter().filter(|d| matches!(d, Decl::Type { .. } | Decl::Trait { .. })).collect();
             let term_decls: Vec<&Decl> = decls.iter().filter(|d| matches!(d, Decl::Fn { .. } | Decl::Test { .. } | Decl::Impl { .. })).collect();
             let table_decls: Vec<&Decl> = decls.iter().filter(|d| matches!(d, Decl::Table { .. })).collect();
+            tables_at.extend(table_decls.iter().map(|d| (d.name().to_string(), d.pos())));
 
             // 1. Types, in dependency order.
             let mut made_types = self.made_as(&ns, Kind::Type, &type_decls);
@@ -1219,11 +1250,9 @@ impl Codebase {
             let edited: IndexSet<String> = term_decls.iter().map(|d| d.name().to_string()).collect();
             self.describe(&ns);
             let env_base = EnvBase::new(self, &ns);
-            let candidates: Vec<Candidate> = ns
-                .iter()
-                .filter(|(n, _)| !edited.contains(*n) && !self.is_pinned(&ns, n))
-                .filter_map(|(n, h)| self.info(h).filter(|i| i.kind.is_term()).map(|i| (n, h, i)))
-                .collect();
+            let in_batch = |n: &String| edited.contains(n) || batch_tables.contains_key(n) || stuck_tables.iter().any(|t| t.name == *n);
+            let candidates: Vec<Candidate> =
+                ns.iter().filter(|(n, _)| !in_batch(n) && !self.is_pinned(&ns, n)).filter_map(|(n, h)| Some((n, h, self.info_of_code(h)?))).collect();
             // Code on another impl of a type than the type has now: it moves too (see impls.rs).
             let other_impls = {
                 let mut own = self.own_impls(&ns);
@@ -1276,6 +1305,14 @@ impl Codebase {
                 }
             }
 
+            // Tables whose rules call something that moves.
+            for n in &s {
+                if let Some(Def::Table(t)) = self.try_def(&ns[n]).as_deref() {
+                    batch_tables.insert(n.clone(), Some(TableDef::clone(t)));
+                }
+            }
+            s.retain(|n| !batch_tables.contains_key(n));
+
             // 4. One pending batch: edited terms (from text) plus dependents (converted back to by-name refs).
             self.load_shallow(s.iter().map(|n| ns[n].clone()).collect::<Vec<_>>()).await?;
             let batch_names: IndexSet<String> = edited.iter().chain(s.iter()).chain(batch_tables.keys()).cloned().collect();
@@ -1324,46 +1361,7 @@ impl Codebase {
                         DiagParts::default(),
                     ));
                 }
-            }
-            old_hash.extend(s.iter().chain(batch_tables.keys()).filter_map(|n| Some((n.clone(), ns.get(n)?.clone()))));
-            for n in &s {
-                let h = &old_hash[n];
-                let dd = self.def(h);
-                let test = matches!(*dd, Def::Test(_));
-                let t = dd.as_term().unwrap();
-                let mut types = IndexSet::new();
-                walk_term_types(t, &mut |x| {
-                    if let Type::Named { h, .. } = x {
-                        types.insert(h.clone());
-                    }
-                });
-                let m = moved_from(&ns, &refs, n, &types);
-                let d = map_term_types(t, &mut |x| match x {
-                    Type::Named { h, args } if m.contains_key(&h) => Type::Named { h: m[&h].clone(), args },
-                    x => x,
-                });
-                let moved_to: HashSet<&String> = m.values().collect();
-                let d = spread_again(&d, &|t| match &*self.try_def(t).filter(|_| moved_to.contains(&t.to_string()))? {
-                    Def::Type(td) => Some(td.record.as_ref()?.iter().map(|(f, _)| f.clone()).collect()),
-                    _ => None,
-                });
-                let d = by_name(&d, h, &mut |x, i| refs.follows(n, x, i).filter(|w| ns.contains_key(*w)).map(str::to_string));
-                pending.insert(n.clone(), Pend::new(d, test));
-            }
-
-            // Each trait has one impl for a type that code goes by.
-            let to_check: Vec<Arc<TermDef>> = pending.values().map(|p| p.d.clone()).collect();
-            self.load_callees(&ns, to_check.iter().map(|d| &**d)).await?;
-            let shadowed = {
-                let chosen = chosen_impls(self, &ns, env_base.impls().iter().map(|(n, h)| (n, h)), pending);
-                self.one_each(&ns, &chosen)?;
-                let news = |n: &str| edited.contains(n) || !base.contains_key(n);
-                self.shadowed(&ns, &chosen, &news, &|n| pending.get(n)?.d.spans.as_ref().map(|s| s.name))
-            };
-
-            // Tables declared here: their types now, their hashes once their migrations are hashed.
-            {
-                let ctx = self.name_ctx(&ns, &batch_names, &batch_types, &made_tables, &imports, &lookups);
+                // Tables declared here: their types now, their hashes once their migrations are hashed.
                 for d in &table_decls {
                     let r = resolve_table_decl(d, &ctx);
                     written.insert(d.name().to_string(), lookups.types());
@@ -1378,7 +1376,41 @@ impl Codebase {
                     }
                 }
             }
-            let mut table_types = PendingTables::new();
+            old_hash.extend(s.iter().chain(batch_tables.keys()).filter_map(|n| Some((n.clone(), ns.get(n)?.clone()))));
+            for n in &s {
+                let h = &old_hash[n];
+                let dd = self.def(h);
+                let test = matches!(*dd, Def::Test(_));
+                pending.insert(n.clone(), Pend::new(self.derived(&ns, &refs, n, h, dd.as_term().unwrap()), test));
+            }
+            // The rules of a table, under its name.
+            for (n, t) in &batch_tables {
+                let rules = match t {
+                    None => resolved_tables[n].rules.clone(),
+                    Some(_) => {
+                        let h = &old_hash[n];
+                        let named = |made: &str| match made_tables.iter().find(|(_, m)| *m == made) {
+                            Some((n, _)) => Some(n.clone()),
+                            None => env_base.tables().of(made).first().filter(|n| ns.contains_key(*n)).cloned(),
+                        };
+                        self.code(h).map(|rules| tables_by_name(self.derived(&ns, &refs, n, h, &rules), &named))
+                    }
+                };
+                if let Some(rules) = rules {
+                    pending.insert(n.clone(), Pend::new(rules, false));
+                }
+            }
+
+            // Each trait has one impl for a type that code goes by.
+            let to_check: Vec<Arc<TermDef>> = pending.values().map(|p| p.d.clone()).collect();
+            self.load_callees(&ns, to_check.iter().map(|d| &**d)).await?;
+            let shadowed = {
+                let chosen = chosen_impls(self, &ns, env_base.impls().iter().map(|(n, h)| (n, h)), pending);
+                self.one_each(&ns, &chosen)?;
+                let news = |n: &str| edited.contains(n) || !base.contains_key(n);
+                self.shadowed(&ns, &chosen, &news, &|n| pending.get(n)?.d.spans.as_ref().map(|s| s.name))
+            };
+
             for (n, t) in &batch_tables {
                 let (made, key, row) = match t {
                     Some(t) => (&t.name, &t.key, &t.row),
@@ -1387,13 +1419,15 @@ impl Codebase {
                         (&r.name, &r.key, &r.row)
                     }
                 };
-                table_types.insert(n.clone(), PendTable { ty: table_value_type(key, row, made), made: made.clone() });
+                batch.tables.insert(n.clone(), PendTable { ty: table_value_type(key, row, made), made: made.clone() });
             }
 
             // 5. Check. Edited definitions must check or the patch is rejected; a dependent that
             // doesn't stays on its old hash, which its name still holds.
-            self.load_reached_by(&ns, &batch.pending, &table_types, &env_base, &[]).await?;
-            let around = Around { cb: self, ns: &ns, refs: &refs, tables: &table_types, base: &env_base, edited: &edited, source: req.source.as_deref() };
+            self.load_reached_by(&ns, &batch.pending, &batch.tables, &env_base, &[]).await?;
+            let has_code = |n: &str| edited.contains(n) || resolved_tables.get(n).is_some_and(|t| t.rules.is_some());
+            let own_code = decls.iter().map(|d| d.name()).filter(|n| has_code(n)).map(str::to_string).collect();
+            let around = Around { cb: self, ns: &ns, refs: &refs, base: &env_base, edited: &own_code, source: req.source.as_deref() };
             if !checked {
                 batch.check_edited(&around);
             }
@@ -1448,7 +1482,8 @@ impl Codebase {
                     DiagParts::default(),
                 ));
             }
-            let Batch { pending, reverted, .. } = batch;
+            let Batch { pending, reverted, tables: table_types, .. } = batch;
+            batch_tables.retain(|n, _| table_types.contains_key(n));
             let tables = reverted.iter().filter(|r| !s.contains(&r.name));
             for r in tables.chain(s.iter().filter_map(|n| reverted.iter().find(|r| r.name == *n))) {
                 todos.push(Todo { name: r.name.clone(), hash: r.hash.clone(), error: r.error.clone() });
@@ -1457,65 +1492,58 @@ impl Codebase {
                 self.check_shut_out(&ns, &pending, &table_types, &env_base, &opaque_before, &type_decls).await?;
             }
 
-            // 6. Hash everything and record the changes. Terms that use a table in this batch are
-            // hashed after it, and the table after its migration functions.
-            let mut reaches_table: IndexSet<String> = IndexSet::new();
-            let mut grew = true;
-            while grew {
-                grew = false;
-                for (n, p) in &pending {
-                    if reaches_table.contains(n) {
-                        continue;
-                    }
-                    let mut hit = false;
-                    walk_expr(&p.d.body, &mut |e| {
-                        if let ExprKind::BRef { name, .. } = &e.k
-                            && (batch_tables.contains_key(name) || reaches_table.contains(name))
-                        {
-                            hit = true;
-                        }
-                    });
-                    if hit {
-                        reaches_table.insert(n.clone());
-                        grew = true;
-                    }
+            // 6. Hash everything and record the changes. Code that uses a table in this batch is
+            // hashed after it, and the table after its migration functions and what its rules call.
+            let (rules, pending): (Pending, Pending) = pending.into_iter().partition(|(n, _)| table_types.contains_key(n));
+            let mut hashes: IndexMap<String, String> = IndexMap::new();
+            let mut left_terms = pending.clone();
+            let mut left_tables: IndexSet<&String> = batch_tables.keys().collect();
+            loop {
+                let waiting = reaching(&left_terms, &left_tables);
+                let ready: Pending;
+                (left_terms, ready) = left_terms.into_iter().partition(|(n, _)| waiting.contains(n));
+                hashes.extend(self.hash_terms(&ready, &hashes, &ns)?);
+                if left_tables.is_empty() {
+                    break;
                 }
-            }
-            let first: Pending = pending.iter().filter(|(n, _)| !reaches_table.contains(*n)).map(|(a, b)| (a.clone(), b.clone())).collect();
-            let second: Pending = pending.iter().filter(|(n, _)| reaches_table.contains(*n)).map(|(a, b)| (a.clone(), b.clone())).collect();
-            let mut hashes = self.hash_terms(&first, &IndexMap::new(), &ns)?;
-            let mut table_hashes: IndexMap<String, String> = IndexMap::new();
-            for (n, t) in &batch_tables {
-                let td = match t {
-                    Some(t) => t.clone(),
-                    None => {
-                        let rt = &resolved_tables[n];
-                        let first_pos = rt.from.first().map(|f| f.pos);
-                        let lookup = |name: &str| -> CbResult<Option<String>> {
-                            if reaches_table.contains(name) {
-                                return Err(check_err(
-                                    n,
-                                    format!("migration function `{name}` uses a table changed in this patch; migrations convert rows and never read tables"),
-                                    first_pos,
-                                ));
+                let needs =
+                    |n: &String| resolved_tables.get(n).into_iter().flat_map(migrations_of).chain(rules.get(n).into_iter().flat_map(|p| called_in(&p.d)));
+                let (next, later): (IndexSet<&String>, IndexSet<&String>) = left_tables.iter().partition(|n| !needs(n).any(|f| left_terms.contains_key(&f)));
+                if next.is_empty() {
+                    let n = left_tables[0];
+                    return Err(
+                        match resolved_tables.get(n).and_then(|t| Some((migrations_of(t).find(|f| left_terms.contains_key(f))?, t.from.first()?.pos))) {
+                            Some((f, pos)) => {
+                                let uses = "uses a table changed in this patch; migrations convert rows and never read tables";
+                                check_err(n, format!("migration function `{f}` {uses}"), Some(pos))
                             }
-                            Ok(hashes.get(name).or_else(|| ns.get(name)).cloned())
-                        };
-                        self.table_from(rt, &lookup).await?
+                            None => {
+                                let f = needs(n).find(|f| left_terms.contains_key(f)).unwrap_or_default();
+                                let mut e = check_err(n, format!("one of its rules calls `{f}`, which uses a table that has to be saved after this one"), None);
+                                e.help.push(Help::msg("name that table above this one, and not in a function: `#[db.references(.customer, customers)]`"));
+                                e
+                            }
+                        },
+                    );
+                }
+                for n in next {
+                    let mut td = match &batch_tables[n] {
+                        Some(t) => t.clone(),
+                        None => self.table_from(&resolved_tables[n], &|name| hashes.get(name).or_else(|| ns.get(name)).cloned()).await?,
+                    };
+                    if let Some(p) = rules.get(n) {
+                        td.rules = self.stored_rules(&p.d, &ns, &hashes, &table_types);
                     }
-                };
-                let def = Def::Table(td.into());
-                let h = hash_of(&serde_json::to_value(&def).unwrap());
-                self.put_def(&h, StoredDef::One { v: 1, def });
-                table_hashes.insert(n.clone(), h);
+                    let def = Def::Table(td.into());
+                    let h = def_hash(&def);
+                    self.put_def(&h, StoredDef::One { v: def.form(), def });
+                    hashes.insert(n.clone(), h);
+                }
+                left_tables = later;
             }
-            let fixed: IndexMap<String, String> = hashes.iter().chain(table_hashes.iter()).map(|(a, b)| (a.clone(), b.clone())).collect();
-            for (n, h) in self.hash_terms(&second, &fixed, &ns)? {
-                hashes.insert(n, h);
-            }
-            for (n, h) in &table_hashes {
-                let edit = batch_tables[n].is_none();
-                record(&mut ns, &mut ops, &mut unchanged, n, h, edit);
+            for (n, t) in &batch_tables {
+                let h = hashes[n].clone();
+                record(&mut ns, &mut ops, &mut unchanged, n, &h, t.is_none());
             }
             for d in &term_decls {
                 let h = hashes[d.name()].clone();
@@ -1534,12 +1562,13 @@ impl Codebase {
                 if let Some(p) = pending.get(n) {
                     uses.extend(uses_in(&p.d, &ns, &mut |_| None));
                 }
-                for f in resolved_tables.get(n).into_iter().flat_map(|t| &t.from).flat_map(|m| std::iter::once(&m.up).chain(&m.down)) {
-                    if let ExprKind::BRef { name, .. } = &f.k
-                        && let Some(h) = ns.get(name)
-                    {
-                        uses.insert(h.clone(), vec![Some(name.clone())]);
+                for f in resolved_tables.get(n).into_iter().flat_map(migrations_of) {
+                    if let Some(h) = ns.get(&f) {
+                        uses.insert(h.clone(), vec![Some(f)]);
                     }
+                }
+                if let Some(p) = rules.get(n) {
+                    uses.extend(self.uses_in_rules(&p.d, &ns, &mut |_| None));
                 }
                 now.insert(n.clone(), uses);
             }
@@ -1557,8 +1586,13 @@ impl Codebase {
                     }
                     // A table: its old shapes and the functions of its migrations stay as they are.
                     None => {
-                        for x in types.into_iter().chain(terms) {
+                        let by_rules = self.called_by_rules(old);
+                        for x in types.into_iter().chain(terms.into_iter().filter(|x| !by_rules.contains(*x))) {
                             uses.entry(x.clone()).or_insert_with(|| refs.called(n, x));
+                        }
+                        if let Some((p, was)) = rules.get(n).zip(self.code(old)) {
+                            let mut left = left_on(&was, old, &ns, &refs, n);
+                            uses.extend(self.uses_in_rules(&p.d, &ns, &mut |h| left.get_mut(h).and_then(VecDeque::pop_front).flatten()));
                         }
                     }
                 }
@@ -1602,13 +1636,14 @@ impl Codebase {
                     continue;
                 }
                 let info = self.info(h).ok_or_else(|| err("internal", format!("internal: {} is not loaded", short_hash(h))))?;
-                for x in info.deps.iter().cloned().chain(self.members_used(h)) {
+                let by_rules = self.called_by_rules(h);
+                for x in info.deps.iter().cloned().chain(self.members_used(h)).chain(self.named_by_rules(h, deleted.values().copied())) {
                     let names: Vec<&String> = deleted.iter().filter(|(_, d)| ***d == x).map(|(n, _)| *n).collect();
                     if names.is_empty() {
                         continue;
                     }
                     // A table names the functions of its migrations by hash: any name will do.
-                    let by_hash = info.kind == Kind::Table && !self.is_type_hash(&x);
+                    let by_hash = info.kind == Kind::Table && !self.is_type_hash(&x) && !by_rules.contains(&x);
                     let gone = |w: &&Option<String>| w.as_ref().filter(|_| !by_hash).map_or(!live.contains(&x), |w| names.contains(&w));
                     let Some(called) = calls(n, &x).iter().find(gone).cloned() else { continue };
                     let name = called.as_ref().filter(|w| names.contains(w)).unwrap_or(names[0]);
@@ -1640,7 +1675,7 @@ impl Codebase {
                 if info.kind == Kind::Lib || (pinned && unpinned.is_empty()) {
                     continue;
                 }
-                for x in &info.deps {
+                for x in info.deps.iter().chain(&self.named_by_rules(h, dropped.iter().map(|(_, h)| h))) {
                     let names: Vec<&String> = dropped.iter().filter(|(_, h)| h == x).map(|(n, _)| n).collect();
                     let Some(first) = names.first() else { continue };
                     let used = match pinned {
@@ -1678,6 +1713,30 @@ impl Codebase {
                 }
             }
         }
+        if deriving {
+            self.load_named_by_rules(&ns, &refs).await?;
+        } else {
+            self.check_named_by_rules(base, &ns)?;
+        }
+        for (n, table, e) in self.rules_apart(&ns, &refs).await? {
+            if let Some(at) = tables_at.get(&table) {
+                return Err(Box::new(ShadowError::new(
+                    "check",
+                    format!("a rule of the table `{n}` names `{table}`, and does not fit its new type"),
+                    Some(*at),
+                    obj(&[("def", json!(table)), ("by", json!(n))]),
+                    DiagParts::default()
+                        .id("S0302")
+                        .label(format!("`{n}` points at this"))
+                        .notes(vec![e.message()])
+                        .help(vec![Help::msg(format!("change `{n}` in the same edit"))]),
+                )));
+            }
+            if todos.iter().all(|t| t.name != n) {
+                let error = format!("a rule of it no longer fits `{table}`: {}", e.label.as_ref().unwrap_or(&e.text));
+                todos.push(Todo { hash: ns[&n].clone(), name: n, error });
+            }
+        }
         let stranded = if deriving { self.stranded(&ns, &refs, &calls)? } else { vec![] };
         let left = todos.iter().map(|t| t.name.as_str()).chain(stranded.iter().map(|s| s.name.as_str())).collect();
         let written = self.settle(&ns, &refs, &now, &left).await?;
@@ -1696,18 +1755,111 @@ impl Codebase {
         let mut out = vec![];
         for (n, h) in ns {
             let info = self.info(h).ok_or_else(|| err("internal", format!("internal: {} is not loaded", short_hash(h))))?;
-            // The old rows of a table and the functions of its migrations need no name.
-            if matches!(info.kind, Kind::Lib | Kind::Table) || self.is_pinned(ns, n) {
+            if info.kind == Kind::Lib || self.is_pinned(ns, n) {
                 continue;
             }
-            for x in &info.deps {
+            // The old rows of a table and the functions of its migrations need no name.
+            let by_rules = self.called_by_rules(h);
+            for x in info.deps.iter().filter(|x| info.kind != Kind::Table || by_rules.contains(*x)) {
                 let gone = |w: &String| !ns.contains_key(w) && (refs.came(n) || refs.held(w).is_some()) && after.realiased(w, x).is_none();
                 if let Some(uses) = calls(n, x).into_iter().flatten().find(gone) {
                     out.push(Stranded { name: n.clone(), uses, hash: x.clone() });
                 }
             }
+            if let Some((uses, hash)) = self.gone_from_rules(refs, &after, n, h) {
+                out.push(Stranded { name: n.clone(), uses, hash });
+            }
         }
         Ok(out)
+    }
+
+    /// What the code `t` of `n`, stored as `h`, is by now: with the types that its names hold,
+    /// and with what it refers to by name.
+    fn derived(&self, ns: &NsMap, refs: &Refs, n: &str, h: &str, t: &TermDef) -> TermDef {
+        let mut types = IndexSet::new();
+        walk_term_types(t, &mut |x| {
+            if let Type::Named { h, .. } = x {
+                types.insert(h.clone());
+            }
+        });
+        let m = moved_from(ns, refs, n, &types);
+        let d = map_term_types(t, &mut |x| match x {
+            Type::Named { h, args } if m.contains_key(&h) => Type::Named { h: m[&h].clone(), args },
+            x => x,
+        });
+        let moved_to: HashSet<&String> = m.values().collect();
+        let d = spread_again(&d, &|t| match &*self.try_def(t).filter(|_| moved_to.contains(&t.to_string()))? {
+            Def::Type(td) => Some(td.record.as_ref()?.iter().map(|(f, _)| f.clone()).collect()),
+            _ => None,
+        });
+        by_name(&d, h, &mut |x, i| refs.follows(n, x, i).filter(|w| ns.contains_key(*w)).map(str::to_string))
+    }
+
+    /// Check a definition that an edit leaves as it is against the rest of the edit.
+    async fn check_stored(&mut self, n: &str, h: &str, ns: &NsMap, pending: &Pending, tables: &PendingTables, base: &EnvBase) -> CbResult<TResult<()>> {
+        self.load_shallow([h]).await?;
+        let Some(d) = self.code(h) else { return Ok(Ok(())) };
+        let named = |made: &str| {
+            let here = tables.iter().find(|(_, t)| t.made == made).map(|(n, _)| n);
+            here.or_else(|| base.tables().of(made).first().filter(|n| ns.contains_key(*n))).cloned()
+        };
+        let d = tables_by_name(by_name(&d, h, &mut |_, _| None), &named);
+        self.load_callees(ns, [&d]).await?;
+        self.load_reached_by(ns, pending, tables, base, &[&d]).await?;
+        let test = self.kind_of(h) == Some(Kind::Test);
+        Ok(check_term(n, &d, test, &Env::with_base(self, ns, pending, tables, base)).map(|_| ()))
+    }
+
+    /// The tables with a rule that no longer fits a table that it names, each with that one and
+    /// what is wrong. A rule says by its name which table it points at, so it stays as it is when
+    /// that one has another type of key from now on.
+    async fn rules_apart(&mut self, ns: &NsMap, refs: &Refs<'_>) -> CbResult<Vec<(String, String, Box<ShadowError>)>> {
+        let mut due = vec![];
+        let naming = Naming::new(self, ns);
+        for (n, h) in ns.iter().filter(|(n, h)| self.points_at_others(h) && !self.is_pinned(ns, n)) {
+            let named = self.tables_named(&naming, h);
+            let other = named.iter().find(|(t, h)| refs.held(t).is_none_or(|was| was != h));
+            if let Some((t, _)) = other.or(named.first().filter(|_| refs.came(n))) {
+                due.push((n.clone(), t.to_string()));
+            }
+        }
+        let mut out = vec![];
+        if !due.is_empty() {
+            let (pending, tables, base) = (Pending::default(), PendingTables::default(), EnvBase::new(self, ns));
+            for (n, t) in due {
+                if let Err(e) = self.check_stored(&n, &ns[&n], ns, &pending, &tables, &base).await? {
+                    out.push((n, t, e));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The rules of a table as they are stored, from the checked function that gives them: what
+    /// they call by its hash, and tables by the names they were made with.
+    fn stored_rules(&self, d: &TermDef, ns: &NsMap, hashes: &IndexMap<String, String>, tables: &PendingTables) -> Vec<Expr> {
+        let made = |name: &str| match tables.get(name) {
+            Some(t) => Some(t.made.clone()),
+            None => match self.try_def(ns.get(name)?).as_deref() {
+                Some(Def::Table(t)) => Some(t.name.clone()),
+                _ => None,
+            },
+        };
+        rules_in(with_body(d, &mut |e| match &e.k {
+            ExprKind::BRef { name, .. } => match (made(name), hashes.get(name).or_else(|| ns.get(name))) {
+                (Some(name), _) => e.keep(ExprKind::Table { name }),
+                (None, Some(h)) => reref(&e, h.clone()),
+                (None, None) => e,
+            },
+            _ => e,
+        }))
+    }
+
+    /// [`uses_in`], for the rules of a table: the tables that they name are not uses.
+    fn uses_in_rules(&self, d: &TermDef, ns: &NsMap, left: &mut dyn FnMut(&str) -> Option<String>) -> Uses {
+        let mut out = uses_in(d, ns, left);
+        out.retain(|h, _| self.kind_of(h) != Some(Kind::Table));
+        out
     }
 
     /// Whoever the edit takes off the list of an opaque type may not look inside it any more. A
@@ -1726,13 +1878,7 @@ impl Codebase {
         for (was, now) in before.iter().filter_map(|(made, was)| Some((was, after.get(made)?))) {
             for f in was.friends.iter().filter(|f| !now.friends.contains(f) && !pending.contains_key(*f)) {
                 let Some(h) = ns.get(f) else { continue };
-                self.load_shallow([h]).await?;
-                let d = self.def(h);
-                let Some(t) = d.as_term() else { continue };
-                let t = by_name(t, h, &mut |_, _| None);
-                self.load_callees(ns, [&t]).await?;
-                self.load_reached_by(ns, pending, tables, base, &[&t]).await?;
-                let Err(e) = check_term(f, &t, matches!(*d, Def::Test(_)), &Env::with_base(self, ns, pending, tables, base)) else { continue };
+                let Err(e) = self.check_stored(f, h, ns, pending, tables, base).await? else { continue };
                 let ty = &now.name;
                 let how = if e.id.as_deref() == Some("S0326") { "still looks inside it" } else { "does not check without that" };
                 let mut stay = now.friends.clone();
@@ -1827,7 +1973,8 @@ impl Codebase {
             };
             // A table doesn't follow its old shapes and migrations: any name that holds them will do.
             if self.kind_of(h) == Some(Kind::Table) {
-                for (x, names) in &mut uses {
+                let by_rules = self.called_by_rules(h);
+                for (x, names) in uses.iter_mut().filter(|(x, _)| !by_rules.contains(*x)) {
                     names.iter_mut().for_each(|w| *w = w.take().filter(|w| ns.get(w) == Some(x)));
                 }
             }
@@ -1867,9 +2014,8 @@ impl Codebase {
         }
         let to_check: Vec<Arc<TermDef>> = batch.pending.values().map(|p| p.d.clone()).collect();
         self.load_callees(ns, to_check.iter().map(|d| &**d)).await?;
-        let tables = PendingTables::new();
-        self.load_reached_by(ns, &batch.pending, &tables, env_base, &[]).await?;
-        let around = Around { cb: self, ns, refs, tables: &tables, base: env_base, edited, source: req.source.as_deref() };
+        self.load_reached_by(ns, &batch.pending, &batch.tables, env_base, &[]).await?;
+        let around = Around { cb: self, ns, refs, base: env_base, edited, source: req.source.as_deref() };
         batch.check_edited(&around);
         if !batch.errors(&around).is_empty() {
             return Ok(None);
@@ -1973,7 +2119,7 @@ impl Codebase {
 
     /// A table definition from a resolved declaration. Each migration must be a pure, non-generic
     /// function of one argument, and every old shape must lead to the row type.
-    async fn table_from(&mut self, t: &ResolvedTable, hash_of_name: &(dyn Fn(&str) -> CbResult<Option<String>> + Send + Sync)) -> CbResult<TableDef> {
+    async fn table_from(&mut self, t: &ResolvedTable, hash_of_name: &(dyn Fn(&str) -> Option<String> + Send + Sync)) -> CbResult<TableDef> {
         if let Some(why) = self.unkept_row(&t.row).await? {
             return Err(check_err(&t.name, why, None));
         }
@@ -1983,7 +2129,7 @@ impl Codebase {
             match &e.k {
                 ExprKind::Ref { h, .. } => return Ok(h.clone()),
                 ExprKind::BRef { name, .. } => {
-                    if let Some(h) = hash_of_name(name)? {
+                    if let Some(h) = hash_of_name(name) {
                         return Ok(h);
                     }
                 }
@@ -2069,7 +2215,8 @@ impl Codebase {
                 ));
             }
         }
-        Ok(TableDef { name: t.name.clone(), key: t.key.clone(), row: t.row.clone(), from: if from.is_empty() { None } else { Some(from) }, aliases: None })
+        let from = (!from.is_empty()).then_some(from);
+        Ok(TableDef { name: t.name.clone(), key: t.key.clone(), row: t.row.clone(), from, aliases: None, rules: vec![] })
     }
 
     /// Apply an edit to a branch. The pointer moves with compare-and-swap. If the author's base
@@ -2092,14 +2239,15 @@ impl Codebase {
         self.load_ns(&ns).await?;
         let own: Vec<(&String, &String)> = ns.iter().filter(|(n, _)| !self.is_pinned(&ns, n)).collect();
         let mut old = vec![];
-        // How stored code says a table it uses: its hash, and the effect.
+        // How stored code says a table it uses: its hash, the effect, and its name in a rule.
         let mut said = vec![];
         for (n, h) in &own {
             if let Some(Def::Table(t)) = self.try_def(h).as_deref()
                 && table_library(&t.name).is_none_or(|(of, _)| of != lib)
             {
                 old.push(n.to_string());
-                said.extend([h.to_string(), format!("Db<{}>", t.name)]);
+                let in_rules = serde_json::to_string(&Expr::new(ExprKind::Table { name: t.name.clone() })).unwrap_or_default();
+                said.extend([h.to_string(), format!("Db<{}>", t.name), in_rules]);
             }
         }
         if old.is_empty() {

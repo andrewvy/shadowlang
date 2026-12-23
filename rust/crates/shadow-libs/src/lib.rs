@@ -944,18 +944,29 @@ fn read_record<'a>(
         }
         let footprint = performs(cb, &r).await?;
         let export_roots: Vec<String> = r.exports().into_values().collect();
+        let reach = closure_of(cb, &export_roots).await?;
+        let used = cb.tables_used(&ns, &reach);
+        if let Some((table, named)) = used.gone.first() {
+            return Err(lib_error(
+                "S0903",
+                format!("{who}: a rule of its table `{table}` names `{named}`, a table that it doesn't have"),
+                &["do not install it"],
+                &[],
+            ));
+        }
         let mut tables = BTreeMap::new();
-        for x in &closure_of(cb, &export_roots).await? {
-            if let Some(Def::Table(t)) = cb.try_def(x).as_deref()
-                && let Some(other) = tables.insert(t.name.clone(), x.clone())
-            {
+        for (made, versions) in used.tables {
+            let mut versions = versions.into_iter();
+            let Some(x) = versions.next() else { continue };
+            if let Some(other) = versions.next() {
                 return Err(lib_error(
                     "S0909",
-                    format!("{who}: its code uses two versions of the table `{}`, {} and {}", t.name, short_hash(&other), short_hash(x)),
+                    format!("{who}: its code uses two versions of the table `{made}`, {} and {}", short_hash(&x), short_hash(&other)),
                     &["pin one version of the library that keeps it"],
                     &[],
                 ));
             }
+            tables.insert(made, x);
         }
         let v = Verified { hash: h.to_string(), publisher: r.publisher(), release: r, human, footprint, sealed, tables, closure };
         memo.insert(h.to_string(), v.clone());

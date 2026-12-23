@@ -25,7 +25,10 @@ use indexmap::IndexSet;
 use serde_json::{Map, Value, json};
 use shadow_core::ast::{Case, Expr, ExprKind, HandleClause, HandleState, NodeSpan, Param, Pat, TermDef, TermLabels, Type, TypeDef};
 use shadow_core::error::{Applicability, DiagParts, Edit, Help, Label, Pos, ShadowError, Span};
+use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -231,6 +234,16 @@ fn type_depth(t: &Type) -> usize {
     }
 }
 
+/// How many types there are in one, with itself.
+fn parts_of(t: &Type) -> u64 {
+    1 + match t {
+        Type::List { a } | Type::Option { a } => parts_of(a),
+        Type::Named { args: Some(args), .. } | Type::SelfRef { args: Some(args) } => args.iter().map(parts_of).sum(),
+        Type::Fn { params, ret, .. } => params.iter().map(parts_of).sum::<u64>() + parts_of(ret),
+        _ => 0,
+    }
+}
+
 /// What a handler of `Db` gets of a table: it can pass that on, but not look inside.
 const SEALED: &[&str] = &["DbKey", "DbValue", "DbPlan"];
 
@@ -345,11 +358,13 @@ struct Expectation {
     /// The builtin operator this is an argument of, for operator-specific help.
     op: Option<String>,
     op_args: Option<Vec<Type>>,
+    /// Whether it is the type of the field that a path names: there is no value to convert.
+    path: bool,
 }
 
 impl Expectation {
     fn new(node: Option<&Expr>, what: impl Into<String>) -> Expectation {
-        Expectation { node: node.and_then(|n| n.span.clone()), what: what.into(), because: None, op: None, op_args: None }
+        Expectation { node: node.and_then(|n| n.span.clone()), what: what.into(), because: None, op: None, op_args: None, path: false }
     }
     fn because(mut self, f: impl Fn(&str) -> Option<Label> + 'static) -> Expectation {
         self.because = Some(Rc::new(f));
@@ -574,6 +589,8 @@ pub struct Checker<'e> {
     path_hint: Option<Type>,
     /// Field paths used as getter functions, with their record type: elaborated into lambdas.
     getters: HashMap<usize, Type>,
+    /// Each `++` between lists, by its node: it runs as `List.concat`.
+    list_joins: HashSet<usize>,
     /// The dictionaries being made from the structure of a type, for impls inside it that need
     /// another trait of it: what for, and of which type.
     deriving: Vec<(String, Type)>,
@@ -587,6 +604,8 @@ pub struct Checker<'e> {
     field_effs: HashMap<usize, Vec<Effs>>,
     /// The variables for the effect parameters of the definition that a name stands for.
     eff_vars: HashMap<usize, HashMap<String, String>>,
+    /// How many parts of types may still be looked at.
+    parts_left: Cell<u64>,
 }
 
 /// `.a.b` of type `Field<r, t>`: `r` must be a record with a field `a` whose type has a field `b` of type `t`.
@@ -606,6 +625,36 @@ pub fn check_term(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv) -> 
 /// `check_term`, which gives `look` the types of the code as soon as they are known. The definition
 /// may be refused after that.
 pub fn check_and_look(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv, look: &mut dyn FnMut(&LabelContext)) -> TResult<CheckResult> {
+    within_limit(name, || check_all(name, d, is_test, env, look))
+}
+
+/// How many parts of types the checker looks at in one definition: so many, and [`PARTS_EACH`]
+/// more for each expression. Code takes about 5 for each, and seldom more than 15. A type doubles
+/// where a value goes into another one twice (`let b = Pair(a, a)`), so it can grow far faster
+/// than the code does.
+const PARTS: u64 = 100_000;
+const PARTS_EACH: u64 = 1_000;
+
+/// Where a check stopped at that. It unwinds, so that nothing goes by types of which only a part
+/// is known.
+struct TooLarge(Option<Span>);
+
+/// What `check` gives, or the error if the types in it are too large.
+fn within_limit<T>(name: &str, check: impl FnOnce() -> TResult<T>) -> TResult<T> {
+    catch_unwind(AssertUnwindSafe(check)).unwrap_or_else(|why| {
+        let TooLarge(span) = *why.downcast().unwrap_or_else(|other| resume_unwind(other));
+        let parts = DiagParts { span, ..Default::default() }
+            .id("S0315")
+            .label("the type of this has too many parts")
+            .note("a value that goes into another one twice doubles its type, as in `let b = Pair(a, a)`, and once more in `let c = Pair(b, b)`")
+            .help(vec![Help::msg(
+                "declare a type for each level, as in `type Row = { left: Cell, right: Cell }`: a type is as large as its name, whatever is in it",
+            )]);
+        Err(Box::new(ShadowError::new("type", format!("the types in {} are too large", tick(name)), None, obj(&[("def", json!(name))]), parts)))
+    })
+}
+
+fn check_all(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv, look: &mut dyn FnMut(&LabelContext)) -> TResult<CheckResult> {
     let mut c = Checker::new(name, env, d.tparams.iter().flatten().map(|p| p.n.clone()).collect());
     c.bounds = flat_bounds(d.tparams.as_deref());
     let ds = d.spans.clone();
@@ -675,6 +724,9 @@ pub fn check_and_look(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv,
     // A local effect must be handled, in a test too.
     let checked: Vec<String> = if is_test { performed.iter().filter(|e| is_local_eff(e)).cloned().collect() } else { performed.clone() };
     let extra = c.uncovered(&checked, sig_eff).map_err(diag)?;
+    if !extra.is_empty() && env.table_name(&Expr::new(ExprKind::BRef { name: name.into(), d: None })).is_some() {
+        return Err(c.rule_performs(&extra));
+    }
     if !extra.is_empty() {
         let mut all: Vec<String> = sig_eff.clone();
         for e in &extra {
@@ -758,11 +810,20 @@ pub fn check_and_look(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv,
     Ok(CheckResult { effects: declared, performed: perf, holes, never, plain: c.plain, gives, def })
 }
 
+/// Is this a rule of a table, or a function that makes one?
+fn gives_rule(t: &Type) -> bool {
+    match t {
+        Type::Named { h, .. } => h == "TableRule",
+        Type::Fn { ret, .. } => gives_rule(ret),
+        _ => false,
+    }
+}
+
 /// The dictionary of `trait_` for `t` that code gets where `via` needs it, for a use outside of any
 /// definition: the body of a route's request.
 pub fn dictionary(trait_: &str, t: &Type, via: &str, env: &dyn TypeEnv) -> TResult<Expr> {
     let w = Want { items: vec![], at: None, via: via.to_string(), around: None };
-    Checker::new(via, env, vec![]).dict_for(trait_, t, &w).map_err(diag)
+    within_limit(via, || Checker::new(via, env, vec![]).dict_for(trait_, t, &w).map_err(diag))
 }
 
 fn obj(pairs: &[(&str, Value)]) -> Map<String, Value> {
@@ -817,12 +878,14 @@ impl<'e> Checker<'e> {
             paths: vec![],
             path_hint: None,
             getters: HashMap::new(),
+            list_joins: HashSet::new(),
             deriving: vec![],
             looked_inside: 0,
             plain: vec![],
             never: vec![],
             field_effs: HashMap::new(),
             eff_vars: HashMap::new(),
+            parts_left: Cell::new(PARTS),
         }
     }
 
@@ -840,11 +903,31 @@ impl<'e> Checker<'e> {
         let holes = std::mem::take(&mut self.html_holes);
         for (node, arg, ret) in holes {
             if let Some(msg) = msg_of(self, &arg) {
-                let x = Expectation { node, what: "the `{...}` in markup".into(), because: None, op: None, op_args: None };
+                let x = Expectation { node, ..Expectation::new(None, "the `{...}` in markup") };
                 self.expect(&Type::Named { h: "Html".into(), args: Some(vec![msg]) }, &ret, x)?;
             }
         }
         Ok(())
+    }
+
+    /// The error of a table whose rules perform effects. They have no signature to declare them in.
+    fn rule_performs(&mut self, extra: &[String]) -> Box<ShadowError> {
+        let origins = self.effect_origins();
+        let shown: Vec<String> = extra.iter().map(|e| self.show_effect(e)).collect();
+        let table = self.def_name.clone();
+        let mut parts = DiagParts::default().id("S0401").notes(vec![
+            "the rules of a table are worked out before the app runs, by `shadow promote` and by each server, and nothing is granted there".into(),
+        ]);
+        if let Some((_, (span, what))) = origins.iter().find(|(e, _)| *e == extra[0]) {
+            parts = DiagParts { span: Some(*span), ..parts }.label(format!("{} performs {}", tick(what), tick(&shown[0])));
+        }
+        Box::new(ShadowError::new(
+            "effect",
+            format!("the rules of a table can't perform effects, and those of {} perform {}", tick(&table), list(&ticks(&shown))),
+            None,
+            obj(&[("def", json!(table)), ("effects", json!(shown))]),
+            parts,
+        ))
     }
 
     /// Where each effect was first performed. Effect variables count for what they were solved to.
@@ -1596,15 +1679,34 @@ impl<'e> Checker<'e> {
         t
     }
 
-    fn resolve(&self, t: &Type) -> Type {
-        let mut t = t.clone();
-        while let Type::Var { id } = t {
-            match self.subst.get(&id) {
-                Some(n) => t = n.clone(),
-                None => break,
-            }
+    /// `t`, or what it was solved to if it is a variable.
+    fn known<'a>(&'a self, mut t: &'a Type) -> &'a Type {
+        self.look_at(1);
+        while let Type::Var { id } = t
+            && let Some(is) = self.subst.get(id)
+        {
+            self.look_at(1);
+            t = is;
         }
         t
+    }
+
+    fn resolve(&self, t: &Type) -> Type {
+        let t = self.known(t);
+        self.look_at(parts_of(t));
+        t.clone()
+    }
+
+    /// As `resolve`, for a type that is copied only if it is a variable.
+    fn solved<'a>(&self, t: &'a Type) -> Cow<'a, Type> {
+        self.look_at(1);
+        if matches!(t, Type::Var { .. }) { Cow::Owned(self.resolve(t)) } else { Cow::Borrowed(t) }
+    }
+
+    /// Count what is looked at of a type, and stop where that is too much.
+    fn look_at(&self, parts: u64) {
+        let left = self.parts_left.get().checked_sub(parts);
+        self.parts_left.set(left.unwrap_or_else(|| resume_unwind(Box::new(TooLarge(self.at.as_deref().map(span_of_node))))));
     }
 
     /// A type with its solved variables filled in. Its effects are those known so far: before
@@ -1616,19 +1718,19 @@ impl<'e> Checker<'e> {
     /// A type with its solved type variables filled in, and the effects of its functions as `effects` gives them.
     fn fill(&self, t: &Type, effects: &dyn Fn(&[String]) -> Vec<String>) -> Type {
         let go = |t: &Type| self.fill(t, effects);
-        match self.resolve(t) {
-            Type::List { a } => Type::List { a: Box::new(go(&a)) },
-            Type::Option { a } => Type::Option { a: Box::new(go(&a)) },
-            Type::Fn { params, ret, eff } => Type::Fn { params: params.iter().map(go).collect(), ret: Box::new(go(&ret)), eff: effects(&eff) },
+        match self.known(t) {
+            Type::List { a } => Type::List { a: Box::new(go(a)) },
+            Type::Option { a } => Type::Option { a: Box::new(go(a)) },
+            Type::Fn { params, ret, eff } => Type::Fn { params: params.iter().map(go).collect(), ret: Box::new(go(ret)), eff: effects(eff) },
             Type::Named { h, args: Some(args) } if !args.is_empty() => {
                 let mut args: Vec<Type> = args.iter().map(go).collect();
                 // `Table<k, r, {Db}>` is written `Table<k, r>`.
                 if h == "Table" && args.get(2).and_then(Type::as_effects).is_some_and(|eff| eff == ["Db"]) {
                     args.truncate(2);
                 }
-                Type::Named { h, args: Some(args) }
+                Type::Named { h: h.clone(), args: Some(args) }
             }
-            t => t,
+            t => t.clone(),
         }
     }
 
@@ -1672,11 +1774,11 @@ impl<'e> Checker<'e> {
     /// Is this type or effect variable inside `t`, also in the effects of a function in it
     /// (`fn() -> Unit / {Put<a>}`)?
     fn mentions(&self, t: &Type, x: Sought, seen: &mut HashSet<String>) -> bool {
-        match self.resolve(t) {
-            Type::Var { id } => matches!(x, Sought::Type(i) if i == id),
-            Type::List { a } | Type::Option { a } => self.mentions(&a, x, seen),
+        match self.known(t) {
+            Type::Var { id } => matches!(x, Sought::Type(i) if i == *id),
+            Type::List { a } | Type::Option { a } => self.mentions(a, x, seen),
             Type::Fn { params, ret, eff } => {
-                params.iter().any(|p| self.mentions(p, x, seen)) || self.mentions(&ret, x, seen) || eff.iter().any(|e| self.effect_mentions(e, x, seen))
+                params.iter().any(|p| self.mentions(p, x, seen)) || self.mentions(ret, x, seen) || eff.iter().any(|e| self.effect_mentions(e, x, seen))
             }
             Type::Named { args, .. } => args.iter().flatten().any(|a| self.mentions(a, x, seen)),
             _ => false,
@@ -1709,43 +1811,41 @@ impl<'e> Checker<'e> {
     /// Unify a found type `x` with an expected type `y`. Effects are checked by inclusion.
     /// `pol` is the variance: 1 where `x` flows into `y`, -1 under a function parameter, 0 both ways.
     fn unify(&mut self, x: &Type, y: &Type, pol: i8) -> CR<()> {
-        let a = self.resolve(x);
-        let b = self.resolve(y);
-        if let (Type::Var { id: i }, Type::Var { id: j }) = (&a, &b)
+        let (a, b) = (self.solved(x), self.solved(y));
+        if let (Type::Var { id: i }, Type::Var { id: j }) = (&*a, &*b)
             && i == j
         {
             return Ok(());
         }
-        if let Type::Var { id } = a {
+        if let Type::Var { id } = *a {
             if self.mentions(&b, Sought::Type(id), &mut HashSet::new()) {
                 let shown = self.show(&b);
                 return Err(self.infinite_type(&shown));
             }
-            self.subst.insert(id, b);
+            self.subst.insert(id, b.into_owned());
             return Ok(());
         }
-        if matches!(b, Type::Var { .. }) {
+        if matches!(*b, Type::Var { .. }) {
             return self.unify(&b, &a, flip(pol));
         }
         // Never has no values, so it flows anywhere.
-        if (matches!(a, Type::Never) && pol == 1) || (matches!(b, Type::Never) && pol == -1) {
+        if (matches!(*a, Type::Never) && pol == 1) || (matches!(*b, Type::Never) && pol == -1) {
             return Ok(());
         }
         if type_tag(&a) != type_tag(&b) {
             return Err(CErr::Mismatch);
         }
-        match (&a, &b) {
+        match (&*a, &*b) {
             (Type::List { a: x }, Type::List { a: y }) | (Type::Option { a: x }, Type::Option { a: y }) => return self.unify(x, y, pol),
             (Type::Named { h: ha, args: aa }, Type::Named { h: hb, args: ba }) => {
                 if ha != hb {
                     return Err(CErr::Mismatch);
                 }
                 // Type arguments are invariant; Html and Attribute only produce their messages, so theirs are covariant.
-                let aa = aa.clone().unwrap_or_default();
-                let ba = ba.clone().unwrap_or_default();
+                let (aa, ba) = (aa.as_deref().unwrap_or_default(), ba.as_deref().unwrap_or_default());
                 // A table fits where one whose functions may perform more is expected.
                 if let (Some(ea), Some(eb)) = (table_effects(&a), table_effects(&b)) {
-                    for (x, y) in aa.iter().zip(&ba).take(2) {
+                    for (x, y) in aa.iter().zip(ba).take(2) {
                         self.unify(x, y, 0)?;
                     }
                     return self.effects_flow(&ea, &eb, pol);
@@ -1754,7 +1854,7 @@ impl<'e> Checker<'e> {
                     return Err(CErr::Mismatch);
                 }
                 let co = ha == "Html" || ha == "Attribute";
-                for (x, y) in aa.iter().zip(&ba) {
+                for (x, y) in aa.iter().zip(ba) {
                     self.unify(x, y, if co { pol } else { 0 })?;
                 }
             }
@@ -1877,6 +1977,9 @@ impl<'e> Checker<'e> {
     fn mismatch_help(&self, found: &Type, expected: &Type, span: Option<&NodeSpan>, x: &Expectation) -> (Vec<Help>, Vec<String>) {
         let mut help = vec![];
         let mut notes = vec![];
+        if x.path {
+            return (help, notes);
+        }
         let wrap = |pre: &str, post: &str| -> Option<Vec<Edit>> {
             span.and_then(|s| s.end.map(|end| vec![Edit { span: at(s.start), text: pre.into() }, Edit { span: at(end), text: post.into() }]))
         };
@@ -1884,6 +1987,13 @@ impl<'e> Checker<'e> {
         let f = self.show(found);
         let e = self.show(expected);
         let op = x.op.as_deref();
+        if matches!(expected, Type::Named { h, .. } if h == "TableRule")
+            && let Some(k) = head_key(found)
+            && self.env.impl_for("FieldAttribute", &k).is_some()
+        {
+            help.push(Help::msg(format!("{} says something about a field: write it before one, in the type of the rows", tick(&f))));
+            return (help, notes);
+        }
         // Router<c>: a handler or routers under the wrong guard, or none.
         if x.what.starts_with("the value a guard passes on")
             || x.what.starts_with("the routes under this guard")
@@ -1933,7 +2043,8 @@ impl<'e> Checker<'e> {
             }
         }
         if op == Some("++") {
-            notes.push("`++` joins two `Text` values".into());
+            let lists = [found, expected].iter().any(|t| matches!(t, Type::List { .. }));
+            notes.push(if lists { "`++` joins two lists, or two `Text` values" } else { "`++` joins two `Text` values" }.into());
         }
         let order = op.is_some_and(compares_order);
         if let Some(op) = op.filter(|op| order || matches!(*op, "==" | "!=")) {
@@ -1979,6 +2090,7 @@ impl<'e> Checker<'e> {
 
     /// Fresh type and effect variables for a callee's type and effect parameters.
     fn instantiate(&mut self, t: &Type, m: &mut HashMap<String, Type>, em: &mut HashMap<String, String>) -> Type {
+        self.look_at(1);
         match t {
             t if t.is_effects_mark() => t.clone(),
             Type::Gen { n } => self.param_var(m, &format!("g:{n}")),
@@ -2107,6 +2219,9 @@ impl<'e> Checker<'e> {
                     continue;
                 }
                 self.paths.extend(pending[i + 1..].iter().cloned());
+                if let Some(e) = self.rule_before_a_field() {
+                    return Err(e);
+                }
                 let path: String = p.names.iter().map(|n| format!(".{n}")).collect();
                 let span = p.at.clone().or_else(|| self.at.clone());
                 return Err(self.fail(
@@ -2124,7 +2239,7 @@ impl<'e> Checker<'e> {
             let r = match found {
                 Ok(ft) => {
                     let path: String = p.names.iter().map(|n| format!(".{n}")).collect();
-                    self.expect(&ft, &p.t, Expectation::new(None, format!("the field path {}", tick(&path))))
+                    self.expect(&ft, &p.t, Expectation { path: true, ..Expectation::new(None, format!("the field path {}", tick(&path))) })
                 }
                 Err(e) => Err(e),
             };
@@ -2190,6 +2305,7 @@ impl<'e> Checker<'e> {
         if let Some(s) = &e.span {
             self.at = Some(s.clone());
         }
+        self.parts_left.update(|left| left + PARTS_EACH);
         let r = self.infer_inner(e, locals, effs);
         self.at = saved;
         let t = r?;
@@ -2796,6 +2912,11 @@ impl<'e> Checker<'e> {
                 }
                 Ok(signal_type(&t))
             }
+            ExprKind::Table { name } => {
+                // One that has a name here was put in as that.
+                let what = format!("the table {} is gone", tick(name));
+                Err(self.fail("S0201", what, DiagParts::default().label("a rule points at it"), &[("name", json!(name))]))
+            }
             ExprKind::Op { eff, op } => {
                 // `Fail.fail` as a function value: its parameters, its result, and the effect itself with fresh type arguments.
                 let td = self.type_def(eff)?;
@@ -2937,7 +3058,7 @@ impl<'e> Checker<'e> {
         if matches!(&f.k, ExprKind::Builtin { name, .. } if name == "==" || name == "!=") && args.iter().any(holds_nothing) {
             self.wants.remove(&key(f));
         }
-        let ft = self.resolve(&ft0);
+        let mut ft = self.resolve(&ft0);
         if using.is_some_and(|u| !u.is_empty()) {
             self.apply_using(f, using.unwrap())?;
         }
@@ -2983,6 +3104,16 @@ impl<'e> Checker<'e> {
             ExprKind::Builtin { name, .. } if !name.bytes().any(|b| b.is_ascii_alphabetic()) => Some(name.clone()),
             _ => None,
         };
+        // `++` joins two texts, or two lists once either side is known to be one.
+        if op.as_deref() == Some("++")
+            && arg_types.iter().any(|t| matches!(self.resolve(t), Type::List { .. }))
+            && let Type::Fn { params, ret, .. } = &mut ft
+        {
+            let list = Type::List { a: Box::new(self.fresh()) };
+            *params = vec![list.clone(), list.clone()];
+            **ret = list;
+            self.list_joins.insert(key(f));
+        }
         let Type::Fn { params, ret, eff } = &ft else {
             if matches!(ft, Type::Var { .. }) {
                 return Err(self.fail(
@@ -3595,6 +3726,9 @@ impl<'e> Checker<'e> {
 
     /// Fill in the dictionaries the checker chose, once every type is known.
     fn elaborate(&mut self, e: &Expr) -> CR<Expr> {
+        if self.list_joins.contains(&key(e)) {
+            return Ok(Expr { k: ExprKind::Builtin { name: "List.concat".into(), d: None }, span: e.span.clone() });
+        }
         let w = self.wants.get(&key(e)).cloned();
         let r: Expr = if let Some(w) = &w {
             let saved = self.at.clone();
@@ -4378,19 +4512,30 @@ impl<'e> Checker<'e> {
         }
         let shown = self.show(t);
         let (label, help) = match t {
+            _ if gives_rule(t) => {
+                ("this is a rule of a table".to_string(), "write it above the table, as in `#[db.unique(.code)] table products: Table<Text, Product>`".to_string())
+            }
             Type::Fn { params, .. } => (
                 "a function".to_string(),
                 format!("call it, as in `#[form.label({})]`", if params.is_empty() { "" } else { "\"In stock\"" }),
             ),
-            Type::Named { h, .. } if h == "TableRule" => {
-                ("this is a rule of a table".to_string(), "write it above the table, as in `#[db.unique(.code)] table products: Table<Text, Product>`".to_string())
-            }
             _ => (
                 format!("this is {}", tick(&shown)),
                 "a field takes `#[was(\"oldName\")]`, and values that a library made for it, such as `form.label(\"In stock\")`. The library of a type says so with `impl FieldAttribute<Label> {}`".to_string(),
             ),
         };
         Err(self.fail("S0328", format!("{} is not an attribute of a field", tick(&shown)), DiagParts::default().label(label).help(vec![Help::msg(help)]), &[]))
+    }
+
+    /// The error of a rule that is written before a field, where it belongs above the table. A path
+    /// in it, as in `db.unique(.number)`, starts from no record there.
+    fn rule_before_a_field(&mut self) -> Option<CErr> {
+        let rule =
+            |w: &Want| w.items.iter().map(|it| (it, self.zonk_ro(&it.ty))).find(|(it, t)| it.trait_ == "FieldAttribute" && gives_rule(t)).map(|(_, t)| t);
+        let found = self.wants.values().filter_map(|w| Some((rule(w)?, w.clone())));
+        let (t, w) = found.min_by_key(|(_, w)| w.at.as_ref().map(|at| (at.start.line, at.start.col)))?;
+        self.at = w.at.clone();
+        self.attribute_dict(&t, &w).err()
     }
 
     /// The type of an attribute at a field of type `of`: known, and if it has a type parameter, as

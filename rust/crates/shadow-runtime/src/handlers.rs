@@ -79,6 +79,15 @@ impl Defs for FrozenDefs {
     }
 }
 
+/// For code that can do nothing but compute ([`crate::Runtime::pure`]).
+pub struct NoEffects;
+
+impl EffectHandler for NoEffects {
+    fn perform(&self, op: &str, _args: &[Value]) -> Result<Value, Error> {
+        Err(rt_error("runtime", format!("migrations and rules of a table cannot use effects (called {op})")))
+    }
+}
+
 /// The handler promote makes static recipes with: outputs it makes are kept in memory (they go
 /// into the evidence) and their files under `cache/outputs/<sha>` in the code store; outputs the
 /// version served now already made are taken from its evidence.

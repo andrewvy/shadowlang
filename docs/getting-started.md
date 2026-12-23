@@ -133,7 +133,7 @@ A few things to notice:
 
 - `fn name(params): ReturnType { body }` defines a function. Top-level functions always spell out their types.
 - A block's value is its last expression. There is no `return`.
-- `++` joins text. `"Hello, ${name}!"` is the same join, written inside the text: `${...}` holds any `Text`, `Int` or `Bool` (or a type with `impl ToText`), and `\${` writes the characters themselves.
+- `++` joins text, and lists. `"Hello, ${name}!"` is the same join, written inside the text: `${...}` holds any `Text`, `Int` or `Bool` (or a type with `impl ToText`), and `\${` writes the characters themselves.
 - `"""` starts **raw text**, which ends at the next `"""`. Inside it, `"` and `\` are plain characters and `${` is not special, so JSON and CSS read as written. It may span lines: a line break right after the opening quotes is dropped, and when the closing quotes sit on their own line, their indent comes off every line.
 
 Now add the file to the codebase and run it:
@@ -2052,7 +2052,7 @@ What makes this hold:
 - **The touch is the proof.** The service only counts signatures that carry the key's "a person was present" flag, from keys in the trust log. An agent can mint as many keys named `human:you` as it likes; none of them are enrolled.
 - **The service makes the change itself.** `shadow promote`, `rollback` and `env set` only ask it to. It works out what `prod` would serve, checks that, and writes both the request that waits for you and, once you approved, the new version. It takes neither from a client.
 - **What a review says is checked first.** Before it asks, the service saves the code that a change brings again from its own text, and holds each new library against its signed release. What doesn't come out the same is at the top of the review, under `NOT CONFIRMED`, and needs an approval under every rule. A merge request into a branch that needs approvals says it too.
-- **Readers check too.** `shadow serve` and every other command refuse a strict environment whose record isn't covered by approvals, so writing around the service doesn't help. Going back to the version served just before needs no new approval.
+- **Readers check too.** `shadow serve` and every other command refuse a strict environment whose record isn't covered by approvals, so writing around the service doesn't help. Going back to a version that was approved before needs no new approval.
 - **No is an answer too.** `shadow reject req_55cd3cc0ad29b776 "not before Monday"` closes a request: approvals no longer count for it, and asking again says who rejected it and why. Only a person can open it again with `shadow reopen`, when a person rejected it.
 - **Riskier changes need more people.** Once two or more people are enrolled, code that can reach an effect that can't be undone (`Net`, `Declassify`) needs two of them, and the person who asked for the change can't be the only one who approves it. Add a person with `shadow trust add-key human:sam --key <their key>`.
 
@@ -2610,7 +2610,16 @@ The checker follows labelled data and enforces a few rules:
   effect Mail { fn mail(to: Text @Personal, body: Text): Unit }
   ```
 - **A router has no label**, whatever its routes answer. A layer around them sees the answers, so what `next` gives back counts as personal data there: log its status, not its body. What a guard lets through must be Public, or a record with the label on its field.
-- **Questions about data are Public.** Lengths and yes/no tests such as `Text.contains(m.email, "@work.example")` or `a == b` don't carry the label, so you can count, compare and branch freely.
+- **Questions about personal data are Public.** Lengths and yes/no tests such as `Text.contains(m.email, "@work.example")` or `a == b` don't carry the `@Personal` label, so you can count, compare and branch freely.
+- **What a secret decides is secret** (`S0348`). Asked often enough, yes and no give a whole key away. So `m.apiKey == given` is secret itself, and so is what an `if`, a `match` or a `?` makes of it. While a secret decides, code may compute, but it can't log, touch a table or send a request. Whoever gives a key may know whether it is right, so say that where you check it:
+
+  ```shadow
+  fn enter(m: Member, given: Text): Unit / {Log, Declassify} {
+    if asPublic(m.apiKey == given, "whoever signs in learns whether the key is right") { Log.info("${m.id} is in") } else { () }
+  }
+  ```
+
+  `Secrets.matches` and `Secret.equals` compare a whole environment secret, so they need no `asPublic`. How long code takes, and whether it fails on its own, as in a division by zero, is not checked.
 
 Printing a value with a derived `Show` masks labelled fields: `Member { apiKey: <masked>, email: <masked>, id: "m1" }`. When labelled data really may go somewhere, say why in the code with `asPublic(value, "reason")`, as in `asPublic(Response.json(201, m), "a new key, shown once to its owner")`. It performs the irreversible `Declassify` effect, so it appears in the effect delta, and in approvals on strict environments. The reason is recorded, never the value.
 
@@ -2638,7 +2647,7 @@ To define one, say that the values of a type can be attributes, with `impl Field
 ```shadow
 type Measure = { name: Text }
 impl FieldAttribute<Measure> {}
-fn unit(name: Text): Measure { Measure { name: name } }
+fn unit(name: Text): Measure { Measure { name } }
 
 type Parcel = { #[unit("kg")] weight: Int, #[unit("cm")] height: Int, count: Int }
 
@@ -2769,7 +2778,7 @@ A library's variants can be used by their bare names (`HalfEven`, `Monday`). If 
 
 Many std functions, such as `std.List.take`, `std.List.find` and `std.Text.replace` (all of `std.Int` but `pow`, most of `std.List` and `std.Text`, and finding, adding and removing in `std.Map` and `std.Set`), also run as native Rust code, called *jets*. The runtime finds a jet by the definition's hash, so your own function named `List.take` is never mistaken for one, and a jet gives exactly the values, errors and effects the definition would, calling its callbacks in the same order. You don't have to do anything to use them.
 
-Evaluation runs on a step budget called *fuel*, so a runaway loop stops with an error instead of hanging the server. A request, a test and `shadow run` get 20,000,000 steps, about a second of work, and enough to go through a 1 MB CSV a character at a time. A job gets 100,000,000. A call of a builtin is one step, and more when it has much to go through: `List.contains` takes a step or two on a list of ten numbers, and about 1,250 on one of 10,000. Lists, Maps and Sets share what they have in common with the ones they were made from, so adding an item takes a few steps however many there are. `==`, `Json.parse`, `Html.render` and the rest pay for the size of their data in the same way, so a step stands for a similar amount of work wherever it is spent. The price depends on the values alone, so a run takes the same steps on every machine. A jet charges fuel in proportion to its work too, but less than evaluating the definition step by step, so a loop that ran out of fuel in std's own code can finish with the jet. A served request, live view step or job may also hold at most 256 MiB of memory (`shadow serve --request-memory <MiB>`, 0 for no limit): code that comes to hold more stops with a `limit` error. Code may nest 2,000 levels deep, which leaves room for close to 2,000 statements in a row (`shadow explain S0109`), and what one column of a table holds may nest 1,000. To see where a served program spends its time, run `shadow serve` with `SHADOW_PROFILE=<file>`: every two seconds the file gets each function (by hash), builtin and effect with its calls and time, slowest first. Profiling only reads the clock, so the program runs exactly the same steps with it on.
+Evaluation runs on a step budget called *fuel*, so a runaway loop stops with an error instead of hanging the server. A request, a test and `shadow run` get 20,000,000 steps, about a second of work, and enough to go through a 1 MB CSV a character at a time. A job gets 100,000,000. A call of a builtin is one step, and more when it has much to go through: `List.contains` takes a step or two on a list of ten numbers, and about 1,250 on one of 10,000. Lists, Maps and Sets share what they have in common with the ones they were made from, so adding an item takes a few steps however many there are. `==`, `Json.parse`, `Html.render` and the rest pay for the size of their data in the same way, so a step stands for a similar amount of work wherever it is spent. The price depends on the values alone, so a run takes the same steps on every machine. A jet charges fuel in proportion to its work too, but less than evaluating the definition step by step, so a loop that ran out of fuel in std's own code can finish with the jet. A served request, live view step or job may also hold at most 256 MiB of memory (`shadow serve --request-memory <MiB>`, 0 for no limit): code that comes to hold more stops with a `limit` error. Code may nest 2,000 levels deep, which leaves room for close to 2,000 statements in a row (`shadow explain S0109`), and what one column of a table holds may nest 1,000. The types in a definition may not grow far larger than its code (`S0315`). To see where a served program spends its time, run `shadow serve` with `SHADOW_PROFILE=<file>`: every two seconds the file gets each function (by hash), builtin and effect with its calls and time, slowest first. Profiling only reads the clock, so the program runs exactly the same steps with it on.
 
 A pure function that takes nothing, like a page's fixed markup (`fn landing(): Html { <div>...</div> }`), is computed once per server thread and remembered by its hash: it can only ever compute the same value. Each later call still charges the fuel computing it took, so a run finishes, or runs out of fuel, exactly where it would have.
 
@@ -2862,7 +2871,7 @@ pub table visitors: Table<Text, Visitor>
 table counts: Table<Text, Int>
 
 pub fn sign(name: Text): Unit / {Db<visitors>, Db<counts>} {
-  Table.put(visitors, name, Visitor { name: name });
+  Table.put(visitors, name, Visitor { name });
   Table.put(counts, "all", Table.count(visitors))
 }
 pub fn total(): Int / {Db<counts>} { Option.withDefault(Table.get(counts, "all"), 0) }

@@ -1343,7 +1343,8 @@ impl Codebase {
         }
         self.check_met(&before, &ns, &applied, &moved.held).await?;
         self.bring_friends(&before, &mut ns, &applied, &lists).await?;
-        if !remounted && settled(&before, &ns, &applied, &renamed, &came) && !self.moves_impls(&ns, &applied, &came).await? {
+        let quiet = !remounted && settled(&before, &ns, &applied, &renamed, &came) && !self.moves_impls(&ns, &applied, &came).await?;
+        if quiet && !came.calls.keys().filter_map(|n| ns.get(n)).any(|h| self.points_at_others(h)) {
             return Ok((ns, vec![]));
         }
         let Edited { ns, mut todos, stranded, .. } = self.derive_callers(&ns, Arrived { before: &before, renamed, came }).await?;

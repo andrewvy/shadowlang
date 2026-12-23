@@ -4,6 +4,7 @@
 
 use crate::atomic::Transaction;
 use crate::eval::{Defs, Error, check_data, rt_error};
+use crate::rules::check_rules;
 use crate::value::*;
 use shadow_core::ast::{Def, TableDef, Type};
 use shadow_core::hash::{hash_of, sha256_hex, short_hash};
@@ -262,6 +263,8 @@ type Rows = HashMap<String, Arc<Vec<(Value, Value)>>>;
 pub struct MemTables {
     defs: Arc<dyn Defs>,
     rows: Mutex<Rows>,
+    /// The tables whose rules can be kept, by hash.
+    checked: Mutex<HashSet<String>>,
 }
 
 /// A transaction on tables in memory. Only one run uses them, so nothing gets in its way.
@@ -302,7 +305,7 @@ impl Drop for MemTransaction {
 
 impl MemTables {
     pub fn new(defs: Arc<dyn Defs>) -> MemTables {
-        MemTables { defs, rows: Mutex::new(HashMap::new()) }
+        MemTables { defs, rows: Mutex::default(), checked: Mutex::default() }
     }
 
     pub fn begin(self: Arc<Self>) -> Box<dyn Transaction> {
@@ -314,6 +317,10 @@ impl MemTables {
         let Value::Fn(f) = t else { return Err(rt_error("runtime", "expected a table")) };
         let d = self.defs.get(&f.h)?;
         let Def::Table(td) = &*d else { return Err(rt_error("runtime", format!("{} is not a table", short_hash(&f.h)))) };
+        if !td.rules.is_empty() && !self.checked.lock().unwrap().contains(&f.h) {
+            check_rules(&self.defs, &f.h)?;
+            self.checked.lock().unwrap().insert(f.h.clone());
+        }
         Ok(td.clone())
     }
 

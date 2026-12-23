@@ -18,4 +18,5 @@ mod platform;
 mod requests;
 mod rules;
 mod secrets;
+mod tables;
 mod waiting;

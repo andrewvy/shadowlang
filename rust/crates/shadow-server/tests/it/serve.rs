@@ -22,6 +22,9 @@ fn mask(s: &str) -> String {
     // Intentional change since the corpus: the live script runs the passkey ceremony
     // (live-passkey) and honours live-done, so pages inline a different script.
     let s = Regex::new(r"(?s)<script>.*?</script>").unwrap().replace_all(&s, "<script>live.js</script>").to_string();
+    // Intentional change since the corpus: the styles a page starts with keep checkboxes beside
+    // their words and buttons off the field before them.
+    let s = Regex::new(r"(?s)<style>.*?</style>").unwrap().replace_all(&s, "<style>base.css</style>").to_string();
     // Intentional change since the corpus: pages carry speculation rules (`live-prefetch`).
     s.replace(&format!("<script type=\"speculationrules\">{}</script>", shadow_runtime::html::PREFETCH_RULES), "")
 }

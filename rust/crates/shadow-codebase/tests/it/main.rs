@@ -28,8 +28,10 @@ mod packed;
 mod partial;
 mod reaching;
 mod reread;
+mod rules;
 mod shelf;
 mod signals;
+mod type_size;
 mod unnamed;
 
 /// A clock on which every edit is made later than those before it. By the real one, changes made in

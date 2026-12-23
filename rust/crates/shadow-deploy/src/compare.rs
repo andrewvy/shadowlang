@@ -14,7 +14,7 @@ use crate::lineage::{self, Branch, Step};
 use crate::records::DataUse;
 use futures::future::join_all;
 use serde::{Serialize, Serializer};
-use serde_json::{Value, json};
+use serde_json::json;
 use shadow_codebase::{Change, Codebase, Kind, Move, Naming, NsMap, PatchObj, PatchOp, Tests};
 use shadow_core::ast::{Def, LibDef};
 use shadow_core::hash_of;
@@ -110,6 +110,12 @@ impl Wrote {
         }
     }
 
+    /// The same for one that is taken back.
+    pub fn undone(mut self) -> Wrote {
+        self.renames = self.renames.into_iter().rev().map(|(from, to)| (to, from)).collect();
+        self
+    }
+
     /// A patch: the changes it brought in, when it merged some, else its own ops. What it only
     /// moved to follow them is left out.
     pub async fn patch(cb: &Codebase, id: &str, p: &PatchObj) -> Wrote {
@@ -194,7 +200,7 @@ impl History {
 
     /// The newest patch that made each of these versions, on `main` before the other branches, and
     /// how many were looked at up to it. One that no patch within reach made is left out.
-    pub async fn made(&mut self, cb: &Codebase, versions: impl IntoIterator<Item = String>) -> HashMap<String, (usize, Arc<PatchObj>)> {
+    pub async fn made(&mut self, cb: &Codebase, versions: impl IntoIterator<Item = String>) -> HashMap<String, (usize, Step)> {
         let mut wanted: HashSet<String> = versions.into_iter().collect();
         let mut made = HashMap::new();
         let mut seen: HashSet<String> = HashSet::new();
@@ -214,7 +220,7 @@ impl History {
                     let Some(p) = self.patch(cb, &h).await else { break };
                     at = p.parent.clone();
                     if let Some(ns) = wanted.take(&p.result) {
-                        made.insert(ns, (seen.len(), p));
+                        made.insert(ns, (seen.len(), (h, p)));
                     }
                 }
             }
@@ -260,14 +266,9 @@ impl History {
         None
     }
 
-    /// What the changes between two versions say, newest first. Where no branch has both: what
-    /// made the later one, alone.
-    pub async fn said(&mut self, cb: &Codebase, from: Option<&str>, to: &str) -> Vec<Value> {
-        let brought = match self.between(cb, from, to).await {
-            Some(b) => b,
-            None => self.between(cb, None, to).await.and_then(|mut b| b.pop()).into_iter().collect(),
-        };
-        brought.iter().rev().map(|(_, p)| json!({ "author": p.author, "intent": p.intent, "time": p.time })).collect()
+    /// The newest patch that made a version, found as in `made`.
+    pub async fn newest(&mut self, cb: &Codebase, version: &str) -> Option<Step> {
+        self.made(cb, [version.to_string()]).await.remove(version).map(|(_, step)| step)
     }
 }
 
@@ -468,7 +469,10 @@ impl Comparison {
                 None => seen_of(b.is_some().then_some(old.as_str()), is_now),
             };
             let tested_by = a.as_ref().filter(|_| kind != "test").and_then(|h| reaching.get(h)).cloned().unwrap_or_default();
-            let by = self.by.get(&name).cloned().unwrap_or_default();
+            // What was written under the name it had, too.
+            let wrote = |n: &str| self.by.get(n).into_iter().flatten().cloned();
+            let mut by: Vec<String> = from.iter().flat_map(|old| wrote(old)).collect();
+            by.extend(wrote(&name).filter(|id| !by.contains(id)).collect::<Vec<_>>());
             let [data_was, data] = data.remove(&name).unwrap_or_default();
             out.push(NameChange {
                 renamed_from: from,

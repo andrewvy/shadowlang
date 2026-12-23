@@ -97,6 +97,92 @@ async fn partial_edits_match_whole_namespace_edits() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The rules of a table are code, and name other tables by the names they were made with.
+#[tokio::test]
+async fn partial_edits_of_rules_match_whole_ones() {
+    let dir = std::env::temp_dir().join(format!("shadow-nsindex-rules-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let full = Side::new(None).await;
+    let partial = Side::new(Some(dir.clone())).await;
+    let change = |deletes: &[&str], renames: &[(&str, &str)]| EditRequest {
+        source: None,
+        deletes: deletes.iter().map(|n| n.to_string()).collect(),
+        renames: renames.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(),
+        ..source("")
+    };
+    let steps = [
+        source(
+            "fn plan(name: Text, path: List<Text>): Json { Json.from([[name], path]) }\n\
+             fn unique<k, r, a: Eq>(f: Field<r, a>): TableRule<k, r> { TableRule { plan: plan(\"unique\", Field.path(f)), tables: [] } }\n\
+             fn points<k, r, l, o, e>(f: Field<r, l>, t: Table<l, o, {e}>): TableRule<k, r> { TableRule { plan: plan(\"references\", Field.path(f)), tables: [Table.ref(t)] } }\n\
+             type Customer = { name: Text }\n\
+             type Invoice = { number: Text, customer: Int }\n\
+             table customers: Table<Int, Customer>\n\
+             #[unique(.number), points(.customer, customers)]\n\
+             table invoices: Table<Int, Invoice>\n\
+             fn invoiceCount(): Int / {Db<invoices>} { Table.count(invoices) }\n\
+             fn customerCount(): Int / {Db<customers>} { Table.count(customers) }\n\
+             fn other(): Int { 1 }\n",
+        ),
+        // Nothing moves, then only what has nothing to do with it.
+        source("#[unique(.number), points(.customer, customers)]\ntable invoices: Table<Int, Invoice>\n"),
+        source("fn other(): Int { 2 }\n"),
+        // A function that the rules call, through another: the table moves, and what uses it.
+        source("fn plan(name: Text, path: List<Text>): Json { Json.from([path, [name]]) }\n"),
+        // That, and code that uses the table.
+        source(
+            "fn plan(name: Text, path: List<Text>): Json { Json.from([[name], path, [name]]) }\n\
+             fn invoiceCount(): Int / {Db<invoices>} { Table.count(invoices) + 1 }\n",
+        ),
+        // A table that is pointed at: its own users move, the table that points at it stays.
+        source("type Customer = { name: Text, city: Option<Text> }\n"),
+        change(&[], &[("customers", "people")]),
+        source("fn invoiceRows(): List<Invoice> / {Db<invoices>} { Table.rows(invoices) }\n"),
+        change(&[], &[("unique", "once"), ("Invoice", "Bill")]),
+        // Its keys can't change, and it can't go.
+        source("table people: Table<Text, Customer>\n"),
+        change(&["people"], &[]),
+        change(&["plan"], &[]),
+        // A rule that no longer fits stays behind as a to-do.
+        source("fn once<k, r>(f: Field<r, Int>): TableRule<k, r> { TableRule { plan: plan(\"unique\", Field.path(f)), tables: [] } }\n"),
+        source("table invoices: Table<Int, Bill>\n"),
+        change(&["people", "customerCount"], &[]),
+    ];
+    let mut same = vec![];
+    for (i, req) in steps.iter().enumerate() {
+        let (a, b) = (full.edit(req).await, partial.edit(req).await);
+        assert_eq!(a, b, "step {i} differs");
+        same.push(match a {
+            Ok((ops, todos, _)) => format!("{} moved, {} to do", ops.len(), todos.len()),
+            Err(e) => e.lines().next().unwrap_or_default().to_string(),
+        });
+    }
+    let refused = "cannot delete: still referenced";
+    let of = |s: &str| s.split_once(". Replace").map_or(s, |(s, _)| s).to_string();
+    let same: Vec<String> = same.iter().map(|s| of(s)).collect();
+    assert_eq!(
+        same,
+        [
+            "10 moved, 0 to do",
+            "0 moved, 0 to do",
+            "1 moved, 0 to do",
+            "5 moved, 0 to do",
+            "5 moved, 0 to do",
+            "3 moved, 0 to do",
+            "1 moved, 0 to do",
+            "1 moved, 0 to do",
+            "2 moved, 0 to do",
+            "a rule of the table `invoices` names `people`, and does not fit its new type (line 1, col 1)",
+            &format!("{refused} (customerCount uses `people`; invoices uses `people`)"),
+            &format!("{refused} (once uses `plan`; points uses `plan`)"),
+            "1 moved, 1 to do",
+            "3 moved, 0 to do",
+            "2 moved, 0 to do",
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Where data has a label, the check follows the code: also into the impls that the checker picked
 /// for what a definition calls. No name in the edit says that it needs those.
 #[tokio::test]
