@@ -243,7 +243,9 @@ fn go<a, e>(c: Chain<a, {e}>, t: Table<Text, a, {e}>, u: Table<Text, a>, s: Setu
     }
     let ns = cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap();
     let printed = cb.view(&ns, "go").await.unwrap();
-    assert!(printed.contains("t: Table<Text, a, {e}>, u: Table<Text, a>, s: Setup<{}>"), "{printed}");
+    for param in ["t: Table<Text, a, {e}>,", "u: Table<Text, a>,", "s: Setup<{}>,"] {
+        assert!(printed.lines().any(|line| line.trim() == param), "{param} in\n{printed}");
+    }
     // `{Db}` is what a table has when nothing is written.
     let long = printed.replace("u: Table<Text, a>", "u: Table<Text, a, {Db}>");
     assert_eq!(edit(&mut cb, &long).await, Ok(true));
