@@ -770,7 +770,7 @@ table notes: Table<Text, Note>
 fn keep(k: Text): Unit / {Db<notes>} { Table.put(notes, k, Note { text: "" }) }
 fn go(u: User): Unit / {Db<notes>} { keep(u.email); keep(u.pin) }
 
-=== secret in the key-value store: S0347 | `Db.put` would keep secret data without its label | seal it with `Seal.seal`
+=== secret in the key-value store: S0347 | `Db.put` would keep secret data without its label | or seal it and say so: `asPublic(Seal.seal(..)
 fn go(u: User): Unit / {Db} { Db.put("a", u.pin) }
 
 === secret in an object: S0347 | `Objects.putIfAbsent` would keep secret data without its label
@@ -870,6 +870,60 @@ fn go(u: User): Text / {Secrets} {
 === secret that is compared, in a handler of whatever it is given: S0340 | secret data reaches `note`
 fn go<a, e>(f: fn() -> a / {Secrets, e}): a / {Secrets, Log, e} { handle f() with Secrets { matches(s, given) => { note(given); resume(true) } } }
 
+=== a handler that keeps what it found out about a sealed secret: S0341
+fn go(u: User): Bool / {Seal} {
+  handle { let _ = Seal.seal("pin", Secret.wrap(u.pin)); false } with Seal(last = false) { seal(_c, s) => resume("", Secret.equals(s, "1")), return(_) => last }
+}
+
+=== a handler that keeps what it found out about a key: S0341
+fn go(u: User): Bool / {Secrets} {
+  handle { let _ = Secrets.matches(Secret.wrap(u.pin), "a"); false } with Secrets(last = false) { matches(key, _given) => resume(false, Secret.equals(key, "1")), return(_) => last }
+}
+
+=== a handler of the environment that resumes because of a secret: S0348 | a secret decides whether a handler resumes | as in `resume(if .. { .. } else { .. })`
+fn go(u: User): Unit / {Secrets, Log} {
+  handle { let _ = Secrets.matches(Secrets.get("pin"), u.pin); Log.info("went on") } with Secrets { matches(_key, given) => if given == "1" { () } else { resume(false) } }
+}
+
+=== a handler of the environment that counts because of a secret: S0348 | a secret decides whether a handler resumes
+fn go(u: User): Int @Secret / {Seal} {
+  handle { let _ = Seal.open("pin", u.pin); 0 } with Seal(n = 0) { open(_c, given) => if given == "1" { resume(Err(""), n + 1) } else { resume(Err(""), n) }, return(_) => n }
+}
+
+=== secret matched with one of the environment: S0341 | `right` returns secret data, but its result is unlabelled | asPublic
+fn right(u: User): Bool / {Secrets} { Secrets.matches(Secrets.get("pin"), u.pin) }
+
+=== wrapped secret compared with a text: S0341
+fn right(u: User, given: Text): Bool { Secret.equals(Secret.wrap(u.pin), given) }
+
+=== wrapped text compared with a secret: S0341
+fn right(u: User, given: Text): Bool { Secret.equals(Secret.wrap(given), u.pin) }
+
+=== a log because of a wrapped secret: S0348 | a secret decides whether `Log.info` is called
+fn go(u: User, given: Text): Unit / {Log} { if Secret.equals(Secret.wrap(u.pin), given) { Log.info("in") } else { () } }
+
+=== sealed secret given back: S0341
+fn go(u: User): Text / {Seal} { Seal.seal("pin", Secret.wrap(u.pin)) }
+
+=== sealed secret in a row without a label: S0347 | `Note.sealed` has no label that says so
+type Note = { sealed: Text }
+table notes: Table<Text, Note>
+fn go(u: User): Unit / {Db<notes>, Seal} { Table.put(notes, "a", Note { sealed: Seal.seal("pin", Secret.wrap(u.pin)) }) }
+
+=== sealed secret that is opened again: S0341
+fn go(u: User, given: Text): Bool / {Seal} { match Seal.open("pin", Seal.seal("pin", Secret.wrap(u.pin))) { Ok(pin) => Secret.equals(pin, given), Err(_) => false } }
+
+=== row with a secret swapped: S0341 | `go` returns secret data, but its result is unlabelled
+type Row = { n: Int, pin: Text @Secret }
+table rows: Table<Text, Row>
+fn go(was: Row, now: Row): Bool / {Db<rows>} { Table.swap(rows, "a", Some(was), Some(now)) }
+
+=== row with a secret swapped by another: S0341 | `go` returns secret data, but its result is unlabelled
+type Row = { n: Int, pin: Text @Secret }
+table rows: Table<Text, Row>
+fn swapped<k, r>(t: Table<k, r>, key: k, was: r, now: r): Bool / {Db} { Table.swap(t, key, Some(was), Some(now)) }
+fn go(was: Row, now: Row): Bool / {Db} { swapped(rows, "a", was, now) }
+
 === a question about a secret: S0341 | `right` returns secret data, but its result is unlabelled | asPublic
 fn right(u: User, given: Text): Bool { u.pin == given }
 
@@ -891,6 +945,22 @@ fn go(u: User): Unit / {Log} { Log.info(match u.pin { "1" => "one", _ => "other"
 
 === a log because of a secret: S0348 | a secret decides whether `Log.info` is called | this is secret, and decides it
 fn go(u: User): Unit / {Log} { if u.pin == "1" { Log.info("one") } else { () } }
+
+=== a log on the right of a secret: S0348 | a secret decides whether `Log.info` is called | this is secret, and decides it
+fn go(u: User): Bool @Secret / {Log} { u.pin == "1" && { Log.info("one"); true } }
+
+=== a log on the right of a parameter: S0348 | secret data passed to `may`, which decides by its parameter 1 what it does
+fn may(ok: Bool): Bool / {Log} { ok || { Log.info("no"); false } }
+fn go(u: User): Bool @Secret / {Log} { may(u.pin == "1") }
+
+=== an early return because of a secret: S0341 | `?` returns early here
+fn go(u: User, n: Option<Int>): Option<Int> { let _ = if u.pin == "1" { n? } else { 1 }; Some(1) }
+
+=== a log after an early return because of a secret: S0348
+fn go(u: User, n: Option<Int>): Option<Int> @Secret / {Log} { let _ = if u.pin == "1" { n? } else { 1 }; Log.info("went on"); Some(1) }
+
+=== an early return on the right of a secret: S0341
+fn go(u: User, n: Option<Int>): Option<Int> { let _ = u.pin == "1" && n? > 1; Some(1) }
 
 === a row because of a secret: S0348 | `Table.put`
 table seen: Table<Text, Int>
