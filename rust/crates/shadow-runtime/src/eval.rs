@@ -1238,6 +1238,9 @@ impl Runtime {
             self.link(d);
             return Ok(Value::text(format!("/_shadow/d/{}", d.hex())));
         }
+        if name == "Island.of" {
+            return crate::island::of(self, &args);
+        }
         if name.starts_with("Task.") {
             return self.task(name, args);
         }
@@ -1658,8 +1661,12 @@ impl Runtime {
             making.push(d.key.clone());
         }
         let fuel = self.fuel.replace(DERIVE_FUEL);
-        let work = Value::Fn(Arc::new(FnVal { h: d.work.clone(), dicts: None }));
-        let out = self.apply(&work, vec![d.input.clone()]);
+        let out = if d.work == crate::island::WORK {
+            self.island_script(&d.input)
+        } else {
+            let work = Value::Fn(Arc::new(FnVal { h: d.work.clone(), dicts: None }));
+            self.apply(&work, vec![d.input.clone()])
+        };
         self.fuel.set(fuel);
         self.deriving.borrow_mut().pop();
         let out = out?;
@@ -1668,6 +1675,14 @@ impl Runtime {
             return fail("runtime", format!("recipe {}: its output must be plain data ({e})", d.key));
         }
         Ok(self.handler.perform("Derive.keep", &[key, out])?)
+    }
+
+    /// The script of an island (island.rs), kept as a file.
+    fn island_script(&self, input: &Value) -> R<Value> {
+        let js = crate::island::script(&*self.defs, input)?;
+        let meta = shadow_core::asset::sniff("island.js", js.as_bytes()).map_err(|e| Ctl::Err(rt_error("runtime", e)))?;
+        self.handler.perform("Derive.write", &[Value::Bytes(Arc::new(js.into_bytes())), Value::text(&meta.media)])?;
+        Ok(Value::Asset(Arc::new(AssetVal { h: crate::island::ASSET.into(), meta })))
     }
 
     /// `Stream.write`, `Stream.writeBytes` and `Stream.event`: the next part of a streamed answer,

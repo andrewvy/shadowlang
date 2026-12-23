@@ -36,6 +36,7 @@ pub fn blocked_tag(tag: &str) -> Option<&'static str> {
         "animate" | "set" => "SVG animation can rewrite links into scripts",
         "handler" | "listener" => "SVG handlers run script",
         "foreignobject" => "it can hold HTML outside these checks",
+        crate::island::TAG => "only Island.of makes one",
         _ => return None,
     })
 }
@@ -377,14 +378,14 @@ fn page_start(title: &str) -> String {
 }
 
 /// The policy every HTML response carries: no script but the live script (and the page's
-/// speculation rules), no plugins, no <base>, no framing, forms post only here. Styles may be inline.
+/// speculation rules) and what that one loads (`strict-dynamic`), which is islands' scripts; no plugins, no <base>, no framing, forms post only here. Styles may be inline.
 pub fn csp() -> &'static str {
     static CSP: OnceLock<String> = OnceLock::new();
     CSP.get_or_init(|| {
         let sha = |s: &str| base64::engine::general_purpose::STANDARD.encode(Sha256::digest(s.as_bytes()));
         [
             "default-src 'self'".to_string(),
-            format!("script-src 'sha256-{}' 'sha256-{}'", sha(LIVE_JS), sha(PREFETCH_RULES)),
+            format!("script-src 'sha256-{}' 'sha256-{}' 'strict-dynamic'", sha(LIVE_JS), sha(PREFETCH_RULES)),
             "style-src 'self' 'unsafe-inline'".into(),
             "img-src 'self' data: https:".into(),
             "object-src 'none'".into(),

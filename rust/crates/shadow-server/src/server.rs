@@ -1349,9 +1349,9 @@ fn first_asset(v: &Value) -> Option<Arc<shadow_runtime::value::AssetVal>> {
 }
 
 impl State {
-    /// `GET /_shadow/d/<key>`: a recipe's output, served for good once it is made. Before then the
+    /// `GET /_shadow/d/<key>`, or `/_shadow/i/<key>` for an island's script: a recipe's output, served for good once it is made. Before then the
     /// page gets the source image for a minute while the output is made, so no request waits.
-    async fn derived(self: &Arc<Self>, hex: &str, rec: &Arc<EnvRecord>, head: bool) -> Result<Outcome, String> {
+    async fn derived(self: &Arc<Self>, hex: &str, script: bool, rec: &Arc<EnvRecord>, head: bool) -> Result<Outcome, String> {
         let env = self.env.clone();
         let not_found = || plain(404, "no such recipe\n", vec![h("x-shadow-env", env.as_str())]);
         let read = |o: Option<shadow_core::StoredObject>| o.and_then(|o| nested::from_str::<serde_json::Value>(&o.body).ok());
@@ -1362,6 +1362,9 @@ impl State {
         };
         if let Some(j) = made {
             let Ok(Value::Asset(a)) = shadow_runtime::value::from_json(&j) else { return Ok(not_found()) };
+            if script != (a.h == shadow_runtime::island::ASSET) {
+                return Ok(not_found());
+            }
             let sha = a.meta.sha256.clone();
             let declared = self.defs.declares_asset(&sha);
             let ext = shadow_core::asset::ext_for(&a.meta.media);
@@ -1376,7 +1379,7 @@ impl State {
         let Some(j) = read(self.store.get(&crate::handler::recipe_key(&env, hex)).await.map_err(|e| e.to_string())?) else { return Ok(not_found()) };
         let input = shadow_runtime::value::from_json(&j["input"])?;
         let d = shadow_runtime::value::DerivedVal::new(j["work"].as_str().unwrap_or_default().to_string(), input)?;
-        if d.hex() != hex {
+        if d.hex() != hex || script != (d.work == shadow_runtime::island::WORK) {
             return Ok(not_found());
         }
         let fallback = first_asset(&d.input);
@@ -1465,9 +1468,9 @@ impl State {
             });
         }
         if (method == "GET" || method == "HEAD")
-            && let Some(hex) = crate::assets::parse_derived(&path)
+            && let Some((hex, script)) = crate::assets::parse_derived(&path)
         {
-            return self.derived(hex, &held.rec, method == "HEAD").await;
+            return self.derived(hex, script, &held.rec, method == "HEAD").await;
         }
         let uri = format!("{path}{query}");
         if let Some(o) = preflight(&held.rec, &method, &path, &req.headers, vec![h("x-shadow-env", env.clone())]) {

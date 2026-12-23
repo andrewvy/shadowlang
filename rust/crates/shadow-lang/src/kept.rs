@@ -18,6 +18,8 @@ pub enum Kept {
     Recipe,
     /// With a job, a workflow or a signal, or as what a workflow gave.
     Message,
+    /// On a page, for an island (`Island.of`).
+    Browser,
 }
 
 impl Kept {
@@ -27,6 +29,7 @@ impl Kept {
             Kept::Row => built_in == "Bytes",
             Kept::Recipe => matches!(built_in, "Bytes" | "Asset" | "Derived"),
             // Not markup: the events in it can hold functions.
+            Kept::Browser => false,
             Kept::Message => matches!(built_in, "Bytes" | "Asset" | "Derived" | "Table" | "TableRef" | "Field"),
         }
     }

@@ -74,6 +74,7 @@ const Page_all = (n, k) => [...at(n, k, /^(children|childNodes|elements|options)
 const Page_active = () => doc.activeElement;
 const Page_same = (a, b) => a === b;
 const Page_holds = (a, b) => a.contains(b);
+const Page_path = (root, n) => { const out = []; for (; n && n !== root; n = n.parentNode) out.unshift([].indexOf.call(n.parentNode?.childNodes ?? [], n)); return n ? out : []; };
 const Page_attr = (n, k) => orNone(n.getAttribute?.(k));
 const Page_attrs = n => [...n.attributes].map(x => ({ name: x.name, value: plain(x.value) }));
 const Page_text = (n, k) => plain(at(n, k, /^(nodeName|textContent|data|value|defaultValue|type|name|href|target|action|formAction|enctype)$/));
@@ -85,11 +86,25 @@ const fields = l => l.map(([name, value]) => ({ name: plain(name), value: plain(
 const Page_fields = (f, by) => fields([...new FormData(f, by)].filter(x => typeof x[1] === 'string'));
 const Page_files = (f, by) => fields([...new FormData(f, by)].map(([k, v]) => [k, v.name ?? v]));
 const Page_set = quiet((n, k, v) => n.setAttribute(k, v));
+const cases = new Map();
+const cased = (n, k) => { if (/xhtml$/.test(n.namespaceURI)) return k; if (!cases.has(k)) cases.set(k, inner('<svg ' + k + '>').attributes[0].name); return cases.get(k); };
+const Page_put = quiet((n, k, v) => n.setAttribute(cased(n, k), v));
+const Page_drop = (n, k) => n.removeAttribute(cased(n, k));
+const Page_refuse = why => { throw Error(why); };
 const Page_unset = (n, k) => n.removeAttribute(k);
-const Page_setText = quiet((n, k, v) => { at(n, k, /^(textContent|data|value|defaultValue)$/); n[k] = v; });
+// The caret stays as far from the end as it was.
+const Page_setText = quiet((n, k, v) => {
+  at(n, k, /^(textContent|data|value|defaultValue)$/);
+  const after = k === 'value' && n === doc.activeElement && n.selectionEnd != null ? n.value.length - n.selectionEnd : null;
+  n[k] = v;
+  if (after != null) { const to = Math.max(0, n.value.length - after); n.setSelectionRange(to, to); }
+});
 const Page_setFlag = (n, k, v) => { at(n, k, /^(hidden|disabled|checked|defaultChecked|selected|defaultSelected)$/); n[k] = v; };
 const Page_scrollBy = (n, px) => { n.scrollTop += px; };
 const Page_make = t => doc.createElement(t);
+// Drawings and formulas have elements of their own, whose names and attributes the browser knows best: `viewbox` is `viewBox`.
+const inner = p => { const t = doc.createElement('template'); t.innerHTML = p; return t.content.firstChild; };
+const Page_makeIn = (p, t) => { const of = /[^/]*$/.exec(p.namespaceURI)[0]; return (t === 'svg' || t === 'math' ? inner('<' + t + '>') : of === 'svg' ? inner('<svg><' + t + '>').firstChild : of === 'MathML' ? inner('<math><' + t + '>').firstChild : 0) || doc.createElement(t); };
 const Page_words = t => doc.createTextNode(t);
 const Page_mark = () => doc.createComment('');
 const Page_insert = quiet((p, n, before) => p.insertBefore(n, before));
@@ -102,6 +117,12 @@ const Page_act = (n, what) => { if (/^(click|requestSubmit)$/.test(what)) after.
 const notes = new WeakMap();
 const Page_kept = (n, k) => notes.get(n)?.[k] ?? 0;
 const Page_keep = (n, k, v) => { notes.set(n, { ...notes.get(n), [k]: v }); };
+// The one place that adds a script: the page's policy lets this script do so, and its address is one that only islands have.
+const Page_island = (code, of) => later((done, id) => {
+  jobs.set(id, () => { });
+  if (!/^\/_shadow\/i\/[0-9a-f]{64}$/.test(code)) throw Error(code);
+  const s = doc.createElement('script'); s.src = code; s.of = of; s.onload = () => { s.remove(); done({ held: ['ok'] }); }; s.onerror = () => { s.remove(); done({}); }; doc.head.append(s);
+});
 let eye = 0;
 const Page_eye = (n, on) => { eye ||= new IntersectionObserver(es => es.forEach(x => { if (x.isIntersecting) send('seen', { target: x.target }); }), { rootMargin: '1000px 0px' }); on ? eye.observe(n) : eye.unobserve(n); };
 
@@ -129,14 +150,3 @@ const passkey = async (kind, options) => {
 };
 const Page_passkeys = () => !!(window.PublicKeyCredential && navigator.credentials);
 const Page_passkey = (kind, o) => later((done, id) => { jobs.set(id, () => { }); passkey(kind, o).then(x => done({ detail: JSON.stringify(x) }), x => done({ key: plain(x?.name) })); });
-
-// ---------- the start ----------
-const begin = (first, next) => {
-  model = first(); update = next;
-  for (const name of ['click', 'reset', 'keydown', 'input', 'change', 'submit']) doc.addEventListener(name, e => heard(name, e));
-  doc.addEventListener('visibilitychange', () => { if (!doc.hidden) send('shown'); });
-  addEventListener('focus', () => send('back')); addEventListener('scroll', () => send('scroll'), { passive: true }); addEventListener('popstate', e => heard('popstate', e));
-  const start = () => send('begin');
-  if (doc.readyState === 'loading') doc.addEventListener('DOMContentLoaded', start); else start();
-  new MutationObserver(() => send('changed')).observe(doc.documentElement, { childList: true, subtree: true });
-};

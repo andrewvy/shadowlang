@@ -551,3 +551,9 @@ fn check(pin: Text @Secret): Unit { () }
 fn mailed(p: Per): Unit { () }
 fn all(us: List<User>): Unit { () }
 fn go(u: User): Unit / {Jobs} { Jobs.enqueue(check, u.pin); Jobs.enqueueAt(1, mailed, Per { id: u.id, email: u.email }); Jobs.enqueue(all, [u]) }
+
+=== an island that starts with what anyone may see
+fn start(t: Text): Text { t }
+fn turn(m: Text, t: Text): Text { t }
+fn draw(m: Text): Html<Text> { <p>{m}</p> }
+fn page(u: User): Response { Response.html(200, Island.of(start, turn, draw, u.name)) }

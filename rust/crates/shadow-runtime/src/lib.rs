@@ -19,6 +19,7 @@ pub mod handlers;
 pub mod html;
 pub mod http;
 pub mod images;
+pub mod island;
 pub mod items;
 pub mod jets;
 pub mod memory;

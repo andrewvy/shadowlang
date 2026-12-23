@@ -36,6 +36,8 @@ fn mask_csp(v: &mut Value) {
         let hash = r"'sha256-[A-Za-z0-9+/=]+'";
         let once = Regex::new(&format!("{hash}( {hash})*")).unwrap().replace_all(c.as_str().unwrap(), "'sha256-live.js'").to_string();
         let masked = Regex::new(r"sha256-[A-Za-z0-9+/=]+").unwrap().replace_all(&once, "sha256-live.js").to_string();
+        // The recordings are older than islands.
+        let masked = masked.replace(" 'strict-dynamic'", "");
         *c = Value::String(masked);
     }
 }

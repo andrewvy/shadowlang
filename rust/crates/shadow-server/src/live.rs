@@ -14,6 +14,7 @@
 use crate::wire::LiveSpec;
 use serde_json::{Value as J, json};
 use shadow_runtime::eval::{Error, check_size, rt_error};
+use shadow_runtime::island::TAG;
 use shadow_runtime::value::{Value, stringify, utf16_len};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -99,6 +100,8 @@ pub const MAX_ELEMENT_DEPTH: usize = 512;
 /// elements nest past [MAX_ELEMENT_DEPTH].
 pub fn layout(n: &Value) -> Option<(Vec<LNode>, HashMap<usize, Bound>)> {
     struct L {
+        /// In an island (`Island.of`): its events are heard in the browser, not here.
+        apart: bool,
         next: usize,
         handlers: HashMap<usize, Bound>,
     }
@@ -147,7 +150,7 @@ pub fn layout(n: &Value) -> Option<(Vec<LNode>, HashMap<usize, Bound>)> {
                             )
                         })
                         .collect();
-                    if let Some(on) = f.get("on").and_then(|o| o.as_list())
+                    if let Some(on) = f.get("on").and_then(|o| o.as_list()).filter(|_| !l.apart)
                         && !on.is_empty()
                     {
                         let ids: Vec<String> = on
@@ -163,9 +166,12 @@ pub fn layout(n: &Value) -> Option<(Vec<LNode>, HashMap<usize, Bound>)> {
                         a.push(("live-on".into(), ids.join(" ")));
                     }
                     let mut kids = Vec::new();
+                    let around = l.apart;
+                    l.apart |= tag == TAG;
                     for c in f.get("c").and_then(|c| c.as_list()).unwrap_or_default() {
                         go(l, c, maps.clone(), &mut kids, depth + 1)?;
                     }
+                    l.apart = around;
                     into.push(LNode::El(tag, a, kids));
                 }
                 _ => {}
@@ -173,7 +179,7 @@ pub fn layout(n: &Value) -> Option<(Vec<LNode>, HashMap<usize, Bound>)> {
         }
         Some(())
     }
-    let mut l = L { next: 0, handlers: HashMap::new() };
+    let mut l = L { apart: false, next: 0, handlers: HashMap::new() };
     let mut nodes = Vec::new();
     go(&mut l, n, Rc::default(), &mut nodes, 0)?;
     Some((nodes, l.handlers))
@@ -235,6 +241,13 @@ fn diff_node(a: &LNode, b: &LNode, path: &[usize], ops: &mut Vec<Op>) {
         (LNode::El(ta, aa, ca), LNode::El(tb, ab, cb)) => {
             if ta != tb || a.key() != b.key() {
                 ops.push(Op::Replace(path.to_vec(), b.clone()));
+                return;
+            }
+            // An island draws itself. One that starts with something else is another one.
+            if ta == TAG {
+                if aa != ab {
+                    ops.push(Op::Replace(path.to_vec(), b.clone()));
+                }
                 return;
             }
             // As a Map: the last of a repeated name wins, in first-seen order.

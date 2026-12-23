@@ -16,22 +16,15 @@ type Moved = { form: Node, home: Node, by: Node }
 type Live = {
   waits: List<Wait<Live>>, onFocus: List<Then<Live>>, onShow: List<Then<Live>>,
   streams: List<Stream>, apps: List<App>, moved: List<Moved>, spying: Bool, visiting: Int,
+  /// All of the page is there.
+  whole: Bool,
 }
 
 // ---------- small helpers ----------
 
-fn each<a>(xs: List<a>, f: fn(a) -> Unit / {Page}): Unit / {Page} { List.fold(xs, (), fn(_u: Unit, x: a) => f(x)) }
-
 fn live.any<a>(xs: List<a>, f: fn(a) -> Bool / {Page}): Bool / {Page} { List.fold(xs, false, fn(yes: Bool, x: a) => yes || f(x)) }
 
 fn noNodes(ns: List<Node>): Bool { List.length(ns) == 0 }
-
-fn has(n: Node, name: Text): Bool / {Page} { Option.isSome(Page.attr(n, name)) }
-
-fn attrOr(n: Node, name: Text, other: Text): Text / {Page} { Option.withDefault(Page.attr(n, name), other) }
-
-/// `t` without `start` at its beginning.
-fn dropStart(t: Text, start: Text): Text { if Text.startsWith(t, start) { Text.substring(t, Text.length(start), Text.length(t)) } else { t } }
 
 /// The names in an attribute, with any white space between them.
 fn split(t: Text): List<Text> { List.filter(Text.split(List.fold(["\n", "\t", "\r"], t, fn(u: Text, c: Text) => std.Text.replace(u, c, " ")), " "), fn(w: Text) => w != "") }
@@ -80,7 +73,7 @@ fn refresh(s: Live, n: Node, then: fn(Live, Bool) -> Live / {Page}): Live / {Pag
   if !Page.flag(n, "isConnected") { then(s, true) } else {
     Page.set(n, "aria-busy", "true");
     ask(s, part(attrOr(n, "live-src", "")), fn(t: Live, a: Incoming) => {
-      if a.ok { Page.html(n, a.html) } else { () };
+      if a.ok { keepIslands(n, fn() => Page.html(n, a.html)) } else { () };
       Page.unset(n, "aria-busy");
       then(spySoon(t), a.arrived)
     })
@@ -215,12 +208,31 @@ fn isNode(a: Option<Node>, b: Node): Bool / {Page} { match a { Some(n) => Page.s
 
 // ---------- one tree becomes another ----------
 
-fn alike(a: Node, b: Node): Bool / {Page} { Page.text(a, "nodeName") == Page.text(b, "nodeName") && attrOr(a, "id", "") == attrOr(b, "id", "") }
+fn alike(a: Node, b: Node): Bool / {Page} { Page.text(a, "nodeName") == Page.text(b, "nodeName") && attrOr(a, "id", "") == attrOr(b, "id", "") && (!isIsland(a) || sameIsland(a, b)) }
+
+/// An island (`Island.of`) keeps its model and draws itself: the page around it can change, but not what is in it. One that
+/// starts with something else is another one.
+fn isIsland(n: Node): Bool / {Page} { Page.text(n, "nodeName") == "LIVE-ISLAND" }
+
+fn sameIsland(a: Node, b: Node): Bool / {Page} { Page.attr(a, "code") == Page.attr(b, "code") && Page.attr(a, "input") == Page.attr(b, "input") }
+
+/// `n` gets other nodes by `change`: the islands that are in there both before and after stay as they are.
+fn keepIslands(n: Node, change: fn() -> Unit / {Page}): Unit / {Page} {
+  let old = Page.find(Some(n), "live-island");
+  change();
+  if noNodes(old) { () } else {
+    let _ = List.fold(Page.find(Some(n), "live-island"), old, fn(left: List<Node>, x: Node) => match std.List.first(List.filter(left, fn(o: Node) => sameIsland(o, x))) {
+      Some(o) => { Page.replace(x, o); List.filter(left, fn(p: Node) => !Page.same(p, o)) },
+      None => left,
+    });
+    ()
+  }
+}
 
 /// `a` becomes what `b` says and stays the same element, so the reader keeps their focus, their scrolling and what they
 /// typed. What they opened stays open.
 fn morph(a: Node, b: Node): Unit / {Page} {
-  if !Page.flag(a, "attributes") { if Page.text(a, "data") != Page.text(b, "data") { Page.setText(a, "data", Page.text(b, "data")) } else { () } } else {
+  if isIsland(a) { () } else if !Page.flag(a, "attributes") { if Page.text(a, "data") != Page.text(b, "data") { Page.setText(a, "data", Page.text(b, "data")) } else { () } } else {
     let field = List.contains(["INPUT", "TEXTAREA", "OPTION"], Page.text(a, "nodeName"));
     let held = field && isActive(a) && typing(a);
     let was = if field { stateOf(a) } else { State { value: "", on: false, picked: false } };
@@ -352,8 +364,6 @@ fn say(f: Node, message: Text): Unit / {Page} {
   Page.setFlag(n, "hidden", message == "");
   Page.setText(n, "textContent", message)
 }
-
-fn alert(name: Text): Node / {Page} { let n = Page.make("p"); Page.set(n, "class", "live-error"); Page.set(n, name, ""); Page.set(n, "role", "alert"); n }
 
 fn textIn(j: Json, key: Text): Option<Text> { match Option.andThen(Json.get(j, key), Json.text) { Some("") => None, t => t } }
 
@@ -800,8 +810,10 @@ fn told(s: Live, a: App, text: Text): Live / {Page} {
   let version = Option.withDefault(int("v"), b.version);
   match Option.withDefault(textIn(m, "t"), "") {
     "full" => {
-      each(Page.all(b.root, "childNodes"), Page.remove);
-      each(Option.withDefault(Option.andThen(Json.get(m, "c"), Json.list), []), fn(c: Json) => Page.insert(b.root, build(b, c), None));
+      keepIslands(b.root, fn() => {
+        each(Page.all(b.root, "childNodes"), Page.remove);
+        each(Option.withDefault(Option.andThen(Json.get(m, "c"), Json.list), []), fn(c: Json) => Page.insert(b.root, build(b, c), None))
+      });
       note(b.root, "");
       setApp(s, App { version, ..b })
     },
@@ -876,15 +888,35 @@ fn scan(s: Live): Live / {Page} {
     let wait = seconds(n);
     if wait == 0 || Page.kept(n, "every") == 1 { v } else { Page.keep(n, "every", 1); every(v, n, wait) }
   });
-  spySoon(u)
+  // While the page still comes in, an island may be there in part.
+  spySoon(if u.whole { islands(u, once("live-island", "island")) } else { u })
+}
+
+/// Starts these islands: one script for all that have the same.
+fn islands(s: Live, all: List<Node>): Live / {Page} {
+  match std.List.first(all) {
+    None => s,
+    Some(n) => {
+      let code = attrOr(n, "code", "");
+      let same = fn(x: Node) => attrOr(x, "code", "") == code;
+      islands(island(s, code, List.filter(all, same), 1000), List.filter(all, fn(x: Node) => !same(x)))
+    },
+  }
+}
+
+/// A server may still have to make the script: it is asked again, less and less often.
+fn island(s: Live, code: Text, of: List<Node>, ms: Int): Live / {Page} {
+  wait(s, Page.island(code, of), fn(t: Live, e: Event) => if Page.held(e, "ok") { t } else {
+    after(t, ms, fn(u: Live) => { let there = List.filter(of, fn(n: Node) => Page.flag(n, "isConnected")); if noNodes(there) { u } else { island(u, code, there, std.Int.min(ms * 2, 60000)) } })
+  })
 }
 
 /// What the script knows before anything happened.
-fn live.start(): Live { Live { waits: [], onFocus: [], onShow: [], streams: [], apps: [], moved: [], spying: false, visiting: 0 } }
+fn live.start(): Live { Live { waits: [], onFocus: [], onShow: [], streams: [], apps: [], moved: [], spying: false, visiting: 0, whole: false } }
 
 /// The page is there.
 fn begin(start: Live): Live / {Page} {
-  let s = scan(start);
+  let s = scan(Live { whole: true, ..start });
   let t = List.fold(once("[live-app]", "app"), s, fn(u: Live, root: Node) => {
     each(appEvents(), fn(name: Text) => Page.listen(root, name));
     Live { apps: List.append(u.apps, App { root, socket: dial(), version: 0, delay: 500, sent: 0, seen: 0 }), ..u }

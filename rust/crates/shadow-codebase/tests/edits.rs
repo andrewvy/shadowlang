@@ -249,6 +249,7 @@ fn without_rust_builtins(v: Value) -> Value {
         "Derived",
         "Derived.of",
         "Derived.key",
+        "Island.of",
         "Derived.url",
         "Derive.get",
         "Asset.text",

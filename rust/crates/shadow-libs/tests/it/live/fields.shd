@@ -1,0 +1,60 @@
+// An island with every kind of field. `tests/js/fields.cjs` types, clicks and moves in it as a reader does.
+
+type Msg = Upper(Text) | Wait(Text) | Area(Text) | Pick(Text) | Tick(Text) | Radio(Text) | Key(Text) | Focus | Blur | Row(Int) | Turn | Swap | Less | Say(Text) | Clear | Break | Choose(Int) | Rename(Int)
+/// Cards that stay the same from one view to the next, unless they are renamed.
+type Card = { id: Int, name: Text, tags: List<Tag> }
+type Tag = { label: Text }
+type Model = { said: List<Text>, upper: Text, area: Text, pick: Text, ticked: Bool, radio: Text, rows: List<Int>, cards: List<Card>, chosen: Int }
+
+fn f.init(rows: List<Int>): Model { Model { said: [], upper: "", area: "first", pick: "b", ticked: false, radio: "y", rows, cards: List.map(List.range(1, 4), fn(id: Int) => Card { id, name: "c${id}", tags: [Tag { label: "a" }, Tag { label: "b" }] }), chosen: 1 } }
+
+fn say(m: Model, t: Text): Model { Model { said: List.append(m.said, t), ..m } }
+
+fn f.update(m: Model, msg: Msg): Model {
+  match msg {
+    Upper(t) => Model { upper: Text.upper(std.Text.replace(t, "x", "")), ..m },
+    Wait(t) => say(m, "waited " ++ t),
+    Area(t) => Model { area: t, ..m },
+    Pick(t) => Model { pick: t, ..say(m, "picked " ++ t) },
+    Tick(t) => say(m, "ticked " ++ t),
+    Radio(t) => Model { radio: t, ..m },
+    Key(k) => say(m, "key " ++ k),
+    Focus => say(m, "focus"),
+    Blur => say(m, "blur"),
+    Row(n) => say(m, "row ${n}"),
+    Turn => Model { rows: List.reverse(m.rows), ..m },
+    Swap => Model { rows: List.concat(std.List.drop(m.rows, 1), std.List.take(m.rows, 1)), ..m },
+    Less => Model { rows: std.List.drop(m.rows, 1), ..m },
+    Say(t) => say(m, t),
+    Clear => Model { said: [], upper: "", area: "", radio: "", ..m },
+    Choose(n) => Model { chosen: n, ..m },
+    Rename(n) => Model { cards: List.map(m.cards, fn(c: Card) => if c.id == n { Card { name: c.name ++ "!", ..c } } else { c }), ..m },
+    Break => Model { rows: List.map(m.rows, fn(n: Int) => n / Text.length(m.radio)), ..m },
+  }
+}
+
+fn f.view(m: Model): Html<Msg> {
+  <main>
+    <output id="said">{Text.join(m.said, ", ")}</output>
+    <input id="plain"/>
+    <input id="upper" value={m.upper} on:input={Upper}/>
+    <input id="wait" live-debounce="300" on:input={Wait}/>
+    <textarea id="area" on:input={Area}>{m.area}</textarea><b id="area2">{m.area}</b>
+    <select id="pick" on:change={Pick}>{List.map(["a", "b", "c"], fn(t: Text) => <option value={t} selected={t == m.pick}>{t}</option>)}</select>
+    <input id="tick" type="checkbox" checked={m.ticked} on:click={Tick("box")}/>
+    <input id="free" type="checkbox" on:change={Tick}/>
+    {List.map(["x", "y"], fn(t: Text) => <input id={"radio-" ++ t} type="radio" name="r" value={t} checked={t == m.radio} on:click={Radio(t)}/>)}
+    <input id="keys" on:keydown={Key} on:focus={Focus} on:blur={Blur}/>
+    <ul on:click={Say("list")}>{List.map(m.rows, fn(n: Int) => <li key={n}><input id={"row${n}"}/><button id={"b${n}"} on:click={Row(n)}><i>{n}</i></button><span id={"s${n}"}>s</span></li>)}</ul>
+    <div id="cards">{List.map(m.cards, fn(c: Card) => {
+      let on = c.id == m.chosen;
+      <p>{c.name}{if on { "*" } else { "" }}{List.map(c.tags, fn(t: Tag) => <i>{t.label}{c.id}{m.chosen}</i>)}<button id={"choose${c.id}"} on:click={Choose(c.id)}/><button id={"rename${c.id}"} on:click={Rename(c.id)}/></p>
+    })}</div>
+    <a id="link" href="/elsewhere" on:click={Say("link")}>link</a>
+    <button id="turn" on:click={Turn}>turn</button><button id="swap" on:click={Swap}>swap</button><button id="less" on:click={Less}>less</button>
+    <button id="clear" on:click={Clear}>clear</button><button id="break" on:click={Break}>break</button>
+  </main>
+}
+
+fn t.page(n: Int): Html { Html.page("t", <div>{Island.of(f.init, f.update, f.view, List.range(1, n))}{Island.of(f.init, f.update, f.view, [7])}</div>) }
+fn t.whole(n: Int): Text { Html.render(t.page(n)) }

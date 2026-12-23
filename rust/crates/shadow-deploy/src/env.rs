@@ -2424,7 +2424,7 @@ impl Environments {
     /// The outputs of the recipes a version's pages link with inputs fixed in the code, made now
     /// on this machine: every pure definition that takes nothing and can give a page or a recipe
     /// is run, the recipes it links are made (or taken from the version served now), and their
-    /// files are kept by hash under `cache/outputs/`. A recipe that fails blocks the promote.
+    /// files are kept by hash under `cache/outputs/`. So are the scripts of all islands. One that fails blocks the promote.
     async fn static_outputs(&mut self, roots: &[String], cur: &EnvRecord) -> Result<(Vec<Value>, Vec<String>)> {
         fn gives_page(t: &Type) -> bool {
             match t {
@@ -2446,7 +2446,11 @@ impl Environments {
             .map(|(h, _)| h.clone())
             .collect();
         cands.sort();
-        if cands.is_empty() {
+        // The scripts of islands are made from the code alone, whatever page they are on.
+        let ours = |h: &str| reached.contains(h.split('.').next().unwrap_or(h));
+        let mut islands: Vec<_> = defs.0.iter().filter(|(h, _)| ours(h)).flat_map(|(h, d)| shadow_runtime::island::recipes_in(h, d)).collect();
+        islands.sort_by(|a, b| a.key.cmp(&b.key));
+        if cands.is_empty() && islands.is_empty() {
             return Ok((vec![], vec![]));
         }
         // What the version served now already made: kept, not made again.
@@ -2464,7 +2468,7 @@ impl Environments {
         let store = self.store();
         let made = shadow_store::off_thread(move || {
             let handler = Arc::new(shadow_runtime::handlers::StaticHandler::new(store, before));
-            let mut linked: Vec<Arc<shadow_runtime::value::DerivedVal>> = vec![];
+            let mut linked: Vec<Arc<shadow_runtime::value::DerivedVal>> = islands.into_iter().map(Arc::new).collect();
             for h in cands.iter().take(MAX_STATIC_PAGES) {
                 // Pages are pure: run with nothing granted, and keep the recipes they link.
                 let rt = Runtime::new(
@@ -2483,6 +2487,7 @@ impl Environments {
                 let rt = Runtime::new(defs.clone(), RuntimeOptions { handler: handler.clone(), granted: None, fuel: None });
                 match rt.realize(&d) {
                     Ok(v) => outputs.push(json!({ "key": d.hex(), "value": shadow_runtime::value::to_json(&v) })),
+                    Err(e) if d.work == shadow_runtime::island::WORK => problems.push(format!("an island: {}", e.text)),
                     Err(e) => problems.push(format!("recipe {} ({}) failed: {}", short_hash(&d.key), short_hash(&d.work), e.text)),
                 }
             }

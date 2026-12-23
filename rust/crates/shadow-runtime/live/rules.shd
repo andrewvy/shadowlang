@@ -1,0 +1,47 @@
+// What markup may hold, as shadow-runtime/src/html.rs has it: nothing that runs a script or sends a link somewhere it doesn't
+// say. Code can also make elements by names that it works out (`Html.el`, `Html.attr`), so the browser checks them again.
+
+fn rules.among(cs: List<Int>, allowed: Text): Bool { let of = Text.codePoints(allowed); std.List.all(cs, fn(c: Int) => List.contains(of, c)) }
+
+/// Why there can't be an element with this name, or None.
+fn rules.tag(tag: Text): Option<Text> {
+  let parts = Text.split(tag, "-");
+  let small = "abcdefghijklmnopqrstuvwxyz";
+  let named = std.List.all(std.List.indexed(parts), fn(p: std.Pair<Int, Text>) => { let cs = Text.codePoints(p.second); cs != [] && rules.among(cs, small ++ "0123456789") && (p.first > 0 || rules.among(std.List.take(cs, 1), small)) });
+  if !named { Some(Json.encode(tag) ++ " is not an element name") }
+  else if List.contains(["script", "base", "object", "embed", "applet", "frame", "frameset", "animate", "set", "handler", "listener", "foreignobject", "live-island"], tag) { Some("<" ++ tag ++ "> is not allowed") }
+  else { None }
+}
+
+/// Elements that have no closing tag, and so nothing inside.
+fn rules.void(tag: Text): Bool { List.contains(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"], tag) }
+
+/// Why an attribute can't be used, or None.
+fn rules.attr(written: Text): Option<Text> {
+  let cs = Text.codePoints(written);
+  let name = Text.lower(written);
+  let start = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_:";
+  if cs == [] || !rules.among(std.List.take(cs, 1), start) || !rules.among(cs, start ++ "0123456789.-") { Some(Json.encode(written) ++ " is not an attribute name") }
+  else if Text.startsWith(name, "on") || List.contains(["srcdoc", "live-on", "live-app", "http-equiv"], name) { Some("attribute " ++ name ++ " is not allowed") }
+  else { None }
+}
+
+/// Attributes that hold a link.
+fn rules.links(name: Text): Bool {
+  List.contains(["href", "src", "action", "formaction", "cite", "poster", "background", "data", "codebase", "ping", "manifest", "xlink:href", "live-src", "live-events", "live-then"], name)
+}
+
+/// A link that can't run a script. Browsers skip some characters in what comes before the `:`, so they are left out first.
+fn rules.link(url: Text): Text {
+  let cs = List.filter(Text.codePoints(url), fn(c: Int) => c > 32 && (c < 127 || c > 159));
+  let letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  match std.List.findIndex(cs, fn(c: Int) => c == 58) {
+    None => url,
+    Some(i) => {
+      let scheme = std.List.take(cs, i);
+      if scheme == [] || !rules.among(std.List.take(scheme, 1), letters) || !rules.among(scheme, letters ++ "0123456789+.-") { url }
+      else if List.contains(["http", "https", "mailto", "tel"], Text.lower(Option.withDefault(Text.fromCodePoints(scheme), ""))) { url }
+      else { "about:invalid#blocked" }
+    },
+  }
+}

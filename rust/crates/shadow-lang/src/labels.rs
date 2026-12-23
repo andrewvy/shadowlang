@@ -50,6 +50,8 @@ fn serialize_arg(name: &str) -> Option<(usize, Option<&'static str>)> {
         "Field.cell" => Some((1, Some("Column"))),
         // A recipe's name is a hash of its input.
         "Derived.of" => Some((1, None)),
+        // All of it is on the page, whatever the view shows.
+        "Island.of" => Some((3, None)),
         _ => None,
     }
 }
@@ -145,7 +147,7 @@ fn compared_by(name: &str) -> impl Iterator<Item = (usize, Option<&'static str>)
 
 /// Whether a built-in function looks at all that is inside a value, and asks for no trait.
 fn sees_whole(name: &str) -> bool {
-    matches!(name, "Derived.of" | "Table.swap")
+    matches!(name, "Derived.of" | "Island.of" | "Table.swap")
 }
 
 /// Builtins that take only Public data: what they get leaves the program's control.

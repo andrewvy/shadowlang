@@ -1480,6 +1480,11 @@ impl<'e> Checker<'e> {
                 ("S0406", "a workflow is kept by its function's name, so the call has to name it", "fn(id) => Workflows.start(orders.fulfil, id)")
             }
             "Derived.of" => ("S0407", "a recipe is kept by its work's name, so the call has to name it", "fn(job) => Derived.of(image.coverWork, job)"),
+            "Island.of" => (
+                "S0409",
+                "the browser's script is made from the functions that the call names, before anyone asks for the page",
+                "fn(items) => Island.of(shopping.init, shopping.update, shopping.view, items)",
+            ),
             "declassify" | "asPublic" => (
                 "S0327",
                 "the reason shows in review and in the effect evidence, so it has to be written in the call",
@@ -1545,6 +1550,18 @@ impl<'e> Checker<'e> {
                             &[],
                         ));
                     }
+                }
+                "Island.of" => {
+                    let Some(bad) = params.get(3).and_then(|t| kept(t, Kept::Browser)) else { continue };
+                    return Err(self.fail(
+                        "S0409",
+                        "an island's input must be plain data",
+                        DiagParts { span: at(3).as_deref().map(span_of_node), ..Default::default() }
+                            .label(format!("this holds {bad}"))
+                            .note("the input is written into the page, for the reader's browser to start with")
+                            .help(vec![Help::msg("pass the data that the view shows, such as numbers and text, in a record; for an asset, pass its address")]),
+                        &[],
+                    ));
                 }
                 "Field.attach" | "Field.attributes" => {
                     let Some(Type::Named { args: Some(field), .. }) = params.first() else { continue };
@@ -3241,6 +3258,24 @@ impl<'e> Checker<'e> {
                 }
                 if let Some(work) = args.first() {
                     self.kept_by_name(fname, "S0407", "recipe", work)?;
+                }
+            }
+            if fname == "Island.of" {
+                // The script is made from the functions as they are in the code, so the call has to name them.
+                for f in args.iter().take(3) {
+                    if !matches!(&f.k, ExprKind::Ref { d: None, .. } | ExprKind::CRef { d: None, .. } | ExprKind::BRef { d: None, .. }) {
+                        let span = f.span.clone().or_else(|| self.at.clone());
+                        return Err(self.fail(
+                            "S0409",
+                            "`Island.of` needs named functions",
+                            DiagParts { span: span.as_deref().map(span_of_node), ..Default::default() }
+                                .label("not a top-level function")
+                                .note("the browser's script is made from the functions that the call names, before anyone asks for the page")
+                                .help(vec![Help::msg("move it into a top-level function and pass that by name, as in `Island.of(shopping.init, shopping.update, shopping.view, items)`; what it needs from here goes in the input")]),
+                            &[],
+                        ));
+                    }
+                    self.kept_by_name(fname, "S0409", "island", f)?;
                 }
             }
             if fname == "declassify" || fname == "asPublic" {
@@ -5104,6 +5139,7 @@ fn has_rule(name: &str) -> bool {
                 | "Secrets.hmac"
                 | "Secrets.deriveHmac"
                 | "Derived.of"
+                | "Island.of"
                 | "Jobs.enqueue"
                 | "Jobs.enqueueAt"
                 | "Jobs.enqueueOnce"
