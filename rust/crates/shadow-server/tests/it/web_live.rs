@@ -67,6 +67,7 @@ fn router(): Router {
     let v2 = edit(&mut envs, &ROUTER.replace("a.example", "b.example")).await;
     envs.promote("prod", &v2, "human:morgan", PromoteOptions::default()).await.unwrap();
     hear(&mut cart, r#""t":"reload""#).await;
+    hear(&mut count, r#""v":2"#).await;
     count.send(Message::Text(r#"{"t":"ev","v":2,"id":0,"n":1}"#.into())).await.unwrap();
     hear(&mut count, "count 2").await;
     srv.stop().await;

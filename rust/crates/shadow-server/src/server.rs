@@ -1262,15 +1262,18 @@ fn evaluate(j: Job) -> EvalOut {
     };
     if !whole && let Some(sig) = sig_params(&d) {
         // Int path parameters: parsed here, 400 if the text is not a whole number.
+        let mut wrong = vec![];
         for i in 0..j.m.args.len() {
             if sig.get(i).map(type_tag_of).as_deref() != Some("Int") {
                 continue;
             }
-            let Some(n) = parse_int(&j.m.args[i]) else {
-                let name = j.m.params.get(i).map(|p| p.0.clone()).unwrap_or_default();
-                return EvalOut::Done(refused(400, &format!("{name} must be a whole number"), base));
-            };
-            args[i] = Value::Int(n);
+            match parse_int(&j.m.args[i]) {
+                Some(n) => args[i] = Value::Int(n),
+                None => wrong.push(format!("{} must be a whole number", j.m.params.get(i).map_or("", |p| &p.0))),
+            }
+        }
+        if !wrong.is_empty() {
+            return EvalOut::Done(refused(400, &wrong.join("; "), base));
         }
     }
     let gated = Arc::new(Gated {
