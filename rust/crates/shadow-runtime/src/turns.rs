@@ -4,11 +4,16 @@
 //!
 //! Whoever has a turn waits for nothing but their run. Anything else may be held by somebody who
 //! waits for a turn.
+//!
+//! What a server makes for its pages takes turns of its own ([`of_recipe`]). A page can link
+//! hundreds of pictures that nobody made yet, and each takes a lot of memory and keeps a core busy
+//! for a second or more.
 
+use crate::co::{co_await, in_coroutine};
 use crate::memory;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 
 /// The turns that can be had at the same time in this process.
 static TURNS: LazyLock<Semaphore> = LazyLock::new(|| {
@@ -72,6 +77,57 @@ pub async fn in_turn<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) 
     Turns::default().run(f).await
 }
 
+/// The turns for recipes and for work on pictures: half of the cores are left for requests.
+static RECIPES: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    Arc::new(Semaphore::new(at_once(memory::of_machine(), cores.div_ceil(2))))
+});
+
+/// The turn of a run that makes a recipe, until this is dropped.
+pub(crate) struct RecipeTurn {
+    _held: OwnedSemaphorePermit,
+    /// Whether it had to wait for others, who may have made the same one.
+    pub(crate) waited: bool,
+}
+
+/// Wait for a turn to make a recipe. Only coroutines take turns, as on a server's threads:
+/// everybody else makes theirs on a thread where it holds up nobody.
+pub(crate) fn of_recipe() -> Option<RecipeTurn> {
+    if !in_coroutine() {
+        return None;
+    }
+    let all = RECIPES.clone();
+    let (held, waited) = match all.clone().try_acquire_owned() {
+        Ok(held) => (held, false),
+        Err(_) => (co_await(all.acquire_owned()).expect("nobody closes them"), true),
+    };
+    Some(RecipeTurn { _held: held, waited })
+}
+
+/// Do `work` that can't pause, such as encoding a picture, and takes about `units` (cost.rs).
+/// In a coroutine, what takes a millisecond or more is done on another thread, so that the others
+/// of this one go on meanwhile. It takes a turn unless the run `has_turn`. What its answer holds
+/// (`size`) counts as the run's.
+pub(crate) fn aside<T: Send + 'static>(units: usize, has_turn: bool, work: impl FnOnce() -> T + Send + 'static, size: impl FnOnce(&T) -> usize) -> T {
+    if units < 1_000_000 || !in_coroutine() {
+        return work();
+    }
+    let turn = if has_turn { None } else { of_recipe() };
+    let work = move || {
+        // The turn is over when the work is, not when nobody waits for it any more.
+        let _turn = turn;
+        work()
+    };
+    match co_await(memory::apart(shadow_store::off_thread(work))) {
+        Ok(r) => {
+            memory::adopt(size(&r));
+            r
+        }
+        // It panicked, which has been said: the run ends the same way.
+        Err(e) => std::panic::resume_unwind(Box::new(e)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,6 +172,18 @@ mod tests {
             std::mem::take(&mut *ran.lock().unwrap())
         };
         assert_eq!([two(Duration::ZERO).await, two(Duration::MAX).await], ["ababab", "aaabbb"]);
+    }
+
+    #[tokio::test]
+    async fn others_go_on_while_work_is_done_aside() {
+        // It waits for what another one of this thread does.
+        let (tell, told) = std::sync::mpsc::channel();
+        let work = move || told.recv_timeout(Duration::from_secs(10)).is_ok();
+        let run = crate::co::run(move || aside(1_000_000, true, work, |_| 0));
+        let other = async { tell.send(()).unwrap() };
+        assert!(tokio::join!(run, other).0.unwrap());
+        // If it panics, so does the run.
+        assert!(crate::co::run(|| aside(1_000_000, true, || panic!("no"), |_: &()| 0)).await.is_err());
     }
 
     #[tokio::test]

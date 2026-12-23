@@ -12,8 +12,9 @@
 //!
 //! What can only be known on the way is charged there: `==` (`Runtime::equal`), comparing,
 //! sorting and decoding by a type's structure (structural.rs, ordered.rs), signatures and hashes
-//! (crypto.rs), pixels (images.rs), and native std functions (jets.rs). An effect is one step: it
-//! mostly waits for something outside the run, and the time a request has covers that.
+//! (crypto.rs), and native std functions (jets.rs). An effect is one step: it mostly waits for
+//! something outside the run, and the time a request has covers that. Reading and writing a
+//! picture's file also pays for its size (images.rs).
 //! `shadow-libs/tests/it/costs.rs` prints what a step of each built-in takes on your machine.
 
 use crate::eval::{MAX_ENCODED, MAX_LIST};
@@ -69,6 +70,11 @@ fn entries(a: &[Value], i: usize, field: &str) -> usize {
         Some(Value::List(l)) => l.len(),
         _ => 0,
     }
+}
+
+/// How many headers a response has for code to read.
+fn headers_read(a: &[Value]) -> usize {
+    entries(a, 0, "headers").saturating_add(entries(a, 0, crate::http::THEIRS))
 }
 
 /// The length of a request's or response's body.
@@ -342,9 +348,9 @@ pub(crate) fn of(name: &str) -> Cost {
         | "Response.withCookieFor"
         | "Response.withCookieOpts"
         | "Response.expireCookie"
-        | "Response.withoutCookie"
-        | "Response.headerNames" => before(|a| (entries(a, 0, "headers").saturating_mul(128)).saturating_add(copied(text(a, 2)))),
-        "Response.header" | "Response.headerValues" => before(|a| entries(a, 0, "headers").saturating_mul(32)),
+        | "Response.withoutCookie" => before(|a| (entries(a, 0, "headers").saturating_mul(128)).saturating_add(copied(text(a, 2)))),
+        "Response.headerNames" => before(|a| headers_read(a).saturating_mul(128)),
+        "Response.header" | "Response.headerValues" => before(|a| headers_read(a).saturating_mul(32)),
         "EventDecoder.feed" => before(|a| {
             let kept = a.first().map_or(0, |d| {
                 let pending = if let Some(Value::Bytes(b)) = d.field("pending") { b.len() } else { 0 };
@@ -392,6 +398,8 @@ pub(crate) fn of(name: &str) -> Cost {
         "Records.keyPath" | "Records.hash" => before(|a| digested(arg(a, 0)).saturating_mul(2)),
         // Effects the run does itself, with a secret it may not see.
         "Secrets.hmac" => before(|a| hashed(bytes(a, 2))),
+        "Image.crop" => before(crate::images::work_of_crop),
+        "Image.resize@1" => before(crate::images::work_of_resize),
         "Secrets.hmacSha256" | "Secrets.matches" => before(|a| hashed(text(a, 1).len())),
         _ => Cost::default(),
     }
@@ -426,7 +434,7 @@ mod tests {
         Text.of Html.of Html.attr Json.decode Field.attributes
         Task.all Task.map Task.mapUpTo Task.race
         Crypto.hash Crypto.hmac Crypto.verify Crypto.checkKey Crypto.equal Crypto.pbkdf2
-        Image.crop Image.resize@1 Layer.etag";
+        Layer.etag";
 
     /// Whether a value of this type can be of any size.
     fn any_size(t: &Type) -> bool {

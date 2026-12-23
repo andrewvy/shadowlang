@@ -5,11 +5,12 @@ use crate::durable::Mem;
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_runtime::co;
 use shadow_runtime::durable::suspended;
+use shadow_runtime::eval::{BACKGROUND_FUEL, DEFAULT_FUEL, fuel_by_hand};
 use shadow_runtime::handlers::{FrozenDefs, TestHandler};
 use shadow_runtime::{Defs, EffectHandler, Error, Runtime, RuntimeOptions, Value};
 use shadow_store::MemoryStore;
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -43,6 +44,9 @@ fn itself(inBranch: Bool): Int / {Derive} { Derive.get(self(inBranch)) }
 // In a workflow: two waits with effects between them, each made with effects of its own.
 fn sheetWork(css: Text): Asset<Css> / {Derive} { Css.of(Text.join(Task.all([fn() => css, fn() => " a {}"]), "")) }
 fn thumbWork(p: Asset<Image>): Asset<Image> / {Derive} { Image.encode(Image.resize(Image.decode(p), 2, 2), "png", 100) }
+// Large enough to be made beside the thread that asks for it.
+fn posterWork(p: Asset<Image>): Asset<Image> / {Derive} { Image.encode(Image.resize(Image.decode(p), 400, 400), "png", 100) }
+fn poster(): Text / {Derive} { Asset.mediaType(Derive.get(Derived.of(posterWork, photo))) }
 fn styled(): Text / {Derive, Db, Durable} {
   let sheet = Derive.get(Derived.of(sheetWork, "b {}"));
   Db.put("a", "1");
@@ -57,12 +61,17 @@ fn styled(): Text / {Derive, Db, Durable} {
 struct Kept {
     inner: TestHandler,
     log: Mutex<Vec<String>>,
+    /// How many recipes were made.
+    made: AtomicUsize,
 }
 
 impl EffectHandler for Kept {
     fn perform(&self, op: &str, args: &[Value]) -> Result<Value, Error> {
         if op == "Derive.lookup" && co::in_coroutine() {
             co::co_await(tokio::time::sleep(Duration::from_millis(1)));
+        }
+        if op == "Derive.keep" {
+            self.made.fetch_add(1, Ordering::SeqCst);
         }
         if !op.starts_with("Derive.") {
             self.log.lock().unwrap().push(op.to_string());
@@ -101,13 +110,18 @@ fn fixture() -> Fixture {
 }
 
 fn kept(f: &Fixture) -> Arc<Kept> {
-    Arc::new(Kept { inner: TestHandler::new(Some(f.defs.clone())), log: Mutex::new(vec![]) })
+    Arc::new(Kept { inner: TestHandler::new(Some(f.defs.clone())), log: Mutex::new(vec![]), made: AtomicUsize::new(0) })
 }
 
 /// Call `name` in a coroutine, as a server does, with so much fuel: what it gives and what is left.
 fn served(f: &Fixture, h: &Arc<Kept>, name: &str, args: &[Value], fuel: i64, j: Option<Arc<Mem>>) -> (Result<String, Error>, i64) {
-    let (defs, h, hash, args) = (f.defs.clone(), h.clone(), f.ns[name].clone(), args.to_vec());
     let tokio = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    tokio::task::LocalSet::new().block_on(&tokio, called(f, h, name, args, fuel, j))
+}
+
+/// The same, on the executor of whoever waits for it.
+async fn called(f: &Fixture, h: &Arc<Kept>, name: &str, args: &[Value], fuel: i64, j: Option<Arc<Mem>>) -> (Result<String, Error>, i64) {
+    let (defs, h, hash, args) = (f.defs.clone(), h.clone(), f.ns[name].clone(), args.to_vec());
     let run = co::run(move || {
         let mut rt = Runtime::new(defs, RuntimeOptions { handler: h, granted: None, fuel: Some(fuel) });
         if let Some(j) = j {
@@ -116,7 +130,7 @@ fn served(f: &Fixture, h: &Arc<Kept>, name: &str, args: &[Value], fuel: i64, j: 
         let r = rt.call(&hash, args).map(|v| shadow_runtime::value::stringify(&shadow_runtime::to_json(&v)));
         (r, rt.fuel_left())
     });
-    tokio::task::LocalSet::new().block_on(&tokio, run).unwrap()
+    run.await.unwrap()
 }
 
 const FUEL: i64 = 1_000_000;
@@ -142,6 +156,13 @@ fn a_run_pays_for_the_recipes_it_waits_for() {
     // In branches they take what they take one after the other.
     let (in_order, together) = (steps(&f, "many", &[20, 1000]), steps(&f, "manyInBranches", &[20, 1000]));
     assert!(in_order > 20 * itself && (in_order - together).abs() < 400, "{in_order} steps in order, {together} in branches");
+}
+
+#[test]
+fn a_function_run_by_hand_gets_a_jobs_steps_if_it_waits() {
+    let f = fixture();
+    let fuel = |name: &str| fuel_by_hand(&f.defs.get(&f.ns[name]).unwrap().as_term().unwrap().sig);
+    assert_eq!([fuel("waits"), fuel("slowWork")], [BACKGROUND_FUEL, DEFAULT_FUEL]);
 }
 
 #[test]
@@ -189,4 +210,18 @@ fn a_workflow_goes_on_after_it_waited_for_recipes() {
     let (r, _) = served(&f, &h, "styled", &[], FUEL, Some(j.clone()));
     assert_eq!(r.unwrap_or_else(|e| panic!("{}: {}", e.code, e.text)), r#""text/css 1 image/png""#);
     assert_eq!(*h.log.lock().unwrap(), ["Db.put", "Db.get", "Db.put"], "what it did before the sleep isn't done again");
+}
+
+#[test]
+fn runs_that_want_the_same_picture_at_once_make_it_once_for_each_turn() {
+    let f = fixture();
+    let h = kept(&f);
+    // Half of the cores make recipes, one each. Whoever waits for a turn finds what was made.
+    let cores = std::thread::available_parallelism().unwrap().get();
+    let tokio = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let all = futures::future::join_all((0..3 * cores).map(|_| called(&f, &h, "poster", &[], FUEL, None)));
+    let got = tokio::task::LocalSet::new().block_on(&tokio, all);
+    assert!(got.iter().all(|(r, _)| r.as_deref().is_ok_and(|v| v == r#""image/png""#)), "{got:?}");
+    let made = h.made.load(Ordering::SeqCst);
+    assert!((1..=cores.div_ceil(2)).contains(&made), "made {made} times with {cores} cores");
 }

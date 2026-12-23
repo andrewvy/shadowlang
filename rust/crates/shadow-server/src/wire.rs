@@ -73,16 +73,7 @@ fn text_list(v: Option<&Value>) -> Vec<String> {
 }
 
 fn res_of(v: &Value) -> ResOut {
-    let headers = v
-        .field("headers")
-        .and_then(|h| h.as_list())
-        .unwrap_or_default()
-        .iter()
-        .map(|kv| {
-            let kv = kv.as_list().unwrap_or_default();
-            (kv.first().and_then(|x| x.as_str()).unwrap_or_default().to_string(), kv.get(1).and_then(|x| x.as_str()).unwrap_or_default().to_string())
-        })
-        .collect();
+    let headers = shadow_runtime::http::leaving(v);
     let stream = v.field("stream").map(|s| {
         let get = |k: &str| s.field(k).cloned().unwrap_or_default();
         match s.field("kind").and_then(|k| k.as_str()).unwrap_or_default() {
@@ -217,6 +208,7 @@ mod tests {
         assert_eq!(render(&Value::none()).unwrap().status, 404);
         let r = render(&Value::list(vec![Value::Int(1), Value::Bool(true)])).unwrap();
         assert_eq!(r.body, "[1,true]");
-        assert_eq!(r.headers, vec![("content-type".to_string(), "application/json".to_string())]);
+        let headers: Vec<_> = r.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(headers, [("content-type", "application/json"), ("content-security-policy", "default-src 'self'; style-src 'unsafe-inline'")]);
     }
 }

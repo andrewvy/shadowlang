@@ -1,7 +1,7 @@
 //! Source assets: `Asset.*` builtins over a declared asset's metadata, and recipes (`Derived.*`).
 //! The bytes stay in the code store; a program sees only what the declaration recorded.
 
-use crate::eval::{R, fail};
+use crate::eval::{R, Runtime, fail};
 use crate::value::*;
 
 fn asset_of(v: &Value) -> R<&AssetVal> {
@@ -11,7 +11,7 @@ fn asset_of(v: &Value) -> R<&AssetVal> {
     }
 }
 
-pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
+pub(crate) fn call(rt: &Runtime, name: &str, a: &[Value]) -> Option<R<Value>> {
     if name == "Derived.of" {
         return Some(derived_of(a));
     }
@@ -22,7 +22,7 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
         });
     }
     if crate::images::is_pure(name) {
-        return crate::images::call(name, a);
+        return crate::images::call(rt, name, a);
     }
     if name == "Asset.fromFile" {
         return Some(Ok(from_file(a.first().unwrap_or(&Value::Unit))));

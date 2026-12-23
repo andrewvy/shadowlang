@@ -23,6 +23,15 @@ pub async fn load_as(sources: &[&str], saved_before: bool) -> Loaded {
     load_with(sources, saved_before, vec![]).await
 }
 
+/// A PNG of 16 by 16 pixels, no two beside each other alike, so that it stays a picture with
+/// something in it when it is made larger.
+pub fn photo() -> Vec<u8> {
+    let color = |x: u32, y: u32| [x * 97 + y * 31, x * 53 + y * 151, x * 13 + y * 71].map(|n| n as u8);
+    let mut png = std::io::Cursor::new(vec![]);
+    image::RgbImage::from_fn(16, 16, |x, y| image::Rgb(color(x, y))).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    png.into_inner()
+}
+
 /// With these files beside the sources, for the assets they declare.
 pub async fn load_with(sources: &[&str], saved_before: bool, assets: Vec<(String, Vec<u8>)>) -> Loaded {
     let mut cb = Codebase::new(Arc::new(MemoryStore::new()));

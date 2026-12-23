@@ -1,7 +1,7 @@
 //! Sizes are checked before a value is built: an oversized text, encoding or row is a `limit`
 //! error, not an allocation.
 
-use crate::common::load;
+use crate::common::{load, load_with, photo};
 use shadow_runtime::co::co_await;
 use shadow_runtime::eval::{EffectHandler, Error};
 use shadow_runtime::handlers::{FrozenDefs, NoEffects, TestHandler};
@@ -93,6 +93,32 @@ async fn a_run_stops_past_its_memory_limit() {
         assert_eq!(shadow_runtime::co::run(run("mem.branches", 100, limit)).await.unwrap(), over(), "compiled: {compiled}");
         assert_eq!(shadow_runtime::co::run(run("mem.branches", 50, limit)).await.unwrap(), Ok(Some(2)), "compiled: {compiled}");
     }
+}
+
+const PICTURES: &str = r#"
+asset photo = "photo.png"
+fn mem.pictures(n: Int): Int / {Derive} {
+  let p = Image.decode(photo);
+  List.length(List.map(List.range(0, n), fn(i: Int) => Image.resize(p, 1000, 1000)))
+}
+"#;
+
+/// Each picture is 4 MB. In a coroutine another thread makes them.
+#[tokio::test]
+async fn pictures_count_wherever_they_are_made() {
+    let l = load_with(&[PICTURES], false, vec![("photo.png".into(), photo())]).await;
+    let defs: Arc<dyn Defs> = FrozenDefs::of(&l.cb);
+    let run = |n: i64| {
+        let (defs, h) = (defs.clone(), l.ns["mem.pictures"].clone());
+        move || {
+            let handler = Arc::new(TestHandler::new(Some(defs.clone())));
+            let rt = Runtime::new(defs, RuntimeOptions { handler, granted: None, fuel: None }).memory_limit(Some(16 << 20));
+            rt.call(&h, vec![Value::Int(n)]).map(|v| v.as_int()).map_err(|e| e.code.clone())
+        }
+    };
+    assert_eq!([run(3)(), run(8)()], [Ok(Some(3)), Err("limit".into())]);
+    assert_eq!(shadow_runtime::co::run(run(3)).await.unwrap(), Ok(Some(3)));
+    assert_eq!(shadow_runtime::co::run(run(8)).await.unwrap(), Err("limit".into()));
 }
 
 /// A handler whose `Config.get` answers so many bytes that come from I/O.

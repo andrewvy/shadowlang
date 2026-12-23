@@ -24,6 +24,8 @@ ed25519-dalek = { version = "2" }
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tempfile = "3"
+# Pictures for the tests of what work on them takes.
+image = { version = "0.25", default-features = false, features = ["png"] }
 mimalloc = { version = "0.1", default-features = false }
 # Software passkeys for the passkeys library's tests: every algorithm it accepts.
 shadow-crypto.workspace = true

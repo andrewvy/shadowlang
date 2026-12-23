@@ -2948,6 +2948,7 @@ dependencies = [
  "ed25519-dalek",
  "futures",
  "hex",
+ "image",
  "indexmap",
  "mimalloc",
  "p256",

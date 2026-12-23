@@ -70,6 +70,12 @@ pub const HEALTH_PATH: &str = "/.well-known/shadow/health";
 /// How long the write of a request waits while this server makes the tables ready for a newer
 /// version. When another server does, the Postgres driver's transactions wait as long.
 const WRITE_WAITS: Duration = Duration::from_secs(20);
+
+/// How many recipes that pages link may wait to be made.
+const RECIPES_WAITING: usize = 1000;
+/// How long one that failed isn't tried again, whoever asks: as long as a page keeps what it shows
+/// in its place.
+const RECIPE_REST: Duration = Duration::from_secs(60);
 pub(crate) const RESTART: &str = "restart";
 
 pub struct ServeOptions {
@@ -1429,19 +1435,27 @@ impl State {
         })
     }
 
-    /// Make a recipe in the background, once at a time per key, as a job would.
+    /// Make a recipe in the background, once at a time per key, as a job would. While many wait for
+    /// their turn already, one more is made when it is asked for later.
     fn realize_later(self: &Arc<Self>, d: Arc<shadow_runtime::value::DerivedVal>, rec: Arc<EnvRecord>) {
-        if !self.realizing.lock().unwrap().insert(d.key.clone()) {
-            return;
+        {
+            let mut making = self.realizing.lock().unwrap();
+            if making.len() >= RECIPES_WAITING || !making.insert(d.key.clone()) {
+                return;
+            }
         }
         let st = self.clone();
         tokio::spawn(async move {
             let (st2, key) = (st.clone(), d.key.clone());
             let r = st.pool.run(move || background_runtime(&st2, st2.handler.clone(), &rec).realize(&d).map(|_| ())).await;
-            match r {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => (st.log)(&format!("{}: recipe {} failed: {}", st.env, short_hash(&key), e.text)),
-                Err(e) => (st.log)(&format!("{}: recipe {} failed: {e}", st.env, short_hash(&key))),
+            let failed = match r {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(e.text),
+                Err(e) => Some(e),
+            };
+            if let Some(why) = failed {
+                (st.log)(&format!("{}: recipe {} failed: {why}", st.env, short_hash(&key)));
+                tokio::time::sleep(RECIPE_REST).await;
             }
             st.realizing.lock().unwrap().remove(&key);
         });

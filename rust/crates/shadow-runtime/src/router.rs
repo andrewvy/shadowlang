@@ -1340,9 +1340,12 @@ fn etag(rt: &Runtime, req: Value, next: Value) -> R<Value> {
         Some(t) => t,
         None => {
             use sha2::Digest;
-            let body = res.field("body").and_then(|b| b.as_str()).unwrap_or_default();
+            let body = match res.field(crate::http::BODY_BYTES) {
+                Some(Value::Bytes(b)) => b.as_slice(),
+                _ => res.field("body").and_then(|b| b.as_str()).unwrap_or_default().as_bytes(),
+            };
             rt.work(crate::cost::hashed(body.len()))?;
-            format!("\"{}\"", hex::encode(sha2::Sha256::digest(body.as_bytes())))
+            format!("\"{}\"", hex::encode(sha2::Sha256::digest(body)))
         }
     };
     let res = if has_header(&res, "etag") { res } else { add_header(&res, "etag", &tag) };
@@ -1365,7 +1368,7 @@ fn etag(rt: &Runtime, req: Value, next: Value) -> R<Value> {
         .cloned()
         .collect();
     let r = crate::http::with(&res, "status", Value::Int(304));
-    let r = crate::http::with(&r, "headers", Value::list(keep));
+    let r = crate::http::without(&crate::http::with(&r, "headers", Value::list(keep)), crate::http::BODY_BYTES);
     Ok(crate::http::with(&r, "body", Value::text("")))
 }
 
