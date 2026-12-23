@@ -14,6 +14,7 @@ use shadow_lang::why::{Notes, Parts};
 use shadow_runtime::eval::{Runtime, RuntimeOptions};
 use shadow_runtime::handlers::{FrozenDefs, NoEffects, TestHandler};
 use shadow_runtime::show_value;
+use shadow_runtime::turns::in_turn;
 use shadow_runtime::value::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -80,7 +81,7 @@ impl Reruns {
         }
         let test = self.tests.next()?;
         let (defs, hash, shows) = (self.defs.clone(), test.hash.clone(), test.shows.clone());
-        let told = shadow_store::off_thread(move || run(defs, &hash, &shows)).await;
+        let told = in_turn(move || run(defs, &hash, &shows)).await;
         Some(Found { test, told: told.unwrap_or_default() })
     }
 }

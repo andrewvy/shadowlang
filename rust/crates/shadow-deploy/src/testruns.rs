@@ -9,6 +9,7 @@ use shadow_core::hash_of;
 use shadow_runtime::eval::{DEFAULT_FUEL, Runtime, RuntimeOptions};
 use shadow_runtime::handlers::{FrozenDefs, TestHandler};
 use shadow_runtime::memory;
+use shadow_runtime::turns::Turns;
 use shadow_runtime::value::Value as RtValue;
 use shadow_store::{ObjectStore, PARALLEL_READS};
 use std::sync::{Arc, LazyLock};
@@ -27,7 +28,8 @@ pub fn test_handlers_id() -> String {
 /// What is wrong with a test that answers false, in what is kept of its run.
 pub(crate) const FALSE: &str = "returned false";
 
-/// How long tests may take in all, from now on. Past it the rest don't run (`TestResult::late`).
+/// How long tests may take in all, from now on. Past it the rest don't run (`TestResult::late`),
+/// but those that had to wait for their turn use it.
 #[derive(Debug, Clone, Copy)]
 pub struct TestTime {
     ms: i64,
@@ -87,15 +89,16 @@ pub(crate) async fn kept(store: &dyn ObjectStore, tests: Vec<Test>) -> Vec<(Test
 /// Run those that have no result yet, one after the other. They share what they need: a copy for
 /// each would take as long as the project is large.
 pub(crate) async fn run_new(defs: &Arc<FrozenDefs>, tests: Vec<(Test, Option<TestResult>)>, time: Option<TestTime>) -> Vec<TestResult> {
+    let mut turns = Turns::default();
     let mut results = Vec::with_capacity(tests.len());
     for ((name, hash), kept) in tests {
         results.push(match kept {
             Some(r) => r,
             None => {
-                let late = time.filter(TestTime::is_over);
+                let late = time.filter(|t| t.is_over() && !turns.is_on());
                 let error = match late {
                     Some(t) => Some(format!("out of time: tests may take {} ms in all here", t.ms)),
-                    None => run(defs.clone(), hash.clone()).await.err(),
+                    None => run(&mut turns, defs.clone(), hash.clone()).await.err(),
                 };
                 TestResult { name, hash, pass: error.is_none(), cached: false, error, late: late.is_some() }
             }
@@ -105,8 +108,8 @@ pub(crate) async fn run_new(defs: &Arc<FrozenDefs>, tests: Vec<(Test, Option<Tes
 }
 
 /// Run a test, which may take as much as a request may, or say why it fails.
-async fn run(defs: Arc<FrozenDefs>, hash: String) -> Result<(), String> {
-    let run = shadow_store::off_thread(move || {
+async fn run(turns: &mut Turns, defs: Arc<FrozenDefs>, hash: String) -> Result<(), String> {
+    let run = turns.run(move || {
         let handler = Arc::new(TestHandler::new(Some(defs.clone())));
         let rt = Runtime::new(defs, RuntimeOptions { handler, granted: None, fuel: None });
         match rt.call(&hash, vec![]) {
