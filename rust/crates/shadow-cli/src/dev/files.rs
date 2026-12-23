@@ -132,9 +132,18 @@ impl Files {
                 files.all.push(Written::new(ws, full, name.clone()));
             }
         }
-        files.find(ws);
-        files.all.iter_mut().for_each(Written::read_now);
+        files.renew(ws);
         Ok(files)
+    }
+
+    /// Read them all: they are another branch's now.
+    pub fn renew(&mut self, ws: &Workspace) {
+        if self.are_all() {
+            self.all.clear();
+            self.walks = Instant::now();
+            self.find(ws);
+        }
+        self.all.iter_mut().for_each(Written::read_now);
     }
 
     /// Whether these are all of the folder.

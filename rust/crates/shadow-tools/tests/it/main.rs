@@ -3,6 +3,7 @@
 //! variables) stay in binaries of their own next to this folder.
 
 mod appdocs;
+mod branches;
 mod builtins;
 mod docsite;
 mod news;

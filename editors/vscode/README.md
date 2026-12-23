@@ -8,7 +8,7 @@ Navigate and edit a content-addressed Shadowlang codebase. Everything comes from
 - **Each definition is its own document**: `shadow://main/notes/add.shd`. It renders the stored definition with today's names. Save it and the change is a hash-guarded patch.
 - **Hover** shows the signature, the hash, who calls it, and which live routes in which environments reach it. Irreversible effects (`Net`, `Declassify`) are flagged.
 - **Code lens** on every definition: callers, the tests that reach it (directly or through other code, exact by hash), where it is live, and its hash. On a test: whether it passes and which definitions it exercises.
-- **Its own sidebar** (the Shadowlang icon in the activity bar) with four views: *Codebase*, *Branches*, *Environments* and *Requests*. The status bar shows the branch and environment you are on; click either to switch.
+- **Its own sidebar** (the Shadowlang icon in the activity bar) with four views: *Codebase*, *Branches*, *Environments* and *Requests*. The status bar shows the branch and environment you are on; click either to switch. Another branch brings its files into the folder, as `shadow switch` does.
 - **Code, tests and routes apart**: the *Codebase* view has a *Code* section, a *Tests* section and a *Routes* section. Route handlers in *Code* get a globe and list their routes. Each route shows the handler it is pinned to, whether that is still the branch's version, and everything it reaches. Caller counts leave tests out, and in search code ranks ahead of tests.
 - **All the controls**, from the views' buttons, right-click menus and the command palette (type "Shadow"):
   - Branches: switch, fork, merge, compare two branches definition by definition, history.
@@ -53,7 +53,7 @@ On Windows: `code --extensionDevelopmentPath=D:\Projects\shadowlang\editors\vsco
 | --- | --- | --- |
 | `shadowlang.home` | `.shadow` in the first workspace folder, else `$SHADOW_HOME` | The store |
 | `shadowlang.path` | `rust/target/release/shadow` (or `debug`) in a workspace folder that is the repo or the repo this extension sits in, else `shadow` on the PATH | The `shadow` binary |
-| `shadowlang.branch` | `main` | The branch you browse and edit (also in the status bar) |
+| `shadowlang.branch` | the folder's | The branch you browse and edit (also in the status bar). Empty: the one that `shadow switch` went to |
 | `shadowlang.environment` | empty: all environments | The environment whose routes and requests you see (also in the status bar) |
 | `shadowlang.identity` | `$SHADOW_AS`, else `human:<user name>` | Who your saves, promotions and approvals are signed as |
 | `shadowlang.workbenchDir` | `.shadow/work` | Where workbench files go |

@@ -82,7 +82,7 @@ fn columns() -> usize {
 
 /// How the answer of a command looks to whoever ran it.
 pub fn look(ws: &Workspace) -> Look {
-    Look { color: stdout_color(), me: Some(ws.identity.clone()), columns: std::io::stdout().is_terminal().then(columns) }
+    Look { color: stdout_color(), me: Some(ws.identity.clone()), columns: std::io::stdout().is_terminal().then(columns), branch: Some(ws.branch().into()) }
 }
 
 /// The same where it doesn't matter who that is or how wide their terminal.
@@ -97,7 +97,7 @@ pub fn version(ns: &str) -> String {
 
 /// How what it says beside that looks.
 pub fn aside() -> Look {
-    Look { color: stderr_color(), me: None, columns: std::io::stderr().is_terminal().then(columns) }
+    Look { color: stderr_color(), me: None, columns: std::io::stderr().is_terminal().then(columns), branch: None }
 }
 
 #[cfg(test)]

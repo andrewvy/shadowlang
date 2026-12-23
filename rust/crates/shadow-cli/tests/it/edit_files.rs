@@ -10,7 +10,7 @@ fn run(work: &Path, args: &[&str]) -> Output {
 }
 
 /// In a folder inside the project.
-fn run_in(work: &Path, folder: &str, args: &[&str]) -> Output {
+pub fn run_in(work: &Path, folder: &str, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_shadow"))
         .args(args)
         .current_dir(work.join(folder))

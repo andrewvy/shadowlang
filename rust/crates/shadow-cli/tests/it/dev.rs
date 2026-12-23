@@ -239,6 +239,37 @@ async fn what_others_save_shows_too() {
     assert_eq!(dev.stop(), "");
 }
 
+/// Somebody who switches in another terminal sees that branch.
+#[tokio::test]
+async fn it_goes_along_to_another_branch() {
+    let dir = project(&[("app.shd", APP)]);
+    let work = dir.path();
+    ok(work, &["save"]);
+    ok(work, &["switch", "formal"]);
+    write(work, "app.shd", &APP.replace("Hello, ${name}!", "Good day, ${name}!"));
+    ok(work, &["save"]);
+    ok(work, &["switch", "main"]);
+
+    let dev = Dev::start(work, &[]);
+    dev.until("1 test passes");
+    assert!(dev.page("/").await.contains("<h1>Hello, you!</h1>"));
+    ok(work, &["switch", "formal"]);
+    let said = dev.until("1 test fails");
+    assert!(said.contains("✓ You work on formal now, at "), "{said}");
+    assert!(dev.page("/").await.contains("<h1>Good day, you!</h1>"));
+    // What is written from now on is about that branch, and what isn't saved comes back with it.
+    write(work, "more.shd", "fn more(): Int { 1 }\n");
+    dev.until("+ more");
+    ok(work, &["switch", "main"]);
+    let said = dev.until("1 test passes");
+    assert!(said.contains("✓ You work on main now, at ") && !said.contains("more"), "{said}");
+    assert!(dev.page("/").await.contains("<h1>Hello, you!</h1>"));
+    ok(work, &["switch", "formal"]);
+    dev.until("1 test fails");
+    #[cfg(unix)]
+    assert!(dev.stop().contains("more.shd isn't saved yet: shadow save"));
+}
+
 #[tokio::test]
 async fn what_the_branch_left_on_an_older_version_goes_on_so_until_it_fits() {
     let sums = "fn total(xs: List<Int>): Text { Int.toText(List.fold(xs, 0, fn(a, b) => a + b)) }\n";

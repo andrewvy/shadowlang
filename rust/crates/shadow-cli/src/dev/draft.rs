@@ -19,7 +19,7 @@ pub struct Drafter {
     pub envs: Environments,
     pub drafts: Arc<Drafts>,
     pub branch: String,
-    /// What the copy is called. No branch that somebody makes has a name like that.
+    /// What the copy is called.
     pub draft: String,
     pub me: String,
     notes: Notes,
@@ -142,14 +142,18 @@ fn take_back(puts: &mut [Put], labels: &[&str], e: &Error, wrong: &mut Vec<(usiz
     back.into_iter().for_each(|at| puts[at].go_back());
 }
 
+/// No branch that somebody makes has a name like that.
+fn draft_of(branch: &str) -> String {
+    format!("{branch}+draft")
+}
+
 pub fn store_err(e: shadow_store::StoreError) -> Error {
     err("store", e.to_string())
 }
 
 impl Drafter {
     pub fn new(envs: Environments, drafts: Arc<Drafts>, notes: Notes, branch: &str, me: &str, lints: LintConfig) -> Drafter {
-        let draft = format!("{branch}+draft");
-        Drafter { envs, drafts, branch: branch.into(), draft, me: me.into(), notes, lints, fitted: HashMap::new(), beside: HashMap::new() }
+        Drafter { envs, drafts, branch: branch.into(), draft: draft_of(branch), me: me.into(), notes, lints, fitted: HashMap::new(), beside: HashMap::new() }
     }
 
     /// Have the branch as the project has it now. Whether it moved.
@@ -159,6 +163,17 @@ impl Drafter {
             self.beside.clear();
         }
         Ok(moved)
+    }
+
+    /// Go over to another branch.
+    pub async fn go_to(&mut self, branch: &str) -> R<()> {
+        self.drafts.follow(branch).await.map_err(store_err)?;
+        self.envs.cb.ns_hash_of(branch).await?;
+        self.drafts.forget(&self.draft).await.map_err(store_err)?;
+        (self.branch, self.draft) = (branch.into(), draft_of(branch));
+        self.fitted.clear();
+        self.beside.clear();
+        Ok(())
     }
 
     /// The version that the branch is at.

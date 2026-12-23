@@ -31,6 +31,9 @@ pub enum Bring {
 
 pub struct Pulling<'a> {
     pub branch: &'a str,
+    /// The branch that the files are on so far, if they go over to this one. Nothing in them is
+    /// anybody's change then: they become what this branch has.
+    pub from: Option<&'a str>,
     /// Who pulls.
     pub me: &'a str,
     pub bring: Bring,
@@ -67,6 +70,8 @@ pub struct Pulled {
     pub both: Vec<Change>,
     /// What it had not.
     pub new: Vec<Change>,
+    /// It is no file of the branch: there was something in it, and nothing of that is left.
+    pub gone: bool,
     note: Option<Saved>,
 }
 
@@ -88,6 +93,7 @@ impl Pull {
 }
 
 /// A file with what others changed of what it has.
+#[derive(Default)]
 pub(super) struct Taken {
     pub(super) text: String,
     pub(super) assets: Vec<(String, Vec<u8>)>,
@@ -103,6 +109,12 @@ pub(super) struct Taken {
     noted: HashMap<String, String>,
     /// The ones that the branch has something newer for, and since which version, if that is known.
     since: HashMap<String, Option<At>>,
+    /// It went over to another branch.
+    over: bool,
+    /// What it had there and can't say as this one has it.
+    pub(super) out: Vec<String>,
+    /// All that it had when it was saved, in order, if it can't be read: it is written anew.
+    pub(super) anew: Vec<String>,
 }
 
 /// What files don't have of what others did on a branch.
@@ -111,15 +123,21 @@ pub async fn pull(envs: &mut Environments, notes: &Notes, files: &[File<'_>], o:
         return Err(Box::new(ShadowError::simple("missing", format!("no branch named '{}'", o.branch))));
     };
     // Nothing is new, unless somebody asks for what they left out before.
-    let seen = o.bring == Bring::Changes || o.bring == Bring::New && notes.seen(o.branch).is_some_and(|seen| seen.at == at);
+    let as_seen = || notes.seen(o.branch).is_some_and(|seen| seen.at == at);
+    let seen = o.from.is_none() && (o.bring == Bring::Changes || o.bring == Bring::New && as_seen());
     let (mut all, mut here) = (vec![], HashSet::new());
     for file in files {
-        let Some(b) = beside(&mut *envs, notes, *file, o.branch, at.clone(), None) else {
+        let Some(b) = beside(&mut *envs, notes, *file, o.from.unwrap_or(o.branch), at.clone(), None) else {
+            if let Some(from) = o.from {
+                let anew = notes.saved(file.path, from).map(|saved| saved.said.into_keys().collect()).unwrap_or_default();
+                all.push(Some(Taken { over: true, anew, ..Default::default() }));
+                continue;
+            }
             shadow_lang::parse_file(file.text).map_err(|e| of(file, e))?;
             return Err(Box::new(ShadowError::simple("missing", format!("{} has a definition twice", file.label))));
         };
         here.extend(b.parts.iter().map(Part::called));
-        all.push(if seen && b.as_saved() { None } else { Some(b.taken(o.me).await?) });
+        all.push(if seen && b.as_saved() { None } else { Some(b.taken(o).await?) });
     }
     let mut pull = Pull { at: at.clone(), ..Default::default() };
     if seen && o.bring == Bring::New {
@@ -139,9 +157,10 @@ pub async fn pull(envs: &mut Environments, notes: &Notes, files: &[File<'_>], o:
 }
 
 impl Beside<'_> {
-    /// The file with what others changed of what it has.
-    async fn taken(mut self, me: &str) -> Result<Taken> {
-        let (verdicts, unsure) = self.verdicts(me).await?;
+    /// The file with what others changed of what it has, or with what another branch has.
+    async fn taken(mut self, o: &Pulling<'_>) -> Result<Taken> {
+        let over = o.from.is_some();
+        let (verdicts, unsure) = if over { (self.over().await?, vec![]) } else { self.verdicts(o.me).await? };
         let today = self.side(&self.now.clone()).await?;
         let nl = newline(self.file.text);
         let (mut text, mut assets) = (self.file.text.to_string(), vec![]);
@@ -149,7 +168,7 @@ impl Beside<'_> {
         let stayed = self.stayed.iter().map(|(i, at)| (self.parts[*i].key(), Some(at.clone())));
         let mut since: HashMap<String, Option<At>> = unsure.iter().map(|c| (c.name.clone(), None)).chain(stayed).collect();
         let mut has: Vec<Option<(String, String)>> = self.parts.iter().map(|p| Some((p.called(), p.key()))).collect();
-        let (mut took, mut both) = (vec![], vec![]);
+        let (mut took, mut both, mut out) = (vec![], vec![], vec![]);
         // From the end, so that the places before it stay right.
         for (i, whose) in verdicts.into_iter().enumerate().rev() {
             let (change, at) = match whose {
@@ -170,6 +189,13 @@ impl Beside<'_> {
                         took.push(change);
                         continue;
                     }
+                    // What it says of this is another branch's.
+                    None if over => {
+                        text.replace_range(whole_lines(&text, self.parts[i].place.clone()), "");
+                        has[i] = None;
+                        out.push(self.parts[i].called());
+                        continue;
+                    }
                     None => (change, Some(at)),
                 },
                 Verdict::Both(change, at) => (change, at),
@@ -177,7 +203,7 @@ impl Beside<'_> {
             since.insert(change.name.clone(), at);
             both.push(change);
         }
-        if took.iter().any(|c| c.became == Became::Deleted) && !text.trim().is_empty() {
+        if (!out.is_empty() || took.iter().any(|c| c.became == Became::Deleted)) && !text.trim().is_empty() {
             // The last one leaves no empty lines at the end.
             text.truncate(text.trim_end().len());
             text.push_str(nl);
@@ -187,7 +213,9 @@ impl Beside<'_> {
         both.reverse();
         let noted = self.parts.iter().filter_map(|p| Some((p.key(), self.noted(p)?.0?))).collect();
         let has = has.into_iter().flatten().collect();
-        Ok(Taken { text, assets, new: vec![], has, imports: self.imports, saved: self.saved, took, both, noted, since })
+        // What it was on another branch says nothing about this one.
+        let saved = self.saved.filter(|_| !over);
+        Ok(Taken { text, assets, new: vec![], has, imports: self.imports, saved, took, both, noted, since, over, out, anew: vec![] })
     }
 
     /// What the branch has for a part, as the file would say it, None where that is gone; and the
@@ -219,11 +247,15 @@ impl Beside<'_> {
 impl Taken {
     /// What becomes of the project's file, and what is noted about it.
     async fn done(self, envs: &mut Environments, notes: &Notes, file: &File<'_>, at: &At, branch: &str) -> Pulled {
-        let Taken { text, assets, new, saved, took, both, noted, mut since, .. } = self;
+        let Taken { text, assets, new, saved, took, both, noted, mut since, over, out, anew, .. } = self;
         let mut note = Saved { at: at.clone(), ..Default::default() };
         let known: Vec<(String, Vec<u8>)> = assets.iter().chain(file.assets).cloned().collect();
         let Some((parts, _)) = parts_of(&File { text: &text, assets: &known, ..*file }) else { return Pulled { both, ..Default::default() } };
         let its = |c: &Change| if let Became::Renamed(to) = &c.became { to.clone() } else { c.name.clone() };
+        let had = !(took.is_empty() && out.is_empty() && anew.is_empty());
+        if over && parts.is_empty() && (had || text.trim().is_empty()) {
+            return Pulled { text: Some(text), took, gone: true, ..Default::default() };
+        }
         let taken: HashSet<String> = took.iter().chain(&new).map(its).collect();
         for p in &parts {
             let key = p.key();
@@ -237,14 +269,14 @@ impl Taken {
                 None => {}
             }
             // What the file changed itself is not what the branch has.
-            let as_there = taken.contains(&key) || noted.get(&key) == Some(&p.digest);
+            let as_there = over || taken.contains(&key) || noted.get(&key) == Some(&p.digest);
             note.said.insert(key, if as_there { p.digest.clone() } else { String::new() });
         }
         if let Some(old) = saved {
             note_gone(&mut envs.cb, notes, file.path, branch, &old, &mut note).await;
         }
         let text = (text != file.text).then_some(text);
-        Pulled { text, assets, took, both, new, note: Some(note) }
+        Pulled { text, assets, took, both, new, gone: false, note: Some(note) }
     }
 
     /// What isn't new to the file: what it has, and what it has under an older name.

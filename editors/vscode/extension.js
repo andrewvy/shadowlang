@@ -16,13 +16,15 @@ const vscode = require("vscode");
 const path = require("node:path");
 const fs = require("node:fs");
 const os = require("node:os");
-const { spawnSync } = require("node:child_process");
+const { execFile, spawnSync } = require("node:child_process");
 const { LanguageClient, TransportKind } = require("vscode-languageclient/node");
 
 /** @type {import("vscode-languageclient/node").LanguageClient | undefined} */
 let client;
 /** @type {vscode.LogOutputChannel} */
 let output;
+/** How to run `shadow` itself. @type {{command: string, env: NodeJS.ProcessEnv} | undefined} */
+let shadow;
 
 // ---------- configuration ----------
 
@@ -65,8 +67,18 @@ function identity() {
   return cfg().get("identity", "") || process.env.SHADOW_AS || `human:${os.userInfo().username.toLowerCase()}`;
 }
 
+/** The branch you browse: the one the setting names, else the one the project's folder is on. */
 function branch() {
-  return cfg().get("branch", "main");
+  return cfg().get("branch", "") || folderBranch();
+}
+
+/** What `shadow switch` notes. */
+function folderBranch() {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(shadowHome(), "config.json"), "utf8")).branch || "main";
+  } catch {
+    return "main";
+  }
 }
 
 /** The environment you are looking at: scopes routes and requests, and is the default for promote, rollback and serve. Empty: all. */
@@ -598,10 +610,27 @@ const branchOf = (node) => node?.b?.name;
 /** @param {any} node */
 const envOf = (node) => node?.e?.env ?? node?.env ?? node?.route?.env;
 
+/** Go to another branch, with the files of the folder unless the setting names a branch. @param {string} b */
+async function goTo(b) {
+  const folder = firstFolder();
+  if (cfg().get("branch", "") || !folder || !shadow) return void (await cfg().update("branch", b, vscode.ConfigurationTarget.Workspace));
+  const inFolder = (/** @type {vscode.TextDocument} */ d) => d.isDirty && d.uri.scheme === "file" && d.uri.fsPath.startsWith(folder + path.sep);
+  if (vscode.workspace.textDocuments.some(inFolder)) return void vscode.window.showWarningMessage("Shadow: save or revert your open files first, then switch.");
+  const { command, env } = shadow;
+  execFile(command, ["switch", b], { cwd: folder, env: { ...env, NO_COLOR: "1" } }, (failed, out, err) => {
+    const [first, ...more] = (failed ? err || failed.message : out).trim().split("\n");
+    if (failed) return void vscode.window.showErrorMessage(`Shadow: ${first}`);
+    if (more.length) output.info([first, ...more].join("\n"));
+    const stays = more.filter((l) => l.trim().startsWith("!")).map((l) => l.trim().slice(2));
+    if (stays.length) vscode.window.showWarningMessage(`Shadow: ${stays.join(". ")}`);
+    else vscode.window.showInformationMessage(`Shadow: ${first.replace(/^✓ /, "")}`);
+  });
+}
+
 /** @param {any} [node] */
 async function switchBranch(node) {
-  const b = branchOf(node) ?? (await pickBranch(`Browse and edit which branch? (now ${branch()})`));
-  if (b) await cfg().update("branch", b, vscode.ConfigurationTarget.Workspace);
+  const b = branchOf(node) ?? (await pickBranch(`Work on which branch? (now ${branch()})`));
+  if (b && b !== branch()) await goTo(b);
 }
 
 /** @param {any} [node] */
@@ -611,7 +640,7 @@ async function fork(node) {
   if (!to) return;
   if (await act("shadow/fork", { from, to })) {
     const sw = await vscode.window.showInformationMessage(`Switch to ${to}?`, "Switch");
-    if (sw) await cfg().update("branch", to, vscode.ConfigurationTarget.Workspace);
+    if (sw) await goTo(to);
   }
 }
 
@@ -910,11 +939,12 @@ function checkShadow(shadow) {
 /** @param {vscode.ExtensionContext} context */
 async function start(context) {
   client = undefined;
-  const shadow = shadowPath(context);
-  const bad = checkShadow(shadow);
+  const command = shadowPath(context);
+  const bad = checkShadow(command);
   if (bad) return startupError(bad);
   const env = { ...process.env, SHADOW_HOME: shadowHome(), SHADOW_AS: identity() };
-  const run = { command: shadow, args: ["lsp"], options: { env }, transport: TransportKind.stdio };
+  shadow = { command, env };
+  const run = { command, args: ["lsp"], options: { env }, transport: TransportKind.stdio };
   output.info(`starting: ${run.command} ${run.args.join(" ")}  (SHADOW_HOME=${env.SHADOW_HOME}, saving as ${env.SHADOW_AS})`);
   const c = new LanguageClient(
     "shadowlang",
@@ -922,7 +952,7 @@ async function start(context) {
     { run, debug: run },
     {
       documentSelector: [{ scheme: "file", language: "shadowlang" }, { scheme: "shadow" }, { scheme: "untitled", language: "shadowlang" }],
-      initializationOptions: { branch: branch() },
+      initializationOptions: { branch: cfg().get("branch", "") || undefined },
       outputChannel: output,
     },
   );
@@ -951,7 +981,7 @@ async function activate(context) {
   const envItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 49);
   const showStatus = () => {
     branchItem.text = `$(git-branch) ${branch()}`;
-    branchItem.tooltip = "Shadowlang branch you browse and edit. Click to switch.";
+    branchItem.tooltip = "Shadowlang branch you work on. Click to switch.";
     branchItem.command = "shadowlang.switchBranch";
     branchItem.show();
     envItem.text = `$(server-environment) ${environment() || "all envs"}`;
@@ -961,8 +991,17 @@ async function activate(context) {
   };
   showStatus();
   registerControls(context);
+  // `shadow switch` in a terminal.
+  const switched = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(shadowHome()), "config.json"));
+  const follow = () => {
+    showStatus();
+    refreshAll();
+  };
+  switched.onDidChange(follow);
+  switched.onDidCreate(follow);
   context.subscriptions.push(
     output,
+    switched,
     branchItem,
     envItem,
     vscode.workspace.registerFileSystemProvider("shadow", shadowFs, { isCaseSensitive: true }),

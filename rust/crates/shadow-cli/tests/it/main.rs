@@ -44,6 +44,7 @@ mod standing;
 mod std_upgrade;
 mod story;
 mod surface;
+mod switch;
 #[cfg(target_os = "linux")]
 mod terminal;
 mod together;

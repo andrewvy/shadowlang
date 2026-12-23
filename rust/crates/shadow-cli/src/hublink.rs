@@ -14,6 +14,7 @@ use shadow_codebase::BranchPtr;
 use shadow_codebase::docs::{DOCS_REF, DocsPtr};
 use shadow_deploy::env::PromoteOptions;
 use shadow_store::{ObjectStore, StoreError};
+use shadow_tools::folder;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -272,7 +273,7 @@ pub async fn link(root: PathBuf, slug: &str, store: &str, handle: &str, own: Own
         Some(ws) => own_branches(ws).await?,
         None => vec![],
     };
-    let cfg = linked_config(read_config(&root), store, handle);
+    let mut cfg = linked_config(read_config(&root), store, handle);
     let mut there = open_configured(root.clone(), cfg.clone(), None, Data::Beside, Ok)?;
     let mut out = Linked { brought: None, left: false, definitions: 0, environments: vec![], notes: vec![] };
     match (&mut here, own) {
@@ -319,6 +320,14 @@ pub async fn link(root: PathBuf, slug: &str, store: &str, handle: &str, own: Own
             let none = bare && there.envs.list().await?.is_empty();
             fill_workspace(&mut there, none, true).await?;
         }
+    }
+    // The files are of the branch that they were of, or of the one that this went to.
+    let was = folder::branch(&cfg).to_string();
+    let is_there = there.envs.cb.get_branch(&was).await?.is_some();
+    match out.brought.as_ref().and_then(|b| b.to_review.as_deref()) {
+        Some(review) if was == "main" || !is_there => folder::set_branch(&mut cfg, review),
+        _ if !is_there => folder::set_branch(&mut cfg, "main"),
+        _ => {}
     }
     write_config(&root, &cfg)?;
     remember_trust_root(&mut there).await;

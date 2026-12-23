@@ -111,11 +111,6 @@ impl Change {
     }
 }
 
-/// The flag that a command takes for a branch.
-pub fn on(branch: &str) -> String {
-    if branch == "main" { String::new() } else { format!(" --on {branch}") }
-}
-
 /// The ones that one change did the same to, together. One that was renamed stands alone.
 pub fn grouped(changes: &[Change]) -> Vec<Vec<&Change>> {
     // What uses a renamed definition reads differently too, and nobody changed it.
@@ -162,9 +157,9 @@ pub fn newer(look: &Look, branch: &str, changes: &[Change], stays: bool) -> Vec<
 }
 
 /// The command that saves these files, or all of a project without any.
-pub(super) fn saves(files: &[&str], branch: &str) -> String {
+pub(super) fn saves(look: &Look, files: &[&str], branch: &str) -> String {
     let files: String = files.iter().map(|f| format!(" {f}")).collect();
-    format!("shadow save{files}{}", on(branch))
+    format!("shadow save{files}{}", look.on(branch))
 }
 
 /// The files that have these.
@@ -184,14 +179,14 @@ pub fn who_has(changes: &[Change]) -> (&'static str, &'static str) {
 }
 
 /// The command that brings what a branch has newer into its files.
-pub fn pulls(branch: &str, changes: &[Change]) -> String {
+pub fn pulls(look: &Look, branch: &str, changes: &[Change]) -> String {
     const NAMED: usize = 3;
     let files: String = match files_of(changes) {
         // All that were saved before.
         many if many.len() > NAMED => String::new(),
         few => few.iter().map(|f| format!(" {f}")).collect(),
     };
-    format!("shadow pull{files}{}", on(branch))
+    format!("shadow pull{files}{}", look.on(branch))
 }
 
 /// The command that saves what the files have of these as it is, for somebody who goes back to that

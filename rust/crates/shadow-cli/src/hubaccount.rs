@@ -14,7 +14,8 @@ use crate::workspace::{R, err, err_help, folder_of, open_workspace, read_config,
 use crate::{Args, starter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use shadow_tools::saved::on;
+use shadow_deploy::look::Look;
+use shadow_tools::folder;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -618,6 +619,7 @@ pub fn joined(s: &HubSession, slug: &str, root: &Path, l: &Linked, wrote: &Wrote
             "project": slug,
             "page": page,
             "store": format!("{}/p/{slug}", s.url),
+            "branch": folder::branch(&read_config(root)),
             "definitions": l.definitions,
             "environments": l.environments,
             "brought": brought,
@@ -669,13 +671,14 @@ pub fn joined(s: &HubSession, slug: &str, root: &Path, l: &Linked, wrote: &Wrote
         eprintln!("  {n}");
     }
     if let Some(b) = l.brought.as_ref().and_then(|b| b.to_review.as_ref()) {
-        eprintln!("\nTo review and merge it into main:\n  shadow request open {b} --title \"First code\"");
+        eprintln!("\nThis folder works on {b} now. To have it reviewed and merged into main:\n  shadow request open \"First code\"");
     }
-    let files = says(&aside(), how.branch, wrote, starter::rows(&aside(), &started));
+    let look = Look { branch: Some(folder::branch(&read_config(root)).into()), ..aside() };
+    let files = says(&look, how.branch, wrote, starter::rows(&look, &started));
     if !files.is_empty() {
         eprintln!("\n{}", files.join("\n"));
     }
-    let on = on(how.branch);
+    let on = look.on(how.branch);
     let mut next = vec![];
     next.extend(away.map(|folder| format!("cd {}", quoted(folder))));
     if wrote.files.is_empty() && !empty && has_no_code(root) {

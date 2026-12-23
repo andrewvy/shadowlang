@@ -340,6 +340,47 @@ async fn controls_branches_environments_promotion_rollback_tests_and_runs_body()
 }
 
 #[test]
+fn files_are_looked_at_beside_the_branch_that_the_folder_is_on() {
+    big_stack(files_are_looked_at_beside_the_branch_that_the_folder_is_on_body);
+}
+
+async fn files_are_looked_at_beside_the_branch_that_the_folder_is_on_body() {
+    let home = tempfile::tempdir().unwrap();
+    let mut ws = init(home.path(), "human:morgan").await;
+    edit(&mut ws, "fn price(): Int { 5 }", "human:morgan", "price").await;
+    ws.envs.cb.fork("main", "cart").await.unwrap();
+    let on = |branch: &str| std::fs::write(home.path().join("config.json"), json!({ "branch": branch }).to_string()).unwrap();
+    on("cart");
+    let mut c = Client::in_process(home.path(), "human:morgan", None);
+    c.request("initialize", json!({ "capabilities": {} })).await;
+    c.notify("initialized", json!({})).await;
+
+    let (count, total) = ("file:///work/count.shd", "file:///work/total.shd");
+    let saved = c.request("shadow/save", json!({ "uri": count, "text": "fn count(): Int { 2 }\n" })).await;
+    assert!(saved["message"].as_str().unwrap().starts_with("patched count on cart "), "{saved}");
+    let text = "fn total(): Int { price() * count() }\n";
+    c.notify("textDocument/didOpen", json!({ "textDocument": { "uri": total, "languageId": "shadowlang", "version": 1, "text": text } })).await;
+    assert_eq!(c.diagnostics(total).await, Vec::<Value>::new());
+
+    // `count` isn't on main. The file is looked at again as soon as anything is asked for.
+    on("main");
+    c.request("workspace/symbol", json!({ "query": "price" })).await;
+    let said = c.diagnostics(total).await;
+    assert!(said[0]["message"].as_str().unwrap().contains("unknown name `count`"), "{said:?}");
+    // A file that says which branch it is from stays with that one.
+    let of_cart = format!("// Shadowlang workbench · branch cart\n\n{text}");
+    c.notify("textDocument/didChange", json!({ "textDocument": { "uri": total, "version": 2 }, "contentChanges": [{ "text": of_cart }] })).await;
+    assert_eq!(c.diagnostics(total).await, Vec::<Value>::new());
+
+    // An editor that browses a branch of its own stays there.
+    let mut c = Client::in_process(home.path(), "human:morgan", None);
+    c.request("initialize", json!({ "capabilities": {}, "initializationOptions": { "branch": "cart" } })).await;
+    c.notify("initialized", json!({})).await;
+    let found = c.request("workspace/symbol", json!({ "query": "count" })).await;
+    assert!(found.as_array().unwrap().iter().any(|s| s["name"] == "count"), "{found}");
+}
+
+#[test]
 fn a_failed_test_says_what_was_false() {
     big_stack(a_failed_test_says_what_was_false_body);
 }

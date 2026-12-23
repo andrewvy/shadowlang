@@ -146,9 +146,10 @@ pub(crate) async fn of(ws: &mut Workspace, env: &str, on: Option<&str>) -> R<Opt
     Ok(place.map(|x| said(x).into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(": ")))
 }
 
-/// Every branch: what it has now, and how far that is from `branch`, which comes first.
+/// Every branch: what it has now, and how far that is from `branch`, which comes first. The one that
+/// this folder works on has a mark.
 pub(crate) async fn branches(ws: &mut Workspace, on: Option<&str>, json: bool) -> R<u8> {
-    let (look, branch) = (look(ws), beside(ws, on).await?);
+    let (look, branch, here) = (look(ws), beside(ws, on).await?, ws.branch().to_string());
     let all = ws.envs.branch_places(branch).await?;
     let row = |(b, x): &(String, Place)| {
         let stands = match x.ahead {
@@ -156,9 +157,14 @@ pub(crate) async fn branches(ws: &mut Workspace, on: Option<&str>, json: bool) -
             Some(0) => format!("{branch} has all of it"),
             _ => x.stands().unwrap_or_default(),
         };
-        vec![look.bold(b), x.ns.as_deref().map(|ns| look.version(ns)).unwrap_or_default(), stands]
+        let mark = match all.len() {
+            1 => String::new(),
+            _ if *b == here => look.green("* "),
+            _ => "  ".into(),
+        };
+        vec![mark + &look.bold(b), x.ns.as_deref().map(|ns| look.version(ns)).unwrap_or_default(), stands]
     };
-    let data = all.iter().map(|(b, x)| json!({ "branch": b, "ns": x.ns, "ahead": x.ahead, "behind": x.behind, "change": x.change() }));
+    let data = all.iter().map(|(b, x)| json!({ "branch": b, "here": *b == here, "ns": x.ns, "ahead": x.ahead, "behind": x.behind, "change": x.change() }));
     out(json, &with_changes(&look, all.iter().map(row).collect(), &all), data.collect());
     Ok(0)
 }

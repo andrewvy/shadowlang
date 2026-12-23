@@ -9,7 +9,6 @@ use shadow_deploy::records::{Evidence, TestResult};
 use shadow_deploy::routes::Router;
 use shadow_deploy::{brings, tested};
 use shadow_lang::diagnostics::{RenderOpts, render, to_diag};
-use shadow_tools::saved;
 use std::sync::LazyLock;
 
 /// The errors of a file that are shown. The rest often follow from them.
@@ -133,10 +132,10 @@ pub fn waits(labels: &[&str], wrong: &[&str]) -> String {
 }
 
 /// The files that nobody has saved, and how to. `all`: they are all that the project has.
-pub fn unsaved(labels: &[&str], all: bool, branch: &str) -> String {
+pub fn unsaved(look: &Look, labels: &[&str], all: bool, branch: &str) -> String {
     let files: String = if all { String::new() } else { labels.iter().map(|l| format!(" {l}")).collect() };
     let are = if labels.len() == 1 { "isn't" } else { "aren't" };
-    format!("{} {are} saved yet: shadow save{files}{}", these(labels), saved::on(branch))
+    format!("{} {are} saved yet: shadow save{files}{}", these(labels), look.on(branch))
 }
 
 /// A line of the server's log for whoever writes the app. None: it says how far the server is with
@@ -185,10 +184,13 @@ mod tests {
 
     #[test]
     fn it_ends_with_how_to_save() {
-        assert_eq!(unsaved(&["app.shd"], true, "main"), "app.shd isn't saved yet: shadow save");
-        assert_eq!(unsaved(&["app.shd"], false, "main"), "app.shd isn't saved yet: shadow save app.shd");
-        assert_eq!(unsaved(&["a.shd", "b.shd"], false, "sketch"), "a.shd and b.shd aren't saved yet: shadow save a.shd b.shd --on sketch");
-        assert_eq!(unsaved(&["a", "b", "c", "d"], true, "main"), "4 files aren't saved yet: shadow save");
+        let look = Look::default();
+        assert_eq!(unsaved(&look, &["app.shd"], true, "main"), "app.shd isn't saved yet: shadow save");
+        assert_eq!(unsaved(&look, &["app.shd"], false, "main"), "app.shd isn't saved yet: shadow save app.shd");
+        assert_eq!(unsaved(&look, &["a.shd", "b.shd"], false, "sketch"), "a.shd and b.shd aren't saved yet: shadow save a.shd b.shd --on sketch");
+        assert_eq!(unsaved(&look, &["a", "b", "c", "d"], true, "main"), "4 files aren't saved yet: shadow save");
+        let sketch = Look { branch: Some("sketch".into()), ..look };
+        assert_eq!(unsaved(&sketch, &["app.shd"], true, "sketch"), "app.shd isn't saved yet: shadow save");
     }
 
     #[test]

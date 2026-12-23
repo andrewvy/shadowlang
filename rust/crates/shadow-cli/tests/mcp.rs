@@ -269,6 +269,8 @@ fn normalize(lines: &[String], work: &Path, shared: &HashSet<String>) -> Vec<Str
     // type searches list their builtins, and its lists of effects name them.
     // Http.get and Http.fetch became Http.read after it, and Http.forward performs Net now.
     let removed_builtins = Regex::new(r#"(\\n|\n)builtin +(Email\.send|Payments\.charge|Http\.get|Http\.fetch|Http\.forward) :[^\\\n"]*"#).unwrap();
+    // A project's folder is on a branch since then, which is the one that a tool takes by itself.
+    let default_branch = Regex::new(r#""branch":\{"type":"string","description":"[^"]*"\}"#).unwrap();
     let op = Regex::new(r#",\\"op\\":\{\\"start\\":\{[^}]*\},\\"end\\":\{[^}]*\}\}"#).unwrap();
     lines
         .iter()
@@ -285,6 +287,7 @@ fn normalize(lines: &[String], work: &Path, shared: &HashSet<String>) -> Vec<Str
                 .replace("`Http`, `Net`, `Clock`", "`Http`, `Clock`")
                 .replace("Log, Config, RateLimit, CodeStore, Objects, Seal, Secrets, Test, Events", "Log, Events");
             let s = op.replace_all(&s, "").to_string();
+            let s = default_branch.replace_all(&s, r#""branch":{"type":"string"}"#).replace("namespace is now", "main is now");
             // Added after the reference was frozen: the Jobs effect (in effect lists and in the
             // grants of `shadow init`'s dev environment), its error S0406 in the explain index, and
             // S0108 (a bad `\\u` escape in text).

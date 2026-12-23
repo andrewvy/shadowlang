@@ -522,7 +522,7 @@ async fn whatever_waits_is_in_one_list() {
     w.run("agent:claude", &["fork", "main", "polite"]).with(0);
     edit(&w, "agent:claude", "polite", "hello", "Say hello");
     let e = w.run("agent:claude", &["request", "open", "polite"]).with(0);
-    assert_eq!(e.out, "opened #1  Say hello\n  shadow request show 1\n");
+    assert_eq!(e.out, "✓ Opened #1  Say hello\n  shadow request show 1\n");
     let e = w.run("agent:claude", &["request", "open", "polite"]).with(1);
     assert!(e.err.contains("'polite' is offered for main already, as request #1: offers all that it has"), "{}", e.err);
 

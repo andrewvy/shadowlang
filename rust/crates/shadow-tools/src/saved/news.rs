@@ -1,6 +1,7 @@
 //! What a branch has that no file of the project does, brought into them.
 
 use super::change::{Became, Change};
+use super::compare::now;
 use super::layout::{Joins, Kind, Piece, There, join, text_of};
 use super::notes::{At, Notes};
 use super::pulled::{Bring, Pulling, Taken};
@@ -69,8 +70,10 @@ pub(super) async fn missing(cb: &mut Codebase, at: &At, here: &HashSet<String>) 
 }
 
 /// What is new to the project of what no file has, and whether the files have only little of the
-/// branch: some files of a large project are no place for all the rest of it.
-async fn fresh(cb: &mut Codebase, notes: &Notes, branch: &str, v: &Version, missing: HashSet<String>) -> (HashSet<String>, bool) {
+/// branch: some files of a large project are no place for all the rest of it. `was`: the branch that
+/// the files are on so far, if they go over to this one.
+async fn fresh(cb: &mut Codebase, notes: &Notes, branch: &str, was: Option<&Version>, v: &Version, missing: HashSet<String>) -> (HashSet<String>, bool) {
+    let other = |k: &str| was.is_some_and(|was| !was.keys.contains(k));
     let seen = notes.seen(branch);
     let since = match &seen {
         Some(seen) => Version::read(cb, &seen.at).await.ok().map(|was| was.lacks(v, &seen.left)),
@@ -78,12 +81,12 @@ async fn fresh(cb: &mut Codebase, notes: &Notes, branch: &str, v: &Version, miss
     };
     let (all, have) = (missing.len(), v.keys.len() - missing.len());
     let mut new = missing;
-    new.retain(|k| since.as_ref().is_none_or(|since| since.contains(k)));
+    new.retain(|k| other(k) || since.as_ref().is_none_or(|since| since.contains(k)));
     let little = if since.is_some() { all - new.len() > have } else { all > have };
     // What somebody took out of a file since, or away with it, stays out.
     let had = notes.all(branch).into_iter().filter(|(_, s)| seen.as_ref().is_none_or(|seen| s.time > seen.time));
     let had: HashSet<String> = had.flat_map(|(_, s)| s.said.into_keys().chain(s.gone.into_keys())).collect();
-    new.retain(|k| !had.contains(k));
+    new.retain(|k| other(k) || !had.contains(k));
     (new, little)
 }
 
@@ -92,18 +95,30 @@ pub(super) async fn news(envs: &mut Environments, notes: &Notes, files: &[File<'
     let v = Version::read(&mut envs.cb, at).await?;
     let here: HashSet<&str> = taken.iter().flat_map(|t| t.known()).collect();
     let mut new: HashSet<String> = v.keys.iter().filter(|k| !here.contains(k.as_str())).cloned().collect();
-    let left = notes.seen(o.branch).map(|seen| seen.left).unwrap_or_default();
+    let on = o.from.unwrap_or(o.branch);
+    let left = notes.seen(on).map(|seen| seen.left).unwrap_or_default();
+    let mut news = News::default();
     if o.bring == Bring::New {
-        let missing = new.len();
-        let (some, little) = fresh(&mut envs.cb, notes, o.branch, &v, new).await;
-        new = some;
+        let was = match o.from {
+            Some(from) => {
+                let at = now(&mut envs.cb, from).await?.unwrap_or_default();
+                Some(Version::read(&mut envs.cb, &at).await?)
+            }
+            None => None,
+        };
+        // What files had, and have to say in another way.
+        let again: HashSet<String> = taken.iter().flat_map(|t| t.out.iter().chain(&t.anew)).filter(|k| new.contains(*k)).cloned().collect();
+        let missing = new.len() - again.len();
+        let (some, little) = fresh(&mut envs.cb, notes, on, was.as_ref(), &v, new).await;
         if little {
-            let mut out: Vec<String> = new.into_iter().collect();
-            out.sort();
-            return Ok(News { out, missing, left, ..Default::default() });
+            news.out = some.into_iter().filter(|k| !again.contains(k)).collect();
+            news.out.sort();
+            (news.missing, news.left) = (missing, left.clone());
+            new = again;
+        } else {
+            new = some.into_iter().chain(again).collect();
         }
     }
-    let mut news = News::default();
     if new.is_empty() {
         return Ok(news);
     }
@@ -114,7 +129,8 @@ pub(super) async fn news(envs: &mut Environments, notes: &Notes, files: &[File<'
     cb.preload_docs(docs.chain(pages).collect()).await;
     let (pieces, behind) = pieces(cb, &v.ns, &v.map, Some(&new)).await?;
     news.behind = behind.into_iter().filter(|(n, _)| new.contains(n)).collect();
-    news.left = news.behind.iter().map(|(n, _)| n.clone()).collect();
+    news.left.retain(|n| !new.contains(n));
+    news.left.extend(news.behind.iter().map(|(n, _)| n.clone()));
     news.behind.retain(|(n, _)| o.bring == Bring::All || !left.contains(n));
     let by = who(envs, o.branch, &new).await;
     let change = |key: String, file: &str| Change {
@@ -128,12 +144,19 @@ pub(super) async fn news(envs: &mut Environments, notes: &Notes, files: &[File<'
     };
     let code: Vec<usize> = (0..files.len()).filter(|i| files[*i].guide.is_none()).collect();
     let stem = |i: usize| files[i].path.strip_suffix(".shd").unwrap_or(files[i].path);
-    let there: Vec<There> = code.iter().map(|i| There { file: stem(*i).into(), keys: taken[*i].has.iter().map(|(key, _)| &**key).collect() }).collect();
-    let goes: Vec<(String, Vec<Group>)> = join(&pieces, &new, &there).into_iter().map(|(file, its)| (file, groups(&pieces, its))).collect();
     let mut places = Places::default();
     for i in &code {
         files[*i].assets.iter().for_each(|(path, bytes)| places.taken(stem(*i), path, bytes));
     }
+    for i in &code {
+        for key in std::mem::take(&mut taken[*i].anew) {
+            let Some(piece) = pieces.iter().find(|p| p.key() == key).filter(|_| new.remove(&key)) else { continue };
+            add(&mut envs.cb, &v, &mut places, stem(*i), &files[*i], taken[*i], vec![(None, vec![piece.clone()])]).await?;
+            taken[*i].has.push((key.clone(), key));
+        }
+    }
+    let there: Vec<There> = code.iter().map(|i| There { file: stem(*i).into(), keys: taken[*i].has.iter().map(|(key, _)| &**key).collect() }).collect();
+    let goes: Vec<(String, Vec<Group>)> = join(&pieces, &new, &there).into_iter().map(|(file, its)| (file, groups(&pieces, its))).collect();
     let cb = &mut envs.cb;
     for (file, groups) in goes {
         let keys: Vec<String> = groups.iter().flat_map(|(_, its)| its).map(Piece::key).collect();
