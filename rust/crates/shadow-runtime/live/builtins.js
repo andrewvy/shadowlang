@@ -155,9 +155,10 @@ const readInt = j => {
 };
 const readList = read => j => Array.isArray(j) ? readParts(j, x => read(x), (_, i) => "[" + i + "]") : expected("a list", j);
 const readOption = read => j => j === null ? null : some(read(j));
+// A field that isn't there is its default, if it has one.
 const readFields = (name, fields) => j => {
   if (!isObject(j)) expected("an object (" + name.replace(/~\d+$/, "") + ")", j);
-  return Object.fromEntries(readParts(fields, ([k, read, word]) => [k, Object.hasOwn(j, k) ? read(j[k]) : word ? misread("missing (expected " + word + ")") : null], ([k]) => "." + k));
+  return Object.fromEntries(readParts(fields, ([k, read, word, ...by]) => [k, Object.hasOwn(j, k) ? read(j[k]) : by.length ? by[0] : word ? misread("missing (expected " + word + ")") : null], ([k]) => "." + k));
 };
 const readTag = tags => j => {
   const bare = typeof j == "string", name = bare ? j : isObject(j) && Object.hasOwn(j, "tag") ? j.tag : 0, it = tags.find(t => t[0] === name);
@@ -174,12 +175,13 @@ const reading = read => j => {
   try { return tag("Ok", read(j)); } catch (e) { if (e instanceof Misread) return tag("Err", told(e.wrong.map(([at, says]) => (at && at.replace(/^\./, "") + ": ") + says))); throw e; }
 };
 const decode = read => j => { const r = reading(read)(j); return r.$ === "Ok" ? r : tag("Err", { code: "bad_request", message: r.a[0], status: 400 }); };
-// A form's fields, as a record has them.
+// A form's fields, as a record has them. One that is left out is its default, and so is a number that is empty.
 const form = fields => got => {
   if (!isObject(got)) return tag("Err", "the form sent no fields");
   const out = {}, wrong = [];
-  for (const [name, kind] of fields) {
+  for (const [name, kind, ...by] of fields) {
     const is = Object.hasOwn(got, name) && typeof got[name] == "string", raw = is ? got[name] : "", empty = !Text_trim(raw), n = kind === 1 || kind === 4 ? Text_toInt(raw) : null;
+    if (by.length && (kind === 1 ? empty : !is)) { out[name] = by[0]; continue; }
     if (kind === 1 && empty) wrong.push(name + " is required");
     else if ((kind === 1 || kind === 4 && !empty) && n === null) wrong.push(name + " must be a whole number");
     out[name] = kind === 0 ? raw : kind === 2 ? is && raw !== "false" : empty ? null : kind === 3 ? raw : n;

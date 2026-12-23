@@ -178,6 +178,34 @@ async fn a_default_is_plain_data_of_its_fields_type() {
     assert!(said.contains("longer than 16 KB"), "{said}");
 }
 
+/// A default is for rows and requests. Where code leaves the field out, the error offers its value.
+#[tokio::test]
+async fn code_writes_a_field_that_has_a_default() {
+    let mut cb = fresh().await;
+    let src = r#"type Money = { cents: Int }
+type Level = Low | High(Int)
+type Task = { title: Text, #[default(High(-1))] level: Level, #[default(Money { cents: 5 })] price: Money, #[default(0)] rank: Int }"#;
+    cb.edit("main", &request(src)).await.unwrap();
+    for (given, notes, help, text, how) in [
+        ("title: \"t\", price: Money { cents: 1 }, rank: 1", 1, "write its default here: `level: High(-1)`", ", level: High(-1)", "maybe"),
+        ("title: \"t\", level: Low", 1, "write their defaults here", ", price: Money { cents: 5 }, rank: 0", "maybe"),
+        ("level: Low, price: Money { cents: 1 }", 1, "fill them with typed holes", ", rank: 0, title: ?title", "placeholder"),
+        ("level: Low, price: Money { cents: 1 }, rank: 1", 0, "fill them with typed holes", ", title: ?title", "placeholder"),
+    ] {
+        let src = format!("fn task(): Task {{ Task {{ {given} }} }}");
+        let e = cb.edit("main", &request(&src)).await.err().unwrap().to_json();
+        let e = e.pointer("/errors/0").unwrap_or(&e);
+        assert_eq!(e["id"], "S0304", "{e}");
+        let first = &e["help"][0];
+        assert!(first["message"].as_str().unwrap().starts_with(help), "{e}");
+        assert_eq!((first["edits"][0]["text"].as_str(), first["applicability"].as_str()), (Some(text), Some(how)));
+        let said = e["notes"].as_array().map_or(0, |n| n.iter().filter(|n| n.as_str().unwrap().contains("code writes every field")).count());
+        assert_eq!(said, notes, "{e}");
+        let fixed = src.replace(&format!("{given} "), &format!("{given}{text} "));
+        cb.edit("main", &request(&fixed)).await.unwrap_or_else(|e| panic!("{fixed}: {}", e.to_json()));
+    }
+}
+
 #[tokio::test]
 async fn a_type_stays_when_its_default_is_no_value_any_more() {
     let mut cb = fresh().await;

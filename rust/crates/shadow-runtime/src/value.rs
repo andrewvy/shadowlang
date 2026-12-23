@@ -12,7 +12,7 @@ use crate::regions::Scoped;
 use base64::Engine;
 use indexmap::IndexMap;
 use shadow_core::ast::{Def, Expr, Type};
-use shadow_core::hash::{short_hash, write_number, write_string};
+use shadow_core::hash::{short_hash, utf16_cmp, write_number, write_string};
 use shadow_lang::core::{reads, settled};
 use std::fmt;
 use std::sync::Arc;
@@ -238,6 +238,12 @@ impl Fields {
             FieldsRepr::Big(m) => m.shift_remove(k),
         }
     }
+    fn sort_by_name(&mut self) {
+        match &mut self.0 {
+            FieldsRepr::Small(v) => v.sort_by(|(a, _), (b, _)| utf16_cmp(a, b)),
+            FieldsRepr::Big(m) => m.sort_by(|a, _, b, _| utf16_cmp(a, b)),
+        }
+    }
     pub fn retain(&mut self, mut keep: impl FnMut(&Text, &mut Value) -> bool) {
         match &mut self.0 {
             FieldsRepr::Small(v) => v.retain_mut(|(k, x)| keep(k, x)),
@@ -342,9 +348,10 @@ impl std::ops::Index<&str> for Fields {
     }
 }
 
-/// A record's fields. The names are shared by every record built from the same literal (the
-/// compiler makes them once per shape), so building a record allocates only its values, and
-/// a field is found by comparing a few short names, with no hashing.
+/// A record's fields, in the order of their names however it was made, so that equal records are
+/// the same JSON. The names are shared by every record built from the same literal (the compiler
+/// makes them once per shape), so building a record allocates only its values, and a field is
+/// found by comparing a few short names, with no hashing.
 #[derive(Clone)]
 pub struct Record {
     keys: Arc<[String]>,
@@ -356,7 +363,7 @@ pub struct Record {
 pub type RecVals = smallvec::SmallVec<[Value; 4]>;
 
 impl Record {
-    /// A record with these names and values, in the same order. Names must be distinct.
+    /// A record with these names and values, in the same order. Names must be distinct and sorted.
     pub fn new(keys: Arc<[String]>, vals: Vec<Value>) -> Record {
         Record::with(keys, RecVals::from_vec(vals))
     }
@@ -399,16 +406,17 @@ impl Record {
     pub fn contains_key(&self, k: &str) -> bool {
         self.index_of(k).is_some()
     }
-    /// Set field `k`, adding it at the end if the record has none (which gives this record
-    /// names of its own). Returns the old value.
+    /// Set field `k`, adding it if the record has none (which gives this record names of its own).
+    /// Returns the old value.
     pub fn insert(&mut self, k: String, v: Value) -> Option<Value> {
         match self.index_of(&k) {
             Some(i) => Some(std::mem::replace(&mut self.vals[i], v)),
             None => {
+                let at = self.keys.partition_point(|n| utf16_cmp(n, &k).is_lt());
                 let mut keys = self.keys.to_vec();
-                keys.push(k);
+                keys.insert(at, k);
                 self.keys = keys.into();
-                self.vals.push(v);
+                self.vals.insert(at, v);
                 None
             }
         }
@@ -429,7 +437,8 @@ impl Record {
 }
 
 impl From<Fields> for Record {
-    fn from(f: Fields) -> Record {
+    fn from(mut f: Fields) -> Record {
+        f.sort_by_name();
         let (keys, vals): (Vec<String>, RecVals) = f.into_iter().map(|(k, v)| (String::from(k.as_str()), v)).unzip();
         Record { keys: keys.into(), vals }
     }
@@ -1841,6 +1850,25 @@ const _: () = assert!(std::mem::size_of::<Value>() == 24);
 #[cfg(test)]
 mod fields_tests {
     use super::*;
+
+    /// Equal records are the same JSON, whoever made them.
+    #[test]
+    fn a_record_has_its_fields_by_name_however_it_was_made() {
+        for n in [1usize, 2, 8, 9, 40] {
+            let names: Vec<String> = (0..n).map(|i| format!("f{i:02}")).collect();
+            let int = |name: &String| (Text::from(name.as_str()), Value::Int(names.binary_search(name).unwrap() as i64));
+            let whole = Value::rec(names.iter().map(int).collect());
+            let text = to_json(&whole).to_string();
+            assert_eq!(to_json(&Value::rec(names.iter().rev().map(int).collect())).to_string(), text);
+            let mut one_by_one = Record::from(Fields::new());
+            for name in names.iter().step_by(2).chain(names.iter().skip(1).step_by(2)) {
+                one_by_one.insert(name.clone(), int(name).1);
+            }
+            assert_eq!(to_json(&Value::Rec(Arc::new(one_by_one))).to_string(), text);
+            let other_way: serde_json::Map<_, _> = names.iter().rev().map(|name| (name.clone(), int(name).1.as_int().into())).collect();
+            assert_eq!(to_json(&from_json(&serde_json::json!({ "$": "rec", "f": other_way })).unwrap()).to_string(), text);
+        }
+    }
 
     #[test]
     fn fields_keep_order_and_answers_past_the_small_size() {

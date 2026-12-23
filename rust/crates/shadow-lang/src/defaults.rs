@@ -1,4 +1,5 @@
-//! `#[default(0)] priority: Int`: what a field is in a row from before it was there.
+//! `#[default(0)] priority: Int`: what a field is in a row from before it was there, and in a
+//! request that leaves it out.
 //!
 //! A default is plain data, written as code writes it: a number, a text, a list, a record, a
 //! constructor. Its type keeps it as the JSON that the runtime has for the value
@@ -149,9 +150,9 @@ impl Reading<'_> {
                         return wrong(x, format!("a second `{f}`"));
                     }
                 }
-                match ts.iter().find(|(f, _)| !out.contains_key(f)) {
-                    Some((f, _)) => wrong(x, format!("the field `{f}` is missing")),
-                    None => Ok(json!({ "$": "rec", "f": out })),
+                match ts.iter().map(|(f, _)| out.remove_entry(f).ok_or(f)).collect::<Result<Map<_, _>, _>>() {
+                    Ok(fields) => Ok(json!({ "$": "rec", "f": fields })),
+                    Err(f) => wrong(x, format!("the field `{f}` is missing")),
                 }
             }
             (Shape::Variants(h, vs), ExprKind::Ctor { type_, ctor, args, .. }) if same_type(type_, &h) => {
@@ -254,34 +255,41 @@ enum Lost {
     Unknown,
 }
 
-/// The code that gives a default, for its type as that is now. None if it is not a value of it.
+/// A default as it is written, for its type as that is now. None if it is not a value of it.
 pub fn written(j: &J, t: &Type, defs: TypeDefs) -> Option<Expr> {
-    code(j, t, defs).ok()
+    code(j, t, defs, &std_written).ok()
+}
+
+/// The code that gives the value of a default. None if it takes more than writing it down, as for
+/// a date.
+pub fn in_code(j: &J, t: &Type, defs: TypeDefs) -> Option<Expr> {
+    code(j, t, defs, &|_, _| None).ok()
 }
 
 /// Whether a default is a value of its type, as far as what is loaded can tell.
 pub fn fits(j: &J, t: &Type, defs: TypeDefs) -> bool {
-    !matches!(code(j, t, defs), Err(Lost::Unfit))
+    !matches!(code(j, t, defs, &std_written), Err(Lost::Unfit))
 }
 
-fn code(j: &J, t: &Type, defs: TypeDefs) -> Result<Expr, Lost> {
+/// `std`: how a value of one of std's types is written.
+fn code(j: &J, t: &Type, defs: TypeDefs, std: &dyn Fn(StdType, &J) -> Option<J>) -> Result<Expr, Lost> {
     let shape = shape(t, defs).map_err(|e| if matches!(e, NoData::Unknown) { Lost::Unknown } else { Lost::Unfit })?;
     let lit = |v: J| ExprKind::Lit { v, raw: false };
     let tag = j.get("$").and_then(J::as_str);
     let k = match (shape, j) {
         (Shape::Int, J::Number(n)) if n.is_i64() => lit(j.clone()),
         (Shape::Text, J::String(_)) | (Shape::Bool, J::Bool(_)) | (Shape::Unit, J::Null) => lit(j.clone()),
-        (Shape::List(a), J::Array(xs)) => ExprKind::List { items: xs.iter().map(|x| code(x, &a, defs)).collect::<Result<_, _>>()? },
-        (Shape::Std(s), _) if tag == Some("rec") => lit(std_written(s, j).ok_or(Lost::Unfit)?),
+        (Shape::List(a), J::Array(xs)) => ExprKind::List { items: xs.iter().map(|x| code(x, &a, defs, std)).collect::<Result<_, _>>()? },
+        (Shape::Std(s), _) if tag == Some("rec") => lit(std(s, j).ok_or(Lost::Unfit)?),
         (Shape::Record(h, ts), _) if tag == Some("rec") => {
             let fields = j["f"].as_object().filter(|f| f.len() == ts.len()).ok_or(Lost::Unfit)?;
-            let field = |(f, t): &(String, Type)| Ok((f.clone(), code(fields.get(f).ok_or(Lost::Unfit)?, t, defs)?));
+            let field = |(f, t): &(String, Type)| Ok((f.clone(), code(fields.get(f).ok_or(Lost::Unfit)?, t, defs, std)?));
             ExprKind::Record { type_: h, fields: ts.iter().map(field).collect::<Result<_, _>>()?, short: vec![] }
         }
         (Shape::Variants(h, vs), _) if tag == Some("ctor") => {
             let args = j["a"].as_array().map_or(&[][..], |a| a);
             let (ctor, ts) = vs.iter().find(|(c, ts)| j["c"] == **c && ts.len() == args.len()).ok_or(Lost::Unfit)?;
-            let args = args.iter().zip(ts).map(|(x, t)| code(x, t, defs)).collect::<Result<_, _>>()?;
+            let args = args.iter().zip(ts).map(|(x, t)| code(x, t, defs, std)).collect::<Result<_, _>>()?;
             ExprKind::Ctor { type_: h, ctor: ctor.clone(), args, as_fn: false }
         }
         _ => return Err(Lost::Unfit),

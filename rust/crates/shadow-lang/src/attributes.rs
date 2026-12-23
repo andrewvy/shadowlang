@@ -1,6 +1,7 @@
 //! What stands in `#[..]` before the fields and the constructors of a type.
 //!
-//! `was` and `default` are part of the type ([`own`]): they say how stored rows move to it.
+//! `was` and `default` are part of the type ([`own`]): they say how stored rows move to it, and
+//! what a request may leave out.
 //!
 //! What libraries define is kept beside the type, as an impl, so that a new label makes no new type
 //! and moves no rows:
@@ -35,7 +36,7 @@ fn refused<T>(message: impl Into<String>, at: Span, parts: DiagParts, help: &str
 pub struct Own {
     /// `#[was("sku")]`: what a field was called before, or what a value was.
     pub was: Option<BTreeMap<String, Vec<String>>>,
-    /// `#[default(0)]`: what a field is in rows from before it was there.
+    /// `#[default(0)]`: what a field is in rows from before it was there, and in requests without it.
     pub defaults: Option<BTreeMap<String, Value>>,
 }
 
@@ -65,7 +66,7 @@ impl Members<'_> {
         match self {
             Members::Fields(_) => (
                 "field",
-                "a field takes `#[was(\"oldName\")]`, the name that stored rows may still have for it, and `#[default(0)]`, what it is in rows from before it was there",
+                "a field takes `#[was(\"oldName\")]`, the name that stored rows may still have for it, and `#[default(0)]`, what it is in rows from before it was there and in requests that leave it out",
             ),
             Members::Constructors(_) => ("constructor", FOR_A_CONSTRUCTOR),
         }

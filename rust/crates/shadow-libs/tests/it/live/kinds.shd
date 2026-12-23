@@ -22,14 +22,20 @@ fn way(w: Way): Text { match w { Up => "up", Down(n) => "down ${n}", Both(a, b) 
 
 type One = { n: Int }
 type Names = { constructor: Text, toString: Option<Text>, hasOwnProperty: Bool, valueOf: Option<Int> }
+type By = { #[default(7)] n: Int, #[default("a b")] t: Text, #[default(Some(3))] o: Option<Int>, #[default(Some("z"))] p: Option<Text>, #[default(true)] b: Bool }
 
 /// A form's fields come as a record of texts, but any `Json` can be read as one.
 fn forms(): Text {
-  let all = [Json.object([], []), Json.from([1]), Json.from("x"), Json.from(5), Json.from(None), Json.object(["n"], [Json.from(5)]), Json.object(["n"], [Json.from(true)]), Json.object(["n"], [Json.from("12")])];
+  let sent = fn(n: Text, t: Text, o: Text, p: Text, b: Text) => Json.object(["n", "t", "o", "p", "b"], List.map([n, t, o, p, b], fn(x) => Json.from(x)));
+  let all = [
+    Json.object([], []), Json.from([1]), Json.from("x"), Json.from(5), Json.from(None), Json.object(["n"], [Json.from(5)]), Json.object(["n"], [Json.from(true)]), Json.object(["n"], [Json.from("12")]),
+    sent("", "", "", "", ""), sent(" ", " ", " ", " ", " "), sent(" 5 ", "t", " 6 ", " p ", "false"), sent("x", "", "y", "", "on")
+  ];
   Text.join(List.map(all, fn(j: Json) => {
     let one: Result<One, Text> = Form.fromForm(j);
     let names: Result<Names, Text> = Form.fromForm(j);
-    (match one { Ok(x) => "ok ${x.n}", Err(why) => why }) ++ ", " ++ (match names { Ok(x) => Json.encode(x), Err(why) => why })
+    let by: Result<By, Text> = Form.fromForm(j);
+    (match one { Ok(x) => "ok ${x.n}", Err(why) => why }) ++ ", " ++ (match names { Ok(x) => Json.encode(x), Err(why) => why }) ++ ", " ++ (match by { Ok(x) => Json.encode(x), Err(why) => why })
   }), "; ")
 }
 

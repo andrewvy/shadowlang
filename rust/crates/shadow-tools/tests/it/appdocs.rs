@@ -183,6 +183,67 @@ async fn a_typed_route_says_what_it_takes() {
     assert_eq!((form["properties"]["note"]["type"].as_str(), form["required"].to_string()), (Some("string"), r#"["stars"]"#.to_string()));
 }
 
+/// A request may leave out what has a default, and an answer never does.
+#[tokio::test]
+async fn a_route_says_what_a_request_may_leave_out() {
+    const APP: &str = r#"
+        type Level = Low | High(Int)
+        type Mark = { n: Int }
+        impl Encode<Mark> { fn encode(m: Mark): Int { m.n } }
+        type Task = {
+          title: Text, #[default(0)] rank: Int, #[default([High(1), Low])] levels: List<Level>, #[default(Some("x"))] note: Option<Text>,
+          #[default(Mark { n: 1 })] mark: Mark
+        }
+        type Door = { code: Text @Secret, floor: Int }
+        type Visit = { #[default("Ada")] who: Text @Personal, #[default([Door { floor: 1, code: "4711" }])] doors: List<Door>, #[default(2)] n: Int }
+        type Find = { #[default("*")] q: Text, #[default(Some(20))] per: Option<Int>, #[default(1)] page: Int, #[default(true)] open: Bool }
+        fn app.add(b: Body<Task>): Task { b.value }
+        fn app.find(q: Query<Find>): Text { q.value.q }
+        fn app.send(f: FormBody<Find>): Text { f.value.q }
+        fn app.visit(b: Body<Visit>): Int { b.value.n }
+        fn app.visits(v: Query<Who>): Int { v.value.n }
+        type Who = { #[default("Ada")] who: Text @Personal, #[default(2)] n: Int }
+    "#;
+    let routes =
+        [("POST /tasks", "app.add"), ("GET /find", "app.find"), ("POST /find", "app.send"), ("POST /visits", "app.visit"), ("GET /visits", "app.visits")];
+    let (mut envs, _dir) = promoted(APP, &routes, &[]).await;
+    let map = envs.cb.doc_map("main").await.unwrap();
+    let app = shadow_tools::appdocs::app_docs(&mut envs, "prod", &map).await.unwrap();
+    let takes: Vec<String> = app.routes.iter().filter_map(|r| r.takes()).collect();
+    let fields = "open: Bool, page: Int = 1, per: Option<Int> = Some(20), q: Text = \"*\"";
+    assert_eq!(
+        takes,
+        [format!("query {fields}"), format!("form {fields}"), "body Task".into(), "query n: Int = 2, who: Text = ..".into(), "body Visit".into()]
+    );
+    let shape = |name: &str| &app.types.iter().find(|t| t.name == name).unwrap().shape;
+    assert_eq!(
+        shape("Task"),
+        r#"{ levels: List<Level> = [High(1), Low], mark: Mark = Mark { n: 1 }, note: Option<Text> = Some("x"), rank: Int = 0, title: Text }"#
+    );
+    // Whoever may read these docs may not see what has a label.
+    assert_eq!(shape("Visit"), "{ doors: List<Door> = .., n: Int = 2, who: Text = .. }");
+
+    let oa = shadow_tools::appdocs::openapi(&mut envs, "prod", &map, "Tasks").await.unwrap();
+    let add = &oa["paths"]["/tasks"]["post"];
+    let (asked, answered) = (&add["requestBody"]["content"]["application/json"]["schema"], &add["responses"]["200"]["content"]["application/json"]["schema"]);
+    assert_eq!((asked["required"].to_string(), answered["required"].to_string()), (r#"["title"]"#.into(), r#"["levels","mark","rank","title"]"#.into()));
+    let defaults = |schema: &serde_json::Value| -> Vec<String> {
+        schema["properties"].as_object().unwrap().iter().filter_map(|(f, s)| Some(format!("{f} {}", s.get("default")?))).collect()
+    };
+    // How a type with an `Encode` of its own is written, only its code says.
+    assert_eq!(defaults(asked), [r#"levels [{"tag":"High","values":[1]},"Low"]"#, r#"note "x""#, "rank 0"]);
+    assert_eq!(defaults(answered), Vec::<String>::new());
+    let query = oa["paths"]["/find"]["get"]["parameters"].as_array().unwrap();
+    let query: Vec<String> = query.iter().map(|p| format!("{} {} {}", p["name"].as_str().unwrap(), p["required"], p["schema"]["default"])).collect();
+    assert_eq!(query, ["open false null", "page false 1", "per false 20", r#"q false "*""#]);
+    let form = &oa["paths"]["/find"]["post"]["requestBody"]["content"]["application/x-www-form-urlencoded"]["schema"];
+    assert_eq!((defaults(form), form["required"].to_string()), (vec!["page 1".into(), "per 20".into(), r#"q "*""#.into()], "[]".into()));
+    let visit = &oa["paths"]["/visits"]["post"]["requestBody"]["content"]["application/json"]["schema"];
+    assert_eq!((defaults(visit), visit["required"].to_string()), (vec!["n 2".into()], "[]".into()));
+    let who = oa["paths"]["/visits"]["get"]["parameters"].as_array().unwrap();
+    assert!(who.iter().all(|p| p["required"] == false) && !oa.to_string().contains("Ada"), "{who:?}");
+}
+
 #[tokio::test]
 async fn an_environment_documents_its_routes_schedules_and_tables() {
     let routes = [("GET /notes/:id", "api.note"), ("PUT /notes/:id", "api.save"), ("GET /", "api.home"), ("SCHEDULE nightly daily at 03:00 UTC", "nightly")];

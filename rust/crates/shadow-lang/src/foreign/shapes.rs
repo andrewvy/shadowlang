@@ -215,16 +215,23 @@ impl Place<'_> {
             return says("the effects of a function follow a `/`", t.span(), "expected `{` or `/ {..}`", vec![maybe("write `/ {..}`", edits)]);
         }
         let (open, _) = self.around(self.at).filter(|_| t.is_sym("="))?;
+        let of = self.after(What::Type);
+        if let Some(first) = of.filter(|_| self.t(open).is_sym("{")) {
+            let (field, value, end) = (first - 2, self.at + 1, self.end_of_value(self.at + 1));
+            let edits = vec![
+                replace(Span::new(self.t(field).pos, self.t(value).pos), "#[default("),
+                insert(self.t(end - 1).end, &format!(")] {}", self.written(field, self.at))),
+            ];
+            let help = "write it there; it is for stored rows and requests that don't have the field, and code still gives it";
+            let help = if end > value { maybe(help, edits) } else { Help::msg("as in `#[default(0)] rank: Int`") };
+            return says("a field's default stands before the field", t.span(), "not here", vec![help]);
+        }
         // `fn a(n = 1)` has no type either.
-        if self.after(What::Type).is_none() && !(self.name(open as isize - self.at as isize - 2) == "fn" && self.around(open).is_none()) {
+        if of.is_none() && !(self.name(open as isize - self.at as isize - 2) == "fn" && self.around(open).is_none()) {
             return None;
         }
-        let (what, help) = if self.t(open).is_sym("{") {
-            ("a field has no default value", "write a function that makes the record, or make the field an `Option`")
-        } else {
-            ("a parameter has no default value", "write a second function that gives it, or make the parameter an `Option`")
-        };
-        says(what, t.span(), "not possible here", vec![Help::msg(help)])
+        let help = Help::msg("write a second function that gives it, or make the parameter an `Option`");
+        says("a parameter has no default value", t.span(), "not possible here", vec![help])
     }
 
     /// Where the definition ends that this place is in: before the next one, which starts a line.

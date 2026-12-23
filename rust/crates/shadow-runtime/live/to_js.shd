@@ -530,7 +530,9 @@ fn shaped(of: Text, t: Json, d: List<Json>, w: World, depth: Int): Text / {Fail<
   let part = fn(x: Json) => shaped(of, x, d, w, depth + 1);
   let by = match of { "Order" => "by", "Eq" => "same", "Decode" => "read", _ => "show" };
   let make = fn(kind: Text, args: List<Text>) => mark(w, by ++ kind) ++ "(" ++ Text.join(args, ",") ++ ")";
-  let each = fn(l: List<Json>) => "[" ++ Text.join(List.map(l, fn(f: Json) => "[" ++ quoted(Option.withDefault(textAt(f, 0), "")) ++ "," ++ (match Json.at(f, 1) { Some(x) => match Json.list(x) { Some(xs) => "[" ++ Text.join(List.map(xs, part), ",") ++ "]", None => part(x) ++ if of == "Decode" && head(x) != "Option" { "," ++ quoted(wordFor(x)) } else { "" } }, None => "0" }) ++ "]"), ",") ++ "]";
+  // What a field that isn't there is: its default, a None, or an error with the word for what was expected.
+  let without = fn(f: Json, x: Json) => match defaultOf(t, Option.withDefault(textAt(f, 0), ""), x, w) { Some(js) => ",0," ++ js, None => if head(x) != "Option" { "," ++ quoted(wordFor(x)) } else { "" } };
+  let each = fn(l: List<Json>) => "[" ++ Text.join(List.map(l, fn(f: Json) => "[" ++ quoted(Option.withDefault(textAt(f, 0), "")) ++ "," ++ (match Json.at(f, 1) { Some(x) => match Json.list(x) { Some(xs) => "[" ++ Text.join(List.map(xs, part), ",") ++ "]", None => part(x) ++ if of == "Decode" { without(f, x) } else { "" } }, None => "0" }) ++ "]"), ",") ++ "]";
   if depth > 12 || std.List.any(d, fn(x: Json) => kind(x) == "builtin") { Fail.fail(of ++ " of a type inside itself, or of one with an impl of its own inside, does not run in the browser") }
   else if of == "Eq" && !holdsParam(t) { mark(w, "equal") }
   else {
@@ -558,6 +560,28 @@ fn shaped(of: Text, t: Json, d: List<Json>, w: World, depth: Int): Text / {Fail<
 }
 
 fn textAt(j: Json, i: Int): Option<Text> { Option.andThen(Json.at(j, i), Json.text) }
+
+/// The default of a field of type `x` in the record `t`, as JavaScript.
+fn defaultOf(t: Json, field: Text, x: Json, w: World): Option<Text> / {Fail<Text>} {
+  match Option.andThen(Json.get(declared(w, t), "defaults"), fn(all: Json) => Json.get(all, field)) { Some(v) => Some(valueOf(v, x, w)), None => None }
+}
+
+/// A value of type `t`, of which the core has what the runtime writes for it: `{"$":"rec","f":{..}}` for a record, `{"$":"ctor","c":"Low","a":[]}` for a constructor.
+fn valueOf(v: Json, t: Json, w: World): Text / {Fail<Text>} {
+  match Json.list(v) {
+    Some(xs) => "[" ++ Text.join(List.map(xs, fn(x: Json) => valueOf(x, within(t), w)), ",") ++ "]",
+    None => match Option.andThen(Json.get(v, "$"), Json.text) {
+      None => literal(v),
+      Some("rec") => "{" ++ Text.join(List.map(items(declared(w, t), "record"), fn(f: Json) => { let name = Option.withDefault(textAt(f, 0), ""); plain(name) ++ ":" ++ valueOf(get(get(v, "f"), name), fieldType(w, t, name), w) }), ",") ++ "}",
+      Some(_) => {
+        let name = word(v, "c");
+        let args = List.map(std.List.zip(items(v, "a"), heldBy(w, t, name)), fn(p: std.Pair<Json, Json>) => valueOf(p.first, p.second, w));
+        if head(t) != "Option" { mark(w, "tag") ++ "(" ++ Text.join(List.concat([quoted(name)], args), ",") ++ ")" }
+        else { match std.List.first(args) { Some(js) => mark(w, "some") ++ "(" ++ js ++ ")", None => "null" } }
+      },
+    },
+  }
+}
 
 /// A built-in as a value: a function.
 fn builtinName(e: Json, s: Scope): Text / {Fail<Text>} {
@@ -597,9 +621,15 @@ fn builtinName(e: Json, s: Scope): Text / {Fail<Text>} {
 }
 
 /// The fields of a form's record, each with what it is read as: 0 a Text, 1 an Int, 2 a Bool, 3 a Text and 4 an Int that may be missing.
+/// Then its default, but for a Bool: browsers leave out a box that isn't checked, whatever it was at first.
 fn formOf(t: Json, w: World): Text / {Fail<Text>} {
   let kinds = fn(x: Json) => match head(x) { "Text" => "0", "Int" => "1", "Bool" => "2", "Option" => if head(within(x)) == "Int" { "4" } else { "3" }, _ => Fail.fail("a form's field that is a " ++ head(x) ++ " does not run in the browser") };
-  "[" ++ Text.join(List.map(items(declared(w, t), "record"), fn(f: Json) => "[" ++ quoted(Option.withDefault(textAt(f, 0), "")) ++ "," ++ kinds(filled(Option.withDefault(Json.at(f, 1), unknown()), given(t), t)) ++ "]"), ",") ++ "]"
+  "[" ++ Text.join(List.map(items(declared(w, t), "record"), fn(f: Json) => {
+    let name = Option.withDefault(textAt(f, 0), "");
+    let x = fieldType(w, t, name);
+    let default = if head(x) == "Bool" { None } else { defaultOf(t, name, x, w) };
+    "[" ++ quoted(name) ++ "," ++ kinds(x) ++ (match default { Some(js) => "," ++ js, None => "" }) ++ "]"
+  }), ",") ++ "]"
 }
 
 /// JavaScript, and how tight it holds together: 0 between commas, 1 `??`, 2 `||`, 3 `&&`, 4 `==`, 5 `<`, 6 `+`, 7 `!`, 8 all the rest.

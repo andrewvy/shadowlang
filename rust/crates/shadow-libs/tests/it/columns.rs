@@ -46,7 +46,8 @@ async fn the_language_has_the_pair_of_std() {
     assert_eq!(pairs().map(|(h, _)| h.to_string()).collect::<Vec<_>>(), right, "`PAIRS` in core.rs should have these");
 }
 
-/// `#[default("2026-01-31")] a: Date` is written as JSON has it, and is the value that std makes of it.
+/// `#[default("2026-01-31")] a: Date` is written as JSON has it, and is the value that std makes of
+/// it, also in JSON that leaves the field out.
 #[tokio::test]
 async fn defaults_of_std_types_are_the_values_that_std_makes() {
     let l = load(&[r#"
@@ -63,8 +64,11 @@ fn t.b(): Option<Instant> { Json.decode(Json.from("2026-01-31T09:00:00.000Z")) |
 fn t.c(): Option<Duration> { Some(Duration.ms(60000)) }
 fn t.d(): Option<Dec> { Dec.parse("-9.90") }
 fn t.e(): Option<List<Option<Dec>>> { Some([Dec.parse("1.5"), None]) }
+fn t.read(): Result<T, HttpError> { Json.decode(Json.object([], [])) }
+fn t.same(): Bool { match t.read() { Ok(x) => Some(x.a) == t.a() && Some(x.b) == t.b() && Some(x.c) == t.c() && Some(x.d) == t.d() && Some(x.e) == t.e(), Err(_) => false } }
 "#])
     .await;
+    assert!(matches!(l.call("t.same", vec![]), Ok(Value::Bool(true))), "{:?}", l.call("t.read", vec![]));
     let def = l.cb.def(&l.ns["T"]);
     let given = def.as_type().unwrap().defaults.clone().unwrap();
     assert_eq!(given.len(), 5);

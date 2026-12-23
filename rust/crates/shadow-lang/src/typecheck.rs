@@ -16,11 +16,13 @@ use crate::core::{
     table_of, tables, walk_type, wrappable_ops,
 };
 use crate::cover;
+use crate::defaults;
 use crate::fits::{Misfit, misfit, misfit_in, misfit_said};
 use crate::flows::{facts_in, may_store_flows, worth_storing};
 use crate::kept::{Kept, Sealed, carries, sealed, unkept, why_not_sent};
 use crate::labels::{self, LabelContext, check_labels};
 use crate::later::{self, Outlived};
+use crate::print::{Names, print_part};
 use crate::regions;
 use crate::resolve::{ONE_TYPE_EACH, js_cmp, sort_effects, suggest};
 use indexmap::IndexSet;
@@ -294,6 +296,18 @@ pub fn list(xs: &[String]) -> String {
         return xs.join("");
     }
     format!("{} and {}", xs[..xs.len() - 1].join(", "), xs[xs.len() - 1])
+}
+
+/// Types as the code being checked calls them, for code in messages.
+struct Called<'e>(&'e dyn TypeEnv);
+
+impl Names for Called<'_> {
+    fn term(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn type_(&self, h: &str) -> Option<String> {
+        Some(self.0.type_name(h))
+    }
 }
 
 fn ticks(xs: &[String]) -> Vec<String> {
@@ -1883,6 +1897,14 @@ impl<'e> Checker<'e> {
         self.show_ro(t)
     }
 
+    /// The code of a field's default, if it has one that code can write down. `fields` are those of
+    /// `td`, with its arguments in them.
+    fn default_in_code(&self, td: &TypeDef, fields: &[(String, Type)], field: &str) -> Option<String> {
+        let (_, t) = fields.iter().find(|(f, _)| f == field)?;
+        let code = defaults::in_code(td.defaults.as_ref()?.get(field)?, t, &|h| self.env.type_def(h))?;
+        Some(print_part(&code, &[], "", &Called(self.env)))
+    }
+
     /// Is this type or effect variable inside `t`, also in the effects of a function in it
     /// (`fn() -> Unit / {Put<a>}`)?
     fn mentions(&self, t: &Type, x: Sought, seen: &mut HashSet<String>) -> bool {
@@ -2779,14 +2801,30 @@ impl<'e> Checker<'e> {
                 let missing: Vec<String> = names.iter().filter(|f| !fields.iter().any(|(n, _)| n == *f)).cloned().collect();
                 if !missing.is_empty() {
                     let last = fields.last().and_then(|(_, x)| x.span.clone());
-                    let holes = missing.iter().map(|f| format!("{f}: ?{f}")).collect::<Vec<_>>().join(", ");
+                    let defaults: Vec<String> = missing.iter().filter(|f| td.defaults.as_ref().is_some_and(|d| d.contains_key(*f))).cloned().collect();
+                    let code: Vec<Option<String>> = missing.iter().map(|f| self.default_in_code(&td, &want, f)).collect();
+                    let written: Vec<String> =
+                        missing.iter().zip(&code).map(|(f, code)| code.as_ref().map_or_else(|| format!("{f}: ?{f}"), |code| format!("{f}: {code}"))).collect();
+                    let written = written.join(", ");
                     let edit = match (&last, &self.at) {
-                        (Some(l), _) if l.end.is_some() => Some(Edit { span: at(l.end.unwrap()), text: format!(", {holes}") }),
+                        (Some(l), _) if l.end.is_some() => Some(Edit { span: at(l.end.unwrap()), text: format!(", {written}") }),
                         (_, Some(a)) if a.end.is_some() => {
                             let end = a.end.unwrap();
-                            Some(Edit { span: at(Pos::new(end.line, end.col - 1)), text: format!(" {holes} ") })
+                            Some(Edit { span: at(Pos::new(end.line, end.col - 1)), text: format!(" {written} ") })
                         }
                         _ => None,
+                    };
+                    let (message, applicability) = if code.iter().all(Option::is_some) {
+                        (format!("write {} here: {}", if code.len() > 1 { "their defaults" } else { "its default" }, tick(&written)), Applicability::Maybe)
+                    } else {
+                        ("fill them with typed holes to keep going; the patch checks and the holes show as to-dos".into(), Applicability::Placeholder)
+                    };
+                    let notes = match &defaults[..] {
+                        [] => vec![],
+                        [f] => vec![format!("the default of {} is for stored rows and requests that don't have it; code writes every field", tick(f))],
+                        fs => {
+                            vec![format!("the defaults of {} are for stored rows and requests that don't have them; code writes every field", list(&ticks(fs)))]
+                        }
                     };
                     let first_field = fields.first().map_or("f".to_string(), |(n, _)| n.clone());
                     return Err(self.fail(
@@ -2797,17 +2835,15 @@ impl<'e> Checker<'e> {
                             list(&ticks(&missing)),
                             tick(&self.env.type_name(type_))
                         ),
-                        DiagParts::default().label(format!("{} field{} missing", missing.len(), if missing.len() > 1 { "s" } else { "" })).help(vec![
-                            Help {
-                                message: "fill them with typed holes to keep going; the patch checks and the holes show as to-dos".into(),
-                                edits: edit.map(|e| vec![e]),
-                                applicability: Some(Applicability::Placeholder),
-                            },
-                            Help::msg(format!(
-                                "to change a few fields of a {0} you already have, copy the rest with `..`: `{0} {{ {first_field}: ..., ..other }}`",
-                                self.env.type_name(type_)
-                            )),
-                        ]),
+                        DiagParts::default().label(format!("{} field{} missing", missing.len(), if missing.len() > 1 { "s" } else { "" })).notes(notes).help(
+                            vec![
+                                Help { message, edits: edit.map(|e| vec![e]), applicability: Some(applicability) },
+                                Help::msg(format!(
+                                    "to change a few fields of a {0} you already have, copy the rest with `..`: `{0} {{ {first_field}: ..., ..other }}`",
+                                    self.env.type_name(type_)
+                                )),
+                            ],
+                        ),
                         &[],
                     ));
                 }

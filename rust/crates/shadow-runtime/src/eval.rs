@@ -36,10 +36,9 @@ use shadow_lang::core::{
 };
 use shadow_lang::fits::leaves_open;
 use shadow_lang::regions::Edge;
-use shadow_lang::resolve::js_cmp;
 use shadow_lang::why::NOTE;
-use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -443,7 +442,7 @@ enum Called {
 
 /// A queued job's operation and its arguments, by the key and the row that a handler of `Db.write`
 /// is given for it.
-type QueuedJobs = std::collections::HashMap<(String, String), (String, Vec<Value>)>;
+type QueuedJobs = HashMap<(String, String), (String, Vec<Value>)>;
 
 pub struct Runtime {
     defs: Arc<dyn Defs>,
@@ -598,7 +597,7 @@ impl Runtime {
             making: RefCell::new(Vec::new()),
             branches: Cell::new(0),
             journal: None,
-            queued: RefCell::new(std::collections::HashMap::new()),
+            queued: RefCell::new(HashMap::new()),
             sink: RefCell::new(None),
             incoming: RefCell::new(None),
         }
@@ -2188,7 +2187,7 @@ impl Runtime {
                     // The rows come in any order, and a key without one gives None.
                     let name = |k: &Value| crate::tables::key_name(k).unwrap_or_default();
                     let keys = arg(1).as_list().unwrap_or_default().to_vec();
-                    let mut found = std::collections::HashMap::new();
+                    let mut found = HashMap::new();
                     for part in keys.chunks(crate::plan::MAX_PARAMS) {
                         let values: Vec<_> = part.iter().map(wire).collect();
                         let rows = ask(serde_json::json!({"cond": {"op": "in", "path": ["$key"], "values": values}}))?;
@@ -2723,13 +2722,12 @@ impl Runtime {
                 fail("runtime", "no match arm matched")
             }
             ExprKind::Record { fields, .. } => {
-                let mut vs: Vec<(Text, Value)> = Vec::with_capacity(fields.len());
-                for (n, x) in fields {
-                    vs.push((n.as_str().into(), self.eval(x, env, fr)?));
-                }
                 // The fields run in the order they are stored in, and a record holds them by name.
-                vs.sort_by(|(a, _), (b, _)| js_cmp(a, b));
-                Ok(Value::rec(vs.into_iter().collect()))
+                let mut vs = Fields::with_capacity(fields.len());
+                for (n, x) in fields {
+                    vs.insert(n.as_str().into(), self.eval(x, env, fr)?);
+                }
+                Ok(Value::rec(vs))
             }
             ExprKind::Field { e: x, name } => {
                 let r = self.eval(x, env, fr)?;
@@ -2828,7 +2826,7 @@ impl Runtime {
         if !is_builtin_typedef(h) && leaves_open(&td, args) {
             return fail("runtime", format!("{} is given {} of the types it takes: save the code that names it again", td.name, args.len()));
         }
-        let s = Rc::new(Shape { args: args.to_vec(), fields: FieldTypes::of(&td, h, args), td });
+        let s = Rc::new(Shape { args: args.to_vec(), fields: FieldTypes::of(&td, h, args), td, defaults: OnceCell::new() });
         self.shapes.borrow_mut().entry(h.to_string()).or_default().push(s.clone());
         Ok(s)
     }
@@ -2918,9 +2916,17 @@ pub(crate) struct Shape {
     pub td: Arc<TypeDef>,
     args: Vec<Type>,
     pub fields: FieldTypes,
+    /// The values of its defaults, once a request leaves out a field that has one.
+    defaults: OnceCell<HashMap<String, Value>>,
 }
 
 impl Shape {
+    /// `#[default(0)] rank: Int`: what the field `f` is where a request leaves it out.
+    pub(crate) fn default_of(&self, f: &str) -> Option<Value> {
+        let all = self.td.defaults.as_ref()?;
+        self.defaults.get_or_init(|| all.iter().filter_map(|(f, j)| Some((f.clone(), from_json(j).ok()?))).collect()).get(f).cloned()
+    }
+
     /// The types of what variant `c` holds.
     pub(crate) fn variant(&self, c: &str) -> R<&[Type]> {
         match self.fields.variants.as_ref().and_then(|vs| vs.iter().find(|(n, _)| n == c)) {

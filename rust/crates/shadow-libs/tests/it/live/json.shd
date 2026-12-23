@@ -1,4 +1,4 @@
-/// Texts that are JSON, or nearly, read as seventeen types.
+/// Texts that are JSON, or nearly, read as eighteen types.
 type P = { a: Int, b: Text }
 type Q<a> = { x: a, y: Option<a> }
 type V<a> = Leaf | Node(Text, a, Bool)
@@ -8,6 +8,19 @@ type OddIn = Got(Int) | Lost
 impl Decode<OddIn> { fn decode(j: Json): Result<OddIn, Text> { match Json.int(j) { Some(n) => Ok(Got(n)), None => Err("${Json.encode(j)}?") } } }
 type Un = { u: Unit, uu: Option<Unit>, l: List<Unit> }
 type Js = { j: Json, oj: Option<Json> }
+type Level = Low | High(Int, Text)
+type Cents = { b: Option<Int>, a: Int }
+// What isn't there is the default, and a `null` is what it always is.
+type By = {
+  #[default(9007199254740993)] a: Int,
+  #[default("e\u{301}<\"@;}")] b: Text,
+  #[default(Some(-2))] x: Option<Int>,
+  #[default(Some(None))] y: Option<Option<Int>>,
+  #[default([Low, High(-1, "z")])] kids: List<Level>,
+  #[default(Cents { b: None, a: 5 })] up: Cents,
+  #[default(true)] j: Bool,
+  #[default(())] u: Unit,
+}
 fn text(t: Text): Json { Option.withDefault(Json.parse(t), Json.from("no JSON")) }
 fn show<a: Encode>(r: Result<a, HttpError>): Text { match r { Ok(x) => "ok ${Json.encode(x)}", Err(e) => "${e.status} ${e.code} ${e.message}" } }
 fn many<a: Decode>(j: Json, _like: Option<a>): Result<List<a>, HttpError> { Json.decode(j) }
@@ -29,8 +42,9 @@ fn all(t: Text): Text {
   let o: Result<Option<Option<Int>>, HttpError> = Json.decode(j);
   let p: Result<V<Option<Unit>>, HttpError> = Json.decode(j);
   let q: Result<Unit, HttpError> = Json.decode(j);
+  let r: Result<By, HttpError> = Json.decode(j);
   let like: Option<P> = None;
-  Text.join([show(a), show(b), show(c), show(d), match e { Ok(Got(n)) => "got ${n}", Ok(Lost) => "lost", Err(e) => e.message }, show(f), show(g), show(h), show(i), show(k), show(l), show(m), show(n), show(o), show(p), show(q), show(many(j, like))], " | ")
+  Text.join([show(a), show(b), show(c), show(d), match e { Ok(Got(n)) => "got ${n}", Ok(Lost) => "lost", Err(e) => e.message }, show(f), show(g), show(h), show(i), show(k), show(l), show(m), show(n), show(o), show(p), show(q), show(r), show(many(j, like))], " | ")
 }
 fn texts(): List<Text> {
   [

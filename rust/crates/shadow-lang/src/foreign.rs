@@ -305,6 +305,12 @@ impl<'a> Place<'a> {
         Span::new(self.t(first).pos, self.t(after.max(first + 1) - 1).end)
     }
 
+    /// What stands from one token up to another, without that one: names and symbols.
+    fn written(&self, first: usize, after: usize) -> String {
+        let gap = |i: usize| if i > first && self.t(i - 1).end != self.t(i).pos { " " } else { "" };
+        (first..after).map(|i| format!("{}{}", gap(i), self.t(i).v)).collect()
+    }
+
     /// The path that ends right before this place, `a.b.c`, and where it starts.
     fn path_before(&self) -> Option<(usize, String)> {
         let mut first = self.at.checked_sub(1).filter(|i| self.t(*i).t == T::Ident)?;
