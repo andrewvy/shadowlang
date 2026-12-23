@@ -198,6 +198,22 @@ impl Codebase {
         rest.next().map_or("Edit".into(), |c| c.to_uppercase().collect::<String>() + rest.as_str())
     }
 
+    /// The file that the asset stored as `hash` is: its media type and its bytes. None if it is
+    /// no asset.
+    pub async fn asset(&mut self, hash: &str) -> CbResult<Option<(shadow_core::ast::AssetMeta, Vec<u8>)>> {
+        self.preload([hash]).await?;
+        let Some(meta) = (match self.try_def(hash).as_deref() {
+            Some(Def::Type(t)) => t.asset.clone(),
+            _ => None,
+        }) else {
+            return Ok(None);
+        };
+        let key = shadow_core::asset::asset_key(&meta.sha256);
+        let Some(body) = self.store.get_body(&key).await.map_err(store_err)? else { return Err(err("missing", format!("{key} is not in the store"))) };
+        let (_, bytes) = shadow_core::asset::read_asset_body(&key, &body).map_err(|e| err("integrity", e))?;
+        Ok(Some((meta, bytes)))
+    }
+
     /// `asset name = "path"`: sniff the file the edit carries, keep its bytes in the code store
     /// by sha256, and make the declaration. `"sha256:<hex>"` names an asset already stored
     /// (that is how a printed asset declaration reads back).
@@ -289,6 +305,9 @@ pub struct EditResult {
     /// Names whose `///` doc this edit wrote, changed or removed (docs are not part of the patch).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub docs: Vec<String>,
+    /// The docs of the branch after an edit ([`crate::DocMap::hash`]).
+    #[serde(skip)]
+    pub doc_map: String,
 }
 
 /// A rewritten reference keeps the dictionaries the checker chose for it.
@@ -791,6 +810,20 @@ impl Codebase {
         let r = r?;
         self.flush().await?;
         Ok(r)
+    }
+
+    /// The names whose code an edit of `ns` would change, however it is written: the ones that
+    /// only follow are not among them. None if it doesn't go through. `library`: the name of the
+    /// library that `ns` is, if it is one. Stores nothing.
+    pub async fn would_change(&mut self, ns: &NsMap, library: Option<String>, req: &EditRequest) -> Option<HashSet<String>> {
+        // What waits to be stored is of something else.
+        let waiting = std::mem::take(&mut self.unsent);
+        self.library = library;
+        let r = self.compute_edit_held(ns, req).await;
+        self.library = None;
+        self.unsent = waiting;
+        let changes = r.ok()?.ops.into_iter().filter(|o| !matches!(o, PatchOp::Propagate { .. }));
+        Some(changes.flat_map(|o| o.names().into_iter().map(str::to_string).collect::<Vec<_>>()).collect())
     }
 
     fn name_ctx<'a>(
@@ -2422,7 +2455,7 @@ impl Codebase {
             if ns_hash == cur.ns && r.ops.is_empty() {
                 self.flush().await?;
                 self.write_index(&ns_hash, &r.ns)?;
-                let docs = self.write_docs(branch, &r.ns, &built, &r.ops).await?;
+                let (docs, doc_map) = self.write_docs(branch, &r.ns, &built, &r.ops).await?;
                 return Ok(EditResult {
                     noop: docs.is_empty(),
                     patch: None,
@@ -2436,6 +2469,7 @@ impl Codebase {
                     rebased_from: None,
                     warnings: r.warnings,
                     docs,
+                    doc_map,
                 });
             }
             let time = (self.clock)();
@@ -2470,7 +2504,7 @@ impl Codebase {
             let moved = self.store.put_if_match(&format!("refs/ns/{branch}"), &serde_json::to_string(&next).unwrap(), Some(&etag)).await.map_err(store_err)?;
             if moved.is_some() {
                 self.write_index(&ns_hash, &r.ns)?;
-                let docs = self.write_docs(branch, &r.ns, &built, &r.ops).await?;
+                let (docs, doc_map) = self.write_docs(branch, &r.ns, &built, &r.ops).await?;
                 return Ok(EditResult {
                     noop: false,
                     patch: Some(ph),
@@ -2484,6 +2518,7 @@ impl Codebase {
                     rebased_from,
                     warnings: r.warnings,
                     docs,
+                    doc_map,
                 });
             }
             // Lost the race: retry against the new head, guarded by our base.
@@ -2561,15 +2596,17 @@ impl Codebase {
     }
 
     /// Move the branch's docs after its code moved: re-applied on the docs as they are now.
-    async fn write_docs(&mut self, branch: &str, ns: &NsMap, built: &crate::docs::BuiltDocs, ops: &[PatchOp]) -> CbResult<Vec<String>> {
+    /// Returns whose docs changed, and what the branch's docs are now.
+    async fn write_docs(&mut self, branch: &str, ns: &NsMap, built: &crate::docs::BuiltDocs, ops: &[PatchOp]) -> CbResult<(Vec<String>, String)> {
         let mut changed = vec![];
-        self.update_docs(branch, &mut |cb, base| {
-            let (m, saved) = cb.next_doc_map(ns, base, built, ops)?;
-            changed = saved.changed;
-            Ok(m)
-        })
-        .await?;
-        Ok(changed)
+        let now = self
+            .update_docs(branch, &mut |cb, base| {
+                let (m, saved) = cb.next_doc_map(ns, base, built, ops)?;
+                changed = saved.changed;
+                Ok(m)
+            })
+            .await?;
+        Ok((changed, now.hash()))
     }
 }
 

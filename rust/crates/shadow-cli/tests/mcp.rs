@@ -318,6 +318,8 @@ fn normalize(lines: &[String], work: &Path, shared: &HashSet<String>) -> Vec<Str
                 .replace("simulated Email and Payments)", "Http.send answering what it would have sent)");
             // The project's own libraries came to need no registry after it.
             let s = s.replace(r"\n            (shadowlang/* libraries need none: they come from the public one)", "");
+            // S0501 says in its title what happened.
+            let s = s.replace("S0501  changed in the meantime", "S0501  stale base");
             // Docs came after it: the shadow_doc tool, its mention in the instructions, and the
             // S1001/S1002 errors and stale_docs/missing_docs lints in the explain index.
             let s = s.replace(" and docs with shadow_doc", "");

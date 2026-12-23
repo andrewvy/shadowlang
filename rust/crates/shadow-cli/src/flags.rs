@@ -10,7 +10,7 @@ use shadow_lang::diagnostics::close_matches;
 const COMMON: &[&str] = &["on", "as", "json", "help", "version", "wait", "no-wait", "no-browser"];
 
 /// What saving a file takes, whichever way it is called.
-const EDIT: &[&str] = &["intent", "base", "promote", "one-way", "drop-pending", "approve-as", "notify", "data", "db", "allow", "warn", "deny"];
+const EDIT: &[&str] = &["intent", "base", "replace", "promote", "one-way", "drop-pending", "approve-as", "notify", "data", "db", "allow", "warn", "deny"];
 
 /// What each command takes besides. In a debug build, reading a flag that isn't here panics.
 const COMMANDS: &[(&str, &[&str])] = &[
@@ -19,6 +19,7 @@ const COMMANDS: &[(&str, &[&str])] = &[
     ("rename", &["intent"]),
     ("delete", &["intent"]),
     ("save", EDIT),
+    ("pull", &[]),
     ("ls", &["all", "long"]),
     ("view", &[]),
     ("deps", &[]),

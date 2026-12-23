@@ -64,7 +64,7 @@ impl Tests {
 pub const HISTORY_WALK: usize = 500;
 
 /// One version of a name, as `name_history` lists it.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NameVersion {
     /// 1 for the oldest version found. A rename or a delete keeps the number of the version it acts on.
@@ -78,7 +78,7 @@ pub struct NameVersion {
     /// The hash before, for replace and propagate.
     pub from: Option<String>,
     /// For a rename: the name before.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renamed_from: Option<String>,
     /// The patch that made this version, and the namespaces before and after it: what else it
     /// changed is what lies between them.
@@ -91,7 +91,7 @@ pub struct NameVersion {
 }
 
 /// The versions of one name, newest first.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct NameHistory {
     pub name: String,
     pub versions: Vec<NameVersion>,
@@ -101,6 +101,45 @@ pub struct NameHistory {
     pub complete: bool,
     /// How many patches were read.
     pub walked: usize,
+}
+
+/// What the patch `po`, stored as `hash`, did to the name `cur`, newest first. `cur` is then the
+/// name it had before, None if the patch added it.
+fn versions_in(po: &PatchObj, hash: &str, cur: &mut Option<String>) -> Vec<NameVersion> {
+    let mut out = vec![];
+    for op in po.ops.iter().rev() {
+        let Some(name) = cur.as_deref() else { break };
+        let hit = match op {
+            PatchOp::Add { name: n, hash } if n == name => Some(("add", n, hash, None, None)),
+            PatchOp::Replace { name: n, from, to } if n == name => Some(("replace", n, to, Some(from), None)),
+            PatchOp::Propagate { name: n, from, to } if n == name => Some(("propagate", n, to, Some(from), None)),
+            PatchOp::Delete { name: n, hash } if n == name => Some(("delete", n, hash, None, None)),
+            // Renamed to the name followed (or away from it): either way, older versions had `from`.
+            PatchOp::Rename { from, to, hash } if to == name || from == name => Some(("rename", to, hash, None, Some(from))),
+            _ => None,
+        };
+        let Some((op, n, now, from, renamed_from)) = hit else { continue };
+        out.push(NameVersion {
+            v: 0,
+            op: op.into(),
+            name: n.clone(),
+            hash: now.clone(),
+            from: from.cloned(),
+            renamed_from: renamed_from.cloned(),
+            patch: hash.to_string(),
+            base: po.base.clone(),
+            result: po.result.clone(),
+            time: po.time.clone(),
+            author: po.author.clone(),
+            intent: po.intent.clone(),
+        });
+        if op == "add" {
+            *cur = None;
+        } else if let Some(f) = renamed_from {
+            *cur = Some(f.clone());
+        }
+    }
+    out
 }
 
 fn kind(d: &Def) -> &'static str {
@@ -328,65 +367,51 @@ impl Codebase {
     /// at most `HISTORY_WALK` patches and stops at the op that added the name; versions are
     /// numbered from the oldest one found (v1). At most `limit` versions are returned.
     pub async fn name_history(&self, branch: &str, name: &str, limit: usize) -> CbResult<NameHistory> {
+        Ok(self.name_histories(branch, &[name.to_string()], limit).await?.swap_remove(0))
+    }
+
+    /// [`Codebase::name_history`] of each of these names, from one walk.
+    pub async fn name_histories(&self, branch: &str, names: &[String], limit: usize) -> CbResult<Vec<NameHistory>> {
         let Some((b, _)) = self.get_branch(branch).await? else { return Err(err("missing", format!("no branch named '{branch}'"))) };
-        let mut found: Vec<NameVersion> = Vec::new();
-        let mut cur = name.to_string();
+        // Each with the name it goes by as far back as the walk is, None once its first version is found.
+        let mut found: Vec<(Option<String>, NameHistory)> =
+            names.iter().map(|n| (Some(n.clone()), NameHistory { name: n.clone(), complete: true, ..Default::default() })).collect();
         let mut p = b.head;
         let mut walked = 0;
-        let mut complete = true;
-        'walk: while let Some(h) = p {
+        while let Some(h) = p {
+            if found.iter().all(|(cur, _)| cur.is_none()) {
+                break;
+            }
             if walked >= HISTORY_WALK {
-                complete = false;
+                found.iter_mut().for_each(|(cur, history)| history.complete = cur.is_none());
                 break;
             }
             walked += 1;
             let po = self.get_patch(&h).await?;
-            for op in po.ops.iter().rev() {
-                let hit = match op {
-                    PatchOp::Add { name, hash } if *name == cur => Some(("add", name.clone(), hash.clone(), None, None)),
-                    PatchOp::Replace { name, from, to } if *name == cur => Some(("replace", name.clone(), to.clone(), Some(from.clone()), None)),
-                    PatchOp::Propagate { name, from, to } if *name == cur => Some(("propagate", name.clone(), to.clone(), Some(from.clone()), None)),
-                    PatchOp::Delete { name, hash } if *name == cur => Some(("delete", name.clone(), hash.clone(), None, None)),
-                    // Renamed to the name followed (or away from it): either way, older versions had `from`.
-                    PatchOp::Rename { from, to, hash } if *to == cur || *from == cur => Some(("rename", to.clone(), hash.clone(), None, Some(from.clone()))),
-                    _ => None,
-                };
-                let Some((what, n, hash, prev, renamed_from)) = hit else { continue };
-                found.push(NameVersion {
-                    v: 0,
-                    op: what.into(),
-                    name: n,
-                    hash,
-                    from: prev,
-                    renamed_from: renamed_from.clone(),
-                    patch: h.clone(),
-                    base: po.base.clone(),
-                    result: po.result.clone(),
-                    time: po.time.clone(),
-                    author: po.author.clone(),
-                    intent: po.intent.clone(),
-                });
-                if let Some(f) = renamed_from {
-                    cur = f;
-                }
-                if what == "add" {
-                    break 'walk;
+            let about: HashSet<&str> = po.ops.iter().flat_map(PatchOp::names).collect();
+            for (cur, history) in &mut found {
+                let Some(name) = cur.as_deref() else { continue };
+                history.walked = walked;
+                if about.contains(name) {
+                    history.versions.extend(versions_in(&po, &h, cur));
                 }
             }
             p = po.parent.clone();
         }
-        // Number from the oldest: a new version per add, replace or propagate; a rename or a
-        // delete keeps the number of the version it acts on.
-        let mut n = 0;
-        for v in found.iter_mut().rev() {
-            if matches!(v.op.as_str(), "add" | "replace" | "propagate") || n == 0 {
-                n += 1;
+        for (_, history) in &mut found {
+            // Number from the oldest: a new version per add, replace or propagate; a rename or a
+            // delete keeps the number of the version it acts on.
+            let mut n = 0;
+            for v in history.versions.iter_mut().rev() {
+                if matches!(v.op.as_str(), "add" | "replace" | "propagate") || n == 0 {
+                    n += 1;
+                }
+                v.v = n;
             }
-            v.v = n;
+            history.total = history.versions.len();
+            history.versions.truncate(limit);
         }
-        let total = found.len();
-        found.truncate(limit);
-        Ok(NameHistory { name: name.to_string(), versions: found, total, complete, walked })
+        Ok(found.into_iter().map(|(_, history)| history).collect())
     }
 
     /// Direct dependencies of a definition, by name where possible.

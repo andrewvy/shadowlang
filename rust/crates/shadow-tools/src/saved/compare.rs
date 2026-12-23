@@ -1,0 +1,522 @@
+//! A file beside a branch: who has the newer version of each definition.
+
+use super::File;
+use super::change::{Became, Change};
+use super::notes::{At, Notes, Saved};
+use super::parts::{Part, Said, blank, parts_of};
+use crate::nav::Result;
+use crate::workbench::fingerprint;
+use futures::future::try_join;
+use indexmap::IndexMap;
+use shadow_codebase::docs::README;
+use shadow_codebase::{Codebase, DocMap, EditRequest, NameHistory, NameVersion, Naming, NsMap, with_visibility};
+use shadow_deploy::env::Environments;
+use shadow_lang::surface::{DocTarget, Import};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+/// Versions of a name that are asked for.
+const VERSIONS: usize = 40;
+/// Definitions that are compared by compiling them alone, one after the other, at most.
+const ALONE: usize = 40;
+/// Other branches, at most, that a file is compared with as it was saved there.
+const ELSEWHERE: usize = 3;
+/// Definitions, at most, that tell how new a file is which was never saved here.
+const TELLING: usize = 24;
+
+/// A version of a branch, with what a file has of it loaded.
+pub(super) struct Side {
+    pub(super) ns: NsMap,
+    pub(super) map: DocMap,
+}
+
+impl Side {
+    pub(super) fn doc_of(&self, what: &DocTarget) -> Option<&String> {
+        match what {
+            DocTarget::Page { name } => self.map.pages.get(name),
+            DocTarget::Guide { name } if name == README => self.map.readme.as_ref(),
+            DocTarget::Guide { name } => self.map.guides.get(name),
+            DocTarget::Def { .. } | DocTarget::Member { .. } => None,
+        }
+    }
+
+    fn hash_of(&self, p: &Part) -> Option<&String> {
+        if p.is_code() { self.ns.get(&p.name) } else { self.doc_of(&p.what) }
+    }
+
+    /// What it has for a part of a file, None if that isn't there.
+    async fn says(&self, cb: &mut Codebase, naming: &Naming<'_>, p: &Part, imports: &[Import]) -> Result<Option<Said>> {
+        let Some(hash) = self.hash_of(p) else { return Ok(None) };
+        if !p.is_code() {
+            let text = cb.page_source(&self.ns, &p.name, hash).await?;
+            return Ok(Some(Said { code: String::new(), docs: (text, IndexMap::new()) }));
+        }
+        let code = code_at(cb, naming, &p.name, hash, imports, self.map.public.contains(&p.name));
+        Ok(Some(Said { code, docs: cb.doc_source(&self.ns, &self.map, &p.name).await?.unwrap_or_default() }))
+    }
+
+    /// Whether another version has the same for a part, as far as that is seen without reading
+    /// it: what the code uses may be called something else there.
+    fn has_the_same(&self, other: &Side, p: &Part) -> bool {
+        let beside = shadow_lang::attributes::impl_name(&p.name);
+        let doc = |s: &Side| s.map.names.get(&p.name).map(|e| e.doc.clone());
+        self.hash_of(p) == other.hash_of(p)
+            && (!p.is_code()
+                || self.ns.get(&beside) == other.ns.get(&beside)
+                    && self.ns.written().get(&p.name) == other.ns.written().get(&p.name)
+                    && doc(self) == doc(other)
+                    && self.map.public.contains(&p.name) == other.map.public.contains(&p.name))
+    }
+}
+
+fn code_at(cb: &Codebase, naming: &Naming<'_>, name: &str, hash: &str, imports: &[Import], public: bool) -> String {
+    fingerprint(&with_visibility(cb.written(naming, name, hash, imports).unwrap_or_default(), public))
+}
+
+/// Whose version of a part of a file counts.
+pub(super) enum Verdict {
+    /// The file's, if it says anything else than the branch.
+    Ours,
+    /// The branch's is newer. The file has its own from this version.
+    Theirs(Change, At),
+    /// The file has what the branch had at this version, and was never saved here. So it may be
+    /// an old copy, or go back to that on purpose.
+    Older(Change, At),
+    /// Both changed it since this version, where one is known.
+    Both(Change, Option<At>),
+}
+
+/// A part of a file for which the branch has something that the file doesn't say.
+struct Open {
+    part: usize,
+    base: Option<Base>,
+    /// Only the docs differ.
+    same_code: bool,
+}
+
+/// The version that a file has a part from.
+#[derive(Clone)]
+struct Base {
+    at: At,
+    /// What it was called then, and its hash. None if it is not from the branch.
+    name: String,
+    hash: Option<String>,
+    /// The file says something else than it did then.
+    edited: bool,
+    /// Docs, a page or a `pub` changed on the branch, which no history tells.
+    beside_code: bool,
+    /// And nothing else.
+    docs_only: bool,
+}
+
+/// A file beside a branch.
+pub(super) struct Beside<'a> {
+    pub(super) envs: &'a mut Environments,
+    pub(super) notes: &'a Notes,
+    pub(super) file: File<'a>,
+    pub(super) branch: &'a str,
+    pub(super) now: At,
+    pub(super) parts: Vec<Part>,
+    pub(super) imports: Vec<Import>,
+    /// The version that the file was changed from, where its author says it. Then no note counts.
+    pub(super) base: Option<At>,
+    /// The file as it was saved to this branch.
+    pub(super) saved: Option<Saved>,
+    /// The file as it was saved to other branches, the last one first.
+    pub(super) elsewhere: Vec<Saved>,
+    /// Other files as they were saved to this branch.
+    pub(super) others: Vec<Saved>,
+    pub(super) sides: HashMap<At, Arc<Side>>,
+    /// Versions in notes that the store has no more.
+    lost: HashSet<At>,
+}
+
+/// None: there is nothing to compare. The file doesn't parse, or the branch doesn't exist.
+pub(super) async fn beside<'a>(
+    envs: &'a mut Environments,
+    notes: &'a Notes,
+    file: File<'a>,
+    branch: &'a str,
+    base: Option<&str>,
+) -> Result<Option<Beside<'a>>> {
+    let Some((parts, imports)) = parts_of(&file) else { return Ok(None) };
+    let (ptr, docs) = try_join(envs.cb.get_branch(branch), envs.cb.docs_ptr(branch)).await?;
+    let Some((ptr, _)) = ptr else { return Ok(None) };
+    let docs = match docs {
+        Some((p, _)) => envs.cb.get_doc_map(&p.map).await?.hash(),
+        None => String::new(),
+    };
+    let mut note = notes.of(file.path);
+    let saved = note.branches.shift_remove(branch);
+    let elsewhere = if base.is_some() { vec![] } else { note.branches.into_values().rev().take(ELSEWHERE).collect() };
+    // Docs have no versions of their own.
+    let base = base.map(|ns| At { ns: ns.into(), docs: docs.clone() });
+    let now = At { ns: ptr.ns, docs };
+    Ok(Some(Beside { envs, notes, file, branch, now, parts, imports, base, saved, elsewhere, others: vec![], sides: HashMap::new(), lost: HashSet::new() }))
+}
+
+impl Beside<'_> {
+    /// Nobody touched the branch since the file was saved to it, and all that it has now was in
+    /// it then.
+    pub(super) fn undisturbed(&self) -> bool {
+        let as_saved = |s: &Saved| s.at == self.now && self.parts.iter().all(|p| s.of(&p.key()).is_some_and(|(_, at)| *at == s.at));
+        match &self.base {
+            Some(base) => *base == self.now,
+            None => self.saved.as_ref().is_some_and(as_saved),
+        }
+    }
+
+    /// Whether it is known which version the file has its definitions from.
+    fn known(&self) -> bool {
+        self.base.is_some() || self.saved.as_ref().is_some_and(|s| !self.lost.contains(&s.at))
+    }
+
+    pub(super) async fn side(&mut self, at: &At) -> Result<Arc<Side>> {
+        if let Some(side) = self.sides.get(at) {
+            return Ok(side.clone());
+        }
+        let cb = &mut self.envs.cb;
+        let ns = cb.get_ns(&at.ns).await?;
+        let names: Vec<String> = self.parts.iter().filter(|p| p.is_code()).map(|p| p.name.clone()).collect();
+        cb.load_to_read(&at.ns, &ns, &names).await?;
+        let map = if at.docs.is_empty() { DocMap { v: 1, ..Default::default() } } else { cb.get_doc_map(&at.docs).await? };
+        let side = Arc::new(Side { ns, map });
+        self.sides.insert(at.clone(), side.clone());
+        Ok(side)
+    }
+
+    /// An impl that the file has no name for goes by the branch's.
+    async fn name_impls(&mut self) -> Result<()> {
+        if self.file.guide.is_some() {
+            return Ok(());
+        }
+        let today = self.side(&self.now.clone()).await?;
+        let mut decls = shadow_lang::parse_program(self.file.text)?;
+        let called = self.envs.cb.name_impls(&today.ns, &mut decls, &self.imports);
+        if called.is_empty() {
+            return Ok(());
+        }
+        for p in self.parts.iter_mut().filter(|p| p.is_code()) {
+            if let Some(here) = called.get(&p.name) {
+                p.name.clone_from(here);
+            }
+        }
+        // They were loaded by the names in the file.
+        self.sides.clear();
+        Ok(())
+    }
+
+    /// What the notes say about a part: what a file said for it, unless that is long ago, and the
+    /// version that this went with.
+    pub(super) fn noted(&self, p: &Part) -> Option<(Option<String>, At)> {
+        if let Some(base) = &self.base {
+            return Some((None, base.clone()));
+        }
+        let key = p.key();
+        let there = |at: &At| !self.lost.contains(at);
+        let of = |s: &Saved| s.of(&key).filter(|(_, at)| there(at)).map(|(said, at)| (Some(said.to_string()), at.clone()));
+        let gone = |s: &Saved| s.gone.get(&key).filter(|at| there(at)).map(|at| (None, at.clone()));
+        // It may have moved here from another file, or come back.
+        let here = || self.saved.iter().chain(&self.others);
+        here().find_map(of).or_else(|| here().find_map(gone))
+    }
+
+    /// Whether the file had what the branch has now when it was saved to another branch, as when
+    /// that was merged.
+    async fn had(&mut self, i: usize, there: &Said) -> Result<bool> {
+        let key = self.parts[i].key();
+        let at: Vec<At> = self.elsewhere.iter().filter_map(|s| Some(s.of(&key)?.1.clone())).collect();
+        for at in at {
+            let Ok(side) = self.side(&at).await else { continue };
+            let cb = &mut self.envs.cb;
+            let naming = cb.naming(&side.ns);
+            if side.says(cb, &naming, &self.parts[i], &self.imports).await?.as_ref() == Some(there) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Read the docs that these parts have in a version, all together.
+    async fn read_docs(&mut self, side: &Side, parts: &[usize]) {
+        let (code, pages): (Vec<&Part>, Vec<&Part>) = parts.iter().map(|i| &self.parts[*i]).partition(|p| p.is_code());
+        let mut docs: Vec<String> = pages.into_iter().filter_map(|p| side.doc_of(&p.what).cloned()).collect();
+        let cb = &mut self.envs.cb;
+        docs.extend(cb.docs_of(&side.ns, &side.map, code.into_iter().map(|p| p.name.clone()).collect()).await);
+        cb.preload_docs(docs).await;
+    }
+
+    /// The parts for which the branch has something that the file doesn't say, and never had.
+    async fn open(&mut self) -> Result<Vec<Open>> {
+        let new = |s: &Saved| self.parts.iter().any(|p| !s.said.contains_key(&p.key()));
+        if self.base.is_none() && self.saved.as_ref().is_none_or(new) {
+            self.others = self.notes.others(self.file.path, self.branch);
+        }
+        let noted: HashSet<At> = self.parts.iter().filter_map(|p| Some(self.noted(p)?.1)).collect();
+        for at in noted {
+            match self.side(&at).await {
+                Err(e) if e.code == "missing" => _ = self.lost.insert(at),
+                side => _ = side?,
+            }
+        }
+        let today = self.side(&self.now.clone()).await?;
+        let unknown: Vec<usize> = (0..self.parts.len()).filter(|i| self.noted(&self.parts[*i]).is_none()).collect();
+        self.read_docs(&today, &unknown).await;
+        let mut then: IndexMap<At, Vec<(usize, Option<String>)>> = IndexMap::new();
+        let mut open = vec![];
+        let mut news: Vec<(usize, Option<Base>, Said)> = vec![];
+        {
+            let naming = self.envs.cb.naming(&today.ns);
+            for i in 0..self.parts.len() {
+                let p = &self.parts[i];
+                match self.noted(p) {
+                    Some((_, at)) if at == self.now => {}
+                    Some((said, at)) => then.entry(at).or_default().push((i, said)),
+                    None => match today.says(&mut self.envs.cb, &naming, p, &self.imports).await? {
+                        Some(there) if !p.says(&there) => news.push((i, None, there)),
+                        // It is new, or the branch had it and it is gone.
+                        None if !self.known() && p.is_code() => open.push(Open { part: i, base: None, same_code: false }),
+                        _ => {}
+                    },
+                }
+            }
+            for (at, mut parts) in then {
+                let side = self.side(&at).await?;
+                // Code may use something by its new name.
+                if side.ns.keys().all(|n| today.ns.contains_key(n)) {
+                    parts.retain(|(i, _)| !side.has_the_same(&today, &self.parts[*i]));
+                }
+                let differ: Vec<usize> = parts.iter().map(|(i, _)| *i).collect();
+                self.read_docs(&side, &differ).await;
+                self.read_docs(&today, &differ).await;
+                let was_called = self.envs.cb.naming(&side.ns);
+                for (i, said) in parts {
+                    let p = &self.parts[i];
+                    let cb = &mut self.envs.cb;
+                    let was = side.says(cb, &was_called, p, &self.imports).await?;
+                    let there = today.says(cb, &naming, p, &self.imports).await?;
+                    if was == there || there.as_ref().is_some_and(|t| p.says(t)) {
+                        continue;
+                    }
+                    let public = |s: &Side| s.map.public.contains(&p.name);
+                    let both = was.as_ref().zip(there.as_ref());
+                    let beside_code = !p.is_code() || both.is_some_and(|(a, b)| a.docs != b.docs) || public(&side) != public(&today);
+                    let docs_only = p.is_code() && both.is_some() && beside_code && side.ns.get(&p.name) == today.ns.get(&p.name);
+                    let edited = said.as_ref() != Some(&p.digest) && !was.is_some_and(|w| p.says(&w));
+                    let base = Base { at: at.clone(), name: p.name.clone(), hash: side.hash_of(p).cloned(), edited, beside_code, docs_only };
+                    match there {
+                        Some(there) => news.push((i, Some(base), there)),
+                        None => open.push(Open { part: i, base: Some(base), same_code: false }),
+                    }
+                }
+            }
+        }
+        for (part, base, there) in news {
+            if !self.had(part, &there).await? {
+                let same_code = self.parts[part].is_code() && self.parts[part].code == there.code;
+                open.push(Open { part, base, same_code });
+            }
+        }
+        open.sort_by_key(|o| o.part);
+        Ok(open)
+    }
+
+    /// An edit with only these parts of the file.
+    fn only(&self, parts: &[usize]) -> EditRequest {
+        let others = self.parts.iter().enumerate().filter(|(i, _)| !parts.contains(i)).map(|(_, p)| p.place.clone());
+        EditRequest { source: Some(blank(self.file.text, &others.collect::<Vec<_>>())), assets: self.file.assets.to_vec(), ..Default::default() }
+    }
+
+    async fn would_change(&mut self, ns: &NsMap, req: &EditRequest) -> Option<HashSet<String>> {
+        let library = self.sides.get(&self.now).and_then(|today| today.map.lib.clone());
+        self.envs.cb.would_change(ns, library, req).await
+    }
+
+    /// The ones of these parts whose code is what `ns` has, though it may be written another way.
+    async fn same_code(&mut self, ns: &NsMap, parts: &[usize], alone: &mut usize) -> HashSet<usize> {
+        let same = |p: &Part, changes: &HashSet<String>| !changes.contains(&p.name) && !changes.contains(&shadow_lang::attributes::impl_name(&p.name));
+        let code: Vec<usize> = parts.iter().copied().filter(|i| self.parts[*i].is_code()).collect();
+        if code.is_empty() {
+            return HashSet::new();
+        }
+        let all = self.only(&code);
+        if let Some(changes) = self.would_change(ns, &all).await {
+            return code.into_iter().filter(|i| same(&self.parts[*i], &changes)).collect();
+        }
+        // One of them doesn't fit there. What is the same does, by itself.
+        let mut out = HashSet::new();
+        for i in code.into_iter().filter(|_| parts.len() > 1) {
+            if *alone == 0 {
+                break;
+            }
+            *alone -= 1;
+            let one = self.only(&[i]);
+            if self.would_change(ns, &one).await.is_some_and(|c| same(&self.parts[i], &c)) {
+                out.insert(i);
+            }
+        }
+        out
+    }
+
+    /// The one of these versions, newest first, that the file has a part from, with its hash, and
+    /// when the next one took its place. None for that: the branch still has it, only something
+    /// that it uses is called something else now.
+    async fn one_of(&mut self, i: usize, written: &[&NameVersion], alone: &mut usize) -> Result<Option<(At, String, Option<String>)>> {
+        let today = self.side(&self.now.clone()).await?;
+        let mut read = vec![];
+        for (k, v) in written.iter().enumerate() {
+            let (ns, name, until) = match (&*v.op, k) {
+                ("delete", _) => (&v.base, &v.name, Some(&v.time)),
+                ("rename", _) => (&v.base, v.renamed_from.as_ref().unwrap_or(&v.name), Some(&v.time)),
+                (_, 0) => (&v.result, &v.name, None),
+                _ => (&v.result, &v.name, Some(&written[k - 1].time)),
+            };
+            if *name != self.parts[i].name {
+                break;
+            }
+            let at = At { ns: ns.clone(), docs: self.now.docs.clone() };
+            let side = self.side(&at).await?;
+            if until.is_none() && side.ns.keys().all(|n| today.ns.contains_key(n)) {
+                continue;
+            }
+            let p = &self.parts[i];
+            let naming = self.envs.cb.naming(&side.ns);
+            if side.ns.get(name).is_some_and(|h| code_at(&self.envs.cb, &naming, name, h, &self.imports, p.public) == p.code) {
+                return Ok(Some((at, v.hash.clone(), until.cloned())));
+            }
+            read.push((at, side, v.hash.clone(), until.cloned()));
+        }
+        // None reads like it does. It may be written another way.
+        for (at, side, hash, until) in read {
+            if *alone == 0 {
+                break;
+            }
+            *alone -= 1;
+            if !self.same_code(&side.ns, &[i], alone).await.is_empty() {
+                return Ok(Some((at, hash, until)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The version of the branch that the file had a part from when it was saved to another
+    /// branch, or when it still called it what it was called before.
+    async fn base_elsewhere(&mut self, i: usize, versions: &[NameVersion]) -> Result<Option<Base>> {
+        let p = &self.parts[i];
+        let before = versions.iter().filter_map(|v| v.renamed_from.clone().filter(|_| v.name == p.name));
+        let names: Vec<String> = std::iter::once(p.key()).chain(before).collect();
+        let notes = self.saved.iter().chain(&self.elsewhere);
+        let noted: Vec<(String, String, At)> =
+            notes.flat_map(|s| names.iter().filter_map(|n| s.of(n).map(|(said, at)| (n.clone(), said.to_string(), at.clone())))).collect();
+        for (name, said, at) in noted {
+            let Some(hash) = self.envs.cb.get_ns(&at.ns).await.ok().and_then(|ns| ns.get(&name).cloned()) else { continue };
+            if versions.iter().any(|v| v.hash == hash || v.from.as_ref() == Some(&hash)) {
+                return Ok(Some(Base { at, name, hash: Some(hash), edited: said != self.parts[i].digest, beside_code: false, docs_only: false }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Who has the newer version of each part. And what others did that a file replaces which was
+    /// never saved here, so that nobody knows whether its author has seen it.
+    pub(super) async fn verdicts(&mut self, me: &str) -> Result<(Vec<Verdict>, Vec<Change>)> {
+        let mut verdicts: Vec<Verdict> = self.parts.iter().map(|_| Verdict::Ours).collect();
+        self.name_impls().await?;
+        let mut open = self.open().await?;
+        if open.is_empty() {
+            return Ok((verdicts, vec![]));
+        }
+        let open_parts: HashSet<usize> = open.iter().map(|o| o.part).collect();
+        // A name that the branch holds two versions of is settled by saving it.
+        let held: HashSet<String> = self.envs.cb.held(self.branch).await?.into_iter().map(|h| h.name).collect();
+        open.retain(|o| !held.contains(&self.parts[o.part].name));
+        let today = self.side(&self.now.clone()).await?;
+        let mut alone = ALONE;
+        let edited: Vec<usize> = open.iter().filter(|o| o.base.as_ref().is_none_or(|b| b.edited)).map(|o| o.part).collect();
+        let edited: Vec<usize> = edited.into_iter().filter(|i| today.hash_of(&self.parts[*i]).is_some()).collect();
+        for i in self.same_code(&today.ns, &edited, &mut alone).await {
+            let p = &self.parts[i];
+            let docs = self.envs.cb.doc_source(&today.ns, &today.map, &p.name).await?.unwrap_or_default();
+            if p.docs.as_ref().is_none_or(|d| *d == docs) && p.public == today.map.public.contains(&p.name) {
+                open.retain(|o| o.part != i);
+            }
+        }
+        let names: Vec<String> = open.iter().map(|o| &self.parts[o.part]).filter(|p| p.is_code()).map(|p| p.name.clone()).collect();
+        let histories = if names.is_empty() { vec![] } else { self.envs.histories(self.branch, &names, VERSIONS).await };
+        let histories: HashMap<String, NameHistory> = names.into_iter().zip(histories).collect();
+        // Where the file has something from before a change, it is from before this.
+        let mut before: Option<String> = None;
+        let mut unknown = vec![];
+        for Open { part: i, base, same_code } in open {
+            let history = histories.get(&self.parts[i].name).filter(|_| self.parts[i].is_code());
+            let versions = history.map(|h| h.versions.as_slice()).unwrap_or_default();
+            let base = match base {
+                Some(base) => Some(base),
+                None => self.base_elsewhere(i, versions).await?,
+            };
+            let hash = base.as_ref().and_then(|b| b.hash.as_ref());
+            let is_base = |v: &NameVersion| v.op != "delete" && base.as_ref().is_some_and(|b| b.name == v.name && b.hash.as_ref() == Some(&v.hash));
+            let since = versions.iter().position(is_base);
+            let p = &self.parts[i];
+            // A new name is no news to a file that has it.
+            let news = |v: &&NameVersion| v.op != "propagate" && !(v.op == "rename" && v.name == p.name);
+            let written: Vec<&NameVersion> = versions[..since.unwrap_or(versions.len())].iter().filter(news).collect();
+            let now = today.hash_of(p).cloned();
+            let newest = written.first();
+            let unsure = self.saved.as_ref().is_some_and(|s| s.unsure.contains(&p.key()));
+            let became = match newest {
+                Some(v) if v.op == "rename" && v.renamed_from.as_ref() == Some(&p.name) => Became::Renamed(v.name.clone()),
+                _ if now.is_none() => Became::Deleted,
+                _ if hash.is_none() && self.known() && !unsure && p.is_code() => Became::Taken,
+                _ => Became::Changed,
+            };
+            let docs_only = same_code || base.as_ref().is_some_and(|b| b.docs_only);
+            let by = newest.filter(|_| !docs_only).map(|v| (v.author.clone(), v.intent.clone(), v.time.clone()));
+            let there = now.is_some();
+            let change = Change { name: p.key(), became, by, from: hash.cloned(), now, docs_only };
+            if let Some(b) = base.as_ref().filter(|b| !b.edited) {
+                verdicts[i] = Verdict::Theirs(change, b.at.clone());
+            } else if let Some((at, hash, until)) = self.one_of(i, &written, &mut alone).await? {
+                // Nobody changed it where only a name that it uses is new.
+                let by = change.by.filter(|_| until.is_some());
+                let change = Change { from: Some(hash), by, ..change };
+                if self.known() {
+                    // It came with git.
+                    verdicts[i] = Verdict::Theirs(change, at);
+                } else {
+                    before = before.into_iter().chain(until).min();
+                    verdicts[i] = Verdict::Older(change, at);
+                }
+            } else if let Some(b) = base {
+                // Without a change of its own, only what it uses is called something else.
+                let known = since.is_some() || history.is_some_and(|h| h.complete);
+                if !written.is_empty() || b.beside_code || !known {
+                    verdicts[i] = Verdict::Both(change, Some(b.at));
+                }
+            } else if there && self.known() {
+                verdicts[i] = Verdict::Both(change, None);
+            } else if there {
+                unknown.push((i, change));
+            }
+        }
+        let mut replaced = vec![];
+        for (i, change) in unknown {
+            let Some((who, _, time)) = &change.by else { continue };
+            if before.as_ref().is_some_and(|b| time >= b) {
+                verdicts[i] = Verdict::Both(change, None);
+            } else if who != me {
+                replaced.push(change);
+            }
+        }
+        if !replaced.is_empty() {
+            // What was changed no later than something that the file has as it is now was seen.
+            let same = |(i, p): (usize, &Part)| (p.is_code() && !open_parts.contains(&i) && today.ns.contains_key(&p.name)).then(|| p.name.clone());
+            let same: Vec<String> = self.parts.iter().enumerate().filter_map(same).take(TELLING).collect();
+            let histories = self.envs.histories(self.branch, &same, VERSIONS).await;
+            let changed = histories.iter().filter_map(|h| h.versions.iter().find(|v| v.op != "propagate"));
+            let after = changed.map(|v| v.time.clone()).max().unwrap_or_default();
+            replaced.retain(|c| c.by.as_ref().is_some_and(|(_, _, time)| *time > after));
+        }
+        Ok((verdicts, replaced))
+    }
+}

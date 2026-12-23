@@ -573,7 +573,7 @@ fn priorityLabel(p: Priority): Text {
 
 Without a file that has the function, `shadow scratch priorityLabel --out edit.shd` writes its source to one, and `shadow save edit.shd` saves what you change there.
 
-`~` is your change. `report` uses `showTask`, which uses `priorityLabel`, so both of them use the new one from now on, which gives them new hashes too. You didn't touch them, and you didn't have to. That holds for a file with all of them too: only what reads differently is your change, so two people who each save the whole file only get in each other's way where both changed the same definition.
+`~` is your change. `report` uses `showTask`, which uses `priorityLabel`, so both of them use the new one from now on, which gives them new hashes too. You didn't touch them, and you didn't have to. That holds for a file with all of them too: only what reads differently is your change. Section 11 says what happens when somebody else changes `main` in the meantime.
 
 Two functions with the same body have the same hash, but they are still two functions. A caller stays with the name it was written with: editing one of them moves that one's callers and leaves the other's alone.
 
@@ -2204,13 +2204,39 @@ shadow run shout hey --on sandbox/me        # HEY!
 shadow merge sandbox/me
 ```
 
-**Hash-guarded edits.** An agent reads the codebase at some version and later sends an edit with `--base <version>`, by the version's name or its digits. If someone else changed *other* definitions in the meantime, the edit is replayed on top automatically. If someone changed a definition this edit also touches, it is rejected:
+**Files that others change too.** Your file has more in it than your change: also what somebody else, or an agent, has changed on `main` since you last saved it. `shadow save` remembers what the file said then. So it saves what you changed, and leaves the rest as it is on `main`:
 
 ```
-error[S0501]: stale base: greet changed since #5a3ac92270. Re-read and re-plan.
+✓ main is now lofty-maple c749a1
+  ~ home
+  ! greet is newer on main and stays as it is there: "Greet in the evening" by agent:helper, 5 min ago
+    shadow pull hello.shd brings this into the file
 ```
 
-Nobody's work is silently overwritten, and there are never text-merge conflicts to untangle.
+`shadow pull hello.shd` writes the newer `greet` into your file, and `shadow pull` alone does so in every file that you saved. If you both changed `greet`, nothing is saved, and the error shows what `main` has:
+
+```
+error[S0501]: `greet` was changed here and on main
+ --> hello.shd:1:4
+  |
+1 | fn greet(name: Text): Text { "Hey, ${name}!" }
+  |    ^^^^^
+  |
+  = note: on main: "Greet in the evening" by agent:helper, 5 min ago
+  = note: main has it as
+
+      fn greet(name: Text): Text {
+        "Good evening, ${name}!"
+      }
+
+help: put both changes into hello.shd, then `shadow save hello.shd --replace`
+```
+
+A file that was never saved in your folder, such as one in a fresh clone, is compared with what `main` had before. If it has a definition as that was before, it may be an old copy, so nothing is saved either. `shadow pull` brings it up to date. If you went back on purpose, `--replace` saves it as it is.
+
+An agent that reads the code at some version and sends its edit later says so with `--base <version>`, by the version's name or its digits. What others changed since is then kept or refused in the same way.
+
+Nobody's work is silently overwritten, and lines that only stand next to each other never conflict.
 
 **Connecting an agent.** `shadow mcp` runs an MCP server that any MCP-capable agent (Claude Code, for example) can use. It provides tools to list, view and query the code, submit edits, run tests, check evidence, and request a promotion. Add it to the agent's MCP config:
 
@@ -3082,6 +3108,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Help | `shadow` (the commands to start with), `shadow help <command>`, `shadow help all` |
 | Start | `shadow init` (branch `main` with `std` pinned, and a `dev` environment) |
 | Add or change code | `shadow save file.shd [--intent "why"] [--promote]` (or `shadow edit`, the same command); without a file of it, `shadow scratch name --out edit.shd`, then `shadow save edit.shd` |
+| What others changed | stays when you save a file; `shadow pull [file.shd]` brings it into yours, `shadow save file.shd --replace` when the file has both changes |
 | Warnings and fixes | `shadow fix file.shd [--maybe] [--dry-run]`, `shadow lint [file]`, `shadow lint list`, `shadow lint set <lint> allow/warn/deny`, `-A/-W/-D <lint>` |
 | Explain | `shadow explain S0302`, `shadow explain unused_effect` |
 | Rename / delete | `shadow rename old new` (or `shadow rename '#hash' Name` to name an old version), `shadow delete name` |

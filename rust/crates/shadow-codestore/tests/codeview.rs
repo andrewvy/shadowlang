@@ -220,6 +220,12 @@ async fn history_after_an_edit_and_a_rename() {
     let (s, e) = get(&w, &t, "/v1/code/history?name=never").await;
     assert_eq!((s, e["error"]["code"].as_str()), (404, Some("missing")));
     assert_eq!(get(&w, &t, "/v1/code/history?name=hello&limit=x").await.0, 400);
+    // Several at once are the same as each alone.
+    let all = ok(&w, &t, "/v1/code/history?names=hello,never,aid").await;
+    let all = all["names"].as_array().unwrap();
+    assert_eq!((&all[0]["versions"], &all[2]["versions"]), (&h["versions"], &a["versions"]));
+    assert_eq!((all[1]["name"].as_str(), all[1]["versions"].as_array().map(Vec::len), all[1]["complete"].as_bool()), (Some("never"), Some(0), Some(true)));
+    assert_eq!(get(&w, &t, "/v1/code/history?names=").await.0, 400);
 }
 
 #[tokio::test]
