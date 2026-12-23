@@ -29,6 +29,7 @@
 //! The service keeps one reader for these (an `Environments` of its own, with its own
 //! codebase cache), behind a mutex of its own: never the one promotions hold.
 
+use crate::behind::all_read;
 use crate::service::{Body, ProjectService, TokenRecord, full, json_res};
 use hyper::Response;
 use hyper::header::HeaderValue;
@@ -151,6 +152,7 @@ pub(crate) async fn handle(svc: &ProjectService, tok: &TokenRecord, p: &str, que
             return Ok((body, true));
         }
         let v = answer(envs, tok, &what, query).await?;
+        all_read()?;
         let body: Arc<String> = Arc::new(v.to_string());
         if keep {
             svc.code_answers.put(&key, body.clone(), key.len() + body.len());
