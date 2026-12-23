@@ -237,7 +237,7 @@ pub struct EnvRule {
     /// The human who started a change cannot be the only approver.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_initiator: Option<bool>,
-    /// "anyone": rolling back to the version served just before needs no new approval. "human": it does.
+    /// "anyone": rolling back to a version that was approved before needs no new approval. "human": it does.
     #[serde(default = "d_anyone")]
     pub rollback: String,
     /// Set when an environment that already serves code becomes strict.
@@ -1128,7 +1128,7 @@ impl Trust {
                         out.push(if r.rollback == "human" {
                             "Rolling back needs an approval too.".into()
                         } else {
-                            "Rolling back to the version served just before needs no approval.".into()
+                            "Rolling back to a version that was approved before needs no new approval.".into()
                         });
                         if let Some(a) = &r.adopt {
                             let too = if a.config.is_some() { ", with its secrets and settings" } else { "" };
