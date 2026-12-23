@@ -583,8 +583,9 @@ pub async fn active_flows(store: &dyn ObjectStore, env: &str) -> Result<Vec<Stri
 }
 
 /// Take a run off the active list (it ended).
-pub async fn end_flow(store: &dyn ObjectStore, env: &str, id: &str) {
-    let _ = store.delete(&active_key(env, id)).await;
+pub async fn end_flow(store: &dyn ObjectStore, env: &str, id: &str) -> Result<()> {
+    store.delete(&active_key(env, id)).await?;
+    Ok(())
 }
 
 /// A run's journal so far, by position.
@@ -741,7 +742,7 @@ mod tests {
         assert_eq!(put_flow_entry(&s, "dev", id, "1.2#3", &e("Db.get"), false).await.unwrap().op, "Db.put");
         assert_eq!(flow_journal(&s, "dev", id).await.unwrap(), vec![("1.2#3".to_string(), e("Db.put"))]);
         // An ended run takes no signals.
-        end_flow(&s, "dev", id).await;
+        end_flow(&s, "dev", id).await.unwrap();
         set_job_state_at(&s, &flow_state_key("dev", id), RunState { state: "done".into(), ..RunState::running("m", 1, 0) }).await;
         assert_eq!(send(id, "ok", json!(true), 9).await, Sent::NoRun);
         assert!(active_flows(&s, "dev").await.unwrap().is_empty());

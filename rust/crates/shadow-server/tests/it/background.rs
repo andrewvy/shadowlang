@@ -526,6 +526,32 @@ async fn a_server_goes_on_where_the_queue_is() {
     }
 }
 
+/// A job that has finished stays on the list of those that wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_queue_goes_on_when_nothing_can_be_deleted() {
+    let mut fx = setup(0).await;
+    let f = fx.hash("welcome").await;
+    let (store, at) = (fx.store.clone(), now() + 300);
+    bg::enqueue(&*store, "prod", &bg::JobEntry { at, ..job(&f, "eve", None) }).await.unwrap();
+    bg::put_later(&*store, "prod", 1, at).await.unwrap();
+    bg::raise_floor(&*store, "prod", bg::Floor { seq: 0, past: 1 }).await.unwrap();
+    for seq in 2..=60 {
+        store.put_if_absent(&bg::job_state_key("prod", seq), &done()).await.unwrap();
+        bg::enqueue(&*store, "prod", &job(&f, "bob", None)).await.unwrap();
+    }
+    let served = Away::new(store.clone());
+    served.keeps_all();
+    fx.serve(served).await;
+    until(|| async { kv(&store, "welcomed-eve").await }).await;
+    assert_eq!(post(&fx.servers[0], "/signup/ada").await.0, 201);
+    until(|| async { kv(&store, "welcomed-ada").await }).await;
+    until(|| async { (bg::floor(&*store, "prod").await.unwrap().0 == bg::Floor { seq: 61, past: 61 }).then_some(()) }).await;
+    assert_eq!(bg::list_later(&*store, "prod").await.unwrap(), [(1, at)]);
+    for s in fx.servers {
+        s.stop().await;
+    }
+}
+
 /// Three servers work on one queue, and one of them starts later.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn each_job_runs_once_across_servers() {

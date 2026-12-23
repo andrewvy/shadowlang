@@ -240,7 +240,8 @@ pub async fn workflows_command(ws: &mut Workspace, pos: &[String], data: Option<
         if !done {
             return Err(err("conflict", format!("{run} kept changing; try again")));
         }
-        bg::end_flow(store.as_ref(), &env, &run).await;
+        // If this fails, the servers find that it has ended.
+        let _ = bg::end_flow(store.as_ref(), &env, &run).await;
         return Ok((format!("cancelled {run}"), json!({ "run": run, "state": "cancelled" })));
     }
     let env = if sub.is_empty() { DEV_ENV.to_string() } else { sub.to_string() };
