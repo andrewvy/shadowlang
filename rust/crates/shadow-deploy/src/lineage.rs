@@ -285,6 +285,11 @@ fn newest_first(mut some: Vec<Step>) -> Vec<Step> {
 }
 
 impl Moves {
+    /// The changes that come and those that go.
+    pub fn ids(&self) -> impl Iterator<Item = &str> {
+        self.brings.iter().chain(&self.takes_back).map(|(id, _)| id.as_str())
+    }
+
     /// What a request does to the version its environment serves. When nothing is known of the way
     /// there, a promotion brings what made its version. A roll back says only what it takes back.
     pub async fn of(cb: &Codebase, past: &mut History, r: &PendingRequest) -> Moves {

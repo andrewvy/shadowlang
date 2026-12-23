@@ -13,6 +13,7 @@ use crate::diff::{Line, line_diff};
 use crate::lineage::{self, Branch, Step};
 use crate::records::DataUse;
 use futures::future::join_all;
+use indexmap::IndexSet;
 use serde::{Serialize, Serializer};
 use serde_json::json;
 use shadow_codebase::{Change, Codebase, Kind, Move, Naming, NsMap, PatchObj, PatchOp, Tests};
@@ -80,6 +81,9 @@ pub struct NameChange {
     /// What someone who read this diff has seen (`Entry::seen`).
     #[serde(skip)]
     pub seen: String,
+    /// The same on names whose edits are the same (`Entry::like`), once a whole outline is read.
+    #[serde(skip)]
+    pub like: Option<String>,
 }
 
 /// One change to a comparison: its id, and the names it wrote and renamed, in order.
@@ -407,7 +411,9 @@ impl Comparison {
         let data = self.data(cb, some.iter().chain(&self.follows).map(String::as_str)).await;
         let key = self.key.as_ref().filter(|_| data.is_ok());
         let Compared { uses, news } = data.unwrap_or_default();
-        let read = Arc::new(Overview { names: self.read_with(cb, some, uses).await, news });
+        let mut names = self.read_with(cb, some, uses).await;
+        mark_alike(&mut names);
+        let read = Arc::new(Overview { names, news });
         if let Some(key) = key {
             cb.remember(&overview_of(key), read.clone(), read.bytes());
         }
@@ -421,6 +427,13 @@ impl Comparison {
     /// What a name was in the version before.
     fn old_name<'n>(&'n self, name: &'n str) -> &'n str {
         self.renamed.get(name).map_or(name, String::as_str)
+    }
+
+    /// The changes that wrote a name, also under the one it had before.
+    fn written_by(&self, name: &str) -> impl Iterator<Item = &String> {
+        let names = [self.renamed.get(name).map(String::as_str), Some(name)];
+        let ids: IndexSet<&String> = names.into_iter().flatten().filter_map(|n| self.by.get(n)).flatten().collect();
+        ids.into_iter()
     }
 
     async fn read_with<S: AsRef<str>>(&self, cb: &mut Codebase, names: &[S], mut data: HashMap<String, [Option<DataUse>; 2]>) -> Vec<NameChange> {
@@ -469,10 +482,7 @@ impl Comparison {
                 None => seen_of(b.is_some().then_some(old.as_str()), is_now),
             };
             let tested_by = a.as_ref().filter(|_| kind != "test").and_then(|h| reaching.get(h)).cloned().unwrap_or_default();
-            // What was written under the name it had, too.
-            let wrote = |n: &str| self.by.get(n).into_iter().flatten().cloned();
-            let mut by: Vec<String> = from.iter().flat_map(|old| wrote(old)).collect();
-            by.extend(wrote(&name).filter(|id| !by.contains(id)).collect::<Vec<_>>());
+            let by = self.written_by(&name).cloned().collect();
             let [data_was, data] = data.remove(&name).unwrap_or_default();
             out.push(NameChange {
                 renamed_from: from,
@@ -490,37 +500,53 @@ impl Comparison {
                 data_was,
                 tested_by,
                 seen,
+                like: None,
                 name,
             });
         }
         out
     }
 
-    /// Every name the changes wrote, in their order, with what to know about each. They carry
-    /// their code as long as it fits in `room` rows; one too long for what is left goes without.
-    /// `width`: how many characters a row holds, when lines wrap where they are shown.
-    pub async fn outline(&self, cb: &mut Codebase, room: usize, width: Option<usize>) -> Outline {
+    /// Every name the changes wrote, in the order a review shows them (`Overview::shown`), with what
+    /// to know about each. They carry their code as long as it fits in `room` rows; one too long for
+    /// what is left goes without. `width`: how many characters a row holds, when lines wrap where
+    /// they are shown. `change`: only the names that this change wrote.
+    pub async fn outline(&self, cb: &mut Codebase, room: usize, width: Option<usize>, change: Option<&str>) -> Outline {
         let read = self.overview(cb).await;
-        let (same, changed): (Vec<&NameChange>, Vec<&NameChange>) = read.names.iter().partition(|n| n.derived);
-        let mut follows: Vec<String> = self.follows.iter().chain(same.into_iter().map(|n| &n.name)).cloned().collect();
-        follows.sort_by(|a, b| shadow_core::hash::utf16_cmp(a, b));
-        let edits: Vec<Option<String>> = changed.iter().map(|n| edit_of(n)).collect();
-        let mut count: HashMap<&String, usize> = HashMap::new();
-        for e in edits.iter().flatten() {
-            *count.entry(e).or_default() += 1;
-        }
         let mut left = room;
-        let mut names = vec![];
-        for (n, e) in changed.iter().zip(&edits) {
-            let mut x = Entry::of(n, width);
-            x.like = e.clone().filter(|e| count.get(e).is_some_and(|c| *c >= ALIKE));
+        let entry = |(n, spot): (&NameChange, Spot)| {
+            let mut x = Entry { like: n.like.clone(), spot: Some(spot), ..Entry::of(n, width) };
             if x.rows <= left {
                 left -= x.rows;
                 x.code = Some(self.code(n));
             }
-            names.push(x);
+            x
+        };
+        let names = read.shown(change).into_iter().map(entry).collect();
+        let more = &self.written[read.names.len()..];
+        let data = read.news.clone();
+        if let Some(c) = change {
+            let all = read.names.iter().filter(|n| !n.derived).count() + more.len();
+            let more_names = more.iter().filter(|n| self.written_by(n).any(|id| id == c)).count();
+            return Outline { names, more_names, data, all: Some(all), ..Outline::default() };
         }
-        Outline { names, follows, more_names: self.written.len() - read.names.len(), more_follows: 0, data: read.news.clone() }
+        let same = read.names.iter().filter(|n| n.derived).map(|n| &n.name);
+        let mut follows: Vec<String> = self.follows.iter().chain(same).cloned().collect();
+        follows.sort_by(|a, b| shadow_core::hash::utf16_cmp(a, b));
+        Outline { names, follows, more_names: more.len(), data, ..Outline::default() }
+    }
+
+    /// Where the review shows each name of its outline. `change`: in the review of what this change
+    /// wrote; the names it didn't write have their place in the review of all (`whole`).
+    pub async fn places(&self, cb: &mut Codebase, change: Option<&str>) -> HashMap<String, Spot> {
+        let read = self.overview(cb).await;
+        let named = |(n, spot): (&NameChange, Spot)| (n.name.clone(), spot);
+        let mut places: HashMap<String, Spot> = read.shown(None).into_iter().map(named).collect();
+        if change.is_some() {
+            places.values_mut().for_each(|s| s.whole = true);
+            places.extend(read.shown(change).into_iter().map(named));
+        }
+        places
     }
 
     /// These names with their code; ones that don't differ are left out.
@@ -530,7 +556,7 @@ impl Comparison {
         let overview = self.known_overview(cb);
         let mut read: HashMap<&str, &NameChange> = overview.iter().flat_map(|o| &o.names).map(|n| (n.name.as_str(), n)).collect();
         let others: Vec<&str> = names.iter().copied().filter(|n| !read.contains_key(n)).collect();
-        let others = self.read(cb, &others).await;
+        let others = if others.is_empty() { vec![] } else { self.read(cb, &others).await };
         read.extend(others.iter().map(|n| (n.name.as_str(), n)));
         let entry = |n: &NameChange| {
             let tested_by = n.tested_by.names().take(MAX_TESTS).map(str::to_string).collect();
@@ -563,7 +589,50 @@ struct Overview {
     news: News,
 }
 
+/// Where a review that has a section for each definition shows a name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Spot {
+    /// The number of its section, from 0.
+    pub section: usize,
+    /// The name whose section it is, when that is another one: their edits are the same.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub under: Option<String>,
+    /// It is in the review of all changes, not in that of the one that was asked for.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub whole: bool,
+}
+
 impl Overview {
+    /// The names that differ, in the order a review shows them, and where: the code under its
+    /// namespaces, each where its first name comes up, then the tests. Names with the same edit
+    /// share the section of the first. `change`: only the names that this change wrote.
+    fn shown(&self, change: Option<&str>) -> Vec<(&NameChange, Spot)> {
+        let wrote = |n: &&NameChange| !n.derived && change.is_none_or(|c| n.by.iter().any(|id| id == c));
+        let mut names: Vec<&NameChange> = self.names.iter().filter(wrote).collect();
+        let mut spaces: HashMap<&str, usize> = HashMap::new();
+        for n in names.iter().filter(|n| !n.for_tests) {
+            let next = spaces.len();
+            spaces.entry(namespace(&n.name)).or_insert(next);
+        }
+        names.sort_by_key(|n| if n.for_tests { usize::MAX } else { spaces[namespace(&n.name)] });
+        let mut sections = 0;
+        let mut first: HashMap<&str, (usize, &str)> = HashMap::new();
+        names
+            .into_iter()
+            .map(|n| {
+                let shared = n.like.as_deref().and_then(|l| first.get(l));
+                if let Some((section, under)) = shared {
+                    return (n, Spot { section: *section, under: Some(under.to_string()), whole: false });
+                }
+                if let Some(l) = &n.like {
+                    first.insert(l, (sections, &n.name));
+                }
+                sections += 1;
+                (n, Spot { section: sections - 1, under: None, whole: false })
+            })
+            .collect()
+    }
+
     /// About how much memory it takes.
     fn bytes(&self) -> usize {
         let line = |l: &Line| 80 + l.text.len() + l.parts.iter().map(|p| 32 + p.text.len()).sum::<usize>();
@@ -580,7 +649,7 @@ fn ids_bytes(ids: &[String]) -> usize {
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Outline {
-    /// The names the changes wrote, in the order their authors wrote them.
+    /// The names the changes wrote, in the order a review shows them.
     pub names: Vec<Entry>,
     /// Names that read the same and only use new versions.
     pub follows: Vec<String>,
@@ -592,6 +661,9 @@ pub struct Outline {
     /// What the code of all of them does with the program's data that it did not do before.
     #[serde(skip_serializing_if = "News::is_empty")]
     pub data: News,
+    /// How many names all changes wrote, when these are the ones of one change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub all: Option<usize>,
 }
 
 impl Outline {
@@ -657,8 +729,11 @@ pub struct Entry {
     /// What someone who read this diff has seen: the same as long as both sources read the same.
     pub seen: String,
     /// The same on names whose edits are the same (`foo` became `bar` in each), when several are.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip)]
     pub like: Option<String>,
+    /// Where the review of the whole outline shows it (None for names asked for alone).
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub spot: Option<Spot>,
     /// A function whose type changed.
     pub new_type: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -697,6 +772,7 @@ impl Entry {
             rows: rows(&n.lines, width),
             seen: n.seen.clone(),
             like: None,
+            spot: None,
             new_type: !n.sig.is_empty(),
             effects_added: n.effects_added.clone(),
             effects_removed: n.effects_removed.clone(),
@@ -845,6 +921,24 @@ fn seen_of(before: Option<&str>, after: Option<&str>) -> String {
 fn digest(hash: &str) -> String {
     let body = shadow_core::hash::split_hash(hash).map_or(hash, |(_, h)| h);
     body.chars().take(32).collect()
+}
+
+/// Says which names share an edit, when several do.
+fn mark_alike(names: &mut [NameChange]) {
+    let edits: Vec<Option<String>> = names.iter().map(|n| if n.derived { None } else { edit_of(n) }).collect();
+    let mut count: HashMap<&String, usize> = HashMap::new();
+    for e in edits.iter().flatten() {
+        *count.entry(e).or_default() += 1;
+    }
+    let shared: HashSet<String> = count.into_iter().filter(|(_, c)| *c >= ALIKE).map(|(e, _)| e.clone()).collect();
+    for (n, e) in names.iter_mut().zip(edits) {
+        n.like = e.filter(|e| shared.contains(e));
+    }
+}
+
+/// `chat.room` of `chat.room.join`; nothing for a name in no namespace.
+fn namespace(name: &str) -> &str {
+    name.rsplit_once('.').map_or("", |(space, _)| space)
 }
 
 /// What an edit did apart from where: the words removed and added, each once. None for a name
