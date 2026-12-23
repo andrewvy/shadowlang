@@ -526,6 +526,7 @@ fn two(): User { User { id: 7, name: "Ann", pin: "none of it" } }
 type Kit<e> = { run: fn() -> Unit / {e}, n: Int }
 effect Ask { fn ask(): Int }
 effect Tell { fn tell(t: Text): Unit }
+effect Work { fn enter(): Unit, fn leave(): Unit }
 fn is<a: Eq>(x: a, y: a): Bool { x == y }
 fn when<e>(b: Bool, f: fn() -> Unit / {e}): Unit / {e} { if b { f() } else { () } }
 fn say(b: Bool): Unit / {Log} { if b { Log.info("said") } else { () } }
@@ -676,7 +677,8 @@ impl Decider {
         }
         let d = d - 1;
         let (x, f) = (self.0.name(), self.0.name());
-        match self.0.n(33) {
+        match self.0.n(39) {
+            33..=38 => self.waits(d),
             29..=32 => self.write(d),
             27 => {
                 let clause = self.clause(d, &f, "given == \"4711\"", ["true", "false"]);
@@ -766,6 +768,38 @@ impl Decider {
             0 => format!("(if {} {{ {some}? }} else {{ 1 }})", self.asks(d)),
             _ => format!("{some}?"),
         }
+    }
+
+    /// Handlers that go on after `resume`, once the rest of the code has run. Any of them may end the function early, and
+    /// then those that still wait don't go on. Few things in there are about a secret, so that not all of it is refused.
+    fn waits(&mut self, d: usize) -> String {
+        let [f, x, r, s] = [0; 4].map(|_| self.0.name());
+        let step = |me: &mut Self| if me.0.n(4) == 0 { me.step(d) } else { format!("Log.info(\"{}\")", me.0.name()) };
+        let some = |me: &mut Self| match me.0.n(6) {
+            0 => "Text.toInt(u.pin)".to_string(),
+            1 => me.some(d),
+            _ => "Some(1)".into(),
+        };
+        let stop = |me: &mut Self| {
+            let some = if me.0.n(3) == 0 { s.clone() } else { some(me) };
+            me.stops(&some, d)
+        };
+        let [enter, leave] = [0; 2].map(|_| match self.0.n(8) {
+            0 => format!("{{ {}; resume(()) }}", step(self)),
+            1 => format!("{{ {}; Some(3) }}", stop(self)),
+            2 => format!("resume((), {})", some(self)),
+            3 => format!("{{ let {r} = resume(()); {r}?; {}; {r} }}", step(self)),
+            4 => format!("{{ let {r} = resume((), {}); {}; {r} }}", some(self), step(self)),
+            _ => format!("{{ let {r} = resume(()); {}; {}; {r} }}", step(self), stop(self)),
+        });
+        let ends = if self.0.n(4) == 0 { format!(", return({r}) => {{ {}; {r} }}", stop(self)) } else { String::new() };
+        format!(
+            "{{ let {f} = fn() => {{ let {x} = handle {{ Work.enter(); {}; Work.leave(); {} }} with Work({s} = {}) {{ enter() => {enter}, leave() => {leave}{ends} }}; {}; {x} }}; {f}(); () }}",
+            step(self),
+            some(self),
+            some(self),
+            step(self)
+        )
     }
 
     /// What a handler of the environment's effect does with what may be a secret where it is asked.

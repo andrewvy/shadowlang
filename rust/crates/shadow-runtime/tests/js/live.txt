@@ -1105,6 +1105,31 @@ at /spy
 -   <a style="display:block;height:50px" href="#s2" aria-current="location">
 +   <a style="display:block;height:50px" href="#s2">
 
+## seen: open /spy-short
+at /spy-short
+
+## seen: the one asked for
+at /spy-short#s1
+-   <a style="display:block" id="to1" href="#s1">
++   <a style="display:block" id="to1" href="#s1" aria-current="location">
+-   <a style="display:block" id="to3" href="#s3" aria-current="location">
++   <a style="display:block" id="to3" href="#s3">
+
+## seen: at 60
+- <body>
++ <body title="0">
+-   <a style="display:block" id="to1" href="#s1" aria-current="location">
++   <a style="display:block" id="to1" href="#s1">
+-   <a style="display:block" id="to3" href="#s3">
++   <a style="display:block" id="to3" href="#s3" aria-current="location">
+
+## seen: another one
+at /spy-short#s2
+-   <a style="display:block" id="to2" href="#s2">
++   <a style="display:block" id="to2" href="#s2" aria-current="location">
+-   <a style="display:block" id="to3" href="#s3" aria-current="location">
++   <a style="display:block" id="to3" href="#s3">
+
 ## seen: open /spy-pages
 at /spy-pages
 

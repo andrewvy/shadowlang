@@ -15,8 +15,9 @@ bin/shadow version            # bin\shadow.cmd on Windows
 ```
 
 `bin/shadow` runs the `shadow` binary for your checkout. When `rust/` has no local changes it
-downloads the binary CI built for exactly that `rust/` folder, so nothing compiles. Once you
-change Rust code, it builds from source with the `quick` profile, which rebuilds in seconds.
+downloads the release that was built from exactly that `rust/` folder, so nothing compiles. When
+there is none, or once you change Rust code, it builds from source with the `quick` profile, which
+rebuilds in seconds.
 
 If you only change `.shd` code or docs, you never need to compile Rust.
 
@@ -30,7 +31,7 @@ If you only change `.shd` code or docs, you never need to compile Rust.
 | `examples/` | The example app, the tutorial files and an end-to-end demo (`examples/demo.sh`) |
 | `editors/vscode/` | The VS Code extension |
 | `bench/` | Programs the benchmarks run |
-| `scripts/` | Installing and fetching CI's prebuilt binaries, and CI helpers |
+| `scripts/` | Installing and fetching released binaries, and CI helpers |
 
 ## Tests
 
@@ -122,6 +123,12 @@ A good pull request:
 - does one thing, and says why in its description;
 - includes tests for new behaviour and for the bug it fixes;
 - updates the docs (`docs/getting-started.md`, a library's README) when behaviour users see changes.
+
+## Releases
+
+Nothing builds binaries when a pull request lands. The Release action does, whenever someone needs
+a build of what is on main: it tags main's newest commit (`v0.6.0-pre.7`), and builds and publishes
+`shadow`. Run it from the Actions page, or as [rust/README.md](rust/README.md#releases) shows.
 
 ## Reporting bugs and security issues
 

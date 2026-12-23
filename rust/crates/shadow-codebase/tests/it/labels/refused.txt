@@ -1030,6 +1030,48 @@ fn go(u: User): Int @Secret / {Fail<Text>} { if u.pin == "1" { Fail.fail("one") 
 effect Ask { fn ask(): Unit }
 fn go(u: User): Unit / {Log} { handle { Ask.ask(); Log.info("went on") } with Ask { ask() => if u.pin == "1" { resume(()) } else { () } } }
 
+=== a log after `resume`, unless a clause ends early: S0348 | a secret decides whether `Log.info` is called | this is secret, and decides it | use the `?` after the `handle` instead
+effect Tell { fn tell(t: Text): Unit }
+fn go(u: User): Option<Int> @Secret / {Log} {
+  handle { Tell.tell("a"); Tell.tell("b"); Some(0) } with Tell { tell(t) => { let r = resume(()); Log.info("after"); Text.toInt(u.pin)?; r } }
+}
+
+=== a log after `resume`, unless the clause of another operation ends early: S0348 | `Log.info` | use the `?` after the `handle` instead
+effect Work { fn enter(): Unit, fn leave(): Unit }
+fn go(u: User): Option<Int> @Secret / {Log} {
+  handle { Work.enter(); Work.leave(); Some(0) } with Work { enter() => { let r = resume(()); Log.info("after"); r }, leave() => { Text.toInt(u.pin)?; Some(1) } }
+}
+
+=== a log after `resume`, unless a parameter ends it: S0348 | secret data passed to `may`, which decides by its parameter 1 what it does
+effect Tell { fn tell(t: Text): Unit }
+fn may(n: Option<Int>): Option<Int> / {Log} {
+  handle { Tell.tell("a"); Tell.tell("b"); Some(0) } with Tell { tell(t) => { let r = resume(()); Log.info("after"); n?; r } }
+}
+fn go(u: User): Option<Int> @Secret / {Log} { may(Text.toInt(u.pin)) }
+
+=== a function called after `resume`, unless a clause ends early: S0348
+effect Tell { fn tell(t: Text): Unit }
+fn may<e>(n: Option<Int>, f: fn() -> Unit / {e}): Option<Int> / {e} {
+  handle { Tell.tell("a"); Tell.tell("b"); Some(0) } with Tell { tell(t) => { let r = resume(()); f(); n?; r } }
+}
+fn go(u: User): Option<Int> @Secret / {Log} { may(Text.toInt(u.pin), fn() => Log.info("after")) }
+
+=== a log after a `handle` that ends early by what it ended with: S0348 | a secret decides whether `Log.info` is called
+effect Tell { fn tell(t: Text): Unit }
+fn go(u: User): Option<Int> @Secret / {Log} {
+  let r = handle { Tell.tell("a"); Text.toInt(u.pin) } with Tell { tell(t) => { let r = resume(()); r?; r } };
+  Log.info("after");
+  r
+}
+
+=== a log after a `handle` that ends early by its state: S0348 | a secret decides whether `Log.info` is called
+effect Tell { fn tell(t: Text): Unit }
+fn go(u: User): Option<Int> @Secret / {Log} {
+  let r = handle { Tell.tell("a"); Some(0) } with Tell(s = Text.toInt(u.pin)) { tell(t) => { s?; Some(1) } };
+  Log.info("after");
+  r
+}
+
 === an operation because of a secret: S0348 | `Tell.tell`
 effect Tell { fn tell(t: Text): Unit }
 fn go(u: User): Unit / {Tell} { if u.pin == "1" { Tell.tell("one") } else { () } }

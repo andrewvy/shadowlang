@@ -90,7 +90,7 @@ If the script prints a line that adds a folder to your PATH, run that line, then
 cargo install --locked --git https://github.com/andrewvy/shadowlang shadow-cli
 ```
 
-That puts `shadow` in `~/.cargo/bin`, which rustup adds to your PATH. In a clone of the repository, `cargo install --path rust/crates/shadow-cli` does the same from your checkout, and the `bin/` folder has wrappers (`bin/shadow`, `bin\shadow.cmd`) that use CI's build of that exact checkout and only compile when you've changed the Rust code. [CONTRIBUTING.md](../CONTRIBUTING.md) has the details.
+That puts `shadow` in `~/.cargo/bin`, which rustup adds to your PATH. In a clone of the repository, `cargo install --path rust/crates/shadow-cli` does the same from your checkout, and the `bin/` folder has wrappers (`bin/shadow`, `bin\shadow.cmd`) that use the release of that exact checkout and only compile when there is none, such as when you've changed the Rust code. [CONTRIBUTING.md](../CONTRIBUTING.md) has the details.
 
 Now create a workspace. A workspace is a `.shadow` folder holding the code store and your signing keys. Set `SHADOW_HOME` to keep it somewhere else.
 
@@ -1659,7 +1659,7 @@ A function that shows whatever has a look says so with a bound, as in `fn box<t:
 | `<div live-src="/entries/older" live-when="seen">` | Loads the section's content once, shortly before it scrolls into view: for the parts of a long page. What it holds until then (a link to the same content, say) is what a reader without the script keeps. |
 | `<div live-src="/steps" live-when="back">` | Loads the section's content again whenever the reader comes back to the window, unless they are typing in it: for what they changed elsewhere, such as in a terminal. |
 | `<div live-src="/build/7" live-when="every 2s">` | Loads the section's content again every 2 seconds while the page is on the screen: for what is still going on and sends no events. What an answer doesn't change stays as it is, with the reader's focus and what they typed. An answer with the header `x-live: last` ends that, as `Response.withHeader(Response.html(200, done), "x-live", "last")` does: from then on the content is loaded when the reader comes back to the window. |
-| `<nav live-spy>` | A list of links to parts of the page (`#intro`): the link of the part being read has `aria-current="location"`, for the stylesheet to mark, and a list with a scrollbar of its own keeps it in view. In a list of links to other pages, the one you mark with `aria-current="page"` is in view as the page opens. |
+| `<nav live-spy>` | A list of links to parts of the page (`#intro`): the link of the part being read has `aria-current="location"`, for the stylesheet to mark: the one someone followed while that part starts in view, else the last that starts near the top. A list with a scrollbar of its own keeps it in view. In a list of links to other pages, the one you mark with `aria-current="page"` is in view as the page opens. |
 | `live-refresh="entries count"` | On a form: after a 2xx answer, loads the elements with these ids again from their `live-src`, instead of the page. The form is emptied, and the `dialog` or `popover` it is in closes. |
 | `live-show="new-token"` | On a form: after a 2xx answer, shows the element with this id (give it `hidden`) instead of loading the page again. Each element in it with `live-value="token"` holds the answer's `token`, as text. For what is shown once and belongs in no address, such as a new key. Works together with `live-refresh`. |
 | `<form live live-auto action="/done">` | Sends the form whenever one of its fields changes, such as a checkbox. If the server refuses, the field goes back to what it was and the form says why. |
@@ -2446,7 +2446,7 @@ fn outline(): Text {
 }
 ```
 
-If `steps` enters `"load"` and then `"save"` and ends with `42`, `outline()` is `"load(save(42))"`: each clause finishes after everything that ran after it, the innermost first. The code after `resume` runs where the `handle` is, so it may use effects from outside it, such as `Log`. A clause resumes at most once on any path (`S0332`), so the rest of the handled code never runs twice.
+If `steps` enters `"load"` and then `"save"` and ends with `42`, `outline()` is `"load(save(42))"`: each clause finishes after everything that ran after it, the innermost first. The code after `resume` runs where the `handle` is, so it may use effects from outside it, such as `Log`. A clause resumes at most once on any path (`S0332`), so the rest of the handled code never runs twice. A `?` in the handled code or in a clause ends the whole function, and then no clause that still waits in `resume` carries on.
 
 A handler's state takes its type from its starting value. When that is an empty list, write the type: `with Users(seen: List<User> = [])`.
 

@@ -73,58 +73,61 @@ bucket: those parts are left out with `cfg(target_family = "wasm")`. CI lints th
   `shadow init` doesn't build std from source in each new workspace. `SHADOW_NO_CACHE=1` turns
   it off.
 
-## Prebuilt binaries from CI
+## Releases
 
-CI (`.github/workflows/ci.yml`) runs `cargo test --workspace` (with a Postgres
-server, so the Postgres driver's tests run too) on every pull request and push to
-main. Pushes to main also build `shadow` in release mode for Linux x86_64, Windows
-x86_64 and macOS on Apple Silicon (Intel Macs build from source). Pull requests never publish binaries: a pull request runs its own copy of the
-workflow, so nothing it builds should become a binary others run. Each binary is
-published as a GitHub prerelease named after the git tree hash of `rust/`:
+CI (`.github/workflows/ci.yml`) only tests. Binaries come from the Release action
+(`.github/workflows/release.yml`), which tags main's newest commit and builds `shadow` for Linux
+x86_64, Windows x86_64 and macOS on Apple Silicon (elsewhere, build from source). Run it whenever
+someone needs a build of what is on main, from the Actions page or with:
 
-    shadow-<first 16 hex digits of: git rev-parse <commit>:rust>
+    gh api -X POST repos/andrewvy/shadowlang/actions/workflows/release.yml/dispatches -f ref=main
 
-The binary depends on nothing outside `rust/`, so every commit with the same `rust/`
-folder, on any branch, shares one build, and a push that changes no Rust (docs,
-`.shd` code, the Hub) builds nothing. A branch whose `rust/` matches main's uses
-main's build; a branch that changes Rust builds from source. The newest 80 builds
-are kept.
+Each run makes the next build of the version in `rust/Cargo.toml`: `v0.6.0-pre.1`, `v0.6.0-pre.2`
+and so on, which `shadow version` says too. With `-f 'inputs[final]=true'` it makes `v0.6.0`
+itself; then the version has to go up before the next release
+([corpus/README.md](corpus/README.md) says what goes with that).
+
+A binary can be fetched as soon as it is built, Linux first. Once all three are there and
+CI's tests of that commit have passed, the release becomes GitHub's latest. If `rust/` is the same
+as in the newest release, a run only builds the binaries that release lacks.
 
     scripts/fetch-shadow.sh [<commit>]     # prints the path of the binary for HEAD (or <commit>)
     scripts\fetch-shadow.ps1 [-Commit <c>] # the same on Windows
 
-Both need `git` and a signed-in `gh` (the repository is private), and keep binaries in
-a cache shared by every checkout and worktree (`$SHADOW_BIN_CACHE`, else
-`%LOCALAPPDATA%\shadowlang\bin` on Windows, else `~/.cache/shadowlang/bin`). They exit 1
-when CI has not built that `rust/` folder: Rust that is not on main yet, or a main
-commit whose CI run has not finished. A binary is used only if it checks out against
-main's own CI run, which a write token can't fake: it was uploaded by
-`github-actions[bot]`, its label names main's own run of `ci.yml` (a push, the hourly catch-up or a manual run on main), and
-that run's successful `Build <target>` job printed this `rust/` tree and the binary's
-SHA-256 in the log GitHub keeps for it (`shadow-build tree=... file=... sha256=...`).
-So a release made by hand or by a branch's edited workflow is refused, and so is a
-real build of another `rust/` tree. Main's plan job makes the same check and rebuilds
-over anything that fails it. (The repository is on GitHub Free, where a signing key
-kept in Actions would be readable from any branch, so the build log stands in for a
-signature. Whoever can push to main can still publish anything.) Job logs are kept
-90 days; after that a build stops checking out and the next push to main rebuilds it.
+The binary depends on nothing outside `rust/`, so both find the release that was built from the
+same `rust/` folder, by its git tree hash (`git rev-parse <commit>:rust`), for any commit on any
+branch. Both need `git` and a signed-in `gh`, and keep binaries in a cache shared by every checkout
+and worktree (`$SHADOW_BIN_CACHE`, else `%LOCALAPPDATA%\shadowlang\bin` on Windows, else
+`~/.cache/shadowlang/bin`). They exit 1 when no release has that `rust/`. A binary is used only if
+it checks out against its own run on main, which a write token can't fake: it was uploaded by
+`github-actions[bot]`, its label names a run of `release.yml` on main, and that run's successful
+`Build <target>` job printed this `rust/` tree and the binary's SHA-256 in the log GitHub keeps for
+it (`shadow-build tree=... file=... sha256=...`). So a release made by hand or by a branch's edited
+workflow is refused, and so is a real build of another `rust/` tree. (A signing key kept in Actions
+would be readable from any branch, so the build log stands in for a signature. Whoever can push to
+main can still publish anything.) Job logs are kept 90 days; after that a binary stops checking out,
+and the next run of the Release action on that `rust/` builds it again. Until 0.6.0-pre.1, CI
+published every push to main as `shadow-<first 16 hex digits of the tree hash>`; both scripts
+still find those.
 
-`bin/shadow` uses the prebuilt binary whenever `rust/` has no uncommitted or untracked
-changes, and builds from source otherwise. `SHADOW_BUILD=1` makes it always build;
-`SHADOW_NO_BUILD=1` makes it fail instead of building. A prebuilt binary can't run
+`bin/shadow` uses the released binary whenever `rust/` has no uncommitted or untracked
+changes and a release has it, and builds from source otherwise. `SHADOW_BUILD=1` makes it always
+build; `SHADOW_NO_BUILD=1` makes it fail instead of building. A released binary can't run
 `shadow hub fly`, which copies the Rust source the binary was built from: build from
 source for that.
 
+## CI's tests
+
 CI runs the tests with [cargo-nextest](https://nexte.st) (`rust/.config/nextest.toml`,
-profile `ci`), built at opt-level 1: the Hub and runtime suites drive the interpreter and
-run about 3x faster than unoptimized (the whole suite took 3m47s instead of about 12
-minutes on 4 cores). A pull request runs only the tests of the crates it changes and of
+profile `ci`) and a Postgres server, so the Postgres driver's tests run too. Compiling is most of a
+run, so only the dependencies, the checker and the interpreter are optimized
+(`rust/.config/ci.toml`). A pull request runs only the tests of the crates it changes and of
 the crates that depend on them, plus those whose code reads a changed top-level folder
 (`scripts/ci-test-filter.sh`); pushes to main run everything.
 
 CI caches with `Swatinem/rust-cache` (dependencies, saved from main only so pull
 requests reuse it and never write a cache main reads) and `sccache` on the GitHub
-Actions cache (every crate, including the workspace's own, so unchanged crates don't
+Actions cache (the workspace's own libraries, so unchanged ones don't
 recompile; GitHub keeps a pull request's entries to that pull request).
 
 ## Layout
