@@ -110,7 +110,7 @@ async fn an_agent_cant_mark_a_failing_test_as_passing_on_a_requests_page() {
         .unwrap();
     let ns = agent.get_ns(&agent.ns_hash_of("ten").await.unwrap()).await.unwrap();
     let test = ns.get("fIsOne").expect("the test, moved onto the new f").clone();
-    let key = format!("testcache/{test}--{}", shadow_deploy::env::test_handlers_id());
+    let key = format!("testcache/{test}--{}", shadow_deploy::testruns::test_handlers_id());
     let poisoned = agent.store.put_if_absent(&key, r#"{"pass":true}"#).await;
     assert!(poisoned.is_err(), "the store took a test result from an agent's token");
 

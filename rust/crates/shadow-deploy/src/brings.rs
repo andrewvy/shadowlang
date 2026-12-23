@@ -6,7 +6,7 @@ use crate::comments::is_person;
 use crate::env::Promoted;
 use crate::lineage::{Said, Way};
 use crate::look::{Look, cut, pad, width, wrap};
-use crate::records::{DataUse, EffectDelta, Evidence, LibraryChange, RouteData, TestResult};
+use crate::records::{DataUse, EffectDelta, Evidence, LibraryChange, RouteData, TestResult, no_time};
 use crate::requests::number_of;
 use crate::review::{data_words, effect_words, lowered_line, rule_changes, rule_word, served, unconfirmed_lines};
 use crate::util::count;
@@ -39,7 +39,7 @@ pub fn checked(look: &Look, e: &Evidence, way: Option<&Way>) -> String {
     lines.extend(told(look, titled(look, way), news(look, e, false)));
     if blocked {
         // An environment that doesn't ask for tests to pass still gets told which ones don't.
-        if e.tests.iter().any(|t| !t.pass) && !in_the_way(e, &FAILING) {
+        if e.tests.iter().any(TestResult::fails) && !in_the_way(e, &FAILING) {
             lines.extend(tests(look, e));
         }
         lines.push(String::new());
@@ -397,8 +397,11 @@ fn shown(look: &Look, news: &[New]) -> Vec<String> {
 
 /// `all 4 tests pass`, or the ones that don't.
 fn tests(look: &Look, e: &Evidence) -> Vec<String> {
-    let failing: Vec<&TestResult> = e.tests.iter().filter(|t| !t.pass).collect();
-    if failing.is_empty() {
+    let late = no_time(&e.tests).map(|late| format!("  {} {late}", look.yellow("!")));
+    if !e.tests.iter().any(TestResult::fails) {
+        if let Some(late) = late {
+            return vec![late];
+        }
         let all = match e.tests.len() {
             0 => "no tests".into(),
             1 => "1 test passes".into(),
@@ -407,12 +410,12 @@ fn tests(look: &Look, e: &Evidence) -> Vec<String> {
         };
         return vec![format!("  {}", look.dim(&all))];
     }
-    [vec![format!("  {} {}", look.red("✗"), fail(e))], failures(e)].concat()
+    [vec![format!("  {} {}", look.red("✗"), fail(e))], failures(e), Vec::from_iter(late)].concat()
 }
 
 /// `1 of 4 tests fails`.
 fn fail(e: &Evidence) -> String {
-    match (e.tests.iter().filter(|t| !t.pass).count(), e.tests.len()) {
+    match (e.tests.iter().filter(|t| t.fails()).count(), e.tests.len()) {
         (1, 1) => "its test fails".into(),
         (2, 2) => "both tests fail".into(),
         (n, all) if n == all => format!("all {n} tests fail"),
@@ -421,7 +424,7 @@ fn fail(e: &Evidence) -> String {
 }
 
 fn failures(e: &Evidence) -> Vec<String> {
-    let failing: Vec<&TestResult> = e.tests.iter().filter(|t| !t.pass).collect();
+    let failing: Vec<&TestResult> = e.tests.iter().filter(|t| t.fails()).collect();
     let line = |t: &&TestResult| format!("      {}", t.says().replace('\n', "\n    "));
     let more = failing.len().saturating_sub(SHOWN);
     failing.iter().take(SHOWN).map(line).chain((more > 0).then(|| format!("      and {more} more"))).collect()

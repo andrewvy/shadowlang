@@ -390,5 +390,5 @@ pub fn config_change_lines(c: &crate::records::ConfigChange) -> Vec<String> {
 
 /// The tests that failed, and what each says.
 pub fn failed_tests(e: &Evidence) -> Vec<String> {
-    e.tests.iter().filter(|t| !t.pass).map(|t| format!("    ✗ {}", t.says().replace('\n', "\n    "))).collect()
+    e.tests.iter().filter(|t| t.fails()).map(|t| format!("    ✗ {}", t.says().replace('\n', "\n    "))).collect()
 }

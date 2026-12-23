@@ -492,36 +492,35 @@ impl EffectHandler for LiveHandler {
             "RateLimit.take" => self.limits.take(args, now_ms()),
             "CodeStore.serve" => {
                 let host = self.code_store()?;
-                let r = crate::codestore::request_of(args)?;
+                let r = crate::codestore::wait(host.serve(crate::codestore::request_of(args)?));
                 let streams = self.streams.clone();
-                Ok(co_await(async move { crate::codestore::response_of(host.serve(r).await, &streams).await }))
+                Ok(co_await(async move { crate::codestore::response_of(r, &streams).await }))
             }
             "CodeStore.create" => {
                 let host = self.code_store()?;
                 let store = crate::codestore::store_of(args.first()).ok_or_else(|| rt_error("runtime", "CodeStore.create needs a store with a location"))?;
-                Ok(crate::codestore::created(co_await(async move { host.create(store).await })))
+                Ok(crate::codestore::created(crate::codestore::wait(host.create(store))))
             }
             "CodeStore.bucket" => {
                 let host = self.code_store()?;
-                let r = crate::codestore::bucket_request_of(args)?;
-                let streams = self.streams.clone();
-                Ok(co_await(async move {
-                    match host.bucket(r).await {
-                        Ok(b) => Value::ctor("Ok", vec![crate::codestore::bucket_value(&b)]),
-                        Err(res) => Value::ctor("Err", vec![crate::codestore::response_of(res, &streams).await]),
+                match crate::codestore::wait(host.bucket(crate::codestore::bucket_request_of(args)?)) {
+                    Ok(b) => Ok(Value::ctor("Ok", vec![crate::codestore::bucket_value(&b)])),
+                    Err(res) => {
+                        let streams = self.streams.clone();
+                        Ok(Value::ctor("Err", vec![co_await(async move { crate::codestore::response_of(res, &streams).await })]))
                     }
-                }))
+                }
             }
             "CodeStore.usage" => {
                 let host = self.code_store()?;
                 let store = crate::codestore::store_of(args.first()).ok_or_else(|| rt_error("runtime", "CodeStore.usage needs a store with a location"))?;
-                let u = co_await(async move { host.usage(store).await }).map_err(|e| rt_error("runtime", format!("CodeStore.usage: {e}")))?;
+                let u = crate::codestore::wait(host.usage(store)).map_err(|e| rt_error("runtime", format!("CodeStore.usage: {e}")))?;
                 Ok(crate::codestore::usage_value(u))
             }
             "CodeStore.drop" => {
                 let host = self.code_store()?;
                 let store = crate::codestore::store_of(args.first()).ok_or_else(|| rt_error("runtime", "CodeStore.drop needs a store with a location"))?;
-                Ok(crate::codestore::dropped(co_await(async move { host.drop_store(store).await })))
+                Ok(crate::codestore::dropped(crate::codestore::wait(host.drop_store(store))))
             }
             "Random.int" => {
                 let n = args.first().and_then(|v| v.as_int()).unwrap_or(1).max(1);

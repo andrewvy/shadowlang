@@ -1,8 +1,9 @@
 //! Why tests failed that answered false (`shadow_lang::why`). Each runs once more, as a copy of its
 //! code that notes what its parts are.
 
-use crate::env::{Environments, FALSE, Promoted, get_json};
+use crate::env::{Environments, Promoted, get_json};
 use crate::records::{Evidence, TestResult};
+use crate::testruns::FALSE;
 use crate::{Result, err};
 use shadow_codebase::{Env, EnvBase, NsMap, NsNames};
 use shadow_core::ast::{Def, TermDef};
@@ -19,8 +20,6 @@ use std::sync::Arc;
 
 /// So many tests of a run say why. Where more failed, the first ones are enough to begin with.
 pub const MOST: usize = 20;
-/// The steps of that run, and of writing what the parts were.
-const STEPS: i64 = 10_000_000;
 /// The parts of one test are written in this much text together, and the rest is left out.
 const TEXT: usize = 8 << 20;
 
@@ -128,11 +127,11 @@ fn run(defs: &FrozenDefs, h: &str, copy: Def, showers: Vec<Option<Def>>) -> Opti
     all.insert(test.clone(), Arc::new(copy));
     let defs: Arc<dyn Defs> = Arc::new(FrozenDefs(all, defs.1.clone()));
     let handler = Arc::new(TestHandler::new(Some(defs.clone())));
-    let noting = Runtime::new(defs.clone(), RuntimeOptions { handler, granted: None, fuel: Some(STEPS) }).noting(parts);
+    let noting = Runtime::new(defs.clone(), RuntimeOptions { handler, granted: None, fuel: None }).noting(parts);
     if !matches!(noting.call(&test, vec![]), Ok(Value::Bool(false))) {
         return None;
     }
-    let options = RuntimeOptions { handler: Arc::new(NoEffects), granted: Some(HashSet::new()), fuel: Some(STEPS) };
+    let options = RuntimeOptions { handler: Arc::new(NoEffects), granted: Some(HashSet::new()), fuel: None };
     let show = Runtime::new(defs, options).compiled(false);
     let mut left = TEXT;
     let told = noting.notes().into_iter().zip(shows).enumerate().map(|(i, (n, shows))| {

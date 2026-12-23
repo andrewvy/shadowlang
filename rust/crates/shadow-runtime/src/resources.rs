@@ -153,10 +153,11 @@ impl Pool {
 
     /// Run driver code `f(args)` in a runtime of the pool's own: its fuel (for `n` things), its
     /// grants, what the connection has open. It may take as long as a call usually may, or `up_to`.
+    /// The memory it takes is that of the run it is called in.
     fn run(&self, io: &Arc<dyn DriverHandler>, n: usize, up_to: Option<Duration>, f: &str, args: Vec<Value>) -> Result<Value, Error> {
         let fuel = self.spec.fuel.saturating_mul(n as i64);
         let rt = Runtime::new(self.defs.clone(), RuntimeOptions { handler: io.clone(), granted: Some(self.spec.grants.clone()), fuel: Some(fuel) });
-        let rt = rt.keeping_time();
+        let rt = rt.keeping_time().memory_limit(None);
         let longest = up_to.unwrap_or(Duration::from_millis(self.spec.call_ms));
         rt.set_deadline(Some(Deadline { at: Instant::now() + longest, default: false }));
         io.wait_for(up_to);

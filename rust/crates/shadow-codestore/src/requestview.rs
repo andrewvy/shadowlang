@@ -8,7 +8,7 @@
 //! | `GET /v1/requests/<n>/names?of=<name>,<name>` | `{request, names, comments, places}`: these names with their code, and what was said about them |
 //! | `GET /v1/requests/<n>/comments` | `{request, changes, moreChanges, comments, moreComments, places}`: the conversation alone, as the outline has it |
 //! | `GET /v1/requests/<n>/comments?of=<id>,<id>` | `{request, comments, places}`: these comments whole |
-//! | `GET /v1/requests/<n>/checks` | `{request, checks, places}`: runs the tests that have no result yet |
+//! | `GET /v1/requests/<n>/checks` | `{request, checks, places}`: runs the tests that have no result yet, for ten seconds. `checks.left` counts those that are left then: asking again gets on with them |
 //! | `GET /v1/compare?from=<version>&to=<version>&outline=<lines>` | `{changes, takesBack, names, follows, moreNames, moreFollows}`: what lies between two versions, such as the one an environment serves and the one it is offered; `takesBack` are the changes that only the first one has; without `from`, everything is new |
 //! | `GET /v1/compare/names?from=<version>&to=<version>&of=<name>,<name>` | `{names, places}` |
 //! | `POST /v1/requests` | opens one |
@@ -48,9 +48,10 @@ use shadow_deploy::comments::{self, About, Comment, is_person};
 use shadow_deploy::compare::{Comparison, History, Outline, Spot, Wrote, json_size};
 use shadow_deploy::env::Environments;
 use shadow_deploy::lineage::{Moves, Step, moves};
-use shadow_deploy::requests::{self, Opening, Request, Revision};
+use shadow_deploy::requests::{self, Checks, Opening, Request, Revision, View};
+use shadow_deploy::testruns::TestTime;
 use std::collections::{BTreeMap, HashMap};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type Fail = Box<ShadowError>;
 type R<T> = std::result::Result<T, Fail>;
@@ -61,8 +62,10 @@ fn err(code: &str, m: impl Into<String>) -> Fail {
 
 /// A request that takes longer is dropped.
 const DEADLINE: Duration = Duration::from_secs(30);
-/// The most time a request's tests may take when its page is read.
+/// The most time a request's tests may take when its page is read (`requests::Checks::left`), and
+/// what they have after waiting for others' tests, so that each gets on with some.
 const CHECKS_BUDGET_MS: i64 = 10_000;
+const LEAST_BUDGET_MS: i64 = 1_000;
 /// Lines of code an outline carries at most, and names or comments read at once.
 const MAX_ROOM: usize = 5_000;
 const MAX_AT_ONCE: usize = 100;
@@ -260,36 +263,30 @@ async fn read(envs: &mut Environments, tok: &TokenRecord, p: &str, parts: &[&str
             }
             Ok(json!({ "requests": out }))
         }
-        [n] => match count(query, "outline")? {
-            Some(room) => {
-                let (mut v, diff) = requests::compared(&mut envs.cb, trust, number(n)?, since).await?;
-                requests::confirm(&mut envs.cb, &mut v).await?;
-                v.checks = requests::kept_checks(envs, &v).await?;
-                let held = held_json(&envs.cb, &v).await;
-                let change = one_of(query, v.changes.iter().map(|c| c.id.as_str()));
-                let o = match &diff {
-                    Some(d) => d.outline(&mut envs.cb, room.min(MAX_ROOM), count(query, "width")?, change).await?,
-                    None => Outline::default(),
-                };
-                v.shorten();
-                let changes = changes_json(&v);
-                (v.changes, v.held) = (vec![], vec![]);
-                let mut out = json!(v);
-                out["held"] = held;
-                out["request"]["revisions"] = plain(&v.request.revisions);
-                let mut out = outline_json(&mut envs.cb, diff.as_ref(), change, out, o, changes).await?;
-                if let Some(m) = &v.request.merged {
-                    out["envs"] = json!(crate::deployview::served_in(&mut envs.cb, tok, &v.request, m).await?);
-                }
-                Ok(out)
+        [n] => {
+            let room = count(query, "outline")?.unwrap_or(0);
+            let (mut v, diff) = requests::compared(&mut envs.cb, trust, number(n)?, since).await?;
+            requests::confirm(&mut envs.cb, &mut v).await?;
+            v.checks = requests::kept_checks(envs, &v).await?;
+            let held = held_json(&envs.cb, &v).await;
+            let change = one_of(query, v.changes.iter().map(|c| c.id.as_str()));
+            let o = match &diff {
+                Some(d) => d.outline(&mut envs.cb, room.min(MAX_ROOM), count(query, "width")?, change).await?,
+                None => Outline::default(),
+            };
+            v.shorten();
+            let changes = changes_json(&v);
+            (v.changes, v.held) = (vec![], vec![]);
+            let mut out = json!(v);
+            out["held"] = held;
+            out["request"]["revisions"] = plain(&v.request.revisions);
+            let mut out = outline_json(&mut envs.cb, diff.as_ref(), change, out, o, changes).await?;
+            if let Some(m) = &v.request.merged {
+                out["envs"] = json!(crate::deployview::served_in(&mut envs.cb, tok, &v.request, m).await?);
             }
-            None => {
-                let mut v = requests::view(&mut envs.cb, trust, number(n)?).await?;
-                v.checks = checks(envs, &v).await?;
-                Ok(json!(v))
-            }
-        },
-        [n, part @ ("names" | "comments" | "checks")] => {
+            Ok(out)
+        }
+        [n, part @ ("names" | "comments")] => {
             let of = if *part == "names" || query.contains_key("of") { names_of(query)? } else { vec![] };
             let (mut v, diff) = requests::compared(&mut envs.cb, trust, number(n)?, since).await?;
             let change = one_of(query, v.changes.iter().map(|c| c.id.as_str()));
@@ -308,27 +305,18 @@ async fn read(envs: &mut Environments, tok: &TokenRecord, p: &str, parts: &[&str
                     v.comments.retain(|c| of.contains(&c.id.as_str()));
                     out["comments"] = json!(v.comments);
                 }
-                "comments" => {
+                _ => {
                     let more = |n: usize| Some(n).filter(|n| *n > 0);
                     v.shorten();
                     out["request"]["revisions"] = plain(&v.request.revisions);
                     (out["changes"], out["moreChanges"]) = (json!(changes_json(&v)), json!(more(v.more_changes)));
                     (out["comments"], out["moreComments"]) = (json!(v.comments), json!(more(v.more_comments)));
                 }
-                _ => out["checks"] = json!(checks(envs, &v).await?),
             }
             placed(&mut envs.cb, diff.as_ref(), change, out).await
         }
         _ => Err(err("missing", format!("no such endpoint {p}"))),
     }
-}
-
-/// Checks on what a merge would give, within a budget: a slow test fails as out of time.
-async fn checks(envs: &mut Environments, v: &requests::View) -> R<Option<requests::Checks>> {
-    envs.set_test_budget(Some(CHECKS_BUDGET_MS));
-    let checks = requests::checks(envs, v).await;
-    envs.set_test_budget(None);
-    checks
 }
 
 /// What lies between two versions, and the changes that come and go from one to the other, as far as
@@ -390,9 +378,52 @@ pub(crate) async fn reading<T>(svc: &ProjectService, work: impl AsyncFnOnce(&mut
             if let Ok(mut slot) = svc.code.try_lock() {
                 *slot = None;
             }
-            Err(err("unavailable", format!("reading it took longer than {} seconds", DEADLINE.as_secs())))
+            Err(too_long())
         }
     }
+}
+
+fn too_long() -> Fail {
+    err("unavailable", format!("reading it took longer than {} seconds", DEADLINE.as_secs()))
+}
+
+/// The checks of a request, whose tests run now unless their results are kept. The project's reader
+/// only reads what they need: nobody who wants to know something else waits for them.
+async fn checks(svc: &ProjectService, v: &View) -> R<Option<Checks>> {
+    let Some((_, before, after)) = &v.result else { return Ok(None) };
+    let began = Instant::now();
+    let _turn = tokio::time::timeout(DEADLINE, svc.tests.lock()).await.map_err(|_| too_long())?;
+    let budget = (CHECKS_BUDGET_MS - began.elapsed().as_millis() as i64).max(LEAST_BUDGET_MS);
+    let tests = reading(svc, async |envs| envs.tests(after).await).await?;
+    let time = Some(TestTime::of(budget));
+    let results = tests.run(time).await;
+    let before = requests::failing_in(before, &results);
+    let was = reading(svc, async |envs| envs.tests(&before).await).await?.run(time).await;
+    Ok(requests::checks_of(v, &results, &was))
+}
+
+/// Answer `GET /v1/requests/<n>`.
+async fn whole(svc: &ProjectService, n: u64) -> R<Value> {
+    let read = async |envs: &mut Environments| {
+        let trust = envs.trust().await?;
+        requests::view(&mut envs.cb, trust.as_deref(), n).await
+    };
+    let mut v = reading(svc, read).await?;
+    v.checks = checks(svc, &v).await?;
+    Ok(json!(v))
+}
+
+/// Answer `GET /v1/requests/<n>/checks`.
+async fn checked(svc: &ProjectService, n: u64, query: &HashMap<String, String>) -> R<Value> {
+    let since = count(query, "since")?;
+    let read = async |envs: &mut Environments| {
+        let trust = envs.trust().await?;
+        requests::compared(&mut envs.cb, trust.as_deref(), n, since).await
+    };
+    let (v, diff) = reading(svc, read).await?;
+    let out = json!({ "request": listed(&v.request), "checks": checks(svc, &v).await? });
+    let change = one_of(query, v.changes.iter().map(|c| c.id.as_str()));
+    reading(svc, async |envs| placed(&mut envs.cb, diff.as_ref(), change, out).await).await
 }
 
 fn number(s: &str) -> R<u64> {
@@ -419,11 +450,14 @@ pub(crate) async fn handle(
         if !may_read(tok) {
             return Err(err("guard", format!("token {} may not read requests", tok.principal)));
         }
-        let answer = reading(svc, async |envs| match comparing {
-            true => compare(&mut envs.cb, p, &parts, query).await,
-            false => read(envs, tok, p, &parts, query).await,
-        });
-        return Ok(Some(json_res(200, &answer.await?)));
+        let outline = count(query, "outline")?;
+        let answer = match parts.as_slice() {
+            _ if comparing => reading(svc, async |envs| compare(&mut envs.cb, p, &parts, query).await).await,
+            [n] if outline.is_none() => whole(svc, number(n)?).await,
+            [n, "checks"] => checked(svc, number(n)?, query).await,
+            _ => reading(svc, async |envs| read(envs, tok, p, &parts, query).await).await,
+        };
+        return Ok(Some(json_res(200, &answer?)));
     }
     if method != "POST" {
         return Ok(None);

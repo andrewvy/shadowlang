@@ -435,9 +435,16 @@ pub struct TestResult {
     pub cached: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// There was no time left for it (`EnvOptions::test_budget_ms`): nobody knows yet if it passes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub late: bool,
 }
 
 impl TestResult {
+    pub fn fails(&self) -> bool {
+        !self.pass && !self.late
+    }
+
     /// Its name, and what is wrong with it. The lines after the first are indented.
     pub fn says(&self) -> String {
         match self.error.as_deref() {
@@ -445,6 +452,12 @@ impl TestResult {
             Some(e) => format!("{}: {}", self.name, e.replace('\n', "\n    ")),
         }
     }
+}
+
+/// `2 of 4 tests had no time to run`, if that is so.
+pub fn no_time(tests: &[TestResult]) -> Option<String> {
+    let late = tests.iter().filter(|t| t.late).count();
+    (late > 0).then(|| format!("{late} of {} had no time to run", crate::util::count(tests.len() as i64, "test")))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
