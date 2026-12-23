@@ -12,6 +12,7 @@ mod kept;
 mod moves;
 mod query;
 mod races;
+mod references;
 mod rules;
 mod sqlite;
 mod values;

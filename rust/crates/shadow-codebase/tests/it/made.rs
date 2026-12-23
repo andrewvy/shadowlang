@@ -83,7 +83,7 @@ async fn a_renamed_definition_saves_again_as_itself() {
         let mut cb = fresh().await;
         edit(&mut cb, src).await;
         let before = ns(&mut cb).await[name].clone();
-        let to = if name.starts_with(|c: char| c.is_uppercase()) { "Other" } else { "other" };
+        let to = if ["origin", "signal", "table"].iter().any(|k| src.starts_with(k)) { "other" } else { "Other" };
         rename(&mut cb, name, to).await;
         let text = view(&mut cb, to).await;
         assert!(text.contains(to) && !text.contains(&format!("{name} ")), "{text}");

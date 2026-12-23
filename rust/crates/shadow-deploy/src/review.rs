@@ -14,7 +14,7 @@ use shadow_core::ast::Label;
 use shadow_core::short_hash;
 use shadow_lang::core::{sql_name, table_eff, table_library};
 use shadow_runtime::router::ROUTER;
-use shadow_runtime::rules::{Is, listed};
+use shadow_runtime::rules::{OnDelete, listed};
 use shadow_runtime::schedule;
 use shadow_runtime::tablecheck::RuleChange;
 use std::sync::LazyLock;
@@ -69,8 +69,14 @@ fn table_words(made: &str, called: Option<&str>) -> String {
 fn rule_words(t: &Value) -> Option<String> {
     let rules = t.get("rules").and_then(|r| Vec::<RuleChange>::deserialize(r).ok())?;
     let word = |r: &RuleChange| {
-        let is = if r.rule == Is::Unique { "unique" } else { "index" };
-        format!("{}{is} on {}", if r.gone { "-" } else { "+" }, listed(&r.fields, "`"))
+        let (mark, on) = (if r.gone { "-" } else { "+" }, listed(&r.fields, "`"));
+        let Some(to) = &r.to else { return format!("{mark}{} on {on}", r.rule.name()) };
+        let also = match to.on_delete {
+            OnDelete::Refuse => "",
+            OnDelete::Cascade => " (a delete there deletes the rows here)",
+            OnDelete::Clear => " (a delete there empties the field here)",
+        };
+        format!("{mark}reference from {on} to {}{also}", to.table)
     };
     Some(rules.iter().map(word).collect::<Vec<_>>().join(", ")).filter(|words| !words.is_empty())
 }

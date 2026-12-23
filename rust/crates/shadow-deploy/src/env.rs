@@ -2002,8 +2002,7 @@ impl Environments {
         self.cb.load_ns(&ns).await?;
         ph.done("load code");
         let EntryPoints { entries, routed, responds, settings: route_settings, mut blocked } = self.entry_points(&ns, &config).await?;
-        let roots: Vec<String> = entries.values().cloned().collect();
-        self.cb.preload(roots.iter()).await?;
+        let roots = self.cb.with_named_tables(&ns, entries.values().cloned().collect()).await?;
         ph.done("entries and router");
 
         let holes = self.cb.reachable_holes(&roots).await?;
@@ -2091,7 +2090,11 @@ impl Environments {
         ph.done("signatures and effects");
 
         // Every row this environment holds must stay readable by what will be served.
-        let before_roots: Vec<String> = old_entries.values().cloned().collect();
+        let now = match &cur.ns {
+            Some(h) => self.cb.get_ns(h).await?,
+            None => NsMap::new(),
+        };
+        let before_roots = self.cb.with_named_tables(&now, old_entries.values().cloned().collect()).await?;
         let type_names = self.type_names(&ns);
         let store = self.store();
         let type_name = |t: &str| type_names.get(t).cloned();
@@ -2126,10 +2129,6 @@ impl Environments {
         let roots: Vec<String> = does.values().cloned().collect();
         let inside = self.let_inside(cur.ns.as_deref(), &ns, &roots).await?;
         ph.done("opaque types");
-        let now = match &cur.ns {
-            Some(h) => self.cb.get_ns(h).await?,
-            None => NsMap::new(),
-        };
         let uses = data::changes(&mut self.cb, (&now, &did), (&ns, &does)).await?;
         let lowered = data::lowered(&mut self.cb, (&now, &did), (&ns, &does)).await?;
         ph.done("data");
@@ -2964,8 +2963,12 @@ impl Environments {
         self.cb.load_ns(&tns).await?;
         let type_names = self.type_names(&tns);
         let store = self.store();
-        let before: Vec<String> = cur.entries.values().cloned().collect();
-        let after: Vec<String> = entries.values().cloned().collect();
+        let now = match &cur.ns {
+            Some(h) => self.cb.get_ns(h).await?,
+            None => NsMap::new(),
+        };
+        let before = self.cb.with_named_tables(&now, cur.entries.values().cloned().collect()).await?;
+        let after = self.cb.with_named_tables(&tns, entries.values().cloned().collect()).await?;
         let type_name = |t: &str| type_names.get(t).cloned();
         let table_names = TableNames::new(&self.cb, &tns);
         let found = check_tables(&mut self.cb, &*store, &cur.env, &before, &after, CheckKind::Rollback, false, &type_name, &table_names).await?;
@@ -2975,8 +2978,7 @@ impl Environments {
         }
         evidence.left = self.left_tables(cur.ns.as_deref(), found.left).await?;
         evidence.inside = self.let_inside(cur.ns.as_deref(), &tns, &after).await?;
-        if let Some(now) = &cur.ns {
-            let now = self.cb.get_ns(now).await?;
+        if cur.ns.is_some() {
             evidence.lowered = data::lowered(&mut self.cb, (&now, &cur.entries), (&tns, entries)).await?;
         }
         Ok(evidence)
@@ -3533,8 +3535,8 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
         reasons.extend(data_lines(&wider).into_iter().map(|line| format!("now {line}")));
         // Nothing says any more where data goes that has lost its label, so this is when to ask.
         reasons.extend(data::lowered(cb, (&old_ns, &did), (&next_ns, &does)).await?.iter().map(lowered_line));
-        let before: Vec<String> = old.entries.values().cloned().collect();
-        let after: Vec<String> = next.entries.values().cloned().collect();
+        let before = cb.with_named_tables(&old_ns, old.entries.values().cloned().collect()).await?;
+        let after = cb.with_named_tables(&next_ns, next.entries.values().cloned().collect()).await?;
         let moved = moved_tables(cb, &before, &after).await?;
         let one_way: Vec<&str> = moved.iter().filter(|(_, one_way)| *one_way).map(|(table, _)| table.as_str()).collect();
         if !is_rollback && !one_way.is_empty() {

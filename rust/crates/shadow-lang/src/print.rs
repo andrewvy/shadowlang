@@ -150,7 +150,7 @@ fn print_labelled(t: &Type, names: &dyn Names, self_name: Option<&str>, tparams:
         Type::Request => "Request".into(),
         Type::Response => "Response".into(),
         Type::Json => "Json".into(),
-        Type::Never => "Never".into(),
+        Type::Never => if names.reader().is_some_and(|r| r.type_("Never").is_some()) { "builtin.Never" } else { "Never" }.into(),
     };
     text + lab(labels.and_then(|l| l.whole))
 }
@@ -886,8 +886,8 @@ impl<'a> Printer<'a> {
             ExprKind::BRef { name, .. } => vec![self.names.written(name), name.clone()],
             ExprKind::Builtin { name, .. } => vec![unversioned(name).to_string(), format!("builtin.{}", unversioned(name))],
             ExprKind::Ctor { type_, ctor, .. } => vec![ctor.clone(), member(type_, ctor), format!("builtin.{ctor}")],
-            ExprKind::Method { trait_, m, .. } => vec![member(trait_, m)],
-            ExprKind::Op { eff, op } => vec![member(eff, op)],
+            ExprKind::Method { trait_, m, .. } => vec![member(trait_, m), format!("builtin.{trait_}.{m}")],
+            ExprKind::Op { eff, op } => vec![member(eff, op), format!("builtin.{eff}.{op}")],
             ExprKind::Origin { h } | ExprKind::Asset { h } | ExprKind::Signal { h } => vec![type_name(h, self.names)],
             ExprKind::Table { name } => vec![self.names.table(name).unwrap_or_else(|| name.clone())],
             _ => return None,

@@ -98,6 +98,32 @@ fn names(cols: &[String]) -> String {
     cols.iter().map(|c| quote(c)).collect::<Vec<_>>().join(", ")
 }
 
+/// The row of `_shadow_meta` that is there between a [`Stmt::HoldReferences`] and its end.
+const HELD: &str = "deleting";
+
+/// What keeps a reference on an insert, an update and a delete. Each fails with its own name.
+fn trigger_names(reference: &str) -> [String; 3] {
+    ["", "_update", "_delete"].map(|on| format!("{reference}{on}"))
+}
+
+/// A reference as triggers. SQLite can't add a foreign key to a table that is there, and its error
+/// would not say which one it is.
+fn triggers(name: &str, [table, column]: [&str; 2], [to, key]: [&str; 2]) -> [String; 3] {
+    let [insert, update, delete] = trigger_names(name);
+    let (table, column, to, key) = (quote(table), quote(column), quote(to), quote(key));
+    let missing = format!("NEW.{column} IS NOT NULL AND NOT EXISTS (SELECT 1 FROM {to} AS b WHERE b.{key} = NEW.{column})");
+    let left = format!("EXISTS (SELECT 1 FROM {table} AS a WHERE a.{column} = OLD.{key})");
+    let trigger = |name: &str, on: String, when: String| {
+        let says = name.replace('\'', "''");
+        format!("CREATE TRIGGER {} AFTER {on} FOR EACH ROW WHEN {when} BEGIN SELECT RAISE(ABORT, '{says}'); END", quote(name))
+    };
+    [
+        trigger(&insert, format!("INSERT ON {table}"), missing.clone()),
+        trigger(&update, format!("UPDATE OF {column} ON {table}"), format!("NEW.{column} IS NOT OLD.{column} AND {missing}")),
+        trigger(&delete, format!("DELETE ON {to}"), format!("{left} AND NOT EXISTS (SELECT 1 FROM \"_shadow_meta\" WHERE \"k\" = '{HELD}')")),
+    ]
+}
+
 /// The SQL for a statement: usually one, more for a transaction that takes a lock or for many rows.
 pub fn render(d: &Dialect, s: &Stmt) -> Vec<Sql> {
     let one = |t: String| vec![(t, vec![])];
@@ -136,6 +162,16 @@ pub fn render(d: &Dialect, s: &Stmt) -> Vec<Sql> {
         }
         Stmt::DropIndex { name } => return one(format!("DROP INDEX {}", quote(name))),
         Stmt::Indexes { .. } => return one(d.indexes.into()),
+        Stmt::CreateReference { name, table, column, to, key, .. } => return triggers(name, [table, column], [to, key]).into_iter().flat_map(one).collect(),
+        Stmt::DropReference { name, .. } => {
+            return trigger_names(name).into_iter().flat_map(|n| one(format!("DROP TRIGGER IF EXISTS {}", quote(&n)))).collect();
+        }
+        Stmt::CountMissing { table, column, to, key } => {
+            let there = format!("SELECT 1 FROM {} AS b WHERE b.{} = a.{}", quote(to), quote(key), quote(column));
+            return one(format!("SELECT COUNT(*) AS n FROM {} AS a WHERE a.{} IS NOT NULL AND NOT EXISTS ({there})", quote(table), quote(column)));
+        }
+        Stmt::HoldReferences => return one(format!("INSERT OR IGNORE INTO \"_shadow_meta\" (\"k\", \"v\") VALUES ('{HELD}', '')")),
+        Stmt::CheckReferences => return one(format!("DELETE FROM \"_shadow_meta\" WHERE \"k\" = '{HELD}'")),
         Stmt::CountAlike { table, columns } => {
             let by: Vec<String> = columns.iter().map(|o| w.col(&o.col, o.kind)).collect();
             let some: Vec<String> = columns.iter().map(|o| format!("{} IS NOT NULL", at(&o.col))).collect();
@@ -184,6 +220,10 @@ pub fn render(d: &Dialect, s: &Stmt) -> Vec<Sql> {
         Stmt::Delete { table, cond } => {
             let wher = w.expr(cond);
             format!("DELETE FROM {} WHERE {wher}", quote(table))
+        }
+        Stmt::Clear { table, column, cond } => {
+            let wher = w.expr(cond);
+            format!("UPDATE {} SET {} = NULL WHERE {wher}", quote(table), quote(column))
         }
         // The driver fails if this finds no row.
         Stmt::Expect { table, cond } => {

@@ -53,10 +53,11 @@ pub static DIALECT: Dialect = Dialect {
     // SQLite's own `lower` knows only the letters of ASCII.
     lower_text: "shadow_lower",
     no_limit: "-1",
-    indexes: "SELECT tbl_name AS \"table\", name FROM sqlite_schema WHERE type = 'index'",
+    // A reference has the name of its first trigger.
+    indexes: "SELECT tbl_name AS \"table\", name FROM sqlite_schema WHERE type IN ('index', 'trigger')",
 };
 
-pub static DRIVER: DriverModule = DriverModule { api: 9, name: "sqlite", version: VERSION, schemes: &["sqlite"], open };
+pub static DRIVER: DriverModule = DriverModule { api: 10, name: "sqlite", version: VERSION, schemes: &["sqlite"], open };
 
 struct Sqlite {
     db: Connection,
@@ -145,6 +146,12 @@ impl Sqlite {
         if code.code == rusqlite::ErrorCode::DatabaseBusy {
             return Why::Locked;
         }
+        if code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER {
+            // One that keeps a reference fails with its own name (`shadow_db::sql`).
+            let deleted = message.strip_suffix("_delete");
+            let name = deleted.or(message.strip_suffix("_update")).unwrap_or(message);
+            return Why::Refers { name: name.into(), deleted: deleted.is_some() };
+        }
         if code.extended_code != rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE {
             return Why::Other;
         }
@@ -155,15 +162,33 @@ impl Sqlite {
 
     fn run(&mut self, s: &Stmt) -> Result<Answer, Failed> {
         let mut out = Answer::default();
+        if let Stmt::CreateReference { name, table, column, to, key, later: false } = s {
+            // The triggers look only at what is written from now on.
+            let missing = Stmt::CountMissing { table: table.clone(), column: column.clone(), to: to.clone(), key: key.clone() };
+            if self.run(&missing)?.rows.first().and_then(|r| r.get("n")) != Some(&SqlValue::Int(0)) {
+                return Err(Failed {
+                    message: format!("{table} has rows without the one they refer to"),
+                    why: Why::Refers { name: name.clone(), deleted: false },
+                });
+            }
+        }
         for (sql, params) in shadow_db::sql::render(&DIALECT, s) {
             match s {
-                Stmt::Select { .. } | Stmt::Count { .. } | Stmt::CountAlike { .. } | Stmt::Indexes { .. } => out.rows = self.all(&sql, &params)?,
+                Stmt::Select { .. } | Stmt::Count { .. } | Stmt::CountAlike { .. } | Stmt::CountMissing { .. } | Stmt::Indexes { .. } => {
+                    out.rows = self.all(&sql, &params)?
+                }
                 Stmt::Expect { table, .. } if self.all(&sql, &params)?.is_empty() => {
                     return Err(Failed { message: format!("{table} holds no such row"), why: Why::Unmet });
                 }
                 Stmt::Expect { .. } => {}
-                Stmt::Insert { .. } | Stmt::InsertMany { .. } | Stmt::Delete { .. } => out.changed += self.execute(&sql, &params)?,
-                Stmt::Create { .. } | Stmt::Drop { .. } | Stmt::Rename { .. } | Stmt::CreateIndex { .. } | Stmt::DropIndex { .. } => {
+                Stmt::Insert { .. } | Stmt::InsertMany { .. } | Stmt::Delete { .. } | Stmt::Clear { .. } => out.changed += self.execute(&sql, &params)?,
+                Stmt::Create { .. }
+                | Stmt::Drop { .. }
+                | Stmt::Rename { .. }
+                | Stmt::CreateIndex { .. }
+                | Stmt::DropIndex { .. }
+                | Stmt::CreateReference { .. }
+                | Stmt::DropReference { .. } => {
                     self.db.execute_batch(&sql).map_err(|e| e.to_string())?;
                     // Statements prepared before may describe the old table.
                     self.db.flush_prepared_statement_cache();

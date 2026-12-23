@@ -8,14 +8,16 @@
 //! what the code may do: more than it does, never less. What a signature leaves out, because a
 //! handler in the code answers it, is left out here too.
 
-use crate::core::{by_hash, eff_base, eff_head, grant_covers, is_eff_param, is_local_eff, table_effects, walk_expr, walk_type};
+use crate::core::{
+    by_hash, child_binds, children, eff_base, eff_head, grant_covers, is_eff_param, is_local_eff, pat_binds, table_effects, walk_expr, walk_type,
+};
 use crate::labels::{self, Accepted, LabelContext, Labelled, Leaves, Source, StandsFor, add_labelled};
 use crate::reach::{Found, Memo, reached};
 use crate::typecheck::{TypeEnv, check_and_look};
-use shadow_core::ast::{Expr, ExprKind, TermDef, Type};
+use shadow_core::ast::{Expr, ExprKind, Pat, TermDef, Type};
 use shadow_core::nested;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 /// What `Db.get` reads and `Db.put` writes, which is not a table.
@@ -29,6 +31,8 @@ pub struct Uses {
     pub reads: BTreeSet<String>,
     /// The same, and `FILES`.
     pub writes: BTreeSet<String>,
+    /// Those of the tables that it writes in which it may delete rows.
+    pub deletes: BTreeSet<String>,
     pub leaves: BTreeSet<Leaves>,
     /// The labelled data that it gives back.
     pub gives: Labelled,
@@ -41,6 +45,56 @@ pub fn table_use(name: &str) -> Option<(bool, bool)> {
         "Table.put" | "Table.insert" | "Table.delete" | "Table.swap" | "Db.write" => Some((false, true)),
         "Table.update" => Some((true, true)),
         _ => None,
+    }
+}
+
+/// Whether a call of a built-in function that writes a table may delete rows of it.
+fn may_delete(name: &str, args: &[Expr]) -> bool {
+    match (name, args) {
+        ("Table.put" | "Table.insert", _) => false,
+        // These delete a row for a `None`.
+        ("Table.swap", [_, _, _, new]) => !matches!(&new.k, ExprKind::Ctor { ctor, .. } if ctor == "Some"),
+        ("Table.update", [_, _, change]) => !keeps_rows(change),
+        _ => true,
+    }
+}
+
+/// Whether what `Table.update` calls with a row always gives one back, as `fn(x) => Option.map(x, ..)`
+/// does. False if that takes more than a look at its code.
+fn keeps_rows(change: &Expr) -> bool {
+    matches!(&change.k, ExprKind::Lam { params, body } if params.len() == 1 && gives_a_row(body, 0) && !ends_early(body, 0))
+}
+
+/// `row` is the index of the local that was given.
+fn gives_a_row(e: &Expr, row: u32) -> bool {
+    let is_row = |e: &Expr| matches!(e.k, ExprKind::Local { i } if i == row);
+    match &e.k {
+        ExprKind::Ctor { ctor, .. } => ctor == "Some",
+        ExprKind::Call { f, args, .. } if matches!(&f.k, ExprKind::Builtin { name, .. } if name == "Option.map") => {
+            args.first().is_some_and(|a| gives_a_row(a, row))
+        }
+        ExprKind::Let { body, .. } => gives_a_row(body, row + 1),
+        ExprKind::If { t, e, .. } => gives_a_row(t, row) && gives_a_row(e, row),
+        ExprKind::Match { scrut, cases, .. } => {
+            let mut some = false;
+            cases.iter().all(|c| {
+                // There was no row, so there is none to delete.
+                let none = matches!(&c.pat, Pat::Ctor { ctor, .. } if ctor == "None") || some && matches!(c.pat, Pat::Wild | Pat::Bind { .. });
+                some |= matches!(&c.pat, Pat::Ctor { ctor, args, .. } if ctor == "Some" && matches!(args[..], [Pat::Wild | Pat::Bind { .. }]));
+                is_row(scrut) && none || gives_a_row(&c.body, row + pat_binds(&c.pat).len() as u32)
+            })
+        }
+        _ => is_row(e),
+    }
+}
+
+/// Whether a `?` may end a function with a `None` although it was given a row.
+fn ends_early(e: &Expr, row: u32) -> bool {
+    match &e.k {
+        ExprKind::Lam { .. } => false,
+        ExprKind::Try { e } if matches!(e.k, ExprKind::Local { i } if i == row) => false,
+        ExprKind::Try { .. } => true,
+        _ => children(e).into_iter().zip(child_binds(e)).any(|(c, binds)| ends_early(c, row + binds)),
     }
 }
 
@@ -131,10 +185,24 @@ impl Own {
 
     /// Add what the built-in functions in the code do. `tables` says of one which tables it is for.
     fn builtins(&mut self, d: &TermDef, tables: &dyn Fn(&Expr) -> Vec<String>) {
+        let mut keep: HashSet<*const Expr> = HashSet::new();
+        walk_expr(&d.body, &mut |e| {
+            if let ExprKind::Call { f, args, .. } = &e.k
+                && matches!(&f.k, ExprKind::Builtin { name, .. } if !may_delete(name, args))
+            {
+                keep.insert(&raw const **f);
+            }
+        });
         walk_expr(&d.body, &mut |e| {
             let ExprKind::Builtin { name, .. } = &e.k else { return };
             let ((reads, writes), what) = match (table_use(name), other_use(name)) {
-                (Some(does), _) => (does, tables(e)),
+                (Some(does), _) => {
+                    let what = tables(e);
+                    if does.1 && !keep.contains(&(&raw const *e)) {
+                        self.uses.deletes.extend(what.iter().cloned());
+                    }
+                    (does, what)
+                }
                 (_, Some((what, writes))) => ((!writes, writes), vec![what.to_string()]),
                 _ => return,
             };
@@ -149,7 +217,7 @@ impl Own {
 
     /// What it does with all that it reaches, given what is known of that so far.
     fn with(&self, known: &HashMap<String, Uses>) -> Uses {
-        let mut all = Uses { reads: self.uses.reads.clone(), writes: self.uses.writes.clone(), ..Uses::default() };
+        let mut all = Uses { reads: self.uses.reads.clone(), writes: self.uses.writes.clone(), deletes: self.uses.deletes.clone(), ..Uses::default() };
         let given = |what: &Source, label| match what {
             Source::Of(h) => known.get(&**h).map(|k| k.gives.clone()).unwrap_or_default(),
             _ => [(what.clone(), label)].into(),
@@ -173,6 +241,7 @@ impl Own {
             };
             all.reads.extend(k.reads.iter().flat_map(here));
             all.writes.extend(k.writes.iter().flat_map(here));
+            all.deletes.extend(k.deletes.iter().flat_map(here));
             all.leaves.extend(k.leaves.iter().cloned());
         }
         let may = |e: &String| match &**e {
@@ -182,6 +251,7 @@ impl Own {
         };
         all.reads.retain(may);
         all.writes.retain(may);
+        all.deletes.retain(may);
         all
     }
 }

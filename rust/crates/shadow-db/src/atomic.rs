@@ -127,7 +127,7 @@ impl<T: Deref<Target = SqlTables>> Tx<T> {
         } else {
             self.take_back();
             let mut c = self.tables.conn()?;
-            let made = self.tables.make(&mut c, &def, &h)?;
+            let made = self.tables.make(&mut c, &[(&def, &h)])?;
             // Telling the store takes a connection, and SQLite may have only this one.
             drop(c);
             if made {
@@ -140,11 +140,11 @@ impl<T: Deref<Target = SqlTables>> Tx<T> {
         Ok(t)
     }
 
-    /// An error as code gets it. If a write broke a rule, the database says only which index that
-    /// is of: a write of this operation, or one before it that waited.
+    /// An error as code gets it. If a write broke a rule, the database says only what it keeps that
+    /// with: a write of this operation, or one before it that waited.
     fn error(&self, e: Error) -> Error {
-        match e.detail.get("index").and_then(|i| i.as_str()).filter(|_| e.code == BROKEN) {
-            Some(index) => self.tables.broken(index),
+        match e.detail.get("by").and_then(|by| by.as_str()).filter(|_| e.code == BROKEN) {
+            Some(by) => self.tables.broken(by, e.detail.contains_key("deleted")),
             None => e,
         }
     }
@@ -261,7 +261,7 @@ impl Transaction for Tx<Arc<SqlTables>> {
     }
     fn settle(&mut self) -> Result<(), Error> {
         let c = Self::conn(&mut self.c)?;
-        if c.written().any(|t| self.tables.may_refuse(t)) { c.ask(vec![]).map(|_| ()).map_err(|e| self.error(e)) } else { Ok(()) }
+        if c.waiting().iter().any(|s| self.tables.may_refuse(s)) { c.ask(vec![]).map(|_| ()).map_err(|e| self.error(e)) } else { Ok(()) }
     }
     fn commit(self: Box<Self>) -> Result<(), Error> {
         Tx::commit(*self)

@@ -89,3 +89,38 @@ test demo.aDeskIsBookedOnce {
   let answers = [ask(1, 7, 1, "ada"), ask(2, 7, 1, "bo"), ask(2, 8, 1, "ada"), ask(2, 8, 1, "bo"), ask(3, 7, 2, "ada")];
   answers == ["booked", "This desk is taken", "You have a desk that day", "booked", "booked"] && Option.map(demo.next("ada", 2), fn(b) => b.desk) == Some(7) && demo.next("bo", 2) == None
 }
+
+// Projects of a client, with their notes. A project may have somebody who leads it.
+type demo.Project = { client: Int, lead: Option<Text>, title: Text }
+
+type demo.Note = { project: Int, text: Text }
+
+table demo.clients: Table<Int, Text>
+
+#[db.references(.client, demo.clients)]
+#[db.mayReference(.lead, demo.people) |> db.clear]
+table demo.projects: Table<Int, demo.Project>
+
+#[db.references(.project, demo.projects) |> db.cascade]
+table demo.notes: Table<Int, demo.Note>
+
+fn demo.tried<e>(f: fn() -> Unit / {e}): Text / {e} {
+  match db.attempt(f) { Ok(_) => "done", Err(no) => "${no.rule} ${no.table} ${Text.join(no.fields, ", ")}" }
+}
+
+test demo.whatIsReferredToIsThere {
+  demo.seed();
+  let project = demo.Project { client: 1, lead: Some("ada"), title: "Boat" };
+  let early = demo.tried(fn() => Table.put(demo.projects, 1, project));
+  Table.put(demo.clients, 1, "Harbour");
+  let nobody = demo.tried(fn() => Table.put(demo.projects, 1, demo.Project { lead: Some("zoe"), ..project }));
+  Table.put(demo.projects, 1, project);
+  Table.put(demo.notes, 1, demo.Note { project: 1, text: "Paint it" });
+  // The client stays as long as the project does.
+  let client = demo.tried(fn() => Table.delete(demo.clients, 1));
+  Table.delete(demo.people, "ada");
+  let without = Option.andThen(Table.get(demo.projects, 1), fn(p) => p.lead);
+  Table.delete(demo.projects, 1);
+  let after = demo.tried(fn() => Table.delete(demo.clients, 1));
+  [early, nobody, client, after] == ["references demo.projects client", "references demo.projects lead", "inUse demo.projects client", "done"] && without == None && Table.count(demo.notes) == 0
+}

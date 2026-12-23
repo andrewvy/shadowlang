@@ -32,7 +32,8 @@ use std::borrow::Cow;
 /// 8: [`Expr::ContainsIgnoreCase`].
 /// 9: indexes ([`Stmt::CreateIndex`], [`Why::Alike`]), the parts of a transaction by number, and
 /// no `StartsWith`: the engine asks for a range, which an index finds.
-pub const DRIVER_API: u32 = 9;
+/// 10: references from one table to another ([`Stmt::CreateReference`], [`Why::Refers`]).
+pub const DRIVER_API: u32 = 10;
 
 /// How a Shadowlang value is kept in one column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,11 +219,41 @@ pub enum Stmt {
     DropIndex {
         name: String,
     },
-    /// The indexes of these tables, the database's own among them, as rows with the columns `table`,
-    /// called what it is here, and `name`. It may give those of other tables too.
+    /// The indexes of these tables, the database's own among them, and their references
+    /// ([`Stmt::CreateReference`]), as rows with the columns `table`, called what it is here, and
+    /// `name`. It may give more, and those of other tables too.
     Indexes {
         tables: Vec<String>,
     },
+    /// Keep a reference: what the table's `column` holds, if it isn't NULL, is in the column `key`
+    /// of the table `to`, its primary key. A statement that leaves a row without the one it refers
+    /// to fails ([`Why::Refers`]). This one fails too if there is such a row, unless `later` says
+    /// that it is only for what is written from now on.
+    CreateReference {
+        name: String,
+        table: String,
+        column: String,
+        to: String,
+        key: String,
+        later: bool,
+    },
+    DropReference {
+        name: String,
+        table: String,
+    },
+    /// How many rows a reference like that would find without the one they refer to, answered as one
+    /// row with the column `n`.
+    CountMissing {
+        table: String,
+        column: String,
+        to: String,
+        key: String,
+    },
+    /// Until [`Stmt::CheckReferences`], or the end of the transaction, deletes may leave rows
+    /// without the ones they refer to: the engine deletes those next.
+    HoldReferences,
+    /// Fail if there is still such a row, if the database can tell.
+    CheckReferences,
     /// How many rows hold the same as another in all of these columns (NULL is not the same as
     /// NULL), answered as one row with the column `n`.
     CountAlike {
@@ -262,6 +293,12 @@ pub enum Stmt {
         table: String,
         cond: Expr,
     },
+    /// Make this column NULL in the rows that meet `cond`.
+    Clear {
+        table: String,
+        column: String,
+        cond: Expr,
+    },
     /// Fail as [`Why::Unmet`] unless a row meets `cond`: the engine asks this along with
     /// statements that are right only as long as what it knows of the database still holds.
     Expect {
@@ -280,21 +317,24 @@ impl Stmt {
             }
         };
         match self {
-            Stmt::Begin { .. } | Stmt::Commit | Stmt::Rollback | Stmt::Save(_) | Stmt::Undo(_) | Stmt::Keep(_) | Stmt::DropIndex { .. } => {}
+            Stmt::Begin { .. } | Stmt::Commit | Stmt::Rollback | Stmt::Save(_) | Stmt::Undo(_) | Stmt::Keep(_) => {}
+            Stmt::DropIndex { .. } | Stmt::HoldReferences | Stmt::CheckReferences => {}
             Stmt::Indexes { tables } => tables.iter_mut().for_each(named),
-            Stmt::Rename { from, to } => {
-                named(from);
+            Stmt::Rename { from: table, to } | Stmt::CreateReference { table, to, .. } | Stmt::CountMissing { table, to, .. } => {
+                named(table);
                 named(to);
             }
             Stmt::Create { table, .. }
             | Stmt::CreateIndex { table, .. }
             | Stmt::CountAlike { table, .. }
+            | Stmt::DropReference { table, .. }
             | Stmt::Drop { table, .. }
             | Stmt::Select { table, .. }
             | Stmt::Count { table, .. }
             | Stmt::Insert { table, .. }
             | Stmt::InsertMany { table, .. }
             | Stmt::Delete { table, .. }
+            | Stmt::Clear { table, .. }
             | Stmt::Expect { table, .. } => named(table),
         }
     }
@@ -326,6 +366,12 @@ pub enum Why {
     /// key it may name the one that the database has for keys, or say `Other`.)
     Alike {
         index: String,
+    },
+    /// A row would be without the one that it refers to by this reference: because that one was
+    /// `deleted`, or else because the row itself was written.
+    Refers {
+        name: String,
+        deleted: bool,
     },
     /// It gave up waiting for what another transaction holds. None of it went in, and it may in a
     /// moment.
@@ -397,7 +443,7 @@ pub struct Dialect {
     pub lower_text: &'static str,
     /// What LIMIT says for "no limit", when only an OFFSET is wanted.
     pub no_limit: &'static str,
-    /// The query that lists all indexes ([`Stmt::Indexes`]).
+    /// The query that lists all indexes and references ([`Stmt::Indexes`]).
     pub indexes: &'static str,
 }
 
