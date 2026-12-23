@@ -482,3 +482,20 @@ type Bag<a> = { items: List<a> }
 impl<a: Decode + Order> Decode<Bag<a>> {
   fn decode(j: Json): Result<Bag<a>, Text> { let r: Result<List<a>, Text> = Decode.decode(j); Ok(Bag { items: List.sort(r?) }) }
 }
+
+=== the name of a labelled field
+fn go(): List<Text> { let at: Field<User, Text> = .pin; Field.path(at) }
+
+=== the name of a labelled field, by way of a function and a lambda
+fn named<r, a>(at: Field<r, a>): Text { Text.join(Field.path(at), ".") }
+fn go(b: Bool): Text {
+  let at: Field<User, Text> = if b { .pin } else { .name };
+  let slashed = fn(f: Field<User, Text>) => Text.join(Field.path(f), "/");
+  named(at) ++ slashed(at)
+}
+
+=== a function picked from a list does something
+fn go(u: User): Unit / {Log} {
+  let f: fn() -> Unit / {Log} = Option.withDefault(List.get([fn() => Log.info("a"), fn() => Log.info("b")], Text.length(u.email)), fn() => Log.info("c"));
+  f()
+}

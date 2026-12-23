@@ -227,6 +227,11 @@ fn without_rust_builtins(v: Value) -> Value {
         "Field.cell",
         "Field.values",
         "Column",
+        "Field.attach",
+        "Field.attributes",
+        "Attached",
+        "Attributes",
+        "FieldAttribute",
         "Table.query",
         "Table.queryCount",
         "Asset",
@@ -298,7 +303,7 @@ fn without_rust_builtins(v: Value) -> Value {
             Value::String(s) => Value::String(
                 s.replace("`Form`, `Decode`, `Encode`, `Handler`, `Respond`, `Extract`", "`Form`")
                     .replace("`AttributeValue`, `ToText`, ", "`AttributeValue`, ")
-                    .replace("`Hash`, `Column`, ", "`Hash`, "),
+                    .replace("`Hash`, `Column`, `FieldAttribute`, `Attributes`, ", "`Hash`, "),
             ),
             x => x,
         }

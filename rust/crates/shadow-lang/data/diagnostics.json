@@ -323,9 +323,9 @@
   [
    "S0328",
    {
-    "title": "an attribute that says nothing here",
-    "text": "`#[..]` before a field of a record says something about that field. A field takes `was`, the name it had before, so that stored rows move to the new name without a migration:\n\n    type Product = { #[was(\"sku\")] code: Text, name: Text }\n\nIf a field was renamed twice, list both names, the newest first: `#[was(\"ref\"), was(\"sku\")]`. The old name is a text literal, and no field of the type has it now. A type that is opaque or contains itself needs a migration in the table: `from OldType up f down g`.",
-    "next": "write the attribute before the field, as `#[was(\"oldName\")] field: Type`, or remove it"
+    "title": "an attribute that doesn't belong here",
+    "text": "`#[..]` before a field of a record says something about that field. It takes `was` and the attributes that libraries define.\n\nThe value of a library's attribute has a type with an `impl FieldAttribute`, such as what `form.label(\"In stock\")` gives. If the type has a parameter, it is the type of the field: `form.atLeast(0)` is a rule for an `Int`, and can't stand before a `Text`.\n\n`was` is the name the field had before, so that stored rows move to the new name without a migration:\n\n    type Product = { #[was(\"sku\")] code: Text, name: Text }\n\nIf a field was renamed twice, list both names, the newest first: `#[was(\"ref\"), was(\"sku\")]`. The old name is a text literal, and no field of the type has it now. A type that is opaque or contains itself needs a migration in the table: `from OldType up f down g`.",
+    "next": "write a value that is an attribute, as `#[was(\"oldName\")] field: Type`, or remove it"
    }
   ],
   [

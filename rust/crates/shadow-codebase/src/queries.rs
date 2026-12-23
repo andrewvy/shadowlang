@@ -267,7 +267,7 @@ impl Codebase {
         self.load_ns(ns).await?;
         let (name, hash) = self.lookup(ns, name_or_hash).await?;
         self.preload([&hash]).await?;
-        self.print(&self.naming(ns), &name, &hash, &[]).ok_or_else(|| err("missing", format!("definition {} is not in the store", short_hash(&hash))))
+        self.written(&self.naming(ns), &name, &hash, &[]).ok_or_else(|| err("missing", format!("definition {} is not in the store", short_hash(&hash))))
     }
 
     pub async fn signature(&mut self, ns: &NsMap, name: &str) -> CbResult<String> {
@@ -414,7 +414,7 @@ impl Codebase {
     /// The code of a name, "" if the namespace lacks it: [`Codebase::view`] for someone who reads
     /// many names of one namespace, and has loaded it (`load_ns`).
     pub fn source(&self, naming: &Naming, name: &str) -> String {
-        naming.ns.get(name).and_then(|h| self.print(naming, name, h, &[])).unwrap_or_default()
+        naming.ns.get(name).and_then(|h| self.written(naming, name, h, &[])).unwrap_or_default()
     }
 
     /// A function's type (`(a: Int) -> Int / {Db}`, generics first) and the effects it allows,
@@ -577,7 +577,7 @@ impl Codebase {
         let mut out = String::new();
         let mut omitted = 0;
         for (n, h) in &order {
-            let text = format!("// {}\n{}\n\n", short_hash(h), self.print(&naming, n, h, &[]).unwrap_or_default());
+            let text = format!("// {}\n{}\n\n", short_hash(h), self.written(&naming, n, h, &[]).unwrap_or_default());
             let len = |s: &str| s.encode_utf16().count();
             if len(&out) + len(&text) > budget {
                 omitted += 1;

@@ -257,6 +257,63 @@
    }
   ],
   [
+   "FieldAttribute",
+   {
+    "kind": "type",
+    "name": "FieldAttribute",
+    "params": [
+     "t"
+    ],
+    "trait": true,
+    "record": []
+   }
+  ],
+  [
+   "Attached",
+   {
+    "kind": "type",
+    "name": "Attached",
+    "params": [
+     "r"
+    ],
+    "opaque": []
+   }
+  ],
+  [
+   "Attributes",
+   {
+    "kind": "type",
+    "name": "Attributes",
+    "params": [
+     "r"
+    ],
+    "trait": true,
+    "record": [
+     [
+      "attached",
+      {
+       "t": "fn",
+       "params": [],
+       "ret": {
+        "t": "List",
+        "a": {
+         "t": "named",
+         "h": "Attached",
+         "args": [
+          {
+           "t": "param",
+           "i": 0
+          }
+         ]
+        }
+       },
+       "eff": []
+      }
+     ]
+    ]
+   }
+  ],
+  [
    "TableRow",
    {
     "kind": "type",
@@ -7457,6 +7514,93 @@
      [
       "a",
       "Column"
+     ]
+    ]
+   }
+  ],
+  [
+   "Field.attach",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Field",
+       "args": [
+        {
+         "t": "gen",
+         "n": "r"
+        },
+        {
+         "t": "gen",
+         "n": "a"
+        }
+       ]
+      },
+      {
+       "t": "gen",
+       "n": "t"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Attached",
+      "args": [
+       {
+        "t": "gen",
+        "n": "r"
+       }
+      ]
+     },
+     "eff": []
+    },
+    "bounds": [
+     [
+      "t",
+      "FieldAttribute"
+     ]
+    ]
+   }
+  ],
+  [
+   "Field.attributes",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Field",
+       "args": [
+        {
+         "t": "gen",
+         "n": "r"
+        },
+        {
+         "t": "gen",
+         "n": "a"
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "List",
+      "a": {
+       "t": "gen",
+       "n": "t"
+      }
+     },
+     "eff": []
+    },
+    "bounds": [
+     [
+      "r",
+      "Attributes"
+     ],
+     [
+      "t",
+      "FieldAttribute"
      ]
     ]
    }

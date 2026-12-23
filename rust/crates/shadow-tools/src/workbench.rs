@@ -253,7 +253,7 @@ pub fn render_def(cb: &Codebase, ns: &NsMap, name: &str, hash: &str) -> String {
 }
 
 fn render_def_checked(cb: &Codebase, ns: &NsMap, name: &str, hash: &str, imports: &[shadow_lang::surface::Import]) -> Option<String> {
-    cb.print(&cb.naming(ns), name, hash, imports)
+    cb.written(&cb.naming(ns), name, hash, imports)
 }
 
 /// The text of a one-definition document, as an editor opens it.

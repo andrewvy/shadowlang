@@ -75,8 +75,9 @@ async fn std_is_documented_and_its_examples_pass() {
 }
 
 /// Built-ins whose prose has no example: they need a picture, another server, a handler of `Db`,
-/// or the signed records of a code store.
-const NO_EXAMPLE: [&str; 26] = [
+/// or the signed records of a code store. `Field.attach` is written by `#[..]`.
+const NO_EXAMPLE: [&str; 27] = [
+    "Field.attach",
     "Db.read",
     "Db.write",
     "Table.query",

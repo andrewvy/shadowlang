@@ -1371,7 +1371,7 @@ type Todo = { #[was("title")] text: Text, done: Bool }
 
 A rollback gives the field its old name back, with the values the new version wrote. If you rename it again, name both, the newest first: `#[was("text"), was("title")] summary: Text`. If you leave `was` out, `promote` stops the change and suggests it when one field went and one of the same type came. It works for a record inside a row too, but not for an opaque type or a type that contains itself. Once no environment has rows with the old name, you can take `was` out again; that moves no rows.
 
-`#[..]` is an **attribute**: it says something about the field, for whoever looks at the type. A label such as `@Personal` (section 12) says something about the value, and stays with the value wherever it goes. `was` is the only attribute so far.
+`#[..]` is an **attribute**: it says something about the field, for whoever looks at the type. `was` is built in, and libraries define others (section 12).
 
 **Where the rows are.** Tables live in a SQLite database next to the server, `.shadow/data/<env>/app.db` (or inside the folder `--data` names, section 10). There is nothing to install or run. Each table is an ordinary SQL table with one column per field, so `sqlite3`, backups and any SQL tool see your data as it is:
 
@@ -2626,6 +2626,44 @@ The review of a change says where labelled data goes: which fields a route answe
 
 Code without labels keeps exactly the hashes it had before labels existed.
 
+### Attributes: facts about a field
+
+An **attribute** stands before a field and says something about it, for a library to read. With `shadowlang/form`, a field's name and rules are written once, in the type, and every form and list that shows the field has them:
+
+```text
+type Item = {
+  #[form.longest(80)] name: Text,
+  #[form.label("In stock"), form.atLeast(0)] count: Int,
+}
+
+fn itemForm(x: Item): form.Form<Item> { form.over(x) |> form.ask(.name) |> form.ask(.count) }
+```
+
+What is between `#[` and `]` is a value, or several with commas, so `form.label` is an ordinary function and the checker looks at its argument. An attribute does nothing by itself: it counts only where a function asks for it.
+
+To define one, say that the values of a type can be attributes, with `impl FieldAttribute`. To read them, ask the field:
+
+```shadow
+type Measure = { name: Text }
+impl FieldAttribute<Measure> {}
+fn unit(name: Text): Measure { Measure { name: name } }
+
+type Parcel = { #[unit("kg")] weight: Int, #[unit("cm")] height: Int, count: Int }
+
+fn withUnit<r: Attributes>(x: r, at: Field<r, Int>): Text {
+  let units: List<Measure> = Field.attributes(at);
+  Text.join(List.concat([Int.toText(Field.get(at, x))], List.map(units, fn(u) => u.name)), " ")
+}
+
+test withUnitAsksTheField { withUnit(Parcel { weight: 3, height: 20, count: 1 }, .weight) == "3 kg" }
+```
+
+`Field.attributes` gives those of the type that you ask for, here `Measure`, in the order they are written, and an empty list if there are none. The bound `r: Attributes` says that a function reads them, and every record type has it. An attribute with a type parameter has to fit the field: `form.atLeast(0)` is a `Rule<Int>`, so before a `Text` it is an error.
+
+A library's attributes are not part of the type's hash. They are kept beside it as `Attributes.Item`, which is what a review shows when one changes, along with the functions that read it. Stored rows and functions that only use the field stay as they are. `was` is the exception: old names are part of the type.
+
+**A label or an attribute?** Ask whether it is still true after the value is copied somewhere else. An e-mail address is personal wherever it goes, so `@Personal` is a label, and the checker follows it. That a form calls it "E-mail" is about the field, so `#[form.label("E-mail")]` is an attribute, and only the code that asks for it knows. The error for a mix-up shows the right form.
+
 ---
 
 ## 13. Sharing code: the standard library and libraries
@@ -2956,6 +2994,7 @@ effect Counter { fn next(): Int }                    // your own effect
 origin Stripe = "https://api.stripe.com"             // a website, for Http<Stripe> (Net<public>: any public address)
 type Member = { id: Text, email: Text @Personal }    // labelled field (@Personal, @Secret)
 type Todo = { #[was("title")] text: Text }           // renamed field: stored rows move without a migration
+type Item = { #[form.atLeast(0)] count: Int }        // attribute of a library, read with Field.attributes(at)
 opaque type Token = { raw: Text } for issue, spend   // only issue and spend see inside
 std.List.take(xs, 2)  List.take(xs, 2)               // a library's name in full; std's also without `std.`
 use ui.{Line, page}                                  // at the top of a file: ui.page as page
@@ -2996,7 +3035,7 @@ Operators, from loosest to tightest: `||`, `&&`, `==` `!=`, `<` `<=` `>` `>=`, `
 
 `Int`, `Text`, `Bool`, `Unit`, `List<T>`, `Option<T>`, `Result<T, E>`, `Secret<T>`, `Ordering` (`Less`, `Equal`, `Greater`), `Request`, `Response`, `Json`, `Table<K, R>`, `Bytes`, `SocketMessage` (`TextMessage`, `BinaryMessage`), `Html<msg>`, `Attribute<msg>` (bare `Html` in a signature: any message type; elsewhere: none), `Sub<msg>`, `Never`, your own record and variant types (generic or not), and function types like `fn(Int, Int) -> Int` or `fn(Text) -> Unit / {Log}`. Any type can carry a label: `Text @Personal`, `Text @Secret`.
 
-Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), `Hash`, `Show`, `Render` and `AttributeValue` for what markup may show, `Form` for records a form (or `Request.decodeQuery`) fills in, `Encode` for what `Json.from`, `Json.encode`, `Response.json` and a handler's answer write as JSON, `Decode` for what `Request.decode` and `Json.decode` read from it, `Respond` for your own types a handler returns, and `Column` for the types of the fields that a query can compare (an opaque type gets it with `impl Column<Email> {}`). Built-in effect: `Fail<e>`, with `catch(fn() => ..)` returning a `Result`.
+Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), `Hash`, `Show`, `Render` and `AttributeValue` for what markup may show, `Form` for records a form (or `Request.decodeQuery`) fills in, `Encode` for what `Json.from`, `Json.encode`, `Response.json` and a handler's answer write as JSON, `Decode` for what `Request.decode` and `Json.decode` read from it, `Respond` for your own types a handler returns, `Column` for the types of the fields that a query can compare (an opaque type gets it with `impl Column<Email> {}`), `FieldAttribute` for the types whose values can stand in `#[..]` before a field, and `Attributes` for records whose attributes a function reads. Built-in effect: `Fail<e>`, with `catch(fn() => ..)` returning a `Result`.
 
 ### Built-in functions
 

@@ -77,12 +77,17 @@ fn asks_about(name: &str) -> bool {
     is_question(name) || matches!(name, "Response.status" | "Bytes.size" | "Table.count" | "Table.queryCount" | "RateLimit.take" | "Workflows.start")
 }
 
-/// Functions whose answers are Public whatever they are given: they name a field, only say that
+/// Questions about a field itself. The answer says which one it is, and nothing of what is in it.
+fn says_which(name: &str) -> bool {
+    matches!(name, "Field.path" | "Field.values" | "Field.attributes")
+}
+
+/// Functions whose answers are Public whatever they are given: they only say that
 /// something was done, or give a text that only this server can read. Two compare all of a sealed
 /// secret with a text, and one all of a row with another. That takes knowing the whole of it, so
 /// nobody finds a secret out piece by piece with them.
 fn says_nothing(name: &str) -> bool {
-    matches!(name, "Field.path" | "Field.values" | "Seal.seal" | "Secrets.matches" | "Secret.equals" | "Table.swap")
+    matches!(name, "Seal.seal" | "Secrets.matches" | "Secret.equals" | "Table.swap")
         || matches!(builtin(name).map(|b| &b.sig), Some(Type::Fn { ret, .. }) if matches!(**ret, Type::Unit | Type::Never))
 }
 
@@ -249,6 +254,9 @@ enum Sym {
     /// Parameter `n` of the function number `of`: the definition itself is number 0, and each
     /// function written in it has the next one. For a function: what it gives back.
     Param { of: u32, n: u32 },
+    /// Which field that parameter is, for a field path: what decided that, and not the label of
+    /// what is in the field.
+    Which { of: u32, n: u32 },
     /// Something of a `handle` in the function number `of` that is only known once all its clauses
     /// are: the state, or what `resume` gives back. Or what an operation of the environment is
     /// given that may be secret, which its result then counts as too.
@@ -289,7 +297,7 @@ impl Sym {
     /// The function that it is part of.
     fn of(self) -> u32 {
         match self {
-            Sym::Param { of, .. } | Sym::Open { of, .. } => of,
+            Sym::Param { of, .. } | Sym::Which { of, .. } | Sym::Open { of, .. } => of,
             Sym::Typed { .. } => 0,
         }
     }
@@ -1727,7 +1735,7 @@ impl<'a> Walk<'a> {
         let f = self.frames.pop().expect("the lambda's");
         (self.after, self.after_at) = (before, before_at);
         r.data.join(&f.early);
-        let own = |s: Sym| matches!(s, Sym::Param { of: f, .. } if f == of);
+        let own = |s: Sym| matches!(s, Sym::Param { of: f, .. } | Sym::Which { of: f, .. } if f == of);
         let rest = |d: &Data| d.without(own);
         let mut l = Lambda { of, params: params.len(), gives: r.data.clone(), funs: !r.funs.is_empty(), limits: vec![], calls: vec![], does: f.does };
         for ((s, max), why) in f.limits {
@@ -1949,9 +1957,11 @@ impl<'a> Walk<'a> {
     fn enter(&mut self, l: &Lambda<'a>, args: &[Value<'a>], site: Site<'a>) -> TResult<Value<'a>> {
         // For a function that it is given, what that gives back when it is called with these.
         let mut given: Vec<Data> = args.iter().map(|a| a.data.clone()).collect();
+        let which: Vec<Data> = args.iter().map(|a| self.which(a)).collect();
         let put = |given: &[Data], d: &Data| {
             d.put(&|s| match s {
                 Sym::Param { of, n } if of == l.of => given.get(n as usize).cloned(),
+                Sym::Which { of, n } if of == l.of => which.get(n as usize).cloned(),
                 _ => None,
             })
         };
@@ -2147,9 +2157,11 @@ impl<'a> Walk<'a> {
         // For a function that it is given, what that gives back when it is called with what it gets.
         let mut given: Vec<Data> = args.iter().map(|a| a.data.clone()).collect();
         let typed = self.typed(e, &known, site);
+        let which: Vec<Data> = args.iter().map(|a| self.which(a)).collect();
         let put = |given: &[Data], d: &Data| {
             d.put(&|s| match s {
                 Sym::Param { n, .. } => given.get(n as usize).cloned(),
+                Sym::Which { n, .. } => which.get(n as usize).cloned(),
                 s => Some(typed(s)),
             })
         };
@@ -2167,7 +2179,7 @@ impl<'a> Walk<'a> {
             }
         }
         for (&(what, allowed), &how) in &known.limits {
-            let n = if let Sym::Param { n, .. } = what { n as usize } else { usize::MAX };
+            let n = if let Sym::Param { n, .. } | Sym::Which { n, .. } = what { n as usize } else { usize::MAX };
             self.hold(&put(&given, &Data::of(what)), allowed, self.why(What::Passed { f: e, what, how, allowed }, site, n))?;
         }
         let mut r = self.result(e, def, site);
@@ -2302,6 +2314,9 @@ impl<'a> Walk<'a> {
         if says_nothing(name) {
             return Ok(Value::default());
         }
+        if says_which(name) {
+            return Ok(Value { data: self.which(&args[0]), funs: vec![] });
+        }
         let compared = self.compared(e, name, site);
         if asks_about(name) {
             let mut answer = told(&flow.all);
@@ -2312,8 +2327,10 @@ impl<'a> Walk<'a> {
             return Ok(Value { data: flow.all, funs: vec![Fun::Made(e)] });
         }
         let mut r = Self::comes_out(&flow, ret, &flow.all);
-        for d in [&compared, &decides, &answers].into_iter().take(if routes { 1 } else { 3 }) {
-            r.data.join(d);
+        r.data.join(&compared);
+        if !routes {
+            // They may have chosen which of the functions in there comes out.
+            r = r.chosen(&decides).chosen(&answers);
         }
         if name == "Field.set" || name == "Field.update" {
             // What goes into a field with a label stays in it.
@@ -2748,6 +2765,34 @@ impl<'a> Walk<'a> {
         all
     }
 
+    /// What it says about a secret which field path `v` is: what decided that. The label of what is
+    /// in the field doesn't count, as everyone may know what a field is called.
+    fn which(&self, v: &Value<'a>) -> Data {
+        let (mut by, mut inside, mut given) = (Data::default(), Label::Public, BTreeSet::new());
+        for f in &v.funs {
+            let mut f = f;
+            while let Fun::Chosen(d, g) = f {
+                by.join(d);
+                f = &**g;
+            }
+            match f {
+                Fun::Named(e) if matches!(e.k, ExprKind::FieldPath { .. }) => inside = inside.max(self.path_data(e).0.level),
+                Fun::Given(s @ Sym::Param { of, n }) => {
+                    given.insert(*s);
+                    by.join(&Data::of(Sym::Which { of: *of, n: *n }));
+                }
+                _ => return told(&v.data),
+            }
+        }
+        // Whatever else the value carries counts too.
+        let mut rest = v.data.without(|s| given.contains(&s));
+        if rest.level <= inside {
+            (rest.level, rest.names) = (Label::Public, Labelled::new());
+        }
+        by.join(&rest);
+        told(&by)
+    }
+
     // ---- errors ----
 
     fn fail(&self, id: &str, at: Option<Span>, msg: String, label: String, notes: Vec<String>, help: Vec<Help>) -> Box<ShadowError> {
@@ -2975,7 +3020,7 @@ impl<'a> Walk<'a> {
 
     /// How an error calls what a definition is given: for a function, it is what that gives back.
     fn given_text(&self, f: &Expr, what: Sym) -> String {
-        let Sym::Param { n, .. } = what else { return "all of a value that it gets".into() };
+        let (Sym::Param { n, .. } | Sym::Which { n, .. }) = what else { return "all of a value that it gets".into() };
         let def = self.def_of(f);
         let is_fn = def.is_some_and(|d| matches!(&d.sig, Type::Fn { params, .. } if matches!(params.get(n as usize), Some(Type::Fn { .. }))));
         if is_fn { format!("what its parameter {} gives back", n + 1) } else { format!("its parameter {}", n + 1) }

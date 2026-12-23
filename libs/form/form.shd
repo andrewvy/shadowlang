@@ -62,8 +62,11 @@ fn internal.need<a>(typed: Text, read: Option<a>, why: Text): Result<a, Text> {
 // ---------- rules ----------
 
 /// Something a value has to be. The browser checks what it can before it sends anything, and
-/// [read] checks all of it again.
+/// [read] checks all of it again. It can stand before a field of a type, as an attribute, for
+/// [ask] to find.
 pub opaque type Rule<a> = { ok: fn(a) -> Bool, why: Text, hint: internal.Hint } for must, atLeast, atMost, between, longest, internal.broken, internal.hints
+
+impl<a> FieldAttribute<Rule<a>> {}
 
 type internal.Hint = { min: Option<Text>, max: Option<Text>, maxlength: Option<Int> }
 
@@ -98,6 +101,31 @@ fn internal.hints<a>(rules: List<Rule<a>>): internal.Hint {
   List.fold(rules, internal.noHint(), fn(acc, r) => internal.Hint { min: std.Option.orElse(r.hint.min, acc.min), max: std.Option.orElse(r.hint.max, acc.max), maxlength: std.Option.orElse(r.hint.maxlength, acc.maxlength) })
 }
 
+// ---------- what a field is called ----------
+
+/// What people see for a field, written before it in its type: [label].
+pub type Label = { text: Text }
+
+impl FieldAttribute<Label> {}
+
+/// What people see for a field, wherever a page shows it. It stands before the field:
+/// `type Item = { #[form.label("In stock")] count: Int }`.
+pub fn label(text: Text): Label { Label { text: text } }
+
+/// What people see for this field: its [label], or else its name in words, "Last counted" for
+/// `.lastCounted`.
+pub fn labelOf<r: Attributes, a>(at: Field<r, a>): Text {
+  let labels: List<Label> = Field.attributes(at);
+  match List.get(labels, 0) { Some(l) => l.text, None => internal.inWords(Option.withDefault(std.List.last(Field.path(at)), "")) }
+}
+
+// "lastCounted" and "last_counted" are "Last counted".
+fn internal.inWords(name: Text): Text {
+  let spaced = Text.join(List.map(Text.chars(name), fn(c) => if c == "_" { " " } else if std.Text.isLetters(c) && c == Text.upper(c) { " " ++ Text.lower(c) } else { c }), "");
+  let words = Text.join(std.Text.words(spaced), " ");
+  Text.upper(Text.substring(words, 0, 1)) ++ Text.substring(words, 1, Text.length(words))
+}
+
 // ---------- the form ----------
 
 type internal.Looks = Typed(Text) | Lines(Int) | Pick(List<Text>)
@@ -111,7 +139,7 @@ type internal.Whole<r> = { name: Text, why: Text, ok: fn(r) -> Bool }
 
 /// A form that fills in a record of type `r`: its fields, what is typed in them, and what is
 /// wrong with it. Begin with [over].
-pub opaque type Form<r> = { value: r, asked: List<internal.Asked<r>>, whole: List<internal.Whole<r>>, stray: List<Text>, prefix: Text } for over, named, field, pick, also, wrong, problems, read, fields, cells, internal.last, internal.blame, internal.nameOf
+pub opaque type Form<r> = { value: r, asked: List<internal.Asked<r>>, whole: List<internal.Whole<r>>, stray: List<Text>, prefix: Text } for over, named, ask, field, pick, also, wrong, problems, read, fields, cells, internal.last, internal.blame, internal.nameOf
 
 /// A form over a record: the row that someone edits, or the values a new one begins with. It
 /// has no fields yet. What the form doesn't ask for keeps the value it has here, whatever
@@ -122,8 +150,18 @@ pub fn over<r>(value: r): Form<r> { Form { value, asked: [], whole: [], stray: [
 /// same things several times in one `<form>`: one row for each day, one for each guest.
 pub fn named<r>(f: Form<r>, name: Text): Form<r> { Form { prefix: "${name}.", ..f } }
 
-/// Asks for one field of the record. `label` is what people see above it. An Option may be left
-/// empty; anything else has to be filled in.
+/// Asks for one field of the record, with the [label] and the rules that stand before it in its
+/// type. An Option may be left empty; anything else has to be filled in.
+///
+/// ```text
+/// type Service = { #[form.longest(80)] name: Text, #[form.label("Takes"), form.between(5, 480)] minutes: Int }
+///
+/// form.over(Service { name: "", minutes: 30 }) |> form.ask(.name) |> form.ask(.minutes)
+/// ```
+pub fn ask<r: Attributes, a: Input>(f: Form<r>, at: Field<r, a>): Form<r> { field(f, at, labelOf(at), Field.attributes(at)) }
+
+/// [ask] with a label and rules of this form alone: for a type that isn't yours, or a page that
+/// calls the field something else. What stands before the field in its type doesn't count here.
 ///
 /// ```text
 /// form.over(Service { name: "", minutes: 30 })
@@ -262,6 +300,12 @@ fn testing.form(): Form<testing.Order> {
     |> also(.note, "Say who the gift is for", fn(o) => !o.gift || o.note != None)
 }
 
+type testing.Labelled = { #[longest(5)] name: Text, #[label("In stock"), atLeast(0), must("Give an even number", fn(n) => n % 2 == 0)] count: Int, lastCounted: Option<std.Date>, unit_price: Int }
+
+fn testing.labelled(): Form<testing.Labelled> {
+  over(testing.Labelled { name: "", count: 0, lastCounted: None, unit_price: 1 }) |> ask(.name) |> ask(.count) |> ask(.lastCounted) |> ask(.unit_price)
+}
+
 fn testing.sent(body: Text): Request { Request.new("POST", "/", body) |> Request.withHeader("content-type", "application/x-www-form-urlencoded") }
 
 fn testing.wrongs<r>(res: Result<r, Form<r>>): List<Text> { match res { Ok(_) => [], Err(f) => List.map(problems(f), fn(p) => "${p.first}: ${p.second}") } }
@@ -287,6 +331,14 @@ test whatIsNotAskedStays {
 
 test aRuleOverTheWholeRecord {
   testing.wrongs(read(testing.form(), testing.sent("name=Ada&count=2&price=1&size=Small&gift=yes"))) == ["note: Say who the gift is for"]
+}
+
+test asksWithWhatStandsBeforeTheField {
+  let page = Html.render(fields(testing.labelled()));
+  let odd = testing.wrongs(read(testing.labelled(), testing.sent("name=Adalind&count=3&unit_price=2")));
+  let few = testing.wrongs(read(testing.labelled(), testing.sent("name=Ada&count=-2&unit_price=2")));
+  List.map(["Name", "In stock", "Last counted", "Unit price", "maxlength=\"5\"", "min=\"0\""], fn(t) => Text.contains(page, t)) == List.repeat(true, 6)
+    && odd == ["name: Use at most 5 characters", "count: Give an even number"] && few == ["count: Give 0 or more"]
 }
 
 test drawsWhatWasTyped {

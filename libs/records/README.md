@@ -17,23 +17,23 @@ It has no table of its own and nothing to allow. What your pages perform is `Db`
 ## Pages for a table
 
 ```text
-type Item = { name: Text, branch: Text, count: Int, price: std.Dec }
+type Item = {
+  #[form.longest(80)] name: Text,
+  branch: Text,
+  #[form.label("In stock"), form.atLeast(0)] count: Int,
+  price: std.Dec,
+}
 table items: Table<Text, Item>
 
-fn itemForm(x: Item): form.Form<Item> {
-  form.over(x)
-    |> form.field(.name, "Name", [form.longest(80)])
-    |> form.field(.count, "In stock", [form.atLeast(0)])
-    |> form.field(.price, "Price", [])
-}
+fn itemForm(x: Item): form.Form<Item> { form.over(x) |> form.ask(.name) |> form.ask(.count) |> form.ask(.price) }
 
 fn stock(branch: Text): records.Pages<{Db<items>, Random}> {
   let blank = Item { name: "", branch, count: 0, price: std.Dec.of(0, 0) };
   records.over(items, "/items", "Stock", page)
     |> records.only(db.eq(.branch, branch))
-    |> records.column(.name, "Name")
-    |> records.column(.count, "In stock")
-    |> records.column(.price, "Price")
+    |> records.show(.name)
+    |> records.show(.count)
+    |> records.show(.price)
     |> records.search(.name)
     |> records.orderBy(db.asc(.name))
     |> records.edits(itemForm)
@@ -71,7 +71,8 @@ Someone who saves a row that has changed since they opened it isn't let through.
 
 ## Columns
 
-- [records.column] shows a field, and its heading sorts. The first one links to the row's form.
+- [records.show] shows a field, and its heading sorts. The heading is the `form.label` before the field in its type, the same as in forms, or else its name in words. The first one links to the row's form.
+- [records.column] is the same with a heading of your own.
 - [records.drawn] draws the last column in your own way, such as a badge when there are none left.
 - [records.computed] is worked out from the row, and doesn't sort.
 - [records.search] looks for text in a field, letter case and all. With several, a row is found by any of them.

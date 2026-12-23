@@ -485,6 +485,22 @@ fn bounded(rt: &Runtime, name: &str, a: &[Value], dicts: &[Value]) -> Option<R<V
             Ok(column.field("values").cloned().unwrap_or_else(Value::none))
         });
     }
+    if name == "Field.attach" {
+        let kind = dicts.first().and_then(|d| d.field("kind")).cloned().unwrap_or_default();
+        return Some(Ok(crate::structural::attach(a.first().cloned().unwrap_or_default(), kind, a.get(1).cloned().unwrap_or_default())));
+    }
+    if name == "Field.attributes" {
+        return Some((|| {
+            let of = dicts.first().cloned().unwrap_or_default();
+            let kind = dicts.get(1).and_then(|d| d.field("kind")).and_then(Value::as_str).unwrap_or_default();
+            let all = rt.call_method(&of, "attached", vec![])?;
+            let all = all.as_list().unwrap_or_default();
+            rt.charge_steps(all.len() as i64 / 8)?;
+            let at = path_names(a.first().unwrap_or(&Value::Unit));
+            let here = |x: &&Value| x.field("kind").and_then(Value::as_str) == Some(kind) && x.field("at").is_some_and(|p| path_names(p) == at);
+            Ok(Value::list(all.iter().filter(here).filter_map(|x| x.field("value").cloned()).collect()))
+        })());
+    }
     if !matches!(name, "Html.onSubmit" | "Html.of" | "Html.attr" | "Text.of" | "Request.decode" | "Request.decodeQuery" | "Response.decode" | "Json.decode") {
         return None;
     }

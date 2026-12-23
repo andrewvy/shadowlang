@@ -1025,3 +1025,33 @@ impl<a: Load + Eq> Load<Kept<a>> {
 type Kept<a> = { it: a, same: Bool }
 trait Tell<a> { fn tell(get: fn(Text) -> a): Bool }
 impl<a: Eq> Tell<Kept<a>> { fn tell(get: fn(Text) -> Kept<a>): Bool { get("x").it == get("y").it } }
+
+=== the name of a field that a secret chose: S0341
+fn go(u: User): List<Text> { let at: Field<User, Text> = if u.pin == "1" { .name } else { .pin }; Field.path(at) }
+
+=== the name of a field that a function chose by a secret: S0341
+fn pick(u: User): Field<User, Text> @Secret { if u.pin == "1" { .name } else { .pin } }
+fn go(u: User): List<Text> { Field.path(pick(u)) }
+
+=== the name of a field that a secret chose, by way of a function: S0341
+fn named<r, a>(at: Field<r, a>): Text { Text.join(Field.path(at), ".") }
+fn go(u: User): Text { let at: Field<User, Text> = if u.pin == "1" { .name } else { .pin }; named(at) }
+
+=== the name of a field that a secret picked from a list: S0341
+fn go(u: User): List<Text> {
+  let all: List<Field<User, Text>> = [.name, .pin];
+  let first: Field<User, Text> = .name;
+  Field.path(Option.withDefault(List.get(all, Text.length(u.pin)), first))
+}
+
+=== a function that a secret picked from a list does something: S0348
+fn go(u: User): Unit / {Log} {
+  let f: fn() -> Unit / {Log} = Option.withDefault(List.get([fn() => Log.info("a"), fn() => Log.info("b")], Text.length(u.pin)), fn() => Log.info("c"));
+  f()
+}
+
+=== a function that a secret picked from a list says which one it is: S0341
+fn go(u: User): Text {
+  let f: fn() -> Text = Option.withDefault(List.get([fn() => "a", fn() => "b"], Text.length(u.pin)), fn() => "c");
+  f()
+}

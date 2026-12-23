@@ -529,6 +529,7 @@ fn pick<a>(b: Bool, x: a, y: a): a { if b { x } else { y } }
 fn first<a, e>(xs: List<a>, n: Int, f: fn(a) -> Bool / {e}): Option<a> / {e} { match List.get(xs, n) { None => None, Some(x) => if f(x) { Some(x) } else { first(xs, n + 1, f) } } }
 fn start<e>(k: Kit<{e}>): Unit / {e} { k.run() }
 fn call<a, e>(f: fn() -> a / {e}): a / {e} { f() }
+fn named<r, a>(at: Field<r, a>): Text { Text.join(Field.path(at), "/") }
 fn need(b: Bool): Result<Int, Text> { if b { Ok(1) } else { Err("no") } }
 "#;
 
@@ -587,9 +588,22 @@ impl Decider {
             [self.0.n(7)]
     }
 
+    /// Which field it is.
+    fn field(&mut self, d: usize) -> String {
+        let [name, pin] = ["name", "pin"].map(|f| format!("{{ let f: Field<User, Text> = .{f}; f }}"));
+        match self.0.n(4) {
+            0 => format!("(if {} {name} else {pin})", self.asks(d)),
+            1 => format!("pick({}, {name}, {pin})", self.asks(d)),
+            2 => format!("Option.withDefault(List.get([{name}, {pin}], {}), {name})", ["0", "u.id - 6", "Text.length(u.pin) - 4"][self.0.n(3)]),
+            _ => pin,
+        }
+    }
+
     /// What is logged.
     fn text(&mut self, d: usize) -> String {
-        match self.0.n(8) {
+        match self.0.n(10) {
+            8 => format!("named({})", self.field(d)),
+            9 => format!("Text.join(Field.path({}), \".\")", self.field(d)),
             0 => format!("(if {} {{ \"a\" }} else {{ \"b\" }})", self.asks(d)),
             1 => format!("Json.encode({})", self.asks(d)),
             2 => "Json.encode(Text.length(u.name))".into(),
@@ -604,7 +618,13 @@ impl Decider {
         }
         let d = d - 1;
         let (x, f) = (self.0.name(), self.0.name());
-        match self.0.n(26) {
+        match self.0.n(27) {
+            26 => format!(
+                "{{ let {f}: List<fn() -> Unit / {{Log}}> = [fn() => {{ {}; Log.info(\"\") }}, fn() => {{ {}; Log.info(\"\") }}]; Option.withDefault(List.get({f}, {}), fn() => Log.info(\"\"))() }}",
+                self.step(d),
+                self.step(d),
+                ["0", "u.id - 6", "Text.length(u.pin) - 4"][self.0.n(3)]
+            ),
             0 | 1 => format!("(if {} {{ {} }} else {{ {} }})", self.asks(d), self.step(d), self.step(d)),
             2 => format!("(match {} {{ Some({x}) => {}, None => {} }})", self.some(d), self.step(d), self.step(d)),
             3 => format!("when({}, fn() => {})", self.asks(d), self.step(d)),

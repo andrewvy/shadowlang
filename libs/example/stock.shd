@@ -1,7 +1,14 @@
 // The stock of a shop with two branches: pages to list, search, add, change and remove what
 // each branch has, over one table. The records library draws them.
 
-type stock.Item = { name: Text, branch: Text, count: Int, price: std.Dec, checked: Option<std.Date> }
+type stock.Item = {
+  #[form.longest(80)] name: Text,
+  branch: Text,
+  #[form.label("In stock"), form.atLeast(0)] count: Int,
+  #[form.atLeast(std.Dec.of(0, 0))] price: std.Dec,
+  #[form.label("Last counted")] checked: Option<std.Date>,
+}
+
 table stock.items: Table<Text, stock.Item>
 
 /// Every change, and which branch made it.
@@ -11,11 +18,7 @@ table stock.log: Table<Text, stock.Entry>
 fn stock.page(title: Text, body: Html): Html { ui.page(title, ui.topBar(ui.bar("Stock")), ui.noHead(), <div class={ui.styles.stack()}><h1>{title}</h1>{body}</div>) }
 
 fn stock.form(x: stock.Item): form.Form<stock.Item> {
-  form.over(x)
-    |> form.field(.name, "Name", [form.longest(80)])
-    |> form.field(.count, "In stock", [form.atLeast(0)])
-    |> form.field(.price, "Price", [form.atLeast(std.Dec.of(0, 0))])
-    |> form.field(.checked, "Last counted", [])
+  form.over(x) |> form.ask(.name) |> form.ask(.count) |> form.ask(.price) |> form.ask(.checked)
 }
 
 /// The pages of one branch. An app would take the branch from who is signed in; here the
@@ -23,10 +26,10 @@ fn stock.form(x: stock.Item): form.Form<stock.Item> {
 fn stock.of(branch: Text): records.Pages<{Db<stock.items>, Db<stock.log>, Random}> {
   records.over(stock.items, "/items", "Stock", stock.page)
     |> records.only(db.eq(.branch, branch))
-    |> records.column(.name, "Name")
-    |> records.column(.count, "In stock") |> records.drawn(fn(x) => if x.count == 0 { ui.badge(Attention, "none") } else { <>{x.count}</> })
-    |> records.column(.price, "Price")
-    |> records.column(.checked, "Last counted")
+    |> records.show(.name)
+    |> records.show(.count) |> records.drawn(fn(x) => if x.count == 0 { ui.badge(Attention, "none") } else { <>{x.count}</> })
+    |> records.show(.price)
+    |> records.show(.checked)
     |> records.computed("Worth", fn(x: stock.Item) => <>{std.Dec.toText(std.Dec.mul(x.price, std.Dec.fromInt(x.count)))}</>)
     |> records.search(.name)
     |> records.orderBy(db.asc(.name))
@@ -124,7 +127,7 @@ test stock.aMistakeDoesNotHideAChange {
 }
 
 fn stock.look(_req: Request): Result<records.Pages<{Db<stock.items>}>, HttpError> {
-  Ok(records.over(stock.items, "/items", "Stock", stock.page) |> records.column(.name, "Name") |> records.pages)
+  Ok(records.over(stock.items, "/items", "Stock", stock.page) |> records.show(.name) |> records.pages)
 }
 
 test stock.onlyWhatIsOffered {
