@@ -1055,9 +1055,10 @@ async fn trust_change(store: &Arc<GuardedStore>, t: &Trust, log: &Trust, id: &st
         None if next => as_of_now(store.as_ref(), asked).await?,
         None => asked.clone(),
     };
-    let (mut signed_by, _) = match landed {
-        Some(l) => log.humans_who_signed(&l.entry, NS_TRUST, &l.sigs, None),
-        None => log.humans_who_signed(asked, NS_TRUST, &se.sigs, None),
+    let mut signed_by = match landed {
+        Some(l) => log.humans_who_signed(&l.entry, NS_TRUST, &l.sigs, None).0,
+        None if next => log.signed_so_far(asked, &se.sigs),
+        None => log.humans_who_signed(asked, NS_TRUST, &se.sigs, None).0,
     };
     let same = entry == *asked;
     if landed.is_none() && !same && !signed_by.is_empty() {

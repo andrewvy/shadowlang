@@ -104,3 +104,80 @@ async fn a_change_that_someone_else_landed_first_has_landed() {
     let e = sign_and_land(store, &before, other.entry, &[&ada]).await.err().unwrap();
     assert!(e.message().contains("does not follow"), "{}", e.message());
 }
+
+/// Whoever makes an entry writes what time it says, so a key counts as of when the entry lands.
+#[tokio::test]
+async fn an_expired_key_signs_nothing_more() {
+    let live = Live::new(&[]).await;
+    let store = live.envs.cb.store.clone();
+    let store = store.as_ref();
+    let (ada, bo) = (SoftwareSigner::new("human:ada", ed(1)), SoftwareSigner::new("human:bo", ed(2)));
+    write_trust_root(store, root(&[&ada], json!({})).log.remove(0)).await.unwrap();
+    // A key of Bo's from two hours ago, which counted for an hour.
+    let ago = |hours: i64| json!(iso(now_ms() - hours * 3_600_000));
+    let next = |log: &Trust, op: Value, time: Value| {
+        let mut e = log.next(op.as_object().unwrap().clone(), "human:bo");
+        e["time"] = time;
+        e
+    };
+    let key = TrustKey { expires: ago(1).as_str().map(String::from), ..key_of(&bo, "human") };
+    let log = log_of(store).await;
+    let enrolled = sign_and_land(store, &log, next(&log, json!({ "op": "enroll", "key": key }), ago(2)), &[&bo, &ada]).await.unwrap();
+    assert!(enrolled.landed, "{}", enrolled.message);
+
+    let log = log_of(store).await;
+    let branch = |time: Value| next(&log, json!({ "op": "branch", "branch": "main", "rule": null }), time);
+    // One dated while it counted, one with no date to tell, and one of today.
+    for time in [json!(iso(now_ms() - 90 * 60_000)), json!("today"), json!(iso(now_ms()))] {
+        let entry = branch(time);
+        let sigs = vec![sign_payload(&bo, &entry, NS_TRUST).unwrap().to_value()];
+        assert!(log.signed_so_far(&entry, &sigs).is_empty());
+        let e = append_trust(store, &mut log_of(store).await, SignedEntry { entry, sigs }).await.unwrap_err();
+        assert!(e.message().contains("needs 1 human signature with presence, has 0: key ") && e.message().contains(" expired at "), "{}", e.message());
+    }
+    // It waits for someone else.
+    let entry = branch(json!(iso(now_ms() - 90 * 60_000)));
+    let waits = sign_and_land(store, &log, entry.clone(), &[&bo]).await.unwrap();
+    assert!(!waits.landed && waits.message.contains(" expired at "), "{}", waits.message);
+    assert!(sign_and_land(store, &log, entry, &[&ada]).await.unwrap().landed);
+    let log = log_of(store).await;
+    assert_eq!((log.seq, log.branches.len()), (2, 0));
+
+    // What it signed in its time is still good.
+    let entry = next(&log, json!({ "op": "branch", "branch": "main", "rule": { "min": 1 } }), json!(iso(now_ms() - 90 * 60_000)));
+    let sigs = vec![sign_payload(&bo, &entry, NS_TRUST).unwrap().to_value()];
+    store.put_if_absent("trust/000003", &json!({ "entry": entry, "sigs": sigs }).to_string()).await.unwrap();
+    assert_eq!((log_of(store).await.seq, log_of(store).await.branches.len()), (3, 1));
+}
+
+/// Anyone who can write to the store can leave a rule there that asks nobody.
+#[tokio::test]
+async fn a_rule_that_asks_nobody_is_not_set() {
+    let live = Live::new(&[]).await;
+    let store = live.envs.cb.store.clone();
+    let store = store.as_ref();
+    let ada = SoftwareSigner::new("human:ada", ed(1));
+    write_trust_root(store, root(&[&ada], json!({})).log.remove(0)).await.unwrap();
+    let signed = |log: &Trust, rule: Value| {
+        let entry = log.next(json!({ "op": "env", "env": "live", "rule": rule }).as_object().unwrap().clone(), "agent:ci");
+        let sigs = vec![sign_payload(&ada, &entry, NS_TRUST).unwrap().to_value()];
+        SignedEntry { entry, sigs }
+    };
+    let log = log_of(store).await;
+    for rule in [json!({ "min": 0 }), json!({ "min": -3 }), json!({ "min": 50 }), json!({ "min": 1, "irreversibleMin": 0 })] {
+        let e = append_trust(store, &mut log_of(store).await, signed(&log, rule.clone())).await.unwrap_err();
+        assert_eq!(e.message(), "an environment's rule needs 1 to 20 approvals", "{rule}");
+        let e = sign_and_land(store, &log, signed(&log, rule).entry, &[&ada]).await.err().unwrap();
+        assert_eq!(e.message(), "an environment's rule needs 1 to 20 approvals");
+    }
+    assert_eq!(log_of(store).await.seq, 0);
+    append_trust(store, &mut log_of(store).await, signed(&log, json!({ "min": 1, "irreversibleMin": 20 }))).await.unwrap();
+
+    // A log that has one already can still be read, and the rule replaced.
+    let log = log_of(store).await;
+    store.put_if_absent("trust/000002", &json!(signed(&log, json!({ "min": 0 }))).to_string()).await.unwrap();
+    let log = log_of(store).await;
+    assert_eq!(log.rule("live").unwrap().min, 0);
+    append_trust(store, &mut log_of(store).await, signed(&log, json!({ "min": 2 }))).await.unwrap();
+    assert_eq!(log_of(store).await.rule("live").unwrap().min, 2);
+}

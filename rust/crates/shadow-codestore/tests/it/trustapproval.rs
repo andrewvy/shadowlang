@@ -404,3 +404,54 @@ async fn env_branch_and_revoke_changes_wait_for_enough_people_and_stale_ones_don
     assert!(Trust::load(agent.as_ref(), None).await.unwrap().unwrap().keys.contains_key(&morgan_key));
     svc.close().await;
 }
+
+/// What waits says itself when it was made and what it asks for: anyone with a write token can leave it there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_lands_counts_as_of_now() {
+    let dir = tmp();
+    let svc = start(dir.clone()).await;
+    let (mut morgan, mut bo) = (FakePasskey::new(&svc.url), FakePasskey::new(&svc.url));
+    setup(&svc, &mut morgan).await;
+    let agent_token = add_token(&dir, "agent:laptop", &["write".into()], None).unwrap();
+    let agent = store(&svc, &agent_token);
+    let next = async |op: Value, time: &str| {
+        let mut e = Trust::load(agent.as_ref(), None).await.unwrap().unwrap().next(op.as_object().unwrap().clone(), "agent:laptop");
+        e["time"] = json!(time);
+        e
+    };
+    // A passkey of Bo's that counted until last June.
+    let mut key = bo.trust_key("human:bo");
+    key["expires"] = json!("2026-06-01T00:00:00.000Z");
+    let e = next(json!({ "op": "enroll", "key": key }), "2026-01-01T00:00:00.000Z").await;
+    let sigs = json!([morgan.sign_entry(&e), bo.sign_entry(&e)]);
+    assert!(agent.put_if_absent("trust/000001", &json!({ "entry": e, "sigs": sigs }).to_string()).await.unwrap());
+
+    let e = next(json!({ "op": "branch", "branch": "main", "rule": null }), "2026-02-01T00:00:00.000Z").await;
+    let by_bo = json!([bo.sign_entry(&e)]);
+    let refused = agent.put_if_absent("trust/000002", &json!({ "entry": e, "sigs": by_bo }).to_string()).await.unwrap_err().to_string();
+    assert!(refused.contains("needs 1 human signature with presence, has 0") && refused.contains("expired at 2026-06-01"), "{refused}");
+    // Nor on the page, which doesn't count it either.
+    let id = hash_of(&e)[4..28].to_string();
+    assert!(agent.put_if_absent(&format!("pendingtrust/{id}"), &json!({ "entry": e, "sigs": by_bo }).to_string()).await.unwrap());
+    let k = key_of(link(&svc, &agent_token, &id).await.1["url"].as_str().unwrap());
+    let review = post(&svc.url, &format!("/ui/review-trust/{id}"), &k, json!({})).await.unwrap();
+    let offered: Vec<&Value> = review["request"]["publicKey"]["allowCredentials"].as_array().unwrap().iter().map(|c| &c["id"]).collect();
+    assert_eq!((&review["signedBy"], offered), (&json!([]), vec![&json!(morgan.credential_id)]), "{review}");
+    let refused = post(&svc.url, &format!("/ui/approve-trust/{id}"), &k, json!({ "assertion": bo.assert(&review["request"]) })).await.unwrap_err();
+    assert!(refused.contains("expired at 2026-06-01"), "{refused}");
+    let review = post(&svc.url, &format!("/ui/review-trust/{id}"), &k, json!({})).await.unwrap();
+    let done = post(&svc.url, &format!("/ui/approve-trust/{id}"), &k, json!({ "assertion": morgan.assert(&review["request"]) })).await.unwrap();
+    assert_eq!(done["done"], json!(true), "{done}");
+
+    // A rule that asks nobody doesn't land, whoever signs it.
+    let (id, e) = propose(agent.as_ref(), json!({ "op": "env", "env": "live", "rule": { "min": 0 } }).as_object().unwrap().clone(), "agent:laptop").await;
+    let k = key_of(link(&svc, &agent_token, &id).await.1["url"].as_str().unwrap());
+    let review = post(&svc.url, &format!("/ui/review-trust/{id}"), &k, json!({})).await.unwrap();
+    let refused = post(&svc.url, &format!("/ui/approve-trust/{id}"), &k, json!({ "assertion": morgan.assert(&review["request"]) })).await.unwrap_err();
+    assert_eq!(refused, "an environment's rule needs 1 to 20 approvals");
+    let signed = json!({ "entry": e, "sigs": [morgan.sign_entry(&e)] }).to_string();
+    let refused = agent.put_if_absent("trust/000003", &signed).await.unwrap_err().to_string();
+    assert!(refused.contains("an environment's rule needs 1 to 20 approvals"), "{refused}");
+    assert!(Trust::load(agent.as_ref(), None).await.unwrap().unwrap().rule("live").is_none());
+    svc.close().await;
+}

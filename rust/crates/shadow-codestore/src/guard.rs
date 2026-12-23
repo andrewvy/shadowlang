@@ -875,7 +875,7 @@ impl GuardedStore {
         trust::refuse_over(self.inner.as_ref(), &se.entry).await.map_err(|e| guard(e.message()))?;
         let root = self.pinned_root();
         let mut copy = Trust::load(self.inner.as_ref(), root.as_deref()).await.map_err(|e| guard(e.message()))?.ok_or_else(|| guard("no trust root yet"))?;
-        copy.apply(se).map_err(|e| guard(e.message()))?;
+        copy.land(se, self.now()).map_err(|e| guard(e.message()))?;
         // Whatever a rule asks of later changes, it also approves what its environment serves now: that has to be what
         // the people who signed it saw.
         if let Some(env) = copy.log.last().and_then(|l| l.entry.get("env")).and_then(Value::as_str)
