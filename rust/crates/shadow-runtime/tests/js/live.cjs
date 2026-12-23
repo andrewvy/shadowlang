@@ -20,6 +20,7 @@ const answers = {
   "/found": ({ send, query }) => send(200, to("count", "", `found ${query}`)), "/links": ({ send, query }) => send(200, `<a href="#1">one ${query.get("q")}</a><a href="#2">two</a>`),
   "/every": ({ send, x }) => { const a = x.every.shift() ?? "end"; if (a === "trouble") send(503, "no"); else if (a === "sign in") send(303, "", { location: "/plain" }); else send(200, `<p id="name">web1</p><p id="state">${a}</p>`, a === "end" ? { "x-live": "last" } : {}); },
   "/up/begin": json({ publicKey: { challenge: b64("c1"), user: ada, excludeCredentials: [b64("old")] } }), "/in/begin": json({ publicKey: { challenge: b64("c2"), allowCredentials: [{ type: "public-key", id: b64("mine") }] } }),
+  "/later": ({ send, x }) => x.busy ? send(503, "not now") : send(200, "<b>here</b>"),
   "/finish": json({}), "/finish/no": refuses(401, '{"error":{"message":"that passkey didn\'t sign in"}}'),
   "/again/begin": json({ publicKey: { challenge: b64("no InvalidStateError"), user: ada } }), "/stop/begin": json({ publicKey: { challenge: b64("no NotAllowedError"), user: ada } }),
   "/enroll": json({ request: { publicKey: { challenge: b64("c3"), allowCredentials: [b64("cred")] } } }),
@@ -45,7 +46,7 @@ const pages = {
   "/keys": form("f", 'action="/links" live-into="found"', '<input name="q" id="q" live-key="/"><input name="e" type="hidden">') + '<div id="found"></div><input id="other"><code id="code">copy me</code>' + button("copy", "live-copy") + button("named", 'live-copy="other2"') + '<p id="other2">and me</p>' + button("k", 'live-key="k" onclick="this.title += 1"'),
   "/put": '<div id="r1">' + button("one", 'live-put="f" name="line" value="1"') + '</div><div id="r2">' + button("two", 'live-put="f" name="line" value="2"') + '</div><div id="home">' + form("f", 'live method="post" action="/json" live-refresh="nothing"', '<input type="hidden" name="line"><textarea id="t" name="t"></textarea>' + button("send") + button("undo", 'type="reset"')) + "</div>",
   "/events-page": '<div id="a" live-src="/n" live-events="/events" live-topic="issues more">a</div><div id="b" live-src="/n" live-events="/events">b</div><div id="c" live-src="/n" live-events="/events2">c</div><div id="back" live-src="/n" live-when="back">back <input id="i"></div>',
-  "/every-page": '<div id="e" live-src="/every" live-when="every 2s"><p id="name">web1</p><p id="state">starting</p></div>', "/seen": tall(12) + '<div id="late" live-src="/n" live-when="seen">wait</div>',
+  "/every-page": '<div id="e" live-src="/every" live-when="every 2s"><p id="name">web1</p><p id="state">starting</p></div>', "/seen": tall(12) + '<div id="late" live-src="/n" live-when="seen">wait</div>', "/seen-busy": tall(12) + '<div id="late" live-src="/later" live-when="seen">wait</div>',
   "/spy": `<div id="spy" live-spy style="position:fixed;top:0;right:0;height:100px;overflow:auto">${[0, 0, 1, 2, 9, 3].map(i => `<a style="display:block;height:50px" href="#s${i}">${i}</a>`).join("")}</div><div style="height:200px"></div>${[0, 1, 2, 3].map(i => `<section id="s${i}" style="height:900px"></section>`).join("")}`,
   "/spy-short": `<div id="spy" live-spy style="position:fixed;top:0;right:0">${[0, 1, 2, 3].map(i => `<a style="display:block" id="to${i}" href="#s${i}">${i}</a>`).join("")}</div>${[0, 1, 2, 3].map(i => `<section id="s${i}" style="height:${i === 3 ? 3000 : 40}px"></section>`).join("")}`,
   "/spy-pages": `<div id="spy" live-spy style="height:100px;overflow:auto">${[0, 1, 2, 3].map(i => `<a style="display:block;height:50px" href="/p${i}"${i === 2 ? ' aria-current="page"' : ""}>${i}</a>`).join("")}</div>`,
@@ -106,6 +107,7 @@ const visits = {
   },
   async seen({ p, step, go, x }) {
     await go("/seen"); await step("not yet", () => p.run(() => scrollTo(0, 500))); await step("out of reach", async () => { x.down = true; await p.run(() => scrollTo(0, 3000)); }); x.down = false; await step("in reach", () => p.run(() => tick()));
+    await go("/seen-busy"); await step("no answer now", async () => { x.busy = true; await p.run(() => scrollTo(0, 3000)); }); x.busy = false; await step("an answer", () => p.run(() => tick()));
     const to = y => step("at " + y, () => p.run(y => { scrollTo(0, y); return new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))).then(() => { document.body.title = document.getElementById("spy").scrollTop; }); }, y));
     await go("/spy"); for (const y of [0, 1000, 1800, 2700, 0]) await to(y); await go("/spy-short"); await step("the one asked for", () => p.click("#to1")); await to(60); await step("another one", () => p.click("#to2")); await go("/spy-pages"); await to(0);
   },

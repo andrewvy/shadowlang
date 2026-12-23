@@ -530,6 +530,14 @@ impl<a: Decode + Order> Decode<Bag<a>> {
   fn decode(j: Json): Result<Bag<a>, Text> { let r: Result<List<a>, Text> = Decode.decode(j); Ok(Bag { items: List.sort(r?) }) }
 }
 
+=== a trait method that compares what it makes from arguments without a label inside
+type Size = { wide: Int, high: Int }
+type Kept<a> = { it: a, same: Bool }
+trait Make<a> { fn make(s: Size, names: List<Text>): a }
+impl<a: Make + Eq> Make<Kept<a>> {
+  fn make(s: Size, names: List<Text>): Kept<a> { let x: a = Make.make(s, names); let y: a = Make.make(s, []); Kept { it: x, same: x == y } }
+}
+
 === the name of a labelled field
 fn go(): List<Text> { let at: Field<User, Text> = .pin; Field.path(at) }
 

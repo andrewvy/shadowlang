@@ -68,6 +68,9 @@ fn go(to: Option<Address>): Unit / {Page} {
 
 // ---------- parts that load again ----------
 
+/// Whether the server answered. A 503 says that it can't now.
+fn answered(a: Incoming): Bool { a.arrived && !Text.startsWith(a.status, "503") }
+
 /// Loads a part from its `live-src`; `then` hears whether the server answered.
 fn refresh(s: Live, n: Node, then: fn(Live, Bool) -> Live / {Page}): Live / {Page} {
   if !Page.flag(n, "isConnected") { then(s, true) } else {
@@ -75,7 +78,7 @@ fn refresh(s: Live, n: Node, then: fn(Live, Bool) -> Live / {Page}): Live / {Pag
     ask(s, part(attrOr(n, "live-src", "")), fn(t: Live, a: Incoming) => {
       if a.ok { keepIslands(n, fn() => Page.html(n, a.html)) } else { () };
       Page.unset(n, "aria-busy");
-      then(spySoon(t), a.arrived)
+      then(spySoon(t), answered(a))
     })
   }
 }
@@ -108,7 +111,7 @@ fn heard(s: Live, id: Int, name: Text, last: Text): Live / {Page} {
   }
 }
 
-/// `live-when="seen"`: loaded once, about a screen before it scrolls into view; again if the server was out of reach.
+/// `live-when="seen"`: loaded once, about a screen before it scrolls into view; again if the server didn't answer.
 fn seen(s: Live, n: Node): Live / {Page} {
   Page.eye(n, false);
   refresh(s, n, fn(t: Live, ok: Bool) => if ok { t } else { after(t, 3000, fn(u: Live) => { if Page.flag(n, "isConnected") { Page.eye(n, true) } else { () }; u }) })
