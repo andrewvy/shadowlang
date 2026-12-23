@@ -27,6 +27,7 @@ mod routes;
 mod rules;
 mod secrets;
 mod settings;
+mod signers;
 mod tables;
 mod testruns;
 mod waiting;

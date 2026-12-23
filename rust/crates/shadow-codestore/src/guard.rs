@@ -817,7 +817,7 @@ impl GuardedStore {
             }
             let a: Approval = serde_json::from_value(value).map_err(|_| guard(format!("{key}: not an approval")))?;
             let Some(trust) = self.trust().await? else { return Err(guard("no trust log: nothing can be approved")) };
-            let c = trust.check(&a.payload, NS_APPROVE, &a.sig, Some(self.now()), false);
+            let c = trust.check(&a.payload, NS_APPROVE, &a.sig, Some(self.now()));
             if !c.ok {
                 return Err(guard(format!("approval does not verify: {}", c.error.unwrap_or_default())));
             }

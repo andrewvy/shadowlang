@@ -649,7 +649,7 @@ pub async fn library_changes(cb: &mut Codebase, before: (Option<&str>, &Entries)
 
 /// Verify a record's own signature: `verify_record`, with the signer's published key as the store has it.
 pub async fn verify_record_sig(cb: &Codebase, trust: Option<&Trust>, rec: &EnvRecord) -> std::result::Result<(), String> {
-    let known = trust.is_some_and(|t| rec.key_id.as_deref().is_some_and(|k| t.keys.contains_key(k)));
+    let known = trust.is_some_and(|t| rec.key_id.as_deref().is_some_and(|k| t.knows(k)));
     let published = if known && !names_its_signer(rec) { None } else { cb.store.get(&key_path(rec)).await.map_err(|e| e.to_string())? };
     verify_record(rec, trust, published.as_ref().map(|o| o.body.as_str()))
 }
@@ -668,7 +668,8 @@ pub fn key_path(rec: &EnvRecord) -> String {
 }
 
 /// Verify a record's own signature, by its key in the trust log or by the signer's published one
-/// (what is at `key_path`).
+/// (what is at `key_path`). Whether the key may still sign is asked where a record is written
+/// (`Trust::may_sign`).
 pub fn verify_record(rec: &EnvRecord, trust: Option<&Trust>, published: Option<&str>) -> std::result::Result<(), String> {
     let unsigned = rec.unsigned();
     if names_its_signer(rec) {
@@ -677,15 +678,9 @@ pub fn verify_record(rec: &EnvRecord, trust: Option<&Trust>, published: Option<&
     }
     let Ok(sig) = parse_signature(&rec.sig) else { return Err("record names no signing key".into()) };
     let Some(kid) = rec.key_id.as_deref().filter(|k| *k == sig.key_id()) else { return Err("record names no signing key".into()) };
-    if let Some(t) = trust {
-        if t.keys.contains_key(kid) {
-            // A stored record: one signed before its algorithm was retired stays valid.
-            let c = t.check_stored(&unsigned, NS_RECORD, &rec.sig, Some(now_ms()));
-            return if c.ok { Ok(()) } else { Err(c.error.unwrap_or_default()) };
-        }
-        if t.revoked.contains_key(kid) {
-            return Err(format!("record signed by revoked key {kid}"));
-        }
+    if let Some(t) = trust.filter(|t| t.knows(kid)) {
+        let c = t.check_stored(&unsigned, NS_RECORD, &rec.sig);
+        return if c.ok { Ok(()) } else { Err(c.error.unwrap_or_default()) };
     }
     // A key published under another's id is none.
     let pk = published.map(crate::sigs::parse_public).transpose()?.filter(|p| p.key_id == kid);
@@ -832,6 +827,10 @@ impl Environments {
             let _ = self.cb.put_bundle(rec.entries.values()).await;
         }
         let signer = self.keys.ensure(&rec.signer).await?;
+        // A Hub refuses what its key may not sign. A plain store takes anything, so it is asked here.
+        if let Some(t) = self.trust().await? {
+            t.may_sign(&signer.key_id, &rec.env).map_err(|why| err("auth", why))?;
+        }
         rec.v = 2;
         rec.key_id = Some(signer.key_id.clone());
         rec.sig = Value::Null;
@@ -2578,7 +2577,7 @@ impl Environments {
     /// Store an approval after checking it is a real human's.
     pub async fn submit_approval(&mut self, a: Approval) -> Result<Approval> {
         let Some(trust) = self.trust().await? else { return Err(err("usage", "this store has no trust log")) };
-        let c = trust.check(&a.payload, NS_APPROVE, &a.sig, Some(now_ms()), false);
+        let c = trust.check(&a.payload, NS_APPROVE, &a.sig, Some(now_ms()));
         if !c.ok {
             return Err(err("auth", format!("approval does not verify: {}", c.error.unwrap_or_default())));
         }

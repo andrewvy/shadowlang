@@ -224,6 +224,18 @@ impl Keyring {
         Ok(s)
     }
 
+    /// A new key for a principal whose own can't sign any more. The old one stays beside it, as `.old`.
+    pub async fn renew(&self, principal: &str) -> Result<SoftwareSigner> {
+        for f in [self.pq_file(principal)?, self.file(principal)?] {
+            if f.exists() {
+                let mut old = f.clone().into_os_string();
+                old.push(".old");
+                std::fs::rename(&f, old).map_err(|e| err("auth", format!("could not put {} aside: {e}", f.display())))?;
+            }
+        }
+        self.ensure(principal).await
+    }
+
     pub fn load(&self, principal: &str) -> Result<SoftwareSigner> {
         let f = self.file(principal)?;
         if !f.exists() {

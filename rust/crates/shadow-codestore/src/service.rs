@@ -1516,7 +1516,7 @@ impl ProjectService {
             };
             let principal = key.principal.clone();
             let sig = json!({ "keyId": key_id, "format": "webauthn", "authenticatorData": a.authenticator_data, "clientDataJSON": a.client_data_json, "signature": a.signature });
-            let c = trust.check(&e, NS_TRUST, &sig, Some(now_ms()), false);
+            let c = trust.check(&e, NS_TRUST, &sig, Some(now_ms()));
             if !c.ok {
                 return Err(err("auth", format!("the passkey's signature does not verify: {}", c.error.unwrap_or_default())));
             }
