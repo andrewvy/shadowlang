@@ -20,6 +20,7 @@ mod newer;
 mod platform;
 mod private_files;
 mod propose;
+mod request_docs;
 mod requests;
 mod routes;
 mod rules;

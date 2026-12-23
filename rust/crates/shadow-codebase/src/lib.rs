@@ -17,6 +17,7 @@ mod friends;
 mod impls;
 pub mod index;
 mod names;
+mod offer;
 mod pins;
 pub mod places;
 mod queries;
@@ -30,12 +31,15 @@ mod taken;
 mod unnamed;
 
 pub use changes::{BranchSet, Candidate, Change, ChangeList, ChangeRecord, Graph, Held, Move, Preview, SetInfo, Undo};
-pub use docs::{BuiltDocs, DocCtx, DocEntry, DocLink, DocMap, DocObj, DocPart, DocsPtr, DocsSaved, Example, FoundDoc, LinkTo, lib_alias, with_visibility};
+pub use docs::{
+    BuiltDocs, DocCtx, DocEntry, DocLink, DocMap, DocObj, DocPart, DocsPtr, DocsSaved, Documented, Example, FoundDoc, LinkTo, lib_alias, with_visibility,
+};
 pub use edit::{EditRequest, EditResult, Edited, Hole, LibChange, PatchObj, PatchOp, SourceFile, Todo};
 pub use env::{Env, EnvBase, NsNames, Pend, PendTable, Pending, PendingTables, table_type};
 pub use friends::{Friends, Opaque};
 pub use index::Kind;
 pub use names::{Called, Naming, TableNames, Written, WrittenNames, grant_form, hash_in};
+pub use offer::{DocsMove, DocsOffer};
 pub use queries::{HISTORY_WALK, Listed, Logged, NameHistory, NameVersion, Tests, bundle_key};
 pub use release::CheckPins;
 pub use reread::{Mismatch, Misread, printable};
@@ -838,7 +842,7 @@ impl Codebase {
     }
 
     /// Fork a branch in constant time: a new pointer to the same namespace hash.
-    pub async fn fork(&self, from: &str, to: &str) -> CbResult<BranchPtr> {
+    pub async fn fork(&mut self, from: &str, to: &str) -> CbResult<BranchPtr> {
         let Some((src, _)) = self.get_branch(from).await? else { return Err(err("missing", format!("no branch named '{from}'"))) };
         let ptr = BranchPtr { v: 1, ns: src.ns, head: src.head, seq: 0 };
         let ok = self.store.put_if_match(&format!("refs/ns/{to}"), &serde_json::to_string(&ptr).unwrap(), None).await.map_err(store_err)?;

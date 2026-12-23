@@ -17,6 +17,7 @@ use common::{FakePasskey, api, tmp};
 use serde_json::{Value, json};
 use shadow_codebase::{Codebase, DocMap, EditRequest};
 use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
+use shadow_deploy::requests::{self, Opening};
 use shadow_store::http::HttpStore;
 use std::sync::Arc;
 
@@ -153,6 +154,17 @@ async fn an_agent_cant_rewrite_mains_docs_or_what_it_exports() {
         })
         .await
         .unwrap();
+    // They come to main with a request, which waits for a person as code does, and which offers
+    // them in nobody else's name.
+    let words = Opening { source: "mine".into(), target: "main".into(), title: "Export it".into(), description: String::new() };
+    let e = requests::open(&mut agent, &words, "human:ada", None).await.unwrap_err();
+    assert!(e.message().contains("only human:ada can offer docs in their name"), "{}", e.message());
+    requests::open(&mut agent, &words, "agent:claude", None).await.unwrap();
+    for n in 1..=2 {
+        let (s, m) = api(&w.svc.url, &w.agent, "POST", &format!("/v1/requests/{n}/merge"), None).await;
+        assert_ne!(s, 200, "an agent merged its own docs into main with no approval: {m}");
+    }
+    assert!(ada.doc_map("main").await.unwrap().public.is_empty());
     // A person still edits main's docs directly.
     ada.update_docs("main", &mut |_, base: &DocMap| {
         let mut m = base.clone();

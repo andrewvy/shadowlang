@@ -10,6 +10,10 @@
 //! revision's heads), not whatever the branch holds later: a merge brings exactly the changes
 //! people looked at. `revise` takes the branch's changes again.
 //!
+//! Docs, pages, guides and which names are `pub` belong to no change, so a revision has them beside
+//! its heads (`Revision::docs`), and a request may bring them alone. An approval covers them, and
+//! for a rule that asks by author they are by whoever offered them.
+//!
 //! `author` is who the writer says it is (as for pending promotion requests), and so is `by` of a
 //! revision; on a Hub the store stamps `responsible`, the person answerable for the token that
 //! wrote it.
@@ -27,8 +31,8 @@
 //!
 //! Not here yet: one numbering shared with promotion requests (decision 5).
 
-use crate::comments::{self, About, MAX_CUT, MAX_TALK, begin, is_person};
-use crate::compare::{Comparison, Outline, Wrote, is_zero};
+use crate::comments::{self, About, MAX_CUT, MAX_TALK, Reviewed, begin, is_person};
+use crate::compare::{Comparison, Outline, Wrote, is_page, is_zero};
 use crate::confirm::unconfirmed_names;
 use crate::records::{Approval, TestResult, Unconfirmed, safe_key_id};
 use crate::review::{data_news, quoted, screen, unconfirmed_part};
@@ -38,7 +42,8 @@ use crate::{Result, err, store_err};
 use futures::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use shadow_codebase::{BranchPtr, Change, Codebase, EditResult, Held, NsMap, Todo, readable};
+use shadow_codebase::docs::LIBRARY;
+use shadow_codebase::{BranchPtr, Change, Codebase, DocMap, DocsOffer, EditResult, Held, NsMap, PatchOp, Todo, readable};
 use shadow_core::error::{DiagParts, ShadowError};
 use shadow_core::text::plain;
 use shadow_store::{ObjectStore, PARALLEL_READS};
@@ -112,6 +117,10 @@ pub struct Revision {
     /// them depended on. Merging the revision brings these with all they depend on. (An older
     /// client lists the branch's other changes too, which the target may have.)
     pub heads: Vec<String>,
+    /// What the source branch said besides its code, where that is something else than when it was
+    /// made. An older client doesn't offer it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docs: Option<DocsOffer>,
     /// The patch the source branch was at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patch: Option<String>,
@@ -133,6 +142,17 @@ impl Request {
             _ => opened,
         };
         [opened, offered]
+    }
+
+    /// The docs that it offers now.
+    pub fn docs(&self) -> Option<&DocsOffer> {
+        self.revisions.last()?.docs.as_ref()
+    }
+
+    /// Who wrote what it brings: nobody signs docs, so they are by who offered them.
+    fn authors<'a>(&'a self, incoming: &'a [Change]) -> impl Iterator<Item = &'a str> {
+        let docs = self.revisions.last().filter(|r| r.docs.is_some()).map(|r| r.by.as_str());
+        incoming.iter().map(|c| c.author.as_str()).chain(docs)
     }
 }
 
@@ -164,6 +184,9 @@ pub struct Merged {
     /// The target's namespace before and after.
     pub base: String,
     pub result: String,
+    /// Its doc maps before and after, if the merge changed what they say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docs: Option<[String; 2]>,
     /// The changes the merge added, in the order they applied.
     pub changes: Vec<String>,
     /// The people whose approvals let it land, when the target's rule asked for any.
@@ -366,21 +389,25 @@ pub struct ApprovalState {
     pub approvers: Vec<String>,
 }
 
-/// What an approval names: the request, its target and the exact changes its last revision
-/// offers. Not the target's state, so it carries over when only the target moves.
+/// What an approval names: the request, its target and the exact changes and docs its last
+/// revision offers. Not the target's state, so it carries over when only the target moves.
 pub fn evidence(r: &Request) -> String {
     let heads = r.revisions.last().map(|l| l.heads.clone()).unwrap_or_default();
-    shadow_core::hash_of(&json!({ "kind": "merge", "request": r.n, "source": r.source, "target": r.target, "heads": heads }))
+    let mut of = json!({ "kind": "merge", "request": r.n, "source": r.source, "target": r.target, "heads": heads });
+    if let Some(docs) = r.docs() {
+        of["docs"] = json!(docs);
+    }
+    shadow_core::hash_of(&of)
 }
 
 /// The payload a person signs (namespace NS_MERGE) to approve what a request offers now.
 pub fn approval_payload(r: &Request, incoming: &[Change]) -> Value {
     let mut nonce = [0u8; 12];
     rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut nonce);
-    let mut authors: Vec<&str> = incoming.iter().map(|c| c.author.as_str()).collect();
+    let mut authors: Vec<&str> = r.authors(incoming).collect();
     authors.sort();
     authors.dedup();
-    json!({
+    let mut payload = json!({
         "v": 1, "kind": "merge", "request": r.n, "title": r.title, "source": r.source, "target": r.target,
         "heads": r.revisions.last().map(|l| l.heads.clone()).unwrap_or_default(),
         "changes": incoming.iter().map(|c| c.id.clone()).collect::<Vec<_>>(),
@@ -389,7 +416,11 @@ pub fn approval_payload(r: &Request, incoming: &[Change]) -> Value {
         "initiator": r.responsible.clone().unwrap_or_else(|| r.author.clone()),
         "expires": iso(now_ms() + APPROVAL_DAYS * 24 * 3_600_000),
         "nonce": crate::util::b64url(&nonce),
-    })
+    });
+    if let Some(docs) = r.docs() {
+        payload["docs"] = json!(docs);
+    }
+    payload
 }
 
 /// Whether what a person signed (`approval_payload`) names all of these changes. A target that
@@ -462,7 +493,7 @@ pub async fn approvals(store: &dyn ObjectStore, n: u64) -> Result<Vec<Approval>>
 pub fn approval_state(trust: Option<&Trust>, r: &Request, incoming: &[Change], given: &[Approval], now: i64) -> Option<ApprovalState> {
     let trust = trust?;
     let rule: &BranchRule = trust.branch_rule(&r.target)?;
-    if !rule.applies(incoming.iter().map(|c| c.author.as_str())) {
+    if !rule.applies(r.authors(incoming)) {
         return None;
     }
     let ev = evidence(r);
@@ -499,7 +530,7 @@ pub async fn approval_states(cb: &mut Codebase, trust: Option<&Trust>, requests:
         let Some(rule) = trust.and_then(|t| t.branch_rule(&r.target)) else { continue };
         let heads = r.revisions.last().map(|l| l.heads.as_slice()).unwrap_or_default();
         let Some(incoming) = readable(cb.incoming(&r.target, heads).await)? else { continue };
-        if rule.applies(incoming.iter().map(|c| c.author.as_str())) {
+        if rule.applies(r.authors(&incoming)) {
             asked.push((i, incoming));
         }
     }
@@ -609,21 +640,61 @@ async fn lacking(cb: &mut Codebase, target: &str, heads: &[String]) -> Result<Ve
     Ok(tops)
 }
 
+/// What a branch has for another one.
+struct Offer {
+    heads: Vec<String>,
+    docs: Option<DocsOffer>,
+}
+
+/// The docs of a branch, if they say anything else than when it was made.
+async fn docs_offer(cb: &Codebase, source: &str, target: &str) -> Result<Option<DocsOffer>> {
+    Ok(cb.docs_offer(source, target).await?.filter(|d| d.since.as_ref() != Some(&d.map)))
+}
+
+/// What `docs` say otherwise once these changes are merged, by name.
+async fn says(cb: &mut Codebase, target: &str, heads: &[String], docs: Option<&DocsOffer>) -> Result<(DocMap, Vec<String>)> {
+    let (ns, ops): (NsMap, Vec<PatchOp>) = if heads.is_empty() {
+        let ns = cb.ns_hash_of(target).await?;
+        (cb.get_ns(&ns).await?, vec![])
+    } else {
+        let p = cb.preview(target, heads).await?;
+        let ops = p.ops();
+        (p.ns, ops)
+    };
+    let moved = cb.docs_after(target, docs, &ns, &ops).await?;
+    Ok((moved.after, moved.changed))
+}
+
 /// What revising a request offers: None when its last revision offers all that its branch has for
 /// the target. What the target does by itself, such as backing out a change that the branch has
 /// too, gives the branch nothing new to offer.
-async fn newer(cb: &mut Codebase, r: &Request, source: &BranchPtr) -> Result<Option<Vec<String>>> {
+async fn newer(cb: &mut Codebase, r: &Request, source: &BranchPtr) -> Result<Option<Offer>> {
     let Some(last) = r.revisions.last() else { return Ok(None) };
-    if last.patch.is_some() && last.patch == source.head {
+    let docs = docs_offer(cb, &r.source, &r.target).await?;
+    let same_docs = docs.as_ref().map(|d| &d.map) == last.docs.as_ref().map(|d| &d.map);
+    if same_docs && last.patch.is_some() && last.patch == source.head {
         return Ok(None);
     }
     let heads = cb.branch_heads(source).await?;
-    let now = lacking(cb, &r.target, &heads).await?;
-    Ok((now != lacking(cb, &r.target, &last.heads).await?).then_some(now))
+    let heads = lacking(cb, &r.target, &heads).await?;
+    if heads == lacking(cb, &r.target, &last.heads).await? {
+        // What it says besides may only follow its code, or be there already.
+        if same_docs {
+            return Ok(None);
+        }
+        let was = says(cb, &r.target, &heads, last.docs.as_ref()).await;
+        let is = says(cb, &r.target, &heads, docs.as_ref()).await;
+        if let (Ok((was, _)), Ok((is, _))) = (was, is)
+            && was == is
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(Offer { heads, docs }))
 }
 
 /// Open a request to merge `o.source` into `o.target`. Without a title it has the message of the
-/// only change it brings.
+/// only change it brings, or says whose docs it brings.
 pub async fn open(cb: &mut Codebase, o: &Opening, author: &str, responsible: Option<&str>) -> Result<Request> {
     if o.description.chars().count() > MAX_TEXT {
         return Err(err("usage", format!("a description is at most {MAX_TEXT} characters")));
@@ -638,14 +709,19 @@ pub async fn open(cb: &mut Codebase, o: &Opening, author: &str, responsible: Opt
     }
     let heads = cb.branch_heads(&source).await?;
     let heads = lacking(cb, &o.target, &heads).await?;
-    if heads.is_empty() {
+    let docs = docs_offer(cb, &o.source, &o.target).await?;
+    let said = if heads.is_empty() { says(cb, &o.target, &[], docs.as_ref()).await?.1 } else { vec![] };
+    if heads.is_empty() && said.is_empty() {
         return Err(nothing_new(&o.source, &o.target));
     }
-    let before = offered_before(cb.store.as_ref(), o, &heads).await?;
+    let offer = Offer { heads, docs };
+    let before = offered_before(cb.store.as_ref(), o, &offer).await?;
     if let Some(e) = before {
         return Err(e);
     }
+    let Offer { heads, docs } = offer;
     let title = match o.title.trim() {
+        "" if heads.is_empty() => docs_title(&said),
         "" => title_from(&o.source, &cb.incoming(&o.target, &heads).await?)?,
         t => check_title(t)?,
     };
@@ -663,7 +739,7 @@ pub async fn open(cb: &mut Codebase, o: &Opening, author: &str, responsible: Opt
         target: o.target.clone(),
         created: at.clone(),
         state: "open".into(),
-        revisions: vec![Revision { heads, patch: source.head, at, by: author.into(), responsible: None }],
+        revisions: vec![Revision { heads, docs, patch: source.head, at, by: author.into(), responsible: None }],
         looks_good: vec![],
         asks: vec![],
         closed: None,
@@ -678,7 +754,7 @@ pub async fn open(cb: &mut Codebase, o: &Opening, author: &str, responsible: Opt
 
 /// Why these changes can't be offered once more: a request offers the branch already, or a person
 /// rejected exactly this. Looks at the newest requests alone.
-async fn offered_before(store: &dyn ObjectStore, o: &Opening, heads: &[String]) -> Result<Option<crate::Error>> {
+async fn offered_before(store: &dyn ObjectStore, o: &Opening, offer: &Offer) -> Result<Option<crate::Error>> {
     let mut ns: Vec<u64> = store.list("requests/").await.map_err(store_err)?.iter().filter_map(|k| number_of_key(k)).collect();
     ns.sort_unstable_by(|a, b| b.cmp(a));
     ns.truncate(PARALLEL_READS);
@@ -687,7 +763,7 @@ async fn offered_before(store: &dyn ObjectStore, o: &Opening, heads: &[String]) 
         if r.source != o.source || r.target != o.target {
             continue;
         }
-        let same = r.revisions.last().is_some_and(|l| l.heads == heads);
+        let same = r.revisions.last().is_some_and(|l| l.heads == offer.heads && l.docs == offer.docs);
         if r.state == "open" {
             let next = if same { "offers all that it has".into() } else { format!("shadow request revise {} offers what it has now", r.n) };
             return Ok(Some(err("usage", format!("'{}' is offered for {} already, as request #{}: {next}", r.source, r.target, r.n))));
@@ -711,6 +787,28 @@ fn title_from(source: &str, changes: &[Change]) -> Result<String> {
     Err(err("usage", format!("a request needs a title that says what the {} changes on '{source}' are for:{}{more}", changes.len(), some.concat())))
 }
 
+/// The title of a request that brings docs alone. `said`: what they say otherwise.
+fn docs_title(said: &[String]) -> String {
+    fn called(s: &str) -> &str {
+        match s.split_once(' ') {
+            Some((_, name)) if s != LIBRARY => name,
+            _ => s,
+        }
+    }
+    let mut names: Vec<&str> = said.iter().map(|s| called(s)).collect();
+    names.sort_unstable();
+    names.dedup();
+    let more = names.len().saturating_sub(3);
+    names.truncate(3);
+    let last = names.pop().unwrap_or_default();
+    let list = match (names.is_empty(), more) {
+        (true, _) => last.to_string(),
+        (_, 0) => format!("{} and {last}", names.join(", ")),
+        _ => format!("{}, {last} and {more} more", names.join(", ")),
+    };
+    begin(&format!("Docs of {list}"), MAX_TITLE)
+}
+
 fn nothing_new(source: &str, target: &str) -> crate::Error {
     err("usage", format!("'{target}' already has every change on '{source}'"))
 }
@@ -729,14 +827,14 @@ pub async fn revise(cb: &mut Codebase, n: u64, by: &str, responsible: Option<&st
     check_open(&r)?;
     let Some((source, _)) = cb.get_branch(&r.source).await? else { return Err(err("missing", format!("branch '{}' is gone", r.source))) };
     let nothing_more = |r: &Request| err("usage", format!("request #{} already offers everything on '{}'", r.n, r.source));
-    let heads = newer(cb, &r, &source).await?.ok_or_else(|| nothing_more(&r))?;
-    if heads.is_empty() {
+    let Offer { heads, docs } = newer(cb, &r, &source).await?.ok_or_else(|| nothing_more(&r))?;
+    if heads.is_empty() && says(cb, &r.target, &[], docs.as_ref()).await?.1.is_empty() {
         return Err(nothing_new(&r.source, &r.target));
     }
-    let next = Revision { heads, patch: source.head, at: iso_now(), by: by.into(), responsible: responsible.map(str::to_string) };
+    let next = Revision { heads, docs, patch: source.head, at: iso_now(), by: by.into(), responsible: responsible.map(str::to_string) };
     update(cb.store.as_ref(), n, &move |r: &mut Request| {
         check_open(r)?;
-        if r.revisions.last().is_some_and(|l| l.heads == next.heads) {
+        if r.revisions.last().is_some_and(|l| l.heads == next.heads && l.docs == next.docs) {
             return Err(nothing_more(r));
         }
         r.revisions.push(next.clone());
@@ -842,6 +940,10 @@ pub fn speaks_for_people(old: Option<&Request>, new: &Request) -> Option<String>
     {
         return Some(format!("only {who} can say what {who} thinks of request #{n}"));
     }
+    let before = old.map_or(0, |r| r.revisions.len());
+    if let Some(r) = new.revisions.iter().skip(before).find(|r| r.docs.is_some() && is_person(&r.by)) {
+        return Some(format!("only {} can offer docs in their name", r.by));
+    }
     let old = old?;
     if let Some(by) = rejected_by_person(old).filter(|_| new.state != "closed" || new.closed != old.closed) {
         return Some(format!("{by} rejected request #{n}. Only a person can reopen it"));
@@ -901,13 +1003,14 @@ pub async fn merge(cb: &mut Codebase, trust: Option<&Trust>, n: u64, who: &str) 
     }
     let approved_by = state.map(|a| a.approved_by).unwrap_or_default();
     let changes: Vec<String> = p.changes.iter().map(|c| c.id.clone()).collect();
-    let (res, base, result, patch) = if changes.is_empty() {
+    let (res, base, result, patch, docs) = if changes.is_empty() && r.docs().is_none() {
         // Already there (merged some other way): mark it merged.
-        (None, p.base.clone(), p.base.clone(), None)
+        (None, p.base.clone(), p.base.clone(), None, None)
     } else {
-        let e = cb.merge_heads(&r.target, &heads, who, &merged_as(n, &r.title)).await?;
+        let (e, docs) = cb.merge_offered([&r.source, &r.target], &heads, r.docs(), who, &merged_as(n, &r.title)).await?;
         let (b, res, pa) = (e.base.clone(), e.result.clone(), e.patch.clone());
-        (Some(e), b, res, pa)
+        let docs = (!e.docs.is_empty()).then_some(docs);
+        (Some(e), b, res, pa, docs)
     };
     let who = who.to_string();
     let req = update(cb.store.as_ref(), n, &move |r: &mut Request| {
@@ -919,6 +1022,7 @@ pub async fn merge(cb: &mut Codebase, trust: Option<&Trust>, n: u64, who: &str) 
             patch: patch.clone(),
             base: base.clone(),
             result: result.clone(),
+            docs: docs.clone(),
             changes: changes.clone(),
             approved_by: approved_by.clone(),
         });
@@ -973,7 +1077,7 @@ pub fn review_text(v: &View) -> String {
     let r = &v.request;
     let mut t = vec![
         format!("#{} {}", r.n, r.title),
-        format!("{} brings {} from {} into {} (revision {})", r.author, count(v.changes.len() as i64, "change"), r.source, r.target, r.revisions.len()),
+        format!("{} brings {} from {} into {} (revision {})", r.author, brings(v), r.source, r.target, r.revisions.len()),
     ];
     if let Some(who) = r.responsible.as_deref().filter(|w| *w != r.author) {
         t.push(format!("answered for by {who}"));
@@ -984,7 +1088,9 @@ pub fn review_text(v: &View) -> String {
     }
     t.push(String::new());
     t.extend(unconfirmed_part(&v.unconfirmed));
-    t.push("Changes".into());
+    if !v.changes.is_empty() {
+        t.push("Changes".into());
+    }
     for c in &v.changes {
         t.push(format!("  {}  {}", shadow_core::short_hash(&c.id), quoted(&c.author, &c.intent)));
     }
@@ -1004,13 +1110,18 @@ pub fn review_text(v: &View) -> String {
     screen(&t)
 }
 
-/// The names a request changes, as text: the code, then its tests (as the page shows them).
+/// What it brings, in a few words.
+fn brings(v: &View) -> String {
+    if v.changes.is_empty() && v.request.docs().is_some() { "docs".into() } else { count(v.changes.len() as i64, "change") }
+}
+
+/// The names a request changes, as text: the code, its docs, then its tests (as the page shows them).
 /// Each name says whether it was renamed or only follows, then what its type, effects and tests
 /// say, then its removed and added lines; every line starts with `indent`.
 pub fn names_text(v: &View, indent: &str) -> Vec<String> {
     let mut t = vec![];
-    for (title, tests) in [("Names", false), ("Tests", true)] {
-        let names: Vec<&NameChange> = v.names.iter().filter(|n| n.for_tests == tests).collect();
+    for (title, tests, pages) in [("Names", false, false), ("Docs", false, true), ("Tests", true, false)] {
+        let names: Vec<&NameChange> = v.names.iter().filter(|n| n.for_tests == tests && is_page(&n.name) == pages).collect();
         if names.is_empty() {
             continue;
         }
@@ -1039,7 +1150,7 @@ pub fn names_text(v: &View, indent: &str) -> Vec<String> {
                 t.push(format!("{more}no longer uses: {}", n.effects_removed.join(", ")));
             }
             t.extend(n.data.as_ref().and_then(|d| data_news(d, n.data_was.as_ref())).map(|does| format!("{more}{does}")));
-            if !n.derived && !n.for_tests && n.kind == "fn" && n.after.is_some() {
+            if !n.derived && !n.for_tests && n.kind == "fn" && n.after.is_some() && !n.docs_alone() {
                 t.push(match n.tested_by.len() {
                     0 => format!("{more}no test reaches it"),
                     1..=3 => format!("{more}tested by {}", n.tested_by.names().collect::<Vec<_>>().join(", ")),
@@ -1118,11 +1229,12 @@ pub async fn compared(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: O
     let (r, _) = need(cb.store.as_ref(), n).await?;
     let comments = comments::read(cb.store.as_ref(), &About::Request(n)).await?;
     let offered = r.revisions.last().map(|l| l.heads.clone()).unwrap_or_default();
+    let offered_docs = r.docs().cloned();
     let earlier = match since {
         Some(k) if r.merged.is_some() => return Err(err("usage", format!("#{n} is merged; there is nothing to compare revision {k} with"))),
         Some(k) => {
             let Some(rev) = k.checked_sub(1).and_then(|i| r.revisions.get(i)) else { return Err(err("missing", format!("#{n} has no revision {k}"))) };
-            Some(rev.heads.clone())
+            Some((rev.heads.clone(), rev.docs.clone()))
         }
         None => None,
     };
@@ -1152,8 +1264,12 @@ pub async fn compared(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: O
     if let Some(m) = &v.request.merged {
         v.changes = cb.get_changes(&m.changes).await?;
         let (before, after) = (cb.get_ns(&m.base).await?, cb.get_ns(&m.result).await?);
+        let docs = match &m.docs {
+            Some([was, is]) => Some([doc_map(cb, was).await?, doc_map(cb, is).await?]),
+            None => None,
+        };
         let wrote: Vec<Wrote> = v.changes.iter().map(Wrote::change).collect();
-        let diff = Comparison::new(cb, before, after, &wrote).await?;
+        let diff = Comparison::with_docs(cb, before, after, &wrote, docs).await?;
         lay_out(&mut v, Some(&diff));
         return Ok((v, Some(diff)));
     }
@@ -1180,13 +1296,15 @@ pub async fn compared(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: O
         Err(e) => return Err(e),
     };
     let wrote: Vec<Wrote> = p.changes.iter().map(Wrote::change).collect();
-    let whole = Comparison::new(cb, p.before.clone(), p.ns.clone(), &wrote).await?;
+    let docs = cb.docs_after(&v.request.target, offered_docs.as_ref(), &p.ns, &p.ops()).await?;
+    let whole = Comparison::with_docs(cb, p.before.clone(), p.ns.clone(), &wrote, Some([docs.before, docs.after.clone()])).await?;
     let diff = match earlier {
-        Some(heads) => match cb.preview(&v.request.target, &heads).await {
+        Some((heads, docs_then)) => match cb.preview(&v.request.target, &heads).await {
             Ok(was) => {
                 let read: HashSet<&String> = was.changes.iter().map(|c| &c.id).collect();
                 let wrote: Vec<Wrote> = p.changes.iter().filter(|c| !read.contains(&c.id)).map(Wrote::change).collect();
-                Comparison::new(cb, was.ns, p.ns.clone(), &wrote).await?.part_of(whole)
+                let then = cb.docs_after(&v.request.target, docs_then.as_ref(), &was.ns, &was.ops()).await?;
+                Comparison::with_docs(cb, was.ns, p.ns.clone(), &wrote, Some([then.after, docs.after])).await?.part_of(whole)
             }
             // That revision couldn't be applied, so nobody has read a result of it.
             Err(e) if e.id.is_some() => whole,
@@ -1203,6 +1321,26 @@ pub async fn compared(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: O
     (v.changes, v.held, v.todos) = (p.changes, p.held, p.todos);
     lay_out(&mut v, Some(&diff));
     Ok((v, Some(diff)))
+}
+
+/// The target before and after the request.
+pub(crate) async fn versions(cb: &mut Codebase, r: &Request) -> Result<[Reviewed; 2]> {
+    if let Some(m) = &r.merged {
+        let [was, is] = match &m.docs {
+            Some([was, is]) => [Some(doc_map(cb, was).await?), Some(doc_map(cb, is).await?)],
+            None => [None, None],
+        };
+        return Ok([Reviewed { ns: cb.get_ns(&m.base).await?, docs: was }, Reviewed { ns: cb.get_ns(&m.result).await?, docs: is }]);
+    }
+    let heads = r.revisions.last().map(|l| l.heads.as_slice()).unwrap_or_default();
+    let p = cb.preview(&r.target, heads).await?;
+    let docs = cb.docs_after(&r.target, r.docs(), &p.ns, &p.ops()).await?;
+    Ok([Reviewed { ns: p.before, docs: Some(docs.before) }, Reviewed { ns: p.ns, docs: Some(docs.after) }])
+}
+
+/// A doc map by its hash. A branch without docs has none.
+async fn doc_map(cb: &mut Codebase, hash: &str) -> Result<DocMap> {
+    if hash.is_empty() { Ok(DocMap { v: 1, ..Default::default() }) } else { cb.get_doc_map(hash).await }
 }
 
 /// What people wrote on a request, as blocks, with the names of its code linked.

@@ -151,6 +151,190 @@ async fn forks_and_merges_carry_docs() {
     assert_eq!(doc_text(&mut cb, "main", "twice").await.as_deref(), Some("Doubles `n`."));
 }
 
+async fn on(cb: &mut Codebase, branch: &str, src: &str) -> EditResult {
+    cb.edit(branch, &req(src)).await.unwrap()
+}
+
+async fn merge(cb: &mut Codebase, from: &str, into: &str) -> EditResult {
+    cb.merge(from, into, "agent:a").await.unwrap()
+}
+
+/// The names of a branch that are `pub`.
+async fn public(cb: &mut Codebase, branch: &str) -> Vec<String> {
+    cb.doc_map(branch).await.unwrap().public.into_iter().collect()
+}
+
+async fn page(cb: &mut Codebase, branch: &str, name: &str) -> Option<String> {
+    let n = ns(cb, branch).await;
+    let hash = cb.doc_map(branch).await.unwrap().pages.get(name).cloned()?;
+    Some(cb.page_source(&n, name, &hash).await.unwrap())
+}
+
+/// Names whose doc is for another version of their code.
+async fn stale(cb: &mut Codebase, branch: &str) -> Vec<String> {
+    let n = ns(cb, branch).await;
+    cb.doc_map(branch).await.unwrap().names.iter().filter(|(name, e)| e.for_.as_ref() != n.get(*name)).map(|(name, _)| name.clone()).collect()
+}
+
+const HALF: &str = "fn half(n: Int): Int { n / 2 }";
+
+#[tokio::test]
+async fn a_merge_brings_what_only_the_branch_says_and_keeps_what_only_the_target_does() {
+    let mut cb = fresh().await;
+    edit(&mut cb, SRC).await;
+    cb.fork("main", "feature").await.unwrap();
+    on(&mut cb, "feature", "/// Two times `n`.\nfn twice(n: Int): Int { n * 2 }\n\n/// All about numbers.\ndoc Num").await;
+    on(&mut cb, "feature", &format!("pub {HALF}\n\nfn third(n: Int): Int {{ n / 3 }}")).await;
+    edit(&mut cb, "/// A flat shape.\ntype Shape = | Circle(Int) | Square(Int)").await;
+    edit(&mut cb, &format!("/// The half of `n`.\n{HALF}")).await;
+
+    let r = merge(&mut cb, "feature", "main").await;
+    assert_eq!(r.docs, ["twice", "pub half", "doc Num"]);
+    assert_eq!(doc_text(&mut cb, "main", "twice").await.as_deref(), Some("Two times `n`."));
+    assert_eq!(doc_text(&mut cb, "main", "Shape").await.as_deref(), Some("A flat shape."));
+    assert_eq!(doc_text(&mut cb, "main", "half").await.as_deref(), Some("The half of `n`."));
+    assert_eq!(public(&mut cb, "main").await, ["half"]);
+    assert!(page(&mut cb, "main", "Num").await.unwrap().contains("All about numbers."));
+    assert_eq!(stale(&mut cb, "main").await, [""; 0]);
+
+    // Nothing is left to bring, and the other way only what main said meanwhile.
+    let again = merge(&mut cb, "feature", "main").await;
+    assert!(again.noop && again.docs.is_empty(), "{:?}", again.docs);
+    let back = merge(&mut cb, "main", "feature").await;
+    assert_eq!(back.docs, ["Shape", "half"]);
+
+    // From here on each has its own again.
+    on(&mut cb, "feature", "/// Double `n`.\nfn twice(n: Int): Int { n * 2 }").await;
+    edit(&mut cb, &format!("/// One half of `n`.\npub {HALF}")).await;
+    assert_eq!(merge(&mut cb, "feature", "main").await.docs, ["twice"]);
+    assert_eq!(doc_text(&mut cb, "main", "half").await.as_deref(), Some("One half of `n`."));
+}
+
+#[tokio::test]
+async fn a_branch_whose_docs_alone_differ_merges() {
+    let mut cb = fresh().await;
+    edit(&mut cb, SRC).await;
+    cb.fork("main", "docs").await.unwrap();
+    on(&mut cb, "docs", "///\nfn twice(n: Int): Int { n * 2 }\n\n/// Halves.\npub fn half(n: Int): Int { n / 2 }").await;
+    let before = cb.get_branch("main").await.unwrap().unwrap().0;
+    let r = merge(&mut cb, "docs", "main").await;
+    assert!(!r.noop && r.patch.is_none(), "{r:?}");
+    assert_eq!(r.docs, ["half", "twice", "pub half"]);
+    assert_eq!(cb.get_branch("main").await.unwrap().unwrap().0, before);
+    assert_eq!(doc_text(&mut cb, "main", "twice").await, None);
+    assert_eq!(doc_text(&mut cb, "main", "half").await.as_deref(), Some("Halves."));
+    assert_eq!(public(&mut cb, "main").await, ["half"]);
+}
+
+#[tokio::test]
+async fn docs_follow_a_name_that_the_branch_gave_to_something() {
+    let mut cb = fresh().await;
+    edit(&mut cb, SRC).await;
+    cb.fork("main", "feature").await.unwrap();
+    let rename = EditRequest { renames: vec![("twice".into(), "double".into())], author: "agent:a".into(), intent: "rename".into(), ..Default::default() };
+    cb.edit("feature", &rename).await.unwrap();
+    // Meanwhile main says something else of it, which goes along.
+    edit(&mut cb, "/// Two times `n`.\npub fn twice(n: Int): Int { n * 2 }").await;
+    merge(&mut cb, "feature", "main").await;
+    assert_eq!(doc_text(&mut cb, "main", "double").await.as_deref(), Some("Two times `n`."));
+    assert_eq!(public(&mut cb, "main").await, ["double"]);
+    assert!(!cb.doc_map("main").await.unwrap().names.contains_key("twice"));
+}
+
+#[tokio::test]
+async fn docs_of_code_that_only_follows_another_change_still_fit() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "fn one(): Int { 1 }\n\nfn two(): Int { one() + one() }").await;
+    cb.fork("main", "feature").await.unwrap();
+    on(&mut cb, "feature", "/// Two.\nfn two(): Int { one() + one() }").await;
+    // On main `two` is another version by now, which reads the same.
+    edit(&mut cb, "fn one(): Int { 2 - 1 }").await;
+    assert_eq!(merge(&mut cb, "feature", "main").await.docs, ["two"]);
+    assert_eq!(stale(&mut cb, "main").await, [""; 0]);
+    // Of code that main wrote anew the doc is for the version before.
+    on(&mut cb, "feature", "/// The number two.\nfn two(): Int { one() + one() }").await;
+    edit(&mut cb, "/// Two.\nfn two(): Int { 2 }").await;
+    merge(&mut cb, "feature", "main").await;
+    assert_eq!(doc_text(&mut cb, "main", "two").await.as_deref(), Some("The number two."));
+    assert_eq!(stale(&mut cb, "main").await, ["two"]);
+}
+
+#[tokio::test]
+async fn two_branches_of_main_merge_with_each_other() {
+    let mut cb = fresh().await;
+    edit(&mut cb, SRC).await;
+    cb.fork("main", "a").await.unwrap();
+    cb.fork("main", "b").await.unwrap();
+    on(&mut cb, "a", "/// Two times `n`.\nfn twice(n: Int): Int { n * 2 }").await;
+    on(&mut cb, "b", "/// A flat shape.\ntype Shape = | Circle(Int) | Square(Int)").await;
+    assert_eq!(merge(&mut cb, "a", "b").await.docs, ["twice"]);
+    assert_eq!(doc_text(&mut cb, "b", "Shape").await.as_deref(), Some("A flat shape."));
+    assert_eq!(merge(&mut cb, "b", "main").await.docs, ["Shape", "twice"]);
+}
+
+#[tokio::test]
+async fn a_branch_that_was_made_first_takes_mains_newer_docs_from_another_one() {
+    let mut cb = fresh().await;
+    edit(&mut cb, SRC).await;
+    cb.fork("main", "first").await.unwrap();
+    edit(&mut cb, &format!("/// The half of `n`.\npub {HALF}\n\n/// Thirds.\nfn third(n: Int): Int {{ n / 3 }}")).await;
+    cb.fork("main", "second").await.unwrap();
+    assert_eq!(merge(&mut cb, "second", "first").await.docs, ["half", "third", "pub half"]);
+    // The other way round there is nothing that the second one doesn't have.
+    assert_eq!(merge(&mut cb, "first", "second").await.docs, [""; 0]);
+}
+
+#[tokio::test]
+async fn what_a_branch_has_from_another_one_gives_way_to_a_newer_word() {
+    let mut cb = fresh().await;
+    edit(&mut cb, SRC).await;
+    cb.fork("main", "one").await.unwrap();
+    on(&mut cb, "one", "/// Two times `n`.\nfn twice(n: Int): Int { n * 2 }").await;
+    // The next step is on its way before the first one is merged, and that one is reviewed.
+    cb.fork("one", "two").await.unwrap();
+    on(&mut cb, "two", &format!("/// The half of `n`.\n{HALF}")).await;
+    on(&mut cb, "one", "/// `n` and `n` again.\nfn twice(n: Int): Int { n * 2 }").await;
+    merge(&mut cb, "one", "main").await;
+    assert_eq!(merge(&mut cb, "two", "main").await.docs, ["half"]);
+    assert_eq!(doc_text(&mut cb, "main", "twice").await.as_deref(), Some("`n` and `n` again."));
+}
+
+#[tokio::test]
+async fn a_branch_of_one_without_docs_brings_its_own() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "fn twice(n: Int): Int { n * 2 }").await;
+    assert!(cb.docs_ptr("main").await.unwrap().is_none());
+    cb.fork("main", "feature").await.unwrap();
+    on(&mut cb, "feature", "/// Two times `n`.\npub fn twice(n: Int): Int { n * 2 }").await;
+    assert_eq!(merge(&mut cb, "feature", "main").await.docs, ["twice", "pub twice"]);
+    assert_eq!(public(&mut cb, "main").await, ["twice"]);
+}
+
+#[tokio::test]
+async fn a_branch_of_an_older_shadow_brings_docs_with_its_code_and_what_is_missing() {
+    let mut cb = fresh().await;
+    edit(&mut cb, SRC).await;
+    cb.fork("main", "feature").await.unwrap();
+    on(&mut cb, "feature", "/// Doubles `n`.\nfn twice(n: Int): Int { n + n }\n\n/// Thirds.\npub fn third(n: Int): Int { n / 3 }").await;
+    on(&mut cb, "feature", &format!("/// The half.\npub {HALF}")).await;
+    // An older one doesn't note what the branch began with.
+    let (ptr, etag) = cb.docs_ptr("feature").await.unwrap().unwrap();
+    let old = serde_json::json!({ "v": 1, "map": ptr.map, "seq": ptr.seq });
+    cb.store.put_if_match("refs/docs/feature", &old.to_string(), Some(&etag)).await.unwrap().unwrap();
+    edit(&mut cb, "/// A flat shape.\ntype Shape = | Circle(Int) | Square(Int)").await;
+
+    merge(&mut cb, "feature", "main").await;
+    assert_eq!(doc_text(&mut cb, "main", "twice").await.as_deref(), Some("Doubles `n`."));
+    assert_eq!(doc_text(&mut cb, "main", "third").await.as_deref(), Some("Thirds."));
+    assert_eq!(doc_text(&mut cb, "main", "half").await.as_deref(), Some("The half."));
+    // What main says of code that the branch didn't touch stays, and so does who may use it.
+    assert_eq!(doc_text(&mut cb, "main", "Shape").await.as_deref(), Some("A flat shape."));
+    assert_eq!(public(&mut cb, "main").await, ["third"]);
+    // The merge notes it, so the next one knows.
+    on(&mut cb, "feature", &format!("///\n{HALF}")).await;
+    assert_eq!(merge(&mut cb, "feature", "main").await.docs, ["half"]);
+}
+
 #[tokio::test]
 async fn a_doc_with_nothing_below_it_is_an_error() {
     let mut cb = fresh().await;

@@ -12,13 +12,14 @@
 //! The store notes here what became of one: that it was carried out, or what something else that
 //! came first made of it.
 
+use crate::compare::{is_page, page, page_text};
 use crate::records::{EnvRecord, PendingRequest, record_hash_is};
 use crate::trust::{SignedEntry, trust_seq_key};
 use crate::{Result, err, store_err};
 use futures::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use shadow_codebase::{Codebase, NsMap};
+use shadow_codebase::{Codebase, DocMap, NsMap};
 use shadow_core::error::{DiagParts, ShadowError};
 use shadow_core::nested;
 use shadow_store::{ObjectStore, PARALLEL_READS};
@@ -476,15 +477,34 @@ async fn json_at<T: serde::de::DeserializeOwned>(store: &dyn ObjectStore, key: &
     nested::from_str(&o.body).map(Some).map_err(|e| err("integrity", format!("{key} is not readable: {e}")))
 }
 
-/// The code before and after what it would bring: what a comment on a definition is about.
-pub async fn versions(cb: &mut Codebase, about: &About) -> Result<(NsMap, NsMap)> {
+/// The code before or after what something would bring, with its docs where a review shows them:
+/// what a comment is about.
+#[derive(Debug, Clone, Default)]
+pub struct Reviewed {
+    pub ns: NsMap,
+    pub docs: Option<DocMap>,
+}
+
+impl From<NsMap> for Reviewed {
+    fn from(ns: NsMap) -> Reviewed {
+        Reviewed { ns, docs: None }
+    }
+}
+
+impl Reviewed {
+    /// The hash of a definition, a page or a guide.
+    pub fn get(&self, name: &str) -> Option<&String> {
+        if is_page(name) { page(self.docs.as_ref()?, name) } else { self.ns.get(name) }
+    }
+}
+
+/// Before and after what it would bring.
+pub async fn versions(cb: &mut Codebase, about: &About) -> Result<[Reviewed; 2]> {
     let missing = || err("missing", format!("there is no {}", about.said()));
     match about {
         About::Request(n) => {
             let (r, _) = crate::requests::get(cb.store.as_ref(), *n).await?.ok_or_else(missing)?;
-            let heads = r.revisions.last().map(|l| l.heads.clone()).unwrap_or_default();
-            let p = cb.preview(&r.target, &heads).await?;
-            Ok((p.before, p.ns))
+            crate::requests::versions(cb, &r).await
         }
         About::Promotion { env, id } => {
             let r: PendingRequest = json_at(cb.store.as_ref(), &format!("pending/{env}/{id}")).await?.ok_or_else(missing)?;
@@ -496,15 +516,19 @@ pub async fn versions(cb: &mut Codebase, about: &About) -> Result<(NsMap, NsMap)
                 Some(ns) => cb.get_ns(ns).await?,
                 None => before.clone(),
             };
-            Ok((before, after))
+            Ok([before.into(), after.into()])
         }
         About::Trust(_) => Err(err("usage", "a trust change has no definitions to comment on")),
     }
 }
 
-/// What line `k` of a definition says, counted from 1.
-pub async fn line_of(cb: &mut Codebase, ns: &NsMap, name: &str, k: u32) -> Result<String> {
-    let source = cb.view(ns, name).await?;
+/// What line `k` of a definition says as its review shows it, counted from 1.
+pub async fn line_of(cb: &mut Codebase, of: &Reviewed, name: &str, k: u32) -> Result<String> {
+    let source = match (&of.docs, of.get(name)) {
+        (Some(_), Some(hash)) if is_page(name) => page_text(cb, &of.ns, name, hash).await?,
+        (Some(docs), _) => cb.view_with_docs(&of.ns, docs, name).await?,
+        (None, _) => cb.view(&of.ns, name).await?,
+    };
     let line = (k as usize).checked_sub(1).and_then(|i| source.lines().nth(i));
     let line = line.ok_or_else(|| err("missing", format!("{name} has {} lines", source.lines().count())))?;
     Ok(line.trim_end().chars().take(MAX_QUOTE).collect())
@@ -514,9 +538,9 @@ pub async fn line_of(cb: &mut Codebase, ns: &NsMap, name: &str, k: u32) -> Resul
 /// earlier revision names a version that isn't here any more: that comment stays without.
 pub async fn quoted(cb: &mut Codebase, about: &About, c: Comment) -> Result<Comment> {
     let (Some(k), Some(name), Some(hash), None) = (c.line, &c.name, &c.hash, &c.quote) else { return Ok(c) };
-    let (before, after) = versions(cb, about).await?;
-    let Some(ns) = [&after, &before].into_iter().find(|ns| ns.get(name) == Some(hash)) else { return Ok(c) };
-    let quote = line_of(cb, ns, name, k).await?;
+    let [before, after] = versions(cb, about).await?;
+    let Some(of) = [&after, &before].into_iter().find(|v| v.get(name) == Some(hash)) else { return Ok(c) };
+    let quote = line_of(cb, of, name, k).await?;
     Ok(Comment { quote: Some(quote), ..c })
 }
 

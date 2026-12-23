@@ -436,7 +436,7 @@ impl GuardedStore {
     /// A new merge request, each new revision of one and a comment carry the person the Hub says
     /// wrote them, whatever the client put there. What is there keeps the person it has: `check`
     /// refuses an update that changes who opened a request, and its revisions get theirs back here,
-    /// as an older client leaves them out.
+    /// and the docs they offer, as an older client leaves them out.
     fn stamped(&self, key: &str, body: String, r#as: Option<&str>, cur: Option<&StoredObject>) -> R<String> {
         let request = requests::number_of_key(key).is_some();
         if !request && (cur.is_some() || comments::place(key).is_none()) {
@@ -460,7 +460,12 @@ impl GuardedStore {
         let there = old["revisions"].as_array().map_or(&[][..], Vec::as_slice);
         for (i, r) in v["revisions"].as_array_mut().into_iter().flatten().enumerate() {
             match there.get(i) {
-                Some(old) => set(r, old.get("responsible")),
+                Some(old) => {
+                    set(r, old.get("responsible"));
+                    if let (Value::Object(r), Some(docs)) = (r, old.get("docs")) {
+                        r.entry("docs").or_insert_with(|| docs.clone());
+                    }
+                }
                 None if who.is_some() => set(r, who.as_ref()),
                 None => {}
             }
@@ -1186,10 +1191,11 @@ fn check_request(key: &str, value: &Value, cur: Option<&StoredObject>, create_on
         && r.source == old.source
         && r.target == old.target
         && r.created == old.created;
-    // An older client leaves the patch out when it writes a record back, and who answers for the
-    // revision, which `stamped` puts back.
+    // An older client leaves the patch out when it writes a record back, and the docs and who
+    // answers for the revision, which `stamped` puts back.
     let kept = |r: &Revision, old: &Revision| {
-        let r = Revision { responsible: old.responsible.clone(), ..r.clone() };
+        let docs = r.docs.clone().or_else(|| old.docs.clone());
+        let r = Revision { responsible: old.responsible.clone(), docs, ..r.clone() };
         r == *old || r == Revision { patch: None, ..old.clone() }
     };
     if !same || r.revisions.len() < old.revisions.len() || !r.revisions.iter().zip(&old.revisions).all(|(r, old)| kept(r, old)) {
