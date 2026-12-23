@@ -668,6 +668,7 @@ impl Parser {
                 params: None,
                 record: None,
                 variants: None,
+                variants_at: vec![],
                 opaque: None,
                 origin: Some(u.v),
                 asset: None,
@@ -691,6 +692,7 @@ impl Parser {
                 params: None,
                 record: None,
                 variants: None,
+                variants_at: vec![],
                 opaque: None,
                 origin: None,
                 asset: Some(u.v),
@@ -718,6 +720,7 @@ impl Parser {
                 params: None,
                 record: None,
                 variants: None,
+                variants_at: vec![],
                 opaque: None,
                 origin: None,
                 asset: None,
@@ -774,6 +777,7 @@ impl Parser {
                     params,
                     record: Some(fields),
                     variants: None,
+                    variants_at: vec![],
                     opaque,
                     origin: None,
                     asset: None,
@@ -782,12 +786,13 @@ impl Parser {
                     pos: t.pos,
                 });
             }
-            let mut variants = Vec::new();
+            let (mut variants, mut variants_at) = (Vec::new(), Vec::new());
             if self.is_sym("|") {
                 self.next();
             }
             loop {
                 let at = self.i;
+                variants_at.push(self.p().pos);
                 let c = self.ident("a constructor name")?;
                 self.members.push((at, c.clone()));
                 let mut args = Vec::new();
@@ -814,6 +819,7 @@ impl Parser {
                 params,
                 record: None,
                 variants: Some(variants),
+                variants_at,
                 opaque,
                 origin: None,
                 asset: None,

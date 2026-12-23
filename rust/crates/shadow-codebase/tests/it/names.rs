@@ -402,13 +402,15 @@ async fn code_reads_back_beside_names_that_the_language_has_too() {
     let mut cb = fresh().await;
     let src = "fn check(t: Text): Int / {Fail<Text>} { if t == \"\" { Fail.fail(t) } else { List.length(Text.split(t, \" \")) } }
 fn run(t: Text): Result<Int, Text> { handle check(t) with Fail { fail(e) => Err(e), return(v) => Ok(v) } }
-fn half(n: Int): Option<Int> { if n % 2 == 0 { Some(n / 2) } else { None } }";
+fn half(n: Int): Option<Int> { if n % 2 == 0 { Some(n / 2) } else { None } }
+fn turn(a: Int, b: Int): Ordering { match Order.compare(a, b) { Less => Greater, Greater => Less, same => same } }";
     edit(&mut cb, src).await;
-    for name in ["check", "run", "half"] {
+    for name in ["check", "run", "half", "turn"] {
         assert!(!reads_back(&mut cb, name).await.contains("builtin."));
     }
     // Later the program has its own.
-    let own = "type Result = Ok(Int) | Failed
+    let own = "type Result = Fine(Int) | Failed
+type Size = Less | More
 effect Fail { fn fail(x: Int): Unit }
 fn Text.split(t: Text, n: Int): Text { t }
 fn Err(n: Int): Int { n }
@@ -418,7 +420,9 @@ fn Some(n: Int): Int { n }";
     assert!(check.contains("/ {builtin.Fail<Text>}") && check.contains("builtin.Fail.fail(t)") && check.contains("builtin.Text.split(t, \" \")"), "{check}");
     let run = reads_back(&mut cb, "run").await;
     assert!(run.contains("): builtin.Result<Int, Text> {") && run.contains("with builtin.Fail {"), "{run}");
-    assert!(run.contains("=> builtin.Result.Err(e)") && run.contains("=> builtin.Result.Ok(v)"), "{run}");
+    assert!(run.contains("=> builtin.Result.Err(e)") && run.contains("=> Ok(v)"), "{run}");
+    let turn = reads_back(&mut cb, "turn").await;
+    assert!(turn.contains("Less => Greater,") && turn.contains("Greater => Ordering.Less,"), "{turn}");
     assert!(reads_back(&mut cb, "half").await.contains("builtin.Some(n / 2)"));
 }
 

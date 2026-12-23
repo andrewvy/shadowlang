@@ -24,7 +24,7 @@ use shadow_lang::fits::{Misfit, misfit, misfit_in};
 use shadow_lang::kept::{Kept, SECRET, unkept};
 use shadow_lang::lint::{Finding, LintConfig, apply_levels, lint_type};
 use shadow_lang::print::print_type;
-use shadow_lang::resolve::{ResolvedTable, impl_for, resolve_table_decl, resolve_term_decl, resolve_type_decl};
+use shadow_lang::resolve::{ResolvedTable, check_constructors, impl_for, resolve_table_decl, resolve_term_decl, resolve_type_decl};
 use shadow_lang::surface::{Decl, DocTarget, Import, SType};
 use shadow_lang::typecheck::{TResult, check_term, has_to_agree};
 use shadow_lang::{parse_program, parse_program_imports};
@@ -1249,9 +1249,17 @@ impl Codebase {
                 self.put_def(&h, StoredDef::One { v: 1, def });
                 batch_types.insert(d.name().to_string(), h);
             }
-            // 2. Types that mention a type whose name holds another one now are hashed again too, where
-            // they fit it. What isn't loaded is taken to fit, so all types are.
+            // What isn't loaded is taken to fit, or to be new, so all types are.
             self.load_shallow(ns.values().filter(|h| self.is_type_hash(h)).cloned().collect::<Vec<_>>()).await?;
+            // Text of a version that is saved can have what an older build let through.
+            for d in type_decls.iter().filter(|_| !req.saved_before) {
+                let was = refs.before().ns.get(d.name()).and_then(|h| self.try_def(h));
+                let was = was.as_deref().and_then(|d| if let Def::Type(t) = d { Some(&**t) } else { None });
+                let any = Lookups::default();
+                check_constructors(d, was, &self.name_ctx(&ns, &none_terms, &batch_types, &made_tables, &imports, &any))?;
+            }
+            // 2. Types that mention a type whose name holds another one now are hashed again too, where
+            // they fit it.
             let own_types: Vec<String> =
                 ns.iter().filter(|(n, h)| self.is_type_hash(h) && !batch_types.contains_key(*n) && !self.is_pinned(&ns, n)).map(|(n, _)| n.clone()).collect();
             let mut retype = Retype { ns: &ns, refs: &refs, written: &written, moved: batch_types.clone(), open: vec![], done: HashSet::new(), stuck: vec![] };

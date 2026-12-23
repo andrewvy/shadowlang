@@ -304,7 +304,7 @@ impl Place<'_> {
             let declared = open >= 3 && self.t(open).is_sym("{") && self.t(open - 1).is_sym("=") && self.t(open - 3).is_ident("type");
             return declared.then(|| self.braces_for_bars(open, ""))?;
         }
-        if self.name(-1) == "alias" && self.name(-2) == "type" || of(-1) && (t.is_ident("fn") || opens(t)) || of(-2) && t.is_sym("<") {
+        if self.name(-1) == "alias" && self.name(-2) == "type" || of(-1) && (t.is_ident("fn") || opens(t)) || of(-2) && (t.is_sym("<") || t.is_sym(".")) {
             let name = if self.name(-1) == "alias" { self.name(0) } else { self.name(if of(-1) { -2 } else { -3 }) };
             let help = vec![
                 Help::msg("write the type itself where it is used"),

@@ -391,6 +391,9 @@ pub enum Decl {
         record: Option<Vec<(String, SType)>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         variants: Option<Vec<(String, Vec<SType>)>>,
+        /// Where each of them is written.
+        #[serde(skip)]
+        variants_at: Vec<Pos>,
         /// `opaque type T = ... for a, b`: the definitions that may see inside.
         #[serde(skip_serializing_if = "Option::is_none")]
         opaque: Option<Vec<String>>,

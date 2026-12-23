@@ -325,7 +325,7 @@ fn lower_camel(s: &str) -> String {
     out
 }
 
-fn upper_camel(s: &str) -> String {
+pub(crate) fn upper_camel(s: &str) -> String {
     case_first(&lower_camel(s), true)
 }
 
