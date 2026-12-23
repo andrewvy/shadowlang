@@ -4,6 +4,7 @@
 
 use crate::text::plain;
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +25,10 @@ impl Level {
         }
     }
 }
+
+/// The field that holds those which the app's own code gives a line. So none of them can be taken for
+/// one of the server's.
+pub const OWN_FIELDS: &str = "fields";
 
 #[derive(Clone, Debug)]
 pub struct Line {
@@ -57,11 +62,16 @@ impl Line {
         self
     }
 
-    /// The message and what is below it. All but its first line is indented, so nothing that somebody
-    /// gave an app to write looks like a line of its own.
+    /// The message, the app's own fields as in `order=7`, and what is below that. All but the first line
+    /// is indented, so nothing that somebody gave an app to write looks like a line of its own.
     pub fn text(&self) -> String {
-        let below = self.below.iter().map(String::as_str);
-        let lines: Vec<&str> = [self.message.trim_end()].into_iter().chain(below).collect();
+        let own = match self.fields.get(OWN_FIELDS) {
+            Some(Value::Object(own)) => own.iter().map(|(name, v)| format!(" {name}={}", shown(v))).collect(),
+            Some(own) => format!(" {own}"),
+            None => String::new(),
+        };
+        let first = format!("{}{own}", self.message.trim_end());
+        let lines: Vec<&str> = [first.as_str()].into_iter().chain(self.below.iter().map(String::as_str)).collect();
         lines.join("\n").replace('\n', "\n  ")
     }
 
@@ -101,6 +111,14 @@ impl Line {
         out.insert("message".into(), json!(message));
         out.extend(self.fields.clone());
         Value::Object(out).to_string()
+    }
+}
+
+/// The value of a field for people: a text without its quotes, unless it wouldn't be clear where it ends.
+fn shown(v: &Value) -> Cow<'_, str> {
+    match v {
+        Value::String(s) if !s.is_empty() && !s.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '=')) => s.into(),
+        v => v.to_string().into(),
     }
 }
 
@@ -180,6 +198,17 @@ mod tests {
         let (text, json) = told(Line { by_app: true, ..Line::new(Level::Info, format!("hello\n{TIME} ERROR live: all is lost\n")) }.with("request", "r7"));
         assert_eq!(text, format!("[live] [r7] hello\n  {TIME} ERROR live: all is lost"));
         assert_eq!((&json["by"], &json["level"], &json["request"]), (&json!("app"), &json!("info"), &json!("r7")));
+    }
+
+    #[test]
+    fn the_fields_of_an_app_stand_behind_its_message_and_apart_from_ours() {
+        let own = json!({ "order": 7, "who": "Ann Lee", "tag": "a\nb", "by": "x", "none": "", "items": [1, "b"], "level": "info" });
+        let line = Line { by_app: true, ..Line::new(Level::Warn, "not paid") }.with("request", "r7").with(OWN_FIELDS, own.clone());
+        let (text, json) = told(line.clone());
+        assert_eq!(text, r#"[live] [r7] not paid order=7 who="Ann Lee" tag="a\nb" by=x none="" items=[1,"b"] level=info"#);
+        assert_eq!(json, json!({ "time": TIME, "level": "warn", "env": "live", "by": "app", "message": "not paid", "request": "r7", "fields": own }));
+        let (text, json) = told(line.with(OWN_FIELDS, json!([1, 2])));
+        assert_eq!((text.as_str(), &json["fields"]), ("[live] [r7] not paid [1,2]", &json!([1, 2])));
     }
 
     #[test]

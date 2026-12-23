@@ -1,6 +1,7 @@
 //! What `shadow dev` says, in the terminal and in the open pages.
 
 use crate::hublink::{count, list};
+use crate::logs;
 use crate::workspace::Error;
 use serde_json::Value;
 use shadow_core::log::{Level, Line};
@@ -145,7 +146,7 @@ pub fn logged(look: &Look, line: &Line) -> Option<String> {
     let progress = line.level == Level::Info || line.message.starts_with(NOT_NEWEST);
     match &line.failed {
         Some(what) => Some(format!("{} {what}  {}", look.red("✗"), line.text())),
-        None if line.by_app => Some(Line { about: None, ..line.clone() }.said()),
+        None if line.by_app => Some(logs::by_app(look, line)),
         None => (!progress).then(|| line.text()),
     }
 }
@@ -201,7 +202,8 @@ mod tests {
         let said = |line: Line| logged(&Look::default(), &line);
         let app = Line { by_app: true, ..line(Level::Info, "table todos: as the app says it") };
         assert_eq!(said(app.clone()).as_deref(), Some("table todos: as the app says it"));
-        assert_eq!(said(app.with("request", "r7")).as_deref(), Some("[r7] table todos: as the app says it"));
+        assert_eq!(said(app.clone().with("request", "r7")).as_deref(), Some("[r7] table todos: as the app says it"));
+        assert_eq!(said(Line { level: Level::Warn, ..app }).as_deref(), Some("WARN  table todos: as the app says it"));
         let mut failed = Line::failed("GET /x", "1f2e", "Db: no such key").with("def", "#0a1b");
         failed.below = vec!["in `x`, line 2".into()];
         assert_eq!(said(failed).as_deref(), Some("✗ GET /x  Db: no such key\n  in `x`, line 2"));

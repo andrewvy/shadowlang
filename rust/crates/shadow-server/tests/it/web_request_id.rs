@@ -30,11 +30,48 @@ fn app(): Router {
 }
 "#;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_answer_and_every_line_about_a_request_have_its_id() {
+/// A log, and what has been written to it so far.
+fn heard() -> (Log, Arc<Mutex<Vec<Value>>>) {
     let heard = Arc::new(Mutex::new(vec![]));
     let to = heard.clone();
-    let log = Log::new(move |line| to.lock().unwrap().push(serde_json::from_str::<Value>(&line.json("now")).unwrap()));
+    (Log::new(move |line| to.lock().unwrap().push(serde_json::from_str::<Value>(&line.json("now")).unwrap())), heard)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_app_gives_a_line_its_level_and_fields() {
+    let app = r#"
+type Paid = { order: Int, by: Text }
+fn told(): Unit / {Log} { Log.info("one"); Log.infoWith("two", Json.from([1])) }
+fn home(): Response / {Log} {
+  Log.warn("no answer yet");
+  Log.errorWith("not paid", Json.from(Paid { order: 7, by: "Ann" }));
+  handle told() with Log { info(t) => { Log.warnWith(t, Json.object(["kept"], [Json.from(true)])); resume(()) } };
+  Log.error("done");
+  Response.ok("")
+}"#;
+    let (log, heard) = heard();
+    let (srv, _dir) = web::serve_app_heard(Arc::new(MemoryStore::new()), app, &[("GET /", "home")], &["Log"], web::local(), log).await;
+    assert_eq!(reqwest::get(format!("http://{}/", srv.addr)).await.unwrap().status(), 200);
+    let said: Vec<Value> = heard.lock().unwrap().iter().filter(|l| l["by"] == "app").cloned().collect();
+    let line = |level: &str, message: &str| json!({ "time": "now", "level": level, "env": "prod", "by": "app", "message": message });
+    let with = |mut line: Value, fields: Value| {
+        line["fields"] = fields;
+        line
+    };
+    let want = [
+        line("warn", "no answer yet"),
+        with(line("error", "not paid"), json!({ "by": "Ann", "order": 7 })),
+        with(line("warn", "one"), json!({ "kept": true })),
+        with(line("info", "two"), json!([1])),
+        line("error", "done"),
+    ];
+    assert_eq!(said, want);
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_answer_and_every_line_about_a_request_have_its_id() {
+    let (log, heard) = heard();
     let (srv, _dir) = web::serve_app_heard(Arc::new(MemoryStore::new()), APP, &[("ROUTER", "app")], &["Log"], web::local(), log).await;
     let failed = |what: &str| Some(format!("{what} failed: division by zero"));
     let ended = [

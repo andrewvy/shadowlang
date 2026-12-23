@@ -214,7 +214,7 @@ pub struct Deadline {
 }
 /// Effect operations that change nothing outside the run (reads, the clock, randomness, a log
 /// line): a request that performed only these can be retried or restarted safely.
-pub const READ_OPS: [&str; 15] = [
+pub const READ_OPS: [&str; 20] = [
     "Table.get",
     "Table.getMany",
     "Table.keys",
@@ -230,6 +230,11 @@ pub const READ_OPS: [&str; 15] = [
     "Config.get",
     "RateLimit.take",
     "Log.info",
+    "Log.warn",
+    "Log.error",
+    "Log.infoWith",
+    "Log.warnWith",
+    "Log.errorWith",
 ];
 
 /// How evaluation stops early: an error, or control flow of handlers and `?`.
@@ -1740,10 +1745,11 @@ impl Runtime {
                     _ => Ok(Value::Unit),
                 }
             }
-            "Log.info" => {
-                // The handler gets the message and which request it is of.
+            _ if op.starts_with("Log.") => {
+                // The handler gets the message, its fields if it has any, and which request it is of.
                 let request = self.request.borrow().as_ref().map(Value::text).unwrap_or_default();
-                let result = self.handler.perform(op, &[args.first().cloned().unwrap_or_default(), request])?;
+                let given = |n: usize| args.get(n).cloned().unwrap_or_default();
+                let result = self.handler.perform(op, &[given(0), given(1), request])?;
                 self.record(op, args, result.clone());
                 Ok(result)
             }

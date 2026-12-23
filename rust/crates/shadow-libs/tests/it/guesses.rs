@@ -56,6 +56,8 @@ const NAMES: &[Guess] = &[
     ("Text", "Request.text(req)", "it is called `Request.body` here", "Request.body(req)"),
     ("Int / {Log}", "print(\"no\"); 1", "it is called `Log.info` here", "Log.info(\"no\"); 1"),
     ("Int / {Log}", "console.log(t); 1", "it is called `Log.info` here", "Log.info(t); 1"),
+    ("Int / {Log}", "console.error(t); 1", "it is called `Log.error` here", "Log.error(t); 1"),
+    ("Int / {Log}", "logger.warning(t); 1", "it is called `Log.warn` here", "Log.warn(t); 1"),
     ("Int / {Clock}", "Date.now()", "it is called `Clock.now` here", "Clock.now()"),
     ("Unit / {Db}", "Table.set(users, t, u)", "it is called `Table.put` here", "Table.put(users, t, u)"),
     // Names that std had before.

@@ -62,7 +62,7 @@ fn logAll<a: Encode>(x: a): Unit / {Log} { note(toText(x)) }
 fn encoder<a: Encode>(): fn(a) -> Text { toText }
 fn plain<a: Encode>(): fn(a) -> Text { Json.encode }
 fn writer<a: Encode>(): fn(a) -> Text { fn(x) => Json.encode(x) }
-fn logger<a: Encode>(): fn(a) -> Unit / {Log} { fn(x) => Log.info(Json.encode(x)) }
+fn logger<a: Encode>(): fn(a) -> Unit / {Log} { fn(x) => Log.infoWith("", Json.from(x)) }
 fn given<a: Encode>(): Text / {Give<a>} { Json.encode(Give.give()) }
 fn taking<a: Encode, b, e>(f: fn() -> b / {Take<a>, e}): b / {Log, e} { handle f() with Take<a> { take(x) => { Log.info(Json.encode(x)); resume(()) } } }
 fn long(t: Text): Result<Int, Text> { if Text.length(t) > 100 { Ok(1) } else { Err(t) } }
@@ -353,6 +353,7 @@ fn sent(code: &str) -> String {
 const POST: &str = r#"
 origin crm = "https://crm.example.org"
 fn post(t: Text): Unit / {Net<crm>} { Http.send(crm, Request.post("/") |> Request.withBody(t)); () }
+fn postWith(t: Text, fields: Json): Unit / {Net<crm>} { post(t ++ Json.encode(fields)) }
 "#;
 
 async fn edit(cb: &mut Codebase, src: &str) -> Result<(), String> {
@@ -376,7 +377,7 @@ async fn run(cb: &mut Codebase, names: &[&str]) -> Result<String, String> {
             args = vec![rt.call(h, args).map_err(|e| e.message())?];
         }
         // Others see a log and a request with all that is in it, and of what is stored that it is.
-        let shows = |op: &str| matches!(op, "Log.info" | "Http.send");
+        let shows = |op: &str| matches!(op, "Log.info" | "Log.infoWith" | "Http.send");
         let told: Vec<String> =
             rt.events().iter().map(|e| if shows(&e.op) { e.args.iter().map(|a| to_json(a).to_string()).collect() } else { e.op.to_string() }).collect();
         Ok(format!("{} {}", told.join(" "), to_json(&args[0])))
