@@ -31,6 +31,7 @@ mod reread;
 mod rules;
 mod shelf;
 mod signals;
+mod taken;
 mod type_size;
 mod unnamed;
 mod whole_files;

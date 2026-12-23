@@ -2773,6 +2773,8 @@ When a `use` line makes a name mean both a builtin and something of yours (say `
 
 Everything the language names can be written that way: `builtin.Result`, `builtin.Fail`, `builtin.Some`. Without it, a name is yours if you have defined it. Where only a trait or an effect can stand, a type of yours doesn't count: with a `type Order` of your own, `impl Order<Order>` still says how to order it. Code you already saved is never affected by any of this: it holds hashes, not names. So if you add a `Result` of your own, `shadow view` shows `builtin.Result` in the functions that used the language's, and what it shows can be saved again as it is.
 
+Some names can't be given to anything else, as code would then read as something it isn't (S0206): a trait's methods, an effect's operations and a type's constructors (`Show.show`, `Shape.Circle`), `resume`, the types that always mean the language's, such as `Text` and `List`, and the effects an environment grants, such as `Db`. That goes for edits, renames and merges alike.
+
 An import nothing in the file uses gets an `unused_import` warning. Writing a library's name short without the import gets an error whose help has the full name and the `use` line that would bring it in. In the editor, hover, go to definition and completion all follow the file's `use` lines.
 
 `shadow lib show std` lists every name with its type. What's in it:
