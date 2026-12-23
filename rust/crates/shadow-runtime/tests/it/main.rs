@@ -5,6 +5,7 @@
 mod atomic;
 mod compiled;
 mod durable;
+mod early;
 mod fields;
 mod joins;
 mod labels;

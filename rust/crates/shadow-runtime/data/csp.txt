@@ -1,1 +1,0 @@
-default-src 'self'; script-src 'sha256-7Yxcsh9+5wS1r74RgqjzqQGNIxCI8hJbtsVnt5lQaJA='; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'

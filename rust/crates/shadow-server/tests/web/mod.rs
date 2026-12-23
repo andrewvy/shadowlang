@@ -3,6 +3,7 @@
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
+use shadow_server::handler::Log;
 use shadow_server::{ServeOptions, Server, serve};
 use shadow_store::{MemoryStore, ObjectStore};
 use std::sync::Arc;
@@ -36,6 +37,19 @@ pub async fn serve_app_granting(app: &str, routes: &[(&str, &str)], grants: &[&s
 /// The same, keeping everything in this store.
 #[allow(dead_code)]
 pub async fn serve_app_in(store: Arc<dyn ObjectStore>, app: &str, routes: &[(&str, &str)], grants: &[&str], opts: ServeOptions) -> (Server, tempfile::TempDir) {
+    serve_app_heard(store, app, routes, grants, opts, Arc::new(|_: &str| {})).await
+}
+
+/// The same, with what the server logs.
+#[allow(dead_code)]
+pub async fn serve_app_heard(
+    store: Arc<dyn ObjectStore>,
+    app: &str,
+    routes: &[(&str, &str)],
+    grants: &[&str],
+    opts: ServeOptions,
+    log: Log,
+) -> (Server, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let mut cb = Codebase::new(store.clone());
     cb.init().await.unwrap();
@@ -48,6 +62,6 @@ pub async fn serve_app_in(store: Arc<dyn ObjectStore>, app: &str, routes: &[(&st
     envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
     let server_envs =
         Environments::new(Codebase::new(store.clone()), Keyring::new(dir.path().join("server-keys"), store.clone()).unwrap(), EnvOptions::default());
-    let srv = serve(Codebase::new(store), server_envs, "prod", opts, Arc::new(|_: &str| {})).await.unwrap();
+    let srv = serve(Codebase::new(store), server_envs, "prod", opts, log).await.unwrap();
     (srv, dir)
 }

@@ -182,7 +182,7 @@ fn board.page(u: User, at: Path<InList>): Response / {Db, Clock, Events} {
 - **Handlers** return a `Response`, a `Result<_, HttpError>`, an `Option` (`None` is a 404), `Html`, or any other value (200 with JSON: a record is an object with exactly its fields, `None` is `null`, `Open` is `"Open"`). `Body<T>`, `Query<T>`, `Path<T>` and `FormBody<T>` answer 400 and name the field when a request doesn't fit `T`; the record is in `.value`. Take `req: Request` for anything else.
 - **Effects** come after `/`: every effect a function performs, those of the functions it calls included. An environment has to grant them: `shadow promote` names the ones that are missing, and how to ask for them.
 - **Tables**: `Table.get` finds a row by its key. To find rows by anything else, write a query (`db.from`), which loads only those. `Table.rows` loads the whole table. `db.contains` minds capital letters; for a search that doesn't, filter what the query gives with `Text.containsIgnoreCase`.
-- **Pages**: `Html.page(title, body)` is a whole page that doesn't react. Text in markup is always escaped. Server-sent events: `Response.events(["list.a"])`. WebSockets: `Response.socketWith(topics, onOpen, onMessage)`.
+- **Pages**: `Html.page(title, body)` is a whole page that doesn't react. Text in markup is always escaped. Pictures from other sites show only if the router names the site: `Router.images(router, ["https://images.example.com"])`. Server-sent events: `Response.events(["list.a"])`. WebSockets: `Response.socketWith(topics, onOpen, onMessage)`.
 
 ## Changing a stored type
 

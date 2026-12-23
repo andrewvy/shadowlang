@@ -9,6 +9,7 @@ use crate::items::Items;
 use crate::value::*;
 use base64::Engine;
 use sha2::{Digest, Sha256};
+use shadow_lang::lexer::EARLY_LINKS;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
@@ -125,6 +126,15 @@ pub fn safe_url(u: &str) -> String {
     if scheme_ok(scheme) { u.to_string() } else { "about:invalid#blocked".into() }
 }
 
+/// What `rel` says, without [EARLY_LINKS].
+pub fn safe_rel(rel: &str) -> String {
+    let early = |w: &&str| EARLY_LINKS.contains(&w.to_lowercase().as_str());
+    if !rel.split_ascii_whitespace().any(|w| early(&w)) {
+        return rel.to_string();
+    }
+    rel.split_ascii_whitespace().filter(|w| !early(w)).collect::<Vec<_>>().join(" ")
+}
+
 pub fn escape_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     push_escaped(&mut out, s, false);
@@ -212,6 +222,7 @@ pub fn attr(name: &str, v: Option<Text>) -> R<Value> {
     let n = lower(name);
     let v = match v {
         Some(v) if URL_ATTRS.contains(&&*n) => Value::text(safe_url(&v)),
+        Some(v) if n == "rel" => Value::text(safe_rel(&v)),
         Some(v) => Value::Text(v),
         None => Value::Unit,
     };
@@ -379,11 +390,14 @@ fn page_start(title: &str) -> String {
 
 /// Who may show a page in a frame, until `Layer.securityHeaders` names somebody.
 pub const FRAMED_BY_NONE: &str = "frame-ancestors 'none'";
+/// Where a page's pictures come from: the app itself, and what is written into the page. `Router.images` adds other sites.
+pub(crate) const OWN_IMAGES: &str = "img-src 'self' data:";
 /// Which sites a page tells its address when a link leads there, until that layer says it.
 pub const PAGE_REFERRER: &str = "same-origin";
 
-/// The policy every HTML response carries: no script but the live script (and the page's
-/// speculation rules) and what that one loads (`strict-dynamic`), which is islands' scripts; no plugins, no <base>, no framing, forms post only here. Styles may be inline.
+/// The policy every HTML response carries: no script but the live script (and the page's speculation rules) and what that
+/// one loads (`strict-dynamic`), which is islands' scripts; no plugins, no <base>, no framing, nothing from other sites,
+/// forms post only here. Styles may be inline.
 pub fn csp() -> &'static str {
     static CSP: OnceLock<String> = OnceLock::new();
     CSP.get_or_init(|| {
@@ -392,7 +406,7 @@ pub fn csp() -> &'static str {
             "default-src 'self'".to_string(),
             format!("script-src 'sha256-{}' 'sha256-{}' 'strict-dynamic'", sha(LIVE_JS), sha(PREFETCH_RULES)),
             "style-src 'self' 'unsafe-inline'".into(),
-            "img-src 'self' data: https:".into(),
+            OWN_IMAGES.into(),
             "object-src 'none'".into(),
             "base-uri 'none'".into(),
             FRAMED_BY_NONE.into(),

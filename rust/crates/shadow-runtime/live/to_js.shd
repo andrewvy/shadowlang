@@ -197,7 +197,7 @@ fn textOf(e: Option<Json>): Option<Text> { Option.andThen(e, fn(x: Json) => if k
 fn attribute(name: Option<Json>, value: Json, given: Map<Text, Text>): Json / {Fail<Text>} {
   let own = fn(of: Text, name: Json) => match std.Map.get(given, of) { Some(hash) => callOf(refOf(hash, [], ""), [name, value]), None => Fail.fail("Html.attr does not run in the browser") };
   match textOf(name) {
-    Some(t) => { let n = Text.lower(t); if Text.startsWith(n, "live-") { match rules.island(t) { Some(why) => Fail.fail(why), None => () } } else { () }; if Option.isSome(rules.attr(t)) || rules.links(n) { own("Html.attr", litOf(t)) } else { own("a safe attribute", litOf(n)) } },
+    Some(t) => { let n = Text.lower(t); if Text.startsWith(n, "live-") { match rules.island(t) { Some(why) => Fail.fail(why), None => () } } else { () }; if Option.isSome(rules.attr(t)) || rules.links(n) || n == "rel" { own("Html.attr", litOf(t)) } else { own("a safe attribute", litOf(n)) } },
     None => own("Html.attr", Option.withDefault(name, unknown())),
   }
 }

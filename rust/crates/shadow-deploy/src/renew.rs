@@ -13,7 +13,7 @@
 use crate::Result;
 use crate::comments::{self, About, Verdict};
 use crate::compare::History;
-use crate::env::{Environments, NextView, PromoteOptions, approval_needed_for, config_evidence, known_record, known_request};
+use crate::env::{Environments, NextView, PromoteOptions, approval_needed_for, config_evidence, known_record, known_request, settings_after};
 use crate::records::*;
 use crate::store_err;
 use crate::trust::{BranchRule, EnvRule, SignedEntry, Trust, change_id, known_entry};
@@ -149,6 +149,7 @@ impl Environments {
         let to = next.ns.clone().unwrap_or_default();
         let moved = now.ns != was.ns;
         let mut history = now.history.clone();
+        let mut back = None;
         let evidence = match next.kind.as_str() {
             "configure" => {
                 next.config = match reapply(&was.config, &req.config, &now.config) {
@@ -181,7 +182,8 @@ impl Environments {
                     return over(&format!("{env} runs another version now."));
                 };
                 history.truncate(at);
-                self.rollback_evidence(now, &to, &next.entries).await?
+                back = Some(at);
+                self.rollback_evidence(now, at, &next.entries).await?
             }
             _ => return over("It has to be asked for again."),
         };
@@ -192,7 +194,8 @@ impl Environments {
         let Some((trust, rule)) = trust.as_ref().and_then(|t| Some((t, t.rule(env)?.clone()))) else {
             return over(&format!("{env} asks for no approvals any more."));
         };
-        let view = NextView { ns: next.ns.as_deref(), entries: &next.entries, config: &next.config, history: &history };
+        let settings = settings_after(now, back, &evidence);
+        let view = NextView { ns: next.ns.as_deref(), entries: &next.entries, config: &next.config, history: &history, settings: settings.as_ref() };
         let need = approval_needed_for(&mut self.cb, trust, &rule, now, &view).await?;
         next.id = request_id_of(env, &next.prev, next.ns.as_deref(), &next.entries, &next.config);
         next.evidence = evidence_core_hash(&evidence);
