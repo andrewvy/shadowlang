@@ -20,6 +20,7 @@ pub mod records;
 pub mod renew;
 pub mod requests;
 pub mod review;
+pub mod routes;
 pub mod secrets;
 pub mod sigs;
 pub mod sshsig;

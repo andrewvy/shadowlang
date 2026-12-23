@@ -22,6 +22,7 @@ mod requestcli;
 mod saving;
 mod servers;
 mod standing;
+mod starter;
 mod storecli;
 mod typed;
 mod vault;
@@ -44,6 +45,7 @@ use shadow_deploy::keys::expand_home;
 use shadow_deploy::look::{Look, pad};
 use shadow_deploy::records::{EnvRecord, adoption_of};
 use shadow_deploy::renew;
+use shadow_deploy::routes::Router;
 use shadow_deploy::tables::{self, Done};
 use shadow_deploy::trust::AlgPolicy;
 use shadow_deploy::util::{handle, iso_now};
@@ -55,20 +57,20 @@ use shadow_tools::saved;
 use shadow_tools::workbench::{Diag, SaveOptions, SaveResult, is_workbench, save_workbench, split_doc};
 use std::collections::HashMap;
 use std::io::IsTerminal;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use term::{look, stderr_color, stdout_color};
 use workspace::{
-    DEV_ENV, R, Workspace, err, err_help, human_keys, human_signer, init_workspace, open_data_store, open_workspace, open_workspace_with, remember_trust_root,
-    workspace_root, write_config,
+    DEV_ENV, Init, R, Workspace, err, err_help, human_keys, human_signer, init_workspace, open_data_store, open_workspace, open_workspace_with,
+    remember_trust_root, workspace_root, write_config,
 };
 
 /// What `shadow` says by itself: enough to start with, and where the rest is.
 const START: &str = r#"Shadowlang: a language and runtime for building web applications
 
 Start
-  shadow init                         make a project in this folder
+  shadow init                         make a project in this folder, with a page to start from
   shadow guide [words]                the language's guide, by topic
   shadow doc <name>                   what a function, type or module is for
 
@@ -84,7 +86,6 @@ Write
 
 Serve
   shadow dev [file]                   serve the app from your files, and follow them
-  shadow env set dev --route "GET /hello/:name=hello"    which function answers an address
   shadow promote [env]                put main on an environment (dev, unless you name one)
   shadow serve [env]                  run its server on this machine
   shadow rollback <env>               go back to the version before
@@ -100,8 +101,9 @@ shadow help <command>                 all that a command does
 shadow help all                       every command"#;
 
 const HELP: &str = "Codebase
-  shadow init [--no-dev] [--no-std]         create a workspace in ./.shadow (or $SHADOW_HOME), and an
-              [--no-agents]                 AGENTS.md that tells coding agents how to work in it
+  shadow init [--no-app] [--no-agents]      make a project in this folder. Its code is kept in ./.shadow (or
+              [--no-dev] [--no-std]         $SHADOW_HOME). It starts with a page, app.shd, an AGENTS.md that
+                                            tells coding agents how to work here, an environment dev and std
   shadow dev [<file>..]                     serve the app from its files, all of this folder's or only these, and
                                             bring each change to the open pages. It saves nothing: what it tries
                                             out has a database of its own, in .shadow/dev
@@ -413,6 +415,7 @@ const SWITCHES: &[&str] = &[
     "data-lease",
     "no-router",
     "no-agents",
+    "no-app",
     "dry-run",
     "own-buckets-allow-http",
     "own-buckets-allow-private",
@@ -831,30 +834,21 @@ async fn main_inner(argv: &[String]) -> R<u8> {
         return hubcli::store_command(&a).await;
     }
     if cmd == "init" {
-        let init = init_workspace(None, !a.on("no-dev"), !a.on("no-std")).await?;
-        let mut ws = init.ws;
-        let dev = if init.created_dev { ws.envs.get(DEV_ENV).await?.map(|(r, _)| r) } else { None };
-        let mut lines = vec![format!("initialized {} (branch main, identity {})", ws.root.display(), ws.identity)];
-        if init.pinned_std {
-            lines.push("pinned the standard library as std (std.List.take, std.Map.insert, ...): see `shadow lib show std`".into());
+        let Init { mut ws, new, created_dev } = init_workspace(None, !a.on("no-dev"), !a.on("no-std")).await?;
+        let wrote = starter::write(&ws.root, new && !a.on("no-app"), !a.on("no-agents"))?;
+        let look = look(&ws);
+        let near = std::env::current_dir().is_ok_and(|d| ws.root == d.join(".shadow"));
+        let here = if near { "this folder".into() } else { ws.root.display().to_string() };
+        let mut text = if new { look.done(&format!("Made a project in {here}")) } else { format!("There is a project in {here} already") };
+        if !wrote.is_empty() {
+            text += &format!("\n{}", starter::says(&look, &wrote));
         }
-        if !a.on("no-agents") && add_agents_file(&ws.root)? {
-            lines.push("wrote AGENTS.md, which tells coding agents how to work here (CLAUDE.md points to it)".into());
+        if new {
+            text += &format!("\n\nNext: {}", look.bold("shadow dev"));
         }
-        if let Some(d) = &dev {
-            lines.extend([
-                format!("created environment {DEV_ENV}: serves main, grants {{{}}}, no approvals needed", d.config.grants.join(", ")),
-                String::new(),
-                "next:".into(),
-                "  write app.shd: fn hello(name: Text): Text { \"Hello, ${name}!\" }".into(),
-                "  shadow save app.shd                                   add it to main".into(),
-                format!("  shadow env set {DEV_ENV} --route \"GET /hello/:name=hello\"   let it answer an address"),
-                format!("  shadow promote                                        put main on {DEV_ENV}"),
-                "  shadow serve                                          and open http://localhost:8080/hello/you".into(),
-            ]);
-        }
-        let v = json!({ "root": ws.root.display().to_string(), "branch": "main", "identity": ws.identity, "env": if dev.is_some() { json!(DEV_ENV) } else { Value::Null } });
-        out(json, &lines.join("\n"), v);
+        let env = if created_dev { json!(DEV_ENV) } else { Value::Null };
+        let v = json!({ "root": ws.root.display().to_string(), "branch": "main", "identity": ws.identity, "env": env, "files": wrote });
+        out(json, &text, v);
         remember_trust_root(&mut ws).await;
         return Ok(0);
     }
@@ -994,29 +988,6 @@ fn merge_lint_config(base: Option<&Value>, flags: &[(Level, String)]) -> R<LintC
         }
     }
     Ok(LintConfig { levels: Some(levels), allow: Some(base.allow.unwrap_or_default()) })
-}
-
-/// What a coding agent needs to know to write Shadowlang.
-const AGENTS: &str = include_str!("../data/AGENTS.md");
-
-/// Put AGENTS.md beside a new store, in the project's folder, and a CLAUDE.md that includes it.
-/// Files that are there already stay as they are. Whether it wrote AGENTS.md.
-fn add_agents_file(store: &Path) -> R<bool> {
-    // A store kept somewhere else (SHADOW_HOME) says nothing about where the project is.
-    let Some(project) = store.parent().filter(|_| store.ends_with(".shadow")) else { return Ok(false) };
-    let write = |name: &str, text: &str| {
-        let path = project.join(name);
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path).and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes())) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-            Err(e) => Err(err("io", format!("{}: {e}", path.display()))),
-        }
-    };
-    let wrote = write("AGENTS.md", AGENTS)?;
-    if wrote {
-        write("CLAUDE.md", "@AGENTS.md\n")?;
-    }
-    Ok(wrote)
 }
 
 /// The names of a version: a branch's, an environment's, or one by what it is called.
@@ -1317,10 +1288,8 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             let grant = list("grant").iter().map(|g| g.trim_start_matches('+').to_string()).collect();
             let opts = PromoteOptions { one_way: a.has("one-way"), drop_pending: drop_pending.clone(), grant, held, ..Default::default() };
             if cmd == "check" {
-                let (evidence, ..) = ws.envs.evaluate(&env, &ns_hash, &opts).await?;
-                let evidence = ws.envs.explained(&evidence).await;
-                let way = if json { None } else { ws.envs.way(evidence.from.as_deref(), &evidence.to).await };
-                out(json, &brings::checked(&look, &evidence, way.as_ref()), to_v(&evidence));
+                let (evidence, text) = ws.envs.checks(&look, &env, &ns_hash, &opts).await?;
+                out(json, &text, to_v(&evidence));
                 return Ok(if evidence.blocked.is_empty() { 0 } else { 1 });
             }
             let who = ws.identity.clone();
@@ -1352,8 +1321,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                         }
                     }
                     let data = json!({ "record": to_v(&r.record), "evidence": to_v(&r.evidence), "evidenceHash": r.evidence_hash });
-                    let way = if json || !r.changed() { None } else { ws.envs.way(r.evidence.from.as_deref(), &r.evidence.to).await };
-                    let text = brings::done(&look, &ws.envs.told(&r).await, way.as_ref(), asked) + &notified;
+                    let text = if json { String::new() } else { ws.envs.did(&look, &r, asked).await + &notified };
                     let done = Done { record: &r.record, got: r.changed().then_some(&r.evidence), since: &since };
                     Ok(servers::tell(ws, json, &text, data, done, servers::RUNS).await)
                 }
@@ -2028,6 +1996,13 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
                 own_secrets = secrets_to_set(&name, other, &ws.envs.get(other).await?.map(|(r, _)| r.config.extra).unwrap_or_default());
             }
             let grants = grants.map_or(Ok(has.clone()), |g| granted(&has, &g))?;
+            if routes.is_empty() {
+                let main = ws.envs.cb.ns_hash_of("main").await?;
+                let main = ws.envs.cb.get_ns(&main).await?;
+                if let Router::Is(name) = ws.envs.router_in(&main).await? {
+                    routes.insert(router.to_string(), name);
+                }
+            }
             let r = ws.envs.create(&name, Some(routes), Some(grants), None, &who).await?;
             let strict = ws.envs.rule(&name).await?.is_some();
             let warn = if !strict && regex::Regex::new(r"^prod(uction)?$").expect("a regex").is_match(&name) {
@@ -2244,11 +2219,11 @@ fn env_show(
     lines.push(format!("  grants {{{}}}", r.config.grants.join(", ")));
     for (k, v) in &r.config.routes {
         let shown = match shadow_runtime::schedule::split_key(k) {
-            Some((n, when)) => format!("schedule {n}: {when}"),
-            None if k == shadow_runtime::router::ROUTER => "router".to_string(),
-            None => k.clone(),
+            Some((n, when)) => format!("schedule {n}: {when} -> {v}"),
+            None if k == shadow_runtime::router::ROUTER => format!("takes its routes from {v}"),
+            None => format!("{k} -> {v}"),
         };
-        lines.push(format!("  {shown} -> {v}{}{}", if r.entries.contains_key(k) { "" } else { "  (staged: live at the next promote)" }, through(k)));
+        lines.push(format!("  {shown}{}{}", if r.entries.contains_key(k) { "" } else { "  (staged: live at the next promote)" }, through(k)));
     }
     let from_router = |k: &str| routed.iter().find(|x| x.route == k && r.config.routes.get(shadow_runtime::router::ROUTER) == Some(&x.router));
     let live = r.entries.keys().filter(|k| !r.config.routes.contains_key(*k) && from_router(k).is_some()).count();
@@ -2279,10 +2254,13 @@ fn env_show(
     for (n, s) in shadow_deploy::secrets::refs_of(r) {
         lines.push(format!("  secret {n}  for {}  set by {}", s.allowed.join(", "), look.who(&s.by)));
     }
-    // The one before first, as `shadow rollback` goes back to that.
-    let earlier: Vec<String> = r.history.iter().rev().map(|h| look.version(h)).collect();
+    // The one before first, as `shadow rollback` goes back to that. A version is there again for
+    // each change of its routes.
+    let before = |h: &String| if Some(h) == r.ns.as_ref() { "its earlier routes".into() } else { look.version(h) };
+    let earlier: indexmap::IndexSet<String> = r.history.iter().rev().map(before).collect();
     if !earlier.is_empty() {
-        lines.push(format!("  can go back to {}  {}", look.names(&earlier, 17), look.dim(&format!("(shadow rollback {name})"))));
+        let earlier = look.names(&earlier.into_iter().collect::<Vec<_>>(), 17);
+        lines.push(format!("  can go back to {earlier}  {}", look.dim(&format!("(shadow rollback {name})"))));
     }
     let left: Vec<String> = r.rolled_back.iter().rev().map(|h| look.version(h)).collect();
     if !left.is_empty() {
@@ -2884,11 +2862,10 @@ async fn serve_command(ws: &mut Workspace, a: &Args) -> R<u8> {
             })?
         }
     };
-    if fresh.envs.get(&env).await?.is_none() {
-        return Err(err("missing", format!("no environment {env}")));
-    }
+    let Some((record, _)) = fresh.envs.get(&env).await? else { return Err(err("missing", format!("no environment {env}"))) };
     // Now, and not when it stops: that may be the machine's power.
     remember_trust_root(&mut fresh).await;
+    let unrouted = fresh.envs.unrouted(&term::aside(), &env, record.ns.as_deref(), &record.entries).await;
     // The server gets its own codebase and environments over the same store.
     let cb = shadow_codebase::Codebase::new(fresh.store.clone());
     // Behind a hub (and reading it directly, not through a kept copy), follow its watch stream.
@@ -2963,6 +2940,9 @@ async fn serve_command(ws: &mut Workspace, a: &Args) -> R<u8> {
         server.addr.port(),
         if https { " (HTTP/2, and HTTP/1.1 on the same port)" } else { "" }
     );
+    for line in unrouted {
+        eprintln!("{line}");
+    }
     wait_for_stop().await;
     server.stop().await;
     if let Some((h, _)) = store_host {

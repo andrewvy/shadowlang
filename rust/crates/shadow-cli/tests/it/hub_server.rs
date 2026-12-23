@@ -35,9 +35,8 @@ const CURL: &str = r#"#!/bin/sh
 for u; do :; done
 case "$u" in
   */scripts/install.sh) cat "$INSTALLER" ;;
-  */git/trees/main) printf '"path": "rust",\n"sha": "aaaaaaaaaaaaaaaaaaaaaaaa",\n' ;;
-  */shadow-aaaaaaaaaaaaaaaa/*.sha256) sha256sum release ;;
-  */shadow-aaaaaaaaaaaaaaaa/*.gz) gzip -c release ;;
+  */releases/latest/download/*.sha256) sha256sum release ;;
+  */releases/latest/download/*.gz) gzip -c release ;;
   *) exit 22 ;;
 esac
 "#;

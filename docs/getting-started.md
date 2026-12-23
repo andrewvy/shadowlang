@@ -2,7 +2,7 @@
 
 Shadowlang is a typed, functional language for web applications. Three things set it apart: your code lives in a store of definitions rather than in files, every function says in its type what it does to the outside world, and shipping a version means moving a pointer. Documentation is part of the codebase too: docs are values tied to the hash of the code they describe, so they can't silently go out of date, their examples run as tests, and every form of documentation, from editor hovers to release changelogs, is generated from them.
 
-This guide takes you from "Hello, world!" to a small web API, then rolls it back and watches the safety checks stop a risky change. Each lesson builds on the last one. The output shown comes from real runs, except that your hashes will be different.
+This guide takes you from "Hello, world!" to a small web API, then rolls it back and watches the safety checks stop a risky change. Each lesson builds on the last one. The output shown comes from real runs. Ids and times differ on your computer, and so do versions once your code does.
 
 Plan for about an hour. You should be comfortable with a terminal and have written code in at least one other language.
 
@@ -13,7 +13,7 @@ You can also read it from the terminal, a topic at a time: `shadow guide` lists 
 1. [Set up](#1-set-up)
 2. [Hello, world](#2-hello-world)
    - [What just happened](#what-just-happened)
-   - [Hello, web](#hello-web)
+   - [Serving a version](#serving-a-version)
 3. [Values, functions and lists](#3-values-functions-and-lists)
 4. [Records, variants and pattern matching](#4-records-variants-and-pattern-matching)
 5. [Tests and typed holes](#5-tests-and-typed-holes)
@@ -70,7 +70,7 @@ The example files live in [`examples/tutorial/`](../examples/tutorial).
 
 ## 1. Set up
 
-Install the `shadow` command. Each change to Shadowlang's main branch is built for Linux (x86_64), macOS (Apple Silicon) and Windows (x86_64), and an install script downloads the newest build, checks it against its published SHA-256 and puts it on your PATH:
+Install the `shadow` command. It is released for Linux (x86_64 and ARM64), macOS (Apple Silicon) and Windows (x86_64), and an install script downloads the latest release, checks it against its published SHA-256 and puts it on your PATH:
 
 ```sh
 # macOS / Linux: installs to ~/.local/bin
@@ -82,7 +82,7 @@ curl -fsSL https://raw.githubusercontent.com/andrewvy/shadowlang/main/scripts/in
 irm https://raw.githubusercontent.com/andrewvy/shadowlang/main/scripts/install.ps1 | iex
 ```
 
-If the script prints a line that adds a folder to your PATH, run that line, then open a new terminal and check with `shadow version`. `shadow` alone shows the commands to start with, and `shadow help <command>` says all that one does. Run the install command again to update. The builds are also on the repository's [releases page](https://github.com/andrewvy/shadowlang/releases), one release per build, each with a `.gz` binary and its `.sha256` for every platform, if you'd rather download one yourself. The Linux build needs glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40 or later).
+If the script prints a line that adds a folder to your PATH, run that line, then open a new terminal and check with `shadow version`. `shadow` alone shows the commands to start with, and `shadow help <command>` says all that one does. Run the install command again to update. They are also on the repository's [releases page](https://github.com/andrewvy/shadowlang/releases), each with a `.gz` binary and its `.sha256` for every platform, if you'd rather download one yourself. The Linux builds need glibc 2.28 or newer (Ubuntu 20.04, Debian 10, RHEL 8 or later), so they don't run on Alpine.
 
 **Building from source.** On any other platform, or to run a version you changed, you need a **Rust toolchain** (install it from [rustup.rs](https://rustup.rs); Shadowlang uses the 2024 edition):
 
@@ -92,7 +92,7 @@ cargo install --locked --git https://github.com/andrewvy/shadowlang shadow-cli
 
 That puts `shadow` in `~/.cargo/bin`, which rustup adds to your PATH. In a clone of the repository, `cargo install --path rust/crates/shadow-cli` does the same from your checkout, and the `bin/` folder has wrappers (`bin/shadow`, `bin\shadow.cmd`) that use the release of that exact checkout and only compile when there is none, such as when you've changed the Rust code. [CONTRIBUTING.md](../CONTRIBUTING.md) has the details.
 
-Now create a workspace. A workspace is a `.shadow` folder holding the code store and your signing keys. Set `SHADOW_HOME` to keep it somewhere else.
+Now make a project. It gets a folder of its own:
 
 ```sh
 mkdir my-first-shadow && cd my-first-shadow
@@ -100,16 +100,18 @@ shadow init
 ```
 
 ```
-initialized /home/you/my-first-shadow/.shadow (branch main, identity human:local)
-pinned the standard library as std (std.List.take, std.Map.insert, ...): see `shadow lib show std`
-wrote AGENTS.md, which tells coding agents how to work here (CLAUDE.md points to it)
-created environment dev: serves main, grants {Db, Http, Clock, Random, Log, Events, Jobs, Derive}, no approvals needed
-...
+✓ Made a project in this folder
+  app.shd     a page to start from
+  AGENTS.md   tells coding agents how to work here
+
+Next: shadow dev
 ```
 
-`init` makes the `main` branch, where your code lives, pins the standard library there as `std` (section 13), and makes a `dev` environment for running it locally. `human:local` is the name your changes are recorded under in the history. An *effect* is something code does to the outside world, such as writing to the database (section 6). `dev` allows every effect that can be undone and never waits for anyone's approval. Section 9 covers environments. (Pass `--no-dev` to skip making one.)
+`app.shd` is a small web app, and the next section begins with it. A folder that has `.shd` files already starts with those instead (`--no-app` writes no page anywhere).
 
 `AGENTS.md` is a short introduction to Shadowlang for coding agents such as Claude Code or Codex: an example app, the grammar and the most used functions. Add your project's own rules to it. A folder that has an `AGENTS.md` keeps it, and `--no-agents` writes none.
+
+The project itself is the folder `.shadow` beside them, with your code and your signing keys. Set `SHADOW_HOME` to keep it somewhere else. It starts with a branch, `main`, where your code goes, and with the standard library there as `std` (section 13). It also has an environment called `dev`, for running the app on your own computer. An *effect* is something code does to the outside world, such as writing to the database (section 6). `dev` allows every effect that can be undone, and never waits for anyone's approval. Section 9 covers environments. (Pass `--no-dev` to skip making one.)
 
 > **Windows tip:** in PowerShell, `curl` is an alias for something else. Type `curl.exe` wherever this guide says `curl`.
 
@@ -117,15 +119,39 @@ created environment dev: serves main, grants {Db, Http, Clock, Random, Log, Even
 
 ## 2. Hello, world
 
-Create a file called `hello.shd` with your editor:
+`shadow dev` serves the app in this folder, and follows its files while you write them:
+
+```sh
+shadow dev
+```
+
+```
+http://localhost:8080 · follows app.shd · Ctrl-C to stop
+
+✓ app.shd  4 definitions, 1 test passes
+```
+
+Open http://localhost:8080 in a browser. It says "Hello, world!". This is the whole app, in `app.shd`:
 
 ```shadow
-fn hello(): Text {
-  "Hello, world!"
+fn router(): Router {
+  Router.routes([
+    Route.get("/", home),
+  ])
+}
+
+fn home(): Html {
+  Html.page("Hello", <main>
+    <h1>{greet("world")}</h1>
+  </main>)
 }
 
 fn greet(name: Text): Text {
-  "Hello, " ++ name ++ "!"
+  "Hello, ${name}!"
+}
+
+test greet.works {
+  greet("Ada") == "Hello, Ada!"
 }
 ```
 
@@ -133,22 +159,47 @@ A few things to notice:
 
 - `fn name(params): ReturnType { body }` defines a function. Top-level functions always spell out their types.
 - A block's value is its last expression. There is no `return`.
-- `++` joins text, and lists. `"Hello, ${name}!"` is the same join, written inside the text: `${...}` holds any `Text`, `Int` or `Bool` (or a type with `impl ToText`), and `\${` writes the characters themselves.
-- `"""` starts **raw text**, which ends at the next `"""`. Inside it, `"` and `\` are plain characters and `${` is not special, so JSON and CSS read as written. It may span lines: a line break right after the opening quotes is dropped, and when the closing quotes sit on their own line, their indent comes off every line.
+- `"Hello, ${name}!"` puts a value into text. `${...}` holds any `Text`, `Int` or `Bool` (or a type with `impl ToText`), and `\${` writes the characters themselves. `++` joins text too, and lists: `"Hello, " ++ name ++ "!"` is the same.
+- `router` says which function answers which address, and `home` answers with a page. You write HTML right in the code, and `{...}` puts a value into it. Section 9 has more on both.
+- `test` says what has to be true. The tests run after each change.
 
-Now add the file to the codebase and run it:
+Leave the page open, change `Hello` to `Good morning` in `greet`, and save the file. The page says "Good morning, world!" about half a second later, and the terminal says:
+
+```
+✓ app.shd  ~ greet
+
+✗ its test fails
+  greet.works: `greet("Ada") == "Hello, Ada!"` is false
+    `greet("Ada")` is "Good morning, Ada!"
+```
+
+The test still expects the old greeting. Put the new one there as well, and it passes. When there is a mistake in a file, such as a name that doesn't exist, the terminal and the page say what and where, and the app stays as it was until you put it right.
+
+More about `shadow dev`:
+
+- It follows all `.shd` files in the project's folder, or only those you name (`shadow dev app.shd`).
+- It has a database of its own, in `.shadow/dev`, and keeps the rows from one run to the next. `shadow dev --empty` starts with an empty one.
+- Code may do everything that can be undone. Anything else, such as a request to another website, needs your word once: `shadow dev --grant 'Net<https://api.example.com>'`.
+- Its routes, secrets and settings are those of the `dev` environment. Where `dev` has no routes, the function `router` gives them.
+- Only your computer reaches it. `--host 0.0.0.0` opens it to your network, to try the app on a phone.
+
+Stop it with Ctrl-C. It says that there is something left to do:
+
+```
+app.shd isn't saved yet: shadow save app.shd
+```
+
+So far your project has none of this code. `shadow dev` only tries it out, and `shadow save` adds it to the project. Then any function can be run by its name:
 
 ```sh
-shadow save hello.shd
-shadow run hello
+shadow save app.shd
 shadow run greet Ada
 ```
 
 ```
-✓ main is now snowy-crane 729699
-  + hello, greet
-Hello, world!
-Hello, Ada!
+✓ main is now lucid-yarrow 49fe90
+  + router, home, greet, greet.works
+Good morning, Ada!
 ```
 
 ### What just happened
@@ -162,70 +213,59 @@ shadow ls
 ```
 
 ```
-#c1ec180f44      fn    greet : fn(Text) -> Text
-#a1d4477289      fn    hello : fn() -> Text
+#6dc7db08b5      fn    greet : fn(Text) -> Text
+#0957566388      test  greet.works : fn() -> Bool
+#b34fb98187      fn    home : <msg> fn() -> Html<msg>
+#69848d3167      fn    router : fn() -> Router
+#7484ef95f9      lib   std : shadowlang/std 0.6.0
 ```
 
-The table of all your names and their hashes is a *version* of your app, and it has a hash of its own. `snowy-crane 729699` is a name made from that hash and its first digits, so the same code has the same name on every computer, in the history, on your servers and on a Hub. What you saved is a *change* (a *patch*), which works like a commit: it moved the branch `main` to this version. If you know git, a version is like a tree object, except that the unit is a definition, not a line of text.
+The table of all your names and their hashes is a *version* of your app, and it has a hash of its own. `lucid-yarrow 49fe90` is a name made from that hash and its first digits, so the same code has the same name on every computer, in the history, on your servers and on a Hub. What you saved is a *change* (a *patch*), which works like a commit: it moved the branch `main` to this version. If you know git, a version is like a tree object, except that the unit is a definition, not a line of text.
 
-Your `hello.shd` is now just a scratch file. You could delete it. To see the code again, ask the codebase:
+Your `app.shd` is now just a copy to work with. You could delete it. To see the code again, ask the codebase:
 
 ```sh
 shadow view greet
 ```
 
-Try running `shadow save hello.shd` a second time:
+Try running `shadow save app.shd` a second time:
 
 ```
-main has all of hello.shd already
+main has all of app.shd already
 ```
 
 Same code, same hash, nothing to do. That stays true if you reformat the file, add comments, or rename a parameter (`name` to `who`). None of those change what the code means, so none of them change the hash.
 
-### Hello, web
+### Serving a version
 
-Shadowlang is built for web applications, so the same two functions can answer HTTP requests as they are. There is no server code to write and no framework to set up. Map a URL to each function, then promote and serve:
+`shadow dev` is for you. Other people get a version that you picked, which an environment points at. Point `dev` at what `main` has now, and run its server:
 
 ```sh
-shadow env set dev --route "GET /=hello" --route "GET /hello/:name=greet"
 shadow promote
 shadow serve
 ```
 
-In a second terminal:
+```
+✓ dev is now lucid-yarrow 49fe90
+  + Add router and 2 more
+
+  + GET /
+  1 test passes
+```
+
+http://localhost:8080 has your page again, this time from the project and not from the file. `promote` ran the test, and checked that `home` can answer `GET /`. It took the routes from `router`, as `dev` had none of its own.
+
+An environment can also give a function an address by itself. In a second terminal:
 
 ```sh
-curl localhost:8080/                  # Hello, world!
-curl localhost:8080/hello/Ada         # Hello, Ada!
+shadow env set dev --route "GET /hello/:name=greet"
+shadow promote
+curl localhost:8080/hello/Ada         # Good morning, Ada!
 ```
 
-A route is `"METHOD /path=function"`. Each `:name` in the path becomes an argument, so `/hello/Ada` calls `greet("Ada")`, and a function that returns `Text` answers `200 OK` with plain text. `promote` checked that each function fits its route before `dev` started serving it. `dev` is the environment `shadow init` made for trying things locally (section 9 covers environments).
+A route is `"METHOD /path=function"`. Each `:name` in the path becomes an argument, so `/hello/Ada` calls `greet("Ada")`, and a function that returns `Text` answers `200 OK` with plain text. The server got the new version within a second, without a restart. Stop it with Ctrl-C when you're done.
 
-Change `greet`, run `shadow save hello.shd --promote`, which does both at once, and the running server answers with the new version within a second, without a restart. Stop it with Ctrl-C when you're done. Section 9 builds a small notes API this way, and goes on to status codes, JSON, routers, tables and web pages.
-
-### While you write: `shadow dev`
-
-Saving and promoting every small change gets in the way while you try things out. `shadow dev` serves your app from its files as they are right now:
-
-```sh
-shadow dev
-```
-
-```
-http://localhost:8080 · follows hello.shd · Ctrl-C to stop
-
-✓ hello.shd  2 definitions
-```
-
-Change something in the file, and the app answers with it about half a second later. A web page (section 9) that is open in a browser is loaded again by itself. If there is a mistake, the terminal and the page say what and where, and the app stays as it was until you put it right. Your tests run after each change, and the terminal shows the ones that fail.
-
-None of this is saved. `main`, your environments and everybody else's work stay as they are until you run `shadow save hello.shd`. When you stop `shadow dev`, it says what isn't saved yet.
-
-- It follows all `.shd` files in the project's folder, or only those you name (`shadow dev hello.shd`). The rest of the app comes from `main`, so what somebody else saves there shows up too.
-- Its routes, secrets and settings are those of the `dev` environment. Where `dev` has no routes, a function `router(): Router` in your code gives them (section 9).
-- It has a database of its own, in `.shadow/dev`, and keeps the rows from one run to the next. `shadow dev --empty` starts with an empty one.
-- Code may do everything that can be undone. Anything else, such as a request to another website, needs your word once: `shadow dev --grant 'Net<https://api.example.com>'`.
-- Only your computer reaches it. `--host 0.0.0.0` opens it to your network, to try the app on a phone.
+`shadow save app.shd --promote` saves and promotes at once. Section 9 builds a small notes API this way, and goes on to status codes, JSON, routers, tables and web pages.
 
 ---
 
@@ -304,6 +344,8 @@ There are no loops and no variables that change. Where you'd write a loop, use `
 **An `Int` has 64 bits.** It runs from -9223372036854775808 to 9223372036854775807, and keeps every digit in a table and in JSON. Arithmetic that would leave that range stops with an error instead of wrapping around. A browser's JavaScript rounds the whole numbers above 2^53 in the JSON it reads, so send it longer ids as `Text`.
 
 **Text is Unicode.** A character is what a person sees as one character, so emoji, flags and accented letters are never cut in half: `Text.length("👍🏽") == 1`, `Text.length("🇳🇴🇸🇪") == 2`, and `Text.substring`, `Text.split` and `Text.contains` work in whole characters. Text is also kept in one canonical form (Unicode NFC), so "é" typed as one character or as "e" plus an accent is the same Text, compares equal and gives the same hash. When you need the lower levels, `Text.codePoints(t)` gives the Unicode code points as `Int`s and `std.Text.bytes(t)` the UTF-8 bytes. Escapes in text are `\n`, `\t`, `\r`, `\"`, `\\` and `\u{1F600}` for any code point.
+
+**Raw text** starts with `"""` and ends at the next `"""`. Inside it, `"` and `\` are plain characters and `${` is not special, so JSON and CSS read as written. It may span lines: a line break right after the opening quotes is dropped, and when the closing quotes sit on their own line, their indent comes off every line.
 
 When you pass arguments to `shadow run`, Text parameters take your words as typed. Everything else is read as JSON, which is why the list is quoted: `"[1,2,3]"`.
 
@@ -414,7 +456,7 @@ shadow test
 ```
 
 ```
-✓ main is now ample-hare 032fcc
+✓ main is now bronze-clover 8d918b
   + squareOfThree, fizzbuzzFirstFifteen, openTasksSkipsDone, shout
   ? hole ?loud in shout has type Text
 ✓ fizzbuzzFirstFifteen
@@ -574,7 +616,7 @@ shadow view sumOfSquares
 ```
 
 ```
-✓ main is now shiny-pine eddbd6
+✓ main is now lilting-bamboo 448568
   ~ square → math.square
 fn sumOfSquares(xs: List<Int>): Int {
   List.fold(xs, 0, fn(total: Int, x: Int) => total + math.square(x))
@@ -600,7 +642,7 @@ fn priorityLabel(p: Priority): Text {
 ```
 
 ```
-✓ main is now fair-robin a469e4
+✓ main is now mild-glade d1ab9c
   ~ priorityLabel
     used by showTask, report
 ```
@@ -622,7 +664,7 @@ fn math.square(n: Int, times: Int): Int {
 ```
 
 ```
-✓ main is now bold-moose 08cd1c
+✓ main is now dashing-ridge 9d67b3
   ~ math.square
   ! squareOfThree still uses the old version: `math.square` takes 2 arguments but 1 was given
   ! sumOfSquares still uses the old version: `math.square` takes 2 arguments but 1 was given
@@ -641,17 +683,17 @@ shadow log
 ```
 
 ```
-main  ○  experiment                    you  just now   bold-moose 08cd1c
-      ○  calmer labels                 you  2 min ago  fair-robin a469e4
-      ○  Rename square to math.square  you  4 min ago  shiny-pine eddbd6
-      ○  Add shout                     you  9 min ago  ample-hare 032fcc
+main  ○  experiment                    you  just now   dashing-ridge 9d67b3
+      ○  calmer labels                 you  2 min ago  mild-glade d1ab9c
+      ○  Rename square to math.square  you  4 min ago  lilting-bamboo 448568
+      ○  Add shout                     you  9 min ago  bronze-clover 8d918b
       ...
-dev   ●  Add hello and greet           you  1 h ago    snowy-crane 729699
+dev   ●  Add router and 2 more         you  1 h ago    lucid-yarrow 49fe90
 ```
 
 `dev` still serves what you promoted in section 2, so it is beside that change. Add `--intent "why I did this"` when you save to give a change your own words.
 
-A version goes by its name, or by the digits after it, wherever a command takes a branch: `shadow diff shiny-pine main` says what changed since that one, and `shadow view math.square --on shiny-pine` prints the function as it was. Other useful questions to ask the codebase:
+A version goes by its name, or by the digits after it, wherever a command takes a branch: `shadow diff lilting-bamboo main` says what changed since that one, and `shadow view math.square --on lilting-bamboo` prints the function as it was. Other useful questions to ask the codebase:
 
 ```sh
 shadow callers greet       # who uses greet?
@@ -781,7 +823,7 @@ shadow save tidy.shd
 ```
 
 ```
-✓ main is now dewy-osprey 9f566b
+✓ main is now pearly-spruce dbed58
   ~ describe
 
 warning[unused_variable]: unused parameter `unit`
@@ -855,7 +897,7 @@ Levels live in `.shadow/config.json`, so they apply to everything you run in thi
 
 An **environment** such as `prod` is a pointer to a version, plus three settings: which URL routes call which functions, which effects it grants, and how strict its policy is. Deploying is just moving that pointer, and rolling back is just moving it back.
 
-You already have one: `init` made `dev`. To try your code locally, map a route and promote; `promote`, `check` and `serve` use `dev` when you don't name an environment:
+You already have one: `dev`, which `init` made and section 2 served. Give it a route to one of the notes functions, too. `promote`, `check` and `serve` use `dev` when you don't name an environment:
 
 ```sh
 shadow env set dev --route "GET /notes/:id=notes.get"
@@ -879,7 +921,7 @@ shadow promote prod
 ```
 created prod: grants {Db, Log}, 3 routes
 note: anyone who works on this project can change prod, agents too. To require a person's approval: shadow trust env prod --strict (needs a Hub)
-✓ prod is now coastal-fern 15a42a
+✓ prod is now daring-star 9cee05
   + Add notes.add and 3 more
   + Change describe
   + experiment
@@ -890,7 +932,7 @@ note: anyone who works on this project can change prod, agents too. To require a
   + POST /notes/:id  writes the key-value store; uses Log
   + GET /notes/:id   reads the key-value store
   + GET /notes       reads the key-value store
-  all 4 tests pass
+  all 5 tests pass
 ```
 
 First come the changes that `prod` got, and then what they mean for everyone else: its routes, and what each does with data. `+` is new, `~` is changed, `-` is gone, and `!` asks for your attention.
@@ -938,8 +980,8 @@ curl localhost:8080/notes/2                            # note 2 not found
 `shadow env ls` says what each environment serves and how far that is behind `main`. Only `prod` was promoted, so `dev` still has the version from before the edit:
 
 ```
-dev   coastal-fern 15a42a  main, 1 behind    Add notes.add and 3 more
-prod  tidy-fern fca4b5     main, up to date  clearer missing-note message
+dev   daring-star 9cee05  main, 1 behind    Add notes.add and 3 more
+prod  happy-ridge b5e758  main, up to date  clearer missing-note message
 ```
 
 The server never restarted. It reads the pointer again every second, so it was serving the new version before you finished typing. (A script that promotes and then calls the server at once can pass `--notify http://localhost:8080` to `promote`, which tells the server to look now.) A request that was already running when you promoted finishes on the version it started with, and a request never writes anything from a version older than the one live when it arrived.
@@ -952,7 +994,7 @@ curl localhost:8080/notes/2                            # no note 2
 ```
 
 ```
-✓ prod is back on coastal-fern 15a42a
+✓ prod is back on daring-star 9cee05
   - clearer missing-note message
 ```
 
@@ -1169,7 +1211,7 @@ fn notes.router(): Router {
 }
 ```
 
-The other handlers (`notes.create`, `notes.remove`, `notes.home`, `notes.health`, `notes.missing`) are ordinary functions of the same kind. Save it all as `notes.shd`, then:
+The other handlers (`notes.create`, `notes.remove`, `notes.home`, `notes.health`, `notes.missing`) are ordinary functions of the same kind. An environment that never had a route takes those of the function called `router`, or of the only router the code has, as `dev` did in section 2. For another one, `--router` says which. Save it all as `notes.shd`, then:
 
 ```sh
 shadow save notes.shd --intent "notes router"
@@ -1343,7 +1385,7 @@ type Todo = { title: Text, done: Bool, due: Text }
 The edit goes through, but `promote` stops it:
 
 ```
-✗ tidy-shore fceb21 can't go to dev yet
+✗ gallant-crane ac16ad can't go to dev yet
   ✗ table todos: dev holds rows written as an earlier Todo, and no migration leads from them to the
     new Todo
     help: with `due` as an `Option`, the rows need none; otherwise name the earlier type
@@ -1372,12 +1414,12 @@ table todos: Table<Text, Todo> {
 ```
 
 ```
-✓ dev is now placid-basin 5c06b0
+✓ dev is now joyful-salmon c0ea38
   + bring the todos along
   + Add TodoV1
   + todos have a due date
   ~ POST /todos/:id, GET /todos/:id, GET /todos run changed code
-  all 5 tests pass
+  all 6 tests pass
   table todos: 1 row moved to the new Todo
 ```
 
@@ -1398,7 +1440,7 @@ curl localhost:8080/todos       # [{"done":false,"title":"water plants"},{"done"
 The old `Todo` has no room for `due`, so the rows lose it, but the database doesn't. What a migration drops is kept beside the table. Had one of the two been due on Friday, `rollback` would say so:
 
 ```
-✓ dev is back on nimble-sparrow 586c7c
+✓ dev is back on spry-lynx 75c7b6
   - bring the todos along
   - Add TodoV1
   - todos have a due date
@@ -1621,13 +1663,13 @@ A handler can answer with a web page. You write HTML right in the code, and the 
 
 ```sh
 shadow save 11-html.shd --intent "guestbook"
-shadow env set dev --route "GET /=book.page" --route "GET /entries=book.list" \
+shadow env set dev --route "GET /book=book.page" --route "GET /entries=book.list" \
   --route "POST /entries=book.sign" --route "GET /events=book.events"
 shadow promote
 shadow serve
 ```
 
-Open `http://localhost:8080/` in a browser, sign the book, and the list updates in every open tab.
+Open `http://localhost:8080/book` in a browser, sign the book, and the list updates in every open tab.
 
 **Markup.** Markup starts wherever a value can start, with `<` right before a tag name:
 
@@ -1934,12 +1976,12 @@ shadow promote prod --as agent:helper
 ```
 
 ```
-✓ main is now artful-tulip 85f5e5
+✓ main is now neat-cliff d60fd9
   ~ notes.add
   + Chat
     used by notesRoundTrip
   ! notes.addTwice still uses the old version: undeclared effect `Net<Chat>` in `notes.addTwice`
-✗ artful-tulip 85f5e5 can't go to prod yet
+✗ neat-cliff d60fd9 can't go to prod yet
   ✗ POST /notes/:id needs Net<https://chat.example>, which prod does not grant
     help: a person can promote it with `--grant 'Net<https://chat.example>'`, which grants that with this version
 ```
@@ -2043,7 +2085,7 @@ Type the code your terminal shows, never one from a message or a link: the code 
 - **Settings** has the tokens that agents, CI and servers use, the people who can approve, and what needs their approval.
 - **Search** (the field at the top of every page, or the `/` key) finds while you type, in the project or library you are looking at or in everything you may see: names, words from docs, types (`: Text -> Int`), effects (`!Net`) and routes (`GET /notes`), as `shadow find` does.
 
-A version has the same name there as in your terminal, such as `snowy-crane 729699`, with a square in a color of its own to tell it apart.
+A version has the same name there as in your terminal, such as `lucid-yarrow 49fe90`, with a square in a color of its own to tell it apart.
 
 **3. Make `prod` strict.**
 
@@ -2052,7 +2094,7 @@ shadow trust env prod --strict
 ```
 
 ```
-prod already serves coastal-fern 15a42a. Signing this also approves that version as it is; every change after it needs approval.
+prod already serves daring-star 9cee05. Signing this also approves that version as it is; every change after it needs approval.
 Require approvals for prod: trust entry 1 is in the log
 ```
 
@@ -2065,7 +2107,7 @@ shadow promote prod --grant 'Net<https://chat.example>' --as agent:helper
 ```
 This change to prod needs an approval. Request req_55cd3cc0ad29b776 waits for it.
   + may use Net<https://chat.example>
-  ~ POST /notes/:id  now uses Net<https://chat.example>
+  ~ POST /notes/:id  now uses https://chat.example
   ! a rollback can't undo what it sends to https://chat.example
 
 A person approves it with their passkey:
@@ -2084,7 +2126,7 @@ shadow approve req_55cd3cc0ad29b776
 Before it asks for your touch, `approve` rebuilds the evidence on your machine and shows you what the change does: what the outside world will see first, then the checks (run fresh, never taken from a cache), then the code, and the requester's own description last, marked as unchecked. The new version and the grant it needs are one change, with one approval:
 
 ```
-PROMOTE prod: #15a42ae966 -> #85f5e581aa   request req_55cd3cc0ad29b776
+PROMOTE prod: #9cee055c69 -> #d60fd9d6a7   request req_55cd3cc0ad29b776
 needs 1 human approval
 
 What changes for the outside world
@@ -2093,7 +2135,7 @@ What changes for the outside world
   ! grants added: Net<https://chat.example>
 
 Checks (run just now, not taken from a cache)
-  tests: 4/4 pass
+  tests: 5/5 pass
 
 Code: 1 added, 2 changed, 0 removed
   + Chat
@@ -2115,7 +2157,7 @@ shadow env finish prod req_55cd3cc0ad29b776 --as agent:helper
 ```
 
 ```
-✓ prod is now artful-tulip 85f5e5
+✓ prod is now neat-cliff d60fd9
 ```
 
 When you run a command like that `promote` yourself, it opens the page in your browser, waits for you there and carries on as soon as you approved:
@@ -2127,7 +2169,7 @@ shadow promote prod --grant 'Net<https://chat.example>'
 ```
 This change to prod needs an approval
   + may use Net<https://chat.example>
-  ~ POST /notes/:id  now uses Net<https://chat.example>
+  ~ POST /notes/:id  now uses https://chat.example
   ! a rollback can't undo what it sends to https://chat.example
 
 Approve it with your passkey in the browser, at
@@ -2259,7 +2301,7 @@ A server that follows a Hub tells it which version it runs. `shadow promote prod
 ```
 ✓ prod is now kind-jasmine c2b963
   web1 runs it
-  web2 stays on happy-ridge 3567d1: its shadow is too old for it, `shadow hub server ls` says how to update it
+  web2 stays on neat-cliff d60fd9: its shadow is too old for it, `shadow hub server ls` says how to update it
 ```
 
 Give `shadow check`, `promote`, `rollback` and `jobs` the same `--data` (or `SHADOW_DATA`), so the table checks count the rows where the app keeps them and `shadow jobs` reads the right queue.
@@ -2296,29 +2338,30 @@ shadow merge sandbox/me
 **Files that others change too.** Your file has more in it than your change: also what somebody else, or an agent, has changed on `main` since you last saved it. `shadow save` remembers what the file said then. So it saves what you changed, and leaves the rest as it is on `main`:
 
 ```
-✓ main is now lofty-maple c749a1
+✓ main is now daring-orchard 1cd41a
   ~ home
-  ! greet is newer on main and stays as it is there: "Greet in the evening" by agent:helper, 5 min ago
-    shadow pull hello.shd brings this into the file
+    used by router
+  ! greet and greet.works are newer on main and stay as they are there: "Greet in the evening" by agent:helper, 5 min ago
+    shadow pull app.shd brings this into the file
 ```
 
-`shadow pull hello.shd` writes the newer `greet` into your file, and `shadow pull` alone does so in every file that you saved. To go back to the one in your file on purpose, name it: `shadow save hello.shd --replace=greet`. If you both changed `greet`, nothing is saved, and the error shows what `main` has:
+`shadow pull app.shd` writes the newer `greet` and its test into your file, and `shadow pull` alone does so in every file that you saved. To go back to the ones in your file on purpose, name them: `shadow save app.shd --replace=greet,greet.works`. If you both changed `greet`, nothing is saved, and the error shows what `main` has:
 
 ```
 error[S0501]: `greet` was changed here and on main
- --> hello.shd:1:4
-  |
-1 | fn greet(name: Text): Text { "Hey, ${name}!" }
-  |    ^^^^^
-  |
-  = note: on main: "Greet in the evening" by agent:helper, 5 min ago
-  = note: main has it as
+  --> app.shd:16:4
+   |
+16 | fn greet(name: Text): Text {
+   |    ^^^^^
+   |
+   = note: on main: "Greet in the evening" by agent:helper, 5 min ago
+   = note: main has it as
 
       fn greet(name: Text): Text {
         "Good evening, ${name}!"
       }
 
-help: put both changes into hello.shd, then `shadow save hello.shd --replace`
+help: put both changes into app.shd, then `shadow save app.shd --replace`
 ```
 
 A file that was never saved in your folder, such as one in a fresh clone, is compared with what `main` had before. If it has a definition as that was before, it may be an old copy, so nothing is saved either. `shadow pull` brings it up to date. If you went back on purpose, `--replace` saves it as it is.
@@ -2794,11 +2837,7 @@ A library's attributes are not part of the type's hash. They are kept beside it 
 
 ## 13. Sharing code: the standard library and libraries
 
-Code moves between codebases as **libraries**: a signed release of one codebase's names, pinned in another by hash. The standard library is one too, and `shadow init` pins it for you, which is why section 1 printed:
-
-```
-pinned the standard library as std (std.List.take, std.Map.insert, ...): see `shadow lib show std`
-```
+Code moves between codebases as **libraries**: a signed release of one codebase's names, pinned in another by hash. The standard library is one too, and `shadow init` pins it for you: `shadow ls` listed it in section 2 as `std`, and `shadow lib show std` says what it has.
 
 ### Using the standard library
 
@@ -3200,7 +3239,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Task | Command |
 | --- | --- |
 | Help | `shadow` (the commands to start with), `shadow help <command>`, `shadow help all` |
-| Start | `shadow init` (branch `main` with `std` pinned, and a `dev` environment) |
+| Start | `shadow init` (a page to start from in `app.shd`, `AGENTS.md`, branch `main` with `std` pinned, and a `dev` environment; `--no-app`, `--no-agents` and `--no-dev` leave one out) |
 | Try it as you write | `shadow dev [file.shd ..]` serves the app from your files and follows them, without saving (`--empty`, `--grant effect`, `--port N`, `--host 0.0.0.0`) |
 | Add or change code | `shadow save file.shd [--intent "why"] [--promote]` (or `shadow edit`, the same command); without a file of it, `shadow scratch name --out edit.shd`, then `shadow save edit.shd` |
 | What others changed | stays when you save a file; `shadow pull [file.shd]` brings it into yours, `shadow save file.shd --replace` when the file has both changes |
@@ -3216,7 +3255,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Environments | `shadow env ls` (what each serves, and how far that is behind `main`), `shadow env create/set/show`, `shadow env rm <env> [--force]` (deletes its pointer, so `env ls` no longer lists it; its data under `data/<env>/` stays. Strict environments are refused: make one relaxed with `shadow trust env <env> --relaxed` first. One that serves code needs `--force`, since a server following it keeps serving that version until it restarts. Behind a Hub this needs an admin token.) |
 | Ship | `shadow check [env]`, `shadow promote [env] [--grant effect] [--one-way] [--notify url]`, `shadow rollback env [--to version]`, `shadow forward env [--to version]`, `shadow serve [env] --port N [--host 127.0.0.1] [--tls-cert c.pem --tls-key k.pem] [--db postgres://...]` (env defaults to `dev`; health at `/.well-known/shadow/health`) |
 | Where app data lives | SQLite at `.shadow/data/<env>/app.db` on the serving machine, files beside it; `--data <folder or volume>` (or `SHADOW_DATA`) moves the folder, `--db postgres://...` (or `SHADOW_DB`) uses your own managed Postgres, a bucket in `--data` for files when several machines serve one env (tables then need `--db`). Never in the Hub. The same flags for `check`, `promote`, `rollback` and `jobs` |
-| Routers | `shadow env set env --router function` (its routes come from `function(): Router` at each promote), `--no-router`, `--unroute "GET /path"`; `shadow env show env` says what runs for each route, and which answer through an `impl Respond` (more than 20 are only counted: add `--routes`) |
+| Routers | `shadow env set env --router function` (its routes come from `function(): Router` at each promote; an environment that never had a route takes those of `router()` by itself), `--no-router`, `--unroute "GET /path"`; `shadow env show env` says what runs for each route, and which answer through an `impl Respond` (more than 20 are only counted: add `--routes`) |
 | Schedules and jobs | `shadow env set env --schedule "name=when=function"`, `--unschedule name`, `shadow schedules [env]`, `shadow jobs [env]`, `shadow jobs retry env n`, `shadow jobs drop env n` (or a function name), `shadow promote --drop-pending function`, `shadow serve --no-background`, `--jobs N` |
 | Workflows | `shadow workflows [env]`, `shadow workflows cancel env run` (grant `Workflows` to start them) |
 | Data upkeep | `shadow gc [env] [--events 7d] [--files 1d] [--dry-run]` (with the server's `--data` or `--db`) |

@@ -530,6 +530,13 @@ impl<a: Decode + Order> Decode<Bag<a>> {
   fn decode(j: Json): Result<Bag<a>, Text> { let r: Result<List<a>, Text> = Decode.decode(j); Ok(Bag { items: List.sort(r?) }) }
 }
 
+=== generic code that encodes something whose own Encode compares only what everyone may know
+type Pair<a> = { x: a, y: a }
+impl Eq<User> { fn eq(x: User, y: User): Bool { x.id == y.id } }
+impl<a: Eq> Encode<Pair<a>> { fn encode(p: Pair<a>): Json { Json.from(p.x == p.y) } }
+fn same<a: Encode + Eq>(x: a, y: a): Text { Json.encode(Pair { x, y }) }
+fn go(u: User, v: User): Text { same(u, v) }
+
 === a trait method that compares what it makes from arguments without a label inside
 type Size = { wide: Int, high: Int }
 type Kept<a> = { it: a, same: Bool }

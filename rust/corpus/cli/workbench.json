@@ -1,7 +1,7 @@
 [
   {
     "code": 0,
-    "stdout": "initialized <work>/.shadow (branch main, identity human:local)\npinned the standard library as std (std.List.take, std.Map.insert, ...): see `shadow lib show std`\nwrote AGENTS.md, which tells coding agents how to work here (CLAUDE.md points to it)\ncreated environment dev: serves main, grants {Db, Http, Clock, Random, Log, Events, Jobs, Derive}, no approvals needed\n\nnext:\n  write app.shd: fn hello(name: Text): Text { \"Hello, ${name}!\" }\n  shadow save app.shd                                   add it to main\n  shadow env set dev --route \"GET /hello/:name=hello\"   let it answer an address\n  shadow promote                                        put main on dev\n  shadow serve                                          and open http://localhost:8080/hello/you\n",
+    "stdout": "✓ Made a project in this folder\n  AGENTS.md   tells coding agents how to work here\n\nNext: shadow dev\n",
     "stderr": ""
   },
   {

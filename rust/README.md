@@ -77,7 +77,8 @@ bucket: those parts are left out with `cfg(target_family = "wasm")`. CI lints th
 
 CI (`.github/workflows/ci.yml`) only tests. Binaries come from the Release action
 (`.github/workflows/release.yml`), which tags main's newest commit and builds `shadow` for Linux
-x86_64, Windows x86_64 and macOS on Apple Silicon (elsewhere, build from source). Run it whenever
+(x86_64 and ARM64, with glibc 2.28 or newer), Windows x86_64 and macOS on Apple Silicon (elsewhere,
+build from source). Run it whenever
 someone needs a build of what is on main, from the Actions page or with:
 
     gh api -X POST repos/andrewvy/shadowlang/actions/workflows/release.yml/dispatches -f ref=main
@@ -87,7 +88,7 @@ and so on, which `shadow version` says too. With `-f 'inputs[final]=true'` it ma
 itself; then the version has to go up before the next release
 ([corpus/README.md](corpus/README.md) says what goes with that).
 
-A binary can be fetched as soon as it is built, Linux first. Once all three are there and
+A binary can be fetched as soon as it is built, Linux first. Once all are there and
 CI's tests of that commit have passed, the release becomes GitHub's latest. If `rust/` is the same
 as in the newest release, a run only builds the binaries that release lacks.
 

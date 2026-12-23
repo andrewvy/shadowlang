@@ -56,7 +56,7 @@ use shadow_store::recent::{Share, Shared};
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// A namespace: names to hashes, in insertion order (stored namespaces are sorted), who may
 /// look inside its opaque types (see [`friends`]), and what its code calls the hashes it refers
@@ -435,6 +435,8 @@ pub struct Codebase {
     /// Loaded definitions whose whole closure is loaded too (`preload`). Nothing is ever
     /// unloaded, so what is here needs no second look.
     whole: HashSet<String>,
+    /// Definitions that an error would say more of, had they been loaded.
+    unread: Mutex<IndexSet<String>>,
     /// What holds pins against their releases.
     check_pins: Option<CheckPins>,
     /// The time that changes are made at. Clocks differ, and one can give two changes the same
@@ -459,6 +461,7 @@ impl Codebase {
             index_dir: None,
             typed: HashSet::new(),
             whole: HashSet::new(),
+            unread: Mutex::default(),
             check_pins: None,
             clock: edit::iso_now,
         };
@@ -501,6 +504,18 @@ impl Codebase {
 
     pub(crate) fn term(&self, h: &str) -> Option<Arc<TermDef>> {
         self.defs.get(h)?.as_term().cloned()
+    }
+
+    /// The function `h`, for what an error says of it. One that isn't loaded is, before the edit
+    /// is looked at again (`compute_edit_held`).
+    pub(crate) fn term_for_error(&self, h: &str) -> Option<Arc<TermDef>> {
+        let d = self.defs.get(h);
+        if d.is_none()
+            && let Ok(mut unread) = self.unread.lock()
+        {
+            unread.insert(h.to_string());
+        }
+        d?.as_term().cloned()
     }
 
     /// The stored object behind a storage key, as read or written here.

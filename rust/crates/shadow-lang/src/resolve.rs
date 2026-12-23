@@ -23,6 +23,9 @@ use shadow_core::hash::utf16_cmp;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
+use unknown::{Called, unknown_type};
+
+mod unknown;
 
 pub type RResult<T> = Result<T, Box<ShadowError>>;
 
@@ -36,6 +39,10 @@ pub trait NameCtx {
     fn ctors(&self, name: &str) -> Vec<(String, String)>;
     /// Every visible name, for "did you mean" suggestions.
     fn all_names(&self) -> Vec<String>;
+    /// The type of the function that has this name, as text.
+    fn signature(&self, _name: &str) -> Option<String> {
+        None
+    }
     /// How many type parameters a user type takes.
     fn type_arity(&self, _h: &str) -> Option<usize> {
         None
@@ -157,17 +164,6 @@ fn is_effect_name(name: &str) -> bool {
     crate::core::effect_info(name).is_some() && !name.contains('<')
 }
 
-/// Values from other languages that look like names: (use instead, why).
-fn foreign_value(name: &str) -> Option<(&'static str, &'static str)> {
-    Some(match name {
-        "True" => ("true", "booleans are lowercase"),
-        "False" => ("false", "booleans are lowercase"),
-        "nil" => ("None", "absent values are `None` in an `Option<T>`"),
-        "self" | "this" => ("", "there are no methods; pass the record as a parameter"),
-        _ => return None,
-    })
-}
-
 /// The libraries of the Shadowlang project that are released, by the name `shadow lib add` gives them.
 const LIBRARIES: [&str; 17] = [
     "accounts",
@@ -198,7 +194,8 @@ pub fn from_library<'n>(name: &str, mut here: impl Iterator<Item = &'n String>) 
     Some(Help::msg(format!("if it is from the library shadowlang/{alias}, add that first: `shadow lib add shadowlang/{alias}`")))
 }
 
-fn edit_distance(a: &[u16], b: &[u16]) -> usize {
+/// How many letters are missing, added or changed, or swapped with the next one.
+pub(crate) fn edit_distance(a: &[u16], b: &[u16]) -> usize {
     let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
     for (i, row) in d.iter_mut().enumerate() {
         row[0] = i;
@@ -207,27 +204,45 @@ fn edit_distance(a: &[u16], b: &[u16]) -> usize {
     for i in 1..=a.len() {
         for j in 1..=b.len() {
             d[i][j] = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + usize::from(a[i - 1] != b[j - 1]));
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+            }
         }
     }
     d[a.len()][b.len()]
 }
 
+/// How far a word is from the one that was meant, or None if it is another word: `cat` is no slip
+/// for `dog`, and `Page` none for `Pair`.
+fn slips(word: &str, meant: &str) -> Option<usize> {
+    let (a, b): (Vec<u16>, Vec<u16>) = (word.encode_utf16().collect(), meant.encode_utf16().collect());
+    let most = match a.len() {
+        0 | 1 => 0,
+        2..=5 => 1,
+        6..=8 => 2,
+        n => n / 3,
+    };
+    let unfinished = b.starts_with(&a) && b.len() - a.len() <= a.len().min(2);
+    let d = edit_distance(&a, &b);
+    (d <= most || unfinished).then_some(d)
+}
+
 /// Up to three close matches for a name, best first.
 pub fn suggest(name: &str, candidates: &[String]) -> Vec<String> {
-    let lower: Vec<u16> = name.to_lowercase().encode_utf16().collect();
-    let mut scored: Vec<(f64, &String)> = candidates
-        .iter()
-        .map(|c| {
-            let cl = c.to_lowercase();
-            let last: Vec<u16> = cl.rsplit('.').next().unwrap_or("").encode_utf16().collect();
-            let cl: Vec<u16> = cl.encode_utf16().collect();
-            let score = (edit_distance(&lower, &cl) as f64).min(edit_distance(&lower, &last) as f64 + 0.5);
-            (score, c)
-        })
-        .collect();
-    let limit = 2f64.max(jlen(name) as f64 / 3.0);
-    scored.retain(|(s, _)| *s <= limit);
-    scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
+    let name = name.to_lowercase();
+    let parts: Vec<&str> = name.split('.').collect();
+    let far = |c: &String| {
+        let c = c.to_lowercase();
+        let its: Vec<&str> = c.split('.').collect();
+        match () {
+            () if its.len() == parts.len() => parts.iter().zip(&its).map(|(a, b)| slips(a, b)).sum::<Option<usize>>().map(|d| 2 * d),
+            // `Int.min` for `min`: nearer than a name with a slip.
+            () if parts.len() == 1 && its.last() == parts.first() => Some(1),
+            () => slips(&name, &c).map(|d| 2 * d),
+        }
+    };
+    let mut scored: Vec<(usize, &String)> = candidates.iter().filter_map(|c| Some((far(c)?, c))).collect();
+    scored.sort_by_key(|(d, _)| *d);
     scored.into_iter().take(3).map(|(_, c)| c.clone()).collect()
 }
 
@@ -435,16 +450,26 @@ pub fn resolve_type(st: &SType, ctx: &dyn NameCtx, self_ty: SelfTy, params: &[St
     // Written `builtin.Html`, a name is never the program's own.
     let (name, builtin) = builtin_named(name).map_or((name, false), |b| (b, true));
     let own = || if builtin { None } else { ctx.type_(name) };
-    let arity = |n: usize| -> RResult<()> {
-        if args.len() != n {
-            return Err(rerr(
-                format!("`{name}` takes {n} type argument{}, found {}", if n == 1 { "" } else { "s" }, args.len()),
-                pos,
-                DiagParts::default().id("S0302").span(st_span(st)).label(if n > 0 { format!("write `{name}<T>`") } else { "no type arguments here".into() }),
-            ));
+    // `named`: what the type calls its parameters, if it has more than one.
+    let arity_of = |n: usize, named: &[String]| -> RResult<()> {
+        if args.len() == n {
+            return Ok(());
         }
-        Ok(())
+        let params = if n > 1 && named.len() == n { named.join(", ").to_uppercase() } else { "T".into() };
+        let mut d = DiagParts::default().id("S0302").span(st_span(st)).label(match n {
+            0 => "no type arguments here".into(),
+            _ => format!("write `{name}<{params}>`"),
+        });
+        // `Result<Int>`, as in languages where every error has the same type.
+        if name == "Result" && args.len() == 1 {
+            let close = st_span(st).end.map(|e| Pos::new(e.line, e.col - 1));
+            let text = vec![Edit { span: Span::at(close.unwrap_or(pos)), text: ", Text".into() }];
+            let say = "say what the errors are too, as in `Result<Int, Text>`";
+            d = d.help(vec![close.map_or_else(|| Help::msg(say), |_| Help::fix(say, text, Applicability::Maybe))]);
+        }
+        Err(rerr(format!("`{name}` takes {n} type argument{}, found {}", if n == 1 { "" } else { "s" }, args.len()), pos, d))
     };
+    let arity = |n: usize| arity_of(n, &[]);
     // `effects`: which of the type's parameters stand for effects.
     let resolve_args = |effects: &[bool]| {
         let one = |(i, a): (usize, &SType)| match (a, effects.get(i)) {
@@ -515,21 +540,16 @@ pub fn resolve_type(st: &SType, ctx: &dyn NameCtx, self_ty: SelfTy, params: &[St
             let row = all.pop().unwrap_or(Type::Unit);
             return Ok(table_of(all.pop().unwrap_or(Type::Unit), row, eff));
         }
-        let effects = match builtin_typedef(h) {
-            Some(td) => effect_params(td),
-            None => match ctx.type_def(h) {
-                Some(td) => effect_params(&td),
-                None => vec![false; ctx.type_arity(h).unwrap_or(0)],
-            },
-        };
-        arity(effects.len())?;
+        let td = builtin_typedef(h).cloned().or_else(|| ctx.type_def(h));
+        let effects = td.as_ref().map_or_else(|| vec![false; ctx.type_arity(h).unwrap_or(0)], |td| effect_params(td));
+        let named = td.as_ref().and_then(|td| td.params.clone()).unwrap_or_default();
+        arity_of(effects.len(), &named)?;
         return Ok(if args.is_empty() { Type::Named { h: h.clone(), args: None } } else { Type::Named { h: h.clone(), args: Some(resolve_args(&effects)?) } });
     }
-    let mut cands: Vec<String> = ctx.all_names().into_iter().filter(|n| ctx.type_(n).is_some()).collect();
-    cands.extend(tables().builtin_types.iter().cloned());
-    let close = suggest(name, &cands);
-    if starts_lower(name) && !name.contains('.') && close.is_empty() {
-        return Err(err(
+    // Of `Nope<Text>`, only `Nope` is unknown.
+    let span = if args.is_empty() { st_span(st) } else { Span::new(pos, Pos::new(pos.line, pos.col + jlen(name))) };
+    Err(unknown_type(ctx, name, args.len(), span).unwrap_or_else(|| {
+        err(
             "resolve",
             format!("unknown type parameter `{name}`"),
             Some(pos),
@@ -539,34 +559,8 @@ pub fn resolve_type(st: &SType, ctx: &dyn NameCtx, self_ty: SelfTy, params: &[St
                 .span(st_span(st))
                 .label("not declared")
                 .note("lowercase type names are type parameters; declare them after the function name, as in `fn first<a>(xs: List<a>): Option<a>`"),
-        ));
-    }
-    let s = close;
-    // Of `Nope<Text>`, only `Nope` is unknown.
-    let span = if args.is_empty() { st_span(st) } else { Span::new(pos, Pos::new(pos.line, pos.col + jlen(name))) };
-    let library = from_library(name, ctx.all_names().iter());
-    let mut help = if !s.is_empty() {
-        let edit = Edit { span, text: s[0].clone() };
-        vec![Help::fix(format!("a type with a similar name exists: `{}`", s[0]), vec![edit], Applicability::Maybe)]
-    } else if library.is_some() {
-        vec![]
-    } else {
-        let params: Vec<String> = ('a'..='z').take(args.len()).map(String::from).collect();
-        let params = if params.is_empty() { String::new() } else { format!("<{}>", params.join(", ")) };
-        vec![Help::msg(format!("declare it in the same patch: `type {name}{params} = {{ field: Text }}`"))]
-    };
-    help.extend(library);
-    Err(err(
-        "resolve",
-        format!("unknown type `{name}`"),
-        Some(pos),
-        detail(&[("name", json!(name)), ("suggestions", json!(s))]),
-        DiagParts::default().id("S0202").span(span).label("not found on this branch").help(help).notes(if s.len() > 1 {
-            vec![format!("other close matches: {}", s[1..].join(", "))]
-        } else {
-            vec![]
-        }),
-    ))
+        )
+    }))
 }
 
 /// `List<{Db}>`, `Fail<{e}>`: effects where a type belongs.
@@ -1720,7 +1714,8 @@ impl<'a> Resolver<'a> {
                     return found(ExprKind::Signal { h });
                 }
             }
-            if name == "Some" || name == "None" || !self.ctx.ctors(&name).is_empty() || builtin_ctor(&name).is_some() {
+            // A constructor's value has no fields, so that `Set.contains` isn't the `Set` of some type.
+            if n == parts.len() && (name == "Some" || name == "None" || !self.ctx.ctors(&name).is_empty() || builtin_ctor(&name).is_some()) {
                 let (type_, ctor) = self.ctor_of(&name, pos)?;
                 return found(ExprKind::Ctor { type_, ctor, args: vec![], as_fn: false });
             }
@@ -1764,72 +1759,21 @@ impl<'a> Resolver<'a> {
         Ok(None)
     }
 
-    /// Resolve a dotted path: local + fields, or the longest known top-level prefix + fields.
-    fn path(&self, parts: &[String], scope: &[String], pos: Pos, whole: Option<Span>) -> RResult<Expr> {
-        let Some((mut base, used)) = self.head(parts, scope, pos, whole)? else {
-            let name = parts.join(".");
-            let mut cands: Vec<String> = self.ctx.all_names();
-            cands.extend(
-                tables()
-                    .builtins
-                    .iter()
-                    .map(|(n, _)| n)
-                    .filter(|b| b.bytes().any(|c| c.is_ascii_alphabetic()))
-                    .map(|b| crate::core::unversioned(b).to_string()),
-            );
-            cands.extend(scope.iter().cloned());
-            let cands = dedup_keep_order(cands);
-            let s = suggest(&name, &cands);
-            let span = whole.unwrap_or(Span::new(pos, Pos::new(pos.line, pos.col + jlen(&name))));
-            let library = from_library(&name, cands.iter());
-            let help = if let Some((use_, why)) = foreign_value(&name) {
-                if use_.is_empty() {
-                    vec![Help::msg(why)]
-                } else {
-                    vec![Help::fix(format!("{why}: write `{use_}`"), vec![Edit { span, text: use_.into() }], Applicability::Machine)]
-                }
-            } else if !s.is_empty() {
-                let what = if scope.contains(&s[0]) {
-                    "a local binding"
-                } else if builtin(&s[0]).is_some() || crate::core::versioned_builtin(&s[0]).is_some() {
-                    "a builtin"
-                } else {
-                    "a definition"
-                };
-                vec![Help::fix(format!("{what} with a similar name exists: `{}`", s[0]), vec![Edit { span, text: s[0].clone() }], Applicability::Maybe)]
-            } else if library.is_some() {
-                vec![]
-            } else {
-                vec![Help::msg("define it in the same patch, or find it by type with `shadow find \": Text -> Int\"`")]
-            };
-            let mut help = help;
-            help.extend(library);
-            // `page` when a library mounts `ui.page`: write it in full, or import it.
-            let tail = format!(".{name}");
-            let mut fulls: Vec<&String> = cands.iter().filter(|c| c.ends_with(&tail) && !scope.contains(c)).collect();
-            fulls.sort_by_key(|c| c.len());
-            if let Some(full) = fulls.first() {
-                let prefix = &full[..full.len() - tail.len()];
-                let first = name.split('.').next().unwrap_or(&name);
-                help.push(Help::msg(format!("`{full}` exists: write it in full, or import it with `use {prefix}.{first}` at the top of the file")));
-            }
-            return Err(err(
-                "resolve",
-                format!("unknown name `{name}`"),
-                Some(pos),
-                detail(&[("name", json!(name)), ("suggestions", json!(s))]),
-                DiagParts::default().id("S0201").span(span).label("not found on this branch").help(help),
-            ));
+    /// Resolve the dotted path `e`: local + fields, or the longest known top-level prefix + fields.
+    fn path(&self, e: &SExpr, parts: &[String], scope: &[String], called: Option<Called>) -> RResult<Expr> {
+        let pos = e.pos;
+        let Some((mut base, used)) = self.head(parts, scope, pos, Some(sp(e)))? else {
+            return Err(self.unknown(e, scope, called));
         };
+        let whole = parts.join(".");
+        let hides = (parts.len() > 1 && matches!(base.k, ExprKind::Local { .. }) && self.ctx.term(&whole).is_some()).then(|| whole.into_boxed_str());
         // Field names after the resolved prefix: `b.shape` where `b` is a local.
-        let mut col = pos.col + jlen(&parts[..used].join(".")) + 1;
-        for f in &parts[used..] {
-            let name = Span::new(Pos::new(pos.line, col), Pos::new(pos.line, col + jlen(f)));
+        for (i, field) in parts.iter().enumerate().skip(used) {
+            let (of, name) = e.part_at(i);
             base = with_span(
-                Expr::new(ExprKind::Field { e: Box::new(base), name: f.clone() }),
-                NodeSpan { start: pos, end: name.end, name: Some(name), ..Default::default() },
+                Expr::new(ExprKind::Field { e: Box::new(base), name: field.clone() }),
+                NodeSpan { start: of.start, end: name.end, name: Some(name), inner: Some(of), hides: hides.clone(), ..Default::default() },
             );
-            col += jlen(f) + 1;
         }
         Ok(base)
     }
@@ -1864,7 +1808,7 @@ impl<'a> Resolver<'a> {
             SExprKind::Unit => k(ExprKind::Lit { v: Value::Null, raw: false }),
             SExprKind::FieldPath { names } => k(ExprKind::FieldPath { names: names.clone() }),
             SExprKind::Path { parts } => {
-                let r = self.path(parts, scope, e.pos, Some(sp(e)))?;
+                let r = self.path(e, parts, scope, None)?;
                 // A constructor with fields, not called: the constructor as a function (`List.map(xs, Some)`).
                 if let ExprKind::Ctor { type_, ctor, args, .. } = &r.k
                     && args.is_empty()
@@ -1904,7 +1848,13 @@ impl<'a> Resolver<'a> {
                     let v = Box::new(vs.next().expect("value"));
                     return k(ExprKind::Resume { v, s: vs.next().map(Box::new) });
                 }
-                let fx = self.expr(f, scope)?;
+                let fx = match &f.kind {
+                    SExprKind::Path { parts } => {
+                        let r = self.path(f, parts, scope, Some(Called { args, call: e, piped: pipe }))?;
+                        if r.span.is_some() { r } else { with_span(r, node(f.first(), f.end)) }
+                    }
+                    _ => self.expr(f, scope)?,
+                };
                 let args = self.exprs(args, scope)?;
                 if let ExprKind::Ctor { type_, ctor, args: a0, .. } = &fx.k
                     && a0.is_empty()
@@ -1930,7 +1880,12 @@ impl<'a> Resolver<'a> {
                     }
                     return k(ExprKind::Call { f: Box::new(fx), args, using: Some(out), pipe });
                 }
-                k(ExprKind::Call { f: Box::new(fx), args, using: None, pipe })
+                // `e.pos` is where the parenthesis opens.
+                let parentheses = Span { start: e.pos, end: e.end };
+                Ok(with_span(
+                    Expr::new(ExprKind::Call { f: Box::new(fx), args, using: None, pipe }),
+                    NodeSpan { start: e.first(), end: e.end, inner: (!pipe).then_some(parentheses), ..Default::default() },
+                ))
             }
             SExprKind::Field { e: inner, name } => {
                 let x = self.expr(inner, scope)?;
@@ -1938,10 +1893,17 @@ impl<'a> Resolver<'a> {
                 let s = sp(e);
                 Ok(with_span(
                     Expr::new(ExprKind::Field { e: Box::new(x), name: name.clone() }),
-                    NodeSpan { start: s.start, end: s.end, name: Some(Span::new(Pos::new(end.line, end.col - jlen(name)), end)), ..Default::default() },
+                    NodeSpan {
+                        start: s.start,
+                        end: s.end,
+                        name: Some(Span::new(Pos::new(end.line, end.col - jlen(name)), end)),
+                        inner: Some(inner.whole()),
+                        ..Default::default()
+                    },
                 ))
             }
             SExprKind::Binop { op, l, r } => {
+                let left = l.whole();
                 let l = self.expr(l, scope)?;
                 let r = self.expr(r, scope)?;
                 let s = sp(e);
@@ -1952,13 +1914,20 @@ impl<'a> Resolver<'a> {
                         using: None,
                         pipe: false,
                     }),
-                    NodeSpan { start: s.start, end: s.end, op: Some(Span::new(e.pos, Pos::new(e.pos.line, e.pos.col + jlen(op)))), ..Default::default() },
+                    NodeSpan {
+                        start: s.start,
+                        end: s.end,
+                        op: Some(Span::new(e.pos, Pos::new(e.pos.line, e.pos.col + jlen(op)))),
+                        inner: Some(left),
+                        ..Default::default()
+                    },
                 ))
             }
             SExprKind::Unop { op, e: inner } => {
                 let x = self.expr(inner, scope)?;
                 let name = if op == "-" { "neg" } else { "!" };
-                k(ExprKind::Call { f: Box::new(Expr::new(ExprKind::Builtin { name: name.into(), d: None })), args: vec![x], using: None, pipe: false })
+                let call = ExprKind::Call { f: Box::new(Expr::new(ExprKind::Builtin { name: name.into(), d: None })), args: vec![x], using: None, pipe: false };
+                Ok(with_span(Expr::new(call), NodeSpan { start: e.first(), end: e.end, inner: Some(inner.whole()), ..Default::default() }))
             }
             SExprKind::If { c, t, e: el } => {
                 let c = self.expr(c, scope)?;

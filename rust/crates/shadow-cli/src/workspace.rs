@@ -195,8 +195,9 @@ pub fn open_configured(
 
 pub struct Init {
     pub ws: Workspace,
+    /// Whether there was none before.
+    pub new: bool,
     pub created_dev: bool,
-    pub pinned_std: bool,
 }
 
 /// Create a workspace: branch `main` with std pinned, a signing key, and a relaxed `dev`
@@ -215,19 +216,18 @@ pub async fn init_workspace(root: Option<PathBuf>, dev_env: bool, std_lib: bool)
         shadow_store::packed::upgrade(store).await.map_err(|e| err("store", e.to_string()))?;
     }
     let mut ws = open_workspace(Some(root), None)?;
-    let (created_dev, pinned_std) = fill_workspace(&mut ws, dev_env, std_lib).await?;
-    Ok(Init { ws, created_dev, pinned_std })
+    let (new, created_dev) = fill_workspace(&mut ws, dev_env, std_lib).await?;
+    Ok(Init { ws, new, created_dev })
 }
 
 /// What a new codebase starts with, as far as this one lacks it: branch `main` with std pinned,
-/// your key, and a relaxed `dev`. Returns whether it made `dev` and whether it pinned std.
+/// your key, and a relaxed `dev`. Returns whether it made `main` and whether it made `dev`.
 pub async fn fill_workspace(ws: &mut Workspace, dev_env: bool, std_lib: bool) -> R<(bool, bool)> {
-    let mut pinned_std = false;
-    if ws.envs.cb.get_branch("main").await?.is_none() {
+    let new = ws.envs.cb.get_branch("main").await?.is_none();
+    if new {
         ws.envs.cb.init().await?;
         if std_lib {
             shadow_libs::add_std(&mut ws.envs.cb, "main", &ws.identity).await?;
-            pinned_std = true;
         }
     }
     ws.envs.keys.ensure(&ws.identity).await?;
@@ -248,7 +248,7 @@ pub async fn fill_workspace(ws: &mut Workspace, dev_env: bool, std_lib: bool) ->
         ws.envs.promote(DEV_ENV, &ns, &who, PromoteOptions::default()).await?;
         created_dev = true;
     }
-    Ok((created_dev, pinned_std))
+    Ok((new, created_dev))
 }
 
 /// Effects `init` does not grant `dev` by default (see above).

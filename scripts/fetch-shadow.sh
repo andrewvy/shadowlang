@@ -8,7 +8,7 @@
 #                                          # for a container image, from any machine)
 #
 # The Release action (.github/workflows/release.yml, which anyone who can push may run) builds shadow
-# for Linux and Windows x86_64 and macOS on Apple Silicon, from main. The binary depends on nothing
+# for Linux (x86_64 and ARM64), Windows x86_64 and macOS on Apple Silicon, from main. The binary depends on nothing
 # outside rust/, so a commit uses the release whose rust/ folder is the same, on any branch: each
 # binary's label has the git tree hash of the rust/ it was built from. (Until 0.6.0-pre.1 CI built
 # every push to main, as the release shadow-<first 16 hex digits of that hash>.)
@@ -53,6 +53,7 @@ key="${tree:0:16}"
 if [ -z "$triple" ]; then
   case "$(uname -s)-$(uname -m)" in
     Linux-x86_64) triple="x86_64-unknown-linux-gnu" ;;
+    Linux-aarch64) triple="aarch64-unknown-linux-gnu" ;;
     MINGW*-x86_64|MSYS*-x86_64|CYGWIN*-x86_64) triple="x86_64-pc-windows-msvc" ;;
     Darwin-arm64) triple="aarch64-apple-darwin" ;;
     *) say "no prebuilt binary for $(uname -s) $(uname -m)"; exit 1 ;;

@@ -199,6 +199,11 @@ pub struct NodeSpan {
     pub stmt: bool,
     /// The value of a `let` statement.
     pub value: Option<Span>,
+    /// What a field is read from, the left side of an operator or its only one, or what stands
+    /// between the parentheses of a call: with the parentheses around it.
+    pub inner: Option<Span>,
+    /// The definition that a path `link.expired` would name, were `link` not a local.
+    pub hides: Option<Box<str>>,
 }
 
 impl NodeSpan {

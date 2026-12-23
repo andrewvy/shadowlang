@@ -841,6 +841,30 @@ fn draw(u: User): Text / {Derive} { u.name }
 fn name<a>(f: fn(a) -> Text / {Derive}, x: a): Text { Derived.key(Derived.of(f, x)) }
 fn go(u: User): Text { name(draw, u) }
 
+=== own Encode that names a recipe for a value of any type: S0341 | returns all that is in a value of any type
+type Box<a> = { it: a }
+fn work<a>(x: a): Text / {Derive} { "" }
+fn name<a>(x: a): Text { Derived.key(Derived.of(work, x)) }
+impl<a> Encode<Box<a>> { fn encode(x: Box<a>): Json { Json.from(name(x.it)) } }
+
+=== own Eq that names a recipe for a value of any type: S0341 | returns all that is in a value of any type
+type Box<a> = { it: a }
+fn work<a>(x: a): Text / {Derive} { "" }
+fn name<a>(x: a): Text { Derived.key(Derived.of(work, x)) }
+impl<a> Eq<Box<a>> { fn eq(x: Box<a>, y: Box<a>): Bool { name(x.it) == name(y.it) } }
+
+=== generic code that encodes something whose own Encode compares: S0341 | `go` returns secret data
+type Pair<a> = { x: a, y: a }
+impl<a: Eq> Encode<Pair<a>> { fn encode(p: Pair<a>): Json { Json.from(p.x == p.y) } }
+fn same<a: Eq>(x: a, y: a): Text { Json.encode(Pair { x, y }) }
+fn go(u: User, v: User): Text { same(u, v) }
+
+=== generic code that compares something whose own Eq encodes: S0341 | `go` returns secret data
+type Box<a> = { it: a }
+impl<a: Encode> Eq<Box<a>> { fn eq(x: Box<a>, y: Box<a>): Bool { Json.encode(x.it) == Json.encode(y.it) } }
+fn same<a: Encode>(x: a, y: a): Bool { Box { it: x } == Box { it: y } }
+fn go(u: User, v: User): Bool { same(u, v) }
+
 === secret looked up in the key-value store: S0345 | secret data is given to `Db.get`, which takes personal data at most | a handler may answer it
 fn go(u: User): Option<Text> / {Db} { Db.get("pin:${u.pin}") }
 

@@ -717,7 +717,7 @@ pub fn flat(blocks: &[Block], r: Resolve) -> Value {
     Value::Array(out)
 }
 
-/// What a link to a heading calls it, as GitHub makes it of the heading's text: `#hello-web`.
+/// What a link to a heading calls it, as GitHub makes it of the heading's text: `#hello-world`.
 pub fn heading_id(text: &str) -> String {
     let kept = text.trim().chars().filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'));
     kept.collect::<String>().to_lowercase().replace(' ', "-")

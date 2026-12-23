@@ -14,7 +14,7 @@ const EDIT: &[&str] = &["intent", "base", "replace", "promote", "one-way", "drop
 
 /// What each command takes besides. In a debug build, reading a flag that isn't here panics.
 const COMMANDS: &[(&str, &[&str])] = &[
-    ("init", &["no-dev", "no-std", "no-agents"]),
+    ("init", &["no-dev", "no-std", "no-agents", "no-app"]),
     ("edit", EDIT),
     ("rename", &["intent"]),
     ("delete", &["intent"]),

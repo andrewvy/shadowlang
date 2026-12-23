@@ -1,7 +1,7 @@
 [
   {
     "code": 0,
-    "stdout": "initialized <work>/pub/.shadow (branch main, identity human:local)\npinned the standard library as std (std.List.take, std.Map.insert, ...): see `shadow lib show std`\nwrote AGENTS.md, which tells coding agents how to work here (CLAUDE.md points to it)\n",
+    "stdout": "✓ Made a project in this folder\n  app.shd     a page to start from\n  AGENTS.md   tells coding agents how to work here\n\nNext: shadow dev\n",
     "stderr": ""
   },
   {
@@ -46,7 +46,7 @@
   },
   {
     "code": 0,
-    "stdout": "initialized <work>/app/.shadow (branch main, identity human:local)\nwrote AGENTS.md, which tells coding agents how to work here (CLAUDE.md points to it)\n",
+    "stdout": "✓ Made a project in this folder\n  app.shd     a page to start from\n  AGENTS.md   tells coding agents how to work here\n\nNext: shadow dev\n",
     "stderr": ""
   },
   {
@@ -67,7 +67,7 @@
   {
     "code": 1,
     "stdout": "",
-    "stderr": "error[S0904]: acme/text 1.0.0 performs effects this codebase has not allowed it: `Log`\n  = not allowed\n  = note: its exported code performs {Log}\n  = note: libraries are pure unless allowed; environments must still grant whatever they do\nhelp: if that is what you expect from it, allow it: `--allow \"Log\"`\n\nFor more information about this error, try `shadow explain S0904`.\n"
+    "stderr": "error[S0904]: acme/text 1.0.0 performs effects this codebase has not allowed it: `Log`\n  = note: its exported code performs {Log}\n  = note: libraries are pure unless allowed; environments must still grant whatever they do\nhelp: if that is what you expect from it, allow it: `--allow \"Log\"`\n\nFor more information about this error, try `shadow explain S0904`.\n"
   },
   {
     "code": 0,

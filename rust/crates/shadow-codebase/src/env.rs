@@ -4,11 +4,12 @@ use crate::impls::Chosen;
 use crate::{Codebase, NsMap, TableNames, err};
 use indexmap::{IndexMap, IndexSet};
 use shadow_core::ast::{Def, Expr, ExprKind, Param, TermDef, Type, TypeDef, plain_name};
+use shadow_core::error::Span;
 use shadow_core::short_hash;
-use shadow_lang::core::{is_builtin_typedef, library_table, map_expr, plain_encode, table_of};
-use shadow_lang::print::Names;
+use shadow_lang::core::{function_names, is_builtin_typedef, library_table, map_expr, plain_encode, table_of, written_builtin};
+use shadow_lang::print::{Names, print_sig, print_type};
 use shadow_lang::resolve::NameCtx;
-use shadow_lang::typecheck::{TResult, TypeEnv, dictionary};
+use shadow_lang::typecheck::{Named, TResult, TypeEnv, dictionary};
 pub(crate) use shadow_lang::typecheck::{impl_key, key_for};
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
@@ -188,13 +189,14 @@ impl Ctx<'_> {
 
     /// The standard library's name for one that nothing else in the file, on the branch or built
     /// in has: `std.List.take` for `List.take`. With a type of the branch's own at its head
-    /// (`Date`), a name is never std's.
-    fn in_std(&self, name: &str) -> Option<String> {
+    /// (`Date`), a name is never std's. `value`: whether it stands where a value does. There
+    /// `Set` is a constructor, and where a type does it is std's.
+    fn in_std(&self, name: &str, value: bool) -> Option<String> {
         let head = name.split('.').next().unwrap_or(name);
         let taken = shadow_lang::core::builtin(name).is_some()
             || shadow_lang::core::versioned_builtin(name).is_some()
             || shadow_lang::core::builtin_typedef(name).is_some()
-            || shadow_lang::core::builtin_ctor(name).is_some()
+            || (value && shadow_lang::core::builtin_ctor(name).is_some())
             || self.own_type(head);
         (!taken && self.is_library("std")).then(|| format!("std.{name}"))
     }
@@ -217,7 +219,7 @@ impl NameCtx for Ctx<'_> {
             if e.is_some() {
                 self.note(name);
             }
-            e.or_else(|| self.in_std(name).and_then(|f| self.term_direct(&f)))
+            e.or_else(|| self.in_std(name, true).and_then(|f| self.term_direct(&f)))
         })
     }
     fn type_(&self, name: &str) -> Option<String> {
@@ -226,7 +228,7 @@ impl NameCtx for Ctx<'_> {
             if t.is_some() {
                 self.note(name);
             }
-            t.or_else(|| self.in_std(name).and_then(|f| self.type_direct(&f)))
+            t.or_else(|| self.in_std(name, false).and_then(|f| self.type_direct(&f)))
         })
     }
     fn is_library(&self, name: &str) -> bool {
@@ -264,7 +266,7 @@ impl NameCtx for Ctx<'_> {
         }
         if out.is_empty()
             && name.contains('.')
-            && let Some(f) = self.in_std(name)
+            && let Some(f) = self.in_std(name, false)
         {
             out = self.ctors_direct(&f);
         }
@@ -272,6 +274,14 @@ impl NameCtx for Ctx<'_> {
     }
     fn all_names(&self) -> Vec<String> {
         self.ns.keys().chain(self.batch_terms.iter()).chain(self.batch_types.keys()).cloned().chain(self.imports.iter().map(|i| i.short.clone())).collect()
+    }
+    fn signature(&self, name: &str) -> Option<String> {
+        let names = NsNames::new(self.cb, self.ns, &[]);
+        if let Some(b) = written_builtin(name) {
+            return Some(print_type(&b.sig, &names, None, &[]));
+        }
+        let ExprKind::BRef { name, .. } = self.term(name)?.k else { return None };
+        Some(print_sig(&*self.cb.term_for_error(self.ns.get(&name)?)?, &names))
     }
     fn type_arity(&self, h: &str) -> Option<usize> {
         if !self.cb.is_type_hash(h) {
@@ -406,6 +416,8 @@ pub struct Env<'a> {
     /// The impl that code goes by for each trait and type: how to refer to it, and its definition.
     index: OnceCell<HashMap<String, (Expr, Arc<TermDef>)>>,
     done: Option<&'a Done>,
+    /// The text that `pending` was read from.
+    source: Option<&'a str>,
 }
 
 /// The definitions of a patch that have been checked and stay as they are.
@@ -495,18 +507,28 @@ impl<'a> Env<'a> {
             impls: base.impls.clone(),
             index: OnceCell::new(),
             done: None,
+            source: None,
         }
     }
 
-    /// While `pending` is being checked: these of it are done.
-    pub(crate) fn with_done(self, done: &'a Done) -> Env<'a> {
-        Env { done: Some(done), ..self }
+    /// While `pending` is being checked: these of it are done, and it was read from `source`.
+    pub(crate) fn checking(self, done: &'a Done, source: Option<&'a str>) -> Env<'a> {
+        Env { done: Some(done), source, ..self }
     }
 
     /// Also seal these opaque types (hash -> owning library), as a dependency's are.
     pub fn with_sealed(mut self, extra: impl IntoIterator<Item = (String, String)>) -> Env<'a> {
         Arc::make_mut(&mut self.sealed).extend(extra);
         self
+    }
+
+    /// The function that code here calls `name`, by its whole name: its own, or one of std's.
+    fn function(&self, name: &str) -> Option<String> {
+        let is_function = |n: &str| match self.pending.get(n) {
+            Some(p) => !p.test && p.d.impl_.is_none() && !self.tables.contains_key(n),
+            None => self.ns.get(n).is_some_and(|h| self.cb.kind_of(h) == Some(crate::Kind::Fn)),
+        };
+        [name.to_string(), format!("std.{name}")].into_iter().find(|n| is_function(n))
     }
 
     /// The stored definition a reference stands for: by hash, or by a name that nothing in the
@@ -668,6 +690,27 @@ impl TypeEnv for Env<'_> {
     }
     fn done(&self, name: &str) -> Option<u64> {
         self.done.filter(|d| d.names.contains(name)).map(|d| d.state)
+    }
+    fn is_named(&self, name: &str) -> bool {
+        self.function(name).is_some() || written_builtin(name).is_some()
+    }
+    fn named(&self, name: &str) -> Option<Named> {
+        let Some(own) = self.function(name) else {
+            let b = written_builtin(name)?;
+            return Some(Named { sig: b.sig.clone(), written: print_type(&b.sig, self, None, &[]) });
+        };
+        let d = self.pending.get(&own).map(|p| p.d.clone()).or_else(|| self.cb.term_for_error(self.ns.get(&own)?))?;
+        Some(Named { sig: d.sig.clone(), written: print_sig(&d, self) })
+    }
+    fn text(&self, at: &Span) -> Option<String> {
+        self.source.map(|s| shadow_lang::lint::text_at(s, at))
+    }
+    fn all_names(&self) -> Vec<String> {
+        let own = self.ns.keys().chain(self.pending.keys()).map(|n| n.strip_prefix("std.").unwrap_or(n));
+        let mut names: Vec<String> = own.map(str::to_string).chain(function_names().map(str::to_string)).collect();
+        names.sort();
+        names.dedup();
+        names
     }
 }
 

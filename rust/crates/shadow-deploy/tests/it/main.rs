@@ -19,6 +19,7 @@ mod newer;
 mod platform;
 mod propose;
 mod requests;
+mod routes;
 mod rules;
 mod secrets;
 mod tables;

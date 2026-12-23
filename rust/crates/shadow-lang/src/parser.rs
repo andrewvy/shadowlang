@@ -1326,7 +1326,7 @@ impl Parser {
         self.next();
         let els = self.block()?;
         self.expect_sym(";", Some("after the `else` block"))?;
-        Ok(SStmt::LetElse { pat, value, els, pos: lpos, end: Some(self.last_end()) })
+        Ok(SStmt::LetElse { pat, value, els: Box::new(els), pos: lpos, end: Some(self.last_end()) })
     }
 
     pub fn block(&mut self) -> PResult<SExpr> {
@@ -1504,16 +1504,12 @@ impl Parser {
             return Ok(SExpr::new(SExprKind::Unop { op: t.v.clone(), e: Box::new(e) }, t.pos).with_end(self.last_end()));
         }
         if t.is_ident("not") {
-            let after = self.peek(1).pos;
-            return self.fail(
-                &t,
-                "`not` is not an operator",
-                DiagParts::default().id("S0102").label("use `!`").help(vec![Help::fix(
-                    "replace `not` with `!`",
-                    vec![Edit { span: Span::new(t.pos, after), text: "!".into() }],
-                    Applicability::Machine,
-                )]),
-            );
+            let after = self.peek(1);
+            let help = match foreign::closes(after) {
+                true => vec![],
+                false => vec![Help::fix("replace `not` with `!`", vec![Edit { span: Span::new(t.pos, after.pos), text: "!".into() }], Applicability::Machine)],
+            };
+            return self.fail(&t, "`not` is not an operator", DiagParts::default().id("S0102").label("use `!`").help(help));
         }
         let p = self.primary()?;
         self.postfix(p)
@@ -1549,23 +1545,35 @@ impl Parser {
                     }
                 }
                 self.expect_sym(")", None)?;
-                let start = e.first();
+                let start = e.whole().start;
                 let using = (!using.is_empty()).then_some(using);
                 e = SExpr::new(SExprKind::Call { f: Box::new(e), args, using, pipe: false }, pos).with_start(start).with_end(self.last_end());
             } else if self.is_try() {
                 // `e?`: unwrap Ok/Some or return early.
                 let q = self.next();
-                let start = e.first();
+                let start = e.whole().start;
                 e = SExpr::new(SExprKind::Try { e: Box::new(e) }, q.pos).with_start(start).with_end(self.last_end());
             } else if self.is_sym(".") && self.peek(1).t == T::Ident {
+                let before = self.last_end();
                 let pos = self.next().pos;
+                let at_name = self.p().pos;
                 let name = self.field_name()?;
                 if let SExprKind::Path { parts } = &e.kind {
                     let mut parts = parts.clone();
                     parts.push(name);
-                    e = SExpr::new(SExprKind::Path { parts }, e.pos).with_end(self.last_end());
+                    let mut parts_at = std::mem::take(&mut e.parts_at);
+                    if parts_at.is_empty() {
+                        parts_at.push(Span::new(e.first(), before));
+                    }
+                    if let Some(outer) = e.outer {
+                        parts_at[0].start = outer.start;
+                        parts_at.last_mut().expect("a part").end = outer.end;
+                    }
+                    parts_at.push(Span::new(at_name, self.last_end()));
+                    let start = e.outer.map(|o| o.start).or(e.start);
+                    e = SExpr { start, parts_at, ..SExpr::new(SExprKind::Path { parts }, e.pos).with_end(self.last_end()) };
                 } else {
-                    let start = e.first();
+                    let start = e.whole().start;
                     e = SExpr::new(SExprKind::Field { e: Box::new(e), name }, pos).with_start(start).with_end(self.last_end());
                 }
             } else {
@@ -1825,8 +1833,9 @@ impl Parser {
                 self.next();
                 return Ok(SExpr::new(SExprKind::Unit, pos));
             }
-            let e = self.expr(1)?;
+            let mut e = self.expr(1)?;
             self.expect_sym(")", None)?;
+            e.outer = Some(Span::new(pos, self.last_end()));
             return Ok(e);
         }
         if self.is_sym("[") {

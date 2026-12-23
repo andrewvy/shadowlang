@@ -119,11 +119,13 @@ On a strict environment, that waits for a person, who approves the version and i
 
 ## Get started
 
-Install `shadow` from the binaries CI builds for Linux (x86_64), macOS (Apple Silicon) and Windows (x86_64):
+Install the latest release of `shadow`, for Linux (x86_64 and ARM64), macOS (Apple Silicon) and Windows (x86_64):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/andrewvy/shadowlang/main/scripts/install.sh | sh
-mkdir my-first-shadow && cd my-first-shadow && shadow init
+mkdir my-first-shadow && cd my-first-shadow
+shadow init        # makes a project, with a page to start from
+shadow dev         # serves it, and shows each change as you save the file
 ```
 
 On Windows, in PowerShell: `irm https://raw.githubusercontent.com/andrewvy/shadowlang/main/scripts/install.ps1 | iex`. Anywhere else, build it with Rust ([rustup.rs](https://rustup.rs)): `cargo install --locked --git https://github.com/andrewvy/shadowlang shadow-cli`.
