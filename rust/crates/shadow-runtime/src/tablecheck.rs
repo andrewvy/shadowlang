@@ -20,6 +20,9 @@ use std::sync::Arc;
 
 type Result<T> = std::result::Result<T, Box<ShadowError>>;
 
+/// What starts the names of tables that SQLite and the engine keep for themselves.
+const KEPT: [&str; 2] = ["sqlite_", "_shadow"];
+
 fn store_err(e: impl std::fmt::Display) -> Box<ShadowError> {
     Box::new(ShadowError::simple("store", e.to_string()))
 }
@@ -109,6 +112,13 @@ fn not_in<'a>(a: &'a [(String, Type)], b: &'a [(String, Type)]) -> impl Iterator
 /// The fields that both have, with their two types if those differ.
 fn retyped<'a>(a: &'a [(String, Type)], b: &'a [(String, Type)]) -> impl Iterator<Item = (&'a String, &'a Type, &'a Type)> {
     a.iter().filter_map(|(f, t)| b.iter().find(|(g, u)| g == f && u != t).map(|(_, u)| (f, t, u)))
+}
+
+/// The fields whose names differ only in case, which are one column to SQLite.
+fn alike(fields: &[(String, Type)]) -> Vec<(&str, &str)> {
+    let mut first = HashMap::new();
+    let twice = |f| Some((*first.entry(str::to_ascii_lowercase(f)).or_insert(f), f)).filter(|(a, b)| a != b);
+    fields.iter().map(|(f, _)| f.as_str()).filter_map(twice).collect()
 }
 
 /// Tables by name (sorted), each with every definition found.
@@ -380,17 +390,21 @@ pub async fn check_tables(
     let sql = read_sql_state(store, env).await?;
     let held = |made: &String| sql.as_ref().is_some_and(|s| s.tables.contains_key(made));
     // An app's own table can have the name that a library's gets there (`acme_accounts_users`).
-    let mut in_sql: BTreeMap<_, &String> = BTreeMap::new();
+    // SQLite doesn't tell `user` from `User`; a database that has both does.
+    let mut in_sql: BTreeMap<String, &String> = BTreeMap::new();
     for made in next.keys().chain(sql.iter().flat_map(|s| s.tables.keys())) {
-        let of = in_sql.entry(sql_name(made)).or_insert(made);
-        if *of != made {
-            blocked.push(format!(
-                "tables {} and {} would both be `{}` in the database. Keep the rows of one of them in a table of another name",
-                names.called(of),
-                names.called(made),
-                sql_name(made)
-            ));
+        let name = sql_name(made);
+        let of = *in_sql.entry(name.to_ascii_lowercase()).or_insert(made);
+        let same = sql_name(of) == name;
+        if of == made || !same && (!forward || held(of) && held(made)) {
+            continue;
         }
+        let would_be = if same { format!("both be `{name}` in the database") } else { "be one table in SQLite, which ignores the case of a name".into() };
+        blocked.push(format!(
+            "tables {} and {} would {would_be}. Keep the rows of one of them in a table of another name",
+            names.called(of),
+            names.called(made)
+        ));
     }
     let with_rules = [&next, &old].into_iter().flat_map(|t| t.values().flatten()).filter(|(_, t)| !t.rules.is_empty());
     let rules = rules_in(cb, with_rules.map(|(h, _)| h.clone()).collect()).await?;
@@ -422,6 +436,14 @@ pub async fn check_tables(
         }
         if list.len() > 1 {
             blocked.push(behind(cb, after, &name, list, name_of).await?);
+            continue;
+        }
+        let there = sql_name(made);
+        let kept = KEPT.iter().find(|k| there.to_ascii_lowercase().starts_with(*k));
+        if let Some(kept) = kept.filter(|_| forward && !held(made)) {
+            blocked.push(format!(
+                "table {name}: `{there}` can't be its name in the database, which keeps those that start with `{kept}` for itself. Save it under another name"
+            ));
             continue;
         }
         let (shapes, held_edges, key_kind) = match &sql {
@@ -463,8 +485,18 @@ pub async fn check_tables(
             back: (was.is_none() && held(made)).then_some(true),
             rules: rule_changes(known(rules_of(list.first())), known(rules_of(old.get(made).and_then(|l| l.first()))), names),
         };
+        let had = was.as_ref().map(|w| fields(cb, &w.row)).unwrap_or_default();
+        let has = fields(cb, &d.row);
+        if forward {
+            // Rows that are there already are in a database that tells them apart.
+            let there = if held(made) { alike(&had) } else { vec![] };
+            blocked.extend(alike(&has).into_iter().filter(|two| !there.contains(two)).map(|(a, b)| {
+                format!(
+                    "table {name}: its fields `{a}` and `{b}` would be one column in SQLite, which ignores the case of a name. Give one of them another name"
+                )
+            }));
+        }
         if let Some(w) = &was {
-            let (had, has) = (fields(cb, &w.row), fields(cb, &d.row));
             ev.renamed = renamed(&find_path(&edges, &row_tag(&w.row), &tag).unwrap_or_default());
             // `lines.sku` is another name in `lines`, and says what changed there.
             let told = |f: &String| ev.renamed.iter().any(|r| [&r.was, &r.now].iter().any(|n| n.split('.').next() == Some(f)));

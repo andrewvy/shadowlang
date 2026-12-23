@@ -15,7 +15,8 @@
 //!                             variants and Json, written as plain JSON (below)
 //!
 //! A row type that is not a record (Table<Text, Text>, a variant) has one column,
-//! `value`. The key column is `key` (or `key_` when the row has a field named key).
+//! `value`. The key column is `key` (or `key_` when the row has a field named key, or `Key`, which
+//! SQLite doesn't tell from it).
 //!
 //! Plain JSON, so other tools can read it: a record is an object of its fields,
 //! a list an array, None null, Some(x) x (or {"Some": x} when x could itself be
@@ -333,12 +334,11 @@ pub fn layout_of(env: &TypeEnv, key: &Type, row: &Type) -> Result<Layout, Error>
         Some(fields) => fields.iter().map(|(n, ft)| column(env, n, Some(n), ft)).collect(),
         None => vec![column(env, "value", None, row)],
     };
-    let has = |n: &str| columns.iter().any(|c| c.name == n);
-    let key_name = if has("key") { "key_" } else { "key" };
-    if has(key_name) {
-        return Err(err("a row with fields named both key and key_ cannot be stored in SQL"));
+    let mut name = "key".to_string();
+    while columns.iter().any(|c| c.name.eq_ignore_ascii_case(&name)) {
+        name.push('_');
     }
-    Ok(Layout { key: KeyColumn { name: key_name.into(), kind }, columns })
+    Ok(Layout { key: KeyColumn { name, kind }, columns })
 }
 
 impl Layout {

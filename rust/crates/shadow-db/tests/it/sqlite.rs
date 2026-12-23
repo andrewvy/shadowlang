@@ -410,6 +410,26 @@ fn many(): Bool / {Db} { Table.getMany(issues, [8, 7, 7]) == [None, Some(mk()), 
     );
 }
 
+/// SQLite doesn't tell `key` from `Key`.
+#[test]
+fn the_key_has_a_column_of_its_own_whatever_the_fields_are_called() {
+    let src = r#"
+type Part = { Key: Text, key_: Int }
+table parts: Table<Int, Part>
+fn save(): Unit / {Db} { Table.put(parts, 7, Part { Key: "a", key_: 1 }) }
+fn load(): Bool / {Db} { Table.get(parts, 7) == Some(Part { Key: "a", key_: 1 }) }
+"#;
+    for (url, dir) in databases() {
+        let fx = setup_on(url, dir, src, false);
+        let n = ns(&fx.defs);
+        fx.call(&n["save"], vec![]);
+        assert!(fx.call(&n["load"], vec![]).truthy(), "the row reads back equal on {}", fx.engine());
+        let int = if fx.engine() == "postgres" { "BIGINT" } else { "INTEGER" };
+        let has = columns(&mut fx.peek(), fx.engine(), "parts");
+        assert_eq!(has, [format!("key__ {int} NOT NULL"), "Key TEXT NOT NULL".into(), format!("key_ {int} NOT NULL")]);
+    }
+}
+
 const COUNTS: &str = r#"
 type Count = { n: Int, maybe: Option<Int>, all: List<Int>, any: Json }
 table counts: Table<Int, Count>

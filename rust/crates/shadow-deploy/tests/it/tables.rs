@@ -134,6 +134,55 @@ async fn a_table_that_only_a_rule_names_is_checked_like_the_others() {
     assert_eq!((named(&e), e.left.iter().map(|l| l.table.as_str()).collect::<Vec<_>>()), (vec!["notes".to_string()], vec!["members"]));
 }
 
+const CASES: &str = r#"
+type Note = { by: Text, title: Text }
+table notes: Table<Int, Note>
+table Notes: Table<Int, Note>
+fn home(req: Request): Text / {Db} { "${Table.count(notes)} ${Table.count(Notes)}" }
+"#;
+
+/// No server could make its tables. On SQLite `notes` and `Notes` are one, and a table has one
+/// column for `title` and `Title`.
+#[tokio::test]
+async fn a_version_with_names_that_a_database_can_not_have_is_not_promoted() {
+    let mut live = Live::new(&[("GET /", "home")]).await;
+    live.edit(CASES).await;
+    let one = |two: &str| {
+        format!("tables {two} would be one table in SQLite, which ignores the case of a name. Keep the rows of one of them in a table of another name")
+    };
+    assert_eq!(live.blocked("live").await, [one("Notes and notes")]);
+    // Another database has them both, or still has the one that this version left.
+    let store = live.envs.cb.store.clone();
+    let ns = live.envs.cb.ns_hash_of("main").await.unwrap();
+    let note = live.envs.cb.get_ns(&ns).await.unwrap()["Note"].clone();
+    let there = async |names: &[&str]| {
+        let tables: serde_json::Map<String, Value> = names.iter().map(|n| (n.to_string(), json!({ "shape": note, "key": "Int" }))).collect();
+        say(store.as_ref(), &note, json!({ "tables": tables })).await;
+    };
+    there(&["Notes", "notes"]).await;
+    live.promote().await;
+    there(&["Notes"]).await;
+    live.delete(&["Notes", "home"]).await;
+    live.edit("fn home(req: Request): Text / {Db} { \"${Table.count(notes)}\" }").await;
+    assert_eq!(live.blocked("live").await, [one("notes and Notes")]);
+
+    // The same for the fields of a row.
+    there(&["notes"]).await;
+    live.edit("type Note = { by: Text, title: Text, Title: Option<Text> }").await;
+    let fields = "table notes: its fields `Title` and `title` would be one column in SQLite, which ignores the case of a name. Give one of them another name";
+    assert_eq!(live.blocked("live").await, [fields]);
+    live.edit("type Note = { by: Text, title: Text, long: Option<Text> }").await;
+    assert_eq!(live.blocked("live").await, [""; 0]);
+
+    for (name, kept) in [("sqlite_notes", "sqlite_"), ("SQLite_notes", "sqlite_"), ("_shadow_notes", "_shadow")] {
+        live.edit(&format!("table {name}: Table<Int, Note>\nfn home(req: Request): Text / {{Db}} {{ \"${{Table.count({name})}}\" }}")).await;
+        let why = format!(
+            "table {name}: `{name}` can't be its name in the database, which keeps those that start with `{kept}` for itself. Save it under another name"
+        );
+        assert_eq!(live.blocked("live").await, [why]);
+    }
+}
+
 /// A server's state in the store: its rows of `notes` are in this shape.
 async fn say(store: &dyn ObjectStore, shape: &str, more: Value) {
     let mut state = json!({ "engine": "sqlite", "tables": { "notes": { "shape": shape, "key": "Int" } }, "edges": {}, "at": iso_now() });
