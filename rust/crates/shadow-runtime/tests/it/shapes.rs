@@ -3,7 +3,7 @@
 
 use crate::regions::{check, check_stops, run, saved_as};
 use shadow_core::ast::Def;
-use shadow_runtime::Defs;
+use shadow_runtime::{Defs, Runtime};
 use std::sync::Arc;
 
 #[test]
@@ -37,6 +37,27 @@ fn back(): Bool { let found: Result<Two<Int, Text>, HttpError> = Json.decode(Jso
             ("back", "true"),
         ],
     );
+}
+
+/// A page that takes nothing is made once, and remembered with what it links, since whoever runs it has to make that.
+#[test]
+fn a_page_that_is_remembered_says_what_it_links() {
+    let (defs, ns) = saved_as(
+        r#"
+fn draw(n: Int): Asset<Css> / {Derive} { Css.of("b { width: ${n}px }") }
+fn sheet(n: Int): Html { <link rel="stylesheet" href={Derived.of(draw, n)}/> }
+fn page(): Html { <div>{sheet(1)}{sheet(2)}</div> }
+fn home(): Response { Response.html(200, page()) }
+"#,
+        false,
+    );
+    for compiled in [false, true] {
+        for name in ["page", "home", "home", "page"] {
+            let rt = Runtime::pure(defs.clone()).compiled(compiled);
+            rt.call(&ns[name], vec![]).unwrap();
+            assert_eq!(rt.take_linked().len(), 2, "{name}, compiled: {compiled}");
+        }
+    }
 }
 
 /// The type `line` as an earlier version could leave it, once the type of its field had got a

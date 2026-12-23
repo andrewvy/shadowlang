@@ -3,12 +3,13 @@
 //! the script of an island. The page's own script adds one from there, and no app can put anything there.
 //!
 //! An asset's URL is the hash of its bytes, so its answer never changes: it is served with a
-//! year of `immutable` caching. Only assets the loaded code declares are served, and the bytes
-//! are checked against their hash on every read from the store, since a kept copy or a bucket
-//! is not trusted because it was kept.
+//! year of `immutable` caching. The bytes are checked against their hash on every read from the
+//! store, since a kept copy or a bucket is not trusted because it was kept. For the same reason
+//! only files are served that the loaded code declares, that its promote made or that this server
+//! made, and those say what kind of file it is: the store could have a page there.
 
 use bytes::Bytes;
-use shadow_core::asset::{asset_key, ext_for, read_asset_body};
+use shadow_core::asset::{ext_for, read_asset_body};
 use shadow_store::ObjectStore;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -42,6 +43,12 @@ struct Cache {
     by_sha: HashMap<String, (String, Bytes)>,
     order: VecDeque<String>,
     bytes: usize,
+}
+
+/// A file in the code store that is served, by what the code or its promote says of it.
+pub struct Named {
+    pub key: String,
+    pub media: String,
 }
 
 pub enum Served {
@@ -109,26 +116,22 @@ impl AssetCache {
         work.await.ok()?
     }
 
-    /// The asset `sha`: a source asset if `declared` says the loaded code names it, else a file
-    /// a recipe made in environment `env`.
-    pub async fn serve(&self, store: &dyn ObjectStore, sha: &str, ext: &str, declared: bool, env: &str) -> Result<Served, String> {
+    /// The asset `sha`: what `named` says is in the code store, or a file that a recipe made in environment `env`.
+    pub async fn serve(&self, store: &dyn ObjectStore, sha: &str, ext: &str, named: impl FnOnce() -> Option<Named>, env: &str) -> Result<Served, String> {
         let (media, body) = match self.get(sha) {
             Some(x) => x,
             None => {
-                // A source asset the code declares, or a file a recipe made: in this environment's
-                // data, or made by promote for a static recipe.
-                let keys =
-                    if declared { vec![asset_key(sha)] } else { vec![crate::handler::output_key(env, sha), shadow_runtime::handlers::cache_output_key(sha)] };
                 let mut found = None;
-                for k in keys {
-                    if let Some(o) = store.get(&k).await.map_err(|e| e.to_string())? {
-                        found = Some((k, o));
+                let own = (crate::handler::output_key(env, sha), None);
+                for (key, media) in named().map(|n| (n.key, Some(n.media))).into_iter().chain([own]) {
+                    if let Some(o) = store.get(&key).await.map_err(|e| e.to_string())? {
+                        found = Some((key, media, o));
                         break;
                     }
                 }
-                let Some((key, o)) = found else { return Ok(Served::NotFound) };
-                let (media, bytes) = read_asset_body(&key, &o.body)?;
-                let body = Bytes::from(bytes);
+                let Some((key, media, o)) = found else { return Ok(Served::NotFound) };
+                let (said, bytes) = read_asset_body(&key, &o.body)?;
+                let (media, body) = (media.unwrap_or(said), Bytes::from(bytes));
                 self.put(sha, media.clone(), body.clone());
                 (media, body)
             }
@@ -141,8 +144,9 @@ impl AssetCache {
     }
 }
 
-/// The headers an asset is served with.
+/// The headers an asset is served with. A browser never opens one as a page.
 pub fn headers(media: &str) -> Vec<(String, String)> {
+    let media = if ext_for(media) == "bin" { "application/octet-stream" } else { media };
     let mut hs = vec![
         ("content-type".to_string(), if media.starts_with("text/") { format!("{media}; charset=utf-8") } else { media.to_string() }),
         ("cache-control".to_string(), "public, max-age=31536000, immutable".to_string()),

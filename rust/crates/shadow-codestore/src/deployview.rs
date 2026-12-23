@@ -40,7 +40,7 @@ use shadow_core::error::ShadowError;
 use shadow_core::nested;
 use shadow_deploy::comments::{self, About, Comment, Said, Verdict};
 use shadow_deploy::compare::History;
-use shadow_deploy::env::{Environments, config_evidence, routed_of};
+use shadow_deploy::env::{Environments, config_evidence, evidence, routed_of};
 use shadow_deploy::lineage::{self, Line, Moves, Stand, Step};
 use shadow_deploy::propose;
 use shadow_deploy::records::{Approval, Entries, EnvRecord, Evidence, PendingRequest, evidence_core_hash, evidence_core_hash_is, record_hash, request_id_of};
@@ -751,7 +751,7 @@ fn summary(r: &PendingRequest) -> Map<String, Value> {
 /// before requests kept that has it only while it is the last thing its environment was given.
 async fn kept(store: &GuardedStore, cur: &EnvRecord, r: &PendingRequest) -> Option<Evidence> {
     let h = r.kept.as_ref().or(cur.evidence.as_ref())?;
-    let e = get_json::<Evidence>(store, &format!("evidence/{h}")).await.ok()??;
+    let e = evidence(store, h).await.ok()??;
     evidence_core_hash_is(&r.evidence, &e).then_some(e)
 }
 

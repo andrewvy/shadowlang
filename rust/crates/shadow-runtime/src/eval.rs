@@ -452,6 +452,8 @@ pub struct Runtime {
     /// Recipes this run linked in markup (`<img src={recipe}>`), for the server to note so it
     /// can make them when their URL is asked for.
     linked: RefCell<Vec<Arc<DerivedVal>>>,
+    /// How many constants are being computed, and every recipe linked since the first of them began.
+    linking: RefCell<(usize, Vec<Arc<DerivedVal>>)>,
     /// The running branch's own state (see `Own`): the handlers around its `Task` call, whether
     /// it is a branch, its stop flag, what it waits on, its position and its `Task` calls so far.
     boundary: RefCell<Handlers>,
@@ -507,6 +509,7 @@ impl Runtime {
             granted: opts.granted,
             deriving: RefCell::new(Vec::new()),
             linked: RefCell::new(Vec::new()),
+            linking: Default::default(),
             fuel: Cell::new(opts.fuel.unwrap_or(DEFAULT_FUEL)),
             events: RefCell::new(Vec::new()),
             handlers: RefCell::new(None),
@@ -871,7 +874,8 @@ impl Runtime {
         self.log_prefix.replace(p)
     }
 
-    /// A run that can do nothing but compute, for the code of a table: its migrations and rules.
+    /// A run that can do nothing but compute, for code that runs before anybody asks for something: a table's migrations and
+    /// rules, a router, the pages that are always the same.
     pub fn pure(defs: Arc<dyn Defs>) -> Runtime {
         Runtime::new(defs, RuntimeOptions { handler: Arc::new(crate::handlers::NoEffects), granted: Some(HashSet::new()), fuel: Some(1_000_000) })
     }
@@ -1183,22 +1187,41 @@ impl Runtime {
     /// The value of a pure definition that takes nothing: the same every time, since it is
     /// named by its hash and can do nothing but compute. It is computed once per thread, and
     /// each later call charges the fuel that computing it took, so a run takes the same fuel
-    /// (and runs out at the same call) whether or not it was computed before.
+    /// (and runs out at the same call) whether or not it was computed before. It notes the
+    /// recipes that the value links too.
     fn constant(&self, h: &str, compute: impl FnOnce() -> R<Value>) -> R<Value> {
-        /// Constants by hash: each value and the fuel computing it took.
-        type Constants = CodeMap<Box<str>, (Value, i64)>;
+        /// Constants by hash: each value, the fuel computing it took and the recipes linked in it.
+        type Constants = CodeMap<Box<str>, (Value, i64, Option<Arc<[Arc<DerivedVal>]>>)>;
         thread_local! {
             /// With and without jets (which take less fuel).
             static CONSTANTS: RefCell<[Constants; 2]> = RefCell::default();
         }
         const CONSTANTS_MAX: usize = 4096;
         let known = CONSTANTS.with(|c| c.borrow()[usize::from(self.jets)].get(h).cloned());
-        if let Some((v, used)) = known {
+        if let Some((v, used, links)) = known {
             self.charge_steps(used)?;
+            links.iter().flat_map(|l| l.iter()).for_each(|d| self.link(d));
             return Ok(v);
         }
         let before = self.fuel.get();
-        let v = compute()?;
+        let from = {
+            let mut l = self.linking.borrow_mut();
+            l.0 += 1;
+            l.1.len()
+        };
+        let v = compute();
+        let links = {
+            let mut l = self.linking.borrow_mut();
+            l.0 -= 1;
+            // Another branch of a `Task` may have linked some meanwhile: noting those too does no harm.
+            let mut seen = HashSet::new();
+            let links: Vec<_> = l.1[from..].iter().filter(|d| seen.insert(&d.key)).cloned().collect();
+            if l.0 == 0 {
+                l.1.clear();
+            }
+            links
+        };
+        let v = v?;
         let used = before - self.fuel.get();
         CONSTANTS.with(|c| {
             let mut c = c.borrow_mut();
@@ -1206,7 +1229,7 @@ impl Runtime {
             if m.len() >= CONSTANTS_MAX {
                 m.clear();
             }
-            m.insert(h.into(), (v.clone(), used));
+            m.insert(h.into(), (v.clone(), used, (!links.is_empty()).then(|| links.into())));
         });
         Ok(v)
     }
@@ -1650,6 +1673,10 @@ impl Runtime {
 
     /// Note a recipe linked in markup.
     pub(crate) fn link(&self, d: &Arc<DerivedVal>) {
+        let mut constants = self.linking.borrow_mut();
+        if constants.0 > 0 {
+            constants.1.push(d.clone());
+        }
         let mut l = self.linked.borrow_mut();
         if !l.iter().any(|x| x.key == d.key) {
             l.push(d.clone());

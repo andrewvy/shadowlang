@@ -38,7 +38,7 @@ use serde_json::{Map, Value, json};
 use shadow_codebase::docs::README;
 use shadow_codebase::{DocMap, NsMap, libs_of};
 use shadow_core::error::ShadowError;
-use shadow_core::{nested, short_hash};
+use shadow_core::short_hash;
 use shadow_deploy::compare::json_size;
 use shadow_deploy::env::Environments;
 use shadow_deploy::env_allows;
@@ -701,16 +701,11 @@ async fn def(envs: &mut Environments, tok: &TokenRecord, ns: &NsMap, asked: &str
         if tests.is_empty() {
             continue;
         }
-        let Some(ev) = &rec.evidence else { continue };
-        let Ok(Some(o)) = envs.cb.store.get(&format!("evidence/{ev}")).await else { continue };
-        let Ok(v) = nested::from_str::<Value>(&o.body) else { continue };
-        for t in v["tests"].as_array().into_iter().flatten() {
-            let Some(n) = t["name"].as_str() else { continue };
-            if let Some((_, th)) = tests.iter().find(|(tn, _)| tn == n) {
-                let ran = t["hash"].as_str().unwrap_or_default();
-                results.entry(n.to_string()).or_default().push(json!({
-                    "env": env, "pass": t["pass"].as_bool().unwrap_or(false), "cached": t["cached"].as_bool().unwrap_or(false), "hash": ran, "same": ran == th,
-                }));
+        let Ok(Some(kept)) = shadow_deploy::tables::evidence(&*envs.cb.store, &rec).await else { continue };
+        for t in kept.tests {
+            if let Some((_, th)) = tests.iter().find(|(tn, _)| *tn == t.name) {
+                let ran = json!({ "env": env, "pass": t.pass, "cached": t.cached, "hash": t.hash, "same": t.hash == *th });
+                results.entry(t.name).or_default().push(ran);
             }
         }
     }

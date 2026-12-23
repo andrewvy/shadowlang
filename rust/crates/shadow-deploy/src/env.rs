@@ -47,7 +47,7 @@ use shadow_runtime::http::{ambiguous_routes, route_signature_problem, type_tag_o
 use shadow_runtime::schedule::split_key;
 use shadow_runtime::tablecheck::{CheckKind, Draft, check_tables, moved_tables};
 use shadow_runtime::turns::{Turns, in_turn};
-use shadow_runtime::value::Value as RtValue;
+use shadow_runtime::value::{DerivedVal, Value as RtValue};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -322,9 +322,6 @@ fn uniq(v: impl IntoIterator<Item = String>) -> Vec<String> {
     s.into_iter().collect()
 }
 
-/// Fuel for evaluating an environment's router function at promote.
-const ROUTER_FUEL: i64 = 1_000_000;
-
 fn lit_text(s: &str) -> Expr {
     Expr::new(ExprKind::Lit { v: json!(s), raw: false })
 }
@@ -527,7 +524,7 @@ pub fn behind<'a>(cb: &Codebase, d: &'a Def) -> Option<Behind<'a>> {
 /// leaves out what a handler reads and the route's settings.
 pub async fn routed_of(cb: &mut Codebase, rec: &EnvRecord) -> Result<Vec<Routed>> {
     let said = match &rec.evidence {
-        Some(h) => get_json::<Evidence>(cb, &format!("evidence/{h}")).await?.and_then(|(e, _)| e.routed),
+        Some(h) => evidence(&*cb.store, h).await?.and_then(|e| e.routed),
         None => None,
     };
     let (None, Some(router), Some(ns)) = (&said, rec.config.routes.get(shadow_runtime::router::ROUTER), &rec.ns) else {
@@ -557,6 +554,14 @@ pub(crate) async fn get_json<T: serde::de::DeserializeOwned>(cb: &Codebase, key:
     let Some(o) = cb.store.get(key).await.map_err(store_err)? else { return Ok(None) };
     let v = nested::from_str(&o.body).map_err(|e| err("integrity", format!("{key} is not readable: {e}")))?;
     Ok(Some((v, o.etag)))
+}
+
+/// The evidence with this hash, if the store has it. Whoever can write to the store could have put something else there.
+pub async fn evidence(store: &dyn shadow_store::ObjectStore, h: &str) -> Result<Option<Evidence>> {
+    let key = format!("evidence/{h}");
+    let Some(o) = store.get(&key).await.map_err(store_err)? else { return Ok(None) };
+    shadow_core::verify::check_object(&key, &o.body).map_err(|e| err("integrity", e))?;
+    nested::from_str(&o.body).map(Some).map_err(|e| err("integrity", format!("{key} is not readable: {e}")))
 }
 
 /// Libraries whose exported code is reachable from these entry points, by alias.
@@ -1183,7 +1188,7 @@ impl Environments {
         responds: &mut Vec<Responds>,
         settings: &mut RouteSettingsMap,
     ) -> Result<Vec<Routed>> {
-        use shadow_runtime::router::{ROUTER, check_settings, flatten};
+        use shadow_runtime::router::{ROUTER, check_settings, routes_by};
         let (Some(name), Some(h)) = (routes.get(ROUTER).cloned(), entries.get(ROUTER).cloned()) else { return Ok(vec![]) };
         self.cb.preload([h.as_str()]).await?;
         let d = self.cb.get_def(&h).await?;
@@ -1205,11 +1210,7 @@ impl Environments {
         }
         let defs = FrozenDefs::of(&self.cb);
         let h2 = h.clone();
-        let run = in_turn(move || {
-            let handler = Arc::new(TestHandler::new(Some(defs.clone())));
-            let rt = Runtime::new(defs, RuntimeOptions { handler, granted: Some(std::collections::HashSet::new()), fuel: Some(ROUTER_FUEL) });
-            rt.call(&h2, vec![]).map_err(|e| e.message()).and_then(|v| flatten(&v))
-        });
+        let run = in_turn(move || routes_by(defs, &h2).map_err(|e| e.message()));
         let flat = match run.await {
             Ok(Ok(f)) => f,
             Ok(Err(m)) => {
@@ -2155,15 +2156,37 @@ impl Environments {
     /// has it: what answers each route, and the outputs of recipes. That of an older build can lack some.
     async fn has_what_it_makes(&self, rec: &EnvRecord, e: &Evidence) -> Result<bool> {
         let Some(h) = &rec.evidence else { return Ok(false) };
-        let Some((had, _)) = get_json::<Evidence>(&self.cb, &format!("evidence/{h}")).await? else { return Ok(false) };
-        Ok(same_json(&(&had.routed, &had.responds, &had.outputs), &(&e.routed, &e.responds, &e.outputs)))
+        let had = match evidence(&*self.store(), h).await {
+            // What takes its place is made again.
+            Err(e) if e.code == "integrity" => None,
+            had => had?,
+        };
+        Ok(had.is_some_and(|had| same_json(&(&had.routed, &had.responds, &had.outputs), &(&e.routed, &e.responds, &e.outputs))))
     }
 
-    /// The outputs of the recipes a version's pages link with inputs fixed in the code, made now
-    /// on this machine: every pure definition that takes nothing and can give a page or a recipe
-    /// is run, the recipes it links are made (or taken from the version served now), and their
-    /// files are kept by hash under `cache/outputs/`. So are the scripts of all islands. One that fails blocks the promote.
-    async fn static_outputs(&mut self, roots: &[String], cur: &EnvRecord) -> Result<(Vec<Value>, Vec<String>)> {
+    /// The outputs of recipes that the promote of what `rec` serves made, for its servers. People don't approve them, so where
+    /// they approve the rest, a Hub has to say that they are.
+    pub async fn outputs(&mut self, rec: &EnvRecord) -> Result<Vec<Value>> {
+        let Some(h) = &rec.evidence else { return Ok(vec![]) };
+        let made = evidence(&*self.store(), h).await?.and_then(|e| e.outputs).unwrap_or_default();
+        let trust = self.trust().await?;
+        let strict = trust.as_ref().is_some_and(|t| t.rule(&rec.env).is_some());
+        if strict && !made.is_empty() && self.hub(trust.as_deref()).await?.is_none() {
+            return Err(err("auth", "nobody approved those, and no Hub that vouches for them is known here (`shadow trust hub`)"));
+        }
+        Ok(made)
+    }
+
+    /// The recipes that the pages of what `rec` serves always link, for a server that has to make them itself.
+    pub async fn recipes_of(&mut self, rec: &EnvRecord) -> Result<Vec<Arc<DerivedVal>>> {
+        let roots: Vec<String> = rec.entries.values().cloned().collect();
+        self.cb.preload(&roots).await?;
+        self.recipes(&roots).await
+    }
+
+    /// The recipes whose inputs are fixed in the code behind these definitions: those that its pages link, for which every pure
+    /// definition is run that takes nothing and can give a page or a recipe, and those of the scripts of its islands.
+    async fn recipes(&mut self, roots: &[String]) -> Result<Vec<Arc<DerivedVal>>> {
         fn gives_page(t: &Type) -> bool {
             match t {
                 Type::Response => true,
@@ -2188,38 +2211,40 @@ impl Environments {
         let ours = |h: &str| reached.contains(h.split('.').next().unwrap_or(h));
         let mut islands: Vec<_> = defs.0.iter().filter(|(h, _)| ours(h)).flat_map(|(h, d)| shadow_runtime::island::recipes_in(h, d)).collect();
         islands.sort_by(|a, b| a.key.cmp(&b.key));
-        if cands.is_empty() && islands.is_empty() {
-            return Ok((vec![], vec![]));
-        }
-        // What the version served now already made: kept, not made again.
-        let mut before = HashMap::new();
-        if let Some(eh) = &cur.evidence
-            && let Ok(Some(o)) = self.store().get(&format!("evidence/{eh}")).await
-            && let Ok(e) = nested::from_str::<Evidence>(&o.body)
-        {
-            for x in e.outputs.unwrap_or_default() {
-                if let (Some(k), Some(v)) = (x["key"].as_str(), x.get("value")) {
-                    before.insert(k.to_string(), v.clone());
-                }
-            }
-        }
-        let handler = Arc::new(shadow_runtime::handlers::StaticHandler::new(self.store(), before));
-        let mut turns = Turns::default();
         let mut linked: Vec<_> = islands.into_iter().map(Arc::new).collect();
+        let mut turns = Turns::default();
         for h in cands.into_iter().take(MAX_STATIC_PAGES) {
-            let (defs, handler) = (defs.clone(), handler.clone());
-            // Pages are pure: run with nothing granted, and keep the recipes they link.
+            let defs = defs.clone();
             let links = turns.run(move || {
-                let rt = Runtime::new(defs, RuntimeOptions { handler, granted: Some(HashSet::new()), fuel: Some(1_000_000) });
+                let rt = Runtime::pure(defs);
                 let itself = if let Ok(RtValue::Derived(d)) = rt.call(&h, vec![]) { Some(d) } else { None };
                 itself.into_iter().chain(rt.take_linked()).collect::<Vec<_>>()
             });
             linked.extend(links.await.map_err(|e| err("internal", e))?);
         }
         let mut seen = HashSet::new();
+        linked.retain(|d| seen.insert(d.key.clone()));
+        linked.truncate(MAX_STATIC_RECIPES);
+        Ok(linked)
+    }
+
+    /// The outputs of the recipes that a version always links ([Self::recipes]), made now on this
+    /// machine or taken from the version served now. Their files are kept by hash under
+    /// `cache/outputs/`. One that fails blocks the promote.
+    async fn static_outputs(&mut self, roots: &[String], cur: &EnvRecord) -> Result<(Vec<Value>, Vec<String>)> {
+        let recipes = self.recipes(roots).await?;
+        if recipes.is_empty() {
+            return Ok((vec![], vec![]));
+        }
+        // What the version served now already made: kept, not made again.
+        let before = self.outputs(cur).await.unwrap_or_default();
+        let before = before.iter().filter_map(|x| Some((x["key"].as_str()?.to_string(), x.get("value")?.clone()))).collect();
+        let handler = Arc::new(shadow_runtime::handlers::StaticHandler::new(self.store(), before));
+        let defs = FrozenDefs::of(&self.cb);
+        let mut turns = Turns::default();
         let mut outputs = vec![];
         let mut problems = vec![];
-        for d in linked.into_iter().filter(|d| seen.insert(d.key.clone())).take(MAX_STATIC_RECIPES) {
+        for d in recipes {
             let (defs, handler, recipe) = (defs.clone(), handler.clone(), d.clone());
             let made = turns.run(move || {
                 let rt = Runtime::new(defs, RuntimeOptions { handler, granted: None, fuel: None });
@@ -2746,12 +2771,21 @@ impl Environments {
     }
 
     /// What a server serves that can't serve `cur` yet, as its tables are still at an earlier
-    /// `version`: that one, as after a rollback to it. None if `cur` can't go back to it.
+    /// `version`: that one, as after a rollback to it. None if `cur` can't go back to it, or people would have to approve that.
     pub async fn before(&mut self, cur: &EnvRecord, version: &str) -> Result<Option<EnvRecord>> {
         let Some(at) = cur.history.iter().rposition(|h| h == version) else { return Ok(None) };
         let entries = self.restored(cur, at).await?;
         let mut was = self.back_at(cur, at, entries).await?;
         was.seq = cur.seq - 1;
+        let trust = self.trust().await?;
+        if let Some((trust, rule)) = trust.as_ref().and_then(|t| Some((t, t.rule(&cur.env)?))) {
+            self.cb.preload(was.entries.values()).await?;
+            was.approvals = align_history(cur.history.len(), cur.approval_history.as_ref()).swap_remove(at);
+            was.config.grants = self.granted_before(cur, at, &was).await?;
+            if check_vouched_for(trust, rule, &was).is_err() {
+                return Ok(None);
+            }
+        }
         Ok(Some(was))
     }
 

@@ -7,7 +7,7 @@ use crate::look::Look;
 use crate::records::{EnvRecord, Evidence};
 use crate::util::count;
 use serde_json::Value;
-use shadow_core::{nested, short_hash};
+use shadow_core::short_hash;
 use shadow_runtime::tablecheck::{Did, Moved, SqlState, read_sql_state};
 use shadow_store::ObjectStore;
 use std::time::Duration;
@@ -57,9 +57,10 @@ impl Stays {
 
 /// The evidence for the version that an environment has.
 pub async fn evidence(store: &dyn ObjectStore, r: &EnvRecord) -> Result<Option<Evidence>> {
-    let Some(h) = &r.evidence else { return Ok(None) };
-    let kept = store.get(&format!("evidence/{h}")).await.map_err(crate::store_err)?;
-    Ok(kept.and_then(|o| nested::from_str(&o.body).ok()))
+    match &r.evidence {
+        Some(h) => crate::env::evidence(store, h).await,
+        None => Ok(None),
+    }
 }
 
 /// Whether a server has to do something to a table before it can serve this version.

@@ -666,17 +666,25 @@ async fn resolve(st: &Arc<State>, rec: &EnvRecord, target: &Target) -> Result<St
             let gone = |name: &str| RunOut::Gone(format!("{name}, the job's function, is not in the version served"));
             // The promote wrote down what it runs that an older version queued, and nothing else
             // was reviewed for that.
-            if let Some(jobs) = &rec.jobs {
-                return match jobs.get(f) {
-                    Some(Some(now)) => Ok(now.clone()),
-                    Some(None) => Err(gone(&name_of(st, rec, f).await.unwrap_or_else(|| short_hash(f)))),
-                    None => Ok(f.clone()),
-                };
+            let instead = rec.jobs.as_ref().map(|jobs| jobs.get(f));
+            if let Some(None) = instead {
+                return Ok(f.clone());
             }
             let mut envs = st.envs.lock().await;
             let cur = envs.cb.get_ns(ns).await.map_err(RunOut::without)?;
-            if cur.values().any(|h| h == f) {
+            let served = |h: &String| cur.values().any(|x| x == h);
+            if served(f) {
                 return Ok(f.clone());
+            }
+            if let Some(Some(now)) = instead {
+                // People approve a version, and nothing that isn't in it.
+                if let Some(now) = now.as_ref().filter(|now| served(now))
+                    && envs.cb.takes_the_same(f, now).await.map_err(RunOut::without)?
+                {
+                    return Ok(now.clone());
+                }
+                drop(envs);
+                return Err(gone(&name_of(st, rec, f).await.unwrap_or_else(|| short_hash(f))));
             }
             // An older build promoted this: run what its name is now, if that takes the argument.
             for old in rec.history.iter().rev() {

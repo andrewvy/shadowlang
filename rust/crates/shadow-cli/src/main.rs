@@ -2099,18 +2099,7 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
                 rule.writes = rule.writes.iter().map(|made| names.called(made)).collect();
             }
             // Which values answer through an impl, as the evidence of the last promote names them.
-            let evidence = match &r.evidence {
-                Some(h) => ws
-                    .envs
-                    .cb
-                    .store
-                    .get(&format!("evidence/{h}"))
-                    .await
-                    .ok()
-                    .flatten()
-                    .and_then(|o| nested::from_str::<shadow_deploy::records::Evidence>(&o.body).ok()),
-                None => None,
-            };
+            let evidence = tables::evidence(&*ws.envs.cb.store, &r).await?;
             let responds = evidence.and_then(|e| e.responds).unwrap_or_default();
             let routed = shadow_deploy::env::routed_of(&mut ws.envs.cb, &r).await?;
             let mut on = vec![];

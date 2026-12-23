@@ -11,7 +11,7 @@ use shadow_db::SqlTables;
 use shadow_runtime::atomic::Transaction;
 use shadow_runtime::co::co_await;
 use shadow_runtime::eval::{Defs, EffectHandler, Error, rt_error};
-use shadow_runtime::value::{Value, text_cmp, to_json};
+use shadow_runtime::value::{AssetVal, DerivedVal, Value, from_json, text_cmp, to_json};
 use shadow_store::ObjectStore;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -106,6 +106,50 @@ impl Uploads {
 /// The largest saved file a recipe reads (`Asset.fromFile`): it holds all of it.
 const MAX_ASSET_FILE: i64 = 64 * 1024 * 1024;
 
+/// The recipes that the pages of the versions served always link, by key.
+#[derive(Default)]
+pub struct Made {
+    /// What promote made of them, and the scripts that this server made.
+    pub outputs: HashMap<String, serde_json::Value>,
+    /// What kind of file each is that promote made for one of them, by the hash of its bytes.
+    pub files: HashMap<String, String>,
+    /// Those that this server makes itself.
+    pub recipes: HashMap<String, Arc<DerivedVal>>,
+}
+
+impl Made {
+    /// Take in what the evidence of a promote has. Gives its files.
+    pub fn add(&mut self, outputs: &[serde_json::Value]) -> Vec<String> {
+        let mut files = vec![];
+        for x in outputs {
+            let (Some(key), Some(value)) = (x["key"].as_str(), x.get("value")) else { continue };
+            for a in from_json(value).iter().flat_map(files_in) {
+                files.push(a.meta.sha256.clone());
+                self.files.insert(a.meta.sha256.clone(), a.meta.media.clone());
+            }
+            self.outputs.insert(key.to_string(), value.clone());
+        }
+        files
+    }
+}
+
+/// The files in a value, in order: those in the inputs of its recipes too.
+pub fn files_in(v: &Value) -> Vec<Arc<AssetVal>> {
+    // Depth first, from a list: a value built by recursion nests deeply.
+    let (mut next, mut out) = (vec![v], vec![]);
+    while let Some(v) = next.pop() {
+        match v {
+            Value::Asset(a) => out.push(a.clone()),
+            Value::Derived(d) => next.push(&d.input),
+            Value::List(xs) => next.extend(xs.iter().rev()),
+            Value::Ctor(c) => next.extend(c.a.iter().rev()),
+            Value::Rec(r) => next.extend(r.values().collect::<Vec<_>>().into_iter().rev()),
+            _ => {}
+        }
+    }
+    out
+}
+
 pub struct LiveHandler {
     pub store: Arc<dyn ObjectStore>,
     pub env: String,
@@ -127,8 +171,7 @@ pub struct LiveHandler {
     /// What `Objects` reads and writes (`shadow serve --objects`), and `Seal`'s master key.
     pub objects: Option<Arc<dyn ObjectStore>>,
     pub master_key: Option<shadow_runtime::seal::MasterKey>,
-    /// Static recipes' outputs from the served versions' evidence (made by promote), by key.
-    pub statics: std::sync::RwLock<HashMap<String, serde_json::Value>>,
+    pub made: std::sync::RwLock<Made>,
     /// The environment's opened secrets, swapped in when its record names new ones.
     pub secrets: std::sync::RwLock<Arc<shadow_deploy::secrets::SecretSet>>,
     /// For `Http.read` and `Http.send` to an origin the environment names: never follows a
@@ -170,7 +213,7 @@ impl LiveHandler {
             streams: Default::default(),
             objects: None,
             master_key: None,
-            statics: Default::default(),
+            made: Default::default(),
             secrets: Default::default(),
             http_auth: reqwest::Client::builder()
                 .user_agent("shadowlang")
@@ -298,6 +341,22 @@ impl LiveHandler {
 /// `TimedOut` (another wait: `Request.withTimeout`).
 pub const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 impl LiveHandler {
+    /// Keep a file that a promote made with the app's data: the code store only has it while a version names it.
+    fn keep_file(&self, a: &AssetVal) -> Result<(), Error> {
+        let (own, made) = (output_key(&self.env, &a.meta.sha256), shadow_runtime::handlers::cache_output_key(&a.meta.sha256));
+        let (store, media) = (self.store.clone(), a.meta.media.clone());
+        let kept = async move {
+            if store.get(&own).await.map_err(|e| e.to_string())?.is_none()
+                && let Some(o) = store.get(&made).await.map_err(|e| e.to_string())?
+            {
+                let (_, bytes) = shadow_core::asset::read_asset_body(&made, &o.body)?;
+                store.put_if_absent(&own, &shadow_core::asset::asset_body(&media, &bytes)).await.map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        };
+        co_await(kept).map_err(|e: String| store_err(e))
+    }
+
     /// `Http.read` and `Http.send`: [origin, request, public only]. The request's credentials
     /// (`Request.withAuth`) go onto the wire only if the secret is for this origin. A workflow's
     /// call carries its key as `Idempotency-Key` (unless the program set one), the same when it
@@ -619,17 +678,20 @@ impl EffectHandler for LiveHandler {
             }
             // Recipes' outputs, kept by key in the environment's data (create-only: the first wins).
             "Derive.lookup" | "Derive.keep" => {
-                if op == "Derive.lookup"
-                    && let Some(j) = self.statics.read().unwrap().get(text(0).trim_start_matches("sh2_"))
-                {
-                    return Ok(Value::opt(shadow_runtime::value::from_json(j).ok()));
+                let made = if op == "Derive.lookup" { self.made.read().unwrap().outputs.get(text(0).trim_start_matches("sh2_")).cloned() } else { None };
+                if let Some(v) = made.and_then(|j| from_json(&j).ok()) {
+                    // Whoever asks can write it into the app's data, which then needs its files for longer than the code does.
+                    for a in files_in(&v) {
+                        self.keep_file(&a)?;
+                    }
+                    return Ok(Value::opt(Some(v)));
                 }
                 // Which script an island has is never read from the environment's data, where others may write.
                 let script = |v: &Value| matches!(v, Value::Asset(a) if a.h == shadow_runtime::island::ASSET);
                 if op == "Derive.keep"
                     && let Some(v) = args.get(1).filter(|v| script(v))
                 {
-                    self.statics.write().unwrap().insert(text(0).trim_start_matches("sh2_").to_string(), shadow_runtime::value::to_json(v));
+                    self.made.write().unwrap().outputs.insert(text(0).trim_start_matches("sh2_").to_string(), to_json(v));
                     return Ok(v.clone());
                 }
                 let key = derived_key(&self.env, &text(0));

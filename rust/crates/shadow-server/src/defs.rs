@@ -94,9 +94,12 @@ impl ServerDefs {
         cb.names(&names).term(handler)
     }
 
-    /// Whether the loaded code declares the asset whose bytes hash to `sha`.
-    pub fn declares_asset(&self, sha: &str) -> bool {
-        self.0.loaded.read().unwrap().values().any(|d| matches!(&**d, Def::Type(t) if t.asset.as_ref().is_some_and(|a| a.sha256 == sha)))
+    /// What kind of file the asset is whose bytes hash to `sha`, if the loaded code declares one.
+    pub fn asset_media(&self, sha: &str) -> Option<String> {
+        self.0.loaded.read().unwrap().values().find_map(|d| match &**d {
+            Def::Type(t) => t.asset.as_ref().filter(|a| a.sha256 == sha).map(|a| a.media.clone()),
+            _ => None,
+        })
     }
 
     /// The shas of every asset the loaded code declares.
