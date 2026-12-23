@@ -69,7 +69,7 @@ use shadow_runtime::co::co_await;
 use shadow_runtime::eval::{Defs, EffectHandler, Error, Runtime, each_reached, rt_error, rt_error_with};
 use shadow_runtime::grown;
 use shadow_runtime::rules::{BROKEN, Is, Rule, broken, listed, rules_of};
-use shadow_runtime::tablecheck::{Moved, sql_state_key};
+use shadow_runtime::tablecheck::{Did, Failed as FailedVersion, Moved, sql_state_key};
 use shadow_runtime::tables::{Edge, IDENTITY, check_texts, def_edges, find_path, has_nul, row_tag, table_edges};
 use shadow_runtime::value::{Value, plain_json, stringify, to_json};
 use shadow_store::ObjectStore;
@@ -232,8 +232,10 @@ pub struct PrepareStep {
     pub kept: usize,
     /// Rows given back fields that were kept when the table left this shape.
     pub restored: usize,
-    /// If this is about one of the table's rules (`indexed`), what became of it.
+    /// If this is about one of the table's rules (`indexed`), what became of it, in names and counts.
     pub says: Option<String>,
+    /// What the database said, if the table goes without the rule because of that.
+    pub because: Option<String>,
 }
 
 impl PrepareStep {
@@ -246,6 +248,10 @@ impl PrepareStep {
             kept: self.kept,
             restored: self.restored,
         }
+    }
+
+    fn did(&self) -> Option<Did> {
+        self.says.clone().map(|what| Did { table: self.table.clone(), what })
     }
 }
 
@@ -283,8 +289,21 @@ fn db_err(e: String) -> Error {
     rt_error("runtime", e)
 }
 
+/// `msg` is of names and counts alone ([`told`]).
 fn migration_err(msg: String, detail: &[(&str, &str)]) -> Error {
     rt_error_with("migration", msg, detail)
+}
+
+/// The same for a message with more than that in it. `told` is what others get to hear.
+fn private_err(msg: String, told: &str, detail: &[(&str, &str)]) -> Error {
+    migration_err(msg, &[detail, &[("told", told)]].concat())
+}
+
+/// Why tables could not be made what a version needs, for others than who reads this server's log:
+/// in names and counts, never with a row's key or what is in it. None if there is no more to say.
+pub fn told(e: &Error) -> Option<String> {
+    let known = matches!(e.code.as_str(), "migration" | "rules");
+    known.then(|| e.detail.get("told").and_then(Json::as_str).map_or_else(|| e.message(), str::to_string))
 }
 
 fn text(v: Option<&SqlValue>) -> String {
@@ -387,6 +406,19 @@ impl<'a> Read<'a> {
     }
 }
 
+/// What the store learns of preparing tables besides what the database holds.
+#[derive(Default)]
+struct Came {
+    /// The version that they were made for last, and what that did.
+    version: Option<String>,
+    moved: Vec<Moved>,
+    did: Vec<Did>,
+    /// The version tried since, if it failed.
+    failed: Option<FailedVersion>,
+    /// The version that takes more than a moment.
+    going: Option<String>,
+}
+
 pub struct SqlTables {
     db: Box<dyn Database>,
     where_: String,
@@ -397,8 +429,8 @@ pub struct SqlTables {
     known: KnownTables,
     /// The version last prepared, with its entries.
     prepared: Mutex<Option<String>>,
-    /// The version whose tables this engine migrated last, and what that did.
-    moved: Mutex<(Option<String>, Vec<Moved>)>,
+    /// What came of the last versions that this engine was given.
+    came: Mutex<Came>,
     pub(crate) queues: Queues,
     /// The rules of each table that has some, by its definition.
     rules: Mutex<HashMap<String, Arc<[Rule]>>>,
@@ -544,7 +576,7 @@ impl SqlTables {
             store,
             known: KnownTables::default(),
             prepared: Mutex::new(None),
-            moved: Mutex::new((None, vec![])),
+            came: Mutex::default(),
             queues: Queues::default(),
             rules: Mutex::default(),
         };
@@ -763,13 +795,48 @@ impl SqlTables {
     pub fn prepare(&self, entries: &IndexMap<String, String>, version: &str, before: &[String], after: &[String]) -> Result<Vec<PrepareStep>, Error> {
         let id = json!([version, entries]).to_string();
         if self.prepared.lock().unwrap().as_deref() == Some(id.as_str()) {
+            // They never left it, but a try to bring them to another version may have failed.
+            let mut came = self.came.lock().unwrap();
+            let over = came.failed.take().is_some() | came.going.take().is_some();
+            drop(came);
+            if over {
+                self.publish();
+            }
             return Ok(vec![]);
         }
+        let (steps, new) = self.bring_all(entries, version, before, after).inspect_err(|e| {
+            let failed = Some(FailedVersion { version: version.into(), why: told(e), at: iso_now() });
+            let mut came = self.came.lock().unwrap();
+            (came.failed, came.going) = (failed, None);
+            drop(came);
+            self.publish();
+        })?;
+        *self.prepared.lock().unwrap() = Some(id);
+        let was = std::mem::take(&mut *self.came.lock().unwrap());
+        if new || was.failed.is_some() || was.going.is_some() || steps.iter().any(|s| s.action != "kept") {
+            let moved = steps.iter().filter(|s| s.action == "migrated").map(PrepareStep::moved).collect();
+            let did = steps.iter().filter_map(PrepareStep::did).collect();
+            *self.came.lock().unwrap() = Came { version: Some(version.into()), moved, did, ..Came::default() };
+            self.publish();
+        } else {
+            *self.came.lock().unwrap() = was;
+        }
+        Ok(steps)
+    }
+
+    /// Preparing this version takes long: the store should know that somebody is at it.
+    pub fn takes_long(&self, version: &str) {
+        self.came.lock().unwrap().going = Some(version.into());
+        self.publish();
+    }
+
+    /// What [`Self::prepare`] does to the database, and whether that was at another version before.
+    fn bring_all(&self, entries: &IndexMap<String, String>, version: &str, before: &[String], after: &[String]) -> Result<(Vec<PrepareStep>, bool), Error> {
         let window = &[before, after].concat();
         let found = tables_in(self.defs.as_ref(), entries.values())?;
         found.values().flatten().try_for_each(|(h, _)| self.rules(h).map(|_| ()))?;
         let mut c = self.conn()?;
-        let steps = self.migrate(&mut c, Lock::Migration, |c| {
+        self.migrate(&mut c, Lock::Migration, |c| {
             // It ran on this version, or on one it was rolled back from.
             let last = meta(c, "version")?;
             let back = last.as_ref().is_some_and(|l| l == version || after.contains(l));
@@ -787,20 +854,12 @@ impl SqlTables {
             }
             self.forget_versions(c, &found, version, window)?;
             out.extend(self.keep_rules(c, &found, back)?);
-            if last.as_deref() != Some(version) {
+            let new = last.as_deref() != Some(version);
+            if new {
                 set_meta(c, "version", version)?;
             }
-            Ok(out)
-        });
-        drop(c);
-        let steps = steps?;
-        *self.prepared.lock().unwrap() = Some(id);
-        if steps.iter().any(|s| s.action != "kept") {
-            let moved = steps.iter().filter(|s| s.action == "migrated").map(PrepareStep::moved).collect();
-            *self.moved.lock().unwrap() = (Some(version.to_string()), moved);
-            self.publish();
-        }
-        Ok(steps)
+            Ok((out, new))
+        })
     }
 
     fn bring(&self, c: &mut Conn, d: &TableDef, h: &str, version: &str) -> Result<Vec<PrepareStep>, Error> {
@@ -815,6 +874,7 @@ impl SqlTables {
             kept: 0,
             restored: 0,
             says: None,
+            because: None,
         };
         let Some(cur) = self.held(c, &d.name)? else {
             self.create(c, d, h, version)?;
@@ -1025,7 +1085,11 @@ impl SqlTables {
                         Value::Text(s) => s.to_string(),
                         other => stringify(&to_json(other)),
                     };
-                    migration_err(format!("table {name}: migrating the row with key {ks} failed: {}", e.message()), &[("table", name), ("key", &kt)])
+                    private_err(
+                        format!("table {name}: migrating the row with key {ks} failed: {}", e.message()),
+                        &format!("table {name}: the migration of one of its rows failed"),
+                        &[("table", name), ("key", &kt)],
+                    )
                 })?;
                 let mut values = vec![encode_key(&to.layout, &k)?];
                 values.extend(encode_row(&self.types, &to.layout, &next)?);
@@ -1063,8 +1127,8 @@ impl SqlTables {
         let (done, kept, restored) = if stay { (self.count(c, name, Expr::True)? as usize, 0, 0) } else { self.copy(c, at, &to)? };
         self.forget_kept(c, name, &to.shape)?;
         let action = if to.shape == at.shape { "rewritten" } else { "migrated" };
-        let (from, says) = (Some(at.shape.clone()), None);
-        let step = PrepareStep { table: name.clone(), action, from, to: to.shape.clone(), rows: Some(done), kept, restored, says };
+        let from = Some(at.shape.clone());
+        let step = PrepareStep { table: name.clone(), action, from, to: to.shape.clone(), rows: Some(done), kept, restored, says: None, because: None };
         if to.shape == at.shape {
             return Ok((Held { layout: to.layout, ..at.clone() }, step));
         }
@@ -1180,6 +1244,7 @@ impl SqlTables {
             kept: 0,
             restored: 0,
             says: Some(says),
+            because: None,
         };
         let mut out = vec![];
         for name in has {
@@ -1195,18 +1260,21 @@ impl SqlTables {
                 out.push(did(format!("{index} is new")));
                 continue;
             };
-            let refuse = |why: String| migration_err(format!("table {table}: {why}"), &[("table", table)]);
-            let failed = format!("{index} could not be made: {}", e.message);
-            if run(c, Stmt::Undo(1)).is_err() {
-                return Err(refuse(failed)); // The connection is gone.
-            }
+            let failed = || {
+                let told = format!("table {table}: {index} could not be made");
+                private_err(format!("{told}: {}", e.message), &told, &[("table", table)])
+            };
+            run(c, Stmt::Undo(1)).map_err(|_| failed())?; // Or the connection is gone.
             let alike = if unique { counted(Some(run(c, Stmt::CountAlike { table: table.into(), columns })?)) } else { 0 };
             let alike = Some(alike).filter(|n| *n > 0).map(|n| format!("{n} rows have the same {fields} as another row"));
             if anyway {
-                out.push(did(format!("it goes without {index}, because {}", alike.unwrap_or(e.message))));
+                let because = alike.is_none().then(|| e.message.clone());
+                let why = alike.unwrap_or_else(|| "it could not be made".into());
+                out.push(PrepareStep { because, ..did(format!("it goes without {index}, because {why}")) });
                 continue;
             }
-            return Err(refuse(alike.map_or(failed, |alike| format!("{alike}, and this version says that no two may"))));
+            let Some(alike) = alike else { return Err(failed()) };
+            return Err(migration_err(format!("table {table}: {alike}, and this version says that no two may"), &[("table", table)]));
         }
         Ok(out)
     }
@@ -1331,10 +1399,14 @@ impl SqlTables {
             }
         }
         let mut out = json!({ "engine": self.engine(), "tables": tables, "edges": edges, "at": iso_now() });
-        if let (Some(version), moved) = &*self.moved.lock().unwrap() {
-            out["version"] = json!(version);
-            out["moved"] = json!(moved);
+        let version = meta(&mut c, "version")?;
+        let came = self.came.lock().unwrap();
+        if came.version.is_some() && came.version == version {
+            out["moved"] = json!(came.moved);
+            out["did"] = json!(came.did);
         }
+        let more = [("version", json!(version)), ("failed", json!(came.failed)), ("going", json!(came.going))];
+        more.into_iter().filter(|(_, v)| !v.is_null()).for_each(|(k, v)| out[k] = v);
         Ok(out)
     }
 

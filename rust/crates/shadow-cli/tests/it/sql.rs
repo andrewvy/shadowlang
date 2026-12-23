@@ -1,9 +1,10 @@
 //! `shadow serve --db`: typed tables in SQLite, served by one server after another. Each
 //! migrates what the one before wrote, up through a migration and back down on rollback.
 
+use shadow_core::short_hash;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 
 const V1: &str = r#"type Link = { url: Text, hits: Int }
@@ -20,9 +21,13 @@ fn add(code: Text, url: Text): Bool / {Db} { Table.insert(links, code, Link { ur
 fn get(code: Text): Option<Link> / {Db} { Table.get(links, code) }
 "#;
 
+fn run(work: &Path, args: &[&str]) -> Output {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_shadow"));
+    c.args(args).current_dir(work).env("SHADOW_HOME", work.join(".shadow")).env("NO_COLOR", "1").output().unwrap()
+}
+
 fn shadow(work: &Path, args: &[&str]) -> String {
-    let o =
-        Command::new(env!("CARGO_BIN_EXE_shadow")).args(args).current_dir(work).env("SHADOW_HOME", work.join(".shadow")).env("NO_COLOR", "1").output().unwrap();
+    let o = run(work, args);
     assert!(o.status.success(), "shadow {}: {}{}", args.join(" "), String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
     String::from_utf8_lossy(&o.stdout).into()
 }
@@ -145,6 +150,53 @@ async fn serves_tables_from_postgres_and_migrates_them_between_servers() {
     let Some(db) = postgres() else { return };
     let tmp = tempfile::tempdir().unwrap();
     between_servers(tmp.path(), &db, "postgres").await;
+}
+
+/// The first version, but that no two links may have the same address.
+const UNIQUE: &str = r#"type Plan = { rule: Text, paths: List<List<Text>> }
+fn unique(path: List<Text>): TableRule<Text, Link> { TableRule { plan: Json.from(Plan { rule: "unique", paths: [path] }), tables: [] } }
+#[unique(["url"])]
+table links: Table<Text, Link>
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_promote_ends_with_an_error_if_the_server_cannot_change_the_tables() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (work, db) = (tmp.path(), format!("sqlite:{}", tmp.path().join("app.db").display()));
+    std::fs::write(work.join("v1.shd"), V1).unwrap();
+    std::fs::write(work.join("unique.shd"), UNIQUE).unwrap();
+    shadow(work, &["init"]);
+    shadow(work, &["edit", "v1.shd"]);
+    shadow(work, &["env", "create", "live", "--grant", "Db", "--route", "POST /l/:code=add", "--route", "GET /l/:code=get"]);
+    shadow(work, &["promote", "live"]);
+    let version = || json(&shadow(work, &["env", "show", "live", "--json"]))["ns"].as_str().unwrap().to_string();
+    let v1 = version();
+    let s = Srv::of("live", work, &db);
+    for code in ["x", "y"] {
+        assert_eq!(s.post(&format!("/l/{code}"), "https://same").await, "true");
+    }
+
+    shadow(work, &["edit", "unique.shd"]);
+    let ends = |args: &[&str]| {
+        let o = run(work, args);
+        (o.status.code(), String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    let (code, said) = ends(&["promote", "live"]);
+    let why = "table links: 2 rows have the same `url` as another row, and this version says that no two may";
+    let end = format!(
+        "\n    rules: +unique on `url`\npromoted: live now serves {}\n  the server stays on {}: {why}\n  \
+         Once that is put right, it goes on by itself. To take the change back: shadow rollback live\n",
+        short_hash(&version()),
+        short_hash(&v1)
+    );
+    assert!(code == Some(1) && said.ends_with(&end), "{code:?} {said}");
+    assert_eq!(json(&s.get("/l/x").await), serde_json::json!({ "url": "https://same", "hits": 0 }));
+
+    // The tables never left the version that it goes back to.
+    assert_eq!(ends(&["rollback", "live"]), (Some(0), format!("rolled back live to {}\n", short_hash(&v1))));
+    let (code, said) = ends(&["forward", "live", "--json"]);
+    assert_eq!((code, &json(&said)["stays"]), (Some(1), &serde_json::json!([{ "on": v1, "why": why }])));
+    s.stop();
 }
 
 async fn between_servers(work: &Path, db: &str, engine: &str) {

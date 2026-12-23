@@ -88,8 +88,13 @@ fn read(by: &str, name: &str, said: &str, from: Option<&CameFrom>) -> Option<(Ke
     }
     let at = at.map(|u| u.as_str().trim_end_matches('/').to_string());
     let stays = v["stays"].as_str().filter(|s| ["update", "tables", "secrets"].contains(s));
+    // Its own words, on one line.
+    let why = v["why"].as_str().filter(|w| stays.is_some() && !w.contains(char::is_control));
     let (ns, seq) = (word("ns", b"_"), v["seq"].as_u64());
-    let shown = json!({ "name": name, "by": by, "host": host, "ns": ns, "seq": seq, "at": at, "shared": v["shared"] == true, "newest": v["newest"].as_u64(), "stays": stays });
+    let mut shown = json!({ "name": name, "by": by, "host": host, "ns": ns, "seq": seq, "at": at, "shared": v["shared"] == true, "newest": v["newest"].as_u64(), "stays": stays });
+    if let Some(why) = why {
+        shown["why"] = json!(why);
+    }
     Some((Key { by: by.into(), host: host.into(), at }, shown))
 }
 
@@ -140,6 +145,11 @@ mod tests {
         all.note("dev", "agent:x", Some(r#"{"host": "a", "ns": "<b>", "seq": "<b>", "at": "javascript:alert(1)", "newest": -1, "stays": "because"}"#), None);
         let x = json!({ "name": "x", "by": "agent:x", "host": "a", "ns": null, "seq": null, "at": null, "shared": false, "newest": null, "stays": null });
         assert_eq!(all.of("dev"), [x]);
+        // It can say more about what keeps it, in words that a terminal can show.
+        for (why, there) in [("table notes: 2 rows are alike", true), ("\u{1b}[2Jgone", false)] {
+            all.note("beta", web1, Some(&json!({ "host": "a", "stays": "tables", "why": why }).to_string()), None);
+            assert_eq!(all.of("beta")[0].get("why"), there.then_some(&json!(why)));
+        }
         for no in ["", "web1", r#"{"host": "<b>"}"#, r#"{"ns": "sh2_ab"}"#, &format!(r#"{{"host": "a", "x": "{}"}}"#, "x".repeat(LONGEST))] {
             all.note("live", web1, Some(no), None);
         }

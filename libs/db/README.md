@@ -121,9 +121,17 @@ On Postgres, the texts of a row in an index have at most about 2,700 bytes toget
 
 ## New rules for a table with rows
 
-A rule holds from the next promote on, for the rows that are there too. If some of them break it, the server goes on with the version before, and its log says how many there are. Change those rows, and promote again. A rollback never waits for a rule.
+A rule holds from the next promote on, for the rows that are there too. If some of them break it, the server goes on with the version before, and `shadow promote` ends with an error that says how many there are:
 
-While the database makes an index, requests wait: a second or two for a million rows.
+```text
+promoted: live now serves #f40910f487
+  the server stays on #8da0228bec: table invoices: 3 rows have the same `number` as another row, and this version says that no two may
+  Once that is put right, it goes on by itself. To take the change back: shadow rollback live
+```
+
+A rollback never waits for a rule.
+
+While the database makes an index, the version before goes on answering, and requests that write wait: a second or two for a million rows.
 
 ## Transactions
 
