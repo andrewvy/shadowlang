@@ -64,7 +64,7 @@ async fn a_handlers_value_is_answered_as_its_types_are_written() {
     let (srv, _dir) = web::serve_app_granting(APP, ROUTES, &[], web::local()).await;
     let c = reqwest::Client::new();
     let item = |name: &str| json!({ "name": name, "price": "350c", "was": null });
-    let not_found = json!("not found\n");
+    let not_found = json!({ "error": { "code": "not_found", "message": "not found" } });
     for (path, status, want) in [
         ("/item/a", 200, item("a")),
         ("/item/none", 404, not_found.clone()),
@@ -87,7 +87,7 @@ async fn a_handlers_value_is_answered_as_its_types_are_written() {
         let (got, kind) = (r.status().as_u16(), r.headers()["content-type"].to_str().unwrap().to_string());
         let text = r.text().await.unwrap();
         assert_eq!((got, serde_json::from_str(&text).unwrap_or(Value::String(text))), (status, want), "{path}");
-        assert_eq!(kind.starts_with("application/json"), !["/item/none", "/kept/none", "/r/items/none", "/text"].contains(&path), "{path}: {kind}");
+        assert_eq!(kind.starts_with("application/json"), path != "/text", "{path}: {kind}");
     }
     srv.stop().await;
 }

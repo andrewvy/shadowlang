@@ -132,7 +132,7 @@ async fn result_handlers_answer_ok_as_its_value_and_err_as_a_json_error() {
     assert_eq!((s, v), (403, err("forbidden", "not yours")));
     let r = get("/not-an-error").await.unwrap();
     assert_eq!(r.status().as_u16(), 500);
-    assert!(r.text().await.unwrap().starts_with("internal error"));
+    assert!(r.text().await.unwrap().starts_with(r#"{"error":{"code":"internal","message":"internal error (error "#));
 
     // Result<T, Response>: the error response as it is; Response.fromError by hand.
     let r = get("/pay").await.unwrap();

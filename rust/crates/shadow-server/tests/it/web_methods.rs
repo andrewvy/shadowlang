@@ -94,8 +94,7 @@ test app.errorHelpersAnswerJson {
 
 test app.noRoute {
   let res = Router.handle(app.router(), Request.new("GET", "/nope", ""));
-  let page = Router.handle(app.router(), Request.withHeader(Request.new("GET", "/nope", ""), "accept", "text/html,*/*"));
-  Response.status(res) == 404 && Response.body(res) == "{\"error\":{\"code\":\"not_found\",\"message\":\"no route for GET /nope\"}}" && Response.body(page) == "no route\n"
+  Response.status(res) == 404 && Response.body(res) == "{\"error\":{\"code\":\"not_found\",\"message\":\"no route for GET /nope\"}}"
 }
 "#;
 

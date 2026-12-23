@@ -7,7 +7,6 @@ use shadow_runtime::multipart::{Event, Form};
 use shadow_runtime::value::{Fields, Value};
 use std::sync::Arc;
 
-pub const TEXT: &str = "text/plain; charset=utf-8";
 /// Request bodies larger than this are refused with 413 before any code runs.
 pub const MAX_BODY: usize = 1024 * 1024;
 /// Multipart uploads may be larger, up to this.

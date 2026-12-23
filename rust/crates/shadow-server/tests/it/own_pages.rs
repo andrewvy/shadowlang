@@ -1,6 +1,6 @@
 //! What the server says itself, where no code of the app answers. A person whose browser asks for
 //! a page gets a page, and who develops the app on this machine reads there what went wrong. A
-//! program gets text or JSON.
+//! program gets every error in one form, `{"error": {"code": .., "message": ..}}`.
 
 use crate::web;
 use shadow_server::ServeOptions;
@@ -14,9 +14,24 @@ fn app.reads(n: Int, found: Int): Int / {Db} { if n == 0 { found } else { app.re
 fn app.slow(req: Request): Text / {Db} { Int.toText(app.reads(100000, 0)) }
 fn app.slowSave(req: Request): Text / {Db} { Db.put("k", "v"); app.slow(req) }
 
+fn app.find(id: Text): Option<Text> { if id == "a" { Some("found") } else { None } }
+fn app.gone(id: Text): Response { Response.notFound("no note " ++ id) }
+
 fn app.who(req: Request): Result<Text, HttpError> { Ok("morgan") }
 fn app.mine(who: Text, req: Request): Text { Int.toText(app.divide(0)) }
-fn app.router(): Router { Router.routes([Route.with(app.who, Router.routes([Route.get("/mine", app.mine)]))]) }
+type At = { id: Text }
+fn app.kept(who: Text, at: Path<At>): Option<Text> { app.find(at.value.id) }
+fn app.router(): Router {
+  let mine = Router.routes([Route.get("/mine", app.mine), Route.get("/kept/:id", app.kept)]);
+  Router.layer(Router.routes([Route.with(app.who, mine)]), Layer.requestId)
+}
+
+/// A test gets what a program gets.
+test app.oneForm {
+  let get = fn(path: Text) => Response.body(Router.handle(app.router(), Request.withHeader(Request.get(path), "accept", "text/html")));
+  let error = fn(message: Text) => "{\"error\":{\"code\":\"not_found\",\"message\":\"" ++ message ++ "\"}}";
+  get("/kept/a") == "found" && get("/kept/b") == error("not found") && get("/nope") == error("no route for GET /nope")
+}
 "#;
 
 const ROUTES: &[(&str, &str)] = &[
@@ -26,9 +41,15 @@ const ROUTES: &[(&str, &str)] = &[
     ("POST /save", "app.save"),
     ("GET /slow", "app.slow"),
     ("POST /slow", "app.slowSave"),
+    ("GET /notes/:id", "app.find"),
+    ("GET /gone/:id", "app.gone"),
 ];
 
 const BROWSER: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+
+fn error(code: &str, message: &str) -> String {
+    format!(r#"{{"error":{{"code":"{code}","message":"{message}"}}}}"#)
+}
 
 /// The status, one header and the body of an answer.
 async fn ask(url: &str, method: reqwest::Method, headers: &[(&str, &str)], header: &str) -> (u16, String, String) {
@@ -42,7 +63,7 @@ async fn ask(url: &str, method: reqwest::Method, headers: &[(&str, &str)], heade
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_browser_gets_a_page_and_a_program_a_line() {
+async fn a_browser_gets_a_page_and_a_program_json() {
     use reqwest::Method as M;
     let (srv, _dir) = web::serve_app_granting(APP, ROUTES, &["Db"], web::local()).await;
     let at = |path: &str| format!("http://{}{path}", srv.addr);
@@ -55,7 +76,7 @@ async fn a_browser_gets_a_page_and_a_program_a_line() {
     // The reason is in the server's log only.
     assert!(!body.contains("division") && !body.contains("app.tenth"), "{body}");
     let (_, id, body) = ask(&at("/tenth/0"), M::GET, &[], "x-shadow-error").await;
-    assert_eq!(body, format!("internal error (error {id})\n"));
+    assert_eq!(body, error("internal", &format!("internal error (error {id})")));
     for (name, value) in [("content-type", "text/html; charset=utf-8"), ("cache-control", "no-store"), ("x-shadow-env", "prod")] {
         assert_eq!(ask(&at("/tenth/0"), M::GET, &page, name).await.1, value);
     }
@@ -66,18 +87,29 @@ async fn a_browser_gets_a_page_and_a_program_a_line() {
 
     // An address nobody has: no route, another method's, or one with a word for a number.
     for (path, status, line) in [
-        ("/nope", 404, r#"{"error":{"code":"not_found","message":"no route for GET /nope"}}"#),
-        ("/save", 405, r#"{"error":{"code":"method_not_allowed","message":"/save does not take GET; it takes POST, OPTIONS"}}"#),
-        ("/tenth/x", 400, "n must be a whole number\n"),
+        ("/nope", 404, error("not_found", "no route for GET /nope")),
+        ("/save", 405, error("method_not_allowed", "/save does not take GET; it takes POST, OPTIONS")),
+        ("/tenth/x", 400, error("bad_request", "n must be a whole number")),
+        // Nor has it what a handler answers `None` for, also behind a guard and a layer.
+        ("/notes/b", 404, error("not_found", "not found")),
+        ("/kept/b", 404, error("not_found", "not found")),
     ] {
         let (s, _, body) = ask(&at(path), M::GET, &page, "x").await;
         assert!(
             s == status && body.contains(&format!("<h1>Page not found</h1><p>There is nothing at {path}.</p><nav><a href=\"/\">Home</a></nav></main>")),
             "{body}"
         );
-        let (s, _, body) = ask(&at(path), M::GET, &[], "x").await;
-        assert_eq!((s, body.as_str()), (status, line));
+        assert_eq!(ask(&at(path), M::GET, &[], "content-type").await, (status, "application/json".into(), line));
     }
+    // A layer's headers stay, and what the app says itself is what it says.
+    assert_eq!(ask(&at("/kept/b"), M::GET, &[page[0], ("x-request-id", "r-7")], "x-request-id").await.1, "r-7");
+    assert_eq!(ask(&at("/gone/b"), M::GET, &page, "content-type").await, (404, "application/json".into(), error("not_found", "no note b")));
+    // What no code of the app reads: a body that is too large.
+    let send = |accept| reqwest::Client::new().post(at("/save")).header("accept", accept).body(vec![b'x'; 1024 * 1024 + 1]).send();
+    let large = send("*/*").await.unwrap();
+    assert_eq!(large.status(), 413);
+    assert_eq!(large.text().await.unwrap(), error("too_large", "request body larger than 1048576 bytes"));
+    assert!(send(BROWSER).await.unwrap().text().await.unwrap().contains("<h1>That is too large</h1>"));
     srv.stop().await;
 }
 
@@ -96,12 +128,16 @@ async fn its_developer_reads_on_the_page_what_went_wrong() {
     }
     let (_, _, body) = ask(&at("/tenth/x"), M::GET, &page, "x").await;
     assert!(body.contains("<section><h2>n must be a whole number</h2></section>"), "{body}");
+    for (path, route, name) in [("/notes/b", "/notes/:id", "app.find"), ("/kept/b", "/kept/:id", "app.kept")] {
+        let (_, _, body) = ask(&at(path), M::GET, &page, "x").await;
+        assert!(body.contains(&format!("<section><h2>GET {route} answered None</h2><pre>shadow view {name}</pre></section>")), "{body}");
+    }
     let (_, _, body) = ask(&at("/nope?a=1"), M::GET, &page, "x").await;
-    assert!(body.contains("<h2>No route takes GET /nope</h2><ul><li>GET <a href=\"/\">/</a></li><li>GET <a href=\"/mine\">/mine</a></li>"), "{body}");
+    assert!(body.contains("<h2>No route takes GET /nope</h2><ul><li>GET <a href=\"/\">/</a></li><li>GET /gone/:id</li>"), "{body}");
     assert!(body.contains("<li>POST /slow</li><li>GET /tenth/:n</li></ul><pre>shadow view app.router</pre></section>"), "{body}");
 
     // Nobody else reads it: not a program, and not who comes through a proxy or by another name.
-    assert!(ask(&at("/tenth/0"), M::GET, &[], "x").await.2.starts_with("internal error (error "));
+    assert!(ask(&at("/tenth/0"), M::GET, &[], "x").await.2.contains(r#""message":"internal error (error "#));
     for other in [("x-forwarded-for", "203.0.113.9"), ("host", "app.example")] {
         let (_, _, body) = ask(&at("/tenth/0"), M::GET, &[page[0], other], "x").await;
         assert!(body.contains("Something went wrong") && !body.contains("<section>"), "{body}");
