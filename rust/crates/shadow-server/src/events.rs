@@ -15,7 +15,11 @@
 //! A store that gives no answer says nothing about a topic, so it is asked again. Taken for a
 //! topic without events, or an entry that isn't there, an outage would bring old events back or
 //! lose new ones.
+//!
+//! What is new waits in memory only as long as the client has room for it ([Mailbox]). One that is
+//! too slow for that gets the rest from the log, as if it had come back just then.
 
+use crate::queue::{Offer, Queue};
 use serde_json::{Value, json};
 use shadow_core::StoredObject;
 use shadow_runtime::tables::key_name;
@@ -25,7 +29,6 @@ use shadow_store::recent::Recent;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
-use tokio::sync::mpsc::UnboundedSender;
 
 pub const MAX_EVENT: usize = 64 * 1024;
 pub const HOLE_MS: i64 = 10_000;
@@ -35,9 +38,18 @@ const HEADS: usize = 10_000;
 
 #[derive(Clone, Debug)]
 pub struct Delivered {
-    pub topic: String,
+    pub topic: Arc<str>,
     pub seq: i64,
-    pub data: String,
+    pub data: Arc<str>,
+}
+
+/// Where the events of all topics that a client follows wait for it.
+pub type Mailbox = Queue<Delivered>;
+
+impl Delivered {
+    fn bytes(&self) -> usize {
+        self.topic.len() + self.data.len()
+    }
 }
 
 enum Entry {
@@ -97,7 +109,7 @@ fn now_ms() -> i64 {
 
 struct Listener {
     id: u64,
-    tx: UnboundedSender<Delivered>,
+    mailbox: Mailbox,
     /// It is still being told what it missed, and gets nothing else until then.
     behind: bool,
 }
@@ -241,7 +253,7 @@ impl EventHub {
     /// Follow a topic. With `after`, entries after that sequence number are delivered first
     /// (a reconnecting client); otherwise only new ones. While the store gives no answer there is
     /// nothing to deliver, and it begins once the store does.
-    pub async fn subscribe(self: &Arc<Self>, topic: &str, tx: UnboundedSender<Delivered>, after: Option<i64>) -> Result<Subscription, String> {
+    pub async fn subscribe(self: &Arc<Self>, topic: &str, mailbox: Mailbox, after: Option<i64>) -> Result<Subscription, String> {
         self.dir(topic)?;
         let known = self.state.lock().unwrap().topics.get(topic).and_then(|t| t.seen);
         let seen = match known {
@@ -254,22 +266,22 @@ impl EventHub {
         let t = st.topics.entry(topic.into()).or_insert(Topic { seen, gap_since: None, listeners: vec![] });
         t.seen = t.seen.or(seen);
         let behind = after.filter(|a| t.seen.is_none_or(|seen| *a < seen));
-        t.listeners.push(Listener { id, tx: tx.clone(), behind: behind.is_some() });
+        t.listeners.push(Listener { id, mailbox: mailbox.clone(), behind: behind.is_some() });
         drop(st);
         if let Some(at) = behind {
-            self.rt.spawn(self.clone().catch_up(topic.into(), id, tx, at));
+            self.rt.spawn(self.clone().catch_up(topic.into(), id, mailbox, at));
         }
         Ok(Subscription { hub: Arc::downgrade(self), topic: topic.into(), id })
     }
 
-    /// Send a listener what came after entry `at`, from the log, until it is where the others are.
-    /// It joins them under one lock, so it sees every entry once and in order.
-    async fn catch_up(self: Arc<Self>, topic: String, id: u64, tx: UnboundedSender<Delivered>, mut at: i64) {
+    /// Send a listener what came after entry `at`, from the log and as it has room for it, until it
+    /// is where the others are. It joins them under one lock, so it sees every entry once and in order.
+    async fn catch_up(self: Arc<Self>, topic: Arc<str>, id: u64, mailbox: Mailbox, mut at: i64) {
         let mut gap_since = None;
         loop {
             let seen = {
                 let mut st = self.state.lock().unwrap();
-                let Some(t) = st.topics.get_mut(&topic) else { return };
+                let Some(t) = st.topics.get_mut(&*topic) else { return };
                 let Some(l) = t.listeners.iter_mut().find(|l| l.id == id) else { return };
                 if t.seen.is_some_and(|seen| at >= seen) {
                     l.behind = false;
@@ -284,10 +296,12 @@ impl EventHub {
             match next {
                 Ok(Some((seq, data))) => {
                     at = seq;
-                    if let Some(data) = data
-                        && tx.send(Delivered { topic: topic.clone(), seq, data }).is_err()
-                    {
-                        return;
+                    if let Some(data) = data {
+                        let e = Delivered { topic: topic.clone(), seq, data: data.into() };
+                        let bytes = e.bytes();
+                        if !mailbox.put(e, bytes).await {
+                            return;
+                        }
                     }
                 }
                 Ok(None) | Err(_) => tokio::time::sleep(self.poll).await,
@@ -329,7 +343,7 @@ impl EventHub {
     }
 
     /// Deliver what is new on one topic, in order.
-    async fn deliver(&self, topic: &str) -> Result<(), String> {
+    async fn deliver(self: &Arc<Self>, topic: &str) -> Result<(), String> {
         let head = self.head(topic).await?;
         loop {
             let (seen, mut gap_since) = {
@@ -350,8 +364,21 @@ impl EventHub {
             let Some((seq, data)) = next? else { return Ok(()) };
             t.seen = Some(seq);
             if let Some(data) = data {
-                let ev = Delivered { topic: topic.into(), seq, data };
-                t.listeners.retain(|l| l.behind || l.tx.send(ev.clone()).is_ok());
+                let e = Delivered { topic: topic.into(), seq, data: data.into() };
+                t.listeners.retain_mut(|l| {
+                    if l.behind {
+                        return true;
+                    }
+                    match l.mailbox.offer(e.clone(), e.bytes()) {
+                        Offer::Taken => true,
+                        Offer::Gone => false,
+                        Offer::NoRoom => {
+                            l.behind = true;
+                            self.rt.spawn(self.clone().catch_up(e.topic.clone(), l.id, l.mailbox.clone(), seq - 1));
+                            true
+                        }
+                    }
+                });
             }
         }
     }
@@ -394,19 +421,19 @@ mod tests {
         let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
         let hub = EventHub::new(store.clone(), "prod", 20, HOLE_MS);
         hub.publish("chat", "before").await.unwrap();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = Mailbox::new();
         let _s = hub.subscribe("chat", tx, None).await.unwrap();
         hub.publish("chat", "one").await.unwrap();
         hub.publish("chat", "two").await.unwrap();
-        let a = rx.recv().await.unwrap();
-        let b = rx.recv().await.unwrap();
-        assert_eq!((a.seq, a.data.as_str(), b.seq, b.data.as_str()), (2, "one", 3, "two"));
+        let a = rx.recv().await.unwrap().it;
+        let b = rx.recv().await.unwrap().it;
+        assert_eq!((a.seq, &*a.data, b.seq, &*b.data), (2, "one", 3, "two"));
         // A second hub (another machine) resumes after seq 1.
         let other = EventHub::new(store, "prod", 20, HOLE_MS);
-        let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
+        let (tx2, mut rx2) = Mailbox::new();
         let _s2 = other.subscribe("chat", tx2, Some(1)).await.unwrap();
-        assert_eq!(rx2.recv().await.unwrap().data, "one");
-        assert_eq!(rx2.recv().await.unwrap().data, "two");
+        assert_eq!(&*rx2.recv().await.unwrap().it.data, "one");
+        assert_eq!(&*rx2.recv().await.unwrap().it.data, "two");
         assert!(hub.publish("bad topic", "x").await.is_err());
     }
 }

@@ -3,11 +3,12 @@
 
 use crate::away::Away;
 
-use shadow_server::events::{Delivered, EventHub, Subscription, topic_dir};
+use shadow_server::events::{Delivered, EventHub, Mailbox, Subscription, topic_dir};
+use shadow_server::queue::{Queued, WAITS};
 use shadow_store::{MemoryStore, ObjectStore};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::sync::mpsc::UnboundedReceiver;
 
 const TOPIC: &str = "room.lobby";
 
@@ -36,18 +37,20 @@ impl Fx {
         }
     }
 
-    async fn follow(&self, after: Option<i64>) -> (Subscription, UnboundedReceiver<Delivered>) {
-        let (tx, rx) = unbounded_channel();
+    async fn follow(&self, after: Option<i64>) -> (Subscription, Events) {
+        let (tx, rx) = Mailbox::new();
         (self.follows.subscribe(TOPIC, tx, after).await.unwrap(), rx)
     }
 }
 
+type Events = UnboundedReceiver<Queued<Delivered>>;
+
 /// The next `n` events, with their numbers.
-async fn next(rx: &mut UnboundedReceiver<Delivered>, n: usize) -> Vec<(i64, String)> {
+async fn next(rx: &mut Events, n: usize) -> Vec<(i64, String)> {
     let mut got = vec![];
     while got.len() < n {
         match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
-            Ok(Some(e)) => got.push((e.seq, e.data)),
+            Ok(Some(e)) => got.push((e.it.seq, e.it.data.to_string())),
             _ => panic!("only {got:?} came"),
         }
     }
@@ -122,7 +125,7 @@ async fn an_event_that_was_given_up_on_takes_another_number() {
     let slow = fx.follows.clone();
     fx.away.hangs(&key("1"));
     let publishing = tokio::spawn(async move { slow.publish(TOPIC, "at last").await });
-    let (tx, mut other) = unbounded_channel();
+    let (tx, mut other) = Mailbox::new();
     let _o = fx.publishes.subscribe(TOPIC, tx, Some(0)).await.unwrap();
     for _ in 0..200 {
         if fx.store.get(&key("1")).await.unwrap().is_some() {
@@ -136,4 +139,25 @@ async fn an_event_that_was_given_up_on_takes_another_number() {
     assert_eq!(publishing.await.unwrap().unwrap(), 3);
     assert_eq!(next(&mut other, 1).await, events(&[(3, "at last")]));
     assert_eq!(next(&mut rx, 2).await, events(&[(2, "meanwhile"), (3, "at last")]));
+}
+
+#[tokio::test]
+async fn a_client_that_is_too_slow_gets_the_rest_from_the_log() {
+    let fx = setup(10_000);
+    let large = |n: i64| format!("{n}{}", "x".repeat(20_000));
+    let (_live, mut live) = fx.follow(None).await;
+    for n in 1..=100 {
+        fx.follows.publish(TOPIC, &large(n)).await.unwrap();
+    }
+    let (_back, mut back) = fx.follow(Some(0)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for rx in [&live, &back] {
+        assert!((5..=WAITS / 20_000).contains(&rx.len()), "{} of them wait in memory", rx.len());
+    }
+    let all: Vec<(i64, String)> = (1..=100).map(|n| (n, large(n))).collect();
+    assert!(next(&mut live, 100).await == all && next(&mut back, 100).await == all);
+    // Both are where the others are again.
+    fx.publish(&["small"]).await;
+    assert_eq!(next(&mut live, 1).await, events(&[(101, "small")]));
+    assert_eq!(next(&mut back, 1).await, events(&[(101, "small")]));
 }
