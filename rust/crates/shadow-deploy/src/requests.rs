@@ -188,6 +188,8 @@ pub struct View {
     /// When it asks for approvals: code of the request that may do something else than it says.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unconfirmed: Vec<Unconfirmed>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub more_unconfirmed: usize,
     /// Checks on the result of merging it now (`checks`), when someone ran them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checks: Option<Checks>,
@@ -210,6 +212,11 @@ impl View {
         self.todos.truncate(MAX_STUCK);
         for t in &mut self.todos {
             t.error = begin(&t.error, MAX_ERROR);
+        }
+        self.more_unconfirmed = self.unconfirmed.len().saturating_sub(MAX_STUCK);
+        self.unconfirmed.truncate(MAX_STUCK);
+        for x in &mut self.unconfirmed {
+            x.why = begin(&x.why, MAX_ERROR);
         }
     }
 }
@@ -1053,6 +1060,7 @@ async fn compared(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Optio
         blocked: None,
         approval: None,
         unconfirmed: vec![],
+        more_unconfirmed: 0,
         checks: None,
         result: None,
     };
