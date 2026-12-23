@@ -214,22 +214,22 @@ fn mentioned(names: &HashMap<String, Spot>, parts: &[&Value]) -> Value {
 
 /// A part of a review, with what its links need: which change it is about, and the places of the
 /// names that it mentions.
-pub(crate) async fn placed(cb: &mut Codebase, diff: Option<&Comparison>, change: Option<&str>, mut part: Value) -> Value {
+pub(crate) async fn placed(cb: &mut Codebase, diff: Option<&Comparison>, change: Option<&str>, mut part: Value) -> R<Value> {
     let places = match diff {
-        Some(d) => d.places(cb, change).await,
+        Some(d) => d.places(cb, change).await?,
         None => HashMap::new(),
     };
     part["places"] = mentioned(&places, &[&part]);
     part["change"] = json!(change);
-    part
+    Ok(part)
 }
 
 /// The answer `v` with an outline. That of what one change wrote has the places of the others that
 /// it mentions; its own names say where they are.
-async fn outline_json(cb: &mut Codebase, diff: Option<&Comparison>, change: Option<&str>, mut v: Value, mut o: Outline, changes: Vec<Value>) -> Value {
+async fn outline_json(cb: &mut Codebase, diff: Option<&Comparison>, change: Option<&str>, mut v: Value, mut o: Outline, changes: Vec<Value>) -> R<Value> {
     v["changes"] = json!(changes);
     if let (Some(d), Some(_)) = (diff, change) {
-        let mut others = d.places(cb, change).await;
+        let mut others = d.places(cb, change).await?;
         others.retain(|_, spot| spot.whole);
         v["places"] = mentioned(&others, &[&v, &json!(o)]);
         v["change"] = json!(change);
@@ -237,7 +237,7 @@ async fn outline_json(cb: &mut Codebase, diff: Option<&Comparison>, change: Opti
     o.fit(MAX_ANSWER.saturating_sub(json_size(&v)));
     let Value::Object(o) = json!(o) else { unreachable!("an outline is an object") };
     v.as_object_mut().expect("an answer is an object").extend(o);
-    v
+    Ok(v)
 }
 
 /// Answer `GET /v1/requests..`: `parts` is the path after it.
@@ -268,7 +268,7 @@ async fn read(envs: &mut Environments, tok: &TokenRecord, p: &str, parts: &[&str
                 let held = held_json(&envs.cb, &v).await;
                 let change = one_of(query, v.changes.iter().map(|c| c.id.as_str()));
                 let o = match &diff {
-                    Some(d) => d.outline(&mut envs.cb, room.min(MAX_ROOM), count(query, "width")?, change).await,
+                    Some(d) => d.outline(&mut envs.cb, room.min(MAX_ROOM), count(query, "width")?, change).await?,
                     None => Outline::default(),
                 };
                 v.shorten();
@@ -277,7 +277,7 @@ async fn read(envs: &mut Environments, tok: &TokenRecord, p: &str, parts: &[&str
                 let mut out = json!(v);
                 out["held"] = held;
                 out["request"]["revisions"] = plain(&v.request.revisions);
-                let mut out = outline_json(&mut envs.cb, diff.as_ref(), change, out, o, changes).await;
+                let mut out = outline_json(&mut envs.cb, diff.as_ref(), change, out, o, changes).await?;
                 if let Some(m) = &v.request.merged {
                     out["envs"] = json!(crate::deployview::served_in(&mut envs.cb, tok, &v.request, m).await?);
                 }
@@ -300,7 +300,7 @@ async fn read(envs: &mut Environments, tok: &TokenRecord, p: &str, parts: &[&str
                     comments::shorten(&mut v.comments);
                     out["comments"] = json!(v.comments);
                     out["names"] = match &diff {
-                        Some(d) => json!(d.entries(&mut envs.cb, &of).await),
+                        Some(d) => json!(d.entries(&mut envs.cb, &of).await?),
                         None => json!([]),
                     };
                 }
@@ -317,7 +317,7 @@ async fn read(envs: &mut Environments, tok: &TokenRecord, p: &str, parts: &[&str
                 }
                 _ => out["checks"] = json!(checks(envs, &v).await?),
             }
-            Ok(placed(&mut envs.cb, diff.as_ref(), change, out).await)
+            placed(&mut envs.cb, diff.as_ref(), change, out).await
         }
         _ => Err(err("missing", format!("no such endpoint {p}"))),
     }
@@ -342,12 +342,12 @@ pub(crate) async fn between_versions(cb: &mut Codebase, from: Option<&str>, to: 
     let moves = moves(cb, &mut History::default(), from, to).await.unwrap_or_default();
     let mut wrote = vec![];
     for (id, p) in moves.brings.iter().rev() {
-        wrote.push(Wrote::patch(cb, id, p).await);
+        wrote.push(Wrote::patch(cb, id, p).await?);
     }
     for (id, p) in &moves.takes_back {
-        wrote.push(Wrote::patch(cb, id, p).await.undone());
+        wrote.push(Wrote::patch(cb, id, p).await?.undone());
     }
-    Ok((Comparison::new(cb, before, after, &wrote).await, moves))
+    Ok((Comparison::new(cb, before, after, &wrote).await?, moves))
 }
 
 /// Answer `GET /v1/compare..`.
@@ -360,14 +360,14 @@ async fn compare(cb: &mut Codebase, p: &str, parts: &[&str], query: &HashMap<Str
     let change = one_of(query, moves.ids());
     match parts {
         [] => {
-            let o = diff.outline(cb, count(query, "outline")?.unwrap_or(0).min(MAX_ROOM), count(query, "width")?, change).await;
+            let o = diff.outline(cb, count(query, "outline")?.unwrap_or(0).min(MAX_ROOM), count(query, "width")?, change).await?;
             let n = moves.ids().count();
             let told = |some: &[Step]| -> Vec<Value> { some.iter().rev().map(|(id, p)| change_json(id, &p.author, &p.intent, &p.time, n)).collect() };
-            Ok(outline_json(cb, Some(&diff), change, json!({ "takesBack": told(&moves.takes_back) }), o, told(&moves.brings)).await)
+            outline_json(cb, Some(&diff), change, json!({ "takesBack": told(&moves.takes_back) }), o, told(&moves.brings)).await
         }
         ["names"] => {
-            let names = json!({ "names": diff.entries(cb, &names_of(query)?).await });
-            Ok(placed(cb, Some(&diff), change, names).await)
+            let names = json!({ "names": diff.entries(cb, &names_of(query)?).await? });
+            placed(cb, Some(&diff), change, names).await
         }
         _ => Err(err("missing", format!("no such endpoint {p}"))),
     }
