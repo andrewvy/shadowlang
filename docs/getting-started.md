@@ -1417,7 +1417,7 @@ The database keeps these rules, so they also hold when two requests write at the
 {"error":{"code":"conflict","message":"there is already one with the same email"}}
 ```
 
-To answer in your own words, write inside `db.attempt`. Its `Err` has the `rule`, the `table` and the `fields`:
+To answer in your own words, write inside `db.attempt`. Its `Err` has the `rule`, the `table` and the `fields` (of one rule, if the write breaks several):
 
 ```shadow
 fn customers.join(id: Int, customer: Customer): Response / {Db} {
@@ -1433,6 +1433,8 @@ A table that has rows already can get a rule. If some of them break it, `promote
 ```
   the server stays on lively-brook c68ccf: table customers: 2 rows have the same `email` as another row, and the new version says that no two may
 ```
+
+A rollback waits for nobody. If rows written since then break a rule of the version it goes back to, that version runs without the rule, and the server's log says so. A reference still holds there for every row that is written from then on. The next version that you promote is held to all of its rules again.
 
 **Joins.** `db.with` adds to each row of a list the one that it refers to, and reads all of those at once:
 
