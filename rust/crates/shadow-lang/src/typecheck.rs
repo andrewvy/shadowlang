@@ -914,6 +914,54 @@ fn check_all(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv, look: &m
     Ok(CheckResult { effects: declared, performed: perf, holes, never, misnamed, plain: c.plain, gives, def })
 }
 
+/// The type that the function `d` gives back and the effects that it performs, for code that says
+/// neither: its signature counts only for its parameters. What nothing says about the type is a
+/// parameter of it, the first by the number 0. `check_term` decides whether the code is right.
+pub fn infer_result(name: &str, d: &TermDef, env: &dyn TypeEnv) -> TResult<(Type, Vec<String>)> {
+    within_limit(name, || {
+        let mut c = Checker::new(name, env, vec![]);
+        c.body = Some(&d.body);
+        let mut effs = Effs::new();
+        let t = c.infer(&d.body, &[], &mut effs).map_err(diag)?;
+        c.settle_orders();
+        c.solve_effects().map_err(diag)?;
+        let Type::Fn { ret, eff, .. } = c.zonk(&t) else {
+            return Err(Box::new(ShadowError::simple("internal", "internal: a body is not a lambda")));
+        };
+        let quiet = quiet_in(&ret);
+        let mut open = vec![];
+        let ret = map_type(*ret, &mut |t| match t {
+            Type::Var { id } if quiet.contains(&id) => Type::Never,
+            t => closed(t, &mut open),
+        });
+        Ok((ret, eff))
+    })
+}
+
+/// The variables that only say what markup sends. Nothing does, so it sends nothing: `Html`.
+fn quiet_in(t: &Type) -> HashSet<u32> {
+    let (mut sent, mut all) = (vec![], vec![]);
+    walk_type(t, &mut |t| match t {
+        Type::Var { id } => all.push(*id),
+        Type::Named { h, args: Some(args) } if h == "Html" || h == "Attribute" => {
+            sent.extend(args.iter().filter_map(|a| if let Type::Var { id } = a { Some(*id) } else { None }));
+        }
+        _ => {}
+    });
+    let times = |of: &[u32], id: u32| of.iter().filter(|v| **v == id).count();
+    sent.iter().copied().filter(|id| times(&sent, *id) == times(&all, *id)).collect()
+}
+
+/// A variable that nothing was found for, as a parameter by its place among them.
+fn closed(t: Type, open: &mut Vec<u32>) -> Type {
+    let Type::Var { id } = t else { return t };
+    let i = open.iter().position(|v| *v == id).unwrap_or_else(|| {
+        open.push(id);
+        open.len() - 1
+    });
+    Type::Param { i: i as u32 }
+}
+
 /// Is this a rule of a table, or a function that makes one?
 fn gives_rule(t: &Type) -> bool {
     match t {

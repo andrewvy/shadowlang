@@ -639,7 +639,8 @@ impl Lexer {
         if !self.is(self.i, b'<') || !self.at(self.i + 1).is_some_and(|c| is_alpha(c) || ch(c, b'>')) {
             return false;
         }
-        let Some(p) = self.toks.last() else { return false };
+        // No file begins with markup, but what is typed at a prompt can.
+        let Some(p) = self.toks.last() else { return true };
         const AFTER: [&str; 10] = ["(", "[", "{", ",", "=", "=>", ";", ":", "==", "!="];
         (p.t == T::Sym && AFTER.contains(&p.v.as_str())) || (p.t == T::Ident && p.v == "else")
     }

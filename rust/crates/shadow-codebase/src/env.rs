@@ -552,7 +552,7 @@ impl<'a> Env<'a> {
 
     /// The stored definition a reference stands for: by hash, or by a name that nothing in the
     /// patch has.
-    fn stored<'e>(&'e self, e: &'e Expr) -> Option<&'e str> {
+    pub(crate) fn stored<'e>(&'e self, e: &'e Expr) -> Option<&'e str> {
         match &e.k {
             ExprKind::Ref { h, .. } => Some(h),
             ExprKind::BRef { name, .. } if !self.tables.contains_key(name) && !self.pending.contains_key(name) => self.ns.get(name).map(String::as_str),

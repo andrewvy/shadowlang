@@ -33,6 +33,8 @@ const COMMANDS: &[(&str, &[&str])] = &[
     ("explain", &[]),
     ("find", &["env"]),
     ("run", &["config"]),
+    ("eval", &["config"]),
+    ("repl", &["config"]),
     ("call", &["grant", "data", "data-lease", "db", "config"]),
     ("test", &[]),
     ("log", &["limit"]),
@@ -305,8 +307,8 @@ pub fn check(a: &Args) -> R<()> {
     let long = a.flags.iter().map(|(k, v)| (k.as_str(), v.last().map(String::as_str).filter(|v| *v != "true")));
     let lints = a.lint_flags.iter().map(|(l, v)| (l.as_str(), Some(v.as_str())));
     let long = long.chain(lints).filter(|(k, _)| !takes(cmd, k)).map(|(k, v)| (format!("--{k}"), k, v));
-    // `-m` would be taken for a name or a file. What `run` and `call` pass on may look like one.
-    let short = a.pos.iter().skip(1).filter(|p| !matches!(cmd, "run" | "call") && is_short(p)).map(|p| (p.clone(), &p[1..], None));
+    // `-m` would be taken for a name or a file. What `run` and `call` pass on may look like one, and so may code.
+    let short = a.pos.iter().skip(1).filter(|p| !matches!(cmd, "run" | "call" | "eval") && is_short(p)).map(|p| (p.clone(), &p[1..], None));
     if let Some((said, name, value)) = long.chain(short).min() {
         let value = value.map(|v| format!(" {}", quoted(v))).unwrap_or_default();
         let known = || COMMON.iter().chain(own(cmd).unwrap_or_default()).map(|f| f.to_string()).collect::<Vec<_>>();

@@ -30,4 +30,4 @@ mod unseen;
 pub mod uses;
 pub mod why;
 
-pub use parser::{Sources, is_name, parse_file, parse_program, parse_program_docs, parse_program_imports, parse_type};
+pub use parser::{Sources, Typed, goes_on, is_name, parse_file, parse_program, parse_program_docs, parse_program_imports, parse_type, parse_typed};

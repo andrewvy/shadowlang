@@ -144,6 +144,8 @@ pub struct Parser {
     words: Vec<String>,
     /// The names that the pattern being parsed has given so far.
     bound: Vec<String>,
+    /// These are statements without a block around them: the last one needs no `;`.
+    bare: bool,
 }
 
 impl Parser {
@@ -175,6 +177,7 @@ impl Parser {
             read: Read::default(),
             words: Vec::new(),
             bound: Vec::new(),
+            bare: false,
         })
     }
 
@@ -661,6 +664,13 @@ impl Parser {
             "an attribute stands before a field or a constructor of a type, or above a table",
             DiagParts::default().id("S0328").label("above another definition it says nothing").help(vec![field, table]),
         )
+    }
+
+    /// Whether a definition or a `use` line begins here, and no statement.
+    fn starts_definition(&self) -> bool {
+        const FIRST: [&str; 14] = ["fn", "type", "test", "trait", "impl", "table", "effect", "use", "pub", "doc", "origin", "asset", "signal", "opaque"];
+        let named = self.peek(1).t == T::Ident;
+        self.is_sym("#[") || FIRST.iter().any(|w| self.is_kw(w)) && (named || self.is_kw("impl") && self.is_sym_at("<", 1))
     }
 
     fn decl(&mut self) -> PResult<Decl> {
@@ -1421,7 +1431,7 @@ impl Parser {
         self.next();
         self.expect_sym("=", Some("after the fields to take"))?;
         let value = self.expr(1)?;
-        self.expect_sym(";", Some("after the `let` binding"))?;
+        self.ends_let("after the `let` binding")?;
         Ok(SStmt::LetFields { fields, value, pos: lpos, end: Some(self.last_end()) })
     }
 
@@ -1475,7 +1485,7 @@ impl Parser {
     fn or_else(&mut self, pat: SPat, value: SExpr, lpos: Pos) -> PResult<SStmt> {
         self.next();
         let els = self.block()?;
-        self.expect_sym(";", Some("after the `else` block"))?;
+        self.ends_let("after the `else` block")?;
         Ok(SStmt::LetElse { pat, value, els: Box::new(els), pos: lpos, end: Some(self.last_end()) })
     }
 
@@ -1484,104 +1494,125 @@ impl Parser {
         self.expect_sym("{", Some("to start a block"))?;
         let mut stmts = Vec::new();
         let mut result: Option<Box<SExpr>> = None;
-        while !self.is_sym("}") {
-            if self.is_foreign() {
-                return self.foreign();
+        while !self.is_sym("}") && result.is_none() {
+            match self.statement()? {
+                SStmt::Expr { e, semi: None } => result = Some(Box::new(e)),
+                s => stmts.push(s),
             }
-            if self.is_kw("let") {
-                let lpos = self.next().pos;
-                if self.is_kw("mut") {
-                    let m = self.p().clone();
-                    let after = self.peek(1).pos;
-                    return self.fail(
-                        &m,
-                        "bindings are immutable",
-                        DiagParts::default()
-                            .id("S0102")
-                            .label("no `mut` in Shadowlang")
-                            .note("to change a value, bind a new name: `let total2 = total + 1;`")
-                            .help(vec![Help::fix("remove `mut`", vec![Edit { span: Span::new(m.pos, after), text: String::new() }], Applicability::Machine)]),
-                    );
-                }
-                if self.is_sym("{") {
-                    stmts.push(self.let_fields(lpos)?);
-                    continue;
-                }
-                if self.starts_let_else() {
-                    stmts.push(self.let_else(lpos)?);
-                    continue;
-                }
-                let name_pos = self.p().pos;
-                let name = if self.is_sym("_") {
-                    self.next();
-                    "_".to_string()
-                } else {
-                    self.local("a binding name")?
-                };
-                let mut ty = None;
-                if self.is_sym(":") {
-                    self.next();
-                    ty = Some(self.ty()?);
-                }
-                let named = Span::new(name_pos, self.last_end());
-                self.expect_sym("=", Some(&format!("after `let {name}`")))?;
-                let value = self.expr(1)?;
-                if self.is_kw("else") {
-                    if ty.is_none() && starts_upper(&name) {
-                        stmts.push(self.or_else(SPat::Ctor { name, args: vec![], pos: name_pos }, value, lpos)?);
-                        continue;
-                    }
-                    return self.needless_else(&name, named);
-                }
-                self.expect_sym(";", Some("after the `let` binding"))?;
-                stmts.push(SStmt::Let { name, ty, value, pos: lpos, name_pos: Some(name_pos), end: Some(self.last_end()) });
-                continue;
-            }
-            let e = self.expr(1)?;
-            if self.is_sym(";") {
-                let semi = self.next().pos;
-                stmts.push(SStmt::Expr { e, semi: Some(semi) });
-                continue;
-            }
-            if self.is_sym("=") {
-                let eq = self.p().clone();
-                let single = match &e.kind {
-                    SExprKind::Path { parts } if parts.len() == 1 => Some(parts[0].clone()),
-                    _ => None,
-                };
-                let parts = DiagParts::default()
-                    .id("S0102")
-                    .label(match &single {
-                        Some(n) => format!("`{n}` cannot be changed"),
-                        None => "not an operator here".into(),
-                    })
-                    .note("compare values with `==`")
-                    .help(match &single {
-                        Some(_) => {
-                            vec![Help::fix("bind a new value instead", vec![Edit { span: Span::at(e.first()), text: "let ".into() }], Applicability::Maybe)]
-                        }
-                        None => vec![Help::msg(foreign::COPY)],
-                    });
-                return self.fail(&eq, "there is no assignment; bindings are immutable", parts);
-            }
-            if !self.is_sym("}") {
-                let nt = self.p().clone();
-                let end = e.end.unwrap_or(self.last_end());
-                return self.fail(
-                    &nt,
-                    format!("expected `;` or `}}` after this expression, found {}", describe(&nt)),
-                    DiagParts::default()
-                        .labels(vec![Label { span: Span::new(e.first(), end), message: "this expression ends the block unless it is followed by `;`".into() }])
-                        .label("unexpected here")
-                        .help(vec![Help::fix("add `;` to keep going", vec![Edit { span: Span::at(self.last_end()), text: ";".into() }], Applicability::Maybe)]),
-                );
-            }
-            result = Some(Box::new(e));
-            break;
         }
         self.expect_sym("}", None)?;
         let block = SExpr::new(SExprKind::Block { stmts, result }, pos).with_end(self.last_end());
         self.sized(block, at, "block")
+    }
+
+    /// The statements up to the end of the input, as in a block without its braces.
+    fn statements(&mut self) -> PResult<Vec<SStmt>> {
+        self.bare = true;
+        let mut stmts = Vec::new();
+        while self.p().t != T::Eof {
+            stmts.push(self.statement()?);
+        }
+        Ok(stmts)
+    }
+
+    /// The `;` after a `let`.
+    fn ends_let(&mut self, what: &str) -> PResult<()> {
+        if self.bare && self.p().t == T::Eof { Ok(()) } else { self.expect_sym(";", Some(what)) }
+    }
+
+    /// A statement of a block. An expression without a `;` ends the block.
+    fn statement(&mut self) -> PResult<SStmt> {
+        if self.is_foreign() {
+            return self.foreign();
+        }
+        if self.is_kw("let") {
+            return self.let_statement();
+        }
+        let e = self.expr(1)?;
+        if self.is_sym(";") {
+            let semi = self.next().pos;
+            return Ok(SStmt::Expr { e, semi: Some(semi) });
+        }
+        if self.is_sym("=") {
+            let eq = self.p().clone();
+            let single = match &e.kind {
+                SExprKind::Path { parts } if parts.len() == 1 => Some(parts[0].clone()),
+                _ => None,
+            };
+            let parts = DiagParts::default()
+                .id("S0102")
+                .label(match &single {
+                    Some(n) => format!("`{n}` cannot be changed"),
+                    None => "not an operator here".into(),
+                })
+                .note("compare values with `==`")
+                .help(match &single {
+                    Some(_) => {
+                        vec![Help::fix("bind a new value instead", vec![Edit { span: Span::at(e.first()), text: "let ".into() }], Applicability::Maybe)]
+                    }
+                    None => vec![Help::msg(foreign::COPY)],
+                });
+            return self.fail(&eq, "there is no assignment; bindings are immutable", parts);
+        }
+        if !(self.is_sym("}") || self.bare && self.p().t == T::Eof) {
+            let nt = self.p().clone();
+            let end = e.end.unwrap_or(self.last_end());
+            return self.fail(
+                &nt,
+                format!("expected `;` or `}}` after this expression, found {}", describe(&nt)),
+                DiagParts::default()
+                    .labels(vec![Label { span: Span::new(e.first(), end), message: "this expression ends the block unless it is followed by `;`".into() }])
+                    .label("unexpected here")
+                    .help(vec![Help::fix("add `;` to keep going", vec![Edit { span: Span::at(self.last_end()), text: ";".into() }], Applicability::Maybe)]),
+            );
+        }
+        Ok(SStmt::Expr { e, semi: None })
+    }
+
+    fn let_statement(&mut self) -> PResult<SStmt> {
+        let lpos = self.next().pos;
+        if self.is_kw("mut") {
+            let m = self.p().clone();
+            let after = self.peek(1).pos;
+            return self.fail(
+                &m,
+                "bindings are immutable",
+                DiagParts::default()
+                    .id("S0102")
+                    .label("no `mut` in Shadowlang")
+                    .note("to change a value, bind a new name: `let total2 = total + 1;`")
+                    .help(vec![Help::fix("remove `mut`", vec![Edit { span: Span::new(m.pos, after), text: String::new() }], Applicability::Machine)]),
+            );
+        }
+        if self.is_sym("{") {
+            return self.let_fields(lpos);
+        }
+        if self.starts_let_else() {
+            return self.let_else(lpos);
+        }
+        let name_pos = self.p().pos;
+        let name = if self.is_sym("_") {
+            self.next();
+            "_".to_string()
+        } else {
+            self.local("a binding name")?
+        };
+        let mut ty = None;
+        if self.is_sym(":") {
+            self.next();
+            ty = Some(self.ty()?);
+        }
+        let named = Span::new(name_pos, self.last_end());
+        self.expect_sym("=", Some(&format!("after `let {name}`")))?;
+        let value = self.expr(1)?;
+        if self.is_kw("else") {
+            if ty.is_none() && starts_upper(&name) {
+                return self.or_else(SPat::Ctor { name, args: vec![], pos: name_pos }, value, lpos);
+            }
+            return self.needless_else(&name, named);
+        }
+        self.ends_let("after the `let` binding")?;
+        Ok(SStmt::Let { name, ty, value, pos: lpos, name_pos: Some(name_pos), end: Some(self.last_end()) })
     }
 
     pub fn expr(&mut self, min_prec: u32) -> PResult<SExpr> {
@@ -2541,6 +2572,36 @@ pub fn can_define(name: &str) -> bool {
 pub fn is_name(name: &str) -> bool {
     let first = name.split('.').next().unwrap_or_default();
     !foreign::in_code(first) && foreign::operator(first).is_none() && can_define(name)
+}
+
+/// What somebody typed at a prompt.
+#[derive(Debug, Clone)]
+pub enum Typed {
+    /// Definitions and `use` lines, as in a file.
+    File(ParsedFile),
+    /// What a block may have in it. The last statement needs no `;`.
+    Statements(Vec<SStmt>),
+}
+
+/// Parse what somebody typed at a prompt. Neither names nor words of other languages that begin
+/// a definition can be followed by what follows those.
+pub fn parse_typed(src: &str) -> PResult<Typed> {
+    let mut p = Parser::new(src)?;
+    if p.starts_definition() {
+        return parse_file(src).map(Typed::File);
+    }
+    p.statements().map(Typed::Statements)
+}
+
+/// Whether `e`, which is wrong with `src`, is only that `src` isn't whole yet: it ends inside
+/// something, or before what it needs.
+pub fn goes_on(src: &str, e: &ShadowError) -> bool {
+    let open = |what: &str| e.text.starts_with(what);
+    match lex_with_docs(src) {
+        // A text ends with its line, unless it is a raw one.
+        Err(_) => open("unterminated raw text") || e.text.ends_with("is never closed") || e.text.ends_with("is never finished"),
+        Ok(lexed) => open("unclosed delimiter") || e.code == "parse" && e.pos.is_some() && e.pos == lexed.toks.last().map(|t| t.pos),
+    }
 }
 
 /// Parse a single type, such as `Option<Note>` or `fn(Text) -> Int / {Db}`.

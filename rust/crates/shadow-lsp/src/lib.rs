@@ -13,6 +13,7 @@
 pub mod control;
 pub mod doc;
 mod format;
+pub mod names;
 pub mod navx;
 pub mod server;
 pub mod sites;

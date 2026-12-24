@@ -23,6 +23,7 @@ mod logs;
 mod machines;
 mod merging;
 mod rehash;
+mod repl;
 mod requestcli;
 mod saving;
 mod secretcli;
@@ -84,6 +85,7 @@ Write
   shadow find <query>                 by name, type (": Text -> Int") or effect ("!Net")
   shadow view <name>                  its source
   shadow scratch <name> --out <file>  its source in a file; change that, then `shadow save <file>`
+  shadow repl                         try code out, without saving it
   shadow run <name> [args]            run a function
   shadow test [name]                  run the tests, all or those of one definition
   shadow log                          what changed, and which version each environment has
@@ -147,6 +149,8 @@ const HELP: &str = "Codebase
   shadow doc --out <dir> [--title ..]       the docs as a static site: HTML, Markdown copies, llms.txt
   shadow doc --app <env> | --openapi <env>  what an environment serves: routes, schedules, tables; or OpenAPI 3.1
   shadow run <name> [args..]                run with test handlers (fake Db, fixed clock)
+  shadow eval '<code>' | -                  the value of an expression, run with test handlers; --json has its type too
+  shadow repl [--config k=v]                a prompt for code that is not saved unless you say so; reads a pipe as well
   shadow call <env> <fn> [args..] --grant Db,Random [--data <bucket or folder> [--data-lease]] [--db ..] [--config k=v]
                                             run one function of a promoted environment once, on its real
                                             tables, with only the named effects (each one the env grants);
@@ -549,6 +553,7 @@ const USAGE: &[(&str, &[&str], usize)] = &[
     ("callers", &["<name>"], 1),
     ("pack", &["<name>"], 1),
     ("run", &["<name>", "[args..]"], 1),
+    ("eval", &["<code>"], 1),
     ("call", &["<env>", "<function>", "[args..]"], 2),
     ("switch", &["[branch]"], 0),
     ("branch", &["ls|rm|restore", "[branch].."], 0),
@@ -605,7 +610,7 @@ fn asset_files(source: &str, file: &str) -> Vec<(String, Vec<u8>)> {
 }
 
 const OTHER_COMMANDS: &[&str] =
-    &["init", "doc", "guide", "edit", "ls", "test", "log", "branches", "changes", "scratch", "mcp", "lsp", "help", "explain", "requests", "gc", "hash"];
+    &["init", "doc", "guide", "edit", "ls", "test", "repl", "log", "branches", "changes", "scratch", "mcp", "lsp", "help", "explain", "requests", "gc", "hash"];
 
 fn commands() -> Vec<String> {
     OTHER_COMMANDS.iter().copied().chain(USAGE.iter().map(|u| u.0)).map(str::to_string).collect()
@@ -1265,6 +1270,8 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             Ok(0)
         }
         "run" => run_command(ws, a, json, &branch).await,
+        "eval" => repl::eval_command(ws, a, json, &branch).await,
+        "repl" => repl::repl_command(ws, a, json, &branch).await,
         "test" => {
             let ns = ns_of(ws, &branch).await?;
             let docs = ws.envs.cb.doc_map(&branch).await?;

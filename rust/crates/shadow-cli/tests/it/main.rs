@@ -40,6 +40,7 @@ mod named_tests;
 mod own_impls;
 mod pull;
 mod rehash;
+mod repl;
 mod requests;
 mod saved;
 mod secrets;

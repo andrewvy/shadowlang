@@ -29,6 +29,7 @@ mod orders;
 mod packed;
 mod pair;
 mod partial;
+mod prompt;
 mod reaching;
 mod reread;
 mod rules;
