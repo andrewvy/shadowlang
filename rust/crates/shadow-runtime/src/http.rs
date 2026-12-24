@@ -291,29 +291,35 @@ fn first_of_each(pairs: impl Iterator<Item = (String, String)>) -> Vec<(String, 
     pairs.filter(|(k, _)| seen.insert(k.clone())).collect()
 }
 
-pub fn make_request(method: &str, path_and_query: &str, body: &str, headers: Vec<(String, String)>, params: Vec<(String, String)>) -> Value {
-    let base = url::Url::parse("http://x").expect("base url");
-    let (path, query) = match base.join(path_and_query) {
-        Ok(u) => {
-            let q = u.query().unwrap_or_default();
-            let all: Vec<(String, String)> = url::form_urlencoded::parse(q.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
-            let mut seen = HashSet::new();
-            let repeated = all.iter().any(|(k, _)| !seen.insert(k.as_str()));
-            (u.path().to_string(), (search_params(q), if repeated { all } else { vec![] }))
-        }
-        Err(_) => (path_and_query.to_string(), (vec![], vec![])),
-    };
+/// The path and the query of what a client asks for, as browsers read an address: `.` and `..` are
+/// followed, and `\` is `/`. Slashes at the start of the path are one, because with two it is
+/// another site in every address that it ends up in, such as that of a redirect.
+pub fn path_and_query(asked: &str) -> (String, Option<String>) {
+    let here = "http://x";
+    let url = if asked.starts_with(['/', '\\']) { url::Url::parse(&format!("{here}{asked}")) } else { url::Url::parse(here).and_then(|u| u.join(asked)) };
+    match url {
+        Ok(u) => (format!("/{}", u.path().trim_start_matches('/')), u.query().map(String::from)),
+        Err(_) => (asked.to_string(), None),
+    }
+}
+
+pub fn make_request(method: &str, asked: &str, body: &str, headers: Vec<(String, String)>, params: Vec<(String, String)>) -> Value {
+    let (path, query) = path_and_query(asked);
+    let query = query.unwrap_or_default();
+    let all: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+    let mut seen = HashSet::new();
+    let repeated = all.iter().any(|(k, _)| !seen.insert(k.as_str()));
     let mut f = Fields::new();
     f.insert("$".into(), Value::text("req"));
     f.insert("method".into(), Value::text(method.to_uppercase()));
     f.insert("path".into(), Value::text(path));
     f.insert("params".into(), text_map(params));
-    f.insert("query".into(), text_map(query.0));
+    f.insert("query".into(), text_map(search_params(&query)));
     f.insert("headers".into(), text_map(headers));
     f.insert("body".into(), Value::text(body));
     // Every value of a name that appears more than once, for Request.queryAll.
-    if !query.1.is_empty() {
-        f.insert(QUERY_ALL.into(), Value::list(query.1.iter().map(|(k, v)| pair(k, v)).collect()));
+    if repeated {
+        f.insert(QUERY_ALL.into(), Value::list(all.iter().map(|(k, v)| pair(k, v)).collect()));
     }
     Value::obj(f)
 }
@@ -1353,5 +1359,31 @@ mod tests {
         let get = |path: &str| make_request("GET", path, "", vec![], vec![]);
         assert!(get("/p?x=1&y=2&x=3").field(QUERY_ALL).is_some());
         assert!(get("/p?x=1&y=2").field(QUERY_ALL).is_none());
+    }
+
+    #[test]
+    fn a_path_is_one_on_this_server_and_begins_with_one_slash() {
+        for (asked, path, query) in [
+            ("/", "/", None),
+            ("", "/", None),
+            ("?q=1", "/", Some("q=1")),
+            ("*", "/*", None),
+            ("https://example.com/a/b?q=//c", "/a/b", Some("q=//c")),
+            ("/a/./b/../c/", "/a/c/", None),
+            ("/a//b", "/a//b", None),
+            ("//a/b", "/a/b", None),
+            ("///a//b?q", "/a//b", Some("q")),
+            ("//", "/", None),
+            ("/.//a", "/a", None),
+            ("/a/..//b", "/b", None),
+            ("/\\a", "/a", None),
+            ("\\\\a", "/a", None),
+            ("/\t/a", "/a", None),
+            ("//a:x@b:99999/c", "/a:x@b:99999/c", None),
+            ("/%2Fa", "/%2Fa", None),
+            ("/caf\u{e9}", "/caf%C3%A9", None),
+        ] {
+            assert_eq!(path_and_query(asked), (path.to_string(), query.map(String::from)), "{asked:?}");
+        }
     }
 }
