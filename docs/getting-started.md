@@ -1625,7 +1625,7 @@ shadow env set dev --route "POST /login=chat.login" --route "POST /rooms/:room=c
 shadow dev
 ```
 
-**Cookies.** `Response.withCookie(res, name, value)` sets one with safe defaults, and `Request.cookie(req, name)` reads it back. `Response.withCookieFor` adds a lifetime in seconds, and `Response.expireCookie` removes one. A value with spaces, quotes, commas or semicolons is refused, so a cookie can't smuggle in extra attributes. Cookies are `Secure`, except when the request came over plain HTTP to a loopback address (`localhost`, `127.0.0.1` or `[::1]`, with no proxy headers): browsers and HTTP clients drop `Secure` cookies sent over `http://`, so a local `shadow serve` leaves it off and sign-in works there too. Over HTTPS, or from any other host, it stays.
+**Cookies.** `Response.withCookie(res, name, value)` sets one with safe defaults, and `Request.cookie(req, name)` reads it back. `Response.withCookieFor` adds a lifetime in seconds, and `Response.expireCookie` removes one. The value can be any text. What a cookie can't hold is encoded on its way (`Ann Lee` as `Ann%20Lee`), so a value can't smuggle in extra attributes. Cookies are `Secure`, except when the request came over plain HTTP to a loopback address (`localhost`, `127.0.0.1` or `[::1]`, with no proxy headers): browsers and HTTP clients drop `Secure` cookies sent over `http://`, so a local `shadow serve` leaves it off and sign-in works there too. Over HTTPS, or from any other host, it stays.
 
 ```sh
 curl -si -X POST localhost:8080/login -d "name=ada"

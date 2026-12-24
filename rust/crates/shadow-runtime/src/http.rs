@@ -7,6 +7,7 @@ use crate::eval::{R, encodable, fail};
 use crate::html::{is_page_policy, page_headers};
 use crate::receive::{STREAMED, whole_body};
 use crate::value::*;
+use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use sha2::{Digest, Sha256};
 use shadow_core::ast::Type;
 use shadow_core::text::counted;
@@ -464,8 +465,17 @@ pub fn parse_cookies(header: Option<&str>) -> Vec<(String, String)> {
     }))
 }
 
-fn cookie_value_ok(v: &str) -> bool {
-    v.bytes().all(|b| matches!(b, 0x21 | 0x23..=0x2B | 0x2D..=0x3A | 0x3C..=0x5B | 0x5D..=0x7E))
+/// What the value of a cookie can't have as it is, and the `%` that says so.
+const NOT_IN_A_COOKIE: &AsciiSet = &CONTROLS.add(b' ').add(b'"').add(b',').add(b';').add(b'\\').add(b'%');
+
+/// The value of a cookie as it is sent. Any text can be one: what a cookie can't have is said as in an address, `%20`.
+fn cookie_sent(value: &str) -> String {
+    utf8_percent_encode(value, NOT_IN_A_COOKIE).to_string()
+}
+
+/// The value of a cookie as it was set. Scripts of pages write them the same way. One that is no text then is left as it came.
+fn cookie_read(sent: &str) -> String {
+    percent_decode_str(sent).decode_utf8().map_or_else(|_| sent.to_string(), |value| value.into_owned())
 }
 
 /// The attributes of a Set-Cookie other than Secure, which is always sent (the server drops it
@@ -528,15 +538,12 @@ fn set_cookie_with(r: &Value, name: &str, value: &str, max_age: Option<&Value>, 
     if !is_token(name) {
         return fail("runtime", format!("bad cookie name {}", quote(name)));
     }
-    if !cookie_value_ok(value) {
-        return fail("runtime", format!("cookie {name}: the value may not hold spaces, quotes, commas, semicolons or backslashes; encode it first"));
-    }
     let max_age = match max_age {
         None => None,
         Some(Value::Int(n)) if *n >= 0 && n.unsigned_abs() < (1 << 53) => Some(*n),
         Some(_) => return fail("runtime", format!("cookie {name}: max age must be a whole number of seconds, 0 or more")),
     };
-    let mut attrs = vec![format!("{name}={value}"), format!("Path={}", a.path)];
+    let mut attrs = vec![format!("{name}={}", cookie_sent(value)), format!("Path={}", a.path)];
     if a.http_only {
         attrs.push("HttpOnly".into());
     }
@@ -984,7 +991,7 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
         "Request.cookie" => {
             let c = parse_cookies(lookup(&r, "headers", "cookie").as_ref().and_then(|v| v.as_str()));
             let n = txt(1);
-            Ok(Value::opt(c.into_iter().find(|(k, _)| *k == n).map(|(_, v)| Value::text(v))))
+            Ok(Value::opt(c.into_iter().find(|(k, _)| *k == n).map(|(_, v)| Value::text(cookie_read(&v)))))
         }
         "Request.form" => {
             let n = txt(1);
@@ -1012,7 +1019,7 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
             }
         }
         "Request.withCookie" => {
-            let pair = format!("{}={}", txt(1), txt(2));
+            let pair = format!("{}={}", txt(1), cookie_sent(&txt(2)));
             let cookie = match lookup(&r, "headers", "cookie").and_then(|v| v.as_str().map(String::from)) {
                 Some(prev) if !prev.is_empty() => format!("{prev}; {pair}"),
                 _ => pair,
@@ -1353,5 +1360,25 @@ mod tests {
         let get = |path: &str| make_request("GET", path, "", vec![], vec![]);
         assert!(get("/p?x=1&y=2&x=3").field(QUERY_ALL).is_some());
         assert!(get("/p?x=1&y=2").field(QUERY_ALL).is_none());
+    }
+
+    #[test]
+    fn a_cookie_holds_any_text() {
+        for as_it_is in ["", "ada", "Zm9v/YmFy+==", "a=b&c", "(x)[y]{z}|<w>!#$'*-.^_`~:?@"] {
+            assert_eq!((cookie_sent(as_it_is).as_str(), cookie_read(as_it_is).as_str()), (as_it_is, as_it_is));
+        }
+        for (value, sent) in [
+            ("Ann Lee", "Ann%20Lee"),
+            ("Jos\u{e9}", "Jos%C3%A9"),
+            ("a; Domain=x, \"b\"\\\r\n", "a%3B%20Domain=x%2C%20%22b%22%5C%0D%0A"),
+            ("100%25", "100%2525"),
+            ("\u{0}\u{7f}", "%00%7F"),
+        ] {
+            assert_eq!((cookie_sent(value).as_str(), cookie_read(sent).as_str()), (sent, value));
+        }
+        // What another program set may not be written so.
+        for (sent, value) in [("100%", "100%"), ("a%zz+b", "a%zz+b"), ("%FF%20", "%FF%20"), ("%7B%22a%22%3A1%7D", "{\"a\":1}")] {
+            assert_eq!(cookie_read(sent), value);
+        }
     }
 }
