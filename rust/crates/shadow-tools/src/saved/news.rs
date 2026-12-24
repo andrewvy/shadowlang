@@ -53,9 +53,11 @@ impl Version {
         Ok(Version { ns, map, keys })
     }
 
-    /// The keys that `now` has and this one hadn't, not under an older name either, or `left` out.
-    fn lacks(&self, now: &Version, left: &[String]) -> HashSet<String> {
-        let renamed: HashSet<String> = renames(&self.ns, &now.ns, left).into_values().collect();
+    /// The keys that `now` has and this one hadn't, or that were `left` out. What only got another
+    /// name isn't new, but where files are that have it, they say what they take of it: `here` are
+    /// the names in them.
+    fn lacks(&self, now: &Version, left: &[String], here: &HashSet<String>) -> HashSet<String> {
+        let renamed: HashSet<String> = renames(&self.ns, &now.ns, left).into_iter().filter(|(was, _)| !here.contains(was)).map(|(_, to)| to).collect();
         now.keys.iter().filter(|k| left.contains(k) || !self.keys.contains(*k) && !renamed.contains(*k)).cloned().collect()
     }
 }
@@ -69,12 +71,19 @@ pub(super) async fn missing(cb: &mut Codebase, at: &At, here: &HashSet<String>) 
 
 /// What is new to the project of what no file has, and whether the files have only little of the
 /// branch: some files of a large project are no place for all the rest of it. `was`: the branch that
-/// the files are on so far, if they go over to this one.
-async fn fresh(cb: &mut Codebase, notes: &Notes, branch: &str, was: Option<&Version>, v: &Version, missing: HashSet<String>) -> (HashSet<String>, bool) {
+/// the files are on so far, if they go over to this one. `here`: the names that files have.
+async fn fresh(
+    cb: &mut Codebase,
+    notes: &Notes,
+    branch: &str,
+    (was, v): (Option<&Version>, &Version),
+    missing: HashSet<String>,
+    here: &HashSet<String>,
+) -> (HashSet<String>, bool) {
     let other = |k: &str| was.is_some_and(|was| !was.keys.contains(k));
     let seen = notes.seen(branch);
     let since = match &seen {
-        Some(seen) => Version::read(cb, &seen.at).await.ok().map(|was| was.lacks(v, &seen.left)),
+        Some(seen) => Version::read(cb, &seen.at).await.ok().map(|was| was.lacks(v, &seen.left, here)),
         None => None,
     };
     let (all, have) = (missing.len(), v.keys.len() - missing.len());
@@ -89,13 +98,13 @@ async fn fresh(cb: &mut Codebase, notes: &Notes, branch: &str, was: Option<&Vers
 }
 
 /// Bring what is new on the branch into these files, or into new ones. `read_as`: what its code says
-/// there for some of its names.
+/// there for some of its names. `had`: what the files called what they had so far.
 pub(super) async fn news(
     envs: &mut Environments,
     notes: &Notes,
     files: &[File<'_>],
     taken: &mut [&mut Taken],
-    (at, read_as): (&At, &[(String, String)]),
+    (at, read_as, had): (&At, &[(String, String)], &HashSet<String>),
     o: &Pulling<'_>,
 ) -> Result<News> {
     let mut v = Version::read(&mut envs.cb, at).await?;
@@ -116,7 +125,7 @@ pub(super) async fn news(
         // What files had, and have to say in another way.
         let again: HashSet<String> = taken.iter().flat_map(|t| t.out.iter().chain(&t.anew)).filter(|k| new.contains(*k)).cloned().collect();
         let missing = new.len() - again.len();
-        let (some, little) = fresh(&mut envs.cb, notes, on, was.as_ref(), &v, new).await;
+        let (some, little) = fresh(&mut envs.cb, notes, on, (was.as_ref(), &v), new, had).await;
         if little {
             news.out = some.into_iter().filter(|k| !again.contains(k)).collect();
             news.out.sort();

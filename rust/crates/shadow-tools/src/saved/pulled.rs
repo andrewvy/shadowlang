@@ -162,11 +162,16 @@ pub async fn pull(envs: &mut Environments, notes: &Notes, files: &[File<'_>], o:
         pull.missing = missing(&mut envs.cb, &at, &here).await?;
     } else if !seen {
         let mut taken: Vec<&mut Taken> = all.iter_mut().flatten().collect();
-        let News { made, behind, left, out, missing } = news(envs, notes, files, &mut taken, (&at, &read_as), o).await?;
+        let News { made, behind, left, out, missing } = news(envs, notes, files, &mut taken, (&at, &read_as, &here), o).await?;
         pull = Pull { made, behind, out, missing, left: Some(left), ..pull };
     }
     let names = |mark: &Mark| (mark.key != mark.name()).then(|| (mark.key.clone(), mark.name().to_string()));
-    let new_names: Vec<(String, String)> = all.iter().flatten().flat_map(|taken| &taken.marks).filter_map(names).collect();
+    let mut new_names: Vec<(String, String)> = all.iter().flatten().flat_map(|taken| &taken.marks).filter_map(names).collect();
+    // What isn't saved yet may use one by the name that it had, where nothing else is called so now.
+    let ns = envs.cb.get_ns(&at.ns).await?;
+    let is_free = |name: &String| !ns.contains_key(name) && !all.iter().flatten().flat_map(|taken| &taken.has).any(|(_, key)| key == name);
+    let renamed = |c: &Change| if let Became::Renamed(to) = &c.became { Some((c.name.clone(), to.clone())) } else { None };
+    new_names.extend(all.iter().flatten().flat_map(|taken| &taken.took).filter_map(renamed).filter(|(was, _)| is_free(was)));
     for (file, taken) in files.iter().zip(all) {
         pull.files.push(match taken {
             Some(taken) => taken.done(envs, notes, file, (&at, o.branch), &new_names).await,
@@ -183,8 +188,18 @@ impl Beside<'_> {
     async fn taken(mut self, o: &Pulling<'_>, mut held: HashMap<String, Held>, whose: &HashMap<String, Whose>) -> Result<Taken> {
         let look = Look { me: Some(o.me.into()), ..Look::default() };
         let over = o.from.is_some();
-        let (verdicts, unsure) = if over { (self.over().await?, vec![]) } else { self.verdicts(o.me).await? };
+        let (mut verdicts, unsure) = if over { (self.over().await?, vec![]) } else { self.verdicts(o.me).await? };
         let today = self.side(&self.now.clone()).await?;
+        // Where a file has it by its new name already, this is an older copy of it.
+        let mut here = self.notes.here(self.branch, &[self.file.path]);
+        here.extend(self.parts.iter().map(Part::key));
+        for (p, v) in self.parts.iter().zip(&mut verdicts) {
+            if let Verdict::Theirs(c, _) | Verdict::Older(c, _) | Verdict::Both(c, _) = v
+                && matches!(&c.became, Became::Renamed(to) if here.contains(to))
+            {
+                c.became = if today.ns.contains_key(&p.name) { Became::Changed } else { Became::Deleted };
+            }
+        }
         let nl = newline(self.file.text);
         let (mut text, mut assets) = (self.file.text.to_string(), vec![]);
         // What the note says of a part that the branch has a newer one of: since which version.

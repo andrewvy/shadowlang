@@ -19,6 +19,8 @@ use std::sync::Arc;
 
 /// Versions of a name that are asked for.
 const VERSIONS: usize = 40;
+/// New names of a definition, one after the other, that are followed.
+const NAMES: usize = 8;
 /// Definitions that are compared by compiling them alone, one after the other, at most.
 const ALONE: usize = 40;
 /// Other branches, at most, that a file is compared with as it was saved there.
@@ -518,17 +520,41 @@ impl Beside<'_> {
     }
 
     /// What became of a part that the branch has nothing for by its name: it may go by another now.
-    /// `was`: the version that it is from, with its name there. `said`: the new name in its history.
-    async fn away(&mut self, was: Option<(&At, &str)>, said: Option<String>) -> Result<Became> {
+    /// `was`: the version that it is from, with its name there. `last`: what took that name away.
+    async fn away(&mut self, was: Option<(&At, &str)>, last: Option<&NameVersion>) -> Result<Became> {
         let today = self.side(&self.now.clone()).await?;
+        // Its code may have changed since it got another name, and that name too.
+        let mut last = last.cloned();
+        for _ in 0..NAMES {
+            let to = match last {
+                Some(v) if v.op == "rename" => Some(v.name),
+                Some(v) if v.op == "delete" => {
+                    let at = |ns: String| At { ns, docs: self.now.docs.clone() };
+                    let (was, now) = (at(v.base), at(v.result));
+                    renames(&self.side(&was).await?.ns, &self.side(&now).await?.ns, &[]).remove(&v.name)
+                }
+                _ => None,
+            };
+            let Some(to) = to else { break };
+            if today.ns.contains_key(&to) {
+                return Ok(Became::Renamed(to));
+            }
+            let history = self.envs.histories(self.branch, &[to], VERSIONS).await.pop();
+            last = history.and_then(|h| h.versions.into_iter().find(|v| v.op != "propagate"));
+        }
         let to = match was {
             Some((at, name)) => renames(&self.side(at).await?.ns, &today.ns, &[]).remove(name),
             None => None,
         };
-        // Where a file has that one already, this is an older copy of it.
-        let here = |to: &String| self.parts.iter().any(|p| p.key() == *to) || self.notes.here(self.branch, &[self.file.path]).contains(to);
-        let to = to.or(said).filter(|to| today.ns.contains_key(to) && !here(to));
         Ok(to.map_or(Became::Deleted, Became::Renamed))
+    }
+
+    /// Whether a part that the file changed is another one than the definition that got a new name:
+    /// its author knows of that one and has both. A pull may have written the new name too.
+    fn is_another(&self, i: usize, new: &str) -> bool {
+        let others = || (0..self.parts.len()).filter(|j| *j != i);
+        let knows = || others().any(|j| self.parts[j].uses(new) && !self.is_as_saved(j));
+        others().any(|j| self.parts[j].key() == new) || knows() && others().any(|j| self.parts[j].uses(&self.parts[i].name))
     }
 
     /// The version of the branch that the file had a part from when it was saved to another
@@ -660,7 +686,7 @@ impl Beside<'_> {
             let said = newest.filter(|v| v.op == "rename" && v.renamed_from.as_ref() == Some(&p.name)).map(|v| v.name.clone());
             let was = base.as_ref().filter(|_| p.is_code()).map(|b| (&b.at, &*b.name));
             let became = match (&now, said) {
-                (None, said) => self.away(was, said).await?,
+                (None, _) => self.away(was, newest.copied()).await?,
                 (_, Some(to)) => Became::Renamed(to),
                 _ if hash.is_none() && self.known() && !unsure && p.is_code() => Became::Taken,
                 _ => Became::Changed,
@@ -678,7 +704,7 @@ impl Beside<'_> {
                     self.stayed.push((i, at));
                     continue;
                 }
-                let became = if change.became == Became::Deleted { self.away(Some((&at, &change.name)), None).await? } else { change.became };
+                let became = if change.became == Became::Deleted { self.away(Some((&at, &change.name)), newest.copied()).await? } else { change.became };
                 // Nobody changed it where only a name that it uses is new.
                 let by = change.by.filter(|_| until.is_some());
                 let change = Change { from: Some(hash), by, became, ..change };
@@ -692,8 +718,7 @@ impl Beside<'_> {
             } else if let Some(b) = base {
                 // Without a change of its own, only what it uses is called something else.
                 let known = since.is_some() || history.is_some_and(|h| h.complete);
-                // Who names it as it is called now declares another one under its old name.
-                if matches!(&change.became, Became::Renamed(to) if self.parts.iter().any(|p| p.uses(to))) {
+                if !there && matches!(&change.became, Became::Renamed(to) if self.is_another(i, to)) {
                     anew.push(i);
                 } else if !written.is_empty() || b.beside_code || b.own || !known {
                     verdicts[i] = Verdict::Both(change, Some(b.at));
