@@ -1,6 +1,6 @@
 //! Code as things within things, for [`super::both`].
 
-use crate::lexer::{MARKUP_VOID, PResult, T, Tok, lex};
+use crate::lexer::{MARKUP_VOID, PResult, T, Tok, lex, places};
 use crate::parser::bin_prec;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -67,6 +67,12 @@ impl Kind {
     /// Whether that begins the next one, and not ends the last.
     pub(super) fn in_front(self) -> bool {
         matches!(self, Kind::Steps | Kind::Any | Kind::All | Kind::Joined)
+    }
+
+    /// Whether printing a definition puts them in the order of their names, so that a file can have
+    /// them in another.
+    pub(super) fn is_sorted(self) -> bool {
+        matches!(self, Kind::Fields | Kind::Methods | Kind::Clauses)
     }
 
     /// Whether what is said twice in it is two things, for the place that each has.
@@ -154,7 +160,7 @@ impl<'a> Code<'a> {
         let words = toks.iter().zip(&ids).map(|(t, id)| (!signs.contains(&t.t)).then_some(*id)).collect();
         let ends = Ends::of(&toks);
         let whole = Reader { toks: &toks, ids: &ids, ends: &ends, numbers, i: 0, depth: 0 }.group(Kind::Definition, toks.len());
-        Ok(Code { text, at: places(text, &toks), toks, whole, words })
+        Ok(Code { text, at: places(text, toks.iter().map(|t| (t.pos, t.end))), toks, whole, words })
     }
 
     /// What stands before a token, or after the last.
@@ -183,21 +189,6 @@ impl<'a> Code<'a> {
         words.sort_unstable();
         words
     }
-}
-
-/// The bytes of each token. Tokens are in the order of the text, and their columns count UTF-16 units.
-fn places(text: &str, toks: &[Tok]) -> Vec<Range<usize>> {
-    let mut rest = text.char_indices().peekable();
-    let (mut line, mut col) = (1, 1);
-    let mut byte = |line_of: u32, col_of: u32| {
-        while (line, col) < (line_of, col_of)
-            && let Some((_, c)) = rest.next()
-        {
-            (line, col) = if c == '\n' { (line + 1, 1) } else { (line, col + c.len_utf16() as u32) };
-        }
-        rest.peek().map_or(text.len(), |(i, _)| *i)
-    };
-    toks.iter().map(|t| byte(t.pos.line, t.pos.col)..byte(t.end.line, t.end.col)).collect()
 }
 
 /// Where what a token begins ends, by the number of that token.

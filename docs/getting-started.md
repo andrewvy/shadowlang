@@ -2484,8 +2484,7 @@ fn shout(t: Text): Text {
 shadow save --intent "Fill the hole"
 shadow run shout hey        # HEY!
 shadow switch main          # shout has its hole again, in your files too
-shadow merge louder
-shadow pull                 # and now it is filled here as well
+shadow merge louder         # and now it is filled here as well
 ```
 
 `shadow branches` lists them, with how far each is ahead of `main` or behind it, and `shadow diff main louder` compares two. For one command about another branch, add `--on louder`. An agent that works in your folder does it that way too, since a switch is for everybody who uses the folder: `shadow fork agent/x` makes a branch and stays on yours.
@@ -2496,7 +2495,23 @@ Once `main` has all of a branch, the list only names it, and `shadow branch rm -
 
 Two people may change the same definition. Where they changed different spots of it, such as two new routes in one `router`, the merge keeps both changes and says so. Where one side renamed a definition and the other changed it, it has the new name and the change. Changes to different definitions never get in each other's way, not even when their lines stand next to each other. Docs, guides and what is `pub` come along: if both sides changed the same doc, the branch you merge wins.
 
-Where both changed the same spot, or the two changes don't check together, you decide. The merge shows what the other side did, and the branch keeps both versions. Put the two changes together in your file and save that one by its name, `shadow save app.shd`: this settles it, also when you leave the file as it is. Until then `save` and `pull` say which names are open, and nothing that uses one can be promoted.
+Where both changed the same spot, you decide. The merge says where, and your file has both versions there, with what it was before between them. Say that ada shouted louder on her branch, and you did on `main`:
+
+```text
+fn shout(t: Text): Text {
+<<<<<<< main: "Two are enough" by you
+  if Text.length(t) == 0 { "" } else { Text.upper(t) ++ "!!" }
+||||||| before
+  if Text.length(t) == 0 { "" } else { Text.upper(t) ++ "!" }
+=======
+  if Text.length(t) == 0 { "" } else { Text.upper(t) ++ "!!!" }
+>>>>>>> louder: "Shout louder" by ada
+}
+```
+
+Many editors know these lines and have buttons for them. Write the spot as it should be, one of the two or something new, take the marked lines out, and `shadow save`. Nothing of a file is saved while it has such lines, and until you have decided, nothing that uses `shout` can be promoted.
+
+Settle it on your branch, and nobody else sees it. `shadow merge main` brings what `main` has to `louder` and into your files. Once they are saved, `shadow merge louder` goes through. From `louder`, a merge that would leave a conflict on `main` changes nothing and says this.
 
 When code from one side doesn't fit what the other side changed or deleted, the merge gives you a to-do, as a change of your own does (section 7): that code keeps running what it was written with until it fits again.
 
@@ -2550,7 +2565,7 @@ Your file has more in it than your change: also what somebody else, or an agent,
 
 To go back to the ones in your file on purpose, name them: `shadow save app.shd --replace=greet,greet.works`.
 
-If you both changed `greet`, `main` gets both changes, as in a merge, and `save` says so. Your file has only yours until you pull. Where both changed the same spot, or the two changes don't check together, nothing is saved, and the error shows what `main` has:
+If you both changed `greet`, `main` gets both changes, as in a merge, and `save` says so. Your file has only yours until you pull. Where both changed the same spot, or the two changes don't check together, nothing is saved. The error shows what `main` has, and `shadow pull app.shd` writes both versions into the file, as a merge does:
 
 ```
 error[S0501]: `greet` was changed here and on main
@@ -2566,7 +2581,8 @@ error[S0501]: `greet` was changed here and on main
         "Good evening, ${name}!"
       }
 
-help: put both changes into app.shd, then `shadow save app.shd --replace`
+help: `shadow pull app.shd` writes both versions into app.shd, for you to decide
+help: to keep what app.shd has, leave it so: `shadow save app.shd --replace`
 ```
 
 A file that was never saved in your folder, such as one that somebody sent you, is compared with what `main` had before. If it has a definition as that was before, it may be an old copy, so nothing is saved either. `shadow pull` brings it up to date. If you went back on purpose, `--replace` saves it as it is.
@@ -4135,7 +4151,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Start | `shadow init` (a page to start from in `app.shd`, `AGENTS.md`, branch `main` with `std` pinned, and a `dev` environment; `--no-app`, `--no-agents` and `--no-dev` leave one out); `shadow clone <org>/<project> [folder]` for one that is on the Hub |
 | Try it as you write | `shadow dev [file.shd ..]` serves the app from your files and follows them, without saving (`--empty`, `--grant effect`, `--port N`, `--host 0.0.0.0`) |
 | Add or change code | `shadow save [-m "why"] [--promote]` for all your files as one change, `shadow save a.shd b.shd` for some (or `shadow edit`, the same command); without a file of it, `shadow scratch name --out edit.shd`, then `shadow save edit.shd` |
-| What others changed | stays when you save; `shadow pull` brings it into your files, with what is new on the branch (`--all`: with everything that no file has), `shadow pull file.shd` only into one; `shadow save file.shd --replace` when the file has both changes; in a folder without code, `shadow pull` writes all of the project's |
+| What others changed | stays when you save; `shadow pull` brings it into your files, with what is new on the branch (`--all`: with everything that no file has), `shadow pull file.shd` only into one, with both versions of a spot that you changed too; `shadow save file.shd --replace` when what the file has should stay; in a folder without code, `shadow pull` writes all of the project's |
 | Warnings and fixes | `shadow fix file.shd [--maybe] [--dry-run]`, `shadow lint [file]`, `shadow lint list`, `shadow lint set <lint> allow/warn/deny`, `-A/-W/-D <lint>` |
 | Explain | `shadow explain S0302`, `shadow explain unused_effect` |
 | Rename / delete | `shadow rename old new` (or `shadow rename '#hash' Name` to name an old version), `shadow delete name`, `shadow delete old.shd` for all that a file had which is gone |
@@ -4144,7 +4160,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Doing things at once | `Task.both(f, g)`, `Task.all(fs)`, `Task.map(xs, f)` (8 at a time), `Task.mapUpTo(xs, limit, f)`, `Task.race(fs)`, `Task.timeout(ms, f)` (an `Option`, adds `Clock`), `Table.getMany(t, keys)`, `Sub.task(key, work, done)` in live views |
 | Docs | `/// text` above a definition (code blocks are checked, `[name]` links follow renames), `doc namespace` for an overview page, guides in `docs/*.md`, `shadow doc name`; `shadow guide words` for this guide |
 | History | `shadow log [branch]`, `shadow diff a b`. A version goes by its name (`keen-meadow`), the first digits of its hash, or a branch or environment that has it |
-| Branches | `shadow switch name` (work on it here, a new one or one that is there: your files go along), `shadow fork [from] new` (make one and stay on yours), `shadow merge from [into]`, `shadow branches` (what each has now, and how far that is ahead of `main` or behind it), `shadow branch rm name` or `rm --merged` (delete one, or all that `main` has everything of), `shadow branch restore [name]` (bring one back; alone, which ones there are), `shadow changes [branch]`, `shadow pick <change> --into <branch>`, `shadow back-out <change>` |
+| Branches | `shadow switch name` (work on it here, a new one or one that is there: your files go along), `shadow fork [from] new` (make one and stay on yours), `shadow merge from [into]` (your files have it too, and both versions of a spot that both sides changed), `shadow branches` (what each has now, and how far that is ahead of `main` or behind it), `shadow branch rm name` or `rm --merged` (delete one, or all that `main` has everything of), `shadow branch restore [name]` (bring one back; alone, which ones there are), `shadow changes [branch]`, `shadow pick <change> --into <branch>`, `shadow back-out <change>` |
 | Environments | `shadow env ls` (what each serves, and how far that is behind `main`), `shadow env create/set/show`, `shadow env rm <env> [--force]` (deletes its pointer, so `env ls` no longer lists it; its data under `data/<env>/` stays. One whose changes need approvals is refused: take that off first with `shadow env set <env> --approvals 0`. One that serves code needs `--force`, since a server following it keeps serving that version until it restarts. On the Hub this needs an admin.) |
 | Ship | `shadow check [env]`, `shadow promote [env] [--grant effect] [--one-way] [--notify url]`, `shadow rollback env [--to version]`, `shadow forward env [--to version]`, `shadow serve [env] --port N [--host 127.0.0.1] [--log json] [--tls-cert c.pem --tls-key k.pem] [--db postgres://...]` (env defaults to `dev`; health at `/.well-known/shadow/health`) |
 | Where app data lives | SQLite at `.shadow/data/<env>/app.db` on the serving machine, files beside it; `--data <folder or volume>` (or `SHADOW_DATA`) moves the folder, `--db postgres://...` (or `SHADOW_DB`) uses your own managed Postgres, a bucket in `--data` for files when several machines serve one env (tables then need `--db`). Never in the Hub. The same flags for `check`, `promote`, `rollback`, `jobs` and `gc` |

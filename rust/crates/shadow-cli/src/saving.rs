@@ -4,7 +4,7 @@
 
 use crate::clone::{Made, Wrote, has_another, has_no_code, in_the_way, left_out, says as wrote_says, stayed, write_branch};
 use crate::flags::quoted;
-use crate::merging::still_open;
+use crate::marks::{Marks, still_open};
 use crate::switch::Files;
 use crate::term;
 use crate::workspace::{R, Workspace, env_var, err, err_help};
@@ -17,8 +17,9 @@ use shadow_core::text::counted as count;
 use shadow_deploy::look::{Look, fit, table};
 use shadow_deploy::requests::title_of;
 use shadow_lang::diagnostics::{RenderOpts, render_warnings};
+use shadow_tools::requestview::joined as paragraphs;
 use shadow_tools::saved::{
-    self, Became, Bring, Change, File, Notes, Options, Outcome, Pull, Pulled, Pulling, Replace, grouped, joined, newer, pulls, replacing, who_has,
+    self, Became, Bring, Came, Change, File, Marked, Notes, Options, Outcome, Pull, Pulled, Pulling, Replace, grouped, joined, newer, pulls, replacing, who_has,
 };
 use shadow_tools::workbench::is_workbench;
 use std::collections::{HashSet, VecDeque};
@@ -169,7 +170,7 @@ fn read_all(ws: &Workspace, named: &[String]) -> R<Vec<Source>> {
 }
 
 /// All files of the project: its code, and the guides that were saved or written here before.
-fn all_of(ws: &Workspace, branch: &str) -> R<Vec<Source>> {
+pub fn all_of(ws: &Workspace, branch: &str) -> R<Vec<Source>> {
     let guides = notes(ws).files(branch).into_iter().filter(|f| f.ends_with(".md")).map(|f| project(ws).join(f)).filter(|f| f.is_file());
     let files = sources(&folder(ws)).into_iter().chain(guides).map(|path| Source::read(ws, &from_here(&path)));
     files.filter(|f| f.as_ref().map_or(true, |f| !f.is_scratch())).collect()
@@ -356,7 +357,7 @@ pub fn warnings(files: &[Source], all: &[Value], color: bool) -> Vec<String> {
 /// `shadow pull [file]..`: what others changed on the branch, in the files that have it from before.
 /// Without a file: in all that the project has, and what is new on the branch too.
 pub async fn pull(ws: &mut Workspace, a: &Args, json: bool, branch: &str, look: &Look) -> R<u8> {
-    let (notes, me, project) = (notes(ws), ws.identity.clone(), project(ws));
+    let (notes, me) = (notes(ws), ws.identity.clone());
     let (named, all) = (&a.pos[1..], a.on("all"));
     if all && !named.is_empty() {
         return Err(err("usage", "--all is for all files of the project: `shadow pull --all`"));
@@ -379,55 +380,98 @@ pub async fn pull(ws: &mut Workspace, a: &Args, json: bool, branch: &str, look: 
     } else {
         Bring::Changes
     };
+    // Somebody who names a file has it with every version of what is to be decided on. One that is
+    // brought up to date with all others goes on working.
+    let mark = (!named.is_empty()).then(Came::default);
+    let pulled = bring_to(ws, &files, &Pulling { branch, from: None, me: &me, bring, mark }).await?;
+    let (mut said, data) = told(ws, look, branch, &files.iter().collect::<Vec<_>>(), &pulled.pull, named.is_empty());
+    let marks = Marks::of(&files, &pulled.pull);
+    said.extend(marks.kept(look));
+    said.extend(pulled.besides(look, branch));
+    if said.is_empty() && !marks.is_open() {
+        let these = if let [one] = &files[..] { format!("{} is", one.file) } else { format!("{} files are", files.len()) };
+        said.push(format!("{these} up to date with {branch}"));
+    }
+    said.extend(not_here(look, branch, &pulled.pull));
+    said.extend(still_open(ws, look, branch, &files, &marks.held(), named.is_empty()).await?);
+    let next = marks.next(look, &saves(look, branch, &files));
+    let open = marks.is_open() || pulled.pull.files.iter().any(|f| !f.both.is_empty());
+    let text = paragraphs(vec![said, marks.says(look), next.into_iter().collect()]);
+    let data = pull_json(branch, data, &pulled.pull.behind, &pulled.kept, (&pulled.pull.out, pulled.pull.missing));
+    pulled.pull.keep(&notes, &paths(&files), branch);
+    out(json, &text, data);
+    Ok(u8::from(open))
+}
+
+/// What files got of a branch, once it is written.
+pub struct Brought {
+    pub pull: Pull,
+    /// The guides that it would have made, had no other been there.
+    pub kept: Vec<String>,
+}
+
+impl Brought {
+    /// What it didn't write, and why.
+    pub fn besides(&self, look: &Look, branch: &str) -> Vec<String> {
+        self.kept.iter().map(|path| stayed(look, branch, path)).chain(left_out(look, branch, &self.pull.behind)).collect()
+    }
+}
+
+/// Bring files up to date with a branch, and write them.
+pub async fn bring_to(ws: &mut Workspace, files: &[Source], how: &Pulling<'_>) -> R<Brought> {
+    let (notes, project) = (notes(ws), project(ws));
     let its: Vec<File> = files.iter().map(Source::file).collect();
-    let mut pulled = saved::pull(&mut ws.envs, &notes, &its, &Pulling { branch, from: None, me: &me, bring }).await?;
-    let kept: Vec<String> = pulled.made.extract_if(.., |(f, _)| has_another(&project, f)).map(|(f, _)| f.path).collect();
+    let mut pull = saved::pull(&mut ws.envs, &notes, &its, how).await?;
+    let kept: Vec<String> = pull.made.extract_if(.., |(f, _)| has_another(&project, f)).map(|(f, _)| f.path).collect();
     let beside = |f: &Source, path: &str| Path::new(&f.file).parent().map(|folder| folder.join(path)).unwrap_or_default();
-    for (f, got) in files.iter().zip(&pulled.files) {
+    for (f, got) in files.iter().zip(&pull.files) {
         let new = got.assets.iter().filter(|(path, _)| !f.assets.iter().any(|(its, _)| its == path));
         for (path, bytes) in new.map(|(path, bytes)| (beside(f, path), bytes)) {
             if std::fs::read(&path).is_ok_and(|there| there != *bytes) {
-                return Err(in_the_way(&path.to_string_lossy(), branch));
+                return Err(in_the_way(&path.to_string_lossy(), how.branch));
             }
         }
     }
     let mut made = Made::default();
-    made.write(&project, branch, pulled.made.iter().map(|(f, _)| f))?;
-    for (f, got) in files.iter().zip(&pulled.files) {
+    made.write(&project, how.branch, pull.made.iter().map(|(f, _)| f))?;
+    for (f, got) in files.iter().zip(&pull.files) {
         let assets = got.assets.iter().map(|(path, bytes)| (beside(f, path), &bytes[..]));
         for (path, bytes) in assets.chain(got.text.iter().map(|t| (PathBuf::from(&f.file), t.as_bytes()))) {
             std::fs::write(&path, bytes).map_err(|e| err("io", format!("{}: {e}", path.display())))?;
         }
     }
     made.stay();
-    let kept: Vec<String> = kept.iter().map(|path| from_here(&project.join(path))).collect();
-    let (mut said, data) = told(ws, look, branch, &files.iter().collect::<Vec<_>>(), &pulled);
-    said.extend(kept.iter().map(|path| stayed(look, branch, path)));
-    said.extend(left_out(look, branch, &pulled.behind));
-    if said.is_empty() {
-        let these = if let [one] = &files[..] { format!("{} is", one.file) } else { format!("{} files are", files.len()) };
-        said.push(format!("{these} up to date with {branch}"));
-    }
-    said.extend(not_here(look, branch, &pulled));
-    said.extend(still_open(ws, look, branch, &files).await?);
-    out(json, &said.join("\n"), pull_json(branch, data, &pulled.behind, &kept, (&pulled.out, pulled.missing)));
-    let open = pulled.files.iter().any(|f| !f.both.is_empty());
-    pulled.keep(&notes, &files.iter().map(|f| &*f.path).collect::<Vec<_>>(), branch);
-    Ok(u8::from(open))
+    let kept = kept.iter().map(|path| from_here(&project.join(path))).collect();
+    Ok(Brought { pull, kept })
 }
 
-/// What a pull did to these files, and what it made: for people and for programs.
-pub fn told(ws: &Workspace, look: &Look, branch: &str, files: &[&Source], pulled: &Pull) -> (Vec<String>, Vec<Value>) {
+/// What the notes call these files.
+pub fn paths(files: &[Source]) -> Vec<&str> {
+    files.iter().map(|f| &*f.path).collect()
+}
+
+/// The command that saves these files to a branch.
+fn saves(look: &Look, branch: &str, files: &[Source]) -> String {
+    let files: String = files.iter().map(|f| format!(" {}", quoted(&f.file))).collect();
+    format!("shadow save{files}{}", look.on(branch))
+}
+
+/// What a pull did to these files, and what it made: for people and for programs. `can`: one that
+/// names a file does more, and writes both versions into it where both changed the same.
+pub fn told(ws: &Workspace, look: &Look, branch: &str, files: &[&Source], pulled: &Pull, can: bool) -> (Vec<String>, Vec<Value>) {
     let project = project(ws);
     let (mut said, mut data) = (vec![], vec![]);
     for (f, got) in files.iter().zip(&pulled.files) {
-        said.extend(says(look, branch, &f.file, got));
+        said.extend(says(look, branch, &f.file, got, can));
         let changes = |c: &[Change]| Value::Array(c.iter().map(Change::to_json).collect());
         let new: Vec<&str> = got.new.iter().map(|c| &*c.name).collect();
-        if !(got.took.is_empty() && got.both.is_empty() && got.fits.is_empty() && got.new.is_empty()) {
+        if !(got.took.is_empty() && got.both.is_empty() && got.fits.is_empty() && got.new.is_empty() && got.marked.is_empty()) {
             let mut its = json!({ "file": f.file, "took": changes(&got.took), "both": changes(&got.both), "wrote": new });
             if !got.fits.is_empty() {
                 its["fits"] = changes(&got.fits);
+            }
+            if !got.marked.is_empty() {
+                its["marked"] = got.marked.iter().map(Marked::to_json).collect();
             }
             data.push(its);
         }
@@ -532,35 +576,38 @@ fn made_says(look: &Look, file: &str, new: &[Change]) -> String {
 }
 
 /// What a pull did to a file, and what is left to its reader. Nothing if it had all of it.
-fn says(look: &Look, branch: &str, file: &str, pulled: &Pulled) -> Option<String> {
+fn says(look: &Look, branch: &str, file: &str, pulled: &Pulled, can: bool) -> Option<String> {
     let got: Vec<Change> = pulled.took.iter().chain(&pulled.new).cloned().collect();
-    if got.is_empty() && pulled.both.is_empty() && pulled.fits.is_empty() {
-        return None;
-    }
     let mut lines = vec![];
     if !got.is_empty() {
         lines.push(look.done(&format!("{file} has what {} on {branch}", if pulled.took.is_empty() { "is new" } else { "changed" })));
         lines.extend(rows(look, &got));
     }
-    // Below what the file got, if that is anything.
-    let (within, of) = if got.is_empty() { ("", format!("{file}: ")) } else { ("  ", String::new()) };
+    lines.extend(left_to(look, branch, file, pulled, (!got.is_empty(), can)));
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// What a file and its branch both changed, where the file has only its own. `below`: the answer
+/// says something else of the file first. `can`: a pull that names the file writes both into it.
+pub fn left_to(look: &Look, branch: &str, file: &str, pulled: &Pulled, (below, can): (bool, bool)) -> Vec<String> {
+    let mut lines = vec![];
+    let (within, of) = if below { ("  ", String::new()) } else { ("", format!("{file}: ")) };
     for c in pulled.fits.iter().chain(&pulled.both) {
         let said = c.said(look).map(|said| format!(": {said}")).unwrap_or_default();
         lines.push(format!("{within}{} {of}{}{said}", look.yellow("!"), c.both(branch)));
     }
-    let changed: Vec<&Change> = pulled.both.iter().filter(|c| c.became == Became::Changed).collect();
-    if let [first, ..] = &changed[..] {
-        let on = look.on(branch);
-        lines.push(
-            look.dim(&format!(
-                "{within}  put both changes into {file} ({}{on} shows what {branch} has), then shadow save {file}{on} --replace",
-                first.shown_by()
-            )),
-        );
+    let on = look.on(branch);
+    let (code, others): (Vec<&Change>, Vec<&Change>) = pulled.both.iter().partition(|c| can && c.can_mark());
+    if !code.is_empty() {
+        lines.push(look.dim(&format!("{within}  shadow pull {file}{on} writes both versions into the file, for you to decide")));
+    }
+    if let Some(first) = others.iter().find(|c| c.became == Became::Changed) {
+        let shown = first.shown_by();
+        lines.push(look.dim(&format!("{within}  put both changes into {file} ({shown}{on} shows what {branch} has), then shadow save {file}{on} --replace")));
     }
     if !pulled.fits.is_empty() {
         let these = if pulled.both.is_empty() { "both changes" } else { "both changes where they are at different spots" };
         lines.push(look.dim(&format!("{within}  shadow save {file}{} keeps {these}", look.on(branch))));
     }
-    Some(lines.join("\n"))
+    lines
 }

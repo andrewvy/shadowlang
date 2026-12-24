@@ -8,7 +8,8 @@ pub use shelf::{Files, go_along, recover};
 
 use crate::clone::{check_path, has_no_code, in_the_way, left_out, stayed};
 use crate::flags::quoted;
-use crate::saving::{Source, assets_in, from_here, named_by, not_here, notes, project, pull_json, sources, told, write_all};
+use crate::marks::still_open;
+use crate::saving::{Source, all_of, assets_in, from_here, named_by, not_here, notes, project, pull_json, sources, told, write_all};
 use crate::workspace::{Error, R, Workspace, err, err_help, work_on};
 use crate::{Args, branchcli, out, term};
 use serde_json::{Value, json};
@@ -19,7 +20,7 @@ use shadow_deploy::look::Look;
 use shadow_tools::saved::{self, Bring, File, Notes, Pull, Pulling};
 use shadow_tools::workbench::is_workbench;
 use shelf::Shelf;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::read;
 
 /// What files have that their branch doesn't, by name. None: one can't be read, so nobody knows.
@@ -91,12 +92,12 @@ impl Its {
         // One that can't be read stays as it is, and nobody knows what else is in it.
         let of: Vec<usize> = (0..self.sources.len()).filter(|i| saved::reads(&self.sources[*i].file())).collect();
         let bring = if of.len() == self.sources.len() { Bring::New } else { Bring::Changes };
-        self.pull(ws, notes, of, &Pulling { branch, from: None, me: "", bring }, had).await
+        self.pull(ws, notes, of, &Pulling { branch, from: None, me: "", bring, mark: None }, had).await
     }
 
     /// What they become when they go over to a branch from the one that they are on.
     async fn over(&self, ws: &mut Workspace, notes: &Notes, (from, branch): (&str, &str)) -> R<Got> {
-        let how = Pulling { branch, from: Some(from), me: "", bring: Bring::New };
+        let how = Pulling { branch, from: Some(from), me: "", bring: Bring::New, mark: None };
         self.pull(ws, notes, (0..self.sources.len()).collect(), &how, &self.all).await
     }
 
@@ -368,7 +369,7 @@ impl Switch<'_> {
         let has = got.files.clone();
         let of = back.as_ref().unwrap_or(&its);
         let files: Vec<&Source> = got.of.iter().map(|i| &of.sources[*i]).collect();
-        let (news, data) = told(ws, look, to, &files, &got.pull);
+        let (news, data) = told(ws, look, to, &files, &got.pull, true);
         let shown = |path: &String| from_here(&project(ws).join(path));
         let stay: Vec<String> = got.stayed.iter().map(shown).collect();
         also(&mut v, pull_json(to, data, &got.pull.behind, &stay, (&got.pull.out, got.pull.missing)));
@@ -404,6 +405,10 @@ impl Switch<'_> {
         }
         lines.extend(stay.iter().map(|path| stayed(look, to, path)));
         lines.extend(more);
+        if !ws.envs.cb.held(to).await?.is_empty() {
+            let files = all_of(ws, to)?;
+            lines.extend(still_open(ws, look, to, &files, &HashSet::new(), true).await?);
+        }
         let unsaved = [left, unsaved_json(ws, to, &unsaved)].concat();
         also(&mut v, json!({ "changed": changed, "new": new, "gone": gone, "unsaved": unsaved }));
         lines.extend(done);

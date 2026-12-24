@@ -7,6 +7,7 @@ mod branches;
 mod builtins;
 mod docsite;
 mod joined;
+mod marked;
 mod news;
 mod saved;
 mod together;

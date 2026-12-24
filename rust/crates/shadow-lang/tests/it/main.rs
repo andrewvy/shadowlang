@@ -3,11 +3,13 @@
 //! variables) stay in binaries of their own next to this folder.
 
 mod both;
+mod comments;
 mod foreign;
 mod labels;
 mod later;
 mod lint_spans;
 mod mark;
+mod markers;
 mod nesting;
 mod numbers;
 mod parse;

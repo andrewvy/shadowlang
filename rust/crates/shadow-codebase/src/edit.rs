@@ -3,6 +3,7 @@
 
 use crate::batch::{Around, Batch, Reverted};
 use crate::behind::{Behind, Why};
+use crate::changes::settle::settling;
 use crate::changes::{Held, Undo};
 use crate::env::{Ctx, Env, EnvBase, Lookups, NsNames, Pend, PendTable, Pending, PendingTables, chosen_impls, expansions, key_for, table_value_type};
 use crate::impls::OwnImpl;
@@ -188,6 +189,10 @@ pub struct EditRequest {
     /// Definitions that aren't in `source` and may not stay on an older version of what this
     /// changes: where one would, the edit is refused with the code `behind`.
     pub along: HashSet<String>,
+    /// The definitions of which the branch has several versions, and that this decides on, each
+    /// with the names that it had before somebody renamed it: those go, and what used them uses it.
+    /// Without an `intent`, the change is called after these if it does nothing else.
+    pub settles: Vec<(String, Vec<String>)>,
 }
 
 impl EditRequest {
@@ -201,6 +206,11 @@ impl EditRequest {
         let lines = |text: &str| text.matches('\n').count() as u32 + 1;
         let next = |above: &mut u32, (_, text): &(String, String)| Some(std::mem::replace(above, *above + lines(text)));
         self.guides.iter().scan(self.source.as_deref().map_or(0, lines), next).collect()
+    }
+
+    /// What was called so before somebody renamed it, and is settled under its name of now.
+    fn older_names(&self) -> impl Iterator<Item = &String> {
+        self.settles.iter().flat_map(|(_, older)| older)
     }
 
     /// The assets for what is declared at `pos`.
@@ -244,7 +254,11 @@ fn asset_error(msg: String, pos: shadow_core::error::Pos, label: &str) -> Box<Sh
 impl Codebase {
     /// What an edit does, as the title of a change: `Add hello`, `Change hello and 2 more`,
     /// `Add dice, change routes`. Its tests are left out unless it has nothing else.
-    fn what(&self, ops: &[PatchOp]) -> String {
+    fn what(&self, ops: &[PatchOp], held: &[Held], settles: &[(String, Vec<String>)]) -> String {
+        let written = |op: &&PatchOp| !matches!(op, PatchOp::Open { .. } | PatchOp::Close { .. } | PatchOp::Propagate { .. });
+        if let Some(what) = settling(&ops.iter().filter(written).flat_map(PatchOp::names).collect(), held, settles) {
+            return what;
+        }
         let is_test = |h: &str| self.try_def(h).is_some_and(|d| matches!(&*d, Def::Test(_)));
         let done = ops.iter().filter_map(|op| {
             Some(match op {
@@ -643,6 +657,7 @@ fn touched_names(req: &EditRequest) -> CbResult<Vec<String>> {
         out.insert(b.clone());
     }
     out.extend(req.deletes.iter().cloned());
+    out.extend(req.older_names().cloned());
     out.extend(req.libs.iter().map(|l| l.alias.clone()));
     Ok(out.into_iter().collect())
 }
@@ -1136,7 +1151,7 @@ impl Codebase {
             self.guard(base, from, "rename", None)?;
             self.guard(base, to, "rename into", None)?;
         }
-        for n in &req.deletes {
+        for n in req.deletes.iter().chain(req.older_names()) {
             self.guard(base, n, "delete", None)?;
         }
 
@@ -1267,6 +1282,12 @@ impl Codebase {
         refs.stays = arrived.map(|a| a.stays.clone()).unwrap_or_default();
         if let Some(but) = but {
             refs = refs.catch_up(but.clone(), &req.deletes);
+        }
+        for (name, was) in req.settles.iter().flat_map(|(name, older)| older.iter().map(move |was| (name, was))) {
+            if let Some(hash) = ns.shift_remove(was) {
+                refs.goes_by(was, name);
+                ops.push(PatchOp::Delete { name: was.clone(), hash });
+            }
         }
         // Why what was left on an older version of something still doesn't fit the one of now.
         let mut stays: IndexMap<String, Why> = IndexMap::new();
@@ -2065,7 +2086,8 @@ impl Codebase {
         self.tidy_friends(&mut ns);
         // A name that something else has by now reads the same and means another definition.
         if !deriving && moved_names.is_empty() {
-            self.set_apart_what_follows(refs.before(), &ns, &mut ops);
+            let older = req.settles.iter().flat_map(|(name, older)| older.iter().map(move |was| (was, name)));
+            self.set_apart_what_follows((refs.before(), &older.collect::<Vec<_>>()), &ns, &mut ops);
         }
         let lists = self.friend_ops(&opaque, &self.opaque_types(&ns), &req.renames);
         unchanged.retain(|n| !lists.iter().any(|o| o.names().contains(&n.as_str())));
@@ -2076,24 +2098,36 @@ impl Codebase {
     /// Whoever saves a file writes everything in it, also what they left as it was. A definition
     /// that reads as before, and has a new hash only because something it uses changed, is no
     /// change of theirs: it follows, like the callers that the file doesn't have. (As a change it
-    /// would be in conflict with every real one that somebody else makes to it.)
-    fn set_apart_what_follows(&self, before: &Naming, ns: &NsMap, ops: &mut [PatchOp]) {
+    /// would be in conflict with every real one that somebody else makes to it.) `older`: names that
+    /// go, each with the one that its users go by now.
+    fn set_apart_what_follows(&self, (before, older): (&Naming, &[(&String, &String)]), ns: &NsMap, ops: &mut [PatchOp]) {
         if ops.len() < 2 {
             return;
         }
         let after = Naming::new(self, ns);
+        // As it was, with those names of now.
+        let mut named = before.ns.clone();
+        for (was, name) in older {
+            if let Some(h) = named.shift_remove(*was) {
+                named.insert((*name).clone(), h);
+            }
+        }
+        let named = Naming::new(self, &named);
+        let reads = |naming: &Naming, name: &str, hash: &str, text: &String| self.print(naming, name, hash, &[]).as_ref() == Some(text);
         // The ones that read as before, each with the names it uses.
         let mut same: IndexMap<String, Vec<&str>> = IndexMap::new();
         for o in ops.iter() {
             if let PatchOp::Replace { name, from, to } = o
                 && from != to
-                && self.print(before, name, from, &[]).is_some_and(|was| self.print(&after, name, to, &[]) == Some(was))
+                && let Some(text) = self.print(&after, name, to, &[])
+                && (reads(before, name, from, &text) || !older.is_empty() && reads(&named, name, from, &text))
             {
                 same.insert(name.clone(), self.refers(&after, name, to).into_iter().flat_map(|(_, names)| names).flatten().collect());
             }
         }
         // What they follow is a change of this edit, or follows one.
-        let mut moved: HashSet<String> = ops.iter().flat_map(PatchOp::names).filter(|n| !same.contains_key(*n)).map(str::to_string).collect();
+        let written = ops.iter().flat_map(PatchOp::names).chain(older.iter().map(|(_, name)| name.as_str()));
+        let mut moved: HashSet<String> = written.filter(|n| !same.contains_key(*n)).map(str::to_string).collect();
         let mut follow: HashSet<String> = HashSet::new();
         loop {
             let (next, rest): (IndexMap<_, _>, IndexMap<_, _>) = same.into_iter().partition(|(_, uses)| uses.iter().any(|n| moved.contains(*n)));
@@ -2668,7 +2702,8 @@ impl Codebase {
             // Deleting a conflicted name that is not here, as one side deleted it, settles it so.
             let other = |name: &String| set.held.iter().find(|h| h.name == *name)?.candidates.iter().find_map(|c| c.hash.clone());
             let gone = |name: &String| if cur_ns.contains_key(name) { None } else { other(name) };
-            let settled = req.deletes.iter().filter_map(|n| Some(PatchOp::Delete { name: n.clone(), hash: gone(n)? }));
+            let away = req.deletes.iter().chain(req.older_names());
+            let settled = away.filter_map(|n| Some(PatchOp::Delete { name: n.clone(), hash: gone(n)? }));
             let settled: Vec<PatchOp> = settled.collect();
             let here = EditRequest { deletes: req.deletes.iter().filter(|n| gone(n).is_none()).cloned().collect(), ..req.clone() };
             let mut r = match self.compute_edit_held(&cur_ns, &here).await {
@@ -2742,8 +2777,9 @@ impl Codebase {
             let as_here = |n: &&String| !moved.contains(n.as_str()) && r.ns.contains_key(*n) && (r.ns.get(*n) == cur_ns.get(*n) || follows(n));
             let lists = |n: &String| r.ops.iter().any(|o| matches!(o, PatchOp::Open { ty, by } | PatchOp::Close { ty, by } if ty == n || by == n));
             let alone = r.ops.is_empty() && saved.changed.is_empty();
+            let decides = |n: &String| req.settles.iter().any(|(name, _)| name == n);
             let (settled, held): (Vec<String>, Vec<String>) =
-                touched.iter().filter(|n| set.held.iter().any(|h| h.name == **n)).filter(as_here).cloned().partition(|n| alone || lists(n));
+                touched.iter().filter(|n| set.held.iter().any(|h| h.name == **n)).filter(as_here).cloned().partition(|n| alone || lists(n) || decides(n));
             r.unchanged.retain(|n| !settled.contains(n));
             r.ops.extend(settled.into_iter().map(|name| PatchOp::Replace { from: r.ns[&name].clone(), to: r.ns[&name].clone(), name }));
             let (settled, left): (Vec<_>, Vec<_>) = set.held.iter().cloned().partition(|h| r.ops.iter().any(|o| o.names().contains(&h.name.as_str())));
@@ -2778,7 +2814,7 @@ impl Codebase {
                 });
             }
             let time = (self.clock)();
-            let intent = if req.intent.trim().is_empty() { self.what(&r.ops) } else { req.intent.clone() };
+            let intent = if req.intent.trim().is_empty() { self.what(&r.ops, &set.held, &req.settles) } else { req.intent.clone() };
             // What the author wrote, as a change in the branch's set (callers are left out: they
             // are derived again wherever the change is applied).
             let set = match self.record_change(set, &cur_ns, &r, &req.author, &intent, &time).await {

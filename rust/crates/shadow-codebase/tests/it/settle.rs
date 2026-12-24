@@ -321,6 +321,27 @@ async fn it_has_the_new_name_that_one_side_gave_it() {
 }
 
 #[tokio::test]
+async fn who_writes_it_by_its_new_name_takes_the_older_one_away() {
+    for renames in ["main", "feature"] {
+        let mut cb = two(SHOP, &price("price", 7, 3), &price("price", 5, 9)).await;
+        let other = if renames == "main" { "feature" } else { "main" };
+        rename(&mut cb, renames, "price", "cost").await;
+        edit(&mut cb, renames, &price("cost", 6, 3)).await;
+        edit(&mut cb, other, &price("price", 8, 3)).await;
+        cb.merge("feature", "main", "human:morgan").await.unwrap();
+        assert_eq!(held(&mut cb, "main").await, ["price"]);
+        let settles = vec![("cost".to_string(), vec!["price".to_string()])];
+        let edit = EditRequest { source: Some(price("cost", 14, 3)), settles, author: "human:morgan".into(), ..Default::default() };
+        let r = cb.edit("main", &edit).await.unwrap();
+        assert!(r.todos.is_empty() && held(&mut cb, "main").await.is_empty(), "{:?}", r.todos);
+        assert!(!names(&mut cb, "main").await.contains_key("price"));
+        // What nobody wrote again uses it by its new name.
+        assert!(view(&mut cb, "main", "total").await.contains("cost(n) + 1"));
+        assert_eq!(intents(&mut cb, "main", 1).await, [("human:morgan".to_string(), "Resolve the conflict in cost".to_string())]);
+    }
+}
+
+#[tokio::test]
 async fn what_goes_together_but_does_not_check_is_asked_whole() {
     // One side takes a value out that the other starts to use.
     let base = "fn f(a: Int): Int {\n  let x = a + 1;\n  let y = a + 2;\n  x * 2\n}\n";
@@ -501,4 +522,118 @@ async fn every_conflict_can_be_settled() {
     }
     eprintln!("{asked_about} asked about, {alone} whole, {gone} gone, {new_names} with a new name");
     assert!(asked_about > 20 && alone > 5 && gone > 5 && new_names > 2, "{asked_about} {alone} {gone} {new_names}");
+}
+
+// ---------- what a branch has two versions of itself ----------
+
+/// What there is to decide on `main` once it has the changes of `feature`, as files say it that
+/// have these definitions below these `use` lines. Nothing is written for that.
+async fn within(cb: &mut Codebase, uses: &[(&str, &str)]) -> Vec<Conflict> {
+    cb.merge("feature", "main", "human:morgan").await.unwrap();
+    let (ptr, _) = cb.get_branch("main").await.unwrap().unwrap();
+    let imports = uses.iter().map(|(name, lines)| (name.to_string(), shadow_lang::parse_file(lines).unwrap().imports)).collect();
+    let before = cb.store.list("").await.unwrap();
+    let found = cb.conflicts_within(&ptr, &imports).await.unwrap();
+    cb.flush().await.unwrap();
+    assert_eq!(cb.store.list("").await.unwrap(), before);
+    let mut held = held(cb, "main").await;
+    held.retain(|n| !found.iter().any(|c| c.name == *n || c.was.contains(n)));
+    assert_eq!(held, Vec::<String>::new(), "all of them are told: {found:#?}");
+    found
+}
+
+/// Who made each side of it, with its text.
+async fn whose(cb: &mut Codebase, c: &Conflict) -> Vec<(String, String)> {
+    let mut out = vec![];
+    for s in &c.sides {
+        let by = cb.get_changes(&s.changes).await.unwrap().remove(0);
+        out.push((by.intent, s.text.clone().unwrap()));
+    }
+    out.sort();
+    out
+}
+
+fn by(sides: &[(&str, &str)]) -> Vec<(String, String)> {
+    sides.iter().map(|(who, text)| (who.to_string(), text.trim_end().to_string())).collect()
+}
+
+#[tokio::test]
+async fn a_branch_tells_what_it_has_two_versions_of() {
+    let limit = |n: i32| format!("fn limit(): Int {{\n  {n}\n}}");
+    let mut cb = limits().await;
+    let found = within(&mut cb, &[]).await;
+    let [c] = &found[..] else { panic!("{found:#?}") };
+    assert_eq!((c.name.as_str(), &c.was[..], c.library, &c.together), ("limit", &[][..], false, &None));
+    assert_eq!(c.before, Some(limit(10)));
+    assert_eq!(whose(&mut cb, c).await, by(&[("by feature", &limit(20)), ("by main", &limit(30))]));
+    // Once somebody says what it is, it isn't told any more.
+    edit(&mut cb, "main", &limit(40)).await;
+    assert_eq!(within(&mut cb, &[]).await, []);
+}
+
+#[tokio::test]
+async fn its_versions_read_as_the_file_does_that_has_it() {
+    let app = |by: i32| {
+        format!("type shop.Item = {{ price: Int }}\nfn shop.tax(n: Int): Int {{ n * 2 }}\nfn cost(i: shop.Item): Int {{ shop.tax(i.price) + {by} }}\n")
+    };
+    let mut cb = two(&app(1), &app(2), &app(3)).await;
+    let found = within(&mut cb, &[("cost", "use shop.{Item, tax as vat}"), ("other", "use shop.{tax}")]).await;
+    let [c] = &found[..] else { panic!("{found:#?}") };
+    let cost = |by: i32| format!("fn cost(i: Item): Int {{\n  vat(i.price) + {by}\n}}");
+    assert_eq!(c.before, Some(cost(1)));
+    assert_eq!(whose(&mut cb, c).await, by(&[("by feature", &cost(2)), ("by main", &cost(3))]));
+}
+
+#[tokio::test]
+async fn a_new_name_and_what_took_one_away_are_told_too() {
+    for renames in ["main", "feature"] {
+        let mut cb = two(SHOP, &price("price", 7, 3), &price("price", 5, 9)).await;
+        let other = if renames == "main" { "feature" } else { "main" };
+        rename(&mut cb, renames, "price", "cost").await;
+        edit(&mut cb, renames, &price("cost", 6, 3)).await;
+        edit(&mut cb, other, &price("price", 8, 3)).await;
+        let found = within(&mut cb, &[]).await;
+        let [c] = &found[..] else { panic!("{found:#?}") };
+        assert_eq!((c.name.as_str(), &c.was[..]), ("cost", &["price".to_string()][..]));
+        let text = |who: &str| price("cost", if who == renames { 6 } else { 8 }, 3);
+        assert_eq!(whose(&mut cb, c).await, by(&[("by feature", &text("feature")), ("by main", &text("main"))]));
+    }
+
+    let mut cb = two(SHOP, &price("price", 7, 3), "fn total(n: Int): Int { n + 1 }").await;
+    cb.edit("main", &EditRequest { deletes: vec!["price".into()], author: "human:main".into(), intent: "No price".into(), ..Default::default() })
+        .await
+        .unwrap();
+    let c = within(&mut cb, &[]).await.remove(0);
+    assert_eq!(whose(&mut cb, &c).await, by(&[("No price", ""), ("by feature", &price("price", 7, 3))]));
+    assert_eq!(c.sides.iter().filter(|s| s.gone).count(), 1);
+}
+
+#[tokio::test]
+async fn it_may_have_more_than_two() {
+    let limit = |n: i32| format!("fn limit(): Int {{\n  {n}\n}}");
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", &limit(10)).await;
+    for branch in ["feature", "third"] {
+        cb.fork("main", branch).await.unwrap();
+    }
+    for (branch, n) in [("main", 20), ("feature", 30), ("third", 40)] {
+        edit(&mut cb, branch, &limit(n)).await;
+    }
+    cb.merge("third", "main", "human:morgan").await.unwrap();
+    let found = within(&mut cb, &[]).await;
+    let [c] = &found[..] else { panic!("{found:#?}") };
+    assert_eq!(c.before, Some(limit(10)));
+    assert_eq!(whose(&mut cb, c).await, by(&[("by feature", &limit(30)), ("by main", &limit(20)), ("by third", &limit(40))]));
+}
+
+/// What goes together and only waits for something else is told with what it is then.
+#[tokio::test]
+async fn what_goes_together_there_is_told_as_that() {
+    let base = "fn f(a: Int): Int {\n  let x = a + 1;\n  let y = a + 2;\n  x * 2\n}\n";
+    let one = "fn f(a: Int): Int {\n  let x = a + 1;\n  x * 2\n}\n";
+    let other = "fn f(a: Int): Int {\n  let x = a + 1;\n  let y = a + 2;\n  x * 2 + y\n}\n";
+    let mut cb = two(base, one, other).await;
+    let c = within(&mut cb, &[]).await.remove(0);
+    let together = "fn f(a: Int): Int {\n  let x = a + 1;\n  x * 2 + y\n}";
+    assert_eq!(c.together.map(|t| t.text), Some(together.to_string()));
 }

@@ -25,12 +25,11 @@ mod tree;
 use crate::lexer::T;
 use crate::parser::parse_program;
 use crate::surface::Decl;
-use layout::Text;
+use layout::{Text, alike};
 use std::collections::HashMap;
 use std::mem::{Discriminant, discriminant};
 use std::ops::Range;
 use std::rc::Rc;
-use std::slice::from_ref;
 use tree::{Code, Group, Item, Kind, Node, Numbers};
 
 /// How much it compares before it gives up, in words.
@@ -79,6 +78,23 @@ pub fn either(base: &str, one: &str, other: &str) -> Option<Vec<Part>> {
     parts(base, one, other, true)
 }
 
+/// Every version of a definition whole, but for the lines that all of them begin and end with.
+/// `was`: what it was before, if that is known. One that is gone has no text.
+pub fn whole(was: Option<&str>, ways: &[String]) -> Vec<Part> {
+    let ended = |text: &str| if text.is_empty() || text.ends_with('\n') { text.to_string() } else { format!("{text}\n") };
+    let (was, ways) = (was.map(ended), ways.iter().map(|way| ended(way)).collect::<Vec<_>>());
+    let Some(one) = ways.first() else { return vec![] };
+    let (before, after) = alike(&was.iter().chain(&ways).map(String::as_str).collect::<Vec<_>>());
+    let own = |text: &String| text[before..text.len() - after].to_string();
+    let between = if ways.iter().all(|way| way == one) {
+        Part::Same(own(one))
+    } else {
+        Part::Either { was: was.as_ref().map(own).unwrap_or_default(), ways: ways.iter().map(own).collect() }
+    };
+    let parts = [Part::Same(one[..before].into()), between, Part::Same(one[one.len() - after..].into())];
+    parts.into_iter().filter(|part| !matches!(part, Part::Same(lines) if lines.is_empty())).collect()
+}
+
 /// Whether to go `on` where both changed one spot.
 fn parts(base: &str, one: &str, other: &str, on: bool) -> Option<Vec<Part>> {
     let what = defined(base)?;
@@ -118,7 +134,7 @@ struct Became<'a> {
     /// What each is there. None: it was taken out.
     now: Vec<Option<&'a Item>>,
     /// What was added before each, and after the last.
-    added: Vec<&'a [Item]>,
+    added: Vec<Vec<&'a Item>>,
 }
 
 /// An item of the result.
@@ -134,7 +150,7 @@ enum How<'a> {
     /// Changed on both sides, each another part of it.
     Both(Plan<'a>),
     /// Both changed what stands here: what was there and what each has there, if anything.
-    Either([&'a [Item]; 3]),
+    Either([Vec<&'a Item>; 3]),
 }
 
 /// An item with what both sides changed in it.
@@ -210,7 +226,7 @@ impl<'a> Writer<'a> {
                     let begins = first.take();
                     self.text.either(|text, side| {
                         let mut first = begins.clone();
-                        for item in ways[side] {
+                        for item in &ways[side] {
                             let before = if open { first.take().or(Some(String::new())) } else { first.take() };
                             text.item(&gap(text, before, side, item), side, item);
                             if open {
@@ -237,25 +253,26 @@ impl<'a> Writer<'a> {
     /// The items of a group with what both sides changed there, and whether the last one is what a
     /// block gives. None: that is no such group, and both changed all of it.
     fn picks(&mut self, kind: Kind, groups: [&'a Group; 3]) -> Option<Option<(Vec<Pick<'a>>, bool)>> {
-        let [b, o, t] = groups;
-        let became = [self.became(b, (ONE, o))?, self.became(b, (OTHER, t))?];
+        let [_, o, t] = groups;
+        let items = self.in_order(kind, groups)?;
+        let became = [self.became(&items[BASE], (ONE, &items[ONE]))?, self.became(&items[BASE], (OTHER, &items[OTHER]))?];
         let Some(gives) = value(groups, &became) else { return Some(None) };
         // Between words, elements are part of a sentence.
         let texts = kind == Kind::Children && (0..3).any(|side| groups[side].items.iter().any(|x| self.is_text(side, x)));
         let mut picks: Vec<Pick<'a>> = vec![];
-        for i in 0..=b.items.len() {
-            self.added(kind, became.each_ref().map(|x| x.added[i]), texts, &mut picks)?;
-            let Some(was) = b.items.get(i) else { break };
+        for i in 0..=items[BASE].len() {
+            self.added(kind, became.each_ref().map(|x| &*x.added[i]), texts, &mut picks)?;
+            let Some(&was) = items[BASE].get(i) else { break };
             let how = match became.each_ref().map(|x| x.now[i]) {
                 [Some(o), Some(t)] if o.id == was.id => How::Of(OTHER, t),
                 [Some(o), Some(t)] if t.id == was.id || t.id == o.id => How::Of(ONE, o),
                 [Some(o), Some(t)] => match self.plan([was, o, t])? {
                     Some(plan) => How::Both(plan),
-                    None => How::Either([was, o, t].map(from_ref)),
+                    None => How::Either([was, o, t].map(|x| vec![x])),
                 },
                 // One took out what the other changed.
-                [Some(o), None] if o.id != was.id => How::Either([from_ref(was), from_ref(o), &[]]),
-                [None, Some(t)] if t.id != was.id => How::Either([from_ref(was), &[], from_ref(t)]),
+                [Some(o), None] if o.id != was.id => How::Either([vec![was], vec![o], vec![]]),
+                [None, Some(t)] if t.id != was.id => How::Either([vec![was], vec![], vec![t]]),
                 _ => continue,
             };
             picks.push(Pick { was: Some(i), how });
@@ -274,9 +291,32 @@ impl<'a> Writer<'a> {
         Some(fit.then_some((picks, gives.is_some())))
     }
 
+    /// The items of each side. Where printing has an order of its own, all are in that of the last
+    /// side, and one that it hasn't is behind the one that it follows on its side.
+    fn in_order(&mut self, kind: Kind, groups: [&'a Group; 3]) -> Option<[Vec<&'a Item>; 3]> {
+        let mut sides = groups.map(|g| g.items.iter().collect::<Vec<_>>());
+        if !kind.is_sorted() {
+            return Some(sides);
+        }
+        let mut names: Vec<Option<u32>> = vec![];
+        for side in [OTHER, BASE, ONE] {
+            self.spend(sides[side].len() * names.len())?;
+            let mut next = 0;
+            for x in &sides[side] {
+                next = names.iter().position(|name| *name == x.name).unwrap_or_else(|| {
+                    names.insert(next, x.name);
+                    next
+                }) + 1;
+            }
+        }
+        let at: HashMap<Option<u32>, usize> = names.into_iter().enumerate().map(|(i, name)| (name, i)).collect();
+        sides.iter_mut().for_each(|items| items.sort_by_key(|x| at[&x.name]));
+        Some(sides)
+    }
+
     /// Picks what both sides added at one place. `texts`: whether there are any where this is.
-    fn added(&mut self, kind: Kind, [one, other]: [&'a [Item]; 2], texts: bool, picks: &mut Vec<Pick<'a>>) -> Option<()> {
-        let alike = |(a, b): &(&Item, &Item)| a.id == b.id;
+    fn added(&mut self, kind: Kind, [one, other]: [&[&'a Item]; 2], texts: bool, picks: &mut Vec<Pick<'a>>) -> Option<()> {
+        let alike = |(a, b): &(&&Item, &&Item)| a.id == b.id;
         let before = one.iter().zip(other).take_while(alike).count();
         let after = one[before..].iter().rev().zip(other[before..].iter().rev()).take_while(alike).count();
         let (mut o, mut t) = (&one[before..one.len() - after], &other[before..other.len() - after]);
@@ -284,13 +324,13 @@ impl<'a> Writer<'a> {
         // Children stay with those that they came with.
         let in_one = kind == Kind::Children;
         let fit = |a: &Item, b: &Item| if in_one { !texts && a.id != b.id } else { a.free.is_some() && b.free.is_some() && a.free != b.free };
-        let words = |side: usize, items: &[Item]| self.text.sides[side].tokens(&(items[0].toks.start..items[items.len() - 1].toks.end));
+        let words = |side: usize, items: &[&Item]| self.text.sides[side].tokens(&(items[0].toks.start..items[items.len() - 1].toks.end));
         let new = |how| Pick { was: None, how };
-        let mut pick = |side, items: &'a [Item]| picks.extend(items.iter().map(|item| new(How::Of(side, item))));
+        let mut pick = |side, items: &[&'a Item]| picks.extend(items.iter().map(|item| new(How::Of(side, item))));
         pick(ONE, &one[..before]);
         let same = &one[one.len() - after..];
         if o.iter().any(|a| t.iter().any(|b| !fit(a, b))) {
-            picks.push(new(How::Either([&[], o, t])));
+            picks.push(new(How::Either([vec![], o.to_vec(), t.to_vec()])));
             picks.extend(same.iter().map(|item| new(How::Of(ONE, item))));
             return Some(());
         }
@@ -431,7 +471,7 @@ fn each_once(kind: Kind, o: &Group, t: &Group, picks: &[Pick]) -> bool {
         count(&mut picks.iter().flat_map(|p| match &p.how {
             How::Of(_, item) => vec![called(item)],
             How::Both(Plan { items: [b, o, t], .. }) => vec![if o.name == b.name { t.name } else { o.name }.map(|n| (true, n))],
-            How::Either(ways) => ways[side].iter().map(called).collect(),
+            How::Either(ways) => ways[side].iter().map(|item| called(item)).collect(),
         }))
     });
     let of = |counts: &HashMap<(bool, u32), usize>, name| counts.get(name).copied().unwrap_or(0);
@@ -476,14 +516,13 @@ impl<'a> Writer<'a> {
         Some(self.alike(a, b)? * size)
     }
 
-    fn became(&mut self, b: &'a Group, (side, x): (usize, &'a Group)) -> Option<Became<'a>> {
-        let (from, to) = (&b.items, &x.items);
+    fn became(&mut self, from: &[&'a Item], (side, to): (usize, &[&'a Item])) -> Option<Became<'a>> {
         let pairs = self.pairs(
             from.len(),
             to.len(),
             |i, j| from[i].id == to[j].id,
             |w, i, j| {
-                let (a, b) = (&from[i], &to[j]);
+                let (a, b) = (from[i], to[j]);
                 let named = a.name.is_some() && a.name == b.name;
                 let alike = w.alike((BASE, &a.toks), (side, &b.toks))?;
                 // What stands where something else stood took its place.
@@ -497,11 +536,11 @@ impl<'a> Writer<'a> {
         let mut added = vec![];
         for j in &pairs {
             let until = j.unwrap_or(next);
-            added.push(&to[next..until]);
+            added.push(to[next..until].to_vec());
             next = until + usize::from(j.is_some());
         }
-        added.push(&to[next..]);
-        Some(Became { now: pairs.iter().map(|j| j.map(|j| &to[j])).collect(), added })
+        added.push(to[next..].to_vec());
+        Some(Became { now: pairs.iter().map(|j| j.map(|j| to[j])).collect(), added })
     }
 
     /// Which node of `x` each node of `b` is, for two items that don't have the same words.

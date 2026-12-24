@@ -12,8 +12,11 @@
 //! its author would do by hand: merge the other branch, and write what is held. So whoever looks at
 //! the branch finds the answers among its changes, and it can be merged then. The branch moves once,
 //! when all of it checks, or not at all.
+//!
+//! Whoever does it by hand has the conflicts on their own branch, and settles them in their files.
+//! [`Codebase::conflicts_within`] tells those, each version as a file has it.
 
-use super::both::{Fits, Knot, Reader, Spot, Version, names_of};
+use super::both::{Fits, Knot, Spot, Version, names_of, some};
 use super::undo::{Left, Standing};
 use super::{Branch, Change, Held, Joined, merge_of};
 use crate::edit::{EditRequest, EditResult, Edited, LibChange};
@@ -27,6 +30,7 @@ use shadow_core::hash::utf16_cmp;
 use shadow_core::hash_of;
 use shadow_lang::both::{Part, either};
 use shadow_lang::parser::parse_file;
+use shadow_lang::surface::Import;
 use shadow_lang::typecheck::list;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -44,6 +48,8 @@ pub struct Conflict {
     /// Its text: what is settled, and the spots to decide on, as the sides have them in their
     /// order. Of a library, which version that is. Empty where nobody can decide on it here.
     pub parts: Vec<Part>,
+    /// Its text before any of the sides changed it, if there was one.
+    pub before: Option<String>,
     pub sides: Vec<Side>,
     /// Nothing can be written for a library, only one of its versions taken.
     pub library: bool,
@@ -64,6 +70,8 @@ pub struct Side {
     pub changes: Vec<String>,
     /// The definition, where it is as a change left it.
     pub hash: Option<String>,
+    /// Its text there: empty where it is gone, None where nothing can say it.
+    pub text: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +127,9 @@ pub enum Say {
     Text(String),
 }
 
+/// A definition with several versions, with its text as they are together, if that is one.
+type Read<'k, 'a> = (&'k Knot<'a>, &'k Spot<'a>, Option<String>, Conflict);
+
 /// One of the definitions that conflicts are about.
 struct Open<'k, 'a> {
     knot: &'k Knot<'a>,
@@ -150,8 +161,9 @@ impl Conflict {
             Part::Same(text) => text.len(),
             Part::Either { was, ways } => was.len() + ways.iter().map(String::len).sum::<usize>(),
         };
-        let sides: usize = self.sides.iter().map(|s| 100 * (1 + s.changes.len())).sum();
-        500 + sides + self.parts.iter().map(part).sum::<usize>() + self.together.as_ref().map_or(0, |t| t.text.len())
+        let text = |t: &Option<String>| t.as_ref().map_or(0, String::len);
+        let sides: usize = self.sides.iter().map(|s| 100 * (1 + s.changes.len()) + text(&s.text)).sum();
+        500 + sides + self.parts.iter().map(part).sum::<usize>() + text(&self.before) + self.together.as_ref().map_or(0, |t| t.text.len())
     }
 
     /// How many spots there are to decide on.
@@ -208,7 +220,30 @@ fn called(names: &[&str]) -> String {
 /// What a change is called that settles these.
 fn title(of: &[&Fits]) -> String {
     let (n, names) = names_of(of);
+    resolves(n, &names)
+}
+
+fn resolves(n: usize, names: &str) -> String {
     format!("Resolve the {} in {names}", if n == 1 { "conflict" } else { "conflicts" })
+}
+
+/// What an edit is called that moves these names and does nothing but settle conflicts. `settles`:
+/// what it says that it is about, as one that somebody renamed is held by its older name.
+pub(crate) fn settling(moved: &IndexSet<&str>, held: &[Held], settles: &[(String, Vec<String>)]) -> Option<String> {
+    let is_held = |name: &str| held.iter().any(|h| h.name == name);
+    let is_all = moved.iter().any(|n| is_held(n)) && moved.iter().all(|n| is_held(n) || settles.iter().any(|(name, _)| name == n));
+    let names: Vec<String> =
+        if settles.is_empty() { moved.iter().map(ToString::to_string).collect() } else { settles.iter().map(|(name, _)| name.clone()).collect() };
+    is_all.then(|| resolves(names.len(), &some(names)))
+}
+
+/// What the code of a conflict is read with: the text of what a change left, the names it uses,
+/// the versions of libraries that it stands for, and whether what it is about is all a library's.
+struct Reads<'r> {
+    text: &'r dyn Fn(&Left) -> Option<String>,
+    ns: &'r NsMap,
+    pins: &'r HashMap<String, String>,
+    of_library: bool,
 }
 
 /// Other than what these answers are about, by the names that they are about.
@@ -288,6 +323,28 @@ impl Codebase {
         let (ns, knots) = self.left_open(on, &j).await?;
         let open = self.read_open(on, &j, &ns, &knots).await?;
         Ok(open.into_iter().filter_map(|o| if let Is::Asked(c) = o.is { Some(*c) } else { None }).collect())
+    }
+
+    /// The definitions that a branch has several versions of, each version as a file says it with
+    /// these `use` lines, which are by the names of the definitions. Nobody has to decide on one
+    /// without open spots: what the sides did to it goes together, and waits for others.
+    pub async fn conflicts_within(&mut self, branch: &BranchPtr, imports: &HashMap<String, Vec<Import>>) -> CbResult<Vec<Conflict>> {
+        let set = self.branch_set(branch).await?;
+        if set.held.is_empty() {
+            return Ok(vec![]);
+        }
+        let before = self.get_ns(&branch.ns).await?;
+        let on = (branch, &set, &before);
+        let j = self.as_is(on).await?;
+        let read = async {
+            let (ns, knots) = self.left_open(on, &j).await?;
+            let read = self.read(on, &j, &ns, &knots, imports).await?;
+            Ok(read.into_iter().map(|(_, _, code, c)| Conflict { together: code.map(|text| Together { text, wrong: None }), ..c }).collect())
+        };
+        let found = read.await;
+        // The names that these get are only for reading.
+        self.unsent.clear();
+        found
     }
 
     /// Settle what [`Codebase::conflicts`] says is open between a branch, `from`, with these heads
@@ -371,8 +428,16 @@ impl Codebase {
         Ok((ns, knots))
     }
 
-    /// What there is to decide on these, which have the names of `ns`.
-    async fn read_open<'k, 'a>(&mut self, on: Branch<'_>, j: &'a Joined, ns: &NsMap, knots: &'k [Knot<'a>]) -> CbResult<Vec<Open<'k, 'a>>> {
+    /// The definitions with several versions that these are about, which have the names of `ns`, and
+    /// what those are together, if that is a definition.
+    async fn read<'k, 'a>(
+        &mut self,
+        on: Branch<'_>,
+        j: &'a Joined,
+        ns: &NsMap,
+        knots: &'k [Knot<'a>],
+        imports: &HashMap<String, Vec<Import>>,
+    ) -> CbResult<Vec<Read<'k, 'a>>> {
         let says = self.said_in(knots).await?;
         let mut pins: HashMap<String, String> = HashMap::new();
         for h in knots.iter().flat_map(|k| &k.held).flat_map(|h| &h.candidates).filter_map(|c| c.hash.as_ref()) {
@@ -387,21 +452,25 @@ impl Codebase {
             }
         }
         let several = |k: &'k Knot<'a>| k.spots.iter().filter(|s| matches!(s.version, Version::Both(..))).map(move |s| (k, s));
-        let read: Vec<(&Knot, &Spot, Option<String>, Conflict)> = {
-            let reader = self.reader(ns, j, knots, &says).await?;
-            let standing = Standing::new(&j.g, &j.all);
-            let read = |(k, s): (&'k Knot<'a>, &'k Spot<'a>)| {
-                let (code, c) = self.conflict_of((&reader, &pins, self.is_of_library(on, j, k)), &standing, j, (k, s));
-                (k, s, code, c)
-            };
-            knots.iter().flat_map(several).map(read).collect()
+        let reader = self.reader(ns, j, knots, &says).await?;
+        let standing = Standing::new(&j.g, &j.all);
+        let read = |(k, s): (&'k Knot<'a>, &'k Spot<'a>)| {
+            // A file may still call it as it was called.
+            let imports = std::iter::once(&s.name).chain(k.held.iter().map(|h| &h.name)).find_map(|n| imports.get(n));
+            let text = |l: &Left| reader.text(self, &s.name, l, imports.map(Vec::as_slice).unwrap_or_default());
+            let (code, c) = self.conflict_of(Reads { text: &text, ns, pins: &pins, of_library: self.is_of_library(on, j, k) }, &standing, j, (k, s));
+            (k, s, code, c)
         };
+        Ok(knots.iter().flat_map(several).map(read).collect())
+    }
 
+    /// What there is to decide on these, which have the names of `ns`.
+    async fn read_open<'k, 'a>(&mut self, on: Branch<'_>, j: &'a Joined, ns: &NsMap, knots: &'k [Knot<'a>]) -> CbResult<Vec<Open<'k, 'a>>> {
+        let read = self.read(on, j, ns, knots, &HashMap::new()).await?;
         // What goes together and still is in conflict didn't check, unless what it is tied to is
         // the reason.
         let there = self.unsent.len();
-        let of =
-            |(k, s, code, _): &(&'k Knot<'a>, &'k Spot<'a>, Option<String>, Conflict)| Some(Fits { knot: k, code: vec![(*s, code.clone()?)], alike: false });
+        let of = |(k, s, code, _): &Read<'k, 'a>| Some(Fits { knot: k, code: vec![(*s, code.clone()?)], alike: false });
         let fits: Vec<Fits> = read.iter().filter_map(of).collect();
         let (_, wrong) = self.save_fitting(ns, fits).await?;
         self.unsent.truncate(there);
@@ -431,7 +500,7 @@ impl Codebase {
     /// is a definition.
     fn conflict_of<'a>(
         &self,
-        (reader, pins, of_library): (&Reader<'_>, &HashMap<String, String>, bool),
+        Reads { text: read, ns, pins, of_library }: Reads<'_>,
         standing: &Standing<'a>,
         j: &Joined,
         (knot, spot): (&Knot<'a>, &Spot<'a>),
@@ -439,10 +508,10 @@ impl Codebase {
         let library = knot.held.iter().flat_map(|h| &h.candidates).any(|c| c.hash.as_ref().is_some_and(|h| pins.contains_key(h)));
         let text = |l: &Left| match library || of_library {
             true => pins.get(&l.hash).cloned(),
-            false => reader.text(self, &spot.name, l),
+            false => read(l),
         };
         let Version::Both(_, two) = &spot.version else { unreachable!("there is more than one version") };
-        let defines = |code: &String| self.defines(reader.naming.ns, code, std::iter::once(spot.name.as_str())).unwrap_or(false);
+        let defines = |code: &String| self.defines(ns, code, std::iter::once(spot.name.as_str())).unwrap_or(false);
         let code = if library || of_library { None } else { spot.version.text(&text).filter(defines) };
 
         let here = |v: &Version| v.by().iter().all(|c| j.have.contains(&c.id));
@@ -471,7 +540,7 @@ impl Codebase {
                 changes = by[i].iter().rev().map(|c| c.id.clone()).collect();
             }
             let hash = if let Version::Left(l) = sides[i].0 { Some(l.hash.clone()) } else { None };
-            Side { target: here(sides[i].0), gone: matches!(sides[i].0, Version::Gone(_)), changes, hash }
+            Side { target: here(sides[i].0), gone: matches!(sides[i].0, Version::Gone(_)), changes, hash, text: sides[i].1.clone() }
         };
         let had = |n: &str| spot.version.left().iter().any(|l| l.name == n);
         let conflict = Conflict {
@@ -479,6 +548,7 @@ impl Codebase {
             was: knot.gone().map(|h| h.name.clone()).filter(|n| had(n)).collect(),
             parts: spots.or_else(whole).unwrap_or_default(),
             sides: (0..sides.len()).map(side).collect(),
+            before: was,
             library,
             together: None,
             seen: String::new(),

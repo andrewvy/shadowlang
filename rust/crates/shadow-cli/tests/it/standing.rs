@@ -148,9 +148,9 @@ fn versions_are_typed_by_name() {
 
     // The change that made it.
     let out = ok(w, &["back-out", &hello]);
-    assert_eq!(out, format!("✓ main is now {hi} {hi_digits}\n  ~ home\n\nNext: shadow pull\n"));
+    assert_eq!(out, format!("✓ main is now {hi} {hi_digits}\n  ~ home\n✓ app.shd has it too\n"));
     let picked = ok(w, &["pick", &bye]);
-    assert!(picked.starts_with("✓ main is now ") && picked.ends_with("\n  + bye\n\nNext: shadow pull\n"), "{picked}");
+    assert!(picked.starts_with("✓ main is now ") && picked.ends_with("\n  + bye\n✓ app.shd has it too\n"), "{picked}");
 
     // What nothing here is called.
     for asked in [&["diff", "main", "keen-nobody"][..], &["promote", "prod", "--from", "keen-nobody"], &["rollback", "prod", "--to", "keen-nobody"]] {

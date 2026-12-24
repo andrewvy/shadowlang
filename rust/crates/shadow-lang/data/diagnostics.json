@@ -113,6 +113,14 @@
    }
   ],
   [
+   "S0114",
+   {
+    "title": "a conflict that is still open",
+    "text": "Where two people changed the same lines, a merge puts what both have into your file, one below the other, and what was there before between the two:\n\n    fn greet(name: Text): Text {\n    <<<<<<< louder: \"Greet kindly\" by you\n      \"Dear ${name}!\"\n    ||||||| before\n      \"Hello, ${name}!\"\n    =======\n      \"Hi, ${name}!\"\n    >>>>>>> main: \"Shorter greeting\" by ada\n    }\n\nWrite these lines as they should be, which may be one of the two or something new, and take out the ones that begin with `<<<<<<<`, `|||||||`, `=======` and `>>>>>>>`. Many editors have buttons for that. Then `shadow save` settles the conflict.\n\nSuch a line can stand nowhere in code. Where one belongs to what a page says, begin it with a space.",
+    "next": "write the lines as they should be, take out the ones that stand around them, and save the file"
+   }
+  ],
+  [
    "S0201",
    {
     "title": "unknown name",
@@ -564,16 +572,16 @@
    "S0501",
    {
     "title": "changed in the meantime",
-    "text": "Since you started from it, somebody else changed the same definition, request or environment. Nothing was saved, so what they did is still there. A file: put both changes into it and save it with `--replace`. `shadow pull <file>` brings in what only others changed. An edit that names its base: read the definition again, and send the edit with the version of now as its base.",
-    "next": "read what they changed and put both changes together; then save the file with --replace, or send the edit with the version of now as its base"
+    "text": "Since you started from it, somebody else changed the same definition, request or environment. Nothing was saved, so what they did is still there. In a file: `shadow pull <file>` brings in what others changed, and where you both changed the same lines the file gets both versions, for you to decide. Then save it. If it should stay as it is, save it with `--replace`. An edit that names its base: read the definition again, and send the edit with the version of now as its base.",
+    "next": "bring what they changed into the file with `shadow pull <file>`, decide where it has both versions, and save it; or send the edit with the version of now as its base"
    }
   ],
   [
    "S0502",
    {
     "title": "merge conflict",
-    "text": "Two branches changed the same definition, and what both did can't be put together. A merge keeps both changes by itself where they touch different spots, such as two new routes in one `router`. It leaves to you what it would have to guess: one spot that both changed, two additions at one place whose order matters, such as two statements, and changes that don't check together. The branch then holds both versions, and code that uses the name can't be promoted. Bring the other branch into yours, put the two changes together in your file and save it by its name: that settles it.\n\n    shadow merge main\n    shadow pull\n    shadow save app.shd",
-    "next": "put both changes together in your file and save it by its name: shadow save <file>"
+    "text": "Two branches changed the same definition, and what both did can't be put together. A merge keeps both changes by itself where they touch different spots, such as two new routes in one `router`. It leaves to you what it would have to guess: one spot that both changed, two additions at one place whose order matters, such as two statements, and changes that don't check together.\n\nMerge the other branch into the one that you work on. Your files then have each such spot as both sides have it, between lines that many editors know (`shadow explain S0114`). Write it as it should be and save:\n\n    shadow merge main\n    shadow save\n\nUntil then your branch holds both versions, and code that uses them can't be promoted.",
+    "next": "merge the other branch into the one that you work on, write what your files have twice as it should be, and save them: shadow merge main, then shadow save"
    }
   ],
   [

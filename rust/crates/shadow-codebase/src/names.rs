@@ -408,6 +408,11 @@ impl<'a> Refs<'a> {
         Refs { before, now, was, came, but: None, leaving: HashSet::new(), stays: Stays::new() }
     }
 
+    /// What used the name `was`, which goes, uses another one from now on that was there too.
+    pub(crate) fn goes_by(&mut self, was: &str, now: &str) {
+        self.now.insert(was.into(), now.into());
+    }
+
     /// The namespace before the edit.
     pub(crate) fn before(&self) -> &Naming<'a> {
         &self.before
@@ -596,20 +601,28 @@ struct CalledNames<'a, 'n> {
 }
 
 impl CalledNames<'_, '_> {
-    fn called(&self, h: &str) -> Option<String> {
-        Some(self.calls.get(h)?.nth(0)?.to_string())
+    fn called(&self, h: &str) -> Option<&str> {
+        self.calls.get(h)?.nth(0)
     }
 }
 
 impl Names for CalledNames<'_, '_> {
     fn term(&self, h: &str) -> Option<String> {
-        self.called(h)
+        self.called(h).map(|n| self.others.short(n))
     }
     fn type_(&self, h: &str) -> Option<String> {
-        if typedef_name(h).is_some() { self.others.type_(h) } else { self.called(h) }
+        if typedef_name(h).is_some() {
+            return self.others.type_(h);
+        }
+        let (full, ctx) = (self.called(h)?, &self.others.ctx);
+        let short = Some(self.others.short(full)).filter(|n| ctx.ambiguous(n).is_none() && type_named(ctx, n) == type_named(ctx, full));
+        short.or_else(|| Some(full.to_string()))
     }
     fn table(&self, made: &str) -> Option<String> {
         self.others.table(made)
+    }
+    fn written(&self, name: &str) -> String {
+        self.others.written(name)
     }
     fn declared(&self, h: &str) -> Option<Arc<TypeDef>> {
         self.others.declared(h)
@@ -777,8 +790,8 @@ impl Codebase {
 
     /// [`Codebase::print`] for a version of `name` that `ns` may not have, where it `calls` the
     /// hashes it refers to so. Tables, and who may look inside a type, are as `ns` has them.
-    pub(crate) fn print_called(&self, naming: &Naming, name: &str, hash: &str, calls: &HashMap<String, Called>) -> Option<String> {
-        let names = CalledNames { calls, others: naming.of(self, "") };
+    pub(crate) fn print_called(&self, naming: &Naming, (name, hash): (&str, &str), calls: &HashMap<String, Called>, imports: &[Import]) -> Option<String> {
+        let names = CalledNames { calls, others: naming.imported(self, "", imports) };
         Some(print_def(name, &self.def_called(naming.ns, name, hash, &|h, i| calls.get(h)?.nth(i))?, hash, &names))
     }
 

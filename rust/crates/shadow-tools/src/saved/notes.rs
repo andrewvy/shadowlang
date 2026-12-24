@@ -45,6 +45,18 @@ pub(super) struct Saved {
     /// The ones that it has from nobody knows which version.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) unsure: Vec<String>,
+    /// The ones that the branch has several versions of, all of which the file got to decide on.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub(super) asked: IndexMap<String, Asked>,
+}
+
+/// A definition that a branch has several versions of, as a file got them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct Asked {
+    /// What the branch calls the ones that are open: one that somebody renamed has its older name.
+    pub(super) names: Vec<String>,
+    /// The changes that the versions are from.
+    pub(super) of: Vec<String>,
 }
 
 impl Saved {
@@ -195,9 +207,9 @@ impl Notes {
         self.project.join(path).exists()
     }
 
-    /// All that the files which are there, `but` one, said when they were saved to a branch.
-    pub(super) fn here(&self, branch: &str, but: Option<&str>) -> HashSet<String> {
-        let there = self.all(branch).into_iter().filter(|(file, _)| but != Some(file) && self.is_there(file));
+    /// All that the files which are there, `but` these, said when they were saved to a branch.
+    pub(super) fn here(&self, branch: &str, but: &[&str]) -> HashSet<String> {
+        let there = self.all(branch).into_iter().filter(|(file, _)| !but.contains(&&**file) && self.is_there(file));
         there.flat_map(|(_, saved)| saved.said.into_keys()).collect()
     }
 

@@ -133,10 +133,14 @@ async fn what_others_changed_in_some_of_them_stays() {
     let e = w.none(&ada, &[("parts.shd", &parts), ("page.shd", &page)]).await;
     assert_eq!((conflicts(&e), places(&e)), (vec!["waiting", "title"], vec!["S0501 parts.shd:1:4".into(), "S0501 page.shd:3:4".into()]));
     let help: Vec<&str> = e.help.iter().map(|h| h.message.as_str()).collect();
-    assert_eq!(help, ["put both changes into parts.shd and page.shd, then `shadow save parts.shd page.shd --replace`"]);
+    let says = [
+        "`shadow pull parts.shd page.shd` writes both versions into parts.shd and page.shd, for you to decide",
+        "to keep what parts.shd and page.shd have, leave them so: `shadow save parts.shd page.shd --replace`",
+    ];
+    assert_eq!(help, says);
     let all = Options { all: true, ..to("main") };
     let e = w.try_all(&ada, &[("parts.shd", &parts), ("page.shd", &page)], all).await.err().unwrap();
-    assert!(e.help[0].message.ends_with("then `shadow save --replace`"), "{:?}", e.help);
+    assert!(e.help[1].message.ends_with("leave them so: `shadow save --replace`"), "{:?}", e.help);
     let both = Options { replace: Replace::Both, ..to("main") };
     let done = w.try_all(&ada, &[("parts.shd", &parts), ("page.shd", &page)], both).await.unwrap();
     assert!(done.left.is_empty() && w.has("waiting", "; ").await && w.has("title", "\"1\"").await);

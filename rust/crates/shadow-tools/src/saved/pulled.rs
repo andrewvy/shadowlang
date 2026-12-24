@@ -1,18 +1,21 @@
 //! What others did on a branch, brought into the files of a project.
 
 use super::change::{Became, Change};
-use super::compare::{Beside, Side, Verdict, beside, now};
+use super::compare::{Beside, Side, Verdict, beside, now_and_head};
 use super::gone::note_gone;
+use super::marked::{self, Came, Held, Mark, Marked, Whose, with_new_names};
 use super::news::{News, missing, news};
 use super::notes::{At, Notes, Saved};
 use super::parts::{Part, parts_of};
 use super::whole::Written;
-use super::{File, of};
+use super::{File, unreadable};
 use crate::nav::Result;
 use indexmap::IndexMap;
 use serde_json::json;
 use shadow_core::error::ShadowError;
 use shadow_deploy::env::Environments;
+use shadow_deploy::look::Look;
+use shadow_lang::comments::kept;
 use shadow_lang::surface::Import;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -37,6 +40,9 @@ pub struct Pulling<'a> {
     /// Who pulls.
     pub me: &'a str,
     pub bring: Bring,
+    /// What somebody has to decide on goes into the files, with every version of it, and this says
+    /// where those are from. None: it stays as each file has it.
+    pub mark: Option<Came<'a>>,
 }
 
 /// What the files of a project get of a branch.
@@ -70,6 +76,8 @@ pub struct Pulled {
     pub both: Vec<Change>,
     /// The same, where a save puts both changes together.
     pub fits: Vec<Change>,
+    /// What it has now as each side does, or with what all of them did.
+    pub marked: Vec<Marked>,
     /// What it had not.
     pub new: Vec<Change>,
     /// It is no file of the branch: there was something in it, and nothing of that is left.
@@ -108,6 +116,7 @@ pub(super) struct Taken {
     took: Vec<Change>,
     both: Vec<Change>,
     fits: Vec<Change>,
+    marks: Vec<Mark>,
     /// What the notes had it say for each.
     noted: HashMap<String, String>,
     /// The ones that the branch has something newer for, and since which version, if that is known.
@@ -122,25 +131,29 @@ pub(super) struct Taken {
 
 /// What files don't have of what others did on a branch.
 pub async fn pull(envs: &mut Environments, notes: &Notes, files: &[File<'_>], o: &Pulling<'_>) -> Result<Pull> {
-    let Some(at) = now(&mut envs.cb, o.branch).await? else {
+    let Some((at, head)) = now_and_head(&mut envs.cb, o.branch).await? else {
         return Err(Box::new(ShadowError::simple("missing", format!("no branch named '{}'", o.branch))));
     };
+    let (held, whose) = match &o.mark {
+        Some(came) => (marked::held(&mut *envs, notes, files, (o.branch, &at, &head), came).await?, came.whose(&mut envs.cb).await?),
+        None => (files.iter().map(|_| HashMap::new()).collect(), HashMap::new()),
+    };
+    let any_held = held.iter().any(|held| !held.is_empty());
     // Nothing is new, unless somebody asks for what they left out before.
     let as_seen = || notes.seen(o.branch).is_some_and(|seen| seen.at == at);
     let seen = o.from.is_none() && (o.bring == Bring::Changes || o.bring == Bring::New && as_seen());
     let (mut all, mut here) = (vec![], HashSet::new());
-    for file in files {
+    for (file, held) in files.iter().zip(held) {
         let Some(b) = beside(&mut *envs, notes, *file, o.from.unwrap_or(o.branch), at.clone(), None) else {
             if let Some(from) = o.from {
                 let anew = notes.saved(file.path, from).map(|saved| saved.said.into_keys().collect()).unwrap_or_default();
                 all.push(Some(Taken { over: true, anew, ..Default::default() }));
                 continue;
             }
-            shadow_lang::parse_file(file.text).map_err(|e| of(file, e))?;
-            return Err(Box::new(ShadowError::simple("missing", format!("{} has a definition twice", file.label))));
+            return Err(unreadable(file).unwrap_or_else(|| Box::new(ShadowError::simple("missing", format!("{} can't be read", file.label)))));
         };
         here.extend(b.parts.iter().map(Part::called));
-        all.push(if seen && b.as_saved() { None } else { Some(b.taken(o).await?) });
+        all.push(if seen && b.as_saved() && !any_held { None } else { Some(b.taken(o, held, &whose).await?) });
     }
     let mut pull = Pull { at: at.clone(), ..Default::default() };
     if seen && o.bring == Bring::New {
@@ -150,9 +163,11 @@ pub async fn pull(envs: &mut Environments, notes: &Notes, files: &[File<'_>], o:
         let News { made, behind, left, out, missing } = news(envs, notes, files, &mut taken, &at, o).await?;
         pull = Pull { made, behind, out, missing, left: Some(left), ..pull };
     }
+    let names = |mark: &Mark| (mark.key != mark.name()).then(|| (mark.key.clone(), mark.name().to_string()));
+    let new_names: Vec<(String, String)> = all.iter().flatten().flat_map(|taken| &taken.marks).filter_map(names).collect();
     for (file, taken) in files.iter().zip(all) {
         pull.files.push(match taken {
-            Some(taken) => taken.done(envs, notes, file, &at, o.branch).await,
+            Some(taken) => taken.done(envs, notes, file, (&at, o.branch), &new_names).await,
             None => Pulled::default(),
         });
     }
@@ -160,8 +175,11 @@ pub async fn pull(envs: &mut Environments, notes: &Notes, files: &[File<'_>], o:
 }
 
 impl Beside<'_> {
-    /// The file with what others changed of what it has, or with what another branch has.
-    async fn taken(mut self, o: &Pulling<'_>) -> Result<Taken> {
+    /// The file with what others changed of what it has, or with what another branch has. `held`:
+    /// what of it the branch has several versions of, for somebody to decide on. `whose`: who did
+    /// what came to the branch.
+    async fn taken(mut self, o: &Pulling<'_>, mut held: HashMap<String, Held>, whose: &HashMap<String, Whose>) -> Result<Taken> {
+        let look = Look { me: Some(o.me.into()), ..Look::default() };
         let over = o.from.is_some();
         let (verdicts, unsure) = if over { (self.over().await?, vec![]) } else { self.verdicts(o.me).await? };
         let today = self.side(&self.now.clone()).await?;
@@ -171,15 +189,30 @@ impl Beside<'_> {
         let stayed = self.stayed.iter().chain(&self.undecided).map(|(i, at)| (self.parts[*i].key(), Some(at.clone())));
         let mut since: HashMap<String, Option<At>> = unsure.iter().map(|c| (c.name.clone(), None)).chain(stayed).collect();
         let mut has: Vec<Option<(String, String)>> = self.parts.iter().map(|p| Some((p.called(), p.key()))).collect();
-        let (mut took, mut both, mut fits, mut out) = (vec![], vec![], vec![], vec![]);
+        let (mut took, mut both, mut fits, mut out, mut marks) = (vec![], vec![], vec![], vec![], vec![]);
         // From the end, so that the places before it stay right.
-        for (i, whose) in verdicts.into_iter().enumerate().rev() {
-            let (change, at) = match whose {
+        for (i, verdict) in verdicts.into_iter().enumerate().rev() {
+            let mark = match (held.remove(&self.parts[i].name), &verdict) {
+                (Some(held), _) if self.parts[i].is_code() => self.of_held(i, held, &look).await?,
+                (_, Verdict::Both(change, at)) if o.mark.is_some() => self.of_both(i, change, (at.as_ref(), whose), &look).await?,
+                _ => None,
+            };
+            if let Some(mark) = mark {
+                has[i] = Some((mark.name().into(), mark.key.clone()));
+                marks.push(mark);
+                continue;
+            }
+            let (change, at) = match verdict {
                 Verdict::Ours => continue,
                 Verdict::Theirs(mut change, at) | Verdict::Older(mut change, at) => match self.newest(&today, i, &mut change).await? {
                     Some((new, asset)) => {
                         let place = self.parts[i].place.clone();
                         match new {
+                            // Nobody else has the comments of a file.
+                            Some(new) if self.parts[i].is_code() => {
+                                let new = kept(&text[place.clone()].replace("\r\n", "\n"), new.trim_end());
+                                text.replace_range(place, &new.replace('\n', nl));
+                            }
                             Some(new) => text.replace_range(place, &new.trim_end().replace('\n', nl)),
                             None => text.replace_range(whole_lines(&text, place), ""),
                         }
@@ -224,7 +257,7 @@ impl Beside<'_> {
         let has = has.into_iter().flatten().collect();
         // What it was on another branch says nothing about this one.
         let saved = self.saved.filter(|_| !over);
-        Ok(Taken { text, assets, new: vec![], has, imports: self.imports, saved, took, both, fits, noted, since, over, out, anew: vec![] })
+        Ok(Taken { text, assets, new: vec![], has, imports: self.imports, saved, took, both, fits, marks, noted, since, over, out, anew: vec![] })
     }
 
     /// What the branch has for a part, as the file would say it, None where that is gone; and the
@@ -254,12 +287,20 @@ impl Beside<'_> {
 }
 
 impl Taken {
-    /// What becomes of the project's file, and what is noted about it.
-    async fn done(self, envs: &mut Environments, notes: &Notes, file: &File<'_>, at: &At, branch: &str) -> Pulled {
-        let Taken { text, assets, new, saved, took, both, fits, noted, mut since, over, out, anew, .. } = self;
+    /// What becomes of the project's file, and what is noted about it. `new_names`: what its
+    /// definitions use by another name than so far.
+    async fn done(self, envs: &mut Environments, notes: &Notes, file: &File<'_>, (at, branch): (&At, &str), new_names: &[(String, String)]) -> Pulled {
+        let Taken { mut text, assets, new, saved, took, both, fits, marks, noted, mut since, over, out, anew, .. } = self;
         let mut note = Saved { at: at.clone(), ..Default::default() };
         let known: Vec<(String, Vec<u8>)> = assets.iter().chain(file.assets).cloned().collect();
-        let Some((parts, _)) = parts_of(&File { text: &text, assets: &known, ..*file }) else { return Pulled { both, fits, ..Default::default() } };
+        let read = |text: &str| parts_of(&File { text, assets: &known, ..*file }).map(|(parts, _)| parts);
+        let Some(mut parts) = read(&text) else { return Pulled { both, fits, ..Default::default() } };
+        if !new_names.is_empty() {
+            let named = with_new_names(text.clone(), &parts, &marks, new_names);
+            if let Some(read) = read(&named) {
+                (text, parts) = (named, read);
+            }
+        }
         let its = |c: &Change| if let Became::Renamed(to) = &c.became { to.clone() } else { c.name.clone() };
         let had = !(took.is_empty() && out.is_empty() && anew.is_empty());
         if over && parts.is_empty() && (had || text.trim().is_empty()) {
@@ -268,6 +309,13 @@ impl Taken {
         let taken: HashSet<String> = took.iter().chain(&new).map(its).collect();
         for p in &parts {
             let key = p.key();
+            // What somebody decides goes with the version of now.
+            if let Some(mark) = marks.iter().find(|mark| mark.key == key) {
+                note.said.insert(mark.name().into(), String::new());
+                note.asked.extend(mark.asked.clone().map(|asked| (mark.name().into(), asked)));
+                continue;
+            }
+            note.asked.extend(saved.as_ref().and_then(|old| old.asked.get_key_value(&key)).map(|(k, asked)| (k.clone(), asked.clone())));
             match since.remove(&key) {
                 // So a save asks.
                 Some(None) => {
@@ -287,14 +335,15 @@ impl Taken {
         if let Some(old) = saved {
             note_gone(&mut envs.cb, notes, file.path, branch, &old, &mut note).await;
         }
+        let (text, marked) = marked::put(text, &parts, marks);
         let text = (text != file.text).then_some(text);
-        Pulled { text, assets, took, both, fits, new, gone: false, note: Some(note) }
+        Pulled { text, assets, took, both, fits, marked, new, gone: false, note: Some(note) }
     }
 
     /// What isn't new to the file: what it has, and what it has under an older name.
     pub(super) fn known(&self) -> impl Iterator<Item = &str> {
         let renamed = self.both.iter().filter_map(|c| if let Became::Renamed(to) = &c.became { Some(&**to) } else { None });
-        self.has.iter().map(|(key, _)| &**key).chain(renamed)
+        self.has.iter().map(|(key, _)| &**key).chain(renamed).chain(self.marks.iter().flat_map(Mark::names))
     }
 
     /// Put these into the file: each right below what the file calls so, or at its end.
@@ -333,7 +382,7 @@ impl Taken {
 }
 
 /// How a text ends its lines.
-fn newline(text: &str) -> &'static str {
+pub(super) fn newline(text: &str) -> &'static str {
     if text.contains("\r\n") { "\r\n" } else { "\n" }
 }
 

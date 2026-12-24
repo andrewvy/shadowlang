@@ -191,7 +191,12 @@ async fn settle(cb: &mut Codebase, v: &View, to: &Reader) -> Result<Vec<String>,
     }
     mine.extend(v.todos.iter().map(|t| line(&t.name)));
     if !mine.is_empty() {
-        steps.push(format!("save {} as {} should be", these(&to.look, &mine, 24), if mine.len() == 1 { "it" } else { "they" }));
+        let (mine, are) = (these(&to.look, &mine, 24), if mine.len() == 1 { "it" } else { "they" });
+        if to.agent {
+            steps.push(format!("save {mine} as {are} should be"));
+        } else {
+            steps.extend([format!("write {mine} as {are} should be"), "shadow save".into()]);
+        }
     }
     steps.push(to.revise(r));
     Ok(std::iter::once("Next:".to_string()).chain(steps.iter().map(|s| format!("  {}", to.look.bold(s)))).collect())
