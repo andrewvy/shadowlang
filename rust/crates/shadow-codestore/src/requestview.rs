@@ -62,6 +62,8 @@ fn err(code: &str, m: impl Into<String>) -> Fail {
 
 /// A request that takes longer is dropped.
 const DEADLINE: Duration = Duration::from_secs(30);
+/// Past this many definitions in memory the reader starts over.
+const READER_CAP: usize = 200_000;
 /// The most time a request's tests may take when its page is read (`requests::Checks::left`), and
 /// what they have after waiting for others' tests, so that each gets on with some.
 const CHECKS_BUDGET_MS: i64 = 10_000;
@@ -364,23 +366,21 @@ async fn compare(cb: &mut Codebase, p: &str, parts: &[&str], query: &HashMap<Str
 /// Lets `work` read with the project's reader, which answers one request at a time. What takes
 /// longer than DEADLINE is dropped, and the reader with it.
 pub(crate) async fn reading<T>(svc: &ProjectService, work: impl AsyncFnOnce(&mut Environments) -> R<T>) -> R<T> {
-    let work = async {
-        let mut slot = svc.code.lock().await;
-        if slot.is_none() {
-            *slot = Some(svc.code_reader()?);
-        }
-        let Some(envs) = slot.as_mut() else { return Err(err("internal", "no code reader")) };
-        work(envs).await
+    let reader = |had: Option<Environments>| match had.filter(|envs| envs.cb.cached() <= READER_CAP) {
+        Some(envs) => Ok(envs),
+        None => svc.code_reader(),
     };
-    match tokio::time::timeout(DEADLINE, work).await {
-        Ok(v) => v,
-        Err(_) => {
-            if let Ok(mut slot) = svc.code.try_lock() {
-                *slot = None;
-            }
-            Err(too_long())
-        }
-    }
+    tokio::time::timeout(DEADLINE, in_turn(&svc.code, reader, work)).await.unwrap_or_else(|_| Err(too_long()))
+}
+
+/// Lets `work` use what is in `slot`, as `make` hands it over. It is back in there once it has
+/// answered: whoever comes after a work that was dropped half-way doesn't get what that one used.
+async fn in_turn<S, T>(slot: &tokio::sync::Mutex<Option<S>>, make: impl FnOnce(Option<S>) -> R<S>, work: impl AsyncFnOnce(&mut S) -> R<T>) -> R<T> {
+    let mut slot = slot.lock().await;
+    let mut used = make(slot.take())?;
+    let done = work(&mut used).await;
+    *slot = Some(used);
+    done
 }
 
 fn too_long() -> Fail {
@@ -518,4 +518,33 @@ pub(crate) async fn handle(
         _ => return Err(err("missing", format!("no such endpoint {p}"))),
     };
     Ok(Some(json_res(200, &v)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn what_a_dropped_work_used_is_gone() {
+        let slot = tokio::sync::Mutex::new(None);
+        let new = |had: Option<Vec<u8>>| Ok(had.unwrap_or_default());
+        let one = async |used: &mut Vec<u8>| {
+            used.push(1);
+            Ok(used.len())
+        };
+        assert_eq!(in_turn(&slot, new, one).await.unwrap(), 1);
+        assert_eq!(in_turn(&slot, new, one).await.unwrap(), 2);
+        // Others wait already when this one is dropped half-way.
+        let stuck = in_turn(&slot, new, async |used: &mut Vec<u8>| {
+            used.push(2);
+            std::future::pending::<R<()>>().await
+        });
+        let (stuck, next) = tokio::join!(tokio::time::timeout(Duration::from_millis(20), stuck), in_turn(&slot, new, one));
+        assert!(stuck.is_err());
+        assert_eq!(next.unwrap(), 1);
+        // What fails says so, and is no reason to start over.
+        let fails = in_turn(&slot, new, async |_: &mut Vec<u8>| Err::<(), _>(err("missing", "nothing")));
+        assert_eq!(fails.await.unwrap_err().code, "missing");
+        assert_eq!(in_turn(&slot, new, one).await.unwrap(), 2);
+    }
 }

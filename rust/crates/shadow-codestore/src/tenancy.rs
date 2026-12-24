@@ -28,6 +28,7 @@ use shadow_core::error::ShadowError;
 use shadow_deploy::util::{b64url, iso_now, now_ms};
 use shadow_runtime::memory;
 use shadow_server::codestore::{CodeStoreBucket, CodeStoreBucketRequest, CodeStoreRef, KIND_CODE, KIND_REGISTRY};
+use shadow_store::room::Room;
 use shadow_store::{DirStore, ObjectStore};
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
@@ -452,6 +453,10 @@ pub struct Hub {
     /// For a Hub whose people are kept elsewhere ([StoreHost]): each project's members' handles,
     /// as the caller last said, which decide who counts as human:<handle> in it.
     members: Arc<Mutex<HashMap<String, Arc<HashSet<String>>>>>,
+    /// The memory for what people send, and for what they send to projects with a bucket of their
+    /// own: it stays taken while that bucket is slow.
+    room: Room,
+    room_of_own: Room,
 }
 
 // ---------- the store service alone, for a Hub kept by another program ----------
@@ -826,6 +831,8 @@ async fn open_hub(o: &HubOptions) -> R<(Arc<Hub>, Arc<Control>, Log)> {
         timers: Mutex::new(vec![]),
         master,
         members: Arc::new(Mutex::new(HashMap::new())),
+        room: Room::default(),
+        room_of_own: Room::default(),
     });
     hub.start_timers();
     Ok((hub, ctl, log))
@@ -1218,6 +1225,7 @@ impl Hub {
                     no_memory: h.o.no_memory,
                     gc_every_ms: h.o.gc_every_ms,
                     packs: h.o.packs,
+                    room: if p.bucket.is_none() { h.room.clone() } else { h.room_of_own.clone() },
                     test_budget_ms: Some(h.o.test_budget_ms.unwrap_or(30_000)),
                     // Tokens are the Hub's (the control state), checked before a request reaches the project.
                     no_admin_token: true,
@@ -1286,6 +1294,7 @@ impl Hub {
                     objects: h.o.objects.clone().map(|o| Arc::new(PrefixedStore::new(o, &prefix)) as Arc<dyn ObjectStore>),
                     objects_dir: if h.o.objects.is_some() { None } else { Some(dir.join("objects")) },
                     no_memory: h.o.no_memory,
+                    room: h.room.clone(),
                     no_admin_token: true,
                     write_check: Some(Arc::new(move |tok: TokenRecord, key: String, body: String| {
                         let org = o3.clone();

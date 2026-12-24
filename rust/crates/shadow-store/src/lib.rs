@@ -26,6 +26,8 @@ pub mod packed;
 pub mod packhost;
 pub mod recent;
 #[cfg(not(target_family = "wasm"))]
+pub mod room;
+#[cfg(not(target_family = "wasm"))]
 pub mod sigv4;
 
 use async_trait::async_trait;

@@ -81,6 +81,8 @@ fn out_of_reach(host: &str) -> String {
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// The most a bucket may answer with; anything bigger is hostile or broken.
 pub const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+/// What a key takes in a list beside its letters, in bytes.
+const KEY: usize = 40;
 
 pub struct BucketStore {
     pub opts: BucketOptions,
@@ -401,7 +403,7 @@ impl ObjectStore for BucketStore {
     }
 
     async fn list(&self, prefix: &str) -> Result<Vec<String>> {
-        let mut out = Vec::new();
+        let (mut out, mut size) = (Vec::new(), 0);
         let mut token: Option<String> = None;
         loop {
             let mut u = self.object_url(None);
@@ -420,8 +422,13 @@ impl ObjectStore for BucketStore {
             let xml = r.text();
             for k in xml_all(&xml, "Key") {
                 if let Some(k) = k.strip_prefix(&self.opts.prefix).filter(|k| k.starts_with(prefix)) {
+                    size += k.len() + KEY;
                     out.push(k.to_string());
                 }
+            }
+            // Who chose the bucket may have made one whose list never ends.
+            if self.opts.reach.is_some() && size > MAX_RESPONSE_BYTES {
+                return Err(StoreError::Store(format!("LIST {prefix}: the bucket's keys take more than {MAX_RESPONSE_BYTES} bytes")));
             }
             let truncated = xml_all(&xml, "IsTruncated").first().is_some_and(|t| t.trim().eq_ignore_ascii_case("true"));
             token = if truncated { xml_all(&xml, "NextContinuationToken").into_iter().next().filter(|t| !t.is_empty()) } else { None };

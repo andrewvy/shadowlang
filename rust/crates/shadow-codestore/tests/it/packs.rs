@@ -242,6 +242,30 @@ async fn clients_never_write_the_keys_only_the_hub_writes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_would_fill_the_memory_is_not_read() {
+    let dir = tmp();
+    let s = start(Arc::new(MemoryStore::new()), dir.clone(), true, None).await;
+    let t = add_token(&dir, "admin:a", &["admin".into()], None).unwrap();
+    let (key, _) = patches("a", 1).remove(0);
+    let lists = format!("[{}0]", "[0],".repeat(700_000));
+    let said = |r: Res| (r.status, r.json()["error"]["code"].as_str().unwrap_or_default().to_string());
+    let too_large = (413, "too_large".to_string());
+    let put = format!("{}/v1/o/{}", s.url, key.replace('/', "%2F"));
+    let r = call("PUT", put, Some(&t), Some(lists.clone().into_bytes()), &[("if-none-match", "*")]).await;
+    assert_eq!(said(r), too_large);
+    let batch = |body: Vec<u8>| call("POST", format!("{}/v1/batch", s.url), Some(&t), Some(body), &[]);
+    assert_eq!(said(batch(json!({ "puts": [{ "key": key, "body": lists }] }).to_string().into_bytes()).await), too_large);
+    assert_eq!(said(batch(lists.clone().into_bytes()).await), (400, "usage".into()));
+    // A passkey's page needs no token, and sends little.
+    let page = format!("{}/ui/setup/begin", s.url);
+    let r = call("POST", page.clone(), None, Some(vec![b' '; 65 << 10]), &[]).await;
+    assert_eq!(r.json()["error"]["message"], json!("request too large"));
+    let r = call("POST", page, None, Some(b"{}".to_vec()), &[]).await;
+    assert_ne!(r.json()["error"]["message"], json!("request too large"));
+    s.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pack_is_checked_as_every_write_in_it_would_be() {
     let bucket = Arc::new(MemoryStore::new());
     let dir = tmp();

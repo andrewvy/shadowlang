@@ -40,6 +40,11 @@ const HEADER: usize = 4 + 1 + 1 + 32;
 const TRAILER: usize = 4 + 4 + 32;
 /// The largest object a pack may say it holds once decompressed: anything bigger is hostile.
 pub const MAX_BODY: usize = 64 * 1024 * 1024;
+/// The largest index of a pack, how many times smaller compression may have made it, and what one
+/// may take in any case.
+const MAX_INDEX: usize = 4 * MAX_BODY;
+const MOST_SHRUNK: usize = 16;
+const SMALL_INDEX: usize = 64 * 1024;
 /// zstd level for packs: most of level 19's ratio on definitions, at a fraction of its time.
 pub const LEVEL: i32 = 9;
 /// zstd level for the small pack each local write makes (an edit's definitions): level 9 made
@@ -293,8 +298,8 @@ impl Pack {
         let index_len = u32::from_le_bytes(bytes[body_end - 4..body_end].try_into().expect("4 bytes")) as usize;
         let index_end = body_end - 8;
         let index_at = index_end.checked_sub(frame_len).filter(|i| *i >= HEADER).ok_or_else(|| bad("the index length is wrong"))?;
-        // An index of up to 64 bytes per object: anything bigger is hostile.
-        if index_len > 64 * (MAX_BODY / 16) {
+        // Names are hashes, which don't get much smaller: an index that did is hostile.
+        if index_len > (SMALL_INDEX + MOST_SHRUNK * frame_len).min(MAX_INDEX) {
             return Err(bad("the index is too large"));
         }
         let index = zstd::bulk::decompress(&bytes[index_at..index_end], index_len).map_err(|e| bad(format!("the index: {e}")))?;
@@ -479,6 +484,27 @@ mod tests {
         assert!(write_pack(&[("a".into(), vec![]), ("a".into(), vec![1])], None).is_err());
     }
 
+    /// The start of a pack, with this index behind it.
+    fn with_index(mut out: Vec<u8>, index: &[u8]) -> Vec<u8> {
+        let f = zstd::bulk::compress(index, 3).unwrap();
+        out.extend_from_slice(&f);
+        out.extend_from_slice(&(f.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(index.len() as u32).to_le_bytes());
+        let sum = Sha256::digest(&out);
+        out.extend_from_slice(&sum);
+        out
+    }
+
+    #[test]
+    fn an_index_that_got_much_smaller_is_not_unpacked() {
+        let start = || [&MAGIC[..], &[VERSION, 0], &[0; 32]].concat();
+        // Neither a block nor an object.
+        assert!(Pack::parse(with_index(start(), &[0; 8])).unwrap().is_empty());
+        let zeros = with_index(start(), &vec![0; 4 << 20]);
+        assert!(zeros.len() < 1024);
+        assert!(Pack::parse(zeros).unwrap_err().0.contains("the index is too large"));
+    }
+
     #[test]
     fn damaged_packs_are_refused() {
         let bytes = write_pack(&items(), None).unwrap();
@@ -511,13 +537,7 @@ mod tests {
                     index.extend_from_slice(&x.to_le_bytes());
                 }
             }
-            let f = zstd::bulk::compress(&index, 3).unwrap();
-            out.extend_from_slice(&f);
-            out.extend_from_slice(&(f.len() as u32).to_le_bytes());
-            out.extend_from_slice(&(index.len() as u32).to_le_bytes());
-            let sum = Sha256::digest(&out);
-            out.extend_from_slice(&sum);
-            out
+            with_index(out, &index)
         };
         let start = HEADER as u64;
         let good = Pack::parse(assemble(&[("k", 0, 2, 3), ("l", 0, 5, 1), ("m", 1, 0, 6)], start)).unwrap();
