@@ -21,6 +21,7 @@ mod names;
 mod offer;
 mod pins;
 pub mod places;
+pub mod prompt;
 mod queries;
 pub mod rehash;
 pub mod release;

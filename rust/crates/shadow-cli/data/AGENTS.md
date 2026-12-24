@@ -9,6 +9,7 @@ Look the rest up by name instead of guessing: `shadow doc Table` (any function, 
 ```sh
 shadow ls                        # what is there; shadow ls text finds names and types that have the text
 shadow view name other           # prints code; shadow callers name says who uses it
+shadow eval 'greet("Ada")'       # the value of any expression, run on fakes; saves nothing
 shadow lib add shadowlang/db     # once: the db.* functions, which ask a table for some of its rows
 shadow env set dev --router app.router --grant "Db,Clock,Random,Events,Jobs,Net<https://hooks.example.com>"   # once
 shadow save --promote            # check and save all .shd files here as one change, run the tests, serve them on dev

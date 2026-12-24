@@ -155,6 +155,8 @@ pub struct EditRequest {
     /// The files that `source` is, where it is several: one below the other, with a line break
     /// after each but the last. A `use` line is for its own file.
     pub files: Vec<SourceFile>,
+    /// Names that `source` uses as if it had a `use` line for them, for what is typed below others.
+    pub imports: Vec<Import>,
     pub renames: Vec<(String, String)>,
     pub deletes: Vec<String>,
     pub author: String,
@@ -213,7 +215,8 @@ struct UseLines {
 }
 
 impl UseLines {
-    fn of(req: &EditRequest, all: Vec<Import>) -> UseLines {
+    fn of(req: &EditRequest, own: Vec<Import>) -> UseLines {
+        let all = req.imports.iter().cloned().chain(own).collect();
         UseLines { all, above: req.files.iter().map(|f| f.above).collect() }
     }
 
@@ -660,7 +663,7 @@ struct Early {
 /// `use` lines bring in (whose current definitions decide what a short name means).
 fn edit_names(req: &EditRequest) -> CbResult<Vec<String>> {
     let mut out: IndexSet<String> = touched_names(req)?.into_iter().collect();
-    for i in req.sources().declared()?.1 {
+    for i in req.imports.iter().cloned().chain(req.sources().declared()?.1) {
         out.insert(i.short);
         out.insert(i.full);
     }
@@ -1616,7 +1619,7 @@ impl Codebase {
             findings.extend(shadowed);
             // `unused_import`: a `use` line no name in the file went through.
             let used = lookups.imports();
-            for i in uses.all.iter().filter(|i| !used.contains(&i.pos)) {
+            for i in uses.all.iter().filter(|i| !used.contains(&i.pos) && !req.imports.contains(i)) {
                 let span = shadow_core::error::Span::new(i.pos, shadow_core::error::Pos::new(i.pos.line, i.pos.col + i.full.len() as u32));
                 let f = Finding::make("unused_import", format!("`{}` is imported but never used", i.short), Some(span), "never used")
                     .with_help(Help::msg("remove it from the `use` line"));

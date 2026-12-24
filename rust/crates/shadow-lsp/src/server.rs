@@ -3,6 +3,7 @@
 use crate::LspWorkspace;
 use crate::control::{CONTROL_METHODS, control};
 use crate::doc::{CheckOptions, OverlayStore, check_workbench, doc_sites, read_lints};
+use crate::names::{self, Is};
 use crate::navx::{self, ReachCache};
 use crate::sites::{Site, SiteKind, Target, site_at};
 use crate::uri::{def_uri, ns_def_uri, parse_shadow_uri, version_uri};
@@ -14,7 +15,7 @@ use shadow_core::ast::{Def, Type};
 use shadow_core::error::ShadowError;
 use shadow_core::short_hash;
 use shadow_core::text::counted;
-use shadow_lang::core::{builtin, effect_info, granted_effects, tables, unversioned, written_builtins};
+use shadow_lang::core::{builtin, effect_info, granted_effects, unversioned};
 use shadow_lang::print::print_type;
 use shadow_tools::collate::locale_cmp;
 use shadow_tools::folder::branch_now;
@@ -1134,75 +1135,27 @@ impl Server {
     }
 
     async fn completion(&mut self, uri: &str, p: &Value) -> F<Value> {
-        static PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z0-9_.']*$").unwrap());
-        static LETTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z]").unwrap());
         let pos = position(p)?;
         let raw_pos = p["position"].clone();
         let text = self.docs.get(uri).map(|d| d.text.clone()).unwrap_or_default();
         let lines = split_lines(&text);
         let line = usize::try_from(pos.line).ok().and_then(|i| lines.get(i)).copied().unwrap_or("");
-        let before = slice_to(line, pos.character.max(0) as usize);
-        let prefix = PREFIX.find(before).map_or("", |m| m.as_str()).to_string();
+        let prefix = names::begun(slice_to(line, pos.character.max(0) as usize)).to_string();
         let c = self.ctx(uri, None).await?;
         let r = json!({ "start": { "line": pos.line, "character": pos.character - len16(&prefix) as i64 }, "end": raw_pos });
-        let ok = |name: &str| name.starts_with(&prefix) || (!prefix.contains('.') && name.rsplit('.').next().unwrap_or("").starts_with(&prefix));
-        let cb = &self.ws.envs.cb;
-        let naming = cb.naming(&c.ns);
-        let mut items: Vec<Value> = vec![];
-        for (name, hash) in &c.ns {
-            if !ok(name) {
-                continue;
+        let item = |n: names::Name| {
+            let kind = match n.is {
+                Is::Type => COMPLETION_STRUCT,
+                Is::Function => COMPLETION_FUNCTION,
+                Is::Builtin => COMPLETION_METHOD,
+            };
+            let mut item = json!({ "label": n.label, "kind": kind, "detail": n.detail, "textEdit": { "range": r, "newText": n.label } });
+            if n.full.is_some() {
+                item["filterText"] = json!(n.label);
             }
-            let d = def_of(cb, hash)?;
-            if matches!(*d, Def::Test(_)) {
-                continue;
-            }
-            items.push(json!({
-                "label": name,
-                "kind": if matches!(*d, Def::Type(_)) { COMPLETION_STRUCT } else { COMPLETION_FUNCTION },
-                "detail": Navigator::sig_of(cb, &naming, &d, name),
-                "textEdit": { "range": r, "newText": name },
-                "filterText": name,
-            }));
-        }
-        // Names the document's `use` lines make short: `page` for `ui.page`, `List.take` for `std.List.take`.
-        for (full, hash) in &c.ns {
-            let short = shadow_lang::print::shorten(full, &c.doc.imports);
-            if short == *full || !ok(&short) {
-                continue;
-            }
-            let d = def_of(cb, hash)?;
-            if matches!(*d, Def::Test(_) | Def::Lib(_)) {
-                continue;
-            }
-            items.push(json!({
-                "label": short,
-                "kind": if matches!(*d, Def::Type(_)) { COMPLETION_STRUCT } else { COMPLETION_FUNCTION },
-                "detail": format!("{} ({full})", Navigator::sig_of(cb, &naming, &d, full)),
-                "textEdit": { "range": r, "newText": short },
-                "filterText": short,
-            }));
-        }
-        let names = cb.names(&c.ns);
-        for (name, b) in written_builtins() {
-            if !LETTER.is_match(name) || name == "neg" || !ok(name) {
-                continue;
-            }
-            items.push(json!({
-                "label": name,
-                "kind": COMPLETION_METHOD,
-                "detail": format!("builtin {}", print_type(&b.sig, &names, None, &[])),
-                "textEdit": { "range": r, "newText": name },
-            }));
-        }
-        for name in tables().builtin_types.iter().chain(tables().typedefs.iter().map(|(n, _)| n)).filter(|n| ok(n)) {
-            items.push(json!({
-                "label": name,
-                "kind": COMPLETION_STRUCT,
-                "detail": "builtin type",
-                "textEdit": { "range": r, "newText": name },
-            }));
-        }
+            item
+        };
+        let items: Vec<Value> = names::beginning(&self.ws.envs.cb, &c.ns, &c.doc.imports, &prefix).into_iter().map(item).collect();
         Ok(json!({ "isIncomplete": false, "items": items }))
     }
 

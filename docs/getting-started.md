@@ -376,6 +376,30 @@ Lines count from the start of each function, as `shadow view square` prints it. 
 
 When you pass arguments to `shadow run`, Text parameters take your words as typed. Everything else is read as JSON, which is why the list is quoted: `"[1,2,3]"`.
 
+**To try code out without saving it**, use `shadow eval`. It gives the value of any expression, which may use everything that is saved in your project:
+
+```sh
+shadow eval 'List.range(1, 6) |> List.map(square)'
+```
+
+```
+[1, 4, 9, 16, 25]
+```
+
+`shadow repl` is the same as a prompt that stays open. It shows the type of each value, and a `let` keeps one for later:
+
+```text
+> let small = List.range(1, 6)
+small : List<Int> = [1, 2, 3, 4, 5]
+> fn cube(n: Int): Int { n * square(n) }
+✓ cube : fn(Int) -> Int
+> List.map(small, cube)
+[1, 8, 27, 64, 125] : List<Int>
+> :save cube
+```
+
+While you type, the line below the prompt shows what the function takes, what type the code has, or what is wrong with it. Tab completes names, Ctrl-R searches what you typed before, and code goes on to the next line until its brackets are closed. Nothing that you define is in your project until `:save` puts it there, and `shadow pull` then writes it to a file. `:help` lists the other commands, and Ctrl-D leaves. Like `shadow run`, both use fakes, so nothing you try touches real data.
+
 ---
 
 ## 4. Records, variants and pattern matching
@@ -3946,7 +3970,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Explain | `shadow explain S0302`, `shadow explain unused_effect` |
 | Rename / delete | `shadow rename old new` (or `shadow rename '#hash' Name` to name an old version), `shadow delete name`, `shadow delete old.shd` for all that a file had which is gone |
 | Look around | `shadow ls` (once there are many, only their names; `shadow ls <text>` says what those with the text in their name or type are, `--long` what all are), `shadow find ': Text -> Int'` (by type, or by effect: `'!Net'`), `shadow view name`, `shadow callers name`, `shadow deps name`, `shadow pack name` |
-| Run and test | `shadow run name args...`, `shadow test`, `shadow test name` (the tests that use `name`) |
+| Run and test | `shadow run name args...`, `shadow eval 'code'` (without saving it; `-` reads it from a pipe), `shadow repl` (a prompt; `:help` lists its commands), `shadow test`, `shadow test name` (the tests that use `name`) |
 | Doing things at once | `Task.both(f, g)`, `Task.all(fs)`, `Task.map(xs, f)` (8 at a time), `Task.mapUpTo(xs, limit, f)`, `Task.race(fs)`, `Task.timeout(ms, f)` (an `Option`, adds `Clock`), `Table.getMany(t, keys)`, `Sub.task(key, work, done)` in live views |
 | Docs | `/// text` above a definition (code blocks are checked, `[name]` links follow renames), `doc namespace` for an overview page, guides in `docs/*.md`, `shadow doc name`; `shadow guide words` for this guide |
 | History | `shadow log [branch]`, `shadow diff a b`. A version goes by its name (`keen-meadow`), the first digits of its hash, or a branch or environment that has it |

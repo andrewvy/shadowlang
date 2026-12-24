@@ -128,8 +128,8 @@ fn options(a: &Args, cmd: &str, known: &[&'static str]) -> R<()> {
     let long = a.flags.iter().map(|(k, v)| (k.as_str(), v.last().map(String::as_str).filter(|v| *v != "true")));
     let lints = a.lint_flags.iter().map(|(l, v)| (l.as_str(), Some(v.as_str())));
     let long = long.chain(lints).filter(|(k, _)| !takes(k)).map(|(k, v)| (format!("--{k}"), k, v));
-    // `-m` would be taken for a name or a file. What `run` and `call` pass on may look like one.
-    let short = a.pos.iter().skip(1).filter(|p| !matches!(top, "run" | "call") && is_short(p)).map(|p| (p.clone(), &p[1..], None));
+    // `-m` would be taken for a name or a file. What `run` and `call` pass on may look like one, and so may code.
+    let short = a.pos.iter().skip(1).filter(|p| !matches!(top, "run" | "call" | "eval") && is_short(p)).map(|p| (p.clone(), &p[1..], None));
     let shows = format!("`shadow help {cmd}` shows what it takes");
     if let Some((said, name, value)) = long.chain(short).min() {
         let value = value.map(|v| format!(" {}", quoted(v))).unwrap_or_default();

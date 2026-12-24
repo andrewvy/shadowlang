@@ -33,7 +33,7 @@ fn shadow(work: &Path, args: &[&str], stdin: Option<&str>) -> String {
 }
 
 /// Stops a server if the test fails before it does.
-struct Kill(Option<Child>);
+pub struct Kill(pub Option<Child>);
 impl Drop for Kill {
     fn drop(&mut self) {
         if let Some(c) = &mut self.0 {
@@ -368,18 +368,17 @@ prod  mailKey  for https://api.example.com, and to sign with  you, just now
     assert_eq!(shadow(work, &["secret", "ls", "prod"], None), "prod has no secrets\n");
 }
 
-/// Runs a command at a terminal of its own, types `typed` once it asks for `prompt`, and answers
-/// whether it succeeded and all that the terminal showed.
+/// Starts a command at a terminal of its own, which has 30 lines of 100 columns.
 #[cfg(target_os = "linux")]
-pub fn at_a_terminal(work: &Path, args: &[&str], prompt: &str, typed: &str) -> (bool, String) {
+pub fn starts_at_a_terminal(work: &Path, args: &[&str]) -> (std::fs::File, Kill) {
     use std::fs::File;
-    use std::io::Read;
     use std::os::fd::{FromRawFd, OwnedFd};
     use std::os::unix::process::CommandExt;
     let (mut ours, mut theirs) = (-1, -1);
+    let size = libc::winsize { ws_row: 30, ws_col: 100, ws_xpixel: 0, ws_ypixel: 0 };
     // SAFETY: openpty opens both, and each gets one owner.
-    let (mut terminal, end) = unsafe {
-        assert_eq!(libc::openpty(&mut ours, &mut theirs, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()), 0);
+    let (terminal, end) = unsafe {
+        assert_eq!(libc::openpty(&mut ours, &mut theirs, std::ptr::null_mut(), std::ptr::null(), &size), 0);
         (File::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs))
     };
     let mut command = Command::new(env!("CARGO_BIN_EXE_shadow"));
@@ -389,9 +388,16 @@ pub fn at_a_terminal(work: &Path, args: &[&str], prompt: &str, typed: &str) -> (
     unsafe {
         command.pre_exec(|| if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
     }
-    let mut child = Kill(Some(command.spawn().unwrap()));
-    // Without our copies of its end, reading stops when the command does.
-    drop(command);
+    // Without our copies of its end, which go with `command`, reading stops when the command does.
+    (terminal, Kill(Some(command.spawn().unwrap())))
+}
+
+/// Runs a command at a terminal of its own, types `typed` once it asks for `prompt`, and answers
+/// whether it succeeded and all that the terminal showed.
+#[cfg(target_os = "linux")]
+pub fn at_a_terminal(work: &Path, args: &[&str], prompt: &str, typed: &str) -> (bool, String) {
+    use std::io::Read;
+    let (mut terminal, mut child) = starts_at_a_terminal(work, args);
     let (mut shown, mut asked, mut some) = (vec![], false, [0u8; 4096]);
     while let Ok(n) = terminal.read(&mut some) {
         if n == 0 {

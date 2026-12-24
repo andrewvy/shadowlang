@@ -43,6 +43,8 @@ const LINES: &[Line] = &[
     line("explain", "[code|lint]", ""),
     line("hash", "[file]", ""),
     line("run", "<name> [args]..", "config"),
+    line("eval", "<code>..", "config"),
+    line("repl", "", "config"),
     line("call", "<env> <function> [args]..", "grant data data-lease db config"),
     line("test", "[name]..", ""),
     // Changes and branches

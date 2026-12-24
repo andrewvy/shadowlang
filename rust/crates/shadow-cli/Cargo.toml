@@ -37,6 +37,9 @@ url.workspace = true
 # A secret typed at a prompt, without showing it.
 rpassword = "7.5"
 terminal_size = "0.4.4"
+# The prompt of `shadow repl`: editing, history, menus.
+reedline = "0.54"
+nu-ansi-term = "0.50"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
