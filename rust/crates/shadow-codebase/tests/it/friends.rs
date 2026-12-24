@@ -5,6 +5,7 @@
 use shadow_codebase::{Codebase, EditRequest, EditResult, NsMap, PatchOp};
 use shadow_core::ast::Def;
 use shadow_store::MemoryStore;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 async fn fresh() -> Codebase {
@@ -371,6 +372,95 @@ async fn a_type_made_again_has_only_the_list_it_is_given() {
     adds_up(&mut cb, "main").await;
 }
 
+/// What somebody does on a branch.
+#[derive(Clone, Copy, Debug)]
+enum Does {
+    /// Declares `Email` with this list, and `email.show` so that it does without.
+    TakesOffShow(&'static str),
+    /// Declares it with this list.
+    Lists(&'static str),
+    Renames(&'static str, &'static str),
+}
+
+async fn does(cb: &mut Codebase, branch: &str, what: &[Does]) {
+    for x in what {
+        match x {
+            Does::TakesOffShow(on) => edit_on(cb, branch, &format!("{}\nfn email.show(e: Email): Text {{ \"hidden\" }}", email(on))).await,
+            Does::Lists(on) => edit_on(cb, branch, &email(on)).await,
+            Does::Renames(from, to) => cb.edit(branch, &EditRequest { renames: vec![(from.to_string(), to.to_string())], ..request("") }).await.unwrap(),
+        };
+    }
+}
+
+#[tokio::test]
+async fn a_list_is_of_definitions_whatever_the_other_side_calls_them() {
+    use Does::*;
+    let (off, look) = (TakesOffShow("email.make"), Lists("email.make, email.show, email.peek"));
+    let to_text = Renames("email.show", "email.text");
+    let cases: &[(&[Does], &[Does], &[&str])] = &[
+        // Whoever is let in is let in by its new name, and nobody by the old one.
+        (&[look], &[Renames("email.peek", "email.look")], &["email.look", "email.make", "email.show"]),
+        (&[look], &[Renames("email.peek", "email.a"), Renames("email.a", "email.b")], &["email.b", "email.make", "email.show"]),
+        // Whoever is taken off stays off: a new name lets nobody in.
+        (&[off], &[to_text], &["email.make"]),
+        (&[off], &[to_text, Renames("email.text", "email.label")], &["email.make"]),
+        (&[off], &[to_text, Lists("email.make, email.text, email.peek")], &["email.make", "email.peek"]),
+        (&[off, Lists("email.make, email.show")], &[to_text], &["email.make", "email.text"]),
+        // Something else has the name by now.
+        (&[off], &[to_text, Renames("email.peek", "email.show")], &["email.make"]),
+        (&[look], &[to_text, Renames("email.peek", "email.show")], &["email.make", "email.show", "email.text"]),
+        // By each of two new names, it is the same one.
+        (&[to_text], &[Renames("email.show", "email.label")], &["email.label", "email.make", "email.text"]),
+    ];
+    for (one, other, list_after) in cases {
+        for (first, second) in [("a", "b"), ("b", "a")] {
+            let mut cb = fresh().await;
+            edit(&mut cb, &format!("{EMAIL}\nfn email.peek(e: Email): Text {{ \"\" }}")).await;
+            for (branch, what) in [("a", one), ("b", other)] {
+                cb.fork("main", branch).await.unwrap();
+                does(&mut cb, branch, what).await;
+            }
+            cb.merge(first, "main", "agent:a").await.unwrap();
+            let r = cb.merge(second, "main", "agent:a").await.unwrap();
+            let case = format!("{one:?} and {other:?}, {first} first");
+            assert_eq!(list(&mut cb, "main", "Email").await, *list_after, "{case}");
+            assert_eq!((r.todos.len(), held(&mut cb, "main").await.len()), (0, 0), "{case}: {:?}", r.todos);
+            adds_up(&mut cb, "main").await;
+            // It stays so whatever comes from there later, and an edit has the last word.
+            for (i, on) in [list_after, &["email.make"][..]].into_iter().enumerate() {
+                if i == 1 && *list_after != on {
+                    let quiet = list_after.iter().filter(|n| **n != "email.make").map(|n| format!("\nfn {n}(e: Email): Text {{ \"\" }}"));
+                    edit(&mut cb, &(email("email.make") + &quiet.collect::<String>())).await;
+                }
+                for b in ["a", "b"] {
+                    edit_on(&mut cb, b, &format!("fn {b}(): Int {{ {i} }}")).await;
+                    cb.merge(b, "main", "agent:a").await.unwrap();
+                    assert_eq!(list(&mut cb, "main", "Email").await, *on, "{case}");
+                }
+            }
+            adds_up(&mut cb, "main").await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_type_that_becomes_opaque_lets_in_what_has_another_name_elsewhere() {
+    let plain = EMAIL.replace("opaque type", "type").replace(" for email.make, email.show", "");
+    for (first, second) in [("a", "b"), ("b", "a")] {
+        let mut cb = fresh().await;
+        edit(&mut cb, &plain).await;
+        cb.fork("main", "a").await.unwrap();
+        cb.fork("main", "b").await.unwrap();
+        does(&mut cb, "a", &[Does::Lists("email.make, email.show")]).await;
+        does(&mut cb, "b", &[Does::Renames("email.show", "email.text")]).await;
+        cb.merge(first, "main", "agent:a").await.unwrap();
+        let r = cb.merge(second, "main", "agent:a").await.unwrap();
+        assert_eq!((r.todos.len(), held(&mut cb, "main").await.len()), (0, 0));
+        assert_eq!(list(&mut cb, "main", "Email").await, ["email.make", "email.text"]);
+        adds_up(&mut cb, "main").await;
+    }
+}
+
 /// Random edits and deletions of a few definitions, of a type's fields and of who is on its list,
 /// on two branches: merged either way round they give one namespace, in which only
 /// definitions on the list look inside. Any other is held as a conflict, or left as a to-do.
@@ -448,4 +538,113 @@ async fn merges_never_let_anyone_in_unseen() {
         clean += usize::from(held_there.is_empty());
     }
     assert!(conflicts > 5 && clean > 5 && open > 5, "{conflicts} conflicts, {clean} merges without, {open} that look inside");
+}
+
+/// A definition that may use `T`, in a version.
+struct User {
+    name: String,
+    /// The number that it keeps whatever it is called.
+    id: u64,
+    /// Its code looks inside `T`.
+    looks: bool,
+    /// It is on the list of `T`.
+    listed: bool,
+}
+
+async fn users(cb: &mut Codebase, branch: &str) -> Vec<User> {
+    let (ns, on) = (ns_of(cb, branch).await, list(cb, branch, "T").await);
+    let mut out = vec![];
+    for name in ns.keys().filter(|n| n.starts_with("d.")).cloned() {
+        let text = cb.view(&ns, &name).await.unwrap();
+        let id = text.split(|c: char| !c.is_ascii_digit()).filter_map(|w| w.parse().ok()).find(|n| *n >= 1000).unwrap();
+        out.push(User { id, looks: text.contains("t.n"), listed: on.contains(&name), name });
+    }
+    out
+}
+
+/// Two branches rename definitions, delete them, let them look inside a type and take them off, and
+/// are merged now and then. A definition is on the list where one side let it in, and not where one
+/// took it off and none let it in, whatever it is called by then. `LISTS_SEED=1000 LISTS_COUNT=500`
+/// tries others.
+#[tokio::test]
+async fn a_new_name_lets_nobody_in() {
+    let of = |v: &str, d: u64| std::env::var(v).map_or(d, |v| v.parse().unwrap());
+    let (first, count) = (of("LISTS_SEED", 0), of("LISTS_COUNT", 80));
+    let (mut clean, mut crossed, mut kept) = (0, 0, 0);
+    for round in first..first + count {
+        let mut seed = round + 7;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) % n as u64) as usize
+        };
+        let body = |n: &str, looks: bool, id: u64| format!("fn {n}(t: T): Int {{ {} + {id} }}\n", if looks { "t.n" } else { "0" });
+        let ty = |on: Vec<&str>| format!("opaque type T = {{ n: Int }} for {}\n", on.join(", "));
+        let mut cb = fresh().await;
+        let (mut last_id, mut fresh_name) = (1003, 0);
+        edit(&mut cb, &[ty(vec!["d.a", "d.b"]), body("d.a", true, 1000), body("d.b", true, 1001), body("d.c", false, 1002), body("d.d", false, 1003)].concat())
+            .await;
+        for b in ["a", "b"] {
+            cb.fork("main", b).await.unwrap();
+        }
+        // What was said of whom, each with all that was known there of what others had said. And how much of
+        // that each branch has.
+        let mut said: Vec<(u64, bool, BTreeSet<usize>)> = vec![(1000, true, BTreeSet::new()), (1001, true, BTreeSet::new())];
+        let mut has = BTreeMap::from([("a", BTreeSet::from([0, 1])), ("b", BTreeSet::from([0, 1]))]);
+        // Those that got a name that not both know of. And those that somebody deleted, or that each
+        // side called something else: of such, a copy may be left, which keeps what it needs.
+        let (mut renamed, mut copied) = (BTreeSet::new(), BTreeSet::new());
+        for step in 0..14 {
+            let (branch, other) = if next(2) == 0 { ("a", "b") } else { ("b", "a") };
+            let all = users(&mut cb, branch).await;
+            let User { name: n, id, looks, listed } = &all[next(all.len())];
+            let on = |with: Option<&str>| ty(all.iter().filter(|d| d.listed && d.name != *n).map(|d| d.name.as_str()).chain(with).collect());
+            fresh_name += 1;
+            let to = if next(3) == 0 { "d.a".to_string() } else { format!("d.x{fresh_name}") };
+            let (what, says) = match next(if step == 13 { 1 } else { 9 }) {
+                0 => {
+                    let r = cb.merge(other, branch, "agent:a").await.unwrap();
+                    if !held(&mut cb, branch).await.is_empty() {
+                        break;
+                    }
+                    adds_up(&mut cb, branch).await;
+                    let all = users(&mut cb, branch).await;
+                    copied.extend(all.iter().map(|d| d.id).filter(|id| all.iter().filter(|d| d.id == *id).count() > 1));
+                    let came: BTreeSet<usize> = has[other].difference(&has[branch]).copied().collect();
+                    has.get_mut(branch).unwrap().extend(&came);
+                    for User { name, id, looks, listed } in &all {
+                        let of: Vec<usize> = has[branch].iter().copied().filter(|i| said[*i].0 == *id).collect();
+                        let may = of.iter().any(|i| said[*i].1 && !of.iter().any(|o| said[*o].2.contains(i)));
+                        let case = format!("round {round}, step {step}: {name} ({id}), {said:?}, {has:?}, {:?}", r.todos);
+                        assert!(*listed == may || copied.contains(id), "{case}");
+                        assert!(*listed || !looks || r.todos.iter().any(|t| t.name == *name), "{case}");
+                        crossed += usize::from(of.iter().any(|i| came.contains(i)) && renamed.contains(id));
+                        kept += usize::from(*listed && !may);
+                    }
+                    clean += 1;
+                    if r.todos.is_empty() { continue } else { break }
+                }
+                1 | 2 if *listed => (request(&(on(None) + &body(n, false, *id))), Some(false)),
+                3 if *listed => (EditRequest { deletes: vec![n.clone()], ..request(&on(None)) }, Some(false)),
+                1..=3 => (request(&(on(Some(n)) + &body(n, next(2) == 0, *id))), Some(true)),
+                4 => {
+                    last_id += 1;
+                    (request(&body(&format!("d.x{fresh_name}"), false, last_id)), None)
+                }
+                5 => (request(&body(n, *listed && !looks, *id)), None),
+                _ if all.iter().all(|d| d.name != to) => {
+                    renamed.insert(*id);
+                    (EditRequest { renames: vec![(n.clone(), to)], ..request("") }, None)
+                }
+                _ => continue,
+            };
+            if cb.edit(branch, &what).await.is_ok() {
+                copied.extend((!what.deletes.is_empty()).then_some(*id));
+                if let Some(open) = says {
+                    said.push((*id, open, has[branch].clone()));
+                    has.get_mut(branch).unwrap().insert(said.len() - 1);
+                }
+            }
+        }
+    }
+    assert!(clean > 60 && crossed > 60 && kept > 0, "{clean} merges, {crossed} times one said something of what had another name, {kept} copies kept theirs");
 }

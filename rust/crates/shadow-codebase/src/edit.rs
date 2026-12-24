@@ -2228,7 +2228,15 @@ impl Codebase {
     }
 
     /// Check a definition that an edit leaves as it is against the rest of the edit.
-    async fn check_stored(&mut self, n: &str, h: &str, ns: &NsMap, pending: &Pending, tables: &PendingTables, base: &EnvBase) -> CbResult<TResult<()>> {
+    pub(crate) async fn check_stored(
+        &mut self,
+        n: &str,
+        h: &str,
+        ns: &NsMap,
+        pending: &Pending,
+        tables: &PendingTables,
+        base: &EnvBase,
+    ) -> CbResult<TResult<()>> {
         self.load_shallow([h]).await?;
         let Some(d) = self.code(h) else { return Ok(Ok(())) };
         let named = |made: &str| {

@@ -436,12 +436,19 @@ impl Codebase {
             // Code is read and checked with the names that everything has in the end.
             let ns = self.with_names(on, j, &knots).await?;
             tries = tries.saturating_sub(1);
-            let Some(ns) = ns.filter(|_| tries > 0 || !knots.iter().any(|k| k.renamed)) else {
+            let Some(mut ns) = ns.filter(|_| tries > 0 || !knots.iter().any(|k| k.renamed)) else {
                 knots.retain(|k| !k.renamed);
                 continue;
             };
+            // So is who may look inside a type. The lists are written after these ([`super::listed`]).
+            let lists = ns.friends.clone();
+            for (made, list) in self.lists_by_name(j, &ns, true).await?.now {
+                ns.set_friends(&made, list.now);
+            }
             let fits = self.fitting(&ns, j, &knots, &says).await?;
-            let (saved, _) = self.save_fitting(&ns, fits).await?;
+            let (mut saved, _) = self.save_fitting(&ns, fits).await?;
+            ns.friends.clone_from(&lists);
+            saved.iter_mut().for_each(|(_, r)| r.ns.friends.clone_from(&lists));
             let fit: HashSet<*const Knot> = saved.iter().flat_map(|(fits, _)| fits).map(|f| std::ptr::from_ref(f.knot)).collect();
             // A definition that keeps its names in conflict is called something else.
             let left: Vec<bool> = knots.iter().map(|k| !k.renamed || fit.contains(&std::ptr::from_ref(k))).collect();

@@ -171,6 +171,47 @@ impl<'a> Standing<'a> {
         self.origin(name, self.known(self.at[c.id.as_str()])).pop()
     }
 
+    /// Which definition was called `name` where change `c` was made.
+    pub(super) fn thing_before(&self, c: &Change, name: &str) -> Option<Thing<'a>> {
+        self.origin(name, &self.before(self.at[c.id.as_str()])).pop()
+    }
+
+    /// The definition with a name of which change `c` doesn't know where it comes from, if only one change
+    /// in effect ever gave it to something.
+    pub(super) fn unknown_to(&self, c: &Change, name: &str) -> Option<Thing<'a>> {
+        let (on, known) = (self.placers.get(name)?, self.known(self.at[c.id.as_str()]));
+        let gives = |m: &Move| matches!(m, Move::Add { name: n, .. } | Move::Rename { to: n, .. } if n == name);
+        let mut by = on.iter().filter(|i| self.now.has(**i) && self.order[**i].moves.iter().any(gives));
+        match (by.next(), by.next()) {
+            (Some(i), None) if !on.iter().any(|i| known.has(*i)) => self.origin(name, self.known(*i)).pop(),
+            _ => None,
+        }
+    }
+
+    /// The changes that the one at `i` depends on, all the way down.
+    fn before(&self, i: usize) -> Marks {
+        let mut out = Marks::default();
+        self.deps[i].iter().for_each(|d| out.add(self.known(*d).clone()));
+        out
+    }
+
+    /// Does change `c` know of `other`?
+    pub(super) fn knows(&self, c: &Change, other: &Change) -> bool {
+        self.known(self.at[c.id.as_str()]).has(self.at[other.id.as_str()])
+    }
+
+    /// The changes in effect that moved any of these names, or [pairs](crate::friends), in order.
+    pub(super) fn movers_of(&self, names: impl Iterator<Item = String>) -> Vec<&'a Change> {
+        let of: BTreeSet<usize> = names.filter_map(|n| self.movers.get(&n)).flatten().copied().filter(|i| self.now.has(*i)).collect();
+        of.into_iter().map(|i| self.order[i]).collect()
+    }
+
+    /// Those of some changes that none of the others knows of, by their ids.
+    pub(super) fn newest<'b>(&self, of: impl Iterator<Item = &'b Change>) -> Vec<String> {
+        let of: BTreeSet<usize> = of.map(|c| self.at[c.id.as_str()]).collect();
+        self.ids(self.last(of.into_iter().collect()))
+    }
+
     /// The names that a definition ever had which some change calls `name`, and of others that had
     /// one of these.
     pub(super) fn names_with(&self, name: &str) -> IndexSet<String> {
@@ -219,8 +260,7 @@ impl<'a> Standing<'a> {
                 }
                 (Some(_), Some(_)) => return None,
                 (None, _) => {
-                    let mut before = Marks::default();
-                    self.deps[i].iter().for_each(|d| before.add(self.known(*d).clone()));
+                    let before = self.before(i);
                     if touched.iter().any(|(n, _)| is(n, &before)) {
                         return None;
                     }
@@ -345,7 +385,10 @@ impl<'a> Standing<'a> {
         loop {
             let on = self.placers.get(name).into_iter().flatten().copied();
             let on = on.filter(|c| *c != before && within.has(*c) && self.order[*c].undo.is_none() && self.stands(*c, known));
-            let Some(i) = self.last(on.collect()).into_iter().min_by_key(|c| self.order[*c].order_key()) else { return out };
+            // A name that one gave to something is for that, though another took it from what had it before.
+            let gives = |m: &Move| matches!(m, Move::Add { name: n, .. } | Move::Rename { to: n, .. } if n == name);
+            let first = |c: &usize| (!self.order[*c].moves.iter().any(gives), self.order[*c].order_key());
+            let Some(i) = self.last(on.collect()).into_iter().min_by_key(first) else { return out };
             let c = self.order[i];
             for m in c.moves.iter().rev() {
                 match m {
