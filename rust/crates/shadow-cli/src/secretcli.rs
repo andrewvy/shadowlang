@@ -288,14 +288,14 @@ impl NewKey {
 
 /// Where a new key is, and who needs it.
 fn about_key(ws: &Workspace, env: &str) -> Vec<String> {
-    let file = saving::from_here(&env_key_path(&ws.root, env));
-    let mut lines = vec![format!("  The key that opens its secrets is new, in {file}.")];
+    let (look, file) = (look(ws), saving::from_here(&env_key_path(&ws.root, env)));
+    let mut lines = vec![look.below(&format!("The key that opens its secrets is new, in {file}."))];
     if env != DEV_ENV {
         let (takes, nowhere) = match &ws.hub {
             Some(_) => ("`shadow hub server add` takes it to a server.", "nowhere else, not on the Hub either"),
             None => ("Its servers need it: --env-key-file, or SHADOW_ENV_KEY.", "nowhere else"),
         };
-        lines.push(format!("  {takes} It is {nowhere}, so keep it."));
+        lines.push(look.below(&format!("{takes} It is {nowhere}, so keep it.")));
     }
     lines
 }

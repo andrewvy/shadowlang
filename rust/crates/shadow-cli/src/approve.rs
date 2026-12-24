@@ -243,7 +243,7 @@ fn point(ws: &Workspace, a: &Args, trust: &Trust, not: &[&str], link: Option<&st
     let people: Vec<String> = trust.human_principals().into_iter().filter(|p| !not.contains(&p.as_str())).collect();
     let me = people.contains(&ws.identity);
     match link {
-        _ if people.is_empty() => eprintln!("Nobody else can approve it yet. Someone who can approves another person's key: shadow trust add-key human:<name>"),
+        _ if people.is_empty() => eprintln!("Nobody else can approve it yet. `shadow trust add-key <name>` adds someone"),
         None => eprintln!("{} can approve it: {key}", list(&people, "or")),
         Some(l) if me && person_here(ws) && !a.on("no-browser") && open_browser(l) => eprintln!("Approve it with your passkey in the browser, at\n  {l}"),
         Some(l) if me && person_here(ws) => eprintln!("Open this to approve it with your passkey:\n  {l}"),
@@ -581,7 +581,7 @@ pub async fn on_the_page(ws: &mut Workspace, a: &Args, json: bool, about: &About
             let se = pending_trust(ws.store.as_ref(), id).await?;
             let now = renew::as_of_now(ws.store.as_ref(), &se.entry).await?;
             let mut what = what_it_does(ws, &trust, &now).await?;
-            what.iter_mut().skip(1).for_each(|l| l.insert_str(0, "  "));
+            what.iter_mut().skip(1).for_each(|l| *l = aside().below(l));
             say(ws, &what);
             let seen = seen_of(&se);
             let on = Asked::new(id.clone());
@@ -666,7 +666,7 @@ pub async fn trust_change(ws: &mut Workspace, a: &Args, json: bool, mut r: Lande
     };
     eprintln!("{} {}", bold(first), dim(&format!("· needs {needs}")));
     for l in rest {
-        eprintln!("  {l}");
+        eprintln!("{}", aside().below(l));
     }
     eprintln!();
     point(ws, a, &trust, &[], r.link.as_deref(), &key);

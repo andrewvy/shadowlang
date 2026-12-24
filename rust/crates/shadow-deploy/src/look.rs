@@ -135,6 +135,11 @@ impl Look {
         lines
     }
 
+    /// A plain sentence that belongs to the line above it, as wide as the terminal.
+    pub fn below(&self, s: &str) -> String {
+        self.flow(2, &[(Look::usual, s)]).join("\n")
+    }
+
     /// The parts of a view, each beside the word for what it is about: `  Grants     Db, Log`. A
     /// part without lines is left out.
     pub fn labelled(&self, parts: Vec<(&str, Vec<String>)>) -> Vec<String> {
