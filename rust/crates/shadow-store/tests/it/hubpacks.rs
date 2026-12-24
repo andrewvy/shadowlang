@@ -420,15 +420,12 @@ async fn a_failed_call_says_what_went_wrong() {
 #[tokio::test]
 async fn an_index_with_lists_is_read_by_new_clients_and_in_full_by_older_ones() {
     let hub = fake_hub(FakeHubOptions { packs: true, ..Default::default() }).await;
-    client(&hub.url).put_many(&patches("a", 5)).await.unwrap();
-    // A newer build of the Hub gave it lists.
     let items = patches("b", 700);
-    let store = PackedStore::new(hub.bucket.clone()).with_lists(true);
-    store.put_many(&items).await.unwrap();
+    client(&hub.url).put_many(&items).await.unwrap();
+    client(&hub.url).put_many(&patches("a", 5)).await.unwrap();
     let stored = hub.bucket.get(INDEX_KEY).await.unwrap().unwrap();
     assert!(stored.body.contains(r#""lists":["#) && stored.body.matches("patches/").count() == 5, "{}", stored.body);
 
-    // The Hub goes on with them, and so does a client.
     let more = patches("c", 5);
     let c = client(&hub.url);
     assert_eq!(c.put_many(&more).await.unwrap(), vec![true; 5]);

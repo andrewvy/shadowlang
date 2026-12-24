@@ -49,9 +49,6 @@ pub const PACKED: [&str; 3] = ["defs/", "ns/", "patches/"];
 pub const MERGE_AT: usize = 8;
 /// A pack smaller than this (bytes as stored) is small.
 pub const SMALL_PACK: u64 = 512 * 1024;
-/// Do changes put the packs of an index into lists? Not yet: a store that a newer build gave lists
-/// keeps them, but builds before them read every other one.
-const LISTS: bool = false;
 /// Reads at once when packing loose objects.
 const PARALLEL_READS: usize = 16;
 /// Namespaces kept as candidate bases for the next one written.
@@ -117,7 +114,6 @@ pub struct PackedStore {
     packs: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Weak<Pack>>>>>,
     dicts: Mutex<HashMap<String, Arc<Dictionary>>>,
     known: Mutex<Known>,
-    lists: bool,
 }
 
 /// Nothing can ask for what this store had in memory any more.
@@ -146,14 +142,7 @@ impl PackedStore {
             packs: Mutex::default(),
             dicts: Mutex::default(),
             known: Mutex::default(),
-            lists: LISTS,
         }
-    }
-
-    /// Changes put the packs of the index into lists, or leave an index without lists as it is.
-    pub fn with_lists(mut self, lists: bool) -> PackedStore {
-        self.lists = lists;
-        self
     }
 
     /// The format and the index, once it takes the place of `last`.
@@ -540,7 +529,7 @@ impl PackedStore {
             let st = self.whole().await?;
             let mut ix = Draft::of(&st, now_ms());
             change(&mut ix);
-            let new = ix.done(self.lists, &wrote)?;
+            let new = ix.done(&wrote)?;
             objects.extend(new.objects.iter().map(|(name, bytes)| (pack_key(name), &bytes[..])));
             futures::future::try_join_all(objects.iter().map(|(k, b)| self.inner.put_bytes_if_absent(k, b))).await?;
             objects = vec![];

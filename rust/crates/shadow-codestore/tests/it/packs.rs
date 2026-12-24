@@ -185,7 +185,7 @@ async fn an_index_with_lists_comes_as_a_client_reads_it() {
     let dir = tmp();
     upgrade(bucket.clone()).await.unwrap();
     let items = patches("a", 700);
-    PackedStore::new(bucket.clone()).with_lists(true).put_many(&items).await.unwrap();
+    PackedStore::new(bucket.clone()).put_many(&items).await.unwrap();
     let s = start(bucket.clone(), dir.clone(), true, None).await;
     let t = add_token(&dir, "agent:a", &["write".into()], None).unwrap();
 
