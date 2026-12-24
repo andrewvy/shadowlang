@@ -147,7 +147,7 @@ async fn a_typed_route_says_what_it_takes() {
             "GET /books [200 400] query page: Option<Int>, per: Int, q: Text",
             "POST /books [200 400 error] body NewBook; guard shop.clerk",
             "GET /books/:id [200 400 404 error] path id: Int",
-            "POST /books/:id/:how [204 400 any] path id: Int; form note: Option<Text>, stars: Int; guard shop.clerk; guard shop.owner",
+            "POST /books/:id/:how [204 400 415 any] path id: Int; form note: Option<Text>, stars: Int; guard shop.clerk; guard shop.owner",
         ]
     );
     assert_eq!((app.routes[0].request, app.routes[3].request), (true, false));
@@ -179,6 +179,7 @@ async fn a_typed_route_says_what_it_takes() {
     let rate = &oa["paths"]["/books/{id}/{how}"]["post"];
     let at: Vec<String> = rate["parameters"].as_array().unwrap().iter().map(|p| format!("{} {}", p["name"], p["schema"]["type"])).collect();
     assert_eq!(at, [r#""id" "integer""#, r#""how" "string""#]);
+    assert!(rate["responses"]["415"].is_object() && !add["responses"]["415"].is_object());
     let form = &rate["requestBody"]["content"]["application/x-www-form-urlencoded"]["schema"];
     assert_eq!((form["properties"]["note"]["type"].as_str(), form["required"].to_string()), (Some("string"), r#"["stars"]"#.to_string()));
 }

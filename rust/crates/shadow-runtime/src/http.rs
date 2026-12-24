@@ -616,16 +616,25 @@ pub(crate) fn lookup(r: &Value, m: &str, k: &str) -> Option<Value> {
     }
 }
 
-/// Form fields: from a multipart body (set by the server), or parsed from a urlencoded body.
-pub(crate) fn form_of(r: &Value) -> Vec<(String, String)> {
+/// Form fields: from a multipart body (set by the server), or parsed from a urlencoded body. None
+/// if the request has a body that isn't sent as a form. Without a body it is a form with no fields.
+pub(crate) fn sent_form(r: &Value) -> Option<Vec<(String, String)>> {
     if let Some(Value::Obj(f)) = r.field("form") {
-        return f.iter().map(|(k, v)| (k.to_string(), v.as_str().unwrap_or_default().to_string())).collect();
+        return Some(f.iter().map(|(k, v)| (k.to_string(), v.as_str().unwrap_or_default().to_string())).collect());
     }
     let ct = lookup(r, "headers", "content-type").and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
-    if ct.to_lowercase().starts_with("application/x-www-form-urlencoded") {
-        return search_params(r.field("body").and_then(|b| b.as_str()).unwrap_or_default());
+    if ct.to_lowercase().starts_with(FORM_TYPE) {
+        return Some(search_params(r.field("body").and_then(|b| b.as_str()).unwrap_or_default()));
     }
-    vec![]
+    let has_body = match r.field(BODY_BYTES) {
+        Some(Value::Bytes(b)) => !b.is_empty(),
+        _ => r.field("body").and_then(|b| b.as_str()).is_some_and(|b| !js_trim(b).is_empty()),
+    };
+    (!has_body).then(Vec::new)
+}
+
+pub(crate) fn form_of(r: &Value) -> Vec<(String, String)> {
+    sent_form(r).unwrap_or_default()
 }
 
 fn is_sha256(s: &str) -> bool {
