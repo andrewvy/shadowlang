@@ -131,6 +131,30 @@ async fn each_spot_has_an_answer_of_its_own() {
 }
 
 #[tokio::test]
+async fn code_that_calls_each_other_is_asked_about_one_by_one() {
+    // `even` and `odd` call each other, and `step`, where the two sides change different spots.
+    let app = |a: i32, b: i32, even: i32, odd: i32| {
+        let step = format!("fn step(n: Int): Int {{\n  let a = n - {a};\n  let b = {b};\n  a - b\n}}\n");
+        let even = format!("fn even(n: Int): Bool {{\n  if n <= {even} {{ true }} else {{ odd(step(n)) }}\n}}\n");
+        step + &even + &format!("fn odd(n: Int): Bool {{\n  if n <= {odd} {{ false }} else {{ even(step(n)) }}\n}}\n")
+    };
+    // Both change one of them, or each changes both.
+    for (ours, theirs, says, is) in [
+        (app(2, 0, 5, 0), app(1, 3, 7, 0), vec![vec![Say::Side(0)]], app(2, 3, 7, 0)),
+        (app(2, 0, 5, 6), app(1, 3, 7, 8), vec![vec![Say::Side(0)], vec![Say::Side(1)]], app(2, 3, 7, 6)),
+    ] {
+        let mut cb = two(&app(1, 0, 0, 0), &ours, &theirs).await;
+        assert_eq!(asked(&mut cb).await.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["even", "odd"][..says.len()]);
+        settled(&mut cb, says).await;
+        let mut now = String::new();
+        for name in ["step", "even", "odd"] {
+            now += &(view(&mut cb, "main", name).await + "\n");
+        }
+        assert_eq!(now, is);
+    }
+}
+
+#[tokio::test]
 async fn what_somebody_writes_has_to_check() {
     let both = |day: &str, limit: i32| format!("fn day(): Text {{\n  \"{day}\"\n}}\nfn limit(): Int {{\n  {limit}\n}}\n");
     let mut cb = two(&both("someday", 10), &both("now", 20), &both("today", 30)).await;

@@ -166,15 +166,17 @@ async fn json_bodies_decode_into_records_and_bad_ones_are_400s_naming_the_field(
     let (s, _, v) = json_of(post("/batch", r#"[{"title": "a", "tags": []}, {"tags": []}]"#, None).await.unwrap()).await;
     assert_eq!((s, v), (400, err("bad_request", "[1].title: missing (expected Text)")));
 
-    // The query string into a record: Int parsed, Bool true when present and not "false".
+    // The query string into a record, whose fields are a text, a number that may be missing and a yes or no.
     let (s, _, v) = json_of(c.get(format!("{base}/search?q=milk&page=2&exact=true")).send().await.unwrap()).await;
     assert_eq!((s, v), (200, json!({ "exact": true, "page": 2, "q": "milk" })));
     let (s, _, v) = json_of(c.get(format!("{base}/search?q=milk")).send().await.unwrap()).await;
     assert_eq!((s, v), (200, json!({ "exact": false, "page": null, "q": "milk" })));
     let (s, _, v) = json_of(c.get(format!("{base}/search?q=milk&page=two")).send().await.unwrap()).await;
     assert_eq!((s, v), (400, err("bad_request", "query: page must be a whole number")));
+    let (s, _, v) = json_of(c.get(format!("{base}/search?qq=milk&exact=maybe")).send().await.unwrap()).await;
+    assert_eq!((s, v), (400, err("bad_request", "query: exact must be true or false; q is required")));
     let (s, _, v) = json_of(c.get(format!("{base}/box?height=9.5&depth=x")).send().await.unwrap()).await;
-    assert_eq!((s, v), (400, err("bad_request", "query: depth must be a whole number; height must be a whole number; width is required")));
+    assert_eq!((s, v), (400, err("bad_request", "query: depth must be a whole number; height must be a whole number; name is required; width is required")));
     srv.stop().await;
 }
 

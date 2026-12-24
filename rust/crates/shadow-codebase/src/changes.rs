@@ -53,9 +53,10 @@
 //! other, the name is held as a conflict ([`Held`]): the branch keeps both candidates, the
 //! namespace holds the one made first (by time, then id), and a later change that touches the
 //! name depends on both and so resolves it. Writing the version that is there again resolves it
-//! too. While it lasts, the name follows that one candidate and what led to it, and nothing the
-//! others did to the name is applied. Where the two only touch different spots of a definition,
-//! the merge that brings them together writes that later change itself (see [`both`]).
+//! too. A change to code that it calls doesn't, also where the two call each other: the name only
+//! follows that. While it lasts, the name follows that one candidate and what led to it, and
+//! nothing the others did to the name is applied. Where the two only touch different spots of a
+//! definition, the merge that brings them together writes that later change itself (see [`both`]).
 //!
 //! The names under a library's alias go with its pin (see [`crate::pins`]): once the moves are
 //! in, they are what the pin that is there exports. So a library is held as one, under its alias.
@@ -1309,8 +1310,11 @@ impl Codebase {
     /// What an edit of `cur_ns` wrote as a change that comes after those of `set`. Its record goes
     /// out with the next `flush`.
     async fn change_of(&mut self, set: &BranchSet, cur_ns: &NsMap, r: &Edited, author: &str, intent: &str, time: &str) -> CbResult<Change> {
+        // What only follows, in one cycle with something written, stays the conflict that it is.
+        let held = |o: &PatchOp| matches!(o, PatchOp::Propagate { name, .. } if set.held.iter().any(|h| h.name == *name));
+        let ops: Vec<PatchOp> = r.ops.iter().filter(|o| !held(o)).cloned().collect();
         let mut moves: Vec<Move> = Vec::new();
-        for m in authored_moves(&r.ops) {
+        for m in authored_moves(&ops) {
             // Renaming a conflicted name settles it on the version that is here.
             if let Move::Rename { from, hash, .. } = &m
                 && set.held.iter().any(|h| h.name == *from)

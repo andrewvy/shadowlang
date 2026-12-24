@@ -43,11 +43,21 @@ pub struct Param {
 }
 
 impl Param {
+    /// Whether a request has to have it. Of a query's and a form's fields that is a text and a number
+    /// without a default: a `Bool` that is left out is `false`, and an `Option` is `None`.
+    fn required(&self) -> bool {
+        self.place == "path" || matches!(self.t, Type::Text | Type::Int) && self.default.is_none()
+    }
+
     /// Whether what a request has there can be wrong for a typed handler, which is a 400: a body can
-    /// be any JSON, and a number not a number.
+    /// be any JSON, a number not a number, and a text missing.
     fn may_be_refused(&self) -> bool {
         let t = if let Type::Option { a } = &self.t { a } else { &self.t };
-        self.place == "body" || (self.place != "request" && *t == Type::Int)
+        match self.place.as_str() {
+            "body" => true,
+            "request" => false,
+            place => matches!(t, Type::Int | Type::Bool) || place != "path" && self.required(),
+        }
     }
 }
 
@@ -605,17 +615,14 @@ pub async fn openapi(envs: &mut Environments, env: &str, map: &DocMap, title: &s
         let mut body = None;
         let asked = Wire { cb: &envs.cb, written: &written, asked: true };
         for p in &r.params {
-            // Of a query's and a form's fields only a number without a default has to be there: a
-            // text left out is "", a Bool false and an Option None.
             let t = if let Type::Option { a } = &p.t { a } else { &p.t };
-            let required = p.place == "path" || p.t == Type::Int && p.default.is_none();
             let mut schema = asked.schema(t, 0);
             if let Some(default) = &p.sent {
                 schema["default"] = default.clone();
             }
             match p.place.as_str() {
-                "path" | "query" => parameters.push(json!({ "name": p.name, "in": p.place, "required": required, "schema": schema })),
-                "form" => form.push((p.name.clone(), schema, required)),
+                "path" | "query" => parameters.push(json!({ "name": p.name, "in": p.place, "required": p.required(), "schema": schema })),
+                "form" => form.push((p.name.clone(), schema, p.required())),
                 // The whole body as text goes to a handler that isn't typed.
                 "body" if p.t == Type::Text && !r.typed => body = Some(("text/plain", json!({ "type": "string" }))),
                 "body" => body = Some(("application/json", asked.schema(&p.t, 0))),

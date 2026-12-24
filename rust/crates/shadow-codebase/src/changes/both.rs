@@ -421,7 +421,8 @@ impl Codebase {
         let time = (self.clock)();
         for of in self.by_changes(fits, &saved.ns) {
             // Code that only follows is not part of it, but for what is in one cycle with it.
-            let followed = saved.ops.iter().filter(|o| matches!(o, PatchOp::Propagate { .. })).cloned();
+            let its = |n: &String| of.iter().flat_map(|f| &f.knot.spots).any(|s| s.name == *n);
+            let followed = saved.ops.iter().filter(|o| matches!(o, PatchOp::Propagate { name, .. } if !its(name))).cloned();
             let ops = of.iter().flat_map(|f| f.knot.ops(ns, &saved.ns));
             let on = of.iter().flat_map(|f| &f.knot.spots).flat_map(|s| &s.last).map(|c| c.change.clone()).collect();
             let r = Edited { ns: saved.ns.clone(), ops: ops.chain(followed).collect(), on, ..Edited::default() };
