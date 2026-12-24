@@ -1783,6 +1783,24 @@ impl SqlTables {
         Ok(())
     }
 
+    /// The first of these tables whose rows aren't as its definition here says: a server moves them
+    /// when it starts to serve the version that it is of.
+    pub fn not_moved(&self, tables: &[String]) -> Result<Option<String>, Error> {
+        let mut c = self.reader()?;
+        for h in tables {
+            let d = self.defs.get(h)?;
+            let Def::Table(d) = &*d else { continue };
+            let Some(held) = self.held(&mut c, &d.name)? else { continue };
+            let tag = row_tag(&d.row);
+            let same = |e: &Edge| e.fn_ == IDENTITY && e.from == held.shape && e.to == tag;
+            let there = held.shape == tag || table_edges(self.defs.as_ref(), d).iter().any(same);
+            if !there || key_type(&held.layout) != d.key {
+                return Ok(Some(d.name.clone()));
+            }
+        }
+        Ok(None)
+    }
+
     /// The table as held, with the steps between its shape and the one this code uses (none
     /// when they match). Read inside the request's transaction, so a migration can't change it
     /// underneath.

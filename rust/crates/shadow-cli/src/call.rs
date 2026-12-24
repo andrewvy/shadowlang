@@ -7,10 +7,12 @@
 
 use crate::Args;
 use crate::logs::plainly;
-use crate::workspace::{Data, Error, R, Workspace, err, open_data_store, open_workspace, open_workspace_with};
+use crate::workspace::{Data, Error, R, Workspace, err, err_help, open_data_store, open_workspace, open_workspace_with};
+use shadow_codebase::Codebase;
 use shadow_core::ast::{Def, Type};
 use shadow_deploy::limits::{self, Of};
-use shadow_runtime::Value as V;
+use shadow_runtime::handlers::FrozenDefs;
+use shadow_runtime::{CodebaseDefs, Defs, Value as V};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -84,13 +86,44 @@ pub async fn call_in_env(a: &Args, env: &str, name: &str, args: Vec<V>, grants: 
     Ok(v?.0)
 }
 
+/// The code that is called. No server may have moved the rows of its tables yet: the types of an
+/// earlier version, which they are of then, come from the store.
+struct Called {
+    code: Arc<FrozenDefs>,
+    earlier: Arc<CodebaseDefs>,
+}
+
+impl Called {
+    fn of(cb: &Codebase) -> Called {
+        Called { code: FrozenDefs::of(cb), earlier: CodebaseDefs::new(Codebase::new(cb.store.clone())) }
+    }
+}
+
+impl Defs for Called {
+    fn get(&self, h: &str) -> Result<Arc<Def>, Error> {
+        self.code.0.get(h).map_or_else(|| self.earlier.get(h), |d| Ok(d.clone()))
+    }
+    fn asset_bytes(&self, sha: &str) -> Result<Option<Vec<u8>>, Error> {
+        self.code.asset_bytes(sha)
+    }
+    fn shape_tags(&self, t: &Type) -> Vec<String> {
+        self.code.shape_tags(t)
+    }
+}
+
 /// Calls `f`, and `write` with what it answers (with what is in it, for an `Ok`).
 async fn run(a: &Args, ws: &mut Workspace, env: &str, f: &Served, write: Option<String>, args: Vec<V>, grants: &[&str]) -> R<(V, Option<V>)> {
     let h = &f.hash;
     ws.envs.cb.storage_closure(std::iter::once(h).chain(&write)).await?;
     // No server may have made these yet.
     let uses = ws.envs.cb.with_named_tables(&f.ns, vec![h.clone()]).await?;
-    let defs: Arc<dyn shadow_runtime::Defs> = shadow_runtime::handlers::FrozenDefs::of(&ws.envs.cb);
+    // The tables as this version has them itself: a function that an edit left behind uses one as it was.
+    ws.envs.cb.load_ns(&f.ns).await?;
+    let code = ws.envs.cb.closure(&uses).await?;
+    let libs = shadow_codebase::libs_of(&f.ns, &ws.envs.cb);
+    let own = |h: &String| f.ns.values().any(|x| x == h) || libs.values().any(|l| l.tables.iter().flatten().any(|(_, x)| x == h));
+    let own: Vec<String> = ws.envs.cb.tables_used(&f.ns, &code).tables.into_values().flatten().filter(own).collect();
+    let defs: Arc<dyn Defs> = Arc::new(Called::of(&ws.envs.cb));
     let config = shadow_runtime::handlers::config_from(std::env::vars(), a.all("config")).map_err(|e| err("usage", e))?;
     let store = ws.store.clone();
     let sql = match crate::open_db(a, &ws.root, env, true)? {
@@ -99,7 +132,17 @@ async fn run(a: &Args, ws: &mut Workspace, env: &str, f: &Served, write: Option<
             let (d, st, e) = (defs.clone(), store.clone(), env.to_string());
             let open = move || {
                 let t = shadow_db::SqlTables::open(db, d, &e, Some(st))?;
-                t.make_missing(&uses).map(|()| t)
+                t.make_missing(&uses)?;
+                match t.not_moved(&own)? {
+                    None => Ok(t),
+                    // What this version adds to a row would be lost on its way into them.
+                    Some(table) => Err(err_help(
+                        "migration",
+                        format!("the rows of table {table} are not yet as the version that {e} serves has them"),
+                        "S0704",
+                        &[&format!("a server moves them when it starts: `shadow serve {e}`")],
+                    )),
+                }
             };
             Some(Arc::new(tokio::task::spawn_blocking(open).await.map_err(|e| err("runtime", e.to_string()))??))
         }

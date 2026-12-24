@@ -231,6 +231,34 @@ fn a_call_makes_the_table_that_a_rule_names() {
     }
 }
 
+/// What a version adds to a row has no place in rows that no server has moved to it yet.
+#[test]
+fn a_call_waits_for_the_server_that_moves_the_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path();
+    let db = format!("sqlite:{}", work.join("app.db").display());
+    std::fs::write(work.join("v1.shd"), V1).unwrap();
+    std::fs::write(work.join("v2.shd"), V2).unwrap();
+    shadow(work, &["init", "--no-std"]);
+    shadow(work, &["edit", "v1.shd"]);
+    shadow(work, &["env", "create", "live", "--grant", "Db", "--route", "POST /l/:code=add", "--route", "GET /l/:code=get"]);
+    shadow(work, &["promote", "live"]);
+    let call = |args: &[&str]| run(work, &[&["call", "live"], args, &["--grant", "Db", "--db", &db]].concat());
+    assert!(call(&["add", "x", "https://x"]).status.success());
+    shadow(work, &["rename", "Link", "LinkV1"]);
+    shadow(work, &["edit", "v2.shd"]);
+    shadow(work, &["promote", "live"]);
+    let o = call(&["add", "y", "https://y"]);
+    let said = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && said.contains("the rows of table links are not yet as the version that live serves has them"), "{said}");
+    assert!(said.contains("help: a server moves them when it starts: `shadow serve live`"), "{said}");
+
+    Srv::of("live", work, &db).stop();
+    assert!(call(&["add", "y", "https://y"]).status.success());
+    let titles = ["x", "y"].map(|code| json(&String::from_utf8_lossy(&call(&["get", code]).stdout))["title"].clone());
+    assert_eq!(titles, [serde_json::json!(""), serde_json::json!("new")]);
+}
+
 async fn between_servers(work: &Path, db: &str, engine: &str) {
     std::fs::write(work.join("v1.shd"), V1).unwrap();
     std::fs::write(work.join("v2.shd"), V2).unwrap();
