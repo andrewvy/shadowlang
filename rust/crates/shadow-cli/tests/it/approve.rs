@@ -675,6 +675,29 @@ Tell the person: request #1 needs their approval at ";
     w.approve(&link(&said)).await;
     assert_eq!(merge(&w), "merged #1 into main");
     assert!(w.ok(&["view", "home"]).contains("good morning"));
+
+    // A person's own request needs no approval, and an agent may merge it. But where main changed
+    // the same function, the merge would write code that is the agent's.
+    let words = "fn words(n: Int): Text { if n < 1 { \"none\" } else { \"some\" } }\n";
+    let save = |text: &str, on: &[&str]| {
+        std::fs::write(w.work.join("words.shd"), text).unwrap();
+        w.ok(&[&["edit", "words.shd", "--intent", "Words"], on].concat());
+    };
+    save(words, &[]);
+    w.ok(&["fork", "main", "more"]);
+    save(&words.replace("some", "many"), &["--on", "more"]);
+    w.ok(&["request", "open", "more"]);
+    save(&words.replace("none", "nothing"), &[]);
+    let why = "main changed words too, so a person has to look at what the merge makes of both";
+    let shown = w.mcp("shadow_requests", json!({ "request": 2 }));
+    assert!(shown.ends_with(&format!("\n\n! {why}, and merge it")), "{shown}");
+    let said = w.mcp("shadow_request_merge", json!({ "request": 2 }));
+    assert!(said.starts_with(&format!("Waiting for a human. request #2 can't merge yet: {why}\nTell the person: they can merge request #2")), "{said}");
+    let e = w.run("agent:claude", &["request", "merge", "2"]).with(1);
+    assert!(e.err.contains(&format!(": request #2 can't merge yet: {why}\nhelp: a person can merge it: `shadow request merge 2`")), "{}", e.err);
+    assert!(w.ok(&["request", "merge", "2"]).starts_with("✓ Merged #2  Words\n"));
+    let both = w.ok(&["view", "words"]);
+    assert!(both.contains("nothing") && both.contains("many"), "{both}");
     w.svc.close().await;
 }
 

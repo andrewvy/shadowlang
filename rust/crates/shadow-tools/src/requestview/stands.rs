@@ -8,7 +8,7 @@ use shadow_core::text::{counted, line};
 use shadow_deploy::branches::check_name;
 use shadow_deploy::look::Look;
 use shadow_deploy::records::{Needs, TestResult};
-use shadow_deploy::requests::{ApprovalState, Checks, Failing, Request, View, waiting_for};
+use shadow_deploy::requests::{ApprovalState, Checks, Failing, Request, View, needs_a_person, waiting_for};
 use shadow_deploy::review::unconfirmed_lines;
 use shadow_deploy::tested::{failed, failures, pass};
 
@@ -167,6 +167,9 @@ fn next(v: &View, to: &Reader) -> Vec<String> {
     // While somebody waits for changes only a person can merge it.
     if !v.mergeable || !r.asks.is_empty() && !to.approves() {
         return vec![];
+    }
+    if !to.approves() && !v.for_person.is_empty() {
+        return vec![heed(&to.look, &format!("{}, and merge it", needs_a_person(r, &v.for_person)))];
     }
     let fails = v.checks.as_ref().is_some_and(|c| c.failing.iter().any(|f| f.new));
     if asked || fails { vec![format!("It can merge all the same: {}", to.merge(r))] } else { to.next(&to.merge(r)) }

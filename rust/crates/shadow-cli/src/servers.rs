@@ -1,6 +1,5 @@
 //! What the servers of an environment run, as each of them tells its Hub.
 
-use crate::hubaccount::page;
 use crate::hublink::list;
 use crate::out;
 use crate::term::{answer, version};
@@ -136,7 +135,7 @@ pub fn line(s: &Server, r: &Wanted) -> String {
 
 /// What to do about an environment that nobody runs. One to develop in runs when someone needs it.
 fn none(ws: &Workspace, env: &str) -> Option<String> {
-    let page = page(&ws.hub.as_ref()?.url, &format!("/environments?env={}", encode_component(env)))?;
+    let page = ws.hub.as_ref()?.page(&format!("/environments?env={}", encode_component(env)))?;
     (env != DEV_ENV).then(|| format!("no server runs it yet, add one: {page}"))
 }
 

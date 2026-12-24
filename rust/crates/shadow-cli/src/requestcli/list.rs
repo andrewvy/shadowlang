@@ -4,7 +4,7 @@
 use crate::format::fitted;
 use crate::requestcli::reader;
 use crate::workspace::{R, Workspace, err, err_help};
-use crate::{Args, approve, hubaccount, out, to_v};
+use crate::{Args, approve, out, to_v};
 use shadow_core::text::{counted, line};
 use shadow_deploy::requests::{self, Request};
 use shadow_deploy::waiting::Waiting;
@@ -62,7 +62,7 @@ pub async fn merges(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
 
 /// How to read one of them, and the page that lists them.
 fn more(ws: &Workspace, id: &str) -> String {
-    let page = ws.hub.as_ref().and_then(|h| hubaccount::page(&h.url, "/requests")).map(|p| format!("\n{p}")).unwrap_or_default();
+    let page = ws.hub.as_ref().and_then(|h| h.page("/requests")).map(|p| format!("\n{p}")).unwrap_or_default();
     format!("\n{}", reader(ws, None).look.dim(&format!("Read one: shadow request show {id}{page}")))
 }
 
