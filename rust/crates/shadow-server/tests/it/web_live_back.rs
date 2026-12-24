@@ -14,9 +14,9 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::{sleep, timeout};
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::{Error, Message};
 
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -85,10 +85,19 @@ struct Browser {
     said: String,
 }
 
+/// The server counts a connection until it has heard that it is gone. So while it says that it has too many, this asks again.
 async fn connect(at: SocketAddr, path: &str, name: &str) -> Ws {
-    let mut req = format!("ws://{at}{path}").into_client_request().unwrap();
-    req.headers_mut().insert("cookie", format!("name={name}").parse().unwrap());
-    timeout(LONG, tokio_tungstenite::connect_async(req)).await.unwrap().unwrap().0
+    let open = async {
+        loop {
+            let mut req = format!("ws://{at}{path}").into_client_request().unwrap();
+            req.headers_mut().insert("cookie", format!("name={name}").parse().unwrap());
+            match tokio_tungstenite::connect_async(req).await {
+                Err(Error::Http(no)) if no.status() == 503 => sleep(Duration::from_millis(20)).await,
+                open => break open.unwrap().0,
+            }
+        }
+    };
+    timeout(LONG, open).await.expect("the server has a place for it")
 }
 
 /// Reads until the server has closed the connection.
