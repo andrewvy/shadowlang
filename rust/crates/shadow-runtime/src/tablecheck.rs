@@ -23,6 +23,9 @@ type Result<T> = std::result::Result<T, Box<ShadowError>>;
 /// What starts the names of tables that SQLite and the engine keep for themselves.
 const KEPT: [&str; 2] = ["sqlite_", "_shadow"];
 
+/// The longest name of a table or a column. Postgres cuts off what comes after it.
+const LONGEST: usize = 63;
+
 fn store_err(e: impl std::fmt::Display) -> Box<ShadowError> {
     Box::new(ShadowError::simple("store", e.to_string()))
 }
@@ -459,6 +462,13 @@ pub async fn check_tables(
             ));
             continue;
         }
+        if there.len() > LONGEST && forward && !held(made) {
+            blocked.push(format!(
+                "table {name}: its name in the database would have {} letters, and Postgres takes {LONGEST} at most. Save it under a shorter name",
+                there.len()
+            ));
+            continue;
+        }
         let (shapes, held_edges, key_kind) = match &sql {
             Some(s) => {
                 let t = s.tables.get(made).filter(|_| !matches!(kind, CheckKind::Draft(d) if d.rows.get(made) == Some(&0)));
@@ -503,8 +513,14 @@ pub async fn check_tables(
         let had = was.as_ref().map(|w| fields(cb, &w.row)).unwrap_or_default();
         let has = fields(cb, &d.row);
         if forward {
-            // Rows that are there already are in a database that tells them apart.
-            let there = if held(made) { alike(&had) } else { vec![] };
+            // Rows that are there already are in a database that has these names.
+            let there = if held(made) { &had[..] } else { &[] };
+            blocked.extend(
+                has.iter().filter(|(f, _)| f.len() > LONGEST && there.iter().all(|(g, _)| g != f)).map(|(f, _)| {
+                    format!("table {name}: its field `{f}` has {} letters, and Postgres takes {LONGEST} at most. Give it a shorter name", f.len())
+                }),
+            );
+            let there = alike(there);
             blocked.extend(alike(&has).into_iter().filter(|two| !there.contains(two)).map(|(a, b)| {
                 format!(
                     "table {name}: its fields `{a}` and `{b}` would be one column in SQLite, which ignores the case of a name. Give one of them another name"

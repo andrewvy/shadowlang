@@ -224,6 +224,33 @@ async fn a_version_with_names_that_a_database_can_not_have_is_not_promoted() {
     }
 }
 
+/// Postgres cuts a name after 63 letters: two tables would be one, and a field would not be found.
+#[tokio::test]
+async fn a_version_with_names_that_are_too_long_for_a_database_is_not_promoted() {
+    let mut live = Live::new(&[("GET /", "home")]).await;
+    let (fits, long) = ("n".repeat(63), "n".repeat(64));
+    let with = |table: &str, field: &str| {
+        format!(
+            "type Note = {{ by: Text, {field}: Text }}\ntable {table}: Table<Int, Note>\nfn home(req: Request): Text / {{Db}} {{ \"${{Table.count({table})}}\" }}"
+        )
+    };
+    live.edit(&with(&fits, &fits)).await;
+    assert_eq!(live.blocked("live").await, [""; 0]);
+    live.edit(&with(&long, &fits)).await;
+    let why = format!("table {long}: its name in the database would have 64 letters, and Postgres takes 63 at most. Save it under a shorter name");
+    assert_eq!(live.blocked("live").await, [why]);
+    live.edit(&with("notes", &long)).await;
+    let why = format!("table notes: its field `{long}` has 64 letters, and Postgres takes 63 at most. Give it a shorter name");
+    assert_eq!(live.blocked("live").await, [why]);
+
+    // A database that has such a table goes on with it.
+    live.edit(&with(&long, &fits)).await;
+    let ns = live.envs.cb.ns_hash_of("main").await.unwrap();
+    let note = live.envs.cb.get_ns(&ns).await.unwrap()["Note"].clone();
+    say(live.envs.cb.store.clone().as_ref(), &note, json!({ "tables": { long: { "shape": note, "key": "Int" } } })).await;
+    assert_eq!(live.blocked("live").await, [""; 0]);
+}
+
 /// A server's state in the store: its rows of `notes` are in this shape.
 async fn say(store: &dyn ObjectStore, shape: &str, more: Value) {
     let mut state = json!({ "engine": "sqlite", "tables": { "notes": { "shape": shape, "key": "Int" } }, "edges": {}, "at": iso_now() });
