@@ -287,6 +287,55 @@ fn twice(): Text { greet( greet("you") ) }
 }
 
 #[tokio::test]
+async fn one_that_the_file_renamed_has_that_name_in_all_that_comes() {
+    // Until somebody has decided, the branch's own code says the older name.
+    let app = format!(
+        "{FILE}{}",
+        r#"
+type Shop = {
+  name: Text,
+  street: Text,
+}
+
+table shops: Table<Text, Shop>
+
+/// Uses [greet].
+fn all(shops: List<Shop>): List<Text> { List.map(List.map(shops, fn(s) => s.name), greet) }
+"#
+    );
+    let mut w = world().await;
+    let (morgan, ada) = (w.folder("morgan"), w.folder("ada"));
+    w.save(&morgan, "app.shd", &app).await;
+    w.envs.cb.fork("main", "louder").await.unwrap();
+    let hers = app.replace("Hello", "Good day").replace("street: Text", "street: List<Text>").replace("greet(\"you\")", "greet(\"all of you\")");
+    let new = "\nfn loud(name: Text): Text { Text.upper(greet(name)) }\n";
+    w.try_save(&ada, "app.shd", &(hers + new), Options { intent: "Greet kindly", ..to("louder") }).await.unwrap();
+    let renames = vec![("greet".into(), "salute".into()), ("Shop".into(), "Store".into())];
+    w.edit(&morgan.who, EditRequest { renames, ..Default::default() }).await;
+    let (text, ..) = w.pull(&morgan, "app.shd", &app).await;
+    let mine = text.replace("Hello", "Hi").replace("street: Text", "street: Option<Text>");
+    w.try_save(&morgan, "app.shd", &mine, Options { intent: "Shorter greeting", ..to("main") }).await.unwrap();
+    let mut m = Merged { w, morgan, came: vec![] };
+    m.merge("louder").await;
+    assert_eq!(m.held().await, ["Shop", "greet"]);
+    assert!(m.w.has("all", "greet)").await && m.w.has("loud", "greet(").await);
+
+    let (text, marked) = m.pull(&mine).await;
+    assert_eq!(marked, ["salute, line 4: 1 of main, louder", "Store, line 20: 1 of main, louder"]);
+    let street = [("Hi", "Option<Text>"), ("Hello", "Text"), ("Good day", "List<Text>")];
+    let street = street.iter().fold(SPOT.to_string(), |spot, (says, is)| spot.replace(&format!("let says = \"{says}\";"), &format!("street: {is}")));
+    let expected = mine.replace("  let says = \"Hi\";\n", SPOT).replace("  street: Option<Text>\n", &street).replace("\"you\"", "\"all of you\"");
+    assert_eq!(text, expected + "\nfn loud(name: Text): Text {\n  Text.upper(salute(name))\n}\n");
+
+    let done = m.save(&taking(&text, 0)).await.unwrap();
+    assert!(done.edit.held.is_empty() && m.held().await.is_empty());
+    assert!(m.w.source("greet").await.is_none() && m.w.source("Shop").await.is_none());
+    assert!(m.w.has("all", "List<Store>").await && m.w.has("all", "salute)").await && m.w.has("shops", "Store>").await);
+    assert_eq!(m.last().await, "Resolve the conflicts in salute and Store");
+    assert!(m.save(&taking(&text, 0)).await.unwrap().edit.noop);
+}
+
+#[tokio::test]
 async fn one_that_a_side_deleted_is_there_or_not() {
     let alone = FILE.split("\nfn home").next().unwrap();
     let louder = |text: &str| text.replace("Hello", "Good day");

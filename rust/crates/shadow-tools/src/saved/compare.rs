@@ -69,6 +69,16 @@ impl Side {
                     && doc(self) == doc(other)
                     && self.map.public.contains(&p.name) == other.map.public.contains(&p.name))
     }
+
+    /// Whether code that uses the same things reads the same in another version: none of them is
+    /// called something else there, also where another one has its name by now.
+    fn reads_as(&self, other: &Side) -> bool {
+        if !self.ns.keys().all(|n| other.ns.contains_key(n)) {
+            return false;
+        }
+        let changed: HashSet<&String> = self.ns.iter().filter(|(n, h)| other.ns.get(*n) != Some(*h)).map(|(_, h)| h).collect();
+        changed.is_empty() || !other.ns.values().any(|h| changed.contains(h))
+    }
 }
 
 fn code_at(cb: &Codebase, naming: &Naming<'_>, name: &str, hash: &str, imports: &[Import], public: bool) -> String {
@@ -138,6 +148,8 @@ pub(super) struct Beside<'a> {
     /// The parts that the branch has two versions of, and uses another one than the file has. Each
     /// with the version that the file has it from. Known once there are verdicts.
     pub(super) undecided: Vec<(usize, At)>,
+    /// What goes by another name as soon as somebody has decided on it, which the file says then.
+    pub(super) read_as: Vec<(String, String)>,
     /// Versions in notes that the store has no more.
     lost: HashSet<At>,
 }
@@ -166,8 +178,8 @@ pub(super) fn beside<'a>(envs: &'a mut Environments, notes: &'a Notes, file: Fil
     let elsewhere = if base.is_some() { vec![] } else { note.branches.into_values().rev().take(ELSEWHERE).collect() };
     // Docs have no versions of their own.
     let base = base.map(|ns| At { ns: ns.into(), docs: now.docs.clone() });
-    let (others, sides, stayed, undecided, lost) = (vec![], HashMap::new(), vec![], vec![], HashSet::new());
-    Some(Beside { envs, notes, file, branch, now, parts, imports, base, saved, elsewhere, others, sides, stayed, undecided, lost })
+    let (others, sides, stayed, undecided, read_as, lost) = (vec![], HashMap::new(), vec![], vec![], vec![], HashSet::new());
+    Some(Beside { envs, notes, file, branch, now, parts, imports, base, saved, elsewhere, others, sides, stayed, undecided, read_as, lost })
 }
 
 impl Beside<'_> {
@@ -248,7 +260,7 @@ impl Beside<'_> {
         let names: Vec<String> = self.parts.iter().filter(|p| p.is_code()).map(|p| p.name.clone()).collect();
         cb.load_to_read(hash, &ns, &names).await?;
         let map = if at.docs.is_empty() { DocMap { v: 1, ..Default::default() } } else { cb.get_doc_map(&at.docs).await? };
-        let side = Arc::new(Side { ns, map });
+        let side = Arc::new(Side { ns: ns.reading(&self.read_as), map });
         self.sides.insert(at.clone(), side.clone());
         Ok(side)
     }
@@ -352,8 +364,7 @@ impl Beside<'_> {
             }
             for (at, mut parts) in then {
                 let side = self.side(&at).await?;
-                // Code may use something by its new name.
-                if side.ns.keys().all(|n| today.ns.contains_key(n)) {
+                if side.reads_as(&today) {
                     parts.retain(|(i, _)| self.own(&self.parts[*i]).is_some() || !side.has_the_same(&today, &self.parts[*i]));
                 }
                 let differ: Vec<usize> = parts.iter().map(|(i, _)| *i).collect();
@@ -471,7 +482,7 @@ impl Beside<'_> {
             }
             let at = At { ns: ns.clone(), docs: self.now.docs.clone() };
             let side = self.side(&at).await?;
-            if until.is_none() && !behind && side.ns.keys().all(|n| today.ns.contains_key(n)) {
+            if until.is_none() && !behind && side.reads_as(&today) {
                 continue;
             }
             let p = &self.parts[i];

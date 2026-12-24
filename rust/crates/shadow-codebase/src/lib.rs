@@ -83,11 +83,19 @@ pub struct NsMap {
     /// Where a library's docs are read against its namespace ([`docs::docs_ns`]): the alias
     /// its own names are there under as well.
     alias: Option<String>,
+    /// What some of its names are read as ([`NsMap::reading`]).
+    read_as: Vec<(String, String)>,
 }
 
 impl NsMap {
     pub fn new() -> NsMap {
         NsMap::default()
+    }
+
+    /// The namespace as it is, only that its code is read with another name for each of these, the
+    /// second one: so it goes on once somebody has decided on a conflict of theirs.
+    pub fn reading(self, read_as: &[(String, String)]) -> NsMap {
+        NsMap { read_as: read_as.to_vec(), ..self }
     }
 
     /// What its code calls the hashes it refers to, where the names leave that open. Nearly
@@ -108,7 +116,7 @@ impl NsMap {
 
     /// A digest of all that it says, and the order it says it in.
     pub fn digest(&self) -> String {
-        let all = serde_json::to_vec(&(&*self.names, &self.friends, &self.written, &self.alias));
+        let all = serde_json::to_vec(&(&*self.names, &self.friends, &self.written, &self.alias, &self.read_as));
         shadow_core::hash::digest_bytes(&all.expect("text always writes"))
     }
 
@@ -122,9 +130,12 @@ impl NsMap {
         self.names.iter().filter(|(_, h)| *h == hash).map(|(n, _)| n).collect()
     }
 
-    /// The name `name` is shown by: under the library's alias where this is what its docs are
-    /// read against, else itself.
+    /// The name `name` is shown by: the one that it is read as, or under the library's alias where
+    /// this is what its docs are read against, else itself.
     pub(crate) fn shown<'a>(&'a self, name: &'a str) -> &'a str {
+        if let Some((_, to)) = self.read_as.iter().find(|(was, _)| was == name) {
+            return to;
+        }
         let under = self.alias.as_ref().and_then(|a| self.names.get_key_value(&format!("{a}.{name}")));
         under.map_or(name, |(n, _)| n)
     }
@@ -376,7 +387,7 @@ fn read_ns(h: &str, body: &str) -> CbResult<NsMap> {
     if let Some(part) = s.newer.keys().next() {
         return Err(newer(format!("namespace {} keeps `{part}`, which", short_hash(h))));
     }
-    Ok(NsMap { names: s.names.into(), friends: s.friends, written: s.written, alias: None })
+    Ok(NsMap { names: s.names.into(), friends: s.friends, written: s.written, ..NsMap::default() })
 }
 
 /// Below this many definitions, checking on other threads costs more than it saves.
@@ -830,7 +841,7 @@ impl Codebase {
         let s = StoredNs { v: 1, names, friends, written, newer: IndexMap::new() };
         let h = shadow_core::hash::try_hash_with(v, &s.hashed()).expect("names always hash");
         let body = serde_json::to_string(&s).unwrap();
-        self.namespaces.put(&h, NsMap { names: s.names.into(), friends: s.friends, written: s.written, alias: None }, 2 * body.len());
+        self.namespaces.put(&h, NsMap { names: s.names.into(), friends: s.friends, written: s.written, ..NsMap::default() }, 2 * body.len());
         self.put_object(format!("ns/{h}"), body);
         h
     }

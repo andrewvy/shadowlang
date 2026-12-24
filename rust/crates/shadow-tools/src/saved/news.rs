@@ -90,9 +90,18 @@ async fn fresh(cb: &mut Codebase, notes: &Notes, branch: &str, was: Option<&Vers
     (new, little)
 }
 
-/// Bring what is new on the branch into these files, or into new ones.
-pub(super) async fn news(envs: &mut Environments, notes: &Notes, files: &[File<'_>], taken: &mut [&mut Taken], at: &At, o: &Pulling<'_>) -> Result<News> {
-    let v = Version::read(&mut envs.cb, at).await?;
+/// Bring what is new on the branch into these files, or into new ones. `read_as`: what its code says
+/// there for some of its names.
+pub(super) async fn news(
+    envs: &mut Environments,
+    notes: &Notes,
+    files: &[File<'_>],
+    taken: &mut [&mut Taken],
+    (at, read_as): (&At, &[(String, String)]),
+    o: &Pulling<'_>,
+) -> Result<News> {
+    let mut v = Version::read(&mut envs.cb, at).await?;
+    v.ns = v.ns.reading(read_as);
     let here: HashSet<&str> = taken.iter().flat_map(|t| t.known()).collect();
     let mut new: HashSet<String> = v.keys.iter().filter(|k| !here.contains(k.as_str())).cloned().collect();
     let on = o.from.unwrap_or(o.branch);
