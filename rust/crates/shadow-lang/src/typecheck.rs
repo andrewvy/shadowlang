@@ -119,10 +119,6 @@ pub trait TypeEnv {
     fn all_names(&self) -> Vec<String> {
         vec![]
     }
-    /// The names of the effects that are declared with `effect`.
-    fn effects(&self) -> Vec<String> {
-        vec![]
-    }
     /// What is written at `at`, if the code being checked was given as text.
     fn text(&self, _at: &Span) -> Option<String> {
         None
@@ -763,26 +759,17 @@ fn check_all(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv, look: &m
         if is_eff_param(e) || is_local_eff(e) {
             continue;
         }
+        // Of an edit this was refused as its names were looked up: here it is saved code.
         if effect_info(e).is_none() {
-            let (granted, mut known) = effect_names();
-            known.extend(env.effects());
-            let similar = suggest(e, &known).into_iter().next();
-            let eff_span = ds.as_ref().and_then(|d| d.eff);
-            let help = |s: String| {
-                let at = eff_span.and_then(|all| meant::named_in_set(&env.text(&all)?, all.start, e));
-                let message = format!("an effect with a similar name exists: {}", tick(&s));
-                at.map_or_else(|| Help::msg(message.clone()), |span| Help::fix(message.clone(), vec![Edit { span, text: s }], Applicability::Maybe))
-            };
             return Err(Box::new(ShadowError::new(
                 "type",
                 format!("unknown effect {}", tick(e)),
                 None,
                 obj(&[("def", json!(name))]),
-                DiagParts { span: eff_span, ..Default::default() }
+                DiagParts { span: ds.as_ref().and_then(|d| d.eff), ..Default::default() }
                     .id("S0402")
                     .label("not an effect")
-                    .notes(vec![format!("effects are {}", list(&ticks(&granted)))])
-                    .help(similar.map(help).into_iter().collect()),
+                    .notes(vec![format!("effects are {}", list(&ticks(&effect_names())))]),
             )));
         }
     }

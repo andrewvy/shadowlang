@@ -1235,7 +1235,7 @@ impl Parser {
         Ok(ps)
     }
 
-    fn effects_opt(&mut self) -> PResult<Vec<String>> {
+    fn effects_opt(&mut self) -> PResult<Vec<SEffect>> {
         if !self.is_sym("/") {
             return Ok(vec![]);
         }
@@ -1256,22 +1256,24 @@ impl Parser {
     }
 
     /// `{Db, Fail<Text>, e}`.
-    fn effect_set(&mut self, where_: Option<&str>) -> PResult<Vec<String>> {
+    fn effect_set(&mut self, where_: Option<&str>) -> PResult<Vec<SEffect>> {
         self.expect_sym("{", where_)?;
         let mut es = Vec::new();
         while !self.is_sym("}") {
-            let mut name = self.dotted_name("an effect name")?;
+            let start = self.p().pos;
+            let mut text = self.dotted_name("an effect name")?;
+            let name_at = Span::new(start, self.last_end());
+            let mut args = Vec::new();
             if let Some(all) = self.all_tables() {
-                name.push_str(&format!("<{all}>"));
+                text.push_str(&format!("<{all}>"));
             } else if self.is_sym("<") && self.peek(1).t == T::Text && self.is_sym_at(">", 2) {
                 // `Http<"https://api.stripe.com">`: an origin written out.
                 self.next();
                 let v = self.next().v;
-                name.push_str(&format!("<{}>", serde_json::to_string(&v).unwrap()));
+                text.push_str(&format!("<{}>", serde_json::to_string(&v).unwrap()));
                 self.next();
             } else if self.is_sym("<") {
                 self.next();
-                let mut args = Vec::new();
                 while !self.is_sym(">") {
                     let t = self.type_arg()?;
                     no_label(&t, NoLabel::Effect)?;
@@ -1282,9 +1284,9 @@ impl Parser {
                 }
                 self.expect_sym(">", None)?;
                 let a: Vec<String> = args.iter().map(s_type_text).collect();
-                name.push_str(&format!("<{}>", a.join(", ")));
+                text.push_str(&format!("<{}>", a.join(", ")));
             }
-            es.push(name);
+            es.push(SEffect { text, args, at: Span::new(start, self.last_end()), name_at });
             if !self.is_sym("}") {
                 self.expect_sym(",", Some("between effects"))?;
             }

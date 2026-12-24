@@ -101,20 +101,21 @@ pub struct Wrong<'a> {
 /// The value of a default, as its type keeps it. `x` is resolved, and has no code in it
 /// ([`code_in`]). `params` are the type's parameters, by name.
 pub fn read<'a>(x: &'a Expr, t: &Type, params: &[String], defs: TypeDefs) -> Result<J, Wrong<'a>> {
-    let j = Reading { params, defs }.value(x, t, 0)?;
+    let j = Made { params, defs }.value(x, t, 0)?;
     if j.to_string().len() > LONGEST {
         return Err(Wrong { at: x, why: format!("this is longer than {} KB", LONGEST / 1024), never: false });
     }
     Ok(j)
 }
 
-struct Reading<'d> {
-    params: &'d [String],
-    defs: TypeDefs<'d>,
+/// Types by the names that they were made with, for messages.
+pub(crate) struct Made<'d> {
+    /// The type parameters where the types are written.
+    pub params: &'d [String],
+    pub defs: TypeDefs<'d>,
 }
 
-/// Types by the names that they were made with, for messages.
-impl Names for Reading<'_> {
+impl Names for Made<'_> {
     fn term(&self, _: &str) -> Option<String> {
         None
     }
@@ -123,7 +124,7 @@ impl Names for Reading<'_> {
     }
 }
 
-impl Reading<'_> {
+impl Made<'_> {
     fn value<'a>(&self, x: &'a Expr, t: &Type, depth: usize) -> Result<J, Wrong<'a>> {
         let of = || format!("`{}`", print_type(t, self, None, self.params));
         let wrong = |at: &'a Expr, why: String| Err(Wrong { at, why, never: false });

@@ -135,22 +135,6 @@ pub(super) fn part_of_path(t: &str) -> Help {
     ))
 }
 
-/// Where `name` stands in `set`, which is an effect set as it is written, `/ {Db, Fail<Text>}`, and
-/// starts at `from`: as one of its effects, and not as a type in one of them.
-pub(super) fn named_in_set(set: &str, from: Pos, name: &str) -> Option<Span> {
-    let mut depth = 0;
-    let place = |p: Pos| Pos::new(from.line + p.line - 1, if p.line == 1 { from.col + p.col - 1 } else { p.col });
-    for t in lex(set).ok()? {
-        match t.v.as_str() {
-            "<" if t.t == T::Sym => depth += 1,
-            ">" if t.t == T::Sym => depth -= 1,
-            v if t.t == T::Ident && depth == 0 && v == name => return Some(Span::new(place(t.pos), place(t.end))),
-            _ => {}
-        }
-    }
-    None
-}
-
 /// A part of a value that isn't what is wanted there.
 pub(super) struct Part {
     pub at: Arc<NodeSpan>,

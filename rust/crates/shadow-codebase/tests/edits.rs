@@ -429,6 +429,27 @@ fn says_more(got: &Value, want: &Value) -> bool {
     want.get("error").is_some() && facts(got) == facts(want)
 }
 
+/// What is wrong with an effect in a set now stands at what it names there. The corpus has it at the
+/// whole set, or at a place counted from where the effect begins, so on the first line. And an
+/// unknown effect is said with the other unknown names, before all that is said of types.
+fn effect_has_its_place(got: &Value, want: &Value, source: &str) -> bool {
+    let errors = |v: &Value| v["error"]["errors"].as_array().cloned().unwrap_or_else(|| vec![v["error"].clone()]);
+    let in_a_set = |e: &Value| {
+        let at = |end: &str, what: &str| e["span"][end][what].as_u64().unwrap_or(1) as usize - 1;
+        let line: Vec<char> = source.lines().nth(at("start", "line")).unwrap_or("").chars().collect();
+        let (from, to) = (at("start", "col").min(line.len()), at("end", "col").min(line.len()));
+        let text = |cs: &[char]| cs.iter().collect::<String>();
+        text(&line[..from]).contains("/ {") && from < to && e["name"] == text(&line[from..to])
+    };
+    let (got, want) = (errors(got), errors(want));
+    let same = |g: &Value, w: &Value| {
+        let moved = in_a_set(g) && (g["name"] == w["name"] || g["message"] == w["message"]);
+        g["def"] == w["def"] && (moved || says_more(&json!({ "error": g }), &json!({ "error": w })))
+    };
+    let before_types = |w: &Value| w["code"] != "resolve" && got.iter().any(|g| g["id"] == "S0402");
+    got.iter().any(in_a_set) && got.iter().all(|g| want.iter().any(|w| same(g, w))) && want.iter().all(|w| before_types(w) || got.iter().any(|g| same(g, w)))
+}
+
 /// Bare `Pair` now means std's Pair where std is pinned and the branch has no Pair of its own,
 /// which came after the corpus was written. Cases where it said `Pair` was
 /// unknown (std's own sources loaded without their `type Pair`) now get past that: they must no
@@ -796,7 +817,7 @@ fn edits_match_the_corpus() {
             || constructor_was_small(&got, &source)
         {
             ok += 1;
-        } else if says_more(&got, &want) {
+        } else if says_more(&got, &want) || effect_has_its_place(&got, &want, &source) {
             told += 1;
         } else {
             bad += 1;

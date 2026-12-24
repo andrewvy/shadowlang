@@ -26,10 +26,9 @@ use shadow_lang::core::{
 use shadow_lang::fits::{Misfit, misfit, misfit_in};
 use shadow_lang::kept::{Kept, SECRET, unkept};
 use shadow_lang::lint::{Finding, LintConfig, apply_levels, lint_type};
-use shadow_lang::parser::parse_type;
 use shadow_lang::print::print_type;
 use shadow_lang::resolve::{ResolvedTable, check_constructors, impl_for, resolve_table_decl, resolve_term_decl, resolve_type_decl};
-use shadow_lang::surface::{Decl, DocTarget, Import, ParsedFile, SType};
+use shadow_lang::surface::{Decl, DocTarget, Import, ParsedFile, SEffect, SType};
 use shadow_lang::typecheck::{TResult, check_term, list, tick};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -454,9 +453,10 @@ fn type_refs(t: &SType, out: &mut IndexSet<String>) {
 }
 
 /// As `type_refs`, for `Fail<Reason>` and `Net<stripe>`.
-fn effect_refs(effects: &[String], out: &mut IndexSet<String>) {
-    for e in effects.iter().filter_map(|e| parse_type(e).ok()) {
-        type_refs(&e, out);
+fn effect_refs(effects: &[SEffect], out: &mut IndexSet<String>) {
+    for e in effects {
+        out.insert(e.name().to_string());
+        e.args.iter().for_each(|a| type_refs(a, out));
     }
 }
 
