@@ -11,8 +11,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at};
 use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+use tokio_tungstenite::tungstenite::{Error, Message};
 
 pub(crate) type Ws = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
 
@@ -78,6 +78,8 @@ pub(crate) enum Heard {
     Binary(Vec<u8>),
     /// The other side has all that was sent up to this render.
     Has(u64),
+    /// A message larger than this server takes. Nothing after it can be read.
+    TooLarge,
     /// The other side is done, as a browser is with a page that the reader leaves.
     Closed,
     /// The connection is gone, but nobody said that they are done.
@@ -86,6 +88,10 @@ pub(crate) enum Heard {
 
 pub(crate) fn close_msg(code: u16, reason: &str) -> Message {
     Message::Close(Some(CloseFrame { code: CloseCode::from(code), reason: reason.to_string().into() }))
+}
+
+pub(crate) fn too_large() -> Message {
+    close_msg(1009, "a message may have up to 16 MiB")
 }
 
 impl Line {
@@ -138,6 +144,7 @@ impl Line {
                         Some(Ok(Message::Binary(b))) => return Heard::Binary(b),
                         // Any other code is of an error, or of a proxy that starts again.
                         Some(Ok(Message::Close(c))) if c.as_ref().is_none_or(|c| matches!(c.code, CloseCode::Normal | CloseCode::Away)) => return Heard::Closed,
+                        Some(Err(Error::Capacity(_))) => return Heard::TooLarge,
                         Some(Ok(Message::Close(_)) | Err(_)) | None => return Heard::Lost,
                         // An answer has in it what the question had.
                         Some(Ok(Message::Pong(b))) => {

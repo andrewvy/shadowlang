@@ -1599,7 +1599,7 @@ fn app.router(): Router {
 }
 ```
 
-`Router.limit(r, Limits { body })` is the largest body the routes of `r` read, from 0 to 32 MiB, or to 1 TiB for a route that reads its body [as it arrives](#streaming-requests-that-arrive-in-parts). Without it the limit is 1 MiB, and 10 MiB for multipart uploads. `Router.cors(r, Cors { ... })` lets pages from the listed origins call those routes from the browser: the server answers the browser's preflight `OPTIONS` request from the policy, and adds `Access-Control-Allow-Origin` to answers for a listed origin. Any other origin gets no CORS headers, so the browser blocks it. A limit on an inner router wins over one around it, and a route takes one CORS policy. Promote refuses `credentials: true` with `origins: ["*"]` (browsers refuse it too) and two different policies on one path, since the browser's preflight asks the path. CORS opens reading to other origins, not writing: keep `Layer.sameOrigin` on cookie-authenticated routes that change things. `Router.handle` applies the same settings, so a test can send a preflight or an oversized body.
+`Router.limit(r, Limits { body })` is the largest body the routes of `r` read, from 0 to 32 MiB, or to 1 TiB for a route that reads its body [as it arrives](#streaming-requests-that-arrive-in-parts). Without it the limit is 1 MiB, and 10 MiB for multipart uploads. A live view goes by it too: its page sends that much text at once, from a form or a field, and says so when it is more. `Router.cors(r, Cors { ... })` lets pages from the listed origins call those routes from the browser: the server answers the browser's preflight `OPTIONS` request from the policy, and adds `Access-Control-Allow-Origin` to answers for a listed origin. Any other origin gets no CORS headers, so the browser blocks it. A limit on an inner router wins over one around it, and a route takes one CORS policy. Promote refuses `credentials: true` with `origins: ["*"]` (browsers refuse it too) and two different policies on one path, since the browser's preflight asks the path. CORS opens reading to other origins, not writing: keep `Layer.sameOrigin` on cookie-authenticated routes that change things. `Router.handle` applies the same settings, so a test can send a preflight or an oversized body.
 
 `Router.images(r, sites)` names the other sites whose pictures the pages of `r` show. Without it, browsers show only the app's own pictures (assets, uploads, routes) and those written into the page as `data:`. `"https://*.example.com"` stands for every site below example.com, and `["*"]` for any site at all. A router inside another one adds its sites to those of the outer one. What a page loads later (`live-src`, section 12) goes by the settings of the page it is in, and an address of your own that redirects to another site counts as that site. `shadow dev` prints a line when a browser leaves a picture out.
 
@@ -1645,7 +1645,7 @@ To choose the attributes yourself, `Response.withCookieOpts(res, name, value, op
 
 `Request.form(req, name)` reads a field from a urlencoded form, like the one above, or from a multipart form.
 
-**Uploads.** A `multipart/form-data` request may be up to 10 MiB. Each file is an `Upload` record with `field`, `filename`, `contentType`, `size` and `sha256`. `Request.file(req, "file")` finds the one in a form field, and `Request.files(req)` lists them all. `Request.fileBytes(req, upload)` is what is in it, as `Bytes`. The chat room keeps pictures: `curl -F "file=@pic.png" localhost:8080/files` answers with the address of the one you sent, such as `/files/98ea6e4f216f2fb4...`. This handler reads a text file instead:
+**Uploads.** A `multipart/form-data` request may be up to 10 MiB, with up to 1,000 fields and files. Each file is an `Upload` record with `field`, `filename`, `contentType`, `size` and `sha256`. `Request.file(req, "file")` finds the one in a form field, and `Request.files(req)` lists them all. `Request.fileBytes(req, upload)` is what is in it, as `Bytes`. The chat room keeps pictures: `curl -F "file=@pic.png" localhost:8080/files` answers with the address of the one you sent, such as `/files/98ea6e4f216f2fb4...`. This handler reads a text file instead:
 
 ```shadow
 fn imports.create(req: Request): Response {
@@ -2180,7 +2180,7 @@ Topics live with the app's data (section 16), so every server of an environment 
 
 A client that reads slowly misses nothing. At most 256 KB wait for it in the server's memory, and what comes after that is read from the topic's log once there is room. While more than that is on its way to a socket, the server takes no messages from it.
 
-**Binary messages.** `Response.socket` takes text only. `Response.binarySocket(topics, onMessage)` also takes binary messages: `onMessage` gets a `SocketMessage`, either `TextMessage(text)` or `BinaryMessage(bytes)`, and returns a list of them. `Bytes` is raw data: `Bytes.fromText` and `Bytes.toText` (UTF-8, `None` if it isn't), `Bytes.size`, `Bytes.get(b, i)`, `Bytes.slice(b, from, to)`, `Bytes.concat`, `Bytes.fromList`/`toList` (numbers 0 to 255), `Bytes.base64`/`fromBase64` and `Bytes.hex`, plus `std.Bytes` and `std.Crypto` for base64url and hashes. Tables can hold `Bytes`, and JSON shows them as base64. A message of either kind may have up to 16 MiB.
+**Binary messages.** `Response.socket` takes text only. `Response.binarySocket(topics, onMessage)` also takes binary messages: `onMessage` gets a `SocketMessage`, either `TextMessage(text)` or `BinaryMessage(bytes)`, and returns a list of them. `Bytes` is raw data: `Bytes.fromText` and `Bytes.toText` (UTF-8, `None` if it isn't), `Bytes.size`, `Bytes.get(b, i)`, `Bytes.slice(b, from, to)`, `Bytes.concat`, `Bytes.fromList`/`toList` (numbers 0 to 255), `Bytes.base64`/`fromBase64` and `Bytes.hex`, plus `std.Bytes` and `std.Crypto` for base64url and hashes. Tables can hold `Bytes`, and JSON shows them as base64. A message of either kind may have up to 16 MiB; a larger one closes the socket with the code 1009.
 
 ```shadow
 fn pipe.socket(name: Text): Response {
@@ -3350,7 +3350,7 @@ test stock.importsEachLine {
 }
 ```
 
-`Request.readForm(req, start, step)` does the same for a multipart form. Its parts are `FormField(name, value)`, and for each file `FileStart(field, filename, contentType)`, its contents as `FilePart(bytes)`s, then `FileEnd`. `Files.receive(req)` saves the files of a form for you (see Uploads).
+`Request.readForm(req, start, step)` does the same for a multipart form. Its parts are `FormField(name, value)`, and for each file `FileStart(field, filename, contentType)`, its contents as `FilePart(bytes)`s, then `FileEnd`. `Files.receive(req)` saves the files of a form for you (see Uploads). Either way the text fields of a form may have 10 MiB together, however large its files are.
 
 All three perform `Receive`. No environment has to grant it, and only a route has a body to read. A route that performs it:
 

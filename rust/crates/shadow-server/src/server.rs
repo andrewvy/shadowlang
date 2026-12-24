@@ -744,8 +744,12 @@ fn preflight(rec: &EnvRecord, method: &str, path: &str, headers: &[(String, Stri
     Some(Outcome::Plain { status: a.status, headers: hs, body: Bytes::new() })
 }
 
-/// The outcome as it is sent to a page on `origin`: with the headers that its route's settings add to and change.
+/// The outcome as it is sent to a page on `origin`: with the headers that its route's settings add to and change, and a live
+/// view with the route's limit.
 fn with_settings(mut o: Outcome, settings: &RouteSettings, origin: Option<&str>) -> Outcome {
+    if let (Outcome::Stream { spec: StreamSpec::Live(view), .. }, Some(most)) = (&mut o, settings.body) {
+        view.limit = most as usize;
+    }
     let headers = match &mut o {
         Outcome::Plain { headers, .. } | Outcome::Body { headers, .. } | Outcome::Stream { headers, .. } => headers,
         Outcome::Own(own) => &mut own.headers,
@@ -1734,7 +1738,7 @@ impl State {
         // A definition that can't be loaded fails when it is run.
         if !self.defs.fetch(&m.hash).await.is_ok_and(|d| reads_body(&d)) {
             let raw = read_body(body, headers, limit).await.ok_or_else(too_large)?;
-            return self.hold_body(raw, headers, rec).ok_or_else(|| Box::new(refused(400, "malformed multipart form", env())));
+            return self.hold_body(raw, headers, rec).map_err(|why| Box::new(refused(400, &why, env())));
         }
         let declared: f64 = header(headers, "content-length").and_then(|v| v.trim().parse().ok()).unwrap_or(0.0);
         if declared > limit as f64 {
@@ -1764,8 +1768,8 @@ impl State {
         }
     }
 
-    /// A body that was read whole, as the request holds it; None if it is a form that can't be read.
-    fn hold_body(&self, raw: Vec<u8>, headers: &[(String, String)], rec: &EnvRecord) -> Option<Sent> {
+    /// A body that was read whole, as the request holds it, or why the form in it can't be read.
+    fn hold_body(&self, raw: Vec<u8>, headers: &[(String, String)], rec: &EnvRecord) -> Result<Sent, String> {
         let ctype = header(headers, "content-type").unwrap_or_default();
         if multipart::is_form(ctype) {
             let parts = parse_multipart(&raw, ctype)?;
@@ -1775,13 +1779,13 @@ impl State {
                 held.1.push(f.sha256.clone());
                 self.uploads.hold(&f.sha256, f.bytes);
             }
-            return Some(Sent { form: Some((parts.fields, infos)), _held: Some(held), ..Sent::default() });
+            return Ok(Sent { form: Some((parts.fields, infos)), _held: Some(held), ..Sent::default() });
         }
         let text = String::from_utf8_lossy(&raw).to_string();
         let binary = std::str::from_utf8(&raw).is_err();
         let bytes = Arc::new(raw);
         // Text can't carry a binary body (a pack sent to a store): CodeStore.serve takes these bytes instead.
-        Some(Sent { text, raw: (binary && holds_code(rec)).then(|| bytes.clone()), bytes: Some(bytes), ..Sent::default() })
+        Ok(Sent { text, raw: (binary && holds_code(rec)).then(|| bytes.clone()), bytes: Some(bytes), ..Sent::default() })
     }
 
     /// Answer with a file that is kept in parts, each read as the client takes the one before.
@@ -2408,10 +2412,11 @@ async fn serve_socket(
                     if !binary { out.send(close_msg(1003, "this socket takes text messages")); break; }
                     match shadow_runtime::bytes::bytes_value(b) {
                         Ok(v) => Value::ctor("BinaryMessage", vec![v]),
-                        Err(_) => { out.send(close_msg(1009, "message too big")); break; }
+                        Err(_) => { out.send(line::too_large()); break; }
                     }
                 }
                 Heard::Has(_) => continue,
+                Heard::TooLarge => { out.send(line::too_large()); break; }
                 Heard::Closed | Heard::Lost => break,
             },
             _ = stopped(&mut stop) => { out.send(close_msg(1001, "server stopping")); break; }

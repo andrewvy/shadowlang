@@ -1086,13 +1086,15 @@ fn does(s: Live, a: App, d: Deed): Live / {Page} {
   let names = ["t", "v", "id", "n"];
   let values = [Json.from("ev"), Json.from(d.version), Json.from(d.id), Json.from(n)];
   let text = Json.encode(match d.with { Some(x) => Json.object(List.append(names, "x"), List.append(values, x)), None => Json.object(names, values) });
-  Page.keep(d.by, "sent", n);
-  if a.on { Page.tell(a.socket, text) } else { () };
-  let typed = !a.on && d.name == "input" && (match std.List.last(a.unheard) { Some(x) => isNode(x.field, d.by), None => false });
-  let before = if typed { std.List.take(a.unheard, List.length(a.unheard) - 1) } else { a.unheard };
-  let b = App { sent: n, unheard: List.append(before, Said { n, text, field: if d.name == "input" { Some(d.by) } else { None } }), ..a };
-  // After so much that nobody answered, another view is better than all of that at once.
-  setApp(s, if List.length(before) < 1000 { b } else { App { key: "", unheard: [], ..b } })
+  if !Page.fits(text) { note(a.root, "too long to be sent"); s } else {
+    Page.keep(d.by, "sent", n);
+    if a.on { Page.tell(a.socket, text) } else { () };
+    let typed = !a.on && d.name == "input" && (match std.List.last(a.unheard) { Some(x) => isNode(x.field, d.by), None => false });
+    let before = if typed { std.List.take(a.unheard, List.length(a.unheard) - 1) } else { a.unheard };
+    let b = App { sent: n, unheard: List.append(before, Said { n, text, field: if d.name == "input" { Some(d.by) } else { None } }), ..a };
+    // After so much that nobody answered, another view is better than all of that at once.
+    setApp(s, if List.length(before) < 1000 { b } else { App { key: "", unheard: [], ..b } })
+  }
 }
 
 fn valueIn(n: Node, kind: Text): Text / {Page} { if kind == "checkbox" || kind == "radio" { if Page.flag(n, "checked") { "true" } else { "false" } } else { Page.text(n, "value") } }

@@ -15,6 +15,7 @@ use crate::wire::LiveSpec;
 use serde_json::{Value as J, json};
 use shadow_runtime::eval::{Error, check_size, rt_error};
 use shadow_runtime::island::TAG;
+use shadow_runtime::router::bytes_text;
 use shadow_runtime::value::{Value, stringify, utf16_len};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -283,8 +284,6 @@ const KEEP_RENDERS: u64 = 16;
 const KEEP_BEFORE: usize = 64;
 /// The bytes of patches that are kept for a browser that comes back, or as many as the page has if that is more.
 const KEEP_PATCHES: usize = 16 * 1024;
-/// The longest text an event may carry (an input's value, a form's fields together).
-const MAX_EVENT_TEXT: usize = 32 * 1024;
 /// Sub.every waits at least this long between messages.
 pub const MIN_EVERY_MS: u64 = 1000;
 
@@ -629,13 +628,16 @@ impl LiveSession {
             "msg" => b.h.field("v").cloned().unwrap_or_default(),
             "text" => {
                 let Some(J::String(x)) = m.get("x") else { return Ok(()) };
-                if utf16_len(x) > MAX_EVENT_TEXT {
-                    return Ok(());
+                if x.len() > self.spec.limit {
+                    return self.too_long(io);
                 }
                 io.apply(b.h.field("f").unwrap_or(&Value::Unit), vec![Value::text(x)])?
             }
             _ => {
-                let Some(fields) = form_fields(m.get("x")) else { return Ok(()) };
+                let Some((fields, size)) = form_fields(m.get("x")) else { return Ok(()) };
+                if size > self.spec.limit {
+                    return self.too_long(io);
+                }
                 let r = match io.form(fields, b.h.field("d").unwrap_or(&Value::Unit))? {
                     Ok(r) => r,
                     Err(text) => {
@@ -651,23 +653,27 @@ impl LiveSession {
         }
         self.dispatch(io, msg)
     }
+
+    /// What was typed or sent does nothing, so whoever did it is told.
+    fn too_long(&self, io: &dyn LiveIo) -> Result<(), Error> {
+        let text = format!("too long to be sent: this page takes {} of text at most", bytes_text(self.spec.limit as u64));
+        io.send(json!({ "t": "error", "text": text }).to_string());
+        Ok(())
+    }
 }
 
-/// A submitted form as the browser sends it: field name to text, or to a list of texts where the
-/// form has several of that name.
-fn form_fields(x: Option<&J>) -> Option<serde_json::Map<String, J>> {
+/// A submitted form as the browser sends it, and the bytes of text in it: field name to text, or to a list of texts where
+/// the form has several of that name.
+fn form_fields(x: Option<&J>) -> Option<(serde_json::Map<String, J>, usize)> {
     let Some(J::Object(o)) = x else { return None };
     let mut size = 0;
     for (k, v) in o {
-        size += utf16_len(k);
+        size += k.len();
         for one in v.as_array().map_or(std::slice::from_ref(v), Vec::as_slice) {
-            size += utf16_len(one.as_str()?);
-        }
-        if size > MAX_EVENT_TEXT {
-            return None;
+            size += one.as_str()?.len();
         }
     }
-    Some(o.clone())
+    Some((o.clone(), size))
 }
 
 #[cfg(test)]
@@ -731,6 +737,7 @@ mod tests {
             update: Value::text("update"),
             view: Value::text("view"),
             subs: subs.map(Value::text),
+            limit: 10,
         };
         let started = |s: &mut LiveSession| match std::mem::take(&mut s.changes).pop() {
             Some(SubChange::Task { key, run, .. }) => (key, run),
@@ -793,7 +800,8 @@ mod tests {
 
     #[test]
     fn a_browser_comes_back_to_the_render_that_it_shows() {
-        let spec = LiveSpec { title: String::new(), init: Value::text("init"), update: Value::text("update"), view: Value::text("view"), subs: None };
+        let spec =
+            LiveSpec { title: String::new(), init: Value::text("init"), update: Value::text("update"), view: Value::text("view"), subs: None, limit: 10 };
         let mut s = LiveSession::new(spec, "key".into());
         let io = Pressed::default();
         let press = |s: &mut LiveSession, v: u64, n: u64| s.run(&io, Step::Receive(json!({ "t": "ev", "v": v, "id": 0, "n": n }).to_string()));

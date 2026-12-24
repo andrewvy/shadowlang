@@ -1539,9 +1539,16 @@ waits 60000
 asks sent {"t":"resync"}
 waits 60000
 
+## app: more than fits in a message
++  <p class="live-error" live-note="" role="alert">
++   too long to be sent
+
 ## app: all of it again
 waits 60000
 focus none
+-  <p class="live-error" live-note="" role="alert">
+-   too long to be sent
++  <p class="live-error" live-note="" role="alert" hidden="">
 -   <h1>
 -    title
 -   <input id="i" value="server2" live-on="input:3 keydown:4 focus:5"> = "server2"
@@ -1575,6 +1582,7 @@ focus none
 
 ## app: an error
 waits 60000
+-  <p class="live-error" live-note="" role="alert" hidden="">
 +  <p class="live-error" live-note="" role="alert">
 +   oh no
 

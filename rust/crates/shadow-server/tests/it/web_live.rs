@@ -2,6 +2,7 @@
 //! where the new functions take it, also when it was made by a helper that takes any model.
 
 use futures::{SinkExt, StreamExt};
+use serde_json::json;
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_core::log::Log;
 use shadow_deploy::Keyring;
@@ -105,5 +106,58 @@ async fn a_page_from_a_generic_helper_keeps_a_model_that_still_fits() {
     hear(&mut count, r#""v":3"#).await;
     count.send(Message::Text(r#"{"t":"ev","v":3,"id":0,"n":2}"#.into())).await.unwrap();
     hear(&mut count, "count 3").await;
+    srv.stop().await;
+}
+
+/// As much as a request may have, or what the route says. No text goes missing without a word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_text_that_is_too_long_is_refused_where_it_was_typed() {
+    const NOTES: &str = r#"
+type Note = { tags: List<Text>, text: Text }
+type Msg = Typed(Text) | Saved(Note)
+fn update(_m: Text, msg: Msg): Text {
+  match msg {
+    Typed(t) => "typed ${Text.length(t)}",
+    Saved(n) => "saved ${Text.length(n.text)} and ${List.length(n.tags)}",
+  }
+}
+fn view(m: Text): Html<Msg> { <form on:submit={Saved}><textarea name="text" on:input={Typed}></textarea>{m}</form> }
+fn notes(_req: Request): Response { Live.app("Notes", fn() => "nothing", update, view) }
+fn router(): Router {
+  Router.merge(Router.routes([Route.get("/notes", notes)]), Router.limit(Router.routes([Route.get("/short", notes)]), Limits { body: 10 }))
+}
+"#;
+    let (srv, _dir) = crate::web::serve_app(NOTES, &[("ROUTER", "router")], crate::web::local()).await;
+    let open = async |path: &str| {
+        let mut ws = tokio_tungstenite::connect_async(format!("ws://{}/{path}", srv.addr)).await.unwrap().0;
+        hear(&mut ws, "nothing").await;
+        ws
+    };
+    // The form is the first that hears something, and its field the second.
+    let (saves, types) = (0, 1);
+    let say = async |ws: &mut Ws, v: u64, id: u64, x: serde_json::Value| {
+        let event = json!({ "t": "ev", "v": v, "id": id, "n": 1, "x": x });
+        ws.send(Message::Text(event.to_string())).await.unwrap();
+    };
+    let long = |n: usize| "a".repeat(n);
+
+    let mut ws = open("notes").await;
+    let too_long = r#"{"t":"error","text":"too long to be sent: this page takes 1 MiB of text at most"}"#;
+    say(&mut ws, 1, types, json!(long(100_000))).await;
+    hear(&mut ws, "typed 100000").await;
+    say(&mut ws, 2, types, json!(long(1024 * 1024 + 1))).await;
+    hear(&mut ws, too_long).await;
+    say(&mut ws, 2, saves, json!({ "text": long(700_000), "tags": [long(300_000), "b"] })).await;
+    hear(&mut ws, "saved 700000 and 2").await;
+    say(&mut ws, 3, saves, json!({ "text": long(700_000), "tags": [long(200_000), long(200_000)] })).await;
+    hear(&mut ws, too_long).await;
+    say(&mut ws, 3, types, json!("")).await;
+    hear(&mut ws, "typed 0").await;
+
+    let mut ws = open("short").await;
+    say(&mut ws, 1, types, json!("ééééé")).await;
+    hear(&mut ws, "typed 5").await;
+    say(&mut ws, 2, types, json!("éééééé")).await;
+    hear(&mut ws, "this page takes 10 bytes of text at most").await;
     srv.stop().await;
 }
