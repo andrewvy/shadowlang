@@ -12,7 +12,9 @@
 //! and a text in markup says where it ends, which the corpus doesn't (`where_both_say_it_ends`).
 
 use serde_json::Value;
+use shadow_lang::lexer::fingerprint;
 use shadow_lang::parse_program;
+use std::collections::HashMap;
 
 fn corpus() -> Vec<Value> {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../corpus/parse.json");
@@ -272,4 +274,40 @@ fn parser_matches_the_corpus() {
         let shown: Vec<_> = failures.into_iter().take(25).collect();
         panic!("{n} of {total} cases differ:\n{}", shown.join("\n"));
     }
+}
+
+/// Without where things stand, and whether a list ends in a comma.
+fn laid_out_in_any_way(v: &Value) -> Value {
+    const LAYOUT: [&str; 8] = ["pos", "start", "end", "semi", "namePos", "effPos", "effSpan", "trailingComma"];
+    match v {
+        Value::Array(items) => items.iter().map(laid_out_in_any_way).collect(),
+        Value::Object(o) => o.iter().filter(|(k, _)| !LAYOUT.contains(&k.as_str())).map(|(k, v)| (k.clone(), laid_out_in_any_way(v))).collect(),
+        _ => v.clone(),
+    }
+}
+
+/// An approval holds a hash of it.
+#[test]
+fn a_fingerprint_is_of_one_piece_of_code() {
+    // A text that reads like the words between two others.
+    let two = fingerprint(r#"g("a", "b")"#);
+    let words = &two[two.find(":a").unwrap() + 1..two.rfind(":b").unwrap() + 2];
+    assert_ne!(fingerprint(&format!("g({words:?})")), two);
+
+    let mut code: HashMap<String, (String, Value)> = HashMap::new();
+    let mut again = 0;
+    for case in corpus() {
+        let src = case["src"].as_str().unwrap();
+        for src in [src.to_string(), src.replace('\n', "\n\n  ")] {
+            let Ok(decls) = parse_program(&src) else { continue };
+            let says = laid_out_in_any_way(&serde_json::json!(decls));
+            if let Some((other, said)) = code.get(&fingerprint(&src)) {
+                assert_eq!(first_diff("", said, &says), None, "{other}\n--- and\n{src}");
+                again += 1;
+            } else {
+                code.insert(fingerprint(&src), (src, says));
+            }
+        }
+    }
+    assert!(again > 500 && code.len() > 300, "{again} {}", code.len());
 }
