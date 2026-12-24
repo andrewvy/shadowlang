@@ -39,6 +39,7 @@ pub use edit::{EditRequest, EditResult, Edited, Hole, LibChange, PatchObj, Patch
 pub use env::{Env, EnvBase, NsNames, Pend, PendTable, Pending, PendingTables, table_type};
 pub use friends::{Friends, Opaque};
 pub use gone::{GONE_REF, Gone};
+pub use impls::LeftBehind;
 pub use index::Kind;
 pub use names::{Called, Naming, TableNames, Written, WrittenNames, grant_form, hash_in};
 pub use offer::{DocsMove, DocsOffer};

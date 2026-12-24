@@ -28,7 +28,7 @@ use shadow_lang::parser::parse_type;
 use shadow_lang::print::print_type;
 use shadow_lang::resolve::{ResolvedTable, check_constructors, impl_for, resolve_table_decl, resolve_term_decl, resolve_type_decl};
 use shadow_lang::surface::{Decl, DocTarget, Import, ParsedFile, SType};
-use shadow_lang::typecheck::{TResult, check_term, has_to_agree, list, tick};
+use shadow_lang::typecheck::{TResult, check_term, counts_later, list, tick};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -1434,7 +1434,7 @@ impl Codebase {
                 let lookups = Lookups::default();
                 for d in term_decls.iter().filter(|d| matches!(d, Decl::Impl { named: false, .. })) {
                     let ctx = self.name_ctx(&ns, &edited, &batch_types, &made_tables, uses.at(d.pos()), &lookups);
-                    if let Some(k) = impl_for(d, &ctx).filter(|(t, _)| has_to_agree(t)).and_then(|(t, head)| key_for(&t, &head)) {
+                    if let Some(k) = impl_for(d, &ctx).filter(|(t, _)| counts_later(t)).and_then(|(t, head)| key_for(&t, &head)) {
                         // It takes the place of a library's.
                         let here = own.get(&k).is_some_and(|h| ns.iter().any(|(n, x)| x == h && !self.is_pinned(&ns, n)));
                         if !here {

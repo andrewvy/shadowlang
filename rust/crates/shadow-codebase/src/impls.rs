@@ -3,10 +3,15 @@
 //! One `Order` per type. Where code needs a type's `Eq`, `Order` or `Hash`, the checker takes the
 //! type's own impl if it has one, and makes one from the type's structure if not. All code has
 //! to come to the same one: a `std.Map` that is filled in one order can't be read in another. The
-//! same goes for `Encode` and `Decode`, as one function reads the JSON that another wrote. So
-//! once a type gets an impl of its own (or loses it), the code that used the other one is checked
-//! again and follows, as the callers of anything that moves do. It makes no difference whether an
-//! edit, another branch or a library brings the impl, or the code.
+//! same goes for `Encode` and `Decode`, as one function reads the JSON that another wrote, and for
+//! what goes in and out of an app (`Form`, `Extract`, `Respond`), as a route goes by the impls that
+//! are there when it is promoted. So once a type gets an impl of its own (or loses it), the code
+//! that used the other one is checked again and follows, as the callers of anything that moves do.
+//! It makes no difference whether an edit, another branch or a library brings the impl, or the
+//! code.
+//!
+//! An impl that can't follow its type to a new version is left behind. Until it is changed or
+//! deleted, nothing goes by the type's structure in its place ([`LeftBehind`]).
 //!
 //! A type can have several of one trait all the same. An app shows a library's type in its own way,
 //! and a later release of the library brings an impl too. The one from farthest away counts
@@ -24,18 +29,22 @@ use crate::{CbResult, Codebase, NsMap, err_with, obj};
 use indexmap::map::Entry;
 use indexmap::{IndexMap, IndexSet};
 use serde_json::json;
-use shadow_core::ast::{Def, ExprKind, TermDef, Type, plain_name};
+use shadow_core::ast::{Def, Expr, ExprKind, TermDef, Type, plain_name};
 use shadow_core::error::{DiagParts, Help, Span};
-use shadow_lang::core::{by_hash, is_builtin_typedef, left_out_of, walk_derived, walk_expr, walk_type, written_type};
+use shadow_lang::core::{DerivedDict, by_hash, is_builtin_typedef, left_out_of, walk_derived, walk_expr, walk_type, written_type};
 use shadow_lang::lint::Finding;
 use shadow_lang::print::Names;
-use shadow_lang::typecheck::{check_term, has_to_agree, only_from_its_library, values_depend_on};
+use shadow_lang::typecheck::{check_term, counts_later, only_from_its_library, values_depend_on};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-/// The impls of types that all code has to agree on, by what each is for (`trait|head`).
+/// The impls of types that all code goes by, by what each is for (`trait|head`).
 pub(crate) type OwnImpls = HashMap<String, String>;
+
+/// The impls of a codebase's own that are still for an earlier version of their type or their trait:
+/// what each would be for by now (`trait|head`), and its name.
+pub struct LeftBehind(IndexMap<String, String>);
 
 /// Whose an impl is. The first of these that has one counts.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -193,13 +202,13 @@ impl Codebase {
         chosen.into_values().filter(|c| !c.over.is_empty()).map(|c| c.name.to_string()).collect()
     }
 
-    /// What `h` is an impl for, if all code has to agree on it.
+    /// What `h` is an impl for, if all code goes by it.
     fn agreed(&self, h: &str) -> Option<String> {
-        let d = self.term(h).filter(|d| d.impl_.as_ref().is_some_and(|im| has_to_agree(&im.trait_)))?;
+        let d = self.term(h).filter(|d| d.impl_.as_ref().is_some_and(|im| counts_later(&im.trait_)))?;
         impl_key(&d)
     }
 
-    /// The impls all code has to agree on among the definitions of `ns` that are loaded.
+    /// The impls all code goes by among the definitions of `ns` that are loaded.
     pub(crate) fn own_impls(&self, ns: &NsMap) -> OwnImpls {
         let impls = ns.iter().filter(|(_, h)| self.kind_of(h) == Some(Kind::Impl));
         let chosen = self.choose(ns, impls.filter_map(|(n, h)| Some((n.as_str(), self.agreed(h)?, h))));
@@ -223,6 +232,10 @@ impl Codebase {
     pub(crate) fn goes_by_structure<'a>(&'a self, trait_: &str, ty: &Type, inside: &[Arc<TermDef>], keys: impl Iterator<Item = &'a String>) -> bool {
         let has: Vec<String> = inside.iter().filter_map(|d| impl_key(d)).collect();
         let mut holders = self.holders(keys.filter(|k| k.split_once('|').is_some_and(|(t, _)| t == trait_) && !has.contains(k)));
+        if matches!(trait_, "Respond" | "Extract") {
+            // How a value is answered or taken from a request says nothing of one that holds it.
+            return matches!(ty, Type::Named { h, .. } if holders.heads.contains(h.as_str()));
+        }
         holders.closed = inside.iter().filter_map(|d| for_every_use(d)).collect();
         let mut hit = false;
         walk_type(ty, &mut |t| hit = hit || matches!(t, Type::Named { h, .. } if holders.has(h)));
@@ -330,6 +343,35 @@ impl Codebase {
         Ok(near.into_iter().filter(|(n, h)| apart(n, h)).map(|(n, _)| n.clone()).collect())
     }
 
+    /// The impls of `ns`, which is loaded, that were left behind.
+    pub fn left_behind(&self, ns: &NsMap) -> LeftBehind {
+        let refs = Refs::new(self.naming(ns), IndexMap::new(), Came::default());
+        let impls = ns.iter().filter(|(n, h)| self.kind_of(h) == Some(Kind::Impl) && !self.is_pinned(ns, n));
+        LeftBehind(impls.filter_map(|(n, h)| Some((self.outdated(ns, &refs, n, &*self.term(h)?)?, n.clone()))).collect())
+    }
+
+    /// The impl of `left` that would count for the `trait_` of a `ty`, where what is there now, the
+    /// dictionary `d` or nothing, goes by the type's structure or by a library's impl.
+    pub fn passed_over<'l>(&self, left: &'l LeftBehind, trait_: &str, ty: &Type, d: Option<&Expr>) -> Option<&'l String> {
+        let instead = |trait_: &str, ty: &Type, inside: &[Arc<TermDef>]| {
+            left.0.iter().find(|(key, _)| self.goes_by_structure(trait_, ty, inside, std::iter::once(*key))).map(|(_, n)| n)
+        };
+        let Some(d) = d else { return instead(trait_, ty, &[]) };
+        let mut found = None;
+        walk_expr(d, &mut |e| {
+            let by = match &e.k {
+                ExprKind::Derive { trait_, ty, d } => {
+                    let term = |i: &Expr| if let ExprKind::Ref { h, .. } = &i.k { self.term(h) } else { None };
+                    instead(trait_, ty, &DerivedDict::of(d).impls.iter().filter_map(term).collect::<Vec<_>>())
+                }
+                ExprKind::Ref { h, .. } => self.term(h).and_then(|d| left.0.get(&impl_key(&d)?)),
+                _ => None,
+            };
+            found = found.or(by);
+        });
+        found
+    }
+
     /// What the impl `d`, called `n`, would be for if it was for the trait and the type that have
     /// the names now of the two that it is for. None if it is.
     pub(crate) fn outdated(&self, ns: &NsMap, refs: &Refs, n: &str, d: &TermDef) -> Option<String> {
@@ -428,11 +470,15 @@ fn for_every_use(d: &TermDef) -> Option<String> {
 }
 
 /// The traits that code may go by without saying so (`left_out`).
-const LEFT_OUT: [&str; 2] = ["Encode", "Eq"];
+const LEFT_OUT: [&str; 4] = ["Encode", "Eq", "Respond", "Extract"];
+
+/// The traits by which naming a handler for a route goes: for what the handler returns, and for what
+/// it takes.
+const HANDLED: [&str; 3] = ["Encode", "Respond", "Extract"];
 
 /// The traits that this code goes by where it doesn't say of what type: `Encode` if it writes a
-/// value as JSON by the structure of its type, and `Eq` if it compares two by theirs. Naming a
-/// handler for a route may do the first, as what the handler returns may be answered so.
+/// value as JSON by the structure of its type, `Eq` if it compares two by theirs, and
+/// [`HANDLED`] if it names a handler.
 fn left_out(d: &TermDef) -> HashSet<&'static str> {
     let mut out = HashSet::new();
     walk_expr(&d.body, &mut |e| {
@@ -440,7 +486,7 @@ fn left_out(d: &TermDef) -> HashSet<&'static str> {
             out.extend(left_out_of(name));
         }
     });
-    walk_derived(&d.body, &mut |trait_, _, _| out.extend((trait_ == "Handler").then_some("Encode")));
+    walk_derived(&d.body, &mut |trait_, _, _| out.extend(HANDLED.iter().filter(|_| trait_ == "Handler")));
     out
 }
 
@@ -454,7 +500,7 @@ fn needs_built_in(d: &TermDef) -> bool {
     let mut hit = false;
     walk_expr(&d.body, &mut |e| {
         if let ExprKind::Derive { trait_, ty, .. } = &e.k
-            && has_to_agree(trait_)
+            && counts_later(trait_)
         {
             walk_type(ty, &mut |t| hit |= matches!(t, Type::Named { h, .. } if !is_builtin_typedef(h)));
         }

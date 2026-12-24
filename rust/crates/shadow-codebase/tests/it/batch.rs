@@ -220,6 +220,35 @@ fn names(t: Team): Json { Json.from(t.name) }",
     assert_eq!(todos(&r, ""), [], "{r:?}");
 }
 
+/// Nor does a route go back to JSON for a type that is answered in a way of its own.
+#[tokio::test]
+async fn a_types_own_answer_never_gives_way_to_json() {
+    let mut cb = codebase().await;
+    saved(
+        &mut cb,
+        "type User = { name: Text, key: Text }
+impl Respond<User> { fn respond(u: User): Response { Response.text(200, u.name) } }
+type Team = { users: List<User> }
+fn user(): User { User { name: \"ann\", key: \"k\" } }
+fn one(_req: Request): Result<Option<User>, HttpError> { Ok(Some(user())) }
+fn team(_req: Request): Team { Team { users: [user()] } }
+fn atOne(): Router { Router.routes([Route.get(\"/one\", one)]) }
+fn atTeam(): Router { Router.routes([Route.get(\"/team\", team)]) }
+fn all(): Router { Router.merge(atOne(), atTeam()) }",
+    )
+    .await;
+    let r = saved(&mut cb, "type User = { nick: Text, key: Text }\nfn user(): User { User { nick: \"ann\", key: \"k\" } }").await;
+    // A team was answered as JSON before, and still is.
+    assert_eq!(todos(&r, "it uses `Respond.User`, which is for another version of its type"), [("Respond.User", false), ("atOne", true)], "{r:?}");
+    let route = "fn other(): Router { Router.routes([Route.get(\"/other\", one)]) }";
+    let e = refused(&mut cb, route).await;
+    assert!(e.contains("\"S0507\"") && e.contains("`other` uses `Respond.User`, which stays on its old version"), "{e}");
+    saved(&mut cb, "fn other(): Router { Router.routes([Route.get(\"/other\", team)]) }").await;
+    let impl_ = "impl Respond<User> { fn respond(u: User): Response { Response.text(200, u.nick) } }";
+    let r = saved(&mut cb, &format!("{impl_}\n{route}\nfn atOne(): Router {{ Router.routes([Route.get(\"/one\", one)]) }}")).await;
+    assert_eq!(todos(&r, ""), [], "{r:?}");
+}
+
 #[tokio::test]
 async fn a_table_follows_its_row_type_only_to_rows_it_can_hold() {
     let mut cb = codebase().await;
