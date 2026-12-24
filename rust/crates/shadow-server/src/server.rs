@@ -817,10 +817,14 @@ impl std::fmt::Display for BrokeOff {
 
 impl std::error::Error for BrokeOff {}
 
+/// How long an answer that breaks off waits for what came before to go out. HTTP/2 drops what it
+/// still holds of an answer that ends in an error, and doesn't tell when all of it is sent.
+const LAST_WORDS: Duration = Duration::from_millis(100);
+
 /// Break off an answer, once what came before is on its way: a browser that has no status yet may
 /// send its request a second time.
 pub(crate) async fn break_off() -> BrokeOff {
-    tokio::task::yield_now().await;
+    tokio::time::sleep(LAST_WORDS).await;
     BrokeOff
 }
 
