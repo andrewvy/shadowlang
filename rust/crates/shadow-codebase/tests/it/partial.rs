@@ -144,6 +144,81 @@ async fn what_partial_edits_say_matches_whole_ones() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What is said of one name, by a codebase that loads what that takes, is what one says of it that
+/// has all of the namespace.
+#[tokio::test]
+async fn one_name_reads_alone_as_it_does_with_the_others() {
+    let dir = std::env::temp_dir().join(format!("shadow-nsindex-one-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let own = "type Shape = Circle | Square\n\
+         /// Has [Planet.moons] of them.\n\
+         pub type Planet = { name: Text, moons: Int }\n\
+         trait Describe<a> {\n  fn describe(x: a): Text\n}\n\
+         impl Describe<Planet> {\n  fn describe(p: Planet): Text { p.name }\n}\n\
+         fn leaf(n: Int): Int { n + 1 }\n\
+         /// Doubles [twice.n], a [Shape] count.\n\
+         fn twice(n: Int): Int { leaf(n) * 2 }\n\
+         fn top(): Int { twice(3) }\n\
+         fn say(p: Planet): Text { Describe.describe(p) }\n\
+         fn f(x: Int): Int { if x > 0 { g(x - 1) } else { 0 } }\n\
+         fn g(x: Int): Int { if x > 0 { f(x - 1) } else { 1 } }\n\
+         fn callsF(): Int { f(3) }\n\
+         test topIsEight { top() == 8 }\n\
+         fn points<k, r, l, o, e>(f: Field<r, l>, t: Table<l, o, {e}>): TableRule<k, r> { TableRule { plan: Json.from([[\"references\"], Field.path(f)]), tables: [Table.ref(t)] } }\n\
+         type Customer = { name: Text }\n\
+         type Invoice = { number: Text, customer: Int }\n\
+         table customers: Table<Int, Customer>\n\
+         #[points(.customer, customers)]\n\
+         table invoices: Table<Int, Invoice>\n\
+         fn invoiceCount(): Int / {Db<invoices>} { Table.count(invoices) }\n";
+    let program = [
+        own,
+        // Its caller is a to-do, and stays on the one from before.
+        "fn leaf(n: Int): Text { \"no\" }\n",
+        "type Shape = Circle | Square | Triangle\nfn g(x: Int): Int { if x > 0 { f(x - 2) } else { 1 } }\n",
+    ];
+    let chat = [include_str!("../../../../../examples/chat/chat.shd")];
+    for steps in [&program[..], &chat[..]] {
+        let side = Side::new(Some(dir.clone())).await;
+        let mut older = vec![];
+        for step in steps {
+            let (ops, ..) = side.edit(&source(step)).await.unwrap();
+            older.extend(ops.into_iter().filter_map(|op| match op {
+                PatchOp::Replace { from, .. } | PatchOp::Propagate { from, .. } => Some(from),
+                _ => None,
+            }));
+        }
+        let mut all = Codebase::new(side.store.clone());
+        let hash = all.ns_hash_of("main").await.unwrap();
+        let (ns, docs) = (all.get_ns(&hash).await.unwrap(), all.doc_map("main").await.unwrap());
+        all.load_ns(&ns).await.unwrap();
+        let names: Vec<String> = ns.keys().cloned().chain(older).chain(["nothing".to_string()]).collect();
+        let mut fewest = usize::MAX;
+        for name in &names {
+            let mut alone = side.codebase();
+            alone.load_to_read(&hash, &ns, std::slice::from_ref(name)).await.unwrap();
+            let mut said = vec![];
+            for cb in [&mut alone, &mut all] {
+                let told = [
+                    cb.view_with_docs(&ns, &docs, name).await,
+                    cb.signature(&ns, name).await,
+                    cb.deps(&ns, name).await.map(|d| d.join(" ")),
+                    cb.callers(&ns, name).await.map(|c| c.join(" ")),
+                ];
+                said.push(told.map(|r| r.map_err(|e| e.to_json().to_string())));
+            }
+            assert_eq!(said[0], said[1], "{name}");
+            fewest = fewest.min(alone.cached());
+            let mut alone = side.codebase();
+            alone.load_to_read(&hash, &ns, std::slice::from_ref(name)).await.unwrap();
+            let said = [alone.context_pack(&ns, name, 4000).await, all.context_pack(&ns, name, 4000).await].map(|r| r.map_err(|e| e.to_json().to_string()));
+            assert_eq!(said[0], said[1], "{name}");
+        }
+        assert!(fewest < all.cached(), "{fewest} of {} definitions were loaded", all.cached());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The rules of a table are code, and name other tables by the names they were made with.
 #[tokio::test]
 async fn partial_edits_of_rules_match_whole_ones() {

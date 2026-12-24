@@ -435,9 +435,9 @@ impl Codebase {
         if let Some(v) = self.known_doc(key) {
             return Ok(v.clone());
         }
-        let o = self.store.get(key).await.map_err(store_err)?;
-        let Some(o) = o else { return Err(err("missing", format!("{what} {} is not in the store", short_hash(h)))) };
-        let v = checked(&o.body, h, what)?;
+        let body = self.store.get_body(key).await.map_err(store_err)?;
+        let Some(body) = body else { return Err(err("missing", format!("{what} {} is not in the store", short_hash(h)))) };
+        let v = checked(&body, h, what)?;
         self.doc_cache.insert(key.to_string(), v.clone());
         Ok(v)
     }

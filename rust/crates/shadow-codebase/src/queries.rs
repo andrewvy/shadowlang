@@ -317,18 +317,17 @@ impl Codebase {
     }
 
     pub async fn view(&mut self, ns: &NsMap, name_or_hash: &str) -> CbResult<String> {
-        self.load_ns(ns).await?;
         let (name, hash) = self.lookup(ns, name_or_hash).await?;
-        self.preload([&hash]).await?;
+        self.load_named(ns, &name, &hash).await?;
         self.written(&self.naming(ns), &name, &hash, &[]).ok_or_else(|| err("missing", format!("definition {} is not in the store", short_hash(&hash))))
     }
 
     pub async fn signature(&mut self, ns: &NsMap, name: &str) -> CbResult<String> {
-        self.load_ns(ns).await?;
-        let h = ns.get(name).cloned().unwrap_or_default();
+        let (name, h) = self.lookup(ns, name).await?;
+        self.load_named(ns, &name, &h).await?;
         let d = self.def(&h);
         let naming = self.naming(ns);
-        let names = naming.of(self, name);
+        let names = naming.of(self, &name);
         Ok(match &*d {
             Def::Type(_) => format!("type {name}"),
             Def::Test(_) => format!("test {name}"),
@@ -430,9 +429,8 @@ impl Codebase {
 
     /// Direct dependencies of a definition, by name where possible.
     pub async fn deps(&mut self, ns: &NsMap, name: &str) -> CbResult<Vec<String>> {
-        self.load_ns(ns).await?;
         let (name, hash) = self.lookup(ns, name).await?;
-        self.preload([&hash]).await?;
+        self.load_named(ns, &name, &hash).await?;
         let mut out: Vec<String> = self.calls(&self.naming(ns), &name, &hash).into_iter().map(|(n, _)| n).collect();
         out.sort();
         out.dedup();
@@ -535,8 +533,13 @@ impl Codebase {
     /// Who refers to this definition directly. Asked for by its name, only the code that calls
     /// it that: another name may hold the same code.
     pub async fn callers(&mut self, ns: &NsMap, name: &str) -> CbResult<Vec<String>> {
-        self.load_ns(ns).await?;
         let (_, hash) = self.lookup(ns, name).await?;
+        if self.load_partial(ns, &[]).await? {
+            let users: Vec<String> = ns.values().filter(|h| self.uses(h, &hash)).cloned().collect();
+            self.load_shallow(users).await?;
+        } else {
+            self.load_ns(ns).await?;
+        }
         let mut out = self.callers_of(&self.naming(ns), ns.contains_key(name).then_some(name), &hash);
         out.sort();
         Ok(out)
@@ -545,7 +548,7 @@ impl Codebase {
     /// `name` at `hash` and everything it refers to, directly and through others, nearest first:
     /// each definition by the name the code calls it by, with its hash.
     pub async fn reach(&mut self, ns: &NsMap, name: &str, hash: &str) -> CbResult<Vec<(String, String)>> {
-        self.load_ns(ns).await?;
+        self.load_named(ns, name, hash).await?;
         let mut order = IndexSet::new();
         let mut frontier = vec![(name.to_string(), hash.to_string())];
         while !frontier.is_empty() {
@@ -609,7 +612,6 @@ impl Codebase {
     /// A definition plus its dependency closure, rendered as text, nearest dependencies
     /// first, cut off at a character budget.
     pub async fn context_pack(&mut self, ns: &NsMap, name: &str, budget: usize) -> CbResult<String> {
-        self.load_ns(ns).await?;
         let (name, hash) = self.lookup(ns, name).await?;
         let order = self.reach(ns, &name, &hash).await?;
         let naming = self.naming(ns);

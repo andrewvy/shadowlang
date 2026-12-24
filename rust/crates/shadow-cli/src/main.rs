@@ -995,6 +995,14 @@ async fn ns_of(ws: &mut Workspace, version: &str) -> R<NsMap> {
     ws.envs.cb.get_ns(&h).await
 }
 
+/// The same, for a command that reads no more of it than these names.
+async fn to_read(ws: &mut Workspace, version: &str, names: &[String]) -> R<NsMap> {
+    let (h, _) = ws.envs.version_of(version).await?;
+    let ns = ws.envs.cb.get_ns(&h).await?;
+    ws.envs.cb.load_to_read(&h, &ns, names).await?;
+    Ok(ns)
+}
+
 fn type_tag(t: &Type) -> String {
     match to_v(t).get("t").and_then(Value::as_str) {
         Some("named") | None => "value".into(),
@@ -1182,7 +1190,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             Ok(0)
         }
         "view" => {
-            let ns = ns_of(ws, &branch).await?;
+            let ns = to_read(ws, &branch, &pos[1..]).await?;
             let map = ws.envs.cb.doc_map(&branch).await?;
             let mut texts = vec![];
             for n in &pos[1..] {
@@ -1192,7 +1200,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             Ok(0)
         }
         "deps" | "callers" => {
-            let ns = ns_of(ws, &branch).await?;
+            let ns = to_read(ws, &branch, &pos[1..]).await?;
             let (r, none) = match cmd {
                 "deps" => (ws.envs.cb.deps(&ns, p(1)).await?, format!("{} uses no other definition", p(1))),
                 _ => (ws.envs.cb.callers(&ns, p(1)).await?, format!("nothing uses {}", p(1))),
@@ -1202,7 +1210,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             Ok(0)
         }
         "pack" => {
-            let ns = ns_of(ws, &branch).await?;
+            let ns = to_read(ws, &branch, &pos[1..]).await?;
             let budget = flags::number(a, "budget")?.unwrap_or(6000);
             let text = ws.envs.cb.context_pack(&ns, p(1), budget).await?;
             out(json, &text, json!({ "text": text }));

@@ -978,9 +978,9 @@ pub struct ChangeList {
 
 impl Codebase {
     async fn raw_patch(&self, id: &str) -> CbResult<Value> {
-        let o = self.store.get(&format!("patches/{id}")).await.map_err(store_err)?;
-        let Some(o) = o else { return Err(err("missing", format!("change {} is not in the store", short_hash(id)))) };
-        let v: Value = serde_json::from_str(&o.body).map_err(|e| err("integrity", format!("patch {} is unreadable: {e}", short_hash(id))))?;
+        let body = self.store.get_body(&format!("patches/{id}")).await.map_err(store_err)?;
+        let Some(body) = body else { return Err(err("missing", format!("change {} is not in the store", short_hash(id)))) };
+        let v: Value = serde_json::from_str(&body).map_err(|e| err("integrity", format!("patch {} is unreadable: {e}", short_hash(id))))?;
         // Who wrote a change decides whether a branch rule asks for approval: read it only as hashed.
         if !shadow_core::hash::hashes_to(id, &v) {
             return Err(err("integrity", format!("change {} in the store does not hash to its key; refusing to read it", short_hash(id))));
@@ -1477,6 +1477,12 @@ impl Codebase {
     /// The conflicts a branch holds.
     pub async fn held(&mut self, branch: &str) -> CbResult<Vec<Held>> {
         let Some((ptr, _)) = self.get_branch(branch).await? else { return Err(err("missing", format!("no branch named '{branch}'"))) };
+        // The newest patch has them, unless it is from before change sets.
+        if let Some(head) = &ptr.head
+            && let Some(info) = set_info(head, &self.raw_patch(head).await?)?
+        {
+            return Ok(info.held);
+        }
         Ok(self.branch_set(&ptr).await?.held)
     }
 
