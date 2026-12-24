@@ -343,6 +343,95 @@ async fn a_comment_that_was_to_divide_is_reported() {
     assert!(cb.edit("main", &EditRequest { lints: Some(allowed), ..req(src) }).await.unwrap().warnings.is_empty());
 }
 
+#[tokio::test]
+async fn a_text_that_names_a_value_where_it_was_to_hold_it_is_reported() {
+    let mut cb = codebase().await;
+    edit(&mut cb, "type User = { name: Text }\ntype Fill = { key: Text, value: Text }\nfn fill(t: Text, key: Text, v: Text): Text { t ++ key ++ v }")
+        .await
+        .unwrap();
+    // The code, where it says a name, and the code with the fixes. Without a fix it says why not.
+    let reported = [
+        // The ways that other languages have.
+        (r#"fn f(name: Text): Text { "Hi {name}" }"#, "`{name}` puts no value into this text", r#"fn f(name: Text): Text { "Hi ${name}" }"#),
+        (
+            r#"fn f(u: User, n: Int): Text { "😀é {u.name}, #{n} and %{n}, {other} {n: 1}" }"#,
+            "`{u.name}`, `#{n}` and `%{n}` put no value into this text",
+            r#"fn f(u: User, n: Int): Text { "😀é ${u.name}, ${n} and ${n}, {other} {n: 1}" }"#,
+        ),
+        (r#"fn f(n: Int): Text { "{{n}} {{ n }} { n }" }"#, "`{{n}}` and `{{ n }}` put no value into this text", r#"fn f(n: Int): Text { "${n} ${n} { n }" }"#),
+        (r#"fn f(u: User): Text { "$u.name. $5 $$u" }"#, "`$u.name` puts no value into this text", r#"fn f(u: User): Text { "${u.name}. $5 $$u" }"#),
+        (r#"fn f(n: Int, m: Int): Text { "${n} {m}" }"#, "`{m}` puts no value into this text", r#"fn f(n: Int, m: Int): Text { "${n} ${m}" }"#),
+        // A raw text.
+        (r#"fn f(n: Int): Text { """a ${n}""" }"#, "`${n}` puts no value into a raw text", r#"fn f(n: Int): Text { "a ${n}" }"#),
+        (r#"fn f(n: Int): Text { """{"a": "${n}"}""" }"#, "`${n}` puts no value into a raw text", ""),
+        // Whatever gives the name.
+        (r#"fn f(): Text { let n = 1; "n {n}" }"#, "`{n}` puts no value into this text", r#"fn f(): Text { let n = 1; "n ${n}" }"#),
+        (
+            r#"fn f(o: Option<Int>): Text { match o { Some(n) => "n {n}", None => "{n}" } }"#,
+            "`{n}` puts no value into this text",
+            r#"fn f(o: Option<Int>): Text { match o { Some(n) => "n ${n}", None => "{n}" } }"#,
+        ),
+        (
+            r#"fn f(xs: List<Int>): List<Text> { List.map(xs, fn(n) => "{n}") }"#,
+            "`{n}` puts no value into this text",
+            r#"fn f(xs: List<Int>): List<Text> { List.map(xs, fn(n) => "${n}") }"#,
+        ),
+        // Markup.
+        (r#"fn f(n: Int): Html { <p>a $n</p> }"#, "`$n` puts no value into this text", r#"fn f(n: Int): Html { <p>a {n}</p> }"#),
+        (r#"fn f(n: Int): Html { <p>{"a {n}"}</p> }"#, "`{n}` puts no value into this text", r#"fn f(n: Int): Html { <p>{"a ${n}"}</p> }"#),
+        (r#"fn f(n: Int): Html { <a href="/a/{n}">a</a> }"#, "`{n}` puts no value into this attribute", r#"fn f(n: Int): Html { <a href={"/a/${n}"}>a</a> }"#),
+        (r#"fn f(n: Int): Html { <a href='$n'>a</a> }"#, "`$n` puts no value into this attribute", r#"fn f(n: Int): Html { <a href={n}>a</a> }"#),
+        (
+            r#"fn f(n: Int): Attribute { Html.attr("title", "a {n}") }"#,
+            "`{n}` puts no value into this text",
+            r#"fn f(n: Int): Attribute { Html.attr("title", "a ${n}") }"#,
+        ),
+        // The one of the two that nothing fills in.
+        (
+            r#"fn f(n: Text, m: Int): Text { fill("{n} {m}", "{n}", n) }"#,
+            "`{m}` puts no value into this text",
+            r#"fn f(n: Text, m: Int): Text { fill("{n} ${m}", "{n}", n) }"#,
+        ),
+    ];
+    let req = |src: &str| EditRequest { source: Some(src.into()), author: "agent:a".into(), intent: "x".into(), ..Default::default() };
+    for (src, says, fixed) in reported {
+        // Nor does anything say that the name is used nowhere.
+        let r = cb.edit("main", &req(src)).await.unwrap_or_else(|e| panic!("{src}\n{}", e.to_json()));
+        let [w] = &r.warnings[..] else { panic!("{src}\n{:?}", r.warnings) };
+        assert_eq!((&w["lint"], &w["message"]), (&json!("name_in_text"), &json!(says)), "{src}");
+        let first = says[1..].split('`').next().unwrap();
+        let at = src.find(first).map(|at| 1 + src[..at].encode_utf16().count());
+        assert_eq!(w["span"]["start"]["col"].as_u64().map(|c| c as usize), at, "{src}");
+        let got = w["help"][0]["edits"].as_array().map_or(String::new(), |edits| shadow_lang::diagnostics::apply_edits(src, edits));
+        assert_eq!(got, fixed, "{src}");
+        if !got.is_empty() {
+            let r = cb.edit("main", &req(&got)).await.unwrap_or_else(|e| panic!("{got}\n{}", e.to_json()));
+            assert!(r.warnings.is_empty(), "{got}\n{:?}", r.warnings);
+        }
+    }
+    // Where a text says a name on purpose.
+    for src in [
+        r#"fn f(name: Text): List<Text> { [name] ++ Text.split("Hi {name}", "{name}") }"#,
+        r#"fn f(name: Text): Text { let t = "Hi {{name}}"; fill(t, "{{name}}", name) }"#,
+        r#"fn f(name: Text): Fill { Fill { key: "{name}", value: name } }"#,
+        r#"fn f(name: Text): Text { "\$name and \${name} are ${name}" }"#,
+        r#"fn f(id: Text): Text { """query($id: ID!) { user(id: $id) { id } }""" ++ id }"#,
+        r#"fn f(id: Text): Text { "query($id: ID!) { user(id: $id) { id } }" ++ id }"#,
+        r#"fn f(color: Text, id: Int): Text { "a{color:red} {\"id\": 1} { id } {} {0} {id" ++ color ++ "${id}" }"#,
+        r#"fn f(id: Int): Html { <form live action={"/a/${id}"} method="post" live-then="/issues/{id}"></form> }"#,
+        r#"fn f(price: Int): Html { <p>only ${price}</p> }"#,
+        r#"fn f(name: Text): Text { "{other} $other" ++ name }"#,
+    ] {
+        let r = cb.edit("main", &req(src)).await.unwrap_or_else(|e| panic!("{src}\n{}", e.to_json()));
+        assert!(r.warnings.is_empty(), "{src}\n{:?}", r.warnings);
+    }
+    // Code that is stored has no `\$` in it any more, so there a `$` says nothing.
+    edit(&mut cb, r#"fn f(name: Text): Text { "\$name {name}" }"#).await.unwrap();
+    let ns = cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap();
+    let r = cb.lint_namespace(&ns, &LintConfig::default()).await.unwrap();
+    assert_eq!(r.warnings.iter().map(|w| w["message"].as_str().unwrap()).collect::<Vec<_>>(), ["`{name}` puts no value into this text"]);
+}
+
 /// Why an edit is refused, by the first of its errors.
 async fn refused(cb: &mut Codebase, src: &str) -> serde_json::Value {
     let req = EditRequest { source: Some(src.into()), author: "agent:a".into(), intent: "x".into(), ..Default::default() };

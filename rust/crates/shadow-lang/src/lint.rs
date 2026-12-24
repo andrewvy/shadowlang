@@ -14,6 +14,7 @@ use shadow_core::error::{Applicability, DiagParts, Edit, Help, Pos, ShadowError,
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 mod endless;
+mod texts;
 pub use endless::lint_endless;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +53,7 @@ pub const LINTS: &[(&str, &str, &str)] = &[
     ("unused_effect", "suspicious", "a function declares an effect it never performs"),
     ("unused_import", "suspicious", "a `use` line imports a name the file never uses"),
     ("division_as_comment", "suspicious", "a comment after a value reads as if it was to divide: `n // 2` is `n`"),
+    ("name_in_text", "suspicious", "a text says `{name}` or `$name`, and has the name in it, not the value"),
     ("unused_value", "suspicious", "a statement computes a value without effects and throws it away"),
     ("unreachable_pattern", "suspicious", "a match arm can never be reached"),
     ("if_same_then_else", "suspicious", "both branches of an `if` are the same"),
@@ -557,6 +559,9 @@ struct Linter<'a> {
     never: HashSet<(*const Expr, usize)>,
     /// The names of an arm that look like constructors, by where its match is in memory.
     misnamed: HashMap<(*const Expr, usize), Vec<&'a Misnamed>>,
+    /// The texts that say names in scope, and the texts that such texts are filled in by.
+    named: Vec<texts::Named>,
+    keys: HashSet<String>,
     lines: Option<Lines<'a>>,
     env: &'a LintEnv<'a>,
     d: &'a TermDef,
@@ -666,6 +671,7 @@ impl Linter<'_> {
         let sp = e.span.clone();
         let whole = sp.as_ref().map(|s| s.span());
         match &e.k {
+            ExprKind::Lit { .. } => self.quoted_text(e, scope),
             ExprKind::Let { n, t, value, body, fields } => {
                 let rows = self.unordered(value);
                 if self.all_rows(rows).is_some() && uses_local(body, 0) && self.some_of(body, 0) {
@@ -863,6 +869,13 @@ impl Linter<'_> {
                         );
                     }
                 }
+                if Self::may_name(args) {
+                    let callee = op.map(str::to_string).or_else(|| self.called(f));
+                    if self.text_in_markup(callee.as_deref(), args, scope) {
+                        return;
+                    }
+                    self.keys_in(callee.as_deref(), args.iter(), scope);
+                }
                 self.walk(f, scope);
                 for a in args {
                     self.walk(a, scope);
@@ -952,12 +965,14 @@ impl Linter<'_> {
                 }
             }
             ExprKind::Record { fields, .. } => {
+                self.keys_in(None, fields.iter().map(|(_, x)| x), scope);
                 for (_, x) in fields {
                     self.walk(x, scope);
                 }
             }
             ExprKind::Field { e, .. } | ExprKind::Try { e } => self.walk(e, scope),
             ExprKind::Ctor { args, .. } => {
+                self.keys_in(None, args.iter(), scope);
                 for a in args {
                     self.walk(a, scope);
                 }
@@ -1002,7 +1017,8 @@ pub fn lint_term(name: &str, d: &TermDef, is_test: bool, env: &LintEnv) -> Vec<F
             misnamed.entry((*e, m.arm)).or_default().push(m);
         }
     }
-    let mut l = Linter { out: vec![], whole: HashSet::new(), never, misnamed, lines: env.source.map(Lines::new), env, d, is_test };
+    let (named, keys) = (vec![], HashSet::new());
+    let mut l = Linter { out: vec![], whole: HashSet::new(), never, misnamed, named, keys, lines: env.source.map(Lines::new), env, d, is_test };
     let ds = d.spans.clone();
 
     // A canonical impl is named after its trait and type (`Show.User`), not written by hand.
@@ -1076,6 +1092,7 @@ pub fn lint_term(name: &str, d: &TermDef, is_test: bool, env: &LintEnv) -> Vec<F
 
     let scope: Vec<String> = params.iter().map(|p| p.n.clone()).collect();
     l.walk(body, &scope);
+    l.report_named();
     l.out
 }
 

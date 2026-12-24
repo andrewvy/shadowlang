@@ -721,7 +721,7 @@ fn variable(e: Json, s: Scope): Local / {Fail<Text>} {
 }
 
 /// ASCII, so nothing before it in a text joins with it.
-fn separate(e: Json): Bool { match Option.andThen(Json.get(e, "v"), Json.text) { Some(t) => kind(e) == "lit" && std.Text.isOnly(t, " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz\{|}~\n"), None => false } }
+fn separate(e: Json): Bool { match Option.andThen(Json.get(e, "v"), Json.text) { Some(t) => kind(e) == "lit" && std.Text.isOnly(t, " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\n"), None => false } }
 
 /// Reading it does nothing else and can't fail, now or later.
 fn calm(e: Json, s: Scope): Bool {

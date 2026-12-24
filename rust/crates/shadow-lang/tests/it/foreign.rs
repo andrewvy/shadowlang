@@ -156,6 +156,39 @@ const VALUES: &[Habit] = &[
     ("<p>{/* why */}</p>", "`<!-- .. -->`", ""),
 ];
 
+/// What stands in quotes, with its code: S0108 is for texts, S0110 for markup.
+const TEXTS: &[(&str, Habit)] = &[
+    // Escapes that there are not. All of a kind are put right at once.
+    ("S0108", (r#""^\d+\s*\"x\"\w$""#, r"write `\\d` for a backslash and `d`", r#""^\\d+\\s*\"x\"\\w$""#)),
+    ("S0108", (r#""\v 😀 \d é \p{L}""#, r"write `\\v` for a backslash and `v`", r#""\\v 😀 \\d é \\p{L}""#)),
+    ("S0108", (r#""C:\dir""#, r"write `\\d` for a backslash and `d`", r#""C:\\dir""#)),
+    ("S0108", (r#""\é\\""#, r"write `\\é` for a backslash and `é`", r#""\\é\\""#)),
+    ("S0108", (r#""\1 \(a|b\)""#, r"write `\\1` for a backslash and `1`", r#""\\1 \\(a|b\\)""#)),
+    ("S0108", (r#""\x1b[31mred\x1B[0m""#, r"by its number as `\u{1B}`", r#""\u{1B}[31mred\u{1B}[0m""#)),
+    ("S0108", (r#""\033[1m\e[0m\0""#, r"by its number as `\u{1B}`", r#""\u{1B}[1m\u{1B}[0m\u{0}""#)),
+    ("S0108", (r#""\x4""#, r"write `\\x` for a backslash and `x`", r#""\\x4""#)),
+    ("S0108", (r#""\(user.name) has \(f(n) + 1)""#, "a value goes into a text as `${user.name}`", r#""${user.name} has ${f(n) + 1}""#)),
+    ("S0108", (r#""\{\"a\": 1\}""#, "a brace needs no backslash", r#""{\"a\": 1}""#)),
+    ("S0108", (r#""${x}\d ${f("a")} \w""#, r"write `\\d` for a backslash and `d`", r#""${x}\\d ${f("a")} \w""#)),
+    // An attribute's quoted text is taken as it stands.
+    ("S0110", (r#"<a href="/users/${id}">x</a>"#, "put the text in braces, as in `href={\"..${id}..\"}`", r#"<a href={"/users/${id}"}>x</a>"#)),
+    ("S0110", (r#"<a href="${url}">x</a>"#, "write it without the quotes: `href={url}`", "<a href={url}>x</a>")),
+    ("S0110", (r#"<p title='😀 "${a}" ${b}'>x</p>"#, "put the text in braces", r#"<p title={"😀 \"${a}\" ${b}"}>x</p>"#)),
+    ("S0110", (r#"<a href="/?a=1&amp;b=${b}">x</a>"#, "put the text in braces", r#"<a href={"/?a=1&b=${b}"}>x</a>"#)),
+    ("S0110", (r#"<p title="C:\${dir}">x</p>"#, "put the text in braces", r#"<p title={"C:\\${dir}"}>x</p>"#)),
+    ("S0110", (r#"<p title="${pad("${n}", 3)}">x</p>"#, "put the text in braces", "")),
+    ("S0110", ("<p class=\"a\n  b-${n}\">x</p>", "put the text in braces", "")),
+    // Names that attributes have in other places.
+    ("S0110", (r#"<p className="a">x</p>"#, "HTML has no attribute `className`", r#"<p class="a">x</p>"#)),
+    ("S0110", (r#"<label htmlFor="a">x</label>"#, "write `for`", r#"<label for="a">x</label>"#)),
+    ("S0110", (r#"<input defaultValue={x} />"#, "write `value`", r#"<input value={x} />"#)),
+    ("S0110", (r#"<path strokeWidth="2" />"#, "write `stroke-width`", r#"<path stroke-width="2" />"#)),
+    ("S0110", (r#"<p ariaLabel="a">x</p>"#, "write `aria-label`", r#"<p aria-label="a">x</p>"#)),
+    ("S0110", (r#"<p dataUserId="a">x</p>"#, "write `data-user-id`", r#"<p data-user-id="a">x</p>"#)),
+    ("S0111", ("<p dangerouslySetInnerHTML={x} />", "there is no raw HTML in a page", "")),
+    ("S0111", (r#"<meta httpEquiv="refresh" />"#, "http-equiv can redirect the page", "")),
+];
+
 /// Arms of `match x { .. }`.
 const ARMS: &[Habit] = &[
     ("case Some(n) => n, None => 0", "no `case`", "Some(n) => n, None => 0"),
@@ -261,15 +294,19 @@ const FILES: &[Habit] = &[
     ("@app.get(\"/\")\nfn a(): Int { 1 }", "listed in a router", ""),
 ];
 
-fn check(wrong: &mut Vec<String>, before: &str, after: &str, (written, words, fixed): Habit) {
+fn check(wrong: &mut Vec<String>, before: &str, after: &str, habit: Habit) {
+    check_as(wrong, "S0102", before, after, habit)
+}
+
+fn check_as(wrong: &mut Vec<String>, id: &str, before: &str, after: &str, (written, words, fixed): Habit) {
     let source = format!("{before}{written}{after}");
     let said = match parse_program(&source) {
         Ok(_) => return wrong.push(format!("{written}\n    is no mistake")),
         Err(e) => to_diag(&e.to_json()),
     };
-    let text = said.to_string().replace("\\\"", "\"");
+    let text = said.to_string().replace(r"\\", r"\").replace("\\\"", "\"");
     let slip = ["stands here twice", "one `.` between them", "is not a keyword"].iter().any(|x| text.contains(x));
-    if !text.contains(words) || said["id"] != if slip { "S0100" } else { "S0102" } {
+    if !text.contains(words) || said["id"] != if slip { "S0100" } else { id } {
         wrong.push(format!("{written}\n    says {text}\n    without {words}"));
     }
     let fix = said["help"].as_array().into_iter().flatten().find_map(|h| h["edits"].as_array());
@@ -392,6 +429,7 @@ fn a_character_that_code_cannot_have_is_shown_whole() {
 fn what_other_languages_have_is_explained() {
     let mut wrong = vec![];
     VALUES.iter().for_each(|h| check(&mut wrong, "fn f(): Int { ", " }", *h));
+    TEXTS.iter().for_each(|(id, h)| check_as(&mut wrong, id, "fn f(): Int { ", " }", *h));
     ARMS.iter().for_each(|h| check(&mut wrong, "fn f(): Int { match x { ", " } }", *h));
     TYPES.iter().for_each(|h| check(&mut wrong, "fn f(x: ", "): Int { 1 }", *h));
     FILES.iter().for_each(|h| check(&mut wrong, "", "", *h));
