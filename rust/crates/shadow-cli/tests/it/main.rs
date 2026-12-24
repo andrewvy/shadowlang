@@ -50,6 +50,7 @@ mod short_lists;
 mod sql;
 mod standing;
 mod std_upgrade;
+mod stores;
 mod story;
 mod surface;
 mod switch;

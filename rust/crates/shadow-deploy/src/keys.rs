@@ -6,7 +6,7 @@
 //! human. Human approvals come from a security key through `ssh-keygen -Y sign`
 //! (or a passkey on the approval page); only a key handle sits on disk.
 
-use crate::sigs::{part_namespace, pq_key_text, public_key_of};
+use crate::sigs::{parse_public, part_namespace, pq_key_text, public_key_of};
 use crate::sshsig::{SshPublicKey, ed25519_blob, parse_public_blob, parse_public_key, sign_software, verify_sshsig};
 use crate::trust::{Signature, principal_name_ok, signed_bytes};
 use crate::util::b64url;
@@ -29,6 +29,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 pub fn pub_key_path(key_id: &str) -> String {
     let id = key_id.strip_prefix("SHA256:").unwrap_or(key_id);
     format!("keys/{}.pub", id.replace('/', "_").replace('+', "-"))
+}
+
+/// Is this text the public key that its path in the store names?
+pub fn check_pub_key(path: &str, text: &str) -> std::result::Result<(), String> {
+    let key = parse_public(text).map_err(|e| format!("{path}: {e}"))?;
+    if pub_key_path(&key.key_id) == path { Ok(()) } else { Err(format!("{path}: key fingerprint does not match its name")) }
 }
 
 /// Read an ed25519 private key in PKCS#8 PEM, the form Node writes.
