@@ -207,6 +207,16 @@ async fn a_finished_request_knows_what_became_of_its_branch() {
     let ruled = crate::requests::root(&[&ada], json!({ "louder": { "when": "always", "min": 1 } }));
     assert_eq!((about(&mut live, Some(&ruled), 1).await, about(&mut live, Some(&ruled), 2).await), (None, there(1, false)));
 
+    // Both may have moved on a good deal since they parted.
+    for i in 0..12 {
+        for name in ["main", "idea"] {
+            edit(&mut live.envs.cb, name, &format!("fn {name}{i}(): Int {{ {i} }}"), "More", ADA).await;
+        }
+    }
+    assert_eq!(about(&mut live, None, 2).await, there(13, false));
+    merged(&mut live, "idea").await;
+    assert_eq!(about(&mut live, None, 2).await, there(0, true));
+
     these(&mut live, &["louder", "idea"]).await;
     let gone = about(&mut live, None, 2).await.unwrap();
     assert_eq!((gone.deleted.unwrap().by, gone.ahead, gone.merged), (ADA.into(), 0, false));

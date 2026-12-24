@@ -1233,7 +1233,8 @@ pub async fn entries(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Op
 /// Look for what only a review as a whole says, not its parts, which are asked for one by one: what is
 /// `unconfirmed` in all of the request's code, and what became of its `branch`.
 pub async fn complete(cb: &mut Codebase, trust: Option<&Trust>, v: &mut View) -> Result<()> {
-    v.branch = crate::branches::offered(cb, trust, &v.request).await?;
+    let brings = if v.request.merged.is_some() { 0 } else { v.changes.len() };
+    v.branch = crate::branches::offered(cb, trust, &v.request, brings).await?;
     if v.approval.is_some()
         && let Some((_, before, ns)) = &v.result
     {

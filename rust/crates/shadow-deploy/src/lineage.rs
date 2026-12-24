@@ -252,6 +252,20 @@ pub async fn branches_stand(cb: &Codebase, past: &mut History, line: &mut Line, 
     out
 }
 
+/// Where one branch stands beside `line`, as it is now. Hardly more is read of either than what was
+/// done since they parted.
+pub async fn branch_stands(cb: &Codebase, past: &mut History, line: &mut Line, (b, ptr): &Branch) -> Stand {
+    let mut n = 8;
+    loop {
+        line.read(cb, past, n).await;
+        let (steps, fork) = own(cb, past, line, ptr.head.as_ref(), &mut n.clone()).await;
+        if fork.is_some() || n == MAX_LINE {
+            return line.stand(b, &steps, fork);
+        }
+        n = MAX_LINE.min(4 * n);
+    }
+}
+
 /// A branch beside a line: what it has now, the patch that made that, and where it stands.
 pub struct Beside {
     pub name: String,

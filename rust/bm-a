@@ -1,5 +1,0 @@
-built in 75s
-shadow-deploy it branches:: exit 0 4s test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 157 filtered out; finished in 
-shadow-codestore it requests:: branches:: exit 0 8s test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 138 filtered out; finished in
-shadow-cli it requests:: switch:: branches:: demo:: de exit 101 84s test result: FAILED. 36 passed; 1 failed; 0 ignored; 0 measured; 107 filtered out; finishe
-finished
