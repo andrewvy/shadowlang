@@ -7,12 +7,12 @@ use crate::names::Naming;
 use crate::{CbResult, Codebase, Kind, NsMap, err, err_with, key_of, store_err};
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Map, json};
-use shadow_core::ast::{Def, ExprKind, StoredDef};
+use shadow_core::ast::{Def, Expr, ExprKind, StoredDef};
 use shadow_core::error::{DiagParts, Help};
 use shadow_core::text::counted;
 use shadow_core::{nested, short_hash};
 use shadow_lang::core::{by_hash, direct_deps, each_term, signal_type, walk_expr};
-use shadow_lang::lint::{LintConfig, LintEnv, LintReport, apply_levels, lint_recursion, lint_term, lint_type};
+use shadow_lang::lint::{LintConfig, LintEnv, LintReport, apply_levels, lint_endless, lint_term, lint_type};
 use shadow_lang::print::{Names, print_effect, print_sig, print_type};
 use shadow_lang::resolve::suggest;
 use shadow_lang::typecheck::check_term;
@@ -213,7 +213,7 @@ impl Codebase {
         let env = Env::with_base(self, ns, &pending, &tables, &base).for_saved(true);
         let naming = Naming::new(self, ns);
         names.retain(|(n, _)| !naming.is_library(n));
-        let effects_of = |f: &shadow_core::ast::Expr| -> Option<Vec<String>> {
+        let effects_of = |f: &Expr| -> Option<Vec<String>> {
             match &f.k {
                 ExprKind::Ref { h, .. } => match self.try_def(h).as_deref() {
                     Some(Def::Fn(t)) | Some(Def::Test(t)) => match &t.sig {
@@ -225,6 +225,7 @@ impl Codebase {
                 _ => None,
             }
         };
+        let mut told: HashSet<String> = HashSet::new();
         for (name, h) in names {
             let d = self.def(h);
             match &*d {
@@ -246,9 +247,14 @@ impl Codebase {
                         names: &env,
                         queries: base.queries(),
                     };
-                    let member = h.rsplit_once('.').and_then(|(_, i)| i.parse().ok());
-                    for f in lint_term(name, t, is_test, &lenv).into_iter().chain(lint_recursion(name, t, member, &lenv)) {
+                    findings.extend(lint_term(name, t, is_test, &lenv).into_iter().map(|f| (name.clone(), f)));
+                    // Definitions that call each other are stored as one.
+                    let near = |e: &Expr| matches!(&e.k, ExprKind::Ref { h: x, .. } if key_of(x) == key_of(h));
+                    if !told.contains(h)
+                        && let Some((f, through)) = lint_endless(name, &Expr::new(ExprKind::Ref { h: h.clone(), d: None }), &env, &near)
+                    {
                         findings.push((name.clone(), f));
+                        told.extend(through);
                     }
                 }
                 _ => {}

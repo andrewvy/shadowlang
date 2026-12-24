@@ -1393,6 +1393,7 @@ opaque type Token = { raw: Text, seen: Int } for Eq.Token, Order.Token, Encode.T
 type Bag<a> = { items: List<a> }
 type Later = { next: fn() -> Later }
 trait Size<a> { fn size(x: a): Int }
+trait Ready<a> { fn ready(x: a): Int / {Db} }
 "#;
     assert_eq!(edit(&mut cb, types).await, Ok(false));
     for (src, who, label) in [
@@ -1423,6 +1424,7 @@ fn down(n: Int, m: Int): Int { if n < m { down(m, n) } else { n - m } }
 fn later(n: Int): Later { Later { next: fn() => later(n) } }
 fn ready(n: Int): Int / {Db} { match Db.get("ready") { Some(_) => n, None => ready(n) } }
 fn each<a, e>(x: a, f: fn(a) -> Bool / {e}): Unit / {e} { if f(x) { () } else { each(x, f) } }
+impl Ready<Token> { fn ready(t: Token): Int / {Db} { match Db.get("ready") { Some(_) => 1, None => Ready.ready(t) } } }
 // It says that it never ends.
 fn never(): Never { never() }
 impl Eq<Token> { fn eq(x: Token, y: Token): Bool { x.raw == y.raw } }
@@ -1444,6 +1446,82 @@ impl<a: Eq> Eq<Bag<a>> { fn eq(x: Bag<a>, y: Bag<a>): Bool { x.items == y.items 
     let req = EditRequest { source: Some(src.into()), author: "agent:a".into(), intent: "x".into(), lints: Some(lints), ..Default::default() };
     cb.edit("main", &req).await.unwrap();
     assert_eq!(stored(&mut cb).await, ["endless_recursion Eq.Token", "endless_recursion f"]);
+}
+
+/// Through others it is even easier to miss: they may be older than the impl that they go by now.
+#[tokio::test]
+async fn definitions_that_only_ask_each_other_again_are_refused() {
+    let mut cb = codebase().await;
+    let older = r#"
+type User = { name: Text, phone: Text }
+fn label(u: User): Text { "user " ++ Show.show(u) }
+fn same(a: User, b: User): Bool { a.name != "" && a == b }
+fn listed(u: User): Text { ending(u, ", ") }
+fn ending(u: User, with: Text): Text { Show.show(u) ++ with }
+"#;
+    assert_eq!(edit(&mut cb, older).await, Ok(false));
+    let show = |body: &str| format!("impl Show<User> {{ fn show(u: User): Text {{ {body} }} }}");
+    for (src, who, label) in [
+        (show("label(u)"), "the `show` of `Show.User` calls itself through `label`,", "`label` calls this `show` again, so it never ends"),
+        (show("if u.phone == \"\" { u.name } else { label(u) }"), "the `show` of `Show.User` calls itself through `label`,", "`label` calls this `show` again"),
+        (
+            show("\"- \" ++ listed(u)"),
+            "the `show` of `Show.User` calls itself through `listed` and `ending`,",
+            "this leads back to this `show`, so it never ends",
+        ),
+        (
+            "impl Eq<User> { fn eq(a: User, b: User): Bool { same(a, b) } }".to_string(),
+            "the `eq` of `Eq.User` calls itself through `same`,",
+            "`same` calls this `eq` again, so it never ends",
+        ),
+        (
+            "fn ping(n: Int): Int { pong(n, 1) }\nfn pong(n: Int, more: Int): Int { if more > 2 { 0 } else { ping(n) } }".to_string(),
+            "`ping` calls itself through `pong`,",
+            "`pong` calls `ping` again, so it never ends",
+        ),
+        // One of them alone in the edit, too.
+        (
+            format!("{}\nfn label(u: User): Text {{ if u.name == \"\" {{ \"nobody\" }} else {{ Show.show(u) }} }}", show("label(u)")),
+            "the `show` of `Show.User` calls itself through `label`,",
+            "`label` calls this `show` again",
+        ),
+    ] {
+        let e = edit_err(&mut cb, &src).await;
+        let who = format!("{who} with the arguments it was given");
+        assert!(e.contains("endless_recursion") && e.contains(&who) && e.contains(label), "{src}: {e}");
+        assert_eq!(e.matches("with the arguments it was given").count(), e.matches(&who).count(), "it is told once: {e}");
+        let help =
+            if src.contains("impl") { "go by what is inside in one of them, such as a field" } else { "change an argument on the way to a case that ends" };
+        assert!(e.contains(help), "{src}: {e}");
+    }
+    let fine = r#"
+fn even(n: Int): Bool { if n == 0 { true } else { odd(n - 1) } }
+fn odd(n: Int): Bool { if n == 0 { false } else { even(n - 1) } }
+// Each asks the other only where that one has an answer.
+fn small(n: Int): Int { if n < 10 { n } else { large(n) } }
+fn large(n: Int): Int { if n < 10 { small(n) } else { n / 10 } }
+fn half(n: Int): Option<Int> { if n % 2 == 0 { Some(n / 2) } else { None } }
+fn halves(n: Int): Option<Int> { let h = half(n)?; Some(h + Option.withDefault(others(n), 0)) }
+fn others(n: Int): Option<Int> { if n % 2 == 0 { None } else { halves(n) } }
+// Code that may never run, and an answer that may be another one the next time.
+fn later(n: Int): fn() -> Int { let next = again(n); fn() => next }
+fn again(n: Int): Int { let go = fn() => later(n); n }
+fn wait(n: Int): Int / {Db} { ask(n) }
+fn ask(n: Int): Int / {Db} { match Db.get("ready") { Some(_) => n, None => wait(n) } }
+impl Show<User> { fn show(u: User): Text { short(u.name) } }
+fn short(name: Text): Text { if name == "" { label(User { name: "nobody", phone: "" }) } else { name } }
+"#;
+    assert_eq!(edit(&mut cb, fine).await, Ok(false));
+
+    // Saved all the same, `shadow lint` finds it, and once.
+    let src = "fn ping(n: Int): Int { pong(n) }\nfn pong(n: Int): Int { ping(n) + 1 }";
+    let lints = LintConfig { levels: Some([("endless_recursion".to_string(), Level::Allow)].into()), allow: None };
+    let req = EditRequest { source: Some(src.into()), author: "agent:a".into(), intent: "x".into(), lints: Some(lints), ..Default::default() };
+    cb.edit("main", &req).await.unwrap();
+    let ns = cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap();
+    let found = cb.lint_namespace(&ns, &LintConfig::default()).await.unwrap().denied;
+    let found: Vec<_> = found.iter().map(|f| (f["def"].as_str().unwrap(), f["message"].as_str().unwrap())).collect();
+    assert_eq!(found, [("ping", "`ping` calls itself through `pong`, with the arguments it was given")]);
 }
 
 /// A file full of what other languages have: each of them stops the parser, so there is one at a time.
