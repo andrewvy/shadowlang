@@ -8,8 +8,11 @@ use shadow_runtime::resources::{Driver, DriverHandler, MakeHandler, Pool, PoolSp
 use shadow_runtime::{Defs, EffectHandler, Error, Value};
 use shadow_store::MemoryStore;
 use std::collections::{HashMap, HashSet};
+use std::future::poll_fn;
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 const SRC: &str = r#"
@@ -206,7 +209,15 @@ fn a_connection_whose_call_was_dropped_is_closed() {
     let (p2, slow, query) = (p.clone(), f.ns["d.slow"].clone(), f.ns["d.query"].clone());
     let tokio = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let run = co::run(move || p2.borrow(None).unwrap().call(&slow, vec![Value::text("one")]).map(|v| v.as_str().map(str::to_string)));
-    let ended = tokio.block_on(async { tokio::time::timeout(Duration::ZERO, run).await.is_ok() });
+    // Dropped the first time it waits after it asked, however busy this machine is.
+    let ended = tokio.block_on(async {
+        let mut run = pin!(run);
+        poll_fn(|cx| match run.as_mut().poll(cx) {
+            Poll::Pending if io.log.lock().unwrap().iter().any(|l| l == "ask 1") => Poll::Ready(false),
+            waits => waits.map(|_| true),
+        })
+        .await
+    });
     assert!(!ended && log(&io) == ["open 1 to tcp://db.test:5432", "ask 1"]);
     assert_eq!((p.open_count(), p.idle_count(), p.lent_count()), (0, 0, 0));
 
