@@ -433,15 +433,15 @@ impl Codebase {
     /// still leave code on another impl than the rest: it brings an impl or takes one away, or
     /// it brings code that was checked where a type had another one than here. Or code that was left
     /// behind (see [`crate::behind`]) may fit with it.
-    pub(crate) async fn moves_impls(&mut self, ns: &NsMap, applied: &[&Move], came: &Came) -> CbResult<bool> {
-        let (mut new, mut gone): (Vec<&String>, Vec<&String>) = Default::default();
-        for m in applied {
-            match m {
-                Move::Add { hash, .. } => new.push(hash),
-                Move::Delete { hash, .. } => gone.push(hash),
-                Move::Move { .. } | Move::Rename { .. } | Move::Open { .. } | Move::Close { .. } => {}
-            }
-        }
+    ///
+    /// What came and went is what the names held `before` and hold in `ns`. A move that changes an
+    /// impl brings it too, where the branch had deleted it.
+    pub(crate) async fn moves_impls(&mut self, before: &NsMap, ns: &NsMap, applied: &[&Move], came: &Came) -> CbResult<bool> {
+        let named: IndexSet<&str> = applied.iter().flat_map(|m| m.names()).collect();
+        let held = |by: &NsMap| named.iter().filter_map(|n| by.get(*n)).cloned().collect::<IndexSet<String>>();
+        let (was, is) = (held(before), held(ns));
+        let new: Vec<&String> = is.difference(&was).collect();
+        let mut gone: Vec<&String> = was.difference(&is).collect();
         gone.extend(came.calls.values().flatten().filter(|(_, c)| c.names().iter().any(|n| !ns.contains_key(n))).map(|(h, _)| h));
         self.load_shallow(new.iter().chain(&gone)).await?;
         let is_impl = |h: &&String| self.kind_of(h) == Some(Kind::Impl);
