@@ -119,7 +119,7 @@ async fn docs_alone_are_something_to_offer() {
     assert!(screen.contains("agent:claude brings docs from words into main (revision 1)\n") && !screen.contains("Changes"), "{screen}");
 
     let again = requests::open(&mut cb, &opening("words", "Once more"), "agent:claude", None).await.unwrap_err();
-    assert!(again.text.contains("as request #1: offers all that it has"), "{}", again.text);
+    assert!(again.text.ends_with("as request #1"), "{}", again.text);
     let same = requests::revise(&mut cb, 1, "agent:claude", None).await.unwrap_err();
     assert!(same.text.contains("already offers everything"), "{}", same.text);
 

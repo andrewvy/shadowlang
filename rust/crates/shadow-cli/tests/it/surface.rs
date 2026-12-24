@@ -64,7 +64,11 @@ async fn today() -> BTreeSet<String> {
         let name = c["name"].as_str().unwrap();
         out.push(format!("shadow {name}"));
         out.extend(texts(&c["subcommands"]).iter().map(|s| format!("shadow {name} {s}")));
-        out.extend(texts(&c["flags"]).iter().map(|f| format!("shadow {name} --{f}")));
+        for l in c["lines"].as_array().unwrap() {
+            let name = l["name"].as_str().unwrap();
+            out.push(format!("shadow {name}"));
+            out.extend(texts(&l["flags"]).iter().map(|f| format!("shadow {name} --{f}")));
+        }
     }
 
     let index = shadow_lang::diagnostics::index();

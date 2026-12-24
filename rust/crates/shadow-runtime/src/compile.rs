@@ -617,7 +617,7 @@ pub fn compiled_count() -> usize {
     cache().read().unwrap().len()
 }
 
-/// The compiled code of a definition, for tests and `shadow compile --stats`.
+/// The compiled code of a definition, before anything runs it.
 /// Compiles into the shared template only; each thread makes its own copy on first use.
 pub fn compile_def(h: &str, d: &Arc<Def>) -> Option<Arc<Code>> {
     template(h, d)

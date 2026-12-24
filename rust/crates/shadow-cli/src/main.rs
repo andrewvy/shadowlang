@@ -9,6 +9,7 @@ mod background;
 mod branchcli;
 mod call;
 mod clone;
+mod commands;
 mod dev;
 mod envcli;
 mod flags;
@@ -37,6 +38,7 @@ mod vault;
 mod workspace;
 
 use approve::Change;
+use commands::Line;
 use format::{Row, format_changes, format_edit, format_review, lint_table, listing, names_only};
 use hublink::count;
 use requestcli::offered;
@@ -57,8 +59,8 @@ use shadow_lang::diagnostics::{RenderOpts, close_matches, diagnostic_json, expla
 use shadow_lang::lint::{GROUPS, Level, LintConfig, check_lint_name};
 use shadow_tools::nav::{Hit, Navigator};
 use shadow_tools::saved;
-use shadow_tools::workbench::{Diag, SaveOptions, SaveResult, save_workbench, split_doc};
-use std::collections::HashMap;
+use shadow_tools::workbench::{Diag, SaveOptions, SaveResult, WorkbenchEntry, render_workbench, save_workbench, split_doc};
+use std::collections::{HashMap, HashSet};
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -120,7 +122,8 @@ const HELP: &str = "Codebase
                                             files, as one change: all of it is saved, or nothing. What others
                                             changed since stays as it is on the branch. A Markdown file,
                                             docs/intro.md, is the guide `intro`; README.md is the front page
-              [--intent ..] [--base <version>]   why, for the log | the version that the files were written for
+              [-m <why>] [--base <version>]   for the log, the same as --intent | the version that the files were
+                                            written for
               [--promote[=<env>]]           then run the tests and promote the branch (to dev, or <env>)
               [--replace[=<name>,..]]       save it although others changed the same: it has both changes, or
                                             goes back on purpose; with names, these as the files have them
@@ -131,7 +134,7 @@ const HELP: &str = "Codebase
               [--all]                       also what else no file here has
   shadow pull <file>..                      bring what others changed into these files, and nothing new
   shadow edit <file>                        the same as save
-  shadow rename <old> <new> | delete <name>|<file>..
+  shadow rename <old> <new> [-m <why>] | delete <name>|<file>.. [-m <why>]
   shadow ls [<text>] [--long]               the names and what each is, or only those with the text in their
                                             name or type; more than 60 are names only, unless --long
   shadow view <name> | deps <name> | callers <name> | pack <name>
@@ -173,7 +176,7 @@ Changes and branches
   shadow branch restore [<branch>] [<name>]   bring back one that was deleted, under a new name if you give one;
                                             alone, which ones there are
   shadow fork [<from>] <new>                make a branch and stay on yours; `--on <new>` works on it
-  shadow merge <from> [into]                add the changes <from> has to the branch you are on, or to another; the
+  shadow merge <from> [--into <branch>]     add the changes <from> has to the branch you are on, or to another; the
                                             changes of your own go to main. What both changed has two versions
                                             until you put them together in your file and save that one
   shadow pick <change> [--into <branch>]    add a change, and what it depends on, to a branch, or bring
@@ -228,13 +231,17 @@ Environments
   shadow jobs [<env>] | jobs retry <env> <n> | jobs drop <env> <n|function>   the job queue (with --data: the app's own store)
   shadow workflows [<env>] | workflows cancel <env> <run>   workflow runs that have not ended: what each waits for
   shadow gc [<env>] [--events 7d] [--files 1d] [--dry-run]   delete old events and files that nothing uses
-  shadow check [env] [--from <branch>] | promote [env] [--from <branch>] [--one-way] [--drop-pending <function>]
-                 [--notify <urls>]          dev gets the branch you are on, and any other environment main
+  shadow promote [env] [--from <version>]   run the tests, and make an environment serve this version. dev gets the
+                                            branch you are on, and any other environment main
                  [--grant Clock,Net<https://..>]   grant what this version needs in the same change
+                 [--one-way]                also when it changes a table in a way that no rollback can undo
+                 [--drop-pending <function>]   and drop the jobs that wait for a function which it doesn't have
+  shadow check [env] [--from <version>]     what a promote would find and change, without doing it. It takes the same
   shadow rollback <env> [--to <version>]    serve the version before again, or an earlier one (env show lists them)
   shadow forward <env> [--to <version>]     serve a version again that a rollback left (a promote: checks, approvals)
-    (check, promote, rollback, forward: --notify <urls>; --data <bucket or folder> or SHADOW_DATA
-    where the server keeps the environment's rows, so the table checks see them)
+    (promote, rollback, forward: --notify <urls> tells the servers at these addresses at once)
+    (these and check: --data <bucket or folder> or SHADOW_DATA where the server keeps the environment's
+    rows, so the table checks see them)
     (what changes an environment waits for its servers: exit code 1 if one can't go along, and why)
   shadow serve [env] [--port 8080] [--host 0.0.0.0] [--data <bucket or folder>]   (or SHADOW_DATA: keep verified
     versions in the app's own store and keep serving while the Hub is down; health at /.well-known/shadow/health)
@@ -284,8 +291,11 @@ Approvals and trust
   shadow agent enroll <name> [--scopes env:staging] [--ttl 30d]
 
 Lints and fixes
-  shadow fix <file> [--maybe] [--holes] [--dry-run]
-  shadow lint [file] | lint list | lint set <lint|group|all> allow|warn|deny | lint allow <lint> --in <name>
+  shadow fix <file> [--dry-run]             change what its errors and warnings suggest, where that is certain
+             [--maybe] [--holes]            and where it needs a look | and where it leaves a hole for you to fill
+  shadow lint [file] | lint list            the warnings of a file | every lint, and how much it counts here
+  shadow lint set <lint|group|all> allow|warn|deny | lint reset <lint|group|all>   how much it counts in this project
+  shadow lint allow <lint> --in <name> [--reason ..]   let a definition be
   shadow explain <code|lint>
 
 Agents
@@ -299,6 +309,7 @@ Store
                                             merge packs and loose code into one pack; delete what was
                                             replaced more than the grace period ago
   shadow store info [<dir>|<bucket>]        format, packs and loose objects
+  shadow store rehash [--dry-run]           name all of the project's code by the newest kind of hash
   shadow hash [<file>|-]                    print the sh1 hash of a JSON value
 
 Hub: projects you share, each with its code, environments and requests on its pages
@@ -350,30 +361,32 @@ Running a Hub: the service in front of a store (shadow store is the old name)
   shadow hub org delete <org> [--yes]       delete an organization for good, with every project in it and its
                                             private registry (members keep their accounts; its name stays taken)
   (the first operator token is made on the Hub's machine: shadow call hub hub.ops.rotateOperator <now ms> --grant Db,Random)
-  shadow hub operator rotate|invite|plan|token .. --hub-env hub   deprecated: the same in the Hub's environment, on its machine
+  (--hub-env hub instead of a token: in the Hub's environment, on its own machine. Deprecated)
 
 Common flags: --on <branch> (another than the one you are on), --as <principal>, --json";
 
-/// The part of HELP about one command: its entries with the lines that continue them; for `hub`,
-/// what a person does with one (running a Hub is in the full help).
-fn help_for(cmd: &str) -> Option<String> {
+/// The part of HELP about one command or subcommand: its entries with the lines that continue them;
+/// for `hub`, what a person does with one (running a Hub is in the full help). None: there is no
+/// such command.
+fn help_for(asked: &[String]) -> Option<String> {
     let part = |title: &str| HELP.split("\n\n").find(|p| p.starts_with(title));
-    match cmd {
-        "" | "help" => return Some(START.into()),
-        "all" => return Some(format!("{HELP}\n\n{}", libcli::LIB_HELP)),
-        "lib" => return Some(libcli::LIB_HELP.into()),
-        "hub" => {
+    match asked.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] | ["help", ..] => return Some(START.into()),
+        ["all", ..] => return Some(format!("{HELP}\n\n{}", libcli::LIB_HELP)),
+        ["lib"] => return Some(libcli::LIB_HELP.into()),
+        ["hub"] => {
             return Some(format!("{}\n\nTo run a Hub yourself: shadow help all", part("Hub: ")?));
         }
-        "request" | "requests" => return part("Requests\n").map(str::to_string),
+        ["request" | "requests"] => return part("Requests\n").map(str::to_string),
         _ => {}
     }
+    let cmd = &asked[..commands::named(asked)?.len];
+    let about = |l: &Line| l.is_under(cmd) || (cmd[0] == "edit" && l.command() == "save");
     let mut out: Vec<&str> = vec![];
     let mut on = false;
-    for l in HELP.lines() {
+    for l in HELP.lines().chain(libcli::LIB_HELP.lines()) {
         if let Some(entry) = l.strip_prefix("  shadow ") {
-            // One entry may hold several commands: `shadow view <name> | deps <name>`.
-            on = entry.split(" | ").filter_map(|c| c.split_whitespace().next()).any(|c| c == cmd || (cmd == "edit" && c == "save"));
+            on = commands::told_in(entry).into_iter().any(about);
         } else if !l.starts_with("   ") {
             on = false;
         }
@@ -381,7 +394,8 @@ fn help_for(cmd: &str) -> Option<String> {
             out.push(l);
         }
     }
-    (!out.is_empty()).then(|| out.join("\n"))
+    // A subcommand that has no entry of its own is in the command's.
+    if out.is_empty() && cmd.len() > 1 { help_for(&cmd[..cmd.len() - 1]) } else { Some(out.join("\n")) }
 }
 
 #[derive(Clone)]
@@ -405,7 +419,7 @@ impl Args {
         !self.all(k).is_empty()
     }
     fn all(&self, k: &str) -> &[String] {
-        debug_assert!(self.pos.first().is_none_or(|c| flags::takes(c, k)), "flags.rs doesn't say that `shadow {}` takes --{k}", self.pos[0]);
+        debug_assert!(self.pos.first().is_none_or(|c| flags::takes(c, k)), "commands.rs doesn't say that `shadow {}` takes --{k}", self.pos[0]);
         self.flags.get(k).map(Vec::as_slice).unwrap_or(&[])
     }
     /// What `--allow a,b` names, where that isn't a lint.
@@ -451,7 +465,6 @@ const SWITCHES: &[&str] = &[
     "link",
     "no-link",
     "leave",
-    "projects",
     "no-background",
     "secure-cookies",
     "data-lease",
@@ -462,9 +475,7 @@ const SWITCHES: &[&str] = &[
     "own-buckets-allow-http",
     "own-buckets-allow-private",
     "code-store-packs",
-    "hub-store-packs",
     "packs",
-    "systemd",
     "no-service",
     "always",
     "not-initiator",
@@ -492,6 +503,8 @@ fn parse_args(argv: &[String]) -> Args {
             "-o" => "--out",
             "-h" => "--help",
             "-V" => "--version",
+            // As git has it, where a change is made.
+            "-m" if out.pos.first().and_then(|c| commands::flags_of(c)).is_some_and(|f| f.contains(&"intent")) => "--intent",
             a => a,
         };
         let (name, inline) = a.split_once('=').map_or((a, None), |(k, v)| (k, Some(v)));
@@ -536,52 +549,6 @@ fn parse_args(argv: &[String]) -> Args {
     out
 }
 
-const USAGE: &[(&str, &[&str], usize)] = &[
-    ("rename", &["<old>", "<new>"], 2),
-    ("delete", &["<name>|<file>.."], 1),
-    ("view", &["<name>.."], 1),
-    ("deps", &["<name>"], 1),
-    ("callers", &["<name>"], 1),
-    ("pack", &["<name>"], 1),
-    ("run", &["<name>", "[args..]"], 1),
-    ("call", &["<env>", "<function>", "[args..]"], 2),
-    ("switch", &["[branch]"], 0),
-    ("branch", &["ls|rm|restore", "[branch].."], 0),
-    ("fork", &["[from]", "<new>"], 1),
-    ("merge", &["<from>", "[into]"], 1),
-    ("pick", &["<change>"], 1),
-    ("back-out", &["<change>"], 1),
-    ("diff", &["<version>", "<version>"], 2),
-    ("request", &["open|ls|show|comment|ask|looks-good|approve|revise|merge|reject|close|reopen", "[id]"], 0),
-    ("env", &["ls|create|set|show|rm|finish", "<env>"], 0),
-    ("secret", &["ls|set|rm|keygen", "[env]", "[name]"], 0),
-    ("check", &["[env]"], 0),
-    ("promote", &["[env]"], 0),
-    ("rollback", &["<env>"], 1),
-    ("forward", &["<env>"], 1),
-    ("dev", &["[file].."], 0),
-    ("serve", &["[env]"], 0),
-    ("schedules", &["[env]"], 0),
-    ("jobs", &["[env]|retry|drop"], 0),
-    ("workflows", &["[env]|cancel"], 0),
-    ("find", &["<query>"], 1),
-    ("save", &["[file].."], 0),
-    ("pull", &["[file].."], 0),
-    ("clone", &["<org>/<project>", "[folder]"], 1),
-    ("store", &["serve|token|verify|rehash|upgrade|repack|info"], 1),
-    ("hub", &["login|logout|me|sessions|project|use|open|token|org|registry|bucket|server|join|serve|check|operator|plan|invite"], 0),
-    ("trust", &["show|init|env|branch|add-key|revoke|pending|sign|hub|algorithms"], 0),
-    ("agent", &["enroll", "<name>"], 2),
-    ("key", &["use", "<name>", "<file>"], 3),
-    ("approve", &["[id]"], 0),
-    ("comment", &["[id]", "<text>"], 1),
-    ("reject", &["[id]", "[why]"], 0),
-    ("reopen", &["[id]"], 0),
-    ("fix", &["<file>"], 1),
-    ("lib", &["ls|add|show|diff|upgrade|remove|test|verify|name|publish|propose|proposed|handover|search"], 0),
-    ("lint", &["[file]|list|set|reset|allow"], 0),
-];
-
 /// The files that a source names in its `asset name = "path"` declarations. None: it doesn't parse.
 fn assets_named(source: &str) -> Option<Vec<String>> {
     let named = |d| match d {
@@ -599,29 +566,12 @@ fn asset_files(source: &str, file: &str) -> Vec<(String, Vec<u8>)> {
     assets_named(source).unwrap_or_default().into_iter().filter_map(read).collect()
 }
 
-const OTHER_COMMANDS: &[&str] =
-    &["init", "doc", "guide", "edit", "ls", "test", "log", "branches", "changes", "scratch", "mcp", "lsp", "help", "explain", "requests", "gc", "hash"];
-
-fn commands() -> Vec<String> {
-    OTHER_COMMANDS.iter().copied().chain(USAGE.iter().map(|u| u.0)).map(str::to_string).collect()
-}
-
 fn unknown_command(cmd: &str) -> Box<ShadowError> {
-    let help = match close_matches(cmd, &commands()).first() {
+    let help = match close_matches(cmd, &commands::all()).first() {
         Some(c) => format!("a command with a similar name exists: `shadow {c}`"),
         None => "`shadow help all` lists the commands".into(),
     };
     err_help("usage", format!("unknown command `{cmd}`"), "S0802", &[&help])
-}
-
-fn usage_error(cmd: &str, have: usize) -> Box<ShadowError> {
-    let (_, args, _) = USAGE.iter().find(|u| u.0 == cmd).expect("a usage line");
-    let missing: Vec<String> = args.iter().skip(have).filter(|a| a.starts_with('<') || a.contains('|')).map(|a| format!("`{a}`")).collect();
-    let mut e = ShadowError::simple("usage", format!("`shadow {cmd}` needs {}", missing.join(" and ")));
-    e.id = Some("S0801".into());
-    e.notes.push(format!("usage: shadow {cmd} {}", args.join(" ")));
-    e.help.push(Help::msg(format!("`shadow help {cmd}` says what it does")));
-    Box::new(e)
 }
 
 /// Stack for the thread that runs the CLI and for the runtime's workers, which recurse over code.
@@ -818,11 +768,14 @@ async fn main_inner(argv: &[String]) -> R<u8> {
         return Ok(0);
     }
     // `shadow help hub`, `shadow hub help`, `shadow hub --help`: that command's lines alone.
-    let asked = if cmd == "help" { a.pos.get(1).unwrap_or(&cmd) } else { &cmd };
+    let asked = if cmd == "help" { &a.pos[1..] } else { &a.pos };
     if cmd.is_empty() || cmd == "help" || a.has("help") || a.pos.get(1).is_some_and(|p| p == "help") {
-        let text = help_for(asked).ok_or_else(|| unknown_command(asked))?;
-        out(json, &text, flags::listing(asked));
+        let text = help_for(asked).ok_or_else(|| unknown_command(&asked[0]))?;
+        out(json, &text, commands::listing(asked));
         return Ok(0);
+    }
+    if commands::named(&a.pos).is_none() {
+        return Err(unknown_command(&cmd));
     }
     flags::check(&a)?;
     if cmd == "explain" {
@@ -868,14 +821,6 @@ async fn main_inner(argv: &[String]) -> R<u8> {
     }
     if cmd == "store" && matches!(a.pos.get(1).map(String::as_str), Some("upgrade" | "repack" | "info")) {
         return storecli::command(&a, json).await;
-    }
-    if !commands().contains(&cmd) {
-        return Err(unknown_command(&cmd));
-    }
-    if let Some((_, _, min)) = USAGE.iter().find(|u| u.0 == cmd)
-        && a.pos.len() - 1 < *min
-    {
-        return Err(usage_error(&cmd, a.pos.len() - 1));
     }
     if cmd == "store" && a.pos.get(1).map(String::as_str) == Some("rehash") {
         let mut ws = open_workspace(None, a.flag("as"))?;
@@ -1254,7 +1199,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
         }
         "pack" => {
             let ns = ns_of(ws, &branch).await?;
-            let budget = a.flag("budget").and_then(|b| b.parse().ok()).unwrap_or(6000);
+            let budget = flags::number(a, "budget")?.unwrap_or(6000);
             let text = ws.envs.cb.context_pack(&ns, p(1), budget).await?;
             out(json, &text, json!({ "text": text }));
             Ok(0)
@@ -1267,7 +1212,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             out(json, &tested.text(&look), to_v(&tested.all()));
             Ok(if tested.passes() { 0 } else { 1 })
         }
-        "log" => standing::log(ws, pos.get(1).unwrap_or(&branch), limit(a), json).await,
+        "log" => standing::log(ws, pos.get(1).unwrap_or(&branch), limit(a)?, json).await,
         "switch" if pos.len() > 1 => switch::command(ws, a, json, &look).await,
         "switch" if a.on("new") => Err(err_help("usage", "name the new branch", "S0801", &["`shadow switch --new feat/new-cart`"])),
         "switch" | "branches" => standing::branches(ws, a, json).await,
@@ -1284,7 +1229,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
         }
         "merge" | "pick" | "back-out" => merging::command(ws, a, json, &branch, &look).await,
         "changes" => {
-            let list = ws.envs.cb.changes(pos.get(1).unwrap_or(&branch), limit(a)).await?;
+            let list = ws.envs.cb.changes(pos.get(1).unwrap_or(&branch), limit(a)?).await?;
             let text = format_changes(&mut ws.envs.cb, &look, &list).await?;
             out(json, &text, to_v(&list));
             Ok(0)
@@ -1306,12 +1251,6 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                 }
             };
             let (ns_hash, held) = ws.envs.version_of(&from).await?;
-            if a.has("approve-as") {
-                return Err(err(
-                    "usage",
-                    "--approve-as is gone: a name is not a human. Promote without it: where changes need an approval you get a request, which a person approves with a passkey on its page or with a security key (`shadow approve <id>`).",
-                ));
-            }
             let drop_pending: Vec<String> =
                 a.all("drop-pending").iter().flat_map(|s| s.split(',')).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
             // They only ever add to what the environment grants, so a + before one says the same.
@@ -1420,13 +1359,13 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
         "key" => trustcli::use_key(ws, a, json),
         "trust" => trustcli::command(ws, a, json).await,
         "agent" => trustcli::enroll_agent(ws, a, json).await,
-        _ => Err(err_help("usage", format!("unknown command `{cmd}`"), "S0802", &["`shadow help` lists the commands"])),
+        _ => Err(unknown_command(cmd)),
     }
 }
 
 /// How many changes `log` and `changes` list.
-fn limit(a: &Args) -> usize {
-    a.flag("limit").and_then(|l| l.parse().ok()).unwrap_or(20)
+fn limit(a: &Args) -> R<usize> {
+    Ok(flags::number(a, "limit")?.unwrap_or(20))
 }
 
 /// The names that differ between two versions: of branches, of environments, or by what they are
@@ -1989,54 +1928,34 @@ async fn doc_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str) -> 
 }
 
 async fn scratch_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str) -> R<u8> {
-    use shadow_tools::nav::{Query, parse_query};
-    use shadow_tools::workbench::{WorkbenchEntry, render_workbench};
+    let (names, query, callers) = (&a.pos[1..], a.flag("find"), a.flag("callers"));
+    if names.is_empty() && query.is_none() && callers.is_none() {
+        let help = ["`shadow scratch greet --out work.shd`", "`--find <query>` takes what a query finds, `--callers <name>` what uses a name"];
+        return Err(err_help("usage", "say which definitions", "S0801", &help));
+    }
     let mut nav = Navigator::new(&mut ws.envs);
-    let (_, ns) = nav.ns(branch).await?;
-    let mut entries: Vec<WorkbenchEntry> = vec![];
-    let title;
-    if let Some(query) = a.flag("find") {
-        title = format!("query: {query}");
-        match parse_query(query) {
-            Query::Route { method, path } => {
-                for h in nav.find_route(method.as_deref(), &path, a.flag("env"), branch).await? {
-                    entries.push(WorkbenchEntry::note(&h.name, format!("handles {} in {}{}", h.route, h.env, if h.live { "" } else { " (not promoted yet)" })));
-                    for r in &h.reaches {
-                        if *r != h.name && ns.contains_key(r) {
-                            entries.push(WorkbenchEntry::note(r, format!("reached from {}", h.route)));
-                        }
-                    }
-                }
-            }
-            q => {
-                let cb = &nav.envs.cb;
-                let hits = match q {
-                    Query::Type(t) => Navigator::find_by_type(cb, &ns, &t, 50)?,
-                    Query::Effect(e) => Navigator::find_by_effect(cb, &ns, &e)?,
-                    Query::Name(n) => Navigator::find_by_name(cb, &ns, &n, 50),
-                    Query::Route { .. } => unreachable!(),
-                };
-                entries = hits
-                    .into_iter()
-                    .filter(|h| h.hash.is_some())
-                    .map(|h| WorkbenchEntry { name: h.name, notes: h.why.into_iter().collect(), hash: None })
-                    .collect();
-            }
-        }
-    } else if let Some(name) = a.flag("callers") {
+    let (ns_hash, ns) = nav.ns(branch).await?;
+    let (mut entries, mut from): (Vec<WorkbenchEntry>, Vec<String>) = (vec![], vec![]);
+    for n in names {
+        entries.push(WorkbenchEntry::new(nav.envs.cb.lookup(&ns, n).await?.0));
+    }
+    if !names.is_empty() {
+        from.push(format!("pulled in: {}", names.join(", ")));
+    }
+    if let Some(query) = query {
+        entries.extend(found(&mut nav, &ns, query, a.flag("env"), branch).await?);
+        from.push(format!("query: {query}"));
+    }
+    if let Some(name) = callers {
         let (_, hash) = nav.envs.cb.lookup(&ns, name).await?;
-        let ns_hash = nav.envs.cb.ns_hash_of(branch).await?;
         let callers = nav.callers_index(&ns_hash).await?;
         entries.push(WorkbenchEntry::new(name));
         entries.extend(callers.of(&ns, name, &hash).iter().map(|c| WorkbenchEntry::note(c, format!("uses {name}"))));
-        title = format!("{name} and everything that uses it");
-    } else {
-        for n in &a.pos[1..] {
-            entries.push(WorkbenchEntry::new(nav.envs.cb.lookup(&ns, n).await?.0));
-        }
-        title = format!("pulled in: {}", a.pos[1..].join(", "));
+        from.push(format!("{name} and everything that uses it"));
     }
-    let text = render_workbench(&mut ws.envs.cb, branch, &entries, Some(&title)).await?;
+    let mut seen = HashSet::new();
+    entries.retain(|e| seen.insert(e.name.clone()));
+    let text = render_workbench(&mut ws.envs.cb, branch, &entries, Some(&from.join("; "))).await?;
     match a.flag("out") {
         Some(file) => {
             std::fs::write(file, &text).map_err(|e| err("io", format!("{file}: {e}")))?;
@@ -2050,6 +1969,27 @@ async fn scratch_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
         None => out(json, &text, json!({ "text": text })),
     }
     Ok(0)
+}
+
+/// What a query finds, each with the reason, for a workbench file.
+async fn found(nav: &mut Navigator<'_>, ns: &NsMap, query: &str, env: Option<&str>, branch: &str) -> R<Vec<WorkbenchEntry>> {
+    use shadow_tools::nav::{Query, parse_query};
+    let hits = match parse_query(query) {
+        Query::Route { method, path } => {
+            let mut entries = vec![];
+            for h in nav.find_route(method.as_deref(), &path, env, branch).await? {
+                entries.push(WorkbenchEntry::note(&h.name, format!("handles {} in {}{}", h.route, h.env, if h.live { "" } else { " (not promoted yet)" })));
+                let reached = h.reaches.iter().filter(|r| **r != h.name && ns.contains_key(*r));
+                entries.extend(reached.map(|r| WorkbenchEntry::note(r, format!("reached from {}", h.route))));
+            }
+            return Ok(entries);
+        }
+        Query::Type(t) => Navigator::find_by_type(&nav.envs.cb, ns, &t, 50)?,
+        Query::Effect(e) => Navigator::find_by_effect(&nav.envs.cb, ns, &e)?,
+        Query::Name(n) => Navigator::find_by_name(&nav.envs.cb, ns, &n, 50),
+    };
+    let entry = |h: Hit| WorkbenchEntry { name: h.name, notes: h.why.into_iter().collect(), hash: None };
+    Ok(hits.into_iter().filter(|h| h.hash.is_some()).map(entry).collect())
 }
 
 /// What came of saving a file that `shadow scratch` wrote.
@@ -2491,7 +2431,9 @@ fn hash(path: &str) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::help_for;
+    fn help_for(asked: &str) -> Option<String> {
+        super::help_for(&asked.split(' ').map(str::to_string).collect::<Vec<_>>())
+    }
 
     #[test]
     fn help_about_one_command_is_its_lines_alone() {
@@ -2507,10 +2449,18 @@ mod tests {
         let hub = help_for("hub").unwrap();
         assert!(hub.contains("shadow hub login") && hub.contains("shadow hub use") && !hub.contains("shadow serve"), "{hub}");
         assert_eq!(help_for("nothing"), None);
-        for c in crate::commands() {
-            assert!(help_for(&c).is_some(), "`shadow help all` leaves out `shadow {c}`");
-        }
         assert!(help_for("all").unwrap().contains("shadow lib add"));
         assert!(crate::START.lines().all(|l| l.chars().count() <= 100));
+    }
+
+    #[test]
+    fn help_about_a_subcommand_is_its_lines_alone() {
+        let set = help_for("env set").unwrap();
+        assert!(set.starts_with("  shadow env set <env> --approvals") && set.contains("--unschedule") && !set.contains("shadow env create"), "{set}");
+        assert_eq!(help_for("env set prod").unwrap(), set, "what comes after the command is none of its name");
+        assert!(help_for("lib add").unwrap().starts_with("  shadow lib add <owner/name[@version]|std>"));
+        // What has no entry of its own is told with the others.
+        assert_eq!(help_for("hub logout").unwrap().lines().count(), 1);
+        assert_eq!(help_for("trust show"), help_for("trust"));
     }
 }

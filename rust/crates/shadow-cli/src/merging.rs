@@ -5,10 +5,11 @@
 use crate::flags::quoted;
 use crate::format::{format_edit, format_held};
 use crate::saving::{Source, defined_in, folder, from_here, sources};
-use crate::workspace::{R, Workspace};
+use crate::workspace::{R, Workspace, err};
 use crate::{Args, out, switch, to_v};
 use shadow_codebase::changes::authored_moves;
 use shadow_codebase::{Change, EditResult, Held, Move, NsMap, PatchOp};
+use shadow_core::text::line;
 use shadow_deploy::look::Look;
 use shadow_deploy::requests::title_of;
 use shadow_lang::typecheck::list;
@@ -76,8 +77,13 @@ impl Coming {
     async fn of(ws: &mut Workspace, a: &Args, branch: &str) -> R<Coming> {
         let named = a.pos.get(1).map_or("", String::as_str);
         let (into, from) = match a.pos[0].as_str() {
-            // Into the branch that the folder is on, unless it is that one.
-            "merge" => (a.pos.get(2).map(String::as_str).unwrap_or(if named == branch { "main" } else { branch }), named),
+            "merge" => match (a.pos.get(2).map(String::as_str), a.flag("into")) {
+                (Some(one), Some(other)) if one != other => {
+                    return Err(err("usage", format!("a merge goes into one branch, and here are two: {} and {}", line(one), line(other))));
+                }
+                // Into the branch that the folder is on, unless it is that one.
+                (one, other) => (one.or(other).unwrap_or(if named == branch { "main" } else { branch }), named),
+            },
             "pick" => (a.flag("into").unwrap_or(branch), ""),
             _ => return Ok(Coming { into: branch.into(), from: String::new(), heads: vec![], changes: vec![], ns: NsMap::new() }),
         };
@@ -123,7 +129,7 @@ async fn settle(ws: &mut Workspace, look: &Look, comes: &Coming, met: &[Held], m
     for h in met {
         match ws.envs.cb.held_library(h).await? {
             Some(what) => steps.push(what),
-            None => names.push(shadow_core::text::line(&h.name)),
+            None => names.push(line(&h.name)),
         }
     }
     let files = if into == ws.branch() || comes.from == ws.branch() { files_with(ws, &names) } else { vec![] };

@@ -5,6 +5,7 @@ pub mod changed;
 mod shown;
 
 use crate::approve::Change;
+use crate::commands;
 use crate::flags::{no_verb, quoted};
 use crate::secretcli::adopt_env_key;
 use crate::term::look;
@@ -28,8 +29,6 @@ use shadow_runtime::schedule::{self, is_schedule_key, split_key};
 use shown::Shown;
 pub use shown::secret_rows;
 
-const VERBS: &[&str] = &["ls", "show", "create", "set", "finish", "rm"];
-
 pub(crate) async fn command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
     let Some((verb, words)) = a.pos[1..].split_first() else { return standing::environments(ws, a.flag("on"), json).await };
     let env = words.first().map(|w| w.trim()).filter(|w| !w.is_empty());
@@ -43,11 +42,11 @@ pub(crate) async fn command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             Some(id) => finish(ws, a, env, id, json).await,
             None => Err(err_help("usage", "say which change it is", "S0801", &["`shadow requests` lists what waits, with the id of each"])),
         },
-        (verb, None) if VERBS.contains(&verb) || matches!(verb, "delete" | "remove") => {
+        (verb, None) if commands::has("env", verb) => {
             Err(err_help("usage", "say which environment", "S0801", &[&format!("`shadow env {verb} prod`"), "`shadow env` lists them"]))
         }
         (other, _) => {
-            let mut e = no_verb("env", other, VERBS);
+            let mut e = no_verb("env", other);
             if ws.envs.get(other).await?.is_some() {
                 e.help = vec![Help::msg(format!("`shadow env show {}` says what that is like", quoted(other)))];
             }

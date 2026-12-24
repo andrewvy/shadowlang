@@ -729,7 +729,7 @@ shadow save --intent "calmer labels"
     used by showTask, report
 ```
 
-`--intent` gives the change words of its own, for the history. Without it, `shadow` writes some.
+`--intent`, or `-m` for short, gives the change words of its own, for the history. Without it, `shadow` writes some.
 
 `~` is your change. `report` uses `showTask`, which uses `priorityLabel`, so both of them use the new one from now on, which gives them new hashes too. You didn't touch them, and you didn't have to. That holds for a file with all of them too: only what reads differently is your change. Section 14 says what happens when somebody else changes `main` in the meantime.
 
@@ -3940,7 +3940,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Help | `shadow` (the commands to start with), `shadow help <command>`, `shadow help all` |
 | Start | `shadow init` (a page to start from in `app.shd`, `AGENTS.md`, branch `main` with `std` pinned, and a `dev` environment; `--no-app`, `--no-agents` and `--no-dev` leave one out); `shadow clone <org>/<project> [folder]` for one that is on a Hub |
 | Try it as you write | `shadow dev [file.shd ..]` serves the app from your files and follows them, without saving (`--empty`, `--grant effect`, `--port N`, `--host 0.0.0.0`) |
-| Add or change code | `shadow save [--intent "why"] [--promote]` for all your files as one change, `shadow save a.shd b.shd` for some (or `shadow edit`, the same command); without a file of it, `shadow scratch name --out edit.shd`, then `shadow save edit.shd` |
+| Add or change code | `shadow save [-m "why"] [--promote]` for all your files as one change, `shadow save a.shd b.shd` for some (or `shadow edit`, the same command); without a file of it, `shadow scratch name --out edit.shd`, then `shadow save edit.shd` |
 | What others changed | stays when you save; `shadow pull` brings it into your files, with what is new on the branch (`--all`: with everything that no file has), `shadow pull file.shd` only into one; `shadow save file.shd --replace` when the file has both changes; in a folder without code, `shadow pull` writes all of the project's |
 | Warnings and fixes | `shadow fix file.shd [--maybe] [--dry-run]`, `shadow lint [file]`, `shadow lint list`, `shadow lint set <lint> allow/warn/deny`, `-A/-W/-D <lint>` |
 | Explain | `shadow explain S0302`, `shadow explain unused_effect` |

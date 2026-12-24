@@ -816,11 +816,11 @@ lint unused_variable (suspicious)
 lint whole_table (suspicious)
 lints that refuse code: eq_op, endless_recursion, constructor_as_name
 shadow agent
-shadow agent --by
-shadow agent --key
-shadow agent --scopes
-shadow agent --ttl
 shadow agent enroll
+shadow agent enroll --by
+shadow agent enroll --key
+shadow agent enroll --scopes
+shadow agent enroll --ttl
 shadow approve
 shadow approve --by
 shadow approve --env
@@ -829,10 +829,11 @@ shadow back-out
 shadow back-out --with-dependents
 shadow branch
 shadow branch --all
-shadow branch --merged
 shadow branch ls
+shadow branch ls --all
 shadow branch restore
 shadow branch rm
+shadow branch rm --merged
 shadow branches
 shadow branches --all
 shadow call
@@ -845,15 +846,12 @@ shadow callers
 shadow changes
 shadow changes --limit
 shadow check
-shadow check --approve-as
 shadow check --data
 shadow check --db
 shadow check --drop-pending
 shadow check --from
 shadow check --grant
-shadow check --notify
 shadow check --one-way
-shadow check --to
 shadow clone
 shadow comment
 shadow comment --about
@@ -879,7 +877,6 @@ shadow doc --out
 shadow doc --title
 shadow edit
 shadow edit --allow
-shadow edit --approve-as
 shadow edit --base
 shadow edit --data
 shadow edit --db
@@ -892,36 +889,54 @@ shadow edit --promote
 shadow edit --replace
 shadow edit --warn
 shadow env
-shadow env --approvals
-shadow env --approve
-shadow env --by
-shadow env --force
-shadow env --grant
-shadow env --irreversible-min
-shadow env --job-steps
-shadow env --key
-shadow env --like
-shadow env --min
-shadow env --no-router
-shadow env --not-initiator
-shadow env --off
-shadow env --relaxed
-shadow env --request-steps
-shadow env --rollback
-shadow env --route
-shadow env --router
-shadow env --routes
-shadow env --schedule
-shadow env --strict
-shadow env --unroute
-shadow env --unschedule
-shadow env --writes
 shadow env create
+shadow env create --approvals
+shadow env create --approve
+shadow env create --by
+shadow env create --grant
+shadow env create --irreversible-min
+shadow env create --job-steps
+shadow env create --key
+shadow env create --like
+shadow env create --min
+shadow env create --not-initiator
+shadow env create --off
+shadow env create --relaxed
+shadow env create --request-steps
+shadow env create --rollback
+shadow env create --route
+shadow env create --router
+shadow env create --schedule
+shadow env create --strict
+shadow env create --writes
 shadow env finish
 shadow env ls
 shadow env rm
+shadow env rm --force
 shadow env set
+shadow env set --approvals
+shadow env set --approve
+shadow env set --by
+shadow env set --grant
+shadow env set --irreversible-min
+shadow env set --job-steps
+shadow env set --key
+shadow env set --min
+shadow env set --no-router
+shadow env set --not-initiator
+shadow env set --off
+shadow env set --relaxed
+shadow env set --request-steps
+shadow env set --rollback
+shadow env set --route
+shadow env set --router
+shadow env set --schedule
+shadow env set --strict
+shadow env set --unroute
+shadow env set --unschedule
+shadow env set --writes
 shadow env show
+shadow env show --routes
 shadow explain
 shadow find
 shadow find --env
@@ -934,7 +949,6 @@ shadow fix --maybe
 shadow fix --warn
 shadow fork
 shadow forward
-shadow forward --approve-as
 shadow forward --data
 shadow forward --db
 shadow forward --drop-pending
@@ -951,67 +965,164 @@ shadow gc --files
 shadow guide
 shadow hash
 shadow hub
-shadow hub --admin-token-file
-shadow hub --bring
-shadow hub --client-ip-header
-shadow hub --config
-shadow hub --data
-shadow hub --data-lease
-shadow hub --days
-shadow hub --db
-shadow hub --dir
-shadow hub --env
-shadow hub --env-key-file
-shadow hub --env-objects
-shadow hub --force
-shadow hub --from
-shadow hub --from-dir
-shadow hub --gc-every
-shadow hub --host
-shadow hub --hub
-shadow hub --hub-env
-shadow hub --hub-url
-shadow hub --leave
-shadow hub --link
-shadow hub --name
-shadow hub --no-link
-shadow hub --no-memory
-shadow hub --no-service
-shadow hub --note
-shadow hub --objects
-shadow hub --operator-token-file
-shadow hub --org
-shadow hub --packs
-shadow hub --port
-shadow hub --print-setup-link
-shadow hub --project
-shadow hub --projects
-shadow hub --public-url
-shadow hub --role
-shadow hub --scopes
-shadow hub --ssh-key
-shadow hub --tls-cert
-shadow hub --tls-key
-shadow hub --trust-root
-shadow hub --yes
 shadow hub bucket
+shadow hub bucket rm
+shadow hub bucket set
+shadow hub bucket show
 shadow hub check
 shadow hub invite
+shadow hub invite --config
+shadow hub invite --data
+shadow hub invite --data-lease
+shadow hub invite --days
+shadow hub invite --db
+shadow hub invite --hub-env
+shadow hub invite --hub-url
+shadow hub invite --note
+shadow hub invite --operator-token-file
+shadow hub invite --org
+shadow hub invite --public-url
+shadow hub invite --role
+shadow hub invite ls
+shadow hub invite ls --hub-url
+shadow hub invite ls --operator-token-file
+shadow hub invite rm
+shadow hub invite rm --hub-url
+shadow hub invite rm --operator-token-file
 shadow hub join
+shadow hub join --client-ip-header
+shadow hub join --config
+shadow hub join --data
+shadow hub join --db
+shadow hub join --dir
+shadow hub join --env-key-file
+shadow hub join --force
+shadow hub join --host
+shadow hub join --hub
+shadow hub join --name
+shadow hub join --no-service
+shadow hub join --port
 shadow hub login
+shadow hub login --force
 shadow hub logout
 shadow hub me
+shadow hub member
+shadow hub member add
+shadow hub member add --role
+shadow hub member rm
 shadow hub open
 shadow hub operator
+shadow hub operator rotate
+shadow hub operator rotate --config
+shadow hub operator rotate --data
+shadow hub operator rotate --data-lease
+shadow hub operator rotate --db
+shadow hub operator rotate --hub-env
+shadow hub operator rotate --hub-url
+shadow hub operator rotate --operator-token-file
 shadow hub org
+shadow hub org create
+shadow hub org delete
+shadow hub org delete --hub-url
+shadow hub org delete --operator-token-file
+shadow hub org delete --yes
+shadow hub org show
 shadow hub plan
+shadow hub plan --config
+shadow hub plan --data
+shadow hub plan --data-lease
+shadow hub plan --db
+shadow hub plan --hub-env
+shadow hub plan --hub-url
+shadow hub plan --operator-token-file
 shadow hub project
+shadow hub project create
+shadow hub project create --link
+shadow hub project create --no-link
+shadow hub project delete
+shadow hub project delete --hub-url
+shadow hub project delete --operator-token-file
+shadow hub project delete --yes
+shadow hub project import
+shadow hub project import --config
+shadow hub project import --data
+shadow hub project import --data-lease
+shadow hub project import --db
+shadow hub project import --dir
+shadow hub project import --force
+shadow hub project import --from
+shadow hub project import --from-dir
+shadow hub project import --hub-env
+shadow hub project import --objects
+shadow hub project ls
+shadow hub project public
 shadow hub registry
 shadow hub serve
+shadow hub serve --admin-token-file
+shadow hub serve --dir
+shadow hub serve --env-objects
+shadow hub serve --gc-every
+shadow hub serve --host
+shadow hub serve --no-memory
+shadow hub serve --objects
+shadow hub serve --packs
+shadow hub serve --port
+shadow hub serve --print-setup-link
+shadow hub serve --public-url
+shadow hub serve --tls-cert
+shadow hub serve --tls-key
+shadow hub serve --trust-root
 shadow hub server
+shadow hub server --env
+shadow hub server --project
+shadow hub server add
+shadow hub server add --client-ip-header
+shadow hub server add --config
+shadow hub server add --data
+shadow hub server add --db
+shadow hub server add --dir
+shadow hub server add --env
+shadow hub server add --env-key-file
+shadow hub server add --force
+shadow hub server add --host
+shadow hub server add --name
+shadow hub server add --no-service
+shadow hub server add --port
+shadow hub server add --project
+shadow hub server add --ssh-key
+shadow hub server ls
+shadow hub server ls --env
+shadow hub server ls --project
+shadow hub server rm
+shadow hub server rm --env
+shadow hub server rm --project
+shadow hub server update
+shadow hub server update --ssh-key
 shadow hub sessions
+shadow hub sessions rm
 shadow hub token
+shadow hub token --config
+shadow hub token --data
+shadow hub token --data-lease
+shadow hub token --db
+shadow hub token --dir
+shadow hub token --env
+shadow hub token --hub-env
+shadow hub token --hub-url
+shadow hub token --operator-token-file
+shadow hub token --project
+shadow hub token --scopes
+shadow hub token create
+shadow hub token create --env
+shadow hub token create --project
+shadow hub token create --scopes
+shadow hub token ls
+shadow hub token ls --project
+shadow hub token rm
+shadow hub token rm --project
 shadow hub use
+shadow hub use --bring
+shadow hub use --leave
 shadow init
 shadow init --no-agents
 shadow init --no-app
@@ -1021,41 +1132,63 @@ shadow jobs
 shadow jobs --data
 shadow jobs --db
 shadow jobs drop
+shadow jobs drop --data
+shadow jobs drop --db
 shadow jobs retry
+shadow jobs retry --data
+shadow jobs retry --db
 shadow key
 shadow key use
 shadow lib
-shadow lib --allow
-shadow lib --dry-run
-shadow lib --handoff-key
-shadow lib --key
-shadow lib --notes
-shadow lib --registry
-shadow lib --require-human
-shadow lib --version
-shadow lib --withdraw
 shadow lib add
+shadow lib add --allow
+shadow lib add --registry
+shadow lib add --require-human
+shadow lib add --version
 shadow lib diff
+shadow lib diff --allow
+shadow lib diff --registry
+shadow lib diff --version
 shadow lib handover
+shadow lib handover --key
+shadow lib handover --registry
 shadow lib ls
 shadow lib name
 shadow lib propose
+shadow lib propose --notes
+shadow lib propose --registry
 shadow lib proposed
+shadow lib proposed --registry
+shadow lib proposed --withdraw
 shadow lib publish
+shadow lib publish --handoff-key
+shadow lib publish --key
+shadow lib publish --notes
+shadow lib publish --registry
 shadow lib remove
 shadow lib search
+shadow lib search --registry
 shadow lib show
+shadow lib show --registry
+shadow lib show --version
 shadow lib test
 shadow lib upgrade
+shadow lib upgrade --allow
+shadow lib upgrade --dry-run
+shadow lib upgrade --registry
+shadow lib upgrade --version
 shadow lib verify
 shadow lint
 shadow lint --allow
 shadow lint --deny
-shadow lint --in
-shadow lint --reason
 shadow lint --warn
 shadow lint allow
+shadow lint allow --in
+shadow lint allow --reason
 shadow lint list
+shadow lint list --allow
+shadow lint list --deny
+shadow lint list --warn
 shadow lint reset
 shadow lint set
 shadow log
@@ -1072,7 +1205,6 @@ shadow pack --budget
 shadow pick
 shadow pick --into
 shadow promote
-shadow promote --approve-as
 shadow promote --data
 shadow promote --db
 shadow promote --drop-pending
@@ -1080,7 +1212,6 @@ shadow promote --from
 shadow promote --grant
 shadow promote --notify
 shadow promote --one-way
-shadow promote --to
 shadow pull
 shadow pull --all
 shadow reject
@@ -1092,27 +1223,43 @@ shadow reopen
 shadow reopen --about
 shadow reopen --env
 shadow request
-shadow request --about
 shadow request --all
-shadow request --by
-shadow request --description
 shadow request --env
-shadow request --into
-shadow request --key
-shadow request --state
-shadow request --title
 shadow request approve
+shadow request approve --by
+shadow request approve --env
+shadow request approve --key
 shadow request ask
+shadow request ask --about
+shadow request ask --env
 shadow request close
+shadow request close --about
+shadow request close --env
 shadow request comment
+shadow request comment --about
+shadow request comment --env
 shadow request looks-good
+shadow request looks-good --about
+shadow request looks-good --env
 shadow request ls
+shadow request ls --state
 shadow request merge
+shadow request merge --env
 shadow request open
+shadow request open --description
+shadow request open --into
+shadow request open --title
 shadow request reject
+shadow request reject --about
+shadow request reject --env
 shadow request reopen
+shadow request reopen --about
+shadow request reopen --env
 shadow request revise
+shadow request revise --env
 shadow request show
+shadow request show --all
+shadow request show --env
 shadow requests
 shadow requests --all
 shadow requests --env
@@ -1125,7 +1272,6 @@ shadow run
 shadow run --config
 shadow save
 shadow save --allow
-shadow save --approve-as
 shadow save --base
 shadow save --data
 shadow save --db
@@ -1146,12 +1292,12 @@ shadow scratch --env
 shadow scratch --find
 shadow scratch --out
 shadow secret
-shadow secret --for
-shadow secret --force
 shadow secret keygen
+shadow secret keygen --force
 shadow secret ls
 shadow secret rm
 shadow secret set
+shadow secret set --for
 shadow serve
 shadow serve --client-ip-header
 shadow serve --code-store
@@ -1180,62 +1326,99 @@ shadow serve --tls-cert
 shadow serve --tls-key
 shadow serve --usage-webhook
 shadow store
-shadow store --dry-run
-shadow store --force
-shadow store --grace
-shadow store --to
+shadow store check
 shadow store info
 shadow store rehash
+shadow store rehash --dry-run
+shadow store rehash --to
 shadow store repack
+shadow store repack --grace
 shadow store serve
+shadow store serve --admin-token-file
+shadow store serve --dir
+shadow store serve --env-objects
+shadow store serve --gc-every
+shadow store serve --host
+shadow store serve --no-memory
+shadow store serve --objects
+shadow store serve --packs
+shadow store serve --port
+shadow store serve --print-setup-link
+shadow store serve --public-url
+shadow store serve --tls-cert
+shadow store serve --tls-key
+shadow store serve --trust-root
 shadow store token
+shadow store token --dir
+shadow store token --env
+shadow store token --scopes
 shadow store upgrade
+shadow store upgrade --force
 shadow store verify
 shadow switch
 shadow switch --new
 shadow test
 shadow trust
-shadow trust --agent
-shadow trust --allow
-shadow trust --always
-shadow trust --any
-shadow trust --approvals
-shadow trust --approve
-shadow trust --by
-shadow trust --dev
-shadow trust --distrust
-shadow trust --hub
-shadow trust --human
-shadow trust --irreversible-min
-shadow trust --key
-shadow trust --min
-shadow trust --next
-shadow trust --none
-shadow trust --not-initiator
-shadow trust --off
-shadow trust --reason
-shadow trust --relaxed
-shadow trust --require-post-quantum
-shadow trust --retire
-shadow trust --rollback
-shadow trust --strict
-shadow trust --threshold
-shadow trust --writes
 shadow trust add-key
+shadow trust add-key --by
+shadow trust add-key --key
 shadow trust algorithms
+shadow trust algorithms --agent
+shadow trust algorithms --allow
+shadow trust algorithms --any
+shadow trust algorithms --by
+shadow trust algorithms --distrust
+shadow trust algorithms --hub
+shadow trust algorithms --human
+shadow trust algorithms --key
+shadow trust algorithms --require-post-quantum
+shadow trust algorithms --retire
 shadow trust branch
+shadow trust branch --always
+shadow trust branch --approvals
+shadow trust branch --by
+shadow trust branch --key
+shadow trust branch --not-initiator
+shadow trust branch --off
 shadow trust env
+shadow trust env --approvals
+shadow trust env --approve
+shadow trust env --by
+shadow trust env --irreversible-min
+shadow trust env --key
+shadow trust env --min
+shadow trust env --not-initiator
+shadow trust env --off
+shadow trust env --relaxed
+shadow trust env --rollback
+shadow trust env --strict
+shadow trust env --writes
 shadow trust hub
+shadow trust hub --by
+shadow trust hub --key
+shadow trust hub --next
+shadow trust hub --none
 shadow trust init
+shadow trust init --dev
+shadow trust init --human
+shadow trust init --key
+shadow trust init --threshold
 shadow trust pending
 shadow trust revoke
+shadow trust revoke --by
+shadow trust revoke --key
+shadow trust revoke --reason
 shadow trust show
 shadow trust sign
+shadow trust sign --by
+shadow trust sign --key
 shadow view
 shadow workflows
 shadow workflows --data
 shadow workflows --db
 shadow workflows cancel
+shadow workflows cancel --data
+shadow workflows cancel --db
 std Bytes.base64url : fn(Bytes) -> Text
 std Bytes.byteAt : fn(Bytes, Int) -> Int
 std Bytes.empty : fn() -> Bytes

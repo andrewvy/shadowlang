@@ -5,7 +5,7 @@ mod shown;
 
 use crate::admin::{Landed, RuleFlags, env_rule, key_for, list_pending_trust, parse_ttl, pending_trust, sign_and_land, trust_init};
 use crate::envcli::needs;
-use crate::flags::{no_verb, quoted};
+use crate::flags::{no_verb, number, quoted};
 use crate::requestcli::{self, of_these};
 use crate::term::{self, look};
 use crate::workspace::{R, Workspace, err, err_help, human_keys, human_signer, write_config};
@@ -24,8 +24,6 @@ use shadow_deploy::util::{count, day, handle, iso, now_ms};
 use shadow_deploy::{Sign, SshKeygenSigner, approved_with};
 use shadow_lang::core::table_library;
 use shadow_lang::diagnostics::close_matches;
-
-const VERBS: &[&str] = &["show", "init", "env", "branch", "add-key", "revoke", "pending", "sign", "hub", "algorithms"];
 
 /// The options that say what changes to an environment need.
 const RULE: &[&str] = &["approvals", "min", "strict", "approve", "writes", "irreversible-min", "not-initiator", "rollback", "relaxed", "off"];
@@ -53,7 +51,7 @@ pub(crate) async fn command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
         ("add-key", None) => say("whose key it is", "`shadow trust add-key ada`"),
         ("revoke", None) => say("which key", "`shadow trust` lists them"),
         ("sign", None) => say("which change", "`shadow trust pending` lists those that wait"),
-        (other, _) => Err(no_verb("trust", other, VERBS)),
+        (other, _) => Err(no_verb("trust", other)),
     }
 }
 
@@ -117,7 +115,7 @@ async fn init(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
     for file in files.iter().filter(|_| !dev) {
         holders.push(Box::new(SshKeygenSigner::new(&who, &expand_home(file).to_string_lossy())?));
     }
-    let threshold = a.flag("threshold").and_then(|t| t.parse().ok());
+    let threshold = number(a, "threshold")?;
     let t = trust_init(ws.store.as_ref(), &holders.iter().map(|h| h.as_ref()).collect::<Vec<_>>(), dev, threshold).await?;
     ws.config.insert("trustRoot".into(), json!(t.root));
     ws.config.entry("identity").or_insert_with(|| json!(who));
@@ -161,10 +159,6 @@ pub fn sets_a_rule(a: &Args) -> bool {
 /// Whether they say that its changes need nobody.
 fn asks_nobody(a: &Args) -> bool {
     a.on("relaxed") || a.on("off") || a.flag("approvals") == Some("0")
-}
-
-fn number(a: &Args, flag: &str) -> R<Option<i64>> {
-    a.flag(flag).map(|v| v.parse::<i64>().map_err(|_| err("usage", format!("--{flag} takes a number, not {v}")))).transpose()
 }
 
 /// `shadow trust env <env>`, and `shadow env set <env>` with one of the options for its rule.
@@ -452,7 +446,7 @@ fn kept(file: &str) -> Value {
 pub fn use_key(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
     let [verb, who, file] = [1, 2, 3].map(|i| a.pos.get(i).map(String::as_str).unwrap_or_default());
     if verb != "use" {
-        return Err(no_verb("key", verb, &["use"]));
+        return Err(no_verb("key", verb));
     }
     let who = person(who);
     let signer = SshKeygenSigner::new(&who, &expand_home(file).to_string_lossy())?;
@@ -501,7 +495,7 @@ async fn revoke(ws: &mut Workspace, a: &Args, key: &str, json: bool) -> R<u8> {
 pub async fn enroll_agent(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
     let said = |i: usize| a.pos.get(i).map(String::as_str).unwrap_or_default();
     if said(1) != "enroll" {
-        return Err(no_verb("agent", said(1), &["enroll"]));
+        return Err(no_verb("agent", said(1)));
     }
     let principal = if said(2).contains(':') { said(2).to_string() } else { format!("agent:{}", said(2)) };
     if !principal.starts_with("agent:") {
