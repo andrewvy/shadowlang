@@ -3,7 +3,7 @@
 
 use crate::batch::{Around, Batch, Reverted};
 use crate::behind::Behind;
-use crate::changes::Undo;
+use crate::changes::{Held, Undo};
 use crate::env::{Ctx, Env, EnvBase, Lookups, NsNames, Pend, PendTable, Pending, PendingTables, chosen_impls, key_for, table_value_type};
 use crate::names::{Came, Naming, Refs, TableNames, Uses, by_name, exports, hash_in, renamed};
 use crate::rules::tables_by_name;
@@ -369,6 +369,9 @@ pub struct EditResult {
     pub result: String,
     pub ops: Vec<PatchOp>,
     pub unchanged: Vec<String>,
+    /// Of a merge: the names that two changes each did something to, and that have both now.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub both: Vec<Held>,
     /// The unchanged names that the branch still holds as conflicts.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub held: Vec<String>,
@@ -2752,6 +2755,7 @@ impl Codebase {
                     result: ns_hash,
                     ops: vec![],
                     unchanged: r.unchanged,
+                    both: vec![],
                     held,
                     todos: r.todos,
                     holes: r.holes,
@@ -2801,6 +2805,7 @@ impl Codebase {
                     result: ns_hash,
                     ops: r.ops,
                     unchanged: r.unchanged,
+                    both: vec![],
                     held,
                     todos: r.todos,
                     holes: r.holes,

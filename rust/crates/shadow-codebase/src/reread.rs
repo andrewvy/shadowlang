@@ -92,6 +92,45 @@ struct Unit {
     cost: usize,
 }
 
+/// Texts of definitions to save at once.
+#[derive(Default)]
+pub(crate) struct Sheet {
+    /// Each with the name of what it defines.
+    pub(crate) texts: Vec<(String, String)>,
+    /// The line that each begins at.
+    lines: Vec<u32>,
+    /// How many lines there are.
+    end: u32,
+}
+
+impl Sheet {
+    pub(crate) fn add(&mut self, name: &str, code: String) {
+        self.lines.push(self.end + 1);
+        self.end += code.matches('\n').count() as u32 + 2;
+        self.texts.push((name.to_string(), code + "\n\n"));
+    }
+
+    fn text(&self) -> String {
+        self.texts.iter().map(|(_, text)| text.as_str()).collect()
+    }
+
+    /// The edit that saves them, without a word on how they are written.
+    pub(crate) fn edit(&self) -> EditRequest {
+        let allowed = GROUPS.iter().map(|(g, ..)| (g.to_string(), Level::Allow)).collect();
+        let lints = Some(LintConfig { levels: Some(allowed), allow: None });
+        EditRequest { source: Some(self.text()), lints, skip_docs: true, ..Default::default() }
+    }
+
+    /// The definitions that an error of this edit is about, by their place, each with what it says
+    /// of it: those that it names, or the one it points into.
+    pub(crate) fn wrong(&self, e: &ShadowError) -> Vec<(usize, Value)> {
+        let errors = e.detail.get("errors").and_then(Value::as_array).cloned().unwrap_or_else(|| vec![e.to_json()]);
+        let at = e.pos.and_then(|p| self.lines.partition_point(|l| *l <= p.line).checked_sub(1));
+        let named = |x: &Value| x.get("def").and_then(Value::as_str).and_then(|n| self.texts.iter().position(|(name, _)| name == n));
+        errors.into_iter().filter_map(|x| Some((named(&x).or(at)?, x))).collect()
+    }
+}
+
 /// What definitions are once they are saved again. Each is named by its place among them.
 enum Again {
     /// What they were, with the names as they are then.
@@ -219,25 +258,17 @@ impl Codebase {
     /// Save these definitions of `ns` again from their text, at once and without keeping any of it.
     async fn save_again(&mut self, ns: &NsMap, own: &Texts) -> CbResult<Again> {
         let naming = self.naming(ns);
-        // The text of each, and the line it begins at.
-        let (mut texts, mut lines, mut line) = (vec![], vec![], 1);
+        let mut sheet = Sheet::default();
         for (name, h) in own {
             let code = self.print(&naming, name, h, &[]).ok_or_else(|| err("missing", format!("definition {} is not in the store", short_hash(h))))?;
-            lines.push(line);
-            line += code.matches('\n').count() as u32 + 2;
-            texts.push(code + "\n\n");
+            sheet.add(name, code);
         }
-        let text = texts.concat();
+        let text = sheet.text();
         // Each text has to be read as the definition it is for, and none as a part of another's.
-        let read = |text: &str, own: &[(String, String)]| {
-            let (mut read, _) = parse_program_imports(text)?;
-            self.name_impls(ns, &mut read, |_| &[]);
-            Ok::<bool, Box<ShadowError>>(read.iter().map(|d| d.name()).eq(own.iter().map(|(name, _)| name.as_str())))
-        };
-        if !read(&text, own).unwrap_or(false) {
+        if !self.defines(ns, &text, own.iter().map(|(name, _)| name.as_str())).unwrap_or(false) {
             let mut wrong = vec![];
-            for (i, text) in texts.iter().enumerate() {
-                match read(text, &own[i..=i]) {
+            for (i, (name, text)) in sheet.texts.iter().enumerate() {
+                match self.defines(ns, text, std::iter::once(name.as_str())) {
                     Ok(true) => {}
                     Ok(false) => wrong.push((i, Mismatch::Moved)),
                     Err(e) => wrong.push((i, self.refused(&naming, &own[i].0, &e.to_json()))),
@@ -245,17 +276,11 @@ impl Codebase {
             }
             return if wrong.is_empty() { Err(err("internal", "definitions that can each be read can't be read together")) } else { Ok(Again::Refused(wrong)) };
         }
-        // The definitions that an error is about: those it names, or the one it points into.
         let refused = |cb: &Codebase, e: Box<ShadowError>| {
-            let errors = e.detail.get("errors").and_then(Value::as_array).cloned().unwrap_or_else(|| vec![e.to_json()]);
-            let at = e.pos.and_then(|p| lines.partition_point(|l| *l <= p.line).checked_sub(1));
-            let named = |x: &Value| x.get("def").and_then(Value::as_str).and_then(|n| own.iter().position(|(name, _)| name == n));
-            let wrong: Vec<_> = errors.iter().filter_map(|x| named(x).or(at).map(|i| (i, cb.refused(&naming, &own[i].0, x)))).collect();
+            let wrong: Vec<_> = sheet.wrong(&e).into_iter().map(|(i, x)| (i, cb.refused(&naming, &own[i].0, &x))).collect();
             if wrong.is_empty() { Err(e) } else { Ok(Again::Refused(wrong)) }
         };
-        let allowed = GROUPS.iter().map(|(g, ..)| (g.to_string(), Level::Allow)).collect();
-        let lints = Some(LintConfig { levels: Some(allowed), allow: None });
-        let edit = EditRequest { source: Some(text), saved_before: true, lints, skip_docs: true, ..Default::default() };
+        let edit = EditRequest { saved_before: true, ..sheet.edit() };
         // Its tables keep the names they were made with, whichever library this branch is.
         let (library, unsent) = (self.library.take(), std::mem::take(&mut self.unsent));
         let saved = self.compute_edit_held(ns, &edit).await;
@@ -274,6 +299,13 @@ impl Codebase {
         let alone = |h: &str| !self.refers_to(h).iter().any(|x| key_of(x) != key_of(h) && hashes.contains(x.as_str()));
         let (first, rest) = moved.iter().partition(|i| alone(&own[**i].1));
         Ok(Again::Moved { first, rest })
+    }
+
+    /// Whether saving this text in `ns` writes the definitions of these names, in this order.
+    pub(crate) fn defines<'a>(&self, ns: &NsMap, text: &str, names: impl Iterator<Item = &'a str>) -> CbResult<bool> {
+        let (mut read, _) = parse_program_imports(text)?;
+        self.name_impls(ns, &mut read, |_| &[]);
+        Ok(read.iter().map(|d| d.name()).eq(names))
     }
 
     /// `ns` with a name that code can write for each of these definitions and all that they refer

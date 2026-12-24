@@ -129,6 +129,11 @@ impl<'a> Code<'a> {
         Ok(Code { text, at: places(text, &toks), toks, whole, words })
     }
 
+    /// These tokens as they are written.
+    pub(super) fn tokens(&self, toks: &Range<usize>) -> impl Iterator<Item = &'a str> {
+        self.at[toks.clone()].iter().map(|at| &self.text[at.clone()])
+    }
+
     /// The words among these tokens, sorted.
     pub(super) fn words(&self, toks: &Range<usize>) -> Vec<u32> {
         let mut words: Vec<u32> = self.words[toks.clone()].iter().copied().flatten().collect();

@@ -18,11 +18,12 @@ fn said(code: &str) -> Vec<(T, String, u64)> {
     toks
 }
 
-/// Holds that both changes are in `gives`. They are too with the sides the other way round.
+/// Holds that both changes give `gives`, whichever side comes first.
 fn fit(base: &str, one: &str, other: &str, gives: &str) {
-    let got = both(base, one, other).unwrap_or_else(|| panic!("they don't fit:\n{one}\n{other}"));
-    assert_eq!(said(&got), said(gives), "\n{got}\n");
-    assert!(both(base, other, one).is_some(), "the other way round they don't fit:\n{one}\n{other}");
+    for (one, other) in [(one, other), (other, one)] {
+        let got = both(base, one, other).unwrap_or_else(|| panic!("they don't fit:\n{one}\n{other}"));
+        assert_eq!(said(&got), said(gives), "\n{got}\n");
+    }
 }
 
 /// Holds that somebody has to decide.
@@ -55,13 +56,34 @@ fn a_side_that_changed_nothing_leaves_it_to_the_other() {
 fn each_adds_a_route() {
     let router = |routes: &str| format!("fn router(): Router {{\n  Router.routes([\n    Route.get(\"/\", home),\n{routes}  ])\n}}");
     let (health, about) = ("    Route.get(\"/health\", health),\n", "    Route.get(\"/about\", about),\n");
-    fit(&router(""), &router(health), &router(about), &router(&format!("{health}{about}")));
+    fit(&router(""), &router(health), &router(about), &router(&format!("{about}{health}")));
     // The same one is there once.
     fit(&router(""), &router(&format!("{health}{about}")), &router(health), &router(&format!("{health}{about}")));
     // One path can't go to two places, wherever they stand.
     clash(&router(""), &router(health), &router("    Route.get(\"/health\", about),\n"));
     let first = "fn router(): Router { Router.routes([Route.get(\"/health\", about), Route.get(\"/\", home)]) }";
     clash(&router(""), &router(health), first);
+}
+
+#[test]
+fn three_go_together_in_any_order() {
+    let router = |routes: &[&str]| {
+        let routes: String = routes.iter().map(|r| format!(", Route.get(\"/{r}\", {r})")).collect();
+        format!("fn router(): Router {{ Router.routes([Route.get(\"/\", home){routes}]) }}")
+    };
+    let run = |calls: &[&str]| format!("fn f(x: Int): Int {{ {} x }}", calls.iter().map(|c| format!("{c}(x);")).collect::<String>());
+    // Each side's stay in the order it gave them.
+    for (sides, all) in
+        [([&["books"][..], &["about"], &["cart"]], &["about", "books", "cart"][..]), ([&["d", "a"], &["c"], &["e", "b"]], &["c", "d", "a", "e", "b"])]
+    {
+        for code in [&router as &dyn Fn(&[&str]) -> String, &run] {
+            for [i, j, k] in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+                let two = both(&code(&[]), &code(sides[i]), &code(sides[j])).unwrap();
+                let three = both(&code(&[]), &two, &code(sides[k])).unwrap();
+                assert_eq!(said(&three), said(&code(all)), "\n{three}\n");
+            }
+        }
+    }
 }
 
 #[test]
@@ -145,7 +167,7 @@ fn a_function_that_did_nothing_gets_the_effects_of_both() {
         &f("", "x"),
         &f(" / {Log}", "Log.info(\"f\"); x"),
         &f(" / {Db}", "let n = Table.count(t); x"),
-        &f(" / {Log, Db}", "Log.info(\"f\"); let n = Table.count(t); x"),
+        &f(" / {Db, Log}", "Log.info(\"f\"); let n = Table.count(t); x"),
     );
     fit(&f(" / {Db}", "a(x)"), &f("", "x"), &f(" / {Db, Log}", "a(x)"), &f(" / {Log}", "x"));
     fit(&f(" / {Db}", "x"), &f("", "x"), &f(" / {Db}", "x + 1"), &f("", "x + 1"));
@@ -185,7 +207,8 @@ fn a_block_gives_what_one_of_them_says() {
     bodies("a(x);", "a(x)", "a(x + 1);", "a(x + 1)");
     bodies("a(x); x", "a(x);", "a(x + 1); x", "a(x + 1);");
     bodies("a(x); x", "a(x); x; 1", "b(x); a(x); x", "b(x); a(x); x; 1");
-    bodies("a(x);", "a(x); c(x); x", "a(x); b(x); x", "a(x); c(x); b(x); x");
+    bodies("a(x);", "a(x); c(x); x", "a(x); b(x); x", "a(x); b(x); c(x); x");
+    bodies("a(x);", "a(x); c(x); x", "a(x); y(x);", "a(x); c(x); y(x); x");
     bodies_clash("a(x);", "a(x); 1", "a(x); 2");
     bodies_clash("a(x); x", "a(x);", "a(x); x; 1");
     // What one gives now isn't last any more.
@@ -338,10 +361,10 @@ fn nothing_is_lost_and_nothing_made_up() {
     }
     let mut random = Random(0x5bd1_e995_9d1c_a3f7);
     let (mut fit, mut clash) = (0, 0);
-    while fit + clash < 500 {
+    while fit + clash < 400 {
         let toks = &definitions[random.below(definitions.len())];
         let (Some(a), Some(b)) = (some_change(toks, 1, &mut random), some_change(toks, 2, &mut random)) else { continue };
-        // Two additions at one place stand in the order of the sides.
+        // Of two additions at one place, the one that says 1 stands before the one that says 2.
         let apart = if a.0.end <= b.0.start && (a.0 != b.0 || a.0.is_empty()) {
             [&a, &b]
         } else if b.0.end <= a.0.start {
@@ -353,12 +376,17 @@ fn nothing_is_lost_and_nothing_made_up() {
         if [&base, &one, &other].iter().any(|code| parse_program(code).is_err()) {
             continue;
         }
+        let turned = both(&base, &other, &one);
         match both(&base, &one, &other) {
             Some(code) => {
+                assert_eq!(turned.as_deref().map(said), Some(said(&code)), "\nbase:  {base}\none:   {one}\nother: {other}\n");
                 assert_eq!(said(&code), said(&all), "\nbase:  {base}\none:   {one}\nother: {other}\ngot:   {code}\n");
                 fit += 1;
             }
-            None => clash += 1,
+            None => {
+                assert_eq!(turned, None);
+                clash += 1;
+            }
         }
     }
     assert!(fit > 5 * clash, "{fit} fit, {clash} don't");

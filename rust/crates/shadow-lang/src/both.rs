@@ -3,7 +3,12 @@
 //! Code is read as things within things: the statements of a block, the arms of a `match`, the
 //! fields of a record, the elements of a list, the children of an element. A thing that only one
 //! side changed is taken from that side, however deep in others it is. What both added at one
-//! place stays, the first side's before the other's, but for arguments, where a place counts.
+//! place stays, but for arguments, where a place counts.
+//!
+//! What both added stands in the order of what it says, each side's in the order it gave it. So it
+//! makes no difference which side comes first, or in what order three are put together. Only where
+//! there is text in an element, all of the first side's stands before the other's: a sentence is
+//! no list of things.
 //!
 //! Somebody has to decide, and there is no such definition, where both changed one spot: the
 //! words of one statement (or field, or element..) that aren't in a thing of its own, a thing
@@ -35,8 +40,7 @@ const ONE: usize = 1;
 const OTHER: usize = 2;
 
 /// The definition `base` with what `one` and `other` changed in it. None if they changed the same
-/// spot, or if the three aren't each the source of one definition, of the same name. What both
-/// added stands in the order of these two.
+/// spot, or if the three aren't each the source of one definition, of the same name.
 pub fn both(base: &str, one: &str, other: &str) -> Option<String> {
     let what = defined(base)?;
     if [one, other].iter().any(|text| defined(text).as_ref() != Some(&what)) {
@@ -136,9 +140,7 @@ impl<'a> Writer<'a> {
         let gives = value(groups, &became)?;
         let mut picks: Vec<Pick<'a>> = vec![];
         for i in 0..=b.items.len() {
-            // What a block gives stands last.
-            let turned = i == b.items.len() && matches!(gives, Some((ONE, _)));
-            self.added(kind, became.each_ref().map(|x| x.added[i]), turned, &mut picks)?;
+            self.added(kind, became.each_ref().map(|x| x.added[i]), gives.map(|(_, value)| value), &mut picks)?;
             let Some(was) = b.items.get(i) else { break };
             let how = match became.each_ref().map(|x| x.now[i]) {
                 [Some(o), Some(t)] if o.id == was.id => How::Of(OTHER, t),
@@ -176,8 +178,8 @@ impl<'a> Writer<'a> {
         Some(())
     }
 
-    /// Picks what both sides added at one place.
-    fn added(&mut self, kind: Kind, [one, other]: [&'a [Item]; 2], turned: bool, picks: &mut Vec<Pick<'a>>) -> Option<()> {
+    /// Picks what both sides added at one place. What the block `gives` stands last.
+    fn added(&mut self, kind: Kind, [one, other]: [&'a [Item]; 2], gives: Option<&'a Item>, picks: &mut Vec<Pick<'a>>) -> Option<()> {
         let same = |a: &Item, b: &Item| a.id == b.id;
         let before = one.iter().zip(other).take_while(|(a, b)| same(a, b)).count();
         let after = one[before..].iter().rev().zip(other[before..].iter().rev()).take_while(|(a, b)| same(a, b)).count();
@@ -191,10 +193,25 @@ impl<'a> Writer<'a> {
         if o.iter().any(|a| t.iter().any(|b| same_spot(a, b))) {
             return None;
         }
-        let (first, then) = if turned && after == 0 { ((OTHER, t), (ONE, o)) } else { ((ONE, o), (OTHER, t)) };
-        for (side, items) in [(ONE, &one[..before]), first, then, (ONE, &one[one.len() - after..])] {
-            picks.extend(items.iter().map(|item| Pick { was: None, how: How::Of(side, item) }));
+        let text = |side: usize, x: &Item| kind == Kind::Children && self.sides[side].toks[x.toks.start].t == T::MText;
+        let sentence = o.iter().any(|x| text(ONE, x)) || t.iter().any(|x| text(OTHER, x));
+        let last = |x: &Item| gives.is_some_and(|value| std::ptr::eq(x, value));
+        let mut pick = |side, items: &'a [Item]| picks.extend(items.iter().map(|item| Pick { was: None, how: How::Of(side, item) }));
+        pick(ONE, &one[..before]);
+        let (mut o, mut t) = (o, t);
+        while let ([a, o_rest @ ..], [b, t_rest @ ..]) = (o, t) {
+            let by_words = || self.sides[ONE].tokens(&a.toks).le(self.sides[OTHER].tokens(&b.toks));
+            if last(b) || (!last(a) && (sentence || by_words())) {
+                pick(ONE, &o[..1]);
+                o = o_rest;
+            } else {
+                pick(OTHER, &t[..1]);
+                t = t_rest;
+            }
         }
+        pick(ONE, o);
+        pick(OTHER, t);
+        pick(ONE, &one[one.len() - after..]);
         Some(())
     }
 

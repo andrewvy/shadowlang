@@ -119,6 +119,18 @@ impl<'a> Standing<'a> {
         })
     }
 
+    /// The changes that moved `name` last, of all or of those that one change and any of some
+    /// others know of: none of them knows of another. The one made first is first.
+    pub(super) fn last_to_move(&self, name: &str, shared: Option<(&[&Change], &Change)>) -> Vec<&'a Change> {
+        let known = |c: &Change| self.known(self.at[c.id.as_str()]);
+        let shared = shared.map(|(some, one)| (some.iter().map(|c| known(c)).collect::<Vec<_>>(), known(one)));
+        let among = |i: &usize| shared.as_ref().is_none_or(|(some, one)| one.has(*i) && some.iter().any(|k| k.has(*i)));
+        let of = self.movers.get(name).into_iter().flatten().copied().filter(among).collect();
+        let mut last: Vec<&Change> = self.last(of).into_iter().map(|i| self.order[i]).collect();
+        last.sort_by_key(|c| c.order_key());
+        last
+    }
+
     /// Those of some changes that none of the others knows of.
     fn last(&self, of: Vec<usize>) -> Vec<usize> {
         let mut out: Vec<usize> = vec![];

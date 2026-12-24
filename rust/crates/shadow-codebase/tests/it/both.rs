@@ -1,0 +1,491 @@
+//! What two changes did to one definition is put together where it fits.
+
+use crate::orders::Rng;
+use shadow_codebase::{Codebase, EditRequest, EditResult, NsMap};
+use shadow_store::MemoryStore;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+async fn fresh() -> Codebase {
+    let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
+    cb.clock = crate::ticking;
+    cb.init().await.unwrap();
+    cb
+}
+
+async fn edit(cb: &mut Codebase, branch: &str, src: &str) -> EditResult {
+    let req = EditRequest { source: Some(src.into()), author: format!("human:{branch}"), intent: format!("by {branch}"), ..Default::default() };
+    cb.edit(branch, &req).await.unwrap_or_else(|e| panic!("{e}\n{src}"))
+}
+
+async fn names(cb: &mut Codebase, branch: &str) -> NsMap {
+    let h = cb.ns_hash_of(branch).await.unwrap();
+    cb.get_ns(&h).await.unwrap()
+}
+
+async fn view(cb: &mut Codebase, branch: &str, name: &str) -> String {
+    let ns = names(cb, branch).await;
+    cb.view(&ns, name).await.unwrap()
+}
+
+/// The names that a merge put together, and the ones that a branch holds as conflicts.
+fn both(r: &EditResult) -> Vec<&str> {
+    r.both.iter().map(|h| h.name.as_str()).collect()
+}
+
+async fn held(cb: &mut Codebase, branch: &str) -> Vec<String> {
+    cb.held(branch).await.unwrap().into_iter().map(|h| h.name).collect()
+}
+
+/// `base` on main, and what a branch `feature` and then main make of it.
+async fn two(base: &str, feature: &str, main: &str) -> Codebase {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", base).await;
+    cb.fork("main", "feature").await.unwrap();
+    edit(&mut cb, "feature", feature).await;
+    edit(&mut cb, "main", main).await;
+    cb
+}
+
+/// Merge `feature` into main and main into `feature`, from what they are now, and check that they
+/// come to the same: as a preview says, and as their changes give it from nothing.
+async fn merged(cb: &mut Codebase) -> EditResult {
+    let other = format!("other-way-{}", cb.branches().await.unwrap().len());
+    cb.fork("main", &other).await.unwrap();
+    let (ptr, _) = cb.get_branch("feature").await.unwrap().unwrap();
+    let heads = cb.branch_heads(&ptr).await.unwrap();
+    let preview = cb.preview("main", &heads).await.unwrap();
+    let r = cb.merge("feature", "main", "human:morgan").await.unwrap();
+    let ns = names(cb, "main").await;
+    assert_eq!(cb.put_ns(&preview.ns), r.result);
+    assert_eq!((&preview.both, &preview.todos), (&r.both, &r.todos));
+    assert_eq!(preview.held, cb.held("main").await.unwrap());
+
+    cb.merge(&other, "feature", "human:morgan").await.unwrap();
+    assert_eq!(names(cb, "feature").await, ns, "the other way round");
+    let (ptr, _) = cb.get_branch("main").await.unwrap().unwrap();
+    let heads = cb.branch_heads(&ptr).await.unwrap();
+    assert_eq!(cb.materialize(&heads).await.unwrap(), ns, "from nothing");
+    r
+}
+
+const APP: &str = r#"
+fn home(req: Request): Response { Response.text(200, "Hello!") }
+fn books(req: Request): Response { Response.text(200, "Dune") }
+
+fn ago(minutes: Int): Text {
+  if minutes < 60 {
+    Int.toText(minutes) ++ " minutes ago"
+  } else if minutes < 1440 {
+    Int.toText(minutes / 60) ++ " hours ago"
+  } else {
+    "yesterday"
+  }
+}
+
+fn router(): Router {
+  Router.routes([
+    Route.get("/", home),
+    Route.get("/books", books),
+  ])
+}
+"#;
+
+fn ago(minutes: &str, day: &str) -> String {
+    format!(
+        "fn ago(minutes: Int): Text {{\n  if minutes < 60 {{\n    Int.toText(minutes) ++ \" {minutes} ago\"\n  }} else if minutes < 1440 {{\n    Int.toText(minutes / 60) ++ \" hours ago\"\n  }} else {{\n    \"{day}\"\n  }}\n}}\n"
+    )
+}
+
+/// The routes of `APP`, and one more to a function that is new.
+fn with_route(name: &str) -> String {
+    format!(
+        "fn {name}(req: Request): Response {{ Response.text(200, \"{name}\") }}\nfn router(): Router {{\n  Router.routes([Route.get(\"/\", home), Route.get(\"/books\", books), Route.get(\"/{name}\", {name})])\n}}\n"
+    )
+}
+
+#[tokio::test]
+async fn two_people_add_a_route_and_change_one_function() {
+    let feature = ago("min", "yesterday") + &with_route("health");
+    let main = ago("minutes", "a day ago") + &with_route("about");
+    let mut cb = two(APP, &feature, &main).await;
+    let r = merged(&mut cb).await;
+    assert_eq!(both(&r), ["ago", "router"]);
+    assert!(held(&mut cb, "main").await.is_empty());
+    assert!(r.todos.is_empty(), "{:?}", r.todos);
+    assert_eq!(view(&mut cb, "main", "ago").await + "\n", ago("min", "a day ago"));
+    let router = view(&mut cb, "main", "router").await;
+    let at = |route: &str| router.find(route).unwrap_or_else(|| panic!("{route} is not in\n{router}"));
+    assert!(at("\"/books\"") < at("\"/about\"") && at("\"/about\"") < at("\"/health\""), "{router}");
+}
+
+#[tokio::test]
+async fn it_makes_no_difference_who_merges_what_first() {
+    // Three people add a route each. Two branches get all of them, on different ways.
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", APP).await;
+    for b in ["health", "about", "cart"] {
+        cb.fork("main", b).await.unwrap();
+        edit(&mut cb, b, &with_route(b)).await;
+    }
+    cb.fork("about", "other").await.unwrap();
+    for (from, into) in [("health", "main"), ("about", "main"), ("cart", "main"), ("cart", "other"), ("health", "other")] {
+        assert_eq!(both(&cb.merge(from, into, "human:morgan").await.unwrap()), if from == "health" && into == "main" { vec![] } else { vec!["router"] });
+    }
+    assert_eq!(names(&mut cb, "main").await, names(&mut cb, "other").await);
+    // Both go on from there, and what they have in common is no difference.
+    edit(&mut cb, "other", "fn cart(req: Request): Response { Response.text(200, \"empty\") }").await;
+    let routes = view(&mut cb, "main", "router").await;
+    edit(&mut cb, "main", &routes.replace("\"/health\"", "\"/up\"")).await;
+    edit(&mut cb, "other", &routes.replace("\"/cart\"", "\"/basket\"")).await;
+    let r = cb.merge("other", "main", "human:morgan").await.unwrap();
+    assert_eq!((both(&r), held(&mut cb, "main").await), (vec!["router"], vec![]));
+    let gives = routes.replace("\"/health\"", "\"/up\"").replace("\"/cart\"", "\"/basket\"");
+    assert_eq!(view(&mut cb, "main", "router").await, gives);
+}
+
+#[tokio::test]
+async fn it_is_one_more_change_that_comes_after_both() {
+    let mut cb = two(APP, &ago("min", "yesterday"), &ago("minutes", "a day ago")).await;
+    let was = cb.changes("main", 10).await.unwrap().changes[0].id.clone();
+    let (ptr, _) = cb.get_branch("feature").await.unwrap().unwrap();
+    let theirs = cb.branch_heads(&ptr).await.unwrap();
+    let r = cb.merge("feature", "main", "human:morgan").await.unwrap();
+    let changes = cb.changes("main", 10).await.unwrap().changes;
+    let c = &changes[0];
+    assert_eq!((c.author.as_str(), c.intent.as_str()), ("human:morgan", "Keep both changes to ago"));
+    assert!(c.deps.contains(&was) && c.deps.contains(&theirs[0]), "{:?}", c.deps);
+    assert_eq!(c.names().into_iter().collect::<Vec<_>>(), ["ago"]);
+    // The merge says whose changes it brought, and not that one.
+    let log = cb.log("main", 1).await.unwrap();
+    assert_eq!(log[0].patch.intent, "Merge feature: by feature");
+    assert_eq!(r.both[0].candidates.len(), 2);
+    // Merging again brings nothing.
+    assert!(cb.merge("feature", "main", "human:morgan").await.unwrap().noop);
+}
+
+#[tokio::test]
+async fn one_spot_changed_two_ways_stays_a_conflict() {
+    let base = "fn limit(): Int { 10 }\nfn both(a: Int): Int {\n  let one = a + 1;\n  let two = a + 2;\n  one * two\n}\n";
+    let one = "fn limit(): Int { 20 }\nfn both(a: Int): Int {\n  let one = a + 10;\n  let two = a + 2;\n  one * two\n}\n";
+    let other = "fn limit(): Int { 30 }\nfn both(a: Int): Int {\n  let one = a + 1;\n  let two = a + 20;\n  one * two\n}\n";
+    let mut cb = two(base, one, other).await;
+    let r = merged(&mut cb).await;
+    assert_eq!(both(&r), ["both"]);
+    assert_eq!(held(&mut cb, "main").await, ["limit"]);
+    assert_eq!(view(&mut cb, "main", "limit").await, "fn limit(): Int {\n  20\n}");
+    let code = view(&mut cb, "main", "both").await;
+    assert!(code.contains("a + 10") && code.contains("a + 20"), "{code}");
+}
+
+#[tokio::test]
+async fn what_does_not_check_together_stays_a_conflict() {
+    // One side takes a value out that the other starts to use.
+    let base = "fn f(a: Int): Int {\n  let x = a + 1;\n  let y = a + 2;\n  x * 2\n}\nfn g(a: Int): Int {\n  let x = a;\n  let y = 1;\n  x + y\n}\n";
+    let one = "fn f(a: Int): Int {\n  let x = a + 1;\n  x * 2\n}\nfn g(a: Int): Int {\n  let x = a * 3;\n  let y = 1;\n  x + y\n}\n";
+    let other = "fn f(a: Int): Int {\n  let x = a + 1;\n  let y = a + 2;\n  x * 2 + y\n}\nfn g(a: Int): Int {\n  let x = a;\n  let y = 7;\n  x + y\n}\n";
+    let mut cb = two(base, one, other).await;
+    let r = merged(&mut cb).await;
+    assert_eq!(both(&r), ["g"], "what is wrong with `f` says nothing of `g`");
+    assert_eq!(held(&mut cb, "main").await, ["f"]);
+}
+
+#[tokio::test]
+async fn code_is_compared_by_what_it_calls_things_now() {
+    // main gives `price` another parameter and `tax` another name, the branch changes another line
+    // of the code that uses both.
+    let base = "fn price(n: Int): Int { n * 5 }\nfn tax(n: Int): Int { n / 10 }\nfn total(n: Int): Int {\n  let p = price(n);\n  let shipping = 3;\n  p + tax(p) + shipping\n}\n";
+    let mut cb = two(
+        base,
+        "fn total(n: Int): Int {\n  let p = price(n);\n  let shipping = 4;\n  p + tax(p) + shipping\n}\n",
+        "fn price(n: Int, each: Int): Int { n * each }\nfn total(n: Int): Int {\n  let p = price(n, 7);\n  let shipping = 3;\n  p + tax(p) + shipping\n}\n",
+    )
+    .await;
+    cb.edit("main", &EditRequest { renames: vec![("tax".into(), "vat".into())], author: "human:main".into(), intent: "vat".into(), ..Default::default() })
+        .await
+        .unwrap();
+    let r = merged(&mut cb).await;
+    assert_eq!(both(&r), ["total"]);
+    assert!(r.todos.is_empty(), "{:?}", r.todos);
+    assert_eq!(view(&mut cb, "main", "total").await, "fn total(n: Int): Int {\n  let p = price(n, 7);\n  let shipping = 4;\n  p + vat(p) + shipping\n}");
+}
+
+#[tokio::test]
+async fn a_type_and_the_code_that_makes_it_go_together() {
+    let base = "type Book = { title: Text }\nfn book(t: Text): Book {\n  Book { title: t }\n}\nfn say(b: Book): Text {\n  b.title\n}\n";
+    let one = "type Book = { title: Text, year: Int }\nfn book(t: Text): Book {\n  Book { title: t, year: 1965 }\n}\n";
+    let other = "type Book = { title: Text, author: Text }\nfn book(t: Text): Book {\n  Book { title: t, author: \"Herbert\" }\n}\nfn say(b: Book): Text {\n  b.title ++ \" by \" ++ b.author\n}\n";
+    let mut cb = two(base, one, other).await;
+    let r = merged(&mut cb).await;
+    assert_eq!(both(&r), ["Book", "book"]);
+    assert!(r.todos.is_empty(), "{:?}", r.todos);
+    assert_eq!(view(&mut cb, "main", "Book").await, "type Book = {\n  author: Text,\n  title: Text,\n  year: Int\n}");
+    // The code of only one side follows the type.
+    let (ns, hash) = (names(&mut cb, "main").await, cb.ns_hash_of("main").await.unwrap());
+    let say = cb.get_def(&ns["say"]).await.unwrap();
+    assert!(shadow_lang::core::direct_deps(&say).1.contains(&ns["Book"]), "{hash}");
+}
+
+#[tokio::test]
+async fn changes_that_come_together_again_and_again() {
+    let app = |a: i32, b: i32, c: i32| format!("fn f(x: Int): Int {{\n  let a = x + {a};\n  let b = x + {b};\n  let c = x + {c};\n  a * b * c\n}}\n");
+    let mut cb = two(&app(0, 0, 0), &app(1, 0, 0), &app(0, 1, 0)).await;
+    merged(&mut cb).await;
+    // Both have it all, by a change of their own each. Now both go on.
+    edit(&mut cb, "feature", &app(2, 1, 0)).await;
+    edit(&mut cb, "main", &app(1, 1, 1)).await;
+    let r = merged(&mut cb).await;
+    assert_eq!(both(&r), ["f"]);
+    assert_eq!(view(&mut cb, "main", "f").await + "\n", app(2, 1, 1));
+}
+
+#[tokio::test]
+async fn changes_that_were_put_together_twice_are_no_conflict() {
+    // Two branches that merged the same two changes, each on its own, and went on from there.
+    let app = |a: i32, b: i32, c: i32, d: i32| {
+        format!("fn f(x: Int): Int {{\n  let a = x + {a};\n  let b = x + {b};\n  let c = x + {c};\n  let d = x + {d};\n  a * b * c * d\n}}\n")
+    };
+    let mut cb = two(&app(0, 0, 0, 0), &app(1, 0, 0, 0), &app(0, 1, 0, 0)).await;
+    cb.fork("main", "a").await.unwrap();
+    cb.fork("feature", "b").await.unwrap();
+    cb.merge("feature", "a", "human:morgan").await.unwrap();
+    cb.merge("main", "b", "human:morgan").await.unwrap();
+    edit(&mut cb, "a", &app(1, 1, 1, 0)).await;
+    edit(&mut cb, "b", &app(1, 1, 0, 1)).await;
+    let r = cb.merge("b", "a", "human:morgan").await.unwrap();
+    assert_eq!(both(&r), ["f"]);
+    assert_eq!(view(&mut cb, "a", "f").await + "\n", app(1, 1, 1, 1));
+}
+
+#[tokio::test]
+async fn taking_one_side_back_leaves_the_other() {
+    let base = "fn f(x: Int): Int {\n  let a = x + 1;\n  let b = x + 2;\n  a * b\n}\nfn g(x: Int): Int {\n  let a = x + 1;\n  let b = x + 2;\n  a - b\n}\n";
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", base).await;
+    cb.fork("main", "feature").await.unwrap();
+    edit(&mut cb, "feature", &base.replace("x + 1", "x + 10")).await;
+    let (f, g) = base.split_at(base.find("fn g").unwrap());
+    let on_f = edit(&mut cb, "main", &f.replace("x + 2", "x + 20")).await;
+    edit(&mut cb, "main", &g.replace("x + 2", "x + 20")).await;
+    let r = cb.merge("feature", "main", "human:morgan").await.unwrap();
+    assert_eq!(both(&r), ["f", "g"]);
+    let settled: Vec<String> = cb.changes("main", 2).await.unwrap().changes.into_iter().map(|c| c.intent).collect();
+    assert_eq!(settled.iter().filter(|s| s.starts_with("Keep both changes to ")).count(), 2, "{settled:?}");
+    // What was put together of `g` has nothing to do with the change to `f`.
+    let c = cb.change_id(on_f.patch.as_deref().unwrap()).await.unwrap();
+    let r = cb.back_out(&c, "main", true, "human:morgan").await.unwrap();
+    assert!(r.todos.is_empty());
+    let (f, g) = (view(&mut cb, "main", "f").await, view(&mut cb, "main", "g").await);
+    assert!(f.contains("x + 10") && f.contains("x + 2;"), "{f}");
+    assert!(g.contains("x + 10") && g.contains("x + 20"), "{g}");
+}
+
+#[tokio::test]
+async fn code_that_calls_each_other_is_put_together_at_once() {
+    let base = "fn even(n: Int): Bool {\n  let a = 1;\n  let b = 0;\n  if n == b { true } else { odd(n - a) }\n}\nfn odd(n: Int): Bool {\n  if n == 0 { false } else { even(n - 1) }\n}\nfn half(n: Int): Int {\n  let two = 2;\n  let add = 0;\n  if even(n) { n / two + add } else { 0 }\n}\n";
+    let one = base.replace("let a = 1", "let a = 1 + 0").replace("let two = 2", "let two = 1 + 1");
+    let other = base.replace("let b = 0", "let b = 0 * 1").replace("let add = 0", "let add = 0 * 2");
+    let mut cb = two(base, &one, &other).await;
+    let r = merged(&mut cb).await;
+    assert_eq!(both(&r), ["even", "half"]);
+    assert!(held(&mut cb, "main").await.is_empty());
+    let even = view(&mut cb, "main", "even").await;
+    assert!(even.contains("1 + 0") && even.contains("0 * 1"), "{even}");
+    let ns = names(&mut cb, "main").await;
+    let key = |n: &str| ns[n].split('.').next().unwrap().to_string();
+    assert_eq!(key("even"), key("odd"));
+}
+
+#[tokio::test]
+async fn a_type_its_attributes_and_its_table() {
+    let base = r#"type form.Label = { text: Text }
+impl FieldAttribute<form.Label> {}
+fn form.label(text: Text): form.Label { form.Label { text: text } }
+fn unique<k, r, a: Eq + Column>(f: Field<r, a>): TableRule<k, r> { TableRule { plan: Json.from(Field.path(f)), tables: [] } }
+type Book = { #[form.label("Title")] title: Text, isbn: Text }
+#[unique(.isbn)]
+table books: Table<Int, Book>
+"#;
+    let one = base
+        .replace("isbn: Text }", "isbn: Text, #[default(0), form.label(\"Year\")] year: Int }")
+        .replace("#[unique(.isbn)]", "#[unique(.isbn)]\n#[unique(.year)]");
+    let other = base
+        .replace("isbn: Text }", "isbn: Text, #[default(\"\"), form.label(\"Author\")] author: Text }")
+        .replace("#[unique(.isbn)]", "#[unique(.author)]\n#[unique(.isbn)]");
+    let mut cb = two(base, &one, &other).await;
+    let r = merged(&mut cb).await;
+    assert_eq!(both(&r), ["Attributes.Book", "Book", "books"]);
+    assert!(held(&mut cb, "main").await.is_empty() && r.todos.is_empty());
+    let ns = names(&mut cb, "main").await;
+    let docs = cb.doc_map("main").await.unwrap();
+    let book = cb.view_with_docs(&ns, &docs, "Book").await.unwrap();
+    for part in ["#[default(\"\"), form.label(\"Author\")] author", "#[default(0), form.label(\"Year\")] year", "#[form.label(\"Title\")] title"] {
+        assert!(book.contains(part), "{part}: {book}");
+    }
+    assert_eq!(cb.view(&ns, "books").await.unwrap(), "#[unique(.author)]\n#[unique(.isbn)]\n#[unique(.year)]\ntable books: Table<Int, Book>");
+}
+
+#[tokio::test]
+async fn a_type_keeps_what_only_one_side_says_of_its_fields() {
+    let base = r#"type form.Label = { text: Text }
+impl FieldAttribute<form.Label> {}
+fn form.label(text: Text): form.Label { form.Label { text: text } }
+type Book = { #[form.label("Title")] title: Text, isbn: Text }
+"#;
+    let one = base.replace("isbn: Text }", "isbn: Text, year: Int }");
+    let other = base.replace("isbn: Text }", "isbn: Text, author: Text }").replace("\"Title\"", "\"Name\"");
+    let mut cb = two(base, &one, &other).await;
+    let r = merged(&mut cb).await;
+    assert_eq!(both(&r), ["Book"]);
+    let ns = names(&mut cb, "main").await;
+    let docs = cb.doc_map("main").await.unwrap();
+    let book = cb.view_with_docs(&ns, &docs, "Book").await.unwrap();
+    assert!(["author: Text", "isbn: Text", "year: Int", "#[form.label(\"Name\")] title"].iter().all(|part| book.contains(part)), "{book}");
+}
+
+#[tokio::test]
+async fn an_impl_and_who_may_look_inside() {
+    let base = "trait Say<a> {\n  fn short(x: a): Text\n  fn long(x: a): Text\n}\nopaque type Id = { raw: Int } for id.of, id.raw\nfn id.of(n: Int): Id { Id { raw: n } }\nfn id.raw(x: Id): Int { x.raw }\nimpl Say<Id> {\n  fn short(x: Id): Text { \"id\" }\n  fn long(x: Id): Text { \"an id\" }\n}\n";
+    let one = base.replace("\"id\"", "Int.toText(id.raw(x))").replace("for id.of, id.raw", "for id.of, id.raw, id.next")
+        + "fn id.next(x: Id): Id { Id { raw: x.raw + 1 } }\n";
+    let other =
+        base.replace("\"an id\"", "\"id \" ++ Int.toText(id.raw(x))").replace("raw: Int }", "raw: Int, by: Text }").replace("raw: n }", "raw: n, by: \"\" }");
+    let mut cb = two(base, &one, &other).await;
+    let r = merged(&mut cb).await;
+    assert_eq!(both(&r), ["Say.Id"]);
+    // The new code of one side doesn't know the field that the other added.
+    assert_eq!(r.todos.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["id.next"]);
+    let text = view(&mut cb, "main", "Say.Id").await;
+    assert!(text.contains("\"id \" ++") && text.contains("{\n    Int.toText(id.raw(x))"), "{text}");
+    assert_eq!(view(&mut cb, "main", "Id").await, "opaque type Id = {\n  by: Text,\n  raw: Int\n} for id.next, id.of, id.raw");
+}
+
+/// What a branch of the random test has of what somebody wrote last: when that was, and what.
+type Has = BTreeMap<(usize, &'static str), (usize, String)>;
+
+/// Three people who each keep to lines of their own: whatever they merge in whatever order, nobody
+/// is ever asked, and every branch has the newest of what it was brought.
+#[tokio::test]
+async fn people_who_keep_to_their_own_lines_are_never_asked() {
+    const WHO: [&str; 3] = ["main", "one", "two"];
+    let mut merges = 0;
+    for seed in 1..=12 {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ (seed * 7919));
+        let mut cb = fresh().await;
+        let f = |i: usize| format!("fn f{i}(x: Int): Int {{\n  let main = x;\n  let one = x;\n  let two = x;\n  List.sum([main, one, two])\n}}\n");
+        edit(&mut cb, "main", &(0..4).map(f).collect::<String>()).await;
+        let mut has: Has = BTreeMap::new();
+        for i in 0..4 {
+            has.insert((i, "name"), (0, format!("f{i}")));
+            WHO.iter().for_each(|w| drop(has.insert((i, w), (0, "x".into()))));
+        }
+        let mut of: BTreeMap<&str, Has> = WHO.iter().map(|w| (*w, has.clone())).collect();
+        for b in &WHO[1..] {
+            cb.fork("main", b).await.unwrap();
+        }
+        let mut did = vec![];
+        for step in 1..=24 {
+            let who = WHO[rng.below(3)];
+            let i = rng.below(4);
+            // A new name for what somebody else changes at the same time is a conflict.
+            let newest = |k: &(usize, &str)| of.values().all(|has| has[k].0 <= of[who][k].0);
+            let (is_free, is_known) = (of[who].keys().filter(|k| k.0 == i).all(newest), newest(&(i, "name")));
+            let has = of.get_mut(who).unwrap();
+            let name = has[&(i, "name")].1.clone();
+            match rng.below(8) {
+                0..=2 => {
+                    let from = WHO[rng.below(3)];
+                    did.push(format!("{who} merges {from}"));
+                    if from == who {
+                        continue;
+                    }
+                    let theirs = of[from].clone();
+                    let has = of.get_mut(who).unwrap();
+                    for (k, v) in theirs {
+                        if has[&k].0 < v.0 {
+                            has.insert(k, v);
+                        }
+                    }
+                    let r = cb.merge(from, who, "human:morgan").await.unwrap_or_else(|e| panic!("{did:#?}\n{e}"));
+                    assert!(r.todos.is_empty(), "{did:#?}\n{:?}", r.todos);
+                    merges += usize::from(!r.both.is_empty());
+                }
+                3 if who == "main" && is_free => {
+                    let to = format!("f{i}v{step}");
+                    did.push(format!("{who}: {name} is {to}"));
+                    cb.edit(who, &EditRequest { renames: vec![(name, to.clone())], author: "human:main".into(), intent: to.clone(), ..Default::default() })
+                        .await
+                        .unwrap();
+                    has.insert((i, "name"), (step, to));
+                }
+                _ if !is_known => {}
+                // One more of the numbers at the end, or another line that may call other code.
+                4 => {
+                    did.push(format!("{who}: {name} adds {step}"));
+                    let code = view(&mut cb, who, &name).await;
+                    let at = code.rfind(']').unwrap();
+                    edit(&mut cb, who, &format!("{}, {step}{}", &code[..at], &code[at..])).await;
+                    // Every number is one more thing to have.
+                    let more: &'static str = Box::leak(format!("+{step}").into_boxed_str());
+                    for has in of.values_mut() {
+                        has.insert((i, more), (0, String::new()));
+                    }
+                    of.get_mut(who).unwrap().insert((i, more), (step, step.to_string()));
+                }
+                _ => {
+                    // Code only calls code of a lower number.
+                    let call = (i > 0).then(|| rng.below(i)).map(|j| format!(" + {{{j}}}(x)")).unwrap_or_default();
+                    let line = format!("x + {step}{call}");
+                    did.push(format!("{who}: {name} says {line}"));
+                    has.insert((i, who), (step, line.clone()));
+                    let said = with_names(has, &line);
+                    let code = view(&mut cb, who, &name).await;
+                    let lines: Vec<String> = code
+                        .lines()
+                        .map(|l| if l.starts_with(&format!("  let {who} = ")) { format!("  let {who} = {said};") } else { l.to_string() })
+                        .collect();
+                    edit(&mut cb, who, &lines.join("\n")).await;
+                }
+            }
+            let has = &of[who];
+            assert_eq!(held(&mut cb, who).await, Vec::<String>::new(), "{did:#?}");
+            for i in 0..4 {
+                let code = view(&mut cb, who, &has[&(i, "name")].1).await;
+                for w in WHO {
+                    let line = format!("  let {w} = {};", with_names(has, &has[&(i, w)].1));
+                    assert!(code.contains(&line), "{did:#?}\n{line} is not in\n{code}");
+                }
+                let mut numbers: Vec<&str> =
+                    has.iter().filter(|((f, k), (_, n))| *f == i && k.starts_with('+') && !n.is_empty()).map(|(_, (_, n))| n.as_str()).collect();
+                let list = &code[code.rfind('[').unwrap() + 1..code.rfind(']').unwrap()];
+                let mut there: Vec<&str> = list.split(',').map(str::trim).filter(|n| !WHO.contains(n)).collect();
+                numbers.sort();
+                there.sort();
+                assert_eq!(there, numbers, "{did:#?}\n{code}");
+            }
+            let (ptr, _) = cb.get_branch(who).await.unwrap().unwrap();
+            let heads = cb.branch_heads(&ptr).await.unwrap();
+            assert_eq!(cb.materialize(&heads).await.unwrap(), names(&mut cb, who).await, "{did:#?}");
+        }
+    }
+    assert!(merges > 20, "{merges}");
+}
+
+/// A line of the random test, which calls code by its number, with the names it has here.
+fn with_names(has: &Has, line: &str) -> String {
+    (0..4).fold(line.to_string(), |line, i| line.replace(&format!("{{{i}}}"), &has[&(i, "name")].1))
+}
+
+#[tokio::test]
+async fn a_look_at_a_merge_writes_nothing() {
+    let mut cb = two(APP, &ago("min", "yesterday"), &ago("minutes", "a day ago")).await;
+    let before = cb.store.list("").await.unwrap();
+    let (ptr, _) = cb.get_branch("feature").await.unwrap().unwrap();
+    let heads = cb.branch_heads(&ptr).await.unwrap();
+    let p = cb.preview("main", &heads).await.unwrap();
+    assert_eq!(p.both.len(), 1);
+    // It brings what the branch has. That somebody puts it together is no change of the branch's.
+    assert_eq!(p.changes.iter().map(|c| c.intent.as_str()).collect::<Vec<_>>(), ["by feature"]);
+    assert_eq!(cb.incoming("main", &heads).await.unwrap(), p.changes);
+    assert_eq!(cb.store.list("").await.unwrap(), before);
+}
