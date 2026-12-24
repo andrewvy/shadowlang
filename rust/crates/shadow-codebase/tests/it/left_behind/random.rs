@@ -2,6 +2,7 @@
 //! and merged, and what stays behind each time must not fit.
 
 use super::*;
+use shadow_codebase::Naming;
 
 struct Rng(u64);
 
@@ -28,7 +29,7 @@ enum Field {
 
 /// Types, functions from one to another, impls and a table, all as they were last written.
 #[derive(Clone, Default, Debug)]
-struct World {
+pub(super) struct World {
     types: Vec<Field>,
     /// What each function takes and gives.
     functions: BTreeMap<String, (usize, usize)>,
@@ -40,6 +41,11 @@ struct World {
 const TYPES: usize = 3;
 
 impl World {
+    /// One that nothing is written in by chance.
+    pub(super) fn of(texts: BTreeMap<String, String>) -> World {
+        World { texts, ..World::default() }
+    }
+
     fn has(&self, name: &str) -> bool {
         self.texts.contains_key(name) && !self.behind.contains(name)
     }
@@ -176,7 +182,7 @@ fn behind(n: &NsMap) -> BTreeSet<String> {
 
 /// What is behind can't be saved as it was written, not on its own nor with the rest that is. All
 /// else is what saving its text gives.
-async fn nothing_fits(cb: &mut Codebase, branch: &str, w: &mut World, after: &str) {
+pub(super) async fn nothing_fits(cb: &mut Codebase, branch: &str, w: &mut World, after: &str) {
     let n = ns_of(cb, branch).await;
     cb.load_ns(&n).await.unwrap();
     assert_eq!(n.keys().collect::<Vec<_>>(), w.texts.keys().collect::<Vec<_>>(), "{after}");
@@ -209,7 +215,12 @@ async fn nothing_fits(cb: &mut Codebase, branch: &str, w: &mut World, after: &st
             let refers = cb.refers(&naming, name, &r.ns[name]);
             n.written()[name].values().flat_map(Called::names).all(|w| refers.iter().any(|(_, names)| names.contains(&Some(w.as_str()))))
         };
-        if r.ops.is_empty() || !names.iter().all(|n| goes_by(n)) {
+        // Or another one that is behind would be so on more than now, which it isn't for good.
+        let moved: BTreeSet<&String> = n.iter().filter(|(x, h)| r.ns.get(*x) != Some(h)).map(|(_, h)| h).collect();
+        let on_moved = |of: &NsMap, naming: &Naming, x: &String| cb.refers(naming, x, &of[x]).iter().any(|(h, _)| moved.contains(h));
+        let for_good = |x: &String| n.written()[x].values().any(|kept| kept.names().iter().all(|w| !n.contains_key(w)));
+        let leaves = |x: &String| !names.contains(&x) && !for_good(x) && on_moved(&n, &cb.naming(&n), x) && on_moved(&r.ns, &naming, x);
+        if r.ops.is_empty() || !names.iter().all(|n| goes_by(n)) || w.behind.iter().any(leaves) {
             continue;
         }
         let old: Vec<_> = {
@@ -231,14 +242,14 @@ async fn nothing_fits(cb: &mut Codebase, branch: &str, w: &mut World, after: &st
 
 /// The same codebase twice: with all of it loaded, and with each change made by a process of its own,
 /// which loads only what it needs.
-struct Twice {
-    whole: Codebase,
+pub(super) struct Twice {
+    pub(super) whole: Codebase,
     store: Arc<dyn ObjectStore>,
     index: PathBuf,
 }
 
 impl Twice {
-    async fn new(index: PathBuf) -> Twice {
+    pub(super) async fn new(index: PathBuf) -> Twice {
         let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
         let twice = Twice { whole: fresh().await, store, index };
         twice.partly().init().await.unwrap();
@@ -252,36 +263,48 @@ impl Twice {
         cb
     }
 
-    async fn fork(&mut self, from: &str, to: &str) {
+    pub(super) async fn fork(&mut self, from: &str, to: &str) {
         self.whole.fork(from, to).await.unwrap();
         self.partly().fork(from, to).await.unwrap();
     }
 
-    async fn edit(&mut self, branch: &str, req: &EditRequest) -> CbResult<EditResult> {
+    pub(super) async fn edit(&mut self, branch: &str, req: &EditRequest) -> CbResult<EditResult> {
         let r = self.whole.edit(branch, req).await;
         same(&r, &self.partly().edit(branch, req).await, req.source.as_deref().unwrap_or("a delete"));
         self.waits(branch, r.as_ref().map_or(&[], |r| &r.todos)).await;
         r
     }
 
-    async fn merge(&mut self, from: &str, into: &str) -> EditResult {
+    pub(super) async fn merge(&mut self, from: &str, into: &str) -> EditResult {
         let r = self.whole.merge(from, into, "agent:a").await;
         same(&r, &self.partly().merge(from, into, "agent:a").await, "a merge");
         self.waits(into, r.as_ref().map_or(&[], |r| &r.todos)).await;
         r.unwrap()
     }
 
-    /// What these to-dos say has to follow first is on an older version itself. None is about two types
-    /// that read the same.
+    /// What these to-dos say has to follow first is on an older version itself, and whoever goes from
+    /// one to the next comes to something to change. None is about two types that read the same.
     async fn waits(&mut self, branch: &str, todos: &[Todo]) {
         let n = ns_of(&mut self.whole, branch).await;
+        let mut first: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for t in todos {
             let why = t.error.split("; it ").next().unwrap();
             let told: Vec<&str> = why.split('`').collect();
             assert!(!why.starts_with("mismatched types") || told.get(1) != told.get(3), "{}: {}", t.name, t.error);
+            let why = why.split_once(" would not: ").map_or(why, |(_, why)| why);
             let Some(names) = why.strip_prefix("it uses ").and_then(|e| e.strip_suffix(" to follow first")) else { continue };
             let names: Vec<&str> = names.split('`').skip(1).step_by(2).collect();
             assert!(!names.is_empty() && names.iter().all(|w| *w != t.name && behind(&n).contains(*w)), "{}: {}\n{:#?}", t.name, t.error, n.written());
+            first.insert(&t.name, names);
+        }
+        for t in todos {
+            let mut on = vec![t.name.as_str()];
+            let mut i = 0;
+            while let Some(more) = on.get(i).and_then(|x| first.get(x)) {
+                on.extend(more.iter().filter(|w| !on.contains(w)).copied().collect::<Vec<_>>());
+                i += 1;
+            }
+            assert!(i < on.len(), "{}: each of these waits for another: {todos:#?}", t.name);
         }
     }
 }

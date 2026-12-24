@@ -7,12 +7,15 @@
 //! An edit is worked out without any such code first. If that moves something this code names, or
 //! an impl, or who may look inside a type, it is worked out once more with all of it on the
 //! versions of now. Whatever doesn't fit them then is out of the next try, until the rest fits.
+//! What is out may still fit what became of the others, so some are tried again, each on its own.
 //! Nobody else pays for that: no edit fails for it, and no other code is left behind.
 
+use crate::batch::{Around, Batch, holds_up};
 use crate::edit::{Arrived, EditRequest, Edited, Todo, called_in, comp_of, tarjan};
-use crate::env::{PendTable, impl_key, table_value_type};
+use crate::env::{EnvBase, Pend, PendTable, Pending, PendingTables, impl_key, table_value_type};
 use crate::impls::ImplFor;
-use crate::names::{Naming, Refs, by_name};
+use crate::names::{Came, Naming, Refs, by_name};
+use crate::sorts::Declared;
 use crate::{Called, CbResult, Codebase, Kind, NsMap};
 use indexmap::map::Entry;
 use indexmap::{IndexMap, IndexSet};
@@ -40,7 +43,36 @@ pub(crate) struct Behind {
     /// The edit moved or deleted code that got to it, which may be what it had to wait for.
     freed: bool,
     /// Why it doesn't fit the version of now, where that was tried.
-    why: Option<String>,
+    why: Option<Why>,
+}
+
+/// Why something has to stay behind.
+#[derive(Debug, Clone)]
+pub(crate) struct Why {
+    pub text: String,
+    /// What has to follow first, where that is all that is wrong.
+    pub waits: Vec<String>,
+    /// What would not fit it.
+    hurts: Option<String>,
+}
+
+impl Why {
+    pub(crate) fn new(text: String, waits: Vec<String>) -> Why {
+        Why { text, waits, hurts: None }
+    }
+
+    /// The others that it has to do with.
+    fn on(&self) -> impl Iterator<Item = &String> {
+        self.waits.iter().chain(&self.hurts)
+    }
+}
+
+/// What some tries of an edit left out.
+struct Out {
+    why: Why,
+    /// The try that it is out since, and the one that said why.
+    went: usize,
+    told: usize,
 }
 
 impl Edited {
@@ -61,22 +93,55 @@ impl Codebase {
             return without;
         }
         let end = self.unsent.len();
-        let (mut but, mut why): (HashSet<String>, HashMap<String, String>) = Default::default();
+        let (mut but, mut outs): (HashSet<String>, IndexMap<String, Out>) = Default::default();
         let mut with = None;
-        for tried in 0..TRIES {
+        let mut tried = 0;
+        while tried < TRIES {
             let r = self.compute_edit_once(base, req, arrived, Some(&but)).await;
             let out = self.out_of_it(without.as_ref().ok(), &r, &but, tried);
+            tried += 1;
             if out.as_ref().is_some_and(IndexMap::is_empty) {
-                with = r.ok();
+                with = r.ok().map(|r| (r, tried));
                 break;
             }
             self.unsent.truncate(end);
             let Some(out) = out.filter(|out| out.keys().any(|n| !but.contains(n))) else { break };
             but.extend(out.keys().cloned());
-            why.extend(out);
+            for (n, why) in out {
+                let went = outs.get(&n).map_or(tried, |o| o.went);
+                outs.insert(n, Out { why, went, told: tried });
+            }
+        }
+        // Some may go on after all, now that it is known what became of the others: each is tried
+        // once more, on its own.
+        'again: while but.len() > 1
+            && let Some((r, last)) = &with
+        {
+            for n in self.unsure(r, *last, &mut outs).await? {
+                if tried == TRIES {
+                    break 'again;
+                }
+                but.remove(&n);
+                let mark = self.unsent.len();
+                let next = self.compute_edit_once(base, req, arrived, Some(&but)).await;
+                let mut out = self.out_of_it(without.as_ref().ok(), &next, &but, TRIES);
+                tried += 1;
+                let still = next.as_ref().ok().and_then(|r| r.behind.iter().find(|b| b.name == n));
+                if out.as_ref().is_some_and(IndexMap::is_empty) && still.is_none() {
+                    self.unsent.drain(end..mark);
+                    outs.shift_remove(&n);
+                    with = next.ok().map(|r| (r, tried));
+                    continue 'again;
+                }
+                let why = still.and_then(|b| b.why.clone()).or_else(|| out.as_mut()?.shift_remove(&n));
+                self.unsent.truncate(mark);
+                tell(&mut outs, r, &n, why, tried);
+                but.insert(n);
+            }
+            break;
         }
         let mut r = match with {
-            Some(mut r) => {
+            Some((mut r, _)) => {
                 self.unsent.drain(start..end);
                 // Something else went on without what was left behind before: that is no news.
                 if let Ok(w) = &without {
@@ -88,14 +153,96 @@ impl Codebase {
         };
         // What was there before stays for the reason that keeps it from going on, whatever else moved.
         let told: HashSet<String> = r.todos.iter().map(|t| t.name.clone()).collect();
-        r.todos.iter_mut().for_each(|t| why.remove(&t.name).into_iter().for_each(|why| t.error = why));
+        for t in &mut r.todos {
+            let Some(Out { why, .. }) = outs.shift_remove(&t.name) else { continue };
+            t.error = why.text;
+            r.waits.remove(&t.name);
+            r.waits.extend((!why.waits.is_empty()).then(|| (t.name.clone(), why.waits)));
+        }
         // A merge says what it leaves behind, not the rest of it.
         if arrived.is_none() {
             let still = r.behind.iter().filter(|b| b.news && !told.contains(&b.name));
-            let still = still.filter_map(|b| Some(Todo { name: b.name.clone(), hash: b.hash.clone(), error: b.why.clone().or_else(|| why.remove(&b.name))? }));
+            let still = still.filter_map(|b| {
+                let why = b.why.clone().or_else(|| Some(outs.shift_remove(&b.name)?.why))?;
+                Some(Todo { name: b.name.clone(), hash: b.hash.clone(), error: why.text })
+            });
             r.todos.extend(still);
         }
         Ok(r)
+    }
+
+    /// Those that are out of it and may go on after all, as the edit `r` came out in the `last` try:
+    /// what one was told to wait for has gone on, or something that it uses was taken to go on then,
+    /// and does not. That may be another version of it by now, which would do. Most of them don't fit
+    /// what is there now whatever the others do. That is found out here, for much less than a try
+    /// takes, and `outs` says why.
+    async fn unsure(&mut self, r: &Edited, last: usize, outs: &mut IndexMap<String, Out>) -> CbResult<Vec<String>> {
+        let (naming, cycles) = (self.naming(&r.ns), cycles(&r.ns));
+        let gone_on = |o: &Out| o.why.on().any(|on| !r.leaves(on));
+        let stays = |n: &String, o: &Out| {
+            let mut used = self.called_by(&naming, &cycles, n);
+            used.retain(|u, older| u != n && (*older || o.why.on().all(|on| on != u)));
+            used.keys().any(|u| outs.get(u).is_some_and(|u| u.went >= o.told))
+        };
+        let old = outs.iter().filter(|(_, o)| o.told < last);
+        let mut found: Vec<(bool, String)> = old.filter(|(n, o)| gone_on(o) || stays(n, o)).map(|(n, o)| (!gone_on(o), n.clone())).collect();
+        if found.is_empty() {
+            return Ok(vec![]);
+        }
+        found.sort();
+        // Each as it is once it alone follows the names that it was written with. For what is no
+        // function or test it takes a try to know.
+        let (ns, refs) = (&r.ns, Refs::new(naming, IndexMap::new(), Came::default()));
+        let mut refs = refs.catch_up(outs.keys().cloned().collect(), &[]);
+        let mut news: Vec<(String, Option<Pend>)> = vec![];
+        for (_, n) in found {
+            refs.let_go(&n);
+            let kind = self.kind_of(&ns[&n]).filter(|k| matches!(k, Kind::Fn | Kind::Test));
+            let d = kind.and_then(|_| self.term(&ns[&n]));
+            let new = d.map(|d| Pend::new(self.derived(ns, &refs, &n, &ns[&n], &d, &|_| false), kind == Some(Kind::Test)));
+            refs.hold_back(&n);
+            news.push((n, new));
+        }
+        let mut defs: Vec<Arc<TermDef>> = news.iter().filter_map(|(_, new)| Some(new.as_ref()?.d.clone())).collect();
+        self.load_callees(ns, defs.iter().map(|d| &**d)).await?;
+        defs.extend(self.load_followed(ns, &refs, defs.clone()).await?.into_iter().map(Arc::new));
+        let base = EnvBase::new(self, ns);
+        self.load_reached_by(ns, &Pending::new(), &PendingTables::new(), &base, &defs.iter().map(|d| &**d).collect::<Vec<_>>()).await?;
+        let mut out = vec![];
+        for (n, new) in news {
+            refs.let_go(&n);
+            let why = new.and_then(|new| self.alone(ns, &refs, &base, &n, new));
+            refs.hold_back(&n);
+            match why {
+                Some(_) => tell(outs, r, &n, why, last),
+                None => out.push(n),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Why `n` doesn't fit what the names that it was written with hold in `ns`, if it alone follows
+    /// them (`refs`) and is this then.
+    fn alone(&self, ns: &NsMap, refs: &Refs, base: &EnvBase, n: &str, new: Pend) -> Option<Why> {
+        let (edited, req) = (IndexSet::new(), EditRequest::default());
+        let apart = self.apart(ns, refs, &Declared::new(), n, &ns[n]).into_iter().map(|why| (n.to_string(), why)).collect();
+        let around = Around::new(self, ns, refs, base, &edited, &apart, &req);
+        let mut batch = Batch::default();
+        batch.pending.insert(n.to_string(), new);
+        batch.check_edited(&around);
+        batch.check_dependents(&around);
+        batch.reverted.pop().map(|r| Why::new(r.error, r.waits))
+    }
+
+    /// The names that `n` calls what it refers to by, and whether each holds something else by now.
+    fn called_by(&self, naming: &Naming, cycles: &HashMap<&str, Vec<&String>>, n: &str) -> IndexMap<String, bool> {
+        let mut out = IndexMap::new();
+        for h in self.direct(naming.ns, cycles, n) {
+            for w in naming.called(n, &h).into_iter().flatten() {
+                *out.entry(w.to_string()).or_default() |= naming.ns.get(w) != Some(&h);
+            }
+        }
+        out
     }
 
     /// Whether something that is still behind after the edit `r` of `before` may fit now.
@@ -107,11 +254,12 @@ impl Codebase {
 
     /// Who has to stay behind after the try `r`, in which all `but` these went on, and why. Nobody
     /// if it will do, and None if nothing says who. `without` is the edit without any of them.
-    fn out_of_it(&self, without: Option<&Edited>, r: &CbResult<Edited>, but: &HashSet<String>, tried: usize) -> Option<IndexMap<String, String>> {
+    fn out_of_it(&self, without: Option<&Edited>, r: &CbResult<Edited>, but: &HashSet<String>, tried: usize) -> Option<IndexMap<String, Why>> {
         let r = match r {
             Ok(r) => r,
             Err(e) => {
-                return Some(wrong_in(e).iter().flat_map(|(n, why)| self.held_up(without, but, n, why)).collect())
+                let own = |(n, why): (String, String)| (n, Why::new(why, vec![]));
+                return Some(wrong_in(e).into_iter().map(own).flat_map(|(n, why)| self.held_up(without, but, &n, &why)).collect())
                     .filter(|out: &IndexMap<_, _>| !out.is_empty());
             }
         };
@@ -123,8 +271,8 @@ impl Codebase {
             let by_name: IndexMap<String, &Behind> = stay.iter().map(|b| (b.name.clone(), *b)).collect();
             let cycles = cycles(&r.ns);
             let waits_for = |b: &Behind| -> IndexSet<String> {
-                let named = self.direct(&r.ns, &cycles, &b.name).into_iter().flat_map(|h| naming.called(&b.name, &h)).flatten();
-                named.filter(|n| by_name.get(*n).is_some_and(|on| on.more)).map(str::to_string).collect()
+                let used = self.called_by(&naming, &cycles, &b.name).into_keys();
+                used.filter(|n| by_name.get(n).is_some_and(|on| on.more)).collect()
             };
             let waits: HashMap<String, IndexSet<String>> = stay.iter().map(|b| (b.name.clone(), waits_for(b))).collect();
             let rings = tarjan(&by_name.keys().cloned().collect::<Vec<_>>(), &waits);
@@ -133,8 +281,15 @@ impl Codebase {
             return Some(first.flatten().filter_map(|n| and_why(&by_name[&n])).collect());
         }
         let mut out = IndexMap::new();
-        for t in without.into_iter().flat_map(|w| r.todos.iter().filter(|t| !w.leaves(&t.name))) {
-            let by = self.held_up(without, but, &t.name, &t.error);
+        // What is on an older version of something anyway is no reason: it may not be able to follow
+        // anything, as code can't that uses something which is gone.
+        let left = |w: &Edited, n: &str| w.leaves(n) || self.is_behind(&self.naming(&w.ns), n);
+        let mut hurt: Vec<&Todo> = without.into_iter().flat_map(|w| r.todos.iter().filter(|t| !left(w, &t.name))).collect();
+        // Those that something is wrong with say more than those that wait for them.
+        hurt.sort_by_key(|t| !r.waits.contains_key(&t.name));
+        for t in hurt {
+            let why = Why::new(t.error.clone(), r.waits.get(&t.name).cloned().unwrap_or_default());
+            let by = self.held_up(without, but, &t.name, &why);
             if by.is_empty() {
                 return None;
             }
@@ -148,11 +303,11 @@ impl Codebase {
 
     /// Who can't go on because `n` wouldn't check then, for this reason: what it gets to by the
     /// names it uses. An impl may have no name there.
-    fn held_up(&self, without: Option<&Edited>, but: &HashSet<String>, n: &str, why: &str) -> Vec<(String, String)> {
+    fn held_up(&self, without: Option<&Edited>, but: &HashSet<String>, n: &str, why: &Why) -> Vec<(String, Why)> {
         let Some(without) = without else { return vec![] };
         let left: Vec<&Behind> = without.behind.iter().filter(|b| !but.contains(&b.name)).collect();
         if left.iter().any(|b| b.name == n) {
-            return vec![(n.to_string(), why.to_string())];
+            return vec![(n.to_string(), why.clone())];
         }
         let naming = self.naming(&without.ns);
         let used = self.gets_to(&naming, [n].into_iter(), &|n| left.iter().any(|b| b.name == n));
@@ -160,7 +315,8 @@ impl Codebase {
         if by.is_empty() {
             by = left.into_iter().filter(|b| self.kind_of(&b.hash) == Some(Kind::Impl)).collect();
         }
-        by.into_iter().map(|b| (b.name.clone(), format!("it fits again, but `{n}` would not: {why}"))).collect()
+        let why = Why { text: holds_up(n, &why.text), waits: vec![], hurts: Some(n.to_string()) };
+        by.into_iter().map(|b| (b.name.clone(), why.clone())).collect()
     }
 
     /// The names that the code of `from` gets to by those it uses, up to where it `ends`.
@@ -213,7 +369,7 @@ impl Codebase {
         refs: &Refs,
         wrote: &dyn Fn(&str) -> bool,
         by_impl: &IndexSet<String>,
-        why: &mut IndexMap<String, String>,
+        why: &mut IndexMap<String, Why>,
     ) -> Vec<Behind> {
         let before = refs.before();
         if before.ns.written().is_empty() {
@@ -344,12 +500,12 @@ impl Codebase {
                 break;
             }
             let new = names.into_iter().filter(|n| seen.insert(n.clone()));
-            let next: Vec<TermDef> = new
-                .filter_map(|n| match self.followed(ns, refs, &versions, &n)? {
-                    Followed::Term(d) => Some(*d),
-                    Followed::Table(_) => None,
-                })
-                .collect();
+            let followed = new.filter_map(|n| match self.followed(ns, refs, &versions, &n)? {
+                Followed::Term(d) => Some((&ns[&n], *d)),
+                Followed::Table(_) => None,
+            });
+            let (are, next): (Vec<&String>, Vec<TermDef>) = followed.unzip();
+            self.load_impls_used(are).await?;
             self.load_callees(ns, &next).await?;
             names = next.iter().flat_map(called_in).collect();
             out.extend(next);
@@ -361,6 +517,29 @@ impl Codebase {
 /// Why code stays as it is that uses something which has no name any more.
 pub(crate) fn uses_gone(name: &str) -> String {
     format!("uses {}, which is gone; it keeps running the old version until you change it", tick(name))
+}
+
+/// Note why `n` stays out of it after all, as of this try. `r` is how the edit came out without it.
+fn tell(outs: &mut IndexMap<String, Out>, r: &Edited, n: &str, why: Option<Why>, tried: usize) {
+    // Of some that could only go on together each waits for the next one, on its own.
+    let why = why.filter(|why| !leads_to(n, why, outs, r));
+    let o = &mut outs[n];
+    o.told = tried;
+    o.why = why.unwrap_or_else(|| o.why.clone());
+}
+
+/// Whether whoever goes from this `why` to what has to follow first, and on from there, comes to `n`.
+fn leads_to(n: &str, why: &Why, outs: &IndexMap<String, Out>, r: &Edited) -> bool {
+    let mut on: IndexSet<&String> = why.on().collect();
+    let mut i = 0;
+    while let Some(next) = on.get_index(i).copied() {
+        match outs.get(next) {
+            Some(o) => on.extend(o.why.on()),
+            None => on.extend(r.waits.get(next).into_iter().flatten()),
+        }
+        i += 1;
+    }
+    on.iter().any(|on| *on == n)
 }
 
 /// The definitions that an error is about, and what is wrong with each.

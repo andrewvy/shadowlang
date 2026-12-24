@@ -233,6 +233,13 @@ impl Codebase {
         used.filter(|x| self.kind_of(x) == Some(Kind::Impl)).collect()
     }
 
+    /// Load the impls that these definitions go by, also those that no name has any more.
+    pub(crate) async fn load_impls_used(&mut self, hashes: Vec<&String>) -> CbResult<()> {
+        let used = hashes.into_iter().filter_map(|h| self.info(h)).flat_map(|i| i.deps.clone());
+        let unread: IndexSet<String> = used.filter(|x| self.term(x).is_none() && self.kind_of(x).is_none_or(|k| k == Kind::Impl)).collect();
+        self.load_shallow(unread).await
+    }
+
     /// The impls that code goes by among the definitions of `ns` that are loaded.
     pub(crate) fn own_impls(&self, ns: &NsMap) -> OwnImpls {
         let impls = ns.iter().filter(|(_, h)| self.kind_of(h) == Some(Kind::Impl));
@@ -347,10 +354,20 @@ impl Codebase {
         let hash_now = |k: &String| now.get(k).and_then(|i| i.hash.as_ref());
         let old: HashSet<&String> = before.iter().filter(|(k, i)| hash_now(k) != i.hash.as_ref()).filter_map(|(_, i)| i.hash.as_ref()).collect();
         let terms: Vec<(&String, &String)> = terms.iter().copied().filter(|(n, _)| !new.is_empty() || !old.is_empty() || came(n)).collect();
-        // Which of the definitions that code from elsewhere uses are impls: some may have no name here.
-        let used = terms.iter().filter(|(n, _)| came(n)).filter_map(|(_, h)| self.info(h)).flat_map(|i| i.deps.clone());
-        let unread: IndexSet<String> = used.filter(|x| self.term(x).is_none() && self.kind_of(x).is_none_or(|k| k == Kind::Impl)).collect();
+        // Which of the definitions that this code uses are impls: some may have no name here. Code from
+        // elsewhere may use them, and code whose type has had none since then.
+        let mut unread: IndexSet<String> = IndexSet::new();
+        for (n, h) in &terms {
+            let may = |x: &&String| match self.kind_of(x) {
+                Some(kind) => came(n) && kind == Kind::Impl && self.term(x).is_none(),
+                None => came(n) || !new.is_empty(),
+            };
+            unread.extend(self.info(h).into_iter().flat_map(|i| i.deps.iter().filter(may).cloned().collect::<Vec<_>>()));
+        }
         self.load_shallow(unread).await?;
+        // Is `x`, which `n` uses, an impl other than the one that counts?
+        let stray =
+            |cb: &Codebase, n: &str, x: &String| old.contains(x) || cb.impl_for(x).is_some_and(|k| (came(n) || new.contains(&k)) && hash_now(&k) != Some(x));
         let near: Vec<(&String, &String)> = {
             let (mut of_new, mut of_all) = (self.holders(new.iter().copied()), self.holders(all.iter().copied()));
             // Code may go by one of these and not say so.
@@ -358,16 +375,14 @@ impl Codebase {
             let (new_quiet, any_quiet) = (quiet(&new), quiet(&all));
             let mut near = |n: &str, h: &str| {
                 let (holders, quiet) = if came(n) { (&mut of_all, any_quiet) } else { (&mut of_new, new_quiet) };
-                self.info(h).is_some_and(|i| {
-                    i.deps.iter().any(|x| old.contains(x) || self.is_type_hash(x) && holders.has(x) || came(n) && self.kind_of(x) == Some(Kind::Impl))
-                }) || quiet && holders.met_by(h)
+                self.info(h).is_some_and(|i| i.deps.iter().any(|x| self.is_type_hash(x) && holders.has(x) || stray(self, n, x))) || quiet && holders.met_by(h)
             };
             terms.into_iter().filter(|(n, h)| near(n, h)).collect()
         };
         self.load_shallow(near.iter().map(|(_, h)| h)).await?;
         let apart = |n: &str, h: &str| {
-            let stray = |x: &String| old.contains(x) || came(n) && self.impl_for(x).is_some_and(|k| hash_now(&k) != Some(x));
-            self.info(h).is_some_and(|i| i.deps.iter().any(stray)) || self.code(h).is_some_and(|d| self.on_built_in(h, &d, if came(n) { &all } else { &new }))
+            self.info(h).is_some_and(|i| i.deps.iter().any(|x| stray(self, n, x)))
+                || self.code(h).is_some_and(|d| self.on_built_in(h, &d, if came(n) { &all } else { &new }))
         };
         Ok(near.into_iter().filter(|(n, h)| apart(n, h)).map(|(n, _)| n.clone()).collect())
     }
