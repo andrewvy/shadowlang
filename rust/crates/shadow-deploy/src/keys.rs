@@ -294,9 +294,14 @@ fn private_folder(name: &str) -> std::io::Result<PathBuf> {
     let mut nonce = [0u8; 16];
     OsRng.fill_bytes(&mut nonce);
     let dir = std::env::temp_dir().join(format!("{name}-{}", hex::encode(nonce)));
-    let mut folder = std::fs::DirBuilder::new();
+    let folder = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+    let folder = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut folder = folder;
+        folder.mode(0o700);
+        folder
+    };
     folder.create(&dir)?;
     Ok(dir)
 }
