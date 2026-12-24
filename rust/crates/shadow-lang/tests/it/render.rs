@@ -64,6 +64,15 @@ fn render_matches_the_corpus() {
             }
             continue;
         }
+        // S0110 says more of attributes, since `${..}` in their quotes and names like `className`
+        // are refused.
+        if e[0] == "S0110" {
+            let got = got.unwrap_or_default();
+            if !got.starts_with("S0110: markup does not parse\n\n") || !got.contains("quoted text, which is taken as it stands") {
+                bad.push(format!("explain S0110: got {got:?}"));
+            }
+            continue;
+        }
         // S0102 and S0201 describe `use` imports, which came after the corpus said there were none.
         if e[0] == "S0102" || e[0].as_str().is_some_and(|c| c.eq_ignore_ascii_case("S0201")) {
             let want = e[1].as_str().unwrap_or_default();
@@ -263,7 +272,7 @@ fn render_matches_the_corpus() {
     }
     // S0406 (a job must be a named function) and S0108 (a bad `\u` escape in text) and S0407 (a recipe) came after the
     // corpus was written; the doc errors and lints (S1001, S1002, stale_docs,
-    // missing_docs, deprecated) came after the reference, and so did endless_recursion, constructor_as_name, division_as_comment, shadowed_impl, whole_table, imports and `pub` (S0911-S0916),
+    // missing_docs, deprecated) came after the reference, and so did endless_recursion, constructor_as_name, division_as_comment, name_in_text, shadowed_impl, whole_table, imports and `pub` (S0911-S0916),
     // an opaque type with two owners (S0917), rows a release leaves behind (S0918), the limits on nesting, numbers and types (S0109, S0112, S0315), characters that nobody sees (S0113), names that mean something else (S0206), the rules on which handler an effect goes to (S0333-S0337),
     // labels on types that need or can't have one (S0344, S0345), secrets that would leave the server (S0346), rows without a label (S0347), what a secret decides (S0348), code that calls a test (S0408), islands (S0409),
     // new code that uses an old version (S0507), a change someone rejected (S0611), and what a newer version made (S0612).
@@ -287,6 +296,7 @@ fn render_matches_the_corpus() {
                 && !l.starts_with("endless_recursion ")
                 && !l.starts_with("constructor_as_name ")
                 && !l.starts_with("division_as_comment ")
+                && !l.starts_with("name_in_text ")
                 && !l.starts_with("shadowed_impl ")
                 && !l.starts_with("whole_table ")
         })

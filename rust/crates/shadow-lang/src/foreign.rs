@@ -6,6 +6,7 @@
 
 pub mod names;
 mod shapes;
+pub(crate) mod texts;
 mod values;
 
 pub(crate) use values::pipe_into_operator;

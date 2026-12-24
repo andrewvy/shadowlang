@@ -88,7 +88,8 @@ pub(crate) fn markup_blocked_attr(name: &str) -> Option<&'static str> {
     Some(match n.as_str() {
         "srcdoc" => "srcdoc holds a whole HTML document outside the checks",
         "live-on" | "live-app" => "set by Live.app: events are written `on:click={msg}`",
-        "http-equiv" => "http-equiv can redirect the page or change its security headers",
+        "http-equiv" | "httpequiv" => "http-equiv can redirect the page or change its security headers",
+        "dangerouslysetinnerhtml" | "innerhtml" => "there is no raw HTML in a page: text is escaped, and elements are written as markup",
         _ => return None,
     })
 }
@@ -1894,6 +1895,11 @@ impl Parser {
                     attrs.push(self.markup_event(&a, &ev)?);
                     continue;
                 }
+                if let Some(html) = foreign::texts::attribute(&an) {
+                    let help = vec![Help::fix(format!("write `{html}`"), vec![Edit { span: a.span(), text: html.clone() }], Applicability::Maybe)];
+                    let parts = DiagParts::default().id("S0110").label(format!("it is `{html}`")).help(help);
+                    return self.fail(&a, format!("HTML has no attribute `{an}`"), parts);
+                }
                 if let Some(why) = markup_blocked_attr(&an) {
                     return self.fail(
                         &a,
@@ -1910,7 +1916,7 @@ impl Parser {
                         return self.fail(&nt, format!("`{name}` cannot say `{word}`"), parts);
                     }
                     self.next();
-                    text(&nt.v, nt.pos)
+                    text(&nt.v, nt.pos).with_end(nt.end)
                 } else if self.is_sym("{") {
                     self.next();
                     if self.is_sym("}") {
@@ -1939,7 +1945,7 @@ impl Parser {
             let c = self.p().clone();
             if c.t == T::MText {
                 self.next();
-                kids.push(self.html_call("text", vec![text(&c.v, c.pos)], c.pos));
+                kids.push(self.html_call("text", vec![text(&c.v, c.pos).with_end(c.end)], c.pos));
             } else if c.t == T::MOpen {
                 kids.push(self.inside(Self::markup)?);
             } else if self.is_sym("{") {

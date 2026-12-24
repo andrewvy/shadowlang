@@ -68,8 +68,8 @@
    "S0108",
    {
     "title": "invalid escape in text",
-    "text": "A `\\u` escape in text names a Unicode code point: `\\u{` then 1 to 6 hex digits then `}`, such as `\"\\u{1F600}\"` for 😀 or `\"\\u{E9}\"` for é. JSON's four-digit form, `\\u00e9`, also works. A surrogate (D800 to DFFF) or a value past 10FFFF is not a code point.\n\nThe other escapes are `\\n`, `\\t`, `\\r`, `\\b`, `\\f`, `\\\"`, `\\\\` and `\\${`.",
-    "next": "fix the escape, or write `\\\\u` for a backslash followed by `u`"
+    "text": "A backslash in text starts an escape: `\\n`, `\\t`, `\\r`, `\\b`, `\\f`, `\\\"`, `\\'`, `\\\\`, `\\/`, `\\${` or `\\u`. Before anything else it is an error, so that `\"\\d+\"` is never read as `d+`. Write `\\\\` for a backslash, or a raw text, which takes one as it is:\n\n    \"\\\\d+\"\n    \"\"\"\\d+\"\"\"\n\nA `\\u` escape names a Unicode code point: `\\u{` then 1 to 6 hex digits then `}`, such as `\"\\u{1F600}\"` for 😀 or `\"\\u{E9}\"` for é. JSON's four-digit form, `\\u00e9`, also works. A surrogate (D800 to DFFF) or a value past 10FFFF is not a code point.",
+    "next": "fix the escape, or write `\\\\` for a backslash"
    }
   ],
   [
@@ -84,7 +84,7 @@
    "S0110",
    {
     "title": "markup does not parse",
-    "text": "Markup is HTML written in code. It starts where an expression can start, with `<` right before a tag name:\n\n    fn card(t: Todo): Html {\n      <li class=\"todo\" data-id={t.id}>\n        <a href={\"/todos/\" ++ Int.toText(t.id)}>{t.title}</a>\n      </li>\n    }\n\nEvery element closes with its own name (`</li>`), or with `/>` when it has no children (`<br>`, `<input>` and the other void elements need neither). Attribute values are quoted text or a `{value}`. Text is literal; `{value}` puts a value in (Text, Int, Html, or a List or Option of them). A fragment `<>...</>` groups elements without a wrapper.\n\nElement names are lower case. Components are ordinary functions that return Html, called inside braces: `{layout(\"Home\", body)}`.",
+    "text": "Markup is HTML written in code. It starts where an expression can start, with `<` right before a tag name:\n\n    fn card(t: Todo): Html {\n      <li class=\"todo\" data-id={t.id}>\n        <a href={\"/todos/${t.id}\"}>{t.title}</a>\n      </li>\n    }\n\nEvery element closes with its own name (`</li>`), or with `/>` when it has no children (`<br>`, `<input>` and the other void elements need neither). Attributes have the names that HTML gives them, such as `class` and `for`. Their values are quoted text, which is taken as it stands, or a `{value}`. Text is literal; `{value}` puts a value in (Text, Int, Html, or a List or Option of them). A fragment `<>...</>` groups elements without a wrapper.\n\nElement names are lower case. Components are ordinary functions that return Html, called inside braces: `{layout(\"Home\", body)}`.",
     "next": "close each element with its own name, quote attribute values or put them in braces, and call components inside braces"
    }
   ],
@@ -1008,6 +1008,14 @@
     "group": "suspicious",
     "summary": "a comment after a value reads as if it was to divide: `n // 2` is `n`",
     "text": "`//` starts a comment, after a value too. Two `Int`s are divided with `/`, which drops what is left over:\n\n    fn half(n: Int): Int {\n      n // 2           // gives `n`\n    }\n    fn half(n: Int): Int { n / 2 }\n\nA comment is reported if there are only numbers in it, and names that its definition has. One that is meant as a comment can say more, or silence the lint."
+   }
+  ],
+  [
+   "name_in_text",
+   {
+    "group": "suspicious",
+    "summary": "a text says `{name}` or `$name`, and has the name in it, not the value",
+    "text": "A value goes into a text as `${name}`. The other ways of writing that, `{name}`, `#{name}` and `$name`, are plain text:\n\n    fn greet(name: Text): Text { \"Hi {name}\" }      // says \"Hi {name}\"\n    fn greet(name: Text): Text { \"Hi ${name}\" }\n\nIn markup a value goes in as `{name}`, and into an attribute without quotes around the braces:\n\n    <a title={name} href={\"/users/${id}\"}>{name}</a>\n\nA raw text, `\"\"\"..\"\"\"`, takes no values.\n\nA text is reported if it says a name that is in scope there. One that is filled in, as in `Text.replace(t, \"{name}\", name)`, is not, and `\\$name` says that the dollar sign is meant. Where the name itself is meant, silence it:\n\n    shadow lint allow name_in_text --in greet --reason \"shows how names are written\""
    }
   ],
   [

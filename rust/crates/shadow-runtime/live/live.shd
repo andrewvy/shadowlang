@@ -629,7 +629,7 @@ fn sentWhole(s: Live, x: Sending, text: Text, show: Option<Text>): Live / {Page}
 
 /// `/notes/{id}` with the values of the answer; a whole address when it is only `{url}`.
 fn filled(then: Text, data: Json): Text / {Page} {
-  let pieces = Text.split(then, "\{");
+  let pieces = Text.split(then, "{");
   let whole = if List.length(pieces) == 2 && List.get(pieces, 0) == Some("") { nameIn(Option.withDefault(List.get(pieces, 1), "")) } else { None };
   match whole {
     Some(p) => if p.second == "" { valueOf(data, p.first) } else { filledFrom(pieces, data) },
@@ -638,7 +638,7 @@ fn filled(then: Text, data: Json): Text / {Page} {
 }
 
 fn filledFrom(pieces: List<Text>, data: Json): Text / {Page} {
-  Option.withDefault(std.List.first(pieces), "") ++ Text.join(List.map(std.List.drop(pieces, 1), fn(p: Text) => match nameIn(p) { Some(n) => Page.escape(valueOf(data, n.first)) ++ n.second, None => "\{" ++ p }), "")
+  Option.withDefault(std.List.first(pieces), "") ++ Text.join(List.map(std.List.drop(pieces, 1), fn(p: Text) => match nameIn(p) { Some(n) => Page.escape(valueOf(data, n.first)) ++ n.second, None => "{" ++ p }), "")
 }
 
 /// `id}/edit` is the name `id` and what follows it.
@@ -1020,7 +1020,7 @@ fn told(s: Live, a: App, text: Text): Live / {Page} {
     "patch" => {
       let ops = Option.withDefault(Option.andThen(Json.get(m, "ops"), Json.list), []);
       if int("from") == Some(b.version) && List.fold(ops, true, fn(ok: Bool, o: Json) => ok && applied(b, o)) { note(b.root, ""); setApp(s, App { version, ..b }) }
-      else { Page.tell(b.socket, "\{\"t\":\"resync\"}"); setApp(s, b) }
+      else { Page.tell(b.socket, "{\"t\":\"resync\"}"); setApp(s, b) }
     },
     // It goes on from here: first with what the lost connection didn't bring, both ways.
     "back" => { each(unheard, fn(x: Said) => Page.tell(a.socket, x.text)); setApp(s, App { unheard, ..there(a) }) },

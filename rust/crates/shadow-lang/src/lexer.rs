@@ -3,6 +3,7 @@
 //! It works on UTF-16 code units, so every position (and so every diagnostic)
 //! has the line and column editors and the LSP expect.
 
+use crate::foreign::texts;
 use crate::surface::MAX_LEVELS;
 use serde_json::{Map, json};
 use shadow_core::error::{Applicability, DiagParts, Edit, Help, Label, Pos, ShadowError, Span};
@@ -310,6 +311,9 @@ impl Lexer {
     fn here(&self) -> Pos {
         Pos::new(self.line, self.col)
     }
+    fn char_at(&self, j: usize) -> Option<char> {
+        char::decode_utf16(self.src[j..].iter().copied()).next().and_then(Result::ok)
+    }
     fn emit(&mut self, t: T, v: String, num: u64, pos: Pos, n: usize) {
         self.adv(n);
         let end = self.here();
@@ -329,8 +333,8 @@ impl Lexer {
         let done = |s: &[u16]| shadow_core::text::normalize(&String::from_utf16_lossy(s)).into_owned();
         while j < self.src.len() && !ch(self.src[j], b'"') && !ch(self.src[j], b'\n') {
             if ch(self.src[j], b'\\') {
-                // JSON's escapes (the printer writes text as JSON does), plus `\u{1F600}`.
-                // Any other escaped character stands for itself: `\"`, `\\`, `\$`.
+                // JSON's escapes (the printer writes text as JSON does), plus `\u{1F600}`. Of the
+                // others `\"`, `\\`, `\$`, `\'` and `\/` stand for the character.
                 let mut n = 2;
                 match self.at(j + 1) {
                     Some(e) if ch(e, b'n') => s.push(b'\n' as u16),
@@ -343,8 +347,12 @@ impl Lexer {
                         s.extend_from_slice(&c);
                         n = used;
                     }
-                    Some(e) => s.push(e),
-                    None => s.extend("undefined".encode_utf16()),
+                    // A text ends on its line.
+                    None | Some(0x0a) => return Ok((done(&s), j + 1, false)),
+                    Some(e) if texts::ESCAPES.bytes().any(|b| ch(e, b)) => s.push(e),
+                    // What nobody sees has an error of its own.
+                    Some(e) if self.char_at(j + 1).is_some_and(shows_nothing) => s.push(e),
+                    Some(_) => return Err(self.no_escape(j)),
                 }
                 j += n;
             } else if ch(self.src[j], b'$') && self.is(j + 1, b'{') {
@@ -386,6 +394,24 @@ impl Lexer {
             }
         }
         Ok((vec![v as u16], 6))
+    }
+
+    /// The error for a backslash at j, in a text, that starts no escape.
+    fn no_escape(&self, j: usize) -> Box<ShadowError> {
+        let end = (j..self.src.len()).find(|&k| ch(self.src[k], b'\n')).unwrap_or(self.src.len());
+        let of = texts::no_escape(&self.slice(j, end));
+        let at = |k: usize| Pos::new(self.line, self.col + (j + k - self.i) as u32);
+        let edits = of.edits.into_iter().map(|(from, to, text)| Edit { span: Span::new(at(from), at(to)), text }).collect();
+        perr(
+            format!("invalid escape `{}` in text", self.slice(j, j + of.len)),
+            at(0),
+            DiagParts::default()
+                .id("S0108")
+                .span(Span::new(at(0), at(of.len)))
+                .label("not an escape")
+                .note("the escapes are `\\n`, `\\t`, `\\r`, `\\\"`, `\\\\`, `\\${` and `\\u{..}`; a raw text, `\"\"\"..\"\"\"`, takes a backslash as it is")
+                .help(vec![Help::fix(of.help, edits, Applicability::Maybe)]),
+        )
     }
 
     fn bad_escape(&self, j: usize, n: usize) -> Box<ShadowError> {
@@ -620,7 +646,7 @@ impl Lexer {
         }
         let Some(sym) = SYMS.iter().find(|s| self.starts_with(s, self.i)) else {
             // What nobody sees is read over here, and refused with all others like it at the end.
-            let whole = char::decode_utf16(self.src[self.i..].iter().copied()).next().and_then(Result::ok);
+            let whole = self.char_at(self.i);
             if let Some(c) = whole.filter(|c| shows_nothing(*c)) {
                 self.hidden.push((pos, c));
                 self.adv(c.len_utf16());
@@ -629,7 +655,7 @@ impl Lexer {
             if let Some(e) = crate::foreign::character(pos, self.toks.last(), &self.slice(self.i, self.src.len())) {
                 return Err(e);
             }
-            let whole = char::decode_utf16(self.src[self.i..].iter().copied()).next().and_then(Result::ok);
+            let whole = self.char_at(self.i);
             return Err(unexpected(pos, whole.unwrap_or(char::REPLACEMENT_CHARACTER)));
         };
         self.emit(T::Sym, sym.to_string(), 0, pos, sym.len());
@@ -649,6 +675,21 @@ impl Lexer {
 
     fn mfail(&self, pos: Pos, message: impl Into<String>, label: impl Into<String>, help: Vec<Help>) -> Box<ShadowError> {
         perr(message, pos, DiagParts::default().id("S0110").span(Span::new(pos, Pos::new(pos.line, pos.col + 1))).label(label).help(help))
+    }
+
+    /// The error for an attribute whose quoted text, `raw`, has a `${` at the byte `at`. `quote` is
+    /// where its quote is.
+    fn value_in_quotes(&self, raw: &str, at: usize, quote: Pos) -> Box<ShadowError> {
+        let inside = |s: &str| Pos::new(quote.line, quote.col + 1).after(s);
+        let end = raw[at..].find('}').map_or(at + 2, |n| at + n + 1);
+        let span = Span::new(inside(&raw[..at]), inside(&raw[..end]));
+        let name = self.toks.last().map_or("", |t| &t.v);
+        let (say, text) = texts::attribute_value(name, raw);
+        let close = inside(raw);
+        let edits = text.map(|text| vec![Edit { span: Span::new(quote, Pos::new(close.line, close.col + 1)), text }]);
+        let help = edits.map_or_else(|| Help::msg(&say), |edits| Help::fix(&say, edits, Applicability::Maybe));
+        let parts = DiagParts::default().id("S0110").span(span).label("would stay as it is written").help(vec![help]);
+        perr(format!("`{}` puts no value into an attribute's quoted text", &raw[at..end]), span.start, parts)
     }
 
     fn name(&mut self, ok: impl Fn(u16) -> bool) -> String {
@@ -804,7 +845,11 @@ impl Lexer {
                     let Some(close) = self.index_of(q, self.i + 1) else {
                         return Err(self.mfail(vp, "this attribute value is never closed", format!("this `{}` is never closed", q as char), vec![]));
                     };
-                    let v = decode_entities(&self.slice(self.i + 1, close));
+                    let raw = self.slice(self.i + 1, close);
+                    if let Some(at) = raw.find("${") {
+                        return Err(self.value_in_quotes(&raw, at, vp));
+                    }
+                    let v = decode_entities(&raw);
                     self.adv(close + 1 - self.i);
                     let end = self.here();
                     self.toks.push(Tok { t: T::Text, v, num: 0, pos: vp, end });

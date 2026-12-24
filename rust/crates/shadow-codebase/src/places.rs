@@ -113,9 +113,7 @@ fn path_to(body: &Expr, place: &Place) -> Option<Vec<usize>> {
 
 /// The position of the byte `at` in `text`.
 fn position(text: &str, at: usize) -> Pos {
-    let before = &text[..at];
-    let line = before.rsplit_once('\n').map_or(before, |(_, line)| line);
-    Pos { line: 1 + before.matches('\n').count() as u32, col: 1 + line.encode_utf16().count() as u32 }
+    Pos::new(1, 1).after(&text[..at])
 }
 
 /// Code on one line, cut where it is long.

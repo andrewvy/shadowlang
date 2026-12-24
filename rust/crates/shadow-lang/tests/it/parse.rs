@@ -5,10 +5,11 @@
 //! (frozen: see `corpus/README.md`). The parser must give the same syntax tree,
 //! or the same error: code, message, position, span, labels and fixes.
 //!
-//! Three differences are deliberate, and counted rather than failed: a keyword may name a record
+//! Four differences are deliberate, and counted rather than failed: a keyword may name a record
 //! field (`{ type: Text }`), where the corpus refused it (`keyword_field` below),
-//! `\r` in text is a carriage return, where the corpus read it as `r` (`old_escapes`), and
-//! `(a + b) * c` starts at its parenthesis, where the corpus has it start at `a` (`in_parentheses`).
+//! `\r` in text is a carriage return, where the corpus read it as `r` (`old_escapes`),
+//! `(a + b) * c` starts at its parenthesis, where the corpus has it start at `a` (`in_parentheses`),
+//! and a text in markup says where it ends, which the corpus doesn't (`where_both_say_it_ends`).
 
 use serde_json::Value;
 use shadow_lang::parse_program;
@@ -163,6 +164,18 @@ fn in_parentheses(v: &Value, src: &[Vec<u16>]) -> Value {
     }
 }
 
+/// Our tree without the ends that the corpus doesn't say.
+fn where_both_say_it_ends(case: &Value, got: &Value) -> Value {
+    match (case, got) {
+        (Value::Array(was), Value::Array(is)) if was.len() == is.len() => was.iter().zip(is).map(|(x, y)| where_both_say_it_ends(x, y)).collect(),
+        (Value::Object(was), Value::Object(is)) => {
+            let kept = is.iter().filter(|(k, _)| *k != "end" || was.contains_key(*k));
+            Value::Object(kept.map(|(k, y)| (k.clone(), was.get(k).map_or(y.clone(), |x| where_both_say_it_ends(x, y)))).collect())
+        }
+        _ => got.clone(),
+    }
+}
+
 /// Our tree as the corpus read it, for source that writes `\r` in text:
 /// the old lexer kept the `r` and dropped the backslash, so each carriage return in a text literal
 /// goes back to `r`.
@@ -184,6 +197,7 @@ fn parser_matches_the_corpus() {
     let mut cr_escapes = 0;
     let mut told = 0;
     let mut parentheses = 0;
+    let mut ends = 0;
     for (i, case) in cases.iter().enumerate() {
         let src = case["src"].as_str().expect("src");
         if keyword_field(case) || field_path(case) {
@@ -210,6 +224,12 @@ fn parser_matches_the_corpus() {
         } else {
             got
         };
+        let got = if first_diff("", case, &got).is_some_and(|d| d.contains(".end: ts (absent)")) {
+            ends += 1;
+            where_both_say_it_ends(case, &got)
+        } else {
+            got
+        };
         if let Some(d) = first_diff("", case, &got) {
             if explained(case, &got) || lacks_equals(case, &got) {
                 told += 1;
@@ -228,6 +248,7 @@ fn parser_matches_the_corpus() {
     eprintln!("{cr_escapes} case(s) with `\\r` in text, compared as the old lexer read it");
     eprintln!("{told} case(s) that say more than what was expected");
     eprintln!("{parentheses} case(s) where an operator starts at a parenthesis");
+    eprintln!("{ends} case(s) with texts in markup, which say where they end");
     if !failures.is_empty() {
         let n = failures.len();
         let shown: Vec<_> = failures.into_iter().take(25).collect();

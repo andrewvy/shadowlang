@@ -18,6 +18,14 @@ impl Pos {
     pub const fn new(line: u32, col: u32) -> Pos {
         Pos { line, col }
     }
+    /// Where `text` ends that starts here.
+    pub fn after(self, text: &str) -> Pos {
+        let units = |s: &str| s.encode_utf16().count() as u32;
+        match text.rsplit_once('\n') {
+            None => Pos { col: self.col + units(text), ..self },
+            Some((before, last)) => Pos { line: self.line + 1 + before.matches('\n').count() as u32, col: 1 + units(last) },
+        }
+    }
 }
 
 /// A source range: `start` is inclusive, `end` (when known) is exclusive. Columns are 1-based
