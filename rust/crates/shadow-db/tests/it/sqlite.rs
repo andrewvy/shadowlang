@@ -291,6 +291,39 @@ fn an_empty_table_is_made_again_with_other_keys_too() {
     }
 }
 
+/// The type of an empty table's keys may change. What runs on the version before then gets no key
+/// of the new type, and the new version none of what the engine remembers of the old one.
+#[test]
+fn keys_are_of_the_type_that_the_code_says() {
+    let app = |key: &str, more: &str| {
+        format!(
+            "table notes: Table<{key}, Text>\nfn put(k: {key}): Unit / {{Db}} {{ Table.put(notes, k, \"x\") }}\nfn get(k: {key}): Option<Text> / {{Db}} {{ Table.get(notes, k) }}\nfn both(k: {key}): List<{key}> / {{Db}} {{ Table.atomic(fn() => {{ Table.insert(notes, k, \"y\"); Table.keys(notes) }}) }}\nfn keys(): List<{key}> / {{Db}} {{ {more}Table.keys(notes) }}"
+        )
+    };
+    for (url, dir) in databases() {
+        let fx = setup_on(url, dir, &app("Int", ""), false);
+        let serve = || {
+            let entries: IndexMap<String, String> = ns(&fx.defs).iter().map(|(n, h)| (n.clone(), h.clone())).collect();
+            fx.tables.prepare(&entries, "", &[], &[]).unwrap_or_else(|e| panic!("{}", e.message()))[0].action
+        };
+        assert_eq!(serve(), "created");
+        let before = ns(&fx.defs);
+        assert_eq!(shadow_runtime::show_value(&fx.call(&before["keys"], vec![])), "[]");
+        edit(&fx.defs, &app("Text", ""), vec![]);
+        assert_eq!(serve(), "recreated");
+        let now = ns(&fx.defs);
+        fx.call(&now["put"], vec![t("a")]);
+        assert!(fx.call(&now["get"], vec![t("a")]).is_ctor("Some"));
+        let said = "table notes now has Text keys, and this code uses Int keys; it is running on a version older or newer than the one served";
+        for f in ["keys", "get", "put", "both"] {
+            let args = if f == "keys" { vec![] } else { vec![Value::Int(1)] };
+            let e = fx.rt().call(&before[f], args).map(|v| shadow_runtime::show_value(&v)).map_err(|e| e.message());
+            assert_eq!(e, Err(said.to_string()), "{f} on {}", fx.engine());
+        }
+        assert_eq!(shadow_runtime::show_value(&fx.call(&now["both"], vec![t("b")])), r#"["a", "b"]"#);
+    }
+}
+
 #[test]
 fn concurrent_inserts_and_updates_on_one_row_never_lose_a_write() {
     for (url, dir) in databases() {

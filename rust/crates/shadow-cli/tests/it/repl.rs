@@ -139,6 +139,28 @@ fn tables_hold_rows_until_reset_and_only_here() {
     assert_eq!(says(work, &["eval", "Db.get(\"a\")"], ""), "None\n");
 }
 
+/// A function kept from before a table changed uses the table as it was.
+#[test]
+fn a_table_holds_keys_and_rows_of_one_type() {
+    let tmp = project();
+    let typed = "table notes: Table<Int, Text>
+let before = fn() => List.map(Table.keys(notes), fn(k) => k + 1)
+Table.put(notes, 1, \"one\")
+before()
+table notes: Table<Text, Text>
+before()
+Table.put(notes, \"k\", \"v\")
+Table.keys(notes)
+before()
+";
+    let o = shadow(tmp.path(), &["repl"], typed);
+    let (said, wrong) = (text(&o.stdout), text(&o.stderr));
+    assert!(said.contains("the keys or rows of a table have another type now, so all tables are empty again"), "{said}");
+    let lists: Vec<&str> = said.lines().filter(|l| l.starts_with('[')).filter_map(|l| l.split(" : ").next()).collect();
+    assert_eq!(lists, ["[2]", "[]", "[\"k\"]"], "{said}{wrong}");
+    assert!(wrong.contains("table notes has Text keys, and this code uses Int keys"), "{wrong}");
+}
+
 #[test]
 fn docs_and_types_without_running_anything() {
     let tmp = project();
