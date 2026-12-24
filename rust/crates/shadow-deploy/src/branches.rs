@@ -12,8 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shadow_codebase::{BranchPtr, Codebase};
 use shadow_core::error::{DiagParts, Help, ShadowError};
-use shadow_core::fsstore::is_own;
-use shadow_core::key::is_plain;
+use shadow_core::key::{is_own, is_plain};
 use shadow_lang::diagnostics::close_matches;
 use std::sync::Arc;
 
