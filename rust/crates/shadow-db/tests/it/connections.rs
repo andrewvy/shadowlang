@@ -310,6 +310,23 @@ fn big_questions_after_a_big_answer() {
     assert_eq!(c.run(&select("k", Expr::True)).unwrap().rows.len(), 20);
 }
 
+/// Postgres ends a transaction in which something failed with a rollback, also when it is told to
+/// commit. That is an error, and the connection goes on.
+#[test]
+fn a_commit_of_what_had_failed() {
+    let Some(url) = common::postgres_url() else { return common::skipped() };
+    let mut c = open_database(&url, &DRIVERS, None, None).unwrap().connect().unwrap();
+    c.run_all(&make("n")).unwrap();
+    for commit in [vec![Stmt::Commit], vec![expect(1), Stmt::Commit]] {
+        c.run_all(&[Stmt::Begin { lock: Lock::Setup, isolated: true }, add(7, "n", 70)]).unwrap();
+        assert_eq!(c.run(&expect(9)).unwrap_err().why, Why::Unmet);
+        let e = c.run_all(&commit).unwrap_err();
+        assert!(e.message.contains("25P02"), "{}", e.message);
+        c.run(&Stmt::Rollback).unwrap();
+        assert_eq!(numbers(&c.run(&select("n", Expr::True)).unwrap(), "n"), [SqlValue::Int(10)]);
+    }
+}
+
 /// A connection that the server closed answers nothing, so a read asks on another.
 #[test]
 fn a_read_whose_connection_is_gone() {

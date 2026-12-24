@@ -2795,6 +2795,7 @@ async fn serve_command(ws: &mut Workspace, a: &Args) -> R<u8> {
     let db_url = db_url(a, &ws.root, &env, true)?;
     let db = db_url.as_deref().map(open_db_url).transpose()?;
     let shared = db.as_ref().is_some_and(|d| d.engine() != "sqlite");
+    let db_note = db.as_ref().and_then(|d| d.note());
     // With a data store (SHADOW_DATA or --data), the app keeps each verified version there and keeps
     // serving, and can start, while the Hub is down. Events and files live there too (and the tables' SQLite, when the folder is one).
     let data = a.flag("data").map(str::to_string).or_else(|| std::env::var("SHADOW_DATA").ok()).filter(|d| !d.is_empty());
@@ -2903,6 +2904,9 @@ async fn serve_command(ws: &mut Workspace, a: &Args) -> R<u8> {
     };
     if let Some(u) = &db_url {
         said.note(&format!("tables of {env} live in {}", shadow_db::safe_url(u)));
+    }
+    if let Some(n) = db_note {
+        said.note(&format!("note: {n}"));
     }
     said.note(&format!(
         "serving {env} on {}://localhost:{}{}",

@@ -409,6 +409,10 @@ pub trait Database: Send + Sync {
     fn engine(&self) -> &'static str;
     /// Where it points, without credentials (for messages).
     fn where_(&self) -> &str;
+    /// What whoever runs a server should know about this database when it starts.
+    fn note(&self) -> Option<String> {
+        None
+    }
     /// A connection of the caller's own: waits (in a coroutine, suspending only it) while all
     /// are in use.
     fn connect(&self) -> Result<Box<dyn SqlDriver>, String>;
@@ -463,21 +467,21 @@ pub fn quote(id: &str) -> String {
     format!("\"{}\"", id.replace('"', "\"\""))
 }
 
-/// A database URL with any password taken out, for messages.
+/// Where a database URL has the user and the password: from its `//` to the last `@`, since a
+/// password that isn't escaped as it should be can have an `@`, a `/` or a `?` of its own.
+fn credentials(url: &str) -> Option<std::ops::Range<usize>> {
+    let from = url.find("//")? + 2;
+    let to = from + url[from..].rfind('@')?;
+    // The path of a file can have an `@` too: `sqlite:///srv/me@work/app.db`.
+    (url[from..to].contains(':') || !url[from..to].contains('/')).then_some(from..to)
+}
+
+/// A database URL without its user and password, for messages.
 pub fn safe_url(url: &str) -> String {
-    // `//user:password@` -> `//`, as url.replace(/\/\/[^@/]*@/g, "//")
-    let mut out = String::with_capacity(url.len());
-    let mut rest = url;
-    while let Some(i) = rest.find("//") {
-        out.push_str(&rest[..i + 2]);
-        let after = &rest[i + 2..];
-        rest = match after.find(['@', '/']) {
-            Some(j) if after.as_bytes()[j] == b'@' => &after[j + 1..],
-            _ => after,
-        };
+    match credentials(url) {
+        Some(c) => format!("{}{}", &url[..c.start], &url[c.end + 1..]),
+        None => url.to_string(),
     }
-    out.push_str(rest);
-    out
 }
 
 fn config(msg: impl Into<String>) -> Box<ShadowError> {
@@ -535,18 +539,12 @@ pub fn open_database(url: &str, drivers: &[&DriverModule], module: Option<&str>,
     (d.open)(url).map_err(|e| {
         let mut e = e;
         if let Some(pw) = password_of(url) {
-            e = e.replace(&pw, "***");
+            e = e.replace(pw, "***");
         }
         config(e)
     })
 }
 
-fn password_of(url: &str) -> Option<String> {
-    let after = &url[url.find("//")? + 2..];
-    let at = after.find('@')?;
-    let creds = &after[..at];
-    if creds.contains('/') {
-        return None;
-    }
-    creds.split_once(':').map(|(_, p)| p.to_string()).filter(|p| !p.is_empty())
+fn password_of(url: &str) -> Option<&str> {
+    url[credentials(url)?].split_once(':').map(|(_, p)| p).filter(|p| !p.is_empty())
 }
