@@ -920,6 +920,7 @@ impl<'e> Checker<'e> {
         let special = match (from.as_str(), to.as_str()) {
             ("Html", "Response") => Some(Turn::around("answer with a page", "Response.html(200, ", ")")),
             ("Text", "Response") => Some(Turn::around("answer with plain text", "Response.text(200, ", ")")),
+            ("Int", "Response") if self.is_written(x) => Some(Turn::words("an answer is more than its status: `Response.text(404, \"not here\")`")),
             (_, "Response") => Some(Turn::around("answer with JSON", "Response.json(200, ", ")")),
             ("Text", "Html") => self.with("Html.text", "write the text into the page"),
             ("Html", "Text") => self.with("Html.render", "write the markup as text"),
@@ -931,6 +932,11 @@ impl<'e> Checker<'e> {
             ("Bool", "Int") if x.op.is_some() => Some(Turn::around("choose a number for each", "(if ", " { 1 } else { 0 })")),
             ("Bool", "Int") => Some(Turn::around("choose a number for each", "if ", " { 1 } else { 0 }")),
             ("Table", "List") => self.with("Table.rows", "read its rows"),
+            ("List", "Router") => self.with("Router.routes", "make a router of the routes"),
+            ("Route", "Router") => Some(Turn::around("make a router of the route", "Router.routes([", "])")),
+            ("Router", "Route") => Some(Turn::words("`Router.nest(\"/path\", router)` makes a route of a router, and `Router.merge(a, b)` one router of two")),
+            // Python's `Set([1, 2])`.
+            ("Patch", "Set") => Some(Turn::words("`Set(..)` is a case of `Patch`; a set is made with `Set.fromList([..])`")),
             ("Json", "Text") => {
                 self.with("Json.encode", "write the JSON as text").map(|t| t.note("`Json.text(json)` gives the text that is in it, if it is one"))
             }
@@ -970,14 +976,8 @@ impl<'e> Checker<'e> {
         if to == "Text" && !self.no_text(found) {
             return Some(Turn::around("write the value as text", "Text.of(", ")"));
         }
-        // `UserId(5)`, for `type UserId = UserId(Int)`.
-        if let Type::Named { h, .. } = expected
-            && let Some(of) = self.env.type_def(h).filter(|t| t.opaque.is_none())
-            && let Some([(case, with)]) = of.variants.as_deref()
-            && let [inside] = &with[..]
-            && self.goes_with(inside, found)
-        {
-            return Some(Turn::around(format!("wrap the value in `{case}`"), &format!("{case}("), ")"));
+        if let Some(turn) = self.put_in(from, to, found, expected) {
+            return Some(turn);
         }
         let short = last(to);
         let made = ["of", "from", "parse", "new", "make", "create"].map(|f| format!("{to}.{f}"));
@@ -1011,10 +1011,46 @@ impl<'e> Checker<'e> {
         }))
     }
 
-    /// The 5 of a `UserId(5)`.
-    fn taken_out(&self, found: &Type, expected: &Type, x: &Expectation) -> Option<Turn> {
-        let Type::Named { h, .. } = found else { return None };
+    /// `UserId(5)`, for `type UserId = UserId(Int)`, `Round(circle)`, for `type Shape =
+    /// Round(Circle) | Flat`, and `Money { cents: 5 }`.
+    fn put_in(&self, from: &str, to: &str, found: &Type, expected: &Type) -> Option<Turn> {
+        let Type::Named { h, args } = expected else { return None };
         let of = self.env.type_def(h).filter(|t| t.opaque.is_none())?;
+        let holds = |inside: &Type| self.goes_with(&self.field_type(inside, h, args.as_deref().unwrap_or_default()), found);
+        if let Some([(field, inside)]) = of.record.as_deref()
+            && holds(inside)
+        {
+            return Some(Turn::around(format!("make a `{to}` of it"), &format!("{to} {{ {field}: "), " }"));
+        }
+        let cases = of.variants.as_deref().unwrap_or_default();
+        let holding: Vec<&str> = cases.iter().filter(|(_, with)| matches!(&with[..], [one] if holds(one))).map(|(case, _)| case.as_str()).collect();
+        match holding[..] {
+            // TypeScript's `type Shape = Circle | Square`, a type of the values of two others.
+            [] => cases.iter().find(|(case, with)| with.is_empty() && case == last(from)).map(|(case, _)| {
+                Turn::words(format!(
+                    "`{case}` is a case of `{to}` that holds nothing; for one that holds a `{from}`, write `{case}({from})` in the type and `{case}(..)` here"
+                ))
+            }),
+            [case] => Some(Turn::around(format!("wrap the value in `{case}`"), &format!("{case}("), ")")),
+            _ => {
+                let all = holding.iter().map(|case| format!("`{case}(..)`")).collect::<Vec<_>>().join(", ");
+                Some(Turn::words(format!("each of {all} holds a `{from}`: write the one that is meant")))
+            }
+        }
+    }
+
+    /// The 5 of a `UserId(5)`, and of a `Money { cents: 5 }`.
+    fn taken_out(&self, found: &Type, expected: &Type, x: &Expectation) -> Option<Turn> {
+        let Type::Named { h, args } = found else { return None };
+        let of = self.env.type_def(h).filter(|t| t.opaque.is_none())?;
+        if let Some(fields) = of.record.as_deref() {
+            let fits = |t: &Type| !is_open(self.known(expected)) && self.goes_with(expected, &self.field_type(t, h, args.as_deref().unwrap_or_default()));
+            let mut fitting = fields.iter().filter(|(_, t)| fits(t));
+            let (field, _) = fitting.next().filter(|_| fitting.next().is_none())?;
+            // A text is more often to say all that a record holds.
+            let whole = matches!(self.known(expected), Type::Text) && fields.len() > 1;
+            return (!whole).then(|| Turn::around(format!("take its `{field}`"), "", &format!(".{field}")));
+        }
         let [(case, with)] = of.variants.as_deref()? else { return None };
         let [inside] = &with[..] else { return None };
         let (open, close) = if x.op.is_some() { ("(", ")") } else { ("", "") };

@@ -1003,6 +1003,14 @@
    }
   ],
   [
+   "division_as_comment",
+   {
+    "group": "suspicious",
+    "summary": "a comment after a value reads as if it was to divide: `n // 2` is `n`",
+    "text": "`//` starts a comment, after a value too. Two `Int`s are divided with `/`, which drops what is left over:\n\n    fn half(n: Int): Int {\n      n // 2           // gives `n`\n    }\n    fn half(n: Int): Int { n / 2 }\n\nA comment is reported if there are only numbers in it, and names that its definition has. One that is meant as a comment can say more, or silence the lint."
+   }
+  ],
+  [
    "unused_value",
    {
     "group": "suspicious",

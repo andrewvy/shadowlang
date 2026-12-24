@@ -130,7 +130,7 @@ pub(super) fn parts_of(file: &File<'_>) -> Option<(Vec<Part>, Vec<Import>)> {
         };
         return Some((vec![part], vec![]));
     }
-    let ParsedFile { decls, docs, imports, public, places } = shadow_lang::parse_file(file.text).ok()?;
+    let ParsedFile { decls, docs, imports, public, places, .. } = shadow_lang::parse_file(file.text).ok()?;
     let starts: Vec<usize> = std::iter::once(0).chain(file.text.match_indices('\n').map(|(i, _)| i + 1)).collect();
     let byte = |p: Pos| byte_of(file.text, &starts, p);
     let assets: HashMap<&str, &str> =

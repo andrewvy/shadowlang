@@ -3,7 +3,7 @@
 //! `tests/it/parse.rs` checks that over real and mutated programs.
 
 use crate::foreign::{self, Read, What};
-use crate::lexer::{DocLine, MARKUP_VOID, ONE_TOO_MANY, PResult, T, Tok, check_delimiters, early, lex_with_docs, perr, too_deep};
+use crate::lexer::{DocLine, Lexed, MARKUP_VOID, ONE_TOO_MANY, PResult, T, Tok, check_delimiters, early, lex_with_docs, perr, too_deep};
 use crate::resolve::{NoLabel, no_label};
 use crate::surface::*;
 
@@ -122,6 +122,8 @@ pub struct Parser {
     toks: Vec<Tok>,
     i: usize,
     doc_lines: Vec<DocLine>,
+    /// Comments that read as if code went on in them: see [`Lexed::divisors`].
+    divisors: Vec<DocLine>,
     /// Places a `///` block may document: the index of the first token, and what it is.
     anchors: Vec<(usize, DocTarget)>,
     /// Members (fields, variants, operations) of the declaration being parsed: token index and name.
@@ -152,16 +154,17 @@ impl Parser {
     /// Of source that has this many lines above it.
     fn below(lines: u32, src: &str) -> PResult<Parser> {
         let down = |p: Pos| Pos::new(p.line + lines, p.col);
-        let (mut toks, mut doc_lines) = lex_with_docs(src).map_err(|e| e.moved(down))?;
+        let Lexed { mut toks, docs: mut doc_lines, mut divisors } = lex_with_docs(src).map_err(|e| e.moved(down))?;
         for t in &mut toks {
             (t.pos, t.end) = (down(t.pos), down(t.end));
         }
-        doc_lines.iter_mut().for_each(|d| d.pos = down(d.pos));
-        check_delimiters(&toks)?;
+        doc_lines.iter_mut().chain(&mut divisors).for_each(|d| d.pos = down(d.pos));
+        check_delimiters(&toks, &divisors)?;
         Ok(Parser {
             toks,
             i: 0,
             doc_lines,
+            divisors,
             anchors: Vec::new(),
             members: Vec::new(),
             param_starts: Vec::new(),
@@ -209,7 +212,7 @@ impl Parser {
         }
         if matches!(full.id.as_deref(), Some("S0100" | "S0105" | "S0106"))
             && let Some(at) = self.toks.iter().position(|x| x.pos == t.pos)
-            && let Some(e) = foreign::instead(&self.toks, at, self.read)
+            && let Some(e) = self.in_a_comment(at).or_else(|| foreign::instead(&self.toks, at, self.read))
         {
             return Err(e);
         }
@@ -218,6 +221,12 @@ impl Parser {
         full.notes = parts.notes;
         full.help = parts.help;
         Err(Box::new(ShadowError::new("parse", message, Some(t.pos), detail, full)))
+    }
+    /// Between the token before `at` and that one is a comment in which the code seems to go on.
+    fn in_a_comment(&self, at: usize) -> Option<Box<ShadowError>> {
+        let before = self.toks[at.checked_sub(1)?].end;
+        let next = self.divisors.get(self.divisors.partition_point(|c| c.pos < before))?;
+        (next.pos < self.toks[at].pos && foreign::goes_on(&next.text)).then(|| foreign::division(next.pos))
     }
     fn fail<X>(&self, t: &Tok, message: impl Into<String>, parts: DiagParts) -> PResult<X> {
         self.fail_with(t, message, parts, Map::new())
@@ -480,6 +489,24 @@ impl Parser {
     fn stands(&mut self, what: DocTarget, first: usize) {
         let span = Span::new(self.toks[first].pos, self.last_end());
         self.places.push((what, span));
+    }
+
+    /// The `//` in definitions that were probably to divide: the comment has a number or a name of
+    /// the definition in it, and nothing that isn't known there.
+    fn divided(&self) -> Vec<(String, Pos)> {
+        let mut found = vec![];
+        for (what, span) in &self.places {
+            let (DocTarget::Def { name }, Some(end)) = (what, span.end) else { continue };
+            let from = self.divisors.partition_point(|c| c.pos < span.start);
+            let inside = &self.divisors[from..self.divisors.partition_point(|c| c.pos < end)];
+            if inside.is_empty() {
+                continue;
+            }
+            let toks = &self.toks[self.toks.partition_point(|t| t.pos < span.start)..];
+            let names = toks.iter().take_while(|t| t.pos < end).filter(|t| t.t == T::Ident).map(|t| t.v.as_str()).collect();
+            found.extend(inside.iter().filter(|c| foreign::is_made_of(&c.text, &names)).map(|c| (name.clone(), c.pos)));
+        }
+        found
     }
 
     /// `use ui.{page, notice as note}`, `use std.List`, `use ui.button as uiButton`.
@@ -2427,8 +2454,13 @@ impl<'a> Sources<'a> {
 
     /// The declarations, and the names that `use` lines import, each for its own file.
     pub fn declared(&self) -> PResult<(Vec<Decl>, Vec<Import>)> {
-        let (f, _) = self.read()?;
+        let f = self.but_docs()?;
         Ok((f.decls, f.imports))
+    }
+
+    /// All that the files say, as if they were one. Some docs are missing if they are wrong.
+    pub fn but_docs(&self) -> PResult<ParsedFile> {
+        Ok(self.read()?.0)
     }
 
     /// All that the files say, as if they were one.
@@ -2453,6 +2485,7 @@ impl<'a> Sources<'a> {
                 Ok(docs) => all.docs.extend(docs),
                 Err(e) => wrong = wrong.and(Err(e)),
             }
+            all.divided.extend(p.divided());
             all.imports.append(&mut p.imports);
             all.public.append(&mut p.public);
             all.places.append(&mut p.places);

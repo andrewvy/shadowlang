@@ -1,6 +1,7 @@
 //! Language changes newer than the corpus, through a whole edit: they check, and what `view` prints
 //! reads back to the same hash.
 
+use serde_json::json;
 use shadow_codebase::fix::FixOptions;
 use shadow_codebase::{Codebase, EditRequest, NsMap};
 use shadow_core::strip::def_key;
@@ -325,6 +326,21 @@ async fn a_name_in_a_pattern_that_was_meant_to_be_a_constructor_is_refused() {
     ] {
         assert_eq!(misnamed(&mut cb, src).await, meant, "{src}");
     }
+}
+
+#[tokio::test]
+async fn a_comment_that_was_to_divide_is_reported() {
+    let mut cb = codebase().await;
+    let src = "fn one(): Int { 1 }\n\nfn half(n: Int): Int {\n  n // 2\n}";
+    let req = |source: &str| EditRequest { source: Some(source.into()), author: "agent:a".into(), intent: "x".into(), ..Default::default() };
+    let r = cb.edit("main", &req(src)).await.unwrap();
+    let [w] = &r.warnings[..] else { panic!("{:?}", r.warnings) };
+    assert_eq!((&w["lint"], &w["def"], &w["span"]["start"]), (&json!("division_as_comment"), &json!("half"), &json!({"line": 4, "col": 5})));
+    let fixed = shadow_lang::diagnostics::apply_edits(src, w["help"][0]["edits"].as_array().unwrap());
+    assert_eq!(fixed, src.replace("//", "/"));
+    assert!(cb.edit("main", &req(&fixed)).await.unwrap().warnings.is_empty());
+    let allowed = LintConfig { levels: Some([("division_as_comment".to_string(), Level::Allow)].into()), allow: None };
+    assert!(cb.edit("main", &EditRequest { lints: Some(allowed), ..req(src) }).await.unwrap().warnings.is_empty());
 }
 
 /// Why an edit is refused, by the first of its errors.

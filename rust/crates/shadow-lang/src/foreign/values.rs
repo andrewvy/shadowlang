@@ -1,6 +1,6 @@
 //! Values written the way other languages write them.
 
-use super::{COPY, Found, Place, What, closes, cut, ends_value, insert, is_text, maybe, misspells, replace, says, slip, surely, upper};
+use super::{COPY, Found, Place, What, closes, cut, ends_value, insert, is_text, maybe, misspells, names, replace, says, slip, surely, upper};
 use crate::lexer::{T, Tok};
 use crate::surface::{SExpr, SExprKind};
 use shadow_core::error::{Help, Pos, Span};
@@ -369,18 +369,29 @@ impl Place<'_> {
                 vec![Help::msg(PAIRS), Help::msg("JSON is made from a record: `Json.from(task)`")],
             );
         }
+        const NAMES: &str = "the fields of a record are written as `name: value`";
+        // `Task { "a", 3 }`
+        let first = self.t(open + 1);
+        if edits.is_empty() && here.is_sym("{") && self.after(What::Value).is_some() && (is_text(first) || first.t == T::Int) {
+            return says(
+                NAMES,
+                first.span(),
+                "which field is this?",
+                vec![Help::msg(format!("write `{} {{ name: value }}`, with the names from its type", name.v))],
+            );
+        }
         if edits.is_empty() {
             return None;
         }
-        says("the fields of a record are written as `name: value`", self.t(open).span(), "in this record", vec![surely("write them so", edits)])
+        says(NAMES, self.t(open).span(), "in this record", vec![surely("write them so", edits)])
     }
 
     /// `f(a: 3)`, `Task(title: "a")`, `new Task(..)` and `f(xs) { .. }`.
     fn call(&self) -> Found {
         let t = self.tok(0)?;
         if self.name(-1) == "new" && t.t == T::Ident {
-            let help = Help::msg(format!("a record is written `{} {{ field: value }}`", t.v));
-            return says("there is no `new`", self.tok(-1)?.span(), "not a keyword here", vec![help]);
+            let how = names::made_new(&t.v).unwrap_or_else(|| format!("a record is written `{} {{ field: value }}`", t.v));
+            return says("there is no `new`", self.tok(-1)?.span(), "not a keyword here", vec![Help::msg(how)]);
         }
         if let Some((open, close)) = self.around(self.at).filter(|(open, _)| *open > 0 && self.t(*open).is_sym("("))
             && (t.is_sym(":") || t.is_sym("="))

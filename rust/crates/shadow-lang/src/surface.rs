@@ -552,4 +552,6 @@ pub struct ParsedFile {
     /// Where each definition stands, and each `doc Name`, in the order of the file: from its first
     /// token, which may be of an attribute, to its last.
     pub places: Vec<(DocTarget, Span)>,
+    /// Where a `//` was probably to divide, as in `n // 2`, each with the definition it is in.
+    pub divided: Vec<(String, Pos)>,
 }

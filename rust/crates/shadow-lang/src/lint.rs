@@ -48,6 +48,7 @@ pub const LINTS: &[(&str, &str, &str)] = &[
     ("unused_variable", "suspicious", "a parameter or `let` binding is never used"),
     ("unused_effect", "suspicious", "a function declares an effect it never performs"),
     ("unused_import", "suspicious", "a `use` line imports a name the file never uses"),
+    ("division_as_comment", "suspicious", "a comment after a value reads as if it was to divide: `n // 2` is `n`"),
     ("unused_value", "suspicious", "a statement computes a value without effects and throws it away"),
     ("unreachable_pattern", "suspicious", "a match arm can never be reached"),
     ("if_same_then_else", "suspicious", "both branches of an `if` are the same"),

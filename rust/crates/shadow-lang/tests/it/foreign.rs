@@ -2,7 +2,7 @@
 //! `shadow fix` can apply.
 
 use shadow_lang::diagnostics::{apply_edits, to_diag};
-use shadow_lang::parse_program;
+use shadow_lang::{parse_file, parse_program};
 
 /// What somebody wrote, words of the answer, and what it reads after the fix, "" without one.
 type Habit = (&'static str, &'static str, &'static str);
@@ -80,7 +80,17 @@ const VALUES: &[Habit] = &[
     ("Task(title: \"a\")", "with braces", "Task { title: \"a\" }"),
     ("Task { title: \"a\"; }", "found `;`", "Task { title: \"a\", }"),
     ("Map { \"a\": 1 }", "`Map` is not a record", ""),
-    ("new Task(1)", "no `new`", ""),
+    ("new Task(1)", "`Task { field: value }`", ""),
+    ("new Date()", "the time now is `Clock.now()`", ""),
+    ("new Set([1, 2])", "`Set.fromList([a, b])`", ""),
+    ("new Error(\"no\")", "write `Err(..)`", ""),
+    ("Task { \"a\", true }", "with the names from its type", ""),
+    // A division that is a comment.
+    ("let y = x // 2;\n y", "to divide, write `/`", "let y = x / 2;\n y"),
+    ("f(x // 2)\n", "to divide, write `/`", "f(x / 2)\n"),
+    ("[\n x // 2,\n x,\n]", "to divide, write `/`", "[\n x / 2,\n x,\n]"),
+    ("if x // 2 > 3 {\n 1 } else { 2 }", "to divide, write `/`", "if x / 2 > 3 {\n 1 } else { 2 }"),
+    ("match x // f(y) {\n 0 => 1, _ => 2 }", "to divide, write `/`", "match x / f(y) {\n 0 => 1, _ => 2 }"),
     ("<p style={{ color: \"red\" }}>a</p>", "`style` takes a text", ""),
     // Calls.
     ("f(a: 1)", "arguments have no names", ""),
@@ -324,6 +334,41 @@ fn an_event_is_written_the_way_a_live_view_listens_to_it() {
     let (says, fixed) = help("fn f(): Html { <input oninput=\"go()\"> }");
     assert!(says.contains("as in `on:input={Typed}`") && fixed.is_none(), "{says}");
     assert_eq!(help("fn f(): Html { <img onerror=\"go()\"> }"), (String::new(), None));
+}
+
+#[test]
+fn a_comment_is_a_division_only_if_it_reads_as_one() {
+    // Where the parser misses something.
+    for comment in ["the old value", "rows; see below", "TODO: two;", "a, b", "x.", "isn't it;", "2", ""] {
+        let said = parse_program(&format!("fn f(n: Int): Int {{ let half = n // {comment}\n half }}")).unwrap_err();
+        assert!(said.message().starts_with("expected `;` after the `let` binding, found `half`"), "{comment}\n{}", said.to_json());
+    }
+    // Where nothing is missing.
+    let divided = |body: &str| {
+        let file = parse_file(&format!("fn one(): Int {{ 1 }}\nfn f(n: Int, count: Int): Int {{\n  {body}\n}}")).unwrap();
+        file.divided.iter().map(|(name, at)| format!("{name} {}", at.col)).collect::<Vec<_>>().join(", ")
+    };
+    for (body, at) in [
+        ("n // 2", "f 5"),
+        ("(n + 1) // 2 + 1", "f 11"),
+        ("total(n) // count", "f 12"),
+        ("n // List.length(rows(n))  // half of them", ""),
+        ("n // Int.max(count, 1)", "f 5"),
+        ("let a = n; // 2\n  a", ""),
+        ("n // the second", ""),
+        ("n // half", ""),
+        ("n // Int.max", ""),
+        ("n // 2 of them", ""),
+        ("n // 2, 3 or 4", ""),
+        ("[1, // 2\n  n // 3\n  ]", "f 5"),
+        ("if n > 1 { None } else { None } // 2", ""),
+        ("None // 2", ""),
+    ] {
+        assert_eq!(divided(body), at, "{body}");
+    }
+    // A line of nothing but slashes is read once.
+    let long = "n // ".repeat(100_000);
+    assert_eq!(divided(&long), "f 5");
 }
 
 #[test]

@@ -3488,7 +3488,7 @@ handle body() with Span { enter(n) => { let rest = resume(()); rest } }   // car
 handle body() with Users(seen: List<User> = []) { ... }   // state with a written type
 ```
 
-Operators, from loosest to tightest: `||`, `&&`, `==` `!=`, `<` `<=` `>` `>=`, `+` `-` `++`, `*` `/` `%`. Unary: `!` and `-`. Integer division rounds toward zero. `==` and `!=` go by the type's `Eq`, and `<`, `<=`, `>` and `>=` by its `Order`.
+Operators, from loosest to tightest: `||`, `&&`, `==` `!=`, `<` `<=` `>` `>=`, `+` `-` `++`, `*` `/` `%`. Unary: `!` and `-`. Integer division, `7 / 2`, rounds toward zero; `//` starts a comment. `==` and `!=` go by the type's `Eq`, and `<`, `<=`, `>` and `>=` by its `Order`.
 
 ### Types
 

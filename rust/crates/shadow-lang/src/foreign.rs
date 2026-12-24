@@ -13,6 +13,7 @@ pub(crate) use values::pipe_into_operator;
 use crate::lexer::{T, Tok, perr};
 use serde_json::{Map, json};
 use shadow_core::error::{Applicability, DiagParts, Edit, Help, Pos, ShadowError, Span};
+use std::collections::HashSet;
 
 // ---------- words ----------
 
@@ -173,6 +174,65 @@ pub(crate) fn character(pos: Pos, before: Option<&Tok>, rest: &str) -> Found {
         }
         _ => None,
     }
+}
+
+// ---------- `//` ----------
+
+/// Can a number end with this token?
+pub(crate) fn may_be_divided(t: &Tok) -> bool {
+    t.t == T::Int || t.is_sym(")") || t.t == T::Ident && !upper(t)
+}
+
+/// The code in the text of a comment that stands after a value, if it reads as what the value is
+/// divided by, and how the line goes on: `2;`, `List.length(xs))`. In prose, words stand side by
+/// side.
+pub(crate) fn divisor(comment: &str) -> Option<&str> {
+    let code = comment.split("//").next().unwrap_or_default().trim();
+    let in_word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
+    let words = || code.split_whitespace();
+    let prose = words().zip(words().skip(1)).any(|(a, b)| a.ends_with(in_word) && b.starts_with(in_word));
+    let reads = code.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '(') && !code.ends_with('.');
+    (reads && !prose && code.chars().all(|c| in_word(c) || " ()[]{},;+-*/%<>=!&|?".contains(c))).then_some(code)
+}
+
+/// Do brackets of this code open or close with others outside of it?
+pub(crate) fn unbalanced(code: &str) -> bool {
+    let mut open = 0;
+    for c in code.chars() {
+        match c {
+            '(' | '[' | '{' => open += 1,
+            ')' | ']' | '}' if open == 0 => return true,
+            ')' | ']' | '}' => open -= 1,
+            _ => {}
+        }
+    }
+    open > 0
+}
+
+/// Does this [`divisor`] hold more than a value: what stands between two of them, or a block?
+pub(crate) fn goes_on(code: &str) -> bool {
+    unbalanced(code) || code.contains(['{', ';']) || code.ends_with(',')
+}
+
+/// Is this [`divisor`] made of numbers and of `names`, and of functions of modules?
+pub(crate) fn is_made_of(code: &str, names: &HashSet<&str>) -> bool {
+    let words = code.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.').filter(|w| !w.is_empty());
+    let (of_modules, others): (Vec<&str>, Vec<&str>) = words.partition(|w| w.contains('.') && w.starts_with(|c: char| c.is_ascii_uppercase()));
+    let known = |w: &&str| w.starts_with(|c: char| c.is_ascii_digit()) || names.contains(w.split('.').next().unwrap_or_default());
+    // `List.length` alone is no number.
+    (of_modules.is_empty() || code.contains('(')) && !others.is_empty() && others.iter().all(known)
+}
+
+/// What to write for `//` there, which was to divide.
+pub fn divide(at: Pos) -> (Span, Help) {
+    let slashes = Span::new(at, Pos::new(at.line, at.col + 2));
+    (slashes, maybe("to divide, write `/`", vec![replace(slashes, "/")]))
+}
+
+/// `n // 2;`, with the `//` there: what is missing after the `n` is in the comment.
+pub(crate) fn division(at: Pos) -> Box<ShadowError> {
+    let (slashes, help) = divide(at);
+    error("`//` starts a comment", slashes, "from here on the line is not code", vec![help])
 }
 
 // ---------- places ----------
