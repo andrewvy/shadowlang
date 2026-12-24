@@ -3494,12 +3494,9 @@ impl RemoteEnvs for shadow_store::http::HttpStore {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn refused(e: std::result::Result<shadow_store::http::HubError, shadow_store::StoreError>) -> crate::Error {
+fn refused(e: shadow_store::http::Refused) -> crate::Error {
     match e {
-        Ok(h) => {
-            let help = DiagParts::default().help(serde_json::from_value(h.help).unwrap_or_default());
-            Box::new(ShadowError::new(&h.code, h.message, None, h.detail, help))
-        }
+        Ok(h) => Box::new(ShadowError::new(&h.code, h.message, None, h.detail, DiagParts::default().help(h.help))),
         Err(e) => store_err(e),
     }
 }

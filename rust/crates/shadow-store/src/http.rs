@@ -15,8 +15,10 @@ pub use crate::encode_component;
 use crate::packed::{FORMAT, FORMAT_KEY, INDEX_KEY};
 use crate::{ObjectStore, PackAccepted, PackSupport, Result, StoreError, StoreInfo};
 use async_trait::async_trait;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use shadow_core::StoredObject;
+use shadow_core::error::Help;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -101,9 +103,12 @@ pub struct HubError {
     pub code: String,
     pub message: String,
     pub detail: serde_json::Map<String, Value>,
-    /// As in a `ShadowError`'s JSON. An older Hub says none.
-    pub help: Value,
+    /// An older Hub says none.
+    pub help: Vec<Help>,
 }
+
+/// Why a call to a Hub came to nothing: what the Hub said, or that there was no answer.
+pub type Refused = std::result::Result<Box<HubError>, StoreError>;
 
 /// What a Hub answered.
 struct Answer {
@@ -320,28 +325,22 @@ impl HttpStore {
         Ok(self.get(key).await?.filter(|now| now.body == body).map(|now| now.etag))
     }
 
-    /// Have the Hub change an environment. Err(Ok(HubError)) when the Hub refused with a code.
-    pub async fn env_call(&self, env: &str, op: &str, body: &Value) -> std::result::Result<Value, std::result::Result<HubError, StoreError>> {
+    /// Have the Hub change an environment. Err(Ok(..)) when the Hub refused with a code.
+    pub async fn env_call(&self, env: &str, op: &str, body: &Value) -> std::result::Result<Value, Refused> {
         self.post_json(&format!("/v1/envs/{}/{op}", encode_component(env)), body, &format!("{op} {env}")).await
     }
 
     /// POST a JSON body to one of the Hub's calls (`path` from /v1/), and read its answer.
-    pub async fn post_json(&self, path: &str, body: &Value, what: &str) -> std::result::Result<Value, std::result::Result<HubError, StoreError>> {
+    pub async fn post_json(&self, path: &str, body: &Value, what: &str) -> std::result::Result<Value, Refused> {
         self.json(reqwest::Method::POST, path, Some(body), what).await
     }
 
     /// GET one of the Hub's calls (`path` from /v1/, with its query), and read its answer.
-    pub async fn get_json(&self, path: &str) -> std::result::Result<Value, std::result::Result<HubError, StoreError>> {
+    pub async fn get_json(&self, path: &str) -> std::result::Result<Value, Refused> {
         self.json(reqwest::Method::GET, path, None, path).await
     }
 
-    async fn json(
-        &self,
-        method: reqwest::Method,
-        path: &str,
-        body: Option<&Value>,
-        what: &str,
-    ) -> std::result::Result<Value, std::result::Result<HubError, StoreError>> {
+    async fn json(&self, method: reqwest::Method, path: &str, body: Option<&Value>, what: &str) -> std::result::Result<Value, Refused> {
         let headers: Vec<(&str, String)> = body.iter().map(|_| ("content-type", "application/json".into())).collect();
         let r = self.req(method, path, body.map(|b| b.to_string().into_bytes()), &headers).await.map_err(Err)?;
         let (status, ok) = (r.status, r.ok());
@@ -349,7 +348,7 @@ impl HttpStore {
         let j: Option<Value> = serde_json::from_str(&t).ok();
         if !ok {
             let e = j.as_ref().and_then(|j| j.get("error"));
-            return Err(Ok(HubError {
+            return Err(Ok(Box::new(HubError {
                 code: e.and_then(|e| e.get("code")).and_then(Value::as_str).unwrap_or("store").to_string(),
                 message: e
                     .and_then(|e| e.get("message"))
@@ -357,8 +356,8 @@ impl HttpStore {
                     .map(str::to_string)
                     .unwrap_or_else(|| format!("{what}: HTTP {status} {}", begins(&t))),
                 detail: e.and_then(|e| e.get("detail")).and_then(Value::as_object).cloned().unwrap_or_default(),
-                help: e.and_then(|e| e.get("help")).cloned().unwrap_or_default(),
-            }));
+                help: e.and_then(|e| Vec::deserialize(e.get("help")?).ok()).unwrap_or_default(),
+            })));
         }
         Ok(j.unwrap_or(Value::Null))
     }

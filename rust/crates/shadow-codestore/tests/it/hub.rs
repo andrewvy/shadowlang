@@ -90,7 +90,7 @@ fn msg<T, E: std::fmt::Display>(r: Result<T, E>) -> String {
 }
 
 /// What the Hub said when it refused an environment call, however the client carried it.
-fn refusal(r: std::result::Result<Value, std::result::Result<shadow_store::http::HubError, shadow_store::StoreError>>) -> String {
+fn refusal(r: std::result::Result<Value, shadow_store::http::Refused>) -> String {
     match r {
         Ok(v) => panic!("expected a refusal, got {v}"),
         Err(Ok(e)) => e.message,
