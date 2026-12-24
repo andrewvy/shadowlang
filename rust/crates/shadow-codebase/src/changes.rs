@@ -67,7 +67,7 @@
 
 mod both;
 mod parts;
-mod settle;
+pub(crate) mod settle;
 mod undo;
 
 pub use settle::{Answer, Conflict, Say, Side, Together, Wrong};
@@ -486,12 +486,14 @@ struct Joined {
     todos: Vec<Todo>,
     /// What `made` put together: names that would be held without it.
     both: Vec<Held>,
+    /// Is this the branch as it is, so that all its conflicts count?
+    as_is: bool,
 }
 
 impl Joined {
-    /// Is this a conflict that one of the changes takes part in which the branch lacked?
+    /// Does this conflict count: one that a change takes part in which the branch lacked?
     fn met(&self, held: &Held) -> bool {
-        held.candidates.iter().any(|c| !self.have.contains(&c.change))
+        self.as_is || held.candidates.iter().any(|c| !self.have.contains(&c.change))
     }
 }
 
@@ -1782,7 +1784,16 @@ impl Codebase {
         let moved = self.analyze(&g, &all).await?;
         let base = self.ready_for(on, &have, &g, &moved).await?;
         let (ns, todos) = self.add_changes(base, &g, &all, (&moved, &[])).await?;
-        Ok(Joined { g, have, new, made: ids, all, moved, ns, todos, both: vec![] })
+        Ok(Joined { g, have, new, made: ids, all, moved, ns, todos, both: vec![], as_is: false })
+    }
+
+    /// A branch as it is.
+    async fn as_is(&mut self, (_, set, ns): Branch<'_>) -> CbResult<Joined> {
+        let g = self.explore(&set.heads).await?;
+        let all = g.closure(&set.heads);
+        let moved = self.analyze(&g, &all).await?;
+        let (have, ns) = (all.clone(), ns.clone());
+        Ok(Joined { g, have, new: vec![], made: vec![], all, moved, ns, todos: vec![], both: vec![], as_is: true })
     }
 
     /// Add one change (and whatever it depends on that the branch lacks) to a branch. One that

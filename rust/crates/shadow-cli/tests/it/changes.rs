@@ -27,18 +27,19 @@ fn json(work: &Path, args: &[&str]) -> serde_json::Value {
     serde_json::from_str(&ok(work, &a)).unwrap()
 }
 
+/// From no file of the project, which has none.
 fn edit(work: &Path, src: &str, extra: &[&str]) -> String {
-    std::fs::write(work.join("e.shd"), src).unwrap();
-    let mut a = vec!["edit", "e.shd"];
-    a.extend_from_slice(extra);
-    ok(work, &a)
+    let beside = tempfile::tempdir().unwrap();
+    let file = beside.path().join("e.shd");
+    std::fs::write(&file, src).unwrap();
+    ok(work, &[&["edit", file.to_str().unwrap()], extra].concat())
 }
 
 #[test]
 fn changes_merge_pick_and_back_out_from_the_command_line() {
     let tmp = tempfile::tempdir().unwrap();
     let work = tmp.path();
-    ok(work, &["init", "--no-std"]);
+    ok(work, &["init", "--no-std", "--no-app"]);
     edit(work, "fn hello(name: Text): Text { greet(name) }\nfn greet(name: Text): Text { \"hi \" ++ name }\nfn other(): Int { 1 }\n", &["--intent", "hello"]);
     ok(work, &["env", "create", "staging", "--route", "GET /hello/:name=hello"]);
     ok(work, &["fork", "main", "a"]);
@@ -53,7 +54,8 @@ fn changes_merge_pick_and_back_out_from_the_command_line() {
 
     ok(work, &["merge", "a"]);
     // Both sides moved greet: the merge goes through and holds the conflict.
-    let out = ok(work, &["merge", "b"]);
+    let o = run(work, &["merge", "b"]);
+    let out = String::from_utf8_lossy(&o.stdout);
     let both = "
   ~ other
 
@@ -65,12 +67,9 @@ fn changes_merge_pick_and_back_out_from_the_command_line() {
   +    2    \"hey \" ++ name
        3  }
 
-Next:
-  shadow pull
-  put both changes into greet in app.shd
-  shadow save app.shd
+Next: save greet on main as it should be
 ";
-    assert!(out.starts_with("✓ main is now ") && out.ends_with(both), "{out}");
+    assert!(o.status.code() == Some(1) && out.starts_with("✓ main is now ") && out.ends_with(both), "{out}");
     let conflict = "! 1 conflict: both sides changed it\n    greet  \"warmer\" by you or \"casual\" by you\n  Save it as it should be to settle it.";
     assert!(ok(work, &["changes"]).contains(conflict));
     let m = json(work, &["changes"]);

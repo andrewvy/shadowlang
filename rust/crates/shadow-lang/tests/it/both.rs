@@ -1,6 +1,6 @@
 //! What two sides changed in one definition, in one definition.
 
-use shadow_lang::both::{Part, both, either};
+use shadow_lang::both::{Part, both, either, whole};
 use shadow_lang::lexer::{T, Tok, lex};
 use shadow_lang::surface::DocTarget;
 use shadow_lang::{parse_file, parse_program};
@@ -415,11 +415,62 @@ fn everything_stands_as_on_its_side() {
     );
 }
 
+/// That a file has its fields, methods and clauses in another order than they are printed in is no
+/// change of it, and so they stay as they are there.
+#[test]
+fn the_order_of_a_file_is_no_change() {
+    let printed = |open: &str| lines(&format!("\ntype Shop = {{\n  name: Text,\n  open: {open},\n  street: Text\n}}"));
+    let written = |open: &str| lines(&format!("\ntype Shop = {{\n  street: Text,\n  open: {open},\n  name: Text,\n}}"));
+    assert_eq!(both(&printed("Bool"), &printed("Int"), &written("Bool")).unwrap() + "\n", written("Int"));
+    assert_eq!(
+        shown(&printed("Bool"), &printed("Int"), &written("Text")),
+        " type Shop = {\n   street: Text,\n-  open: Bool,\n<  open: Int,\n>  open: Text,\n   name: Text,\n }\n"
+    );
+    // What the other side added stands behind what it follows there, and what both did is there once.
+    let more = printed("Bool").replace("  open", "  note: Text,\n  open").replace("  street", "  owner: Text,\n  street");
+    let mine = written("Bool").replace("  name", "  owner: Text,\n  name");
+    assert_eq!(
+        both(&printed("Bool"), &more, &mine).unwrap() + "\n",
+        "type Shop = {\n  street: Text,\n  open: Bool,\n  owner: Text,\n  name: Text,\n  note: Text,\n}\n"
+    );
+    // The same for what an impl holds and in the middle of a function.
+    let gives = |base: String, one: String, other: String, gives: &str| assert_eq!(said(&both(&base, &one, &other).unwrap()), said(gives));
+    let printed = |cry: &str| format!("impl Loud<Shop> {{ fn cry(x: Shop): Text {{ {cry} }} fn shout(x: Shop): Text {{ x.name }} }}");
+    let written = |shout: &str| format!("impl Loud<Shop> {{ fn shout(x: Shop): Text {{ {shout} }} fn cry(x: Shop): Text {{ x.street }} }}");
+    gives(
+        printed("x.street"),
+        printed("x.name"),
+        written("x.name ++ \"!\""),
+        "impl Loud<Shop> { fn shout(x: Shop): Text { x.name ++ \"!\" } fn cry(x: Shop): Text { x.name } }",
+    );
+    let handled =
+        |check: i32, send: i32| format!("fn f(x: Int): Int {{ handle work(x) with Mail {{ check(y) => resume({check}), send(y) => resume({send}) }} }}");
+    let written =
+        |send: i32, check: i32| format!("fn f(x: Int): Int {{ handle work(x) with Mail {{ send(y) => resume({send}), check(y) => resume({check}) }} }}");
+    gives(handled(1, 2), handled(1, 3), written(2, 4), &written(3, 4));
+    let made = |fields: &str| format!("fn f(x: Int): Int {{ let s = Shop {{ {fields} }}; s.size }}");
+    gives(made("a: 1, b: 2, c: 3"), made("a: 1, b: 5, c: 3"), made("c: 4, b: 2, a: 1"), &made("c: 4, b: 5, a: 1"));
+}
+
+#[test]
+fn several_versions_are_whole_but_for_what_all_begin_and_end_with() {
+    let same = |lines: &str| Part::Same(lines.into());
+    let ways = |ways: &[&str]| ways.iter().map(|way| way.to_string()).collect::<Vec<_>>();
+    let spot = |was: &str, them: &[&str]| Part::Either { was: was.into(), ways: ways(them) };
+    let three = ways(&["a\nb\nc\nz\n", "a\nb\nz\n", "a\nd\nz"]);
+    assert_eq!(whole(Some("a\nb\ny\nz"), &three), [same("a\n"), spot("b\ny\n", &["b\nc\n", "b\n", "d\n"]), same("z\n")]);
+    // Nobody knows what it was, or it is gone in one of them.
+    assert_eq!(whole(None, &three[..2]), [same("a\nb\n"), spot("", &["c\n", ""]), same("z\n")]);
+    assert_eq!(whole(Some("a"), &ways(&["b", ""])), [spot("a\n", &["b\n", ""])]);
+    assert_eq!(whole(Some("a"), &ways(&["b", "b"])), [same("b\n")]);
+    assert_eq!(whole(None, &[]), []);
+}
+
 /// Numbers that look random, the same in every run.
-struct Random(u64);
+pub struct Random(pub u64);
 
 impl Random {
-    fn below(&mut self, n: usize) -> usize {
+    pub fn below(&mut self, n: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -482,7 +533,7 @@ fn changed(toks: &[Tok], changes: &[&Change]) -> String {
 }
 
 /// The words of definitions of the standard library.
-fn definitions() -> Vec<Vec<Tok>> {
+pub fn definitions() -> Vec<Vec<Tok>> {
     let std = concat!(env!("CARGO_MANIFEST_DIR"), "/../shadow-libs/std");
     let mut definitions: Vec<Vec<Tok>> = vec![];
     for file in ["01-basics.shd", "02-list.shd", "04-map.shd", "07-dec.shd", "11-crypto.shd"] {
@@ -505,6 +556,14 @@ fn of_one(versions: [&str; 3]) -> bool {
     let name = |code: &str| parse_program(code).ok().map(|all| all[0].name().to_string());
     let [base, one, other] = versions.map(name);
     base.is_some() && one == base && other == base
+}
+
+/// A definition of the standard library, and what two people made of it.
+pub fn three(definitions: &[Vec<Tok>], random: &mut Random) -> Option<[String; 3]> {
+    let toks = &definitions[random.below(definitions.len())];
+    let (a, b) = (some_change(toks, random.below(toks.len()), 1, random)?, some_change(toks, random.below(toks.len()), 2, random)?);
+    let all = [&[][..], &[&a], &[&b]].map(|changes| changed(toks, changes));
+    of_one(all.each_ref().map(String::as_str)).then_some(all)
 }
 
 /// Whatever two sides change: together they are both changes and nothing else, or somebody has

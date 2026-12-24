@@ -203,22 +203,49 @@ fn a_save_keeps_what_others_changed_and_a_pull_brings_it() {
     let out = fails(w, &["save", "app.shd"]);
     let says = "error[S0501]: `hello` was changed here and on main\n --> app.shd:1:4\n";
     assert!(out.starts_with(says) && out.contains("  = note: on main: \"Say hi\" by ada, just now\n"), "{out}");
-    assert!(out.contains("help: put both changes into app.shd, then `shadow save app.shd --replace`"), "{out}");
+    let help = "help: `shadow pull app.shd` writes both versions into app.shd, for you to decide\nhelp: to keep what app.shd has, leave it so: `shadow save app.shd --replace`\n";
+    assert!(out.contains(help), "{out}");
     let data: serde_json::Value = serde_json::from_str(&fails(w, &["save", "app.shd", "--json"])).unwrap();
     assert_eq!((&data["error"]["conflicts"][0]["name"], &data["error"]["file"]), (&"hello".into(), &"app.shd".into()));
 
-    // The rest comes into the file, from whatever folder it is named.
+    // The rest comes into the file, and both versions of that one, from whatever folder it is named.
     std::fs::create_dir(w.join("docs")).unwrap();
     let pull = run_in(w, "docs", &["pull", "../app.shd"]);
     let out = String::from_utf8(pull.stdout).unwrap();
-    assert_eq!(pull.status.code(), Some(1), "something is left to do: {out}");
-    assert!(out.starts_with("✓ ../app.shd has what changed on main\n  ~ foot  Say hi  ada  just now\n  ! `hello` was changed here and on main: "), "{out}");
+    let says = "✓ ../app.shd has what changed on main
+  ~ foot  Say hi  ada  just now
+
+! 1 conflict, marked in ../app.shd:
+  ../app.shd:2  hello  main: \"Say hi\" by ada
+
+Next: write it as it should be, then shadow save ../app.shd
+";
+    assert_eq!((pull.status.code(), &*out), (Some(1), says), "something is left to do");
     let text = std::fs::read_to_string(w.join("app.shd")).unwrap();
-    assert!(text.contains("\"So long\"") && text.contains("\"Hey, ${name}!\"") && text.contains("fn count(): Int { 2 }"), "{text}");
+    let hello = "fn hello(name: Text): Text {
+<<<<<<< ../app.shd
+  \"Hey, ${name}!\"
+||||||| before
+  \"Hello, ${name}!\"
+=======
+  \"Hi, ${name}!\"
+>>>>>>> main: \"Say hi\" by ada
+}
+";
+    assert!(text.starts_with(hello) && text.contains("\"So long\"") && text.contains("fn count(): Int { 2 }"), "{text}");
+    std::fs::write(w.join("app.shd"), text.replace(hello, "fn hello(name: Text): Text { \"Hey, ${name}!\" }\n")).unwrap();
+    assert!(ok(w, &["save", "app.shd"]).ends_with("  ~ hello\n    used by home\n"));
+    assert_eq!(ok(w, &["pull"]), "app.shd is up to date with main\n");
+
+    // Who knows already that theirs is the one says so.
+    ada(w, "fn hello(name: Text): Text { \"Hello, ${name}.\" }", "Say it calmly");
+    std::fs::write(w.join("app.shd"), text.replace(hello, "fn hello(name: Text): Text { \"Hey, you!\" }\n")).unwrap();
+    assert!(fails(w, &["save", "app.shd"]).contains("\n  = note: on main: \"Say it calmly\" by ada, just now\n"));
     let out = fails(w, &["save", "app.shd", "--replace=helo"]);
     assert!(out.contains("--replace: app.shd has no `helo`") && out.contains("a similar name is there: `hello`"), "{out}");
-    assert!(ok(w, &["save", "app.shd", "--replace=hello"]).ends_with("  ~ hello\n    used by home\n"));
-    assert_eq!(ok(w, &["pull"]), "app.shd is up to date with main\n");
+    let out = ok(w, &["save", "app.shd", "--replace=hello"]);
+    assert!(out.contains("\n  ~ hello\n    used by home\n"), "{out}");
+    assert_eq!(ok(w, &["run", "hello", "Ada"]), "Hey, you!\n");
 }
 
 #[test]
@@ -231,14 +258,23 @@ fn two_changes_to_one_function_are_saved_together() {
     let mine = cost.replace("post = 4", "post = 40");
     std::fs::write(w.join("app.shd"), &mine).unwrap();
     let says = "! app.shd: `cost` was changed here and on main: \"Dearer\" by ada, just now\n  shadow save app.shd keeps both changes\n";
-    assert_eq!(ok(w, &["pull", "app.shd"]), says);
+    assert_eq!(ok(w, &["pull"]), says);
     assert_eq!(std::fs::read_to_string(w.join("app.shd")).unwrap(), mine);
     let out = ok(w, &["save", "app.shd"]);
     let says = "  ~ cost\n  ! cost was changed on main too, which has both changes now: \"Dearer\" by ada, just now\n    shadow pull app.shd brings this into the file\n";
     assert!(out.ends_with(says), "{out}");
     assert!(ok(w, &["pull"]).starts_with("✓ app.shd has what changed on main\n  ~ cost"));
-    assert_eq!(std::fs::read_to_string(w.join("app.shd")).unwrap(), mine.replace("each = 3", "each = 30"));
+    let both = mine.replace("each = 3", "each = 30");
+    assert_eq!(std::fs::read_to_string(w.join("app.shd")).unwrap(), both);
     assert_eq!(ok(w, &["save"]), "main has all of app.shd already\n");
+
+    // Or first in the file, which is named for that.
+    ada(w, &both.replace("each = 30", "each = 35"), "Dearer still");
+    std::fs::write(w.join("app.shd"), both.replace("post = 40", "post = 45")).unwrap();
+    assert_eq!(ok(w, &["pull", "app.shd"]), "✓ kept both changes to cost\n");
+    let both = both.replace("each = 30", "each = 35").replace("post = 40", "post = 45");
+    assert_eq!(std::fs::read_to_string(w.join("app.shd")).unwrap(), both);
+    assert!(ok(w, &["save"]).ends_with("\n  ~ cost\n"));
 }
 
 #[test]

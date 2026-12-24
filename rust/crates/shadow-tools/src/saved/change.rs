@@ -97,6 +97,12 @@ impl Change {
         }
     }
 
+    /// Of one that both changed: a pull that names the file writes both versions into it. A page or
+    /// a guide has none that somebody could take line by line.
+    pub fn can_mark(&self) -> bool {
+        !self.name.contains(' ') && !matches!(self.became, Became::Behind(_) | Became::New)
+    }
+
     /// Of one that both changed.
     pub fn both(&self, branch: &str) -> String {
         let name = self.called();

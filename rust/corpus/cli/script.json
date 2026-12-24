@@ -136,7 +136,7 @@
   },
   {
     "code": 0,
-    "stdout": "✓ main is now keen-hill 41b249\n  ~ api.hello\n\nNext: shadow pull\n",
+    "stdout": "✓ main is now keen-hill 41b249\n  ~ api.hello\n✓ app.shd has it too\n",
     "stderr": ""
   },
   {

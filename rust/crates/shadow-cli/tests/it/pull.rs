@@ -94,7 +94,7 @@ fn router()";
     ada(w, &[("more.shd", "fn home(): Html { <main>\"Theirs\"</main> }\n"), ("next.md", "# Next\n")], "Shorter");
     let out = fails(w, &["pull"]);
     let says = "! app.shd: `home` was changed here and on main: \"Shorter\" by ada, just now
-  put both changes into app.shd (shadow view home shows what main has), then shadow save app.shd --replace
+  shadow pull app.shd writes both versions into the file, for you to decide
 ✓ docs/next.md is new
 ";
     assert_eq!(out, says);

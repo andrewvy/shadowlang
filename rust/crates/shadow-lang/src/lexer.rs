@@ -8,6 +8,7 @@ use crate::surface::MAX_LEVELS;
 use serde_json::{Map, json};
 use shadow_core::error::{Applicability, DiagParts, Edit, Help, Label, Pos, ShadowError, Span};
 use shadow_core::text::shows_nothing;
+use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum T {
@@ -235,6 +236,8 @@ struct Lexer {
     docs: Vec<(Pos, String)>,
     /// Where each comment is, the `///` lines too.
     comments: Vec<Span>,
+    /// The lines that begin between two tokens of code, so that a comment can stand above them.
+    lines: Vec<u32>,
     /// The `//` comments that read as if code went on in them: see [`Lexed::divisors`].
     divisors: Vec<DocLine>,
     /// Each character between tokens that nobody sees.
@@ -261,6 +264,7 @@ impl Lexer {
             toks: vec![],
             docs: vec![],
             comments: vec![],
+            lines: vec![1],
             divisors: vec![],
             hidden: vec![],
             open: 0,
@@ -545,12 +549,24 @@ impl Lexer {
         )
     }
 
+    /// Refuses a line that stands around the versions of a conflict ([`crate::markers`]).
+    fn marker(&self) -> PResult<()> {
+        if self.col != 1 || crate::markers::sign_of(&self.slice(self.i, self.i + 8)).is_none() {
+            return Ok(());
+        }
+        Err(crate::markers::still_there(self.here(), &self.slice(self.i, self.src.len())))
+    }
+
     /// Lex one token (or skip whitespace or a comment) at i.
     fn one(&mut self) -> PResult<()> {
+        self.marker()?;
         let c = self.c().unwrap_or(0);
         let pos = self.here();
         if ch(c, b' ') || ch(c, b'\t') || ch(c, b'\r') || ch(c, b'\n') {
             self.adv(1);
+            if self.col == 1 {
+                self.lines.push(self.line);
+            }
             return Ok(());
         }
         if ch(c, b'/') && self.is(self.i + 1, b'/') {
@@ -735,10 +751,11 @@ impl Lexer {
         n
     }
 
-    fn ws(&mut self) {
+    fn ws(&mut self) -> PResult<()> {
         while self.c().is_some_and(is_js_space) {
             self.adv(1);
         }
+        self.marker()
     }
 
     fn hole(&mut self) -> PResult<()> {
@@ -779,6 +796,7 @@ impl Lexer {
         let mut text: Vec<u16> = Vec::new();
         let mut tpos = self.here();
         loop {
+            self.marker()?;
             if self.i >= self.src.len() {
                 let (m, h) = if tag.is_empty() {
                     ("`<>` is never closed".to_string(), "close it with `</>`".to_string())
@@ -792,7 +810,7 @@ impl Lexer {
                 let p = self.here();
                 self.adv(2);
                 let n = self.name(|c| is_alpha(c) || is_digit(c) || ch(c, b'-') || ch(c, b'.') || ch(c, b':'));
-                self.ws();
+                self.ws()?;
                 if !self.is(self.i, b'>') {
                     return Err(self.mfail(self.here(), "expected `>` to end the closing tag", "expected `>`", vec![]));
                 }
@@ -845,7 +863,7 @@ impl Lexer {
         let tag = self.name(|c| is_alpha(c) || is_digit(c) || ch(c, b'-') || ch(c, b'.'));
         self.push(T::MOpen, tag.clone(), pos);
         loop {
-            self.ws();
+            self.ws()?;
             if self.starts_with("/>", self.i) {
                 let p = self.here();
                 self.adv(2);
@@ -865,12 +883,12 @@ impl Lexer {
                 let p = self.here();
                 let n = self.name(|c| is_alpha(c) || is_digit(c) || ch(c, b'_') || ch(c, b':') || ch(c, b'.') || ch(c, b'-'));
                 self.push(T::MAttr, n, p);
-                self.ws();
+                self.ws()?;
                 if !self.is(self.i, b'=') {
                     continue;
                 }
                 self.adv(1);
-                self.ws();
+                self.ws()?;
                 let q = self.c();
                 if q == Some(b'"' as u16) || q == Some(b'\'' as u16) {
                     let q = q.unwrap() as u8;
@@ -980,6 +998,40 @@ pub fn comments(src: &str) -> Vec<Span> {
     let mut l = Lexer::new(src);
     let _ = l.all();
     l.comments
+}
+
+/// How code stands in its text.
+pub(crate) struct Laid {
+    pub(crate) toks: Vec<Tok>,
+    /// The bytes of each token.
+    pub(crate) at: Vec<Range<usize>>,
+    /// The bytes of each comment.
+    pub(crate) comments: Vec<Range<usize>>,
+    /// The lines that a comment can stand above.
+    pub(crate) lines: Vec<u32>,
+}
+
+/// How code stands in its text, if it can be read.
+pub(crate) fn laid(src: &str) -> Option<Laid> {
+    let mut l = Lexer::new(src);
+    l.all().ok()?;
+    let comments = places(src, l.comments.iter().map(|c| (c.start, c.end.unwrap_or(c.start))));
+    Some(Laid { at: places(src, l.toks.iter().map(|t| (t.pos, t.end))), toks: l.toks, comments, lines: l.lines })
+}
+
+/// The bytes between these places, which are in the order of the text. Columns count UTF-16 units.
+pub(crate) fn places(text: &str, of: impl Iterator<Item = (Pos, Pos)>) -> Vec<Range<usize>> {
+    let mut rest = text.char_indices().peekable();
+    let (mut line, mut col) = (1, 1);
+    let mut byte = |at: Pos| {
+        while (line, col) < (at.line, at.col)
+            && let Some((_, c)) = rest.next()
+        {
+            (line, col) = if c == '\n' { (line + 1, 1) } else { (line, col + c.len_utf16() as u32) };
+        }
+        rest.peek().map_or(text.len(), |(i, _)| *i)
+    };
+    of.map(|(from, to)| byte(from)..byte(to)).collect()
 }
 
 /// The label where one construct more is inside others than code may nest.

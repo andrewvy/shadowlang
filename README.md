@@ -112,7 +112,7 @@ Where `prod` asks for approvals, that waits for a person, who approves the versi
 - **Data that outlives a deploy.** `table todos: Table<Text, Todo>` keeps typed rows. Changing the row type means declaring a migration, and rollback keeps working: a field the older version has no room for comes back when you go forward again.
 - **Web pages without a JavaScript build.** Markup is a typed `Html` value that is always escaped. Live views keep a page's state on the server: `init`, `update`, `view`, and typed messages from `on:click={Add}`. `Island.of` runs a part of a page in the browser, written the same way.
 - **Find code by what it does,** not by file: `shadow find ': Text -> Option<Note>'` (by type), `'!Net'` (what can change things elsewhere), `'GET /notes/42'` (what a route reaches).
-- **Branches are sets of changes.** `shadow pick` takes one change to another branch and `shadow back-out` takes one back. Two changes to one function go together, unless they touch the same spot of it.
+- **Branches are sets of changes.** `shadow pick` takes one change to another branch and `shadow back-out` takes one back. Two changes to one function go together, unless they touch the same spot of it. Then your file gets both versions of that spot, and you decide.
 - **Libraries are pinned by hash** and re-checked on install. A library may only perform the effects its pin allows.
 - **Docs are values.** A `///` comment is stored by hash beside the definition it describes, its `[name]` links are checked and follow renames, and `shadow doc` and editor hovers read it.
 - **Built for agents:** `shadow mcp` serves the same graph queries, edits and checks to any MCP client, and `shadow lsp` drives the VS Code extension in `editors/vscode`.

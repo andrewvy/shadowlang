@@ -220,7 +220,8 @@ fn a_conflict_shows_what_the_other_side_did() {
 
 Next:
   shadow merge main
-  save bye as it should be
+  write bye as it should be
+  shadow save
   shadow request revise
 ";
     assert_eq!((o.status.code(), &*out, &*err), (Some(1), "", stands));
@@ -229,7 +230,11 @@ Next:
     assert_eq!(v["error"]["code"], json!("conflict"), "{v}");
     assert!(ok(w, &["request", "show"]).contains("\n~ bye  +1 -1, main changed it too, no test reaches it\n"));
 
-    let said = ok(w, &["merge", "main"]);
+    // From here on the folder has other files, so that they aren't asked.
+    let app = read(w, "app.shd");
+    ok(w, &["switch", "main"]);
+    let o = run_in(w, ".", &["merge", "main", "kinder"]);
+    let said = String::from_utf8_lossy(&o.stdout);
     let both = "
 ! kinder and main both changed bye. What main did:
 
@@ -240,23 +245,22 @@ Next:
        3  }
 
 Next:
-  shadow pull
-  put both changes into bye in app.shd
+  shadow switch kinder
+  shadow pull app.shd
+  write bye in app.shd as it should be
   shadow save app.shd
 ";
     // What came besides has a line of its own.
     assert!(said.starts_with("✓ kinder is now ") && said.contains("\n  ~ docs of hello\n") && said.ends_with(both), "{said}");
-    let held = answer(w, &["merge", "main"]);
-    assert_eq!(held["held"][0]["name"], json!("bye"));
+    assert_eq!(o.status.code(), Some(1));
 
     // It is told for as long as it is open.
     let open = "  ! bye still has two versions on kinder: \"Say goodbye kindly\" by you and \"Less final\" by you
-    shadow save app.shd settles it, as the file has it
+    shadow pull app.shd writes both into the file, shadow save app.shd keeps the one that it has
 ";
-    let said = ok(w, &["pull"]);
-    assert!(said.starts_with("✓ app.shd has what changed on kinder\n") && said.ends_with(open), "{said}");
-    assert!(read(w, "app.shd").contains("/// Greets somebody.") && read(w, "app.shd").contains("Take care, "));
-    assert!(ok(w, &["save"]).ends_with(open));
+    assert!(ok(w, &["switch", "kinder"]).ends_with(open));
+    assert_eq!(read(w, "app.shd"), app.replace("/// Says hello.", "/// Greets somebody."));
+    assert!(ok(w, &["pull"]).ends_with(open) && ok(w, &["save"]).ends_with(open));
     write(w, "app.shd", &read(w, "app.shd").replace("Take care, ${name}!", "See you, ${name}, take care!"));
     let said = ok(w, &["save", "app.shd", "--intent", "Both"]);
     assert!(said.ends_with("\n  ~ bye\n  ! #1 doesn't have this yet: shadow request revise\n"), "{said}");
@@ -293,10 +297,10 @@ Next: shadow request merge
     assert!(shown.ends_with(diff), "{shown}");
 
     let said = ok(w, &["merge", "main"]);
-    assert!(said.starts_with("✓ shorter is now ") && said.ends_with("\n  ~ ago\n  ✓ kept both changes to ago\n\nNext: shadow pull\n"), "{said}");
+    let says = "\n  ~ ago\n  ✓ kept both changes to ago\n✓ app.shd has it too\n  ! #1 doesn't have this yet: shadow request revise\n";
+    assert!(said.starts_with("✓ shorter is now ") && said.ends_with(says), "{said}");
     let of: Vec<String> = ok(w, &["changes"]).lines().filter(|l| !l.starts_with(' ')).map(|l| l[10..].split("  ").next().unwrap().to_string()).collect();
     assert_eq!(of[..3], ["Keep both changes to ago", "It may be longer ago", "Shorter times"]);
-    ok(w, &["pull"]);
     assert!(read(w, "app.shd").contains(" min ago\" } else { \"a day ago\" }"));
     ok(w, &["request", "revise"]);
     ok(w, &["request", "merge"]);
@@ -331,12 +335,13 @@ fn a_file_settles_a_conflict_as_it_is() {
     ok(w, &["switch", "main"]);
     on("main", "Cheers, ");
     // Nothing else came, so the branch is told of nothing new.
-    let said = ok(w, &["pick", &theirs]);
-    assert!(said.starts_with("! main and that change both changed bye. What it did:\n\n~ bye  Say Ciao, you just now\n"), "{said}");
-    assert!(said.ends_with("\n\nNext:\n  put both changes into bye in app.shd\n  shadow save app.shd\n"), "{said}");
+    let o = run_in(w, ".", &["pick", &theirs]);
+    let said = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.code() == Some(1) && said.starts_with("! 1 conflict, marked in app.shd:\n"), "{said}");
+    write(w, "app.shd", &APP.replace("Bye, ", "Cheers, "));
     ok(w, &["save", "app.shd"]);
     assert_eq!(ok(w, &["run", "bye", "Ada"]), "Cheers, Ada!\n");
-    assert!(!ok(w, &["changes"]).contains("conflict"));
+    assert_eq!(answer(w, &["changes"])["held"], json!([]));
     // Piped code settles it too.
     let again = on("main", "So long, ");
     assert!(ok(w, &["back-out", &again]).contains("\n  ~ bye\n"));

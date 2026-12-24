@@ -192,7 +192,7 @@ impl Beside<'_> {
     }
 
     /// Whether a part reads as it did when it was saved.
-    fn is_as_saved(&self, i: usize) -> bool {
+    pub(super) fn is_as_saved(&self, i: usize) -> bool {
         let p = &self.parts[i];
         matches!(self.noted(p), Some((Some(said), _)) if said == p.digest)
     }
@@ -223,9 +223,9 @@ impl Beside<'_> {
     }
 
     /// The parts with one of these names that the file has as it did, or as the branch has them.
-    pub(super) async fn untouched(&mut self, names: &HashSet<String>) -> Result<HashSet<usize>> {
+    pub(super) async fn untouched<T>(&mut self, names: &HashMap<String, T>) -> Result<HashSet<usize>> {
         self.name_impls().await?;
-        let these: Vec<usize> = (0..self.parts.len()).filter(|i| self.parts[*i].is_code() && names.contains(&self.parts[*i].name)).collect();
+        let these: Vec<usize> = (0..self.parts.len()).filter(|i| self.parts[*i].is_code() && names.contains_key(&self.parts[*i].name)).collect();
         let differ = self.differing(&these).await?;
         Ok(these.into_iter().filter(|i| !differ.contains(i)).collect())
     }
@@ -254,7 +254,7 @@ impl Beside<'_> {
     }
 
     /// An impl that the file has no name for goes by the branch's.
-    async fn name_impls(&mut self) -> Result<()> {
+    pub(super) async fn name_impls(&mut self) -> Result<()> {
         if self.file.guide.is_some() {
             return Ok(());
         }
@@ -411,7 +411,7 @@ impl Beside<'_> {
     }
 
     /// The ones of these parts whose code is what `ns` has, though it may be written another way.
-    async fn same_code(&mut self, ns: &NsMap, parts: &[usize], alone: &mut usize) -> HashSet<usize> {
+    pub(super) async fn same_code(&mut self, ns: &NsMap, parts: &[usize], alone: &mut usize) -> HashSet<usize> {
         let same = |p: &Part, changes: &HashSet<String>| !changes.contains(&p.name) && !changes.contains(&shadow_lang::attributes::impl_name(&p.name));
         let code: Vec<usize> = parts.iter().copied().filter(|i| self.parts[*i].is_code()).collect();
         if code.is_empty() {

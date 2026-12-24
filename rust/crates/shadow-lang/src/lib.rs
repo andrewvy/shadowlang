@@ -6,6 +6,7 @@
 pub mod attributes;
 pub mod both;
 pub mod column;
+pub mod comments;
 pub mod core;
 mod cover;
 pub mod defaults;
@@ -19,6 +20,7 @@ pub mod later;
 pub mod lexer;
 pub mod lint;
 pub mod mark;
+pub mod markers;
 pub mod parser;
 pub mod print;
 pub mod reach;

@@ -20,7 +20,7 @@ pub(super) struct Text<'a> {
     pub(super) gap: Option<String>,
 }
 
-/// How the items of a group stand: as on the side that has them on several lines, if one does.
+/// How the items of a group stand: as on the last side that has them on several lines, if one does.
 pub(super) struct Layout {
     pub(super) first: String,
     /// What is before any other than the first.
@@ -137,8 +137,8 @@ impl<'a> Text<'a> {
 
     /// For what both sides changed in a group.
     pub(super) fn layout(&self, kind: Kind, groups: [&Group; 3]) -> Layout {
-        let has = |least: usize| [ONE, OTHER].into_iter().filter(move |side| groups[*side].items.len() >= least);
-        let side = has(1).find(|side| self.in_lines(*side, groups[*side])).or(has(2).next()).or(has(1).next()).unwrap_or(ONE);
+        let has = |least: usize| [OTHER, ONE].into_iter().filter(move |side| groups[*side].items.len() >= least);
+        let side = has(1).find(|side| self.in_lines(*side, groups[*side])).or(has(2).next()).or(has(1).next()).unwrap_or(OTHER);
         let group = groups[side];
         let (Some(first), Some(last)) = (group.items.first(), group.items.last()) else {
             return Layout { first: String::new(), next: String::new(), sign: String::new(), closed: false, end: self.before(side, group.toks.end) };
@@ -196,14 +196,12 @@ impl<'a> Text<'a> {
                 continue;
             };
             open.iter_mut().for_each(|open| open.push_str(&text[..first]));
-            let (before, [was, one, other], after) = apart(open.each_ref().map(String::as_str));
-            put(Part::Same(before.into()));
-            if one == other {
-                put(Part::Same(one.into()));
-            } else {
-                put(Part::Either { was: was.into(), ways: vec![one.into(), other.into()] });
-            }
-            put(Part::Same(after.into()));
+            let texts = open.each_ref().map(String::as_str);
+            let (before, after) = alike(&texts);
+            put(Part::Same(texts[0][..before].into()));
+            let [was, one, other] = texts.map(|t| t[before..t.len() - after].to_string());
+            put(if one == other { Part::Same(one) } else { Part::Either { was, ways: vec![one, other] } });
+            put(Part::Same(texts[0][texts[0].len() - after..].into()));
             let last = text.rfind('\n').map_or(0, |i| i + 1);
             put(Part::Same(text[first..last].into()));
             open = [&text[last..]; 3].map(str::to_string);
@@ -216,17 +214,24 @@ fn spaces(line: &str) -> usize {
     line.len() - line.trim_start_matches(' ').len()
 }
 
-/// The lines that three texts begin with, those between, and those that they end with.
-fn apart(texts: [&str; 3]) -> (&str, [&str; 3], &str) {
+/// How much of some texts is lines that all of them begin with, and how much of what is left then
+/// is lines that all of them end with.
+pub(super) fn alike(texts: &[&str]) -> (usize, usize) {
+    let Some((one, others)) = texts.split_first() else { return (0, 0) };
     let mut before = 0;
-    while let Some(line) = texts[0][before..].split_inclusive('\n').next().filter(|line| texts.iter().all(|t| t[before..].starts_with(*line))) {
+    for line in one.split_inclusive('\n').take_while(|line| line.ends_with('\n')) {
+        if !others.iter().all(|text| text[before..].starts_with(line)) {
+            break;
+        }
         before += line.len();
     }
-    let mut mid = texts.map(|t| &t[before..]);
     let mut after = 0;
-    while let Some(line) = mid[0].split_inclusive('\n').next_back().filter(|line| mid.iter().all(|t| t.split_inclusive('\n').next_back() == Some(*line))) {
+    for line in one[before..].split_inclusive('\n').rev() {
+        let is_last = |text: &&str| text[before..text.len() - after].strip_suffix(line).is_some_and(|rest| rest.is_empty() || rest.ends_with('\n'));
+        if !others.iter().all(is_last) {
+            break;
+        }
         after += line.len();
-        mid = mid.map(|t| &t[..t.len() - line.len()]);
     }
-    (&texts[0][..before], mid, &texts[0][texts[0].len() - after..])
+    (before, after)
 }

@@ -39,7 +39,7 @@ async fn saved(w: &mut World, from: &Folder, files: &Files, branch: &str) {
 
 /// What the files of a branch are on another one, noted as its own, and what no file can have.
 async fn over(w: &mut World, of: &Folder, files: &Files, from: &str, branch: &str) -> (Files, Vec<String>) {
-    let how = Pulling { branch, from: Some(from), me: &of.who, bring: Bring::New };
+    let how = Pulling { branch, from: Some(from), me: &of.who, bring: Bring::New, mark: None };
     let done = pull(&mut w.envs, &of.notes, &all(files), &how).await.unwrap();
     assert!(done.files.iter().all(|f| f.both.is_empty()));
     let behind = done.behind.iter().map(|(name, old)| format!("{name}: {}", old.join(", "))).collect();
@@ -85,7 +85,7 @@ async fn a_new_branch_knows_the_files_from_the_one_that_it_comes_from() {
     let done = save(&mut w.envs, &morgan.notes, &all(&its), &o()).await.unwrap();
     assert_eq!(names(&done.left), ["hello", "old"]);
     assert!(save(&mut w.envs, &morgan.notes, &all(&its), &o()).await.unwrap().edit.noop && left(&mut w, &morgan, &its, "next").await.is_empty());
-    let how = Pulling { branch: "next", from: None, me: &morgan.who, bring: Bring::New };
+    let how = Pulling { branch: "next", from: None, me: &morgan.who, bring: Bring::New, mark: None };
     let got = pull(&mut w.envs, &morgan.notes, &all(&its), &how).await.unwrap();
     assert_eq!((names(&got.files[0].took), got.files[0].both.len(), got.made.len()), (vec!["hello", "old"], 0, 0));
     its = written(&its, &got);
@@ -238,7 +238,7 @@ async fn a_few_files_of_a_large_project_stay_a_few() {
     w.envs.cb.fork("main", "share").await.unwrap();
     let req = EditRequest { source: Some("fn mine(): Int { 2 }\n\nfn theirs(): Int { 3 }".into()), author: "human:ada".into(), ..Default::default() };
     w.envs.cb.edit("share", &req).await.unwrap();
-    let how = Pulling { branch: "share", from: Some("main"), me: &morgan.who, bring: Bring::New };
+    let how = Pulling { branch: "share", from: Some("main"), me: &morgan.who, bring: Bring::New, mark: None };
     let done = pull(&mut w.envs, &morgan.notes, &all(&its), &how).await.unwrap();
     assert_eq!((done.out.clone(), done.missing, done.made.len()), (vec!["theirs".to_string()], 7, 0));
     assert_eq!(written(&its, &done)["mine.shd"], "fn mine(): Int {\n  2\n}\n");
@@ -291,7 +291,7 @@ async fn uses(w: &mut World, branch: &str) -> (String, bool) {
 
 /// Pull what `share` has, and give what that was.
 async fn up_to_date(w: &mut World, of: &Folder, its: &mut Files) -> Vec<String> {
-    let how = Pulling { branch: "share", from: None, me: &of.who, bring: Bring::New };
+    let how = Pulling { branch: "share", from: None, me: &of.who, bring: Bring::New, mark: None };
     let done = pull(&mut w.envs, &of.notes, &all(its), &how).await.unwrap();
     let took = names(&done.files[0].took).iter().map(|n| n.to_string()).collect();
     *its = written(its, &done);

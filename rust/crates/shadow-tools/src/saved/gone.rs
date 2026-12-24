@@ -41,7 +41,7 @@ pub(super) async fn remember(
     }
     let Ok(Version { keys: there, .. }) = Version::read(cb, &at).await else { return (gone, with_files) };
     // What moved from one of them to another is not gone, and by now the notes say so.
-    let here = notes.here(o.branch, None);
+    let here = notes.here(o.branch, &[]);
     for (i, old, mut note) in new {
         went(&there, &here, old, &mut note);
         // One that has the rest as it was lost them. One with something else in it was only ever a
@@ -86,7 +86,7 @@ pub(super) async fn note_gone(cb: &mut Codebase, notes: &Notes, path: &str, bran
     if has_less(new, old)
         && let Ok(version) = Version::read(cb, &new.at).await
     {
-        went(&version.keys, &notes.here(branch, Some(path)), old, new);
+        went(&version.keys, &notes.here(branch, &[path]), old, new);
     }
 }
 
@@ -96,7 +96,7 @@ pub async fn left_of(cb: &mut Codebase, notes: &Notes, path: &str, branch: &str)
     let Some((_, old)) = notes.away(branch).into_iter().find(|(file, _)| file == path) else { return Ok(None) };
     let Some(now) = now(cb, branch).await? else { return Ok(Some(vec![])) };
     let mut note = Saved::default();
-    went(&Version::read(cb, &now).await?.keys, &notes.here(branch, None), &old, &mut note);
+    went(&Version::read(cb, &now).await?.keys, &notes.here(branch, &[]), &old, &mut note);
     Ok(Some(note.gone.into_keys().collect()))
 }
 

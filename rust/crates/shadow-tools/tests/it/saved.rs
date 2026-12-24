@@ -83,7 +83,7 @@ impl World {
 
     /// What these files get of main. Nothing is noted yet.
     pub async fn pulled(&mut self, from: &Folder, files: &[File<'_>], bring: Bring) -> Pull {
-        pull(&mut self.envs, &from.notes, files, &Pulling { branch: "main", from: None, me: &from.who, bring }).await.unwrap()
+        pull(&mut self.envs, &from.notes, files, &Pulling { branch: "main", from: None, me: &from.who, bring, mark: None }).await.unwrap()
     }
 
     pub async fn pull(&mut self, from: &Folder, path: &str, text: &str) -> (String, Vec<Change>, Vec<Change>) {

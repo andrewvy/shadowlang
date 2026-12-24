@@ -32,6 +32,7 @@ use crate::reread::Sheet;
 use crate::{CbResult, Codebase, NsMap, is_store_err, key_of};
 use indexmap::{IndexMap, IndexSet};
 use shadow_core::hash::utf16_cmp;
+use shadow_lang::surface::Import;
 use shadow_lang::typecheck::list;
 use std::collections::{HashMap, HashSet};
 
@@ -334,23 +335,29 @@ pub(super) struct Reader<'a> {
 }
 
 impl Reader<'_> {
-    /// The source of what a change left, which is called `name` by now.
-    pub(super) fn text(&self, cb: &Codebase, name: &str, l: &Left) -> Option<String> {
+    /// The source of what a change left, which is called `name` by now, as a file with these `use`
+    /// lines has it.
+    pub(super) fn text(&self, cb: &Codebase, name: &str, l: &Left, imports: &[Import]) -> Option<String> {
         let wrote = Wrote { by: l.by, name: &l.name, since: (&l.by.id, &l.name) };
         let now = |c: &Change, n: &str| self.renames.now(n, &self.renames.known[c.id.as_str()], self.naming.ns).to_string();
-        cb.print_called(&self.naming, name, &l.hash, &cb.calls_of(&wrote, (name, &l.hash), &self.says[&l.by.id], &now))
+        cb.print_called(&self.naming, (name, &l.hash), &cb.calls_of(&wrote, (name, &l.hash), &self.says[&l.by.id], &now), imports)
     }
 }
 
 /// The names that these are about, or the first of them.
 pub(super) fn names_of(of: &[&Fits]) -> (usize, String) {
-    let mut names: Vec<String> = of.iter().flat_map(|f| &f.knot.spots).map(|s| s.name.clone()).collect();
+    let names: Vec<String> = of.iter().flat_map(|f| &f.knot.spots).map(|s| s.name.clone()).collect();
+    (names.len(), some(names))
+}
+
+/// `a, b and 3 more`.
+pub(super) fn some(mut names: Vec<String>) -> String {
     let all = names.len();
     if all > 3 {
         names.truncate(2);
         names.push(format!("{} more", all - 2));
     }
-    (all, list(&names))
+    list(&names)
 }
 
 /// What a change is called that settles these.
@@ -496,7 +503,7 @@ impl Codebase {
     ) -> CbResult<Vec<Fits<'k, 'a>>> {
         let reader = self.reader(ns, j, knots, says).await?;
         let together = |s: &'k Spot<'a>| {
-            let text = |l: &Left| reader.text(self, &s.name, l);
+            let text = |l: &Left| reader.text(self, &s.name, l, &[]);
             let code = s.version.text(&text)?;
             self.defines(ns, &code, std::iter::once(s.name.as_str())).ok().filter(|as_named| *as_named)?;
             Some((code, s.version.is_one(&text)))

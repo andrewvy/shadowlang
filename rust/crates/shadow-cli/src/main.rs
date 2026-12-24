@@ -22,6 +22,7 @@ mod joining;
 mod libcli;
 mod logs;
 mod machines;
+mod marks;
 mod merging;
 mod rehash;
 mod repl;
@@ -127,14 +128,15 @@ const HELP: &str = "Codebase
               [-m <why>] [--base <version>]   for the log, the same as --intent | the version that the files were
                                             written for
               [--promote[=<env>]]           then run the tests and promote the branch (to dev, or <env>)
-              [--replace[=<name>,..]]       save it although others changed the same: it has both changes, or
-                                            goes back on purpose; with names, these as the files have them
+              [--replace[=<name>,..]]       save it although others changed the same, as the files have it;
+                                            with names, only these
   shadow save -                             add or change what is piped in
   shadow pull                               bring what others changed on the branch, and what is new on it, into
                                             the project's files. What you took out of them stays out. Where
                                             there are none yet, all of its code comes as files
               [--all]                       also what else no file here has
-  shadow pull <file>..                      bring what others changed into these files, and nothing new
+  shadow pull <file>..                      bring what others changed into these files, and nothing new: with
+                                            both versions of each spot that you changed too
   shadow edit <file>                        the same as save
   shadow rename <old> <new> [-m <why>] | delete <name>|<file>.. [-m <why>]
   shadow ls [<text>] [--long]               the names and what each is, or only those with the text in their
@@ -181,8 +183,9 @@ Changes and branches
                                             alone, which ones there are
   shadow fork [<from>] <new>                make a branch and stay on yours; `--on <new>` works on it
   shadow merge <from> [--into <branch>]     add the changes <from> has to the branch you are on, or to another; the
-                                            changes of your own go to main. What both changed has two versions
-                                            until you put them together in your file and save that one
+                                            changes of your own go to main. Your files have them too, and both
+                                            versions of each spot that both sides changed: write it as it
+                                            should be, and save
   shadow pick <change> [--into <branch>]    add a change, and what it depends on, to a branch, or bring
                                             back one that was backed out there
   shadow back-out <change> [--with-dependents]   take one change back; later work stays. This is a change
@@ -1110,7 +1113,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                     let what = if all && files.len() > 1 { "your files".into() } else { look.names(&labels, branch.len() + 20) };
                     let mut said = vec![format_edit(&mut ws.envs.cb, &look, &branch, &what, r).await?];
                     said.extend(saving::beside_it(&look, &branch, &files, &done));
-                    said.extend(merging::still_open(ws, &look, &branch, &files).await?);
+                    said.extend(marks::still_open(ws, &look, &branch, &files, &HashSet::new(), true).await?);
                     if !r.noop {
                         said.extend(offered.says(ws, &look).await);
                     }
