@@ -171,7 +171,7 @@ impl About {
     }
 
     /// Which one it is, in the detail of an error.
-    fn detail(&self) -> Map<String, Value> {
+    pub(crate) fn detail(&self) -> Map<String, Value> {
         let v = match self {
             About::Request(n) => json!({ "request": n }),
             About::Promotion { env, id } => json!({ "env": env, "request": id }),

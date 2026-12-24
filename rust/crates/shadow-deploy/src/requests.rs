@@ -711,6 +711,22 @@ async fn newer(cb: &mut Codebase, r: &Request, source: &BranchPtr) -> Result<Opt
 /// Open a request to merge `o.source` into `o.target`. Without a title it has the message of the
 /// only change it brings, or says whose docs it brings.
 pub async fn open(cb: &mut Codebase, o: &Opening, author: &str, responsible: Option<&str>) -> Result<Request> {
+    let mut r = unopened(cb, o, author, responsible).await?;
+    if r.title.is_empty() {
+        let heads = r.revisions.last().map(|l| l.heads.clone()).unwrap_or_default();
+        r.title = title_from(&o.source, &cb.incoming(&o.target, &heads).await?)?;
+    }
+    r.n = next_number(cb.store.as_ref()).await?;
+    let body = serde_json::to_string(&r).expect("request json");
+    if cb.store.put_if_match(&key(r.n), &body, None).await.map_err(store_err)?.is_none() {
+        return Err(err("contention", format!("request #{} already exists", r.n)));
+    }
+    Ok(r)
+}
+
+/// The request that opening `o` would make, before anybody does: its number is 0, and it has no
+/// title when someone has to say what its changes are for.
+async fn unopened(cb: &mut Codebase, o: &Opening, author: &str, responsible: Option<&str>) -> Result<Request> {
     if o.description.chars().count() > MAX_TEXT {
         return Err(err("usage", format!("a description is at most {MAX_TEXT} characters")));
     }
@@ -737,14 +753,13 @@ pub async fn open(cb: &mut Codebase, o: &Opening, author: &str, responsible: Opt
     let Offer { heads, docs } = offer;
     let title = match o.title.trim() {
         "" if heads.is_empty() => docs_title(&said),
-        "" => title_from(&o.source, &cb.incoming(&o.target, &heads).await?)?,
+        "" => title_from(&o.source, &cb.incoming(&o.target, &heads).await?).unwrap_or_default(),
         t => check_title(t)?,
     };
-    let n = next_number(cb.store.as_ref()).await?;
     let at = iso_now();
-    let r = Request {
+    Ok(Request {
         v: 1,
-        n,
+        n: 0,
         kind: "merge".into(),
         title,
         description: o.description.trim().to_string(),
@@ -759,12 +774,7 @@ pub async fn open(cb: &mut Codebase, o: &Opening, author: &str, responsible: Opt
         asks: vec![],
         closed: None,
         merged: None,
-    };
-    let body = serde_json::to_string(&r).expect("request json");
-    if cb.store.put_if_match(&key(n), &body, None).await.map_err(store_err)?.is_none() {
-        return Err(err("contention", format!("request #{n} already exists")));
-    }
-    Ok(r)
+    })
 }
 
 /// Why these changes can't be offered once more: a request offers the branch already, or a person
@@ -781,7 +791,8 @@ async fn offered_before(store: &dyn ObjectStore, o: &Opening, offer: &Offer) -> 
         let same = r.revisions.last().is_some_and(|l| l.heads == offer.heads && l.docs == offer.docs);
         if r.state == "open" {
             let next = if same { "offers all that it has".into() } else { format!("shadow request revise {} offers what it has now", r.n) };
-            return Ok(Some(err("usage", format!("'{}' is offered for {} already, as request #{}: {next}", r.source, r.target, r.n))));
+            let text = format!("'{}' is offered for {} already, as request #{}: {next}", r.source, r.target, r.n);
+            return Ok(Some(Box::new(ShadowError::new("usage", text, None, About::Request(r.n).detail(), DiagParts::default()))));
         }
         if let Some(by) = rejected_by_person(&r).filter(|_| same) {
             let why = comments::rejection(store, &About::Request(r.n)).await?.map(|c| comments::why(&c)).unwrap_or_default();
@@ -1249,8 +1260,6 @@ pub async fn complete(cb: &mut Codebase, trust: Option<&Trust>, v: &mut View) ->
 pub async fn compared(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Option<usize>) -> Result<(View, Option<Comparison>)> {
     let (r, _) = need(cb.store.as_ref(), n).await?;
     let comments = comments::read(cb.store.as_ref(), &About::Request(n)).await?;
-    let offered = r.revisions.last().map(|l| l.heads.clone()).unwrap_or_default();
-    let offered_docs = r.docs().cloned();
     let earlier = match since {
         Some(k) if r.merged.is_some() => return Err(err("usage", format!("#{n} is merged; there is nothing to compare revision {k} with"))),
         Some(k) => {
@@ -1259,6 +1268,31 @@ pub async fn compared(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: O
         }
         None => None,
     };
+    compared_with(cb, trust, r, comments, earlier).await
+}
+
+/// The same of the request that opening `o` would make now, for whoever is about to.
+pub async fn compared_unopened(
+    cb: &mut Codebase,
+    trust: Option<&Trust>,
+    o: &Opening,
+    author: &str,
+    responsible: Option<&str>,
+) -> Result<(View, Option<Comparison>)> {
+    let r = unopened(cb, o, author, responsible).await?;
+    compared_with(cb, trust, r, vec![], None).await
+}
+
+/// `earlier`: what a revision offered, to compare with what it would have given.
+async fn compared_with(
+    cb: &mut Codebase,
+    trust: Option<&Trust>,
+    r: Request,
+    comments: Vec<Comment>,
+    earlier: Option<(Vec<String>, Option<DocsOffer>)>,
+) -> Result<(View, Option<Comparison>)> {
+    let offered = r.revisions.last().map(|l| l.heads.clone()).unwrap_or_default();
+    let offered_docs = r.docs().cloned();
     let more_comments = comments::before(&comments);
     let mut v = View {
         request: r,
@@ -1334,7 +1368,8 @@ pub async fn compared(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: O
         },
         None => whole,
     };
-    let given = if trust.is_some() { approvals(cb.store.as_ref(), n).await? } else { vec![] };
+    // Nobody has approved what isn't opened yet.
+    let given = if trust.is_some() && v.request.n > 0 { approvals(cb.store.as_ref(), v.request.n).await? } else { vec![] };
     let open = v.request.state == "open";
     v.approval = if open { approval_state(trust, &v.request, &p.changes, &given, now_ms()) } else { None };
     v.blocked = blocked(cb, &v.request, &p).await?.or_else(|| v.approval.as_ref().filter(|a| !a.covered).map(|a| waiting_for(&v.request, a)));

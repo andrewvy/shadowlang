@@ -290,9 +290,13 @@ async fn pages_read_environments_requests_reviews_and_the_trust_log() {
     let writer = add_token(&dir, "human:ada", &["read".into(), "write".into()], None).unwrap();
     let (_, done) = api(&svc.url, &writer, "POST", "/v1/branches/delete", Some(json!({ "branches": ["agent/ciao"] }))).await;
     assert_eq!((&done["deleted"][0]["lost"][0]["intent"], &done["deleted"][0]["served"]), (&json!("Say ciao"), &json!(["dev"])), "{done}");
-    let v = line("?room=1&branches=1").await;
-    let dev = &v["envs"][0];
+    let v = line("?room=1&branches=1&deleted=agent/ciao").await;
+    let (dev, gone) = (&v["envs"][0], &v["deleted"]);
     assert_eq!((&dev["branch"], &dev["gone"], &dev["ahead"], &v["branches"]), (&json!("agent/ciao"), &json!(true), &json!(1), &json!([])), "{v}");
+    assert_eq!((&gone["name"], &gone["ns"], &gone["by"]), (&json!("agent/ciao"), &json!(ciao), &json!("human:ada")), "{v}");
+    for there_or_never in ["main", "nobody"] {
+        assert_eq!(line(&format!("?room=1&deleted={there_or_never}")).await.get("deleted"), Some(&Value::Null));
+    }
     let places = told.places("main").await.unwrap();
     assert!(places[0].1.gone && places == envs_.places("main").await.unwrap(), "{places:?}");
 

@@ -9,6 +9,7 @@
 //! | `GET /v1/requests/<n>/comments` | `{request, changes, moreChanges, comments, moreComments, places}`: the conversation alone, as the outline has it |
 //! | `GET /v1/requests/<n>/comments?of=<id>,<id>` | `{request, comments, places}`: these comments whole |
 //! | `GET /v1/requests/<n>/checks` | `{request, checks, places}`: runs the tests that have no result yet, for ten seconds, and then those that answered false once more, to find out what was (`shadow_deploy::why`). `checks.left` counts the tests that are left then: asking again gets on with them |
+//! | `GET /v1/requests/new?source=<branch>[&target=<branch>]`, and `/names`, `/comments`, `/checks` below it | the same for the request that opening one would make now, which has the number 0, and no title when someone has to say what its changes are for. When an open one offers that branch already, or a person rejected exactly this, the error has the number of that one (`detail.request`) |
 //! | `GET /v1/compare?from=<version>&to=<version>&outline=<lines>` | `{changes, takesBack, names, follows, moreNames, moreFollows}`: what lies between two versions, such as the one an environment serves and the one it is offered; `takesBack` are the changes that only the first one has; without `from`, everything is new |
 //! | `GET /v1/compare/names?from=<version>&to=<version>&of=<name>,<name>` | `{names, places}` |
 //! | `POST /v1/requests` | opens one |
@@ -245,6 +246,35 @@ async fn outline_json(cb: &mut Codebase, diff: Option<&Comparison>, change: Opti
     Ok(v)
 }
 
+/// Which request a path names: one by its number, or `new` for the one that opening it would make.
+enum Which<'a> {
+    Number(u64),
+    New(Opening, &'a TokenRecord),
+}
+
+const NEW: &str = "new";
+
+impl<'a> Which<'a> {
+    fn of(n: &str, tok: &'a TokenRecord, query: &HashMap<String, String>) -> R<Which<'a>> {
+        if n != NEW {
+            return number(n).map(Which::Number);
+        }
+        let branch = |k: &str| query.get(k).filter(|b| !b.is_empty()).cloned();
+        let source = branch("source").ok_or_else(|| err("usage", "new needs ?source=<branch>"))?;
+        let target = branch("target").unwrap_or_else(|| "main".into());
+        Ok(Which::New(Opening { source, target, ..Default::default() }, tok))
+    }
+
+    async fn compared(&self, envs: &mut Environments, since: Option<usize>) -> R<(View, Option<Comparison>)> {
+        let trust = envs.trust().await?;
+        let (cb, trust) = (&mut envs.cb, trust.as_deref());
+        match self {
+            Which::Number(n) => requests::compared(cb, trust, *n, since).await,
+            Which::New(o, tok) => requests::compared_unopened(cb, trust, o, &tok.principal, Some(tok.responsible())).await,
+        }
+    }
+}
+
 /// Answer `GET /v1/requests..`: `parts` is the path after it.
 async fn read(envs: &mut Environments, tok: &TokenRecord, p: &str, parts: &[&str], query: &HashMap<String, String>) -> R<Value> {
     let trust = envs.trust().await?;
@@ -267,7 +297,7 @@ async fn read(envs: &mut Environments, tok: &TokenRecord, p: &str, parts: &[&str
         }
         [n] => {
             let room = count(query, "outline")?.unwrap_or(0);
-            let (mut v, diff) = requests::compared(&mut envs.cb, trust, number(n)?, since).await?;
+            let (mut v, diff) = Which::of(n, tok, query)?.compared(envs, since).await?;
             requests::complete(&mut envs.cb, trust, &mut v).await?;
             v.checks = requests::kept_checks(envs, &v).await?;
             let held = held_json(&envs.cb, &v).await;
@@ -290,7 +320,7 @@ async fn read(envs: &mut Environments, tok: &TokenRecord, p: &str, parts: &[&str
         }
         [n, part @ ("names" | "comments")] => {
             let of = if *part == "names" || query.contains_key("of") { names_of(query)? } else { vec![] };
-            let (mut v, diff) = requests::compared(&mut envs.cb, trust, number(n)?, since).await?;
+            let (mut v, diff) = Which::of(n, tok, query)?.compared(envs, since).await?;
             let change = one_of(query, v.changes.iter().map(|c| c.id.as_str()));
             let mut out = json!({ "request": listed(&v.request) });
             match *part {
@@ -425,13 +455,9 @@ async fn whole(svc: &ProjectService, n: u64) -> R<Value> {
 }
 
 /// Answer `GET /v1/requests/<n>/checks`.
-async fn checked(svc: &ProjectService, n: u64, query: &HashMap<String, String>) -> R<Value> {
+async fn checked(svc: &ProjectService, which: Which<'_>, query: &HashMap<String, String>) -> R<Value> {
     let since = count(query, "since")?;
-    let read = async |envs: &mut Environments| {
-        let trust = envs.trust().await?;
-        requests::compared(&mut envs.cb, trust.as_deref(), n, since).await
-    };
-    let (v, diff) = reading(svc, read).await?;
+    let (v, diff) = reading(svc, async |envs| which.compared(envs, since).await).await?;
     let out = json!({ "request": listed(&v.request), "checks": checks(svc, &v).await? });
     let change = one_of(query, v.changes.iter().map(|c| c.id.as_str()));
     reading(svc, async |envs| placed(&mut envs.cb, diff.as_ref(), change, out).await).await
@@ -464,8 +490,8 @@ pub(crate) async fn handle(
         let outline = count(query, "outline")?;
         let answer = match parts.as_slice() {
             _ if comparing => reading(svc, async |envs| compare(&mut envs.cb, p, &parts, query).await).await,
-            [n] if outline.is_none() => whole(svc, number(n)?).await,
-            [n, "checks"] => checked(svc, number(n)?, query).await,
+            [n] if outline.is_none() && *n != NEW => whole(svc, number(n)?).await,
+            [n, "checks"] => checked(svc, Which::of(n, tok, query)?, query).await,
             _ => reading(svc, async |envs| read(envs, tok, p, &parts, query).await).await,
         };
         return Ok(Some(json_res(200, &answer?)));
