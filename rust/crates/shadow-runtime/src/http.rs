@@ -78,6 +78,9 @@ pub fn check_header(name: &str, value: &str, for_response: bool) -> R<()> {
     if value.contains(['\r', '\n', '\0']) {
         return fail("runtime", format!("header {name} contains a line break; refusing it (header injection)"));
     }
+    if let Some(c) = value.chars().find(|c| c.is_ascii_control() && *c != '\t') {
+        return fail("runtime", format!("header {name} contains {c:?}, a control character that no header can have"));
+    }
     if for_response {
         let n = name.to_lowercase();
         if RESERVED_HEADERS.contains(&n.as_str()) || n.starts_with("x-shadow-") {
@@ -107,6 +110,22 @@ pub fn check_header(name: &str, value: &str, for_response: bool) -> R<()> {
         }
     }
     Ok(())
+}
+
+/// What an address has to say with a `%`. One that is there already says such a thing.
+const NOT_IN_AN_ADDRESS: &AsciiSet = &CONTROLS.add(b' ').add(b'"').add(b'<').add(b'>').add(b'\\').add(b'^').add(b'`').add(b'{').add(b'|').add(b'}');
+
+/// Where an answer sends the one who asked. A path of this site begins with a slash. One that browsers read as another site,
+/// such as `//example.com`, is refused: a path that is put together from a request can become that.
+fn location(to: &str) -> R<String> {
+    check_header("location", to, false)?;
+    let to = to.trim_matches([' ', '\t']);
+    let here = url::Url::parse("http://here.invalid").expect("an address");
+    if to.starts_with(['/', '\\']) && here.join(to).map_or(true, |there| there.host() != here.host()) {
+        let says = format!("a redirect to {} would lead to another site: a path begins with one slash, and another site's address with https://", quote(to));
+        return fail("runtime", says);
+    }
+    Ok(utf8_percent_encode(to, NOT_IN_AN_ADDRESS).to_string())
 }
 
 /// What another server answered, for code to read.
@@ -139,8 +158,9 @@ pub fn leaving(r: &Value) -> Vec<(String, String)> {
 
 pub fn check_status(s: &Value) -> R<i64> {
     match s {
-        Value::Int(n) if (100..=599).contains(n) => Ok(*n),
-        other => fail("runtime", format!("status {} is not an HTTP status code (100 to 599)", crate::structural::js_string(other))),
+        // One below 200 only says that the answer is still to come.
+        Value::Int(n) if (200..=599).contains(n) => Ok(*n),
+        other => fail("runtime", format!("a response has a status from 200 to 599, not {}", crate::structural::js_string(other))),
     }
 }
 
@@ -835,7 +855,7 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
         "Response.ok" => response(&Value::Int(200), &txt(0), plain),
         "Response.created" => response(&Value::Int(201), &txt(0), plain),
         "Response.noContent" => Ok(resp(204, vec![], "", vec![])),
-        "Response.redirect" => check_header("location", &txt(0), false).map(|_| resp(302, vec![("location", txt(0))], "", vec![])),
+        "Response.redirect" => location(&txt(0)).map(|to| resp(302, vec![("location", to)], "", vec![])),
         // The error helpers answer as Response.error and an HttpError do: the JSON error body.
         "Response.badRequest" => error_response(&Value::Int(400), &txt(0)),
         "Response.unauthorized" => error_response(&Value::Int(401), &txt(0)),
@@ -854,8 +874,9 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
         "Response.withHeader" => (|| {
             check_header(&txt(1), &txt(2), true)?;
             let n = txt(1).to_lowercase();
+            let value = if n == "location" { location(&txt(2))? } else { txt(2) };
             let mut hs: Vec<Value> = headers_of(&r).into_iter().filter(|(k, _)| *k != n).map(|(k, v)| pair(&k, &v)).collect();
-            hs.push(pair(&n, &txt(2)));
+            hs.push(pair(&n, &value));
             Ok(with(&r, "headers", Value::list(hs)))
         })(),
         "Response.status" => Ok(r.field("status").cloned().unwrap_or_default()),
@@ -944,9 +965,7 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
             Ok(resp(st, vec![("content-type", txt(1))], "", vec![(BODY_BYTES, arg(2))]))
         })(),
         "Response.redirectWith" => match arg(0) {
-            Value::Int(st @ (301 | 302 | 303 | 307 | 308)) => {
-                check_header("location", &txt(1), false).map(|_| resp(st, vec![("location", txt(1))], "", vec![]))
-            }
+            Value::Int(st @ (301 | 302 | 303 | 307 | 308)) => location(&txt(1)).map(|to| resp(st, vec![("location", to)], "", vec![])),
             other => fail("runtime", format!("Response.redirectWith takes 301, 302, 303, 307 or 308, not {}", crate::structural::js_string(&other))),
         },
         // The status and type go out at once; the server runs `body`, which writes the rest.
@@ -1411,6 +1430,24 @@ mod tests {
         // What another program set may not be written so.
         for (sent, value) in [("100%", "100%"), ("a%zz+b", "a%zz+b"), ("%FF%20", "%FF%20"), ("%7B%22a%22%3A1%7D", "{\"a\":1}")] {
             assert_eq!(cookie_read(sent), value);
+        }
+    }
+
+    #[test]
+    fn a_redirect_to_a_path_stays_on_this_site_and_its_address_is_one() {
+        for fine in ["/", "/a?b=/c#d", "/a//b", "/a%20b", "", "?page=2", "#top", "notes/7", "https://example.com//a", "mailto:ann@example.com"] {
+            assert_eq!(location(fine).ok().as_deref(), Some(fine));
+        }
+        for (given, sent) in [
+            ("/s\u{f8}k/a b?q=\"x\"", "/s%C3%B8k/a%20b?q=%22x%22"),
+            ("/a\\b\t", "/a%5Cb"),
+            ("https://example.com/{a|b}", "https://example.com/%7Ba%7Cb%7D"),
+            (" /a ", "/a"),
+        ] {
+            assert_eq!(location(given).ok().as_deref(), Some(sent));
+        }
+        for away in ["//example.com", "///example.com/a", "/\\example.com", "\\\\example.com", "/\t/example.com", " //example.com", "//", "//["] {
+            assert!(location(away).is_err(), "{away}");
         }
     }
 }

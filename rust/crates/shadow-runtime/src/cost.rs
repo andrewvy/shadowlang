@@ -260,10 +260,15 @@ fn headers_read(a: &[Value]) -> usize {
     headers(a, "headers").saturating_add(headers(a, crate::http::THEIRS))
 }
 
-/// The value of a header that code sets. In some the words are looked at too.
+/// The value of a header that code sets. In some the words are looked at too, and an address is taken
+/// apart.
 fn header_value(name: &str, value: &str) -> usize {
-    let words = ["link", "content-type"].iter().any(|n| name.eq_ignore_ascii_case(n));
-    copied(value).saturating_add(value.len().saturating_mul(if words { 8 } else { 1 }))
+    let each = match name.to_ascii_lowercase().as_str() {
+        "location" => 16,
+        "link" | "content-type" => 8,
+        _ => 1,
+    };
+    copied(value).saturating_add(value.len().saturating_mul(each))
 }
 
 /// A list of sites or origins, each taken apart as a URL.
