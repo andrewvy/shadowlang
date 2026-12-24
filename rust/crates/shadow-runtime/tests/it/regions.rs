@@ -16,13 +16,20 @@ fn saved(src: &str) -> (Arc<dyn Defs>, HashMap<String, String>) {
 
 /// The same, of code that an earlier version may have saved.
 pub fn saved_as(src: &str, saved_before: bool) -> (Arc<dyn Defs>, HashMap<String, String>) {
+    saved_in_turn(&[src], saved_before)
+}
+
+/// The functions there are after several edits, by name.
+pub fn saved_in_turn(edits: &[&str], saved_before: bool) -> (Arc<dyn Defs>, HashMap<String, String>) {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
         let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
         cb.init().await.unwrap();
-        let req = EditRequest { source: Some(src.into()), saved_before, author: "agent:a".into(), intent: "test".into(), ..Default::default() };
-        if let Err(e) = cb.edit("main", &req).await {
-            panic!("{}", e.to_json());
+        for src in edits {
+            let req = EditRequest { source: Some(src.to_string()), saved_before, author: "agent:a".into(), intent: "test".into(), ..Default::default() };
+            if let Err(e) = cb.edit("main", &req).await {
+                panic!("{}", e.to_json());
+            }
         }
         let ns = cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap();
         for h in ns.values() {

@@ -281,16 +281,16 @@ impl Session {
             let its = if told.len() == 1 { "is gone: its type has" } else { "are gone: their types have" };
             said.push(format!("{} {its} changed", told.join(", ")));
         }
-        // The fake tables hold rows as they were.
-        let rows = |ns: &NsMap| -> HashMap<String, Type> {
+        // The fake tables hold keys and rows as they were.
+        let held = |ns: &NsMap| -> HashMap<String, [Type; 2]> {
             let tables = ns.values().filter(|h| self.cb.kind_of(h) == Some(Kind::Table)).filter_map(|h| self.cb.try_def(h));
-            let row = tables.filter_map(|d| if let Def::Table(t) = &*d { Some((t.name.clone(), t.row.clone())) } else { None });
-            row.collect()
+            let types = tables.filter_map(|d| if let Def::Table(t) = &*d { Some((t.name.clone(), [t.key.clone(), t.row.clone()])) } else { None });
+            types.collect()
         };
-        let (was, is) = (rows(&before), rows(after));
-        if was.iter().any(|(made, row)| is.get(made).is_some_and(|now| now != row)) {
+        let (was, is) = (held(&before), held(after));
+        if was.iter().any(|(made, types)| is.get(made).is_some_and(|now| now != types)) {
             self.fakes = fakes(&self.defs, &self.config);
-            said.push("the rows of a table have changed, so all tables are empty again".into());
+            said.push("the keys or rows of a table have another type now, so all tables are empty again".into());
         }
         Ok(said)
     }

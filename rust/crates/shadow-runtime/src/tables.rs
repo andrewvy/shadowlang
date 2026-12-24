@@ -260,8 +260,40 @@ pub fn check_storable(v: &Value, wher: &str) -> Result<(), Error> {
 /// The rows of a table by key (an Int key as `Value::Int`, a Text key as `Value::Text`).
 type TableRows = Vec<(Value, Value)>;
 
-/// Rows by table name. A copy shares each table's rows until one of the two changes them.
-type Rows = HashMap<String, Arc<TableRows>>;
+/// What a table holds: rows, all of one version of it.
+#[derive(Clone)]
+struct Held {
+    of: Arc<TableDef>,
+    rows: TableRows,
+}
+
+impl Held {
+    /// Whether its rows are what code with this version of the table takes them for.
+    fn fits(&self, d: &TableDef) -> bool {
+        let of = &*self.of;
+        std::ptr::eq(of, d) || of.key == d.key && (of.row == d.row || row_tag(&of.row) == row_tag(&d.row))
+    }
+}
+
+/// What each table holds, by its name. A copy shares each table's rows until one of the two changes them.
+type Rows = HashMap<String, Arc<Held>>;
+
+/// The rows of a table for code with this version of it. Those of another version are refused:
+/// that code would take them for what they are not. A table without rows can be any version.
+fn rows_of<'a>(rows: &'a Rows, d: &TableDef) -> Result<&'a [(Value, Value)], Error> {
+    let Some(held) = rows.get(&d.name).filter(|held| !held.rows.is_empty()) else { return Ok(&[]) };
+    if held.fits(d) {
+        return Ok(&held.rows);
+    }
+    let other_keys = held.of.key != d.key;
+    let said = |t: &TableDef| match t.key {
+        Type::Int if other_keys => "Int keys".into(),
+        _ if other_keys => "Text keys".into(),
+        _ => format!("rows as {}", short_hash(&row_tag(&t.row))),
+    };
+    let (has, uses) = (said(&held.of), said(d));
+    Err(rt_error("runtime", format!("table {} has {has}, and this code uses {uses}: one of the two is on an older version of the table", d.name)))
+}
 
 /// Tables in memory, for `shadow test` and `shadow run`: each run starts empty, and rows are
 /// kept in the shape the running code uses (there is nothing older to migrate).
@@ -280,8 +312,8 @@ struct Rules {
     to: HashMap<String, Vec<Reference>>,
 }
 
-/// The table that has a reference, and the rule that is one.
-type Reference = (String, Rule);
+/// The table that has a reference, as the version with it declares it, and the rule that is one.
+type Reference = (Arc<TableDef>, Rule);
 
 /// The rows that a delete goes through, with the references to each table.
 struct Deletes<'a> {
@@ -294,8 +326,8 @@ impl Deletes<'_> {
     fn those(&mut self, (table, rule): &Reference, keys: &[Cell]) -> Option<(&mut TableRows, impl Fn(&Value) -> bool)> {
         let keys: BTreeSet<Cell> = keys.iter().cloned().collect();
         let has = move |row: &Value| rule.cells(row).is_some_and(|c| c.iter().any(|c| keys.contains(c)));
-        let rows = self.rows.get_mut(table).filter(|rows| rows.iter().any(|(_, row)| has(row)))?;
-        Some((Arc::make_mut(rows), has))
+        let held = self.rows.get_mut(&table.name).filter(|held| held.fits(table) && held.rows.iter().any(|(_, row)| has(row)))?;
+        Some((&mut Arc::make_mut(held).rows, has))
     }
 }
 
@@ -310,7 +342,7 @@ impl Referring for Deletes<'_> {
         if let Some((rows, has)) = self.those(by, keys) {
             gone = rows.extract_if(.., |(_, row)| has(row)).map(|(k, _)| key_cell(&k)).collect();
         }
-        Ok((by.0.clone(), gone))
+        Ok((by.0.name.clone(), gone))
     }
     fn clear(&mut self, by: &Reference, keys: &[Cell]) -> Result<(), Error> {
         let field = by.1.fields().concat();
@@ -324,7 +356,7 @@ impl Referring for Deletes<'_> {
         Ok(())
     }
     fn check(&mut self, by: &Reference, keys: &[Cell]) -> Result<(), Error> {
-        self.those(by, keys).map_or(Ok(()), |_| Err(in_use(&by.0, by.1.fields())))
+        self.those(by, keys).map_or(Ok(()), |_| Err(in_use(&by.0.name, by.1.fields())))
     }
 }
 
@@ -398,21 +430,21 @@ impl MemTables {
         let Value::Fn(f) = t else { return Err(rt_error("runtime", "expected a table")) };
         let d = self.defs.get(&f.h)?;
         let Def::Table(td) = &*d else { return Err(rt_error("runtime", format!("{} is not a table", short_hash(&f.h)))) };
-        Ok(Table { def: td.clone(), rules: if td.rules.is_empty() { Arc::default() } else { self.rules(&f.h, &td.name)? } })
+        Ok(Table { def: td.clone(), rules: if td.rules.is_empty() { Arc::default() } else { self.rules(&f.h, td)? } })
     }
 
-    fn rules(&self, table: &str, name: &str) -> Result<Arc<[Rule]>, Error> {
-        if let Some(rules) = self.rules.lock().unwrap().of.get(table) {
+    fn rules(&self, h: &str, table: &Arc<TableDef>) -> Result<Arc<[Rule]>, Error> {
+        if let Some(rules) = self.rules.lock().unwrap().of.get(h) {
             return Ok(rules.clone());
         }
-        let rules: Arc<[Rule]> = rules_of(&self.defs, table)?.into();
+        let rules: Arc<[Rule]> = rules_of(&self.defs, h)?.into();
         let mut all = self.rules.lock().unwrap();
         for rule in rules.iter() {
             if let Some(to) = &rule.to {
-                all.to.entry(to.table.clone()).or_default().push((name.into(), rule.clone()));
+                all.to.entry(to.table.clone()).or_default().push((table.clone(), rule.clone()));
             }
         }
-        all.of.insert(table.into(), rules.clone());
+        all.of.insert(h.into(), rules.clone());
         Ok(rules)
     }
 
@@ -427,9 +459,9 @@ impl MemTables {
         Ok(k.clone())
     }
 
-    fn get(&self, d: &TableDef, k: &Value) -> Value {
+    fn get(&self, d: &TableDef, k: &Value) -> Result<Value, Error> {
         let rows = self.rows.lock().unwrap();
-        Value::opt(rows.get(&d.name).and_then(|t| t.iter().find(|(x, _)| value_equals(x, k))).map(|(_, v)| v.clone()))
+        Ok(Value::opt(rows_of(&rows, d)?.iter().find(|(x, _)| value_equals(x, k)).map(|(_, v)| v.clone())))
     }
 
     /// Put (Some) or delete (None) one row.
@@ -439,8 +471,8 @@ impl MemTables {
         storable(v, &format!("table {}", d.name))?;
         check_texts(&d.name, k, v)?;
         let mut rows = self.rows.lock().unwrap();
-        let has = |table: &str, key: &Cell| rows.get(table).is_some_and(|t| t.iter().any(|(k, _)| key_cell(k) == *key));
-        let t = rows.get(&d.name).map_or(&[][..], |t| t.as_slice());
+        let has = |table: &str, key: &Cell| rows.get(table).is_some_and(|t| t.rows.iter().any(|(k, _)| key_cell(k) == *key));
+        let t = rows_of(&rows, d)?;
         for rule in d.rules.iter().filter(|r| r.is == Is::Unique) {
             let Some(cells) = rule.cells(v) else { continue };
             if t.iter().any(|(x, row)| rule.cells(row).as_ref() == Some(&cells) && !value_equals(x, k)) {
@@ -455,20 +487,26 @@ impl MemTables {
                 return Err(rule.broken(&d.name));
             }
         }
-        let t = Arc::make_mut(rows.entry(d.name.clone()).or_default());
-        match t.iter_mut().find(|(x, _)| value_equals(x, k)) {
+        let held = rows.entry(d.name.clone()).or_insert_with(|| Arc::new(Held { of: d.def.clone(), rows: vec![] }));
+        let held = Arc::make_mut(held);
+        if held.rows.is_empty() {
+            held.of = d.def.clone();
+        }
+        match held.rows.iter_mut().find(|(x, _)| value_equals(x, k)) {
             Some((_, row)) => *row = v.clone(),
-            None => t.push((k.clone(), v.clone())),
+            None => held.rows.push((k.clone(), v.clone())),
         }
         Ok(())
     }
 
     fn delete(&self, d: &Table, k: &Value) -> Result<(), Error> {
         let mut rows = self.rows.lock().unwrap();
-        let Some(at) = rows.get(&d.name).and_then(|t| t.iter().position(|(x, _)| value_equals(x, k))) else { return Ok(()) };
+        let Some(at) = rows_of(&rows, d)?.iter().position(|(x, _)| value_equals(x, k)) else { return Ok(()) };
         let to = &self.rules.lock().unwrap().to;
         let before = to.contains_key(&d.name).then(|| rows.clone());
-        Arc::make_mut(rows.entry(d.name.clone()).or_default()).remove(at);
+        if let Some(held) = rows.get_mut(&d.name) {
+            Arc::make_mut(held).rows.remove(at);
+        }
         let Some(before) = before else { return Ok(()) };
         let done = follow(&mut Deletes { rows: &mut rows, to }, (d.name.clone(), vec![key_cell(k)]));
         if done.is_err() {
@@ -478,14 +516,14 @@ impl MemTables {
     }
 
     /// Every row, in key order.
-    fn all(&self, d: &TableDef) -> Vec<(Value, Value)> {
-        let mut out = self.rows.lock().unwrap().get(&d.name).map(|t| t.to_vec()).unwrap_or_default();
+    fn all(&self, d: &TableDef) -> Result<TableRows, Error> {
+        let mut out = rows_of(&self.rows.lock().unwrap(), d)?.to_vec();
         out.sort_by(|a, b| match (&a.0, &b.0) {
             (Value::Int(x), Value::Int(y)) => x.cmp(y),
             (Value::Text(x), Value::Text(y)) => crate::value::text_cmp(x, y),
             _ => std::cmp::Ordering::Equal,
         });
-        out
+        Ok(out)
     }
 
     /// Db.write: every change's check, then every write (nothing else runs in between).
@@ -497,7 +535,7 @@ impl MemTables {
             let d = self.table(&part(c, 0))?;
             let k = Self::key(&d, &part(c, 1))?;
             let expect = part(c, 2);
-            if !matches!(expect, Value::Unit) && !value_equals(&self.get(&d, &k), &expect) {
+            if !matches!(expect, Value::Unit) && !value_equals(&self.get(&d, &k)?, &expect) {
                 return Ok(Value::Bool(false));
             }
             todo.push((d, k, part(c, 3)));
@@ -520,9 +558,9 @@ impl MemTables {
         let d = self.table(args.first().unwrap_or(&Value::Unit))?;
         let arg = |i: usize| args.get(i).cloned().unwrap_or_default();
         match op {
-            "Table.get" => Ok(self.get(&d, &Self::key(&d, &arg(1))?)),
+            "Table.get" => self.get(&d, &Self::key(&d, &arg(1))?),
             "Table.getMany" => match args.get(1) {
-                Some(Value::List(ks)) => Ok(Value::list(ks.iter().map(|k| Self::key(&d, k).map(|k| self.get(&d, &k))).collect::<Result<_, _>>()?)),
+                Some(Value::List(ks)) => Ok(Value::list(ks.iter().map(|k| self.get(&d, &Self::key(&d, k)?)).collect::<Result<_, _>>()?)),
                 _ => Err(rt_error("runtime", "Table.getMany takes a list of keys")),
             },
             "Table.put" => {
@@ -531,7 +569,7 @@ impl MemTables {
             }
             "Table.insert" => {
                 let k = Self::key(&d, &arg(1))?;
-                if self.get(&d, &k).is_ctor("Some") {
+                if self.get(&d, &k)?.is_ctor("Some") {
                     return Ok(Value::Bool(false));
                 }
                 self.set(&d, &k, Some(&arg(2)))?;
@@ -543,7 +581,7 @@ impl MemTables {
             }
             "Table.swap" => {
                 let k = Self::key(&d, &arg(1))?;
-                if !value_equals(&self.get(&d, &k), &arg(2)) {
+                if !value_equals(&self.get(&d, &k)?, &arg(2)) {
                     return Ok(Value::Bool(false));
                 }
                 match arg(3) {
@@ -552,12 +590,12 @@ impl MemTables {
                 }
                 Ok(Value::Bool(true))
             }
-            "Table.keys" => Ok(Value::list(self.all(&d).into_iter().map(|r| r.0).collect())),
-            "Table.rows" => Ok(Value::list(self.all(&d).into_iter().map(|r| r.1).collect())),
-            "Table.count" => Ok(Value::Int(self.all(&d).len() as i64)),
+            "Table.keys" => Ok(Value::list(self.all(&d)?.into_iter().map(|r| r.0).collect())),
+            "Table.rows" => Ok(Value::list(self.all(&d)?.into_iter().map(|r| r.1).collect())),
+            "Table.count" => Ok(Value::Int(rows_of(&self.rows.lock().unwrap(), &d)?.len() as i64)),
             "Table.query" | "Table.queryCount" => {
                 let plan = crate::plan::check(&crate::value::plain_json(&arg(1)), &*self.defs, &d)?;
-                let rows = self.all(&d);
+                let rows = self.all(&d)?;
                 let get = |r: &(Value, Value), c: &crate::plan::Col| crate::plan::cell(&r.0, &r.1, c);
                 if op == "Table.queryCount" {
                     return Ok(Value::Int(crate::plan::count(&plan, &rows, &get) as i64));

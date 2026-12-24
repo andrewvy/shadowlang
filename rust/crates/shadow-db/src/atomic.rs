@@ -118,7 +118,7 @@ impl<T: Deref<Target = SqlTables>> Tx<T> {
             return Ok(t.clone());
         }
         let c = Self::conn(&mut self.c)?;
-        let found = if let Some((held, same)) = self.tables.known(&def.name, &tag) {
+        let found = if let Some((held, same)) = self.tables.known(&def, &tag) {
             // The database says whether that is still so along with what is asked of it next.
             c.later(same)?;
             (held, vec![])

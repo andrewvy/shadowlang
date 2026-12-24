@@ -773,10 +773,12 @@ impl SqlTables {
         }
     }
 
-    /// A table as this engine last saw it, if that was in this shape, with the statement that
-    /// fails once the database holds it another way.
-    pub(crate) fn known(&self, name: &str, shape: &str) -> Option<(Arc<Held>, Stmt)> {
-        self.known.lock().unwrap().get(name).filter(|k| k.held.shape == shape).map(|k| (k.held.clone(), k.same.clone()))
+    /// A table as this engine last saw it, if that was as `d` declares it, with rows in this shape,
+    /// and the statement that fails once the database holds it another way.
+    pub(crate) fn known(&self, d: &TableDef, shape: &str) -> Option<(Arc<Held>, Stmt)> {
+        let known = self.known.lock().unwrap();
+        let as_declared = known.get(&d.name).filter(|k| k.held.shape == shape && key_type(&k.held.layout) == d.key);
+        as_declared.map(|k| (k.held.clone(), k.same.clone()))
     }
 
     /// A table as the database holds it.
@@ -1030,7 +1032,7 @@ impl SqlTables {
             return Ok(vec![did("created", None, None)]);
         };
         let layout = self.layout(d)?;
-        let rekeyed = cur.layout.key.kind != layout.key.kind;
+        let rekeyed = key_type(&cur.layout) != d.key;
         if rekeyed && self.count(c, &d.name, Expr::True)? > 0 {
             return Err(migration_err(
                 format!(
@@ -1785,6 +1787,18 @@ impl SqlTables {
     /// when they match). Read inside the request's transaction, so a migration can't change it
     /// underneath.
     pub(crate) fn found(&self, c: &mut Conn, d: &TableDef, tag: &str, held: Arc<Held>) -> Result<Found, Error> {
+        // No step leads from one type of keys to another, and only an empty table takes another.
+        if key_type(&held.layout) != d.key {
+            return Err(migration_err(
+                format!(
+                    "table {} now has {} keys, and this code uses {} keys; it is running on a version older or newer than the one served",
+                    d.name,
+                    key_t(&key_type(&held.layout)),
+                    key_t(&d.key)
+                ),
+                &[("table", &d.name)],
+            ));
+        }
         if held.shape == tag {
             return Ok((held, vec![]));
         }
@@ -1945,7 +1959,7 @@ impl SqlTables {
             // looks otherwise. If this fails, that finds out.
             let _ = self.reader().and_then(|mut c| self.held(&mut c, &d.name));
         }
-        let Some((held, same)) = self.known(&d.name, &tag) else { return Ok(None) };
+        let Some((held, same)) = self.known(&d, &tag) else { return Ok(None) };
         let found = (held, vec![]);
         let Read { mut ask, take } = self.read(op, args, &d, &found)?;
         ask.push(same);
