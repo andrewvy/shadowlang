@@ -6,6 +6,7 @@ use crate::behind::Behind;
 use crate::changes::{Held, Undo};
 use crate::env::{Ctx, Env, EnvBase, Lookups, NsNames, Pend, PendTable, Pending, PendingTables, chosen_impls, key_for, table_value_type};
 use crate::names::{Came, Naming, Refs, TableNames, Uses, by_name, exports, hash_in, renamed};
+use crate::offer::NewNames;
 use crate::rules::tables_by_name;
 use crate::sorts::{Declared, declared};
 use crate::unnamed::unnamed;
@@ -372,6 +373,9 @@ pub struct EditResult {
     /// Of a merge: the names that two changes each did something to, and that have both now.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub both: Vec<Held>,
+    /// Of a merge: what the names of before are called now.
+    #[serde(skip)]
+    pub renamed: NewNames,
     /// The unchanged names that the branch still holds as conflicts.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub held: Vec<String>,
@@ -2756,6 +2760,7 @@ impl Codebase {
                     ops: vec![],
                     unchanged: r.unchanged,
                     both: vec![],
+                    renamed: NewNames::default(),
                     held,
                     todos: r.todos,
                     holes: r.holes,
@@ -2806,6 +2811,7 @@ impl Codebase {
                     ops: r.ops,
                     unchanged: r.unchanged,
                     both: vec![],
+                    renamed: NewNames::default(),
                     held,
                     todos: r.todos,
                     holes: r.holes,
