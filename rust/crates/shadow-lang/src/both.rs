@@ -49,9 +49,13 @@ const OTHER: usize = 2;
 pub enum Part {
     /// These are there whoever decides.
     Same(String),
-    /// Both changed what stands here: as the one has it, and as the other does. One of them may
-    /// have nothing here.
-    Either([String; 2]),
+    /// Both changed what stands here. Any of these may be nothing.
+    Either {
+        /// As it was before, but for what only one changed around it.
+        was: String,
+        /// As the one has it, and as the other does.
+        ways: Vec<String>,
+    },
 }
 
 /// The definition `base` with what `one` and `other` changed in it. None if they changed the same
@@ -61,7 +65,7 @@ pub fn both(base: &str, one: &str, other: &str) -> Option<String> {
     for part in parts(base, one, other, false)? {
         match part {
             Part::Same(lines) => code += &lines,
-            Part::Either(_) => return None,
+            Part::Either { .. } => return None,
         }
     }
     code.pop();
@@ -92,11 +96,11 @@ fn parts(base: &str, one: &str, other: &str, on: bool) -> Option<Vec<Part>> {
 }
 
 impl Part {
-    /// These lines as one side has them: 0 or 1.
+    /// These lines as one side has them.
     pub fn taken(&self, way: usize) -> &str {
         match self {
             Part::Same(lines) => lines,
-            Part::Either(ways) => &ways[way],
+            Part::Either { ways, .. } => &ways[way],
         }
     }
 }
@@ -129,8 +133,8 @@ enum How<'a> {
     Of(usize, &'a Item),
     /// Changed on both sides, each another part of it.
     Both(Plan<'a>),
-    /// Both changed what stands here. What each has there, if anything.
-    Either([&'a [Item]; 2]),
+    /// Both changed what stands here: what was there and what each has there, if anything.
+    Either([&'a [Item]; 3]),
 }
 
 /// An item with what both sides changed in it.
@@ -206,7 +210,7 @@ impl<'a> Writer<'a> {
                     let begins = first.take();
                     self.text.either(|text, side| {
                         let mut first = begins.clone();
-                        for item in ways[side - ONE] {
+                        for item in ways[side] {
                             let before = if open { first.take().or(Some(String::new())) } else { first.take() };
                             text.item(&gap(text, before, side, item), side, item);
                             if open {
@@ -247,11 +251,11 @@ impl<'a> Writer<'a> {
                 [Some(o), Some(t)] if t.id == was.id || t.id == o.id => How::Of(ONE, o),
                 [Some(o), Some(t)] => match self.plan([was, o, t])? {
                     Some(plan) => How::Both(plan),
-                    None => How::Either([from_ref(o), from_ref(t)]),
+                    None => How::Either([was, o, t].map(from_ref)),
                 },
                 // One took out what the other changed.
-                [Some(o), None] if o.id != was.id => How::Either([from_ref(o), &[]]),
-                [None, Some(t)] if t.id != was.id => How::Either([&[], from_ref(t)]),
+                [Some(o), None] if o.id != was.id => How::Either([from_ref(was), from_ref(o), &[]]),
+                [None, Some(t)] if t.id != was.id => How::Either([from_ref(was), &[], from_ref(t)]),
                 _ => continue,
             };
             picks.push(Pick { was: Some(i), how });
@@ -286,7 +290,7 @@ impl<'a> Writer<'a> {
         pick(ONE, &one[..before]);
         let same = &one[one.len() - after..];
         if o.iter().any(|a| t.iter().any(|b| !fit(a, b))) {
-            picks.push(new(How::Either([o, t])));
+            picks.push(new(How::Either([&[], o, t])));
             picks.extend(same.iter().map(|item| new(How::Of(ONE, item))));
             return Some(());
         }
@@ -316,7 +320,7 @@ impl<'a> Writer<'a> {
         let text = |p: &Pick| match &p.how {
             How::Of(side, item) => self.is_text(*side, item),
             How::Both(_) => false,
-            How::Either(ways) => [ONE, OTHER].iter().zip(ways).any(|(side, items)| items.is_empty() || items.iter().any(|x| self.is_text(*side, x))),
+            How::Either(ways) => [ONE, OTHER].into_iter().any(|side| ways[side].is_empty() || ways[side].iter().any(|x| self.is_text(side, x))),
         };
         picks.windows(2).any(|w| text(&w[0]) && text(&w[1]))
     }
@@ -427,7 +431,7 @@ fn each_once(kind: Kind, o: &Group, t: &Group, picks: &[Pick]) -> bool {
         count(&mut picks.iter().flat_map(|p| match &p.how {
             How::Of(_, item) => vec![called(item)],
             How::Both(Plan { items: [b, o, t], .. }) => vec![if o.name == b.name { t.name } else { o.name }.map(|n| (true, n))],
-            How::Either(ways) => ways[side - ONE].iter().map(called).collect(),
+            How::Either(ways) => ways[side].iter().map(called).collect(),
         }))
     });
     let of = |counts: &HashMap<(bool, u32), usize>, name| counts.get(name).copied().unwrap_or(0);

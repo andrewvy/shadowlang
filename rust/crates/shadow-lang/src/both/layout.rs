@@ -3,7 +3,7 @@
 //! about it before there is one.
 
 use super::tree::{Code, Group, Item, Kind};
-use super::{ONE, OTHER, Part};
+use super::{BASE, ONE, OTHER, Part};
 use crate::lexer::T;
 use std::ops::Range;
 
@@ -107,11 +107,11 @@ impl<'a> Text<'a> {
         self.end(was);
     }
 
-    /// Has what stands here both ways. `write` writes it for one side.
+    /// Has what stands here both ways, and as it was. `write` writes it for one side.
     pub(super) fn either(&mut self, mut write: impl FnMut(&mut Text<'a>, usize)) {
         let (gap, indent) = (self.gap.take(), self.indent);
         let before = std::mem::take(&mut self.out);
-        let ways = [ONE, OTHER].map(|side| {
+        let [was, one, other] = [BASE, ONE, OTHER].map(|side| {
             (self.gap, self.indent) = (gap.clone(), indent);
             write(self, side);
             let end = self.gap.take().unwrap_or_default();
@@ -122,9 +122,10 @@ impl<'a> Text<'a> {
             }
         });
         self.out = before;
-        match ways {
-            [one, other] if one == other => self.push(&one),
-            ways => self.out.push(Part::Either(ways)),
+        if one == other {
+            self.push(&one);
+        } else {
+            self.out.push(Part::Either { was, ways: vec![one, other] });
         }
     }
 
@@ -180,12 +181,12 @@ impl<'a> Text<'a> {
             (Some(Part::Same(all)), Part::Same(lines)) => all.push_str(&lines),
             (_, part) => out.push(part),
         };
-        // The lines that aren't at their end yet, both ways.
-        let mut open = [String::new(), String::new()];
+        // The lines that aren't at their end yet: as they were, and both ways.
+        let mut open = [const { String::new() }; 3];
         for part in self.out {
             let text = match part {
-                Part::Either(ways) => {
-                    open.iter_mut().zip(ways).for_each(|(open, way)| open.push_str(&way));
+                Part::Either { was, ways } => {
+                    open.iter_mut().zip([&was].into_iter().chain(&ways)).for_each(|(open, text)| open.push_str(text));
                     continue;
                 }
                 Part::Same(text) => text,
@@ -195,16 +196,17 @@ impl<'a> Text<'a> {
                 continue;
             };
             open.iter_mut().for_each(|open| open.push_str(&text[..first]));
-            let [one, other] = std::mem::take(&mut open);
-            let (same, ways, after) = apart(&one, &other);
-            put(Part::Same(same.into()));
-            if ways != ["", ""] {
-                put(Part::Either(ways.map(str::to_string)));
+            let (before, [was, one, other], after) = apart(open.each_ref().map(String::as_str));
+            put(Part::Same(before.into()));
+            if one == other {
+                put(Part::Same(one.into()));
+            } else {
+                put(Part::Either { was: was.into(), ways: vec![one.into(), other.into()] });
             }
             put(Part::Same(after.into()));
             let last = text.rfind('\n').map_or(0, |i| i + 1);
             put(Part::Same(text[first..last].into()));
-            open = [text[last..].to_string(), text[last..].to_string()];
+            open = [&text[last..]; 3].map(str::to_string);
         }
         out
     }
@@ -214,12 +216,17 @@ fn spaces(line: &str) -> usize {
     line.len() - line.trim_start_matches(' ').len()
 }
 
-/// The lines that two texts begin with, those between, and those that both end with.
-fn apart<'t>(one: &'t str, other: &'t str) -> (&'t str, [&'t str; 2], &'t str) {
-    let shared = |pairs: &mut dyn Iterator<Item = (&str, &str)>| pairs.take_while(|(a, b)| a == b).map(|(a, _)| a.len()).sum::<usize>();
-    let before = shared(&mut one.split_inclusive('\n').zip(other.split_inclusive('\n')));
-    let (one, other) = (one.split_at(before), &other[before..]);
-    let after = shared(&mut one.1.split_inclusive('\n').rev().zip(other.split_inclusive('\n').rev()));
-    let (mid, end) = one.1.split_at(one.1.len() - after);
-    (one.0, [mid, &other[..other.len() - after]], end)
+/// The lines that three texts begin with, those between, and those that they end with.
+fn apart(texts: [&str; 3]) -> (&str, [&str; 3], &str) {
+    let mut before = 0;
+    while let Some(line) = texts[0][before..].split_inclusive('\n').next().filter(|line| texts.iter().all(|t| t[before..].starts_with(*line))) {
+        before += line.len();
+    }
+    let mut mid = texts.map(|t| &t[before..]);
+    let mut after = 0;
+    while let Some(line) = mid[0].split_inclusive('\n').next_back().filter(|line| mid.iter().all(|t| t.split_inclusive('\n').next_back() == Some(*line))) {
+        after += line.len();
+        mid = mid.map(|t| &t[..t.len() - line.len()]);
+    }
+    (&texts[0][..before], mid, &texts[0][texts[0].len() - after..])
 }

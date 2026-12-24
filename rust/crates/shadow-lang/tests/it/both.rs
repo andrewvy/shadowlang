@@ -33,13 +33,13 @@ fn clash(base: &str, one: &str, other: &str) {
     }
 }
 
-/// What the definition is with what each changed, line by line. `<` and `>` are before what the
-/// one and the other have where both changed the same spot.
+/// What the definition is with what each changed, line by line. Where both changed the same spot,
+/// `-` is before what was there, `<` before what the one has and `>` before what the other does.
 fn shown(base: &str, one: &str, other: &str) -> String {
     let marked = |mark: &str, lines: &str| lines.split_inclusive('\n').map(|l| format!("{mark}{l}")).collect::<String>();
     let line = |part: &Part| match part {
         Part::Same(lines) => marked(" ", lines),
-        Part::Either([a, b]) => marked("<", a) + &marked(">", b),
+        Part::Either { was, ways } => marked("-", was) + &marked("<", &ways[0]) + &marked(">", &ways[1]),
     };
     either(base, one, other).expect("three versions of one").iter().map(line).collect()
 }
@@ -382,6 +382,7 @@ fn only_the_spot_that_both_changed_is_there_both_ways() {
                if m < 1440 {
                  Int.toText(m / 60) ++ \" h ago\"
                } else if m < 2880 {
+            -    \"yesterday\"
             <    \"a day ago\"
             >    \"1 d ago\"
                } else {
@@ -549,8 +550,8 @@ fn nothing_is_lost_and_nothing_made_up() {
     assert!(fit > 5 * clash, "{fit} fit, {clash} don't");
 }
 
-/// However somebody decides on the spots that both sides changed, one by one: the result is code.
-/// With all from one side it has whatever that side changed.
+/// However somebody decides on the spots that both sides changed, one by one, also to have one as
+/// it was: the result is code. With all from one side it has whatever that side changed.
 #[test]
 fn every_way_to_decide_gives_a_definition() {
     let long: Vec<Vec<Tok>> = definitions().into_iter().filter(|toks| toks.len() > 100).collect();
@@ -578,11 +579,16 @@ fn every_way_to_decide_gives_a_definition() {
         let [one, other] = sides.map(|changes| changed(toks, &changes.iter().collect::<Vec<_>>()));
         let versions = format!("\nbase:  {base}\none:   {one}\nother: {other}\n");
         let parts = either(&base, &one, &other).unwrap_or_else(|| panic!("{versions}"));
-        let both_ways = parts.iter().filter(|p| matches!(p, Part::Either(_))).count();
-        for ways in 0..1 << both_ways {
-            let mut left = ways;
-            let mut next = |part: &Part| (left & 1, left >>= usize::from(matches!(part, Part::Either(_)))).0;
-            let code: String = parts.iter().map(|part| part.taken(next(part))).collect();
+        let both_ways = parts.iter().filter(|p| matches!(p, Part::Either { .. })).count();
+        for mut ways in 0..3_usize.pow(both_ways as u32) {
+            let code: String = parts
+                .iter()
+                .map(|part| match part {
+                    Part::Same(lines) => lines,
+                    Part::Either { was, ways: two } => [was, &two[0], &two[1]][(ways % 3, ways /= 3).0],
+                })
+                .map(String::as_str)
+                .collect();
             assert!(of_one([&base, &code, &code]), "{versions}got:   {code}\n");
         }
         for (way, side) in [&one, &other].iter().enumerate() {
