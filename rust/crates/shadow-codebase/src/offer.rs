@@ -4,6 +4,7 @@
 //! (`DocsPtr::since`): what only one of them changed since then is as that one has it, and of what
 //! both changed, the version that comes in wins, as whoever merges it has read that one.
 
+use crate::changes::Preview;
 use crate::docs::{Agreed, BuiltDocs, DOCS_REF, DocEntry, DocMap, DocsPtr, LIBRARY, README};
 use crate::edit::EditResult;
 use crate::{CbResult, Codebase, NsMap, PatchOp, store_err};
@@ -40,6 +41,29 @@ pub struct DocsMove {
     /// What is said otherwise: names, `pub <name>`, `private <name>`, `doc <page>`,
     /// `guide <name>`, `README` and `library name`.
     pub changed: Vec<String>,
+}
+
+/// What a merge calls the names of before, where that is something else: each with the new one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NewNames {
+    /// The ones of the branch it goes to.
+    pub(crate) mine: Vec<(String, String)>,
+    /// The ones of the branch that comes.
+    pub(crate) theirs: Vec<(String, String)>,
+    /// The ones that both had when they parted.
+    pub(crate) since: Vec<(String, String)>,
+}
+
+/// What a branch is once something came to it: its names, how it got there, and what the names of
+/// before are called now.
+type Moved<'a> = (&'a NsMap, &'a [PatchOp], &'a NewNames);
+
+/// Docs by the names that what they are about has now.
+fn renamed(m: &mut DocMap, names: &[(String, String)]) {
+    let docs: Vec<_> = names.iter().map(|(was, is)| (is, m.names.remove(was))).collect();
+    let public: Vec<_> = names.iter().map(|(was, is)| (is, m.public.remove(was))).collect();
+    m.names.extend(docs.into_iter().filter_map(|(is, doc)| Some((is.clone(), doc?))));
+    m.public.extend(public.into_iter().filter(|(_, there)| *there).map(|(is, _)| is.clone()));
 }
 
 /// An offer, read for one version of the code that it comes to.
@@ -120,10 +144,33 @@ impl Codebase {
     pub async fn docs_alone(&mut self, from: &str, into: &str) -> CbResult<Vec<String>> {
         let Some(offer) = self.docs_offer(from, into).await?.filter(|o| o.since.as_ref() != Some(&o.map)) else { return Ok(vec![]) };
         let ns = self.get_ns(&self.ns_hash_of(into).await?).await?;
-        Ok(self.docs_after(into, Some(&offer), &ns, &[]).await?.changed)
+        let names = self.names_since([from, into], &offer).await?;
+        Ok(self.docs_after(into, Some(&offer), (&ns, &[], &names)).await?.changed)
     }
 
-    async fn theirs(&mut self, offer: &DocsOffer, ns: &NsMap) -> CbResult<Theirs> {
+    /// The new names of what an offer has docs of, for the branch `into` that has all changes of
+    /// `from` already.
+    pub(crate) async fn names_since(&mut self, [from, into]: [&str; 2], offer: &DocsOffer) -> CbResult<NewNames> {
+        let (Some((dst, _)), Some((src, _))) = (self.get_branch(into).await?, self.get_branch(from).await?) else { return Ok(NewNames::default()) };
+        let (ns, map) = (self.get_ns(&dst.ns).await?, self.get_doc_map(&offer.map).await?);
+        // Only all the changes there are say what became of a name.
+        if map.names.keys().chain(&map.public).all(|n| ns.contains_key(n)) {
+            return Ok(NewNames::default());
+        }
+        self.new_names(&dst, &src).await
+    }
+
+    /// What an offer of the branch `from` would do to the docs of `into`, with the merge that `p`
+    /// shows.
+    pub async fn docs_with(&mut self, [from, into]: [&str; 2], offer: Option<&DocsOffer>, p: &Preview) -> CbResult<DocsMove> {
+        let names = match offer {
+            Some(o) if p.changes.is_empty() => self.names_since([from, into], o).await?,
+            _ => p.renamed.clone(),
+        };
+        self.docs_after(into, offer, (&p.ns, &p.ops(), &names)).await
+    }
+
+    async fn theirs(&mut self, offer: &DocsOffer, ns: &NsMap, names: &NewNames) -> CbResult<Theirs> {
         let mut map = self.get_doc_map(&offer.map).await?;
         let mut since = match &offer.since {
             Some(h) => Some(self.get_doc_map(h).await?),
@@ -143,26 +190,32 @@ impl Codebase {
         let beside = self.get_ns(&offer.ns).await?;
         // Code can be another version here only because what it calls is: its doc still fits.
         let wrote = |n: &str, e: &DocEntry| since.as_ref().is_none_or(|s| s.names.get(n) != Some(e));
-        let current = map.names.iter().filter(|(n, e)| wrote(n, e) && e.for_.is_some() && e.for_.as_ref() == beside.get(*n) && ns.contains_key(*n));
-        let (same, moved): (Vec<&String>, Vec<&String>) = current.map(|(n, _)| n).partition(|n| ns.get(*n) == beside.get(*n));
-        let moved: Vec<String> = moved.into_iter().cloned().collect();
-        let mut fits: Vec<String> = same.into_iter().cloned().collect();
+        let now: HashMap<&String, &String> = names.theirs.iter().map(|(was, is)| (was, is)).collect();
+        let now = |n: &String| now.get(n).map_or_else(|| n.clone(), |is| is.to_string());
+        let current = map.names.iter().filter(|(n, e)| wrote(n, e) && e.for_.is_some() && e.for_.as_ref() == beside.get(*n) && ns.contains_key(&now(n)));
+        let (same, moved): (Vec<&String>, Vec<&String>) = current.map(|(n, _)| n).partition(|n| ns.get(&now(n)) == beside.get(*n));
+        let moved: Vec<String> = moved.into_iter().filter(|n| now(n) == **n).cloned().collect();
+        let mut fits: Vec<String> = same.into_iter().map(now).collect();
         if !moved.is_empty() {
             self.load_to_read(&offer.ns, &beside, &moved).await?;
             self.load_ns(ns).await?;
             let (there, here) = (self.naming(&beside), self.naming(ns));
             fits.extend(moved.iter().filter(|n| self.source(&there, n) == self.source(&here, n)).cloned());
         }
+        renamed(&mut map, &names.theirs);
+        given.iter_mut().chain(&mut since).for_each(|m| renamed(m, &names.since));
         let fits = fits.into_iter().filter_map(|n| ns.get(&n).cloned().map(|h| (n, h))).collect();
         Ok(Theirs { map, since, given, fits })
     }
 
-    /// The docs of a branch with the docs `mine` whose code becomes `ns` by `ops`, once an offer
-    /// comes with it, and what that changes (`DocsMove::changed`).
-    fn merged(&mut self, mine: &DocMap, theirs: Option<&Theirs>, ns: &NsMap, ops: &[PatchOp]) -> CbResult<(DocMap, Vec<String>)> {
+    /// The docs of a branch with the docs `mine` that moves so once an offer comes
+    /// with it, and what that changes (`DocsMove::changed`).
+    fn merged(&mut self, mine: &DocMap, theirs: Option<&Theirs>, (ns, ops, names): Moved<'_>) -> CbResult<(DocMap, Vec<String>)> {
         let ops = with_renames(ops);
+        let mut now = mine.clone();
+        renamed(&mut now, &names.mine);
         let moved = |cb: &mut Codebase, m: &DocMap| cb.next_doc_map(ns, m, &BuiltDocs::default(), &ops);
-        let (mut m, saved) = moved(self, mine)?;
+        let (mut m, saved) = moved(self, &now)?;
         let Some(offer @ Theirs { map, since, given, fits }) = theirs else { return Ok((m, saved.changed)) };
         let since = match since {
             Some(s) => Some(moved(self, s)?.0),
@@ -235,14 +288,14 @@ impl Codebase {
         Ok((DocMap { pages, guides, readme, lib, ..m }, changed))
     }
 
-    /// What an offer would do to the docs of the branch `into`, whose code becomes `ns` by `ops`.
-    pub async fn docs_after(&mut self, into: &str, offer: Option<&DocsOffer>, ns: &NsMap, ops: &[PatchOp]) -> CbResult<DocsMove> {
+    /// What an offer would do to the docs of the branch `into`, which moves so.
+    async fn docs_after(&mut self, into: &str, offer: Option<&DocsOffer>, to: Moved<'_>) -> CbResult<DocsMove> {
         let before = self.doc_map(into).await?;
         let theirs = match offer {
-            Some(o) => Some(self.theirs(o, ns).await?),
+            Some(o) => Some(self.theirs(o, to.0, to.2).await?),
             None => None,
         };
-        let (after, changed) = self.merged(&before, theirs.as_ref(), ns, ops)?;
+        let (after, changed) = self.merged(&before, theirs.as_ref(), to)?;
         Ok(DocsMove { before, after, changed })
     }
 
@@ -251,13 +304,13 @@ impl Codebase {
     pub(crate) async fn merge_docs(&mut self, offer: Option<&DocsOffer>, into: &str, r: &mut EditResult) -> CbResult<[String; 2]> {
         let ns = self.get_ns(&r.result).await?;
         let theirs = match offer {
-            Some(o) => Some(self.theirs(o, &ns).await?),
+            Some(o) => Some(self.theirs(o, &ns, &r.renamed).await?),
             None => None,
         };
         let (mut before, mut changed) = (String::new(), vec![]);
         let now = self
             .update_docs(into, &mut |cb, mine| {
-                let (m, what) = cb.merged(mine, theirs.as_ref(), &ns, &r.ops)?;
+                let (m, what) = cb.merged(mine, theirs.as_ref(), (&ns, &r.ops, &r.renamed))?;
                 (before, changed) = (mine.hash(), what);
                 Ok(m)
             })

@@ -45,7 +45,7 @@ use futures::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shadow_codebase::docs::LIBRARY;
-use shadow_codebase::{BranchPtr, Change, Codebase, DocMap, DocsOffer, EditResult, Held, NsMap, PatchOp, Preview, Todo, readable};
+use shadow_codebase::{BranchPtr, Change, Codebase, DocMap, DocsOffer, EditResult, Held, NsMap, Preview, Todo, readable};
 use shadow_core::error::{DiagParts, ShadowError};
 use shadow_core::hash::sha256_hex;
 use shadow_core::text::{line, plain};
@@ -734,16 +734,9 @@ async fn docs_offer(cb: &Codebase, source: &str, target: &str) -> Result<Option<
 }
 
 /// What `docs` say otherwise once these changes are merged, by name.
-async fn says(cb: &mut Codebase, target: &str, heads: &[String], docs: Option<&DocsOffer>) -> Result<(DocMap, Vec<String>)> {
-    let (ns, ops): (NsMap, Vec<PatchOp>) = if heads.is_empty() {
-        let ns = cb.ns_hash_of(target).await?;
-        (cb.get_ns(&ns).await?, vec![])
-    } else {
-        let p = cb.preview(target, heads).await?;
-        let ops = p.ops();
-        (p.ns, ops)
-    };
-    let moved = cb.docs_after(target, docs, &ns, &ops).await?;
+async fn says(cb: &mut Codebase, between: [&str; 2], heads: &[String], docs: Option<&DocsOffer>) -> Result<(DocMap, Vec<String>)> {
+    let p = cb.preview(between[1], heads).await?;
+    let moved = cb.docs_with(between, docs, &p).await?;
     Ok((moved.after, moved.changed))
 }
 
@@ -764,8 +757,8 @@ async fn newer(cb: &mut Codebase, r: &Request, source: &BranchPtr) -> Result<Opt
         if same_docs {
             return Ok(None);
         }
-        let was = says(cb, &r.target, &heads, last.docs.as_ref()).await;
-        let is = says(cb, &r.target, &heads, docs.as_ref()).await;
+        let was = says(cb, [&r.source, &r.target], &heads, last.docs.as_ref()).await;
+        let is = says(cb, [&r.source, &r.target], &heads, docs.as_ref()).await;
         if let (Ok((was, _)), Ok((is, _))) = (was, is)
             && was == is
         {
@@ -808,7 +801,7 @@ async fn unopened(cb: &mut Codebase, o: &Opening, author: &str, responsible: Opt
     let heads = cb.branch_heads(&source).await?;
     let heads = lacking(cb, &o.target, &heads).await?;
     let docs = docs_offer(cb, &o.source, &o.target).await?;
-    let said = if heads.is_empty() { says(cb, &o.target, &[], docs.as_ref()).await?.1 } else { vec![] };
+    let said = if heads.is_empty() { says(cb, [&o.source, &o.target], &[], docs.as_ref()).await?.1 } else { vec![] };
     if heads.is_empty() && said.is_empty() {
         return Err(nothing_new(&o.source, &o.target));
     }
@@ -921,7 +914,7 @@ pub async fn revise(cb: &mut Codebase, n: u64, by: &str, responsible: Option<&st
     let Some((source, _)) = cb.get_branch(&r.source).await? else { return Err(err("missing", format!("branch '{}' is gone", r.source))) };
     let nothing_more = |r: &Request| err("usage", format!("request #{} already offers everything on '{}'", r.n, r.source));
     let Offer { heads, docs } = newer(cb, &r, &source).await?.ok_or_else(|| nothing_more(&r))?;
-    if heads.is_empty() && says(cb, &r.target, &[], docs.as_ref()).await?.1.is_empty() {
+    if heads.is_empty() && says(cb, [&r.source, &r.target], &[], docs.as_ref()).await?.1.is_empty() {
         return Err(nothing_new(&r.source, &r.target));
     }
     let next = Revision { heads, docs, patch: source.head, at: iso_now(), by: by.into(), responsible: responsible.map(str::to_string) };
@@ -1465,14 +1458,14 @@ async fn compared_with(
         Err(e) => return Err(e),
     };
     let wrote: Vec<Wrote> = p.changes.iter().map(Wrote::change).collect();
-    let docs = cb.docs_after(&v.request.target, offered_docs.as_ref(), &p.ns, &p.ops()).await?;
+    let docs = cb.docs_with([&v.request.source, &v.request.target], offered_docs.as_ref(), &p).await?;
     let whole = Comparison::with_docs(cb, p.before.clone(), p.ns.clone(), &wrote, Some([docs.before, docs.after.clone()])).await?;
     let diff = match earlier {
         Some((heads, docs_then)) => match cb.preview(&v.request.target, &heads).await {
             Ok(was) => {
                 let read: HashSet<&String> = was.changes.iter().map(|c| &c.id).collect();
                 let wrote: Vec<Wrote> = p.changes.iter().filter(|c| !read.contains(&c.id)).map(Wrote::change).collect();
-                let then = cb.docs_after(&v.request.target, docs_then.as_ref(), &was.ns, &was.ops()).await?;
+                let then = cb.docs_with([&v.request.source, &v.request.target], docs_then.as_ref(), &was).await?;
                 Comparison::with_docs(cb, was.ns, p.ns.clone(), &wrote, Some([then.after, docs.after])).await?.part_of(whole)
             }
             // That revision couldn't be applied, so nobody has read a result of it.
@@ -1505,7 +1498,7 @@ pub(crate) async fn versions(cb: &mut Codebase, r: &Request) -> Result<[Reviewed
     }
     let heads = r.revisions.last().map(|l| l.heads.as_slice()).unwrap_or_default();
     let p = cb.preview(&r.target, heads).await?;
-    let docs = cb.docs_after(&r.target, r.docs(), &p.ns, &p.ops()).await?;
+    let docs = cb.docs_with([&r.source, &r.target], r.docs(), &p).await?;
     Ok([Reviewed { ns: p.before, docs: Some(docs.before) }, Reviewed { ns: p.ns, docs: Some(docs.after) }])
 }
 

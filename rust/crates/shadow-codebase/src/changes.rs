@@ -72,7 +72,7 @@ use crate::behind::uses_gone;
 use crate::edit::{Arrived, PatchObj, PatchOp, Todo};
 use crate::friends::{Lists, in_pair, is_pair, pair};
 use crate::names::Came;
-use crate::offer::DocsOffer;
+use crate::offer::{DocsOffer, NewNames};
 use crate::{BranchPtr, Called, CbResult, Codebase, EditResult, Edited, Naming, NsMap, Written, err, err_with, is_store_err, key_of, newer, obj, store_err};
 use futures::future::join_all;
 use indexmap::{IndexMap, IndexSet};
@@ -359,6 +359,8 @@ pub struct Preview {
     /// Names that one of `changes` and another change moved to different things, and that hold what
     /// both did after the merge ([`both`]). So the merge writes these itself.
     pub both: Vec<Held>,
+    /// What the names of before are called after it.
+    pub renamed: NewNames,
     /// Names held as conflicts after the merge that one of `changes` takes part in.
     pub held: Vec<Held>,
     /// Callers that no longer check after the merge.
@@ -617,6 +619,25 @@ impl Graph {
             }
         }
         out
+    }
+
+    /// What `ns`, which the changes `all` give, calls the names that were there for whoever had only
+    /// the changes that some heads reach, those of a branch or those that came to it, or what both
+    /// reach.
+    fn new_names(&self, (all, moved, ns): (&HashSet<String>, &Moved, &NsMap), mine: &[String], theirs: &[String]) -> NewNames {
+        if !all.iter().any(|id| self.nodes[id].moves.iter().any(|m| matches!(m, Move::Rename { .. }))) {
+            return NewNames::default();
+        }
+        let contested = self.contested(moved);
+        let mut renames = Renames::default();
+        self.order(all).iter().for_each(|id| renames.add(&self.nodes[id], &contested));
+        let names: IndexSet<&str> = renames.all.iter().map(|l| l.name).collect();
+        let now = |known: &Marks| {
+            let is = names.iter().map(|n| (n.to_string(), renames.now(n, known, ns).to_string()));
+            is.filter(|(was, is)| was != is && ns.contains_key(is)).collect()
+        };
+        let [mine, theirs] = [mine, theirs].map(|heads| renames.known_to(heads.iter()));
+        NewNames { mine: now(&mine), theirs: now(&theirs), since: now(&mine.both(&theirs)) }
     }
 
     /// What a set says of who may look inside what, given which of its changes last moved each
@@ -884,6 +905,7 @@ fn nothing(branch: &BranchPtr) -> EditResult {
         ops: vec![],
         unchanged: vec![],
         both: vec![],
+        renamed: NewNames::default(),
         held: vec![],
         todos: vec![],
         holes: vec![],
@@ -1600,12 +1622,24 @@ impl Codebase {
 
     /// The docs of a merge, whose code is where it goes.
     async fn bring_docs(&mut self, mut r: EditResult, [from, into]: [&str; 2], docs: Option<&DocsOffer>) -> CbResult<(EditResult, [String; 2])> {
+        if let Some(d) = docs.filter(|_| r.noop) {
+            r.renamed = self.names_since([from, into], d).await?;
+        }
         let maps = self.merge_docs(docs, into, &mut r).await?;
         if let Some(d) = docs {
             // All is merged already: without the note, the next merge looks at more docs.
             self.note_merged(from, into, &d.map).await.ok();
         }
         Ok((r, maps))
+    }
+
+    /// [`Graph::new_names`] for a branch that has all changes of another one.
+    pub(crate) async fn new_names(&mut self, dst: &BranchPtr, src: &BranchPtr) -> CbResult<NewNames> {
+        let (mine, theirs) = (self.branch_heads(dst).await?, self.branch_heads(src).await?);
+        let g = self.explore(&mine).await?;
+        let all = g.closure(&mine);
+        let (moved, ns) = (self.analyze(&g, &all).await?, self.get_ns(&dst.ns).await?);
+        Ok(g.new_names((&all, &moved, &ns), &mine, &theirs))
     }
 
     /// The changes a branch pointer moving from `old` to `new` would add, as stored (a branch
@@ -1674,14 +1708,15 @@ impl Codebase {
         let joined = self.join((dst, &set, &before), incoming, "").await;
         // Derived callers stay in the cache, for showing them; nothing is written.
         self.unsent.clear();
-        let Some(Joined { g, new, moved, ns, todos, both, .. }) = joined? else {
-            let (changes, both, held, todos) = Default::default();
-            return Ok(Preview { base: dst.ns.clone(), head: dst.head.clone(), changes, both, held, todos, ns: before.clone(), before });
+        let Some(Joined { g, new, all, moved, ns, todos, both, .. }) = joined? else {
+            let (changes, both, renamed, held, todos) = Default::default();
+            return Ok(Preview { base: dst.ns.clone(), head: dst.head.clone(), changes, both, renamed, held, todos, ns: before.clone(), before });
         };
+        let renamed = g.new_names((&all, &moved, &ns), &set.heads, incoming);
         let brought = |h: &Held| h.candidates.iter().any(|c| new.contains(&c.change));
         let held = moved.held.into_iter().filter(brought).collect();
         let changes = new.iter().map(|id| g.nodes[id].clone()).collect();
-        Ok(Preview { base: dst.ns.clone(), head: dst.head.clone(), changes, both, held, todos, ns, before })
+        Ok(Preview { base: dst.ns.clone(), head: dst.head.clone(), changes, both, renamed, held, todos, ns, before })
     }
 
     /// A branch with the changes that `incoming` reaches. Where one of them and another change of
@@ -1768,9 +1803,10 @@ impl Codebase {
         let mut ops = ns_ops(&before, &ns, &written, |n| before.written().get(n) != ns.written().get(n));
         ops.extend(self.list_ops(&before, &ns).await?);
         let cs: Vec<&Change> = new.iter().map(|id| &g.nodes[id]).collect();
+        let renamed = g.new_names((&all, &moved, &ns), &set.heads, incoming);
         let info = SetInfo { added: new.iter().chain(&made).cloned().collect(), ..self.info_of(&g, &all, moved) };
         let r = self.move_branch(into, dst, etag, ns, ops, todos, author, intent_of(&cs), info).await?;
-        Ok(r.map(|r| EditResult { both, ..r }))
+        Ok(r.map(|r| EditResult { both, renamed, ..r }))
     }
 
     /// The newest version of a branch with no changes but these, and the set it has.
@@ -1872,6 +1908,7 @@ impl Codebase {
             ops,
             unchanged: vec![],
             both: vec![],
+            renamed: NewNames::default(),
             held: vec![],
             todos,
             holes: vec![],

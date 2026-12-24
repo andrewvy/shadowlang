@@ -244,6 +244,47 @@ async fn docs_follow_a_name_that_the_branch_gave_to_something() {
 }
 
 #[tokio::test]
+async fn what_the_other_side_says_of_the_old_name_goes_to_the_new_one() {
+    let rename = async |cb: &mut Codebase, branch: &str| {
+        let renames = vec![("twice".to_string(), "double".to_string())];
+        cb.edit(branch, &EditRequest { renames, author: "agent:a".into(), intent: "rename".into(), ..Default::default() }).await.unwrap();
+    };
+    // With a change to the code or without, whichever branch has the new name.
+    for code in ["n * 2", "n * 2 + 0"] {
+        for renames in ["main", "feature"] {
+            let mut cb = fresh().await;
+            edit(&mut cb, SRC).await;
+            cb.fork("main", "feature").await.unwrap();
+            let says = if renames == "main" { "feature" } else { "main" };
+            rename(&mut cb, renames).await;
+            on(&mut cb, renames, "/// Halves `n`.\npub fn half(n: Int): Int { n / 2 }").await;
+            on(&mut cb, says, &format!("/// Two times `n`.\npub fn twice(n: Int): Int {{ {code} }}")).await;
+            let r = merge(&mut cb, "feature", "main").await;
+            let told = if renames == "main" { vec!["double", "pub double"] } else { vec!["half", "pub half"] };
+            let at = format!("{code} {renames}: {:?}", r.docs);
+            assert!(told.iter().all(|t| r.docs.iter().any(|d| d == t)), "{at}");
+            assert_eq!(doc_text(&mut cb, "main", "double").await.as_deref(), Some("Two times `n`."), "{at}");
+            assert_eq!(doc_text(&mut cb, "main", "half").await.as_deref(), Some("Halves `n`."), "{at}");
+            assert_eq!(public(&mut cb, "main").await, ["double", "half"], "{at}");
+            assert!(!cb.doc_map("main").await.unwrap().names.contains_key("twice"));
+            // Another merge brings nothing.
+            assert_eq!(merge(&mut cb, "feature", "main").await.docs, [""; 0], "{at}");
+        }
+    }
+
+    // The old name is something else by now, which has words of its own.
+    let mut cb = fresh().await;
+    edit(&mut cb, SRC).await;
+    cb.fork("main", "feature").await.unwrap();
+    rename(&mut cb, "main").await;
+    edit(&mut cb, "/// Two of them.\nfn twice(t: Text): Text { t ++ t }").await;
+    on(&mut cb, "feature", "/// Two times `n`.\nfn twice(n: Int): Int { n * 2 + 0 }").await;
+    merge(&mut cb, "feature", "main").await;
+    assert_eq!(doc_text(&mut cb, "main", "double").await.as_deref(), Some("Two times `n`."));
+    assert_eq!(doc_text(&mut cb, "main", "twice").await.as_deref(), Some("Two of them."));
+}
+
+#[tokio::test]
 async fn docs_of_code_that_only_follows_another_change_still_fit() {
     let mut cb = fresh().await;
     edit(&mut cb, "fn one(): Int { 1 }\n\nfn two(): Int { one() + one() }").await;
