@@ -18,6 +18,7 @@ use shadow_deploy::env::{Environments, behind};
 use shadow_deploy::records::EnvRecord;
 use shadow_lang::core::{
     covers, eff_base, eff_head, granted_effects, is_builtin_type, library_table, signal_type, table_eff, tables, typedef_key, walk_expr, written_builtins,
+    written_name,
 };
 use shadow_lang::parser::parse_type;
 use shadow_lang::print::{Names, print_sig, print_type};
@@ -487,7 +488,7 @@ impl<'a> Navigator<'a> {
                 ExprKind::Builtin { name, .. }
                     if name.starts_with(&prefix) || shadow_lang::core::builtin(name).is_some_and(|b| matches!(&b.sig, Type::Fn { eff: es, .. } if has(es))) =>
                 {
-                    ops.insert(name.clone());
+                    ops.insert(written_name(name).to_string());
                 }
                 ExprKind::Op { eff: e, op } if is(e) => {
                     ops.insert(format!("{called}.{op}"));

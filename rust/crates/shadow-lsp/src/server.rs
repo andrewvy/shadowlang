@@ -15,7 +15,7 @@ use shadow_core::ast::{Def, Type};
 use shadow_core::error::ShadowError;
 use shadow_core::short_hash;
 use shadow_core::text::counted;
-use shadow_lang::core::{builtin, effect_info, granted_effects, unversioned};
+use shadow_lang::core::{effect_info, granted_effects, written_builtin};
 use shadow_lang::print::print_type;
 use shadow_tools::collate::locale_cmp;
 use shadow_tools::folder::branch_now;
@@ -773,18 +773,13 @@ impl Server {
         let r = range(site.line as i64 - 1, site.col as i64 - 1, site.len as i64);
         let markdown = |md: Vec<String>| json!({ "contents": { "kind": "markdown", "value": md.join("\n") }, "range": r });
         if site.kind == SiteKind::Builtin {
-            let Some(b) = builtin(&site.name) else { return Err(Fail::Internal("Cannot read properties of undefined (reading 'sig')".into())) };
+            let Some(b) = written_builtin(&site.name) else { return Err(Fail::Internal("Cannot read properties of undefined (reading 'sig')".into())) };
             let eff = match &b.sig {
                 Type::Fn { eff, .. } => granted_effects(eff).into_iter().next(),
                 _ => None,
             };
             let names = self.ws.envs.cb.names(&c.ns);
-            let mut md = vec![
-                "```shadow".to_string(),
-                format!("{} : {}", unversioned(&site.name), print_type(&b.sig, &names, None, &[])),
-                "```".into(),
-                "builtin".into(),
-            ];
+            let mut md = vec!["```shadow".to_string(), format!("{} : {}", site.name, print_type(&b.sig, &names, None, &[])), "```".into(), "builtin".into()];
             if let Some(e) = eff {
                 let info = effect_info(&e);
                 let doc = info.map(|i| i.doc.clone()).unwrap_or_else(|| "undefined".into());

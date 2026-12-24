@@ -91,9 +91,9 @@ table packed: Table<Int, Packed>
 
 fn pack(order: Text): Unit / {Db, Random} { Table.put(packed, Random.int(1000000000), Packed { order: order }) }
 fn left(): Int / {Db} { match Table.get(stock, "tea") { Some(s) => s.left, None => 10 } }
-fn names(a: Secret<Text>, b: Option<Secret<Text>>): Text {
+fn names(a: Secret<Text>, b: Secret<Text>): Text {
   let of = fn(key: Secret<Text>) => match Signing.publicKey(key) { Ok(k) => Text.substring(k, 0, 40), Err(e) => e };
-  match b { Some(b) => of(a) ++ " " ++ of(b), None => "none" }
+  of(a) ++ " " ++ of(b)
 }
 
 fn sell(id: Text): Unit / {Db, Durable, Jobs, Random} {

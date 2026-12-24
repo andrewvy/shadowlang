@@ -29,7 +29,7 @@ fn invites.join(path: Path<invites.JoinPath>): Result<Response, HttpError> / {Db
     Table.put(invites.members, id, invites.Member { team: i.team });
     id
   }));
-  match Option.andThen(joined, fn(x) => x) {
+  match joined {
     Some(id) => Ok(Response.created("/members/${id}")),
     None => Err(HttpError.notFound("This invitation doesn't work any more")),
   }

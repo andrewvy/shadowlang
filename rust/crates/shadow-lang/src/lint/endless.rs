@@ -7,7 +7,7 @@
 //! the second doesn't, so nothing is said of those.
 
 use super::{Finding, binds, tick};
-use crate::core::{by_hash, children};
+use crate::core::{by_hash, children, written_name};
 use crate::print::Names;
 use crate::typecheck::{TypeEnv, list};
 use shadow_core::ast::{Expr, ExprKind, TermDef, Type};
@@ -232,7 +232,7 @@ fn told<E: TypeEnv + Names>(name: &str, start: &Code, call: &Call, through: &[(S
         ([], None) => "the same call again, so it never ends".to_string(),
         ([], Some(trait_)) => {
             let by = match &call.at.k {
-                ExprKind::Call { f, .. } if let ExprKind::Builtin { name, .. } = &f.k => name.clone(),
+                ExprKind::Call { f, .. } if let ExprKind::Builtin { name, .. } = &f.k => written_name(name).to_string(),
                 _ => format!("{}.{}", env.type_(trait_).unwrap_or_else(|| trait_.to_string()), start.method.as_deref().unwrap_or_default()),
             };
             format!("{} calls {it} again, so it never ends", tick(&by))

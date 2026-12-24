@@ -92,8 +92,7 @@ fn booking.free(shop: booking.Shop, s: booking.Service, day: std.Date): List<std
 /// Keeps a time for someone, or says no when it isn't free any more. Two people who ask at the
 /// same moment can't both get it.
 fn booking.hold(id: Text, b: booking.Booking, now: std.Instant): Bool / {Db<booking.bookings>} {
-  let held = Table.atomic(fn() => if List.isEmpty(booking.within(b.start, b.end, now)) { Table.insert(booking.bookings, id, b) } else { false });
-  Option.withDefault(held, false)
+  Table.atomic(fn() => if List.isEmpty(booking.within(b.start, b.end, now)) { Table.insert(booking.bookings, id, b) } else { false })
 }
 
 /// Makes a booking final and queues its mails: one now, and a reminder the day before.
@@ -108,7 +107,7 @@ fn booking.settle(id: Text, b: booking.Booking, payment: Option<Text>, now: std.
 /// the time went to someone else because the payment came late, the money goes back.
 fn booking.paid(s: stripe.Session): Unit / {Db, Jobs, Config, Clock, Random, Secrets, Net<resend.Api>, Net<stripe.Api>} {
   let now = booking.now();
-  let _done = Table.atomic(fn() => match Table.get(booking.bookings, s.ref) {
+  Table.atomic(fn() => match Table.get(booking.bookings, s.ref) {
     None => (),
     Some(b) => match b.state {
       Booked => (),
@@ -124,21 +123,19 @@ fn booking.paid(s: stripe.Session): Unit / {Db, Jobs, Config, Clock, Random, Sec
         booking.settle(s.ref, b, s.payment, now)
       },
     },
-  });
-  ()
+  })
 }
 
 /// Cancels a booking, and gives the money back if it was paid.
 fn booking.cancel(id: Text): Unit / {Db, Jobs, Config, Clock, Random, Secrets, Net<resend.Api>, Net<stripe.Api>} {
-  let _done = Table.atomic(fn() => match Table.get(booking.bookings, id) {
+  Table.atomic(fn() => match Table.get(booking.bookings, id) {
     None => (),
     Some(b) => if b.state == Cancelled { () } else {
       Table.put(booking.bookings, id, booking.Booking { state: Cancelled, ..b });
       if b.payment == None { () } else { Jobs.enqueue(booking.payBack, id) };
       if b.state == Booked { Jobs.enqueue(booking.sorry, id) } else { () }
     },
-  });
-  ()
+  })
 }
 
 /// Asks Stripe about a checkout page, and writes down what it says.
@@ -316,7 +313,7 @@ fn booking.take(me: accounts.User, path: Path<booking.SlotPath>): Result<Respons
     let sent = stripe.with(Secrets.get("stripe"), fn() => booking.toPay(shop, id, b, now));
     Ok(stripe.go(sent?))
   } else {
-    let _done = Table.atomic(fn() => booking.settle(id, b, None, now));
+    Table.atomic(fn() => booking.settle(id, b, None, now));
     Ok(Response.redirectWith(303, "/bookings/${id}"))
   }
 }

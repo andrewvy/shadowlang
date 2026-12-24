@@ -203,8 +203,7 @@ impl Ctx<'_> {
     /// `Set` is a constructor, and where a type does it is std's.
     fn in_std(&self, name: &str, value: bool) -> Option<String> {
         let head = name.split('.').next().unwrap_or(name);
-        let taken = shadow_lang::core::builtin(name).is_some()
-            || shadow_lang::core::versioned_builtin(name).is_some()
+        let taken = written_builtin(name).is_some()
             || shadow_lang::core::builtin_typedef(name).is_some()
             || (value && shadow_lang::core::builtin_ctor(name).is_some())
             || self.own_type(head);

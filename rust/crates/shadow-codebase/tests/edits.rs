@@ -278,6 +278,7 @@ fn without_rust_builtins(v: Value) -> Value {
         "Table.ref",
         "TableRef",
         "TableRule",
+        "Table.atomic@1",
         "Table.attempt",
         "DbRow",
         "DbExpect",

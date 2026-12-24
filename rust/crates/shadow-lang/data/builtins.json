@@ -7235,6 +7235,34 @@
    }
   ],
   [
+   "Table.atomic@1",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "fn",
+       "params": [],
+       "ret": {
+        "t": "gen",
+        "n": "a"
+       },
+       "eff": [
+        "$0"
+       ]
+      }
+     ],
+     "ret": {
+      "t": "gen",
+      "n": "a"
+     },
+     "eff": [
+      "$0"
+     ]
+    }
+   }
+  ],
+  [
    "Table.attempt",
    {
     "sig": {

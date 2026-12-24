@@ -331,7 +331,7 @@ fn internal.sortWith<a>(xs: List<a>, cmp: fn(a, a) -> Ordering): List<a> {
 /// is taken back.
 /// Keep f short. SQLite runs one transaction at a time, so everyone else waits for f to end.
 pub fn atomic<a, e>(f: fn() -> a / {e}): a / {Fail<Text>, e} {
-  match Table.atomic(f) {
+  match Table.tryAtomic(f) {
     Some(v) => v,
     None => Fail.fail("db.atomic gave up: others kept changing what it read (20 tries)"),
   }

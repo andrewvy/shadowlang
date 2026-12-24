@@ -208,7 +208,7 @@ fn update(n: Int): Option<Money> / {Db<notes>} {
   Table.put(notes, "a", Money { cents: n });
   Table.update(notes, "a", fn(m) => Option.map(m, fn(x) => Money { cents: 1 / x.cents }))
 }
-fn atomic(n: Int): Option<Int> / {Db<notes>} {
+fn atomic(n: Int): Int / {Db<notes>} {
   Table.atomic(fn() => {
     Table.put(notes, "a", Money { cents: n });
     1 / n

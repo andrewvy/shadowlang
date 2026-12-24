@@ -1845,20 +1845,17 @@ fn todos.addLimited(id: Text, title: Text): Response / {Db} {
   let added = Table.atomic(fn() => {
     if List.length(todos.open()) < 100 { Table.insert(todos, id, Todo { title: title, done: false }) } else { false }
   });
-  match added {
-    Some(ok) => if ok { Response.created("added " ++ id) } else { Response.conflict("no room for " ++ id) },
-    None => Response.error(503, "too many people are adding todos, try again"),
-  }
+  if added { Response.created("added " ++ id) } else { Response.conflict("no room for " ++ id) }
 }
 ```
 
-`Table.atomic(f)` runs `f` as if nothing else were running. `f` sees the rows as they were at one moment, plus its own changes, and those go in together when it ends. If `f` fails or answers `Err`, none of them do, so it can answer `Err("no room")` after it has written something. Any other answer keeps the changes, `None` too. Something that has to stay although the answer is no, such as a count of failed tries, is written after the transaction.
+`Table.atomic(f)` runs `f` as if nothing else were running, and gives what `f` gives. `f` sees the rows as they were at one moment, plus its own changes, and those go in together when it ends. If `f` fails or answers `Err`, none of them do, so it can answer `Err("no room")` after it has written something. Any other answer keeps the changes, `None` too. Something that has to stay although the answer is no, such as a count of failed tries, is written after the transaction.
 
-- **It may run more than once.** When another request changes what `f` read, `f` starts again on the rows as they are now. `Table.atomic` gives `Some` with its result, or `None` if that happened 20 times in a row.
+- **It may run more than once.** When another request changes what `f` read, `f` starts again on the rows as they are now. If that happens 20 times in a row, `Table.atomic` fails, and the request is answered with 503 and "try again". Where your code can do something better then, `Table.tryAtomic` gives `None` instead, and otherwise `Some` with the result.
 - **It only touches tables.** Nothing else can be taken back, so `Http.send`, `Db.put` or saving a file inside `f` is an error. Queue a job there instead (section 13): it is queued only if the transaction goes in.
 - **Keep it short.** With SQLite, everyone else who writes to the tables or runs a `Table.atomic` waits until `f` ends. With Postgres they carry on, but the more rows `f` reads, the likelier it has to run again.
 
-A `Table.atomic` inside another is part of it. If the inner one answers `Err`, or fails and the outer one catches that, only the inner one's changes are taken back. What a function writes that runs later, such as the body of `Response.stream`, is not part of the transaction. The `db` library has `db.atomic`, which gives the result itself and fails instead of giving `None`.
+A `Table.atomic` inside another is part of it. If the inner one answers `Err`, or fails and the outer one catches that, only the inner one's changes are taken back. What a function writes that runs later, such as the body of `Response.stream`, is not part of the transaction.
 
 ### Changing the row type
 

@@ -414,7 +414,7 @@ pub async fn doc_view(envs: &mut shadow_deploy::env::Environments, ns: &NsMap, m
     if let Some(p) = &page {
         v.page = Some(show_part_with(cb, ns, name, &p.part, &results));
     }
-    let has_items = ns.keys().any(|n| n.starts_with(&format!("{name}."))) || tables().builtins.iter().any(|(n, _)| n.starts_with(&format!("{name}.")));
+    let has_items = ns.keys().any(|n| n.starts_with(&format!("{name}."))) || written_builtins().any(|(n, _)| n.starts_with(&format!("{name}.")));
     if ns.contains_key(name) || (shadow_core::hash::has_hash_prefix(name) || name.starts_with('#')) && cb.lookup(ns, name).await.is_ok() {
         let (n, h) = cb.lookup(ns, name).await?;
         cb.preload([h.as_str()]).await?;

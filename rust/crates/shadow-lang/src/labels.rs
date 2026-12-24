@@ -29,7 +29,7 @@
 
 use crate::core::{
     FieldTypes, PUBLIC, PUBLIC_EFFECTS, builtin, builtin_typedef, by_hash, eff_base, eff_index, effect_info, flat_bounds, is_eff_param, is_local_eff,
-    order_before, parse_local_eff, seen_args, subst_params, typedef_name, walk_expr, walk_term_types, walk_type, written_typedef,
+    order_before, parse_local_eff, seen_args, subst_params, typedef_name, walk_expr, walk_term_types, walk_type, written_name, written_typedef,
 };
 use crate::kept;
 use crate::reach::{self, def_of, name_of};
@@ -230,7 +230,7 @@ enum Ended {
 /// What an `Err` decides there, and the argument that is the function.
 fn ended_by(name: &str) -> Option<(usize, Ended)> {
     match name {
-        "Table.atomic" | "Table.attempt" => Some((0, Ended::Transaction)),
+        "Table.atomic" | "Table.atomic@1" | "Table.attempt" => Some((0, Ended::Transaction)),
         _ => queues(name).map(|n| (n, Ended::Job)),
     }
 }
@@ -3293,7 +3293,7 @@ impl<'a> Walk<'a> {
     /// The error that a secret decides what code does.
     fn decides(&self, why: &Why<'a>) -> Box<ShadowError> {
         let name = |f: &Expr| match &f.k {
-            ExprKind::Builtin { name, .. } => tick(name),
+            ExprKind::Builtin { name, .. } => tick(written_name(name)),
             ExprKind::Op { eff, op } => tick(&format!("{}.{op}", self.type_name(eff))),
             ExprKind::Method { trait_, m, .. } => tick(&format!("{}.{m}", self.type_name(trait_))),
             _ => self.env.term_name(f).map_or_else(|| "this function".into(), |n| tick(&n)),

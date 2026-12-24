@@ -145,14 +145,15 @@ type Outcome = Fine | Err
 type State = Open | Closed
 type Hit = { n: Int }
 table hits: Table<Text, Hit>
-fn tx<a>(f: fn() -> a / {Db}): Option<a> / {Db} { Table.atomic(f) }
+fn tx<a>(f: fn() -> a / {Db}): Option<a> / {Db} { Table.tryAtomic(f) }
 ",
     )
     .await;
     let decided = "if Text.startsWith(k, \"a\") { YES } else { NO }";
     let writes = format!("fn() => {{ Table.put(hits, \"a\", Hit {{ n: 1 }}); {decided} }}");
     for source in [
-        format!("fn a(k: Text @Secret): Option<TYPE> @Secret / {{Db}} {{ Table.atomic({writes}) }}"),
+        format!("fn a(k: Text @Secret): TYPE @Secret / {{Db}} {{ Table.atomic({writes}) }}"),
+        format!("fn a(k: Text @Secret): Option<TYPE> @Secret / {{Db}} {{ Table.tryAtomic({writes}) }}"),
         format!("fn a(k: Text @Secret): Option<TYPE> @Secret / {{Db}} {{ tx({writes}) }}"),
         format!("fn job(k: Text @Secret): TYPE @Secret {{ {decided} }}\nfn a(k: Text @Secret): Unit / {{Jobs}} {{ Jobs.enqueue(job, k) }}"),
     ] {

@@ -9,6 +9,7 @@ origin Api = "https://api.example.com"
 signal approved: Bool
 
 fn home(_r: Request): Text { "home" }
+fn page(_r: Request): Html { Html.page("Notes", <p>Hi</p>) }
 fn note(r: Request): Text { "note " ++ Option.withDefault(Request.param(r, "id"), "") }
 fn nothingHere(_r: Request): Response { Response.notFound("nothing here") }
 fn signedIn(r: Request): Result<Text, HttpError> {
@@ -17,6 +18,9 @@ fn signedIn(r: Request): Result<Text, HttpError> {
 fn mine(token: Text, _r: Request): Text { "the notes of ${token}" }
 fn titleOf(t: Todo): Text { t.title }
 fn shout(t: Text): Text { Text.upper(t) }
+fn started(n: Int): Int { n }
+fn added(n: Int, more: Int): Int { n + more }
+fn shown(n: Int): Html<Int> { <button on:click={1}>{n}</button> }
 fn theme(color: Text): Asset<Css> / {Derive} { Css.of("a { color: ${color} }") }
 fn welcome(name: Text): Unit / {Log} { Log.info("welcome, ${name}") }
 
@@ -234,7 +238,8 @@ test example.Table.rows { Table.put(todos, "1", Todo { title: "Write", done: fal
 test example.Table.count { Table.put(todos, "1", Todo { title: "Write", done: false }); Table.count(todos) == 1 }
 test example.Table.swap { Table.swap(todos, "1", None, Some(Todo { title: "Write", done: false })) && !Table.swap(todos, "1", None, Some(Todo { title: "Write", done: false })) }
 test example.Table.update { Table.put(todos, "1", Todo { title: "Write", done: false }); Table.update(todos, "1", fn(t: Option<Todo>) => Option.map(t, fn(x: Todo) => Todo { done: true, ..x })) == Some(Todo { title: "Write", done: true }) }
-test example.Table.atomic { Table.atomic(fn() => { Table.put(todos, "1", Todo { title: "Write", done: false }); Table.count(todos) }) == Some(1) }
+test example.Table.tryAtomic { Table.tryAtomic(fn() => { Table.put(todos, "1", Todo { title: "Write", done: false }); Table.count(todos) }) == Some(1) }
+test example.Table.atomic { Table.atomic(fn() => { Table.put(todos, "1", Todo { title: "Write", done: false }); Table.count(todos) }) == 1 }
 test example.Table.attempt { Table.attempt(fn() => { Table.put(todos, "1", Todo { title: "Write", done: false }); Table.count(todos) }) == Ok(1) }
 test example.Field.get { Field.get(.title, Todo { title: "Write", done: false }) == "Write" }
 test example.Field.set { Field.set(.done, Todo { title: "Write", done: false }, true) == Todo { title: "Write", done: true } }
@@ -273,6 +278,11 @@ test example.Hash.of { Hash.matches(Hash.of(Json.from([1, 2])), Json.from([1, 2]
 test example.Hash.matches { !Hash.matches(Hash.of(Json.from([1, 2])), Json.from([2, 1])) }
 test example.Trust.verify { Trust.verify([], None) == Err("the trust log is empty") }
 test example.Log.info { Log.info("saved") == () }
+test example.Log.warn { Log.warn("no answer from the mail service, trying again") == () }
+test example.Log.error { Log.error("the mail service refuses our key") == () }
+test example.Log.infoWith { Log.infoWith("paid", Json.object(["order", "cents"], [Json.from(7), Json.from(1250)])) == () }
+test example.Log.warnWith { Log.warnWith("a slow answer", Json.object(["ms"], [Json.from(2100)])) == () }
+test example.Log.errorWith { Log.errorWith("not paid", Json.object(["order"], [Json.from(7)])) == () }
 test example.Http.send { match Http.send(Api, Request.withJson(Request.post("/v1/notes"), "milk")) { Ok(r) => Text.contains(Response.body(r), "/v1/notes"), Err(_) => false } }
 test example.Route.get { Response.body(Router.handle(Router.routes([Route.get("/", home)]), Request.get("/"))) == "home" }
 test example.Route.post { Response.body(Router.handle(Router.routes([Route.post("/", home)]), Request.post("/"))) == "home" }
@@ -290,10 +300,11 @@ test example.Router.all { Response.body(Router.handle(Router.all([Router.routes(
 test example.Router.handle { Response.body(Router.handle(Router.routes([Route.get("/", home)]), Request.get("/"))) == "home" }
 test example.Router.limit { Response.status(Router.handle(Router.limit(Router.routes([Route.post("/", Request.body)]), Limits { body: 4 }), Request.withBody(Request.post("/"), "12345"))) == 413 }
 test example.Router.cors { Response.header(Router.handle(Router.cors(Router.routes([Route.get("/", home)]), Cors { origins: ["https://board.example"], methods: ["GET"], headers: [], credentials: false, maxAge: 600 }), Request.withHeader(Request.get("/"), "origin", "https://board.example")), "access-control-allow-origin") == Some("https://board.example") }
+test example.Router.images { Text.contains(Option.withDefault(Response.header(Router.handle(Router.images(Router.routes([Route.get("/", page)]), ["https://images.example.com"]), Request.get("/")), "content-security-policy"), ""), "https://images.example.com") }
 test example.Layer.sameOrigin { Response.status(Router.handle(Router.layer(Router.routes([Route.post("/", home)]), Layer.sameOrigin(["https://app.example"])), Request.withHeader(Request.post("/"), "origin", "https://elsewhere.example"))) == 403 }
 test example.Layer.requireHeader { Response.status(Router.handle(Router.layer(Router.routes([Route.get("/", home)]), Layer.requireHeader("x-team", "red")), Request.get("/"))) == 403 }
 test example.Layer.rateLimit { Response.status(Router.handle(Router.layer(Router.routes([Route.get("/", home)]), Layer.rateLimit(Request.clientIp, 60, 10)), Request.get("/"))) == 200 }
-test example.Layer.rateLimitBy { Response.status(Router.handle(Router.layer(Router.routes([Route.get("/", home)]), Layer.rateLimitBy(fn(r: Request) => RateRule { key: Request.clientIp(r), perMinute: 60, burst: 10 }, fn(ms: Int) => HttpError.new(429, "try again in ${ms} ms"))), Request.get("/"))) == 200 }
+test example.Layer.rateLimitBy { Response.status(Router.handle(Router.layer(Router.routes([Route.get("/", home)]), Layer.rateLimitBy(fn(r: Request) => RateRule { key: Request.clientIp(r), perMinute: 60, burst: 10 }, fn(seconds: Int) => HttpError.new(429, "try again in ${seconds} s"))), Request.get("/"))) == 200 }
 test example.Layer.timeout { Response.status(Router.handle(Router.layer(Router.routes([Route.get("/", home)]), Layer.timeout(2000)), Request.get("/"))) == 200 }
 test example.Layer.requestId { Response.header(Router.handle(Router.layer(Router.routes([Route.get("/", home)]), Layer.requestId), Request.get("/")), "x-request-id") == Some("req-1") }
 test example.Layer.etag { Option.isSome(Response.header(Router.handle(Router.layer(Router.routes([Route.get("/", home)]), Layer.etag), Request.get("/")), "etag")) }
@@ -306,6 +317,7 @@ test example.Asset.width { Asset.width(Css.of("a { color: red }")) == None }
 test example.Asset.height { Asset.height(Css.of("a { color: red }")) == None }
 test example.Derived.of { Derive.get(Derived.of(shout, "hi")) == "HI" }
 test example.Derived.key { Derived.key(Derived.of(shout, "a")) != Derived.key(Derived.of(shout, "b")) }
+test example.Island.of { Html.render(Island.of(started, added, shown, 0)) != Html.render(shown(0)) }
 test example.Derive.get { Derive.get(Derived.of(shout, "hi")) == "HI" }
 test example.Derived.url { Text.startsWith(Derived.url(Derived.of(theme, "red")), "/") }
 test example.Asset.text { Asset.text(Css.of("a { color: red }")) == "a { color: red }" }

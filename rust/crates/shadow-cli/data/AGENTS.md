@@ -98,16 +98,15 @@ fn tasks.list(_u: User, at: Path<InList>, page: Query<Page>): List<Task> / {Db} 
 
 fn tasks.get(_u: User, at: Path<TaskAt>): Option<Task> / {Db} { Table.get(tasks, at.value.id) }       // None answers 404
 
-// Reads and writes that belong together go in one transaction. Err: nothing is written. None: it kept colliding with others.
+// Reads and writes that belong together go in one transaction. Err: nothing is written.
 fn tasks.edit(u: User, at: Path<TaskAt>, body: Body<EditTask>): Result<Task, HttpError> / {Db} {
-  let done = Table.atomic(fn() => {
+  Table.atomic(fn() => {
     let old = Option.okOr(Table.get(tasks, at.value.id), HttpError.notFound("no such task"))?;
     Result.ensure(old.by == u.name, HttpError.forbidden("not your task"))?;
     let new = Task { title: Patch.or(body.value.title, old.title), note: Patch.or(body.value.note, old.note), ..old };
     Table.put(tasks, new.id, new);
     Ok(new)
-  });
-  Option.withDefault(done, Err(HttpError.new(503, "busy, try again")))
+  })
 }
 
 // An uploaded file: a multipart form with the field `file`.

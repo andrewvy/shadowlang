@@ -33,9 +33,9 @@ fn welcome(name: Text): Unit / {Log} { Log.info("welcome, ${name}") }
 /// Each example, a check on one line, with the built-in it is of.
 pub fn of_builtins() -> Vec<(&'static str, String)> {
     let mut all = vec![];
-    for (name, _) in &shadow_lang::core::tables().builtins {
+    for (name, _) in shadow_lang::core::written_builtins() {
         for block in shadow_docs::code_blocks(shadow_lang::core::builtin_doc(name).unwrap_or("")).iter().filter(|b| b.is_shadow()) {
-            all.extend(block.code.lines().filter(|l| !l.trim().is_empty()).map(|l| (name.as_str(), l.to_string())));
+            all.extend(block.code.lines().filter(|l| !l.trim().is_empty()).map(|l| (name, l.to_string())));
         }
     }
     all
@@ -47,7 +47,7 @@ pub fn program() -> String {
     let mut seen = std::collections::HashMap::new();
     for (name, line) in of_builtins() {
         let word = |c: char| c.is_alphanumeric() || c == '.';
-        let name = name.split('@').next().filter(|n| n.chars().all(word)).unwrap_or("operator");
+        let name = Some(name).filter(|n| n.chars().all(word)).unwrap_or("operator");
         let n = seen.entry(name).and_modify(|n| *n += 1).or_insert(1);
         let more = if *n == 1 { String::new() } else { format!(".n{n}") };
         out.push_str(&format!("\ntest example.{name}{more} {{ {line} }}"));

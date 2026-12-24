@@ -25,7 +25,7 @@ fn get(k: Text): Int / {Db} { Option.withDefault(Option.map(Table.get(marks, k),
 fn count(): Int / {Db} { Table.count(marks) }
 
 // Two rows that change together.
-fn both(n: Int): Bool / {Db} { Option.isSome(Table.atomic(fn() => { set("a", n); set("b", n) })) }
+fn both(n: Int): Bool / {Db} { Option.isSome(Table.tryAtomic(fn() => { set("a", n); set("b", n) })) }
 fn pair(): List<Int> / {Db} { List.map(Table.getMany(marks, ["a", "b"]), fn(m) => Option.withDefault(Option.map(m, fn(x) => x.n), 0)) }
 
 // Writes n rows in one transaction, and takes them back unless `keep`.
@@ -34,7 +34,7 @@ fn fill(first: Int, n: Int, text: Text, keep: Bool): Bool / {Db} {
     List.fold(List.range(first, first + n), (), fn(acc, i) => Table.put(marks, Int.toText(i), Mark { n: i, text }));
     if keep { () } else { Fail.fail("not kept") }
   }));
-  r == Ok(Some(()))
+  r == Ok(())
 }
 "#;
 

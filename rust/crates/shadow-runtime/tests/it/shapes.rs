@@ -443,7 +443,7 @@ fn start(): Unit / {Db} { Table.put(notes, "a", note("x", 1)); Table.put(notes, 
 fn same(): List<Bool> / {Db} { [Table.get(notes, "a") == Some(note("x", 9)), Table.rows(notes) == [note("x", 0), note("y", 0)], note("y", 1) < note("x", 1)] }
 
 fn outside(): List<Bool> / {Db} { start(); same() }
-fn inTransaction(): Option<List<Bool>> / {Db} { start(); Table.atomic(same) }
+fn inTransaction(): List<Bool> / {Db} { start(); Table.atomic(same) }
 fn inUpdate(): Option<Note> / {Db} { start(); Table.update(notes, "a", fn(n) => if n == Some(note("x", 7)) { Some(note("equal", 2)) } else { None }) }
 fn underAHandler(): List<Bool> / {Db} { start(); handle same() with Db { read(t, plan) => resume(Db.read(t, plan)) } }
 // A handler that compares, itself.
@@ -457,7 +457,7 @@ fn inAHandler(): Int / {Db} {
         ),
         &[
             ("outside", "[true, true, true]"),
-            ("inTransaction", "Some([true, true, true])"),
+            ("inTransaction", "[true, true, true]"),
             ("inUpdate", r#"Some({ seen: 2, text: "equal" })"#),
             ("underAHandler", "[true, true, true]"),
             ("inAHandler", "1"),
@@ -482,7 +482,7 @@ fn writes(): List<Bool> / {Db} { Table.put(notes, "a", note("x", 1)); [write(0),
 fn updates(): List<Int> / {Db} {
   Table.put(notes, "a", note("x", 1));
   Table.update(notes, "a", fn(n) => Option.map(n, fn(n) => Note { ..n, seen: n.seen + 1 }));
-  [seen("a"), match Table.atomic(fn() => { Table.put(notes, "a", note("x", 9)); seen("a") }) { Some(n) => n, None => 0 }, seen("a")]
+  [seen("a"), Table.atomic(fn() => { Table.put(notes, "a", note("x", 9)); seen("a") }), seen("a")]
 }
 "#
         ),
@@ -666,7 +666,7 @@ fn start<a: Eq>(x: a): Text / {Workflows} { Workflows.start(wait, x) }
 fn tell<a: Eq>(s: Signal<a>, x: a): Bool / {Workflows} { Workflows.signal("wf", s, x) }
 
 fn job(): Unit / {Jobs} { queue([Some(key())]) }
-fn jobInTransaction(): Option<Unit> / {Jobs} { Table.atomic(fn() => queue(key())) }
+fn jobInTransaction(): Unit / {Jobs} { Table.atomic(fn() => queue(key())) }
 fn jobUnderAHandler(): Unit / {Db, Jobs} { handle queue(key()) with Db { write(cs) => resume(Db.write(cs)) } }
 fn workflow(): Text / {Workflows} { start(key()) }
 fn deepJob(): Unit / {Jobs} { queue(deep(1100, End)) }

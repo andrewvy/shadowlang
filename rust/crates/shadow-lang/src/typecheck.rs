@@ -13,7 +13,7 @@ use crate::core::{
     DerivedDict, FieldTypes, answers_json, answers_own, builtin, builtin_typedef, calls_origin, covers, eff_head, eff_param, eff_param_index, effect_info,
     effect_of_op, effect_params, erase_effect_args, flat_bounds, gives_itself, is_eff_param, is_local_eff, is_pair, later_args, left_out_of, local_eff,
     map_children, map_type, order_before, parse_local_eff, plain_dict, plain_encode, respond_dict, same_type, signal_type, subst_params, table_effects,
-    table_of, tables, walk_type, wrappable_ops,
+    table_of, tables, walk_type, wrappable_ops, written_name,
 };
 use crate::cover::{self, Misnamed};
 use crate::defaults;
@@ -2282,7 +2282,7 @@ impl<'e> Checker<'e> {
         if x.what == "the condition" && f == "Int" {
             notes.push("conditions must be `Bool`; compare explicitly, as in `n != 0`".into());
         }
-        if let Some(h) = self.by_its_place(found, expected, x) {
+        if let Some(h) = self.in_an_option(found, expected, x.node.as_deref()).or_else(|| self.by_its_place(found, expected, x)) {
             return (vec![h], notes);
         }
         if e == "Text" && f == "Int" {
@@ -2575,7 +2575,7 @@ impl<'e> Checker<'e> {
 
     fn callee_name(&self, f: &Expr) -> String {
         match &f.k {
-            ExprKind::Builtin { name, .. } => name.clone(),
+            ExprKind::Builtin { name, .. } => written_name(name).to_string(),
             _ => self.env.term_name(f).unwrap_or_else(|| UNNAMED.into()),
         }
     }
@@ -2778,7 +2778,9 @@ impl<'e> Checker<'e> {
                         Err(self.fail(
                             "S0312",
                             format!("`?` works on `Result` and `Option` values, not {}", tick(&shown)),
-                            DiagParts { span: span.as_deref().map(span_of_node), ..Default::default() }.label(format!("this is {}", tick(&shown))),
+                            DiagParts { span: span.as_deref().map(span_of_node), ..Default::default() }
+                                .label(format!("this is {}", tick(&shown)))
+                                .help(self.nothing_to_take_out(e, inner, &t).into_iter().collect()),
                             &[],
                         ))
                     }
@@ -2811,7 +2813,7 @@ impl<'e> Checker<'e> {
                 let mut first: Option<Arc<NodeSpan>> = None;
                 for c in cases {
                     let mut binds = Vec::new();
-                    self.bind_pat(&c.pat, &st, &mut binds)?;
+                    self.bind_pat(&c.pat, &st, &mut binds).map_err(|why| self.no_option_to_match(scrut, &st, &c.pat, why))?;
                     let mut l = locals.to_vec();
                     l.extend(binds);
                     let bt = self.infer(&c.body, &l, effs)?;

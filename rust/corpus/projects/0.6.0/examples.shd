@@ -234,7 +234,8 @@ test example.Table.rows { Table.put(todos, "1", Todo { title: "Write", done: fal
 test example.Table.count { Table.put(todos, "1", Todo { title: "Write", done: false }); Table.count(todos) == 1 }
 test example.Table.swap { Table.swap(todos, "1", None, Some(Todo { title: "Write", done: false })) && !Table.swap(todos, "1", None, Some(Todo { title: "Write", done: false })) }
 test example.Table.update { Table.put(todos, "1", Todo { title: "Write", done: false }); Table.update(todos, "1", fn(t: Option<Todo>) => Option.map(t, fn(x: Todo) => Todo { done: true, ..x })) == Some(Todo { title: "Write", done: true }) }
-test example.Table.atomic { Table.atomic(fn() => { Table.put(todos, "1", Todo { title: "Write", done: false }); Table.count(todos) }) == Some(1) }
+// 0.6.0 called this one `Table.atomic`, and the store still does.
+test example.Table.atomic { Table.tryAtomic(fn() => { Table.put(todos, "1", Todo { title: "Write", done: false }); Table.count(todos) }) == Some(1) }
 test example.Table.attempt { Table.attempt(fn() => { Table.put(todos, "1", Todo { title: "Write", done: false }); Table.count(todos) }) == Ok(1) }
 test example.Field.get { Field.get(.title, Todo { title: "Write", done: false }) == "Write" }
 test example.Field.set { Field.set(.done, Todo { title: "Write", done: false }, true) == Todo { title: "Write", done: true } }

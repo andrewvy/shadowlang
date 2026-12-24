@@ -7,10 +7,7 @@ fn todos.addLimited(id: Text, title: Text): Response / {Db} {
   let added = Table.atomic(fn() => {
     if List.length(todos.open()) < 100 { Table.insert(todos, id, Todo { title: title, done: false }) } else { false }
   });
-  match added {
-    Some(ok) => if ok { Response.created("added " ++ id) } else { Response.conflict("no room for " ++ id) },
-    None => Response.error(503, "too many people are adding todos, try again"),
-  }
+  if added { Response.created("added " ++ id) } else { Response.conflict("no room for " ++ id) }
 }
 
 test onlyAHundredTodosFit {

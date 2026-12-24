@@ -636,7 +636,7 @@ impl Codebase {
         if b.effects.iter().any(|(n, _)| n == name) {
             return Some(LinkTo::Effect { name: name.into() });
         }
-        if b.builtins.iter().any(|(n, _)| n == name) {
+        if shadow_lang::core::written_builtin(name).is_some() {
             return Some(LinkTo::Builtin { name: name.into() });
         }
         if b.builtin_types.iter().any(|n| n == name) || b.typedefs.iter().any(|(n, _)| n == name) {
@@ -838,7 +838,7 @@ impl Codebase {
             let Some(to) = self.resolve_link(ns, owner, &w.name) else {
                 let mut known: Vec<String> = ns.keys().cloned().collect();
                 let b = shadow_lang::core::tables();
-                known.extend(b.builtins.iter().map(|(n, _)| n.clone()));
+                known.extend(shadow_lang::core::written_builtins().map(|(n, _)| n.to_string()));
                 known.extend(b.effects.iter().map(|(n, _)| n.clone()));
                 known.extend(b.builtin_types.iter().cloned());
                 let close = shadow_lang::resolve::suggest(&w.name, &known);

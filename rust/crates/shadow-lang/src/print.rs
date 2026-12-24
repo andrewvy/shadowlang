@@ -6,7 +6,7 @@ mod lines;
 
 use crate::core::{
     children, copied_from, eff_param_index, is_eff_param, is_local_eff, map_children, msg_only_param, parse_local_eff, pat_binds, spread_from, typedef_name,
-    unversioned, walk_expr, walk_type, written_scalar,
+    walk_expr, walk_type, written_name, written_scalar,
 };
 use crate::lexer::{MARKUP_VOID, early_word};
 use crate::parser::{bin_prec, markup_blocked, markup_blocked_attr};
@@ -1052,7 +1052,7 @@ impl<'a> Printer<'a> {
             ExprKind::Ref { h, .. } => vec![self.ref_name(h)],
             ExprKind::CRef { i, .. } => vec![self.ref_name(&format!("{}.{i}", self.comp))],
             ExprKind::BRef { name, .. } => vec![self.names.written(name), name.clone()],
-            ExprKind::Builtin { name, .. } => vec![unversioned(name).to_string(), format!("builtin.{}", unversioned(name))],
+            ExprKind::Builtin { name, .. } => vec![written_name(name).to_string(), format!("builtin.{}", written_name(name))],
             ExprKind::Ctor { type_, ctor, .. } => vec![ctor.clone(), member(type_, ctor), format!("builtin.{ctor}")],
             ExprKind::Method { trait_, m, .. } => vec![member(trait_, m), format!("builtin.{trait_}.{m}")],
             ExprKind::Op { eff, op } => vec![member(eff, op), format!("builtin.{eff}.{op}")],
