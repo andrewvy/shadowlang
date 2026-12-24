@@ -1090,7 +1090,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                             let (source, lints, assets) = (Some(one.text.clone()), Some(lints), one.assets.clone());
                             let req = EditRequest { source, author, intent: intent.into(), base, lints, assets, ..Default::default() };
                             let edit = ws.envs.cb.edit(&branch, &req).await.map_err(with_source(&one.text, &one.file))?;
-                            saved::Outcome { edit, left: vec![], back: None, replaced: vec![], gone: vec![], away: vec![] }
+                            saved::Outcome { edit, left: vec![], joined: vec![], back: None, replaced: vec![], gone: vec![], away: vec![] }
                         }
                         files => {
                             let replace = saving::replace(a, files)?;

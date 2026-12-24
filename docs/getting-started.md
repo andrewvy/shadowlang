@@ -2544,7 +2544,9 @@ Your file has more in it than your change: also what somebody else, or an agent,
 
 `shadow pull app.shd` writes the newer `greet` and its test into your file. `shadow pull` alone does so in all files of the project, and brings what is new on `main` too: a function goes into the file that has the ones named like it, a test below what it tests, and a large new part gets a file of its own. What you took out of your files stays out, unless you ask for it with `--all`.
 
-To go back to the ones in your file on purpose, name them: `shadow save app.shd --replace=greet,greet.works`. If you both changed `greet`, nothing is saved, and the error shows what `main` has:
+To go back to the ones in your file on purpose, name them: `shadow save app.shd --replace=greet,greet.works`.
+
+If you both changed `greet`, `main` gets both changes, as in a merge, and `save` says so. Your file has only yours until you pull. Where both changed the same spot, or the two changes don't check together, nothing is saved, and the error shows what `main` has:
 
 ```
 error[S0501]: `greet` was changed here and on main
@@ -2565,7 +2567,7 @@ help: put both changes into app.shd, then `shadow save app.shd --replace`
 
 A file that was never saved in your folder, such as one that somebody sent you, is compared with what `main` had before. If it has a definition as that was before, it may be an old copy, so nothing is saved either. `shadow pull` brings it up to date. If you went back on purpose, `--replace` saves it as it is.
 
-An agent that reads the code at some version and sends its edit later says so with `--base <version>`, by the version's name or its digits. What others changed since is then kept or refused in the same way.
+An agent that reads the code at some version and sends its edit later says so with `--base <version>`, by the version's name or its digits. What others changed since is then kept, put together with the edit, or refused in the same way.
 
 Nobody's work is silently overwritten, and lines that only stand next to each other never conflict.
 

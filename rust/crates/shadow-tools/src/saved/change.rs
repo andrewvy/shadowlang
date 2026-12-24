@@ -156,6 +156,13 @@ pub fn newer(look: &Look, branch: &str, changes: &[Change], stays: bool) -> Vec<
     told(look, changes, words, "so are")
 }
 
+/// What both changed, and the branch has with both changes.
+pub fn joined(look: &Look, branch: &str, changes: &[Change]) -> Vec<String> {
+    let words =
+        |names: &str, one: bool, _: &Change| format!("{names} {} changed on {branch} too, which has both changes now", if one { "was" } else { "were" });
+    told(look, changes, words, "so were")
+}
+
 /// The command that saves these files, or all of a project without any.
 pub(super) fn saves(look: &Look, files: &[&str], branch: &str) -> String {
     let files: String = files.iter().map(|f| format!(" {f}")).collect();

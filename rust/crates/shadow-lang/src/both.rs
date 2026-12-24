@@ -107,10 +107,14 @@ impl<'a> Writer<'a> {
         let from = if self.next == Some((side, toks.start)) {
             of.at[toks.start - 1].end
         } else {
+            let start = of.at[toks.start].start;
             if !inside && !matches!(of.toks[toks.start].t, T::MText | T::MEnd | T::MClose) {
-                self.code.push(' ');
+                // On a line of its own where it was on one.
+                let above = &of.text[..start];
+                let space = &above[above.trim_end().len()..];
+                self.code.push_str(if space.is_empty() { " " } else { space });
             }
-            of.at[toks.start].start
+            start
         };
         self.code.push_str(&of.text[from..of.at[toks.end - 1].end]);
         self.next = Some((side, toks.end));

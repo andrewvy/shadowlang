@@ -32,6 +32,10 @@ pub(super) struct Saved {
     /// The definitions that it has from an older version than `at`.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub(super) behind: IndexMap<String, At>,
+    /// What it said for the ones of these that were saved with what the branch had newer in them:
+    /// the branch has both changes, and the file only its own.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub(super) own: IndexMap<String, String>,
     /// The ones that it had once and the branch still has, with the version it had them from.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub(super) gone: IndexMap<String, At>,
