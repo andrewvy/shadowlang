@@ -246,7 +246,8 @@ pub async fn set_env_rule(ws: &mut Workspace, env: &str, a: &Args, json: bool, l
         let serves = r.adopt.map(|a| format!("It serves {}.", term::aside().version(&a.ns)));
         let as_it_is: Vec<String> = serves.into_iter().chain(approved_with(&mut ws.envs.cb, &trust, &entry).await?).collect();
         if !as_it_is.is_empty() {
-            eprintln!("Signing this also approves {} as it is now:\n  {}", line(env), as_it_is.join("\n  "));
+            eprintln!("Signing this also approves {} as it is now:", line(env));
+            as_it_is.iter().for_each(|l| eprintln!("{}", term::aside().below(l)));
         }
     }
     let r = signed(ws, &trust, entry, None, &signers).await?;
@@ -408,12 +409,9 @@ pub async fn sign(ws: &mut Workspace, a: &Args, id: &str, json: bool) -> R<u8> {
     let trust = log(ws).await?;
     let se = pending_trust(ws.store.as_ref(), id).await?;
     let entry = renew::as_of_now(ws.store.as_ref(), &se.entry).await?;
-    let what = approve::what_it_does(ws, &trust, &entry).await?.join("\n");
-    if json {
-        eprintln!("{what}\n")
-    } else {
-        println!("{what}\n")
-    }
+    let mut what = approve::what_it_does(ws, &trust, &entry).await?;
+    what.iter_mut().skip(1).for_each(|l| *l = term::aside().below(l));
+    eprintln!("{}\n", what.join("\n"));
     let signers = approvers(ws, a, a.flag("key")).await?;
     let r = signed(ws, &trust, entry, None, &signers).await?;
     landed(ws, a, json, r).await
