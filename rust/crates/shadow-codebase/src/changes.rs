@@ -351,12 +351,13 @@ pub struct SetInfo {
 /// What a merge would do (`Codebase::preview`).
 #[derive(Debug, Clone)]
 pub struct Preview {
-    /// The target's namespace hash now.
+    /// The target's namespace hash now, and its newest patch.
     pub base: String,
+    pub head: Option<String>,
     /// The changes the merge would add, in the order they would apply.
     pub changes: Vec<Change>,
     /// Names that one of `changes` and another change moved to different things, and that hold what
-    /// both did after the merge ([`both`]).
+    /// both did after the merge ([`both`]). So the merge writes these itself.
     pub both: Vec<Held>,
     /// Names held as conflicts after the merge that one of `changes` takes part in.
     pub held: Vec<Held>,
@@ -1554,18 +1555,23 @@ impl Codebase {
 
     /// Add the changes `heads` reach (and what they depend on) to branch `into`, and the docs that
     /// came with them: a merge of exactly what a request offered, whatever its branch `from` holds
-    /// now. The branch's doc maps before and after come along.
+    /// now. The branch's doc maps before and after come along. None if `into` has moved on since
+    /// `seen`: then it could do something else than that.
     pub async fn merge_offered(
         &mut self,
         [from, into]: [&str; 2],
         heads: &[String],
         docs: Option<&DocsOffer>,
-        author: &str,
-        intent: &str,
-    ) -> CbResult<(EditResult, [String; 2])> {
+        (author, intent): (&str, &str),
+        seen: &Preview,
+    ) -> CbResult<Option<(EditResult, [String; 2])>> {
+        let Some((dst, etag)) = self.get_branch(into).await? else { return Err(err("missing", format!("no branch named '{into}'"))) };
+        if dst.head != seen.head {
+            return Ok(None);
+        }
         let intent = intent.to_string();
-        let r = self.bring(into, heads, author, &move |_: &[&Change]| intent.clone()).await?;
-        self.bring_docs(r, [from, into], docs).await
+        let Some(r) = self.bring_onto((into, &dst, &etag), heads, author, &move |_: &[&Change]| intent.clone()).await? else { return Ok(None) };
+        self.bring_docs(r, [from, into], docs).await.map(Some)
     }
 
     /// The docs of a merge, whose code is where it goes.
@@ -1645,12 +1651,13 @@ impl Codebase {
         // Derived callers stay in the cache, for showing them; nothing is written.
         self.unsent.clear();
         let Some(Joined { g, new, moved, ns, todos, both, .. }) = joined? else {
-            return Ok(Preview { base: dst.ns.clone(), changes: vec![], both: vec![], held: vec![], todos: vec![], ns: before.clone(), before });
+            let (changes, both, held, todos) = Default::default();
+            return Ok(Preview { base: dst.ns.clone(), head: dst.head.clone(), changes, both, held, todos, ns: before.clone(), before });
         };
         let brought = |h: &Held| h.candidates.iter().any(|c| new.contains(&c.change));
         let held = moved.held.into_iter().filter(brought).collect();
         let changes = new.iter().map(|id| g.nodes[id].clone()).collect();
-        Ok(Preview { base: dst.ns.clone(), changes, both, held, todos, ns, before })
+        Ok(Preview { base: dst.ns.clone(), head: dst.head.clone(), changes, both, held, todos, ns, before })
     }
 
     /// A branch with the changes that `incoming` reaches. Where one of them and another change of
@@ -1714,20 +1721,32 @@ impl Codebase {
     async fn bring(&mut self, into: &str, incoming: &[String], author: &str, intent_of: &(dyn Fn(&[&Change]) -> String + Send + Sync)) -> CbResult<EditResult> {
         for _ in 0..8 {
             let Some((dst, etag)) = self.get_branch(into).await? else { return Err(err("missing", format!("no branch named '{into}'"))) };
-            let set = self.branch_set(&dst).await?;
-            let before = self.get_ns(&dst.ns).await?;
-            let joined = self.join((&dst, &set, &before), incoming, author).await.inspect_err(|_| self.unsent.clear())?;
-            let Some(Joined { g, new, made, all, moved, ns, todos, both }) = joined else { return Ok(nothing(&dst)) };
-            let written: HashSet<String> = new.iter().flat_map(|id| g.nodes[id].names()).collect();
-            let mut ops = ns_ops(&before, &ns, &written, |n| before.written().get(n) != ns.written().get(n));
-            ops.extend(self.list_ops(&before, &ns).await?);
-            let cs: Vec<&Change> = new.iter().map(|id| &g.nodes[id]).collect();
-            let info = SetInfo { added: new.iter().chain(&made).cloned().collect(), ..self.info_of(&g, &all, moved) };
-            if let Some(r) = self.move_branch(into, &dst, &etag, ns, ops, todos, author, intent_of(&cs), info).await? {
-                return Ok(EditResult { both, ..r });
+            if let Some(r) = self.bring_onto((into, &dst, &etag), incoming, author, intent_of).await? {
+                return Ok(r);
             }
         }
         Err(err("contention", format!("branch '{into}' is too contended; try again")))
+    }
+
+    /// Add them to this version of the branch. None if it isn't the branch's newest any more.
+    async fn bring_onto(
+        &mut self,
+        (into, dst, etag): (&str, &BranchPtr, &str),
+        incoming: &[String],
+        author: &str,
+        intent_of: &(dyn Fn(&[&Change]) -> String + Send + Sync),
+    ) -> CbResult<Option<EditResult>> {
+        let set = self.branch_set(dst).await?;
+        let before = self.get_ns(&dst.ns).await?;
+        let joined = self.join((dst, &set, &before), incoming, author).await.inspect_err(|_| self.unsent.clear())?;
+        let Some(Joined { g, new, made, all, moved, ns, todos, both }) = joined else { return Ok(Some(nothing(dst))) };
+        let written: HashSet<String> = new.iter().flat_map(|id| g.nodes[id].names()).collect();
+        let mut ops = ns_ops(&before, &ns, &written, |n| before.written().get(n) != ns.written().get(n));
+        ops.extend(self.list_ops(&before, &ns).await?);
+        let cs: Vec<&Change> = new.iter().map(|id| &g.nodes[id]).collect();
+        let info = SetInfo { added: new.iter().chain(&made).cloned().collect(), ..self.info_of(&g, &all, moved) };
+        let r = self.move_branch(into, dst, etag, ns, ops, todos, author, intent_of(&cs), info).await?;
+        Ok(r.map(|r| EditResult { both, ..r }))
     }
 
     /// The newest version of a branch with no changes but these, and the set it has.

@@ -103,11 +103,7 @@ pub async fn format_edit(cb: &mut Codebase, look: &Look, branch: &str, what: &st
         _ => look.done(&format!("{branch} is now {}{meanwhile}", look.bold_version(&r.result))),
     }];
     lines.extend(brought(cb, look, &r.ops, &r.docs, &r.doc_map).await?);
-    if !r.both.is_empty() {
-        let names: Vec<String> = r.both.iter().map(|h| h.name.clone()).collect();
-        let kept = if r.both.iter().all(|h| h.candidates.len() == 2) { "both" } else { "all" };
-        lines.push(format!("  {}", look.done(&format!("kept {kept} changes to {}", these(look, &names, 28)))));
-    }
+    lines.extend(kept(look, &r.both));
     for t in &r.todos {
         let why = t.error.strip_prefix(&format!("{}: ", t.name)).unwrap_or(&t.error);
         lines.push(todo(format!("{} still uses the old version: {why}", t.name)));
@@ -116,6 +112,13 @@ pub async fn format_edit(cb: &mut Codebase, look: &Look, branch: &str, what: &st
         lines.push(format!("  {} hole ?{} in {} has type {}", look.yellow("?"), h.name, h.def, h.ty));
     }
     Ok(lines.join("\n"))
+}
+
+/// Which definitions have what both sides did after a merge.
+pub fn kept(look: &Look, both: &[Held]) -> Option<String> {
+    let names: Vec<String> = both.iter().map(|h| h.name.clone()).collect();
+    let changes = if both.iter().all(|h| h.candidates.len() == 2) { "both changes" } else { "all changes" };
+    (!names.is_empty()).then(|| format!("  {}", look.done(&format!("kept {changes} to {}", these(look, &names, 28)))))
 }
 
 /// What came to a branch, a line for each sign: names, what uses them and only follows, and what

@@ -301,6 +301,18 @@ Next: shadow request merge
     ok(w, &["request", "revise"]);
     ok(w, &["request", "merge"]);
     assert_eq!(ok(w, &["run", "ago", "99", "--on", "main"]), "a day ago\n");
+
+    // Merging the request does it as well.
+    ok(w, &["switch", "main"]);
+    ok(w, &["pull"]);
+    let app = read(w, "app.shd");
+    offer(w, "older", &app.replace("a day ago", "long ago"), "Say long ago");
+    ok(w, &["switch", "main"]);
+    write(w, "app.shd", &app.replace(" min ago", " min"));
+    ok(w, &["save", "--intent", "Only the minutes"]);
+    let said = ok(w, &["request", "merge", "older"]);
+    assert!(said.starts_with("✓ Merged #2  Say long ago\n  main is now ") && said.contains("\n  ~ ago\n  ✓ kept both changes to ago\n"), "{said}");
+    assert_eq!([ok(w, &["run", "ago", "5"]), ok(w, &["run", "ago", "99"])], ["5 min\n", "long ago\n"]);
 }
 
 /// The other way round the change that came first stays the branch's own until it is settled, and

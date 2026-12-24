@@ -1,12 +1,11 @@
 //! What a file says for each of its definitions.
 
 use super::File;
-use crate::workbench::fingerprint;
 use indexmap::IndexMap;
 use serde_json::json;
 use shadow_core::error::{Pos, Span};
 use shadow_core::hash::sha256_hex;
-use shadow_lang::lexer::{T, lex};
+use shadow_lang::lexer::{T, fingerprint, lex};
 use shadow_lang::surface::{Decl, DocTarget, Import, ParsedFile, SourceDoc};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;

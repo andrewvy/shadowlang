@@ -594,7 +594,7 @@ pub fn root(humans: &[&SoftwareSigner], branches: Value) -> Trust {
 }
 
 pub fn approve(s: &SoftwareSigner, v: &requests::View, ns: &str) -> Approval {
-    let payload = requests::approval_payload(&v.request, &v.changes);
+    let payload = requests::approval_payload(v);
     let sig = sign_payload(s, &payload, ns).unwrap().to_value();
     Approval { principal: s.principal().into(), payload, sig }
 }
@@ -739,7 +739,8 @@ async fn an_approval_is_for_the_changes_it_names() {
     // Approved with both in sight, it brings both. An approval for more than is left to bring is good as well.
     let both = approve(&ada, &v, NS_MERGE);
     requests::submit_approval(cb.store.as_ref(), &trust, &both).await.unwrap();
-    assert!(requests::names_all(&both.payload, &v.changes[..1]) && requests::names_all(&both.payload, &[]));
+    let covers = |changes| requests::covers(&both.payload, changes, &requests::Writes::new());
+    assert!(covers(&v.changes[..1]) && covers(&[]));
     let (r, _) = requests::merge(&mut cb, Some(&trust), 2, "agent:claude").await.unwrap();
     assert_eq!(r.merged.map(|m| (m.changes.len(), m.approved_by)), Some((2, vec!["human:ada".to_string()])));
 }
@@ -760,7 +761,7 @@ async fn who_changed_what_a_request_offers_is_not_its_only_approver() {
         requests::review_text(&v)
     );
     let given = [&ada, &bo, &cy].map(|who| approve(who, &v, NS_MERGE));
-    let state = |given: &[Approval]| requests::approval_state(Some(&trust), &v.request, &v.changes, given, shadow_deploy::util::now_ms()).unwrap();
+    let state = |given: &[Approval]| requests::approval_state(Some(&trust), &v.request, (&v.changes, &v.writes), given, shadow_deploy::util::now_ms()).unwrap();
     // Neither who opened it nor who revised it approves it alone. Both together are two people.
     for (one, name) in given.iter().zip(["human:ada", "human:bo"]) {
         let s = state(std::slice::from_ref(one));
