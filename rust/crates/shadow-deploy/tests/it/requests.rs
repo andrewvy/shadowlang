@@ -361,6 +361,7 @@ async fn a_request_without_a_title_says_what_its_only_change_does() {
     // A branch is offered once. What a person rejected isn't offered again as it was.
     let e = requests::open(&mut cb, &opening("b", "Once more"), "agent:claude", None).await.unwrap_err();
     assert_eq!(e.message(), "'b' is offered for main already, as request #1: offers all that it has");
+    assert_eq!(e.detail["request"], 1);
     requests::reject(cb.store.as_ref(), 1, say("human:ada", "Nine is enough")).await.unwrap();
     let e = requests::open(&mut cb, &opening("b", "Once more"), "agent:claude", None).await.unwrap_err();
     assert_eq!((e.code.as_str(), e.message()), ("rejected", "human:ada rejected request #1: Nine is enough".to_string()));
@@ -369,6 +370,8 @@ async fn a_request_without_a_title_says_what_its_only_change_does() {
     edit(&mut cb, "b", "fn g(): Int { 20 }", "Make g twenty", "agent:claude").await;
     let e = requests::open(&mut cb, &opening("b", ""), "agent:claude", None).await.unwrap_err();
     assert_eq!(e.message(), "a request needs a title that says what the 2 changes on 'b' are for:\n  Make g twenty\n  Make f ten");
+    let v = requests::compared_unopened(&mut cb, None, &opening("b", ""), "agent:claude", None).await.unwrap().0;
+    assert_eq!((v.request.n, v.request.title.as_str(), v.changes.len(), v.mergeable), (0, "", 2, true), "whoever opens it sees it before");
     assert_eq!(requests::list(cb.store.as_ref(), None).await.unwrap().len(), 1, "it wasn't opened");
     requests::open(&mut cb, &opening("b", "Larger numbers"), "agent:claude", None).await.unwrap();
 }

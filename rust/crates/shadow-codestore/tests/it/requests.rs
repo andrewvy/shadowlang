@@ -107,6 +107,46 @@ async fn a_request_is_opened_discussed_and_merged_through_the_store() {
     assert_eq!(s, 404);
 }
 
+/// Whoever is about to open a request reads what everybody else will then: not what lies between the
+/// two branches, but what the request brings.
+#[tokio::test]
+async fn a_request_can_be_read_before_it_is_opened() {
+    let w = world().await;
+    let ada = add_token(&w.dir, "human:ada", &["write".into()], None).unwrap();
+    let mut main = Codebase::new(Arc::new(HttpStore::new(&w.svc.url, Some(ada.clone()), true).unwrap()));
+    let since = EditRequest { source: Some("fn d(): Int { 4 }".into()), author: "human:ada".into(), intent: "Add d".into(), ..Default::default() };
+    main.edit("main", &since).await.unwrap();
+    let get = async |p: &str| call(&w, &ada, "GET", &format!("/v1/requests/{p}"), None).await;
+
+    let (s, before) = get("new?source=ten&outline=50").await;
+    let r = &before["request"];
+    assert_eq!(
+        (s, &r["n"], &r["title"], &r["state"], &r["target"]),
+        (200, &json!(0), &json!("Ten instead of one"), &json!("open"), &json!("main")),
+        "{before}"
+    );
+    let (names, checks) = (get("new/names?source=ten&of=c").await.1, get("new/checks?source=ten").await.1);
+    assert_eq!((&names["names"][0]["name"], &checks["checks"]["errors"]), (&json!("c"), &json!(0)), "{names} {checks}");
+    assert_eq!(get("?state=all").await.1["requests"], json!([]), "nobody opened it");
+    assert!(w.cb.store.list("requests/").await.unwrap().is_empty());
+
+    call(&w, &ada, "POST", "/v1/requests", Some(json!({ "source": "ten" }))).await;
+    let (_, after) = get("1?outline=50").await;
+    for part in ["changes", "names", "follows", "held", "todos", "mergeable"] {
+        assert_eq!(before[part], after[part], "{part}");
+    }
+    assert_eq!(before["names"].as_array().unwrap().len(), 1, "main's own change is none of its");
+
+    // Offered already, or rejected as it is: which request that is.
+    let (s, e) = get("new?source=ten&outline=50").await;
+    assert_eq!((s, &e["error"]["detail"]["request"]), (400, &json!(1)), "{e}");
+    call(&w, &ada, "POST", "/v1/requests/1/reject", Some(json!({ "text": "Nine is enough" }))).await;
+    let e = get("new/checks?source=ten").await.1;
+    assert_eq!((&e["error"]["code"], &e["error"]["detail"]["request"]), (&json!("rejected"), &json!(1)), "{e}");
+    assert_eq!(get("new?source=nope").await.0, 404);
+    assert_eq!(get("new").await.0, 400);
+}
+
 #[tokio::test]
 async fn a_person_asks_for_changes_and_rejects_and_no_agent_takes_it_back() {
     let w = world().await;
