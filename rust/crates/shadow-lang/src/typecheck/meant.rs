@@ -6,9 +6,11 @@ use crate::core::children;
 use crate::foreign::names::{self, Known, Meant};
 use crate::lexer::{T, Tok, lex};
 use crate::parser::parse_program;
+use crate::print::lit_text;
 use serde_json::Value;
 use shadow_core::ast::{Expr, ExprKind, NodeSpan, Type};
 use shadow_core::error::{Applicability, Edit, Help, Pos, Span};
+use std::sync::Arc;
 
 /// The call of what a field is read from.
 #[derive(Clone, Copy)]
@@ -46,21 +48,80 @@ struct Turn {
     say: String,
     /// What to write before it and after it, if it is clear.
     around: Option<(String, String)>,
+    /// Whether an operator beside it would take a part of it, as of `x != 0`.
+    loose: bool,
     how: Applicability,
     note: Option<String>,
 }
 
 impl Turn {
     fn around(say: impl Into<String>, before: &str, after: &str) -> Turn {
-        Turn { say: say.into(), around: Some((before.into(), after.into())), how: Applicability::Maybe, note: None }
+        Turn { say: say.into(), around: Some((before.into(), after.into())), loose: false, how: Applicability::Maybe, note: None }
     }
 
     fn words(say: impl Into<String>) -> Turn {
-        Turn { say: say.into(), around: None, how: Applicability::Maybe, note: None }
+        Turn { say: say.into(), around: None, loose: false, how: Applicability::Maybe, note: None }
+    }
+
+    fn loose(self) -> Turn {
+        Turn { loose: true, ..self }
     }
 
     fn note(self, note: impl Into<String>) -> Turn {
         Turn { note: Some(note.into()), ..self }
+    }
+}
+
+/// Where a value stands in the code.
+struct Place<'e> {
+    value: &'e Expr,
+    /// The block that gives it, which is known by its first statement.
+    block: Option<&'e Expr>,
+    /// What all that is in, from the outside in.
+    above: Vec<&'e Expr>,
+}
+
+impl<'e> Place<'e> {
+    /// Would a part of `x != 0` go with what stands beside the value, if that were `x != 0`?
+    fn is_beside(&self) -> bool {
+        let Some(above) = self.above.last().filter(|_| self.block.is_none()) else { return false };
+        match &above.k {
+            ExprKind::Try { .. } | ExprKind::Field { .. } => true,
+            ExprKind::Call { f, args, pipe, .. } => {
+                let is = |e: &Expr| std::ptr::eq(e, self.value);
+                is(f) || *pipe && args.first().is_some_and(is) || matches!(&f.k, ExprKind::Builtin { name, .. } if holds_together(name))
+            }
+            _ => false,
+        }
+    }
+
+    /// The `name` of `T { name }`, if the value is that.
+    fn short(&self) -> Option<&'e str> {
+        let ExprKind::Record { fields, short, .. } = &self.above.last()?.k else { return None };
+        let (field, _) = fields.iter().find(|(_, x)| std::ptr::eq(x, self.value))?;
+        short.contains(field).then_some(field)
+    }
+}
+
+/// Is this an operator that binds as tightly as `==`, or more so?
+fn holds_together(op: &str) -> bool {
+    op == "neg" || !op.starts_with(|c: char| c.is_ascii_alphabetic()) && !matches!(op, "&&" | "||")
+}
+
+/// From the first character of an expression to its last: of a block with its braces.
+fn stands(e: &Expr) -> Option<Span> {
+    let at = e.span.as_deref()?;
+    if at.stmt { at.inner } else { Some(at.span()) }
+}
+
+/// `why`, with what to do about it.
+fn with_help(why: CErr, help: Help) -> CErr {
+    match why {
+        CErr::Diag(mut d) => {
+            d.help.push(help);
+            CErr::Diag(d)
+        }
+        other => other,
     }
 }
 
@@ -72,6 +133,29 @@ pub(super) fn part_of_path(t: &str) -> Help {
     Help::msg(format!(
         "what the path has for `:name` comes in a record: with `type At = {{ name: {t} }}`, the handler takes `at: Path<At>` and reads `at.value.name`"
     ))
+}
+
+/// Where `name` stands in `set`, which is an effect set as it is written, `/ {Db, Fail<Text>}`, and
+/// starts at `from`: as one of its effects, and not as a type in one of them.
+pub(super) fn named_in_set(set: &str, from: Pos, name: &str) -> Option<Span> {
+    let mut depth = 0;
+    let place = |p: Pos| Pos::new(from.line + p.line - 1, if p.line == 1 { from.col + p.col - 1 } else { p.col });
+    for t in lex(set).ok()? {
+        match t.v.as_str() {
+            "<" if t.t == T::Sym => depth += 1,
+            ">" if t.t == T::Sym => depth -= 1,
+            v if t.t == T::Ident && depth == 0 && v == name => return Some(Span::new(place(t.pos), place(t.end))),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A part of a value that isn't what is wanted there.
+pub(super) struct Part {
+    pub at: Arc<NodeSpan>,
+    pub found: Type,
+    pub expected: Type,
 }
 
 fn insert(at: Pos, text: impl Into<String>) -> Edit {
@@ -122,9 +206,10 @@ fn decimal(text: &str) -> Option<String> {
     (digits(ones.strip_prefix('-').unwrap_or(ones)) && digits(places)).then(|| format!("Dec.of({units}, {})", places.len()))
 }
 
-/// Which of `n` things goes to each of `n` places, where they can. Of several ways, the one that
-/// leaves the most of them in the order they are in: `(m, k, v)` for `(k, v, m)`.
-fn best_order(n: usize, goes: &dyn Fn(usize, usize) -> bool) -> Option<Vec<usize>> {
+/// Which of `n` things goes to each of `n` places, where they can, and whether they all can at
+/// once. Of several ways, the one that leaves the most of them in the order they are in:
+/// `(m, k, v)` for `(k, v, m)`.
+fn best_order(n: usize, goes: &dyn Fn(usize, usize) -> bool, all: &dyn Fn(&[usize]) -> bool) -> Option<(Vec<usize>, bool)> {
     fn go(n: usize, goes: &dyn Fn(usize, usize) -> bool, taken: &mut Vec<usize>, found: &mut Vec<Vec<usize>>) {
         if taken.len() == n {
             return found.push(taken.clone());
@@ -139,26 +224,31 @@ fn best_order(n: usize, goes: &dyn Fn(usize, usize) -> bool) -> Option<Vec<usize
     }
     let mut found = vec![];
     go(n, goes, &mut vec![], &mut found);
-    let swapped = |order: &Vec<usize>| order.iter().enumerate().map(|(place, i)| order[place..].iter().filter(|j| *j < i).count()).sum::<usize>();
-    found.into_iter().min_by_key(swapped)
+    let swapped = |order: &[usize]| order.iter().enumerate().map(|(place, i)| order[place..].iter().filter(|j| *j < i).count()).sum::<usize>();
+    let found = found.into_iter().map(|order| (all(&order), order));
+    found.min_by_key(|(all, order)| (!all, swapped(order))).map(|(all, order)| (order, all))
 }
 
-/// Which of `n` places each of the things from `first` to `last` goes to, that being those from
-/// `from` on, if they stay in the order they are in: of several ways the first of those that fit
-/// best. `fits` is how well one fits a place, if it does.
-fn best_places(first: usize, last: usize, from: usize, n: usize, fits: &dyn Fn(usize, usize) -> Option<usize>) -> Option<(usize, Vec<usize>)> {
-    if first == last {
-        return Some((0, vec![]));
+/// Which of `n` places each of `k` things goes to, if they stay in the order they are in: of
+/// several ways the first of those that fit best, and first of all one where they `all` can go at
+/// once. `fits` is how well one fits a place, if it does.
+fn best_places(k: usize, n: usize, fits: &dyn Fn(usize, usize) -> Option<usize>, all: &dyn Fn(&[usize]) -> bool) -> Option<Vec<usize>> {
+    let mut ways: Vec<(usize, Vec<usize>)> = vec![(0, vec![])];
+    for i in 0..k {
+        let longer = |(fit, places): (usize, Vec<usize>)| {
+            let from = places.last().map_or(0, |p| p + 1);
+            (from..n).filter_map(move |place| Some((fit + fits(i, place)?, [&places[..], &[place]].concat())))
+        };
+        ways = ways.into_iter().flat_map(longer).collect();
     }
-    let mut best: Option<(usize, Vec<usize>)> = None;
-    for place in from..=n - (last - first) {
-        let Some(here) = fits(first, place) else { continue };
-        let Some((rest, places)) = best_places(first + 1, last, place + 1, n, fits) else { continue };
-        if best.as_ref().is_none_or(|(most, _)| here + rest > *most) {
-            best = Some((here + rest, [vec![place], places].concat()));
+    let mut best: Option<((bool, usize), Vec<usize>)> = None;
+    for (fit, places) in ways {
+        let fit = (all(&places), fit);
+        if best.as_ref().is_none_or(|(most, _)| fit > *most) {
+            best = Some((fit, places));
         }
     }
-    best
+    best.map(|(_, places)| places)
 }
 
 fn is_function(t: &Type) -> bool {
@@ -182,15 +272,34 @@ impl<'e> Checker<'e> {
 
     /// Can a function that takes or gives a `p` take or give a `t`?
     fn goes_with(&self, p: &Type, t: &Type) -> bool {
+        self.goes(p, t, &mut |_, _| true)
+    }
+
+    /// Can it take all of these at once? A type parameter then stands for one type.
+    fn go_with<'t>(&self, mut all: impl Iterator<Item = (&'t Type, &'t Type)>) -> bool {
+        let mut seen: Vec<(Type, Type)> = vec![];
+        all.all(|(p, t)| {
+            self.goes(p, t, &mut |p, t| match seen.iter().find(|(q, _)| q == p) {
+                Some((_, had)) => self.goes_with(had, t) || self.goes_with(t, had),
+                None => {
+                    seen.push((p.clone(), t.clone()));
+                    true
+                }
+            })
+        })
+    }
+
+    /// `open`: whether a type that stands for any may stand for this one.
+    fn goes(&self, p: &Type, t: &Type, open: &mut dyn FnMut(&Type, &Type) -> bool) -> bool {
         match (self.known(p), self.known(t)) {
-            (p, _) if is_open(p) => true,
-            (_, Type::Var { .. }) => true,
-            (Type::List { a: p }, Type::List { a: t }) | (Type::Option { a: p }, Type::Option { a: t }) => self.goes_with(p, t),
+            (p, t) if is_open(p) => open(p, t),
+            (_, Type::Var { .. } | Type::Never) => true,
+            (Type::List { a: p }, Type::List { a: t }) | (Type::Option { a: p }, Type::Option { a: t }) => self.goes(p, t, open),
             (Type::Named { h: p, args: ps }, Type::Named { h: t, args: ts }) => {
-                p == t && ps.iter().flatten().zip(ts.iter().flatten()).all(|(p, t)| self.goes_with(p, t))
+                p == t && ps.iter().flatten().zip(ts.iter().flatten()).all(|(p, t)| self.goes(p, t, open))
             }
             (Type::Fn { params: ps, ret: p, .. }, Type::Fn { params: ts, ret: t, .. }) => {
-                ps.len() == ts.len() && ps.iter().zip(ts).all(|(p, t)| self.goes_with(p, t)) && self.goes_with(p, t)
+                ps.len() == ts.len() && ps.iter().zip(ts).all(|(p, t)| self.goes(p, t, open)) && self.goes(p, t, open)
             }
             (p, t) => p == t,
         }
@@ -211,6 +320,167 @@ impl<'e> Checker<'e> {
             go(body, at, &mut way);
         }
         way
+    }
+
+    fn place(&self, at: &NodeSpan) -> Option<Place<'e>> {
+        let mut above = self.way_to(at);
+        let value = above.pop()?;
+        let mut block = None;
+        while above.last().is_some_and(|e| std::ptr::eq(result_expr(e), value)) {
+            block = above.pop();
+        }
+        Some(Place { value, block, above })
+    }
+
+    /// What part of the value that `x` is about isn't as in an `expected`, if that is smaller than
+    /// all of it: the `"a"` of `[1, "a"]`, or what a function gives.
+    pub(super) fn part_of(&self, x: &Expectation, expected: &Type) -> Option<Part> {
+        let value = self.place(x.node.as_deref().filter(|_| !x.no_value)?)?.value;
+        self.part(value, expected)
+    }
+
+    fn part(&self, e: &Expr, expected: &Type) -> Option<Part> {
+        let within = |x: &Expr, wanted: &Type| {
+            let x = result_expr(x);
+            let had = self.types.get(&key(x)).filter(|had| !self.goes_with(wanted, had))?;
+            // `[1, 2]` for a list of functions.
+            if is_function(self.known(wanted)) && !is_function(self.known(had)) {
+                return None;
+            }
+            self.part(x, wanted).or_else(|| Some(Part { at: x.span.clone()?, found: had.clone(), expected: wanted.clone() }))
+        };
+        match (&e.k, self.known(expected)) {
+            (ExprKind::List { items }, Type::List { a }) => items.iter().find_map(|x| within(x, a)),
+            (ExprKind::Lam { body, .. }, Type::Fn { params: wanted, ret, .. }) => {
+                let Type::Fn { params, .. } = self.known(self.types.get(&key(e))?) else { return None };
+                let fit = params.len() == wanted.len() && params.iter().zip(wanted).all(|(p, w)| self.goes_with(p, w));
+                fit.then(|| within(body, ret)).flatten()
+            }
+            (ExprKind::Ctor { ctor, args, as_fn: false, .. }, of) => match (ctor.as_str(), of, result_of(of)) {
+                ("Some", Type::Option { a }, _) => within(args.first()?, a),
+                ("Ok", _, Some([ok, _])) => within(args.first()?, ok),
+                ("Err", _, Some([_, err])) => within(args.first()?, err),
+                _ => None,
+            },
+            (ExprKind::If { t, e, .. }, _) => [t, e].into_iter().find_map(|x| self.part(result_expr(x), expected)),
+            (ExprKind::Match { cases, let_else: false, .. }, _) => cases.iter().find_map(|c| self.part(result_expr(&c.body), expected)),
+            _ => None,
+        }
+    }
+
+    /// Is a value lost with the `;` that ends a block?
+    pub(super) fn drops_a_value(&self, x: &Expectation) -> bool {
+        let before = x.node.as_deref().and_then(|at| self.way_to(at).into_iter().rev().nth(1));
+        let given = before.and_then(|e| if let ExprKind::Let { value, .. } = &e.k { self.types.get(&key(value)) } else { None });
+        given.is_none_or(|t| !matches!(self.known(t), Type::Unit | Type::Never))
+    }
+
+    /// For a block that ends with a `let` or a `;`, and so gives nothing, where an `expected` is wanted.
+    pub(super) fn after_the_last(&self, expected: &Type, x: &Expectation) -> Option<Help> {
+        let at = x.node.as_deref().filter(|at| at.stmt || at.semi)?;
+        let say = format!("the block ends with a `{}`: write what it gives after that", if at.semi { ";" } else { "let" });
+        let its_own = match &self.way_to(at).pop()?.k {
+            ExprKind::Let { n, value, .. } if n != "_" => self.types.get(&key(value)).filter(|t| self.goes_with(expected, t)).map(|_| n),
+            _ => None,
+        };
+        let insert = |text: &str| Some(vec![insert(at.end?, format!(" {text}"))]);
+        Some(match its_own {
+            Some(name) => maybe(format!("{say}, as in `{name}`"), insert(name)),
+            None => Help { message: say, edits: insert("?todo"), applicability: Some(Applicability::Placeholder) },
+        })
+    }
+
+    /// Where the `{ }` is that `x` is about, if it is one.
+    pub(super) fn empty_block(&self, x: &Expectation) -> Option<Span> {
+        let at = x.node.as_deref().filter(|at| !at.semi && !at.stmt)?;
+        let is_unit = matches!(self.place(at)?.value.k, ExprKind::Lit { v: Value::Null, .. });
+        (is_unit && self.env.text(&at.span())?.starts_with('{')).then(|| at.span())
+    }
+
+    /// The edits that write `before` and `after` around the value that `x` is about, so that they
+    /// go with all of it, and with nothing else. `loose`: see [`Turn`].
+    pub(super) fn around(&self, x: &Expectation, before: &str, after: &str, loose: bool) -> Option<Vec<Edit>> {
+        let at = x.node.as_deref()?;
+        let end = at.end?;
+        if at.semi || at.stmt {
+            // Of a block that ends with a `;` it is the `()` that nobody wrote.
+            return Some(vec![insert(end, format!(" {before}(){after}"))]);
+        }
+        if let Some(span) = self.empty_block(x) {
+            return Some(vec![Edit { span, text: format!("{{ {before}(){after} }}") }]);
+        }
+        let place = self.place(at)?;
+        let (mut before, mut after) = (before.to_string(), after.to_string());
+        if before.is_empty() && !is_plain(place.value) {
+            before.push('(');
+            after.insert(0, ')');
+        }
+        if loose && place.is_beside() {
+            before.insert(0, '(');
+            after.push(')');
+        }
+        if let Some(field) = place.short() {
+            before.insert_str(0, &format!("{field}: "));
+        }
+        Some([(at.start, before), (end, after)].into_iter().filter(|(_, t)| !t.is_empty()).map(|(at, t)| insert(at, t)).collect())
+    }
+
+    /// For `fn() => x` where an `x` is wanted.
+    pub(super) fn not_the_function(&self, x: &Expectation) -> Option<Help> {
+        let at = x.node.as_deref()?;
+        let place = self.place(at)?;
+        if !matches!(&place.value.k, ExprKind::Lam { params, .. } if params.is_empty()) {
+            return None;
+        }
+        let edits = || {
+            let source = self.env.text(&at.span())?;
+            let (head, rest) = source.split_once("=>")?;
+            let written = head.trim_end().strip_prefix("fn")?.trim_start() == "()" && !head.contains('\n');
+            let blank = rest.len() - rest.trim_start_matches(' ').len();
+            let len = u32::try_from(head.len() + 2 + blank).ok().filter(|_| written && !rest.trim_start_matches(' ').starts_with(['\n', '\r']))?;
+            let cut = Span::new(at.start, Pos::new(at.start.line, at.start.col + len));
+            Some(vec![Edit { span: cut, text: String::new() }])
+        };
+        Some(maybe("the value itself is wanted here: leave out the `fn() =>`", edits()))
+    }
+
+    /// The error `why` for the literal `v` in a pattern, at `at`, with how it is written for a
+    /// value of the type `of`.
+    pub(super) fn other_literal(&self, v: &Value, at: Option<Span>, of: &Type, why: CErr) -> CErr {
+        let of = self.zonk(of);
+        let is_a = |t: &Type| {
+            let t = self.known(t);
+            matches!((v, t), (Value::Number(_), Type::Int) | (Value::String(_), Type::Text) | (Value::Bool(_), Type::Bool))
+        };
+        let written = lit_text(v);
+        let (say, text) = match (v, &of) {
+            (Value::String(s), Type::Int) if s.parse::<i64>().is_ok_and(|n| n.to_string() == *s) => ("a number has no quotes", s.clone()),
+            (Value::String(s), Type::Bool) if s == "true" || s == "false" => ("a `Bool` has no quotes", s.clone()),
+            (Value::Number(_) | Value::Bool(_), Type::Text) => ("a text has quotes", format!("\"{written}\"")),
+            (_, Type::Option { a }) if is_a(a) => ("there may be no value", format!("Some({written})")),
+            _ if result_of(&of).is_some_and(|[ok, _]| is_a(ok)) => ("it is in an `Ok`, if all went well", format!("Ok({written})")),
+            _ => return why,
+        };
+        with_help(why, maybe(format!("{say}: `{text}`"), at.map(|span| vec![Edit { span, text: text.clone() }])))
+    }
+
+    /// The error `why` for the pattern `Some(x)` or `None`, at `at`, for a value of the type `of`,
+    /// which is no `Option`.
+    pub(super) fn always_there(&self, ctor: &str, at: Option<Span>, of: &Type, why: CErr) -> CErr {
+        let of = self.zonk(of);
+        let help = match &of {
+            _ if result_of(&of).is_some() => {
+                let text = if ctor == "Some" { "Ok" } else { "Err(_)" };
+                maybe(format!("a `Result` is `Ok(value)` or `Err(why)`: write `{text}`"), at.map(|span| vec![Edit { span, text: text.into() }]))
+            }
+            Type::List { .. } => Help::msg("`List.get(xs, 0)` reads one item, as an `Option`"),
+            Type::Fn { .. } | Type::Var { .. } => return why,
+            _ => match self.cases_of(&of) {
+                Some(cases) => one_of(&self.show(&of), &cases),
+                None => Help::msg(format!("there is always a value here: use the `{}` as it is, without a `match`", self.show(&of))),
+            },
+        };
+        with_help(why, help)
     }
 
     /// For what a trait is the type of, as in `fn add(form: Form<NewBook>)`: what to write instead,
@@ -449,10 +719,7 @@ impl<'e> Checker<'e> {
     /// `gives` and so can't end with what `?` leaves it with.
     pub(super) fn leaves_early(&mut self, whole: &Expr, x: &Expr, value: &Type, gives: &Type) -> Option<CErr> {
         let (value, gives) = (self.zonk(value), self.zonk(gives));
-        let around = |before: &str, after: &str| {
-            let at = x.span.as_deref()?;
-            Some(vec![insert(at.start, before), insert(at.end?, after)])
-        };
+        let around = |before: &str, after: &str| self.around(&Expectation::new(Some(x), ""), before, after, false);
         let shown = tick(&self.show(&gives));
         let early = |with: &str| format!("this returns early with `{with}`, but the function returns {shown}");
         let (code, says, label, help) = match (&value, result_of(&value), result_of(&gives)) {
@@ -531,8 +798,8 @@ impl<'e> Checker<'e> {
 
     /// What a value of the wrong type most likely means by where it stands.
     pub(super) fn by_its_place(&self, found: &Type, expected: &Type, x: &Expectation) -> Option<Help> {
-        let way = self.way_to(x.node.as_deref()?);
-        let (node, above) = way.split_last()?;
+        let place = self.place(x.node.as_deref()?)?;
+        let (node, above) = (place.value, &place.above);
         let whole = above.last().copied();
         if x.op.as_deref() == Some("!") {
             return self.negated(whole?, found);
@@ -553,7 +820,7 @@ impl<'e> Checker<'e> {
         {
             return Some(help);
         }
-        if let Some(help) = whole.filter(|_| x.op.is_none()).and_then(|whole| self.beside_others(whole, node)) {
+        if let Some(help) = whole.filter(|_| x.op.is_none()).and_then(|whole| self.beside_others(whole, place.block.unwrap_or(node))) {
             return Some(help);
         }
         if let Some(help) = self.case_for(node, expected, true).or_else(|| self.number_for(node, expected)).or_else(|| self.markup_for(node, expected)) {
@@ -562,8 +829,8 @@ impl<'e> Checker<'e> {
         match expected {
             // `Task.all([load(1)])`
             Type::List { a } => match (self.known(a), &node.k) {
-                (Type::Fn { params, .. }, ExprKind::List { items }) if params.is_empty() && !items.is_empty() => {
-                    let edits = items.iter().map(|x| Some(insert(x.span.as_deref()?.start, "fn() => "))).collect();
+                (Type::Fn { params, .. }, ExprKind::List { items }) if params.is_empty() && !items.is_empty() && !self.holds_functions(found) => {
+                    let edits = items.iter().map(|x| Some(insert(stands(x)?.start, "fn() => "))).collect();
                     Some(maybe("a list of functions is wanted here: `[fn() => .., fn() => ..]`", edits))
                 }
                 _ => None,
@@ -581,7 +848,11 @@ impl<'e> Checker<'e> {
                     1 => "fn(x) => ",
                     _ => return None,
                 };
-                self.goes_with(ret, found).then(|| maybe(format!("a function is wanted here: `{before}..`"), Some(vec![insert(at.start, before)])))
+                let edits = || match place.block {
+                    Some(block) => Some(vec![insert(stands(block)?.start, before)]),
+                    None => self.around(x, before, "", true),
+                };
+                self.goes_with(ret, found).then(|| maybe(format!("a function is wanted here: `{before}..`"), edits()))
             }
             _ => match found {
                 Type::Fn { params, ret, .. } if !params.is_empty() && !is_open(self.known(ret)) && self.goes_with(ret, expected) => {
@@ -591,6 +862,10 @@ impl<'e> Checker<'e> {
                 _ => None,
             },
         }
+    }
+
+    fn holds_functions(&self, list: &Type) -> bool {
+        matches!(self.known(list), Type::List { a } if is_function(self.known(a)))
     }
 
     /// `!x` for an `x` that is no `Bool`.
@@ -616,11 +891,13 @@ impl<'e> Checker<'e> {
         let (op, [left, right]) = operator(whole)?;
         let [l, r] = x.op_args.as_deref()? else { return None };
         let (l, r) = (self.known(l), self.known(r));
-        if compares(op) && operator(left).is_some_and(|(op, _)| compares(op)) && !matches!(r, Type::Bool) {
+        let start = |at: Option<Span>| at.map(|at| at.start);
+        let chain = start(whole.span.as_deref().and_then(|s| s.inner)) == start(stands(left));
+        if chain && compares(op) && operator(left).is_some_and(|(op, _)| compares(op)) && !matches!(r, Type::Bool) {
             return Some(Help::msg("compare twice, with `&&` between them: `a < b && b < c`"));
         }
         if let Some(end) = self.piped_part(whole, above, l, r) {
-            let edits = right.span.as_deref().map(|s| vec![insert(s.start, "("), insert(end, ")")]);
+            let edits = stands(right).map(|s| vec![insert(s.start, "("), insert(end, ")")]);
             return Some(maybe(format!("`|>` takes all that is on its left, with the `{op}`: put parentheses around the part it is for"), edits));
         }
         if matches!(op, "==" | "!=")
@@ -630,7 +907,7 @@ impl<'e> Checker<'e> {
         }
         // The left side of a comparison says of which type both are, but no `Dec` is an `Int`.
         if compares(op) && matches!(l, Type::Int) && self.module_of(r).as_deref() == Some("Dec") {
-            let edits = left.span.as_deref().and_then(|s| Some(vec![insert(s.start, "Dec.fromInt("), insert(s.end?, ")")]));
+            let edits = stands(left).and_then(|s| Some(vec![insert(s.start, "Dec.fromInt("), insert(s.end?, ")")]));
             return Some(maybe("convert the number with `Dec.fromInt`", edits));
         }
         match (op, l, r) {
@@ -641,7 +918,7 @@ impl<'e> Checker<'e> {
             ("++", Type::Text, Type::List { a }) | ("++", Type::List { a }, Type::Text) => {
                 let list = if matches!(l, Type::List { .. }) { left } else { right };
                 let texts = matches!(self.known(a), Type::Text);
-                let edits = list.span.as_deref().filter(|_| texts).and_then(|s| Some(vec![insert(s.start, "Text.join("), insert(s.end?, ", \", \")")]));
+                let edits = stands(list).filter(|_| texts).and_then(|s| Some(vec![insert(s.start, "Text.join("), insert(s.end?, ", \", \")")]));
                 return Some(maybe(
                     if texts { "join the texts of the list first" } else { "make a text of the list first, as in `Text.join(List.map(xs, f), \", \")`" },
                     edits,
@@ -717,19 +994,26 @@ impl<'e> Checker<'e> {
         };
         let order = |f: &Type| {
             let Type::Fn { params, .. } = f else { return None };
-            let fits = params.len() == args.len() && !params.iter().zip(args).all(|(p, a)| goes(a, p));
-            fits.then(|| best_order(args.len(), &|i, place| goes(&args[i], &params[place]))).flatten()
+            // `Table.put(notes, note, id)`: each of them could be the key.
+            let all = |order: &[usize]| {
+                let known = order.iter().zip(params).filter_map(|(i, p)| Some((p, self.types.get(&key(&args[*i]))?)));
+                self.go_with(known.filter(|(p, _)| !matches!(self.known(p), Type::Fn { .. })))
+            };
+            let as_it_is: Vec<usize> = (0..args.len()).collect();
+            let fits = params.len() == args.len() && !(params.iter().zip(args).all(|(p, a)| goes(a, p)) && all(&as_it_is));
+            fits.then(|| best_order(args.len(), &|i, place| goes(&args[i], &params[place]), &all)).flatten().filter(|(order, _)| *order != as_it_is)
         };
         // What the arguments before this one have settled may be wrong, if they aren't in their place.
         let callee = self.callee_name(f);
         let named = self.env.named(&callee);
-        let order = order(self.known(self.types.get(&key(f))?)).or_else(|| order(&named.as_ref()?.sig))?;
+        let (now, first) = (order(self.known(self.types.get(&key(f))?)), named.as_ref().and_then(|f| order(&f.sig)));
+        let (order, all) = [&now, &first].into_iter().flatten().find(|(_, all)| *all).or(now.as_ref()).or(first.as_ref())?;
         let edits = || {
-            let at = |i: usize| args[i].span.as_deref().map(NodeSpan::span);
+            let at = |i: usize| stands(&args[i]);
             let moved = order.iter().enumerate().filter(|(place, i)| place != *i);
             moved.map(|(place, i)| Some(Edit { span: at(place)?, text: self.env.text(&at(*i)?)? })).collect()
         };
-        let edits = if *pipe && order[0] != 0 { None } else { edits() };
+        let edits = if !all || *pipe && order[0] != 0 { None } else { edits() };
         let say = match named {
             Some(f) => format!("the arguments go in another order: `{}` has type `{}`", callee.strip_prefix("std.").unwrap_or(&callee), f.written),
             None => "the arguments go in another order".into(),
@@ -743,7 +1027,8 @@ impl<'e> Checker<'e> {
         const MOST: usize = 8;
         let (n, k) = (params.len(), given.len());
         let fits = |i: usize, place: usize| self.goes_with(&params[place], &given[i]).then(|| usize::from(!is_open(self.known(&params[place]))));
-        let places = if n > MOST { None } else { best_places(0, k, 0, n, &fits).map(|(_, places)| places) };
+        let all = |places: &[usize]| self.go_with(places.iter().zip(given).map(|(place, t)| (&params[*place], t)));
+        let places = if n > MOST { None } else { best_places(k, n, &fits, &all) };
         // `Response.html(page)`: what is given isn't the status, whatever else it may be.
         let is_status = callee.starts_with("Response.")
             && k + 1 == n
@@ -877,6 +1162,9 @@ impl<'e> Checker<'e> {
         if let Some((help, note)) = self.of_a_trait(found) {
             return Some(Turn::words(help.message).note(note));
         }
+        if let Some(turn) = self.inside(found, expected, x) {
+            return Some(turn);
+        }
         if let Some([ok, err]) = result_of(expected) {
             return match result_of(found) {
                 Some([had, its]) if self.goes_with(ok, had) => {
@@ -927,10 +1215,9 @@ impl<'e> Checker<'e> {
             ("List", "Html") if self.goes_with(&list_of(expected), found) => self.with("Html.fragment", "put the pieces together"),
             ("List", "Text") if self.goes_with(&list_of(&Type::Text), found) => Some(Turn::around("join the texts", "Text.join(", ", \", \")")),
             ("List", "Bool") => Some(Turn::around("ask if there is an item", "!List.isEmpty(", ")")),
-            ("Text", "Bool") => Some(Turn::around("ask if the text has any characters", "", " != \"\"")),
-            ("Int", "Bool") => Some(Turn::around("ask if it is not zero", "", " != 0")),
-            ("Bool", "Int") if x.op.is_some() => Some(Turn::around("choose a number for each", "(if ", " { 1 } else { 0 })")),
-            ("Bool", "Int") => Some(Turn::around("choose a number for each", "if ", " { 1 } else { 0 }")),
+            ("Text", "Bool") => Some(Turn::around("ask if the text has any characters", "", " != \"\"").loose()),
+            ("Int", "Bool") => Some(Turn::around("ask if it is not zero", "", " != 0").loose()),
+            ("Bool", "Int") => Some(Turn::around("choose a number for each", "if ", " { 1 } else { 0 }").loose()),
             ("Table", "List") => self.with("Table.rows", "read its rows"),
             ("List", "Router") => self.with("Router.routes", "make a router of the routes"),
             ("Route", "Router") => Some(Turn::around("make a router of the route", "Router.routes([", "])")),
@@ -958,8 +1245,76 @@ impl<'e> Checker<'e> {
         }
         special
             .or_else(|| self.by_name(&from, &to, found, expected))
-            .or_else(|| self.taken_out(found, expected, x))
+            .or_else(|| self.taken_out(found, expected))
             .or_else(|| self.by_a_trait(&from, &to, found, expected).filter(|_| !self.is_written(x)))
+    }
+
+    /// How a list becomes one of other items, an `Option` or a `Result` one with another value, and
+    /// a page one with other events.
+    fn inside(&self, found: &Type, expected: &Type, x: &Expectation) -> Option<Turn> {
+        let (kind, each, had, wanted) = match (found, expected) {
+            (Type::List { a: had }, Type::List { a: wanted }) => ("List", "each item", &**had, &**wanted),
+            (Type::Option { a: had }, Type::Option { a: wanted }) => ("Option", "the value in it", &**had, &**wanted),
+            _ => match (result_of(found), result_of(expected)) {
+                (Some([had, its]), Some([wanted, err])) if self.goes_with(err, its) => ("Result", "the value in it", had, wanted),
+                _ => return self.other_events(found, expected, x),
+            },
+        };
+        let by = self.function_for(had, wanted, x)?;
+        let map = format!("{kind}.map");
+        self.env.is_named(&map).then(|| Turn::around(format!("convert {each} with `{by}`"), &format!("{map}("), &format!(", {by})")))
+    }
+
+    /// The types of the events of two pages, or of the pages in two lists.
+    fn events<'t>(&'t self, a: &'t Type, b: &'t Type) -> Option<(&'t Type, &'t Type)> {
+        match (self.known(a), self.known(b)) {
+            (Type::Named { h, args: Some(a) }, Type::Named { h: same, args: Some(b) }) if h == same && matches!(h.as_str(), "Html" | "Attribute") => {
+                Some((self.known(a.first()?), self.known(b.first()?)))
+            }
+            (Type::List { a }, Type::List { a: b }) | (Type::Option { a }, Type::Option { a: b }) => self.events(a, b),
+            _ => None,
+        }
+    }
+
+    /// For a page with events, in a function whose signature has a bare `Html`: that is one with
+    /// any events, which all that goes into it has to be as well.
+    pub(super) fn with_its_events(&self, found: &Type, expected: &Type) -> Option<Help> {
+        let (had, wanted) = self.events(found, expected)?;
+        let any = matches!(wanted, Type::Param { i } if !self.bare.is_empty() && *i as usize + 1 == self.tnames.len());
+        if !any || matches!(had, Type::Never) {
+            return None;
+        }
+        let of = self.show(had);
+        let edits = (!super::has_var(&self.zonk_ro(had))).then(|| self.bare.iter().map(|at| insert(*at, format!("<{of}>"))).collect());
+        Some(maybe(format!("this has events of the type `{of}`: say so in the signature, with `{}`", self.show(found)), edits))
+    }
+
+    fn other_events(&self, found: &Type, expected: &Type, x: &Expectation) -> Option<Turn> {
+        let (had, wanted) = self.events(found, expected)?;
+        if matches!(had, Type::Never) {
+            return self.with("Html.static", "this has no events: it goes into any page with `Html.static`");
+        }
+        let of = self.show(had);
+        if matches!(wanted, Type::Never) {
+            return Some(Turn::words(format!(
+                "this has events, of the type `{of}`, and here goes a page without any: they need a live view, and types that name them, as in `Html<{of}>`"
+            )));
+        }
+        let say = format!("its events are of the type `{of}`, and those of the page `{}`: `Html.map` makes one of the other", self.show(wanted));
+        Some(match self.function_for(had, wanted, x) {
+            Some(by) => Turn::around(say, "Html.map(", &format!(", {by})")),
+            None => Turn::words(say),
+        })
+    }
+
+    /// The function that makes an `expected` of a `found`, if one does it alone.
+    fn function_for(&self, found: &Type, expected: &Type, x: &Expectation) -> Option<String> {
+        if matches!((self.known(found), self.known(expected)), (Type::Int, Type::Text)) {
+            return Some("Int.toText".into());
+        }
+        let (before, after) = self.turn(found, expected, x)?.around?;
+        let f = before.strip_suffix('(').filter(|_| after == ")")?;
+        f.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_')).then(|| f.to_string())
     }
 
     fn same(&self, a: &Type, b: &Type) -> bool {
@@ -973,6 +1328,9 @@ impl<'e> Checker<'e> {
 
     /// The function that turns a `from` into a `to` by its name, as `Dec.fromInt` does.
     fn by_name(&self, from: &str, to: &str, found: &Type, expected: &Type) -> Option<Turn> {
+        if from == to {
+            return None;
+        }
         if to == "Text" && !self.no_text(found) {
             return Some(Turn::around("write the value as text", "Text.of(", ")"));
         }
@@ -1040,7 +1398,7 @@ impl<'e> Checker<'e> {
     }
 
     /// The 5 of a `UserId(5)`, and of a `Money { cents: 5 }`.
-    fn taken_out(&self, found: &Type, expected: &Type, x: &Expectation) -> Option<Turn> {
+    fn taken_out(&self, found: &Type, expected: &Type) -> Option<Turn> {
         let Type::Named { h, args } = found else { return None };
         let of = self.env.type_def(h).filter(|t| t.opaque.is_none())?;
         if let Some(fields) = of.record.as_deref() {
@@ -1053,9 +1411,8 @@ impl<'e> Checker<'e> {
         }
         let [(case, with)] = of.variants.as_deref()? else { return None };
         let [inside] = &with[..] else { return None };
-        let (open, close) = if x.op.is_some() { ("(", ")") } else { ("", "") };
-        let (before, after) = (format!("{open}match "), format!(" {{ {case}(value) => value }}{close}"));
-        self.goes_with(inside, expected).then(|| Turn::around(format!("take out what is in the `{case}`"), &before, &after))
+        let after = format!(" {{ {case}(value) => value }}");
+        self.goes_with(inside, expected).then(|| Turn::around(format!("take out what is in the `{case}`"), "match ", &after).loose())
     }
 
     /// What a trait does for the types of a program: write a value as text, or read one from JSON.
@@ -1081,14 +1438,9 @@ impl<'e> Checker<'e> {
     }
 
     /// The help for a `found` where an `expected` is wanted, if one usually becomes the other.
-    pub(super) fn conversion(&self, found: &Type, expected: &Type, span: Option<&NodeSpan>, x: &Expectation) -> Option<(Help, Option<String>)> {
+    pub(super) fn conversion(&self, found: &Type, expected: &Type, x: &Expectation) -> Option<(Help, Option<String>)> {
         let turn = self.turn(found, expected, x)?;
-        let edits = turn.around.and_then(|(before, after)| {
-            let at = span?;
-            let own = before.is_empty() && !self.way_to(at).last().is_some_and(|e| is_plain(e));
-            let (before, after) = if own { ("(".to_string(), format!("){after}")) } else { (before, after) };
-            Some([(at.start, before), (at.end?, after)].into_iter().filter(|(_, t)| !t.is_empty()).map(|(at, t)| insert(at, t)).collect())
-        });
+        let edits = turn.around.and_then(|(before, after)| self.around(x, &before, &after, turn.loose));
         Some((Help { message: turn.say, edits, applicability: Some(turn.how) }, turn.note))
     }
 }

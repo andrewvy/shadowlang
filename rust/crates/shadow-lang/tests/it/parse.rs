@@ -5,9 +5,10 @@
 //! (frozen: see `corpus/README.md`). The parser must give the same syntax tree,
 //! or the same error: code, message, position, span, labels and fixes.
 //!
-//! Two differences are deliberate, and counted rather than failed: a keyword may name a record
-//! field (`{ type: Text }`), where the corpus refused it (`keyword_field` below), and
-//! `\r` in text is a carriage return, where the corpus read it as `r` (`old_escapes`).
+//! Three differences are deliberate, and counted rather than failed: a keyword may name a record
+//! field (`{ type: Text }`), where the corpus refused it (`keyword_field` below),
+//! `\r` in text is a carriage return, where the corpus read it as `r` (`old_escapes`), and
+//! `(a + b) * c` starts at its parenthesis, where the corpus has it start at `a` (`in_parentheses`).
 
 use serde_json::Value;
 use shadow_lang::parse_program;
@@ -129,9 +130,37 @@ fn explained(case: &Value, got: &Value) -> bool {
     let (was, is) = (&case["error"], &got["error"]);
     let separator = is["message"] == "expected `,`, found `;`" && was["message"].as_str().is_some_and(|m| m.starts_with("expected `,`"));
     let plain = matches!(was["id"].as_str(), Some("S0100" | "S0101" | "S0105" | "S0106"));
-    let slip = is["message"].as_str().is_some_and(|m| ["` stands here twice", "one `.` between them", "` is not a keyword"].iter().any(|x| m.contains(x)));
+    let slip = is["message"]
+        .as_str()
+        .is_some_and(|m| ["` stands here twice", "one `.` between them", "` is not a keyword", "` is a statement of a block"].iter().any(|x| m.contains(x)));
     // What stands for `const` and the like depends on where they are.
     plain && (is["id"] == "S0102" || slip) || separator || was["id"] == "S0102" && is["id"] == "S0102" && was["message"] == is["message"]
+}
+
+/// A case that lacks a `=`. The fix writes it with the spaces it needs, and there is none where a
+/// `>` follows, as that would make a `=>`. All else has to be the same.
+fn lacks_equals(case: &Value, got: &Value) -> bool {
+    let without_help = |v: &Value| {
+        let mut v = v.clone();
+        v["error"]["help"] = Value::Null;
+        v
+    };
+    case["error"]["message"].as_str().is_some_and(|m| m.starts_with("expected `=`")) && first_diff("", &without_help(case), &without_help(got)).is_none()
+}
+
+/// The tree of `src` with each place that is an opening parenthesis moved on to what stands in it.
+fn in_parentheses(v: &Value, src: &[Vec<u16>]) -> Value {
+    let moved = |at: &Value| {
+        let (Some(line), Some(col)) = (at["line"].as_u64(), at["col"].as_u64()) else { return at.clone() };
+        let after = src.get(line as usize - 1).and_then(|l| l.get(col as usize - 1..)).unwrap_or_default();
+        let skipped = after.iter().take_while(|c| [u16::from(b'('), u16::from(b' ')].contains(c)).count();
+        serde_json::json!({ "line": line, "col": col + skipped as u64 })
+    };
+    match v {
+        Value::Array(xs) => Value::Array(xs.iter().map(|x| in_parentheses(x, src)).collect()),
+        Value::Object(m) => Value::Object(m.iter().map(|(k, x)| (k.clone(), if k == "start" { moved(x) } else { in_parentheses(x, src) })).collect()),
+        other => other.clone(),
+    }
 }
 
 /// Our tree as the corpus read it, for source that writes `\r` in text:
@@ -154,6 +183,7 @@ fn parser_matches_the_corpus() {
     let mut keyword_fields = 0;
     let mut cr_escapes = 0;
     let mut told = 0;
+    let mut parentheses = 0;
     for (i, case) in cases.iter().enumerate() {
         let src = case["src"].as_str().expect("src");
         if keyword_field(case) || field_path(case) {
@@ -181,8 +211,13 @@ fn parser_matches_the_corpus() {
             got
         };
         if let Some(d) = first_diff("", case, &got) {
-            if explained(case, &got) {
+            if explained(case, &got) || lacks_equals(case, &got) {
                 told += 1;
+                continue;
+            }
+            let lines: Vec<Vec<u16>> = src.lines().map(|l| l.encode_utf16().collect()).collect();
+            if case.get("decls").is_some() && first_diff("", &in_parentheses(case, &lines), &in_parentheses(&got, &lines)).is_none() {
+                parentheses += 1;
                 continue;
             }
             failures.push(format!("case {i}: {d}\n  src: {}", show(Some(&case["src"]))));
@@ -192,6 +227,7 @@ fn parser_matches_the_corpus() {
     eprintln!("{keyword_fields} case(s) with a keyword as a field name, allowed on purpose");
     eprintln!("{cr_escapes} case(s) with `\\r` in text, compared as the old lexer read it");
     eprintln!("{told} case(s) that say more than what was expected");
+    eprintln!("{parentheses} case(s) where an operator starts at a parenthesis");
     if !failures.is_empty() {
         let n = failures.len();
         let shown: Vec<_> = failures.into_iter().take(25).collect();

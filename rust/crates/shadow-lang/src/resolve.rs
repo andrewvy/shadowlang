@@ -532,10 +532,9 @@ pub fn resolve_type(st: &SType, ctx: &dyn NameCtx, self_ty: SelfTy, params: &[St
         });
         // `Result<Int>`, as in languages where every error has the same type.
         if name == "Result" && args.len() == 1 {
-            let close = st_span(st).end.map(|e| Pos::new(e.line, e.col - 1));
-            let text = vec![Edit { span: Span::at(close.unwrap_or(pos)), text: ", Text".into() }];
             let say = "say what the errors are too, as in `Result<Int, Text>`";
-            d = d.help(vec![close.map_or_else(|| Help::msg(say), |_| Help::fix(say, text, Applicability::Maybe))]);
+            let after = |at| Help::fix(say, vec![Edit { span: Span::at(at), text: ", Text".into() }], Applicability::Maybe);
+            d = d.help(vec![st_span(&args[0]).end.map_or_else(|| Help::msg(say), after)]);
         }
         Err(rerr(format!("`{name}` takes {n} type argument{}, found {}", if n == 1 { "" } else { "s" }, args.len()), pos, d))
     };
@@ -691,6 +690,7 @@ fn effect_args(ctx: &dyn NameCtx, h: &str, name: &str, args: &[SType], params: &
 /// parameters, and local effects (`Fail<Text>`) become "#<hash>[args]" atoms. `set` is where
 /// the set is written, when it is a definition's own.
 fn resolve_effects(effects: &[String], params: &[String], pos: Pos, at: Option<&SType>, set: Option<Span>, ctx: Option<&dyn NameCtx>) -> RResult<Vec<String>> {
+    let pos = set.map_or(pos, |s| s.start);
     let mut out = Vec::new();
     // The local effects so far: their type's hash, their atom, and how they are written.
     let mut local: Vec<(String, String, &str)> = Vec::new();
@@ -712,10 +712,11 @@ fn resolve_effects(effects: &[String], params: &[String], pos: Pos, at: Option<&
                     format!("unknown effect `{name}`"),
                     Some(pos),
                     detail(&[("name", json!(name))]),
-                    DiagParts { span: at.map(st_span), ..Default::default() }
+                    DiagParts { span: set.or(at.map(st_span)), ..Default::default() }
                         .id("S0402")
                         .label("not a local effect")
-                        .note("only local effects (declared with `effect Name<a> { ... }`, or the builtin `Fail<e>`) take type arguments"),
+                        .note("only local effects (declared with `effect Name<a> { ... }`, or the builtin `Fail<e>`) take type arguments")
+                        .help(ctx.map(|c| similar_effect(name, &effects_in(c))).unwrap_or_default()),
                 ));
             };
             let a = effect_args(c, &h, name, args, params, pos, false)?;
@@ -742,10 +743,11 @@ fn resolve_effects(effects: &[String], params: &[String], pos: Pos, at: Option<&
                     format!("unknown effect parameter `{e}`"),
                     Some(pos),
                     detail(&[("name", json!(e))]),
-                    DiagParts { span: at.map(st_span), ..Default::default() }
+                    DiagParts { span: set.or(at.map(st_span)), ..Default::default() }
                         .id("S0311")
                         .label("not declared")
-                        .note("lowercase names in an effect set are effect parameters; declare them after the function name, as in `fn map<a, b, e>(xs: List<a>, f: fn(a) -> b / {e}): List<b> / {e}`"),
+                        .note("lowercase names in an effect set are effect parameters; declare them after the function name, as in `fn map<a, b, e>(xs: List<a>, f: fn(a) -> b / {e}): List<b> / {e}`")
+                        .help(ctx.and_then(|c| effects_in(c).into_iter().find(|k| k.eq_ignore_ascii_case(e))).map(|k| Help::msg(format!("the effect is `{k}`, with a capital letter"))).into_iter().collect()),
                 ));
             };
             out.push(eff_param(i));
@@ -762,11 +764,28 @@ fn resolve_effects(effects: &[String], params: &[String], pos: Pos, at: Option<&
     Ok(out)
 }
 
+/// The names of the language's effects: those that an environment grants, and all.
+pub(crate) fn effect_names() -> (Vec<String>, Vec<String>) {
+    let granted: Vec<String> = tables().effects.iter().map(|(n, _)| n.clone()).collect();
+    let local = tables().typedefs.iter().filter(|(_, t)| t.effect).map(|(n, _)| n.clone());
+    let all = granted.iter().cloned().chain(local).collect();
+    (granted, all)
+}
+
+/// The names of all effects that code here can use.
+fn effects_in(ctx: &dyn NameCtx) -> Vec<String> {
+    let mut known = effect_names().1;
+    known.extend(ctx.all_names().into_iter().filter(|n| effect_key_of(ctx, n).is_some()));
+    known
+}
+
+fn similar_effect(name: &str, known: &[String]) -> Vec<Help> {
+    suggest(name, known).first().map(|s| Help::msg(format!("an effect with a similar name exists: `{s}`"))).into_iter().collect()
+}
+
 /// A type names an effect that there is none of.
 fn unknown_effect(name: &str, pos: Pos, at: Option<&SType>, ctx: &dyn NameCtx) -> Box<ShadowError> {
-    let granted: Vec<String> = tables().effects.iter().map(|(n, _)| n.clone()).collect();
-    let mut known = granted.clone();
-    known.extend(ctx.all_names().into_iter().filter(|n| effect_key_of(ctx, n).is_some()));
+    let granted = effect_names().0;
     err(
         "resolve",
         format!("unknown effect `{name}`"),
@@ -776,7 +795,7 @@ fn unknown_effect(name: &str, pos: Pos, at: Option<&SType>, ctx: &dyn NameCtx) -
             .id("S0402")
             .label("not an effect")
             .note(format!("effects are {}, and those declared with `effect`", tick_list(&granted)))
-            .help(suggest(name, &known).first().map(|s| Help::msg(format!("an effect with a similar name exists: `{s}`"))).into_iter().collect()),
+            .help(similar_effect(name, &effects_in(ctx))),
     )
 }
 
@@ -1377,7 +1396,7 @@ fn resolve_impl_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TermDef> {
         tparams: (!tparams.is_empty()).then_some(tparams),
         impl_: Some(Impl { trait_: tk, named: *named }),
         labels: None,
-        spans: Some(Arc::new(DeclSpans { name: Span::start(pos), ret: st_span(shead), eff: None, params: None })),
+        spans: Some(Arc::new(DeclSpans { name: Span::start(pos), ret: st_span(shead), ..Default::default() })),
     })
 }
 
@@ -1496,19 +1515,17 @@ pub const CTX_TYPES: [&str; 2] = ["Router", "Route"];
 /// Builtin types with a message parameter, which may be written bare.
 const MSG_TYPES: [&str; 2] = ["Html", "Attribute"];
 
+/// The types of a function's parameters, what it returns, and its type parameters, with a name for
+/// the events of its markup, and where the bare names that stand for them end.
+type WithEvents = (Vec<SType>, SType, Vec<STParam>, Vec<Pos>);
+
 /// Bare `Html` and `Attribute` in a function's signature mean `Html<msg>` for a type
 /// parameter the function gets, when its result is markup (bare `Html` somewhere in the return
 /// type): such a function fits in any view, and passes its parameters' events through. When the
 /// result is not markup (a `Response`, `Text`), events could go nowhere, so a bare `Html`
 /// parameter means `Html<Never>`, as it does everywhere else: `fn shell(body: Html): Response`
-/// can hand `body` to `Response.html`. Returns (params' types, ret, tparams) to use.
-fn implicit_msg(
-    params: &[crate::surface::SParam],
-    ret: &SType,
-    tparams: &Option<Vec<STParam>>,
-    pos: Pos,
-    ctx: &dyn NameCtx,
-) -> Option<(Vec<SType>, SType, Vec<STParam>)> {
+/// can hand `body` to `Response.html`.
+fn implicit_msg(params: &[crate::surface::SParam], ret: &SType, tparams: &Option<Vec<STParam>>, pos: Pos, ctx: &dyn NameCtx) -> Option<WithEvents> {
     // Those that are the builtins: not a type of the program's own with that name.
     let msg_types: Vec<String> =
         MSG_TYPES.iter().flat_map(|n| ctx.type_(n).is_none().then(|| n.to_string()).into_iter().chain([format!("builtin.{n}")])).collect();
@@ -1519,19 +1536,19 @@ fn implicit_msg(
         name = format!("msg{i}");
         i += 1;
     }
-    let mut used = false;
-    fn fix(t: &SType, bare: &[String], name: &str, used: &mut bool) -> SType {
+    let mut found = vec![];
+    fn fix(t: &SType, bare: &[String], name: &str, found: &mut Vec<Pos>) -> SType {
         match t {
             SType::Fn { params, ret, effects, pos, end } => SType::Fn {
-                params: params.iter().map(|p| fix(p, bare, name, used)).collect(),
-                ret: Box::new(fix(ret, bare, name, used)),
+                params: params.iter().map(|p| fix(p, bare, name, found)).collect(),
+                ret: Box::new(fix(ret, bare, name, found)),
                 effects: effects.clone(),
                 pos: *pos,
                 end: *end,
             },
             SType::Name { name: n, args, pos, end, label } => {
                 if bare.contains(n) && args.is_empty() {
-                    *used = true;
+                    found.push(Pos::new(pos.line, pos.col + n.len() as u32));
                     return SType::Name {
                         name: n.clone(),
                         args: vec![SType::Name { name: name.to_string(), args: vec![], pos: *pos, end: None, label: None }],
@@ -1543,19 +1560,19 @@ fn implicit_msg(
                 if args.is_empty() {
                     return t.clone();
                 }
-                SType::Name { name: n.clone(), args: args.iter().map(|a| fix(a, bare, name, used)).collect(), pos: *pos, end: *end, label: label.clone() }
+                SType::Name { name: n.clone(), args: args.iter().map(|a| fix(a, bare, name, found)).collect(), pos: *pos, end: *end, label: label.clone() }
             }
             SType::Effects { .. } => t.clone(),
         }
     }
-    let r = fix(ret, &msg_types, &name, &mut used);
-    if !used {
+    let r = fix(ret, &msg_types, &name, &mut found);
+    if found.is_empty() {
         return None;
     }
-    let ps: Vec<SType> = params.iter().map(|p| fix(&p.ty, &msg_types, &name, &mut used)).collect();
+    let ps: Vec<SType> = params.iter().map(|p| fix(&p.ty, &msg_types, &name, &mut found)).collect();
     let mut tps = tparams.clone().unwrap_or_default();
     tps.push(STParam { name, bounds: vec![], bounds_at: vec![], pos });
-    Some((ps, r, tps))
+    Some((ps, r, tps, found))
 }
 
 /// Resolve a function, test or impl declaration.
@@ -1579,9 +1596,9 @@ pub fn resolve_term_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<(TermDef, bool)
         }
         Decl::Fn { params: sparams, ret: sret, effects, body, pos, eff_span, tparams: stps, .. } => {
             let fixed = implicit_msg(sparams, sret, stps, *pos, ctx);
-            let (ptypes, ret_t, stps): (Vec<SType>, SType, Vec<STParam>) = match fixed {
+            let (ptypes, ret_t, stps, bare) = match fixed {
                 Some(f) => f,
-                None => (sparams.iter().map(|p| p.ty.clone()).collect(), sret.clone(), stps.clone().unwrap_or_default()),
+                None => (sparams.iter().map(|p| p.ty.clone()).collect(), sret.clone(), stps.clone().unwrap_or_default(), vec![]),
             };
             let mut r = Resolver::new(ctx);
             let mut sig_types: Vec<&SType> = ptypes.iter().collect();
@@ -1617,6 +1634,7 @@ pub fn resolve_term_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<(TermDef, bool)
                 ret: st_span(&ret_t),
                 eff: *eff_span,
                 params: Some(sparams.iter().map(|p| name_span(p.pos, &p.name).unwrap_or(Span::start(*pos))).collect()),
+                bare,
             };
             Ok((
                 TermDef {
@@ -1956,7 +1974,15 @@ impl<'a> Resolver<'a> {
                 let el = self.expr(el, scope)?;
                 k(ExprKind::If { c: Box::new(c), t: Box::new(t), e: Box::new(el) })
             }
-            SExprKind::Block { stmts, result } => self.block(stmts, result.as_deref(), scope, None),
+            SExprKind::Block { stmts, result } => {
+                let mut block = self.block(stmts, result.as_deref(), scope, None)?;
+                if !stmts.is_empty()
+                    && let Some(first) = &mut block.span
+                {
+                    Arc::make_mut(first).inner = Some(sp(e));
+                }
+                Ok(block)
+            }
             SExprKind::Match { scrut, cases, trailing_comma } => {
                 let scrut = self.expr(scrut, scope)?;
                 let mut out = Vec::new();
@@ -2305,7 +2331,7 @@ impl<'a> Resolver<'a> {
         Ok(match p {
             SPat::Wild => Pat::Wild,
             SPat::Bind { name } => Pat::Bind { n: name.clone() },
-            SPat::Lit { v } => Pat::Lit { v: lit_value(v) },
+            SPat::Lit { v, at } => Pat::Lit { v: lit_value(v), span: Some(*at) },
             SPat::Ctor { name, args, pos } => {
                 let span = Span::new(*pos, Pos::new(pos.line, pos.col + jlen(name)));
                 let types = self.types_with(name);

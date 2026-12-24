@@ -398,7 +398,7 @@ const GUESSES: &[usize] = &[11, 49, 53, 57, 63, 65, 67, 71];
 /// called here, how it is converted, which names the module has. The corpus has less of that, and
 /// worse guesses. The errors must be the same, of the same definitions and at the same places.
 fn says_more(got: &Value, want: &Value) -> bool {
-    const SAID: &[&str] = &["S0201", "S0202", "S0203", "S0301", "S0302", "S0303", "S0307", "S0312", "S0401"];
+    const SAID: &[&str] = &["S0201", "S0202", "S0203", "S0301", "S0302", "S0303", "S0307", "S0312", "S0401", "S0402"];
     fn facts(v: &Value) -> Value {
         match v {
             Value::Object(m) if v["id"].is_string() => {
@@ -414,7 +414,9 @@ fn says_more(got: &Value, want: &Value) -> bool {
                 if SAID.contains(&id) {
                     m.retain(|k, _| !["message", "label", "help", "notes", "suggestions"].contains(&k.as_str()));
                 }
-                if id == "S0320" {
+                // What isn't declared in an effect set stands there, not where the function starts.
+                let in_a_set = v["message"].as_str().is_some_and(|m| m.starts_with("unknown effect parameter"));
+                if id == "S0320" || in_a_set {
                     m.retain(|k, _| !["pos", "span", "help"].contains(&k.as_str()));
                 }
                 Value::Object(m)

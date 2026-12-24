@@ -731,6 +731,10 @@ impl TypeEnv for Env<'_> {
         let d = self.pending.get(&own).map(|p| p.d.clone()).or_else(|| self.cb.term_for_error(self.ns.get(&own)?))?;
         Some(Named { sig: d.sig.clone(), written: print_sig(&d, self) })
     }
+    fn effects(&self) -> Vec<String> {
+        let is_effect = |h: &str| matches!(self.cb.try_def(h).as_deref(), Some(Def::Type(t)) if t.effect);
+        self.ns.iter().filter(|(_, h)| is_effect(h)).map(|(n, _)| n.strip_prefix("std.").unwrap_or(n).to_string()).collect()
+    }
     fn text(&self, at: &Span) -> Option<String> {
         self.source.map(|s| shadow_lang::lint::text_at(s, at))
     }

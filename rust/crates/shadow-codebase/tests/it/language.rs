@@ -1244,6 +1244,81 @@ async fn code_inside_code_of_its_kind_prints_in_time() {
 }
 
 #[tokio::test]
+async fn what_markup_does_not_take_prints_as_calls() {
+    let mut cb = codebase().await;
+    let src = r#"
+fn framed(): Html { Html.el("iframe", [Html.attr("srcdoc", "x")], []) }
+
+fn script(): Html { Html.el("script", [], [Html.text("x")]) }
+
+fn broken(): Html { Html.el("br", [], [Html.text("x")]) }
+
+fn icon(): Html { <link rel={"Preconnect icon"} href="/a.png" /> }
+
+fn named(t: Text): Html { <div>{Html.el(t, [Html.attr("nonce", t)], [])}<p nonce={t}>hi</p></div> }
+"#;
+    assert_eq!(edit(&mut cb, src).await, Ok(false));
+    for (name, has) in [
+        ("framed", r#"Html.el("iframe", [Html.attr("srcdoc", "x")], [])"#),
+        ("script", r#"Html.el("script", [], [Html.text("x")])"#),
+        ("broken", r#"Html.el("br", [], [Html.text("x")])"#),
+        // Written as a text it would be refused.
+        ("icon", r#"<link rel={"Preconnect icon"} href="/a.png" />"#),
+        ("named", r#"Html.el(t, [Html.attr("nonce", t)], [])"#),
+    ] {
+        let v = view(&mut cb, name).await;
+        assert!(v.contains(has), "{name} printed as\n{v}");
+        round_trips(&mut cb, &[name]).await;
+    }
+}
+
+#[tokio::test]
+async fn an_else_that_is_an_if_or_comes_after_one_reads_back() {
+    let mut cb = codebase().await;
+    let src = r#"
+fn after(b: Bool): Int { let 1 = (if b { 1 } else { 2 }) else { 3 }; 4 }
+
+fn matched(o: Option<Int>): Int { let Some(x) = (match o { Some(y) => Some(y + 1), None => None }) else { 3 }; x }
+
+fn inside(b: Bool, c: Bool): Int { let 1 = (if b { 1 } else { 2 }) else { if c { 3 } else { 4 } }; 5 }
+"#;
+    assert_eq!(edit(&mut cb, src).await, Ok(false));
+    round_trips(&mut cb, &["after", "matched", "inside"]).await;
+}
+
+#[tokio::test]
+async fn a_type_names_effects_and_origins_that_come_after_it() {
+    let mut cb = codebase().await;
+    let types = [
+        "type Asker = { f: fn() -> Int / {Ask} }",
+        "type Fetcher = { get: fn(Text) -> Response / {Net<Api>, Fail<Reason>} }",
+        "type Setup<e> = { run: fn() -> Int / {e} }",
+        "type Both = { setup: Setup<{Ask}> }",
+        "trait Runner<a> { fn go(x: a): Int / {Ask} }",
+        "effect Outer { fn outer(): Both }",
+        "effect Ask { fn ask(): Int }",
+        "type Reason = Slow | Gone",
+        "origin Api = \"https://api.example.com\"",
+    ];
+    assert_eq!(edit(&mut cb, &types.join("\n")).await, Ok(false));
+    // The other way around it is the same code.
+    let last_first: Vec<&str> = types.iter().rev().copied().collect();
+    assert_eq!(edit(&mut cb, &last_first.join("\n")).await, Ok(true));
+    let uses = "fn asked(a: Asker): Int / {Ask} { let f = a.f; f() + Ask.ask() }";
+    assert_eq!(edit(&mut cb, uses).await, Ok(false));
+    round_trips(&mut cb, &["Asker", "Fetcher", "Both", "Runner", "Outer", "asked"]).await;
+    // Two that need each other.
+    let ring = "type Loop = { f: fn() -> Int / {Round} }\neffect Round { fn round(): Loop }";
+    let e = edit_err(&mut cb, ring).await;
+    assert!(e.contains("S0310") && e.contains("`Loop` and `Round` refer to each other"), "{e}");
+    // Two types get along as the help says.
+    let e = edit_err(&mut cb, "type Tree = { kids: List<Node> }\ntype Node = { tree: Tree, n: Int }").await;
+    assert!(e.contains("give `Node` a type parameter") && e.contains("write `Node<Tree>` in `Tree`"), "{e}");
+    let kids = "type Tree = { kids: List<Node<Tree>> }\ntype Node<a> = { tree: a, n: Int }\nfn leaf(): Tree { Tree { kids: [] } }";
+    assert_eq!(edit(&mut cb, kids).await, Ok(false));
+}
+
+#[tokio::test]
 async fn a_number_prints_with_every_digit() {
     let mut cb = codebase().await;
     let src = r#"

@@ -76,7 +76,11 @@ pub enum SPat {
     #[serde(rename = "bind")]
     Bind { name: String },
     #[serde(rename = "lit")]
-    Lit { v: LitV },
+    Lit {
+        v: LitV,
+        #[serde(skip)]
+        at: Span,
+    },
     #[serde(rename = "ctor")]
     Ctor { name: String, args: Vec<SPat>, pos: Pos },
 }
@@ -261,6 +265,9 @@ pub struct SExpr {
     /// Where each part of a path stands, if it has more than one: `a.b` may go over two lines.
     #[serde(skip)]
     pub parts_at: Vec<Span>,
+    /// The value of a field that is written without one: the `name` of `T { name }`.
+    #[serde(skip)]
+    pub short: bool,
 }
 
 /// The most levels that code may nest (S0109). A level is one to three levels of the JSON it is
@@ -313,7 +320,7 @@ impl SExprKind {
 impl SExpr {
     pub fn new(kind: SExprKind, pos: Pos) -> SExpr {
         let levels = kind.levels();
-        SExpr { kind, pos, start: None, end: None, levels, outer: None, parts_at: vec![] }
+        SExpr { kind, pos, start: None, end: None, levels, outer: None, parts_at: vec![], short: false }
     }
     pub fn with_end(mut self, end: Pos) -> SExpr {
         self.end = Some(end);

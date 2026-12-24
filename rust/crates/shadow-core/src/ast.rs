@@ -118,7 +118,8 @@ pub struct TParam {
     pub bounds: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Equality ignores where it is.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "p")]
 pub enum Pat {
     #[serde(rename = "wild")]
@@ -127,7 +128,12 @@ pub enum Pat {
     Bind { n: String },
     /// A number, text or boolean literal.
     #[serde(rename = "lit")]
-    Lit { v: Value },
+    Lit {
+        v: Value,
+        /// Where it is, on code being checked. Never stored.
+        #[serde(skip)]
+        span: Option<Span>,
+    },
     #[serde(rename = "ctor")]
     Ctor {
         ctor: String,
@@ -140,6 +146,18 @@ pub enum Pat {
         #[serde(skip)]
         of: Vec<String>,
     },
+}
+
+impl PartialEq for Pat {
+    fn eq(&self, o: &Pat) -> bool {
+        match (self, o) {
+            (Pat::Wild, Pat::Wild) => true,
+            (Pat::Bind { n }, Pat::Bind { n: m }) => n == m,
+            (Pat::Lit { v, .. }, Pat::Lit { v: w, .. }) => v == w,
+            (Pat::Ctor { ctor, args, .. }, Pat::Ctor { ctor: c, args: a, .. }) => ctor == c && args == a,
+            _ => false,
+        }
+    }
 }
 
 /// The placeholder type of a lambda parameter written without one, until the checker fills it in.
@@ -155,13 +173,20 @@ pub struct Param {
     pub inferred: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Equality ignores where it is.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Case {
     pub pat: Pat,
     pub body: Expr,
     /// The whole arm, on code being checked. Never stored.
     #[serde(skip)]
     pub span: Option<Span>,
+}
+
+impl PartialEq for Case {
+    fn eq(&self, o: &Case) -> bool {
+        self.pat == o.pat && self.body == o.body
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -204,7 +229,8 @@ pub struct NodeSpan {
     /// The value of a `let` statement.
     pub value: Option<Span>,
     /// What a field is read from, the left side of an operator or its only one, or what stands
-    /// between the parentheses of a call: with the parentheses around it.
+    /// between the parentheses of a call: with the parentheses around it. Of the first statement
+    /// of a block: the block, with its braces.
     pub inner: Option<Span>,
     /// The definition that a path `link.expired` would name, were `link` not a local.
     pub hides: Option<Box<str>>,
@@ -225,6 +251,8 @@ pub struct DeclSpans {
     pub eff: Option<Span>,
     /// Parameter names.
     pub params: Option<Vec<Span>>,
+    /// Where each bare `Html` and `Attribute` ends that stands for one with any events.
+    pub bare: Vec<Pos>,
 }
 
 /// A core expression: what it is, and (on code being checked) where it came from.

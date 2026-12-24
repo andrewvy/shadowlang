@@ -3,7 +3,7 @@
 //! `tests/it/parse.rs` checks that over real and mutated programs.
 
 use crate::foreign::{self, Read, What};
-use crate::lexer::{DocLine, Lexed, MARKUP_VOID, ONE_TOO_MANY, PResult, T, Tok, check_delimiters, early, lex_with_docs, perr, too_deep};
+use crate::lexer::{DocLine, Lexed, MARKUP_VOID, ONE_TOO_MANY, PResult, T, Tok, check_delimiters, early_word, lex_with_docs, perr, too_deep};
 use crate::resolve::{NoLabel, no_label};
 use crate::surface::*;
 
@@ -61,7 +61,7 @@ fn event_value(ev: &str, kind: &str) -> String {
 }
 
 /// Elements markup cannot build, with why (kept in step with the runtime's html module).
-fn markup_blocked(tag: &str) -> Option<&'static str> {
+pub(crate) fn markup_blocked(tag: &str) -> Option<&'static str> {
     const PLUGIN: &str = "plugins can run code";
     const FRAME: &str = "use <iframe> instead";
     const ANIM: &str = "SVG animation can rewrite links into scripts";
@@ -80,7 +80,7 @@ fn markup_blocked(tag: &str) -> Option<&'static str> {
     })
 }
 
-fn markup_blocked_attr(name: &str) -> Option<&'static str> {
+pub(crate) fn markup_blocked_attr(name: &str) -> Option<&'static str> {
     let n = name.to_lowercase();
     if n.starts_with("on") {
         return Some("event handler attributes run script, which the page's Content-Security-Policy blocks; use `<form live>` or `live-src` instead");
@@ -292,13 +292,16 @@ impl Parser {
                 )]),
             );
         }
-        let separator = matches!(v, ";" | "," | ":" | "=");
         let what = what.map(|w| format!(" {w}")).unwrap_or_default();
-        let help = if separator {
-            vec![Help::fix(format!("add `{v}`"), vec![Edit { span: Span::at(self.last_end()), text: v.into() }], Applicability::Maybe)]
-        } else {
-            vec![]
+        let text = match v {
+            ";" | "," | ":" => Some(v),
+            "=" if t.pos != self.last_end() => Some(" ="),
+            // Before a `>` that would make a `=>`.
+            "=" if !t.is_sym(">") => Some(" = "),
+            _ => None,
         };
+        let add = |text: &str| Help::fix(format!("add `{v}`"), vec![Edit { span: Span::at(self.last_end()), text: text.into() }], Applicability::Maybe);
+        let help = text.map(add).into_iter().collect();
         self.fail(
             &t,
             format!("expected `{v}`{what}, found {}", describe(&t)),
@@ -1618,7 +1621,7 @@ impl Parser {
             {
                 return Err(e);
             }
-            let start = l.first();
+            let start = l.whole().start;
             l = if t.v == "|>" {
                 Self::pipe(l, r, t.pos, start, self.last_end())
             } else {
@@ -1864,8 +1867,8 @@ impl Parser {
                 }
                 let nt = self.p().clone();
                 let v = if nt.t == T::Text {
-                    let name = an.to_ascii_lowercase();
-                    if let Some(word) = nt.v.split_ascii_whitespace().find(|w| early(&name, w)) {
+                    if let Some(word) = early_word(&an, &nt.v) {
+                        let name = an.to_ascii_lowercase();
                         let why = "it has browsers turn to another site early, which the page's Content-Security-Policy doesn't cover; `live-prefetch` loads the app's own pages early";
                         let parts = DiagParts::default().id("S0111").label("not allowed in markup").note(why);
                         return self.fail(&nt, format!("`{name}` cannot say `{word}`"), parts);
@@ -2090,6 +2093,14 @@ impl Parser {
             if self.is_foreign() {
                 return self.foreign();
             }
+            if KEYWORDS.contains(&t.v.as_str()) {
+                let (text, help) = match t.v.as_str() {
+                    "else" => ("there is no `if` for this `else`", "write `if c { a } else { b }`"),
+                    "let" => ("a `let` is a statement of a block", "put it in a block, as in `{ let x = 5; x + 1 }`"),
+                    _ => ("a definition can't stand in code", "write it outside of every function"),
+                };
+                return self.fail(&t, text, DiagParts::default().label("unexpected here").help(vec![Help::msg(help)]));
+            }
             // Record literal: TypeName { field: expr, ... }, or a qualified one: std.Pair { ... }
             let mut n = 1;
             while self.is_sym_at(".", n) && self.peek(n + 1).t == T::Ident {
@@ -2131,7 +2142,8 @@ impl Parser {
                             // `T { name }` takes the local `name`.
                             let end = self.last_end();
                             short.push(f.clone());
-                            fields.push((f.clone(), SExpr::new(SExprKind::Path { parts: vec![f] }, fpos).with_end(end)));
+                            let value = SExpr::new(SExprKind::Path { parts: vec![f.clone()] }, fpos).with_end(end);
+                            fields.push((f, SExpr { short: true, ..value }));
                         } else {
                             self.expect_sym(":", Some(&format!("after the field name `{f}`")))?;
                             fields.push((f, self.expr(1)?));
@@ -2341,20 +2353,22 @@ impl Parser {
             self.next();
             return Ok(SPat::Wild);
         }
-        if t.t == T::Int {
-            return Ok(SPat::Lit { v: LitV::Num(self.int(false)?) });
-        }
-        if self.is_sym("-") && self.peek(1).t == T::Int {
+        let literal = if t.t == T::Int {
+            Some(LitV::Num(self.int(false)?))
+        } else if self.is_sym("-") && self.peek(1).t == T::Int {
             self.next();
-            return Ok(SPat::Lit { v: LitV::Num(self.int(true)?) });
-        }
-        if t.t == T::Text {
+            Some(LitV::Num(self.int(true)?))
+        } else if t.t == T::Text {
             self.next();
-            return Ok(SPat::Lit { v: LitV::Text(t.v) });
-        }
-        if t.is_ident("true") || t.is_ident("false") {
+            Some(LitV::Text(t.v.clone()))
+        } else if t.is_ident("true") || t.is_ident("false") {
             self.next();
-            return Ok(SPat::Lit { v: LitV::Bool(t.v == "true") });
+            Some(LitV::Bool(t.v == "true"))
+        } else {
+            None
+        };
+        if let Some(v) = literal {
+            return Ok(SPat::Lit { v, at: Span::new(t.pos, self.last_end()) });
         }
         if self.ctor_here().is_some() {
             let name = self.dotted_name("a constructor name")?;

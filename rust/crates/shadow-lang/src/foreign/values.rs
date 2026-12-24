@@ -209,7 +209,9 @@ impl Place<'_> {
         if self.name(-1) == "else" {
             let end = self.end_of_value(self.at);
             let edits = vec![insert(t.pos, "{ "), insert(self.t(end - 1).end, " }")];
-            return (end > self.at).then(|| says(BLOCKS, t.span(), "expected `{`", vec![maybe("put it in braces", edits)]))?;
+            // The other `else` is that of a `let`.
+            let text = if self.is(-2, "}") { BLOCKS } else { "what follows an `else` is a block" };
+            return (end > self.at).then(|| says(text, t.span(), "expected `{`", vec![maybe("put it in braces", edits)]))?;
         }
         if t.is_sym("{") && matches!(self.name(-1), "do" | "begin" | "unsafe") {
             let word = self.tok(-1)?;
@@ -227,7 +229,10 @@ impl Place<'_> {
             return says("the arms of a `match` stand in braces", t.span(), "expected `{`", vec![help]);
         }
         if !before.is_ident("if") {
-            return None;
+            // `n > 9 { a } else { b }`. A `T { name }` may be a record.
+            let is_branch = t.is_sym("{") && self.t(self.close_of(self.at) + 1).is_ident("else") && !upper(self.t(self.at - 1));
+            let help = || vec![maybe("write `if` before the condition", vec![insert(self.t(first).pos, "if ")])];
+            return is_branch.then(|| says("there is no `if` for this block and its `else`", self.span(first, self.at), "a condition", help()))?;
         }
         // The branches go into braces, if both are there.
         let word = t.is_ident("then") || t.is_sym(":");

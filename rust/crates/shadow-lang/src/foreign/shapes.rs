@@ -183,7 +183,7 @@ impl Place<'_> {
 
 impl Place<'_> {
     pub(super) fn definitions(&self) -> Found {
-        self.after_signature().or_else(|| self.member()).or_else(|| self.type_declaration()).or_else(|| self.top())
+        self.after_signature().or_else(|| self.member()).or_else(|| self.type_declaration()).or_else(|| self.after_a_name()).or_else(|| self.top())
     }
 
     /// `fn a(): Int = 1`, `fn a(): Int => 1`, `fn a(): Int with Db`, `fn a(x: Int = 1)`,
@@ -333,6 +333,44 @@ impl Place<'_> {
             return says("what a constructor holds has no names", t.span(), "expected `(`", vec![help]);
         }
         None
+    }
+
+    /// `type Box[a] = ..`, `type Box(a) = ..`, `type Box a = ..`, `fn first[a](xs: List<a>)`,
+    /// `type Job(id: Int)` and `type Price(Int)`.
+    fn after_a_name(&self) -> Found {
+        const SAYS: &str = "type parameters stand in `< >`";
+        let t = self.tok(0).filter(|_| self.around(self.at).is_none() && self.at >= 2)?;
+        let of_type = self.name(-2) == "type";
+        let is_parameter = |i: usize| self.t(i).t == T::Ident && !upper(self.t(i));
+        let (name, before) = (self.name(-1), self.tok(-1)?.end);
+        let held = (self.at..self.toks.len()).take_while(|&i| is_parameter(i)).count();
+        if of_type && held > 0 && self.is(held as isize, "=") {
+            let mut edits = vec![replace(Span::new(before, t.pos), "<")];
+            edits.extend((1..held).map(|i| insert(self.t(self.at + i - 1).end, ",")));
+            edits.push(insert(self.t(self.at + held - 1).end, ">"));
+            return says(SAYS, self.span(self.at, self.at + held), "needs `< >`", vec![surely("write `<..>`", edits)]);
+        }
+        if !(t.is_sym("[") && (of_type || self.name(-2) == "fn") || t.is_sym("(") && of_type) {
+            return None;
+        }
+        let (close, commas) = self.parts(self.at);
+        let (first, last) = (self.t(self.at + 1), self.t(close));
+        if close == self.at + 1 || last.t == T::Eof {
+            return None;
+        }
+        if (self.at + 1..close).all(|i| is_parameter(i) || commas.contains(&i)) {
+            let edits = vec![replace(Span::new(before, t.end), "<"), replace(last.span(), ">")];
+            return says(SAYS, self.span(self.at, close + 1), "needs `< >`", vec![surely("write `<..>`", edits)]);
+        }
+        if t.is_sym("[") || self.t(close + 1).is_sym("=") {
+            return None;
+        }
+        if self.is(2, ":") {
+            let edits = vec![replace(Span::new(before, first.pos), " = { "), replace(Span::new(self.t(close - 1).end, last.end), " }")];
+            return says("the fields of a type stand in braces", t.span(), "expected `= {`", vec![surely("write `= { .. }`", edits)]);
+        }
+        let help = maybe(format!("write `type {name} = {name}(..)`"), vec![insert(before, &format!(" = {name}"))]);
+        upper(first).then(|| says("a type has a constructor for what it holds", t.span(), "expected `=`", vec![help]))?
     }
 
     /// `{ Red, Blue }`, where a type has `Red | Blue`.

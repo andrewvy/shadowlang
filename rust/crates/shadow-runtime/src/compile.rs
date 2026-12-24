@@ -1232,7 +1232,7 @@ impl<'a> Ctx<'a> {
                 self.emit(Ins::Move { dst: b, src: r });
                 binds.push(b);
             }
-            Pat::Lit { v } => {
+            Pat::Lit { v, .. } => {
                 self.lits.push(v.clone());
                 let lit = (self.lits.len() - 1) as u32;
                 fails.push(self.ins.len());

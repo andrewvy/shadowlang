@@ -129,7 +129,7 @@ pub fn takes_all(p: &Pat) -> bool {
 /// A pattern that [left_out] gives, as code writes it.
 pub fn shown(p: &Pat) -> String {
     match p {
-        Pat::Lit { v } => v.to_string(),
+        Pat::Lit { v, .. } => v.to_string(),
         Pat::Ctor { ctor, args, .. } if args.is_empty() => ctor.clone(),
         Pat::Ctor { ctor, args, .. } => format!("{ctor}({})", args.iter().map(shown).collect::<Vec<_>>().join(", ")),
         Pat::Wild | Pat::Bind { .. } => "_".into(),
@@ -148,7 +148,7 @@ fn asks(p: &Pat) -> usize {
 /// The pattern of a constructor, or of a `true` or `false`, which are the constructors of a Bool.
 fn built(ctor: &str, args: Vec<Pat>) -> Pat {
     match ctor {
-        "true" | "false" => Pat::Lit { v: Value::Bool(ctor == "true") },
+        "true" | "false" => Pat::Lit { v: Value::Bool(ctor == "true"), span: None },
         _ => Pat::Ctor { ctor: ctor.into(), args, span: None, of: vec![] },
     }
 }
@@ -193,10 +193,10 @@ impl Tables<'_> {
             // The rows never name every number or text, so there is always one that is left to
             // those that name none.
             let named = match among[at] {
-                Pat::Lit { v } => Some(v),
+                Pat::Lit { v, .. } => Some(v),
                 _ => None,
             };
-            let takes = |p: &Pat| takes_all(p) || matches!(p, Pat::Lit { v } if Some(v) == named);
+            let takes = |p: &Pat| takes_all(p) || matches!(p, Pat::Lit { v, .. } if Some(v) == named);
             let rest: Vec<Row> = rows.iter().filter(|r| takes(r[at])).map(|r| spliced(r, at, vec![])).collect();
             for mut row in self.inside(&rest, &spliced(among, at, vec![]), &spliced(types, at, vec![]), most)? {
                 row.insert(at, among[at].clone());
@@ -236,7 +236,7 @@ fn opened<'p>(row: &[&'p Pat], at: usize, ctor: &str, fields: usize) -> Option<R
     let args = match row[at] {
         Pat::Wild | Pat::Bind { .. } => vec![&Pat::Wild; fields],
         Pat::Ctor { ctor: c, args, .. } if c == ctor => args.iter().collect(),
-        Pat::Lit { v: Value::Bool(b) } if b.to_string() == ctor => vec![],
+        Pat::Lit { v: Value::Bool(b), .. } if b.to_string() == ctor => vec![],
         _ => return None,
     };
     Some(spliced(row, at, args))
@@ -290,13 +290,13 @@ mod tests {
     }
 
     fn number(n: i64) -> Pat {
-        Pat::Lit { v: n.into() }
+        Pat::Lit { v: n.into(), span: None }
     }
 
     fn takes(p: &Pat, v: &Pat) -> bool {
         match (p, v) {
             (Pat::Wild | Pat::Bind { .. }, _) => true,
-            (Pat::Lit { v: a }, Pat::Lit { v: b }) => a == b,
+            (Pat::Lit { v: a, .. }, Pat::Lit { v: b, .. }) => a == b,
             (Pat::Ctor { ctor: a, args: xs, .. }, Pat::Ctor { ctor: b, args: ys, .. }) => a == b && xs.iter().zip(ys).all(|(x, y)| takes(x, y)),
             _ => false,
         }

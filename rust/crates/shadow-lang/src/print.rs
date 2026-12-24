@@ -8,7 +8,8 @@ use crate::core::{
     children, copied_from, eff_param_index, is_eff_param, is_local_eff, map_children, msg_only_param, parse_local_eff, pat_binds, spread_from, typedef_name,
     unversioned, walk_expr, walk_type, written_scalar,
 };
-use crate::parser::bin_prec;
+use crate::lexer::{MARKUP_VOID, early_word};
+use crate::parser::{bin_prec, markup_blocked, markup_blocked_attr};
 use crate::resolve::{NameCtx, value_named};
 use crate::{attributes, defaults};
 use serde_json::Value;
@@ -258,7 +259,7 @@ fn js_len(s: &str) -> usize {
 }
 
 /// A literal as source writes it.
-fn lit_text(v: &Value) -> String {
+pub(crate) fn lit_text(v: &Value) -> String {
     if let Value::Number(n) = v {
         // Builds before 1.0 stored a number above 2^53 as the nearest double. It runs as this Int.
         return n.as_i64().unwrap_or_else(|| n.as_f64().unwrap_or_default() as i64).to_string();
@@ -803,13 +804,14 @@ fn attr_of(a: &Expr) -> Option<Attr<'_>> {
     }
     let c = call_of(a, "Html.attr")?;
     let n = str_of(c.first())?;
-    if !is_attr_name(n) || n.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("on")) {
+    if !is_attr_name(n) || markup_blocked_attr(n).is_some() {
         return None;
     }
     let v = c.get(1)?;
     Some(match str_of(Some(v)) {
         _ if matches!(&v.k, ExprKind::Lit { v: Value::Bool(true), .. }) => Attr::Flag(n),
-        Some(t) => Attr::Text(n, t),
+        Some(t) if early_word(n, t).is_none() => Attr::Text(n, t),
+        Some(_) => Attr::Hole(n.to_string(), v),
         None => Attr::Hole(n.to_string(), v),
     })
 }
@@ -828,14 +830,15 @@ fn kid_of(k: &Expr) -> Option<Kid<'_>> {
 /// still have no markup: see [`is_markup`].
 fn markup_of(e: &Expr) -> Option<Markup<'_>> {
     let (tag, attrs, kids) = match call_of(e, "Html.el") {
-        Some(el) => (str_of(el.first()).filter(|t| is_tag(t))?, list_of(el.get(1))?, el.get(2)),
+        Some(el) => (str_of(el.first()).filter(|t| is_tag(t) && markup_blocked(&t.to_lowercase()).is_none())?, list_of(el.get(1))?, el.get(2)),
         None => ("", &[][..], call_of(e, "Html.fragment")?.first()),
     };
     let attrs = attrs.iter().map(attr_of).collect::<Option<_>>()?;
     let kids = list_of(kids)?.iter().map(kid_of).collect::<Option<Vec<_>>>()?;
-    // Two texts in a row would lex as one.
+    // Two texts in a row would lex as one, and `<br>` has no end.
     let texts = kids.windows(2).any(|w| matches!((&w[0], &w[1]), (Kid::Text(_), Kid::Text(_))));
-    (!texts).then_some(Markup { tag, attrs, kids })
+    let no_end = MARKUP_VOID.contains(&tag) && !kids.is_empty();
+    (!texts && !no_end).then_some(Markup { tag, attrs, kids })
 }
 
 /// What markup stands for.
@@ -911,7 +914,12 @@ fn holds(e: &Expr) -> u32 {
 
 /// `T { name }` in front of `else` would read as `T` and the branch of an `if`: a comma keeps it a record.
 fn before_else(s: String) -> String {
-    let lone = s.strip_suffix(" }").and_then(|t| t.rsplit_once("{ ")).is_some_and(|(_, f)| f.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+    let is_record = |before: &str| {
+        let words = before.trim_end().rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+        words.into_iter().next().is_some_and(|word| word.starts_with(|c: char| c.is_ascii_uppercase()))
+    };
+    let lone = s.strip_suffix(" }").and_then(|t| t.rsplit_once("{ "));
+    let lone = lone.is_some_and(|(before, f)| f.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && is_record(before));
     if lone { format!("{}, }}", &s[..s.len() - 2]) } else { s }
 }
 
@@ -1328,7 +1336,7 @@ impl<'a> Printer<'a> {
                     n.clone()
                 }
             }
-            Pat::Lit { v } => lit_text(v),
+            Pat::Lit { v, .. } => lit_text(v),
             Pat::Ctor { ctor, args, .. } => {
                 if args.is_empty() {
                     ctor.clone()
