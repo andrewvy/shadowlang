@@ -50,7 +50,7 @@ impl Srv {
 
     /// One that is started with more options.
     pub fn with(env: &str, work: &Path, db: &str, more: &[String]) -> Srv {
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port().to_string();
+        let port = crate::ports::free_ports(1).to_string();
         let mut child = Command::new(env!("CARGO_BIN_EXE_shadow"))
             .args(["serve", env, "--port", &port, "--host", "127.0.0.1", "--db", db])
             .args(more)

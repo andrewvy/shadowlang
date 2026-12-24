@@ -14,6 +14,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+#[path = "it/ports.rs"]
+mod ports;
+
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
 }
@@ -446,7 +449,7 @@ impl Drop for Hub {
 }
 
 fn start_hub(work: &Path) -> Hub {
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = ports::free_ports(1);
     let mut child =
         base_cmd(work, &["hub", "serve", "--port", &port.to_string(), "--host", "127.0.0.1"]).stderr(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
     let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
