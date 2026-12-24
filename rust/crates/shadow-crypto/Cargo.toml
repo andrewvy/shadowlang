@@ -13,7 +13,7 @@ pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 subtle = "2"
 ed25519-dalek = { version = "2" }
 p256 = { version = "0.13", features = ["ecdsa"] }
-rsa = { version = "0.9", features = ["sha2"] }
+rsa = { version = "0.10", default-features = false, features = ["encoding", "pkcs1v15"] }
 ml-dsa = "0.1"
 
 [dev-dependencies]

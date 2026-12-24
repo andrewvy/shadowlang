@@ -90,12 +90,12 @@ impl Alg {
     }
 }
 
-fn rsa_key() -> &'static rsa::RsaPrivateKey {
-    static K: OnceLock<rsa::RsaPrivateKey> = OnceLock::new();
+fn rsa_key() -> &'static rsa::PrivateKey {
+    static K: OnceLock<rsa::PrivateKey> = OnceLock::new();
     K.get_or_init(|| {
         use rand_chacha::rand_core::SeedableRng;
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(7);
-        rsa::RsaPrivateKey::new(&mut rng, 2048).unwrap()
+        rsa::PrivateKey::new(&mut rng, 2048).unwrap()
     })
 }
 
@@ -128,7 +128,7 @@ impl Fake {
             Alg::Rs256 => {
                 use rsa::traits::PublicKeyParts;
                 let k = rsa_key().to_public_key();
-                map(&[(int(1), int(3)), (int(3), int(-257)), (int(-1), bytes(&k.n().to_bytes_be())), (int(-2), bytes(&k.e().to_bytes_be()))])
+                map(&[(int(1), int(3)), (int(3), int(-257)), (int(-1), bytes(&k.n_bytes())), (int(-2), bytes(&k.e_bytes()))])
             }
             a => {
                 let pk = shadow_crypto::mldsa::public_key(a.level().unwrap(), &self.seed);
@@ -151,7 +151,7 @@ impl Fake {
             }
             Alg::Rs256 => {
                 use rsa::signature::{SignatureEncoding, Signer};
-                let k = rsa::pkcs1v15::SigningKey::<Sha256>::new(rsa_key().clone());
+                let k = rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha256>::new(rsa_key().clone());
                 k.sign(m).to_vec()
             }
             a => shadow_crypto::mldsa::sign(a.level().unwrap(), &self.seed, m, b"").unwrap(),
