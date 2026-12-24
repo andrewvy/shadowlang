@@ -110,6 +110,8 @@ async fn a_typed_route_says_what_it_takes() {
         type Page<a> = { items: List<a>, next: Option<Int> }
         type BookAt = { id: Int }
         type Find = { q: Text, page: Option<Int>, per: Int }
+        type Words = { q: Text }
+        type Maybe = { q: Option<Text> }
         type Rating = { stars: Int, note: Option<Text> }
         type Agent = { name: Text }
         impl Extract<Agent> { fn extract(req: Request): Result<Agent, HttpError> { Ok(Agent { name: "curl" }) } }
@@ -119,12 +121,15 @@ async fn a_typed_route_says_what_it_takes() {
 
         fn shop.book(at: Path<BookAt>): Result<Option<Book>, HttpError> { Ok(None) }
         fn shop.find(q: Query<Find>): Page<Book> { Page { items: [], next: None } }
+        fn shop.words(q: Query<Words>): Text { q.value.q }
+        fn shop.maybe(q: Query<Maybe>): Text { "" }
         fn shop.home(req: Request): Text { "hi" }
         fn shop.browser(a: Agent): Text { a.name }
         fn shop.add(who: Staff, b: Body<NewBook>): Book { Book { id: 1, title: b.value.title, size: b.value.size, on: shop.day(1) } }
         fn shop.rate(who: Staff, at: Path<BookAt>, f: FormBody<Rating>): Unit { () }
         fn shop.router(): Router { Router.routes([
           Route.get("/", shop.home), Route.get("/agent", shop.browser), Route.get("/books", shop.find), Route.get("/books/:id", shop.book),
+          Route.get("/words", shop.words), Route.get("/maybe", shop.maybe),
           Route.with(shop.clerk, Router.routes([Route.post("/books", shop.add), Route.with(shop.owner, Router.routes([Route.post("/books/:id/:how", shop.rate)]))]))
         ]) }
     "#;
@@ -148,6 +153,8 @@ async fn a_typed_route_says_what_it_takes() {
             "POST /books [200 400 error] body NewBook; guard shop.clerk",
             "GET /books/:id [200 400 404 error] path id: Int",
             "POST /books/:id/:how [204 400 415 any] path id: Int; form note: Option<Text>, stars: Int; guard shop.clerk; guard shop.owner",
+            "GET /maybe [200] query q: Option<Text>",
+            "GET /words [200 400] query q: Text",
         ]
     );
     assert_eq!((app.routes[0].request, app.routes[3].request), (true, false));
@@ -167,7 +174,7 @@ async fn a_typed_route_says_what_it_takes() {
     let oa = shadow_tools::appdocs::openapi(&mut envs, "prod", &map, "Shop").await.unwrap();
     let find = &oa["paths"]["/books"]["get"]["parameters"];
     let find: Vec<String> = find.as_array().unwrap().iter().map(|p| format!("{} {} {} {}", p["in"], p["name"], p["required"], p["schema"]["type"])).collect();
-    assert_eq!(find, [r#""query" "page" false "integer""#, r#""query" "per" true "integer""#, r#""query" "q" false "string""#]);
+    assert_eq!(find, [r#""query" "page" false "integer""#, r#""query" "per" true "integer""#, r#""query" "q" true "string""#]);
     let found = &oa["paths"]["/books"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["properties"];
     assert_eq!(found["items"]["items"]["title"], "Book");
     let add = &oa["paths"]["/books"]["post"];

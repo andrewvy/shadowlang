@@ -219,7 +219,9 @@ async fn answers_as_recorded() {
         if kind == "input" {
             ev["x"] = "milk".into();
         } else if kind == "submit" {
-            ev["x"] = serde_json::json!({ "name": "milk" });
+            // An empty input, as a browser sends it. The recorded event left the text out, which read
+            // as an empty one then and is refused now.
+            ev["x"] = serde_json::json!({ "text": "" });
         }
         ws.send(Message::Text(ev.to_string())).await.unwrap();
         loop {

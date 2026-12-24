@@ -175,6 +175,8 @@ const reading = read => j => {
   try { return tag("Ok", read(j)); } catch (e) { if (e instanceof Misread) return tag("Err", told(e.wrong.map(([at, says]) => (at && at.replace(/^\./, "") + ": ") + says))); throw e; }
 };
 const decode = read => j => { const r = reading(read)(j); return r.$ === "Ok" ? r : tag("Err", { code: "bad_request", message: r.a[0], status: 400 }); };
+// What a box, a choice or another program sends for a Bool, or null.
+const yesOrNo = t => /^(true|on|yes|1)$/i.test(t) || (/^(false|off|no|0)$/i.test(t) ? false : null);
 // A form's fields, as a record has them. One that is left out is its default, and so is a number that is empty.
 const form = fields => got => {
   if (!isObject(got)) return tag("Err", "the form sent no fields");
@@ -182,9 +184,11 @@ const form = fields => got => {
   for (const [name, kind, ...by] of fields) {
     const is = Object.hasOwn(got, name) && typeof got[name] == "string", raw = is ? got[name] : "", empty = !Text_trim(raw), n = kind === 1 || kind === 4 ? Text_toInt(raw) : null;
     if (by.length && (kind === 1 ? empty : !is)) { out[name] = by[0]; continue; }
-    if (kind === 1 && empty) wrong.push(name + " is required");
+    const yes = kind === 2 && is && yesOrNo(Text_trim(raw));
+    if (kind === 1 ? empty : kind === 0 && !is) wrong.push(name + " is required");
     else if ((kind === 1 || kind === 4 && !empty) && n === null) wrong.push(name + " must be a whole number");
-    out[name] = kind === 0 ? raw : kind === 2 ? is && raw !== "false" : empty ? null : kind === 3 ? raw : n;
+    else if (yes === null) wrong.push(name + " must be true or false");
+    out[name] = kind === 0 ? raw : kind === 2 ? yes : empty ? null : kind === 3 ? raw : n;
   }
   return wrong.length ? tag("Err", told(wrong)) : tag("Ok", out);
 };

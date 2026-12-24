@@ -98,24 +98,26 @@ async fn forms_paths_and_a_guards_value_fill_handlers_over_http_and_in_tests() {
     srv.stop().await;
 }
 
-/// Fields that a form leaves out are empty, so something else must not pass as a form without any.
+/// Such a body is no form that leaves out all its fields: the client has to send it another way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_body_that_is_not_a_form_is_refused_as_one() {
     let (srv, _dir) = web::serve_app_granting(APP, &[("ROUTER", "app.router")], &[], web::local()).await;
     let c = reqwest::Client::new();
     let url = format!("http://{}/login", srv.addr);
     let refused = (415, err("unsupported_media_type", "send a form, as application/x-www-form-urlencoded or multipart/form-data"));
+    let lacks = (400, err("bad_request", "form: user is required"));
     let file = "--edge\r\ncontent-disposition: form-data; name=\"user\"\r\n\r\nann\r\n--edge--\r\n";
     for (sent_as, body, want) in [
         (Some("application/x-www-form-urlencoded; charset=UTF-8"), "user=ann", (200, json!("ann -"))),
-        (Some("Application/X-WWW-Form-Urlencoded"), "", (200, json!(" -"))),
+        (Some("Application/X-WWW-Form-Urlencoded"), "user=", (200, json!(" -"))),
+        (Some("application/x-www-form-urlencoded"), "", lacks.clone()),
         (Some("multipart/form-data; boundary=edge"), file, (200, json!("ann -"))),
         (Some("application/json"), r#"{ "user": "ann" }"#, refused.clone()),
         (Some("text/plain"), "user=ann", refused.clone()),
         (None, "user=ann", refused),
         // Without a body it is a form with no fields, whatever it says that it is.
-        (Some("application/json"), "", (200, json!(" -"))),
-        (None, "", (200, json!(" -"))),
+        (Some("application/json"), "", lacks.clone()),
+        (None, "", lacks),
     ] {
         let mut r = c.post(&url).body(body);
         if let Some(t) = sent_as {
@@ -243,15 +245,55 @@ async fn a_field_that_a_request_leaves_out_is_its_default() {
     let found = |q: &str, page: i64, per: Option<i64>, open: bool| Ok(json!({ "open": open, "page": page, "per": per, "q": q }));
     for (sent, want) in [
         ("", found("*", 1, Some(20), false)),
-        ("q=&page=&per=&open=", found("", 1, None, true)),
+        ("q=&page=&per=", found("", 1, None, false)),
         ("q=+x&page=+2&per=5&open=false", found(" x", 2, Some(5), false)),
-        ("page=two", Err("page must be a whole number")),
+        ("page=two&open=", Err("open must be true or false; page must be a whole number")),
     ] {
         let asked = c.get(format!("{base}/find?{sent}")).send().await.unwrap();
         let form = c.post(format!("{base}/find")).header("content-type", "application/x-www-form-urlencoded").body(sent).send().await.unwrap();
         for (what, r) in [("query", asked), ("form", form)] {
             let want = want.clone().map_or_else(|message| (400, err("bad_request", &format!("{what}: {message}"))), |v| (200, v));
             assert_eq!(parts(r).await, want, "{what} {sent}");
+        }
+    }
+    srv.stop().await;
+}
+
+const CHOICES: &str = r#"
+type Pet = { name: Text, age: Int, tame: Bool, note: Option<Text> }
+fn app.find(q: Query<Pet>): Pet { q.value }
+fn app.send(f: FormBody<Pet>): Pet { f.value }
+fn app.hand(req: Request): Result<Pet, HttpError> { let p: Pet = Request.decodeQuery(req)?; Ok(p) }
+fn app.router(): Router { Router.routes([Route.get("/find", app.find), Route.post("/find", app.send), Route.get("/hand", app.hand)]) }
+"#;
+
+/// A name that is misspelled is not an empty text, and a "no" that somebody chose is no yes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_query_and_a_form_are_read_as_they_are_meant_or_refused() {
+    let (srv, _dir) = web::serve_app_granting(CHOICES, &[("ROUTER", "app.router")], &[], web::local()).await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", srv.addr);
+    let pet = |tame: bool| Ok(json!({ "name": "Tom", "age": 3, "tame": tame, "note": null }));
+    let mut sent = vec![
+        ("name=Tom&age=3".to_string(), pet(false)),
+        ("name=&age=3".into(), Ok(json!({ "name": "", "age": 3, "tame": false, "note": null }))),
+        ("nmae=Tom&age=3".into(), Err("name is required")),
+        ("name&age=&tame=".into(), Err("age is required; tame must be true or false")),
+        ("".into(), Err("age is required; name is required")),
+    ];
+    for (words, tame) in [
+        (["true", "on", "yes", "1", "True", "YES", "+on+"], pet(true)),
+        (["false", "off", "no", "0", "False", "NO", "+off+"], pet(false)),
+        (["2", "maybe", "y", "null", "undefined", "tru", "yes+no"], Err("tame must be true or false")),
+    ] {
+        sent.extend(words.map(|word| (format!("name=Tom&age=3&tame={word}"), tame.clone())));
+    }
+    for (sent, want) in sent {
+        let form = c.post(format!("{base}/find")).header("content-type", "application/x-www-form-urlencoded").body(sent.clone()).send();
+        let (asked, hand) = (c.get(format!("{base}/find?{sent}")).send(), c.get(format!("{base}/hand?{sent}")).send());
+        for (what, r) in [("form", form.await), ("query", asked.await), ("query", hand.await)] {
+            let want = want.clone().map_or_else(|message| (400, err("bad_request", &format!("{what}: {message}"))), |v| (200, v));
+            assert_eq!(parts(r.unwrap()).await, want, "{what} {sent}");
         }
     }
     srv.stop().await;
