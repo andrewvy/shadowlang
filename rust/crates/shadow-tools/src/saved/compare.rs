@@ -9,7 +9,7 @@ use futures::future::try_join;
 use indexmap::IndexMap;
 use shadow_codebase::docs::README;
 use shadow_codebase::rehash::moved_to;
-use shadow_codebase::{BranchPtr, Codebase, DocMap, EditRequest, NameHistory, NameVersion, Naming, NsMap, with_visibility};
+use shadow_codebase::{BranchPtr, Codebase, DocMap, EditRequest, NameHistory, NameVersion, Naming, NsMap, PatchOp, with_visibility};
 use shadow_core::hash::common_version;
 use shadow_deploy::env::Environments;
 use shadow_lang::lexer::fingerprint;
@@ -529,9 +529,15 @@ impl Beside<'_> {
             let to = match last {
                 Some(v) if v.op == "rename" => Some(v.name),
                 Some(v) if v.op == "delete" => {
-                    let at = |ns: String| At { ns, docs: self.now.docs.clone() };
-                    let (was, now) = (at(v.base), at(v.result));
-                    renames(&self.side(&was).await?.ns, &self.side(&now).await?.ns, &[]).remove(&v.name)
+                    let (mut gone, mut new) = (NsMap::new(), NsMap::new());
+                    for op in self.envs.cb.get_patch(&v.patch).await?.ops {
+                        match op {
+                            PatchOp::Delete { name, hash } => gone.insert(name, hash),
+                            PatchOp::Add { name, hash } => new.insert(name, hash),
+                            _ => None,
+                        };
+                    }
+                    renames(&gone, &new, &[]).remove(&v.name)
                 }
                 _ => None,
             };
