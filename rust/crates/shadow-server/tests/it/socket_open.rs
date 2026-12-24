@@ -180,6 +180,28 @@ async fn on_open_sends_first() {
     srv.stop().await;
 }
 
+/// Whoever sends it learns why the socket is closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_that_is_too_large_closes_the_socket_with_the_reason() {
+    let (srv, _logs, _envs, _dir) = setup().await;
+    let most = 16 * 1024 * 1024;
+    let mut ws = open(&srv, "/pipe/bo").await;
+    ws.send(Message::Binary(vec![0; most])).await.unwrap();
+    while !matches!(next(&mut ws).await, Message::Binary(b) if b.len() == most) {}
+    for (path, large) in [("/plain/a", Message::Text("a".repeat(most + 1))), ("/pipe/bo", Message::Binary(vec![0; most + 1]))] {
+        let mut ws = open(&srv, path).await;
+        // The server may hang up before it has all of it.
+        let _ = ws.send(large).await;
+        let closed = loop {
+            if let Message::Close(why) = next(&mut ws).await {
+                break why.unwrap();
+            }
+        };
+        assert_eq!((closed.code, &*closed.reason), (CloseCode::Size, "a message may have up to 16 MiB"));
+    }
+    srv.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn on_open_effects_count_like_on_message() {
     let (srv, _logs, mut envs, _dir) = setup().await;

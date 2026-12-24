@@ -17,13 +17,16 @@ fn uploads.all(req: Request): List<Text> {
   List.map(Request.files(req), fn(f: Upload) => "${f.field}=${Bytes.hex(Request.fileBytes(req, f))}")
 }
 
+fn uploads.note(req: Request): Text { "${Text.length(Option.withDefault(Request.form(req, "note"), ""))} and ${List.length(Request.files(req))}" }
+
 // A file that came with no request.
 fn uploads.other(req: Request): Text {
   Bytes.hex(Request.fileBytes(req, Upload { field: "file", filename: "a", contentType: "text/plain", size: 3, sha256: "nope" }))
 }
 "#;
 
-const ROUTES: &[(&str, &str)] = &[("POST /show", "uploads.show"), ("POST /all", "uploads.all"), ("POST /other", "uploads.other")];
+const ROUTES: &[(&str, &str)] =
+    &[("POST /show", "uploads.show"), ("POST /all", "uploads.all"), ("POST /note", "uploads.note"), ("POST /other", "uploads.other")];
 
 async fn setup() -> (Server, tempfile::TempDir) {
     web::serve_app(APP, ROUTES, web::local()).await
@@ -65,5 +68,27 @@ async fn each_file_of_a_request_can_be_read_and_no_other() {
     let (status, body) = send(format!("{base}/all"), &[("f", "a", b"one"), ("f", "b", b"two"), ("g", "c", b"one")]).await;
     assert_eq!((status, body.parse::<serde_json::Value>().unwrap()), (200, serde_json::json!(["f=6f6e65", "f=74776f", "g=6f6e65"])));
     assert_eq!(send(format!("{base}/other"), &[("file", "a", b"one")]).await.0, 500);
+    srv.stop().await;
+}
+
+/// All of a form's body may be text. One that can't be read is refused with the reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_form_with_a_file_has_its_texts_whole_or_is_refused() {
+    let (srv, _dir) = setup().await;
+    let post = async |content_type: &str, body: String| {
+        let r = reqwest::Client::new().post(format!("http://{}/note", srv.addr)).header("content-type", content_type).body(body).send().await.unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    };
+    let form = "multipart/form-data; boundary=edge";
+    let file = "--edge\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a\"\r\n\r\none\r\n";
+    let note = |t: &str| format!("--edge\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\n{t}\r\n");
+    let long = note(&"a".repeat(3_000_000));
+    assert_eq!(post(form, format!("{long}{file}--edge--")).await, (200, "3000000 and 1".into()));
+    assert_eq!(post(form, format!("{}--edge--", file.repeat(1000))).await, (200, "0 and 1000".into()));
+
+    let refused = |why: &str| (400, serde_json::json!({ "error": { "code": "bad_request", "message": why } }).to_string());
+    assert_eq!(post(form, format!("{}--edge--", file.repeat(1001))).await, refused("the form has more than 1000 fields and files"));
+    assert_eq!(post(form, long).await, refused("the form ends before its last boundary"));
+    assert_eq!(post("multipart/form-data", format!("{file}--edge--")).await, refused("the form's content type names no boundary"));
     srv.stop().await;
 }

@@ -144,7 +144,8 @@ const visits = {
     await tell("a value the server hadn't heard about", { t: "patch", from: 1, v: 2, ops: [["a", [1], "value", "server"]] }); await tell("a value after it had", { t: "patch", from: 2, v: 3, ack: 99, ops: [["a", [1], "value", "server2"], ["t", [0], "ho"], ["a", [2], "title", "x"], ["p", [2], ["tail", el("i", {}, "it")]]] });
     await step("submit", () => p.click("#sb")); await step("check", () => p.click("#c")); await step("write", async () => { await p.click("#ta"); await p.run(burst, "xyz"); }); await step("link", () => p.click("#a"));
     await tell("children", { t: "patch", from: 3, v: 4, ops: [["k", [2], [3, 0, el("u", {}, "new"), 1]], ["x", [2], 3], ["r", [0], el("h1", {}, "title")], ["a", [2], "title", null]] }); await tell("text", { t: "patch", from: 4, v: 5, ops: [["t", [5, 0], "from the server"]] });
-    await tell("a patch for another version", { t: "patch", from: 9, v: 10, ops: [] }); await tell("a patch that doesn't fit", { t: "patch", from: 5, v: 6, ops: [["t", [2], "x"]] }); await tell("all of it again", { t: "full", v: 7, c: ["x"] }); await tell("an error", { t: "error", text: "oh no" });
+    await tell("a patch for another version", { t: "patch", from: 9, v: 10, ops: [] }); await tell("a patch that doesn't fit", { t: "patch", from: 5, v: 6, ops: [["t", [2], "x"]] }); await step("more than fits in a message", () => p.run(() => { const i = document.querySelector("#i"), was = i.value; i.value = "\\".repeat(25e5); i.dispatchEvent(new Event("input", { bubbles: true })); i.value = was; }));
+    await tell("all of it again", { t: "full", v: 7, c: ["x"] }); await tell("an error", { t: "error", text: "oh no" });
     await step("hang up", () => { x.sockets.at(-1).destroy(); }); await tell("reload", { t: "reload" });
   },
   // A connection that is lost, with what the reader does before it is there, while it is gone, and after that.
