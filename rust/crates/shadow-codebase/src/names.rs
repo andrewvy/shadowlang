@@ -13,7 +13,9 @@
 //! A name that is kept and holds another hash by now, or is gone, marks code that was left on an
 //! older version (a to-do): it is shown as a hash, and never follows another name that holds it
 //! or comes to hold it. It follows the name it was written with again once it fits what that
-//! holds (see [`crate::behind`]).
+//! holds (see [`crate::behind`]). If that is gone, this takes somebody who gives the name to
+//! something while nothing has it. Where something else has it already, what is gone is kept
+//! under a name that nothing can have ([`gone_name`]), so the code stays on it.
 //!
 //! A library's code is nobody's to edit here. What it calls things is not kept either: it is
 //! read with the library's own names, never with this codebase's.
@@ -335,7 +337,11 @@ impl<'a> Naming<'a> {
         let mut out = IndexMap::new();
         for (h, names) in uses {
             let assumed = self.assumed(of, h);
-            let now = |n: &'b str| if self.ns.contains_key(n) { n } else { self.realiased(n, h).unwrap_or(n) };
+            let now = |n: &'b str| {
+                // Nothing has the name any more that it was.
+                let n = if self.ns.contains_key(plain_name(n)) { n } else { plain_name(n) };
+                if self.ns.contains_key(n) { n } else { self.realiased(n, h).unwrap_or(n) }
+            };
             let names: Option<Vec<&str>> = names.iter().map(|n| n.as_deref().map(now).or(assumed)).collect();
             let Some(names) = names.filter(|names| names.iter().any(|n| Some(*n) != assumed)) else { continue };
             let called = if names.iter().all(|n| *n == names[0]) {
@@ -369,6 +375,34 @@ impl Came {
     }
 }
 
+/// What became of the names that something had before.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Renamed {
+    /// Those that it doesn't have any more, each with its name now.
+    pub names: IndexMap<String, String>,
+    /// Those of what is gone, each with what the code that uses it calls it from then on: another name
+    /// that it has, or a [`gone_name`].
+    pub gone: IndexMap<String, String>,
+}
+
+impl From<IndexMap<String, String>> for Renamed {
+    fn from(names: IndexMap<String, String>) -> Renamed {
+        Renamed { names, gone: IndexMap::new() }
+    }
+}
+
+/// What the code that stays on something calls it which is gone while something else has its name:
+/// nothing can have this one, so the code never comes to use that instead. People read it as the
+/// name that it was ([`plain_name`]).
+pub(crate) fn gone_name(name: &str) -> String {
+    format!("{}~1", plain_name(name))
+}
+
+/// Is this what code calls something that is gone?
+pub(crate) fn is_gone_name(name: &str) -> bool {
+    plain_name(name) != name
+}
+
 /// Where names end up that are renamed in this order.
 pub(crate) fn renamed(renames: &[(String, String)]) -> IndexMap<String, String> {
     let mut was: HashMap<&String, &String> = HashMap::new();
@@ -383,7 +417,7 @@ pub(crate) fn renamed(renames: &[(String, String)]) -> IndexMap<String, String> 
 /// edit says, moved along with the names the edit renames.
 pub(crate) struct Refs<'a> {
     before: Naming<'a>,
-    /// A name before the edit -> the name it has now, for the ones renamed.
+    /// A name before the edit -> the one that code goes by now that uses it, where that is another.
     now: IndexMap<String, String>,
     /// A name now -> the one it had before.
     was: HashMap<String, String>,
@@ -394,6 +428,8 @@ pub(crate) struct Refs<'a> {
     but: Option<HashSet<String>>,
     /// Names that the edit takes away.
     leaving: HashSet<String>,
+    /// Names that nothing had before the edit, with what they hold after it.
+    given: HashMap<String, String>,
     /// What some definitions don't follow (see `changes/parts.rs`).
     pub(crate) stays: Stays,
 }
@@ -402,10 +438,10 @@ pub(crate) struct Refs<'a> {
 pub(crate) type Stays = HashMap<String, HashSet<String>>;
 
 impl<'a> Refs<'a> {
-    /// `now`: the names that were renamed since `before`, each with its name now.
-    pub(crate) fn new(before: Naming<'a>, now: IndexMap<String, String>, came: Came) -> Refs<'a> {
-        let was = now.iter().map(|(was, now)| (now.clone(), was.clone())).collect();
-        Refs { before, now, was, came, but: None, leaving: HashSet::new(), stays: Stays::new() }
+    pub(crate) fn new(before: Naming<'a>, renamed: Renamed, came: Came) -> Refs<'a> {
+        let was = renamed.names.iter().map(|(was, now)| (now.clone(), was.clone())).collect();
+        let now = renamed.names.into_iter().chain(renamed.gone).collect();
+        Refs { before, now, was, came, but: None, leaving: HashSet::new(), given: HashMap::new(), stays: Stays::new() }
     }
 
     /// What used the name `was`, which goes, uses another one from now on that was there too.
@@ -421,6 +457,31 @@ impl<'a> Refs<'a> {
     /// What a name from before the edit is now.
     pub(crate) fn now<'b>(&'b self, name: &'b str) -> &'b str {
         self.now.get(name).map_or(name, String::as_str)
+    }
+
+    /// The names that nothing had before the edit, by what they hold in `ns`, which it leaves.
+    pub(crate) fn give(&mut self, ns: &NsMap) {
+        self.given = ns.iter().filter(|(n, _)| !self.before.ns.contains_key(*n)).map(|(n, h)| (n.clone(), h.clone())).collect();
+    }
+
+    /// Was `of` written with the name `n` of something that is gone, as far as the edit finds it?
+    fn is_gone(&self, n: &str) -> bool {
+        !self.before.ns.contains_key(n) && !self.now.contains_key(n)
+    }
+
+    /// Does `of`, which stayed on something that is gone, go on with what has the name from this edit
+    /// on (`here` says which names there are)? Nobody can tell from the older changes, so the edit
+    /// says it.
+    pub(crate) fn goes_on(&self, of: &str, here: &dyn Fn(&str) -> bool) -> bool {
+        let names = self.kept(of).into_iter().flat_map(|kept| kept.values()).flat_map(Called::names);
+        self.catches_up(of) && names.into_iter().any(|n| n != of && self.is_gone(n) && here(n))
+    }
+
+    /// The same of one that the name holds the same code for: it was written for that, whatever became
+    /// of it since.
+    pub(crate) fn has_again(&self, of: &str, h: &str) -> bool {
+        let kept = self.kept(of).and_then(|kept| kept.get(h)).map(Called::names).unwrap_or_default();
+        !self.came(of) && kept.iter().any(|n| n != of && self.is_gone(n) && self.given.get(n).is_some_and(|now| now == h))
     }
 
     /// What a name of now was before the edit.
@@ -468,7 +529,9 @@ impl<'a> Refs<'a> {
             let names = self.came.says(of, h);
             return names.get(i).or(names.first()).map(String::as_str);
         }
-        let written = || self.before.kept(self.was(of), h, i).map(|n| self.now(n)).filter(|n| !self.leaves(n));
+        // What it was written for is not itself, even if it has the name by now.
+        let other = |n: &&str| *n != of || !self.is_gone(n);
+        let written = || self.before.kept(self.was(of), h, i).filter(other).map(|n| self.now(n)).filter(|n| !self.leaves(n));
         self.catches_up(of).then(written).flatten().or_else(|| self.holds(of, h, i))
     }
 
@@ -484,7 +547,12 @@ impl<'a> Refs<'a> {
             let names = self.came.says(of, h);
             return if names.is_empty() { vec![None] } else { names.iter().cloned().map(Some).collect() };
         }
-        self.before.called(self.was(of), h).into_iter().map(|n| n.map(|n| self.now(n).to_string())).collect()
+        let now = |n: &str| {
+            // Something else may get the name of what is gone. This stays on what it was written for.
+            let is_that = n != of && (self.catches_up(of) || self.given.get(n).is_some_and(|now| now == h));
+            if self.is_gone(n) && !is_that { gone_name(n) } else { self.now(n).to_string() }
+        };
+        self.before.called(self.was(of), h).into_iter().map(|n| n.map(now)).collect()
     }
 
     /// Did this definition come with names of its own?
@@ -517,8 +585,19 @@ impl<'a> Refs<'a> {
     }
 
     /// The hash a name of now held before the edit.
-    pub(crate) fn held(&self, name: &str) -> Option<&String> {
-        self.before.ns.get(self.was(name))
+    pub(crate) fn held(&self, name: &str) -> Option<&'a String> {
+        self.had(name).map(|(_, h)| h)
+    }
+
+    /// What a name of now was before the edit, and what it held.
+    pub(crate) fn had<'b>(&'b self, name: &'b str) -> Option<(&'b str, &'a String)> {
+        let (was, ns) = (self.was(name), self.before.ns);
+        Some((was, ns.get(was)?))
+    }
+
+    /// Is this what something is called now that was there before the edit?
+    pub(crate) fn was_there(&self, name: &str) -> bool {
+        self.held(name).is_some() || self.now.iter().any(|(was, now)| now == name && self.before.ns.contains_key(was))
     }
 
     /// The table that was made as `made`, before the edit: what that name is now, and its hash.
@@ -527,9 +606,9 @@ impl<'a> Refs<'a> {
         Some((self.now(n), h))
     }
 
-    /// Is this the name that code which says nothing else is taken to call `h` by?
-    pub(crate) fn stands_for(&self, name: &str, h: &str) -> bool {
-        self.before.first.get(h).is_some_and(|n| *n == self.was(name))
+    /// Was this the name, before the edit, that code which says nothing else is taken to call `h` by?
+    pub(crate) fn stood_for(&self, was: &str, h: &str) -> bool {
+        self.before.first.get(h).is_some_and(|n| *n == was)
     }
 
     /// The names from before the edit that `ns` has no more, each with what it held.
@@ -537,9 +616,10 @@ impl<'a> Refs<'a> {
         self.before.ns.iter().map(|(n, h)| (self.now(n), h.as_str())).filter(|(n, _)| !ns.contains_key(*n))
     }
 
-    /// The names that hold another hash in `ns` than before the edit.
-    pub(crate) fn moved<'b>(&'b self, ns: &'b NsMap) -> impl Iterator<Item = &'b str> {
-        self.before.ns.iter().map(|(n, h)| (self.now(n), h)).filter(|(n, h)| ns.get(*n).is_some_and(|now| now != *h)).map(|(n, _)| n)
+    /// The names that hold another hash in `ns` than before the edit: what each was before, with that
+    /// hash, and what it is now.
+    pub(crate) fn moved<'b>(&'b self, ns: &'b NsMap) -> impl Iterator<Item = (&'b str, &'b String, &'b str)> {
+        self.before.ns.iter().map(|(n, h)| (n.as_str(), h, self.now(n))).filter(|(_, h, now)| ns.get(*now).is_some_and(|is| is != *h))
     }
 
     /// The hashes whose first name in `after` is not the one they had: code that says nothing
@@ -716,7 +796,7 @@ impl Codebase {
             for called in naming.called(name, &h) {
                 let called = match (called, self.try_def(&h).as_deref()) {
                     (Some(n), _) if naming.ns.get(n) == Some(&h) => continue,
-                    (Some(n), _) => n.to_string(),
+                    (Some(n), _) => plain_name(n).to_string(),
                     (None, Some(Def::Type(t))) => plain_name(&t.name).to_string(),
                     (None, _) => short_hash(&h),
                 };

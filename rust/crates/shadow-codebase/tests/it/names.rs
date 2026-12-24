@@ -342,6 +342,11 @@ async fn code_written_with_a_name_that_is_gone_follows_no_other_name_that_holds_
     cb.back_out(&id, "more", false, "human:me").await.unwrap();
     let n = ns_of(&mut cb, "more").await;
     assert_eq!(calls(&cb.view(&n, "tags").await.unwrap()), ["maxTags", "pageSize"]);
+    cb.fork("less", "other").await.unwrap();
+    let r = cb.merge("more", "other", "human:me").await.unwrap();
+    assert!(r.todos.is_empty(), "{:?}", r.todos);
+    let n = ns_of(&mut cb, "other").await;
+    assert_eq!(calls(&cb.view(&n, "tags").await.unwrap()), ["maxTags", "pageSize"]);
     let r = cb.edit("more", &source("fn maxTags(): Int { 5 }")).await.unwrap();
     assert_eq!(ops(&r), set(["~ maxTags", "> tags"]));
     // Written with the other one, it is that one's.

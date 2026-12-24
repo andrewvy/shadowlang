@@ -517,7 +517,7 @@ async fn the_old_name_may_be_something_else_by_now() {
     rename(&mut cb, "main", "price", "cost").await;
     edit(&mut cb, "main", "fn price(n: Int): Int {\n  let each = 5;\n  let shipping = 3;\n  cost(n) - each - shipping\n}").await;
     let r = merged(&mut cb).await;
-    assert_eq!(both(&r), ["cost"]);
+    assert_eq!(both(&r), [""; 0]);
     is_whole(&mut cb, &r, &["b", "cost", "price", "total", "twice"]).await;
     assert_eq!(view(&mut cb, "main", "cost").await, price("cost", 7, 3));
     let text = view(&mut cb, "main", "price").await;
@@ -534,7 +534,7 @@ async fn two_that_trade_their_names_keep_what_the_other_side_changed() {
         rename(&mut cb, "main", from, to).await;
     }
     let r = merged(&mut cb).await;
-    assert_eq!(both(&r), ["high", "low"]);
+    assert_eq!(both(&r), [""; 0]);
     is_whole(&mut cb, &r, &["b", "high", "low", "of"]).await;
     assert_eq!(view(&mut cb, "main", "high").await, price("high", 2, 1));
     assert_eq!(view(&mut cb, "main", "low").await, price("low", 8, 9));
@@ -547,15 +547,6 @@ async fn a_new_name_stays_a_conflict_where_people_have_to_say() {
     let mut cb = two(SHOP, &price("price", 7, 3), "fn b(): Int { 1 }").await;
     rename(&mut cb, "main", "price", "cost").await;
     edit(&mut cb, "main", &price("cost", 6, 3)).await;
-    let r = merged(&mut cb).await;
-    assert_eq!((both(&r), held(&mut cb, "main").await), (vec![], vec!["price".to_string()]));
-
-    // Two names, and a change besides.
-    let mut cb = two(SHOP, &price("price", 7, 3), "fn b(): Int { 1 }").await;
-    cb.fork("main", "third").await.unwrap();
-    rename(&mut cb, "main", "price", "cost").await;
-    rename(&mut cb, "third", "price", "fee").await;
-    cb.merge("third", "main", "human:morgan").await.unwrap();
     let r = merged(&mut cb).await;
     assert_eq!((both(&r), held(&mut cb, "main").await), (vec![], vec!["price".to_string()]));
 

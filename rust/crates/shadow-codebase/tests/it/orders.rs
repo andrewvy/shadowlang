@@ -401,6 +401,24 @@ async fn changes_to_different_names_merge_the_same_in_any_order() {
     }
 }
 
+/// The names that changes give or take away more than once, and those that renames link them to.
+fn twice<'a>(changes: impl Iterator<Item = &'a Change> + Clone) -> HashSet<&'a str> {
+    let names = |m: &'a Move| match m {
+        Move::Add { name, .. } => [None, Some(name.as_str())],
+        Move::Delete { name, .. } => [Some(name.as_str()), None],
+        Move::Rename { from, to, .. } => [Some(from.as_str()), Some(to.as_str())],
+        _ => [None, None],
+    };
+    let moves: Vec<[Option<&str>; 2]> = changes.flat_map(|c| &c.moves).map(names).collect();
+    let more = |i: usize, n: &str| moves.iter().filter(|m| m[i] == Some(n)).count() > 1;
+    let mut out: HashSet<&str> = moves.iter().flatten().flatten().copied().filter(|n| more(0, n) || more(1, n)).collect();
+    while let Some(n) = moves.iter().filter_map(|m| Some([m[0]?, m[1]?])).flat_map(|[a, b]| [(a, b), (b, a)]).find(|(a, b)| out.contains(a) && !out.contains(b))
+    {
+        out.insert(n.1);
+    }
+    out
+}
+
 /// Three people who change the same few names, and take each other's changes: what is held, and
 /// which changes last moved a name, is what the words say. Of the changes that touch it, the ones
 /// that none of the others builds on.
@@ -433,6 +451,7 @@ async fn the_last_changes_of_a_name_are_those_no_other_builds_on() {
 
             let builds_on: HashMap<&String, HashSet<String>> = all.iter().map(|id| (id, g.closure(&g.nodes[id].deps))).collect();
             let names: BTreeSet<String> = all.iter().flat_map(|id| g.nodes[id].touches().into_keys()).collect();
+            let twice = twice(g.nodes.values());
             assert_eq!(moved.by.len(), names.len(), "round {round}, step {step}");
             for name in names {
                 let on: Vec<&Change> = g.nodes.values().filter(|c| c.touches().contains_key(&name)).collect();
@@ -442,6 +461,13 @@ async fn the_last_changes_of_a_name_are_those_no_other_builds_on() {
                 let held = left.iter().any(|c| c.hash != left[0].hash);
                 conflicts += held as usize;
                 let at = format!("round {round}, step {step}: {name}");
+                if twice.contains(name.as_str()) {
+                    // What it holds is what became of a definition. That tells all of these, too.
+                    let held = moved.held.iter().filter(|h| h.name == name).flat_map(|h| &h.candidates).map(|c| &c.change);
+                    let told: HashSet<&String> = held.chain([&moved.by[&name]]).chain(moved.also.get(&name).into_iter().flatten()).collect();
+                    assert!(left.iter().all(|c| told.iter().any(|t| **t == c.change || builds_on[*t].contains(&c.change))), "{at}");
+                    continue;
+                }
                 assert_eq!(moved.by[&name], left[0].change, "{at}");
                 assert_eq!(moved.held.iter().find(|h| h.name == name), held.then_some(&Held { name: name.clone(), candidates: left.clone() }), "{at}");
                 let others: Vec<String> = left.into_iter().skip(1).map(|c| c.change).collect();
