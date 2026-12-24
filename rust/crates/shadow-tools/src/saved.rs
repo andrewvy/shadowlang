@@ -13,6 +13,7 @@
 mod change;
 mod compare;
 mod gone;
+mod joined;
 mod layout;
 mod made;
 mod news;
@@ -22,7 +23,7 @@ mod placed;
 mod pulled;
 mod whole;
 
-pub use change::{Became, Change, grouped, newer, older, pulls, replacing, who_has};
+pub use change::{Became, Change, grouped, joined, newer, older, pulls, replacing, who_has};
 pub use gone::{left_of, without};
 pub use made::Edit;
 pub use notes::Notes;
@@ -35,6 +36,7 @@ use change::{files_of, going_back, list, saves};
 use compare::{Beside, Side, Verdict, beside, now, now_and_head};
 use gone::remember;
 use indexmap::IndexMap;
+use joined::Joined;
 use news::Version;
 use notes::{At, Saved};
 use parts::{Part, blank, name_span, parts_of};
@@ -73,7 +75,7 @@ pub enum Replace {
     #[default]
     Nothing,
     /// The file has both changes, or goes back to an older version on purpose: what would be
-    /// refused is saved as it says.
+    /// refused is saved as it says. What isn't, as both changes go together, has both.
     Both,
     /// These are saved as the file says, whoever changed them.
     These(Vec<String>),
@@ -108,6 +110,8 @@ pub struct Outcome {
     pub edit: EditResult,
     /// What the branch has newer than the files: it stays.
     pub left: Vec<Change>,
+    /// What both changed, and the branch has with both changes now. The files have only their own.
+    pub joined: Vec<Change>,
     /// The command that goes back to what the files have of that, if somebody may want to.
     pub back: Option<String>,
     /// What somebody else changed last and a file replaced that was never saved here before, so
@@ -131,6 +135,8 @@ struct Sorted {
     saved: Option<Saved>,
     /// What stays as the branch has it, and the version that the file has it from.
     left: Vec<(Change, At)>,
+    /// What is saved with what both changed.
+    joined: Vec<Joined>,
     /// What may stay on an older version of what it uses, by its name on the branch and in the
     /// note, and a version from before that.
     stayed: Vec<(String, String, At)>,
@@ -155,7 +161,10 @@ struct Conflict {
 /// since.
 pub async fn save(envs: &mut Environments, notes: &Notes, files: &[File<'_>], o: &Options<'_>) -> Result<Outcome> {
     let (me, asked) = (o.look(), matches!(o.replace, Replace::Both));
-    for tries in 0.. {
+    // What both changed is put together, unless the result doesn't check.
+    let mut join = true;
+    let mut tries = 0;
+    loop {
         let (now, head) = now_and_head(&mut envs.cb, o.branch).await?.unzip();
         // Who saves a file by its name settles what the branch has two versions of, as the file has
         // it. Who saves all there is may not even have looked at it.
@@ -167,16 +176,21 @@ pub async fn save(envs: &mut Environments, notes: &Notes, files: &[File<'_>], o:
         for file in files {
             let b = now.as_ref().and_then(|now| beside(&mut *envs, notes, *file, o.branch, now.clone(), o.base));
             all.push(match b {
-                Some(b) => b.sorted(o, files.len() == 1, &held).await?,
+                Some(b) => b.sorted(o, files.len() == 1, &held, join).await?,
                 None => Sorted { edit: Edit::of(file), ..Default::default() },
             });
         }
-        if all.iter().any(|f| !f.both.is_empty() || !f.older.is_empty()) {
-            return Err(refusal(files, &all, &now.unwrap_or_default(), &me, o));
-        }
         let base = now.as_ref().map(|now| now.ns.clone());
         let with = EditRequest { author: o.author.into(), intent: o.intent.into(), lints: Some(o.lints.clone()), base, ..Default::default() };
-        let edits: Vec<&Edit> = all.iter().map(|f| &f.edit).collect();
+        if all.iter().any(|f| !f.both.is_empty() || !f.older.is_empty()) {
+            // What is wrong with the files by themselves has nothing to do with what others changed.
+            let own: Vec<&Edit> = all.iter().map(|f| &f.edit).collect();
+            if !join && let Err(e) = Edit::check(&own, &mut envs.cb, &with).await {
+                return Err(e);
+            }
+            return Err(refusal(files, &all, &now.unwrap_or_default(), &me, o));
+        }
+        let edits: Vec<&Edit> = all.iter().flat_map(|f| std::iter::once(&f.edit).chain(f.joined.iter().map(|j| &j.edit))).collect();
         let done = Edit::make(&edits, &mut envs.cb, o.branch, &with).await;
         let left: Vec<Change> = all.iter().flat_map(|f| f.left.iter().map(|(c, _)| c.clone())).collect();
         match done {
@@ -185,10 +199,13 @@ pub async fn save(envs: &mut Environments, notes: &Notes, files: &[File<'_>], o:
                 notes.begin(o.branch, &now.unwrap_or_default());
                 let (gone, away) = remember(&mut envs.cb, notes, files, &all, &edit, o).await;
                 let back = going_back(&saves(&me, &files_of(&left), o.branch), o.author, asked, &left);
-                return Ok(Outcome { edit, left, back, replaced: all.into_iter().flat_map(|f| f.replaced).collect(), gone, away });
+                edit.warnings.retain(|w| w["file"] != "");
+                let joined = all.iter().flat_map(|f| f.joined.iter().map(|j| j.since.0.clone())).collect();
+                return Ok(Outcome { edit, left, joined, back, replaced: all.into_iter().flat_map(|f| f.replaced).collect(), gone, away });
             }
             // Somebody saved in between.
-            Err(e) if e.code == "stale" && tries < 3 => {}
+            Err(e) if e.code == "stale" && tries < 3 => tries += 1,
+            Err(_) if all.iter().any(|f| !f.joined.is_empty()) => join = false,
             Err(mut e) => {
                 if !left.is_empty() {
                     let (file, has) = who_has(&left);
@@ -201,7 +218,6 @@ pub async fn save(envs: &mut Environments, notes: &Notes, files: &[File<'_>], o:
             }
         }
     }
-    unreachable!("the last try returns")
 }
 
 impl Options<'_> {
@@ -219,8 +235,9 @@ impl Options<'_> {
 
 impl Beside<'_> {
     /// What becomes of each part. `alone`: no other file is saved with it. `held`: what the branch
-    /// has two versions of, which stays so unless somebody changed it here.
-    async fn sorted(mut self, o: &Options<'_>, alone: bool, held: &HashSet<String>) -> Result<Sorted> {
+    /// has two versions of, which stays so unless somebody changed it here. `join`: put together what
+    /// both changed, where that goes.
+    async fn sorted(mut self, o: &Options<'_>, alone: bool, held: &HashSet<String>, join: bool) -> Result<Sorted> {
         let mut done = Sorted { saved: self.saved.clone(), ..Default::default() };
         done.said = Some(self.parts.iter().map(|p| (p.key(), p.digest.clone())).collect());
         let mut out = if held.is_empty() || matches!(o.replace, Replace::Both) { HashSet::new() } else { self.untouched(held).await? };
@@ -241,8 +258,20 @@ impl Beside<'_> {
             let anew: Vec<usize> = verdicts.iter().enumerate().filter_map(anew).collect();
             self.mean(&anew, &mut verdicts);
             for (i, v) in verdicts.into_iter().enumerate() {
+                let takes = o.replace.takes(&self.parts[i], &v);
+                // A file that has both changes says the same as the two put together.
+                if join
+                    && !matches!(o.replace, Replace::These(_) if takes)
+                    && let Some(joined) = self.join(i, &v).await?
+                {
+                    out.insert(i);
+                    done.joined.push(joined);
+                    continue;
+                }
+                if takes {
+                    continue;
+                }
                 match v {
-                    _ if o.replace.takes(&self.parts[i], &v) => {}
                     Verdict::Ours => {}
                     Verdict::Theirs(change, at) => {
                         out.insert(i);

@@ -109,6 +109,8 @@ struct Base {
     beside_code: bool,
     /// And nothing else.
     docs_only: bool,
+    /// The file said something of its own beside that version, which the branch got too.
+    own: bool,
 }
 
 /// A file beside a branch.
@@ -172,7 +174,7 @@ impl Beside<'_> {
     /// Nobody touched the branch since the file was saved to it, and all that it has now was in
     /// it then.
     pub(super) fn undisturbed(&self) -> bool {
-        let as_saved = |s: &Saved| s.at == self.now && self.parts.iter().all(|p| s.of(&p.key()).is_some_and(|(_, at)| *at == s.at));
+        let as_saved = |s: &Saved| s.at == self.now && s.own.is_empty() && self.parts.iter().all(|p| s.of(&p.key()).is_some_and(|(_, at)| *at == s.at));
         match &self.base {
             Some(base) => *base == self.now,
             None => self.saved.as_ref().is_some_and(as_saved),
@@ -182,6 +184,11 @@ impl Beside<'_> {
     /// The branch has what the file says: it was saved there, and nobody touched either since.
     pub(super) fn as_saved(&self) -> bool {
         self.undisturbed() && self.saved.as_ref().is_some_and(|s| self.parts.iter().all(|p| s.of(&p.key()).is_some_and(|(said, _)| *said == p.digest)))
+    }
+
+    /// What the file said for a part when that was put together with what the branch had.
+    pub(super) fn own(&self, p: &Part) -> Option<&String> {
+        self.saved.as_ref().filter(|_| self.base.is_none())?.own.get(&p.key())
     }
 
     /// Whether a part reads as it did when it was saved.
@@ -333,7 +340,7 @@ impl Beside<'_> {
             for i in 0..self.parts.len() {
                 let p = &self.parts[i];
                 match self.noted(p) {
-                    Some((_, at)) if at == self.now => {}
+                    Some((_, at)) if at == self.now && self.own(p).is_none() => {}
                     Some((said, at)) => then.entry(at).or_default().push((i, said)),
                     None => match today.says(&mut self.envs.cb, &naming, p, &self.imports).await? {
                         Some(there) if !p.says(&there) => news.push((i, None, there)),
@@ -347,18 +354,19 @@ impl Beside<'_> {
                 let side = self.side(&at).await?;
                 // Code may use something by its new name.
                 if side.ns.keys().all(|n| today.ns.contains_key(n)) {
-                    parts.retain(|(i, _)| !side.has_the_same(&today, &self.parts[*i]));
+                    parts.retain(|(i, _)| self.own(&self.parts[*i]).is_some() || !side.has_the_same(&today, &self.parts[*i]));
                 }
                 let differ: Vec<usize> = parts.iter().map(|(i, _)| *i).collect();
                 self.read_docs(&side, &differ).await;
                 self.read_docs(&today, &differ).await;
                 let was_called = self.envs.cb.naming(&side.ns);
                 for (i, said) in parts {
+                    let own = self.own(&self.parts[i]).is_some();
                     let p = &self.parts[i];
                     let cb = &mut self.envs.cb;
                     let was = side.says(cb, &was_called, p, &self.imports).await?;
                     let there = today.says(cb, &naming, p, &self.imports).await?;
-                    if was == there || there.as_ref().is_some_and(|t| p.says(t)) {
+                    if was == there && !own || there.as_ref().is_some_and(|t| p.says(t)) {
                         continue;
                     }
                     let public = |s: &Side| s.map.public.contains(&p.name);
@@ -366,12 +374,12 @@ impl Beside<'_> {
                     let beside_code = !p.is_code() || both.is_some_and(|(a, b)| a.docs != b.docs) || public(&side) != public(&today);
                     let same = side.hash_of(p) == today.hash_of(p);
                     let docs_only = p.is_code() && both.is_some() && beside_code && same;
-                    let edited = said.as_ref() != Some(&p.digest) && !was.is_some_and(|w| p.says(&w));
+                    let edited = said.as_ref() != Some(&p.digest) && (own || !was.is_some_and(|w| p.says(&w)));
                     if same && !edited && !beside_code && self.envs.cb.is_behind(&naming, &p.name) {
                         self.stayed.push((i, at.clone()));
                         continue;
                     }
-                    let base = Base { at: at.clone(), name: p.name.clone(), hash: side.hash_of(p).cloned(), edited, beside_code, docs_only };
+                    let base = Base { at: at.clone(), name: p.name.clone(), hash: side.hash_of(p).cloned(), edited, beside_code, docs_only, own };
                     match there {
                         Some(there) => news.push((i, Some(base), there)),
                         None => open.push(Open { part: i, base: Some(base), same_code: false }),
@@ -498,7 +506,7 @@ impl Beside<'_> {
         for (name, said, at) in noted {
             let Some(hash) = self.envs.cb.get_ns(&at.ns).await.ok().and_then(|ns| ns.get(&name).cloned()) else { continue };
             if versions.iter().any(|v| v.hash == hash || v.from.as_ref() == Some(&hash)) {
-                return Ok(Some(Base { at, name, hash: Some(hash), edited: said != self.parts[i].digest, beside_code: false, docs_only: false }));
+                return Ok(Some(Base { at, name, hash: Some(hash), edited: said != self.parts[i].digest, beside_code: false, docs_only: false, own: false }));
             }
         }
         Ok(None)
@@ -642,7 +650,7 @@ impl Beside<'_> {
                 // Who names it as it is called now declares another one under its old name.
                 if matches!(&change.became, Became::Renamed(to) if self.parts.iter().any(|p| p.uses(to))) {
                     anew.push(i);
-                } else if !written.is_empty() || b.beside_code || !known {
+                } else if !written.is_empty() || b.beside_code || b.own || !known {
                     verdicts[i] = Verdict::Both(change, Some(b.at));
                 }
             } else if there && self.known() {

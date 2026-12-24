@@ -123,7 +123,7 @@ async fn what_others_changed_in_some_of_them_stays() {
     w.all(&ada, &files).await;
     w.all(&morgan, &files).await;
     let theirs = PARTS.replace("\", \"", "\" and \"");
-    w.all(&morgan, &[("parts.shd", &theirs), ("page.shd", &PAGE.replace("[\"one\"])) }", "[\"one\", \"two\"])) }"))]).await;
+    w.all(&morgan, &[("parts.shd", &theirs), ("page.shd", &PAGE.replace("[\"one\"])) }", "[\"two\"])) }"))]).await;
     let done = w.all(&ada, &[("parts.shd", &PARTS.replace("List.length(names)", "List.length(names) + 1")), ("page.shd", PAGE)]).await;
     assert_eq!(done.left.iter().map(|c| (c.file.as_str(), c.name.as_str())).collect::<Vec<_>>(), [("parts.shd", "waiting"), ("page.shd", "title")]);
     assert!(w.has("waiting", " and ").await && w.has("count", "+ 1").await && w.has("title", "\"two\"").await);

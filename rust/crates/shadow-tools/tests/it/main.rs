@@ -6,6 +6,7 @@ mod appdocs;
 mod branches;
 mod builtins;
 mod docsite;
+mod joined;
 mod news;
 mod saved;
 mod together;

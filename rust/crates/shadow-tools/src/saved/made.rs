@@ -52,14 +52,31 @@ impl Edit {
     /// with what the others change: what is saved together has to fit together. What was left on an
     /// older version and still doesn't fit the one of now goes on as it is, a to-do as before.
     pub async fn make(files: &[&Edit], cb: &mut Codebase, branch: &str, with: &EditRequest) -> Result<EditResult> {
+        Ok(Edit::made(files, cb, Some(branch), with).await?.expect("a branch has a result"))
+    }
+
+    /// Whether these files would make an edit of the version that `with` is based on.
+    pub(super) async fn check(files: &[&Edit], cb: &mut Codebase, with: &EditRequest) -> Result<()> {
+        Edit::made(files, cb, None, with).await.map(|_| ())
+    }
+
+    async fn made(files: &[&Edit], cb: &mut Codebase, branch: Option<&str>, with: &EditRequest) -> Result<Option<EditResult>> {
         let mut shares = Shares { idle: files.iter().map(|f| f.there && files.len() > 1).collect(), stay: IndexMap::new() };
         let mut first: Option<(HashSet<String>, Box<ShadowError>)> = None;
         loop {
             let (request, places) = together(files, &shares, with);
-            let e = match cb.edit(branch, &request).await {
-                Ok(mut done) => {
+            let tried = match branch {
+                Some(branch) => cb.edit(branch, &request).await.map(Some),
+                None => {
+                    let base = cb.get_ns(with.base.as_deref().unwrap_or_default()).await?;
+                    cb.compute_edit(&base, &request).await.map(|_| None)
+                }
+            };
+            let e = match tried {
+                Ok(None) => return Ok(None),
+                Ok(Some(mut done)) => {
                     places.each(&mut done.warnings);
-                    return with_todos(cb, done, shares.stay).await;
+                    return with_todos(cb, done, shares.stay).await.map(Some);
                 }
                 Err(e) if e.code == "behind" => {
                     let names: Vec<&str> = e.detail["names"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();

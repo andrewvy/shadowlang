@@ -69,7 +69,7 @@ impl Part {
 }
 
 /// The byte that a line and column stand for. Columns count UTF-16 units, as in every position.
-fn byte_of(text: &str, starts: &[usize], p: Pos) -> usize {
+pub(super) fn byte_of(text: &str, starts: &[usize], p: Pos) -> usize {
     let start = starts.get((p.line as usize).saturating_sub(1)).copied().unwrap_or(text.len());
     let mut units = (p.col as usize).saturating_sub(1);
     for (i, c) in text[start..].char_indices() {
