@@ -25,24 +25,11 @@ struct Said<'a> {
     open: bool,
 }
 
-/// The names that a change gives others for, each with the last one that it gives.
-fn renames_in(c: &Change) -> Vec<(&str, &str)> {
-    let mut out: Vec<(&str, &str)> = vec![];
-    for m in &c.moves {
-        let Move::Rename { from, to, .. } = m else { continue };
-        match out.iter_mut().find(|(_, now)| now == from) {
-            Some((_, now)) => *now = to,
-            None => out.push((from, to)),
-        }
-    }
-    out
-}
-
 /// What a change says of the definitions that may look inside the type made as `made`, but for those
 /// that it only calls something else.
 fn said<'a>(s: &Standing<'a>, c: &'a Change, made: &str) -> Vec<(Thing<'a>, Said<'a>)> {
     let lists: Vec<(&str, bool)> = c.moves.iter().filter_map(|m| m.lists(made).map(|by| (by, matches!(m, Move::Open { .. })))).collect();
-    let along: Vec<(&str, &str)> = renames_in(c).into_iter().filter(|(from, to)| lists.contains(&(from, false)) && lists.contains(&(to, true))).collect();
+    let along: Vec<(&str, &str)> = c.renames().into_iter().filter(|(from, to)| lists.contains(&(from, false)) && lists.contains(&(to, true))).collect();
     let own = lists.into_iter().filter(|(name, open)| !along.iter().any(|(from, to)| if *open { to == name } else { from == name }));
     own.filter_map(|(name, open)| Some((thing_of(s, c, name, open)?, Said { by: c, name, open }))).collect()
 }
@@ -116,7 +103,7 @@ impl Codebase {
         let mut out = Lists::default();
         let pairs: Vec<(&str, &str)> = j.moved.by.keys().filter_map(|n| in_pair(n)).collect();
         let listed: HashSet<&str> = pairs.iter().map(|(_, by)| *by).collect();
-        let renames = |c: &Change| renames_in(c).iter().any(|(from, to)| listed.contains(from) || listed.contains(to));
+        let renames = |c: &Change| c.renames().iter().any(|(from, to)| listed.contains(from) || listed.contains(to));
         if listed.is_empty() || !j.all.iter().any(|c| renames(&j.g.nodes[c])) {
             return Ok(out);
         }
@@ -139,7 +126,7 @@ impl Codebase {
             let (mut again, mut off): (Vec<String>, Vec<String>) = (vec![], vec![]);
             for (thing, all) in of {
                 let names = s.names_with(all[0].name);
-                let gives = |c: &&Change| renames_in(c).iter().any(|(_, to)| names.contains(*to) && s.thing(c, to) == Some(thing));
+                let gives = |c: &&Change| c.renames().iter().any(|(_, to)| names.contains(*to) && s.thing(c, to) == Some(thing));
                 let given: Vec<&Change> = s.movers_of(names.iter().cloned()).into_iter().filter(gives).collect();
                 let by: Vec<&Change> = all.iter().map(|x| x.by).chain(given.iter().copied()).collect();
                 let all = news(&s, &all);

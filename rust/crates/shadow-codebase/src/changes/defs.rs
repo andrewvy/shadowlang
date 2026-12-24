@@ -273,12 +273,10 @@ impl Defs {
                 Move::Add { name, .. } | Move::Move { name, .. } | Move::Delete { name, .. } if self.has(name) => self.by_name(g, i, before, name),
                 _ => vec![],
             };
-            // Nothing had the name for whoever gave it to something new.
-            let there = |out: &Defs, name: &str| out.alive(name, &out.knows[i]);
             match m {
                 m if !self.moves(m) => {}
                 Move::Add { name, hash } | Move::Move { name, to: hash, .. } => {
-                    let mut is = if matches!(m, Move::Add { .. }) { there(self, name) } else { self.take(name, i) };
+                    let mut is = if matches!(m, Move::Add { .. }) { self.is_to_get(name, i) } else { self.take(name, i) };
                     if is.is_empty() {
                         // What was deleted is there again.
                         had.extend(if c.undo.is_some() { self.last_gone(name, i) } else { None });
@@ -288,7 +286,7 @@ impl Defs {
                 }
                 Move::Rename { from, to, hash } => {
                     let is = self.take(from, i);
-                    let there = there(self, to);
+                    let there = self.is_to_get(to, i);
                     if !there.is_empty() {
                         self.done(i, there, None);
                     }
@@ -297,10 +295,7 @@ impl Defs {
                     if is.is_empty() {
                         self.done(i, vec![new], Some(Code { by: i, name: to.clone(), hash: hash.clone() }));
                     }
-                    // What it did to it before is done to this.
-                    let group = &mut self.groups[self.names[to].1];
-                    let its = group.wrote.iter_mut().chain(&mut group.took).filter(|d| d.by == i && d.to.iter().any(|n| is.contains(n)));
-                    its.for_each(|d| d.to.push(new));
+                    self.goes_along(i, &is, new);
                 }
                 Move::Delete { name, .. } => {
                     let is = self.take(name, i);
@@ -336,6 +331,14 @@ impl Defs {
         new
     }
 
+    /// What change `i` did before to what one of these is by its new name is done to that too.
+    fn goes_along(&mut self, i: usize, was: &[usize], new: usize) {
+        let group = self.group(new);
+        let Group { wrote, took, .. } = &mut self.groups[group];
+        let its = wrote.iter_mut().chain(took).filter(|d| d.by == i && d.to.iter().any(|n| was.contains(n)));
+        its.for_each(|d| d.to.push(new));
+    }
+
     fn done(&mut self, by: usize, to: Vec<usize>, wrote: Option<Code>) {
         let group = self.group(to[0]);
         let to = self.known_as(to, &self.knows[by]);
@@ -360,6 +363,7 @@ impl Defs {
             let said = if n == other { self.nodes[other].from[0] } else { n };
             let keeps = self.give((by, self.nodes[said].said), i, vec![other]);
             self.nodes[keeps].kept = true;
+            self.goes_along(i, &[other], keeps);
         }
         // What the name holds comes first.
         let first = view.has.get(name).map(|h| h.node);
@@ -368,6 +372,12 @@ impl Defs {
             is.extend(first);
         }
         is
+    }
+
+    /// What was to get a name that change `i` gives to something else. Nothing had it for whoever made that,
+    /// so this was a conflict, and they may not know why something else goes by another name.
+    fn is_to_get(&mut self, name: &str, i: usize) -> Vec<usize> {
+        if self.alive(name, &self.knows[i]).is_empty() { vec![] } else { self.take(name, i) }
     }
 
     /// Whoever saw no name come up twice went by the names alone: if somebody changed a definition that

@@ -52,7 +52,7 @@ async fn whole(cb: &mut Codebase, branch: &str, after: &str) {
     let heads = cb.branch_heads(&ptr).await.unwrap();
     let (new, is) = (cb.materialize(&heads).await.unwrap(), names(cb, branch).await);
     if new != is {
-        assert!(!is.written().is_empty(), "{after}");
+        assert!(!is.written().is_empty(), "{after}\nhas {:#?}\nand from nothing {:#?}", texts(cb, &is).await, texts(cb, &new).await);
         assert_eq!(texts(cb, &new).await, texts(cb, &is).await, "{after}");
     }
 }
@@ -458,6 +458,71 @@ async fn two_that_want_one_name_are_told_apart_again() {
     }
 }
 
+/// Of two functions that want one name, one goes on by the name that it had. Whoever settles that may
+/// change it too, or have given it another name or deleted it, and that goes for everybody.
+#[tokio::test]
+async fn the_one_that_went_without_its_name_is_the_same_everywhere() {
+    type Is = Option<(&'static str, i64)>;
+    let orders: [(&str, &[&str], &str, i64); 4] = [
+        ("x: f is q", &["main: g is q"], "g", 2),
+        ("x: f is q", &["main: g is q", "main: fn q(): Int { 5 }"], "g", 5),
+        ("main: g is q", &["x: f is q"], "f", 1),
+        ("main: g is q", &["x: f is q", "x: fn q(): Int { 5 }"], "f", 5),
+    ];
+    for (first, other, stays, was) in orders {
+        // The other one goes by the name `_`; after each way it has the name and gives the number beside it.
+        let ways: [(&[&str], Is); 6] = [
+            (&["_ 30\nq 40"], Some(("_", 30))),
+            (&["q 40\n_ 30"], Some(("_", 30))),
+            (&["_ is r", "q 40"], Some(("r", was))),
+            (&["_ is r", "r 30", "q 40"], Some(("r", 30))),
+            (&["_ 30", "_ is r", "q 40"], Some(("r", 30))),
+            (&["no _", "q 40"], None),
+        ];
+        for (way, is) in ways {
+            let start = ["main: fn f(): Int { 1 }\nfn g(): Int { 2 }", "x of main", "y of main", first];
+            let mut cb = all(&[&start[..], other, &["main + x"]].concat()).await;
+            assert_eq!((held(&mut cb, "main").await, all_names(&mut cb, "main").await), (vec!["q".to_string()], vec![stays.to_string(), "q".into()]));
+            for line in way {
+                let line = line.replace('_', stays);
+                let code = |l: &str| l.split_once(' ').map(|(name, n)| format!("fn {name}(): Int {{ {n} }}")).unwrap();
+                let writes = line.ends_with(|c: char| c.is_ascii_digit());
+                let line = if writes { line.lines().map(code).collect::<Vec<_>>().join("\n") } else { line };
+                does(&mut cb, &format!("main: {line}")).await;
+            }
+            does(&mut cb, "y + main").await;
+            let mut is: Vec<(String, i64)> = is.iter().map(|(name, n)| (name.replace('_', stays), *n)).chain([("q".into(), 40)]).collect();
+            is.sort();
+            for branch in ["main", "y"] {
+                let mut has = vec![];
+                for name in all_names(&mut cb, branch).await {
+                    has.push((name.clone(), calls(&mut cb, branch, &name).await.1));
+                }
+                assert_eq!((held(&mut cb, branch).await, &has), (vec![], &is), "{first}, {other:?}, then {way:?}: {branch}");
+            }
+        }
+    }
+}
+
+/// Whoever gives a name that is free to a function says nothing of the one that had it before, also if
+/// they can't know why the new name of that one is free as well.
+#[tokio::test]
+async fn a_name_that_is_free_again_is_nobody_elses() {
+    let one = ["x: b is e", "x: e is d", "x: a is b", "y: c is e", "x + y", "x: b is c"];
+    let other = ["x: c is d", "x: fn b(): Int { 20 }", "y: b is d", "x: d is n", "x + y", "x: a is b"];
+    for (lines, is) in [(one, [("c", 1), ("d", 2), ("e", 3)]), (other, [("b", 1), ("d", 20), ("n", 3)])] {
+        let start = ["main: fn a(): Int { 1 }\nfn b(): Int { 2 }\nfn c(): Int { 3 }", "x of main", "y of main"];
+        let mut cb = all(&[&start[..], &lines, &["y + x"]].concat()).await;
+        for branch in ["x", "y"] {
+            let mut has = vec![];
+            for name in all_names(&mut cb, branch).await {
+                has.push((name.clone(), calls(&mut cb, branch, &name).await.1));
+            }
+            assert_eq!((held(&mut cb, branch).await, has), (vec![], is.map(|(name, n)| (name.to_string(), n)).to_vec()), "{branch}");
+        }
+    }
+}
+
 /// What two people did to a function is still a conflict where its new name is one as well, also after
 /// that is settled.
 #[tokio::test]
@@ -474,6 +539,126 @@ async fn a_conflict_about_a_name_hides_no_other() {
         does(&mut cb, "main + x").await;
         for branch in ["x", "main"] {
             assert_eq!(held(&mut cb, branch).await, ["f"], "{start:?} on {branch}");
+        }
+    }
+}
+
+/// One side gives the name of a function to another one, which the other side changed meanwhile. Whoever
+/// settles that leaves the other one as it is, by the name that it goes by there.
+#[tokio::test]
+async fn what_has_no_name_of_its_own_is_not_what_somebody_settles() {
+    let replaced = ["y: no f", "y: fn g(): Int { 2 }", "y: g is f"];
+    for first in [true, false] {
+        for (way, f) in [("x: fn f(): Int { 30 }", 30), ("x: r is f", 7)] {
+            let mut lines = vec!["main: fn f(): Int { 1 }\nfn r(): Int { 7 }", "x of main", "y of main", "x: fn f(): Int { 10 }"];
+            lines.splice(if first { 3..3 } else { 4..4 }, replaced);
+            let mut cb = all(&lines).await;
+            does(&mut cb, "x + y").await;
+            assert_eq!((held(&mut cb, "x").await, all_names(&mut cb, "x").await.contains(&"g".to_string())), (vec!["f".to_string()], true));
+            if all_names(&mut cb, "x").await.contains(&"f".to_string()) && way.contains(" is ") {
+                continue;
+            }
+            for line in [way, "main + x", "y + x"] {
+                does(&mut cb, line).await;
+            }
+            for branch in ["x", "main", "y"] {
+                let mut has = vec![];
+                for name in ["f", "g"] {
+                    has.push(calls(&mut cb, branch, name).await.1);
+                }
+                assert_eq!((held(&mut cb, branch).await, has), (vec![], vec![f, 2]), "{first}, {way}: {branch}");
+            }
+        }
+    }
+}
+
+/// Code that is in conflict and was left on something that is gone goes on with what gets its name when
+/// somebody settles the conflict, not before.
+#[tokio::test]
+async fn a_conflict_stays_one_whatever_gets_a_name() {
+    for first in ["main", "x"] {
+        let mut lines = vec!["main: fn d(): Int { 4 }", "x of main", "y of main", "x: no d"];
+        let both = ["main: fn f(): Int { 1 + d() }", "x: fn f(): Int { 2 }"];
+        lines.extend(if first == "main" { both } else { [both[1], both[0]] });
+        let mut cb = all(&lines).await;
+        for line in ["main + x", "main: fn d(): Int { 5 }", "y + main"] {
+            does(&mut cb, line).await;
+        }
+        for branch in ["main", "y"] {
+            assert_eq!(held(&mut cb, branch).await, ["f"], "{first} is first: {branch}");
+        }
+        does(&mut cb, "main: fn f(): Int { 1 + d() }").await;
+        does(&mut cb, "y + main").await;
+        for branch in ["main", "y"] {
+            assert_eq!((held(&mut cb, branch).await, calls(&mut cb, branch, "f").await), (vec![], (vec!["d".to_string()], 6)), "{first} is first: {branch}");
+        }
+    }
+}
+
+/// Both sides change one line of a function, and one of them calls it something else. Whoever settles
+/// that has it get the name that they write it by, for everybody.
+#[tokio::test]
+async fn a_conflict_beside_a_new_name_is_settled_by_either_name() {
+    let wrote = |name: &str| (on("main", name, 100, 1), Some(name.to_string()));
+    let called = |name: &str| (format!("main: f is {name}"), Some(name.to_string()));
+    // The last is how a file says it, that has what is in conflict by its new name.
+    let ways = [wrote("f"), wrote("g"), called("g"), called("k"), ("main: no f".to_string(), None), ("main: g for f".to_string(), Some("g".to_string()))];
+    for ((renames, first), (way, name)) in [("x", "x"), ("x", "main"), ("main", "x"), ("main", "main")].iter().flat_map(|r| ways.iter().map(move |w| (r, w))) {
+        let mut cb = all(&[&on("main", "f", 1, 1), "x of main"]).await;
+        for (branch, a) in if *first == "x" { [("x", 8), ("main", 9)] } else { [("main", 9), ("x", 8)] } {
+            if branch == "x" && name.is_some() {
+                does(&mut cb, "x: fn total(): Int { f(0) }").await;
+            }
+            does(&mut cb, &on(branch, "f", a, 1)).await;
+            if branch == *renames {
+                does(&mut cb, &format!("{branch}: f is g")).await;
+            }
+        }
+        for line in ["y of x", "z of main", "main + x"] {
+            does(&mut cb, line).await;
+        }
+        let case = format!("{renames} renames, {first} is first, then {way}");
+        assert_eq!(held(&mut cb, "main").await, ["f"], "{case}");
+        // The side that was first has its name there.
+        let has_new = names(&mut cb, "main").await.contains_key("g");
+        assert_eq!(has_new, renames == first, "{case}");
+        if has_new && way.contains(" is ") {
+            continue;
+        }
+        if way.contains(" for ") {
+            let settles = vec![("g".to_string(), vec!["f".to_string()])];
+            let req = EditRequest { source: Some(f("g", 100, 1)), author: "human:main".into(), intent: way.clone(), settles, ..Default::default() };
+            let r = cb.edit("main", &req).await.unwrap();
+            assert!(r.todos.is_empty(), "{case}: {:?}", r.todos);
+            whole(&mut cb, "main", &case).await;
+        } else {
+            does(&mut cb, way).await;
+            if has_new && name.as_deref() == Some("g") {
+                // An edit by the new name may know nothing of the conflict, so that stays.
+                assert_eq!(held(&mut cb, "main").await, ["f"], "{case}");
+                does(&mut cb, "main: no f").await;
+            }
+        }
+        let is = match name {
+            Some(name) => code(&mut cb, "main", name).await,
+            None => String::new(),
+        };
+        for line in ["x + main", "y + main", "z + main"] {
+            does(&mut cb, line).await;
+        }
+        for b in ["main", "x", "y", "z"] {
+            let case = format!("{case}: {b}");
+            assert!(held(&mut cb, b).await.is_empty(), "{case}");
+            // Without the older name, what the first side made of it stays.
+            let names: Vec<&str> = match name {
+                Some(name) => vec![name, "total"],
+                None => has_new.then_some("g").into_iter().collect(),
+            };
+            assert_eq!(all_names(&mut cb, b).await, names, "{case}");
+            if let Some(name) = name {
+                assert_eq!(code(&mut cb, b, name).await, is, "{case}");
+                assert_eq!(code(&mut cb, b, "total").await, format!("fn total(): Int {{ {name}(0) }}"), "{case}");
+            }
         }
     }
 }
