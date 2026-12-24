@@ -24,7 +24,7 @@ use crate::labels::{self, LabelContext, check_labels};
 use crate::later::{self, Outlived};
 use crate::print::{Names, print_part};
 use crate::regions;
-use crate::resolve::{ONE_TYPE_EACH, js_cmp, sort_effects, suggest};
+use crate::resolve::{ONE_TYPE_EACH, effect_names, js_cmp, sort_effects, suggest};
 use indexmap::IndexSet;
 use serde_json::{Map, Value, json};
 use shadow_core::ast::{Case, Expr, ExprKind, HandleClause, HandleState, NodeSpan, Param, Pat, TermDef, TermLabels, Type, TypeDef};
@@ -117,6 +117,10 @@ pub trait TypeEnv {
     }
     /// The names of everything that code here can use, for help with one that isn't there.
     fn all_names(&self) -> Vec<String> {
+        vec![]
+    }
+    /// The names of the effects that are declared with `effect`.
+    fn effects(&self) -> Vec<String> {
         vec![]
     }
     /// What is written at `at`, if the code being checked was given as text.
@@ -328,12 +332,20 @@ fn span_of_node(s: &NodeSpan) -> Span {
     Span { start: s.start, end: s.end }
 }
 
-/// The expression whose value a function returns: the end of its let chain.
+/// The expression whose value a block gives: its last one. `T { a: 1, ..base }`, which stands for
+/// a block, is one expression.
 pub fn result_expr(mut e: &Expr) -> &Expr {
-    while let ExprKind::Let { body, .. } = &e.k {
-        e = body;
+    let mut last = e;
+    loop {
+        e = match &e.k {
+            ExprKind::Let { body, .. } => body,
+            ExprKind::Match { cases, let_else: true, .. } => &cases[0].body,
+            _ => return last,
+        };
+        if e.span.is_some() || last.span.is_none() {
+            last = e;
+        }
     }
-    e
 }
 
 /// What a call is of where the function has no name of its own.
@@ -420,15 +432,17 @@ struct Expectation {
     /// The builtin operator this is an argument of, for operator-specific help.
     op: Option<String>,
     op_args: Option<Vec<Type>>,
-    /// Whether it is the type of the field that a path names: there is no value to convert.
-    path: bool,
+    /// Whether there is no value to convert: it is the type of the field that a path names, or of
+    /// a pattern.
+    no_value: bool,
     /// Whether each of the two has to fit where the other one is expected.
     both_ways: bool,
 }
 
 impl Expectation {
     fn new(node: Option<&Expr>, what: impl Into<String>) -> Expectation {
-        Expectation { node: node.and_then(|n| n.span.clone()), what: what.into(), because: None, op: None, op_args: None, path: false, both_ways: false }
+        let node = node.and_then(|n| result_expr(n).span.clone());
+        Expectation { node, what: what.into(), because: None, op: None, op_args: None, no_value: false, both_ways: false }
     }
     fn because(mut self, f: impl Fn(&str) -> Option<Label> + 'static) -> Expectation {
         self.because = Some(Rc::new(f));
@@ -648,6 +662,8 @@ pub struct Checker<'e> {
     /// The code that is being checked, the type it says it gives, and where it says so.
     body: Option<&'e Expr>,
     declared: Option<(Type, Option<Span>)>,
+    /// Where each bare `Html` in its signature ends that stands for one with any events.
+    bare: Vec<Pos>,
     clauses: Vec<ClauseCx>,
     current: Option<(Type, Type, Expectation)>,
     /// The type inferred for each expression, for the label check that runs after.
@@ -738,6 +754,7 @@ fn check_all(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv, look: &m
     };
     c.body = Some(&d.body);
     c.declared = Some(((**sig_ret).clone(), ds.as_ref().map(|ds| ds.ret)));
+    c.bare = ds.as_ref().map(|ds| ds.bare.clone()).unwrap_or_default();
     if let Some(bad) = misfit_said(d, &|h| env.type_def(h)) {
         return Err(diag(c.no_fit(&bad, None)));
     }
@@ -746,10 +763,15 @@ fn check_all(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv, look: &m
             continue;
         }
         if effect_info(e).is_none() {
-            let known: Vec<String> = tables().effects.iter().map(|(n, _)| n.clone()).collect();
-            let s = suggest(e, &known);
-            let fixed: Vec<String> = sig_eff.iter().map(|x| if x == e && !s.is_empty() { s[0].clone() } else { x.clone() }).collect();
+            let (granted, mut known) = effect_names();
+            known.extend(env.effects());
+            let similar = suggest(e, &known).into_iter().next();
             let eff_span = ds.as_ref().and_then(|d| d.eff);
+            let help = |s: String| {
+                let at = eff_span.and_then(|all| meant::named_in_set(&env.text(&all)?, all.start, e));
+                let message = format!("an effect with a similar name exists: {}", tick(&s));
+                at.map_or_else(|| Help::msg(message.clone()), |span| Help::fix(message.clone(), vec![Edit { span, text: s }], Applicability::Maybe))
+            };
             return Err(Box::new(ShadowError::new(
                 "type",
                 format!("unknown effect {}", tick(e)),
@@ -758,16 +780,8 @@ fn check_all(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv, look: &m
                 DiagParts { span: eff_span, ..Default::default() }
                     .id("S0402")
                     .label("not an effect")
-                    .notes(vec![format!("effects are {}", list(&ticks(&known)))])
-                    .help(if s.is_empty() {
-                        vec![]
-                    } else {
-                        vec![Help::fix(
-                            format!("an effect with a similar name exists: {}", tick(&s[0])),
-                            eff_span.map(|sp| vec![Edit { span: sp, text: format!("/ {{{}}}", fixed.join(", ")) }]).unwrap_or_default(),
-                            Applicability::Maybe,
-                        )]
-                    }),
+                    .notes(vec![format!("effects are {}", list(&ticks(&granted)))])
+                    .help(similar.map(help).into_iter().collect()),
             )));
         }
     }
@@ -804,13 +818,19 @@ fn check_all(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv, look: &m
         return Err(c.rule_performs(&extra));
     }
     if !extra.is_empty() {
-        let mut all: Vec<String> = sig_eff.clone();
+        // A set names each effect once, so `Fail<Int>` can't go beside a `Fail<Text>`: only in its
+        // place, if there is none of those.
+        let is_of = |a: &str, b: &str| is_local_eff(a) && is_local_eff(b) && a != b && parse_local_eff(a).0 == parse_local_eff(b).0;
+        let of_another_type = sig_eff.iter().find(|s| extra.iter().any(|e| is_of(s, e))).cloned();
+        let mut all: Vec<String> = sig_eff.iter().filter(|s| performed.contains(s) || !extra.iter().any(|e| is_of(s, e))).cloned().collect();
         for e in &extra {
             if !all.contains(e) {
                 all.push(e.clone());
             }
         }
         sort_effects(&mut all);
+        let two_types = all.iter().any(|a| all.iter().any(|b| is_of(a, b)));
+        let is_open = extra.iter().any(|e| is_local_eff(e) && parse_local_eff(e).1.iter().any(|a| has_var(&c.zonk(a))));
         let shown = |xs: &[String], c: &mut Checker| xs.iter().map(|e| c.show_effect(e)).collect::<Vec<_>>();
         let origins_map = c.effect_origins();
         let origins: Vec<(Span, String)> = extra.iter().filter_map(|e| origins_map.iter().find(|(k, _)| k == e).map(|(_, v)| v.clone())).collect();
@@ -836,17 +856,19 @@ fn check_all(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv, look: &m
                 message: if ds.eff.is_some() { "declared effects".into() } else { "the signature declares no effects".into() },
             });
         }
-        let mut parts = DiagParts { span: origins.first().map(|o| o.0), ..Default::default() }
-            .id("S0401")
-            .labels(labels)
-            .notes(vec![
-                "effects are permissions: environments grant them and promotion checks them, so every effect a function performs is in its signature".into(),
-            ])
-            .help(vec![Help::fix(
-                format!("declare {} in the signature: {}", if extra.len() > 1 { "them" } else { "it" }, tick(&sig)),
-                edits,
-                Applicability::Maybe,
-            )]);
+        let mut parts = DiagParts { span: origins.first().map(|o| o.0), ..Default::default() }.id("S0401").labels(labels).notes(vec![
+            "effects are permissions: environments grant them and promotion checks them, so every effect a function performs is in its signature".into(),
+        ]);
+        let it = if extra.len() > 1 { "them" } else { "it" };
+        if two_types {
+            parts = parts.note(ONE_TYPE_EACH).help(vec![Help::msg("use one type for both, such as a variant with a constructor for each")]);
+        } else if is_open {
+            parts = parts.help(vec![Help::msg(format!("declare {it} in the signature, with a type where this has a `_`: {}", tick(&sig)))]);
+        } else {
+            let mut help = vec![Help::fix(format!("declare {it} in the signature: {}", tick(&sig)), edits, Applicability::Maybe)];
+            help.extend(of_another_type.map(|s| Help::msg(format!("or make it the {} that the signature has", tick(&c.show_effect(&s))))));
+            parts = parts.help(help);
+        }
         if let Some(o) = origins.first() {
             parts = parts.label(format!("{} performs {}", said(&o.1), tick(&shown_extra[0])));
         }
@@ -956,6 +978,7 @@ impl<'e> Checker<'e> {
             call: None,
             body: None,
             declared: None,
+            bare: vec![],
             clauses: vec![],
             current: None,
             types: HashMap::new(),
@@ -1874,6 +1897,11 @@ impl<'e> Checker<'e> {
             // `Router<Unit>` is written bare, as a signature says it, and so is a router that
             // fits under any guard.
             Type::Named { h, args: Some(a) } if (h == "Router" || h == "Route") && matches!(a[..], [Type::Unit | Type::Var { .. }]) => h,
+            // Any table, as long as it isn't known which.
+            Type::Named { h, args: Some(mut a) } if h == "Table" && a.get(2).and_then(Type::as_effects).is_some_and(|eff| eff.is_empty()) => {
+                a.truncate(2);
+                self.show_ro(&Type::Named { h, args: Some(a) })
+            }
             Type::Named { h, args } => format!(
                 "{}{}",
                 self.env.type_name(&h),
@@ -2031,31 +2059,45 @@ impl<'e> Checker<'e> {
             Ok(()) => Ok(()),
             Err(CErr::Diag(d)) => Err(CErr::Diag(d)),
             Err(CErr::Effect(extra)) => Err(self.effect_mismatch(found, expected, &extra, &x)),
-            Err(CErr::Mismatch) => {
-                let f = self.show(found);
-                let exp = self.show(expected);
-                let span = x.node.clone().or_else(|| self.at.clone());
-                let because = x.because.as_ref().and_then(|b| b(&exp));
-                let (help, mut notes) = self.mismatch_help(&self.zonk(found), &self.zonk(expected), span.as_deref(), &x);
-                if span.is_none() {
-                    notes.push(format!("in {} of {}", x.what, tick(&self.def_name)));
-                }
-                Err(CErr::Diag(Box::new(ShadowError::new(
-                    "type",
-                    "mismatched types",
-                    None,
-                    obj(&[("def", json!(self.def_name)), ("expected", json!(exp)), ("found", json!(f))]),
-                    DiagParts { span: span.as_deref().map(span_of_node), ..Default::default() }
-                        .id("S0302")
-                        .label(format!("expected {}, found {}", tick(&exp), tick(&f)))
-                        .labels(because.into_iter().collect())
-                        .notes(notes)
-                        .help(help),
-                ))))
-            }
+            Err(CErr::Mismatch) => Err(self.mismatch(self.zonk(found), self.zonk(expected), x)),
         };
         self.current = saved;
         out
+    }
+
+    /// A value that is a `found`, where an `expected` is wanted (S0302).
+    fn mismatch(&self, mut found: Type, mut expected: Type, mut x: Expectation) -> CErr {
+        let (f, exp) = (self.show(&found), self.show(&expected));
+        let because = x.because.as_ref().and_then(|b| b(&exp));
+        // `Some("a")` for an `Option<Int>` is about the `"a"`.
+        let within = self.part_of(&x, &expected);
+        let mut notes = vec![];
+        if let Some(part) = within {
+            if because.is_none() {
+                notes.push(format!("in {}: expected {}, found {}", x.what, tick(&exp), tick(&f)));
+            }
+            (found, expected) = (self.zonk(&part.found), self.zonk(&part.expected));
+            x = Expectation { node: Some(part.at), op: None, op_args: None, ..x };
+        }
+        let (f, exp) = (self.show(&found), self.show(&expected));
+        let span = x.node.clone().or_else(|| self.at.clone());
+        let (help, more) = self.mismatch_help(&found, &expected, span.as_deref(), &x);
+        notes.extend(more);
+        if span.is_none() {
+            notes.push(format!("in {} of {}", x.what, tick(&self.def_name)));
+        }
+        CErr::Diag(Box::new(ShadowError::new(
+            "type",
+            "mismatched types",
+            None,
+            obj(&[("def", json!(self.def_name)), ("expected", json!(exp)), ("found", json!(f))]),
+            DiagParts { span: span.as_deref().map(span_of_node), ..Default::default() }
+                .id("S0302")
+                .label(format!("expected {}, found {}", tick(&exp), tick(&f)))
+                .labels(because.into_iter().collect())
+                .notes(notes)
+                .help(help),
+        )))
     }
 
     /// A function value that performs more effects than its destination allows (S0403).
@@ -2114,12 +2156,10 @@ impl<'e> Checker<'e> {
     fn mismatch_help(&self, found: &Type, expected: &Type, span: Option<&NodeSpan>, x: &Expectation) -> (Vec<Help>, Vec<String>) {
         let mut help = vec![];
         let mut notes = vec![];
-        if x.path {
+        if x.no_value {
             return (help, notes);
         }
-        let wrap = |pre: &str, post: &str| -> Option<Vec<Edit>> {
-            span.and_then(|s| s.end.map(|end| vec![Edit { span: at(s.start), text: pre.into() }, Edit { span: at(end), text: post.into() }]))
-        };
+        let wrap = |before: &str, after: &str| self.around(x, before, after, false);
         let fix = |m: &str, edits: Option<Vec<Edit>>, a: Applicability| Help { message: m.into(), edits, applicability: Some(a) };
         let f = self.show(found);
         let e = self.show(expected);
@@ -2129,6 +2169,10 @@ impl<'e> Checker<'e> {
             && self.env.impl_for("FieldAttribute", &k).is_some()
         {
             help.push(Help::msg(format!("{} says something about a field: write it before one, in the type of the rows", tick(&f))));
+            return (help, notes);
+        }
+        if let Some(instead) = self.with_its_events(found, expected) {
+            help.push(instead);
             return (help, notes);
         }
         // Router<c>: a handler or routers under the wrong guard, or none.
@@ -2225,16 +2269,21 @@ impl<'e> Checker<'e> {
         } else if matches!(expected, Type::List { a } if self.show(a) == f) {
             help.push(fix("make a one-item list", wrap("[", "]"), Applicability::Maybe));
         } else if matches!(found, Type::Fn { params, ret, .. } if params.is_empty() && self.show(ret) == e) {
-            help.push(fix("call the function", span.and_then(|s| s.end.map(|end| vec![Edit { span: at(end), text: "()".into() }])), Applicability::Maybe));
-        } else if f == "Unit" && span.is_some_and(|s| s.semi) {
+            help.push(self.not_the_function(x).unwrap_or_else(|| fix("call the function", wrap("", "()"), Applicability::Maybe)));
+        } else if f == "Unit" && span.is_some_and(|s| s.semi) && self.drops_a_value(x) {
             help.push(fix(
                 "remove this `;` to return the value of the expression before it",
                 Some(vec![Edit { span: span_of_node(span.unwrap()), text: String::new() }]),
                 Applicability::Maybe,
             ));
-        } else if let Some((h, note)) = self.conversion(found, expected, span, x) {
+        } else if let Some((h, note)) = self.conversion(found, expected, x) {
             help.push(h);
             notes.extend(note);
+        } else if let Some(h) = self.after_the_last(expected, x) {
+            help.push(h);
+        } else if let Some(span) = self.empty_block(x) {
+            let edits = Some(vec![Edit { span, text: "{ ?todo }".into() }]);
+            help.push(fix("the block is empty: write what it gives, or a typed hole to keep going", edits, Applicability::Placeholder));
         } else {
             help.extend(self.in_other_places(found, expected, x));
         }
@@ -2412,7 +2461,7 @@ impl<'e> Checker<'e> {
                     self.expect(
                         &ft,
                         &p.t,
-                        Expectation { path: true, both_ways: !p.getter, ..Expectation::new(None, format!("the field path {}", tick(&path))) },
+                        Expectation { no_value: true, both_ways: !p.getter, ..Expectation::new(None, format!("the field path {}", tick(&path))) },
                     )
                 }
                 Err(e) => Err(e),
@@ -5071,7 +5120,7 @@ impl<'e> Checker<'e> {
 
     fn bind_pat(&mut self, p: &Pat, t: &Type, binds: &mut Vec<Type>) -> CR<()> {
         let saved = self.at.clone();
-        if let Pat::Ctor { span: Some(s), .. } = p {
+        if let Pat::Ctor { span: Some(s), .. } | Pat::Lit { span: Some(s), .. } = p {
             self.at = Some(Arc::new(NodeSpan { start: s.start, end: s.end, ..Default::default() }));
         }
         let r = self.bind_pat_inner(p, t, binds);
@@ -5086,7 +5135,7 @@ impl<'e> Checker<'e> {
                 binds.push(t.clone());
                 Ok(())
             }
-            Pat::Lit { v } => {
+            Pat::Lit { v, span } => {
                 let lt = match v {
                     Value::Number(_) => Type::Int,
                     Value::String(_) => Type::Text,
@@ -5101,16 +5150,17 @@ impl<'e> Checker<'e> {
                         "mismatched types",
                         DiagParts::default()
                             .label(format!("expected {}, found `Text`", tick(&shown)))
-                            .help(vec![meant::case_named(text, &shown, &cases, None).unwrap_or_else(|| meant::one_of(&shown, &cases))]),
+                            .help(vec![meant::case_named(text, &shown, &cases, *span).unwrap_or_else(|| meant::one_of(&shown, &cases))]),
                         &[("expected", json!(shown)), ("found", json!("Text"))],
                     ));
                 }
-                self.expect(&lt, t, Expectation::new(None, "a pattern"))
+                self.expect(&lt, t, Expectation { no_value: true, ..Expectation::new(None, "a pattern") }).map_err(|why| self.other_literal(v, *span, t, why))
             }
             Pat::Ctor { ctor, args, span, of } => {
                 if ctor == "Some" || ctor == "None" {
                     let inner = self.fresh();
-                    self.expect(&Type::Option { a: Box::new(inner.clone()) }, t, Expectation::new(None, format!("pattern {}", tick(ctor))))?;
+                    let x = Expectation { no_value: true, ..Expectation::new(None, format!("pattern {}", tick(ctor))) };
+                    self.expect(&Type::Option { a: Box::new(inner.clone()) }, t, x).map_err(|why| self.always_there(ctor, *span, t, why))?;
                     if ctor == "Some" {
                         if args.len() != 1 {
                             return Err(self.fail("S0305", "pattern `Some` takes 1 argument", DiagParts::default().label("write `Some(v)`"), &[]));

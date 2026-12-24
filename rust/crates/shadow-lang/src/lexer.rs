@@ -95,6 +95,12 @@ pub fn early(name: &str, word: &str) -> bool {
     }
 }
 
+/// The first word of `says` that the attribute `name` can't say.
+pub(crate) fn early_word<'a>(name: &str, says: &'a str) -> Option<&'a str> {
+    let name = name.to_ascii_lowercase();
+    says.split_ascii_whitespace().find(|word| early(&name, word))
+}
+
 const ENTITIES: [(&str, &str); 15] = [
     ("amp", "&"),
     ("lt", "<"),

@@ -93,6 +93,7 @@ const NAMES: &[Guess] = &[
     ("Bool", "True", "booleans are lowercase", "true"),
     ("Option<Int>", "NULL", "absent values are `None` in an `Option<T>`", "None"),
     ("Pet", "Pet(name, age)", "`Pet` is a type; a value of it is written `Pet { age: .., name: .. }`", "Pet { name, age }"),
+    ("Cart", "let itms = xs; Cart { items }", "short for `items: items`, but there is no `items` here", "let itms = xs; Cart { items: itms }"),
     ("Cart", "Cart([])", "`Cart` is a type; a value of it is written `Cart { items: .. }`", "Cart { items: [] }"),
 ];
 
@@ -234,7 +235,7 @@ const VALUES: &[Guess] = &[
     // Types of the program.
     ("Bool", "st == \"open\"", "the cases of `State` are no texts: write `Open`", "st == Open"),
     ("State", "\"other\"", "a value of `State` is one of `Open`, `Closed`", ""),
-    ("Int", "match st { \"open\" => 1, _ => 2 }", "the cases of `State` are no texts: write `Open`", ""),
+    ("Int", "match st { \"open\" => 1, _ => 2 }", "the cases of `State` are no texts: write `Open`", "match st { Open => 1, _ => 2 }"),
     ("Int", "i", "take out what is in the `Id`", "match i { Id(value) => value }"),
     ("Id", "5", "wrap the value in `Id`", "Id(5)"),
     ("Shape", "round", "wrap the value in `Round`", "Round(round)"),
@@ -252,6 +253,35 @@ const VALUES: &[Guess] = &[
     ("List<Int>", "List.map(xs, twice(1))", "give the function itself, without calling it", ""),
     ("List<Int>", "List.map(xs, twice())", "give the function itself, without calling it", "List.map(xs, twice)"),
     ("List<Int>", "Task.all([one()])", "a list of functions is wanted here", "Task.all([fn() => one()])"),
+    // The part of a value that is of another type.
+    ("Option<Int>", "Some(\"5\")", "write the number, without quotes: `5`", "Some(5)"),
+    ("Option<Int>", "if b { Some(n) } else { Some(\"5\") }", "write the number, without quotes: `5`", "if b { Some(n) } else { Some(5) }"),
+    ("Result<Int, Text>", "Err(5)", "convert the number to text", "Err(Int.toText(5))"),
+    ("List<Int>", "[1, \"5\"]", "write the number, without quotes: `5`", "[1, 5]"),
+    ("List<Option<Int>>", "[Some(1), Some(\"5\")]", "write the number, without quotes: `5`", "[Some(1), Some(5)]"),
+    ("List<Int>", "List.filter(xs, fn(x) => x + 1)", "expected `fn(Int) -> Bool`, found `fn(Int) -> Int`", "List.filter(xs, fn(x) => (x + 1) != 0)"),
+    // What the fix is written into goes on around it.
+    ("Pet", "let name = 5; Pet { name, age }", "convert the number to text", "let name = 5; Pet { name: Int.toText(name), age }"),
+    ("Text", "let x = 5; x", "convert the number to text", "let x = 5; Int.toText(x)"),
+    ("Bool", "(if b { 1 } else { 2 }) == b", "choose a number for each", "(if b { 1 } else { 2 }) == (if b { 1 } else { 0 })"),
+    ("Bool", "b && (match n { 1 => 2, _ => 3 })", "ask if it is not zero", "b && ((match n { 1 => 2, _ => 3 }) != 0)"),
+    ("Int", "(fn() => n)", "the value itself is wanted here: leave out the `fn() =>`", "(n)"),
+    // Blocks that give nothing.
+    ("Result<Unit, Text>", " ", "wrap the value in `Ok`", "Ok(())"),
+    ("Result<Unit, Text> / {Log}", "Log.info(t);", "wrap the value in `Ok`", "Log.info(t); Ok(())"),
+    ("Int", "if b { } else { 1 }", "the block is empty: write what it gives, or a typed hole to keep going", ""),
+    ("Int", "let x = n + 1;", "the block ends with a `let`: write what it gives after that, as in `x`", "let x = n + 1; x"),
+    ("Int", "let x = t;", "the block ends with a `let`: write what it gives after that", ""),
+    ("Int / {Log}", "Log.info(t);", "the block ends with a `;`: write what it gives after that", ""),
+    ("Int / {Log}", "Log.info(t); n + 1;", "remove this `;` to return the value of the expression before it", "Log.info(t); n + 1"),
+    // Patterns.
+    ("Int", "match t { 0 => 1, _ => 2 }", "a text has quotes: `\"0\"`", "match t { \"0\" => 1, _ => 2 }"),
+    ("Int", "match n { \"1\" => 1, _ => 2 }", "a number has no quotes: `1`", "match n { 1 => 1, _ => 2 }"),
+    ("Int", "match o { 1 => 1, _ => 2 }", "there may be no value: `Some(1)`", "match o { Some(1) => 1, _ => 2 }"),
+    // Pages with events.
+    ("Html<Event>", "<button on:click={1}>Yes</button>", "its events are of the type `Int`, and those of the page `Event`: `Html.map` makes", ""),
+    ("Html<Shape>", "<button on:click={round}>Yes</button>", "`Html.map` makes one of the other", "Html.map(<button on:click={round}>Yes</button>, Round)"),
+    ("Response", "Response.html(200, <button on:click={Click}>Yes</button>)", "here goes a page without any: they need a live view", ""),
     // Lists and texts.
     ("Text", "ts", "join the texts", "Text.join(ts, \", \")"),
     ("Text", "if n > 1 { n } else { \"a\" }", "convert the number to text", "if n > 1 { Int.toText(n) } else { \"a\" }"),
@@ -270,6 +300,10 @@ const VALUES: &[Guess] = &[
     ("List<Int>", "List.take(2, xs)", "in another order: `List.take` has type `", "List.take(xs, 2)"),
     ("Map<Text, Int>", "Map.insert(\"a\", 1, m)", "in another order: `Map.insert` has type `", "Map.insert(m, \"a\", 1)"),
     ("Response", "Response.html(<p>Hi</p>, 200)", "in another order: `Response.html` has type `", "Response.html(200, <p>Hi</p>)"),
+    // Any of them could be a key or a row, but for what the table says.
+    ("Unit / {Db}", "Table.put(u, \"a\", users)", "in another order: `Table.put` has type `", "Table.put(users, \"a\", u)"),
+    ("Unit / {Db}", "Table.put(users, u, \"a\")", "in another order: `Table.put` has type `", "Table.put(users, \"a\", u)"),
+    ("Map<Text, Int>", "Map.insert(m, 1, \"a\")", "in another order: `Map.insert` has type `", "Map.insert(m, \"a\", 1)"),
 ];
 
 /// A type that nothing is called, words of the answer, and the type after the fix.
@@ -353,6 +387,33 @@ async fn a_value_of_the_wrong_type_is_told_how_it_becomes_the_right_one() {
     check(&functions(VALUES)).await;
 }
 
+/// Where the body is right, what is said of it has its fix in the signature.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signature_that_says_too_little_is_fixed() {
+    let functions = [
+        ("(): Html { <button on:click={Click}>+</button> }", "with `Html<Event>`", "(): Html<Event> { <button on:click={Click}>+</button> }"),
+        // All that goes into a page has the same events.
+        (
+            "(t: Text, h: Html, o: Option<Html>): Html { <p on:click={Typed(t)}>{h}{Option.withDefault(o, h)}</p> }",
+            "with `Html<Event>`",
+            "(t: Text, h: Html<Event>, o: Option<Html<Event>>): Html<Event> { <p on:click={Typed(t)}>{h}{Option.withDefault(o, h)}</p> }",
+        ),
+        (
+            "(ts: List<Text>): List<Html> { List.map(ts, fn(t) => <li on:click={Typed(t)}>{t}</li>) }",
+            "with `List<Html<Event>>`",
+            "(ts: List<Text>): List<Html<Event>> { List.map(ts, fn(t) => <li on:click={Typed(t)}>{t}</li>) }",
+        ),
+        ("(): Attribute { Html.on(\"click\", Click) }", "with `Attribute<Event>`", "(): Attribute<Event> { Html.on(\"click\", Click) }"),
+        (
+            "(): Int / {Db, Fail<Int>} { Fail.fail(\"no\") }",
+            "or make it the `Fail<Int>` that the signature has",
+            "(): Int / {Fail<Text>, Db} { Fail.fail(\"no\") }",
+        ),
+        ("(): Int { Fail.fail(None) }", "with a type where this has a `_`: `/ {Fail<Option<_>>}`", ""),
+    ];
+    check(&functions.map(|(written, words, fixed)| (written.to_string(), words, fixed.to_string()))).await;
+}
+
 /// What a call leaves out gets a hole in the place that it has, going by the types of the others.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_missing_argument_is_a_hole_where_it_goes() {
@@ -368,13 +429,15 @@ async fn a_missing_argument_is_a_hole_where_it_goes() {
         ("xs |> List.fold(fn(a, b) => a + b)", "xs |> List.fold(?arg2, fn(a, b) => a + b)"),
         ("xs |> List.fold(0)", "xs |> List.fold(0, ?arg3)"),
         ("Response.error(\"no\")", "Response.error(?arg1, \"no\")"),
+        ("Map.insert(m, 1)", "Map.insert(m, ?arg2, 1)"),
+        ("Map.insert(m, \"a\")", "Map.insert(m, \"a\", ?arg3)"),
         // It isn't clear how to pipe the second of two.
         ("2 |> List.take", "2 |> List.take"),
     ];
     let mut cb = load(&[]).await.cb;
     let ns = cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap();
     for (written, fixed) in calls {
-        let source = |body: &str| format!("fn f(xs: List<Int>): Int {{ let _x = {body}; List.length(xs) }}");
+        let source = |body: &str| format!("fn f(xs: List<Int>, m: Map<Text, Int>): Int {{ let _x = {body}; List.length(xs) + Map.size(m) }}");
         let r = cb.fix_source(&ns, &source(written), &FixOptions { holes: true, ..Default::default() }).await.unwrap();
         assert_eq!(r.source, source(fixed));
     }

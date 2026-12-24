@@ -1554,7 +1554,7 @@ async fn a_rule_can_name_a_librarys_table_and_call_its_functions() {
         [
             r#"2.0.0: [] []"#,
             r#"2.0.1: ["count", "notes"] []"#,
-            r#"3.0.0: [] ["notes mismatched types, expected `Table<Int, _, {}>`, found `Table<Text, accounts.User, {Db<accounts.users>}>` (line 2, col 24)"]"#,
+            r#"3.0.0: [] ["notes mismatched types, expected `Table<Int, _>`, found `Table<Text, accounts.User, {Db<accounts.users>}>` (line 2, col 24)"]"#,
             r#"4.0.0: [] []"#,
             r#"5.0.0: [] ["notes a rule of it no longer fits `accounts.users`: expected `Int`, found `Text`"]"#,
             r#"5.0.1: [] []"#,

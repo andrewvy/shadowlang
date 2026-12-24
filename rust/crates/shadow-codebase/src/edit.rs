@@ -24,10 +24,11 @@ use shadow_lang::core::{
 use shadow_lang::fits::{Misfit, misfit, misfit_in};
 use shadow_lang::kept::{Kept, SECRET, unkept};
 use shadow_lang::lint::{Finding, LintConfig, apply_levels, lint_type};
+use shadow_lang::parser::parse_type;
 use shadow_lang::print::print_type;
 use shadow_lang::resolve::{ResolvedTable, check_constructors, impl_for, resolve_table_decl, resolve_term_decl, resolve_type_decl};
 use shadow_lang::surface::{Decl, DocTarget, Import, ParsedFile, SType};
-use shadow_lang::typecheck::{TResult, check_term, has_to_agree};
+use shadow_lang::typecheck::{TResult, check_term, has_to_agree, list, tick};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -425,13 +426,15 @@ fn named_in(t: &Type, out: &mut IndexSet<String>) {
     });
 }
 
+/// The names a type mentions: of types, of effects, and of what these are narrowed to.
 fn type_refs(t: &SType, out: &mut IndexSet<String>) {
     match t {
-        SType::Fn { params, ret, .. } => {
+        SType::Fn { params, ret, effects, .. } => {
             for p in params {
                 type_refs(p, out);
             }
             type_refs(ret, out);
+            effect_refs(effects, out);
         }
         SType::Name { name, args, .. } => {
             out.insert(name.clone());
@@ -439,13 +442,34 @@ fn type_refs(t: &SType, out: &mut IndexSet<String>) {
                 type_refs(a, out);
             }
         }
-        SType::Effects { .. } => {}
+        SType::Effects { effects, .. } => effect_refs(effects, out),
     }
 }
 
-fn mutual_types(name: &str, pos: Option<shadow_core::error::Pos>) -> Box<ShadowError> {
-    let msg = format!("types {name} and others refer to each other; mutually recursive types are not supported yet");
-    Box::new(ShadowError::new("resolve", msg, pos, Map::new(), DiagParts::default()))
+/// As `type_refs`, for `Fail<Reason>` and `Net<stripe>`.
+fn effect_refs(effects: &[String], out: &mut IndexSet<String>) {
+    for e in effects.iter().filter_map(|e| parse_type(e).ok()) {
+        type_refs(&e, out);
+    }
+}
+
+/// `ring`: names that each need the next one, and the last one the first. `decls`: what the edit
+/// says of them.
+fn mutual_types<'a>(ring: &[String], mut decls: impl Iterator<Item = &'a Decl>) -> Box<ShadowError> {
+    let msg = format!("{} refer to each other; mutually recursive types are not supported yet", list(&ring.iter().map(|n| tick(n)).collect::<Vec<_>>()));
+    let first = decls.next();
+    // An effect can't be given the type that it is in.
+    let types = first.into_iter().chain(decls).all(|d| matches!(d, Decl::Type { signal: None, .. }));
+    let help = match ring {
+        [a, b] if types => vec![Help::msg(format!(
+            "a type may refer to itself: give {} a type parameter for what it has of {}, as in `{b}<a>`, and write `{b}<{a}>` in {}",
+            tick(b),
+            tick(a),
+            tick(a)
+        ))],
+        _ => vec![],
+    };
+    Box::new(ShadowError::new("resolve", msg, first.map(|d| d.pos()), Map::new(), DiagParts::default().id("S0310").help(help)))
 }
 
 /// Type declarations in dependency order.
@@ -453,13 +477,23 @@ fn topo_types<'a>(decls: &[&'a Decl]) -> CbResult<Vec<&'a Decl>> {
     let by_name: HashMap<&str, &'a Decl> = decls.iter().map(|d| (d.name(), *d)).collect();
     let mut out: Vec<&'a Decl> = vec![];
     let mut state: HashMap<String, bool> = HashMap::new(); // false: visiting, true: done
-    fn visit<'a>(d: &'a Decl, by_name: &HashMap<&str, &'a Decl>, state: &mut HashMap<String, bool>, out: &mut Vec<&'a Decl>) -> CbResult<()> {
+    fn visit<'a>(
+        d: &'a Decl,
+        by_name: &HashMap<&str, &'a Decl>,
+        state: &mut HashMap<String, bool>,
+        way: &mut Vec<String>,
+        out: &mut Vec<&'a Decl>,
+    ) -> CbResult<()> {
         match state.get(d.name()) {
             Some(true) => return Ok(()),
-            Some(false) => return Err(mutual_types(d.name(), Some(d.pos()))),
+            Some(false) => {
+                let ring = way.iter().position(|n| n == d.name()).map_or(&way[..], |i| &way[i..]);
+                return Err(mutual_types(ring, ring.iter().map(|n| by_name[n.as_str()])));
+            }
             None => {}
         }
         state.insert(d.name().to_string(), false);
+        way.push(d.name().to_string());
         let mut refs = IndexSet::new();
         match d {
             Decl::Trait { methods, .. } => {
@@ -468,6 +502,7 @@ fn topo_types<'a>(decls: &[&'a Decl]) -> CbResult<Vec<&'a Decl>> {
                         type_refs(&p.ty, &mut refs);
                     }
                     type_refs(&m.ret, &mut refs);
+                    effect_refs(&m.effects, &mut refs);
                 }
             }
             Decl::Type { record, variants, signal, .. } => {
@@ -486,15 +521,16 @@ fn topo_types<'a>(decls: &[&'a Decl]) -> CbResult<Vec<&'a Decl>> {
             if r != d.name()
                 && let Some(x) = by_name.get(r.as_str())
             {
-                visit(x, by_name, state, out)?;
+                visit(x, by_name, state, way, out)?;
             }
         }
+        way.pop();
         state.insert(d.name().to_string(), true);
         out.push(d);
         Ok(())
     }
     for d in decls {
-        visit(d, &by_name, &mut state, &mut out)?;
+        visit(d, &by_name, &mut state, &mut vec![], &mut out)?;
     }
     Ok(out)
 }
@@ -1330,8 +1366,8 @@ impl Codebase {
             let mut retype = Retype { ns: &ns, refs: &refs, written: &written, moved: batch_types.clone(), open: vec![], done: HashSet::new(), stuck: vec![] };
             for n in batch_types.keys().chain(&own_types) {
                 retype.visit(self, n).map_err(|names| {
-                    let d = type_decls.iter().find(|d| names.contains(&d.name().to_string()));
-                    mutual_types(d.map_or(names[0].as_str(), |d| d.name()), d.map(|d| d.pos()))
+                    let written = type_decls.iter().copied().filter(|d| names.iter().any(|n| n == d.name()));
+                    mutual_types(&names, written)
                 })?;
             }
             let (moved_types, stuck_types) = (retype.moved, retype.stuck);

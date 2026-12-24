@@ -2900,7 +2900,7 @@ fn match_pat(p: &Pat, v: &Value, binds: &mut Vec<Value>) -> bool {
             binds.push(v.clone());
             true
         }
-        Pat::Lit { v: l } => lit_eq(l, v),
+        Pat::Lit { v: l, .. } => lit_eq(l, v),
         Pat::Ctor { ctor, args, .. } => {
             let Value::Ctor(c) = v else { return false };
             if &*c.c != ctor.as_str() {

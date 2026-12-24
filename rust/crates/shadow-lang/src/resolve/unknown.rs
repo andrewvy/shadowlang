@@ -94,6 +94,9 @@ impl Resolver<'_> {
         let SExprKind::Path { parts } = &path.kind else { unreachable!("a path") };
         let name = parts.join(".");
         let span = Span { start: path.first(), end: path.end };
+        if path.short {
+            return no_such_local(&name, scope, span);
+        }
         let values = Values::of(self.ctx);
         // What std has goes by this name too.
         let short = name.strip_prefix("std.").unwrap_or(&name);
@@ -209,6 +212,25 @@ impl Resolver<'_> {
         let types = self.ctx.all_names().into_iter().filter(|n| !n.starts_with("std.")).filter_map(|n| self.ctx.type_def(&self.ctx.type_(&n)?));
         types.flat_map(|t| t.variants.iter().flatten().map(|(c, _)| c.clone()).collect::<Vec<_>>()).collect()
     }
+}
+
+/// `T { name }`, where nothing is called `name`.
+fn no_such_local(name: &str, scope: &[String], span: Span) -> Box<ShadowError> {
+    let close: Vec<String> = suggest(name, scope);
+    let help = match close.first() {
+        Some(n) => rename(format!("a local binding with a similar name exists: `{n}`"), span, &format!("{name}: {n}")),
+        None => {
+            let hole = Edit { span: Span::at(span.end.unwrap_or(span.start)), text: format!(": ?{name}") };
+            Help::fix(format!("say what the field is: `{name}: ..`"), vec![hole], Applicability::Placeholder)
+        }
+    };
+    err(
+        "resolve",
+        format!("unknown name `{name}`"),
+        Some(span.start),
+        detail(&[("name", json!(name)), ("suggestions", json!(close))]),
+        DiagParts::default().id("S0201").span(span).label(format!("short for `{name}: {name}`, but there is no `{name}` here")).help(vec![help]),
+    )
 }
 
 /// Whether two names differ only in dots and capitals.

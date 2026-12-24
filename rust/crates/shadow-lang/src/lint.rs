@@ -486,7 +486,7 @@ fn starts(p: &Pat) -> Option<Pos> {
 fn covers(a: &Pat, b: &Pat) -> bool {
     match a {
         Pat::Wild | Pat::Bind { .. } => true,
-        Pat::Lit { v } => matches!(b, Pat::Lit { v: w } if v == w),
+        Pat::Lit { v, .. } => matches!(b, Pat::Lit { v: w, .. } if v == w),
         Pat::Ctor { ctor, args, .. } => match b {
             Pat::Ctor { ctor: c2, args: a2, .. } => ctor == c2 && args.len() == a2.len() && args.iter().zip(a2).all(|(x, y)| covers(x, y)),
             _ => false,

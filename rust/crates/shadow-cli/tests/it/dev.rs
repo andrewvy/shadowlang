@@ -289,10 +289,11 @@ async fn what_the_branch_left_on_an_older_version_goes_on_so_until_it_fits() {
     let work = dir.path();
     ok(work, &["save", "sums.shd", "app.shd"]);
     write(work, "sums.shd", "fn total(xs: List<Text>): Text { Text.join(xs, \"+\") }\n");
-    let why = "! home still uses the old version: mismatched types, expected `List<Text>`, found `List<Int>`";
     let said = ok(work, &["save", "sums.shd"]);
-    assert!(said.contains(why), "{said}");
+    assert!(said.contains("! home still uses the old version: mismatched types, expected `List<Text>`, found `List<Int>`"), "{said}");
 
+    // It reads every file, so it knows where that is.
+    let why = "! home still uses the old version: mismatched types, expected `Text`, found `Int` (line 1, col 30)";
     let dev = Dev::start(work, &[]);
     dev.until(why);
     assert!(dev.page("/").await.contains("<p>3</p>"));
