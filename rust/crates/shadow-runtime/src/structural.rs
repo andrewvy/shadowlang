@@ -4,6 +4,7 @@
 use crate::cost::{STEP, chars, written};
 use crate::eval::{MAX_ENCODED, MAX_TEXT, R, Runtime, Shape, deeper, encodable, fail, sized, text_too_long, type_tag};
 use crate::html::html;
+use crate::http::not_text;
 use crate::value::*;
 use shadow_core::ast::{Type, plain_name};
 use shadow_core::hash::utf16_cmp;
@@ -789,7 +790,8 @@ impl<'a> S<'a> {
     }
 
     /// A submitted form read into a record of type t; see typecheck form_dict. `fields` has the
-    /// text that was sent under each name, or a list of them if there were several.
+    /// text that was sent under each name, null for what is no text, or a list of these if there
+    /// were several.
     /// A field that it leaves out is its default. One that is empty is too, unless its type has a
     /// value for that, as a text does, and an `Option` is `None` then. One without a default must
     /// be there.
@@ -801,15 +803,17 @@ impl<'a> S<'a> {
         let sh = self.seen.shape(t, h, args)?;
         let (mut f, mut wrong) = (Fields::new(), vec![]);
         for (n, ty) in sh.fields.record.iter().flatten() {
-            let all: Vec<&str> = match got.get(n) {
-                Some(J::Array(all)) => all.iter().filter_map(J::as_str).collect(),
-                one => one.and_then(J::as_str).into_iter().collect(),
+            let all = match got.get(n) {
+                Some(J::Array(all)) => &all[..],
+                one => one.map_or(&[][..], std::slice::from_ref),
             };
-            self.pay(all.iter().map(|sent| sent.len()).fold(STEP.saturating_mul(all.len().max(1)), usize::saturating_add))?;
-            let sent = all.first().copied();
+            let all: Vec<Option<&str>> = all.iter().filter(|j| j.is_string() || j.is_null()).map(J::as_str).collect();
+            self.pay(all.iter().map(|sent| sent.map_or(0, str::len)).fold(STEP.saturating_mul(all.len().max(1)), usize::saturating_add))?;
+            let sent = all.first().copied().flatten();
             let v = match (ty, sent) {
                 (Type::List { a }, _) => Ok(self.every(n, &all, a, &mut wrong)?),
                 _ if all.len() > 1 => Err(format!("{n} takes 1 value, found {}", all.len())),
+                _ if all.first() == Some(&None) => Err(not_text(n)),
                 // Browsers leave out a box that isn't checked, whatever it was at first.
                 (Type::Bool, None) => Ok(Value::Bool(false)),
                 (Type::Option { a }, Some(sent)) if !js_trim(sent).is_empty() => self.field(n, sent, a)?.map(Value::some),
@@ -832,13 +836,18 @@ impl<'a> S<'a> {
     /// All that was sent for the field `n` of a form, which is a list of `t`. What is empty counts
     /// as left out, unless `t` has a value for that. What is wrong goes to `wrong`, and the list is
     /// of no use then.
-    fn every(&self, n: &str, sent: &[&str], t: &Type, wrong: &mut Vec<String>) -> R<Value> {
+    fn every(&self, n: &str, sent: &[Option<&str>], t: &Type, wrong: &mut Vec<String>) -> R<Value> {
         let before = wrong.len();
         let mut out = Vec::with_capacity(sent.len());
         for (i, one) in sent.iter().enumerate() {
-            match self.field(&format!("{n}[{i}]"), one, t)? {
+            let at = format!("{n}[{i}]");
+            let read = match one {
+                Some(one) => self.field(&at, one, t)?,
+                None => Err(not_text(&at)),
+            };
+            match read {
                 Ok(v) => out.push(v),
-                Err(_) if js_trim(one).is_empty() => {}
+                Err(_) if one.is_some_and(|one| js_trim(one).is_empty()) => {}
                 Err(m) => wrong.push(m),
             }
             if wrong.len() - before > WRONG {

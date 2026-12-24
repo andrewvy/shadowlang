@@ -426,7 +426,7 @@ impl EffectHandler for TestHandler {
                         "path": field("path"),
                         "query": crate::http::query_json(&req),
                         "headers": field("headers"),
-                        "body": field("body"),
+                        "body": text_body(&req),
                     }
                 });
                 crate::http::resp(200, vec![("content-type", "application/json".to_string())], &body.to_string(), vec![])
@@ -539,6 +539,11 @@ impl EffectHandler for TestHandler {
     }
 }
 
+/// A request's body as a test sees it: none if it is bytes.
+fn text_body(req: &Value) -> &str {
+    req.field("body").and_then(|b| b.as_str()).unwrap_or_default()
+}
+
 fn to_wire_value(v: &Value) -> serde_json::Value {
     match v {
         // A request's maps (query, headers): an object of texts.
@@ -568,7 +573,7 @@ fn sent_json(word: &str, args: &[Value]) -> serde_json::Value {
         "path": field("path"),
         "query": crate::http::query_json(&req),
         "headers": field("headers"),
-        "body": field("body"),
+        "body": text_body(&req),
     });
     if let Some(Value::Bytes(b)) = req.field(crate::http::BODY_BYTES) {
         sent["bytes"] = serde_json::Value::from(b.len());

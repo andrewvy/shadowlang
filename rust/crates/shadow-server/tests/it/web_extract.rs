@@ -541,6 +541,84 @@ async fn a_list_has_all_that_is_sent_under_its_name_and_any_other_field_takes_on
     srv.stop().await;
 }
 
+const READ_AS_TEXT: &str = r#"
+type Note = { title: Text, tag: Option<Text> }
+type Find = { q: Text, tags: List<Text> }
+fn app.add(b: Body<Note>): Text { b.value.title }
+fn app.send(f: FormBody<Note>): Text { f.value.title }
+fn app.find(q: Query<Find>): Text { q.value.q }
+fn app.hand(req: Request): Text { Option.withDefault(Request.query(req, "q"), "-") ++ Text.join(Request.queryAll(req, "tags"), ",") }
+fn app.field(req: Request): Text { Option.withDefault(Request.form(req, "title"), "-") ++ Text.join(Request.formAll(req, "tag"), ",") }
+fn app.body(req: Request): Text { Request.body(req) }
+fn app.json(req: Request): Text { match Request.json(req) { Some(_) => "JSON", None => "no JSON" } }
+fn app.size(req: Request): Int { Bytes.size(Request.bodyBytes(req)) }
+fn app.itself(body: Text): Text { body }
+fn app.router(): Router {
+  Router.routes([
+    Route.post("/add", app.add), Route.post("/send", app.send), Route.get("/find", app.find), Route.get("/hand", app.hand),
+    Route.post("/field", app.field), Route.post("/body", app.body), Route.post("/json", app.json), Route.post("/size", app.size),
+  ])
+}
+
+test app.saysItInTests {
+  let e = Option.withDefault(Bytes.fromList([233]), Bytes.fromText(""));
+  let cafe = fn(before: Text, after: Text) => Bytes.join([Bytes.fromText(before ++ "caf"), e, Bytes.fromText(after)]);
+  let answer = fn(path: Text, kind: Text, body: Bytes) => Response.body(Router.handle(app.router(), Request.withBytes(Request.post(path), kind, body)));
+  Text.contains(answer("/add", "application/json", cafe("{ \"title\": \"", "\" }")), "the body is not UTF-8 text")
+    && Text.contains(answer("/send", "application/x-www-form-urlencoded", cafe("title=", "")), "form: title is not UTF-8 text")
+    && Text.contains(answer("/body", "text/plain", cafe("", "")), "the body is not UTF-8 text")
+    && answer("/body", "text/plain", Bytes.fromText("café")) == "café" && answer("/size", "text/plain", cafe("", "")) == "4"
+    && Text.contains(Response.body(Router.handle(app.router(), Request.get("/hand?q=caf%E9"))), "query: q is not UTF-8 text")
+}
+"#;
+
+/// What is read as text has to be UTF-8. Anything else, such as "é" from a program that still sends
+/// Latin-1, is refused where it is read, and never changed without a word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_no_text_is_refused_where_it_is_read() {
+    let (srv, _dir) = web::serve_app_granting(READ_AS_TEXT, &[("ROUTER", "app.router"), ("POST /itself", "app.itself")], &[], web::local()).await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", srv.addr);
+    let refused = |message: &str| (400, err("bad_request", message));
+    let ok = |text: &str| (200, json!(text));
+    let part = |title: &[u8]| [b"--edge\r\ncontent-disposition: form-data; name=\"title\"\r\n\r\n", title, b"\r\n--edge--\r\n"].concat();
+    let (urlencoded, multipart) = ("application/x-www-form-urlencoded", "multipart/form-data; boundary=edge");
+    for (path, kind, body, want) in [
+        ("add", "application/json", &b"{ \"title\": \"caf\xe9\" }"[..], refused("the body is not UTF-8 text")),
+        ("add", "application/json", "{ \"title\": \"café \u{fffd}\" }".as_bytes(), ok("café \u{fffd}")),
+        ("send", urlencoded, b"title=caf%E9&tag=%E9", refused("form: tag is not UTF-8 text; title is not UTF-8 text")),
+        ("send", urlencoded, b"title=caf\xe9", refused("form: title is not UTF-8 text")),
+        ("send", urlencoded, b"title=caf%C3%A9&unread=%E9", ok("café")),
+        ("send", multipart, &part(b"caf\xe9"), refused("form: title is not UTF-8 text")),
+        ("send", multipart, &part("café".as_bytes()), ok("café")),
+        ("field", urlencoded, b"title=%E9", refused("form: title is not UTF-8 text")),
+        ("field", urlencoded, b"title=a&tag=b&tag=%E9", refused("form: tag is not UTF-8 text")),
+        ("body", "text/plain", b"caf\xe9", refused("the body is not UTF-8 text")),
+        ("itself", "text/plain", b"caf\xe9", refused("the body is not UTF-8 text")),
+        ("json", "application/json", b"\"caf\xe9\"", ok("no JSON")),
+        ("size", "text/plain", b"caf\xe9", (200, json!(4))),
+    ] {
+        let r = c.post(format!("{base}/{path}")).header("content-type", kind).body(body.to_vec()).send().await.unwrap();
+        assert_eq!(parts(r).await, want, "{path} {kind} {}", body.escape_ascii());
+    }
+    for (path, want) in [
+        ("find?q=caf%E9", refused("query: q is not UTF-8 text")),
+        ("find?q=a&tags=b&tags=%E9", refused("query: tags[1] is not UTF-8 text")),
+        ("find?q=caf%C3%A9+%EF%BF%BD&unread=%E9", ok("café \u{fffd}")),
+        ("hand?q=caf%E9", refused("query: q is not UTF-8 text")),
+        ("hand?q=a&tags=b&tags=%E9", refused("query: tags is not UTF-8 text")),
+        ("hand?q=a&unread=%E9", ok("a")),
+    ] {
+        assert_eq!(parts(c.get(format!("{base}/{path}")).send().await.unwrap()).await, want, "{path}");
+    }
+    // A person reads it on a page.
+    let page = c.get(format!("{base}/hand?q=%E9")).header("accept", "text/html").send().await.unwrap();
+    assert_eq!(page.status().as_u16(), 400);
+    let page = page.text().await.unwrap();
+    assert!(page.contains("<p>Query: q is not UTF-8 text.</p>"), "{page}");
+    srv.stop().await;
+}
+
 /// Only `at.email` and `at.page` make an Email and a Page.
 const TYPES_INSIDE: &str = r#"
 opaque type Email = { raw: Text } for at.email, at.raw

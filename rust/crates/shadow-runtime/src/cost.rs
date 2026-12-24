@@ -104,10 +104,7 @@ fn spelled(a: &[Value], field: &str) -> usize {
 
 /// The length of a request's or response's body.
 fn body(a: &[Value], i: usize) -> usize {
-    match a.get(i) {
-        Some(v) => v.field("body").and_then(|b| b.as_str()).map_or(0, str::len),
-        None => 0,
-    }
+    a.get(i).map_or(0, |v| crate::http::body_held(v).len())
 }
 
 // ---------- what going through them takes ----------
@@ -215,6 +212,15 @@ fn joined(a: &str, b: &str) -> usize {
 
 fn made(v: &Value) -> usize {
     v.as_str().map_or(0, copied)
+}
+
+/// Bytes read as a text.
+fn as_text(v: &Value) -> usize {
+    match v {
+        Value::Bytes(b) if b.is_ascii() => b.len() / 4,
+        Value::Bytes(b) => b.len().saturating_mul(4),
+        _ => 0,
+    }
 }
 
 /// The text inside a `Some`.
@@ -404,11 +410,7 @@ pub(crate) fn of(name: &str) -> Cost {
 
         // ---------- bytes ----------
         "Bytes.fromText" => before(|a| moved(text(a, 0).len())),
-        "Bytes.toText" => before(|a| match a.first() {
-            Some(Value::Bytes(b)) if b.is_ascii() => b.len() / 4,
-            Some(Value::Bytes(b)) => b.len().saturating_mul(4),
-            _ => 0,
-        }),
+        "Bytes.toText" => before(|a| a.first().map_or(0, as_text)),
         "Bytes.slice" => before(|a| moved(int(a, 2).saturating_sub(int(a, 1)).clamp(0, bytes(a, 0) as i64) as usize)),
         "Bytes.concat" => before(|a| moved(bytes(a, 0) + bytes(a, 1))),
         "Bytes.join" => before(|a| {
@@ -488,7 +490,11 @@ pub(crate) fn of(name: &str) -> Cost {
         "Request.withCookie" | "Request.withoutCookie" => {
             before(|a| map(a, "headers").saturating_add(cookies(a)).saturating_add(copied(text(a, 1))).saturating_add(copied(text(a, 2))))
         }
-        "Request.bodyBytes" | "Response.bodyBytes" => before(|a| moved(body(a, 0))),
+        "Request.body" => before(|a| a.first().and_then(|r| r.field("body")).map_or(0, as_text)),
+        "Request.bodyBytes" | "Response.bodyBytes" => before(|a| match a.first().and_then(|r| r.field("body")) {
+            Some(Value::Bytes(_)) => 0,
+            _ => moved(body(a, 0)),
+        }),
         "Request.json" | "Request.decode" | "Response.decode" => before(|a| body(a, 0).saturating_mul(8)),
         "Request.form" | "Request.formAll" => before(|a| {
             let form = |kept: &str| entries(a, 0, kept).saturating_mul(64).saturating_add(moved(spelled(a, kept)));
@@ -630,7 +636,7 @@ mod tests {
         Json.int Json.bool Json.isNull
         Html.text Html.page Html.map Html.static
         Sub.topic Sub.every Sub.task
-        Request.method Request.path Request.body Request.clientIp Request.id Request.withTimeout Request.withAuth
+        Request.method Request.path Request.clientIp Request.id Request.withTimeout Request.withAuth
         Response.status Response.body Response.isOk Response.events Response.namedEvents
         Response.socket Response.binarySocket Response.socketWith Response.binarySocketWith
         Auth.bearer Field.path Field.values Table.ref

@@ -52,11 +52,10 @@ use shadow_runtime::atomic::{GAVE_UP, Transaction};
 use shadow_runtime::co::co_await;
 use shadow_runtime::eval::{BUSY, Deadline, Defs, EffectHandler, Error, READ_OPS, REQUEST_MS, Runtime, RuntimeOptions, TIMEOUT, request_of, rt_error};
 use shadow_runtime::html::live_page;
-use shadow_runtime::http::{Answers, answers, error_code, error_to_response, http_error, make_request, says_nothing, type_tag_of};
+use shadow_runtime::http::{Answers, answers, error_code, error_to_response, for_client, http_error, make_request, not_text, says_nothing, type_tag_of};
 use shadow_runtime::multipart;
 use shadow_runtime::receive::{self, Incoming as BodySource, Part};
 use shadow_runtime::router::{RouteSettings, Routing, not_now, timed_out};
-use shadow_runtime::rules;
 use shadow_runtime::value::{Fields, Value, parse_int};
 use shadow_store::ObjectStore;
 use std::collections::{BTreeMap, HashSet};
@@ -1175,7 +1174,7 @@ struct Job {
     headers: Vec<(String, String)>,
     client_ip: String,
     body: String,
-    /// The body's bytes when they are not text, for CodeStore to send on as they came (a pack).
+    /// The body when it is not UTF-8 text, such as a picture.
     raw: Option<Arc<Vec<u8>>>,
     /// The body's bytes as they came (not for a multipart form), for `Request.bodyBytes`.
     bytes: Option<Arc<Vec<u8>>>,
@@ -1280,7 +1279,7 @@ fn not_saved(e: &Error) -> bool {
 
 /// The answer to a request whose run failed: `503 timeout` if it ran out of the time a request
 /// has, as a `Layer.timeout` answers, 503 too for a write that others were in the way of, 409 for
-/// one that breaks a rule of its table, else 500.
+/// one that breaks a rule of its table, 400 if it read as text what is none, else 500.
 fn failed(st: &State, rt: &Runtime, ns: &str, m: &Match, e: &Error, base: &[(String, String)]) -> Outcome {
     // As `Layer.requestId` has it on what a handler answers.
     let base: Vec<_> = base.iter().cloned().chain(request_of(e).map(|id| h("x-request-id", id))).collect();
@@ -1316,15 +1315,19 @@ fn failed(st: &State, rt: &Runtime, ns: &str, m: &Match, e: &Error, base: &[(Str
         let own = Own { says: Some(format!("This could not be saved just now. {stays}")), ..Own::new(503, headers, r.body.into()) };
         return own.explained(&format!("{} could not write", m.route), &with_places(&e.text, &at), &view_command(st, ns, &m.hash, &at)).into();
     }
-    if let Some(message) = rules::for_client(e)
-        && let Ok(answer) = error_to_response(&http_error(409, &message))
+    if let Some((status, message)) = for_client(e)
+        && let Ok(answer) = error_to_response(&http_error(status, &message))
         && let Ok(r) = render(&answer)
     {
-        // What was sent doesn't go with what is there, which is for its sender to know.
+        // What was sent can't be read, or doesn't go with what is there, which is for its sender to know.
         let headers = base.iter().cloned().chain(r.headers).collect();
-        let own = Own { says: Some(sentence(&message)), ..Own::new(409, headers, r.body.into()) };
+        let own = Own { says: Some(sentence(&message)), ..Own::new(r.status, headers, r.body.into()) };
         let at = if st.explain { co_await(st.defs.places(ns, e)) } else { Arc::default() };
-        let text = format!("{}\n\nTo answer this in your own words, make the change inside `db.attempt`.", with_places(&e.text, &at));
+        let more = match status {
+            409 => "To answer this in your own words, make the change inside `db.attempt`.",
+            _ => "Texts are sent as UTF-8. `Request.bodyBytes` has the body as it came.",
+        };
+        let text = format!("{}\n\n{more}", with_places(&e.text, &at));
         return own.explained(&format!("{} was refused", m.route), &text, &view_command(st, ns, &m.hash, &at)).into();
     }
     fail_500(st, ns, m, e, base)
@@ -1341,7 +1344,7 @@ fn evaluate(j: Job) -> EvalOut {
         let mut f: Fields = (**f).clone();
         f.insert("clientIp".into(), Value::text(&j.client_ip));
         if let Some(raw) = &j.raw {
-            f.insert(crate::codestore::RAW_BODY.into(), Value::Bytes(raw.clone()));
+            f.insert("body".into(), Value::Bytes(raw.clone()));
         }
         if let Some(b) = j.bytes.as_ref().filter(|b| !b.is_empty()) {
             f.insert(shadow_runtime::http::BODY_BYTES.into(), Value::Bytes(b.clone()));
@@ -1369,6 +1372,9 @@ fn evaluate(j: Job) -> EvalOut {
     } else {
         let mut a: Vec<Value> = j.m.args.iter().map(Value::text).collect();
         if BODY_METHODS.contains(&j.method.as_str()) {
+            if j.raw.is_some() {
+                return EvalOut::Done(refused(400, &not_text("the body"), base));
+            }
             a.push(request.field("body").cloned().unwrap_or_default());
         }
         a
@@ -1786,7 +1792,7 @@ impl State {
         // A definition that can't be loaded fails when it is run.
         if !self.defs.fetch(&m.hash).await.is_ok_and(|d| reads_body(&d)) {
             let raw = read_body(body, headers, limit).await.map_err(unread)?;
-            return self.hold_body(raw, headers, rec).map_err(|why| Box::new(refused(400, &why, env())));
+            return self.hold_body(raw, headers).map_err(|why| Box::new(refused(400, &why, env())));
         }
         let declared: f64 = header(headers, "content-length").and_then(|v| v.trim().parse().ok()).unwrap_or(0.0);
         if declared > limit as f64 {
@@ -1817,7 +1823,7 @@ impl State {
     }
 
     /// A body that was read whole, as the request holds it, or why the form in it can't be read.
-    fn hold_body(&self, raw: Vec<u8>, headers: &[(String, String)], rec: &EnvRecord) -> Result<Sent, String> {
+    fn hold_body(&self, raw: Vec<u8>, headers: &[(String, String)]) -> Result<Sent, String> {
         let ctype = header(headers, "content-type").unwrap_or_default();
         if multipart::is_form(ctype) {
             let parts = parse_multipart(&raw, ctype)?;
@@ -1829,11 +1835,11 @@ impl State {
             }
             return Ok(Sent { form: Some((parts.fields, infos)), _held: Some(held), ..Sent::default() });
         }
-        let text = String::from_utf8_lossy(&raw).to_string();
-        let binary = std::str::from_utf8(&raw).is_err();
         let bytes = Arc::new(raw);
-        // Text can't carry a binary body (a pack sent to a store): CodeStore.serve takes these bytes instead.
-        Ok(Sent { text, raw: (binary && holds_code(rec)).then(|| bytes.clone()), bytes: Some(bytes), ..Sent::default() })
+        Ok(match std::str::from_utf8(&bytes) {
+            Ok(text) => Sent { text: text.into(), bytes: Some(bytes), ..Sent::default() },
+            Err(_) => Sent { raw: Some(bytes.clone()), bytes: Some(bytes), ..Sent::default() },
+        })
     }
 
     /// Answer with a file that is kept in parts, each read as the client takes the one before.
@@ -2501,7 +2507,7 @@ impl LiveIo for ServerIo {
         self.out.borrow_mut().push(text);
     }
     fn fail(&self, wher: &str, e: &Error) -> String {
-        if let Some(message) = rules::for_client(e) {
+        if let Some((_, message)) = for_client(e) {
             return sentence(&message);
         }
         let ns = self.rec.ns.as_deref().unwrap_or_default();

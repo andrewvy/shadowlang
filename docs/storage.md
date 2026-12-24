@@ -262,9 +262,9 @@ Shadow Hub's store service does all of this (`ServeStoreOptions::packs`, in
 `rust/crates/shadow-codestore/src/service.rs`). Two things it needed besides: every store wrapper
 between it and the bucket (the lease's memory, a project's prefix, per-environment buckets)
 passes `get_bytes` and `put_bytes_if_absent` on, and the Shadowlang Hub's `CodeStore.serve`
-carries binary bodies both ways. A request body that isn't UTF-8 rides along with the Request
-(unseen by the program) and goes to the store service as it came, and a response body that
-isn't UTF-8 is sent as it is instead of becoming a Text.
+carries binary bodies both ways. A request body that isn't UTF-8 stays bytes in the Request and
+goes to the store service as it came, and a response body that isn't UTF-8 is sent as it is
+instead of becoming a Text.
 
 ### `POST /v1/packs`: upload a pack
 

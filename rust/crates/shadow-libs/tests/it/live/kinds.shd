@@ -71,6 +71,7 @@ fn several(): Text {
   let parsed = [
     "{}", "{\"ns\": \"5\", \"ts\": \"\", \"one\": \"6\", \"sure\": \"on\"}", "{\"ns\": \" \", \"ts\": \" \", \"kinds\": \"\"}", "{\"ns\": [\"1\", 2, null, [\"3\"]], \"ts\": 7, \"t\": [\"a\"], \"one\": [], \"sure\": [true]}",
     "{\"one\": [\"1\", \"1\"], \"t\": [\"a\", \"b\", \"c\"], \"sure\": [\"off\", \"on\"]}",
+    "{\"one\": null, \"t\": null, \"sure\": [null], \"ns\": null, \"ts\": [\"a\", null], \"kinds\": [null, null, \"New\"]}",
   ];
   let all = List.concat(List.map(texts, fn(ts: List<Text>) => each(Json.from(ts))), List.map(parsed, fn(t: Text) => Option.withDefault(Json.parse(t), Json.from("no JSON"))));
   Text.join(List.map(all, fn(j: Json) => {

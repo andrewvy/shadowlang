@@ -29,10 +29,6 @@ pub type Body = BoxBody<Bytes, Infallible>;
 /// writes and objects), as the store service itself allows.
 pub const MAX_CODE_STORE_BODY: usize = 8 * 1024 * 1024;
 
-/// The Request field (not visible to programs) that holds a body's bytes when they are not text,
-/// so CodeStore.serve sends a binary body (a pack) on as it came.
-pub const RAW_BODY: &str = "rawBody";
-
 /// A response body the service has whole, up to this size, goes into the Response value.
 const MAX_WHOLE: u64 = 32 * 1024 * 1024;
 
@@ -259,12 +255,9 @@ pub fn request_of(args: &[Value]) -> Result<CodeStoreRequest, Error> {
         }),
         _ => None,
     };
-    // The bytes as sent, if the request still has the body the server read: its text is those
-    // bytes made text (in NFC, as every Text is). A program that changed the body sends its text.
-    let body = text(req.field("body"));
-    let body = match req.field(RAW_BODY) {
-        Some(Value::Bytes(b)) if Value::text(String::from_utf8_lossy(b)).as_str() == Some(body.as_str()) => b.to_vec(),
-        _ => body.into_bytes(),
+    let body = match req.field("body") {
+        Some(Value::Bytes(b)) => b.to_vec(),
+        body => text(body).into_bytes(),
     };
     let client_ip = text(req.field("clientIp"));
     Ok(CodeStoreRequest { method: text(req.field("method")), path, headers: pairs(req.field("headers")), body, store, caller, client_ip })
