@@ -2,7 +2,7 @@
 
 use shadow_codebase::{Codebase, NsMap};
 use shadow_core::ast::Def;
-use shadow_lang::core::{builtin, builtin_typedef, tables, written_builtins};
+use shadow_lang::core::{builtin_typedef, tables, written_builtin, written_builtins};
 use shadow_lang::print::{print_type, shorten};
 use shadow_lang::surface::Import;
 use shadow_tools::nav::Navigator;
@@ -88,5 +88,5 @@ pub fn beginning(cb: &Codebase, ns: &NsMap, imports: &[Import], prefix: &str) ->
 /// no type of this namespace is called like its first part.
 fn is_free(ns: &NsMap, bare: &str) -> bool {
     let head = bare.split('.').next().unwrap_or(bare);
-    !ns.contains_key(bare) && !ns.contains_key(head) && builtin(bare).is_none() && builtin_typedef(bare).is_none()
+    !ns.contains_key(bare) && !ns.contains_key(head) && written_builtin(bare).is_none() && builtin_typedef(bare).is_none()
 }

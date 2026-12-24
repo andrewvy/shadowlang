@@ -8,8 +8,8 @@
 
 use crate::attributes::{self, Members};
 use crate::core::{
-    builtin, builtin_ctor, builtin_typedef, eff_param, eff_param_index, effect_info, effect_params, is_builtin_type, is_builtin_typedef, is_eff_param,
-    local_eff, normalize_origin, option_ctor, rules_as_term, subst_params, table_of, tables, typedef_key, versioned_builtin, wrappable_ops, written_as_json,
+    builtin_ctor, builtin_typedef, eff_param, eff_param_index, effect_info, effect_params, is_builtin_type, is_builtin_typedef, is_eff_param, local_eff,
+    normalize_origin, option_ctor, rules_as_term, stored_builtin, subst_params, table_of, tables, typedef_key, wrappable_ops, written_as_json,
 };
 use crate::kept::{Kept, unkept, why_not_sent};
 use crate::surface::{Decl, LitV, SEffect, SExpr, SExprKind, SPat, SStmt, STParam, SType, TraitMethodDecl, s_type_text};
@@ -374,10 +374,9 @@ fn dedup_keep_order(v: Vec<String>) -> Vec<String> {
     v.into_iter().filter(|x| seen.insert(x.clone())).collect()
 }
 
-/// The function of the language with this name, by the name of its latest version.
+/// The function of the language with this name.
 fn builtin_function(name: &str) -> Option<ExprKind> {
-    let name = if builtin(name).is_some() { name.to_string() } else { versioned_builtin(name)? };
-    Some(ExprKind::Builtin { name, d: None })
+    Some(ExprKind::Builtin { name: stored_builtin(name)?.into(), d: None })
 }
 
 /// The function or constructor of the language with this name.

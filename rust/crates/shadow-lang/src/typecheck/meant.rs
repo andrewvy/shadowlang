@@ -2,13 +2,13 @@
 //! where a value of another type is wanted.
 
 use super::{CErr, Checker, DiagParts, Expectation, SECRET_NOTE, TypeEnv, compares_order, head_key, key, result_expr, suggest, tick};
-use crate::core::children;
+use crate::core::{child_binds, children, written_name};
 use crate::foreign::names::{self, Known, Meant};
 use crate::lexer::{T, Tok, lex};
 use crate::parser::parse_program;
 use crate::print::lit_text;
 use serde_json::Value;
-use shadow_core::ast::{Expr, ExprKind, NodeSpan, Type};
+use shadow_core::ast::{Expr, ExprKind, NodeSpan, Pat, Type};
 use shadow_core::error::{Applicability, Edit, Help, Pos, Span};
 use std::sync::Arc;
 
@@ -26,6 +26,23 @@ pub(super) struct Call {
 pub struct Named {
     pub sig: Type,
     pub written: String,
+}
+
+/// The way to the value of the `let` that the local `i` at the end of `way` has its name from. None
+/// if that is no `let`.
+fn named_by_a_let(mut way: Vec<&Expr>, mut i: u32) -> Option<Vec<&Expr>> {
+    loop {
+        let of = way.pop()?;
+        let whole = way.last()?;
+        let (_, binds) = children(whole).into_iter().zip(child_binds(whole)).find(|(x, _)| std::ptr::eq(*x, of))?;
+        if i < binds {
+            break;
+        }
+        i -= binds;
+    }
+    let ExprKind::Let { value, .. } = &way.last()?.k else { return None };
+    way.push(value);
+    Some(way)
 }
 
 /// The names that code can use where it is checked.
@@ -472,6 +489,90 @@ impl<'e> Checker<'e> {
         with_help(why, help)
     }
 
+    /// The error `why` of the pattern `pat` for what `scrut` gives, an `of`. Before 1.0,
+    /// `Table.atomic` gave an `Option`.
+    pub(super) fn no_option_to_match(&self, scrut: &Expr, of: &Type, pat: &Pat, why: CErr) -> CErr {
+        let at = scrut.span.as_deref().filter(|_| self.is_for_an_option(pat, of));
+        match (at.and_then(|at| self.try_atomic(at)), why) {
+            (Some(help), CErr::Diag(mut d)) => {
+                d.help.insert(0, help);
+                CErr::Diag(d)
+            }
+            (_, why) => why,
+        }
+    }
+
+    /// Whether a `Some` or `None` in `pat` is for what is no `Option`, if all of it is for a `t`.
+    fn is_for_an_option(&self, pat: &Pat, t: &Type) -> bool {
+        match (pat, self.known(t)) {
+            (Pat::Ctor { ctor, args, .. }, Type::Option { a }) if ctor == "Some" => args.iter().any(|p| self.is_for_an_option(p, a)),
+            (Pat::Ctor { ctor, .. }, t) => (ctor == "Some" || ctor == "None") && !matches!(t, Type::Option { .. }),
+            _ => false,
+        }
+    }
+
+    /// For a `found` where an `expected` is wanted, at `at`: `Table.tryAtomic`, if that gives it.
+    pub(super) fn in_an_option(&self, found: &Type, expected: &Type, at: Option<&NodeSpan>) -> Option<Help> {
+        let Type::Option { a } = expected else { return None };
+        at.filter(|_| self.goes_with(a, found)).and_then(|at| self.try_atomic(at))
+    }
+
+    /// For `inner?`, which is `whole`, where `inner` is a `t`: neither a `Result` nor an `Option`.
+    pub(super) fn nothing_to_take_out(&self, whole: &Expr, inner: &Expr, t: &Type) -> Option<Help> {
+        let at = inner.span.as_deref()?;
+        if let Type::Fn { params, ret, .. } = t {
+            let to_call = params.is_empty() && (matches!(self.known(ret), Type::Option { .. }) || result_of(self.known(ret)).is_some());
+            return to_call.then(|| maybe("call the function", at.span().end.map(|end| vec![insert(end, "()")])));
+        }
+        let mark = || {
+            let end = stands(whole)?.end?;
+            Some(vec![Edit { span: Span::new(Pos::new(end.line, end.col - 1), end), text: String::new() }])
+        };
+        self.try_atomic(at).or_else(|| Some(maybe("there is always a value here: leave out the `?`", mark())))
+    }
+
+    /// For `left == right`, where only the right side is an `Option`, of what the left side is if
+    /// `same`.
+    fn always_a_value(&self, left: &Expr, right: &Expr, same: bool) -> Option<Help> {
+        if let Some(help) = left.span.as_deref().filter(|_| same).and_then(|at| self.try_atomic(at)) {
+            return Some(help);
+        }
+        match &right.k {
+            ExprKind::Ctor { ctor, .. } if ctor == "None" => Some(Help::msg("there is always a value on the left side, so it is never `None`")),
+            ExprKind::Ctor { ctor, args, .. } if ctor == "Some" && same => {
+                let value = args.first()?;
+                let edits = || {
+                    let (all, inner) = (stands(right)?, stands(value)?);
+                    let (before, after) = (Span::new(all.start, inner.start), Span::new(inner.end?, all.end?));
+                    Some(match is_plain(value) {
+                        true => vec![Edit { span: before, text: String::new() }, Edit { span: after, text: String::new() }],
+                        false => vec![Edit { span: before, text: "(".into() }],
+                    })
+                };
+                Some(maybe("there is always a value on the left side: leave out the `Some`", edits()))
+            }
+            _ => None,
+        }
+    }
+
+    /// For the value at `at`, where an `Option` is wanted: `Table.tryAtomic`, if it is what a
+    /// `Table.atomic` gave.
+    fn try_atomic(&self, at: &NodeSpan) -> Option<Help> {
+        let mut way = self.way_to(at);
+        let f = loop {
+            match &way.last()?.k {
+                ExprKind::Let { body, .. } => way.push(body),
+                ExprKind::Local { i } => way = named_by_a_let(way, *i)?,
+                ExprKind::Call { f, .. } => break f,
+                _ => return None,
+            }
+        };
+        let is_atomic = matches!(&f.k, ExprKind::Builtin { name, .. } if written_name(name) == "Table.atomic");
+        let say =
+            "`Table.tryAtomic` gives an `Option`, which is `None` if others keep getting in its way; `Table.atomic` gives the result itself, and fails then";
+        is_atomic.then(|| maybe(say, f.span.as_ref().map(|at| vec![Edit { span: at.span(), text: "Table.tryAtomic".into() }])))
+    }
+
     /// For what a trait is the type of, as in `fn add(form: Form<NewBook>)`: what to write instead,
     /// and what it is. None: the type is no trait's.
     pub(super) fn of_a_trait(&self, t: &Type) -> Option<(Help, String)> {
@@ -916,6 +1017,13 @@ impl<'e> Checker<'e> {
         }
         if matches!(op, "==" | "!=")
             && let Some(help) = self.case_for(left, r, false).or_else(|| self.case_for(right, l, false))
+        {
+            return Some(help);
+        }
+        if matches!(op, "==" | "!=")
+            && let Type::Option { a } = r
+            && !matches!(l, Type::Option { .. })
+            && let Some(help) = self.always_a_value(left, right, self.goes_with(a, l))
         {
             return Some(help);
         }

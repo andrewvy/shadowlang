@@ -24,13 +24,13 @@ fn a.n(k: Text): Int / {Db} { match Table.get(a.rows, k) { Some(n) => n, None =>
 fn a.add(k: Text): Int / {Db} { let n = a.n(k) + 1; Table.put(a.rows, k, n); n }
 fn a.all(): List<Int> / {Db} { [a.n("x"), a.n("y"), a.n("z")] }
 
-fn a.move(): Option<Int> / {Db} { Table.atomic(fn() => { a.add("x"); a.add("y") }) }
-fn a.failing(): Result<Option<Int>, Text> / {Db} { catch(fn() => Table.atomic(fn() => { a.add("x"); Fail.fail("no") })) }
-fn a.pure(): Option<Int> { Table.atomic(fn() => 7) }
+fn a.move(): Option<Int> / {Db} { Table.tryAtomic(fn() => { a.add("x"); a.add("y") }) }
+fn a.failing(): Result<Option<Int>, Text> / {Db} { catch(fn() => Table.tryAtomic(fn() => { a.add("x"); Fail.fail("no") })) }
+fn a.pure(): Option<Int> { Table.tryAtomic(fn() => 7) }
 
 // A handler around the transaction sees each effect of the try that went in, once.
 fn a.counted(): Int / {Db} {
-  handle Table.atomic(fn() => { Count.tick(); a.add("x"); Count.tick() }) with Count(n = 0) {
+  handle Table.tryAtomic(fn() => { Count.tick(); a.add("x"); Count.tick() }) with Count(n = 0) {
     tick() => resume(n, n + 1),
     return(_) => n,
   }
@@ -40,9 +40,9 @@ fn a.counted(): Int / {Db} {
 fn a.faked(): List<Int> / {Db} {
   handle {
     Table.put(a.rows, "x", 5);
-    let r = catch(fn() => Table.atomic(fn() => { Table.put(a.rows, "x", 6); Fail.fail("no") }));
+    let r = catch(fn() => Table.tryAtomic(fn() => { Table.put(a.rows, "x", 6); Fail.fail("no") }));
     let n = a.n("x");
-    let no: Option<Result<Int, Text>> = Table.atomic(fn() => { Table.put(a.rows, "x", 6); Err("no") });
+    let no: Option<Result<Int, Text>> = Table.tryAtomic(fn() => { Table.put(a.rows, "x", 6); Err("no") });
     [n, a.n("x")]
   } with Db(rows: List<DbChange> = []) {
     read(t, plan) => resume(match List.get(List.reverse(rows), 0) {
@@ -55,50 +55,50 @@ fn a.faked(): List<Int> / {Db} {
 
 // One inside another: only its own part is undone.
 fn a.nested(): Option<Option<Int>> / {Db} {
-  Table.atomic(fn() => {
+  Table.tryAtomic(fn() => {
     a.add("x");
-    let inner = catch(fn() => Table.atomic(fn() => { a.add("y"); Fail.fail("no") }));
-    Table.atomic(fn() => a.add("z"))
+    let inner = catch(fn() => Table.tryAtomic(fn() => { a.add("y"); Fail.fail("no") }));
+    Table.tryAtomic(fn() => a.add("z"))
   })
 }
 fn a.nestedCaught(): Option<Text> / {Db} {
-  Table.atomic(fn() => {
+  Table.tryAtomic(fn() => {
     a.add("x");
-    match catch(fn() => Table.atomic(fn() => { a.add("y"); Fail.fail("no") })) { Ok(_) => "ok", Err(e) => e }
+    match catch(fn() => Table.tryAtomic(fn() => { a.add("y"); Fail.fail("no") })) { Ok(_) => "ok", Err(e) => e }
   })
 }
 
 fn a.job(k: Text): Unit / {Db} { a.add(k); }
 fn a.queues(): Option<Int> / {Db, Jobs, Events} {
-  Table.atomic(fn() => {
+  Table.tryAtomic(fn() => {
     Events.publish("rows", "changed");
     Jobs.enqueue(a.job, "x");
     Jobs.enqueueOnce("k", a.job, "y");
     Jobs.enqueueOnce("k", a.job, "z");
-    let undone = catch(fn() => Table.atomic(fn() => { Jobs.enqueue(a.job, "no"); Fail.fail("no") }));
+    let undone = catch(fn() => Table.tryAtomic(fn() => { Jobs.enqueue(a.job, "no"); Fail.fail("no") }));
     a.add("x")
   })
 }
 fn a.queuesNothing(): Result<Option<Int>, Text> / {Db, Jobs, Events} {
-  catch(fn() => Table.atomic(fn() => { Jobs.enqueue(a.job, "x"); Events.publish("rows", "changed"); Fail.fail("no") }))
+  catch(fn() => Table.tryAtomic(fn() => { Jobs.enqueue(a.job, "x"); Events.publish("rows", "changed"); Fail.fail("no") }))
 }
 
 // One that answers `Err` has come to nothing, like one that fails. `None` is an answer like others.
 fn a.refuses(): Option<Result<Int, Text>> / {Db, Jobs, Events} {
-  Table.atomic(fn() => { Jobs.enqueue(a.job, "z"); Events.publish("rows", "changed"); a.add("x"); a.checked(a.add("y"))? + 1 |> Ok })
+  Table.tryAtomic(fn() => { Jobs.enqueue(a.job, "z"); Events.publish("rows", "changed"); a.add("x"); a.checked(a.add("y"))? + 1 |> Ok })
 }
 fn a.checked(n: Int): Result<Int, Text> { if n < 2 { Err("too few") } else { Ok(n) } }
 fn a.refusesInside(): Option<Text> / {Db, Jobs} {
-  Table.atomic(fn() => {
+  Table.tryAtomic(fn() => {
     a.add("x");
-    let no: Option<Result<Int, Text>> = Table.atomic(fn() => { Jobs.enqueue(a.job, "z"); a.add("y"); Err("no") });
+    let no: Option<Result<Int, Text>> = Table.tryAtomic(fn() => { Jobs.enqueue(a.job, "z"); a.add("y"); Err("no") });
     a.add("z");
     match no { Some(Err(why)) => why, _ => "went in" }
   })
 }
 fn a.keeps(): List<Bool> / {Db} {
-  let none: Option<Option<Int>> = Table.atomic(fn() => { a.add("x"); None });
-  let held: Option<List<Result<Int, Text>>> = Table.atomic(fn() => { a.add("y"); [Err("no")] });
+  let none: Option<Option<Int>> = Table.tryAtomic(fn() => { a.add("x"); None });
+  let held: Option<List<Result<Int, Text>>> = Table.tryAtomic(fn() => { a.add("y"); [Err("no")] });
   [none == Some(None), held == Some([Err("no")])]
 }
 fn a.attempts(): Result<Result<Int, Text>, Json> / {Db} { Table.attempt(fn() => { a.sit("x", "ann"); Err("no") }) }
@@ -110,30 +110,30 @@ fn a.fails(): List<Option<Result<Int, Text>>> / {Db} {
   [next, Table.get(a.checks, "x")]
 }
 
-fn a.reads(): Option<Int> / {Db, Http<a.site>} { Table.atomic(fn() => { Http.read(a.site, Request.get("/")); 1 }) }
-fn a.sends(): Option<Int> / {Db, Net<a.site>} { Table.atomic(fn() => { Http.send(a.site, Request.get("/")); 1 }) }
-fn a.puts(): Option<Int> / {Db} { Table.atomic(fn() => { Db.put("k", "v"); 1 }) }
-fn a.starts(): Option<Int> / {Db, Workflows} { Table.atomic(fn() => { Workflows.start(a.job, "x"); 1 }) }
+fn a.reads(): Option<Int> / {Db, Http<a.site>} { Table.tryAtomic(fn() => { Http.read(a.site, Request.get("/")); 1 }) }
+fn a.sends(): Option<Int> / {Db, Net<a.site>} { Table.tryAtomic(fn() => { Http.send(a.site, Request.get("/")); 1 }) }
+fn a.puts(): Option<Int> / {Db} { Table.tryAtomic(fn() => { Db.put("k", "v"); 1 }) }
+fn a.starts(): Option<Int> / {Db, Workflows} { Table.tryAtomic(fn() => { Workflows.start(a.job, "x"); 1 }) }
 
 fn a.branches(): Option<List<Int>> / {Db} {
-  Table.atomic(fn() => Task.all([fn() => a.add("x"), fn() => a.add("y"), fn() => match Table.atomic(fn() => a.add("z")) { Some(n) => n, None => 0 }]))
+  Table.tryAtomic(fn() => Task.all([fn() => a.add("x"), fn() => a.add("y"), fn() => match Table.tryAtomic(fn() => a.add("z")) { Some(n) => n, None => 0 }]))
 }
 // The transaction is a branch's own, and has branches of its own.
 fn a.inBranch(): List<Text> / {Db} {
   Task.all([
-    fn() => match catch(fn() => Table.atomic(fn() => { Task.all([fn() => a.add("x"), fn() => a.add("x")]); Fail.fail("no") })) { Ok(_) => "went in", Err(e) => e },
-    fn() => match Table.atomic(fn() => Task.all([fn() => a.add("y"), fn() => a.add("y")])) { Some(ns) => Text.join(List.map(ns, Int.toText), ","), None => "gave up" },
+    fn() => match catch(fn() => Table.tryAtomic(fn() => { Task.all([fn() => a.add("x"), fn() => a.add("x")]); Fail.fail("no") })) { Ok(_) => "went in", Err(e) => e },
+    fn() => match Table.tryAtomic(fn() => Task.all([fn() => a.add("y"), fn() => a.add("y")])) { Some(ns) => Text.join(List.map(ns, Int.toText), ","), None => "gave up" },
   ])
 }
 // The branch that fails is not the race's answer, but its transaction can't go in.
-fn a.race(): Option<Int> / {Db} { Table.atomic(fn() => Task.race([fn() => a.add("x"), fn() => { a.add("y"); 7 }])) }
+fn a.race(): Option<Int> / {Db} { Table.tryAtomic(fn() => Task.race([fn() => a.add("x"), fn() => { a.add("y"); 7 }])) }
 fn a.timeout(): Option<Option<Int>> / {Db, Clock} {
-  Task.timeout(60, fn() => Table.atomic(fn() => { a.add("x"); a.add("y"); a.add("z"); a.add("x"); a.add("y") }))
+  Task.timeout(60, fn() => Table.tryAtomic(fn() => { a.add("x"); a.add("y"); a.add("z"); a.add("x"); a.add("y") }))
 }
-fn a.slow(): Option<Int> / {Db} { Table.atomic(fn() => { a.add("x"); a.add("y"); a.add("z") }) }
+fn a.slow(): Option<Int> / {Db} { Table.tryAtomic(fn() => { a.add("x"); a.add("y"); a.add("z") }) }
 
 fn a.up(): Option<Int> / {Db} { Table.update(a.rows, "x", fn(n) => Some(match n { Some(n) => n + 1, None => 1 })) }
-fn a.upInside(): Option<Option<Int>> / {Db} { Table.atomic(fn() => { a.add("x"); a.up() }) }
+fn a.upInside(): Option<Option<Int>> / {Db} { Table.tryAtomic(fn() => { a.add("x"); a.up() }) }
 // A handler that answers with effects a transaction refuses.
 fn a.upHandled(): Option<Int> / {Db, Http<a.site>} {
   handle a.up() with Db {
@@ -166,26 +166,26 @@ fn a.returns(): Result<Int, Text> / {Db} {
 fn a.stops(): Result<Int, Json> / {Db} { Table.attempt(fn() => a.plain() / (a.n("x") * 0)) }
 fn a.other(): Result<Int, Json> / {Db} { Table.attempt(fn() => a.sit("x", "ann") / 0) }
 fn a.goesOn(): Option<Text> / {Db} {
-  Table.atomic(fn() => {
+  Table.tryAtomic(fn() => {
     a.sit("x", "ann");
     let r = Table.attempt(fn() => { a.sit("y", "bob"); a.sit("z", "ann") });
     a.sit("w", "cid");
     a.said(r)
   })
 }
-fn a.earlier(): Option<Result<Int, Json>> / {Db} { Table.atomic(fn() => { a.plain(); Table.attempt(fn() => 1) }) }
+fn a.earlier(): Option<Result<Int, Json>> / {Db} { Table.tryAtomic(fn() => { a.plain(); Table.attempt(fn() => 1) }) }
 fn a.later(): Result<Int, Json> / {Db} {
   Table.attempt(fn() => { let r = Table.attempt(fn() => a.sit("x", "ann")); a.sit("y", "bob"); a.sit("z", "ann") })
 }
 fn a.deep(): Result<Int, Json> / {Db} {
-  Table.attempt(fn() => { a.sit("x", "ann"); Table.atomic(fn() => { a.sit("y", "bob"); a.sit("z", "ann") }); 5 })
+  Table.attempt(fn() => { a.sit("x", "ann"); Table.tryAtomic(fn() => { a.sit("y", "bob"); a.sit("z", "ann") }); 5 })
 }
 fn a.deeper(): Option<Text> / {Db} {
-  Table.atomic(fn() => {
+  Table.tryAtomic(fn() => {
     a.sit("x", "ann");
     let r = Table.attempt(fn() => {
       a.sit("y", "bob");
-      Table.atomic(fn() => { a.sit("z", "cid"); Table.atomic(fn() => { a.sit("v", "ann"); Table.count(a.seats) }) });
+      Table.tryAtomic(fn() => { a.sit("z", "cid"); Table.tryAtomic(fn() => { a.sit("v", "ann"); Table.count(a.seats) }) });
       5
     });
     a.sit("y", "dan");
@@ -209,7 +209,7 @@ fn a.queuesTried(): Result<Int, Json> / {Db, Jobs, Events} {
 
 // In workflows.
 fn a.flow(): List<Int> / {Db, Jobs, Durable} {
-  let r = Table.atomic(fn() => { Jobs.enqueue(a.job, "x"); let n = a.add("x"); Task.all([fn() => a.add("y"), fn() => a.add("z")]); n });
+  let r = Table.tryAtomic(fn() => { Jobs.enqueue(a.job, "x"); let n = a.add("x"); Task.all([fn() => a.add("y"), fn() => a.add("z")]); n });
   Durable.sleep(100);
   List.append(a.all(), match r { Some(n) => n, None => 0 })
 }
@@ -220,7 +220,7 @@ fn a.flowTries(): Text / {Db, Durable} {
   "${n} ${a.said(r)}"
 }
 fn a.flowTriesInside(): List<Text> / {Db, Durable} {
-  let r = Table.atomic(fn() => {
+  let r = Table.tryAtomic(fn() => {
     a.sit("x", "ann");
     let no = Table.attempt(fn() => { a.n("x"); a.n("y"); Task.all([fn() => a.sit("y", "ann")]); 1 });
     let n = Table.count(a.seats);
@@ -231,15 +231,22 @@ fn a.flowTriesInside(): List<Text> / {Db, Durable} {
   match r { Some(l) => l, None => [] }
 }
 fn a.flowFails(): Text / {Db, Durable} {
-  let r = catch(fn() => Table.atomic(fn() => if a.add("x") == 1 { Fail.fail("first") } else { "went on" }));
+  let r = catch(fn() => Table.tryAtomic(fn() => if a.add("x") == 1 { Fail.fail("first") } else { "went on" }));
   Durable.sleep(100);
   match r { Ok(_) => "went in", Err(e) => e }
 }
 fn a.flowRefuses(): Text / {Db, Durable} {
-  let r = Table.atomic(fn() => if a.add("x") == 1 { Err("first") } else { Ok("went on") });
+  let r = Table.tryAtomic(fn() => if a.add("x") == 1 { Err("first") } else { Ok("went on") });
   Durable.sleep(100);
   match r { Some(Err(e)) => e, _ => "went in" }
 }
+
+// `Table.atomic` gives what its function gives.
+fn a.whole(): Int / {Db} { Table.atomic(fn() => { a.add("x"); a.add("y") }) }
+fn a.wholeErr(): Result<Int, Text> / {Db} { Table.atomic(fn() => { a.add("x"); Err("no") }) }
+fn a.wholeInside(): Int / {Db} { Table.atomic(fn() => { a.add("x"); Table.atomic(fn() => a.add("y")) }) }
+fn a.wholeCaught(): Result<Int, Text> / {Db} { catch(fn() => Table.atomic(fn() => { a.add("x"); a.add("y") })) }
+fn a.flowWhole(): Int / {Db, Durable} { let n = Table.atomic(fn() => a.add("x")); Durable.sleep(100); n }
 "#;
 
 /// The tutorial's transaction, and the tables it goes on from.
@@ -486,6 +493,37 @@ fn it_runs_again_when_another_gets_in_the_way() {
     let ((r, _), h) = ran(&f, "a.move", &[(CONFLICT, 0); 100]);
     assert_eq!(r.unwrap(), "None");
     assert_eq!(rows(&f, &h), "[0, 0, 0]");
+}
+
+#[test]
+fn it_gives_what_its_function_gives_or_fails() {
+    let f = fixture();
+    for (name, gives, like, rows_then) in [
+        ("a.whole", "1", "a.move", "[1, 1, 0]"),
+        ("a.wholeErr", r#"Err("no")"#, "a.failing", "[0, 0, 0]"),
+        ("a.wholeInside", "1", "", "[1, 1, 0]"),
+        ("a.wholeCaught", "Ok(1)", "a.move", "[1, 1, 0]"),
+    ] {
+        let ((r, events), h) = ran(&f, name, &[(CONFLICT, 2)]);
+        assert_eq!(r.unwrap(), gives, "{name}");
+        if !like.is_empty() {
+            let ((_, as_there), as_that) = ran(&f, like, &[(CONFLICT, 2)]);
+            assert_eq!((events, log(&h)), (as_there, log(&as_that)), "{name}");
+        }
+        assert_eq!(rows(&f, &h), rows_then, "{name}");
+    }
+    // Nothing in the program goes on as if it had worked: `catch` is for what code fails with.
+    for name in ["a.whole", "a.wholeErr", "a.wholeCaught"] {
+        let ((r, events), h) = ran(&f, name, &[(CONFLICT, 1); 100]);
+        assert_eq!(r.unwrap_err(), "conflict: Table.atomic gave up: others kept changing what it read (20 tries)", "{name}");
+        assert_eq!((events, rows(&f, &h).as_str()), (vec![], "[0, 0, 0]"), "{name}");
+    }
+
+    let (h, j) = (Arc::new(racing(&f, &[])), Arc::new(Mem::default()));
+    assert_eq!(flow(&f, &h, &j, "a.flowWhole").unwrap(), "asleep");
+    call(&runtime(&f, &h, true), &f, "a.move").0.unwrap();
+    j.now.store(100, Ordering::SeqCst);
+    assert_eq!(flow(&f, &h, &j, "a.flowWhole").unwrap(), "1", "as it was, whatever the row is now");
 }
 
 #[test]

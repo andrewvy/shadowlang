@@ -140,7 +140,7 @@ type Payment = { on: Text, note: Option<Text> }
 fn orders.pay(at: Path<Number>, paid: FormBody<Payment>): Result<Response, HttpError> / {Db, Events, Jobs} {
   let on: Option<Date> = read(Some(paid.value.on))?;
   let Some(day) = on else { Err(HttpError.badRequest("when?")) };
-  let done = catch(fn() => Table.atomic(fn() => {
+  catch(fn() => Table.atomic(fn() => {
     let Some(o) = Table.get(orders, at.value.number) else { Fail.fail(HttpError.notFound("no such order")) };
     if o.status != Waiting { Fail.fail(HttpError.conflict("paid already")) } else { () };
     Table.put(orders, o.number, Order { status: Paid(day), ..o });
@@ -148,7 +148,7 @@ fn orders.pay(at: Path<Number>, paid: FormBody<Payment>): Result<Response, HttpE
     Events.publish("orders", "${o.number} is paid");
     Jobs.enqueue(orders.thank, o.number)
   }))?;
-  match done { Some(_) => Ok(Response.redirect("/orders/${at.value.number}")), None => Err(HttpError.conflict("try again")) }
+  Ok(Response.redirect("/orders/${at.value.number}"))
 }
 fn orders.thank(number: Int): Result<Unit, Text> / {Db} {
   let Some(o) = Table.get(orders, number) else { Err("the order is gone") };

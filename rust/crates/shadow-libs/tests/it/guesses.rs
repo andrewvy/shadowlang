@@ -323,6 +323,47 @@ const VALUES: &[Guess] = &[
     ("Bytes", "t", "convert it with `Text.bytes`", "Text.bytes(t)"),
     ("Text", "key", "read only with `declassify(", ""),
     ("Text", "\"n: \" ++ xs |> List.length |> Int.toText", "`|>` takes all that is on its left, with the `++`", "\"n: \" ++ (xs |> List.length |> Int.toText)"),
+    // `Table.atomic` gave an `Option` before 1.0.
+    (
+        "Text / {Db}",
+        "match Table.atomic(fn() => Table.count(users)) { Some(n) => \"${n}\", None => \"busy\" }",
+        "`Table.tryAtomic` gives an `Option`",
+        "match Table.tryAtomic(fn() => Table.count(users)) { Some(n) => \"${n}\", None => \"busy\" }",
+    ),
+    (
+        "Text / {Db}",
+        "match Table.atomic(fn() => Table.get(users, t)) { Some(Some(u)) => u.name, Some(None) => \"no\", None => \"busy\" }",
+        "`Table.tryAtomic` gives an `Option`",
+        "match Table.tryAtomic(fn() => Table.get(users, t)) { Some(Some(u)) => u.name, Some(None) => \"no\", None => \"busy\" }",
+    ),
+    (
+        "Int / {Db}",
+        "let done = Table.atomic(fn() => Table.count(users)); let k = done; Option.withDefault(k, 0)",
+        "`Table.tryAtomic` gives an `Option`",
+        "let done = Table.tryAtomic(fn() => Table.count(users)); let k = done; Option.withDefault(k, 0)",
+    ),
+    ("Option<Int> / {Db}", "Table.atomic(fn() => Table.count(users))", "`Table.tryAtomic` gives an `Option`", "Table.tryAtomic(fn() => Table.count(users))"),
+    ("Option<Text> / {Db}", "Table.atomic(fn() => Table.count(users))", "expected `Option<Text>`, found `Int`", ""),
+    (
+        "Bool / {Db}",
+        "Table.atomic(fn() => Table.count(users)) == Some(n)",
+        "`Table.tryAtomic` gives an `Option`",
+        "Table.tryAtomic(fn() => Table.count(users)) == Some(n)",
+    ),
+    (
+        "Option<Int> / {Db}",
+        "Some(Table.atomic(fn() => Table.count(users))?)",
+        "`Table.tryAtomic` gives an `Option`",
+        "Some(Table.tryAtomic(fn() => Table.count(users))?)",
+    ),
+    // There is always a value here.
+    ("Bool", "n == Some(1)", "leave out the `Some`", "n == 1"),
+    ("Bool", "b != Some(n == 1)", "leave out the `Some`", "b != (n == 1)"),
+    ("Bool", "Text.toInt(t) == Some(n + 1) && n == Some(n + 1)", "leave out the `Some`", "Text.toInt(t) == Some(n + 1) && n == (n + 1)"),
+    ("Bool / {Db}", "Table.count(users) != None", "so it is never `None`", ""),
+    ("Option<Int>", "let k = List.sum(xs)?; Some(k)", "leave out the `?`", "let k = List.sum(xs); Some(k)"),
+    ("Result<Int, Text> / {Db}", "Table.put(users, t, u)?; Ok(1)", "leave out the `?`", "Table.put(users, t, u); Ok(1)"),
+    ("Result<Int, Text>", "Ok(load? + 1)", "call the function", "Ok(load()? + 1)"),
     // Arguments in another order.
     ("List<Int>", "List.map(fn(x) => x + 1, xs)", "in another order: `List.map` has type `fn(List<a>, fn(a) -> b / {e})", "List.map(xs, fn(x) => x + 1)"),
     ("Int", "List.fold(fn(a, b) => a + b, xs, 0)", "in another order: `List.fold` has type `", "List.fold(xs, 0, fn(a, b) => a + b)"),

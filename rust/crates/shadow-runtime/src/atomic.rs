@@ -315,18 +315,28 @@ impl Runtime {
         Ok(())
     }
 
-    /// `Table.atomic(f)`: Some with what `f` gave once it is in, or None when others kept
-    /// getting in its way.
+    /// `Table.atomic(f)`: what `f` gave, once it is in.
     pub(crate) fn atomic(&self, args: Vec<Value>) -> R<Value> {
+        let gave_up = || fail(GAVE_UP, format!("Table.atomic gave up: others kept changing what it read ({TRIES} tries)"));
+        self.in_one(args)?.map_or_else(gave_up, Ok)
+    }
+
+    /// `Table.tryAtomic(f)`: Some with what `f` gave, or None when others kept getting in its way.
+    pub(crate) fn try_atomic(&self, args: Vec<Value>) -> R<Value> {
+        Ok(self.in_one(args)?.map_or_else(Value::none, Value::some))
+    }
+
+    /// What the function in `args` gave once it is in, or None when others kept getting in its way.
+    fn in_one(&self, args: Vec<Value>) -> R<Option<Value>> {
         let f = args.into_iter().next().unwrap_or_default();
         let f = || self.apply(&f, vec![]);
         self.check_stop()?;
         // A stopped branch is never dropped in here (task.rs): it ends its transaction first.
         let w = self.set_wait(Wait::Write);
         let r = match (self.transaction(), self.journal().cloned()) {
-            (Some(outer), _) => self.atomic_inside(&outer, &f, false).map(Value::some),
-            (None, Some(j)) => self.atomic_journaled(&j, &self.next_position(), ATOMIC, &f).map(Value::some),
-            (None, None) => self.atomic_tries(&f, None, None).0.map_or(Ok(Value::none()), |r| r.map(Value::some)),
+            (Some(outer), _) => self.atomic_inside(&outer, &f, false).map(Some),
+            (None, Some(j)) => self.atomic_journaled(&j, &self.next_position(), ATOMIC, &f).map(Some),
+            (None, None) => self.atomic_tries(&f, None, None).0.transpose(),
         };
         self.set_wait(w);
         r

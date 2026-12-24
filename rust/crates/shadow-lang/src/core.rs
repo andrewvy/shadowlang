@@ -67,7 +67,10 @@ pub struct Builtins {
     /// By key, as types have it: the name of each, but for `Pair`. Also what code saved with
     /// earlier versions has.
     by_key: HashMap<String, Arc<TypeDef>>,
+    /// By the names that definitions store.
     builtin_ix: HashMap<String, usize>,
+    /// By the names that code writes.
+    written_ix: HashMap<String, usize>,
     effect_ix: HashMap<String, usize>,
 }
 
@@ -85,9 +88,17 @@ pub fn tables() -> &'static Builtins {
         let pair = by_key.remove(PAIR).expect("Pair is built in");
         by_key.insert(BOTH.into(), Arc::new(TypeDef { name: BOTH.into(), ..TypeDef::clone(&pair) }));
         let ix = |names: Vec<&String>| names.into_iter().enumerate().map(|(i, n)| (n.clone(), i)).collect::<HashMap<_, _>>();
+        // Of several versions, the last one counts.
+        let mut versions: Vec<(u32, String, usize)> = vec![];
+        for (i, (n, _)) in t.builtins.iter().enumerate() {
+            let version = n.split_once('@').map_or(0, |(_, v)| v.parse().expect("the version of a builtin is a number"));
+            versions.push((version, written_name(n).to_string(), i));
+        }
+        versions.sort();
         Builtins {
             by_key,
             builtin_ix: ix(t.builtins.iter().map(|x| &x.0).collect()),
+            written_ix: versions.into_iter().map(|(_, n, i)| (n, i)).collect(),
             effect_ix: ix(t.effects.iter().map(|x| &x.0).collect()),
             typedefs: t.typedefs,
             builtins: t.builtins,
@@ -166,12 +177,12 @@ pub fn typedef_name(h: &str) -> Option<&str> {
     if is_builtin_typedef(h) { Some(h) } else { is_pair(h).then_some(PAIR) }
 }
 
-/// Prose for a built-in function or type (data/builtin_docs.json): `///`-style Markdown, links by
-/// name.
+/// Prose for a built-in function or type that code calls by this name (data/builtin_docs.json):
+/// `///`-style Markdown, links by name.
 pub fn builtin_doc(name: &str) -> Option<&'static str> {
     static D: OnceLock<HashMap<String, String>> = OnceLock::new();
     let docs = D.get_or_init(|| serde_json::from_str(include_str!("../data/builtin_docs.json")).expect("builtin_docs.json"));
-    docs.get(name).or_else(|| docs.get(&versioned_builtin(name)?)).map(String::as_str)
+    docs.get(stored_builtin(name).unwrap_or(name)).map(String::as_str)
 }
 
 pub fn builtin(name: &str) -> Option<&'static Builtin> {
@@ -179,31 +190,36 @@ pub fn builtin(name: &str) -> Option<&'static Builtin> {
     t.builtin_ix.get(name).map(|&i| &t.builtins[i].1)
 }
 
-/// The current version of a builtin whose output may change between runtimes (`Image.encode` is
-/// `Image.encode@1`): the version is part of the name a definition stores, so it is hashed into
-/// every caller, and a new version gives new recipe keys while old outputs stay valid.
-/// Code shows no version, so once there is a second one, the text of a library that was published
-/// with the first gives other hashes: `Codebase::misread` has to read the first one there.
-pub fn versioned_builtin(name: &str) -> Option<String> {
+/// Builtins that were called what another one is called now, each with its name of today. What a
+/// definition stores is part of its hash, so there it keeps the old one. `Table.atomic` gave an
+/// `Option`; the one that code writes so today is stored as `Table.atomic@1`.
+const RENAMED: [(&str, &str); 1] = [("Table.atomic", "Table.tryAtomic")];
+
+/// What a definition stores for the builtin that code calls `name`. Some have a version there
+/// (`Image.encode` is `Image.encode@1`), since their output may change between runtimes, or their
+/// type did: it is hashed into every caller, so a new version gives new recipe keys while old
+/// outputs stay valid. Code shows no version. So one that is not the current one needs a name of
+/// its own ([`RENAMED`]), or the text of code that was stored with it would give another hash.
+pub fn stored_builtin(name: &str) -> Option<&'static str> {
     let t = tables();
-    let prefix = format!("{name}@");
-    t.builtin_ix.keys().filter_map(|k| k.strip_prefix(&prefix).and_then(|v| v.parse::<u32>().ok()).map(|v| (v, k))).max().map(|(_, k)| k.to_string())
+    t.written_ix.get(name).map(|&i| t.builtins[i].0.as_str())
 }
 
-/// A builtin's name as code writes it: without its version.
-pub fn unversioned(name: &str) -> &str {
-    name.split_once('@').map_or(name, |(n, _)| n)
+/// How code writes the builtin that a definition stores as `name`.
+pub fn written_name(name: &str) -> &str {
+    let now = RENAMED.iter().find(|(stored, _)| *stored == name).map(|(_, now)| *now);
+    now.unwrap_or_else(|| name.split_once('@').map_or(name, |(n, _)| n))
 }
 
-/// A builtin by the name that code writes, which leaves out the version that some have.
+/// A builtin by the name that code writes.
 pub fn written_builtin(name: &str) -> Option<&'static Builtin> {
-    builtin(name).or_else(|| builtin(&versioned_builtin(name)?))
+    builtin(stored_builtin(name)?)
 }
 
 /// The builtins by the names that code writes, each in its current version.
 pub fn written_builtins() -> impl Iterator<Item = (&'static str, &'static Builtin)> {
-    let current = |n: &str| unversioned(n) == n || versioned_builtin(unversioned(n)).as_deref() == Some(n);
-    tables().builtins.iter().filter(move |(n, _)| current(n)).map(|(n, b)| (unversioned(n), b))
+    let current = |n: &str| stored_builtin(written_name(n)) == Some(n);
+    tables().builtins.iter().filter(move |(n, _)| current(n)).map(|(n, b)| (written_name(n), b))
 }
 
 pub fn is_builtin_type(name: &str) -> bool {

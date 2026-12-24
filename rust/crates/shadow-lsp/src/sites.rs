@@ -8,7 +8,7 @@
 
 use crate::util::{len16, slice_from};
 use regex::Regex;
-use shadow_lang::core::{builtin, is_builtin_type};
+use shadow_lang::core::{is_builtin_type, written_builtin};
 use shadow_lang::surface::{Decl, SExpr, SExprKind, SPat, SStmt, SType};
 use std::sync::LazyLock;
 
@@ -201,7 +201,7 @@ impl Walker<'_> {
                         self.out.push(site(SiteKind::Term, Some(t)));
                         return;
                     }
-                    if builtin(&name).is_some() {
+                    if written_builtin(&name).is_some() {
                         self.out.push(site(SiteKind::Builtin, None));
                         return;
                     }

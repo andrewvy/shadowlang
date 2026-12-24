@@ -1390,8 +1390,12 @@ impl Runtime {
         if name == "Table.update" {
             return self.update(&args);
         }
-        if name == "Table.atomic" {
+        // The one that gives an Option had the name to itself once (`RENAMED` in shadow-lang).
+        if name == "Table.atomic@1" {
             return self.atomic(args);
+        }
+        if name == "Table.atomic" {
+            return self.try_atomic(args);
         }
         if name == "Table.attempt" {
             return self.attempt(args);

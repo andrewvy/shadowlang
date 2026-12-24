@@ -88,12 +88,12 @@ const NO_EXAMPLE: [&str; 27] = [
     "Net.recv",
     "Net.startTls",
     "Net.close",
-    "Image.decode@1",
+    "Image.decode",
     "Image.width",
     "Image.height",
     "Image.crop",
-    "Image.resize@1",
-    "Image.encode@1",
+    "Image.resize",
+    "Image.encode",
     "CodeStore.serve",
     "CodeStore.bucket",
     "CodeStore.create",
@@ -112,10 +112,10 @@ const NO_EXAMPLE: [&str; 27] = [
 async fn builtin_doc_examples_hold() {
     let t = shadow_lang::core::tables();
     let lines = examples::of_builtins();
-    for (name, _) in &t.builtins {
+    for (name, _) in shadow_lang::core::written_builtins() {
         assert!(shadow_lang::core::builtin_doc(name).is_some(), "{name} has no prose in builtin_docs.json");
-        let none = !lines.iter().any(|(n, _)| n == name);
-        assert_eq!(none, NO_EXAMPLE.contains(&name.as_str()), "an example for {name}, or a place in NO_EXAMPLE");
+        let none = !lines.iter().any(|(n, _)| *n == name);
+        assert_eq!(none, NO_EXAMPLE.contains(&name), "an example for {name}, or a place in NO_EXAMPLE");
     }
     // A type's example is a program.
     let mut programs = vec![];

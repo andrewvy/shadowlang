@@ -57,24 +57,25 @@ fn go(u: User): Unit / {Log} { let h = Two { log: note, len: fn(t) => Text.lengt
 
 === a secret from a transaction that nothing in there takes back
 table tries: Table<Text, Int>
-fn go(u: User): Option<Text> @Secret / {Db} { Table.atomic(fn() => { Table.put(tries, "x", 1); u.pin }) }
-fn none(u: User): Option<Option<Int>> @Secret / {Db} { Table.atomic(fn() => { Table.put(tries, "x", 1); Text.toInt(u.pin) }) }
+fn go(u: User): Text @Secret / {Db} { Table.atomic(fn() => { Table.put(tries, "x", 1); u.pin }) }
+fn none(u: User): Option<Int> @Secret / {Db} { Table.atomic(fn() => { Table.put(tries, "x", 1); Text.toInt(u.pin) }) }
+fn tried(u: User): Option<Text> @Secret / {Db} { Table.tryAtomic(fn() => { Table.put(tries, "x", 1); u.pin }) }
 
 === a secret in a labelled field from a transaction
 table tries: Table<Text, Int>
-fn go(u: User): Option<Result<User, Text>> / {Db} { Table.atomic(fn() => { Table.put(tries, "x", 1); if u.id == 1 { Ok(u) } else { Err("no") } }) }
-fn mail(u: User): Option<Result<Text, Text>> @Personal / {Db} { Table.atomic(fn() => if u.email == "a@b.c" { Ok(u.email) } else { Err("no") }) }
+fn go(u: User): Result<User, Text> / {Db} { Table.atomic(fn() => { Table.put(tries, "x", 1); if u.id == 1 { Ok(u) } else { Err("no") } }) }
+fn mail(u: User): Result<Text, Text> @Personal / {Db} { Table.atomic(fn() => if u.email == "a@b.c" { Ok(u.email) } else { Err("no") }) }
 
 === a secret from a transaction in other functions
 table tries: Table<Text, Int>
-fn tx<a, e>(f: fn() -> a / {Db, e}): Option<a> / {Db, e} { Table.atomic(f) }
-fn keep(key: Text): Option<Text> / {Db} { Table.atomic(fn() => { let n = Table.count(tries); if n > 5 { "" } else { match Text.toInt(key) { Some(_) => { let k = key; k }, None => "none" } } }) }
-fn keepIn(key: Text): Option<Text> / {Db} { tx(fn() => { Table.put(tries, "x", 1); key }) }
-fn go(u: User): Option<Text> @Secret / {Db} { let a = tx(fn() => u.pin); let b = keep(u.pin); keepIn(u.pin) }
+fn tx<a, e>(f: fn() -> a / {Db, e}): a / {Db, e} { Table.atomic(f) }
+fn keep(key: Text): Text / {Db} { Table.atomic(fn() => { let n = Table.count(tries); if n > 5 { "" } else { match Text.toInt(key) { Some(_) => { let k = key; k }, None => "none" } } }) }
+fn keepIn(key: Text): Text / {Db} { tx(fn() => { Table.put(tries, "x", 1); key }) }
+fn go(u: User): Text @Secret / {Db} { let a = tx(fn() => u.pin); let b = keep(u.pin); keepIn(u.pin) }
 
 === a decision that may be told about a transaction
 table tries: Table<Text, Int>
-fn go(u: User): Option<Result<Int, Text>> / {Db, Declassify} { Table.atomic(fn() => { Table.put(tries, "x", 1); if asPublic(u.pin == "1", "whether it is right is told") { Ok(1) } else { Err("no") } }) }
+fn go(u: User): Result<Int, Text> / {Db, Declassify} { Table.atomic(fn() => { Table.put(tries, "x", 1); if asPublic(u.pin == "1", "whether it is right is told") { Ok(1) } else { Err("no") } }) }
 
 === jobs that answer something secret
 type Kept = { pin: Text @Secret }

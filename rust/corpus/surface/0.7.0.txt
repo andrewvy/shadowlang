@@ -518,7 +518,7 @@ built-in Stream.writeBytes : fn(Bytes) -> Unit / {Stream}
 built-in Sub.every : fn(Int, msg) -> Sub<msg>
 built-in Sub.task : fn(Text, fn() -> a / {e}, fn(a) -> msg) -> Sub<msg> / {e}
 built-in Sub.topic : fn(Text, fn(Text) -> msg) -> Sub<msg>
-built-in Table.atomic : fn(fn() -> a / {e}) -> Option<a> / {e}
+built-in Table.atomic : fn(fn() -> a / {e}) -> a / {e}
 built-in Table.attempt : fn(fn() -> a / {e}) -> Result<a, Json> / {e}
 built-in Table.count : fn(Table<k, r>) -> Int / {Db}
 built-in Table.delete : fn(Table<k, r>, k) -> Unit / {Db}
@@ -532,6 +532,7 @@ built-in Table.queryCount : fn(Table<k, r>, Json) -> Int / {Db}
 built-in Table.ref : fn(Table<k, r>) -> TableRef
 built-in Table.rows : fn(Table<k, r>) -> List<r> / {Db}
 built-in Table.swap : fn(Table<k, r>, k, Option<r>, Option<r>) -> Bool / {Db}
+built-in Table.tryAtomic : fn(fn() -> a / {e}) -> Option<a> / {e}
 built-in Table.update : fn(Table<k, r>, k, fn(Option<r>) -> Option<r>) -> Option<r> / {Db}
 built-in Task.all : fn(List<fn() -> a / {e}>) -> List<a> / {e}
 built-in Task.both : fn(fn() -> a / {e}, fn() -> b / {e}) -> Pair<a, b> / {e}
@@ -797,12 +798,14 @@ every command --wait
 lint bool_comparison (complexity)
 lint constructor_as_name (correctness)
 lint deprecated (suspicious)
+lint division_as_comment (suspicious)
 lint endless_recursion (correctness)
 lint eq_op (correctness)
 lint if_same_then_else (suspicious)
 lint let_and_return (style)
 lint missing_docs (pedantic)
 lint name_case (style)
+lint name_in_text (suspicious)
 lint needless_bool (complexity)
 lint redundant_closure (style)
 lint shadowed_impl (suspicious)
@@ -937,6 +940,8 @@ shadow env set --unschedule
 shadow env set --writes
 shadow env show
 shadow env show --routes
+shadow eval
+shadow eval --config
 shadow explain
 shadow find
 shadow find --env
@@ -1222,6 +1227,8 @@ shadow rename --intent
 shadow reopen
 shadow reopen --about
 shadow reopen --env
+shadow repl
+shadow repl --config
 shadow request
 shadow request --all
 shadow request --env
