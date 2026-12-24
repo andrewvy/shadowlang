@@ -222,13 +222,18 @@ pub enum KeyEnv {
     Env(String),
 }
 
-/// The environment a store key belongs to.
+/// The environment a store key belongs to, which decides where the key is kept. Sealed secrets are kept with
+/// the code, so here they belong to none.
 pub fn env_of_key(key: &str) -> KeyEnv {
-    for p in ENV_PREFIXES {
+    env_in(key, &ENV_PREFIXES)
+}
+
+fn env_in(key: &str, prefixes: &[&str]) -> KeyEnv {
+    for p in prefixes {
         if let Some(rest) = key.strip_prefix(p) {
             let env = rest.split('/').next().unwrap_or("");
             // refs/env/<env> has no trailing slash; the others are <prefix><env>/...
-            if p == "refs/env/" {
+            if *p == "refs/env/" {
                 return if env.is_empty() { KeyEnv::Any } else { KeyEnv::Env(env.into()) };
             }
             return if rest.contains('/') && !env.is_empty() { KeyEnv::Env(env.into()) } else { KeyEnv::Any };
@@ -240,12 +245,14 @@ pub fn env_of_key(key: &str) -> KeyEnv {
     KeyEnv::None
 }
 
-/// May a token limited to `envs` (None: every environment) touch `key`?
+/// May a token limited to `envs` (None: every environment) touch `key`? Another environment's sealed secrets
+/// are not its business, although only that environment can open them.
 pub fn env_allows(envs: Option<&[String]>, key: &str) -> bool {
     let Some(envs) = envs else { return true };
-    match env_of_key(key) {
+    let own = |of: KeyEnv| match of {
         KeyEnv::None => true,
         KeyEnv::Any => false,
         KeyEnv::Env(e) => envs.contains(&e),
-    }
+    };
+    own(env_of_key(key)) && own(env_in(key, &["secrets/"]))
 }

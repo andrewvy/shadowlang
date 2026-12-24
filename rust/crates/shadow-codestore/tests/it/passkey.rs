@@ -8,6 +8,7 @@ use serde_json::{Map, Value, json};
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
+use shadow_deploy::util::b64url;
 use shadow_deploy::{EnvRule, Keyring, Trust};
 use shadow_server::{ServeOptions, serve};
 use shadow_store::http::HttpStore;
@@ -151,6 +152,11 @@ async fn enroll_a_second_person_through_the_enroll_page() {
     let mut ada = FakePasskey::new(&svc.url);
     let begin = post(&svc.url, "/ui/enroll/begin", &k, json!({ "principal": "human:ada" })).await.unwrap();
     let reg = post(&svc.url, "/ui/enroll/register", &k, json!({ "principal": "human:ada", "registration": ada.register(&begin) })).await.unwrap();
+    // Whoever approves it is told who asked for the link, and nobody can put another name into one.
+    assert_eq!(reg["entry"]["by"], json!("agent:a"), "{reg}");
+    let as_ada = format!("{}.{}", k.split_once('.').unwrap().0, b64url(b"human:ada"));
+    let e = post(&svc.url, "/ui/enroll/begin", &as_ada, json!({ "principal": "human:ada" })).await.unwrap_err();
+    assert!(e.contains("not valid"), "{e}");
     // The new key proves possession; an enrolled human then approves adding it.
     let next = post(&svc.url, "/ui/trust/sign", &k, json!({ "assertion": ada.assert(&reg["request"]) })).await.unwrap();
     assert_eq!(next["done"], json!(false), "{next}");
@@ -204,6 +210,70 @@ async fn a_passkey_someone_has_already_sets_up_and_enrolls() {
     assert_eq!(done["done"], json!(true), "{done}");
     let trust = Trust::load(writer.as_ref(), None).await.unwrap().unwrap();
     assert_eq!(trust.human_principals().len(), 2);
+    svc.close().await;
+}
+
+/// A passkey's id is only what a browser says of it, so a passkey is known by its public key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_passkey_gets_into_the_log_once_whatever_id_it_comes_with() {
+    let dir = tmp();
+    let svc = start(dir.clone(), None, false).await;
+    let (mut morgan, mut ada) = (FakePasskey::new(&svc.url), FakePasskey::new(&svc.url));
+    setup(&svc, &mut morgan).await;
+    let person = store(&svc, &add_token(&dir, "human:morgan", &["write".into()], None).unwrap());
+    let k = person.enroll_link("human:ada", false).await.unwrap().split("#k=").nth(1).unwrap().to_string();
+    let add = async |new: &mut FakePasskey, morgan: &mut FakePasskey| {
+        let asked = post(&svc.url, "/ui/enroll/use", &k, json!({ "principal": "human:ada", "passkey": new.known() })).await?;
+        let waits = post(&svc.url, "/ui/trust/sign", &k, json!({ "assertion": new.assert(&asked["request"]) })).await?;
+        post(&svc.url, "/ui/trust/sign", &k, json!({ "assertion": morgan.assert(&waits["request"]) })).await
+    };
+    assert_eq!(add(&mut ada, &mut morgan).await.unwrap()["done"], json!(true));
+
+    let was = std::mem::replace(&mut ada.credential_id, b64url(b"another"));
+    let e = add(&mut ada, &mut morgan).await.unwrap_err();
+    assert!(e.contains(&format!("is the passkey webauthn:{was}, which is already enrolled")), "{e}");
+
+    let trust = Trust::load(person.as_ref(), None).await.unwrap().unwrap();
+    let revoke = json!({ "op": "revoke", "keyId": format!("webauthn:{was}"), "reason": "lost" });
+    let entry = trust.next(revoke.as_object().unwrap().clone(), "human:morgan");
+    let sigs = [morgan.sign_entry(&entry)];
+    assert!(person.put_if_absent("trust/000002", &json!({ "entry": entry, "sigs": sigs }).to_string()).await.unwrap());
+    let e = add(&mut ada, &mut morgan).await.unwrap_err();
+    assert!(e.contains(&format!("is the passkey webauthn:{was}, which was revoked and cannot come back")), "{e}");
+    svc.close().await;
+}
+
+/// Approvers read who asked for a change, so nobody asks in someone else's name with an agent's token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agents_token_asks_for_changes_of_the_trust_log_as_an_agent() {
+    let dir = tmp();
+    let svc = start(dir.clone(), None, false).await;
+    let mut morgan = FakePasskey::new(&svc.url);
+    setup(&svc, &mut morgan).await;
+    let agent = store(&svc, &add_token(&dir, "agent:a", &["write".into()], None).unwrap());
+    let person = store(&svc, &add_token(&dir, "human:ada", &["write".into()], None).unwrap());
+    let trust = Trust::load(agent.as_ref(), None).await.unwrap().unwrap();
+    let wants = |by: Value| {
+        let mut entry = env_entry(&trust, "prod");
+        entry["by"] = by;
+        (format!("pendingtrust/{}", &shadow_core::hash_of(&entry)[4..28]), entry)
+    };
+    let body = |entry: &Value, sigs: Value| json!({ "entry": entry, "sigs": sigs }).to_string();
+    for (by, name) in [(json!("human:ada"), "human:ada"), (Value::Null, "nobody")] {
+        let (key, entry) = wants(by);
+        let e = agent.put_if_absent(&key, &body(&entry, json!([]))).await.unwrap_err().to_string();
+        assert!(e.contains(&format!("token agent:a can't write a trust change by {name}")), "{e}");
+        let e = agent.put_many(&[(key, body(&entry, json!([])))]).await.unwrap_err().to_string();
+        assert!(e.contains(&format!("can't write a trust change by {name}")), "{e}");
+    }
+    let (key, entry) = wants(json!("agent:a"));
+    assert!(agent.put_if_absent(&key, &body(&entry, json!([]))).await.unwrap());
+    // What a person asked for gets its signatures through whoever's token.
+    let (key, entry) = wants(json!("human:ada"));
+    assert!(person.put_if_absent(&key, &body(&entry, json!([]))).await.unwrap());
+    let there = agent.get(&key).await.unwrap().unwrap();
+    let more = body(&entry, json!([morgan.sign_entry(&entry)]));
+    assert!(agent.put_if_match(&key, &more, Some(&there.etag)).await.unwrap().is_some());
     svc.close().await;
 }
 

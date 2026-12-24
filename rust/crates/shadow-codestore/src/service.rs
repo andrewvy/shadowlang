@@ -630,6 +630,21 @@ impl ProjectService {
         k.is_some_and(|k| k.len() == 32 && ct_eq(k.as_bytes(), self.link_key(purpose).as_bytes()))
     }
 
+    /// The key of a link where someone adds a passkey as `principal`. It says who asked for the link, so
+    /// that those who approve the passkey are told.
+    fn enroll_key(&self, principal: &str, by: &str) -> String {
+        format!("{}.{}", self.link_key(&format!("enroll/{principal}/{by}")), b64url(by.as_bytes()))
+    }
+
+    /// Who asked for the link with this key, which has to be for `principal`.
+    fn enroll_link_by(&self, principal: &str, k: Option<&str>) -> R<String> {
+        let by = k.and_then(|k| k.split_once('.')).and_then(|(key, by)| {
+            let by = String::from_utf8(shadow_deploy::util::b64_decode_lenient(by)).ok()?;
+            self.link_ok(&format!("enroll/{principal}/{by}"), Some(key)).then_some(by)
+        });
+        by.ok_or_else(|| err("auth", "this link is not valid"))
+    }
+
     fn issue_set(&self, ch: String, v: Issued) {
         let mut m = self.issued.lock().unwrap();
         if m.len() >= ISSUED_MAX {
@@ -1140,6 +1155,14 @@ impl ProjectService {
         } else if let Some(n) = requests::number_of_key(key) {
             let old = requests::get(store, n).await?.map(|(r, _)| r);
             serde_json::from_str::<requests::Request>(body).ok().and_then(|new| requests::speaks_for_people(old.as_ref(), &new))
+        } else if key.starts_with("pendingtrust/") {
+            // Its key is its entry's hash, so one that is there already only gets signatures.
+            let by = serde_json::from_str::<Value>(body).ok().and_then(|v| v["entry"]["by"].as_str().map(str::to_string));
+            match by {
+                Some(by) if is_machine(&by) => None,
+                by if store.get(key).await.map_err(store_fail)?.is_none() => Some(not_an_agents(tok, key, "trust change", by.as_deref().unwrap_or("nobody"))),
+                _ => None,
+            }
         } else {
             None
         };
@@ -1242,7 +1265,7 @@ impl ProjectService {
             {
                 return Err(err("usage", format!("{principal} is not a member here: keys are enrolled under members' Shadow Hub handles")));
             }
-            let url = format!("{base}/enroll/{}#k={}", encode_component(&principal), self.link_key(&format!("enroll/{principal}")));
+            let url = format!("{base}/enroll/{}#k={}", encode_component(&principal), self.enroll_key(&principal, &tok.principal));
             return Ok(json_res(200, &json!({ "url": url })));
         }
         if kind == "setup" {
@@ -1274,7 +1297,7 @@ impl ProjectService {
 
     /// The trust entry that names this passkey (the root, or an enrolment) and the request for its
     /// signature: the new key proves possession by signing the entry.
-    async fn propose_passkey(&self, is_setup: bool, principal: &str, cred: WebAuthnCredential, label: Option<&Value>) -> R<Response<Body>> {
+    async fn propose_passkey(&self, is_setup: bool, principal: &str, by: &str, cred: WebAuthnCredential, label: Option<&Value>) -> R<Response<Body>> {
         let label: String = label
             .map(|v| match v {
                 Value::String(s) => s.clone(),
@@ -1298,13 +1321,13 @@ impl ProjectService {
             label: Some(label),
         };
         let entry = if is_setup {
-            json!({ "v": 1, "seq": 0, "prev": null, "time": iso_now(), "by": principal, "op": "root", "keys": [key], "policy": TrustPolicy::default(), "dev": false, "branches": shadow_deploy::default_branch_rules() })
+            json!({ "v": 1, "seq": 0, "prev": null, "time": iso_now(), "by": by, "op": "root", "keys": [key], "policy": TrustPolicy::default(), "dev": false, "branches": shadow_deploy::default_branch_rules() })
         } else {
             let trust = self.envs.lock().await.trust().await?.ok_or_else(|| err("trust", "no trust root yet"))?;
             let mut op = Map::new();
             op.insert("op".into(), json!("enroll"));
             op.insert("key".into(), json!(key));
-            trust.next(op, principal)
+            trust.next(op, by)
         };
         let challenge = self.issue(entry.clone(), NS_TRUST, json!({ "entry": entry, "newKey": key.key_id }));
         Ok(json_res(200, &json!({ "entry": entry, "request": get_options(&self.rp_id(), &challenge, &[cred.credential_id]) })))
@@ -1314,6 +1337,12 @@ impl ProjectService {
         let k = b.get("k").and_then(Value::as_str);
         let principal = b.get("principal").and_then(Value::as_str).unwrap_or_default().to_string();
         let setup_ok = |k: Option<&str>| self.setup_token().is_some_and(|t| Some(t.as_str()) == k);
+        // Who asks for a passkey to count: whoever sets the store up, or asked for the link.
+        let asks = |is_setup: bool| match is_setup {
+            true if setup_ok(k) => Ok(principal.clone()),
+            true => Err(err("auth", "this link is not valid")),
+            false => self.enroll_link_by(&principal, k),
+        };
         if p == "/ui/setup/begin" {
             if !setup_ok(k) {
                 return Err(err("auth", "this link is not valid"));
@@ -1328,10 +1357,7 @@ impl ProjectService {
         }
         if p == "/ui/setup/register" || p == "/ui/enroll/register" {
             let is_setup = p == "/ui/setup/register";
-            let valid = if is_setup { setup_ok(k) } else { self.link_ok(&format!("enroll/{principal}"), k) };
-            if !valid {
-                return Err(err("auth", "this link is not valid"));
-            }
+            let by = asks(is_setup)?;
             let reg: Registration = serde_json::from_value(b["registration"].clone()).map_err(|e| err("usage", format!("bad registration: {e}")))?;
             let ch = challenge_of(&reg.client_data_json)?;
             let ok = {
@@ -1347,22 +1373,19 @@ impl ProjectService {
             if flags & FLAG_UV == 0 {
                 return Err(err("auth", NOT_VERIFIED));
             }
-            return Ok(Some(self.propose_passkey(is_setup, &principal, cred, b.get("label")).await?));
+            return Ok(Some(self.propose_passkey(is_setup, &principal, &by, cred, b.get("label")).await?));
         }
         if p == "/ui/setup/use" || p == "/ui/enroll/use" {
             // A passkey the person has already, such as the one they sign in to this Hub with. Nothing
             // is registered, so no passkey manager replaces one passkey with another. Its public key is
             // the word of whoever holds the link, as a registration's is; its signature proves the rest.
             let is_setup = p == "/ui/setup/use";
-            let valid = if is_setup { setup_ok(k) } else { self.link_ok(&format!("enroll/{principal}"), k) };
-            if !valid {
-                return Err(err("auth", "this link is not valid"));
-            }
+            let by = asks(is_setup)?;
             self.check_person(&principal).await?;
             let given = |k: &str| b["passkey"].get(k).and_then(Value::as_str).unwrap_or_default();
             let cose = shadow_deploy::util::b64_decode_lenient(given("publicKey"));
             let cred = known_credential(given("credentialId"), &cose, &self.rp_id(), &self.origins()).map_err(|e| err("usage", format!("bad passkey: {e}")))?;
-            return Ok(Some(self.propose_passkey(is_setup, &principal, cred, b.get("label")).await?));
+            return Ok(Some(self.propose_passkey(is_setup, &principal, &by, cred, b.get("label")).await?));
         }
         if p == "/ui/trust/sign" {
             // A signature over a pending trust entry: the new key's own, or an existing human's.
@@ -1680,9 +1703,7 @@ impl ProjectService {
             )));
         }
         if p == "/ui/enroll/begin" {
-            if !self.link_ok(&format!("enroll/{principal}"), k) {
-                return Err(err("auth", "this link is not valid"));
-            }
+            self.enroll_link_by(&principal, k)?;
             let challenge = random_b64(32);
             self.issue_set(
                 challenge.clone(),
@@ -1888,15 +1909,17 @@ fn check_change_author(tok: &TokenRecord, key: &str, body: &str) -> R<()> {
     let Some(what) = what.filter(|_| machine_principal(tok)) else { return Ok(()) };
     let author = serde_json::from_str::<Value>(body).ok().and_then(|v| v.get("author").and_then(Value::as_str).map(str::to_string));
     match author {
-        Some(a) if !a.starts_with("agent:") => Err(err(
-            "guard",
-            format!(
-                "{key}: token {} can't write a {what} by {a}: what an agent's token writes is an agent's. Set SHADOW_AS={} (or `identity` in the workspace config)",
-                tok.principal, tok.principal
-            ),
-        )),
+        Some(a) if !a.starts_with("agent:") => Err(err("guard", not_an_agents(tok, key, what, &a))),
         _ => Ok(()),
     }
+}
+
+/// Why a machine's token can't write this in someone's name.
+fn not_an_agents(tok: &TokenRecord, key: &str, what: &str, by: &str) -> String {
+    format!(
+        "{key}: token {} can't write a {what} by {by}: what an agent's token writes is an agent's. Set SHADOW_AS={} (or `identity` in the workspace config)",
+        tok.principal, tok.principal
+    )
 }
 
 fn reserved_key(key: &str) -> Fail {

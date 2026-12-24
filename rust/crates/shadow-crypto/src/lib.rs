@@ -283,9 +283,10 @@ pub fn p256_verify_raw(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
 }
 
 fn rsa_key(key: &[u8]) -> Result<rsa::RsaPublicKey, String> {
-    use rsa::pkcs1::DecodeRsaPublicKey;
     use rsa::traits::PublicKeyParts;
-    let k = rsa::RsaPublicKey::from_pkcs1_der(key).map_err(|_| "not an RSA public key (a DER RSAPublicKey: modulus and exponent)".to_string())?;
+    let not_one = || "not an RSA public key (a DER RSAPublicKey: modulus and exponent)".to_string();
+    let k = rsa::pkcs1::RsaPublicKey::try_from(key).map_err(|_| not_one())?;
+    let k = rsa_of(k.modulus.as_bytes(), k.public_exponent.as_bytes()).map_err(|_| not_one())?;
     let bits = k.n().bits();
     if bits < RSA_MIN_BITS {
         return Err(format!("RSA keys need a modulus of at least {RSA_MIN_BITS} bits, this one has {bits}"));
@@ -296,11 +297,16 @@ fn rsa_key(key: &[u8]) -> Result<rsa::RsaPublicKey, String> {
     Ok(k)
 }
 
+/// The key with this modulus and exponent. The crate's own limit is half of [`RSA_MAX_BITS`].
+fn rsa_of(n: &[u8], e: &[u8]) -> rsa::Result<rsa::RsaPublicKey> {
+    rsa::RsaPublicKey::new_with_max_size(rsa::BigUint::from_bytes_be(n), rsa::BigUint::from_bytes_be(e), RSA_MAX_BITS)
+}
+
 /// An RSA public key as DER `RSAPublicKey`, from its big-endian modulus and exponent (as COSE and
 /// JWK keys carry them). Err when the numbers don't make a key.
 pub fn rsa_der(n: &[u8], e: &[u8]) -> Result<Vec<u8>, String> {
     use rsa::pkcs1::EncodeRsaPublicKey;
-    let k = rsa::RsaPublicKey::new(rsa::BigUint::from_bytes_be(n), rsa::BigUint::from_bytes_be(e)).map_err(|e| format!("bad RSA key: {e}"))?;
+    let k = rsa_of(n, e).map_err(|e| format!("bad RSA key: {e}"))?;
     k.to_pkcs1_der().map(|d| d.as_bytes().to_vec()).map_err(|e| format!("bad RSA key: {e}"))
 }
 

@@ -2903,7 +2903,6 @@ dependencies = [
  "p256",
  "rand_core 0.6.4",
  "regex",
- "rsa",
  "serde",
  "serde_json",
  "sha2",
@@ -3143,7 +3142,6 @@ name = "shadow-webauthn"
 version = "0.7.0"
 dependencies = [
  "base64 0.22.1",
- "rsa",
  "serde",
  "serde_json",
  "sha2",
