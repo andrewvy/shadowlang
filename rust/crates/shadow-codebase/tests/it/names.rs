@@ -212,8 +212,8 @@ async fn code_left_on_an_old_version_follows_no_other_name_that_holds_it() {
     assert!(cb.def(&old).as_term().is_some());
     // Back to a number: the to-do follows its name again.
     let r = edit(&mut cb, "fn maxTags(): Int { 7 }").await;
-    assert_eq!(ops(&r), set(["~ maxTags"]), "{:?}", r.todos);
-    edit(&mut cb, "fn tags(): Int { 2 + maxTags() }").await;
+    assert_eq!(ops(&r), set(["~ maxTags", "> tags"]), "{:?}", r.todos);
+    assert!(edit(&mut cb, "fn tags(): Int { 2 + maxTags() }").await.noop);
     let r = edit(&mut cb, "fn maxTags(): Int { 8 }").await;
     assert_eq!(ops(&r), set(["~ maxTags", "> tags"]));
 }

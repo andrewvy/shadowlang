@@ -1537,6 +1537,8 @@ async fn a_rule_can_name_a_librarys_table_and_call_its_functions() {
         ("6.0.0", table("Text", "email")),
         // The table is private now.
         ("7.0.0", table("Text", "email").replace("pub table", "table")),
+        // And not any more.
+        ("8.0.0", format!("{}\n{}", table("Text", "email"), points(", l", "l", "[Field.path(f)]"))),
     ] {
         let was = ns(&mut app).await;
         edit(&mut lib, &change).await;
@@ -1555,11 +1557,12 @@ async fn a_rule_can_name_a_librarys_table_and_call_its_functions() {
             r#"2.0.0: [] []"#,
             r#"2.0.1: ["count", "notes"] []"#,
             r#"3.0.0: [] ["notes mismatched types, expected `Table<Int, _>`, found `Table<Text, accounts.User, {Db<accounts.users>}>` (line 2, col 24)"]"#,
-            r#"4.0.0: [] []"#,
+            r#"4.0.0: ["count", "notes"] []"#,
             r#"5.0.0: [] ["notes a rule of it no longer fits `accounts.users`: expected `Int`, found `Text`"]"#,
             r#"5.0.1: [] []"#,
             r#"6.0.0: [] []"#,
             r#"7.0.0: [] ["notes uses `accounts.users`, which the new release no longer exports; it keeps running the old version until you change it"]"#,
+            r#"8.0.0: ["count", "notes"] []"#,
         ]
     );
 }

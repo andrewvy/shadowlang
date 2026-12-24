@@ -6,36 +6,83 @@
 //! taken together, and whatever was checked against something that changed after that is checked
 //! again. The order of a file, or how code is split into edits, makes no difference.
 
-use crate::edit::{Hole, tarjan};
-use crate::env::{Done, Env, EnvBase, Pend, Pending, PendingTables, impl_key};
+mod blame;
+
+use crate::behind::{Followed, Versions};
+use crate::edit::{EditRequest, Hole, tarjan};
+use crate::env::{Done, Env, EnvBase, ImplsFor, Pend, Pending, PendingTables, impl_key};
 use crate::names::Refs;
-use crate::{Codebase, NsMap, obj};
+use crate::{Codebase, NsMap};
+use blame::{Cause, follows_first};
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Map, Value, json};
 use shadow_core::ast::{Expr, ExprKind, TermDef, TermLabels, Type};
-use shadow_core::error::{DiagParts, Help, Label, ShadowError, Span};
-use shadow_lang::core::{DerivedDict, children, walk_expr, walk_term_types, walk_type};
+use shadow_core::error::{Help, ShadowError, Span};
+use shadow_lang::core::{DerivedDict, children, walk_expr};
 use shadow_lang::flows::{facts_of, worth_storing};
 use shadow_lang::lint::{Finding, LintEnv, lint_endless, lint_term};
 use shadow_lang::typecheck::{CheckResult, TResult, TypeEnv, check_goes_on, check_term, tick};
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+/// Of how many definitions that refer to each other each is checked with the old version of every
+/// other one, to see which of them doesn't fit.
+const FEW: usize = 8;
+
 /// What a batch is checked against.
 pub(crate) struct Around<'a, 'r> {
-    pub cb: &'a Codebase,
+    cb: &'a Codebase,
     /// The namespace, with the edit's types and before its terms: what a name stands for that is
     /// not in the batch, such as a dependent that keeps its old version.
-    pub ns: &'a NsMap,
+    ns: &'a NsMap,
     /// What the code called things before the edit.
-    pub refs: &'a Refs<'r>,
-    pub base: &'a EnvBase,
+    refs: &'a Refs<'r>,
+    base: &'a EnvBase,
     /// The terms the edit writes, and the tables with rules. The others in the batch are their
     /// dependents.
-    pub edited: &'a IndexSet<String>,
+    edited: &'a IndexSet<String>,
+    /// The dependents that can't follow a name to what it holds now, and why.
+    apart: &'a HashMap<String, String>,
     /// What the edit writes was saved before, too.
-    pub saved_before: bool,
-    pub source: Option<&'a str>,
+    saved_before: bool,
+    source: Option<&'a str>,
+    versions: OnceCell<Versions<'a>>,
+}
+
+impl<'a, 'r> Around<'a, 'r> {
+    pub fn new(
+        cb: &'a Codebase,
+        ns: &'a NsMap,
+        refs: &'a Refs<'r>,
+        base: &'a EnvBase,
+        edited: &'a IndexSet<String>,
+        apart: &'a HashMap<String, String>,
+        req: &'a EditRequest,
+    ) -> Around<'a, 'r> {
+        Around { cb, ns, refs, base, edited, apart, saved_before: req.saved_before, source: req.source.as_deref(), versions: OnceCell::new() }
+    }
+
+    fn versions(&self) -> &Versions<'a> {
+        self.versions.get_or_init(|| self.cb.versions(self.ns, self.refs))
+    }
+
+    /// See [`Codebase::followed`].
+    fn followed(&self, n: &str) -> Option<Followed> {
+        self.cb.followed(self.ns, self.refs, self.versions(), n)
+    }
+
+    /// The impl of `trait_` for another version of `ty`, or of a type inside that is not one of those
+    /// that `inside` are for, if one of these is.
+    fn within<'s>(
+        &self,
+        mut stranded: impl Iterator<Item = (&'s String, &'s Stranded)>,
+        trait_: &str,
+        ty: &Type,
+        inside: &[Arc<TermDef>],
+    ) -> Option<&'s Stranded> {
+        stranded.find(|(key, _)| self.cb.goes_by_structure(trait_, ty, inside, std::iter::once(*key))).map(|(_, s)| s)
+    }
 }
 
 /// The definitions of one edit, by name, as far as they have been checked.
@@ -47,6 +94,8 @@ pub(crate) struct Batch {
     /// Those that stay as they are, while the others are checked.
     done: Done,
     pub reverted: Vec<Reverted>,
+    /// What an earlier edit left on an older version of something, where new code can't use it.
+    earlier: Vec<Reverted>,
     /// The typed holes and lint findings of each edited definition that has checked.
     found: HashMap<String, (Vec<Hole>, Vec<Finding>)>,
     /// The edited definitions that don't check.
@@ -64,21 +113,44 @@ pub(crate) struct Reverted {
     why: String,
     /// Its old version has another type than the new one had.
     moved: bool,
+    /// What has to follow first, where that is all that is wrong.
+    waits: Vec<String>,
 }
 
 impl Reverted {
+    fn new(name: &str, hash: &str, cause: Cause, moved: bool) -> Reverted {
+        let (error, why, waits) = match cause {
+            Cause::Own(e) => (e.in_a_line(None), e.label.iter().fold(e.text.clone(), |t, l| format!("{t}, {l}")), vec![]),
+            Cause::Waits(waits) => (follows_first(&waits), follows_first(&waits), waits),
+        };
+        Reverted { name: name.into(), hash: hash.into(), error, why, moved, waits }
+    }
+
     /// A type, or a table with its rows, that stays as it was: `why` it can't follow a type that it
     /// names to the new version.
     pub fn data(name: &str, hash: &str, why: String) -> Reverted {
-        Reverted { name: name.into(), hash: hash.into(), error: why.clone(), why, moved: true }
+        Reverted { name: name.into(), hash: hash.into(), error: why.clone(), why, moved: true, waits: vec![] }
     }
 }
 
+#[derive(Clone)]
 struct Stranded {
     /// The impl, by name.
     impl_: String,
     /// The impl is for an older version of the type, not a newer one.
     behind: bool,
+}
+
+/// The impls that a dependent goes by, as it is stored.
+#[derive(Default)]
+struct WentBy {
+    /// What it calls them.
+    names: HashSet<String>,
+    /// Those that it was left on: they are for an older version of a type, as other things it was
+    /// left on are, and it goes on with these.
+    older: ImplsFor,
+    /// What the others were for, as `trait|head`, if their names have one for something else now.
+    moved: IndexMap<String, Stranded>,
 }
 
 /// Where code goes by something else than an impl that is for another version of its type.
@@ -120,12 +192,7 @@ impl Batch {
     /// Check the edited definitions, with their dependents as they were.
     pub fn check_edited(&mut self, cx: &Around) {
         for (n, h) in cx.base.impls() {
-            let Some(old) = cx.cb.term(h) else { continue };
-            let now = self.pending.get(n).map_or_else(|| old.clone(), |p| p.d.clone());
-            self.strand(cx, n, &now);
-            if let Some(key) = impl_key(&old).filter(|k| impl_key(&now).as_ref() != Some(k)) {
-                self.stranded.insert(key, Stranded { impl_: n.clone(), behind: false });
-            }
+            self.strand_own(cx, n, h);
         }
         let edited = || cx.edited.iter().cloned();
         self.check(cx, edited().collect(), edited().collect());
@@ -189,7 +256,7 @@ impl Batch {
                 }
                 let facts = |b: &Batch, n: &String| b.pending.get(n).map(|p| (p.d.labels.clone(), p.flows.clone()));
                 let before: Vec<_> = names.iter().map(|n| facts(self, n)).collect();
-                self.check_together(cx, names, &mut todo);
+                self.check_ring(cx, names, &mut todo);
                 for n in names {
                     todo.remove(n);
                 }
@@ -204,28 +271,104 @@ impl Batch {
         }
     }
 
+    /// Check one definition, or ones that refer to each other. Which of those go back to their old
+    /// versions depends on which one does first: whatever fits what became of the others doesn't.
+    fn check_ring(&mut self, cx: &Around, names: &[String], todo: &mut HashSet<String>) {
+        let news: Vec<(String, Pend)> = names.iter().filter_map(|n| Some((n.clone(), self.pending.get(n)?.clone()))).collect();
+        self.check_together(cx, names, todo);
+        let mut back: Vec<&String> = news.iter().map(|(n, _)| n).filter(|n| !self.pending.contains_key(*n)).collect();
+        while back.len() > 1
+            && let Some(i) = back.iter().position(|n| self.goes_on(cx, n, &news))
+        {
+            back.remove(i);
+        }
+    }
+
+    /// Take `n`, one of some that refer to each other and that went back to its old version, along
+    /// after all, if it fits what the others are by now and they fit it. `news` is what all of them
+    /// were to be.
+    fn goes_on(&mut self, cx: &Around, n: &String, news: &[(String, Pend)]) -> bool {
+        let ring: Vec<&String> = news.iter().map(|(m, _)| m).filter(|m| *m == n || self.pending.contains_key(*m)).collect();
+        let was = (self.pending.clone(), self.stranded.clone());
+        self.pending.extend(news.iter().filter(|(m, _)| ring.contains(&m)).cloned());
+        self.stranded.retain(|_, s| s.impl_ != *n);
+        self.strand_own(cx, n, &cx.ns[n]);
+        let results = self.check_all(cx, &ring);
+        if ring.iter().zip(&results).any(|(m, r)| r.is_err() && !self.errors.contains_key(*m)) {
+            (self.pending, self.stranded) = was;
+            return false;
+        }
+        self.reverted.retain(|r| r.name != *n);
+        self.take(cx, ring, results);
+        true
+    }
+
     /// Check one definition, or ones that refer to each other.
     fn check_together(&mut self, cx: &Around, names: &[String], todo: &mut HashSet<String>) {
         let names: Vec<&String> = names.iter().filter(|n| self.pending.contains_key(*n)).collect();
-        self.done.reopen(&names);
-        self.set_facts(cx, &names);
+        let results = self.check_all(cx, &names);
+        let fails = names.iter().zip(&results).filter(|(n, r)| r.is_err() && !cx.edited.contains(**n)).map(|(n, _)| *n).collect();
+        if let Some(n) = self.goes_back(cx, fails) {
+            let r = names.iter().zip(results).find(|(m, _)| **m == n).and_then(|(_, r)| r.err());
+            self.revert(cx, n, r.expect("it fails"), todo);
+            // The others go back to its old version, and may not refer to each other any more.
+            let rest = names.iter().filter(|m| **m != n).map(|m| m.to_string()).collect();
+            for names in &Graph::new(&self.pending, rest).components {
+                self.check_together(cx, names, todo);
+            }
+            return;
+        }
+        self.take(cx, names, results);
+    }
+
+    /// Check these against each other and the rest.
+    fn check_all(&mut self, cx: &Around, names: &[&String]) -> Vec<TResult<CheckResult>> {
+        self.done.reopen(names);
+        self.set_facts(cx, names);
         let mut results: Vec<_> = names.iter().map(|n| self.check_one(cx, n)).collect();
-        while self.learn(&names, &results) {
+        while self.learn(names, &results) {
             results = names.iter().map(|n| self.check_one(cx, n)).collect();
         }
-        let reverted = self.reverted.len();
+        results
+    }
+
+    /// Take the results of the checks of these.
+    fn take(&mut self, cx: &Around, names: Vec<&String>, results: Vec<TResult<CheckResult>>) {
         for (n, r) in names.iter().zip(results) {
-            self.settle(cx, n, r, todo);
-            if self.reverted.len() > reverted {
-                // The others go back to its old version, and may not refer to each other any more.
-                let rest = names.iter().filter(|n| self.pending.contains_key(**n)).map(|n| n.to_string()).collect();
-                for names in &Graph::new(&self.pending, rest).components {
-                    self.check_together(cx, names, todo);
-                }
-                return;
-            }
+            self.settle(cx, n, r);
         }
         self.done.add(names.into_iter().filter(|n| !self.errors.contains_key(*n)));
+    }
+
+    /// Which of the dependents that fail, of some that refer to each other, goes back to its old
+    /// version first: the one that fits the least, whichever of the others go back. Those may only
+    /// fail because of it.
+    fn goes_back<'n>(&mut self, cx: &Around, fails: Vec<&'n String>) -> Option<&'n String> {
+        if fails.len() < 2 {
+            return fails.first().copied();
+        }
+        let all = self.pending.clone();
+        let news: Vec<(String, Pend)> = fails.iter().filter_map(|n| self.pending.shift_remove_entry(*n)).collect();
+        let others = self.pending.len();
+        let mut fits = |n: usize, back: &dyn Fn(usize) -> bool| {
+            self.pending.extend(news.iter().enumerate().filter(|(i, _)| *i == n || !back(*i)).map(|(_, new)| new.clone()));
+            let fits = self.check_one(cx, fails[n]).is_ok();
+            self.pending.truncate(others);
+            fits
+        };
+        let mut first = (usize::MAX, None);
+        for n in 0..fails.len() {
+            let each = (0..fails.len()).filter(|m| *m != n && fails.len() <= FEW);
+            let times = usize::from(fits(n, &|_| true)) + each.filter(|m| fits(n, &|i| i == *m)).count();
+            if times < first.0 {
+                first = (times, Some(fails[n]));
+            }
+            if times == 0 {
+                break;
+            }
+        }
+        self.pending = all;
+        first.1
     }
 
     /// Work out what each of these logs and returns, ahead of their checks: when they call each
@@ -273,42 +416,71 @@ impl Batch {
 
     /// Check one definition against the others as they are now.
     fn check_one(&self, cx: &Around, n: &str) -> TResult<CheckResult> {
+        if let Some(why) = cx.apart.get(n) {
+            return Err(Box::new(ShadowError::simple("type", why.clone())));
+        }
         let p = &self.pending[n];
         let edited = cx.edited.contains(n);
-        let r = check_term(n, &p.d, p.test, &self.env(cx).for_saved(cx.saved_before || !edited))?;
-        let plain = || r.plain.iter().find_map(|(trait_, ty, at)| Some(Instead { of: self.stranded_in(cx, trait_, ty, &[])?, by: None, at: *at }));
-        match self.instead(cx, &r.def.body, None).or_else(plain) {
+        let went_by = if edited { WentBy::default() } else { self.went_by(cx, n) };
+        let r = check_term(n, &p.d, p.test, &self.env(cx).for_saved(cx.saved_before || !edited).with_older(went_by.older))?;
+        let stranded = || went_by.moved.iter().chain(&self.stranded);
+        let plain = || r.plain.iter().find_map(|(trait_, ty, at)| Some(Instead { of: cx.within(stranded(), trait_, ty, &[])?, by: None, at: *at }));
+        match self.instead(cx, &stranded, &r.def.body, None).or_else(plain) {
             Some(Instead { of, by, at }) if edited && of.behind => {
-                let mut e = self.stays_behind(n, vec![(&of.impl_, at)]);
+                let mut e = self.stays_behind(cx, n, vec![(&of.impl_, at)]);
                 let by = by.map_or_else(|| "the built-in one".to_string(), tick);
                 e.help.push(Help::msg(format!("to go by {by} from now on, delete the old one: `shadow delete {}`", of.impl_)));
                 Err(e)
             }
-            Some(Instead { of, .. }) if edited || uses(&p.d, &of.impl_) => {
-                Err(Box::new(ShadowError::simple("type", format!("it uses {}, which is for another version of its type", tick(&of.impl_)))))
-            }
+            Some(Instead { of, .. }) if edited || went_by.names.contains(&of.impl_) => Err(Box::new(ShadowError::simple(
+                "type",
+                if of.behind {
+                    follows_first(std::slice::from_ref(&of.impl_))
+                } else {
+                    format!("it uses {}, which is for another version of its type", tick(&of.impl_))
+                },
+            ))),
             _ => Ok(r),
         }
     }
 
-    /// Take the result of a check. An edited definition that fails is an error. A dependent that
-    /// fails keeps its old version.
-    fn settle(&mut self, cx: &Around, n: &str, r: TResult<CheckResult>, todo: &mut HashSet<String>) {
-        let edited = cx.edited.contains(n);
+    /// The definition `n` as it is now: one of the batch, or what the namespace holds.
+    fn written(&self, cx: &Around, n: &str) -> Option<Arc<TermDef>> {
+        self.pending.get(n).map(|p| p.d.clone()).or_else(|| cx.cb.term(cx.ns.get(n)?))
+    }
+
+    /// The impls that the dependent `n` goes by, as it is stored.
+    fn went_by(&self, cx: &Around, n: &str) -> WentBy {
+        let mut out = WentBy::default();
+        for x in cx.ns.get(n).map(|h| cx.cb.impls_used(h)).unwrap_or_default() {
+            let Some((key, d)) = cx.cb.term(&x).and_then(|d| Some((impl_key(&d)?, d))) else { continue };
+            out.names.extend(cx.refs.called(n, &x).into_iter().flatten());
+            let Some(name) = cx.refs.follows(n, &x, 0) else {
+                out.older.insert(key, (Expr::new(ExprKind::Ref { h: x, d: None }), d));
+                continue;
+            };
+            if self.written(cx, name).is_some_and(|now| impl_key(&now).as_ref() != Some(&key)) {
+                out.moved.insert(key, Stranded { impl_: name.to_string(), behind: false });
+            }
+        }
+        out
+    }
+
+    /// Take the result of a check. It is an error where an edited definition fails.
+    fn settle(&mut self, cx: &Around, n: &str, r: TResult<CheckResult>) {
         match r {
             Ok(r) => {
                 self.errors.remove(n);
-                if edited && !self.found.contains_key(n) {
+                if cx.edited.contains(n) && !self.found.contains_key(n) {
                     let found = self.look_over(cx, n, &r);
                     self.found.insert(n.to_string(), found);
                 }
                 self.pending[n].d = Arc::new(r.def);
             }
-            Err(e) if edited => {
-                let e = self.blame(cx, n, &self.pending[n].d, e);
+            Err(e) => {
+                let e = self.blame(cx, n, e);
                 self.errors.insert(n.to_string(), e);
             }
-            Err(e) => self.revert(cx, n, &e, todo),
         }
     }
 
@@ -357,7 +529,8 @@ impl Batch {
 
     /// `n` keeps its old version. Whatever uses it uses that now, and is checked again, and so is
     /// what gets to it through others, where the check goes on that far.
-    fn revert(&mut self, cx: &Around, n: &str, e: &ShadowError, todo: &mut HashSet<String>) {
+    fn revert(&mut self, cx: &Around, n: &str, e: Box<ShadowError>, todo: &mut HashSet<String>) {
+        let cause = self.cause(cx, n, e);
         let Some(p) = self.pending.shift_remove(n) else { return };
         // A table with a rule that its rows can't have any more keeps the rows it had, too.
         self.tables.shift_remove(n);
@@ -374,118 +547,59 @@ impl Batch {
         let goes_on = |u: &Pend| !u.test && check_goes_on(&u.d, &env);
         todo.extend(self.reaching(n).into_iter().filter(|u| uses(&self.pending[*u].d, n) || goes_on(&self.pending[*u])).cloned());
         let moved = old.is_none_or(|old| old.sig != p.d.sig);
-        let why = e.label.iter().fold(e.text.clone(), |t, l| format!("{t}, {l}"));
-        self.reverted.push(Reverted { name: n.to_string(), hash, error: e.in_a_line(None), why, moved });
+        self.reverted.push(Reverted::new(n, &hash, cause, moved));
     }
 
-    /// Note the impl `d`, one of this codebase's own, if it is for an earlier version of its trait or
-    /// its type.
+    /// [`Batch::strand`] the impl `n` as it is in the edit, also for what it is for before that.
+    fn strand_own(&mut self, cx: &Around, n: &str, h: &str) {
+        let Some(old) = cx.cb.term(h) else { return };
+        let now = self.pending.get(n).map_or_else(|| old.clone(), |p| p.d.clone());
+        self.strand(cx, n, &now);
+        if let Some(key) = impl_key(&old).filter(|k| impl_key(&now).as_ref() != Some(k)) {
+            self.stranded.insert(key, Stranded { impl_: n.to_string(), behind: false });
+        }
+    }
+
+    /// Note which versions of its trait and its type the impl `d` is not for, if it is one of this
+    /// codebase's own: those of now, and the `older` ones that some code is on.
     fn strand(&mut self, cx: &Around, n: &str, d: &TermDef) {
-        if !cx.cb.is_pinned(cx.ns, n)
-            && let Some(key) = cx.cb.outdated(cx.ns, cx.refs, n, d)
-        {
-            self.stranded.insert(key, Stranded { impl_: n.to_string(), behind: true });
+        let Some(own) = impl_key(d).filter(|_| !cx.cb.is_pinned(cx.ns, n)) else { return };
+        let newer = cx.cb.outdated(cx.ns, cx.refs, n, d);
+        let behind = newer.is_some();
+        let now = newer.unwrap_or_else(|| own.clone());
+        let Some((trait_, head)) = now.split_once('|') else { return };
+        let others = cx.versions().older.get(head).into_iter().flatten().map(|x| format!("{trait_}|{x}"));
+        for key in others.chain([now.clone()]).filter(|k| *k != own) {
+            self.stranded.insert(key, Stranded { impl_: n.to_string(), behind });
         }
     }
 
     /// Where the checker took a library's impl, or made one from a type's structure, though the
-    /// type, or one inside it, has one of this codebase, only for another version of it. The two
-    /// can mean different things, so one never quietly takes the other's place.
-    fn instead<'b>(&'b self, cx: &Around, e: &'b Expr, at: Option<Span>) -> Option<Instead<'b>> {
-        if self.stranded.is_empty() {
-            return None;
-        }
+    /// type, or one inside it, has one of this codebase, only for another version of it (one that is
+    /// `stranded`). The two can mean different things, so one never quietly takes the other's place.
+    fn instead<'b, I>(&self, cx: &Around, stranded: &dyn Fn() -> I, e: &'b Expr, at: Option<Span>) -> Option<Instead<'b>>
+    where
+        I: Iterator<Item = (&'b String, &'b Stranded)>,
+    {
+        stranded().next()?;
         let at = e.span.as_ref().map(|s| s.span()).or(at);
-        let written = |name: &String| self.pending.get(name).map(|p| p.d.clone()).or_else(|| cx.cb.term(cx.ns.get(name)?));
-        let below = || children(e).into_iter().find_map(|c| self.instead(cx, c, at));
+        let below = || children(e).into_iter().find_map(|c| self.instead(cx, stranded, c, at));
         match &e.k {
             ExprKind::Derive { trait_, ty, d } => {
                 let impls = DerivedDict::of(d).impls;
-                let inside: Vec<Arc<TermDef>> =
-                    impls.iter().filter_map(|i| if let ExprKind::BRef { name, .. } = &i.k { written(name) } else { None }).collect();
-                self.stranded_in(cx, trait_, ty, &inside).map(|of| Instead { of, by: None, at }).or_else(below)
+                let inside = impls.iter().filter_map(|i| match &i.k {
+                    ExprKind::BRef { name, .. } => self.written(cx, name),
+                    ExprKind::Ref { h, .. } => cx.cb.term(h),
+                    _ => None,
+                });
+                cx.within(stranded(), trait_, ty, &inside.collect::<Vec<_>>()).map(|of| Instead { of, by: None, at }).or_else(below)
             }
             ExprKind::BRef { name, .. } => {
-                let of = written(name).and_then(|d| self.stranded.get(&impl_key(&d)?)).filter(|s| s.impl_ != *name);
-                of.map(|of| Instead { of, by: Some(name), at }).or_else(below)
+                let key = self.written(cx, name).and_then(|d| impl_key(&d));
+                let of = stranded().find(|(k, s)| Some(*k) == key.as_ref() && s.impl_ != *name);
+                of.map(|(_, of)| Instead { of, by: Some(name), at }).or_else(below)
             }
             _ => below(),
-        }
-    }
-
-    /// The impl of `trait_` for another version of `ty`, or of a type inside that is not one of those
-    /// that `inside` are for, if there is one.
-    fn stranded_in(&self, cx: &Around, trait_: &str, ty: &Type, inside: &[Arc<TermDef>]) -> Option<&Stranded> {
-        self.stranded.iter().find(|(key, _)| cx.cb.goes_by_structure(trait_, ty, inside, std::iter::once(*key))).map(|(_, s)| s)
-    }
-
-    /// The error of new code that fits the rest of the edit, but not the old version of something
-    /// it calls: `e` says how, and this which.
-    fn blame(&self, cx: &Around, n: &str, d: &TermDef, e: Box<ShadowError>) -> Box<ShadowError> {
-        if about_labels(&e) || e.id.as_deref() == Some("S0507") {
-            return e;
-        }
-        let mut at: IndexMap<&str, Option<Span>> = IndexMap::new();
-        self.reverted_in(&d.body, None, &mut at);
-        let used: Vec<&Reverted> = self.reverted.iter().filter(|r| at.contains_key(r.name.as_str())).collect();
-        let moved: Vec<&Reverted> = used.iter().copied().filter(|r| r.moved).collect();
-        let old = if moved.is_empty() { used } else { moved };
-        if old.is_empty() { self.with_old_types(cx, d, e) } else { self.stays_behind(n, old.iter().map(|r| (r.name.as_str(), at[r.name.as_str()])).collect()) }
-    }
-
-    /// The error `e` of new code, which says as well what became of a type that stays on its old
-    /// version, where the code has values of it: its own types or those of what it calls say so.
-    fn with_old_types(&self, cx: &Around, d: &TermDef, mut e: Box<ShadowError>) -> Box<ShadowError> {
-        let mut named: HashSet<String> = HashSet::new();
-        let mut look = |t: &Type| {
-            if let Type::Named { h, .. } = t {
-                named.insert(h.clone());
-            }
-        };
-        walk_term_types(d, &mut look);
-        let env = self.env(cx);
-        walk_expr(&d.body, &mut |e| {
-            if let Ok(sig) = env.term_sig(e) {
-                walk_type(&sig, &mut look);
-            }
-        });
-        for r in self.reverted.iter().filter(|r| named.contains(&r.hash)) {
-            e.notes.push(format!("{} stays on its old version: {}", tick(&r.name), r.why));
-            e.help.push(Help::msg(format!("change {} in the same edit", tick(&r.name))));
-        }
-        e
-    }
-
-    /// The error of new code that uses definitions that stay on their old versions (S0507).
-    fn stays_behind(&self, n: &str, old: Vec<(&str, Option<Span>)>) -> Box<ShadowError> {
-        let names = old.iter().map(|(o, _)| tick(o)).collect::<Vec<_>>().join(" and ");
-        let (stays, it) = if old.len() == 1 { ("stays on its old version", "it") } else { ("stay on their old versions", "them") };
-        let label = |o: &str| format!("{} is the one from before this edit", tick(o));
-        let why = |o: &str| match self.reverted.iter().find(|r| r.name == o) {
-            Some(r) => format!("{} does not check with the rest of this edit: {}", tick(o), r.why),
-            None => format!("{} is still for an earlier version of its type", tick(o)),
-        };
-        let parts = DiagParts { span: old[0].1, ..Default::default() }
-            .id("S0507")
-            .label(label(old[0].0))
-            .labels(old[1..].iter().filter_map(|(o, at)| Some(Label { span: (*at)?, message: label(o) })).collect())
-            .notes(old.iter().map(|(o, _)| why(o)).collect())
-            .help(vec![Help::msg(format!("change {names} in the same edit, or save {} after {it}", tick(n)))]);
-        let detail = obj(&[("def", json!(n)), ("uses", json!(old.iter().map(|(o, _)| o).collect::<Vec<_>>()))]);
-        Box::new(ShadowError::new("check", format!("{} uses {names}, which {stays}", tick(n)), None, detail, parts))
-    }
-
-    /// The reverted definitions `e` refers to, each with its first place. An impl the checker
-    /// picked has no place of its own: `at` is the expression that needs it.
-    fn reverted_in<'a>(&'a self, e: &Expr, at: Option<Span>, out: &mut IndexMap<&'a str, Option<Span>>) {
-        let at = e.span.as_ref().map(|s| s.span()).or(at);
-        if let ExprKind::BRef { name, .. } = &e.k
-            && let Some(r) = self.reverted.iter().find(|r| r.name == *name)
-        {
-            out.entry(&r.name).or_insert(at);
-        }
-        for c in children(e) {
-            self.reverted_in(c, at, out);
         }
     }
 }

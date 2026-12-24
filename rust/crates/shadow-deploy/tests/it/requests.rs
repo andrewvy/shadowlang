@@ -331,6 +331,30 @@ async fn a_name_changed_two_ways_blocks_the_merge_until_it_is_settled() {
     assert!(requests::view(&mut cb, None, 1).await.unwrap().mergeable);
 }
 
+/// Code that `main` left on an older version of a type is no reason for a request to wait. The one
+/// that mends it shows what follows.
+#[tokio::test]
+async fn what_the_target_left_behind_blocks_no_request() {
+    let mut cb = fresh().await;
+    let users = "type User = { name: Text }\nfn label(u: User): Text { u.name }\nfn page(u: User): Text { label(u) }\nfn one(): Int { 1 }";
+    edit(&mut cb, "main", users, "Users", "human:ada").await;
+    edit(&mut cb, "main", "type User = { nick: Text }", "Nicks", "human:ada").await;
+    for (branch, src) in [("two", "fn one(): Int { 2 }"), ("mend", "fn label(u: User): Text { u.nick }")] {
+        cb.fork("main", branch).await.unwrap();
+        edit(&mut cb, branch, src, branch, "agent:claude").await;
+        requests::open(&mut cb, &opening(branch, branch), "agent:claude", None).await.unwrap();
+    }
+    for (n, brings) in [(1, &[("one", false)][..]), (2, &[("label", false), ("page", true)])] {
+        let v = requests::view(&mut cb, None, n).await.unwrap();
+        assert!(v.mergeable && v.todos.is_empty(), "{:?}", v.blocked);
+        assert_eq!(v.names.iter().map(|n| (&*n.name, n.derived)).collect::<Vec<_>>(), brings);
+        let (_, e) = requests::merge(&mut cb, None, n, "human:ada").await.unwrap();
+        assert!(e.unwrap().todos.is_empty());
+    }
+    let main = cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap();
+    assert_eq!(cb.view(&main, "page").await.unwrap(), "fn page(u: User): Text {\n  label(u)\n}");
+}
+
 #[tokio::test]
 async fn a_request_that_cannot_be_applied_says_why() {
     let mut cb = fresh().await;

@@ -836,6 +836,8 @@ shadow run sumOfSquares "[1,2,3]"
 
 Nothing is broken. `sumOfSquares` keeps calling the *old* `math.square` by its hash, so it still gives `14`. You get a to-do list instead of a red build, and you can fix the callers when you're ready by editing them. (Callers in the file that you save have to fit at once. Had you made the change in `basics.shd`, where `sumOfSquares` is too, `shadow save` would have shown you the call to fix.)
 
+A to-do also goes away by itself: when a later change makes a caller fit again, the caller moves to the new version along with that change. And some only wait for another one. One that says ``it uses `label`, which has to follow first`` is done as soon as `label` is.
+
 That was only an experiment, so take it back. Remove `times` again in `edit.shd`, save, and delete the file:
 
 ```shadow
@@ -858,7 +860,7 @@ That is the version from before the experiment, `curious-lotus`, because the cod
 
 Types work the same way. If `type Part` becomes `type Part<a>`, a type or table that uses `Part` stays on the old one, as a to-do, until you write what its parts are of: `Part<Int>`.
 
-New code in the same patch is checked against the version it will really call. If it passes a value of a changed type to a function that stays on the old one, the patch is refused (`S0507`), and the error names the function to change along with it.
+New code is checked against the version it will really call. If it passes a value of a changed type to a function that is still on the old one, the patch is refused (`S0507`), and the error names the function to change along with it.
 
 ### History
 
@@ -2486,7 +2488,7 @@ Once `main` has all of a branch, the list only names it, and `shadow branch rm -
 
 ### Merging
 
-A merge only conflicts when both sides changed the *same definition*. Editing nearby lines never causes one. Docs, guides and what is `pub` come along: if both sides changed the same doc, the branch you merge wins. When both sides changed the same name, the merge shows what the other side did to it, and the branch keeps both versions. Put the two changes together in your file and save that one by its name, `shadow save app.shd`: this settles it, also when you leave the file as it is. Until then `save` and `pull` say which names are open, and nothing that uses one can be promoted. When code from one side uses something that the other side deleted, the merge gives you a to-do: that code keeps running what it was written with until you change it.
+A merge only conflicts when both sides changed the *same definition*. Editing nearby lines never causes one. Docs, guides and what is `pub` come along: if both sides changed the same doc, the branch you merge wins. When both sides changed the same name, the merge shows what the other side did to it, and the branch keeps both versions. Put the two changes together in your file and save that one by its name, `shadow save app.shd`: this settles it, also when you leave the file as it is. Until then `save` and `pull` say which names are open, and nothing that uses one can be promoted. When code from one side doesn't fit what the other side changed or deleted, the merge gives you a to-do, as a change of your own does (section 7): that code keeps running what it was written with until it fits again.
 
 A branch is a set of changes, so you can also move one change at a time: `shadow changes` lists a branch's changes, `shadow pick <change> --into main` brings one over with whatever it depends on, and `shadow back-out <change>` takes one back while later work stays. A back-out is a change too: `shadow request open` can offer it, and merging a branch that still has the old change doesn't bring that back. To have it again, pick it.
 
@@ -3072,7 +3074,7 @@ A generic function may only do with an `a` what its bounds say. One that writes 
 
 Each trait and type has at most one impl that everyone gets (`S0322` if you write a second). It is stored under the name `Describe.Planet`, and goes along when you rename the trait or the type. When the checker picks an impl, it writes that impl's hash into the caller. An impl you write later counts for existing code too: what used the built-in one moves to yours, for the type or for one that holds it, as the callers of a function move when you change it. All code has to agree on how a type is compared: a `std.Map` is kept in the order of its keys, and can't be read in another. So `using` can't give one call of `std.Map.insert` an `Order` of its own (`S0325`), and a library's type keeps the built-in one its library was made with (`S0323`).
 
-When a type changes and its impl can't move with it, the code that uses that impl stays on the old version too, as a to-do, and `promote` refuses a route that would have to do without it: the built-in one never quietly takes its place. For another way of doing it, write a **named impl** and ask for it with `using`:
+When a type changes and its impl can't move with it, the code that uses that impl stays on the old version too, as a to-do, and `promote` refuses a route that would have to do without it: the built-in one never quietly takes its place. Change the impl to fit the new type, and that code follows. For another way of doing it, write a **named impl** and ask for it with `using`:
 
 ```shadow
 impl byName: Order<Planet> {

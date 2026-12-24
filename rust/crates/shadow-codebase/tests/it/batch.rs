@@ -36,9 +36,18 @@ pub(crate) async fn holds(cb: &mut Codebase, src: &str) {
     cb.load_ns(&ns).await.unwrap();
     let (pending, tables) = Default::default();
     let env = Env::new(cb, &ns, &pending, &tables);
+    let naming = cb.naming(&ns);
     for (n, h) in &ns {
         let def = cb.def(h);
         let Some(t) = def.as_term() else { continue };
+        // What was left on an older version of a type goes by the impls for that.
+        let mut with = ns.clone();
+        if ns.written().contains_key(n) {
+            let used = cb.refers(&naming, n, h).into_iter().map(|(x, _)| x);
+            with.extend(used.filter(|x| cb.def(x).as_term().is_some_and(|d| d.impl_.is_some()) && !ns.values().any(|now| now == x)).map(|x| (x.clone(), x)));
+        }
+        let older = Env::new(cb, &with, &pending, &tables);
+        let env = if with.len() > ns.len() { &older } else { &env };
         let mut d = TermDef::clone(t);
         if let Some((cycle, _)) = h.split_once('.') {
             d.body = map_expr(d.body, &mut |mut e| {
@@ -48,7 +57,7 @@ pub(crate) async fn holds(cb: &mut Codebase, src: &str) {
                 e
             });
         }
-        match check_term(n, &d, matches!(&*def, Def::Test(_)), &env) {
+        match check_term(n, &d, matches!(&*def, Def::Test(_)), env) {
             Ok(r) => assert_eq!(r.def.labels, t.labels, "`{n}` after\n{src}"),
             Err(e) => panic!("`{n}` after\n{src}\n{}", e.message()),
         }
@@ -162,34 +171,34 @@ type Desk = { cards: List<Card> }
 fn desk(d: Desk): Text { Show.show(d) }",
     )
     .await;
-    let why = "it uses `Show.User`, which is for another version of its type";
     // The impl moves to the new type and `made` can't: `first` still gets an old user from it.
     let r = saved(&mut cb, "type User = { name: Text, key: Text, age: Int }").await;
-    assert_eq!(todos(&r, why), [("first", true), ("made", false)], "{r:?}");
+    assert_eq!(todos(&r, "it uses `made`, which has to follow first"), [("first", true), ("made", false)], "{r:?}");
 
     // Now `made` moves, and the impl can't.
     let users = "fn made(): User { User { name: \"ann\", key: \"k\", age: 1 } }\nfn first(): Text { Show.show(made()) }";
     saved(&mut cb, users).await;
     let ty = "type User = { nick: Text, key: Text, age: Int }\nfn made(): User { User { nick: \"ann\", key: \"k\", age: 1 } }";
     let r = saved(&mut cb, ty).await;
+    let why = "it uses `Show.User`, which has to follow first";
     let left = [("Show.User", false), ("all", true), ("first", true), ("hello", true), ("team", true)];
     assert_eq!(todos(&r, why), left, "`desk` shows no user\n{r:?}");
-    for (src, note) in [
-        ("fn go(u: User): Text { Show.show(u) }", "`Show.User` is still for an earlier version of its type"),
-        ("type User = { nick: Text, key: Text }\nfn go(us: List<User>): Text { Show.show(us) }", "`Show.User` is still for an earlier version of its type"),
-        ("fn go(t: Team): Text { Show.show(t) }", "`Show.User` is still for an earlier version of its type"),
+    for src in [
+        "fn go(u: User): Text { Show.show(u) }",
+        "type User = { nick: Text, key: Text }\nfn go(us: List<User>): Text { Show.show(us) }",
+        "fn go(t: Team): Text { Show.show(t) }",
     ] {
         let e = refused(&mut cb, src).await;
-        assert!(e.contains("\"S0507\"") && e.contains("`go` uses `Show.User`, which stays on its old version") && e.contains(note), "{src}\n{e}");
+        let old = "`Show.User` is for an older version of `User`";
+        assert!(e.contains("\"S0507\"") && e.contains("`go` uses `Show.User`, which is still on its old version") && e.contains(old), "{src}\n{e}");
     }
-    // With the impl written for the new type, only what still takes the old one is left behind.
+    // With the impl written for the new type, all of it goes on.
     let shows = "impl Show<User> { fn show(u: User): Text { u.nick } }";
     let r = saved(&mut cb, &format!("{shows}\nfn go(u: User): Text {{ Show.show(u) }}\nfn first(): Text {{ Show.show(made()) }}")).await;
-    assert_eq!(todos(&r, why), [("all", true), ("hello", true), ("team", true)], "{r:?}");
+    assert_eq!(todos(&r, why), [], "{r:?}");
     let rest =
         "fn hello(u: User): Text { \"hello \" ++ Show.show(u) }\nfn all(us: List<User>): Text { Show.show(us) }\nfn team(t: Team): Text { Show.show(t) }";
-    let r = saved(&mut cb, rest).await;
-    assert_eq!(todos(&r, why), []);
+    assert!(saved(&mut cb, rest).await.noop);
 }
 
 /// Code that writes a value as JSON doesn't fall back to the structure of its type either, though
@@ -210,10 +219,10 @@ fn names(t: Team): Json { Json.from(t.name) }",
     // The impl can't move to the new type: what writes a user stays with it, and shows no key.
     let ty = "type User = { nick: Text, key: Text }";
     let r = saved(&mut cb, ty).await;
-    assert_eq!(todos(&r, "it uses `Encode.User`, which is for another version of its type"), [("Encode.User", false), ("one", true), ("team", true)], "{r:?}");
+    assert_eq!(todos(&r, "it uses `Encode.User`, which has to follow first"), [("Encode.User", false), ("one", true), ("team", true)], "{r:?}");
     for src in ["fn go(u: User): Text { Json.encode(u) }", "fn go(t: Team): Response { Response.json(200, [t]) }"] {
         let e = refused(&mut cb, src).await;
-        assert!(e.contains("\"S0507\"") && e.contains("`go` uses `Encode.User`, which stays on its old version"), "{src}\n{e}");
+        assert!(e.contains("\"S0507\"") && e.contains("`go` uses `Encode.User`, which is still on its old version"), "{src}\n{e}");
     }
     saved(&mut cb, "fn go(t: Team): Json { Json.from([t.name]) }").await;
     let r = saved(&mut cb, "impl Encode<User> { fn encode(u: User): Text { u.nick } }\nfn one(u: User): Text { Json.encode(u) }\nfn team(t: Team): Response { Response.json(200, t) }").await;
@@ -239,10 +248,10 @@ fn all(): Router { Router.merge(atOne(), atTeam()) }",
     .await;
     let r = saved(&mut cb, "type User = { nick: Text, key: Text }\nfn user(): User { User { nick: \"ann\", key: \"k\" } }").await;
     // A team was answered as JSON before, and still is.
-    assert_eq!(todos(&r, "it uses `Respond.User`, which is for another version of its type"), [("Respond.User", false), ("atOne", true)], "{r:?}");
+    assert_eq!(todos(&r, "it uses `Respond.User`, which has to follow first"), [("Respond.User", false), ("atOne", true)], "{r:?}");
     let route = "fn other(): Router { Router.routes([Route.get(\"/other\", one)]) }";
     let e = refused(&mut cb, route).await;
-    assert!(e.contains("\"S0507\"") && e.contains("`other` uses `Respond.User`, which stays on its old version"), "{e}");
+    assert!(e.contains("\"S0507\"") && e.contains("`other` uses `Respond.User`, which is still on its old version"), "{e}");
     saved(&mut cb, "fn other(): Router { Router.routes([Route.get(\"/other\", team)]) }").await;
     let impl_ = "impl Respond<User> { fn respond(u: User): Response { Response.text(200, u.nick) } }";
     let r = saved(&mut cb, &format!("{impl_}\n{route}\nfn atOne(): Router {{ Router.routes([Route.get(\"/one\", one)]) }}")).await;

@@ -410,6 +410,9 @@ pub(crate) fn chosen_impls<'n>(
     cb.choose(ns, all.filter_map(|(n, d)| Some((n, impl_key(&d)?, d))))
 }
 
+/// Impls by what each is for (`trait|head`): how to refer to it, and its definition.
+pub(crate) type ImplsFor = HashMap<String, (Expr, Arc<TermDef>)>;
+
 /// The checker's view of a namespace. Code being checked refers to things by name: a table of
 /// the patch, a term of the patch, or what the namespace holds under the name now. Who may look
 /// inside an opaque type is up to the namespace. For the types that pinned libraries seal it is
@@ -424,7 +427,9 @@ pub struct Env<'a> {
     /// The namespace's trait impls (name, hash), in namespace order.
     impls: Arc<Vec<(String, String)>>,
     /// The impl that code goes by for each trait and type: how to refer to it, and its definition.
-    index: OnceCell<HashMap<String, (Expr, Arc<TermDef>)>>,
+    index: OnceCell<ImplsFor>,
+    /// Those that only the code being checked goes by: no name has them any more.
+    older: ImplsFor,
     done: Option<&'a Done>,
     /// The text that `pending` was read from.
     source: Option<&'a str>,
@@ -519,6 +524,7 @@ impl<'a> Env<'a> {
             sealed: base.sealed.clone(),
             impls: base.impls.clone(),
             index: OnceCell::new(),
+            older: ImplsFor::new(),
             done: None,
             source: None,
             saved_before: false,
@@ -533,6 +539,11 @@ impl<'a> Env<'a> {
     /// For code that is in the store, or was: see [`TypeEnv::saved_before`].
     pub(crate) fn for_saved(self, saved_before: bool) -> Env<'a> {
         Env { saved_before, ..self }
+    }
+
+    /// For code that goes by these impls where the namespace has none.
+    pub(crate) fn with_older(self, older: ImplsFor) -> Env<'a> {
+        Env { older, ..self }
     }
 
     /// Also seal these opaque types (hash -> owning library), as a dependency's are.
@@ -694,7 +705,8 @@ impl TypeEnv for Env<'_> {
             let named = |c: Chosen<_>| (Expr::new(ExprKind::BRef { name: c.name.to_string(), d: None }), c.what);
             chosen_impls(self.cb, self.ns, self.impls.iter().map(|(n, h)| (n, h)), self.pending).into_iter().map(|(k, c)| (k, named(c))).collect()
         });
-        index.get(&format!("{trait_}|{head}")).cloned()
+        let key = format!("{trait_}|{head}");
+        index.get(&key).or_else(|| self.older.get(&key)).cloned()
     }
     fn table_name(&self, e: &Expr) -> Option<String> {
         if let ExprKind::BRef { name, .. } = &e.k

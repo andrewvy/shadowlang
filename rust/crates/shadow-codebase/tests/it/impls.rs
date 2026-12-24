@@ -177,7 +177,7 @@ async fn code_goes_by_the_built_in_impl_once_its_own_is_deleted() {
 }
 
 /// Code that was left on an older version of a type with its impl doesn't keep that from going, and
-/// goes by the built-in one then.
+/// goes on by the built-in one then.
 #[tokio::test]
 async fn an_impl_left_on_an_older_version_of_its_type_can_be_deleted() {
     let user = "type User = { name: Text }";
@@ -187,13 +187,10 @@ async fn an_impl_left_on_an_older_version_of_its_type_can_be_deleted() {
     let user = "type User = { first: Text, last: Text }";
     let r = saved(&mut cb, "main", user).await;
     assert_eq!(r.todos.iter().map(|t| &t.name[..]).collect::<Vec<_>>(), ["Show.User", "hello"]);
-    let left = ns(&mut cb, "main").await;
     let e = edit(&mut cb, "main", hello).await.map(|_| ()).unwrap_err();
     assert!(e.contains("\"S0507\"") && e.contains("to go by the built-in one from now on, delete the old one: `shadow delete Show.User`"), "{e}");
 
     delete(&mut cb, "main", "Show.User").await;
-    assert_ne!(ns(&mut cb, "main").await["hello"], left["hello"]);
-    assert!(saved(&mut cb, "main", hello).await.todos.is_empty());
     let mut want = codebase(&[user, hello]).await;
     assert_eq!(ns(&mut cb, "main").await["hello"], ns(&mut want, "main").await["hello"]);
     replays(&mut cb, "main").await;

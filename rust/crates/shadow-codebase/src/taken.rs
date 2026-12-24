@@ -8,7 +8,7 @@
 //! that an older build let through stays, and can still be edited.
 
 use crate::names::Naming;
-use crate::{CbResult, Codebase, NsMap, obj};
+use crate::{CbResult, Codebase, Kind, NsMap, obj};
 use indexmap::IndexSet;
 use serde_json::json;
 use shadow_core::ast::{Def, TypeDef};
@@ -29,19 +29,14 @@ fn is_type(d: &Def) -> bool {
 }
 
 /// What `d` is.
-fn sort(d: &Def) -> &'static str {
+pub(crate) fn sort(d: &Def) -> &'static str {
     match d {
         Def::Type(t) if t.trait_ => "a trait",
         Def::Type(t) if t.effect => "an effect",
         Def::Type(t) if t.asset.is_some() => "an asset",
         Def::Type(t) if t.origin.is_some() => "an origin",
         Def::Type(t) if t.signal.is_some() => "a signal",
-        Def::Type(_) => "a type",
-        Def::Table(_) => "a table",
-        Def::Lib(_) => "a library",
-        Def::Test(_) => "a test",
-        Def::Fn(t) if t.impl_.is_some() => "an impl",
-        Def::Fn(_) => "a function",
+        d => Kind::of(d).called(),
     }
 }
 
