@@ -1,6 +1,6 @@
 # Getting started with Shadowlang
 
-Shadowlang is a typed, functional language for web applications. Three things set it apart: your code lives in a store of definitions rather than in files, every function says in its type what it does to the outside world, and shipping a version means moving a pointer. Documentation is part of the codebase too: docs are values tied to the hash of the code they describe, so they can't silently go out of date, their examples run as tests, and every form of documentation, from editor hovers to release changelogs, is generated from them.
+Shadowlang is a typed, functional language for web applications. Three things set it apart: your code is kept as definitions rather than files, every function says in its type what it does to the outside world, and shipping a version means moving a pointer. Documentation is part of the codebase too: docs are values tied to the hash of the code they describe, so they can't silently go out of date, their examples run as tests, and every form of documentation, from editor hovers to release changelogs, is generated from them.
 
 This guide takes you from "Hello, world!" to an app that a team and its agents ship together. You should be comfortable with a terminal and have written code in at least one other language.
 
@@ -8,9 +8,9 @@ This guide takes you from "Hello, world!" to an app that a team and its agents s
 | --- | --- | --- | --- |
 | **First steps** | [1](#1-set-up) to [9](#9-shipping-environments-promote-and-rollback) | Write and test code, change it safely, ship it and roll it back | In order. Plan for about an hour |
 | **Building a web app** | [10](#10-answering-requests-http-and-json) to [13](#13-work-outside-requests) | JSON APIs, tables, pages and work in the background | Each lesson has a project of its own, so take the ones you need |
-| **Working together** | [14](#14-working-with-others-people-and-agents) to [16](#16-running-it-for-real-servers-settings-and-secrets) | Branches, reviews, agents, approvals and servers | In order, with the project of the first part |
-| **Going deeper** | [17](#17-more-power-generics-traits-your-own-effects-and-labels) and [18](#18-sharing-code-the-standard-library-and-libraries) | Generics, traits, effects and labels of your own, and libraries | When you need it |
-| **Looking things up** | [19](#19-cheat-sheet) | Syntax, functions, commands and limits | |
+| **Working together** | [14](#14-working-with-others-people-and-agents) to [16](#16-running-it-for-real-servers-settings-and-secrets) | Branches, reviews, agents, approvals and servers | In order, with the project of the first part, on the Hub |
+| **Going deeper** | [17](#17-more-power-generics-traits-your-own-effects-and-labels) to [19](#19-using-your-own-local-hub) | Generics, traits, effects and labels of your own, libraries, and a Hub that you run yourself | When you need it |
+| **Looking things up** | [20](#20-cheat-sheet) | Syntax, functions, commands and limits | |
 
 Building a small app of your own after section 9 is a good way to find out which of the later lessons you need. Each of them begins with what you use every day; what comes further down is there for when you look for it.
 
@@ -49,10 +49,11 @@ You can also read the guide from the terminal, a topic at a time: `shadow guide`
 
 17. [More power: generics, traits, your own effects and labels](#17-more-power-generics-traits-your-own-effects-and-labels)
 18. [Sharing code: the standard library and libraries](#18-sharing-code-the-standard-library-and-libraries)
+19. [Using your own local Hub](#19-using-your-own-local-hub)
 
 *Looking things up*
 
-19. [Cheat sheet](#19-cheat-sheet)
+20. [Cheat sheet](#20-cheat-sheet)
 
 ---
 
@@ -107,7 +108,9 @@ Next: shadow dev
 
 `AGENTS.md` is a short introduction to Shadowlang for coding agents such as Claude Code or Codex: an example app, the grammar and the most used functions. Add your project's own rules to it. `CLAUDE.md` has Claude Code read the same file. A folder that has an `AGENTS.md` keeps it, and `--no-agents` writes neither.
 
-The project itself is the folder `.shadow` beside them, with your code and your signing keys. Set `SHADOW_HOME` to keep it somewhere else. Commands work in the folders inside your project too. It starts with a branch, `main`, where your code goes, and with the standard library there as `std` (section 18). It also has an environment called `dev`, for running the app on your own computer. An *effect* is something code does to the outside world, such as writing to the database (section 6). `dev` allows the effects that most apps need and that can be undone, and never waits for anyone's approval. Section 9 covers environments. (Pass `--no-dev` to skip making one.)
+A new project has a branch, `main`, where your code goes, with the standard library there as `std` (section 18). It also has an environment called `dev`, for running the app on your own computer. An *effect* is something code does to the outside world, such as writing to the database (section 6). `dev` allows the effects that most apps need and that can be undone, and never waits for anyone's approval. Section 9 covers environments. (Pass `--no-dev` to skip making one.)
+
+Commands work in the folders inside your project too. What `shadow` itself needs is in the folder `.shadow`, which you never have to open.
 
 > **Windows tip:** in Windows PowerShell, `curl` is an alias for something else. Type `curl.exe` wherever this guide says `curl`, and run commands that are joined with `&&` one at a time.
 
@@ -216,7 +219,7 @@ router       #69848d3167  fn() -> Router
 std          #1b4a5a53ee  library shadowlang/std 0.7.0
 ```
 
-The table of all your names and their hashes is a *version* of your app, and it has a hash of its own. `proud-raven e2654d` is a name made from that hash and its first digits, so the same code has the same name on every computer, in the history, on your servers and on a Hub. What you saved is a *change* (a *patch*), which works like a commit: it moved the branch `main` to this version. The unit is always a definition, never a line of text.
+The table of all your names and their hashes is a *version* of your app, and it has a hash of its own. `proud-raven e2654d` is a name made from that hash and its first digits, so the same code has the same name on every computer, in the history, on your servers and in your browser. What you saved is a *change* (a *patch*), which works like a commit: it moved the branch `main` to this version. The unit is always a definition, never a line of text.
 
 Your `app.shd` is now just a copy to work with. You could delete it. To see the code again, ask the codebase:
 
@@ -240,6 +243,49 @@ Alone, `shadow save` is for all `.shd` files of the project, the same that `shad
 
 What you take out of a file stays on `main`, and `shadow save` names it. `shadow delete greet` removes it there. For a file that you deleted, `shadow delete old.shd` removes all that it had.
 
+### Put it on the Hub
+
+So far the project is only on your computer. **[Shadow Hub](https://shadowlang-hub.fly.dev)** is where it lives online. The Hub keeps your code with its history and shows it in your browser. Other people and agents work on the project with you there, changes are reviewed and approved there, and your servers ask it which version to run. The app itself, and its data, stay on machines of yours.
+
+First [make an account](https://shadowlang-hub.fly.dev/signup). It takes a name and a passkey, there are no passwords, and for now an invite. Add a second passkey that you keep somewhere else, because losing your only one loses the account.
+
+> **No invite yet?** Go on with *Serving a version*, below. Everything up to section 13 works without the Hub, and what you make goes along when you put the project there later.
+
+Then sign in this terminal:
+
+```sh
+shadow hub login
+```
+
+```
+Your one-time code: BXKD-TRMV
+
+Opened https://shadowlang-hub.fly.dev/device in your browser. Type the code there.
+
+⠹ Waiting for you to confirm in your browser · 9:41 left · Ctrl-C to cancel
+✓ Signed in to shadowlang-hub.fly.dev as you.
+
+This folder keeps its code on this machine. To put it on the Hub:
+  shadow hub project create my-first-shadow
+```
+
+Type only a code that your own terminal shows, never one from a message or a link: it is what ties this browser to this terminal. A sign-in lasts 30 days, and `shadow hub logout` ends it. In a terminal without a browser, over SSH for example, open the address on any device.
+
+Now make a project there, from inside your folder. It gets the folder's name, unless you give it another:
+
+```sh
+shadow hub project create
+```
+
+```
+✓ Created you/my-first-shadow.
+✓ Brought 4 definitions, their history and environment dev.
+✓ This folder now uses you/my-first-shadow.
+  https://shadowlang-hub.fly.dev/you/my-first-shadow
+```
+
+What the folder already has goes along: its branches with their history, its docs, and its environments. Rows that your app saved stay on your computer. From now on, every `shadow save` is on the Hub too. Open the address, or type `shadow hub open`, and click through your code. Only you can see the project, until you invite someone (section 14) or make it public.
+
 ### Serving a version
 
 `shadow dev` is for you. Other people get a version that you picked, which an environment points at. Point `dev` at what `main` has now, and run its server:
@@ -257,7 +303,7 @@ shadow serve
   1 test passes
 ```
 
-http://localhost:8080 has your page again, this time from the project and not from the file. `promote` ran the test, and checked that `home` can answer `GET /`. It took the routes from `router`, as `dev` had none of its own.
+http://localhost:8080 has your page again, this time from the project and not from the file: `shadow serve` runs the app on your computer, and follows what `dev` points at. `promote` ran the test, and checked that `home` can answer `GET /`. It took the routes from `router`, as `dev` had none of its own.
 
 An environment can also give a function an address by itself. In a second terminal:
 
@@ -344,7 +390,7 @@ The pieces:
 | `if c { a } else { b }` | An expression: both branches must have the same type. `else if` chains work. |
 | `fn(n: Int) => n + 1` | An anonymous function (a lambda). Passed straight to a function, it may leave out its parameter types, which come from that function: `List.map(numbers, fn(n) => n + 1)`. A parameter that isn't used can be `_`: `fn(_, total) => total`. To pass a function that already has a name, write the name: `List.map(numbers, fizz)`. |
 | `xs \|> List.map(fizz) \|> List.length` | A pipe: the value on the left goes in as the first argument, so this is `List.length(List.map(xs, fizz))`. `x \|> f` is `f(x)`. It binds looser than any other operator (`a + b \|> f` is `f(a + b)`), and code prints back the way you wrote it, pipe or nested call. |
-| `List.map`, `List.filter`, `List.fold` | The usual list tools. See the [cheat sheet](#19-cheat-sheet) for the rest, and the standard library (section 18) for `List.take`, `List.sortBy` and friends. |
+| `List.map`, `List.filter`, `List.fold` | The usual list tools. See the [cheat sheet](#20-cheat-sheet) for the rest, and the standard library (section 18) for `List.take`, `List.sortBy` and friends. |
 
 There are no loops and no variables that change. Where you'd write a loop, use `List.map`, `List.filter` or `List.fold` (a "reduce" that carries a running value, here the total), or recursion. Recursion works as you'd expect (`factorial` calls itself). Functions that call each other also work, and they get stored as a single unit with one hash.
 
@@ -1063,7 +1109,7 @@ shadow promote prod
 ✓ Created prod
 
   Approvals  None: anyone who works on this project can change prod, agents too
-             `shadow env set prod --approvals 1` asks for one, with a Hub
+             `shadow env set prod --approvals 1` asks for one
   Grants     Db, Log
   Routes     POST /notes/:id  notes.add
              GET /notes/:id   notes.get
@@ -1083,6 +1129,7 @@ Next: shadow promote prod
   + GET /notes/:id   reads the key-value store
   + GET /notes       reads the key-value store
   all 5 tests pass
+  no server runs it yet, add one: https://shadowlang-hub.fly.dev/you/my-first-shadow/environments?env=prod
 ```
 
 After a promote come first the changes that `prod` got, and then what they mean for everyone else: its routes, and what each does with data. `+` is new, `~` is changed, `-` is gone, and `!` asks for your attention.
@@ -1091,7 +1138,7 @@ Before moving the pointer, `promote` gathered **evidence**: it ran the tests, wo
 
 The next environment doesn't have to be spelled out. `shadow env create staging --like prod` gives `staging` the routes and schedules of `prod`, and those of its grants that the code it serves uses. `--route` and `--grant +Clock` add to that.
 
-Start the server in a second terminal (same folder, same `SHADOW_HOME`) and send it some traffic:
+`prod` has a version now, and no server that runs it. Section 16 puts one on a machine that other people can reach. To try it, your own computer will do. Start the server in a second terminal, in the same folder, and send it some traffic:
 
 ```sh
 shadow serve prod --port 8080
@@ -1180,7 +1227,7 @@ curl localhost:8080/notes/2                            # no note 2
   - clearer missing-note message
 ```
 
-There is nothing to rebuild or reload. The old code is still in the store under its hash, so rollback is one pointer write. `shadow env show prod` shows what is live and which versions are in the rollback window.
+There is nothing to rebuild or reload. The old code is still there under its hash, so rollback only moves the pointer back. `shadow env show prod` shows what is live and which versions are in the rollback window.
 
 `shadow rollback prod --to <version>` goes back several versions in one step, to any in that window. Changed your mind again?
 
@@ -1503,7 +1550,6 @@ That is enough to build an API with. The rest of this lesson says what else rout
   - `Layer.securityHeaders(SecurityHeaders { hsts, frameAncestors, referrerPolicy })` adds the headers pages usually want, with checked values, unless the handler set them itself: `hsts` is the `Strict-Transport-Security` max-age in seconds (0 for none), `frameAncestors` lists who may show the page in a frame (`["none"]`, `["self"]` or origins), and `referrerPolicy` is a `Referrer-Policy` value such as `"strict-origin-when-cross-origin"`. Without the layer nobody may show a page in a frame, and its `Referrer-Policy` is `same-origin`. `nosniff` and a Content-Security-Policy are always set.
   - `Layer.etag` gives a `200` answer to `GET` an `ETag` (the body's sha256) and answers `304` when the browser already has it. Because handlers are pure, the same code and request give the same body, so this is exact.
 - The server compresses text, JSON and HTML answers of 1 KiB or more with `gzip` or `br` when the client accepts it. Event streams, sockets and files that are already compressed are left alone. A compressed answer's `ETag` becomes weak (`W/"..."`), and `Layer.etag` still matches it.
-- Routers work the same through a Shadow Hub (`shadow env set --router` behind `shadow hub login`), but need a Hub of this version or newer: an older Hub refuses to promote router code and `shadow` says so (`the Hub is older than this shadow`).
 
 **Body limits, CORS and pictures.** Some rules hold whatever a handler does, so they are route settings rather than layers. Write them on a router, and they apply to every route in it. [`16-web-settings.shd`](../examples/tutorial/16-web-settings.shd) is an app that uses them, with a test for each:
 
@@ -1959,7 +2005,7 @@ Rows mean the same on every database. `JSONB` keeps the names of an object in an
 
 A password goes in the URL (`postgres://app:secret@db.example.com:5432/myapp`), its `/`, `?`, `@`, `:` and `%` written as `%2F`, `%3F`, `%40`, `%3A` and `%25`, and signing in uses SCRAM-SHA-256, Postgres's default. The connection uses TLS when the server offers it, and checks the server's certificate; without TLS, `shadow serve` says so when it starts. Add `?sslmode=require` to refuse a server without TLS, or `?sslmode=disable` for a database on the same private network that has no TLS. Each server keeps up to 10 connections open and shares them between requests; `?pool=30` changes that. When the database has restarted, the server connects to it again by itself.
 
-Either way, migrations run on swap as above. If any row fails, nothing changes and the server keeps serving the version it had, also after a restart. `promote` then ends with an error (exit code 1) that says why, and the server's log names the row. The server tries again by itself. `promote` and `rollback` check the migration paths against what the database holds (the server tells the store) without opening it, so a one-way change blocks rollback straight away. Run `shadow gc` with the same `--data` or `--db` as the server, so it can see which stored files the rows use.
+Either way, migrations run on swap as above. If any row fails, nothing changes and the server keeps serving the version it had, also after a restart. `promote` then ends with an error (exit code 1) that says why, and the server's log names the row. The server tries again by itself. `promote` and `rollback` check the migration paths against what the database holds (the server tells the Hub) without opening it, so a one-way change blocks rollback straight away. Run `shadow gc` with the same `--data` or `--db` as the server, so it can see which stored files the rows use.
 
 A database belongs to one environment: pointing `dev` at `prod`'s database is refused. Database support comes in separate **drivers**, versioned on their own, so a new database release never waits for a new Shadowlang. The SQLite and Postgres drivers are built into `shadow`, and a URL's scheme picks the driver.
 
@@ -2099,7 +2145,7 @@ id: room.lobby@1
 data: ada: anyone around?
 ```
 
-Topics live in the store, so every server of an environment delivers every message, whichever server it was published on. Each event has an id. A browser that reconnects sends the last one back and gets what it missed, as long as `shadow gc` hasn't removed it yet (section 16). Only pages from your own site can open a WebSocket, because browsers send cookies along with cross-site sockets. A socket stays on the version that accepted it, like a request that is still running. The server asks each open one for a sign of life every 25 seconds, so that proxies don't close it, and lets go of one that gives none.
+Topics live with the app's data (section 16), so every server of an environment delivers every message, whichever server it was published on. Each event has an id. A browser that reconnects sends the last one back and gets what it missed, as long as `shadow gc` hasn't removed it yet (section 16). Only pages from your own site can open a WebSocket, because browsers send cookies along with cross-site sockets. A socket stays on the version that accepted it, like a request that is still running. The server asks each open one for a sign of life every 25 seconds, so that proxies don't close it, and lets go of one that gives none.
 
 A client that reads slowly misses nothing. At most 256 KB wait for it in the server's memory, and what comes after that is read from the topic's log once there is room. While more than that is on its way to a socket, the server takes no messages from it.
 
@@ -2376,7 +2422,7 @@ fn onboarding.activate(run: Text, body: Text): Response / {Workflows} {
 
 ## 14. Working with others, people and agents
 
-Shadowlang is built so that people and AI agents can edit the same codebase safely. This part goes on in the project that you began with:
+Shadowlang is built so that people and AI agents can edit the same codebase safely. This part goes on in the project that you began with, and from here on it has to be on the Hub ([section 2](#put-it-on-the-hub)):
 
 ```sh
 cd ../my-first-shadow
@@ -2441,7 +2487,7 @@ louder into main, by you 5 min ago
 Next: change louder, then shadow request revise
 ```
 
-A command that names no request is about the one of your branch, and `show` ends with what comes next. Here you would change `shout` in its file, `shadow save` it, and offer the branch as it is now with `shadow request revise`. Once ada says that it looks good, `shadow request merge` brings it to `main`. On a Hub a request has a page as well, and all of this works there too.
+A command that names no request is about the one of your branch, and `show` ends with what comes next. Here you would change `shout` in its file, `shadow save` it, and offer the branch as it is now with `shadow request revise`. Once ada says that it looks good, `shadow request merge` brings it to `main`. A request has a page on the Hub as well (`shadow hub open`, then **Requests**), and all of this works there too.
 
 `shadow requests` lists what others offer, and `shadow request show 1` shows one of them, by its number or by its branch. A large one starts with an outline, and `shadow request show 1 shout` has the diff of what you name. Then say what you think of it:
 
@@ -2485,54 +2531,36 @@ error[S0501]: `greet` was changed here and on main
 help: put both changes into app.shd, then `shadow save app.shd --replace`
 ```
 
-A file that was never saved in your folder, such as one that came with git, is compared with what `main` had before. If it has a definition as that was before, it may be an old copy, so nothing is saved either. `shadow pull` brings it up to date. If you went back on purpose, `--replace` saves it as it is.
+A file that was never saved in your folder, such as one that somebody sent you, is compared with what `main` had before. If it has a definition as that was before, it may be an old copy, so nothing is saved either. `shadow pull` brings it up to date. If you went back on purpose, `--replace` saves it as it is.
 
 An agent that reads the code at some version and sends its edit later says so with `--base <version>`, by the version's name or its digits. What others changed since is then kept or refused in the same way.
 
 Nobody's work is silently overwritten, and lines that only stand next to each other never conflict.
 
-### Sharing a project through a Hub
+### Other people, and other computers
 
-If someone already runs a Shadow Hub for many projects, you don't run a service at all. Sign in once, then make a project from inside your folder:
-
-```sh
-shadow hub login hub.example.com
-```
-
-```
-Your one-time code: BXKD-TRMV
-
-Opened https://hub.example.com/device in your browser. Type the code there.
-
-⠹ Waiting for you to confirm in your browser · 9:41 left · Ctrl-C to cancel
-✓ Signed in to hub.example.com as you.
-
-This folder keeps its code on this machine. To put it on the Hub:
-  shadow hub project create myapp
-```
+Your projects are in an organization with your name, and only its members see them. Invite somebody with a link that works once:
 
 ```sh
-shadow hub project create myapp
+shadow hub invite you
 ```
 
 ```
-✓ Created you/myapp.
-✓ Brought 11 definitions, their history and environment dev.
-✓ This folder now uses you/myapp.
-  https://hub.example.com/you/myapp
+https://shadowlang-hub.fly.dev/signup?invite=shi_…
+Send it to one person. It makes their account and adds them to you as member; it works once, until 2026-12-31.
 ```
 
-What the folder already holds goes along: its branches with their history, its docs, and its environments with their routes and grants. Rows your app saved stay on your machine. `shadow hub` says where you are: who is signed in, the project this folder uses, and your other projects.
+`shadow hub org create acme` makes an organization for a team, `shadow hub project create acme/shop` a project in it, and `shadow hub project public you/myapp` lets anybody look at one.
 
-On another machine, or to work on a project that somebody else made, clone it by the address of its page:
+On another computer, or to work on a project that somebody else made, clone it:
 
 ```sh
-shadow clone hub.example.com/you/myapp
+shadow clone you/myapp
 ```
 
 ```
 ✓ Cloned you/myapp into myapp: 11 definitions on main, environment dev.
-  https://hub.example.com/you/myapp
+  https://shadowlang-hub.fly.dev/you/myapp
 
   app.shd     Note, router, home, greet and 7 more
   AGENTS.md   tells coding agents how to work here
@@ -2542,11 +2570,9 @@ Next:
   shadow dev
 ```
 
-It signs you in on the way if this terminal isn't yet, and from then on `shadow clone you/myapp` will do. A Hub keeps definitions, not files, so a clone writes them into files anew: one file for a small project, and for a bigger one a file for each first part of the names, so that `notes.add` is in `notes.shd`. Guides are in `docs/`. Move definitions to other files as you like, they are known by their names. `shadow hub use you/myapp` is for a folder that has your files already.
+The address of its page does as well, and signs you in on the way if this terminal isn't yet. The Hub keeps definitions, not files, so a clone writes them into files anew: one file for a small project, and for a bigger one a file for each first part of the names, so that `notes.add` is in `notes.shd`. Guides are in `docs/`. Move definitions to other files as you like, they are known by their names. `shadow hub use you/myapp` is for a folder that has your files already, and `shadow hub` says who is signed in and which project this folder uses.
 
-Type the code your terminal shows, never one from a message or a link: the code is what ties this browser to this terminal, and if a confirm page asks about a sign-in you didn't start, press Deny. The session lives in your operating system's keychain, never in the workspace, and `shadow hub logout` ends it. Over SSH or in a terminal with no browser, open the printed link on any device. An agent, CI or a server doesn't sign in: `shadow hub token create agent:helper` makes a token for this folder's project (`runtime:web1` for a server that only runs its code) and prints the lines that use it.
-
-**The Hub in a browser.** A Shadow Hub is invitation-only unless its operator opens sign-ups. Open your invite link, pick a handle and make the account with a passkey: there are no passwords. Then add a second passkey kept somewhere else, because losing your only one loses the account. The pages show what the CLI does, for the projects of your organizations:
+**In a browser**, the pages of the Hub show what the commands do:
 
 - **A project** opens on its environments: one line of `main`'s changes with each environment on the change it serves, so you see what is live, what isn't yet, and how far behind an environment is. One that serves another branch has a line of its own beside it.
 - **Requests** are merges and promotions that wait for someone. A review shows each changed definition with its tests, and what the new version may do that the old one couldn't. Comment on a line, ask for changes, reject it, or approve it with your passkey.
@@ -2559,7 +2585,25 @@ A version has the same name there as in your terminal, such as `proud-raven e265
 
 ### Connecting an agent
 
-`shadow mcp` runs an MCP server that any MCP-capable agent (Claude Code, for example) can use. It provides tools to list, view and query the code, submit edits, run tests, check evidence, and request a promotion. Add it to the agent's MCP config:
+An agent that works in your folder's terminal uses the same commands as you do, and `AGENTS.md` tells it how. It says who it is with `--as agent:claude`, or `SHADOW_AS=agent:claude` in its environment, so that the history shows what it did.
+
+An agent, or a CI job, that works by itself doesn't sign in as you. Give it a token of its own:
+
+```sh
+shadow hub token create agent:claude
+```
+
+```
+shd_…
+✓ A token for agent:claude in you/my-first-shadow (read, write). It is shown once.
+
+Where agent:claude runs, set:
+  SHADOW_STORE=https://shadowlang-hub.fly.dev/p/you/my-first-shadow
+  SHADOW_STORE_TOKEN=<the token>
+  SHADOW_AS=agent:claude
+```
+
+With these, every `shadow` command works on the project as that agent, from any folder. `shadow mcp` also runs an MCP server, for any agent that speaks MCP (Claude Code, for example). It has tools to list, view and query the code, submit edits, run tests, check evidence, and request a promotion. Add it to the agent's MCP config:
 
 ```json
 {
@@ -2567,13 +2611,17 @@ A version has the same name there as in your terminal, such as `proud-raven e265
     "shadowlang": {
       "command": "shadow",
       "args": ["mcp"],
-      "env": { "SHADOW_HOME": "/path/to/your/.shadow", "SHADOW_AS": "agent:claude" }
+      "env": {
+        "SHADOW_STORE": "https://shadowlang-hub.fly.dev/p/you/my-first-shadow",
+        "SHADOW_STORE_TOKEN": "<the token>",
+        "SHADOW_AS": "agent:claude"
+      }
     }
   }
 }
 ```
 
-The agent acts as `agent:claude`. It can do everything you've done in this guide, and where changes need approvals its promotes become requests: the MCP tool hands back the request and the approval link to pass on to you, never a command that approves. Only your key or passkey can do that.
+The agent can do everything you've done in this guide, and where changes need approvals its promotes become requests: it gets the request and the link to pass on to you, never a command that approves. Only your passkey can do that. `shadow hub token ls` lists the tokens, and `shadow hub token rm` ends one.
 
 ---
 
@@ -2631,82 +2679,38 @@ Two things happened:
 1. **The patch flagged a ripple effect.** `notes.addTwice` calls `notes.add` but only declares `{Db, Log}`. It stays on the old `notes.add` and shows up as a to-do, so posting can't sneak in through a caller that never asked for it.
 2. **`prod` doesn't grant `Net<https://chat.example>`**, so the change stays out. `shadow check prod` adds why that is worth a thought: `! a rollback can't undo what it sends to https://chat.example`.
 
-Here is the uncomfortable part. On this store nothing stops the agent from adding that `--grant` itself. `--as agent:helper` is only a label: anything that can run commands in your terminal can type any name it likes, and it can read every file you can. A name isn't a person.
+Here is the uncomfortable part. So far nothing stops the agent from adding that `--grant` itself. `--as agent:helper` is only a label: anything that can run commands in your terminal can type any name it likes, and use the Hub as you. A name isn't a person.
 
-So an environment can ask for something an agent can't produce: the approval of a person, who touches their own security key or uses their passkey in a browser. A small service checks every write, so a change only lands with that approval. It takes three steps.
-
-**1. Put the store behind a Hub.** In a second terminal, in the same folder:
-
-```sh
-shadow hub serve
-```
-
-```
-signed 2 existing environment records with the hub key: dev, prod
-hub for .shadow/service on http://localhost:7070
-hub key: ed25519+mldsa65:g3ATZ1K-LGf_yg9iVyy5…
-  servers that read the bucket directly must be started with SHADOW_HUB_KEY=ed25519+mldsa65:g3ATZ1K-LGf_yg9iVyy5…
-admin token (shown once): shd_<the admin token it printed>
-no trust root yet. The setup link (it holds a secret) is in .shadow/service/setup-link; open it and use your passkey
-or from a client with a security key: shadow trust init --human human:you --key ~/.ssh/id_ed25519_sk (using the admin token)
-```
-
-The Hub key is shortened here: it is an Ed25519 key and an ML-DSA-65 key together, about 2,600 characters, because the Hub signs with both.
-
-The service is a Hub. It holds code, environment records, approvals and the trust log, never your app's data, which stays with the servers that run it (see *Where your app's data lives*, below). It signs every environment record it accepts with its own key and never lets a record go backwards, and your workspace remembers that key the first time it connects. Someone who can write the files or bucket behind the service still can't put code live or roll you back by copying an old record in. Behind the service, `env create`, `env set`, `promote` and `rollback` are one call each: the service builds the evidence next to the store and writes the record for the principal your token names, so an agent's machine needs no signing key of its own.
-
-Back in your first terminal, send your commands through it:
-
-```sh
-export SHADOW_STORE=http://localhost:7070          # PowerShell: $env:SHADOW_STORE = "http://localhost:7070"
-export SHADOW_STORE_TOKEN=shd_<the admin token it printed>
-```
-
-From now on every command for this project goes through the service, in each terminal that you use. One that writes to the folder directly makes a record that the service didn't sign, and the service then refuses it as changed behind its back (`S0608`).
-
-**2. Say who counts as a human.** This is the *trust root*: the first entry of a signed log of people and their keys. Pick one way:
-
-- **A passkey.** Run `shadow trust init --human you`: it opens the setup page in your browser and waits until you approved there with your passkey. (The link to that page is also in `.shadow/service/setup-link`.)
-- **A security key** with SSH. Make an SSH key that lives on it with `ssh-keygen -t ed25519-sk -O verify-required`, then run `shadow trust init --human you --key ~/.ssh/id_ed25519_sk` and touch the key when it blinks.
-- **Just trying it out?** `shadow trust init --human you --dev` uses a key in a file. A Hub takes no such key from outside, so this one command is run without `SHADOW_STORE`: in a third terminal, in the same folder. Nobody has to be there to approve then, so it is only for learning.
-
-```
-✓ You can approve changes now
-
-  Approvers  you  security key  SHA256:2GmzyOUsOxmyb…
-  Approvals  dev          None
-             prod         None
-             branch main  1 approval for an agent's changes
-             trust log    1 approval for every change
-  Trust log  1 change, the last one just now
-             root sh2_3ccfa3f0285f5faf8f002e5204aac210f9a14bd1fc12ac588586242b46634d2d
-
-Add another key now, or losing this one locks you out: shadow trust add-key you --key <file>
-Give each server the root, and it takes no other log than this one: SHADOW_TRUST_ROOT=sh2_3ccfa3f0285f5faf8f002e5204aac210f9a14bd1fc12ac588586242b46634d2d
-```
-
-`shadow trust` shows this again at any time. Every machine that runs your code checks records against this root hash, so a different root swapped in later is noticed.
-
-To have those machines check the service's signature too, name the service in the log with `shadow trust hub` (sign it the same way). From then on a server that pins only `SHADOW_TRUST_ROOT` refuses any environment record the service didn't sign.
-
-A project made before Hub keys were hybrid has an Ed25519-only key (`ed25519:...`). Its Hub keeps the hybrid key it would move to ready, and `shadow trust hub --next` names that one in the log (signed the same way): the Hub signs with it from that moment and signs its environment records again.
-
-On a real deployment the service runs on a server next to your app and is the only thing that holds the bucket's keys. Start it there with the keys in its environment, `shadow hub serve --dir /srv/shadow --objects s3://myapp/shadow --host 0.0.0.0 --public-url https://shadow.example.com`, and give your app's servers a token that can only serve, `shadow hub token --dir /srv/shadow node:web1 --scopes runtime --env prod`. Give each environment its own bucket with `--env-objects prod=s3://myapp-prod/shadow`, so a key for one can't touch another.
-
-**3. Ask for an approval of each change to `prod`.**
+So an environment can ask for something an agent can't produce: the approval of a person, who uses their passkey in a browser. The Hub checks every change, so one lands only with that approval. Ask for it on `prod`:
 
 ```sh
 shadow env set prod --approvals 1
 ```
 
 ```
-Signing this also approves prod as it is now:
-  It serves playful-walnut 5d79c9.
+Nobody can approve changes here yet
+
+Open this to set up who can, with your passkey:
+  https://shadowlang-hub.fly.dev/p/you/my-first-shadow/setup#k=8cmApL1xJ1VWtxiZ4dMYGi9dBxSL9J0b
+
+Waiting · Ctrl-C to stop
+✓ you can approve changes now.
+
+Require approvals for prod · needs an approval
+  Every change to prod needs an approval.
+  Rolling back to a version that was approved before needs no new approval.
+  It also approves what prod serves now, playful-walnut 5d79c9, as it is.
   prod may use Db and Log.
+```
+
+It opens two pages in your browser and waits for you at each. On the first, **Become the first approver** enrolls your passkey. From then on an agent's changes to `main` need your approval too (*Requests into main*, below). On the second, **Approve** signs the new rule with it:
+
+```
+✓ Approved by you.
 ✓ prod needs 1 approval for every change
 ```
 
-Until now anybody could change what `prod` may use, its secrets and its settings, so what is set by then is listed for whoever signs, and so is code that may do something other than it says. For an environment that serves nothing yet, the approval of its first version shows it.
+Until now anybody could change what `prod` may use, its secrets and its settings, so what is set by then is listed for whoever signs, and so is code that may do something other than it says. For an environment that serves nothing yet, the approval of its first version shows it. `shadow trust` shows at any time who can approve, and what needs that.
 
 Now the agent asks for its change, with the grant that it needs:
 
@@ -2721,58 +2725,25 @@ This change to prod needs an approval. Request req_55cd3cc0ad29b776 waits for it
   ! a rollback can't undo what it sends to https://chat.example
 
 A person approves it with their passkey:
-  http://localhost:7070/approve/prod/req_55cd3cc0ad29b776#k=8cmApL1xJ1VWtxiZ4dMYGi9dBxSL9J0b
-or with a security key:
-  shadow approve req_55cd3cc0ad29b776
-Once it is approved: shadow env finish prod req_55cd3cc0ad29b776
+  https://shadowlang-hub.fly.dev/p/you/my-first-shadow/approve/prod/req_55cd3cc0ad29b776#k=8cmApL1xJ1VWtxiZ4dMYGi9dBxSL9J0b
 ```
 
-Nothing changed yet. The agent's command ends there with exit code 3, so the agent can pass the link on to you. `shadow requests` lists everything that waits for someone, and `shadow request show <id>` shows one of them. You approve it either on the page (with your passkey) or in the terminal, where `shadow approve` alone will do when nothing else waits:
+Nothing changed yet. The agent's command ends there with exit code 3, so the agent can pass the link on to you. `shadow requests` lists everything that waits for someone, and so does **Requests** on the project's page.
+
+Open the link. The page says first what changes for everyone else: that `prod` may now use `Net<https://chat.example>`, that `POST /notes/:id` does, and that a rollback can't undo what it sends. Below that is each definition that changed, with the lines, and what the Hub's own run of the tests says. **Approve and promote** asks for your passkey, and puts it live. **Reject** says no, and **Comment** asks a question first.
 
 ```sh
-shadow approve req_55cd3cc0ad29b776
-```
-
-Before it asks for your touch, `approve` rebuilds the evidence on your machine and shows you what the change does: what the outside world will see first, then the checks (run fresh, never taken from a cache), then the code, and the requester's own description last, marked as unchecked. The new version and the grant it needs are one change, with one approval:
-
-```
-PROMOTE prod: #5d79c92467 -> #089fb95d15   request req_55cd3cc0ad29b776
-needs 1 human approval
-
-What changes for the outside world
-  ! POST /notes/:id gains {Net<https://chat.example>}  (now {Db, Log, Net<https://chat.example>})
-  ! irreversible effects reachable: Net<https://chat.example>  (these cannot be undone by a rollback)
-  ! grants added: Net<https://chat.example>
-
-Checks (run just now, not taken from a cache)
-  tests: 5/5 pass
-
-Code: 1 added, 2 changed, 0 removed
-  + Chat
-  ~ notes.add
-  ~ notesRoundTrip
-
-Why it is needed: grants widen: +Net<https://chat.example>; effects widen: POST /notes/:id +{Net<https://chat.example>}
-
-Asked for by agent:helper (key SHA256:NdQMyRkRaYaMpiSfq1HykI1VzkHFnHaorHmbDnY+SOs). Their own words follow; Shadowlang did not check them:
-  agent:helper: "post new notes to chat"
-
-✓ Approved: Promote prod: post new notes to chat
-
-Next: shadow env finish prod req_55cd3cc0ad29b776
-```
-
-Once you've approved, anyone can finish, the agent included, because the approval is what counts. That serves the version you approved, even if `main` has moved on since:
-
-```sh
-shadow env finish prod req_55cd3cc0ad29b776 --as agent:helper
+shadow env ls
 ```
 
 ```
-✓ prod is now bold-dune 089fb9
+dev   proud-raven e2654d  main, 13 behind                   Add router and 2 more
+prod  bold-dune 089fb9    main, up to date  needs approval  post new notes to chat
 ```
 
-When you run a command like that `promote` yourself, it opens the page in your browser, waits for you there and carries on as soon as you approved:
+That is the version you approved, even if `main` had moved on since. With **Approve only**, somebody else can finish it later, the agent included, because the approval is what counts: `shadow env finish prod req_55cd3cc0ad29b776`.
+
+The same review is in your terminal, with `shadow request show`, and `shadow approve` opens the page. When you run a command like that `promote` yourself, it opens the page for you, waits there, and carries on as soon as you approved:
 
 ```sh
 shadow promote prod --grant 'Net<https://chat.example>'
@@ -2784,28 +2755,26 @@ This change to prod needs an approval
   ~ POST /notes/:id  now uses https://chat.example
   ! a rollback can't undo what it sends to https://chat.example
 
-Approve it with your passkey in the browser, at
-  http://localhost:7070/approve/prod/req_55cd3cc0ad29b776#k=8cmApL1xJ1VWtxiZ4dMYGi9dBxSL9J0b
+you can approve it with a passkey:
+  https://shadowlang-hub.fly.dev/p/you/my-first-shadow/approve/prod/req_55cd3cc0ad29b776#k=8cmApL1xJ1VWtxiZ4dMYGi9dBxSL9J0b
 
 Waiting · Ctrl-C to stop, it stays open
 ✓ Approved by you.
 ```
 
-Every command that needs an approval does so: merging a request, setting a secret, changing what an environment asks for, enrolling an agent's key. `--wait` (or `--wait=10m`) has an agent or a script wait the same way, and `--no-wait` never waits.
+Every command that needs an approval does so: merging a request, setting a secret, changing what an environment asks for. `--wait` (or `--wait=10m`) has an agent or a script wait the same way, and `--no-wait` never waits.
 
 What makes this hold:
 
 - **An approval is for one exact change.** It signs the version, the routes, the grants, the state of `prod` it started from and the evidence it saw, and it expires after an hour. If someone pushes a different version, the approval doesn't fit it.
-- **What waits goes on waiting.** When something else changes `prod` first, the service asks for the rest again, from what `prod` is by then, with everything that was said about it. The link stays good, and approvals given before don't count any more. A request ends there only when nothing of it is left to do, when both changed the same thing, or when it would no longer go through, and it says which.
-- **The touch is the proof.** The service only counts signatures that carry the key's "a person was present" flag, from keys in the trust log. An agent can mint as many keys named `human:you` as it likes; none of them are enrolled.
-- **The service makes the change itself.** `shadow promote`, `rollback` and `env set` only ask it to. It works out what `prod` would serve, checks that, and writes both the request that waits for you and, once you approved, the new version. It takes neither from a client.
-- **What a review says is checked first.** Before it asks, the service saves the code that a change brings again from its own text, and holds each new library against its signed release. What doesn't come out the same is at the top of the review, under `NOT CONFIRMED`, and needs an approval under every rule. A merge request into a branch that needs approvals says it too.
-- **Readers check too.** `shadow serve` and every other command refuse an environment that needs approvals when its record isn't covered by them, so writing around the service doesn't help. What nobody approves, a server doesn't take from the record: it asks the approved router for the routes' settings, runs only functions of the approved version for jobs that waited, and goes by the pictures and styles that the promote made only if it knows the service's key (`shadow trust hub`). Without that it makes them itself, when somebody first asks for them.
+- **What waits goes on waiting.** When something else changes `prod` first, the Hub asks for the rest again, from what `prod` is by then, with everything that was said about it. The link stays good, and approvals given before don't count any more. A request ends there only when nothing of it is left to do, when both changed the same thing, or when it would no longer go through, and it says which.
+- **The touch is the proof.** The Hub only counts signatures that say "a person was present", from passkeys that you enrolled. They are in a signed list, the *trust log*, which every machine that runs your code checks. An agent can mint as many keys named `human:you` as it likes; none of them are enrolled.
+- **The Hub makes the change itself.** `shadow promote`, `rollback` and `env set` only ask it to. It works out what `prod` would serve, checks that, and writes both the request that waits for you and, once you approved, the new version. It takes neither from a client.
+- **What a review says is checked first.** Before it asks, the Hub saves the code that a change brings again from its own text, and holds each new library against its signed release. What doesn't come out the same is at the top of the review, under `NOT CONFIRMED`, and needs an approval under every rule. A merge request into a branch that needs approvals says it too.
+- **Servers check too.** `shadow serve` and every other command refuse an environment that needs approvals when its record isn't covered by them, so going around the Hub doesn't help.
 - **Going back needs no new approval** when people approved that version with the policy, settings and secrets that `prod` has now. It comes back with what they approved for it: a grant that a later version was given goes with that version, and `rollback` says so. If the policy, a setting or a secret changed since, going back waits for a person too.
 - **No is an answer too.** `shadow reject req_55cd3cc0ad29b776 "not before Monday"` closes a request: approvals no longer count for it, and asking again says who rejected it and why. Only a person can open it again with `shadow reopen`, when a person rejected it.
-- **Riskier changes need more people.** Once two or more people are enrolled, code that can reach an effect that can't be undone (`Net`, `Declassify`) needs two of them, and the person who asked for the change can't be the only one who approves it. Add a person with `shadow trust add-key sam --key <their key>`.
-
-For real protection, run the service where the agent's files aren't: another machine, a container, or a separate user account. `shadow hub serve --dir <path>` serves a store anywhere, `--public-url` and `--tls-cert`/`--tls-key` put it behind HTTPS, and `shadow hub token <principal> --scopes runtime` makes a read-only token for a machine that only runs code.
+- **Riskier changes need more people.** Once two or more people are enrolled, code that can reach an effect that can't be undone (`Net`, `Declassify`) needs two of them, and the person who asked for the change can't be the only one who approves it. Add a member of your organization with `shadow trust add-key sam`.
 
 Two more rules worth knowing: environments whose name starts with `sandbox` can never be granted an effect that can't be undone, and on `prod` a promote is blocked while any typed hole is reachable from a route.
 
@@ -2813,7 +2782,7 @@ Two more rules worth knowing: environments whose name starts with `sandbox` can 
 
 ### Requests into main
 
-Once a project has a trust root, an agent's changes reach `main` through a request that a person approves. The agent works on its own branch and runs `shadow request open agent/x`, with a title when the branch has more than one change: `shadow request open agent/x "Remind people of their todos"`. You read it as any other, with its docs and whether the result typechecks and passes its tests, and approve it with `shadow approve <n>` or on its page. Then you or the agent can merge it: `shadow request merge <n>`. Once you asked for changes, no agent can, until you say that it looks good. Your own edits to `main` need no approval. A change records who wrote it, and the Hub takes from an agent's token only changes an agent wrote: give an agent with its own token the same name in `SHADOW_AS` (as above). `shadow trust branch main --approvals 2 --always` asks for two people on every change, and `shadow trust branch main --off` drops the rule.
+Once somebody can approve changes in a project, an agent's changes reach `main` through a request that a person approves. The agent works on its own branch and runs `shadow request open agent/x`, with a title when the branch has more than one change: `shadow request open agent/x "Remind people of their todos"`. You read it as any other, with its docs and whether the result typechecks and passes its tests, and approve it with `shadow approve <n>` or on its page. Then you or the agent can merge it: `shadow request merge <n>`. Once you asked for changes, no agent can, until you say that it looks good. Your own edits to `main` need no approval. A change records who wrote it, and the Hub takes from an agent's token only changes an agent wrote: give an agent with its own token the same name in `SHADOW_AS` (section 14). `shadow trust branch main --approvals 2 --always` asks for two people on every change, and `shadow trust branch main --off` drops the rule.
 
 ### What a change does with your data
 
@@ -2874,11 +2843,11 @@ Nothing that `prod` serves has changed yet: `shadow env show prod` says that the
 
 ## 16. Running it for real: servers, settings and secrets
 
-Until now everything ran on your own computer. This section is for when other people use your app: where it runs, where its rows are, how it gets its API keys, and what keeps one request from using up the machine. Nothing here has to be typed along.
+Until now the app ran on your own computer. This section is for when other people use your app: where it runs, where its rows are, how it gets its API keys, and what keeps one request from using up the machine. Nothing here has to be typed along.
 
 ### Servers: where your app runs
 
-A Hub decides which version each environment is on. The app itself runs on machines of yours: a virtual machine of any cloud, or a computer under your desk. This turns one into a server of `prod`, over SSH:
+The Hub decides which version each environment is on. The app itself runs on machines of yours: a virtual machine of any cloud, or a computer under your desk. This turns one into a server of `prod`, over SSH:
 
 ```sh
 shadow hub server add root@203.0.113.7 --env prod
@@ -2907,7 +2876,7 @@ From now on it follows `prod`: what you promote runs there a second later, and a
 
 ### Where your app's data lives
 
-A Hub holds your code, your environment records, approvals and the trust log. It never holds your app's data, so a token for the Hub doesn't let anyone read or change that. It lives with the servers that run the app, on the machine's own disk unless you say otherwise: `shadow serve prod` keeps the rows of its tables in a SQLite database, `.shadow/data/prod/app.db`, and the rest beside it, in `.shadow/data/prod/files`. That is uploaded files, what `Db.put` stores, events, jobs, schedules and workflow runs.
+The Hub holds your code, and what your environments serve and allow. It never holds your app's data, so a token for the Hub doesn't let anyone read or change that. It lives with the servers that run the app, on the machine's own disk unless you say otherwise: `shadow serve prod` keeps the rows of its tables in a SQLite database, `.shadow/data/prod/app.db`, and the rest beside it, in `.shadow/data/prod/files`. That is uploaded files, what `Db.put` stores, events, jobs, schedules and workflow runs.
 
 `--data` (or `SHADOW_DATA`) moves that folder, for example to a mounted volume so it survives a new machine image. `--db` (or `SHADOW_DB`) puts the rows in your own managed Postgres instead (section 11).
 
@@ -2919,9 +2888,9 @@ shadow serve prod --db postgres://app@db.example.com/myapp   # your own managed 
 
 SQLite and a folder serve one machine. To run several servers for one environment, point them all at the same Postgres with `--db`, and at one bucket with `--data s3://myapp-data/prod`: that is how they share rows, and files, events and the job queue. Without `--data`, each would keep its own files, run its own jobs and run every schedule.
 
-With `--data`, that store also keeps a copy of each version the server verifies: the signed environment record, the trust log and the code it serves. So a request never waits on the Hub. While the Hub is down, running servers keep serving, a machine that restarts or a new one starts from the kept copy, and the Hub is asked again at most once a second. The health check then adds `"hub": {"reachable": false, "downSince": "..."}`, and its status says `Hub unreachable since ...`.
+With `--data`, that place also keeps a copy of each version the server verifies: the signed environment record, the trust log and the code it serves. So a request never waits on the Hub. While the Hub is down, running servers keep serving, a machine that restarts or a new one starts from the kept copy, and the Hub is asked again at most once a second. The health check then adds `"hub": {"reachable": false, "downSince": "..."}`, and its status says `Hub unreachable since ...`.
 
-A server that follows a Hub tells it which version it runs. `shadow promote prod` waits until all of them are on the new one. If some can't go along, it names them and ends with exit code 1:
+A server tells the Hub which version it runs. `shadow promote prod` waits until all of them are on the new one. If some can't go along, it names them and ends with exit code 1:
 
 ```
 ✓ prod is now kind-jasmine c2b963
@@ -2933,9 +2902,9 @@ Give `shadow check`, `promote`, `rollback`, `jobs` and `gc` the same `--data` (o
 
 ### Settings and secrets
 
-**Settings.** Values that differ between deployments, such as a public URL or whether sign-ups are open, come from `Config.get(name)`, which answers an `Option<Text>`. The operator sets them when starting the server, with `shadow serve prod --config publicUrl=https://hub.example --config signups=open` or with `SHADOW_CONFIG_publicUrl=...` variables (a flag wins over a variable of the same name). They are fixed while the server runs. `Config.get` performs the `Config` effect, so the environment must grant it, and a function that reads a setting says so in its type, like one that reads the clock. Tests see no settings (`shadow run --config name=value` gives some). Names are letters, digits, `_`, `.` and `-`. Keep secrets out of them: any code the environment lets read settings can log one. `shadow init` does not grant `Config` (or `RateLimit`) to `dev`, because older Hubs refuse an environment that grants them; add them with `shadow env set dev --grant Db,Http,Clock,Random,Log,Events,Jobs,Derive,Config,RateLimit`.
+**Settings.** Values that differ between deployments, such as a public URL or whether sign-ups are open, come from `Config.get(name)`, which answers an `Option<Text>`. The operator sets them when starting the server, with `shadow serve prod --config publicUrl=https://hub.example --config signups=open` or with `SHADOW_CONFIG_publicUrl=...` variables (a flag wins over a variable of the same name). They are fixed while the server runs. `Config.get` performs the `Config` effect, so the environment must grant it, and a function that reads a setting says so in its type, like one that reads the clock. Tests see no settings (`shadow run --config name=value` gives some). Names are letters, digits, `_`, `.` and `-`. Keep secrets out of them: any code the environment lets read settings can log one. `shadow init` does not grant `Config` (or `RateLimit`) to `dev`; add them with `shadow env set dev --grant +Config,+RateLimit`.
 
-**API keys and other secrets for an environment.** An API key is set on the environment, not in code: `shadow secret set prod stripeKey --for https://api.stripe.com` asks for the value without showing it (or takes it from a file: `< key.txt`), seals it on your machine and stores only ciphertext, so neither the store nor the Hub can read it, and the signed environment record pins which ciphertext is current. The first secret of `prod` makes the key pair that all of them are sealed to (post-quantum, X-Wing: X25519 + ML-KEM-768). Its private half goes only to prod's servers: it is in `.shadow/env-keys/prod.key`, where `shadow serve prod` finds it and `shadow hub server add` takes it from (`SHADOW_ENV_KEY` holds it, or `--env-key-file <path>` names it, where that is easier). It is nowhere else, so keep it. `shadow secret keygen prod --force` makes another one, and then each secret has to be set again. `--for` says where the key may go: one or more origins, or `signing`. In code, `Secrets.get("stripeKey")` is a `Secret<Text>` that holds only the name: `Http.read(Stripe, Request.get("/v1/balance") |> Request.withAuth(Auth.bearer(Secrets.get("stripeKey"))))` sends it as `Authorization: Bearer` (`Auth.basic`, `Auth.header` and `Auth.query` for other APIs), and the server puts the value in only if the request goes to an origin the secret is for (and never follows a redirect). `Secrets.hmac("sha256", key, bytes)` signs and `Secrets.matches(key, text)` compares in constant time, for secrets set `--for signing`; `Secrets.deriveHmac` derives a key from one without reading it, for signing schemes such as AWS Signature Version 4. The program can't map, seal or store such a secret, and reading the value takes `declassify`, so the environment must grant the irreversible `Declassify`. Servers pick up a new value within a second, without a restart, and keep the ciphertexts beside their kept copy of the record. `shadow secret ls` lists names, where each may go and who set it, never values, for all environments or for the one you name. Where changes need approvals, a change to a secret needs one like a code change does, and the approval covers exactly the ciphertext it was asked for. If you didn't wait for it, `shadow env finish prod <request>` writes it once it is approved. In tests each secret is a placeholder named for it.
+**API keys and other secrets for an environment.** An API key is set on the environment, not in code: `shadow secret set prod stripeKey --for https://api.stripe.com` asks for the value without showing it (or takes it from a file: `< key.txt`), seals it on your machine and sends only ciphertext, so the Hub can't read it, and the signed environment record pins which ciphertext is current. The first secret of `prod` makes the key pair that all of them are sealed to (post-quantum, X-Wing: X25519 + ML-KEM-768). Its private half goes only to prod's servers: it is in `.shadow/env-keys/prod.key`, where `shadow serve prod` finds it and `shadow hub server add` takes it from (`SHADOW_ENV_KEY` holds it, or `--env-key-file <path>` names it, where that is easier). It is nowhere else, so keep it. `shadow secret keygen prod --force` makes another one, and then each secret has to be set again. `--for` says where the key may go: one or more origins, or `signing`. In code, `Secrets.get("stripeKey")` is a `Secret<Text>` that holds only the name: `Http.read(Stripe, Request.get("/v1/balance") |> Request.withAuth(Auth.bearer(Secrets.get("stripeKey"))))` sends it as `Authorization: Bearer` (`Auth.basic`, `Auth.header` and `Auth.query` for other APIs), and the server puts the value in only if the request goes to an origin the secret is for (and never follows a redirect). `Secrets.hmac("sha256", key, bytes)` signs and `Secrets.matches(key, text)` compares in constant time, for secrets set `--for signing`; `Secrets.deriveHmac` derives a key from one without reading it, for signing schemes such as AWS Signature Version 4. The program can't map, seal or store such a secret, and reading the value takes `declassify`, so the environment must grant the irreversible `Declassify`. Servers pick up a new value within a second, without a restart, and keep the ciphertexts beside their kept copy of the record. `shadow secret ls` lists names, where each may go and who set it, never values, for all environments or for the one you name. Where changes need approvals, a change to a secret needs one like a code change does, and the approval covers exactly the ciphertext it was asked for. If you didn't wait for it, `shadow env finish prod <request>` writes it once it is approved. In tests each secret is a placeholder named for it.
 
 ### Limits: rates, steps, memory and time
 
@@ -2984,12 +2953,10 @@ dev
 
 Event entries older than `--events` (7 days by default) go. A browser that was away longer resumes from the oldest message kept. A file stays as long as its sha256 appears anywhere in the environment's data (a table row, an event) or in code the environment serves or could roll back to. Others go once their last `Files.save` is more than `--files` ago (1 day by default), so a request that saved a file but hasn't stored its row yet never loses it. Uploads that never finished because a server stopped go after the same time. Run it from a scheduled job; it is safe to run on several machines at once.
 
-### Hashes, signatures and how code is kept
+### Keys and signatures
 
-- **Hashes name their version.** New code is hashed as `sh2_` (all 256 bits of SHA-256). Stores made with older builds use `sh1_` (cut to 128 bits), which stays readable; `shadow store rehash` moves a store over in one step, which takes one approval where changes need them. Approvals still waiting at the switch have to be given again, and cached test results run once more.
 - **Signatures survive a broken algorithm.** New software keys and Hub keys sign with Ed25519 and ML-DSA-65 together, so a signature holds as long as either algorithm does, and passkeys that offer ML-DSA are preferred. `shadow trust algorithms` decides which signature algorithms count for people (`--human`), agents (`--agent`) and the Hub (`--hub`), retires one (`--retire`: no new keys, old signatures stay valid) or distrusts a broken one everywhere at once (`--distrust`), and can require post-quantum signatures (`--require-post-quantum on`). It is a signed entry in the trust log like any other, and it refuses a policy that would leave nobody able to sign.
-- **What a key signed outlives it.** An agent's enrolled key ends after 30 days (`shadow agent enroll agent:claude --ttl 90d`), or when somebody revokes it (`shadow trust revoke claude`, with a name or the beginning of a key's id). It changes nothing from then on, and the environments that it changed before stay as they are until somebody else changes them. Enrolling the agent again gives it a new key. To keep somebody out without a Hub, take away their access to the store too: environments there take changes signed with any key.
-- **Code is kept in packs.** A new workspace keeps its code in zstd-compressed packs (store format 2) instead of one object per definition, and `shadow store upgrade` moves an older store over. On the Hub's own codebase, loading it from a remote store got about ten times faster and the local store about six times smaller. `shadow store repack` merges packs and `shadow store info` reports what a store holds. Older builds can't read an upgraded store, and a store a Hub serves stays as it is until Hubs offer packs.
+- **What a key signed outlives it.** An agent's enrolled key ends after 30 days (`shadow agent enroll agent:claude --ttl 90d`), or when somebody revokes it (`shadow trust revoke claude`, with a name or the beginning of a key's id). It changes nothing from then on, and the environments that it changed before stay as they are until somebody else changes them. Enrolling the agent again gives it a new key.
 
 ---
 
@@ -3608,11 +3575,7 @@ The standard library is built from the toolchain's source on your machine, so it
 
 Any branch can be published: `shadow lib publish` takes `main`, or another one with `--on`. Its exports are the names written `pub`; everything else is private: the library's own code can use it, but others can't. Marking a name `pub` never changes its hash, and an export can't mention a private type in its signature (S0914). A library can keep tables of its own ("Libraries that keep data" below). All of its code has to be up to date: what an edit left on an older version, as a to-do, has to be changed before you publish.
 
-Libraries live in a **registry**: a folder, a bucket, or a Hub (section 14). Tell `shadow` where it is once:
-
-```sh
-export SHADOW_REGISTRY=~/shadow-registry     # or "registry" in .shadow/config.json, or --registry
-```
+Libraries live in a **registry**. The Hub has one for each organization, which only its members can read, and a public one for everybody. This section uses your own.
 
 A library is a project like any other:
 
@@ -3632,28 +3595,35 @@ pub fn welcome(_name: Text): Unit / {Log} { Log.info("welcomed someone") }
 test helloTidies { hello("  Ada ") == "Hello, Ada!" }
 ```
 
+Say which registry this folder uses, and publish:
+
 ```sh
 shadow init
 shadow save
+shadow hub registry you
 shadow lib publish you/greetings 1.0.0
 ```
 
 ```
-published you/greetings 1.0.0 (release #f65d6b94ef) to /home/you/shadow-registry, signed by SHA256:GNDke0DT...
+shadow lib now uses https://shadowlang-hub.fly.dev/r/you (private to you)
+published you/greetings 1.0.0 (release #f65d6b94ef) to https://shadowlang-hub.fly.dev/r/you, signed by SHA256:GNDke0DT...
   2 exports, performs {Log}
   no README: a README.md says what the library is for and how to start, on the registry and in `shadow doc` (`shadow save README.md`)
 ```
 
-A library's front page is its `README.md`. Save one with `shadow save README.md` (and longer guides with `shadow save docs/<slug>.md`, linked from it as `[the guide](slug.md)`), and run `shadow lib name you/greetings` once so its docs can write your names the way your users will (`greetings.hello("Ada")`). The README ships in the release: its first paragraph is the summary `shadow lib search` shows, and `shadow doc greetings` or the Hub's registry page shows the rest. `--notes changes.md` adds release notes.
+A library's front page is its `README.md`. Save one with `shadow save README.md` (and longer guides with `shadow save docs/<slug>.md`, linked from it as `[the guide](slug.md)`), and run `shadow lib name you/greetings` once so its docs can write your names the way your users will (`greetings.hello("Ada")`). The README ships in the release: its first paragraph is the summary `shadow lib search` shows, and `shadow doc greetings` or its page in the [registry](https://shadowlang-hub.fly.dev/registry) shows the rest. `--notes changes.md` adds release notes.
 
 The release is signed with your workspace key (`--key ~/.ssh/id_ed25519_sk` signs with a security key instead). The first key to publish a name owns it in that registry; nobody else can publish versions of it. A version, once published, never changes.
 
-On a Hub, `shadow hub registry public` uses the public registry, which anyone can read, and `shadow hub registry <org>` uses your org's private one. A library is looked up in its owner's registry first (`acme/auth` in acme's, if you can read it), then in the public one. Org names are unique on a Hub, so nobody else can slip in an `acme/auth` of their own. A library in the public registry can't depend on one from a private registry (S0916).
+`shadow hub registry public` has a folder use the public registry, and `shadow hub registry acme` that of another organization. A library is looked up in its owner's registry first (`acme/auth` in acme's, if you can read it), then in the public one. Names of organizations are unique on the Hub, so nobody else can slip in an `acme/auth` of their own. A library in the public registry can't depend on one from a private registry (S0916).
 
 ### Adding a library
 
+In the project that wants to use it, name the registry as well:
+
 ```sh
 cd ../words
+shadow hub registry you
 shadow lib add you/greetings
 ```
 
@@ -3790,7 +3760,7 @@ When two branches each moved the same library, a merge holds it as one conflict,
 
 An upgrade is refused if the new release brings an effect you haven't allowed (`--allow` it on the upgrade), if it doesn't descend from the release you pinned (each release names the one before it, so a registry can't hand you an older or unrelated one as "newer"), or if it is signed by a different key without the old key's handoff (`shadow lib publish --handoff-key <old key>`). A release that was made with a newer `shadow` than yours is refused too (S0612), and the help names the newest one that yours can take.
 
-On a Hub, a release can also wait for a person: `shadow lib propose you/greetings 2.1.0` makes it without signing it and prints a page that shows what it changes, and someone who publishes for `you` approves it there with a passkey. Until then nobody can install it. An agent's project token is enough to propose. If a key signed the earlier releases, `shadow lib handover you/greetings` gives the library to your passkeys first, once, on the machine that has the key.
+A release can also wait for a person: `shadow lib propose you/greetings 2.1.0` makes it without signing it and prints a page that shows what it changes, and someone who publishes for `you` approves it there with a passkey. Until then nobody can install it. An agent's project token is enough to propose. If a key signed the earlier releases, `shadow lib handover you/greetings` gives the library to your passkeys first, once, on the machine that has the key.
 
 A library's variant constructors are used bare (`Success`) or under its alias (`ui.Success`), in code and in patterns, the second when a type of yours has a constructor with the same name.
 
@@ -3814,9 +3784,9 @@ shadow lib upgrade css ui
 
 `ui@0.2.0` takes that release instead of the latest one, here and in `shadow lib add`. A dependency that never shows in a library's API stays private to it, and can be any version.
 
-Every library that another one brings along, shown or private, must be the release that its registry has under that name and version, signed by the name's owner. Otherwise the add or upgrade is refused with S0902, and a Hub doesn't take the release at all.
+Every library that another one brings along, shown or private, must be the release that its registry has under that name and version, signed by the name's owner. Otherwise the add or upgrade is refused with S0902, and the Hub doesn't take the release at all.
 
-The project keeps a few **blessed libraries** under `shadowlang/*`, such as `shadowlang/db` (typed queries over tables), `shadowlang/css` (styles as values with hashed class names) and `shadowlang/ui` (Shadow Hub's design system); [`libs/`](../libs/README.md) lists them all. If you have set no registry, `shadow lib add shadowlang/db` finds them in the project's public one, `https://shadowlang-hub.fly.dev/r/public`. If you have, name that one with `--registry`. They are written and released in public projects on the Hub, and `shadow doc db` reads the docs of one you have added.
+The project keeps a few **blessed libraries** under `shadowlang/*`, such as `shadowlang/db` (typed queries over tables), `shadowlang/css` (styles as values with hashed class names) and `shadowlang/ui` (Shadow Hub's design system); [`libs/`](../libs/README.md) lists them all. If you have set no registry, `shadow lib add shadowlang/db` finds them in the public one. If you have, name that one with `--registry https://shadowlang-hub.fly.dev/r/public`. They are written and released in public projects on the Hub, and `shadow doc db` reads the docs of one you have added.
 
 ### Libraries and environments
 
@@ -3830,7 +3800,190 @@ Allowing an effect in a pin doesn't grant it anywhere: the environment still has
 
 ---
 
-## 19. Cheat sheet
+## 19. Using your own local Hub
+
+This is for when you know Shadowlang well, and want to run the Hub's part yourself: to keep code and approvals on your own machines, to work where there is no internet, or to try out approvals without an account. Everybody else can skip it, because the Hub at [shadowlang-hub.fly.dev](https://shadowlang-hub.fly.dev) does all of this for you.
+
+`shadow hub serve` is a small Hub for one project. It holds the code and the environments, checks every change, asks for approvals and signs what it accepts. It has a page to approve a change on. It has no accounts, no organizations and no pages to browse code, so the commands `shadow hub login`, `clone` and `invite` don't work with it.
+
+### Starting it
+
+Begin with a project of its own, with an environment that serves something:
+
+```sh
+mkdir ../my-hub && cd ../my-hub
+shadow init
+shadow save
+shadow env create prod --grant Db,Log
+shadow promote prod
+```
+
+A project that isn't on a Hub keeps its code in its folder, in `.shadow/store`. Whoever can write there can change anything, so such a project can't ask for approvals. In a second terminal, in the same folder, put a Hub in front of it:
+
+```sh
+shadow hub serve
+```
+
+```
+signed 2 existing environment records with the hub key: dev, prod
+hub for .shadow/service on http://localhost:7070
+hub key: ed25519+mldsa65:g3ATZ1K-LGf_yg9iVyy5…
+  servers that read the bucket directly must be started with SHADOW_HUB_KEY=ed25519+mldsa65:g3ATZ1K-LGf_yg9iVyy5…
+admin token (shown once): shd_<the admin token it printed>
+no trust root yet. The setup link (it holds a secret) is in .shadow/service/setup-link; open it and use your passkey
+or from a client with a security key: shadow trust init --human human:you --key ~/.ssh/id_ed25519_sk (using the admin token)
+```
+
+The Hub's key is shortened here. It is an Ed25519 key and an ML-DSA-65 key together, about 2,600 characters, because the Hub signs with both. It signs every environment record that it accepts and never lets a record go backwards, and your project remembers that key the first time it connects. So somebody who can write its files still can't put code live, or roll you back by copying an old record in.
+
+### Who can approve
+
+Say who counts as a person who can approve. This is the *trust root*, the first entry of a signed log of people and their keys. Back in your first terminal, pick one way:
+
+- **A passkey.** Open the link in `.shadow/service/setup-link`.
+- **A security key** with SSH. Make an SSH key that lives on it with `ssh-keygen -t ed25519-sk -O verify-required`, then run `shadow trust init --human you --key ~/.ssh/id_ed25519_sk` and touch the key when it blinks. For this the terminal has to use the Hub already, as below.
+- **Just trying it out?** This uses a key in a file. Nobody has to be there to approve then, so it is only for learning. The Hub takes no such key from outside, so run it before the terminal uses the Hub:
+
+```sh
+shadow trust init --human you --dev
+```
+
+```
+✓ You can approve changes now
+
+  Approvers  you  key in a file  SHA256:2GmzyOUsOxmyb…
+  Approvals  dev          None
+             prod         None
+             branch main  1 approval for an agent's changes
+             trust log    1 approval for every change
+  Trust log  1 change, the last one just now
+             root sh2_3ccfa3f0285f5faf8f002e5204aac210f9a14bd1fc12ac588586242b46634d2d
+             Only to try it out: with a key in a file, nobody has to be there to approve
+
+Give each server the root, and it takes no other log than this one: SHADOW_TRUST_ROOT=sh2_3ccfa3f0285f5faf8f002e5204aac210f9a14bd1fc12ac588586242b46634d2d
+```
+
+Every machine that runs your code checks records against this root hash, so a different root swapped in later is noticed.
+
+### Working through it
+
+Send your commands through the Hub, in each terminal that you use:
+
+```sh
+export SHADOW_STORE=http://localhost:7070          # PowerShell: $env:SHADOW_STORE = "http://localhost:7070"
+export SHADOW_STORE_TOKEN=shd_<the admin token it printed>
+```
+
+From now on every command for this project has to go through it. One that writes to the folder directly makes a record that the Hub didn't sign, and the Hub then refuses it as changed behind its back (`S0608`). An agent, or a server, gets a token of its own instead of yours: `shadow hub token agent:claude --scopes read,write` and `shadow hub token runtime:web1 --scopes runtime` make one, in the folder that the Hub serves.
+
+Approvals work as in section 15:
+
+```sh
+shadow env set prod --approvals 1
+```
+
+```
+Signing this also approves prod as it is now:
+  It serves robust-cloud e81089.
+  prod may use Db and Log.
+✓ prod needs 1 approval for every change
+```
+
+Change `Hello` to `Good evening` in `greet` and in its test, in `app.shd`, and offer the change:
+
+```sh
+shadow save --intent "Greet in the evening"
+shadow promote prod --no-wait
+```
+
+```
+✓ main is now silver-willow effb18
+  ~ greet, greet.works
+    used by router, home
+This change to prod needs an approval. Request req_0f3e1701cdcd898a waits for it.
+  ~ GET / runs changed code
+
+A person approves it with their passkey:
+  http://localhost:7070/approve/prod/req_0f3e1701cdcd898a#k=4fyH5oL07yjbibIXK4_j2C9IF0ataJuj
+or with a security key:
+  shadow approve req_0f3e1701cdcd898a
+Once it is approved: shadow env finish prod req_0f3e1701cdcd898a
+```
+
+With a key of yours, rather than a passkey, you approve in the terminal:
+
+```sh
+shadow approve req_0f3e1701cdcd898a
+```
+
+`approve` rebuilds the evidence on your machine and shows you what the change does: what the outside world will see first, then the checks (run fresh, never taken from a cache), then the code, and the requester's own description last, marked as unchecked. Then it asks for your touch:
+
+```
+PROMOTE prod: #e810895bb9 -> #effb186e50   request req_0f3e1701cdcd898a
+needs 1 human approval
+
+What changes for the outside world
+  nothing new: no new effects, routes or grants
+
+Checks (run just now, not taken from a cache)
+  tests: 1/1 pass
+
+Code: 0 added, 4 changed, 0 removed
+  ~ greet
+  ~ greet.works
+  ~ home
+  ~ router
+
+Why it is needed: routes pointed at other code: GET /
+
+Asked for by human:you (key SHA256:NdQMyRkRaYaMpiSfq1HykI1VzkHFnHaorHmbDnY+SOs). Their own words follow; Shadowlang did not check them:
+  human:you: "Greet in the evening"
+
+✓ Approved: Promote prod: Greet in the evening
+
+Next: shadow env finish prod req_0f3e1701cdcd898a
+```
+
+```sh
+shadow env finish prod req_0f3e1701cdcd898a
+```
+
+```
+✓ prod is now silver-willow effb18
+```
+
+### On a server
+
+Approvals only protect you when an agent can't reach the Hub's files, so run it somewhere else: on another machine, in a container, or as another user. There it can keep the project in a bucket (S3, R2, GCS and others that speak S3), and it is the only thing that holds the bucket's keys. `shadow hub check s3://myapp/shadow` says whether a bucket will do.
+
+```text
+shadow hub serve --dir /srv/shadow --objects s3://myapp/shadow --host 0.0.0.0 --public-url https://shadow.example.com
+```
+
+- **HTTPS.** `--tls-cert` and `--tls-key` give it a certificate, or have a web server in front that looks after that.
+- **Your app's servers** get a token that can only serve: `shadow hub token --dir /srv/shadow runtime:web1 --scopes runtime --env prod`. There you run `shadow serve prod`, with `SHADOW_STORE`, `SHADOW_STORE_TOKEN` and the `SHADOW_TRUST_ROOT` that `shadow trust` shows.
+- **A bucket for each environment.** With `--env-objects prod=s3://myapp-prod/shadow`, a key for one can't touch another.
+- **Name the Hub in the trust log** with `shadow trust hub`, signed like any other entry. From then on a server that has only `SHADOW_TRUST_ROOT` refuses any environment record the Hub didn't sign. A project from before Hub keys were hybrid has an Ed25519 key alone (`ed25519:...`): `shadow trust hub --next` names the hybrid one that its Hub keeps ready, and the Hub signs with it from that moment.
+
+### Libraries without the Hub
+
+A registry can also be a folder or a bucket. Name it once, and `shadow lib publish`, `search` and `add` use it:
+
+```sh
+export SHADOW_REGISTRY=~/shadow-registry     # or "registry" in .shadow/config.json, or --registry
+```
+
+The first key to publish a name owns it in that registry.
+
+### How code is kept
+
+- **In packs.** A new project keeps its code in zstd-compressed packs (store format 2) instead of one object per definition, and `shadow store upgrade` moves an older store over. `shadow store repack` merges packs and `shadow store info` reports what a store holds. Older builds can't read an upgraded store. [docs/storage.md](storage.md) has the format.
+- **By hashes that name their version.** New code is hashed as `sh2_` (all 256 bits of SHA-256). Stores made with older builds use `sh1_` (cut to 128 bits), which stays readable. `shadow store rehash` moves a store over in one step, which takes one approval where changes need them. Approvals still waiting at the switch have to be given again, and cached test results run once more.
+- **In another place.** `SHADOW_HOME` names another folder than `.shadow`, and `SHADOW_STORE` a bucket, without a Hub in front (`s3://bucket/prefix`, `r2://`, `gs://`, or `?endpoint=` for another service, with `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`). Everybody who has the bucket's keys can then change everything, with any key. To keep somebody out, take away their access to the bucket too.
+
+---
+
+## 20. Cheat sheet
 
 ### Syntax
 
@@ -3938,7 +4091,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Task | Command |
 | --- | --- |
 | Help | `shadow` (the commands to start with), `shadow help <command>`, `shadow help all` |
-| Start | `shadow init` (a page to start from in `app.shd`, `AGENTS.md`, branch `main` with `std` pinned, and a `dev` environment; `--no-app`, `--no-agents` and `--no-dev` leave one out); `shadow clone <org>/<project> [folder]` for one that is on a Hub |
+| Start | `shadow init` (a page to start from in `app.shd`, `AGENTS.md`, branch `main` with `std` pinned, and a `dev` environment; `--no-app`, `--no-agents` and `--no-dev` leave one out); `shadow clone <org>/<project> [folder]` for one that is on the Hub |
 | Try it as you write | `shadow dev [file.shd ..]` serves the app from your files and follows them, without saving (`--empty`, `--grant effect`, `--port N`, `--host 0.0.0.0`) |
 | Add or change code | `shadow save [-m "why"] [--promote]` for all your files as one change, `shadow save a.shd b.shd` for some (or `shadow edit`, the same command); without a file of it, `shadow scratch name --out edit.shd`, then `shadow save edit.shd` |
 | What others changed | stays when you save; `shadow pull` brings it into your files, with what is new on the branch (`--all`: with everything that no file has), `shadow pull file.shd` only into one; `shadow save file.shd --replace` when the file has both changes; in a folder without code, `shadow pull` writes all of the project's |
@@ -3951,7 +4104,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Docs | `/// text` above a definition (code blocks are checked, `[name]` links follow renames), `doc namespace` for an overview page, guides in `docs/*.md`, `shadow doc name`; `shadow guide words` for this guide |
 | History | `shadow log [branch]`, `shadow diff a b`. A version goes by its name (`keen-meadow`), the first digits of its hash, or a branch or environment that has it |
 | Branches | `shadow switch name` (work on it here, a new one or one that is there: your files go along), `shadow fork [from] new` (make one and stay on yours), `shadow merge from [into]`, `shadow branches` (what each has now, and how far that is ahead of `main` or behind it), `shadow branch rm name` or `rm --merged` (delete one, or all that `main` has everything of), `shadow branch restore [name]` (bring one back; alone, which ones there are), `shadow changes [branch]`, `shadow pick <change> --into <branch>`, `shadow back-out <change>` |
-| Environments | `shadow env ls` (what each serves, and how far that is behind `main`), `shadow env create/set/show`, `shadow env rm <env> [--force]` (deletes its pointer, so `env ls` no longer lists it; its data under `data/<env>/` stays. One whose changes need approvals is refused: take that off first with `shadow env set <env> --approvals 0`. One that serves code needs `--force`, since a server following it keeps serving that version until it restarts. Behind a Hub this needs an admin token.) |
+| Environments | `shadow env ls` (what each serves, and how far that is behind `main`), `shadow env create/set/show`, `shadow env rm <env> [--force]` (deletes its pointer, so `env ls` no longer lists it; its data under `data/<env>/` stays. One whose changes need approvals is refused: take that off first with `shadow env set <env> --approvals 0`. One that serves code needs `--force`, since a server following it keeps serving that version until it restarts. On the Hub this needs an admin.) |
 | Ship | `shadow check [env]`, `shadow promote [env] [--grant effect] [--one-way] [--notify url]`, `shadow rollback env [--to version]`, `shadow forward env [--to version]`, `shadow serve [env] --port N [--host 127.0.0.1] [--log json] [--tls-cert c.pem --tls-key k.pem] [--db postgres://...]` (env defaults to `dev`; health at `/.well-known/shadow/health`) |
 | Where app data lives | SQLite at `.shadow/data/<env>/app.db` on the serving machine, files beside it; `--data <folder or volume>` (or `SHADOW_DATA`) moves the folder, `--db postgres://...` (or `SHADOW_DB`) uses your own managed Postgres, a bucket in `--data` for files when several machines serve one env (tables then need `--db`). Never in the Hub. The same flags for `check`, `promote`, `rollback`, `jobs` and `gc` |
 | Routers | `shadow env set env --router function` (its routes come from `function(): Router` at each promote; an environment that never had a route takes those of `router()` by itself), `--no-router`, `--unroute "GET /path"`; `shadow env show env` says what runs for each route, and which answer through an `impl Respond` (more than 20 are only counted: add `--routes`) |
@@ -3960,10 +4113,10 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Data upkeep | `shadow gc [env] [--events 7d] [--files 1d] [--dry-run]` (with the server's `--data` or `--db`) |
 | Requests | `shadow requests [env]` (merge requests, changes to environments and to who approves what), `shadow request open [<branch>] ["title"]` (by itself the one you are on), `shadow request show [<id>] [name..]`, `shadow request comment/ask/looks-good/revise/merge/reject/close/reopen [<id>]`, `shadow approve [<id>]`. Without an id they are about the request of your branch |
 | Approvals | `--wait` or `--no-wait` on any command that needs one, `shadow env finish <env> <id>` once it is approved, `shadow env set <env> --approvals N` (0 for none) with `--approve widening`, `--writes table`, `--not-initiator`, `shadow trust branch <branch> [--approvals N] [--always] [--not-initiator] \| --off`, `shadow trust` (who can approve, and what needs it) |
-| Store in a bucket | `SHADOW_STORE=s3://bucket/prefix` (or `r2://`, `gs://`, or `?endpoint=` for any S3-compatible service) with `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, `shadow hub check`, `shadow hub serve --objects <bucket>` |
 | Secrets | `shadow secret set env name --for https://api.example` (or `--for signing`; type the value when asked, or give a file: `< key.txt`), `shadow secret ls [env]`, `shadow secret rm env name`, `shadow secret keygen env --force` (another key: each has to be set again) |
-| Who approves | `shadow hub serve`, `shadow trust init --human you [--key <key>]`, `shadow trust add-key <name>`, `shadow trust revoke <name>`, `shadow trust hub`, `shadow hub token <who> --env dev` |
-| Shadow Hub | `shadow hub login <address>`, `shadow hub`, `shadow hub project create [<org>/<name>]`, `shadow hub project ls`, `shadow clone <org>/<name>`, `shadow hub use <org>/<name>`, `shadow hub open`, `shadow hub token create <agent:name>`, `shadow hub logout`; in a browser: `/signup`, `/signin`, `/account`, `/<org>`, `/<org>/<project>` (environments, promotions, tokens, trust), `/<org>/<project>/code`, `/search` |
+| Who approves | `shadow trust` (who can, and what needs it), `shadow trust init`, `shadow trust add-key <name>`, `shadow trust revoke <name>` |
+| The Hub | `shadow hub login`, `shadow hub`, `shadow hub project create [<org>/<name>]`, `shadow hub project ls`, `shadow clone <org>/<name>`, `shadow hub use <org>/<name>`, `shadow hub open`, `shadow hub invite <org>`, `shadow hub org create <name>`, `shadow hub token create <agent:name>`, `shadow hub registry <org>`, `shadow hub logout` |
+| A Hub of your own | `shadow hub serve [--dir <folder>] [--objects <bucket>]`, `shadow hub check <bucket>`, `shadow hub token <who> --scopes read,write`, `shadow trust init --human you [--key <key>]`, `shadow trust hub`; `SHADOW_STORE` and `SHADOW_STORE_TOKEN` to use it (section 19) |
 | Servers | `shadow hub server add [<user@host>] [--env prod]` (over SSH, or a line to run there), `shadow hub server ls`, `shadow hub server update <user@host>`, `shadow hub server rm <name>`, `shadow hub join <token> --hub <address>` on the machine itself |
 | Libraries | `shadow lib ls`, `shadow lib add owner/name [--allow "Log"]`, `shadow lib show std`, `shadow lib diff/upgrade/remove alias`, `shadow lib test alias`, `shadow lib verify`, `shadow lib publish owner/name 1.0.0`, `shadow lib propose owner/name 1.0.0`, `shadow lib proposed`, `shadow lib handover owner/name`, `shadow lib search` (registry from `SHADOW_REGISTRY` or `--registry`; `shadowlang/*` needs none) |
 | Agents | `shadow mcp` |

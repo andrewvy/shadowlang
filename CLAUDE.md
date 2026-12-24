@@ -21,8 +21,9 @@
   `refactor:`, `test:`, `ci:`, `chore:` ..., optional scope, `!` for a breaking change; see
   CONTRIBUTING.md). CI checks both. Commits are authored as "Andrew Vy <andrew@andrewvy.com>".
 - This repository is public and MIT licensed. The Shadow Hub service is not part of it: never add
-  Hub code, deploy files, hostnames or credentials here. (One hostname is fine: the public library
-  registry, `https://shadowlang-hub.fly.dev/r/public`.)
+  Hub code, deploy files, hostnames or credentials here. (One hostname is fine: the central Hub's,
+  `https://shadowlang-hub.fly.dev`, which has the public library registry. The guides use it; running
+  a Hub of one's own is only for the guide's chapter about that.)
 - Landing a pull request: if CI is green on its head commit
   (`gh api repos/andrewvy/shadowlang/commits/<head sha>/check-runs`), squash-merge it with its
   Conventional Commits title (`gh api -X PUT repos/andrewvy/shadowlang/pulls/<n>/merge -f

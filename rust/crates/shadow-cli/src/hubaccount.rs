@@ -15,6 +15,7 @@ use crate::{Args, starter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shadow_deploy::look::Look;
+use shadow_libs::manage::PUBLIC_REGISTRY;
 pub use shadow_store::http::host_of;
 use shadow_store::http::no_answer;
 use shadow_tools::folder;
@@ -130,8 +131,7 @@ pub fn hub_token_for(url: &str, kind: &str) -> Option<String> {
 }
 
 pub fn hub_session() -> R<HubSession> {
-    read_hub_session()
-        .ok_or_else(|| err_help("auth", "not signed in to a Hub", "S0801", &["sign this terminal in with your passkey: `shadow hub login <address>`"]))
+    read_hub_session().ok_or_else(|| err_help("auth", "not signed in to a Hub", "S0801", &["sign this terminal in with your passkey: `shadow hub login`"]))
 }
 
 pub fn client() -> R<reqwest::Client> {
@@ -309,13 +309,12 @@ pub fn hub_url(named: &str) -> R<String> {
     Ok(url)
 }
 
-/// `shadow hub login [address]`: sign this terminal in.
+/// `shadow hub login [address]`: sign this terminal in, to the Hub it knows or else to the one that
+/// has the public libraries.
 pub async fn hub_login(url_arg: Option<&str>, no_browser: bool, force: bool) -> R<u8> {
     let prev = read_hub_session();
-    let Some(typed) = url_arg.map(str::to_string).or_else(|| env_var("SHADOW_HUB_URL")).or_else(|| prev.as_ref().map(|p| p.url.clone())) else {
-        return Err(err_help("usage", "which Hub?", "S0801", &["its address is the one you open in a browser: `shadow hub login <address>`"]));
-    };
-    let url = hub_url(&typed)?;
+    let known = url_arg.map(str::to_string).or_else(|| env_var("SHADOW_HUB_URL")).or_else(|| prev.as_ref().map(|p| p.url.clone()));
+    let url = hub_url(known.as_deref().unwrap_or(PUBLIC_REGISTRY))?;
     let host = host_of(&url);
 
     // Already signed in here: say so, and only start over if asked.
@@ -545,7 +544,7 @@ pub fn project_of(s: &HubSession, named: Option<&str>) -> R<String> {
 /// `shadow hub`: who you are, what this folder uses, and your projects.
 async fn status(json: bool) -> R<u8> {
     let Some(s) = read_hub_session() else {
-        crate::out(json, "Not signed in to a Hub.\n\n  shadow hub login <address>   sign this terminal in with your passkey", json!({ "signedIn": false }));
+        crate::out(json, "Not signed in to a Hub.\n\n  shadow hub login   sign this terminal in with your passkey", json!({ "signedIn": false }));
         return Ok(0);
     };
     let me = hub_api("GET", "/v1/hub/me", None).await?;

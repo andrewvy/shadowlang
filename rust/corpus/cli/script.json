@@ -322,7 +322,7 @@
   {
     "code": 1,
     "stdout": "",
-    "stderr": "error: a Hub holds a change back until a person approves it, and this project is only on this computer\nhelp: `shadow hub login <address>`, then `shadow hub project create`, puts it on a Hub\nhelp: `shadow hub serve` runs a store of your own that checks approvals; `shadow trust init` there says who can approve\n"
+    "stderr": "error: a Hub holds a change back until a person approves it, and this project is only on this computer\nhelp: `shadow hub login`, then `shadow hub project create`, puts it on the Hub\nhelp: `shadow guide local hub` says how to run one yourself\n"
   },
   {
     "code": 0,

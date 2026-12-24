@@ -366,7 +366,7 @@ mod tests {
         assert!(hello["blocks"].as_array().unwrap().iter().filter(|b| b["k"] == "h").all(|b| b["level"] == 2 && b["id"].is_string()));
 
         // A chapter that only holds sections leads to the first, and counts lead to a chapter.
-        assert_eq!(all.page("19-cheat-sheet", &known).unwrap()["id"], "syntax");
+        assert_eq!(all.page("20-cheat-sheet", &known).unwrap()["id"], "syntax");
         assert_eq!(all.counted("(Section 9 and more)").map(|x| (x.0, x.1)), Some(("(", "Section 9")));
         assert!(all.counted("a section of 9").is_none() && all.counted("section 99").is_none());
         assert!(all.page("nope", &known).is_none());
@@ -387,8 +387,8 @@ mod tests {
             let (title, says) = (hit["title"].as_str().unwrap(), hit["summary"].as_str().unwrap());
             assert!(!says.starts_with(title) && !says.contains("**"), "{hit}");
         }
-        let hits = pages().hits("setup page");
-        assert!(hits.as_array().unwrap().iter().any(|h| h["summary"].as_str().unwrap().contains(" setup page")), "{hits}");
+        let hits = pages().hits("first approver");
+        assert!(hits.as_array().unwrap().iter().any(|h| h["summary"].as_str().unwrap().contains(" first approver")), "{hits}");
         assert!(pages().hits("zebra crossing").as_array().unwrap().is_empty());
     }
 }

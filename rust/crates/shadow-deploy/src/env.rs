@@ -853,7 +853,7 @@ impl Environments {
     async fn require_guard(&self, env: &str) -> Result<()> {
         if !self.store().describe().await.map_err(store_err)?.guarded {
             let mut e = err("policy", format!("changes to {env} need approvals, and only a Hub holds them back until they have them"));
-            e.help.push(Help::msg("`shadow hub serve` runs one for this store, and SHADOW_STORE takes its address"));
+            e.help.push(Help::msg("`shadow hub login`, then `shadow hub project create`, puts the project on the Hub"));
             return Err(e);
         }
         Ok(())
