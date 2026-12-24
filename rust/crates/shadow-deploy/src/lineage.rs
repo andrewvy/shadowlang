@@ -14,7 +14,7 @@ use crate::requests::title_of;
 use crate::{Result, err};
 use futures::StreamExt;
 use futures::future::join_all;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shadow_codebase::{BranchPtr, Codebase, NameHistory, PatchObj};
 use shadow_core::version::is_name;
@@ -47,6 +47,8 @@ pub struct Stand {
     /// The branch that has it: the line's own once it has nothing the line lacks. None when no
     /// branch within reach has it.
     pub branch: Option<String>,
+    /// That branch was deleted.
+    pub gone: bool,
     /// The place on the line of the newest change up to which it has everything. None, and so
     /// are the two below, when it parted from the line further back than what was read.
     pub at: Option<usize>,
@@ -144,6 +146,7 @@ impl Line {
         let at = since.iter().rposition(|s| is_new(s, &has)).map_or(0, |i| i + 1);
         Stand {
             branch: Some(if ahead.is_empty() { self.branch.clone() } else { branch.into() }),
+            gone: false,
             at: Some(at),
             lacks: Some(since[..at].iter().filter(|s| is_new(s, &has)).cloned().collect()),
             ahead: Some(ahead),
@@ -190,12 +193,13 @@ async fn own(cb: &Codebase, past: &mut History, line: &Line, head: Option<&Strin
 }
 
 /// Where each of these versions stands beside `line`. One that several other branches have
-/// belongs to the one that has moved on from it the least.
+/// belongs to the one that has moved on from it the least, and to one that was deleted if no other
+/// has it.
 pub async fn stands(cb: &Codebase, past: &mut History, line: &mut Line, versions: &[String]) -> Result<HashMap<String, Stand>> {
     let mut out: HashMap<String, Stand> = HashMap::new();
     for ns in versions {
         let on = match line.find(cb, past, ns).await {
-            Some(i) => Stand { branch: Some(line.branch.clone()), at: Some(i), lacks: Some(line.steps[..i].to_vec()), ahead: Some(vec![]) },
+            Some(i) => Stand { branch: Some(line.branch.clone()), gone: false, at: Some(i), lacks: Some(line.steps[..i].to_vec()), ahead: Some(vec![]) },
             None => Stand::default(),
         };
         out.insert(ns.clone(), on);
@@ -204,23 +208,32 @@ pub async fn stands(cb: &Codebase, past: &mut History, line: &mut Line, versions
     if lost.is_empty() {
         return Ok(out);
     }
-    // The branches that are at one of them now, before the ones that may have been.
-    let all = past.branches(cb).await?;
-    let mut others: Vec<&Branch> = all.iter().filter(|(b, _)| *b != line.branch).collect();
-    others.sort_by_key(|(_, ptr)| !lost.contains(&&ptr.ns));
     let mut left = MAX_OTHERS;
     let mut since: HashMap<&String, usize> = HashMap::new();
-    for (b, ptr) in others {
-        if lost.iter().all(|v| since.get(v) == Some(&0)) {
+    for gone in [false, true] {
+        // One that was deleted has a version only if none of those that are there does.
+        let lost: Vec<&String> = lost.iter().filter(|v| !since.contains_key(**v)).copied().collect();
+        if lost.is_empty() {
             break;
         }
-        let (steps, fork) = own(cb, past, line, ptr.head.as_ref(), &mut left).await;
-        for v in &lost {
-            if let Some(i) = steps.iter().position(|(_, p)| p.result == **v)
-                && since.get(v).is_none_or(|n| i < *n)
-            {
-                since.insert(v, i);
-                out.insert(v.to_string(), line.stand(b, &steps[i..], fork));
+        // The branches that are at one of them now, before the ones that may have been.
+        let all = if gone { past.gone(cb).await? } else { past.branches(cb).await? };
+        let mut others: Vec<&Branch> = all.iter().filter(|(b, _)| gone || *b != line.branch).collect();
+        others.sort_by_key(|(_, ptr)| !lost.contains(&&ptr.ns));
+        for (b, ptr) in others {
+            if lost.iter().all(|v| since.get(v) == Some(&0)) {
+                break;
+            }
+            let (steps, fork) = own(cb, past, line, ptr.head.as_ref(), &mut left).await;
+            for v in &lost {
+                if let Some(i) = steps.iter().position(|(_, p)| p.result == **v)
+                    && since.get(v).is_none_or(|n| i < *n)
+                {
+                    since.insert(v, i);
+                    let stand = line.stand(b, &steps[i..], fork);
+                    // What the line has as well is on the line, wherever it was made.
+                    out.insert(v.to_string(), Stand { gone: gone && stand.branch.as_ref() != Some(&line.branch), ..stand });
+                }
             }
         }
     }
@@ -245,10 +258,54 @@ pub struct Beside {
     pub ns: String,
     pub newest: Option<Arc<PatchObj>>,
     pub stand: Stand,
+    pub left: Left,
+}
+
+/// What a branch has and another lacks.
+#[derive(Debug, Clone, Default)]
+pub struct Left {
+    /// The changes, newest first.
+    pub changes: Vec<Said>,
+    /// When it has no such change: the names and pages whose docs would be others.
+    pub docs: Vec<String>,
+    /// Nobody has done anything on it yet.
+    pub is_new: bool,
+}
+
+impl Left {
+    /// Whether it has done what it was for: all that was done on it is on the other as well.
+    pub fn is_merged(&self) -> bool {
+        self.changes.is_empty() && self.docs.is_empty() && !self.is_new
+    }
+}
+
+/// What a branch that stands so has and the branch `into` lacks.
+pub async fn left(cb: &mut Codebase, into: &str, (name, ptr): &Branch, stand: &Stand) -> Result<Left> {
+    let changes = ahead(cb, into, ptr, stand).await?;
+    if !changes.is_empty() {
+        return Ok(Left { changes, ..Left::default() });
+    }
+    let docs = cb.docs_alone(name, into).await?;
+    let is_new = docs.is_empty() && ptr.seq == 0 && cb.docs_ptr(name).await?.is_none_or(|(docs, _)| docs.seq == 0);
+    Ok(Left { changes, docs, is_new })
+}
+
+async fn ahead(cb: &mut Codebase, into: &str, ptr: &BranchPtr, stand: &Stand) -> Result<Vec<Said>> {
+    if let Some(ahead) = &stand.ahead {
+        return Ok(ahead.iter().map(|(_, p)| Said::of(p)).collect());
+    }
+    // The two parted further back than their patches were read.
+    let new = if cb.get_branch(into).await?.is_some() {
+        let heads = cb.branch_heads(ptr).await?;
+        cb.incoming(into, &heads).await?
+    } else {
+        cb.landing(None, ptr).await?
+    };
+    Ok(new.into_iter().rev().map(|c| Said { author: c.author, intent: c.intent, time: c.time }).collect())
 }
 
 /// The branches other than the line's own, the one that changed last first: `most` of them.
-pub async fn beside(cb: &Codebase, past: &mut History, line: &mut Line, most: usize) -> Result<Vec<Beside>> {
+pub async fn beside(cb: &mut Codebase, past: &mut History, line: &mut Line, most: usize) -> Result<Vec<Beside>> {
     let mut others = past.branches(cb).await?.to_vec();
     others.retain(|(b, _)| *b != line.branch);
     past.read(cb, &others.iter().filter_map(|(_, ptr)| ptr.head.clone()).collect::<Vec<_>>()).await;
@@ -264,8 +321,12 @@ pub async fn beside(cb: &Codebase, past: &mut History, line: &mut Line, most: us
     heads.truncate(most);
     let (newest, some): (Vec<_>, Vec<Branch>) = heads.into_iter().unzip();
     let stands = branches_stand(cb, past, line, &some).await;
-    let all = some.into_iter().zip(newest).zip(stands);
-    Ok(all.map(|(((name, ptr), newest), stand)| Beside { name, ns: ptr.ns, newest, stand }).collect())
+    let mut out = vec![];
+    for ((b, newest), stand) in some.into_iter().zip(newest).zip(stands) {
+        let left = left(cb, &line.branch, &b, &stand).await?;
+        out.push(Beside { name: b.0, ns: b.1.ns, newest, stand, left });
+    }
+    Ok(out)
 }
 
 /// What going from one version to another does, by the changes that only one of the two has, newest
@@ -345,7 +406,7 @@ fn names_a_version(said: &str) -> bool {
 }
 
 /// What a change says: who made it, what for and when.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Said {
     pub author: String,
     pub intent: String,
@@ -353,7 +414,7 @@ pub struct Said {
 }
 
 impl Said {
-    fn of(p: &PatchObj) -> Said {
+    pub(crate) fn of(p: &PatchObj) -> Said {
         Said { author: p.author.clone(), intent: p.intent.clone(), time: p.time.clone() }
     }
 
@@ -396,6 +457,8 @@ pub struct Place {
     pub ns: Option<String>,
     /// The branch that has it, as in [`Stand`].
     pub branch: Option<String>,
+    /// That branch was deleted.
+    pub gone: bool,
     /// The id of the line's newest change up to which it has everything.
     pub at: Option<String>,
     /// How many changes it has that the line lacks.
@@ -404,6 +467,10 @@ pub struct Place {
     pub behind: Option<usize>,
     /// The newest change it has.
     pub newest: Option<Said>,
+    /// It is a branch that has done what it was for: [`Left::is_merged`].
+    pub merged: bool,
+    /// It is a branch whose docs alone the line's lacks.
+    pub docs: bool,
 }
 
 impl Place {
@@ -411,10 +478,12 @@ impl Place {
         Place {
             ns: Some(ns.into()),
             branch: s.branch.clone(),
+            gone: s.gone,
             at: s.at.and_then(|i| line.steps.get(i)).map(|(id, _)| id.clone()),
             ahead: s.ahead.as_ref().map(Vec::len),
             behind: s.behind(),
             newest: newest.map(Said::of),
+            ..Place::default()
         }
     }
 
@@ -425,17 +494,21 @@ impl Place {
         Place {
             ns: text("ns"),
             branch: text("branch"),
+            gone: v["gone"] == true,
             at: text("at"),
             ahead: many("ahead"),
             behind: many("behind"),
             newest: newest.and_then(|c| Said::deserialize(c).ok()),
+            merged: v["merged"] == true,
+            docs: v["docs"] == true,
         }
     }
 
-    /// `up to date`, `3 behind` or `2 ahead, 1 behind`. None when that isn't known.
+    /// `up to date`, `3 behind`, `2 ahead, 1 behind` or `docs ahead`. None when that isn't known.
     pub fn stands(&self) -> Option<String> {
         let some = |n: usize, word: &str| (n > 0).then(|| format!("{n} {word}"));
-        let how: Vec<String> = some(self.ahead?, "ahead").into_iter().chain(some(self.behind?, "behind")).collect();
+        let docs = self.docs.then(|| "docs ahead".to_string());
+        let how: Vec<String> = some(self.ahead?, "ahead").or(docs).into_iter().chain(some(self.behind?, "behind")).collect();
         Some(if how.is_empty() { "up to date".into() } else { how.join(", ") })
     }
 
@@ -486,7 +559,7 @@ impl Environments {
     }
 
     /// Where every branch stands beside `branch`: that one first, then the one that changed last.
-    pub async fn branch_places(&self, branch: &str) -> Result<Vec<(String, Place)>> {
+    pub async fn branch_places(&mut self, branch: &str) -> Result<Vec<(String, Place)>> {
         let all = branches(&self.cb).await?;
         let this = all.iter().find(|(b, _)| b == branch).map(|(_, ptr)| ptr);
         let (newest, others) = if let Some(v) = self.line_of(branch, 1, "&branches=1").await {
@@ -494,14 +567,18 @@ impl Environments {
             (Place::told(&v, v["changes"].get(0)).newest, others.filter_map(|b| Some((b["name"].as_str()?.into(), Place::told(b, b.get("change"))))).collect())
         } else {
             let mut line = Line::new(branch, this.and_then(|ptr| ptr.head.clone()));
-            let others = beside(&self.cb, &mut History::default(), &mut line, usize::MAX).await?;
-            let others: Vec<(String, Place)> = others.into_iter().map(|b| (b.name.clone(), Place::new(&b.ns, &line, &b.stand, b.newest.as_deref()))).collect();
+            let others = beside(&mut self.cb, &mut History::default(), &mut line, usize::MAX).await?;
+            let place =
+                |b: &Beside| Place { merged: b.left.is_merged(), docs: !b.left.docs.is_empty(), ..Place::new(&b.ns, &line, &b.stand, b.newest.as_deref()) };
+            let others: Vec<(String, Place)> = others.iter().map(|b| (b.name.clone(), place(b))).collect();
             (line.steps.first().map(|(_, p)| Said::of(p)), others)
         };
         let mut out: Vec<(String, Place)> = vec![];
         if let Some(ptr) = this {
-            let place = Place { ns: Some(ptr.ns.clone()), branch: Some(branch.into()), at: ptr.head.clone(), ahead: Some(0), behind: Some(0), newest };
-            out.push((branch.into(), place));
+            let (this_name, at) = (branch.to_string(), ptr.head.clone());
+            let (ns, branch) = (Some(ptr.ns.clone()), Some(this_name.clone()));
+            let place = Place { ns, branch, at, ahead: Some(0), behind: Some(0), newest, ..Place::default() };
+            out.push((this_name, place));
         }
         out.extend(others);
         // A Hub leaves out the ones that haven't changed for long.

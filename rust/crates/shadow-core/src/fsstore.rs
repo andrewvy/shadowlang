@@ -290,6 +290,12 @@ fn unique_suffix() -> String {
     format!("{}.{:x}{:x}", std::process::id(), nanos, N.fetch_add(1, Ordering::Relaxed))
 }
 
+/// Whether a read failed because there is no such object: nothing at all, or a folder that other
+/// keys are in, or a key where its own folder would be.
+fn is_nothing(e: &io::Error, path: &Path) -> bool {
+    matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) || path.is_dir()
+}
+
 impl FsStore {
     pub fn open(root: impl Into<PathBuf>) -> io::Result<Self> {
         let root = root.into();
@@ -338,14 +344,17 @@ impl FsStore {
         // Else the stamp comes from the handle the body is read through, so the two always agree.
         let mut f = match fs::File::open(&path) {
             Ok(f) => f,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
+            Err(e) if is_nothing(&e, &path) => {
                 self.forget(key);
                 return Ok(None);
             }
             Err(e) => return Err(e),
         };
         let mut body = String::new();
-        f.read_to_string(&mut body)?;
+        match f.read_to_string(&mut body) {
+            Err(e) if is_nothing(&e, &path) => return Ok(None),
+            read => read?,
+        };
         let object = StoredObject { etag: etag_of(&body), body };
         #[cfg(windows)]
         let stamp = before.unwrap_or_else(|| Stamp::of(&f));
@@ -468,6 +477,8 @@ impl FsStore {
                     }
                     std::thread::sleep(Duration::from_millis(2));
                 }
+                // The folder was empty, and went with what was deleted there.
+                Err(e) if e.kind() == ErrorKind::NotFound && Instant::now() < deadline => fs::create_dir_all(f.parent().unwrap_or(&self.root))?,
                 Err(e) => return Err(e),
             }
         }
@@ -482,6 +493,8 @@ impl FsStore {
             loop {
                 match fs::rename(&tmp, &f) {
                     Ok(()) => break,
+                    // An empty folder is in its place: what was in there is gone.
+                    Err(_) if fs::remove_dir(&f).is_ok() => {}
                     Err(e) if tries < 50 && matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::ResourceBusy) => {
                         tries += 1;
                         std::thread::sleep(Duration::from_millis(5));
@@ -574,8 +587,16 @@ impl FsStore {
 
     pub fn delete(&self, key: &str) -> io::Result<bool> {
         self.forget(key);
-        match fs::remove_file(self.file(key)?) {
-            Ok(()) => Ok(true),
+        let f = self.file(key)?;
+        match fs::remove_file(&f) {
+            Ok(()) => {
+                // Without branch `agent/x`, there can be one called `agent`.
+                if key.starts_with("refs/") {
+                    let folders = f.ancestors().skip(1).take_while(|dir| *dir != self.root);
+                    let _ = folders.map(fs::remove_dir).take_while(io::Result::is_ok).count();
+                }
+                Ok(true)
+            }
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
         }
@@ -606,6 +627,28 @@ mod tests {
         assert_eq!(s.list("refs/").unwrap(), vec!["refs/ns/main".to_string()]);
         assert!(s.list("nothing/here/").unwrap().is_empty());
         assert_eq!(s.list("d").unwrap().len(), 4);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_name_is_free_again_once_all_that_was_below_it_is_gone() {
+        let dir = std::env::temp_dir().join(format!("shadow-fsstore-{}", unique_suffix()));
+        let s = FsStore::open(&dir).unwrap();
+        s.put_if_match("refs/ns/main", "m", None).unwrap().unwrap();
+        s.put_if_match("refs/ns/agent/one/x", "x", None).unwrap().unwrap();
+        // Neither the folder of a key nor what would be below one is an object.
+        for key in ["refs/ns/agent", "refs/ns/agent/one", "refs/ns/main/x"] {
+            assert!(s.get(key).unwrap().is_none(), "{key}");
+            assert!(s.put_if_match(key, "no", None).is_err(), "{key}");
+        }
+        assert_eq!(s.list("refs/").unwrap(), ["refs/ns/agent/one/x", "refs/ns/main"]);
+        assert!(s.delete("refs/ns/agent/one/x").unwrap() && !s.delete("refs/ns/agent/one/x").unwrap());
+        s.put_if_match("refs/ns/agent", "a", None).unwrap().unwrap();
+        assert_eq!(s.get("refs/ns/agent").unwrap().unwrap().body, "a");
+        assert_eq!(s.list("refs/").unwrap(), ["refs/ns/agent", "refs/ns/main"]);
+        // So is one with nothing but empty folders below.
+        fs::create_dir_all(dir.join("refs/ns/idea")).unwrap();
+        s.put_if_match("refs/ns/idea", "i", None).unwrap().unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 

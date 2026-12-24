@@ -162,8 +162,9 @@ impl Wrote {
 }
 
 /// The patches that lead from one version to a later one, oldest first, each with its hash:
-/// found on the first branch that holds both (`main` before the others). None when no branch
-/// within reach does. From nothing, they are every patch before it that is within reach.
+/// found on the first branch that holds both (`main` before the others, and those before the ones
+/// that were deleted). None when no branch within reach does. From nothing, they are every patch
+/// before it that is within reach.
 pub async fn between(cb: &Codebase, from: Option<&str>, to: &str) -> Option<Vec<Step>> {
     History::default().between(cb, from, to).await
 }
@@ -173,8 +174,20 @@ pub async fn between(cb: &Codebase, from: Option<&str>, to: &str) -> Option<Vec<
 pub struct History {
     main: Option<Vec<String>>,
     branches: Option<Arc<Vec<Branch>>>,
+    gone: Option<Arc<Vec<Branch>>>,
     read: HashMap<String, Arc<PatchObj>>,
 }
+
+/// Branches to look for a version on, in this order. One that was deleted is looked at last: what
+/// it had is still served where nobody has promoted anything since.
+#[derive(Clone, Copy)]
+enum On {
+    Main,
+    Others,
+    Gone,
+}
+
+const EVERYWHERE: [On; 3] = [On::Main, On::Others, On::Gone];
 
 impl History {
     /// Every branch, by name.
@@ -185,17 +198,28 @@ impl History {
         Ok(self.branches.clone().unwrap_or_default())
     }
 
-    /// The newest patch of `main`, or of each of the others.
-    async fn heads(&mut self, cb: &Codebase, others: bool) -> Vec<String> {
-        if others {
-            let all = self.branches(cb).await.unwrap_or_default();
-            return all.iter().filter(|(b, _)| b != "main").filter_map(|(_, ptr)| ptr.head.clone()).collect();
+    /// Every branch that was deleted, the last one first.
+    pub async fn gone(&mut self, cb: &Codebase) -> Result<Arc<Vec<Branch>>> {
+        if self.gone.is_none() {
+            self.gone = Some(Arc::new(cb.all_gone().await?.into_iter().map(|g| (g.branch, g.ptr)).collect()));
         }
-        if self.main.is_none() {
-            let main = cb.get_branch("main").await.ok().flatten();
-            self.main = Some(main.and_then(|(ptr, _)| ptr.head).into_iter().collect());
-        }
-        self.main.clone().unwrap_or_default()
+        Ok(self.gone.clone().unwrap_or_default())
+    }
+
+    /// The newest patch of each of these branches.
+    async fn heads(&mut self, cb: &Codebase, on: On) -> Vec<String> {
+        let all = match on {
+            On::Main => {
+                if self.main.is_none() {
+                    let main = cb.get_branch("main").await.ok().flatten();
+                    self.main = Some(main.and_then(|(ptr, _)| ptr.head).into_iter().collect());
+                }
+                return self.main.clone().unwrap_or_default();
+            }
+            On::Others => self.branches(cb).await,
+            On::Gone => self.gone(cb).await,
+        };
+        all.unwrap_or_default().iter().filter(|(b, _)| b != "main").filter_map(|(_, ptr)| ptr.head.clone()).collect()
     }
 
     pub async fn patch(&mut self, cb: &Codebase, h: &str) -> Option<Arc<PatchObj>> {
@@ -223,12 +247,12 @@ impl History {
         let mut wanted: HashSet<String> = versions.into_iter().collect();
         let mut made = HashMap::new();
         let mut seen: HashSet<String> = HashSet::new();
-        for others in [false, true] {
+        for on in EVERYWHERE {
             if wanted.is_empty() {
                 break;
             }
             let mut left = MAX_PATCHES;
-            for head in self.heads(cb, others).await {
+            for head in self.heads(cb, on).await {
                 let mut at = Some(head);
                 while let Some(h) = at.take_if(|_| left > 0 && !wanted.is_empty()) {
                     // What comes before a patch that another branch has too was looked at there.
@@ -253,9 +277,9 @@ impl History {
             return Some(vec![]);
         }
         let mut seen: HashSet<String> = HashSet::new();
-        for others in [false, true] {
+        for on in EVERYWHERE {
             let mut left = MAX_PATCHES;
-            for head in self.heads(cb, others).await {
+            for head in self.heads(cb, on).await {
                 let mut at = Some(head);
                 let mut found: Vec<Step> = vec![];
                 while let Some(h) = at.take_if(|_| left > 0) {

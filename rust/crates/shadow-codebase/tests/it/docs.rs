@@ -217,10 +217,12 @@ async fn a_branch_whose_docs_alone_differ_merges() {
     cb.fork("main", "docs").await.unwrap();
     on(&mut cb, "docs", "///\nfn twice(n: Int): Int { n * 2 }\n\n/// Halves.\npub fn half(n: Int): Int { n / 2 }").await;
     let before = cb.get_branch("main").await.unwrap().unwrap().0;
+    assert_eq!(cb.docs_alone("docs", "main").await.unwrap(), ["half", "twice", "pub half"]);
     let r = merge(&mut cb, "docs", "main").await;
     assert!(!r.noop && r.patch.is_none(), "{r:?}");
     assert_eq!(r.docs, ["half", "twice", "pub half"]);
     assert_eq!(cb.get_branch("main").await.unwrap().unwrap().0, before);
+    assert_eq!(cb.docs_alone("docs", "main").await.unwrap(), [""; 0]);
     assert_eq!(doc_text(&mut cb, "main", "twice").await, None);
     assert_eq!(doc_text(&mut cb, "main", "half").await.as_deref(), Some("Halves."));
     assert_eq!(public(&mut cb, "main").await, ["half"]);

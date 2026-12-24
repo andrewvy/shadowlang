@@ -7,15 +7,19 @@ mod shelf;
 pub use shelf::{Files, go_along, recover};
 
 use crate::clone::{check_path, has_no_code, in_the_way, left_out, stayed};
+use crate::flags::quoted;
 use crate::saving::{Source, assets_in, from_here, named_by, not_here, notes, project, pull_json, sources, told, write_all};
 use crate::workspace::{Error, R, Workspace, err, err_help, work_on};
 use crate::{Args, out, term};
 use serde_json::{Value, json};
+use shadow_codebase::Gone;
+use shadow_core::error::Help;
 use shadow_deploy::look::Look;
 use shadow_deploy::trust::branch_name_ok;
 use shadow_tools::saved::{self, Bring, File, Notes, Pull, Pulling};
 use shadow_tools::workbench::is_workbench;
 use shelf::Shelf;
+use std::collections::HashMap;
 use std::fs::read;
 
 /// What files have that their branch doesn't, by name. None: one can't be read, so nobody knows.
@@ -188,9 +192,21 @@ pub fn check_name(name: &str) -> R<()> {
     Err(err_help("usage", format!("a branch can't be called `{name}`"), "S0802", &[&help]))
 }
 
+/// A command names a branch that was deleted.
+pub fn brings_back(ws: &Workspace, gone: &Gone) -> Help {
+    let look = term::look(ws);
+    Help::msg(format!("{} deleted it {}: `shadow branch restore {}` brings it back", look.who(&gone.by), look.ago(&gone.at), quoted(&gone.branch)))
+}
+
 /// Nothing can be done with the branch that a folder is on, as there is none.
-pub fn is_gone(branch: &str) -> Error {
-    err_help("missing", format!("this folder is on `{branch}`, and there is no such branch"), "S0504", &["`shadow switch main` goes to main"])
+pub async fn is_gone(ws: &Workspace, branch: &str) -> Error {
+    let main = "`shadow switch main` goes to main";
+    let Ok(Some(gone)) = ws.envs.cb.gone(branch).await else {
+        return err_help("missing", format!("this folder is on `{branch}`, and there is no such branch"), "S0504", &[main]);
+    };
+    let look = term::look(ws);
+    let text = format!("this folder is on `{branch}`, which {} deleted {}", look.who(&gone.by), look.ago(&gone.at));
+    err_help("missing", text, "S0504", &[main, &format!("`shadow branch restore {}` brings it back", quoted(branch))])
 }
 
 /// The command that comes next in a folder once a branch has the changes of another. `from` is
@@ -208,6 +224,22 @@ pub async fn not_saved_here(ws: &mut Workspace) -> R<Option<(String, &'static st
     let (notes, branch) = (notes(ws), ws.branch().to_string());
     let unsaved = Its::here(ws, &notes, &branch)?.unsaved(ws, &notes, &branch).await?;
     Ok(not_saved(ws, &term::look(ws), &unsaved))
+}
+
+/// What the files say that were put away for these branches, or for any, and that these don't have:
+/// by the branch, as [`not_saved_here`] has it.
+pub async fn not_saved_on(ws: &mut Workspace, these: Option<&[String]>) -> R<HashMap<String, (String, &'static str)>> {
+    let mut out = HashMap::new();
+    if !ws.root.join("files").is_dir() {
+        return Ok(out);
+    }
+    let (shelf, look) = (Shelf::open(ws)?, term::look(ws));
+    for branch in shelf.branches().into_iter().filter(|b| these.is_none_or(|these| these.contains(b))) {
+        let (Some(files), notes) = (shelf.files(&branch)?, shelf.notes(&branch)) else { continue };
+        let unsaved = Its::new(ws, files, &notes.files(&branch))?.unsaved(ws, &notes, &branch).await?;
+        out.extend(not_saved(ws, &look, &unsaved).map(|said| (branch, said)));
+    }
+    Ok(out)
 }
 
 /// The names of what nobody saved, and whether it `isn't` or they `aren't`. None: it is all saved.
@@ -247,22 +279,23 @@ pub async fn command(ws: &mut Workspace, a: &Args, json: bool, look: &Look) -> R
             Ok(0)
         }
         Some((ptr, _)) => s.go(ws, &ptr.ns).await,
-        None if ws.envs.cb.get_branch(&s.here).await?.is_none() => Err(is_gone(&s.here)),
+        None if ws.envs.cb.get_branch(&s.here).await?.is_none() => Err(is_gone(ws, &s.here).await),
         None => {
-            let branches = if new { vec![] } else { ws.envs.cb.branches().await? };
-            if let Some(like) = meant(to, &branches) {
+            let (branches, older) = tokio::try_join!(ws.envs.cb.branches(), ws.envs.cb.gone(to))?;
+            if let Some(like) = meant(to, &branches).filter(|_| !new) {
                 let there = format!("a branch with a similar name is there: `shadow switch {like}`");
                 let make = format!("to make a new one all the same: `shadow switch --new {to}`");
                 return Err(err_help("missing", format!("there is no branch `{to}`"), "S0504", &[&there, &make]));
             }
-            s.make(ws).await
+            s.make(ws, older).await
         }
     }
 }
 
 impl Switch<'_> {
-    /// Go to a new branch: the files stay, with what isn't saved yet.
-    async fn make(self, ws: &mut Workspace) -> R<u8> {
+    /// Go to a new branch: the files stay, with what isn't saved yet. `older`: one of its name that
+    /// was deleted.
+    async fn make(self, ws: &mut Workspace, older: Option<Gone>) -> R<u8> {
         let Switch { shelf, notes, here, to, json, look } = &self;
         let its = Its::here(ws, notes, here)?;
         let unsaved = its.unsaved(ws, notes, here).await?;
@@ -283,6 +316,10 @@ impl Switch<'_> {
         let mut lines = vec![look.done(&format!("Made {} from {here}, at {}", look.bold(to), look.version(&ptr.ns)))];
         lines.extend(not_saved(ws, look, &unsaved).map(|(names, are)| format!("  {names} {are} saved yet, and came along")));
         lines.extend(old);
+        lines.extend(older.map(|g| {
+            let (when, name) = (look.ago(&g.at), quoted(to));
+            look.dim(&format!("  Another {to} was deleted {when}: shadow branch restore {name} {name}-2 brings it back"))
+        }));
         lines.push(look.dim("  shadow request open offers what you save on it to main"));
         let v = json!({ "branch": to, "from": here, "made": true, "ns": ptr.ns, "unsaved": unsaved_json(ws, to, &unsaved) });
         out(*json, &lines.join("\n"), v);

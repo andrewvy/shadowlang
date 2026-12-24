@@ -6,6 +6,7 @@ mod term;
 mod admin;
 mod approve;
 mod background;
+mod branchcli;
 mod call;
 mod clone;
 mod dev;
@@ -171,7 +172,12 @@ Changes and branches
                                             leave, and is there when you come back. A branch that isn't there
                                             is made (--new: also when another has a name like it), and takes
                                             along what isn't saved
-  shadow branches [--on main]               what each branch has now, and how far that is ahead of main or behind it
+  shadow branches [--on main] [--all]       what each branch has now, and how far that is ahead of main or behind
+                                            it. The merged ones are only named, unless --all
+  shadow branch rm <branch>.. | rm --merged   delete these, or all that main has everything of. Only the name
+                                            goes: what an environment runs stays as it is
+  shadow branch restore [<branch>] [<name>]   bring back one that was deleted, under a new name if you give one;
+                                            alone, which ones there are
   shadow fork [<from>] <new>                make a branch and stay on yours; `--on <new>` works on it
   shadow merge <from> [into]                add the changes <from> has to the branch you are on, or to another; the
                                             changes of your own go to main. What both changed has two versions
@@ -414,6 +420,7 @@ impl Args {
 const SWITCHES: &[&str] = &[
     "json",
     "new",
+    "merged",
     "help",
     "wait",
     "no-wait",
@@ -542,6 +549,7 @@ const USAGE: &[(&str, &[&str], usize)] = &[
     ("run", &["<name>", "[args..]"], 1),
     ("call", &["<env>", "<function>", "[args..]"], 2),
     ("switch", &["[branch]"], 0),
+    ("branch", &["ls|rm|restore", "[branch].."], 0),
     ("fork", &["[from]", "<new>"], 1),
     ("merge", &["<from>", "[into]"], 1),
     ("pick", &["<change>"], 1),
@@ -752,10 +760,12 @@ async fn run_main(argv: &[String]) -> R<u8> {
                     let known = ws.envs.list().await.unwrap_or_default();
                     add_close_matches(&mut e, "environment", &known);
                 } else if e.text == format!("no branch named '{}'", ws.branch()) && ws.branch() != "main" {
-                    e = switch::is_gone(ws.branch());
-                } else if e.text.contains("no branch named") {
-                    let known = ws.envs.cb.branches().await.unwrap_or_default();
-                    add_close_matches(&mut e, "branch", &known);
+                    e = switch::is_gone(&ws, ws.branch()).await;
+                } else if let Some(name) = e.text.strip_prefix("no branch named '").and_then(|rest| rest.split('\'').next()).map(str::to_string) {
+                    match ws.envs.cb.gone(&name).await {
+                        Ok(Some(gone)) => e.help.push(switch::brings_back(&ws, &gone)),
+                        _ => add_close_matches(&mut e, "branch", &ws.envs.cb.branches().await.unwrap_or_default()),
+                    }
                 }
             }
             Err(e)
@@ -1263,7 +1273,8 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
         "log" => standing::log(ws, pos.get(1).unwrap_or(&branch), limit(a), json).await,
         "switch" if pos.len() > 1 => switch::command(ws, a, json, &look).await,
         "switch" if a.on("new") => Err(err_help("usage", "name the new branch", "S0801", &["`shadow switch --new feat/new-cart`"])),
-        "switch" | "branches" => standing::branches(ws, a.flag("on"), json).await,
+        "switch" | "branches" => standing::branches(ws, a, json).await,
+        "branch" => branchcli::command(ws, a, json).await,
         "fork" => {
             let (from, new) = if pos.len() > 2 { (p(1), p(2)) } else { (&*branch, p(1)) };
             switch::check_name(new)?;

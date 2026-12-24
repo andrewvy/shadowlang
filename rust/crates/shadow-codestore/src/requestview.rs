@@ -68,7 +68,7 @@ const CHECKS_BUDGET_MS: i64 = 10_000;
 const LEAST_BUDGET_MS: i64 = 1_000;
 /// Lines of code an outline carries at most, and names or comments read at once.
 const MAX_ROOM: usize = 5_000;
-const MAX_AT_ONCE: usize = 100;
+pub(crate) const MAX_AT_ONCE: usize = 100;
 /// Bytes an answer with an outline takes at most, with some left for what is added to it.
 const MAX_ANSWER: usize = 1_000_000;
 /// Longest body accepted.

@@ -95,12 +95,14 @@ pub fn no_answer(url: &str, e: &reqwest::Error) -> String {
     format!("can't reach {}: {why}", host_of(url))
 }
 
-/// What a Hub said when it refused an environment change: its error code, message and detail.
+/// What a Hub said when it refused something: its error code, message and detail, and what helps.
 #[derive(Debug, Clone)]
 pub struct HubError {
     pub code: String,
     pub message: String,
     pub detail: serde_json::Map<String, Value>,
+    /// As in a `ShadowError`'s JSON. An older Hub says none.
+    pub help: Value,
 }
 
 /// What a Hub answered.
@@ -355,6 +357,7 @@ impl HttpStore {
                     .map(str::to_string)
                     .unwrap_or_else(|| format!("{what}: HTTP {status} {}", begins(&t))),
                 detail: e.and_then(|e| e.get("detail")).and_then(Value::as_object).cloned().unwrap_or_default(),
+                help: e.and_then(|e| e.get("help")).cloned().unwrap_or_default(),
             }));
         }
         Ok(j.unwrap_or(Value::Null))
