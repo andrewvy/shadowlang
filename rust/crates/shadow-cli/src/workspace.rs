@@ -1,11 +1,13 @@
 //! Opening a local workspace: a store directory, a key directory and config.json.
 
+use crate::flags::quoted;
 use serde_json::{Map, Value, json};
 use shadow_codebase::Codebase;
 use shadow_core::error::{DiagParts, Help, ShadowError};
 use shadow_core::log::Log;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_deploy::keys::expand_home;
+use shadow_deploy::util::handle;
 use shadow_deploy::{Keyring, Sign, SshKeygenSigner};
 use shadow_store::bucket::{is_bucket_url, open_bucket};
 use shadow_store::cache::{CachedStore, cache_dir_for};
@@ -409,10 +411,10 @@ pub async fn human_signer(ws: &mut Workspace, principal: &str, key_file: Option<
     if trust.is_some_and(|t| t.dev) && ws.envs.keys.has(principal) {
         return Ok(Box::new(ws.envs.keys.load(principal)?));
     }
-    Err(err(
-        "auth",
-        format!(
-            "no security key for {principal} on this machine. Pass --key ~/.ssh/id_ed25519_sk, or record it once with: shadow key use {principal} ~/.ssh/id_ed25519_sk. To approve with a passkey instead, open the approval link."
-        ),
-    ))
+    let who = quoted(principal.strip_prefix("human:").unwrap_or(principal));
+    let help = [
+        format!("`--key ~/.ssh/id_ed25519_sk` names it, and `shadow key use {who} ~/.ssh/id_ed25519_sk` does for good"),
+        "a passkey approves on the page that the change is shown on".into(),
+    ];
+    Err(err_help("auth", format!("no security key of {} is known here", handle(principal)), "S0603", &[&help[0], &help[1]]))
 }

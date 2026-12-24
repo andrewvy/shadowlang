@@ -11,7 +11,7 @@
   },
   {
     "code": 0,
-    "stdout": "created prod: grants {Db, Log}, 2 routes\nnote: anyone who works on this project can change prod, agents too. To require a person's approval: shadow trust env prod --strict (needs a Hub)\n",
+    "stdout": "✓ Created prod\n\n  Approvals  None: anyone who works on this project can change prod, agents too\n             `shadow env set prod --approvals 1` asks for one, with a Hub\n  Grants     Db, Log\n  Routes     GET /hello/:name  api.hello\n             POST /users/:id   api.createUser\n\nNext: shadow promote prod\n",
     "stderr": ""
   },
   {
@@ -21,22 +21,22 @@
   },
   {
     "code": 0,
-    "stdout": "trust root sh1_738eb3df2d2d19adb64dcf3227c32e56  (DEVELOPMENT: software human keys, no presence check)\n  1 entry; threshold 1 person; touch required\n  keys:\n    human:morgan         human ssh-ed25519 (software)  SHA256:xhBRaa90ZuvhNhRVraZBC9AVpsnLxwGVq1wBAKCim1E\n  hub: none named (clients pin the key their store reports)\n  strict environments: none\n  branch main: 1 person approves an agent's changes\npinned in <work>/.shadow/config.json. Give this root to every machine that verifies: SHADOW_TRUST_ROOT=sh1_738eb3df2d2d19adb64dcf3227c32e56\n",
+    "stdout": "✓ morgan can approve changes now\n\n  Approvers  morgan  key in a file  SHA256:CDZLXpVSq43Qs…\n  Approvals  dev          None\n             prod         None\n             branch main  1 approval for an agent's changes\n             trust log    1 approval for every change\n  Trust log  1 change, the last one just now\n             root sh1_856fba2c00d3c6dfd5c172192ad4fcd0\n             Only to try it out: with a key in a file, nobody has to be there to approve\n\nGive each server the root, and it takes no other log than this one: SHADOW_TRUST_ROOT=sh1_856fba2c00d3c6dfd5c172192ad4fcd0\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "Require approvals for prod: trust entry 1 is in the log\n",
-    "stderr": "prod already serves soaring-cloud 7390cd. Signing this also approves that version as it is; every change after it needs approval.\n  prod may use Db and Log.\n"
+    "stdout": "✓ prod needs 1 approval for every change\n",
+    "stderr": "Signing this also approves prod as it is now:\n  It serves soaring-cloud 7390cd.\n  prod may use Db and Log.\n"
   },
   {
     "code": 0,
-    "stdout": "trust root sh1_738eb3df2d2d19adb64dcf3227c32e56  (DEVELOPMENT: software human keys, no presence check)\n  2 entries; threshold 1 person; touch required\n  keys:\n    human:morgan         human ssh-ed25519 (software)  SHA256:xhBRaa90ZuvhNhRVraZBC9AVpsnLxwGVq1wBAKCim1E\n  hub: none named (clients pin the key their store reports)\n  strict environments:\n    prod: approve always, 1 person, rollback by anyone\n",
+    "stdout": "  Approvers  you  key in a file  SHA256:CDZLXpVSq43Qs…\n  Approvals  dev          None\n             prod         1 approval for every change\n             branch main  None\n             trust log    1 approval for every change\n  Trust log  3 changes, the last one just now\n             root sh1_856fba2c00d3c6dfd5c172192ad4fcd0\n             Only to try it out: with a key in a file, nobody has to be there to approve\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "prod  soaring-cloud 7390cd  last changed by local\n  main, up to date: Add greet and 4 more\n  strict: approve always, 1 person, rollback by anyone\n  grants {Db, Log}\n  GET /hello/:name -> api.hello\n  POST /users/:id -> api.createUser\n",
+    "stdout": "prod  soaring-cloud 7390cd  main, up to date  Add greet and 4 more\n  last changed by local\n\n  Approvals  1 approval for every change\n  Grants     Db, Log\n  Routes     GET /hello/:name  api.hello\n             POST /users/:id   api.createUser\n",
     "stderr": ""
   },
   {
@@ -46,27 +46,27 @@
   },
   {
     "code": 3,
-    "stdout": "This change to prod needs an approval. Request req_8600fbd44720e2e7 waits for it.\n  grants widen: +Declassify\n\nA person approves it with their passkey:\n  http://localhost:39347/approve/prod/req_8600fbd44720e2e7#k=HbP0h4hBqT7kZjom7sG4BvTyNWUVnTZ9\nor with a security key:\n  shadow approve req_8600fbd44720e2e7\nOnce it is approved: shadow env finish prod req_8600fbd44720e2e7\n",
+    "stdout": "This change to prod needs an approval. Request req_d628b0c88273ad80 waits for it.\n  + may use Declassify\n\nA person approves it with their passkey:\n  http://localhost:36855/approve/prod/req_d628b0c88273ad80#k=dyzqIiMIkMRtmF6LeEf4G2FFLDDZLlF2\nor with a security key:\n  shadow approve req_d628b0c88273ad80\nOnce it is approved: shadow env finish prod req_d628b0c88273ad80\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "Let prod use Declassify  agent:bot  just now\n    needs 1 approval: shadow approve req_8600fbd44720e2e7\n\nRead one: shadow request show req_8600fbd44720e2e7\n",
+    "stdout": "Let prod use Declassify  agent:bot  just now\n    needs 1 approval: shadow approve req_d628b0c88273ad80\n\nRead one: shadow request show req_d628b0c88273ad80\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "CONFIGURE prod: #7390cde14a -> #7390cde14a   request req_8600fbd44720e2e7\nneeds 1 human approval\n\nWhat changes for the outside world\n  ! irreversible effects reachable: Declassify  (these cannot be undone by a rollback)\n  ! grants added: Declassify\n\nWhy it is needed: grants widen: +Declassify\n\nAsked for by agent:bot (key SHA256:hhU44C442GoEVqSl7ml2fLGt+uXgV1gpynQXXUVJmAU)\n\n✓ Approved: Let prod use Declassify\n\nNext: shadow env finish prod req_8600fbd44720e2e7\n",
+    "stdout": "CONFIGURE prod: #7390cde14a -> #7390cde14a   request req_d628b0c88273ad80\nneeds 1 human approval\n\nWhat changes for the outside world\n  ! irreversible effects reachable: Declassify  (these cannot be undone by a rollback)\n  ! grants added: Declassify\n\nWhy it is needed: grants widen: +Declassify\n\nAsked for by agent:bot (key SHA256:XHKZNLlTYIT+qeup1EXY7xYZysLiiMd0bx2YspsDzyk)\n\n✓ Approved: Let prod use Declassify\n\nNext: shadow env finish prod req_d628b0c88273ad80\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "Let prod use Declassify  agent:bot  just now\n    approved by you: shadow env finish prod req_8600fbd44720e2e7\n\nRead one: shadow request show req_8600fbd44720e2e7\n",
+    "stdout": "Let prod use Declassify  agent:bot  just now\n    approved by you: shadow env finish prod req_d628b0c88273ad80\n\nRead one: shadow request show req_d628b0c88273ad80\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "updated prod: grants {Db, Log, Declassify}\n",
+    "stdout": "✓ Changed prod\n  + may use Declassify\n",
     "stderr": ""
   },
   {
@@ -76,12 +76,12 @@
   },
   {
     "code": 3,
-    "stdout": "This change to prod needs an approval. Request req_d1a76054f14d4478 waits for it.\n  ~ POST /users/:id  now calls secret data public (\"send the welcome email\")\n  ! a rollback can't undo what it makes public\n\nA person approves it with their passkey:\n  http://localhost:39347/approve/prod/req_d1a76054f14d4478#k=N1wtaamy7bDJR7hpoyUCSx00_kByxYJ2\nor with a security key:\n  shadow approve req_d1a76054f14d4478\nOnce it is approved: shadow env finish prod req_d1a76054f14d4478\n",
+    "stdout": "This change to prod needs an approval. Request req_f95c499171b40a56 waits for it.\n  ~ POST /users/:id  now calls secret data public (\"send the welcome email\")\n  ! a rollback can't undo what it makes public\n\nA person approves it with their passkey:\n  http://localhost:36855/approve/prod/req_f95c499171b40a56#k=3kf4e4jOyfjBHh_tUC-4t4XVc2dDdxc2\nor with a security key:\n  shadow approve req_f95c499171b40a56\nOnce it is approved: shadow env finish prod req_f95c499171b40a56\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "PROMOTE prod: #7390cde14a -> #46d3de5156   request req_d1a76054f14d4478\nneeds 1 human approval\n\nWhat changes for the outside world\n  ! POST /users/:id gains {Declassify}  (now {Db, Declassify, Log})\n  ! irreversible effects reachable: Declassify  (these cannot be undone by a rollback)\n  ! POST /users/:id now calls secret data public (\"send the welcome email\")\n\nChecks (run just now, not taken from a cache)\n  tests: 2/2 pass\n\nCode: 0 added, 2 changed, 0 removed\n  ~ api.createUser\n  ~ createThenGet\n\nWhy it is needed: effects widen: POST /users/:id +{Declassify}; now calls secret data public (\"send the welcome email\"): POST /users/:id\n\nAsked for by agent:bot (key SHA256:hhU44C442GoEVqSl7ml2fLGt+uXgV1gpynQXXUVJmAU). Their own words follow; Shadowlang did not check them:\n  agent:bot: \"welcome email\"\n\n✓ Approved: Promote prod: welcome email\n\nNext: shadow env finish prod req_d1a76054f14d4478\n",
+    "stdout": "PROMOTE prod: #7390cde14a -> #46d3de5156   request req_f95c499171b40a56\nneeds 1 human approval\n\nWhat changes for the outside world\n  ! POST /users/:id gains {Declassify}  (now {Db, Declassify, Log})\n  ! irreversible effects reachable: Declassify  (these cannot be undone by a rollback)\n  ! POST /users/:id now calls secret data public (\"send the welcome email\")\n\nChecks (run just now, not taken from a cache)\n  tests: 2/2 pass\n\nCode: 0 added, 2 changed, 0 removed\n  ~ api.createUser\n  ~ createThenGet\n\nWhy it is needed: effects widen: POST /users/:id +{Declassify}; now calls secret data public (\"send the welcome email\"): POST /users/:id\n\nAsked for by agent:bot (key SHA256:XHKZNLlTYIT+qeup1EXY7xYZysLiiMd0bx2YspsDzyk). Their own words follow; Shadowlang did not check them:\n  agent:bot: \"welcome email\"\n\n✓ Approved: Promote prod: welcome email\n\nNext: shadow env finish prod req_f95c499171b40a56\n",
     "stderr": ""
   },
   {
@@ -91,7 +91,7 @@
   },
   {
     "code": 0,
-    "stdout": "prod  lively-orca 46d3de  last changed by agent:bot\n  main, up to date: welcome email\n  strict: approve always, 1 person, rollback by anyone\n  approved by morgan\n  grants {Db, Log, Declassify}\n  GET /hello/:name -> api.hello\n  POST /users/:id -> api.createUser\n  can go back to soaring-cloud 7390cd  (shadow rollback prod)\n",
+    "stdout": "prod  lively-orca 46d3de  main, up to date  welcome email\n  last changed by agent:bot, approved by you\n\n  Approvals  1 approval for every change\n  Grants     Db, Log, Declassify\n  Routes     GET /hello/:name  api.hello\n             POST /users/:id   api.createUser\n  Rollback   to soaring-cloud 7390cd  shadow rollback prod\n",
     "stderr": ""
   },
   {
@@ -101,12 +101,12 @@
   },
   {
     "code": 0,
-    "stdout": "prod  soaring-cloud 7390cd  last changed by agent:bot\n  main, 1 behind: Add greet and 4 more\n  strict: approve always, 1 person, rollback by anyone\n  approved by morgan\n  grants {Db, Log, Declassify}\n  GET /hello/:name -> api.hello\n  POST /users/:id -> api.createUser\n  was rolled back from lively-orca 46d3de  (shadow forward prod)\n",
+    "stdout": "prod  soaring-cloud 7390cd  main, 1 behind  Add greet and 4 more\n  last changed by agent:bot, approved by you\n\n  Approvals  1 approval for every change\n  Grants     Db, Log, Declassify\n  Routes     GET /hello/:name  api.hello\n             POST /users/:id   api.createUser\n  Forward    to lively-orca 46d3de  shadow forward prod\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "(nothing waiting)\n",
+    "stdout": "Nothing waits\n",
     "stderr": ""
   },
   {

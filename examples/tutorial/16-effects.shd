@@ -194,8 +194,8 @@ fn signUp(id: Text, name: Text): User / {Users, Mailer} {
 }
 
 // Real: a provider's API. Http.send performs Net<MailApi>, which can't be
-// undone, so only this function carries it, and promoting it to a strict
-// environment needs a person's approval. The key is sealed to the environment
+// undone, so only this function carries it, and promoting it takes a person's
+// approval where the environment asks for them. The key is sealed to the environment
 // (shadow secret set prod mailKey --for https://mail.example) and never read.
 origin MailApi = "https://mail.example"
 

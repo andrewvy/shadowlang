@@ -6,7 +6,7 @@ mod list;
 pub(crate) mod offered;
 mod which;
 
-pub(crate) use list::waiting;
+pub(crate) use list::{of_these, waiting};
 pub(crate) use which::{newest, to_approve, which};
 
 use crate::format::brought;

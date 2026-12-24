@@ -18,14 +18,19 @@ pub async fn waiting(ws: &mut Workspace, env: Option<&str>, json: bool) -> R<u8>
         return Err(err("missing", format!("no environment {env}")));
     }
     let all = ws.envs.waiting(env).await?;
+    out(json, &of_these(ws, &all).await?, to_v(&all));
+    Ok(0)
+}
+
+/// Each of these, for people.
+pub async fn of_these(ws: &mut Workspace, all: &[Waiting]) -> R<String> {
     let approvers = ws.envs.trust().await?.map(|t| t.human_principals()).unwrap_or_default();
-    let mut lines = rows(&reader(ws, None), &all, &approvers);
+    let mut lines = rows(&reader(ws, None), all, &approvers);
     match all.first() {
         None => lines.push("No open requests".into()),
         Some(first) => lines.push(more(ws, &first.id)),
     }
-    out(json, &lines.join("\n"), to_v(&all));
-    Ok(0)
+    Ok(lines.join("\n"))
 }
 
 /// `shadow request ls [--state open|merged|closed|all]`.

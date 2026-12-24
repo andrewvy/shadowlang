@@ -11,6 +11,9 @@ const SQUARES: [u8; shadow_core::version::COLORS] = [68, 172, 168, 71];
 /// How wide a line gets that names many things, where nobody says how wide a terminal is.
 const WIDE: usize = 100;
 
+/// Columns for the word that says what a part of a view is about.
+const LABEL: usize = 9;
+
 #[derive(Debug, Clone, Default)]
 pub struct Look {
     pub color: bool,
@@ -130,6 +133,18 @@ impl Look {
             from = to + 1; // A space is where a line ends.
         }
         lines
+    }
+
+    /// The parts of a view, each beside the word for what it is about: `  Grants     Db, Log`. A
+    /// part without lines is left out.
+    pub fn labelled(&self, parts: Vec<(&str, Vec<String>)>) -> Vec<String> {
+        let line = |label: &str, line: &str| format!("  {}  {line}", pad(&self.dim(label), LABEL));
+        parts.iter().flat_map(|(label, lines)| lines.iter().enumerate().map(move |(i, l)| line(if i == 0 { label } else { "" }, l))).collect()
+    }
+
+    /// How such a part looks: it has less of the terminal.
+    pub fn of_part(&self) -> Look {
+        Look { columns: self.columns.map(|c| c.saturating_sub(LABEL + 4)), ..self.clone() }
     }
 
     /// How long ago an ISO time was: `just now`, `5 min ago`, `3 h ago`, `2 d ago`, and after a
@@ -313,6 +328,14 @@ mod tests {
         assert_eq!(at(Some(30), false), ["    Note.text is \"some long", "      text\""]);
         assert_eq!(at(Some(30), true), ["    \x1b[2mNote.text is\x1b[22m \x1b[31m\"some long\x1b[39m", "      \x1b[31mtext\"\x1b[39m"]);
         assert_eq!(Look::default().flow(2, &[]), ["  "]);
+    }
+
+    #[test]
+    fn each_part_of_a_view_is_beside_its_word() {
+        let look = Look { columns: Some(40), ..Look::default() };
+        let parts = vec![("Grants", vec!["Db".to_string()]), ("Secrets", vec![]), ("Approvals", vec!["one".into(), "two".into()])];
+        assert_eq!(look.labelled(parts), ["  Grants     Db", "  Approvals  one", "             two"]);
+        assert_eq!((look.of_part().columns, Look::default().of_part().columns), (Some(27), None));
     }
 
     #[test]

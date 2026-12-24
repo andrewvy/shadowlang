@@ -144,6 +144,15 @@ fn render_matches_the_corpus() {
             }
             continue;
         }
+        // The trust log says which branches need approvals too (S0607), and a Hub asks for them there (S0608).
+        if e[0] == "S0607" || e[0] == "S0608" {
+            let got = got.unwrap_or_default();
+            let title = e[1].as_str().unwrap_or_default().split("\n\n").next().unwrap_or_default();
+            if !got.starts_with(title) || !got.contains("need approvals") && !got.contains("needs approvals") {
+                bad.push(format!("explain {}: got {got:?}", e[0]));
+            }
+            continue;
+        }
         // A promotion takes the grants it needs along (S0702).
         if e[0] == "S0702" {
             let got = got.unwrap_or_default();

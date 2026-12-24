@@ -7,8 +7,9 @@ mod files;
 mod store;
 mod words;
 
+use crate::secretcli::env_key_path;
 use crate::workspace::{DEV_ENV, R, Workspace, err, open_data_store};
-use crate::{Args, FIRST_PORT, env_key_path, open_db_url, port_flag, saving, switch, term, wait_for_stop};
+use crate::{Args, FIRST_PORT, open_db_url, port_flag, saving, switch, term, wait_for_stop};
 use draft::{Drafted, Drafter, store_err};
 use files::{Files, Written};
 use indexmap::IndexMap;

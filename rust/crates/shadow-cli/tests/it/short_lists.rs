@@ -35,7 +35,7 @@ fn many_definitions_and_routes_are_named_and_counted() {
     assert_eq!(ok(w, &["ls"]), ok(w, &["ls", "--long"]));
     let show = ok(w, &["env", "show", "dev"]);
     assert_eq!(show, ok(w, &["env", "show", "dev", "--routes"]));
-    assert!(show.contains("GET /page/19  from app.router: pages.page19"), "{show}");
+    assert!(show.contains("  Routes     from app.router\n             GET /page/0   pages.page0\n"), "{show}");
 
     save(w, 60);
     let ls = ok(w, &["ls"]);
@@ -52,12 +52,13 @@ fn many_definitions_and_routes_are_named_and_counted() {
     assert_eq!(serde_json::from_str::<Vec<serde_json::Value>>(&ok(w, &["ls", "--json"])).unwrap().len(), 62);
 
     let show = ok(w, &["env", "show", "dev"]);
-    assert!(show.contains("  60 routes from the router: `shadow env show dev --routes`") && !show.contains("GET /page"), "{show}");
-    assert!(show.contains("  can go back to ") && show.contains("  (shadow rollback dev)"), "{show}");
+    assert!(show.contains("  Routes     60 from app.router, `shadow env show dev --routes` lists them\n") && !show.contains("GET /page"), "{show}");
+    assert!(show.contains("\n  Rollback   to ") && show.ends_with("  shadow rollback dev\n"), "{show}");
     assert_eq!(ok(w, &["env", "show", "dev", "--routes"]).matches("GET /page/").count(), 60);
 
     // A route that the next promote drops is never only counted.
     ok(w, &["env", "set", "dev", "--no-router"]);
     let staged = ok(w, &["env", "show", "dev"]);
+    assert!(staged.contains("  Routes     from app.router, until the next promote\n"), "{staged}");
     assert_eq!(staged.matches("  GET /page/").count(), 60, "{staged}");
 }

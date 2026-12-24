@@ -59,7 +59,10 @@ fn a_configuration_says_what_it_changes() {
     let elsewhere = with(json!({"STRIPE_KEY": secret("h1", "https://files.stripe.com")}));
     assert_eq!(configures(&one, &elsewhere), "Change where prod may send the secret STRIPE_KEY");
     assert_eq!(configures(&was, &with(json!({}))), "Give prod a key for its secrets");
-    assert_eq!(configures(&was, &one), "Change prod's key and secrets");
+    // The first secret brings the key that it is sealed to, which is nothing to read about.
+    assert_eq!(configures(&was, &one), "Add the secret STRIPE_KEY to prod");
+    let other_key = config(&["Db"], json!({"secretsKey": "age2", "secrets": {}}));
+    assert_eq!(configures(&one, &other_key), "Change prod's key and secrets");
 
     let set = |settings: Value| config(&["Db"], json!({"settings": settings}));
     assert_eq!(configures(&was, &set(json!({"THEME": "dark"}))), "Set THEME to dark on prod");
@@ -87,12 +90,15 @@ fn a_promotion_is_called_what_it_brings() {
     // One to an older version is called what it takes back.
     assert_eq!(called(&[], &["merge request #12: Say hello"]), "Roll back \"Say hello\" on prod");
     assert_eq!(called(&["Fix the login"], &["Say hello"]), "Promote prod: Fix the login");
-    // With no change to name it by, its version does.
-    assert_eq!(called(&[], &[]), "Promote #ab12cd34ef to prod");
+    // With no change to name it by, its version does, and what else it brings where prod has that.
+    let older = EnvRecord { ns: Some(format!("sh2_{}", "9".repeat(64))), ..cur.clone() };
+    assert_eq!(title(&r, &older, &Moves::default()), "Promote frosty-comet ab12cd to prod");
+    let (r, cur) = change("promote", &c, &config(&["Db", "Clock"], json!({})));
+    assert_eq!(title(&r, &cur, &Moves::default()), "Let prod use Clock");
     let (r, cur) = change("rollback", &c, &c);
     let called = |back: &[&str]| title(&r, &cur, &Moves { takes_back: steps(back), ..Moves::default() });
     assert_eq!(called(&["Say hello", "Add a page", "Start"]), "Roll back \"Say hello\" and 2 more on prod");
-    assert_eq!(called(&[]), "Roll prod back to #ab12cd34ef");
+    assert_eq!(called(&[]), "Roll prod back to frosty-comet ab12cd");
 }
 
 #[test]

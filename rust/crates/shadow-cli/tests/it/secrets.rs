@@ -1,7 +1,7 @@
 //! Secrets sealed to an environment (design doc "Shadowlang: secrets and config", S2): a secret
 //! reaches only its own origin, rotates without a restart, never lands in the store in the
 //! clear, can't be read by the program without `declassify`, and a server without the
-//! environment's key refuses to serve. (Strict environments: shadow-codestore's tests/secrets.rs.)
+//! environment's key refuses to serve. (Where changes need approvals: shadow-codestore's tests/secrets.rs.)
 
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -183,29 +183,25 @@ fn sendLeak(_req: Request): Response / {{Net<other>, Secrets}} {{ sent(Http.send
     );
     shadow(work, &["promote", "prod"], None);
 
-    // No key yet: nothing to seal to.
-    let o = shadow_in(work, &["secret", "set", "prod", "apiKey", "--for", &format!("http://127.0.0.1:{good}")], Some("sk_live_1"));
-    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("shadow secret keygen prod"));
-    let kg = shadow(work, &["secret", "keygen", "prod"], None);
+    // The first secret makes the key that all of them are sealed to.
+    let set = shadow(work, &["secret", "set", "prod", "apiKey", "--for", &format!("http://127.0.0.1:{good}")], Some("sk_live_FIRST\n"));
     let key = work.join(".shadow").join("env-keys").join("prod.key");
-    assert!(kg.contains(key.to_str().unwrap()), "{kg}");
+    assert!(set.contains("  The key that opens its secrets is new, in .shadow/env-keys/prod.key.\n"), "{set}");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&key).unwrap().permissions().mode() & 0o777, 0o600);
     }
     // A secret must say where it may go.
-    assert!(!shadow_in(work, &["secret", "set", "prod", "apiKey"], Some("sk_live_1")).status.success());
-    assert!(!shadow_in(work, &["secret", "set", "prod", "apiKey", "--for", "https://api.example.com/v1"], Some("sk_live_1")).status.success());
-    shadow(work, &["secret", "set", "prod", "apiKey", "--for", &format!("http://127.0.0.1:{good}")], Some("sk_live_FIRST\n"));
-    shadow(work, &["secret", "set", "prod", "hookKey", "--for", "signing"], Some("whsec_HOOK"));
+    assert!(!shadow_in(work, &["secret", "set", "prod", "hookKey"], Some("sk_live_1")).status.success());
+    assert!(!shadow_in(work, &["secret", "set", "prod", "hookKey", "--for", "https://api.example.com/v1"], Some("sk_live_1")).status.success());
+    assert!(!shadow(work, &["secret", "set", "prod", "hookKey", "--for", "signing"], Some("whsec_HOOK")).contains(".key"));
     let ls = shadow(work, &["secret", "ls", "prod"], None);
     assert!(ls.contains("apiKey") && ls.contains("hookKey") && !ls.contains("sk_live") && !ls.contains("whsec"), "{ls}");
     let show = shadow(work, &["env", "show", "prod"], None);
     assert!(
-        show.contains("secret apiKey")
-            && show.contains(&format!("for http://127.0.0.1:{good}"))
-            && show.contains("secret hookKey")
+        show.contains(&format!("  Secrets    apiKey   for http://127.0.0.1:{good}  "))
+            && show.contains("             hookKey  only to sign with")
             && !show.contains("sk_live"),
         "{show}"
     );
@@ -322,7 +318,6 @@ fn sendLeak(_req: Request): Response / {{Net<other>, Secrets}} {{ sent(Http.send
     assert!(!o.status.success() && said.contains("Declassify"), "{said}");
     shadow(work, &["env", "set", "audit", "--grant", "Secrets,Declassify"], None);
     shadow(work, &["promote", "audit"], None);
-    shadow(work, &["secret", "keygen", "audit"], None);
     shadow(work, &["secret", "set", "audit", "apiKey", "--for", "https://api.example.com"], Some("sk_audit_1"));
     let (child, base, _log) = serve_env(work, "audit", Some(&work.join(".shadow/env-keys/audit.key")));
     let r = c.get(format!("{base}/reveal")).send().await.unwrap();
@@ -331,6 +326,46 @@ fn sendLeak(_req: Request): Response / {{Net<other>, Secrets}} {{ sent(Http.send
     let r = c.get(format!("{base}/derived")).send().await.unwrap();
     assert_eq!(r.text().await.unwrap(), hex::encode(hmac(b"v1sk_audit_1", b"day")));
     drop(child);
+}
+
+/// A value on the command line would stay in the shell's history.
+#[test]
+fn secrets_are_listed_by_name_and_their_values_never_typed_into_a_command() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path();
+    shadow(work, &["init"], None);
+    shadow(work, &["env", "create", "prod"], None);
+    assert_eq!(shadow(work, &["secret"], None), "No environment has secrets\n");
+    let refused = |args: &[&str], says: &str| {
+        let o = shadow_in(work, &[&["secret"], args].concat(), Some("sk_1"));
+        let said = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success() && said.contains(says), "{args:?}: {said}");
+    };
+    let typed = "a secret's value doesn't go on the command line, which your shell keeps in its history";
+    refused(&["set", "prod", "mailKey", "sk_1", "--for", "signing"], typed);
+    refused(&["set", "prod", "mailKey=sk_1", "--for", "signing"], typed);
+    refused(&["set", "prod", "mailKey"], "say where mailKey may go");
+    refused(&["set", "prod"], "say what the secret is called");
+    refused(&["set"], "say which environment");
+    assert!(!work.join(".shadow/env-keys").exists());
+
+    let mail = ["--for", "https://api.example.com", "--for", "signing"];
+    let set = |env: &str, name: &str, more: &[&str]| shadow(work, &[&["secret", "set", env, name], more].concat(), Some("sk_1"));
+    assert!(set("prod", "mailKey", &mail).starts_with("✓ prod has the secret mailKey, for https://api.example.com, and to sign with\n"));
+    assert_eq!(set("prod", "payKey", &mail[..2]), "✓ prod has the secret payKey, for https://api.example.com\n");
+    assert_eq!(set("prod", "payKey", &[]), "✓ prod has a new value for payKey, for https://api.example.com\n");
+    set("dev", "mailKey", &mail[2..]);
+    let list = "dev   mailKey  only to sign with                              you, just now
+prod  mailKey  for https://api.example.com, and to sign with  you, just now
+      payKey   for https://api.example.com                    you, just now
+";
+    assert_eq!(shadow(work, &["secret"], None), list);
+    refused(&["rm", "prod", "mailKy"], "a secret with a similar name exists: `mailKey`");
+    refused(&["keygen", "prod"], "prod has a key for its secrets already");
+    assert_eq!(shadow(work, &["secret", "rm", "prod", "mailKey"], None), "✓ prod no longer has the secret mailKey\n");
+    let again = shadow(work, &["secret", "keygen", "prod", "--force"], None);
+    assert!(again.ends_with("\n\nIts secrets have to be set again:\n  shadow secret set prod payKey --for https://api.example.com\n"), "{again}");
+    assert_eq!(shadow(work, &["secret", "ls", "prod"], None), "prod has no secrets\n");
 }
 
 /// Runs a command at a terminal of its own, types `typed` once it asks for `prompt`, and answers
@@ -380,9 +415,9 @@ fn a_secret_typed_at_a_terminal_is_not_shown() {
     let tmp = tempfile::tempdir().unwrap();
     let work = tmp.path();
     shadow(work, &["init"], None);
-    shadow(work, &["secret", "keygen", "dev"], None);
     let (set, shown) = at_a_terminal(work, &["secret", "set", "dev", "apiKey", "--for", "signing"], "apiKey: ", "sk_live_TYPED\r");
-    assert!(set && shown.contains(&format!("apiKey: {}\r\n", "*".repeat(13))) && shown.contains("new secret apiKey") && !shown.contains("TYPED"), "{shown}");
+    let stars = format!("apiKey: {}\r\n", "*".repeat(13));
+    assert!(set && shown.contains(&stars) && shown.contains("✓ dev has the secret apiKey, only to sign with") && !shown.contains("TYPED"), "{shown}");
     // A key of several lines: only its first would be sealed, and the shell would run the others.
     let (set, shown) = at_a_terminal(work, &["secret", "set", "dev", "pem", "--for", "signing"], "pem: ", "-----BEGIN KEY-----\rMIIEvQ\r-----END KEY-----\r");
     assert!(

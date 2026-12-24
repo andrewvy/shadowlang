@@ -61,7 +61,7 @@
   },
   {
     "code": 0,
-    "stdout": "created prod: grants {Db, Log}, 2 routes\nnote: anyone who works on this project can change prod, agents too. To require a person's approval: shadow trust env prod --strict (needs a Hub)\n",
+    "stdout": "✓ Created prod\n\n  Approvals  None: anyone who works on this project can change prod, agents too\n             `shadow env set prod --approvals 1` asks for one, with a Hub\n  Grants     Db, Log\n  Routes     GET /hello/:name  api.hello\n             GET /users/:id    api.getUser\n\nNext: shadow promote prod\n",
     "stderr": ""
   },
   {
@@ -71,7 +71,7 @@
   },
   {
     "code": 0,
-    "stdout": "updated prod: grants {Db, Log}\nstaged route changes (live at the next promote): +POST /users/:id, ~GET /hello/:name\n",
+    "stdout": "✓ Changed prod\n  ~ GET /hello/:name  greet (was api.hello)\n  + POST /users/:id  api.createUser\n\nNext: shadow promote prod, which changes its routes\n",
     "stderr": ""
   },
   {

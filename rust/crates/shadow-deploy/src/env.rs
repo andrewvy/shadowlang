@@ -853,12 +853,9 @@ impl Environments {
     /// Strict environments can only live behind a Hub, which checks every write.
     async fn require_guard(&self, env: &str) -> Result<()> {
         if !self.store().describe().await.map_err(store_err)?.guarded {
-            return Err(err(
-                "policy",
-                format!(
-                    "{env} is strict, and strict environments need a hub: a plain store accepts any write. Serve this store with 'shadow hub serve' and point SHADOW_STORE at it."
-                ),
-            ));
+            let mut e = err("policy", format!("changes to {env} need approvals, and only a Hub holds them back until they have them"));
+            e.help.push(Help::msg("`shadow hub serve` runs one for this store, and SHADOW_STORE takes its address"));
+            return Err(e);
         }
         Ok(())
     }
@@ -2514,7 +2511,7 @@ impl Environments {
     /// Rebuild a request's evidence on this machine, from the store, with fresh test runs,
     /// and check it matches what the request claims. This is what an approver is shown.
     pub async fn review(&mut self, env: &str, id: &str) -> Result<Review> {
-        let Some(mut req) = self.pending(env, id).await? else { return Err(err("missing", format!("no pending request {id} for {env}"))) };
+        let mut req = self.pending(env, id).await?.ok_or_else(|| err("missing", format!("{env} has no request {id}")))?;
         if !request_id_matches(id, &req.env, &req.prev, req.ns.as_deref(), &req.entries, &req.config) {
             return Err(err("auth", format!("request {id} does not match its own contents; refusing to show it")));
         }
@@ -2571,7 +2568,7 @@ impl Environments {
         }
         let trust = self.trust().await?;
         let Some(trust) = trust.filter(|t| t.rule(&review.request.env).is_some()) else {
-            return Err(err("usage", format!("{} is not strict; nothing to approve", review.request.env)));
+            return Err(err("usage", format!("changes to {} need no approvals, so there is nothing to approve", review.request.env)));
         };
         let payload = Self::approval_payload(review, ttl_minutes.unwrap_or(trust.policy.approval_ttl_minutes));
         let sig = human.sign(&signed_bytes(&payload), NS_APPROVE)?;
@@ -2642,7 +2639,7 @@ impl Environments {
             return Err(err(
                 "policy",
                 format!(
-                    "{env} is strict, so it can't be deleted: the trust log names it. Make it relaxed first with `shadow trust env {env} --relaxed` (signed like any trust change), then delete it"
+                    "changes to {env} need approvals, so it can't be deleted as it is. Take that off first, which needs an approval too: `shadow env set {env} --approvals 0`"
                 ),
             ));
         }
@@ -2650,8 +2647,8 @@ impl Environments {
             return Err(err(
                 "policy",
                 format!(
-                    "{env} serves {}, and a server following it would keep serving that version until it restarts. Stop its servers, then delete it with --force",
-                    short_hash(ns)
+                    "{env} serves {}, and a server that follows it goes on with that until it restarts. Stop its servers first, then: `shadow env rm {env} --force`",
+                    Look::default().version(ns)
                 ),
             ));
         }
@@ -3292,7 +3289,7 @@ fn approved_before(trust: &Trust, rule: &EnvRule, served: &Served, approvals: Op
 /// stages routes or narrows grants, or it is a rollback to a version in the rollback window
 /// and the rule lets anyone roll back.
 pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRule, old: &EnvRecord, next: &NextView<'_>) -> Result<Need> {
-    let humans = trust.human_principals().len() as i64;
+    let humans = trust.humans();
     async fn effects(cb: &mut Codebase, h: &str) -> Result<Vec<String>> {
         let d = cb.get_def(h).await?;
         Ok(match &*d {
@@ -3342,7 +3339,7 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
     if next.config.grants.iter().any(|g| !grant_includes(&old.config.grants, g) && effect_info(g).is_some_and(|i| !i.reversible)) {
         irreversible = true;
     }
-    let min = if irreversible { rule.min.max(rule.irreversible_min.unwrap_or(2).min(humans)) } else { rule.min };
+    let min = rule.needs(irreversible, humans);
     let not_initiator = rule.not_initiator.unwrap_or(irreversible && humans >= 2);
     let need = |needed: bool, reasons: Vec<String>, carry: Option<Vec<Approval>>| Need { needed, min, not_initiator, reasons, carry, unconfirmed: vec![] };
 

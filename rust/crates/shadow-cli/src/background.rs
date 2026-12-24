@@ -61,7 +61,7 @@ pub async fn schedules_command(ws: &mut Workspace, pos: &[String], data: Option<
         let live = rec.entries.contains_key(k);
         let next: Vec<String> = s.upcoming(now, 3).into_iter().map(|t| s.local(t)).collect();
         let recent = bg::recent_ticks(store.as_ref(), &env, name, 5).await.map_err(store_err)?;
-        lines.push(format!("{name}  {when} -> {def}{}", if live { "" } else { "  (staged: runs after the next promote)" }));
+        lines.push(format!("{name}  {when} -> {def}{}", if live { "" } else { "  (starts at the next promote)" }));
         lines.push(format!("  next: {}", next.join(", ")));
         for (planned, st) in &recent {
             lines.push(format!("  {}  {}", s.local(*planned), state_line(st)));
@@ -75,7 +75,7 @@ pub async fn schedules_command(ws: &mut Workspace, pos: &[String], data: Option<
         }));
     }
     for k in rec.entries.keys().filter(|k| schedule::is_schedule_key(k) && !rec.config.routes.contains_key(*k)) {
-        lines.push(format!("{}  (staged removal: stops at the next promote)", k.strip_prefix(schedule::PREFIX).unwrap_or(k)));
+        lines.push(format!("{}  (stops at the next promote)", k.strip_prefix(schedule::PREFIX).unwrap_or(k)));
     }
     if lines.is_empty() {
         lines.push(format!("{env} has no schedules. Add one with:\n  shadow env set {env} --schedule \"nightly=daily at 03:00 UTC=reports.nightly\""));

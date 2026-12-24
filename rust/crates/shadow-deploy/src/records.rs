@@ -991,7 +991,8 @@ pub fn check_vouched_for(trust: &Trust, rule: &EnvRule, rec: &EnvRecord) -> crat
         return Ok(());
     }
     if rec.v != 2 {
-        return Err(err("auth", format!("{env} is strict, but its record predates approvals; promote it again through the hub")));
+        let again = "it is from before there were any, so promote it again through its Hub";
+        return Err(err("auth", format!("changes to {env} need approvals, and what it serves has none: {again}")));
     }
     if rec.ns.is_none() || rule.approve != "always" {
         return Ok(());
@@ -1002,7 +1003,7 @@ pub fn check_vouched_for(trust: &Trust, rule: &EnvRule, rec: &EnvRecord) -> crat
         return Ok(());
     }
     let why = if c.problems.is_empty() { String::new() } else { format!(": {}", c.problems.join("; ")) };
-    Err(err("auth", format!("{env} is strict, but what it serves is not covered by human approvals{why}")))
+    Err(err("auth", format!("changes to {env} need approvals, and what it serves isn't covered by them{why}")))
 }
 
 /// The payload bytes an approval signs.

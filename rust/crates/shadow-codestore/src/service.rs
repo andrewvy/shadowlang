@@ -23,12 +23,13 @@ use shadow_core::text::counted;
 use shadow_deploy::comments::{self, About, Comment, Verdict, is_machine};
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions, Review, SetConfig};
 use shadow_deploy::gc::{GcOptions, collect_garbage};
+use shadow_deploy::propose::not_waiting;
 use shadow_deploy::records::Approval;
 use shadow_deploy::renew::{as_of_now, same_change};
 use shadow_deploy::requests;
 use shadow_deploy::review::{format_review, screen};
 use shadow_deploy::trust::change_id;
-use shadow_deploy::util::{b64url, iso_now, now_ms};
+use shadow_deploy::util::{b64url, handle, iso_now, now_ms};
 use shadow_deploy::webauthn::{Assertion, FLAG_UV, Registration, WebAuthnCredential, known_credential, parse_auth_data, verify_registration};
 use shadow_deploy::{
     Keyring, NS_APPROVE, NS_MERGE, NS_TRUST, SignedEntry, TrustKey, TrustPolicy, adopt_next_hub_key, append_trust, approved_with, env_allows, load_hub_key,
@@ -1245,7 +1246,7 @@ impl ProjectService {
                 return Err(err("usage", "a trust approval link needs a pending trust change's id: shadow trust pending"));
             }
             if self.fs_store.get(&format!("pendingtrust/{id}")).await.map_err(store_fail)?.is_none() {
-                return Err(err("missing", format!("no pending trust change {id}")));
+                return Err(not_waiting(&id));
             }
             let url = format!("{base}/approve-trust/{id}#k={}", self.link_key(&format!("trust/{id}")));
             return Ok(json_res(200, &json!({ "url": url })));
@@ -1469,7 +1470,7 @@ impl ProjectService {
             let id = comments::newest(self.guarded.as_ref(), &linked).await?.id();
             let pending_key = format!("pendingtrust/{id}");
             let trust = self.envs.lock().await.trust().await?.ok_or_else(|| err("trust", "no trust root yet"))?;
-            let cur = self.fs_store.get(&pending_key).await.map_err(store_fail)?.ok_or_else(|| err("missing", format!("no pending trust change {id}")))?;
+            let cur = self.fs_store.get(&pending_key).await.map_err(store_fail)?.ok_or_else(|| not_waiting(&id))?;
             let mut se: SignedEntry = serde_json::from_str(&cur.body).map_err(|e| err("trust", format!("{pending_key} is not readable: {e}")))?;
             let e = as_of_now(self.guarded.as_ref(), &se.entry).await?;
             let same = e == se.entry;
@@ -1565,7 +1566,7 @@ impl ProjectService {
             return match append_trust(self.guarded.as_ref(), &mut t, se.clone()).await {
                 Ok(()) => Ok(Some(json_res(
                     200,
-                    &json!({ "done": true, "by": principal, "summary": summary, "seq": seq, "message": format!("Approved by {principal}. {summary}: trust entry {seq} is in the log.") }),
+                    &json!({ "done": true, "by": principal, "summary": summary, "seq": seq, "message": format!("Approved by {}: {}.", handle(&principal), trust.after(&e)) }),
                 ))),
                 Err(x) => {
                     static NEEDS: OnceLock<Regex> = OnceLock::new();

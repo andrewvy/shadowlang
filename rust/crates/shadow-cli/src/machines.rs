@@ -5,10 +5,11 @@
 use crate::flags::quoted;
 use crate::hubaccount::{client, enc, green, hub_api, hub_session, project_of, red, server_name};
 use crate::hublink::list;
+use crate::secretcli::{env_key_path, key_here};
 use crate::servers::{self, Server, Wanted};
 use crate::term::version;
 use crate::workspace::{DEV_ENV, R, err, err_help, workspace_root};
-use crate::{Args, env_key_path, joining, out};
+use crate::{Args, joining, out};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use shadow_deploy::look::{Look, table};
@@ -326,7 +327,7 @@ fn installer(does: &str, key: Option<&String>) -> String {
 }
 
 /// The key that opens the environment's secrets, if it has some and the key is here: the one that is
-/// named, or the one that `shadow secret keygen` left in this folder.
+/// named, or the one that this folder keeps since the first of them was set.
 fn secrets_key(a: &Args, env: &Env) -> R<Option<String>> {
     let Some(sealed_to) = &env.secrets_key else { return Ok(None) };
     if let Some(f) = a.flag("env-key-file") {
@@ -337,7 +338,7 @@ fn secrets_key(a: &Args, env: &Env) -> R<Option<String>> {
             Err(err("usage", format!("--env-key-file {f} isn't the key of {}'s secrets", env.wants.env)))
         };
     }
-    Ok(std::fs::read_to_string(env_key_path(&workspace_root(), &env.wants.env)).ok().filter(|k| key_opens(k, sealed_to)))
+    Ok(key_here(&workspace_root(), &env.wants.env, sealed_to))
 }
 
 /// A machine that `ssh` gets to. The connection stays open from one command to the next, so a

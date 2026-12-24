@@ -11,8 +11,9 @@
 //! what their writer computed; typed views are read from them.
 
 use crate::comments::{self, About, is_machine};
+use crate::look::Look;
 use crate::sshsig::parse_public_key;
-use crate::util::{b64_decode_lenient, b64url, count, iso_now, now_ms, parse_iso, sha256, unknown_field};
+use crate::util::{b64_decode_lenient, b64url, count, handle, iso_now, now_ms, parse_iso, people, sha256, unknown_field};
 use crate::webauthn::{Assertion, WebAuthnCredential, verify_assertion};
 use crate::{Result, err, store_err};
 use indexmap::IndexMap;
@@ -165,10 +166,10 @@ impl TrustKey {
     pub fn is_human(&self) -> bool {
         self.kind == "human"
     }
-    /// What an agent's key may do, as `may_sign` reads its scopes. Where changes need approvals,
-    /// any key may ask for one.
-    pub fn scopes_in_words(&self) -> String {
-        let Some(scopes) = &self.scopes else { return "It may change every environment that needs no approval.".into() };
+    /// What an agent may do with its key, as `may_sign` reads the scopes: "change staging and roll
+    /// back prod". Where changes need approvals, any key may ask for one.
+    pub fn may(&self) -> String {
+        let Some(scopes) = &self.scopes else { return "change every environment that needs no approval".into() };
         let one = |s: &String| match s.split_once(':') {
             Some(("env", "*")) => "change every environment".into(),
             Some(("env", env)) => format!("change {env}"),
@@ -176,9 +177,9 @@ impl TrustKey {
             _ => s.clone(),
         };
         match scopes.iter().map(one).collect::<Vec<String>>().split_last() {
-            None => "It may change no environment without an approval.".into(),
-            Some((last, [])) => format!("It may {last}."),
-            Some((last, rest)) => format!("It may {} and {last}.", rest.join(", ")),
+            None => "change no environment without an approval".into(),
+            Some((last, [])) => last.clone(),
+            Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
         }
     }
 
@@ -254,11 +255,23 @@ impl Default for EnvRule {
 }
 
 impl EnvRule {
-    /// What needs approval, in a few words: "always", or "widening and changes to the code that
-    /// writes payments".
-    pub fn asks(&self) -> String {
-        let writes = if self.writes.is_empty() { String::new() } else { format!(" and changes to the code that writes {}", self.writes.join(" or ")) };
-        format!("{}{writes}", self.approve)
+    /// How many of the `humans` who can approve have to approve a change. `for_good`: what it can do
+    /// can't be undone, which takes two of them unless the rule says another number.
+    pub(crate) fn needs(&self, for_good: bool, humans: i64) -> i64 {
+        if for_good { self.min.max(self.irreversible_min.unwrap_or(2).min(humans)) } else { self.min }
+    }
+
+    /// What changes need where `humans` can approve, as people read it: "1 approval for every
+    /// change, 2 if it can't be undone".
+    pub fn words(&self, humans: i64) -> String {
+        let writes = if self.writes.is_empty() { String::new() } else { format!(", or changes the code that writes {}", self.writes.join(" or ")) };
+        let when = if self.approve == "widening" { format!("when a change may do more than before{writes}") } else { "for every change".into() };
+        let for_good = match self.needs(true, humans) {
+            n if n > self.min => format!(", {n} if it can't be undone"),
+            _ => String::new(),
+        };
+        let back = if self.rollback == "human" { ", for a rollback too" } else { "" };
+        format!("{}{for_good}{back}", approvals(self.min, self.not_initiator, &when))
     }
 
     /// Why nobody can set this rule: it would ask no one, or more people than any change gets.
@@ -267,6 +280,15 @@ impl EnvRule {
             true => Ok(()),
             false => Err(format!("an environment's rule needs {} to {} approvals", PEOPLE.start(), PEOPLE.end())),
         }
+    }
+}
+
+/// So many approvals `when` they are needed, and whether whoever asks can be the only one to give them.
+fn approvals(min: i64, not_initiator: Option<bool>, when: &str) -> String {
+    match (min, not_initiator) {
+        (1, Some(true)) => format!("1 approval by someone else {when}"),
+        (n, Some(true)) => format!("{n} approvals {when}, not only by whoever asks"),
+        (n, _) => format!("{} {when}", count(n, "approval")),
     }
 }
 
@@ -309,6 +331,11 @@ impl BranchRule {
             return Err(format!("a branch rule needs {} to {} approvals", PEOPLE.start(), PEOPLE.end()));
         }
         Ok(())
+    }
+
+    /// What changes need, as people read it: "1 approval for an agent's changes".
+    pub fn words(&self) -> String {
+        approvals(self.min, self.not_initiator, if self.when == "always" { "for every change" } else { "for an agent's changes" })
     }
 
     /// Whether what these authors wrote needs an approval to land.
@@ -757,7 +784,7 @@ impl Trust {
             t.keys.insert(k.key_id.clone(), k.clone());
             parsed.push(k);
         }
-        let humans = t.human_principals().len() as i64;
+        let humans = t.humans();
         if humans == 0 {
             return Err(err("trust", "a trust root needs at least one human key"));
         }
@@ -1009,10 +1036,14 @@ impl Trust {
             "revoke" => {
                 let kid = e.get("keyId").and_then(Value::as_str).unwrap_or("undefined").to_string();
                 let Some(k) = self.keys.shift_remove(&kid) else { return Err(err("trust", format!("key {kid} is not enrolled"))) };
-                let n = self.human_principals().len() as i64;
+                let n = self.humans();
                 if n < self.policy.threshold || n == 0 {
                     self.keys.insert(kid, k); // a JavaScript Map puts a re-added key last
-                    return Err(err("trust", "revoking this key would leave too few humans to sign anything"));
+                    let left = if n == 0 { "nobody".into() } else { format!("only {}", people(n)) };
+                    return Err(err(
+                        "trust",
+                        format!("without this key {left} could approve a change to the trust log, which takes {}", self.policy.threshold),
+                    ));
                 }
                 let reason = shown(e.get("reason"));
                 self.revoked.insert(kid, (k, reason));
@@ -1062,7 +1093,7 @@ impl Trust {
             },
             "policy" => {
                 let next = self.policy.merged(e.get("policy").unwrap_or(&Value::Null))?;
-                let n = self.human_principals().len() as i64;
+                let n = self.humans();
                 if next.threshold < 1 || next.threshold > n {
                     return Err(err("trust", "bad threshold"));
                 }
@@ -1167,6 +1198,54 @@ impl Trust {
         format!("{} ({}, {how}{})", k.principal, k.kind, if k.presence == "none" { ", software key" } else { "" })
     }
 
+    /// What is so once this next entry is in the log, for whoever made the change: "prod needs 1
+    /// approval for every change".
+    pub fn after(&self, e: &Value) -> String {
+        let text = |k: &str| e.get(k).and_then(Value::as_str).unwrap_or_default();
+        let rule = e.get("rule").filter(|r| !r.is_null());
+        let needs = |of: &str, words: Option<String>| words.map_or_else(|| format!("{of} needs no approvals"), |words| format!("{of} needs {words}"));
+        match text("op") {
+            "env" => needs(text("env"), rule.and_then(|r| EnvRule::deserialize(r).ok()).map(|r| r.words(self.humans()))),
+            "branch" => needs(&format!("branch {}", text("branch")), rule.and_then(|r| BranchRule::deserialize(r).ok()).map(|r| r.words())),
+            "enroll" => {
+                let Some(k) = e.get("key").and_then(|k| TrustKey::deserialize(k).ok()) else { return "the key is added".into() };
+                let who = handle(&k.principal);
+                match &k.label {
+                    _ if !k.is_human() => format!("{who} has its key"),
+                    Some(label) if k.webauthn.is_some() => format!("{who} can approve with the passkey \"{label}\""),
+                    _ => format!("{who} can approve"),
+                }
+            }
+            "revoke" => {
+                let whose = self.keys.get(text("keyId")).map(|k| format!(" of {}", handle(&k.principal))).unwrap_or_default();
+                format!("the key {}{whose} no longer counts", start(text("keyId"), 20))
+            }
+            "hub" => match e.get("key").and_then(Value::as_str) {
+                Some(k) => format!("records count when the Hub signs them with {}", start(k, 20)),
+                None => "records count with the key that the Hub says is its own".into(),
+            },
+            _ => "the trust log has its new rules".into(),
+        }
+    }
+
+    /// How many people can approve.
+    pub fn humans(&self) -> i64 {
+        self.human_principals().len() as i64
+    }
+
+    /// Whether enough people can approve for a rule that asks for `min` of them. With more than
+    /// there are nothing could change `what` any more, this rule included.
+    pub fn can_meet(&self, what: &str, min: i64, not_initiator: Option<bool>) -> Result<()> {
+        // Whoever asked for a change may be one of those who can approve.
+        let people = if not_initiator == Some(true) { min.max(2) } else { min };
+        match self.humans() {
+            can if people > can => {
+                Err(err("usage", format!("that takes {people} people who can approve, and only {can} can here: nothing could change {what} any more")))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// What a proposed next entry would change, in plain lines, for the person asked to sign it
     /// (the passkey approval page, `shadow trust pending`). The first line is a one-line summary.
     /// It describes the entry only; `apply` still decides whether it can land.
@@ -1197,8 +1276,8 @@ impl Trust {
                     }
                 }
                 None => {
-                    out.push("Stop trusting the Hub key".into());
-                    out.push("Records the Hub signs no longer count as signed here.".into());
+                    out.push("Take the Hub key out of the trust log".into());
+                    out.push("Records count then when they are signed with the key that the Hub says is its own.".into());
                 }
             },
             "env" => {
@@ -1232,7 +1311,7 @@ impl Trust {
                         });
                         if let Some(a) = &r.adopt {
                             let too = if a.config.is_some() { ", with its secrets and settings" } else { "" };
-                            out.push(format!("It also approves what {env} serves now ({}) as it is{too}.", shadow_core::short_hash(&a.ns)));
+                            out.push(format!("It also approves what {env} serves now, {}, as it is{too}.", Look::default().version(&a.ns)));
                         }
                     }
                     None => {
@@ -1288,7 +1367,7 @@ impl Trust {
                         if k.kind == "human" {
                             out.push(format!("{} can then approve changes and sign trust entries.", k.principal));
                         } else {
-                            out.push(k.scopes_in_words());
+                            out.push(format!("It may {}.", k.may()));
                         }
                         if let Some(x) = &k.expires {
                             out.push(match parse_iso(x) {

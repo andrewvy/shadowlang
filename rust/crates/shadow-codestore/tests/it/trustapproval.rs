@@ -126,7 +126,7 @@ async fn an_agent_proposes_the_hub_key_move_and_a_person_approves_it_with_a_pass
     let review = post(&svc.url, &format!("/ui/review-trust/{id}"), &k, json!({})).await.unwrap();
     let done = post(&svc.url, &format!("/ui/approve-trust/{id}"), &k, json!({ "assertion": morgan.assert(&review["request"]) })).await.unwrap();
     assert_eq!(done["done"], json!(true), "{done}");
-    assert!(done["message"].as_str().unwrap().starts_with("Approved by human:morgan. Move the Hub key"), "{done}");
+    assert!(done["message"].as_str().unwrap().starts_with("Approved by morgan: records count when the Hub signs them with"), "{done}");
     let trust = Trust::load(agent.as_ref(), None).await.unwrap().unwrap();
     assert_eq!(trust.hub_key.as_deref(), Some(next.as_str()));
     assert_eq!(trust.log.last().unwrap().entry["by"], json!("agent:laptop"));
@@ -214,7 +214,7 @@ async fn the_page_says_approved_when_a_waiting_command_lands_the_change() {
         let done = post(&svc.url, &format!("/ui/approve-trust/{id}"), &k, json!({ "assertion": morgan.assert(&review["request"]) })).await.unwrap();
         _ = command.await.unwrap();
         assert_eq!((&done["done"], &done["seq"]), (&json!(true), &json!(seq)), "{done}");
-        assert!(done["message"].as_str().unwrap().starts_with("Approved by human:morgan."), "{done}");
+        assert!(done["message"].as_str().unwrap().starts_with("Approved by morgan: branch "), "{done}");
     }
     assert_eq!(Trust::load(agent.as_ref(), None).await.unwrap().unwrap().branches.len(), 4);
     svc.close().await;
@@ -402,7 +402,7 @@ async fn env_branch_and_revoke_changes_wait_for_enough_people_and_stale_ones_don
     );
     let r = post(&svc.url, &format!("/ui/review-trust/{rid}"), &rk, json!({})).await.unwrap();
     let e = post(&svc.url, &format!("/ui/approve-trust/{rid}"), &rk, json!({ "assertion": ada.assert(&r["request"]) })).await.unwrap_err();
-    assert!(e.contains("too few humans"), "{e}");
+    assert!(e.contains("only 1 person could approve a change to the trust log, which takes 2"), "{e}");
     assert!(Trust::load(agent.as_ref(), None).await.unwrap().unwrap().keys.contains_key(&morgan_key));
     svc.close().await;
 }

@@ -81,7 +81,7 @@
   },
   {
     "code": 0,
-    "stdout": "created prod: grants {Db, Log}, 4 routes\nnote: anyone who works on this project can change prod, agents too. To require a person's approval: shadow trust env prod --strict (needs a Hub)\n",
+    "stdout": "✓ Created prod\n\n  Approvals  None: anyone who works on this project can change prod, agents too\n             `shadow env set prod --approvals 1` asks for one, with a Hub\n  Grants     Db, Log\n  Routes     GET /hello/:name  api.hello\n             POST /users/:id   api.createUser\n             GET /users/:id    api.getUser\n             GET /users        api.countUsers\n\nNext: shadow promote prod\n",
     "stderr": ""
   },
   {
@@ -96,7 +96,7 @@
   },
   {
     "code": 0,
-    "stdout": "prod  soaring-cloud 7390cd  last changed by you\n  main, up to date: users API\n  relaxed: no human approval needed\n  grants {Db, Log}\n  GET /hello/:name -> api.hello\n  POST /users/:id -> api.createUser\n  GET /users/:id -> api.getUser\n  GET /users -> api.countUsers\n",
+    "stdout": "prod  soaring-cloud 7390cd  main, up to date  users API\n  last changed by you\n\n  Approvals  None\n  Grants     Db, Log\n  Routes     GET /hello/:name  api.hello\n             POST /users/:id   api.createUser\n             GET /users/:id    api.getUser\n             GET /users        api.countUsers\n",
     "stderr": ""
   },
   {
@@ -146,7 +146,7 @@
   },
   {
     "code": 0,
-    "stdout": "prod  keen-hill 41b249  last changed by you\n  main, up to date: Merge feature: warmer hello\n  relaxed: no human approval needed\n  grants {Db, Log}\n  GET /hello/:name -> api.hello\n  POST /users/:id -> api.createUser\n  GET /users/:id -> api.getUser\n  GET /users -> api.countUsers\n  can go back to soaring-cloud 7390cd  (shadow rollback prod)\n",
+    "stdout": "prod  keen-hill 41b249  main, up to date  Merge feature: warmer hello\n  last changed by you\n\n  Approvals  None\n  Grants     Db, Log\n  Routes     GET /hello/:name  api.hello\n             POST /users/:id   api.createUser\n             GET /users/:id    api.getUser\n             GET /users        api.countUsers\n  Rollback   to soaring-cloud 7390cd  shadow rollback prod\n",
     "stderr": ""
   },
   {
@@ -156,22 +156,22 @@
   },
   {
     "code": 0,
-    "stdout": "prod  soaring-cloud 7390cd  last changed by you\n  main, 2 behind: users API\n  relaxed: no human approval needed\n  grants {Db, Log}\n  GET /hello/:name -> api.hello\n  POST /users/:id -> api.createUser\n  GET /users/:id -> api.getUser\n  GET /users -> api.countUsers\n  was rolled back from keen-hill 41b249  (shadow forward prod)\n",
+    "stdout": "prod  soaring-cloud 7390cd  main, 2 behind  users API\n  last changed by you\n\n  Approvals  None\n  Grants     Db, Log\n  Routes     GET /hello/:name  api.hello\n             POST /users/:id   api.createUser\n             GET /users/:id    api.getUser\n             GET /users        api.countUsers\n  Forward    to keen-hill 41b249  shadow forward prod\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "updated prod: grants {Db, Log}\nstaged route changes (live at the next promote): +GET /bye/:name\n",
+    "stdout": "✓ Changed prod\n  + GET /bye/:name  api.hello\n\nNext: shadow promote prod, which changes its routes\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "updated prod: grants {Db, Log, Clock}\nstaged route changes (live at the next promote): +GET /bye/:name\n",
+    "stdout": "✓ Changed prod\n  + may use Clock\n\nNext: shadow promote prod, which changes its routes\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "prod  soaring-cloud 7390cd  last changed by you\n  main, 2 behind: users API\n  relaxed: no human approval needed\n  grants {Db, Log, Clock}\n  GET /hello/:name -> api.hello\n  POST /users/:id -> api.createUser\n  GET /users/:id -> api.getUser\n  GET /users -> api.countUsers\n  GET /bye/:name -> api.hello  (staged: live at the next promote)\n  was rolled back from keen-hill 41b249  (shadow forward prod)\n",
+    "stdout": "prod  soaring-cloud 7390cd  main, 2 behind  users API\n  last changed by you\n\n  Approvals  None\n  Grants     Db, Log, Clock\n  Routes     GET /hello/:name  api.hello\n             POST /users/:id   api.createUser\n             GET /users/:id    api.getUser\n             GET /users        api.countUsers\n             GET /bye/:name    api.hello       starts at the next promote\n  Forward    to keen-hill 41b249  shadow forward prod\n",
     "stderr": ""
   },
   {
@@ -311,7 +311,7 @@
   },
   {
     "code": 0,
-    "stdout": "dev  deft-osprey 1ed680  last changed by you\n  main, up to date: welcome email\n  relaxed: no human approval needed\n  grants {Db, Http, Clock, Random, Log, Events, Jobs, Derive}\n  can go back to proud-horizon e2b336  (shadow rollback dev)\n",
+    "stdout": "dev  deft-osprey 1ed680  main, up to date  welcome email\n  last changed by you\n\n  Approvals  None\n  Grants     Db, Http, Clock, Random, Log, Events, Jobs, Derive\n  Routes     None: nothing says which function answers which address\n             help: add `fn router(): Router { Router.routes([Route.get(\"/\", home)]) }`\n  Rollback   to proud-horizon e2b336  shadow rollback dev\n",
     "stderr": ""
   },
   {
@@ -322,36 +322,36 @@
   {
     "code": 1,
     "stdout": "",
-    "stderr": "error: this store has no trust root yet: shadow trust init\n"
+    "stderr": "error: a Hub holds a change back until a person approves it, and this project is only on this computer\nhelp: `shadow hub login <address>`, then `shadow hub project create`, puts it on a Hub\nhelp: `shadow hub serve` runs a store of your own that checks approvals; `shadow trust init` there says who can approve\n"
   },
   {
     "code": 0,
-    "stdout": "trust root sh1_6847fddc2fc03614bb2bf519ce67336d  (DEVELOPMENT: software human keys, no presence check)\n  1 entry; threshold 1 person; touch required\n  keys:\n    human:morgan         human ssh-ed25519 (software)  SHA256:Vnq2+WS16teXTFpZ9nFPJ3VMNxDVaKv2tFF8dWQW6CQ\n  hub: none named (clients pin the key their store reports)\n  strict environments: none\n  branch main: 1 person approves an agent's changes\npinned in <work>/.shadow/config.json. Give this root to every machine that verifies: SHADOW_TRUST_ROOT=sh1_6847fddc2fc03614bb2bf519ce67336d\n",
+    "stdout": "✓ morgan can approve changes now\n\n  Approvers  morgan  key in a file  SHA256:4LPAh2c6UGwMm…\n  Approvals  dev          None\n             prod         None\n             branch main  1 approval for an agent's changes\n             trust log    1 approval for every change\n  Trust log  1 change, the last one just now\n             root sh1_c7740e3870a1c91debfac8274df09721\n             Only to try it out: with a key in a file, nobody has to be there to approve\n\nGive each server the root, and it takes no other log than this one: SHADOW_TRUST_ROOT=sh1_c7740e3870a1c91debfac8274df09721\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "trust root sh1_6847fddc2fc03614bb2bf519ce67336d  (DEVELOPMENT: software human keys, no presence check)\n  1 entry; threshold 1 person; touch required\n  keys:\n    human:morgan         human ssh-ed25519 (software)  SHA256:Vnq2+WS16teXTFpZ9nFPJ3VMNxDVaKv2tFF8dWQW6CQ\n  hub: none named (clients pin the key their store reports)\n  strict environments: none\n  branch main: 1 person approves an agent's changes\n",
+    "stdout": "  Approvers  you  key in a file  SHA256:4LPAh2c6UGwMm…\n  Approvals  dev          None\n             prod         None\n             branch main  1 approval for an agent's changes\n             trust log    1 approval for every change\n  Trust log  1 change, the last one just now\n             root sh1_c7740e3870a1c91debfac8274df09721\n             Only to try it out: with a key in a file, nobody has to be there to approve\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "(nothing waiting)\n",
+    "stdout": "Nothing waits\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "Require approvals for prod: trust entry 1 is in the log\n",
-    "stderr": "prod already serves soaring-cloud 7390cd. Signing this also approves that version as it is; every change after it needs approval.\n  prod may use Db, Log and Clock.\n"
+    "stdout": "✓ prod needs 1 approval for every change\n",
+    "stderr": "Signing this also approves prod as it is now:\n  It serves soaring-cloud 7390cd.\n  prod may use Db, Log and Clock.\n"
   },
   {
     "code": 0,
-    "stdout": "trust root sh1_6847fddc2fc03614bb2bf519ce67336d  (DEVELOPMENT: software human keys, no presence check)\n  2 entries; threshold 1 person; touch required\n  keys:\n    human:morgan         human ssh-ed25519 (software)  SHA256:Vnq2+WS16teXTFpZ9nFPJ3VMNxDVaKv2tFF8dWQW6CQ\n  hub: none named (clients pin the key their store reports)\n  strict environments:\n    prod: approve always, 1 person, rollback by anyone\n  branch main: 1 person approves an agent's changes\n",
+    "stdout": "  Approvers  you  key in a file  SHA256:4LPAh2c6UGwMm…\n  Approvals  dev          None\n             prod         1 approval for every change\n             branch main  1 approval for an agent's changes\n             trust log    1 approval for every change\n  Trust log  2 changes, the last one just now\n             root sh1_c7740e3870a1c91debfac8274df09721\n             Only to try it out: with a key in a file, nobody has to be there to approve\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "prod  soaring-cloud 7390cd  last changed by local\n  main, 3 behind: users API\n  strict: approve always, 1 person, rollback by anyone\n  grants {Db, Log, Clock}\n  GET /hello/:name -> api.hello\n  POST /users/:id -> api.createUser\n  GET /users/:id -> api.getUser\n  GET /users -> api.countUsers\n  GET /bye/:name -> api.hello  (staged: live at the next promote)\n  was rolled back from keen-hill 41b249  (shadow forward prod)\n",
+    "stdout": "prod  soaring-cloud 7390cd  main, 3 behind  users API\n  last changed by local\n\n  Approvals  1 approval for every change\n  Grants     Db, Log, Clock\n  Routes     GET /hello/:name  api.hello\n             POST /users/:id   api.createUser\n             GET /users/:id    api.getUser\n             GET /users        api.countUsers\n             GET /bye/:name    api.hello       starts at the next promote\n  Forward    to keen-hill 41b249  shadow forward prod\n",
     "stderr": ""
   },
   {
@@ -371,7 +371,7 @@
   },
   {
     "code": 0,
-    "stdout": "{\n  \"v\": 2,\n  \"env\": \"prod\",\n  \"seq\": 5,\n  \"ns\": \"sh1_7390cde14ace607e1fa734d45a1bdee9\",\n  \"entries\": {\n    \"GET /hello/:name\": \"sh1_ec9a14b5c6b16b98851eced85d2e1734\",\n    \"POST /users/:id\": \"sh1_6518abd86cb4655d2e08979c78740203\",\n    \"GET /users/:id\": \"sh1_fd1e596daf1389a6852a1d7559863b85\",\n    \"GET /users\": \"sh1_a96753ff99a5671389cbde3daef200e3\"\n  },\n  \"config\": {\n    \"routes\": {\n      \"GET /hello/:name\": \"api.hello\",\n      \"POST /users/:id\": \"api.createUser\",\n      \"GET /users/:id\": \"api.getUser\",\n      \"GET /users\": \"api.countUsers\",\n      \"GET /bye/:name\": \"api.hello\"\n    },\n    \"grants\": [\n      \"Db\",\n      \"Log\",\n      \"Clock\"\n    ],\n    \"policy\": {\n      \"requireTests\": true,\n      \"blockHoles\": true\n    }\n  },\n  \"history\": [],\n  \"entryHistory\": [],\n  \"approvalHistory\": [],\n  \"evidence\": \"sh1_4d97ac0c7328cb52bba1d568f2d80c8b\",\n  \"prev\": \"sh1_7f858816606d5f9385e4ef86f3a7e586\",\n  \"rolledBack\": [\n    \"sh1_41b2491f8946ad2aedd7200b3913d3f5\"\n  ],\n  \"signer\": \"human:local\",\n  \"keyId\": \"SHA256:Y+HOzANKSsfLoyPSS5olnbsy+Wtp89BKF93K6nU94Og\",\n  \"sig\": {\n    \"format\": \"sshsig\",\n    \"keyId\": \"SHA256:Y+HOzANKSsfLoyPSS5olnbsy+Wtp89BKF93K6nU94Og\",\n    \"sig\": \"U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgrfnzwVKqx4D9felw5zqTfjMSqqDyvMvFJZWMsHNWaawAAAAOc2hhZG93bGFuZy1lbnYAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAzR4rLEdtcJBWCYRwq9UgTmgzsqtXGafB5N/diFlw+JEAyWmX7EDpEz7TXdf55xhTOKZyMAPN2sXa/PknFz7+Bw==\",\n    \"alg\": \"ed25519\"\n  }\n}\n",
+    "stdout": "{\n  \"v\": 2,\n  \"env\": \"prod\",\n  \"seq\": 5,\n  \"ns\": \"sh1_7390cde14ace607e1fa734d45a1bdee9\",\n  \"entries\": {\n    \"GET /hello/:name\": \"sh1_ec9a14b5c6b16b98851eced85d2e1734\",\n    \"POST /users/:id\": \"sh1_6518abd86cb4655d2e08979c78740203\",\n    \"GET /users/:id\": \"sh1_fd1e596daf1389a6852a1d7559863b85\",\n    \"GET /users\": \"sh1_a96753ff99a5671389cbde3daef200e3\"\n  },\n  \"config\": {\n    \"routes\": {\n      \"GET /hello/:name\": \"api.hello\",\n      \"POST /users/:id\": \"api.createUser\",\n      \"GET /users/:id\": \"api.getUser\",\n      \"GET /users\": \"api.countUsers\",\n      \"GET /bye/:name\": \"api.hello\"\n    },\n    \"grants\": [\n      \"Db\",\n      \"Log\",\n      \"Clock\"\n    ],\n    \"policy\": {\n      \"requireTests\": true,\n      \"blockHoles\": true\n    }\n  },\n  \"history\": [],\n  \"entryHistory\": [],\n  \"approvalHistory\": [],\n  \"evidence\": \"sh1_45a002e388afd70064901e4094ae82c2\",\n  \"prev\": \"sh1_9ae90f512c84523284ae7eca54be6dd7\",\n  \"rolledBack\": [\n    \"sh1_41b2491f8946ad2aedd7200b3913d3f5\"\n  ],\n  \"signer\": \"human:local\",\n  \"keyId\": \"SHA256:BAa5mmKQZekwqX1MrpgFMzcwoAeMvOlSmk9xbow5GOE\",\n  \"sig\": {\n    \"format\": \"sshsig\",\n    \"keyId\": \"SHA256:BAa5mmKQZekwqX1MrpgFMzcwoAeMvOlSmk9xbow5GOE\",\n    \"sig\": \"U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgaSKLz4FCR2q0rVdB14K6HDZGeyj374yfqoOK1ChZ7RUAAAAOc2hhZG93bGFuZy1lbnYAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAAOn3DQKsWcuQzyNslIFX0kv8c9hRXzV84Bsn0yLpRzJJGcbBgqEySqN+8Yn3E5yXI06NniLwP1F8Cg1lnbg1Bg==\",\n    \"alg\": \"ed25519\"\n  }\n}\n",
     "stderr": ""
   },
   {

@@ -166,7 +166,7 @@ impl Waiting {
     }
 }
 
-/// Changes to strict environments and to the trust log.
+/// Changes to environments that need approvals, and to the trust log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_command_waits_for_an_approval_and_carries_on() {
     let mut w = World::new().await;
@@ -175,12 +175,12 @@ async fn a_command_waits_for_an_approval_and_carries_on() {
     w.ok(&["edit", "app.shd", "--intent", "a page"]);
 
     // Nobody can approve yet. An agent hears that a person sets it up; a person's command waits.
-    let strict = ["env", "create", "prod", "--strict", "--grant", "Log", "--route", "GET /=home"];
-    let e = w.run("agent:claude", &strict).with(1);
+    let ask = ["env", "create", "prod", "--approvals", "1", "--grant", "Log", "--route", "GET /=home"];
+    let e = w.run("agent:claude", &ask).with(1);
     assert!(e.err.contains("nobody can approve changes here yet") && e.err.contains("shadow trust init"), "{}", e.err);
-    let e = w.run("human:ada", &strict).with(1);
+    let e = w.run("human:ada", &ask).with(1);
     assert!(e.err.contains("only an admin of this project can set that up"), "{}", e.err);
-    let mut create = w.waits(&[&strict[..], &["--wait=60s"]].concat());
+    let mut create = w.waits(&[&ask[..], &["--wait=60s"]].concat());
     assert!(create.err.starts_with("Nobody can approve changes here yet"), "{}", create.err);
     w.set_up(&create.link).await;
 
@@ -192,14 +192,15 @@ async fn a_command_waits_for_an_approval_and_carries_on() {
         create.err
     );
     // Asking for the same change again doesn't add another one.
-    let e = w.run("human:morgan", &[&strict[..], &["--no-wait"]].concat()).with(3);
+    let e = w.run("human:morgan", &[&ask[..], &["--no-wait"]].concat()).with(3);
     assert!(e.out.starts_with("Require approvals for prod: it needs an approval.\n  Every change to prod needs an approval."), "{}", e.out);
     assert!(e.out.contains(&format!("shadow approve {}\nOnce it is approved, run the same command again.", create.id())), "{}", e.out);
     let waiting: Value = serde_json::from_str(&w.ok(&["trust", "pending", "--json"])).unwrap();
     assert_eq!(waiting.as_array().unwrap().len(), 1, "{waiting}");
     w.approve(&create.link).await;
     let e = create.end().with(0);
-    assert!(e.err.ends_with("✓ Approved by morgan.\n") && e.out.starts_with("created prod (strict"), "{}{}", e.err, e.out);
+    let made = "✓ Created prod\n\n  Approvals  1 approval for every change\n  Grants     Log\n  Routes     GET /  home\n\nNext: shadow promote prod\n";
+    assert!(e.err.ends_with("✓ Approved by morgan.\n") && e.out == made, "{}{}", e.err, e.out);
 
     // For an agent a promote ends there, and says what a person does.
     let e = w.run("agent:claude", &["promote", "prod"]).with(3);
@@ -223,14 +224,14 @@ async fn a_command_waits_for_an_approval_and_carries_on() {
 
     // So do what an environment may do, and an agent's key.
     let set = w.waits(&["env", "set", "prod", "--grant", "+Clock,+Log", "--wait=60s"]);
-    assert!(set.err.contains("  grants widen: +Clock\n"), "{}", set.err);
+    assert!(set.err.contains("  + may use Clock\n"), "{}", set.err);
     w.approve(&set.link).await;
     let e = set.end().with(0);
-    assert!(e.out.starts_with("updated prod: grants {Log, Clock}"), "{}", e.out);
+    assert_eq!(e.out, "✓ Changed prod\n  + may use Clock\n");
     // What it may do already needs none. What an agent asks for with morgan's sign-in is the agent's.
     let random = ["env", "set", "prod", "--grant", "+Random", "--as", "agent:claude"];
     w.run("human:morgan", &random).with(3);
-    assert!(w.ok(&["env", "set", "prod", "--grant", "+Clock"]).starts_with("prod is like that already: grants {Log, Clock}"));
+    assert!(w.ok(&["env", "set", "prod", "--grant", "+Clock"]).starts_with("prod is like that already\n"));
     let asked: Value = serde_json::from_str(&w.ok(&["requests", "--json"])).unwrap();
     let who = |r: &Value| (r["by"].clone(), r["responsible"].clone());
     assert_eq!(asked.as_array().unwrap().iter().map(who).collect::<Vec<_>>(), vec![(json!("agent:claude"), json!("human:morgan"))], "{asked}");
@@ -238,7 +239,7 @@ async fn a_command_waits_for_an_approval_and_carries_on() {
     assert!(enroll.err.contains("It may change every environment that needs no approval."), "{}", enroll.err);
     w.approve(&enroll.link).await;
     let e = enroll.end().with(0);
-    assert!(e.out.starts_with("agent:claude is enrolled until "), "{}", e.out);
+    assert!(e.out.starts_with("✓ agent:claude has a key until "), "{}", e.out);
     w.svc.close().await;
 }
 
@@ -249,7 +250,7 @@ async fn a_wait_ends_when_it_can_t_be_approved_any_more() {
     std::fs::write(w.work.join("app.shd"), APP).unwrap();
     w.ok(&["init"]);
     w.ok(&["edit", "app.shd", "--intent", "a page"]);
-    let mut create = w.waits(&["env", "create", "prod", "--strict", "--grant", "Log", "--route", "GET /=home", "--wait=60s"]);
+    let mut create = w.waits(&["env", "create", "prod", "--approvals", "1", "--grant", "Log", "--route", "GET /=home", "--wait=60s"]);
     w.set_up(&create.link).await;
     create.next_link();
     w.approve(&create.link).await;
@@ -299,7 +300,7 @@ async fn a_wait_goes_on_after_another_change() {
     std::fs::write(w.work.join("app.shd"), APP).unwrap();
     w.ok(&["init"]);
     w.ok(&["edit", "app.shd", "--intent", "a page"]);
-    let mut create = w.waits(&["env", "create", "prod", "--strict", "--grant", "Log", "--route", "GET /=home", "--wait=60s"]);
+    let mut create = w.waits(&["env", "create", "prod", "--approvals", "1", "--grant", "Log", "--route", "GET /=home", "--wait=60s"]);
     w.set_up(&create.link).await;
     create.next_link();
     w.approve(&create.link).await;
@@ -330,9 +331,9 @@ async fn a_wait_goes_on_after_another_change() {
     assert!(e.err.contains(&format!("It goes on as {now}")), "{}", e.err);
     assert!(w.ok(&["env", "show", "prod"]).contains("Clock"));
 
-    let mut rule = w.waits(&["trust", "env", "prod", "--strict", "--approve", "widening", "--wait=60s"]);
+    let mut rule = w.waits(&["trust", "env", "prod", "--approvals", "1", "--approve", "widening", "--wait=60s"]);
     let first = rule.id();
-    let branch = w.waits(&["trust", "branch", "main", "--approvals", "2", "--wait=60s"]);
+    let branch = w.waits(&["trust", "branch", "main", "--always", "--wait=60s"]);
     w.approve(&branch.link).await;
     branch.end().with(0);
     rule.next_link();
@@ -344,7 +345,7 @@ async fn a_wait_goes_on_after_another_change() {
     assert!(approve.err.starts_with(&said), "{}", approve.err);
     w.approve(&rule.link).await;
     let done = rule.end().with(0).out;
-    assert!(done.ends_with("Change the approvals for prod: trust entry 3 is in the log\n"), "{done}");
+    assert_eq!(done, "✓ prod needs 1 approval when a change may do more than before\n");
     assert!(approve.end().with(0).out.contains("✓ The trust log has it"));
     w.svc.close().await;
 }
@@ -361,8 +362,8 @@ async fn a_promotion_brings_the_grants_it_needs() {
     let served = |w: &World| -> Value { serde_json::from_str(&w.ok(&["env", "show", "prod", "--json"])).unwrap() };
     w.ok(&["init"]);
     save(&w, APP);
-    let strict = ["env", "create", "prod", "--strict", "--rollback", "human", "--grant", "Log", "--route", "GET /=home", "--wait=60s"];
-    let mut create = w.waits(&strict);
+    let ask = ["env", "create", "prod", "--approvals", "1", "--rollback", "human", "--grant", "Log", "--route", "GET /=home", "--wait=60s"];
+    let mut create = w.waits(&ask);
     w.set_up(&create.link).await;
     create.next_link();
     w.approve(&create.link).await;
@@ -425,10 +426,10 @@ async fn a_promotion_brings_the_grants_it_needs() {
     w.svc.close().await;
 }
 
-/// Making an environment strict vouches for what it serves by the time that is approved, its secrets
+/// Asking for approvals vouches for what an environment serves by the time that is approved, its secrets
 /// too: its servers would refuse anything else. Who can approve is set up on the way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_environment_becomes_strict_with_what_it_serves() {
+async fn an_environment_needs_approvals_from_what_it_serves_on() {
     let mut w = World::new().await;
     std::fs::write(w.work.join("app.shd"), APP).unwrap();
     w.ok(&["init"]);
@@ -437,7 +438,7 @@ async fn an_environment_becomes_strict_with_what_it_serves() {
     w.ok(&["promote", "dev"]);
     w.ok(&["secret", "keygen", "dev"]);
 
-    let mut rule = w.waits(&["trust", "env", "dev", "--strict", "--wait=60s"]);
+    let mut rule = w.waits(&["trust", "env", "dev", "--approvals", "1", "--wait=60s"]);
     assert!(rule.err.starts_with("Nobody can approve changes here yet\n"), "{}", rule.err);
     w.set_up(&rule.link).await;
     rule.next_link();
@@ -446,9 +447,9 @@ async fn an_environment_becomes_strict_with_what_it_serves() {
     w.ok(&["edit", "app.shd", "--intent", "a longer greeting"]);
     w.ok(&["promote", "dev"]);
     // Asking for it again adds nothing, and says what it covers by now.
-    let again = w.waits(&["trust", "env", "dev", "--strict", "--wait=60s"]);
+    let again = w.waits(&["trust", "env", "dev", "--approvals", "1", "--wait=60s"]);
     assert_eq!(again.id(), rule.id());
-    let covers = |e: &str| e.split("dev serves now (").nth(1).unwrap().split(')').next().unwrap().to_string();
+    let covers = |e: &str| e.split("what dev serves now, ").nth(1).unwrap().split(',').next().unwrap().to_string();
     assert_ne!(covers(&again.err), covers(&rule.err));
     w.approve(&rule.link).await;
     rule.end().with(0);
@@ -456,7 +457,7 @@ async fn an_environment_becomes_strict_with_what_it_serves() {
     assert!(w.ok(&["env", "show", "dev"]).contains("GET /"));
     w.run("human:morgan", &["env", "set", "dev", "--grant", "+Net<https://api.example.com>"]).with(3);
 
-    let e = w.run("human:morgan", &["trust", "env", "dev", "--strict", "--approve", "widening", "--no-wait"]).with(3);
+    let e = w.run("human:morgan", &["trust", "env", "dev", "--approvals", "1", "--approve", "widening", "--no-wait"]).with(3);
     assert!(e.out.starts_with("Change the approvals for dev: it needs an approval.\n"), "{}", e.out);
     w.svc.close().await;
 }
@@ -471,7 +472,7 @@ async fn a_merge_waits_for_an_approval_too() {
     let init = w.waits(&["trust", "init", "--wait=60s"]);
     w.set_up(&init.link).await;
     let e = init.end().with(0);
-    assert!(e.out.contains("human:morgan"), "{}", e.out);
+    assert!(e.out.contains("  Approvers  you  passkey \"My passkey\""), "{}", e.out);
 
     let agent = |args: &[&str]| w.run("agent:claude", args);
     for (branch, text) in [("polite", "hello"), ("brief", "yo")] {
@@ -511,7 +512,7 @@ async fn whatever_waits_is_in_one_list() {
     };
     w.ok(&["init"]);
     edit(&w, "human:morgan", "main", "hi", "a page");
-    let mut create = w.waits(&["env", "create", "prod", "--strict", "--grant", "Log", "--route", "GET /=home", "--wait=60s"]);
+    let mut create = w.waits(&["env", "create", "prod", "--approvals", "1", "--grant", "Log", "--route", "GET /=home", "--wait=60s"]);
     w.set_up(&create.link).await;
     create.next_link();
     w.approve(&create.link).await;
@@ -532,7 +533,7 @@ async fn whatever_waits_is_in_one_list() {
     let grant = id(w.run("human:morgan", &["env", "set", "prod", "--grant", "+Clock", "--json"]));
     let promote = id(w.run("agent:claude", &["promote", "prod", "--json"]));
     let rule: Value =
-        serde_json::from_str(&w.run("human:morgan", &["trust", "env", "prod", "--strict", "--approve", "widening", "--json"]).with(3).out).unwrap();
+        serde_json::from_str(&w.run("human:morgan", &["trust", "env", "prod", "--approvals", "1", "--approve", "widening", "--json"]).with(3).out).unwrap();
     let rule = rule["id"].as_str().unwrap();
     w.ok(&["comment", rule, "Why?"]);
     w.ok(&["request", "ask", "1", "Say good morning"]);
@@ -684,7 +685,7 @@ async fn an_environment_s_key_counts_once_it_is_approved() {
     std::fs::write(w.work.join("app.shd"), APP).unwrap();
     w.ok(&["init"]);
     w.ok(&["edit", "app.shd", "--intent", "a page"]);
-    let mut create = w.waits(&["env", "create", "prod", "--strict", "--grant", "Log", "--route", "GET /=home", "--wait=60s"]);
+    let mut create = w.waits(&["env", "create", "prod", "--approvals", "1", "--grant", "Log", "--route", "GET /=home", "--wait=60s"]);
     w.set_up(&create.link).await;
     create.next_link();
     w.approve(&create.link).await;
@@ -703,6 +704,52 @@ async fn an_environment_s_key_counts_once_it_is_approved() {
     w.approve(&again.link).await;
     again.end().with(0);
     assert_ne!(std::fs::read_to_string(&key).unwrap(), first);
+    w.svc.close().await;
+}
+
+/// The first secret of an environment brings the key that all of them are sealed to. One that is
+/// asked for while that waits is sealed to the same key, and neither is lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn first_secrets_that_wait_come_with_one_key() {
+    let mut w = World::new().await;
+    std::fs::write(w.work.join("app.shd"), APP).unwrap();
+    w.ok(&["init"]);
+    w.ok(&["edit", "app.shd", "--intent", "a page"]);
+    let mut create = w.waits(&["env", "create", "prod", "--approvals", "1", "--route", "GET /=home", "--wait=60s"]);
+    w.set_up(&create.link).await;
+    create.next_link();
+    w.approve(&create.link).await;
+    create.end().with(0);
+
+    let set = |w: &World, name: &str, more: &[&str]| {
+        let args = [&["secret", "set", "prod", name, "--for", "signing", "--no-wait"], more].concat();
+        let mut child = w.shadow("human:morgan", &args).stdin(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(b"sk_1").unwrap();
+        let o = child.wait_with_output().unwrap();
+        assert_eq!(o.status.code(), Some(3), "{}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stdout).unwrap()
+    };
+    let said = set(&w, "MAIL_KEY", &[]);
+    let waits = said.lines().last().unwrap().strip_prefix("The key that opens it is new, and in ").and_then(|l| l.strip_suffix(" until then.")).unwrap();
+    assert!(waits.starts_with(".shadow/env-keys/prod.key.") && w.work.join(waits).exists(), "{said}");
+    let other: Value = serde_json::from_str(&set(&w, "PAY_KEY", &["--json"])).unwrap();
+    let folder = w.work.join(".shadow/env-keys");
+    let keys = || std::fs::read_dir(&folder).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>();
+    assert_eq!(keys().len(), 1, "{:?}", keys());
+    let listed = w.ok(&["requests"]);
+    assert!(listed.contains("Add the secret MAIL_KEY to prod") && listed.contains("Add the secret PAY_KEY to prod"), "{listed}");
+
+    let asked: Value = serde_json::from_str(&w.ok(&["requests", "--json"])).unwrap();
+    let first = asked.as_array().unwrap().iter().find(|r| r["title"].as_str().is_some_and(|t| t.contains("MAIL_KEY"))).unwrap();
+    for id in [&first["id"], &other["request"]] {
+        let approve = w.waits(&["approve", id.as_str().unwrap(), "--wait=60s"]);
+        w.approve(&approve.link).await;
+        approve.end().with(0);
+        w.ok(&["env", "finish", "prod", id.as_str().unwrap()]);
+    }
+    assert_eq!(keys(), ["prod.key"]);
+    let has = w.ok(&["secret", "ls", "prod"]);
+    assert!(has.contains("MAIL_KEY") && has.contains("PAY_KEY") && has.ends_with("\nThe key that opens them is in .shadow/env-keys/prod.key\n"), "{has}");
     w.svc.close().await;
 }
 

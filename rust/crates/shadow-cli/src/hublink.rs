@@ -5,6 +5,7 @@
 //! project last, so a failure on the way leaves it as it was, and running the command again
 //! carries on.
 
+use crate::flags::quoted;
 use crate::switch::go_along;
 use crate::workspace::{
     Data, R, Workspace, code_is_local, env_var, err, err_help, fill_workspace, open_configured, open_workspace, read_config, remember_trust_root, write_config,
@@ -193,8 +194,8 @@ async fn bring_environments(here: &mut Workspace, there: &mut Workspace, notes: 
     let mut made = vec![];
     let who = there.identity.clone();
     for name in here.envs.list().await? {
-        if here.envs.rule(&name).await?.is_some() {
-            notes.push(format!("{name} needs approvals, so it is yours to make there: shadow env create {name} --strict"));
+        if let Some(rule) = here.envs.rule(&name).await? {
+            notes.push(format!("{name} needs approvals, so it is yours to make there: shadow env create {} --approvals {}", quoted(&name), rule.min));
             continue;
         }
         let Some((rec, _)) = here.envs.get(&name).await? else { continue };

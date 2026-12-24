@@ -11,13 +11,25 @@ use regex::Regex;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
+use shadow_core::error::{Help, ShadowError};
 use shadow_store::ObjectStore;
-use std::collections::HashSet;
 
 pub async fn load_pending_trust(store: &dyn ObjectStore, id: &str) -> Result<Option<(SignedEntry, String)>> {
     let Some(o) = store.get(&format!("pendingtrust/{id}")).await.map_err(store_err)? else { return Ok(None) };
     let se: SignedEntry = serde_json::from_str(&o.body).map_err(|e| err("integrity", format!("pendingtrust/{id} is not readable: {e}")))?;
     Ok(Some((se, o.etag)))
+}
+
+/// The change to the trust log that waits under this id, which somebody named.
+pub async fn pending_trust(store: &dyn ObjectStore, id: &str) -> Result<SignedEntry> {
+    load_pending_trust(store, id).await?.map(|(se, _)| se).ok_or_else(|| not_waiting(id))
+}
+
+/// It landed, was rejected, or never was.
+pub fn not_waiting(id: &str) -> Box<ShadowError> {
+    let mut e = err("missing", format!("no change to the trust log waits as {id}"));
+    e.help.push(Help::msg("`shadow trust pending` lists those that do"));
+    e
 }
 
 #[derive(Serialize)]
@@ -71,12 +83,6 @@ fn timeless(entry: &Value) -> Value {
     e
 }
 
-/// What to say once an entry is in the log: what it does, and which entry it is. `log`: from before.
-pub fn landed(log: &Trust, entry: &Value) -> String {
-    let what = log.describe_change(entry).into_iter().next().unwrap_or_default();
-    format!("{what}: trust entry {} is in the log", entry.get("seq").and_then(Value::as_i64).unwrap_or(0))
-}
-
 /// Add signatures to an entry and land it once enough humans signed; otherwise keep it in
 /// pendingtrust/<id> for the others.
 pub async fn sign_and_land(store: &dyn ObjectStore, log: &Trust, entry: Value, signers: &[&dyn Sign]) -> Result<Landed> {
@@ -104,7 +110,7 @@ pub async fn sign_and_land(store: &dyn ObjectStore, log: &Trust, entry: Value, s
     }
     let mut copy = Trust::load(store, Some(&log.root)).await?.ok_or_else(|| err("trust", "the trust log is gone"))?;
     let mut probe = Trust::load(store, Some(&log.root)).await?.ok_or_else(|| err("trust", "the trust log is gone"))?;
-    let message = landed(log, &entry);
+    let message = log.after(&entry);
     if let Err(e) = probe.land(se.clone(), now_ms()) {
         if probe.has(&entry) {
             return Ok(Landed { landed: true, id, message, link: None });
@@ -175,12 +181,7 @@ pub async fn ask_for_rule(store: &dyn ObjectStore, log: &Trust, who: &str, what:
         if least < 1 {
             return Err(err("usage", "a rule asks for at least 1 approval"));
         }
-        // Whoever asked for a change may be one of those who can approve.
-        let people = if not_initiator == Some(true) { most.max(2) } else { most };
-        let can = log.keys.values().filter(|k| k.kind == "human").map(|k| &k.principal).collect::<HashSet<_>>().len() as i64;
-        if people > can {
-            return Err(err("usage", format!("that takes {people} people who can approve, and only {can} can here: nothing could change {name} any more")));
-        }
+        log.can_meet(name, most, not_initiator)?;
     }
     let mut op = Map::new();
     op.insert("op".into(), json!(kind));

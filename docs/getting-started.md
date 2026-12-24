@@ -923,7 +923,7 @@ Levels live in `.shadow/config.json`, so they apply to everything you run in thi
 
 ## 9. Shipping: environments, promote and rollback
 
-An **environment** such as `prod` is a pointer to a version, plus three settings: which URL routes call which functions, which effects it grants, and how strict its policy is. Deploying is just moving that pointer, and rolling back is just moving it back.
+An **environment** such as `prod` is a pointer to a version, plus three settings: which URL routes call which functions, which effects it grants, and whose approval a change needs. Deploying is just moving that pointer, and rolling back is just moving it back.
 
 You already have one: `dev`, which `init` made and section 2 served. Give it a route to one of the notes functions, too. `promote`, `check` and `serve` use `dev` when you don't name an environment:
 
@@ -947,8 +947,17 @@ shadow promote prod
 ```
 
 ```
-created prod: grants {Db, Log}, 3 routes
-note: anyone who works on this project can change prod, agents too. To require a person's approval: shadow trust env prod --strict (needs a Hub)
+✓ Created prod
+
+  Approvals  None: anyone who works on this project can change prod, agents too
+             `shadow env set prod --approvals 1` asks for one, with a Hub
+  Grants     Db, Log
+  Routes     POST /notes/:id  notes.add
+             GET /notes/:id   notes.get
+             GET /notes       notes.count
+
+Next: shadow promote prod
+
 ✓ prod is now copper-puffin 1661fe
   + Add notes.add and 3 more
   + Change describe
@@ -963,9 +972,9 @@ note: anyone who works on this project can change prod, agents too. To require a
   all 5 tests pass
 ```
 
-First come the changes that `prod` got, and then what they mean for everyone else: its routes, and what each does with data. `+` is new, `~` is changed, `-` is gone, and `!` asks for your attention.
+After a promote come first the changes that `prod` got, and then what they mean for everyone else: its routes, and what each does with data. `+` is new, `~` is changed, `-` is gone, and `!` asks for your attention.
 
-Before moving the pointer, `promote` gathered **evidence**: it ran the tests, worked out which effects each route uses and what data it reads and writes, and checked that `prod` grants all of the effects. Every promotion is signed and chained to the one before, so the record shows what changed and when. The note comes back in section 10: for now `prod` is an ordinary environment.
+Before moving the pointer, `promote` gathered **evidence**: it ran the tests, worked out which effects each route uses and what data it reads and writes, and checked that `prod` grants all of the effects. Every promotion is signed and chained to the one before, so the record shows what changed and when. `Approvals` comes back in section 10: for now anyone can change `prod`.
 
 The next environment doesn't have to be spelled out. `shadow env create staging --like prod` gives `staging` the routes and schedules of `prod`, and those of its grants that the code it serves uses. `--route` and `--grant +Clock` add to that.
 
@@ -1044,7 +1053,7 @@ curl localhost:8080/notes/2                            # no note 2
 
 There is nothing to rebuild or reload. The old code is still in the store under its hash, so rollback is one pointer write. `shadow env show prod` shows what is live and which versions are in the rollback window.
 
-`shadow rollback prod --to <version>` goes back several versions in one step, to any in that window. Changed your mind again? `shadow forward prod` serves the version you rolled back from, and `--to` picks another one you left (`shadow env show prod` lists them). Going forward is a promote of that version, so its tests and checks run, and a strict environment asks for approval.
+`shadow rollback prod --to <version>` goes back several versions in one step, to any in that window. Changed your mind again? `shadow forward prod` serves the version you rolled back from, and `--to` picks another one you left (`shadow env show prod` lists them). Going forward is a promote of that version, so its tests and checks run, and it waits for an approval where changes need one.
 
 ### Real answers: status codes, headers and JSON
 
@@ -1579,7 +1588,7 @@ The old `Todo` has no room for `due`, so the rows lose it, but the database does
 
 `shadow forward dev` then gives the row its Friday back. It works in both directions: if the new type leaves out a field, a rollback brings its values back. Changes made in between win. A field that was changed keeps the change, and a row that was deleted stays deleted. A kept field goes for good once no version you can roll back or go forward to uses it.
 
-Without a `down`, the change is **one-way**: nothing is kept, and what `up` drops is gone. `promote` then wants `--one-way`, and on a strict environment it also asks a human. Once the table has moved to the new shape, `rollback` refuses, because the old code couldn't read it. You roll forward with a fix instead.
+Without a `down`, the change is **one-way**: nothing is kept, and what `up` drops is gone. `promote` then wants `--one-way`, and where changes need approvals it also asks a person. Once the table has moved to the new shape, `rollback` refuses, because the old code couldn't read it. You roll forward with a fix instead.
 
 **Renaming a field.** Write the old name before the field, and the rows move by themselves, in both directions:
 
@@ -1796,7 +1805,7 @@ fn bump(key: Text): Int / {Objects} {
 
 **Sealed secrets.** `Seal.seal(context, secret)` encrypts a `Secret<Text>` under the server's master key (AES-256-GCM, with `context` as additional data: say what the secret is for, such as `"backups\n" ++ name`), and `Seal.open(context, sealed)` gives it back as a `Secret<Text>`, or `Err` for another context, another key or damage. The master key is 32 bytes, base64, in `SHADOW_MASTER_KEY` (`SHADOW_HUB_MASTER_KEY` is the same setting under its older name), else in the file `shadow serve --master-key-file <path>` names (made on first use). Every machine of an app needs the same key. Tests use a fixed test key. That sealed text is how to keep a secret: a `Secret` itself can't be in a table's row, nor in what a job, a workflow or a signal carries, since those are written down as they are. A secret stays a `Secret`: `Secret.pick(s, name)` picks a field out of sealed JSON and the answer is secret too, `Secret.equals(s, text)` compares in constant time, and only `declassify` (the `Declassify` grant) lets the program see one. `Secret.map(s, f)` works inside a secret with your own pure function, so it performs `Declassify` too: the function sees the value, and a mapped first letter compared with `Secret.equals` would read the secret one letter at a time.
 
-**API keys and other secrets for an environment.** An API key is set on the environment, not in code: `shadow secret keygen prod` gives `prod` a post-quantum key pair (X-Wing: X25519 + ML-KEM-768), whose private half goes only to prod's servers. It is in `.shadow/env-keys/prod.key`, where `shadow serve prod` finds it and `shadow hub server add` takes it from (`SHADOW_ENV_KEY` holds it, or `--env-key-file <path>` names it, where that is easier). `shadow secret set prod stripeKey --for https://api.stripe.com` asks for the value without showing it (or takes it from a file: `< key.txt`), seals it on your machine to that key and stores only ciphertext, so neither the store nor the Hub can read it, and the signed environment record pins which ciphertext is current. `--for` says where the key may go: one or more origins, or `signing`. In code, `Secrets.get("stripeKey")` is a `Secret<Text>` that holds only the name: `Http.read(Stripe, Request.get("/v1/balance") |> Request.withAuth(Auth.bearer(Secrets.get("stripeKey"))))` sends it as `Authorization: Bearer` (`Auth.basic`, `Auth.header` and `Auth.query` for other APIs), and the server puts the value in only if the request goes to an origin the secret is for (and never follows a redirect). `Secrets.hmac("sha256", key, bytes)` signs and `Secrets.matches(key, text)` compares in constant time, for secrets set `--for signing`; `Secrets.deriveHmac` derives a key from one without reading it, for signing schemes such as AWS Signature Version 4. The program can't map, seal or store such a secret, and reading the value takes `declassify`, so the environment must grant the irreversible `Declassify`. Servers pick up a new value within a second, without a restart, and keep the ciphertexts beside their kept copy of the record. `shadow secret ls prod` and `shadow env show prod` list names, where each may go and who set it, never values. On a strict environment a change to a secret needs an approval like a code change does, and the approval covers exactly the ciphertext it was asked for. If you didn't wait for it, `shadow env finish prod <request>` writes it once it is approved. In tests each secret is a placeholder named for it.
+**API keys and other secrets for an environment.** An API key is set on the environment, not in code: `shadow secret set prod stripeKey --for https://api.stripe.com` asks for the value without showing it (or takes it from a file: `< key.txt`), seals it on your machine and stores only ciphertext, so neither the store nor the Hub can read it, and the signed environment record pins which ciphertext is current. The first secret of `prod` makes the key pair that all of them are sealed to (post-quantum, X-Wing: X25519 + ML-KEM-768). Its private half goes only to prod's servers: it is in `.shadow/env-keys/prod.key`, where `shadow serve prod` finds it and `shadow hub server add` takes it from (`SHADOW_ENV_KEY` holds it, or `--env-key-file <path>` names it, where that is easier). It is nowhere else, so keep it. `shadow secret keygen prod --force` makes another one, and then each secret has to be set again. `--for` says where the key may go: one or more origins, or `signing`. In code, `Secrets.get("stripeKey")` is a `Secret<Text>` that holds only the name: `Http.read(Stripe, Request.get("/v1/balance") |> Request.withAuth(Auth.bearer(Secrets.get("stripeKey"))))` sends it as `Authorization: Bearer` (`Auth.basic`, `Auth.header` and `Auth.query` for other APIs), and the server puts the value in only if the request goes to an origin the secret is for (and never follows a redirect). `Secrets.hmac("sha256", key, bytes)` signs and `Secrets.matches(key, text)` compares in constant time, for secrets set `--for signing`; `Secrets.deriveHmac` derives a key from one without reading it, for signing schemes such as AWS Signature Version 4. The program can't map, seal or store such a secret, and reading the value takes `declassify`, so the environment must grant the irreversible `Declassify`. Servers pick up a new value within a second, without a restart, and keep the ciphertexts beside their kept copy of the record. `shadow secret ls` lists names, where each may go and who set it, never values, for all environments or for the one you name. Where changes need approvals, a change to a secret needs one like a code change does, and the approval covers exactly the ciphertext it was asked for. If you didn't wait for it, `shadow env finish prod <request>` writes it once it is approved. In tests each secret is a placeholder named for it.
 
 **Keys and signatures.** `Signing.newKey()` (effect `Random`) makes a hybrid key, Ed25519 and ML-DSA-65 together, kept as a `Secret<Text>` (PEM text), which `Seal.seal` can store. `Signing.publicKey(key)` answers `ed25519+mldsa65:<base64url>.<base64url>`, `Signing.sign(key, bytes)` a signature with both parts (`<ed25519>.<mldsa65>`, base64url), and `Signing.verify(publicKey, bytes, sig)` checks it, true only if both parts check. Ed25519-only keys made before (`ed25519:<base64url>`) still sign and verify. `Signing.sshsig(key, bytes, namespace)` signs as an SSHSIG with the key's Ed25519 half, since SSH signatures have no post-quantum form yet, which `Sshsig.verify(sig, bytes, namespace, publicKeyLine)` checks (answering the key id). The key never leaves its `Secret`. What is signed is usually canonical JSON: `Json.canonical(j)` is exactly what hashes and signatures are computed over, and `Json.without(j, field)` drops one field. `Hash.of(j)` is the content hash this build writes (`sh1_...`); check a stored hash with `Hash.matches(h, j)`, which uses the version `h` names, never by comparing it with `Hash.of`.
 
@@ -2175,7 +2184,7 @@ Two things happened:
 
 Here is the uncomfortable part. On this store nothing stops the agent from adding that `--grant` itself. `--as agent:helper` and `human:local` are only labels: anything that can run commands in your terminal can type any name it likes, and it can read every file you can. A name isn't a person.
 
-So a **strict** environment asks for something an agent can't produce: a person touching their own security key, or approving with a passkey in a browser. A small service checks every write, so a change only lands with that approval. It takes three steps.
+So an environment can ask for something an agent can't produce: the approval of a person, who touches their own security key or uses their passkey in a browser. A small service checks every write, so a change only lands with that approval. It takes three steps.
 
 **1. Put the store behind a Hub.** In a second terminal, in the same folder:
 
@@ -2205,19 +2214,26 @@ export SHADOW_STORE_TOKEN=shd_<the admin token it printed>
 
 **2. Say who counts as a human.** This is the *trust root*: the first entry of a signed log of people and their keys. Pick one way:
 
-- **A passkey.** Run `shadow trust init --human human:you`: it opens the setup page in your browser and waits until you approved there with your passkey. (The link to that page is also in `.shadow/service/setup-link`.)
-- **A security key** with SSH. Make an SSH key that lives on it with `ssh-keygen -t ed25519-sk -O verify-required`, then run `shadow trust init --human human:you --key ~/.ssh/id_ed25519_sk` and touch the key when it blinks.
-- **Just trying it out?** `shadow trust init --human human:you --dev` uses a software key. Nothing checks for a person then, so a dev root is only for learning.
+- **A passkey.** Run `shadow trust init --human you`: it opens the setup page in your browser and waits until you approved there with your passkey. (The link to that page is also in `.shadow/service/setup-link`.)
+- **A security key** with SSH. Make an SSH key that lives on it with `ssh-keygen -t ed25519-sk -O verify-required`, then run `shadow trust init --human you --key ~/.ssh/id_ed25519_sk` and touch the key when it blinks.
+- **Just trying it out?** `shadow trust init --human you --dev` uses a key in a file. A Hub takes no such key from outside, so run this in a third terminal, in the same folder but without `SHADOW_STORE`. Nobody has to be there to approve then, so it is only for learning.
 
 ```
-trust root sh1_ffa709386e69c9ca1c3599fe15e8cea7
-  1 entry; threshold 1 person; touch required
-  keys:
-    human:you            human sk-ssh-ed25519@openssh.com  SHA256:2GmzyOUsOxmybPeqs/205ia++vf+2vFfK7+qhVjGvvE
-pinned in .shadow/config.json. Give this root to every machine that verifies: SHADOW_TRUST_ROOT=sh1_ffa709386e69c9ca1c3599fe15e8cea7
+✓ You can approve changes now
+
+  Approvers  you  security key  SHA256:2GmzyOUsOxmyb…
+  Approvals  dev          None
+             prod         None
+             branch main  1 approval for an agent's changes
+             trust log    1 approval for every change
+  Trust log  1 change, the last one just now
+             root sh2_3ccfa3f0285f5faf8f002e5204aac210f9a14bd1fc12ac588586242b46634d2d
+
+Add another key now, or losing this one locks you out: shadow trust add-key you --key <file>
+Give each server the root, and it takes no other log than this one: SHADOW_TRUST_ROOT=sh2_3ccfa3f0285f5faf8f002e5204aac210f9a14bd1fc12ac588586242b46634d2d
 ```
 
-Every machine that runs your code checks records against this root hash, so a different root swapped in later is noticed.
+`shadow trust` shows this again at any time. Every machine that runs your code checks records against this root hash, so a different root swapped in later is noticed.
 
 To have those machines check the service's signature too, name the service in the log with `shadow trust hub` (sign it the same way). From then on a server that pins only `SHADOW_TRUST_ROOT` refuses any environment record the service didn't sign.
 
@@ -2289,16 +2305,17 @@ Type the code your terminal shows, never one from a message or a link: the code 
 
 A version has the same name there as in your terminal, such as `proud-raven e2654d`, with a square in a color of its own to tell it apart.
 
-**3. Make `prod` strict.**
+**3. Ask for an approval of each change to `prod`.**
 
 ```sh
-shadow trust env prod --strict
+shadow env set prod --approvals 1
 ```
 
 ```
-prod already serves copper-puffin 1661fe. Signing this also approves that version as it is; every change after it needs approval.
+Signing this also approves prod as it is now:
+  It serves copper-puffin 1661fe.
   prod may use Db and Log.
-Require approvals for prod: trust entry 1 is in the log
+✓ prod needs 1 approval for every change
 ```
 
 Until now anybody could change what `prod` may use, its secrets and its settings, so what is set by then is listed for whoever signs, and so is code that may do something other than it says. For an environment that serves nothing yet, the approval of its first version shows it.
@@ -2384,7 +2401,7 @@ Waiting · Ctrl-C to stop, it stays open
 ✓ Approved by you.
 ```
 
-Every command that needs an approval does so: merging a request, setting a secret, making an environment strict, enrolling an agent's key. `--wait` (or `--wait=10m`) has an agent or a script wait the same way, and `--no-wait` never waits.
+Every command that needs an approval does so: merging a request, setting a secret, changing what an environment asks for, enrolling an agent's key. `--wait` (or `--wait=10m`) has an agent or a script wait the same way, and `--no-wait` never waits.
 
 What makes this hold:
 
@@ -2393,10 +2410,10 @@ What makes this hold:
 - **The touch is the proof.** The service only counts signatures that carry the key's "a person was present" flag, from keys in the trust log. An agent can mint as many keys named `human:you` as it likes; none of them are enrolled.
 - **The service makes the change itself.** `shadow promote`, `rollback` and `env set` only ask it to. It works out what `prod` would serve, checks that, and writes both the request that waits for you and, once you approved, the new version. It takes neither from a client.
 - **What a review says is checked first.** Before it asks, the service saves the code that a change brings again from its own text, and holds each new library against its signed release. What doesn't come out the same is at the top of the review, under `NOT CONFIRMED`, and needs an approval under every rule. A merge request into a branch that needs approvals says it too.
-- **Readers check too.** `shadow serve` and every other command refuse a strict environment whose record isn't covered by approvals, so writing around the service doesn't help. What nobody approves, a server doesn't take from the record: it asks the approved router for the routes' settings, runs only functions of the approved version for jobs that waited, and goes by the pictures and styles that the promote made only if it knows the service's key (`shadow trust hub`). Without that it makes them itself, when somebody first asks for them.
+- **Readers check too.** `shadow serve` and every other command refuse an environment that needs approvals when its record isn't covered by them, so writing around the service doesn't help. What nobody approves, a server doesn't take from the record: it asks the approved router for the routes' settings, runs only functions of the approved version for jobs that waited, and goes by the pictures and styles that the promote made only if it knows the service's key (`shadow trust hub`). Without that it makes them itself, when somebody first asks for them.
 - **Going back needs no new approval** when people approved that version with the policy, settings and secrets that `prod` has now. It comes back with what they approved for it: a grant that a later version was given goes with that version, and `rollback` says so. If the policy, a setting or a secret changed since, going back waits for a person too.
 - **No is an answer too.** `shadow reject req_55cd3cc0ad29b776 "not before Monday"` closes a request: approvals no longer count for it, and asking again says who rejected it and why. Only a person can open it again with `shadow reopen`, when a person rejected it.
-- **Riskier changes need more people.** Once two or more people are enrolled, code that can reach an effect that can't be undone (`Net`, `Declassify`) needs two of them, and the person who asked for the change can't be the only one who approves it. Add a person with `shadow trust add-key human:sam --key <their key>`.
+- **Riskier changes need more people.** Once two or more people are enrolled, code that can reach an effect that can't be undone (`Net`, `Declassify`) needs two of them, and the person who asked for the change can't be the only one who approves it. Add a person with `shadow trust add-key sam --key <their key>`.
 
 For real protection, run the service where the agent's files aren't: another machine, a container, or a separate user account. `shadow hub serve --dir <path>` serves a store anywhere, `--public-url` and `--tls-cert`/`--tls-key` put it behind HTTPS, and `shadow hub token <principal> --scopes runtime` makes a read-only token for a machine that only runs code.
 
@@ -2419,10 +2436,10 @@ The effect `Db<bookings>` says that a route may use the table `bookings`. It doe
 
 ### Ask only about the changes that matter
 
-`shadow trust env prod --strict` has a person approve every change to `prod`. Once agents promote many small changes a day, most of them say nothing new to whoever reads them. A rule can ask for less:
+With `--approvals 1` a person approves every change to `prod`. Once agents promote many small changes a day, most of them say nothing new to whoever reads them. A rule can ask for less:
 
 ```sh
-shadow trust env prod --strict --approve widening --writes payments
+shadow env set prod --approvals 1 --approve widening --writes payments
 ```
 
 Now a change waits for a person when it lets `prod` do more:
@@ -2451,11 +2468,13 @@ shadow env set prod --route "GET /stats=notes.count" --as agent:helper
 ```
 
 ```
-updated prod: grants {Db, Log, Net<https://chat.example>}
-staged route changes (live at the next promote, which needs a human's approval): +GET /stats
+✓ Changed prod
+  + GET /stats  notes.count
+
+Next: shadow promote prod, which changes its routes
 ```
 
-Nothing that `prod` serves has changed yet. `shadow env show prod` lists the route as staged. The next `shadow promote prod` runs the tests, works out the new route's effects, and waits for your approval (`new routes: GET /stats`). Pointing a route at a different function works the same way. Removing a route is staged as well. A rollback puts back exactly the routes that were served before.
+Nothing that `prod` serves has changed yet: `shadow env show prod` says that the route starts at the next promote. That one, `shadow promote prod`, runs the tests, works out the new route's effects, and waits for your approval (`+ GET /stats  reads the key-value store`). Pointing a route at a different function works the same way. So does taking one away. A rollback puts back exactly the routes that were served before.
 
 ### Servers: where your app runs
 
@@ -2514,9 +2533,9 @@ Give `shadow check`, `promote`, `rollback`, `jobs` and `gc` the same `--data` (o
 
 ### Hashes, signatures and how code is kept
 
-- **Hashes name their version.** New code is hashed as `sh2_` (all 256 bits of SHA-256). Stores made with older builds use `sh1_` (cut to 128 bits), which stays readable; `shadow store rehash` moves a store over in one step, and on a strict environment that step takes one approval. Approvals still waiting at the switch have to be given again, and cached test results run once more.
+- **Hashes name their version.** New code is hashed as `sh2_` (all 256 bits of SHA-256). Stores made with older builds use `sh1_` (cut to 128 bits), which stays readable; `shadow store rehash` moves a store over in one step, which takes one approval where changes need them. Approvals still waiting at the switch have to be given again, and cached test results run once more.
 - **Signatures survive a broken algorithm.** New software keys and Hub keys sign with Ed25519 and ML-DSA-65 together, so a signature holds as long as either algorithm does, and passkeys that offer ML-DSA are preferred. `shadow trust algorithms` decides which signature algorithms count for people (`--human`), agents (`--agent`) and the Hub (`--hub`), retires one (`--retire`: no new keys, old signatures stay valid) or distrusts a broken one everywhere at once (`--distrust`), and can require post-quantum signatures (`--require-post-quantum on`). It is a signed entry in the trust log like any other, and it refuses a policy that would leave nobody able to sign.
-- **What a key signed outlives it.** An agent's enrolled key ends after 30 days (`shadow agent enroll agent:claude --ttl 90d`), or when somebody revokes it (`shadow trust revoke <keyId>`). It changes nothing from then on, and the environments that it changed before stay as they are until somebody else changes them. Enrolling the agent again gives it a new key. To keep somebody out without a Hub, take away their access to the store too: environments there take changes signed with any key.
+- **What a key signed outlives it.** An agent's enrolled key ends after 30 days (`shadow agent enroll agent:claude --ttl 90d`), or when somebody revokes it (`shadow trust revoke claude`, with a name or the beginning of a key's id). It changes nothing from then on, and the environments that it changed before stay as they are until somebody else changes them. Enrolling the agent again gives it a new key. To keep somebody out without a Hub, take away their access to the store too: environments there take changes signed with any key.
 - **Code is kept in packs.** A new workspace keeps its code in zstd-compressed packs (store format 2) instead of one object per definition, and `shadow store upgrade` moves an older store over. On the Hub's own codebase, loading it from a remote store got about ten times faster and the local store about six times smaller. `shadow store repack` merges packs and `shadow store info` reports what a store holds. Older builds can't read an upgraded store, and a store a Hub serves stays as it is until Hubs offer packs.
 
 ---
@@ -2635,7 +2654,7 @@ Nobody's work is silently overwritten, and lines that only stand next to each ot
 }
 ```
 
-The agent acts as `agent:claude`. It can do everything you've done in this guide, and on a strict environment its promotes become requests: the MCP tool hands back the request and the approval link to pass on to you, never a command that approves. Only your key or passkey can do that.
+The agent acts as `agent:claude`. It can do everything you've done in this guide, and where changes need approvals its promotes become requests: the MCP tool hands back the request and the approval link to pass on to you, never a command that approves. Only your key or passkey can do that.
 
 **Requests into main.** Once a project has a trust root, an agent's changes reach `main` through a request that a person approves. The agent works on its own branch and runs `shadow request open agent/x`, with a title when the branch has more than one change: `shadow request open agent/x "Remind people of their todos"`. You read it as any other, with its docs and whether the result typechecks and passes its tests, and approve it with `shadow approve <n>` or on its page. Then you or the agent can merge it: `shadow request merge <n>`. Once you asked for changes, no agent can, until you say that it looks good. Your own edits to `main` need no approval. A change records who wrote it, and the Hub takes from an agent's token only changes an agent wrote: give an agent with its own token the same name in `SHADOW_AS` (as above). `shadow trust branch main --approvals 2 --always` asks for two people on every change, and `shadow trust branch main --off` drops the rule.
 
@@ -2883,7 +2902,7 @@ fn email.viaResend<a, e>(f: fn() -> a / {Email, e}): a / {Net<Resend>, Secrets, 
 }
 ```
 
-`Http.send(origin, request)` sends a request the program built and gives back `Ok(response)`, or `Err` with an `HttpFailure` when no answer came (`TimedOut`, `Unreachable`, `TooLarge` and so on); a 404 or 500 is still a response. `Request.withAuth(Auth.bearer(secret))` adds a key, and the server puts it on the wire only if the secret is for that origin, so the code never reads it (`Auth.basic`, `Auth.header` and `Auth.query` cover other APIs). `Http.send` performs `Net<origin>`, which can't be undone, so the environment has to grant it, promoting code that newly reaches it needs a person's approval on a strict environment, a transaction refuses it, and in a workflow it carries an `Idempotency-Key`. A route that sends a welcome mail is `email.viaResend(fn() => users.welcome(to))`; a test handles `Email` with a fake that records what it would have sent instead. In tests, `Http.send` itself sends nothing and answers, as JSON, the request it would have sent.
+`Http.send(origin, request)` sends a request the program built and gives back `Ok(response)`, or `Err` with an `HttpFailure` when no answer came (`TimedOut`, `Unreachable`, `TooLarge` and so on); a 404 or 500 is still a response. `Request.withAuth(Auth.bearer(secret))` adds a key, and the server puts it on the wire only if the secret is for that origin, so the code never reads it (`Auth.basic`, `Auth.header` and `Auth.query` cover other APIs). `Http.send` performs `Net<origin>`, which can't be undone, so the environment has to grant it, promoting code that newly reaches it needs a person's approval where changes need them, a transaction refuses it, and in a workflow it carries an `Idempotency-Key`. A route that sends a welcome mail is `email.viaResend(fn() => users.welcome(to))`; a test handles `Email` with a fake that records what it would have sent instead. In tests, `Http.send` itself sends nothing and answers, as JSON, the request it would have sent.
 
 Libraries like this, with an effect and providers for the usual services, are meant to be published like any other (section 13).
 
@@ -2913,7 +2932,7 @@ fn recent(): List<Todo> / {Db<todos>} { newest(todos, 10) }
 
 `Table<k, r>` is short for `Table<k, r, {Db}>`.
 
-**Addresses known only as the program runs.** A webhook your users register, or a link to preview, has no origin you could declare. `Origin.parse(url)` makes one as the program runs, and a call on it performs `Net<public>` (or `Http<public>` for a read): it may reach any address on the public internet, and nothing else. The server resolves the name itself, refuses loopback, private and link-local addresses (the cloud's metadata service among them) and ports other than 80 and 443, and connects only to the address it checked. A bare `Http` or `Net` grant reaches public addresses in the same way; only a grant that names an origin reaches a private one, such as a database on your internal network. It does so for code that says it: a function that calls the origin by its name (`Net<Db>`), or one that says a bare `Net`, as a driver does that connects to whatever origin it is given. An address made as the program runs never gets there, whatever the environment grants to other code. So a strict environment (section 10) asks a person before it gets one, also beside `Http<public>`. Since it is an effect, the escape hatch shows up like any other: in signatures, in `shadow find '!Net'` and in the review before a promote.
+**Addresses known only as the program runs.** A webhook your users register, or a link to preview, has no origin you could declare. `Origin.parse(url)` makes one as the program runs, and a call on it performs `Net<public>` (or `Http<public>` for a read): it may reach any address on the public internet, and nothing else. The server resolves the name itself, refuses loopback, private and link-local addresses (the cloud's metadata service among them) and ports other than 80 and 443, and connects only to the address it checked. A bare `Http` or `Net` grant reaches public addresses in the same way; only a grant that names an origin reaches a private one, such as a database on your internal network. It does so for code that says it: a function that calls the origin by its name (`Net<Db>`), or one that says a bare `Net`, as a driver does that connects to whatever origin it is given. An address made as the program runs never gets there, whatever the environment grants to other code. So an environment that needs approvals (section 10) asks a person before it gets one, also beside `Http<public>`. Since it is an effect, the escape hatch shows up like any other: in signatures, in `shadow find '!Net'` and in the review before a promote.
 
 ```shadow
 fn hooks.deliver(url: Text, body: Text): Result<Response, HttpFailure> / {Net<public>} {
@@ -3042,7 +3061,7 @@ The checker follows labelled data and enforces a few rules:
 
   `Secrets.matches(Secrets.get("webhook"), given)` needs no `asPublic`: nothing there has a label, and code can't take a `Secret` apart. Wrapping labelled data in a `Secret` doesn't take its label off, and neither does sealing it. How long code takes, and whether it fails on its own, as in a division by zero, is not checked.
 
-Printing a value with a derived `Show` masks labelled fields: `Member { apiKey: <masked>, email: <masked>, id: "m1" }`. When labelled data really may go somewhere, say why in the code with `asPublic(value, "reason")`, as in `asPublic(Response.json(201, m), "a new key, shown once to its owner")`. It performs the irreversible `Declassify` effect, so it appears in the effect delta, and in approvals on strict environments. The reason is recorded, never the value.
+Printing a value with a derived `Show` masks labelled fields: `Member { apiKey: <masked>, email: <masked>, id: "m1" }`. When labelled data really may go somewhere, say why in the code with `asPublic(value, "reason")`, as in `asPublic(Response.json(201, m), "a new key, shown once to its owner")`. It performs the irreversible `Declassify` effect, so it appears in the effect delta, and in approvals. The reason is recorded, never the value.
 
 The review of a change says where labelled data goes: which fields a route answers with, which it sends to which server, and what the code calls public and why (section 10, *What a change does with your data*). It also says which data has lost its label.
 
@@ -3393,7 +3412,7 @@ The project keeps a few **blessed libraries** under `shadowlang/*`, such as `sha
 
 ### Libraries and environments
 
-When a promote changes which library code is served, the evidence says so: which library, which versions, who signed it and what it may do. On a strict environment, code from a publisher that environment has never served needs a person's approval, and the approval screen shows the publisher:
+When a promote changes which library code is served, the evidence says so: which library, which versions, who signed it and what it may do. Where changes need approvals, code from a publisher that the environment has never served needs one, and the approval screen shows the publisher:
 
 ```
   ! library greetings: you/greetings 1.0.0 added, signed by SHA256:GNDke0DT... (a publisher this environment has not served before), may perform {Log}
@@ -3524,7 +3543,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Docs | `/// text` above a definition (code blocks are checked, `[name]` links follow renames), `doc namespace` for an overview page, guides in `docs/*.md`, `shadow doc name`; `shadow guide words` for this guide |
 | History | `shadow log [branch]`, `shadow diff a b`. A version goes by its name (`keen-meadow`), the first digits of its hash, or a branch or environment that has it |
 | Branches | `shadow switch name` (work on it here, a new one or one that is there: your files go along), `shadow fork [from] new` (make one and stay on yours), `shadow merge from [into]`, `shadow branches` (what each has now, and how far that is ahead of `main` or behind it), `shadow branch rm name` or `rm --merged` (delete one, or all that `main` has everything of), `shadow branch restore [name]` (bring one back; alone, which ones there are), `shadow changes [branch]`, `shadow pick <change> --into <branch>`, `shadow back-out <change>` |
-| Environments | `shadow env ls` (what each serves, and how far that is behind `main`), `shadow env create/set/show`, `shadow env rm <env> [--force]` (deletes its pointer, so `env ls` no longer lists it; its data under `data/<env>/` stays. Strict environments are refused: make one relaxed with `shadow trust env <env> --relaxed` first. One that serves code needs `--force`, since a server following it keeps serving that version until it restarts. Behind a Hub this needs an admin token.) |
+| Environments | `shadow env ls` (what each serves, and how far that is behind `main`), `shadow env create/set/show`, `shadow env rm <env> [--force]` (deletes its pointer, so `env ls` no longer lists it; its data under `data/<env>/` stays. One whose changes need approvals is refused: take that off first with `shadow env set <env> --approvals 0`. One that serves code needs `--force`, since a server following it keeps serving that version until it restarts. Behind a Hub this needs an admin token.) |
 | Ship | `shadow check [env]`, `shadow promote [env] [--grant effect] [--one-way] [--notify url]`, `shadow rollback env [--to version]`, `shadow forward env [--to version]`, `shadow serve [env] --port N [--host 127.0.0.1] [--log json] [--tls-cert c.pem --tls-key k.pem] [--db postgres://...]` (env defaults to `dev`; health at `/.well-known/shadow/health`) |
 | Where app data lives | SQLite at `.shadow/data/<env>/app.db` on the serving machine, files beside it; `--data <folder or volume>` (or `SHADOW_DATA`) moves the folder, `--db postgres://...` (or `SHADOW_DB`) uses your own managed Postgres, a bucket in `--data` for files when several machines serve one env (tables then need `--db`). Never in the Hub. The same flags for `check`, `promote`, `rollback`, `jobs` and `gc` |
 | Routers | `shadow env set env --router function` (its routes come from `function(): Router` at each promote; an environment that never had a route takes those of `router()` by itself), `--no-router`, `--unroute "GET /path"`; `shadow env show env` says what runs for each route, and which answer through an `impl Respond` (more than 20 are only counted: add `--routes`) |
@@ -3532,10 +3551,10 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Workflows | `shadow workflows [env]`, `shadow workflows cancel env run` (grant `Workflows` to start them) |
 | Data upkeep | `shadow gc [env] [--events 7d] [--files 1d] [--dry-run]` (with the server's `--data` or `--db`) |
 | Requests | `shadow requests [env]` (merge requests, changes to environments and to who approves what), `shadow request open [<branch>] ["title"]` (by itself the one you are on), `shadow request show [<id>] [name..]`, `shadow request comment/ask/looks-good/revise/merge/reject/close/reopen [<id>]`, `shadow approve [<id>]`. Without an id they are about the request of your branch |
-| Approvals | `--wait` or `--no-wait` on any command that needs one, `shadow env finish <env> <id>` once it is approved, `shadow trust branch <branch> [--approvals N] [--always] [--not-initiator] \| --off` |
+| Approvals | `--wait` or `--no-wait` on any command that needs one, `shadow env finish <env> <id>` once it is approved, `shadow env set <env> --approvals N` (0 for none) with `--approve widening`, `--writes table`, `--not-initiator`, `shadow trust branch <branch> [--approvals N] [--always] [--not-initiator] \| --off`, `shadow trust` (who can approve, and what needs it) |
 | Store in a bucket | `SHADOW_STORE=s3://bucket/prefix` (or `r2://`, `gs://`, or `?endpoint=` for any S3-compatible service) with `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, `shadow hub check`, `shadow hub serve --objects <bucket>` |
-| Secrets | `shadow secret keygen env`, `shadow secret set env name --for https://api.example` (or `--for signing`; type the value when asked, or give a file: `< key.txt`), `shadow secret ls env`, `shadow secret rm env name` |
-| Strict environments | `shadow hub serve`, `shadow trust init --human human:you --key <key>`, `shadow trust env env --strict [--approve widening] [--writes table]`, `shadow trust hub`, `shadow trust show`, `shadow hub token <who> --env dev` |
+| Secrets | `shadow secret set env name --for https://api.example` (or `--for signing`; type the value when asked, or give a file: `< key.txt`), `shadow secret ls [env]`, `shadow secret rm env name`, `shadow secret keygen env --force` (another key: each has to be set again) |
+| Who approves | `shadow hub serve`, `shadow trust init --human you [--key <key>]`, `shadow trust add-key <name>`, `shadow trust revoke <name>`, `shadow trust hub`, `shadow hub token <who> --env dev` |
 | Shadow Hub | `shadow hub login <address>`, `shadow hub`, `shadow hub project create [<org>/<name>]`, `shadow hub project ls`, `shadow clone <org>/<name>`, `shadow hub use <org>/<name>`, `shadow hub open`, `shadow hub token create <agent:name>`, `shadow hub logout`; in a browser: `/signup`, `/signin`, `/account`, `/<org>`, `/<org>/<project>` (environments, promotions, tokens, trust), `/<org>/<project>/code`, `/search` |
 | Servers | `shadow hub server add [<user@host>] [--env prod]` (over SSH, or a line to run there), `shadow hub server ls`, `shadow hub server update <user@host>`, `shadow hub server rm <name>`, `shadow hub join <token> --hub <address>` on the machine itself |
 | Libraries | `shadow lib ls`, `shadow lib add owner/name [--allow "Log"]`, `shadow lib show std`, `shadow lib diff/upgrade/remove alias`, `shadow lib test alias`, `shadow lib verify`, `shadow lib publish owner/name 1.0.0`, `shadow lib propose owner/name 1.0.0`, `shadow lib proposed`, `shadow lib handover owner/name`, `shadow lib search` (registry from `SHADOW_REGISTRY` or `--registry`; `shadowlang/*` needs none) |

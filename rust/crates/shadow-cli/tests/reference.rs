@@ -210,9 +210,8 @@ fn run_steps(work: &Path, bin: &[String], steps: &[Vec<&str>], env: &[(&str, Str
     out
 }
 
-/// The last one is a version as people read it: `keen-meadow 29cf17`.
-const HASHES: &str =
-    r"req_[0-9a-f]{16}|#[0-9a-f]{10}\b|sh2_[0-9a-f]{64}|sh1_[0-9a-f]{32}|SHA256:[A-Za-z0-9+/]{43}|\b[0-9a-f]{24}\b|\b[a-z]+-[a-z]+ [0-9a-f]{6}\b";
+/// The last one is a version as people read it: `keen-meadow 29cf17`. Keys are cut for them.
+const HASHES: &str = r"req_[0-9a-f]{16}|#[0-9a-f]{10}\b|sh2_[0-9a-f]{64}|sh1_[0-9a-f]{32}|SHA256:[A-Za-z0-9+/]{43}|SHA256:[A-Za-z0-9+/]{13}…|\b[0-9a-f]{24}\b|\b[a-z]+-[a-z]+ [0-9a-f]{6}\b";
 
 fn tokens(steps: &[Step]) -> HashSet<String> {
     let re = Regex::new(HASHES).unwrap();

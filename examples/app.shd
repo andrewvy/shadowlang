@@ -1,23 +1,19 @@
-// A tiny users API. Load it with: shadow edit examples/app.shd
+// A tiny users API. Load it with: shadow save examples/app.shd
 
-//@ greet sh1_c1ec180f449e449e2886edac1510ea6c
 fn greet(name: Text): Text {
   "Hello, " ++ name ++ "!"
 }
 
-//@ api.hello sh1_ec9a14b5c6b16b98851eced85d2e1734
 fn api.hello(name: Text): Text {
   greet(name)
 }
 
-//@ api.createUser sh1_bf05fb388645072fde62bc9f19008a03
 fn api.createUser(id: Text, name: Text): Text / {Db, Log} {
   Db.put("user:" ++ id, name);
   Log.info("created user " ++ id);
   "created " ++ id
 }
 
-//@ api.getUser sh1_fd1e596daf1389a6852a1d7559863b85
 fn api.getUser(id: Text): Text / {Db} {
   match Db.get("user:" ++ id) {
     Some(name) => greet(name),
@@ -25,17 +21,14 @@ fn api.getUser(id: Text): Text / {Db} {
   }
 }
 
-//@ api.countUsers sh1_a96753ff99a5671389cbde3daef200e3
 fn api.countUsers(): Text / {Db} {
   Int.toText(List.length(Db.keys("user:"))) ++ " users"
 }
 
-//@ greetsByName sh1_35ed8f7ef12769fa8e7f1745731ae38c
 test greetsByName {
   greet("Ada") == "Hello, Ada!"
 }
 
-//@ createThenGet sh1_72ab37b0ea389951280f9f83eb6c2e49
 test createThenGet {
   let _ = api.createUser("1", "Grace");
   api.getUser("1") == "Hello, Grace!"
