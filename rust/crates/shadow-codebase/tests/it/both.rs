@@ -1,7 +1,7 @@
 //! What two changes did to one definition is put together where it fits.
 
 use crate::orders::Rng;
-use shadow_codebase::{Codebase, EditRequest, EditResult, NsMap};
+use shadow_codebase::{Codebase, EditRequest, EditResult, NsMap, PatchOp};
 use shadow_store::MemoryStore;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -396,6 +396,230 @@ async fn an_impl_and_who_may_look_inside() {
     assert_eq!(view(&mut cb, "main", "Id").await, "opaque type Id = {\n  by: Text,\n  raw: Int\n} for id.next, id.of, id.raw");
 }
 
+async fn rename(cb: &mut Codebase, branch: &str, from: &str, to: &str) {
+    let renames = vec![(from.to_string(), to.to_string())];
+    cb.edit(branch, &EditRequest { renames, author: format!("human:{branch}"), intent: format!("{to}, not {from}"), ..Default::default() }).await.unwrap();
+}
+
+/// What the tests of new names begin with.
+const SHOP: &str = "fn price(n: Int): Int {\n  let each = 5;\n  let shipping = 3;\n  n * each + shipping\n}\nfn total(n: Int): Int { price(n) + 1 }\n";
+
+/// `price` of `SHOP` with other numbers, by a name.
+fn price(name: &str, each: i32, shipping: i32) -> String {
+    format!("fn {name}(n: Int): Int {{\n  let each = {each};\n  let shipping = {shipping};\n  n * each + shipping\n}}")
+}
+
+/// No conflict, no to-do, and `names` is all there is.
+async fn is_whole(cb: &mut Codebase, r: &EditResult, all: &[&str]) {
+    assert!(r.todos.is_empty(), "{:?}", r.todos);
+    assert_eq!(held(cb, "main").await, [""; 0]);
+    let ns = names(cb, "main").await;
+    let mut there: Vec<&String> = ns.keys().collect();
+    there.sort();
+    assert_eq!(there, all);
+}
+
+#[tokio::test]
+async fn a_new_name_goes_with_what_the_other_side_changed() {
+    // Whoever did it first, and whoever merges it.
+    for first in ["main", "feature"] {
+        for renames in ["main", "feature"] {
+            let mut cb = two(SHOP, "fn a(): Int { 1 }", "fn b(): Int { price(2) }").await;
+            for who in [first, if first == "main" { "feature" } else { "main" }] {
+                if who == renames {
+                    rename(&mut cb, who, "price", "cost").await;
+                } else {
+                    edit(&mut cb, who, &(price("price", 7, 3) + "\nfn twice(n: Int): Int { price(n) * 2 }")).await;
+                }
+            }
+            let r = merged(&mut cb).await;
+            assert_eq!(both(&r), ["cost"], "{first} {renames}");
+            // It is told as what the merge did, and not as code that only followed.
+            assert!(!r.ops.iter().any(|op| matches!(op, PatchOp::Propagate { name, .. } if name == "cost")), "{:?}", r.ops);
+            is_whole(&mut cb, &r, &["a", "b", "cost", "total", "twice"]).await;
+            assert_eq!(view(&mut cb, "main", "cost").await, price("cost", 7, 3));
+            for (name, code) in [("total", "cost(n) + 1"), ("twice", "cost(n) * 2"), ("b", "cost(2)")] {
+                let text = view(&mut cb, "main", name).await;
+                assert!(text.contains(code), "{text}");
+            }
+            let ns = names(&mut cb, "main").await;
+            assert!(shadow_lang::core::direct_deps(&cb.get_def(&ns["total"]).await.unwrap()).0.contains(&ns["cost"]));
+        }
+    }
+}
+
+#[tokio::test]
+async fn both_sides_change_what_one_of_them_renamed() {
+    let mut cb = two(SHOP, &price("price", 7, 3), "fn b(): Int { 1 }").await;
+    rename(&mut cb, "main", "price", "cost").await;
+    edit(&mut cb, "main", &price("cost", 5, 4)).await;
+    rename(&mut cb, "main", "cost", "fee").await;
+    let r = merged(&mut cb).await;
+    assert_eq!(both(&r), ["fee"]);
+    is_whole(&mut cb, &r, &["b", "fee", "total"]).await;
+    assert_eq!(view(&mut cb, "main", "fee").await, price("fee", 7, 4));
+    let c = cb.changes("main", 1).await.unwrap().changes.remove(0);
+    assert_eq!(c.intent, "Keep both changes to fee");
+    // Both go on from there, one of them by yet another name.
+    edit(&mut cb, "feature", &price("fee", 8, 4)).await;
+    rename(&mut cb, "main", "fee", "rate").await;
+    let r = merged(&mut cb).await;
+    assert_eq!(both(&r), ["rate"]);
+    assert_eq!(view(&mut cb, "main", "rate").await, price("rate", 8, 4));
+    is_whole(&mut cb, &r, &["b", "rate", "total"]).await;
+}
+
+#[tokio::test]
+async fn whoever_still_uses_the_old_name_goes_on_changing_it() {
+    // main merges, and the branch goes on with the old name without having that.
+    let mut cb = two(SHOP, &price("price", 7, 3), "fn b(): Int { 1 }").await;
+    rename(&mut cb, "main", "price", "cost").await;
+    assert_eq!(both(&cb.merge("feature", "main", "human:morgan").await.unwrap()), ["cost"]);
+    edit(&mut cb, "feature", &(price("price", 9, 3) + "\nfn more(n: Int): Int { price(n) + 2 }")).await;
+    edit(&mut cb, "main", &price("cost", 7, 6)).await;
+    let r = merged(&mut cb).await;
+    assert_eq!(both(&r), ["cost"]);
+    is_whole(&mut cb, &r, &["b", "cost", "more", "total"]).await;
+    assert_eq!(view(&mut cb, "main", "cost").await, price("cost", 9, 6));
+}
+
+#[tokio::test]
+async fn the_old_name_may_be_something_else_by_now() {
+    let mut cb = two(SHOP, &(price("price", 7, 3) + "\nfn twice(n: Int): Int { price(n) * 2 }"), "fn b(): Int { 1 }").await;
+    rename(&mut cb, "main", "price", "cost").await;
+    edit(&mut cb, "main", "fn price(n: Int): Int {\n  let each = 5;\n  let shipping = 3;\n  cost(n) - each - shipping\n}").await;
+    let r = merged(&mut cb).await;
+    assert_eq!(both(&r), ["cost"]);
+    is_whole(&mut cb, &r, &["b", "cost", "price", "total", "twice"]).await;
+    assert_eq!(view(&mut cb, "main", "cost").await, price("cost", 7, 3));
+    let text = view(&mut cb, "main", "price").await;
+    assert!(text.contains("let each = 5;") && text.contains("cost(n) - each"), "{text}");
+    // What the branch calls `price` is the one that it knew.
+    assert!(view(&mut cb, "main", "twice").await.contains("cost(n) * 2"));
+}
+
+#[tokio::test]
+async fn two_that_trade_their_names_keep_what_the_other_side_changed() {
+    let base = price("low", 1, 1) + "\n" + &price("high", 9, 9) + "\nfn of(n: Int): Int { low(n) - high(n) }";
+    let mut cb = two(&base, &(price("low", 2, 1) + "\n" + &price("high", 8, 9)), "fn b(): Int { 1 }").await;
+    for (from, to) in [("low", "other"), ("high", "low"), ("other", "high")] {
+        rename(&mut cb, "main", from, to).await;
+    }
+    let r = merged(&mut cb).await;
+    assert_eq!(both(&r), ["high", "low"]);
+    is_whole(&mut cb, &r, &["b", "high", "low", "of"]).await;
+    assert_eq!(view(&mut cb, "main", "high").await, price("high", 2, 1));
+    assert_eq!(view(&mut cb, "main", "low").await, price("low", 8, 9));
+    assert!(view(&mut cb, "main", "of").await.contains("high(n) - low(n)"));
+}
+
+#[tokio::test]
+async fn a_new_name_stays_a_conflict_where_people_have_to_say() {
+    // One spot changed two ways, by two names.
+    let mut cb = two(SHOP, &price("price", 7, 3), "fn b(): Int { 1 }").await;
+    rename(&mut cb, "main", "price", "cost").await;
+    edit(&mut cb, "main", &price("cost", 6, 3)).await;
+    let r = merged(&mut cb).await;
+    assert_eq!((both(&r), held(&mut cb, "main").await), (vec![], vec!["price".to_string()]));
+
+    // Two names, and a change besides.
+    let mut cb = two(SHOP, &price("price", 7, 3), "fn b(): Int { 1 }").await;
+    cb.fork("main", "third").await.unwrap();
+    rename(&mut cb, "main", "price", "cost").await;
+    rename(&mut cb, "third", "price", "fee").await;
+    cb.merge("third", "main", "human:morgan").await.unwrap();
+    let r = merged(&mut cb).await;
+    assert_eq!((both(&r), held(&mut cb, "main").await), (vec![], vec!["price".to_string()]));
+
+    // Renamed and then deleted, while somebody changes it.
+    let mut cb = two(SHOP, &price("price", 7, 3), "fn total(n: Int): Int { n }").await;
+    rename(&mut cb, "main", "price", "cost").await;
+    cb.edit("main", &EditRequest { deletes: vec!["cost".into()], author: "human:main".into(), intent: "gone".into(), ..Default::default() }).await.unwrap();
+    let r = merged(&mut cb).await;
+    assert_eq!((both(&r), held(&mut cb, "main").await), (vec![], vec!["price".to_string()]));
+
+    // The change doesn't fit what the other side did besides the new name.
+    let base = "fn f(a: Int): Int {\n  let x = a + 1;\n  let y = a + 2;\n  x * 2\n}\nfn g(a: Int): Int {\n  let x = 1;\n  let y = 1;\n  x + a + y\n}\n";
+    let other = "fn f(a: Int): Int {\n  let x = a + 1;\n  let y = a + 2;\n  x * 2 + y\n}\nfn g(a: Int): Int {\n  let x = 7;\n  let y = 1;\n  x + a + y\n}\n";
+    let mut cb = two(base, other, "fn b(): Int { 1 }").await;
+    for (from, to) in [("f", "ff"), ("g", "gg")] {
+        rename(&mut cb, "main", from, to).await;
+    }
+    edit(&mut cb, "main", "fn ff(a: Int): Int {\n  let x = a + 1;\n  x * 2\n}").await;
+    let r = merged(&mut cb).await;
+    assert_eq!((both(&r), held(&mut cb, "main").await), (vec!["gg"], vec!["f".to_string()]));
+}
+
+#[tokio::test]
+async fn a_name_that_was_free_again_is_no_conflict_later() {
+    // main put a change and a new name together. A branch that only knew of the new name uses the old
+    // one for something else.
+    let mut cb = two(SHOP, &price("price", 7, 3), "fn b(): Int { 1 }").await;
+    rename(&mut cb, "main", "price", "cost").await;
+    cb.fork("main", "third").await.unwrap();
+    cb.merge("feature", "main", "human:morgan").await.unwrap();
+    edit(&mut cb, "third", "fn price(): Text { \"free\" }").await;
+    let r = cb.merge("third", "main", "human:morgan").await.unwrap();
+    is_whole(&mut cb, &r, &["b", "cost", "price", "total"]).await;
+    assert_eq!(view(&mut cb, "main", "cost").await, price("cost", 7, 3));
+    assert!(view(&mut cb, "main", "price").await.contains("free"));
+}
+
+#[tokio::test]
+async fn a_type_with_a_new_name_gets_the_field_that_the_other_side_adds() {
+    let base = "type Book = { title: Text }\nfn book(t: Text): Book {\n  Book { title: t }\n}\nfn say(b: Book): Text {\n  b.title\n}\n";
+    let more = "type Book = { title: Text, year: Int }\nfn book(t: Text): Book {\n  Book { title: t, year: 1965 }\n}\n";
+    let mut cb = two(base, more, "fn b(): Int { 1 }").await;
+    rename(&mut cb, "main", "Book", "Novel").await;
+    rename(&mut cb, "main", "book", "novel").await;
+    let r = merged(&mut cb).await;
+    assert_eq!(both(&r), ["Novel", "novel"]);
+    is_whole(&mut cb, &r, &["Novel", "b", "novel", "say"]).await;
+    assert_eq!(view(&mut cb, "main", "novel").await, "fn novel(t: Text): Novel {\n  Novel { title: t, year: 1965 }\n}");
+}
+
+#[tokio::test]
+async fn an_impl_and_attributes_go_along_with_the_new_name_of_their_type() {
+    let base = r#"type form.Label = { text: Text }
+impl FieldAttribute<form.Label> {}
+fn form.label(text: Text): form.Label { form.Label { text: text } }
+type Book = { #[form.label("Title")] title: Text }
+trait Say<a> { fn say(x: a): Text }
+impl Say<Book> { fn say(x: Book): Text { x.title } }
+table books: Table<Int, Book>
+"#;
+    let other =
+        base.replace("title: Text }", "title: Text, #[default(0), form.label(\"Year\")] year: Int }").replace("{ x.title }", "{ \"“\" ++ x.title ++ \"”\" }");
+    let mut cb = two(base, &other, "fn b(): Int { 1 }").await;
+    rename(&mut cb, "main", "Book", "Novel").await;
+    rename(&mut cb, "main", "books", "novels").await;
+    let r = merged(&mut cb).await;
+    assert_eq!(both(&r), ["Attributes.Novel", "Novel", "Say.Novel"]);
+    is_whole(&mut cb, &r, &["Attributes.Novel", "FieldAttribute.form.Label", "Novel", "Say", "Say.Novel", "b", "form.Label", "form.label", "novels"]).await;
+    let ns = names(&mut cb, "main").await;
+    let docs = cb.doc_map("main").await.unwrap();
+    let novel = cb.view_with_docs(&ns, &docs, "Novel").await.unwrap();
+    assert!(novel.contains("#[default(0), form.label(\"Year\")] year: Int") && novel.contains("#[form.label(\"Title\")] title"), "{novel}");
+    assert!(view(&mut cb, "main", "Say.Novel").await.contains("\"“\" ++ x.title"));
+}
+
+#[tokio::test]
+async fn taking_back_what_was_put_together_with_a_new_name() {
+    for out in ["the new name", "the change"] {
+        let mut cb = two(SHOP, "fn a(): Int { 1 }", "fn b(): Int { 1 }").await;
+        let on = edit(&mut cb, "feature", &price("price", 7, 3)).await;
+        rename(&mut cb, "main", "price", "cost").await;
+        let renamed = cb.changes("main", 1).await.unwrap().changes.remove(0).id;
+        cb.merge("feature", "main", "human:morgan").await.unwrap();
+        let c = if out == "the new name" { renamed } else { cb.change_id(on.patch.as_deref().unwrap()).await.unwrap() };
+        let r = cb.back_out(&c, "main", true, "human:morgan").await.unwrap();
+        let (name, each) = if out == "the new name" { ("price", 7) } else { ("cost", 5) };
+        is_whole(&mut cb, &r, &if name == "price" { ["a", "b", "price", "total"] } else { ["a", "b", "cost", "total"] }).await;
+        assert_eq!(view(&mut cb, "main", name).await, price(name, each, 3), "{out}");
+        assert!(view(&mut cb, "main", "total").await.contains(&format!("{name}(n) + 1")));
+    }
+}
+
 /// What a branch of the random test has of what somebody wrote last: when that was, and what.
 type Has = BTreeMap<(usize, &'static str), (usize, String)>;
 
@@ -423,9 +647,6 @@ async fn people_who_keep_to_their_own_lines_are_never_asked() {
         for step in 1..=24 {
             let who = WHO[rng.below(3)];
             let i = rng.below(4);
-            // A new name for what somebody else changes at the same time is a conflict.
-            let newest = |k: &(usize, &str)| of.values().all(|has| has[k].0 <= of[who][k].0);
-            let (is_free, is_known) = (of[who].keys().filter(|k| k.0 == i).all(newest), newest(&(i, "name")));
             let has = of.get_mut(who).unwrap();
             let name = has[&(i, "name")].1.clone();
             match rng.below(8) {
@@ -446,7 +667,8 @@ async fn people_who_keep_to_their_own_lines_are_never_asked() {
                     assert!(r.todos.is_empty(), "{did:#?}\n{:?}", r.todos);
                     merges += usize::from(!r.both.is_empty());
                 }
-                3 if who == "main" && is_free => {
+                // The others change it at the same time, and may not know of the name yet.
+                3 if who == "main" => {
                     let to = format!("f{i}v{step}");
                     did.push(format!("{who}: {name} is {to}"));
                     cb.edit(who, &EditRequest { renames: vec![(name, to.clone())], author: "human:main".into(), intent: to.clone(), ..Default::default() })
@@ -454,9 +676,9 @@ async fn people_who_keep_to_their_own_lines_are_never_asked() {
                         .unwrap();
                     has.insert((i, "name"), (step, to));
                 }
-                _ if !is_known => {}
-                // One more of the numbers at the end, or another line that may call other code.
-                4 => {
+                // One more of the numbers at the end, which only one of them adds to. Where two did, people
+                // say which comes first.
+                4 if who == "one" => {
                     did.push(format!("{who}: {name} adds {step}"));
                     let code = view(&mut cb, who, &name).await;
                     let at = code.rfind(']').unwrap();

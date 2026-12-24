@@ -22,7 +22,7 @@ use crate::edit::{Edited, PatchOp};
 use crate::friends::is_pair;
 use crate::names::{Came, Refs};
 use crate::{CbResult, Codebase, EditResult, NsMap, err, err_with, obj};
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shadow_core::error::{DiagParts, Help, ShadowError};
@@ -47,6 +47,17 @@ pub struct Undo {
     /// no such name). This has the last word on them, as on the names it moves.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub kept: IndexMap<String, Option<String>>,
+}
+
+/// Which definition something is, whatever it is called: the change that added it, and as what.
+pub(super) type Thing<'a> = (&'a str, &'a str);
+
+/// A definition as a change left it.
+#[derive(Clone)]
+pub(super) struct Left<'a> {
+    pub(super) by: &'a Change,
+    pub(super) name: String,
+    pub(super) hash: String,
 }
 
 /// A set of changes in the order they apply, and which of them are in effect. Each goes by its
@@ -122,13 +133,73 @@ impl<'a> Standing<'a> {
     /// The changes that moved `name` last, of all or of those that one change and any of some
     /// others know of: none of them knows of another. The one made first is first.
     pub(super) fn last_to_move(&self, name: &str, shared: Option<(&[&Change], &Change)>) -> Vec<&'a Change> {
-        let known = |c: &Change| self.known(self.at[c.id.as_str()]);
-        let shared = shared.map(|(some, one)| (some.iter().map(|c| known(c)).collect::<Vec<_>>(), known(one)));
-        let among = |i: &usize| shared.as_ref().is_none_or(|(some, one)| one.has(*i) && some.iter().any(|k| k.has(*i)));
+        let among = self.among(shared);
         let of = self.movers.get(name).into_iter().flatten().copied().filter(among).collect();
         let mut last: Vec<&Change> = self.last(of).into_iter().map(|i| self.order[i]).collect();
         last.sort_by_key(|c| c.order_key());
         last
+    }
+
+    /// Those of all changes, or of those that one change and any of some others know of.
+    fn among<'b>(&'b self, shared: Option<(&[&Change], &Change)>) -> impl Fn(&usize) -> bool + use<'a, 'b> {
+        let known = |c: &Change| self.known(self.at[c.id.as_str()]);
+        let shared = shared.map(|(some, one)| (some.iter().map(|c| known(c)).collect::<Vec<_>>(), known(one)));
+        move |i| shared.as_ref().is_none_or(|(some, one)| one.has(*i) && some.iter().any(|k| k.has(*i)))
+    }
+
+    /// Which definition change `c` leaves as `name`.
+    pub(super) fn thing(&self, c: &Change, name: &str) -> Option<Thing<'a>> {
+        self.origin(name, self.known(self.at[c.id.as_str()])).pop()
+    }
+
+    /// The names that a definition ever had which some change calls `name`, and of others that had
+    /// one of these.
+    pub(super) fn names_with(&self, name: &str) -> IndexSet<String> {
+        let mut out = IndexSet::from([name.to_string()]);
+        let mut next = 0;
+        while let Some(n) = out.get_index(next).cloned() {
+            for m in self.placers.get(n.as_str()).into_iter().flatten().flat_map(|i| &self.order[*i].moves) {
+                if let Move::Rename { from, to, .. } = m
+                    && (*from == n || *to == n)
+                {
+                    out.extend([from.clone(), to.clone()]);
+                }
+            }
+            next += 1;
+        }
+        out
+    }
+
+    /// What the changes that touched a definition last left, as in [`Standing::last_to_move`]:
+    /// one that has all its `names` among these. None if one of them took it away.
+    pub(super) fn last_of(&self, thing: Thing, names: &IndexSet<String>, shared: Option<(&[&Change], &Change)>) -> Option<Vec<Left<'a>>> {
+        let movers: BTreeSet<usize> = names.iter().filter_map(|n| self.movers.get(n)).flatten().copied().filter(self.among(shared)).collect();
+        let (mut last, mut out) = (vec![], vec![]);
+        for i in movers.into_iter().rev() {
+            if last.iter().any(|o| self.known(*o).has(i)) {
+                continue;
+            }
+            let is = |name: &str, known: &Marks| self.origin(name, known).pop() == Some(thing);
+            let touched: Vec<(String, Option<String>)> =
+                self.order[i].touches().into_iter().filter(|(n, _)| names.contains(n)).map(|(n, (_, is))| (n, is)).collect();
+            let mut left = touched.iter().filter_map(|(n, h)| Some((n, h.as_ref()?))).filter(|(n, _)| is(n, self.known(i)));
+            match (left.next(), left.next()) {
+                (Some((name, hash)), None) => out.push(Left { by: self.order[i], name: name.clone(), hash: hash.clone() }),
+                (Some(_), Some(_)) => return None,
+                (None, _) => {
+                    let mut before = Marks::default();
+                    self.deps[i].iter().for_each(|d| before.add(self.known(*d).clone()));
+                    if touched.iter().any(|(n, _)| is(n, &before)) {
+                        return None;
+                    }
+                    // It touched another one that had this name.
+                    continue;
+                }
+            }
+            last.push(i);
+        }
+        out.sort_by_key(|l| l.by.order_key());
+        Some(out)
     }
 
     /// Those of some changes that none of the others knows of.
@@ -201,7 +272,7 @@ impl<'a> Standing<'a> {
     /// Which definition whoever knows only of the changes `known` calls `name`: the change that
     /// added it, and as what. Before that, the last first, whoever gave it another name, as that
     /// may have made a copy.
-    fn origin<'b>(&self, name: &'b str, known: &Marks) -> Vec<(&'a str, &'a str)>
+    fn origin<'b>(&self, name: &'b str, known: &Marks) -> Vec<Thing<'a>>
     where
         'a: 'b,
     {

@@ -407,7 +407,7 @@ async fn changes_to_different_names_merge_the_same_in_any_order() {
 #[tokio::test]
 async fn the_last_changes_of_a_name_are_those_no_other_builds_on() {
     let mut conflicts = 0;
-    for round in 1..=12 {
+    for round in 1..=30 {
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ round);
         let mut cb = fresh().await;
         cb.edit("main", &source(START)).await.unwrap();

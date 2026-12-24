@@ -1259,10 +1259,11 @@ pub fn names_text(v: &View, indent: &str) -> Vec<String> {
                 (_, None) => "-",
                 _ => "~",
             };
-            let note = match (&n.renamed_from, n.derived) {
-                (Some(f), _) => format!("  (renamed from {f})"),
-                _ if v.writes.contains_key(&n.name) => format!("  ({} changed it too, and both changes are kept)", v.request.target),
-                (None, true) => "  (follows)".into(),
+            let too = v.writes.contains_key(&n.name).then(|| format!("{} changed it too, and both changes are kept", v.request.target));
+            let notes: Vec<String> = n.renamed_from.iter().map(|f| format!("renamed from {f}")).chain(too).collect();
+            let note = match notes.join("; ") {
+                n if !n.is_empty() => format!("  ({n})"),
+                _ if n.derived => "  (follows)".into(),
                 _ => String::new(),
             };
             t.push(format!("{indent}{mark} {}{note}", n.name));

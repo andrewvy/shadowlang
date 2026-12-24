@@ -5,7 +5,7 @@
 use crate::requests::{approve, edit, fresh, opening, person, root};
 use async_trait::async_trait;
 use serde_json::json;
-use shadow_codebase::{Codebase, Held};
+use shadow_codebase::{Codebase, EditRequest, Held};
 use shadow_core::StoredObject;
 use shadow_deploy::requests::{self, View};
 use shadow_deploy::{NS_MERGE, SoftwareSigner, Trust};
@@ -132,6 +132,43 @@ async fn an_approval_lasts_while_code_that_it_calls_changes() {
     assert_eq!((names(&now.both), now.mergeable), (vec!["many"], true), "{:?}", now.blocked);
     assert_ne!(now.result.as_ref().unwrap().2["many"], v.result.as_ref().unwrap().2["many"]);
     requests::merge(&mut cb, Some(&trust), 1, "agent:claude").await.unwrap();
+}
+
+/// One side changes it and the other gives it a new name: that is both changes as well.
+#[tokio::test]
+async fn a_new_name_beside_a_change_is_approved_by_someone_who_saw_it() {
+    let ada = person("human:ada", 1);
+    let trust = root(&[&ada], shadow_deploy::default_branch_rules());
+    for renames in ["amount", "main"] {
+        let mut cb = fresh().await;
+        edit(&mut cb, "main", WORDS, "Words for numbers", "human:ada").await;
+        cb.fork("main", "amount").await.unwrap();
+        for (branch, author) in [("amount", "agent:claude"), ("main", "human:bo")] {
+            if branch == renames {
+                let renames = vec![("many".to_string(), "amount".to_string())];
+                cb.edit(branch, &EditRequest { renames, author: author.into(), intent: "Say amount".into(), ..Default::default() }).await.unwrap();
+            } else {
+                edit(&mut cb, branch, &WORDS.replace("lots", "plenty"), "Say plenty", author).await;
+            }
+            if branch == "amount" {
+                requests::open(&mut cb, &opening("amount", "Amounts"), author, None).await.unwrap();
+                let v = requests::view(&mut cb, Some(&trust), 1).await.unwrap();
+                approved_by(&mut cb, &trust, &ada, &v).await;
+                assert!(stands(&mut cb, &trust).await.0);
+            }
+        }
+        let v = requests::view(&mut cb, Some(&trust), 1).await.unwrap();
+        assert_eq!((names(&v.both), names(&v.held)), (vec!["amount"], vec![]));
+        assert_eq!(stands(&mut cb, &trust).await, (false, vec![], vec!["amount".into()]));
+        let screen = requests::review_text(&v);
+        let from = if renames == "amount" { "renamed from many; " } else { "" };
+        assert!(screen.contains(&format!("  ~ amount  ({from}main changed it too, and both changes are kept)\n")), "{screen}");
+        approved_by(&mut cb, &trust, &ada, &v).await;
+        requests::merge(&mut cb, Some(&trust), 1, "agent:claude").await.unwrap();
+        let main = cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap();
+        assert_eq!(main.keys().collect::<Vec<_>>(), ["amount"]);
+        assert!(cb.view(&main, "amount").await.unwrap().contains("plenty"));
+    }
 }
 
 #[tokio::test]

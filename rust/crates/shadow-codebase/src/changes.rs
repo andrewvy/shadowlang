@@ -371,7 +371,7 @@ pub struct Preview {
 impl Preview {
     /// How the target's code becomes what it is after the merge.
     pub fn ops(&self) -> Vec<PatchOp> {
-        let written = self.changes.iter().flat_map(Change::names).collect();
+        let written = self.changes.iter().flat_map(Change::names).chain(self.both.iter().map(|h| h.name.clone())).collect();
         ns_ops(&self.before, &self.ns, &written, |n| self.before.written().get(n) != self.ns.written().get(n))
     }
 
@@ -850,6 +850,28 @@ impl<'a> Step<'a> {
         }
         self.applied.push(m);
     }
+
+    /// Have a name hold what `p` says, whatever the changes made of it.
+    fn place(&mut self, p: &'a Placed<'a>) {
+        match &p.is {
+            Some((is, m)) => {
+                self.ns.insert(p.name.clone(), is.hash.clone());
+                self.wrote.insert(p.name.clone(), Wrote { by: is.by, name: &is.name, since: (&is.by.id, &is.name) });
+                self.applied.push(m);
+            }
+            None => {
+                self.ns.shift_remove(&p.name);
+                self.wrote.shift_remove(&p.name);
+            }
+        }
+    }
+}
+
+/// What a name holds that is in conflict, while it is worked out what it should ([`both`]).
+struct Placed<'a> {
+    name: String,
+    /// A version that a change left, maybe under another name, and that as a move.
+    is: Option<(undo::Left<'a>, Move)>,
 }
 
 /// What an operation answers that has nothing to do on a branch.
@@ -1328,18 +1350,19 @@ impl Codebase {
     /// Apply changes, in this order, to a namespace that has the changes `there`: all their moves,
     /// then once the callers of what they moved, and their own new definitions where a name these
     /// use holds another hash here. A move on a held name is applied only for the candidate the
-    /// namespace holds. `moved` is what [`Graph::analyze`] says of the whole set.
-    pub(crate) async fn apply_changes(
+    /// namespace holds. `moved` is what [`Graph::analyze`] says of the whole set, but for what `placed`
+    /// says.
+    async fn apply_changes(
         &mut self,
         before: NsMap,
         order: &[String],
         g: &Graph,
         there: &HashSet<String>,
-        moved: &Moved,
+        (moved, placed): (&Moved, &[Placed<'_>]),
     ) -> CbResult<(NsMap, Vec<Todo>)> {
         let contested = g.contested(moved);
         let mut renames = Renames::default();
-        if there.iter().any(|id| g.nodes[id].moves.iter().any(|m| matches!(m, Move::Rename { .. }))) {
+        if !placed.is_empty() || there.iter().any(|id| g.nodes[id].moves.iter().any(|m| matches!(m, Move::Rename { .. }))) {
             g.order(there).iter().for_each(|id| renames.add(&g.nodes[id], &contested));
         }
         let known = renames.known_to(there.iter());
@@ -1351,6 +1374,7 @@ impl Codebase {
             c.moves.iter().for_each(|m| step.apply(c, m, &contested.does(&c.id, m)));
             renames.add(c, &contested);
         }
+        placed.iter().for_each(|p| step.place(p));
         let moves: Vec<&Move> = order.iter().flat_map(|id| &g.nodes[id].moves).collect();
         self.remount_step(&before, &mut step, &moves, &moved.held).await?;
         let now = |c: &Change, n: &str| renames.now(n, &renames.known[c.id.as_str()], &step.ns).to_string();
@@ -1465,7 +1489,7 @@ impl Codebase {
         let all = g.closure(heads);
         let order = g.order(&all);
         let moved = self.analyze(&g, &all).await?;
-        let r = self.apply_changes(NsMap::new(), &order, &g, &HashSet::new(), &moved).await;
+        let r = self.apply_changes(NsMap::new(), &order, &g, &HashSet::new(), (&moved, &[])).await;
         if r.is_err() {
             self.unsent.clear();
         }
@@ -1675,8 +1699,8 @@ impl Codebase {
         let all: HashSet<String> = have.union(&new).cloned().collect();
         let moved = self.analyze(&g, &all).await?;
         let base = self.ready_for((dst, set, before), &have, &g, &moved).await?;
-        let (ns, todos) = self.add_changes(base, &g, &all, &moved).await?;
-        let (made, both) = self.put_together((&g, &all, &new), &moved, &ns, author).await?;
+        let (ns, todos) = self.add_changes(base, &g, &all, (&moved, &[])).await?;
+        let (made, both) = self.put_together((dst, set, before), (&g, &all, &new, &have), &moved, &ns, author).await?;
         let joined = Joined { new: g.order(&new), g, made: vec![], all, moved, ns, todos, both: vec![] };
         if made.is_empty() {
             return Ok(Some(joined));
@@ -1689,7 +1713,7 @@ impl Codebase {
         g.nodes.extend(made.into_iter().map(|c| (c.id.clone(), c)));
         let moved = self.analyze(&g, &all).await?;
         let base = self.ready_for((dst, set, before), &have, &g, &moved).await?;
-        match self.add_changes(base, &g, &all, &moved).await {
+        match self.add_changes(base, &g, &all, (&moved, &[])).await {
             Ok((ns, todos)) => Ok(Some(Joined { g, made: ids, all, moved, ns, todos, both, ..joined })),
             Err(e) if is_store_err(&e) => Err(e),
             // All that was in the way is a conflict, and stays one.
@@ -1740,7 +1764,7 @@ impl Codebase {
         let before = self.get_ns(&dst.ns).await?;
         let joined = self.join((dst, &set, &before), incoming, author).await.inspect_err(|_| self.unsent.clear())?;
         let Some(Joined { g, new, made, all, moved, ns, todos, both }) = joined else { return Ok(Some(nothing(dst))) };
-        let written: HashSet<String> = new.iter().flat_map(|id| g.nodes[id].names()).collect();
+        let written: HashSet<String> = new.iter().chain(&made).flat_map(|id| g.nodes[id].names()).collect();
         let mut ops = ns_ops(&before, &ns, &written, |n| before.written().get(n) != ns.written().get(n));
         ops.extend(self.list_ops(&before, &ns).await?);
         let cs: Vec<&Change> = new.iter().map(|id| &g.nodes[id]).collect();
@@ -1785,7 +1809,13 @@ impl Codebase {
     }
 
     /// Apply the changes `set` has and a branch, as `ready_for` gives it, lacks.
-    async fn add_changes(&mut self, (base, there): (NsMap, HashSet<String>), g: &Graph, set: &HashSet<String>, moved: &Moved) -> CbResult<(NsMap, Vec<Todo>)> {
+    async fn add_changes(
+        &mut self,
+        (base, there): (NsMap, HashSet<String>),
+        g: &Graph,
+        set: &HashSet<String>,
+        moved: (&Moved, &[Placed<'_>]),
+    ) -> CbResult<(NsMap, Vec<Todo>)> {
         let rest: HashSet<String> = set.difference(&there).cloned().collect();
         self.apply_changes(base, &g.order(&rest), g, &there, moved).await
     }

@@ -2490,7 +2490,7 @@ Once `main` has all of a branch, the list only names it, and `shadow branch rm -
 
 ### Merging
 
-Two people may change the same definition. Where they changed different spots of it, such as two new routes in one `router`, the merge keeps both changes and says so. Changes to different definitions never get in each other's way, not even when their lines stand next to each other. Docs, guides and what is `pub` come along: if both sides changed the same doc, the branch you merge wins.
+Two people may change the same definition. Where they changed different spots of it, such as two new routes in one `router`, the merge keeps both changes and says so. Where one side renamed a definition and the other changed it, it has the new name and the change. Changes to different definitions never get in each other's way, not even when their lines stand next to each other. Docs, guides and what is `pub` come along: if both sides changed the same doc, the branch you merge wins.
 
 Where both changed the same spot, or the two changes don't check together, you decide. The merge shows what the other side did, and the branch keeps both versions. Put the two changes together in your file and save that one by its name, `shadow save app.shd`: this settles it, also when you leave the file as it is. Until then `save` and `pull` say which names are open, and nothing that uses one can be promoted.
 
