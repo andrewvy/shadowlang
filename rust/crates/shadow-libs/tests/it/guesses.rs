@@ -22,6 +22,12 @@ type State = | Open | Closed
 type Id = | Id(Int)
 type Cart = { items: List<Int> }
 type Pet = { name: Text, age: Int }
+type Circle = { r: Int }
+type Shape = | Round(Circle) | Flat
+type Figure = | Circle | Square
+type Event = | Click | Typed(Text) | Sent(Text)
+type Tree<a> = | Leaf(a) | Node(List<Tree<a>>)
+type Money = { cents: Int }
 table users: Table<Text, User>
 fn Cart.total(c: Cart): Int { List.sum(c.items) }
 fn shopView(): Html { <p>Hi</p> }
@@ -31,9 +37,10 @@ fn one(): Int { 1 }
 fn load(): Result<Int, Text> { Ok(1) }
 fn fetch(): Result<Int, HttpError> { Ok(1) }
 fn local.take(n: Int): Int { n }
+fn page(r: Request): Response { Response.text(200, Request.path(r)) }
 "#;
 
-const GIVEN: &str = "t: Text, n: Int, b: Bool, xs: List<Int>, ts: List<Text>, o: Option<Int>, r: Result<Int, Text>, d: Dec, j: Json, m: Map<Text, Int>, u: User, person: User, name: Text, age: Int, c: Cart, i: Id, st: State, day: Date, at: Instant, h: Html, by: Bytes, key: Secret<Text>, req: Request, res: Response, local: Text, friend: Option<User>, found: Result<User, Text>, all: List<User>";
+const GIVEN: &str = "t: Text, n: Int, b: Bool, xs: List<Int>, ts: List<Text>, o: Option<Int>, r: Result<Int, Text>, d: Dec, j: Json, m: Map<Text, Int>, u: User, person: User, name: Text, age: Int, c: Cart, i: Id, st: State, day: Date, at: Instant, h: Html, by: Bytes, key: Secret<Text>, req: Request, res: Response, local: Text, friend: Option<User>, found: Result<User, Text>, all: List<User>, round: Circle, money: Money, route: Route, router: Router";
 
 /// Names that nothing has.
 const NAMES: &[Guess] = &[
@@ -60,6 +67,14 @@ const NAMES: &[Guess] = &[
     ("Int / {Log}", "logger.warning(t); 1", "it is called `Log.warn` here", "Log.warn(t); 1"),
     ("Int / {Clock}", "Date.now()", "it is called `Clock.now` here", "Clock.now()"),
     ("Unit / {Db}", "Table.set(users, t, u)", "it is called `Table.put` here", "Table.put(users, t, u)"),
+    ("Route", "Router.get(\"/\", page)", "it is called `Route.get` here", "Route.get(\"/\", page)"),
+    ("Router", "Router.new([route])", "it is called `Router.routes` here", "Router.routes([route])"),
+    // Types as functions.
+    ("Text", "Text(n)", "it is called `Text.of` here", "Text.of(n)"),
+    ("Option<Int>", "Int(t)", "it is called `Text.toInt` here", "Text.toInt(t)"),
+    ("Option<Dec>", "Dec(t)", "it is called `Dec.parse` here", "Dec.parse(t)"),
+    ("Json", "Json(n)", "it is called `Json.from` here", "Json.from(n)"),
+    ("Router", "Router([route])", "it is called `Router.routes` here", "Router.routes([route])"),
     // Names that std had before.
     ("List<Int>", "List.unique(xs)", "it is called `List.dedup` here", "List.dedup(xs)"),
     ("List<Text>", "std.Text.graphemes(t)", "it is called `Text.chars` here", "Text.chars(t)"),
@@ -85,6 +100,8 @@ const NAMES: &[Guess] = &[
 const WORDS: &[Guess] = &[
     ("Int", "panic(\"no\")", "a function that can fail gives a `Result<Int, Text>`", ""),
     ("Response", "Http.post(\"https://example.com\", \"a\")", "declare `origin Api = \"https://api.example.com\"`, then call `Http.send(", ""),
+    ("Response", "Response(t)", "`Response.text(200, \"hi\")` answers with a text", ""),
+    ("Option<Int>", "Option(n)", "`Some(x)`, or `None`", ""),
     ("Bool", "Text.isEmpty(t)", "`t == \"\"`", ""),
     ("Bool", "std.Dec.lessThan(d, d)", "`a < b` says whether `a` is less", ""),
     ("List<Int>", "List.compact([o])", "`List.filterMap(xs, fn(x) => x)`", ""),
@@ -168,6 +185,10 @@ const VALUES: &[Guess] = &[
     ("Html", "\"<p>Hi</p><p>Ho</p>\"", "write the markup itself, without quotes", ""),
     ("Html", "\"<!DOCTYPE html><html></html>\"", "a page is `Html.page(\"Title\", <p>..</p>)`", ""),
     ("Html", "[h, h]", "put the pieces together", "Html.fragment([h, h])"),
+    ("Response", "404", "an answer is more than its status", ""),
+    ("Router", "[route]", "make a router of the routes", "Router.routes([route])"),
+    ("Router", "route", "make a router of the route", "Router.routes([route])"),
+    ("Route", "router", "`Router.nest(\"/path\", router)` makes a route of a router", ""),
     // Where there may be no value.
     ("Result<Int, Text>", "n", "wrap the value in `Ok`", "Ok(n)"),
     ("Result<Int, Text>", "\"no\"", "wrap the error in `Err`", "Err(\"no\")"),
@@ -216,6 +237,15 @@ const VALUES: &[Guess] = &[
     ("Int", "match st { \"open\" => 1, _ => 2 }", "the cases of `State` are no texts: write `Open`", ""),
     ("Int", "i", "take out what is in the `Id`", "match i { Id(value) => value }"),
     ("Id", "5", "wrap the value in `Id`", "Id(5)"),
+    ("Shape", "round", "wrap the value in `Round`", "Round(round)"),
+    ("Tree<Int>", "n", "wrap the value in `Leaf`", "Leaf(n)"),
+    ("Patch<Text>", "t", "wrap the value in `Set`", "Set(t)"),
+    ("Event", "t", "each of `Typed(..)`, `Sent(..)` holds a `Text`: write the one that is meant", ""),
+    ("Figure", "round", "`Circle` is a case of `Figure` that holds nothing", ""),
+    ("Money", "n", "make a `Money` of it", "Money { cents: n }"),
+    ("Int", "money + 1", "take its `cents`", "money.cents + 1"),
+    ("Int", "if u { 1 } else { 2 }", "take its `done`", "if u.done { 1 } else { 2 }"),
+    ("Text", "u", "say how a `User` is written", ""),
     // Functions.
     ("Int", "one", "call the function", "one()"),
     ("Int", "twice", "this is the function: call it with what it takes, `(Int)`", ""),
@@ -227,6 +257,7 @@ const VALUES: &[Guess] = &[
     ("Text", "if n > 1 { n } else { \"a\" }", "convert the number to text", "if n > 1 { Int.toText(n) } else { \"a\" }"),
     ("List<Pair<Text, Int>>", "m", "convert it with `Map.toList`", "Map.toList(m)"),
     ("Set<Text>", "ts", "convert it with `Set.fromList`", "Set.fromList(ts)"),
+    ("Set<Text>", "Set([t])", "a set is made with `Set.fromList([..])`", ""),
     ("List<Int>", "xs + xs", "join lists with `++`", "xs ++ xs"),
     ("List<Int>", "xs ++ 4", "make a one-item list", "xs ++ [4]"),
     ("Bytes", "t", "convert it with `Text.bytes`", "Text.bytes(t)"),

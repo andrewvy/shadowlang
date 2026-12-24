@@ -226,6 +226,8 @@ struct Lexer {
     docs: Vec<(Pos, String)>,
     /// Where each comment is, the `///` lines too.
     comments: Vec<Span>,
+    /// The `//` comments that read as if code went on in them: see [`Lexed::divisors`].
+    divisors: Vec<DocLine>,
     /// Each character between tokens that nobody sees.
     hidden: Vec<(Pos, char)>,
     /// How many elements and texts with `${..}` parts are being read, each inside the one before.
@@ -241,7 +243,18 @@ pub struct DocLine {
 
 impl Lexer {
     fn new(src: &str) -> Lexer {
-        Lexer { src: src.encode_utf16().collect(), i: 0, line: 1, col: 1, toks: vec![], docs: vec![], comments: vec![], hidden: vec![], open: 0 }
+        Lexer {
+            src: src.encode_utf16().collect(),
+            i: 0,
+            line: 1,
+            col: 1,
+            toks: vec![],
+            docs: vec![],
+            comments: vec![],
+            divisors: vec![],
+            hidden: vec![],
+            open: 0,
+        }
     }
 
     fn all(&mut self) -> PResult<()> {
@@ -520,6 +533,10 @@ impl Lexer {
                 }
                 let text = text.strip_prefix(' ').map(str::to_string).unwrap_or(text);
                 self.docs.push((pos, text));
+            } else if self.toks.last().is_some_and(|t| t.end.line == pos.line && crate::foreign::may_be_divided(t))
+                && let Some(text) = crate::foreign::divisor(&self.slice(start + 2, self.i))
+            {
+                self.divisors.push(DocLine { pos, text: text.into() });
             }
             return Ok(());
         }
@@ -817,7 +834,7 @@ impl Lexer {
 }
 
 pub fn lex(src: &str) -> PResult<Vec<Tok>> {
-    Ok(lex_with_docs(src)?.0)
+    Ok(lex_with_docs(src)?.toks)
 }
 
 fn unexpected(pos: Pos, c: char) -> Box<ShadowError> {
@@ -830,8 +847,18 @@ fn unexpected(pos: Pos, c: char) -> Box<ShadowError> {
     perr(format!("unexpected character `{c}`"), pos, parts.label("not part of the language"))
 }
 
-/// The tokens and the `///` doc lines.
-pub fn lex_with_docs(src: &str) -> PResult<(Vec<Tok>, Vec<DocLine>)> {
+/// What the lexer reads.
+pub struct Lexed {
+    pub toks: Vec<Tok>,
+    /// The `///` lines.
+    pub docs: Vec<DocLine>,
+    /// The `//` comments that stand after a value on its line and read as what that is divided by,
+    /// as in `n // 2;`: where each starts, and its text.
+    pub divisors: Vec<DocLine>,
+}
+
+/// The tokens, and those of the comments that say something.
+pub fn lex_with_docs(src: &str) -> PResult<Lexed> {
     let mut l = Lexer::new(src);
     let read = l.all();
     let here = l.here();
@@ -843,7 +870,7 @@ pub fn lex_with_docs(src: &str) -> PResult<(Vec<Tok>, Vec<DocLine>)> {
     read?;
     l.toks.push(Tok { t: T::Eof, v: String::new(), num: 0, pos: here, end: here });
     let docs = l.docs.into_iter().map(|(pos, text)| DocLine { pos, text }).collect();
-    Ok((l.toks, docs))
+    Ok(Lexed { toks: l.toks, docs, divisors: l.divisors })
 }
 
 /// Where the comments are, as far as the source can be read.
@@ -879,7 +906,9 @@ fn closer(open: &str) -> &'static str {
 }
 
 /// Check that brackets balance before parsing, so an unclosed `{` is reported where it opens.
-pub fn check_delimiters(toks: &[Tok]) -> PResult<()> {
+/// One of them may stand in one of the `divisors`.
+pub fn check_delimiters(toks: &[Tok], divisors: &[DocLine]) -> PResult<()> {
+    let hidden = |from: Pos, to: Pos| divisors.iter().find(|c| from <= c.pos && c.pos < to && crate::foreign::unbalanced(&c.text));
     let mut stack: Vec<&Tok> = Vec::new();
     for t in toks {
         if t.t != T::Sym {
@@ -889,6 +918,9 @@ pub fn check_delimiters(toks: &[Tok]) -> PResult<()> {
             stack.push(t);
         } else if matches!(t.v.as_str(), ")" | "}" | "]") {
             let Some(open) = stack.pop() else {
+                if let Some(c) = hidden(Pos::new(1, 1), t.pos) {
+                    return Err(crate::foreign::division(c.pos));
+                }
                 return Err(perr(
                     format!("unexpected closing delimiter `{}`", t.v),
                     t.pos,
@@ -900,6 +932,9 @@ pub fn check_delimiters(toks: &[Tok]) -> PResult<()> {
                 ));
             };
             if closer(&open.v) != t.v {
+                if let Some(c) = hidden(open.pos, t.pos) {
+                    return Err(crate::foreign::division(c.pos));
+                }
                 return Err(perr(
                     format!("mismatched closing delimiter: `{}`", t.v),
                     t.pos,
@@ -913,6 +948,9 @@ pub fn check_delimiters(toks: &[Tok]) -> PResult<()> {
         }
     }
     if let Some(open) = stack.pop() {
+        if let Some(c) = hidden(open.pos, Pos::new(u32::MAX, 1)) {
+            return Err(crate::foreign::division(c.pos));
+        }
         let start = stack.len().saturating_sub(2);
         let labels = stack[start..].iter().map(|o| Label { span: o.span(), message: "inside this one, also unclosed".into() }).collect();
         return Err(perr(

@@ -243,6 +243,21 @@ pub const FUNCTIONS: &[(&str, &str, Here)] = &[
     ("Response", "setCookie", Named("Response.withCookie")),
     ("Response", "redirectTo seeOther found", Named("Response.redirect")),
     ("Response", "unauthenticated", Named("Response.unauthorized")),
+    ("Router", "of from new create make", Named("Router.routes")),
+    ("Router", "get", Named("Route.get")),
+    ("Router", "post", Named("Route.post")),
+    ("Router", "put", Named("Route.put")),
+    ("Router", "patch", Named("Route.patch")),
+    ("Router", "delete", Named("Route.delete")),
+    ("Router", "any", Named("Route.any")),
+    ("Router", "with guard", Named("Route.with")),
+    ("Router", "use middleware", Named("Router.layer")),
+    ("Router", "mount prefix group scope", Named("Router.nest")),
+    ("Router", "concat combine", Named("Router.merge")),
+    ("Router", "notFound", Named("Router.fallback")),
+    ("Route", "all", Named("Route.any")),
+    ("Route", "guard", Named("Route.with")),
+    ("Route", "nest mount prefix group scope", Named("Router.nest")),
     ("Random", "next nextInt integer between number random randint range", Named("Random.int")),
     ("Random", "uuid uuid4 id hex string token", Written(RANDOM_ID)),
     ("Config", "env getenv read", Named("Config.get")),
@@ -261,10 +276,20 @@ pub const FUNCTIONS: &[(&str, &str, Here)] = &[
     ("Html", "div span p h1 button a ul li input form", Written("markup is written as it is: `<p>{text}</p>`")),
     ("", "print println printf puts echo log alert dbg", Named("Log.info")),
     ("", "len length size count", Written("`List.length(xs)`, or `Text.length(t)`")),
-    ("", "str string String toString toText show repr", Named("Text.of")),
+    ("", "str string String Text toString toText show repr", Named("Text.of")),
     ("", "format sprintf", Written("values go into a text as in `\"Hi ${name}\"`")),
-    ("", "int parseInt Number atoi", Named("Text.toInt")),
-    ("", "float parseFloat Decimal", Named("Dec.parse")),
+    ("", "int Int parseInt Number atoi", Named("Text.toInt")),
+    ("", "float parseFloat Decimal Dec", Named("Dec.parse")),
+    ("", "Json JSON", Named("Json.from")),
+    ("", "Bytes Buffer", Named("Bytes.fromText")),
+    ("", "Date", Named("Date.parse")),
+    ("", "Router", Named("Router.routes")),
+    (
+        "",
+        "Response",
+        Written("`Response.text(200, \"hi\")` answers with a text, `Response.html(200, <p>Hi</p>)` with a page, and `Response.json(200, value)` with JSON"),
+    ),
+    ("", "Option Optional Maybe", Written("`Some(x)`, or `None`")),
     ("", "panic fail raise throw die exit abort error failwith", Written(FAILS)),
     ("", "todo unimplemented unreachable", Written("`?name` stands for what isn't written yet")),
     ("", "assert expect assertEquals assertEqual assert_eq", Written("a test is true or false: `test adds { 1 + 1 == 2 }`")),
@@ -281,7 +306,7 @@ pub const FUNCTIONS: &[(&str, &str, Here)] = &[
     ("", "decodeURIComponent urldecode", Named("Url.decode")),
     ("", "List Array Vec list array vec", Written(A_LIST)),
     ("", "Map HashMap Dict dict", Written("`Map.fromList([Pair.of(\"a\", 1)])`, or `Map.empty()`")),
-    ("", "HashSet set", Written("`Set.fromList([a, b])`, or `Set.empty()`")),
+    ("", "HashSet Set set", Written("`Set.fromList([a, b])`, or `Set.empty()`")),
     ("", "tuple pair", Named("Pair.of")),
     ("", "typeof isinstance", Written("the type of a value is known when the code is checked; `match` tells the cases of a type apart")),
     ("", "useState useEffect", Written("a page that keeps state is a `Live.app(title, init, update, view)`")),
@@ -421,6 +446,15 @@ pub(crate) fn meant(module: &str, name: &str, known: &dyn Known) -> Option<Meant
     }
     inside.sort();
     (!inside.is_empty()).then(|| Meant::NoneOf(called.into(), inside))
+}
+
+/// What `new Name(..)` is here.
+pub(crate) fn made_new(name: &str) -> Option<String> {
+    Some(match (name, function("", name)?) {
+        ("Date", _) => "the time now is `Clock.now()`, and `Date.parse(\"2026-01-31\")` reads a day".into(),
+        (_, Named(n)) => format!("write `{n}(..)`"),
+        (_, Written(how)) => how.into(),
+    })
 }
 
 /// What `name(..)` means, written without a module.

@@ -26,7 +26,7 @@ use shadow_lang::kept::{Kept, SECRET, unkept};
 use shadow_lang::lint::{Finding, LintConfig, apply_levels, lint_type};
 use shadow_lang::print::print_type;
 use shadow_lang::resolve::{ResolvedTable, check_constructors, impl_for, resolve_table_decl, resolve_term_decl, resolve_type_decl};
-use shadow_lang::surface::{Decl, DocTarget, Import, SType};
+use shadow_lang::surface::{Decl, DocTarget, Import, ParsedFile, SType};
 use shadow_lang::typecheck::{TResult, check_term, has_to_agree};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1211,7 +1211,7 @@ impl Codebase {
 
         let source = req.source.as_deref().unwrap_or("");
         if !source.is_empty() || !req.libs.is_empty() || deriving || !gone.is_empty() {
-            let (mut decls, imports) = req.sources().declared()?;
+            let ParsedFile { mut decls, imports, divided, .. } = req.sources().but_docs()?;
             let uses = UseLines::of(req, imports);
             let attributes: Vec<Decl> = decls.iter_mut().filter_map(|d| split(d).transpose()).collect::<Result<_, _>>()?;
             decls.extend(attributes);
@@ -1585,6 +1585,11 @@ impl Codebase {
                 let f = Finding::make("unused_import", format!("`{}` is imported but never used", i.short), Some(span), "never used")
                     .with_help(Help::msg("remove it from the `use` line"));
                 findings.push((i.short.clone(), f));
+            }
+            for (name, at) in divided {
+                let (slashes, help) = shadow_lang::foreign::divide(at);
+                let message = "`//` starts a comment, so nothing is divided here".to_string();
+                findings.push((name, Finding::make("division_as_comment", message, Some(slashes), "from here on the line is not code").with_help(help)));
             }
             let report = apply_levels(&findings, &req.lints.clone().unwrap_or_default(), &mut HashSet::new());
             warnings.extend(report.warnings.iter().cloned());
