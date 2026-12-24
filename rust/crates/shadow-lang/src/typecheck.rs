@@ -206,13 +206,6 @@ pub fn has_to_agree(trait_: &str) -> bool {
     matches!(trait_, "Encode" | "Decode" | "Attributes") || values_depend_on(trait_)
 }
 
-/// Whether code goes by an impl of the trait that was written after it, as it goes by the later
-/// versions of all that it names. `Show` says how a value looks to people: code goes on showing it
-/// as it did.
-pub fn counts_later(trait_: &str) -> bool {
-    trait_ != "Show"
-}
-
 /// A `Patch` is written as what it sets, not as the variant it is: only its type says so.
 fn written_by_type(trait_: &str, h: &str) -> bool {
     trait_ == "Encode" && h == "Patch"

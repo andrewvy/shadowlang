@@ -191,7 +191,8 @@ async fn a_library_between_two_others_comes_before_theirs() {
     assert_eq!(id, "S0322", "{msg}");
     assert!(msg.contains("`euro.Show.money.Money` and `yen.Show.money.Money`") && msg.contains("`impl Show<money.Money> { ... }`"), "{msg}");
     edit(&mut cb, impls("money.Money", "app", "money.cents").lines().next().unwrap()).await;
-    assert_eq!(held(&mut cb, &["shown"]).await, euro, "code may differ on how it shows a value");
+    let ours = held(&mut cb, &["shown"]).await;
+    assert!(ours != euro && ours != theirs);
     let r = add_library(&mut cb, add("acme/yen", Some(&reg), &[])).await.unwrap().edit;
     let told = shadowed(&r);
     assert!(told.len() == 1 && told[0].contains("`Show.money.Money` takes the place of"), "{told:?}");
