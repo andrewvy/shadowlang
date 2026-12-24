@@ -11,6 +11,7 @@ mod agents;
 mod algorithms;
 mod any_folder;
 mod approve;
+mod branches;
 mod changes;
 mod changes_rehash;
 mod clone;

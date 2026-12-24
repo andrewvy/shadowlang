@@ -185,6 +185,14 @@ impl Shelf {
         Notes::new(&self.place(branch).join(".shadow"), &self.store)
     }
 
+    /// The branches that files were put away for.
+    pub fn branches(&self) -> Vec<String> {
+        let about = |at: &Path| serde_json::from_str::<Kept>(&read_to_string(at).ok()?).ok();
+        let all = read_dir(&self.dir).into_iter().flatten().flatten().map(|entry| entry.path());
+        let kept = all.filter_map(|at| about(&at).filter(|kept| kept.put.is_some() && self.place(&kept.branch).with_extension("json") == at));
+        kept.map(|kept| kept.branch).collect()
+    }
+
     /// The files that were put away for a branch. None: there are none.
     pub fn files(&self, branch: &str) -> R<Option<Files>> {
         let place = self.place(branch);

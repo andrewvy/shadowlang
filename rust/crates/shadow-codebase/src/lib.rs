@@ -14,6 +14,7 @@ mod edit;
 mod env;
 pub mod fix;
 mod friends;
+mod gone;
 mod impls;
 pub mod index;
 mod names;
@@ -37,6 +38,7 @@ pub use docs::{
 pub use edit::{EditRequest, EditResult, Edited, Hole, LibChange, PatchObj, PatchOp, SourceFile, Todo};
 pub use env::{Env, EnvBase, NsNames, Pend, PendTable, Pending, PendingTables, table_type};
 pub use friends::{Friends, Opaque};
+pub use gone::{GONE_REF, Gone};
 pub use index::Kind;
 pub use names::{Called, Naming, TableNames, Written, WrittenNames, grant_form, hash_in};
 pub use offer::{DocsMove, DocsOffer};
@@ -829,7 +831,7 @@ impl Codebase {
 
     pub async fn get_branch(&self, name: &str) -> CbResult<Option<(BranchPtr, String)>> {
         let o = self.store.get(&format!("refs/ns/{name}")).await.map_err(store_err)?;
-        match o {
+        match o.filter(|o| !gone::is_going(&o.body)) {
             None => Ok(None),
             Some(o) => {
                 let unreadable = |e: serde_json::Error| err("integrity", format!("branch '{name}' is unreadable: {e}"));
@@ -859,10 +861,7 @@ impl Codebase {
     pub async fn fork(&mut self, from: &str, to: &str) -> CbResult<BranchPtr> {
         let Some((src, _)) = self.get_branch(from).await? else { return Err(err("missing", format!("no branch named '{from}'"))) };
         let ptr = BranchPtr { v: 1, ns: src.ns, head: src.head, seq: 0 };
-        let ok = self.store.put_if_match(&format!("refs/ns/{to}"), &serde_json::to_string(&ptr).unwrap(), None).await.map_err(store_err)?;
-        if ok.is_none() {
-            return Err(err("exists", format!("branch '{to}' already exists")));
-        }
+        self.new_branch(to, &ptr).await?;
         self.fork_docs(from, to).await?;
         Ok(ptr)
     }

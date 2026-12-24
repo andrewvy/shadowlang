@@ -285,6 +285,16 @@ async fn pages_read_environments_requests_reviews_and_the_trust_log() {
     assert_eq!(line("?branch=nobody").await["changes"], json!([]));
     assert_eq!(api(&svc.url, &reader, "GET", "/v1/deploy/line?before=main", None).await.0, 400);
 
+    // The branch goes, and dev goes on with what it had.
+    let writer = add_token(&dir, "human:ada", &["read".into(), "write".into()], None).unwrap();
+    let (_, done) = api(&svc.url, &writer, "POST", "/v1/branches/delete", Some(json!({ "branches": ["agent/ciao"] }))).await;
+    assert_eq!((&done["deleted"][0]["lost"][0]["intent"], &done["deleted"][0]["served"]), (&json!("Say ciao"), &json!(["dev"])), "{done}");
+    let v = line("?room=1&branches=1").await;
+    let dev = &v["envs"][0];
+    assert_eq!((&dev["branch"], &dev["gone"], &dev["ahead"], &v["branches"]), (&json!("agent/ciao"), &json!(true), &json!(1), &json!([])), "{v}");
+    let places = told.places("main").await.unwrap();
+    assert!(places[0].1.gone && places == envs_.places("main").await.unwrap(), "{places:?}");
+
     // What prod serves already needs no approval, since there is nothing to promote.
     let served = envs_.get("prod").await.unwrap().unwrap().0;
     let same = envs_.promote("prod", served.ns.as_deref().unwrap(), "agent:claude", PromoteOptions::default()).await.unwrap();

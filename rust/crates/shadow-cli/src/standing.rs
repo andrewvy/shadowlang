@@ -4,7 +4,7 @@
 
 use crate::term::look;
 use crate::workspace::{R, Workspace, err};
-use crate::{out, to_v};
+use crate::{Args, out, to_v};
 use serde_json::{Value, json};
 use shadow_deploy::lineage::{Lined, MAX_LINE, Place, Said};
 use shadow_deploy::look::{Look, cut, fit, table, width, widths};
@@ -57,7 +57,8 @@ fn drawn(look: &Look, branch: &str, limit: usize, line: &Lined) -> String {
             {
                 let same = off.iter().filter(|(_, y)| y.ns.as_ref() == Some(ns)).map(|(env, _)| env.clone());
                 let ahead = x.ahead.map(|n| format!(", {n} ahead")).unwrap_or_default();
-                let on = x.branch.as_deref().map(|b| look.dim(&format!("{b}{ahead}"))).unwrap_or_default();
+                let deleted = if x.gone { " (deleted)" } else { "" };
+                let on = x.branch.as_deref().map(|b| look.dim(&format!("{b}{deleted}{ahead}"))).unwrap_or_default();
                 let dot = format!("{} {}", look.dim("│"), look.cyan("●"));
                 rows.push(Row { skipped: std::mem::take(&mut skipped), beside: label(same.collect()), dot, said, on, ns });
             }
@@ -131,7 +132,7 @@ pub(crate) async fn environments(ws: &mut Workspace, on: Option<&str>, json: boo
         None => vec![look.bold(env), "nothing yet".into()],
     };
     let data = all.iter().map(
-        |(env, x)| json!({ "env": env, "ns": x.ns, "strict": strict(env), "branch": x.branch, "ahead": x.ahead, "behind": x.behind, "change": x.change() }),
+        |(env, x)| json!({ "env": env, "ns": x.ns, "strict": strict(env), "branch": x.branch, "branchDeleted": x.gone, "ahead": x.ahead, "behind": x.behind, "change": x.change() }),
     );
     let text = if all.is_empty() { "(no environments)".into() } else { with_changes(&look, all.iter().map(row).collect(), &all) };
     out(json, &text, data.collect());
@@ -146,26 +147,41 @@ pub(crate) async fn of(ws: &mut Workspace, env: &str, on: Option<&str>) -> R<Opt
     Ok(place.map(|x| said(x).into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(": ")))
 }
 
-/// Every branch: what it has now, and how far that is from `branch`, which comes first. The one that
-/// this folder works on has a mark.
-pub(crate) async fn branches(ws: &mut Workspace, on: Option<&str>, json: bool) -> R<u8> {
-    let (look, branch, here) = (look(ws), beside(ws, on).await?, ws.branch().to_string());
+/// Every branch: what it has now, and how far that is from `main` or from the one that `--on` names,
+/// which comes first. The one that this folder works on has a mark. Those that are merged have done
+/// what they were for, and are only named, unless `--all` is there.
+pub(crate) async fn branches(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
+    let (look, branch, here) = (look(ws), beside(ws, a.flag("on")).await?, ws.branch().to_string());
     let all = ws.envs.branch_places(branch).await?;
+    let data: Value = all
+        .iter()
+        .map(|(b, x)| json!({ "branch": b, "here": *b == here, "ns": x.ns, "ahead": x.ahead, "behind": x.behind, "change": x.change(), "docsAhead": x.docs, "merged": x.merged }))
+        .collect();
+    let is_done = |(b, x): &(String, Place)| x.merged && *b != here && !a.on("all");
+    let (done, shown): (Vec<_>, Vec<_>) = all.into_iter().partition(is_done);
     let row = |(b, x): &(String, Place)| {
         let stands = match x.ahead {
             _ if b == branch => String::new(),
-            Some(0) => format!("{branch} has all of it"),
+            Some(0) if !x.docs => format!("{branch} has all of it"),
+            _ if x.merged => format!("{branch} has all of it"),
             _ => x.stands().unwrap_or_default(),
         };
-        let mark = match all.len() {
+        let mark = match shown.len() + done.len() {
             1 => String::new(),
             _ if *b == here => look.green("* "),
             _ => "  ".into(),
         };
         vec![mark + &look.bold(b), x.ns.as_deref().map(|ns| look.version(ns)).unwrap_or_default(), stands]
     };
-    let data = all.iter().map(|(b, x)| json!({ "branch": b, "here": *b == here, "ns": x.ns, "ahead": x.ahead, "behind": x.behind, "change": x.change() }));
-    out(json, &with_changes(&look, all.iter().map(row).collect(), &all), data.collect());
+    let mut lines = vec![with_changes(&look, shown.iter().map(row).collect(), &shown)];
+    if !done.is_empty() {
+        let names: Vec<String> = done.iter().map(|(b, _)| b.clone()).collect();
+        lines.push(look.dim(&format!("  merged: {}", look.names(&names, 10))));
+        if branch == "main" {
+            lines.push(look.dim(&format!("  shadow branch rm --merged deletes {}", if names.len() == 1 { "it" } else { "them" })));
+        }
+    }
+    out(json, &lines.join("\n"), data);
     Ok(0)
 }
 
@@ -181,10 +197,11 @@ async fn beside<'a>(ws: &Workspace, on: Option<&'a str>) -> R<&'a str> {
 
 /// `main, 3 behind`, or the branch that it is on instead with what that has of its own.
 fn stands(x: &Place, branch: &str) -> String {
+    let deleted = if x.gone { " (deleted)" } else { "" };
     match (&x.branch, x.stands()) {
-        (Some(on), Some(how)) => format!("{on}, {how}"),
+        (Some(on), Some(how)) => format!("{on}{deleted}, {how}"),
         // It parted from the branch before all that was read.
-        (Some(on), None) => on.clone(),
+        (Some(on), None) => format!("{on}{deleted}"),
         (None, _) => format!("not in the last {MAX_LINE} changes of {branch}"),
     }
 }
@@ -194,7 +211,7 @@ const WIDE: usize = 60;
 
 /// These rows as a table, with what the newest change of each does at their end, in what the
 /// terminal has left for that.
-fn with_changes(look: &Look, mut rows: Vec<Vec<String>>, all: &[(String, Place)]) -> String {
+pub(crate) fn with_changes(look: &Look, mut rows: Vec<Vec<String>>, all: &[(String, Place)]) -> String {
     let before: usize = widths(&rows).iter().filter(|w| **w > 0).map(|w| w + 2).sum();
     let room = look.columns.map_or(WIDE, |c| c.saturating_sub(before).clamp(WIDE / 3, WIDE));
     for (row, (_, x)) in rows.iter_mut().zip(all) {

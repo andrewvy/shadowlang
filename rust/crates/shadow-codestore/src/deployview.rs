@@ -11,7 +11,7 @@
 //! | --- | --- |
 //! | `/v1/deploy/envs[?env=]` | `{envs: [{env, seq, ns, signer, hubSigned, strict, rule, grants, secrets: [{name, for, by, at}], secretsKey, limits, evidence, routes: [{route, handler, hash, effects}], staged: [{route, handler, state}], schedules: [{name, when, handler, hash, effects, state, next}], history: [{ns, routes, approvedBy}], rolledBack: [ns], versions: [{ns, change: {author, intent, time}}], servers: [{name, by, host, ns, seq, at, shared, newest, stays, why?}]}]}`; `versions` is every one in `ns`, `history` and `rolledBack`, newest code first, so a rollback never moves one, each with the change that made it (null when no branch within reach has it); `staged` is the routes set or taken away since the last promote, whose `state` is `"starts"` or `"stops"` as the next one does (`route` is `""` for all those of a router function, `handler`); a schedule's `state` is `"live"`, `"starts"` or `"stops"` (staged: at the next promote), `next` its next planned runs while it is live; `secrets` says where each may go and who set it, never a value, and `secretsKey` is the fingerprint of the key they are sealed to; `servers` are those that run it now, as they say themselves: `by` is the principal of the token and `name` the part of it that names one, `host` the machine, `ns` and `seq` the version and the record that each serves (null for nothing yet), `at` its address if it knows one, `shared` whether its rows are in a database that others can use too, `newest` the newest record that it has read, and `stays` why it goes on without that one: it needs an `"update"` of `shadow`, or it couldn't change its `"tables"` or open the `"secrets"`, with more about that in `why` if it has it; one whose `shadow` is from before servers said all this has only `name` and `by` |
 //! | `/v1/deploy/servers?env=` | `{servers}` of one environment alone, for someone who waits for them |
-//! | `/v1/deploy/line[?branch=main][&room=][&before=<id>][&env=][&branches=1]` | `{branch, changes: [{id, base, ns, author, intent, time, skipped}], more, envs: [{env, ns, branch, at, behind, ahead, changes}], versions, branches}`: the branch's changes, newest first, and where each environment stands on them. `at` is the change up to which it has everything, `behind` how many it lacks, `ahead` how many it has that the branch doesn't (the newest few in `changes`), `branch` the branch it is on: this one when it is not ahead. All are null for a version too far back, or on no branch. A change an environment stands on is there though it comes after the first `room` ones; `skipped` says how many were left out before it. With `before`, the ones older than that change, and only the environments that run one of them. With `env`, every version that environment ran in the same way (`versions`, newest code first). With `branches=1`, the other branches too, each `{name, ns, change, branch, at, behind, ahead}`, newest first |
+//! | `/v1/deploy/line[?branch=main][&room=][&before=<id>][&env=][&branches=1]` | `{branch, changes: [{id, base, ns, author, intent, time, skipped}], more, envs: [{env, ns, branch, at, behind, ahead, changes}], versions, branches}`: the branch's changes, newest first, and where each environment stands on them. `at` is the change up to which it has everything, `behind` how many it lacks, `ahead` how many it has that the branch doesn't (the newest few in `changes`), `branch` the branch it is on: this one when it is not ahead. All are null for a version too far back, or on no branch. A change an environment stands on is there though it comes after the first `room` ones; `skipped` says how many were left out before it. With `before`, the ones older than that change, and only the environments that run one of them. With `env`, every version that environment ran in the same way (`versions`, newest code first). With `branches=1`, the other branches too, each `{name, ns, change, branch, at, behind, ahead, merged, docs}`, newest first: `merged` ones have nothing left for this branch, those with `docs` nothing but docs. A version that only a deleted branch has says so with `gone` |
 //! | `/v1/deploy/requests[?env=][&state=closed]` | `{requests: [{id, env, kind, from, ns, initiator, responsible, created, needs, title, changes, defs, routes, schedules, approvedBy, approvals, grants, configChange, comments, rejected, done, overtaken}]}`, open ones, `comments` being how many there are, `title` being what the newest change it brings says and `changes` how many it brings, `takesBack` `{title, changes}` the same of what the environment has now and won't have then, left out when that is nothing, `schedules` being `[{name, change, was, when, handler, hash, effects}]` with `change` `"added"`, `"changed"` (its time or its code) or `"removed"`; `grants` and `configChange`, as evidence has them, only for a change of configuration, and for an open promotion that brings grants; with `state=closed` the closed ones, newest first, each with `outcome`: `"rejected"` (`rejected` is the comment that says so), `"done"` when it was carried out (`done` is `{author, at}`, null for one from before that was noted), else `"closed"`: something else changed its environment first and ended it (`overtaken` is `{author, at, text}`, the text saying why, null for one from before that was noted). One that goes on as another request since its environment changed is in neither list |
 //! | `/v1/deploy/review?env=&id=` | `{request, open, outcome, done, overtaken, renewed, renews, matches, evidence, evidenceError, intents, takesBack, defs, routes, schedules, approvedBy, approvals, comments, moreComments, rejected, reopens}`; `evidence` of an open one worked out anew, and why its tests fail, of a closed one as it was when it was asked for (null for one from before requests kept that), `intents` the changes it brings and `takesBack` the ones that the environment has now and won't have then, each `[{author, intent, time}]`, newest first, `outcome`, `done` and `overtaken` of a closed one, as in the list; `renewed` the id of the request it goes on as, since its environment changed, and `renews` on that one `{id, by, at, env, approvedBy}`: the one it was, who changed the environment and when, and who had approved it until then; `comments` as a merge request has them; `reopens`: it is rejected, and can be reopened |
 //! | `/v1/deploy/ungranted?env=&ns=` | `{grants, title, changes, takesBack}`: what that version needs that the environment doesn't grant, so that a promote of it is refused unless it brings them along (`grant` of `/v1/envs/<env>/promote`); the rest as `/v1/deploy/requests` would say it of a request for it |
@@ -427,7 +427,10 @@ fn said_by(p: &PatchObj) -> Value {
 /// everything, how many it lacks and how many it has of its own.
 fn stand_view(line: &Line, s: &Stand) -> Map<String, Value> {
     let v = json!({ "branch": s.branch, "at": s.at.map(|i| &line.steps[i].0), "behind": s.behind(), "ahead": s.ahead.as_ref().map(Vec::len) });
-    let Value::Object(m) = v else { unreachable!("an object") };
+    let Value::Object(mut m) = v else { unreachable!("an object") };
+    if s.gone {
+        m.insert("gone".into(), json!(true));
+    }
     m
 }
 
@@ -438,7 +441,7 @@ async fn line_view(store: &Arc<GuardedStore>, tok: &TokenRecord, query: &HashMap
     let room = asked("room").and_then(|r| r.parse().ok()).unwrap_or(LINE_ROOM).clamp(1, MAX_LINE_ROOM);
     let envs = env_records(store, tok, None).await?;
     let s: Arc<dyn ObjectStore> = store.clone();
-    let cb = Codebase::new(s);
+    let mut cb = Codebase::new(s);
     let mut past = History::default();
     if let Some(id) = asked("before") {
         if !shadow_core::hash::is_hash(id) {
@@ -488,19 +491,21 @@ async fn line_view(store: &Arc<GuardedStore>, tok: &TokenRecord, query: &HashMap
         out["versions"] = in_order(rec, &made).iter().map(|v| Value::Object(stand(&v["ns"]))).collect();
     }
     if asked("branches").is_some() {
-        out["branches"] = other_branches(&cb, &mut past, &mut line).await?;
+        out["branches"] = other_branches(&mut cb, &mut past, &mut line).await?;
     }
     Ok(out)
 }
 
 /// The branches besides the one shown, the one that changed last first, with where each stands.
-async fn other_branches(cb: &Codebase, past: &mut History, line: &mut Line) -> R<Value> {
+async fn other_branches(cb: &mut Codebase, past: &mut History, line: &mut Line) -> R<Value> {
     let others = lineage::beside(cb, past, line, MAX_BRANCHES).await?;
     let rows = others.iter().map(|b| {
         let mut v = stand_view(line, &b.stand);
         v.insert("name".into(), json!(b.name));
         v.insert("ns".into(), json!(b.ns));
         v.insert("change".into(), json!(b.newest.as_deref().map(said_by)));
+        v.insert("merged".into(), json!(b.left.is_merged()));
+        v.insert("docs".into(), json!(!b.left.docs.is_empty()));
         Value::Object(v)
     });
     Ok(rows.collect())

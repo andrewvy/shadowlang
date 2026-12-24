@@ -116,6 +116,13 @@ impl Codebase {
         Ok(Some(DocsOffer { map: ptr.map, ns: self.ns_hash_of(from).await?, since, given }))
     }
 
+    /// What a merge of `from` would change in the docs of `into` if it had all of its code already.
+    pub async fn docs_alone(&mut self, from: &str, into: &str) -> CbResult<Vec<String>> {
+        let Some(offer) = self.docs_offer(from, into).await?.filter(|o| o.since.as_ref() != Some(&o.map)) else { return Ok(vec![]) };
+        let ns = self.get_ns(&self.ns_hash_of(into).await?).await?;
+        Ok(self.docs_after(into, Some(&offer), &ns, &[]).await?.changed)
+    }
+
     async fn theirs(&mut self, offer: &DocsOffer, ns: &NsMap) -> CbResult<Theirs> {
         let mut map = self.get_doc_map(&offer.map).await?;
         let mut since = match &offer.since {

@@ -609,9 +609,7 @@ impl Codebase {
             }
         };
         let since = remembered(&p.since, from, Agreed { map: p.map.clone(), seq: p.seq });
-        let next = DocsPtr { v: 1, map: p.map, seq: 0, since };
-        self.store.put_if_match(&format!("{DOCS_REF}{to}"), &serde_json::to_string(&next).expect("ptr json"), None).await.map_err(store_err)?;
-        Ok(())
+        self.first_docs(to, &DocsPtr { v: 1, map: p.map, seq: 0, since }).await
     }
 
     // ---------- links ----------

@@ -30,6 +30,7 @@
 //!   `shadow hub project import` runs it.
 
 pub mod behind;
+mod branchview;
 mod codeview;
 pub mod coherent;
 pub mod control;

@@ -796,7 +796,14 @@ shadow approve --env
 shadow approve --key
 shadow back-out
 shadow back-out --with-dependents
+shadow branch
+shadow branch --all
+shadow branch --merged
+shadow branch ls
+shadow branch restore
+shadow branch rm
 shadow branches
+shadow branches --all
 shadow call
 shadow call --config
 shadow call --data

@@ -20,7 +20,7 @@ use async_trait::async_trait;
 use indexmap::IndexMap;
 use regex::Regex;
 use serde_json::{Value, json};
-use shadow_codebase::Codebase;
+use shadow_codebase::{Codebase, GONE_REF};
 use shadow_core::error::ShadowError;
 use shadow_core::hash::{canonical, hash_of, hashes_to, short_hash};
 use shadow_core::{StoredObject, check_object};
@@ -120,7 +120,7 @@ pub struct GuardOptions {
 }
 
 /// Prefixes clients may write without content checks. Everything else is checked or refused.
-const FREE_PREFIXES: [&str; 6] = ["refs/ns/", "refs/docs/", "testcache/", "docresults/", "outbox/", "data/"];
+const FREE_PREFIXES: [&str; 7] = ["refs/ns/", "refs/docs/", GONE_REF, "testcache/", "docresults/", "outbox/", "data/"];
 
 /// Prefixes under which a body only has to hash to its key, and what to call what is there.
 const ADDRESSED: [(&str, &str); 5] =
@@ -1120,15 +1120,17 @@ impl ObjectStore for GuardedStore {
             next_hub_key: self.next_hub().map(|h| h.public.clone()),
         })
     }
-    /// Only app data can be deleted: event logs and files (shadow gc). And the pointer of an environment
-    /// that isn't strict, which the hub's own delete call removes (clients never delete
-    /// through the store API).
+    /// Only app data can be deleted: event logs and files (shadow gc). And the pointer of an
+    /// environment that isn't strict, and those of a branch that isn't `main`, which the hub's own
+    /// calls remove (clients never delete through the store API).
     async fn delete(&self, key: &str) -> R<bool> {
         static DEL: OnceLock<Regex> = OnceLock::new();
         if let Some(env) = key.strip_prefix("refs/env/") {
             return self.delete_pointer(env).await;
         }
-        if key.contains("..") || !re(&DEL, r"^data/[^/]+/(blobs/|filemeta/|events/)").is_match(key) {
+        let branch = ["refs/ns/", "refs/docs/", GONE_REF].iter().find_map(|p| key.strip_prefix(p));
+        let data = || re(&DEL, r"^data/[^/]+/(blobs/|filemeta/|events/)").is_match(key);
+        if key.contains("..") || !branch.map_or_else(data, |b| b != "main") {
             return Err(guard(format!("{key}: only event logs and stored files (data/<env>/events, blobs, filemeta) can be deleted")));
         }
         let ok = self.inner.delete(key).await?;

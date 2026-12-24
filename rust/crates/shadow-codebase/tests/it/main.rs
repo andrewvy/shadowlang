@@ -15,6 +15,7 @@ mod effect_args;
 mod effects;
 mod fits;
 mod friends;
+mod gone;
 mod history;
 mod impls;
 mod labels;

@@ -345,7 +345,7 @@ impl Session {
         }
         match self.drafter.go_to(&branch).await {
             Ok(()) => {}
-            Err(e) if e.code == "missing" => return Err(switch::is_gone(&branch)),
+            Err(e) if e.code == "missing" => return Err(switch::is_gone(ws, &branch).await),
             // A Hub that doesn't answer right now will do so later.
             Err(_) => return Ok(false),
         }

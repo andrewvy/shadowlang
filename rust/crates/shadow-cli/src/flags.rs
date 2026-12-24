@@ -34,7 +34,8 @@ const COMMANDS: &[(&str, &[&str])] = &[
     ("call", &["grant", "data", "data-lease", "db", "config"]),
     ("test", &[]),
     ("log", &["limit"]),
-    ("branches", &[]),
+    ("branches", &["all"]),
+    ("branch", &["merged", "all"]),
     ("switch", &["new"]),
     ("fork", &[]),
     ("merge", &["into"]),
@@ -220,6 +221,9 @@ const GONE: &[(&str, &[&str])] = &[("serve", &["hub-store", "hub-store-objects",
 const OTHER_NAMES: &[(&str, &str)] =
     &[("branch", "on"), ("message", "intent"), ("m", "intent"), ("identity", "as"), ("output", "out"), ("allow", "grant"), ("c", "new"), ("create", "new")];
 
+/// Flags of other tools that are commands here.
+const COMMANDS_HERE: &[(&str, &[&str], &str)] = &[("branch", &["d", "D", "delete"], "`shadow branch rm <branch>` deletes one")];
+
 fn own(cmd: &str) -> Option<&'static [&'static str]> {
     COMMANDS.iter().find(|c| c.0 == cmd).map(|c| c.1)
 }
@@ -296,6 +300,8 @@ pub fn check(a: &Args) -> R<()> {
         let mut help = vec![];
         if name == "env" && crate::USAGE.iter().any(|u| u.0 == cmd && u.1.iter().any(|x| x.contains("<env>") || x.starts_with("[env]"))) {
             help.push(format!("the environment is an argument of its own: `shadow {cmd}{}`", if value.is_empty() { " <env>" } else { &value }));
+        } else if let Some((.., here)) = COMMANDS_HERE.iter().find(|c| c.0 == cmd && c.1.contains(&name)) {
+            help.push(here.to_string());
         } else if let Some((_, ours)) = OTHER_NAMES.iter().find(|n| n.0 == name && takes(cmd, n.1)) {
             help.push(format!("here it is `--{ours}{value}`"));
         } else if let Some(near) = close_matches(name, &known()).first() {

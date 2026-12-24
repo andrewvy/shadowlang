@@ -752,11 +752,8 @@ impl ProjectService {
                 if !scope_allows(&tok, &method, Some(&key)) {
                     return Ok(json_res(403, &json!({ "error": { "code": "guard", "message": format!("token {} may not {method} {key}", tok.principal) } })));
                 }
-                if method != "GET" && reserved(&key) {
-                    return Err(reserved_key(&key));
-                }
-                if method != "GET" && hub_results(&key) {
-                    return Err(hub_results_key(&key));
+                if method != "GET" {
+                    check_ours(&key)?;
                 }
                 if is_pending(&key) {
                     return Ok(empty(404));
@@ -846,12 +843,7 @@ impl ProjectService {
                     if !scope_allows(&tok, "PUT", Some(k)) {
                         return Err(err("guard", format!("token {} may not PUT {k}", tok.principal)));
                     }
-                    if reserved(k) {
-                        return Err(reserved_key(k));
-                    }
-                    if hub_results(k) {
-                        return Err(hub_results_key(k));
-                    }
+                    check_ours(k)?;
                     if let Some(wc) = &self.o.write_check {
                         wc(tok.clone(), k.to_string(), body.to_string()).await?;
                     }
@@ -885,6 +877,13 @@ impl ProjectService {
             if p == "/v1/link" && method == "POST" {
                 let b: Value = serde_json::from_str(&read_body(req).await?).map_err(|e| err("usage", e.to_string()))?;
                 return self.link(&tok, &b).await;
+            }
+            if p.starts_with("/v1/branches/")
+                && method == "POST"
+                && self.o.registry.is_none()
+                && let Some(r) = crate::branchview::handle(self, &tok, p, &read_body(req).await?).await?
+            {
+                return Ok(r);
             }
             return Ok(json_res(404, &json!({ "error": { "code": "missing", "message": format!("no such endpoint {p}") } })));
         }
@@ -1856,6 +1855,9 @@ pub fn fail(e: &ShadowError) -> Response<Body> {
     if !e.detail.is_empty() {
         body["detail"] = Value::Object(e.detail.clone());
     }
+    if !e.help.is_empty() {
+        body["help"] = json!(e.help);
+    }
     let mut r = json_res(status, &json!({ "error": body }));
     if e.message() == UNAVAILABLE {
         set(&mut r, "retry-after", "1");
@@ -1886,17 +1888,23 @@ const MAX_BODY: usize = 8 * 1024 * 1024;
 pub trait ReqBody: hyper::body::Body<Data = Bytes, Error: Into<Box<dyn std::error::Error + Send + Sync>>> + Send + 'static {}
 impl<B: hyper::body::Body<Data = Bytes, Error: Into<Box<dyn std::error::Error + Send + Sync>>> + Send + 'static> ReqBody for B {}
 
-/// A client's write to a key only the service writes (the store's format, packs, dictionaries).
-/// Test results and doc example results: the Hub writes these from its own runs, and nobody
-/// else. A request's page and a promote's evidence read them, and a result is keyed only by the
-/// test's hash, so one a client wrote ("pass" for a failing test) would be what an approver reads.
-/// Clients keep their own results in their local cache instead.
-fn hub_results(key: &str) -> bool {
-    key.starts_with("testcache/") || key.starts_with("docresults/")
-}
-
-fn hub_results_key(key: &str) -> Fail {
-    err("guard", format!("{key}: only the Hub writes test and doc example results, from runs of its own"))
+/// Refuses a client's write to a key that only the service writes.
+///
+/// Test results and doc example results come from its own runs. A request's page and a promote's
+/// evidence read them, and a result is keyed only by the test's hash, so one a client wrote ("pass"
+/// for a failing test) would be what an approver reads. Clients keep their own results in their
+/// local cache instead. What a deleted branch had, and who deleted it, is as it was at that moment.
+fn check_ours(key: &str) -> R<()> {
+    let why = if reserved(key) {
+        "only the Hub writes the store's format, packs and dictionaries; send code with POST /v1/packs or /v1/batch"
+    } else if key.starts_with("testcache/") || key.starts_with("docresults/") {
+        "only the Hub writes test and doc example results, from runs of its own"
+    } else if key.starts_with(shadow_codebase::GONE_REF) {
+        "only the Hub notes which branches were deleted; delete one with POST /v1/branches/delete"
+    } else {
+        return Ok(());
+    };
+    Err(err("guard", format!("{key}: {why}")))
 }
 
 /// A change (or a patch) names its author, and a branch rule decides by it: on `main`, a change
@@ -1920,10 +1928,6 @@ fn not_an_agents(tok: &TokenRecord, key: &str, what: &str, by: &str) -> String {
         "{key}: token {} can't write a {what} by {by}: what an agent's token writes is an agent's. Set SHADOW_AS={} (or `identity` in the workspace config)",
         tok.principal, tok.principal
     )
-}
-
-fn reserved_key(key: &str) -> Fail {
-    err("guard", format!("{key}: only the Hub writes the store's format, packs and dictionaries; send code with POST /v1/packs or /v1/batch"))
 }
 
 pub async fn read_body<B: ReqBody>(req: Request<B>) -> R<String> {

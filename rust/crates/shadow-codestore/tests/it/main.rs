@@ -3,6 +3,7 @@
 //! variables) stay in binaries of their own next to this folder.
 
 mod approvals;
+mod branches;
 #[path = "../common/mod.rs"]
 mod common;
 mod deployview;

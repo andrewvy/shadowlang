@@ -56,7 +56,10 @@ fn environments_and_branches_say_how_far_behind_main_they_are() {
     let all: Value = serde_json::from_str(&ok(w, &["env", "ls", "--json"])).unwrap();
     let ns = all[1]["ns"].as_str().unwrap();
     assert!(ns.starts_with("sh2_"));
-    assert_eq!(all[1], json!({ "env": "prod", "ns": ns, "strict": false, "branch": "main", "ahead": 0, "behind": 1, "change": "Greet people" }));
+    assert_eq!(
+        all[1],
+        json!({ "env": "prod", "ns": ns, "strict": false, "branch": "main", "branchDeleted": false, "ahead": 0, "behind": 1, "change": "Greet people" })
+    );
     assert_eq!((&all[2]["env"], &all[2]["ns"], &all[2]["behind"]), (&json!("staging"), &Value::Null, &Value::Null));
     let all: Value = serde_json::from_str(&ok(w, &["branches", "--json"])).unwrap();
     assert_eq!((&all[1]["branch"], &all[1]["ahead"], &all[1]["behind"]), (&json!("agent/next"), &json!(1), &json!(1)));
@@ -67,7 +70,8 @@ fn environments_and_branches_say_how_far_behind_main_they_are() {
 
     // Once main has what the branch did, the list says so, and the version runs there already.
     ok(w, &["merge", "agent/next", "main"]);
-    assert_eq!(listed(w, &["branches"])[1], "  agent/next  V  main has all of it  Say goodbye");
+    assert_eq!(listed(w, &["branches"])[1..], ["  merged: agent/next", "  shadow branch rm --merged deletes it"]);
+    assert_eq!(listed(w, &["branches", "--all"])[1], "  agent/next  V  main has all of it  Say goodbye");
     ok(w, &["promote", "prod"]);
     assert_eq!(listed(w, &["promote", "prod"]), ["prod is on V already: nothing to promote"]);
 }
