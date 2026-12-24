@@ -4,7 +4,7 @@
 use crate::batch::{Around, Batch, Reverted};
 use crate::behind::Behind;
 use crate::changes::{Held, Undo};
-use crate::env::{Ctx, Env, EnvBase, Lookups, NsNames, Pend, PendTable, Pending, PendingTables, chosen_impls, key_for, table_value_type};
+use crate::env::{Ctx, Env, EnvBase, Lookups, NsNames, Pend, PendTable, Pending, PendingTables, chosen_impls, expansions, key_for, table_value_type};
 use crate::names::{Came, Naming, Refs, Stays, TableNames, Uses, by_name, exports, hash_in, renamed};
 use crate::offer::NewNames;
 use crate::rules::tables_by_name;
@@ -488,14 +488,15 @@ fn mutual_types<'a>(ring: &[String], mut decls: impl Iterator<Item = &'a Decl>) 
     Box::new(ShadowError::new("resolve", msg, first.map(|d| d.pos()), Map::new(), DiagParts::default().id("S0310").help(help)))
 }
 
-/// Type declarations in dependency order.
-fn topo_types<'a>(decls: &[&'a Decl]) -> CbResult<Vec<&'a Decl>> {
+/// Type declarations in dependency order, whether they are named in full or through a `use` line.
+fn topo_types<'a>(decls: &[&'a Decl], uses: &UseLines) -> CbResult<Vec<&'a Decl>> {
     let by_name: HashMap<&str, &'a Decl> = decls.iter().map(|d| (d.name(), *d)).collect();
     let mut out: Vec<&'a Decl> = vec![];
     let mut state: HashMap<String, bool> = HashMap::new(); // false: visiting, true: done
     fn visit<'a>(
         d: &'a Decl,
         by_name: &HashMap<&str, &'a Decl>,
+        uses: &UseLines,
         state: &mut HashMap<String, bool>,
         way: &mut Vec<String>,
         out: &mut Vec<&'a Decl>,
@@ -533,11 +534,11 @@ fn topo_types<'a>(decls: &[&'a Decl]) -> CbResult<Vec<&'a Decl>> {
             }
             _ => {}
         }
-        for r in &refs {
-            if r != d.name()
-                && let Some(x) = by_name.get(r.as_str())
-            {
-                visit(x, by_name, state, way, out)?;
+        for r in refs {
+            for full in expansions(uses.at(d.pos()), &r).into_iter().chain([r]).filter(|f| f != d.name()) {
+                if let Some(x) = by_name.get(full.as_str()) {
+                    visit(x, by_name, uses, state, way, out)?;
+                }
             }
         }
         way.pop();
@@ -546,7 +547,7 @@ fn topo_types<'a>(decls: &[&'a Decl]) -> CbResult<Vec<&'a Decl>> {
         Ok(())
     }
     for d in decls {
-        visit(d, &by_name, &mut state, &mut vec![], &mut out)?;
+        visit(d, &by_name, uses, &mut state, &mut vec![], &mut out)?;
     }
     Ok(out)
 }
@@ -991,16 +992,18 @@ impl Codebase {
         Some(changes.flat_map(|o| o.names().into_iter().map(str::to_string).collect::<Vec<_>>()).collect())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn name_ctx<'a>(
         &'a self,
         ns: &'a NsMap,
         batch_terms: &'a IndexSet<String>,
         batch_types: &'a IndexMap<String, String>,
         batch_tables: &'a IndexMap<String, String>,
+        declared: &'a Declared<'a>,
         imports: &'a [Import],
         lookups: &'a Lookups,
     ) -> Ctx<'a> {
-        Ctx { cb: self, ns, batch_terms, batch_types, batch_tables, imports, lookups }
+        Ctx { cb: self, ns, batch_terms, batch_types, batch_tables, declared, imports, lookups }
     }
 
     /// The names the types or tables declared here are made with (`TypeDef::name`,
@@ -1380,10 +1383,11 @@ impl Codebase {
             let opaque_before = self.opaque_types(&ns);
             let mut batch_types: IndexMap<String, String> = IndexMap::new();
             let none_terms: IndexSet<String> = IndexSet::new();
-            for d in topo_types(&type_decls)? {
+            let declared = declared(&decls);
+            for d in topo_types(&type_decls, &uses)? {
                 let mut td = match d {
                     Decl::Type { name, asset: Some(path), pos, .. } => self.asset_decl(name, path, *pos, req.assets_at(*pos)).await?,
-                    _ => resolve_type_decl(d, &self.name_ctx(&ns, &none_terms, &batch_types, &made_tables, uses.at(d.pos()), &lookups))?,
+                    _ => resolve_type_decl(d, &self.name_ctx(&ns, &none_terms, &batch_types, &made_tables, &declared, uses.at(d.pos()), &lookups))?,
                 };
                 td.name = made_types[d.name()].clone();
                 if !req.lists_in_types
@@ -1431,7 +1435,7 @@ impl Codebase {
                 let was = refs.before().ns.get(d.name()).and_then(|h| self.try_def(h));
                 let was = was.as_deref().and_then(|d| if let Def::Type(t) = d { Some(&**t) } else { None });
                 let any = Lookups::default();
-                check_constructors(d, was, &self.name_ctx(&ns, &none_terms, &batch_types, &made_tables, uses.at(d.pos()), &any))?;
+                check_constructors(d, was, &self.name_ctx(&ns, &none_terms, &batch_types, &made_tables, &declared, uses.at(d.pos()), &any))?;
             }
             // 2. Types that mention a type whose name holds another one now are hashed again too, where
             // they fit it.
@@ -1440,7 +1444,6 @@ impl Codebase {
             // However this came about: which one stays, of some that refer to each other, goes by that.
             own_types.sort_by(|a, b| utf16_cmp(a, b));
             let (open, rings) = Default::default();
-            let declared = declared(&decls);
             let mut retype = Retype {
                 ns: &ns,
                 refs: &refs,
@@ -1544,7 +1547,7 @@ impl Codebase {
                 }
                 let lookups = Lookups::default();
                 for d in term_decls.iter().filter(|d| matches!(d, Decl::Impl { named: false, .. })) {
-                    let ctx = self.name_ctx(&ns, &edited, &batch_types, &made_tables, uses.at(d.pos()), &lookups);
+                    let ctx = self.name_ctx(&ns, &edited, &batch_types, &made_tables, &declared, uses.at(d.pos()), &lookups);
                     if let Some(k) = impl_for(d, &ctx).and_then(|(t, head)| key_for(&t, &head)) {
                         // It takes the place of a library's.
                         let here = own.get(&k).is_some_and(|h| ns.iter().any(|(n, x)| x == h && !self.is_pinned(&ns, n)));
@@ -1565,7 +1568,7 @@ impl Codebase {
             let mut early: Option<Early> = None;
             let quiet = !types_moved && batch_tables.is_empty() && stuck_tables.is_empty() && also.is_empty() && edited.iter().any(|n| ns.contains_key(n));
             if quiet && dependents(&ns, &refs, &candidates, std::iter::empty(), &also).is_empty() {
-                early = self.early_cutoff(&term_decls, &edited, &ns, &refs, &batch_types, &uses, &lookups, &env_base, req).await?;
+                early = self.early_cutoff(&term_decls, &edited, &ns, &refs, &batch_types, &declared, &uses, &lookups, &env_base, req).await?;
             }
             let reached = |early: &Option<Early>| {
                 let edited = edited.iter().filter(|n| early.as_ref().is_none_or(|e| e.changed.contains(*n)));
@@ -1625,7 +1628,7 @@ impl Codebase {
             let pending = &mut batch.pending;
             let mut resolved_tables: IndexMap<String, ResolvedTable> = IndexMap::new();
             {
-                let ctx = |d: &Decl| self.name_ctx(&ns, &batch_names, &batch_types, &made_tables, uses.at(d.pos()), &lookups);
+                let ctx = |d: &Decl| self.name_ctx(&ns, &batch_names, &batch_types, &made_tables, &declared, uses.at(d.pos()), &lookups);
                 // Resolve every definition before reporting, so one typo does not hide the next.
                 let mut unresolved: Vec<Box<ShadowError>> = vec![];
                 for d in term_decls.iter().filter(|_| !checked) {
@@ -2370,6 +2373,7 @@ impl Codebase {
         ns: &NsMap,
         refs: &Refs<'_>,
         batch_types: &IndexMap<String, String>,
+        declared: &Declared<'_>,
         uses: &UseLines,
         lookups: &Lookups,
         env_base: &EnvBase,
@@ -2380,7 +2384,7 @@ impl Codebase {
         {
             let no_tables = IndexMap::new();
             for d in term_decls {
-                let ctx = self.name_ctx(ns, edited, batch_types, &no_tables, uses.at(d.pos()), lookups);
+                let ctx = self.name_ctx(ns, edited, batch_types, &no_tables, declared, uses.at(d.pos()), lookups);
                 let Ok((td, test)) = resolve_term_decl(d, &ctx) else { return Ok(None) };
                 types.insert(d.name().to_string(), lookups.types());
                 batch.pending.insert(d.name().to_string(), Pend::new(td, test));

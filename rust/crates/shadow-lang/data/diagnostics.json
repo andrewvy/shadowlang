@@ -236,7 +236,7 @@
    "S0310",
    {
     "title": "mutually recursive types",
-    "text": "Types that refer to each other are not supported yet. A type may refer to itself, but not in an effect of its own functions:\n\n    type Step = { next: fn() -> Option<Step> / {Fail<Step>} }      // the second one\n    type Step = { next: fn() -> Option<Step> / {Fail<Problem>} }",
+    "text": "Types that refer to each other are not supported yet. A type may refer to itself, but not in an effect of its own functions:\n\n    type Step = { next: fn() -> Option<Step> / {Fail<Step>} }      // the second one\n    type Step = { next: fn() -> Option<Step> / {Fail<Problem>} }\n\nAn effect, a trait and a signal can't name themselves at all.",
     "next": "merge the types into one variant type, or give the effect a type of its own"
    }
   ],

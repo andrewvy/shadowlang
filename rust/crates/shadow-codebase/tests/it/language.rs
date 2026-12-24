@@ -1104,6 +1104,82 @@ async fn a_type_is_not_in_an_effect_of_its_own_functions() {
 }
 
 #[tokio::test]
+async fn a_name_that_an_edit_writes_is_never_the_version_before() {
+    let mut cb = codebase().await;
+    let before = "effect Ask { fn ask(): Int }\ntrait Loud<a> { fn loud(x: a): Text }\ntype Part = { n: Int }\n\
+        type shop.Loop = { n: Int }\ntype shop.Money = { cents: Int }\ntype shop.Price = { of: shop.Money }";
+    assert_eq!(edit(&mut cb, before).await, Ok(false));
+    // Only a type can be a part of itself.
+    for (src, says) in [
+        ("effect Ask { fn ask(): Int, fn run(f: fn() -> Int / {Ask}): Int }", "S0310 `Ask` can't name itself [Ask]"),
+        ("trait Loud<a> { fn loud(x: a): Text, fn with(x: a, l: List<Loud<a>>): Text }", "S0310 `Loud` can't name itself [Loud<a>]"),
+        ("signal Part: Option<Part>", "S0310 `Part` can't name itself [Part]"),
+        ("use shop.{Loop}\ntype shop.Loop = { run: fn() -> Int / {Fail<Loop>} }", "S0310 `shop.Loop` can't name itself in an effect [Loop]"),
+    ] {
+        assert_eq!(placed(src, &refused(&mut cb, src).await), says);
+    }
+    // Under the short name of a `use` line it is itself too, and its own text gives the same type.
+    let short = "use shop.{Loop}\ntype shop.Loop = { next: Option<Loop>, n: Int }";
+    assert_eq!(edit(&mut cb, short).await, Ok(false));
+    round_trips(&mut cb, &["shop.Loop"]).await;
+    // One that is named so comes first, like one that is named in full.
+    let short = "use shop.{Money}\ntype shop.Price = { of: Money<Int> }\ntype shop.Money<a> = { cents: a }";
+    assert_eq!(edit(&mut cb, short).await, Ok(false));
+    round_trips(&mut cb, &["shop.Price"]).await;
+    let ring = "use shop.{Money}\ntype shop.Price = { of: Money }\ntype shop.Money = { price: Option<shop.Price> }";
+    let e = edit_err(&mut cb, ring).await;
+    assert!(e.contains("S0310") && e.contains("`shop.Price` and `shop.Money` refer to each other"), "{e}");
+}
+
+/// Each sort of thing that a name can stand for, and code that uses it.
+const SORTS: [(&str, &[&str]); 9] = [
+    ("type Thing = { n: Int }", &["fn usesThing(x: Thing): Int { x.n }", "type HasThing = { of: Thing }"]),
+    (
+        "type Thing = LowThing | HighThing(Int)",
+        &["fn usesThing(x: Thing): Thing { x }", "fn usesThing(): Int { match HighThing(1) { HighThing(n) => n, LowThing => 0 } }"],
+    ),
+    ("effect Thing { fn op(): Int }", &["fn usesThing(): Int / {Thing} { Thing.op() }", "type HasThing = { run: fn() -> Int / {Thing} }"]),
+    ("trait Thing<a> { fn m(x: a): Int }", &["fn usesThing<a: Thing>(x: a): Int { Thing.m(x) }", "impl Thing<Int> { fn m(x: Int): Int { x } }"]),
+    ("origin Thing = \"https://api.example.com\"", &["fn usesThing(): Origin { Thing }", "type HasThing = { get: fn() -> Text / {Net<Thing>} }"]),
+    ("signal Thing: Int", &["fn usesThing(): Signal<Int> { Thing }"]),
+    (
+        "table Thing: Table<Int, Text>",
+        &["fn usesThing(): Option<Text> / {Db<Thing>} { Table.get(Thing, 1) }", "type HasThing = { get: fn() -> Text / {Db<Thing>} }"],
+    ),
+    ("fn Thing(n: Int): Int { n }", &["fn usesThing(): Int { Thing(1) }"]),
+    ("test Thing { 1 == 1 }", &[]),
+];
+
+#[tokio::test]
+async fn code_uses_a_name_as_what_the_edit_makes_it() {
+    let mut cb = codebase().await;
+    let mut accepted = vec![];
+    for (i, (was, uses)) in SORTS.iter().enumerate() {
+        for (j, (now, _)) in SORTS.iter().enumerate().filter(|(j, _)| *j != i) {
+            let named = |text: &str| text.replace("Thing", &format!("Thing{i}{j}"));
+            assert_eq!(edit(&mut cb, &named(was)).await, Ok(false));
+            for code in *uses {
+                // What is accepted uses the new one, so that its text means the same.
+                if edit(&mut cb, &named(&format!("{now}\n{code}"))).await.is_ok() {
+                    let name = code.split(['(', '<', ' ']).nth(1).unwrap();
+                    round_trips(&mut cb, &[&named(name)]).await;
+                    accepted.push(*code);
+                }
+            }
+        }
+    }
+    // A record or one of several can be the type of the same things.
+    assert_eq!(accepted, ["type HasThing = { of: Thing }", "fn usesThing(x: Thing): Thing { x }"]);
+    // As long as the name is what it was, all this code is right.
+    for (i, (now, uses)) in SORTS.iter().enumerate() {
+        for (j, code) in uses.iter().enumerate() {
+            let src = format!("{now}\n{code}").replace("Thing", &format!("Same{i}{j}"));
+            assert_eq!(edit(&mut cb, &src).await, Ok(false), "{src}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn only_a_type_is_the_type_of_something() {
     let mut cb = codebase().await;
     let declared = "signal picked: List<Int>\norigin Api = \"https://api.example.com\"\ntrait Area<a> { fn area(x: a): Int }\ntype U = { a: Int }\ntable users: Table<Text, U>";
