@@ -3,7 +3,7 @@
 
 use crate::away::{Away, no_answer};
 use serde_json::{Value, json};
-use shadow_codebase::{Codebase, EditRequest, LibChange};
+use shadow_codebase::{Codebase, EditRequest, LibChange, PatchOp};
 use shadow_core::ast::LibDef;
 use shadow_deploy::compare::{Comparison, Entry, Outline, Wrote, between, json_size};
 use shadow_deploy::requests::{self, Opening};
@@ -338,6 +338,95 @@ async fn what_a_change_wrote_never_looks_as_if_it_only_followed() {
     let (before, after) = (later.get_ns(&served).await.unwrap(), later.get_ns(&offered).await.unwrap());
     let c = Comparison::new(&mut later, before, after, &wrote).await.unwrap();
     assert_eq!((c.written, c.follows), (vec!["count".to_string(), "price".into()], vec!["total".to_string(), "totalIsTen".into()]));
+}
+
+/// Give something on main another name.
+async fn rename(cb: &mut Codebase, from: &str, to: &str) {
+    let renames = vec![(from.into(), to.into())];
+    cb.edit("main", &EditRequest { author: "human:bo".into(), intent: format!("Call it {to}"), renames, ..Default::default() }).await.unwrap();
+}
+
+/// The request's author knows nothing of the new name, so none of the changes has it.
+#[tokio::test]
+async fn a_change_to_what_main_has_renamed_is_shown_by_the_new_name() {
+    for another in [None, Some("fn price(): Text { \"no price\" }")] {
+        let mut cb = fresh().await;
+        edit(&mut cb, "main", BASE, "base").await;
+        cb.fork("main", "next").await.unwrap();
+        edit(&mut cb, "next", "fn zebra(): Int { 1 }\nfn price(): Int { 5 + 0 }\nfn apple(): Int { 2 }", "Three").await;
+        edit(&mut cb, "next", "fn price(): Int { 5 + 1 }", "Raise it").await;
+        open(&mut cb).await;
+        rename(&mut cb, "price", "cost").await;
+        if let Some(price) = another {
+            edit(&mut cb, "main", price, "Another one").await;
+        }
+        let served = cb.ns_hash_of("main").await.unwrap();
+        let (v, _) = requests::compared(&mut cb, None, 1, None).await.unwrap();
+        let ids: Vec<String> = v.changes.iter().map(|c| c.id.clone()).collect();
+
+        let o = outline(&mut cb, None, 100).await;
+        assert_eq!((names(&o), &o.follows[..]), (vec!["zebra", "cost", "apple"], &["total".to_string(), "totalIsTen".into()][..]));
+        let shows = |o: &Outline, line: &str| {
+            let cost = entry(o, "cost");
+            assert_eq!((cost.renamed_from.as_deref(), cost.added, cost.removed), (None, 1, 1));
+            let code = json!(cost.code);
+            let new = code[0]["lines"].as_array().unwrap().iter().filter(|l| l["op"] == "+");
+            let text = |l: &Value| l["s"].as_array().unwrap().iter().map(|p| p["t"].as_str().unwrap()).collect::<String>();
+            assert_eq!(new.map(text).collect::<Vec<_>>(), [format!("  {line}")], "{code}");
+        };
+        shows(&o, "5 + 1");
+        assert_eq!(entry(&o, "cost").by, ids);
+        for (id, its) in ids.iter().zip([vec!["zebra", "cost", "apple"], vec!["cost"]]) {
+            let (_, d) = requests::compared(&mut cb, None, 1, None).await.unwrap();
+            assert_eq!(names(&d.unwrap().outline(&mut cb, 100, None, Some(id)).await.unwrap()), its);
+        }
+
+        // So does what is new since a revision, and what the merge logs, with a review of that.
+        edit(&mut cb, "next", "fn price(): Int { 5 + 2 }", "Raise it more").await;
+        requests::revise(&mut cb, 1, "human:ada", None).await.unwrap();
+        let since = outline(&mut cb, Some(1), 100).await;
+        assert_eq!(names(&since), ["cost"]);
+        shows(&since, "5 + 2");
+        requests::merge(&mut cb, None, 1, "human:ada").await.unwrap();
+        let merged = outline(&mut cb, None, 100).await;
+        shows(&merged, "5 + 2");
+        assert_eq!(merged.follows, o.follows);
+        let offered = cb.ns_hash_of("main").await.unwrap();
+        let steps = between(&cb, Some(&served), &offered).await.unwrap();
+        assert!(steps[0].1.ops.iter().any(|op| matches!(op, PatchOp::Replace { name, .. } if name == "cost")), "{:?}", steps[0].1.ops);
+        let wrote = [Wrote::patch(&cb, &steps[0].0, &steps[0].1).await.unwrap()];
+        let (before, after) = (cb.get_ns(&served).await.unwrap(), cb.get_ns(&offered).await.unwrap());
+        let o = Comparison::new(&mut cb, before, after, &wrote).await.unwrap().outline(&mut cb, 100, None, None).await.unwrap();
+        assert_eq!((names(&o), &o.follows), (vec!["zebra", "apple", "cost"], &merged.follows));
+        shows(&o, "5 + 2");
+    }
+}
+
+/// Whatever the changes say, or don't: code that says something else is never told as unedited.
+#[tokio::test]
+async fn only_what_says_the_same_follows() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", BASE, "base").await;
+    let was = cb.ns_hash_of("main").await.unwrap();
+    rename(&mut cb, "price", "cost").await;
+    edit(&mut cb, "main", "fn cost(): Int { 6 }\nfn price(): Int { 0 }\nfn count(): Int { 3 }", "Three").await;
+    let is = cb.ns_hash_of("main").await.unwrap();
+    let (before, after) = (cb.get_ns(&was).await.unwrap(), cb.get_ns(&is).await.unwrap());
+    let wrote = |names: &[&str], renames: &[(&str, &str)]| {
+        let renames = renames.iter().map(|(from, to)| (from.to_string(), to.to_string())).collect();
+        [Wrote { id: "a".into(), names: names.iter().map(|n| n.to_string()).collect(), renames, ..Default::default() }]
+    };
+    let mut compare = async |wrote: &[Wrote]| {
+        let c = Comparison::new(&mut cb, before.clone(), after.clone(), wrote).await.unwrap();
+        (c.written, c.follows)
+    };
+    let of = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    // `total` calls the price `cost` now, which is a new name for the same thing, though there is
+    // another price.
+    let all = wrote(&["cost", "price", "count"], &[("price", "cost")]);
+    assert_eq!(compare(&all).await, (of(&["cost", "price", "count"]), of(&["total", "totalIsTen"])));
+    assert_eq!(compare(&wrote(&["cost", "price"], &[("price", "cost")])).await, (of(&["cost", "price", "count"]), of(&["total", "totalIsTen"])));
+    assert_eq!(compare(&wrote(&["cost", "price"], &[])).await, (of(&["cost", "price", "count", "total"]), of(&["totalIsTen"])));
 }
 
 #[tokio::test]

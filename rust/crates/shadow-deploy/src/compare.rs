@@ -1,11 +1,12 @@
 //! What changed between two versions of a codebase, name by name, as someone reviewing it reads
 //! it: a merge request, a promotion, any two versions.
 //!
-//! A `Comparison` says which names changed without reading any source: the ones the changes
-//! wrote, in the order their authors wrote them, and the ones that only follow (nobody edited
-//! them; what they call moved). `read` gives names with their diffs. An `outline` lists every
-//! written name with what to know about it, and carries the code of the first ones only, so a
-//! review of hundreds of names opens at once and shows the rest a few at a time (`entries`).
+//! A `Comparison` says which names changed: the ones the changes wrote, in the order their authors
+//! wrote them, and the ones that only follow (nobody edited them; what they call moved). Those read
+//! as before, but for new names of what they call. `read` gives names with their diffs. An
+//! `outline` lists every written name with what to know about it, and carries the code of the first
+//! ones only, so a review of hundreds of names opens at once and shows the rest a few at a time
+//! (`entries`).
 //!
 //! What a merge request brings has docs too (`with_docs`): each definition is shown as its source
 //! says it, with its docs and `pub`, and so are the pages (`doc todos`), the guides (`guide intro`,
@@ -21,10 +22,11 @@ use indexmap::IndexSet;
 use serde::{Serialize, Serializer};
 use serde_json::json;
 use shadow_codebase::docs::{LIBRARY, README};
-use shadow_codebase::{Change, Codebase, DocMap, Documented, Kind, Move, NsMap, PatchObj, PatchOp, Tests, readable};
+use shadow_codebase::{Change, Codebase, DocMap, Documented, Kind, Move, NsMap, PatchObj, PatchOp, Preview, Tests, readable};
 use shadow_core::ast::{Def, LibDef};
 use shadow_core::hash_of;
 use shadow_core::text::plain;
+use shadow_lang::lexer::same_but_names;
 use shadow_lang::mark::{Mark, Piece, is_builtin, marked};
 use shadow_lang::print::print_pin;
 use shadow_store::PARALLEL_READS;
@@ -117,6 +119,21 @@ impl Wrote {
         w
     }
 
+    /// One that a merge brings. What it wrote counts by the name that it has after the merge too: where
+    /// somebody renamed it meanwhile, the change doesn't know of that.
+    pub fn brought(p: &Preview, c: &Change) -> Wrote {
+        let mut w = Wrote::change(c);
+        if let Some(now) = p.renamed_of(&c.id) {
+            let named = w.names.into_iter().flat_map(|n| {
+                let names = now.get(&n).cloned().unwrap_or_default();
+                std::iter::once(n).chain(names)
+            });
+            let names: IndexSet<String> = named.chain(now.values().flatten().cloned()).collect();
+            w.names = names.into_iter().collect();
+        }
+        w
+    }
+
     fn moves<'a>(&mut self, moves: impl Iterator<Item = &'a Move>) {
         for m in moves {
             self.names.extend(m.names().into_iter().map(str::to_string));
@@ -135,8 +152,9 @@ impl Wrote {
     }
 
     /// A patch: the changes it brought in, when it merged some, else its own ops. What it only
-    /// moved to follow them is left out. Its own ops count too if one of the changes can't be read:
-    /// what that one wrote would look as if it only followed.
+    /// moved to follow them is left out. Of a merge's ops, the ones count too that say what became of
+    /// the names, as a change may not know what the thing that it wrote is called there. If one of the
+    /// changes can't be read, all do: what that one wrote would look as if it only followed.
     pub async fn patch(cb: &Codebase, id: &str, p: &PatchObj) -> Result<Wrote> {
         let mut w = Wrote { id: id.into(), ..Default::default() };
         let added: Vec<&String> = p.set.iter().flat_map(|s| &s.added).collect();
@@ -149,12 +167,11 @@ impl Wrote {
                 }
             }
         }
-        if !complete || w.names.is_empty() && w.lists.is_empty() {
-            for op in p.ops.iter().filter(|op| !matches!(op, PatchOp::Propagate { .. })) {
-                w.names.extend(op.names().into_iter().map(str::to_string));
-                if let PatchOp::Rename { from, to, .. } = op {
-                    w.renames.push((from.clone(), to.clone()));
-                }
+        let all = !complete || w.names.is_empty() && w.lists.is_empty();
+        for op in p.ops.iter().filter(|op| matches!(op, PatchOp::Replace { .. }) || all && !matches!(op, PatchOp::Propagate { .. })) {
+            w.names.extend(op.names().into_iter().map(str::to_string));
+            if let PatchOp::Rename { from, to, .. } = op {
+                w.renames.push((from.clone(), to.clone()));
             }
         }
         Ok(w)
@@ -323,9 +340,10 @@ pub struct Comparison {
     /// Their docs, where someone reviews those too.
     docs: Option<Arc<[DocMap; 2]>>,
     /// Names the changes wrote, in the order their authors wrote them, then those that only the
-    /// docs say otherwise, then pages and guides.
+    /// docs say otherwise and those that read otherwise though no change is known to have written
+    /// them, then pages and guides.
     pub written: Vec<String>,
-    /// Names no change wrote: what they call moved. By name.
+    /// Names no change wrote: what they call moved, or is called something else now. By name.
     pub follows: Vec<String>,
     /// The name before, for a name that had another one.
     renamed: HashMap<String, String>,
@@ -396,12 +414,20 @@ impl Comparison {
             .filter(|n| !n.contains('.') || [&before, &after].iter().zip(&named).any(|(ns, v)| ns.contains_key(*n) && !v.is_library(n)))
             .collect();
         names.sort_by(|a, b| shadow_core::hash::utf16_cmp(a, b));
-        let renamed = renames(&before, &after, &names, wrote);
+        let said = chained(wrote);
+        let renamed = renames(&before, &after, &names, &said);
         let old_names: HashSet<&String> = renamed.values().collect();
         // A name that came or went was written by someone, whether or not a change says so.
         let kept = |n: &String| before.contains_key(n) && after.contains_key(n);
+        // Whoever only follows says the same as before. If one doesn't, somebody wrote that, whether
+        // or not this knows who. Where the old code is gone, there is only what the changes say.
+        let old_name = |n: &str| renamed.get(n).or(said.get(n)).map(String::as_str);
+        let follows = |n: &String| {
+            let [was, is] = [&named[0], &named[1]].map(|naming| cb.source(naming, n));
+            was == is || was.is_empty() || same_but_names(&was, &is, &old_name)
+        };
         // Docs come with no change, but someone wrote them as well.
-        let is_written = |n: &String| wrote.is_empty() || by.contains_key(n) || !kept(n) || said_otherwise(docs.as_ref(), n, n);
+        let is_written = |n: &String| wrote.is_empty() || by.contains_key(n) || !kept(n) || said_otherwise(docs.as_ref(), n, n) || !follows(n);
         let (mut written, follows): (Vec<&String>, Vec<&String>) = names.into_iter().filter(|n| !old_names.contains(n)).partition(|n| is_written(n));
         written.sort_by_key(|n| order.get(*n).copied().unwrap_or(usize::MAX));
         let pages = docs.iter().flat_map(|[was, is]| pages_between(was, is));
@@ -1143,14 +1169,21 @@ fn edit_of(n: &NameChange) -> Option<String> {
     (!words.is_empty() && words.len() <= 12).then(|| digest(&hash_of(&json!(words))))
 }
 
-/// A name a change renamed (or that went away while another came with the same hash) shows as
-/// one entry, under its new name. Renames chain: a -> b, then b -> c is a -> c.
-fn renames(before: &NsMap, after: &NsMap, names: &[&String], wrote: &[Wrote]) -> HashMap<String, String> {
+/// The new names that changes gave, each with the one that it was first. Renames chain: a -> b, then
+/// b -> c is a -> c.
+fn chained(wrote: &[Wrote]) -> HashMap<String, String> {
     let mut renamed: HashMap<String, String> = HashMap::new();
     for (from, to) in wrote.iter().flat_map(|w| &w.renames) {
         let first = renamed.remove(from).unwrap_or_else(|| from.clone());
         renamed.insert(to.clone(), first);
     }
+    renamed
+}
+
+/// A name that a change renamed (`said`), or that went away while another came with the same hash,
+/// shows as one entry, under its new name.
+fn renames(before: &NsMap, after: &NsMap, names: &[&String], said: &HashMap<String, String>) -> HashMap<String, String> {
+    let mut renamed = said.clone();
     renamed.retain(|to, from| !before.contains_key(to) && after.contains_key(to) && before.contains_key(from) && !after.contains_key(from));
     let taken: HashSet<String> = renamed.values().cloned().collect();
     let mut gone: HashMap<&String, Vec<&String>> = HashMap::new();

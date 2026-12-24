@@ -898,6 +898,14 @@ impl Defs {
         Some((Wrote { by: change(h.code.by), name: name_in(h.code.by, &h.code.name), since }, &h.code.hash))
     }
 
+    /// What each change wrote: the change, the name that it wrote it under, and one that this has by now.
+    pub(super) fn wrote(&self) -> impl Iterator<Item = (&String, &str, &str)> {
+        self.now.has.iter().flat_map(|(name, h)| {
+            let its = self.groups[self.group(h.node)].wrote.iter().filter(|d| self.is_to(d, h.node));
+            its.filter_map(|d| Some((&self.changes[d.by], d.wrote.as_ref()?.name.as_str(), name.as_str())))
+        })
+    }
+
     /// What a name in conflict may hold, as the changes of `g` left it: each with the one that says so.
     /// None: it took that away.
     pub(super) fn sides<'g>(&self, g: &'g Graph, name: &str) -> Vec<(&'g Change, Option<Left<'g>>)> {

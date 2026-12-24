@@ -389,13 +389,20 @@ pub struct Preview {
 impl Preview {
     /// How the target's code becomes what it is after the merge.
     pub fn ops(&self) -> Vec<PatchOp> {
-        let written = self.changes.iter().flat_map(Change::names).chain(self.both.iter().map(|h| h.name.clone())).collect();
+        let others = self.renamed.wrote().chain(self.both.iter().map(|h| &h.name)).cloned();
+        let written = self.changes.iter().flat_map(Change::names).chain(others).collect();
         ns_ops(&self.before, &self.ns, &written, |n| self.before.written().get(n) != self.ns.written().get(n))
+    }
+
+    /// What one of `changes` wrote that has another name than the change knew, or several: by what the
+    /// change called it, all names that it has after the merge.
+    pub fn renamed_of(&self, change: &str) -> Option<&IndexMap<String, Vec<String>>> {
+        self.renamed.wrote.get(change)
     }
 
     /// About how much memory it takes.
     fn bytes(&self) -> usize {
-        self.before.bytes() + self.ns.bytes() + written_bytes(&(&self.changes, &self.both, &self.held, &self.todos))
+        self.before.bytes() + self.ns.bytes() + written_bytes(&(&self.changes, &self.both, &self.renamed, &self.held, &self.todos))
     }
 }
 
@@ -680,14 +687,27 @@ impl Graph {
 
     /// What `ns`, which the changes `all` give, calls the names that were there for whoever had only
     /// the changes that some heads reach, those of a branch or those that came to it, or what both
-    /// reach.
+    /// reach. And the names there of what each change wrote that came, where it had another one.
     fn new_names(&self, (all, moved, ns): (&HashSet<String>, &Moved, &NsMap), mine: &[String], theirs: &[String]) -> NewNames {
         if !all.iter().any(|id| self.nodes[id].moves.iter().any(|m| matches!(m, Move::Rename { .. }))) {
             return NewNames::default();
         }
         let contested = self.contested(moved);
         let mut renames = Renames::default();
-        self.order(all).iter().for_each(|id| renames.add(&self.nodes[id], &contested));
+        let order = self.order(all);
+        order.iter().for_each(|id| renames.add(&self.nodes[id], &contested));
+        let have = self.closure(mine);
+        let mut wrote: HashMap<String, IndexMap<String, Vec<String>>> = HashMap::new();
+        let by_name = order.iter().map(|id| &self.nodes[id]).flat_map(|c| {
+            let writes = c.moves.iter().filter(|m| m.new_hash().is_some() && !moved.defs.moves(m)).flat_map(Move::names);
+            writes.map(|n| (&c.id, n, renames.now(n, &renames.known[c.id.as_str()], ns)))
+        });
+        for (by, was, is) in by_name.chain(moved.defs.wrote()).filter(|(by, was, is)| was != is && !have.contains(*by) && ns.contains_key(*is)) {
+            let is_now = wrote.entry(by.clone()).or_default().entry(was.to_string()).or_default();
+            if !is_now.iter().any(|n| n == is) {
+                is_now.push(is.to_string());
+            }
+        }
         let names: IndexSet<&str> = renames.all.iter().map(|l| l.name).collect();
         let now = |(known, apart): (&Marks, &Marks)| {
             let by_name = names.iter().map(|n| (n.to_string(), renames.now(n, known, ns).to_string()));
@@ -697,7 +717,7 @@ impl Graph {
         };
         let [mine, theirs] = [mine, theirs].map(|heads| (renames.known_to(heads.iter()), moved.defs.known_to(heads.iter())));
         let both = (mine.0.both(&theirs.0), mine.1.both(&theirs.1));
-        NewNames { mine: now((&mine.0, &mine.1)), theirs: now((&theirs.0, &theirs.1)), since: now((&both.0, &both.1)) }
+        NewNames { mine: now((&mine.0, &mine.1)), theirs: now((&theirs.0, &theirs.1)), since: now((&both.0, &both.1)), wrote }
     }
 
     /// A version of a branch, with what its changes say of the names that come up twice by now. What the
@@ -1958,11 +1978,11 @@ impl Codebase {
     ) -> CbResult<Option<EditResult>> {
         let goes_on = joined.goes_on();
         let Joined { g, new, made, all, moved, ns, todos, both, .. } = joined;
-        let written: HashSet<String> = new.iter().chain(&made).flat_map(|id| g.nodes[id].names()).collect();
+        let renamed = g.new_names((&all, &moved, &ns), &set.heads, incoming);
+        let written: HashSet<String> = new.iter().chain(&made).flat_map(|id| g.nodes[id].names()).chain(renamed.wrote().cloned()).collect();
         let mut ops = ns_ops(before, &ns, &written, |n| before.written().get(n) != ns.written().get(n));
         ops.extend(self.list_ops(before, &ns).await?);
         let cs: Vec<&Change> = new.iter().map(|id| &g.nodes[id]).collect();
-        let renamed = g.new_names((&all, &moved, &ns), &set.heads, incoming);
         let info = SetInfo { added: new.iter().chain(&made).cloned().collect(), ..self.info_of(&g, &all, moved) };
         let r = self.move_branch(into, dst, etag, ns, ops, todos, author, intent_of(&cs), info).await?;
         Ok(r.map(|r| EditResult { both, goes_on, renamed, ..r }))

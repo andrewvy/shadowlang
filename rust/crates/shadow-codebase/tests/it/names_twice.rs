@@ -150,6 +150,40 @@ async fn a_function_with_two_names_has_every_change_by_both() {
     }
 }
 
+/// Whoever writes something may not know what it is called where that goes, so a merge tells it by the
+/// names that it has there. It logs as written what somebody wrote, and nothing else.
+#[tokio::test]
+async fn what_somebody_wrote_is_told_by_the_names_that_it_has_now() {
+    let f = "side: fn f(): Int { 2 }";
+    let cases: [(&[&str], &[&str], &str); 5] = [
+        (&["main: f is g", f], &["g"], "f: g"),
+        (&["main: f is g", "main: fn f(): Int { 8 }", f], &["g"], "f: g"),
+        (&["main: f is g", f, "side: f is h"], &["g"], "f: g h"),
+        (&["main: f is g", "side: f is h", "side: fn h(): Int { 2 }"], &["g"], "h: g"),
+        (&["main: f is g", "main: g is k", "main: fn g(): Int { 8 }", f], &["k"], "f: k"),
+    ];
+    for (lines, written, told) in cases {
+        let mut cb = all(&["main: fn f(): Int { 1 }\nfn home(): Int { f() + 1 }", "side of main"]).await;
+        for line in lines {
+            does(&mut cb, line).await;
+        }
+        let (ptr, _) = cb.get_branch("side").await.unwrap().unwrap();
+        let heads = cb.branch_heads(&ptr).await.unwrap();
+        let p = cb.preview("main", &heads).await.unwrap();
+        let now = p.changes.iter().filter_map(|c| p.renamed_of(&c.id)).flatten().map(|(was, is)| {
+            let mut is = is.clone();
+            is.sort();
+            format!("{was}: {}", is.join(" "))
+        });
+        assert_eq!(now.collect::<Vec<_>>(), [told], "{lines:?}");
+        let r = does(&mut cb, "main + side").await.unwrap();
+        assert_eq!(r.ops, p.ops(), "{lines:?}");
+        let names = |of: fn(&PatchOp) -> bool| r.ops.iter().filter(|op| of(op)).flat_map(PatchOp::names).collect::<Vec<_>>();
+        assert_eq!(names(|op| matches!(op, PatchOp::Replace { .. })), written, "{lines:?}");
+        assert_eq!(names(|op| matches!(op, PatchOp::Propagate { .. })), ["home"], "{lines:?}");
+    }
+}
+
 #[tokio::test]
 async fn what_one_side_deletes_goes_on_by_the_name_that_the_other_gave_it() {
     let start = ["main: fn f(): Int { 1 }", "side of main", "side: f is g", "main: no f"];
