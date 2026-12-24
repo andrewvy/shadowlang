@@ -448,7 +448,7 @@ pub fn pg.run(c: pg.Conn, all: List<pg.Stmt>): Result<pg.Got<pg.Ran<pg.Answer>>,
   let did = r.value.did;
   if !Option.isSome(r.value.error) && List.contains(all, SCommit) && !List.contains(List.map(did, fn(x) => x.tag), "COMMIT") {
     // The server answers the COMMIT of a transaction that had failed with ROLLBACK, not an error.
-    Err("ERROR 25P02: the transaction had failed, so none of it was written")
+    Ok(pg.Got { conn: r.conn, value: pg.Ran { did: [], error: Some("ERROR 25P02: the transaction had failed, so none of it was written") } })
   } else {
     // Of a statement that took several in SQL, the last one's answer.
     let answers = List.fold(sent, pg.Answers { at: 0, out: [] }, fn(a, s) => {

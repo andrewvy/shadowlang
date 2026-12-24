@@ -649,7 +649,20 @@ fn drivers_are_separate_crates_behind_a_versioned_interface() {
     // nothing listens on port 1: the error says where, never the password
     let e = open_database("postgres://user:hunter2@127.0.0.1:1/x", &DRIVERS, None, None).err().unwrap();
     assert!(e.text.contains("could not connect to postgres://127.0.0.1:1/x") && !e.text.contains("hunter2"), "{}", e.text);
-    assert_eq!(safe_url("postgres://user:hunter2@db/x"), "postgres://db/x");
+    for (url, shown) in [
+        ("postgres://user:hunter2@db/x", "postgres://db/x"),
+        ("postgres://user@db/x?pool=3", "postgres://db/x?pool=3"),
+        // Passwords that should have been escaped.
+        ("postgres://user:hun@ter2@db/x", "postgres://db/x"),
+        ("postgres://user:hun/ter?2@db/x", "postgres://db/x"),
+        ("postgres://db:5432/x", "postgres://db:5432/x"),
+        ("sqlite:///srv/me@work/app.db", "sqlite:///srv/me@work/app.db"),
+        ("sqlite:app.db", "sqlite:app.db"),
+    ] {
+        assert_eq!(safe_url(url), shown);
+    }
+    let e = open_database("postgres://user:hun@ter2@127.0.0.1:1/x", &DRIVERS, None, None).err().unwrap();
+    assert!(e.text.contains("could not connect to postgres://127.0.0.1:1/x") && !e.text.contains("ter2"), "{}", e.text);
     // a driver for another interface version is refused
     static OLD: DriverModule = DriverModule { api: 0, name: "old", version: "1", schemes: &["sqlite"], open: |_| Err("never".into()) };
     let e = load_driver("sqlite:x", &[&OLD], None, None).err().unwrap();

@@ -15,7 +15,8 @@
 //! URLs: `postgres://user:password@host:5432/database?sslmode=prefer&pool=10`. `sslmode` is
 //! `disable`, `prefer` (the default: TLS when the server offers it) or `require`; with TLS
 //! the server's certificate is always checked, whatever the mode says. `pool` is how many
-//! connections a server keeps at most (10 unless it says).
+//! connections a server keeps at most (10 unless it says). A user or a password has its `/`, `?`,
+//! `@`, `:` and `%` escaped (`%2F`).
 
 use shadow_db::driver::{
     Answer, Cmp, ColumnSpec, Conflict, Database, DriverModule, Expr, Failed, Kind, Lock, Order, Place, SqlDriver, SqlRow, SqlValue, Stmt, Why,
@@ -165,6 +166,9 @@ fn unescape(s: &str) -> Result<String, String> {
     String::from_utf8(out).map_err(|_| "the database URL is not UTF-8 once unescaped".to_string())
 }
 
+/// What helps where a URL can't be read. Such a message quotes nothing that may be of a password.
+const ESCAPED: &str = "in a user or a password, write / as %2F, ? as %3F, @ as %40, : as %3A and % as %25";
+
 /// Read `postgres://user:password@host:port/database?sslmode=..`.
 pub fn parse_url(url: &str) -> Result<Target, String> {
     let rest = ["postgres://", "postgresql://"]
@@ -173,6 +177,9 @@ pub fn parse_url(url: &str) -> Result<Target, String> {
         .ok_or("a Postgres URL starts with postgres://")?;
     let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
     let (auth_host, db) = rest.split_once('/').unwrap_or((rest, ""));
+    if db.contains('@') || query.contains('@') {
+        return Err(format!("the Postgres URL has an @ after a / or a ?: {ESCAPED}"));
+    }
     let (auth, hostport) = match auth_host.rsplit_once('@') {
         Some((a, h)) => (Some(a), h),
         None => (None, auth_host),
@@ -196,7 +203,7 @@ pub fn parse_url(url: &str) -> Result<Target, String> {
     if host.is_empty() {
         return Err("the Postgres URL names no host (postgres://user:password@host:5432/database)".into());
     }
-    let port = if port.is_empty() { 5432 } else { port.parse().map_err(|_| format!("{port:?} is not a port"))? };
+    let port = if port.is_empty() { 5432 } else { port.parse().map_err(|_| format!("the port in the Postgres URL is not a number up to 65535: {ESCAPED}"))? };
     let user = if user.is_empty() { "postgres".to_string() } else { user };
     let database = if db.is_empty() { user.clone() } else { unescape(db)? };
     let mut tls = "prefer".to_string();
@@ -614,6 +621,7 @@ struct Server {
     pool: Arc<Pool>,
     c: &'static Compiled,
     where_: String,
+    note: Option<String>,
 }
 
 impl Database for Server {
@@ -622,6 +630,9 @@ impl Database for Server {
     }
     fn where_(&self) -> &str {
         &self.where_
+    }
+    fn note(&self) -> Option<String> {
+        self.note.clone()
     }
     fn connect(&self) -> Result<Box<dyn SqlDriver>, String> {
         let lease = self.pool.borrow(None).map_err(|e| format!("{}: {}", self.where_, e.message()))?;
@@ -648,8 +659,20 @@ fn open(url: &str) -> Result<Box<dyn Database>, String> {
     spec.call_ms = CALL_MS;
     let pool = Pool::new(c.defs.clone(), spec, Box::new(|| Arc::new(Handler::default())));
     // One connection now, so a bad password or a host that is down is known before anything serves.
-    pool.check().map_err(|e| format!("could not connect to {where_}: {}", e.message().trim_start_matches("the driver could not connect: ")))?;
-    Ok(Box::new(Server { pool, c, where_ }))
+    let first =
+        pool.borrow(None).map_err(|e| format!("could not connect to {where_}: {}", e.message().trim_start_matches("the driver could not connect: ")))?;
+    let note = in_the_clear(&t, first.conn().field("tls").is_some_and(Value::truthy));
+    first.give_back();
+    Ok(Box::new(Server { pool, c, where_, note }))
+}
+
+/// What to say of a connection without TLS, unless it stays on this machine or was asked for.
+fn in_the_clear(t: &Target, tls: bool) -> Option<String> {
+    let here = t.host.eq_ignore_ascii_case("localhost") || t.host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    (!tls && !here && t.tls == "prefer").then(|| {
+        "the database offers no TLS, so what goes to it and back can be read on the way. `sslmode=require` in its URL refuses that, `sslmode=disable` says that it is meant"
+            .into()
+    })
 }
 
 #[cfg(test)]
@@ -678,9 +701,23 @@ mod tests {
         assert_eq!((d.host.as_str(), d.port, d.user.as_str(), d.database.as_str(), d.tls.as_str()), ("::1", 5432, "postgres", "postgres", "prefer"));
         assert_eq!(d.origin(), "tcp://[::1]:5432");
         assert!(parse_url("postgres://db?sslmode=maybe").is_err());
+        // A password that isn't escaped is in no message.
+        assert_eq!(parse_url("postgres://ada:se@cr:et@db").unwrap().password, "se@cr:et");
+        for url in ["postgres://ada:1/secret@db/app", "postgres://ada:secret/2@db", "postgres://ada:1?secret@db/app", "postgres://ada:secret"] {
+            let e = parse_url(url).unwrap_err();
+            assert!(e.contains("%2F") && !e.contains("secret"), "{e}");
+        }
         assert!(parse_url("postgres:///app").is_err());
         assert!(parse_url("mysql://db").is_err());
         assert!(parse_url("daten/büro/küche.db").is_err());
+    }
+
+    #[test]
+    fn a_connection_without_tls_is_told_unless_it_is_meant() {
+        let says = |url: &str, tls: bool| in_the_clear(&parse_url(url).unwrap(), tls).is_some();
+        assert!(says("postgres://db.example.com/app", false) && says("postgres://10.0.0.4/app?sslmode=prefer", false));
+        assert!(!says("postgres://db.example.com/app", true) && !says("postgres://db.example.com/app?sslmode=disable", false));
+        assert!(!["localhost", "LOCALHOST:5433", "127.0.0.1", "[::1]"].iter().any(|h| says(&format!("postgres://{h}/app"), false)));
     }
 
     #[test]
