@@ -2424,7 +2424,8 @@ async fn verify(dir: PathBuf) -> R<()> {
                 continue;
             }
         };
-        if let Err(e) = check_object(key, &o.body) {
+        let checked = if key.starts_with("keys/") { shadow_deploy::check_pub_key(key, &o.body) } else { check_object(key, &o.body) };
+        if let Err(e) = checked {
             eprintln!("{e}");
             bad += 1;
         }

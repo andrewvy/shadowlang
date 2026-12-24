@@ -36,7 +36,7 @@ use shadow_deploy::renew::{renew_trust, signed_as_of_now};
 use shadow_deploy::requests::{self, Comment, Request, Revision};
 use shadow_deploy::trust::{self, EnvRule, change_ids, parse_trust_key};
 use shadow_deploy::util::{count, now_ms};
-use shadow_deploy::{HubKey, NS_APPROVE, SignedEntry, Trust, pub_key_path, verify_hub};
+use shadow_deploy::{HubKey, NS_APPROVE, SignedEntry, Trust, check_pub_key, verify_hub};
 use shadow_libs::{Registry, Release, check_continues, check_kept_handoff, check_release_signature, handed_over};
 use shadow_store::{ObjectStore, StoreError, StoreInfo};
 use std::collections::HashMap;
@@ -722,11 +722,7 @@ impl GuardedStore {
             if !create_only {
                 return Err(guard("published keys are immutable"));
             }
-            let p = shadow_deploy::sigs::parse_public(body).map_err(|e| guard(format!("{key}: {e}")))?;
-            if pub_key_path(&p.key_id) != key {
-                return Err(guard(format!("{key}: key fingerprint does not match its name")));
-            }
-            return Ok(());
+            return check_pub_key(key, body).map_err(guard);
         }
         if key.starts_with("requests/") || key.starts_with("comments/") {
             return check_request(key, &value, cur, create_only);

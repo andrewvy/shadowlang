@@ -1,6 +1,6 @@
 //! Content-address checks for stored objects: every immutable object must hash to its key.
 //!
-//! Signatures (releases, trust entries, environment records) are checked by the
+//! Signatures (releases, trust entries, environment records) and published keys are checked by the
 //! deploy crate; this module checks only what the key promises about the body.
 
 use crate::ast::DEF_FORM;
@@ -8,9 +8,7 @@ use crate::error::ShadowError;
 use crate::hash::{HashVersion, canonical, checkable_version, short_hash, try_hash_with, utf16_cmp, version_for};
 use crate::nested;
 use crate::strip::def_key_with;
-use base64::Engine;
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 
 /// What kind of object a key names, and so what its key promises.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,7 +19,6 @@ pub enum Kind {
     Patch,
     Release,
     Evidence,
-    PublicKey,
     /// `assets/<hex sha256>`: a source asset's bytes.
     Asset,
     /// Mutable or free-form: refs, data, events, pending requests, trust log, ...
@@ -37,7 +34,6 @@ pub fn kind_of(key: &str) -> Kind {
         "patches" => Kind::Patch,
         "releases" => Kind::Release,
         "evidence" => Kind::Evidence,
-        "keys" => Kind::PublicKey,
         "assets" => Kind::Asset,
         _ => Kind::Other,
     }
@@ -63,13 +59,6 @@ fn bundle_key_with(v: &HashVersion, sorted_unique: &[&str]) -> String {
     format!("bundles/{h}")
 }
 
-/// `pubKeyPath(keyIdOf(blob))`: where a published SSH public key lives.
-pub fn pub_key_path(blob: &[u8]) -> String {
-    let b64 = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(blob));
-    let id = b64.trim_end_matches('=').replace('/', "_").replace('+', "-");
-    format!("keys/{id}.pub")
-}
-
 /// What a namespace's key is the hash of: its names (`{"name": "hash", ...}`), and the parts it
 /// keeps beside them (the codebase crate's `friends` and `written`), each by its name. A part
 /// that is empty is left out, so a namespace that keeps nothing there hashes as its names alone.
@@ -93,13 +82,6 @@ pub fn namespace_parts(stored: &Value) -> impl Iterator<Item = (String, Value)> 
 /// Check that an object's body matches what its key promises.
 pub fn check_object(key: &str, body: &str) -> Result<(), String> {
     let kind = kind_of(key);
-    if kind == Kind::PublicKey {
-        // "ssh-ed25519 AAAA... [comment]"
-        let b64 = body.split_whitespace().nth(1).ok_or_else(|| format!("{key}: not an OpenSSH public key"))?;
-        let blob = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|_| format!("{key}: not an OpenSSH public key"))?;
-        let want = pub_key_path(&blob);
-        return if want == key { Ok(()) } else { Err(format!("{key}: key fingerprint does not match its name")) };
-    }
     if kind == Kind::Asset {
         return crate::asset::read_asset_body(key, body).map(|_| ());
     }
@@ -177,7 +159,7 @@ fn check_json(key: &str, kind: Kind, value: &Value) -> Result<(), String> {
             Some(r) => addressed(hash(r)),
             None => Err(format!("{key}: not a release")),
         },
-        Kind::PublicKey | Kind::Asset | Kind::Other => Ok(()),
+        Kind::Asset | Kind::Other => Ok(()),
     }
 }
 
