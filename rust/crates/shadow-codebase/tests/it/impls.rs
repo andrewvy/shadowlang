@@ -75,14 +75,6 @@ async fn code_uses_the_impl_whichever_was_written_first() {
 }
 
 #[tokio::test]
-async fn code_that_only_shows_a_value_keeps_the_impl_it_was_checked_with() {
-    let mut cb = codebase(&[KEY, CODE]).await;
-    let before = ns(&mut cb, "main").await;
-    saved(&mut cb, "main", "impl Show<Key> { fn show(k: Key): Text { k.name } }").await;
-    assert_eq!(before["other"], ns(&mut cb, "main").await["other"]);
-}
-
-#[tokio::test]
 async fn code_about_a_type_that_holds_one_with_an_impl_uses_it_too() {
     let held = "type Holder = { key: Key, more: List<Int> }
 fn held(a: Holder): Int { Hash.hash(a) }
@@ -184,8 +176,8 @@ async fn code_goes_by_the_built_in_impl_once_its_own_is_deleted() {
     assert_eq!(ns(&mut cb, "main").await, want);
 }
 
-/// Code that was left on an older version of a type with its impl doesn't keep that from going. It
-/// stays as it is until it is written again.
+/// Code that was left on an older version of a type with its impl doesn't keep that from going, and
+/// goes by the built-in one then.
 #[tokio::test]
 async fn an_impl_left_on_an_older_version_of_its_type_can_be_deleted() {
     let user = "type User = { name: Text }";
@@ -200,7 +192,7 @@ async fn an_impl_left_on_an_older_version_of_its_type_can_be_deleted() {
     assert!(e.contains("\"S0507\"") && e.contains("to go by the built-in one from now on, delete the old one: `shadow delete Show.User`"), "{e}");
 
     delete(&mut cb, "main", "Show.User").await;
-    assert_eq!(ns(&mut cb, "main").await["hello"], left["hello"]);
+    assert_ne!(ns(&mut cb, "main").await["hello"], left["hello"]);
     assert!(saved(&mut cb, "main", hello).await.todos.is_empty());
     let mut want = codebase(&[user, hello]).await;
     assert_eq!(ns(&mut cb, "main").await["hello"], ns(&mut want, "main").await["hello"]);
@@ -398,6 +390,33 @@ fn earlier(a: Key, b: Key): Bool { a < b }";
     let moved = ["same", "differ", "unnamed", "inside", "boxed", "passed", "throughGeneric", "listed", "caller", "only"];
     let stays = ["start", "generic", "nothing", "numbers", "earlier"];
     follows(HOLDERS, ("Eq.Key", own), code, &moved, &stays, "fn inside(a: Holder, b: Holder): Bool { Some([a]) == Some([b]) }").await;
+}
+
+#[tokio::test]
+async fn code_that_shows_a_value_follows_the_types_own_show() {
+    let own = "impl Show<Key> { fn show(k: Key): Text { k.name } }";
+    let code = "fn one(k: Key): Text { Show.show(k) }
+fn inside(h: Holder): Text { Show.show(Some(h)) }
+fn boxed(k: Key): Text { Show.show(Full(k)) }
+fn generic<a: Show>(x: a): Text { Show.show([x]) }
+fn throughGeneric(k: Key): Text { generic(k) }
+fn passed(ks: List<Key>): List<Text> { List.map(ks, fn(k) => Show.show(k)) }
+fn caller(k: Key): Text { one(k) ++ \"!\" }
+fn name(k: Key): Text { Show.show(k.name) }
+fn less(a: Key, b: Key): Bool { a < b }";
+    let moved = ["one", "inside", "boxed", "throughGeneric", "passed", "caller"];
+    let stays = ["generic", "name", "less"];
+    follows(HOLDERS, ("Show.Key", own), code, &moved, &stays, "fn inside(h: Holder): Text { Show.show(Some(h)) }").await;
+
+    // The impl uses the function that it is for, which was there before it.
+    let tree = "type Tree = { name: Text, kids: List<Tree> }";
+    let own = "impl Show<Tree> { fn show(t: Tree): Text { t.name ++ all(t.kids) } }";
+    let all = "fn all(ts: List<Tree>): Text { Text.join(List.map(ts, fn(t: Tree) => Show.show(t)), \", \") }";
+    let mut want = codebase(&[tree, &format!("{own}\n{all}")]).await;
+    let mut cb = codebase(&[tree, all]).await;
+    assert!(saved(&mut cb, "main", own).await.todos.is_empty());
+    assert_eq!(ns(&mut cb, "main").await, ns(&mut want, "main").await);
+    replays(&mut cb, "main").await;
 }
 
 #[tokio::test]
