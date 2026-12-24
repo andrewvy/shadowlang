@@ -20,6 +20,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "it/ports.rs"]
+mod ports;
+
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
 }
@@ -616,7 +619,7 @@ fn start_hub(work: &Path, bin: &[String]) -> Hub {
 
 fn start_hub_in(work: &Path, bin: &[String], version: &str) -> Hub {
     use std::io::{BufRead, BufReader};
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = ports::free_ports(1);
     let mut child = Command::new(&bin[0])
         .env("SHADOW_HASH_VERSION", version)
         .env("SHADOW_KEY_ALG", "ed25519")

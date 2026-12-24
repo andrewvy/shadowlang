@@ -2,6 +2,7 @@
 //! once. The Hub here knows its one project, that one's servers and its store service, no more.
 
 use crate::common::{client, tmp};
+use crate::ports::free_ports;
 use serde_json::{Value, json};
 use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
 use shadow_core::hash::sha256_hex;
@@ -237,7 +238,7 @@ impl World {
 
 /// One that is free, and that no server picks by itself.
 pub fn port() -> String {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port().to_string()
+    free_ports(1).to_string()
 }
 
 async fn get(s: &Runs, path: &str) -> String {
