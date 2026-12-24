@@ -12,7 +12,7 @@
 use crate::driver::{Answer, Conflict, Lock, Stmt};
 use crate::engine::{Conn, Found, Read, SqlTables, run, strs, txt};
 use shadow_core::ast::TableDef;
-use shadow_runtime::atomic::{CONFLICT, TABLE_MADE, TRIES, Transaction};
+use shadow_runtime::atomic::{CONFLICT, GAVE_UP, TABLE_MADE, TRIES, Transaction};
 use shadow_runtime::co::co_await;
 use shadow_runtime::eval::{Error, READ_OPS, is_jobs_table, rt_error};
 use shadow_runtime::rules::BROKEN;
@@ -296,7 +296,7 @@ impl SqlTables {
                 Err(e) if e.code == CONFLICT => {
                     tries += 1;
                     if tries == TRIES {
-                        return Err(rt_error("conflict", format!("{op} gave up: others kept changing what it reads and writes ({TRIES} tries)")));
+                        return Err(rt_error(GAVE_UP, format!("{op} gave up: others kept changing what it reads and writes ({TRIES} tries)")));
                     }
                 }
                 r => return r,
