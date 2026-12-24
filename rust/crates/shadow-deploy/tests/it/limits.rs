@@ -42,6 +42,10 @@ async fn each_limit_is_set_apart_from_the_other() {
     let second = set(&mut live, both.clone()).await.unwrap();
     assert_eq!(may_take(&second), [50_000_000, 2_000_000_000]);
     assert_eq!(limits::told(&second.config).as_deref(), Some("a request may take 50,000,000 steps, a job 2,000,000,000"));
+    // The same number written as JSON also writes it: the record would have the same hash.
+    let mut spelled = second.config.clone();
+    spelled.extra = extra(json!({ "requestSteps": 5e7, "jobSteps": 2e9 }));
+    assert_eq!(limits::ALL.map(|of| limits::steps(&spelled, of)), [50_000_000, 2_000_000_000]);
     // What is so already is no change.
     assert_eq!(set(&mut live, both).await.unwrap().seq, second.seq);
 

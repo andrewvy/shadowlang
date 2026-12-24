@@ -230,7 +230,8 @@ async fn others_go_on_after_one_lands() {
     let agent_token = add_token(&dir, "agent:laptop", &["write".into()], None).unwrap();
     let ada = add_token(&dir, "human:ada", &["write".into()], None).unwrap();
     let agent = store(&svc, &agent_token);
-    let propose = async |op: Value, by: &str| propose(agent.as_ref(), op.as_object().unwrap().clone(), by).await.0;
+    let person = store(&svc, &ada);
+    let propose = async |op: Value, by: &str| propose(if by == "human:ada" { &person } else { &agent }.as_ref(), op.as_object().unwrap().clone(), by).await.0;
     let live = |min: u64| json!({ "op": "env", "env": "live", "rule": { "approve": "always", "min": min } });
     let first = propose(live(1), "agent:laptop").await;
     let same = propose(live(1), "human:ada").await;

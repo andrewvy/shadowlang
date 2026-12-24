@@ -12,7 +12,7 @@
 
 use crate::comments::{self, About, is_machine};
 use crate::sshsig::parse_public_key;
-use crate::util::{count, iso_now, now_ms, parse_iso, sha256, unknown_field};
+use crate::util::{b64_decode_lenient, b64url, count, iso_now, now_ms, parse_iso, sha256, unknown_field};
 use crate::webauthn::{Assertion, WebAuthnCredential, verify_assertion};
 use crate::{Result, err, store_err};
 use indexmap::IndexMap;
@@ -635,6 +635,20 @@ fn validate_key(k: &TrustKey, dev: bool, policy: &TrustPolicy) -> Result<()> {
     Ok(())
 }
 
+/// What a key has to be to get into the log, beyond what holds for each one that is in it: those stay what
+/// they are.
+fn can_be_added(k: &TrustKey) -> Result<()> {
+    if let Some(c) = &k.webauthn
+        && k.key_id != format!("webauthn:{}", b64url(&b64_decode_lenient(&c.credential_id)))
+    {
+        return Err(err("trust", format!("key id {} does not match the passkey (webauthn:{})", k.key_id, c.credential_id)));
+    }
+    match &k.expires {
+        Some(x) if parse_iso(x).is_none() => Err(err("trust", format!("key {} stops counting at {x:?}, which is not a time", k.key_id))),
+        _ => Ok(()),
+    }
+}
+
 fn parse_key(v: &Value) -> Result<TrustKey> {
     serde_json::from_value(v.clone()).map_err(|e| err("trust", format!("bad trust key: {e}")))
 }
@@ -747,6 +761,9 @@ impl Trust {
         if humans == 0 {
             return Err(err("trust", "a trust root needs at least one human key"));
         }
+        if t.policy.threshold < 1 {
+            return Err(err("trust", "a trust root needs a threshold of at least 1: without one, nobody has to sign a change"));
+        }
         if t.policy.threshold > humans {
             return Err(err("trust", "threshold is higher than the number of humans"));
         }
@@ -771,6 +788,13 @@ impl Trust {
 
     pub fn from_root(root: SignedEntry) -> Result<Trust> {
         Trust::from_root_entry(root)
+    }
+
+    /// `from_root`, for a root that isn't in any log yet: its keys have to be ones that can be added.
+    pub fn new_root(root: SignedEntry) -> Result<Trust> {
+        let t = Trust::from_root_entry(root)?;
+        t.keys.values().try_for_each(can_be_added)?;
+        Ok(t)
     }
 
     /// Read the log from a store. None if there is none. `pinned` is the root hash this verifier trusts.
@@ -954,6 +978,17 @@ impl Trust {
                 }
                 if self.revoked.contains_key(&k.key_id) {
                     return Err(err("trust", format!("key {} was revoked and cannot come back", k.key_id)));
+                }
+                if lands.is_some() {
+                    can_be_added(&k)?;
+                    // No signature covers the id that a passkey comes with, so what counts is its public key.
+                    let same = |there: &TrustKey| there.webauthn.as_ref().zip(k.webauthn.as_ref()).is_some_and(|(a, b)| a.is_same_key(b));
+                    if let Some(there) = self.keys.values().find(|there| same(there)) {
+                        return Err(err("trust", format!("key {} is the passkey {}, which is already enrolled", k.key_id, there.key_id)));
+                    }
+                    if let Some((there, _)) = self.revoked.values().find(|(there, _)| same(there)) {
+                        return Err(err("trust", format!("key {} is the passkey {}, which was revoked and cannot come back", k.key_id, there.key_id)));
+                    }
                 }
                 // Proof of possession: the new key signs the entry that enrolls it.
                 let Some(own) = se.sigs.iter().find(|s| s.get("keyId").and_then(Value::as_str) == Some(&k.key_id)) else {
@@ -1390,7 +1425,7 @@ async fn append(store: &dyn ObjectStore, trust: &mut Trust, se: SignedEntry) -> 
 
 pub async fn write_trust_root(store: &dyn ObjectStore, root: SignedEntry) -> Result<Trust> {
     let text = entry_text(&root);
-    let t = Trust::from_root(root)?;
+    let t = Trust::new_root(root)?;
     if !store.put_if_absent(&trust_seq_key(0), &text).await.map_err(store_err)? {
         return Err(err("exists", "this store already has a trust root"));
     }

@@ -89,6 +89,19 @@ fn check_key_explains_bad_keys() {
 }
 
 #[test]
+fn rsa_keys_have_2048_to_8192_bits() {
+    let modulus = |bits: usize| {
+        let mut n = vec![0u8; bits / 8];
+        (n[0], n[bits / 8 - 1]) = (0x80, 1);
+        n
+    };
+    for bits in [2048, 4096, 8192] {
+        assert_eq!(check_key("rsa-pkcs1-sha256", &rsa_der(&modulus(bits), &[1, 0, 1]).unwrap()), Ok(()), "{bits}");
+    }
+    assert!(rsa_der(&modulus(8200), &[1, 0, 1]).unwrap_err().contains("bad RSA key"));
+}
+
+#[test]
 fn ed25519_signs_and_verifies_with_a_fixed_key() {
     use ed25519_dalek::Signer;
     let sk = ed25519_dalek::SigningKey::from_bytes(&[3u8; 32]);

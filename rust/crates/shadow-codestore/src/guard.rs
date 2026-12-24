@@ -848,7 +848,7 @@ impl GuardedStore {
             return Err(guard(format!("trust entry {seq} is malformed: expected {{entry, sigs}}{}", if seq == 0 { " for a root" } else { "" })));
         };
         if seq == 0 {
-            let t = Trust::from_root(se).map_err(|e| guard(format!("trust root refused: {}", e.message())))?;
+            let t = Trust::new_root(se).map_err(|e| guard(format!("trust root refused: {}", e.message())))?;
             if !self.opts.allow_trust_init {
                 return Err(guard("no trust root is pinned, and this connection may not create one (use the setup link the server printed)"));
             }

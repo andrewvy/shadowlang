@@ -68,9 +68,11 @@ impl Of {
     }
 }
 
-/// The steps that somebody set for `of`, in what a configuration has under [`KEY`].
+/// The steps that somebody set for `of`, in what a configuration has under [`KEY`]. A record has the same hash
+/// whether it says `50000000`, `5e7` or `50000000.0`, so each of them is that number.
 fn set(limits: Option<&Value>, of: Of) -> Option<i64> {
-    limits?.get(of.key())?.as_i64()
+    let n = limits?.get(of.key())?;
+    n.as_i64().or_else(|| n.as_f64().filter(|n| n.fract() == 0.0 && n.abs() <= MOST as f64).map(|n| n as i64))
 }
 
 /// How many steps `of` may take in an environment that is set up like this.
