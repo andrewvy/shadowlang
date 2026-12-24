@@ -15,6 +15,7 @@ use ed25519_dalek::SigningKey;
 use ed25519_dalek::pkcs8::EncodePrivateKey;
 use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
 use ed25519_dalek::pkcs8::{DecodePrivateKey, KeypairBytes};
+use rand_core::{OsRng, RngCore};
 use serde_json::Value;
 use shadow_store::ObjectStore;
 use shadow_webauthn::algs::{ED25519_MLDSA65, by_ssh_type};
@@ -42,7 +43,7 @@ pub fn write_pem_key(key: &SigningKey) -> Result<String> {
 }
 
 pub fn generate_key() -> SigningKey {
-    SigningKey::generate(&mut rand_core::OsRng)
+    SigningKey::generate(&mut OsRng)
 }
 
 /// Write a file only the owner can read. It is replaced in one step: who reads it meanwhile gets
@@ -287,6 +288,24 @@ impl SshKeygenSigner {
     }
 }
 
+/// A new folder for temporary files that nobody else on this computer can look into, or could have
+/// put there before.
+fn private_folder(name: &str) -> std::io::Result<PathBuf> {
+    let mut nonce = [0u8; 16];
+    OsRng.fill_bytes(&mut nonce);
+    let dir = std::env::temp_dir().join(format!("{name}-{}", hex::encode(nonce)));
+    let folder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    let folder = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut folder = folder;
+        folder.mode(0o700);
+        folder
+    };
+    folder.create(&dir)?;
+    Ok(dir)
+}
+
 impl Sign for SshKeygenSigner {
     fn principal(&self) -> &str {
         &self.principal
@@ -298,8 +317,7 @@ impl Sign for SshKeygenSigner {
         &self.pub_key.text
     }
     fn sign(&self, message: &[u8], namespace: &str) -> Result<Signature> {
-        let dir = std::env::temp_dir().join(format!("shadow-sign-{}-{}", std::process::id(), crate::util::now_ms()));
-        std::fs::create_dir_all(&dir).map_err(|e| err("auth", e.to_string()))?;
+        let dir = private_folder("shadow-sign").map_err(|e| err("auth", format!("could not make a folder to sign in: {e}")))?;
         let msg = dir.join("payload");
         let run = || -> Result<Signature> {
             std::fs::write(&msg, message).map_err(|e| err("auth", e.to_string()))?;
@@ -332,5 +350,22 @@ impl Sign for SshKeygenSigner {
         let r = run();
         let _ = std::fs::remove_dir_all(&dir);
         r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_for_temporary_files_is_new_and_only_its_owners() {
+        use std::os::unix::fs::PermissionsExt;
+        let dirs = [private_folder("shadow-test").unwrap(), private_folder("shadow-test").unwrap()];
+        assert_ne!(dirs[0], dirs[1]);
+        for dir in dirs {
+            assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+            std::fs::remove_dir(dir).unwrap();
+        }
     }
 }

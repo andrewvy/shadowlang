@@ -24,7 +24,6 @@ hex.workspace = true
 base64.workspace = true
 ed25519-dalek = { version = "2", features = ["pkcs8", "pem", "rand_core"] }
 p256 = { version = "0.13", features = ["ecdsa"] }
-rsa = { version = "0.9", features = ["sha2"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 indexmap = { workspace = true, features = ["serde"] }
 regex = "1"

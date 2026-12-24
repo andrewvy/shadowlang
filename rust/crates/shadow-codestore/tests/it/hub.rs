@@ -129,6 +129,13 @@ fn which_environment_a_key_belongs_to() {
     assert!(!env_allows(Some(&dev), "data/"));
     assert!(env_allows(Some(&dev), "defs/abc"));
     assert!(env_allows(None, "data/prod/kv/x"));
+    // Sealed secrets are kept with the code, and each environment's are still its own.
+    assert_eq!(env("secrets/prod/abc"), None);
+    assert!(env_allows(Some(&dev), "secrets/dev/abc"));
+    for k in ["secrets/prod/abc", "secrets/", "secrets/dev"] {
+        assert!(!env_allows(Some(&dev), k), "{k}");
+    }
+    assert!(env_allows(None, "secrets/prod/abc"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

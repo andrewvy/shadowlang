@@ -19,6 +19,7 @@ mod labels;
 mod limits;
 mod lineage;
 mod live;
+mod new_keys;
 mod newer;
 mod platform;
 mod private_files;

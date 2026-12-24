@@ -263,6 +263,16 @@ pub struct WebAuthnCredential {
     pub origins: Vec<String>,
 }
 
+impl WebAuthnCredential {
+    /// Whether the two are one passkey: one public key, whatever id each of them has for it.
+    pub fn is_same_key(&self, other: &WebAuthnCredential) -> bool {
+        let numbers = |c: &WebAuthnCredential| {
+            ["x", "y", "n", "e", "pub"].map(|k| jwk_bytes(&c.jwk, k).map_or(vec![], |b| b.into_iter().skip_while(|b| *b == 0).collect()))
+        };
+        self.alg == other.alg && numbers(self) == numbers(other)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Registration {
@@ -407,13 +417,9 @@ fn verify_jwk_es256(jwk: &Value, data: &[u8], sig: &[u8]) -> Result<bool, String
 }
 
 fn verify_jwk_rs256(jwk: &Value, data: &[u8], sig: &[u8]) -> Result<bool, String> {
-    use rsa::signature::Verifier;
-    let n = rsa::BigUint::from_bytes_be(&jwk_bytes(jwk, "n")?);
-    let e = rsa::BigUint::from_bytes_be(&jwk_bytes(jwk, "e")?);
-    let k = rsa::RsaPublicKey::new(n, e).map_err(|e| format!("bad RSA key: {e}"))?;
-    let vk = rsa::pkcs1v15::VerifyingKey::<sha2::Sha256>::new(k);
-    let Ok(s) = rsa::pkcs1v15::Signature::try_from(sig) else { return Ok(false) };
-    Ok(vk.verify(data, &s).is_ok())
+    let k = shadow_crypto::rsa_der(&jwk_bytes(jwk, "n")?, &jwk_bytes(jwk, "e")?)?;
+    shadow_crypto::check_key(shadow_crypto::RSA_PKCS1_SHA256, &k)?;
+    Ok(shadow_crypto::rsa_verify(&k, data, sig))
 }
 
 #[cfg(test)]
@@ -485,5 +491,33 @@ mod tests {
         let other = mldsa::sign(mldsa::Level::L65, &[8u8; 32], &signed, b"").unwrap();
         let bad = Assertion { signature: b64url(&other), ..a };
         assert!(!verify_assertion(&bad, &cred, &challenge).ok);
+    }
+
+    #[test]
+    fn an_rsa_passkey_has_a_key_of_2048_bits_or_more() {
+        let vectors = concat!(env!("CARGO_MANIFEST_DIR"), "/../shadow-crypto/tests/vectors/rsa-pkcs1-sha256.json");
+        let vectors: Value = serde_json::from_slice(&std::fs::read(vectors).unwrap()).unwrap();
+        let hex = |i: usize| -> Vec<u8> {
+            let s = vectors["cases"][0][i].as_str().unwrap();
+            (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+        };
+        // The key is DER: the modulus and the exponent, each after a header.
+        let (key, sig) = (hex(0), hex(2));
+        let jwk = json!({ "n": b64url(&key[9..265]), "e": b64url(&key[267..]) });
+        assert_eq!(verify_jwk_rs256(&jwk, b"", &sig), Ok(true));
+        assert_eq!(verify_jwk_rs256(&jwk, b"x", &sig), Ok(false));
+
+        let mut n = [0; 128];
+        (n[0], n[127]) = (0x80, 1);
+        let short = verify_jwk_rs256(&json!({ "n": b64url(&n), "e": "AQAB" }), b"", &sig);
+        assert!(short.unwrap_err().contains("at least 2048 bits"));
+    }
+
+    #[test]
+    fn a_passkey_is_the_same_one_whatever_id_its_record_has() {
+        let cred = |id: &str, jwk: Value| WebAuthnCredential { credential_id: id.into(), alg: ALG_ES256, jwk, rp_id: RP.into(), origins: vec![] };
+        let one = cred("AQID", json!({ "kty": "EC", "crv": "P-256", "x": "AQ", "y": "Ag" }));
+        assert!(one.is_same_key(&cred("BAUG", json!({ "y": "AAI", "x": "AQ==" }))));
+        assert!(!one.is_same_key(&cred("AQID", json!({ "x": "AQ", "y": "Aw" }))));
     }
 }
