@@ -5109,6 +5109,8 @@ impl<'e> Checker<'e> {
                             return Err(self.fail("S0305", "pattern `Some` takes 1 argument", DiagParts::default().label("write `Some(v)`"), &[]));
                         }
                         self.bind_pat(&args[0], &inner, binds)?;
+                    } else if !args.is_empty() {
+                        return Err(self.fail("S0305", "pattern `None` takes no arguments", DiagParts::default().label("write `None`"), &[]));
                     }
                     return Ok(());
                 }
