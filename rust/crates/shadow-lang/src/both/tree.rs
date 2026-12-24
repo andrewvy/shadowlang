@@ -64,6 +64,11 @@ impl Kind {
         }
     }
 
+    /// Whether that begins the next one, and not ends the last.
+    pub(super) fn in_front(self) -> bool {
+        matches!(self, Kind::Steps | Kind::Any | Kind::All | Kind::Joined)
+    }
+
     /// Whether what is said twice in it is two things, for the place that each has.
     pub(super) fn has_places(self) -> bool {
         matches!(self, Kind::Args | Kind::TypeArgs | Kind::Value | Kind::Joined)
@@ -150,6 +155,21 @@ impl<'a> Code<'a> {
         let ends = Ends::of(&toks);
         let whole = Reader { toks: &toks, ids: &ids, ends: &ends, numbers, i: 0, depth: 0 }.group(Kind::Definition, toks.len());
         Ok(Code { text, at: places(text, &toks), toks, whole, words })
+    }
+
+    /// What stands before a token, or after the last.
+    pub(super) fn gap(&self, i: usize) -> &'a str {
+        match i.checked_sub(1).zip(self.at.get(i)) {
+            Some((before, at)) => &self.text[self.at[before].end..at.start],
+            None => "",
+        }
+    }
+
+    /// How far in the line is that a token begins on.
+    pub(super) fn indent(&self, i: usize) -> usize {
+        let before = &self.text[..self.at[i].start];
+        let line = &self.text[before.rfind('\n').map_or(0, |i| i + 1)..];
+        line.len() - line.trim_start_matches(' ').len()
     }
 
     /// These tokens as they are written.

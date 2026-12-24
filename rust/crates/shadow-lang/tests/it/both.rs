@@ -1,6 +1,6 @@
 //! What two sides changed in one definition, in one definition.
 
-use shadow_lang::both::both;
+use shadow_lang::both::{Part, both, either};
 use shadow_lang::lexer::{T, Tok, lex};
 use shadow_lang::surface::DocTarget;
 use shadow_lang::{parse_file, parse_program};
@@ -31,6 +31,17 @@ fn clash(base: &str, one: &str, other: &str) {
     for (one, other) in [(one, other), (other, one)] {
         assert_eq!(both(base, one, other), None);
     }
+}
+
+/// What the definition is with what each changed, line by line. `<` and `>` are before what the
+/// one and the other have where both changed the same spot.
+fn shown(base: &str, one: &str, other: &str) -> String {
+    let marked = |mark: &str, lines: &str| lines.split_inclusive('\n').map(|l| format!("{mark}{l}")).collect::<String>();
+    let line = |part: &Part| match part {
+        Part::Same(lines) => marked(" ", lines),
+        Part::Either([a, b]) => marked("<", a) + &marked(">", b),
+    };
+    either(base, one, other).expect("three versions of one").iter().map(line).collect()
 }
 
 /// As [`fit`], for the bodies of a function.
@@ -337,6 +348,72 @@ fn it_is_about_one_definition() {
     clash("", "", "");
 }
 
+/// Without the first line, and the indent of the code around it.
+fn lines(text: &str) -> String {
+    let text = text.strip_prefix('\n').unwrap_or(text);
+    let indent = text.lines().filter(|l| !l.trim().is_empty()).map(|l| l.len() - l.trim_start().len()).min().unwrap_or(0);
+    text.lines().filter(|l| !l.trim().is_empty()).map(|l| format!("{}\n", &l[indent..])).collect()
+}
+
+#[test]
+fn only_the_spot_that_both_changed_is_there_both_ways() {
+    let ago = |day: &str, days: &str, hours: &str| {
+        lines(&format!(
+            "
+            fn ago(m: Int): Text {{
+              if m < 1440 {{
+                Int.toText(m / 60) ++ {hours}
+              }} else if m < 2880 {{
+                {day}
+              }} else {{
+                Int.toText(m / 1440) ++ {days}
+              }}
+            }}"
+        ))
+    };
+    let base = ago("\"yesterday\"", "\" days ago\"", "\" hours ago\"");
+    let main = ago("\"a day ago\"", "\" days ago\"", "\" hours ago\"");
+    let short = ago("\"1 d ago\"", "\" d ago\"", "\" h ago\"");
+    assert_eq!(
+        shown(&base, &main, &short),
+        lines(
+            "
+             fn ago(m: Int): Text {
+               if m < 1440 {
+                 Int.toText(m / 60) ++ \" h ago\"
+               } else if m < 2880 {
+            <    \"a day ago\"
+            >    \"1 d ago\"
+               } else {
+                 Int.toText(m / 1440) ++ \" d ago\"
+               }
+             }"
+        )
+    );
+}
+
+#[test]
+fn everything_stands_as_on_its_side() {
+    // On lines of their own.
+    let router = |routes: &[&str]| {
+        let routes: String = routes.iter().map(|r| format!("    Route.get(\"/{r}\", {r}),\n")).collect();
+        format!("fn router(): Router {{\n  Router.routes([\n{routes}  ])\n}}\n")
+    };
+    assert_eq!(both(&router(&["a"]), &router(&["a", "c"]), &router(&["a", "b"])).unwrap() + "\n", router(&["a", "b", "c"]));
+    // Those that one side had to break, too.
+    let short = "fn router(): Router {\n  Router.routes([Route.get(\"/a\", a)])\n}";
+    let added = "fn router(): Router {\n  Router.routes([Route.get(\"/a\", a), Route.get(\"/c\", c)])\n}";
+    assert_eq!(both(short, added, &router(&["a", "b"])).unwrap() + "\n", router(&["a", "b", "c"]));
+    assert_eq!(both(short, added, added).unwrap(), added);
+    // As far in as what is around it.
+    let each = |calls: &str| lines(&format!("\nfn f(x: Int): Int {{\n  h(fn(y) => {{\n{calls}    y\n  }})\n}}"));
+    let further = |calls: &str| lines(&format!("\nfn f(x: Int): Int {{\n  h(\n    fn(y) => {{\n{calls}      y\n    }},\n    x,\n  )\n}}"));
+    assert_eq!(
+        both(&each("    a(y);\n"), &further("      a(y);\n"), &each("    a(y);\n    b(\n      y,\n    );\n")).unwrap() + "\n",
+        further("      a(y);\n      b(\n        y,\n      );\n")
+    );
+}
+
 /// Numbers that look random, the same in every run.
 struct Random(u64);
 
@@ -352,10 +429,9 @@ impl Random {
 /// Some of a definition's tokens, by their numbers, and the words that take their place.
 type Change = (Range<usize>, Vec<Tok>);
 
-/// Something that a person might do to a definition.
-fn some_change(toks: &[Tok], named: usize, random: &mut Random) -> Option<Change> {
+/// Something that a person might do to a definition, at one of its words.
+fn some_change(toks: &[Tok], i: usize, named: usize, random: &mut Random) -> Option<Change> {
     let new = |code: String| -> Vec<Tok> { lex(&code).unwrap().into_iter().filter(|t| t.t != T::Eof).collect() };
-    let i = random.below(toks.len());
     let sign = |i: usize, signs: &[&str]| toks[i].t == T::Sym && signs.contains(&toks[i].v.as_str());
     match toks[i].t {
         // Another word, but for the name of the definition.
@@ -382,37 +458,36 @@ fn some_change(toks: &[Tok], named: usize, random: &mut Random) -> Option<Change
 
 /// The code with these changes, which are apart from each other and in their order.
 fn changed(toks: &[Tok], changes: &[&Change]) -> String {
-    let (mut code, mut next, mut end) = (String::new(), 0, toks[0].pos);
-    let mut write = |t: &Tok| {
-        // `List<Int>` has types in it. With a space, `<` compares.
-        if t.is_sym("<") && t.pos == end {
-            code.pop();
-        }
-        end = t.end;
-        code += &match t.t {
-            T::Text => format!("{:?} ", t.v),
-            T::Int => format!("{} ", t.num),
-            _ => format!("{} ", t.v),
-        }
+    let word = |t: &Tok| match t.t {
+        T::Text => format!("{:?}", t.v),
+        T::Int => t.num.to_string(),
+        _ => t.v.clone(),
     };
+    // Everything stands where it stood.
+    let old = |i: usize| match (i.checked_sub(1).map(|before| toks[before].end), toks[i].pos) {
+        (None, _) => word(&toks[i]),
+        (Some(end), at) if end.line == at.line => " ".repeat((at.col - end.col) as usize) + &word(&toks[i]),
+        (Some(_), at) => format!("\n{:1$}", "", at.col as usize - 1) + &word(&toks[i]),
+    };
+    let (mut code, mut next) = (String::new(), 0);
     for (at, new) in changes {
-        toks[next..at.start].iter().chain(new).for_each(&mut write);
+        code.extend((next..at.start).map(old));
+        code.extend(new.iter().map(|t| format!(" {}", word(t))));
+        code += if at.is_empty() { " " } else { "" };
         next = at.end;
     }
-    toks[next..].iter().for_each(&mut write);
+    code.extend((next..toks.len()).map(old));
     code
 }
 
-/// Whatever two sides change: together they are both changes and nothing else, or somebody has
-/// to decide.
-#[test]
-fn nothing_is_lost_and_nothing_made_up() {
+/// The words of definitions of the standard library.
+fn definitions() -> Vec<Vec<Tok>> {
     let std = concat!(env!("CARGO_MANIFEST_DIR"), "/../shadow-libs/std");
     let mut definitions: Vec<Vec<Tok>> = vec![];
     for file in ["01-basics.shd", "02-list.shd", "04-map.shd", "07-dec.shd", "11-crypto.shd"] {
-        let toks = lex(&std::fs::read_to_string(format!("{std}/{file}")).unwrap()).unwrap();
-        let of = parse_file(&std::fs::read_to_string(format!("{std}/{file}")).unwrap()).unwrap();
-        for (what, at) in &of.places {
+        let text = std::fs::read_to_string(format!("{std}/{file}")).unwrap();
+        let toks = lex(&text).unwrap();
+        for (what, at) in &parse_file(&text).unwrap().places {
             let inside = |t: &&Tok| at.start <= t.pos && t.end <= at.end.unwrap() && t.t != T::Eof;
             let plain = |t: &Tok| matches!(t.t, T::Ident | T::Sym | T::Int | T::Text) && !t.is_ident("pub");
             let code: Vec<Tok> = toks.iter().filter(inside).filter(|t| !t.is_ident("pub")).cloned().collect();
@@ -421,11 +496,27 @@ fn nothing_is_lost_and_nothing_made_up() {
             }
         }
     }
+    definitions
+}
+
+/// Whether these are three versions of one definition. With another trait an impl is another one.
+fn of_one(versions: [&str; 3]) -> bool {
+    let name = |code: &str| parse_program(code).ok().map(|all| all[0].name().to_string());
+    let [base, one, other] = versions.map(name);
+    base.is_some() && one == base && other == base
+}
+
+/// Whatever two sides change: together they are both changes and nothing else, or somebody has
+/// to decide, and then it is there as the one has it and as the other does.
+#[test]
+fn nothing_is_lost_and_nothing_made_up() {
+    let definitions = definitions();
     let mut random = Random(0x5bd1_e995_9d1c_a3f7);
     let (mut fit, mut clash) = (0, 0);
     while fit + clash < 400 {
         let toks = &definitions[random.below(definitions.len())];
-        let (Some(a), Some(b)) = (some_change(toks, 1, &mut random), some_change(toks, 2, &mut random)) else { continue };
+        let mut some = |named| some_change(toks, random.below(toks.len()), named, &mut random);
+        let (Some(a), Some(b)) = (some(1), some(2)) else { continue };
         // Of two additions at one place, the one that says 1 stands before the one that says 2.
         let apart = if a.0.end <= b.0.start && (a.0 != b.0 || a.0.is_empty()) {
             [&a, &b]
@@ -435,21 +526,72 @@ fn nothing_is_lost_and_nothing_made_up() {
             continue;
         };
         let [base, one, other, all] = [&[][..], &[&a], &[&b], &apart].map(|changes| changed(toks, changes));
-        if [&base, &one, &other].iter().any(|code| parse_program(code).is_err()) {
+        if !of_one([&base, &one, &other]) {
             continue;
         }
         let turned = both(&base, &other, &one);
+        let parts = either(&base, &one, &other).unwrap();
+        let taken = |way: usize| said(&parts.iter().map(|p| p.taken(way)).collect::<String>());
         match both(&base, &one, &other) {
             Some(code) => {
+                assert_eq!(parts, [Part::Same(format!("{code}\n"))]);
                 assert_eq!(turned.as_deref().map(said), Some(said(&code)), "\nbase:  {base}\none:   {one}\nother: {other}\n");
                 assert_eq!(said(&code), said(&all), "\nbase:  {base}\none:   {one}\nother: {other}\ngot:   {code}\n");
                 fit += 1;
             }
             None => {
                 assert_eq!(turned, None);
+                assert_eq!([taken(0), taken(1)], [said(&one), said(&other)], "\nbase:  {base}\none:   {one}\nother: {other}\n");
                 clash += 1;
             }
         }
     }
     assert!(fit > 5 * clash, "{fit} fit, {clash} don't");
+}
+
+/// However somebody decides on the spots that both sides changed, one by one: the result is code.
+/// With all from one side it has whatever that side changed.
+#[test]
+fn every_way_to_decide_gives_a_definition() {
+    let long: Vec<Vec<Tok>> = definitions().into_iter().filter(|toks| toks.len() > 100).collect();
+    let mut random = Random(0x1d87_2b41_c6a4_a793);
+    let (mut definition, mut spots) = (0, 0);
+    while definition < 50 {
+        let toks = &long[random.below(long.len())];
+        let base = changed(toks, &[]);
+        // Both do something at the same words, as long as each still has a definition.
+        let mut sides = [vec![], vec![]];
+        for named in (0..4).flat_map(|named| [named; 4]) {
+            let i = random.below(toks.len());
+            let more = [0, 1].map(|side| {
+                let mut all: Vec<Change> = sides[side].clone();
+                all.push(some_change(toks, i, 2 * named + side, &mut random)?);
+                all.sort_by_key(|(at, _)| (at.start, at.end));
+                let apart = all.windows(2).all(|w| w[0].0.end <= w[1].0.start && w[0].0 != w[1].0);
+                let code = changed(toks, &all.iter().collect::<Vec<_>>());
+                (apart && of_one([&base, &code, &code])).then_some(all)
+            });
+            if let [Some(a), Some(b)] = more {
+                sides = [a, b];
+            }
+        }
+        let [one, other] = sides.map(|changes| changed(toks, &changes.iter().collect::<Vec<_>>()));
+        let versions = format!("\nbase:  {base}\none:   {one}\nother: {other}\n");
+        let parts = either(&base, &one, &other).unwrap_or_else(|| panic!("{versions}"));
+        let both_ways = parts.iter().filter(|p| matches!(p, Part::Either(_))).count();
+        for ways in 0..1 << both_ways {
+            let mut left = ways;
+            let mut next = |part: &Part| (left & 1, left >>= usize::from(matches!(part, Part::Either(_)))).0;
+            let code: String = parts.iter().map(|part| part.taken(next(part))).collect();
+            assert!(of_one([&base, &code, &code]), "{versions}got:   {code}\n");
+        }
+        for (way, side) in [&one, &other].iter().enumerate() {
+            let code: String = parts.iter().map(|part| part.taken(way)).collect();
+            let new = |code: &str| (0..8).filter(|n| code.contains(&format!("new{n}"))).collect::<Vec<_>>();
+            assert!(new(side).iter().all(|n| new(&code).contains(n)), "{versions}got {way}: {code}\n");
+        }
+        definition += 1;
+        spots += both_ways;
+    }
+    assert!(spots > 2 * definition, "{spots} spots in {definition}");
 }
