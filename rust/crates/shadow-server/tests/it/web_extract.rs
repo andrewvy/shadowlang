@@ -131,6 +131,33 @@ async fn a_body_that_is_not_a_form_is_refused_as_one() {
     srv.stop().await;
 }
 
+const IMPORT: &str = r#"
+type Row = { name: Text }
+type Import = { rows: List<Row> }
+fn im.typed(b: Body<Import>): Text { "${List.length(b.value.rows)} rows" }
+fn im.json(req: Request): Text {
+  match Option.andThen(Option.andThen(Request.json(req), fn(j) => Json.get(j, "rows")), Json.list) {
+    Some(rows) => "${List.length(rows)} rows",
+    None => "no rows",
+  }
+}
+fn im.router(): Router { Router.limit(Router.routes([Route.post("/typed", im.typed), Route.post("/json", im.json)]), Limits { body: 4194304 }) }
+"#;
+
+/// JSON is as large as the body that brings it may be.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn json_is_read_up_to_the_limit_of_its_route() {
+    let (srv, _dir) = web::serve_app(IMPORT, &[("ROUTER", "im.router")], web::local()).await;
+    let c = reqwest::Client::new();
+    let sent = |n: usize| format!(r#"{{ "rows": [{}] }}"#, vec![format!(r#"{{ "name": "{}" }}"#, "x".repeat(1000)); n].join(","));
+    for path in ["/typed", "/json"] {
+        let post = |body: String| c.post(format!("http://{}{path}", srv.addr)).body(body).send();
+        assert_eq!(parts(post(sent(3000)).await.unwrap()).await, (200, json!("3000 rows")), "{path}");
+        assert_eq!(post(sent(5000)).await.unwrap().status().as_u16(), 413, "{path}");
+    }
+    srv.stop().await;
+}
+
 const OWN_FORMS: &str = r#"
 type Range = { from: Int, to: Int }
 impl Form<Range> {
@@ -299,6 +326,299 @@ async fn a_query_and_a_form_are_read_as_they_are_meant_or_refused() {
     srv.stop().await;
 }
 
+/// A motto may be empty, and keeps its spaces.
+const KINDS: &str = r#"
+opaque type Email = { raw: Text } for app.email, Encode.Email
+fn app.email(t: Text): Result<Email, Text> { if Text.contains(t, "@") { Ok(Email { raw: t }) } else { Err("expected an email address") } }
+impl Encode<Email> { fn encode(e: Email): Text { e.raw } }
+impl Decode<Email> { fn decode(j: Json): Result<Email, Text> { match Json.text(j) { Some(t) => app.email(t), None => Err("expected a text") } } }
+
+opaque type UserId = { n: Int } for app.userId, Encode.UserId
+fn app.userId(n: Int): Result<UserId, Text> { if n > 0 { Ok(UserId { n: n }) } else { Err("the first user is 1") } }
+impl Encode<UserId> { fn encode(id: UserId): Int { id.n } }
+impl Decode<UserId> { fn decode(j: Json): Result<UserId, Text> { match Json.int(j) { Some(n) => app.userId(n), None => Err("expected the number of a user") } } }
+
+opaque type Motto = { raw: Text } for Encode.Motto, Decode.Motto
+impl Encode<Motto> { fn encode(m: Motto): Text { m.raw } }
+impl Decode<Motto> { fn decode(j: Json): Result<Motto, Text> { match Json.text(j) { Some(t) => Ok(Motto { raw: t }), None => Err("expected a text") } } }
+
+opaque type Agreed = { yes: Bool } for Encode.Agreed, Decode.Agreed
+impl Encode<Agreed> { fn encode(a: Agreed): Bool { a.yes } }
+impl Decode<Agreed> {
+  fn decode(j: Json): Result<Agreed, Text> { match Json.bool(j) { Some(yes) => if yes { Ok(Agreed { yes: yes }) } else { Err("agree first") }, None => Err("expected yes") } }
+}
+
+type Most<a> = { of: a }
+impl<a: Decode + Order> Decode<Most<a>> {
+  fn decode(j: Json): Result<Most<a>, Text> { let of: a = Decode.decode(j)?; match List.max([of]) { Some(of) => Ok(Most { of: of }), None => Err("none") } }
+}
+
+type Sort = Newest | Oldest
+type Who = { email: Email, motto: Motto, sort: Sort, user: UserId }
+type Find = {
+  sort: Option<Sort>,
+  #[default(Oldest)] then: Sort,
+  email: Option<Email>,
+  motto: Option<Motto>,
+  done: Option<Bool>,
+  #[default(Some(true))] open: Option<Bool>,
+  agreed: Option<Agreed>,
+}
+type At<a> = { sort: Sort, user: a }
+
+fn app.join(f: FormBody<Who>): Who { f.value }
+fn app.joins(q: Query<Who>): Who { q.value }
+fn app.hand(req: Request): Result<Who, HttpError> { Request.decodeQuery(req) }
+fn app.find(q: Query<Find>): Find { q.value }
+fn app.at(at: Path<At<UserId>>): At<UserId> { at.value }
+fn app.most(at: Path<At<Most<Int>>>): Int { at.value.user.of }
+fn app.router(): Router {
+  Router.routes([
+    Route.post("/who", app.join), Route.get("/who", app.joins), Route.get("/hand", app.hand), Route.get("/find", app.find),
+    Route.get("/at/:sort/:user", app.at), Route.get("/most/:sort/:user", app.most),
+  ])
+}
+"#;
+
+/// Whatever JSON reads from a text or a number, a query, a path and a form read too: a type goes by
+/// its own `Decode`, and one whose constructors take no arguments by their names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_query_and_a_form_read_types_of_the_app_as_json_does() {
+    let (srv, _dir) = web::serve_app_granting(KINDS, &[("ROUTER", "app.router"), ("GET /by-itself/:sort/:user", "app.at")], &[], web::local()).await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", srv.addr);
+    let who = |email: &str, motto: &str, sort: &str, user: i64| Ok(json!({ "email": email, "motto": motto, "sort": sort, "user": user }));
+    for (sent, want) in [
+        ("email=a%40b&motto=x&sort=Newest&user=7", who("a@b", "x", "Newest", 7)),
+        // As it was sent if the type takes that, and else without the spaces around it.
+        ("email=+a%40b&motto=+x+&sort=+Newest&user=+7+", who(" a@b", " x ", "Newest", 7)),
+        // A text that looks like a number is a text for a type that takes one.
+        ("email=a%40b&motto=007&sort=Oldest&user=007", who("a@b", "007", "Oldest", 7)),
+        ("email=a%40b&motto=&sort=Newest&user=1", who("a@b", "", "Newest", 1)),
+        ("email=a%40b&motto=++&sort=Newest&user=1", who("a@b", "  ", "Newest", 1)),
+        ("", Err("email is required; motto is required; sort is required; user is required")),
+        ("email=&motto=&sort=+&user=", Err("email is required; sort is required; user is required")),
+        (
+            "email=a&motto=x&sort=newest&user=ann",
+            Err(r#"email: expected an email address; sort: expected one of "Newest", "Oldest", found "newest"; user: expected the number of a user"#),
+        ),
+        // What is wrong with a number is said of the number, and of a text for a type around a text.
+        (
+            "email=12&motto=x&sort=0&user=0",
+            Err(r#"email: expected an email address; sort: expected one of "Newest", "Oldest", found "0"; user: the first user is 1"#),
+        ),
+    ] {
+        let form = c.post(format!("{base}/who")).header("content-type", "application/x-www-form-urlencoded").body(sent).send();
+        let (asked, hand) = (c.get(format!("{base}/who?{sent}")).send(), c.get(format!("{base}/hand?{sent}")).send());
+        for (what, r) in [("form", form.await), ("query", asked.await), ("query", hand.await)] {
+            let want = want.clone().map_or_else(|message| (400, err("bad_request", &format!("{what}: {message}"))), |v| (200, v));
+            assert_eq!(parts(r.unwrap()).await, want, "{what} {sent}");
+        }
+    }
+    let nothing = json!({ "sort": null, "then": "Oldest", "email": null, "motto": null, "done": null, "open": true, "agreed": null });
+    let with = |more: Value| {
+        let mut found = nothing.clone();
+        more.as_object().unwrap().iter().for_each(|(k, v)| found[k] = v.clone());
+        (200, found)
+    };
+    for (path, want) in [
+        ("find", with(json!({}))),
+        // Empty is None for an Option, and the default for a type that has no value for an empty text.
+        ("find?sort=&then=&email=&motto=&done=&open=&agreed=", with(json!({ "open": null }))),
+        (
+            "find?sort=Newest&then=Newest&email=a@b&motto=m&done=no&open=0",
+            with(json!({ "sort": "Newest", "then": "Newest", "email": "a@b", "motto": "m", "done": false, "open": false })),
+        ),
+        ("find?done=yes&open=ON&agreed=on", with(json!({ "done": true, "agreed": true }))),
+        ("find?agreed=1", with(json!({ "agreed": true }))),
+        ("find?agreed=no", (400, err("bad_request", "query: agreed: agree first"))),
+        ("find?agreed=5", (400, err("bad_request", "query: agreed: expected yes"))),
+        ("find?done=maybe&email=a", (400, err("bad_request", "query: done must be true or false; email: expected an email address"))),
+        ("at/Newest/7", (200, json!({ "sort": "Newest", "user": 7 }))),
+        ("by-itself/Newest/7", (200, json!({ "sort": "Newest", "user": 7 }))),
+        ("at/New/x", (400, err("bad_request", r#"path: sort: expected one of "Newest", "Oldest", found "New"; user: expected the number of a user"#))),
+        ("most/Oldest/7", (200, json!(7))),
+        ("most/Oldest/x", (400, err("bad_request", r#"path: user: expected Int, found "x""#))),
+    ] {
+        assert_eq!(parts(c.get(format!("{base}/{path}")).send().await.unwrap()).await, want, "{path}");
+    }
+    srv.stop().await;
+}
+
+const SEVERAL: &str = r#"
+type Day = Mon | Tue | Wed
+opaque type Room = { n: Int } for app.room, Encode.Room
+fn app.room(n: Int): Result<Room, Text> { if n > 0 { Ok(Room { n: n }) } else { Err("the first room is 1") } }
+impl Encode<Room> { fn encode(r: Room): Int { r.n } }
+impl Decode<Room> { fn decode(j: Json): Result<Room, Text> { match Json.int(j) { Some(n) => app.room(n), None => Err("expected the number of a room") } } }
+type Trip = { name: Text, days: List<Day>, #[default([2])] seats: List<Int>, tags: List<Text>, rooms: List<Room>, yes: List<Bool>, note: Option<Text>, #[default(1)] nights: Int, paid: Bool }
+
+fn trip.query(q: Query<Trip>): Trip { q.value }
+fn trip.form(f: FormBody<Trip>): Trip { f.value }
+fn trip.hand(req: Request): Json {
+  let all = fn(name: Text) => [Request.queryAll(req, name), Request.formAll(req, name)];
+  Json.from([[[Option.withDefault(Request.query(req, "tags"), "-")], [Option.withDefault(Request.form(req, "tags"), "-")]], all("tags"), all("none")])
+}
+fn trip.router(): Router { Router.routes([Route.get("/trip", trip.query), Route.post("/trip", trip.form), Route.post("/hand", trip.hand)]) }
+
+test trip.inTests {
+  let send = fn(req: Request, name: Text, value: Text) => Request.withFormField(req, name, value);
+  let req = send(send(send(Request.post("/trip"), "name", "a"), "tags", "x"), "tags", "y");
+  Request.formAll(req, "tags") == ["x", "y"] && Request.form(req, "tags") == Some("x") && Text.contains(Response.body(Router.handle(trip.router(), req)), "[\"x\",\"y\"]")
+}
+"#;
+
+/// Under one name a query and a form can send several values, as a group of boxes does. A list has
+/// all of them, in order. A field that takes one value doesn't take the first and say nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_list_has_all_that_is_sent_under_its_name_and_any_other_field_takes_one() {
+    let (srv, _dir) = web::serve_app_granting(SEVERAL, &[("ROUTER", "trip.router")], &[], web::local()).await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", srv.addr);
+    let trip = |more: Value| {
+        let mut t = json!({ "name": "a", "days": [], "seats": [], "tags": [], "rooms": [], "yes": [], "note": null, "nights": 1, "paid": false });
+        more.as_object().unwrap().iter().for_each(|(k, v)| t[k] = v.clone());
+        Ok(t)
+    };
+    let wrong: Vec<String> = (0..30).map(|i| format!("seats=x{i}")).collect();
+    for (sent, want) in [
+        // None is an empty list whatever the default, since browsers send nothing for boxes that aren't checked.
+        ("name=a", trip(json!({}))),
+        ("name=a&days=Tue", trip(json!({ "days": ["Tue"] }))),
+        (
+            "days=Wed&name=a&days=Mon&seats=3&seats=+1&rooms=7&rooms=8&yes=on&yes=no&tags=x&tags=x",
+            trip(json!({ "days": ["Wed", "Mon"], "seats": [3, 1], "rooms": [7, 8], "yes": [true, false], "tags": ["x", "x"] })),
+        ),
+        // What is empty is left out, unless it is a value of its own as a text is.
+        ("name=a&days=&seats=&seats=2&rooms=+&yes=&tags=&tags=x", trip(json!({ "seats": [2], "tags": ["", "x"] }))),
+        (
+            "name=a&days=Mon&days=Sun&rooms=1&rooms=0&rooms=x&yes=maybe",
+            Err(concat!(
+                r#"days[1]: expected one of "Mon", "Tue", "Wed", found "Sun"; rooms[1]: the first room is 1; "#,
+                "rooms[2]: expected the number of a room; yes[0] must be true or false"
+            )),
+        ),
+        (
+            "name=a&name=b&note=&note=&nights=2&nights=2&paid=off&paid=on",
+            Err("name takes 1 value, found 2; nights takes 1 value, found 2; note takes 1 value, found 2; paid takes 1 value, found 2"),
+        ),
+        (&wrong.join("&"), Err("name is required; ")),
+    ] {
+        let parted: String = sent
+            .split('&')
+            .map(|kv| {
+                let (k, v) = kv.split_once('=').unwrap();
+                format!("--edge\r\ncontent-disposition: form-data; name=\"{k}\"\r\n\r\n{}\r\n", v.replace('+', " "))
+            })
+            .collect::<String>()
+            + "--edge--\r\n";
+        let post = |path: &str, kind: &str, body: &str| c.post(format!("{base}/{path}")).header("content-type", kind).body(body.to_string()).send();
+        let (urlencoded, multipart) = ("application/x-www-form-urlencoded", "multipart/form-data; boundary=edge");
+        for (what, r) in [
+            ("query", c.get(format!("{base}/trip?{sent}")).send().await),
+            ("form", post("trip", urlencoded, sent).await),
+            ("form", post("trip", multipart, &parted).await),
+        ] {
+            let (status, got) = parts(r.unwrap()).await;
+            match &want {
+                Ok(t) => assert_eq!((status, &got), (200, t), "{what} {sent}"),
+                // The first 20 that are wrong are named.
+                Err(m) if m.ends_with("; ") => {
+                    let said = got["error"]["message"].as_str().unwrap();
+                    assert!(status == 400 && said.starts_with(&format!("{what}: {m}seats[0] must be a whole number; ")), "{said}");
+                    assert!(said.contains("seats[18]") && said.ends_with("; and more") && !said.contains("seats[19]"), "{said}");
+                }
+                Err(m) => assert_eq!((status, got), (400, err("bad_request", &format!("{what}: {m}"))), "{what} {sent}"),
+            }
+        }
+        let all: Vec<String> = sent.split('&').filter_map(|kv| kv.strip_prefix("tags=")).map(String::from).collect();
+        let first = all.first().cloned().unwrap_or("-".into());
+        for (kind, body) in [(urlencoded, sent), (multipart, &*parted)] {
+            let got = parts(post(&format!("hand?{sent}"), kind, body).await.unwrap()).await;
+            assert_eq!(got, (200, json!([[[first], [first]], [all, all], [[], []]])), "{kind} {sent}");
+        }
+    }
+    srv.stop().await;
+}
+
+const READ_AS_TEXT: &str = r#"
+type Note = { title: Text, tag: Option<Text> }
+type Find = { q: Text, tags: List<Text> }
+fn app.add(b: Body<Note>): Text { b.value.title }
+fn app.send(f: FormBody<Note>): Text { f.value.title }
+fn app.find(q: Query<Find>): Text { q.value.q }
+fn app.hand(req: Request): Text { Option.withDefault(Request.query(req, "q"), "-") ++ Text.join(Request.queryAll(req, "tags"), ",") }
+fn app.field(req: Request): Text { Option.withDefault(Request.form(req, "title"), "-") ++ Text.join(Request.formAll(req, "tag"), ",") }
+fn app.body(req: Request): Text { Request.body(req) }
+fn app.json(req: Request): Text { match Request.json(req) { Some(_) => "JSON", None => "no JSON" } }
+fn app.size(req: Request): Int { Bytes.size(Request.bodyBytes(req)) }
+fn app.itself(body: Text): Text { body }
+fn app.router(): Router {
+  Router.routes([
+    Route.post("/add", app.add), Route.post("/send", app.send), Route.get("/find", app.find), Route.get("/hand", app.hand),
+    Route.post("/field", app.field), Route.post("/body", app.body), Route.post("/json", app.json), Route.post("/size", app.size),
+  ])
+}
+
+test app.saysItInTests {
+  let e = Option.withDefault(Bytes.fromList([233]), Bytes.fromText(""));
+  let cafe = fn(before: Text, after: Text) => Bytes.join([Bytes.fromText(before ++ "caf"), e, Bytes.fromText(after)]);
+  let answer = fn(path: Text, kind: Text, body: Bytes) => Response.body(Router.handle(app.router(), Request.withBytes(Request.post(path), kind, body)));
+  Text.contains(answer("/add", "application/json", cafe("{ \"title\": \"", "\" }")), "the body is not UTF-8 text")
+    && Text.contains(answer("/send", "application/x-www-form-urlencoded", cafe("title=", "")), "form: title is not UTF-8 text")
+    && Text.contains(answer("/body", "text/plain", cafe("", "")), "the body is not UTF-8 text")
+    && answer("/body", "text/plain", Bytes.fromText("café")) == "café" && answer("/size", "text/plain", cafe("", "")) == "4"
+    && Text.contains(Response.body(Router.handle(app.router(), Request.get("/hand?q=caf%E9"))), "query: q is not UTF-8 text")
+}
+"#;
+
+/// What is read as text has to be UTF-8. Anything else, such as "é" from a program that still sends
+/// Latin-1, is refused where it is read, and never changed without a word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_no_text_is_refused_where_it_is_read() {
+    let (srv, _dir) = web::serve_app_granting(READ_AS_TEXT, &[("ROUTER", "app.router"), ("POST /itself", "app.itself")], &[], web::local()).await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", srv.addr);
+    let refused = |message: &str| (400, err("bad_request", message));
+    let ok = |text: &str| (200, json!(text));
+    let part = |title: &[u8]| [b"--edge\r\ncontent-disposition: form-data; name=\"title\"\r\n\r\n", title, b"\r\n--edge--\r\n"].concat();
+    let (urlencoded, multipart) = ("application/x-www-form-urlencoded", "multipart/form-data; boundary=edge");
+    for (path, kind, body, want) in [
+        ("add", "application/json", &b"{ \"title\": \"caf\xe9\" }"[..], refused("the body is not UTF-8 text")),
+        ("add", "application/json", "{ \"title\": \"café \u{fffd}\" }".as_bytes(), ok("café \u{fffd}")),
+        ("send", urlencoded, b"title=caf%E9&tag=%E9", refused("form: tag is not UTF-8 text; title is not UTF-8 text")),
+        ("send", urlencoded, b"title=caf\xe9", refused("form: title is not UTF-8 text")),
+        ("send", urlencoded, b"title=caf%C3%A9&unread=%E9", ok("café")),
+        ("send", multipart, &part(b"caf\xe9"), refused("form: title is not UTF-8 text")),
+        ("send", multipart, &part("café".as_bytes()), ok("café")),
+        ("field", urlencoded, b"title=%E9", refused("form: title is not UTF-8 text")),
+        ("field", urlencoded, b"title=a&tag=b&tag=%E9", refused("form: tag is not UTF-8 text")),
+        ("body", "text/plain", b"caf\xe9", refused("the body is not UTF-8 text")),
+        ("itself", "text/plain", b"caf\xe9", refused("the body is not UTF-8 text")),
+        ("json", "application/json", b"\"caf\xe9\"", ok("no JSON")),
+        ("size", "text/plain", b"caf\xe9", (200, json!(4))),
+    ] {
+        let r = c.post(format!("{base}/{path}")).header("content-type", kind).body(body.to_vec()).send().await.unwrap();
+        assert_eq!(parts(r).await, want, "{path} {kind} {}", body.escape_ascii());
+    }
+    for (path, want) in [
+        ("find?q=caf%E9", refused("query: q is not UTF-8 text")),
+        ("find?q=a&tags=b&tags=%E9", refused("query: tags[1] is not UTF-8 text")),
+        ("find?q=caf%C3%A9+%EF%BF%BD&unread=%E9", ok("café \u{fffd}")),
+        ("hand?q=caf%E9", refused("query: q is not UTF-8 text")),
+        ("hand?q=a&tags=b&tags=%E9", refused("query: tags is not UTF-8 text")),
+        ("hand?q=a&unread=%E9", ok("a")),
+    ] {
+        assert_eq!(parts(c.get(format!("{base}/{path}")).send().await.unwrap()).await, want, "{path}");
+    }
+    // A person reads it on a page.
+    let page = c.get(format!("{base}/hand?q=%E9")).header("accept", "text/html").send().await.unwrap();
+    assert_eq!(page.status().as_u16(), 400);
+    let page = page.text().await.unwrap();
+    assert!(page.contains("<p>Query: q is not UTF-8 text.</p>"), "{page}");
+    srv.stop().await;
+}
+
 /// Only `at.email` and `at.page` make an Email and a Page.
 const TYPES_INSIDE: &str = r#"
 opaque type Email = { raw: Text } for at.email, at.raw
@@ -420,7 +740,7 @@ async fn promote_says_what_a_route_by_itself_can_not_take() {
     let src = r#"
 type Who = { name: Text }
 type Item = { title: Text }
-type Find = { q: List<Text> }
+type Find = { q: List<List<Text>> }
 fn mixed(list: Text, n: Int, b: Body<Item>): Text { list }
 fn raw(b: Body<Item>, whole: Text): Text { whole }
 fn who(w: Who): Text { w.name }

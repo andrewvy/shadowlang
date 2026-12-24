@@ -13,8 +13,8 @@ use crate::edit::{EditRequest, Hole, tarjan};
 use crate::env::{Done, Env, EnvBase, ImplsFor, Pend, Pending, PendingTables, impl_key};
 use crate::names::Refs;
 use crate::{Codebase, NsMap};
-use blame::Cause;
 pub(crate) use blame::follows_first;
+use blame::{Cause, listed};
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Map, Value, json};
 use shadow_core::ast::{Expr, ExprKind, TermDef, TermLabels, Type};
@@ -73,6 +73,11 @@ impl<'a, 'r> Around<'a, 'r> {
         self.cb.followed(self.ns, self.refs, self.versions(), n)
     }
 
+    /// What the dependent `n` was on an older version of before the edit, if it stays there.
+    fn stays_on(&self, n: &str) -> Vec<String> {
+        if self.refs.catches_up(n) { vec![] } else { self.cb.uses_old(self.refs.before(), self.refs.was(n)).into_keys().collect() }
+    }
+
     /// Did the dependent `n` go by the structure of a type before, or by a library's impl, where
     /// this codebase has an impl for `key` (`trait|head`) now?
     fn went_without(&self, n: &str, key: &String) -> bool {
@@ -123,21 +128,24 @@ pub(crate) struct Reverted {
     moved: bool,
     /// What has to follow first, where that is all that is wrong.
     pub waits: Vec<String>,
+    /// What it was to be.
+    new: Option<Pend>,
 }
 
 impl Reverted {
     fn new(name: &str, hash: &str, cause: Cause, moved: bool) -> Reverted {
-        let (error, why, waits) = match cause {
-            Cause::Own(e) => (e.in_a_line(None), e.label.iter().fold(e.text.clone(), |t, l| format!("{t}, {l}")), vec![]),
-            Cause::Waits(waits) => (follows_first(&waits), follows_first(&waits), waits),
+        let error = cause.in_a_line();
+        let (why, waits) = match cause {
+            Cause::Own(e) => (e.label.iter().fold(e.text.clone(), |t, l| format!("{t}, {l}")), vec![]),
+            Cause::Waits(waits) => (error.clone(), waits),
         };
-        Reverted { name: name.into(), hash: hash.into(), error, why, moved, waits }
+        Reverted { name: name.into(), hash: hash.into(), error, why, moved, waits, new: None }
     }
 
     /// A type, or a table with its rows, that stays as it was: `why` it can't follow a type that it
     /// names to the new version.
     pub fn data(name: &str, hash: &str, why: String) -> Reverted {
-        Reverted { name: name.into(), hash: hash.into(), error: why.clone(), why, moved: true, waits: vec![] }
+        Reverted { name: name.into(), hash: hash.into(), error: why.clone(), why, moved: true, waits: vec![], new: None }
     }
 }
 
@@ -211,6 +219,85 @@ impl Batch {
     pub fn check_dependents(&mut self, cx: &Around) {
         let todo = self.pending.keys().filter(|n| !cx.edited.contains(*n) || self.errors.contains_key(*n)).cloned().collect();
         self.check(cx, self.pending.keys().cloned().collect(), todo);
+        // What some of those that stay were waiting for may have gone on after all.
+        let gone_on = |w: &String| self.pending.contains_key(w) || self.tables.contains_key(w);
+        let again: Vec<usize> = (0..self.reverted.len()).filter(|i| self.reverted[*i].waits.iter().any(gone_on)).collect();
+        for i in again {
+            self.say_again(cx, &[i]);
+        }
+        // Some may only wait for each other by now.
+        for _ in 0..self.reverted.len() {
+            let ring = self.wait_for_each_other();
+            if ring.is_empty() || !self.say_again(cx, &ring) {
+                break;
+            }
+        }
+    }
+
+    /// Dependents that stay and only wait for others of them, so that nobody could begin.
+    fn wait_for_each_other(&self) -> Vec<usize> {
+        let at: HashMap<&String, usize> = self.reverted.iter().enumerate().map(|(i, r)| (&r.name, i)).collect();
+        let mut waiting: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut begin: IndexSet<usize> = IndexSet::new();
+        for (i, r) in self.reverted.iter().enumerate() {
+            for w in &r.waits {
+                match at.get(w) {
+                    Some(w) => waiting.entry(*w).or_default().push(i),
+                    None => drop(begin.insert(i)),
+                }
+            }
+            if r.waits.is_empty() {
+                begin.insert(i);
+            }
+        }
+        let mut n = 0;
+        while let Some(i) = begin.get_index(n).copied() {
+            begin.extend(waiting.get(&i).into_iter().flatten());
+            n += 1;
+        }
+        let mut ring: IndexSet<usize> = (0..self.reverted.len()).find(|i| !begin.contains(i)).into_iter().collect();
+        n = 0;
+        while let Some(i) = ring.get_index(n).copied() {
+            ring.extend(self.reverted[i].waits.iter().map(|w| at[w]));
+            n += 1;
+        }
+        ring.into_iter().collect()
+    }
+
+    /// Find out once more why these dependents stay, as if all of them had followed and with the
+    /// others as they are now. Whether there is a reason: it may be that somebody else would not fit
+    /// them.
+    fn say_again(&mut self, cx: &Around, which: &[usize]) -> bool {
+        let others = self.pending.len();
+        let news: Vec<(usize, String, Pend)> =
+            which.iter().filter_map(|i| Some((*i, self.reverted[*i].name.clone(), self.reverted[*i].new.clone()?))).collect();
+        self.pending.extend(news.iter().map(|(_, n, new)| (n.clone(), new.clone())));
+        let mut why: Vec<(usize, Cause)> = vec![];
+        for (i, n, _) in &news {
+            if let Err(e) = self.check_one(cx, n) {
+                why.push((*i, self.cause(cx, n, e)));
+            }
+        }
+        if why.is_empty() {
+            let users = self.pending.iter().take(others).filter(|(_, p)| news.iter().any(|(_, n, _)| uses(&p.d, n)));
+            // One that stays on an older version of something anyway is only to blame if nobody else is.
+            let (stay, go): (Vec<String>, Vec<String>) = users.map(|(m, _)| m.clone()).partition(|m| !cx.stays_on(m).is_empty());
+            let wrong = go.into_iter().find_map(|m| self.check_one(cx, &m).err().map(|e| (m, e)));
+            let wrong = wrong.map(|(m, e)| (self.cause(cx, &m, e).in_a_line(), m));
+            let wrong = wrong.or_else(|| stay.into_iter().find(|m| self.check_one(cx, m).is_err()).map(|m| (stays_on_older(&cx.stays_on(&m)), m)));
+            if let Some((e, m)) = wrong {
+                let error = ShadowError::simple("type", holds_up(&m, &e));
+                let used = news.iter().filter(|(_, n, _)| uses(&self.pending[&m].d, n));
+                why.extend(used.map(|(i, ..)| (*i, Cause::Own(Box::new(error.clone())))));
+            }
+        }
+        self.pending.truncate(others);
+        let found = !why.is_empty();
+        for (i, cause) in why {
+            let r = &mut self.reverted[i];
+            *r = Reverted { new: r.new.take(), ..Reverted::new(&r.name, &r.hash, cause, r.moved) };
+        }
+        found
     }
 
     /// Whether an edited definition fails for good. An error about labels may go away once the
@@ -560,7 +647,7 @@ impl Batch {
         let goes_on = |u: &Pend| !u.test && check_goes_on(&u.d, &env);
         todo.extend(self.reaching(n).into_iter().filter(|u| uses(&self.pending[*u].d, n) || goes_on(&self.pending[*u])).cloned());
         let moved = old.is_none_or(|old| old.sig != p.d.sig);
-        self.reverted.push(Reverted::new(n, &hash, cause, moved));
+        self.reverted.push(Reverted { new: Some(p), ..Reverted::new(n, &hash, cause, moved) });
     }
 
     /// [`Batch::strand`] the impl `n` as it is in the edit, also for what it is for before that.
@@ -616,6 +703,16 @@ impl Batch {
             _ => below(),
         }
     }
+}
+
+/// Why something can't follow another: it stays on older versions of these.
+fn stays_on_older(names: &[String]) -> String {
+    format!("it stays on the old {}", listed(names))
+}
+
+/// Why something stays that fits: `n` would not.
+pub(crate) fn holds_up(n: &str, why: &str) -> String {
+    format!("it fits again, but {} would not: {why}", tick(n))
 }
 
 /// Whether `d` refers to the definition `n`.

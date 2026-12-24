@@ -96,6 +96,8 @@ effect Page {
   fn hear(id: Int, topic: Text): Unit
   fn dial(url: Text): Int
   fn tell(id: Int, text: Text): Unit
+  /// Whether this can be told at once. The server hangs up on more.
+  fn fits(text: Text): Bool
   fn eye(n: Node, on: Bool): Unit
   /// Starts the script at the address in `code` for these islands. Its event has "ok" once it runs.
   fn island(code: Text, of: List<Node>): Int

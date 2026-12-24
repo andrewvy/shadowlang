@@ -112,6 +112,7 @@ async fn a_typed_route_says_what_it_takes() {
         type Find = { q: Text, page: Option<Int>, per: Int }
         type Words = { q: Text }
         type Maybe = { q: Option<Text> }
+        type Tags = { tags: List<Text> }
         type Rating = { stars: Int, note: Option<Text> }
         type Agent = { name: Text }
         impl Extract<Agent> { fn extract(req: Request): Result<Agent, HttpError> { Ok(Agent { name: "curl" }) } }
@@ -123,13 +124,14 @@ async fn a_typed_route_says_what_it_takes() {
         fn shop.find(q: Query<Find>): Page<Book> { Page { items: [], next: None } }
         fn shop.words(q: Query<Words>): Text { q.value.q }
         fn shop.maybe(q: Query<Maybe>): Text { "" }
+        fn shop.tagged(q: Query<Tags>): Text { "" }
         fn shop.home(req: Request): Text { "hi" }
         fn shop.browser(a: Agent): Text { a.name }
         fn shop.add(who: Staff, b: Body<NewBook>): Book { Book { id: 1, title: b.value.title, size: b.value.size, on: shop.day(1) } }
         fn shop.rate(who: Staff, at: Path<BookAt>, f: FormBody<Rating>): Unit { () }
         fn shop.router(): Router { Router.routes([
           Route.get("/", shop.home), Route.get("/agent", shop.browser), Route.get("/books", shop.find), Route.get("/books/:id", shop.book),
-          Route.get("/words", shop.words), Route.get("/maybe", shop.maybe),
+          Route.get("/words", shop.words), Route.get("/maybe", shop.maybe), Route.get("/tagged", shop.tagged),
           Route.with(shop.clerk, Router.routes([Route.post("/books", shop.add), Route.with(shop.owner, Router.routes([Route.post("/books/:id/:how", shop.rate)]))]))
         ]) }
     "#;
@@ -153,7 +155,9 @@ async fn a_typed_route_says_what_it_takes() {
             "POST /books [200 400 error] body NewBook; guard shop.clerk",
             "GET /books/:id [200 400 404 error] path id: Int",
             "POST /books/:id/:how [204 400 415 any] path id: Int; form note: Option<Text>, stars: Int; guard shop.clerk; guard shop.owner",
-            "GET /maybe [200] query q: Option<Text>",
+            // Sent twice it is an error, and nothing is wrong with any list of texts.
+            "GET /maybe [200 400] query q: Option<Text>",
+            "GET /tagged [200] query tags: List<Text>",
             "GET /words [200 400] query q: Text",
         ]
     );
@@ -189,6 +193,48 @@ async fn a_typed_route_says_what_it_takes() {
     assert!(rate["responses"]["415"].is_object() && !add["responses"]["415"].is_object());
     let form = &rate["requestBody"]["content"]["application/x-www-form-urlencoded"]["schema"];
     assert_eq!((form["properties"]["note"]["type"].as_str(), form["required"].to_string()), (Some("string"), r#"["stars"]"#.to_string()));
+}
+
+/// A field of a query, a path or a form can be of a type that JSON has as a text or a number.
+#[tokio::test]
+async fn a_route_says_which_dates_and_choices_it_takes() {
+    const APP: &str = r#"
+        opaque type Day = { n: Int } for Encode.Day, Decode.Day
+        impl Encode<Day> { fn encode(d: Day): Text { "day ${d.n}" } }
+        impl Decode<Day> { fn decode(j: Json): Result<Day, Text> { match Json.int(j) { Some(n) => Ok(Day { n: n }), None => Err("expected a day") } } }
+        type Kind = New | Used
+        type Span<a> = { from: a, until: Option<a>, kind: Kind, #[default(Used)] or: Kind, sold: Option<Bool>, #[default([])] days: List<a> }
+        type On = { day: Day }
+        fn app.find(q: Query<Span<Day>>): Text { "" }
+        fn app.send(f: FormBody<Span<Day>>): Text { "" }
+        fn app.on(at: Path<On>): Text { "" }
+    "#;
+    let (mut envs, _dir) = promoted(APP, &[("GET /find", "app.find"), ("POST /find", "app.send"), ("GET /days/:day", "app.on")], &[]).await;
+    let map = envs.cb.doc_map("main").await.unwrap();
+    let app = shadow_tools::appdocs::app_docs(&mut envs, "prod", &map).await.unwrap();
+    let routes: Vec<String> = app
+        .routes
+        .iter()
+        .map(|r| format!("{} {} {}", r.path, r.takes().unwrap_or_default(), r.answers.iter().map(|a| a.status.to_string()).collect::<Vec<_>>().join(" ")))
+        .collect();
+    let fields = "days: List<Day>, from: Day, kind: Kind, or: Kind = Used, sold: Option<Bool>, until: Option<Day>";
+    assert_eq!(routes, ["/days/:day path day: Day 200 400".to_string(), format!("/find query {fields} 200 400"), format!("/find form {fields} 200 400 415")]);
+    let oa = shadow_tools::appdocs::openapi(&mut envs, "prod", &map, "Days").await.unwrap();
+    let query = oa["paths"]["/find"]["get"]["parameters"].as_array().unwrap();
+    let query: Vec<String> = query.iter().map(|p| format!("{} {} {}", p["name"].as_str().unwrap(), p["required"], p["schema"])).collect();
+    assert_eq!(
+        query,
+        [
+            r#"days false {"type":"array","items":{"type":"string","title":"Day"}}"#,
+            r#"from true {"type":"string","title":"Day"}"#,
+            r#"kind true {"enum":["New","Used"],"title":"Kind"}"#,
+            r#"or false {"enum":["New","Used"],"title":"Kind","default":"Used"}"#,
+            r#"sold false {"type":"boolean"}"#,
+            r#"until false {"type":"string","title":"Day"}"#,
+        ]
+    );
+    let form = &oa["paths"]["/find"]["post"]["requestBody"]["content"]["application/x-www-form-urlencoded"]["schema"];
+    assert_eq!(form["required"].to_string(), r#"["from","kind"]"#);
 }
 
 /// A request may leave out what has a default, and an answer never does.

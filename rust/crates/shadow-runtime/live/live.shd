@@ -437,7 +437,21 @@ fn why(a: Incoming): Text {
 
 fn firstOf(xs: List<Option<Text>>): Option<Text> { std.List.first(std.List.filterMap(xs, fn(x: Option<Text>) => x)) }
 
-fn jsonOf(fields: List<Field>): List<std.Pair<Text, Json>> { List.map(fields, fn(x: Field) => std.Pair.of(x.name, Json.from(x.value))) }
+/// A form as JSON has under each name what is sent, or `null` if that is empty. A name that boxes share, or that a list with
+/// several choices has, is always a list, however many are chosen. So is one that is sent several times.
+fn jsonOf(f: Node, fields: List<Field>): List<std.Pair<Text, Json>> / {Page} {
+  let names = fn(q: Text) => std.List.filterMap(Page.all(f, "elements"), fn(n: Node) => {
+    let name = Page.text(n, "name");
+    if name != "" && Option.isSome(Page.closest(n, q)) { Some(name) } else { None }
+  });
+  let boxes = names("input[type=checkbox]");
+  let shared = List.filter(names("input[type=checkbox]:enabled"), fn(name: Text) => std.List.count(boxes, fn(b: Text) => b == name) > 1);
+  let lists = List.concat(shared, names("select[multiple]:enabled"));
+  List.map(List.concat(List.map(lists, fn(name: Text) => Sent { name, values: [] }), sent(fields)), fn(x: Sent) => {
+    let full = List.filter(x.values, fn(v: Text) => v != "");
+    std.Pair.of(x.name, if List.length(x.values) > 1 || List.contains(lists, x.name) { Json.from(full) } else { Json.from(std.List.first(full)) })
+  })
+}
 
 /// The values of the address after its #, for the names in `live-hash`.
 fn hashed(f: Node): List<std.Pair<Text, Json>> / {Page} {
@@ -506,7 +520,7 @@ fn submit(s: Live, f: Node, by: Option<Node>): Live / {Page} {
         let kind = match Option.andThen(by, fn(b: Node) => Page.attr(b, "formenctype")) { Some("") => Page.text(f, "enctype"), Some(k) => k, None => Page.text(f, "enctype") };
         request([Field { name: "x-live", value: "1" }], if kind == "multipart/form-data" { Files(f, by) } else { Params(Page.files(f, by)) })
       },
-      _ => request(typed("application/json"), Words(object(List.concat(List.map(fields, fn(x: Field) => std.Pair.of(x.name, if x.value == "" { Json.from(None) } else { Json.from(x.value) })), hashed(f))))),
+      _ => request(typed("application/json"), Words(object(List.concat(jsonOf(f, fields), hashed(f))))),
     };
     let buttons = Page.find(Some(f), "button,input[type=submit]");
     let x = Sending { form: f, by, auto, buttons, chosen: std.List.find(buttons, isActive), action: r.url, fields };
@@ -554,7 +568,7 @@ fn passkey(s: Live, x: Sending, kind: Text, options: Text, more: List<std.Pair<T
 fn signIn(s: Live, x: Sending, kind: Text, options: Text): Live / {Page} {
   let f = x.form;
   if !Page.passkeys() { refused(s, x, "this browser has no passkeys") } else {
-    let more = List.concat(hashed(f), jsonOf(List.filter(x.fields, fn(y: Field) => y.value != "")));
+    let more = List.concat(hashed(f), List.filter(jsonOf(f, x.fields), fn(p: std.Pair<Text, Json>) => p.second != Json.from(None)));
     passkey(s, x, if List.contains(["signup", "create", "register"], kind) { "create" } else { "get" }, options, more, fn(t: Live, text: Text) => {
       let finish = match Page.attr(f, "live-finish") { Some("") => finishOf(x.action), Some(u) => u, None => finishOf(x.action) };
       ask(t, postJson(finish, text), fn(u: Live, a: Incoming) =>
@@ -1047,7 +1061,7 @@ fn inApp(s: Live, a: App, e: Event, n: Node, name: Text): Live / {Page} {
         "change" => Some(Json.from(valueIn(el, kind))),
         "keydown" => Some(Json.from(Page.key(e))),
         "keyup" => Some(Json.from(Page.key(e))),
-        "submit" => Json.parse(object(jsonOf(Page.fields(el, Page.by(e))))),
+        "submit" => Some(formOf(Page.fields(el, Page.by(e)))),
         _ => None,
       };
       let d = Deed { by: el, name, id: p.second, version: a.version, with: x };
@@ -1072,13 +1086,15 @@ fn does(s: Live, a: App, d: Deed): Live / {Page} {
   let names = ["t", "v", "id", "n"];
   let values = [Json.from("ev"), Json.from(d.version), Json.from(d.id), Json.from(n)];
   let text = Json.encode(match d.with { Some(x) => Json.object(List.append(names, "x"), List.append(values, x)), None => Json.object(names, values) });
-  Page.keep(d.by, "sent", n);
-  if a.on { Page.tell(a.socket, text) } else { () };
-  let typed = !a.on && d.name == "input" && (match std.List.last(a.unheard) { Some(x) => isNode(x.field, d.by), None => false });
-  let before = if typed { std.List.take(a.unheard, List.length(a.unheard) - 1) } else { a.unheard };
-  let b = App { sent: n, unheard: List.append(before, Said { n, text, field: if d.name == "input" { Some(d.by) } else { None } }), ..a };
-  // After so much that nobody answered, another view is better than all of that at once.
-  setApp(s, if List.length(before) < 1000 { b } else { App { key: "", unheard: [], ..b } })
+  if !Page.fits(text) { note(a.root, "too long to be sent"); s } else {
+    Page.keep(d.by, "sent", n);
+    if a.on { Page.tell(a.socket, text) } else { () };
+    let typed = !a.on && d.name == "input" && (match std.List.last(a.unheard) { Some(x) => isNode(x.field, d.by), None => false });
+    let before = if typed { std.List.take(a.unheard, List.length(a.unheard) - 1) } else { a.unheard };
+    let b = App { sent: n, unheard: List.append(before, Said { n, text, field: if d.name == "input" { Some(d.by) } else { None } }), ..a };
+    // After so much that nobody answered, another view is better than all of that at once.
+    setApp(s, if List.length(before) < 1000 { b } else { App { key: "", unheard: [], ..b } })
+  }
 }
 
 fn valueIn(n: Node, kind: Text): Text / {Page} { if kind == "checkbox" || kind == "radio" { if Page.flag(n, "checked") { "true" } else { "false" } } else { Page.text(n, "value") } }

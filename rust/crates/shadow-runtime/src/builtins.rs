@@ -535,11 +535,11 @@ fn bounded(rt: &Runtime, name: &str, a: &[Value], dicts: &[Value]) -> Option<R<V
             // message, and the caller gets a 400 HttpError carrying it.
             "Request.decode" | "Json.decode" | "Request.decodeQuery" | "Response.decode" => {
                 let (j, method, prefix) = match name {
-                    "Response.decode" => match crate::http::parse_json(x.field("body").and_then(|b| b.as_str()).unwrap_or_default()) {
-                        Some(j) => (Value::json(j), "decode", ""),
-                        None => return Ok(Value::ctor("Err", vec![crate::http::http_error(502, "the answer is not JSON")])),
+                    "Response.decode" => match crate::http::answer_json(&x)? {
+                        Ok(j) => (Value::json(j), "decode", ""),
+                        Err(e) => return Ok(Value::ctor("Err", vec![e])),
                     },
-                    "Request.decode" => match crate::receive::whole_body(name, &x).map(|()| crate::http::body_json(&x))? {
+                    "Request.decode" => match crate::receive::whole_body(name, &x).and_then(|()| crate::http::body_json(&x))? {
                         Ok(j) => (Value::json(j), "decode", ""),
                         Err(e) => return Ok(Value::ctor("Err", vec![e])),
                     },

@@ -21,6 +21,8 @@ pub struct LiveSpec {
     pub view: Value,
     /// model -> List<Sub<msg>>, when given (Live.appWith).
     pub subs: Option<Value>,
+    /// The most bytes of text that its page sends at once: what is in a field, or in a form.
+    pub limit: usize,
 }
 
 #[derive(Clone)]
@@ -91,6 +93,7 @@ fn res_of(v: &Value) -> ResOut {
                 update: get("update"),
                 view: get("view"),
                 subs: s.field("subs").filter(|x| !matches!(x, Value::Unit)).cloned(),
+                limit: MAX_BODY,
             }),
         }
     });
@@ -149,34 +152,33 @@ pub struct Multipart {
     pub files: Vec<Upload>,
 }
 
-/// A multipart/form-data body: text fields (first of a name wins, 64 KiB each) and files.
-pub fn parse_multipart(body: &[u8], content_type: &str) -> Option<Multipart> {
-    let mut form = Form::new(content_type)?;
+/// The fields and files of a multipart/form-data body, or why it can't be read.
+pub fn parse_multipart(body: &[u8], content_type: &str) -> Result<Multipart, String> {
+    // The body is here already, so all of it may be text.
+    let mut form = Form::new(content_type, body.len())?;
     let mut events = vec![];
-    form.feed(body, &mut events).ok()?;
-    if !form.done() {
-        return None;
-    }
+    form.feed(body, &mut events)?;
+    form.end()?;
     let mut out = Multipart { fields: vec![], files: vec![] };
     let mut bytes = vec![];
     for e in events {
         match e {
-            Event::Field { name, value: Some(value) } if !out.fields.iter().any(|(k, _)| *k == name) => out.fields.push((name, value)),
-            Event::Field { .. } => {}
+            Event::Field { name, value } => out.fields.extend(value.map(|v| (name, v))),
             Event::FileStart { field, filename, content_type } => {
                 out.files.push(Upload { field, filename, content_type, size: 0, sha256: String::new(), bytes: Default::default() });
             }
             Event::File(more) if bytes.is_empty() => bytes = more,
             Event::File(more) => bytes.extend(more),
             Event::FileEnd => {
-                let f = out.files.last_mut()?;
-                f.size = bytes.len();
-                f.sha256 = hex::encode(Sha256::digest(&bytes));
-                f.bytes = Arc::new(std::mem::take(&mut bytes));
+                if let Some(f) = out.files.last_mut() {
+                    f.size = bytes.len();
+                    f.sha256 = hex::encode(Sha256::digest(&bytes));
+                    f.bytes = Arc::new(std::mem::take(&mut bytes));
+                }
             }
         }
     }
-    Some(out)
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -193,10 +195,10 @@ mod tests {
         assert_eq!(m.files[0].filename, "a_b.txt");
         assert_eq!(m.files[0].bytes.as_slice(), b"abc");
         assert_eq!(m.files[0].sha256, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-        assert!(parse_multipart(b"junk", "multipart/form-data; boundary=XyZ").is_none());
+        assert_eq!(parse_multipart(b"junk", "multipart/form-data; boundary=XyZ").err().unwrap(), "the form ends before its last boundary");
         let long = |n: usize| {
             let b = "b".repeat(n);
-            parse_multipart(format!("--{b}--\r\n").as_bytes(), &format!("multipart/form-data; boundary={b}")).is_some()
+            parse_multipart(format!("--{b}--\r\n").as_bytes(), &format!("multipart/form-data; boundary={b}")).is_ok()
         };
         assert!(long(200) && !long(201));
     }

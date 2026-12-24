@@ -20,6 +20,15 @@ pub(super) enum Cause {
     Waits(Vec<String>),
 }
 
+impl Cause {
+    pub(super) fn in_a_line(&self) -> String {
+        match self {
+            Cause::Own(e) => e.in_a_line(None),
+            Cause::Waits(on) => follows_first(on),
+        }
+    }
+}
+
 impl Batch {
     /// The error of new code that fits the rest of the edit, but not the old version of something
     /// it calls: `e` says how, and this which.
@@ -46,7 +55,7 @@ impl Batch {
     /// Why the definition `n` fails with `e`. It may be the fault of what it uses: something that is
     /// on an older version of a type, while `n` would check once that has followed to the one of now.
     pub(super) fn cause(&mut self, cx: &Around, n: &str, e: Box<ShadowError>) -> Cause {
-        if cx.versions().newer.is_empty() || about_labels(&e) {
+        if about_labels(&e) || cx.versions().newer.is_empty() && !two_versions(&e) {
             return Cause::Own(e);
         }
         let d = self.pending[n].d.clone();
@@ -69,6 +78,10 @@ impl Batch {
                 }
                 if let Some(gone) = self.gone_on_older(cx, n) {
                     return Cause::Own(Box::new(ShadowError::simple("type", uses_gone(&gone))));
+                }
+                let left = self.left_on_older(cx, n);
+                if !left.is_empty() {
+                    return Cause::Waits(left);
                 }
             }
             return Cause::Own(if two_versions(&e) { own } else { e });
@@ -156,6 +169,16 @@ impl Batch {
         let used = cx.cb.refers_to(cx.ns.get(n)?);
         let older = used.iter().filter(|x| types_in(cx, x).iter().any(unnamed));
         older.flat_map(|x| cx.refs.called(n, x)).flatten().find(|w| !here(w))
+    }
+
+    /// What the dependent `n` uses an earlier version of, one that takes or gives an older version of
+    /// a type, where the one of now does so too: `n` can't follow it before it has followed the type.
+    fn left_on_older(&self, cx: &Around, n: &str) -> Vec<String> {
+        let on_older = |h: &String| !older_types_in(cx, h).is_empty();
+        let used = cx.ns.get(n).into_iter().flat_map(|h| cx.cb.refers_to(h)).filter(on_older);
+        let names = used.flat_map(|x| cx.refs.called(n, &x).iter().flatten().map(|w| (w.to_string(), x.clone())).collect::<Vec<_>>());
+        let left: IndexSet<String> = names.filter(|(w, x)| cx.ns.get(w).is_some_and(|now| now != x && on_older(now))).map(|(w, _)| w).collect();
+        left.into_iter().collect()
     }
 
     /// The types that the code `d` names, and those that what it calls takes and gives.
@@ -267,6 +290,6 @@ pub(crate) fn follows_first(names: &[String]) -> String {
     format!("it uses {}, which {} to follow first", listed(names), if names.len() == 1 { "has" } else { "have" })
 }
 
-fn listed<S: AsRef<str>>(names: impl IntoIterator<Item = S>) -> String {
+pub(super) fn listed<S: AsRef<str>>(names: impl IntoIterator<Item = S>) -> String {
     names.into_iter().map(|n| tick(n.as_ref())).collect::<Vec<_>>().join(" and ")
 }

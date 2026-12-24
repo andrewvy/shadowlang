@@ -95,6 +95,28 @@ async fn a_run_stops_past_its_memory_limit() {
     }
 }
 
+const JSON: &str = r#"
+fn mem.items(text: Text): Int { List.length(Option.withDefault(Option.andThen(Json.parse(text), Json.list), [])) }
+fn mem.names(text: Text): Int { List.length(Option.withDefault(Option.map(Json.parse(text), Json.keys), [])) }
+"#;
+
+/// A list of zeros takes 36 times the memory of its text.
+#[tokio::test]
+async fn json_is_read_up_to_the_memory_that_a_run_may_hold() {
+    let l = load(&[JSON]).await;
+    let run = |name: &str, text: String, mib: usize| {
+        let options = RuntimeOptions { handler: Arc::new(NoEffects), granted: None, fuel: None };
+        let rt = Runtime::new(FrozenDefs::of(&l.cb), options).memory_limit(Some(mib << 20));
+        rt.call(&l.ns[name], vec![Value::text(text)]).map(|v| v.as_int()).map_err(|e| (e.code.clone(), e.message()))
+    };
+    let zeros = |n: usize| format!("[{}0]", "0,".repeat(n - 1));
+    let fields = |n: usize| format!("{{{}}}", (0..n).map(|i| format!(r#""k{i}":0"#)).collect::<Vec<_>>().join(","));
+    let over = || Err(("limit".to_string(), "reading the JSON took more memory than the run may hold".to_string()));
+    assert_eq!([run("mem.items", zeros(100_000), 16), run("mem.items", zeros(1_000_000), 256)], [Ok(Some(100_000)), Ok(Some(1_000_000))]);
+    assert_eq!([run("mem.items", zeros(1_000_000), 16), run("mem.items", zeros(8_000_000), 256)], [over(), over()]);
+    assert_eq!([run("mem.names", fields(10_000), 16), run("mem.names", fields(1_000_000), 16)], [Ok(Some(10_000)), over()]);
+}
+
 const PICTURES: &str = r#"
 asset photo = "photo.png"
 fn mem.pictures(n: Int): Int / {Derive} {

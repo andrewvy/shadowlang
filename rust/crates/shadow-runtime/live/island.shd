@@ -330,7 +330,7 @@ fn happened<a, m>(s: Isles<a, m>, p: Part<a, m>, e: Event, n: Node, name: Text, 
           Shows => Err(""),
           Says(msg) => Ok(msg),
           Hears(f) => Ok(f(if Text.startsWith(name, "key") { Page.key(e) } else if name == "press" { pressed(a.el, e) } else if List.contains(["answer", "broken", "visit"], name) { Page.detail(e) } else { valueIn(a.el) })),
-          Reads(f) => { let fields = Page.fields(a.el, Page.by(e)); f(Json.object(List.map(fields, fn(x: Field) => x.name), List.map(fields, fn(x: Field) => Json.from(x.value)))) },
+          Reads(f) => f(formOf(Page.fields(a.el, Page.by(e)))),
         };
         match said {
           Err(why) => { note(p.root, why); s },

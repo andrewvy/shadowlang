@@ -52,11 +52,10 @@ use shadow_runtime::atomic::{GAVE_UP, Transaction};
 use shadow_runtime::co::co_await;
 use shadow_runtime::eval::{BUSY, Deadline, Defs, EffectHandler, Error, READ_OPS, REQUEST_MS, Runtime, RuntimeOptions, TIMEOUT, request_of, rt_error};
 use shadow_runtime::html::live_page;
-use shadow_runtime::http::{Answers, answers, error_code, error_to_response, http_error, make_request, says_nothing, type_tag_of};
+use shadow_runtime::http::{Answers, answers, error_code, error_to_response, for_client, http_error, make_request, not_text, says_nothing, type_tag_of};
 use shadow_runtime::multipart;
 use shadow_runtime::receive::{self, Incoming as BodySource, Part};
 use shadow_runtime::router::{RouteSettings, Routing, not_now, timed_out};
-use shadow_runtime::rules;
 use shadow_runtime::value::{Fields, Value, parse_int};
 use shadow_store::ObjectStore;
 use std::collections::{BTreeMap, HashSet};
@@ -744,8 +743,12 @@ fn preflight(rec: &EnvRecord, method: &str, path: &str, headers: &[(String, Stri
     Some(Outcome::Plain { status: a.status, headers: hs, body: Bytes::new() })
 }
 
-/// The outcome as it is sent to a page on `origin`: with the headers that its route's settings add to and change.
+/// The outcome as it is sent to a page on `origin`: with the headers that its route's settings add to and change, and a live
+/// view with the route's limit.
 fn with_settings(mut o: Outcome, settings: &RouteSettings, origin: Option<&str>) -> Outcome {
+    if let (Outcome::Stream { spec: StreamSpec::Live(view), .. }, Some(most)) = (&mut o, settings.body) {
+        view.limit = most as usize;
+    }
     let headers = match &mut o {
         Outcome::Plain { headers, .. } | Outcome::Body { headers, .. } | Outcome::Stream { headers, .. } => headers,
         Outcome::Own(own) => &mut own.headers,
@@ -799,7 +802,31 @@ fn reads_body(d: &Def) -> bool {
 
 // ---------- answers ----------
 
-pub(crate) type Body = BoxBody<Bytes, Infallible>;
+pub(crate) type Body = BoxBody<Bytes, BrokeOff>;
+
+/// What sends an answer failed before the answer's end. The connection (over HTTP/2 the one answer)
+/// ends with it, so the client sees that this isn't all; an answer that just ended would look whole.
+#[derive(Debug)]
+pub struct BrokeOff;
+
+impl std::fmt::Display for BrokeOff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the answer broke off before its end")
+    }
+}
+
+impl std::error::Error for BrokeOff {}
+
+/// How long an answer that breaks off waits for what came before to go out. HTTP/2 drops what it
+/// still holds of an answer that ends in an error, and doesn't tell when all of it is sent.
+const LAST_WORDS: Duration = Duration::from_millis(100);
+
+/// Break off an answer, once what came before is on its way: a browser that has no status yet may
+/// send its request a second time.
+pub(crate) async fn break_off() -> BrokeOff {
+    tokio::time::sleep(LAST_WORDS).await;
+    BrokeOff
+}
 
 pub enum Outcome {
     Plain {
@@ -834,7 +861,7 @@ pub(crate) fn h(k: &str, v: impl Into<String>) -> (String, String) {
 }
 
 pub(crate) fn full(b: impl Into<Bytes>) -> Body {
-    Full::new(b.into()).boxed()
+    Full::new(b.into()).map_err(|e| match e {}).boxed()
 }
 
 pub(crate) fn response(status: u16, headers: &[(String, String)], body: Body) -> Response<Body> {
@@ -877,13 +904,15 @@ impl Req {
     }
 }
 
+/// The headers of a request. One that is sent several times is one with all its values, as HTTP
+/// says. Over HTTP/2 browsers send each cookie that way.
 fn lower_headers(hm: &hyper::HeaderMap) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for (k, v) in hm {
         let v = String::from_utf8_lossy(v.as_bytes()).to_string();
         match out.iter_mut().find(|(n, _)| n == k.as_str()) {
             Some(e) => {
-                e.1.push_str(", ");
+                e.1.push_str(if k == hyper::header::COOKIE { "; " } else { ", " });
                 e.1.push_str(&v);
             }
             None => out.push((k.as_str().to_string(), v)),
@@ -901,27 +930,64 @@ pub(crate) fn header<'a>(hs: &'a [(String, String)], k: &str) -> Option<&'a str>
 /// and the client then never sees the answer.
 const DRAIN_CAP: usize = 16 * 1024 * 1024;
 
-async fn read_body(body: Option<Incoming>, headers: &[(String, String)], limit: usize) -> Option<Vec<u8>> {
-    let declared: f64 = header(headers, "content-length").and_then(|v| v.trim().parse().ok()).unwrap_or(0.0);
-    let Some(mut body) = body else { return if declared > limit as f64 { None } else { Some(vec![]) } };
-    if declared > limit as f64 {
-        drain(&mut body, 0).await;
-        return None;
-    }
-    let mut out = Vec::new();
-    while let Some(frame) = body.frame().await {
-        let Ok(frame) = frame else { return Some(out) };
-        if let Some(d) = frame.data_ref() {
-            if out.len() + d.len() > limit {
-                let seen = out.len() + d.len();
-                drop(out);
-                drain(&mut body, seen).await;
-                return None;
-            }
-            out.extend_from_slice(d);
+/// How long a client may take to send the next part of a body.
+const PART_WAIT: Duration = Duration::from_secs(30);
+
+/// Why a request's body isn't there to its end. What came of it is never handled as if it were all.
+#[derive(Debug, PartialEq)]
+enum Unread {
+    TooLarge,
+    /// The client went away, or what it sent is no body (a chunk that doesn't say its size).
+    BrokeOff,
+    /// Nothing more came for [PART_WAIT]. A phone that loses its connection says nothing.
+    Stalled,
+}
+
+impl Unread {
+    /// The status and the message to answer with.
+    fn told(self, limit: usize) -> (u16, String) {
+        match self {
+            Unread::TooLarge => (413, format!("request body larger than {limit} bytes")),
+            Unread::BrokeOff => (400, "the request's body broke off before its end".into()),
+            Unread::Stalled => (408, format!("no more of the request's body came for {} seconds", PART_WAIT.as_secs())),
         }
     }
-    Some(out)
+}
+
+/// The next bytes of a body, None at its end.
+async fn next_bytes<B: hyper::body::Body<Data = Bytes> + Unpin>(body: &mut B) -> Result<Option<Bytes>, Unread> {
+    loop {
+        match tokio::time::timeout(PART_WAIT, body.frame()).await {
+            Ok(None) => return Ok(None),
+            Ok(Some(Ok(f))) => match f.into_data() {
+                Ok(d) if !d.is_empty() => return Ok(Some(d)),
+                // Nothing yet, or trailers.
+                _ => {}
+            },
+            Ok(Some(Err(_))) => return Err(Unread::BrokeOff),
+            Err(_) => return Err(Unread::Stalled),
+        }
+    }
+}
+
+async fn read_body(body: Option<Incoming>, headers: &[(String, String)], limit: usize) -> Result<Vec<u8>, Unread> {
+    let declared: f64 = header(headers, "content-length").and_then(|v| v.trim().parse().ok()).unwrap_or(0.0);
+    let Some(mut body) = body else { return if declared > limit as f64 { Err(Unread::TooLarge) } else { Ok(vec![]) } };
+    if declared > limit as f64 {
+        drain(&mut body, 0).await;
+        return Err(Unread::TooLarge);
+    }
+    let mut out = Vec::new();
+    while let Some(d) = next_bytes(&mut body).await? {
+        if out.len() + d.len() > limit {
+            let seen = out.len() + d.len();
+            drop(out);
+            drain(&mut body, seen).await;
+            return Err(Unread::TooLarge);
+        }
+        out.extend_from_slice(&d);
+    }
+    Ok(out)
 }
 
 /// Read and drop the rest of a body, up to DRAIN_CAP bytes in all, for at most a few seconds.
@@ -936,9 +1002,6 @@ async fn drain(body: &mut Incoming, mut seen: usize) {
     })
     .await;
 }
-
-/// How long a client may take to send the next part of a body that is read as it arrives.
-const PART_WAIT: Duration = Duration::from_secs(30);
 
 /// The body of a request whose route reads it itself, straight from the connection.
 pub struct Arriving {
@@ -955,29 +1018,20 @@ impl Arriving {
     async fn part(&self) -> Part {
         let mut rest = self.rest.lock().await;
         let Some((body, seen)) = rest.as_mut() else { return Part::End };
-        loop {
-            let refused = match tokio::time::timeout(PART_WAIT, body.frame()).await {
-                Ok(None) => {
-                    *rest = None;
-                    return Part::End;
-                }
-                Ok(Some(Ok(f))) => match f.into_data() {
-                    Ok(d) if d.is_empty() => continue,
-                    Ok(d) => {
-                        *seen += d.len();
-                        if *seen <= self.limit {
-                            return Part::Bytes(d.to_vec());
-                        }
-                        return Part::Refused(413, format!("request body larger than {} bytes", self.limit));
-                    }
-                    Err(_) => continue,
-                },
-                Ok(Some(Err(_))) => Part::Refused(400, "the request's body broke off before its end".into()),
-                Err(_) => Part::Refused(408, format!("no more of the request's body came for {} seconds", PART_WAIT.as_secs())),
-            };
-            *rest = None;
-            return refused;
-        }
+        let refused = |why: Unread| {
+            let (status, message) = why.told(self.limit);
+            Part::Refused(status.into(), message)
+        };
+        let ended = match next_bytes(body).await {
+            Ok(Some(d)) => {
+                *seen += d.len();
+                return if *seen <= self.limit { Part::Bytes(d.to_vec()) } else { refused(Unread::TooLarge) };
+            }
+            Ok(None) => Part::End,
+            Err(why) => refused(why),
+        };
+        *rest = None;
+        ended
     }
 }
 
@@ -1124,7 +1178,7 @@ struct Job {
     headers: Vec<(String, String)>,
     client_ip: String,
     body: String,
-    /// The body's bytes when they are not text, for CodeStore to send on as they came (a pack).
+    /// The body when it is not UTF-8 text, such as a picture.
     raw: Option<Arc<Vec<u8>>>,
     /// The body's bytes as they came (not for a multipart form), for `Request.bodyBytes`.
     bytes: Option<Arc<Vec<u8>>>,
@@ -1229,7 +1283,7 @@ fn not_saved(e: &Error) -> bool {
 
 /// The answer to a request whose run failed: `503 timeout` if it ran out of the time a request
 /// has, as a `Layer.timeout` answers, 503 too for a write that others were in the way of, 409 for
-/// one that breaks a rule of its table, else 500.
+/// one that breaks a rule of its table, 400 if it read as text what is none, else 500.
 fn failed(st: &State, rt: &Runtime, ns: &str, m: &Match, e: &Error, base: &[(String, String)]) -> Outcome {
     // As `Layer.requestId` has it on what a handler answers.
     let base: Vec<_> = base.iter().cloned().chain(request_of(e).map(|id| h("x-request-id", id))).collect();
@@ -1265,15 +1319,19 @@ fn failed(st: &State, rt: &Runtime, ns: &str, m: &Match, e: &Error, base: &[(Str
         let own = Own { says: Some(format!("This could not be saved just now. {stays}")), ..Own::new(503, headers, r.body.into()) };
         return own.explained(&format!("{} could not write", m.route), &with_places(&e.text, &at), &view_command(st, ns, &m.hash, &at)).into();
     }
-    if let Some(message) = rules::for_client(e)
-        && let Ok(answer) = error_to_response(&http_error(409, &message))
+    if let Some((status, message)) = for_client(e)
+        && let Ok(answer) = error_to_response(&http_error(status, &message))
         && let Ok(r) = render(&answer)
     {
-        // What was sent doesn't go with what is there, which is for its sender to know.
+        // What was sent can't be read, or doesn't go with what is there, which is for its sender to know.
         let headers = base.iter().cloned().chain(r.headers).collect();
-        let own = Own { says: Some(sentence(&message)), ..Own::new(409, headers, r.body.into()) };
+        let own = Own { says: Some(sentence(&message)), ..Own::new(r.status, headers, r.body.into()) };
         let at = if st.explain { co_await(st.defs.places(ns, e)) } else { Arc::default() };
-        let text = format!("{}\n\nTo answer this in your own words, make the change inside `db.attempt`.", with_places(&e.text, &at));
+        let more = match status {
+            409 => "To answer this in your own words, make the change inside `db.attempt`.",
+            _ => "Texts are sent as UTF-8. `Request.bodyBytes` has the body as it came.",
+        };
+        let text = format!("{}\n\n{more}", with_places(&e.text, &at));
         return own.explained(&format!("{} was refused", m.route), &text, &view_command(st, ns, &m.hash, &at)).into();
     }
     fail_500(st, ns, m, e, base)
@@ -1290,7 +1348,7 @@ fn evaluate(j: Job) -> EvalOut {
         let mut f: Fields = (**f).clone();
         f.insert("clientIp".into(), Value::text(&j.client_ip));
         if let Some(raw) = &j.raw {
-            f.insert(crate::codestore::RAW_BODY.into(), Value::Bytes(raw.clone()));
+            f.insert("body".into(), Value::Bytes(raw.clone()));
         }
         if let Some(b) = j.bytes.as_ref().filter(|b| !b.is_empty()) {
             f.insert(shadow_runtime::http::BODY_BYTES.into(), Value::Bytes(b.clone()));
@@ -1301,11 +1359,7 @@ fn evaluate(j: Job) -> EvalOut {
         && let Value::Obj(f) = &request
     {
         let mut f: Fields = (**f).clone();
-        let mut form = Fields::new();
-        for (k, v) in fields {
-            form.insert(k.as_str().into(), Value::text(v));
-        }
-        f.insert("form".into(), Value::obj(form));
+        shadow_runtime::http::keep_form(&mut f, fields.clone());
         f.insert("files".into(), Value::list(files.clone()));
         request = Value::obj(f);
     }
@@ -1322,6 +1376,9 @@ fn evaluate(j: Job) -> EvalOut {
     } else {
         let mut a: Vec<Value> = j.m.args.iter().map(Value::text).collect();
         if BODY_METHODS.contains(&j.method.as_str()) {
+            if j.raw.is_some() {
+                return EvalOut::Done(refused(400, &not_text("the body"), base));
+            }
             a.push(request.field("body").cloned().unwrap_or_default());
         }
         a
@@ -1732,16 +1789,19 @@ impl State {
         let env = || vec![h("x-shadow-env", self.env.clone())];
         let multipart = multipart::is_form(header(headers, "content-type").unwrap_or_default());
         let limit = self.body_limit(m, rec, multipart);
-        let too_large = || Box::new(refused(413, &format!("request body larger than {limit} bytes"), env()));
+        let unread = |why: Unread| {
+            let (status, message) = why.told(limit);
+            Box::new(refused(status, &message, env()))
+        };
         // A definition that can't be loaded fails when it is run.
         if !self.defs.fetch(&m.hash).await.is_ok_and(|d| reads_body(&d)) {
-            let raw = read_body(body, headers, limit).await.ok_or_else(too_large)?;
-            return self.hold_body(raw, headers, rec).ok_or_else(|| Box::new(refused(400, "malformed multipart form", env())));
+            let raw = read_body(body, headers, limit).await.map_err(unread)?;
+            return self.hold_body(raw, headers).map_err(|why| Box::new(refused(400, &why, env())));
         }
         let declared: f64 = header(headers, "content-length").and_then(|v| v.trim().parse().ok()).unwrap_or(0.0);
         if declared > limit as f64 {
             let _ = read_body(body, headers, limit).await;
-            return Err(too_large());
+            return Err(unread(Unread::TooLarge));
         }
         let Some(open) = open_one(self) else { return Err(Box::new(refused(503, "too many open streams", env()))) };
         let arriving = Arc::new(Arriving {
@@ -1766,8 +1826,8 @@ impl State {
         }
     }
 
-    /// A body that was read whole, as the request holds it; None if it is a form that can't be read.
-    fn hold_body(&self, raw: Vec<u8>, headers: &[(String, String)], rec: &EnvRecord) -> Option<Sent> {
+    /// A body that was read whole, as the request holds it, or why the form in it can't be read.
+    fn hold_body(&self, raw: Vec<u8>, headers: &[(String, String)]) -> Result<Sent, String> {
         let ctype = header(headers, "content-type").unwrap_or_default();
         if multipart::is_form(ctype) {
             let parts = parse_multipart(&raw, ctype)?;
@@ -1777,13 +1837,13 @@ impl State {
                 held.1.push(f.sha256.clone());
                 self.uploads.hold(&f.sha256, f.bytes);
             }
-            return Some(Sent { form: Some((parts.fields, infos)), _held: Some(held), ..Sent::default() });
+            return Ok(Sent { form: Some((parts.fields, infos)), _held: Some(held), ..Sent::default() });
         }
-        let text = String::from_utf8_lossy(&raw).to_string();
-        let binary = std::str::from_utf8(&raw).is_err();
         let bytes = Arc::new(raw);
-        // Text can't carry a binary body (a pack sent to a store): CodeStore.serve takes these bytes instead.
-        Some(Sent { text, raw: (binary && holds_code(rec)).then(|| bytes.clone()), bytes: Some(bytes), ..Sent::default() })
+        Ok(match std::str::from_utf8(&bytes) {
+            Ok(text) => Sent { text: text.into(), bytes: Some(bytes), ..Sent::default() },
+            Err(_) => Sent { raw: Some(bytes.clone()), bytes: Some(bytes), ..Sent::default() },
+        })
     }
 
     /// Answer with a file that is kept in parts, each read as the client takes the one before.
@@ -1796,7 +1856,7 @@ impl State {
         let (st, sha) = (self.clone(), sha.to_string());
         let failed = move |e: &str| st.log.warn(format!("sending file {} stopped: {e}", short_hash(&sha)));
         let body = crate::files::stream(self.store.clone(), self.env.clone(), parts, failed);
-        Outcome::Body { status, headers, body: BodyExt::boxed(StreamBody::new(body.map(|b| Ok::<_, Infallible>(Frame::data(b))))) }
+        Outcome::Body { status, headers, body: BodyExt::boxed(StreamBody::new(body.map(|b| b.map(Frame::data)))) }
     }
 }
 
@@ -1916,7 +1976,7 @@ async fn handle(st: Arc<State>, req: Request<Incoming>) -> Result<Response<Body>
         }
         if method == "POST" {
             const LONGEST: usize = 64 * 1024;
-            if let Some(report) = read_body(Some(req.into_body()), &headers, LONGEST).await.filter(|_| explain) {
+            if let Some(report) = read_body(Some(req.into_body()), &headers, LONGEST).await.ok().filter(|_| explain) {
                 crate::dev::reported(&st, dev, &headers, &report);
             }
             return Ok(response(204, &[], full(Bytes::new())));
@@ -2181,7 +2241,7 @@ fn serve_events(st: &Arc<State>, topics: Vec<String>, named: bool, headers: Vec<
         }
         drop(subs);
     });
-    let stream = futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|b| (Ok::<_, Infallible>(Frame::data(b.it)), rx)) });
+    let stream = futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|b| (Ok(Frame::data(b.it)), rx)) });
     let mut hs: Vec<(String, String)> = headers.into_iter().filter(|(k, _)| k != "content-type").collect();
     hs.push(h("content-type", "text/event-stream; charset=utf-8"));
     hs.push(h("cache-control", "no-cache"));
@@ -2204,6 +2264,7 @@ fn serve_body(
 ) -> Result<Response<Body>, Box<Own>> {
     let guard = open_one(st).ok_or_else(|| Box::new(Own::error(503, "too many open streams", vec![])))?;
     let (tx, rx) = Queue::<Bytes>::new();
+    let (ended, whole) = tokio::sync::oneshot::channel();
     let st2 = st.clone();
     let ns = rec.ns.clone().unwrap_or_default();
     let request = header(&headers, "x-request-id").map(String::from);
@@ -2230,7 +2291,7 @@ fn serve_body(
             })
             .await;
         match r {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => drop(ended.send(())),
             Ok(Err(e)) if e.code == shadow_runtime::eval::CLIENT_GONE => {}
             Ok(Err(e)) => {
                 let at = st2.defs.places(&ns, &e).await;
@@ -2239,7 +2300,14 @@ fn serve_body(
             Err(e) => st2.log.write(Line::failed(format!("{route} streamed body"), &error_id(), e).with("route", route)),
         }
     });
-    let stream = futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|b| (Ok::<_, Infallible>(Frame::data(b.it)), rx)) });
+    let stream = futures::stream::unfold(Some((rx, whole)), |left| async move {
+        let (mut rx, whole) = left?;
+        match rx.recv().await {
+            Some(b) => Some((Ok(Frame::data(b.it)), Some((rx, whole)))),
+            None if whole.await.is_ok() => None,
+            None => Some((Err(break_off().await), None)),
+        }
+    });
     Ok(response(status, &headers, BodyExt::boxed(StreamBody::new(stream))))
 }
 
@@ -2410,10 +2478,11 @@ async fn serve_socket(
                     if !binary { out.send(close_msg(1003, "this socket takes text messages")); break; }
                     match shadow_runtime::bytes::bytes_value(b) {
                         Ok(v) => Value::ctor("BinaryMessage", vec![v]),
-                        Err(_) => { out.send(close_msg(1009, "message too big")); break; }
+                        Err(_) => { out.send(line::too_large()); break; }
                     }
                 }
                 Heard::Has(_) => continue,
+                Heard::TooLarge => { out.send(line::too_large()); break; }
                 Heard::Closed | Heard::Lost => break,
             },
             _ = stopped(&mut stop) => { out.send(close_msg(1001, "server stopping")); break; }
@@ -2442,7 +2511,7 @@ impl LiveIo for ServerIo {
         self.out.borrow_mut().push(text);
     }
     fn fail(&self, wher: &str, e: &Error) -> String {
-        if let Some(message) = rules::for_client(e) {
+        if let Some((_, message)) = for_client(e) {
             return sentence(&message);
         }
         let ns = self.rec.ns.as_deref().unwrap_or_default();
@@ -2797,6 +2866,7 @@ pub async fn serve(cb: Codebase, mut envs: Environments, env: &str, mut opts: Se
                         continue;
                     }
                     let svc = hyper::service::service_fn(move |mut req: Request<Incoming>| {
+                        host_from_authority(&mut req);
                         req.extensions_mut().insert(Conn { tls: false, local, peer });
                         handle(st3.clone(), req)
                     });
@@ -2891,6 +2961,29 @@ mod route_tests {
         assert!(sig("ANY /x/:id", &["Text".into()]).unwrap().contains("ANY /x/:id answers any method, so its handler takes one Request"));
         assert!(sig("FALLBACK", &[]).unwrap().contains("takes one Request, or typed parameters such as Path<T>; this one takes nothing"));
         assert!(sig("ROUTER", &[]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod body_tests {
+    use super::{PART_WAIT, Unread, next_bytes};
+    use bytes::Bytes;
+    use http_body_util::StreamBody;
+    use hyper::body::Frame;
+    use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_stops_arriving_is_given_up_and_a_slow_one_is_not() {
+        let parts = futures::stream::unfold(0, |n| async move {
+            tokio::time::sleep(if n < 100 { PART_WAIT - Duration::from_secs(1) } else { PART_WAIT * 100 }).await;
+            Some((Ok::<_, std::io::Error>(Frame::data(Bytes::from("part"))), n + 1))
+        });
+        let mut body = StreamBody::new(Box::pin(parts));
+        for _ in 0..100 {
+            assert_eq!(next_bytes(&mut body).await, Ok(Some(Bytes::from("part"))));
+        }
+        assert_eq!(next_bytes(&mut body).await, Err(Unread::Stalled));
+        assert_eq!(Unread::Stalled.told(10), (408, "no more of the request's body came for 30 seconds".into()));
     }
 }
 

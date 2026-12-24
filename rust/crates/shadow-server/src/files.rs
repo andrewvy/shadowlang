@@ -7,6 +7,7 @@
 //! so a file is there whole or not at all. `shadow gc` removes parts that no list names.
 
 use crate::handler::{blob_key, now_ms, rand36, touch_file};
+use crate::server::{BrokeOff, break_off};
 use base64::Engine;
 use bytes::Bytes;
 use shadow_deploy::gc::{FileParts, file_list_key, file_part_key};
@@ -96,15 +97,15 @@ pub async fn read(store: &dyn ObjectStore, env: &str, sha: &str, most: i64) -> R
 }
 
 /// The parts of a file one after another, each read once the one before it is on its way. The
-/// stream ends early if a part can't be read, after `failed` heard why: the client was told the
-/// size, so it knows the file is not whole.
+/// stream breaks off if a part can't be read, after `failed` heard why.
 pub fn stream(
     store: Arc<dyn ObjectStore>,
     env: String,
     parts: FileParts,
     failed: impl Fn(&str) + Send + Sync + 'static,
-) -> impl futures::Stream<Item = Bytes> + Send + Sync + 'static {
-    let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(1);
+) -> impl futures::Stream<Item = Result<Bytes, BrokeOff>> + Send + Sync + 'static {
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let count = parts.count;
     tokio::spawn(async move {
         for n in 0..parts.count {
             // Room first, so a slow client has at most two parts waiting for it.
@@ -115,5 +116,13 @@ pub fn stream(
             }
         }
     });
-    futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|b| (b, rx)) })
+    futures::stream::unfold((rx, count), |(mut rx, left)| async move {
+        if left <= 0 {
+            return None;
+        }
+        Some(match rx.recv().await {
+            Some(b) => (Ok(b), (rx, left - 1)),
+            None => (Err(break_off().await), (rx, 0)),
+        })
+    })
 }

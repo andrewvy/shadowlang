@@ -104,10 +104,7 @@ fn spelled(a: &[Value], field: &str) -> usize {
 
 /// The length of a request's or response's body.
 fn body(a: &[Value], i: usize) -> usize {
-    match a.get(i) {
-        Some(v) => v.field("body").and_then(|b| b.as_str()).map_or(0, str::len),
-        None => 0,
-    }
+    a.get(i).map_or(0, |v| crate::http::body_held(v).len())
 }
 
 // ---------- what going through them takes ----------
@@ -217,6 +214,15 @@ fn made(v: &Value) -> usize {
     v.as_str().map_or(0, copied)
 }
 
+/// Bytes read as a text.
+fn as_text(v: &Value) -> usize {
+    match v {
+        Value::Bytes(b) if b.is_ascii() => b.len() / 4,
+        Value::Bytes(b) => b.len().saturating_mul(4),
+        _ => 0,
+    }
+}
+
 /// The text inside a `Some`.
 fn inside(v: &Value) -> usize {
     match v {
@@ -242,6 +248,11 @@ fn made_body(v: &Value) -> usize {
 /// One of a request's maps with an entry changed: the others are copied, though not their texts.
 fn map(a: &[Value], field: &str) -> usize {
     entries(a, 0, field).saturating_mul(32)
+}
+
+/// The query that a request keeps as it was written, taken apart.
+fn query_kept(a: &[Value]) -> usize {
+    a.first().and_then(|r| r.field("querySent")).and_then(|q| q.as_str()).map_or(0, |q| q.len().saturating_mul(8))
 }
 
 /// A request's cookies, which are one header, taken apart.
@@ -399,11 +410,7 @@ pub(crate) fn of(name: &str) -> Cost {
 
         // ---------- bytes ----------
         "Bytes.fromText" => before(|a| moved(text(a, 0).len())),
-        "Bytes.toText" => before(|a| match a.first() {
-            Some(Value::Bytes(b)) if b.is_ascii() => b.len() / 4,
-            Some(Value::Bytes(b)) => b.len().saturating_mul(4),
-            _ => 0,
-        }),
+        "Bytes.toText" => before(|a| a.first().map_or(0, as_text)),
         "Bytes.slice" => before(|a| moved(int(a, 2).saturating_sub(int(a, 1)).clamp(0, bytes(a, 0) as i64) as usize)),
         "Bytes.concat" => before(|a| moved(bytes(a, 0) + bytes(a, 1))),
         "Bytes.join" => before(|a| {
@@ -468,8 +475,8 @@ pub(crate) fn of(name: &str) -> Cost {
         "Request.withoutHeader" => before(|a| map(a, "headers").saturating_add(copied(text(a, 1)))),
         "Request.withParam" => before(|a| map(a, "params").saturating_add(copied(text(a, 1))).saturating_add(copied(text(a, 2)))),
         "Request.withQuery" => before(|a| {
-            let all = entries(a, 0, "queryAll").saturating_mul(64).saturating_add(moved(spelled(a, "queryAll")));
-            map(a, "query").saturating_add(all).saturating_add(copied(text(a, 1))).saturating_add(copied(text(a, 2)))
+            let named = copied(text(a, 1)).saturating_add(copied(text(a, 2))).saturating_mul(2);
+            map(a, "query").saturating_add(query_kept(a)).saturating_add(named)
         }),
         "Request.withFormField" => before(|a| {
             let field = (text(a, 1).len().saturating_add(text(a, 2).len())).saturating_mul(8);
@@ -483,11 +490,15 @@ pub(crate) fn of(name: &str) -> Cost {
         "Request.withCookie" | "Request.withoutCookie" => {
             before(|a| map(a, "headers").saturating_add(cookies(a)).saturating_add(copied(text(a, 1))).saturating_add(copied(text(a, 2))))
         }
-        "Request.bodyBytes" | "Response.bodyBytes" => before(|a| moved(body(a, 0))),
+        "Request.body" => before(|a| a.first().and_then(|r| r.field("body")).map_or(0, as_text)),
+        "Request.bodyBytes" | "Response.bodyBytes" => before(|a| match a.first().and_then(|r| r.field("body")) {
+            Some(Value::Bytes(_)) => 0,
+            _ => moved(body(a, 0)),
+        }),
         "Request.json" | "Request.decode" | "Response.decode" => before(|a| body(a, 0).saturating_mul(8)),
-        "Request.form" => before(|a| {
-            let form = entries(a, 0, "form").saturating_mul(64).saturating_add(moved(spelled(a, "form")));
-            form.saturating_add(body(a, 0).saturating_mul(8)).saturating_add(moved(text(a, 1).len()))
+        "Request.form" | "Request.formAll" => before(|a| {
+            let form = |kept: &str| entries(a, 0, kept).saturating_mul(64).saturating_add(moved(spelled(a, kept)));
+            form("form").saturating_add(form("formAll")).saturating_add(body(a, 0).saturating_mul(8)).saturating_add(moved(text(a, 1).len()))
         }),
         "Request.files" | "Request.file" | "Request.fileBytes" => {
             before(|a| entries(a, 0, "files").saturating_mul(256).saturating_add(moved(text(a, 1).len())))
@@ -496,10 +507,10 @@ pub(crate) fn of(name: &str) -> Cost {
         "Request.withBytes" => before(|a| map(a, "headers").saturating_add(header_value("", text(a, 1)))),
         "Request.bearer" => after(inside),
         "Request.headerNames" => after(made_texts),
-        "Request.queryAll" => {
-            before(|a| (entries(a, 0, "queryAll").saturating_mul(64)).saturating_add(moved(spelled(a, "queryAll"))).saturating_add(moved(text(a, 1).len())))
+        "Request.queryAll" => before(|a| query_kept(a).saturating_add(moved(text(a, 1).len()))),
+        "Request.decodeQuery" => {
+            before(|a| entries(a, 0, "query").saturating_mul(128).saturating_add(spelled(a, "query")).saturating_add(query_kept(a).saturating_mul(2)))
         }
-        "Request.decodeQuery" => before(|a| entries(a, 0, "query").saturating_mul(128).saturating_add(spelled(a, "query"))),
         "Response.ok"
         | "Response.created"
         | "HttpError.badRequest"
@@ -625,7 +636,7 @@ mod tests {
         Json.int Json.bool Json.isNull
         Html.text Html.page Html.map Html.static
         Sub.topic Sub.every Sub.task
-        Request.method Request.path Request.body Request.clientIp Request.id Request.withTimeout Request.withAuth
+        Request.method Request.path Request.clientIp Request.id Request.withTimeout Request.withAuth
         Response.status Response.body Response.isOk Response.events Response.namedEvents
         Response.socket Response.binarySocket Response.socketWith Response.binarySocketWith
         Auth.bearer Field.path Field.values Table.ref

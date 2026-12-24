@@ -65,6 +65,8 @@ const Page_hear = (id, topic) => jobs.get(id).addEventListener(topic, e => send(
 // 4000 says that this page comes back. After any other goodbye the server forgets the view.
 const Page_dial = u => { const id = ++latest, s = new WebSocket(u); jobs.set(id, Object.assign(() => s.close(4000), { s })); s.onopen = () => send('opened', { id }); s.onmessage = e => send('told', { id, detail: plain(e.data) }); s.onclose = () => { jobs.delete(id); send('closed', { id }); }; return id; };
 const Page_tell = (id, t) => { const s = jobs.get(id)?.s; if (s?.readyState === 1) s.send(t); };
+// A message has 16 MiB at most (server.rs), and each of these takes up to three bytes.
+const Page_fits = t => t.length <= 5e6;
 
 // ---------- the page ----------
 // A property that `Page` may read or change. The name of any other is an error.

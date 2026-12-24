@@ -2,22 +2,27 @@
 //! they are cut, and it gives back the form's fields and files in order. It holds no more than one
 //! field, or the few bytes of a file that may be the start of the next boundary.
 
+use crate::http::not_text;
+use crate::value::utf16_slice;
 use memchr::memmem;
 
 /// The longest boundary accepted. RFC 2046 allows 70 characters; each search of the body costs
 /// its length times the boundary's, so the header that names it cannot be any length.
 pub const MAX_BOUNDARY: usize = 200;
-/// The largest text field a form may have.
-pub const MAX_FIELD: usize = 64 * 1024;
+/// The most text that the fields of a form have together when it is read as it arrives. That is as much as a form that is
+/// read whole takes by default, and the files don't count here.
+pub const MAX_TEXT: usize = 10 * 1024 * 1024;
 /// The most fields and files a form may have.
-pub const MAX_PARTS: usize = 100;
+pub const MAX_PARTS: usize = 1000;
 /// The longest headers of one field or file.
 const MAX_HEAD: usize = 16 * 1024;
 const NO_TYPE: &str = "application/octet-stream";
+/// How much of a field's name an error shows.
+const MAX_NAME_SHOWN: usize = 80;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
-    /// A text field, whole; None if it is larger than [MAX_FIELD].
+    /// A text field, whole; None if the form has more text than it may.
     Field {
         name: String,
         value: Option<String>,
@@ -59,6 +64,8 @@ pub struct Form {
     buf: Vec<u8>,
     state: State,
     parts: usize,
+    /// How many more bytes of text its fields may have.
+    room: usize,
 }
 
 /// Whether a request with this content type holds a form this module reads.
@@ -91,16 +98,22 @@ fn param(header: &str, name: &str) -> Option<String> {
 }
 
 impl Form {
-    /// A reader for a body of this content type; None if it names no boundary that can be used.
-    pub fn new(content_type: &str) -> Option<Form> {
-        let b = param(content_type, "boundary").map(|b| b.trim().to_string()).filter(|b| !b.is_empty() && b.len() <= MAX_BOUNDARY)?;
+    /// A reader for a body of this content type, with up to `most` bytes of text in its fields. Err if it names no boundary
+    /// that can be used.
+    pub fn new(content_type: &str, most: usize) -> Result<Form, String> {
+        let b = param(content_type, "boundary").map(|b| b.trim().to_string()).filter(|b| !b.is_empty() && b.len() <= MAX_BOUNDARY);
+        let b = b.ok_or("the form's content type names no boundary")?;
         // The first boundary has no line end before it, so the reader starts as if one had come.
-        Some(Form { delim: format!("\r\n--{b}").into_bytes(), buf: b"\r\n".to_vec(), state: State::Until(Inside::Nothing), parts: 0 })
+        Ok(Form { delim: format!("\r\n--{b}").into_bytes(), buf: b"\r\n".to_vec(), state: State::Until(Inside::Nothing), parts: 0, room: most })
     }
 
-    /// Whether the form is complete.
-    pub fn done(&self) -> bool {
+    fn done(&self) -> bool {
         matches!(self.state, State::Done)
+    }
+
+    /// There is no more of the body. Err if the form isn't complete.
+    pub fn end(&self) -> Result<(), String> {
+        if self.done() { Ok(()) } else { Err("the form ends before its last boundary".into()) }
     }
 
     /// Read the next bytes of the body, adding what they complete to `out`. Err says what is
@@ -133,7 +146,7 @@ impl Form {
                 match inside {
                     Inside::Nothing => {}
                     Inside::Field { value, .. } => {
-                        let room = (MAX_FIELD + 1).saturating_sub(value.len());
+                        let room = self.room.saturating_add(1).saturating_sub(value.len());
                         value.extend_from_slice(&b[..sure.min(room)]);
                     }
                     Inside::File if sure > 0 => out.push(Event::File(b[..sure].to_vec())),
@@ -144,7 +157,13 @@ impl Form {
                 }
                 match std::mem::replace(&mut self.state, State::After) {
                     State::Until(Inside::Field { name, value }) => {
-                        out.push(Event::Field { name, value: (value.len() <= MAX_FIELD).then(|| String::from_utf8_lossy(&value).into_owned()) });
+                        let left = self.room.checked_sub(value.len());
+                        self.room = left.unwrap_or_default();
+                        let value = match left {
+                            Some(_) => Some(String::from_utf8(value).map_err(|_| not_text(&format!("form: {}", utf16_slice(&name, 0, MAX_NAME_SHOWN))))?),
+                            None => None,
+                        };
+                        out.push(Event::Field { name, value });
                     }
                     State::Until(Inside::File) => out.push(Event::FileEnd),
                     _ => {}
@@ -184,7 +203,7 @@ impl Form {
                 let disposition = line("content-disposition").filter(|d| d.get(..9).is_some_and(|t| t.eq_ignore_ascii_case("form-data"))).unwrap_or_default();
                 let inside = match (param(&disposition, "name"), param(&disposition, "filename")) {
                     (Some(field), Some(filename)) => {
-                        let filename = crate::value::utf16_slice(&filename.replace(['\\', '/'], "_"), 0, 255);
+                        let filename = utf16_slice(&filename.replace(['\\', '/'], "_"), 0, 255);
                         let content_type = line("content-type").filter(|t| !t.is_empty() && !t.contains(['\r', '\n'])).unwrap_or_else(|| NO_TYPE.into());
                         out.push(Event::FileStart { field, filename, content_type });
                         Inside::File
@@ -202,12 +221,12 @@ impl Form {
 /// The body of a form with these fields and files (field, file name, content type, contents),
 /// and its content type.
 pub fn write<'a>(
-    fields: impl IntoIterator<Item = (&'a str, &'a str)>,
+    fields: impl IntoIterator<Item = (&'a str, &'a [u8])>,
     files: impl IntoIterator<Item = (&'a str, &'a str, &'a str, &'a [u8])>,
 ) -> (String, Vec<u8>) {
     let (fields, files): (Vec<_>, Vec<_>) = (fields.into_iter().collect(), files.into_iter().collect());
     // A boundary that is in none of the contents.
-    let taken = |b: &str| fields.iter().any(|f| f.1.contains(b)) || files.iter().any(|f| memmem::find(f.3, b.as_bytes()).is_some());
+    let taken = |b: &str| fields.iter().map(|f| f.1).chain(files.iter().map(|f| f.3)).any(|held| memmem::find(held, b.as_bytes()).is_some());
     let mut boundary = "shadow-form".to_string();
     while taken(&boundary) {
         boundary.push_str(&boundary.len().to_string());
@@ -215,7 +234,9 @@ pub fn write<'a>(
     let clean = |t: &str| t.replace('"', "%22").replace('\r', "%0D").replace('\n', "%0A");
     let mut out = Vec::new();
     for (name, value) in fields {
-        out.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n{value}\r\n", clean(name)).as_bytes());
+        out.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n", clean(name)).as_bytes());
+        out.extend_from_slice(value);
+        out.extend_from_slice(b"\r\n");
     }
     for (field, filename, content_type, bytes) in files {
         let head = format!(
@@ -238,14 +259,12 @@ mod tests {
 
     /// What a form gives, fed in parts of `size` bytes, a file's bytes joined.
     fn read(content_type: &str, body: &[u8], size: usize) -> Result<Vec<Event>, String> {
-        let mut form = Form::new(content_type).ok_or("no boundary")?;
+        let mut form = Form::new(content_type, 10)?;
         let mut got = vec![];
         for part in body.chunks(size) {
             form.feed(part, &mut got)?;
         }
-        if !form.done() {
-            return Err("not done".into());
-        }
+        form.end()?;
         let mut out: Vec<Event> = vec![];
         for e in got {
             match (out.last_mut(), e) {
@@ -260,7 +279,7 @@ mod tests {
     fn a_form_reads_the_same_however_it_is_cut() {
         // Contents that look like the start of a boundary, and a file with nothing in it.
         let tricky = b"a\r\n--shadow-for\r\n\r\n--\r\n".to_vec();
-        let (ct, body) = write([("title", "h\r\n\u{e9}")], [("doc", "a/b;\"c.txt", "text/plain", &tricky[..]), ("none", "e", "x/y", &b""[..])]);
+        let (ct, body) = write([("title", "h\r\n\u{e9}".as_bytes())], [("doc", "a/b;\"c.txt", "text/plain", &tricky[..]), ("none", "e", "x/y", &b""[..])]);
         let file = |field: &str, filename: &str, content_type: &str| Event::FileStart {
             field: field.into(),
             filename: filename.into(),
@@ -284,13 +303,39 @@ mod tests {
         let ct = "multipart/form-data; boundary=\"b\"";
         let body = b"pre\r\n--b\r\nContent-Disposition: form-data; name=x\r\n\r\n1\r\n--b--\r\nafter";
         assert_eq!(read(ct, body, 5).unwrap(), vec![Event::Field { name: "x".into(), value: Some("1".into()) }]);
-        assert_eq!(read(ct, &body[..body.len() - 9], 5), Err("not done".into()));
+        assert_eq!(read(ct, &body[..body.len() - 9], 5), Err("the form ends before its last boundary".into()));
         assert!(read(ct, b"--b?", 1).is_err() && read(ct, &[b"--b\r\n".as_slice(), &[b'x'; MAX_HEAD + 8]].concat(), 999).is_err());
-        assert!(Form::new("multipart/form-data").is_none() && Form::new(&format!("multipart/form-data; boundary={}", "b".repeat(MAX_BOUNDARY + 1))).is_none());
-        let part = b"--b\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\n1\r\n";
+        let long = format!("multipart/form-data; boundary={}", "b".repeat(MAX_BOUNDARY + 1));
+        assert!(Form::new("multipart/form-data", 10).is_err() && Form::new(&long, 10).is_err());
+        let part = b"--b\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\n\r\n";
         assert!(read(ct, &[part.repeat(MAX_PARTS).as_slice(), b"--b--"].concat(), 999).is_ok());
         assert!(read(ct, &[part.repeat(MAX_PARTS + 1).as_slice(), b"--b--"].concat(), 999).is_err());
-        let big = [b"--b\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\n".as_slice(), &[b'x'; MAX_FIELD + 1], b"\r\n--b--"].concat();
-        assert_eq!(read(ct, &big, 999).unwrap(), vec![Event::Field { name: "x".into(), value: None }]);
+    }
+
+    #[test]
+    fn a_field_that_is_no_text_is_named_and_a_file_may_hold_anything() {
+        let bytes = &b"caf\xe9"[..];
+        let name = "n".repeat(200);
+        for size in [1, 7, 999] {
+            let read = |(ct, body): (String, Vec<u8>)| read(&ct, &body, size);
+            assert_eq!(read(write([("a", &b"b"[..]), ("title", bytes)], [])), Err("form: title is not UTF-8 text".into()));
+            assert_eq!(read(write([(&name[..], bytes)], [])), Err(format!("form: {} is not UTF-8 text", &name[..80])));
+            assert_eq!(read(write([], [("doc", "a", "b/c", bytes)])).unwrap()[1], Event::File(bytes.into()));
+        }
+    }
+
+    #[test]
+    fn the_fields_of_a_form_have_so_much_text_together() {
+        let text = |t: &str| Event::Field { name: "x".into(), value: Some(t.into()) };
+        let none = || Event::Field { name: "x".into(), value: None };
+        let field = |t: &str| format!("--b\r\nContent-Disposition: form-data; name=x\r\n\r\n{t}\r\n");
+        let fields = |ts: &[&str]| format!("{}--b--", ts.iter().map(|t| field(t)).collect::<String>());
+        for size in [1, 7, 999] {
+            let got = |ts: &[&str]| read("multipart/form-data; boundary=b", fields(ts).as_bytes(), size).unwrap();
+            assert_eq!(got(&["1234567890"]), [text("1234567890")]);
+            assert_eq!(got(&["12345678901"]), [none()]);
+            assert_eq!(got(&["123456", "7890", ""]), [text("123456"), text("7890"), text("")]);
+            assert_eq!(got(&["123456", "78901", "", "2"]), [text("123456"), none(), text(""), none()]);
+        }
     }
 }

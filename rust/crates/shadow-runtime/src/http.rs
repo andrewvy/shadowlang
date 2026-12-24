@@ -3,20 +3,21 @@
 //! A Request is `{$:"req", method, path, params, query, headers, body, form?, files?}`
 //! and a Response `{$:"resp", status, headers: [[name, value]], body, file?, stream?}`.
 
-use crate::eval::{R, encodable, fail};
+use crate::eval::{Error, R, encodable, fail};
 use crate::html::{is_page_policy, page_headers};
 use crate::receive::{STREAMED, whole_body};
 use crate::value::*;
-use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
+use percent_encoding::{AsciiSet, CONTROLS, percent_decode, percent_decode_str, percent_encode, utf8_percent_encode};
+use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use sha2::{Digest, Sha256};
 use shadow_core::ast::Type;
 use shadow_core::text::counted;
 use shadow_lang::core::{in_options, is_builtin_typedef};
 use shadow_lang::lexer::EARLY_LINKS;
+use std::cell::Cell;
 use std::collections::HashSet;
-
-/// Request bodies larger than this are refused with 413 before any code runs.
-pub const MAX_BODY: usize = 1024 * 1024;
+use std::fmt;
+use std::sync::Arc;
 
 const RESERVED_HEADERS: &[&str] = &[
     "content-length",
@@ -262,6 +263,28 @@ pub fn error_to_response(e: &Value) -> R<Value> {
     response(&Value::Int(s), &error_body(code, message), "application/json")
 }
 
+/// The error code of a run that read as text what a client sent and what is none.
+const NOT_TEXT: &str = "not_text";
+
+/// What to say of something a client sent that has to be text and is none.
+pub fn not_text(what: &str) -> String {
+    format!("{what} is not UTF-8 text")
+}
+
+/// What to tell whoever sent what ended a run, and with which status. None for any error that
+/// isn't about what was sent.
+pub fn for_client(e: &Error) -> Option<(i64, String)> {
+    if e.code == NOT_TEXT {
+        return Some((400, e.text.clone()));
+    }
+    crate::rules::for_client(e).map(|why| (409, why))
+}
+
+/// A value that a client sent, for a program that reads it as text.
+fn as_text(sent: Value, what: impl FnOnce() -> String) -> R<Value> {
+    if matches!(sent, Value::Bytes(_)) { fail(NOT_TEXT, not_text(&what())) } else { Ok(sent) }
+}
+
 /// `Request.bearer(req)`: the token of `Authorization: Bearer <token>` (the scheme in any case).
 fn bearer(r: &Value) -> Option<String> {
     let h = lookup(r, "headers", "authorization")?;
@@ -271,45 +294,157 @@ fn bearer(r: &Value) -> Option<String> {
     (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then(|| token.to_string())
 }
 
-/// A request's JSON body for `Request.decode`, or the 400 that says why there is none.
-pub(crate) fn body_json(r: &Value) -> Result<serde_json::Value, Value> {
-    let body = r.field("body").and_then(|b| b.as_str()).unwrap_or_default();
-    if js_trim(body).is_empty() {
-        return Err(http_error(400, "the request has no body: send a JSON object"));
+/// What a client sent, as the bytes that it is.
+pub(crate) fn as_sent(v: &Value) -> &[u8] {
+    match v {
+        Value::Bytes(b) => b,
+        v => v.as_str().unwrap_or_default().as_bytes(),
     }
-    parse_json(body).ok_or_else(|| http_error(400, "the body is not valid JSON"))
 }
 
-/// A request's query parameters as a JSON object of texts, for `Request.decodeQuery`.
+/// What a request holds as its body.
+pub(crate) fn body_held(r: &Value) -> &[u8] {
+    r.field("body").map_or(&[], as_sent)
+}
+
+/// A request's body as text, if it is text.
+fn body_text(r: &Value) -> Option<&str> {
+    match r.field("body") {
+        Some(Value::Bytes(b)) => std::str::from_utf8(b).ok(),
+        body => Some(body.and_then(|b| b.as_str()).unwrap_or_default()),
+    }
+}
+
+/// A request's JSON body for `Request.decode`, or the 400 that says why there is none.
+pub(crate) fn body_json(r: &Value) -> R<Result<serde_json::Value, Value>> {
+    let Some(body) = body_text(r) else { return Ok(Err(http_error(400, &not_text("the body")))) };
+    if js_trim(body).is_empty() {
+        return Ok(Err(http_error(400, "the request has no body: send a JSON object")));
+    }
+    Ok(parse_json(body)?.ok_or_else(|| http_error(400, "the body is not valid JSON")))
+}
+
+/// A response's JSON body for `Response.decode`, or the 502 that says why there is none.
+pub(crate) fn answer_json(r: &Value) -> R<Result<serde_json::Value, Value>> {
+    if matches!(r.field(BODY_BYTES), Some(Value::Bytes(b)) if std::str::from_utf8(b).is_err()) {
+        return Ok(Err(http_error(502, &not_text("the answer"))));
+    }
+    let body = r.field("body").and_then(|b| b.as_str()).unwrap_or_default();
+    Ok(parse_json(body)?.ok_or_else(|| http_error(502, "the answer is not JSON")))
+}
+
+/// A request's query as a typed one reads it (`by_name`).
 pub(crate) fn query_json(r: &Value) -> serde_json::Value {
+    serde_json::Value::Object(by_name(query_pairs(r)))
+}
+
+/// Every name and value of a request's query, in order.
+fn query_pairs(r: &Value) -> Vec<(String, Value)> {
+    query_kept(r).map_or_else(|| sent_in(r, "query"), |query| form_pairs(query.as_bytes()))
+}
+
+fn query_kept(r: &Value) -> Option<&str> {
+    r.field(QUERY_SENT)?.as_str()
+}
+
+/// A request's query as it goes to another server: as it was written, or else as [`write_query`]
+/// writes it.
+pub fn query_sent(r: &Value) -> String {
+    query_kept(r).map_or_else(|| write_query(&sent_in(r, "query")), String::from)
+}
+
+/// The query with these names and texts. A space is `%20`, which every server reads as one: to
+/// some a `+` is a plus.
+fn write_query(pairs: &[(String, Value)]) -> String {
+    let pairs = pairs.iter().map(|(k, v)| (k, v.as_str().unwrap_or_default()));
+    url::form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs).finish().replace('+', "%20")
+}
+
+/// `query` with this value alone under its name, in the place of the first that it had.
+fn query_with(query: &str, name: String, value: String) -> String {
+    let named = |part: &str| form_pairs(part.as_bytes()).iter().any(|(k, _)| *k == name);
+    let (at, others): (Vec<_>, Vec<_>) = query.split('&').filter(|part| !part.is_empty()).enumerate().partition(|(_, part)| named(part));
+    let at = at.first().map_or(others.len(), |(i, _)| *i);
+    let mut parts: Vec<String> = others.into_iter().map(|(_, part)| part.to_string()).collect();
+    parts.insert(at, write_query(&[(name, Value::text(value))]));
+    parts.join("&")
+}
+
+/// The fields of a query, a path or a form as a typed one reads them: under each name the text
+/// that was sent, null for one that is no text, or a list of these if there were several.
+pub(crate) fn by_name(sent: Vec<(String, Value)>) -> serde_json::Map<String, serde_json::Value> {
+    use serde_json::{Value as J, map::Entry};
     let mut m = serde_json::Map::new();
-    if let Some(Value::Obj(f)) = r.field("query") {
-        for (k, v) in f.iter() {
-            m.insert(k.to_string(), serde_json::Value::String(v.as_str().unwrap_or_default().to_string()));
+    for (k, v) in sent {
+        let v = v.as_str().map_or(J::Null, J::from);
+        match m.entry(k) {
+            Entry::Vacant(e) => drop(e.insert(v)),
+            Entry::Occupied(mut e) => match e.get_mut() {
+                J::Array(all) => all.push(v),
+                one => *one = J::Array(vec![one.take(), v]),
+            },
         }
     }
-    serde_json::Value::Object(m)
+    m
+}
+
+fn map_of(pairs: impl IntoIterator<Item = (String, Value)>) -> Value {
+    Value::obj(pairs.into_iter().collect())
 }
 
 fn text_map(pairs: impl IntoIterator<Item = (String, String)>) -> Value {
-    let mut f = Fields::new();
-    for (k, v) in pairs {
-        f.insert(k.into(), Value::text(v));
-    }
-    Value::obj(f)
+    map_of(pairs.into_iter().map(|(k, v)| (k, Value::text(v))))
 }
 
-/// `new URLSearchParams(s)`: the first value of each name wins.
-fn search_params(s: &str) -> Vec<(String, String)> {
-    let s = s.strip_prefix('?').unwrap_or(s);
-    first_of_each(url::form_urlencoded::parse(s.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())))
+/// The fields of a query or an urlencoded form, in order. A value is a text, or its bytes if they
+/// are none.
+fn form_pairs(sent: &[u8]) -> Vec<(String, Value)> {
+    let read = |half: Option<&[u8]>| -> Vec<u8> {
+        let spaced: Vec<u8> = half.unwrap_or_default().iter().map(|b| if *b == b'+' { b' ' } else { *b }).collect();
+        percent_decode(&spaced).collect()
+    };
+    let fields = sent.split(|b| *b == b'&').filter(|field| !field.is_empty());
+    fields
+        .map(|field| {
+            let mut halves = field.splitn(2, |b| *b == b'=');
+            let (name, value) = (read(halves.next()), read(halves.next()));
+            let value = String::from_utf8(value).map_or_else(|e| Value::Bytes(Arc::new(e.into_bytes())), Value::text);
+            (String::from_utf8_lossy(&name).into_owned(), value)
+        })
+        .collect()
 }
 
 /// The pairs whose name has not come before, in order. A caller sends any number of names, so
 /// this looks each one up in a set rather than in what it has kept.
-fn first_of_each(pairs: impl Iterator<Item = (String, String)>) -> Vec<(String, String)> {
+fn first_of_each<T>(pairs: impl Iterator<Item = (String, T)>) -> Vec<(String, T)> {
     let mut seen = HashSet::new();
     pairs.filter(|(k, _)| seen.insert(k.clone())).collect()
+}
+
+/// Whether a name comes more than once.
+fn repeats(pairs: &[(String, String)]) -> bool {
+    let mut seen = HashSet::new();
+    pairs.iter().any(|(k, _)| !seen.insert(k.as_str()))
+}
+
+/// Every pair of a multipart form whose request keeps them.
+fn form_kept(r: &Value) -> Option<Vec<(String, Value)>> {
+    let pairs = r.field(FORM_ALL)?.as_list()?.iter().filter_map(|kv| kv.as_list());
+    Some(pairs.map(|kv| (kv.first().and_then(|k| k.as_str()).unwrap_or_default().to_string(), kv.get(1).cloned().unwrap_or_default())).collect())
+}
+
+/// The texts that these fields of a query or a form (`place`) have under a name, in order.
+fn values_of(pairs: Vec<(String, Value)>, place: &str, name: &str) -> R<Value> {
+    let texts: R<Vec<Value>> = pairs.into_iter().filter(|(k, _)| k == name).map(|(_, v)| as_text(v, || format!("{place}: {name}"))).collect();
+    texts.map(Value::list)
+}
+
+/// Puts the fields of a multipart form, in the order that they were sent, in its request.
+pub fn keep_form(request: &mut Fields, sent: Vec<(String, String)>) {
+    if repeats(&sent) {
+        request.insert(FORM_ALL.into(), Value::list(sent.iter().map(|(k, v)| pair(k, v)).collect()));
+    }
+    request.insert("form".into(), text_map(first_of_each(sent.into_iter())));
 }
 
 /// The path and the query of what a client asks for, as browsers read an address: `.` and `..` are
@@ -327,26 +462,28 @@ pub fn path_and_query(asked: &str) -> (String, Option<String>) {
 pub fn make_request(method: &str, asked: &str, body: &str, headers: Vec<(String, String)>, params: Vec<(String, String)>) -> Value {
     let (path, query) = path_and_query(asked);
     let query = query.unwrap_or_default();
-    let all: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
-    let mut seen = HashSet::new();
-    let repeated = all.iter().any(|(k, _)| !seen.insert(k.as_str()));
+    let first = first_of_each(form_pairs(query.as_bytes()).into_iter());
     let mut f = Fields::new();
     f.insert("$".into(), Value::text("req"));
     f.insert("method".into(), Value::text(method.to_uppercase()));
     f.insert("path".into(), Value::text(path));
     f.insert("params".into(), text_map(params));
-    f.insert("query".into(), text_map(search_params(&query)));
+    if write_query(&first) != query {
+        f.insert(QUERY_SENT.into(), Value::text(query));
+    }
+    f.insert("query".into(), map_of(first));
     f.insert("headers".into(), text_map(headers));
     f.insert("body".into(), Value::text(body));
-    // Every value of a name that appears more than once, for Request.queryAll.
-    if repeated {
-        f.insert(QUERY_ALL.into(), Value::list(all.iter().map(|(k, v)| pair(k, v)).collect()));
-    }
     Value::obj(f)
 }
 
-/// A request's field holding every query pair, kept only when a name appears more than once.
-const QUERY_ALL: &str = "queryAll";
+/// A request's field holding its query as it was written, where its `query` alone would give
+/// another one: a name comes more than once, or has no `=` (`?wsdl`), or something is no text, or
+/// written in another way than [`write_query`] does.
+const QUERY_SENT: &str = "querySent";
+/// A request's field holding every pair of its multipart form, kept only when a name appears more
+/// than once.
+pub(crate) const FORM_ALL: &str = "formAll";
 
 /// A request's or response's field holding a body that is bytes, not text.
 pub const BODY_BYTES: &str = "bytes";
@@ -471,11 +608,95 @@ fn json_text(j: &Value) -> String {
     if let Value::Json(j) = j { stringify(j) } else { String::new() }
 }
 
-pub fn parse_json(text: &str) -> Option<serde_json::Value> {
-    if utf16_len(text) > MAX_BODY {
-        return None;
+/// `text` as JSON, if it is JSON. A value can take 36 times the memory of its text (`[0,0,0]`) and
+/// more, so this stops as soon as the run holds more than it may, not only at its next step.
+pub fn parse_json(text: &str) -> R<Option<serde_json::Value>> {
+    let over = Cell::new(false);
+    let mut from = serde_json::Deserializer::from_str(text);
+    let read = ReadJson { over: &over }.deserialize(&mut from).and_then(|j| from.end().map(|()| j));
+    if over.get() {
+        return fail("limit", "reading the JSON took more memory than the run may hold");
     }
-    serde_json::from_str::<serde_json::Value>(text).ok().map(js_key_order)
+    Ok(read.ok())
+}
+
+/// Reads JSON as `serde_json::Value` does, with the names of an object in `JSON.parse`'s order.
+#[derive(Clone, Copy)]
+struct ReadJson<'a> {
+    /// Set once the run holds more than it may.
+    over: &'a Cell<bool>,
+}
+
+impl ReadJson<'_> {
+    fn check_memory<E: serde::de::Error>(self) -> Result<(), E> {
+        if crate::memory::over() {
+            self.over.set(true);
+            return Err(E::custom("too much memory"));
+        }
+        Ok(())
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for ReadJson<'_> {
+    type Value = serde_json::Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, from: D) -> Result<Self::Value, D::Error> {
+        from.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ReadJson<'_> {
+    type Value = serde_json::Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("JSON")
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+
+    fn visit_bool<E>(self, b: bool) -> Result<Self::Value, E> {
+        Ok(b.into())
+    }
+
+    fn visit_i64<E>(self, n: i64) -> Result<Self::Value, E> {
+        Ok(n.into())
+    }
+
+    fn visit_u64<E>(self, n: u64) -> Result<Self::Value, E> {
+        Ok(n.into())
+    }
+
+    fn visit_f64<E>(self, n: f64) -> Result<Self::Value, E> {
+        Ok(n.into())
+    }
+
+    fn visit_str<E>(self, s: &str) -> Result<Self::Value, E> {
+        Ok(s.into())
+    }
+
+    fn visit_string<E>(self, s: String) -> Result<Self::Value, E> {
+        Ok(s.into())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Self::Value, A::Error> {
+        let mut list = Vec::new();
+        while let Some(j) = items.next_element_seed(self)? {
+            list.push(j);
+            self.check_memory()?;
+        }
+        Ok(list.into())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Self::Value, A::Error> {
+        let mut object = serde_json::Map::new();
+        while let Some(name) = fields.next_key::<String>()? {
+            object.insert(name, fields.next_value_seed(self)?);
+            self.check_memory()?;
+        }
+        Ok(in_js_order(object).into())
+    }
 }
 
 /// Cookies sent with a request, by name (the first of a name wins).
@@ -642,6 +863,11 @@ fn without_in(r: &Value, m: &str, k: &str) -> Value {
     with(r, m, Value::obj(inner))
 }
 
+/// The names and values of one of a request's maps.
+pub(crate) fn sent_in(r: &Value, m: &str) -> Vec<(String, Value)> {
+    if let Some(Value::Obj(f)) = r.field(m) { f.iter().map(|(k, v)| (k.to_string(), v.clone())).collect() } else { vec![] }
+}
+
 pub(crate) fn lookup(r: &Value, m: &str, k: &str) -> Option<Value> {
     match r.field(m) {
         Some(Value::Obj(f)) => f.get(k).cloned(),
@@ -649,15 +875,16 @@ pub(crate) fn lookup(r: &Value, m: &str, k: &str) -> Option<Value> {
     }
 }
 
-/// Form fields: from a multipart body (set by the server), or parsed from a urlencoded body. None
-/// if the request has a body that isn't sent as a form. Without a body it is a form with no fields.
-pub(crate) fn sent_form(r: &Value) -> Option<Vec<(String, String)>> {
-    if let Some(Value::Obj(f)) = r.field("form") {
-        return Some(f.iter().map(|(k, v)| (k.to_string(), v.as_str().unwrap_or_default().to_string())).collect());
+/// Every field of a form, in order: from a multipart body (set by the server), or parsed from a
+/// urlencoded body. None if the request has a body that isn't sent as a form. Without a body it is
+/// a form with no fields.
+pub(crate) fn sent_form(r: &Value) -> Option<Vec<(String, Value)>> {
+    if let Some(Value::Obj(_)) = r.field("form") {
+        return Some(form_kept(r).unwrap_or_else(|| sent_in(r, "form")));
     }
     let ct = lookup(r, "headers", "content-type").and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
     if ct.to_lowercase().starts_with(FORM_TYPE) {
-        return Some(search_params(r.field("body").and_then(|b| b.as_str()).unwrap_or_default()));
+        return Some(form_pairs(body_held(r)));
     }
     let has_body = match r.field(BODY_BYTES) {
         Some(Value::Bytes(b)) => !b.is_empty(),
@@ -666,7 +893,7 @@ pub(crate) fn sent_form(r: &Value) -> Option<Vec<(String, String)>> {
     (!has_body).then(Vec::new)
 }
 
-pub(crate) fn form_of(r: &Value) -> Vec<(String, String)> {
+pub(crate) fn form_of(r: &Value) -> Vec<(String, Value)> {
     sent_form(r).unwrap_or_default()
 }
 
@@ -789,14 +1016,14 @@ fn parse_origin(t: &str) -> Value {
         return Value::ctor("Err", vec![Value::text("the URL has no host")]);
     }
     let url = u.origin().ascii_serialization();
-    Value::ctor("Ok", vec![Value::Origin(std::sync::Arc::new(OriginVal { h: String::new(), url, public: true }))])
+    Value::ctor("Ok", vec![Value::Origin(Arc::new(OriginVal { h: String::new(), url, public: true }))])
 }
 
 /// The body as bytes: the bytes it was given, or its text.
 pub(crate) fn body_bytes(r: &Value) -> Value {
     match r.field(BODY_BYTES) {
         Some(b @ Value::Bytes(_)) => b.clone(),
-        _ => Value::Bytes(std::sync::Arc::new(r.field("body").and_then(|b| b.as_str()).unwrap_or_default().as_bytes().to_vec())),
+        _ => Value::Bytes(Arc::new(body_held(r).to_vec())),
     }
 }
 
@@ -825,11 +1052,12 @@ const FORM_TYPE: &str = "application/x-www-form-urlencoded";
 pub const MAX_TIMEOUT_MS: i64 = 600_000;
 
 /// What reads or adds to a request's whole body: not of a request whose body is still to come.
-const NEEDS_BODY: [&str; 9] = [
+const NEEDS_BODY: [&str; 10] = [
     "Request.body",
     "Request.bodyBytes",
     "Request.json",
     "Request.form",
+    "Request.formAll",
     "Request.files",
     "Request.file",
     "Request.fileBytes",
@@ -893,30 +1121,22 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
         "Request.withBody" => Ok(without(&without(&with(&r, "body", Value::text(txt(1))), BODY_BYTES), STREAMED)),
         "Request.withFormField" => {
             let ct = lookup(&r, "headers", "content-type").and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
-            let prev =
-                if ct.to_lowercase().starts_with(FORM_TYPE) { r.field("body").and_then(|b| b.as_str()).unwrap_or_default().to_string() } else { String::new() };
+            let prev = if ct.to_lowercase().starts_with(FORM_TYPE) { percent_encode(body_held(&r), CONTROLS).to_string() } else { String::new() };
             let mut body = url::form_urlencoded::Serializer::new(prev);
             body.append_pair(&txt(1), &txt(2));
             request_with_body(&r, FORM_TYPE, &body.finish())
         }
         "Request.withQuery" => {
-            let n = txt(1);
-            let r = match r.field(QUERY_ALL).and_then(|l| l.as_list()) {
-                Some(all) => {
-                    let kept: Vec<Value> = all
-                        .iter()
-                        .filter(|kv| kv.as_list().and_then(|kv| kv.first().and_then(|k| k.as_str().map(String::from))).as_deref() != Some(n.as_str()))
-                        .cloned()
-                        .collect();
-                    with(&r, QUERY_ALL, Value::list(kept))
-                }
+            let sent = query_kept(&r).map(|q| query_with(q, txt(1), txt(2)));
+            let r = with_in(&r, "query", &txt(1), &txt(2));
+            Ok(match sent {
+                Some(q) => with(&r, QUERY_SENT, Value::text(q)),
                 None => r,
-            };
-            Ok(with_in(&r, "query", &n, &txt(2)))
+            })
         }
         "Request.withBytes" => (|| {
             check_header("content-type", &txt(1), false)?;
-            let r = without(&with(&r, "body", Value::text("")), STREAMED);
+            let r = without(&with(&r, "body", arg(2)), STREAMED);
             Ok(with_in(&with(&r, BODY_BYTES, arg(2)), "headers", "content-type", &txt(1)))
         })(),
         "Request.withTimeout" => match arg(1) {
@@ -932,24 +1152,10 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
             Some(Value::Obj(f)) => f.keys().map(Value::text).collect(),
             _ => vec![],
         })),
-        "Request.queryAll" => {
-            let n = txt(1);
-            Ok(Value::list(match r.field(QUERY_ALL).and_then(|l| l.as_list()) {
-                Some(all)
-                    if all
-                        .iter()
-                        .any(|kv| kv.as_list().and_then(|kv| kv.first().and_then(|k| k.as_str().map(String::from))).as_deref() == Some(n.as_str())) =>
-                {
-                    all.iter()
-                        .filter_map(|kv| {
-                            let kv = kv.as_list()?;
-                            (kv.first()?.as_str()? == n).then(|| kv.get(1).cloned().unwrap_or_default())
-                        })
-                        .collect()
-                }
-                _ => lookup(&r, "query", &n).into_iter().collect(),
-            }))
-        }
+        "Request.queryAll" => match query_kept(&r) {
+            Some(q) => values_of(form_pairs(q.as_bytes()), "query", &txt(1)),
+            None => Ok(Value::list(lookup(&r, "query", &txt(1)).into_iter().collect())),
+        },
         "Response.headerNames" => {
             let names: indexmap::IndexSet<String> = headers_read(&r).map(|(k, _)| k).collect();
             Ok(Value::list(names.into_iter().map(Value::text).collect()))
@@ -1009,10 +1215,14 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
             None => Value::ctor("Err", vec![http_error(500, &format!("this route has no :{} parameter", txt(1)))]),
         }),
         "Request.bearer" => Ok(Value::opt(bearer(&r).map(Value::text))),
-        "Request.query" => Ok(Value::opt(lookup(&r, "query", &txt(1)))),
+        "Request.query" => lookup(&r, "query", &txt(1)).map(|v| as_text(v, || format!("query: {}", txt(1)))).transpose().map(Value::opt),
         "Request.header" => Ok(Value::opt(lookup(&r, "headers", &txt(1).to_lowercase()))),
-        "Request.body" => Ok(r.field("body").cloned().unwrap_or_default()),
-        "Request.json" => Ok(Value::opt(parse_json(r.field("body").and_then(|b| b.as_str()).unwrap_or_default()).map(Value::json))),
+        "Request.body" => match (r.field("body"), body_text(&r)) {
+            (_, None) => fail(NOT_TEXT, not_text("the body")),
+            (Some(Value::Bytes(_)), Some(text)) => Ok(Value::text(text)),
+            (body, _) => Ok(body.cloned().unwrap_or_default()),
+        },
+        "Request.json" => body_text(&r).map_or(Ok(None), parse_json).map(|j| Value::opt(j.map(Value::json))),
         "Request.cookie" => {
             let c = parse_cookies(lookup(&r, "headers", "cookie").as_ref().and_then(|v| v.as_str()));
             let n = txt(1);
@@ -1020,8 +1230,9 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
         }
         "Request.form" => {
             let n = txt(1);
-            Ok(Value::opt(form_of(&r).into_iter().find(|(k, _)| *k == n).map(|(_, v)| Value::text(v))))
+            form_of(&r).into_iter().find(|(k, _)| *k == n).map(|(_, v)| as_text(v, || format!("form: {n}"))).transpose().map(Value::opt)
         }
+        "Request.formAll" => values_of(form_of(&r), "form", &txt(1)),
         // Set by the server from the proxy header it was told to trust, else the socket's peer; "" in tests.
         "Request.id" => Ok(Value::opt(r.field("id").filter(|v| v.as_str().is_some()).cloned())),
         "Request.clientIp" => Ok(r.field("clientIp").cloned().filter(|v| v.as_str().is_some()).unwrap_or_else(|| Value::text(""))),
@@ -1059,7 +1270,7 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
             info.insert("contentType".into(), Value::text(txt(3)));
             info.insert("size".into(), Value::Int(bytes.len() as i64));
             info.insert("sha256".into(), Value::text(hex::encode(Sha256::digest(&bytes))));
-            info.insert(FILE_BYTES.into(), Value::Bytes(std::sync::Arc::new(bytes)));
+            info.insert(FILE_BYTES.into(), Value::Bytes(Arc::new(bytes)));
             let mut files: Vec<Value> = files_of(&r).to_vec();
             files.push(Value::obj(info));
             Ok(with(&r, "files", Value::list(files)))
@@ -1135,7 +1346,7 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
             other => fail("runtime", format!("Sub.every waits at least 1000 ms, not {}", crate::structural::js_string(&other))),
         },
 
-        "Json.parse" => Ok(Value::opt(parse_json(&txt(0)).map(Value::json))),
+        "Json.parse" => parse_json(&txt(0)).map(|j| Value::opt(j.map(Value::json))),
         "Json.object" => json_object(&arg(0), &arg(1)),
         "Json.get" => Ok(Value::opt(match j(0) {
             serde_json::Value::Object(o) => o.get(&txt(1)).cloned().map(Value::json),
@@ -1380,11 +1591,47 @@ mod tests {
     #[test]
     fn the_first_value_of_a_name_wins() {
         let pairs = |v: &[(&str, &str)]| v.iter().map(|(k, x)| (k.to_string(), x.to_string())).collect::<Vec<_>>();
-        assert_eq!(search_params("?b=1&a=2&b=3&a=4&c"), pairs(&[("b", "1"), ("a", "2"), ("c", "")]));
+        assert_eq!(texts(&sent_in(&asked("/p?b=1&a=2&b=3&a=4&c"), "query")), pairs(&[("b", "1"), ("a", "2"), ("c", "")]));
         assert_eq!(parse_cookies(Some("b=1; a=\"2\"; b=3; =x; c")), pairs(&[("b", "1"), ("a", "2")]));
-        let get = |path: &str| make_request("GET", path, "", vec![], vec![]);
-        assert!(get("/p?x=1&y=2&x=3").field(QUERY_ALL).is_some());
-        assert!(get("/p?x=1&y=2").field(QUERY_ALL).is_none());
+    }
+
+    fn asked(path: &str) -> Value {
+        make_request("GET", path, "", vec![], vec![])
+    }
+
+    fn texts(sent: &[(String, Value)]) -> Vec<(String, String)> {
+        sent.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or("no text").to_string())).collect()
+    }
+
+    #[test]
+    fn a_form_is_read_as_the_url_standard_has_it_but_keeps_what_is_no_text() {
+        for sent in ["", "a=1&b=2", "a", "=b", "a=b=c", "&&a=1&", "a+b=c+d%2B", "%61=%62", "a=%zz%4", "caf\u{e9}=\u{e9}", "a=%EF%BF%BD"] {
+            let standard: Vec<(String, String)> = url::form_urlencoded::parse(sent.as_bytes()).into_owned().collect();
+            assert_eq!(texts(&form_pairs(sent.as_bytes())), standard, "{sent}");
+        }
+        for sent in [&b"a=caf%E9"[..], b"a=caf\xE9", b"a=caf%C3"] {
+            let [(name, Value::Bytes(value))] = &form_pairs(sent)[..] else { panic!("{sent:?}") };
+            assert_eq!((name.as_str(), &value[..3], value.len()), ("a", &b"caf"[..], 4));
+        }
+    }
+
+    #[test]
+    fn a_query_goes_on_as_it_was_written() {
+        for query in ["a=1&b=2", "a=1&b=2&a=3", "wsdl", "a=b%20c", "a=b+c", "a=10:30,11:30", "a=caf%E9", "a=%C3%A9", "a=e%CC%81", "=x", "a==&&b", ""] {
+            assert_eq!(query_sent(&asked(&format!("/p?{query}"))), query);
+        }
+        // Only what the first of each name doesn't say is kept besides.
+        assert_eq!(["/p?x=1&y=a%20b", "/p?x=1&x=2"].map(|path| asked(path).field(QUERY_SENT).is_some()), [false, true]);
+        let put = |path: &str, name: &str| {
+            let r = call("Request.withQuery", &[asked(path), Value::text(name), Value::text("9 9")]).unwrap().ok().unwrap();
+            let values = call("Request.queryAll", &[r.clone(), Value::text(name)]).unwrap().ok().unwrap();
+            assert_eq!(values.as_list().unwrap().iter().map(|v| v.as_str().unwrap()).collect::<Vec<_>>(), ["9 9"], "{path} {name}");
+            query_sent(&r)
+        };
+        assert_eq!(put("/p", "a"), "a=9%209");
+        assert_eq!(put("/p?a=1&b=2", "a"), "a=9%209&b=2");
+        assert_eq!(put("/p?wsdl&a=1&b=x+y&%61=3&c=4", "a"), "wsdl&a=9%209&b=x+y&c=4");
+        assert_eq!(put("/p?wsdl&b=1&b=2", "a"), "wsdl&b=1&b=2&a=9%209");
     }
 
     #[test]

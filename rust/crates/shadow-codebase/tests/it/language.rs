@@ -970,8 +970,100 @@ async fn bad_decodes_say_what_to_write() {
     let e = edit_err(&mut cb, "type Wrapped = { token: Token }\nfn a(j: Json): Result<Wrapped, HttpError> { Json.decode(j) }").await;
     assert!(e.contains("`Token` is opaque, so it has no structural `Decode`") && e.contains("without the functions the type names"), "{e}");
     // A query parameter is text.
-    let e = edit_err(&mut cb, "type S = { q: Text, tags: List<Text> }\nfn a(req: Request): Result<S, HttpError> { Request.decodeQuery(req) }").await;
-    assert!(e.contains("`S` has no `Form`") && e.contains("a query parameter is text") && e.contains("`tags: List<Text>`"), "{e}");
+    let e = edit_err(&mut cb, "type S = { q: Text, tags: List<List<Text>> }\nfn a(req: Request): Result<S, HttpError> { Request.decodeQuery(req) }").await;
+    assert!(e.contains("`S` has no `Form`") && e.contains("a query parameter is text") && e.contains("`tags: List<List<Text>>`"), "{e}");
+}
+
+/// A field of a form or a query is a text, a number, yes or no, or what `Decode` reads from one. A
+/// list has several of them.
+#[tokio::test]
+async fn a_form_has_fields_that_are_read_from_a_text_or_a_number() {
+    let mut cb = codebase().await;
+    let types = r#"
+opaque type Day = { n: Int } for Decode.Day
+impl Decode<Day> { fn decode(j: Json): Result<Day, Text> { match Json.int(j) { Some(n) => Ok(Day { n: n }), None => Err("no day") } } }
+type Kind = New | Used
+type Size = Small | Of(Int)
+type Point = { x: Int, y: Int }
+opaque type Token = { raw: Text } for token.of
+fn token.of(raw: Text): Token { Token { raw: raw } }
+
+// One for every `Upto`, one that needs more of what is inside, and one that reads a whole form.
+type Upto<a> = { most: a }
+impl<a: Decode + Order> Decode<Upto<a>> { fn decode(j: Json): Result<Upto<a>, Text> { let of: a = Decode.decode(j)?; Ok(Upto { most: of }) } }
+type Line<a> = { of: a }
+impl<a: Form> Decode<Line<a>> { fn decode(j: Json): Result<Line<a>, Text> { let of: a = Form.fromForm(j)?; Ok(Line { of: of }) } }
+type Span<a> = { from: a, until: Option<a> }
+
+// What these are written as is no text.
+type Level = Low | High
+impl Encode<Level> { fn encode(_l: Level): Json { Json.object([], []) } }
+impl Decode<Level> { fn decode(j: Json): Result<Level, Text> { if Json.keys(j) == [] { Ok(Low) } else { Err("no level") } } }
+opaque type Bag = { items: List<Text> } for Encode.Bag, Decode.Bag
+impl Encode<Bag> { fn encode(b: Bag): Json { Json.from(b.items) } }
+impl Decode<Bag> { fn decode(j: Json): Result<Bag, Text> { let items: List<Text> = Decode.decode(j)?; Ok(Bag { items: items }) } }
+"#;
+    assert_eq!(edit(&mut cb, types).await, Ok(false));
+    let fine = r#"
+type Find = { q: Text, n: Option<Int>, day: Day, or: Option<Day>, kind: Kind, was: Option<Kind>, sold: Option<Bool>, most: Upto<Int>, tags: List<Text>, days: List<Day>, kinds: List<Kind> }
+type Ends = { span: Line<Span<Day>>, few: Upto<Upto<Int>> }
+fn byQuery(req: Request): Result<Find, HttpError> { Request.decodeQuery(req) }
+fn byBody(f: FormBody<Span<Kind>>): Text { "" }
+fn byBoxes(f: FormBody<Find>): Int { List.length(f.value.days) }
+fn byPath(p: Path<Span<Day>>): Text { "" }
+fn all(): Router { Router.routes([Route.post("/", byBody), Route.get("/:from/:until", byPath)]) }
+fn ends(j: Json): Result<Ends, Text> { Form.fromForm(j) }
+fn plain(j: Json): Result<Span<Text>, Text> { Form.fromForm(j) }
+fn passed<a: Form>(j: Json): Result<a, Text> { Form.fromForm(j) }
+fn through(j: Json): Result<Span<Day>, Text> { passed(j) }
+"#;
+    assert_eq!(edit(&mut cb, fine).await, Ok(false));
+    round_trips(&mut cb, &["byQuery", "all", "ends", "plain", "through"]).await;
+
+    // Each field that is none of these is named, and why a closed type can't be read.
+    for (ty, notes) in [
+        ("Point", &["`f: Point`"][..]),
+        ("Size", &["`f: Size`"]),
+        ("Option<Option<Day>>", &["`f: Option<Option<Day>>`"]),
+        // None is an empty list, and a list has no holes.
+        ("Option<List<Kind>>", &["`f: Option<List<Kind>>`"]),
+        ("List<Option<Day>>", &["`f: List<Option<Day>>`"]),
+        ("List<List<Text>>", &["`f: List<List<Text>>`"]),
+        ("List<Size>", &["`f: List<Size>`"]),
+        ("List<Token>", &["`f: List<Token>`", "would build `Token` without the functions the type names"]),
+        ("Json", &["`f: Json`"]),
+        ("Bag", &["`f: Bag`"]),
+        ("Option<Level>", &["`f: Option<Level>`"]),
+        ("Option<Token>", &["`f: Option<Token>`", "would build `Token` without the functions the type names"]),
+    ] {
+        let e = edit_err(&mut cb, &format!("type F = {{ f: {ty}, day: Day }}\nfn a(req: Request): Result<F, HttpError> {{ Request.decodeQuery(req) }}")).await;
+        for part in notes {
+            assert!(e.contains(part) && !e.contains("`day: Day`"), "{ty}: {part}\n{e}");
+        }
+        assert_eq!(e.contains("without the functions the type names"), ty.contains("Token"), "{ty}\n{e}");
+    }
+    let e = edit_err(&mut cb, "type F = { f: Size }\nfn a(b: FormBody<F>): Text { \"\" }\nfn r(): Route { Route.post(\"/\", a) }").await;
+    let each = "each is a Text, an Int, a Bool, a type whose constructors take no arguments, one with an `impl Decode` such as `std.Date`, or an Option";
+    for part in ["a form field is text", &format!("{each} or a List of one of these")] {
+        assert!(e.contains(part), "{part}\n{e}");
+    }
+    // A path has one text for each of its names.
+    let e = edit_err(
+        &mut cb,
+        "type F = { kinds: List<Kind>, day: Option<Day> }\nfn a(p: Path<F>): Text { \"\" }\nfn r(): Route { Route.get(\"/:kinds/:day\", a) }",
+    )
+    .await;
+    for part in ["so these fields cannot come from one: `kinds: List<Kind>`", &format!("{each} of one of these")] {
+        assert!(e.contains(part), "{part}\n{e}");
+    }
+    // What a function is generic over can be anything.
+    let e = edit_err(&mut cb, "fn a<k: Decode>(j: Json): Result<Span<k>, Text> { Form.fromForm(j) }").await;
+    assert!(e.contains("`from: k` and `until: Option<k>`"), "{e}");
+    // One that is made with itself has no end.
+    let e = edit_err(&mut cb, "type Node = { n: Int, l: Line<Node> }\nfn a(j: Json): Result<Node, Text> { Form.fromForm(j) }").await;
+    for part in ["S0323", "`Node` has no `Form` from its structure", "its `Form` is made with its `Decode`, which is made with its `Form`"] {
+        assert!(e.contains(part), "{part}\n{e}");
+    }
 }
 
 #[tokio::test]

@@ -69,6 +69,7 @@ const Text_split = (s, by) => {
 const Text_contains = (s, part) => s.includes(part) && (!part || !joins.test(s + part) || Text_split(s, part).length > 1);
 const Text_startsWith = (s, part) => s.startsWith(part) && (!part || !joins.test(s + part) || Text_split(s, part)[0] === "");
 const Text_codePoints = s => Array.from(s, c => c.codePointAt(0));
+const Text_utf8 = s => [...new TextEncoder().encode(s)];
 const Text_fromCodePoints = l => { try { const s = String.fromCodePoint(...l.map(Number)); return s.isWellFormed() ? s.normalize("NFC") : null; } catch { return null; } };
 const Text_trim = s => { if (!joins.test(s)) return s.trim(); const x = Text_chars(s), ink = c => c.trim(); return x.slice(x.findIndex(ink), x.findLastIndex(ink) + 1).join(""); };
 const Text_lower = s => s.toLowerCase().normalize("NFC");
@@ -177,18 +178,50 @@ const reading = read => j => {
 const decode = read => j => { const r = reading(read)(j); return r.$ === "Ok" ? r : tag("Err", { code: "bad_request", message: r.a[0], status: 400 }); };
 // What a box, a choice or another program sends for a Bool, or null.
 const yesOrNo = t => /^(true|on|yes|1)$/i.test(t) || (/^(false|off|no|0)$/i.test(t) ? false : null);
-// A form's fields, as a record has them. One that is left out is its default, and so is a number that is empty.
+// The text that was sent for a field of a form, read as its type, or what is wrong with it.
+const sentInt = t => Text_toInt(t) ?? misread(" must be a whole number");
+const sentBool = t => yesOrNo(Text_trim(t)) ?? misread(" must be true or false");
+// As JSON would have it: as this text, without spaces that were typed around it, as the number that it is, or as yes or no.
+// The first that the type takes is meant. If it takes none, the error is what it says of the first: for a type `around` a
+// number (1) or a Bool (2) that is the one it is about.
+const sentAs = (read, around) => t => {
+  const trimmed = Text_trim(t), n = Text_toInt(t), yes = yesOrNo(trimmed);
+  const texts = trimmed === t ? [t] : [t, trimmed], number = n === null ? [] : [n], truth = yes === null ? [] : [yes];
+  let said;
+  for (const j of around === 1 ? [...number, ...texts, ...truth] : around ? [...truth, ...texts, ...number] : [...texts, ...number, ...truth]) {
+    const r = reading(read)(j);
+    if (r.$ === "Ok") return r.a[0];
+    said ??= ": " + r.a[0];
+  }
+  misread(said);
+};
+// What was sent for a field and is no text is null.
+const noText = " is not UTF-8 text";
+// All that was sent for a field that is a list. A blank is as if it was left out, unless the type has a value for it.
+const gap = {};
+const every = (all, read) => readParts(all, t => {
+  if (t === null) misread(noText);
+  try { return read(t); } catch (e) { if (Text_trim(t) || !(e instanceof Misread)) throw e; return gap; }
+}, (_, i) => "[" + i + "]").filter(x => x !== gap);
+// A form's fields, as a record has them. Each has a name, what reads it, what a blank is, and its default: 0 a blank is read
+// as well, 1 it is as if it was left out, unless the type has a value for it, 2 it is the None of an Option, and 3 the field
+// is a list. What was sent under a name is a text, or a list of them if there were several.
 const form = fields => got => {
   if (!isObject(got)) return tag("Err", "the form sent no fields");
   const out = {}, wrong = [];
-  for (const [name, kind, ...by] of fields) {
-    const is = Object.hasOwn(got, name) && typeof got[name] == "string", raw = is ? got[name] : "", empty = !Text_trim(raw), n = kind === 1 || kind === 4 ? Text_toInt(raw) : null;
-    if (by.length && (kind === 1 ? empty : !is)) { out[name] = by[0]; continue; }
-    const yes = kind === 2 && is && yesOrNo(Text_trim(raw));
-    if (kind === 1 ? empty : kind === 0 && !is) wrong.push(name + " is required");
-    else if ((kind === 1 || kind === 4 && !empty) && n === null) wrong.push(name + " must be a whole number");
-    else if (yes === null) wrong.push(name + " must be true or false");
-    out[name] = kind === 0 ? raw : kind === 2 ? yes : empty ? null : kind === 3 ? raw : n;
+  for (const [name, read, blank, ...by] of fields) {
+    const all = Object.hasOwn(got, name) ? [got[name]].flat().filter(t => t === null || typeof t == "string") : [];
+    const sent = all.length ? all[0] : null, ink = sent !== null && (!blank || Text_trim(sent));
+    const none = () => by.length ? by[0] : blank === 2 ? null : misread(" is required");
+    try {
+      if (blank === 3) out[name] = every(all, read);
+      else if (all.length > 1) misread(" takes 1 value, found " + all.length);
+      else if (all[0] === null) misread(noText);
+      else if (ink) out[name] = some(read(sent));
+      else if (sent === null) out[name] = none();
+      else if (blank === 2) out[name] = null;
+      else { const r = reading(read)(sent); out[name] = r.$ === "Ok" ? r.a[0] : none(); }
+    } catch (e) { if (!(e instanceof Misread)) throw e; for (const [at, says] of e.wrong) wrong.push(name + at + says); }
   }
   return wrong.length ? tag("Err", told(wrong)) : tag("Ok", out);
 };

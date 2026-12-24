@@ -168,7 +168,9 @@ mod tests {
             }
         };
         let two = async |lasts: Duration| {
-            tokio::join!(work('a', lasts), work('b', lasts));
+            // Both wait for a turn before either has one.
+            let held = ONE.acquire().await.unwrap();
+            tokio::join!(work('a', lasts), work('b', lasts), async { drop(held) });
             std::mem::take(&mut *ran.lock().unwrap())
         };
         assert_eq!([two(Duration::ZERO).await, two(Duration::MAX).await], ["ababab", "aaabbb"]);

@@ -29,10 +29,6 @@ pub type Body = BoxBody<Bytes, Infallible>;
 /// writes and objects), as the store service itself allows.
 pub const MAX_CODE_STORE_BODY: usize = 8 * 1024 * 1024;
 
-/// The Request field (not visible to programs) that holds a body's bytes when they are not text,
-/// so CodeStore.serve sends a binary body (a pack) on as it came.
-pub const RAW_BODY: &str = "rawBody";
-
 /// A response body the service has whole, up to this size, goes into the Response value.
 const MAX_WHOLE: u64 = 32 * 1024 * 1024;
 
@@ -143,10 +139,10 @@ pub struct CodeStoreUsage {
 
 /// Streams handed out as `passthrough` ids, until the server sends them (or they go stale).
 #[derive(Default)]
-pub struct Streams(Mutex<HashMap<String, (Body, Instant)>>);
+pub struct Streams(Mutex<HashMap<String, (crate::server::Body, Instant)>>);
 
 impl Streams {
-    pub(crate) fn keep(&self, body: Body) -> String {
+    pub(crate) fn keep(&self, body: crate::server::Body) -> String {
         let id = hex::encode(rand::random::<[u8; 16]>());
         let mut m = self.0.lock().unwrap();
         m.retain(|_, (_, at)| at.elapsed() < STREAM_TTL);
@@ -154,7 +150,7 @@ impl Streams {
         id
     }
 
-    pub fn take(&self, id: &str) -> Option<Body> {
+    pub(crate) fn take(&self, id: &str) -> Option<crate::server::Body> {
         self.0.lock().unwrap().remove(id).map(|(b, _)| b)
     }
 }
@@ -259,12 +255,9 @@ pub fn request_of(args: &[Value]) -> Result<CodeStoreRequest, Error> {
         }),
         _ => None,
     };
-    // The bytes as sent, if the request still has the body the server read: its text is those
-    // bytes made text (in NFC, as every Text is). A program that changed the body sends its text.
-    let body = text(req.field("body"));
-    let body = match req.field(RAW_BODY) {
-        Some(Value::Bytes(b)) if Value::text(String::from_utf8_lossy(b)).as_str() == Some(body.as_str()) => b.to_vec(),
-        _ => body.into_bytes(),
+    let body = match req.field("body") {
+        Some(Value::Bytes(b)) => b.to_vec(),
+        body => text(body).into_bytes(),
     };
     let client_ip = text(req.field("clientIp"));
     Ok(CodeStoreRequest { method: text(req.field("method")), path, headers: pairs(req.field("headers")), body, store, caller, client_ip })
@@ -295,13 +288,13 @@ pub async fn response_of(res: hyper::Response<Body>, streams: &Streams) -> Value
                 Ok(t) => shadow_runtime::http::resp(status, hs, t, vec![(PASSED_ON, Value::Bool(true))]),
                 // Not text (a pack, a dictionary): it can't be a Text body, so it goes out as it is.
                 Err(_) => {
-                    let id = streams.keep(http_body_util::Full::new(bytes).boxed());
+                    let id = streams.keep(crate::server::full(bytes));
                     shadow_runtime::http::resp(status, hs, "", vec![("passthrough", Value::text(id)), (PASSED_ON, Value::Bool(true))])
                 }
             }
         }
         _ => {
-            let id = streams.keep(body);
+            let id = streams.keep(body.map_err(|e| match e {}).boxed());
             shadow_runtime::http::resp(status, hs, "", vec![("passthrough", Value::text(id)), (PASSED_ON, Value::Bool(true))])
         }
     }

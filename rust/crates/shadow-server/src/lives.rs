@@ -7,7 +7,7 @@
 //! or in as another user, gets a view of their own.
 
 use crate::events::{Mailbox, Subscription};
-use crate::line::{Heard, Line, close_msg};
+use crate::line::{Heard, Line, close_msg, too_large};
 use crate::live::{LiveIo, LiveSession, Step, SubChange};
 use crate::server::{Held, Outcome, Req, ServerIo, State, follow, keeps_model, policy_of, stopped};
 use crate::wire::{LiveSpec, StreamSpec};
@@ -180,6 +180,10 @@ async fn run(st: Arc<State>, visit: Visit) {
                 Heard::Text(t) => view.step(Step::Receive(t)).await,
                 Heard::Binary(_) => view.close(1003, "a live view takes text messages"),
                 Heard::Has(v) => view.has(v).await,
+                Heard::TooLarge => {
+                    view.say(too_large());
+                    false
+                }
                 // The page was closed, or the reader went somewhere else.
                 Heard::Closed => false,
                 Heard::Lost => view.wait(),

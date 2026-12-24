@@ -348,6 +348,11 @@ async fn what_does_not_run_in_the_browser_is_refused() {
         ("fn key(): Text @Secret { \"k\" }\nfn go(n: Int): Int { let _ = key(); n }", "gives a @Secret"),
         ("type Kept = { n: Int, key: Text @Secret }\nfn go(n: Int): Int { Kept { n, key: \"k\" }.n }", "key of Kept is a @Secret"),
         ("fn go(n: Int): Html<Int> { <p live-src=\"/part\">{n}</p> }", "attribute live-src does nothing in an island"),
+        ("fn go(n: Int): List<Int> { let all = Bytes.fromText(Int.toText(n)); Bytes.toList(all) }", "Bytes.fromText does not run in the browser"),
+        (
+            "type Upto<a> = { most: a }\nimpl<a: Decode + Order> Decode<Upto<a>> { fn decode(j: Json): Result<Upto<a>, Text> { let of: a = Decode.decode(j)?; Ok(Upto { most: Option.withDefault(List.max([of]), of) }) } }\ntype Asks = { n: Upto<Int> }\nfn go(n: Int): Result<Asks, Text> { Form.fromForm(Json.object([\"n\"], [Json.from(Int.toText(n))])) }",
+            "an impl for a type with parameters, inside another type, does not run in the browser",
+        ),
     ];
     for (source, why) in cases {
         let mut code = load(&[source]).await;

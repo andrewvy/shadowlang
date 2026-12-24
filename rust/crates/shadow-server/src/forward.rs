@@ -21,13 +21,13 @@
 //! [shadow_runtime::netguard], the connection goes to an address that was checked, and only to
 //! ports 80 and 443.
 
-use crate::codestore::{Body, Streams};
-use bytes::Bytes;
-use http_body_util::{BodyExt, Full, StreamBody};
+use crate::codestore::Streams;
+use crate::server::{Body, break_off, full};
+use futures::StreamExt;
+use http_body_util::{BodyExt, StreamBody};
 use hyper::body::Frame;
 use shadow_runtime::http::PASSED_ON;
 use shadow_runtime::value::Value;
-use std::convert::Infallible;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -152,13 +152,9 @@ pub fn request_of(args: &[Value]) -> Forward {
     let req = args.get(1).cloned().unwrap_or_default();
     let text = |k: &str| req.field(k).and_then(|v| v.as_str()).unwrap_or_default().to_string();
     let mut url = format!("{origin}{}", text("path"));
-    let query = pairs(req.field("query"));
+    let query = shadow_runtime::http::query_sent(&req);
     if !query.is_empty() {
-        let mut q = url::form_urlencoded::Serializer::new(String::new());
-        for (k, v) in &query {
-            q.append_pair(k, v);
-        }
-        url = format!("{url}?{}", q.finish());
+        url = format!("{url}?{query}");
     }
     let headers = pairs(req.field("headers")).into_iter().filter(|(k, _)| !hop(&k.to_ascii_lowercase())).collect();
     let method = text("method");
@@ -218,12 +214,15 @@ pub async fn forward(f: Forward, streams: &Streams) -> Result<Value, (Value, Str
         return Ok(match String::from_utf8(bytes.to_vec()) {
             Ok(text) => shadow_runtime::http::resp(status, hs_ref(&hs), &text, vec![(PASSED_ON, Value::Bool(true))]),
             Err(_) => {
-                let id = streams.keep(Full::new(bytes).boxed());
+                let id = streams.keep(full(bytes));
                 shadow_runtime::http::resp(status, hs_ref(&hs), "", vec![("passthrough", Value::text(id)), (PASSED_ON, Value::Bool(true))])
             }
         });
     }
-    let stream = futures::StreamExt::map(up.bytes_stream(), |c| Ok::<_, Infallible>(Frame::data(c.unwrap_or_else(|_| Bytes::new()))));
+    let stream = up.bytes_stream().then(async |part| match part {
+        Ok(b) => Ok(Frame::data(b)),
+        Err(_) => Err(break_off().await),
+    });
     let body: Body = BodyExt::boxed(StreamBody::new(stream));
     let id = streams.keep(body);
     Ok(shadow_runtime::http::resp(status, hs_ref(&hs), "", vec![("passthrough", Value::text(id)), (PASSED_ON, Value::Bool(true))]))

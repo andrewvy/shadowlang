@@ -480,25 +480,19 @@ fn extract_one(rt: &Runtime, t: &Type, dict: Option<&Value>, req: &Value, i: usi
             other => fail("runtime", format!("a decoder answered {}", show_value(&other)))?,
         })
     };
-    let pairs_json = |ps: Vec<(String, String)>| serde_json::Value::Object(ps.into_iter().map(|(k, v)| (k, serde_json::Value::String(v))).collect());
+    let fields = |sent| serde_json::Value::Object(crate::http::by_name(sent));
     if let Some(w @ ("Body" | "FormBody")) = wrapper(t) {
         crate::receive::whole_body(&format!("a parameter of type {w}<..>"), req)?;
     }
     match wrapper(t) {
-        Some("Body") => match crate::http::body_json(req) {
+        Some("Body") => match crate::http::body_json(req)? {
             Ok(j) => decoded(rt, "decode", j, ""),
             Err(e) => Ok(Err(e)),
         },
         Some("Query") => decoded(rt, "fromForm", crate::http::query_json(req), "query: "),
-        Some("Path") => {
-            let params = match req.field("params") {
-                Some(Value::Obj(f)) => f.iter().map(|(k, v)| (k.to_string(), v.as_str().unwrap_or_default().to_string())).collect(),
-                _ => vec![],
-            };
-            decoded(rt, "fromForm", pairs_json(params), "path: ")
-        }
+        Some("Path") => decoded(rt, "fromForm", fields(crate::http::sent_in(req, "params")), "path: "),
         Some(_) => match crate::http::sent_form(req) {
-            Some(fields) => decoded(rt, "fromForm", pairs_json(fields), "form: "),
+            Some(sent) => decoded(rt, "fromForm", fields(sent), "form: "),
             None => Ok(Err(http_error(415, "send a form, as application/x-www-form-urlencoded or multipart/form-data"))),
         },
         None => {
@@ -717,7 +711,7 @@ fn handle(rt: &Runtime, r: &Value, req: Value) -> R<Value> {
         // A form that is read as it comes has the limit of one that is read whole.
         Some((ct, _)) if route.settings.body.is_none() && crate::multipart::is_form(ct) => 0,
         Some((_, b)) => b.len() as u64,
-        None => req.field("body").and_then(|b| b.as_str()).map_or(0, |b| b.len() as u64),
+        None => crate::http::body_held(&req).len() as u64,
     };
     if size > limit {
         return error_to_response(&http_error(413, &format!("request body larger than {limit} bytes")));
@@ -745,8 +739,10 @@ fn answer(rt: &Runtime, route: &FlatRoute, params: &[(String, String)], head: bo
     rs.args = route.extract.clone();
     let steps: Vec<Value> = route.chain.iter().map(|(k, f)| Value::list(vec![Value::text(k), f.clone()])).collect();
     let mut res = match serve(rt, &steps, &route.handler, None, req, &rs) {
-        Err(Ctl::Err(e)) => match crate::rules::for_client(&e) {
-            Some(why) => request_of(&e).into_iter().fold(error_to_response(&http_error(409, &why))?, |res, id| add_header(&res, "x-request-id", id)),
+        Err(Ctl::Err(e)) => match crate::http::for_client(&e) {
+            Some((status, why)) => {
+                request_of(&e).into_iter().fold(error_to_response(&http_error(status, &why))?, |res, id| add_header(&res, "x-request-id", id))
+            }
             None => return Err(Ctl::Err(e)),
         },
         res => res?,

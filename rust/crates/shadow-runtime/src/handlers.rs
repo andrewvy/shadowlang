@@ -424,9 +424,9 @@ impl EffectHandler for TestHandler {
                         "origin": s(0),
                         "method": field("method"),
                         "path": field("path"),
-                        "query": field("query"),
+                        "query": crate::http::query_json(&req),
                         "headers": field("headers"),
-                        "body": field("body"),
+                        "body": text_body(&req),
                     }
                 });
                 crate::http::resp(200, vec![("content-type", "application/json".to_string())], &body.to_string(), vec![])
@@ -539,6 +539,11 @@ impl EffectHandler for TestHandler {
     }
 }
 
+/// A request's body as a test sees it: none if it is bytes.
+fn text_body(req: &Value) -> &str {
+    req.field("body").and_then(|b| b.as_str()).unwrap_or_default()
+}
+
 fn to_wire_value(v: &Value) -> serde_json::Value {
     match v {
         // A request's maps (query, headers): an object of texts.
@@ -566,9 +571,9 @@ fn sent_json(word: &str, args: &[Value]) -> serde_json::Value {
         "origin": args.first().and_then(|v| v.as_str()).unwrap_or_default(),
         "method": field("method"),
         "path": field("path"),
-        "query": field("query"),
+        "query": crate::http::query_json(&req),
         "headers": field("headers"),
-        "body": field("body"),
+        "body": text_body(&req),
     });
     if let Some(Value::Bytes(b)) = req.field(crate::http::BODY_BYTES) {
         sent["bytes"] = serde_json::Value::from(b.len());
@@ -599,6 +604,16 @@ mod tests {
         assert!(draw(0).is_ok());
         assert!(draw(MAX_RANDOM_BYTES + 1).is_err());
         assert!(draw(-1).is_err());
+    }
+
+    #[test]
+    fn a_test_sees_the_whole_query_that_would_be_sent() {
+        let asked = crate::http::make_request("GET", "/items?id=1&id=2&q=a%20b", "", vec![], vec![]);
+        let query = serde_json::json!({ "id": ["1", "2"], "q": "a b" });
+        assert_eq!(sent_json("read", &[Value::text("https://api.example"), asked.clone()])["read"]["query"], query);
+        let answer = TestHandler::new(None).perform("Http.forward", &[Value::text("https://api.example"), asked]).unwrap();
+        let answer: serde_json::Value = serde_json::from_str(answer.field("body").unwrap().as_str().unwrap()).unwrap();
+        assert_eq!(answer["forward"]["query"], query);
     }
 
     #[test]

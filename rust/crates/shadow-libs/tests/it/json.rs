@@ -30,6 +30,41 @@ async fn a_record_reads_dates_and_prices_as_they_are_written() {
     assert_eq!(read(&booking("\"2026-11-30\"", "\"a lot\"")), "lines[1].price: expected a decimal number such as 9.99");
 }
 
+const FORMS: &str = r#"
+type Report = { from: std.Date, until: Option<std.Date>, least: std.Dec, seen: Option<std.Instant>, lasts: std.Duration, on: std.Weekday, #[default(std.Monday)] or: std.Weekday }
+
+fn rp.read(sent: List<std.Pair<Text, Text>>): Text {
+  let r: Result<Report, Text> = Form.fromForm(Json.object(List.map(sent, fn(p) => p.first), List.map(sent, fn(p) => Json.from(p.second))));
+  match r {
+    Ok(r) => {
+      let until = match r.until { Some(d) => "${d}", None => "-" };
+      let seen = match r.seen { Some(t) => "${t}", None => "-" };
+      "${r.from} ${until} ${r.least} ${seen} ${r.lasts} " ++ Show.show(r.on) ++ " " ++ Show.show(r.or)
+    },
+    Err(why) => why,
+  }
+}
+fn rp.sent(from: Text, until: Text, least: Text, seen: Text, lasts: Text, on: Text): Text {
+  rp.read([std.Pair.of("from", from), std.Pair.of("until", until), std.Pair.of("least", least), std.Pair.of("seen", seen), std.Pair.of("lasts", lasts), std.Pair.of("on", on)])
+}
+fn rp.none(): Text { rp.read([]) }
+"#;
+
+/// A form and a query send texts, and each type reads those that it would read in JSON.
+#[tokio::test]
+async fn a_form_reads_dates_and_prices_as_they_are_written() {
+    let l = load(&[FORMS]).await;
+    let sent = |of: [&str; 6]| l.call("rp.sent", of.map(Value::text).to_vec()).unwrap().as_str().unwrap().to_string();
+    assert_eq!(
+        sent(["2026-11-30", "2026-12-24", "9.90", "2026-12-19T14:19:49.007Z", "300000", "Monday"]),
+        "2026-11-30 2026-12-24 9.90 2026-12-19T14:19:49.007Z 5m Monday Monday"
+    );
+    assert_eq!(sent([" 2026-11-30 ", "", "3", "1797689989007", " 60000", "Friday "]), "2026-11-30 - 3 2026-12-19T14:19:49.007Z 1m Friday Monday");
+    let wrong = "from: expected a date such as 2026-12-20; lasts: expected a duration in milliseconds; least: expected a decimal number such as 9.99";
+    assert_eq!(sent(["30.11.2026", "", "a lot", "", "5m", "Monday"]), wrong);
+    assert_eq!(l.call("rp.none", vec![]).unwrap().as_str(), Some("from is required; lasts is required; least is required; on is required"));
+}
+
 const SHOP: &str = r#"
 type Rates = { byCity: std.Map<Text, std.Dec>, byYear: std.Map<Int, Int>, byPair: std.Map<std.Pair<Int, Text>, Bool> }
 type Shop = {

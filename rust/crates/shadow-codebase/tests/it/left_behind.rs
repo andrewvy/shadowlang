@@ -1,6 +1,7 @@
 //! What can't take a change stays on the version it had, as a to-do. It follows the names it was
 //! written with again as soon as it fits what they hold, whoever mends that and however.
 
+mod found;
 mod random;
 
 use serde_json::Value;
@@ -830,4 +831,296 @@ async fn it_says_that_what_it_waits_for_is_gone() {
     let r = deleted(&mut cb, "rows").await;
     gives(&r, &["- rows"], &["load"]);
     assert_eq!(r.todos[0].error, "uses `rows`, which is gone; it keeps running the old version until you change it");
+}
+
+/// The to-dos of a change, each with its reason. Of the place in the text only the line counts here.
+fn told(r: &EditResult) -> Vec<String> {
+    let short = |e: &str| e.split_once(" (line ").map_or(e.to_string(), |(what, rest)| what.to_string() + rest.split_once(')').unwrap().1);
+    r.todos.iter().map(|t| format!("{}: {}", t.name, short(&t.error))).collect()
+}
+
+/// Two that call each other, where one can only go on without the other: the to-do of that one says
+/// what is to be done first, which is in neither of them.
+#[tokio::test]
+async fn a_to_do_says_what_to_begin_with_also_in_a_cycle() {
+    let mut cb = fresh().await;
+    let start = "type Size = { v: Int }
+fn made(): Size { Size { v: 1 } }
+fn first(s: Size): Int { second(made()) }
+fn second(s: Size): Int { if first(s) > 1 { 1 } else { second(s) } }";
+    saved(&mut cb, "main", start).await;
+    let r = saved(&mut cb, "main", "type Size = { v: Text }").await;
+    gives(&r, &["~ Size", "> first"], &["made", "second"]);
+    assert_eq!(
+        told(&r),
+        ["made: mismatched types, expected `Text`, found `Int`", "second: it fits again, but `first` would not: it uses `made`, which has to follow first",]
+    );
+}
+
+/// Two that could only go on together, and that would leave a third behind if they did: they don't
+/// just wait for each other.
+#[tokio::test]
+async fn of_two_that_wait_for_each_other_one_says_who_would_not_fit_them() {
+    let mut cb = fresh().await;
+    let start = "type Size = { v: Text }
+fn first(n: Int): Size { again(n) }
+fn again(n: Int): Size { if long(again(n)) > 1 { first(n) } else { again(n) } }
+fn long(s: Size): Int { Text.length(first(1).v) }";
+    saved(&mut cb, "main", start).await;
+    let r = saved(&mut cb, "main", "type Size = { v: Int }").await;
+    gives(&r, &["~ Size", "> long"], &["again", "first"]);
+    assert_eq!(
+        told(&r),
+        ["again: it uses `first`, which has to follow first", "first: it fits again, but `long` would not: mismatched types, expected `Text`, found `Int`"]
+    );
+
+    // Also where both were left behind before.
+    let mut cb = fresh().await;
+    let start = "type Mark = { v: Int }
+fn one(): Int { 1 }
+fn first(n: Int): Mark { if one() > n { second(n) } else { first(n) } }
+fn second(n: Int): Mark { if one() > n { first(n) } else { second(n) } }
+fn count(): Int { second(1).v + 1 }";
+    saved(&mut cb, "main", start).await;
+    let r = saved(&mut cb, "main", "type Mark = { v: Text }\nfn one(): Text { \"1\" }").await;
+    gives(&r, &["~ Mark", "~ one"], &["first", "second"]);
+    let r = saved(&mut cb, "main", "fn one(): Int { 2 }").await;
+    gives(&r, &["~ one"], &["first", "second"]);
+    assert_eq!(
+        told(&r),
+        ["first: it uses `second`, which has to follow first", "second: it fits again, but `count` would not: mismatched types, expected `Int`, found `Text`",]
+    );
+}
+
+#[tokio::test]
+async fn a_to_do_rather_names_one_that_has_no_other_reason_to_stay() {
+    let mut cb = fresh().await;
+    let start = "type Mark = { v: Int }
+type Size = { v: Text }
+fn one(): Int { 1 }
+fn first(n: Int): Size { again(n) }
+fn again(n: Int): Size { if long(again(n)) > 1 { first(n) } else { again(n) } }
+fn long(s: Size): Int { Text.length(first(1).v) }
+fn behind(m: Mark): Int { m.v + one() + Text.length(first(1).v) }";
+    saved(&mut cb, "main", start).await;
+    let r = saved(&mut cb, "main", "type Mark = { v: Text }").await;
+    gives(&r, &["~ Mark"], &["behind"]);
+    // Neither fits another `first`. `behind` stays on the old `Mark` anyway.
+    let r = saved(&mut cb, "main", "type Size = { v: Int }\nfn one(): Int { 2 }").await;
+    gives(&r, &["~ Size", "~ one", "> behind", "> long"], &["again", "first"]);
+    assert_eq!(
+        told(&r),
+        ["again: it uses `first`, which has to follow first", "first: it fits again, but `long` would not: mismatched types, expected `Text`, found `Int`"]
+    );
+}
+
+/// Where code would leave several others behind, its to-do names one that something is wrong with, not
+/// one that would wait for that.
+#[tokio::test]
+async fn a_to_do_names_whom_something_would_be_wrong_with() {
+    let mut cb = fresh().await;
+    let start = "type Mark = { v: Int }
+type Size = { v: Int }
+fn next(n: Int): Size { last(Mark { v: 1 }) }
+fn count(m: Mark): Mark { if next(1).v > 1 { m } else { m } }
+fn last(m: Mark): Size { next(1) }";
+    saved(&mut cb, "main", start).await;
+    gives(&saved(&mut cb, "main", "type Mark = { v: Text }").await, &["~ Mark", "> count", "> last"], &["next"]);
+    cb.fork("main", "side").await.unwrap();
+    let last = "fn last(m: Mark): Size { if count(m).v > 1 { Size { v: \"a\" } } else { last(m) } }";
+    for src in ["type Mark = { v: Int }", "type Size = { v: Text }", last] {
+        saved(&mut cb, "side", src).await;
+    }
+    let r = cb.merge("side", "main", "agent:a").await.unwrap();
+    assert_eq!(told(&r), ["next: it fits again, but `count` would not: mismatched types, expected `Text`, found `Int`; it stays on the old `Size` and `last`"]);
+}
+
+#[tokio::test]
+async fn a_to_do_does_not_wait_for_one_that_waits_for_it() {
+    let mut cb = fresh().await;
+    let start = "type Size = { v: Int }
+type Mark = { v: Int }
+type Line = { v: Int }
+fn first(): Mark { second(Size { v: 1 }) }
+fn second(s: Size): Mark { if Text.length(Show.show(s)) > 1 { first() } else { second(s) } }
+fn count(): Int { first().v + 1 }
+fn line(): Line { let s = Size { v: 1 }; let m = Mark { v: 1 }; Line { v: 1 } }";
+    saved(&mut cb, "main", start).await;
+    gives(&saved(&mut cb, "main", "type Size = { v: Text }\ntype Line = { v: Text }").await, &["~ Size", "~ Line", "> second"], &["first", "line"]);
+    // Both could go on together, but for `count`. `line` still stays on the old `Line`.
+    let r = saved(&mut cb, "main", "type Size = { v: Int }\ntype Mark = { v: Text }").await;
+    assert_eq!(
+        told(&r),
+        [
+            "first: it fits again, but `count` would not: mismatched types, expected `Int`, found `Text`",
+            "line: mismatched types, expected `Text`, found `Int`",
+            "second: it uses `first`, which has to follow first",
+        ]
+    );
+
+    // In a merge, where one that was left behind before can't follow what the other side wrote.
+    let mut cb = fresh().await;
+    let start = "type Mark = { v: Int }
+type Size = { v: Int, m: Mark }
+fn size(): Size { Size { v: 1, m: Mark { v: 1 } } }
+fn first(): Mark { if 1 > 2 { second(size()) } else { third() } }
+fn second(s: Size): Mark { third() }
+fn third(): Mark { first() }";
+    saved(&mut cb, "main", start).await;
+    cb.fork("main", "side").await.unwrap();
+    saved(&mut cb, "main", "type Mark = { v: Text }").await;
+    saved(&mut cb, "side", "type Size = { v: Text, m: Mark }\nfn second(s: Size): Mark { first() }").await;
+    let r = cb.merge("side", "main", "agent:a").await.unwrap();
+    assert_eq!(
+        told(&r),
+        [
+            "first: it uses `size`, which has to follow first; it stays on the old `second` and `Mark`",
+            "second: it uses `first`, which has to follow first; it stays on the old `Mark` and `Size`",
+        ]
+    );
+}
+
+/// Code that uses something which is gone can't follow anything until somebody changes it. Its to-do
+/// says so, whatever else moved, and it keeps nothing else from going on.
+#[tokio::test]
+async fn code_that_uses_what_is_gone_is_in_nobodys_way() {
+    let gone = "total: uses `kept`, which is gone; it keeps running the old version until you change it";
+    let start = "type Money = { cents: Int }
+fn base(): Money { Money { cents: 1 } }
+fn kept(m: Money): Int { 1 }
+fn total(): Int { kept(base()) }";
+    let (money, base) = ("type Money = { cents: Text }", "fn base(): Money { Money { cents: \"1\" } }");
+
+    let mut cb = fresh().await;
+    saved(&mut cb, "main", start).await;
+    gives(&saved(&mut cb, "main", money).await, &["~ Money", "> kept"], &["base", "total"]);
+    deleted(&mut cb, "kept").await;
+    let r = saved(&mut cb, "main", base).await;
+    gives(&r, &["~ base"], &["total"]);
+    assert_eq!(told(&r), [gone]);
+
+    // Its name may hold something else first.
+    let mut cb = fresh().await;
+    saved(&mut cb, "main", start).await;
+    saved(&mut cb, "main", money).await;
+    let r = saved(&mut cb, "main", &format!("{base}\nfn kept(n: Int): Int {{ n }}")).await;
+    gives(&r, &["~ base", "~ kept"], &["total"]);
+    assert_eq!(told(&deleted(&mut cb, "kept").await), [gone]);
+}
+
+/// What had to wait for something goes on with it, in the same edit.
+#[tokio::test]
+async fn one_goes_on_with_what_it_waited_for() {
+    let mut cb = fresh().await;
+    let start = "type Size = { v: Int }
+type Mark = { v: Int }
+fn same(s: Size): Size { s }
+fn size(): Int { same(Size { v: 1 }).v + 1 }";
+    saved(&mut cb, "main", start).await;
+    gives(&saved(&mut cb, "main", "type Size = { v: Text }").await, &["~ Size", "> same"], &["size"]);
+    let marks = "fn mark(s: Size): Mark { Mark { v: 1 } }
+fn same(s: Size): Size { if mark(s).v + 1 > 1 { s } else { s } }";
+    saved(&mut cb, "main", marks).await;
+    gives(&saved(&mut cb, "main", "type Mark = { v: Text }").await, &["~ Mark"], &["mark"]);
+    // `same` has to stay on the old `Mark`, and follows `Size` all the same.
+    gives(&saved(&mut cb, "main", "type Size = { v: Int }").await, &["~ Size", "> mark", "> same", "> size"], &[]);
+}
+
+/// What code was written with may have gone back to its older types: this has to follow first.
+#[tokio::test]
+async fn a_merge_says_what_to_begin_with_where_a_type_went_back() {
+    let start = "type Size = { v: Int }
+type Page = { n: Int }
+fn page(s: Size): Page { Page { n: 1 } }
+fn same(p: Page): Page { p }
+fn line(): Page { same(page(Size { v: 1 })) }";
+    let mut cb = fresh().await;
+    saved(&mut cb, "main", start).await;
+    gives(&saved(&mut cb, "main", "type Size = { v: Text }").await, &["~ Size", "> page"], &["line"]);
+    cb.fork("main", "side").await.unwrap();
+    saved(&mut cb, "side", "type Page = { n: Text }").await;
+    saved(&mut cb, "side", "type Size = { v: Int }").await;
+    let r = cb.merge("side", "main", "agent:a").await.unwrap();
+    assert_eq!(
+        told(&r),
+        [
+            "line: it uses `page`, which has to follow first; it stays on the old `same` and `Page`",
+            "page: mismatched types, expected `Text`, found `Int`; it stays on the old `Page`",
+        ]
+    );
+}
+
+/// Nor has anything to wait for what stays after all.
+#[tokio::test]
+async fn one_goes_on_beside_what_has_to_stay() {
+    let mut cb = fresh().await;
+    let start = "type Mark = { v: Int }
+fn one(): Int { 1 }
+fn mark(n: Int): Mark { if one() > n { mark(n) } else { mark(n + 1) } }
+fn count(m: Mark): Int { m.v + 1 }
+fn both(): Int { count(mark(1)) }
+fn size(): Int { mark(1).v + one() }";
+    saved(&mut cb, "main", start).await;
+    let r = saved(&mut cb, "main", "type Mark = { v: Text }\nfn one(): Text { \"1\" }").await;
+    gives(&r, &["~ Mark", "~ one"], &["count", "mark", "size"]);
+    // `size` fits only the old `Mark`, which `mark` gives as long as it can't go on.
+    let r = saved(&mut cb, "main", "fn one(): Int { 2 }").await;
+    gives(&r, &["~ one", "> size"], &["mark"]);
+    assert_eq!(told(&r), ["mark: it fits again, but `both` would not: it uses `count`, which has to follow first"]);
+
+    // What stays may follow a part, which is all that others need.
+    let mut cb = fresh().await;
+    let start = "type Mark = { v: Int }
+fn one(): Int { 1 }
+fn two(): Int { 2 }
+fn mark(): Mark { if two() > 1 { mark() } else { mark() } }
+fn count(m: Mark): Int { if one() > 1 { 1 } else { total() } }
+fn total(): Int { count(mark()) }";
+    saved(&mut cb, "main", start).await;
+    gives(&saved(&mut cb, "main", "fn one(): Text { \"1\" }").await, &["~ one", "> total"], &["count"]);
+    let r = saved(&mut cb, "main", "type Mark = { v: Text }\nfn two(): Text { \"2\" }").await;
+    gives(&r, &["~ Mark", "~ two", "> count"], &["mark", "total"]);
+    let r = saved(&mut cb, "main", "type Mark = { v: Int }\nfn two(): Int { 3 }").await;
+    gives(&r, &["~ Mark", "~ two", "> count", "> mark", "> total"], &["count"]);
+}
+
+/// Code goes on also where other code stays for that which is on an older version of something anyway.
+#[tokio::test]
+async fn what_is_behind_anyway_is_in_nobodys_way() {
+    let mut cb = fresh().await;
+    let start = "type Size = { v: Int }
+type Mark = { v: Int }
+fn next(s: Size): Size { same(Size { v: 1 }) }
+fn same(s: Size): Size { if Text.length(Show.show(s)) > 1 { next(s) } else { s } }
+fn size(m: Mark): Size { same(Size { v: 1 }) }
+fn mark(m: Mark): Mark { let s = size(m); if Text.length(Show.show(s)) > 1 { m } else { m } }";
+    saved(&mut cb, "main", start).await;
+    gives(&saved(&mut cb, "main", "type Size = { v: Text }").await, &["~ Size"], &["next", "same", "size"]);
+    // `mark` shows the old `Size` that it gets from `size`.
+    let r = saved(&mut cb, "main", "type Mark = { v: Text }\nfn next(s: Size): Size { s }").await;
+    gives(&r, &["~ Mark", "~ next", "> same"], &["mark"]);
+    assert_eq!(told(&r), ["mark: it uses `size`, which has to follow first"]);
+}
+
+#[tokio::test]
+async fn what_an_edit_deletes_is_in_nobodys_way() {
+    let start = "type Size = { v: Int }
+fn made(): Size { Size { v: 1 } }
+fn one(): Size { made() }
+fn next(): Int { one().v + 1 }";
+    let mut cb = fresh().await;
+    saved(&mut cb, "main", start).await;
+    gives(&saved(&mut cb, "main", "type Size = { v: Text }").await, &["~ Size"], &["made", "one"]);
+    let made = "fn made(): Size { Size { v: \"a\" } }";
+    gives(&saved(&mut cb, "main", made).await, &["~ made"], &["one"]);
+    gives(&deleted(&mut cb, "next").await, &["> one", "- next"], &[]);
+
+    // Nor does it follow what the same edit changes.
+    let mut cb = fresh().await;
+    saved(&mut cb, "main", start).await;
+    let all = EditRequest { deletes: vec!["next".into()], ..source(&format!("type Size = {{ v: Text }}\n{made}")) };
+    gives(&cb.edit("main", &all).await.unwrap(), &["~ Size", "~ made", "> one", "- next"], &[]);
+    saved(&mut cb, "main", "type Row = { n: Int }\ntype Page = { row: Row }\ntable rows: Table<Int, Row>").await;
+    let all = EditRequest { deletes: vec!["Page".into(), "rows".into()], ..source("type Row = { n: Text }") };
+    gives(&cb.edit("main", &all).await.unwrap(), &["~ Row", "- Page", "- rows"], &[]);
 }

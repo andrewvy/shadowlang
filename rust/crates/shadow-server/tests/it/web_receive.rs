@@ -66,7 +66,8 @@ fn up.form(req: Request): Result<List<Text>, HttpError> / {Receive} { Request.re
 fn up.save(req: Request): Result<Text, HttpError> / {Db, Receive} {
   let sent = Files.receive(req)?;
   let files = List.map(Request.files(sent), fn(f: Upload) => "${f.field}/${f.filename}/${f.contentType}/${f.size}/${Files.save(f)}");
-  Ok(Option.withDefault(Request.form(sent, "title"), "untitled") ++ " " ++ Text.join(files, " "))
+  let tags = Text.join(List.map(Request.formAll(sent, "tag"), fn(t: Text) => "+" ++ t), "");
+  Ok(Option.withDefault(Request.form(sent, "title"), "untitled") ++ tags ++ " " ++ Text.join(files, " "))
 }
 fn up.file(req: Request): Response { Response.file(Option.withDefault(Request.param(req, "h"), ""), "application/octet-stream") }
 
@@ -258,6 +259,30 @@ async fn a_form_gives_its_fields_and_files_in_order() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_form_whose_files_are_saved_has_all_fields_of_a_name() {
+    let fx = start(web::local()).await;
+    let tag = |t: &str| format!("--edge\r\ncontent-disposition: form-data; name=\"tag\"\r\n\r\n{t}\r\n").into_bytes();
+    let body = [tag("sea"), tag("sun"), form("Trip", &[("a.mp4", b"abc")])].concat();
+    assert_eq!(fx.send("/save", FORM, body).await, (200, format!("Trip+sea+sun doc/a.mp4/video/mp4/3/{}", sha(b"abc"))));
+    fx.srv.stop().await;
+}
+
+/// The files of a form that is read as it arrives may be larger than memory, and its texts are held there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_texts_of_a_form_that_is_read_in_parts_have_a_limit() {
+    let fx = start(web::local()).await;
+    let text = "a".repeat(5 * MIB);
+    let (status, body) = fx.send("/save", FORM, form(&text, &[("a.mp4", b"abc")])).await;
+    assert!(status == 200 && body.starts_with(&text) && body.ends_with(&sha(b"abc")), "{status} {}", body.len());
+    let twice = [form(&text, &[]).strip_suffix(b"--edge--\r\n").unwrap(), &form(&format!("{text}b"), &[])].concat();
+    for path in ["/save", "/form"] {
+        let (status, body) = fx.send(path, FORM, twice.clone()).await;
+        assert!(status == 413 && body.contains("the fields of the form have more than 10 MiB of text"), "{path}: {status} {}", &body[..body.len().min(200)]);
+    }
+    fx.srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn files_are_saved_as_they_arrive_and_served_in_parts() {
     let fx = start(ServeOptions { request_memory: Some(16 * MIB), ..web::local() }).await;
     let (large, small) = (noise(41 * MIB + 5), b"small".to_vec());
@@ -282,6 +307,16 @@ async fn files_are_saved_as_they_arrive_and_served_in_parts() {
     let (status, body) = fx.send("/save", "video/mp4", large.clone()).await;
     assert_eq!((status, body), (200, format!("untitled //video/mp4/{}/{}", large.len(), sha(&large))));
     fx.parts(11).await;
+
+    // One whose parts are not all there any more breaks off.
+    let mut parts = fx.keys("data/prod/blobs/parts/").await;
+    parts.sort();
+    fx.store.delete(parts.last().unwrap()).await.unwrap();
+    for http in [&fx.http, &reqwest::Client::builder().http2_prior_knowledge().build().unwrap()] {
+        let r = http.get(format!("{}/files/{}", fx.base, sha(&large))).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        assert!(r.bytes().await.is_err());
+    }
     fx.srv.stop().await;
 }
 

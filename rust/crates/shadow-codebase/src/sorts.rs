@@ -32,6 +32,13 @@ fn alike(a: Kind, b: Kind) -> bool {
 }
 
 impl Codebase {
+    /// Why `n`, which is `h`, can't follow a name that it was written with, whatever that holds now
+    /// says.
+    pub(crate) fn apart(&self, ns: &NsMap, refs: &Refs, declared: &Declared, n: &str, h: &str) -> Option<String> {
+        let used = self.info_of_code(h).into_iter().flat_map(|i| i.deps.clone()).chain(self.members_used(h));
+        used.filter_map(|x| Some((self.kind_of(&x)?, x))).find_map(|(was, x)| self.other_sort(ns, refs, declared, n, (&x, was)))
+    }
+
     /// Why `n` can't go on where it refers to `x`, which is a `was`: a name that it was written with
     /// holds another sort of thing now, in `ns` or among what the edit writes.
     pub(crate) fn other_sort(&self, ns: &NsMap, refs: &Refs, declared: &Declared, n: &str, (x, was): (&String, Kind)) -> Option<String> {

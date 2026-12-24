@@ -11,6 +11,7 @@ use crate::eval::{EffectHandler, Error, R, Runtime, Wait, fail};
 use crate::http::{http_error, lookup};
 use crate::memory;
 use crate::multipart::{self, Event, Form};
+use crate::router::bytes_text;
 use crate::value::{Fields, Value, show_value};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -90,7 +91,7 @@ pub fn to_stream(req: &Value, content_type: &str) -> Value {
         Value::Obj(f) => (**f).clone(),
         _ => Fields::new(),
     };
-    for k in ["form", "files", crate::http::BODY_BYTES] {
+    for k in ["form", crate::http::FORM_ALL, "files", crate::http::BODY_BYTES] {
         f.shift_remove(k);
     }
     f.insert("body".into(), Value::text(""));
@@ -136,7 +137,7 @@ pub(crate) fn wire_body(req: &Value) -> (String, Arc<Vec<u8>>) {
         })
         .collect();
     let (ct, body) = multipart::write(
-        fields.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        fields.iter().map(|(k, v)| (k.as_str(), crate::http::as_sent(v))),
         files.iter().map(|(field, name, ct, b)| (field.as_str(), name.as_str(), ct.as_str(), b.as_slice())),
     );
     (ct, Arc::new(body))
@@ -187,7 +188,7 @@ impl Reader<'_> {
         if !multipart::is_form(&self.content_type) {
             return Err(http_error(415, "send a form as multipart/form-data"));
         }
-        Form::new(&self.content_type).ok_or_else(|| http_error(400, "the form's content type names no boundary"))
+        Form::new(&self.content_type, multipart::MAX_TEXT).map_err(|why| http_error(400, &why))
     }
 
     /// Read a form to its end, or until `each` says false for one of its fields or files.
@@ -202,7 +203,7 @@ impl Reader<'_> {
                 Err(e) => return Ok(Err(e)),
             };
             let Some(part) = part else {
-                return Ok(if form.done() { Ok(()) } else { Err(http_error(400, "the form ends before its last boundary")) });
+                return Ok(form.end().map_err(|why| http_error(400, &why)));
             };
             let mut events = vec![];
             let fed = form.feed(&part, &mut events);
@@ -220,8 +221,8 @@ impl Reader<'_> {
     }
 }
 
-fn field_too_large(name: &str) -> Value {
-    http_error(413, &format!("the field {name:?} is larger than {} bytes", multipart::MAX_FIELD))
+fn too_much_text() -> Value {
+    http_error(413, &format!("the fields of the form have more than {} of text", bytes_text(multipart::MAX_TEXT as u64)))
 }
 
 /// A file being saved as it arrives. The handler keeps its parts under an id until the whole
@@ -337,7 +338,7 @@ impl Runtime {
         if op == "Request.readForm" {
             let done = body.events(|e| {
                 let part = match e {
-                    Event::Field { name, value: None } => return Ok(Err(field_too_large(&name))),
+                    Event::Field { value: None, .. } => return Ok(Err(too_much_text())),
                     Event::Field { name, value: Some(v) } => Value::ctor("FormField", vec![Value::text(name), Value::text(v)]),
                     Event::FileStart { field, filename, content_type } => {
                         Value::ctor("FileStart", vec![Value::text(field), Value::text(filename), Value::text(content_type)])
@@ -385,19 +386,14 @@ impl Runtime {
     /// The request with its files saved: `Request.form`, `Request.files` and `Request.file` read
     /// it as they read any form.
     fn receive_files(&self, req: &Value, body: &Reader) -> R<Value> {
-        let mut form = Fields::new();
+        let mut form = vec![];
         let mut files = vec![];
         let done = if multipart::is_form(&body.content_type) {
             let mut saving: Option<Saving> = None;
             body.events(|e| {
                 match e {
-                    Event::Field { name, value: None } => return Ok(Err(field_too_large(&name))),
-                    // The first of a name wins, as in a form that is read whole.
-                    Event::Field { name, value: Some(v) } => {
-                        if !form.contains_key(name.as_str()) {
-                            form.insert(name.as_str().into(), Value::text(v));
-                        }
-                    }
+                    Event::Field { value: None, .. } => return Ok(Err(too_much_text())),
+                    Event::Field { name, value: Some(v) } => form.push((name, v)),
                     Event::FileStart { field, filename, content_type } => saving = Some(Saving::new(self, &field, &filename, &content_type)),
                     Event::File(b) => {
                         if let Some(s) = &mut saving {
@@ -437,7 +433,7 @@ impl Runtime {
         f.shift_remove(STREAMED);
         f.shift_remove(crate::http::BODY_BYTES);
         f.insert("body".into(), Value::text(""));
-        f.insert("form".into(), Value::obj(form));
+        crate::http::keep_form(&mut f, form);
         f.insert("files".into(), Value::list(files));
         Ok(Value::ctor("Ok", vec![Value::obj(f)]))
     }

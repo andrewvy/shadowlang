@@ -359,6 +359,19 @@ at /send
 ## send: leave by reload
 asks POST /json application/json {}
 
+## several: open /several
+at /several
+
+## several: nothing
+asks POST /json application/json {"day":[],"out":[],"sizes":[],"mail":[],"name":null}
+focus ok
+
+## several: one of each
+asks POST /json application/json {"day":["mon"],"out":["a"],"sizes":["M"],"alone":"1","mail":["a"],"name":null}
+
+## several: several
+asks POST /json application/json {"day":["tue"],"out":[],"sizes":["S","M"],"mail":[],"name":null}
+
 ## auto: open /auto
 at /auto
 
@@ -1426,6 +1439,8 @@ waits 60000
 +     two
 +   <form live-on="submit:9">
 +    <input name="x" value="1"> = "1"
++    <input name="y" value="2"> = "2"
++    <input name="y"> = ""
 +    <button id="sb" name="by" value="q">
 +     send
 +   <input type="checkbox" id="c" checked="" live-on="change:11"> = true
@@ -1474,7 +1489,7 @@ waits 60000
 +     it
 
 ## app: submit
-asks sent {"t":"ev","v":3,"id":9,"n":7,"x":{"x":"1","by":"q"}}
+asks sent {"t":"ev","v":3,"id":9,"n":7,"x":{"x":"1","y":["2",""],"by":"q"}}
 focus sb
 
 ## app: check
@@ -1524,9 +1539,16 @@ waits 60000
 asks sent {"t":"resync"}
 waits 60000
 
+## app: more than fits in a message
++  <p class="live-error" live-note="" role="alert">
++   too long to be sent
+
 ## app: all of it again
 waits 60000
 focus none
+-  <p class="live-error" live-note="" role="alert">
+-   too long to be sent
++  <p class="live-error" live-note="" role="alert" hidden="">
 -   <h1>
 -    title
 -   <input id="i" value="server2" live-on="input:3 keydown:4 focus:5"> = "server2"
@@ -1538,6 +1560,8 @@ focus none
 -     new
 -   <form live-on="submit:9">
 -    <input name="x" value="1"> = "1"
+-    <input name="y" value="2"> = "2"
+-    <input name="y"> = ""
 -    <button id="sb" name="by" value="q">
 -     send
 -   <input type="checkbox" id="c" checked="" live-on="change:11"> = false
@@ -1558,6 +1582,7 @@ focus none
 
 ## app: an error
 waits 60000
+-  <p class="live-error" live-note="" role="alert" hidden="">
 +  <p class="live-error" live-note="" role="alert">
 +   oh no
 

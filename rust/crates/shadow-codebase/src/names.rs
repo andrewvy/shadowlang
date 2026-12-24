@@ -423,7 +423,8 @@ impl<'a> Refs<'a> {
         self.now.get(name).map_or(name, String::as_str)
     }
 
-    fn was<'b>(&'b self, name: &'b str) -> &'b str {
+    /// What a name of now was before the edit.
+    pub(crate) fn was<'b>(&'b self, name: &'b str) -> &'b str {
         self.was.get(name).map_or(name, String::as_str)
     }
 
@@ -444,6 +445,11 @@ impl<'a> Refs<'a> {
     /// `of` stays on the older versions that it refers to after all.
     pub(crate) fn hold_back(&mut self, of: &str) {
         self.but.iter_mut().for_each(|but| _ = but.insert(of.to_string()));
+    }
+
+    /// `of` follows the names that it was written with after all.
+    pub(crate) fn let_go(&mut self, of: &str) {
+        self.but.iter_mut().for_each(|but| _ = but.remove(of));
     }
 
     /// Does the edit take this name away?
