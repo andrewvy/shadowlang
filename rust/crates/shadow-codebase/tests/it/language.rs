@@ -1106,18 +1106,23 @@ async fn a_type_is_not_in_an_effect_of_its_own_functions() {
 #[tokio::test]
 async fn only_a_type_is_the_type_of_something() {
     let mut cb = codebase().await;
-    let declared = "signal picked: List<Int>\norigin Api = \"https://api.example.com\"\ntrait Area<a> { fn area(x: a): Int }\n";
+    let declared = "signal picked: List<Int>\norigin Api = \"https://api.example.com\"\ntrait Area<a> { fn area(x: a): Int }\ntype U = { a: Int }\ntable users: Table<Text, U>";
     assert_eq!(edit(&mut cb, declared).await, Ok(false));
     for (src, says, help) in [
         ("fn f(x: picked): Int { 1 }", "S0202 `picked` is a signal, not a type [picked]", "the type of `picked` is `Signal<List<Int>>`"),
         ("type T = { a: Int, b: Option<picked> }", "S0202 `picked` is a signal, not a type [picked]", "the type of `picked` is `Signal<List<Int>>`"),
         ("fn f(): Api { Api }", "S0202 `Api` is an origin, not a type [Api]", "the type of `Api` is `Origin`"),
         ("fn f(x: Area): Int { 1 }", "S0202 `Area` is a trait, not a type [Area]", "take a type parameter, as in `fn f<a: Area>(x: a)`"),
+        ("fn f(xs: List<users>): Int { 1 }", "S0202 `users` is a table, not a type [users]", "the type of a table is what its declaration says"),
         ("fn f(xs: List<Show>): Int { 1 }", "S0202 `Show` is a trait, not a type [Show]", "take a type parameter, as in `fn f<a: Show>(x: a)`"),
     ] {
         let e = refused(&mut cb, src).await;
         assert_eq!(placed(src, &e), says);
         assert!(e["help"][0]["message"].as_str().unwrap().contains(help), "{e}");
+    }
+    for effect in ["Db", "Fail<Text>"] {
+        let e = refused(&mut cb, &format!("fn f(x: {effect}): Int {{ 1 }}")).await;
+        assert!(e["id"] == "S0330" && e["message"].as_str().unwrap().ends_with("is an effect, not a type"), "{e}");
     }
     assert_eq!(edit(&mut cb, "fn f(): Origin { Api }\nfn g(): Signal<List<Int>> { picked }\nfn h(x: Area<Int>): Int { x.area(1) }").await, Ok(false));
 }

@@ -4614,6 +4614,8 @@ impl<'e> Checker<'e> {
             } else {
                 format!("pass one of its fields, or write `impl AttributeValue<{shown}> {{ ... }}`")
             })]
+        } else if trait_ == "AttributeValue" && matches!(x, Type::List { a } if matches!(self.known(a), Type::Text)) {
+            vec![self.as_one_text()]
         } else if matches!(x, Type::Bool) && trait_ == "Render" {
             vec![Help::msg("turn it into text first, as in `{if done { \"yes\" } else { \"no\" }}`")]
         } else {

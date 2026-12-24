@@ -183,11 +183,42 @@ impl Place<'_> {
 
 impl Place<'_> {
     pub(super) fn definitions(&self) -> Found {
-        self.after_signature().or_else(|| self.member()).or_else(|| self.type_declaration()).or_else(|| self.after_a_name()).or_else(|| self.top())
+        self.after_signature()
+            .or_else(|| self.effects_alone())
+            .or_else(|| self.member())
+            .or_else(|| self.type_declaration())
+            .or_else(|| self.after_a_name())
+            .or_else(|| self.top())
+    }
+
+    /// `fn a(): Int {Db} { 1 }`, with the effects where the body would stand.
+    fn effects_alone(&self) -> Found {
+        let open = match self.around(self.at) {
+            Some((open, close)) if self.t(close + 1).is_sym("{") => open,
+            None if self.is(0, "{") && self.is(-1, "}") => self.around(self.at - 1)?.0,
+            _ => return None,
+        };
+        let close = self.close_of(open);
+        let is_part = |t: &Tok| matches!(t.t, T::Ident | T::Text) || t.t == T::Sym && matches!(t.v.as_str(), "," | "." | "<" | ">" | "*");
+        if !self.t(open).is_sym("{") || !upper(self.t(open + 1)) || !self.toks[open + 1..close].iter().all(is_part) {
+            return None;
+        }
+        // All of a signature stands before them.
+        let mut i = open.checked_sub(1)?;
+        while !self.t(i).is_ident("fn") {
+            match self.t(i) {
+                t if super::closes(t) => i = self.around(i)?.0,
+                t if t.t == T::Sym && matches!(t.v.as_str(), "{" | ";" | "=>" | "/") => return None,
+                _ => {}
+            }
+            i = i.checked_sub(1)?;
+        }
+        let help = maybe("write `/ {..}`", vec![insert(self.t(open).pos, "/ ")]);
+        says("the effects of a function follow a `/`", self.span(open, close + 1), "expected `/` before this", vec![help])
     }
 
     /// `fn a(): Int = 1`, `fn a(): Int => 1`, `fn a(): Int with Db`, `fn a(x: Int = 1)`,
-    /// `test a = b` and `type P = { a: Int = 1 }`.
+    /// `test a = b`, `type P = { a: Int = 1 }` and `type P = { a: Int default 1 }`.
     fn after_signature(&self) -> Found {
         let t = self.tok(0)?;
         let result = self.after(What::Type).is_some_and(|first| self.is_result(first));
@@ -219,7 +250,7 @@ impl Place<'_> {
             };
             return says("the effects of a function follow a `/`", t.span(), "expected `{` or `/ {..}`", vec![maybe("write `/ {..}`", edits)]);
         }
-        let (open, _) = self.around(self.at).filter(|_| t.is_sym("="))?;
+        let (open, _) = self.around(self.at).filter(|_| t.is_sym("=") || t.is_ident("default"))?;
         let of = self.after(What::Type);
         if let Some(first) = of.filter(|_| self.t(open).is_sym("{")) {
             let (field, value, end) = (first - 2, self.at + 1, self.end_of_value(self.at + 1));

@@ -1451,20 +1451,21 @@ async fn fix_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str, lin
     if ne > 0 || nw > 0 {
         let rest: Vec<&Value> = errors.iter().chain(warns.iter()).copied().collect();
         let helps = |d: &Value| d.get("help").and_then(Value::as_array).cloned().unwrap_or_default();
-        let manual = rest
-            .iter()
-            .filter(|d| {
-                helps(d).iter().any(|h| {
-                    h.get("edits").and_then(Value::as_array).is_some_and(|e| !e.is_empty()) && h.get("applicability").and_then(Value::as_str) != Some("machine")
-                })
-            })
-            .count();
+        // What this run was not asked to apply. What it was asked for and left out was in vain.
+        let has = |d: &Value, how: &str, flag: &str| {
+            let edits = |h: &Value| h.get("edits").and_then(Value::as_array).is_some_and(|e| !e.is_empty());
+            !a.on(flag) && helps(d).iter().any(|h| edits(h) && h.get("applicability").and_then(Value::as_str) == Some(how))
+        };
+        let (maybe, holes) = (|d: &Value| has(d, "maybe", "maybe"), |d: &Value| has(d, "placeholder", "holes"));
+        let manual = rest.iter().filter(|d| maybe(d) || holes(d)).count();
         if manual > 0 {
-            let holes = rest.iter().any(|d| helps(d).iter().any(|h| h.get("applicability").and_then(Value::as_str) == Some("placeholder")));
-            human.push(format!(
-                "  {manual} of them have a suggested edit that needs a look: `shadow fix {lf} --maybe{}` applies it, or `shadow lint {lf}` shows it",
-                if holes { " --holes" } else { "" }
-            ));
+            let flags = [(a.on("maybe") || rest.iter().any(|d| maybe(d)), " --maybe"), (a.on("holes") || rest.iter().any(|d| holes(d)), " --holes")];
+            let flags: String = flags.iter().filter(|(given, _)| *given).map(|(_, flag)| *flag).collect();
+            human.push(if manual == 1 {
+                format!("  1 of them has a suggested edit that needs a look: `shadow fix {lf}{flags}` applies it, or `shadow lint {lf}` shows it")
+            } else {
+                format!("  {manual} of them have suggested edits that need a look: `shadow fix {lf}{flags}` applies them, or `shadow lint {lf}` shows them")
+            });
         } else {
             human.push(format!("  `shadow lint {lf}` shows them"));
         }

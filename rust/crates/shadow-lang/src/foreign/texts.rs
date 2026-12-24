@@ -58,8 +58,8 @@ pub(crate) struct NoEscape {
     /// How long it is with what it is about, in UTF-16.
     pub len: usize,
     pub help: String,
-    /// What to write instead: from .. to, counted from the backslash in UTF-16.
-    pub edits: Vec<(usize, usize, String)>,
+    /// What to write instead, counted from the backslash.
+    pub edits: Edits,
 }
 
 /// What to say of the backslash at the start of `rest`, which starts no escape. `rest` goes on to
@@ -98,6 +98,58 @@ pub(crate) fn no_escape(rest: &str) -> NoEscape {
         left = &left[len..];
     }
     NoEscape { len: units(&rest[..len]), help, edits }
+}
+
+/// Edits of a text: from .. to, counted in UTF-16, and what goes there.
+type Edits = Vec<(usize, usize, String)>;
+
+/// Where the values stand in a text that has them in braces, `n {x}`, and what to write there. A
+/// brace that stands for itself is `{{`. None if it isn't clear what is a value, or if one says how
+/// it is written, as in `{x:.2f}`.
+pub(crate) fn in_braces(text: &str) -> Option<Edits> {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let is = |i: usize, c: char| units.get(i) == Some(&(c as u16));
+    let (mut edits, mut i) = (vec![], 0);
+    while i < units.len() {
+        if is(i, '$') && is(i + 1, '{') {
+            return None;
+        }
+        if is(i, '{') && is(i + 1, '{') || is(i, '}') && is(i + 1, '}') {
+            edits.push((i, i + 1, String::new()));
+            i += 2;
+        } else if is(i, '{') {
+            let inside = units[i + 1..].iter().position(|c| *c == '}' as u16)?;
+            let value = String::from_utf16(&units[i + 1..i + 1 + inside]).ok()?;
+            if value.trim().is_empty() || value.contains(['{', ':', '!', '=', '"', '\'']) {
+                return None;
+            }
+            edits.push((i, i, "$".into()));
+            i += inside + 2;
+        } else {
+            i += 1;
+        }
+    }
+    Some(edits)
+}
+
+/// The same for `n $x`.
+pub(crate) fn marked(text: &str) -> Option<Edits> {
+    let (mut edits, mut at) = (vec![], 0);
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let name = rest.strip_prefix('$').map_or("", |r| &r[..r.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(r.len())]);
+        if name.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            edits.push((at, at + 1 + name.len(), format!("${{{name}}}")));
+            rest = &rest[1 + name.len()..];
+            at += 1 + name.len();
+        } else if rest.starts_with("$$") {
+            return None;
+        } else {
+            rest = &rest[c.len_utf8()..];
+            at += c.len_utf16();
+        }
+    }
+    Some(edits)
 }
 
 /// How the attribute `name` is written so that the values in its quoted `text`, `${..}`, are put

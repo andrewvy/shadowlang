@@ -170,7 +170,7 @@ pub const FUNCTIONS: &[(&str, &str, Here)] = &[
     ("Set", "merge concat", Named("Set.union")),
     ("Set", "map filter fold reduce forEach each any all", Written("go through `Set.toList(s)`")),
     ("Table", "set save upsert store write", Named("Table.put")),
-    ("Table", "all list findAll scan values toList getAll", Named("Table.rows")),
+    ("Table", "all list findAll scan values toList getAll entries items", Named("Table.rows")),
     ("Table", "findById lookup read fetch load", Named("Table.get")),
     (
         "Table",
@@ -244,6 +244,7 @@ pub const FUNCTIONS: &[(&str, &str, Here)] = &[
     ("Response", "redirectTo seeOther found", Named("Response.redirect")),
     ("Response", "unauthenticated", Named("Response.unauthorized")),
     ("Router", "of from new create make", Named("Router.routes")),
+    ("Router", "route add on", Written("`Router.routes([Route.get(\"/\", home)])` takes all the routes, in a list")),
     ("Router", "get", Named("Route.get")),
     ("Router", "post", Named("Route.post")),
     ("Router", "put", Named("Route.put")),
@@ -455,6 +456,14 @@ pub(crate) fn made_new(name: &str) -> Option<String> {
         (_, Named(n)) => format!("write `{n}(..)`"),
         (_, Written(how)) => how.into(),
     })
+}
+
+/// What `name!(..)` is here, which a macro does elsewhere: another name for it, or how it is written.
+pub(crate) fn called_with_a_mark(name: &str) -> Option<Here> {
+    match name {
+        "vec" => Some(Written(A_LIST)),
+        _ => function("", name),
+    }
 }
 
 /// What `name(..)` means, written without a module.
