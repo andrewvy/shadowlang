@@ -307,6 +307,16 @@ async fn files_are_saved_as_they_arrive_and_served_in_parts() {
     let (status, body) = fx.send("/save", "video/mp4", large.clone()).await;
     assert_eq!((status, body), (200, format!("untitled //video/mp4/{}/{}", large.len(), sha(&large))));
     fx.parts(11).await;
+
+    // One whose parts are not all there any more breaks off.
+    let mut parts = fx.keys("data/prod/blobs/parts/").await;
+    parts.sort();
+    fx.store.delete(parts.last().unwrap()).await.unwrap();
+    for http in [&fx.http, &reqwest::Client::builder().http2_prior_knowledge().build().unwrap()] {
+        let r = http.get(format!("{}/files/{}", fx.base, sha(&large))).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        assert!(r.bytes().await.is_err());
+    }
     fx.srv.stop().await;
 }
 

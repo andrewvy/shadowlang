@@ -5,6 +5,7 @@
 mod away;
 mod background;
 mod bind_fallback;
+mod broken_off;
 mod compile_warm;
 mod follow;
 mod gc;

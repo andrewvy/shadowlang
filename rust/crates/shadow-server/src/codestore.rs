@@ -143,10 +143,10 @@ pub struct CodeStoreUsage {
 
 /// Streams handed out as `passthrough` ids, until the server sends them (or they go stale).
 #[derive(Default)]
-pub struct Streams(Mutex<HashMap<String, (Body, Instant)>>);
+pub struct Streams(Mutex<HashMap<String, (crate::server::Body, Instant)>>);
 
 impl Streams {
-    pub(crate) fn keep(&self, body: Body) -> String {
+    pub(crate) fn keep(&self, body: crate::server::Body) -> String {
         let id = hex::encode(rand::random::<[u8; 16]>());
         let mut m = self.0.lock().unwrap();
         m.retain(|_, (_, at)| at.elapsed() < STREAM_TTL);
@@ -154,7 +154,7 @@ impl Streams {
         id
     }
 
-    pub fn take(&self, id: &str) -> Option<Body> {
+    pub(crate) fn take(&self, id: &str) -> Option<crate::server::Body> {
         self.0.lock().unwrap().remove(id).map(|(b, _)| b)
     }
 }
@@ -295,13 +295,13 @@ pub async fn response_of(res: hyper::Response<Body>, streams: &Streams) -> Value
                 Ok(t) => shadow_runtime::http::resp(status, hs, t, vec![(PASSED_ON, Value::Bool(true))]),
                 // Not text (a pack, a dictionary): it can't be a Text body, so it goes out as it is.
                 Err(_) => {
-                    let id = streams.keep(http_body_util::Full::new(bytes).boxed());
+                    let id = streams.keep(crate::server::full(bytes));
                     shadow_runtime::http::resp(status, hs, "", vec![("passthrough", Value::text(id)), (PASSED_ON, Value::Bool(true))])
                 }
             }
         }
         _ => {
-            let id = streams.keep(body);
+            let id = streams.keep(body.map_err(|e| match e {}).boxed());
             shadow_runtime::http::resp(status, hs, "", vec![("passthrough", Value::text(id)), (PASSED_ON, Value::Bool(true))])
         }
     }
