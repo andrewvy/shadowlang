@@ -2,10 +2,12 @@
 //! dependents, and move a branch with compare-and-swap.
 
 use crate::batch::{Around, Batch, Reverted};
+use crate::behind::Behind;
 use crate::changes::Undo;
 use crate::env::{Ctx, Env, EnvBase, Lookups, NsNames, Pend, PendTable, Pending, PendingTables, chosen_impls, key_for, table_value_type};
 use crate::names::{Came, Naming, Refs, TableNames, Uses, by_name, exports, hash_in, renamed};
 use crate::rules::tables_by_name;
+use crate::sorts::{Declared, declared};
 use crate::unnamed::unnamed;
 use crate::{BranchPtr, CbResult, Codebase, Kind, NsMap, Opaque, Written, err, err_with, lib_alias_of, obj, store_err};
 use indexmap::{IndexMap, IndexSet};
@@ -342,6 +344,8 @@ pub struct Edited {
     pub impls: HashMap<String, String>,
     /// Definitions that changes left with something that has no name here any more.
     pub(crate) stranded: Vec<Stranded>,
+    /// Definitions that it leaves where they were: on an older version of something.
+    pub(crate) behind: Vec<Behind>,
     /// Of one that only takes changes back: which.
     pub(crate) undo: Option<Undo>,
     /// Changes that it comes after, whatever it writes.
@@ -408,7 +412,7 @@ fn term_def(d: TermDef, test: bool) -> Def {
     if test { Def::Test(d.into()) } else { Def::Fn(d.into()) }
 }
 
-fn comp_of(h: &str) -> Option<&str> {
+pub(crate) fn comp_of(h: &str) -> Option<&str> {
     h.rfind('.').map(|i| &h[..i])
 }
 
@@ -700,12 +704,6 @@ pub(crate) struct Arrived<'a> {
 /// What a definition refers to by name now, for the ones an edit wrote or derived again.
 type Now = HashMap<String, Uses>;
 
-/// The types `n` refers to by a name that holds another type now, each with that type.
-fn moved_from(ns: &NsMap, refs: &Refs, n: &str, types: &IndexSet<String>) -> IndexMap<String, String> {
-    let moved = |x: &String| ns.get(refs.follows(n, x, 0)?).filter(|to| *to != x).map(|to| (x.clone(), to.clone()));
-    types.iter().filter_map(moved).collect()
-}
-
 /// Why `n` can't follow the types that it names where `to` says they went: one doesn't take what
 /// it is given there.
 fn cannot_follow(refs: &Refs, n: &str, to: &IndexMap<String, String>, bad: &Misfit) -> String {
@@ -718,11 +716,14 @@ struct Retype<'a, 'b> {
     ns: &'a NsMap,
     refs: &'a Refs<'b>,
     written: &'a TypesWritten,
+    declared: &'a Declared<'a>,
     /// The types that moved and the hash each has now, the edited ones first.
     moved: IndexMap<String, String>,
-    /// The types being hashed, outermost first.
-    open: Vec<String>,
+    /// The types being hashed, outermost first, each with the hash by which it refers to the next.
+    open: Vec<(String, String)>,
     done: HashSet<String>,
+    /// Types that would refer to themselves through others, and what says so.
+    rings: HashMap<String, String>,
     /// The types that no longer fit one that they name, and stay as they are.
     stuck: Vec<Reverted>,
 }
@@ -733,31 +734,41 @@ impl Retype<'_, '_> {
     }
 
     /// Hash `n` again if it mentions a type that moved, those types first. The error is a ring
-    /// of types that refer to each other, one of them edited; where a change brought such a
-    /// ring together, the type that closes it keeps the hash it has.
+    /// of types that refer to each other, one of them edited.
     fn visit(&mut self, cb: &mut Codebase, n: &str) -> Result<(), Vec<String>> {
         if self.done.contains(n) || cb.is_pinned(self.ns, n) {
             return Ok(());
         }
-        if let Some(i) = self.open.iter().position(|o| o == n) {
-            let ring = self.open[i..].to_vec();
-            return if ring.iter().any(|r| self.written.contains_key(r)) { Err(ring) } else { Ok(()) };
+        if let Some(i) = self.open.iter().position(|(o, _)| o == n) {
+            return self.cut(i);
         }
         let Some(h) = self.at(n).cloned() else { return Ok(()) };
         let d = cb.def(&h);
         let Def::Type(td) = &*d else { return Ok(()) };
-        self.open.push(n.to_string());
         let mut m: IndexMap<String, String> = IndexMap::new();
         for x in direct_deps(&d).1 {
             let written = self.written.get(n).and_then(|w| w.get(&x)).map(String::as_str);
             let Some(w) = written.or_else(|| self.refs.follows(n, &x, 0)).filter(|w| *w != n).map(str::to_string) else { continue };
-            self.visit(cb, &w)?;
+            if written.is_none()
+                && let Some(why) = cb.other_sort(self.ns, self.refs, self.declared, n, (&x, Kind::Type))
+            {
+                self.done.insert(n.to_string());
+                self.stuck.push(Reverted::data(n, &h, why));
+                return Ok(());
+            }
+            self.open.push((n.to_string(), x.clone()));
+            let ring = self.visit(cb, &w);
+            self.open.pop();
+            ring?;
             if let Some(to) = self.at(&w).filter(|to| **to != x) {
                 m.insert(x, to.clone());
             }
         }
-        self.open.pop();
         self.done.insert(n.to_string());
+        if let Some(why) = self.rings.remove(n) {
+            self.stuck.push(Reverted::data(n, &h, why));
+            return Ok(());
+        }
         if m.is_empty() {
             return Ok(());
         }
@@ -775,10 +786,37 @@ impl Retype<'_, '_> {
         self.moved.insert(n.to_string(), nh);
         Ok(())
     }
+
+    /// The types from the `i`-th open one on refer to each other. If one of them was left on an
+    /// older version of the next, it stays there. If not, and one is being edited, they are the
+    /// error. Otherwise a change brought them together: the last of them that refers to an older
+    /// version of the next stays as it is.
+    fn cut(&mut self, i: usize) -> Result<(), Vec<String>> {
+        let ring: Vec<(&String, &String)> = self.open[i..].iter().map(|(n, x)| (n, x)).collect();
+        let left = |&(n, x): &(&String, &String)| !self.written.contains_key(n) && !self.refs.came(n) && self.refs.holds(n, x, 0).is_none();
+        let next = ring.iter().cycle().skip(1).map(|(n, _)| *n);
+        let older = |((_, x), next): &((&String, &String), &String)| self.at(next) != Some(*x);
+        let stays = ring.iter().rev().find(|t| left(t)).copied();
+        let names = || ring.iter().map(|(n, _)| n.to_string()).collect::<Vec<String>>();
+        if stays.is_none() && ring.iter().any(|(n, _)| self.written.contains_key(*n)) {
+            return Err(names());
+        }
+        let Some((n, _)) = stays.or_else(|| ring.iter().copied().zip(next).filter(older).last().map(|(t, _)| t)) else { return Ok(()) };
+        self.rings.insert(n.clone(), mutual_types(&names(), std::iter::empty()).message());
+        Ok(())
+    }
 }
 
-/// An unedited term of this codebase: its name, its hash, and what it refers to.
-type Candidate<'a> = (&'a String, &'a String, Arc<crate::index::Info>);
+/// An unedited term of this codebase.
+struct Candidate<'a> {
+    name: &'a String,
+    hash: &'a String,
+    /// What it refers to, but for its own cycle.
+    info: Arc<crate::index::Info>,
+    /// If a change brought it: the others of its cycle that it refers to. A later change may have
+    /// written them again without it.
+    members: IndexSet<String>,
+}
 
 /// What moved, as the code that must follow it knows it.
 #[derive(Default)]
@@ -815,7 +853,7 @@ fn dependents<'a>(ns: &NsMap, refs: &Refs, candidates: &[Candidate], moving: imp
     let mut grew = true;
     while grew {
         grew = false;
-        for (n, h, info) in candidates {
+        for Candidate { name: n, hash, info, members } in candidates {
             if s.contains(*n) {
                 continue;
             }
@@ -823,9 +861,9 @@ fn dependents<'a>(ns: &NsMap, refs: &Refs, candidates: &[Candidate], moving: imp
                 Some(times) => (0..times).filter_map(|i| refs.follows(n, x, i)).any(|w| m.names.contains(w) || ns.get(w).is_some_and(|now| now != x)),
                 None => m.hashes.contains(x),
             };
-            if info.deps.iter().any(follows) || comp_of(h).is_some_and(|c| m.comps.contains(c)) {
+            if info.deps.iter().chain(members).any(follows) || comp_of(hash).is_some_and(|c| m.comps.contains(c)) {
                 s.insert((*n).clone());
-                m.add(refs, n, Some(h));
+                m.add(refs, n, Some(hash));
                 grew = true;
             }
         }
@@ -843,7 +881,7 @@ fn followed(ns: &NsMap, refs: &Refs, n: &str, x: &str) -> (String, Option<String
 }
 
 /// The names of the definitions that code refers to.
-fn called_in(d: &TermDef) -> IndexSet<String> {
+pub(crate) fn called_in(d: &TermDef) -> IndexSet<String> {
     let mut out = IndexSet::new();
     walk_expr(&d.body, &mut |e| out.extend(if let ExprKind::BRef { name, .. } = &e.k { Some(name.clone()) } else { None }));
     out
@@ -1036,12 +1074,25 @@ impl Codebase {
 
     /// [`Codebase::compute_edit`], but what it stores is held back until the next `flush`.
     pub(crate) async fn compute_edit_held(&mut self, base: &NsMap, req: &EditRequest) -> CbResult<Edited> {
-        let first = self.compute_edit_inner(base, req, None).await;
+        self.compute_edit_whole(base, req, None).await
+    }
+
+    /// Work an edit out, or what follows what changes moved (`arrived`). With `but`, what was left
+    /// on an older version of something before follows the names it was written with again, all but
+    /// these definitions (see [`crate::behind`]).
+    pub(crate) async fn compute_edit_once(
+        &mut self,
+        base: &NsMap,
+        req: &EditRequest,
+        arrived: Option<&Arrived<'_>>,
+        but: Option<&HashSet<String>>,
+    ) -> CbResult<Edited> {
+        let first = self.compute_edit_inner(base, req, arrived, but).await;
         let unread = self.unread.get_mut().map(std::mem::take).unwrap_or_default();
-        if first.is_ok() || unread.is_empty() || self.load_shallow(unread).await.is_err() {
+        if arrived.is_some() || first.is_ok() || unread.is_empty() || self.load_shallow(unread).await.is_err() {
             return first;
         }
-        self.compute_edit_inner(base, req, None).await
+        self.compute_edit_inner(base, req, arrived, but).await
     }
 
     /// Derive the callers of what changes moved again: `ns` already holds the names as the
@@ -1050,10 +1101,10 @@ impl Codebase {
     /// its dependents; one that no longer checks keeps its old hash, as a to-do. Writes are
     /// held back until the next `flush`.
     pub(crate) async fn derive_callers(&mut self, ns: &NsMap, arrived: Arrived<'_>) -> CbResult<Edited> {
-        self.compute_edit_inner(ns, &EditRequest::default(), Some(arrived)).await
+        self.compute_edit_whole(ns, &EditRequest::default(), Some(&arrived)).await
     }
 
-    async fn compute_edit_inner(&mut self, base: &NsMap, req: &EditRequest, arrived: Option<Arrived<'_>>) -> CbResult<Edited> {
+    async fn compute_edit_inner(&mut self, base: &NsMap, req: &EditRequest, arrived: Option<&Arrived<'_>>, but: Option<&HashSet<String>>) -> CbResult<Edited> {
         let names = edit_names(req)?;
         if !self.load_partial(base, &names).await? {
             self.load_ns(base).await?;
@@ -1187,17 +1238,24 @@ impl Codebase {
         }
         renames.extend(moved_names.iter().cloned());
         let deriving = arrived.is_some();
-        if let Some(a) = &arrived {
+        if let Some(a) = arrived {
             // Which names were a library's or an impl's before the change, too.
             let moved = |n: &String, h: &String| !n.contains('.') || ns.get(n) != Some(h);
             let unknown: Vec<&String> = a.before.iter().filter(|(n, h)| self.kind_of(h).is_none() && moved(n, h)).map(|(_, h)| h).collect();
             self.load_shallow(unknown).await?;
         }
-        let own_before = self.own_impls(arrived.as_ref().map_or(base, |a| a.before));
-        let refs = match arrived {
-            Some(a) => Refs::new(Naming::new(self, a.before), a.renamed, a.came),
+        let own_before = self.own_impls(arrived.map_or(base, |a| a.before));
+        let mut refs = match arrived {
+            Some(a) => Refs::new(Naming::new(self, a.before), a.renamed.clone(), a.came.clone()),
             None => Refs::new(Naming::new(self, base), renamed(&renames), Came::default()),
         };
+        if let Some(but) = but {
+            refs = refs.catch_up(but.clone(), &req.deletes);
+        }
+        // Why what was left on an older version of something still doesn't fit the one of now.
+        let mut stays: IndexMap<String, String> = IndexMap::new();
+        // What goes by another impl from now on.
+        let mut by_impl: IndexSet<String> = IndexSet::new();
         let mut now = Now::new();
         let mut unchanged: Vec<String> = vec![];
         let mut todos: Vec<Todo> = vec![];
@@ -1249,7 +1307,7 @@ impl Codebase {
         }
 
         let source = req.source.as_deref().unwrap_or("");
-        if !source.is_empty() || !req.libs.is_empty() || deriving || !gone.is_empty() {
+        if !source.is_empty() || !req.libs.is_empty() || deriving || !gone.is_empty() || but.is_some() {
             let ParsedFile { mut decls, imports, divided, .. } = req.sources().but_docs()?;
             let uses = UseLines::of(req, imports);
             let attributes: Vec<Decl> = decls.iter_mut().filter_map(|d| split(d).transpose()).collect::<Result<_, _>>()?;
@@ -1364,9 +1422,23 @@ impl Codebase {
             }
             // 2. Types that mention a type whose name holds another one now are hashed again too, where
             // they fit it.
-            let own_types: Vec<String> =
+            let mut own_types: Vec<String> =
                 ns.iter().filter(|(n, h)| self.is_type_hash(h) && !batch_types.contains_key(*n) && !self.is_pinned(&ns, n)).map(|(n, _)| n.clone()).collect();
-            let mut retype = Retype { ns: &ns, refs: &refs, written: &written, moved: batch_types.clone(), open: vec![], done: HashSet::new(), stuck: vec![] };
+            // However this came about: which one stays, of some that refer to each other, goes by that.
+            own_types.sort_by(|a, b| utf16_cmp(a, b));
+            let (open, rings) = Default::default();
+            let declared = declared(&decls);
+            let mut retype = Retype {
+                ns: &ns,
+                refs: &refs,
+                written: &written,
+                declared: &declared,
+                moved: batch_types.clone(),
+                open,
+                done: HashSet::new(),
+                rings,
+                stuck: vec![],
+            };
             for n in batch_types.keys().chain(&own_types) {
                 retype.visit(self, n).map_err(|names| {
                     let written = type_decls.iter().copied().filter(|d| names.iter().any(|n| n == d.name()));
@@ -1405,7 +1477,11 @@ impl Codebase {
                 let mut types = IndexSet::new();
                 named_in(&t.key, &mut types);
                 named_in(&t.row, &mut types);
-                let m = moved_from(&ns, &refs, n, &types);
+                if let Some(why) = types.iter().find_map(|x| self.other_sort(&ns, &refs, &declared, n, (x, Kind::Type))) {
+                    stuck_tables.push(Reverted::data(n, h, why));
+                    continue;
+                }
+                let m = self.moved_from(&ns, &refs, n, &types);
                 if m.is_empty() {
                     continue;
                 }
@@ -1429,11 +1505,30 @@ impl Codebase {
             self.describe(&ns);
             let env_base = EnvBase::new(self, &ns);
             let in_batch = |n: &String| edited.contains(n) || batch_tables.contains_key(n) || stuck_tables.iter().any(|t| t.name == *n);
-            let candidates: Vec<Candidate> =
-                ns.iter().filter(|(n, _)| !in_batch(n) && !self.is_pinned(&ns, n)).filter_map(|(n, h)| Some((n, h, self.info_of_code(h)?))).collect();
+            let own = ns.iter().filter(|(n, _)| !in_batch(n) && !self.is_pinned(&ns, n));
+            let candidates: Vec<Candidate> = own
+                .filter_map(|(name, hash)| {
+                    let members = if refs.came(name) { self.members_used(hash) } else { IndexSet::new() };
+                    Some(Candidate { name, hash, info: self.info_of_code(hash)?, members })
+                })
+                .collect();
+            // What was left on an older version of something, and has the names of what is there now.
+            let comes = |n: &str| declared.contains_key(n);
+            let names = candidates.iter().map(|c| c.name);
+            let mut goes_on: IndexSet<String> = names.filter(|n| refs.catches_up(n) && self.on_older(&ns, &refs, n, &comes)).cloned().collect();
             // Code on another impl of a type than the type has now: it moves too (see impls.rs).
             let other_impls = {
                 let mut own = self.own_impls(&ns);
+                for (n, now) in self.outdated_impls(&ns, &refs, &goes_on, env_base.impls()) {
+                    match now {
+                        Ok(key) => _ = own.insert(key, String::new()),
+                        Err(other) => {
+                            goes_on.shift_remove(&n);
+                            refs.hold_back(&n);
+                            stays.insert(n, format!("`{other}` is the impl for the type of now"));
+                        }
+                    }
+                }
                 let lookups = Lookups::default();
                 for d in term_decls.iter().filter(|d| matches!(d, Decl::Impl { named: false, .. })) {
                     let ctx = self.name_ctx(&ns, &edited, &batch_types, &made_tables, uses.at(d.pos()), &lookups);
@@ -1445,22 +1540,23 @@ impl Codebase {
                         }
                     }
                 }
-                let terms: Vec<_> = candidates.iter().filter(|(n, ..)| !req.deletes.contains(n)).map(|(n, h, _)| (*n, *h)).collect();
+                let terms: Vec<_> = candidates.iter().filter(|c| !req.deletes.contains(c.name)).map(|c| (c.name, c.hash)).collect();
                 let mut moved = self.on_other_impls(&terms, &own_before, &own, &|n| refs.came(n)).await?;
                 moved.extend(self.on_gone_impls(&ns, &terms, &refs).await?);
                 moved
             };
+            let also: IndexSet<String> = goes_on.iter().chain(&other_impls).cloned().collect();
+            by_impl = other_impls;
             // Early cutoff: in a plain edit of terms, the edited terms are checked and hashed
             // first, and only those whose hash moved send their callers through again.
             let mut early: Option<Early> = None;
-            let quiet =
-                !types_moved && batch_tables.is_empty() && stuck_tables.is_empty() && other_impls.is_empty() && edited.iter().any(|n| ns.contains_key(n));
-            if quiet && dependents(&ns, &refs, &candidates, std::iter::empty(), &other_impls).is_empty() {
+            let quiet = !types_moved && batch_tables.is_empty() && stuck_tables.is_empty() && also.is_empty() && edited.iter().any(|n| ns.contains_key(n));
+            if quiet && dependents(&ns, &refs, &candidates, std::iter::empty(), &also).is_empty() {
                 early = self.early_cutoff(&term_decls, &edited, &ns, &refs, &batch_types, &uses, &lookups, &env_base, req).await?;
             }
             let reached = |early: &Option<Early>| {
                 let edited = edited.iter().filter(|n| early.as_ref().is_none_or(|e| e.changed.contains(*n)));
-                dependents(&ns, &refs, &candidates, batch_tables.keys().chain(edited).filter(|n| ns.contains_key(*n)), &other_impls)
+                dependents(&ns, &refs, &candidates, batch_tables.keys().chain(edited).filter(|n| ns.contains_key(*n)), &also)
             };
             let mut s = reached(&early);
             // A checked edited term that refers to a caller about to move (mutual recursion across
@@ -1493,6 +1589,17 @@ impl Codebase {
 
             // 4. One pending batch: edited terms (from text) plus dependents (converted back to by-name refs).
             self.load_shallow(s.iter().map(|n| ns[n].clone()).collect::<Vec<_>>()).await?;
+            // Also the impls that these go by and that no name has any more.
+            let used = s.iter().chain(batch_tables.keys()).filter_map(|n| self.info(ns.get(n)?)).flat_map(|i| i.deps.clone());
+            let older: IndexSet<String> = used.filter(|x| self.term(x).is_none() && self.kind_of(x).is_none_or(|k| k == Kind::Impl)).collect();
+            self.load_shallow(older).await?;
+            // What can't follow a name that it was written with, whatever that holds now says.
+            let mut apart: HashMap<String, String> = HashMap::new();
+            for (n, h) in s.iter().chain(batch_tables.iter().filter(|(_, t)| t.is_some()).map(|(n, _)| n)).map(|n| (n, &ns[n])) {
+                let used = self.info_of_code(h).into_iter().flat_map(|i| i.deps.clone()).chain(self.members_used(h));
+                let why = used.filter_map(|x| Some((self.kind_of(&x)?, x))).find_map(|(was, x)| self.other_sort(&ns, &refs, &declared, n, (&x, was)));
+                apart.extend(why.map(|why| (n.clone(), why)));
+            }
             let batch_names: IndexSet<String> = edited.iter().chain(s.iter()).chain(batch_tables.keys()).cloned().collect();
             let checked = early.is_some();
             let mut batch = Batch::default();
@@ -1560,7 +1667,7 @@ impl Codebase {
                 let h = &old_hash[n];
                 let dd = self.def(h);
                 let test = matches!(*dd, Def::Test(_));
-                pending.insert(n.clone(), Pend::new(self.derived(&ns, &refs, n, h, dd.as_term().unwrap()), test));
+                pending.insert(n.clone(), Pend::new(self.derived(&ns, &refs, n, h, dd.as_term().unwrap(), &comes), test));
             }
             // The rules of a table, under its name.
             for (n, t) in &batch_tables {
@@ -1572,7 +1679,7 @@ impl Codebase {
                             Some((n, _)) => Some(n.clone()),
                             None => env_base.tables().of(made).first().filter(|n| ns.contains_key(*n)).cloned(),
                         };
-                        self.code(h).map(|rules| tables_by_name(self.derived(&ns, &refs, n, h, &rules), &named))
+                        self.code(h).map(|rules| tables_by_name(self.derived(&ns, &refs, n, h, &rules, &comes), &named))
                     }
                 };
                 if let Some(rules) = rules {
@@ -1603,11 +1710,11 @@ impl Codebase {
 
             // 5. Check. Edited definitions must check or the patch is rejected; a dependent that
             // doesn't stays on its old hash, which its name still holds.
-            self.load_reached_by(&ns, &batch.pending, &batch.tables, &env_base, &[]).await?;
+            let older = self.load_followed(&ns, &refs, to_check).await?;
+            self.load_reached_by(&ns, &batch.pending, &batch.tables, &env_base, &older.iter().collect::<Vec<_>>()).await?;
             let has_code = |n: &str| edited.contains(n) || resolved_tables.get(n).is_some_and(|t| t.rules.is_some());
             let own_code = decls.iter().map(|d| d.name()).filter(|n| has_code(n)).map(str::to_string).collect();
-            let around =
-                Around { cb: self, ns: &ns, refs: &refs, base: &env_base, edited: &own_code, saved_before: req.saved_before, source: req.source.as_deref() };
+            let around = Around::new(self, &ns, &refs, &env_base, &own_code, &apart, req);
             if !checked {
                 batch.check_edited(&around);
             }
@@ -1671,7 +1778,11 @@ impl Codebase {
             batch_tables.retain(|n, _| table_types.contains_key(n));
             let tables = reverted.iter().filter(|r| !s.contains(&r.name));
             for r in tables.chain(s.iter().filter_map(|n| reverted.iter().find(|r| r.name == *n))) {
-                todos.push(Todo { name: r.name.clone(), hash: r.hash.clone(), error: r.error.clone() });
+                if goes_on.contains(&r.name) || refs.catches_up(&r.name) && self.on_older(&ns, &refs, &r.name, &|_| false) {
+                    stays.insert(r.name.clone(), r.error.clone());
+                } else {
+                    todos.push(Todo { name: r.name.clone(), hash: r.hash.clone(), error: r.error.clone() });
+                }
             }
             if !type_decls.is_empty() {
                 self.check_shut_out(&ns, &pending, &table_types, &env_base, &opaque_before, &type_decls).await?;
@@ -1758,21 +1869,27 @@ impl Codebase {
                 now.insert(n.clone(), uses);
             }
             // One that goes by another impl refers to it by another name, even if it is the same code.
-            let moved = |n: &String, old: &String| ns.get(n) != Some(old) || other_impls.contains(n);
+            let moved = |n: &String, old: &String| ns.get(n) != Some(old) || by_impl.contains(n) && hashes.contains_key(n);
             for (n, old) in old_hash.iter().filter(|(n, old)| moved(n, old) && !now.contains_key(*n)).collect::<Vec<_>>() {
                 let info = self.info(old).ok_or_else(|| err("internal", format!("internal: {} is not loaded", short_hash(old))))?;
                 let (types, terms): (Vec<&String>, Vec<&String>) = info.deps.iter().partition(|x| self.is_type_hash(x));
                 let mut uses = self.type_uses(&ns[n], types.iter().map(|x| followed(&ns, &refs, n, x)));
+                let has = self.info(&ns[n]).map(|i| i.deps.clone()).unwrap_or_default();
+                // The older version of a type, too, that something it calls still gives it.
+                for x in types.into_iter().filter(|x| has.contains(x)) {
+                    uses.entry(x.clone()).or_insert_with(|| refs.called(n, x));
+                }
                 match pending.get(n) {
                     Some(p) => {
                         let d = self.def(old);
                         let mut left = d.as_term().map(|d| left_on(d, old, &ns, &refs, n)).unwrap_or_default();
                         uses.extend(uses_in(&p.d, &ns, &mut |h| left.get_mut(h).and_then(VecDeque::pop_front).flatten()));
                     }
-                    // A table: its old shapes and the functions of its migrations stay as they are.
+                    // A type or a table. The old shapes of a table and the functions of its migrations
+                    // stay as they are.
                     None => {
                         let by_rules = self.called_by_rules(old);
-                        for x in types.into_iter().chain(terms.into_iter().filter(|x| !by_rules.contains(*x))) {
+                        for x in terms.into_iter().filter(|x| !by_rules.contains(*x) && has.contains(x)) {
                             uses.entry(x.clone()).or_insert_with(|| refs.called(n, x));
                         }
                         if let Some((p, was)) = rules.get(n).zip(self.code(old)) {
@@ -1919,8 +2036,17 @@ impl Codebase {
                 todos.push(Todo { hash: ns[&n].clone(), name: n, error });
             }
         }
-        let stranded = if deriving { self.stranded(&ns, &refs, &calls)? } else { vec![] };
-        let left = todos.iter().map(|t| t.name.as_str()).chain(stranded.iter().map(|s| s.name.as_str())).collect();
+        let behind = self.still_behind(&ns, &refs, &|n| declared_at.contains_key(n), &by_impl, &mut stays);
+        // What these were left behind on is as they know it again, and something else is not.
+        todos.extend(stays.into_iter().map(|(name, error)| Todo { hash: ns[&name].clone(), name, error }));
+        let mut stranded = vec![];
+        if deriving {
+            // Of its own cycle only the code of a definition says what it uses.
+            self.load_members(&ns, &refs.gone(&ns).map(|(_, h)| h).collect()).await?;
+            stranded = self.stranded(&ns, &refs, &calls)?;
+        }
+        let left = todos.iter().map(|t| t.name.as_str()).chain(stranded.iter().map(|s| s.name.as_str())).chain(behind.iter().map(|b| b.name.as_str()));
+        let left = left.collect();
         let written = self.settle(&ns, &refs, &now, &left).await?;
         ns.set_written(written);
         self.tidy_friends(&mut ns);
@@ -1931,7 +2057,7 @@ impl Codebase {
         let lists = self.friend_ops(&opaque, &self.opaque_types(&ns), &req.renames);
         unchanged.retain(|n| !lists.iter().any(|o| o.names().contains(&n.as_str())));
         ops.extend(lists);
-        Ok(Edited { ns, ops, unchanged, todos, holes, warnings, impls, stranded, undo: None, on: vec![] })
+        Ok(Edited { ns, ops, unchanged, todos, holes, warnings, impls, stranded, behind, undo: None, on: vec![] })
     }
 
     /// Whoever saves a file writes everything in it, also what they left as it was. A definition
@@ -1986,10 +2112,10 @@ impl Codebase {
             }
             // The old rows of a table and the functions of its migrations need no name.
             let by_rules = self.called_by_rules(h);
-            for x in info.deps.iter().filter(|x| info.kind != Kind::Table || by_rules.contains(*x)) {
-                let gone = |w: &String| !ns.contains_key(w) && (refs.came(n) || refs.held(w).is_some()) && after.realiased(w, x).is_none();
-                if let Some(uses) = calls(n, x).into_iter().flatten().find(gone) {
-                    out.push(Stranded { name: n.clone(), uses, hash: x.clone() });
+            for x in info.deps.iter().filter(|x| info.kind != Kind::Table || by_rules.contains(*x)).cloned().chain(self.members_used(h)) {
+                let gone = |w: &String| !ns.contains_key(w) && (refs.came(n) || refs.held(w).is_some()) && after.realiased(w, &x).is_none();
+                if let Some(uses) = calls(n, &x).into_iter().flatten().find(gone) {
+                    out.push(Stranded { name: n.clone(), uses, hash: x });
                 }
             }
             if let Some((uses, hash)) = self.gone_from_rules(refs, &after, n, h) {
@@ -1999,16 +2125,22 @@ impl Codebase {
         Ok(out)
     }
 
+    /// The types `n` refers to by a name that holds another type now, each with that type.
+    fn moved_from(&self, ns: &NsMap, refs: &Refs, n: &str, types: &IndexSet<String>) -> IndexMap<String, String> {
+        let moved = |x: &String| ns.get(refs.follows(n, x, 0)?).filter(|to| *to != x && self.is_type_hash(to)).map(|to| (x.clone(), to.clone()));
+        types.iter().filter_map(moved).collect()
+    }
+
     /// What the code `t` of `n`, stored as `h`, is by now: with the types that its names hold,
-    /// and with what it refers to by name.
-    fn derived(&self, ns: &NsMap, refs: &Refs, n: &str, h: &str, t: &TermDef) -> TermDef {
+    /// and with what it refers to by name, also a name that the edit adds (`comes`).
+    fn derived(&self, ns: &NsMap, refs: &Refs, n: &str, h: &str, t: &TermDef, comes: &dyn Fn(&str) -> bool) -> TermDef {
         let mut types = IndexSet::new();
         walk_term_types(t, &mut |x| {
             if let Type::Named { h, .. } = x {
                 types.insert(h.clone());
             }
         });
-        let m = moved_from(ns, refs, n, &types);
+        let m = self.moved_from(ns, refs, n, &types);
         let d = map_term_types(t, &mut |x| match x {
             Type::Named { h, args } if m.contains_key(&h) => Type::Named { h: m[&h].clone(), args },
             x => x,
@@ -2018,7 +2150,7 @@ impl Codebase {
             Def::Type(td) => Some(td.record.as_ref()?.iter().map(|(f, _)| f.clone()).collect()),
             _ => None,
         });
-        by_name(&d, h, &mut |x, i| refs.follows(n, x, i).filter(|w| ns.contains_key(*w)).map(str::to_string))
+        by_name(&d, h, &mut |x, i| refs.follows(n, x, i).filter(|w| ns.contains_key(*w) || comes(w)).map(str::to_string))
     }
 
     /// Check a definition that an edit leaves as it is against the rest of the edit.
@@ -2193,14 +2325,16 @@ impl Codebase {
                 None => {
                     let info = self.info(h).ok_or_else(|| err("internal", format!("internal: {} is not loaded", short_hash(h))))?;
                     let deps = info.deps.iter().cloned().chain(self.members_used(h)).filter(|x| whole || other.contains(x.as_str()));
-                    let kept = refs.kept(n).filter(|_| !refs.came(n)).into_iter().flat_map(|k| k.keys().cloned());
+                    let kept = refs.kept(n).filter(|_| !refs.came(n)).into_iter().flat_map(|k| k.keys().filter(|x| self.uses(h, x)).cloned());
                     deps.chain(kept).map(|x| (x.clone(), refs.called(n, &x))).collect()
                 }
             };
             // A table doesn't follow its old shapes and migrations: any name that holds them will do.
-            if self.kind_of(h) == Some(Kind::Table) {
-                let by_rules = self.called_by_rules(h);
-                for (x, names) in uses.iter_mut().filter(|(x, _)| !by_rules.contains(*x)) {
+            if let Some(Def::Table(t)) = self.try_def(h).as_deref() {
+                let mut follows: IndexSet<String> = self.called_by_rules(h).into_iter().collect();
+                named_in(&t.key, &mut follows);
+                named_in(&t.row, &mut follows);
+                for (x, names) in uses.iter_mut().filter(|(x, _)| !follows.contains(*x)) {
                     names.iter_mut().for_each(|w| *w = w.take().filter(|w| ns.get(w) == Some(x)));
                 }
             }
@@ -2240,8 +2374,10 @@ impl Codebase {
         }
         let to_check: Vec<Arc<TermDef>> = batch.pending.values().map(|p| p.d.clone()).collect();
         self.load_callees(ns, to_check.iter().map(|d| &**d)).await?;
-        self.load_reached_by(ns, &batch.pending, &batch.tables, env_base, &[]).await?;
-        let around = Around { cb: self, ns, refs, base: env_base, edited, saved_before: req.saved_before, source: req.source.as_deref() };
+        let older = self.load_followed(ns, refs, to_check).await?;
+        self.load_reached_by(ns, &batch.pending, &batch.tables, env_base, &older.iter().collect::<Vec<_>>()).await?;
+        let apart = HashMap::new();
+        let around = Around::new(self, ns, refs, env_base, edited, &apart, req);
         batch.check_edited(&around);
         if !batch.errors(&around).is_empty() {
             return Ok(None);
@@ -2528,7 +2664,7 @@ impl Codebase {
                     return Err(e);
                 }
             };
-            let behind: Vec<&str> = r.todos.iter().map(|t| &*t.name).filter(|n| req.along.contains(*n)).collect();
+            let behind: Vec<&str> = r.todos.iter().map(|t| &*t.name).filter(|n| req.along.contains(*n) && !self.was_left(&cur_ns, n)).collect();
             if !behind.is_empty() {
                 self.unsent.clear();
                 let text = format!("{} would stay on an older version of what this changes", behind.join(", "));

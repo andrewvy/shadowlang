@@ -66,6 +66,7 @@ mod undo;
 
 pub use undo::Undo;
 
+use crate::behind::uses_gone;
 use crate::edit::{Arrived, PatchObj, PatchOp, Todo};
 use crate::friends::{Lists, in_pair, is_pair, pair};
 use crate::names::Came;
@@ -1360,7 +1361,7 @@ impl Codebase {
         for s in stranded {
             if todos.iter().all(|t| t.name != s.name) {
                 let same = ns.iter().find(|(_, h)| **h == s.hash).map(|(n, _)| format!(". `{n}` has the same code")).unwrap_or_default();
-                let error = format!("uses `{}`, which is gone; it keeps running the old version until you change it{same}", s.uses);
+                let error = format!("{}{same}", uses_gone(&s.uses));
                 todos.push(Todo { hash: ns[&s.name].clone(), name: s.name, error });
             }
         }

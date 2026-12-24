@@ -31,7 +31,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn of(d: &Def) -> Kind {
+    pub(crate) fn of(d: &Def) -> Kind {
         match d {
             Def::Type(_) => Kind::Type,
             Def::Table(_) => Kind::Table,
@@ -39,6 +39,18 @@ impl Kind {
             Def::Fn(t) if t.impl_.is_some() => Kind::Impl,
             Def::Fn(_) => Kind::Fn,
             Def::Test(_) => Kind::Test,
+        }
+    }
+
+    /// What to call one.
+    pub(crate) fn called(self) -> &'static str {
+        match self {
+            Kind::Type => "a type",
+            Kind::Table => "a table",
+            Kind::Lib => "a library",
+            Kind::Impl => "an impl",
+            Kind::Fn => "a function",
+            Kind::Test => "a test",
         }
     }
 

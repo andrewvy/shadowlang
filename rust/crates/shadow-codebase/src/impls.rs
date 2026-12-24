@@ -208,6 +208,12 @@ impl Codebase {
         impl_key(&*self.term(h)?)
     }
 
+    /// The impls that the definition at `h` goes by, as far as they are loaded.
+    pub(crate) fn impls_used(&self, h: &str) -> Vec<String> {
+        let used = self.info(h).into_iter().flat_map(|i| i.deps.clone()).chain(self.members_used(h));
+        used.filter(|x| self.kind_of(x) == Some(Kind::Impl)).collect()
+    }
+
     /// The impls that code goes by among the definitions of `ns` that are loaded.
     pub(crate) fn own_impls(&self, ns: &NsMap) -> OwnImpls {
         let impls = ns.iter().filter(|(_, h)| self.kind_of(h) == Some(Kind::Impl));
@@ -386,7 +392,7 @@ impl Codebase {
         if !self.is_type_hash(h) {
             return h;
         }
-        if let Some(now) = refs.called(n, h).iter().flatten().find_map(|w| ns.get(w)) {
+        if let Some(now) = refs.called(n, h).iter().flatten().find_map(|w| ns.get(w)).filter(|now| self.is_type_hash(now)) {
             return now;
         }
         if ns.values().any(|x| x == h) {
@@ -425,7 +431,8 @@ impl Codebase {
 
     /// Whether a change that leaves everything else as it is (see `settled` in changes.rs) may
     /// still leave code on another impl than the rest: it brings an impl or takes one away, or
-    /// it brings code that was checked where a type had another one than here.
+    /// it brings code that was checked where a type had another one than here. Or code that was left
+    /// behind (see [`crate::behind`]) may fit with it.
     pub(crate) async fn moves_impls(&mut self, ns: &NsMap, applied: &[&Move], came: &Came) -> CbResult<bool> {
         let (mut new, mut gone): (Vec<&String>, Vec<&String>) = Default::default();
         for m in applied {
@@ -437,7 +444,12 @@ impl Codebase {
         }
         gone.extend(came.calls.values().flatten().filter(|(_, c)| c.names().iter().any(|n| !ns.contains_key(n))).map(|(h, _)| h));
         self.load_shallow(new.iter().chain(&gone)).await?;
-        if new.iter().any(|h| self.impl_for(h).is_some()) || gone.iter().any(|h| self.kind_of(h) == Some(Kind::Impl)) {
+        let is_impl = |h: &&String| self.kind_of(h) == Some(Kind::Impl);
+        if new.iter().any(|h| self.impl_for(h).is_some()) || gone.iter().any(is_impl) {
+            return Ok(true);
+        }
+        let opens = applied.iter().any(|m| matches!(m, Move::Open { .. } | Move::Close { .. }));
+        if !ns.written().is_empty() && (opens || new.iter().any(is_impl)) {
             return Ok(true);
         }
         let code: Vec<(&String, Arc<TermDef>)> = came.calls.keys().filter_map(|n| ns.get(n)).filter_map(|h| Some((h, self.code(h)?))).collect();

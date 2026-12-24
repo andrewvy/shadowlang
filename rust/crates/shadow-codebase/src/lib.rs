@@ -7,6 +7,7 @@
 //! held back and sent together by `flush`, always before a branch pointer moves.
 
 mod batch;
+mod behind;
 pub mod changes;
 mod checked;
 pub mod docs;
@@ -29,6 +30,7 @@ mod reread;
 mod rules;
 pub mod shared;
 mod shelf;
+mod sorts;
 mod taken;
 mod unnamed;
 

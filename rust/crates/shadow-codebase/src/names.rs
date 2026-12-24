@@ -12,11 +12,13 @@
 //!
 //! A name that is kept and holds another hash by now, or is gone, marks code that was left on an
 //! older version (a to-do): it is shown as a hash, and never follows another name that holds it
-//! or comes to hold it.
+//! or comes to hold it. It follows the name it was written with again once it fits what that
+//! holds (see [`crate::behind`]).
 //!
 //! A library's code is nobody's to edit here. What it calls things is not kept either: it is
 //! read with the library's own names, never with this codebase's.
 
+use crate::edit::comp_of;
 use crate::env::{Ctx, Lookups};
 use crate::{Codebase, Kind, NsMap};
 use indexmap::{IndexMap, IndexSet};
@@ -347,7 +349,7 @@ impl<'a> Naming<'a> {
 }
 
 /// The definitions that changes wrote, by name, with what each calls the hashes it refers to.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Came {
     pub calls: HashMap<String, HashMap<String, Called>>,
 }
@@ -385,13 +387,18 @@ pub(crate) struct Refs<'a> {
     was: HashMap<String, String>,
     /// Definitions that came with names of their own (changes being applied to a namespace).
     came: Came,
+    /// Whether what was left on an older version of something follows the names it was written with
+    /// again, all but these. None: it stays on that.
+    but: Option<HashSet<String>>,
+    /// Names that the edit takes away.
+    leaving: HashSet<String>,
 }
 
 impl<'a> Refs<'a> {
     /// `now`: the names that were renamed since `before`, each with its name now.
     pub(crate) fn new(before: Naming<'a>, now: IndexMap<String, String>, came: Came) -> Refs<'a> {
         let was = now.iter().map(|(was, now)| (now.clone(), was.clone())).collect();
-        Refs { before, now, was, came }
+        Refs { before, now, was, came, but: None, leaving: HashSet::new() }
     }
 
     /// The namespace before the edit.
@@ -399,7 +406,8 @@ impl<'a> Refs<'a> {
         &self.before
     }
 
-    fn now<'b>(&'b self, name: &'b str) -> &'b str {
+    /// What a name from before the edit is now.
+    pub(crate) fn now<'b>(&'b self, name: &'b str) -> &'b str {
         self.now.get(name).map_or(name, String::as_str)
     }
 
@@ -407,13 +415,44 @@ impl<'a> Refs<'a> {
         self.was.get(name).map_or(name, String::as_str)
     }
 
+    /// Have what was left on an older version of something follow the names it was written with, all
+    /// `but` these definitions. What is `leaving` neither follows nor is followed.
+    pub(crate) fn catch_up(mut self, but: HashSet<String>, leaving: &[String]) -> Refs<'a> {
+        self.but = Some(but);
+        self.leaving = leaving.iter().cloned().collect();
+        self
+    }
+
+    /// Does `of` follow every name it was written with, also one that holds another version than it
+    /// refers to?
+    pub(crate) fn catches_up(&self, of: &str) -> bool {
+        self.but.as_ref().is_some_and(|but| !but.contains(of)) && !self.leaves(of) && !self.came(of) && self.kept(of).is_some()
+    }
+
+    /// `of` stays on the older versions that it refers to after all.
+    pub(crate) fn hold_back(&mut self, of: &str) {
+        self.but.iter_mut().for_each(|but| _ = but.insert(of.to_string()));
+    }
+
+    /// Does the edit take this name away?
+    pub(crate) fn leaves(&self, name: &str) -> bool {
+        self.leaving.contains(name)
+    }
+
     /// The name `of` follows where it refers to `h` for the `i`-th time. None where it follows
-    /// nothing: it was left on an older version, or no name held the hash.
+    /// nothing: it stays on an older version, or no name held the hash.
     pub(crate) fn follows(&self, of: &str, h: &str, i: usize) -> Option<&str> {
         if self.came(of) {
             let names = self.came.says(of, h);
             return names.get(i).or(names.first()).map(String::as_str);
         }
+        let written = || self.before.kept(self.was(of), h, i).map(|n| self.now(n)).filter(|n| !self.leaves(n));
+        self.catches_up(of).then(written).flatten().or_else(|| self.holds(of, h, i))
+    }
+
+    /// The name that `of`, which was here before the edit, calls `h` by where it refers to it for the
+    /// `i`-th time, if that held it.
+    pub(crate) fn holds(&self, of: &str, h: &str, i: usize) -> Option<&str> {
         self.before.name(self.was(of), h, i).map(|n| self.now(n))
     }
 
@@ -433,6 +472,12 @@ impl<'a> Refs<'a> {
 
     pub(crate) fn any_came(&self) -> bool {
         !self.came.calls.is_empty()
+    }
+
+    /// The names that the definitions which came call things by, each with what.
+    pub(crate) fn came_with(&self) -> impl Iterator<Item = (&str, &String)> {
+        let calls = self.came.calls.values().flatten();
+        calls.flat_map(|(h, c)| c.names().iter().map(move |n| (n.as_str(), h)))
     }
 
     /// What the namespace before the edit keeps of what `of` calls things.
@@ -573,6 +618,11 @@ impl Codebase {
     /// Whose names an older version of `name` is read with: the current one's are not its own.
     fn reads_as<'b>(naming: &Naming, name: &'b str, hash: &str) -> &'b str {
         if naming.ns.get(name).is_some_and(|h| h == hash) { name } else { "" }
+    }
+
+    /// Does the definition at `hash` refer to `x`? Any two of one cycle are taken to.
+    pub(crate) fn uses(&self, hash: &str, x: &str) -> bool {
+        self.info(hash).is_some_and(|i| i.deps.iter().any(|d| d == x)) || comp_of(hash).is_some_and(|c| comp_of(x) == Some(c))
     }
 
     /// What the definition at `hash` refers to directly: terms, then types, then the others of

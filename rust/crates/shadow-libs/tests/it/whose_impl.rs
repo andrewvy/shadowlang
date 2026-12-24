@@ -233,7 +233,7 @@ async fn an_impl_left_on_an_older_version_of_its_type_is_not_replaced_quietly() 
         assert_eq!(todos(&r), [&left[0], &left[1], "shown", "written"]);
         let why = |n: &str| r.todos.iter().find(|t| t.name == n).unwrap().error.clone();
         assert!(why(&left[0]).contains("uses `money.cents`, which the new release no longer exports"), "{:?}", r.todos);
-        assert!(why("shown").contains(&format!("it uses `{name}`, which is for another version of its type")), "{:?}", r.todos);
+        assert!(why("shown").contains(&format!("it uses `{name}`, which has to follow first")), "{:?}", r.todos);
         assert_eq!(held(&mut cb, &NAMES).await, mine);
         replays(&mut cb).await;
 
@@ -241,13 +241,11 @@ async fn an_impl_left_on_an_older_version_of_its_type_is_not_replaced_quietly() 
         let (id, msg) = id_of(save(&mut cb, CODE).await);
         assert_eq!(id, "S0507", "{msg}");
         let help = format!("to go by `money.Show.Money` from now on, delete the old one: `shadow delete {name}`");
-        assert!(msg.contains(&format!("`shown` uses `{name}`, which stays on its old version")) && msg.contains(&help), "{msg}");
-        // Either the old one goes ...
+        assert!(msg.contains(&format!("`shown` uses `{name}`, which is still on its old version")) && msg.contains(&help), "{msg}");
+        // Either the old one goes, and the code goes by the library's ...
         for n in &left {
             delete(&mut cb, n).await;
         }
-        assert_eq!(held(&mut cb, &NAMES).await, mine);
-        assert!(save(&mut cb, CODE).await.unwrap().todos.is_empty());
         assert_eq!(held(&mut cb, &NAMES).await, held(&mut app(&reg, "2.0.0", &[CODE]).await, &NAMES).await);
         replays(&mut cb).await;
 
@@ -255,7 +253,7 @@ async fn an_impl_left_on_an_older_version_of_its_type_is_not_replaced_quietly() 
         let mut cb = app(&reg, "1.0.0", &[&own, CODE]).await;
         upgraded(&mut cb, &reg).await;
         let own = own.replace("money.cents", "money.amount");
-        assert!(save(&mut cb, &format!("{own}\n{CODE}")).await.unwrap().todos.is_empty());
+        assert!(save(&mut cb, &own).await.unwrap().todos.is_empty());
         assert_eq!(held(&mut cb, &NAMES).await, held(&mut app(&reg, "2.0.0", &[&own, CODE]).await, &NAMES).await);
         replays(&mut cb).await;
     }
