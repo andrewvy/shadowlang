@@ -7,6 +7,11 @@ all keep to them. This page is about how a store keeps code (definitions, namesp
 patches), which is most of what it holds and all that `shadow ls`, `view`, `test`, `edit` and a
 server's first load read.
 
+In a folder, an object is the file whose path is its key. A few names differ. Files that end in
+`.lock` and `.tmp` are the store's own while it writes, so a part of a key that ends like that gets a
+`=` (`uploads/yarn.lock` is `uploads/yarn.lock=`). On Windows, characters that a file name can't have
+are written as `%XX`.
+
 | | Format 1 | Format 2 (new workspaces, or `shadow store upgrade`) |
 | --- | --- | --- |
 | Definitions, namespaces, patches | one loose JSON object each (`defs/<hash>`, `ns/<hash>`, `patches/<hash>`) | written in packs (`packs/sh2_<sha256 hex>`), listed in `packs/index`; loose objects still read |
@@ -246,8 +251,11 @@ The Hub runs these checks, in this order, and writes nothing unless all of them 
    default is 900 KiB, under the 1 MB that a proxy's replay to another machine can carry.
 3. **Structure** (`PackHost::accept` from here to step 7). The pack parses: magic, version, the
    sha256 trailer over every byte, an index whose blocks and objects fall inside the file, one
-   after the other, keys sorted and unique (400 `usage`). It holds at most `maxObjects` objects, and at most 32 MiB once
-   decompressed, read from its index before anything is decompressed (413).
+   after the other, keys sorted and unique (400 `usage`). Its index is at most 16 times as large as
+   it was sent, and 64 KiB: names are hashes, which don't get much smaller. It holds at most
+   `maxObjects` objects, and at most 32 MiB once decompressed, read from its index before anything
+   is decompressed (413). A large pack then waits until the Hub has room in memory for it, beside
+   what others send (`shadow_store::room`).
 4. **Keys.** Only `defs/`, `ns/` and `patches/`, each one folder and one file name with nothing
    that climbs out (400 `usage`). Refs, data, trust records, releases, bundles and pending
    requests never come in a pack.
@@ -257,9 +265,11 @@ The Hub runs these checks, in this order, and writes nothing unless all of them 
    pack or in the store (a namespace the store already has counts as the store keeps it, not
    as the pack sent it), through at most 32 links inside the pack, with loops refused. One
    whose chain, counted through the store, would pass 32 links is stored whole instead: a
-   client counts links from what it has seen, which can be fewer. Then every object is checked
-   against its key with `shadow_core::verify::check_object`, namespaces in full. One object
-   that fails refuses the whole pack (422 `hash`).
+   client counts links from what it has seen, which can be fewer (503 `unavailable` if there is no
+   room for those now). Then every object is checked against its key with
+   `shadow_core::verify::check_object`, namespaces in full. One object that fails refuses the whole
+   pack (422 `hash`). So does one that would take more than 256 MiB of memory once it is read, which
+   is about 1.3 million values (413, before anything is read).
 7. **The caller's rights, per key.** `accept(bytes, allow)` calls `allow(key, body)` for every
    object, with the body in full. The service does there what it does for each item of
    `/v1/batch`: `scope_allows(token, "PUT", key)` (a token's environments included), then the
@@ -273,7 +283,7 @@ The Hub runs these checks, in this order, and writes nothing unless all of them 
 
 Errors are JSON, `{"error": {"code": "...", "message": "..."}}`, with the status and code from
 `packhost::Refusal`: 400 `usage`, 403 `guard`, 409 `format` (the bucket is still format 1),
-413 `too_large`, 422 `hash`, 500 `store`.
+413 `too_large`, 422 `hash`, 500 `store`, 503 `unavailable`.
 
 ### `GET /v1/packs/index`
 

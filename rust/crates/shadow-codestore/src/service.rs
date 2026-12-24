@@ -38,6 +38,7 @@ use shadow_deploy::{
 use shadow_store::http::SERVING;
 use shadow_store::packhost::{Limits as PackLimits, PackHost, reserved};
 use shadow_store::recent::Share;
+use shadow_store::room::{MOST, Place, Room, takes};
 use shadow_store::{DirStore, ObjectStore, StoreError};
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -240,6 +241,8 @@ pub struct ServeStoreOptions {
     pub packs: bool,
     /// What one pack a client sends may be (default PackLimits::default()).
     pub pack_limits: Option<PackLimits>,
+    /// The memory for what people send, which several services can share.
+    pub room: Room,
     /// Write the first admin token to <dir>/admin-token instead of returning it.
     pub admin_token_file: bool,
     pub no_admin_token: bool,
@@ -401,7 +404,7 @@ impl ProjectService {
         };
         // Every read and write goes through the packs: packed objects come out of them, and with
         // `packs` on clients send their code as packs, which the host checks and writes itself.
-        let mut host = PackHost::new(objects_base.clone());
+        let mut host = PackHost::new(objects_base.clone()).with_room(o.room.clone());
         if let Some(l) = o.pack_limits.clone() {
             host = host.with_limits(l);
         }
@@ -727,11 +730,11 @@ impl ProjectService {
                 return crate::deployview::handle(self, &tok, p, &query).await;
             }
             if p.starts_with("/v1/deploy/") && method == "POST" {
-                return crate::deployview::say(&self.guarded, &tok, p, &read_body(req).await?).await;
+                return crate::deployview::say(&self.guarded, &tok, p, &self.sent(req).await?).await;
             }
             if ["/v1/requests", "/v1/compare"].iter().any(|r| p == *r || p.starts_with(&format!("{r}/"))) {
-                let body = if method == "POST" { read_body(req).await? } else { String::new() };
-                if let Some(r) = crate::requestview::handle(self, &tok, &method, p, &query, &body).await? {
+                let body = if method == "POST" { Some(self.sent(req).await?) } else { None };
+                if let Some(r) = crate::requestview::handle(self, &tok, &method, p, &query, body.as_deref().unwrap_or_default()).await? {
                     return Ok(r);
                 }
                 return Ok(json_res(405, &json!({ "error": { "code": "usage", "message": format!("{method} {p} isn't supported") } })));
@@ -739,8 +742,8 @@ impl ProjectService {
             if p.starts_with("/v1/releases/")
                 && let Some(of) = &self.o.registry
             {
-                let body = if method == "POST" { read_body(req).await? } else { String::new() };
-                if let Some(r) = crate::releaseview::handle(self, of, &tok, &method, p, &body).await? {
+                let body = if method == "POST" { Some(self.sent(req).await?) } else { None };
+                if let Some(r) = crate::releaseview::handle(self, of, &tok, &method, p, body.as_deref().unwrap_or_default()).await? {
                     return Ok(r);
                 }
                 return Ok(json_res(405, &json!({ "error": { "code": "usage", "message": format!("{method} {p} isn't supported") } })));
@@ -760,10 +763,10 @@ impl ProjectService {
                     return Ok(empty(404));
                 }
                 if method == "GET" {
+                    let Some(got) = self.guarded.get(&key).await.map_err(store_fail)? else { return Ok(empty(404)) };
                     if let Some(env) = key.strip_prefix("refs/env/") {
                         self.servers.note(env, &tok.principal, hdr(SERVING).as_deref(), req.extensions().get());
                     }
-                    let Some(got) = self.guarded.get(&key).await.map_err(store_fail)? else { return Ok(empty(404)) };
                     let mut r = Response::new(full(got.body));
                     *r.status_mut() = StatusCode::OK;
                     set(&mut r, "etag", &format!("\"{}\"", got.etag));
@@ -773,9 +776,9 @@ impl ProjectService {
                 if method == "PUT" {
                     let inm = hdr("if-none-match");
                     let im = hdr("if-match").map(|v| v.replace('"', ""));
-                    let body = read_body(req).await?;
+                    let body = self.sent(req).await?;
                     if let Some(wc) = &self.o.write_check {
-                        wc(tok.clone(), key.clone(), body.clone()).await?;
+                        wc(tok.clone(), key.clone(), body.to_string()).await?;
                     }
                     check_change_author(&tok, &key, &body)?;
                     self.check_voice(&tok, &key, &body).await?;
@@ -830,40 +833,35 @@ impl ProjectService {
             }
             if p == "/v1/batch" && method == "POST" {
                 // Create-only writes, checked one by one exactly as single PUTs are.
-                let b: Value = serde_json::from_str(&read_body(req).await?).map_err(|e| err("usage", e.to_string()))?;
-                let puts = b
-                    .get("puts")
-                    .and_then(Value::as_array)
-                    .filter(|a| a.len() <= 1000)
-                    .ok_or_else(|| err("usage", "batch needs puts: [{key, body}], at most 1000"))?;
-                let mut items = vec![];
-                for it in puts {
-                    let (Some(k), Some(body)) = (it.get("key").and_then(Value::as_str), it.get("body").and_then(Value::as_str)) else {
-                        return Err(err("usage", "each put needs a key and a body"));
-                    };
+                let (text, _kept) = self.text(req).await?;
+                let batch = serde_json::from_str::<Batch>(&text).ok().filter(|b| b.puts.len() <= 1000);
+                let puts = batch.ok_or_else(|| err("usage", "batch needs puts: [{key, body}], at most 1000"))?.puts;
+                for Put { key: k, body } in &puts {
                     if !scope_allows(&tok, "PUT", Some(k)) {
                         return Err(err("guard", format!("token {} may not PUT {k}", tok.principal)));
                     }
                     check_ours(k)?;
+                    let _reads = self.room_to_read(body).await?;
                     if let Some(wc) = &self.o.write_check {
-                        wc(tok.clone(), k.to_string(), body.to_string()).await?;
+                        wc(tok.clone(), k.clone(), body.clone()).await?;
                     }
                     check_change_author(&tok, k, body)?;
                     self.check_voice(&tok, k, body).await?;
                     self.check_branch_move(&tok, k, body).await?;
-                    items.push((k.to_string(), body.to_string()));
                 }
                 let store = self.store_for(&tok).clone();
                 let who = tok.responsible().to_string();
-                let results: Vec<std::result::Result<bool, StoreError>> = futures::stream::iter(items.into_iter().map(|(k, b)| {
-                    let store = store.clone();
-                    let who = who.clone();
-                    async move { store.put_if_absent_as(&k, &b, Some(&who)).await }
+                let results: Vec<R<bool>> = futures::stream::iter(puts.into_iter().map(|Put { key, body }| {
+                    let (me, store, who) = (self.clone(), store.clone(), who.clone());
+                    async move {
+                        let _reads = me.room_to_read(&body).await?;
+                        store.put_if_absent_as(&key, &body, Some(&who)).await.map_err(store_fail)
+                    }
                 }))
                 .buffered(16)
                 .collect()
                 .await;
-                let written = results.into_iter().collect::<std::result::Result<Vec<bool>, _>>().map_err(store_fail)?;
+                let written = results.into_iter().collect::<R<Vec<bool>>>()?;
                 return Ok(json_res(200, &json!({ "written": written })));
             }
             static ENV_OP: OnceLock<Regex> = OnceLock::new();
@@ -872,17 +870,18 @@ impl ProjectService {
                     re(&ENV_OP, r"^/v1/envs/([A-Za-z0-9_.-]+)/(create|configure|promote|rollback|rollback-to|finish|rehash|gc|delete)$").captures(p)
             {
                 let (env, op) = (m[1].to_string(), m[2].to_string());
-                let body = read_body(req).await?;
+                let body = self.sent(req).await?;
                 return self.env_op(&tok, &env, &op, &body).await;
             }
             if p == "/v1/link" && method == "POST" {
-                let b: Value = serde_json::from_str(&read_body(req).await?).map_err(|e| err("usage", e.to_string()))?;
+                let body = self.sent(req).await?;
+                let b: Value = serde_json::from_str(&body).map_err(|e| err("usage", e.to_string()))?;
                 return self.link(&tok, &b).await;
             }
             if p.starts_with("/v1/branches/")
                 && method == "POST"
                 && self.o.registry.is_none()
-                && let Some(r) = crate::branchview::handle(self, &tok, p, &read_body(req).await?).await?
+                && let Some(r) = crate::branchview::handle(self, &tok, p, &self.sent(req).await?).await?
             {
                 return Ok(r);
             }
@@ -900,12 +899,34 @@ impl ProjectService {
             return Ok(page());
         }
         if p.starts_with("/ui/") && method == "POST" {
-            let b: Value = serde_json::from_str(&read_body(req).await?).map_err(|e| err("usage", e.to_string()))?;
+            let b: Value = serde_json::from_str(&read_body(req, MAX_FORM).await?).map_err(|e| err("usage", e.to_string()))?;
             if let Some(r) = self.ui(p, &b).await? {
                 return Ok(r);
             }
         }
         Ok(json_res(404, &json!({ "error": { "code": "missing", "message": format!("no such page {p}") } })))
+    }
+
+    /// What `req` sent, and room for that.
+    async fn text<B: ReqBody>(&self, req: Request<B>) -> R<(String, Place)> {
+        let text = read_body(req, MAX_BODY).await?;
+        let kept = self.o.room.keep(text.len()).await;
+        Ok((text, kept))
+    }
+
+    async fn room_to_read(&self, json: &str) -> R<Place> {
+        let takes = takes(json);
+        if takes > MOST {
+            return Err(err("too_large", "this holds too many values to be read at once"));
+        }
+        Ok(self.o.room.read(takes).await)
+    }
+
+    /// What `req` sent, with room for that and for what it is once it is read.
+    async fn sent<B: ReqBody>(&self, req: Request<B>) -> R<Sent> {
+        let (text, kept) = self.text(req).await?;
+        let read = self.room_to_read(&text).await?;
+        Ok(Sent { text, _places: [kept, read] })
     }
 
     /// The pack endpoints ("Hub pack endpoints" in docs/storage.md): `POST /v1/packs` to upload
@@ -1849,6 +1870,7 @@ pub fn fail(e: &ShadowError) -> Response<Body> {
         "guard" => 403,
         "auth" => 401,
         "missing" => 404,
+        "too_large" => 413,
         "store" | "unavailable" => 503,
         _ => 400,
     };
@@ -1883,7 +1905,33 @@ pub fn page() -> Response<Body> {
     r
 }
 
+/// The longest that a request may send, and a passkey page.
 const MAX_BODY: usize = 8 * 1024 * 1024;
+const MAX_FORM: usize = 64 * 1024;
+
+/// What a request sent. It keeps its part of the room for that as long as somebody works with it.
+struct Sent {
+    text: String,
+    _places: [Place; 2],
+}
+
+impl std::ops::Deref for Sent {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+#[derive(Deserialize)]
+struct Batch {
+    puts: Vec<Put>,
+}
+
+#[derive(Deserialize)]
+struct Put {
+    key: String,
+    body: String,
+}
 
 /// A request body the service can read: a connection's, or one made in memory.
 pub trait ReqBody: hyper::body::Body<Data = Bytes, Error: Into<Box<dyn std::error::Error + Send + Sync>>> + Send + 'static {}
@@ -1931,8 +1979,8 @@ fn not_an_agents(tok: &TokenRecord, key: &str, what: &str, by: &str) -> String {
     )
 }
 
-pub async fn read_body<B: ReqBody>(req: Request<B>) -> R<String> {
-    let b = Limited::new(req.into_body(), MAX_BODY).collect().await.map_err(|_| err("usage", "request too large"))?;
+async fn read_body<B: ReqBody>(req: Request<B>, max: usize) -> R<String> {
+    let b = Limited::new(req.into_body(), max).collect().await.map_err(|_| err("usage", "request too large"))?;
     String::from_utf8(b.to_bytes().to_vec()).map_err(|_| err("usage", "the body is not UTF-8"))
 }
 

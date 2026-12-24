@@ -268,6 +268,8 @@ async fn controls_branches_environments_promotion_rollback_tests_and_runs_body()
     }
 
     // Branches: fork, change on the fork, diff, history, merge back.
+    let e = call!("shadow/fork", json!({ "from": "main", "to": "sandbox//tweak" })).unwrap_err();
+    assert_eq!(e.text, "a branch can't be called `sandbox//tweak`");
     call!("shadow/fork", json!({ "from": "main", "to": "sandbox/tweak" })).unwrap();
     let names: Vec<String> = call!("shadow/branches").unwrap().as_array().unwrap().iter().map(|b| b["name"].as_str().unwrap().to_string()).collect();
     assert!(names.contains(&"main".into()) && names.contains(&"sandbox/tweak".into()));

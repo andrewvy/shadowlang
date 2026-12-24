@@ -98,6 +98,23 @@ async fn bucket_passes_the_store_check() {
     }
 }
 
+/// A key is never the way to an object that is outside of the prefix, or to one with another key.
+#[tokio::test]
+async fn a_key_stays_under_the_prefix() {
+    for flavor in [Flavor::S3, Flavor::Gcs] {
+        let f = fake_bucket_with(FakeOptions { gcs: flavor == Flavor::Gcs, page_size: None }).await;
+        let (s, beside) = (store(&f, flavor, "ours"), store(&f, flavor, "theirs"));
+        assert!(s.put_if_absent("refs/env/prod", "p").await.unwrap() && beside.put_if_absent("k", "theirs").await.unwrap());
+        for key in ["../theirs/k", "refs/../../theirs/k", "/../theirs/k", "refs/./env/prod", "refs/x/../env/prod", "refs//env/prod", "."] {
+            assert!(s.get(key).await.unwrap().is_none() && s.get_bytes(key).await.unwrap().is_none(), "{key}");
+            assert!(s.put_if_absent(key, "x").await.is_err() && s.put_if_match(key, "x", None).await.is_err(), "{key}");
+            assert!(!s.delete(key).await.unwrap(), "{key}");
+        }
+        assert_eq!((s.list("").await.unwrap(), beside.get("k").await.unwrap().unwrap().body), (vec!["refs/env/prod".into()], "theirs".into()));
+        f.close().await;
+    }
+}
+
 #[tokio::test]
 async fn retries_and_lost_responses() {
     let f = fake_bucket_with(FakeOptions::default()).await;
@@ -124,18 +141,22 @@ async fn retries_and_lost_responses() {
 
 /// A server that gives every request this answer, where it is, and how often it was asked.
 async fn answering(status: u16, location: Option<String>) -> (String, Arc<AtomicUsize>) {
+    answering_with(status, location, Bytes::from("inside")).await
+}
+
+async fn answering_with(status: u16, location: Option<String>, body: Bytes) -> (String, Arc<AtomicUsize>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let asked = Arc::new(AtomicUsize::new(0));
     let count = asked.clone();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            let (count, location) = (count.clone(), location.clone());
+            let (count, location, body) = (count.clone(), location.clone(), body.clone());
             let answer = service_fn(move |_: Request<Incoming>| {
                 count.fetch_add(1, Ordering::SeqCst);
                 let answer = Response::builder().status(status).header("etag", "\"t\"");
                 let answer = location.iter().fold(answer, |a, to| a.header("location", to));
-                std::future::ready(answer.body(Full::new(Bytes::from("inside"))))
+                std::future::ready(answer.body(Full::new(body.clone())))
             });
             tokio::spawn(hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(stream), answer));
         }
@@ -180,6 +201,17 @@ async fn a_bucket_is_reached_only_where_it_may_be() {
         assert_eq!(to(endpoint, |ip| ip.is_loopback()).unwrap().get("k").await.unwrap().unwrap().body, "inside");
     }
     assert_eq!(asked.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_list_that_never_ends_is_given_up() {
+    let key = "k".repeat(16 << 20);
+    let page = format!("<R><IsTruncated>true</IsTruncated><NextContinuationToken>t</NextContinuationToken><Key>{key}</Key></R>");
+    let (url, asked) = answering_with(200, None, page.into()).await;
+    let s = BucketStore::new(BucketOptions { reach: Some(|_| true), ..options(&url) }).unwrap();
+    let e = s.list("").await.unwrap_err();
+    assert!(e.to_string().contains("the bucket's keys take more than"), "{e}");
+    assert_eq!(asked.load(Ordering::SeqCst), 4);
 }
 
 #[tokio::test]

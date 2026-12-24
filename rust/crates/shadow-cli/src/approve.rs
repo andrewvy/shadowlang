@@ -473,7 +473,7 @@ pub async fn merge(
         None => None,
     };
     let (r, _) = requests::get(ws.store.as_ref(), n).await?.ok_or_else(|| err("missing", format!("there is no request #{n}")))?;
-    let rule = trust.branches.get(&r.target).cloned().unwrap_or_default();
+    let rule = trust.branch_rule(&r.target).cloned().unwrap_or_default();
     let needs_it = format!("needs {} to merge into {}", approvals(rule.min), r.target);
     let key = format!("shadow approve {n}");
     let say = || {

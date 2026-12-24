@@ -1,6 +1,6 @@
 //! What runs an environment: its servers say so themselves, with each read of its record.
 
-use crate::common::{api, asking, tmp};
+use crate::common::{api, asking, get, tmp};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use shadow_codebase::{Codebase, EditRequest};
@@ -136,6 +136,22 @@ async fn a_server_tells_its_hub_which_version_it_runs_and_why_it_stays_on_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nobody_serves_an_environment_that_is_not_there() {
+    let (mut prod, _) = Prod::new(r#"fn home(): Text { "one" }"#).await;
+    let web1 = add_token(&prod.dir, "runtime:web1", &["runtime".into()], None).unwrap();
+    let url = prod.svc.url.clone();
+    let record = format!("{url}/v1/o/refs/env/beta");
+    let asks = || get(&record, Some(&web1));
+    assert_eq!(asks().await.status, 404);
+    prod.envs.create("beta", None, None, None, "human:morgan").await.unwrap();
+    let servers = || api(&url, &prod.admin, "GET", "/v1/deploy/servers?env=beta", None);
+    assert_eq!(servers().await.1["servers"], json!([]));
+    assert_eq!(asks().await.status, 200);
+    assert_eq!(servers().await.1["servers"], json!([{ "name": "web1", "by": "runtime:web1" }]));
+    prod.svc.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_server_that_cannot_change_its_tables_says_why_and_goes_on() {
     let (mut prod, one) = Prod::new(
         r#"
@@ -178,10 +194,10 @@ async fn a_server_in_a_cloud_is_listed_with_the_address_its_hub_sees() {
     let store = StoreProject { id: "0123456789abcdef0123456789abcdef".into(), org: "acme".into(), name: "app".into(), ..Default::default() }.store();
     host.create(&store).await.unwrap();
     let plug = StorePlug(host.clone());
-    let get = async |path: &str, who: &str, scope: &str, headers: Vec<(String, String)>| {
+    let ask = async |method: &str, path: &str, who: &str, scope: &str, headers: Vec<(String, String)>| {
         let caller = CodeStoreCaller { principal: who.into(), scopes: vec![scope.into()], ..Default::default() };
         let req = CodeStoreRequest {
-            method: "GET".into(),
+            method: method.into(),
             path: path.into(),
             headers,
             store: Some(store.clone()),
@@ -192,8 +208,10 @@ async fn a_server_in_a_cloud_is_listed_with_the_address_its_hub_sees() {
         plug.serve(req).await.into_body().collect().await.unwrap().to_bytes()
     };
     let says = json!({ "host": "vm", "at": "http://*:8080", "shared": true }).to_string();
-    get("/v1/o/refs/env/prod", "runtime:web1", "runtime", vec![(SERVING.into(), says)]).await;
-    let all: Value = serde_json::from_slice(&get("/v1/deploy/servers?env=prod", "human:morgan", "read", vec![]).await).unwrap();
+    let made: Value = serde_json::from_slice(&ask("POST", "/v1/envs/prod/create", "human:morgan", "write", vec![]).await).unwrap();
+    assert_eq!(made["record"]["env"], json!("prod"));
+    ask("GET", "/v1/o/refs/env/prod", "runtime:web1", "runtime", vec![(SERVING.into(), says)]).await;
+    let all: Value = serde_json::from_slice(&ask("GET", "/v1/deploy/servers?env=prod", "human:morgan", "read", vec![]).await).unwrap();
     assert_eq!(all["servers"][0]["at"], json!("http://1.2.3.4:8080"), "{all}");
     host.close().await;
 }

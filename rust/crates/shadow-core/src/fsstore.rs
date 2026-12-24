@@ -1,16 +1,18 @@
-//! A directory that behaves like a bucket, with the same layout on disk as a bucket's keys.
+//! A directory that behaves like a bucket, with the same layout on disk as a bucket's keys (a few
+//! names differ, see `key::to_name`).
 //!
 //! Create-only writes link a temp file into place (atomic, fails if present);
 //! compare-and-swap takes a short lock file so writers on one machine
 //! serialize the way S3 serializes conditional writes to one key.
 
 use crate::hash::etag_of;
+use crate::key::{self, is_own};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredObject {
@@ -270,19 +272,6 @@ mod by_name {
     }
 }
 
-/// Windows file names cannot contain ':' (it selects an NTFS alternate data
-/// stream), and principals such as "human:you" appear in keys. On Windows,
-/// '%' and ':' are escaped in file names.
-const ESCAPE_FS_KEYS: bool = cfg!(windows);
-
-pub fn encode_fs_key(key: &str) -> String {
-    if ESCAPE_FS_KEYS { key.replace('%', "%25").replace(':', "%3A") } else { key.to_string() }
-}
-
-pub fn decode_fs_key(name: &str) -> String {
-    if ESCAPE_FS_KEYS { name.replace("%3A", ":").replace("%25", "%") } else { name.to_string() }
-}
-
 fn unique_suffix() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
@@ -290,10 +279,115 @@ fn unique_suffix() -> String {
     format!("{}.{:x}{:x}", std::process::id(), nanos, N.fetch_add(1, Ordering::Relaxed))
 }
 
+/// `f` with a name that goes on with `end`.
+fn beside(f: &Path, end: &str) -> PathBuf {
+    let mut path = f.as_os_str().to_os_string();
+    path.push(end);
+    path.into()
+}
+
+/// Whether an object is at `path`, or a folder of them. An empty file is a lock.
+fn is_stored(path: &Path) -> bool {
+    // Windows finds a file by its short name too, and that may be the file of another key.
+    let by_its_name = || !cfg!(windows) || path.canonicalize().is_ok_and(|real| real.file_name() == path.file_name());
+    fs::symlink_metadata(path).is_ok_and(|m| !m.is_file() || m.len() > 0) && by_its_name()
+}
+
+/// Where the object, or the folder of them, is that a version before this one had at `before`: it
+/// moves to `path`, unless it can't, or there is one already.
+fn moved(before: PathBuf, path: PathBuf) -> PathBuf {
+    let stays = !path.exists() && is_stored(&before) && fs::rename(&before, &path).is_err() && is_stored(&before);
+    if stays { before } else { path }
+}
+
+/// How long the same lock may be there until it counts as one that a writer left behind, because it
+/// crashed.
+const STALE: Duration = Duration::from_secs(2);
+
+/// A writer's lock on the file of an object: an empty file beside it, which only one writer can make.
+/// The others wait until it is gone.
+struct Lock {
+    path: PathBuf,
+    file: fs::File,
+    since: Instant,
+}
+
+/// When the file at `path` was written, which tells a lock from the next one.
+fn written_at(path: &Path) -> Option<SystemTime> {
+    fs::symlink_metadata(path).ok()?.modified().ok()
+}
+
+impl Lock {
+    fn on(f: &Path) -> io::Result<Lock> {
+        let path = beside(f, ".lock");
+        // The lock that is there, and since when.
+        let mut other = (None, Instant::now());
+        loop {
+            let since = Instant::now();
+            let refused = match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => return Ok(Lock { path, file, since }),
+                Err(e) => e,
+            };
+            match refused.kind() {
+                ErrorKind::AlreadyExists => {}
+                // On Windows, creating the lock while another writer is deleting it fails with
+                // "Access is denied" (the old file is still pending deletion): also a held lock.
+                ErrorKind::PermissionDenied if cfg!(windows) => {}
+                // The folder was empty, and went with what was deleted there.
+                ErrorKind::NotFound => fs::create_dir_all(f.parent().unwrap_or(f))?,
+                _ => return Err(refused),
+            }
+            if is_stored(&path) {
+                // A version before this one gave the name to an object.
+                moved(path.clone(), beside(&path, "="));
+                if is_stored(&path) {
+                    return Err(io::Error::new(ErrorKind::AlreadyExists, format!("{} is where a lock has to be", path.display())));
+                }
+                continue;
+            }
+            let there = written_at(&path);
+            if there != other.0 {
+                other = (there, Instant::now());
+            } else if other.1.elapsed() > STALE {
+                match there {
+                    Some(written) => Lock::remove_stale(&path, written)?,
+                    // No lock is there, and none can be made.
+                    None => return Err(refused),
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Removes a lock that a writer left behind. Only one of those who wait for it does, or the next
+    /// one would remove the lock that the first then has.
+    fn remove_stale(path: &Path, written: SystemTime) -> io::Result<()> {
+        let file = fs::File::open(path).ok();
+        // Where files can't be locked, the last look has to do.
+        if file.as_ref().is_some_and(|f| matches!(f.try_lock(), Err(fs::TryLockError::WouldBlock))) || written_at(path) != Some(written) {
+            return Ok(());
+        }
+        fs::remove_file(path).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(e) })
+    }
+
+    /// Whether the lock is still this writer's. The others don't touch it for as long as `STALE`.
+    fn is_held(&self) -> bool {
+        self.since.elapsed() < STALE || written_at(&self.path) == self.file.metadata().and_then(|m| m.modified()).ok()
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        if self.is_held() {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Whether a read failed because there is no such object: nothing at all, or a folder that other
-/// keys are in, or a key where its own folder would be.
+/// keys are in, or a key where its own folder would be, or a name that is too long for a file.
 fn is_nothing(e: &io::Error, path: &Path) -> bool {
-    matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) || path.is_dir()
+    matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidFilename) || path.is_dir()
 }
 
 impl FsStore {
@@ -307,15 +401,27 @@ impl FsStore {
         &self.root
     }
 
-    fn file(&self, key: &str) -> io::Result<PathBuf> {
-        if key.contains("..") {
-            return Err(io::Error::new(ErrorKind::InvalidInput, format!("bad key {key}")));
-        }
-        Ok(self.root.join(encode_fs_key(key)))
+    /// Where in the store's folder a key's file is. None for a text that is no key: as a path it
+    /// could lead to the file of another key, or out of the folder. Nothing is stored under it.
+    fn file(&self, key: &str) -> Option<PathBuf> {
+        let below = |mut folder: PathBuf, part| {
+            let (name, before) = key::to_name(part);
+            if name != before {
+                return moved(folder.join(&*before), folder.join(&*name));
+            }
+            folder.push(&*name);
+            folder
+        };
+        key::is_plain(key).then(|| key.split('/').fold(self.root.clone(), below))
+    }
+
+    /// The same for a write, which has to put it somewhere.
+    fn file_to_write(&self, key: &str) -> io::Result<PathBuf> {
+        self.file(key).ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, format!("bad key {key:?}")))
     }
 
     pub fn get(&self, key: &str) -> io::Result<Option<StoredObject>> {
-        let path = self.file(key)?;
+        let Some(path) = self.file(key) else { return Ok(None) };
         let known = self.memory.lock().unwrap().get(key).cloned();
         if let Some(r) = known {
             match Stamp::at(&path) {
@@ -384,7 +490,7 @@ impl FsStore {
 
     /// Write `body` to a new file beside `f`, and its stamp if a read may trust it at once.
     fn write_new(&self, f: &Path, body: &[u8]) -> io::Result<(PathBuf, Option<Stamp>)> {
-        let tmp = PathBuf::from(format!("{}.{}.tmp", f.display(), unique_suffix()));
+        let tmp = beside(f, &format!(".{}.tmp", unique_suffix()));
         let file = fs::File::create(&tmp)?;
         let written = (|| {
             use std::io::Write;
@@ -416,9 +522,10 @@ impl FsStore {
     /// The bytes of an object that need not be text (a pack, a dictionary). Not remembered:
     /// such objects are large and read once.
     pub fn get_bytes(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
-        match fs::read(self.file(key)?) {
+        let Some(path) = self.file(key) else { return Ok(None) };
+        match fs::read(&path) {
             Ok(b) => Ok(Some(b)),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) if is_nothing(&e, &path) => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -430,7 +537,7 @@ impl FsStore {
 
     /// Create-only write; `text` is the body as text, to remember it for reads.
     fn create(&self, key: &str, body: &[u8], text: Option<&str>) -> io::Result<bool> {
-        let f = self.file(key)?;
+        let f = self.file_to_write(key)?;
         // Already there (an edit stores again every definition it re-derives, most of them
         // unchanged): one look instead of writing a temporary file to link and delete. A file
         // that appears after this look still makes the link below fail.
@@ -459,67 +566,57 @@ impl FsStore {
     /// Compare-and-swap. `etag == None` means "only if the key does not exist".
     /// Returns the new etag, or None when the precondition failed.
     pub fn put_if_match(&self, key: &str, body: &str, etag: Option<&str>) -> io::Result<Option<String>> {
-        let f = self.file(key)?;
+        let f = self.file_to_write(key)?;
         if let Some(dir) = f.parent() {
             fs::create_dir_all(dir)?;
         }
-        let lock = PathBuf::from(format!("{}.lock", f.display()));
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let lock = Lock::on(&f)?;
+        let cur = self.get(key)?;
+        if cur.as_ref().map(|c| c.etag.as_str()) != etag {
+            return Ok(None);
+        }
+        let (tmp, stamp) = self.write_new(&f, body.as_bytes())?;
+        // Windows refuses to replace a file another process has open for reading; retry briefly.
+        let mut tries = 0;
         loop {
-            match fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
-                Ok(_) => break,
-                // On Windows, creating the lock while another writer is deleting it fails with
-                // "Access is denied" (the old file is still pending deletion): also a held lock.
-                Err(e) if e.kind() == ErrorKind::AlreadyExists || (cfg!(windows) && e.kind() == ErrorKind::PermissionDenied) => {
-                    if Instant::now() > deadline {
-                        let _ = fs::remove_file(&lock); // stale lock from a crashed writer
-                        continue;
-                    }
-                    std::thread::sleep(Duration::from_millis(2));
+            if !lock.is_held() {
+                let _ = fs::remove_file(&tmp);
+                return Err(io::Error::new(ErrorKind::TimedOut, format!("another writer took over while {key} was written")));
+            }
+            match fs::rename(&tmp, &f) {
+                Ok(()) => break,
+                // An empty folder is in its place: what was in there is gone.
+                Err(_) if fs::remove_dir(&f).is_ok() => {}
+                Err(e) if tries < 50 && matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::ResourceBusy) => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(5));
                 }
-                // The folder was empty, and went with what was deleted there.
-                Err(e) if e.kind() == ErrorKind::NotFound && Instant::now() < deadline => fs::create_dir_all(f.parent().unwrap_or(&self.root))?,
-                Err(e) => return Err(e),
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e);
+                }
             }
         }
-        let result = (|| {
-            let cur = self.get(key)?;
-            if cur.as_ref().map(|c| c.etag.as_str()) != etag {
-                return Ok(None);
-            }
-            let (tmp, stamp) = self.write_new(&f, body.as_bytes())?;
-            // Windows refuses to replace a file another process has open for reading; retry briefly.
-            let mut tries = 0;
-            loop {
-                match fs::rename(&tmp, &f) {
-                    Ok(()) => break,
-                    // An empty folder is in its place: what was in there is gone.
-                    Err(_) if fs::remove_dir(&f).is_ok() => {}
-                    Err(e) if tries < 50 && matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::ResourceBusy) => {
-                        tries += 1;
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(e) => {
-                        let _ = fs::remove_file(&tmp);
-                        return Err(e);
-                    }
-                }
-            }
-            let object = StoredObject { body: body.to_string(), etag: etag_of(body) };
-            match stamp {
-                Some(s) => self.remember(key, s, &object),
-                None => self.forget(key),
-            }
-            Ok(Some(object.etag))
-        })();
-        let _ = fs::remove_file(&lock);
-        result
+        let object = StoredObject { body: body.to_string(), etag: etag_of(body) };
+        match stamp {
+            Some(s) => self.remember(key, s, &object),
+            None => self.forget(key),
+        }
+        Ok(Some(object.etag))
     }
 
     /// Keys under a prefix, sorted. The walk starts at the prefix's own folder (everything
     /// before its last `/`), so listing a table's rows reads that table's folder, not the
     /// whole store.
     pub fn list(&self, prefix: &str) -> io::Result<Vec<String>> {
+        let start = match prefix.rsplit_once('/') {
+            None => self.root.clone(),
+            Some((folder, _)) => match self.file(folder) {
+                Some(folder) => folder,
+                // No key begins like that.
+                None => return Ok(vec![]),
+            },
+        };
         #[cfg(windows)]
         let by_name = by_name::get();
         #[cfg(windows)]
@@ -539,10 +636,6 @@ impl FsStore {
             folders = Some(Vec::new());
         }
         let mut out = Vec::new();
-        let start = match prefix.rfind('/') {
-            Some(i) if !prefix[..i].contains("..") => self.root.join(encode_fs_key(&prefix[..i])),
-            _ => self.root.clone(),
-        };
         let mut stack = vec![start];
         while let Some(dir) = stack.pop() {
             #[cfg(windows)]
@@ -558,10 +651,10 @@ impl FsStore {
                 let name = e.file_name().to_string_lossy().into_owned();
                 if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                     stack.push(path);
-                } else if !name.ends_with(".lock") && !name.ends_with(".tmp") {
+                } else if !is_own(&name) {
                     let rel = path.strip_prefix(&self.root).unwrap_or(&path);
-                    let rel: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
-                    let key = decode_fs_key(&rel.join("/"));
+                    let rel: Vec<String> = rel.components().map(|c| key::from_name(&c.as_os_str().to_string_lossy()).into_owned()).collect();
+                    let key = rel.join("/");
                     if key.starts_with(prefix) {
                         out.push(key);
                     }
@@ -587,7 +680,7 @@ impl FsStore {
 
     pub fn delete(&self, key: &str) -> io::Result<bool> {
         self.forget(key);
-        let f = self.file(key)?;
+        let Some(f) = self.file(key) else { return Ok(false) };
         match fs::remove_file(&f) {
             Ok(()) => {
                 // Without branch `agent/x`, there can be one called `agent`.
@@ -649,6 +742,120 @@ mod tests {
         // So is one with nothing but empty folders below.
         fs::create_dir_all(dir.join("refs/ns/idea")).unwrap();
         s.put_if_match("refs/ns/idea", "i", None).unwrap().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_key_leads_to_its_own_file_and_nowhere_else() {
+        let beside = std::env::temp_dir().join(format!("shadow-fsstore-{}", unique_suffix()));
+        let s = FsStore::open(beside.join("store")).unwrap();
+        s.put_if_absent("refs/env/prod", "p").unwrap();
+        fs::write(beside.join("other"), "o").unwrap();
+        let there = beside.to_str().unwrap();
+        let elsewhere = [format!("{there}/other"), format!("/{there}/other"), "../other".into(), "refs/../../other".into()];
+        let another_name = ["refs//env/prod", "refs/./env/prod", "./refs/env/prod", "refs/env/prod/", "refs/ns/../env/prod"].map(String::from);
+        for key in elsewhere.iter().chain(&another_name) {
+            assert!(s.get(key).unwrap().is_none() && s.get_bytes(key).unwrap().is_none(), "{key}");
+            assert!(s.put_if_absent(key, "x").is_err() && s.put_if_match(key, "x", None).is_err(), "{key}");
+            assert!(!s.delete(key).unwrap(), "{key}");
+        }
+        for prefix in [format!("{there}/"), format!("/{there}/"), "../".into(), "/".into(), "refs//".into(), "refs/./".into()] {
+            assert!(s.list(&prefix).unwrap().is_empty(), "{prefix}");
+        }
+        assert_eq!(fs::read_to_string(beside.join("other")).unwrap(), "o");
+        assert_eq!((s.get("refs/env/prod").unwrap().unwrap().body.as_str(), s.list("refs/e").unwrap().len()), ("p", 1));
+        // Two dots in a name go nowhere, and nothing has a name that is too long.
+        assert!(s.put_if_absent("data/a..b", "ab").unwrap() && s.delete("data/a..b").unwrap());
+        let long = format!("data/{}", "x".repeat(300));
+        assert!(s.get(&long).unwrap().is_none() && s.get_bytes(&long).unwrap().is_none() && s.put_if_absent(&long, "x").is_err());
+        fs::remove_dir_all(beside).unwrap();
+    }
+
+    #[test]
+    fn an_object_may_have_the_name_of_a_lock() {
+        let dir = std::env::temp_dir().join(format!("shadow-fsstore-{}", unique_suffix()));
+        let s = FsStore::open(&dir).unwrap();
+        let mut keys = ["data/yarn.lock", "data/yarn.lock=", "data/yarn.tmp", "data/Y.LOCK", "data/x.lock/a", "data/x.lock/b.tmp/c"].map(String::from).to_vec();
+        for key in &keys {
+            assert!(s.put_if_absent(key, key).unwrap(), "{key}");
+        }
+        // Their names keep nobody from the objects whose locks are called like that.
+        for key in ["data/yarn", "data/x"] {
+            assert!(s.put_if_match(key, key, None).unwrap().is_some());
+            keys.push(key.into());
+        }
+        keys.sort();
+        assert_eq!(s.list("data/").unwrap(), keys);
+        assert_eq!(s.list("data/x.lock/").unwrap(), ["data/x.lock/a", "data/x.lock/b.tmp/c"]);
+        assert_eq!(s.list("data/yarn.l").unwrap(), ["data/yarn.lock", "data/yarn.lock="]);
+        for key in &keys {
+            let o = s.get(key).unwrap().unwrap();
+            assert!(o.body == *key && s.put_if_match(key, "new", Some(&o.etag)).unwrap().is_some() && s.delete(key).unwrap(), "{key}");
+        }
+        assert!(s.list("").unwrap().is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_object_that_an_earlier_version_gave_the_name_of_a_lock_is_found() {
+        let dir = std::env::temp_dir().join(format!("shadow-fsstore-{}", unique_suffix()));
+        let s = FsStore::open(&dir).unwrap();
+        fs::create_dir_all(dir.join("data/x.lock/y.tmp")).unwrap();
+        for name in ["yarn.lock", "x.lock/a", "x.lock/y.tmp/b", "z.lock", "old.lock", "old.lock="] {
+            fs::write(dir.join("data").join(name), name).unwrap();
+        }
+        assert_eq!(s.get("data/yarn.lock").unwrap().unwrap().body, "yarn.lock");
+        assert_eq!(s.get_bytes("data/x.lock/y.tmp/b").unwrap().unwrap(), b"x.lock/y.tmp/b");
+        assert_eq!(s.list("data/x.lock/").unwrap(), ["data/x.lock/a", "data/x.lock/y.tmp/b"]);
+        assert!(!s.put_if_absent("data/x.lock/a", "new").unwrap());
+        // Also by who needs the name for a lock, at once.
+        let start = Instant::now();
+        for key in ["data/yarn", "data/x", "data/z"] {
+            assert!(s.put_if_match(key, "new", None).unwrap().is_some(), "{key}");
+        }
+        assert!(start.elapsed() < STALE);
+        assert_eq!(s.get("data/z.lock").unwrap().unwrap().body, "z.lock");
+        // None is lost where there are two.
+        assert!(s.put_if_match("data/old", "new", None).unwrap_err().to_string().contains("where a lock has to be"));
+        assert_eq!(s.get("data/old.lock").unwrap().unwrap().body, "old.lock=");
+        assert_eq!(fs::read_to_string(dir.join("data/old.lock")).unwrap(), "old.lock");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_lock_goes_only_once_it_was_left_behind() {
+        let dir = std::env::temp_dir().join(format!("shadow-fsstore-{}", unique_suffix()));
+        let s = FsStore::open(&dir).unwrap();
+        let (crashed, busy, next) = (dir.join("crashed.lock"), dir.join("busy.lock"), dir.join("next"));
+        fs::write(&crashed, "").unwrap();
+        fs::write(&busy, "").unwrap();
+        let start = Instant::now();
+        std::thread::scope(|threads| {
+            // Of many that wait for a writer which crashed, one writes.
+            let many = [(); 8].map(|()| threads.spawn(|| s.put_if_match("crashed", "new", None).unwrap().is_some()));
+            // One that waits for others, who write one after another, leaves their locks alone.
+            let one = threads.spawn(|| s.put_if_match("busy", "new", None).unwrap().map(|_| start.elapsed()));
+            for _ in 0..10 {
+                std::thread::sleep(Duration::from_millis(250));
+                fs::write(&next, "").unwrap();
+                assert!(busy.exists(), "a lock that is in use went away");
+                fs::rename(&next, &busy).unwrap();
+            }
+            fs::remove_file(&busy).unwrap();
+            assert!(one.join().unwrap().unwrap() > Duration::from_millis(2500));
+            assert_eq!(many.map(|wrote| usize::from(wrote.join().unwrap())).iter().sum::<usize>(), 1);
+        });
+        assert!(!crashed.exists() && !busy.exists());
+        // A writer that took so long that another one has the lock neither writes nor removes it.
+        let mut late = Lock::on(&dir.join("late")).unwrap();
+        late.since -= STALE;
+        assert!(late.is_held());
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&next, "").unwrap();
+        fs::rename(&next, &late.path).unwrap();
+        assert!(!late.is_held());
+        drop(late);
+        assert!(dir.join("late.lock").exists());
         fs::remove_dir_all(dir).unwrap();
     }
 

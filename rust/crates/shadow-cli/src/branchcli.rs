@@ -8,7 +8,7 @@ use crate::workspace::{R, Workspace, err_help};
 use crate::{Args, out, switch, to_v};
 use serde_json::{Value, json};
 use shadow_core::text::{counted, line};
-use shadow_deploy::branches::{Deleted, Which, delete, restore};
+use shadow_deploy::branches::{Deleted, Which, check_name, delete, restore};
 use shadow_deploy::brings::titles;
 use shadow_deploy::compare::History;
 use shadow_deploy::lineage::{Place, Said};
@@ -104,7 +104,7 @@ fn said(look: &Look, deleted: &[Deleted], unsaved: &HashMap<String, (String, &'s
 async fn back(ws: &mut Workspace, name: &str, to: &str, json: bool) -> R<u8> {
     let (look, me) = (look(ws), ws.identity.clone());
     if to != name {
-        switch::check_name(to)?;
+        check_name(to)?;
     }
     let ptr = restore(&mut ws.envs, name, to, &me).await?;
     let renamed = if to == name { String::new() } else { format!(" as {}", look.bold(to)) };
