@@ -29,7 +29,9 @@ fn forms(): Text {
   let sent = fn(n: Text, t: Text, o: Text, p: Text, b: Text) => Json.object(["n", "t", "o", "p", "b"], List.map([n, t, o, p, b], fn(x) => Json.from(x)));
   let all = [
     Json.object([], []), Json.from([1]), Json.from("x"), Json.from(5), Json.from(None), Json.object(["n"], [Json.from(5)]), Json.object(["n"], [Json.from(true)]), Json.object(["n"], [Json.from("12")]),
-    sent("", "", "", "", ""), sent(" ", " ", " ", " ", " "), sent(" 5 ", "t", " 6 ", " p ", "false"), sent("x", "", "y", "", "on")
+    sent("", "", "", "", ""), sent(" ", " ", " ", " ", " "), sent(" 5 ", "t", " 6 ", " p ", "false"), sent("x", "", "y", "", "on"),
+    sent("1", "", "", "", "TRUE"), sent("1", "", "", "", " Yes "), sent("1", "", "", "", "1"), sent("1", "", "", "", "Off"), sent("1", "", "", "", "no\n"), sent("1", "", "", "", "0"), sent("1", "", "", "", "2"), sent("1", "", "", "", "yes no"),
+    Json.object(["constructor"], [Json.from("c")]), Json.object(["constructor", "hasOwnProperty"], [Json.from(""), Json.from("maybe")])
   ];
   Text.join(List.map(all, fn(j: Json) => {
     let one: Result<One, Text> = Form.fromForm(j);

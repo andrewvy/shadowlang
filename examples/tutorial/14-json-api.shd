@@ -34,7 +34,8 @@ fn items.create(who: Caller, at: Path<ListAt>, body: Body<NewItem>): Result<Resp
   }
 }
 
-// The query string into a record: ?q=milk&page=2. "?page=two" is a 400 before this runs.
+// The query string into a record: ?q=milk&page=2. "?page=two" is a 400 before this runs,
+// and so is a query without q, which is no Option and has no default.
 type Search = { q: Text, page: Option<Int> }
 
 // Ok(x) answers as x would: a list is 200 JSON.
@@ -75,6 +76,10 @@ test strangersGet401 {
 
 test pagesAreWholeNumbers {
   Response.status(Router.handle(items.router(), Request.new("GET", "/search?q=milk&page=two", ""))) == 400
+}
+
+test searchesSayWhatTheyLookFor {
+  Response.status(Router.handle(items.router(), Request.new("GET", "/search?page=1", ""))) == 400
 }
 
 // Handlers are still plain functions: a test can call one with its values.

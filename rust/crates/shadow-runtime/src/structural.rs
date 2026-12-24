@@ -790,7 +790,7 @@ impl<'a> S<'a> {
 
     /// A submitted form (field name to text) read into a record of type t; see typecheck formDict.
     /// A field that it leaves out is its default. A number that is empty is too, but a text is `""`
-    /// then, and an `Option` is `None`.
+    /// then, and an `Option` is `None`. A text or a number that has no default must be there.
     fn read_form(&self, fields: &serde_json::Value, t: &Type) -> R<Value> {
         let (Type::Named { h, args }, serde_json::Value::Object(got)) = (t, fields) else {
             return Ok(read(Value::Unit, vec!["the form sent no fields".into()]));
@@ -805,10 +805,11 @@ impl<'a> S<'a> {
             let left_out = if matches!(ty, Type::Int) { given.is_none() } else { raw.is_none() };
             let v = match ty {
                 // Browsers leave out a box that isn't checked, whatever it was at first.
-                Type::Bool => Ok(Value::Bool(raw.is_some_and(|r| r != "false"))),
+                Type::Bool => raw.map_or(Some(false), yes_or_no).map(Value::Bool).ok_or_else(|| format!("{n} must be true or false")),
                 _ if let Some(default) = left_out.then(|| sh.default_of(n)).flatten() => Ok(default),
+                Type::Text | Type::Int if left_out => Err(format!("{n} is required")),
                 Type::Text => Ok(Value::text(raw.unwrap_or_default())),
-                Type::Int => given.ok_or_else(|| format!("{n} is required")).and_then(int),
+                Type::Int => int(raw.unwrap_or_default()),
                 Type::Option { a } => match given {
                     None => Ok(Value::none()),
                     Some(r) if matches!(**a, Type::Int) => int(r).map(Value::some),
@@ -823,6 +824,12 @@ impl<'a> S<'a> {
         }
         Ok(read(Value::rec(f), wrong))
     }
+}
+
+/// What a box, a choice or another program sends for a `Bool`. None if that is neither yes nor no.
+fn yes_or_no(sent: &str) -> Option<bool> {
+    let is = |words: [&str; 4]| words.iter().any(|w| js_trim(sent).eq_ignore_ascii_case(w));
+    if is(["true", "on", "yes", "1"]) { Some(true) } else { is(["false", "off", "no", "0"]).then_some(false) }
 }
 
 /// What a JSON value is, for "expected Int, found ..." (a short excerpt of scalars).
