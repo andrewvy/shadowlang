@@ -219,6 +219,26 @@ fn id.shown(i: Id): Text { match i { Num(0) => \"none\", Num(n) => \"${n}\", Nam
     assert!(e.contains("`Ok(false)` not covered") && e.contains("add an arm for `Ok(false)`") && e.contains(", Ok(false) => ?todo"), "{e}");
 }
 
+#[tokio::test]
+async fn a_pattern_takes_as_many_arguments_as_its_constructor_has() {
+    let mut cb = codebase().await;
+    assert_eq!(edit(&mut cb, "type Two = Two(Int, Text)").await, Ok(false));
+    for (pattern, says) in [
+        ("None(x)", "pattern `None` takes no arguments"),
+        ("None(_)", "pattern `None` takes no arguments"),
+        ("None(1, \"x\")", "pattern `None` takes no arguments"),
+        ("Some", "pattern `Some` takes 1 argument"),
+        ("Some(x, y)", "pattern `Some` takes 1 argument"),
+        ("Some(Two(x))", "pattern `Two` takes 2 fields but has 1"),
+        ("Some(Two(x, y, z))", "pattern `Two` takes 2 fields but has 3"),
+        ("Some(Two(_, None(x)))", "mismatched types"),
+    ] {
+        let e = edit_err(&mut cb, &format!("fn f(n: Int, o: Option<Two>, t: Text): Int {{ match o {{ {pattern} => n, _ => 0 }} }}")).await;
+        assert!(e.contains(says), "{pattern}\n{e}");
+    }
+    assert_eq!(edit(&mut cb, "fn f(o: Option<Two>): Int { match o { None() => 0, Some(Two(x, _)) => x } }").await, Ok(false));
+}
+
 /// The arms that a match says are never reached, by the code of each.
 async fn never_reached(cb: &mut Codebase, src: &str) -> Vec<String> {
     let req = EditRequest { source: Some(src.into()), author: "agent:a".into(), intent: "x".into(), ..Default::default() };
