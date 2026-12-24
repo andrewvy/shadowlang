@@ -5,6 +5,7 @@ use crate::batch::{Around, Batch, Reverted};
 use crate::behind::Behind;
 use crate::changes::{Held, Undo};
 use crate::env::{Ctx, Env, EnvBase, Lookups, NsNames, Pend, PendTable, Pending, PendingTables, chosen_impls, expansions, key_for, table_value_type};
+use crate::impls::OwnImpl;
 use crate::names::{Came, Naming, Refs, Stays, TableNames, Uses, by_name, exports, hash_in, renamed};
 use crate::offer::NewNames;
 use crate::rules::tables_by_name;
@@ -1537,7 +1538,7 @@ impl Codebase {
                 let mut own = self.own_impls(&ns);
                 for (n, now) in self.outdated_impls(&ns, &refs, &goes_on, env_base.impls()) {
                     match now {
-                        Ok(key) => _ = own.insert(key, String::new()),
+                        Ok((key, of)) => _ = own.insert(key, OwnImpl { hash: None, of }),
                         Err(other) => {
                             goes_on.shift_remove(&n);
                             refs.hold_back(&n);
@@ -1548,13 +1549,11 @@ impl Codebase {
                 let lookups = Lookups::default();
                 for d in term_decls.iter().filter(|d| matches!(d, Decl::Impl { named: false, .. })) {
                     let ctx = self.name_ctx(&ns, &edited, &batch_types, &made_tables, &declared, uses.at(d.pos()), &lookups);
-                    if let Some(k) = impl_for(d, &ctx).and_then(|(t, head)| key_for(&t, &head)) {
-                        // It takes the place of a library's.
-                        let here = own.get(&k).is_some_and(|h| ns.iter().any(|(n, x)| x == h && !self.is_pinned(&ns, n)));
-                        if !here {
-                            own.insert(k, String::new());
-                        }
-                    }
+                    let Some((k, of)) = impl_for(d, &ctx).and_then(|(t, of)| Some((key_for(&t, &of)?, of))) else { continue };
+                    // It changes the one here, or takes the place of a library's.
+                    let here = |h: &String| ns.iter().any(|(n, x)| x == h && !self.is_pinned(&ns, n));
+                    let hash = own.get(&k).and_then(|i| i.hash.clone()).filter(here);
+                    own.insert(k, OwnImpl { hash, of });
                 }
                 let terms: Vec<_> = candidates.iter().filter(|c| !req.deletes.contains(c.name)).map(|c| (c.name, c.hash)).collect();
                 let mut moved = self.on_other_impls(&terms, &own_before, &own, &|n| refs.came(n)).await?;

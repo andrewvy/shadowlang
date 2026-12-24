@@ -11,6 +11,7 @@
 
 use crate::edit::{Arrived, EditRequest, Edited, Todo, called_in, comp_of, tarjan};
 use crate::env::{PendTable, impl_key, table_value_type};
+use crate::impls::ImplFor;
 use crate::names::{Naming, Refs, by_name};
 use crate::{Called, CbResult, Codebase, Kind, NsMap};
 use indexmap::map::Entry;
@@ -19,7 +20,7 @@ use serde_json::Value;
 use shadow_core::ast::{Def, TermDef, Type};
 use shadow_core::error::ShadowError;
 use shadow_lang::core::{map_term_types, map_type};
-use shadow_lang::typecheck::tick;
+use shadow_lang::typecheck::{impl_head, tick};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -237,22 +238,28 @@ impl Codebase {
     }
 
     /// What each impl among `left` that is for an older version of its trait or type is for once it
-    /// goes on (`trait|head`). The error is the name of one that is for that already. `impls`: all of
-    /// `ns`, each with its hash.
-    pub(crate) fn outdated_impls(&self, ns: &NsMap, refs: &Refs, left: &IndexSet<String>, impls: &[(String, String)]) -> Vec<(String, Result<String, String>)> {
+    /// goes on. The error is the name of one that is for that already. `impls`: all of `ns`, each with
+    /// its hash.
+    pub(crate) fn outdated_impls(
+        &self,
+        ns: &NsMap,
+        refs: &Refs,
+        left: &IndexSet<String>,
+        impls: &[(String, String)],
+    ) -> Vec<(String, Result<ImplFor, String>)> {
         if !impls.iter().any(|(n, _)| left.contains(n)) {
             return vec![];
         }
         let own = impls.iter().filter(|(n, _)| !self.is_pinned(ns, n)).filter_map(|(n, h)| Some((n, self.term(h)?)));
         let (left, others): (Vec<(&String, Arc<TermDef>)>, Vec<_>) = own.partition(|(n, _)| left.contains(*n));
         let mut taken: IndexMap<String, &String> = others.iter().filter_map(|(n, d)| Some((impl_key(d)?, *n))).collect();
-        let now = left.into_iter().filter_map(|(n, d)| Some((n, self.outdated(ns, refs, n, &d)?)));
-        now.map(|(n, key)| match taken.entry(key) {
+        let now = left.into_iter().filter_map(|(n, d)| Some((n, self.outdated(ns, refs, n, &d)?, impl_head(&d)?.clone())));
+        now.map(|(n, key, of)| match taken.entry(key) {
             Entry::Occupied(e) => (n.clone(), Err(e.get().to_string())),
             Entry::Vacant(e) => {
                 let key = e.key().clone();
                 e.insert(n);
-                (n.clone(), Ok(key))
+                (n.clone(), Ok((key, of)))
             }
         })
         .collect()
