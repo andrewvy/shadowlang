@@ -497,7 +497,10 @@ fn extract_one(rt: &Runtime, t: &Type, dict: Option<&Value>, req: &Value, i: usi
             };
             decoded(rt, "fromForm", pairs_json(params), "path: ")
         }
-        Some(_) => decoded(rt, "fromForm", pairs_json(crate::http::form_of(req)), "form: "),
+        Some(_) => match crate::http::sent_form(req) {
+            Some(fields) => decoded(rt, "fromForm", pairs_json(fields), "form: "),
+            None => Ok(Err(http_error(415, "send a form, as application/x-www-form-urlencoded or multipart/form-data"))),
+        },
         None => {
             if d.field("extract").is_none() {
                 return fail(

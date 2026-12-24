@@ -359,6 +359,9 @@ pub async fn app_docs(envs: &mut Environments, env: &str, map: &DocMap) -> Resul
         if typed && ps.iter().any(Param::may_be_refused) {
             or(400, "error");
         }
+        if ps.iter().any(|p| p.place == "form") {
+            or(415, "error");
+        }
         // Whatever stands in front of the handler can answer in its place.
         let made_up = made.as_ref().is_some_and(|m| m.layered) || guards.iter().any(|g| refuses_with_a_response(&envs.cb, g));
         if made_up {
@@ -657,6 +660,7 @@ pub async fn openapi(envs: &mut Environments, env: &str, map: &DocMap, title: &s
                 (204, _) => ("204".into(), json!({ "description": "No content" })),
                 (400, _) => ("400".into(), http_error("The request isn't what it takes")),
                 (404, _) => ("404".into(), http_error("Not found")),
+                (415, _) => ("415".into(), http_error("The body isn't sent as a form")),
                 (_, "error") => ("4XX".into(), http_error("An HttpError")),
                 _ => ("default".into(), json!({ "description": "A Response that the handler, or a guard in front of it, builds" })),
             };

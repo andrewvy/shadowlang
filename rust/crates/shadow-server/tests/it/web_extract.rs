@@ -98,6 +98,37 @@ async fn forms_paths_and_a_guards_value_fill_handlers_over_http_and_in_tests() {
     srv.stop().await;
 }
 
+/// Fields that a form leaves out are empty, so something else must not pass as a form without any.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_body_that_is_not_a_form_is_refused_as_one() {
+    let (srv, _dir) = web::serve_app_granting(APP, &[("ROUTER", "app.router")], &[], web::local()).await;
+    let c = reqwest::Client::new();
+    let url = format!("http://{}/login", srv.addr);
+    let refused = (415, err("unsupported_media_type", "send a form, as application/x-www-form-urlencoded or multipart/form-data"));
+    let file = "--edge\r\ncontent-disposition: form-data; name=\"user\"\r\n\r\nann\r\n--edge--\r\n";
+    for (sent_as, body, want) in [
+        (Some("application/x-www-form-urlencoded; charset=UTF-8"), "user=ann", (200, json!("ann -"))),
+        (Some("Application/X-WWW-Form-Urlencoded"), "", (200, json!(" -"))),
+        (Some("multipart/form-data; boundary=edge"), file, (200, json!("ann -"))),
+        (Some("application/json"), r#"{ "user": "ann" }"#, refused.clone()),
+        (Some("text/plain"), "user=ann", refused.clone()),
+        (None, "user=ann", refused),
+        // Without a body it is a form with no fields, whatever it says that it is.
+        (Some("application/json"), "", (200, json!(" -"))),
+        (None, "", (200, json!(" -"))),
+    ] {
+        let mut r = c.post(&url).body(body);
+        if let Some(t) = sent_as {
+            r = r.header("content-type", t);
+        }
+        assert_eq!(parts(r.send().await.unwrap()).await, want, "{sent_as:?} {body}");
+    }
+    // Bytes that are no text are a body too.
+    let r = c.post(&url).header("content-type", "application/octet-stream").body(vec![0xff, 0xfe]).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 415);
+    srv.stop().await;
+}
+
 const OWN_FORMS: &str = r#"
 type Range = { from: Int, to: Int }
 impl Form<Range> {
