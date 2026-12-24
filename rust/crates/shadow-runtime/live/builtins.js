@@ -195,9 +195,12 @@ const sentAs = (read, around) => t => {
   }
   misread(said);
 };
+// What was sent for a field and is no text is null.
+const noText = " is not UTF-8 text";
 // All that was sent for a field that is a list. A blank is as if it was left out, unless the type has a value for it.
 const gap = {};
 const every = (all, read) => readParts(all, t => {
+  if (t === null) misread(noText);
   try { return read(t); } catch (e) { if (Text_trim(t) || !(e instanceof Misread)) throw e; return gap; }
 }, (_, i) => "[" + i + "]").filter(x => x !== gap);
 // A form's fields, as a record has them. Each has a name, what reads it, what a blank is, and its default: 0 a blank is read
@@ -207,12 +210,13 @@ const form = fields => got => {
   if (!isObject(got)) return tag("Err", "the form sent no fields");
   const out = {}, wrong = [];
   for (const [name, read, blank, ...by] of fields) {
-    const all = Object.hasOwn(got, name) ? [got[name]].flat().filter(t => typeof t == "string") : [];
+    const all = Object.hasOwn(got, name) ? [got[name]].flat().filter(t => t === null || typeof t == "string") : [];
     const sent = all.length ? all[0] : null, ink = sent !== null && (!blank || Text_trim(sent));
     const none = () => by.length ? by[0] : blank === 2 ? null : misread(" is required");
     try {
       if (blank === 3) out[name] = every(all, read);
       else if (all.length > 1) misread(" takes 1 value, found " + all.length);
+      else if (all[0] === null) misread(noText);
       else if (ink) out[name] = some(read(sent));
       else if (sent === null) out[name] = none();
       else if (blank === 2) out[name] = null;

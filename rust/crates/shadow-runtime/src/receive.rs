@@ -137,7 +137,7 @@ pub(crate) fn wire_body(req: &Value) -> (String, Arc<Vec<u8>>) {
         })
         .collect();
     let (ct, body) = multipart::write(
-        fields.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        fields.iter().map(|(k, v)| (k.as_str(), crate::http::as_sent(v))),
         files.iter().map(|(field, name, ct, b)| (field.as_str(), name.as_str(), ct.as_str(), b.as_slice())),
     );
     (ct, Arc::new(body))

@@ -96,7 +96,11 @@ fn up.slow(req: Request): Text / {{Http<up.Site>}} {{ up.shown(Http.read(up.Site
 fn up.big(req: Request): Text / {{Http<up.Site>}} {{ up.shown(Http.read(up.Site, Request.get("/big") |> Request.withTimeout(600000))) }}
 fn up.png(req: Request): Text / {{Http<up.Site>}} {{
   match Http.read(up.Site, Request.get("/png")) {{
-    Ok(r) => Int.toText(Bytes.size(Response.bodyBytes(r))) ++ " " ++ Text.join(Response.headerValues(r, "set-cookie"), ","),
+    Ok(r) => {{
+      let note: Result<up.Note, HttpError> = Response.decode(r);
+      let read = match note {{ Ok(n) => n.text, Err(e) => e.message }};
+      Text.join([Int.toText(Bytes.size(Response.bodyBytes(r))), Text.join(Response.headerValues(r, "set-cookie"), ","), read], " ")
+    }},
     Err(_) => "failed",
   }}
 }}
@@ -179,7 +183,7 @@ async fn read_and_send_reach_an_origin_and_failures_come_back_as_values() {
     assert_eq!(get("/slow").await, "timed out");
     assert_eq!(get("/big").await, "too large 1048576");
     // Bytes that aren't text arrive whole; a header sent twice gives both values.
-    assert_eq!(get("/png").await, "8 a=1,b=2");
+    assert_eq!(get("/png").await, "8 a=1,b=2 the answer is not UTF-8 text");
     assert_eq!(get("/closed").await, "unreachable");
     // Through Http<public>, no private address is reached, whatever the program was given: not even one that a grant
     // names, for other code.
