@@ -87,11 +87,11 @@ pub fn pbkdf2(alg: &str, password: &[u8], salt: &[u8], iterations: i64, length: 
     Some(out)
 }
 
-/// Fuel for PBKDF2: two hash blocks per round per output block of the hash.
+/// Steps of PBKDF2: two hash blocks per round per output block of the hash.
 pub fn pbkdf2_cost(alg: &str, password_len: usize, salt_len: usize, iterations: i64, length: i64) -> i64 {
     let block = hash_len(alg).unwrap_or(32) as i64;
     let blocks = (length.max(1) + block - 1) / block;
-    let round = 2 * 64 / block_size(alg);
+    let round = 2 * block_of(alg).1;
     hash_cost(alg, password_len) + hash_cost(alg, salt_len) + round * iterations.clamp(0, PBKDF2_MAX_ITERATIONS) * blocks
 }
 
@@ -111,8 +111,9 @@ pub struct Scheme {
     pub post_quantum: bool,
     /// Its COSE algorithm number, where one is assigned (RFC 9053, RFC 9964).
     pub cose: Option<i64>,
-    /// Work a verification takes, in evaluation steps, before counting the message's bytes.
-    /// Rough relative costs measured on one machine; the runtime charges them as fuel.
+    /// The steps of checking a signature of a short message, for RSA with a key of 2048 bits. A
+    /// step is about 64 ns here, as for all data that a built-in goes through
+    /// (shadow-runtime/src/cost.rs).
     pub cost: i64,
 }
 
@@ -127,14 +128,14 @@ pub const RSA_PKCS1_SHA256: &str = "rsa-pkcs1-sha256";
 
 /// Every scheme `verify` knows, post-quantum first. This order is `Crypto.schemes()`.
 pub const SCHEMES: &[Scheme] = &[
-    Scheme { name: MLDSA44, post_quantum: true, cose: Some(algs::COSE_MLDSA44), cost: 400 },
-    Scheme { name: MLDSA65, post_quantum: true, cose: Some(algs::COSE_MLDSA65), cost: 600 },
-    Scheme { name: MLDSA87, post_quantum: true, cose: Some(algs::COSE_MLDSA87), cost: 900 },
-    Scheme { name: ED25519_MLDSA65, post_quantum: true, cose: None, cost: 1100 },
-    Scheme { name: ED25519, post_quantum: false, cose: Some(algs::COSE_EDDSA), cost: 500 },
-    Scheme { name: ECDSA_P256_SHA256, post_quantum: false, cose: Some(algs::COSE_ES256), cost: 1200 },
-    Scheme { name: ECDSA_P256_SHA256_RAW, post_quantum: false, cose: None, cost: 1200 },
-    Scheme { name: RSA_PKCS1_SHA256, post_quantum: false, cose: Some(algs::COSE_RS256), cost: 300 },
+    Scheme { name: MLDSA44, post_quantum: true, cose: Some(algs::COSE_MLDSA44), cost: 1_400 },
+    Scheme { name: MLDSA65, post_quantum: true, cose: Some(algs::COSE_MLDSA65), cost: 2_100 },
+    Scheme { name: MLDSA87, post_quantum: true, cose: Some(algs::COSE_MLDSA87), cost: 3_400 },
+    Scheme { name: ED25519_MLDSA65, post_quantum: true, cose: None, cost: 2_900 },
+    Scheme { name: ED25519, post_quantum: false, cose: Some(algs::COSE_EDDSA), cost: 800 },
+    Scheme { name: ECDSA_P256_SHA256, post_quantum: false, cose: Some(algs::COSE_ES256), cost: 4_000 },
+    Scheme { name: ECDSA_P256_SHA256_RAW, post_quantum: false, cose: None, cost: 4_000 },
+    Scheme { name: RSA_PKCS1_SHA256, post_quantum: false, cose: Some(algs::COSE_RS256), cost: 2_900 },
 ];
 
 pub fn scheme(name: &str) -> Option<&'static Scheme> {
@@ -146,34 +147,53 @@ pub fn scheme_by_cose(n: i64) -> Option<&'static Scheme> {
     SCHEMES.iter().find(|s| s.cose == Some(n))
 }
 
-/// Fuel for verifying a signature over `message_len` bytes: the scheme's cost plus hashing the
-/// message. RSA's cost grows with the key; see `rsa_cost`.
+/// Steps of checking a signature over `message_len` bytes: the scheme's own, and hashing the message.
+/// RSA takes longer the longer its key is.
 pub fn verify_cost(scheme_name: &str, key_len: usize, message_len: usize) -> i64 {
-    let base = match scheme(scheme_name) {
-        Some(s) if s.name == RSA_PKCS1_SHA256 => rsa_cost(key_len),
-        Some(s) => s.cost,
-        None => 1,
+    let Some(s) = scheme(scheme_name) else { return 1 };
+    let message = |alg| hash_cost(alg, message_len) - hash_cost(alg, 0);
+    match s.name {
+        RSA_PKCS1_SHA256 => rsa_cost(key_len) + message("sha256"),
+        ED25519 => s.cost + message("sha512"),
+        // ML-DSA hashes with SHAKE256, which takes as long as SHA3-256.
+        ED25519_MLDSA65 => s.cost + message("sha512") + message("sha3-256"),
+        _ => s.cost + message(if s.post_quantum { "sha3-256" } else { "sha256" }),
+    }
+}
+
+/// What the runtime charges for a signature under an RSA key that is `len` bytes long, or whose
+/// signatures are: about quadratic in that, whatever the key's exponent. One that is longer than the
+/// longest key is refused unused.
+pub fn rsa_cost(len: usize) -> i64 {
+    let used = len.min(RSA_MAX_BITS / 8 + 32) as i64;
+    used * used / 25 + len as i64 / 64
+}
+
+/// Steps of `check_key`: reading the key, and finding the second coordinate of a point that comes as
+/// one.
+pub fn check_key_cost(scheme_name: &str, key_len: usize) -> i64 {
+    let point = match scheme_name {
+        ED25519 | ED25519_MLDSA65 => 80,
+        ECDSA_P256_SHA256 | ECDSA_P256_SHA256_RAW if key_len == 33 => 140,
+        _ => 0,
     };
-    // ML-DSA hashes with SHAKE256, which takes as long as SHA-3.
-    base + hash_cost(if scheme(scheme_name).is_some_and(|s| s.post_quantum) { "sha3-256" } else { "sha256" }, message_len) - 1
+    1 + key_len as i64 / 64 + point
 }
 
-fn rsa_cost(key_len: usize) -> i64 {
-    // Verification is one modular exponentiation with a small exponent: about quadratic in the
-    // modulus size. 300 steps at 2048 bits.
-    let k = (key_len as i64 / 256).max(1);
-    300 * k * k
+/// The bytes of a hash's block, and the steps that a block takes.
+fn block_of(alg: &str) -> (i64, i64) {
+    match alg {
+        "sha384" | "sha512" => (128, 4),
+        "sha3-256" => (136, 6),
+        "sha3-512" => (72, 6),
+        _ => (64, 1),
+    }
 }
 
-/// How many bytes a step hashes: SHA-3 takes about four times as long as SHA-2.
-fn block_size(alg: &str) -> i64 {
-    if alg.starts_with("sha3-") { 16 } else { 64 }
-}
-
-/// Fuel for hashing `n` bytes with `alg`: one step per 64 bytes of SHA-2 or 16 of SHA-3, at
-/// least one.
+/// Steps of hashing `n` bytes with `alg`: those of its blocks.
 pub fn hash_cost(alg: &str, n: usize) -> i64 {
-    1 + n as i64 / block_size(alg)
+    let (bytes, steps) = block_of(alg);
+    steps * (1 + n as i64 / bytes)
 }
 
 /// Largest RSA modulus accepted, in bits: bigger keys only cost time.

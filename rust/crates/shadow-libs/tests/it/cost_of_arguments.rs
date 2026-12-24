@@ -106,6 +106,7 @@ const VALID: &[(&str, usize, &str, &str)] = &[
     ("Response.namedEvents", 1, "[\"a\"]", ""),
     ("Response.socket", 1, "[\"a\"]", ""),
     ("Response.socketWith", 1, "[\"a\"]", ""),
+    ("Crypto.verify", 1, "\"ed25519\"", ""),
     ("Secrets.deriveHmac", 1, "\"sha256\"", ""),
     ("Sub.task", 1, "\"a\"", ""),
     ("Sub.topic", 1, "\"a\"", ""),
@@ -123,7 +124,7 @@ const KEPT: &str = "
     Auth.basic#2 Auth.bearer#1 Auth.header#2 Auth.query#2
     Bytes.get#1 Bytes.readInt#1 Bytes.readUint#1 Bytes.size#1 Bytes.slice#1
     Crypto.hash#1 Crypto.hmac#1 Crypto.pbkdf2#1 Crypto.pbkdf2#2 Crypto.pbkdf2#3
-    Crypto.verify#1 Crypto.verify#2 Crypto.verify#4
+    Crypto.verify#2 Crypto.verify#4
     Field.get#2 Field.path#1 Field.set#2 Field.set#3 Field.update#2
     Html.map#1 Html.of#1 Html.on#2 Html.page#1 Html.page#2 Html.static#1 Html.text#1
     Json.at#1 Json.bool#1 Json.decode#1 Json.get#1 Json.int#1 Json.isNull#1 Json.text#1

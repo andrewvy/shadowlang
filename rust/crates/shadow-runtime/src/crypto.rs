@@ -12,11 +12,12 @@
 //! - `Crypto.schemes(): List<Text>`: what this runtime verifies, post-quantum first.
 //! - `Crypto.equal(a, b): Bool`: constant time for equal lengths.
 //!
-//! Each charges fuel in proportion to its work, so the answer and the fuel never depend on the
-//! machine: one step per 64 bytes hashed (16 for SHA-3), and a fixed cost per signature scheme.
+//! Each takes steps in proportion to its work, so that neither the answer nor the steps depend on the
+//! machine: what a hash's blocks and each signature scheme take is in shadow-crypto (`hash_cost`,
+//! `verify_cost`).
 
 use crate::bytes::bytes_value;
-use crate::cost::{copied, hashed};
+use crate::cost::copied;
 use crate::eval::{R, Runtime, fail};
 use crate::value::*;
 
@@ -61,7 +62,7 @@ pub(crate) fn call(rt: &Runtime, name: &str, a: &[Value]) -> Option<R<Value>> {
             }
             "Crypto.checkKey" => {
                 let key = bytes_of(a.get(1))?;
-                rt.charge(key.len() / 64 + 1)?;
+                rt.charge(shadow_crypto::check_key_cost(text_of(a.first()), key.len()) as usize)?;
                 rt.work(copied(text_of(a.first())))?;
                 Ok(match shadow_crypto::check_key(text_of(a.first()), key) {
                     Ok(()) => Value::ctor("Ok", vec![Value::Unit]),
@@ -189,9 +190,11 @@ pub fn secret_bytes(v: &Value, env: &dyn Fn(&str) -> Result<Vec<u8>, crate::eval
     Ok(key)
 }
 
-/// The steps of an HMAC with a key and data of these lengths.
+/// The steps of an HMAC with a key and data of these lengths: it hashes twice, and a block of the key
+/// each time.
 fn steps_of_hmac(alg: &str, key: usize, data: usize) -> usize {
-    (shadow_crypto::hash_cost(alg, key) + shadow_crypto::hash_cost(alg, data) + 2) as usize
+    let hash = |n| shadow_crypto::hash_cost(alg, n);
+    (hash(key) + hash(data) + 2 * hash(0)) as usize
 }
 
 /// What `Secrets.deriveHmac` takes: an HMAC, though from a sealed secret it only keeps a recipe.
@@ -204,8 +207,8 @@ pub(crate) fn work_of_derive(a: &[Value]) -> usize {
 /// What `Secrets.hmac` takes: its key is read, or made where it is a derived one, and the data hashed.
 pub(crate) fn work_of_hmac(a: &[Value]) -> usize {
     let key = a.get(1).unwrap_or(&Value::Unit);
-    let read = held(key).map_or(0, <[u8]>::len).saturating_add(bytes_of(a.get(2)).map_or(0, <[u8]>::len));
-    hashed(read).saturating_add(work_of_recipes(key))
+    let steps = steps_of_hmac(text_of(a.first()), held(key).map_or(0, <[u8]>::len), bytes_of(a.get(2)).map_or(0, <[u8]>::len));
+    steps.saturating_mul(crate::cost::STEP).saturating_add(work_of_recipes(key))
 }
 
 /// What it takes to make the bytes of a derived key, nothing for any other secret.

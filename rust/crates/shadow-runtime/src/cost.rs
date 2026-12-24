@@ -16,8 +16,9 @@
 //! What can only be known on the way is charged there: `==` (`Runtime::equal`), comparing,
 //! sorting and decoding by a type's structure (structural.rs, ordered.rs), signatures and hashes
 //! (crypto.rs), and native std functions (jets.rs). An effect is one step: it mostly waits for
-//! something outside the run, and the time a request has covers that. Reading and writing a
-//! picture's file also pays for its size (images.rs).
+//! something outside the run, and the time a request has covers that. One that the run does by
+//! itself pays like the rest: random bytes, new keys, sealing and secrets are here, reading and
+//! writing a picture's file is in images.rs.
 //! `shadow-libs/tests/it/costs.rs` prints what a step of each built-in takes on your machine.
 
 use crate::eval::{MAX_ENCODED, MAX_LIST};
@@ -27,8 +28,11 @@ use shadow_core::text::joins_cleanly;
 
 /// The units of work one step stands for.
 pub(crate) const STEP: usize = 64;
-/// Checking or making a signature, whatever the scheme.
+/// Making a key or a signature of `Signing`'s, or checking one: about this for each of the two schemes
+/// it uses.
 const SIGNATURE: usize = 1_500 * STEP;
+/// Checking a signature that may be one of ECDSA, which takes longest but for RSA with a long key.
+const CHECK: usize = 4_000 * STEP;
 /// Starting a branch of a `Task` call: a stack of its own, and the switches to it and back.
 pub(crate) const BRANCH: usize = 8 * STEP;
 
@@ -313,9 +317,17 @@ pub(crate) const fn hashed(n: usize) -> usize {
     n
 }
 
-/// Checking a signature written as JSON: a hybrid (`{"format": "all", "sigs": [..]}`) has parts.
+/// Checking a signature written as JSON: a hybrid (`{"format": "all", "sigs": [..]}`) has parts, and a
+/// passkey's (`signature`, in base64) is as long as its key if that is one of RSA.
 fn signature(j: &serde_json::Value) -> usize {
-    j.get("sigs").and_then(|s| s.as_array()).map_or(1, Vec::len).saturating_mul(SIGNATURE)
+    let one = |j: &serde_json::Value| {
+        let bytes = j.get("signature").and_then(|s| s.as_str()).map_or(0, |s| s.len() / 4 * 3);
+        CHECK.max((shadow_crypto::rsa_cost(bytes) as usize).saturating_mul(STEP))
+    };
+    match j.get("sigs").and_then(|s| s.as_array()) {
+        Some(parts) => parts.iter().map(one).fold(0, usize::saturating_add),
+        None => one(j),
+    }
 }
 
 fn json(v: Option<&Value>) -> &serde_json::Value {
@@ -567,7 +579,7 @@ pub(crate) fn of(name: &str) -> Cost {
         }),
         "Sshsig.verify" => before(|a| {
             let read = text(a, 0).len().saturating_mul(8).saturating_add(checked(text(a, 2))).saturating_add(checked(text(a, 3)));
-            SIGNATURE.saturating_add(read).saturating_add(hashed(bytes(a, 1)).saturating_mul(4))
+            CHECK.saturating_add(read).saturating_add(hashed(bytes(a, 1)).saturating_mul(4))
         }),
         "Trust.verify" => before(|a| trust_log(a, 0)),
         "Trust.checkSig" => before(|a| {
@@ -575,11 +587,15 @@ pub(crate) fn of(name: &str) -> Cost {
             trust_log(a, 0).saturating_add(signature(json(a.get(4)))).saturating_add(signed)
         }),
         "Records.verify" => before(|a| {
-            let sig = json(a.first()).get("sig").map_or(SIGNATURE, signature);
+            let sig = json(a.first()).get("sig").map_or(CHECK, signature);
             trust_log(a, 1).saturating_add(sig).saturating_add(digested(arg(a, 0)).saturating_mul(4))
         }),
         "Records.keyPath" | "Records.hash" => before(|a| digested(arg(a, 0)).saturating_mul(2)),
-        // Effects the run does itself, with a secret it may not see.
+        // Effects that wait for nothing: the run does them itself.
+        "Random.bytes" => before(|a| usize::try_from(int(a, 0)).unwrap_or(0).min(crate::handlers::MAX_RANDOM_BYTES as usize) / 2 * 5),
+        "Signing.newKey" => before(|_| SIGNATURE / 5),
+        "Seal.seal" => before(|a| text(a, 0).len().saturating_add(hidden(a, 1).len()).saturating_mul(3)),
+        "Seal.open" => before(|a| text(a, 0).len().saturating_add(text(a, 1).len()).saturating_mul(3)),
         "Secrets.hmac" => before(crate::crypto::work_of_hmac),
         "Secrets.deriveHmac" => before(crate::crypto::work_of_derive),
         "Image.crop" => before(crate::images::work_of_crop),
@@ -626,6 +642,16 @@ mod tests {
             Type::Option { a } => any_size(a),
             _ => true,
         }
+    }
+
+    #[test]
+    fn a_signature_costs_what_its_key_does() {
+        let of = |j: serde_json::Value| signature(&j) / STEP;
+        let passkey = |bytes: usize| serde_json::json!({ "format": "webauthn", "signature": "A".repeat(bytes.div_ceil(3) * 4) });
+        // ECDSA's are 70 to 72 bytes, those of RSA as long as the key.
+        assert_eq!([72, 256, 512, 1024].map(|n| of(passkey(n))), [4_000, 4_000, 10_534, 42_123]);
+        let ssh = serde_json::json!({ "format": "sshsig", "sig": "A" });
+        assert_eq!((of(ssh.clone()), of(serde_json::json!({ "format": "all", "sigs": [ssh.clone(), ssh] }))), (4_000, 8_000));
     }
 
     #[test]
