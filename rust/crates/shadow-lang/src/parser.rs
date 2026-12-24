@@ -674,9 +674,32 @@ impl Parser {
 
     /// Whether a definition or a `use` line begins here, and no statement.
     fn starts_definition(&self) -> bool {
+        self.starts_definition_at(self.i)
+    }
+
+    fn starts_definition_at(&self, i: usize) -> bool {
         const FIRST: [&str; 14] = ["fn", "type", "test", "trait", "impl", "table", "effect", "use", "pub", "doc", "origin", "asset", "signal", "opaque"];
-        let named = self.peek(1).t == T::Ident;
-        self.is_sym("#[") || FIRST.iter().any(|w| self.is_kw(w)) && (named || self.is_kw("impl") && self.is_sym_at("<", 1))
+        let at = |i: usize| &self.toks[i.min(self.toks.len() - 1)];
+        let (t, next) = (at(i), at(i + 1));
+        t.is_sym("#[") || FIRST.iter().any(|w| t.is_ident(w)) && (next.t == T::Ident || t.is_ident("impl") && next.is_sym("<"))
+    }
+
+    /// Where `name` stands as a type from here to the end of the definition that is being read.
+    fn used_as_a_type(&self, name: &str) -> Vec<Span> {
+        let mut depth = 0;
+        let mut out = vec![];
+        for i in self.i..self.toks.len() {
+            let t = &self.toks[i];
+            depth += foreign::opens(t) as i32 - foreign::closes(t) as i32;
+            if depth == 0 && self.starts_definition_at(i) {
+                break;
+            }
+            let part = self.toks[i - 1].is_sym(".") || self.toks.get(i + 1).is_some_and(|t| t.is_sym("."));
+            if t.is_ident(name) && !part {
+                out.push(t.span());
+            }
+        }
+        out
     }
 
     fn decl(&mut self) -> PResult<Decl> {
@@ -884,7 +907,6 @@ impl Parser {
                 let start = self.i;
                 let values = self.attributes_above()?;
                 let at = self.i;
-                variants_at.push(self.p().pos);
                 let c = self.ident("a constructor name")?;
                 if start != at {
                     self.members.push((start, c.clone()));
@@ -892,6 +914,7 @@ impl Parser {
                 self.members.push((at, c.clone()));
                 attributes.extend(values.into_iter().map(|value| SAttribute { field: c.clone(), value }));
                 let mut args = Vec::new();
+                let first = self.toks[self.i - 1].pos;
                 if self.is_sym("(") {
                     self.next();
                     while !self.is_sym(")") {
@@ -902,6 +925,7 @@ impl Parser {
                     }
                     self.expect_sym(")", None)?;
                 }
+                variants_at.push(Span::new(first, self.last_end()));
                 variants.push((c, args));
                 if self.is_sym("|") {
                     self.next();
@@ -1131,21 +1155,24 @@ impl Parser {
         while !self.is_sym(">") {
             let pos = self.p().pos;
             let name = self.ident("a type parameter name")?;
-            if !name.as_bytes().first().is_some_and(u8::is_ascii_lowercase) {
+            if !name.starts_with(|c: char| c.is_ascii_lowercase()) {
                 let t = self.toks[self.i - 1].clone();
-                let fixed = lower_first(&name);
+                let fixed = lower_first(name.trim_start_matches('_'));
+                // A value can be called `_x` too.
+                let (label, used) = match name.starts_with('_') {
+                    true => ("only the name of a value that isn't used starts with `_`", vec![]),
+                    false => ("capitalized names are types", self.used_as_a_type(&name)),
+                };
+                let say = if used.is_empty() { format!("write `{fixed}`") } else { format!("write `{fixed}`, here and where it is used") };
+                let edits = [t.span()].into_iter().chain(used).map(|span| Edit { span, text: fixed.clone() }).collect();
                 return self.fail(
                     &t,
                     format!("type parameter `{name}` must start with a lowercase letter"),
                     DiagParts::default()
                         .id("S0105")
-                        .label("capitalized names are types")
+                        .label(label)
                         .note("type parameters are lowercase, as in `fn first<a>(xs: List<a>): Option<a>`")
-                        .help(vec![Help::fix(
-                            format!("write `{fixed}`"),
-                            vec![Edit { span: Span::new(pos, self.last_end()), text: fixed.clone() }],
-                            Applicability::Maybe,
-                        )]),
+                        .help(vec![Help::fix(say, edits, Applicability::Maybe)]),
                 );
             }
             let (mut bounds, mut bounds_at) = (vec![], vec![]);
@@ -1565,13 +1592,17 @@ impl Parser {
         if !(self.is_sym("}") || self.bare && self.p().t == T::Eof) {
             let nt = self.p().clone();
             let end = e.end.unwrap_or(self.last_end());
+            // Nothing begins with a `,`.
+            let begins = nt.t != T::Sym || ["(", "[", "{", "-", "!", "<", ".", "?"].contains(&nt.v.as_str());
+            let help =
+                begins.then(|| Help::fix("add `;` to keep going", vec![Edit { span: Span::at(self.last_end()), text: ";".into() }], Applicability::Maybe));
             return self.fail(
                 &nt,
                 format!("expected `;` or `}}` after this expression, found {}", describe(&nt)),
                 DiagParts::default()
                     .labels(vec![Label { span: Span::new(e.first(), end), message: "this expression ends the block unless it is followed by `;`".into() }])
                     .label("unexpected here")
-                    .help(vec![Help::fix("add `;` to keep going", vec![Edit { span: Span::at(self.last_end()), text: ";".into() }], Applicability::Maybe)]),
+                    .help(help.into_iter().collect()),
             );
         }
         Ok(SStmt::Expr { e, semi: None })

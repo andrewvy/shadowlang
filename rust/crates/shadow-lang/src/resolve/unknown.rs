@@ -387,6 +387,14 @@ pub(super) fn unknown_type(ctx: &dyn NameCtx, name: &str, args: usize, span: Spa
     }
     let library = from_library(name, ctx.all_names().iter());
     if help.is_empty() && library.is_none() {
+        // `T`, as in `fn first<T>(xs: List<T>)`.
+        if args == 0 && name.len() == 1 {
+            let small = name.to_lowercase();
+            let say = format!(
+                "for any type, take a type parameter, which has a small letter: `fn first<{small}>(xs: List<{small}>): Option<{small}>`, `type Box<{small}> = {{ value: {small} }}`"
+            );
+            help.push(Help::msg(say));
+        }
         let params: Vec<String> = ('a'..='z').take(args).map(String::from).collect();
         let params = if params.is_empty() { String::new() } else { format!("<{}>", params.join(", ")) };
         help.push(Help::msg(format!("declare it in the same patch: `type {name}{params} = {{ field: Text }}`")));

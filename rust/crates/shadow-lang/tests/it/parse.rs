@@ -138,15 +138,27 @@ fn explained(case: &Value, got: &Value) -> bool {
     plain && (is["id"] == "S0102" || slip) || separator || was["id"] == "S0102" && is["id"] == "S0102" && was["message"] == is["message"]
 }
 
-/// A case that lacks a `=`. The fix writes it with the spaces it needs, and there is none where a
-/// `>` follows, as that would make a `=>`. All else has to be the same.
-fn lacks_equals(case: &Value, got: &Value) -> bool {
+/// Whether two errors are the same but for what helps.
+fn same_but_for_help(case: &Value, got: &Value) -> bool {
     let without_help = |v: &Value| {
         let mut v = v.clone();
         v["error"]["help"] = Value::Null;
         v
     };
-    case["error"]["message"].as_str().is_some_and(|m| m.starts_with("expected `=`")) && first_diff("", &without_help(case), &without_help(got)).is_none()
+    first_diff("", &without_help(case), &without_help(got)).is_none()
+}
+
+/// A case that lacks a `=`. The fix writes it with the spaces it needs, and there is none where a
+/// `>` follows, as that would make a `=>`. All else has to be the same.
+fn lacks_equals(case: &Value, got: &Value) -> bool {
+    case["error"]["message"].as_str().is_some_and(|m| m.starts_with("expected `=`")) && same_but_for_help(case, got)
+}
+
+/// A case where the corpus offers a `;` before a sign that nothing begins with, which then stands
+/// there without what belongs to it. We offer none. All else has to be the same.
+fn begins_nothing(case: &Value, got: &Value) -> bool {
+    let found = case["error"]["message"].as_str().and_then(|m| m.strip_prefix("expected `;` or `}` after this expression, found `")).unwrap_or_default();
+    ["@`", ":`", ",`", "->`", "=>`"].contains(&found) && got["error"].get("help").is_none() && same_but_for_help(case, got)
 }
 
 /// A case that the corpus read, with an attribute that an element has twice: the second one counted
@@ -237,7 +249,7 @@ fn parser_matches_the_corpus() {
             got
         };
         if let Some(d) = first_diff("", case, &got) {
-            if explained(case, &got) || lacks_equals(case, &got) || given_twice(case, &got) {
+            if explained(case, &got) || lacks_equals(case, &got) || begins_nothing(case, &got) || given_twice(case, &got) {
                 told += 1;
                 continue;
             }

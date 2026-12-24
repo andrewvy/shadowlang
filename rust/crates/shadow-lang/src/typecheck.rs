@@ -37,6 +37,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 mod meant;
+mod wanted;
 use meant::NOT_CALLED;
 pub use meant::Named;
 
@@ -2786,7 +2787,7 @@ impl<'e> Checker<'e> {
             ExprKind::Let { n, t, value, body, .. } => {
                 let vt = self.infer(value, locals, effs)?;
                 if let Some(t) = t {
-                    self.expect(&vt, t, Expectation::new(Some(value), format!("the value of {}", tick(n))))?;
+                    self.expect(&vt, t, wanted::of_a_let(e, n, value))?;
                 }
                 let mut l = locals.to_vec();
                 l.push(vt);
@@ -3132,7 +3133,7 @@ impl<'e> Checker<'e> {
                             None
                         }
                     });
-                    self.expect(&xt, &el, xx)?;
+                    self.expect(&xt, &el, xx).map_err(|why| self.first_item(e, &el, &xt).unwrap_or(why))?;
                 }
                 Ok(Type::List { a: Box::new(el) })
             }

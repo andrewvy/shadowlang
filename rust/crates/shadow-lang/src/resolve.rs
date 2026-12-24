@@ -450,7 +450,8 @@ pub fn check_constructors(d: &Decl, was: Option<&TypeDef>, ctx: &dyn NameCtx) ->
     let Decl::Type { name, params, variants: Some(variants), variants_at, .. } = d else { return Ok(()) };
     let (params, called) = (params.as_deref().unwrap_or_default(), name.rsplit('.').next().unwrap_or(name));
     let had = |c: &str| was.is_some_and(|t| t.variants.iter().flatten().any(|(x, _)| x == c));
-    for ((c, args), &at) in variants.iter().zip(variants_at).filter(|((c, _), _)| !had(c)) {
+    for ((c, args), &whole) in variants.iter().zip(variants_at).filter(|((c, _), _)| !had(c)) {
+        let at = whole.start;
         let span = Span::new(at, Pos::new(at.line, at.col + jlen(c)));
         let refused = |id: &str, text: String, label: String, help: Vec<Help>| {
             let parts = DiagParts::default().id(id).span(span).label(label).help(help);
@@ -461,7 +462,7 @@ pub fn check_constructors(d: &Decl, was: Option<&TypeDef>, ctx: &dyn NameCtx) ->
             let own = format!("or make it a type of its own, with a constructor: `type {shown} = {called}({c})`");
             let help = vec![
                 Help::msg(format!("write `{c}` itself where it is used")),
-                Help::fix(own, vec![Edit { span, text: format!("{called}({c})") }], Applicability::Maybe),
+                Help::fix(own, vec![Edit { span: whole, text: format!("{called}({c})") }], Applicability::Maybe),
                 Help::msg("or, for a constructor without anything in it, pick a name that no type has"),
             ];
             return refused("S0102", "a type has no second name".into(), format!("this would be a constructor called `{c}`"), help);
@@ -632,7 +633,7 @@ pub fn resolve_type(st: &SType, ctx: &dyn NameCtx, self_ty: SelfTy, params: &[St
                 .id("S0311")
                 .span(st_span(st))
                 .label("not declared")
-                .note("lowercase type names are type parameters; declare them after the function name, as in `fn first<a>(xs: List<a>): Option<a>`"),
+                .note("lowercase type names are type parameters; declare them after the name, as in `fn first<a>(xs: List<a>): Option<a>` and `type Box<a> = { value: a }`"),
         )
     }))
 }
