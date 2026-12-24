@@ -6,7 +6,9 @@ a name can be any
 a name can be as
 a name can be assert
 a name can be asset
+a name can be async
 a name can be atomic
+a name can be await
 a name can be base
 a name can be become
 a name can be borrow
@@ -16,8 +18,10 @@ a name can be by
 a name can be case
 a name can be catch
 a name can be channel
+a name can be class
 a name can be clone
 a name can be component
+a name can be const
 a name can be constraint
 a name can be continue
 a name can be copy
@@ -35,17 +39,20 @@ a name can be drop
 a name can be dyn
 a name can be each
 a name can be effect
+a name can be enum
 a name can be except
 a name can be export
 a name can be extends
 a name can be extern
 a name can be final
 a name can be finally
+a name can be for
 a name can be forall
 a name can be forbid
 a name can be foreign
 a name can be friend
 a name can be from
+a name can be function
 a name can be get
 a name can be given
 a name can be global
@@ -57,12 +64,14 @@ a name can be hole
 a name can be if_let
 a name can be impl
 a name can be implements
+a name can be import
 a name can be in
 a name can be index
 a name can be infix
 a name can be inline
 a name can be input
 a name can be instance
+a name can be interface
 a name can be internal
 a name can be into
 a name can be invariant
@@ -74,6 +83,7 @@ a name can be law
 a name can be lazy
 a name can be lib
 a name can be lint
+a name can be loop
 a name can be macro
 a name can be map
 a name can be match_all
@@ -84,6 +94,7 @@ a name can be move
 a name can be mut
 a name can be namespace
 a name can be new
+a name can be null
 a name can be of
 a name can be on
 a name can be opaque
@@ -106,10 +117,12 @@ a name can be private
 a name can be proc
 a name can be property
 a name can be protected
+a name can be protocol
 a name can be pub
 a name can be public
 a name can be pure
 a name can be query
+a name can be raise
 a name can be random
 a name can be read
 a name can be rec
@@ -124,6 +137,7 @@ a name can be reserve
 a name can be reset
 a name can be result
 a name can be resume
+a name can be return
 a name can be route
 a name can be row
 a name can be rule
@@ -141,7 +155,9 @@ a name can be spawn
 a name can be state
 a name can be static
 a name can be step
+a name can be struct
 a name can be super
+a name can be switch
 a name can be sync
 a name can be synchronized
 a name can be table
@@ -151,11 +167,13 @@ a name can be template
 a name can be test_all
 a name can be then
 a name can be this
+a name can be throw
 a name can be to
 a name can be trait
 a name can be transaction
 a name can be transform
 a name can be trust
+a name can be try
 a name can be typealias
 a name can be typeof
 a name can be unchecked
@@ -166,9 +184,11 @@ a name can be unsafe
 a name can be until
 a name can be up
 a name can be update
+a name can be use
 a name can be using
 a name can be val
 a name can be validate
+a name can be var
 a name can be variant
 a name can be version
 a name can be view
@@ -179,6 +199,7 @@ a name can be wait
 a name can be warn
 a name can be when
 a name can be where
+a name can be while
 a name can be with
 a name can be within
 a name can be workflow
@@ -302,6 +323,7 @@ built-in Image.height : fn(Pixels) -> Int
 built-in Image.resize : fn(Pixels, Int, Int) -> Pixels
 built-in Image.width : fn(Pixels) -> Int
 built-in Int.toText : fn(Int) -> Text
+built-in Island.of : fn(fn(i) -> model, fn(model, msg) -> model, fn(model) -> Html<msg>, i) -> Html<m>
 built-in Jobs.enqueue : fn(fn(a) -> b / {e}, a) -> Unit / {Jobs, e}
 built-in Jobs.enqueueAt : fn(Int, fn(a) -> b / {e}, a) -> Unit / {Jobs, e}
 built-in Jobs.enqueueOnce : fn(Text, fn(a) -> b / {e}, a) -> Bool / {Jobs, e}
@@ -347,7 +369,12 @@ built-in List.sort : fn(List<a>) -> List<a>
 built-in List.sum : fn(List<Int>) -> Int
 built-in Live.app : fn(Text, fn() -> model / {e}, fn(model, msg) -> model / {e}, fn(model) -> Html<msg>) -> Response / {e}
 built-in Live.appWith : fn(Text, fn() -> model / {e}, fn(model, msg) -> model / {e}, fn(model) -> Html<msg>, fn(model) -> List<Sub<msg>> / {e}) -> Response / {e}
+built-in Log.error : fn(Text) -> Unit / {Log}
+built-in Log.errorWith : fn(Text, Json) -> Unit / {Log}
 built-in Log.info : fn(Text) -> Unit / {Log}
+built-in Log.infoWith : fn(Text, Json) -> Unit / {Log}
+built-in Log.warn : fn(Text) -> Unit / {Log}
+built-in Log.warnWith : fn(Text, Json) -> Unit / {Log}
 built-in Net.close : fn(Socket) -> Unit / {Net}
 built-in Net.connect : fn(Origin) -> Result<Socket, Text> / {Net}
 built-in Net.recv : fn(Socket, Int) -> Result<Bytes, Text> / {Net}
@@ -462,6 +489,7 @@ built-in Router.all : fn(List<Router<c>>) -> Router<c>
 built-in Router.cors : fn(Router<c>, Cors) -> Router<c>
 built-in Router.fallback : fn(Router<c>, h) -> Router<c>
 built-in Router.handle : fn(Router, Request) -> Response / {Test}
+built-in Router.images : fn(Router<c>, List<Text>) -> Router<c>
 built-in Router.layer : fn(Router<c>, fn(Request, fn(Request) -> Response / {e}) -> Response / {e1}) -> Router<c>
 built-in Router.limit : fn(Router<c>, Limits) -> Router<c>
 built-in Router.merge : fn(Router<c>, Router<c>) -> Router<c>
@@ -654,6 +682,7 @@ error S0109
 error S0110
 error S0111
 error S0112
+error S0113
 error S0201
 error S0202
 error S0203
@@ -709,6 +738,7 @@ error S0405
 error S0406
 error S0407
 error S0408
+error S0409
 error S0501
 error S0502
 error S0503
@@ -765,6 +795,7 @@ every command --on
 every command --version
 every command --wait
 lint bool_comparison (complexity)
+lint constructor_as_name (correctness)
 lint deprecated (suspicious)
 lint endless_recursion (correctness)
 lint eq_op (correctness)
@@ -783,7 +814,7 @@ lint unused_import (suspicious)
 lint unused_value (suspicious)
 lint unused_variable (suspicious)
 lint whole_table (suspicious)
-lints that refuse code: eq_op, endless_recursion
+lints that refuse code: eq_op, endless_recursion, constructor_as_name
 shadow agent
 shadow agent --by
 shadow agent --key
@@ -861,17 +892,21 @@ shadow edit --promote
 shadow edit --replace
 shadow edit --warn
 shadow env
+shadow env --approvals
 shadow env --approve
 shadow env --by
 shadow env --force
 shadow env --grant
 shadow env --irreversible-min
+shadow env --job-steps
 shadow env --key
 shadow env --like
 shadow env --min
 shadow env --no-router
 shadow env --not-initiator
+shadow env --off
 shadow env --relaxed
+shadow env --request-steps
 shadow env --rollback
 shadow env --route
 shadow env --router
@@ -1137,6 +1172,7 @@ shadow serve --gc-every
 shadow serve --host
 shadow serve --jobs
 shadow serve --keep
+shadow serve --log
 shadow serve --machine-id
 shadow serve --master-key-file
 shadow serve --no-background

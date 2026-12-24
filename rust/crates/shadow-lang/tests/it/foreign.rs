@@ -40,6 +40,8 @@ const VALUES: &[Habit] = &[
     ("let [y, z] = xs; y", "not taken apart by `let`", ""),
     ("let (y, z) = p; y", "no tuples", "let { first: y, second: z } = p; y"),
     ("let (y, z, w) = p; y", "no tuples", ""),
+    ("let Pair { first } = p; first", "without its type", "let { first } = p; first"),
+    ("let std.Pair { first } = p; first", "without its type", "let { first } = p; first"),
     ("const y = 1; y", "use `let x = ...;`", ""),
     ("task.done = true; task", "`Task { ..task, done: true }`", ""),
     ("task->title", "read with `.`", "task.title"),
@@ -157,6 +159,10 @@ const ARMS: &[Habit] = &[
     ("[] => 0, _ => 1", "`List.first(xs)`", ""),
     ("[x, ..rest] => x", "`List.first(xs)`", ""),
     ("(a, b) => a", "a constructor, a literal or a name", ""),
+    (".Red => 1, _ => 0", "has no `.` in front", "Red => 1, _ => 0"),
+    ("null => 0, Some(n) => n", "without a value is `None`", "None => 0, Some(n) => n"),
+    ("Some(nil) => 0, _ => 1", "without a value is `None`", "Some(None) => 0, _ => 1"),
+    ("Red => 1, else => 0", "for everything else is `_`", "Red => 1, _ => 0"),
 ];
 
 /// Types of a parameter.
@@ -268,6 +274,66 @@ fn check(wrong: &mut Vec<String>, before: &str, after: &str, (written, words, fi
     if got != want {
         wrong.push(format!("{written}\n    becomes {got}\n    and not {want}"));
     }
+}
+
+#[test]
+fn a_word_of_other_languages_is_a_name_once_something_has_it() {
+    for src in [
+        "fn f(class: Text): Html { <p class={class}>hi</p> }",
+        "fn f(for: Int): Int { for + 1 }",
+        "fn f(xs: List<Int>): List<Int> { map(xs, fn(while) => while + 1) }",
+        "fn f(x: Option<Int>): Int { match x { Some(var) => var, None => 0 } }",
+        "fn f(p: P): Text { let { type: enum, class } = p; class ++ enum }",
+        "fn f(): Int { let const = 1; const }",
+        "fn f(struct: Text): P { P { struct } }",
+        "fn f(): Int { handle { g() } with Count(return = 0) { next() => resume(return, return + 1) } }",
+        "fn f(): Int { handle { g() } with Put { put(def) => { log(def); resume(def) } } }",
+    ] {
+        parse_program(src).unwrap_or_else(|e| panic!("{src}\n{}", e.to_json()));
+    }
+    // Where nothing has it, it still is what other languages have.
+    for (src, word) in [
+        ("fn f(label: Text): Html { <p class={class}>hi</p> }", "class"),
+        ("fn f(class: Text): Text { class } fn g(): Text { class }", "class"),
+        ("fn f(for: Int): Int { while }", "while"),
+        ("fn f(p: P): Text { let { type: class } = p; enum }", "enum"),
+        ("fn f(null: Int): Int { match null { null => 1 } }", "null"),
+    ] {
+        let said = to_diag(&parse_program(src).unwrap_err().to_json());
+        assert_eq!((&said["id"], &said["message"]), (&"S0102".into(), &format!("`{word}` is not Shadowlang").into()), "{src}");
+    }
+    let said = parse_program("fn f(p: P): Int { let { type } = p; 1 }").unwrap_err();
+    assert!(said.help[0].message.contains("`type: x` takes the field `type`"), "{}", said.to_json());
+}
+
+#[test]
+fn an_event_is_written_the_way_a_live_view_listens_to_it() {
+    let help = |src: &str| {
+        let said = parse_program(src).unwrap_err();
+        assert_eq!(said.id.as_deref(), Some("S0111"), "{src}");
+        let help = said.help.first().map(|h| h.message.clone()).unwrap_or_default();
+        let fixed = said.help.first().and_then(|h| h.edits.as_ref()).map(|e| apply_edits(src, serde_json::to_value(e).unwrap().as_array().unwrap()));
+        (help, fixed)
+    };
+    let (says, fixed) = help("fn f(): Html { <button onClick={Add}>+</button> }");
+    assert!(says.contains("the message to send, as in `on:click={Add}`"), "{says}");
+    assert_eq!(fixed.as_deref(), Some("fn f(): Html { <button on:click={Add}>+</button> }"));
+    let (says, fixed) = help("fn f(): Html { <form onSubmit={Saved}></form> }");
+    assert!(says.contains("`Saved(NoteForm)`") && fixed.is_some_and(|f| f.contains("<form on:submit={Saved}>")), "{says}");
+    // What is in the text is a script, and not a message.
+    let (says, fixed) = help("fn f(): Html { <input oninput=\"go()\"> }");
+    assert!(says.contains("as in `on:input={Typed}`") && fixed.is_none(), "{says}");
+    assert_eq!(help("fn f(): Html { <img onerror=\"go()\"> }"), (String::new(), None));
+}
+
+#[test]
+fn a_character_that_code_cannot_have_is_shown_whole() {
+    let said = to_diag(&parse_program("fn f(): Int { \u{1f600} }").unwrap_err().to_json());
+    assert_eq!((&said["message"], &said["span"]["end"]["col"]), (&"unexpected character `\u{1f600}`".into(), &17.into()), "{said}");
+    let src = "fn f(): Int {\u{a0}1 }";
+    let said = to_diag(&parse_program(src).unwrap_err().to_json());
+    assert_eq!((&said["id"], &said["message"]), (&"S0101".into(), &"code can't have this space, which is U+00A0".into()));
+    assert_eq!(apply_edits(src, said["help"][0]["edits"].as_array().unwrap()), "fn f(): Int { 1 }");
 }
 
 #[test]

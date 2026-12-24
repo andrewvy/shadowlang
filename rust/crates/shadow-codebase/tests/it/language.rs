@@ -285,6 +285,164 @@ async fn an_arm_that_the_earlier_ones_leave_nothing_for_is_said_to_be_unreachabl
     }
 }
 
+/// The names in patterns that an edit refuses, each with what is written in its place.
+async fn misnamed(cb: &mut Codebase, src: &str) -> Vec<String> {
+    let req = EditRequest { source: Some(src.into()), author: "agent:a".into(), intent: "x".into(), ..Default::default() };
+    let Err(e) = cb.edit("main", &req).await else { return vec![] };
+    let e = e.to_json();
+    let all = e["errors"].as_array().unwrap_or_else(|| panic!("{src}\n{e}"));
+    assert!(e["lintDenied"] == true && all.iter().all(|w| w["lint"] == "constructor_as_name"), "{src}\n{e}");
+    let edits: Vec<_> = all.iter().flat_map(|w| w["help"][0]["edits"].as_array().unwrap().clone()).collect();
+    let fixed = shadow_lang::diagnostics::apply_edits(src, &edits);
+    // It may still leave something out, which the name took.
+    let again = edit(cb, &fixed).await;
+    assert!(again.as_ref().err().is_none_or(|e| e.contains("not covered")), "{fixed}\n{again:?}");
+    let col = |e: &serde_json::Value, end: &str| e["span"][end]["col"].as_u64().unwrap() as usize - 1;
+    edits.iter().map(|e| format!("{}: {}", &src[col(e, "start")..col(e, "end")], e["text"].as_str().unwrap())).collect()
+}
+
+#[tokio::test]
+async fn a_name_in_a_pattern_that_was_meant_to_be_a_constructor_is_refused() {
+    let mut cb = codebase().await;
+    let types = "type Light = Red | Green\ntype Job = Done | InProgress(Int, Text)\ntype Box<a> = Box(a)\ntype Id = Order(Int)";
+    assert_eq!(edit(&mut cb, types).await, Ok(false));
+    for (src, meant) in [
+        ("fn f(l: Light): Int { match l { red => 1, green => 2 } }", &["red: Red", "green: Green"][..]),
+        ("fn f(l: Light): Int { match l { Red => 1, green => 2 } }", &["green: Green"]),
+        ("fn f(l: Light): Light { match l { Red => l, green => green } }", &[]),
+        ("fn f(o: Option<Light>): Int { match o { Some(red) => 1, none => 2 } }", &["red: Red", "none: None"]),
+        ("fn f(r: Result<Int, Text>): Int { match r { Ok(n) => n, err => 2 } }", &["err: Err(_)"]),
+        ("fn f(j: Job): Int { match j { in_progress => 1, Done => 2 } }", &["in_progress: InProgress(_, _)"]),
+        // The second of two names, and one inside a type with an argument.
+        ("fn f(j: Option<Job>): Int { match j { Some(InProgress(n, done)) => n, _ => 0 } }", &[]),
+        ("fn f(b: Box<Result<Light, Int>>): Int { match b { Box(Ok(green)) => 1, _ => 0 } }", &["green: Green"]),
+        ("fn f(o: Option<Light>): Int { let Some(red) = o else { 0 }; 1 }", &["red: Red"]),
+        ("fn f(o: Option<Light>): Option<Light> { let Some(red) = o else { o }; Some(red) }", &[]),
+        ("fn f(ls: List<Light>): List<Int> { List.map(ls, fn(l) => match l { red => 1, _ => 2 }) }", &["red: Red"]),
+        // Every value of the type is an `Order`.
+        ("fn f(i: Id): Int { match i { order => 1 } }", &[]),
+        ("fn f(l: Light): Int { match l { Red => 1, other => 2 } }", &[]),
+    ] {
+        assert_eq!(misnamed(&mut cb, src).await, meant, "{src}");
+    }
+}
+
+/// Why an edit is refused, by the first of its errors.
+async fn refused(cb: &mut Codebase, src: &str) -> serde_json::Value {
+    let req = EditRequest { source: Some(src.into()), author: "agent:a".into(), intent: "x".into(), ..Default::default() };
+    let e = cb.edit("main", &req).await.err().unwrap_or_else(|| panic!("{src}: was accepted")).to_json();
+    if e["errors"][0].is_null() { e } else { e["errors"][0].clone() }
+}
+
+#[tokio::test]
+async fn a_pattern_names_a_constructor_as_a_value_does() {
+    let mut cb = codebase().await;
+    let types = "type shop.State = Paid(Int) | Open\ntype bill.State = Paid(Int) | Late\ntype shop.Door = Open | Shut\ntype Size = Less | More";
+    assert_eq!(edit(&mut cb, types).await, Ok(false));
+    for (name, src) in [
+        ("a", "fn a(s: shop.State): Int { match s { shop.Paid(n) => n, shop.State.Open => 0 } }"),
+        ("b", "fn b(s: shop.State): Int { let shop.Paid(n) = s else { 0 }; n }"),
+        ("c", "fn c(s: Option<shop.State>): Int { match s { Option.Some(shop.Paid(n)) => n, builtin.Some(Open) => 1, Option.None => 0 } }"),
+        ("d", "fn d(): Option<Option<Int>> { Option.Some(Option.None) }"),
+        // Two types there have it.
+        ("e", "fn e(s: shop.State, d: shop.Door): Int { match s { shop.Open => (match d { shop.Open => 1, _ => 2 }), _ => 3 } }"),
+        ("g", "fn g(o: Ordering, s: Size): Int { match o { builtin.Less => (match s { Size.Less => 1, _ => 2 }), Ordering.Equal => 3, _ => 4 } }"),
+    ] {
+        edit(&mut cb, src).await.unwrap_or_else(|e| panic!("{src}\n{e}"));
+        round_trips(&mut cb, &[name]).await;
+    }
+    assert!(view(&mut cb, "c").await.contains("Some(Paid(n)) => n,\n    Some(Open) => 1,\n    None => 0,"));
+    for (pattern, help) in [
+        ("shop.Payd(n)", "a constructor with a similar name exists: `Paid`"),
+        ("OPEN", "a constructor with a similar name exists: `Open`"),
+        ("Just(n)", "it is called `Some` here"),
+        ("Nothing", "write `None`"),
+        ("TRUE", "booleans are lowercase: write `true`"),
+        ("builtin.Paid(n)", "a constructor with a similar name exists: `Paid`"),
+        ("Zero", "or write `_` for any value"),
+    ] {
+        let e = refused(&mut cb, &format!("fn f(s: shop.State): Int {{ match s {{ {pattern} => 1, _ => 0 }} }}")).await;
+        assert!(e["id"] == "S0203" && e["help"][0]["message"].as_str().unwrap().contains(help), "{pattern}\n{e}");
+    }
+    // One of another type that has the same constructor.
+    for (pattern, whose) in [("bill.Paid(n)", "bill.State"), ("bill.State.Paid(n)", "bill.State"), ("shop.Door.Open", "shop.Door")] {
+        let src = format!("fn f(s: shop.State): Int {{ match s {{ {pattern} => 1, _ => 0 }} }}");
+        let e = refused(&mut cb, &src).await;
+        assert_eq!(e["id"], "S0305", "{e}");
+        assert!(e["label"].as_str().unwrap().ends_with(&format!("of `{whose}`")), "{e}");
+        let fixed = shadow_lang::diagnostics::apply_edits(&src, e["help"][0]["edits"].as_array().unwrap());
+        assert_eq!(fixed, src.replace(pattern.split('(').next().unwrap(), pattern.split('(').next().unwrap().rsplit('.').next().unwrap()));
+        assert!(edit(&mut cb, &fixed).await.is_ok(), "{fixed}");
+    }
+    // A bare name is the value's own.
+    assert!(edit(&mut cb, "fn f(s: bill.State): Int { match s { Paid(n) => n, _ => 0 } }").await.is_ok());
+}
+
+#[tokio::test]
+async fn a_let_with_an_else_takes_any_pattern() {
+    let mut cb = codebase().await;
+    assert_eq!(edit(&mut cb, "type shop.State = Paid(Int) | Open").await, Ok(false));
+    for (name, src) in [
+        ("a", "fn a(s: shop.State): Int { let Open = s else { 0 }; 1 }"),
+        ("b", "fn b(s: shop.State): Int { let shop.Open = s else { 0 }; 1 }"),
+        ("c", "fn c(o: Option<Int>): Int { let None = o else { 0 }; 1 }"),
+        ("d", "fn d(b: Bool): Int { let true = b else { 0 }; 1 }"),
+        ("e", "fn e(t: Text): Int { let \"GET\" = t else { 0 }; 1 }"),
+        ("g", "fn g(n: Int): Int { let -1 = n else { 0 }; 1 }"),
+        // Without an `else` it is a name.
+        ("h", "fn h(s: shop.State): shop.State { let Kept = s; Kept }"),
+    ] {
+        edit(&mut cb, src).await.unwrap_or_else(|e| panic!("{src}\n{e}"));
+        round_trips(&mut cb, &[name]).await;
+    }
+    for (src, says, fixed) in [
+        ("fn f(o: Option<Int>): Int { let n = o else { 0 }; n }", "`n` takes every value", "let Some(n) = o else { 0 };"),
+        ("fn f(o: Option<Int>): Int { let n: Int = o else { 0 }; n }", "`n` takes every value", "let Some(n) = o else { 0 };"),
+        ("fn f(o: Option<Int>): Int { let _ = o else { 0 }; 1 }", "`_` takes every value", "let Some(_) = o else { 0 };"),
+        ("fn f(s: shop.State): Int { let shop.Open = s; 1 }", "expected `else` after a `let` with a pattern", ""),
+        ("fn f(n: Int): Int { let 1 = n; 1 }", "expected `else` after a `let` with a pattern", ""),
+    ] {
+        let e = refused(&mut cb, src).await;
+        assert!(e["message"].as_str().unwrap().contains(says), "{src}\n{e}");
+        if let Some(edits) = e["help"][0]["edits"].as_array() {
+            let after = shadow_lang::diagnostics::apply_edits(src, edits);
+            assert!(after.contains(fixed) && !fixed.is_empty(), "{after}");
+            assert!(edit(&mut cb, &after).await.is_ok(), "{after}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn names_that_are_given_at_once_are_different() {
+    let mut cb = codebase().await;
+    assert_eq!(edit(&mut cb, "type Two<a, b> = Two(a, b)\ntype P = { a: Int, b: Int }\neffect Put { fn put(a: Int, b: Int): Int }").await, Ok(false));
+    for (src, col) in [
+        ("fn f(t: Two<Int, Int>): Int { match t { Two(x, x) => x } }", 48),
+        ("fn f(t: Two<Int, Two<Int, Int>>): Int { match t { Two(x, Two(_, x)) => x } }", 65),
+        ("fn f(o: Option<Two<Int, Int>>): Int { let Some(Two(x, x)) = o else { 0 }; x }", 55),
+        ("fn f(p: P): Int { let { a, b: a } = p; a }", 31),
+        ("fn f(xs: List<Int>): Int { List.fold(xs, 0, fn(x, x) => x) }", 51),
+        ("fn f(): Int { handle { Put.put(1, 2) } with Put { put(a, a) => resume(a) } }", 58),
+    ] {
+        let e = refused(&mut cb, src).await;
+        assert_eq!((&e["id"], &e["pos"]["col"]), (&"S0205".into(), &col.into()), "{src}\n{e}");
+    }
+    // Two arms, and two names one after the other, are not given at once.
+    for (name, src) in [
+        ("a", "fn a(o: Option<Two<Int, Int>>): Int { match o { Some(Two(x, _)) => (match o { Some(Two(_, x)) => x, _ => x }), None => 0 } }"),
+        ("b", "fn b(p: P): Int { let { a } = p; let a = a + 1; a }"),
+        // One that isn't used needs no name.
+        ("c", "fn c(xs: List<Int>): Int { List.fold(xs, 0, fn(_, x) => x) + List.length(List.map(xs, fn(_: Int) => 1)) }"),
+        ("d", "fn d(xs: List<Int>): Int { List.fold(xs, 0, fn(_, _) => 1) }"),
+        ("e", "fn e(): Int { handle { Put.put(1, 2) } with Put { put(_, _) => resume(3) } }"),
+    ] {
+        edit(&mut cb, src).await.unwrap_or_else(|e| panic!("{src}\n{e}"));
+        round_trips(&mut cb, &[name]).await;
+    }
+    let e = refused(&mut cb, "fn f(_: Int): Int { 1 }").await;
+    assert!(e["id"] == "S0105" && e["help"][0]["message"].as_str().unwrap().contains("as in `_n: Int`"), "{e}");
+}
+
 #[tokio::test]
 async fn a_let_annotation_prints_and_reads_back() {
     let mut cb = codebase().await;

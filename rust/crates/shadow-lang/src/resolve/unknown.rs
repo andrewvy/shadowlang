@@ -179,6 +179,31 @@ impl Resolver<'_> {
         }
     }
 
+    /// `name` stands in a pattern, and is no constructor.
+    pub(super) fn unknown_ctor(&self, name: &str, span: Span) -> Box<ShadowError> {
+        let last = name.rsplit('.').next().unwrap_or(name);
+        let help = if let Some((use_, why)) = foreign_value(name).filter(|(use_, _)| !use_.is_empty()) {
+            rename(format!("{why}: write `{use_}`"), span, use_)
+        } else if let Some(n) = names::constructor(name) {
+            rename(format!("it is called `{n}` here"), span, n)
+        } else {
+            let mut all = self.constructors();
+            all.extend(["Some", "None", "Ok", "Err"].map(String::from));
+            let close = all.iter().find(|n| same_letters(n, last)).cloned().or_else(|| suggest(last, &all).into_iter().next());
+            match close {
+                Some(n) => rename(format!("a constructor with a similar name exists: `{n}`"), span, &n),
+                None => Help::msg("match on a constructor of the value's type, or write `_` for any value"),
+            }
+        };
+        err(
+            "resolve",
+            format!("unknown constructor `{name}`"),
+            Some(span.start),
+            detail(&[("name", json!(name))]),
+            DiagParts::default().id("S0203").span(span).label("no type on this branch has this constructor").help(vec![help]),
+        )
+    }
+
     /// The constructors of the types that this codebase has itself.
     fn constructors(&self) -> Vec<String> {
         let types = self.ctx.all_names().into_iter().filter(|n| !n.starts_with("std.")).filter_map(|n| self.ctx.type_def(&self.ctx.type_(&n)?));

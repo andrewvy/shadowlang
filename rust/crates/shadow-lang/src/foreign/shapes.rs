@@ -11,6 +11,11 @@ impl Place<'_> {
     /// and `[x, y] =>`.
     pub(super) fn patterns(&self) -> Found {
         let t = self.tok(0)?;
+        // `.Red =>`
+        if self.expects(What::Pattern) && t.is_sym(".") && self.tok(1).is_some_and(upper) {
+            let help = surely("remove the `.`", vec![cut(t.pos, t.end)]);
+            return says("a constructor has no `.` in front of it", t.span(), "leave this out", vec![help]);
+        }
         if self.expects(What::Pattern) && t.t == T::Sym {
             let help = match t.v.as_str() {
                 "[" => "match on `List.first(xs)`, which is `Some(x)` or `None`; `List.drop(xs, 1)` is the rest",

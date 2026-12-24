@@ -236,9 +236,16 @@ impl Codebase {
                 }
                 Def::Fn(t) | Def::Test(t) => {
                     let is_test = matches!(&*d, Def::Test(_));
-                    let (performed, never) = check_term(name, &by_hash(h, t), is_test, &env).map_or((None, vec![]), |r| (Some(r.performed), r.never));
-                    let (performed, queries) = (performed.as_deref(), base.queries());
-                    let lenv = LintEnv { effects_of: &effects_of, source: None, performed, never: &never, names: &env, queries };
+                    let checked = check_term(name, &by_hash(h, t), is_test, &env).ok();
+                    let lenv = LintEnv {
+                        effects_of: &effects_of,
+                        source: None,
+                        performed: checked.as_ref().map(|r| &r.performed[..]),
+                        never: checked.as_ref().map_or(&[], |r| &r.never),
+                        misnamed: checked.as_ref().map_or(&[], |r| &r.misnamed),
+                        names: &env,
+                        queries: base.queries(),
+                    };
                     let member = h.rsplit_once('.').and_then(|(_, i)| i.parse().ok());
                     for f in lint_term(name, t, is_test, &lenv).into_iter().chain(lint_recursion(name, t, member, &lenv)) {
                         findings.push((name.clone(), f));

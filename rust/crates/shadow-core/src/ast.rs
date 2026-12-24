@@ -135,6 +135,10 @@ pub enum Pat {
         /// Where the constructor name is, on code being checked. Never stored.
         #[serde(skip)]
         span: Option<Span>,
+        /// The types it can be of where the code says which (`shop.State.Paid`), on code being
+        /// checked. Never stored: the value's type decides.
+        #[serde(skip)]
+        of: Vec<String>,
     },
 }
 

@@ -424,7 +424,7 @@ fn Some(n: Int): Int { n }";
     assert!(run.contains("=> builtin.Result.Err(e)") && run.contains("=> Ok(v)"), "{run}");
     let turn = reads_back(&mut cb, "turn").await;
     assert!(turn.contains("Less => Greater,") && turn.contains("Greater => Ordering.Less,"), "{turn}");
-    assert!(reads_back(&mut cb, "half").await.contains("builtin.Some(n / 2)"));
+    assert!(reads_back(&mut cb, "half").await.contains("Option.Some(n / 2)"));
 }
 
 #[tokio::test]

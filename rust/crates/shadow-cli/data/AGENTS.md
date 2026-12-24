@@ -227,7 +227,7 @@ block    = { "let" name [":" type] "=" expr ";" | "let" pattern "=" expr "else" 
 expr     = 12 | "text ${expr}" | true | () | [a, b] | name | path(args) | expr.field | .field (names a field, for `db`) | expr? | expr |> f(rest) | !e
          | a + b  a - b  a * b  a / b  a % b  a ++ b (two texts, or two lists)  a == b  a != b  a < b  a <= b  a && b  a || b
          | "if" e "{" block "}" "else" ( "{" block "}" | "if" .. )      | "match" e "{" pattern "=>" expr, .. "}"
-         | "fn(" name [":" type], .. ")" "=>" expr      | "{" block "}"
+         | "fn(" (name | _) [":" type], .. ")" "=>" expr      | "{" block "}"
          | Type "{" field ":" expr, name, .. , "..old" "}"       (the type's name is required; `name` alone is `name: name`)
 pattern  = Case | Case(pattern, ..) | name | _ | 12 | "text"     (every case must be there; no list patterns or guards)
 comment  = "//" ..      and "///" above a definition for its docs

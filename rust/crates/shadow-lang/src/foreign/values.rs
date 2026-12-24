@@ -169,6 +169,17 @@ impl Place<'_> {
             ];
             return says("a list is not taken apart by `let`", self.span(self.at, self.close_of(self.at) + 1), "expected a name", help);
         }
+        // `let Money { cents } = m;`
+        if self.name(-2) == "let" {
+            let (first, mut after) = (self.at - 1, self.at);
+            while self.t(after).is_sym(".") {
+                after += 2;
+            }
+            if self.t(after).is_sym("{") && upper(self.t(after - 1)) {
+                let help = surely(format!("remove `{}`", self.written(first, after)), vec![cut(self.t(first).pos, self.t(after).pos)]);
+                return says("a record is taken apart without its type", self.span(first, after), "leave this out", vec![help]);
+            }
+        }
         // What this statement begins with.
         let (open, _) = self.around(self.at).filter(|(open, _)| self.t(*open).is_sym("{"))?;
         let before = (open + 1..self.at).rev().find(|&i| self.t(i).is_sym(";") && self.around(i).is_some_and(|(o, _)| o == open));

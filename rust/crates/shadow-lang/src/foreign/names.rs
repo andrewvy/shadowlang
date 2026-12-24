@@ -345,6 +345,14 @@ fn function(module: &str, name: &str) -> Option<Here> {
     FUNCTIONS.iter().find(|(m, names, _)| *m == module && named(names)).map(|(.., here)| *here)
 }
 
+/// The constructor of the language that others call `name`.
+pub(crate) fn constructor(name: &str) -> Option<&'static str> {
+    match function("", name) {
+        Some(Named(n)) if crate::core::builtin_ctor(n).is_some() => Some(n),
+        _ => None,
+    }
+}
+
 /// What to write in place of a function that std had once (`std.List.unique`).
 pub fn now(name: &str) -> Option<String> {
     let (module, last) = name.strip_prefix("std.")?.rsplit_once('.')?;

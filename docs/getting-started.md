@@ -339,7 +339,7 @@ The pieces:
 | `List<Int>` | A list. Literals look like `[1, 2, 3]` |
 | `let x = value;` | Name a value inside a block. Bindings never change. |
 | `if c { a } else { b }` | An expression: both branches must have the same type. `else if` chains work. |
-| `fn(n: Int) => n + 1` | An anonymous function (a lambda). Passed straight to a function, it may leave out its parameter types, which come from that function: `List.map(numbers, fn(n) => n + 1)`. To pass a function that already has a name, write the name: `List.map(numbers, fizz)`. |
+| `fn(n: Int) => n + 1` | An anonymous function (a lambda). Passed straight to a function, it may leave out its parameter types, which come from that function: `List.map(numbers, fn(n) => n + 1)`. A parameter that isn't used can be `_`: `fn(_, total) => total`. To pass a function that already has a name, write the name: `List.map(numbers, fizz)`. |
 | `xs \|> List.map(fizz) \|> List.length` | A pipe: the value on the left goes in as the first argument, so this is `List.length(List.map(xs, fizz))`. `x \|> f` is `f(x)`. It binds looser than any other operator (`a + b \|> f` is `f(a + b)`), and code prints back the way you wrote it, pipe or nested call. |
 | `List.map`, `List.filter`, `List.fold` | The usual list tools. See the [cheat sheet](#14-cheat-sheet) for the rest, and the standard library (section 13) for `List.take`, `List.sortBy` and friends. |
 
@@ -444,7 +444,7 @@ not a number: abc
 - `let { title, done: finished } = t;` reads fields into names in one step.
 - `type Priority = Low | Medium | High` is a **variant** (also called an enum, a tagged union or a sum type). `Low`, `Medium` and `High` are its *constructors*, and they can carry values too: `type Shape = Circle(Int) | Rect(Int, Int)`.
 - A type has no second name, so `type UserId = Text` is refused. `type UserId = UserId(Text)` is a type of its own, which no other `Text` can be mistaken for.
-- `match` picks the first arm whose pattern fits. Patterns can be constructors (`Some(n)`), literals (`0`, `"yes"`, `true`), a name that captures the value, or `_` for "anything".
+- `match` picks the first arm whose pattern fits. Patterns can be constructors (`Some(n)`), literals (`0`, `"yes"`, `true`), a name that captures the value, or `_` for "anything". A constructor starts with a capital letter and a name doesn't, so `low => 1` would take every priority there is. An arm like that is refused, unless it uses `low`.
 - `match` must be **exhaustive**. Leave out `Medium` above and the patch is rejected with `missing: Medium`. The arms are looked at together, also inside of what they name: `Ok(true)`, `Ok(false)` and `Err(e)` take every `Result<Bool, Text>`, and without the second it says `missing: Ok(false)`.
 - `Option<T>` is either `Some(value)` or `None`. Functions that might not have an answer, like `Text.toInt` or `List.get`, return one.
 - `let Some(n) = Text.toInt(input) else { "not a number" };` takes the value out, or makes the whole block the `else` value when it doesn't match. It works with any one pattern, as in `let Ok(user) = load(id) else { Response.notFound() };`.
@@ -3384,7 +3384,7 @@ An upgrade is refused if the new release brings an effect you haven't allowed (`
 
 On a Hub, a release can also wait for a person: `shadow lib propose you/greetings 2.1.0` makes it without signing it and prints a page that shows what it changes, and someone who publishes for `you` approves it there with a passkey. Until then nobody can install it. An agent's project token is enough to propose. If a key signed the earlier releases, `shadow lib handover you/greetings` gives the library to your passkeys first, once, on the machine that has the key.
 
-A library's variant constructors are used bare (`Success`) or under its alias (`ui.Success`), the second when a type of yours has a constructor with the same name.
+A library's variant constructors are used bare (`Success`) or under its alias (`ui.Success`), in code and in patterns, the second when a type of yours has a constructor with the same name.
 
 When a library's API uses another library's types, as `shadowlang/ui` takes `css.Color` values, adding it pins that library too, because you need it to make those values:
 
