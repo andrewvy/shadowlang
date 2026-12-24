@@ -299,13 +299,10 @@ impl Draft<'_> {
         alike.into_values().find(|names| names.len() >= MERGE_AT)
     }
 
-    /// The change is made. `lists`: may the index have lists, if it has none so far? `wrote`: what
-    /// this change stored for an index that another writer then changed first.
-    pub fn done(mut self, lists: bool, wrote: &BTreeSet<String>) -> Result<Changed> {
-        let lists = lists || self.was.index.v > 1;
-        if lists {
-            self.settle();
-        }
+    /// The change is made. `wrote`: what it stored for an index that another writer then changed
+    /// first.
+    pub fn done(mut self, wrote: &BTreeSet<String>) -> Result<Changed> {
+        self.settle();
         let stored: BTreeSet<&String> = self.was.index.lists.iter().chain(wrote).collect();
         let new = self.lists.iter().filter(|(name, _)| !stored.contains(name));
         let mut objects: Vec<(String, Vec<u8>)> = new.map(|(name, l)| (name.clone(), l.bytes().to_vec())).collect();
@@ -314,7 +311,7 @@ impl Draft<'_> {
         if self.retired.names() > 0 {
             index.retired.push(self.retired);
         }
-        if lists && index.retired.iter().map(Retired::names).sum::<usize>() > MOST_RETIRED {
+        if index.retired.iter().map(Retired::names).sum::<usize>() > MOST_RETIRED {
             let record = Older { v: 1, retired: std::mem::take(&mut index.retired), older: index.older.take() };
             let bytes = serde_json::to_vec(&record).map_err(|e| StoreError::Store(e.to_string()))?;
             let name = content_name(&bytes);
@@ -348,7 +345,7 @@ mod tests {
         assert_eq!(l.packs().cloned().collect::<Vec<_>>(), [("p1".to_string(), 10), ("p2".to_string(), 20)]);
         assert_eq!(l.starting("defs/"), ["defs/a", "defs/b", "defs/c"]);
         // A change that changes nothing.
-        let same = Draft::of(&l, 8).done(false, &BTreeSet::new()).unwrap();
+        let same = Draft::of(&l, 8).done(&BTreeSet::new()).unwrap();
         assert_eq!((same.index, same.lists.len(), same.objects.len()), (ix, 0, 0));
     }
 

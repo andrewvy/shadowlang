@@ -80,9 +80,9 @@ its [lists](#lists). `retired` says what others took the place of, for a repack 
 that is more than 256 names, they go into a record that never changes either
 (`{"v":1,"retired":[...],"older":"..."}`), and `older` names the last of those.
 
-An index without `lists`, `older` and retired lists is version 1. That is all that builds from
-before the lists read. They refuse version 2, and say that `shadow` needs an update. This build
-reads both, and gives lists only to an index that has some already.
+An index without `lists`, `older` and retired lists is version 1: that of a store with less in it.
+Builds from before the lists read no other. They refuse version 2, and say that `shadow` needs an
+update.
 
 ### Lists
 
@@ -371,10 +371,9 @@ request per definition.
 
 ### Known limits
 
-- `packs/index` lists every key, about 46 bytes per object (1 MB at 22,000 objects). The Hub
-  rewrites it on every pack, and a client reads it in full on a cold start, then only when it
-  changed (304 otherwise). Splitting it by pack or by key prefix would bound both. That isn't
-  needed at the Hub codebase's size, so it isn't done yet.
+- A client from before the lists gets the index in full, about 75 bytes for each object, and again
+  each time that it changed. Newer ones read the lists once, about 36 bytes for each object, and
+  keep them in their cache.
 - A client of a Hub without packs makes one more request per process (`GET /v1/info`). It runs
   alongside the first read, but when a process starts by writing it costs a round trip (one of
   the loose upload's 4 requests above).
@@ -436,23 +435,21 @@ median of 7):
 
 ### Files, SQLite or packs on local disk
 
-`shadow-bench local` writes and reads 22,000 code objects (37 MB of JSON) on the same laptop's
-disk (best of 3):
+`shadow-bench local` writes and reads 22,000 code objects (46 MB of JSON) on the disk of a Linux
+server with four cores (best of 5):
 
 | | Write all | Read all | Size |
 | --- | --- | --- | --- |
-| One file each (format 1 folder) | 8.9 s | 0.98 s | 37 MB in 22,000 files |
-| One SQLite table (WAL, one transaction) | 0.37 s | 0.20 s | 64 MB |
-| Packs (format 2 folder) | 0.42 s | 0.13 s | 4 MB in one pack |
+| One file each (format 1 folder) | 0.42 s | 0.17 s | 46 MB in 22,000 files |
+| One SQLite table (WAL, one transaction) | 0.47 s | 0.11 s | 75 MB |
+| Packs (format 2 folder) | 0.27 s | 0.20 s | 10 MB: one pack and its list |
 
-On this Windows machine, creating a file costs about 0.4 ms, so writing one file per object is
-what is slow; reading is less so. Packs remove that cost as well as SQLite does, and they
-are also what a bucket needs, so a format 2 folder store or cache gets the same speed without a
-second storage engine to keep. A SQLite store is not worth adding for code.
+On Windows creating a file costs about 0.4 ms, so one file for each object takes 8.9 s on a laptop,
+and a pack 0.4 s. Packs are also what a bucket needs, so a format 2 folder store or cache has that
+speed without a second storage engine to keep. A SQLite store is not worth adding for code.
 
-Writing three objects into that 22,000-object store takes 21 ms, most of it rewriting
-`packs/index`, which lists every key (1 MB at 22,000 objects, about 46 bytes per object). A
-store far larger than the Hub's would want an index split by pack or by key prefix.
+Writing three objects into that store takes 0.9 ms. It took 11 ms while `packs/index` listed every
+key (1.6 MB).
 
 ## What stays the same
 
