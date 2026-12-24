@@ -8,7 +8,7 @@ use crate::workspace::{R, Workspace, err_help};
 use crate::{Args, out, switch, to_v};
 use serde_json::{Value, json};
 use shadow_core::text::{counted, line};
-use shadow_deploy::branches::{Deleted, Which, check_name, delete, restore};
+use shadow_deploy::branches::{Deleted, Which, check_name, delete, is_done, restore};
 use shadow_deploy::brings::titles;
 use shadow_deploy::compare::History;
 use shadow_deploy::lineage::{Place, Said};
@@ -98,6 +98,13 @@ fn said(look: &Look, deleted: &[Deleted], unsaved: &HashMap<String, (String, &'s
         lines.push(look.dim(&format!("  shadow branch restore {} brings it back", quoted(&d.branch))));
     }
     lines
+}
+
+/// How to delete a branch that has done what it was for: `into` has all of it.
+pub async fn when_done(ws: &mut Workspace, name: &str, into: &str) -> R<Option<String>> {
+    let trust = ws.envs.trust().await?;
+    let done = is_done(&mut ws.envs.cb, trust.as_deref(), name, into).await?;
+    Ok(done.then(|| look(ws).dim(&format!("  shadow branch rm {0} deletes {0}, {into} has all of it", quoted(name)))))
 }
 
 /// `shadow branch restore <branch> [<new name>]`.

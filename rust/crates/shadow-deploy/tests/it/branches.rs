@@ -8,8 +8,8 @@ use shadow_deploy::SoftwareSigner;
 use shadow_deploy::branches::{Deleted, Done, Which, delete, restore};
 use shadow_deploy::env::PromoteOptions;
 use shadow_deploy::propose::sign_and_land;
-use shadow_deploy::requests::{self, Opening};
-use shadow_deploy::trust::write_trust_root;
+use shadow_deploy::requests::{self, Offered, Opening};
+use shadow_deploy::trust::{Trust, write_trust_root};
 
 const ADA: &str = "human:ada";
 
@@ -182,6 +182,44 @@ async fn a_branch_that_a_request_or_a_rule_is_about_stays() {
         assert_eq!((e.code.as_str(), e.text), ("guard", format!("the project's trust log has a rule for {to}, which this would go around")));
     }
     restore(&mut live.envs, "stable", "older", ADA).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_finished_request_knows_what_became_of_its_branch() {
+    let mut live = Live::new(&[]).await;
+    edit(&mut live.envs.cb, "main", "fn count(): Int { 1 }", "Count", ADA).await;
+    branch(&mut live, "louder", &["a"]).await;
+    branch(&mut live, "idea", &["b"]).await;
+    for source in ["louder", "idea"] {
+        requests::open(&mut live.envs.cb, &opening(source, source), ADA, None).await.unwrap();
+    }
+    let about = async |live: &mut Live, trust: Option<&Trust>, n: u64| requests::view(&mut live.envs.cb, trust, n).await.unwrap().branch;
+    let there = |ahead: usize, merged: bool| Some(Offered { deleted: None, ahead, merged });
+    assert_eq!(about(&mut live, None, 1).await, None);
+    requests::merge(&mut live.envs.cb, None, 1, ADA).await.unwrap();
+    requests::close(live.envs.cb.store.clone().as_ref(), 2, ADA).await.unwrap();
+    assert_eq!((about(&mut live, None, 1).await, about(&mut live, None, 2).await), (there(0, true), there(1, false)));
+
+    // Docs count as well, and one that has a rule isn't to be deleted.
+    docs(&mut live, "louder", "/// How many there are.\nfn count(): Int { 1 }").await;
+    assert_eq!(about(&mut live, None, 1).await, there(0, false));
+    let ada = SoftwareSigner::new(ADA, ed(1));
+    let ruled = crate::requests::root(&[&ada], json!({ "louder": { "when": "always", "min": 1 } }));
+    assert_eq!((about(&mut live, Some(&ruled), 1).await, about(&mut live, Some(&ruled), 2).await), (None, there(1, false)));
+
+    // Both may have moved on a good deal since they parted.
+    for i in 0..12 {
+        for name in ["main", "idea"] {
+            edit(&mut live.envs.cb, name, &format!("fn {name}{i}(): Int {{ {i} }}"), "More", ADA).await;
+        }
+    }
+    assert_eq!(about(&mut live, None, 2).await, there(13, false));
+    merged(&mut live, "idea").await;
+    assert_eq!(about(&mut live, None, 2).await, there(0, true));
+
+    these(&mut live, &["louder", "idea"]).await;
+    let gone = about(&mut live, None, 2).await.unwrap();
+    assert_eq!((gone.deleted.unwrap().by, gone.ahead, gone.merged), (ADA.into(), 0, false));
 }
 
 #[tokio::test]

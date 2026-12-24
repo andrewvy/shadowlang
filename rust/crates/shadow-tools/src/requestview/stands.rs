@@ -5,6 +5,7 @@ use super::{Reader, begins, people, these};
 use shadow_codebase::Codebase;
 use shadow_core::error::ShadowError;
 use shadow_core::text::{counted, line};
+use shadow_deploy::branches::check_name;
 use shadow_deploy::look::Look;
 use shadow_deploy::records::{Needs, TestResult};
 use shadow_deploy::requests::{ApprovalState, Checks, Failing, Request, View};
@@ -18,7 +19,7 @@ const SHOWN: usize = 8;
 pub async fn standing(cb: &mut Codebase, v: &View, to: &Reader) -> Result<Vec<Vec<String>>, Box<ShadowError>> {
     let (look, r) = (&to.look, &v.request);
     if r.state != "open" {
-        return Ok(vec![over(r, to)]);
+        return Ok(vec![over(r, to).into_iter().chain(its_branch(v, to)).collect()]);
     }
     let mut t = in_the_way(v, look);
     let free = t.is_empty();
@@ -59,6 +60,18 @@ fn over(r: &Request, to: &Reader) -> Vec<String> {
     let by = format!("by {} {}", look.who(&d.by), look.ago(&d.at));
     let again = to.approves().then(|| format!("  To open it again: shadow reopen {}", r.n));
     std::iter::once(if d.rejected { wrong(look, &format!("Rejected {by}")) } else { format!("Closed {by}") }).chain(again).collect()
+}
+
+/// What there is to do about the branch that it offered, for somebody at a terminal who isn't on it.
+fn its_branch(v: &View, to: &Reader) -> Option<String> {
+    let (look, r, branch) = (&to.look, &v.request, &v.request.source);
+    let b = v.branch.as_ref().filter(|_| to.approves() && look.branch.as_ref() != Some(branch) && check_name(branch).is_ok())?;
+    match (&b.deleted, r.merged.is_some()) {
+        (None, true) if b.merged => Some(look.dim(&format!("  shadow branch rm {branch} deletes its branch"))),
+        (None, true) if b.ahead > 0 => Some(heed(look, &format!("{branch} has {} since: shadow request open {branch}", counted(b.ahead, "change")))),
+        (Some(by), false) => Some(look.dim(&format!("  {branch} was deleted {}: shadow branch restore {branch}", look.ago(&by.at)))),
+        _ => None,
+    }
 }
 
 /// What keeps it from merging, besides approvals.

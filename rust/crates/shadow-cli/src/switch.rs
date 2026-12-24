@@ -10,7 +10,7 @@ use crate::clone::{check_path, has_no_code, in_the_way, left_out, stayed};
 use crate::flags::quoted;
 use crate::saving::{Source, assets_in, from_here, named_by, not_here, notes, project, pull_json, sources, told, write_all};
 use crate::workspace::{Error, R, Workspace, err, err_help, work_on};
-use crate::{Args, out, term};
+use crate::{Args, branchcli, out, term};
 use serde_json::{Value, json};
 use shadow_codebase::Gone;
 use shadow_core::error::Help;
@@ -347,6 +347,7 @@ impl Switch<'_> {
             also(&mut v, data);
             shelf.is_here(to, None)?;
             work_on(&ws.root, to)?;
+            lines.extend(self.how_to_delete(ws).await?);
             out(*json, &lines.join("\n"), v);
             return Ok(0);
         }
@@ -387,6 +388,7 @@ impl Switch<'_> {
         for (sign, paths) in [('~', &changed), ('+', &new), ('-', &gone)].into_iter().filter(|(_, paths)| !paths.is_empty()) {
             lines.push(format!("  {}", look.signed(sign, &look.names(paths, 4))));
         }
+        let done = if unsaved.is_empty() { self.how_to_delete(ws).await? } else { None };
         if let Some((names, are)) = not_saved(ws, look, &unsaved) {
             let stays = if are == "isn't" { "It stays" } else { "They stay" };
             lines.push(format!("  {} {names} {are} saved. {stays} with {here}", look.yellow("!")));
@@ -402,8 +404,14 @@ impl Switch<'_> {
         lines.extend(more);
         let unsaved = [left, unsaved_json(ws, to, &unsaved)].concat();
         also(&mut v, json!({ "changed": changed, "new": new, "gone": gone, "unsaved": unsaved }));
+        lines.extend(done);
         out(*json, &lines.join("\n"), v);
         Ok(0)
+    }
+
+    /// Who goes back to `main` from a branch that is merged hears how to be rid of it.
+    async fn how_to_delete(&self, ws: &mut Workspace) -> R<Option<String>> {
+        if self.json || self.to != "main" { Ok(None) } else { branchcli::when_done(ws, &self.here, self.to).await }
     }
 
     /// Whether the files can stay, as they come from the branch's own and it has all that they say:
