@@ -12,7 +12,7 @@ pub(crate) use which::{newest, to_approve, which};
 use crate::format::brought;
 use crate::term::look;
 use crate::workspace::{R, Workspace, err, err_help};
-use crate::{Args, approve, approve_command, hubaccount, out, switch, to_v};
+use crate::{Args, approve, approve_command, branchcli, hubaccount, out, switch, to_v};
 use serde_json::{Value, json};
 use shadow_codebase::DocMap;
 use shadow_deploy::brings::titles;
@@ -200,6 +200,9 @@ async fn merge(ws: &mut Workspace, a: &Args, words: &[String], json: bool) -> R<
             lines.extend(brought(cb, &look, &ops, &docs_between(&maps[0], &maps[1]), &is).await?);
         }
         None => lines.push(look.done(&said("Merged", &r))),
+    }
+    if r.source != ws.branch() && !json {
+        lines.extend(branchcli::when_done(ws, &r.source, &r.target).await?);
     }
     let next = switch::next(ws, &r.source, &r.target).map(|next| format!("\n\nNext: {}", look.bold(&next)));
     out(json, &(lines.join("\n") + &next.unwrap_or_default()), v);

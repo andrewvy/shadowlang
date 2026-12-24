@@ -4,7 +4,7 @@
 //! | --- | --- |
 //! | `GET /v1/requests[?state=open\|merged\|closed][&approvals=1]` | the requests, without their descriptions, the revisions before the last (`revision` is its number), what that one offers (`heads`) and the changes merged ones brought; `approvals=1` adds, for each open one, where its target's rule stands (`approval`), so a list can show who is waiting on whom |
 //! | `GET /v1/requests/<n>` | the request with the first names' whole sources, and the checks on what merging it now gives (typecheck and the tests, through the test cache) |
-//! | `GET /v1/requests/<n>?outline=<lines>` | the request with every name it writes, in the order a review shows them: the code under its namespaces, each where its first name comes up, then the tests. The first names carry their code, as many as show `lines` lines. Each says which of the review's sections is its own (`section`, from 0), or whose it shares because their edits are the same (`under`). A revision says when and by whom, not which changes it offered (`heads`). `checks` only when every test's result is kept already, and why the ones that fail do. `about` and each comment's `doc` are the texts as blocks (`shadow_docs`), their names linked. Each candidate of `held` says what its change was made for (`intent`) and whether the request brings it (`here`). Once merged, `envs`: each environment and whether it serves the request (`has`). |
+//! | `GET /v1/requests/<n>?outline=<lines>` | the request with every name it writes, in the order a review shows them: the code under its namespaces, each where its first name comes up, then the tests. The first names carry their code, as many as show `lines` lines. Each says which of the review's sections is its own (`section`, from 0), or whose it shares because their edits are the same (`under`). A revision says when and by whom, not which changes it offered (`heads`). `checks` only when every test's result is kept already, and why the ones that fail do. `about` and each comment's `doc` are the texts as blocks (`shadow_docs`), their names linked. Each candidate of `held` says what its change was made for (`intent`) and whether the request brings it (`here`). Once merged, `envs`: each environment and whether it serves the request (`has`). Once merged or closed, `branch`: what became of the branch it offered, `{deleted: {by, at}, ahead, merged}`; none for one that can't be deleted (`shadow_deploy::branches`) |
 //! | `GET /v1/requests/<n>/names?of=<name>,<name>` | `{request, names, comments, places}`: these names with their code, and what was said about them |
 //! | `GET /v1/requests/<n>/comments` | `{request, changes, moreChanges, comments, moreComments, places}`: the conversation alone, as the outline has it |
 //! | `GET /v1/requests/<n>/comments?of=<id>,<id>` | `{request, comments, places}`: these comments whole |
@@ -268,7 +268,7 @@ async fn read(envs: &mut Environments, tok: &TokenRecord, p: &str, parts: &[&str
         [n] => {
             let room = count(query, "outline")?.unwrap_or(0);
             let (mut v, diff) = requests::compared(&mut envs.cb, trust, number(n)?, since).await?;
-            requests::confirm(&mut envs.cb, &mut v).await?;
+            requests::complete(&mut envs.cb, trust, &mut v).await?;
             v.checks = requests::kept_checks(envs, &v).await?;
             let held = held_json(&envs.cb, &v).await;
             let change = one_of(query, v.changes.iter().map(|c| c.id.as_str()));

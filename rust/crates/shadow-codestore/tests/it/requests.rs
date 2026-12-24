@@ -97,6 +97,10 @@ async fn a_request_is_opened_discussed_and_merged_through_the_store() {
     assert_eq!(main.get("f"), ten.get("f"));
     let (_, v) = call(&w, &reader, "GET", "/v1/requests/1", None).await;
     assert_eq!(v["request"]["state"], "merged");
+    assert_eq!(v["branch"], json!({ "ahead": 0, "merged": true }), "its branch has done what it was for");
+    let (s, _) = call(&w, &writer, "POST", "/v1/branches/delete", Some(json!({ "branches": ["ten"] }))).await;
+    let (_, v) = call(&w, &reader, "GET", "/v1/requests/1?outline=50", None).await;
+    assert_eq!((s, &v["branch"]["deleted"]["by"]), (200, &json!("agent:a")), "{v}");
     assert_eq!(v["comments"][0]["text"], "Why ten?");
     assert_eq!(v["request"]["looksGood"], json!(["agent:a"]));
     let (s, _) = call(&w, &reader, "GET", "/v1/requests/7", None).await;

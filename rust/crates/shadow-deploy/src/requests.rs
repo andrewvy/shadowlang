@@ -244,12 +244,27 @@ pub struct View {
     pub unconfirmed: Vec<Unconfirmed>,
     #[serde(skip_serializing_if = "is_zero")]
     pub more_unconfirmed: usize,
+    /// Once it is merged or closed: what became of the branch that it offered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<Offered>,
     /// Checks on the result of merging it now (`checks`), when someone ran them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checks: Option<Checks>,
     /// For an open request: the target's names now and after the merge, and the target's namespace.
     #[serde(skip)]
     pub result: Option<(String, NsMap, NsMap)>,
+}
+
+/// The branch of a request that is merged or closed ([`crate::branches::offered`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Offered {
+    /// Who deleted it, and when.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deleted: Option<Done>,
+    /// How many changes it has that the request's target lacks.
+    pub ahead: usize,
+    /// Whether the target has all that was ever done on it, docs too.
+    pub merged: bool,
 }
 
 impl View {
@@ -1184,7 +1199,7 @@ pub fn waiting_for(r: &Request, a: &ApprovalState) -> String {
 /// Everything a request's page shows, with the first MAX_NAMES names' whole sources.
 pub async fn view(cb: &mut Codebase, trust: Option<&Trust>, n: u64) -> Result<View> {
     let (mut v, diff) = compared(cb, trust, n, None).await?;
-    confirm(cb, &mut v).await?;
+    complete(cb, trust, &mut v).await?;
     if let Some(d) = diff {
         let names: Vec<&String> = d.written.iter().chain(&d.follows).collect();
         v.more_names = names.len().saturating_sub(MAX_NAMES);
@@ -1197,7 +1212,7 @@ pub async fn view(cb: &mut Codebase, trust: Option<&Trust>, n: u64) -> Result<Vi
 /// ones with their code (as many as show `room` lines). `view.names` stays empty.
 pub async fn outline(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Option<usize>, room: usize) -> Result<(View, Outline)> {
     let (mut v, diff) = compared(cb, trust, n, since).await?;
-    confirm(cb, &mut v).await?;
+    complete(cb, trust, &mut v).await?;
     let o = match diff {
         Some(d) => d.outline(cb, room, None, None).await?,
         None => Outline::default(),
@@ -1215,9 +1230,10 @@ pub async fn entries(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Op
     }
 }
 
-/// Look for what `unconfirmed` says, in all of the request's code. Only for a review as a whole:
-/// its parts are asked for one by one, and don't show it.
-pub async fn confirm(cb: &mut Codebase, v: &mut View) -> Result<()> {
+/// Look for what only a review as a whole says, not its parts, which are asked for one by one: what is
+/// `unconfirmed` in all of the request's code, and what became of its `branch`.
+pub async fn complete(cb: &mut Codebase, trust: Option<&Trust>, v: &mut View) -> Result<()> {
+    v.branch = crate::branches::offered(cb, trust, &v.request).await?;
     if v.approval.is_some()
         && let Some((_, before, ns)) = &v.result
     {
@@ -1228,7 +1244,7 @@ pub async fn confirm(cb: &mut Codebase, v: &mut View) -> Result<()> {
 
 /// A request without its names, and what it changes, compared but not read. `since` compares
 /// with what one of its revisions (1 is the first) would have given instead of with the target:
-/// what changed for someone who read that revision. `confirm` says what is `unconfirmed`.
+/// what changed for someone who read that revision. `complete` finds out the rest.
 pub async fn compared(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Option<usize>) -> Result<(View, Option<Comparison>)> {
     let (r, _) = need(cb.store.as_ref(), n).await?;
     let comments = comments::read(cb.store.as_ref(), &About::Request(n)).await?;
@@ -1262,6 +1278,7 @@ pub async fn compared(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: O
         approval: None,
         unconfirmed: vec![],
         more_unconfirmed: 0,
+        branch: None,
         checks: None,
         result: None,
     };

@@ -82,6 +82,34 @@ fn a_command_is_about_the_request_of_the_branch() {
     assert!(ok(w, &["request", "ls", "--state", "merged"]).starts_with("#1  Shout  louder  merged by you  just now\n"));
 }
 
+/// Once a request is over, it says what to do about its branch.
+#[test]
+fn a_finished_request_leads_to_its_branch() {
+    let dir = project(&[("app.shd", APP)]);
+    let w = dir.path();
+    let shows = |n: &str| ok(w, &["request", "show", n]).rsplit_once("\n\n").unwrap().1.to_string();
+    offer(w, "louder", &APP.replace("Hello, ", "HELLO, "), "Shout");
+    ok(w, &["switch", "main"]);
+    let merged = ok(w, &["request", "merge", "1"]);
+    assert!(merged.ends_with("\n  shadow branch rm louder deletes louder, main has all of it\n\nNext: shadow pull\n"), "{merged}");
+    assert_eq!(shows("1"), "✓ Merged by you just now\n  shadow branch rm louder deletes its branch\n");
+    ok(w, &["switch", "louder"]);
+    write(w, "app.shd", &APP.replace("Hello, ", "HELLO, ").replace("Bye, ", "BYE, "));
+    ok(w, &["save", "--intent", "Shout goodbye too"]);
+    assert_eq!(shows("1"), "✓ Merged by you just now\n");
+    ok(w, &["switch", "main"]);
+    assert_eq!(shows("1"), "✓ Merged by you just now\n! louder has 1 change since: shadow request open louder\n");
+
+    // One that wasn't merged is the way back to what was deleted.
+    ok(w, &["request", "open", "louder"]);
+    ok(w, &["request", "close", "2"]);
+    let closed = "Closed by you just now\n  To open it again: shadow reopen 2\n";
+    assert_eq!(shows("2"), closed);
+    ok(w, &["branch", "rm", "louder"]);
+    assert_eq!(shows("2"), format!("{closed}  louder was deleted just now: shadow branch restore louder\n"));
+    assert_eq!(shows("1"), "✓ Merged by you just now\n");
+}
+
 #[test]
 fn a_branch_can_be_offered_to_several() {
     let dir = project(&[("app.shd", APP)]);

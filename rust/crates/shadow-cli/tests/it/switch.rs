@@ -97,7 +97,7 @@ fn after_a_merge_the_files_stay() {
     ok(w, &["save", "--intent", "Count what is in it"]);
     let said = ok(w, &["merge", "cart"]);
     assert!(said.starts_with("✓ main is now ") && said.ends_with("\n\nNext: shadow switch main\n"), "{said}");
-    assert_eq!(lines(&ok(w, &["switch", "main"])), ["✓ You work on main now"]);
+    assert_eq!(lines(&ok(w, &["switch", "main"])), ["✓ You work on main now", "  shadow branch rm cart deletes cart, main has all of it"]);
     assert_eq!((read(w, "app.shd"), read(w, "cart.shd")), (APP.into(), TWO.into()));
     assert_eq!((ok(w, &["save"]), ok(w, &["pull"])), ("main has all of your files already\n".into(), "2 files are up to date with main\n".into()));
 

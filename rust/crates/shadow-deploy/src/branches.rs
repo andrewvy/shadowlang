@@ -5,7 +5,7 @@
 use crate::compare::History;
 use crate::env::Environments;
 use crate::lineage::{Branch, Left, Line, Said, branches_stand, left, stands};
-use crate::requests::{self, Request, title_of};
+use crate::requests::{self, Offered, Request, title_of};
 use crate::trust::{Trust, branch_name_ok};
 use crate::{Error, Result, err};
 use serde::{Deserialize, Serialize};
@@ -213,6 +213,40 @@ impl On<'_> {
         let on = stands(&envs.cb, &mut self.past, &mut self.line, &versions).await?;
         Ok(all.into_iter().filter(|(_, ns)| on[ns].branch.as_deref() == Some(name) && !on[ns].gone).map(|(env, _)| env).collect())
     }
+}
+
+/// Whether a branch is one that can be deleted, once no open request is about it.
+fn can_go(trust: Option<&Trust>, name: &str) -> bool {
+    name != "main" && trust.is_none_or(|t| t.branch_rule(name).is_none())
+}
+
+/// What a branch has and `into` lacks. None: one of the two isn't there.
+async fn left_of(cb: &mut Codebase, name: &str, into: &str) -> Result<Option<Left>> {
+    let (Some((ptr, _)), Some((on, _))) = (cb.get_branch(name).await?, cb.get_branch(into).await?) else { return Ok(None) };
+    let (b, mut line): (Branch, _) = ((name.into(), ptr), Line::new(into, on.head));
+    let stand = branches_stand(cb, &mut History::default(), &mut line, std::slice::from_ref(&b)).await.remove(0);
+    left(cb, into, &b, &stand).await.map(Some)
+}
+
+/// Whether a branch has done what it was for and can go: `into` has everything of it.
+pub async fn is_done(cb: &mut Codebase, trust: Option<&Trust>, name: &str, into: &str) -> Result<bool> {
+    Ok(can_go(trust, name) && left_of(cb, name, into).await?.is_some_and(|left| left.is_merged()))
+}
+
+/// What became of the branch that a request offered, for whoever tidies up behind it. None while the
+/// request is open, for a branch that can't be deleted, and where nobody knows of it any more.
+pub async fn offered(cb: &mut Codebase, trust: Option<&Trust>, r: &Request) -> Result<Option<Offered>> {
+    if r.state == "open" || !can_go(trust, &r.source) {
+        return Ok(None);
+    }
+    if let Some(left) = left_of(cb, &r.source, &r.target).await? {
+        return Ok(Some(Offered { deleted: None, ahead: left.changes.len(), merged: left.is_merged() }));
+    }
+    if cb.get_branch(&r.source).await?.is_some() {
+        return Ok(None);
+    }
+    let gone = cb.gone(&r.source).await?.map(|g| requests::Done { by: g.by, at: g.at, rejected: false });
+    Ok(gone.map(|by| Offered { deleted: Some(by), ..Offered::default() }))
 }
 
 async fn not_there(cb: &Codebase, name: &str) -> Error {

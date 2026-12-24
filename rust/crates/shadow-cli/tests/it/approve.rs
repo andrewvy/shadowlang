@@ -492,7 +492,8 @@ async fn a_merge_waits_for_an_approval_too() {
     let e = merge.end().with(0);
     assert!(e.err.ends_with("✓ Approved by morgan.\n") && e.out.starts_with("✓ Merged #1  Another greeting\n  main is now "), "{}{}", e.err, e.out);
     // Merging what is merged says so. It is no error.
-    assert_eq!(w.ok(&["request", "merge", "1"]), "✓ #1 is merged already, by you just now\n\nNext: shadow pull\n");
+    let again = "✓ #1 is merged already, by you just now\n  shadow branch rm polite deletes polite, main has all of it\n\nNext: shadow pull\n";
+    assert_eq!(w.ok(&["request", "merge", "1"]), again);
 
     // Without a security key here, `approve` is for the page as well.
     let approve = w.waits(&["approve", "2", "--wait=60s"]);
