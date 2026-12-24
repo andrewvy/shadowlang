@@ -102,6 +102,23 @@ fn rsa_keys_have_2048_to_8192_bits() {
 }
 
 #[test]
+fn odd_numbers_make_no_rsa_key() {
+    let mut n = vec![0xf1; 256];
+    // Zeros before a number are not part of it, and take no work.
+    let long = |b: &[u8]| [vec![0; 4_000_000], b.to_vec()].concat();
+    assert_eq!(rsa_der(&long(&n), &long(&[1, 0, 1])), rsa_der(&n, &[1, 0, 1]));
+    assert!(rsa_der(&n, &[3]).is_ok());
+    for (what, e) in [("none", &[][..]), ("zero", &[0]), ("one", &[1]), ("even", &[1, 0, 0]), ("too long", &[1; 9]), ("longer than the modulus", &[1; 300])] {
+        assert!(rsa_der(&n, e).unwrap_err().contains("bad RSA key"), "{what}");
+    }
+    for (what, n) in [("none", &[][..]), ("zero", &[0, 0]), ("one", &[1]), ("the exponent", &[1, 0, 1])] {
+        assert!(rsa_der(n, &[1, 0, 1]).unwrap_err().contains("bad RSA key"), "{what}");
+    }
+    n[255] = 0xf0;
+    assert!(rsa_der(&n, &[1, 0, 1]).unwrap_err().contains("bad RSA key"));
+}
+
+#[test]
 fn ed25519_signs_and_verifies_with_a_fixed_key() {
     use ed25519_dalek::Signer;
     let sk = ed25519_dalek::SigningKey::from_bytes(&[3u8; 32]);

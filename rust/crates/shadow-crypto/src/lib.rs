@@ -302,12 +302,12 @@ pub fn p256_verify_raw(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
     k.verify(message, &s).is_ok()
 }
 
-fn rsa_key(key: &[u8]) -> Result<rsa::RsaPublicKey, String> {
+fn rsa_key(key: &[u8]) -> Result<rsa::PublicKey, String> {
     use rsa::traits::PublicKeyParts;
     let not_one = || "not an RSA public key (a DER RSAPublicKey: modulus and exponent)".to_string();
-    let k = rsa::pkcs1::RsaPublicKey::try_from(key).map_err(|_| not_one())?;
+    let k = rsa::pkcs1::RsaPublicKeyRef::try_from(key).map_err(|_| not_one())?;
     let k = rsa_of(k.modulus.as_bytes(), k.public_exponent.as_bytes()).map_err(|_| not_one())?;
-    let bits = k.n().bits();
+    let bits = k.n().bit_width_vartime() as usize;
     if bits < RSA_MIN_BITS {
         return Err(format!("RSA keys need a modulus of at least {RSA_MIN_BITS} bits, this one has {bits}"));
     }
@@ -317,9 +317,12 @@ fn rsa_key(key: &[u8]) -> Result<rsa::RsaPublicKey, String> {
     Ok(k)
 }
 
-/// The key with this modulus and exponent. The crate's own limit is half of [`RSA_MAX_BITS`].
-fn rsa_of(n: &[u8], e: &[u8]) -> rsa::Result<rsa::RsaPublicKey> {
-    rsa::RsaPublicKey::new_with_max_size(rsa::BigUint::from_bytes_be(n), rsa::BigUint::from_bytes_be(e), RSA_MAX_BITS)
+/// The key with this modulus and exponent. Small ones too: [`rsa_key`] says what is wrong with those.
+fn rsa_of(n: &[u8], e: &[u8]) -> rsa::Result<rsa::PublicKey> {
+    // The work goes by how many bytes a number is made of, and zeros before it are some.
+    let number = |b: &[u8]| rsa::BoxedUint::from_be_slice_vartime(&b[b.iter().take_while(|x| **x == 0).count()..]);
+    let (n, e) = (number(n), number(e));
+    rsa::PublicKey::new_with_size_limits(n, e, 1..=RSA_MAX_BITS)
 }
 
 /// An RSA public key as DER `RSAPublicKey`, from its big-endian modulus and exponent (as COSE and
@@ -334,7 +337,7 @@ pub fn rsa_der(n: &[u8], e: &[u8]) -> Result<Vec<u8>, String> {
 pub fn rsa_verify(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
     use rsa::signature::Verifier;
     let Ok(k) = rsa_key(key) else { return false };
-    let vk = rsa::pkcs1v15::VerifyingKey::<Sha256>::new(k);
+    let vk = rsa::pkcs1v15::VerifyingKey::<rsa::sha2::Sha256>::new(k);
     let Ok(s) = rsa::pkcs1v15::Signature::try_from(signature) else { return false };
     vk.verify(message, &s).is_ok()
 }

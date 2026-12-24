@@ -34,8 +34,8 @@ base64.workspace = true
 sha2.workspace = true
 hex.workspace = true
 p256 = { version = "0.13", features = ["ecdsa"] }
-rsa = { version = "0.9", features = ["sha2"] }
-rand_chacha = "0.3"
+rsa = { version = "0.10", features = ["pkcs1v15"] }
+rand_chacha = "0.10"
 
 
 [lints.rust]
