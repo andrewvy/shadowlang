@@ -18,7 +18,7 @@ use shadow_deploy::look::{Look, fit, table};
 use shadow_deploy::requests::title_of;
 use shadow_lang::diagnostics::{RenderOpts, render_warnings};
 use shadow_tools::saved::{
-    self, Became, Bring, Change, File, Notes, Options, Outcome, Pull, Pulled, Pulling, Replace, grouped, newer, pulls, replacing, who_has,
+    self, Became, Bring, Change, File, Notes, Options, Outcome, Pull, Pulled, Pulling, Replace, grouped, joined, newer, pulls, replacing, who_has,
 };
 use shadow_tools::workbench::is_workbench;
 use std::collections::{HashSet, VecDeque};
@@ -299,10 +299,11 @@ fn defined_beside(project: &Path, file: &str, names: &[String]) -> HashSet<Strin
 /// What a save says besides what it changed.
 pub fn beside_it(look: &Look, branch: &str, files: &[Source], done: &Outcome) -> Vec<String> {
     let note = |what: String| format!("  {} {what}", look.yellow("!"));
-    let mut lines: Vec<String> = newer(look, branch, &done.left, true).into_iter().map(note).collect();
-    if !done.left.is_empty() {
-        let (file, has) = who_has(&done.left);
-        lines.push(look.dim(&format!("    {} brings this into the {file}", pulls(look, branch, &done.left))));
+    let mut lines: Vec<String> = joined(look, branch, &done.joined).into_iter().chain(newer(look, branch, &done.left, true)).map(note).collect();
+    let theirs = [&done.joined[..], &done.left].concat();
+    if !theirs.is_empty() {
+        let (file, has) = who_has(&theirs);
+        lines.push(look.dim(&format!("    {} brings this into the {file}", pulls(look, branch, &theirs))));
         lines.extend(done.back.iter().map(|how| look.dim(&format!("    {how} goes back to what the {file} {has}"))));
     }
     lines.extend(replacing(look, branch, &done.replaced).into_iter().map(note));
@@ -335,7 +336,7 @@ pub fn add_json(data: &mut Value, files: &[Source], done: &Outcome) {
     let changes = |c: &[Change]| Value::Array(c.iter().map(Change::to_json).collect());
     let gone = done.gone.iter().map(|(i, names)| (&files[*i].file, names)).chain(done.away.iter().map(|(file, names)| (file, names)));
     let gone = gone.flat_map(|(file, names)| names.iter().map(move |n| json!({ "name": n, "file": file })));
-    for (key, value) in [("left", changes(&done.left)), ("replaced", changes(&done.replaced)), ("gone", gone.collect())] {
+    for (key, value) in [("left", changes(&done.left)), ("joined", changes(&done.joined)), ("replaced", changes(&done.replaced)), ("gone", gone.collect())] {
         if value.as_array().is_some_and(|a| !a.is_empty()) {
             data[key] = value;
         }
@@ -423,8 +424,12 @@ pub fn told(ws: &Workspace, look: &Look, branch: &str, files: &[&Source], pulled
         said.extend(says(look, branch, &f.file, got));
         let changes = |c: &[Change]| Value::Array(c.iter().map(Change::to_json).collect());
         let new: Vec<&str> = got.new.iter().map(|c| &*c.name).collect();
-        if !(got.took.is_empty() && got.both.is_empty() && got.new.is_empty()) {
-            data.push(json!({ "file": f.file, "took": changes(&got.took), "both": changes(&got.both), "wrote": new }));
+        if !(got.took.is_empty() && got.both.is_empty() && got.fits.is_empty() && got.new.is_empty()) {
+            let mut its = json!({ "file": f.file, "took": changes(&got.took), "both": changes(&got.both), "wrote": new });
+            if !got.fits.is_empty() {
+                its["fits"] = changes(&got.fits);
+            }
+            data.push(its);
         }
     }
     for (f, new) in &pulled.made {
@@ -529,7 +534,7 @@ fn made_says(look: &Look, file: &str, new: &[Change]) -> String {
 /// What a pull did to a file, and what is left to its reader. Nothing if it had all of it.
 fn says(look: &Look, branch: &str, file: &str, pulled: &Pulled) -> Option<String> {
     let got: Vec<Change> = pulled.took.iter().chain(&pulled.new).cloned().collect();
-    if got.is_empty() && pulled.both.is_empty() {
+    if got.is_empty() && pulled.both.is_empty() && pulled.fits.is_empty() {
         return None;
     }
     let mut lines = vec![];
@@ -539,7 +544,7 @@ fn says(look: &Look, branch: &str, file: &str, pulled: &Pulled) -> Option<String
     }
     // Below what the file got, if that is anything.
     let (within, of) = if got.is_empty() { ("", format!("{file}: ")) } else { ("  ", String::new()) };
-    for c in &pulled.both {
+    for c in pulled.fits.iter().chain(&pulled.both) {
         let said = c.said(look).map(|said| format!(": {said}")).unwrap_or_default();
         lines.push(format!("{within}{} {of}{}{said}", look.yellow("!"), c.both(branch)));
     }
@@ -552,6 +557,10 @@ fn says(look: &Look, branch: &str, file: &str, pulled: &Pulled) -> Option<String
                 first.shown_by()
             )),
         );
+    }
+    if !pulled.fits.is_empty() {
+        let these = if pulled.both.is_empty() { "both changes" } else { "both changes where they are at different spots" };
+        lines.push(look.dim(&format!("{within}  shadow save {file}{} keeps {these}", look.on(branch))));
     }
     Some(lines.join("\n"))
 }

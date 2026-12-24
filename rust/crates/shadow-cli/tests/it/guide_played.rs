@@ -3,10 +3,11 @@
 //! what the commands print. Names of versions, hashes and times may differ.
 
 use crate::agents;
+use crate::ports::free_ports;
 use regex::Regex;
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -65,10 +66,6 @@ fn parts(guide: &str) -> Vec<Part<'_>> {
         }
     }
     all
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
 /// `shadow serve`, `shadow dev` or a Hub, with the file that it writes to.
@@ -135,7 +132,7 @@ impl Reader {
             ("NO_COLOR", "1".to_string()),
         ];
         let env = env.map(|(k, v)| (k.to_string(), v)).to_vec();
-        Reader { home: home.to_path_buf(), at, env, port: free_port(), hub_port: free_port(), server: None, hub: None, names: HashMap::new() }
+        Reader { home: home.to_path_buf(), at, env, port: free_ports(1), hub_port: free_ports(1), server: None, hub: None, names: HashMap::new() }
     }
 
     /// A line of the guide with the ports, the versions and the requests that are here.
@@ -155,7 +152,7 @@ impl Reader {
     }
 
     fn start(&self, line: &str) -> Server {
-        let log = self.home.join(format!("{}.log", free_port()));
+        let log = self.home.join(format!("{}.log", free_ports(1)));
         let out = std::fs::File::create(&log).unwrap();
         let child = self.command(&format!("exec {line}")).stdout(out.try_clone().unwrap()).stderr(out).spawn().unwrap();
         Server { child, log }

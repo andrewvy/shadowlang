@@ -7,7 +7,11 @@ export SHADOW_HOME="${SHADOW_HOME:-$(mktemp -d)/.shadow}"
 S="${SHADOW:-./bin/shadow}"
 PORT="${PORT:-8787}"
 step() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
-up() { for _ in $(seq 1 50); do curl -s -o /dev/null "localhost:$1/" && return; sleep 0.1; done; }
+up() {
+  for _ in $(seq 1 50); do curl -s -o /dev/null "localhost:$1/" && return; sleep 0.1; done
+  echo "Nothing answers on port $1. To try others: PORT=9000 bash examples/demo.sh"
+  exit 1
+}
 
 step "1. Create a workspace and save the example app"
 $S init

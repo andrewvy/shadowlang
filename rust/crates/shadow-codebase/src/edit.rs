@@ -5,7 +5,7 @@ use crate::batch::{Around, Batch, Reverted};
 use crate::behind::Behind;
 use crate::changes::{Held, Undo};
 use crate::env::{Ctx, Env, EnvBase, Lookups, NsNames, Pend, PendTable, Pending, PendingTables, chosen_impls, key_for, table_value_type};
-use crate::names::{Came, Naming, Refs, TableNames, Uses, by_name, exports, hash_in, renamed};
+use crate::names::{Came, Naming, Refs, Stays, TableNames, Uses, by_name, exports, hash_in, renamed};
 use crate::offer::NewNames;
 use crate::rules::tables_by_name;
 use crate::sorts::{Declared, declared};
@@ -346,6 +346,8 @@ pub struct Edited {
     pub(crate) stranded: Vec<Stranded>,
     /// Definitions that it leaves where they were: on an older version of something.
     pub(crate) behind: Vec<Behind>,
+    /// Of the to-dos that are fine themselves: what has to follow first.
+    pub(crate) waits: HashMap<String, Vec<String>>,
     /// Of one that only takes changes back: which.
     pub(crate) undo: Option<Undo>,
     /// Changes that it comes after, whatever it writes.
@@ -706,6 +708,8 @@ pub(crate) struct Arrived<'a> {
     pub renamed: IndexMap<String, String>,
     /// The definitions they wrote, with what those call the hashes they refer to.
     pub came: Came,
+    /// What some definitions don't follow (see `changes/parts.rs`).
+    pub stays: Stays,
 }
 
 /// What a definition refers to by name now, for the ones an edit wrote or derived again.
@@ -1107,8 +1111,8 @@ impl Codebase {
     /// pointed at what the name holds now, checked and hashed exactly as an edit propagates to
     /// its dependents; one that no longer checks keeps its old hash, as a to-do. Writes are
     /// held back until the next `flush`.
-    pub(crate) async fn derive_callers(&mut self, ns: &NsMap, arrived: Arrived<'_>) -> CbResult<Edited> {
-        self.compute_edit_whole(ns, &EditRequest::default(), Some(&arrived)).await
+    pub(crate) async fn derive_callers(&mut self, ns: &NsMap, arrived: &Arrived<'_>) -> CbResult<Edited> {
+        self.compute_edit_whole(ns, &EditRequest::default(), Some(arrived)).await
     }
 
     async fn compute_edit_inner(&mut self, base: &NsMap, req: &EditRequest, arrived: Option<&Arrived<'_>>, but: Option<&HashSet<String>>) -> CbResult<Edited> {
@@ -1256,6 +1260,7 @@ impl Codebase {
             Some(a) => Refs::new(Naming::new(self, a.before), a.renamed.clone(), a.came.clone()),
             None => Refs::new(Naming::new(self, base), renamed(&renames), Came::default()),
         };
+        refs.stays = arrived.map(|a| a.stays.clone()).unwrap_or_default();
         if let Some(but) = but {
             refs = refs.catch_up(but.clone(), &req.deletes);
         }
@@ -1266,6 +1271,7 @@ impl Codebase {
         let mut now = Now::new();
         let mut unchanged: Vec<String> = vec![];
         let mut todos: Vec<Todo> = vec![];
+        let mut waits: HashMap<String, Vec<String>> = HashMap::new();
         let mut holes: Vec<Hole> = vec![];
         let mut warnings: Vec<Value> = vec![];
         let mut findings: Vec<(String, Finding)> = vec![];
@@ -1788,6 +1794,7 @@ impl Codebase {
                 if goes_on.contains(&r.name) || refs.catches_up(&r.name) && self.on_older(&ns, &refs, &r.name, &|_| false) {
                     stays.insert(r.name.clone(), r.error.clone());
                 } else {
+                    waits.extend((!r.waits.is_empty()).then(|| (r.name.clone(), r.waits.clone())));
                     todos.push(Todo { name: r.name.clone(), hash: r.hash.clone(), error: r.error.clone() });
                 }
             }
@@ -2053,7 +2060,7 @@ impl Codebase {
             stranded = self.stranded(&ns, &refs, &calls)?;
         }
         let left = todos.iter().map(|t| t.name.as_str()).chain(stranded.iter().map(|s| s.name.as_str())).chain(behind.iter().map(|b| b.name.as_str()));
-        let left = left.collect();
+        let left = left.chain(refs.stays.keys().map(String::as_str)).collect();
         let written = self.settle(&ns, &refs, &now, &left).await?;
         ns.set_written(written);
         self.tidy_friends(&mut ns);
@@ -2064,7 +2071,7 @@ impl Codebase {
         let lists = self.friend_ops(&opaque, &self.opaque_types(&ns), &req.renames);
         unchanged.retain(|n| !lists.iter().any(|o| o.names().contains(&n.as_str())));
         ops.extend(lists);
-        Ok(Edited { ns, ops, unchanged, todos, holes, warnings, impls, stranded, behind, undo: None, on: vec![] })
+        Ok(Edited { ns, ops, unchanged, todos, holes, warnings, impls, stranded, behind, waits, undo: None, on: vec![] })
     }
 
     /// Whoever saves a file writes everything in it, also what they left as it was. A definition
@@ -2140,7 +2147,7 @@ impl Codebase {
 
     /// What the code `t` of `n`, stored as `h`, is by now: with the types that its names hold,
     /// and with what it refers to by name, also a name that the edit adds (`comes`).
-    fn derived(&self, ns: &NsMap, refs: &Refs, n: &str, h: &str, t: &TermDef, comes: &dyn Fn(&str) -> bool) -> TermDef {
+    pub(crate) fn derived(&self, ns: &NsMap, refs: &Refs, n: &str, h: &str, t: &TermDef, comes: &dyn Fn(&str) -> bool) -> TermDef {
         let mut types = IndexSet::new();
         walk_term_types(t, &mut |x| {
             if let Type::Named { h, .. } = x {

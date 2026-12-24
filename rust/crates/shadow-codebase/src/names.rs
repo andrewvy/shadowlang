@@ -392,13 +392,18 @@ pub(crate) struct Refs<'a> {
     but: Option<HashSet<String>>,
     /// Names that the edit takes away.
     leaving: HashSet<String>,
+    /// What some definitions don't follow (see `changes/parts.rs`).
+    pub(crate) stays: Stays,
 }
+
+/// By definition, the names that it stays on the older version of.
+pub(crate) type Stays = HashMap<String, HashSet<String>>;
 
 impl<'a> Refs<'a> {
     /// `now`: the names that were renamed since `before`, each with its name now.
     pub(crate) fn new(before: Naming<'a>, now: IndexMap<String, String>, came: Came) -> Refs<'a> {
         let was = now.iter().map(|(was, now)| (now.clone(), was.clone())).collect();
-        Refs { before, now, was, came, but: None, leaving: HashSet::new() }
+        Refs { before, now, was, came, but: None, leaving: HashSet::new(), stays: Stays::new() }
     }
 
     /// The namespace before the edit.
@@ -442,6 +447,10 @@ impl<'a> Refs<'a> {
     /// The name `of` follows where it refers to `h` for the `i`-th time. None where it follows
     /// nothing: it stays on an older version, or no name held the hash.
     pub(crate) fn follows(&self, of: &str, h: &str, i: usize) -> Option<&str> {
+        self.may_follow(of, h, i).filter(|n| self.stays.get(of).is_none_or(|stays| !stays.contains(*n)))
+    }
+
+    fn may_follow(&self, of: &str, h: &str, i: usize) -> Option<&str> {
         if self.came(of) {
             let names = self.came.says(of, h);
             return names.get(i).or(names.first()).map(String::as_str);

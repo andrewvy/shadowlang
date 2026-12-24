@@ -28,10 +28,11 @@
 //!
 //! Callers are not part of a change. Wherever changes are applied, all their moves come first.
 //! Then the definitions written with a name they moved, and their own new definitions where a
-//! name these use holds another hash there, are re-derived against the result, once, exactly as
-//! one edit with all those moves propagates to its dependents. What no longer checks keeps the
-//! version it had there, or the one its change wrote, as a to-do. So the work goes by the code
-//! the changes reach, not by how many they are. A rename moves whatever its name holds there,
+//! name these use holds another hash there, are re-derived against the result, exactly as one edit
+//! with all those moves propagates to its dependents. So the work goes by the code the changes
+//! reach, not by how many they are. What no longer checks is a to-do. It follows those of the
+//! changes that it can, each of them whole (see [`parts`]), and for the rest it keeps the version
+//! it had there, or the one its change wrote. A rename moves whatever its name holds there,
 //! and code from someone who did not know of it calls the new name. So two changes commute when
 //! their moves touch different names (a rename touches both of its names): in either order they
 //! give the same names, and the derived callers come from those names.
@@ -64,6 +65,7 @@
 //! that change. If it was made on it, it is one.
 
 mod both;
+mod parts;
 mod settle;
 mod undo;
 
@@ -78,6 +80,7 @@ use crate::offer::{DocsOffer, NewNames};
 use crate::{BranchPtr, Called, CbResult, Codebase, EditResult, Edited, Naming, NsMap, Written, err, err_with, is_store_err, key_of, newer, obj, store_err};
 use futures::future::join_all;
 use indexmap::{IndexMap, IndexSet};
+use parts::Since;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shadow_core::ast::plain_name;
@@ -1424,7 +1427,7 @@ impl Codebase {
         let came = self.came(&step.ns, &step.wrote, &now).await?;
         let gone = renames.all.iter().map(|l| l.name).filter(|n| before.contains_key(*n));
         let renamed = gone.map(|n| (n.to_string(), renames.now(n, &known, &step.ns).to_string())).filter(|(was, now)| was != now).collect();
-        self.follow(before, step, (renamed, came), g, moved).await
+        self.follow(before, step, (renamed, came), g, moved, Some(there)).await
     }
 
     /// Put the names of the libraries in order that a step moved ([`Codebase::remount`]).
@@ -1436,7 +1439,8 @@ impl Codebase {
 
     /// Have the callers follow what changes moved: `step` is where their moves took `before`,
     /// where they `renamed` some, with code that calls things as `came` says. `moved` is what the
-    /// changes that count say of the names they moved.
+    /// changes that count say of the names they moved. Of several changes, code may follow only some
+    /// (see [`parts`]): `there` are the ones that `before` has.
     async fn follow(
         &mut self,
         before: NsMap,
@@ -1444,8 +1448,9 @@ impl Codebase {
         (renamed, came): (IndexMap<String, String>, Came),
         g: &Graph,
         moved: &Moved,
+        there: Option<&HashSet<String>>,
     ) -> CbResult<(NsMap, Vec<Todo>)> {
-        let Step { mut ns, applied, remounted, .. } = step;
+        let Step { mut ns, applied, remounted, wrote } = step;
         let mut lists = g.lists(&moved.by);
         for m in &applied {
             if let Move::Open { ty, .. } | Move::Close { ty, .. } = m {
@@ -1458,7 +1463,12 @@ impl Codebase {
         if quiet && !came.calls.keys().filter_map(|n| ns.get(n)).any(|h| self.points_at_others(h)) {
             return Ok((ns, vec![]));
         }
-        let Edited { ns, mut todos, stranded, .. } = self.derive_callers(&ns, Arrived { before: &before, renamed, came }).await?;
+        let mut arrived = Arrived { before: &before, renamed, came, stays: Default::default() };
+        let r = match there {
+            Some(there) => self.derive_in_parts(&ns, &mut arrived, &Since { g, there, wrote: &wrote }).await?,
+            None => self.derive_callers(&ns, &arrived).await?,
+        };
+        let Edited { ns, mut todos, stranded, .. } = r;
         self.check_left(&ns, g, &moved.held, &stranded).await?;
         for s in stranded {
             if todos.iter().all(|t| t.name != s.name) {

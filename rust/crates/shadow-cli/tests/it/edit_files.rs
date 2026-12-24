@@ -222,6 +222,26 @@ fn a_save_keeps_what_others_changed_and_a_pull_brings_it() {
 }
 
 #[test]
+fn two_changes_to_one_function_are_saved_together() {
+    let cost = "fn cost(n: Int): Int {\n  let each = 3;\n  let post = 4;\n  n * each + post\n}\n";
+    let dir = workspace(&[("app.shd", cost)]);
+    let w = dir.path();
+    ok(w, &["save", "app.shd"]);
+    ada(w, &cost.replace("each = 3", "each = 30"), "Dearer");
+    let mine = cost.replace("post = 4", "post = 40");
+    std::fs::write(w.join("app.shd"), &mine).unwrap();
+    let says = "! app.shd: `cost` was changed here and on main: \"Dearer\" by ada, just now\n  shadow save app.shd keeps both changes\n";
+    assert_eq!(ok(w, &["pull", "app.shd"]), says);
+    assert_eq!(std::fs::read_to_string(w.join("app.shd")).unwrap(), mine);
+    let out = ok(w, &["save", "app.shd"]);
+    let says = "  ~ cost\n  ! cost was changed on main too, which has both changes now: \"Dearer\" by ada, just now\n    shadow pull app.shd brings this into the file\n";
+    assert!(out.ends_with(says), "{out}");
+    assert!(ok(w, &["pull"]).starts_with("✓ app.shd has what changed on main\n  ~ cost"));
+    assert_eq!(std::fs::read_to_string(w.join("app.shd")).unwrap(), mine.replace("each = 3", "each = 30"));
+    assert_eq!(ok(w, &["save"]), "main has all of app.shd already\n");
+}
+
+#[test]
 fn a_file_with_nothing_to_save_is_said_in_a_word() {
     let dir = workspace(&[("a.shd", "fn one(): Int { 1 }\n"), ("b.shd", "fn two(): Int { 2 }\n"), ("c.shd", "fn three(): Int { 3 }\n")]);
     let w = dir.path();

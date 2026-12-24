@@ -204,7 +204,7 @@ impl Codebase {
     }
 
     /// What `h` is an impl for (`trait|head`), if it is one that code goes by without naming it.
-    fn impl_for(&self, h: &str) -> Option<String> {
+    pub(crate) fn impl_for(&self, h: &str) -> Option<String> {
         impl_key(&*self.term(h)?)
     }
 
@@ -251,7 +251,7 @@ impl Codebase {
     /// Does this code use the built-in impl of one of `keys`, for the type or inside one that
     /// holds it? Code that compares values or writes them as JSON may only seem to: it doesn't say
     /// of what types it does so by their structure (`left_out`), and another check of it does.
-    fn on_built_in(&self, h: &str, d: &TermDef, keys: &HashSet<&String>) -> bool {
+    pub(crate) fn on_built_in(&self, h: &str, d: &TermDef, keys: &HashSet<&String>) -> bool {
         self.may_go_by(h, d, keys) || self.says_built_in(d, keys)
     }
 

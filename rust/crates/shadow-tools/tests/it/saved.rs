@@ -64,7 +64,7 @@ impl World {
         Folder { who: format!("human:{who}"), notes: Notes::new(&at.join(".shadow"), ""), at }
     }
 
-    async fn try_save(&mut self, from: &Folder, path: &str, text: &str, more: Options<'_>) -> Tried<Outcome> {
+    pub async fn try_save(&mut self, from: &Folder, path: &str, text: &str, more: Options<'_>) -> Tried<Outcome> {
         let assets = [("logo.svg".to_string(), text.split("<!--").nth(1).unwrap_or_default().as_bytes().to_vec())];
         let assets = if text.contains("asset ") { &assets[..] } else { &[] };
         let file = File { path, label: path, text, assets, guide: path.strip_suffix(".md") };
@@ -77,7 +77,7 @@ impl World {
         self.try_save(from, path, text, to("main")).await.unwrap()
     }
 
-    async fn refused(&mut self, from: &Folder, path: &str, text: &str) -> Box<ShadowError> {
+    pub async fn refused(&mut self, from: &Folder, path: &str, text: &str) -> Box<ShadowError> {
         self.try_save(from, path, text, to("main")).await.err().unwrap_or_else(|| panic!("{path} was saved"))
     }
 
@@ -86,7 +86,7 @@ impl World {
         pull(&mut self.envs, &from.notes, files, &Pulling { branch: "main", from: None, me: &from.who, bring }).await.unwrap()
     }
 
-    async fn pull(&mut self, from: &Folder, path: &str, text: &str) -> (String, Vec<Change>, Vec<Change>) {
+    pub async fn pull(&mut self, from: &Folder, path: &str, text: &str) -> (String, Vec<Change>, Vec<Change>) {
         let files = [File { path, label: path, text, assets: &[], guide: path.strip_suffix(".md") }];
         let first = self.pulled(from, &files, Bring::Changes).await.files.remove(0);
         // Once more, to note it: what a pull says is the same until its file is written.

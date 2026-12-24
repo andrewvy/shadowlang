@@ -276,9 +276,10 @@ impl Twice {
     async fn waits(&mut self, branch: &str, todos: &[Todo]) {
         let n = ns_of(&mut self.whole, branch).await;
         for t in todos {
-            let told: Vec<&str> = t.error.split('`').collect();
-            assert!(!t.error.starts_with("mismatched types") || told.get(1) != told.get(3), "{}: {}", t.name, t.error);
-            let Some(names) = t.error.strip_prefix("it uses ").and_then(|e| e.strip_suffix(" to follow first")) else { continue };
+            let why = t.error.split("; it ").next().unwrap();
+            let told: Vec<&str> = why.split('`').collect();
+            assert!(!why.starts_with("mismatched types") || told.get(1) != told.get(3), "{}: {}", t.name, t.error);
+            let Some(names) = why.strip_prefix("it uses ").and_then(|e| e.strip_suffix(" to follow first")) else { continue };
             let names: Vec<&str> = names.split('`').skip(1).step_by(2).collect();
             assert!(!names.is_empty() && names.iter().all(|w| *w != t.name && behind(&n).contains(*w)), "{}: {}\n{:#?}", t.name, t.error, n.written());
         }
@@ -288,7 +289,10 @@ impl Twice {
 /// Did both do and say the same? Only who read the text of some code knows its lines.
 #[track_caller]
 fn same(a: &CbResult<EditResult>, b: &CbResult<EditResult>, what: &str) {
-    let todo = |t: &Todo| format!("{}: {}", t.name, t.error.split(" (line ").next().unwrap());
+    let todo = |t: &Todo| {
+        let (what, rest) = t.error.split_once(" (line ").unwrap_or((&t.error, ")"));
+        format!("{}: {what}{}", t.name, rest.split_once(')').unwrap().1)
+    };
     let told = |r: &CbResult<EditResult>| match r {
         Ok(r) => (r.result.clone(), r.ops.iter().map(PatchOp::line).collect(), r.todos.iter().map(todo).collect::<Vec<_>>()),
         Err(e) => (e.to_json().to_string(), vec![], vec![]),
