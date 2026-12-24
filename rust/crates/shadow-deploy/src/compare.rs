@@ -36,7 +36,7 @@ pub const MAX_OUTLINE: usize = 2_000;
 /// Kept lines shown around a change; a longer stretch of kept lines folds away.
 const CONTEXT: usize = 3;
 /// A folded stretch says how long it is; one longer than this leaves its lines out.
-const MAX_FOLD: usize = 300;
+pub(crate) const MAX_FOLD: usize = 300;
 /// Lines of one definition shown at most.
 const MAX_SHOWN: usize = 1_500;
 /// Tests named for one definition at most.
@@ -949,7 +949,7 @@ fn near(lines: &[Line]) -> Vec<bool> {
 }
 
 /// Runs of lines, shown or folded: `(folded, start, end)`. A run too short to be worth folding shows.
-fn runs(lines: &[Line]) -> Vec<(bool, usize, usize)> {
+pub(crate) fn runs(lines: &[Line]) -> Vec<(bool, usize, usize)> {
     let near = near(lines);
     let mut out: Vec<(bool, usize, usize)> = vec![];
     let mut i = 0;
@@ -974,7 +974,9 @@ fn rows(lines: &[Line], width: Option<usize>) -> usize {
     folds + shown.iter().take(MAX_SHOWN).map(high).sum::<usize>() + usize::from(shown.len() > MAX_SHOWN)
 }
 
-fn stretches(lines: &[Line], old: Vec<Vec<Piece>>, new: Vec<Vec<Piece>>) -> Vec<Stretch> {
+/// Lines as shown, with the marked pieces of those that each version has: numbered, and folded
+/// where nothing changed.
+pub(crate) fn stretches(lines: &[Line], old: Vec<Vec<Piece>>, new: Vec<Vec<Piece>>) -> Vec<Stretch> {
     let (mut a, mut b) = (0, 0);
     let mut all = Vec::with_capacity(lines.len());
     for l in lines {
@@ -997,7 +999,7 @@ fn stretches(lines: &[Line], old: Vec<Vec<Piece>>, new: Vec<Vec<Piece>>) -> Vec<
 }
 
 /// A line's marked pieces cut again at the edges of what changed on it, so both show.
-fn bits(pieces: &[Piece], l: &Line) -> Vec<Bit> {
+pub(crate) fn bits(pieces: &[Piece], l: &Line) -> Vec<Bit> {
     if pieces.iter().map(|p| p.t.len()).sum::<usize>() != l.text.len() {
         return vec![Bit { t: l.text.clone(), c: None, x: false }];
     }

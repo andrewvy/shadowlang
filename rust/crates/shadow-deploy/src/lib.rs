@@ -5,6 +5,7 @@ pub mod brings;
 pub mod comments;
 pub mod compare;
 mod confirm;
+pub mod conflicts;
 pub mod data;
 pub mod diff;
 pub mod env;

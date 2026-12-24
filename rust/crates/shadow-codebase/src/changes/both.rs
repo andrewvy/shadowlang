@@ -539,7 +539,7 @@ impl Codebase {
                 }
                 Err(e) => {
                     let wrong = sheet.wrong(&e);
-                    not.extend(wrong.iter().map(|(i, x)| Wrong::of(&sheet.texts[*i].0, x, |l| sheet.line_in(*i, l))));
+                    not.extend(wrong.iter().map(|(i, x)| Wrong::of(sheet.at(*i), x, |l| sheet.line_in(*i, l))));
                     wrong.into_iter().map(|(i, _)| of[i]).collect()
                 }
             };

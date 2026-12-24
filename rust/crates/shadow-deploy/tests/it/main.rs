@@ -10,6 +10,7 @@ mod branches;
 mod brings;
 mod compare;
 mod confirm;
+mod conflicts;
 mod data;
 mod draft;
 mod entries;

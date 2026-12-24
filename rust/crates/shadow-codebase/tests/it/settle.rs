@@ -32,7 +32,7 @@ fn shown(c: &Conflict) -> String {
 fn sides(c: &Conflict) -> Vec<&str> {
     c.sides
         .iter()
-        .map(|s| match (s.here, s.gone) {
+        .map(|s| match (s.target, s.gone) {
             (true, false) => "main",
             (true, true) => "main, gone",
             (false, false) => "feature",
@@ -137,15 +137,16 @@ async fn what_somebody_writes_has_to_check() {
     let asks = asked(&mut cb).await;
     assert_eq!(asks.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["day", "limit"]);
     let [day, limit] = &asks[..] else { panic!() };
-    for (is, says, line) in [
-        ("  \"ten\"", "`limit`, line 2: ", Some(2)),
-        ("  1 +", "`limit`, line 3: ", Some(3)),
-        ("  other", "`limit`, line 2: ", Some(2)),
-        ("  1\n}\nfn more(): Int {\n  2", "`limit`: this has to define `limit` and nothing else", None),
+    for (is, says, line, quote) in [
+        ("  \"ten\"", "`limit`, line 2: ", Some(2), Some("\"ten\"")),
+        ("  1 +", "`limit`, line 3: ", Some(3), Some("}")),
+        ("  other", "`limit`, line 2: ", Some(2), Some("other")),
+        ("  1\n}\nfn more(): Int {\n  2", "`limit`: this has to define `limit` and nothing else", None, None),
     ] {
         let e = refused(&mut cb, &[answer(day, vec![Say::Side(0)]), answer(limit, vec![text(is)])]).await;
         assert!(e.code == "check" && e.text.starts_with(says), "{e}");
-        assert_eq!(e.detail["wrong"][0]["line"].as_u64(), line, "{e:?}");
+        let wrong = &e.detail["wrong"][0];
+        assert_eq!((wrong["line"].as_u64(), wrong["quote"].as_str()), (line, quote), "{e:?}");
     }
     let e = refused(&mut cb, &[answer(day, vec![text("  1")]), answer(limit, vec![text("  \"\"")])]).await;
     assert!(e.text.ends_with("(and 1 more)"), "{e}");
@@ -290,7 +291,7 @@ async fn what_goes_together_but_does_not_check_is_asked_whole() {
     let together = asks[0].together.as_ref().unwrap();
     assert_eq!(together.text, "fn f(a: Int): Int {\n  let x = a + 1;\n  x * 2 + y\n}");
     let wrong = together.wrong.as_ref().unwrap();
-    assert!(wrong.line == Some(3) && wrong.message.contains('y'), "{wrong:?}");
+    assert!(wrong.line == Some(3) && wrong.message.contains('y') && wrong.quote.as_deref() == Some("x * 2 + y"), "{wrong:?}");
     let e = refused(&mut cb, &[answer(&asks[0], vec![Say::Together])]).await;
     assert!(e.message().starts_with("`f`, line 3: "), "{e}");
     settled(&mut cb, vec![vec![text("fn f(a: Int): Int {\n  let x = a + 1;\n  x * 2 + a + 2\n}")]]).await;

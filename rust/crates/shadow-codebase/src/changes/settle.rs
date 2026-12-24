@@ -57,7 +57,7 @@ pub struct Conflict {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Side {
     /// Is it as the branch has it that the changes go to?
-    pub here: bool,
+    pub target: bool,
     /// Did it take the definition away?
     pub gone: bool,
     /// The changes that made it so, which no other side knows of. The last one is first.
@@ -78,17 +78,24 @@ pub struct Together {
 pub struct Wrong {
     pub name: String,
     pub message: String,
-    /// The line of the text that this is about, from 1 on.
+    /// The line of the text that this is about, from 1 on, and what it says.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
 }
 
 impl Wrong {
-    /// An error in the definition of this name. `line` says which line of that a line is.
-    pub(super) fn of(name: &str, error: &Value, line: impl Fn(u32) -> u32) -> Wrong {
+    /// An error in the text of this definition. `line` says which line of that a line is.
+    pub(super) fn of((name, code): (&str, &str), error: &Value, line: impl Fn(u32) -> u32) -> Wrong {
         let mut e = ShadowError::from_json(error);
         let line = e.pos.take().map(|p| line(p.line));
-        Wrong { name: name.into(), message: e.in_a_line(None), line }
+        Wrong::at((name, code), e.in_a_line(None), line)
+    }
+
+    fn at((name, code): (&str, &str), message: String, line: Option<u32>) -> Wrong {
+        let says = line.and_then(|l| code.lines().nth((l as usize).checked_sub(1)?)).map(str::trim);
+        Wrong { name: name.into(), message, line, quote: says.filter(|l| !l.is_empty()).map(str::to_string) }
     }
 }
 
@@ -122,7 +129,13 @@ struct Open<'k, 'a> {
 enum Is {
     /// Nobody has to decide on this one, only on others that it is tied to.
     Text(String),
-    Asked(Conflict),
+    Asked(Box<Conflict>),
+}
+
+impl Is {
+    fn asked(&self) -> Option<&Conflict> {
+        if let Is::Asked(c) = self { Some(c) } else { None }
+    }
 }
 
 /// Lines with the end of the last one, if there are any.
@@ -151,7 +164,7 @@ impl Conflict {
             Part::Same(text) => json!(text),
             Part::Either { was, ways } => json!([was, ways]),
         };
-        let (parts, sides): (Vec<Value>, Vec<_>) = (self.parts.iter().map(part).collect(), self.sides.iter().map(|s| (s.here, s.gone)).collect());
+        let (parts, sides): (Vec<Value>, Vec<_>) = (self.parts.iter().map(part).collect(), self.sides.iter().map(|s| (s.target, s.gone)).collect());
         self.seen = hash_of(&json!([self.name, self.was, parts, sides, self.together.as_ref().map(|t| &t.text)]));
         self
     }
@@ -215,7 +228,7 @@ fn refused(wrong: &[Wrong]) -> Box<ShadowError> {
 
 /// What each knot of conflicts is to be, as somebody says.
 fn decided<'k, 'a>(open: &[Open<'k, 'a>], answers: &[Answer]) -> CbResult<(Vec<Fits<'k, 'a>>, Vec<LibChange>)> {
-    let asked = || open.iter().filter_map(|o| if let Is::Asked(c) = &o.is { Some(c) } else { None }).filter(|c| c.open() > 0);
+    let asked = || open.iter().filter_map(|o| o.is.asked()).filter(|c| c.open() > 0);
     let known: HashMap<&str, &Conflict> = asked().map(|c| (c.name.as_str(), c)).collect();
     let other: Vec<&str> = answers.iter().filter(|a| known.get(a.name.as_str()).is_none_or(|c| c.seen != a.seen)).map(|a| a.name.as_str()).collect();
     if !other.is_empty() {
@@ -244,7 +257,7 @@ fn decided<'k, 'a>(open: &[Open<'k, 'a>], answers: &[Answer]) -> CbResult<(Vec<F
                 }
             }
         }
-        if tied.iter().all(|o| if let Is::Asked(c) = &o.is { c.open() > 0 } else { true }) {
+        if tied.iter().all(|o| o.is.asked().is_none_or(|c| c.open() > 0)) {
             fits.push(Fits { knot: tied[0].knot, code, alike: false });
         }
     }
@@ -274,7 +287,7 @@ impl Codebase {
         let Some(j) = self.join(on, incoming, "").await? else { return Ok(vec![]) };
         let (ns, knots) = self.left_open(on, &j).await?;
         let open = self.read_open(on, &j, &ns, &knots).await?;
-        Ok(open.into_iter().filter_map(|o| if let Is::Asked(c) = o.is { Some(c) } else { None }).collect())
+        Ok(open.into_iter().filter_map(|o| if let Is::Asked(c) = o.is { Some(*c) } else { None }).collect())
     }
 
     /// Settle what [`Codebase::conflicts`] says is open between a branch, `from`, with these heads
@@ -388,7 +401,7 @@ impl Codebase {
         // the reason.
         let there = self.unsent.len();
         let of =
-            |(k, s, code, _): &(&'k Knot<'a>, &'k Spot<'a>, Option<String>, Conflict)| Some(Fits { knot: *k, code: vec![(*s, code.clone()?)], alike: false });
+            |(k, s, code, _): &(&'k Knot<'a>, &'k Spot<'a>, Option<String>, Conflict)| Some(Fits { knot: k, code: vec![(*s, code.clone()?)], alike: false });
         let fits: Vec<Fits> = read.iter().filter_map(of).collect();
         let (_, wrong) = self.save_fitting(ns, fits).await?;
         self.unsent.truncate(there);
@@ -405,7 +418,7 @@ impl Codebase {
                     _ => {
                         let together = code.clone().map(|text| Together { text, wrong: wrong.get(&spot.name).cloned() });
                         let parts = if unknown { vec![] } else { c.parts.clone() };
-                        Is::Asked(Conflict { together, parts, ..c.clone() }.with_seen())
+                        Is::Asked(Box::new(Conflict { together, parts, ..c.clone() }.with_seen()))
                     }
                 };
                 out.push(Open { knot, spot, is });
@@ -458,7 +471,7 @@ impl Codebase {
                 changes = by[i].iter().rev().map(|c| c.id.clone()).collect();
             }
             let hash = if let Version::Left(l) = sides[i].0 { Some(l.hash.clone()) } else { None };
-            Side { here: here(sides[i].0), gone: matches!(sides[i].0, Version::Gone(_)), changes, hash }
+            Side { target: here(sides[i].0), gone: matches!(sides[i].0, Version::Gone(_)), changes, hash }
         };
         let had = |n: &str| spot.version.left().iter().any(|l| l.name == n);
         let conflict = Conflict {
@@ -475,10 +488,10 @@ impl Codebase {
 
     /// Why this can't be the text of a definition, if that says so already.
     fn misfit(&self, ns: &NsMap, name: &str, code: &str) -> Option<Wrong> {
-        let wrong = |message: String, line: Option<u32>| Some(Wrong { name: name.into(), message, line });
+        let wrong = |message: String, line: Option<u32>| Some(Wrong::at((name, code), message, line));
         let read = match parse_file(code) {
             Ok(read) => read,
-            Err(e) => return Some(Wrong::of(name, &e.to_json(), |l| l)),
+            Err(e) => return Some(Wrong::of((name, code), &e.to_json(), |l| l)),
         };
         if !self.defines(ns, code, std::iter::once(name)).unwrap_or(false) {
             return wrong(format!("this has to define `{name}` and nothing else"), None);
@@ -505,7 +518,7 @@ impl Codebase {
         }
         let edit = EditRequest { deletes: deletes.clone(), libs, ..sheet.edit() };
         self.compute_edit_held(ns, &edit).await.map_err(|e| {
-            let wrong: Vec<Wrong> = sheet.wrong(&e).iter().map(|(i, x)| Wrong::of(&sheet.texts[*i].0, x, |l| sheet.line_in(*i, l))).collect();
+            let wrong: Vec<Wrong> = sheet.wrong(&e).iter().map(|(i, x)| Wrong::of(sheet.at(*i), x, |l| sheet.line_in(*i, l))).collect();
             // Who still uses what is to go.
             let users: Vec<&str> = e.detail.get("dependents").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
             let used = |n: &String| {
@@ -514,6 +527,7 @@ impl Codebase {
                     name: n.clone(),
                     message: format!("it can't go, because {} still {} it", called(&by), if by.len() == 1 { "uses" } else { "use" }),
                     line: None,
+                    quote: None,
                 })
             };
             let wrong: Vec<Wrong> = wrong.into_iter().chain(deletes.iter().filter_map(used)).collect();

@@ -414,6 +414,51 @@ async fn a_conflict_says_what_each_side_changed_it_for() {
     assert!(v["mergeable"] == true && v["names"][0]["code"].to_string().contains("plenty"), "{v}");
 }
 
+/// Whoever reads a request in conflict sees where the two sides meet, and whoever may write settles
+/// it there.
+#[tokio::test]
+async fn a_conflict_is_settled_through_the_store() {
+    let mut w = world().await;
+    let writer = w.writer.clone();
+    let ada = add_token(&w.dir, "human:ada", &["write".into()], None).unwrap();
+    let reader = add_token(&w.dir, "human:bob", &["read".into()], None).unwrap();
+    let twelve = EditRequest { source: Some("fn f(): Int { 12 }".into()), author: "agent:a".into(), intent: "Twelve is better".into(), ..Default::default() };
+    w.cb.edit("main", &twelve).await.unwrap();
+    // The page of a request that isn't open yet can say it too.
+    let (s, before) = call(&w, &reader, "GET", "/v1/requests/new/conflicts?source=ten", None).await;
+    assert_eq!((s, &before["request"]["n"]), (200, &json!(0)), "{before}");
+    call(&w, &writer, "POST", "/v1/requests", Some(json!({ "source": "ten", "title": "Make f ten" }))).await;
+    let (s, v) = call(&w, &reader, "GET", "/v1/requests/1/conflicts", None).await;
+    assert_eq!((s, &v["conflicts"], &v["request"]["n"]), (200, &before["conflicts"], &json!(1)), "{v}");
+    let [c] = &v["conflicts"].as_array().unwrap()[..] else { panic!("{v}") };
+    assert_eq!((&c["name"], c["sides"].as_array().unwrap().len(), &c["library"]), (&json!("f"), 2, &Value::Null));
+    assert_eq!((&c["code"][0]["folded"], &c["code"][1]["ways"][1]["text"]), (&json!(false), &json!("  10\n")), "{c}");
+    assert_eq!(v["places"][0]["name"], "f");
+
+    let says = |say: Value| json!({ "answers": [{ "name": "f", "seen": c["seen"], "says": [say] }] });
+    let resolve = async |token: &str, body: Value| call(&w, token, "POST", "/v1/requests/1/resolve", Some(body)).await;
+    assert_eq!(resolve(&reader, says(json!(0))).await.0, 403);
+    for bad in [json!({}), says(json!("mine")), says(json!(-1)), says(json!({ "code": "1" })), json!({ "answers": [{ "name": "f" }] })] {
+        let (s, e) = resolve(&ada, bad).await;
+        assert!(s == 400 && e["error"]["message"].as_str().unwrap().starts_with("resolve needs answers: "), "{e}");
+    }
+    let (s, e) = resolve(&ada, says(json!({ "text": "  \"eleven\"" }))).await;
+    let wrong = &e["error"]["detail"]["wrong"][0];
+    assert_eq!((s, &e["error"]["code"], &wrong["quote"]), (400, &json!("check"), &json!("\"eleven\"")), "{e}");
+    // An agent in Ada's terminal answers as itself.
+    let (s, r) = resolve(&ada, json!({ "as": "agent:helper", "answers": says(json!({ "text": "  11" }))["answers"] })).await;
+    assert_eq!((s, r["resolved"].get("held"), r["request"]["revisions"].as_array().map(Vec::len)), (200, None, Some(2)), "{r}");
+    let last = &r["request"]["revisions"][1];
+    assert_eq!((&last["by"], &last["responsible"]), (&json!("agent:helper"), &json!("human:ada")));
+    let (_, v) = call(&w, &reader, "GET", "/v1/requests/1?outline=50", None).await;
+    let last = v["changes"].as_array().unwrap().last().unwrap();
+    assert_eq!((&last["intent"], &last["author"], &v["mergeable"]), (&json!("Resolve the conflict in f"), &json!("agent:helper"), &json!(true)), "{v}");
+    let (_, v) = call(&w, &reader, "GET", "/v1/requests/1/conflicts", None).await;
+    assert_eq!(v["conflicts"], json!([]));
+    let (s, m) = call(&w, &writer, "POST", "/v1/requests/1/merge", None).await;
+    assert_eq!(s, 200, "{m}");
+}
+
 /// A program in Shadowlang reads 1 MiB of JSON at once, so a request with more than that to say
 /// still has a page: its newest comments are whole, older ones say how they begin.
 #[tokio::test]
