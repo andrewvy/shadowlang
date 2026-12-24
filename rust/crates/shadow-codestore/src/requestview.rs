@@ -4,7 +4,7 @@
 //! | --- | --- |
 //! | `GET /v1/requests[?state=open\|merged\|closed][&approvals=1]` | the requests, without their descriptions, the revisions before the last (`revision` is its number), what that one offers (`heads`) and the changes merged ones brought; `approvals=1` adds, for each open one, where its target's rule stands (`approval`), so a list can show who is waiting on whom |
 //! | `GET /v1/requests/<n>` | the request with the first names' whole sources, and the checks on what merging it now gives (typecheck and the tests, through the test cache) |
-//! | `GET /v1/requests/<n>?outline=<lines>` | the request with every name it writes, in the order a review shows them: the code under its namespaces, each where its first name comes up, then the tests. The first names carry their code, as many as show `lines` lines. Each says which of the review's sections is its own (`section`, from 0), or whose it shares because their edits are the same (`under`). A revision says when and by whom, not which changes it offered (`heads`). `checks` only when every test's result is kept already, and why the ones that fail do. `about` and each comment's `doc` are the texts as blocks (`shadow_docs`), their names linked. Each candidate of `held` says what its change was made for (`intent`) and whether the request brings it (`here`). Once merged, `envs`: each environment and whether it serves the request (`has`). Once merged or closed, `branch`: what became of the branch it offered, `{deleted: {by, at}, ahead, merged}`; none for one that can't be deleted (`shadow_deploy::branches`) |
+//! | `GET /v1/requests/<n>?outline=<lines>` | the request with every name it writes, in the order a review shows them: the code under its namespaces, each where its first name comes up, then the tests. The first names carry their code, as many as show `lines` lines. Each says which of the review's sections is its own (`section`, from 0), or whose it shares because their edits are the same (`under`). A revision says when and by whom, not which changes it offered (`heads`). `checks` only when every test's result is kept already, and why the ones that fail do. `about` and each comment's `doc` are the texts as blocks (`shadow_docs`), their names linked. `held` lists the names that both sides changed and that somebody has to settle, `both` those that have both changes after the merge: each candidate says who made its change, when and what for (`author`, `time`, `intent`), and whether the request brings it (`here`). Once merged, `envs`: each environment and whether it serves the request (`has`). Once merged or closed, `branch`: what became of the branch it offered, `{deleted: {by, at}, ahead, merged}`; none for one that can't be deleted (`shadow_deploy::branches`) |
 //! | `GET /v1/requests/<n>/names?of=<name>,<name>` | `{request, names, comments, places}`: these names with their code, and what was said about them |
 //! | `GET /v1/requests/<n>/comments` | `{request, changes, moreChanges, comments, moreComments, places}`: the conversation alone, as the outline has it |
 //! | `GET /v1/requests/<n>/comments?of=<id>,<id>` | `{request, comments, places}`: these comments whole |
@@ -41,9 +41,10 @@
 
 use crate::service::{Body, ProjectService, TokenRecord, json_res, named};
 use hyper::Response;
+use indexmap::IndexSet;
 use serde::Serialize;
 use serde_json::{Value, json};
-use shadow_codebase::Codebase;
+use shadow_codebase::{Candidate, Change, Codebase, Held};
 use shadow_core::error::ShadowError;
 use shadow_deploy::comments::{self, About, Comment, is_person};
 use shadow_deploy::compare::{Comparison, History, Outline, Spot, Wrote, json_size};
@@ -152,24 +153,26 @@ fn changes_json(v: &requests::View) -> Vec<Value> {
     v.changes.iter().map(|c| change_json(&c.id, &c.author, &c.intent, &c.time, v.changes.len())).collect()
 }
 
-/// The first names both sides changed, and what each change did it for. `here`: the request
-/// brings this one; the target has the others.
-async fn held_json(cb: &Codebase, v: &requests::View) -> Value {
-    let own: HashMap<&str, &str> = v.changes.iter().map(|c| (c.id.as_str(), c.intent.as_str())).collect();
-    let mut held = vec![];
-    for h in v.held.iter().take(requests::MAX_STUCK) {
-        let mut sides = vec![];
-        for c in &h.candidates {
-            let here = own.get(c.change.as_str());
-            let intent = match here {
-                Some(i) => i.to_string(),
-                None => cb.get_change(&c.change).await.map(|c| c.intent).unwrap_or_default(),
-            };
-            sides.push(json!({ "change": c.change, "hash": c.hash, "intent": requests::said(&intent, 2 * v.held.len()), "here": here.is_some() }));
+/// The first of these names that both sides changed, and who did each change for what. `here`: the
+/// request brings this one; the target has the others.
+async fn sides_json(cb: &Codebase, v: &requests::View, names: &[Held]) -> Value {
+    let names = &names[..names.len().min(requests::MAX_STUCK)];
+    let own: HashMap<&str, &Change> = v.changes.iter().map(|c| (c.id.as_str(), c)).collect();
+    let of = names.iter().flat_map(|h| &h.candidates).map(|c| &c.change);
+    let others: IndexSet<String> = of.filter(|id| !own.contains_key(id.as_str())).cloned().collect();
+    // A page goes without what can't be read of these.
+    let others = cb.get_changes(&others.into_iter().collect::<Vec<_>>()).await.unwrap_or_default();
+    let others: HashMap<&str, &Change> = others.iter().map(|c| (c.id.as_str(), c)).collect();
+    let side = |c: &Candidate| {
+        let id = c.change.as_str();
+        let mut side = json!({ "change": id, "hash": c.hash, "intent": "", "here": own.contains_key(id) });
+        if let Some(by) = own.get(id).or_else(|| others.get(id)) {
+            side["intent"] = json!(requests::said(&by.intent, 2 * names.len()));
+            (side["author"], side["time"]) = (json!(by.author), json!(by.time));
         }
-        held.push(json!({ "name": h.name, "candidates": sides }));
-    }
-    json!(held)
+        side
+    };
+    names.iter().map(|h| json!({ "name": h.name, "candidates": h.candidates.iter().map(side).collect::<Vec<_>>() })).collect()
 }
 
 /// Revisions as pages show them: who offered something new, and when. What each brought is a list
@@ -300,7 +303,7 @@ async fn read(envs: &mut Environments, tok: &TokenRecord, p: &str, parts: &[&str
             let (mut v, diff) = Which::of(n, tok, query)?.compared(envs, since).await?;
             requests::complete(&mut envs.cb, trust, &mut v).await?;
             v.checks = requests::kept_checks(envs, &v).await?;
-            let held = held_json(&envs.cb, &v).await;
+            let (held, both) = (sides_json(&envs.cb, &v, &v.held).await, sides_json(&envs.cb, &v, &v.both).await);
             let change = one_of(query, v.changes.iter().map(|c| c.id.as_str()));
             let o = match &diff {
                 Some(d) => d.outline(&mut envs.cb, room.min(MAX_ROOM), count(query, "width")?, change).await?,
@@ -308,9 +311,12 @@ async fn read(envs: &mut Environments, tok: &TokenRecord, p: &str, parts: &[&str
             };
             v.shorten();
             let changes = changes_json(&v);
-            (v.changes, v.held) = (vec![], vec![]);
+            (v.changes, v.held, v.both) = (vec![], vec![], vec![]);
             let mut out = json!(v);
             out["held"] = held;
+            if both != json!([]) {
+                out["both"] = both;
+            }
             out["request"]["revisions"] = plain(&v.request.revisions);
             let mut out = outline_json(&mut envs.cb, diff.as_ref(), change, out, o, changes).await?;
             if let Some(m) = &v.request.merged {

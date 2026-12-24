@@ -216,6 +216,9 @@ pub struct View {
     /// Names left out of `names` past MAX_NAMES.
     pub more_names: usize,
     pub held: Vec<Held>,
+    /// Names that the target changed as well since, and that have both changes after the merge.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub both: Vec<Held>,
     pub todos: Vec<Todo>,
     pub comments: Vec<Comment>,
     /// Comments before the ones that are read.
@@ -277,6 +280,7 @@ impl View {
         self.changes.drain(..self.more_changes);
         self.more_held = self.held.len().saturating_sub(MAX_STUCK);
         self.held.truncate(MAX_STUCK);
+        self.both.truncate(MAX_STUCK);
         self.more_todos = self.todos.len().saturating_sub(MAX_STUCK);
         self.todos.truncate(MAX_STUCK);
         for t in &mut self.todos {
@@ -1301,6 +1305,7 @@ async fn compared_with(
         names: vec![],
         more_names: 0,
         held: vec![],
+        both: vec![],
         todos: vec![],
         comments,
         more_comments,
@@ -1375,7 +1380,7 @@ async fn compared_with(
     v.blocked = blocked(cb, &v.request, &p).await?.or_else(|| v.approval.as_ref().filter(|a| !a.covered).map(|a| waiting_for(&v.request, a)));
     v.mergeable = open && v.blocked.is_none();
     v.result = open.then_some((p.base, p.before, p.ns));
-    (v.changes, v.held, v.todos) = (p.changes, p.held, p.todos);
+    (v.changes, v.held, v.both, v.todos) = (p.changes, p.held, p.both, p.todos);
     lay_out(&mut v, Some(&diff));
     Ok((v, Some(diff)))
 }

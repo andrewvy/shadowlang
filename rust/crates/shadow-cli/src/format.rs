@@ -12,6 +12,7 @@ use shadow_deploy::look::{Look, cut, pad, table, width, widths, wrap};
 use shadow_deploy::requests::title_of;
 pub use shadow_deploy::review::format_review;
 use shadow_lang::lint::{From, GROUPS, LINTS, LintConfig, level_of};
+use shadow_tools::requestview::these;
 use std::collections::{HashMap, HashSet};
 
 /// One of a list of definitions.
@@ -102,6 +103,11 @@ pub async fn format_edit(cb: &mut Codebase, look: &Look, branch: &str, what: &st
         _ => look.done(&format!("{branch} is now {}{meanwhile}", look.bold_version(&r.result))),
     }];
     lines.extend(brought(cb, look, &r.ops, &r.docs, &r.doc_map).await?);
+    if !r.both.is_empty() {
+        let names: Vec<String> = r.both.iter().map(|h| h.name.clone()).collect();
+        let kept = if r.both.iter().all(|h| h.candidates.len() == 2) { "both" } else { "all" };
+        lines.push(format!("  {}", look.done(&format!("kept {kept} changes to {}", these(look, &names, 28)))));
+    }
     for t in &r.todos {
         let why = t.error.strip_prefix(&format!("{}: ", t.name)).unwrap_or(&t.error);
         lines.push(todo(format!("{} still uses the old version: {why}", t.name)));

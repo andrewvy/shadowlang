@@ -2490,7 +2490,11 @@ Once `main` has all of a branch, the list only names it, and `shadow branch rm -
 
 ### Merging
 
-A merge only conflicts when both sides changed the *same definition*. Editing nearby lines never causes one. Docs, guides and what is `pub` come along: if both sides changed the same doc, the branch you merge wins. When both sides changed the same name, the merge shows what the other side did to it, and the branch keeps both versions. Put the two changes together in your file and save that one by its name, `shadow save app.shd`: this settles it, also when you leave the file as it is. Until then `save` and `pull` say which names are open, and nothing that uses one can be promoted. When code from one side doesn't fit what the other side changed or deleted, the merge gives you a to-do, as a change of your own does (section 7): that code keeps running what it was written with until it fits again.
+Two people may change the same definition. Where they changed different spots of it, such as two new routes in one `router`, the merge keeps both changes and says so. Changes to different definitions never get in each other's way, not even when their lines stand next to each other. Docs, guides and what is `pub` come along: if both sides changed the same doc, the branch you merge wins.
+
+Where both changed the same spot, or the two changes don't check together, you decide. The merge shows what the other side did, and the branch keeps both versions. Put the two changes together in your file and save that one by its name, `shadow save app.shd`: this settles it, also when you leave the file as it is. Until then `save` and `pull` say which names are open, and nothing that uses one can be promoted.
+
+When code from one side doesn't fit what the other side changed or deleted, the merge gives you a to-do, as a change of your own does (section 7): that code keeps running what it was written with until it fits again.
 
 A branch is a set of changes, so you can also move one change at a time: `shadow changes` lists a branch's changes, `shadow pick <change> --into main` brings one over with whatever it depends on, and `shadow back-out <change>` takes one back while later work stays. A back-out is a change too: `shadow request open` can offer it, and merging a branch that still has the old change doesn't bring that back. To have it again, pick it.
 

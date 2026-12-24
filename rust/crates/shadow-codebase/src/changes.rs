@@ -53,7 +53,8 @@
 //! namespace holds the one made first (by time, then id), and a later change that touches the
 //! name depends on both and so resolves it. Writing the version that is there again resolves it
 //! too. While it lasts, the name follows that one candidate and what led to it, and nothing the
-//! others did to the name is applied.
+//! others did to the name is applied. Where the two only touch different spots of a definition,
+//! the merge that brings them together writes that later change itself (see [`both`]).
 //!
 //! The names under a library's alias go with its pin (see [`crate::pins`]): once the moves are
 //! in, they are what the pin that is there exports. So a library is held as one, under its alias.
