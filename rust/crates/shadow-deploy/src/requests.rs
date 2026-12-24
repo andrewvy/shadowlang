@@ -1513,14 +1513,14 @@ async fn compared_with(
         }
         Err(e) => return Err(e),
     };
-    let wrote: Vec<Wrote> = p.changes.iter().map(Wrote::change).collect();
+    let wrote: Vec<Wrote> = p.changes.iter().map(|c| Wrote::brought(&p, c)).collect();
     let docs = cb.docs_with([&v.request.source, &v.request.target], offered_docs.as_ref(), &p).await?;
     let whole = Comparison::with_docs(cb, p.before.clone(), p.ns.clone(), &wrote, Some([docs.before, docs.after.clone()])).await?;
     let diff = match earlier {
         Some((heads, docs_then)) => match cb.preview(&v.request.target, &heads).await {
             Ok(was) => {
                 let read: HashSet<&String> = was.changes.iter().map(|c| &c.id).collect();
-                let wrote: Vec<Wrote> = p.changes.iter().filter(|c| !read.contains(&c.id)).map(Wrote::change).collect();
+                let wrote: Vec<Wrote> = p.changes.iter().filter(|c| !read.contains(&c.id)).map(|c| Wrote::brought(&p, c)).collect();
                 let then = cb.docs_with([&v.request.source, &v.request.target], docs_then.as_ref(), &was).await?;
                 Comparison::with_docs(cb, was.ns, p.ns.clone(), &wrote, Some([then.after, docs.after])).await?.part_of(whole)
             }

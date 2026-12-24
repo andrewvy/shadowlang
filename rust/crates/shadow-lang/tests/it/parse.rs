@@ -12,7 +12,7 @@
 //! and a text in markup says where it ends, which the corpus doesn't (`where_both_say_it_ends`).
 
 use serde_json::Value;
-use shadow_lang::lexer::fingerprint;
+use shadow_lang::lexer::{fingerprint, same_but_names};
 use shadow_lang::parse_program;
 use std::collections::HashMap;
 
@@ -283,6 +283,37 @@ fn laid_out_in_any_way(v: &Value) -> Value {
         Value::Array(items) => items.iter().map(laid_out_in_any_way).collect(),
         Value::Object(o) => o.iter().filter(|(k, _)| !LAYOUT.contains(&k.as_str())).map(|(k, v)| (k.clone(), laid_out_in_any_way(v))).collect(),
         _ => v.clone(),
+    }
+}
+
+/// A review tells code that nobody edited by it.
+#[test]
+fn code_says_the_same_by_new_names() {
+    let was = |name: &str| [("shop.cost", "price"), ("State", "Status"), ("shelf", "books")].iter().find(|(n, _)| *n == name).map(|(_, was)| *was);
+    let same = |before: &str, after: &str| same_but_names(before, after, &was);
+    for (before, after) in [
+        ("fn f(): Int { price(1) + x.price }", "fn f(): Int {\n  shop.cost(\n    1,\n  ) + x.price\n}"),
+        ("fn f(s: Status): Bool { s == Status.Open }", "fn f(s: State): Bool { s == State.Open }"),
+        ("fn f(): Text { \"now ${price(1)}\" }", "fn f(): Text { \"now ${shop.cost(1)}\" }"),
+        ("fn f(): Html { <b>{price(1)}</b> }", "fn f(): Html { <b>{shop.cost(1)}</b> }"),
+        ("fn f(): books.Shelf { books.new(1).all }", "fn f(): shelf.Shelf { shelf.new(1).all }"),
+        ("fn f(): Int { price(1) }", "fn f(): Int { price(1) }"),
+    ] {
+        assert!(same(before, after), "{before}\n{after}");
+    }
+    for (before, after) in [
+        ("price(1)", "shop.cost(2)"),
+        ("price(1)", "cost(1)"),
+        ("price(1)", "shop.costs(1)"),
+        ("prices(1)", "shop.cost(1)"),
+        ("shop.cost(1)", "price(1)"),
+        ("Status.Open", "State.Closed"),
+        ("f(price)", "f(shop.cost, 1)"),
+        ("\"price\"", "\"shop.cost\""),
+        ("\"a ${b}\"", "\"a ${b} \""),
+        ("a - b", "a + b"),
+    ] {
+        assert!(!same(before, after), "{before}\n{after}");
     }
 }
 

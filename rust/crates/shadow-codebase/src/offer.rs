@@ -8,6 +8,7 @@ use crate::changes::Preview;
 use crate::docs::{Agreed, BuiltDocs, DOCS_REF, DocEntry, DocMap, DocsPtr, LIBRARY, README};
 use crate::edit::EditResult;
 use crate::{CbResult, Codebase, NsMap, PatchOp, store_err};
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -44,7 +45,7 @@ pub struct DocsMove {
 }
 
 /// What a merge calls the names of before, where that is something else: each with the new one.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct NewNames {
     /// The ones of the branch it goes to.
     pub(crate) mine: Vec<(String, String)>,
@@ -52,6 +53,16 @@ pub struct NewNames {
     pub(crate) theirs: Vec<(String, String)>,
     /// The ones that both had when they parted.
     pub(crate) since: Vec<(String, String)>,
+    /// What each change that came wrote under another name than the one it has: by what the change
+    /// called it, all names that it has. Whoever gave it one of these didn't know of the change.
+    pub(crate) wrote: HashMap<String, IndexMap<String, Vec<String>>>,
+}
+
+impl NewNames {
+    /// The names of what changes that came wrote under other ones.
+    pub(crate) fn wrote(&self) -> impl Iterator<Item = &String> {
+        self.wrote.values().flat_map(IndexMap::values).flatten()
+    }
 }
 
 /// What a branch is once something came to it: its names, how it got there, and what the names of

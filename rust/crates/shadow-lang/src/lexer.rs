@@ -943,10 +943,42 @@ pub fn lex(src: &str) -> PResult<Vec<Tok>> {
 /// each says where a text ends, whatever stands in it.
 pub fn fingerprint(src: &str) -> String {
     let Ok(toks) = lex(src) else { return src.split_whitespace().collect::<Vec<_>>().join(" ") };
+    said(&toks).map(|t| format!("{:?}:{}:{}:{}", t.t, t.v.len(), t.v, t.num)).collect::<Vec<_>>().join(" ")
+}
+
+/// The tokens that say something, as [`fingerprint`] has it.
+fn said(toks: &[Tok]) -> impl Iterator<Item = &Tok> {
     let is = |t: Option<&Tok>, those: &[&str]| t.is_some_and(|t| t.t == T::Sym && those.contains(&&*t.v));
-    let counts = |(i, t): (usize, &Tok)| !(is(Some(t), &[","]) && is(toks.get(i + 1), &[")", "]", "}"]));
-    let said = toks.iter().enumerate().filter(|(i, t)| counts((*i, t)));
-    said.map(|(_, t)| format!("{:?}:{}:{}:{}", t.t, t.v.len(), t.v, t.num)).collect::<Vec<_>>().join(" ")
+    toks.iter().enumerate().filter(move |(i, t)| !(is(Some(t), &[","]) && is(toks.get(i + 1), &[")", "]", "}"]))).map(|(_, t)| t)
+}
+
+/// Does code say what it did before, but for new names of the definitions that it uses? `was` gives the
+/// name that one of these had. How it is laid out doesn't matter, as in [`fingerprint`].
+pub fn same_but_names<'n>(before: &str, after: &str, was: &dyn Fn(&str) -> Option<&'n str>) -> bool {
+    let (Ok(before), Ok(after)) = (lex(before), lex(after)) else { return false };
+    let (before, after) = (words(&before), words(&after));
+    // A field or a variant may stand behind the name of a definition.
+    let renamed = |old: &str, new: &str| {
+        let ends = new.match_indices('.').map(|(at, _)| at).chain([new.len()]);
+        ends.into_iter().any(|at| was(&new[..at]).is_some_and(|name| old.strip_prefix(name) == Some(&new[at..])))
+    };
+    let same = |((a, old), (b, new)): (&(&Tok, String), &(&Tok, String))| a.t == b.t && a.num == b.num && (old == new || a.t == T::Ident && renamed(old, new));
+    before.len() == after.len() && before.iter().zip(&after).all(same)
+}
+
+/// The tokens that say something, with a dotted name as one: each with its text.
+fn words(toks: &[Tok]) -> Vec<(&Tok, String)> {
+    let mut out: Vec<(&Tok, String)> = vec![];
+    let mut toks = said(toks).peekable();
+    while let Some(t) = toks.next() {
+        let mut text = t.v.clone();
+        while t.t == T::Ident && toks.next_if(|t| t.is_sym(".")).is_some() {
+            text.push('.');
+            text.extend(toks.next_if(|t| t.t == T::Ident).map(|t| t.v.as_str()));
+        }
+        out.push((t, text));
+    }
+    out
 }
 
 fn unexpected(pos: Pos, c: char) -> Box<ShadowError> {
