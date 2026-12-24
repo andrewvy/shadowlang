@@ -139,9 +139,68 @@ fn the_hybrid_needs_both_parts_and_its_parts_dont_pass_alone() {
 fn costs_grow_with_the_work() {
     assert!(verify_cost(MLDSA87, 2592, 0) > verify_cost(MLDSA44, 1312, 0));
     assert!(verify_cost(ED25519, 32, 64_000) > verify_cost(ED25519, 32, 0));
-    assert!(verify_cost(RSA_PKCS1_SHA256, 1024, 0) > verify_cost(RSA_PKCS1_SHA256, 256, 0));
+    // RSA keys of 2048, 3072, 4096 and 8192 bits as DER, one that is far too long, and what the table says.
+    let rsa = [270, 398, 526, 1038].map(|n| verify_cost(RSA_PKCS1_SHA256, n, 0));
+    assert_eq!(rsa, [2_920, 6_342, 11_075, 43_113]);
+    assert!(verify_cost(RSA_PKCS1_SHA256, 1_000_000, 0) < 2 * rsa[3]);
+    assert!((rsa[0] - scheme(RSA_PKCS1_SHA256).unwrap().cost).abs() < 100);
+    // A point that comes as one coordinate takes longer to read than one that comes as two.
+    assert!(check_key_cost(ECDSA_P256_SHA256, 33) > 10 * check_key_cost(ECDSA_P256_SHA256, 65));
     assert_eq!(hash_cost("sha256", 0), 1);
-    assert_eq!((hash_cost("sha256", 640), hash_cost("sha3-256", 640)), (11, 41));
+    assert_eq!(["sha256", "sha384", "sha512", "sha3-256", "sha3-512"].map(|a| hash_cost(a, 640)), [11, 24, 24, 30, 54]);
+    assert_eq!(["sha256", "sha512", "sha3-512"].map(|a| pbkdf2_cost(a, 8, 8, 1_000, 32)), [2_002, 8_008, 12_012]);
+}
+
+/// What a step of each scheme and hash takes on your machine, which should be near 64 ns for all of
+/// them (run by hand, since times differ between machines):
+///
+/// cargo test --release -p shadow-crypto what_a_step_covers -- --ignored --nocapture
+#[test]
+#[ignore]
+fn what_a_step_covers() {
+    use ed25519_dalek::Signer as _;
+    use std::hint::black_box;
+    use std::time::Instant;
+    fn time(what: &str, steps: i64, f: impl Fn()) {
+        let of = |n: u32| {
+            let t = Instant::now();
+            (0..n).for_each(|_| f());
+            t.elapsed().as_nanos() as f64 / f64::from(n)
+        };
+        let n = (20_000_000. / of(1).max(of(1))).clamp(3., 100_000.) as u32;
+        let ns = (0..3).map(|_| of(n)).fold(f64::MAX, f64::min);
+        println!("{what:28} {steps:8} steps {:10.2} us {:7.0} ns a step", ns / 1000., ns / steps as f64);
+    }
+    let checks = |scheme: &str, key: &[u8], m: &[u8], sig: &[u8], good: bool| {
+        time(&format!("{scheme} {}", key.len()), verify_cost(scheme, key.len(), m.len()), || assert_eq!(verify(scheme, black_box(key), m, sig), good));
+        time(&format!("  its key, {}", key.len()), check_key_cost(scheme, key.len()), || assert!(check_key(scheme, black_box(key)).is_ok()));
+    };
+    let m = b"release 1".as_slice();
+    let ed = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
+    checks(ED25519, ed.verifying_key().as_bytes(), m, &ed.sign(m).to_bytes(), true);
+    let ec = p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
+    let sig: p256::ecdsa::Signature = ec.sign(m);
+    for short in [false, true] {
+        checks(ECDSA_P256_SHA256, ec.verifying_key().to_encoded_point(short).as_bytes(), m, sig.to_der().as_bytes(), true);
+    }
+    for (name, level) in [(MLDSA44, mldsa::Level::L44), (MLDSA65, mldsa::Level::L65), (MLDSA87, mldsa::Level::L87)] {
+        checks(name, &mldsa::public_key(level, &[9; 32]), m, &mldsa::sign(level, &[9; 32], m, b"").unwrap(), true);
+    }
+    let both = [HYBRID_PREFIX, m].concat();
+    let key = [ed.verifying_key().to_bytes().to_vec(), mldsa::public_key(mldsa::Level::L65, &[9; 32])].concat();
+    let sig = [ed.sign(&both).to_bytes().to_vec(), mldsa::sign(mldsa::Level::L65, &[9; 32], &both, b"").unwrap()].concat();
+    checks(ED25519_MLDSA65, &key, m, &sig, true);
+    for bytes in [256, 384, 512, 1024] {
+        // Any odd number is as much work as the product of two primes, and a wrong signature as a right one.
+        let key = rsa_der(&vec![0xf1; bytes], &[1, 0, 1]).unwrap();
+        checks(RSA_PKCS1_SHA256, &key, m, &vec![0x11; bytes], false);
+    }
+    for alg in HASHES {
+        for n in [0, 200, 64_000] {
+            time(&format!("{alg} of {n} bytes"), hash_cost(alg, n), || drop(black_box(hash(alg, &vec![7; n]))));
+        }
+        time(&format!("pbkdf2 with {alg}"), pbkdf2_cost(alg, 8, 8, 1_000, 32), || drop(black_box(pbkdf2(alg, b"password", b"saltsalt", 1_000, 32))));
+    }
 }
 
 #[test]

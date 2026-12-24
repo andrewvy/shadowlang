@@ -47,6 +47,8 @@ fn check.ed25519(): Bool {
 fn t.hashMany(n: Int): Int { List.length(List.map(List.range(0, 1), fn(_i: Int) => Crypto.hash("sha256", Bytes.slice(t.big(), 0, n)))) }
 fn t.big(): Bytes { Option.withDefault(Bytes.fromList(List.map(List.range(0, 65536), fn(i: Int) => i % 256)), Bytes.fromText("")) }
 fn t.verifyWith(scheme: Text): Bool { Crypto.verify(scheme, t.rfcKey(), t.rfcMsg(), t.rfcSig()) }
+fn t.random(n: Int): Int / {Random} { Bytes.size(Random.bytes(n)) }
+fn t.keyOf(scheme: Text): Bool { match Crypto.checkKey(scheme, t.rfcKey()) { Ok(_) => true, Err(_) => false } }
 "#;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -67,6 +69,14 @@ async fn crypto_builtins_charge_fuel_for_their_work() {
     let ed = l.fuel("t.verifyWith", vec![Value::text("ed25519")]);
     let pq = l.fuel("t.verifyWith", vec![Value::text("mldsa87")]);
     assert!(pq > ed, "mldsa87 {pq}, ed25519 {ed}");
+    // So does checking a key that is a point of a curve, though less.
+    let key = l.fuel("t.keyOf", vec![Value::text("ed25519")]);
+    let none = l.fuel("t.keyOf", vec![Value::text("mldsa87")]);
+    assert!(ed > key && key > none + 50, "ed25519 {ed}, its key {key}, one that is too short for mldsa87 {none}");
+    // Random bytes are an effect that waits for nothing, so what they take is counted too.
+    let few = l.fuel("t.random", vec![Value::Int(16)]);
+    let many = l.fuel("t.random", vec![Value::Int(65536)]);
+    assert!(many - few >= 2000, "64 KiB of random bytes took {many}, 16 bytes {few}");
     // PBKDF2's fuel follows the iterations.
     let few = l.fuel("t.pbkdf2", vec![Value::Int(10)]);
     let many = l.fuel("t.pbkdf2", vec![Value::Int(4096)]);

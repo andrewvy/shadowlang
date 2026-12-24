@@ -1514,8 +1514,8 @@ impl Runtime {
     }
 
     fn perform_now(&self, op: &str, args: Vec<Value>, key: Option<&str>) -> R<Value> {
-        // These don't wait: the handler hashes what it is given.
-        if op.starts_with("Secrets.")
+        // These wait for nothing outside the run: the handler works on what it is given.
+        if matches!(op.split_once('.'), Some(("Secrets" | "Random" | "Signing" | "Seal", _)))
             && let Some(units) = crate::cost::of(op).before
         {
             self.work(units(&args))?;
