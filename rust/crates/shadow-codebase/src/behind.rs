@@ -93,7 +93,7 @@ impl Codebase {
             return without;
         }
         let end = self.unsent.len();
-        let (mut but, mut outs): (HashSet<String>, IndexMap<String, Out>) = Default::default();
+        let (mut but, mut outs): (HashSet<String>, IndexMap<String, Out>) = (req.stays.clone(), IndexMap::new());
         let mut with = None;
         let mut tried = 0;
         while tried < TRIES {

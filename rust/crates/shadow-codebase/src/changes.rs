@@ -279,6 +279,24 @@ impl Change {
         })
     }
 
+    /// The names that it gives others for, each with the last one that it gives.
+    fn renames(&self) -> Vec<(&str, &str)> {
+        let mut out: Vec<(&str, &str)> = vec![];
+        for m in &self.moves {
+            let Move::Rename { from, to, .. } = m else { continue };
+            match out.iter_mut().find(|(_, now)| now == from) {
+                Some((_, now)) => *now = to,
+                None => out.push((from, to)),
+            }
+        }
+        out
+    }
+
+    /// The last name that it gives what was called `name`.
+    fn new_name(&self, name: &str) -> Option<&str> {
+        self.renames().into_iter().find(|(from, _)| *from == name).map(|(_, to)| to)
+    }
+
     /// Each name the change touches, in the order its moves touch them, with its effect. Who may
     /// look inside what is there as [`pair`]s, open or not at all. Last the names it keeps as
     /// they are ([`Undo::kept`]).
@@ -1447,6 +1465,10 @@ impl Codebase {
             }
             moves.push(m);
         }
+        // What a merge writes says itself which names it settles.
+        if r.on.is_empty() {
+            moves.splice(0..0, self.names_back(set, cur_ns, &moves).await?);
+        }
         let lists = self.friend_moves(cur_ns, &r.ns, &set.by);
         for m in &lists {
             let Move::Close { ty, by } = m else { continue };
@@ -1489,6 +1511,18 @@ impl Codebase {
         for n in touched.iter().filter(|n| !is_pair(n)).chain(&used).chain(named) {
             deps.extend(set.last_moved(n));
         }
+        // One of several that were to get a name goes by the one that it had. Whoever says what has the
+        // name knows what was done to it by that.
+        for h in set.held.iter().filter(|h| r.on.is_empty() && touched.contains(&h.name)) {
+            let gave = self.renamers(set, &h.name).await?;
+            for m in self.get_changes(&gave).await?.iter().flat_map(|c| &c.moves) {
+                if let Move::Rename { from, to, .. } = m
+                    && *to == h.name
+                {
+                    deps.extend(set.last_moved(from));
+                }
+            }
+        }
         // Who may look inside a type: whoever said so before of the same definition, also by a name
         // that it had then, and the type. What a definition written here may look inside, it may
         // because someone said so.
@@ -1511,6 +1545,37 @@ impl Codebase {
         let id = hash_of(&body);
         self.put_object(format!("patches/{id}"), body.to_string());
         Ok(Change::from_record(id, rec))
+    }
+
+    /// Where `moves` settle conflicts of things that one side calls something else. A conflict is told by
+    /// the name that both sides had, so what `ns` has by that takes the new name back first, unless they
+    /// write it by the new one alone.
+    async fn names_back(&self, set: &BranchSet, ns: &NsMap, moves: &[Move]) -> CbResult<Vec<Move>> {
+        let writes = |name: &str| moves.iter().any(|m| matches!(m, Move::Add { name: n, .. } | Move::Move { name: n, .. } if n == name));
+        let mut out = vec![];
+        for h in set.held.iter().filter(|h| moves.iter().any(|m| m.names().contains(&h.name.as_str()))) {
+            let Some((from, hash)) = self.new_name(set, h).await? else { continue };
+            if !ns.contains_key(&from) && (writes(&h.name) || !writes(&from)) {
+                out.push(Move::Rename { from, to: h.name.clone(), hash });
+            }
+        }
+        Ok(out)
+    }
+
+    /// What one side calls the thing that a conflict is about, if that gave it another name, and what it
+    /// is there.
+    pub(crate) async fn new_name(&self, set: &BranchSet, h: &Held) -> CbResult<Option<(String, String)>> {
+        let away: Vec<String> = h.candidates.iter().filter(|c| c.hash.is_none()).map(|c| c.change.clone()).collect();
+        let (mut last, mut names) = (self.get_changes(&away).await?, IndexSet::from([h.name.clone()]));
+        // It may have got more than one since.
+        while let Some(to) = last.iter().find_map(|c| c.new_name(names.last()?)).map(str::to_string) {
+            if !names.insert(to.clone()) {
+                return Ok(None);
+            }
+            last = self.get_changes(&set.movers(&to).unwrap_or_default()).await?;
+        }
+        let name = names.pop().filter(|n| *n != h.name);
+        Ok(name.and_then(|n| last.iter().find_map(|c| c.touches().swap_remove(&n)?.1).map(|hash| (n, hash))))
     }
 
     /// What a patch records of the set `target`, but for the changes it added or removed.

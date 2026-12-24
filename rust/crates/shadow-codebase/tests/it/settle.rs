@@ -322,12 +322,17 @@ async fn it_has_the_new_name_that_one_side_gave_it() {
 
 #[tokio::test]
 async fn who_writes_it_by_its_new_name_takes_the_older_one_away() {
-    for renames in ["main", "feature"] {
+    for (renames, is_first) in [("main", true), ("main", false), ("feature", true), ("feature", false)] {
         let mut cb = two(SHOP, &price("price", 7, 3), &price("price", 5, 9)).await;
         let other = if renames == "main" { "feature" } else { "main" };
+        if !is_first {
+            edit(&mut cb, other, &price("price", 8, 3)).await;
+        }
         rename(&mut cb, renames, "price", "cost").await;
         edit(&mut cb, renames, &price("cost", 6, 3)).await;
-        edit(&mut cb, other, &price("price", 8, 3)).await;
+        if is_first {
+            edit(&mut cb, other, &price("price", 8, 3)).await;
+        }
         cb.merge("feature", "main", "human:morgan").await.unwrap();
         assert_eq!(held(&mut cb, "main").await, ["price"]);
         let settles = vec![("cost".to_string(), vec!["price".to_string()])];
@@ -336,8 +341,45 @@ async fn who_writes_it_by_its_new_name_takes_the_older_one_away() {
         assert!(r.todos.is_empty() && held(&mut cb, "main").await.is_empty(), "{:?}", r.todos);
         assert!(!names(&mut cb, "main").await.contains_key("price"));
         // What nobody wrote again uses it by its new name.
-        assert!(view(&mut cb, "main", "total").await.contains("cost(n) + 1"));
+        assert!(view(&mut cb, "main", "total").await.contains("cost(n) + 1"), "{renames} renames it, first: {is_first}");
         assert_eq!(intents(&mut cb, "main", 1).await, [("human:morgan".to_string(), "Resolve the conflict in cost".to_string())]);
+        cb.merge("main", "feature", "human:morgan").await.unwrap();
+        assert_eq!(names(&mut cb, "feature").await, names(&mut cb, "main").await, "{renames} renames it, first: {is_first}");
+    }
+}
+
+/// The same of a type, with a type, a table and a function that use it.
+#[tokio::test]
+async fn what_uses_a_type_uses_it_by_its_new_name() {
+    let part = |name: &str, n: &str| format!("type {name} = {{ x: Int, n: {n} }}");
+    let users =
+        "type Line = { of: List<Part> }\ntable parts: Table<Int, Part>\nfn pick(p: Part): Int { p.x }\nfn all(l: Line): List<Int> { List.map(l.of, pick) }\n";
+    for (renames, is_first) in [("main", true), ("main", false), ("feature", true), ("feature", false)] {
+        let mut cb = two(&format!("{}\n{users}", part("Part", "Int")), "fn one(): Int { 1 }", "fn two(): Int { 2 }").await;
+        let other = if renames == "main" { "feature" } else { "main" };
+        if !is_first {
+            edit(&mut cb, other, &part("Part", "Text")).await;
+        }
+        rename(&mut cb, renames, "Part", "Item").await;
+        edit(&mut cb, renames, &part("Item", "Bool")).await;
+        if is_first {
+            edit(&mut cb, other, &part("Part", "Text")).await;
+        }
+        cb.merge("feature", "main", "human:morgan").await.unwrap();
+        assert_eq!(held(&mut cb, "main").await, ["Part"]);
+        let settles = vec![("Item".to_string(), vec!["Part".to_string()])];
+        let edit = EditRequest { source: Some(part("Item", "List<Int>")), settles, author: "human:morgan".into(), ..Default::default() };
+        let r = cb.edit("main", &edit).await.unwrap();
+        let case = format!("{renames} renames it, first: {is_first}");
+        assert!(r.todos.is_empty() && held(&mut cb, "main").await.is_empty(), "{case}: {:?}", r.todos);
+        for (name, says) in [("Line", "List<Item>"), ("parts", "Table<Int, Item>"), ("pick", "p: Item"), ("all", "List.map(l.of, pick)")] {
+            let code = view(&mut cb, "main", name).await;
+            assert!(code.contains(says), "{case}: {code}");
+        }
+        cb.merge("main", "feature", "human:morgan").await.unwrap();
+        assert_eq!(names(&mut cb, "feature").await, names(&mut cb, "main").await, "{case}");
+        let heads = heads(&mut cb, "main").await;
+        assert_eq!(cb.materialize(&heads).await.unwrap(), names(&mut cb, "main").await, "{case}: from nothing");
     }
 }
 

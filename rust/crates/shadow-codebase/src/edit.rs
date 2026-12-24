@@ -189,6 +189,8 @@ pub struct EditRequest {
     /// Definitions that aren't in `source` and may not stay on an older version of what this
     /// changes: where one would, the edit is refused with the code `behind`.
     pub along: HashSet<String>,
+    /// Definitions that stay on the older versions that they were left on, whatever this adds.
+    pub stays: HashSet<String>,
     /// The definitions of which the branch has several versions, and that this decides on, each
     /// with the names that it had before somebody renamed it: those go, and what used them uses it.
     /// Without an `intent`, the change is called after these if it does nothing else.
@@ -1602,7 +1604,9 @@ impl Codebase {
             }
             let reached = |early: &Option<Early>| {
                 let edited = edited.iter().filter(|n| early.as_ref().is_none_or(|e| e.changed.contains(*n)));
-                dependents(&ns, &refs, &candidates, batch_tables.keys().chain(edited).filter(|n| ns.contains_key(*n)), &also)
+                // Nothing calls what is new, unless it takes the place of an older name.
+                let called = |n: &&String| ns.contains_key(*n) || refs.was(n) != *n;
+                dependents(&ns, &refs, &candidates, batch_tables.keys().chain(edited).filter(called), &also)
             };
             let mut s = reached(&early);
             // A checked edited term that refers to a caller about to move (mutual recursion across
@@ -2740,7 +2744,21 @@ impl Codebase {
             let away = req.deletes.iter().chain(req.older_names());
             let settled = away.filter_map(|n| Some(PatchOp::Delete { name: n.clone(), hash: gone(n)? }));
             let settled: Vec<PatchOp> = settled.collect();
-            let here = EditRequest { deletes: req.deletes.iter().filter(|n| gone(n).is_none()).cloned().collect(), ..req.clone() };
+            let mut here = EditRequest { deletes: req.deletes.iter().filter(|n| gone(n).is_none()).cloned().collect(), ..req.clone() };
+            // What one side gave another name goes by one of them here. Writing it by the other gives it that.
+            let named = here.renames.iter().flat_map(|(a, b)| [a, b]).chain(&req.deletes).chain(req.older_names());
+            let named: HashSet<&String> = named.collect();
+            let mut renames = vec![];
+            for h in &set.held {
+                let Some((new, _)) = self.new_name(&set, h).await? else { continue };
+                let (is, other) = if cur_ns.contains_key(&new) { (&new, &h.name) } else { (&h.name, &new) };
+                if cur_ns.contains_key(is) && !cur_ns.contains_key(other) && touched.contains(other) && !named.contains(other) && !touched.contains(is) {
+                    renames.push((is.clone(), other.clone()));
+                }
+            }
+            here.renames.extend(renames);
+            // Whoever adds what a definition in conflict was written for says nothing of the conflict.
+            here.stays.extend(set.held.iter().map(|h| h.name.clone()));
             let mut r = match self.compute_edit_held(&cur_ns, &here).await {
                 Ok(r) => r,
                 Err(e) => {

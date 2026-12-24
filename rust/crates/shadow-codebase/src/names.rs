@@ -444,9 +444,12 @@ impl<'a> Refs<'a> {
         Refs { before, now, was, came, but: None, leaving: HashSet::new(), given: HashMap::new(), stays: Stays::new() }
     }
 
-    /// What used the name `was`, which goes, uses another one from now on that was there too.
+    /// What used the name `was`, which goes, uses another one from now on.
     pub(crate) fn goes_by(&mut self, was: &str, now: &str) {
         self.now.insert(was.into(), now.into());
+        if !self.before.ns.contains_key(now) {
+            self.was.entry(now.into()).or_insert(was.into());
+        }
     }
 
     /// The namespace before the edit.
