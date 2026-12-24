@@ -7,6 +7,7 @@
 use crate::core::{builtin, child_binds, children, eff_base, grant_covers, table_eff};
 use crate::cover::{self, Misnamed};
 use crate::print::{Names, print_effect};
+use crate::typecheck::ThrownAway;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use shadow_core::ast::{Case, Expr, ExprKind, NodeSpan, Pat, TermDef, Type};
@@ -55,6 +56,7 @@ pub const LINTS: &[(&str, &str, &str)] = &[
     ("division_as_comment", "suspicious", "a comment after a value reads as if it was to divide: `n // 2` is `n`"),
     ("name_in_text", "suspicious", "a text says `{name}` or `$name`, and has the name in it, not the value"),
     ("unused_value", "suspicious", "a statement computes a value without effects and throws it away"),
+    ("unused_result", "suspicious", "a statement throws a `Result` away, and its error with it"),
     ("unreachable_pattern", "suspicious", "a match arm can never be reached"),
     ("if_same_then_else", "suspicious", "both branches of an `if` are the same"),
     ("shadowed_impl", "suspicious", "an `impl` takes the place of a library's for the same type"),
@@ -213,6 +215,8 @@ pub struct LintEnv<'a> {
     /// Names in patterns that are constructors but for their capital letters, as the typechecker
     /// gives them.
     pub misnamed: &'a [Misnamed],
+    /// Statements that throw a `Result` away, as the typechecker gives them.
+    pub thrown_away: &'a [ThrownAway],
     /// How the code being linted names types and tables, to print effects as it writes them.
     pub names: &'a dyn Names,
     /// The library that asks a database for some of a table's rows, if it is pinned.
@@ -610,6 +614,23 @@ impl Linter<'_> {
         )));
     }
 
+    /// The statement at `sp` throws a `Result` away. A test may: it looks at what matters to it.
+    fn thrown_away(&self, sp: Option<&NodeSpan>) -> Option<Finding> {
+        let at = sp?.value?;
+        let lost = self.env.thrown_away.iter().find(|l| l.at == at && !self.is_test)?;
+        let label = format!("this gives a {}, and nothing looks at it", tick(&lost.gives));
+        let f = Finding::new("unused_result", "an error here goes unnoticed".into(), Some(at), label);
+        let f = match at.end.filter(|_| lost.passes) {
+            Some(end) => {
+                let put = |at, text: &str| Edit { span: Span::new(at, at), text: text.into() };
+                let edits = if lost.plain { vec![put(end, "?")] } else { vec![put(at.start, "("), put(end, ")?")] };
+                f.help(fix("pass the error on with `?`", Some(edits), Applicability::Maybe))
+            }
+            None => f.help(Help::msg("look at it with `match`, or pass it on")),
+        };
+        Some(f.help(Help::msg("if it doesn't matter whether this fails, say so: `let _ = ..;`")))
+    }
+
     /// Without what only puts a list in another order.
     fn unordered<'e>(&self, e: &'e Expr) -> &'e Expr {
         match self.on_list(e) {
@@ -743,6 +764,8 @@ impl Linter<'_> {
                         removal.map(|r| vec![Edit { span: r, text: String::new() }]),
                         Applicability::Maybe,
                     )));
+                } else if let Some(lost) = self.thrown_away(sp.as_deref()) {
+                    self.out.push(lost);
                 }
                 let mut sc = scope.to_vec();
                 sc.push(n.clone());

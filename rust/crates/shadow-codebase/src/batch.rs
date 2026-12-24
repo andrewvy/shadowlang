@@ -514,6 +514,7 @@ impl Batch {
             performed: Some(&r.performed),
             never: &r.never,
             misnamed: &r.misnamed,
+            thrown_away: &r.thrown_away,
             names: &env,
             queries: cx.base.queries(),
         };

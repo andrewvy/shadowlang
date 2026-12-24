@@ -186,7 +186,7 @@ fn compares(op: &str) -> bool {
 }
 
 /// Can `?` or an operator follow this without parentheses around it?
-fn is_plain(e: &Expr) -> bool {
+pub(super) fn is_plain(e: &Expr) -> bool {
     match &e.k {
         ExprKind::Lam { .. } | ExprKind::Let { .. } | ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Handle { .. } => false,
         ExprKind::Call { pipe, .. } => !pipe && e.span.as_ref().is_none_or(|s| s.op.is_none()),

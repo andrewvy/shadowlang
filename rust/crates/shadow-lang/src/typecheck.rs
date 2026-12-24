@@ -175,6 +175,19 @@ pub fn check_goes_on(d: &TermDef, env: &dyn TypeEnv) -> bool {
     later::has_handlers(d, &def_of) || labels::matter(d, env) || may_store_flows(d, &def_of)
 }
 
+/// A `Result` that a statement `e;` throws away, and its error with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThrownAway {
+    /// Where `e` is.
+    pub at: Span,
+    /// Its type, as code writes it.
+    pub gives: String,
+    /// Whether `?` would pass the error on: what it is in ends with a `Result` of the same error.
+    pub passes: bool,
+    /// Whether `?` can follow `e` without parentheses around it.
+    pub plain: bool,
+}
+
 pub struct CheckResult {
     pub effects: Vec<String>,
     /// The effects the body actually performs.
@@ -185,6 +198,8 @@ pub struct CheckResult {
     pub never: Vec<(usize, usize)>,
     /// Names in patterns that are constructors but for their capital letters.
     pub misnamed: Vec<Misnamed>,
+    /// The statements that throw a `Result` away, as they were written.
+    pub thrown_away: Vec<ThrownAway>,
     /// What it does by the structure of a type alone, and where: the trait (`Encode` where it
     /// writes JSON, `Eq` where it compares, `Respond` where a route answers with the type) and the
     /// type. `def` says nothing of these.
@@ -685,6 +700,9 @@ pub struct Checker<'e> {
     never: Vec<(usize, usize)>,
     /// Names in patterns that look like constructors: the match by its [key].
     misnamed: Vec<Misnamed>,
+    /// Every statement `e;`: where `e` is, its type, what a `?` there would return early with, and
+    /// whether `?` can follow it as it is.
+    thrown_away: Vec<(Span, Type, Option<Type>, bool)>,
     /// The effects of each field, for a record literal whose fields aren't written in the order of their names.
     field_effs: HashMap<usize, Vec<Effs>>,
     /// The variables for the effect parameters of the definition that a name stands for.
@@ -888,11 +906,12 @@ fn check_all(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv, look: &m
     let mut perf: Vec<String> = performed.into_iter().collect::<IndexSet<_>>().into_iter().collect();
     perf.sort();
     let holes = c.holes.clone().into_iter().map(|(n, t)| (n, c.show(&t))).collect();
+    let thrown_away = c.results_thrown_away();
     let matches = if c.never.is_empty() && c.misnamed.is_empty() { vec![] } else { cover::matches_in(&d.body) };
     let place = |m: usize| matches.iter().position(|e| *e as usize == m);
     let never = c.never.iter().filter_map(|(m, arm)| Some((place(*m)?, *arm))).collect();
     let misnamed = c.misnamed.into_iter().filter_map(|m| Some(Misnamed { at: place(m.at)?, ..m })).collect();
-    Ok(CheckResult { effects: declared, performed: perf, holes, never, misnamed, plain: c.plain, gives, def })
+    Ok(CheckResult { effects: declared, performed: perf, holes, never, misnamed, thrown_away, plain: c.plain, gives, def })
 }
 
 /// The type that the function `d` gives back and the effects that it performs, for code that says
@@ -1028,11 +1047,28 @@ impl<'e> Checker<'e> {
             plain: vec![],
             never: vec![],
             misnamed: vec![],
+            thrown_away: vec![],
             field_effs: HashMap::new(),
             eff_vars: HashMap::new(),
             opened: RefCell::default(),
             parts_left: Cell::new(PARTS),
         }
+    }
+
+    /// The statements that throw a `Result` away, once all types are known.
+    fn results_thrown_away(&mut self) -> Vec<ThrownAway> {
+        let error = |t: &Type| match t {
+            Type::Named { h, args: Some(args) } if h == "Result" => args.get(1).cloned(),
+            _ => None,
+        };
+        let statements = std::mem::take(&mut self.thrown_away);
+        let lost = statements.into_iter().filter_map(|(at, t, returns, plain)| {
+            let t = self.resolve(&t);
+            let lost = error(&t)?;
+            let passes = returns.and_then(|r| error(&self.resolve(&r))) == Some(lost);
+            Some(ThrownAway { at, gives: self.show(&t), passes, plain })
+        });
+        lost.collect()
     }
 
     /// A `{x}` hole in markup renders x through Render, which forgets message types. When x is
@@ -2786,10 +2822,13 @@ impl<'e> Checker<'e> {
                     }
                 }
             }
-            ExprKind::Let { n, t, value, body, .. } => {
+            ExprKind::Let { n, t, value, body, fields } => {
                 let vt = self.infer(value, locals, effs)?;
                 if let Some(t) = t {
                     self.expect(&vt, t, wanted::of_a_let(e, n, value))?;
+                }
+                if let Some(at) = e.span.as_ref().filter(|s| s.stmt && s.name.is_none() && *fields == 0).and_then(|s| s.value) {
+                    self.thrown_away.push((at, vt.clone(), self.returns.clone(), meant::is_plain(value)));
                 }
                 let mut l = locals.to_vec();
                 l.push(vt);
