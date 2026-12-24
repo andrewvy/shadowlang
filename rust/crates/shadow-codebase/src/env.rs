@@ -1,6 +1,7 @@
 //! What name resolution and the checker see of a namespace.
 
 use crate::impls::Chosen;
+use crate::sorts::Declared;
 use crate::{Codebase, NsMap, TableNames, err};
 use indexmap::{IndexMap, IndexSet};
 use shadow_core::ast::{Def, Expr, ExprKind, Param, TermDef, Type, TypeDef, plain_name};
@@ -10,6 +11,7 @@ use shadow_lang::core::{function_names, is_builtin_typedef, library_table, map_e
 use shadow_lang::lint::Queries;
 use shadow_lang::print::{Names, print_sig, print_type};
 use shadow_lang::resolve::NameCtx;
+use shadow_lang::surface::Import;
 use shadow_lang::typecheck::{Named, TResult, TypeEnv, dictionary, own_impl};
 pub(crate) use shadow_lang::typecheck::{impl_key, key_for};
 use std::cell::OnceCell;
@@ -157,29 +159,35 @@ pub struct Ctx<'a> {
     pub batch_types: &'a IndexMap<String, String>,
     /// The tables of the patch, each with the name it is made with.
     pub batch_tables: &'a IndexMap<String, String>,
+    /// All that the patch writes. Such a name never means what the namespace holds under it.
+    pub declared: &'a Declared<'a>,
     /// The `use` lines of the file being edited.
-    pub imports: &'a [shadow_lang::surface::Import],
+    pub imports: &'a [Import],
     pub lookups: &'a Lookups,
 }
 
-impl Ctx<'_> {
-    /// The full names a name stands for through the file's imports: `page` for `ui.page`
-    /// under `use ui.{page}`, `List.take` for `std.List.take` under `use std.List`.
-    pub fn expansions(&self, name: &str) -> Vec<String> {
-        let mut out: Vec<String> = vec![];
-        for i in self.imports {
-            let full = if name == i.short {
-                i.full.clone()
-            } else if let Some(rest) = name.strip_prefix(i.short.as_str()).and_then(|r| r.strip_prefix('.')) {
-                format!("{}.{rest}", i.full)
-            } else {
-                continue;
-            };
-            if !out.contains(&full) {
-                out.push(full);
-            }
+/// The full names a name stands for through these `use` lines: `page` for `ui.page` under
+/// `use ui.{page}`, `List.take` for `std.List.take` under `use std.List`.
+pub(crate) fn expansions(imports: &[Import], name: &str) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for i in imports {
+        let full = if name == i.short {
+            i.full.clone()
+        } else if let Some(rest) = name.strip_prefix(i.short.as_str()).and_then(|r| r.strip_prefix('.')) {
+            format!("{}.{rest}", i.full)
+        } else {
+            continue;
+        };
+        if !out.contains(&full) {
+            out.push(full);
         }
-        out
+    }
+    out
+}
+
+impl Ctx<'_> {
+    fn expansions(&self, name: &str) -> Vec<String> {
+        expansions(self.imports, name)
     }
 
     /// Note the imports a name went through.
@@ -194,7 +202,12 @@ impl Ctx<'_> {
 
     /// Does a full name exist on its own (a definition on the branch or in the patch)?
     fn exists_direct(&self, name: &str) -> bool {
-        self.term_direct(name).is_some() || self.type_named(name).is_some()
+        self.declared.contains_key(name) || self.term_direct(name).is_some() || self.type_named(name).is_some()
+    }
+
+    /// What the namespace holds under this name, unless the patch writes it.
+    fn held(&self, name: &str) -> Option<&String> {
+        self.ns.get(name).filter(|_| !self.declared.contains_key(name))
     }
 
     /// The standard library's name for one that nothing else in the file, on the branch or built
@@ -239,6 +252,13 @@ impl NameCtx for Ctx<'_> {
             }
             t.or_else(|| self.in_std(name, false).and_then(|f| self.type_direct(&f)))
         })
+    }
+    fn stands_for(&self, name: &str, full: &str) -> bool {
+        let through = name != full && self.expansions(name).iter().any(|f| f == full) && self.ambiguous(name).is_none();
+        if through {
+            self.note(name);
+        }
+        name == full || through
     }
     fn is_library(&self, name: &str) -> bool {
         !name.contains('.') && self.ns.get(name).is_some_and(|h| self.cb.is_lib_hash(h))
@@ -324,7 +344,7 @@ impl Ctx<'_> {
         if let Some(made) = self.batch_tables.get(name) {
             return Some(made.clone());
         }
-        if let Some(Def::Table(t)) = self.ns.get(name).and_then(|h| self.cb.try_def(h)).as_deref() {
+        if let Some(Def::Table(t)) = self.held(name).and_then(|h| self.cb.try_def(h)).as_deref() {
             return Some(t.name.clone());
         }
         // An effect may name a library's tables that code can't: its private ones, and all of them.
@@ -348,7 +368,7 @@ impl Ctx<'_> {
     }
     /// The hash of a type by its full name.
     fn type_named(&self, name: &str) -> Option<&String> {
-        self.batch_types.get(name).or_else(|| self.ns.get(name).filter(|h| is_type(self.cb, h)))
+        self.batch_types.get(name).or_else(|| self.held(name).filter(|h| is_type(self.cb, h)))
     }
     fn type_direct(&self, name: &str) -> Option<String> {
         let h = self.type_named(name)?;
@@ -363,7 +383,7 @@ impl Ctx<'_> {
     fn find_ctors(&self, name: &str) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = vec![];
         let mut from_lib: Vec<bool> = vec![];
-        let entries = self.ns.iter().filter(|(_, h)| is_type(self.cb, h)).chain(self.batch_types.iter());
+        let entries = self.ns.iter().filter(|(n, h)| is_type(self.cb, h) && !self.declared.contains_key(n.as_str())).chain(self.batch_types.iter());
         for (tn, h) in entries {
             let Some(d) = self.cb.try_def(h) else { continue };
             let Def::Type(t) = &*d else { continue };

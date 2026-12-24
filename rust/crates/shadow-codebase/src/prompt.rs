@@ -89,6 +89,7 @@ impl Codebase {
                 batch_terms: &Default::default(),
                 batch_types: &Default::default(),
                 batch_tables: &Default::default(),
+                declared: &Default::default(),
                 imports,
                 lookups: &place.lookups,
             };

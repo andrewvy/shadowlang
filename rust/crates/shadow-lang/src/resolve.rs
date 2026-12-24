@@ -60,6 +60,10 @@ pub trait NameCtx {
     fn ambiguous(&self, _name: &str) -> Option<Vec<String>> {
         None
     }
+    /// Does `name` stand for what this patch is just declaring as `full`?
+    fn stands_for(&self, name: &str, full: &str) -> bool {
+        name == full
+    }
     /// Is this name a pinned library's alias (`std`)? A library is not a value, so `std.x` where
     /// std has no `x` is an unknown name, not field `x` of the library.
     fn is_library(&self, _name: &str) -> bool {
@@ -575,10 +579,7 @@ pub fn resolve_type(st: &SType, ctx: &dyn NameCtx, self_ty: SelfTy, params: &[St
             _ => Type::Json,
         });
     }
-    if let Some((self_name, self_params)) = self_ty
-        && name == self_name
-        && !builtin
-    {
+    if let Some((_, self_params)) = self_ty.filter(|(own, _)| !builtin && ctx.stands_for(name, own)) {
         arity(self_params.len())?;
         let effects: Vec<bool> = self_params.iter().map(|p| p.eff).collect();
         return Ok(if args.is_empty() { Type::SelfRef { args: None } } else { Type::SelfRef { args: Some(resolve_args(&effects)?) } });
@@ -691,15 +692,41 @@ fn effect_args(ctx: &dyn NameCtx, h: &str, name: &str, args: &[SType], params: &
     Ok(Some(args.iter().map(|a| resolve_type(a, ctx, None, params)).collect::<RResult<_>>()?))
 }
 
-/// Where a type is named in `t`.
-fn names_type<'t>(t: &'t SType, name: &str) -> Option<&'t SType> {
-    let in_set = |effects: &'t [SEffect]| effects.iter().flat_map(|e| &e.args).find_map(|a| names_type(a, name));
+/// Where `t` names `own`, which is just being declared: as a type, or as an effect.
+fn naming(t: &SType, own: &str, ctx: &dyn NameCtx) -> Option<Span> {
     match t {
-        SType::Name { name: n, .. } if n == name => Some(t),
-        SType::Name { args, .. } => args.iter().find_map(|a| names_type(a, name)),
-        SType::Fn { params, ret, effects, .. } => params.iter().chain([&**ret]).find_map(|a| names_type(a, name)).or_else(|| in_set(effects)),
-        SType::Effects { effects, .. } => in_set(effects),
+        SType::Name { name, .. } if ctx.stands_for(name, own) => Some(st_span(t)),
+        SType::Name { args, .. } => args.iter().find_map(|a| naming(a, own, ctx)),
+        SType::Fn { params, ret, effects, .. } => {
+            params.iter().chain([&**ret]).find_map(|a| naming(a, own, ctx)).or_else(|| effects.iter().find_map(|e| naming_effect(e, own, ctx)))
+        }
+        SType::Effects { effects, .. } => effects.iter().find_map(|e| naming_effect(e, own, ctx)),
     }
+}
+
+/// The same for one of a set of effects.
+fn naming_effect(e: &SEffect, own: &str, ctx: &dyn NameCtx) -> Option<Span> {
+    if ctx.stands_for(e.name(), own) { Some(e.at) } else { e.args.iter().find_map(|a| naming(a, own, ctx)) }
+}
+
+/// `own` names itself where it can't: that would be the version of it from before.
+fn names_itself(own: &str, place: &str, at: Span, parts: DiagParts) -> Box<ShadowError> {
+    rerr(format!("`{own}` can't name itself{place}"), at.start, parts.id("S0310").span(at).label(format!("this is inside `{own}`")))
+}
+
+/// Of what an edit declares, only a type can be a part of itself.
+fn not_in_itself(d: &Decl, ctx: &dyn NameCtx) -> RResult<()> {
+    let own = d.name();
+    let at = match d {
+        Decl::Type { signal: Some(t), .. } => naming(t, own, ctx),
+        Decl::Trait { methods, .. } => methods.iter().find_map(|m| {
+            let mut types = m.params.iter().map(|p| &p.ty).chain([&m.ret]);
+            types.find_map(|t| naming(t, own, ctx)).or_else(|| m.effects.iter().find_map(|e| naming_effect(e, own, ctx)))
+        }),
+        _ => None,
+    };
+    let parts = DiagParts::default().note("only a type can, for what is inside a value of it");
+    at.map_or(Ok(()), |at| Err(names_itself(own, "", at, parts)))
 }
 
 /// Effect names as written: granted effects stay names, lowercase names are effect
@@ -735,17 +762,10 @@ fn resolve_effects(effects: &[SEffect], params: &[String], within: SelfTy, ctx: 
                 ));
             };
             if let Some((own, _)) = within
-                && let Some(named) = e.args.iter().find_map(|a| names_type(a, own))
+                && let Some(at) = e.args.iter().find_map(|a| naming(a, own, ctx))
             {
-                return Err(rerr(
-                    format!("`{own}` can't name itself in an effect"),
-                    named.pos(),
-                    DiagParts::default()
-                        .id("S0310")
-                        .span(st_span(named))
-                        .label(format!("this is inside `{own}`"))
-                        .help(vec![Help::msg(format!("declare a type for what `{name}` is given here"))]),
-                ));
+                let help = Help::msg(format!("declare a type for what `{name}` is given here"));
+                return Err(names_itself(own, " in an effect", at, DiagParts::default().help(vec![help])));
             }
             let a = effect_args(ctx, &h, name, &e.args, params, at, false)?;
             let atom = local_eff(&h, a.as_deref());
@@ -1006,6 +1026,7 @@ pub fn resolve_type_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TypeDef> {
         was: None,
         defaults: None,
     };
+    not_in_itself(d, ctx)?;
     match d {
         Decl::Type { name, asset: Some(path), pos, .. } => Err(rerr(
             format!("asset `{name}` needs the bytes of {path}"),

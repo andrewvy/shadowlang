@@ -20,6 +20,7 @@
 
 use crate::edit::comp_of;
 use crate::env::{Ctx, Lookups};
+use crate::sorts::Declared;
 use crate::{Codebase, Kind, NsMap};
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
@@ -183,6 +184,7 @@ struct Unedited {
     terms: IndexSet<String>,
     /// By name: the types, and the tables.
     names: IndexMap<String, String>,
+    declared: Declared<'static>,
     lookups: Lookups,
 }
 
@@ -211,14 +213,14 @@ impl<'a> Naming<'a> {
             }
             earlier(&mut first, h, n);
         }
-        let unedited = Unedited { terms: IndexSet::new(), names: IndexMap::new(), lookups: Lookups::settled() };
+        let unedited = Unedited { terms: IndexSet::new(), names: IndexMap::new(), declared: Declared::new(), lookups: Lookups::settled() };
         Naming { ns, first, libs, lib_names: OnceLock::new(), tables: OnceLock::new(), unedited }
     }
 
     /// What names stand for in a file with these `use` lines.
     pub(crate) fn ctx<'b>(&'b self, cb: &'b Codebase, imports: &'b [Import]) -> Ctx<'b> {
-        let Unedited { terms, names, lookups } = &self.unedited;
-        Ctx { cb, ns: self.ns, batch_terms: terms, batch_types: names, batch_tables: names, imports, lookups }
+        let Unedited { terms, names, declared, lookups } = &self.unedited;
+        Ctx { cb, ns: self.ns, batch_terms: terms, batch_types: names, batch_tables: names, declared, imports, lookups }
     }
 
     /// The alias of the library a name is mounted from.
