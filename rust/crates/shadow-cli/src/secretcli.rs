@@ -4,6 +4,7 @@
 //! for that, because a swapped key can do as much harm as swapped code.
 
 use crate::approve::Change;
+use crate::commands;
 use crate::envcli::secret_rows;
 use crate::flags::{no_verb, quoted};
 use crate::term::look;
@@ -23,23 +24,21 @@ use shadow_lang::typecheck::list;
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
-const VERBS: &[&str] = &["ls", "set", "rm", "keygen"];
-
 pub(crate) async fn command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
     let words = &a.pos[1..];
     let verb = words.first().map_or("ls", String::as_str);
     let Some(env) = words.get(1).map(|w| w.trim()).filter(|w| !w.is_empty()) else {
         return match verb {
             "ls" => of_all(ws, json).await,
-            verb if VERBS.contains(&verb) || verb == "delete" => {
+            verb if commands::has("secret", verb) => {
                 let more = if verb == "keygen" { "" } else { " API_KEY" };
                 Err(err_help("usage", "say which environment", "S0801", &[&format!("`shadow secret {verb} prod{more}`"), "`shadow env` lists them"]))
             }
-            other => Err(no_verb("secret", other, VERBS)),
+            other => Err(no_verb("secret", other)),
         };
     };
-    if verb != "delete" && !VERBS.contains(&verb) {
-        return Err(no_verb("secret", verb, VERBS));
+    if !commands::has("secret", verb) {
+        return Err(no_verb("secret", verb));
     }
     let (r, _) = ws.envs.get(env).await?.ok_or_else(|| err("missing", format!("no environment {env}")))?;
     adopt_env_key(ws, &r);

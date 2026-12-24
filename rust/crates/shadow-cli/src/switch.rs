@@ -156,8 +156,12 @@ fn is_guide_file(path: &str) -> bool {
 }
 
 /// Whether one name is the other with a letter wrong, missing or too much, or with two of them in
-/// each other's place. `v1` and `v2` are two names, though.
-fn slipped(a: &str, b: &str) -> bool {
+/// each other's place. `v1` and `v2` are two names, though, and so are any that are as short.
+pub fn slipped(a: &str, b: &str) -> bool {
+    const SHORT: usize = 4;
+    if a.len().min(b.len()) < SHORT {
+        return false;
+    }
     let (mut a, mut b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
     if a.len() > b.len() {
         std::mem::swap(&mut a, &mut b);
@@ -174,10 +178,8 @@ fn slipped(a: &str, b: &str) -> bool {
 
 /// The branch that somebody meant who typed the name of none, as far as one can tell.
 fn meant<'a>(name: &str, branches: &'a [String]) -> Option<&'a String> {
-    const SHORT: usize = 4;
     let end = format!("/{name}");
-    let like = |b: &&String| name.len().min(b.len()) >= SHORT && slipped(name, b);
-    branches.iter().find(|b| b.ends_with(&end)).or_else(|| branches.iter().find(like))
+    branches.iter().find(|b| b.ends_with(&end)).or_else(|| branches.iter().find(|b| slipped(name, b)))
 }
 
 /// A command names a branch that was deleted.

@@ -1,4 +1,4 @@
-//! Garbage collection of an environment's app data, and `shadow migrate`.
+//! Garbage collection of an environment's app data (`shadow gc`).
 //!
 //! Code, history, environment records, approvals and the trust log are never
 //! collected here; the hub refuses to delete them at all. Only these:
