@@ -485,9 +485,9 @@ pub(crate) fn of(name: &str) -> Cost {
         }
         "Request.bodyBytes" | "Response.bodyBytes" => before(|a| moved(body(a, 0))),
         "Request.json" | "Request.decode" | "Response.decode" => before(|a| body(a, 0).saturating_mul(8)),
-        "Request.form" => before(|a| {
-            let form = entries(a, 0, "form").saturating_mul(64).saturating_add(moved(spelled(a, "form")));
-            form.saturating_add(body(a, 0).saturating_mul(8)).saturating_add(moved(text(a, 1).len()))
+        "Request.form" | "Request.formAll" => before(|a| {
+            let form = |kept: &str| entries(a, 0, kept).saturating_mul(64).saturating_add(moved(spelled(a, kept)));
+            form("form").saturating_add(form("formAll")).saturating_add(body(a, 0).saturating_mul(8)).saturating_add(moved(text(a, 1).len()))
         }),
         "Request.files" | "Request.file" | "Request.fileBytes" => {
             before(|a| entries(a, 0, "files").saturating_mul(256).saturating_add(moved(text(a, 1).len())))
@@ -499,7 +499,10 @@ pub(crate) fn of(name: &str) -> Cost {
         "Request.queryAll" => {
             before(|a| (entries(a, 0, "queryAll").saturating_mul(64)).saturating_add(moved(spelled(a, "queryAll"))).saturating_add(moved(text(a, 1).len())))
         }
-        "Request.decodeQuery" => before(|a| entries(a, 0, "query").saturating_mul(128).saturating_add(spelled(a, "query"))),
+        "Request.decodeQuery" => before(|a| {
+            let query = |kept: &str| entries(a, 0, kept).saturating_mul(128).saturating_add(spelled(a, kept));
+            query("query").saturating_add(query("queryAll"))
+        }),
         "Response.ok"
         | "Response.created"
         | "HttpError.badRequest"

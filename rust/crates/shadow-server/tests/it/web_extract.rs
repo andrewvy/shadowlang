@@ -418,6 +418,102 @@ async fn a_query_and_a_form_read_types_of_the_app_as_json_does() {
     srv.stop().await;
 }
 
+const SEVERAL: &str = r#"
+type Day = Mon | Tue | Wed
+opaque type Room = { n: Int } for app.room, Encode.Room
+fn app.room(n: Int): Result<Room, Text> { if n > 0 { Ok(Room { n: n }) } else { Err("the first room is 1") } }
+impl Encode<Room> { fn encode(r: Room): Int { r.n } }
+impl Decode<Room> { fn decode(j: Json): Result<Room, Text> { match Json.int(j) { Some(n) => app.room(n), None => Err("expected the number of a room") } } }
+type Trip = { name: Text, days: List<Day>, #[default([2])] seats: List<Int>, tags: List<Text>, rooms: List<Room>, yes: List<Bool>, note: Option<Text>, #[default(1)] nights: Int, paid: Bool }
+
+fn trip.query(q: Query<Trip>): Trip { q.value }
+fn trip.form(f: FormBody<Trip>): Trip { f.value }
+fn trip.hand(req: Request): Json {
+  let all = fn(name: Text) => [Request.queryAll(req, name), Request.formAll(req, name)];
+  Json.from([[[Option.withDefault(Request.query(req, "tags"), "-")], [Option.withDefault(Request.form(req, "tags"), "-")]], all("tags"), all("none")])
+}
+fn trip.router(): Router { Router.routes([Route.get("/trip", trip.query), Route.post("/trip", trip.form), Route.post("/hand", trip.hand)]) }
+
+test trip.inTests {
+  let send = fn(req: Request, name: Text, value: Text) => Request.withFormField(req, name, value);
+  let req = send(send(send(Request.post("/trip"), "name", "a"), "tags", "x"), "tags", "y");
+  Request.formAll(req, "tags") == ["x", "y"] && Request.form(req, "tags") == Some("x") && Text.contains(Response.body(Router.handle(trip.router(), req)), "[\"x\",\"y\"]")
+}
+"#;
+
+/// Under one name a query and a form can send several values, as a group of boxes does. A list has
+/// all of them, in order. A field that takes one value doesn't take the first and say nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_list_has_all_that_is_sent_under_its_name_and_any_other_field_takes_one() {
+    let (srv, _dir) = web::serve_app_granting(SEVERAL, &[("ROUTER", "trip.router")], &[], web::local()).await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", srv.addr);
+    let trip = |more: Value| {
+        let mut t = json!({ "name": "a", "days": [], "seats": [], "tags": [], "rooms": [], "yes": [], "note": null, "nights": 1, "paid": false });
+        more.as_object().unwrap().iter().for_each(|(k, v)| t[k] = v.clone());
+        Ok(t)
+    };
+    let wrong: Vec<String> = (0..30).map(|i| format!("seats=x{i}")).collect();
+    for (sent, want) in [
+        // None is an empty list whatever the default, since browsers send nothing for boxes that aren't checked.
+        ("name=a", trip(json!({}))),
+        ("name=a&days=Tue", trip(json!({ "days": ["Tue"] }))),
+        (
+            "days=Wed&name=a&days=Mon&seats=3&seats=+1&rooms=7&rooms=8&yes=on&yes=no&tags=x&tags=x",
+            trip(json!({ "days": ["Wed", "Mon"], "seats": [3, 1], "rooms": [7, 8], "yes": [true, false], "tags": ["x", "x"] })),
+        ),
+        // What is empty is left out, unless it is a value of its own as a text is.
+        ("name=a&days=&seats=&seats=2&rooms=+&yes=&tags=&tags=x", trip(json!({ "seats": [2], "tags": ["", "x"] }))),
+        (
+            "name=a&days=Mon&days=Sun&rooms=1&rooms=0&rooms=x&yes=maybe",
+            Err(concat!(
+                r#"days[1]: expected one of "Mon", "Tue", "Wed", found "Sun"; rooms[1]: the first room is 1; "#,
+                "rooms[2]: expected the number of a room; yes[0] must be true or false"
+            )),
+        ),
+        (
+            "name=a&name=b&note=&note=&nights=2&nights=2&paid=off&paid=on",
+            Err("name takes 1 value, found 2; nights takes 1 value, found 2; note takes 1 value, found 2; paid takes 1 value, found 2"),
+        ),
+        (&wrong.join("&"), Err("name is required; ")),
+    ] {
+        let parted: String = sent
+            .split('&')
+            .map(|kv| {
+                let (k, v) = kv.split_once('=').unwrap();
+                format!("--edge\r\ncontent-disposition: form-data; name=\"{k}\"\r\n\r\n{}\r\n", v.replace('+', " "))
+            })
+            .collect::<String>()
+            + "--edge--\r\n";
+        let post = |path: &str, kind: &str, body: &str| c.post(format!("{base}/{path}")).header("content-type", kind).body(body.to_string()).send();
+        let (urlencoded, multipart) = ("application/x-www-form-urlencoded", "multipart/form-data; boundary=edge");
+        for (what, r) in [
+            ("query", c.get(format!("{base}/trip?{sent}")).send().await),
+            ("form", post("trip", urlencoded, sent).await),
+            ("form", post("trip", multipart, &parted).await),
+        ] {
+            let (status, got) = parts(r.unwrap()).await;
+            match &want {
+                Ok(t) => assert_eq!((status, &got), (200, t), "{what} {sent}"),
+                // The first 20 that are wrong are named.
+                Err(m) if m.ends_with("; ") => {
+                    let said = got["error"]["message"].as_str().unwrap();
+                    assert!(status == 400 && said.starts_with(&format!("{what}: {m}seats[0] must be a whole number; ")), "{said}");
+                    assert!(said.contains("seats[18]") && said.ends_with("; and more") && !said.contains("seats[19]"), "{said}");
+                }
+                Err(m) => assert_eq!((status, got), (400, err("bad_request", &format!("{what}: {m}"))), "{what} {sent}"),
+            }
+        }
+        let all: Vec<String> = sent.split('&').filter_map(|kv| kv.strip_prefix("tags=")).map(String::from).collect();
+        let first = all.first().cloned().unwrap_or("-".into());
+        for (kind, body) in [(urlencoded, sent), (multipart, &*parted)] {
+            let got = parts(post(&format!("hand?{sent}"), kind, body).await.unwrap()).await;
+            assert_eq!(got, (200, json!([[[first], [first]], [all, all], [[], []]])), "{kind} {sent}");
+        }
+    }
+    srv.stop().await;
+}
+
 /// Only `at.email` and `at.page` make an Email and a Page.
 const TYPES_INSIDE: &str = r#"
 opaque type Email = { raw: Text } for at.email, at.raw
@@ -539,7 +635,7 @@ async fn promote_says_what_a_route_by_itself_can_not_take() {
     let src = r#"
 type Who = { name: Text }
 type Item = { title: Text }
-type Find = { q: List<Text> }
+type Find = { q: List<List<Text>> }
 fn mixed(list: Text, n: Int, b: Body<Item>): Text { list }
 fn raw(b: Body<Item>, whole: Text): Text { whole }
 fn who(w: Who): Text { w.name }

@@ -90,7 +90,7 @@ pub fn to_stream(req: &Value, content_type: &str) -> Value {
         Value::Obj(f) => (**f).clone(),
         _ => Fields::new(),
     };
-    for k in ["form", "files", crate::http::BODY_BYTES] {
+    for k in ["form", crate::http::FORM_ALL, "files", crate::http::BODY_BYTES] {
         f.shift_remove(k);
     }
     f.insert("body".into(), Value::text(""));
@@ -385,19 +385,14 @@ impl Runtime {
     /// The request with its files saved: `Request.form`, `Request.files` and `Request.file` read
     /// it as they read any form.
     fn receive_files(&self, req: &Value, body: &Reader) -> R<Value> {
-        let mut form = Fields::new();
+        let mut form = vec![];
         let mut files = vec![];
         let done = if multipart::is_form(&body.content_type) {
             let mut saving: Option<Saving> = None;
             body.events(|e| {
                 match e {
                     Event::Field { name, value: None } => return Ok(Err(field_too_large(&name))),
-                    // The first of a name wins, as in a form that is read whole.
-                    Event::Field { name, value: Some(v) } => {
-                        if !form.contains_key(name.as_str()) {
-                            form.insert(name.as_str().into(), Value::text(v));
-                        }
-                    }
+                    Event::Field { name, value: Some(v) } => form.push((name, v)),
                     Event::FileStart { field, filename, content_type } => saving = Some(Saving::new(self, &field, &filename, &content_type)),
                     Event::File(b) => {
                         if let Some(s) = &mut saving {
@@ -437,7 +432,7 @@ impl Runtime {
         f.shift_remove(STREAMED);
         f.shift_remove(crate::http::BODY_BYTES);
         f.insert("body".into(), Value::text(""));
-        f.insert("form".into(), Value::obj(form));
+        crate::http::keep_form(&mut f, form);
         f.insert("files".into(), Value::list(files));
         Ok(Value::ctor("Ok", vec![Value::obj(f)]))
     }

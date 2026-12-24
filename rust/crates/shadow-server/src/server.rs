@@ -1303,11 +1303,7 @@ fn evaluate(j: Job) -> EvalOut {
         && let Value::Obj(f) = &request
     {
         let mut f: Fields = (**f).clone();
-        let mut form = Fields::new();
-        for (k, v) in fields {
-            form.insert(k.as_str().into(), Value::text(v));
-        }
-        f.insert("form".into(), Value::obj(form));
+        shadow_runtime::http::keep_form(&mut f, fields.clone());
         f.insert("files".into(), Value::list(files.clone()));
         request = Value::obj(f);
     }

@@ -788,20 +788,28 @@ impl<'a> S<'a> {
         })
     }
 
-    /// A submitted form (field name to text) read into a record of type t; see typecheck form_dict.
+    /// A submitted form read into a record of type t; see typecheck form_dict. `fields` has the
+    /// text that was sent under each name, or a list of them if there were several.
     /// A field that it leaves out is its default. One that is empty is too, unless its type has a
     /// value for that, as a text does, and an `Option` is `None` then. One without a default must
     /// be there.
     fn read_form(&self, fields: &serde_json::Value, t: &Type) -> R<Value> {
-        let (Type::Named { h, args }, serde_json::Value::Object(got)) = (t, fields) else {
+        use serde_json::Value as J;
+        let (Type::Named { h, args }, J::Object(got)) = (t, fields) else {
             return Ok(read(Value::Unit, vec!["the form sent no fields".into()]));
         };
         let sh = self.seen.shape(t, h, args)?;
         let (mut f, mut wrong) = (Fields::new(), vec![]);
         for (n, ty) in sh.fields.record.iter().flatten() {
-            let sent = got.get(n).and_then(|x| x.as_str());
-            self.pay(STEP + sent.map_or(0, str::len))?;
+            let all: Vec<&str> = match got.get(n) {
+                Some(J::Array(all)) => all.iter().filter_map(J::as_str).collect(),
+                one => one.and_then(J::as_str).into_iter().collect(),
+            };
+            self.pay(all.iter().map(|sent| sent.len()).fold(STEP.saturating_mul(all.len().max(1)), usize::saturating_add))?;
+            let sent = all.first().copied();
             let v = match (ty, sent) {
+                (Type::List { a }, _) => Ok(self.every(n, &all, a, &mut wrong)?),
+                _ if all.len() > 1 => Err(format!("{n} takes 1 value, found {}", all.len())),
                 // Browsers leave out a box that isn't checked, whatever it was at first.
                 (Type::Bool, None) => Ok(Value::Bool(false)),
                 (Type::Option { a }, Some(sent)) if !js_trim(sent).is_empty() => self.field(n, sent, a)?.map(Value::some),
@@ -819,6 +827,25 @@ impl<'a> S<'a> {
             }
         }
         Ok(read(Value::rec(f), wrong))
+    }
+
+    /// All that was sent for the field `n` of a form, which is a list of `t`. What is empty counts
+    /// as left out, unless `t` has a value for that. What is wrong goes to `wrong`, and the list is
+    /// of no use then.
+    fn every(&self, n: &str, sent: &[&str], t: &Type, wrong: &mut Vec<String>) -> R<Value> {
+        let before = wrong.len();
+        let mut out = Vec::with_capacity(sent.len());
+        for (i, one) in sent.iter().enumerate() {
+            match self.field(&format!("{n}[{i}]"), one, t)? {
+                Ok(v) => out.push(v),
+                Err(_) if js_trim(one).is_empty() => {}
+                Err(m) => wrong.push(m),
+            }
+            if wrong.len() - before > WRONG {
+                break;
+            }
+        }
+        Ok(Value::list(out))
     }
 
     /// What was sent for the field `n` of a form, as a value of type `t`.

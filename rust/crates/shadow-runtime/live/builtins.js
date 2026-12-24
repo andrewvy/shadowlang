@@ -195,20 +195,29 @@ const sentAs = (read, around) => t => {
   }
   misread(said);
 };
+// All that was sent for a field that is a list. A blank is as if it was left out, unless the type has a value for it.
+const gap = {};
+const every = (all, read) => readParts(all, t => {
+  try { return read(t); } catch (e) { if (Text_trim(t) || !(e instanceof Misread)) throw e; return gap; }
+}, (_, i) => "[" + i + "]").filter(x => x !== gap);
 // A form's fields, as a record has them. Each has a name, what reads it, what a blank is, and its default: 0 a blank is read
-// as well, 1 it is as if it was left out, unless the type has a value for it, and 2 it is the None of an Option.
+// as well, 1 it is as if it was left out, unless the type has a value for it, 2 it is the None of an Option, and 3 the field
+// is a list. What was sent under a name is a text, or a list of them if there were several.
 const form = fields => got => {
   if (!isObject(got)) return tag("Err", "the form sent no fields");
   const out = {}, wrong = [];
   for (const [name, read, blank, ...by] of fields) {
-    const sent = Object.hasOwn(got, name) && typeof got[name] == "string" ? got[name] : null, ink = sent !== null && (!blank || Text_trim(sent));
+    const all = Object.hasOwn(got, name) ? [got[name]].flat().filter(t => typeof t == "string") : [];
+    const sent = all.length ? all[0] : null, ink = sent !== null && (!blank || Text_trim(sent));
     const none = () => by.length ? by[0] : blank === 2 ? null : misread(" is required");
     try {
-      if (ink) out[name] = some(read(sent));
+      if (blank === 3) out[name] = every(all, read);
+      else if (all.length > 1) misread(" takes 1 value, found " + all.length);
+      else if (ink) out[name] = some(read(sent));
       else if (sent === null) out[name] = none();
       else if (blank === 2) out[name] = null;
       else { const r = reading(read)(sent); out[name] = r.$ === "Ok" ? r.a[0] : none(); }
-    } catch (e) { if (!(e instanceof Misread)) throw e; wrong.push(name + e.wrong[0][1]); }
+    } catch (e) { if (!(e instanceof Misread)) throw e; for (const [at, says] of e.wrong) wrong.push(name + at + says); }
   }
   return wrong.length ? tag("Err", told(wrong)) : tag("Ok", out);
 };

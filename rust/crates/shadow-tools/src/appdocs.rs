@@ -44,19 +44,20 @@ pub struct Param {
 
 impl Param {
     /// Whether a request has to have it. Of a query's and a form's fields those without a default,
-    /// but a `Bool` that is left out is `false`, and an `Option` is `None`.
+    /// but a `Bool` that is left out is `false`, an `Option` is `None` and a `List` is empty.
     fn required(&self) -> bool {
-        self.place == "path" || !matches!(self.t, Type::Bool | Type::Option { .. }) && self.default.is_none()
+        self.place == "path" || !matches!(self.t, Type::Bool | Type::Option { .. } | Type::List { .. }) && self.default.is_none()
     }
 
     /// Whether what a request has there can be wrong for a typed handler, which is a 400: a body can
-    /// be any JSON, a number or a date can be neither, and a text missing.
+    /// be any JSON, a number or a date can be neither, and a field that takes one text can be missing
+    /// or sent twice.
     fn may_be_refused(&self) -> bool {
-        let t = if let Type::Option { a } = &self.t { a } else { &self.t };
-        match self.place.as_str() {
-            "body" => true,
-            "request" => false,
-            place => *t != Type::Text || place != "path" && self.required(),
+        match (self.place.as_str(), &self.t) {
+            ("body", _) => true,
+            ("request", _) | ("path", Type::Text) => false,
+            ("path", Type::Option { a }) | (_, Type::List { a }) => **a != Type::Text,
+            _ => true,
         }
     }
 }
@@ -247,9 +248,9 @@ fn params_of(wire: Wire, path: &str, params: &[Type], typed: bool, names: &dyn N
         Type::Named { h, args } => of(t).and_then(|td| FieldTypes::of(&td, h, args.as_deref().unwrap_or_default()).record).unwrap_or_default(),
         _ => vec![],
     };
-    // Browsers leave out a box that isn't checked, so a Bool that is left out is `false`.
+    // Browsers leave out a box that isn't checked, so a Bool that is left out is `false`, and a List empty.
     let given = |t: &Type, f: &str, ft: &Type| {
-        let default = wire.default_of(&*of(t)?, f, ft).filter(|_| *ft != Type::Bool)?;
+        let default = wire.default_of(&*of(t)?, f, ft).filter(|_| !matches!(ft, Type::Bool | Type::List { .. }))?;
         Some((default.shown(names), default.sent(wire)))
     };
     let mut named = vec![];

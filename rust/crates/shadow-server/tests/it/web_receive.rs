@@ -66,7 +66,8 @@ fn up.form(req: Request): Result<List<Text>, HttpError> / {Receive} { Request.re
 fn up.save(req: Request): Result<Text, HttpError> / {Db, Receive} {
   let sent = Files.receive(req)?;
   let files = List.map(Request.files(sent), fn(f: Upload) => "${f.field}/${f.filename}/${f.contentType}/${f.size}/${Files.save(f)}");
-  Ok(Option.withDefault(Request.form(sent, "title"), "untitled") ++ " " ++ Text.join(files, " "))
+  let tags = Text.join(List.map(Request.formAll(sent, "tag"), fn(t: Text) => "+" ++ t), "");
+  Ok(Option.withDefault(Request.form(sent, "title"), "untitled") ++ tags ++ " " ++ Text.join(files, " "))
 }
 fn up.file(req: Request): Response { Response.file(Option.withDefault(Request.param(req, "h"), ""), "application/octet-stream") }
 
@@ -254,6 +255,15 @@ async fn a_form_gives_its_fields_and_files_in_order() {
     assert_eq!(fx.post("/form", b"abc".to_vec()).await.0, 415);
     let cut = form("Trip", &[("a.mp4", b"abc")]);
     assert_eq!(fx.send("/form", FORM, cut[..cut.len() - 12].to_vec()).await.0, 400);
+    fx.srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_form_whose_files_are_saved_has_all_fields_of_a_name() {
+    let fx = start(web::local()).await;
+    let tag = |t: &str| format!("--edge\r\ncontent-disposition: form-data; name=\"tag\"\r\n\r\n{t}\r\n").into_bytes();
+    let body = [tag("sea"), tag("sun"), form("Trip", &[("a.mp4", b"abc")])].concat();
+    assert_eq!(fx.send("/save", FORM, body).await, (200, format!("Trip+sea+sun doc/a.mp4/video/mp4/3/{}", sha(b"abc"))));
     fx.srv.stop().await;
 }
 
