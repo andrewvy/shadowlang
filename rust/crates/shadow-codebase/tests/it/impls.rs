@@ -283,6 +283,36 @@ fn guarded(): Route { Route.with(guard, Router.routes([atMine()])) }";
 }
 
 #[tokio::test]
+async fn code_that_reads_a_form_follows_how_its_fields_are_read() {
+    let types = "type Sort = Newest | Oldest
+type Search = { q: Text, sort: Sort, then: Option<Sort> }
+type Page = { number: Int }";
+    let own = "impl Decode<Sort> { fn decode(j: Json): Result<Sort, Text> { match Json.text(j) { Some(\"new\") => Ok(Newest), _ => Ok(Oldest) } } }";
+    let code = "fn read(req: Request): Result<Search, HttpError> { Request.decodeQuery(req) }
+fn body(req: Request): Result<Search, HttpError> { Request.decode(req) }
+fn find(q: Query<Search>): Text { q.value.q }
+fn send(f: FormBody<Search>): Text { f.value.q }
+fn atFind(): Route { Route.get(\"/\", find) }
+fn atSend(): Route { Route.post(\"/\", send) }
+fn page(req: Request): Result<Page, HttpError> { Request.decodeQuery(req) }";
+    let again = "fn atFind(): Route { Route.get(\"/\", find) }";
+    follows(types, ("Decode.Sort", own), code, &["read", "body", "atFind", "atSend"], &["find", "send", "page"], again).await;
+
+    // The record's own way comes first, and then how its fields are read says nothing.
+    let types = format!("{types}\nimpl Form<Search> {{ fn fromForm(_j: Json): Result<Search, Text> {{ Err(\"no\") }} }}");
+    follows(&types, ("Decode.Sort", own), code, &["body"], &["read", "find", "send", "atFind", "atSend", "page"], again).await;
+
+    // One that goes leaves the code that has no other way to read its field.
+    let day = "opaque type Day = { n: Int } for Decode.Day, day.number\nfn day.number(d: Day): Int { d.n }";
+    let own = "impl Decode<Day> { fn decode(j: Json): Result<Day, Text> { match Json.int(j) { Some(n) => Ok(Day { n: n }), None => Err(\"no day\") } } }";
+    let code = "type On = { day: Day, or: Option<Day> }\nfn on(req: Request): Result<On, HttpError> { Request.decodeQuery(req) }";
+    let mut cb = codebase(&[&format!("{day}\n{own}"), code]).await;
+    let req = EditRequest { deletes: vec!["Decode.Day".into()], author: "agent:a".into(), intent: "x".into(), ..Default::default() };
+    let e = cb.edit("main", &req).await.map(|_| ()).map_err(|e| e.to_json().to_string()).unwrap_err();
+    assert!(e.contains("`Decode.Day` is still used, so nothing was deleted") && e.contains("on uses `Decode.Day`"), "{e}");
+}
+
+#[tokio::test]
 async fn what_can_no_longer_be_compared_leaves_its_code_as_a_todo() {
     let types = "type Key = { of: Int }
 type Box<a> = { v: a }

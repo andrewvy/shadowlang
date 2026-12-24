@@ -17,7 +17,7 @@ type Named = { name: Text, is: Text }
 type Program = { defs: List<Def>, entries: List<Text>, given: List<Named>, assets: List<Named>, effect: Text, builtins: Text, page: Text }
 
 /// What is known of the whole program: the functions and types that it reaches, how each symbol is written, and the functions
-/// that are used once. `page` is the name of `effect`.
+/// that are used once. `page` is the name of `effect`. A method of an impl has the type that this is for, as `of`.
 type World = { fns: Map<Text, Json>, types: Map<Text, Json>, known: Map<Text, Text>, once: List<Text>, given: List<Text>, effect: Text, page: Text, assets: Map<Text, Text> }
 
 /// Where an expression is. `names` holds what each binder is called, the innermost last, with its type;
@@ -71,7 +71,7 @@ fn resolved(e: Json, me: Text, with: List<Json>, given: Map<Text, Text>): Json /
     None => match kind(e) {
       "ref" => { only(e, ["k", "h", "d"]); match std.List.find(["identical", "dataFirst"], fn(name: Text) => std.Map.get(given, name) == Some(word(e, "h"))) { Some(name) => builtinAs(name, []), None => refOf(word(e, "h"), impls(e), "") } },
       "cref" => { only(e, ["k", "i", "d"]); refOf(beside(me, Option.withDefault(Json.int(get(e, "i")), 0)), impls(e), "") },
-      "dict" => match Option.andThen(Json.int(get(e, "i")), fn(i: Int) => List.get(with, i)) { Some(d) => d, None => Fail.fail("an impl is missing") },
+      "dict" => match Option.andThen(Json.int(get(e, "i")), fn(i: Int) => List.get(with, i)) { Some(d) => d, None => Fail.fail("an impl for a type with parameters, inside another type, does not run in the browser") },
       "derive" => { only(e, ["k", "trait", "ty", "d"]); Json.object(["k", "trait", "ty", "d"], [Json.from("derive"), get(e, "trait"), get(e, "ty"), Json.from(List.map(impls(e), fn(d: Json) => ready(word(e, "trait"), d)))]) },
       "method" => { only(e, ["k", "trait", "m", "d"]); methodOf(word(e, "trait"), word(e, "m"), all(get(e, "d")), given) },
       "builtin" => { only(e, ["k", "name", "d"]); builtinOf(word(e, "name"), impls(e), given) },
@@ -83,6 +83,11 @@ fn resolved(e: Json, me: Text, with: List<Json>, given: Map<Text, Text>): Json /
           "Text.of" => applied(leafOf("ToText", impls(f), given), args),
           "Html.attr" => attribute(std.List.first(args), applied(leafOf("AttributeValue", impls(f), given), std.List.drop(args, 1)), given),
           "Html.el" => element(args, given),
+          // The bytes of a text are all that is known of bytes here.
+          "Bytes.toList" => match std.List.first(args) {
+            Some(x) => if kind(x) == "call" && get(x, "f") == builtinAs("Bytes.fromText", []) { callOf(builtinAs("Text.utf8", []), items(x, "args")) } else { callOf(all(f), args) },
+            None => callOf(all(f), args),
+          },
           _ => callOf(all(f), args),
         }
       },
@@ -117,9 +122,9 @@ fn builtinOf(name: Text, d: List<Json>, given: Map<Text, Text>): Json / {Fail<Te
   }
 }
 
-/// An impl of Eq, Order, Show or Decode for a built-in, which only calls its one method.
+/// An impl of Eq, Order, Show or Decode for a built-in, which only calls its one method. A form's fields are read as in JSON.
 fn ready(of: Text, d: Json): Json / {Fail<Text>} {
-  let m = match of { "Eq" => "eq", "Order" => "compare", "Show" => "show", "Decode" => "decode", _ => "" };
+  let m = match of { "Eq" => "eq", "Order" => "compare", "Show" => "show", "Decode" => "decode", "Form" => "decode", _ => "" };
   if kind(d) == "ref" && m != "" { methodOf(of, m, d, std.Map.empty()) } else { d }
 }
 
@@ -432,6 +437,7 @@ fn answers(name: Text, args: List<Json>, s: Scope): Json {
     "List.max" => of("Option", within(arg(0))),
     "List.min" => of("Option", within(arg(0))),
     "Text.codePoints" => of("List", simply("Int")),
+    "Text.utf8" => of("List", simply("Int")),
     "Text.fromCodePoints" => of("Option", text),
     "Order.compare" => Json.object(["t", "h"], [Json.from("named"), Json.from("Ordering")]),
     "catch" => Json.object(["t", "h", "args"], [Json.from("named"), Json.from("Result"), Json.from([ret(arg(0)), unknown()])]),
@@ -611,7 +617,7 @@ fn builtinName(e: Json, s: Scope): Text / {Fail<Text>} {
         "Show.show" => showBy(d, w),
         "Decode.decode" => mark(w, "reading") ++ "(" ++ readBy(d, w) ++ ")",
         "Json.decode" => mark(w, "decode") ++ "(" ++ readBy(d, w) ++ ")",
-        "Form.fromForm" => mark(w, "form") ++ "(" ++ formOf(get(d, "ty"), w) ++ ")",
+        "Form.fromForm" => mark(w, "form") ++ "(" ++ formOf(get(d, "ty"), items(d, "d"), w) ++ ")",
         "Json.from" => if kind(d) == "derive" && items(d, "d") == [] { named(s, name) } else { Fail.fail("an Encode of its own does not run in the browser") },
         "Json.encode" => if kind(d) == "derive" && items(d, "d") == [] { named(s, name) } else { Fail.fail("an Encode of its own does not run in the browser") },
         _ => Fail.fail(name ++ " does not run in the browser"),
@@ -620,16 +626,41 @@ fn builtinName(e: Json, s: Scope): Text / {Fail<Text>} {
   }
 }
 
-/// The fields of a form's record, each with what it is read as: 0 a Text, 1 an Int, 2 a Bool, 3 a Text and 4 an Int that may be missing.
-/// Then its default, but for a Bool: browsers leave out a box that isn't checked, whatever it was at first.
-fn formOf(t: Json, w: World): Text / {Fail<Text>} {
-  let kinds = fn(x: Json) => match head(x) { "Text" => "0", "Int" => "1", "Bool" => "2", "Option" => if head(within(x)) == "Int" { "4" } else { "3" }, _ => Fail.fail("a form's field that is a " ++ head(x) ++ " does not run in the browser") };
+/// The fields of a form's record, as `form` in builtins.js takes them: what reads each, what a blank is, and its default.
+/// Browsers leave out a box that isn't checked, whatever it was at first, so that a Bool that is left out is false.
+fn formOf(t: Json, d: List<Json>, w: World): Text / {Fail<Text>} {
   "[" ++ Text.join(List.map(items(declared(w, t), "record"), fn(f: Json) => {
     let name = Option.withDefault(textAt(f, 0), "");
     let x = fieldType(w, t, name);
-    let default = if head(x) == "Bool" { None } else { defaultOf(t, name, x, w) };
-    "[" ++ quoted(name) ++ "," ++ kinds(x) ++ (match default { Some(js) => "," ++ js, None => "" }) ++ "]"
+    let blank = match head(x) { "Option" => "2", "Text" => "0", "Bool" => "0", _ => "1" };
+    let one = if blank == "2" { within(x) } else { x };
+    let read = match head(one) {
+      "Text" => "t=>t",
+      "Int" => mark(w, "sentInt"),
+      "Bool" => mark(w, "sentBool"),
+      "named" => mark(w, "sentAs") ++ "(" ++ readInside(one, d, w) ++ (match head(onlyIn(one, w)) { "Int" => ",1", "Bool" => ",2", _ => "" }) ++ ")",
+      other => Fail.fail("a form's field that is a " ++ other ++ " does not run in the browser"),
+    };
+    let default = if head(x) == "Bool" { Some("false") } else { defaultOf(t, name, x, w) };
+    "[" ++ Text.join(List.concat([quoted(name), read, blank], match default { Some(js) => [js], None => [] }), ",") ++ "]"
   }), ",") ++ "]"
+}
+
+/// What reads a `t` that a type holds: its own impl, if that is among `d`, or what it looks like.
+fn readInside(t: Json, d: List<Json>, w: World): Text / {Fail<Text>} {
+  let same = fn(p: std.Pair<Json, Json>) => head(p.first) == "param" || p.first == p.second;
+  let own = std.List.find(d, fn(i: Json) => match Option.andThen(Option.andThen(Json.get(i, "h"), Json.text), fn(h: Text) => Option.andThen(std.Map.get(w.fns, h), fn(f: Json) => Json.get(f, "of"))) {
+    Some(of) => hashOf(of) == hashOf(t) && std.List.all(std.List.zip(items(of, "args"), items(t, "args")), same),
+    None => false,
+  });
+  match own { Some(i) => readBy(i, w), None => shaped("Decode", t, [], w, 0) }
+}
+
+/// What a `t` holds, if that is one value.
+fn onlyIn(t: Json, w: World): Json {
+  let is = declared(w, t);
+  let held = List.concat(std.List.filterMap(items(is, "record"), fn(f: Json) => Json.at(f, 1)), std.List.flatMap(items(is, "variants"), fn(v: Json) => Option.withDefault(Option.andThen(Json.at(v, 1), Json.list), [])));
+  match std.List.first(held) { Some(x) => if List.length(held) == 1 { filled(x, given(t), t) } else { unknown() }, None => unknown() }
 }
 
 /// JavaScript, and how tight it holds together: 0 between commas, 1 `??`, 2 `||`, 3 `&&`, 4 `==`, 5 `<`, 6 `+`, 7 `!`, 8 all the rest.
@@ -1290,7 +1321,8 @@ fn reach(defs: Map<Text, Text>, given: Map<Text, Text>, seen: Found, ref: Json):
     let m = word(ref, "m");
     let body = if m == "" { whole } else { method(whole, m) };
     let used = refs(body);
-    let own = Json.object(["sig", "body"], [if m == "" { get(core, "sig") } else { unknown() }, body]);
+    let sig = get(core, "sig");
+    let own = if m == "" { Json.object(["sig", "body"], [sig, body]) } else { Json.object(["of", "body"], [Option.withDefault(std.List.first(items(ret(sig), "args")), unknown()), body]) };
     let names = List.map(used, fn(r: Json) => Option.withDefault(Option.andThen(Json.get(r, "h"), Json.text), ""));
     List.fold(used, Found { fns: std.Map.insert(seen.fns, name, own), refs: List.concat(seen.refs, names) }, fn(f: Found, r: Json) => reach(defs, given, f, r))
   }

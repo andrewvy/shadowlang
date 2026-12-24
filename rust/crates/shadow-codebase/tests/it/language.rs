@@ -974,6 +974,83 @@ async fn bad_decodes_say_what_to_write() {
     assert!(e.contains("`S` has no `Form`") && e.contains("a query parameter is text") && e.contains("`tags: List<Text>`"), "{e}");
 }
 
+/// A field of a form or a query is a text, a number, yes or no, or what `Decode` reads from one.
+#[tokio::test]
+async fn a_form_has_fields_that_are_read_from_a_text_or_a_number() {
+    let mut cb = codebase().await;
+    let types = r#"
+opaque type Day = { n: Int } for Decode.Day
+impl Decode<Day> { fn decode(j: Json): Result<Day, Text> { match Json.int(j) { Some(n) => Ok(Day { n: n }), None => Err("no day") } } }
+type Kind = New | Used
+type Size = Small | Of(Int)
+type Point = { x: Int, y: Int }
+opaque type Token = { raw: Text } for token.of
+fn token.of(raw: Text): Token { Token { raw: raw } }
+
+// One for every `Upto`, one that needs more of what is inside, and one that reads a whole form.
+type Upto<a> = { most: a }
+impl<a: Decode + Order> Decode<Upto<a>> { fn decode(j: Json): Result<Upto<a>, Text> { let of: a = Decode.decode(j)?; Ok(Upto { most: of }) } }
+type Line<a> = { of: a }
+impl<a: Form> Decode<Line<a>> { fn decode(j: Json): Result<Line<a>, Text> { let of: a = Form.fromForm(j)?; Ok(Line { of: of }) } }
+type Span<a> = { from: a, until: Option<a> }
+
+// What these are written as is no text.
+type Level = Low | High
+impl Encode<Level> { fn encode(_l: Level): Json { Json.object([], []) } }
+impl Decode<Level> { fn decode(j: Json): Result<Level, Text> { if Json.keys(j) == [] { Ok(Low) } else { Err("no level") } } }
+opaque type Bag = { items: List<Text> } for Encode.Bag, Decode.Bag
+impl Encode<Bag> { fn encode(b: Bag): Json { Json.from(b.items) } }
+impl Decode<Bag> { fn decode(j: Json): Result<Bag, Text> { let items: List<Text> = Decode.decode(j)?; Ok(Bag { items: items }) } }
+"#;
+    assert_eq!(edit(&mut cb, types).await, Ok(false));
+    let fine = r#"
+type Find = { q: Text, n: Option<Int>, day: Day, or: Option<Day>, kind: Kind, was: Option<Kind>, sold: Option<Bool>, most: Upto<Int> }
+type Ends = { span: Line<Span<Day>>, few: Upto<Upto<Int>> }
+fn byQuery(req: Request): Result<Find, HttpError> { Request.decodeQuery(req) }
+fn byBody(f: FormBody<Span<Kind>>): Text { "" }
+fn byPath(p: Path<Span<Day>>): Text { "" }
+fn all(): Router { Router.routes([Route.post("/", byBody), Route.get("/:from/:until", byPath)]) }
+fn ends(j: Json): Result<Ends, Text> { Form.fromForm(j) }
+fn plain(j: Json): Result<Span<Text>, Text> { Form.fromForm(j) }
+fn passed<a: Form>(j: Json): Result<a, Text> { Form.fromForm(j) }
+fn through(j: Json): Result<Span<Day>, Text> { passed(j) }
+"#;
+    assert_eq!(edit(&mut cb, fine).await, Ok(false));
+    round_trips(&mut cb, &["byQuery", "all", "ends", "plain", "through"]).await;
+
+    // Each field that is none of these is named, and why a closed type can't be read.
+    for (ty, notes) in [
+        ("Point", &["`f: Point`"][..]),
+        ("Size", &["`f: Size`"]),
+        ("List<Kind>", &["`f: List<Kind>`"]),
+        ("Option<Option<Day>>", &["`f: Option<Option<Day>>`"]),
+        ("Json", &["`f: Json`"]),
+        ("Bag", &["`f: Bag`"]),
+        ("Option<Level>", &["`f: Option<Level>`"]),
+        ("Option<Token>", &["`f: Option<Token>`", "would build `Token` without the functions the type names"]),
+    ] {
+        let e = edit_err(&mut cb, &format!("type F = {{ f: {ty}, day: Day }}\nfn a(req: Request): Result<F, HttpError> {{ Request.decodeQuery(req) }}")).await;
+        for part in notes {
+            assert!(e.contains(part) && !e.contains("`day: Day`"), "{ty}: {part}\n{e}");
+        }
+        assert_eq!(e.contains("without the functions the type names"), ty.contains("Token"), "{ty}\n{e}");
+    }
+    let e = edit_err(&mut cb, "type F = { f: Size }\nfn a(b: FormBody<F>): Text { \"\" }\nfn r(): Route { Route.post(\"/\", a) }").await;
+    for part in
+        ["a form field is text", "each is a Text, an Int, a Bool, a type whose constructors take no arguments, one with an `impl Decode` such as `std.Date`"]
+    {
+        assert!(e.contains(part), "{part}\n{e}");
+    }
+    // What a function is generic over can be anything.
+    let e = edit_err(&mut cb, "fn a<k: Decode>(j: Json): Result<Span<k>, Text> { Form.fromForm(j) }").await;
+    assert!(e.contains("`from: k` and `until: Option<k>`"), "{e}");
+    // One that is made with itself has no end.
+    let e = edit_err(&mut cb, "type Node = { n: Int, l: Line<Node> }\nfn a(j: Json): Result<Node, Text> { Form.fromForm(j) }").await;
+    for part in ["S0323", "`Node` has no `Form` from its structure", "its `Form` is made with its `Decode`, which is made with its `Form`"] {
+        assert!(e.contains(part), "{part}\n{e}");
+    }
+}
+
 #[tokio::test]
 async fn an_effect_and_a_trait_have_no_parameter_for_effects() {
     let mut cb = codebase().await;

@@ -237,7 +237,9 @@ impl Codebase {
     /// types inside.
     pub(crate) fn goes_by_structure<'a>(&'a self, trait_: &str, ty: &Type, inside: &[Arc<TermDef>], keys: impl Iterator<Item = &'a String>) -> bool {
         let has: Vec<String> = inside.iter().filter_map(|d| impl_key(d)).collect();
-        let mut holders = self.holders(keys.filter(|k| k.split_once('|').is_some_and(|(t, _)| t == trait_) && !has.contains(k)));
+        // A form is a record that is read in its own way, with fields that are read as in JSON.
+        let by = |h: &str| if trait_ == "Form" && !matches!(ty, Type::Named { h: whole, .. } if whole == h) { "Decode" } else { trait_ };
+        let mut holders = self.holders(keys.filter(|k| k.split_once('|').is_some_and(|(t, h)| t == by(h)) && !has.contains(k)));
         if matches!(trait_, "Respond" | "Extract") {
             // How a value is answered or taken from a request says nothing of one that holds it.
             return matches!(ty, Type::Named { h, .. } if holders.heads.contains(h.as_str()));
