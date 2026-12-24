@@ -14,7 +14,7 @@ are written as `%XX`.
 
 | | Format 1 | Format 2 (new workspaces, or `shadow store upgrade`) |
 | --- | --- | --- |
-| Definitions, namespaces, patches | one loose JSON object each (`defs/<hash>`, `ns/<hash>`, `patches/<hash>`) | written in packs (`packs/sh2_<sha256 hex>`), listed in `packs/index`; loose objects still read |
+| Definitions, namespaces, patches | one loose JSON object each (`defs/<hash>`, `ns/<hash>`, `patches/<hash>`) | written in packs (`packs/sh2_<sha256 hex>`), found by `packs/index` and its lists; loose objects still read |
 | A namespace | the whole map of names each time | the whole map, or the change from an earlier one |
 | Reading a codebase cold | one GET per definition | the index and one GET per pack |
 | An edit's upload | one PUT per new object | one pack and the index |
@@ -66,11 +66,42 @@ name. A future dictionary can therefore come in without breaking stores written 
 `packs/index` is the one object of format 2 that changes, always by compare-and-swap:
 
 ```json
-{ "v": 1,
+{ "v": 2,
   "dicts": ["sh2_<64 hex>"],
-  "packs": { "sh2_<64 hex>": { "size": 105338, "keys": ["defs/sh1_...", "ns/sh1_..."] } },
-  "retired": [ { "at": 1766217600000, "packs": ["sh2_<64 hex>"], "loose": ["defs/sh1_..."] } ] }
+  "packs": { "sh2_<64 hex>": { "size": 1195, "keys": ["defs/sh2_...", "ns/sh2_..."] } },
+  "lists": ["sh2_<64 hex>"],
+  "retired": [ { "at": 1766217600000, "packs": ["sh2_<64 hex>"], "lists": ["sh2_<64 hex>"], "loose": ["defs/sh2_..."] } ],
+  "older": "sh2_<64 hex>" }
 ```
+
+Every command reads the index and every write replaces it, so it stays small however much the store
+holds: it has only the keys of the newest packs itself, 256 at most. The keys of all others are in
+its [lists](#lists). `retired` says what others took the place of, for a repack to delete. Once
+that is more than 256 names, they go into a record that never changes either
+(`{"v":1,"retired":[...],"older":"..."}`), and `older` names the last of those.
+
+An index without `lists`, `older` and retired lists is version 1. That is all that builds from
+before the lists read. They refuse version 2, and say that `shadow` needs an update. This build
+reads both, and gives lists only to an index that has some already.
+
+### Lists
+
+A list says which pack holds each of many objects, about 36 bytes for each. It is stored like a
+pack, as `packs/sh2_<sha256 hex of its bytes>` (`rust/crates/shadow-store/src/keylist.rs`):
+
+```
+magic "SHLS" | version u8 (1)
+packs:  count u32, then per pack, by name: name length u8, name (UTF-8), bytes as stored u64
+kinds:  count u32, then per kind: length u8, what its keys start with (UTF-8, `defs/sh2_`),
+        bytes of a digest u8, key count u32
+keys:   the keys of one kind after another, each kind's in order: digest | place of the pack u32
+others: count u32, then per key that doesn't end in a digest, in order: key length u16, key, place u32
+```
+
+A list never changes, so whoever has one never reads it again. A write moves packs into a new list
+where the index has too many keys, and puts eight lists of about the same length together, so that a
+store with a million objects has a few dozen lists. A list that another took the place of is retired,
+like a pack.
 
 `meta/format` holds `2` once a store is upgraded. Without it a store is format 1, and every call
 goes straight through to it.
@@ -83,7 +114,7 @@ loose as before. The pack is created (create-only), then added to the index by c
 two writers that race both retry until both packs are listed, and neither returns before its
 pack is in the index. So a branch pointer, moved only after the batch is written, never names
 code another reader can't find. An edit therefore writes the pack, the index and the branch
-pointer.
+pointer, and now and then a list, which it stores before the index that names it.
 
 When there are eight or more packs under 512 KB, the next write folds them into its own pack and
 marks them retired, so the number of packs stays small without anyone running `repack`.
@@ -97,11 +128,12 @@ first other read a command makes, such as its branch pointer). After that:
 
 1. a key in the index is read from its pack, which is fetched whole. The packs used last stay in
    memory, 64 MiB for all the stores of a process;
-2. any other key is read loose (objects written before the upgrade, or by an older build);
-3. a key found nowhere makes it read the index once more, since another writer may have added a
+2. the first key that isn't there makes it read the lists, all at once, which stay in memory too;
+3. any other key is read loose (objects written before the upgrade, or by an older build);
+4. a key found nowhere makes it read the index once more, since another writer may have added a
    pack since, and a long-running server would otherwise miss it.
 
-`list` returns the keys in the index and the loose keys together.
+`list` returns the keys of the index and its lists and the loose keys together.
 
 Locally (a workspace folder, or `SHADOW_HOME/cache` in front of a remote store) packs are files
 like any other object. The cache keeps `packs/` and `dicts/` too, and serves a cached copy only
@@ -293,10 +325,13 @@ environments may read it, since it lists code only. With `If-None-Match` equal t
 tag, the Hub answers 304 and no body. A client sends that when it reads the index again, after
 finding an object missing. Clients never write the index: only the Hub does, in step 8.
 
+A client asks with `?v=2` when it reads lists. Without that, an index that has some comes as version
+1, which lists every pack with its keys (`PackHost::index_for`), for builds from before the lists.
+
 ### `GET /v1/packs/<name>` and `GET /v1/dicts/<name>`
 
-The bytes of a pack or a dictionary (`PackHost::pack`, `PackHost::dictionary`). The name is 64
-lowercase hex characters (anything else gets 404). The answer has read scope and
+The bytes of a pack, a list or a dictionary (`PackHost::pack`, `PackHost::dictionary`). The name is
+`sh2_` and 64 lowercase hex characters (anything else gets 404). The answer has read scope and
 `cache-control: private, max-age=31536000, immutable` (private: a pack is a project's code, and
 only its tokens may read it). The client checks the bytes against the
 name, and then each object against its key, so a Hub (or anything between it and the client)
@@ -349,9 +384,9 @@ request per definition.
 `shadow store repack` packs every live pack and every loose code object not yet in a pack into
 one new pack, and lists what it replaced as retired with the time. Then it deletes whatever was
 retired longer ago than the grace period (`--grace`, a day by default, like `gc`'s floor):
-retired packs, and loose objects that are still in a live pack. A reader that loaded the index
-just before a repack can still read the old packs for that long. Deleted entries are dropped
-from `retired`.
+retired packs and lists, and loose objects that are still in a live pack. A reader that loaded
+the index just before a repack can still read the old packs for that long. Deleted entries are
+dropped from `retired`, and records with nothing left to delete are deleted too.
 
 `repack --grace 0` deletes at once; use it only when nothing else is reading the store.
 

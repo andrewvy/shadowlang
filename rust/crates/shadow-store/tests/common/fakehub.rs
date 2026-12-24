@@ -144,6 +144,7 @@ async fn route(
     hdr: &(dyn Fn(&str) -> Option<String> + Sync),
 ) -> Response<Body> {
     let fail = |e: shadow_store::StoreError| error(500, "store", &e.to_string());
+    let query = |name: &str| url::form_urlencoded::parse(parts.uri.query()?.as_bytes()).find(|(k, _)| k == name).map(|(_, v)| v.into_owned());
     if path == "/v1/info" {
         let mut info = json!({ "guarded": true, "version": 1 });
         if sh.packs
@@ -187,8 +188,7 @@ async fn route(
         };
     }
     if path == "/v1/list" && method == "GET" {
-        let q: BTreeMap<String, String> = parts.uri.query().map(|q| url::form_urlencoded::parse(q.as_bytes()).into_owned().collect()).unwrap_or_default();
-        return match sh.view.list(q.get("prefix").map(String::as_str).unwrap_or("")).await {
+        return match sh.view.list(&query("prefix").unwrap_or_default()).await {
             Ok(k) => json_reply(200, &json!(k)),
             Err(e) => fail(e),
         };
@@ -227,9 +227,13 @@ async fn route(
             };
         }
         if path == "/v1/packs/index" && method == "GET" {
+            let version = query("v").and_then(|v| v.parse().ok()).unwrap_or(1);
             return match sh.host.index().await {
                 Ok(Some(o)) if hdr("if-none-match").map(|m| m.replace('"', "")) == Some(o.etag.clone()) => reply(304, &[], ""),
-                Ok(Some(o)) => reply(200, &[("etag", format!("\"{}\"", o.etag)), ("content-type", "application/json".into())], o.body),
+                Ok(Some(o)) => match sh.host.index_for(version, o.body).await {
+                    Ok(body) => reply(200, &[("etag", format!("\"{}\"", o.etag)), ("content-type", "application/json".into())], body),
+                    Err(e) => fail(e),
+                },
                 Ok(None) => reply(404, &[], ""),
                 Err(e) => fail(e),
             };

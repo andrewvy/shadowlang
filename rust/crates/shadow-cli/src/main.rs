@@ -2397,17 +2397,16 @@ async fn finish_when_approved(ws: &mut Workspace, a: &Args, json: bool, e: &Shad
 
 async fn verify(dir: PathBuf) -> R<()> {
     let fs = FsStore::open(&dir).map_err(|e| err("io", format!("{}: {e}", dir.display())))?;
-    // Packed objects (format 2) are checked like loose ones, and each pack against its name.
+    // Packed objects (format 2) are checked like loose ones, and each pack and list against its name.
     let store: Arc<dyn shadow_store::ObjectStore> = Arc::new(shadow_store::packed::PackedStore::new(Arc::new(shadow_store::DirStore(fs))));
     let io = |e: shadow_store::StoreError| err("io", e.to_string());
     let keys = store.list("").await.map_err(io)?;
     let mut bad = 0;
     for key in &keys {
-        if let Some(want) = shadow_store::cache::content_named(key) {
+        if shadow_store::packed::is_pack_object(key) {
             let Some(b) = store.get_bytes(key).await.map_err(io)? else { continue };
-            let ok = shadow_store::pack::has_content_name(want, &b) && (key.starts_with("dicts/") || shadow_store::pack::Pack::parse(b).is_ok());
-            if !ok {
-                eprintln!("{key}: does not hash to its name or is not a pack");
+            if let Err(e) = shadow_store::packed::check_pack_object(key, b) {
+                eprintln!("{e}");
                 bad += 1;
             }
             continue;
@@ -2417,6 +2416,11 @@ async fn verify(dir: PathBuf) -> R<()> {
         }
         let o = match store.get(key).await {
             Ok(Some(o)) => o,
+            Ok(None) if shadow_store::packed::is_packed_key(key) => {
+                eprintln!("{key}: the pack that the index names doesn't have it");
+                bad += 1;
+                continue;
+            }
             Ok(None) => continue,
             Err(e) => {
                 eprintln!("{key}: {e}");

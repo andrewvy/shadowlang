@@ -289,11 +289,12 @@ impl HttpStore {
         self.info.get_or_try_init(|| self.ask_info()).await
     }
 
-    /// `GET /v1/packs/index`, conditional on the copy read last.
+    /// `GET /v1/packs/index`, conditional on the copy read last. A Hub from before the lists
+    /// takes no notice of the version, and has none.
     async fn pack_index(&self) -> Result<Option<StoredObject>> {
         let last = self.index.lock().unwrap().clone();
         let cond: Vec<(&str, String)> = last.iter().map(|l| ("if-none-match", format!("\"{}\"", l.etag))).collect();
-        let r = self.req(reqwest::Method::GET, "/v1/packs/index", None, &cond).await?;
+        let r = self.req(reqwest::Method::GET, &format!("/v1/packs/index?v={}", crate::index::VERSION), None, &cond).await?;
         match r.status {
             304 if last.is_some() => Ok(last),
             404 => Ok(None),

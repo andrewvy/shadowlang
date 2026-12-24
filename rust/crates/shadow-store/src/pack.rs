@@ -246,25 +246,29 @@ impl std::fmt::Debug for Pack {
     }
 }
 
-struct Reader<'a> {
-    b: &'a [u8],
-    at: usize,
+/// Reads one part after another (integers little-endian), never past the end.
+pub(crate) struct Reader<'a> {
+    pub(crate) b: &'a [u8],
+    pub(crate) at: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], PackError> {
+    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8], PackError> {
         let end = self.at.checked_add(n).filter(|e| *e <= self.b.len()).ok_or_else(|| bad("the index runs past its end"))?;
         let s = &self.b[self.at..end];
         self.at = end;
         Ok(s)
     }
-    fn u16(&mut self) -> Result<u16, PackError> {
+    pub(crate) fn u8(&mut self) -> Result<u8, PackError> {
+        Ok(self.take(1)?[0])
+    }
+    pub(crate) fn u16(&mut self) -> Result<u16, PackError> {
         Ok(u16::from_le_bytes(self.take(2)?.try_into().expect("2 bytes")))
     }
-    fn u32(&mut self) -> Result<u32, PackError> {
+    pub(crate) fn u32(&mut self) -> Result<u32, PackError> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("4 bytes")))
     }
-    fn u64(&mut self) -> Result<u64, PackError> {
+    pub(crate) fn u64(&mut self) -> Result<u64, PackError> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().expect("8 bytes")))
     }
     fn object(&mut self) -> Result<(&'a str, Entry), PackError> {

@@ -73,7 +73,7 @@ async fn namespace_sizes() -> (usize, usize, usize) {
     upgrade(mem.clone()).await.expect("upgrade");
     let store = packed(mem.clone());
     seed_into(store.clone()).await;
-    let ix: shadow_store::packed::PackIndex = serde_json::from_str(&mem.get(shadow_store::packed::INDEX_KEY).await.unwrap().unwrap().body).unwrap();
+    let ix = shadow_store::packed::PackedStore::new(mem.clone()).index().await.unwrap();
     let d = pack::builtin_dictionary();
     let (mut whole, mut stored, mut n) = (0, 0, 0);
     for id in ix.packs.keys() {
@@ -295,7 +295,7 @@ async fn local(n: usize, dir: PathBuf) {
     let read = t.elapsed();
     let size: u64 = std::fs::read_dir(packs.join("packs")).unwrap().flatten().map(|e| e.metadata().map(|m| m.len()).unwrap_or(0)).sum();
     println!("packs   write {}   read all {}   {} MB", ms(write), ms(read), size / (1024 * 1024));
-    // An edit's write into that store: a few objects, so a small pack and the whole index again.
+    // An edit's write into that store: a few objects, so a small pack and the index again.
     let edit: Vec<(String, String)> = items.iter().take(3).map(|(k, b)| (k.replacen('/', "/edit", 1), b.replacen('{', r#"{"edit":1,"#, 1))).collect();
     let p = packed(Arc::new(DirStore::open(&packs).unwrap()));
     p.get(&keys[0]).await.unwrap();

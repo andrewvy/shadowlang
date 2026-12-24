@@ -16,6 +16,10 @@ pub mod cache;
 pub mod check;
 #[cfg_attr(target_family = "wasm", path = "http_none.rs")]
 pub mod http;
+#[cfg(not(target_family = "wasm"))]
+pub mod index;
+#[cfg(not(target_family = "wasm"))]
+pub mod keylist;
 pub mod latency;
 pub mod nsdelta;
 #[cfg(not(target_family = "wasm"))]
