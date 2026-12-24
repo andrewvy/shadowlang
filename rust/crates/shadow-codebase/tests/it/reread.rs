@@ -119,6 +119,23 @@ table goods: Table<Text, Thing> { from ThingV1 up up down back }";
 }
 
 #[tokio::test]
+async fn effects_keep_their_order_when_one_changes() {
+    // Hashes put them in order, and a change gives an effect, or the type that it names, a new one.
+    let code = "effect Users { fn save(name: Text): Unit }\neffect Mailer { fn send(to: Text): Unit }\ntype Full = { size: Int }
+type Steps = { first: fn(Text) -> Text / {Users, Mailer} }
+fn signUp(name: Text): Text / {Users, Mailer} { Users.save(name); Mailer.send(name); name }
+fn stop(f: Full): Text / {Mailer, Fail<Full>} { Mailer.send(\"x\"); Fail.fail(f) }
+fn runs(s: Steps): Text / {Users, Mailer} { s.first(\"x\") ++ signUp(\"y\") }";
+    let mut cb = saved(&[source(code)]).await;
+    for i in 0..8 {
+        let next = format!("effect Users {{ fn save(name: Text): Unit fn more{i}(n: Int): Int }}\ntype Full = {{ size: Int, more{i}: Int }}");
+        cb.edit("main", &source(&next)).await.unwrap();
+        assert_eq!(unread(&mut cb).await, [], "{i}");
+        assert_eq!(misread(&mut cb).await, None, "{i}");
+    }
+}
+
+#[tokio::test]
 async fn code_that_its_text_does_not_give_is_found() {
     // It was left on the version that it was written for.
     let mut cb = saved(&[
