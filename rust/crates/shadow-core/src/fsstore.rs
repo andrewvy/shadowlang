@@ -5,6 +5,7 @@
 //! serialize the way S3 serializes conditional writes to one key.
 
 use crate::hash::etag_of;
+use crate::key;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, ErrorKind, Read};
@@ -270,19 +271,6 @@ mod by_name {
     }
 }
 
-/// Windows file names cannot contain ':' (it selects an NTFS alternate data
-/// stream), and principals such as "human:you" appear in keys. On Windows,
-/// '%' and ':' are escaped in file names.
-const ESCAPE_FS_KEYS: bool = cfg!(windows);
-
-pub fn encode_fs_key(key: &str) -> String {
-    if ESCAPE_FS_KEYS { key.replace('%', "%25").replace(':', "%3A") } else { key.to_string() }
-}
-
-pub fn decode_fs_key(name: &str) -> String {
-    if ESCAPE_FS_KEYS { name.replace("%3A", ":").replace("%25", "%") } else { name.to_string() }
-}
-
 fn unique_suffix() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
@@ -290,10 +278,16 @@ fn unique_suffix() -> String {
     format!("{}.{:x}{:x}", std::process::id(), nanos, N.fetch_add(1, Ordering::Relaxed))
 }
 
+/// Whether a file of this name is one that the store has for itself while it writes, beside the
+/// objects' files. No listing has it.
+pub fn is_own(name: &str) -> bool {
+    name.ends_with(".lock") || name.ends_with(".tmp")
+}
+
 /// Whether a read failed because there is no such object: nothing at all, or a folder that other
-/// keys are in, or a key where its own folder would be.
+/// keys are in, or a key where its own folder would be, or a name that is too long for a file.
 fn is_nothing(e: &io::Error, path: &Path) -> bool {
-    matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) || path.is_dir()
+    matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidFilename) || path.is_dir()
 }
 
 impl FsStore {
@@ -307,15 +301,20 @@ impl FsStore {
         &self.root
     }
 
-    fn file(&self, key: &str) -> io::Result<PathBuf> {
-        if key.contains("..") {
-            return Err(io::Error::new(ErrorKind::InvalidInput, format!("bad key {key}")));
-        }
-        Ok(self.root.join(encode_fs_key(key)))
+    /// Where in the store's folder a key's file is. None for a text that is no key: as a path it
+    /// could lead to the file of another key, or out of the folder. Nothing is stored under it.
+    fn file(&self, key: &str) -> Option<PathBuf> {
+        let named = || if cfg!(windows) { key::to_windows(key) } else { key.to_string() };
+        key::is_plain(key).then(|| self.root.join(named()))
+    }
+
+    /// The same for a write, which has to put it somewhere.
+    fn file_to_write(&self, key: &str) -> io::Result<PathBuf> {
+        self.file(key).ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, format!("bad key {key:?}")))
     }
 
     pub fn get(&self, key: &str) -> io::Result<Option<StoredObject>> {
-        let path = self.file(key)?;
+        let Some(path) = self.file(key) else { return Ok(None) };
         let known = self.memory.lock().unwrap().get(key).cloned();
         if let Some(r) = known {
             match Stamp::at(&path) {
@@ -416,9 +415,10 @@ impl FsStore {
     /// The bytes of an object that need not be text (a pack, a dictionary). Not remembered:
     /// such objects are large and read once.
     pub fn get_bytes(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
-        match fs::read(self.file(key)?) {
+        let Some(path) = self.file(key) else { return Ok(None) };
+        match fs::read(&path) {
             Ok(b) => Ok(Some(b)),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) if is_nothing(&e, &path) => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -430,7 +430,7 @@ impl FsStore {
 
     /// Create-only write; `text` is the body as text, to remember it for reads.
     fn create(&self, key: &str, body: &[u8], text: Option<&str>) -> io::Result<bool> {
-        let f = self.file(key)?;
+        let f = self.file_to_write(key)?;
         // Already there (an edit stores again every definition it re-derives, most of them
         // unchanged): one look instead of writing a temporary file to link and delete. A file
         // that appears after this look still makes the link below fail.
@@ -459,7 +459,7 @@ impl FsStore {
     /// Compare-and-swap. `etag == None` means "only if the key does not exist".
     /// Returns the new etag, or None when the precondition failed.
     pub fn put_if_match(&self, key: &str, body: &str, etag: Option<&str>) -> io::Result<Option<String>> {
-        let f = self.file(key)?;
+        let f = self.file_to_write(key)?;
         if let Some(dir) = f.parent() {
             fs::create_dir_all(dir)?;
         }
@@ -520,6 +520,14 @@ impl FsStore {
     /// before its last `/`), so listing a table's rows reads that table's folder, not the
     /// whole store.
     pub fn list(&self, prefix: &str) -> io::Result<Vec<String>> {
+        let start = match prefix.rsplit_once('/') {
+            None => self.root.clone(),
+            Some((folder, _)) => match self.file(folder) {
+                Some(folder) => folder,
+                // No key begins like that.
+                None => return Ok(vec![]),
+            },
+        };
         #[cfg(windows)]
         let by_name = by_name::get();
         #[cfg(windows)]
@@ -539,10 +547,6 @@ impl FsStore {
             folders = Some(Vec::new());
         }
         let mut out = Vec::new();
-        let start = match prefix.rfind('/') {
-            Some(i) if !prefix[..i].contains("..") => self.root.join(encode_fs_key(&prefix[..i])),
-            _ => self.root.clone(),
-        };
         let mut stack = vec![start];
         while let Some(dir) = stack.pop() {
             #[cfg(windows)]
@@ -558,10 +562,10 @@ impl FsStore {
                 let name = e.file_name().to_string_lossy().into_owned();
                 if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                     stack.push(path);
-                } else if !name.ends_with(".lock") && !name.ends_with(".tmp") {
+                } else if !is_own(&name) {
                     let rel = path.strip_prefix(&self.root).unwrap_or(&path);
                     let rel: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
-                    let key = decode_fs_key(&rel.join("/"));
+                    let key = if cfg!(windows) { key::from_windows(&rel.join("/")) } else { rel.join("/") };
                     if key.starts_with(prefix) {
                         out.push(key);
                     }
@@ -587,7 +591,7 @@ impl FsStore {
 
     pub fn delete(&self, key: &str) -> io::Result<bool> {
         self.forget(key);
-        let f = self.file(key)?;
+        let Some(f) = self.file(key) else { return Ok(false) };
         match fs::remove_file(&f) {
             Ok(()) => {
                 // Without branch `agent/x`, there can be one called `agent`.
@@ -650,6 +654,32 @@ mod tests {
         fs::create_dir_all(dir.join("refs/ns/idea")).unwrap();
         s.put_if_match("refs/ns/idea", "i", None).unwrap().unwrap();
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_key_leads_to_its_own_file_and_nowhere_else() {
+        let beside = std::env::temp_dir().join(format!("shadow-fsstore-{}", unique_suffix()));
+        let s = FsStore::open(beside.join("store")).unwrap();
+        s.put_if_absent("refs/env/prod", "p").unwrap();
+        fs::write(beside.join("other"), "o").unwrap();
+        let there = beside.to_str().unwrap();
+        let elsewhere = [format!("{there}/other"), format!("/{there}/other"), "../other".into(), "refs/../../other".into()];
+        let another_name = ["refs//env/prod", "refs/./env/prod", "./refs/env/prod", "refs/env/prod/", "refs/ns/../env/prod"].map(String::from);
+        for key in elsewhere.iter().chain(&another_name) {
+            assert!(s.get(key).unwrap().is_none() && s.get_bytes(key).unwrap().is_none(), "{key}");
+            assert!(s.put_if_absent(key, "x").is_err() && s.put_if_match(key, "x", None).is_err(), "{key}");
+            assert!(!s.delete(key).unwrap(), "{key}");
+        }
+        for prefix in [format!("{there}/"), format!("/{there}/"), "../".into(), "/".into(), "refs//".into(), "refs/./".into()] {
+            assert!(s.list(&prefix).unwrap().is_empty(), "{prefix}");
+        }
+        assert_eq!(fs::read_to_string(beside.join("other")).unwrap(), "o");
+        assert_eq!((s.get("refs/env/prod").unwrap().unwrap().body.as_str(), s.list("refs/e").unwrap().len()), ("p", 1));
+        // Two dots in a name go nowhere, and nothing has a name that is too long.
+        assert!(s.put_if_absent("data/a..b", "ab").unwrap() && s.delete("data/a..b").unwrap());
+        let long = format!("data/{}", "x".repeat(300));
+        assert!(s.get(&long).unwrap().is_none() && s.get_bytes(&long).unwrap().is_none() && s.put_if_absent(&long, "x").is_err());
+        fs::remove_dir_all(beside).unwrap();
     }
 
     #[test]

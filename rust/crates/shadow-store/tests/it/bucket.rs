@@ -98,6 +98,23 @@ async fn bucket_passes_the_store_check() {
     }
 }
 
+/// A key is never the way to an object that is outside of the prefix, or to one with another key.
+#[tokio::test]
+async fn a_key_stays_under_the_prefix() {
+    for flavor in [Flavor::S3, Flavor::Gcs] {
+        let f = fake_bucket_with(FakeOptions { gcs: flavor == Flavor::Gcs, page_size: None }).await;
+        let (s, beside) = (store(&f, flavor, "ours"), store(&f, flavor, "theirs"));
+        assert!(s.put_if_absent("refs/env/prod", "p").await.unwrap() && beside.put_if_absent("k", "theirs").await.unwrap());
+        for key in ["../theirs/k", "refs/../../theirs/k", "/../theirs/k", "refs/./env/prod", "refs/x/../env/prod", "refs//env/prod", "."] {
+            assert!(s.get(key).await.unwrap().is_none() && s.get_bytes(key).await.unwrap().is_none(), "{key}");
+            assert!(s.put_if_absent(key, "x").await.is_err() && s.put_if_match(key, "x", None).await.is_err(), "{key}");
+            assert!(!s.delete(key).await.unwrap(), "{key}");
+        }
+        assert_eq!((s.list("").await.unwrap(), beside.get("k").await.unwrap().unwrap().body), (vec!["refs/env/prod".into()], "theirs".into()));
+        f.close().await;
+    }
+}
+
 #[tokio::test]
 async fn retries_and_lost_responses() {
     let f = fake_bucket_with(FakeOptions::default()).await;

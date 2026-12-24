@@ -10,6 +10,7 @@ use shadow_codebase::{EditRequest, NsMap, PatchOp};
 use shadow_core::ast::{Def, Type};
 use shadow_core::error::ShadowError;
 use shadow_core::short_hash;
+use shadow_deploy::branches::check_name;
 use shadow_deploy::brings;
 use shadow_deploy::env::PromoteOptions;
 use shadow_deploy::look::Look;
@@ -214,6 +215,7 @@ pub async fn control(ws: &mut LspWorkspace, method: &str, p: &Value) -> R<Value>
         }
         "shadow/fork" => {
             let (from, to) = (arg(p, "from"), arg(p, "to"));
+            check_name(&to)?;
             let ptr = ws.envs.cb.fork(&from, &to).await?;
             Ok(json!({ "message": format!("forked {from} -> {to} at {}", short_hash(&ptr.ns)), "ns": ptr.ns }))
         }

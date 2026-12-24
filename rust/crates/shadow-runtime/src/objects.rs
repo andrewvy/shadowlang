@@ -36,11 +36,7 @@ pub fn effect_target(op: &str, args: &[Value]) -> Option<String> {
 /// A key a store can hold safely, whatever its backend (a folder too): up to [MAX_KEY] bytes, no
 /// control characters or `\`, not starting with `/`, and no empty, `.` or `..` part.
 pub fn key_ok(k: &str) -> bool {
-    !k.is_empty()
-        && k.len() <= MAX_KEY
-        && !k.starts_with('/')
-        && !k.chars().any(|c| c.is_control() || c == '\\')
-        && k.split('/').all(|s| !s.is_empty() && s != "." && s != "..")
+    k.len() <= MAX_KEY && !k.chars().any(|c| c.is_control() || c == '\\') && shadow_core::key::is_plain(k)
 }
 
 /// A prefix to list under: empty (everything the grant allows), or a key, or a key and a final `/`.

@@ -3,8 +3,8 @@
 //! goes backwards, so a raw write to the bucket can neither put unapproved code live nor
 //! replay an older record.
 
-use crate::common::asking;
-use crate::hubkey::{ada, root};
+use crate::common::{self, asking};
+use crate::hubkey::{ada, root, sign};
 use serde_json::{Value, json};
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_codestore::coherent::{CoherentOptions, CoherentStore, LEASE_KEY};
@@ -14,12 +14,13 @@ use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
 use shadow_core::log::Log;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions, RemoteEnvs};
 use shadow_deploy::records::{EnvRecord, record_hash};
-use shadow_deploy::{KeyEnv, Keyring, env_allows, env_of_key, load_hub_key, verify_hub};
+use shadow_deploy::trust::BranchRule;
+use shadow_deploy::{KeyEnv, Keyring, Trust, env_allows, env_of_key, load_hub_key, verify_hub};
 use shadow_server::{ServeOptions, serve};
 use shadow_store::http::HttpStore;
-use shadow_store::{MemoryStore, ObjectStore, StoreError};
+use shadow_store::{DirStore, MemoryStore, ObjectStore, StoreError};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -202,6 +203,27 @@ async fn a_record_written_behind_the_hubs_back_is_refused() {
     w.svc.close().await;
 }
 
+/// What the hub signed is good for the environment that it names, and for no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_record_of_another_environment_is_refused() {
+    let bucket = Arc::new(MemoryStore::new());
+    let dir = tmp();
+    let mut w = world(bucket.clone(), dir.clone()).await;
+    let hub_key = w.store.describe().await.unwrap().hub_key.unwrap();
+    for (env, app) in [("prod", APP), ("dev", APP), ("dev", APP2)] {
+        promote(&mut w, env, app).await.unwrap();
+    }
+    w.svc.close().await;
+    let (dev, prod) = (bucket.get("refs/env/dev").await.unwrap().unwrap(), bucket.get("refs/env/prod").await.unwrap().unwrap());
+    bucket.put_if_match("refs/env/prod", &dev.body, Some(&prod.etag)).await.unwrap().unwrap();
+    let w = world(bucket.clone(), dir).await;
+    assert!(msg(w.store.get("refs/env/prod").await).contains("changed outside the hub: it holds a record of dev"));
+    let mut direct = envs_on(bucket, EnvOptions { hub_key: Some(Some(hub_key)), ..Default::default() });
+    assert!(direct.get("dev").await.unwrap().is_some());
+    assert_eq!(smsg(direct.get("prod").await), "where the record of environment prod should be is one of dev");
+    w.svc.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_older_signed_record_put_back_is_a_replay() {
     let bucket = Arc::new(MemoryStore::new());
@@ -232,11 +254,11 @@ async fn an_older_signed_record_put_back_is_a_replay() {
 
 /// A bucket that answers the next read of a key late: with what was there when it was asked.
 #[derive(Default)]
-struct Late {
+pub struct Late {
     inner: MemoryStore,
-    key: Mutex<Option<String>>,
-    asked: tokio::sync::Notify,
-    answer: tokio::sync::Notify,
+    pub key: Mutex<Option<String>>,
+    pub asked: tokio::sync::Notify,
+    pub answer: tokio::sync::Notify,
 }
 
 #[async_trait::async_trait]
@@ -1065,4 +1087,78 @@ async fn docs_save_through_the_hub_and_forged_docs_are_refused() {
     // Doc objects are content-addressed: one that does not hash to its key is refused.
     let forged = w.store.put_if_absent(&format!("docs/sh2_{}", "0".repeat(64)), r#"{"v":1,"md":"<script>"}"#).await;
     assert!(forged.is_err(), "{forged:?}");
+}
+
+async fn start_in_folder(dir: &Path) -> Served {
+    serve_store(ServeStoreOptions { dir: dir.into(), log: Some(Log::none()), ..Default::default() }).await.unwrap()
+}
+
+/// Who may read what goes by the key, so an object has one, also in a folder, where many paths lead
+/// to a file. And none leads out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_object_has_one_key() {
+    let dir = tmp();
+    let svc = start_in_folder(&dir).await;
+    let token = |who: &str, envs: Option<Vec<String>>| add_token(&dir, who, &["write".into()], envs).unwrap();
+    let (all, dev) = (token("agent:a", None), token("agent:dev", Some(vec!["dev".into()])));
+    let store = client(&svc, all.clone());
+    let mut envs = envs_on(store.clone(), asking(&store));
+    envs.cb.init().await.unwrap();
+    for env in ["dev", "prod"] {
+        envs.create(env, Some(routes()), None, None, "agent:a").await.unwrap();
+    }
+    std::fs::write(dir.join("beside"), "not the store's").unwrap();
+    let ask = async |token: &str, what: &str, key: &str| {
+        let url = format!("{}{what}{}", svc.url, shadow_store::encode_component(key));
+        let r = common::client().get(url).bearer_auth(token).send().await.unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    };
+    assert_eq!((ask(&all, "/v1/o/", "refs/env/prod").await.0, ask(&dev, "/v1/o/", "refs/env/dev").await.0), (200, 200));
+
+    let there = dir.to_str().unwrap();
+    let keys = ["refs//env/prod", "refs/./env/prod", "refs/env/prod/", "refs/ns/../env/prod", "Refs/env/prod", "refs/Env/prod", "comments/Env/prod/1/x"];
+    let paths = [format!("{there}/beside"), format!("/{there}/beside"), "../beside".into(), "refs/../../beside".into(), r"refs\env\prod".into()];
+    for key in keys.map(String::from).iter().chain(&paths) {
+        let (status, said) = ask(&all, "/v1/o/", key).await;
+        assert!(status == 403 && said.contains("bad key"), "{key}: {status} {said}");
+        assert_eq!(ask(&dev, "/v1/o/", key).await.0, 403, "{key}");
+    }
+    for prefix in [format!("{there}/"), format!("/{there}/"), "../".into(), "refs//env/".into(), "Refs/env/".into()] {
+        let (status, said) = ask(&dev, "/v1/list?prefix=", &prefix).await;
+        assert!(status == 403 && said.contains("bad key"), "{prefix}: {status} {said}");
+    }
+    assert_eq!(ask(&dev, "/v1/list?prefix=", "refs/env/").await, (200, r#"["refs/env/dev"]"#.into()));
+    svc.close().await;
+}
+
+/// The rule of a branch holds under every name that a folder takes for the branch's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_branch_has_no_name_without_its_rule() {
+    let dir = tmp();
+    let own = DirStore::open(dir.join("objects")).unwrap();
+    own.put_if_absent("trust/000000", &root(&ada())).await.unwrap();
+    let op = json!({ "op": "branch", "branch": "main", "rule": BranchRule::default() });
+    let entry = Trust::load(&own, None).await.unwrap().unwrap().next(op.as_object().unwrap().clone(), "human:ada");
+    let signed = json!({ "entry": entry, "sigs": [sign(&ada(), &entry)] }).to_string();
+    own.put_if_absent("trust/000001", &signed).await.unwrap();
+
+    let svc = start_in_folder(&dir).await;
+    let agent = client(&svc, add_token(&dir, "agent:a", &["write".into()], None).unwrap());
+    let ptr = json!({ "ns": format!("sh2_{}", "0".repeat(64)), "seq": 0 }).to_string();
+    for (branch, why) in [
+        ("main", "only through an approved request"),
+        ("Main", "only through an approved request"),
+        ("main.lock", "a branch can't be called `main.lock`"),
+        ("main.lock/x", "a branch can't be called `main.lock/x`"),
+        ("MA~1", "a branch can't be called `MA~1`"),
+        ("/main", "bad key"),
+        ("x/", "bad key"),
+    ] {
+        for key in [format!("refs/ns/{branch}"), format!("refs/docs/{branch}")] {
+            assert!(msg(agent.put_many(&[(key.clone(), ptr.clone())]).await).contains(why), "{key}");
+        }
+    }
+    assert!(agent.put_if_absent("refs/ns/agent/claude@laptop", &ptr).await.unwrap());
+    assert_eq!(own.list("refs/").await.unwrap(), ["refs/ns/agent/claude@laptop"]);
+    svc.close().await;
 }

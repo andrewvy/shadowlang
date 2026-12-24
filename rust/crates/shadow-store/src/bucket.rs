@@ -16,6 +16,7 @@ use crate::{ObjectStore, PUT_MANY_IN_FLIGHT, Result, StoreError, StoreInfo};
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
 use shadow_core::StoredObject;
+use shadow_core::key::is_plain;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -305,6 +306,9 @@ impl BucketStore {
     /// When a retry follows a lost response, the first attempt may have landed: a
     /// failed condition then counts as success if the object now holds exactly our body.
     async fn conditional_put(&self, key: &str, body: &[u8], etag: Option<&str>) -> Result<Option<String>> {
+        if !is_plain(key) {
+            return Err(StoreError::Store(format!("bad key {key:?}")));
+        }
         let url = self.object_url(Some(key));
         let cond = self.condition(etag);
         let mut attempt = 0u32;
@@ -343,8 +347,12 @@ impl BucketStore {
 }
 
 impl BucketStore {
-    /// GET: the body's bytes and its tag, None if there is no such object.
+    /// GET: the body's bytes and its tag, None if there is no such object. There is none for what
+    /// is no key: as an address it could lead to another object, or out of the prefix.
     async fn fetch(&self, key: &str) -> Result<Option<(Vec<u8>, String)>> {
+        if !is_plain(key) {
+            return Ok(None);
+        }
         let (r, _) = self.request("GET", &self.object_url(Some(key)), None, &[]).await?;
         if r.status == 404 {
             return Ok(None);
@@ -411,7 +419,7 @@ impl ObjectStore for BucketStore {
             }
             let xml = r.text();
             for k in xml_all(&xml, "Key") {
-                if let Some(k) = k.strip_prefix(&self.opts.prefix) {
+                if let Some(k) = k.strip_prefix(&self.opts.prefix).filter(|k| k.starts_with(prefix)) {
                     out.push(k.to_string());
                 }
             }
@@ -426,6 +434,9 @@ impl ObjectStore for BucketStore {
     }
 
     async fn delete(&self, key: &str) -> Result<bool> {
+        if !is_plain(key) {
+            return Ok(false);
+        }
         let url = self.object_url(Some(key));
         // S3 and R2 answer 204 whether or not the key existed, so look first; GC is the only caller.
         let (there, _) = self.request("HEAD", &url, None, &[]).await?;

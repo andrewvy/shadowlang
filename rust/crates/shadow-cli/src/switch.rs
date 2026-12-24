@@ -14,8 +14,8 @@ use crate::{Args, out, term};
 use serde_json::{Value, json};
 use shadow_codebase::Gone;
 use shadow_core::error::Help;
+use shadow_deploy::branches::check_name;
 use shadow_deploy::look::Look;
-use shadow_deploy::trust::branch_name_ok;
 use shadow_tools::saved::{self, Bring, File, Notes, Pull, Pulling};
 use shadow_tools::workbench::is_workbench;
 use shelf::Shelf;
@@ -178,18 +178,6 @@ fn meant<'a>(name: &str, branches: &'a [String]) -> Option<&'a String> {
     let end = format!("/{name}");
     let like = |b: &&String| name.len().min(b.len()) >= SHORT && slipped(name, b);
     branches.iter().find(|b| b.ends_with(&end)).or_else(|| branches.iter().find(like))
-}
-
-/// Refuse a name that a new branch can't have.
-pub fn check_name(name: &str) -> R<()> {
-    let ok = |name: &str| branch_name_ok(name) && name.split('/').all(|part| !part.is_empty()) && !name.starts_with('-');
-    if ok(name) {
-        return Ok(());
-    }
-    let plain: String = name.trim().chars().map(|c| if c.is_ascii_alphanumeric() || "-_./".contains(c) { c } else { '-' }).collect();
-    let such = Some(plain.trim_matches(['-', '/'])).filter(|name| ok(name)).unwrap_or("feat/new-cart");
-    let help = format!("it takes letters, digits, `-`, `_`, `.` and `/`: `{such}`");
-    Err(err_help("usage", format!("a branch can't be called `{name}`"), "S0802", &[&help]))
 }
 
 /// A command names a branch that was deleted.

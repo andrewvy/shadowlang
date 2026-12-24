@@ -2,6 +2,7 @@
 //! and own buckets (the parts that need no HTTP Hub), plus a check that values sealed by an
 //! earlier version still open.
 
+use crate::hub::Late;
 use base64::Engine;
 use serde_json::{Value, json};
 
@@ -105,6 +106,35 @@ async fn control_state_lives_in_the_dir_or_under_c_and_caches_until_the_epoch_mo
     assert_eq!(b.read::<Value>("tokens/x").await.unwrap(), None);
     assert_eq!(b.list("").await.unwrap(), vec!["epoch"]);
     a.stop();
+}
+
+/// What a machine remembers is as new as all that it did, and all that it saw others do.
+#[tokio::test]
+async fn control_state_remembers_nothing_that_was_changed_since() {
+    let bucket = Arc::new(Late::default());
+    let machine = || Control::new(bucket.clone(), true, ControlOptions::default());
+    let (a, b) = (machine(), machine());
+    let set = |to: i64| move |_: Option<i64>| Ok(Some(to));
+    for key in ["tokens/x", "tokens/y"] {
+        b.update(key, set(1), true).await.unwrap();
+    }
+    // `a` reads a token, and takes it away before the answer is there.
+    *bucket.key.lock().unwrap() = Some("tokens/x".into());
+    let read = tokio::spawn({
+        let a = a.clone();
+        async move { a.read::<i64>("tokens/x").await.unwrap() }
+    });
+    bucket.asked.notified().await;
+    a.remove("tokens/x", true).await.unwrap();
+    bucket.answer.notify_one();
+    assert_eq!((read.await.unwrap(), a.read::<i64>("tokens/x").await.unwrap()), (Some(1), None));
+
+    // `b` changes the other one, and `a` something else before it looks for what `b` did.
+    assert_eq!(a.read::<i64>("tokens/y").await.unwrap(), Some(1));
+    b.update("tokens/y", set(2), true).await.unwrap();
+    a.update("tokens/z", set(1), true).await.unwrap();
+    a.poll().await;
+    assert_eq!(a.read::<i64>("tokens/y").await.unwrap(), Some(2));
 }
 
 #[tokio::test]

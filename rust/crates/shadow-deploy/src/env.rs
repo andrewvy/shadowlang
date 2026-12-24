@@ -3172,6 +3172,10 @@ pub fn known_record(env: &str, stored: Value) -> Result<EnvRecord> {
         Some(k) => newer(format!("environment {env} sets `{k}` for a route, which")),
         None => err("integrity", format!("the record of environment {env} is not readable: {e}")),
     })?;
+    // Its signatures are good wherever it is. They are for the environment that it names.
+    if rec.env != env {
+        return Err(err("integrity", format!("where the record of environment {env} should be is one of {}", rec.env)));
+    }
     known_config(env, &rec.config)?;
     Ok(rec)
 }

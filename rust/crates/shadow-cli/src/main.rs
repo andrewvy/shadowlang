@@ -1277,7 +1277,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
         "branch" => branchcli::command(ws, a, json).await,
         "fork" => {
             let (from, new) = if pos.len() > 2 { (p(1), p(2)) } else { (&*branch, p(1)) };
-            switch::check_name(new)?;
+            shadow_deploy::branches::check_name(new)?;
             let ptr = ws.envs.cb.fork(from, new).await?;
             // The files are to the new branch what they are to the one that it comes from.
             saving::notes(ws).renew(new, Some(from));

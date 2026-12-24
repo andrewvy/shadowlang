@@ -10,6 +10,7 @@
 use async_trait::async_trait;
 use shadow_core::StoredObject;
 use shadow_core::error::ShadowError;
+use shadow_core::key::is_plain;
 use shadow_store::{ObjectStore, StoreError, StoreInfo};
 use std::sync::Arc;
 
@@ -29,17 +30,11 @@ pub fn check_key(key: &str, prefix: bool) -> R<()> {
     if key.encode_utf16().count() > 1024 {
         return Err(guard("bad key".into()));
     }
-    if prefix && key.is_empty() {
-        return Ok(());
-    }
     if key.chars().any(|c| (c as u32) <= 0x1f || c == '\u{7f}' || c == '\\') {
         return Err(guard(format!("bad key {}: control characters and backslashes are not allowed", quoted(key))));
     }
-    let mut segs: Vec<&str> = key.split('/').collect();
-    if prefix && segs.last() == Some(&"") {
-        segs.pop();
-    }
-    if segs.iter().any(|s| s.is_empty() || *s == "." || *s == "..") {
+    let named = if prefix { key.strip_suffix('/').unwrap_or(key) } else { key };
+    if !(is_plain(named) || (prefix && key.is_empty())) {
         return Err(guard(format!(r#"bad key {}: empty, "." and ".." segments are not allowed"#, quoted(key))));
     }
     Ok(())

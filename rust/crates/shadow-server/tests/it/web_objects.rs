@@ -164,6 +164,32 @@ async fn objects_need_a_store_and_a_grant() {
     srv.stop().await;
 }
 
+/// Any text is a key of `Db`, and none of them a path: two keys are two values, in a folder too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_text_is_a_key_of_db() {
+    let app = r#"
+fn keys(): List<Text> { ["", " ", "%", "%2E", ".", "..", "../x", "/etc/passwd", "a//b", "a\\b", "a:b*", "nul", "x."] }
+fn save(_req: Request): Int / {Db} {
+  let _saved = List.map(keys(), fn(k) => Db.put(k, "of " ++ k));
+  Db.put("gone", "x");
+  Db.delete("gone");
+  List.length(Db.keys(""))
+}
+fn read(_req: Request): Bool / {Db} {
+  let found = List.map(keys(), fn(k) => Option.withDefault(Db.get(k), "none"));
+  found == List.map(keys(), fn(k) => "of " ++ k) && Db.keys("") == List.sort(keys()) && Db.keys("..") == ["..", "../x"]
+}
+"#;
+    let folder = tempfile::tempdir().unwrap();
+    let (srv, _dir) =
+        web::serve_app_in(Arc::new(DirStore::open(folder.path()).unwrap()), app, &[("POST /", "save"), ("GET /", "read")], &["Db"], web::local()).await;
+    let base = format!("http://{}/", srv.addr);
+    let saved = reqwest::Client::new().post(&base).send().await.unwrap().text().await.unwrap();
+    let read = reqwest::get(&base).await.unwrap().text().await.unwrap();
+    assert_eq!((saved.as_str(), read.as_str()), ("13", "true"));
+    srv.stop().await;
+}
+
 #[test]
 fn prefix_grants_are_checked() {
     use shadow_lang::core::{grant_allows_code, grant_covers, object_prefix_ok};
