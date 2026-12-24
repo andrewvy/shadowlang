@@ -108,7 +108,7 @@
  "Request.withoutCookie": "The request without a cookie.\n\n```\nRequest.cookie(Request.withoutCookie(Request.withCookie(Request.get(\"/\"), \"id\", \"1\"), \"id\"), \"id\") == None\n```",
  "Request.withParam": "The request with a route parameter set, for tests.\n\n```\nRequest.param(Request.withParam(Request.get(\"/notes/7\"), \"id\", \"7\"), \"id\") == Some(\"7\")\n```",
  "Request.method": "The method: `GET`, `POST` and so on.\n\n```\nRequest.method(Request.post(\"/notes\")) == \"POST\"\n```",
- "Request.path": "The path, without the query.\n\n```\nRequest.path(Request.get(\"/notes?page=2\")) == \"/notes\"\n```",
+ "Request.path": "The path as it was sent, without the query: `é` in it is `%C3%A9`. It begins with one slash.\n\n```\nRequest.path(Request.get(\"/notes?page=2\")) == \"/notes\"\n```",
  "Request.param": "A route parameter: `:id` in `/notes/:id`.\n\n```\nRequest.param(Request.withParam(Request.get(\"/notes/7\"), \"id\", \"7\"), \"id\") == Some(\"7\")\n```",
  "Request.query": "A query parameter, decoded.\n\n```\nRequest.query(Request.get(\"/notes?q=a%20b\"), \"q\") == Some(\"a b\")\n```",
  "Request.header": "A header, by name (case-insensitive).\n\n```\nRequest.header(Request.withHeader(Request.get(\"/\"), \"Accept\", \"text/html\"), \"accept\") == Some(\"text/html\")\n```",

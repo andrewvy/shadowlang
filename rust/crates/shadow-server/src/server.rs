@@ -1016,12 +1016,10 @@ impl BodySource for GatedBody {
     }
 }
 
+/// The path of a request and its query, which has its `?` or is empty.
 pub(crate) fn path_and_query(uri: &str) -> (String, String) {
-    let base = url::Url::parse("http://x").expect("base url");
-    match base.join(uri) {
-        Ok(u) => (u.path().to_string(), u.query().map(|q| format!("?{q}")).unwrap_or_default()),
-        Err(_) => (uri.to_string(), String::new()),
-    }
+    let (path, query) = shadow_runtime::http::path_and_query(uri);
+    (path, query.map(|q| format!("?{q}")).unwrap_or_default())
 }
 
 /// Holds uploaded bytes for the length of a request.

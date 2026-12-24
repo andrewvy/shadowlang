@@ -158,6 +158,52 @@ test cafe.bothWays {
     srv.stop().await;
 }
 
+/// The path that a request's route is found by is the one that its handler, a guard and a test see.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_route_and_the_code_behind_it_read_one_path() {
+    const PATHS: &str = r#"
+type At = { name: Text }
+type Under = { path: Text }
+fn page(req: Request, at: Path<At>): Text { "page ${at.value.name} of ${Request.path(req)}" }
+fn file(req: Request, at: Path<Under>): Text { "file ${at.value.path} of ${Request.path(req)}" }
+fn missing(req: Request): Response { Response.text(404, "nothing at ${Request.path(req)}") }
+fn app(): Router { Router.fallback(Router.routes([Route.get("/pages/:name", page), Route.get("/files/*path", file)]), missing) }
+test sameAsServed {
+  let says = fn(path: Text) => Response.body(Router.handle(app(), Request.get(path)));
+  says("//pages/a") == "page a of /pages/a" && says("/pages//a") == "nothing at /pages//a"
+}
+"#;
+    let (srv, _dir) = web::serve_app_granting(PATHS, &[("ROUTER", "app")], &[], web::local()).await;
+    // As they are, since a client's library would tidy some of them up first.
+    let get = async |path: &str| {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut to = tokio::net::TcpStream::connect(srv.addr).await.unwrap();
+        to.write_all(format!("GET {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        to.read_to_string(&mut answer).await.unwrap();
+        answer.split_once("\r\n\r\n").unwrap().1.to_string()
+    };
+    for (path, says) in [
+        ("/pages/a", "page a of /pages/a"),
+        ("/pages/a/", "page a of /pages/a/"),
+        ("//pages/a", "page a of /pages/a"),
+        ("///pages/a?b=//c", "page a of /pages/a"),
+        ("/.//pages/a", "page a of /pages/a"),
+        ("/x/..//pages/a", "page a of /pages/a"),
+        ("/\\pages/a", "page a of /pages/a"),
+        ("/pages//a", "nothing at /pages//a"),
+        ("/pages/", "nothing at /pages/"),
+        ("/pages//", "nothing at /pages//"),
+        ("/files/a//b", "file a//b of /files/a//b"),
+        ("/files/https://example.com/a.png", "file https://example.com/a.png of /files/https://example.com/a.png"),
+        ("/files//a", "nothing at /files//a"),
+        ("//example.com/pages/a", "nothing at /example.com/pages/a"),
+    ] {
+        assert_eq!(get(path).await, says, "{path}");
+    }
+    srv.stop().await;
+}
+
 /// The tutorial's router (examples/tutorial/15-routers.shd), served as getting-started.md shows it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_tutorials_notes_router_answers_as_the_guide_says() {
