@@ -7,6 +7,11 @@ all keep to them. This page is about how a store keeps code (definitions, namesp
 patches), which is most of what it holds and all that `shadow ls`, `view`, `test`, `edit` and a
 server's first load read.
 
+In a folder, an object is the file whose path is its key. A few names differ. Files that end in
+`.lock` and `.tmp` are the store's own while it writes, so a part of a key that ends like that gets a
+`=` (`uploads/yarn.lock` is `uploads/yarn.lock=`). On Windows, characters that a file name can't have
+are written as `%XX`.
+
 | | Format 1 | Format 2 (new workspaces, or `shadow store upgrade`) |
 | --- | --- | --- |
 | Definitions, namespaces, patches | one loose JSON object each (`defs/<hash>`, `ns/<hash>`, `patches/<hash>`) | written in packs (`packs/sh2_<sha256 hex>`), listed in `packs/index`; loose objects still read |
