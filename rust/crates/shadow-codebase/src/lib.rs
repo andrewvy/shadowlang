@@ -888,8 +888,19 @@ impl Codebase {
         self.read_index(ns_hash, ns);
         if !self.load_partial(ns, names).await? {
             self.load_ns(ns).await?;
+            self.write_index(ns_hash, ns)?;
         }
         Ok(())
+    }
+
+    /// Load what it takes to read `name` at `hash`, which an older version of it may have, as `ns`
+    /// calls things. That is all of the namespace, unless its index is at hand
+    /// ([`Codebase::load_to_read`]).
+    pub(crate) async fn load_named(&mut self, ns: &NsMap, name: &str, hash: &str) -> CbResult<()> {
+        if !self.load_partial(ns, &[name.to_string()]).await? {
+            self.load_ns(ns).await?;
+        }
+        self.load_shallow([hash]).await
     }
 
     /// Load what an edit of `ns` needs when the index describes the namespace: every type,
@@ -1015,9 +1026,9 @@ impl Codebase {
     }
 
     pub async fn get_patch(&self, h: &str) -> CbResult<PatchObj> {
-        let o = self.store.get(&format!("patches/{h}")).await.map_err(store_err)?;
-        let Some(o) = o else { return Err(err("missing", format!("patch {} not found", short_hash(h)))) };
-        let v: serde_json::Value = serde_json::from_str(&o.body).map_err(|e| err("integrity", format!("patch {} is unreadable: {e}", short_hash(h))))?;
+        let body = self.store.get_body(&format!("patches/{h}")).await.map_err(store_err)?;
+        let Some(body) = body else { return Err(err("missing", format!("patch {} not found", short_hash(h)))) };
+        let v: serde_json::Value = serde_json::from_str(&body).map_err(|e| err("integrity", format!("patch {} is unreadable: {e}", short_hash(h))))?;
         if !shadow_core::hash::hashes_to(h, &v) {
             return Err(err("integrity", format!("patch {} in the store does not hash to its key; refusing to read it", short_hash(h))));
         }

@@ -407,6 +407,14 @@ async fn ns_of(ws: &mut Workspace, branch: &str) -> R<NsMap> {
     ws.envs.cb.get_ns(&h).await
 }
 
+/// The same, for a tool that reads no more of it than these names.
+async fn to_read(ws: &mut Workspace, branch: &str, names: &[String]) -> R<NsMap> {
+    let h = ws.envs.cb.ns_hash_of(branch).await?;
+    let ns = ws.envs.cb.get_ns(&h).await?;
+    ws.envs.cb.load_to_read(&h, &ns, names).await?;
+    Ok(ns)
+}
+
 /// Warnings as text, each followed by its exact edits as JSON when it has some.
 fn warning_text(ws_: &[Value], source: Option<&str>) -> String {
     if ws_.is_empty() {
@@ -528,12 +536,12 @@ async fn shadow_ls(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
 
 async fn shadow_view(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
     let branch = branch_of(ws, a);
-    let ns = ns_of(ws, &branch).await?;
     let names = match a.get("names") {
         Some(Value::Array(xs)) => xs.iter().map(|x| js_string(Some(x))).collect::<Vec<_>>(),
         Some(Value::String(s)) => s.chars().map(String::from).collect(),
         _ => return Err(ToolError::Other("TypeError: a.names is not iterable".into())),
     };
+    let ns = to_read(ws, &branch, &names).await?;
     let map = ws.envs.cb.doc_map(&branch).await?;
     let mut out = vec![];
     for n in &names {
@@ -557,8 +565,8 @@ async fn shadow_doc(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
 }
 
 async fn shadow_query(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
-    let ns = ns_of(ws, &branch_of(ws, a)).await?;
     let name = need(a, "name");
+    let ns = to_read(ws, &branch_of(ws, a), std::slice::from_ref(&name)).await?;
     let cb = &mut ws.envs.cb;
     let none = |v: Vec<String>| if v.is_empty() { "(none)".to_string() } else { v.join("\n") };
     Ok(match a.get("kind").and_then(Value::as_str) {

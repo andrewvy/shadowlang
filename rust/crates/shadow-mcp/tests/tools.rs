@@ -92,6 +92,19 @@ async fn m3_tools_let_an_agent_read_patch_test_and_request_promotion() {
     assert!(matches(r"^✓ prod is now [a-z]+-[a-z]+ [0-9a-f]{6}\n  \+ add bye\n  both tests pass$", &promoted), "{promoted}");
 }
 
+/// The signature of a name that isn't there used to end the server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_about_a_name_that_is_not_there_is_answered() {
+    let mut w = deployed("agent:mcp", "").await;
+    for kind in ["signature", "callers", "deps", "pack"] {
+        let args = json!({ "kind": kind, "name": "great" });
+        let e = call_tool(&mut w.ws, "shadow_query", args.as_object().unwrap()).await.expect("a tool by that name").expect_err(kind);
+        assert!(e.to_string().contains("no definition named 'great'"), "{kind}: {e}");
+    }
+    let greet = call(&mut w.ws, "shadow_query", json!({ "kind": "signature", "name": "greet" })).await;
+    assert_eq!(greet, "greet : fn(Text) -> Text");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_test_says_what_was_false() {
     let mut w = deployed("agent:mcp", "").await;

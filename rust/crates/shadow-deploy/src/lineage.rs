@@ -173,23 +173,28 @@ pub async fn branches(cb: &Codebase) -> Result<Vec<Branch>> {
 }
 
 /// A branch's own patches, newest first, back to the one where it parted from `line`, and that
-/// one's place there (None when it lies further back than either was read).
-async fn own(cb: &Codebase, past: &mut History, line: &Line, head: Option<&String>, left: &mut usize) -> (Vec<Step>, Option<usize>) {
-    let mut steps = vec![];
-    let mut next = head.cloned();
-    while let Some(h) = next {
-        if let Some(i) = line.places.get(&h) {
-            return (steps, Some(*i));
+/// one's place there (None when it lies further back than either is read). Hardly more is read of
+/// the two than what was done since. `left`: how many more may be a branch's own.
+async fn own(cb: &Codebase, past: &mut History, line: &mut Line, head: Option<&String>, left: &mut usize) -> (Vec<Step>, Option<usize>) {
+    let mut n = 8;
+    loop {
+        line.read(cb, past, n).await;
+        let (mut steps, mut fork, mut next) = (vec![], None, head.cloned());
+        while let Some(h) = next.take() {
+            fork = line.places.get(&h).copied();
+            if fork.is_some() || steps.len() == n.min(*left) {
+                break;
+            }
+            let Some(p) = past.patch(cb, &h).await else { break };
+            next = p.parent.clone();
+            steps.push((h, p));
         }
-        if *left == 0 {
-            break;
+        if fork.is_some() || n == MAX_LINE {
+            *left -= steps.len();
+            return (steps, fork);
         }
-        *left -= 1;
-        let Some(p) = past.patch(cb, &h).await else { break };
-        next = p.parent.clone();
-        steps.push((h, p));
+        n = MAX_LINE.min(4 * n);
     }
-    (steps, None)
 }
 
 /// Where each of these versions stands beside `line`. One that several other branches have
@@ -242,7 +247,6 @@ pub async fn stands(cb: &Codebase, past: &mut History, line: &mut Line, versions
 
 /// Where each of these branches stands beside `line`, as it is now.
 pub async fn branches_stand(cb: &Codebase, past: &mut History, line: &mut Line, some: &[Branch]) -> Vec<Stand> {
-    line.read(cb, past, MAX_LINE).await;
     let mut left = MAX_OTHERS;
     let mut out = vec![];
     for (b, ptr) in some {
@@ -252,18 +256,9 @@ pub async fn branches_stand(cb: &Codebase, past: &mut History, line: &mut Line, 
     out
 }
 
-/// Where one branch stands beside `line`, as it is now. Hardly more is read of either than what was
-/// done since they parted.
-pub async fn branch_stands(cb: &Codebase, past: &mut History, line: &mut Line, (b, ptr): &Branch) -> Stand {
-    let mut n = 8;
-    loop {
-        line.read(cb, past, n).await;
-        let (steps, fork) = own(cb, past, line, ptr.head.as_ref(), &mut n.clone()).await;
-        if fork.is_some() || n == MAX_LINE {
-            return line.stand(b, &steps, fork);
-        }
-        n = MAX_LINE.min(4 * n);
-    }
+/// Where one branch stands beside `line`, as it is now.
+pub async fn branch_stands(cb: &Codebase, past: &mut History, line: &mut Line, b: &Branch) -> Stand {
+    branches_stand(cb, past, line, std::slice::from_ref(b)).await.remove(0)
 }
 
 /// A branch beside a line: what it has now, the patch that made that, and where it stands.
@@ -580,8 +575,9 @@ impl Environments {
             let others = v["branches"].as_array().into_iter().flatten();
             (Place::told(&v, v["changes"].get(0)).newest, others.filter_map(|b| Some((b["name"].as_str()?.into(), Place::told(b, b.get("change"))))).collect())
         } else {
-            let mut line = Line::new(branch, this.and_then(|ptr| ptr.head.clone()));
-            let others = beside(&mut self.cb, &mut History::default(), &mut line, usize::MAX).await?;
+            let (mut past, mut line) = (History::default(), Line::new(branch, this.and_then(|ptr| ptr.head.clone())));
+            line.read(&self.cb, &mut past, 1).await;
+            let others = beside(&mut self.cb, &mut past, &mut line, usize::MAX).await?;
             let place =
                 |b: &Beside| Place { merged: b.left.is_merged(), docs: !b.left.docs.is_empty(), ..Place::new(&b.ns, &line, &b.stand, b.newest.as_deref()) };
             let others: Vec<(String, Place)> = others.iter().map(|b| (b.name.clone(), place(b))).collect();

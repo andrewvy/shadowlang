@@ -6,7 +6,7 @@ use serde_json::json;
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_deploy::compare::{History, between};
 use shadow_deploy::env::PromoteOptions;
-use shadow_deploy::lineage::{Line, Moves, Place, Stand, Step, branches, branches_stand, stands};
+use shadow_deploy::lineage::{Line, Moves, Place, Stand, Step, branch_stands, branches, branches_stand, stands};
 use shadow_deploy::requests::{self, Opening};
 use shadow_store::MemoryStore;
 use std::sync::Arc;
@@ -202,6 +202,45 @@ fn listed(all: Vec<(String, Place)>) -> Vec<String> {
     all.iter().map(|(name, x)| format!("{name}: {}", words(x).unwrap_or(if x.ns.is_some() { "nowhere" } else { "nothing yet" }.into()))).collect()
 }
 
+/// Of the two lines hardly more is read than what was done since they parted.
+#[tokio::test]
+async fn branches_are_compared_by_what_was_done_since_they_parted() {
+    let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
+    cb.init().await.unwrap();
+    // Each parts from main after so many changes, and gets some of its own. In the order of their names.
+    let parted = [(30, 12), (5, 2), (58, 1), (60, 0)];
+    for i in 1..=60 {
+        edit(&mut cb, "main", &format!("fn count(): Int {{ {i} }}"), &i.to_string()).await;
+        if let Some((_, own)) = parted.iter().find(|(at, _)| *at == i) {
+            let branch = format!("from{i}");
+            cb.fork("main", &branch).await.unwrap();
+            for k in 0..*own {
+                edit(&mut cb, &branch, &format!("fn own{k}(): Int {{ {i} }}"), &format!("own{k}")).await;
+            }
+        }
+    }
+    let all = branches(&cb).await.unwrap();
+    let some: Vec<_> = all.into_iter().filter(|(b, _)| b != "main").collect();
+    let expected = |at: usize, own: usize| {
+        let on = if own == 0 { "main".into() } else { format!("from{at}") };
+        let own: Vec<String> = (0..own).rev().map(|k| format!("own{k}")).collect();
+        let ahead = if own.is_empty() { String::new() } else { format!(", ahead with {}", own.join(" and ")) };
+        format!("{on}: {at}, {} behind{ahead}", 60 - at)
+    };
+    let mut line = main_line(&cb).await;
+    let together = branches_stand(&cb, &mut History::default(), &mut line, &some).await;
+    let mut read = vec![];
+    for ((at, own), stand) in parted.into_iter().zip(&together) {
+        assert_eq!(said(&line, stand), expected(at, own));
+        let mut line = main_line(&cb).await;
+        let one = some.iter().find(|(b, _)| *b == format!("from{at}")).unwrap();
+        let stand = branch_stands(&cb, &mut History::default(), &mut line, one).await;
+        assert_eq!(said(&line, &stand), expected(at, own));
+        read.push(line.steps.len());
+    }
+    assert_eq!(read, [32, 60, 8, 8]);
+}
+
 #[tokio::test]
 async fn environments_and_branches_are_listed_with_their_place() {
     let mut live = Live::new(&[]).await;
@@ -214,6 +253,7 @@ async fn environments_and_branches_are_listed_with_their_place() {
     edit(&mut live.envs.cb, "main", "fn count(): Int { 1 }", "Count\n\nWith words on why.").await;
     promote(&mut live, "live", "main").await;
     assert_eq!(listed(live.envs.places("main").await.unwrap()), ["later: nothing yet", "live: main, up to date: Count"]);
+    assert_eq!(listed(live.envs.branch_places("main").await.unwrap()), ["main: main, up to date: Count"]);
 
     // A branch is tried out in one environment, while main moves on.
     live.envs.cb.fork("main", "agent/next").await.unwrap();
