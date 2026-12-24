@@ -1414,7 +1414,16 @@ pub enum Routing {
 /// A pattern's match: the parameters in order, by name, and how specific the pattern is.
 type PatternMatch = (Vec<String>, Vec<(String, String)>, i64);
 
-/// Does `pattern` match the path's segments? The path parameters if so.
+/// The segments of a request's path. The code behind a route goes by the path that was sent, and to
+/// it `/a//b` is not `/a/b`, so it is not to a route either. A slash at the end makes no difference.
+fn segments(pathname: &str) -> Vec<&str> {
+    let path = pathname.strip_prefix('/').unwrap_or(pathname);
+    let path = path.strip_suffix('/').unwrap_or(path);
+    if path.is_empty() { vec![] } else { path.split('/').collect() }
+}
+
+/// Does `pattern` match the path's segments? The path parameters if so. None of them is empty, and
+/// the rest of a path doesn't begin with a slash.
 fn match_pattern(pattern: &str, xs: &[&str]) -> Option<PatternMatch> {
     let mut ps: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
     let rest = ps.last().and_then(|p| p.strip_prefix('*')).map(str::to_string);
@@ -1424,6 +1433,9 @@ fn match_pattern(pattern: &str, xs: &[&str]) -> Option<PatternMatch> {
             return None;
         }
     } else if ps.len() != xs.len() {
+        return None;
+    }
+    if xs.iter().take(ps.len() + 1).any(|x| x.is_empty()) {
         return None;
     }
     let mut args = Vec::new();
@@ -1494,7 +1506,7 @@ fn best_for(keys: &[&str], method: &str, xs: &[&str], any: bool) -> Option<Match
 /// not hide a method mistake), except `OPTIONS`, which is `204` with `Allow`; anything else
 /// goes to the fallback, if there is one.
 pub fn route_request<'a>(keys: impl IntoIterator<Item = &'a str>, method: &str, pathname: &str) -> Routing {
-    let xs: Vec<&str> = pathname.split('/').filter(|s| !s.is_empty()).collect();
+    let xs = segments(pathname);
     let mut fallback = false;
     let keys: Vec<&str> = keys
         .into_iter()
@@ -1582,6 +1594,16 @@ mod tests {
         assert!(matches!(r("DELETE", "/files/a/b"), Routing::Route(m) if m.key == "ANY /files/*p"));
         assert_eq!(r("GET", "/nope"), Routing::Fallback);
         assert_eq!(route_request(["GET /a"], "GET", "/b"), Routing::NotFound);
+        // A path is taken as it was sent, but for a slash at its end.
+        for path in ["/notes", "/notes/", "/notes/n1", "/notes/n1/"] {
+            assert!(matches!(r("GET", path), Routing::Route(_)), "{path}");
+        }
+        for path in ["/notes//", "//notes", "/notes//n1", "//notes/n1", "/notes/n1//", "/files", "/files/", "/files//", "/files//a"] {
+            assert_eq!(r("GET", path), Routing::Fallback, "{path}");
+        }
+        for (path, rest) in [("/files/a/", "a"), ("/files/a//", "a/"), ("/files/https://x.org/a//b", "https://x.org/a//b"), ("/files/a%2Fb/%20", "a/b/ ")] {
+            assert!(matches!(r("GET", path), Routing::Route(m) if m.params == vec![("p".to_string(), rest.to_string())]), "{path}");
+        }
         // A HEAD goes to the path's GET route before an ANY one.
         assert!(matches!(route_request(["GET /x/:id", "ANY /x/*rest"], "HEAD", "/x/1"), Routing::Route(m) if m.key == "GET /x/:id" && m.head));
         assert!(prefers_html(Some("text/html,application/xhtml+xml;q=0.9")) && !prefers_html(Some("application/json")) && !prefers_html(None));

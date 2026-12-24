@@ -1371,6 +1371,8 @@ test createdNotesAre201ThenConflict {
 
 **The rest of the path.** A route's last segment can be `*name`: `GET /files/*path` matches `/files/a` and `/files/a/b/c`, and the handler's `path` parameter (always `Text`) gets the rest of the path, decoded, joined by `/`. It needs at least one segment, and a route that matches without a wildcard wins over one that needs it.
 
+A path is matched as it was sent, segment by segment: `/notes//7` is not `/notes/7`, and `Request.path(req)` is the path that the route was found by. Only a slash at its end makes no difference, and several at its start count as one.
+
 ### Reading JSON bodies: extractors and HttpError
 
 An API handler usually needs to know who is calling, read a path parameter and decode a JSON body, and each step can fail with its own answer. Ask for each one as a typed parameter, called an *extractor*, and the server fills them in before the handler runs.
