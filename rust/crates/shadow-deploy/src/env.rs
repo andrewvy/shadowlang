@@ -47,7 +47,8 @@ use shadow_lang::print::Names;
 use shadow_runtime::eval::{Runtime, RuntimeOptions};
 use shadow_runtime::handlers::{FrozenDefs, TestHandler, config_name_ok};
 use shadow_runtime::http::{ambiguous_routes, route_signature_problem, type_tag_of};
-use shadow_runtime::schedule::split_key;
+use shadow_runtime::router::{ROUTER, route_key};
+use shadow_runtime::schedule::{is_schedule_key, split_key};
 use shadow_runtime::tablecheck::{CheckKind, Draft, check_tables, moved_tables};
 use shadow_runtime::turns::{Turns, in_turn};
 use shadow_runtime::value::{DerivedVal, Value as RtValue};
@@ -76,6 +77,18 @@ pub fn check_schedules(routes: &Entries) -> Result<()> {
         }
         if !seen.insert(name.to_string()) {
             return Err(err("config", format!("two schedules are named {name}: give each its own name")));
+        }
+    }
+    Ok(())
+}
+
+/// Each route is written so that a request can reach it (`route_key`). Those that were there
+/// `before` stay as they are.
+fn check_routes(routes: &Entries, before: &Entries) -> Result<()> {
+    for route in routes.keys().filter(|k| !before.contains_key(*k) && *k != ROUTER && !is_schedule_key(k)) {
+        let kept = route_key(route).map_err(|m| err("config", format!("route '{route}': {m}")))?;
+        if kept != *route {
+            return Err(err("config", format!("route '{route}': write it as '{kept}'")));
         }
     }
     Ok(())
@@ -893,6 +906,7 @@ impl Environments {
     pub async fn create_with(&mut self, env: &str, first: SetConfig, signer: &str) -> Result<EnvRecord> {
         if let Some(r) = &first.routes {
             check_schedules(r)?;
+            check_routes(r, &Entries::new())?;
         }
         check_config_extra(&first.extra)?;
         if let Some((k, _)) = first.extra.iter().find(|(k, v)| *k != limits::KEY || v.is_null()) {
@@ -987,6 +1001,7 @@ impl Environments {
         let mut config = cur.config.clone();
         let SetConfig { routes, grants, policy, extra } = change;
         config.routes = routes.unwrap_or(config.routes);
+        check_routes(&config.routes, &cur.config.routes)?;
         if let Some(grants) = grants {
             for g in &grants {
                 check_grant(g)?;
@@ -1204,7 +1219,7 @@ impl Environments {
         responds: &mut Vec<Responds>,
         settings: &mut RouteSettingsMap,
     ) -> Result<Vec<Routed>> {
-        use shadow_runtime::router::{ROUTER, check_settings, routes_by};
+        use shadow_runtime::router::{check_settings, routes_by};
         let (Some(name), Some(h)) = (routes.get(ROUTER).cloned(), entries.get(ROUTER).cloned()) else { return Ok(vec![]) };
         self.cb.preload([h.as_str()]).await?;
         let d = self.cb.get_def(&h).await?;

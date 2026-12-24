@@ -29,6 +29,25 @@ async fn promoted(live: &mut Live) -> (String, Option<String>) {
 }
 
 #[tokio::test]
+async fn an_environment_takes_only_routes_that_a_request_can_reach() {
+    let mut live = Live::new(&[("GET /", "home")]).await;
+    let routes = |more: &str| Some([("GET /", "home"), (more, "home")].map(|(r, f)| (r.to_string(), f.to_string())).into_iter().collect());
+    for (route, why) in [
+        ("GET /users/{id}", r#"route 'GET /users/{id}': the path "/users/{id}": a value in a path is written as :name, so write "/users/:id""#),
+        ("get /users", "route 'get /users': write it as 'GET /users'"),
+        ("/users", r#"route '/users': a route says its method: write "GET /users""#),
+        ("GET /_shadow/a", r#"route 'GET /_shadow/a': the path "/_shadow/a": the server keeps "/_shadow" for itself"#),
+    ] {
+        let e = live.envs.create("other", routes(route), None, None, "agent:a").await.unwrap_err();
+        assert_eq!((e.code.as_str(), e.message().as_str()), ("config", why));
+        let e = live.envs.configure("live", routes(route), None, None, "agent:a", None).await.unwrap_err();
+        assert_eq!((e.code.as_str(), e.message().as_str()), ("config", why));
+    }
+    let next = live.envs.configure("live", routes("FALLBACK"), None, None, "agent:a", None).await.unwrap();
+    assert_eq!(next.config.routes.len(), 2);
+}
+
+#[tokio::test]
 async fn an_environment_without_routes_takes_those_of_the_app() {
     let mut live = Live::new(&[]).await;
     live.edit("fn start(): Html { Html.page(\"Start\", <p>hi</p>) }").await;

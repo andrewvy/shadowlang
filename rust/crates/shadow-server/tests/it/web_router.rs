@@ -134,6 +134,30 @@ async fn a_router_function_serves_its_flattened_routes_with_guards_layers_any_an
     srv.stop().await;
 }
 
+/// A path is written as it reads, and a browser asks for it as a URL has it. A test asks either way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_path_that_a_url_cannot_have_as_it_is_gets_its_route() {
+    const CAFE: &str = r#"
+fn cafe(): Text { "café" }
+fn cup(name: Text): Text { "a cup of ${name}" }
+fn app(): Router { Router.routes([Route.get("/café", cafe)]) }
+test cafe.bothWays {
+  let says = fn(path: Text) => Response.body(Router.handle(app(), Request.get(path)));
+  says("/café") == "café" && says("/caf%C3%A9") == "café"
+}
+"#;
+    let (srv, _dir) = web::serve_app_granting(CAFE, &[("ROUTER", "app"), ("GET /café/:name", "cup")], &[], web::local()).await;
+    let c = reqwest::Client::new();
+    let get = |path: &str| c.get(format!("http://{}{path}", srv.addr)).send();
+    for path in ["/café", "/caf%C3%A9", "/caf%c3%a9"] {
+        assert_eq!(parts(get(path).await.unwrap()).await, (200, String::new(), json!("café")), "{path}");
+    }
+    assert_eq!(parts(get("/café/thé").await.unwrap()).await.2, json!("a cup of thé"));
+    // What needn't be written so is another path, and code that goes by the path sees it as it is.
+    assert_eq!(parts(get("/%63afé").await.unwrap()).await.0, 404);
+    srv.stop().await;
+}
+
 /// The tutorial's router (examples/tutorial/15-routers.shd), served as getting-started.md shows it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_tutorials_notes_router_answers_as_the_guide_says() {
@@ -567,6 +591,10 @@ fn oops(req: Request): Result<Text, Text> { Err("no") }
     // A bad pattern is an error of the router's evaluation.
     let e = blocked(&with(r#"Router.routes([Route.get("a", page)])"#), &[("ROUTER", "r")], &[]).await;
     assert!(e.contains("the router r could not be evaluated: Route.get \"a\" must start with /, in `r`, line 2: `Route.get(\"a\", page)`"), "{e}");
+    let e = blocked(&with(r#"Router.routes([Route.get("/a/{id}", page)])"#), &[("ROUTER", "r")], &[]).await;
+    assert!(e.contains(r#"Route.get "/a/{id}": a value in a path is written as :name, so write "/a/:id", in `r`"#), "{e}");
+    let e = blocked(&with(r#"Router.routes([Router.nest("/users/:id", Router.routes([Route.get("/posts/:id", page)]))])"#), &[("ROUTER", "r")], &[]).await;
+    assert!(e.contains(r#"Router.nest: the path "/users/:id/posts/:id" has two values named id: give one another name"#), "{e}");
     let e = blocked(&with(r#"Router.fallback(Router.fallback(Router.routes([]), page), other)"#), &[("ROUTER", "r")], &[]).await;
     assert!(e.contains("this router already has a fallback"), "{e}");
     // The router function itself: no parameters, no effects, a Router.
