@@ -1847,57 +1847,6 @@ pub fn plain(v: &Value) -> serde_json::Value {
 }
 const _: () = assert!(std::mem::size_of::<Value>() == 24);
 
-#[cfg(test)]
-mod fields_tests {
-    use super::*;
-
-    /// Equal records are the same JSON, whoever made them.
-    #[test]
-    fn a_record_has_its_fields_by_name_however_it_was_made() {
-        for n in [1usize, 2, 8, 9, 40] {
-            let names: Vec<String> = (0..n).map(|i| format!("f{i:02}")).collect();
-            let int = |name: &String| (Text::from(name.as_str()), Value::Int(names.binary_search(name).unwrap() as i64));
-            let whole = Value::rec(names.iter().map(int).collect());
-            let text = to_json(&whole).to_string();
-            assert_eq!(to_json(&Value::rec(names.iter().rev().map(int).collect())).to_string(), text);
-            let mut one_by_one = Record::from(Fields::new());
-            for name in names.iter().step_by(2).chain(names.iter().skip(1).step_by(2)) {
-                one_by_one.insert(name.clone(), int(name).1);
-            }
-            assert_eq!(to_json(&Value::Rec(Arc::new(one_by_one))).to_string(), text);
-            let other_way: serde_json::Map<_, _> = names.iter().rev().map(|name| (name.clone(), int(name).1.as_int().into())).collect();
-            assert_eq!(to_json(&from_json(&serde_json::json!({ "$": "rec", "f": other_way })).unwrap()).to_string(), text);
-        }
-    }
-
-    #[test]
-    fn fields_keep_order_and_answers_past_the_small_size() {
-        for n in [0usize, 1, 7, 8, 9, 40] {
-            let mut f = Fields::new();
-            let mut m: IndexMap<String, Value> = IndexMap::new();
-            for i in 0..n {
-                let k = format!("k{}", (i * 7) % 41);
-                assert_eq!(f.insert(k.as_str().into(), Value::Int(i as i64)).is_some(), m.insert(k, Value::Int(i as i64)).is_some());
-            }
-            // Setting an existing name keeps its place.
-            if n > 2 {
-                f.insert("k7".into(), Value::Int(-1));
-                m.insert("k7".into(), Value::Int(-1));
-            }
-            let a: Vec<(String, i64)> = f.iter().map(|(k, v)| (k.to_string(), v.as_int().unwrap())).collect();
-            let b: Vec<(String, i64)> = m.iter().map(|(k, v)| (k.clone(), v.as_int().unwrap())).collect();
-            assert_eq!(a, b, "n = {n}");
-            for (k, v) in &m {
-                assert_eq!(f.get(k).and_then(|x| x.as_int()), v.as_int());
-            }
-            assert!(f.get("missing").is_none());
-            assert_eq!(f.shift_remove("k7").is_some(), m.shift_remove("k7").is_some());
-            assert_eq!(f.keys().map(|k| k.to_string()).collect::<Vec<_>>(), m.keys().cloned().collect::<Vec<_>>());
-            assert_eq!(f.len(), m.len());
-        }
-    }
-}
-
 /// A fast hash for the runtime's own tables, whose keys come from code (definition hashes,
 /// node addresses, builtin names), never from a request, so there is no flooding to guard
 /// against. It reads 8 bytes a step (the FxHash mix). Maps with keys a client can choose keep
@@ -1949,5 +1898,56 @@ pub fn plain_json(v: &Value) -> serde_json::Value {
     match v {
         Value::Json(j) => (**j).clone(),
         _ => serde_json::Value::Null,
+    }
+}
+
+#[cfg(test)]
+mod fields_tests {
+    use super::*;
+
+    /// Equal records are the same JSON, whoever made them.
+    #[test]
+    fn a_record_has_its_fields_by_name_however_it_was_made() {
+        for n in [1usize, 2, 8, 9, 40] {
+            let names: Vec<String> = (0..n).map(|i| format!("f{i:02}")).collect();
+            let int = |name: &String| (Text::from(name.as_str()), Value::Int(names.binary_search(name).unwrap() as i64));
+            let whole = Value::rec(names.iter().map(int).collect());
+            let text = to_json(&whole).to_string();
+            assert_eq!(to_json(&Value::rec(names.iter().rev().map(int).collect())).to_string(), text);
+            let mut one_by_one = Record::from(Fields::new());
+            for name in names.iter().step_by(2).chain(names.iter().skip(1).step_by(2)) {
+                one_by_one.insert(name.clone(), int(name).1);
+            }
+            assert_eq!(to_json(&Value::Rec(Arc::new(one_by_one))).to_string(), text);
+            let other_way: serde_json::Map<_, _> = names.iter().rev().map(|name| (name.clone(), int(name).1.as_int().into())).collect();
+            assert_eq!(to_json(&from_json(&serde_json::json!({ "$": "rec", "f": other_way })).unwrap()).to_string(), text);
+        }
+    }
+
+    #[test]
+    fn fields_keep_order_and_answers_past_the_small_size() {
+        for n in [0usize, 1, 7, 8, 9, 40] {
+            let mut f = Fields::new();
+            let mut m: IndexMap<String, Value> = IndexMap::new();
+            for i in 0..n {
+                let k = format!("k{}", (i * 7) % 41);
+                assert_eq!(f.insert(k.as_str().into(), Value::Int(i as i64)).is_some(), m.insert(k, Value::Int(i as i64)).is_some());
+            }
+            // Setting an existing name keeps its place.
+            if n > 2 {
+                f.insert("k7".into(), Value::Int(-1));
+                m.insert("k7".into(), Value::Int(-1));
+            }
+            let a: Vec<(String, i64)> = f.iter().map(|(k, v)| (k.to_string(), v.as_int().unwrap())).collect();
+            let b: Vec<(String, i64)> = m.iter().map(|(k, v)| (k.clone(), v.as_int().unwrap())).collect();
+            assert_eq!(a, b, "n = {n}");
+            for (k, v) in &m {
+                assert_eq!(f.get(k).and_then(|x| x.as_int()), v.as_int());
+            }
+            assert!(f.get("missing").is_none());
+            assert_eq!(f.shift_remove("k7").is_some(), m.shift_remove("k7").is_some());
+            assert_eq!(f.keys().map(|k| k.to_string()).collect::<Vec<_>>(), m.keys().cloned().collect::<Vec<_>>());
+            assert_eq!(f.len(), m.len());
+        }
     }
 }
