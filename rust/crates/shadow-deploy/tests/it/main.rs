@@ -12,7 +12,6 @@ mod confirm;
 mod data;
 mod draft;
 mod entries;
-mod fly;
 mod inside;
 mod jobs;
 mod labels;

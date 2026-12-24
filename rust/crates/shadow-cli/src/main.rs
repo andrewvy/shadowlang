@@ -351,9 +351,6 @@ Running a Hub: the service in front of a store (shadow store is the old name)
                                             private registry (members keep their accounts; its name stays taken)
   (the first operator token is made on the Hub's machine: shadow call hub hub.ops.rotateOperator <now ms> --grant Db,Random)
   shadow hub operator rotate|invite|plan|token .. --hub-env hub   deprecated: the same in the Hub's environment, on its machine
-  shadow hub fly --app <name> --bucket tigris://<bucket>/<prefix> [--hub <name>] [--env live] [--region iad] [--org <org>]
-                                            write fly.toml and Dockerfiles (images that build shadow from this toolchain's source)
-                                            (Shadow Hub keeps its own Fly files)
 
 Common flags: --on <branch> (another than the one you are on), --as <principal>, --json";
 
@@ -455,8 +452,6 @@ const SWITCHES: &[&str] = &[
     "no-link",
     "leave",
     "projects",
-    "shadowlang",
-    "rust",
     "no-background",
     "secure-cookies",
     "data-lease",
@@ -574,7 +569,7 @@ const USAGE: &[(&str, &[&str], usize)] = &[
     ("pull", &["[file].."], 0),
     ("clone", &["<org>/<project>", "[folder]"], 1),
     ("store", &["serve|token|verify|rehash|upgrade|repack|info"], 1),
-    ("hub", &["login|logout|me|sessions|project|use|open|token|org|registry|bucket|server|join|serve|check|operator|plan|invite|fly"], 0),
+    ("hub", &["login|logout|me|sessions|project|use|open|token|org|registry|bucket|server|join|serve|check|operator|plan|invite"], 0),
     ("trust", &["show|init|env|branch|add-key|revoke|pending|sign|hub|algorithms"], 0),
     ("agent", &["enroll", "<name>"], 2),
     ("key", &["use", "<name>", "<file>"], 3),

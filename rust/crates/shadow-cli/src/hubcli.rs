@@ -48,9 +48,9 @@ fn scopes_of(a: &Args) -> R<Vec<String>> {
     Ok(scopes)
 }
 
-const HUB_COMMANDS: [&str; 20] = [
+const HUB_COMMANDS: [&str; 19] = [
     "login", "logout", "me", "sessions", "project", "use", "open", "token", "org", "member", "invite", "registry", "bucket", "server", "join", "serve",
-    "check", "fly", "plan", "operator",
+    "check", "plan", "operator",
 ];
 
 pub async fn store_command(a: &Args) -> R<u8> {
@@ -76,24 +76,6 @@ pub async fn store_command(a: &Args) -> R<u8> {
     }
     if let Some(code) = crate::hubaccount::hub_account_command(a).await? {
         return Ok(code);
-    }
-    if sub == "fly" {
-        // `shadow hub fly` and `--projects`: Fly.io files whose images build and run shadow. (Shadow
-        // Hub keeps its own.)
-        let flag = |k: &str| a.flag(k).map(str::to_string);
-        let all = |k: &str| a.all(k).to_vec();
-        let toolchain = shadow_deploy::fly::default_toolchain();
-        // The images build from the Rust source this binary was built from.
-        if !toolchain.join("rust").join("Cargo.toml").exists() {
-            let missing = if a.on("projects") { a.flag("hub").is_none_or(str::is_empty) } else { a.flag("app").is_none_or(str::is_empty) }
-                || a.flag("bucket").is_none_or(str::is_empty);
-            if !missing {
-                return Err(err("usage", format!("shadow hub fly copies this build's source into the images, and it is not at {}", toolchain.display())));
-            }
-        }
-        let text = shadow_deploy::fly::fly_command(&flag, &all, &toolchain)?;
-        println!("{text}");
-        return Ok(0);
     }
     if sub == "check" {
         let address = a.pos.get(2).cloned().or_else(|| std::env::var("SHADOW_STORE").ok());
