@@ -1888,10 +1888,24 @@ impl Parser {
             );
         }
         let mut attrs = Vec::new();
+        let mut given: Vec<(String, Span)> = Vec::new();
         if !tag.is_empty() {
             while self.p().t == T::MAttr {
                 let a = self.next();
                 let an = a.v.clone();
+                let name = an.to_ascii_lowercase();
+                if let Some((_, first)) = given.iter().find(|(n, _)| *n == name) {
+                    let help = match name.as_str() {
+                        "class" => "one `class` holds them all, as in `class=\"a b\"`",
+                        "style" => "one `style` holds them all, as in `style=\"margin: 0; color: red\"`",
+                        n if n.starts_with("on:") => "one message can say all that the event does",
+                        _ => "remove one of the two",
+                    };
+                    let first = vec![Label { span: *first, message: "the first is here".into() }];
+                    let parts = DiagParts::default().id("S0110").label("the second one").labels(first).help(vec![Help::msg(help)]);
+                    return self.fail(&a, format!("`{an}` is given twice"), parts);
+                }
+                given.push((name, a.span()));
                 if let Some(ev) = an.strip_prefix("on:") {
                     let ev = ev.to_string();
                     attrs.push(self.markup_event(&a, &ev)?);

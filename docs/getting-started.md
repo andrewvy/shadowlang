@@ -2075,7 +2075,7 @@ fn book.entry(e: GuestEntry): Html {
 ```
 
 - Text between tags is written as is. `{value}` puts a value in: `Text`, `Int`, `Html`, or a `List` or `Option` of them (`None` shows nothing). So `<ul>{List.map(all, book.entry)}</ul>` makes a list.
-- Attributes are quoted text (`class="muted"`) or a `{value}` (`href={url}`). Quoted text is taken as it stands, so a text with a value in it goes in braces: `href={"/book/${id}"}`. An attribute's value may be `Text`, `Int`, `Bool` or an `Option` of them. `false` and `None` leave the attribute out, so `checked={done}` does what you mean. An attribute on its own, like `required`, is `true`.
+- Attributes are quoted text (`class="muted"`) or a `{value}` (`href={url}`). Quoted text is taken as it stands, so a text with a value in it goes in braces: `href={"/book/${id}"}`. An attribute's value may be `Text`, `Int`, `Bool` or an `Option` of them. `false` and `None` leave the attribute out, so `checked={done}` does what you mean. An attribute on its own, like `required`, is `true`. An element has each attribute once, so all its classes go into one `class`.
 - Every element closes with its own name, or with `/>` when it has no children. `<br>`, `<input>`, `<img>` and the other void elements need neither.
 - `<>...</>` groups elements without a wrapper. `&amp;`, `&lt;`, `&middot;` and friends work in text.
 - Line breaks and the indentation around them are dropped, and text on one line is kept as written.

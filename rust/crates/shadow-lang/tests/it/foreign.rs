@@ -187,6 +187,11 @@ const TEXTS: &[(&str, Habit)] = &[
     ("S0110", (r#"<p dataUserId="a">x</p>"#, "write `data-user-id`", r#"<p data-user-id="a">x</p>"#)),
     ("S0111", ("<p dangerouslySetInnerHTML={x} />", "there is no raw HTML in a page", "")),
     ("S0111", (r#"<meta httpEquiv="refresh" />"#, "http-equiv can redirect the page", "")),
+    // An attribute that an element has twice: one of them would count for nothing.
+    ("S0110", (r#"<p class="a" class="b">x</p>"#, "one `class` holds them all, as in `class=\"a b\"`", "")),
+    ("S0110", (r#"<p id="a" title={x} ID={y}>x</p>"#, "remove one of the two", "")),
+    ("S0110", ("<input required required />", "remove one of the two", "")),
+    ("S0110", ("<button on:click={A} on:click={B}>x</button>", "one message can say all that the event does", "")),
 ];
 
 /// Arms of `match x { .. }`.

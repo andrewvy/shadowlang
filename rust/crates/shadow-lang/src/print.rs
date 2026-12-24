@@ -11,7 +11,7 @@ use crate::core::{
 use crate::lexer::{MARKUP_VOID, early_word};
 use crate::parser::{bin_prec, markup_blocked, markup_blocked_attr};
 use crate::resolve::{NameCtx, value_named};
-use crate::{attributes, defaults};
+use crate::{attributes, defaults, foreign};
 use serde_json::Value;
 use shadow_core::ast::{Case, Def, Expr, ExprKind, HandleClause, HandleState, Label, LibDef, Param, Pat, TParam, TableDef, TermDef, Type, TypeDef};
 use shadow_core::short_hash;
@@ -722,6 +722,15 @@ enum Attr<'e> {
     Hole(String, &'e Expr),
 }
 
+impl Attr<'_> {
+    fn name(&self) -> &str {
+        match self {
+            Attr::Flag(n) | Attr::Text(n, _) => n,
+            Attr::Hole(n, _) => n,
+        }
+    }
+}
+
 enum Kid<'e> {
     Text(&'e str),
     Hole(&'e Expr),
@@ -804,13 +813,13 @@ fn attr_of(a: &Expr) -> Option<Attr<'_>> {
     }
     let c = call_of(a, "Html.attr")?;
     let n = str_of(c.first())?;
-    if !is_attr_name(n) || markup_blocked_attr(n).is_some() {
+    if !is_attr_name(n) || markup_blocked_attr(n).is_some() || foreign::texts::attribute(n).is_some() {
         return None;
     }
     let v = c.get(1)?;
     Some(match str_of(Some(v)) {
         _ if matches!(&v.k, ExprKind::Lit { v: Value::Bool(true), .. }) => Attr::Flag(n),
-        Some(t) if early_word(n, t).is_none() => Attr::Text(n, t),
+        Some(t) if early_word(n, t).is_none() && !t.contains("${") => Attr::Text(n, t),
         Some(_) => Attr::Hole(n.to_string(), v),
         None => Attr::Hole(n.to_string(), v),
     })
@@ -833,7 +842,11 @@ fn markup_of(e: &Expr) -> Option<Markup<'_>> {
         Some(el) => (str_of(el.first()).filter(|t| is_tag(t) && markup_blocked(&t.to_lowercase()).is_none())?, list_of(el.get(1))?, el.get(2)),
         None => ("", &[][..], call_of(e, "Html.fragment")?.first()),
     };
-    let attrs = attrs.iter().map(attr_of).collect::<Option<_>>()?;
+    let attrs: Vec<Attr> = attrs.iter().map(attr_of).collect::<Option<_>>()?;
+    let mut given = HashSet::new();
+    if !attrs.iter().all(|a| given.insert(a.name().to_ascii_lowercase())) {
+        return None;
+    }
     let kids = list_of(kids)?.iter().map(kid_of).collect::<Option<Vec<_>>>()?;
     // Two texts in a row would lex as one, and `<br>` has no end.
     let texts = kids.windows(2).any(|w| matches!((&w[0], &w[1]), (Kid::Text(_), Kid::Text(_))));

@@ -815,6 +815,7 @@ fn edits_match_the_corpus() {
             || trait_was_elsewhere(&got, &want)
             || type_was_counted(&got, &want)
             || constructor_was_small(&got, &source)
+            || given_twice(&got["error"]["message"], &source)
         {
             ok += 1;
         } else if says_more(&got, &want) || effect_has_its_place(&got, &want, &source) {
@@ -852,6 +853,7 @@ fn edits_match_the_corpus() {
             || (pair_was_unknown(&want) && !source.contains("type Pair") && pair_is_known(&got_v))
             || param_had_a_number(&got_v, &want)
             || type_was_counted(&got_v, &want)
+            || given_twice(&got_v["result"]["remaining"][0]["message"], source)
         {
             ok += 1;
         } else if says_more(&json!({ "error": got_v }), &json!({ "error": want })) {
@@ -918,6 +920,12 @@ fn std_name_now_unknown(got: &Value, want: &Value, source: &str) -> bool {
 fn constructor_was_small(got: &Value, source: &str) -> bool {
     let name = got["error"]["message"].as_str().and_then(|m| m.strip_prefix("the constructor `")?.strip_suffix("` needs a capital letter"));
     got["error"]["id"] == "S0206" && name.is_some_and(|n| n.starts_with(char::is_lowercase) && source.contains(n))
+}
+
+/// The corpus has a source in which a word is doubled, `<input placeholder placeholder=".." />`. The
+/// second one counted for nothing, and is refused now.
+fn given_twice(message: &Value, source: &str) -> bool {
+    source.contains("placeholder placeholder=") && message == "`placeholder` is given twice"
 }
 
 /// The corpus printed `opaque type Token = { .. } for issue, spend` without `opaque` and the
