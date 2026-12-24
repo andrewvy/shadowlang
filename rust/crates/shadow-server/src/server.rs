@@ -48,7 +48,7 @@ use shadow_deploy::limits::{self, Of};
 use shadow_deploy::look::Look;
 use shadow_deploy::records::EnvRecord;
 use shadow_lang::core::walk_type;
-use shadow_runtime::atomic::Transaction;
+use shadow_runtime::atomic::{GAVE_UP, Transaction};
 use shadow_runtime::co::co_await;
 use shadow_runtime::eval::{BUSY, Deadline, Defs, EffectHandler, Error, READ_OPS, REQUEST_MS, Runtime, RuntimeOptions, TIMEOUT, request_of, rt_error};
 use shadow_runtime::html::live_page;
@@ -1223,8 +1223,15 @@ fn fail_500(st: &State, ns: &str, m: &Match, e: &Error, base: &[(String, String)
     own.explained(&format!("{} failed", m.route), &with_places(&e.text, &at), &view_command(st, ns, &m.hash, &at)).into()
 }
 
+/// Whether this is a write that others were in the way of. It wrote nothing, and may work in a
+/// moment.
+fn not_saved(e: &Error) -> bool {
+    e.code == BUSY || e.code == GAVE_UP
+}
+
 /// The answer to a request whose run failed: `503 timeout` if it ran out of the time a request
-/// has, as a `Layer.timeout` answers, else 500.
+/// has, as a `Layer.timeout` answers, 503 too for a write that others were in the way of, 409 for
+/// one that breaks a rule of its table, else 500.
 fn failed(st: &State, rt: &Runtime, ns: &str, m: &Match, e: &Error, base: &[(String, String)]) -> Outcome {
     // As `Layer.requestId` has it on what a handler answers.
     let base: Vec<_> = base.iter().cloned().chain(request_of(e).map(|id| h("x-request-id", id))).collect();
@@ -1248,7 +1255,7 @@ fn failed(st: &State, rt: &Runtime, ns: &str, m: &Match, e: &Error, base: &[(Str
             return own.explained(&title, &text, &view_command(st, ns, &m.hash, &at)).into();
         }
     }
-    if e.code == BUSY
+    if not_saved(e)
         && let Ok(r) = not_now(rt, error_code(503), "the app could not write just now, and this request was stopped", 0)
         && let Ok(r) = render(&r)
     {
@@ -2442,7 +2449,7 @@ impl LiveIo for ServerIo {
         }
         let ns = self.rec.ns.as_deref().unwrap_or_default();
         let at = co_await(self.st.defs.places(ns, e));
-        if e.code == BUSY {
+        if not_saved(e) {
             let busy = format!("{} live {wher} could not write: {}", self.route, e.text);
             self.st.log.write(traced(Line::new(Level::Warn, busy).with("route", self.route.as_str()), e, &at));
             return "This could not be saved just now. Try again in a moment.".into();

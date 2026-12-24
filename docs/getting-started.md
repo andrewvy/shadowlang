@@ -1713,7 +1713,7 @@ fn todos.open(): List<Todo> / {Db} {
 Table operations use the `Db` effect, so the same grants apply. `Table.get`, `put`, `delete`, `keys`, `rows` and `count` do what they say. Two of them matter when many requests, or many servers, write at once:
 
 - `Table.insert` only creates. If two requests insert the same key at the same moment, exactly one gets `true`.
-- `Table.update` and `Table.swap` only write if the row is still what they read, so concurrent updates never lose a write. A counter bumped by 20 requests at once ends at 20.
+- `Table.update` and `Table.swap` only write if the row is still what they read, so concurrent updates never lose a write. A counter bumped by 20 requests at once ends at 20. If others keep changing the row before `Table.update` is done, it gives up in the end: nothing is written, and the request is answered with `503`.
 
 Give tables, and the fields of a row, names that differ in more than their case. `user` and `User` are one table to SQLite, so `promote` refuses a version that has both.
 

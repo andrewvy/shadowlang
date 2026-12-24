@@ -43,6 +43,9 @@ pub const CONFLICT: &str = "txConflict";
 /// The same, because a table it uses was only now made, or another server has changed it. This
 /// doesn't count as a try.
 pub const TABLE_MADE: &str = "tableMade";
+/// The error code of a write or a transaction that ran again and again and gave up, since others
+/// kept changing what it reads. It wrote nothing, and may work in a moment.
+pub const GAVE_UP: &str = "conflict";
 /// How often a transaction runs before `Table.atomic` gives up.
 pub const TRIES: u32 = 20;
 /// How often `Table.update` reads its row again where it has no transaction of its own.
@@ -347,7 +350,7 @@ impl Runtime {
             },
             (None, Some(j)) => self.atomic_journaled(&j, &pos, ATTEMPT, &f),
             (None, None) => {
-                let gave_up = || fail("conflict", format!("Table.attempt gave up: others kept changing what it read ({TRIES} tries)"));
+                let gave_up = || fail(GAVE_UP, format!("Table.attempt gave up: others kept changing what it read ({TRIES} tries)"));
                 self.atomic_tries(&f, None, None).0.unwrap_or_else(gave_up)
             }
         };
@@ -374,7 +377,7 @@ impl Runtime {
                     return Ok(next);
                 }
             }
-            fail("conflict", format!("Table.update gave up: others kept changing the row ({SWAPS} tries)"))
+            fail(GAVE_UP, format!("Table.update gave up: others kept changing the row ({SWAPS} tries)"))
         };
         // A workflow journals each effect on its own, and a handler in the program may answer
         // them with some that no transaction takes.
@@ -386,7 +389,7 @@ impl Runtime {
         let w = self.set_wait(Wait::Write);
         let (r, _) = self.atomic_tries(&change, None, Some([t.clone(), k.clone()]));
         self.set_wait(w);
-        r.unwrap_or_else(|| fail("conflict", format!("Table.update gave up: others kept changing the row ({TRIES} tries)")))
+        r.unwrap_or_else(|| fail(GAVE_UP, format!("Table.update gave up: others kept changing the row ({TRIES} tries)")))
     }
 
     /// Run `f` with its table operations going to `a`.
@@ -558,7 +561,7 @@ impl Runtime {
         let before = self.start();
         let (r, record) = self.atomic_tries(f, Some(j), None);
         // The workflow is tried again later, as for any effect that failed.
-        let r = r.unwrap_or_else(|| fail("conflict", format!("the transaction gave up: others kept changing what it read ({TRIES} tries)")));
+        let r = r.unwrap_or_else(|| fail(GAVE_UP, format!("the transaction gave up: others kept changing what it read ({TRIES} tries)")));
         let mut e = Entry { op: op.into(), attempt: j.attempt(), ok: broken_by(&r).filter(|_| op == ATTEMPT), ..Default::default() };
         match &r {
             _ if e.ok.is_some() => {}
