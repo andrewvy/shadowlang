@@ -3,6 +3,7 @@
 use crate::live::Live;
 use shadow_deploy::env::PromoteOptions;
 use shadow_deploy::look::Look;
+use shadow_runtime::schedule::{key_of, parse};
 
 const SHOP: &str = r#"
 fn shop.routes(): Router { Router.routes([Route.get("/shop", shop.home)]) }
@@ -79,6 +80,22 @@ async fn the_one_called_router_is_the_app() {
     assert!(said.ends_with("nobody said that it takes those of `router`\n    help: `shadow env set live --router router`"), "{said}");
     live.edit("fn more(): Int { 1 }").await;
     assert_eq!(promoted(&mut live).await.1, None);
+}
+
+/// Schedules are kept beside routes. An environment that has one alone never had a route.
+#[tokio::test]
+async fn an_environment_with_a_schedule_takes_the_routes_of_the_app_too() {
+    let nightly = key_of("nightly", &parse("daily at 03:00 UTC").unwrap());
+    let mut live = Live::new(&[(&nightly, "tick")]).await;
+    // Code that answers no request is no app without a page.
+    live.edit("fn tick(): Unit { () }").await;
+    let (said, router) = promoted(&mut live).await;
+    assert!(router.is_none() && !said.contains("no routes yet"), "{said}");
+
+    live.edit(SHOP).await;
+    let (said, router) = promoted(&mut live).await;
+    assert_eq!(router.as_deref(), Some("shop.routes"));
+    assert!(said.contains("  + GET /shop\n") && !said.contains("nightly"), "{said}");
 }
 
 /// What a promote works out of a version can stop with an error, as any code can. It says where.

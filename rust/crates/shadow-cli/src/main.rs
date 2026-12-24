@@ -1317,11 +1317,10 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                     "--approve-as is gone: a name is not a human. Promote without it: where changes need an approval you get a request, which a person approves with a passkey on its page or with a security key (`shadow approve <id>`).",
                 ));
             }
-            let list =
-                |k: &str| -> Vec<String> { a.all(k).iter().flat_map(|s| s.split(',')).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect() };
-            let drop_pending = list("drop-pending");
+            let drop_pending: Vec<String> =
+                a.all("drop-pending").iter().flat_map(|s| s.split(',')).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
             // They only ever add to what the environment grants, so a + before one says the same.
-            let grant = list("grant").iter().map(|g| g.trim_start_matches('+').to_string()).collect();
+            let grant = envcli::granted(ws, a, &ns_hash).await?.iter().map(|g| g.trim_start_matches('+').to_string()).collect();
             let opts = PromoteOptions { one_way: a.has("one-way"), drop_pending: drop_pending.clone(), grant, held, ..Default::default() };
             if cmd == "check" {
                 let (evidence, text) = ws.envs.checks(&look, &env, &ns_hash, &opts).await?;

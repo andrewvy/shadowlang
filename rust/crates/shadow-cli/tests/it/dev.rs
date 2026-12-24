@@ -134,6 +134,17 @@ async fn a_page_follows_its_file_and_the_project_does_not() {
 }
 
 #[tokio::test]
+async fn an_environment_with_a_schedule_shows_the_pages_too() {
+    let dir = project(&[("app.shd", APP), ("nightly.shd", "fn tick(): Unit { () }\n")]);
+    let work = dir.path();
+    ok(work, &["save"]);
+    ok(work, &["env", "set", "dev", "--schedule", "nightly=daily at 03:00 UTC=tick"]);
+    let dev = Dev::start(work, &[]);
+    dev.until("definition");
+    assert!(dev.page("/").await.contains("<h1>Hello, you!</h1>"));
+}
+
+#[tokio::test]
 async fn files_that_need_each_other_work_together() {
     let more = APP.replace("home)]", "home), Route.get(\"/about\", about)]");
     let dir = project(&[("app.shd", &more)]);

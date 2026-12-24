@@ -2,11 +2,13 @@
 
 use crate::Result;
 use crate::env::Environments;
-use crate::records::{EnvConfig, EnvRecord};
+use crate::jobs::name_of;
+use crate::records::{Entries, EnvConfig, EnvRecord};
 use shadow_codebase::{NsMap, libs_of};
 use shadow_core::ast::{Def, TermDef, Type};
 use shadow_lang::typecheck::list;
 use shadow_runtime::router::ROUTER;
+use shadow_runtime::schedule::is_schedule_key;
 use std::collections::HashSet;
 
 /// The function of a version that gives its routes.
@@ -43,6 +45,11 @@ impl Router {
             }
         }
     }
+}
+
+/// Whether requests are answered here. Schedules, and what waiting jobs run, are kept beside routes.
+pub fn has_routes(entries: &Entries) -> bool {
+    entries.keys().any(|key| !is_schedule_key(key) && name_of(key).is_none())
 }
 
 /// Whether an environment can take its routes from this function: it takes nothing, performs no
@@ -96,13 +103,16 @@ impl Environments {
         })
     }
 
-    /// What an environment serves with this version. One that never had a route takes those of the
-    /// version's router, unless people approve what it serves: they say that themselves.
+    /// Whether the next promote with this configuration takes the routes of the version's router: the
+    /// environment never had one, and nobody approves what it serves. People who do say that themselves.
+    pub async fn takes_routes(&mut self, cur: &EnvRecord, config: &EnvConfig) -> Result<bool> {
+        let mut had = cur.entry_history.iter().flatten().flatten().chain([&cur.entries, &config.routes]);
+        Ok(!had.any(has_routes) && self.rule(&cur.env).await?.is_none())
+    }
+
+    /// What an environment serves with this version.
     pub(crate) async fn with_router(&mut self, cur: &EnvRecord, mut config: EnvConfig, names: &NsMap) -> Result<EnvConfig> {
-        let mut had = cur.entry_history.iter().flatten().flatten().chain([&cur.entries]);
-        if config.routes.is_empty()
-            && had.all(|entries| entries.is_empty())
-            && self.rule(&cur.env).await?.is_none()
+        if self.takes_routes(cur, &config).await?
             && let Router::Is(name) = self.router_in(names).await?
         {
             config.routes.insert(ROUTER.into(), name);

@@ -7,6 +7,7 @@ mod files;
 mod store;
 mod words;
 
+use crate::envcli::granted;
 use crate::secretcli::env_key_path;
 use crate::workspace::{DEV_ENV, R, Workspace, err, open_data_store};
 use crate::{Args, FIRST_PORT, open_db_url, port_flag, saving, switch, term, wait_for_stop};
@@ -20,10 +21,11 @@ use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_deploy::look::Look;
 use shadow_deploy::records::{Entries, Policy};
-use shadow_deploy::routes::Router;
+use shadow_deploy::routes::{Router, has_routes};
 use shadow_lang::core::{grantable, tables};
 use shadow_lang::lint::{GROUPS, Level, LintConfig};
 use shadow_runtime::router::ROUTER;
+use shadow_runtime::schedule::is_schedule_key;
 use shadow_runtime::seal::MasterKey;
 use shadow_runtime::tablecheck::Draft;
 use shadow_server::{ServeOptions, Server};
@@ -95,8 +97,8 @@ impl Home {
 /// What the project says of its environments, for one that is like them.
 #[derive(PartialEq)]
 struct Setup {
-    /// None: the code says it.
-    routes: Option<Entries>,
+    /// With its schedules. Where it has only those, the code says the routes.
+    routes: Entries,
     grants: Vec<String>,
     /// Secrets and settings.
     extra: Map<String, Value>,
@@ -105,13 +107,17 @@ struct Setup {
 impl Setup {
     async fn read(ws: &mut Workspace) -> R<Setup> {
         let dev = ws.envs.get(DEV_ENV).await?.map(|(rec, _)| rec.config);
-        let mut routes = dev.as_ref().map(|c| c.routes.clone()).filter(|r| !r.is_empty());
-        if routes.is_none() {
-            let mut others = ws.envs.list().await?;
-            others.sort_by_key(|e| !matches!(e.as_str(), "prod" | "production"));
-            for env in others.iter().filter(|e| *e != DEV_ENV) {
-                let theirs = ws.envs.get(env).await?.map(|(rec, _)| rec.config.routes);
-                routes = routes.or(theirs.filter(|r| !r.is_empty()));
+        let mut routes = dev.as_ref().map(|c| c.routes.clone()).unwrap_or_default();
+        let has_schedules = !routes.is_empty();
+        let mut others = ws.envs.list().await?;
+        others.sort_by_key(|e| !matches!(e.as_str(), "prod" | "production"));
+        for env in others.iter().filter(|e| *e != DEV_ENV) {
+            if has_routes(&routes) {
+                break;
+            }
+            let theirs = ws.envs.get(env).await?.map(|(rec, _)| rec.config.routes).unwrap_or_default();
+            if has_routes(&theirs) {
+                routes.extend(theirs.into_iter().filter(|(key, _)| !has_schedules || !is_schedule_key(key)));
             }
         }
         // All that can be undone. A workflow has `Durable` by itself.
@@ -196,7 +202,7 @@ fn no_lints() -> LintConfig {
 }
 
 pub async fn command(ws: &mut Workspace, a: &Args, branch: &str) -> R<u8> {
-    ws.envs.cb.ns_hash_of(branch).await?;
+    let version = ws.envs.cb.ns_hash_of(branch).await?;
     let mut files = Files::new(ws, &a.pos[1..])?;
     let home = Home::open(&ws.root)?;
     if a.on("empty") {
@@ -207,8 +213,8 @@ pub async fn command(ws: &mut Workspace, a: &Args, branch: &str) -> R<u8> {
     }
     let setup = Setup::read(ws).await?;
     let mut allowed = home.allowed();
-    let more = a.all("grant").iter().flat_map(|g| g.split(',')).map(|g| g.trim().trim_start_matches('+').to_string());
-    for grant in more.filter(|g| !g.is_empty()) {
+    for grant in granted(ws, a, &version).await? {
+        let grant = grant.trim_start_matches('+').to_string();
         if !allowed.contains(&grant) {
             allowed.push(grant);
         }
@@ -510,13 +516,16 @@ impl Session {
 
     /// Serve this version, if it isn't. Why it can't be.
     async fn serve(&mut self, now: &Drafted) -> R<Option<Stays>> {
-        let routes = match &self.setup.routes {
-            Some(routes) => routes.clone(),
-            None => match self.drafter.envs.router_in(&now.names).await? {
-                Router::Is(name) => Entries::from([(ROUTER.to_string(), name)]),
-                other => return Ok(Some(Stays::NoRoutes(other))),
-            },
-        };
+        let mut routes = self.setup.routes.clone();
+        if !has_routes(&routes) {
+            match self.drafter.envs.router_in(&now.names).await? {
+                Router::Is(name) => {
+                    routes.insert(ROUTER.to_string(), name);
+                }
+                other if routes.is_empty() => return Ok(Some(Stays::NoRoutes(other))),
+                _ => {}
+            }
+        }
         if !self.outgrown && self.served.as_ref().is_some_and(|s| s.ns == now.ns && s.routes == routes) {
             return Ok(None);
         }
