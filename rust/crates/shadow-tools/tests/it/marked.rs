@@ -367,6 +367,24 @@ async fn one_that_a_side_deleted_is_there_or_not() {
 }
 
 #[tokio::test]
+async fn beside_one_that_a_side_deleted_comes_what_it_wrote_instead() {
+    let mut w = world().await;
+    let (morgan, ada) = (w.folder("morgan"), w.folder("ada"));
+    w.save(&morgan, "app.shd", FILE).await;
+    w.envs.cb.fork("main", "louder").await.unwrap();
+    w.try_save(&ada, "app.shd", &hers(), to("louder")).await.unwrap();
+    let mut m = Merged { w, morgan, came: vec![] };
+    assert_eq!(m.pull(FILE).await.0, FILE);
+    // The same code by another name, and nobody says that it is the same.
+    let anew = EditRequest { source: Some(FILE.replace("greet", "salute")), deletes: vec!["greet".into()], ..Default::default() };
+    m.w.edit("human:kim", anew).await;
+    m.merge("louder").await;
+    let (text, marked) = m.pull(FILE).await;
+    assert_eq!(marked, ["greet, line 1: 1 of main without it, louder"]);
+    assert!(text.contains("fn home(): Text {\n  salute(\"you\")\n}") && text.contains("fn salute(name: Text): Text {"), "{text}");
+}
+
+#[tokio::test]
 async fn a_version_that_came_later_is_refused_until_somebody_saw_it() {
     let mut m = merged(FILE, &mine(), &hers()).await;
     m.pull(&mine()).await;

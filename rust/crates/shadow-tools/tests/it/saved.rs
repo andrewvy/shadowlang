@@ -415,6 +415,13 @@ async fn a_name_that_was_given_away_can_be_declared_again() {
         assert!(done.left.is_empty() && w.has("Link", "hits").await && !w.has("LinkV1", "hits").await && w.has("get", "Option<Link>").await);
         assert_eq!(w.has("links", "from LinkV1").await, path == "app.shd");
     }
+    // Also where the file says both.
+    let mut w = world().await;
+    let morgan = w.folder("morgan");
+    w.save(&morgan, "app.shd", &v1).await;
+    w.edit("human:ada", EditRequest { renames: vec![("Link".into(), "LinkV1".into())], ..Default::default() }).await;
+    w.save(&morgan, "app.shd", &format!("type LinkV1 = {{ url: Text }}\n\n{v2}")).await;
+    assert!(w.has("Link", "hits").await && !w.has("LinkV1", "hits").await && w.has("links", "from LinkV1").await);
 }
 
 #[tokio::test]
@@ -470,19 +477,22 @@ fn home(): Text {
         pull.keep(&from.notes, &["app.shd"], "main");
         (text, news)
     }
+    async fn rename(w: &mut World, branch: &str, from: &str, to: &str) {
+        w.envs.cb.fork("main", branch).await.unwrap();
+        let rename = EditRequest { author: "human:ada".into(), renames: vec![(from.into(), to.into())], ..Default::default() };
+        w.envs.cb.edit(branch, &rename).await.unwrap();
+        w.envs.cb.merge(branch, "main", "human:ada").await.unwrap();
+    }
     let mut w = world().await;
-    let (morgan, ada, kim) = (w.folder("morgan"), w.folder("ada"), w.folder("kim"));
-    for who in [&morgan, &ada, &kim] {
+    let (morgan, ada, kim, lee) = (w.folder("morgan"), w.folder("ada"), w.folder("kim"), w.folder("lee"));
+    for who in [&morgan, &ada, &kim, &lee] {
         w.save(who, "app.shd", APP).await;
         assert_eq!(pull_new(&mut w, who, APP).await, (None, vec![]));
     }
     let greet = "fn greet(name: Text): Text {\n  \"Hello, ${name}!\"\n}\n";
     w.save(&kim, "more.shd", greet).await;
     w.edit("human:kim", EditRequest { deletes: vec!["greet".into()], ..Default::default() }).await;
-    w.envs.cb.fork("main", "warm").await.unwrap();
-    let rename = EditRequest { author: "human:ada".into(), renames: vec![("hello".into(), "greet".into())], ..Default::default() };
-    w.envs.cb.edit("warm", &rename).await.unwrap();
-    w.envs.cb.merge("warm", "main", "human:ada").await.unwrap();
+    rename(&mut w, "warm", "hello", "greet").await;
     // One that only has the same code is new.
     w.edit("human:ada", EditRequest { source: Some(greet.replace("greet", "salute")), ..Default::default() }).await;
 
@@ -500,6 +510,39 @@ fn home(): Text {
     let (text, took, _) = w.pull(&kim, "app.shd", APP).await;
     assert_eq!((took[0].name.as_str(), &took[0].became), ("hello", &Became::Deleted));
     assert_eq!(text, "fn home(): Text {\n  greet(\"you\")\n}\n");
+
+    // It may have got one more name since, and other code.
+    rename(&mut w, "warmer", "greet", "welcome").await;
+    w.edit("human:ada", EditRequest { source: Some(greet.replace("greet", "welcome").replace("Hello", "Welcome")), ..Default::default() }).await;
+    let (text, took, _) = w.pull(&lee, "app.shd", APP).await;
+    assert_eq!(took[0].became, Became::Renamed("welcome".into()));
+    assert_eq!(text, APP.replace("hello(", "welcome(").replace("Hello", "Welcome"));
+}
+
+#[tokio::test]
+async fn a_change_to_one_that_got_another_name_makes_no_second_one() {
+    let app = "fn hello(): Text {\n  \"Hello\"\n}\n\nfn home(): Text {\n  hello()\n}\n\nfn page(): Text {\n  \"page\"\n}\n";
+    let mut w = world().await;
+    let (morgan, ada) = (w.folder("morgan"), w.folder("ada"));
+    w.save(&morgan, "app.shd", app).await;
+    w.save(&ada, "app.shd", app).await;
+    w.edit("human:ada", EditRequest { renames: vec![("hello".into(), "greet".into())], ..Default::default() }).await;
+
+    // The pull only leaves it as it is, and what calls it says the new name.
+    let mine = app.replace("\"Hello\"", "\"Hi\"");
+    let (text, _, both) = w.pull(&morgan, "app.shd", &mine).await;
+    assert_eq!((names(&both), &text), (vec!["hello"], &mine.replace("  hello()", "  greet()")));
+    for text in [text.replace("\"page\"", "greet()"), text] {
+        let e = w.refused(&morgan, "app.shd", &text).await;
+        assert_eq!(e.text, "`hello` was changed here, and is called `greet` on main now");
+    }
+
+    // What isn't saved yet says the new name as well, once the file has it.
+    let mine = app.replace("\"page\"", "hello()");
+    let (text, ..) = w.pull(&ada, "app.shd", &mine).await;
+    assert_eq!(text, mine.replace("hello", "greet"));
+    w.save(&ada, "app.shd", &text).await;
+    assert!(w.has("page", "greet()").await);
 }
 
 #[tokio::test]
