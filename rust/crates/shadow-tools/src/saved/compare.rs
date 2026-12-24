@@ -81,6 +81,18 @@ impl Side {
     }
 }
 
+/// The names that went away since a version, each with the one that its code has got instead. A merge
+/// only says of a renamed definition that it is gone, and that there is another.
+pub(super) fn renames(was: &NsMap, now: &NsMap, left: &[String]) -> HashMap<String, String> {
+    let mut new: HashMap<&String, Vec<&String>> = HashMap::new();
+    for (name, hash) in now.iter().filter(|(name, _)| !was.contains_key(*name)) {
+        new.entry(hash).or_default().push(name);
+    }
+    let gone = was.iter().filter(|(name, _)| !now.contains_key(*name) && !left.contains(name));
+    let mut to = |hash: &String| new.get_mut(hash).filter(|names| !names.is_empty()).map(|names| names.remove(0).clone());
+    gone.filter_map(|(name, hash)| Some((name.clone(), to(hash)?))).collect()
+}
+
 fn code_at(cb: &Codebase, naming: &Naming<'_>, name: &str, hash: &str, imports: &[Import], public: bool) -> String {
     fingerprint(&with_visibility(cb.written(naming, name, hash, imports).unwrap_or_default(), public))
 }
@@ -505,6 +517,20 @@ impl Beside<'_> {
         Ok(None)
     }
 
+    /// What became of a part that the branch has nothing for by its name: it may go by another now.
+    /// `was`: the version that it is from, with its name there. `said`: the new name in its history.
+    async fn away(&mut self, was: Option<(&At, &str)>, said: Option<String>) -> Result<Became> {
+        let today = self.side(&self.now.clone()).await?;
+        let to = match was {
+            Some((at, name)) => renames(&self.side(at).await?.ns, &today.ns, &[]).remove(name),
+            None => None,
+        };
+        // Where a file has that one already, this is an older copy of it.
+        let here = |to: &String| self.parts.iter().any(|p| p.key() == *to) || self.notes.here(self.branch, &[self.file.path]).contains(to);
+        let to = to.or(said).filter(|to| today.ns.contains_key(to) && !here(to));
+        Ok(to.map_or(Became::Deleted, Became::Renamed))
+    }
+
     /// The version of the branch that the file had a part from when it was saved to another
     /// branch, or when it still called it what it was called before.
     async fn base_elsewhere(&mut self, i: usize, versions: &[NameVersion]) -> Result<Option<Base>> {
@@ -577,9 +603,13 @@ impl Beside<'_> {
         let same = self.same_there(&written, &mut ALONE.clone()).await?;
         let mut verdicts: Vec<Verdict> = self.parts.iter().map(|_| Verdict::Ours).collect();
         for i in differ.into_iter().filter(|i| !same.contains(i)) {
-            let (p, now) = (&self.parts[i], today.hash_of(&self.parts[i]).cloned());
-            let became = if now.is_some() { Became::Changed } else { Became::Deleted };
-            let change = Change { name: p.key(), file: self.file.label.into(), became, by: None, from: None, now, docs_only: false };
+            let (name, now) = (self.parts[i].key(), today.hash_of(&self.parts[i]).cloned());
+            let became = match self.noted(&self.parts[i]) {
+                _ if now.is_some() => Became::Changed,
+                Some((_, at)) if self.is_as_saved(i) => self.away(Some((&at, &name)), None).await?,
+                _ => Became::Deleted,
+            };
+            let change = Change { name, file: self.file.label.into(), became, by: None, from: None, now, docs_only: false };
             verdicts[i] = Verdict::Theirs(change, self.now.clone());
         }
         Ok(verdicts)
@@ -627,12 +657,15 @@ impl Beside<'_> {
             let now = today.hash_of(p).cloned();
             let newest = written.first();
             let unsure = self.saved.as_ref().is_some_and(|s| s.unsure.contains(&p.key()));
-            let became = match newest {
-                Some(v) if v.op == "rename" && v.renamed_from.as_ref() == Some(&p.name) => Became::Renamed(v.name.clone()),
-                _ if now.is_none() => Became::Deleted,
+            let said = newest.filter(|v| v.op == "rename" && v.renamed_from.as_ref() == Some(&p.name)).map(|v| v.name.clone());
+            let was = base.as_ref().filter(|_| p.is_code()).map(|b| (&b.at, &*b.name));
+            let became = match (&now, said) {
+                (None, said) => self.away(was, said).await?,
+                (_, Some(to)) => Became::Renamed(to),
                 _ if hash.is_none() && self.known() && !unsure && p.is_code() => Became::Taken,
                 _ => Became::Changed,
             };
+            let p = &self.parts[i];
             let docs_only = same_code || base.as_ref().is_some_and(|b| b.docs_only);
             let by = newest.filter(|_| !docs_only).map(|v| (v.author.clone(), v.intent.clone(), v.time.clone()));
             let edit = newest.map(|v| v.patch.clone());
@@ -645,9 +678,10 @@ impl Beside<'_> {
                     self.stayed.push((i, at));
                     continue;
                 }
+                let became = if change.became == Became::Deleted { self.away(Some((&at, &change.name)), None).await? } else { change.became };
                 // Nobody changed it where only a name that it uses is new.
                 let by = change.by.filter(|_| until.is_some());
-                let change = Change { from: Some(hash), by, ..change };
+                let change = Change { from: Some(hash), by, became, ..change };
                 if self.known() {
                     // It came with git.
                     verdicts[i] = Verdict::Theirs(change, at);

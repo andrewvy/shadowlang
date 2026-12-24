@@ -1,7 +1,7 @@
 //! What a branch has that no file of the project does, brought into them.
 
 use super::change::{Became, Change};
-use super::compare::now;
+use super::compare::{now, renames};
 use super::layout::{Joins, Kind, Piece, There, join, text_of};
 use super::notes::{At, Notes};
 use super::pulled::{Bring, Pulling, Taken};
@@ -55,10 +55,8 @@ impl Version {
 
     /// The keys that `now` has and this one hadn't, not under an older name either, or `left` out.
     fn lacks(&self, now: &Version, left: &[String]) -> HashSet<String> {
-        let away = self.ns.iter().filter(|(name, _)| !now.ns.contains_key(*name) && !left.contains(name));
-        let away: HashSet<&String> = away.map(|(_, hash)| hash).collect();
-        let renamed = |key: &str| now.ns.get(key).is_some_and(|hash| away.contains(hash));
-        now.keys.iter().filter(|k| left.contains(k) || !self.keys.contains(*k) && !renamed(k)).cloned().collect()
+        let renamed: HashSet<String> = renames(&self.ns, &now.ns, left).into_values().collect();
+        now.keys.iter().filter(|k| left.contains(k) || !self.keys.contains(*k) && !renamed.contains(*k)).cloned().collect()
     }
 }
 

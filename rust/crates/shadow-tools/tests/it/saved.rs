@@ -450,6 +450,58 @@ async fn a_name_that_somebody_gave_to_another_definition_means_that_one() {
     assert!(w.save(&morgan, "app.shd", &text).await.edit.noop);
 }
 
+/// A merge says of it that it is gone, and that there is another.
+#[tokio::test]
+async fn one_that_a_merge_renamed_stays_where_it_is() {
+    const APP: &str = "fn hello(name: Text): Text {
+  // By their first name.
+  \"Hello, ${name}!\"
+}
+
+fn home(): Text {
+  hello(\"you\")
+}
+";
+    async fn pull_new(w: &mut World, from: &Folder, text: &str) -> (Option<String>, Vec<Became>) {
+        let file = File { path: "app.shd", label: "app.shd", text, assets: &[], guide: None };
+        let pull = w.pulled(from, &[file], Bring::New).await;
+        let news = pull.files[0].took.iter().chain(&pull.files[0].new).filter(|c| c.by.is_some()).map(|c| c.became.clone()).collect();
+        let text = pull.files[0].text.clone();
+        pull.keep(&from.notes, &["app.shd"], "main");
+        (text, news)
+    }
+    let mut w = world().await;
+    let (morgan, ada, kim) = (w.folder("morgan"), w.folder("ada"), w.folder("kim"));
+    for who in [&morgan, &ada, &kim] {
+        w.save(who, "app.shd", APP).await;
+        assert_eq!(pull_new(&mut w, who, APP).await, (None, vec![]));
+    }
+    let greet = "fn greet(name: Text): Text {\n  \"Hello, ${name}!\"\n}\n";
+    w.save(&kim, "more.shd", greet).await;
+    w.edit("human:kim", EditRequest { deletes: vec!["greet".into()], ..Default::default() }).await;
+    w.envs.cb.fork("main", "warm").await.unwrap();
+    let rename = EditRequest { author: "human:ada".into(), renames: vec![("hello".into(), "greet".into())], ..Default::default() };
+    w.envs.cb.edit("warm", &rename).await.unwrap();
+    w.envs.cb.merge("warm", "main", "human:ada").await.unwrap();
+    // One that only has the same code is new.
+    w.edit("human:ada", EditRequest { source: Some(greet.replace("greet", "salute")), ..Default::default() }).await;
+
+    let (text, news) = pull_new(&mut w, &morgan, APP).await;
+    let text = text.unwrap();
+    assert_eq!(text, APP.replace("hello(", "greet(") + "\n" + &greet.replace("greet", "salute"));
+    assert_eq!(news, [Became::Renamed("greet".into()), Became::New]);
+    assert!(w.save(&morgan, "app.shd", &text).await.edit.noop);
+
+    // What somebody changed meanwhile goes on under that name too.
+    let e = w.refused(&ada, "app.shd", &APP.replace("Hello", "Hi")).await;
+    assert_eq!(e.text, "`hello` was changed here, and is called `greet` on main now");
+
+    // It isn't there twice where another file has it already.
+    let (text, took, _) = w.pull(&kim, "app.shd", APP).await;
+    assert_eq!((took[0].name.as_str(), &took[0].became), ("hello", &Became::Deleted));
+    assert_eq!(text, "fn home(): Text {\n  greet(\"you\")\n}\n");
+}
+
 #[tokio::test]
 async fn a_new_definition_does_not_replace_another_of_that_name() {
     let mut w = world().await;

@@ -151,6 +151,34 @@ fn one_that_the_branch_renamed_keeps_its_name_in_all_files() {
     assert_eq!(ok(w, &["pull"]), "app.shd is up to date with kinder\n");
 }
 
+/// It goes on under its new name where it stands, with what somebody changed in it meanwhile.
+#[test]
+fn one_that_main_renamed_stays_in_the_files() {
+    let dir = project(&[("app.shd", APP)]);
+    let w = dir.path();
+    ok(w, &["switch", "kinder"]);
+    ok(w, &["pull"]);
+    let renamed_on_main = |from: &str, to: &str| {
+        ok(w, &["switch", "main"]);
+        ok(w, &["rename", from, to]);
+        ok(w, &["pull"]);
+        ok(w, &["switch", "kinder"]);
+    };
+    renamed_on_main("bye", "farewell");
+    ok(w, &["merge", "main"]);
+    assert_eq!(read(w, "app.shd"), APP.replace("bye(", "farewell("));
+    assert_eq!(ok(w, &["pull"]), "app.shd is up to date with kinder\n");
+
+    renamed_on_main("farewell", "goodbye");
+    let mine = |bye: &str| APP.replace("bye(", bye).replace("\"Bye, ", "\"Take care, ");
+    write(w, "app.shd", &mine("farewell("));
+    let said = ok(w, &["merge", "main"]);
+    assert!(said.ends_with("\n✓ kept both changes to goodbye\n"), "{said}");
+    assert_eq!(read(w, "app.shd"), mine("goodbye("));
+    ok(w, &["save"]);
+    assert_eq!(ok(w, &["run", "goodbye", "Ada"]), "Take care, Ada!\n");
+}
+
 /// Everybody starts from main, so whoever works on a branch settles it there.
 #[test]
 fn a_branch_leaves_no_conflict_on_main() {
