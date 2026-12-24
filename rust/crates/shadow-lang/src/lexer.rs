@@ -9,7 +9,7 @@ use serde_json::{Map, json};
 use shadow_core::error::{Applicability, DiagParts, Edit, Help, Label, Pos, ShadowError, Span};
 use shadow_core::text::shows_nothing;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum T {
     Int,
     Text,

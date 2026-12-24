@@ -4,6 +4,7 @@
 //! spans, which the frozen corpus checks input by input (`tests/it/parse.rs`).
 
 pub mod attributes;
+pub mod both;
 pub mod column;
 pub mod core;
 mod cover;
