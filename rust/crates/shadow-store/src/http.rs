@@ -371,6 +371,12 @@ impl HttpStore {
             .ok_or_else(|| StoreError::Store("the Hub sent no link".into()))
     }
 
+    /// A page of the project on the Hub, such as `/requests/7`. None if this is no project on one.
+    pub fn page(&self, path: &str) -> Option<String> {
+        let (hub, project) = self.url.split_once("/p/")?;
+        Some(format!("{hub}/{}{path}", project.trim_end_matches('/')))
+    }
+
     /// A link a human opens to approve a request.
     pub async fn approval_link(&self, env: &str, id: &str) -> Result<String> {
         self.link(json!({ "kind": "approve", "env": env, "id": id })).await
@@ -563,5 +569,17 @@ impl ObjectStore for HttpStore {
         }
         r.done(&format!("DELETE {key}"))?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_project_on_a_hub_has_pages() {
+        let page = |url: &str| HttpStore::new(url, None, false).unwrap().page("/requests/7");
+        assert_eq!(page("https://hub.example/p/ada/notes/").as_deref(), Some("https://hub.example/ada/notes/requests/7"));
+        assert_eq!(page("https://store.example"), None);
     }
 }

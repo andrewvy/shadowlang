@@ -13,7 +13,7 @@ use crate::flags::no_verb;
 use crate::format::{brought, kept};
 use crate::term::look;
 use crate::workspace::{R, Workspace, err, err_help};
-use crate::{Args, approve, approve_command, branchcli, hubaccount, out, switch, to_v};
+use crate::{Args, approve, approve_command, branchcli, out, switch, to_v};
 use serde_json::{Value, json};
 use shadow_codebase::{DocMap, Held};
 use shadow_core::error::Help;
@@ -64,7 +64,7 @@ pub(crate) async fn command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
 
 /// Who reads what this says. `r`: the merge request that it is about.
 fn reader(ws: &Workspace, r: Option<u64>) -> Reader {
-    let page = |n| hubaccount::page(&ws.hub.as_ref()?.url, &format!("/requests/{n}"));
+    let page = |n| ws.hub.as_ref()?.page(&format!("/requests/{n}"));
     Reader { look: look(ws), agent: false, page: r.and_then(page) }
 }
 

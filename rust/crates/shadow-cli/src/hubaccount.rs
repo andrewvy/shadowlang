@@ -226,12 +226,6 @@ pub fn open_browser(url: &str) -> bool {
         .is_ok()
 }
 
-/// A page of the project whose store is at `store`, when that is a project on a Shadow Hub.
-pub fn page(store: &str, path: &str) -> Option<String> {
-    let (hub, slug) = store.split_once("/p/")?;
-    Some(format!("{hub}/{}{path}", slug.trim_end_matches('/')))
-}
-
 fn ask(question: &str, dflt: bool) -> bool {
     eprint!("{question}");
     let mut a = String::new();

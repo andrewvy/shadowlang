@@ -830,6 +830,10 @@ async fn shadow_request_merge(ws: &mut Workspace, a: &Map<String, Value>) -> TR<
         return match requests::land(&mut ws.envs, n, &who).await {
             Ok((r, _)) => Ok(format!("merged #{n} into {}", r.target)),
             Err(e) if e.code == "pending" && e.detail.contains_key("needs") => Ok(format!("Waiting for a human. {}\n{}", e.message(), pass_on(ws, n).await)),
+            Err(e) if e.code == "pending" && e.detail.contains_key("unseen") => {
+                let at = ws.hub.as_ref().and_then(|h| h.page(&format!("/requests/{n}"))).map(|page| format!(" at {page}")).unwrap_or_default();
+                Ok(format!("Waiting for a human. {}\nTell the person: they can merge request #{n}{at}. You cannot.", e.message()))
+            }
             Err(e) => Err(e.into()),
         };
     }

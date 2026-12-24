@@ -192,9 +192,38 @@ async fn of_two_people_each_has_to_have_seen_it() {
     assert_eq!(stands(&mut cb, &trust).await, (true, vec!["human:ada".into(), "human:bo".into()], vec![]));
 }
 
-/// Where no rule asks for an approval, both changes are kept and that is all.
+/// Where no rule asks for an approval, both changes are kept and that is all. But what the merge
+/// writes is by whoever merges, and what an agent writes needs one: so a person merges it.
 #[tokio::test]
 async fn nobody_approves_it_where_nobody_has_to() {
+    let ada = person("human:ada", 1);
+    let trust = root(&[&ada], shadow_deploy::default_branch_rules());
+    for (merges, trust, may) in [("human:cy", Some(&trust), true), ("agent:claude", Some(&trust), false), ("agent:claude", None, true)] {
+        let mut cb = fresh().await;
+        edit(&mut cb, "main", WORDS, "Words for numbers", "human:ada").await;
+        cb.fork("main", "nothing").await.unwrap();
+        edit(&mut cb, "nothing", &WORDS.replace("none", "nothing"), "Say nothing", "human:cy").await;
+        requests::open(&mut cb, &opening("nothing", "Say nothing"), "human:cy", None).await.unwrap();
+        plenty(&mut cb).await;
+        let v = requests::view(&mut cb, trust, 1).await.unwrap();
+        assert_eq!((names(&v.both), v.approval.is_none(), v.mergeable), (vec!["many"], true, true));
+        assert_eq!(v.for_person, if trust.is_some() { vec!["many"] } else { vec![] });
+        if !may {
+            let before = cb.ns_hash_of("main").await.unwrap();
+            let e = requests::merge(&mut cb, trust, 1, merges).await.unwrap_err();
+            let why = "request #1 can't merge yet: main changed many too, so a person has to look at what the merge makes of both";
+            assert_eq!((e.code.as_str(), e.message(), &e.detail["unseen"]), ("pending", why.to_string(), &json!(["many"])));
+            assert_eq!(e.help[0].message, "a person can merge it: `shadow request merge 1`");
+            assert_eq!(cb.ns_hash_of("main").await.unwrap(), before);
+        }
+        requests::merge(&mut cb, trust, 1, if may { merges } else { "human:ada" }).await.unwrap();
+        assert_eq!(on_main(&mut cb).await, [false, true, true, false, true]);
+    }
+}
+
+/// What only has people's changes, and puts nothing together, any agent may merge.
+#[tokio::test]
+async fn an_agent_merges_what_people_wrote() {
     let ada = person("human:ada", 1);
     let trust = root(&[&ada], shadow_deploy::default_branch_rules());
     let mut cb = fresh().await;
@@ -202,11 +231,11 @@ async fn nobody_approves_it_where_nobody_has_to() {
     cb.fork("main", "nothing").await.unwrap();
     edit(&mut cb, "nothing", &WORDS.replace("none", "nothing"), "Say nothing", "human:cy").await;
     requests::open(&mut cb, &opening("nothing", "Say nothing"), "human:cy", None).await.unwrap();
-    plenty(&mut cb).await;
+    edit(&mut cb, "main", "fn dots(): Text { \"…\" }", "Dots", "human:bo").await;
     let v = requests::view(&mut cb, Some(&trust), 1).await.unwrap();
-    assert_eq!((names(&v.both), v.approval.is_none(), v.mergeable), (vec!["many"], true, true));
-    requests::merge(&mut cb, Some(&trust), 1, "human:cy").await.unwrap();
-    assert_eq!(on_main(&mut cb).await, [false, true, true, false, true]);
+    assert_eq!((v.both.len(), v.for_person.len()), (0, 0));
+    requests::merge(&mut cb, Some(&trust), 1, "agent:claude").await.unwrap();
+    assert_eq!(on_main(&mut cb).await, [false, true, true, true, false]);
 }
 
 /// A store in which somebody else moves `main` just before the next one who does.

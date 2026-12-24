@@ -29,7 +29,7 @@
 //! changes offered (`approval_payload`). An approval carries over when only the target moved,
 //! and a new revision needs new ones (decisions 2, 3 and 6 of the design). So does code that the
 //! merge has to write itself since then, because both sides changed a definition (`Writes`):
-//! nobody has seen that.
+//! nobody has seen that. An agent can't merge it either where the request itself needs no approval.
 //!
 //! Not here yet: one numbering shared with promotion requests (decision 5).
 
@@ -46,7 +46,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shadow_codebase::docs::LIBRARY;
 use shadow_codebase::{Answer, BranchPtr, Change, Codebase, DocMap, DocsOffer, EditResult, Held, NsMap, Preview, Todo, readable};
-use shadow_core::error::{DiagParts, ShadowError};
+use shadow_core::error::{DiagParts, Help, ShadowError};
 use shadow_core::hash::sha256_hex;
 use shadow_core::text::{line, plain};
 use shadow_lang::lexer::fingerprint;
@@ -229,6 +229,9 @@ pub struct View {
     /// What the merge writes for these itself.
     #[serde(skip)]
     pub writes: Writes,
+    /// The ones of these that only a person can merge ([`for_a_person`]).
+    #[serde(skip)]
+    pub for_person: Vec<String>,
     pub todos: Vec<Todo>,
     pub comments: Vec<Comment>,
     /// Comments before the ones that are read.
@@ -594,6 +597,18 @@ pub fn approval_state(trust: Option<&Trust>, r: &Request, (incoming, writes): (&
     let unseen: BTreeSet<&String> = again.flat_map(|(_, names)| names).collect();
     let unseen = unseen.into_iter().cloned().collect();
     Some(ApprovalState { needed: rule.min, when: rule.when.clone(), not_initiator, approved_by, covered, unseen, approvers: trust.human_principals() })
+}
+
+/// What a merge writes itself (`writes`) where the target's rule asks for no approval of the request
+/// (`state`), but would of this if an agent had written it. A person merges it then, who can see it.
+fn for_a_person(trust: Option<&Trust>, r: &Request, state: Option<&ApprovalState>, writes: &Writes) -> Vec<String> {
+    let has_rule = trust.is_some_and(|t| t.branch_rule(&r.target).is_some());
+    if has_rule && state.is_none() { writes.keys().cloned().collect() } else { vec![] }
+}
+
+/// Why an agent can't merge what the merge writes for these.
+pub fn needs_a_person(r: &Request, names: &[String]) -> String {
+    format!("{} changed {} too, so a person has to look at what the merge makes of both", r.target, a_few(names))
 }
 
 /// [`approval_state`] of each of these requests: None for those that aren't open. The branches
@@ -1100,25 +1115,34 @@ async fn blocked(cb: &mut Codebase, r: &Request, p: &Preview) -> Result<Option<S
     Ok(p.todos.first().map(|t| format!("{} would no longer check: {}", t.name, t.error)))
 }
 
-/// Whether what the preview shows may merge, and the people whose approvals let it.
-async fn may_merge(cb: &mut Codebase, trust: Option<&Trust>, r: &Request, p: &Preview, given: &[Approval]) -> Result<Vec<String>> {
+/// Whether `who` may merge what the preview shows, and the people whose approvals let it.
+async fn may_merge(cb: &mut Codebase, trust: Option<&Trust>, r: &Request, p: &Preview, given: &[Approval], who: &str) -> Result<Vec<String>> {
     let n = r.n;
     if let Some(why) = blocked(cb, r, p).await? {
         return Err(err("conflict", format!("request #{n} can't merge yet: {why}")));
     }
-    let state = approval_state(trust, r, (&p.changes, &writes(cb, p).await?), given, now_ms());
+    let writes = writes(cb, p).await?;
+    let state = approval_state(trust, r, (&p.changes, &writes), given, now_ms());
     if let Some(a) = state.as_ref().filter(|a| !a.covered) {
         let detail = json!({ "request": n, "needs": { "min": a.needed, "notInitiator": a.not_initiator }, "approvedBy": a.approved_by });
         let detail = detail.as_object().cloned().unwrap_or_default();
         let text = format!("request #{n} can't merge yet: {}", waiting_for(r, a));
         return Err(Box::new(ShadowError::new("pending", text, None, detail, DiagParts::default())));
     }
+    let unseen = for_a_person(trust, r, state.as_ref(), &writes);
+    if is_machine(who) && !unseen.is_empty() {
+        let text = format!("request #{n} can't merge yet: {}", needs_a_person(r, &unseen));
+        let detail = json!({ "request": n, "unseen": unseen }).as_object().cloned().unwrap_or_default();
+        let help = Some(vec![Help::msg(format!("a person can merge it: `shadow request merge {n}`"))]);
+        return Err(Box::new(ShadowError::new("pending", text, None, detail, DiagParts { help, ..Default::default() })));
+    }
     Ok(state.map(|a| a.approved_by).unwrap_or_default())
 }
 
 /// Merge what the request's last revision offers into its target. With a trust log, the
 /// target's rule must be met by the approvals stored for the request. While someone asks for
-/// changes, only a person can merge it.
+/// changes, only a person can merge it, and so it is where the merge writes code that such a rule
+/// would ask an approval for if an agent had written it.
 pub async fn merge(cb: &mut Codebase, trust: Option<&Trust>, n: u64, who: &str) -> Result<(Request, Option<EditResult>)> {
     let (r, _) = need(cb.store.as_ref(), n).await?;
     check_open(&r)?;
@@ -1130,7 +1154,7 @@ pub async fn merge(cb: &mut Codebase, trust: Option<&Trust>, n: u64, who: &str) 
     let intent = merged_as(n, &r.title);
     for _ in 0..MERGE_TRIES {
         let p = cb.preview(&r.target, &heads).await?;
-        let approved_by = may_merge(cb, trust, &r, &p, &given).await?;
+        let approved_by = may_merge(cb, trust, &r, &p, &given, who).await?;
         // Already there (merged some other way): mark it merged.
         if p.changes.is_empty() && r.docs().is_none() {
             return merged(cb, n, who, &p, approved_by, None).await;
@@ -1438,6 +1462,7 @@ async fn compared_with(
         held: vec![],
         both: vec![],
         writes: Writes::new(),
+        for_person: vec![],
         todos: vec![],
         comments,
         more_comments,
@@ -1510,6 +1535,7 @@ async fn compared_with(
     let open = v.request.state == "open";
     v.writes = writes(cb, &p).await?;
     v.approval = if open { approval_state(trust, &v.request, (&p.changes, &v.writes), &given, now_ms()) } else { None };
+    v.for_person = if open { for_a_person(trust, &v.request, v.approval.as_ref(), &v.writes) } else { vec![] };
     v.blocked = blocked(cb, &v.request, &p).await?.or_else(|| v.approval.as_ref().filter(|a| !a.covered).map(|a| waiting_for(&v.request, a)));
     v.mergeable = open && v.blocked.is_none();
     v.result = open.then_some((p.base, p.before, p.ns));
