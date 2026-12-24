@@ -215,8 +215,16 @@ pub fn function_names() -> impl Iterator<Item = &'static str> {
     written_builtins().map(|(n, _)| n).filter(|n| *n != "neg" && n.starts_with(|c: char| c.is_ascii_alphabetic()))
 }
 
+/// The constructor of `Option` that has this name, bare ("None") or qualified ("Option.None").
+pub fn option_ctor(name: &str) -> Option<&'static str> {
+    ["Some", "None"].into_iter().find(|c| *c == name.strip_prefix("Option.").unwrap_or(name))
+}
+
 /// The builtin type that owns a constructor name, bare ("Ok") or qualified ("Result.Ok").
 pub fn builtin_ctor(name: &str) -> Option<(String, String)> {
+    if let Some(c) = option_ctor(name) {
+        return Some(("Option".into(), c.into()));
+    }
     for (tn, td) in &tables().typedefs {
         for (c, _) in td.variants.iter().flatten() {
             if name == c || name == format!("{tn}.{c}") {
@@ -1058,8 +1066,9 @@ pub fn reads(e: &Expr) -> Reads {
 /// whatever else is in scope there.
 pub fn settled(e: &Expr, r: &Reads) -> Expr {
     fn unplaced(p: &mut Pat) {
-        if let Pat::Ctor { args, span, .. } = p {
+        if let Pat::Ctor { args, span, of, .. } = p {
             *span = None;
+            of.clear();
             args.iter_mut().for_each(unplaced);
         }
     }

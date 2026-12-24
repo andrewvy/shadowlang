@@ -5,13 +5,13 @@
 //! pedantic lints are off until turned on.
 
 use crate::core::{builtin, child_binds, children, eff_base, grant_covers, table_eff};
-use crate::cover;
+use crate::cover::{self, Misnamed};
 use crate::print::{Names, print_effect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use shadow_core::ast::{Case, Expr, ExprKind, NodeSpan, Pat, TermDef, Type};
 use shadow_core::error::{Applicability, DiagParts, Edit, Help, Pos, ShadowError, Span};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -44,6 +44,7 @@ pub const GROUPS: &[(&str, Level, &str)] = &[
 pub const LINTS: &[(&str, &str, &str)] = &[
     ("eq_op", "correctness", "both sides of a comparison or arithmetic operator are the same expression"),
     ("endless_recursion", "correctness", "a definition calls itself with the arguments it was given"),
+    ("constructor_as_name", "correctness", "a name in a pattern is a constructor but for its capital letters, so it takes every value"),
     ("unused_variable", "suspicious", "a parameter or `let` binding is never used"),
     ("unused_effect", "suspicious", "a function declares an effect it never performs"),
     ("unused_import", "suspicious", "a `use` line imports a name the file never uses"),
@@ -203,6 +204,9 @@ pub struct LintEnv<'a> {
     pub performed: Option<&'a [String]>,
     /// Arms that are never reached, as the typechecker gives them.
     pub never: &'a [(usize, usize)],
+    /// Names in patterns that are constructors but for their capital letters, as the typechecker
+    /// gives them.
+    pub misnamed: &'a [Misnamed],
     /// How the code being linted names types and tables, to print effects as it writes them.
     pub names: &'a dyn Names,
     /// The library that asks a database for some of a table's rows, if it is pinned.
@@ -472,6 +476,11 @@ fn binds(p: &Pat) -> Vec<String> {
     }
 }
 
+/// Where a pattern starts, if that is a constructor.
+fn starts(p: &Pat) -> Option<Pos> {
+    if let Pat::Ctor { span, .. } = p { span.map(|s| s.start) } else { None }
+}
+
 /// Does an earlier pattern `a` match everything pattern `b` matches?
 fn covers(a: &Pat, b: &Pat) -> bool {
     match a {
@@ -542,6 +551,8 @@ struct Linter<'a> {
     whole: HashSet<*const Expr>,
     /// The arms of a match that are never reached, by where that is in memory.
     never: HashSet<(*const Expr, usize)>,
+    /// The names of an arm that look like constructors, by where its match is in memory.
+    misnamed: HashMap<(*const Expr, usize), Vec<&'a Misnamed>>,
     lines: Option<Lines<'a>>,
     env: &'a LintEnv<'a>,
     d: &'a TermDef,
@@ -575,6 +586,19 @@ impl Linter<'_> {
             ExprKind::Ref { h, .. } => self.env.names.term(h),
             _ => None,
         }
+    }
+
+    /// A name in a pattern that was probably meant to be a constructor.
+    fn as_name(&mut self, name: &str, m: &Misnamed, arm: Option<Pos>) {
+        let span = find_name(self.lines.as_ref(), arm, name);
+        let edits = span.filter(|s| s.end.is_some()).map(|span| vec![Edit { span, text: m.meant.clone() }]);
+        let message = format!("{} is a new name here, and takes every value", tick(name));
+        let ctor = m.meant.split('(').next().unwrap_or_default();
+        self.out.push(Finding::new("constructor_as_name", message, span, format!("not the constructor {}", tick(ctor))).help(fix(
+            format!("write {}", tick(&m.meant)),
+            edits,
+            Applicability::Maybe,
+        )));
     }
 
     /// Without what only puts a list in another order.
@@ -883,10 +907,12 @@ impl Linter<'_> {
                 self.walk(scrut, scope);
                 let mut seen: Vec<&Pat> = vec![];
                 let mut catch_all: Option<usize> = None;
+                let mut misnamed = false;
                 for (i, c) in cases.iter().enumerate() {
                     let Case { pat, body, span: arm } = c;
                     let dup = seen.iter().any(|p| covers(p, pat));
-                    if catch_all.is_some() || dup || self.never.contains(&(e as *const Expr, i)) {
+                    // Below a name that was meant to be a constructor an arm takes less than it should.
+                    if !misnamed && (catch_all.is_some() || dup || self.never.contains(&(e as *const Expr, i))) {
                         let removal = arm.as_ref().and_then(|a| self.lines.as_ref().and_then(|l| l.removal(a)));
                         self.out.push(
                             Finding::new(
@@ -910,8 +936,14 @@ impl Linter<'_> {
                     if catch_all.is_none() && matches!(pat, Pat::Wild | Pat::Bind { .. }) {
                         catch_all = Some(i);
                     }
+                    let names = binds(pat);
+                    let found = self.misnamed.get(&(e as *const Expr, i)).cloned().unwrap_or_default();
+                    for m in found.into_iter().filter(|m| !uses_local(body, (names.len() - 1 - m.nth) as u32)) {
+                        misnamed = true;
+                        self.as_name(&names[m.nth], m, arm.map(|a| a.start).or_else(|| starts(pat)));
+                    }
                     let mut sc = scope.to_vec();
-                    sc.extend(binds(pat));
+                    sc.extend(names);
                     self.walk(body, &sc);
                 }
             }
@@ -958,9 +990,15 @@ impl Linter<'_> {
 
 /// Lint one term definition. Returns findings for every lint, whatever its level.
 pub fn lint_term(name: &str, d: &TermDef, is_test: bool, env: &LintEnv) -> Vec<Finding> {
-    let matches = if env.never.is_empty() { vec![] } else { cover::matches_in(&d.body) };
+    let matches = if env.never.is_empty() && env.misnamed.is_empty() { vec![] } else { cover::matches_in(&d.body) };
     let never = env.never.iter().filter_map(|&(m, arm)| Some((*matches.get(m)?, arm))).collect();
-    let mut l = Linter { out: vec![], whole: HashSet::new(), never, lines: env.source.map(Lines::new), env, d, is_test };
+    let mut misnamed: HashMap<_, Vec<&Misnamed>> = HashMap::new();
+    for m in env.misnamed {
+        if let Some(e) = matches.get(m.at) {
+            misnamed.entry((*e, m.arm)).or_default().push(m);
+        }
+    }
+    let mut l = Linter { out: vec![], whole: HashSet::new(), never, misnamed, lines: env.source.map(Lines::new), env, d, is_test };
     let ds = d.spans.clone();
 
     // A canonical impl is named after its trait and type (`Show.User`), not written by hand.

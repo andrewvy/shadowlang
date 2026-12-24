@@ -15,7 +15,7 @@ use crate::core::{
     map_children, map_type, order_before, parse_local_eff, plain_dict, plain_encode, respond_dict, same_type, signal_type, subst_params, table_effects,
     table_of, tables, walk_type, wrappable_ops,
 };
-use crate::cover;
+use crate::cover::{self, Misnamed};
 use crate::defaults;
 use crate::fits::{Misfit, misfit, misfit_in, misfit_said};
 use crate::flows::{facts_in, may_store_flows, worth_storing};
@@ -182,6 +182,8 @@ pub struct CheckResult {
     /// The arms of a `match` that take nothing which those before them leave: the match by its
     /// place in [cover::matches_in], and the arm's.
     pub never: Vec<(usize, usize)>,
+    /// Names in patterns that are constructors but for their capital letters.
+    pub misnamed: Vec<Misnamed>,
     /// What it does by the structure of a type alone, and where: the trait (`Encode` where it
     /// writes JSON, `Eq` where it compares) and the type. `def` says nothing of these.
     pub plain: Vec<Plain>,
@@ -667,6 +669,8 @@ pub struct Checker<'e> {
     plain: Vec<Plain>,
     /// Arms that take nothing: the match by its [key], and the arm's place.
     never: Vec<(usize, usize)>,
+    /// Names in patterns that look like constructors: the match by its [key].
+    misnamed: Vec<Misnamed>,
     /// The effects of each field, for a record literal whose fields aren't written in the order of their names.
     field_effs: HashMap<usize, Vec<Effs>>,
     /// The variables for the effect parameters of the definition that a name stands for.
@@ -873,13 +877,11 @@ fn check_all(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv, look: &m
     let mut perf: Vec<String> = performed.into_iter().collect::<IndexSet<_>>().into_iter().collect();
     perf.sort();
     let holes = c.holes.clone().into_iter().map(|(n, t)| (n, c.show(&t))).collect();
-    let never = if c.never.is_empty() {
-        vec![]
-    } else {
-        let matches = cover::matches_in(&d.body);
-        c.never.iter().filter_map(|(m, arm)| Some((matches.iter().position(|e| *e as usize == *m)?, *arm))).collect()
-    };
-    Ok(CheckResult { effects: declared, performed: perf, holes, never, plain: c.plain, gives, def })
+    let matches = if c.never.is_empty() && c.misnamed.is_empty() { vec![] } else { cover::matches_in(&d.body) };
+    let place = |m: usize| matches.iter().position(|e| *e as usize == m);
+    let never = c.never.iter().filter_map(|(m, arm)| Some((place(*m)?, *arm))).collect();
+    let misnamed = c.misnamed.into_iter().filter_map(|m| Some(Misnamed { at: place(m.at)?, ..m })).collect();
+    Ok(CheckResult { effects: declared, performed: perf, holes, never, misnamed, plain: c.plain, gives, def })
 }
 
 /// Is this a rule of a table, or a function that makes one?
@@ -965,6 +967,7 @@ impl<'e> Checker<'e> {
             looked_inside: 0,
             plain: vec![],
             never: vec![],
+            misnamed: vec![],
             field_effs: HashMap::new(),
             eff_vars: HashMap::new(),
             opened: RefCell::default(),
@@ -2746,6 +2749,10 @@ impl<'e> Checker<'e> {
                     let pats: Vec<&Pat> = cases.iter().map(|c| &c.pat).collect();
                     let never = cover::never_reached(&pats, &st, &|t| self.shape(t));
                     self.never.extend(never.into_iter().map(|i| (key(e), i)));
+                }
+                for (arm, c) in cases.iter().enumerate() {
+                    let found = cover::misnamed(&c.pat, &st, &|t| self.shape(t));
+                    self.misnamed.extend(found.into_iter().map(|(nth, meant)| Misnamed { at: key(e), arm, nth, meant }));
                 }
                 Ok(match rt {
                     Some(t) => t,
@@ -5100,7 +5107,7 @@ impl<'e> Checker<'e> {
                 }
                 self.expect(&lt, t, Expectation::new(None, "a pattern"))
             }
-            Pat::Ctor { ctor, args, .. } => {
+            Pat::Ctor { ctor, args, span, of } => {
                 if ctor == "Some" || ctor == "None" {
                     let inner = self.fresh();
                     self.expect(&Type::Option { a: Box::new(inner.clone()) }, t, Expectation::new(None, format!("pattern {}", tick(ctor))))?;
@@ -5143,6 +5150,20 @@ impl<'e> Checker<'e> {
                         &[],
                     ));
                 };
+                if let Some(other) = of.first().filter(|_| !of.contains(h)) {
+                    let (this, other) = (tick(&self.env.type_name(h)), tick(&self.env.type_name(other)));
+                    let edits = span.map(|span| vec![Edit { span, text: ctor.clone() }]).unwrap_or_default();
+                    return Err(self.fail(
+                        "S0305",
+                        format!("pattern {} does not fit a value of type {this}", tick(ctor)),
+                        DiagParts::default().label(format!("this is the {} of {other}", tick(ctor))).help(vec![Help::fix(
+                            format!("write {}, which {this} has too", tick(ctor)),
+                            edits,
+                            Applicability::Maybe,
+                        )]),
+                        &[],
+                    ));
+                }
                 if vs.len() != args.len() {
                     let want = format!("{ctor}({})", vec!["_"; vs.len()].join(", "));
                     return Err(self.fail(

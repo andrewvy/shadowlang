@@ -96,6 +96,19 @@ pub(crate) fn not_a_keyword(toks: &[Tok], at: usize, hint: &str) -> Box<ShadowEr
     Box::new(ShadowError::new("parse", format!("`{}` is not Shadowlang", t.v), Some(t.pos), detail, parts))
 }
 
+/// `null =>`, which would be a name and so take every value, and `else =>`.
+pub(crate) fn pattern(t: &Tok) -> Found {
+    let write = |message: &str, to: &str| vec![maybe(message, vec![replace(t.span(), to)])];
+    match t.v.as_str() {
+        _ if t.t != T::Ident => None,
+        "null" | "nil" | "undefined" => {
+            says(format!("`{}` is not Shadowlang", t.v), t.span(), "not a pattern here", write("an `Option<T>` without a value is `None`", "None"))
+        }
+        "else" => says("the arm for everything else is `_`", t.span(), "not a pattern", write("write `_`", "_")),
+        _ => None,
+    }
+}
+
 pub(crate) const COPY: &str = "a copy with changes is written `Task { ..task, done: true }`";
 
 /// `#[derive(Debug)]`: these tokens, but for the last, which is what it stands above.

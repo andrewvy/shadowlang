@@ -603,7 +603,8 @@ impl Lexer {
             if let Some(e) = crate::foreign::character(pos, self.toks.last(), &self.slice(self.i, self.src.len())) {
                 return Err(e);
             }
-            return Err(unexpected(pos, &String::from_utf16_lossy(&[c])));
+            let whole = char::decode_utf16(self.src[self.i..].iter().copied()).next().and_then(Result::ok);
+            return Err(unexpected(pos, whole.unwrap_or(char::REPLACEMENT_CHARACTER)));
         };
         self.emit(T::Sym, sym.to_string(), 0, pos, sym.len());
         Ok(())
@@ -819,9 +820,14 @@ pub fn lex(src: &str) -> PResult<Vec<Tok>> {
     Ok(lex_with_docs(src)?.0)
 }
 
-fn unexpected(pos: Pos, c: &str) -> Box<ShadowError> {
-    let span = Span::new(pos, Pos::new(pos.line, pos.col + 1));
-    perr(format!("unexpected character `{c}`"), pos, DiagParts::default().id("S0101").span(span).label("not part of the language"))
+fn unexpected(pos: Pos, c: char) -> Box<ShadowError> {
+    let span = Span::new(pos, Pos::new(pos.line, pos.col + c.len_utf16() as u32));
+    let parts = DiagParts::default().id("S0101").span(span);
+    if c.is_whitespace() {
+        let help = Help::fix("write a plain space", vec![Edit { span, text: " ".into() }], Applicability::Machine);
+        return perr(format!("code can't have this space, which is U+{:04X}", c as u32), pos, parts.label("not a plain space").help(vec![help]));
+    }
+    perr(format!("unexpected character `{c}`"), pos, parts.label("not part of the language"))
 }
 
 /// The tokens and the `///` doc lines.
@@ -832,7 +838,7 @@ pub fn lex_with_docs(src: &str) -> PResult<(Vec<Tok>, Vec<DocLine>)> {
     crate::unseen::check(src, &l.toks, &l.comments, &l.hidden, read.is_err().then_some(here))?;
     // One that belongs to a character that is seen, as in `1` and what makes it a key.
     if let Some(&(pos, c)) = l.hidden.first() {
-        return Err(unexpected(pos, &c.to_string()));
+        return Err(unexpected(pos, c));
     }
     read?;
     l.toks.push(Tok { t: T::Eof, v: String::new(), num: 0, pos: here, end: here });

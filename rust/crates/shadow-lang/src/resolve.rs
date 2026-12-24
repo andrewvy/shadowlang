@@ -9,7 +9,7 @@
 use crate::attributes::{self, Members};
 use crate::core::{
     builtin, builtin_ctor, builtin_typedef, eff_param, eff_param_index, effect_info, effect_params, is_builtin_type, is_builtin_typedef, is_eff_param,
-    local_eff, normalize_origin, rules_as_term, subst_params, table_of, tables, typedef_key, versioned_builtin, wrappable_ops, written_as_json,
+    local_eff, normalize_origin, option_ctor, rules_as_term, subst_params, table_of, tables, typedef_key, versioned_builtin, wrappable_ops, written_as_json,
 };
 use crate::kept::{Kept, unkept, why_not_sent};
 use crate::parser::parse_type;
@@ -384,7 +384,7 @@ fn builtin_function(name: &str) -> Option<ExprKind> {
 /// The function or constructor of the language with this name.
 fn builtin_value(name: &str) -> Option<ExprKind> {
     builtin_function(name).or_else(|| {
-        let (type_, ctor) = if name == "Some" || name == "None" { ("Option".to_string(), name.to_string()) } else { builtin_ctor(name)? };
+        let (type_, ctor) = builtin_ctor(name)?;
         Some(ExprKind::Ctor { type_, ctor, args: vec![], as_fn: false })
     })
 }
@@ -1657,9 +1657,17 @@ impl<'a> Resolver<'a> {
         self.type_def(ty).and_then(|td| td.variants.iter().flatten().find(|(n, _)| n == ctor).map(|(_, ts)| ts.len())).unwrap_or(0)
     }
 
+    /// The types that have this constructor. `builtin.Less` is the language's own, whatever else
+    /// has the short name here.
+    fn types_with(&self, ctor: &str) -> Vec<String> {
+        let own = ctor.strip_prefix("builtin.");
+        let here = if own.is_some() { vec![] } else { self.ctx.ctors(ctor) };
+        if here.is_empty() { builtin_ctor(own.unwrap_or(ctor)).into_iter().map(|c| c.0).collect() } else { here.into_iter().map(|c| c.0).collect() }
+    }
+
     fn ctor_of(&self, name: &str, pos: Pos) -> RResult<(String, String)> {
-        if name == "Some" || name == "None" {
-            return Ok(("Option".into(), name.into()));
+        if let Some(c) = option_ctor(name) {
+            return Ok(("Option".into(), c.into()));
         }
         let cs = self.ctx.ctors(name);
         if cs.is_empty()
@@ -1728,7 +1736,7 @@ impl<'a> Resolver<'a> {
                 }
             }
             // A constructor's value has no fields, so that `Set.contains` isn't the `Set` of some type.
-            if n == parts.len() && (name == "Some" || name == "None" || !self.ctx.ctors(&name).is_empty() || builtin_ctor(&name).is_some()) {
+            if n == parts.len() && !self.types_with(&name).is_empty() {
                 let (type_, ctor) = self.ctor_of(&name, pos)?;
                 return found(ExprKind::Ctor { type_, ctor, args: vec![], as_fn: false });
             }
@@ -2299,27 +2307,14 @@ impl<'a> Resolver<'a> {
             SPat::Bind { name } => Pat::Bind { n: name.clone() },
             SPat::Lit { v } => Pat::Lit { v: lit_value(v) },
             SPat::Ctor { name, args, pos } => {
-                // The scrutinee's type picks the constructor, so a bare name is enough here.
-                let known = name == "Some" || name == "None" || !self.ctx.ctors(name).is_empty() || builtin_ctor(name).is_some();
                 let span = Span::new(*pos, Pos::new(pos.line, pos.col + jlen(name)));
-                if !known {
-                    return Err(err(
-                        "resolve",
-                        format!("unknown constructor `{name}`"),
-                        Some(*pos),
-                        detail(&[("name", json!(name))]),
-                        DiagParts::default()
-                            .id("S0203")
-                            .span(span)
-                            .label("no type on this branch has this constructor")
-                            .help(vec![Help::msg("match on a constructor of the value's type, or use a lowercase name to bind any value")]),
-                    ));
+                let types = self.types_with(name);
+                if types.is_empty() {
+                    return Err(self.unknown_ctor(name, span));
                 }
-                Pat::Ctor {
-                    ctor: name.rsplit('.').next().unwrap_or(name).to_string(),
-                    args: args.iter().map(|a| self.pat(a)).collect::<RResult<_>>()?,
-                    span: Some(span),
-                }
+                // The scrutinee's type picks the constructor, so a bare name is enough here.
+                let (of, ctor) = name.rsplit_once('.').map_or((vec![], name.as_str()), |(_, ctor)| (types, ctor));
+                Pat::Ctor { ctor: ctor.into(), args: args.iter().map(|a| self.pat(a)).collect::<RResult<_>>()?, span: Some(span), of }
             }
         })
     }

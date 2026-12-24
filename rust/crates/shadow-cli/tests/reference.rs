@@ -246,8 +246,10 @@ fn normalize(steps: &[Step], work: &Path, shared: &HashSet<String>) -> Vec<(i32,
     let w = work.display().to_string();
     // Paths under the workspace, with `/` (the reference was written on Windows).
     let under = Regex::new(r#"<work>[^\s"']*"#).unwrap();
-    let doc_lints =
-        Regex::new(r"\n  ((stale|missing)_docs|deprecated|unused_import|endless_recursion|shadowed_impl|whole_table) +[a-z]+ +[a-z]+\*? +[^\n]*").unwrap();
+    let doc_lints = Regex::new(
+        r"\n  ((stale|missing)_docs|deprecated|unused_import|endless_recursion|constructor_as_name|shadowed_impl|whole_table) +[a-z]+ +[a-z]+\*? +[^\n]*",
+    )
+    .unwrap();
     let data = Regex::new(r"\n(    |  [!~] [^\n]* now )(reads|writes|sends|answers with|calls) [^\n]*").unwrap();
     let data_reason = Regex::new(r"; now (writes|sends|answers with|calls) [^;\n]*?: (GET|POST) [^;)\n]*").unwrap();
     let email = Regex::new(r"\bEmail\b").unwrap();
@@ -283,7 +285,7 @@ fn normalize(steps: &[Step], work: &Path, shared: &HashSet<String>) -> Vec<(i32,
             .replace("S0406  a job must be a named function\\n", "")
             .replace("S0406  a job must be a named function\n", "");
         // Docs came after it: the stale_docs and missing_docs lints in `shadow lint list`, and so did
-        // imports and their unused_import lint, and the endless_recursion lint.
+        // imports and their unused_import lint, and the endless_recursion and constructor_as_name lints.
         let s = doc_lints.replace_all(&s, "").to_string();
         let s = why.replace_all(&s, "${1}returned false").to_string();
         // What a route does with data came after it: in the evidence, on the approval screen, and

@@ -148,7 +148,7 @@
    "S0205",
    {
     "title": "duplicate name",
-    "text": "A patch, parameter list or record declares the same name twice. Each name in a patch must be unique; to replace a definition, send only the new version.",
+    "text": "A patch, parameter list, pattern or record gives the same name twice. Each name in a patch must be unique; to replace a definition, send only the new version. In a pattern or a lambda, `_` stands for what isn't used: `Pair(_, _)`, `fn(_, total) => total`.",
     "next": "rename or remove one of the two"
    }
   ],
@@ -952,6 +952,14 @@
     "group": "correctness",
     "summary": "a definition calls itself with the arguments it was given",
     "text": "Code without effects gives the same answer to the same arguments, so a definition that calls itself with the ones it was given never gets to an answer.\n\n    fn sum(xs: List<Int>, i: Int): Int { Option.withDefault(List.get(xs, i), 0) + sum(xs, i) }   // meant i + 1\n\nIn an impl, an operator can be such a call: `==` on two values of a type is the `eq` of its `Eq`, `<` is the `compare` of its `Order`, and `Json.from` is the `encode` of its `Encode`. Go by what is inside instead:\n\n    impl Eq<Token> { fn eq(x: Token, y: Token): Bool { x == y } }           // never ends\n    impl Eq<Token> { fn eq(x: Token, y: Token): Bool { x.raw == y.raw } }"
+   }
+  ],
+  [
+   "constructor_as_name",
+   {
+    "group": "correctness",
+    "summary": "a name in a pattern is a constructor but for its capital letters, so it takes every value",
+    "text": "A pattern that starts with a small letter is a new name, and a name takes every value. So this arm takes all that the arms above it leave, and nothing gets to the ones below:\n\n    match light { red => \"stop\", green => \"go\" }            // always \"stop\"\n    match light { Red => \"stop\", Green => \"go\" }\n\nIt is the same inside another pattern: `Some(red)` takes every light, and calls it `red`.\n\nA name that its arm uses is not reported, as in `red => show(red)`. For what is left write `_`, or a name that is no constructor."
    }
   ],
   [

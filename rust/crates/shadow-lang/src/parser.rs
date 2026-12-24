@@ -51,6 +51,15 @@ pub const MARKUP_EVENTS: [(&str, &str); 16] = [
     ("address", "text"),
 ];
 
+/// What stands in `on:x={...}` for an event of this kind.
+fn event_value(ev: &str, kind: &str) -> String {
+    match kind {
+        "msg" => format!("give the message to send, as in `on:{ev}={{Add}}`"),
+        "text" => format!("give a function from the text to a message, as in `on:{ev}={{Typed}}` for `Typed(Text)`"),
+        _ => format!("give a function from the form's fields to a message, as in `on:{ev}={{Saved}}` for `Saved(NoteForm)`"),
+    }
+}
+
 /// Elements markup cannot build, with why (kept in step with the runtime's html module).
 fn markup_blocked(tag: &str) -> Option<&'static str> {
     const PLUGIN: &str = "plugins can run code";
@@ -129,6 +138,10 @@ pub struct Parser {
     open: usize,
     /// What was read so far, for [`foreign::instead`].
     read: Read,
+    /// Words of other languages that the declaration being parsed has for names, such as `class`.
+    words: Vec<String>,
+    /// The names that the pattern being parsed has given so far.
+    bound: Vec<String>,
 }
 
 impl Parser {
@@ -157,6 +170,8 @@ impl Parser {
             places: Vec::new(),
             open: 0,
             read: Read::default(),
+            words: Vec::new(),
+            bound: Vec::new(),
         })
     }
 
@@ -296,6 +311,28 @@ impl Parser {
         }
         self.next();
         Ok(t.v)
+    }
+    /// The name of something that the code below can read.
+    fn local(&mut self, what: &str) -> PResult<String> {
+        let name = self.ident(what)?;
+        self.declared(&name);
+        Ok(name)
+    }
+    /// `at` is a name that the same pattern, or list of names, has given already.
+    fn given_twice<R>(&self, at: &Tok, help: &str) -> PResult<R> {
+        let parts = DiagParts::default().id("S0205").label("this would hide the first one").help(vec![Help::msg(help)]);
+        self.fail(at, format!("the name `{}` is given twice", at.v), parts)
+    }
+    /// The code below can read something called `name`.
+    fn declared(&mut self, name: &str) {
+        if foreign::in_code(name) {
+            self.words.push(name.into());
+        }
+    }
+    /// Whether the next token is a word of other languages, and nothing here has it for a name.
+    fn is_foreign(&self) -> bool {
+        let t = self.p();
+        t.t == T::Ident && foreign::in_code(&t.v) && !self.words.contains(&t.v)
     }
     /// A record field's name. Keywords are allowed (`{ type: Text }`, `k.type`): where a field
     /// name goes, nothing else can, so the parse stays unambiguous (WebAuthn and many JSON
@@ -597,6 +634,7 @@ impl Parser {
     }
 
     fn decl(&mut self) -> PResult<Decl> {
+        self.words.clear();
         let t = self.p().clone();
         if t.is_sym("#[") {
             let above = Help::msg("as in `#[..] pub table invoices: Table<Int, Invoice>`");
@@ -1099,7 +1137,26 @@ impl Parser {
             if !lambda {
                 self.param_starts.push((self.i, self.p().v.clone()));
             }
-            let name = self.ident("a parameter name")?;
+            let at = self.p().clone();
+            let name = if self.is_sym("_") {
+                if !lambda {
+                    return self.fail(
+                        &at,
+                        "a function's parameter needs a name",
+                        DiagParts::default()
+                            .id("S0105")
+                            .label("only a lambda's can be `_`")
+                            .help(vec![Help::msg("a name that starts with `_` may stay unused, as in `_n: Int`")]),
+                    );
+                }
+                self.next();
+                at.v.clone()
+            } else {
+                self.local("a parameter name")?
+            };
+            if lambda && name != "_" && ps.iter().any(|p: &SParam| p.name == name) {
+                return self.given_twice(&at, "give one of them another name, or write `_` for one that isn't used");
+            }
             if lambda && (self.is_sym(",") || self.is_sym(")")) {
                 let ty = SType::Name { name: "_".into(), args: vec![], pos: ppos, end: None, label: None };
                 ps.push(SParam { name, inferred: true, ty, pos: Some(ppos) });
@@ -1305,14 +1362,27 @@ impl Parser {
         self.next();
         let mut fields = Vec::new();
         while !self.is_sym("}") {
-            let fpos = self.p().pos;
-            let field = self.ident("a field name")?;
+            let (mut at, fpos) = (self.p().clone(), self.p().pos);
+            let field = self.field_name()?;
             let name = if self.is_sym(":") {
                 self.next();
-                self.ident("a binding name")?
+                at = self.p().clone();
+                self.local("a binding name")?
+            } else if KEYWORDS.contains(&field.as_str()) {
+                return self.fail(
+                    &at,
+                    format!("a binding can't be called `{field}`"),
+                    DiagParts::default()
+                        .label("a keyword")
+                        .help(vec![Help::msg(format!("give it another name: `{field}: x` takes the field `{field}` and calls it `x`"))]),
+                );
             } else {
+                self.declared(&field);
                 field.clone()
             };
+            if fields.iter().any(|(_, given, _)| *given == name) {
+                return self.given_twice(&at, "give it another name, as in `{ id, name: title }`");
+            }
             fields.push((field, name, fpos));
             if !self.is_sym("}") {
                 self.expect_sym(",", Some("between fields"))?;
@@ -1323,6 +1393,22 @@ impl Parser {
         let value = self.expr(1)?;
         self.expect_sym(";", Some("after the `let` binding"))?;
         Ok(SStmt::LetFields { fields, value, pos: lpos, end: Some(self.last_end()) })
+    }
+
+    /// How many tokens the constructor has that stands here, such as `Paid` or `shop.Paid`.
+    fn ctor_here(&self) -> Option<usize> {
+        let mut n = 0;
+        while self.peek(n).t == T::Ident && self.is_sym_at(".", n + 1) {
+            n += 2;
+        }
+        (self.peek(n).t == T::Ident && starts_upper(&self.peek(n).v)).then_some(n + 1)
+    }
+
+    /// Whether what stands after `let` can only be a pattern. `Paid` alone can be a name, too.
+    fn starts_let_else(&self) -> bool {
+        let t = self.p();
+        let literal = matches!(t.t, T::Int | T::Text) || t.is_ident("true") || t.is_ident("false") || self.is_sym("-");
+        literal || self.ctor_here().is_some_and(|n| self.is_sym_at("(", n) || n > 1 && self.is_sym_at("=", n))
     }
 
     /// `let Some(x) = value else { .. };` after `let`.
@@ -1341,6 +1427,22 @@ impl Parser {
                     .help(vec![Help::msg("say what the block gives when it does not match, as in `let Some(u) = find(id) else { Response.notFound() };`")]),
             );
         }
+        self.or_else(pat, value, lpos)
+    }
+
+    /// `let x = value` with an `else`. `named` is what stands between `let` and `=`.
+    fn needless_else<R>(&self, x: &str, named: Span) -> PResult<R> {
+        let help = format!("take the value out of an `Option` with `let Some({x}) = ..`, or out of a `Result` with `let Ok({x}) = ..`");
+        let edits = vec![Edit { span: named, text: format!("Some({x})") }];
+        self.fail(
+            self.p(),
+            format!("nothing is left for `else`: `{x}` takes every value"),
+            DiagParts::default().label("never reached").help(vec![Help::fix(help, edits, Applicability::Maybe)]),
+        )
+    }
+
+    /// `else { .. };` after `let Some(x) = value`.
+    fn or_else(&mut self, pat: SPat, value: SExpr, lpos: Pos) -> PResult<SStmt> {
         self.next();
         let els = self.block()?;
         self.expect_sym(";", Some("after the `else` block"))?;
@@ -1353,8 +1455,7 @@ impl Parser {
         let mut stmts = Vec::new();
         let mut result: Option<Box<SExpr>> = None;
         while !self.is_sym("}") {
-            let t = self.p().clone();
-            if t.t == T::Ident && foreign::in_code(&t.v) {
+            if self.is_foreign() {
                 return self.foreign();
             }
             if self.is_kw("let") {
@@ -1376,7 +1477,7 @@ impl Parser {
                     stmts.push(self.let_fields(lpos)?);
                     continue;
                 }
-                if self.p().t == T::Ident && self.p().v.starts_with(|c: char| c.is_ascii_uppercase()) && self.is_sym_at("(", 1) {
+                if self.starts_let_else() {
                     stmts.push(self.let_else(lpos)?);
                     continue;
                 }
@@ -1385,15 +1486,23 @@ impl Parser {
                     self.next();
                     "_".to_string()
                 } else {
-                    self.ident("a binding name")?
+                    self.local("a binding name")?
                 };
                 let mut ty = None;
                 if self.is_sym(":") {
                     self.next();
                     ty = Some(self.ty()?);
                 }
+                let named = Span::new(name_pos, self.last_end());
                 self.expect_sym("=", Some(&format!("after `let {name}`")))?;
                 let value = self.expr(1)?;
+                if self.is_kw("else") {
+                    if ty.is_none() && starts_upper(&name) {
+                        stmts.push(self.or_else(SPat::Ctor { name, args: vec![], pos: name_pos }, value, lpos)?);
+                        continue;
+                    }
+                    return self.needless_else(&name, named);
+                }
                 self.expect_sym(";", Some("after the `let` binding"))?;
                 stmts.push(SStmt::Let { name, ty, value, pos: lpos, name_pos: Some(name_pos), end: Some(self.last_end()) });
                 continue;
@@ -1723,7 +1832,7 @@ impl Parser {
                     return self.fail(
                         &a,
                         format!("the attribute `{an}` cannot be used"),
-                        DiagParts::default().id("S0111").label("not allowed in markup").note(why),
+                        DiagParts::default().id("S0111").label("not allowed in markup").note(why).help(self.listens(&a)),
                     );
                 }
                 let nt = self.p().clone();
@@ -1951,7 +2060,7 @@ impl Parser {
                 let body = self.expr(1)?;
                 return Ok(SExpr::new(SExprKind::Lam { params, body: Box::new(body) }, pos));
             }
-            if foreign::in_code(&t.v) {
+            if self.is_foreign() {
                 return self.foreign();
             }
             // Record literal: TypeName { field: expr, ... }, or a qualified one: std.Pair { ... }
@@ -2014,6 +2123,15 @@ impl Parser {
         self.fail(&t, format!("expected an expression, found {}", describe(&t)), DiagParts::default().label("expected a value here"))
     }
 
+    /// How a live view writes `onClick={Add}`, where `a` is the attribute's name.
+    fn listens(&self, a: &Tok) -> Vec<Help> {
+        let name = a.v.to_lowercase();
+        let Some(&(ev, kind)) = MARKUP_EVENTS.iter().find(|(ev, _)| name.strip_prefix("on") == Some(ev)) else { return vec![] };
+        let help = format!("in a live view, {}", event_value(ev, kind));
+        let edits = vec![Edit { span: a.span(), text: format!("on:{ev}") }];
+        vec![if self.is_sym("{") { Help::fix(help, edits, Applicability::Maybe) } else { Help::msg(help) }]
+    }
+
     /// `on:click={Add}`: an event of a live view.
     fn markup_event(&mut self, a: &Tok, ev: &str) -> PResult<SExpr> {
         let Some(&(_, kind)) = MARKUP_EVENTS.iter().find(|(k, _)| *k == ev) else {
@@ -2038,11 +2156,7 @@ impl Parser {
         };
         if !self.is_sym("{") {
             let at = self.p().clone();
-            let h = match kind {
-                "msg" => format!("give the message to send, as in `on:{ev}={{Add}}`"),
-                "text" => format!("give a function from the text to a message, as in `on:{ev}={{Typed}}` for `Typed(Text)`"),
-                _ => "give a function from the form's fields to a message, as in `on:submit={Saved}` for `Saved(NoteForm)`".into(),
-            };
+            let h = event_value(ev, kind);
             return self.fail(
                 &at,
                 format!("`on:{ev}` needs a value in braces"),
@@ -2130,7 +2244,7 @@ impl Parser {
         let mut state = None;
         if self.is_sym("(") {
             self.next();
-            let name = self.ident("the handler's state name")?;
+            let name = self.local("the handler's state name")?;
             let ty = if self.is_sym(":") {
                 self.next();
                 Some(self.ty()?)
@@ -2161,7 +2275,12 @@ impl Parser {
                     self.next();
                     names.push("_".to_string());
                 } else {
-                    names.push(self.ident("a parameter name")?);
+                    let at = self.p().clone();
+                    let name = self.local("a parameter name")?;
+                    if names.contains(&name) {
+                        return self.given_twice(&at, "give one of them another name, or write `_` for one that isn't used");
+                    }
+                    names.push(name);
                 }
                 if !self.is_sym(")") {
                     self.expect_sym(",", Some("between parameters"))?;
@@ -2180,6 +2299,12 @@ impl Parser {
     }
 
     fn pattern(&mut self) -> PResult<SPat> {
+        self.bound.clear();
+        self.inner_pattern()
+    }
+
+    /// A pattern, or one inside another.
+    fn inner_pattern(&mut self) -> PResult<SPat> {
         self.reading(What::Pattern, Self::pattern_inner)
     }
 
@@ -2204,13 +2329,13 @@ impl Parser {
             self.next();
             return Ok(SPat::Lit { v: LitV::Bool(t.v == "true") });
         }
-        if t.t == T::Ident && starts_upper(&t.v) {
+        if self.ctor_here().is_some() {
             let name = self.dotted_name("a constructor name")?;
             let mut args = Vec::new();
             if self.is_sym("(") {
                 self.next();
                 while !self.is_sym(")") {
-                    args.push(self.pattern()?);
+                    args.push(self.inner_pattern()?);
                     if !self.is_sym(")") {
                         self.expect_sym(",", Some("between patterns"))?;
                     }
@@ -2219,7 +2344,15 @@ impl Parser {
             }
             return Ok(SPat::Ctor { name, args, pos: t.pos });
         }
-        Ok(SPat::Bind { name: self.ident("a pattern")? })
+        if let Some(e) = foreign::pattern(&t) {
+            return Err(e);
+        }
+        let name = self.local("a pattern")?;
+        if self.bound.contains(&name) {
+            return self.given_twice(&t, "give one of them another name, or write `_` for one that isn't used");
+        }
+        self.bound.push(name.clone());
+        Ok(SPat::Bind { name })
     }
 }
 

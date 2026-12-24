@@ -81,6 +81,46 @@ pub fn matches_in(body: &Expr) -> Vec<*const Expr> {
     out
 }
 
+/// A name in a pattern that is a constructor of what it stands for, but for its capital letters:
+/// `red`, where a color can be `Red`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Misnamed {
+    /// The match, by its place in [`matches_in`], and the arm.
+    pub at: usize,
+    pub arm: usize,
+    /// The place of the name among those of the pattern.
+    pub nth: usize,
+    /// The pattern that takes the constructor, as code writes it.
+    pub meant: String,
+}
+
+/// The names of `p`, by their places, that are a constructor of what they stand for but for its
+/// capital letters, each with the pattern that takes this constructor.
+pub fn misnamed(p: &Pat, ty: &Type, shape: &dyn Fn(&Type) -> Shape) -> Vec<(usize, String)> {
+    fn walk(p: &Pat, ty: &Type, shape: &dyn Fn(&Type) -> Shape, nth: &mut usize, out: &mut Vec<(usize, String)>) {
+        match p {
+            Pat::Wild | Pat::Lit { .. } => {}
+            Pat::Bind { n } => {
+                let same = |ctor: &str| ctor != n && ctor.eq_ignore_ascii_case(&n.replace('_', ""));
+                // Of a type with one constructor every value is that one.
+                let ctors = shape(ty).filter(|ctors| ctors.len() > 1);
+                if let Some((ctor, fields)) = ctors.as_ref().and_then(|ctors| ctors.iter().find(|(c, _)| same(c))) {
+                    out.push((*nth, shown(&built(ctor, vec![Pat::Wild; fields.len()]))));
+                }
+                *nth += 1;
+            }
+            Pat::Ctor { ctor, args, .. } => {
+                let ctors = shape(ty);
+                let fields = ctors.as_ref().and_then(|ctors| ctors.iter().find(|(c, _)| c == ctor)).map_or(&[][..], |(_, fields)| fields);
+                args.iter().zip(fields).for_each(|(p, ty)| walk(p, ty, shape, nth, out));
+            }
+        }
+    }
+    let mut out = vec![];
+    walk(p, ty, shape, &mut 0, &mut out);
+    out
+}
+
 /// Whether a pattern takes any value there is.
 pub fn takes_all(p: &Pat) -> bool {
     matches!(p, Pat::Wild | Pat::Bind { .. })
@@ -109,7 +149,7 @@ fn asks(p: &Pat) -> usize {
 fn built(ctor: &str, args: Vec<Pat>) -> Pat {
     match ctor {
         "true" | "false" => Pat::Lit { v: Value::Bool(ctor == "true") },
-        _ => Pat::Ctor { ctor: ctor.into(), args, span: None },
+        _ => Pat::Ctor { ctor: ctor.into(), args, span: None, of: vec![] },
     }
 }
 
@@ -308,6 +348,21 @@ mod tests {
             dead += gone.len();
         }
         assert!(complete > 500 && dead > 500, "{complete} complete, {dead} never reached");
+    }
+
+    #[test]
+    fn a_name_like_a_constructor_is_found_by_its_place() {
+        let name = |n: &str| Pat::Bind { n: n.into() };
+        let found = |p: Pat, t: &str| misnamed(&p, &named(t), &shape);
+        assert_eq!(found(name("red"), "Light"), [(0, "Red".to_string())]);
+        assert_eq!(found(name("PAIR"), "Mix"), [(0, "Pair(_, _)".to_string())]);
+        // The third name of the pattern, after one that is like no constructor of its type.
+        let two = built("Two", vec![name("green"), built("Some", vec![name("none")])]);
+        assert_eq!(found(built("Pair", vec![two, name("nONE")]), "Mix"), [(0, "Green".to_string()), (2, "None".to_string())]);
+        // Its type has one constructor, or none, or it is this very name.
+        assert_eq!(found(name("two"), "Two"), []);
+        assert_eq!(found(name("red"), "Int"), []);
+        assert_eq!(found(name("Red"), "Light"), []);
     }
 
     #[test]

@@ -159,6 +159,23 @@ impl Code {
         self.one(&["x", "y", "it", "name", "n", "f", "sum"])
     }
 
+    /// A name for a local that is given at once with these, and so is none of them.
+    fn beside(&mut self, given: &mut Vec<String>) -> String {
+        let name = loop {
+            let name = self.local();
+            if !given.contains(&name) {
+                break name;
+            }
+        };
+        given.push(name.clone());
+        name
+    }
+
+    /// The same beside a name that is always there.
+    fn but(&mut self, name: &str) -> String {
+        self.beside(&mut vec![name.into()])
+    }
+
     fn name(&mut self) -> String {
         self.one(&[
             "x",
@@ -295,14 +312,18 @@ impl Code {
                 if self.below(3) == 0 { format!("if {} {} else {}", self.expr(d), self.block(d), self.block(d)) } else { self.block(d) }
             ),
             13 => {
-                let arms = self.some(3, "", &mut |c| format!(" {} => {},", c.pat(2), c.expr(d)));
+                let arms = self.some(3, "", &mut |c| format!(" {} => {},", c.pat(2, &mut vec![]), c.expr(d)));
                 format!("match {} {{ _ => {},{arms} }}", self.expr(d), self.expr(d))
             }
             14 | 15 => self.block(d),
             16 => format!("[{}]", self.some(3, ", ", &mut |c| c.expr(d))),
             17 => self.record(d),
             18 | 19 => {
-                let ps = self.some(2, ", ", &mut |c| if c.below(2) == 0 { c.local() } else { format!("{}: {}", c.local(), c.ty(1)) });
+                let mut given = vec![];
+                let ps = self.some(2, ", ", &mut |c| {
+                    let name = if c.below(6) == 0 { "_".into() } else { c.beside(&mut given) };
+                    if c.below(2) == 0 { name } else { format!("{name}: {}", c.ty(1)) }
+                });
                 format!("fn({ps}) => {}", self.expr(d))
             }
             20 => self.handle(d),
@@ -322,15 +343,15 @@ impl Code {
         }
     }
 
-    fn pat(&mut self, d: usize) -> String {
+    fn pat(&mut self, d: usize, given: &mut Vec<String>) -> String {
         match self.below(if d == 0 { 3 } else { 7 }) {
             0 => self.one(&["_", "0", "-3", "\"a\"", "true"]),
-            1 => self.one(&["Square", "Head", "None", "Less"]),
-            2 => self.local(),
-            3 => format!("Circle({})", self.pat(d - 1)),
-            4 => format!("Pair({}, {})", self.pat(d - 1), self.pat(d - 1)),
-            5 => format!("Ok({})", self.pat(d - 1)),
-            _ => format!("Some({})", self.pat(d - 1)),
+            1 => self.one(&["Square", "Coin.Head", "Option.None", "None", "Less", "builtin.Less"]),
+            2 => self.beside(given),
+            3 => format!("Shape.Circle({})", self.pat(d - 1, given)),
+            4 => format!("Pair({}, {})", self.pat(d - 1, given), self.pat(d - 1, given)),
+            5 => format!("Ok({})", self.pat(d - 1, given)),
+            _ => format!("Some({})", self.pat(d - 1, given)),
         }
     }
 
@@ -338,8 +359,8 @@ impl Code {
         let line = &mut |c: &mut Code| match c.below(6) {
             0 | 1 => format!("let {} = {}; ", c.local(), c.expr(d)),
             2 => format!("let {}: {} = {}; ", c.local(), c.ty(2), c.expr(d)),
-            3 => format!("let {{ name, n: {} }} = {}; ", c.local(), c.expr(d)),
-            4 => format!("let {} = {} else {}; ", c.one(&["Some(x)", "Circle(_)", "Pair(it, f)", "Square"]), c.expr(d), c.block(d)),
+            3 => format!("let {{ name, n: {} }} = {}; ", c.but("name"), c.expr(d)),
+            4 => format!("let {} = {} else {}; ", c.one(&["Some(x)", "Circle(_)", "Pair(it, f)", "Square", "Coin.Head", "-1"]), c.expr(d), c.block(d)),
             _ => format!("{}; ", c.expr(d)),
         };
         let lines = self.some(3, "", line);
@@ -352,14 +373,14 @@ impl Code {
         let answer = |c: &mut Code| if c.below(3) == 0 { c.expr(d) } else { format!("resume({})", c.expr(d)) };
         let ret = if self.below(2) == 0 { format!(" return({}) => {},", self.local(), self.expr(d)) } else { String::new() };
         match self.below(5) {
-            0 => format!("handle {body} with Ask {{ ask() => {}, tell({}, y) => {},{ret} }}", answer(self), self.local(), answer(self)),
+            0 => format!("handle {body} with Ask {{ ask() => {}, tell({}, y) => {},{ret} }}", answer(self), self.but("y"), answer(self)),
             1 => {
                 let (state, ty) = (self.local(), if self.below(2) == 0 { ": Int" } else { "" });
                 let next = format!("resume({}, {})", self.expr(d), self.expr(d));
                 format!("handle {body} with State<Int>({state}{ty} = {}) {{ get() => {next}, put(it) => {},{ret} }}", self.expr(d), answer(self))
             }
             2 => format!("handle {body} with Fail {{ fail({}) => {},{ret} }}", self.local(), self.expr(d)),
-            3 => format!("handle {body} with Db {{ put({}, y) => {}, get(x) => {},{ret} }}", self.local(), answer(self), answer(self)),
+            3 => format!("handle {body} with Db {{ put({}, y) => {}, get(x) => {},{ret} }}", self.but("y"), answer(self), answer(self)),
             _ => format!("handle {body} with mail.Email {{ send(x) => {},{ret} }}", answer(self)),
         }
     }
