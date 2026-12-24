@@ -572,8 +572,8 @@
    "S0502",
    {
     "title": "merge conflict",
-    "text": "Both branches changed the same names. Merges apply only when patches commute; there are no text merges. Pick one version of each conflicting name on one branch, then merge.",
-    "next": "make the conflicting names agree on one branch, then merge again"
+    "text": "Two branches changed the same definition, and what both did can't be put together. A merge keeps both changes by itself where they touch different spots, such as two new routes in one `router`. It leaves to you what it would have to guess: one spot that both changed, two additions at one place whose order matters, such as two statements, and changes that don't check together. The branch then holds both versions, and code that uses the name can't be promoted. Bring the other branch into yours, put the two changes together in your file and save it by its name: that settles it.\n\n    shadow merge main\n    shadow pull\n    shadow save app.shd",
+    "next": "put both changes together in your file and save it by its name: shadow save <file>"
    }
   ],
   [

@@ -207,6 +207,16 @@ fn render_matches_the_corpus() {
             }
             continue;
         }
+        // S0502 said that only patches that commute merge. Two changes to one definition go
+        // together by now where they touch different spots.
+        if e[0] == "S0502" {
+            let got = got.unwrap_or_default();
+            let title = e[1].as_str().unwrap_or_default().split("\n\n").next().unwrap_or_default();
+            if !got.starts_with(title) || !got.contains("where they touch different spots") {
+                bad.push(format!("explain {}: got {got:?}", e[0]));
+            }
+            continue;
+        }
         // S0100 likened the syntax to that of other languages; it shows the same code without that.
         if e[0] == "S0100" {
             let want = e[1].as_str().unwrap_or_default().replace("Shadowlang syntax is close to TypeScript and Rust:", "Definitions look like this:");

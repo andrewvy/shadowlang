@@ -1,6 +1,7 @@
 //! Code as things within things, for [`super::both`].
 
 use crate::lexer::{MARKUP_VOID, PResult, T, Tok, lex};
+use crate::parser::bin_prec;
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -16,14 +17,18 @@ pub(super) enum Kind {
     Block,
     /// The fields of a record, or of its type or pattern.
     Fields,
-    /// The arms of a `match`, or the clauses of a handler.
+    /// The arms of a `match`.
     Arms,
+    /// The clauses of a handler.
+    Clauses,
     /// The methods of a trait, an effect or an impl.
     Methods,
     /// What the rows of a table come from.
     Migrations,
     /// What a function does, its signs included: ` / {Db, Net}`. It is there, and empty, for a function that does nothing.
     Effects,
+    /// What `#[..]` says of a definition or a field.
+    Marks,
     List,
     /// Between `(` and `)`, where a place counts.
     Args,
@@ -33,8 +38,16 @@ pub(super) enum Kind {
     Attributes,
     /// The children of an element.
     Children,
-    /// The one value in `{..}` of an element.
+    /// The one value in `{..}` of an element, or what an `if` asks.
     Value,
+    /// The steps of `a |> b |> c`.
+    Steps,
+    /// What `a || b || c` asks.
+    Any,
+    /// What `a && b && c` asks.
+    All,
+    /// The parts of `a ++ b ++ c`.
+    Joined,
 }
 
 impl Kind {
@@ -42,9 +55,18 @@ impl Kind {
     pub(super) fn between(self) -> &'static str {
         match self {
             Kind::Block => ";",
-            Kind::Fields | Kind::Arms | Kind::Effects | Kind::List | Kind::Args | Kind::TypeArgs => ",",
-            _ => "",
+            Kind::Steps => "|>",
+            Kind::Any => "||",
+            Kind::All => "&&",
+            Kind::Joined => "++",
+            Kind::Definition | Kind::Methods | Kind::Migrations | Kind::Attributes | Kind::Children | Kind::Value => "",
+            _ => ",",
         }
+    }
+
+    /// Whether what is said twice in it is two things, for the place that each has.
+    pub(super) fn has_places(self) -> bool {
+        matches!(self, Kind::Args | Kind::TypeArgs | Kind::Value | Kind::Joined)
     }
 }
 
@@ -74,8 +96,9 @@ pub(super) struct Item {
     pub(super) id: u32,
     /// What it is called in its group, which can't have two of that name.
     pub(super) name: Option<u32>,
-    /// What a statement without a name calls.
-    pub(super) calls: Option<u32>,
+    /// It makes no difference whether it stands before or behind what has another number here.
+    /// None: its place may matter.
+    pub(super) free: Option<u32>,
     pub(super) nodes: Vec<Node>,
     pub(super) toks: Range<usize>,
 }
@@ -130,7 +153,7 @@ impl<'a> Code<'a> {
     }
 
     /// These tokens as they are written.
-    pub(super) fn tokens(&self, toks: &Range<usize>) -> impl Iterator<Item = &'a str> {
+    pub(super) fn tokens<'s>(&'s self, toks: &Range<usize>) -> impl Iterator<Item = &'a str> + use<'s, 'a> {
         self.at[toks.clone()].iter().map(|at| &self.text[at.clone()])
     }
 
@@ -268,14 +291,34 @@ impl Reader<'_> {
     }
 
     fn separates(&self, kind: Kind, i: usize) -> bool {
-        kind != Kind::Definition && (self.sign(i, ",") || self.sign(i, ";"))
+        match kind {
+            Kind::Definition => false,
+            Kind::Steps | Kind::Any | Kind::All | Kind::Joined => self.sign(i, kind.between()),
+            _ => self.sign(i, ",") || self.sign(i, ";"),
+        }
     }
 
     fn item(&mut self, kind: Kind, nodes: Vec<Node>, toks: Range<usize>) -> Item {
         let id = self.numbers.of(Says::Item(numbers_of(&nodes)));
         let name = self.name(kind, &nodes).map(|says| self.numbers.of(says));
-        let calls = (kind == Kind::Block && name.is_none()).then(|| self.numbers.of(Says::Name(self.up_to(&nodes, "("))));
-        Item { id, name, calls, nodes, toks }
+        let free = match kind {
+            Kind::Definition | Kind::Fields | Kind::Clauses | Kind::Methods | Kind::Migrations | Kind::Effects | Kind::Marks | Kind::Attributes => {
+                name.or(Some(id))
+            }
+            // A value fits one of two literals or constructors at most.
+            Kind::Arms if self.only_for_some(toks.start) => Some(self.numbers.of(Says::Name(self.up_to(self.until(&nodes, "=>"), "(")))),
+            // The more exact of two routes answers, wherever they stand.
+            Kind::List if self.word(toks.start, &["Route"]) => name,
+            _ => None,
+        };
+        Item { id, name, free, nodes, toks }
+    }
+
+    /// Whether the pattern that begins here is a literal, or has a constructor.
+    fn only_for_some(&self, i: usize) -> bool {
+        let name = self.toks[i..].iter().take_while(|t| t.t == T::Ident || t.is_sym(".")).last();
+        let constructor = name.is_some_and(|t| t.v.starts_with(|c: char| c.is_ascii_uppercase()));
+        constructor || matches!(self.toks[i].t, T::Int | T::Text) || self.sign(i, "-") || self.word(i, &["true", "false"])
     }
 
     /// Whether these nodes begin with this sign or word.
@@ -283,10 +326,15 @@ impl Reader<'_> {
         matches!(nodes.first(), Some(Node::Word(_, at)) if matches!(self.toks[at.start].t, T::Sym | T::Ident) && self.toks[at.start].v == with)
     }
 
+    /// These nodes up to this sign or word, or all.
+    fn until<'n>(&self, nodes: &'n [Node], stop: &str) -> &'n [Node] {
+        let end = (0..nodes.len()).find(|i| self.begin(&nodes[*i..], stop));
+        &nodes[..end.unwrap_or(nodes.len())]
+    }
+
     /// The numbers of these nodes up to this sign or word, or of all.
     fn up_to(&self, nodes: &[Node], stop: &str) -> Vec<u32> {
-        let end = (0..nodes.len()).find(|i| self.begin(&nodes[*i..], stop));
-        numbers_of(&nodes[..end.unwrap_or(nodes.len())])
+        numbers_of(self.until(nodes, stop))
     }
 
     /// These nodes without the attributes before them: `#[was("sku")] code: Text` is about `code`.
@@ -306,7 +354,7 @@ impl Reader<'_> {
                 if nodes.get(2..).is_some_and(|n| self.begin(n, ":")) { name[..1].to_vec() } else { name }
             }
             Kind::Fields => self.up_to(self.bare(nodes), ":"),
-            Kind::Arms => self.up_to(nodes, "=>"),
+            Kind::Arms | Kind::Clauses => self.up_to(nodes, "=>"),
             Kind::Methods => numbers_of(nodes.get(1..2).unwrap_or_default()),
             Kind::Migrations => self.up_to(nodes, "up"),
             Kind::Attributes => numbers_of(&nodes[..1]),
@@ -316,7 +364,7 @@ impl Reader<'_> {
                 let first = args.filter(|g| g.kind == Kind::Args).and_then(|g| g.items.first())?;
                 [self.up_to(nodes, "("), vec![first.id]].concat()
             }
-            Kind::Block | Kind::Effects | Kind::Args | Kind::TypeArgs | Kind::Children | Kind::Value => return None,
+            _ => return None,
         };
         (!name.is_empty()).then_some(Says::Name(name))
     }
@@ -352,6 +400,8 @@ impl Reader<'_> {
                 self.i = close + 1;
                 nodes.push(Node::Group(Group { toks: i..self.i, ..effects }));
                 undone = false;
+            } else if let Some((parts, stop)) = self.parts(kind, first, end) {
+                nodes.push(Node::Group(self.group(parts, stop)));
             } else if self.toks[i].t == T::MOpen {
                 self.element(&mut nodes);
             } else if let Some(&last) = self.ends.texts.get(&i) {
@@ -370,20 +420,86 @@ impl Reader<'_> {
                 self.i = pair.close;
                 self.take(&mut nodes);
             } else {
-                if !(i > 0 && self.sign(i - 1, ".")) {
-                    if self.word(i, &["match", "with"]) {
-                        next = Some(Kind::Arms);
-                    } else if self.word(i, &["if", "else"]) {
-                        next = Some(Kind::Block);
-                    }
-                }
+                let keyword = self.keyword(i);
                 self.take(&mut nodes);
+                next = match keyword {
+                    Some("match") => Some(Kind::Arms),
+                    Some("with") => Some(Kind::Clauses),
+                    Some("if" | "else") => Some(Kind::Block),
+                    _ => next,
+                };
+                if keyword == Some("if")
+                    && let Some(open) = self.asks(end)
+                {
+                    nodes.push(Node::Group(self.group(Kind::Value, open)));
+                }
             }
         }
         if undone {
             nodes.push(self.nothing_done());
         }
         nodes
+    }
+
+    /// The word here, if it is one that says how code goes on.
+    fn keyword(&self, i: usize) -> Option<&'static str> {
+        let word = ["if", "else", "match", "with", "fn", "let"].into_iter().find(|word| self.word(i, &[word]))?;
+        (i == 0 || !self.sign(i - 1, ".")).then_some(word)
+    }
+
+    /// The token behind what begins here: a group, a text or an element, or this token.
+    fn behind(&self, i: usize) -> usize {
+        let element = self.ends.elements.get(&i).and_then(|(tag, close)| close.or(*tag));
+        element.or(self.ends.texts.get(&i).copied()).or(self.ends.groups.get(&i).map(|pair| pair.close)).unwrap_or(i) + 1
+    }
+
+    /// Where the block begins that follows what an `if` asks.
+    fn asks(&self, end: usize) -> Option<usize> {
+        let mut i = self.i;
+        while i < end && !self.sign(i, "{") {
+            if self.keyword(i).is_some() {
+                return None;
+            }
+            i = self.behind(i);
+        }
+        (self.i < i && i < end && self.depth < MAX_DEPTH).then_some(i)
+    }
+
+    /// Whether a value of several parts begins here, as `a && b`: what they are to each other, and
+    /// where it ends.
+    fn parts(&self, kind: Kind, first: usize, end: usize) -> Option<(Kind, usize)> {
+        let values = [Kind::Block, Kind::Fields, Kind::Arms, Kind::Clauses, Kind::Marks, Kind::List, Kind::Args, Kind::Value];
+        let part = [Kind::Steps, Kind::Any, Kind::All].contains(&kind);
+        let begins = self.i == first || ["=", "=>", ":"].iter().any(|sign| self.sign(self.i - 1, sign));
+        if !begins || !(part || values.contains(&kind)) || self.depth >= MAX_DEPTH {
+            return None;
+        }
+        // The sign that holds its sides together the least is the one between the parts.
+        let mut loosest: Option<(u32, Kind)> = None;
+        let mut i = self.i;
+        while i < end && !self.separates(kind, i) {
+            let t = &self.toks[i];
+            if self.keyword(i).is_some() || (t.t == T::Sym && ["=", "=>", ":"].contains(&t.v.as_str())) {
+                return None;
+            }
+            if t.t == T::Sym
+                && !self.ends.groups.contains_key(&i)
+                && let Some(holds) = bin_prec(&t.v)
+                && loosest.is_none_or(|(least, _)| holds <= least)
+            {
+                let parts = match t.v.as_str() {
+                    "|>" => Kind::Steps,
+                    "||" => Kind::Any,
+                    "&&" => Kind::All,
+                    "++" if loosest.is_none_or(|(least, parts)| holds < least || parts == Kind::Joined) => Kind::Joined,
+                    // `a + b` and `a < b` are one part each.
+                    _ => Kind::Value,
+                };
+                loosest = Some((holds, parts));
+            }
+            i = self.behind(i);
+        }
+        loosest.filter(|(_, parts)| *parts != Kind::Value).map(|(_, parts)| (parts, i))
     }
 
     /// Whether the next token starts an item of its own, which nothing stands before.
@@ -417,7 +533,8 @@ impl Reader<'_> {
         match self.toks[open].v.as_str() {
             "(" => return Kind::Args,
             "<" => return Kind::TypeArgs,
-            "[" | "#[" => return Kind::List,
+            "[" => return Kind::List,
+            "#[" => return Kind::Marks,
             _ => {}
         }
         let before = open.checked_sub(1).map(|i| &self.toks[i]);
@@ -431,8 +548,8 @@ impl Reader<'_> {
         if pair.semicolon {
             return Kind::Block;
         }
-        if next == Some(Kind::Arms) {
-            return Kind::Arms;
+        if let Some(Kind::Arms | Kind::Clauses) = next {
+            return next.unwrap_or(Kind::Arms);
         }
         // `{ a: 1 }`, `{ ..a }`, `let { a }` and `Point { x }`: one field alone.
         let one = self.sign(open + 2, ":") || self.sign(open + 1, ".") || before.is_some_and(|t| t.is_ident("let"));

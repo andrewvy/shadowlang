@@ -71,12 +71,12 @@ fn three_go_together_in_any_order() {
         let routes: String = routes.iter().map(|r| format!(", Route.get(\"/{r}\", {r})")).collect();
         format!("fn router(): Router {{ Router.routes([Route.get(\"/\", home){routes}]) }}")
     };
-    let run = |calls: &[&str]| format!("fn f(x: Int): Int {{ {} x }}", calls.iter().map(|c| format!("{c}(x);")).collect::<String>());
+    let kinds = |names: &[&str]| format!("type Kind = | Other{}", names.iter().map(|n| format!(" | {}", n.to_uppercase())).collect::<String>());
     // Each side's stay in the order it gave them.
     for (sides, all) in
         [([&["books"][..], &["about"], &["cart"]], &["about", "books", "cart"][..]), ([&["d", "a"], &["c"], &["e", "b"]], &["c", "d", "a", "e", "b"])]
     {
-        for code in [&router as &dyn Fn(&[&str]) -> String, &run] {
+        for code in [&router as &dyn Fn(&[&str]) -> String, &kinds] {
             for [i, j, k] in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
                 let two = both(&code(&[]), &code(sides[i]), &code(sides[j])).unwrap();
                 let three = both(&code(&[]), &two, &code(sides[k])).unwrap();
@@ -99,6 +99,9 @@ fn each_changes_another_part_of_a_function() {
     // One adds a branch, the other changes one that was there.
     let more = "fn ago(m: Int): Text { if m < 1 { \"now\" } else if m < 60 { Int.toText(m) ++ \" minutes ago\" } else if m < 1440 { Int.toText(m / 60) ++ \" hours ago\" } else { \"yesterday\" } }";
     fit(&ago(min, hours, day), more, &ago(min, hours, "\"long ago\""), &more.replace("yesterday", "long ago"));
+    // Or what it asks.
+    fit(&ago(min, hours, day), more, &ago(min, hours, day).replace("1440", "2880"), &more.replace("1440", "2880"));
+    clash(&ago(min, hours, day), more, &more.replace("m < 1 ", "m < 2 "));
 }
 
 #[test]
@@ -137,6 +140,18 @@ fn what_stands_side_by_side_is_added_side_by_side() {
         "match x { 0 => 1, 2 => 4, _ => 2 }",
         "match x { 0 => 1, 1 => 3, 2 => 4, _ => 2 }",
     );
+    bodies(
+        "match x { A(n) => n, _ => 2 }",
+        "match x { A(n) => n, k.B => 3, _ => 2 }",
+        "match x { A(n) => n, C(m) => m, _ => 2 }",
+        "match x { A(n) => n, C(m) => m, k.B => 3, _ => 2 }",
+    );
+    bodies(
+        "handle g() with E { a(k) => k(1) }",
+        "handle g() with E { a(k) => k(1), b(k) => k(2) }",
+        "handle g() with E { a(k) => k(1), c(n, k) => k(n) }",
+        "handle g() with E { a(k) => k(1), b(k) => k(2), c(n, k) => k(n) }",
+    );
     bodies("P { a: x }.a", "P { a: x, b: 1 }.a", "P { a: x, c: 2 }.a", "P { a: x, b: 1, c: 2 }.a");
     bodies("g([1, 2])", "g([1, 2, 3])", "g([0, 1, 2])", "g([0, 1, 2, 3])");
     fit(
@@ -145,6 +160,45 @@ fn what_stands_side_by_side_is_added_side_by_side() {
         "type A = { #[was(\"x\"), was(\"y\")] a: Option<Int>, b: Int }",
         "type A = { #[was(\"x\"), default(1), was(\"y\")] a: Option<Int>, b: Int }",
     );
+}
+
+#[test]
+fn whose_order_matters_is_no_guess() {
+    // What runs first, which arm answers, what a list says, which step comes next.
+    bodies_clash("let a = 1; a", "let a = 1; allowed(x)?; a", "let a = 1; Table.put(t, x, a); a");
+    bodies_clash("match x { 0 => 1, _ => 2 }", "match x { 0 => 1, 1 => 3, _ => 2 }", "match x { 0 => 1, n => n, _ => 2 }");
+    bodies_clash("match x { A => 1, _ => 2 }", "match x { A => 1, B(C) => 3, _ => 2 }", "match x { A => 1, B(n) => n, _ => 2 }");
+    bodies_clash("g([1, 2])", "g([1, 2, 3])", "g([1, 2, 4])");
+    bodies_clash("x |> a()", "x |> a() |> b()", "x |> a() |> c()");
+    bodies_clash("a(x) && b(x)", "a(x) && b(x) && c(x)", "a(x) && b(x) && d(x)");
+    bodies_clash("\"a\" ++ b", "\"a\" ++ b ++ c", "\"a\" ++ b ++ d");
+}
+
+#[test]
+fn a_value_of_several_parts() {
+    // What a test holds, mostly.
+    bodies("a(1) == 1 && b(2)", "a(1) == 3 && b(2)", "a(1) == 1 && b(2) && c(4)", "a(1) == 3 && b(2) && c(4)");
+    bodies("a(1) && b(2)", "a(1) && b(5)", "a(1) && b(2) && c(4)", "a(1) && b(5) && c(4)");
+    bodies("let a = x > 1 && x < 3; 1", "let a = x > 2 && x < 3; 1", "let a = x > 1 && x < 4; 1", "let a = x > 2 && x < 4; 1");
+    bodies("a && b || c && d", "a && e || c && d", "a && b || c && d && f", "a && e || c && d && f");
+    bodies("if a || b { 1 } else { 2 }", "if a || c { 1 } else { 2 }", "if a || b { 3 } else { 2 }", "if a || c { 3 } else { 2 }");
+    bodies("if a || b { 1 } else { 2 }", "if a || c { 1 } else { 2 }", "if e || b { 1 } else { 2 }", "if e || c { 1 } else { 2 }");
+    bodies("x |> a() |> b()", "x |> c() |> b()", "x |> a() |> b() |> d()", "x |> c() |> b() |> d()");
+    bodies("g(fn(y) => y ++ \"a\" ++ z)", "g(fn(y) => y ++ \"b\" ++ z)", "g(fn(y) => y ++ \"a\" ++ z ++ y)", "g(fn(y) => y ++ \"b\" ++ z ++ y)");
+    bodies("P { a: x ++ y }", "P { a: x ++ z }", "P { a: w ++ y }", "P { a: w ++ z }");
+    // The last one stays the last, however much else is new.
+    bodies(
+        "let old = f(x); a(x) == 1 && b(x) == 2",
+        "let new = f(x); let more = f(new); a(new) == 1 && c(x) && d(x) && e(more) && f(more) && b(x) == 2",
+        "let old = f(x); a(x) == 1 && b(x) == 2 && g(x)",
+        "let new = f(x); let more = f(new); a(new) == 1 && c(x) && d(x) && e(more) && f(more) && b(x) == 2 && g(x)",
+    );
+    // One part is said once.
+    bodies_clash("a && b", "c && a && b", "a && b && c");
+    bodies_clash("a && b", "a && c", "a && d");
+    bodies_clash("a && b", "a", "a && b && c || d");
+    // `+` and `-` go from left to right.
+    bodies_clash("x ++ a + b", "x ++ c + b", "x ++ a + d");
 }
 
 #[test]
@@ -164,10 +218,10 @@ fn one_name_can_only_be_added_once() {
 fn a_function_that_did_nothing_gets_the_effects_of_both() {
     let f = |eff: &str, body: &str| format!("fn f(x: Int): Int{eff} {{ {body} }}");
     fit(
-        &f("", "x"),
-        &f(" / {Log}", "Log.info(\"f\"); x"),
-        &f(" / {Db}", "let n = Table.count(t); x"),
-        &f(" / {Db, Log}", "Log.info(\"f\"); let n = Table.count(t); x"),
+        &f("", "let y = x; y"),
+        &f(" / {Log}", "Log.info(\"f\"); let y = x; y"),
+        &f(" / {Db}", "let y = x; let n = Table.count(t); y"),
+        &f(" / {Db, Log}", "Log.info(\"f\"); let y = x; let n = Table.count(t); y"),
     );
     fit(&f(" / {Db}", "a(x)"), &f("", "x"), &f(" / {Db, Log}", "a(x)"), &f(" / {Log}", "x"));
     fit(&f(" / {Db}", "x"), &f("", "x"), &f(" / {Db}", "x + 1"), &f("", "x + 1"));
@@ -182,8 +236,10 @@ fn a_function_that_did_nothing_gets_the_effects_of_both() {
 #[test]
 fn statements() {
     bodies("let a = 1; let b = 2; a + b", "let a = 5; let b = 2; a + b", "let a = 1; let b = 6; a + b", "let a = 5; let b = 6; a + b");
-    bodies("let a = 1; a", "let a = 1; Log.info(\"a\"); a", "let a = 1; let b = 2; a", "let a = 1; Log.info(\"a\"); let b = 2; a");
+    bodies("let a = 1; b(); a", "let a = 1; Log.info(\"a\"); b(); a", "let a = 1; b(); c(); a", "let a = 1; Log.info(\"a\"); b(); c(); a");
     bodies("let a = 1; b(); a", "let a = 1; a", "let a = 2; b(); a", "let a = 2; a");
+    // Both added the first, and one another behind it.
+    bodies("a(); x", "a(); b(); x", "a(); b(); c(); x", "a(); b(); c(); x");
     // The words of a statement and what stands in it.
     bodies(
         "let a = if x < 1 { 1 } else { 2 }; a",
@@ -191,10 +247,8 @@ fn statements() {
         "let a = if x < 1 { 1 } else { 3 }; a",
         "let a = if x < 9 { 1 } else { 3 }; a",
     );
-    // The same call by both may be the same thing said twice.
-    bodies_clash("a(); x", "a(); Log.info(\"one\"); x", "a(); Log.info(\"two\"); x");
     bodies_clash("let a = 1; a", "let a = 2; a", "let a = 3; a");
-    bodies_clash("let a = x > 1 && x < 3; 1", "let a = x > 2 && x < 3; 1", "let a = x > 1 && x < 4; 1");
+    bodies_clash("let a = x + 1; a", "let a = x + 2; a", "let a = 3 + 1; a");
     // What one took out, or put something else in place of, the other can't change.
     bodies_clash("a(x); x", "x", "a(x + 1); x");
     bodies_clash("a(b(x)); x", "c(\"new\"); x", "a(b(x + 1)); x");
@@ -202,14 +256,13 @@ fn statements() {
 
 #[test]
 fn a_block_gives_what_one_of_them_says() {
-    bodies("a(x);", "a(x); x", "a(x); b(x);", "a(x); b(x); x");
-    bodies("a(x);", "a(x); b(x);", "a(x); x", "a(x); b(x); x");
+    bodies("a(x);", "a(x); x", "b(x); a(x);", "b(x); a(x); x");
     bodies("a(x);", "a(x)", "a(x + 1);", "a(x + 1)");
     bodies("a(x); x", "a(x);", "a(x + 1); x", "a(x + 1);");
     bodies("a(x); x", "a(x); x; 1", "b(x); a(x); x", "b(x); a(x); x; 1");
-    bodies("a(x);", "a(x); c(x); x", "a(x); b(x); x", "a(x); b(x); c(x); x");
-    bodies("a(x);", "a(x); c(x); x", "a(x); y(x);", "a(x); c(x); y(x); x");
+    bodies("a(x);", "a(x); x", "b(x); a(x); x", "b(x); a(x); x");
     bodies_clash("a(x);", "a(x); 1", "a(x); 2");
+    bodies_clash("a(x);", "a(x); x", "a(x); b(x);");
     bodies_clash("a(x); x", "a(x);", "a(x); x; 1");
     // What one gives now isn't last any more.
     bodies_clash("a(x); x", "a(x)", "a(x); b(x); x");
@@ -239,6 +292,13 @@ fn elements() {
         "<main><h1>Hi</h1><p>Two</p></main>",
         "<main><h1>Hi</h1><p>One</p><p>Two</p></main>",
     );
+    // What came together stays together.
+    fits(
+        "<main><h1>Hi</h1></main>",
+        "<main><h1>Hi</h1><h2>B</h2><p>b</p></main>",
+        "<main><h1>Hi</h1><h2>A</h2>{a(name)}</main>",
+        "<main><h1>Hi</h1><h2>A</h2>{a(name)}<h2>B</h2><p>b</p></main>",
+    );
     fits("<p class=\"a\">Hi</p>", "<p class=\"b\">Hi</p>", "<p class=\"a\">Hello</p>", "<p class=\"b\">Hello</p>");
     fits("<p>Hi</p>", "<p class=\"b\">Hi</p>", "<p id=\"x\">Hi {name}</p>", "<p class=\"b\" id=\"x\">Hi {name}</p>");
     fits("<div><b>{name}</b></div>", "<section><b>{name}</b></section>", "<div><b>{up(name)}</b></div>", "<section><b>{up(name)}</b></section>");
@@ -253,6 +313,7 @@ fn elements() {
     );
     clashes("<p>Hi</p>", "<p>Hello</p>", "<p>Hey</p>");
     clashes("<p><b>a</b></p>", "<p>One <b>a</b></p>", "<p>Two <b>a</b></p>");
+    clashes("<p>Hi</p>", "<p>Hi <b>you</b></p>", "<p>Hi <i>there</i></p>");
     clashes("<p>Hi</p>", "<p class=\"a\">Hi</p>", "<p class=\"b\">Hi</p>");
     clashes("<p>a<b>b</b></p>", "<p>a</p>", "<p>a<b>c</b></p>");
     // Texts that one side has together may not come to stand together.
@@ -302,6 +363,7 @@ fn some_change(toks: &[Tok], named: usize, random: &mut Random) -> Option<Change
         T::Ident if i > 1 && !sign(i - 1, &["."]) => Some((i..i + 1, new(format!("new{named}")))),
         // One more, or one less.
         T::Sym if sign(i, &["{", ";"]) && random.below(3) > 0 => Some((i + 1..i + 1, new(format!("let new{named} = {named};")))),
+        T::Sym if sign(i, &["|>", "&&", "||", "++"]) => Some((i..i, new(format!("{} new{named}", toks[i].v)))),
         T::Sym if sign(i, &["(", "[", "{", ","]) => {
             let one = [format!("new{named},"), format!("new{named}: Int,"), format!("New{named} => {named},")];
             Some((i + 1..i + 1, new(one[random.below(one.len())].clone())))

@@ -1,18 +1,19 @@
 //! One definition with what two sides changed in it, each without knowing of the other.
 //!
 //! Code is read as things within things: the statements of a block, the arms of a `match`, the
-//! fields of a record, the elements of a list, the children of an element. A thing that only one
-//! side changed is taken from that side, however deep in others it is. What both added at one
-//! place stays, but for arguments, where a place counts.
+//! fields of a record, the elements of a list, the children of an element, what `a && b` asks. A
+//! thing that only one side changed is taken from that side, however deep in others it is.
 //!
-//! What both added stands in the order of what it says, each side's in the order it gave it. So it
-//! makes no difference which side comes first, or in what order three are put together. Only where
-//! there is text in an element, all of the first side's stands before the other's: a sentence is
-//! no list of things.
+//! What both added at one place stays where its order says nothing: fields, variants, methods,
+//! effects, arms of which only one can fit, routes. It stands in the order of what it says, each
+//! side's in the order it gave it, so it makes no difference which side comes first, or in what
+//! order three are put together. Elements next to each other stay too, all of one side's before
+//! the other's: their order only shows.
 //!
 //! Somebody has to decide, and there is no such definition, where both changed one spot: the
 //! words of one statement (or field, or element..) that aren't in a thing of its own, a thing
-//! that one of them took out or replaced, two things of one name, or what a block gives.
+//! that one of them took out or replaced, two things of one name, what a block gives, or one
+//! place among statements, arguments, words or whatever else has an order.
 //!
 //! This goes by how code is written, not by what it means. Whether the result fits together is
 //! for the checker to say.
@@ -138,9 +139,11 @@ impl<'a> Writer<'a> {
         }
         let became = [self.became(b, (ONE, o))?, self.became(b, (OTHER, t))?];
         let gives = value(groups, &became)?;
+        // Between words, elements are part of a sentence.
+        let texts = kind == Kind::Children && (0..3).any(|side| groups[side].items.iter().any(|x| self.is_text(side, x)));
         let mut picks: Vec<Pick<'a>> = vec![];
         for i in 0..=b.items.len() {
-            self.added(kind, became.each_ref().map(|x| x.added[i]), gives.map(|(_, value)| value), &mut picks)?;
+            self.added(kind, became.each_ref().map(|x| x.added[i]), texts, &mut picks)?;
             let Some(was) = b.items.get(i) else { break };
             let how = match became.each_ref().map(|x| x.now[i]) {
                 [Some(o), Some(t)] if o.id == was.id => How::Of(OTHER, t),
@@ -178,34 +181,30 @@ impl<'a> Writer<'a> {
         Some(())
     }
 
-    /// Picks what both sides added at one place. What the block `gives` stands last.
-    fn added(&mut self, kind: Kind, [one, other]: [&'a [Item]; 2], gives: Option<&'a Item>, picks: &mut Vec<Pick<'a>>) -> Option<()> {
+    /// Picks what both sides added at one place. `texts`: whether there are any where this is.
+    fn added(&mut self, kind: Kind, [one, other]: [&'a [Item]; 2], texts: bool, picks: &mut Vec<Pick<'a>>) -> Option<()> {
         let same = |a: &Item, b: &Item| a.id == b.id;
         let before = one.iter().zip(other).take_while(|(a, b)| same(a, b)).count();
         let after = one[before..].iter().rev().zip(other[before..].iter().rev()).take_while(|(a, b)| same(a, b)).count();
-        let (o, t) = (&one[before..one.len() - after], &other[before..other.len() - after]);
+        let (mut o, mut t) = (&one[before..one.len() - after], &other[before..other.len() - after]);
         self.spend(o.len() * t.len())?;
-        let one_place = matches!(kind, Kind::Args | Kind::TypeArgs | Kind::Value);
-        let same_spot = |a: &Item, b: &Item| {
-            let shared = |a: Option<u32>, b: Option<u32>| a.is_some() && a == b;
-            one_place || same(a, b) || shared(a.name, b.name) || shared(a.calls, b.calls)
-        };
-        if o.iter().any(|a| t.iter().any(|b| same_spot(a, b))) {
+        // Children stay with those that they came with.
+        let in_one = kind == Kind::Children;
+        let fit = |a: &Item, b: &Item| if in_one { !texts && !same(a, b) } else { a.free.is_some() && b.free.is_some() && a.free != b.free };
+        if o.iter().any(|a| t.iter().any(|b| !fit(a, b))) {
             return None;
         }
-        let text = |side: usize, x: &Item| kind == Kind::Children && self.sides[side].toks[x.toks.start].t == T::MText;
-        let sentence = o.iter().any(|x| text(ONE, x)) || t.iter().any(|x| text(OTHER, x));
-        let last = |x: &Item| gives.is_some_and(|value| std::ptr::eq(x, value));
+        let words = |side: usize, items: &[Item]| self.sides[side].tokens(&(items[0].toks.start..items[items.len() - 1].toks.end));
         let mut pick = |side, items: &'a [Item]| picks.extend(items.iter().map(|item| Pick { was: None, how: How::Of(side, item) }));
         pick(ONE, &one[..before]);
-        let (mut o, mut t) = (o, t);
-        while let ([a, o_rest @ ..], [b, t_rest @ ..]) = (o, t) {
-            let by_words = || self.sides[ONE].tokens(&a.toks).le(self.sides[OTHER].tokens(&b.toks));
-            if last(b) || (!last(a) && (sentence || by_words())) {
-                pick(ONE, &o[..1]);
+        while !o.is_empty() && !t.is_empty() {
+            let (o_next, o_rest) = o.split_at(if in_one { o.len() } else { 1 });
+            let (t_next, t_rest) = t.split_at(if in_one { t.len() } else { 1 });
+            if words(ONE, o_next).le(words(OTHER, t_next)) {
+                pick(ONE, o_next);
                 o = o_rest;
             } else {
-                pick(OTHER, &t[..1]);
+                pick(OTHER, t_next);
                 t = t_rest;
             }
         }
@@ -215,9 +214,13 @@ impl<'a> Writer<'a> {
         Some(())
     }
 
+    fn is_text(&self, side: usize, child: &Item) -> bool {
+        self.sides[side].toks[child.toks.start].t == T::MText
+    }
+
     /// Whether texts stand next to each other that didn't: in the result they are one.
     fn texts_touch(&self, picks: &[Pick]) -> bool {
-        let text = |p: &Pick| matches!(p.how, How::Of(side, item) if self.sides[side].toks[item.toks.start].t == T::MText);
+        let text = |p: &Pick| matches!(p.how, How::Of(side, item) if self.is_text(side, item));
         picks.windows(2).any(|w| text(&w[0]) && text(&w[1]))
     }
 
@@ -295,7 +298,7 @@ fn value<'a>([b, o, t]: [&'a Group; 3], became: &[Became<'a>; 2]) -> Option<Opti
 
 /// Whether nothing is there twice that is there once on each side.
 fn each_once(kind: Kind, o: &Group, t: &Group, picks: &[Pick]) -> bool {
-    if matches!(kind, Kind::Args | Kind::TypeArgs | Kind::Value) {
+    if kind.has_places() {
         return true;
     }
     // A child that says little, such as a space or a line, may well be there often.
@@ -360,11 +363,13 @@ impl<'a> Writer<'a> {
             |i, j| from[i].id == to[j].id,
             |w, i, j| {
                 let (a, b) = (&from[i], &to[j]);
-                let worth = w.worth((BASE, &a.toks), (side, &b.toks))?;
                 let named = a.name.is_some() && a.name == b.name;
+                let alike = w.alike((BASE, &a.toks), (side, &b.toks))?;
                 // What stands where something else stood took its place.
-                let replaced = !named && w.alike((BASE, &a.toks), (side, &b.toks))? < ALIKE;
-                Some(if replaced { 1 } else { worth + 50 * usize::from(named || a.id == b.id) })
+                if !named && alike < ALIKE {
+                    return Some(1 + alike);
+                }
+                Some(100 * (w.worth((BASE, &a.toks), (side, &b.toks))? + 50 * usize::from(named || a.id == b.id)))
             },
         )?;
         let mut next = 0;

@@ -258,6 +258,42 @@ async fn changes_that_were_put_together_twice_are_no_conflict() {
 }
 
 #[tokio::test]
+async fn a_change_after_a_settled_conflict_goes_on_from_there() {
+    let app = |a: i32, b: i32| format!("fn f(x: Int): Int {{\n  let a = x + {a};\n  let b = x + {b};\n  a * b\n}}\n");
+    let mut cb = two(&app(0, 0), &app(1, 0), &app(2, 0)).await;
+    assert_eq!(both(&cb.merge("feature", "main", "human:morgan").await.unwrap()), [""; 0]);
+    assert_eq!(held(&mut cb, "main").await, ["f"]);
+    edit(&mut cb, "main", &app(3, 0)).await;
+    assert!(held(&mut cb, "main").await.is_empty());
+    // The branch it came from has the version of before, and changes another line.
+    cb.fork("feature", "same").await.unwrap();
+    edit(&mut cb, "feature", &app(1, 5)).await;
+    let r = merged(&mut cb).await;
+    assert_eq!((both(&r), held(&mut cb, "main").await), (vec!["f"], vec![]));
+    assert_eq!(view(&mut cb, "main", "f").await + "\n", app(3, 5));
+    // Or the line that was settled, which nobody can say anything about but people.
+    edit(&mut cb, "same", &app(4, 0)).await;
+    assert_eq!(both(&cb.merge("same", "main", "human:morgan").await.unwrap()), [""; 0]);
+    assert_eq!(held(&mut cb, "main").await, ["f"]);
+}
+
+#[tokio::test]
+async fn a_change_that_is_picked_keeps_what_the_branch_has() {
+    let app = |a: i32, b: i32| format!("fn f(x: Int): Int {{\n  let a = x + {a};\n  let b = x + {b};\n  a * b\n}}\n");
+    let mut cb = two(&(app(0, 0) + "fn g(): Int { 1 }\n"), &app(1, 0), &app(0, 2)).await;
+    let first = cb.changes("feature", 1).await.unwrap().changes.remove(0).id;
+    edit(&mut cb, "feature", "fn g(): Int { 2 }").await;
+    let r = cb.pick(&first, "main", "human:morgan").await.unwrap();
+    assert_eq!((both(&r), held(&mut cb, "main").await), (vec!["f"], vec![]));
+    assert_eq!(view(&mut cb, "main", "f").await + "\n", app(1, 2));
+    assert_eq!(view(&mut cb, "main", "g").await, "fn g(): Int {\n  1\n}");
+    // The rest of the branch comes after it as ever.
+    let r = cb.merge("feature", "main", "human:morgan").await.unwrap();
+    assert_eq!((both(&r).len(), view(&mut cb, "main", "f").await + "\n"), (0, app(1, 2)));
+    assert_eq!(view(&mut cb, "main", "g").await, "fn g(): Int {\n  2\n}");
+}
+
+#[tokio::test]
 async fn taking_one_side_back_leaves_the_other() {
     let base = "fn f(x: Int): Int {\n  let a = x + 1;\n  let b = x + 2;\n  a * b\n}\nfn g(x: Int): Int {\n  let a = x + 1;\n  let b = x + 2;\n  a - b\n}\n";
     let mut cb = fresh().await;
