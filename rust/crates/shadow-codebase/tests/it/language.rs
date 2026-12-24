@@ -1110,6 +1110,27 @@ fn mixed(x: Text, n: Int): Text { x ++ "${n}" }
     assert!(before.contains(r#"x ++ "${n}""#), "{before}");
 }
 
+/// An element that is made with calls can have what markup refuses.
+#[tokio::test]
+async fn what_markup_refuses_prints_as_the_calls() {
+    let mut cb = codebase().await;
+    let src = r#"
+fn named(): Html { Html.el("p", [Html.attr("className", "a")], [Html.text("x")]) }
+
+fn twice(): Html { Html.el("p", [Html.attr("id", "a"), Html.attr("ID", "b")], [Html.text("x")]) }
+
+fn dollar(): Html { Html.el("p", [Html.attr("title", "costs \${n}")], [Html.text("\${n}")]) }
+
+fn around(): Html { <div>{twice()}<b>{Html.el("i", [Html.attr("htmlFor", "a")], [])}</b></div> }
+"#;
+    assert_eq!(edit(&mut cb, src).await, Ok(false));
+    for (name, has) in [("named", r#"Html.attr("className", "a")"#), ("twice", r#"Html.attr("ID", "b")"#), ("dollar", r#"<p title={"costs \${n}"}>"#)] {
+        let text = view(&mut cb, name).await;
+        assert!(text.contains(has), "{text}");
+    }
+    round_trips(&mut cb, &["named", "twice", "dollar", "around"]).await;
+}
+
 #[tokio::test]
 async fn text_interpolation_says_what_it_cannot_show() {
     let mut cb = codebase().await;

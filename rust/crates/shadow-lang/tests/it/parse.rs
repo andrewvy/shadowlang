@@ -149,6 +149,12 @@ fn lacks_equals(case: &Value, got: &Value) -> bool {
     case["error"]["message"].as_str().is_some_and(|m| m.starts_with("expected `=`")) && first_diff("", &without_help(case), &without_help(got)).is_none()
 }
 
+/// A case that the corpus read, with an attribute that an element has twice: the second one counted
+/// for nothing, and is refused now.
+fn given_twice(case: &Value, got: &Value) -> bool {
+    case.get("decls").is_some() && got["error"]["message"].as_str().is_some_and(|m| m.ends_with("` is given twice"))
+}
+
 /// The tree of `src` with each place that is an opening parenthesis moved on to what stands in it.
 fn in_parentheses(v: &Value, src: &[Vec<u16>]) -> Value {
     let moved = |at: &Value| {
@@ -231,7 +237,7 @@ fn parser_matches_the_corpus() {
             got
         };
         if let Some(d) = first_diff("", case, &got) {
-            if explained(case, &got) || lacks_equals(case, &got) {
+            if explained(case, &got) || lacks_equals(case, &got) || given_twice(case, &got) {
                 told += 1;
                 continue;
             }
