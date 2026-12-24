@@ -268,7 +268,7 @@ async fn answer(envs: &mut Environments, tok: &TokenRecord, what: &str, q: &Hash
             _ => n.to_string(),
         }
     };
-    let need_name = || need("name").map(&own);
+    let need_name = || need("name").map(own);
     let mut v = match what {
         "names" => {
             let mut v = names(envs, &ns, &map, truthy(q.get("all"))).await?;
