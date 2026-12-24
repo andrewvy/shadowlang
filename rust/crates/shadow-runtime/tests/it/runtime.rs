@@ -87,6 +87,24 @@ fn page_headers(want: &J, got: &J) -> bool {
     of.map(|r| r["headers"] = json!([])).is_some() && got == *want
 }
 
+/// Is `got` `want` but for the value of a cookie, one of the arguments? It is sent encoded and read whole
+/// now. In the corpus it was sent as it is, and read without the spaces around it and what follows a `;`.
+fn whole_cookies(want: &J, got: &J) -> bool {
+    let encoded = |c: &J| c.as_str().is_some_and(|c| c.starts_with("sid=") && c.bytes().all(|b| b.is_ascii_graphic()));
+    got["args"].as_array().unwrap().iter().filter_map(J::as_str).any(|value| {
+        let mut got = got.clone();
+        if let Some(sent) = got.pointer_mut("/result/headers/cookie").filter(|c| encoded(c)) {
+            *sent = json!(format!("sid={value}"));
+        }
+        for e in got["events"].as_array_mut().unwrap() {
+            if e["op"] == "Table.get" && e["args"][1] == value {
+                e["args"][1] = json!(value.split(';').next().unwrap_or_default().trim());
+            }
+        }
+        json_errors(want, &got)
+    })
+}
+
 /// Without the reads of a row just before it is swapped: each `Table.update` starts with one,
 /// but in the corpus only when it had not seen the row before.
 fn without_update_reads(mut case: J) -> J {
@@ -179,7 +197,7 @@ fn runtime_matches_the_corpus() {
             int_overflow += 1;
             continue;
         }
-        if &got != c && (json_errors(c, &got) || page_headers(c, &got)) {
+        if &got != c && (json_errors(c, &got) || page_headers(c, &got) || whole_cookies(c, &got)) {
             known += 1;
             continue;
         }
