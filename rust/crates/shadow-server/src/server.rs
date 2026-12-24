@@ -877,13 +877,15 @@ impl Req {
     }
 }
 
+/// The headers of a request. One that is sent several times is one with all its values, as HTTP
+/// says. Over HTTP/2 browsers send each cookie that way.
 fn lower_headers(hm: &hyper::HeaderMap) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for (k, v) in hm {
         let v = String::from_utf8_lossy(v.as_bytes()).to_string();
         match out.iter_mut().find(|(n, _)| n == k.as_str()) {
             Some(e) => {
-                e.1.push_str(", ");
+                e.1.push_str(if k == hyper::header::COOKIE { "; " } else { ", " });
                 e.1.push_str(&v);
             }
             None => out.push((k.as_str().to_string(), v)),
@@ -2797,6 +2799,7 @@ pub async fn serve(cb: Codebase, mut envs: Environments, env: &str, mut opts: Se
                         continue;
                     }
                     let svc = hyper::service::service_fn(move |mut req: Request<Incoming>| {
+                        host_from_authority(&mut req);
                         req.extensions_mut().insert(Conn { tls: false, local, peer });
                         handle(st3.clone(), req)
                     });

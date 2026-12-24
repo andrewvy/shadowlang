@@ -1,5 +1,6 @@
 //! HTTP/2 over TLS, with HTTP/1.1 on the same port: `shadow serve --tls-cert c.pem --tls-key k.pem`.
 
+use crate::web;
 use shadow_codebase::Codebase;
 use shadow_core::log::Log;
 use shadow_deploy::Keyring;
@@ -80,6 +81,40 @@ async fn http2_over_tls_with_http1_on_the_same_port() {
     assert!(strict.get(&url).send().await.is_err());
 
     srv.stop().await;
+}
+
+/// Browsers send each cookie in a header of its own over HTTP/2, where the host is no header. A
+/// program sees the same request whichever way it came.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_has_its_cookies_and_its_host_over_http2_too() {
+    const APP: &str = r#"
+type Seen = { theme: Option<Text>, session: Option<Text>, lang: Option<Text>, tags: Option<Text>, host: Option<Text> }
+fn seen(req: Request): Seen {
+  let cookie = fn(name: Text) => Request.cookie(req, name);
+  Seen { theme: cookie("theme"), session: cookie("session"), lang: cookie("lang"), tags: Request.header(req, "x-tag"), host: Request.header(req, "host") }
+}
+"#;
+    let routes = &[("GET /seen", "seen")];
+    let (cert, key) = self_signed();
+    let tls = Some(Tls { cert: cert.clone().into_bytes(), key: key.into_bytes() });
+    let (secure, _dir) = web::serve_app(APP, routes, ServeOptions { tls, ..web::local() }).await;
+    let (plain, _dir) = web::serve_app(APP, routes, web::local()).await;
+    let h2 = reqwest::Client::builder().http2_prior_knowledge().build().unwrap();
+    for (client, site, version) in [
+        (client(&cert, &secure, false), format!("https://localhost:{}", secure.addr.port()), reqwest::Version::HTTP_2),
+        (client(&cert, &secure, true), format!("https://localhost:{}", secure.addr.port()), reqwest::Version::HTTP_11),
+        (h2, format!("http://{}", plain.addr), reqwest::Version::HTTP_2),
+        (reqwest::Client::new(), format!("http://{}", plain.addr), reqwest::Version::HTTP_11),
+    ] {
+        let sent = [("cookie", "theme=dark"), ("cookie", "session=s1; lang=en"), ("x-tag", "a"), ("x-tag", "b")];
+        let r = sent.iter().fold(client.get(format!("{site}/seen")), |r, (name, value)| r.header(*name, *value)).send().await.unwrap();
+        assert_eq!(r.version(), version);
+        let host = site.split_once("//").unwrap().1;
+        let want = serde_json::json!({ "theme": "dark", "session": "s1", "lang": "en", "tags": "a, b", "host": host });
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&r.text().await.unwrap()).unwrap(), want, "{site} {version:?}");
+    }
+    secure.stop().await;
+    plain.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
