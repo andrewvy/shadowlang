@@ -21,7 +21,7 @@ What it uses:
 In an empty folder:
 
 ```sh
-shadow init
+shadow init --no-app
 shadow save <this repository>/examples/chat/chat.shd --intent "chat room"
 shadow env set dev --router chat.routes --grant Db,Events,Clock,Random,RateLimit,Log,Config \
   --schedule "prune=every hour=chat.prune"

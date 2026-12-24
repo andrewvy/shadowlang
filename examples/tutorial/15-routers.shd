@@ -1,11 +1,9 @@
 // One router for a whole API: the routes as a value, a guard in front of the
 // handlers that need a signed-in caller, a layer around everything, and a
-// fallback for what matches nothing. Stands on its own; it builds on
-// 14-json-api.shd (extractors, HttpError).
+// fallback for what matches nothing. Stands on its own; the
+// extractors and HttpError are those of 14-json-api.shd.
 //
-//   shadow save examples/tutorial/15-routers.shd --intent "notes router"
-//   shadow env set dev --router notes.router --grant Db,Log
-//   shadow promote dev
+// In a folder with this file, `shadow init` and `shadow dev` serve notes.router.
 
 type Caller = { name: Text, admin: Bool }
 type NewNote = { title: Text, body: Text }

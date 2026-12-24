@@ -21,7 +21,7 @@ fn the_guide_answers_by_topic() {
     let (ok, all) = shadow(work, &["guide"]);
     assert!(ok && all.contains("Changing the row type"), "{all}");
     let (ok, one) = shadow(work, &["guide", "change", "a", "row", "type"]);
-    assert!(ok && one.contains("**Changing the row type.**") && one.len() < 12_000, "{one}");
+    assert!(ok && one.contains("### Changing the row type\n") && one.len() < 12_000, "{one}");
     let (ok, none) = shadow(work, &["guide", "zebras"]);
     assert!(!ok && none.contains("`shadow guide` lists its topics"), "{none}");
 
@@ -65,7 +65,7 @@ fn its_review_is_what_the_command_prints() {
     ok(w, &["request", "open"]);
     ok(w, &["request", "ask", "1", "Two are enough", "--about", "shout:2", "--as", "human:ada"]);
     let guide = std::fs::read_to_string(format!("{ROOT}/docs/getting-started.md")).unwrap();
-    let part = guide.split("**Having somebody look first.**").nth(1).unwrap();
+    let part = guide.split("### Having somebody look first\n").nth(1).unwrap();
     let shown = ok(w, &["request", "show"]).replace("by you just now", "by you 5 min ago");
     assert_eq!(part.split("```").nth(1).unwrap().trim_start(), shown);
 }
@@ -92,8 +92,8 @@ fn code_after(heading: &str, n: usize) -> String {
 fn its_types_say_what_rows_become() {
     let tmp = tempfile::tempdir().unwrap();
     let app = &agents::project(tmp.path());
-    for heading in ["Changing the row type", "Renaming a field", "A new field with a default", "New values"] {
-        std::fs::write(app.join("row.shd"), code_after(&format!("**{heading}.**"), 1)).unwrap();
+    for heading in ["### Changing the row type\n", "**Renaming a field.**", "**A new field with a default.**", "**New values.**"] {
+        std::fs::write(app.join("row.shd"), code_after(heading, 1)).unwrap();
         assert!(!agents::shadow(app, &["edit", "row.shd"]).contains("warning"), "{heading}");
     }
 }

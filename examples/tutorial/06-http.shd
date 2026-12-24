@@ -1,5 +1,5 @@
 // Real HTTP answers: status codes, headers, JSON and the whole request.
-// Builds on notes.* from 05-effects.shd.
+// The notes of 05-effects.shd with answers a client can use. Stands on its own.
 
 type Note = { id: Text, body: Text }
 
