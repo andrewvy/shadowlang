@@ -952,9 +952,7 @@ shadow guide
 shadow hash
 shadow hub
 shadow hub --admin-token-file
-shadow hub --app
 shadow hub --bring
-shadow hub --bucket
 shadow hub --client-ip-header
 shadow hub --config
 shadow hub --data
@@ -963,7 +961,6 @@ shadow hub --days
 shadow hub --db
 shadow hub --dir
 shadow hub --env
-shadow hub --env-bucket
 shadow hub --env-key-file
 shadow hub --env-objects
 shadow hub --force
@@ -984,14 +981,12 @@ shadow hub --note
 shadow hub --objects
 shadow hub --operator-token-file
 shadow hub --org
-shadow hub --out
 shadow hub --packs
 shadow hub --port
 shadow hub --print-setup-link
 shadow hub --project
 shadow hub --projects
 shadow hub --public-url
-shadow hub --region
 shadow hub --role
 shadow hub --scopes
 shadow hub --ssh-key
@@ -1001,7 +996,6 @@ shadow hub --trust-root
 shadow hub --yes
 shadow hub bucket
 shadow hub check
-shadow hub fly
 shadow hub invite
 shadow hub join
 shadow hub login

@@ -112,9 +112,7 @@ still find those.
 
 `bin/shadow` uses the released binary whenever `rust/` has no uncommitted or untracked
 changes and a release has it, and builds from source otherwise. `SHADOW_BUILD=1` makes it always
-build; `SHADOW_NO_BUILD=1` makes it fail instead of building. A released binary can't run
-`shadow hub fly`, which copies the Rust source the binary was built from: build from
-source for that.
+build; `SHADOW_NO_BUILD=1` makes it fail instead of building.
 
 ## CI's tests
 

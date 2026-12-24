@@ -186,11 +186,6 @@ const COMMANDS: &[(&str, &[&str])] = &[
             "client-ip-header",
             "env-key-file",
             "ssh-key",
-            "app",
-            "region",
-            "bucket",
-            "env-bucket",
-            "out",
             "dir",
             "port",
             "host",
@@ -219,7 +214,7 @@ const COMMANDS: &[(&str, &[&str])] = &[
 ];
 
 /// Flags that are read only to say what took their place.
-const GONE: &[(&str, &[&str])] = &[("serve", &["hub-store", "hub-store-objects", "hub-store-packs"]), ("hub", &["shadowlang", "rust", "systemd"])];
+const GONE: &[(&str, &[&str])] = &[("serve", &["hub-store", "hub-store-objects", "hub-store-packs"]), ("hub", &["systemd"])];
 
 /// What people call one of ours, from other tools or from another command.
 const OTHER_NAMES: &[(&str, &str)] =
