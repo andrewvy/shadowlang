@@ -587,20 +587,20 @@ pub fn resolve_type(st: &SType, ctx: &dyn NameCtx, self_ty: SelfTy, params: &[St
         return Err(e);
     }
     let h = own().or_else(|| builtin_key(name, builtin).map(str::to_string));
+    if h.as_ref().map_or_else(|| effect_info(name).is_some(), |h| effect_def_of(ctx, h).is_some()) {
+        return Err(err(
+            "resolve",
+            format!("`{name}` is an effect, not a type"),
+            Some(pos),
+            detail(&[("name", json!(name))]),
+            DiagParts::default()
+                .id("S0330")
+                .span(st_span(st))
+                .label("an effect goes in `/ {..}`")
+                .note("a function that may perform it says so after its return type, as in `fn parse(t: Text): Int / {Fail<Text>}`"),
+        ));
+    }
     if let Some(h) = &h {
-        if effect_def_of(ctx, h).is_some() {
-            return Err(err(
-                "resolve",
-                format!("`{name}` is an effect, not a type"),
-                Some(pos),
-                detail(&[("name", json!(name))]),
-                DiagParts::default()
-                    .id("S0330")
-                    .span(st_span(st))
-                    .label("an effect goes in `/ {..}`")
-                    .note("a function that may perform it says so after its return type, as in `fn parse(t: Text): Int / {Fail<Text>}`"),
-            ));
-        }
         // `Table<k, r, {e}>`: the effects of the functions that work on it, `{Db}` if not written.
         if h == "Table" && args.len() == 3 {
             let mut all = resolve_args(&[false, false, true])?;
@@ -619,6 +619,9 @@ pub fn resolve_type(st: &SType, ctx: &dyn NameCtx, self_ty: SelfTy, params: &[St
     }
     // Of `Nope<Text>`, only `Nope` is unknown.
     let span = if args.is_empty() { st_span(st) } else { Span::new(pos, Pos::new(pos.line, pos.col + jlen(name))) };
+    if ctx.table(name).is_some() {
+        return Err(unknown::table_as_a_type(name, span));
+    }
     Err(unknown_type(ctx, name, args.len(), span).unwrap_or_else(|| {
         err(
             "resolve",

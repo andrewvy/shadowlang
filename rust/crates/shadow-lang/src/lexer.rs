@@ -598,6 +598,11 @@ impl Lexer {
             if self.at(self.i + 1) == Some(b'"' as u16) && self.at(self.i + 2) == Some(b'"' as u16) {
                 return self.raw_text(pos);
             }
+            if self.toks.last().is_some_and(|t| t.t == T::Ident && t.end == pos)
+                && let Some(e) = crate::foreign::raw_text(pos, self.toks.last(), &self.slice(self.i, self.src.len()))
+            {
+                return Err(e);
+            }
             return self.text(pos);
         }
         if ch(c, b'\'') {
@@ -690,6 +695,34 @@ impl Lexer {
         let help = edits.map_or_else(|| Help::msg(&say), |edits| Help::fix(&say, edits, Applicability::Maybe));
         let parts = DiagParts::default().id("S0110").span(span).label("would stay as it is written").help(vec![help]);
         perr(format!("`{}` puts no value into an attribute's quoted text", &raw[at..end]), span.start, parts)
+    }
+
+    /// The error for `maxlength=3`, at its value.
+    fn value_without_quotes(&self) -> Box<ShadowError> {
+        const SAYS: &str = "an attribute value is quoted text or a `{value}`";
+        const LABEL: &str = "expected `\"` or `{`";
+        let pos = self.here();
+        let word: String = char::decode_utf16(self.src[self.i..].iter().copied())
+            .map_while(Result::ok)
+            .take_while(|c| !c.is_whitespace() && !"\"'`<>={}".contains(*c))
+            .collect();
+        let rest = self.i + word.encode_utf16().count();
+        let word = if self.is(rest, b'>') { word.strip_suffix('/').unwrap_or(&word) } else { &word };
+        if word.is_empty() {
+            return self.mfail(pos, SAYS, LABEL, vec![Help::msg("write `name=\"text\"` or `name={value}`")]);
+        }
+        let name = self.toks.last().map_or("", |t| &t.v);
+        let span = Span::new(pos, pos.after(word));
+        let (text, value) = (format!("\"{word}\""), format!("{{{word}}}"));
+        // A name that the code has too is most likely that value.
+        let is_named = self.toks.iter().rev().skip(1).any(|t| t.t == T::Ident && t.v == word);
+        let (say, text) = if name.starts_with("on:") {
+            (format!("write `{name}={value}`"), value)
+        } else {
+            (format!("write `{name}={text}`, or `{name}={value}` for a value"), if is_named { value } else { text })
+        };
+        let help = Help::fix(say, vec![Edit { span, text }], Applicability::Maybe);
+        perr(SAYS, pos, DiagParts::default().id("S0110").span(span).label(LABEL).help(vec![help]))
     }
 
     fn name(&mut self, ok: impl Fn(u16) -> bool) -> String {
@@ -856,12 +889,7 @@ impl Lexer {
                 } else if q == Some(b'{' as u16) {
                     self.hole()?;
                 } else {
-                    return Err(self.mfail(
-                        self.here(),
-                        "an attribute value is quoted text or a `{value}`",
-                        "expected `\"` or `{`",
-                        vec![Help::msg("write `name=\"text\"` or `name={value}`")],
-                    ));
+                    return Err(self.value_without_quotes());
                 }
                 continue;
             }

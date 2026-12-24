@@ -799,6 +799,9 @@ impl<'e> Checker<'e> {
             });
             return Some(maybe(format!("for a `{of}` it is `{neg}`"), edits));
         }
+        if let Some(help) = whole.and_then(|whole| self.as_a_choice(whole, above, node, found)) {
+            return Some(help);
+        }
         if x.op.is_some()
             && let Some(help) = whole.and_then(|whole| self.beside_an_operator(whole, &above[..above.len() - 1], x))
         {
@@ -832,9 +835,15 @@ impl<'e> Checker<'e> {
                     1 => "fn(x) => ",
                     _ => return None,
                 };
+                // The braces around the body of a function, and of an `if`, are not a value's own.
+                let own = |block: &Expr| match whole.map(|w| &w.k) {
+                    Some(ExprKind::Lam { .. }) => above.len() > 1,
+                    Some(ExprKind::If { t, e, .. }) => ![t, e].into_iter().any(|b| std::ptr::eq(&**b, block)),
+                    _ => true,
+                };
                 let edits = || match place.block {
-                    Some(block) => Some(vec![insert(stands(block)?.start, before)]),
-                    None => self.around(x, before, "", true),
+                    Some(block) if own(block) => Some(vec![insert(stands(block)?.start, before)]),
+                    _ => self.around(x, before, "", true),
                 };
                 self.goes_with(ret, found).then(|| maybe(format!("a function is wanted here: `{before}..`"), edits()))
             }
@@ -846,6 +855,42 @@ impl<'e> Checker<'e> {
                 _ => None,
             },
         }
+    }
+
+    /// `{ready && "x"}` and `name || "x"`, which give one of their sides where any value can be taken
+    /// for a condition.
+    fn as_a_choice(&self, whole: &Expr, above: &[&Expr], node: &Expr, found: &Type) -> Option<Help> {
+        let (op, [left, right]) = operator(whole)?;
+        let around = |before: &str, between: &str, after: &str| {
+            let (first, last) = (stands(left)?, stands(right)?);
+            let gap = Edit { span: Span::new(first.end?, last.start), text: between.into() };
+            Some(vec![insert(first.start, before), gap, insert(last.end?, after)])
+        };
+        match (op, self.known(found)) {
+            ("||", Type::Option { a }) if std::ptr::eq(left, node) && self.env.is_named("Option.withDefault") => {
+                let fits = self.types.get(&key(right)).is_some_and(|t| self.goes_with(a, t));
+                fits.then(|| maybe("say what to take if there is none", around("Option.withDefault(", ", ", ")")))
+            }
+            ("&&", Type::Text) if std::ptr::eq(right, node) => {
+                let in_markup = above.iter().rev().nth(1).is_some_and(|e| {
+                    matches!(&e.k, ExprKind::Call { f, .. } if matches!(&f.k, ExprKind::Builtin { name, .. } if matches!(name.as_str(), "Html.of" | "Html.attr")))
+                });
+                let is_shown = in_markup || matches!(right.k, ExprKind::Lit { .. });
+                is_shown.then(|| maybe("`&&` gives a `Bool`: choose with `if`", around("if ", " { ", " } else { \"\" }")))
+            }
+            _ => None,
+        }
+    }
+
+    /// For the value of an attribute, which is a list of texts: `class={["a", "b"]}`.
+    pub(super) fn as_one_text(&self) -> Help {
+        let edits = || {
+            let way = self.way_to(self.at.as_deref()?);
+            let value = way.iter().rev().find_map(|e| if let ExprKind::Call { args, .. } = &e.k { args.get(1) } else { None })?;
+            let at = stands(value)?;
+            Some(vec![insert(at.start, "Text.join("), insert(at.end?, ", \" \")")])
+        };
+        maybe("join the texts, with a space between them", edits())
     }
 
     fn holds_functions(&self, list: &Type) -> bool {
@@ -895,6 +940,7 @@ impl<'e> Checker<'e> {
             return Some(maybe("convert the number with `Dec.fromInt`", edits));
         }
         match (op, l, r) {
+            ("%", Type::Text, _) => return Some(Help::msg("a value goes into a text as it is, as in `\"Hi ${name}\"`")),
             ("+", Type::List { .. }, Type::List { .. }) => {
                 let at = whole.span.as_deref()?.op?;
                 return Some(maybe("join lists with `++`", Some(vec![Edit { span: at, text: "++".into() }])));

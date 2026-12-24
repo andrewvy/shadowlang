@@ -67,6 +67,7 @@ const NAMES: &[Guess] = &[
     ("Int / {Log}", "logger.warning(t); 1", "it is called `Log.warn` here", "Log.warn(t); 1"),
     ("Int / {Clock}", "Date.now()", "it is called `Clock.now` here", "Clock.now()"),
     ("Unit / {Db}", "Table.set(users, t, u)", "it is called `Table.put` here", "Table.put(users, t, u)"),
+    ("List<User> / {Db}", "Table.entries(users)", "it is called `Table.rows` here", "Table.rows(users)"),
     ("Route", "Router.get(\"/\", page)", "it is called `Route.get` here", "Route.get(\"/\", page)"),
     ("Router", "Router.new([route])", "it is called `Router.routes` here", "Router.routes([route])"),
     // Types as functions.
@@ -113,6 +114,8 @@ const WORDS: &[Guess] = &[
     ("Text", "uuid()", "a random id is `Bytes.hex(Random.bytes(16))`", ""),
     ("Int", "Text.frobnicate(t)", "`Text` has bytes, chars, codePoints, contains", ""),
     ("Int", "frobnicate(t)", "define it in the same patch", ""),
+    ("Int", "frobnicate", "bind it with `let frobnicate = ..;`, or take it as a parameter", ""),
+    ("Router", "Router.add(router, route)", "`Router.routes([Route.get(\"/\", home)])` takes all the routes, in a list", ""),
     // A record has its fields in no order.
     ("Pet", "Pet(t, n)", "`Pet` is a type; a value of it is written `Pet { age: .., name: .. }`", ""),
     ("State", "State(1)", "`State` is a type, whose values are `Open`, `Closed`", ""),
@@ -208,6 +211,12 @@ const VALUES: &[Guess] = &[
     ("Bool", "!xs", "ask if the list is empty", "List.isEmpty(xs)"),
     ("Bool", "!o", "ask if there is no value", "Option.isNone(o)"),
     ("Bool", "1 < n < 3", "compare twice, with `&&` between them", ""),
+    ("Int", "o || 0", "say what to take if there is none", "Option.withDefault(o, 0)"),
+    ("Text", "b && \"yes\"", "choose with `if`", "if b { \"yes\" } else { \"\" }"),
+    ("Html", "<p>{b && t}</p>", "choose with `if`", "<p>{if b { t } else { \"\" }}</p>"),
+    ("Html", "<p class={b && \"on\"}>Hi</p>", "choose with `if`", "<p class={if b { \"on\" } else { \"\" }}>Hi</p>"),
+    ("Html", "<p class={[\"a\", t]}>Hi</p>", "join the texts, with a space between them", "<p class={Text.join([\"a\", t], \" \")}>Hi</p>"),
+    ("Text", "\"hi %s\" % t", "a value goes into a text as it is, as in `\"Hi ${name}\"`", ""),
     // Numbers.
     ("Dec", "d * 2", "for a `Dec` it is `Dec.mul`", "Dec.mul(d, Dec.fromInt(2))"),
     ("Dec", "(d + d) * d", "for a `Dec` it is `Dec.add`", "Dec.mul((Dec.add(d, d)), d)"),
@@ -253,6 +262,7 @@ const VALUES: &[Guess] = &[
     ("List<Int>", "List.map(xs, twice(1))", "give the function itself, without calling it", ""),
     ("List<Int>", "List.map(xs, twice())", "give the function itself, without calling it", "List.map(xs, twice)"),
     ("List<Int>", "Task.all([one()])", "a list of functions is wanted here", "Task.all([fn() => one()])"),
+    ("fn() -> Int", "let y = n + 1; y", "a function is wanted here", "let y = n + 1; fn() => y"),
     // The part of a value that is of another type.
     ("Option<Int>", "Some(\"5\")", "write the number, without quotes: `5`", "Some(5)"),
     ("Option<Int>", "if b { Some(n) } else { Some(\"5\") }", "write the number, without quotes: `5`", "if b { Some(n) } else { Some(5) }"),

@@ -139,7 +139,12 @@ impl Resolver<'_> {
         }
         help.extend(from_library(&name, values.all.iter()));
         if help.is_empty() && notes.is_empty() {
-            help.push(Help::msg("define it in the same patch, or find it by type with `shadow find \": Text -> Int\"`"));
+            let is_value = called.is_none() && !name.contains('.') && !starts_upper(&name);
+            help.push(Help::msg(if is_value {
+                format!("bind it with `let {name} = ..;`, or take it as a parameter, as in `fn f({name}: Text)`; a function is defined in the same patch")
+            } else {
+                "define it in the same patch, or find it by type with `shadow find \": Text -> Int\"`".into()
+            }));
         }
         err(
             "resolve",
@@ -170,7 +175,9 @@ impl Resolver<'_> {
             };
             return (vec![help], given.into_iter().cloned().collect());
         }
-        let all: Vec<String> = values.all.iter().chain(scope).cloned().chain(self.constructors()).collect();
+        // `Request.id` is nothing that a value called `id` would be.
+        let others = values.all.iter().filter(|n| called || !given.contains(n));
+        let all: Vec<String> = others.chain(scope).cloned().chain(self.constructors()).collect();
         let close = suggest(name, &all);
         if let Some(n) = close.first() {
             return (vec![similar(n, scope, span)], close);
@@ -331,6 +338,20 @@ pub(super) fn not_a_type(ctx: &dyn NameCtx, name: &str, t: &TypeDef, alone: bool
         detail(&[("name", json!(name))]),
         DiagParts::default().id("S0202").span(span).label("expected a type").help(vec![help]),
     ))
+}
+
+pub(super) fn table_as_a_type(name: &str, span: Span) -> Box<ShadowError> {
+    err(
+        "resolve",
+        format!("`{name}` is a table, not a type"),
+        Some(span.start),
+        detail(&[("name", json!(name))]),
+        DiagParts::default()
+            .id("S0202")
+            .span(span)
+            .label("expected a type")
+            .help(vec![Help::msg("the type of a table is what its declaration says, such as `Table<Text, User>`; a row of that one is a `User`")]),
+    )
 }
 
 /// The error for a type that nothing here has. `args` is how many types it was given, and `span`

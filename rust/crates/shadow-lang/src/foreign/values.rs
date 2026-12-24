@@ -1,6 +1,6 @@
 //! Values written the way other languages write them.
 
-use super::{COPY, Found, Place, What, closes, cut, ends_value, insert, is_text, maybe, misspells, names, replace, says, slip, surely, upper};
+use super::{COPY, Found, Place, What, closes, cut, ends_value, insert, is_text, maybe, misspells, names, opens, replace, says, slip, surely, texts, upper};
 use crate::lexer::{T, Tok};
 use crate::surface::{SExpr, SExprKind};
 use shadow_core::error::{Help, Pos, Span};
@@ -27,6 +27,7 @@ impl Place<'_> {
             .or_else(|| self.record())
             .or_else(|| self.fields())
             .or_else(|| self.call())
+            .or_else(|| self.using_behind())
             .or_else(|| self.beside_text())
             .or_else(|| self.read_with_brackets())
             .or_else(|| self.number())
@@ -588,7 +589,21 @@ impl Place<'_> {
         says("a list has no `..`", dots, "not part of a list", vec![maybe("join lists with `++`, as in `xs ++ [1]`", edits)])
     }
 
-    /// `f"n {x}"` and `"a" "b"`.
+    /// `List.sort(xs) using byName`
+    fn using_behind(&self) -> Found {
+        if self.name(0) != "using" || !self.is(-1, ")") || self.tok(1)?.t != T::Ident {
+            return None;
+        }
+        let mut last = self.at + 1;
+        while self.t(last + 1).is_sym(".") && self.t(last + 2).t == T::Ident {
+            last += 2;
+        }
+        let (close, using) = (self.tok(-1)?, self.written(self.at, last + 1));
+        let edits = vec![insert(close.pos, &if self.is(-2, "(") { using } else { format!(", {using}") }), cut(close.end, self.t(last).end)];
+        says("`using` goes inside the call", self.span(self.at, last + 1), "belongs before the `)`", vec![surely("move it there", edits)])
+    }
+
+    /// `f"n {x}"`, `s"n $x"` and `"a" "b"`.
     fn beside_text(&self) -> Found {
         self.after(What::Value)?;
         let (before, t) = (self.tok(-1)?, self.tok(0)?);
@@ -596,7 +611,21 @@ impl Place<'_> {
             return None;
         }
         if before.t == T::Ident && self.joined(0) && before.v.len() <= 2 {
-            let help = Help::msg("a text takes values as it is: `\"n ${x}\"`");
+            const HOW: &str = "a text takes values as it is: `\"n ${x}\"`";
+            // Where the text has no escapes, its characters are where they stand in the code.
+            let plain = t.t == T::Text && t.pos.line == t.end.line && t.pos.col + 2 + t.v.encode_utf16().count() as u32 == t.end.col;
+            let inside = match before.v.as_str() {
+                _ if t.t == T::TextStart && before.v != "f" => Some(vec![]),
+                "s" if plain => texts::marked(&t.v),
+                _ if plain => texts::in_braces(&t.v),
+                _ => None,
+            };
+            let at = |i: usize| Pos::new(t.pos.line, t.pos.col + 1 + i as u32);
+            let edits = inside.map(|inside| {
+                let values = inside.into_iter().map(|(from, to, text)| replace(Span::new(at(from), at(to)), &text));
+                std::iter::once(cut(before.pos, before.end)).chain(values).collect()
+            });
+            let help = edits.map_or_else(|| Help::msg(HOW), |edits| maybe(HOW, edits));
             return says("a text has no letter before it", before.span(), "leave this out", vec![help]);
         }
         // In a call or a list a `,` may be missing.
@@ -622,7 +651,19 @@ impl Place<'_> {
                 return says("there are no operators on bits", both, "not an operator here", vec![help]);
             }
             if t.is_sym("<") && before.is_sym("&&") {
-                let help = Help::msg("write `{if ok { <p>Hi</p> } else { <></> }}`");
+                const HOW: &str = "write `{if ok { <p>Hi</p> } else { <></> }}`";
+                let whole = self.around(self.at).filter(|(open, close)| {
+                    let left = &self.toks[open + 1..self.at - 1];
+                    self.t(*open).is_sym("{")
+                        && *close > self.at
+                        && !left.is_empty()
+                        && !left.iter().any(|t| t.is_sym(";") || t.is_sym("=>") || t.is_ident("if"))
+                });
+                let edits = whole.map(|(open, close)| {
+                    let gap = Span::new(self.t(self.at - 2).end, t.pos);
+                    vec![insert(self.t(open + 1).pos, "if "), replace(gap, " { "), insert(self.t(close - 1).end, " } else { <></> }")]
+                });
+                let help = edits.map_or_else(|| Help::msg(HOW), |edits| maybe(HOW, edits));
                 return says("`&&` takes two `Bool`s, and markup is none", before.span(), "not before markup", vec![help]);
             }
         }
@@ -639,6 +680,9 @@ impl Place<'_> {
             );
         }
         self.after(What::Value)?;
+        if t.is_sym("!") && self.joined(0) && self.joined(1) && before.t == T::Ident && !upper(before) && self.tok(1).is_some_and(opens) {
+            return self.with_a_mark(before);
+        }
         if t.is_sym("!") {
             let help = vec![
                 Help::msg("`Option.withDefault(x, 0)` says what to take if there is none"),
@@ -651,6 +695,20 @@ impl Place<'_> {
             return says("`|` is not an operator", t.span(), "not an operator here", help);
         }
         None
+    }
+
+    /// `println!(..)`, `format!(..)` and `vec![..]`.
+    fn with_a_mark(&self, name: &Tok) -> Found {
+        let whole = Span::new(name.pos, self.tok(0)?.end);
+        let help = match names::called_with_a_mark(&name.v) {
+            _ if name.v == "vec" && self.is(1, "[") && !self.t(self.end_of(self.at + 2, |t| t.is_sym(";"))).is_sym(";") => {
+                surely("a list is written `[a, b]`", vec![replace(whole, "")])
+            }
+            Some(names::Here::Named(n)) => maybe(format!("it is called `{n}` here"), vec![replace(whole, n)]),
+            Some(names::Here::Written(how)) => Help::msg(how),
+            None => maybe("a function is called without it", vec![replace(self.tok(0)?.span(), "")]),
+        };
+        says("there are no macros", whole, "nothing is called with a `!`", vec![help])
     }
 
     /// `x mod 2`, `x is y`, `x in xs` and `x as T`.

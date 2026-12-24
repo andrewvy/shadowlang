@@ -149,6 +149,9 @@ pub(crate) fn character(pos: Pos, before: Option<&Tok>, rest: &str) -> Found {
         };
         says("text literals use double quotes", here(1), label, vec![help])
     };
+    if let Some(e) = raw_text(pos, before, rest) {
+        return Some(e);
+    }
     match c {
         '/' if rest.starts_with("/*") => {
             // `{/* like this */}`
@@ -158,6 +161,21 @@ pub(crate) fn character(pos: Pos, before: Option<&Tok>, rest: &str) -> Found {
         }
         '`' => text('`', "`` ` `` does not start a text literal"),
         '\u{201c}' | '\u{201d}' => text('\u{201d}', "not the quote of a text literal"),
+        // `$"n {x}"` and `$x`
+        '$' if rest[1..].starts_with('"') => {
+            const HOW: &str = "a text takes values as it is: `\"n ${x}\"`";
+            let text = rest[2..].split(['"', '\n']).next().unwrap_or_default();
+            let whole = rest[2 + text.len()..].starts_with('"') && !text.contains('\\');
+            let at = |i: usize| Pos::new(pos.line, pos.col + 2 + i as u32);
+            let edits = texts::in_braces(text).filter(|_| whole).map(|inside| {
+                let values = inside.into_iter().map(|(from, to, text)| replace(Span::new(at(from), at(to)), &text));
+                std::iter::once(replace(here(1), "")).chain(values).collect()
+            });
+            says("a text has nothing before it", here(1), "leave this out", vec![edits.map_or_else(|| Help::msg(HOW), |edits| maybe(HOW, edits))])
+        }
+        '$' if rest[1..].starts_with(|c: char| c.is_ascii_alphabetic()) => {
+            says("a name has no `$` before it", here(1), "leave this out", vec![surely("remove `$`", vec![replace(here(1), "")])])
+        }
         '#' => says("a comment starts with `//`", here(1), "not a comment", vec![surely("write `//`", vec![replace(here(1), "//")])]),
         '&' if before.is_some_and(ends_value) => {
             says("`&` is not an operator", here(1), "not an operator here", vec![maybe("`&&` is true if both sides are", vec![replace(here(1), "&&")])])
@@ -175,6 +193,26 @@ pub(crate) fn character(pos: Pos, before: Option<&Tok>, rest: &str) -> Found {
         }
         _ => None,
     }
+}
+
+/// `r"\d+"` and `r#"say "hi""#`: a text in which a backslash is one. `rest` starts with its first
+/// `"` or `#`.
+pub(crate) fn raw_text(pos: Pos, before: Option<&Tok>, rest: &str) -> Found {
+    let r = before.filter(|t| t.t == T::Ident && matches!(t.v.as_str(), "r" | "R") && t.end == pos)?;
+    let marks = rest.bytes().take_while(|b| *b == b'#').count();
+    let end = format!("\"{}", "#".repeat(marks));
+    let from = marks + 1;
+    let inside = rest[marks..].strip_prefix('"').and_then(|inside| Some(&inside[..inside.find(&end)?]))?;
+    // `r"n"` is only a letter before a text.
+    if marks == 0 && !inside.contains('\\') {
+        return None;
+    }
+    let (first, last) = (pos.after(&rest[..from]), pos.after(&rest[..from + inside.len()]));
+    let plain = !inside.contains("\"\"\"") && !(marks == 0 && inside.ends_with('\\'));
+    let edits = vec![replace(Span::new(r.pos, first), "\"\"\""), replace(Span::new(last, last.after(&end)), "\"\"\"")];
+    const HOW: &str = "in `\"\"\"..\"\"\"` a backslash is a backslash, and a quote a quote";
+    let help = if plain { maybe(HOW, edits) } else { Help::msg(HOW) };
+    says("a text has no letter before it", Span::new(r.pos, first), "leave this out", vec![help])
 }
 
 // ---------- `//` ----------
