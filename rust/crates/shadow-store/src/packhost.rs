@@ -144,7 +144,19 @@ impl PackHost {
         self.store.inner.get(INDEX_KEY).await
     }
 
-    /// A pack's bytes (`GET /v1/packs/<name>`). None for a name that is not one.
+    /// What an index says to a client that reads this version of it (`?v=`). One from before the
+    /// lists asks for none: it gets every pack with its keys.
+    pub async fn index_for(&self, version: u32, index: String) -> Result<String> {
+        if version >= crate::index::VERSION {
+            return Ok(index);
+        }
+        match self.store.in_full(&index).await? {
+            None => Ok(index),
+            Some(full) => serde_json::to_string(&full).map_err(|e| StoreError::Store(e.to_string())),
+        }
+    }
+
+    /// The bytes of a pack or a list (`GET /v1/packs/<name>`). None for a name that is not one.
     pub async fn pack(&self, name: &str) -> Result<Option<Vec<u8>>> {
         if !is_content_name(name) {
             return Ok(None);
@@ -277,7 +289,7 @@ impl PackHost {
             // A namespace the store already has is counted as the store keeps it: the pack's
             // copy of it is not what gets stored.
             let sent = match raw.get(cur.as_str()) {
-                Some(body) if !self.store.lists(&format!("ns/{cur}")).await.map_err(store_failed)? => Some(body),
+                Some(body) if !self.store.has(&format!("ns/{cur}")).await.map_err(store_failed)? => Some(body),
                 _ => None,
             };
             match sent {

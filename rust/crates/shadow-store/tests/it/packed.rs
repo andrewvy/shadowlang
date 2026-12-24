@@ -176,6 +176,38 @@ async fn repack_merges_then_deletes_after_the_grace_period() {
     assert_eq!(fresh.get("defs/old").await.unwrap().unwrap().body, "old");
 }
 
+/// Two processes that wrote the same definition at the same time each have it in their pack.
+#[tokio::test]
+async fn an_object_that_two_packs_hold_is_repacked_once() {
+    let mem = Arc::new(MemoryStore::new());
+    upgrade(mem.clone()).await.unwrap();
+    let (a, b) = (PackedStore::new(mem.clone()), PackedStore::new(mem.clone()));
+    let (ra, rb) = (a.format().await.unwrap(), b.format().await.unwrap());
+    assert_eq!((ra, rb), (2, 2), "both know the index");
+    for (s, own) in [(&a, "a"), (&b, "b")] {
+        s.put_many(&[objects("both", 2), objects(own, 1)].concat()).await.unwrap();
+    }
+    assert_eq!(index(mem.as_ref()).await.packs.len(), 2);
+    let r = b.repack(0).await.unwrap();
+    assert_eq!((r.packs_before, r.objects), (2, 4));
+    assert_eq!(PackedStore::new(mem.clone()).list("defs/").await.unwrap().len(), 4);
+}
+
+/// A process that runs for longer than the grace period knows packs that are deleted by now.
+#[tokio::test]
+async fn a_write_after_a_repack_folds_the_packs_there_are() {
+    let mem = Arc::new(MemoryStore::new());
+    upgrade(mem.clone()).await.unwrap();
+    let (long, other) = (PackedStore::new(mem.clone()), PackedStore::new(mem.clone()));
+    for i in 0..MERGE_AT {
+        other.put_many(&objects(&format!("j{i}"), 2)).await.unwrap();
+    }
+    long.format().await.unwrap();
+    other.repack(0).await.unwrap();
+    long.put_many(&objects("k", 2)).await.unwrap();
+    assert_eq!(PackedStore::new(mem.clone()).list("defs/").await.unwrap().len(), 2 * MERGE_AT + 2);
+}
+
 #[tokio::test]
 async fn a_pack_that_does_not_match_its_name_is_refused() {
     let mem = Arc::new(MemoryStore::new());

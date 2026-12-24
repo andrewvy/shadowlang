@@ -8,6 +8,7 @@ mod cache;
 mod fakehub;
 mod hubpacks;
 mod line;
+mod lists;
 mod packed;
 mod packhost;
 #[path = "../../../shadow-codestore/tests/common/s3.rs"]

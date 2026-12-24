@@ -177,6 +177,42 @@ async fn a_hub_with_packs_takes_code_as_packs_and_serves_it_back() {
     s.close().await;
 }
 
+/// An index with lists goes as it is to a client that reads those, and in full to one that asks as
+/// builds from before the lists do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_index_with_lists_comes_as_a_client_reads_it() {
+    let bucket = Arc::new(MemoryStore::new());
+    let dir = tmp();
+    upgrade(bucket.clone()).await.unwrap();
+    let items = patches("a", 700);
+    PackedStore::new(bucket.clone()).with_lists(true).put_many(&items).await.unwrap();
+    let s = start(bucket.clone(), dir.clone(), true, None).await;
+    let t = add_token(&dir, "agent:a", &["write".into()], None).unwrap();
+
+    let ask = async |path: &str, seen: &str| call("GET", format!("{}/v1/packs/{path}", s.url), Some(&t), None, &[("if-none-match", seen)]).await;
+    let (new, old) = (ask("index?v=2", "").await, ask("index", "").await);
+    assert_eq!(new.bytes, bucket.get(INDEX_KEY).await.unwrap().unwrap().body.into_bytes());
+    assert_eq!((new.json()["v"].clone(), new.json()["packs"].clone()), (json!(2), json!({})));
+    let list = new.json()["lists"][0].as_str().unwrap().to_string();
+    assert_eq!(ask(&list, "").await.bytes, bucket.get_bytes(&format!("packs/{list}")).await.unwrap().unwrap());
+    let in_full = old.json();
+    assert_eq!((in_full["v"].clone(), in_full.get("lists")), (json!(1), None));
+    let keys: Vec<&Value> = in_full["packs"].as_object().unwrap().values().flat_map(|p| p["keys"].as_array().unwrap()).collect();
+    assert!(keys.len() == 700 && items.iter().all(|(k, _)| keys.contains(&&json!(k))), "{} keys", keys.len());
+    // Both have the tag that says whether it changed.
+    let tag = old.headers["etag"].to_str().unwrap();
+    assert_eq!(new.headers["etag"].to_str().unwrap(), tag);
+    assert_eq!((ask("index?v=2", tag).await.status, ask("index", tag).await.status), (304, 304));
+
+    // Code goes on as it does with an index that has none.
+    let mut envs = envs_at(&s, &t);
+    envs.cb.init().await.unwrap();
+    edit_and_promote(&mut envs, APP).await;
+    assert!(hello_of(client(&s, &t)).await.contains("one"));
+    assert!(ask("index?v=2", "").await.json()["packs"].to_string().contains("defs/"));
+    s.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn code_already_in_the_bucket_is_packed_when_the_hub_starts_with_packs() {
     let bucket = Arc::new(MemoryStore::new());
@@ -422,7 +458,8 @@ async fn more_edits_than_a_chain_of_changes_may_have() {
     let host = PackedStore::new(bucket.clone());
     let mut changes = 0;
     for p in bucket.list("packs/").await.unwrap().iter().filter(|k| *k != INDEX_KEY) {
-        let pack = shadow_store::pack::Pack::parse(bucket.get_bytes(p).await.unwrap().unwrap()).unwrap();
+        // The lists of the index are there too.
+        let Ok(pack) = shadow_store::pack::Pack::parse(bucket.get_bytes(p).await.unwrap().unwrap()) else { continue };
         for (k, b) in pack.all(Some(&builtin_dictionary())).unwrap() {
             changes += usize::from(k.starts_with("ns/") && b.starts_with(br#"{"v":2"#));
         }

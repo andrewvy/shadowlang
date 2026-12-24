@@ -414,3 +414,48 @@ async fn a_failed_call_says_what_went_wrong() {
         assert!(e.ends_with(&format!(": HTTP 500 {}", "é".repeat(200))) && e.len() < 600, "{e}");
     }
 }
+
+/// A Hub whose store's index has lists: its clients read those, and clients from before them get
+/// the index that they know.
+#[tokio::test]
+async fn an_index_with_lists_is_read_by_new_clients_and_in_full_by_older_ones() {
+    let hub = fake_hub(FakeHubOptions { packs: true, ..Default::default() }).await;
+    client(&hub.url).put_many(&patches("a", 5)).await.unwrap();
+    // A newer build of the Hub gave it lists.
+    let items = patches("b", 700);
+    let store = PackedStore::new(hub.bucket.clone()).with_lists(true);
+    store.put_many(&items).await.unwrap();
+    let stored = hub.bucket.get(INDEX_KEY).await.unwrap().unwrap();
+    assert!(stored.body.contains(r#""lists":["#) && stored.body.matches("patches/").count() == 5, "{}", stored.body);
+
+    // The Hub goes on with them, and so does a client.
+    let more = patches("c", 5);
+    let c = client(&hub.url);
+    assert_eq!(c.put_many(&more).await.unwrap(), vec![true; 5]);
+    hub.reset();
+    let fresh = client(&hub.url);
+    for (k, body) in &more {
+        assert_eq!(fresh.get_body(k).await.unwrap().as_ref(), Some(body));
+    }
+    assert_eq!((hub.count("GET /v1/packs/index"), hub.count("GET /v1/packs")), (1, 1), "the newest pack is in the index itself");
+    for (k, body) in &items {
+        assert_eq!(fresh.get_body(k).await.unwrap().as_ref(), Some(body));
+    }
+    assert_eq!((hub.count("GET /v1/packs/index"), hub.count("GET /v1/packs")), (1, 3), "and a list and its pack");
+    assert_eq!(fresh.list("patches/").await.unwrap().len(), 710);
+    assert_eq!(fresh.put_many(&items[..3]).await.unwrap(), vec![false; 3], "already there");
+
+    let ask = async |query: &str| {
+        let r = reqwest::Client::new().get(format!("{}/v1/packs/index{query}", hub.url)).bearer_auth("writer").send().await.unwrap();
+        let tag = r.headers()["etag"].to_str().unwrap().to_string();
+        (tag, r.text().await.unwrap())
+    };
+    let (tag, new) = ask("?v=2").await;
+    assert_eq!(new, hub.bucket.get(INDEX_KEY).await.unwrap().unwrap().body);
+    let (same_tag, old) = ask("").await;
+    assert_eq!(tag, same_tag);
+    let old: Value = serde_json::from_str(&old).unwrap();
+    assert_eq!((&old["v"], old.get("lists"), old.get("retired")), (&json!(1), None, None));
+    let keys: usize = old["packs"].as_object().unwrap().values().map(|p| p["keys"].as_array().unwrap().len()).sum();
+    assert_eq!(keys, 710);
+}

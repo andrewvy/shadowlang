@@ -62,7 +62,9 @@ shadow-lsp = { path = "crates/shadow-lsp" }
 [profile.dev]
 debug = "line-tables-only"
 
-# Codecs are far too slow unoptimised, even in tests.
+# Codecs and hashes are far too slow unoptimised, even in tests.
+[profile.dev.package.sha2]
+opt-level = 3
 [profile.dev.package.rav1e]
 opt-level = 3
 [profile.dev.package.ravif]

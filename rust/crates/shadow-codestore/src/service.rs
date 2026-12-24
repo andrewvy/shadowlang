@@ -749,7 +749,7 @@ impl ProjectService {
                 return Ok(json_res(405, &json!({ "error": { "code": "usage", "message": format!("{method} {p} isn't supported") } })));
             }
             if self.o.packs && (p == "/v1/packs" || p.starts_with("/v1/packs/") || p.starts_with("/v1/dicts/")) {
-                return self.pack_route(req, &tok, &method, p).await;
+                return self.pack_route(req, &tok, &method, p, &query).await;
             }
             if let Some(rest) = p.strip_prefix("/v1/o/") {
                 let key = rest.split('/').map(decode_component).collect::<Vec<_>>().join("/");
@@ -931,7 +931,7 @@ impl ProjectService {
 
     /// The pack endpoints ("Hub pack endpoints" in docs/storage.md): `POST /v1/packs` to upload
     /// code as one pack, `GET /v1/packs/index`, `/v1/packs/<name>` and `/v1/dicts/<name>` to read.
-    async fn pack_route<B: ReqBody>(&self, req: Request<B>, tok: &TokenRecord, method: &str, p: &str) -> R<Response<Body>> {
+    async fn pack_route<B: ReqBody>(&self, req: Request<B>, tok: &TokenRecord, method: &str, p: &str, query: &HashMap<String, String>) -> R<Response<Body>> {
         if method == "POST" && p == "/v1/packs" {
             // Only the lease holder writes; a standby's write would be refused by the bucket's memory anyway.
             if !self.leader() {
@@ -983,7 +983,12 @@ impl ProjectService {
         if p == "/v1/packs/index" {
             let Some(ix) = self.packs.index().await.map_err(store_fail)? else { return Ok(empty(404)) };
             let seen = req.headers().get("if-none-match").and_then(|v| v.to_str().ok()).map(|v| v.replace('"', ""));
-            let mut r = if seen.as_deref() == Some(ix.etag.as_str()) { empty(304) } else { Response::new(full(ix.body)) };
+            let mut r = if seen.as_deref() == Some(ix.etag.as_str()) {
+                empty(304)
+            } else {
+                let version = query.get("v").and_then(|v| v.parse().ok()).unwrap_or(1);
+                Response::new(full(self.packs.index_for(version, ix.body).await.map_err(store_fail)?))
+            };
             set(&mut r, "etag", &format!("\"{}\"", ix.etag));
             set(&mut r, "content-type", "application/json");
             set(&mut r, "cache-control", "no-cache");
