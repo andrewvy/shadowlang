@@ -207,7 +207,7 @@ async fn train_dictionary() {
 }
 
 /// `n` distinct code objects shaped like the bench codebase's: its own, then copies with a
-/// counter in them.
+/// counter in them, each under the hash of what it is.
 async fn many_objects(n: usize) -> Vec<(String, String)> {
     let seed = seed().await;
     let (content, _) = objects(&seed).await;
@@ -216,15 +216,16 @@ async fn many_objects(n: usize) -> Vec<(String, String)> {
         .map(|i| {
             let (k, b) = base[i % base.len()];
             let round = i / base.len();
-            // The counter goes right after the folder, so copies don't sort next to (and
-            // compress against) their original, as distinct objects wouldn't. Keys are opaque.
-            if round == 0 {
-                (k.clone(), b.clone())
-            } else {
-                (k.replacen('/', &format!("/{round:03}"), 1), b.replacen('{', &format!(r#"{{"copy":{round},"#), 1))
-            }
+            if round == 0 { (k.clone(), b.clone()) } else { copy_with(k, b, &format!(r#""copy":{round}"#)) }
         })
         .collect()
+}
+
+/// The object with one more field, under a name of its own.
+fn copy_with(key: &str, body: &str, field: &str) -> (String, String) {
+    let body = body.replacen('{', &format!("{{{field},"), 1);
+    let folder = key.split('/').next().unwrap_or_default();
+    (format!("{folder}/{}", pack::content_name(body.as_bytes())), body)
 }
 
 fn ms(d: Duration) -> String {
@@ -237,7 +238,9 @@ async fn local(n: usize, dir: PathBuf) {
     println!("{n} objects, {} MB, under {}", bytes / (1024 * 1024), dir.display());
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let keys: Vec<String> = items.iter().map(|(k, _)| k.clone()).collect();
+    // In the order of their names, as whoever copies or checks a whole store reads it.
+    let mut keys: Vec<&String> = items.iter().map(|(k, _)| k).collect();
+    keys.sort();
 
     // One file each.
     let files = dir.join("files");
@@ -296,15 +299,15 @@ async fn local(n: usize, dir: PathBuf) {
     let size: u64 = std::fs::read_dir(packs.join("packs")).unwrap().flatten().map(|e| e.metadata().map(|m| m.len()).unwrap_or(0)).sum();
     println!("packs   write {}   read all {}   {} MB", ms(write), ms(read), size / (1024 * 1024));
     // An edit's write into that store: a few objects, so a small pack and the index again.
-    let edit: Vec<(String, String)> = items.iter().take(3).map(|(k, b)| (k.replacen('/', "/edit", 1), b.replacen('{', r#"{"edit":1,"#, 1))).collect();
+    let edit: Vec<(String, String)> = items.iter().take(3).map(|(k, b)| copy_with(k, b, r#""edit":1"#)).collect();
     let p = packed(Arc::new(DirStore::open(&packs).unwrap()));
-    p.get(&keys[0]).await.unwrap();
+    p.get(keys[0]).await.unwrap();
     let t = Instant::now();
     p.put_many(&edit).await.unwrap();
     let index = std::fs::metadata(packs.join("packs").join("index")).map(|m| m.len()).unwrap_or(0);
     println!("packs   a 3-object write after that {}   (packs/index is {} KB)", ms(t.elapsed()), index / 1024);
     // What a command reads: 465 objects (the size of a mid-sized app's codebase) out of all of them.
-    let some: Vec<&String> = keys.iter().take(465).collect();
+    let some: Vec<&String> = items.iter().take(465).map(|(k, _)| k).collect();
     let t = Instant::now();
     let d = DirStore::open(&files).unwrap();
     for k in &some {

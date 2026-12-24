@@ -159,13 +159,13 @@ async fn whoever_writes_and_repacks_every_object_is_found() {
         let mut rng = Rng(seed);
         let mem = format_2().await;
         let slow = Arc::new(Slow { inner: mem.clone(), rng: Mutex::new(Rng(seed + 100)) });
-        let process = |rng: &mut Rng| PackedStore::new(slow.clone()).with_lists(rng.below(4) > 0);
+        let process = || PackedStore::new(slow.clone());
         let mut all: BTreeMap<String, String> = BTreeMap::new();
-        let mut processes: Vec<PackedStore> = (0..4).map(|_| process(&mut rng)).collect();
+        let mut processes: Vec<PackedStore> = (0..4).map(|_| process()).collect();
         for _ in 0..50 {
             let who = rng.below(processes.len());
             match rng.below(12) {
-                0 => processes[who] = process(&mut rng),
+                0 => processes[who] = process(),
                 1 => {
                     let grace = [0, 0, i64::MAX][rng.below(3)];
                     let r = processes[who].repack(grace).await.unwrap();
@@ -214,13 +214,13 @@ async fn whoever_writes_and_repacks_every_object_is_found() {
 /// A process that has not read anything yet, and the requests that it makes.
 fn fresh(mem: &Arc<MemoryStore>) -> (PackedStore, Arc<LatencyStore>) {
     let net = Arc::new(LatencyStore::new(mem.clone(), Duration::ZERO));
-    (PackedStore::new(net.clone()).with_lists(true), net)
+    (PackedStore::new(net.clone()), net)
 }
 
 #[tokio::test]
 async fn the_index_stays_small_and_a_new_object_is_found_without_the_lists() {
     let mem = format_2().await;
-    let s = PackedStore::new(mem.clone()).with_lists(true);
+    let s = PackedStore::new(mem.clone());
     let mut rng = Rng(5);
     let mut all: BTreeMap<String, String> = BTreeMap::new();
     let first = rng.few(5);
@@ -264,10 +264,22 @@ async fn the_index_stays_small_and_a_new_object_is_found_without_the_lists() {
     holds(&mem, &all).await;
 }
 
+/// The store as a build from before the lists has it: every pack is in the index itself.
+async fn without_lists(mem: &Arc<MemoryStore>) {
+    let mut ix = PackedStore::new(mem.clone()).index().await.unwrap();
+    ix.retired.iter_mut().for_each(|r| r.lists.clear());
+    for k in mem.list("packs/").await.unwrap() {
+        if k == INDEX_KEY || mem.get_bytes(&k).await.unwrap().unwrap().starts_with(keylist::MAGIC) {
+            mem.delete(&k).await.unwrap();
+        }
+    }
+    mem.put_if_absent(INDEX_KEY, &serde_json::to_string(&ix).unwrap()).await.unwrap();
+}
+
 #[tokio::test]
 async fn an_index_without_lists_gets_them_with_the_next_change() {
     let mem = format_2().await;
-    let old = PackedStore::new(mem.clone()).with_lists(false);
+    let old = PackedStore::new(mem.clone());
     let mut rng = Rng(9);
     let mut all: BTreeMap<String, String> = BTreeMap::new();
     for i in 0..12 {
@@ -275,6 +287,7 @@ async fn an_index_without_lists_gets_them_with_the_next_change() {
         old.put_many(&items).await.unwrap();
         all.extend(items);
     }
+    without_lists(&mem).await;
     let before = stored(&mem).await;
     assert_eq!((before.v, before.packs.len(), before.lists.len()), (1, 4, 0));
     holds(&mem, &all).await;
@@ -283,19 +296,12 @@ async fn an_index_without_lists_gets_them_with_the_next_change() {
     reader.get_body(all.keys().next().unwrap()).await.unwrap();
 
     let new = rng.few(3);
-    PackedStore::new(mem.clone()).with_lists(true).put_many(&new).await.unwrap();
+    PackedStore::new(mem.clone()).put_many(&new).await.unwrap();
     all.extend(new.clone());
     let ix = stored(&mem).await;
     assert_eq!((ix.v, ix.packs.len(), ix.lists.len()), (VERSION, 1, 2), "a list for the full packs, one for the small pack with many keys");
     holds(&mem, &all).await;
     assert_eq!(reader.get_body(&new[0].0).await.unwrap().as_ref(), Some(&new[0].1));
-    // A build that makes no lists goes on with those there are.
-    let more = rng.few(3);
-    old.put_many(&more).await.unwrap();
-    all.extend(more);
-    let ix = stored(&mem).await;
-    assert_eq!((ix.v, ix.packs.len(), ix.lists.len()), (VERSION, 2, 2));
-    holds(&mem, &all).await;
 }
 
 #[tokio::test]
@@ -303,7 +309,7 @@ async fn a_list_that_is_damaged_or_gone_is_told() {
     let mem = format_2().await;
     let mut rng = Rng(11);
     let items = rng.few(400);
-    PackedStore::new(mem.clone()).with_lists(true).put_many(&items).await.unwrap();
+    PackedStore::new(mem.clone()).put_many(&items).await.unwrap();
     let key = format!("packs/{}", stored(&mem).await.lists.first().unwrap());
     let mut bytes = mem.get_bytes(&key).await.unwrap().unwrap();
     mem.delete(&key).await.unwrap();
