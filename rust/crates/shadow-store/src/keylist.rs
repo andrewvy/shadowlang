@@ -88,8 +88,8 @@ impl Key<'_> {
             return Key::Other(key);
         }
         let (mut digest, mut seen) = ([0; 64], 0);
-        for (byte, two) in digest.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
-            let (high, low) = (DIGITS[two[0] as usize], DIGITS[two[1] as usize]);
+        for (byte, two) in digest.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
+            let [high, low] = two.map(|digit| DIGITS[usize::from(digit)]);
             seen |= high | low;
             *byte = high << 4 | low;
         }
