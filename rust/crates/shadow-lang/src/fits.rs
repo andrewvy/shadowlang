@@ -27,8 +27,8 @@ enum Unfit {
     Arguments { takes: usize, given: usize },
     /// It takes effects where it is given a type, or a type where it is given effects.
     Effects { takes: bool },
-    /// An effect, where a type belongs.
-    IsEffect,
+    /// An effect, an origin, an asset or a signal, where a type belongs.
+    NoType(&'static str),
     /// Something else, where an effect, an origin or a trait belongs.
     IsNot(&'static str),
     /// It has no such value any more as this field is by default.
@@ -47,7 +47,7 @@ impl Misfit {
             Unfit::Arguments { takes, given } => format!("{name} takes {takes} type argument{}, found {given}", if *takes == 1 { "" } else { "s" }),
             Unfit::Effects { takes: true } => format!("{name} takes a set of effects, not a type"),
             Unfit::Effects { takes: false } => format!("{name} takes a type, not a set of effects"),
-            Unfit::IsEffect => format!("{name} is an effect, not a type"),
+            Unfit::NoType(what) => format!("{name} is {what}, not a type"),
             Unfit::IsNot(what) => format!("{name} is not {what}"),
             Unfit::Default(field) => format!("{name} has no such value as the default of {}", tick(field)),
         }
@@ -58,7 +58,8 @@ impl Misfit {
         match &self.why {
             Unfit::Arguments { .. } => "S0302",
             Unfit::Effects { .. } => "S0311",
-            Unfit::IsEffect => "S0330",
+            Unfit::NoType(what) if *what == EFFECT => "S0330",
+            Unfit::NoType(_) => "S0202",
             Unfit::IsNot(what) if *what == EFFECT => "S0402",
             Unfit::IsNot(what) if *what == TRAIT => "S0320",
             Unfit::IsNot(_) => "S0405",
@@ -80,11 +81,25 @@ pub fn misfit(t: &Type, type_def: TypeDefs) -> Option<Misfit> {
             inside(args).or_else(|| {
                 // The language's own types are the same for all code.
                 let td = if is_builtin_typedef(h) { None } else { type_def(h) }?;
-                if td.effect { Some(Misfit { of: h.clone(), why: Unfit::IsEffect }) } else { given(h, &td, args) }
+                match no_type(&td) {
+                    Some(what) => Some(Misfit { of: h.clone(), why: Unfit::NoType(what) }),
+                    None => given(h, &td, args),
+                }
             })
         }
         Type::SelfRef { args } => inside(args.as_deref().unwrap_or_default()),
         Type::Fn { params, ret, eff } => inside(params).or_else(|| misfit(ret, type_def)).or_else(|| eff.iter().find_map(|e| misfit_effect(e, type_def))),
+        _ => None,
+    }
+}
+
+/// What a declaration is that no value has as its type. A trait with an argument is the type of its impls.
+fn no_type(td: &TypeDef) -> Option<&'static str> {
+    match td {
+        TypeDef { effect: true, .. } => Some(EFFECT),
+        TypeDef { origin: Some(_), .. } => Some(ORIGIN),
+        TypeDef { asset: Some(_), .. } => Some("an asset"),
+        TypeDef { signal: Some(_), .. } => Some("a signal"),
         _ => None,
     }
 }

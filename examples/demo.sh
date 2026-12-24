@@ -60,7 +60,7 @@ origin Hooks = "http://localhost:$PORT"
 fn api.createUser(id: Text, name: Text): Text / {Db, Log, Net<Hooks>} {
   Db.put("user:" ++ id, name);
   Log.info("created user " ++ id);
-  Http.send(Hooks, Request.post("/hooks/welcome") |> Request.withBody("Welcome, " ++ name));
+  let _ = Http.send(Hooks, Request.post("/hooks/welcome") |> Request.withBody("Welcome, " ++ name));
   "created " ++ id
 }
 SRC

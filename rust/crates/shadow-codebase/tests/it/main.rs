@@ -40,6 +40,7 @@ mod several_files;
 mod shelf;
 mod signals;
 mod taken;
+mod thrown_away;
 mod turned;
 mod type_size;
 mod unnamed;

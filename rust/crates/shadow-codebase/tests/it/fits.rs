@@ -1,5 +1,6 @@
 //! Saved code follows what it names to the next version only where it fits that version. What gives a
-//! type too few arguments, or names a type that is an effect by now, stays on the old one: a to-do.
+//! type too few arguments, or names a type that is an effect or an origin by now, stays on the old
+//! one: a to-do.
 
 use crate::batch::{codebase, edit, hashes, saved};
 use shadow_codebase::EditResult;
@@ -80,6 +81,18 @@ async fn what_no_longer_fits_stays() {
             "effect Part { fn x(): Int }",
             vec![("Line", part), ("one", part)],
             "type Line = { parts: List<fn() -> Int / {Part}> }",
+        ),
+        (
+            "type Part = { x: Int }\nfn turned(ps: List<Part>): List<Part> { List.reverse(ps) }\nfn made(): Part { Part { x: 1 } }",
+            "origin Part = \"https://parts.example.com\"",
+            vec![("made", "`Part` is an origin, not a type"), ("turned", "`Part` is an origin, not a type")],
+            "fn turned(ps: List<Origin>): List<Origin> { List.reverse(ps) }\nfn made(): Origin { Part }",
+        ),
+        (
+            "type Part = { x: Int }\ntype Line = { parts: List<Part> }\nfn count(l: Line): Int { List.length(l.parts) }",
+            "signal Part: Int",
+            vec![("Line", "`Part` is a signal, not a type")],
+            "type Line = { parts: List<Signal<Int>> }",
         ),
         (
             "effect Ask { fn ask(): Int }\ntype Asker = { f: fn() -> Int / {Ask} }\nfn some(xs: List<Asker>): Int { List.length(xs) }",

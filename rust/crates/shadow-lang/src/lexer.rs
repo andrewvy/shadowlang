@@ -921,13 +921,14 @@ pub fn lex(src: &str) -> PResult<Vec<Tok>> {
 
 /// What code says however it is laid out: its tokens, so neither its lines and comments nor the
 /// comma at the end of a list that takes several lines. An approval holds a hash of it, so the
-/// same code has to give the same from version to version.
+/// same code has to give the same from version to version, and no other code may. The length of
+/// each says where a text ends, whatever stands in it.
 pub fn fingerprint(src: &str) -> String {
     let Ok(toks) = lex(src) else { return src.split_whitespace().collect::<Vec<_>>().join(" ") };
     let is = |t: Option<&Tok>, those: &[&str]| t.is_some_and(|t| t.t == T::Sym && those.contains(&&*t.v));
     let counts = |(i, t): (usize, &Tok)| !(is(Some(t), &[","]) && is(toks.get(i + 1), &[")", "]", "}"]));
     let said = toks.iter().enumerate().filter(|(i, t)| counts((*i, t)));
-    said.map(|(_, t)| format!("{:?}:{}:{}", t.t, t.v, t.num)).collect::<Vec<_>>().join(" ")
+    said.map(|(_, t)| format!("{:?}:{}:{}:{}", t.t, t.v.len(), t.v, t.num)).collect::<Vec<_>>().join(" ")
 }
 
 fn unexpected(pos: Pos, c: char) -> Box<ShadowError> {
