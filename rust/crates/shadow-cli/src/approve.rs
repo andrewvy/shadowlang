@@ -2,20 +2,20 @@
 //! approve it. For a person at the terminal it opens that page in their browser, waits, and carries
 //! on once they approved. For an agent or a script it ends there, unless `--wait` was given.
 
-use crate::admin::{Landed, load_pending_trust, parse_ttl, sign_and_land};
+use crate::admin::{Landed, parse_ttl, pending_trust, sign_and_land};
+use crate::envcli::changed;
 use crate::hubaccount::{bold, dim, green, open_browser, red};
 use crate::servers;
 use crate::term::{answer, aside, look};
 use crate::workspace::{R, Workspace, err, err_help, remember_trust_root};
 use crate::{Args, out, to_v};
 use serde_json::{Map, Value, json};
-use shadow_core::error::{DiagParts, Help, ShadowError};
+use shadow_core::error::ShadowError;
 use shadow_deploy::approved_with;
 use shadow_deploy::brings;
 use shadow_deploy::comments::{self, About, Comment, is_person};
 use shadow_deploy::env::Promoted;
 use shadow_deploy::look::Look;
-use shadow_deploy::propose;
 use shadow_deploy::records::{Approval, EnvRecord, Evidence, PendingRequest, record_hash_is};
 use shadow_deploy::renew;
 use shadow_deploy::requests::{self, Request};
@@ -347,6 +347,11 @@ fn needs(req: &PendingRequest) -> String {
 
 /// What a change to an environment would do there, and why it needs an approval.
 async fn does(ws: &mut Workspace, look: &Look, req: &PendingRequest) -> Vec<String> {
+    if req.kind == "configure"
+        && let Ok(Some((now, _))) = ws.envs.get(&req.env).await
+    {
+        return changed::between(look, &now.config, &req.config).iter().map(|l| format!("  {l}")).collect();
+    }
     let kept = match &req.kept {
         Some(h) if req.kind == "promote" => evidence(ws, h).await.ok(),
         _ => None,
@@ -573,7 +578,7 @@ pub async fn on_the_page(ws: &mut Workspace, a: &Args, json: bool, about: &About
             settle(ws, patience, seen, look, approved).await?.said(format!("#{n} is merged"), format!("shadow request merge {n}"))
         }
         About::Trust(id) => {
-            let (se, _) = load_pending_trust(ws.store.as_ref(), id).await?.ok_or_else(|| err("missing", format!("no pending trust change {id}")))?;
+            let se = pending_trust(ws.store.as_ref(), id).await?;
             let now = renew::as_of_now(ws.store.as_ref(), &se.entry).await?;
             let mut what = what_it_does(ws, &trust, &now).await?;
             what.iter_mut().skip(1).for_each(|l| l.insert_str(0, "  "));
@@ -647,7 +652,7 @@ pub async fn trust_change(ws: &mut Workspace, a: &Args, json: bool, mut r: Lande
         None => None,
     };
     let trust = ws.envs.trust().await?.ok_or_else(|| err("trust", "the trust log is gone"))?;
-    let (se, _) = load_pending_trust(ws.store.as_ref(), &r.id).await?.ok_or_else(|| err("missing", format!("no pending trust change {}", r.id)))?;
+    let se = pending_trust(ws.store.as_ref(), &r.id).await?;
     let entry = renew::as_of_now(ws.store.as_ref(), &se.entry).await?;
     let what = what_it_does(ws, &trust, &entry).await?;
     let (first, rest) = what.split_first().map(|(f, r)| (f.as_str(), r)).unwrap_or_default();
@@ -671,12 +676,12 @@ pub async fn trust_change(ws: &mut Workspace, a: &Args, json: bool, mut r: Lande
     let again = async |ws: &mut Workspace| {
         let id = on.borrow().what.clone();
         let trust = ws.envs.trust().await?.ok_or_else(|| err("trust", "the trust log is gone"))?;
-        let (se, _) = load_pending_trust(ws.store.as_ref(), &id).await?.ok_or_else(|| err("missing", format!("no pending trust change {id}")))?;
+        let se = pending_trust(ws.store.as_ref(), &id).await?;
         let done = sign_and_land(ws.store.as_ref(), &trust, se.entry.clone(), &[]).await?;
         if done.landed { Ok(se) } else { Err(err("pending", done.message)) }
     };
     Ok(match settle(ws, patience, seen, look, again).await? {
-        Settled::Done(se) => Ok(Landed { landed: true, id: on.into_inner().what, message: propose::landed(&trust, &se.entry), link: r.link }),
+        Settled::Done(se) => Ok(Landed { landed: true, id: on.into_inner().what, message: trust.after(&se.entry), link: r.link }),
         Settled::Rejected(e) => Err(refused(*e, json)?),
         Settled::Stopped => Err(unsettled(true, later)),
         Settled::Over if json => {
@@ -695,12 +700,6 @@ fn how(link: Option<&str>, key: &str) -> String {
     }
 }
 
-/// Who signed a trust change that needs more people: ", approved by ada". `now`: what they sign.
-pub fn so_far(trust: &Trust, now: &Value, se: &SignedEntry) -> String {
-    let who = trust.signed_so_far(now, &se.sigs);
-    if who.is_empty() { String::new() } else { format!(", approved by {}", names(&who)) }
-}
-
 /// The people who signed a trust change.
 fn signers(trust: &Trust, se: &SignedEntry) -> Vec<Vote> {
     let who = |s: &Value| s.get("keyId").and_then(Value::as_str).and_then(|k| trust.keys.get(k)).map(|k| k.principal.clone());
@@ -714,7 +713,7 @@ fn seen_of(se: &SignedEntry) -> Vec<String> {
 /// How a trust change stands, as `change_now` tells it of a change to an environment.
 async fn trust_now(ws: &mut Workspace, on: &RefCell<Asked<String>>, seen: &[String]) -> R<Option<Found<SignedEntry>>> {
     let (store, id) = (ws.store.clone(), on.borrow().what.clone());
-    let Some((waiting, _)) = load_pending_trust(store.as_ref(), &id).await? else { return Err(err("missing", format!("no pending trust change {id}"))) };
+    let waiting = pending_trust(store.as_ref(), &id).await?;
     let seq = waiting.entry.get("seq").and_then(Value::as_i64).unwrap_or_default();
     let trust = ws.envs.trust().await?.ok_or_else(|| err("trust", "the trust log is gone"))?;
     let about = About::Trust(id);
@@ -749,24 +748,22 @@ async fn trust_now(ws: &mut Workspace, on: &RefCell<Asked<String>>, seen: &[Stri
     Ok(None)
 }
 
+/// Nothing holds a change back in a project that is only here.
+pub fn takes_a_hub() -> Box<ShadowError> {
+    let help = [
+        "`shadow hub login <address>`, then `shadow hub project create`, puts it on a Hub",
+        "`shadow hub serve` runs a store of your own that checks approvals; `shadow trust init` there says who can approve",
+    ];
+    err_help("usage", "a Hub holds a change back until a person approves it, and this project is only on this computer", "S0801", &help)
+}
+
 /// This project's trust log. When nobody can approve here yet, says where `who` sets that up, and
 /// waits until they have. Err(code): there is none yet.
 pub async fn trust_log(ws: &mut Workspace, a: &Args, json: bool, who: &str) -> R<Result<Arc<Trust>, u8>> {
     if let Some(t) = ws.envs.trust().await? {
         return Ok(Ok(t));
     }
-    let Some(h) = ws.hub.clone() else {
-        return Err(Box::new(ShadowError::new(
-            "usage",
-            "a Hub holds a change back until a person approves it, and this project is only on this computer",
-            None,
-            Map::new(),
-            DiagParts::default().help(vec![
-                Help::msg("`shadow hub login <address>`, then `shadow hub project create`, puts it on a Hub"),
-                Help::msg("`shadow hub serve` runs a store of your own that checks approvals; `shadow trust init` there says who can approve"),
-            ]),
-        )));
-    };
+    let Some(h) = ws.hub.clone() else { return Err(takes_a_hub()) };
     if !is_person(who) {
         return Err(err("usage", "nobody can approve changes here yet. A person sets that up with: shadow trust init"));
     }

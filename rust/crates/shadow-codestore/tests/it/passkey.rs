@@ -314,7 +314,7 @@ async fn agent_tokens_cant_write_the_root_and_nobody_makes_a_development_root_ov
     let admin = store(&svc, svc.svc.admin_token.as_deref().unwrap());
     let dev = FakePasskey::new(&svc.url).root("human:me", true);
     let e = admin.put_if_absent("trust/000000", &dev.to_string()).await.unwrap_err().to_string();
-    assert!(e.contains("development root"), "{e}");
+    assert!(e.contains("takes no key that is only a file"), "{e}");
     // The operator's admin token with a security key: `shadow trust init --key` still works.
     let mut morgan = FakePasskey::new(&svc.url);
     assert!(admin.put_if_absent("trust/000000", &morgan.root("human:morgan", false).to_string()).await.unwrap());
@@ -399,7 +399,7 @@ async fn a_strict_environment_cant_be_deleted_even_by_an_admin() {
         Err(Ok(e)) => e.message,
         Err(Err(e)) => e.to_string(),
     };
-    assert!(e.contains("prod is strict") && e.contains("--relaxed"), "{e}");
+    assert!(e.contains("changes to prod need approvals") && e.contains("shadow env set prod --approvals 0"), "{e}");
     assert!(agent.get("refs/env/prod").await.unwrap().is_some());
     // A relaxed one next to it goes.
     let r = admin.env_call("dev", "delete", &json!({})).await.unwrap();

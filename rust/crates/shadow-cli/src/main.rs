@@ -10,6 +10,7 @@ mod branchcli;
 mod call;
 mod clone;
 mod dev;
+mod envcli;
 mod flags;
 mod format;
 mod hubaccount;
@@ -24,44 +25,37 @@ mod merging;
 mod rehash;
 mod requestcli;
 mod saving;
+mod secretcli;
 mod servers;
 mod standing;
 mod starter;
 mod storecli;
 mod switch;
+mod trustcli;
 mod typed;
 mod vault;
 mod workspace;
 
-use admin::{Landed, RuleFlags, env_rule, key_for, list_pending_trust, load_pending_trust, parse_ttl, sign_and_land, trust_init};
 use approve::Change;
-use format::{Row, describe_algorithms, describe_trust, format_changes, format_edit, format_review, lint_table, listing, names_only};
+use format::{Row, format_changes, format_edit, format_review, lint_table, listing, names_only};
 use hublink::count;
 use requestcli::offered;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use shadow_codebase::fix::{FixOptions, line_diff};
-use shadow_codebase::{EditRequest, Listed, NsMap, TableNames};
+use shadow_codebase::{EditRequest, Listed, NsMap};
 use shadow_core::ast::{Def, Type};
 use shadow_core::error::{Help, ShadowError};
 use shadow_core::{FsStore, check_object, nested, short_hash};
 use shadow_deploy::brings;
 use shadow_deploy::comments::{self, About};
-use shadow_deploy::env::{PromoteOptions, SetConfig};
-use shadow_deploy::keys::{expand_home, write_private};
-use shadow_deploy::limits;
-use shadow_deploy::look::{Look, pad, table, width};
-use shadow_deploy::records::{EnvRecord, adoption_of};
-use shadow_deploy::renew;
-use shadow_deploy::routes::Router;
+use shadow_deploy::env::PromoteOptions;
+use shadow_deploy::keys::write_private;
+use shadow_deploy::look::{Look, table, width};
 use shadow_deploy::tables::{self, Done};
-use shadow_deploy::trust::AlgPolicy;
-use shadow_deploy::util::{handle, iso_now};
-use shadow_deploy::{Sign, SshKeygenSigner, approved_with};
-use shadow_lang::core::table_library;
+use shadow_deploy::util::iso_now;
 use shadow_lang::diagnostics::{RenderOpts, close_matches, diagnostic_json, explain, explain_index, render_all, render_warnings};
 use shadow_lang::lint::{GROUPS, Level, LintConfig, check_lint_name};
 use shadow_tools::nav::{Hit, Navigator};
-use shadow_tools::requestview::talk;
 use shadow_tools::saved;
 use shadow_tools::workbench::{Diag, SaveOptions, SaveResult, save_workbench, split_doc};
 use std::collections::HashMap;
@@ -209,23 +203,27 @@ Requests
   shadow reject [<id>] [<why>] | reopen [<id>]   a rejected one can't land until it is opened again
 
 Environments
-  shadow env create <env> --grant Db,Log --route \"GET /hello/:name=hello\" [--strict]
-  shadow env create <env> --like dev        the routes and schedules of another, and those of its
-                 [--grant +Clock] [--route ..]   grants that the code it serves uses
-  shadow env set <env> [--grant +Clock,+Random] [--route ..] [--schedule \"<name>=<when>=<function>\"] [--unschedule <name>]
-               [--router <fn>] [--no-router] [--unroute \"GET /path\"]   routes from a router function (fn(): Router),
-                                            flattened and checked at each promote | stop using it | drop a --route
+  shadow env [ls] [--on main]               what each environment serves, and how far that is behind main
+  shadow env show <env> [--routes]          one of them; a long list of routes is counted, not printed, without --routes
+  shadow env create <env> [--grant Db,Log] [--approvals 1]   make one. It takes the routes of the function `router`,
+                                            if the code has one
+                 [--like dev]               with the routes and schedules of another, and those of its grants that
+                                            the code it serves uses
+  shadow env set <env> --approvals 1        nothing on it changes before so many people approved that (0: nobody
+                                            has to). `shadow trust env` says it more finely
+  shadow env set <env> [--grant +Clock,+Random] [--schedule \"<name>=<when>=<function>\"] [--unschedule <name>]
+                                            what its code may do, and what runs when
+               [--router <fn>] [--no-router] [--route \"GET /hello/:name=hello\"] [--unroute \"GET /path\"]
+                                            the function (fn(): Router) that gives its routes, asked at each
+                                            promote, and single ones
                [--request-steps 50000000] [--job-steps 5000000000]   how much a request or a job may compute
                                             before it is stopped: 20 million steps and 1 billion, unless set
-  shadow env ls [--on main]                 what each environment serves, and how far that is behind main
-  shadow env show <env> [--routes]          one of them; a long list of routes is counted, not printed, without --routes
   shadow env finish <env> <request>         carry out an approved request, as it was asked for
-  shadow secret keygen <env> [--force]      make the environment's key pair; the private half stays on its servers
-  shadow secret set <env> <name> --for <origin|signing> ..   seal a value to <env>: typed when asked
-                                             for it, or from a file (.. < key.pem)
-                                             (a strict environment needs an approval for it)
-  shadow secret ls <env> | rm <env> <name>   names, where each may go, who set it; never values
-  shadow env rm <env> [--force]             delete one (not strict ones; --force if it serves code)
+  shadow env rm <env> [--force]             delete one that needs no approvals (--force: also if it serves code)
+  shadow secret set <env> <name> --for <origin|signing> ..   a value for its code alone, typed when asked for
+                                            it, or from a file (.. < key.pem). Nobody reads it again
+  shadow secret [ls [<env>]] | rm <env> <name>   names, where each may go, who set it; never values
+  shadow secret keygen <env> --force        another key for its secrets. Each has to be set again then
   shadow schedules [<env>]                  when each schedule runs next, and how its last runs went
   shadow jobs [<env>] | jobs retry <env> <n> | jobs drop <env> <n|function>   the job queue (with --data: the app's own store)
   shadow workflows [<env>] | workflows cancel <env> <run>   workflow runs that have not ended: what each waits for
@@ -267,19 +265,23 @@ Approvals and trust
   A command that needs an approval says who can give it and where. For a person at a terminal it opens
   that page, waits, and carries on once it is approved. For an agent or a script it ends there, with
   exit code 3. --wait, or --wait=10m, waits anywhere; --no-wait never does.
-  shadow key use <human:you> <key handle>
-  shadow trust init                         on a Hub: say who can approve changes, with your passkey
-  shadow trust init --human human:you --key <handle> [--key ..] [--threshold N] | --dev
-  shadow trust show | pending | sign <id> | add-key <human:name> --key <handle> | revoke <keyId>
-  shadow trust env <env> --strict [--approve always|widening] [--writes <table>,..] [--min N]
-                  [--irreversible-min N] [--not-initiator] [--rollback anyone|human] | --relaxed
-                                            --approve widening asks for changes that let it do more, and with
-                                            --writes for every change to the code that writes these tables
-  shadow trust branch <branch> [--approvals N] [--always] [--not-initiator] | --off   what a merge into it needs
+  shadow key use <name> <file>              the security key that someone approves with here
+  shadow trust                              who can approve changes, and what needs that
+  shadow trust init                         say that you can: on a Hub with your passkey, else
+                 --human <name> --key <file> [--key ..] [--threshold N] | --dev   with a security key, or to try
+                                            it out with a key in a file
+  shadow trust add-key <name> [--key <file>] | revoke <key|name>   someone who can too | a key that no longer counts
+  shadow trust env <env> --approvals N [--approve always|widening] [--writes <table>,..]
+                  [--irreversible-min N] [--not-initiator] [--rollback anyone|human] | --off
+                                            what changes to it need. --approve widening asks for those that let it
+                                            do more, and with --writes for every change to the code that writes
+                                            these tables. `shadow env set` takes the same
+  shadow trust branch <branch> --approvals N [--always] [--not-initiator] | --off   what a merge into it needs
+  shadow trust pending | sign <id>          the changes to this that wait
   shadow trust hub ed25519:<key> | --next | --none
   shadow trust algorithms [--human a,b] [--agent a,b] [--hub a,b] [--retire a] [--distrust a] [--allow a]
                   [--require-post-quantum on|off] [--any]   which signature algorithms count
-  shadow agent enroll <agent:name> [--scopes env:staging] [--ttl 30d]
+  shadow agent enroll <name> [--scopes env:staging] [--ttl 30d]
 
 Lints and fixes
   shadow fix <file> [--maybe] [--holes] [--dry-run]
@@ -557,7 +559,7 @@ const USAGE: &[(&str, &[&str], usize)] = &[
     ("diff", &["<version>", "<version>"], 2),
     ("request", &["open|ls|show|comment|ask|looks-good|approve|revise|merge|reject|close|reopen", "[id]"], 0),
     ("env", &["ls|create|set|show|rm|finish", "<env>"], 0),
-    ("secret", &["keygen|set|ls|rm", "<env>", "[name]"], 2),
+    ("secret", &["ls|set|rm|keygen", "[env]", "[name]"], 0),
     ("check", &["[env]"], 0),
     ("promote", &["[env]"], 0),
     ("rollback", &["<env>"], 1),
@@ -573,9 +575,9 @@ const USAGE: &[(&str, &[&str], usize)] = &[
     ("clone", &["<org>/<project>", "[folder]"], 1),
     ("store", &["serve|token|verify|rehash|upgrade|repack|info"], 1),
     ("hub", &["login|logout|me|sessions|project|use|open|token|org|registry|bucket|server|join|serve|check|operator|plan|invite|fly"], 0),
-    ("trust", &["init|show|pending|sign|add-key|revoke|env|branch|hub|algorithms"], 1),
-    ("agent", &["enroll", "<principal>"], 2),
-    ("key", &["use", "<human:you>", "<key handle>"], 3),
+    ("trust", &["show|init|env|branch|add-key|revoke|pending|sign|hub|algorithms"], 0),
+    ("agent", &["enroll", "<name>"], 2),
+    ("key", &["use", "<name>", "<file>"], 3),
     ("approve", &["[id]"], 0),
     ("comment", &["[id]", "<text>"], 1),
     ("reject", &["[id]", "[why]"], 0),
@@ -1293,8 +1295,8 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             Ok(0)
         }
         "diff" => diff_command(ws, &look, p(1), p(2), json).await,
-        "env" => env_command(ws, a, json).await,
-        "secret" => secret_command(ws, a, json).await,
+        "env" => envcli::command(ws, a, json).await,
+        "secret" => secretcli::command(ws, a, json).await,
         "check" | "promote" | "forward" => {
             let env = pos.get(1).map(String::as_str).unwrap_or(DEV_ENV).to_string();
             let from = match cmd {
@@ -1312,7 +1314,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             if a.has("approve-as") {
                 return Err(err(
                     "usage",
-                    "--approve-as is gone: a name is not a human. Promote without it; on a strict environment you get a pending request, which a person approves with a security key (shadow approve <id>) or a passkey on the approval page.",
+                    "--approve-as is gone: a name is not a human. Promote without it: where changes need an approval you get a request, which a person approves with a passkey on its page or with a security key (`shadow approve <id>`).",
                 ));
             }
             let list =
@@ -1421,25 +1423,9 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
         "approve" => approve_command(ws, a, &pos[1..], json).await,
         verb @ ("comment" | "reject" | "reopen") => requestcli::say(ws, a, verb, &pos[1..], json).await,
         "request" => requestcli::command(ws, a, json).await,
-        "key" => {
-            if p(1) != "use" || p(2).is_empty() || p(3).is_empty() {
-                return Err(err("usage", "shadow key use <human:you> <key handle, e.g. ~/.ssh/id_ed25519_sk>"));
-            }
-            let signer = SshKeygenSigner::new(p(2), &expand_home(p(3)).to_string_lossy())?;
-            let mut hk = human_keys(ws);
-            hk.insert(p(2).into(), json!(p(3)));
-            ws.config.insert("humanKeys".into(), Value::Object(hk));
-            write_config(&ws.root, &ws.config)?;
-            let warn = if signer.pub_key.hardware { "" } else { "\nwarning: this is not a security key, so it will not count as a human" };
-            out(
-                json,
-                &format!("{} signs with {} {} on this machine{warn}", p(2), signer.pub_key.key_type, signer.key_id()),
-                json!({ "principal": p(2), "keyId": signer.key_id() }),
-            );
-            Ok(0)
-        }
-        "trust" => trust_command(ws, a, json).await,
-        "agent" => agent_command(ws, a, json).await,
+        "key" => trustcli::use_key(ws, a, json),
+        "trust" => trustcli::command(ws, a, json).await,
+        "agent" => trustcli::enroll_agent(ws, a, json).await,
         _ => Err(err_help("usage", format!("unknown command `{cmd}`"), "S0802", &["`shadow help` lists the commands"])),
     }
 }
@@ -1762,534 +1748,9 @@ async fn run_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str) -> 
     Ok(0)
 }
 
-/// `shadow secret keygen|set|ls|rm`. Values are typed at a prompt or read from stdin, sealed here to the
-/// environment's public key, and never printed or sent anywhere in the clear. Each change is a
-/// signed record; on a strict environment it waits for people to approve it, because a swapped
-/// key can do as much harm as swapped code.
-async fn secret_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
-    use shadow_deploy::secrets::{self as sec, SecretRef};
-    let sub = a.pos.get(1).map(String::as_str).unwrap_or("");
-    let env = a.pos.get(2).cloned().unwrap_or_default();
-    if env.is_empty() {
-        return Err(err("usage", "shadow secret keygen|set|ls|rm <env> [name]"));
-    }
-    let (rec, _) = ws.envs.get(&env).await?.ok_or_else(|| err("missing", format!("no environment {env}")))?;
-    let who = ws.identity.clone();
-    let since = iso_now();
-    let key_path = env_key_path(&ws.root, &env);
-    adopt_env_key(ws, &rec);
-    match sub {
-        "keygen" => {
-            if sec::env_public_key(&rec).is_some() && !a.on("force") {
-                return Err(err(
-                    "exists",
-                    format!("{env} already has a key (its secrets are sealed to it); --force makes a new one, and every secret must then be set again"),
-                ));
-            }
-            let (private, public) = sec::generate();
-            let mut set = serde_json::Map::new();
-            set.insert("secretsKey".into(), json!(format!("{}{public}", sec::KEY_PREFIX)));
-            if a.on("force") {
-                set.insert("secrets".into(), Value::Null);
-            }
-            // The private half goes to a file of its own first, so a refused or waiting change
-            // leaves the old key in place (see `adopt_env_key`).
-            std::fs::create_dir_all(key_path.parent().unwrap()).map_err(|e| err("io", e.to_string()))?;
-            let fresh = fresh_key_path(&key_path, &public);
-            write_private(&fresh, &private)?;
-            match set_secrets(ws, a, json, &env, set).await {
-                Ok(Change::Done(r)) => adopt_env_key(ws, &r),
-                Ok(Change::Waits(code)) => {
-                    if !json {
-                        println!("Its private key is in {} until then.", fresh.display());
-                    }
-                    return Ok(code);
-                }
-                Err(e) => {
-                    let _ = std::fs::remove_file(&fresh);
-                    return Err(e);
-                }
-            }
-            let brings = if ws.hub.is_some() { "`shadow hub server add` takes it along" } else { "SHADOW_ENV_KEY or --env-key-file names it to them" };
-            out(
-                json,
-                &format!(
-                    "{env}: secrets are sealed to a post-quantum key (X-Wing: X25519 + ML-KEM-768), fingerprint {}\nprivate key: {} ({env}'s servers need it: {brings}. It never goes to the store or a Hub)",
-                    sec::key_fingerprint(&public),
-                    key_path.display()
-                ),
-                json!({ "env": env, "publicKey": public, "keyFile": key_path.display().to_string() }),
-            );
-        }
-        "set" => {
-            let name = a.pos.get(3).cloned().unwrap_or_default();
-            sec::check_name(&name)?;
-            let public = sec::env_public_key(&rec).ok_or_else(|| err("missing", format!("{env} has no key yet: shadow secret keygen {env}")))?;
-            let mut refs = sec::refs_of(&rec);
-            let allowed: Vec<String> = if a.has("for") {
-                let mut v = vec![];
-                for f in a.all("for").iter().flat_map(|s| s.split(',')).map(str::trim).filter(|s| !s.is_empty()) {
-                    v.push(sec::normalize_origin(f)?);
-                }
-                v
-            } else if let Some(r) = refs.get(&name) {
-                r.allowed.clone()
-            } else {
-                return Err(err("usage", format!("say where {name} may go: --for https://api.example.com (an origin), or --for signing")));
-            };
-            let value = if std::io::stdin().is_terminal() {
-                typed::hidden(&name, &format!("shadow secret set {env} {name} --for {} < <file>", allowed.join(",")))?
-            } else {
-                let mut value = String::new();
-                std::io::Read::read_to_string(&mut std::io::stdin(), &mut value).map_err(|e| err("io", e.to_string()))?;
-                value.strip_suffix('\n').map(|v| v.strip_suffix('\r').unwrap_or(v)).unwrap_or(&value).to_string()
-            };
-            if value.is_empty() {
-                return Err(err("usage", "the value is empty (pipe it in: shadow secret set <env> <name> --for .. < file)"));
-            }
-            let (body, digest) = sec::seal(&public, &env, &name, value.as_bytes())?;
-            drop(value);
-            ws.store.put_if_absent(&sec::object_key(&env, &digest), &body).await.map_err(|e| err("store", e.to_string()))?;
-            let version = if refs.contains_key(&name) { "new value for" } else { "new" };
-            refs.insert(name.clone(), SecretRef { hash: digest.clone(), allowed: allowed.clone(), by: who.clone(), at: shadow_deploy::util::now_ms() });
-            let mut set = serde_json::Map::new();
-            set.insert("secrets".into(), serde_json::to_value(&refs).unwrap_or(Value::Null));
-            let r = match set_secrets(ws, a, json, &env, set).await? {
-                Change::Done(r) => r,
-                Change::Waits(code) => return Ok(code),
-            };
-            let text = format!("{env}: {version} secret {name} ({}), for {}", short_hash(&digest), allowed.join(", "));
-            let data = json!({ "env": env, "name": name, "hash": digest, "for": allowed, "seq": r.seq });
-            return Ok(servers::tell(ws, json, &text, data, Done { record: &r, got: None, since: &since }, servers::HAS).await);
-        }
-        "ls" => {
-            let refs = sec::refs_of(&rec);
-            let rows: Vec<String> = refs
-                .iter()
-                .map(|(n, r)| {
-                    format!(
-                        "{}  {}  for {}  set by {} at {}",
-                        pad(n, 20),
-                        short_hash(&r.hash),
-                        r.allowed.join(", "),
-                        handle(&r.by),
-                        shadow_deploy::util::iso(r.at)
-                    )
-                })
-                .collect();
-            let key = sec::env_public_key(&rec)
-                .map(|k| format!("X-Wing key {}", sec::key_fingerprint(&k)))
-                .unwrap_or_else(|| "(no key: shadow secret keygen)".into());
-            out(
-                json,
-                &format!("{env}: sealed to {key}\n{}", if rows.is_empty() { "(no secrets)".into() } else { rows.join("\n") }),
-                json!({ "env": env, "publicKey": sec::env_public_key(&rec), "secrets": refs }),
-            );
-        }
-        "rm" => {
-            let name = a.pos.get(3).cloned().unwrap_or_default();
-            let mut refs = sec::refs_of(&rec);
-            if refs.shift_remove(&name).is_none() {
-                return Err(err("missing", format!("{env} has no secret {name}")));
-            }
-            let mut set = serde_json::Map::new();
-            set.insert("secrets".into(), if refs.is_empty() { Value::Null } else { serde_json::to_value(&refs).unwrap_or(Value::Null) });
-            let r = match set_secrets(ws, a, json, &env, set).await? {
-                Change::Done(r) => r,
-                Change::Waits(code) => return Ok(code),
-            };
-            let data = json!({ "env": env, "removed": name });
-            return Ok(
-                servers::tell(ws, json, &format!("{env}: removed secret {name}"), data, Done { record: &r, got: None, since: &since }, servers::HAS).await
-            );
-        }
-        _ => return Err(err("usage", "shadow secret keygen|set|ls|rm <env> [name]")),
-    }
-    Ok(0)
-}
-
-/// Change what an environment says about its secrets.
-async fn set_secrets(ws: &mut Workspace, a: &Args, json: bool, env: &str, set: Map<String, Value>) -> R<Change> {
-    let who = ws.identity.clone();
-    match ws.envs.set_config(env, set, &who, None).await {
-        Ok(r) => Ok(Change::Done(Box::new(r))),
-        // A secret sealed again is another ciphertext, so this one is finished by its request.
-        Err(e) if e.code == "pending" => finish_when_approved(ws, a, json, &e).await,
-        Err(e) => Err(e),
-    }
-}
-
-/// Where this workspace keeps an environment's private key.
-fn env_key_path(root: &std::path::Path, env: &str) -> PathBuf {
-    root.join("env-keys").join(format!("{env}.key"))
-}
-
-/// Where a new private key waits for the environment to name its public half.
-fn fresh_key_path(key: &std::path::Path, public: &str) -> PathBuf {
-    key.with_extension(format!("key.{}", &shadow_deploy::secrets::key_fingerprint(public)[..12]))
-}
-
-/// The environment names the public half of a key that waited here: from now on it is its key.
-fn adopt_env_key(ws: &Workspace, r: &EnvRecord) {
-    let key = env_key_path(&ws.root, &r.env);
-    if let Some(public) = shadow_deploy::secrets::env_public_key(r) {
-        let _ = std::fs::rename(fresh_key_path(&key, &public), &key);
-    }
-}
-
-/// What an environment may do after `--grant`: the effects named there, or with a `+` before each,
-/// what it may do now (`has`) and those as well.
-fn granted(has: &[String], given: &[&str]) -> R<Vec<String>> {
-    let more: Vec<&str> = given.iter().filter_map(|g| g.strip_prefix('+')).collect();
-    if more.is_empty() {
-        return Ok(given.iter().map(|g| g.to_string()).collect());
-    }
-    if more.len() < given.len() {
-        return Err(err("usage", "--grant takes everything the environment may do, as in Db,Log, or only what to add, as in +Log"));
-    }
-    let new = more.into_iter().filter(|g| !has.iter().any(|h| h == g)).map(str::to_string);
-    Ok(has.iter().cloned().chain(new).collect())
-}
-
-/// What an environment is set to serve, in numbers: "3 routes, 1 schedule".
-fn to_serve(routes: &shadow_deploy::records::Entries) -> String {
-    let schedules = routes.keys().filter(|k| shadow_runtime::schedule::is_schedule_key(k)).count();
-    let router = routes.get(shadow_runtime::router::ROUTER);
-    let named = routes.len() - schedules - usize::from(router.is_some());
-    let mut parts: Vec<String> = router.map(|f| format!("the routes of {f}")).into_iter().collect();
-    if named > 0 || router.is_none() {
-        parts.push(count(named, "route"));
-    }
-    if schedules > 0 {
-        parts.push(count(schedules, "schedule"));
-    }
-    parts.join(", ")
-}
-
-/// How to give an environment the secrets of the one it is made like: they are sealed to that one.
-fn secrets_to_set(env: &str, other: &str, extra: &Map<String, Value>) -> Vec<String> {
-    let Some(secrets) = extra.get("secrets").and_then(Value::as_object).filter(|s| !s.is_empty()) else { return vec![] };
-    let set = secrets.iter().map(|(name, s)| {
-        let to: Vec<&str> = s["for"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-        format!("  shadow secret set {env} {name}{}", to.iter().map(|o| format!(" --for {o}")).collect::<String>())
-    });
-    [format!("{other}'s secrets stay with {other}. For {env}:"), format!("  shadow secret keygen {env}")].into_iter().chain(set).collect()
-}
-
-async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
-    let since = iso_now();
-    let sub = a.pos.get(1).map(String::as_str).unwrap_or("");
-    let name = a.pos.get(2).cloned().unwrap_or_default();
-    let mut routes = shadow_deploy::records::Entries::new();
-    for r in a.all("route") {
-        let mut it = r.split('=');
-        let k = it.next().unwrap_or("").to_string();
-        let v = it.next().unwrap_or("").to_string();
-        routes.insert(k, v);
-    }
-    // --schedule "nightly=daily at 03:00 America/New_York=reports.nightly": kept beside the routes.
-    let mut scheduled: Vec<String> = vec![];
-    for s in a.all("schedule") {
-        let parts: Vec<&str> = s.splitn(3, '=').map(str::trim).collect();
-        let [sname, when, def] = parts[..] else {
-            return Err(err(
-                "usage",
-                format!("--schedule takes \"<name>=<when>=<function>\", as in --schedule \"nightly=daily at 03:00 UTC=reports.nightly\"; got '{s}'"),
-            ));
-        };
-        let sch = shadow_runtime::schedule::parse(when).map_err(|m| err("config", format!("schedule {sname}: {m}")))?;
-        scheduled.push(sname.to_string());
-        routes.insert(shadow_runtime::schedule::key_of(sname, &sch), def.to_string());
-    }
-    let unscheduled: Vec<String> = a.all("unschedule").iter().flat_map(|s| s.split(',')).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-    // --router app.router: the environment's routes come from app.router() as well, at each promote.
-    let router = shadow_runtime::router::ROUTER;
-    if let Some(f) = a.flag("router").map(str::trim) {
-        if f.is_empty() || f == "true" {
-            return Err(err("usage", "--router takes the name of a router function, as in --router app.router (--no-router stops using one)"));
-        }
-        routes.insert(router.to_string(), f.to_string());
-    }
-    // --request-steps 50000000 --job-steps default
-    let mut steps = vec![];
-    for of in limits::ALL {
-        if let Some(says) = a.flag(of.flag()) {
-            steps.push((of, limits::asked(of, says)?));
-        }
-    }
-    let grants = a.flags.get("grant").map(|gs| gs.iter().flat_map(|g| g.split(',')).map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>());
-    let who = ws.identity.clone();
-    match sub {
-        "create" => {
-            if a.on("strict")
-                && ws.envs.rule(&name).await?.is_none()
-                && let Err(code) = set_env_rule(ws, &name, a, json, RUN_AGAIN).await?
-            {
-                return Ok(code);
-            }
-            // Like another environment, and what is named here on top.
-            let mut own_secrets = vec![];
-            let mut first = SetConfig::default();
-            if let Some(other) = a.flag("like") {
-                first = ws.envs.like(other).await?;
-                routes = first.routes.take().into_iter().flatten().chain(routes).collect();
-                own_secrets = secrets_to_set(&name, other, &ws.envs.get(other).await?.map(|(r, _)| r.config.extra).unwrap_or_default());
-            }
-            let has = first.grants.unwrap_or_default();
-            let grants = grants.map_or(Ok(has.clone()), |g| granted(&has, &g))?;
-            let may_take = limits::with(&first.extra, &steps);
-            if routes.is_empty() {
-                let main = ws.envs.cb.ns_hash_of("main").await?;
-                let main = ws.envs.cb.get_ns(&main).await?;
-                if let Router::Is(name) = ws.envs.router_in(&main).await? {
-                    routes.insert(router.to_string(), name);
-                }
-            }
-            let extra = (!may_take.is_null()).then(|| (limits::KEY.to_string(), may_take)).into_iter().collect();
-            let r = ws.envs.create_with(&name, SetConfig { routes: Some(routes), grants: Some(grants), policy: None, extra }, &who).await?;
-            let strict = ws.envs.rule(&name).await?.is_some();
-            let warn = if !strict && regex::Regex::new(r"^prod(uction)?$").expect("a regex").is_match(&name) {
-                format!(
-                    "\nnote: anyone who works on this project can change {name}, agents too. To require a person's approval: shadow trust env {name} --strict{}",
-                    if ws.hub.is_some() { "" } else { " (needs a Hub)" }
-                )
-            } else {
-                String::new()
-            };
-            out(
-                json,
-                &format!(
-                    "created {name}{}: grants {{{}}}, {}{}{warn}{}",
-                    if strict { " (strict: changes need human approval)" } else { "" },
-                    r.config.grants.join(", "),
-                    to_serve(&r.config.routes),
-                    limits::told(&r.config).map(|limits| format!("\n{limits}")).unwrap_or_default(),
-                    own_secrets.iter().map(|l| format!("\n{l}")).collect::<String>()
-                ),
-                to_v(&r),
-            );
-        }
-        "set" => {
-            let (cur, _) = ws.envs.get(&name).await?.ok_or_else(|| err("missing", format!("no environment {name}")))?;
-            let new_routes = if a.has("route") || a.has("schedule") || a.has("unschedule") || a.has("router") || a.has("no-router") || a.has("unroute") {
-                let mut m = cur.config.routes.clone();
-                if a.on("no-router") && m.shift_remove(router).is_none() {
-                    return Err(err("missing", format!("{name} has no router")));
-                }
-                for r in a.all("unroute") {
-                    if shadow_runtime::schedule::is_schedule_key(r) || r == router || m.shift_remove(r.trim()).is_none() {
-                        return Err(err(
-                            "missing",
-                            format!(
-                                "{name} has no --route {r} (its routes: {})",
-                                m.keys().filter(|k| !shadow_runtime::schedule::is_schedule_key(k) && *k != router).cloned().collect::<Vec<_>>().join(", ")
-                            ),
-                        ));
-                    }
-                }
-                for n in &unscheduled {
-                    let before = m.len();
-                    m.retain(|k, _| shadow_runtime::schedule::split_key(k).is_none_or(|(sn, _)| sn != n));
-                    if m.len() == before {
-                        return Err(err("missing", format!("{name} has no schedule named {n}")));
-                    }
-                }
-                // A schedule set again under the same name replaces the old one.
-                m.retain(|k, _| shadow_runtime::schedule::split_key(k).is_none_or(|(sn, _)| !scheduled.iter().any(|x| x == sn)));
-                m.extend(routes);
-                m
-            } else {
-                cur.config.routes.clone()
-            };
-            let grants = grants.map_or(Ok(cur.config.grants.clone()), |g| granted(&cur.config.grants, &g))?;
-            let extra = if steps.is_empty() { Map::new() } else { Map::from_iter([(limits::KEY.to_string(), limits::with(&cur.config.extra, &steps))]) };
-            let change = SetConfig { routes: Some(new_routes), grants: Some(grants), policy: None, extra };
-            let r = match ws.envs.reconfigure(&name, change, &who, None).await {
-                Ok(r) => r,
-                Err(e) if e.code == "pending" => match finish_when_approved(ws, a, json, &e).await? {
-                    Change::Done(record) => *record,
-                    Change::Waits(code) => return Ok(code),
-                },
-                Err(e) => return Err(e),
-            };
-            let st = ws.envs.staged_routes(&r).await?;
-            let staged: Vec<String> = st
-                .added
-                .iter()
-                .map(|x| format!("+{x}"))
-                .chain(st.changed.iter().map(|x| format!("~{x}")))
-                .chain(st.removed.iter().map(|x| format!("-{x}")))
-                .collect();
-            let strict = ws.envs.rule(&name).await?.is_some();
-            let tail = if staged.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "\nstaged route changes (live at the next promote{}): {}",
-                    if strict { ", which needs a human's approval" } else { "" },
-                    staged.join(", ")
-                )
-            };
-            let done = if r.seq == cur.seq { format!("{name} is like that already") } else { format!("updated {name}") };
-            let of = |r: &EnvRecord| r.config.extra.get(limits::KEY).cloned().unwrap_or_default();
-            let may_take: String = limits::changes(&of(&cur), &of(&r)).iter().map(|line| format!("\n{line}")).collect();
-            let text = format!("{done}: grants {{{}}}{may_take}{tail}", r.config.grants.join(", "));
-            if r.seq != cur.seq && staged.is_empty() {
-                return Ok(servers::tell(ws, json, &text, to_v(&r), Done { record: &r, got: None, since: &since }, servers::HAS).await);
-            }
-            out(json, &text, to_v(&r));
-        }
-        "show" => {
-            let (r, _) = ws.envs.get(&name).await?.ok_or_else(|| err("missing", format!("no environment {name}")))?;
-            let trust = ws.envs.trust().await?;
-            let mut rule = trust.as_ref().and_then(|t| t.rule(&name).cloned());
-            if let (Some(rule), Some(ns)) = (rule.as_mut().filter(|r| !r.writes.is_empty()), &r.ns) {
-                let ns = ws.envs.cb.get_ns(ns).await?;
-                ws.envs.cb.load_ns(&ns).await?;
-                let names = TableNames::new(&ws.envs.cb, &ns);
-                rule.writes = rule.writes.iter().map(|made| names.called(made)).collect();
-            }
-            // Which values answer through an impl, as the evidence of the last promote names them.
-            let evidence = tables::evidence(&*ws.envs.cb.store, &r).await?;
-            let responds = evidence.and_then(|e| e.responds).unwrap_or_default();
-            let routed = shadow_deploy::env::routed_of(&mut ws.envs.cb, &r).await?;
-            let mut on = vec![];
-            if r.ns.is_some() && !json {
-                on.extend(standing::of(ws, &name, a.flag("on")).await?);
-                on.extend(servers::of(ws, &r).await);
-            }
-            let revoked = trust.as_ref().zip(r.key_id.as_deref()).and_then(|(t, key)| t.revoked_for(key));
-            out(json, &env_show(&look(ws), &name, &r, revoked, on, rule.as_ref(), &routed, &responds, a.on("routes")), to_v(&r));
-        }
-        "ls" | "" => return standing::environments(ws, a.flag("on"), json).await,
-        "finish" => {
-            let id = a.pos.get(3).cloned().unwrap_or_default();
-            if name.is_empty() || id.is_empty() {
-                return Err(err("usage", "shadow env finish <env> <request>"));
-            }
-            let id = requestcli::newest(ws, About::promotion(&name, &id)).await?.id();
-            let kind = ws.envs.pending(&name, &id).await?.map(|r| r.kind).unwrap_or_default();
-            let r = match ws.envs.finish(&name, &id, &who, None).await {
-                Err(e) if e.code == "pending" => match finish_when_approved(ws, a, json, &e).await? {
-                    Change::Done(record) => *record,
-                    Change::Waits(code) => return Ok(code),
-                },
-                r => r?,
-            };
-            adopt_env_key(ws, &r);
-            let look = look(ws);
-            let version = look.bold_version(r.ns.as_deref().unwrap_or_default());
-            let did = look.done(&match kind.as_str() {
-                "promote" => format!("{name} is now {version}"),
-                "rollback" => format!("{name} is back on {version}"),
-                _ => format!("{name} has the change"),
-            });
-            let (got, says) = match kind.as_str() {
-                "configure" => (None, servers::HAS),
-                _ => (tables::evidence(&*ws.store, &r).await.unwrap_or_default(), servers::RUNS),
-            };
-            return Ok(servers::tell(ws, json, &did, to_v(&r), Done { record: &r, got: got.as_ref(), since: &since }, says).await);
-        }
-        "rm" | "delete" => {
-            if name.is_empty() {
-                return Err(usage_error("env", 2));
-            }
-            let r = ws.envs.remove(&name, &who, a.on("force")).await?;
-            let look = look(ws);
-            let served = r.ns.as_deref().map(|ns| format!(", which served {}", look.version(ns))).unwrap_or_default();
-            let kept = look.dim(&format!("  Its data stays in data/{name}/: an environment made as {name} again starts with it."));
-            out(json, &format!("{}\n{kept}", look.done(&format!("Deleted {name}{served}"))), to_v(&r));
-        }
-        _ => return Err(err("usage", "env create|set|show|ls|rm|finish")),
-    }
-    Ok(0)
-}
-
-/// How many definitions `shadow ls` prints with their hashes and types, and how many of a
-/// router's routes `shadow env show` prints, before they are only named or counted: agents read
-/// all of it each time.
+/// How many definitions `shadow ls` prints with their hashes and types, before they are only named:
+/// agents read all of it each time.
 const LONG_LIST: usize = 60;
-const LONG_ROUTES: usize = 20;
-
-#[allow(clippy::too_many_arguments)]
-fn env_show(
-    look: &Look,
-    name: &str,
-    r: &EnvRecord,
-    revoked: Option<&str>,
-    on: Vec<String>,
-    rule: Option<&shadow_deploy::EnvRule>,
-    routed: &[shadow_deploy::records::Routed],
-    responds: &[shadow_deploy::records::Responds],
-    all_routes: bool,
-) -> String {
-    let through = |k: &str| responds.iter().find(|x| x.route == k).map(|x| format!("  answers through {}", x.impls.join(", "))).unwrap_or_default();
-    let serves = r.ns.as_deref().map_or("nothing yet".into(), |ns| look.version(ns));
-    let mut lines = vec![format!("{}  {serves}  {}", look.bold(name), look.dim(&format!("last changed by {}", look.who(&r.signer))))];
-    // It stays what it was, whoever has the key now. So people hear of it.
-    lines.extend(revoked.map(|why| format!("  the key of {} was revoked since: {}", look.who(&r.signer), shadow_core::text::line(why))));
-    lines.extend(on.iter().map(|on| format!("  {on}")));
-    lines.push(match rule {
-        Some(ru) => format!("  strict: approve {}, {}, rollback by {}", ru.asks(), shadow_deploy::util::people(ru.min), ru.rollback),
-        None => "  relaxed: no human approval needed".into(),
-    });
-    if let Some(ap) = r.approvals.as_ref().filter(|a| !a.is_empty()) {
-        let who: indexmap::IndexSet<&str> = ap.iter().map(|a| handle(&a.principal)).collect();
-        lines.push(format!("  approved by {}", who.into_iter().collect::<Vec<_>>().join(", ")));
-    }
-    lines.push(format!("  grants {{{}}}", r.config.grants.join(", ")));
-    lines.extend(limits::told(&r.config).map(|limits| format!("  {limits}")));
-    for (k, v) in &r.config.routes {
-        let shown = match shadow_runtime::schedule::split_key(k) {
-            Some((n, when)) => format!("schedule {n}: {when} -> {v}"),
-            None if k == shadow_runtime::router::ROUTER => format!("takes its routes from {v}"),
-            None => format!("{k} -> {v}"),
-        };
-        lines.push(format!("  {shown}{}{}", if r.entries.contains_key(k) { "" } else { "  (staged: live at the next promote)" }, through(k)));
-    }
-    let from_router = |k: &str| routed.iter().find(|x| x.route == k && r.config.routes.get(shadow_runtime::router::ROUTER) == Some(&x.router));
-    let live = r.entries.keys().filter(|k| !r.config.routes.contains_key(*k) && from_router(k).is_some()).count();
-    let counted = live > LONG_ROUTES && !all_routes;
-    if counted {
-        lines.push(format!("  {live} routes from the router: `shadow env show {name} --routes` lists what runs for each"));
-    }
-    for k in r.entries.keys() {
-        if r.config.routes.contains_key(k) || (counted && from_router(k).is_some()) {
-            continue;
-        }
-        match routed.iter().find(|x| x.route == *k) {
-            Some(x) => {
-                let gone = if r.config.routes.get(shadow_runtime::router::ROUTER) == Some(&x.router) {
-                    ""
-                } else {
-                    "  (staged removal: its router is gone at the next promote)"
-                };
-                lines.push(format!("  {k}  {}{}{gone}", x.describe(), through(k)));
-            }
-            None => lines.push(format!("  {k}  (staged removal: gone at the next promote)")),
-        }
-    }
-    // Secrets by name: where each may go and who sealed it, never a value.
-    if let Some(pk) = shadow_deploy::secrets::env_public_key(r) {
-        lines.push(format!("  secrets sealed to X-Wing key {}", shadow_deploy::secrets::key_fingerprint(&pk)));
-    }
-    for (n, s) in shadow_deploy::secrets::refs_of(r) {
-        lines.push(format!("  secret {n}  for {}  set by {}", s.allowed.join(", "), look.who(&s.by)));
-    }
-    // The one before first, as `shadow rollback` goes back to that. A version is there again for
-    // each change of its routes.
-    let before = |h: &String| if Some(h) == r.ns.as_ref() { "its earlier routes".into() } else { look.version(h) };
-    let earlier: indexmap::IndexSet<String> = r.history.iter().rev().map(before).collect();
-    if !earlier.is_empty() {
-        let earlier = look.names(&earlier.into_iter().collect::<Vec<_>>(), 17);
-        lines.push(format!("  can go back to {earlier}  {}", look.dim(&format!("(shadow rollback {name})"))));
-    }
-    let left: Vec<String> = r.rolled_back.iter().rev().map(|h| look.version(h)).collect();
-    if !left.is_empty() {
-        lines.push(format!("  was rolled back from {}  {}", look.names(&left, 23), look.dim(&format!("(shadow forward {name})"))));
-    }
-    lines.join("\n")
-}
 
 /// Who approves here: `--by`, the person this workspace acts as, or the one whose key it knows.
 fn approver(ws: &Workspace, a: &Args) -> R<String> {
@@ -2354,47 +1815,8 @@ async fn approve_command(ws: &mut Workspace, a: &Args, words: &[String], json: b
             out(json, &done(&ap.principal, title, &approve::finish_with(&env, &id)), to_v(&ap));
             Ok(0)
         }
-        About::Trust(id) => sign_trust_change(ws, a, &id, json).await,
+        About::Trust(id) => trustcli::sign(ws, a, &id, json).await,
     }
-}
-
-async fn agent_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
-    let p = |i: usize| a.pos.get(i).map(String::as_str).unwrap_or("");
-    if p(1) != "enroll" || p(2).is_empty() {
-        return Err(err("usage", "shadow agent enroll <agent:name> [--scopes env:staging] [--ttl 30d]"));
-    }
-    let principal = p(2).to_string();
-    if !principal.starts_with("agent:") {
-        return Err(err("usage", "agent principals look like agent:name"));
-    }
-    let who = ws.identity.clone();
-    let trust = match approve::trust_log(ws, a, json, &who).await? {
-        Ok(t) => t,
-        Err(code) => return Ok(code),
-    };
-    let mut agent = ws.envs.keys.ensure(&principal).await?;
-    if trust.is_over(&agent.key_id) {
-        agent = ws.envs.keys.renew(&principal).await?;
-    }
-    let scopes: Vec<String> = a.flag("scopes").unwrap_or("").split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
-    let ends = shadow_deploy::util::now_ms() + parse_ttl(a.flag("ttl").unwrap_or("30d"))?;
-    // Without scopes it isn't limited to some environments. An empty list would leave it none.
-    let key = key_for(&agent, "agent", (!scopes.is_empty()).then_some(scopes), Some(shadow_deploy::util::iso(ends)))?;
-    let mut op = Map::new();
-    op.insert("op".into(), json!("enroll"));
-    op.insert("key".into(), to_v(&key));
-    let entry = trust.next(op, &ws.identity);
-    let others = approvers(ws, a, a.flag("key")).await?;
-    let mut signers: Vec<&dyn Sign> = vec![&agent];
-    signers.extend(others.iter().map(|s| s.as_ref()));
-    let r = sign_and_land(ws.store.as_ref(), &trust, entry, &signers).await?;
-    let r = match approve::trust_change(ws, a, json, r, approve::ONCE).await? {
-        Ok(r) => r,
-        Err(code) => return Ok(code),
-    };
-    let day = shadow_deploy::util::day(ends);
-    out(json, &format!("{principal} is enrolled until {day}. {}\nIts key is in {}/keys.", key.scopes_in_words(), ws.root.display()), to_v(&r));
-    Ok(0)
 }
 
 /// The database drivers this binary has, by URL scheme.
@@ -2843,6 +2265,7 @@ async fn serve_command(ws: &mut Workspace, a: &Args) -> R<u8> {
         }
     };
     let Some((record, _)) = fresh.envs.get(&env).await? else { return Err(err("missing", format!("no environment {env}"))) };
+    secretcli::adopt_env_key(ws, &record);
     if data.is_none() && !workspace::code_is_local(Some(&ws.root)) {
         say_where_data_is(&said, &fresh, &env, shared).await;
     }
@@ -2862,7 +2285,7 @@ async fn serve_command(ws: &mut Workspace, a: &Args) -> R<u8> {
         std::fs::read_to_string(f).map_err(|e| err("usage", format!("--env-key-file {}: {e}", f.display())))?;
     }
     let env_key = workspace::env_var("SHADOW_ENV_KEY").map(|k| k.trim().to_string()).filter(|_| named.is_none());
-    let env_key_file = Some(named.unwrap_or_else(|| env_key_path(&ws.root, &env)));
+    let env_key_file = Some(named.unwrap_or_else(|| secretcli::env_key_path(&ws.root, &env)));
     let mut opts = shadow_server::ServeOptions {
         host: a.flag("host").unwrap_or(DEFAULT_HOST).to_string(),
         port,
@@ -3021,386 +2444,6 @@ async fn finish_when_approved(ws: &mut Workspace, a: &Args, json: bool, e: &Shad
     let env = e.detail.get("env").and_then(Value::as_str).unwrap_or_default().to_string();
     let who = ws.identity.clone();
     approve::change(ws, a, json, e, None, async |ws: &mut Workspace, id: &str| ws.envs.finish(&env, id, &who, None).await).await
-}
-
-/// Humans who sign trust changes from this machine: --by/--key, or the configured keys;
-/// under a development root, a software human key held here.
-async fn approvers(ws: &mut Workspace, a: &Args, key: Option<&str>) -> R<Vec<Box<dyn Sign>>> {
-    let hk = human_keys(ws);
-    let by = a.flag("by").map(str::to_string).or_else(|| {
-        if ws.identity.starts_with("human:") && (hk.contains_key(&ws.identity) || key.is_some()) {
-            Some(ws.identity.clone())
-        } else {
-            hk.keys().next().cloned()
-        }
-    });
-    let Some(by) = by else {
-        let Some(t) = ws.envs.trust().await? else { return Ok(vec![]) };
-        if !t.dev {
-            return Ok(vec![]);
-        }
-        let mut cands = vec![ws.identity.clone()];
-        cands.extend(t.human_principals());
-        let mine = cands.into_iter().find(|p| p.starts_with("human:") && ws.envs.keys.has(p) && !t.keys_of(p).is_empty());
-        return Ok(match mine {
-            Some(p) => vec![human_signer(ws, &p, None).await?],
-            None => vec![],
-        });
-    };
-    Ok(vec![human_signer(ws, &by, key).await?])
-}
-
-/// The names that these tables were made with, which they keep when they are renamed.
-async fn made_as(ws: &mut Workspace, env: &str, branch: &str, tables: &[String]) -> R<Vec<String>> {
-    let mut versions = vec![ws.envs.cb.ns_hash_of(branch).await?];
-    versions.extend(ws.envs.get(env).await?.and_then(|(cur, _)| cur.ns));
-    let mut names = vec![];
-    for h in versions {
-        let ns = ws.envs.cb.get_ns(&h).await?;
-        ws.envs.cb.load_ns(&ns).await?;
-        names.push(TableNames::new(&ws.envs.cb, &ns));
-    }
-    let mut out: Vec<String> = vec![];
-    for t in tables {
-        let Some(made) = names.iter().find_map(|n| n.made(t)) else {
-            let (all, mut e) = (names[0].all(), err("missing", format!("{branch} has no table '{t}'")));
-            match close_matches(t, &all).first() {
-                Some(c) => e.help.push(Help::msg(format!("a table with a similar name exists: `{c}`"))),
-                None if !all.is_empty() => e.notes.push(format!("tables: {}", all.join(", "))),
-                None => {}
-            }
-            return Err(e);
-        };
-        if made != t && table_library(made).is_none() {
-            eprintln!("The table {t} was made as {made}. The rule keeps that name, so it holds however the table is renamed.");
-        }
-        if !out.iter().any(|x| x == made) {
-            out.push(made.to_string());
-        }
-    }
-    Ok(out)
-}
-
-/// Says in the trust log what changes to `env` need. Err(code): nobody can approve changes here
-/// yet, and the command said how to set that up.
-async fn set_env_rule(ws: &mut Workspace, env: &str, a: &Args, json: bool, later: &str) -> R<Result<Landed, u8>> {
-    let num = |k: &str| a.flag(k).map(|v| v.parse::<i64>().map_err(|_| err("usage", format!("--{k} takes a number, not {v}")))).transpose();
-    let mut rule = if a.on("relaxed") {
-        None
-    } else {
-        Some(env_rule(RuleFlags {
-            approve: a.flag("approve").map(str::to_string),
-            writes: a.all("writes").iter().flat_map(|w| w.split(',')).map(str::trim).filter(|w| !w.is_empty()).map(str::to_string).collect(),
-            min: num("min")?,
-            irreversible_min: num("irreversible-min")?,
-            not_initiator: if a.on("not-initiator") { Some(true) } else { None },
-            rollback: a.flag("rollback").map(str::to_string),
-        })?)
-    };
-    if let Some(r) = rule.as_mut().filter(|r| !r.writes.is_empty()) {
-        r.writes = made_as(ws, env, a.flag("on").unwrap_or("main"), &r.writes).await?;
-    }
-    if let Some(r) = rule.as_mut()
-        && let Some(cur) = ws.store.get(&format!("refs/env/{env}")).await.map_err(|e| err("store", e.to_string()))?
-        && let Ok(rec) = serde_json::from_str::<EnvRecord>(&cur.body)
-    {
-        r.adopt = adoption_of(&rec);
-    }
-    // Setting up who approves takes a person's time, so it comes once the rule is known to be right.
-    let who = ws.identity.clone();
-    let trust = match approve::trust_log(ws, a, json, &who).await? {
-        Ok(t) => t,
-        Err(code) => return Ok(Err(code)),
-    };
-    let mut op = Map::new();
-    op.insert("op".into(), json!("env"));
-    op.insert("env".into(), json!(env));
-    op.insert("rule".into(), rule.as_ref().map(to_v).unwrap_or(Value::Null));
-    let entry = trust.next(op, &ws.identity);
-    let signers = approvers(ws, a, a.flag("key")).await?;
-    let refs: Vec<&dyn Sign> = signers.iter().map(|s| s.as_ref()).collect();
-    if let Some(r) = rule.filter(|_| !refs.is_empty()) {
-        if let Some(serves) = &r.adopt {
-            let after = if r.approve == "widening" { "" } else { "; every change after it needs approval" };
-            eprintln!("{env} already serves {}. Signing this also approves that version as it is{after}.", term::aside().version(&serves.ns));
-        }
-        for line in approved_with(&mut ws.envs.cb, &trust, &entry).await? {
-            eprintln!("  {line}");
-        }
-    }
-    let r = sign_and_land(ws.store.as_ref(), &trust, entry, &refs).await?;
-    approve::trust_change(ws, a, json, r, later).await
-}
-
-/// `shadow trust branch <name> [--approvals N] [--always] [--not-initiator] | --off`: which changes get
-/// into a branch only through a merge request that people approved.
-async fn set_branch_rule(ws: &mut Workspace, branch: &str, a: &Args, json: bool) -> R<u8> {
-    if !shadow_deploy::trust::branch_name_ok(branch) {
-        return Err(err("usage", "shadow trust branch <branch> [--approvals N] [--always] [--not-initiator] | --off"));
-    }
-    let min = a.flag("approvals").map(|v| v.parse::<i64>().map_err(|_| err("usage", "--approvals takes a number"))).transpose()?.unwrap_or(1);
-    let when = if a.on("always") { "always".into() } else { "agent".into() };
-    let rule = (!a.on("off")).then(|| shadow_deploy::BranchRule { when, min, not_initiator: a.on("not-initiator").then_some(true) });
-    let who = ws.identity.clone();
-    let trust = match approve::trust_log(ws, a, json, &who).await? {
-        Ok(t) => t,
-        Err(code) => return Ok(code),
-    };
-    let mut op = Map::new();
-    op.insert("op".into(), json!("branch"));
-    op.insert("branch".into(), json!(branch));
-    op.insert("rule".into(), json!(rule));
-    let entry = trust.next(op, &who);
-    let signers = approvers(ws, a, a.flag("key")).await?;
-    let refs: Vec<&dyn Sign> = signers.iter().map(|s| s.as_ref()).collect();
-    let r = sign_and_land(ws.store.as_ref(), &trust, entry, &refs).await?;
-    landed(ws, a, json, r).await
-}
-
-/// Say how a trust change went, after waiting for the people it needs when someone is here to.
-async fn landed(ws: &mut Workspace, a: &Args, json: bool, r: Landed) -> R<u8> {
-    match approve::trust_change(ws, a, json, r, approve::ONCE).await? {
-        Ok(r) => out(json, &r.message, to_v(&r)),
-        Err(code) => return Ok(code),
-    }
-    Ok(0)
-}
-
-/// Sign a change to the trust log that waits.
-async fn sign_trust_change(ws: &mut Workspace, a: &Args, id: &str, json: bool) -> R<u8> {
-    let trust = ws.envs.trust().await?.ok_or_else(|| err("usage", "this store has no trust root yet: shadow trust init"))?;
-    let (se, _) = load_pending_trust(ws.store.as_ref(), id).await?.ok_or_else(|| err("missing", format!("no pending trust change {id}")))?;
-    let entry = renew::as_of_now(ws.store.as_ref(), &se.entry).await?;
-    let what = approve::what_it_does(ws, &trust, &entry).await?.join("\n");
-    if json {
-        eprintln!("{what}\n")
-    } else {
-        println!("{what}\n")
-    }
-    let signers = approvers(ws, a, a.flag("key")).await?;
-    let refs: Vec<&dyn Sign> = signers.iter().map(|s| s.as_ref()).collect();
-    let r = sign_and_land(ws.store.as_ref(), &trust, entry, &refs).await?;
-    landed(ws, a, json, r).await
-}
-
-async fn trust_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
-    let sub = a.pos.get(1).map(String::as_str);
-    let p = |i: usize| a.pos.get(i).map(String::as_str).unwrap_or("");
-    if sub == Some("init") {
-        let me = ws.hub.is_some().then_some(ws.identity.as_str());
-        let principal = a
-            .flag("human")
-            .or(me)
-            .filter(|h| h.starts_with("human:"))
-            .ok_or_else(|| err("usage", "shadow trust init --human human:you --key ~/.ssh/id_ed25519_sk  (or --dev)"))?
-            .to_string();
-        let dev = a.on("dev");
-        let holders: Vec<Box<dyn Sign>> = if dev {
-            vec![Box::new(ws.envs.keys.ensure(&principal).await?)]
-        } else {
-            let files = a.all("key");
-            if files.is_empty() && ws.hub.is_some() {
-                if ws.envs.trust().await?.is_some() {
-                    return Err(err("exists", "this store already has a trust root: shadow trust show"));
-                }
-                return Ok(match approve::trust_log(ws, a, json, &principal).await? {
-                    Ok(t) => {
-                        out(json, &describe_trust(&t), json!({ "root": t.root }));
-                        0
-                    }
-                    Err(code) => code,
-                });
-            }
-            if files.is_empty() {
-                return Err(err(
-                    "usage",
-                    "give at least one security key with --key ~/.ssh/id_ed25519_sk (make one with: ssh-keygen -t ed25519-sk -O verify-required)",
-                ));
-            }
-            let hs = files
-                .iter()
-                .map(|f| SshKeygenSigner::new(&principal, &expand_home(f).to_string_lossy()).map(|s| Box::new(s) as Box<dyn Sign>))
-                .collect::<R<Vec<_>>>()?;
-            if files.len() == 1 {
-                eprintln!("tip: enroll a second (backup) key now, so losing one key does not lock you out: shadow trust add-key {principal} --key <backup>");
-            }
-            hs
-        };
-        let refs: Vec<&dyn Sign> = holders.iter().map(|h| h.as_ref()).collect();
-        let threshold = a.flag("threshold").and_then(|t| t.parse().ok());
-        let t = trust_init(ws.store.as_ref(), &refs, dev, threshold).await?;
-        ws.config.insert("trustRoot".into(), json!(t.root));
-        if !ws.config.contains_key("identity") {
-            ws.config.insert("identity".into(), json!(principal));
-        }
-        if !dev && let Some(f) = a.all("key").first() {
-            let mut hk = human_keys(ws);
-            hk.insert(principal.clone(), json!(expand_home(f).to_string_lossy()));
-            ws.config.insert("humanKeys".into(), Value::Object(hk));
-        }
-        write_config(&ws.root, &ws.config)?;
-        out(
-            json,
-            &format!(
-                "{}\npinned in {}/config.json. Give this root to every machine that verifies: SHADOW_TRUST_ROOT={}",
-                describe_trust(&t),
-                ws.root.display(),
-                t.root
-            ),
-            json!({ "root": t.root }),
-        );
-        return Ok(0);
-    }
-    // These set up who can approve first, when nobody can yet.
-    match sub {
-        Some("env") => {
-            let env = p(2).to_string();
-            return match set_env_rule(ws, &env, a, json, approve::ONCE).await? {
-                Ok(r) => landed(ws, a, json, r).await,
-                Err(code) => Ok(code),
-            };
-        }
-        Some("branch") => return set_branch_rule(ws, p(2), a, json).await,
-        _ => {}
-    }
-    let trust = ws.envs.trust().await?.ok_or_else(|| err("usage", "this store has no trust root yet: shadow trust init"))?;
-    match sub {
-        None | Some("show") => {
-            let data = json!({ "root": trust.root, "seq": trust.seq, "keys": trust.keys.values().collect::<Vec<_>>(), "envs": to_v(&trust.envs), "branches": to_v(&trust.branches), "policy": to_v(&trust.policy), "dev": trust.dev });
-            out(json, &describe_trust(&trust), data);
-            Ok(0)
-        }
-        Some("pending") => {
-            let list = list_pending_trust(ws.store.as_ref(), &trust).await?;
-            let mut lines = vec![];
-            for x in &list {
-                let e = renew::as_of_now(ws.store.as_ref(), &x.se.entry).await?;
-                let what = trust.describe_change(&e).into_iter().next().unwrap_or_default();
-                lines.push(format!("{}  {what}  by {}{}", x.id, e["by"].as_str().unwrap_or(""), approve::so_far(&trust, &e, &x.se)));
-                let said = comments::read(ws.store.as_ref(), &About::Trust(x.id.clone())).await?;
-                lines.extend(said.iter().flat_map(|c| talk(&look(ws), c)).map(|l| format!("    {l}")));
-            }
-            out(json, &if lines.is_empty() { "(nothing waiting)".into() } else { lines.join("\n") }, to_v(&list));
-            Ok(0)
-        }
-        Some("sign") => {
-            let id = requestcli::newest(ws, About::Trust(p(2).into())).await?.id();
-            sign_trust_change(ws, a, &id, json).await
-        }
-        Some("add-key") => {
-            let principal = p(2);
-            let keys = a.all("key");
-            if principal.starts_with("human:")
-                && keys.is_empty()
-                && let Some(h) = &ws.hub
-            {
-                let link = h.enroll_link(principal, false).await.map_err(|e| err("store", e.to_string()))?;
-                out(json, &format!("Open this link where you'll use the new passkey:\n  {link}"), json!({}));
-                return Ok(0);
-            }
-            let (true, Some(first)) = (principal.starts_with("human:"), keys.first()) else {
-                return Err(err("usage", "shadow trust add-key <human:name> --key <key handle>"));
-            };
-            let new_key = SshKeygenSigner::new(principal, &expand_home(first).to_string_lossy())?;
-            let mut op = Map::new();
-            op.insert("op".into(), json!("enroll"));
-            op.insert("key".into(), to_v(&key_for(&new_key, "human", None, None)?));
-            let entry = trust.next(op, &ws.identity);
-            let others = approvers(ws, a, keys.get(1).map(String::as_str)).await?;
-            let mut refs: Vec<&dyn Sign> = vec![&new_key];
-            refs.extend(others.iter().filter(|s| s.key_id() != new_key.key_id()).map(|s| s.as_ref()));
-            let r = sign_and_land(ws.store.as_ref(), &trust, entry, &refs).await?;
-            landed(ws, a, json, r).await
-        }
-        Some("revoke") => {
-            let mut op = Map::new();
-            op.insert("op".into(), json!("revoke"));
-            op.insert("keyId".into(), json!(p(2)));
-            op.insert("reason".into(), json!(a.flag("reason").unwrap_or("revoked")));
-            let entry = trust.next(op, &ws.identity);
-            let signers = approvers(ws, a, a.flag("key")).await?;
-            let refs: Vec<&dyn Sign> = signers.iter().map(|s| s.as_ref()).collect();
-            let r = sign_and_land(ws.store.as_ref(), &trust, entry, &refs).await?;
-            landed(ws, a, json, r).await
-        }
-        Some("hub" | "gate") => {
-            let key = if a.on("none") {
-                None
-            } else if a.on("next") {
-                // The hybrid key a hub with an Ed25519-only key is ready to move to: it signs with
-                // it from the moment this entry lands, and signs its records again.
-                let info = ws.store.describe().await.ok();
-                match info.as_ref().and_then(|i| i.next_hub_key.clone()) {
-                    Some(k) => Some(k),
-                    None => {
-                        let now = info.and_then(|i| i.hub_key).unwrap_or_else(|| "none".into());
-                        return Err(err("usage", format!("this store has no next hub key to move to (its hub key is {now})")));
-                    }
-                }
-            } else {
-                match a.pos.get(2) {
-                    Some(k) => Some(k.clone()),
-                    None => ws.store.describe().await.ok().and_then(|i| i.hub_key),
-                }
-            };
-            if key.is_none() && !a.on("none") {
-                return Err(err("usage", "this store reports no hub key; give one (shadow trust hub ed25519:...) or --none"));
-            }
-            let mut op = Map::new();
-            op.insert("op".into(), json!("hub"));
-            op.insert("key".into(), json!(key));
-            let entry = trust.next(op, &ws.identity);
-            let signers = approvers(ws, a, a.flag("key")).await?;
-            let refs: Vec<&dyn Sign> = signers.iter().map(|s| s.as_ref()).collect();
-            let r = sign_and_land(ws.store.as_ref(), &trust, entry, &refs).await?;
-            landed(ws, a, json, r).await
-        }
-        Some("algorithms") => {
-            // shadow trust algorithms [--human a,b] [--agent a,b] [--hub a,b] [--retire a] [--distrust a]
-            //   [--allow a] [--require-post-quantum on|off] [--any]
-            let mut pol = if a.on("any") { AlgPolicy::default() } else { trust.policy.algorithms.clone().unwrap_or_default() };
-            let list = |v: &str| v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect::<Vec<_>>();
-            for (flag, slot) in [("human", &mut pol.human), ("agent", &mut pol.agent), ("hub", &mut pol.hub)] {
-                match a.flag(flag) {
-                    Some("any") => *slot = None,
-                    Some(v) => *slot = Some(list(v)),
-                    None => {}
-                }
-            }
-            for v in a.all("retire") {
-                pol.retired.extend(list(v));
-            }
-            for v in a.all("distrust") {
-                pol.distrusted.extend(list(v));
-            }
-            let back = a.allowed();
-            pol.retired.retain(|x| !back.contains(x));
-            pol.distrusted.retain(|x| !back.contains(x));
-            pol.retired.dedup();
-            pol.distrusted.dedup();
-            match a.flag("require-post-quantum") {
-                Some("on" | "true" | "yes") => pol.require_post_quantum = true,
-                Some("off" | "false" | "no") => pol.require_post_quantum = false,
-                Some(v) => return Err(err("usage", format!("--require-post-quantum on|off, not {v}"))),
-                None => {}
-            }
-            pol.validate().map_err(|e| err("usage", e))?;
-            if trust.policy.algorithms.as_ref() == Some(&pol) || (trust.policy.algorithms.is_none() && pol == AlgPolicy::default()) {
-                out(json, &format!("algorithms: {} (unchanged)", describe_algorithms(&pol)), to_v(&pol));
-                return Ok(0);
-            }
-            let mut op = Map::new();
-            op.insert("op".into(), json!("policy"));
-            let value = if pol == AlgPolicy::default() { Value::Null } else { to_v(&pol) };
-            op.insert("policy".into(), json!({ "algorithms": value }));
-            let entry = trust.next(op, &ws.identity);
-            let signers = approvers(ws, a, a.flag("key")).await?;
-            let refs: Vec<&dyn Sign> = signers.iter().map(|s| s.as_ref()).collect();
-            let r = sign_and_land(ws.store.as_ref(), &trust, entry, &refs).await?;
-            landed(ws, a, json, r).await
-        }
-        _ => Err(err("usage", "shadow trust init|show|pending|sign|add-key|revoke|env|branch|hub|algorithms")),
-    }
 }
 
 async fn verify(dir: PathBuf) -> R<()> {

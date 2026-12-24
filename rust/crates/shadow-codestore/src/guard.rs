@@ -400,7 +400,8 @@ impl GuardedStore {
             return Err(guard(format!("refs/env/{env}: not an environment name")));
         }
         if self.trust().await?.is_some_and(|t| t.rule(env).is_some()) {
-            return Err(guard(format!("{env} is strict: the trust log names it, so it can't be deleted. Make it relaxed there first")));
+            let off = format!("shadow env set {env} --approvals 0");
+            return Err(guard(format!("changes to {env} need approvals, so it can't be deleted as it is. `{off}` takes that off first")));
         }
         let key = format!("refs/env/{env}");
         let known = self.high(env);
@@ -872,7 +873,7 @@ impl GuardedStore {
             }
             if t.dev && !self.opts.allow_dev_root {
                 return Err(guard(
-                    "a development root (software keys that count as human) can't be made through a hub: make the root with a security key or a passkey",
+                    "a Hub takes no key that is only a file for someone who approves: `shadow trust init` uses a passkey, and `--key <file>` a security key",
                 ));
             }
             return Ok(());
@@ -939,11 +940,11 @@ impl GuardedStore {
         }
         let Some(rule) = trust.rule(env) else { return Ok(()) };
         if next.v != 2 {
-            return Err(guard(format!("{env} is strict: records must carry approvals (v2)")));
+            return Err(guard(format!("changes to {env} need approvals, so its record must carry them (v2)")));
         }
         let Some(old) = old else {
             if next.ns.is_some() || !next.entries.is_empty() {
-                return Err(guard(format!("{env} is strict: it starts empty, and its first promotion needs approval")));
+                return Err(guard(format!("changes to {env} need approvals, so it starts empty and its first promote waits for them")));
             }
             return Ok(());
         };
@@ -999,7 +1000,7 @@ impl GuardedStore {
         );
         if !cover.ok {
             return Err(guard(format!(
-                "{env} is strict and this change needs {} ({}); it carries {}{}",
+                "this change to {env} needs {} ({}); it carries {}{}",
                 count(need.min, "human approval"),
                 need.reasons.join("; "),
                 cover.humans.len(),

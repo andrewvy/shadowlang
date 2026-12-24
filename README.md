@@ -7,7 +7,7 @@ A prototype agent-native language where the codebase is a live, content-addresse
 
 **Shadowlang is not a general-purpose programming language.** It is a language and runtime for building web applications: routes, pages, live views, typed tables and background jobs are built in, and the runtime serves them.
 
-Code lives in a store of definitions kept by hash, not in files. Every function's type says what it does to the outside world, and environments grant those effects. Shipping a version means moving a signed pointer, and every deploy shows exactly what the new code can do that the old code couldn't. On a strict environment, that change waits for a person to approve it with their own passkey or security key. Agents and people work on the same codebase under those rules.
+Code lives in a store of definitions kept by hash, not in files. Every function's type says what it does to the outside world, and environments grant those effects. Shipping a version means moving a signed pointer, and every deploy shows exactly what the new code can do that the old code couldn't. An environment can ask for approvals, and then such a change waits for a person, who gives theirs with a passkey or security key. Agents and people work on the same codebase under those rules.
 
 Shadowlang borrows code-by-hash from Unison and builds on decades of work on effect systems. What it adds is one system that owns the code, the permissions, the data and the deploy, so those pieces can check each other.
 
@@ -103,7 +103,7 @@ curl -X POST localhost:8080/notes/1 -d "buy milk"     # saved 1
 
 `promote` refuses it for the same reason. A new effect is caught the same way. If the agent makes `notes.add` post to a chat webhook with `Http.send`, `prod` refuses `Net<https://chat.example>`, and `check` warns that a rollback can't undo what it sends.
 
-On a strict environment, that waits for a person, who approves the version and its new grant together. The agent can type any name it likes, but it can't touch your security key. You approve the exact change from your own device, and the approval names the code, the routes and the new host or effect. That diff is short enough to read, and it is the whole of what you need to check.
+Where `prod` asks for approvals, that waits for a person, who approves the version and its new grant together. The agent can type any name it likes, but it can't touch your security key. You approve the exact change from your own device, and the approval names the code, the routes and the new host or effect. That diff is short enough to read, and it is the whole of what you need to check.
 
 ## What else it's like
 

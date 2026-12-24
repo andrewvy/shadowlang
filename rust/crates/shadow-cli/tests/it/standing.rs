@@ -51,7 +51,8 @@ fn environments_and_branches_say_how_far_behind_main_they_are() {
         listed(w, &["env", "ls", "--on", "agent/next"]),
         ["dev  V  agent/next, up to date  Say goodbye", "prod  V  agent/next, 1 behind  Greet people", "staging  nothing yet"]
     );
-    assert!(ok(w, &["env", "show", "prod"]).lines().nth(1) == Some("  main, 1 behind: Greet people"));
+    let shown = ok(w, &["env", "show", "prod"]);
+    assert!(shown.lines().next().is_some_and(|l| l.starts_with("prod  ") && l.ends_with("  main, 1 behind  Greet people")), "{shown}");
 
     let all: Value = serde_json::from_str(&ok(w, &["env", "ls", "--json"])).unwrap();
     let ns = all[1]["ns"].as_str().unwrap();

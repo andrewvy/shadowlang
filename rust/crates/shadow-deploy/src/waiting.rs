@@ -6,6 +6,7 @@ use crate::compare::History;
 use crate::env::{Environments, config_evidence, get_json, known_request};
 use crate::limits;
 use crate::lineage::{Moves, Step};
+use crate::look::Look;
 use crate::propose::list_pending_trust;
 use crate::records::{Approval, ConfigChange, EnvRecord, Evidence, Needs, PendingRequest, record_hash_is};
 use crate::renew::as_of_now;
@@ -15,7 +16,6 @@ use crate::{Result, err, store_err};
 use futures::future::join_all;
 use serde::Serialize;
 use serde_json::{Map, Value};
-use shadow_core::short_hash;
 use shadow_store::PARALLEL_READS;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -131,7 +131,7 @@ fn some_of(names: &[String]) -> String {
 /// `Roll back "Say hello in the chat" on prod`, `Let prod use Clock`.
 pub fn title(r: &PendingRequest, cur: &EnvRecord, moves: &Moves) -> String {
     let env = &r.env;
-    let version = r.ns.as_deref().map(short_hash).unwrap_or_default();
+    let version = r.ns.as_deref().map(|ns| Look::default().version(ns)).unwrap_or_default();
     let newest = |some: &[Step]| {
         let (first, rest) = some.split_first()?;
         let more = if rest.is_empty() { String::new() } else { format!(" and {} more", rest.len()) };
@@ -143,6 +143,8 @@ pub fn title(r: &PendingRequest, cur: &EnvRecord, moves: &Moves) -> String {
         (_, Some((first, more)), _) => format!("Promote {env}: {first}{more}"),
         (_, None, Some((first, more))) => format!("Roll back \"{first}\"{more} on {env}"),
         ("rollback", ..) => format!("Roll {env} back to {version}"),
+        // The code that it has, with other permissions.
+        _ if r.ns == cur.ns => configures(env, &config_evidence(cur, &r.config)),
         _ => format!("Promote {version} to {env}"),
     }
 }
@@ -160,8 +162,12 @@ pub fn configures(env: &str, e: &Evidence) -> String {
         }
     }
     if let Some(c) = &e.config_change {
-        does.extend(sealing_key(env, c).map(|t| ("key", t)));
-        does.extend(["secrets", "settings"].into_iter().filter_map(|k| Some((k, each(env, k, c)?))));
+        let secrets = each(env, "secrets", c);
+        // The first secret comes with the key that all of them are sealed to.
+        let key = sealing_key(env, c).filter(|_| secrets.is_none() || c.before.get("secretsKey").is_some_and(|k| !k.is_null()));
+        does.extend(key.map(|t| ("key", t)));
+        does.extend(secrets.map(|t| ("secrets", t)));
+        does.extend(each(env, "settings", c).map(|t| ("settings", t)));
         let of = |v: &Map<String, Value>| v.get(limits::KEY).cloned().unwrap_or_default();
         does.extend(limits::title(env, &of(&c.before), &of(&c.after)).map(|t| (limits::KEY, t)));
     }

@@ -41,12 +41,14 @@ enum Next {
 /// `now`, changed as `was` is to become `asked`. Err: why nothing of that is asked for again.
 pub fn reapply(was: &EnvConfig, asked: &EnvConfig, now: &EnvConfig) -> std::result::Result<EnvConfig, String> {
     let [w, a, n] = [was, asked, now].map(object);
-    // A secret is sealed to the environment's key: neither changes under the other.
+    // A secret is sealed to the environment's key: neither changes under the other. The first two
+    // of an environment can both bring the one key that they are sealed to.
     let changed = |c: &Map<String, Value>, k: &str| c.get(k) != w.get(k);
-    if changed(&a, "secrets") && changed(&n, "secretsKey") {
+    let one_key = a.get("secretsKey") == n.get("secretsKey");
+    if !one_key && changed(&a, "secrets") && changed(&n, "secretsKey") {
         return Err("The key it was sealed to was replaced, so it has to be set again.".into());
     }
-    if changed(&a, "secretsKey") && changed(&n, "secrets") {
+    if !one_key && changed(&a, "secretsKey") && changed(&n, "secrets") {
         return Err("Secrets changed that are sealed to the key it replaces.".into());
     }
     let whole = |c: &Map<String, Value>| {
@@ -411,5 +413,17 @@ mod tests {
         assert!(over(key("a1"), sealed_to("k2")).starts_with("The key it was sealed to was replaced"));
         assert!(over(sealed_to("k2"), key("a1")).starts_with("Secrets changed that are sealed to the key it replaces"));
         assert_eq!(over(sealed_to("k2"), sealed_to("k3")), "Something else changed the key that secrets are sealed to first.");
+    }
+
+    #[test]
+    fn the_first_secrets_of_an_environment_can_share_their_key() {
+        let was = json!({ "routes": {}, "grants": [] });
+        let first = |key: &str, secrets: Value| json!({ "routes": {}, "grants": [], "secretsKey": key, "secrets": secrets });
+        let now = first("k1", json!({ "A": secret("a1") }));
+        let to = again(was.clone(), first("k1", json!({ "B": secret("b1") })), now.clone()).expect("a secret of its own");
+        assert_eq!((&to["secretsKey"], &to["secrets"]), (&json!("k1"), &json!({ "A": secret("a1"), "B": secret("b1") })), "{to}");
+        let over = |asked: Value| again(was.clone(), asked, now.clone()).unwrap_err();
+        assert_eq!(over(first("k1", json!({ "A": secret("a2") }))), "Something else changed the secret A first.");
+        assert!(over(first("k2", json!({ "B": secret("b1") }))).starts_with("The key it was sealed to was replaced"));
     }
 }

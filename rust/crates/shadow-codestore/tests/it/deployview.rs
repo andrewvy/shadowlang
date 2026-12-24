@@ -10,6 +10,7 @@ use shadow_codebase::{Codebase, EditRequest};
 use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
 use shadow_core::hash::hash_of;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions, RemoteEnvs};
+use shadow_deploy::look::Look;
 use shadow_deploy::records::{PendingRequest, adoption_of, request_id_of};
 use shadow_deploy::requests::{self, Opening};
 use shadow_deploy::trust::{BranchRule, change_id, trust_seq_key};
@@ -892,7 +893,7 @@ async fn a_rule_is_approved_with_what_its_environment_serves_by_then() {
     assert_eq!((all.len(), &p["id"], &p["signedBy"]), (1, &json!(id), &json!([])), "{p}");
     assert_eq!(p["renews"], json!({ "id": id, "by": "agent:claude", "at": null, "env": "dev", "approvedBy": ["human:morgan"] }));
     let now = covers(p);
-    assert!(now != before && now.contains(&shadow_core::short_hash(&ns)), "{now}");
+    assert!(now != before && now.contains(&Look::default().version(&ns)), "{now}");
     let e = approve(&mut ada, Some(&id)).await.unwrap_err();
     assert_eq!((&e["code"], &e["message"], &e["detail"]["env"]), (&json!("stale"), &json!("dev changed while the page was open; reload it"), &json!("dev")));
     let both = json!({ "entry": asked, "sigs": [morgan.sign_entry(&asked), ada.sign_entry(&asked)] }).to_string();

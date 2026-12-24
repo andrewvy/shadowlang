@@ -15,6 +15,8 @@ mod branches;
 mod changes;
 mod changes_rehash;
 mod clone;
+#[cfg(unix)]
+mod demo;
 mod dev;
 mod edit_files;
 mod effects;

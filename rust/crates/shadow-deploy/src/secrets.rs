@@ -31,7 +31,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use indexmap::IndexMap;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use shadow_store::ObjectStore;
 use std::collections::HashMap;
@@ -232,7 +232,12 @@ pub fn env_public_key(rec: &EnvRecord) -> Option<String> {
 
 /// The secrets an environment record names.
 pub fn refs_of(rec: &EnvRecord) -> IndexMap<String, SecretRef> {
-    rec.config.extra.get("secrets").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
+    refs_in(&rec.config.extra)
+}
+
+/// Those that the rest of a configuration names.
+pub fn refs_in(extra: &Map<String, Value>) -> IndexMap<String, SecretRef> {
+    extra.get("secrets").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
 }
 
 /// A record's `config.secrets` as a change by `who` brings it: a value that is new to the
@@ -251,12 +256,18 @@ pub fn normalize_origin(o: &str) -> Result<String> {
     if o == SIGNING {
         return Ok(o.into());
     }
-    let u = url::Url::parse(o).map_err(|_| err("usage", format!("--for {o}: an origin such as https://api.stripe.com, or `signing`")))?;
-    let s = u.origin().ascii_serialization();
-    if s == "null" || (u.path() != "/" && !u.path().is_empty()) {
-        return Err(err("usage", format!("--for {o}: an origin is a scheme and host only, such as https://api.stripe.com")));
+    let web = |u: &str| url::Url::parse(u).ok().filter(|u| matches!(u.scheme(), "http" | "https"));
+    let Some(u) = web(o) else {
+        // Only code that sends HTTP requests, or signs, is handed a secret.
+        let meant = web(&format!("https://{o}")).filter(|u| !o.contains("://") && u.host_str().is_some_and(|h| h.contains('.')));
+        let such = meant.map_or("https://api.stripe.com".into(), |u| u.origin().ascii_serialization());
+        return Err(err("usage", format!("--for {o}: an origin such as {such}, or `signing`")));
+    };
+    let origin = u.origin().ascii_serialization();
+    if !matches!(u.path(), "" | "/") || u.query().is_some() || u.fragment().is_some() || !u.username().is_empty() || u.password().is_some() {
+        return Err(err("usage", format!("--for {o}: an origin is a scheme and host only, such as {origin}")));
     }
-    Ok(s)
+    Ok(origin)
 }
 
 /// Opened secrets, held by a server in memory. `Debug` never prints a value.
@@ -420,8 +431,15 @@ mod tests {
         assert_eq!(normalize_origin("https://api.stripe.com").unwrap(), "https://api.stripe.com");
         assert_eq!(normalize_origin("https://api.stripe.com/").unwrap(), "https://api.stripe.com");
         assert_eq!(normalize_origin("http://127.0.0.1:8080").unwrap(), "http://127.0.0.1:8080");
-        assert!(normalize_origin("https://api.stripe.com/v1").is_err());
-        assert!(normalize_origin("stripe").is_err());
+        let refused = |o: &str| normalize_origin(o).unwrap_err().text.clone();
+        assert_eq!(
+            refused("https://api.example.com/v1"),
+            "--for https://api.example.com/v1: an origin is a scheme and host only, such as https://api.example.com"
+        );
+        assert_eq!(refused("mail.example.com/v1"), "--for mail.example.com/v1: an origin such as https://mail.example.com, or `signing`");
+        for o in ["stripe", "ftp://files.example.com", "tcp://db.example.com:5432", "https://"] {
+            assert_eq!(refused(o), format!("--for {o}: an origin such as https://api.stripe.com, or `signing`"));
+        }
         assert_eq!(normalize_origin("signing").unwrap(), "signing");
         assert!(check_name("stripeKey").is_ok());
         assert!(check_name("1key").is_err());

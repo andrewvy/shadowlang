@@ -128,7 +128,7 @@ pub(crate) async fn environments(ws: &mut Workspace, on: Option<&str>, json: boo
     let trust = ws.envs.trust().await?;
     let strict = |env: &str| trust.as_ref().is_some_and(|t| t.rule(env).is_some());
     let row = |(env, x): &(String, Place)| match &x.ns {
-        Some(ns) => vec![look.bold(env), look.version(ns), stands(x, branch), if strict(env) { "strict".into() } else { String::new() }],
+        Some(ns) => vec![look.bold(env), look.version(ns), stands(x, branch), if strict(env) { "needs approval".into() } else { String::new() }],
         None => vec![look.bold(env), "nothing yet".into()],
     };
     let data = all.iter().map(
@@ -139,12 +139,15 @@ pub(crate) async fn environments(ws: &mut Workspace, on: Option<&str>, json: boo
     Ok(0)
 }
 
-/// Where one environment stands, and what its newest change does.
-pub(crate) async fn of(ws: &mut Workspace, env: &str, on: Option<&str>) -> R<Option<String>> {
-    let branch = beside(ws, on).await?;
-    let place = ws.envs.places(branch).await?.into_iter().find(|(e, _)| e == env).map(|(_, x)| x);
-    let said = |x: Place| [stands(&x, branch), x.change().map(|c| cut(&c, WIDE)).unwrap_or_default()];
-    Ok(place.map(|x| said(x).into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(": ")))
+/// The line of one environment among them, without what its changes need.
+pub(crate) async fn head(ws: &mut Workspace, env: &str, on: Option<&str>) -> R<String> {
+    let (look, branch) = (look(ws), beside(ws, on).await?);
+    let all: Vec<_> = ws.envs.places(branch).await?.into_iter().filter(|(e, _)| e == env).collect();
+    let row = |(env, x): &(String, Place)| match &x.ns {
+        Some(ns) => vec![look.bold(env), look.version(ns), stands(x, branch)],
+        None => vec![look.bold(env), "nothing yet".into()],
+    };
+    Ok(with_changes(&look, all.iter().map(row).collect(), &all))
 }
 
 /// Every branch: what it has now, and how far that is from `main` or from the one that `--on` names,

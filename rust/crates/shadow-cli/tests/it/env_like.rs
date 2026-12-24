@@ -44,27 +44,36 @@ fn an_environment_starts_with_what_another_serves() {
 
     // The routes and schedules, and the one grant that its code uses.
     let out = ok(work, &["env", "create", "prod", "--like", "dev"]);
-    assert!(out.starts_with("created prod: grants {Log}, 1 route, 1 schedule\n"), "{out}");
+    assert!(out.starts_with("✓ Created prod, like dev\n"), "{out}");
+    let has = "  Grants     Log\n  Routes     GET /hello/:name  hello\n  Schedules  nightly  daily at 03:00 UTC  tick\n\nNext: shadow promote prod\n";
+    assert!(out.ends_with(has), "{out}");
     assert_eq!(config(work, "prod")["routes"], config(work, "dev")["routes"]);
     ok(work, &["promote", "prod"]);
 
     // --route and --grant come on top; without a + the grants are those named.
     let out = ok(work, &["env", "create", "beta", "--like", "dev", "--route", "GET /hi/:name=hello", "--grant", "+Random"]);
-    assert_eq!(out, "created beta: grants {Log, Random}, 2 routes, 1 schedule\n");
+    let has = "
+  Approvals  None
+  Grants     Log, Random
+  Routes     GET /hello/:name  hello
+             GET /hi/:name     hello
+  Schedules  nightly  daily at 03:00 UTC  tick
+
+Next: shadow promote beta
+";
+    assert_eq!(out, format!("✓ Created beta, like dev\n{has}"));
     ok(work, &["env", "create", "gamma", "--like", "dev", "--grant", "Random"]);
     assert_eq!(config(work, "gamma")["grants"], json!(["Random"]));
 
     // Its secrets are sealed to it, so the new one needs its own.
-    ok(work, &["secret", "keygen", "prod"]);
     let (done, out) = run(work, &["secret", "set", "prod", "stripeKey", "--for", "https://api.stripe.com", "--for", "signing"], "sk_1");
     assert!(done, "{out}");
     let out = ok(work, &["env", "create", "staging", "--like", "prod"]);
-    let says = "created staging: grants {Log}, 1 route, 1 schedule
-prod's secrets stay with prod. For staging:
-  shadow secret keygen staging
-  shadow secret set staging stripeKey --for https://api.stripe.com --for signing
+    let says = "
+  Secrets    None: those of prod stay with prod. The same for staging:
+             shadow secret set staging stripeKey --for https://api.stripe.com --for signing
 ";
-    assert_eq!(out, says);
+    assert!(out.starts_with("✓ Created staging, like prod\n") && out.contains(says), "{out}");
 
     let (done, out) = run(work, &["env", "create", "more", "--like", "prd"], "");
     assert!(!done && out.contains("no environment prd") && out.contains("an environment with a similar name exists: `prod`"), "{out}");
@@ -79,12 +88,12 @@ fn an_environment_says_how_much_a_run_may_compute() {
     let work = tmp.path();
     ok(work, &["init"]);
     let out = ok(work, &["env", "create", "live", "--like", "dev", "--request-steps", "50_000_000"]);
-    assert!(out.starts_with("created live: grants {") && out.ends_with("\na request may take 50,000,000 steps\n"), "{out}");
+    assert!(out.contains("\n  Limits     a request may take 50,000,000 steps\n"), "{out}");
     let out = ok(work, &["env", "set", "live", "--job-steps", "2000000000"]);
-    assert!(out.starts_with("updated live: grants {") && out.contains("}\na job may take 2,000,000,000 steps (was 1,000,000,000, the default)\n"), "{out}");
+    assert!(out.starts_with("✓ Changed live\n  ~ a job may take 2,000,000,000 steps (was 1,000,000,000, the default)\n"), "{out}");
     let shows = |env: &str, says: &str| {
         let out = ok(work, &["env", "show", env]);
-        assert!(out.contains(&format!("\n  {says}\n")), "{says}: {out}");
+        assert!(out.contains(&format!("\n  Limits     {says}\n")), "{says}: {out}");
     };
     shows("live", "a request may take 50,000,000 steps, a job 2,000,000,000");
     assert_eq!(config(work, "live")["limits"], json!({ "requestSteps": 50_000_000, "jobSteps": 2_000_000_000 }));
@@ -97,11 +106,11 @@ fn an_environment_says_how_much_a_run_may_compute() {
     // Other settings leave them alone, and nothing is written where nothing changes.
     ok(work, &["env", "set", "live", "--grant", "+Random"]);
     let out = ok(work, &["env", "set", "live", "--request-steps", "50000000"]);
-    assert!(out.starts_with("live is like that already: grants {"), "{out}");
+    assert!(out.starts_with("live is like that already\n"), "{out}");
     let out = ok(work, &["env", "set", "live", "--request-steps", "default", "--job-steps", "default"]);
     assert!(
         out.contains(
-            "\na request may take 20,000,000 steps, the default (was 50,000,000)\na job may take 1,000,000,000 steps, the default (was 2,000,000,000)\n"
+            "\n  ~ a request may take 20,000,000 steps, the default (was 50,000,000)\n  ~ a job may take 1,000,000,000 steps, the default (was 2,000,000,000)\n"
         ),
         "{out}"
     );

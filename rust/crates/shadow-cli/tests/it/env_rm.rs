@@ -1,5 +1,5 @@
 //! `shadow env rm <env>`: deletes an environment's pointer, so `env ls` no longer
-//! lists it. Strict environments are refused, and so is one that serves code unless --force.
+//! lists it. One whose changes need approvals is refused, and so is one that serves code unless --force.
 
 use std::path::Path;
 use std::process::{Command, Output};
@@ -26,7 +26,7 @@ fn envs(work: &Path) -> Vec<String> {
 }
 
 #[test]
-fn env_rm_deletes_relaxed_environments() {
+fn env_rm_deletes_environments() {
     let tmp = tempfile::tempdir().unwrap();
     let work = tmp.path();
     std::fs::write(work.join("app.shd"), "fn hello(name: Text): Text { \"hi \" ++ name }\n").unwrap();
@@ -62,18 +62,18 @@ fn env_rm_deletes_relaxed_environments() {
     let e = fails(work, &["env", "rm", "nope"]);
     assert!(e.contains("no environment nope"), "{e}");
     let e = fails(work, &["env", "rm"]);
-    assert!(e.contains("usage"), "{e}");
+    assert!(e.starts_with("error: say which environment\n"), "{e}");
 }
 
 #[test]
-fn env_rm_refuses_strict_environments() {
+fn env_rm_refuses_environments_that_need_approvals() {
     let tmp = tempfile::tempdir().unwrap();
     let work = tmp.path();
     ok(work, &["init"]);
     ok(work, &["env", "create", "prod"]);
     ok(work, &["trust", "init", "--human", "human:morgan", "--dev"]);
-    ok(work, &["trust", "env", "prod", "--strict", "--min", "1"]);
+    ok(work, &["trust", "env", "prod", "--approvals", "1"]);
     let e = fails(work, &["env", "rm", "prod", "--force"]);
-    assert!(e.contains("prod is strict") && e.contains("--relaxed"), "{e}");
+    assert!(e.contains("changes to prod need approvals") && e.contains("`shadow env set prod --approvals 0`"), "{e}");
     assert!(envs(work).contains(&"prod".to_string()));
 }

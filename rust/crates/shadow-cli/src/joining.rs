@@ -12,9 +12,10 @@
 //! stopped. The same line again starts what is there already, so a container can have it as its command.
 
 use crate::hubaccount::{client, dim, green, post_json, red, server_name};
+use crate::secretcli::env_key_path;
 use crate::term::version;
 use crate::workspace::{R, env_var, err, err_help, read_config, write_config};
-use crate::{Args, DB_DRIVERS, FIRST_PORT, db_url, env_key_path, flags, open_db_url, port_flag, typed, write_private};
+use crate::{Args, DB_DRIVERS, FIRST_PORT, db_url, flags, open_db_url, port_flag, typed, write_private};
 use serde_json::{Value, json};
 use shadow_core::hash::sha256_hex;
 use shadow_deploy::secrets::key_opens;
@@ -404,7 +405,7 @@ async fn as_a_service(s: &Server, vars: &[(String, String)]) -> R<u8> {
 /// takes it at the terminal. Whether the server has it now.
 async fn takes_key(s: &Server, account: Option<&str>) -> R<bool> {
     let (name, env, file) = (s.name(), &s.env, env_key_path(&s.dir, &s.env));
-    println!("{} {name} needs the key that opens the secrets of {env}: .shadow/env-keys/{env}.key, where `shadow secret keygen {env}` ran", red("!"));
+    println!("{} {name} needs the key that opens the secrets of {env}: .shadow/env-keys/{env}.key, in the folder where the first of them was set", red("!"));
     let user = account.unwrap_or("root");
     let put = format!("sudo install -o {user} -m 600 {env}.key {}/", s.dir.join("env-keys").display());
     let envs = s.asks("/v1/deploy/envs").await.unwrap_or_default();

@@ -8,12 +8,9 @@ use shadow_codebase::{CbResult, Change, ChangeList, Codebase, DocMap, EditResult
 use shadow_core::ast::plain_name;
 use shadow_core::hash::split_hash;
 use shadow_core::short_hash;
-use shadow_deploy::Trust;
 use shadow_deploy::look::{Look, cut, pad, table, width, widths, wrap};
 use shadow_deploy::requests::title_of;
 pub use shadow_deploy::review::format_review;
-use shadow_deploy::sshsig::parse_public_key;
-use shadow_deploy::util::people;
 use shadow_lang::lint::{From, GROUPS, LINTS, LintConfig, level_of};
 use std::collections::{HashMap, HashSet};
 
@@ -272,74 +269,6 @@ pub async fn format_changes(cb: &mut Codebase, look: &Look, l: &ChangeList) -> C
     Ok(lines.join("\n"))
 }
 
-pub fn describe_trust(t: &Trust) -> String {
-    let mut lines = vec![
-        format!("trust root {}{}", t.root, if t.dev { "  (DEVELOPMENT: software human keys, no presence check)" } else { "" }),
-        format!(
-            "  {} entr{}; threshold {}; {}",
-            t.seq + 1,
-            if t.seq != 0 { "ies" } else { "y" },
-            people(t.policy.threshold),
-            if t.policy.require_uv { "PIN or biometric required" } else { "touch required" }
-        ),
-    ];
-    lines.push("  keys:".into());
-    for k in t.keys.values() {
-        let how = if let Some(c) = &k.webauthn {
-            // Passkeys made with the original algorithms read as they always did; the rest name theirs.
-            if shadow_deploy::webauthn::algs::is_post_quantum(&k.alg()) || !shadow_deploy::webauthn::algs::passkey_supported(c.alg) {
-                format!("passkey \"{}\" {}", k.label.as_deref().unwrap_or(""), k.alg())
-            } else {
-                format!("passkey \"{}\"", k.label.as_deref().unwrap_or(""))
-            }
-        } else if k.pq.is_some() {
-            k.alg()
-        } else if let Some(sh) = &k.ssh {
-            parse_public_key(sh).map(|p| p.key_type).unwrap_or_else(|_| "?".into())
-        } else {
-            "?".into()
-        };
-        lines.push(format!(
-            "    {} {} {how}{}{}{}  {}",
-            pad(&k.principal, 20),
-            pad(&k.kind, 5),
-            if k.presence == "none" { " (software)" } else { "" },
-            k.scopes.as_ref().map(|s| format!("  scopes {}", s.join(","))).unwrap_or_default(),
-            k.expires.as_ref().map(|x| format!("  until {x}")).unwrap_or_default(),
-            k.key_id
-        ));
-    }
-    if let Some(a) = &t.policy.algorithms {
-        lines.push(format!("  algorithms: {}", describe_algorithms(a)));
-    }
-    if !t.revoked.is_empty() {
-        let r: Vec<String> = t.revoked.iter().map(|(id, (k, why))| format!("{} {id} ({why})", k.principal)).collect();
-        lines.push(format!("  revoked: {}", r.join("; ")));
-    }
-    lines.push(format!("  hub: {}", t.hub_key.as_deref().unwrap_or("none named (clients pin the key their store reports)")));
-    lines.push(if t.envs.is_empty() { "  strict environments: none".into() } else { "  strict environments:".into() });
-    for (env, r) in &t.envs {
-        lines.push(format!(
-            "    {env}: approve {}, {}{}{}, rollback by {}",
-            r.asks(),
-            people(r.min),
-            r.irreversible_min.filter(|n| *n != 0).map(|n| format!(", {n} for irreversible effects")).unwrap_or_default(),
-            if r.not_initiator == Some(true) { ", not the initiator" } else { "" },
-            r.rollback
-        ));
-    }
-    for (b, r) in &t.branches {
-        lines.push(format!(
-            "  branch {b}: {} approve{} {}{}",
-            people(r.min),
-            if r.min == 1 { "s" } else { "" },
-            if r.when == "always" { "every change" } else { "an agent's changes" },
-            if r.not_initiator == Some(true) { ", not the initiator alone" } else { "" }
-        ));
-    }
-    lines.join("\n")
-}
-
 /// `shadow lint list`.
 pub fn lint_table(cfg: &LintConfig) -> String {
     let rows = LINTS.iter().map(|(n, g, summary)| {
@@ -366,24 +295,4 @@ pub fn lint_table(cfg: &LintConfig) -> String {
     out.push(String::new());
     out.push("* set in this workspace. Change a level with `shadow lint set <lint|group> allow|warn|deny`; `shadow explain <lint>` says more.".into());
     out.join("\n")
-}
-
-/// One line for a trust policy's algorithm rules.
-pub fn describe_algorithms(a: &shadow_deploy::trust::AlgPolicy) -> String {
-    let mut parts = vec![];
-    for (who, l) in [("people", &a.human), ("agents", &a.agent), ("hub", &a.hub)] {
-        if let Some(l) = l {
-            parts.push(format!("{who} {}", l.join(" or ")));
-        }
-    }
-    if !a.retired.is_empty() {
-        parts.push(format!("retired {}", a.retired.join(", ")));
-    }
-    if !a.distrusted.is_empty() {
-        parts.push(format!("distrusted {}", a.distrusted.join(", ")));
-    }
-    if a.require_post_quantum {
-        parts.push("post-quantum required".into());
-    }
-    if parts.is_empty() { "any".into() } else { parts.join("; ") }
 }

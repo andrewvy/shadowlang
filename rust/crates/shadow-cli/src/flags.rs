@@ -4,6 +4,8 @@
 use crate::Args;
 use crate::workspace::{R, err_help};
 use serde_json::{Value, json};
+use shadow_core::error::ShadowError;
+use shadow_core::text::line;
 use shadow_lang::diagnostics::close_matches;
 
 /// What every command takes: the branch, who acts, how to answer, and how to wait for an approval.
@@ -60,8 +62,10 @@ const COMMANDS: &[(&str, &[&str])] = &[
             "request-steps",
             "job-steps",
             "force",
+            // What `shadow trust env` takes, for the rule of the environment.
+            "approvals",
+            "off",
             "strict",
-            // What `shadow trust env` takes, for the rule that --strict makes.
             "relaxed",
             "approve",
             "writes",
@@ -277,6 +281,15 @@ pub fn with_variables(a: &Args, flags: &[&str], var: impl Fn(&str) -> Option<Str
 /// Whether a command takes a flag. `shadow store` is also the old name of `shadow hub`.
 pub fn takes(cmd: &str, flag: &str) -> bool {
     COMMON.contains(&flag) || own(cmd).is_none_or(|f| f.contains(&flag)) || gone(cmd, flag) || (cmd == "store" && takes("hub", flag))
+}
+
+/// A command has no such subcommand. `verbs`: those that it has.
+pub fn no_verb(cmd: &str, other: &str, verbs: &[&str]) -> Box<ShadowError> {
+    let help = match close_matches(other, &verbs.iter().map(|v| v.to_string()).collect::<Vec<_>>()).first() {
+        Some(verb) => format!("there is `shadow {cmd} {verb}`"),
+        None => format!("`shadow help {cmd}` says what there is"),
+    };
+    err_help("usage", format!("there is no `shadow {cmd} {}`", line(other)), "S0802", &[&help])
 }
 
 /// One word for a shell.

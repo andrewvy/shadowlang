@@ -47,13 +47,16 @@ fn software_keys_are_hybrid_and_the_trust_log_says_which_algorithms_count() {
 
     shadow(&work, &["trust", "init", "--human", "human:morgan", "--dev"]);
     let shown = shadow(&work, &["trust", "show"]);
-    assert!(shown.contains("human ed25519+mldsa65 (software)"), "{shown}");
+    assert!(shown.contains("  Approvers  you  key in a file  SHA256:") && !shown.contains("Keys"), "{shown}");
 
     let landed = shadow(&work, &["trust", "algorithms", "--agent", "ed25519+mldsa65", "--retire", "rsa"]);
-    assert!(!landed.contains("unchanged"), "{landed}");
+    assert!(!landed.contains("already"), "{landed}");
     let shown = shadow(&work, &["trust", "show"]);
-    assert!(shown.contains("algorithms: agents ed25519+mldsa65; retired rsa"), "{shown}");
-    assert!(shadow(&work, &["trust", "algorithms", "--agent", "ed25519+mldsa65", "--retire", "rsa"]).contains("unchanged"));
+    assert!(
+        shown.contains("  key in a file, ed25519+mldsa65  ") && shown.contains("  Keys       agents   ed25519+mldsa65\n             retired  rsa\n"),
+        "{shown}"
+    );
+    assert!(shadow(&work, &["trust", "algorithms", "--agent", "ed25519+mldsa65", "--retire", "rsa"]).starts_with("The rules are like that already\n"));
     shadow(&work, &["trust", "algorithms", "--allow", "rsa"]);
     assert!(!shadow(&work, &["trust", "show"]).contains("retired"));
     // A policy that would leave nobody able to sign is refused, and so is a name the registry lacks.
@@ -67,6 +70,7 @@ fn software_keys_are_hybrid_and_the_trust_log_says_which_algorithms_count() {
     assert_eq!(shadow(&work, &["run", "api.hello", "Ada"]).trim(), "Hi, Ada!");
     // Back to anything the registry knows.
     shadow(&work, &["trust", "algorithms", "--any"]);
-    assert!(!shadow(&work, &["trust", "show"]).contains("algorithms:"));
+    assert!(!shadow(&work, &["trust", "show"]).contains("Keys"));
+    assert_eq!(shadow(&work, &["trust", "algorithms"]), "  Keys       any algorithm\n");
     let _ = std::fs::remove_dir_all(&work);
 }

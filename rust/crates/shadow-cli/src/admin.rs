@@ -2,10 +2,10 @@
 //! revoking keys, strict environments. Every change is a trust-log entry that
 //! enrolled humans sign; the Hub checks the same rules again.
 
-use crate::workspace::{R, err};
+use crate::workspace::{R, err, err_help};
 use regex::Regex;
 use serde_json::json;
-pub use shadow_deploy::propose::{Landed, list_pending_trust, load_pending_trust, sign_and_land};
+pub use shadow_deploy::propose::{Landed, list_pending_trust, pending_trust, sign_and_land};
 use shadow_deploy::sigs::parse_public;
 use shadow_deploy::trust::Trust;
 use shadow_deploy::util::iso_now;
@@ -37,13 +37,8 @@ pub async fn trust_init(store: &dyn ObjectStore, holders: &[&dyn Sign], dev: boo
     if !dev {
         let soft: Vec<&str> = keys.iter().filter(|k| k.presence != "required").map(|k| k.principal.as_str()).collect();
         if !soft.is_empty() {
-            return Err(err(
-                "trust",
-                format!(
-                    "{}: not a security key. Use ssh-keygen -t ed25519-sk, a passkey on the setup page, or --dev for a local, unprotected trial.",
-                    soft.join(", ")
-                ),
-            ));
+            let help = ["`ssh-keygen -t ed25519-sk -O verify-required` makes one with a security key", "`--dev` takes a key in a file, to try it out"];
+            return Err(err_help("trust", format!("the key of {} isn't a security key", soft.join(", ")), "S0607", &help));
         }
     }
     let entry = json!({

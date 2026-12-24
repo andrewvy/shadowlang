@@ -20,7 +20,7 @@ use shadow_deploy::compare::{Entry, Outline};
 use shadow_deploy::data::News;
 use shadow_deploy::env::Environments;
 use shadow_deploy::look::{Look, Paint, cut, width, wrap};
-use shadow_deploy::propose::load_pending_trust;
+use shadow_deploy::propose::{not_waiting, pending_trust};
 use shadow_deploy::records::Needs;
 use shadow_deploy::renew::as_of_now;
 use shadow_deploy::requests::{self, Request, title_of};
@@ -157,10 +157,9 @@ pub async fn data(envs: &mut Environments, about: &About, names: &[&str]) -> R<V
 
 /// What a change to who approves what says, who asked for it, and who signed it so far.
 async fn trust_change(envs: &mut Environments, id: &str) -> R<(Vec<String>, String, Vec<String>)> {
-    let missing = || Box::new(ShadowError::simple("missing", format!("no pending trust change {id}")));
-    let trust = envs.trust().await?.ok_or_else(missing)?;
+    let trust = envs.trust().await?.ok_or_else(|| not_waiting(id))?;
     let store = envs.cb.store.clone();
-    let (se, _) = load_pending_trust(store.as_ref(), id).await?.ok_or_else(missing)?;
+    let se = pending_trust(store.as_ref(), id).await?;
     let now = as_of_now(store.as_ref(), &se.entry).await?;
     let signed = trust.signed_so_far(&now, &se.sigs);
     Ok((trust.describe_change(&now), now["by"].as_str().unwrap_or_default().into(), signed))
