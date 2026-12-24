@@ -23,8 +23,9 @@
 //! did to it. Somebody may even have given the old name to something else, which then keeps it
 //! ([`Knot`]).
 
+use super::settle::Wrong;
 use super::undo::{Left, Standing, Thing};
-use super::{BranchPtr, BranchSet, Candidate, Change, Graph, Held, Move, Moved, Placed, Renames, Wrote};
+use super::{Branch, BranchSet, Candidate, Change, Graph, Held, Joined, Move, Moved, Placed, Renames, Wrote};
 use crate::edit::{Edited, PatchOp};
 use crate::names::Naming;
 use crate::reread::Sheet;
@@ -45,55 +46,80 @@ const MAX_VERSIONS: usize = 64;
 const MAX_GROUPS: usize = 64;
 
 /// What versions are looked up of.
-enum Of<'b, 'a> {
+enum Of<'a> {
     /// What a name held.
-    Name(&'b str),
+    Name(String),
     /// A definition, which had some of these names.
-    Thing(Thing<'a>, &'b IndexSet<String>),
+    Thing(Thing<'a>, IndexSet<String>),
 }
 
-impl<'a> Of<'_, 'a> {
-    /// What the changes left that moved it last, of all or of those that one change and any of some
-    /// others know of. None if one of them took it away.
-    fn last(&self, s: &Standing<'a>, shared: Option<(&[&Change], &Change)>) -> Option<Vec<Left<'a>>> {
+impl<'a> Of<'a> {
+    /// What the changes left that moved it last, of all or of those that some sides share. None if
+    /// one of them took it away.
+    fn last(&self, s: &Standing<'a>, shared: Option<&[Vec<&Change>]>) -> Option<Vec<Left<'a>>> {
         match self {
             Of::Thing(thing, names) => s.last_of(*thing, names, shared),
             Of::Name(name) => {
                 let last = s.last_to_move(name, shared).into_iter();
-                last.map(|by| Some(Left { by, name: name.to_string(), hash: by.touches().get(*name)?.1.clone()? })).collect()
+                last.map(|by| Some(Left { by, name: name.clone(), hash: by.touches().get(name)?.1.clone()? })).collect()
             }
         }
     }
 }
 
 /// A version of a definition.
-enum Version<'a> {
+pub(super) enum Version<'a> {
     /// As a change left it.
     Left(Left<'a>),
+    /// None: this change took it away.
+    Gone(&'a Change),
     /// What two versions are together, and what both were made from, if there was anything.
     Both(Option<Box<Version<'a>>>, Box<[Version<'a>; 2]>),
 }
 
 impl<'a> Version<'a> {
-    /// What the changes of a set give, or those that one change and any of some others know of.
-    /// None if that is nothing, or there is more to look at than is `left`.
-    fn of(s: &Standing<'a>, of: &Of<'_, 'a>, shared: Option<(&[&Change], &Change)>, left: &mut usize) -> Option<Version<'a>> {
+    /// What the changes of a set give, or those that some sides share. None if that is nothing, or
+    /// there is more to look at than is `left`.
+    fn of(s: &Standing<'a>, of: &Of<'a>, shared: Option<&[Vec<&Change>]>, left: &mut usize) -> Option<Version<'a>> {
         *left = left.checked_sub(1)?;
         let last = of.last(s, shared)?;
         let by: Vec<&Change> = last.iter().map(|l| l.by).collect();
         let mut all = Version::Left(last.first()?.clone());
         for (i, l) in last.iter().enumerate().filter(|(i, l)| !last[..*i].iter().any(|o| (&o.name, &o.hash) == (&l.name, &l.hash))).skip(1) {
-            let from = Version::of(s, of, Some((&by[..i], by[i])), left);
+            let from = Version::of(s, of, Some(&[by[..i].to_vec(), vec![by[i]]]), left);
             all = Version::Both(from.map(Box::new), Box::new([all, Version::Left(l.clone())]));
         }
         Some(all)
     }
 
     /// All that changes left which this is made of.
-    fn left(&self) -> Vec<&Left<'a>> {
+    pub(super) fn left(&self) -> Vec<&Left<'a>> {
         match self {
             Version::Left(l) => vec![l],
+            Version::Gone(_) => vec![],
             Version::Both(from, two) => from.iter().map(|v| &**v).chain(two.iter()).flat_map(Version::left).collect(),
+        }
+    }
+
+    /// The changes that left what this is made of.
+    pub(super) fn by(&self) -> Vec<&'a Change> {
+        match self {
+            Version::Left(l) => vec![l.by],
+            Version::Gone(by) => vec![by],
+            Version::Both(_, two) => two.iter().flat_map(Version::by).collect(),
+        }
+    }
+
+    /// The versions that somebody has to choose between, each with its source if that can be read:
+    /// where two of one side don't go together, each of these.
+    pub(super) fn sides(&self, text: &dyn Fn(&Left) -> Option<String>) -> Vec<(&Version<'a>, Option<String>)> {
+        match self {
+            Version::Gone(_) => vec![(self, Some(String::new()))],
+            Version::Left(l) => vec![(self, text(l))],
+            Version::Both(_, two) => match self.text(text) {
+                Some(code) => vec![(self, Some(code))],
+                None => two.iter().flat_map(|v| v.sides(text)).collect(),
+            },
         }
     }
 
@@ -101,6 +127,7 @@ impl<'a> Version<'a> {
     fn name(&self) -> Option<&str> {
         let (from, [one, other]) = match self {
             Version::Left(l) => return Some(&l.name),
+            Version::Gone(_) => return None,
             Version::Both(from, two) => (from, &**two),
         };
         let (one, other) = (one.name()?, other.name()?);
@@ -116,9 +143,10 @@ impl<'a> Version<'a> {
 
     /// Its source, where `text` gives that of what a change left. None if two versions don't go
     /// together.
-    fn text(&self, text: &dyn Fn(&Left) -> Option<String>) -> Option<String> {
+    pub(super) fn text(&self, text: &dyn Fn(&Left) -> Option<String>) -> Option<String> {
         let (from, [one, other]) = match self {
             Version::Left(l) => return text(l),
+            Version::Gone(_) => return None,
             Version::Both(from, two) => (from, &**two),
         };
         let (one, other) = (one.text(text)?, other.text(text)?);
@@ -128,7 +156,8 @@ impl<'a> Version<'a> {
     /// Whether it is the same code in all versions that it is put together of.
     fn is_one(&self, text: &dyn Fn(&Left) -> Option<String>) -> bool {
         match self {
-            Version::Left(..) => true,
+            Version::Left(_) => true,
+            Version::Gone(_) => false,
             Version::Both(_, two) => two.iter().all(|v| v.is_one(text)) && two[0].text(text) == two[1].text(text),
         }
     }
@@ -138,9 +167,10 @@ impl<'a> Version<'a> {
 type Things<'a> = IndexMap<Thing<'a>, IndexSet<String>>;
 
 /// A name, and the definition that is to have it.
-struct Spot<'a> {
-    name: String,
-    version: Version<'a>,
+pub(super) struct Spot<'a> {
+    pub(super) name: String,
+    of: Of<'a>,
+    pub(super) version: Version<'a>,
     /// The changes that moved it last, with what they left.
     last: Vec<Candidate>,
 }
@@ -148,32 +178,36 @@ struct Spot<'a> {
 impl<'a> Spot<'a> {
     /// The one for a definition with some of these names, if it is still there and has one name.
     fn of(s: &Standing<'a>, thing: Thing<'a>, names: &IndexSet<String>) -> Option<Spot<'a>> {
-        let of = Of::Thing(thing, names);
+        let of = Of::Thing(thing, names.clone());
         let version = Version::of(s, &of, None, &mut { MAX_VERSIONS })?;
         let last = of.last(s, None)?.into_iter().map(|l| Candidate { change: l.by.id.clone(), hash: Some(l.hash) }).collect();
-        Some(Spot { name: version.name()?.to_string(), version, last })
+        Some(Spot { name: version.name()?.to_string(), of, version, last })
+    }
+
+    /// What it was before any of some sides changed it, each of which is by these changes.
+    pub(super) fn before(&self, s: &Standing<'a>, sides: &[Vec<&Change>]) -> Option<Version<'a>> {
+        Version::of(s, &self.of, Some(sides), &mut { MAX_VERSIONS })
     }
 }
 
 /// Conflicts that are settled at once: one name, or all that the definitions had which they are
 /// about.
-struct Knot<'a> {
-    held: Vec<&'a Held>,
+pub(super) struct Knot<'a> {
+    pub(super) held: Vec<&'a Held>,
     /// What the names are to hold. A held one that isn't here has nothing any more.
-    spots: Vec<Spot<'a>>,
+    pub(super) spots: Vec<Spot<'a>>,
     /// Is a definition to have another name than some change left it?
-    renamed: bool,
+    pub(super) renamed: bool,
 }
 
 impl<'a> Knot<'a> {
-    /// The ones of these conflicts that people may not have to look at. `moved` is what all changes
-    /// of the set say.
-    fn all(s: &Standing<'a>, g: &Graph, moved: &'a Moved, met: impl Fn(&Held) -> bool) -> Vec<Knot<'a>> {
+    /// The conflicts between changes that came and others which people may not have to look at.
+    pub(super) fn all(s: &Standing<'a>, j: &'a Joined) -> Vec<Knot<'a>> {
         // Those about one definition belong together.
         let mut tied: Vec<(Vec<&Held>, Things)> = vec![];
-        for h in &moved.held {
+        for h in &j.moved.held {
             let left = h.candidates.iter().filter(|c| c.hash.is_some());
-            let things: IndexSet<Thing> = left.filter_map(|c| s.thing(&g.nodes[&c.change], &h.name)).collect();
+            let things: IndexSet<Thing> = left.filter_map(|c| s.thing(&j.g.nodes[&c.change], &h.name)).collect();
             let names = if things.is_empty() { IndexSet::new() } else { s.names_with(&h.name) };
             let mut one = (vec![h], things.into_iter().map(|t| (t, names.clone())).collect::<Things>());
             let (same, rest) = tied.into_iter().partition(|(_, of): &(_, Things)| of.keys().any(|t| one.1.contains_key(t)));
@@ -184,8 +218,8 @@ impl<'a> Knot<'a> {
             }
             tied.push(one);
         }
-        let mut out: Vec<Knot> =
-            tied.into_iter().filter(|(held, _)| held.iter().any(|h| met(h))).flat_map(|(held, things)| Knot::of(s, g, moved, held, things)).collect();
+        tied.retain(|(held, _)| held.iter().any(|h| j.met(h)));
+        let mut out: Vec<Knot> = tied.into_iter().flat_map(|(held, things)| Knot::of(s, &j.g, &j.moved, held, things)).collect();
         out.iter_mut().for_each(|k| k.held.sort_by(|a, b| utf16_cmp(&a.name, &b.name)));
         out.sort_by(|a, b| utf16_cmp(&a.held[0].name, &b.held[0].name));
         out
@@ -208,10 +242,27 @@ impl<'a> Knot<'a> {
             return vec![];
         }
         let by_name = |h: &'a Held| {
-            let version = Version::of(s, &Of::Name(&h.name), None, &mut { MAX_VERSIONS })?;
-            Some(Knot { spots: vec![Spot { name: h.name.clone(), version, last: h.candidates.clone() }], held: vec![h], renamed: false })
+            let of = Of::Name(h.name.clone());
+            let version = Version::of(s, &of, None, &mut { MAX_VERSIONS })?;
+            Some(Knot { spots: vec![Spot { name: h.name.clone(), of, version, last: h.candidates.clone() }], held: vec![h], renamed: false })
         };
         held.into_iter().filter(|h| stays(h)).filter_map(by_name).collect()
+    }
+
+    /// This one alone, with what each of its changes left as this name, if anything.
+    pub(super) fn by_name(s: &Standing<'a>, g: &'a Graph, held: &'a Held) -> Knot<'a> {
+        let (name, last, of) = (&held.name, &held.candidates, Of::Name(held.name.clone()));
+        let by: Vec<&Change> = last.iter().map(|c| &g.nodes[&c.change]).collect();
+        let is = |i: usize| match &last[i].hash {
+            Some(hash) => Version::Left(Left { by: by[i], name: name.clone(), hash: hash.clone() }),
+            None => Version::Gone(by[i]),
+        };
+        let mut version = is(0);
+        for i in (1..last.len()).filter(|i| last[..*i].iter().all(|c| c.hash != last[*i].hash)) {
+            let from = Version::of(s, &of, Some(&[by[..i].to_vec(), vec![by[i]]]), &mut { MAX_VERSIONS });
+            version = Version::Both(from.map(Box::new), Box::new([version, is(i)]));
+        }
+        Knot { spots: vec![Spot { name: name.clone(), of, version, last: last.clone() }], held: vec![held], renamed: false }
     }
 
     /// Is there nothing under the names of these but what is one of their versions?
@@ -245,83 +296,98 @@ impl<'a> Knot<'a> {
     }
 
     /// The names that nothing is to have.
-    fn gone(&self) -> impl Iterator<Item = &'a Held> {
+    pub(super) fn gone(&self) -> impl Iterator<Item = &'a Held> {
         self.held.iter().copied().filter(|h| self.spots.iter().all(|s| s.name != h.name))
     }
 
     /// The moves that settle it, from the names `ns` to what `saved` has.
     fn ops(&self, ns: &NsMap, saved: &NsMap) -> Vec<PatchOp> {
-        let has = self.spots.iter().map(|s| &s.name).map(|n| PatchOp::Replace { name: n.clone(), from: ns[n].clone(), to: saved[n].clone() });
-        // Whatever led to the new name says so already, for all who still use the old one.
-        let gone = self.gone().filter_map(|h| Some(PatchOp::Delete { name: h.name.clone(), hash: h.candidates.iter().find_map(|c| c.hash.clone())? }));
-        has.chain(gone).collect()
+        // Whatever led to a new name says so already, for all who still use the old one.
+        let delete = |n: &String, last: &[Candidate]| {
+            let hash = ns.get(n).or_else(|| last.iter().find_map(|c| c.hash.as_ref()))?;
+            Some(PatchOp::Delete { name: n.clone(), hash: hash.clone() })
+        };
+        let has = self.spots.iter().filter_map(|s| match (ns.get(&s.name).cloned(), saved.get(&s.name).cloned()) {
+            (Some(from), Some(to)) => Some(PatchOp::Replace { name: s.name.clone(), from, to }),
+            (None, Some(hash)) => Some(PatchOp::Add { name: s.name.clone(), hash }),
+            (_, None) => delete(&s.name, &s.last),
+        });
+        has.chain(self.gone().filter_map(|h| delete(&h.name, &h.candidates))).collect()
     }
 }
 
 /// Conflicts that can be settled.
-struct Fits<'k, 'a> {
-    knot: &'k Knot<'a>,
-    /// The definitions with what the changes did, each with its name.
-    code: Vec<(&'k Spot<'a>, String)>,
+pub(super) struct Fits<'k, 'a> {
+    pub(super) knot: &'k Knot<'a>,
+    /// The definitions with what they are to be: nothing where one is to go.
+    pub(super) code: Vec<(&'k Spot<'a>, String)>,
     /// They all wrote this very code, and only what it calls was not the same.
-    alike: bool,
+    pub(super) alike: bool,
+}
+
+/// How a definition is read that a change left, with the names that everything has in the end.
+pub(super) struct Reader<'a> {
+    pub(super) naming: Naming<'a>,
+    renames: Renames<'a>,
+    /// What each change calls things.
+    says: &'a HashMap<String, HashMap<String, String>>,
+}
+
+impl Reader<'_> {
+    /// The source of what a change left, which is called `name` by now.
+    pub(super) fn text(&self, cb: &Codebase, name: &str, l: &Left) -> Option<String> {
+        let wrote = Wrote { by: l.by, name: &l.name, since: (&l.by.id, &l.name) };
+        let now = |c: &Change, n: &str| self.renames.now(n, &self.renames.known[c.id.as_str()], self.naming.ns).to_string();
+        cb.print_called(&self.naming, name, &l.hash, &cb.calls_of(&wrote, (name, &l.hash), &self.says[&l.by.id], &now))
+    }
+}
+
+/// The names that these are about, or the first of them.
+pub(super) fn names_of(of: &[&Fits]) -> (usize, String) {
+    let mut names: Vec<String> = of.iter().flat_map(|f| &f.knot.spots).map(|s| s.name.clone()).collect();
+    let all = names.len();
+    if all > 3 {
+        names.truncate(2);
+        names.push(format!("{} more", all - 2));
+    }
+    (all, list(&names))
 }
 
 /// What a change is called that settles these.
 fn title(of: &[&Fits]) -> String {
     let apart = of.iter().filter(|f| !f.alike).count();
-    let of: Vec<&&Fits> = of.iter().filter(|f| apart == 0 || !f.alike).collect();
-    let mut names: Vec<String> = of.iter().flat_map(|f| &f.knot.spots).map(|s| s.name.clone()).collect();
-    if names.len() > 3 {
-        let more = names.split_off(2).len();
-        names.push(format!("{more} more"));
-    }
+    let of: Vec<&Fits> = of.iter().filter(|f| apart == 0 || !f.alike).copied().collect();
     let changes: HashSet<&str> = of.iter().flat_map(|f| f.knot.changes()).collect();
     let kept = match (apart, changes.len()) {
         (0, _) => "the same change".into(),
         (_, 2) => "both changes".into(),
         (_, n) => format!("all {n} changes"),
     };
-    format!("Keep {kept} to {}", list(&names))
+    format!("Keep {kept} to {}", names_of(&of).1)
 }
 
-/// A branch with its set and its names.
-type Branch<'b> = (&'b BranchPtr, &'b BranchSet, &'b NsMap);
-
-/// The changes of a set, all of them, those that came to it and those that were there.
-type Set<'b> = (&'b Graph, &'b HashSet<String>, &'b HashSet<String>, &'b HashSet<String>);
-
 impl Codebase {
-    /// The changes by `author` that settle what `moved` holds as conflicts between one of the
-    /// changes that came and others, where what they did goes together, each after those before it.
-    /// And the conflicts over which they did different things, by the names that these have then.
-    /// `ns` is what all changes give, on the branch `on`.
-    pub(super) async fn put_together(&mut self, on: Branch<'_>, set: Set<'_>, moved: &Moved, ns: &NsMap, author: &str) -> CbResult<(Vec<Change>, Vec<Held>)> {
-        let (g, all, new, _) = set;
-        let met = |h: &Held| h.candidates.iter().any(|c| new.contains(&c.change));
-        if !moved.held.iter().any(met) {
+    /// The changes by `author` that settle what is in conflict between one of the changes that came
+    /// and others, where what they did goes together, each after those before it. And the conflicts
+    /// over which they did different things, by the names that these have then.
+    pub(super) async fn put_together(&mut self, on: Branch<'_>, j: &Joined, author: &str) -> CbResult<(Vec<Change>, Vec<Held>)> {
+        if !j.moved.held.iter().any(|h| j.met(h)) {
             return Ok((vec![], vec![]));
         }
-        let mut knots = Knot::all(&Standing::new(g, all), g, moved, met);
-        let of_library = |n: &String| self.is_pinned(ns, n) || on.2.contains_key(n) && self.is_pinned(on.2, n);
-        knots.retain(|k| !k.held.iter().map(|h| &h.name).chain(k.spots.iter().map(|s| &s.name)).any(of_library));
-        let mut says = HashMap::new();
-        for l in knots.iter().flat_map(|k| &k.spots).flat_map(|s| s.version.left()) {
-            if !says.contains_key(&l.by.id) {
-                says.insert(l.by.id.clone(), self.says(l.by).await?);
-            }
-        }
+        let mut knots = Knot::all(&Standing::new(&j.g, &j.all), j);
+        knots.retain(|k| !self.is_of_library(on, j, k));
+        let says = self.said_in(&knots).await?;
         let mut tries = TRIES;
         let (ns, fits, saved) = loop {
             // Code is read and checked with the names that everything has in the end.
-            let ns = if knots.iter().any(|k| k.renamed) { self.with_names(on, set, moved, &knots).await? } else { Some(ns.clone()) };
+            let ns = self.with_names(on, j, &knots).await?;
             tries = tries.saturating_sub(1);
             let Some(ns) = ns.filter(|_| tries > 0 || !knots.iter().any(|k| k.renamed)) else {
                 knots.retain(|k| !k.renamed);
                 continue;
             };
-            let fits = self.fitting(&ns, set, moved, &knots, &says).await?;
-            let saved = self.save_fitting(&ns, fits).await?;
+            let fits = self.fitting(&ns, j, &knots, &says).await?;
+            let (saved, _) = self.save_fitting(&ns, fits).await?;
             let fit: HashSet<*const Knot> = saved.iter().flat_map(|(fits, _)| fits).map(|f| std::ptr::from_ref(f.knot)).collect();
             // A definition that keeps its names in conflict is called something else.
             let left: Vec<bool> = knots.iter().map(|k| !k.renamed || fit.contains(&std::ptr::from_ref(k))).collect();
@@ -332,66 +398,105 @@ impl Codebase {
             let mut left = left.into_iter();
             knots.retain(|_| left.next().expect("one for each"));
         };
-
-        let mut made = vec![];
-        let mut set = BranchSet { heads: vec![], legacy: g.legacy_frontier(all), by: moved.by.clone(), also: moved.also.clone(), held: moved.held.clone() };
-        let time = (self.clock)();
-        for of in self.by_changes(&fits, &saved.ns) {
-            // Code that only follows is not part of it, but for what is in one cycle with it.
-            let its = |n: &String| of.iter().flat_map(|f| &f.knot.spots).any(|s| s.name == *n);
-            let followed = saved.ops.iter().filter(|o| matches!(o, PatchOp::Propagate { name, .. } if !its(name))).cloned();
-            let ops = of.iter().flat_map(|f| f.knot.ops(&ns, &saved.ns));
-            let on = of.iter().flat_map(|f| &f.knot.spots).flat_map(|s| &s.last).map(|c| c.change.clone()).collect();
-            let r = Edited { ns: saved.ns.clone(), ops: ops.chain(followed).collect(), on, ..Edited::default() };
-            let c = self.change_of(&set, &ns, &r, author, &title(&of), &time).await?;
-            set.add(&c);
-            made.push(c);
-        }
+        let made = self.settling(j, (&ns, &saved), &fits, author, title).await?;
         let apart = fits.iter().filter(|f| !f.alike).flat_map(|f| &f.code);
         let mut both: Vec<Held> = apart.map(|(s, _)| Held { name: s.name.clone(), candidates: s.last.clone() }).collect();
         both.sort_by(|a, b| utf16_cmp(&a.name, &b.name));
         Ok((made, both))
     }
 
+    /// The changes by `author` that settle these, each after those before it: `saved` is what
+    /// saving their code in `ns` gave.
+    pub(super) async fn settling(
+        &mut self,
+        j: &Joined,
+        (ns, saved): (&NsMap, &Edited),
+        fits: &[Fits<'_, '_>],
+        author: &str,
+        title: fn(&[&Fits]) -> String,
+    ) -> CbResult<Vec<Change>> {
+        let mut made = vec![];
+        let (by, also, held) = (j.moved.by.clone(), j.moved.also.clone(), j.moved.held.clone());
+        let mut set = BranchSet { heads: vec![], legacy: j.g.legacy_frontier(&j.all), by, also, held };
+        let time = (self.clock)();
+        for of in self.by_changes(fits, &saved.ns) {
+            // Code that only follows is not part of it, but for what is in one cycle with it.
+            let its = |n: &String| of.iter().flat_map(|f| &f.knot.spots).any(|s| s.name == *n);
+            let followed = saved.ops.iter().filter(|o| matches!(o, PatchOp::Propagate { name, .. } if !its(name))).cloned();
+            let ops = of.iter().flat_map(|f| f.knot.ops(ns, &saved.ns));
+            let on = of.iter().flat_map(|f| &f.knot.spots).flat_map(|s| &s.last).map(|c| c.change.clone()).collect();
+            let r = Edited { ns: saved.ns.clone(), ops: ops.chain(followed).collect(), on, ..Edited::default() };
+            let c = self.change_of(&set, ns, &r, author, &title(&of), &time).await?;
+            set.add(&c);
+            made.push(c);
+        }
+        Ok(made)
+    }
+
+    /// Is one of these names a library's, on the branch or with the changes that came to it?
+    pub(super) fn is_of_library(&self, on: Branch<'_>, j: &Joined, k: &Knot<'_>) -> bool {
+        let is = |n: &String| self.is_pinned(&j.ns, n) || on.2.contains_key(n) && self.is_pinned(on.2, n);
+        k.held.iter().map(|h| &h.name).chain(k.spots.iter().map(|s| &s.name)).any(is)
+    }
+
+    /// What each change calls things that left a version of these.
+    pub(super) async fn said_in(&mut self, knots: &[Knot<'_>]) -> CbResult<HashMap<String, HashMap<String, String>>> {
+        let mut says = HashMap::new();
+        for l in knots.iter().flat_map(|k| &k.spots).flat_map(|s| s.version.left()) {
+            if !says.contains_key(&l.by.id) {
+                says.insert(l.by.id.clone(), self.says(l.by).await?);
+            }
+        }
+        Ok(says)
+    }
+
     /// What the changes give when what these are about has the names that it gets, and one of its
     /// versions. None if that can't be.
-    async fn with_names(&mut self, on: Branch<'_>, (g, all, _, have): Set<'_>, moved: &Moved, knots: &[Knot<'_>]) -> CbResult<Option<NsMap>> {
+    pub(super) async fn with_names(&mut self, on: Branch<'_>, j: &Joined, knots: &[Knot<'_>]) -> CbResult<Option<NsMap>> {
+        if !knots.iter().any(|k| k.renamed) {
+            return Ok(Some(j.ns.clone()));
+        }
         let settled = |h: &Held| knots.iter().filter(|k| k.renamed).flat_map(|k| &k.held).any(|k| k.name == h.name);
-        let mut moved = moved.clone();
+        let mut moved = j.moved.clone();
         moved.held.retain(|h| !settled(h));
         let placed: Vec<Placed> = knots.iter().filter(|k| k.renamed).flat_map(|k| k.placed(on.2)).collect();
-        let base = self.ready_for(on, have, g, &moved).await?;
-        match self.add_changes(base, g, all, (&moved, &placed)).await {
+        let base = self.ready_for(on, &j.have, &j.g, &moved).await?;
+        match self.add_changes(base, &j.g, &j.all, (&moved, &placed)).await {
             Ok((ns, _)) => Ok(Some(ns)),
             Err(e) if is_store_err(&e) => Err(e),
             Err(_) => Ok(None),
         }
     }
 
-    /// Those of these whose versions go together, as code that can be saved in `ns`. `says` is what
-    /// each change calls things.
+    /// Reads the versions of these with the names of `ns`, where they have the ones that they get.
+    pub(super) async fn reader<'a>(
+        &mut self,
+        ns: &'a NsMap,
+        j: &'a Joined,
+        knots: &[Knot<'a>],
+        says: &'a HashMap<String, HashMap<String, String>>,
+    ) -> CbResult<Reader<'a>> {
+        self.load_for_checks(ns).await?;
+        self.load_shallow(knots.iter().flat_map(|k| &k.spots).flat_map(|s| s.version.left()).map(|l| &l.hash)).await?;
+        let mut moved = j.moved.clone();
+        moved.held.retain(|h| !knots.iter().filter(|k| k.renamed).flat_map(|k| &k.held).any(|k| k.name == h.name));
+        let contested = j.g.contested(&moved);
+        let mut renames = Renames::default();
+        j.g.order(&j.all).iter().for_each(|id| renames.add(&j.g.nodes[id], &contested));
+        Ok(Reader { naming: self.naming(ns), renames, says })
+    }
+
+    /// Those of these whose versions go together, as code that can be saved in `ns`.
     async fn fitting<'k, 'a>(
         &mut self,
         ns: &NsMap,
-        (g, all, ..): Set<'_>,
-        moved: &Moved,
+        j: &Joined,
         knots: &'k [Knot<'a>],
         says: &HashMap<String, HashMap<String, String>>,
     ) -> CbResult<Vec<Fits<'k, 'a>>> {
-        self.load_for_checks(ns).await?;
-        self.load_shallow(knots.iter().flat_map(|k| &k.spots).flat_map(|s| s.version.left()).map(|l| &l.hash)).await?;
-        let mut moved = moved.clone();
-        moved.held.retain(|h| !knots.iter().filter(|k| k.renamed).flat_map(|k| &k.held).any(|k| k.name == h.name));
-        let contested = g.contested(&moved);
-        let mut renames = Renames::default();
-        g.order(all).iter().for_each(|id| renames.add(&g.nodes[id], &contested));
-        let now = |c: &Change, n: &str| renames.now(n, &renames.known[c.id.as_str()], ns).to_string();
-        let naming = self.naming(ns);
+        let reader = self.reader(ns, j, knots, says).await?;
         let together = |s: &'k Spot<'a>| {
-            let text = |l: &Left| {
-                let wrote = Wrote { by: l.by, name: &l.name, since: (&l.by.id, &l.name) };
-                self.print_called(&naming, &s.name, &l.hash, &self.calls_of(&wrote, (&s.name, &l.hash), &says[&l.by.id], &now))
-            };
+            let text = |l: &Left| reader.text(self, &s.name, l);
             let code = s.version.text(&text)?;
             self.defines(ns, &code, std::iter::once(s.name.as_str())).ok().filter(|as_named| *as_named)?;
             Some((code, s.version.is_one(&text)))
@@ -406,10 +511,14 @@ impl Codebase {
     }
 
     /// Save these definitions in `ns` from their text, without those that don't check there. What
-    /// is left of them, and what that did.
-    async fn save_fitting<'k, 'a>(&mut self, ns: &NsMap, mut fits: Vec<Fits<'k, 'a>>) -> CbResult<Option<(Vec<Fits<'k, 'a>>, Edited)>> {
+    /// is left of them and what that did, and what is wrong with the others.
+    pub(super) async fn save_fitting<'k, 'a>(
+        &mut self,
+        ns: &NsMap,
+        mut fits: Vec<Fits<'k, 'a>>,
+    ) -> CbResult<(Option<(Vec<Fits<'k, 'a>>, Edited)>, Vec<Wrong>)> {
         let waiting = std::mem::take(&mut self.unsent);
-        let mut saved = Ok(None);
+        let (mut saved, mut not) = (Ok(None), vec![]);
         for _ in 0..TRIES {
             if fits.is_empty() {
                 break;
@@ -429,7 +538,11 @@ impl Codebase {
                     saved = Err(e);
                     break;
                 }
-                Err(e) => sheet.wrong(&e).into_iter().map(|(i, _)| of[i]).collect(),
+                Err(e) => {
+                    let wrong = sheet.wrong(&e);
+                    not.extend(wrong.iter().map(|(i, x)| Wrong::of(sheet.at(*i), x, |l| sheet.line_in(*i, l))));
+                    wrong.into_iter().map(|(i, _)| of[i]).collect()
+                }
             };
             self.unsent.clear();
             // An error that is about none of them says nothing of the others either.
@@ -440,15 +553,18 @@ impl Codebase {
         if matches!(saved, Ok(Some(_))) {
             self.unsent.extend(own);
         }
-        saved
+        Ok((saved?, not))
     }
 
     /// What to save for `fits`, and which of them each definition of it is for: a type that is
     /// written without its attributes would lose them, so they come along as they are.
-    fn sheet(&self, naming: &Naming, fits: &[Fits]) -> (Sheet, Vec<usize>) {
+    pub(super) fn sheet(&self, naming: &Naming, fits: &[Fits]) -> (Sheet, Vec<usize>) {
         let (mut sheet, mut of) = (Sheet::default(), vec![]);
         let written = |n: &String| fits.iter().flat_map(|f| &f.code).any(|(s, _)| s.name == *n);
         for (i, (s, code)) in fits.iter().enumerate().flat_map(|(i, f)| f.code.iter().map(move |c| (i, c))) {
+            if code.is_empty() {
+                continue;
+            }
             sheet.add(&s.name, code.clone());
             of.push(i);
             let attributes = self.attributes_of(naming.ns, &s.name).filter(|n| !written(n));
@@ -472,7 +588,7 @@ impl Codebase {
         if groups.len() > MAX_GROUPS {
             groups = vec![groups.concat()];
         }
-        let are = |of: &Vec<&'f Fits<'k, 'a>>| -> Vec<&String> { of.iter().flat_map(|f| &f.knot.spots).map(|s| &ns[&s.name]).collect() };
+        let are = |of: &Vec<&'f Fits<'k, 'a>>| -> Vec<&String> { of.iter().flat_map(|f| &f.knot.spots).filter_map(|s| ns.get(&s.name)).collect() };
         let holder: HashMap<&String, usize> = groups.iter().enumerate().flat_map(|(i, of)| are(of).into_iter().map(move |h| (h, i))).collect();
         let uses = |of| are(of).into_iter().flat_map(|h| self.refers_with_cycle(h)).filter_map(|h| holder.get(&h).copied()).collect();
         let uses: Vec<IndexSet<usize>> = groups.iter().map(uses).collect();

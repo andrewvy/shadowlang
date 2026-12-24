@@ -9,11 +9,13 @@
 //! | `GET /v1/requests/<n>/comments` | `{request, changes, moreChanges, comments, moreComments, places}`: the conversation alone, as the outline has it |
 //! | `GET /v1/requests/<n>/comments?of=<id>,<id>` | `{request, comments, places}`: these comments whole |
 //! | `GET /v1/requests/<n>/checks` | `{request, checks, places}`: runs the tests that have no result yet, for ten seconds, and then those that answered false once more, to find out what was (`shadow_deploy::why`). `checks.left` counts the tests that are left then: asking again gets on with them |
-//! | `GET /v1/requests/new?source=<branch>[&target=<branch>]`, and `/names`, `/comments`, `/checks` below it | the same for the request that opening one would make now, which has the number 0, and no title when someone has to say what its changes are for. When an open one offers that branch already, or a person rejected exactly this, the error has the number of that one (`detail.request`) |
+//! | `GET /v1/requests/<n>/conflicts` | `{request, conflicts, more, left, places}`: what somebody has to decide before it can merge. Each conflict is a definition (`name`; `was`, if a side gave it another name) or a library, with its `code` in order: a stretch of it that is settled, as a review shows one, or a spot that has one of several `ways`, those of the `sides`. A way has the lines that the side changed as `code`, and what they are then as `text`. Of a side it says whether the request brings it (`here`), whether it took the definition away (`gone`), the last change that made it so, and how many `more` did. `together` is what all of them did, where that is a definition which doesn't check, and `wrong` why. `more` conflicts than the answer holds can't be settled with this, and those `left` only in files |
+//! | `GET /v1/requests/new?source=<branch>[&target=<branch>]`, and `/names`, `/comments`, `/checks`, `/conflicts` below it | the same for the request that opening one would make now, which has the number 0, and no title when someone has to say what its changes are for. When an open one offers that branch already, or a person rejected exactly this, the error has the number of that one (`detail.request`) |
 //! | `GET /v1/compare?from=<version>&to=<version>&outline=<lines>` | `{changes, takesBack, names, follows, moreNames, moreFollows}`: what lies between two versions, such as the one an environment serves and the one it is offered; `takesBack` are the changes that only the first one has; without `from`, everything is new |
 //! | `GET /v1/compare/names?from=<version>&to=<version>&of=<name>,<name>` | `{names, places}` |
 //! | `POST /v1/requests` | opens one |
 //! | `POST /v1/requests/<n>/<comment\|looks-good\|ask-changes\|reject\|revise\|close\|reopen\|merge>` | `comment` takes `{text}`, and `{name, hash, line}` when it is about a definition or a line of it (the store adds what the line says); `ask-changes` takes the same, `reject` and `reopen` a `text` they can do without |
+//! | `POST /v1/requests/<n>/resolve` | takes `{answers: [{name, seen, says}]}`, one for every conflict: `seen` is that of the conflict, and `says` has for each spot in it the number of a side, `"both"` for `together`, or `{text}`. `{request, resolved}`: the branch of the request has that now, with all that the target had besides, and the request offers it. If any of it doesn't check, nothing changes, and `detail.wrong` of the error has `{name, message, line, quote}` for each |
 //!
 //! `places` says where the review has each name that the answer mentions, in code or in what someone
 //! wrote, so that a part of a page can lead there without the outline: `{name, section, under}`.
@@ -44,10 +46,11 @@ use hyper::Response;
 use indexmap::IndexSet;
 use serde::Serialize;
 use serde_json::{Value, json};
-use shadow_codebase::{Candidate, Change, Codebase, Held};
+use shadow_codebase::{Answer, Candidate, Change, Codebase, Held, Say};
 use shadow_core::error::ShadowError;
 use shadow_deploy::comments::{self, About, Comment, is_person};
 use shadow_deploy::compare::{Comparison, History, Outline, Spot, Wrote, json_size};
+use shadow_deploy::conflicts;
 use shadow_deploy::env::Environments;
 use shadow_deploy::lineage::{Moves, Step, moves};
 use shadow_deploy::requests::{self, Checks, Opening, Request, Revision, View};
@@ -75,8 +78,9 @@ const MAX_ROOM: usize = 5_000;
 pub(crate) const MAX_AT_ONCE: usize = 100;
 /// Bytes an answer with an outline takes at most, with some left for what is added to it.
 const MAX_ANSWER: usize = 1_000_000;
-/// Longest body accepted.
+/// Longest body accepted, and longest one with the code of definitions in it.
 const MAX_BODY: usize = 64 * 1024;
+const MAX_CODE: usize = 512 * 1024;
 
 pub(crate) fn may_write(tok: &TokenRecord) -> bool {
     tok.scopes.iter().any(|s| s == "write" || s == "admin")
@@ -92,7 +96,11 @@ fn text(b: &Value, k: &str) -> String {
 
 /// The body of a call that changes something.
 pub(crate) fn read_json(body: &str) -> R<Value> {
-    if body.len() > MAX_BODY {
+    read_json_up_to(MAX_BODY, body)
+}
+
+fn read_json_up_to(most: usize, body: &str) -> R<Value> {
+    if body.len() > most {
         return Err(err("usage", "the body is too long"));
     }
     if body.trim().is_empty() { Ok(json!({})) } else { serde_json::from_str(body).map_err(|e| err("usage", e.to_string())) }
@@ -123,6 +131,21 @@ pub(crate) fn said(tok: &TokenRecord, b: &Value) -> R<Comment> {
     let about = Comment { name: some("name"), hash: some("hash"), line, quote: some("quote").filter(|_| line.is_some()), ..Default::default() };
     let by = Comment::by(&caller(tok, b), Some(tok.responsible()), &text(b, "text"));
     Ok(Comment { author: by.author, responsible: by.responsible, text: by.text, at: by.at, ..about })
+}
+
+/// What somebody decides on each conflict of a request.
+fn answers(b: &Value) -> R<Vec<Answer>> {
+    let say = |v: &Value| match v {
+        Value::Number(n) => Some(Say::Side(n.as_u64()? as usize)),
+        Value::String(s) => (s == "both").then_some(Say::Together),
+        v => Some(Say::Text(v["text"].as_str()?.into())),
+    };
+    let answer = |a: &Value| {
+        let says = a["says"].as_array()?.iter().map(say).collect::<Option<Vec<_>>>()?;
+        Some(Answer { name: a["name"].as_str()?.into(), seen: a["seen"].as_str()?.into(), says })
+    };
+    let all = b["answers"].as_array().and_then(|all| all.iter().map(answer).collect());
+    all.ok_or_else(|| err("usage", "resolve needs answers: [{name, seen, says: [<number of a side>, \"both\" or {text}]}]"))
 }
 
 /// A number in the query, when it is there.
@@ -353,6 +376,14 @@ async fn read(envs: &mut Environments, tok: &TokenRecord, p: &str, parts: &[&str
             }
             placed(&mut envs.cb, diff.as_ref(), change, out).await
         }
+        [n, "conflicts"] => {
+            let (v, diff) = Which::of(n, tok, query)?.compared(envs, None).await?;
+            let mut out = json!({ "request": listed(&v.request) });
+            let asked = conflicts::asked(&mut envs.cb, &v, MAX_ANSWER.saturating_sub(json_size(&out))).await?;
+            let Value::Object(asked) = json!(asked) else { unreachable!("it has fields") };
+            out.as_object_mut().expect("an answer is an object").extend(asked);
+            placed(&mut envs.cb, diff.as_ref(), None, out).await
+        }
         _ => Err(err("missing", format!("no such endpoint {p}"))),
     }
 }
@@ -508,7 +539,7 @@ pub(crate) async fn handle(
     if !may_write(tok) {
         return Err(err("guard", format!("token {} may not change requests", tok.principal)));
     }
-    let b = read_json(body)?;
+    let b = read_json_up_to(if parts.last() == Some(&"resolve") { MAX_CODE } else { MAX_BODY }, body)?;
     let who = caller(tok, &b);
     let responsible = tok.responsible().to_string();
     let mut envs = svc.envs.lock().await;
@@ -538,6 +569,10 @@ pub(crate) async fn handle(
                 "reject" => json!(requests::reject(cb.store.as_ref(), n, said()?).await?),
                 "looks-good" => json!(requests::looks_good(cb.store.as_ref(), n, &who).await?),
                 "revise" => json!(requests::revise(cb, n, &who, Some(&responsible)).await?),
+                "resolve" => {
+                    let (r, e) = requests::resolve(cb, trust.as_deref(), n, &answers(&b)?, &who, Some(&responsible)).await?;
+                    json!({ "request": r, "resolved": e })
+                }
                 "close" => json!(requests::close(cb.store.as_ref(), n, &who).await?),
                 "reopen" => json!(requests::reopen(cb.store.as_ref(), n, said()?).await?),
                 "merge" => {

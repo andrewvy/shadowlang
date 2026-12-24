@@ -13,20 +13,24 @@
 //! Somebody has to decide, and there is no such definition, where both changed one spot: the
 //! words of one statement (or field, or element..) that aren't in a thing of its own, a thing
 //! that one of them took out or replaced, two things of one name, what a block gives, or one
-//! place among statements, arguments, words or whatever else has an order.
+//! place among statements, arguments, words or whatever else has an order. [`either`] has such a
+//! spot both ways, and all else as it is once somebody decided.
 //!
 //! This goes by how code is written, not by what it means. Whether the result fits together is
 //! for the checker to say.
 
+mod layout;
 mod tree;
 
 use crate::lexer::T;
 use crate::parser::parse_program;
 use crate::surface::Decl;
+use layout::Text;
 use std::collections::HashMap;
 use std::mem::{Discriminant, discriminant};
 use std::ops::Range;
 use std::rc::Rc;
+use std::slice::from_ref;
 use tree::{Code, Group, Item, Kind, Node, Numbers};
 
 /// How much it compares before it gives up, in words.
@@ -40,9 +44,43 @@ const BASE: usize = 0;
 const ONE: usize = 1;
 const OTHER: usize = 2;
 
+/// Lines of a definition that two sides changed, each with its end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Part {
+    /// These are there whoever decides.
+    Same(String),
+    /// Both changed what stands here. Any of these may be nothing.
+    Either {
+        /// As it was before, but for what only one changed around it.
+        was: String,
+        /// As the one has it, and as the other does.
+        ways: Vec<String>,
+    },
+}
+
 /// The definition `base` with what `one` and `other` changed in it. None if they changed the same
 /// spot, or if the three aren't each the source of one definition, of the same name.
 pub fn both(base: &str, one: &str, other: &str) -> Option<String> {
+    let mut code = String::new();
+    for part in parts(base, one, other, false)? {
+        match part {
+            Part::Same(lines) => code += &lines,
+            Part::Either { .. } => return None,
+        }
+    }
+    code.pop();
+    Some(code)
+}
+
+/// The definition `base` with what `one` and `other` changed in it, and each spot that both
+/// changed both ways. None if the three aren't each the source of one definition, of the same
+/// name, or have too little in common to say.
+pub fn either(base: &str, one: &str, other: &str) -> Option<Vec<Part>> {
+    parts(base, one, other, true)
+}
+
+/// Whether to go `on` where both changed one spot.
+fn parts(base: &str, one: &str, other: &str, on: bool) -> Option<Vec<Part>> {
     let what = defined(base)?;
     if [one, other].iter().any(|text| defined(text).as_ref() != Some(&what)) {
         return None;
@@ -50,10 +88,21 @@ pub fn both(base: &str, one: &str, other: &str) -> Option<String> {
     let mut numbers = Numbers::default();
     let mut read = |text| Code::read(text, &mut numbers).ok();
     let sides = [read(base)?, read(one)?, read(other)?];
-    let mut writer = Writer { sides: &sides, code: String::new(), next: None, words: HashMap::new(), left: MOST };
+    let mut writer = Writer { text: Text::new(&sides), on, words: HashMap::new(), left: MOST };
     writer.group([&sides[BASE].whole, &sides[ONE].whole, &sides[OTHER].whole])?;
-    let code = writer.code.trim_start();
-    (defined(code)? == what).then(|| code.to_string())
+    let parts = writer.text.lines();
+    let taken = |way: usize| -> String { parts.iter().map(|part| part.taken(way)).collect() };
+    (0..2).all(|way| defined(&taken(way)).as_ref() == Some(&what)).then_some(parts)
+}
+
+impl Part {
+    /// These lines as one side has them.
+    pub fn taken(&self, way: usize) -> &str {
+        match self {
+            Part::Same(lines) => lines,
+            Part::Either { ways, .. } => &ways[way],
+        }
+    }
 }
 
 /// What a text defines, if it is one thing.
@@ -82,15 +131,31 @@ struct Pick<'a> {
 enum How<'a> {
     /// As it is on this side.
     Of(usize, &'a Item),
-    /// Changed on both sides.
-    Both([&'a Item; 3]),
+    /// Changed on both sides, each another part of it.
+    Both(Plan<'a>),
+    /// Both changed what stands here: what was there and what each has there, if anything.
+    Either([&'a [Item]; 3]),
+}
+
+/// An item with what both sides changed in it.
+struct Plan<'a> {
+    items: [&'a Item; 3],
+    /// Whose words it has.
+    side: usize,
+    steps: Vec<Step<'a>>,
+}
+
+/// Something of an item: on the side whose words it has, or a group with what both changed in it.
+enum Step<'a> {
+    Word(&'a Range<usize>),
+    Whole(&'a Group),
+    Both([&'a Group; 3]),
 }
 
 struct Writer<'a> {
-    sides: &'a [Code<'a>; 3],
-    code: String,
-    /// The side whose token was written last, and the token after it.
-    next: Option<(usize, usize)>,
+    text: Text<'a>,
+    /// Whether to write what both changed both ways, or to give up.
+    on: bool,
     /// The words of what was compared, by side and tokens.
     words: HashMap<(usize, Range<usize>), Rc<[u32]>>,
     /// How much more it compares.
@@ -98,51 +163,83 @@ struct Writer<'a> {
 }
 
 impl<'a> Writer<'a> {
-    /// Writes these tokens as they stand on a side. A space `inside` an element would be text.
-    fn copy(&mut self, side: usize, toks: &Range<usize>, inside: bool) {
-        if toks.is_empty() {
-            return;
-        }
-        let of = &self.sides[side];
-        let from = if self.next == Some((side, toks.start)) {
-            of.at[toks.start - 1].end
-        } else {
-            let start = of.at[toks.start].start;
-            if !inside && !matches!(of.toks[toks.start].t, T::MText | T::MEnd | T::MClose) {
-                // On a line of its own where it was on one.
-                let above = &of.text[..start];
-                let space = &above[above.trim_end().len()..];
-                self.code.push_str(if space.is_empty() { " " } else { space });
-            }
-            start
-        };
-        self.code.push_str(&of.text[from..of.at[toks.end - 1].end]);
-        self.next = Some((side, toks.end));
-    }
-
-    fn sign(&mut self, sign: &str) {
-        if !sign.is_empty() {
-            self.code.push_str(sign);
-            self.next = None;
-        }
-    }
-
     /// Writes what is in a group with what both sides changed there.
     fn group(&mut self, groups: [&'a Group; 3]) -> Option<()> {
         let [b, o, t] = groups;
         if o.id == b.id || t.id == b.id || o.id == t.id {
             let side = if o.id == b.id { OTHER } else { ONE };
-            self.copy(side, &groups[side].toks, b.kind == Kind::Children);
+            self.text.whole(side, groups[side]);
             return Some(());
         }
         // One that is empty may be of any kind.
         let mut kinds = groups.iter().filter(|g| !g.items.is_empty()).map(|g| g.kind);
         let kind = kinds.next()?;
-        if kinds.any(|k| k != kind) {
-            return None;
+        let picks = if kinds.any(|k| k != kind) { None } else { self.picks(kind, groups)? };
+        let Some((picks, gives)) = picks else {
+            self.on.then(|| self.text.either(|text, side| text.whole(side, groups[side])))?;
+            self.text.gap = Some(String::new());
+            return Some(());
+        };
+        let layout = self.text.layout(kind, groups);
+        let closed = if kind == Kind::Block { !gives } else { layout.closed };
+        let sign = kind.between();
+        // Every item has its sign, or there is one between any two.
+        let each = closed || sign.is_empty();
+        let effects = kind == Kind::Effects && !picks.is_empty();
+        if effects {
+            self.text.push(" / {");
         }
+        // What stands before the first, until that is written.
+        let mut first = Some(self.text.gap.take().unwrap_or_else(|| layout.first.clone()));
+        for (i, pick) in picks.iter().enumerate() {
+            let gap = |text: &Text, first: Option<String>, side: usize, item: &Item| {
+                first.unwrap_or_else(|| {
+                    let next = text.next(&layout, kind, (side, groups[side]), item);
+                    if each { next } else { [&layout.sign, sign, &next].concat() }
+                })
+            };
+            match &pick.how {
+                How::Of(side, item) => self.text.item(&gap(&self.text, first.take(), *side, item), *side, item),
+                How::Both(plan) => {
+                    let gap = gap(&self.text, first.take(), plan.side, plan.items[plan.side]);
+                    self.item(&gap, plan)?;
+                }
+                How::Either(ways) => {
+                    // Whatever follows doesn't know then whether something stands before it.
+                    let open = !each && first.is_some() && i + 1 < picks.len() && ways.iter().any(|items| items.is_empty());
+                    let begins = first.take();
+                    self.text.either(|text, side| {
+                        let mut first = begins.clone();
+                        for item in ways[side] {
+                            let before = if open { first.take().or(Some(String::new())) } else { first.take() };
+                            text.item(&gap(text, before, side, item), side, item);
+                            if open {
+                                text.push(&gap(text, None, side, item));
+                            } else if each {
+                                text.push(sign);
+                            }
+                        }
+                        text.push(first.filter(|_| open).as_deref().unwrap_or_default());
+                    });
+                    first = open.then(String::new);
+                    continue;
+                }
+            }
+            if each {
+                self.text.push(sign);
+            }
+        }
+        self.text.push(if effects { "}" } else { "" });
+        self.text.gap = Some(if picks.is_empty() && !matches!(kind, Kind::Effects) { String::new() } else { layout.end });
+        Some(())
+    }
+
+    /// The items of a group with what both sides changed there, and whether the last one is what a
+    /// block gives. None: that is no such group, and both changed all of it.
+    fn picks(&mut self, kind: Kind, groups: [&'a Group; 3]) -> Option<Option<(Vec<Pick<'a>>, bool)>> {
+        let [b, o, t] = groups;
         let became = [self.became(b, (ONE, o))?, self.became(b, (OTHER, t))?];
-        let gives = value(groups, &became)?;
+        let Some(gives) = value(groups, &became) else { return Some(None) };
         // Between words, elements are part of a sentence.
         let texts = kind == Kind::Children && (0..3).any(|side| groups[side].items.iter().any(|x| self.is_text(side, x)));
         let mut picks: Vec<Pick<'a>> = vec![];
@@ -152,55 +249,51 @@ impl<'a> Writer<'a> {
             let how = match became.each_ref().map(|x| x.now[i]) {
                 [Some(o), Some(t)] if o.id == was.id => How::Of(OTHER, t),
                 [Some(o), Some(t)] if t.id == was.id || t.id == o.id => How::Of(ONE, o),
-                [Some(o), Some(t)] => How::Both([was, o, t]),
+                [Some(o), Some(t)] => match self.plan([was, o, t])? {
+                    Some(plan) => How::Both(plan),
+                    None => How::Either([was, o, t].map(from_ref)),
+                },
                 // One took out what the other changed.
-                [Some(x), None] | [None, Some(x)] if x.id != was.id => return None,
+                [Some(o), None] if o.id != was.id => How::Either([from_ref(was), from_ref(o), &[]]),
+                [None, Some(t)] if t.id != was.id => How::Either([from_ref(was), &[], from_ref(t)]),
                 _ => continue,
             };
             picks.push(Pick { was: Some(i), how });
         }
-        if let Some((side, value)) = gives {
-            let was = became[side - ONE].now.iter().position(|x| x.is_some_and(|x| std::ptr::eq(x, value)));
-            let last = picks.last()?;
-            if last.was != was || (was.is_none() && !matches!(last.how, How::Of(_, x) if x.id == value.id)) {
-                return None;
-            }
-        }
-        if !each_once(kind, o, t, &picks) || (kind == Kind::Children && self.texts_touch(&picks)) {
+        if !self.on && picks.iter().any(|p| matches!(p.how, How::Either(_))) {
             return None;
         }
-        let effects = kind == Kind::Effects && !picks.is_empty();
-        self.sign(if effects { " / {" } else { "" });
-        let last = picks.len().saturating_sub(1);
-        for (i, pick) in picks.iter().enumerate() {
-            match &pick.how {
-                How::Of(side, item) => self.copy(*side, &item.toks, kind == Kind::Children),
-                How::Both(items) => self.item(*items, kind == Kind::Children)?,
-            }
-            if i < last || (kind == Kind::Block && gives.is_none()) {
-                self.sign(kind.between());
+        if let Some((side, value)) = gives {
+            let was = became[side - ONE].now.iter().position(|x| x.is_some_and(|x| std::ptr::eq(x, value)));
+            let is_value = |last: &Pick| last.was == was && (was.is_some() || matches!(last.how, How::Of(_, x) if x.id == value.id));
+            if !picks.last().is_some_and(is_value) {
+                return Some(None);
             }
         }
-        self.sign(if effects { "}" } else { "" });
-        Some(())
+        let fit = each_once(kind, o, t, &picks) && !(kind == Kind::Children && self.texts_touch(&picks));
+        Some(fit.then_some((picks, gives.is_some())))
     }
 
     /// Picks what both sides added at one place. `texts`: whether there are any where this is.
     fn added(&mut self, kind: Kind, [one, other]: [&'a [Item]; 2], texts: bool, picks: &mut Vec<Pick<'a>>) -> Option<()> {
-        let same = |a: &Item, b: &Item| a.id == b.id;
-        let before = one.iter().zip(other).take_while(|(a, b)| same(a, b)).count();
-        let after = one[before..].iter().rev().zip(other[before..].iter().rev()).take_while(|(a, b)| same(a, b)).count();
+        let alike = |(a, b): &(&Item, &Item)| a.id == b.id;
+        let before = one.iter().zip(other).take_while(alike).count();
+        let after = one[before..].iter().rev().zip(other[before..].iter().rev()).take_while(alike).count();
         let (mut o, mut t) = (&one[before..one.len() - after], &other[before..other.len() - after]);
         self.spend(o.len() * t.len())?;
         // Children stay with those that they came with.
         let in_one = kind == Kind::Children;
-        let fit = |a: &Item, b: &Item| if in_one { !texts && !same(a, b) } else { a.free.is_some() && b.free.is_some() && a.free != b.free };
-        if o.iter().any(|a| t.iter().any(|b| !fit(a, b))) {
-            return None;
-        }
-        let words = |side: usize, items: &[Item]| self.sides[side].tokens(&(items[0].toks.start..items[items.len() - 1].toks.end));
-        let mut pick = |side, items: &'a [Item]| picks.extend(items.iter().map(|item| Pick { was: None, how: How::Of(side, item) }));
+        let fit = |a: &Item, b: &Item| if in_one { !texts && a.id != b.id } else { a.free.is_some() && b.free.is_some() && a.free != b.free };
+        let words = |side: usize, items: &[Item]| self.text.sides[side].tokens(&(items[0].toks.start..items[items.len() - 1].toks.end));
+        let new = |how| Pick { was: None, how };
+        let mut pick = |side, items: &'a [Item]| picks.extend(items.iter().map(|item| new(How::Of(side, item))));
         pick(ONE, &one[..before]);
+        let same = &one[one.len() - after..];
+        if o.iter().any(|a| t.iter().any(|b| !fit(a, b))) {
+            picks.push(new(How::Either([&[], o, t])));
+            picks.extend(same.iter().map(|item| new(How::Of(ONE, item))));
+            return Some(());
+        }
         while !o.is_empty() && !t.is_empty() {
             let (o_next, o_rest) = o.split_at(if in_one { o.len() } else { 1 });
             let (t_next, t_rest) = t.split_at(if in_one { t.len() } else { 1 });
@@ -214,35 +307,40 @@ impl<'a> Writer<'a> {
         }
         pick(ONE, o);
         pick(OTHER, t);
-        pick(ONE, &one[one.len() - after..]);
+        pick(ONE, same);
         Some(())
     }
 
     fn is_text(&self, side: usize, child: &Item) -> bool {
-        self.sides[side].toks[child.toks.start].t == T::MText
+        self.text.sides[side].toks[child.toks.start].t == T::MText
     }
 
     /// Whether texts stand next to each other that didn't: in the result they are one.
     fn texts_touch(&self, picks: &[Pick]) -> bool {
-        let text = |p: &Pick| matches!(p.how, How::Of(side, item) if self.is_text(side, item));
+        let text = |p: &Pick| match &p.how {
+            How::Of(side, item) => self.is_text(*side, item),
+            How::Both(_) => false,
+            How::Either(ways) => [ONE, OTHER].into_iter().any(|side| ways[side].is_empty() || ways[side].iter().any(|x| self.is_text(side, x))),
+        };
         picks.windows(2).any(|w| text(&w[0]) && text(&w[1]))
     }
 
-    /// Writes an item that both sides changed.
-    fn item(&mut self, items: [&'a Item; 3], inside: bool) -> Option<()> {
+    /// How to write an item with what both sides changed in it. None if both changed its words, or
+    /// one thing in it.
+    fn plan(&mut self, items: [&'a Item; 3]) -> Option<Option<Plan<'a>>> {
         let [b, o, t] = items;
         let [base, one, other] = items.map(own_words);
         // With other words, another name and little else in common it is another thing.
         for (side, x, own) in [(ONE, o, &one), (OTHER, t, &other)] {
             if *own != base && (b.name.is_none() || b.name != x.name) && self.alike((BASE, &b.toks), (side, &x.toks))? < ALIKE {
-                return None;
+                return Some(None);
             }
         }
         // Its own words are those of the side that changed them.
         let side = match () {
             _ if one == base => OTHER,
             _ if other == base || other == one => ONE,
-            _ => return None,
+            _ => return Some(None),
         };
         let (from, by) = (items[side], items[ONE + OTHER - side]);
         let now: Vec<Option<usize>> = if one == base && other == base { (0..b.nodes.len()).map(Some).collect() } else { self.nodes(b, (side, from))? };
@@ -252,29 +350,45 @@ impl<'a> Writer<'a> {
             if let (Node::Group(was), None, Some(Node::Group(x))) = (was, now[k], by_has(k).map(|j| &by.nodes[j]))
                 && x.id != was.id
             {
-                return None;
+                return Some(None);
             }
         }
+        let mut steps = vec![];
         for (j, node) in from.nodes.iter().enumerate() {
             let group = match node {
                 Node::Word(_, toks) => {
-                    self.copy(side, toks, inside && j == 0);
+                    steps.push(Step::Word(toks));
                     continue;
                 }
                 Node::Group(group) => group,
             };
             let was = now.iter().position(|x| *x == Some(j));
-            match (was.map(|k| &b.nodes[k]), was.and_then(by_has).or((one == other).then_some(j)).map(|j| &by.nodes[j])) {
+            steps.push(match (was.map(|k| &b.nodes[k]), was.and_then(by_has).or((one == other).then_some(j)).map(|j| &by.nodes[j])) {
                 (Some(Node::Group(was)), Some(Node::Group(x))) => {
                     let mut groups = [was, group, group];
                     groups[ONE + OTHER - side] = x;
-                    self.group(groups)?;
+                    Step::Both(groups)
                 }
                 // Both have it, and the base hasn't.
-                (None, Some(Node::Group(x))) if x.id != group.id => return None,
-                _ => self.copy(side, &group.toks, group.kind == Kind::Children),
+                (None, Some(Node::Group(x))) if x.id != group.id => return Some(None),
+                _ => Step::Whole(group),
+            });
+        }
+        Some(Some(Plan { items, side, steps }))
+    }
+
+    /// Writes an item that both sides changed, after `gap`.
+    fn item(&mut self, gap: &str, plan: &Plan<'a>) -> Option<()> {
+        let [b, o, t] = plan.items;
+        let was = self.text.begin(gap, &[(BASE, b), (ONE, o), (OTHER, t)]);
+        for step in &plan.steps {
+            match step {
+                Step::Word(toks) => self.text.copy(plan.side, toks),
+                Step::Whole(group) => self.text.whole(plan.side, group),
+                Step::Both(groups) => self.group(*groups)?,
             }
         }
+        self.text.end(was);
         Some(())
     }
 }
@@ -313,12 +427,15 @@ fn each_once(kind: Kind, o: &Group, t: &Group, picks: &[Pick]) -> bool {
         counts
     };
     let [one, other] = [o, t].map(|x| count(&mut x.items.iter().map(called)));
-    let all = count(&mut picks.iter().map(|p| match p.how {
-        How::Of(_, item) => called(item),
-        How::Both([b, o, t]) => if o.name == b.name { t.name } else { o.name }.map(|n| (true, n)),
-    }));
+    let all = [ONE, OTHER].map(|side| {
+        count(&mut picks.iter().flat_map(|p| match &p.how {
+            How::Of(_, item) => vec![called(item)],
+            How::Both(Plan { items: [b, o, t], .. }) => vec![if o.name == b.name { t.name } else { o.name }.map(|n| (true, n))],
+            How::Either(ways) => ways[side].iter().map(called).collect(),
+        }))
+    });
     let of = |counts: &HashMap<(bool, u32), usize>, name| counts.get(name).copied().unwrap_or(0);
-    all.iter().all(|(name, n)| *n <= of(&one, name).max(of(&other, name)))
+    all.iter().flatten().all(|(name, n)| *n <= of(&one, name).max(of(&other, name)))
 }
 
 /// Which thing is which: what two texts have in common.
@@ -333,7 +450,7 @@ impl<'a> Writer<'a> {
             return Some(words.clone());
         }
         self.spend(toks.len())?;
-        let words: Rc<[u32]> = self.sides[side].words(toks).into();
+        let words: Rc<[u32]> = self.text.sides[side].words(toks).into();
         self.words.insert((side, toks.clone()), words.clone());
         Some(words)
     }

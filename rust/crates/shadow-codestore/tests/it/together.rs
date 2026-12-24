@@ -237,6 +237,33 @@ async fn a_request_reads_its_changes_together() {
     shows(&format!("compare?from={before}&to={after}&outline=0")).await;
 }
 
+/// A request in conflict over many functions: once its page has shown the rest, all that it takes to
+/// ask about them is there.
+#[tokio::test]
+async fn a_request_reads_its_conflicts_together() {
+    let bucket = Arc::new(Waits { slow: &["patches/", "defs/"], ..Default::default() });
+    let mut cb = Codebase::new(bucket.inner.clone());
+    cb.init().await.unwrap();
+    let steps = |v: usize| (0..30).map(|i| format!("fn step{i}(): Int {{ {v} + {i} }}\n")).collect::<String>();
+    edit(&mut cb, "main", &steps(0)).await;
+    cb.fork("main", "more").await.unwrap();
+    edit(&mut cb, "more", &steps(1)).await;
+    edit(&mut cb, "main", &steps(2)).await;
+    let more = Opening { source: "more".into(), target: "main".into(), title: "More".into(), description: String::new() };
+    requests::open(&mut cb, &more, "agent:a", None).await.unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let (svc, token) = started(&bucket, dir.path()).await;
+    for (page, most) in [("requests/1?outline=0", 6), ("requests/1/conflicts", 0)] {
+        bucket.waits.store(0, SeqCst);
+        let said = get(&svc, &token, page).await.1;
+        assert!((0..30).all(|i| said.contains(&format!("\"step{i}\""))), "{page}: {said}");
+        let waits = bucket.waits.load(SeqCst);
+        assert!(waits <= most, "{page} waited for the bucket {waits} times");
+    }
+    svc.close().await;
+}
+
 /// Tests can take seconds, and a page asks for the rest of what it shows in the meantime.
 #[tokio::test]
 async fn a_request_is_read_while_its_tests_run() {

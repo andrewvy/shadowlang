@@ -130,9 +130,9 @@ impl<'a> Standing<'a> {
         })
     }
 
-    /// The changes that moved `name` last, of all or of those that one change and any of some
-    /// others know of: none of them knows of another. The one made first is first.
-    pub(super) fn last_to_move(&self, name: &str, shared: Option<(&[&Change], &Change)>) -> Vec<&'a Change> {
+    /// The changes that moved `name` last, of all or of those that some sides share
+    /// ([`Standing::among`]): none of them knows of another. The one made first is first.
+    pub(super) fn last_to_move(&self, name: &str, shared: Option<&[Vec<&Change>]>) -> Vec<&'a Change> {
         let among = self.among(shared);
         let of = self.movers.get(name).into_iter().flatten().copied().filter(among).collect();
         let mut last: Vec<&Change> = self.last(of).into_iter().map(|i| self.order[i]).collect();
@@ -140,11 +140,11 @@ impl<'a> Standing<'a> {
         last
     }
 
-    /// Those of all changes, or of those that one change and any of some others know of.
-    fn among<'b>(&'b self, shared: Option<(&[&Change], &Change)>) -> impl Fn(&usize) -> bool + use<'a, 'b> {
-        let known = |c: &Change| self.known(self.at[c.id.as_str()]);
-        let shared = shared.map(|(some, one)| (some.iter().map(|c| known(c)).collect::<Vec<_>>(), known(one)));
-        move |i| shared.as_ref().is_none_or(|(some, one)| one.has(*i) && some.iter().any(|k| k.has(*i)))
+    /// All changes, or those that each of some sides knows of: any of the changes that it is by.
+    fn among<'b>(&'b self, shared: Option<&[Vec<&Change>]>) -> impl Fn(&usize) -> bool + use<'a, 'b> {
+        let known = |by: &Vec<&Change>| by.iter().map(|c| self.known(self.at[c.id.as_str()])).collect::<Vec<_>>();
+        let shared = shared.map(|sides| sides.iter().map(known).collect::<Vec<_>>());
+        move |i| shared.as_ref().is_none_or(|sides| sides.iter().all(|by| by.iter().any(|k| k.has(*i))))
     }
 
     /// Which definition change `c` leaves as `name`.
@@ -172,7 +172,7 @@ impl<'a> Standing<'a> {
 
     /// What the changes that touched a definition last left, as in [`Standing::last_to_move`]:
     /// one that has all its `names` among these. None if one of them took it away.
-    pub(super) fn last_of(&self, thing: Thing, names: &IndexSet<String>, shared: Option<(&[&Change], &Change)>) -> Option<Vec<Left<'a>>> {
+    pub(super) fn last_of(&self, thing: Thing, names: &IndexSet<String>, shared: Option<&[Vec<&Change>]>) -> Option<Vec<Left<'a>>> {
         let movers: BTreeSet<usize> = names.iter().filter_map(|n| self.movers.get(n)).flatten().copied().filter(self.among(shared)).collect();
         let (mut last, mut out) = (vec![], vec![]);
         for i in movers.into_iter().rev() {
@@ -200,6 +200,14 @@ impl<'a> Standing<'a> {
         }
         out.sort_by_key(|l| l.by.order_key());
         Some(out)
+    }
+
+    /// The changes that moved any of these names and that one of `some` knows of, itself among them,
+    /// but none of the `others`. The last one is first.
+    pub(super) fn only_of(&self, names: &IndexSet<&str>, some: &[&Change], others: &[&Change]) -> Vec<&'a Change> {
+        let know = |of: &[&Change], i: usize| of.iter().any(|c| self.known(self.at[c.id.as_str()]).has(i));
+        let movers: BTreeSet<usize> = names.iter().filter_map(|n| self.movers.get(*n)).flatten().copied().collect();
+        movers.into_iter().rev().filter(|i| know(some, *i) && !know(others, *i)).map(|i| self.order[i]).collect()
     }
 
     /// Those of some changes that none of the others knows of.

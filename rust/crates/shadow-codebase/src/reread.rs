@@ -114,6 +114,17 @@ impl Sheet {
         self.texts.iter().map(|(_, text)| text.as_str()).collect()
     }
 
+    /// The definition at this place: its name and its text.
+    pub(crate) fn at(&self, place: usize) -> (&str, &str) {
+        let (name, text) = &self.texts[place];
+        (name, text)
+    }
+
+    /// The line of the text at this place that a line of all of them is.
+    pub(crate) fn line_in(&self, place: usize, line: u32) -> u32 {
+        (line + 1).saturating_sub(self.lines[place]).max(1)
+    }
+
     /// The edit that saves them, without a word on how they are written.
     pub(crate) fn edit(&self) -> EditRequest {
         let allowed = GROUPS.iter().map(|(g, ..)| (g.to_string(), Level::Allow)).collect();

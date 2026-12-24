@@ -45,7 +45,7 @@ use futures::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shadow_codebase::docs::LIBRARY;
-use shadow_codebase::{BranchPtr, Change, Codebase, DocMap, DocsOffer, EditResult, Held, NsMap, Preview, Todo, readable};
+use shadow_codebase::{Answer, BranchPtr, Change, Codebase, DocMap, DocsOffer, EditResult, Held, NsMap, Preview, Todo, readable};
 use shadow_core::error::{DiagParts, ShadowError};
 use shadow_core::hash::sha256_hex;
 use shadow_core::text::{line, plain};
@@ -907,11 +907,42 @@ pub async fn offers_all(cb: &mut Codebase, r: &Request) -> Result<bool> {
     }
 }
 
-/// Offer what the source branch holds now. Who asked for changes looks again: their ask stays.
-pub async fn revise(cb: &mut Codebase, n: u64, by: &str, responsible: Option<&str>) -> Result<Request> {
+/// The source branch of an open request.
+async fn offered(cb: &Codebase, n: u64) -> Result<(Request, BranchPtr)> {
     let (r, _) = need(cb.store.as_ref(), n).await?;
     check_open(&r)?;
     let Some((source, _)) = cb.get_branch(&r.source).await? else { return Err(err("missing", format!("branch '{}' is gone", r.source))) };
+    Ok((r, source))
+}
+
+/// Settle what is in conflict between a request and its target ([`Codebase::conflicts`]), as
+/// somebody says. That goes on the source branch, with what the target has that it lacks, and the
+/// request offers it all.
+pub async fn resolve(
+    cb: &mut Codebase,
+    trust: Option<&Trust>,
+    n: u64,
+    answers: &[Answer],
+    by: &str,
+    responsible: Option<&str>,
+) -> Result<(Request, EditResult)> {
+    let (r, source) = offered(cb, n).await?;
+    // Nobody gets around the approvals that a branch asks for.
+    if trust.is_some_and(|t| t.branch_rule(&r.source).is_some()) {
+        let why = format!("'{}' has a rule of its own, so open a request that merges '{}' into it", r.source, r.target);
+        return Err(err("policy", why));
+    }
+    if newer(cb, &r, &source).await?.is_some() {
+        return Err(err("stale", format!("'{}' has newer changes, which `shadow request revise {n}` offers", r.source)));
+    }
+    let heads = cb.branch_heads(&source).await?;
+    let did = cb.settle_conflicts([&r.source, &r.target], &heads, answers, by).await?;
+    Ok((revise(cb, n, by, responsible).await?, did))
+}
+
+/// Offer what the source branch holds now. Who asked for changes looks again: their ask stays.
+pub async fn revise(cb: &mut Codebase, n: u64, by: &str, responsible: Option<&str>) -> Result<Request> {
+    let (r, source) = offered(cb, n).await?;
     let nothing_more = |r: &Request| err("usage", format!("request #{} already offers everything on '{}'", r.n, r.source));
     let Offer { heads, docs } = newer(cb, &r, &source).await?.ok_or_else(|| nothing_more(&r))?;
     if heads.is_empty() && says(cb, [&r.source, &r.target], &[], docs.as_ref()).await?.1.is_empty() {

@@ -34,7 +34,9 @@ mod sorts;
 mod taken;
 mod unnamed;
 
-pub use changes::{BranchSet, Candidate, Change, ChangeList, ChangeRecord, Graph, Held, Move, Preview, SetInfo, Undo};
+pub use changes::{
+    Answer, BranchSet, Candidate, Change, ChangeList, ChangeRecord, Conflict, Graph, Held, Move, Preview, Say, SetInfo, Side, Together, Undo, Wrong,
+};
 pub use docs::{
     BuiltDocs, DocCtx, DocEntry, DocLink, DocMap, DocObj, DocPart, DocsPtr, DocsSaved, Documented, Example, FoundDoc, LinkTo, lib_alias, with_visibility,
 };

@@ -6,24 +6,24 @@ use shadow_store::MemoryStore;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-async fn fresh() -> Codebase {
+pub async fn fresh() -> Codebase {
     let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
     cb.clock = crate::ticking;
     cb.init().await.unwrap();
     cb
 }
 
-async fn edit(cb: &mut Codebase, branch: &str, src: &str) -> EditResult {
+pub async fn edit(cb: &mut Codebase, branch: &str, src: &str) -> EditResult {
     let req = EditRequest { source: Some(src.into()), author: format!("human:{branch}"), intent: format!("by {branch}"), ..Default::default() };
     cb.edit(branch, &req).await.unwrap_or_else(|e| panic!("{e}\n{src}"))
 }
 
-async fn names(cb: &mut Codebase, branch: &str) -> NsMap {
+pub async fn names(cb: &mut Codebase, branch: &str) -> NsMap {
     let h = cb.ns_hash_of(branch).await.unwrap();
     cb.get_ns(&h).await.unwrap()
 }
 
-async fn view(cb: &mut Codebase, branch: &str, name: &str) -> String {
+pub async fn view(cb: &mut Codebase, branch: &str, name: &str) -> String {
     let ns = names(cb, branch).await;
     cb.view(&ns, name).await.unwrap()
 }
@@ -33,12 +33,12 @@ fn both(r: &EditResult) -> Vec<&str> {
     r.both.iter().map(|h| h.name.as_str()).collect()
 }
 
-async fn held(cb: &mut Codebase, branch: &str) -> Vec<String> {
+pub async fn held(cb: &mut Codebase, branch: &str) -> Vec<String> {
     cb.held(branch).await.unwrap().into_iter().map(|h| h.name).collect()
 }
 
 /// `base` on main, and what a branch `feature` and then main make of it.
-async fn two(base: &str, feature: &str, main: &str) -> Codebase {
+pub async fn two(base: &str, feature: &str, main: &str) -> Codebase {
     let mut cb = fresh().await;
     edit(&mut cb, "main", base).await;
     cb.fork("main", "feature").await.unwrap();
@@ -69,7 +69,7 @@ async fn merged(cb: &mut Codebase) -> EditResult {
     r
 }
 
-const APP: &str = r#"
+pub const APP: &str = r#"
 fn home(req: Request): Response { Response.text(200, "Hello!") }
 fn books(req: Request): Response { Response.text(200, "Dune") }
 
@@ -91,7 +91,7 @@ fn router(): Router {
 }
 "#;
 
-fn ago(minutes: &str, day: &str) -> String {
+pub fn ago(minutes: &str, day: &str) -> String {
     format!(
         "fn ago(minutes: Int): Text {{\n  if minutes < 60 {{\n    Int.toText(minutes) ++ \" {minutes} ago\"\n  }} else if minutes < 1440 {{\n    Int.toText(minutes / 60) ++ \" hours ago\"\n  }} else {{\n    \"{day}\"\n  }}\n}}\n"
     )
@@ -424,16 +424,16 @@ async fn an_impl_and_who_may_look_inside() {
     assert_eq!(view(&mut cb, "main", "Id").await, "opaque type Id = {\n  by: Text,\n  raw: Int\n} for id.next, id.of, id.raw");
 }
 
-async fn rename(cb: &mut Codebase, branch: &str, from: &str, to: &str) {
+pub async fn rename(cb: &mut Codebase, branch: &str, from: &str, to: &str) {
     let renames = vec![(from.to_string(), to.to_string())];
     cb.edit(branch, &EditRequest { renames, author: format!("human:{branch}"), intent: format!("{to}, not {from}"), ..Default::default() }).await.unwrap();
 }
 
 /// What the tests of new names begin with.
-const SHOP: &str = "fn price(n: Int): Int {\n  let each = 5;\n  let shipping = 3;\n  n * each + shipping\n}\nfn total(n: Int): Int { price(n) + 1 }\n";
+pub const SHOP: &str = "fn price(n: Int): Int {\n  let each = 5;\n  let shipping = 3;\n  n * each + shipping\n}\nfn total(n: Int): Int { price(n) + 1 }\n";
 
 /// `price` of `SHOP` with other numbers, by a name.
-fn price(name: &str, each: i32, shipping: i32) -> String {
+pub fn price(name: &str, each: i32, shipping: i32) -> String {
     format!("fn {name}(n: Int): Int {{\n  let each = {each};\n  let shipping = {shipping};\n  n * each + shipping\n}}")
 }
 

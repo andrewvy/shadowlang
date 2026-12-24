@@ -35,6 +35,7 @@ mod prompt;
 mod reaching;
 mod reread;
 mod rules;
+mod settle;
 mod several_files;
 mod shelf;
 mod signals;

@@ -37,7 +37,7 @@ fn in_the_way(name: &str, alias: &str, lib: &LibDef) -> Box<ShadowError> {
 
 impl Codebase {
     /// The library that this hash pins, if it pins one.
-    async fn pin(&mut self, h: &str) -> CbResult<Option<Arc<LibDef>>> {
+    pub(crate) async fn pin(&mut self, h: &str) -> CbResult<Option<Arc<LibDef>>> {
         if self.kind_of(h).is_some_and(|k| k != Kind::Lib) {
             return Ok(None);
         }
