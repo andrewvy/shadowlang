@@ -422,7 +422,7 @@ impl Codebase {
             }
         };
         let known: HashSet<&str> = knots.iter().flat_map(|k| &k.held).map(|h| h.name.as_str()).collect();
-        let rest: Vec<Knot> = j.moved.held.iter().filter(|h| j.met(h) && !known.contains(h.name.as_str())).map(|h| Knot::by_name(&standing, &j.g, h)).collect();
+        let rest: Vec<Knot> = j.moved.held.iter().filter(|h| j.met(h) && !known.contains(h.name.as_str())).map(|h| Knot::by_name(&standing, j, h)).collect();
         knots.extend(rest);
         knots.sort_by(|a, b| utf16_cmp(&a.held[0].name, &b.held[0].name));
         Ok((ns, knots))
@@ -531,7 +531,12 @@ impl Codebase {
         };
 
         let held = knot.held.iter().map(|h| h.name.as_str()).chain(knot.spots.iter().map(|s| s.name.as_str()));
-        let names: IndexSet<&str> = if knot.renamed { held.collect() } else { IndexSet::from([spot.name.as_str()]) };
+        let twice = j.moved.defs.has(&spot.name);
+        let names: IndexSet<&str> = match knot.renamed {
+            true => held.collect(),
+            false if twice => j.moved.defs.names_with(&spot.name),
+            false => IndexSet::from([spot.name.as_str()]),
+        };
         let side = |i: usize| {
             let others = (0..by.len()).filter(|o| *o != i).flat_map(|o| by[o].clone()).collect::<Vec<_>>();
             let only = standing.only_of(&names, &by[i], &others).into_iter();
@@ -543,9 +548,10 @@ impl Codebase {
             Side { target: here(sides[i].0), gone: matches!(sides[i].0, Version::Gone(_)), changes, hash, text: sides[i].1.clone() }
         };
         let had = |n: &str| spot.version.left().iter().any(|l| l.name == n);
+        let gone = names.iter().filter(|n| **n != spot.name && had(n) && (twice || knot.gone().any(|h| h.name == **n)));
         let conflict = Conflict {
             name: spot.name.clone(),
-            was: knot.gone().map(|h| h.name.clone()).filter(|n| had(n)).collect(),
+            was: gone.map(|n| n.to_string()).collect(),
             parts: spots.or_else(whole).unwrap_or_default(),
             sides: (0..sides.len()).map(side).collect(),
             before: was,

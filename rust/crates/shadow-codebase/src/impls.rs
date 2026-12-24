@@ -25,7 +25,7 @@
 use crate::changes::Move;
 use crate::env::{Env, NsNames, Pending, PendingTables, chosen_impls, impl_key};
 use crate::index::Kind;
-use crate::names::{Came, Refs, TableNames};
+use crate::names::{Came, Refs, Renamed, TableNames, is_gone_name};
 use crate::rules::tables_by_name;
 use crate::{CbResult, Codebase, NsMap, err_with, obj};
 use indexmap::map::Entry;
@@ -389,7 +389,7 @@ impl Codebase {
 
     /// The impls of `ns`, which is loaded, that were left behind.
     pub fn left_behind(&self, ns: &NsMap) -> LeftBehind {
-        let refs = Refs::new(self.naming(ns), IndexMap::new(), Came::default());
+        let refs = Refs::new(self.naming(ns), Renamed::default(), Came::default());
         let impls = ns.iter().filter(|(n, h)| self.kind_of(h) == Some(Kind::Impl) && !self.is_pinned(ns, n));
         LeftBehind(impls.filter_map(|(n, h)| Some((self.outdated(ns, &refs, n, &*self.term(h)?)?, n.clone()))).collect())
     }
@@ -430,8 +430,13 @@ impl Codebase {
         if !self.is_type_hash(h) {
             return h;
         }
-        if let Some(now) = refs.called(n, h).iter().flatten().find_map(|w| ns.get(w)).filter(|now| self.is_type_hash(now)) {
+        let called = refs.called(n, h);
+        if let Some(now) = called.iter().flatten().find_map(|w| ns.get(w)).filter(|now| self.is_type_hash(now)) {
             return now;
+        }
+        // It is gone, and what has its name is something else.
+        if called.iter().flatten().any(|w| is_gone_name(w) && ns.contains_key(plain_name(w))) {
+            return h;
         }
         if ns.values().any(|x| x == h) {
             return h;

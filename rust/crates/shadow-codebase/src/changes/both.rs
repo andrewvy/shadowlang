@@ -23,8 +23,9 @@
 //! did to it. Somebody may even have given the old name to something else, which then keeps it
 //! ([`Knot`]).
 
+use super::defs::Defs;
 use super::settle::Wrong;
-use super::undo::{Left, Standing, Thing};
+use super::undo::{Code, Left, Standing, Thing};
 use super::{Branch, BranchSet, Candidate, Change, Graph, Held, Joined, Move, Moved, Placed, Renames, Wrote};
 use crate::edit::{Edited, PatchOp};
 use crate::names::Naming;
@@ -52,6 +53,8 @@ enum Of<'a> {
     Name(String),
     /// A definition, which had some of these names.
     Thing(Thing<'a>, IndexSet<String>),
+    /// What became of the definitions that are to have a name which comes up twice.
+    Def(&'a Joined, String),
 }
 
 impl<'a> Of<'a> {
@@ -62,7 +65,12 @@ impl<'a> Of<'a> {
             Of::Thing(thing, names) => s.last_of(*thing, names, shared),
             Of::Name(name) => {
                 let last = s.last_to_move(name, shared).into_iter();
-                last.map(|by| Some(Left { by, name: name.clone(), hash: by.touches().get(name)?.1.clone()? })).collect()
+                last.map(|by| Some(Left::wrote(by, name.clone(), by.touches().get(name)?.1.clone()?))).collect()
+            }
+            Of::Def(j, name) => {
+                let defs = &j.moved.defs;
+                let left = shared.map_or_else(|| defs.sides(&j.g, name), |sides| defs.before(&j.g, name, sides));
+                left.into_iter().map(|(_, left)| left).collect()
             }
         }
     }
@@ -151,7 +159,15 @@ impl<'a> Version<'a> {
             Version::Both(from, two) => (from, &**two),
         };
         let (one, other) = (one.text(text)?, other.text(text)?);
-        if one == other { Some(one) } else { shadow_lang::both::both(&from.as_ref()?.text(text)?, &one, &other) }
+        if one == other {
+            return Some(one);
+        }
+        // Where only one of them changed it, that is it, also if the other calls something that is gone.
+        match from.as_ref()?.text(text)? {
+            was if was == one => Some(other),
+            was if was == other => Some(one),
+            was => shadow_lang::both::both(&was, &one, &other),
+        }
     }
 
     /// Whether it is the same code in all versions that it is put together of.
@@ -199,14 +215,18 @@ pub(super) struct Knot<'a> {
     pub(super) spots: Vec<Spot<'a>>,
     /// Is a definition to have another name than some change left it?
     pub(super) renamed: bool,
+    /// All names that the definitions had which it is about: whoever settles it knows what was done to any
+    /// of these.
+    names: IndexSet<String>,
 }
 
 impl<'a> Knot<'a> {
     /// The conflicts between changes that came and others which people may not have to look at.
     pub(super) fn all(s: &Standing<'a>, j: &'a Joined) -> Vec<Knot<'a>> {
+        let (twice, held): (Vec<&Held>, Vec<&Held>) = j.moved.held.iter().partition(|h| j.moved.defs.has(&h.name));
         // Those about one definition belong together.
         let mut tied: Vec<(Vec<&Held>, Things)> = vec![];
-        for h in &j.moved.held {
+        for h in held {
             let left = h.candidates.iter().filter(|c| c.hash.is_some());
             let things: IndexSet<Thing> = left.filter_map(|c| s.thing(&j.g.nodes[&c.change], &h.name)).collect();
             let names = if things.is_empty() { IndexSet::new() } else { s.names_with(&h.name) };
@@ -220,7 +240,8 @@ impl<'a> Knot<'a> {
             tied.push(one);
         }
         tied.retain(|(held, _)| held.iter().any(|h| j.met(h)));
-        let mut out: Vec<Knot> = tied.into_iter().flat_map(|(held, things)| Knot::of(s, &j.g, &j.moved, held, things)).collect();
+        let twice = twice.into_iter().filter(|h| j.met(h)).filter_map(|h| Knot::one(Of::Def(j, h.name.clone()), s, h));
+        let mut out: Vec<Knot> = tied.into_iter().flat_map(|(held, things)| Knot::of(s, &j.g, &j.moved, held, things)).chain(twice).collect();
         out.iter_mut().for_each(|k| k.held.sort_by(|a, b| utf16_cmp(&a.name, &b.name)));
         out.sort_by(|a, b| utf16_cmp(&a.held[0].name, &b.held[0].name));
         out
@@ -235,35 +256,46 @@ impl<'a> Knot<'a> {
         if renamed && let Some(spots) = spots.into_iter().collect::<Option<Vec<_>>>().filter(|s| !s.is_empty()) {
             let names: HashSet<&String> = spots.iter().map(|s| &s.name).collect();
             if names.len() == spots.len() && Knot::is_all(&spots, g, moved) {
-                return vec![Knot { held, spots, renamed }];
+                let names = held.iter().flat_map(|h| s.names_with(&h.name)).collect();
+                return vec![Knot { held, spots, renamed, names }];
             }
         }
         // What had the name before is something else than what has it now.
         if renamed && things.len() > 1 {
             return vec![];
         }
-        let by_name = |h: &'a Held| {
-            let of = Of::Name(h.name.clone());
-            let version = Version::of(s, &of, None, &mut { MAX_VERSIONS })?;
-            Some(Knot { spots: vec![Spot { name: h.name.clone(), of, version, last: h.candidates.clone() }], held: vec![h], renamed: false })
-        };
-        held.into_iter().filter(|h| stays(h)).filter_map(by_name).collect()
+        held.into_iter().filter(|h| stays(h)).filter_map(|h| Knot::one(Of::Name(h.name.clone()), s, h)).collect()
+    }
+
+    /// This one alone, if none of its changes took it away.
+    fn one(of: Of<'a>, s: &Standing<'a>, held: &'a Held) -> Option<Knot<'a>> {
+        let version = Version::of(s, &of, None, &mut { MAX_VERSIONS })?;
+        let spots = vec![Spot { name: held.name.clone(), of, version, last: held.candidates.clone() }];
+        Some(Knot { spots, held: vec![held], renamed: false, names: s.names_with(&held.name) })
     }
 
     /// This one alone, with what each of its changes left as this name, if anything.
-    pub(super) fn by_name(s: &Standing<'a>, g: &'a Graph, held: &'a Held) -> Knot<'a> {
-        let (name, last, of) = (&held.name, &held.candidates, Of::Name(held.name.clone()));
-        let by: Vec<&Change> = last.iter().map(|c| &g.nodes[&c.change]).collect();
-        let is = |i: usize| match &last[i].hash {
-            Some(hash) => Version::Left(Left { by: by[i], name: name.clone(), hash: hash.clone() }),
-            None => Version::Gone(by[i]),
+    pub(super) fn by_name(s: &Standing<'a>, j: &'a Joined, held: &'a Held) -> Knot<'a> {
+        let (name, last) = (&held.name, &held.candidates);
+        let (of, left) = if j.moved.defs.has(name) {
+            (Of::Def(j, name.clone()), j.moved.defs.sides(&j.g, name))
+        } else {
+            let left = |c: &Candidate| {
+                let by = &j.g.nodes[&c.change];
+                (by, c.hash.as_ref().map(|hash| Left::wrote(by, name.clone(), hash.clone())))
+            };
+            (Of::Name(name.clone()), last.iter().map(left).collect())
         };
+        let by: Vec<&Change> = left.iter().map(|(by, _)| *by).collect();
+        let hash = |i: usize| left[i].1.as_ref().map(|l| &l.hash);
+        let is = |i: usize| left[i].1.clone().map_or(Version::Gone(by[i]), Version::Left);
         let mut version = is(0);
-        for i in (1..last.len()).filter(|i| last[..*i].iter().all(|c| c.hash != last[*i].hash)) {
+        for i in (1..left.len()).filter(|i| (0..*i).all(|o| hash(o) != hash(*i))) {
             let from = Version::of(s, &of, Some(&[by[..i].to_vec(), vec![by[i]]]), &mut { MAX_VERSIONS });
             version = Version::Both(from.map(Box::new), Box::new([version, is(i)]));
         }
-        Knot { spots: vec![Spot { name: name.clone(), of, version, last: last.clone() }], held: vec![held], renamed: false }
+        let spots = vec![Spot { name: name.clone(), of, version, last: last.clone() }];
+        Knot { spots, held: vec![held], renamed: false, names: s.names_with(name) }
     }
 
     /// Is there nothing under the names of these but what is one of their versions?
@@ -286,7 +318,7 @@ impl<'a> Knot<'a> {
         let gone = self.gone().map(|h| Placed { name: h.name.clone(), is: None });
         let has = self.spots.iter().filter_map(|s| {
             let newest = s.version.left().into_iter().rev().find(|l| s.last.last().is_some_and(|c| c.change == l.by.id))?.clone();
-            let (name, to) = (s.name.clone(), newest.hash.clone());
+            let (name, to) = (s.name.clone(), newest.code.hash.clone());
             let m = match ns.get(&name).cloned() {
                 Some(from) => Move::Move { name, from, to },
                 None => Move::Add { name, hash: to },
@@ -330,6 +362,7 @@ pub(super) struct Fits<'k, 'a> {
 pub(super) struct Reader<'a> {
     pub(super) naming: Naming<'a>,
     renames: Renames<'a>,
+    defs: &'a Defs,
     /// What each change calls things.
     says: &'a HashMap<String, HashMap<String, String>>,
 }
@@ -338,9 +371,23 @@ impl Reader<'_> {
     /// The source of what a change left, which is called `name` by now, as a file with these `use`
     /// lines has it.
     pub(super) fn text(&self, cb: &Codebase, name: &str, l: &Left, imports: &[Import]) -> Option<String> {
-        let wrote = Wrote { by: l.by, name: &l.name, since: (&l.by.id, &l.name) };
-        let now = |c: &Change, n: &str| self.renames.now(n, &self.renames.known[c.id.as_str()], self.naming.ns).to_string();
-        cb.print_called(&self.naming, (name, &l.hash), &cb.calls_of(&wrote, (name, &l.hash), &self.says[&l.by.id], &now), imports)
+        self.text_with(cb, (name, l), &|n, by| self.defs.now_in(n, by, self.naming.ns), imports)
+    }
+
+    /// The same, but what has got several names is called by one of them where whoever wrote that knew
+    /// of no other. So two people wrote the same if only those names differ.
+    fn text_as_one(&self, cb: &Codebase, name: &str, l: &Left) -> Option<String> {
+        self.text_with(cb, (name, l), &|n, by| self.defs.as_one(n, by, self.naming.ns), &[])
+    }
+
+    fn text_with(&self, cb: &Codebase, (name, l): (&str, &Left), twice: &dyn Fn(&str, &str) -> String, imports: &[Import]) -> Option<String> {
+        let Code { by, name: was, hash } = &l.code;
+        let wrote = Wrote { by, name: was, since: (&by.id, was) };
+        let now = |c: &Change, n: &str| match self.defs.has(n) {
+            true => twice(n, &c.id),
+            false => self.renames.now(n, &self.renames.known[c.id.as_str()], self.naming.ns).to_string(),
+        };
+        cb.print_called(&self.naming, (name, hash), &cb.calls_of(&wrote, (name, hash), &self.says[&by.id], &now), imports)
     }
 }
 
@@ -423,15 +470,16 @@ impl Codebase {
         title: fn(&[&Fits]) -> String,
     ) -> CbResult<Vec<Change>> {
         let mut made = vec![];
-        let (by, also, held) = (j.moved.by.clone(), j.moved.also.clone(), j.moved.held.clone());
-        let mut set = BranchSet { heads: vec![], legacy: j.g.legacy_frontier(&j.all), by, also, held };
+        let Moved { by, also, beside, held, .. } = j.moved.clone();
+        let mut set = BranchSet { heads: vec![], legacy: j.g.legacy_frontier(&j.all), by, also, beside, held };
         let time = (self.clock)();
         for of in self.by_changes(fits, &saved.ns) {
             // Code that only follows is not part of it, but for what is in one cycle with it.
             let its = |n: &String| of.iter().flat_map(|f| &f.knot.spots).any(|s| s.name == *n);
             let followed = saved.ops.iter().filter(|o| matches!(o, PatchOp::Propagate { name, .. } if !its(name))).cloned();
             let ops = of.iter().flat_map(|f| f.knot.ops(ns, &saved.ns));
-            let on = of.iter().flat_map(|f| &f.knot.spots).flat_map(|s| &s.last).map(|c| c.change.clone()).collect();
+            let last = of.iter().flat_map(|f| &f.knot.spots).flat_map(|s| &s.last).map(|c| c.change.clone());
+            let on = last.chain(of.iter().flat_map(|f| &f.knot.names).flat_map(|n| set.last_moved(n))).collect();
             let r = Edited { ns: saved.ns.clone(), ops: ops.chain(followed).collect(), on, ..Edited::default() };
             let c = self.change_of(&set, ns, &r, author, &title(&of), &time).await?;
             set.add(&c);
@@ -450,8 +498,8 @@ impl Codebase {
     pub(super) async fn said_in(&mut self, knots: &[Knot<'_>]) -> CbResult<HashMap<String, HashMap<String, String>>> {
         let mut says = HashMap::new();
         for l in knots.iter().flat_map(|k| &k.spots).flat_map(|s| s.version.left()) {
-            if !says.contains_key(&l.by.id) {
-                says.insert(l.by.id.clone(), self.says(l.by).await?);
+            if !says.contains_key(&l.code.by.id) {
+                says.insert(l.code.by.id.clone(), self.says(l.code.by).await?);
             }
         }
         Ok(says)
@@ -484,13 +532,13 @@ impl Codebase {
         says: &'a HashMap<String, HashMap<String, String>>,
     ) -> CbResult<Reader<'a>> {
         self.load_for_checks(ns).await?;
-        self.load_shallow(knots.iter().flat_map(|k| &k.spots).flat_map(|s| s.version.left()).map(|l| &l.hash)).await?;
+        self.load_shallow(knots.iter().flat_map(|k| &k.spots).flat_map(|s| s.version.left()).map(|l| &l.code.hash)).await?;
         let mut moved = j.moved.clone();
         moved.held.retain(|h| !knots.iter().filter(|k| k.renamed).flat_map(|k| &k.held).any(|k| k.name == h.name));
         let contested = j.g.contested(&moved);
         let mut renames = Renames::default();
         j.g.order(&j.all).iter().for_each(|id| renames.add(&j.g.nodes[id], &contested));
-        Ok(Reader { naming: self.naming(ns), renames, says })
+        Ok(Reader { naming: self.naming(ns), renames, defs: &j.moved.defs, says })
     }
 
     /// Those of these whose versions go together, as code that can be saved in `ns`.
@@ -504,7 +552,7 @@ impl Codebase {
         let reader = self.reader(ns, j, knots, says).await?;
         let together = |s: &'k Spot<'a>| {
             let text = |l: &Left| reader.text(self, &s.name, l, &[]);
-            let code = s.version.text(&text)?;
+            let code = s.version.text(&text).or_else(|| s.version.text(&|l| reader.text_as_one(self, &s.name, l)))?;
             self.defines(ns, &code, std::iter::once(s.name.as_str())).ok().filter(|as_named| *as_named)?;
             Some((code, s.version.is_one(&text)))
         };

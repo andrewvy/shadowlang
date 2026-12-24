@@ -636,7 +636,8 @@ async fn code_follows_a_name_that_comes_back() {
             saved(&mut cb, "main", "fn price(): Int { 8 }").await
         };
         let how = if renamed { "cost is price" } else { "+ price" };
-        gives(&r, &[how, "> twice"], &[]);
+        // Not all who have the changes before can tell that this is meant: the edit says so.
+        gives(&r, &[how, "~ twice"], &[]);
         let n = ns_of(&mut cb, "main").await;
         assert!(n["twice"] != left && n.written().is_empty());
         replays(&mut cb, "main").await;
@@ -684,7 +685,7 @@ async fn a_merge_says_who_lost_another_of_its_cycle() {
     gives(&r, &["- odd"], &["even"]);
     assert_eq!(r.todos[0].error, "uses `odd`, which is gone; it keeps running the old version until you change it");
     let r = saved(&mut cb, "main", "fn odd(n: Int): Bool { n > 0 }").await;
-    gives(&r, &["+ odd", "> even"], &[]);
+    gives(&r, &["+ odd", "~ even"], &[]);
     replays(&mut cb, "main").await;
 }
 

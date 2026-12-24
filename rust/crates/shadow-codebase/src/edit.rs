@@ -4,10 +4,10 @@
 use crate::batch::{Around, Batch, Reverted};
 use crate::behind::{Behind, Why};
 use crate::changes::settle::settling;
-use crate::changes::{Held, Undo};
+use crate::changes::{GoesOn, Held, Undo};
 use crate::env::{Ctx, Env, EnvBase, Lookups, NsNames, Pend, PendTable, Pending, PendingTables, chosen_impls, expansions, key_for, table_value_type};
 use crate::impls::OwnImpl;
-use crate::names::{Came, Naming, Refs, Stays, TableNames, Uses, by_name, exports, hash_in, renamed};
+use crate::names::{Came, Naming, Refs, Renamed, Stays, TableNames, Uses, by_name, exports, hash_in, renamed};
 use crate::offer::NewNames;
 use crate::rules::tables_by_name;
 use crate::sorts::{Declared, declared};
@@ -390,6 +390,9 @@ pub struct EditResult {
     /// Of a merge: the names that two changes each did something to, and that have both now.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub both: Vec<Held>,
+    /// Of a merge: what one side deleted and the other gave a new name, which it has now.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub goes_on: Vec<GoesOn>,
     /// Of a merge: what the names of before are called now.
     #[serde(skip)]
     pub renamed: NewNames,
@@ -721,8 +724,7 @@ fn record(ns: &mut NsMap, ops: &mut Vec<PatchOp>, unchanged: &mut Vec<String>, n
 pub(crate) struct Arrived<'a> {
     /// The namespace before the changes.
     pub before: &'a NsMap,
-    /// The names they renamed, each with its name now.
-    pub renamed: IndexMap<String, String>,
+    pub renamed: Renamed,
     /// The definitions they wrote, with what those call the hashes they refer to.
     pub came: Came,
     /// What some definitions don't follow (see `changes/parts.rs`).
@@ -858,10 +860,15 @@ struct Moving {
 
 impl Moving {
     fn add(&mut self, refs: &Refs, name: &str, now: Option<&String>) {
-        for h in refs.held(name).into_iter().chain(now) {
+        self.add_from(refs, refs.had(name), name, now);
+    }
+
+    /// `was`: the name before the edit, with what it held.
+    fn add_from(&mut self, refs: &Refs, was: Option<(&str, &String)>, name: &str, now: Option<&String>) {
+        for h in was.iter().map(|(_, h)| *h).chain(now) {
             self.comps.extend(comp_of(h).map(str::to_string));
         }
-        self.hashes.extend(refs.held(name).filter(|h| refs.stands_for(name, h)).cloned());
+        self.hashes.extend(was.filter(|(was, h)| refs.stood_for(was, h)).map(|(_, h)| h.clone()));
         self.names.insert(name.to_string());
     }
 }
@@ -871,7 +878,7 @@ impl Moving {
 /// `also` are candidates that move for another reason.
 fn dependents<'a>(ns: &NsMap, refs: &Refs, candidates: &[Candidate], moving: impl Iterator<Item = &'a String>, also: &IndexSet<String>) -> IndexSet<String> {
     let mut m = Moving::default();
-    refs.moved(ns).for_each(|n| m.add(refs, n, ns.get(n)));
+    refs.moved(ns).for_each(|(was, h, n)| m.add_from(refs, Some((was, h)), n, ns.get(n)));
     moving.for_each(|n| m.add(refs, n, ns.get(n)));
     also.iter().for_each(|n| m.add(refs, n, ns.get(n)));
     let mut s: IndexSet<String> = also.clone();
@@ -1277,7 +1284,7 @@ impl Codebase {
         let own_before = self.own_impls(arrived.map_or(base, |a| a.before));
         let mut refs = match arrived {
             Some(a) => Refs::new(Naming::new(self, a.before), a.renamed.clone(), a.came.clone()),
-            None => Refs::new(Naming::new(self, base), renamed(&renames), Came::default()),
+            None => Refs::new(Naming::new(self, base), renamed(&renames).into(), Came::default()),
         };
         refs.stays = arrived.map(|a| a.stays.clone()).unwrap_or_default();
         if let Some(but) = but {
@@ -1491,7 +1498,8 @@ impl Codebase {
             let mut old_hash: HashMap<String, String> =
                 moved_types.keys().filter(|n| !batch_types.contains_key(*n)).map(|n| (n.clone(), ns[n].clone())).collect();
             for (n, h) in &moved_types {
-                record(&mut ns, &mut ops, &mut unchanged, n, h, batch_types.contains_key(n));
+                let goes_on = refs.goes_on(n, &|w| ns.contains_key(w) || declared.contains_key(w));
+                record(&mut ns, &mut ops, &mut unchanged, n, h, batch_types.contains_key(n) || goes_on);
             }
             for (n, h) in &mut batch_types {
                 *h = ns[n].clone();
@@ -1871,9 +1879,12 @@ impl Codebase {
                 }
                 left_tables = later;
             }
+            // What goes on with something else than it was written for says so.
+            let again = batch_tables.iter().filter(|(_, t)| t.is_some()).map(|(n, _)| n).chain(&s);
+            let go_on: HashSet<String> = again.filter(|n| refs.goes_on(n, &|w| ns.contains_key(w) || declared.contains_key(w))).cloned().collect();
             for (n, t) in &batch_tables {
                 let h = hashes[n].clone();
-                record(&mut ns, &mut ops, &mut unchanged, n, &h, t.is_none());
+                record(&mut ns, &mut ops, &mut unchanged, n, &h, t.is_none() || go_on.contains(n));
             }
             for d in &term_decls {
                 let h = hashes[d.name()].clone();
@@ -1881,7 +1892,7 @@ impl Codebase {
             }
             for n in &s {
                 if let Some(h) = hashes.get(n).cloned() {
-                    record(&mut ns, &mut ops, &mut unchanged, n, &h, false);
+                    record(&mut ns, &mut ops, &mut unchanged, n, &h, go_on.contains(n));
                 }
             }
 
@@ -1951,6 +1962,20 @@ impl Codebase {
                 return Err(err("missing", format!("cannot delete '{name}': no such name")));
             };
             ops.push(PatchOp::Delete { name: name.clone(), hash: h });
+        }
+        // What was written for something that is gone goes by what has its name from now on, if that is
+        // the same code.
+        if !deriving {
+            refs.give(&ns);
+            for n in refs.before().ns.written().keys().map(|was| refs.now(was)).filter(|n| !declared_at.contains_key(*n)) {
+                let Some(h) = ns.get(n).filter(|h| refs.kept(n).is_some_and(|kept| kept.keys().any(|x| self.uses(h, x) && refs.has_again(n, x)))) else {
+                    continue;
+                };
+                if !ops.iter().any(|o| matches!(o, PatchOp::Replace { name, .. } if name == n)) {
+                    ops.retain(|o| !matches!(o, PatchOp::Propagate { name, .. } if name == n));
+                    ops.push(PatchOp::Replace { name: n.to_string(), from: refs.held(n).unwrap_or(h).clone(), to: h.clone() });
+                }
+            }
         }
         let calls = |n: &str, x: &str| -> Vec<Option<String>> {
             match now.get(n) {
@@ -2087,7 +2112,7 @@ impl Codebase {
         // A name that something else has by now reads the same and means another definition.
         if !deriving && moved_names.is_empty() {
             let older = req.settles.iter().flat_map(|(name, older)| older.iter().map(move |was| (was, name)));
-            self.set_apart_what_follows((refs.before(), &older.collect::<Vec<_>>()), &ns, &mut ops);
+            self.set_apart_what_follows((&refs, &older.collect::<Vec<_>>()), &ns, &mut ops);
         }
         let lists = self.friend_ops(&opaque, &self.opaque_types(&ns), &req.renames);
         unchanged.retain(|n| !lists.iter().any(|o| o.names().contains(&n.as_str())));
@@ -2100,11 +2125,12 @@ impl Codebase {
     /// change of theirs: it follows, like the callers that the file doesn't have. (As a change it
     /// would be in conflict with every real one that somebody else makes to it.) `older`: names that
     /// go, each with the one that its users go by now.
-    fn set_apart_what_follows(&self, (before, older): (&Naming, &[(&String, &String)]), ns: &NsMap, ops: &mut [PatchOp]) {
+    fn set_apart_what_follows(&self, (refs, older): (&Refs, &[(&String, &String)]), ns: &NsMap, ops: &mut [PatchOp]) {
         if ops.len() < 2 {
             return;
         }
-        let after = Naming::new(self, ns);
+        let (before, after) = (refs.before(), Naming::new(self, ns));
+        let goes_on = |name: &str| refs.goes_on(name, &|n| ns.contains_key(n));
         // As it was, with those names of now.
         let mut named = before.ns.clone();
         for (was, name) in older {
@@ -2119,6 +2145,7 @@ impl Codebase {
         for o in ops.iter() {
             if let PatchOp::Replace { name, from, to } = o
                 && from != to
+                && !goes_on(name)
                 && let Some(text) = self.print(&after, name, to, &[])
                 && (reads(before, name, from, &text) || !older.is_empty() && reads(&named, name, from, &text))
             {
@@ -2160,7 +2187,7 @@ impl Codebase {
             // The old rows of a table and the functions of its migrations need no name.
             let by_rules = self.called_by_rules(h);
             for x in info.deps.iter().filter(|x| info.kind != Kind::Table || by_rules.contains(*x)).cloned().chain(self.members_used(h)) {
-                let gone = |w: &String| !ns.contains_key(w) && (refs.came(n) || refs.held(w).is_some()) && after.realiased(w, &x).is_none();
+                let gone = |w: &String| !ns.contains_key(w) && (refs.came(n) || refs.was_there(w)) && after.realiased(w, &x).is_none();
                 if let Some(uses) = calls(n, &x).into_iter().flatten().find(gone) {
                     out.push(Stranded { name: n.clone(), uses, hash: x });
                 }
@@ -2803,6 +2830,7 @@ impl Codebase {
                     ops: vec![],
                     unchanged: r.unchanged,
                     both: vec![],
+                    goes_on: vec![],
                     renamed: NewNames::default(),
                     held,
                     todos: r.todos,
@@ -2854,6 +2882,7 @@ impl Codebase {
                     ops: r.ops,
                     unchanged: r.unchanged,
                     both: vec![],
+                    goes_on: vec![],
                     renamed: NewNames::default(),
                     held,
                     todos: r.todos,

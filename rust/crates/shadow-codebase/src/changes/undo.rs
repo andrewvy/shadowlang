@@ -17,14 +17,16 @@
 //! (Before there was [`Undo`], a back-out took the change out of the branch's set, which only the
 //! branch's patch says: `SetInfo::removed`.)
 
+use super::defs::{View, nobody};
 use super::{BranchSet, Candidate, Change, Graph, MAX_LISTED, Marks, Move, Moved, SetInfo, Step, Wrote, nothing, ns_ops, sorted};
 use crate::edit::{Edited, PatchOp};
 use crate::friends::is_pair;
-use crate::names::{Came, Refs};
-use crate::{CbResult, Codebase, EditResult, NsMap, err, err_with, obj};
+use crate::names::{Came, Refs, Renamed};
+use crate::{Called, CbResult, Codebase, EditResult, NsMap, err, err_with, obj};
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use shadow_core::ast::plain_name;
 use shadow_core::error::{DiagParts, Help, ShadowError};
 use shadow_core::hash::utf16_cmp;
 use shadow_core::short_hash;
@@ -58,6 +60,23 @@ pub(super) struct Left<'a> {
     pub(super) by: &'a Change,
     pub(super) name: String,
     pub(super) hash: String,
+    /// The code as the one wrote it that did, where that one only gave it a name.
+    pub(super) code: Code<'a>,
+}
+
+/// The code of a definition: the change that wrote it, what that called it, and its hash there.
+#[derive(Clone)]
+pub(super) struct Code<'a> {
+    pub(super) by: &'a Change,
+    pub(super) name: String,
+    pub(super) hash: String,
+}
+
+impl<'a> Left<'a> {
+    /// What a change wrote.
+    pub(super) fn wrote(by: &'a Change, name: String, hash: String) -> Left<'a> {
+        Left { by, name: name.clone(), hash: hash.clone(), code: Code { by, name, hash } }
+    }
 }
 
 /// A set of changes in the order they apply, and which of them are in effect. Each goes by its
@@ -184,7 +203,20 @@ impl<'a> Standing<'a> {
                 self.order[i].touches().into_iter().filter(|(n, _)| names.contains(n)).map(|(n, (_, is))| (n, is)).collect();
             let mut left = touched.iter().filter_map(|(n, h)| Some((n, h.as_ref()?))).filter(|(n, _)| is(n, self.known(i)));
             match (left.next(), left.next()) {
-                (Some((name, hash)), None) => out.push(Left { by: self.order[i], name: name.clone(), hash: hash.clone() }),
+                (Some((name, hash)), None) => {
+                    let mut is = Left::wrote(self.order[i], name.clone(), hash.clone());
+                    // What a change says of code that it only gave a name says what that is called on its
+                    // branch, and that may be news of others.
+                    let writes = |m: &Move| matches!(m, Move::Add { name: n, .. } | Move::Move { name: n, .. } if n == name);
+                    if !is.by.moves.iter().any(writes) {
+                        let deps = self.deps[i].iter().map(|d| self.order[*d]).collect();
+                        let before = self.last_of(thing, names, Some(&[deps]));
+                        if let Some([was]) = before.as_deref() {
+                            is.code = was.code.clone();
+                        }
+                    }
+                    out.push(is);
+                }
                 (Some(_), Some(_)) => return None,
                 (None, _) => {
                     let mut before = Marks::default();
@@ -242,10 +274,9 @@ impl<'a> Standing<'a> {
         !other
     }
 
-    /// The changes in effect that moved a name, for whoever knows only of `known`.
-    fn moved(&self, name: &str, known: &Marks) -> Vec<usize> {
-        let movers = self.movers.get(name).into_iter().flatten().copied();
-        movers.filter(|c| known.has(*c) && self.order[*c].undo.is_none() && self.stands(*c, known)).collect()
+    /// Those of some changes that are in effect, for whoever knows only of `known`.
+    fn in_effect(&self, of: &[usize], known: &Marks) -> Vec<usize> {
+        of.iter().copied().filter(|c| known.has(*c) && self.order[*c].undo.is_none() && self.stands(*c, known)).collect()
     }
 
     /// Does one of the changes that last moved `name`, none of which knows of another, have the
@@ -253,9 +284,18 @@ impl<'a> Standing<'a> {
     /// that isn't: the others only took back what it never had, or are out themselves. It is put
     /// first. If there is none, those that are out are left out.
     pub(super) fn settles(&self, name: &str, last: &mut Vec<Candidate>) -> bool {
-        let now = self.moved(name, &self.all);
-        last.sort_by_cached_key(|c| self.moved(name, self.known(self.at[c.change.as_str()])) != now);
-        if self.moved(name, self.known(self.at[last[0].change.as_str()])) == now {
+        self.settles_of(self.movers.get(name).map(Vec::as_slice).unwrap_or_default(), last)
+    }
+
+    /// The same of something that these changes moved.
+    pub(super) fn settles_among(&self, movers: &[&str], last: &mut Vec<Candidate>) -> bool {
+        self.settles_of(&movers.iter().map(|c| self.at[c]).collect::<Vec<_>>(), last)
+    }
+
+    fn settles_of(&self, movers: &[usize], last: &mut Vec<Candidate>) -> bool {
+        let now = self.in_effect(movers, &self.all);
+        last.sort_by_cached_key(|c| self.in_effect(movers, self.known(self.at[c.change.as_str()])) != now);
+        if self.in_effect(movers, self.known(self.at[last[0].change.as_str()])) == now {
             return true;
         }
         let there = |c: &Candidate| Some(self.at[c.change.as_str()]).is_some_and(|i| self.order[i].undo.is_some() || self.now.has(i));
@@ -267,14 +307,31 @@ impl<'a> Standing<'a> {
 
     /// The names that some of these changes give, as if there were no others.
     fn gives(&self, some: impl Fn(usize) -> bool) -> Given<'a> {
-        let last = self.g.last_moved(self.set, &|c| some(self.at[c.id.as_str()]));
-        let moved = Moved::of(last, |_, _| false);
+        let moved = self.g.moved(self.set, &|c| some(self.at[c.id.as_str()]), |_, _| false, &nobody);
         let contested = self.g.contested(&moved);
         let mut names = Step::new(NsMap::new());
         for c in self.order.iter().enumerate().filter(|(i, _)| some(*i)).map(|(_, c)| *c) {
             c.moves.iter().for_each(|m| names.apply(c, m, &contested.does(&c.id, m)));
         }
+        names.put_apart(self.g, &moved.defs, &View::default(), &HashSet::new());
         Given { names, moved }
+    }
+
+    /// The names that code of `ns` was left with for what was gone, and that the names `is` have
+    /// again: each with what that is called there. `renamed`: names of `ns` that are others there.
+    fn there_again(&self, ns: &NsMap, renamed: &IndexMap<String, String>, is: &Step<'a>) -> IndexMap<String, String> {
+        let named: HashMap<_, &String> = is.wrote.iter().map(|(n, w)| (w.since, n)).collect();
+        let mut out = IndexMap::new();
+        for (of, kept) in ns.written() {
+            let Some(w) = is.wrote.get(renamed.get(of).unwrap_or(of)) else { continue };
+            let known = self.known(self.at[w.by.id.as_str()]);
+            for name in kept.values().flat_map(Called::names).filter(|n| !ns.contains_key(*n)) {
+                if let Some(now) = self.origin(plain_name(name), known).iter().find_map(|o| named.get(o)) {
+                    out.insert(name.to_string(), now.to_string());
+                }
+            }
+        }
+        out
     }
 
     /// Which definition whoever knows only of the changes `known` calls `name`: the change that
@@ -616,10 +673,12 @@ impl Codebase {
             let named: HashMap<_, &String> = is.names.wrote.iter().map(|(n, w)| (w.since, n)).collect();
             let now = |c: &Change, n: &str| {
                 let of = s.origin(n, s.known(s.at[c.id.as_str()]));
-                of.iter().find_map(|o| named.get(o)).map_or(n, |n| n.as_str()).to_string()
+                let now = of.iter().find_map(|o| named.get(o)).map(|n| n.to_string());
+                now.unwrap_or_else(|| is.moved.defs.now_in(n, &c.id, &way.names.ns))
             };
             let came = self.came(&way.names.ns, &way.names.wrote, &now).await?;
             for (of, name) in came.lost(&way.names.ns) {
+                let name = plain_name(name);
                 let by = s.at[way.names.wrote[of].by.id.as_str()];
                 let from = s.origin(name, s.known(by)).last().map(|o| s.at[o.0]);
                 match from {
@@ -678,7 +737,9 @@ impl Codebase {
         // Who may look inside a type is what the changes in effect say of it.
         let lists = t.all().flat_map(|i| &s.order[i].moves).filter(|m| matches!(m, Move::Open { .. } | Move::Close { .. }));
         let step = Step { applied: way.renames.iter().chain(&way.moves).chain(lists).collect(), ..way.names };
-        let (after, todos) = self.follow(ns.clone(), step, (way.renamed.iter().cloned().collect(), came), s.g, &given.moved, None).await?;
+        let mut renamed: Renamed = way.renamed.iter().cloned().collect::<IndexMap<_, _>>().into();
+        renamed.gone = s.there_again(&ns, &renamed.names, &given.names);
+        let (after, todos) = self.follow(ns.clone(), step, (renamed.clone(), came), s.g, &given.moved, None).await?;
 
         let mut ops: Vec<PatchOp> = vec![];
         let mut before = ns.clone();
@@ -697,7 +758,7 @@ impl Codebase {
                 _ => {}
             }
         }
-        let (was, is) = (Refs::new(self.naming(&ns), way.renamed.iter().cloned().collect(), Came::default()), self.naming(&after));
+        let (was, is) = (Refs::new(self.naming(&ns), renamed, Came::default()), self.naming(&after));
         ops.extend(ns_ops(&before, &after, &written, |n| self.reworded(&was, &is, n)));
         // A name that independent changes left at different things is written as it is.
         let said: HashSet<String> = ops.iter().flat_map(|o| o.names()).map(str::to_string).collect();

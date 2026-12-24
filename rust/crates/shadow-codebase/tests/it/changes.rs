@@ -313,7 +313,6 @@ async fn callers_follow_a_name_to_where_a_merge_leaves_it() {
     rename(&mut cb, "main", "price", "cost").await;
     delete(&mut cb, "main", "cost").await;
     rename(&mut cb, "work", "price", "fee").await;
-    edit(&mut cb, "work", "fn fee(): Int { 5 }", "a fee").await;
     assert_eq!(billed(&mut cb).await, ("fn bill(): Int {\n  fee()\n}".into(), true));
 }
 

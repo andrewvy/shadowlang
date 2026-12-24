@@ -14,13 +14,13 @@ use crate::batch::{Around, Batch, holds_up};
 use crate::edit::{Arrived, EditRequest, Edited, Todo, called_in, comp_of, tarjan};
 use crate::env::{EnvBase, Pend, PendTable, Pending, PendingTables, impl_key, table_value_type};
 use crate::impls::ImplFor;
-use crate::names::{Came, Naming, Refs, by_name};
+use crate::names::{Came, Naming, Refs, Renamed, by_name, gone_name};
 use crate::sorts::Declared;
 use crate::{Called, CbResult, Codebase, Kind, NsMap};
 use indexmap::map::Entry;
 use indexmap::{IndexMap, IndexSet};
 use serde_json::Value;
-use shadow_core::ast::{Def, TermDef, Type};
+use shadow_core::ast::{Def, TermDef, Type, plain_name};
 use shadow_core::error::ShadowError;
 use shadow_lang::core::{map_term_types, map_type};
 use shadow_lang::typecheck::{impl_head, tick};
@@ -117,7 +117,7 @@ impl Codebase {
         'again: while but.len() > 1
             && let Some((r, last)) = &with
         {
-            for n in self.unsure(r, *last, &mut outs).await? {
+            for n in self.unsure(before, r, *last, &mut outs).await? {
                 if tried == TRIES {
                     break 'again;
                 }
@@ -176,7 +176,7 @@ impl Codebase {
     /// and does not. That may be another version of it by now, which would do. Most of them don't fit
     /// what is there now whatever the others do. That is found out here, for much less than a try
     /// takes, and `outs` says why.
-    async fn unsure(&mut self, r: &Edited, last: usize, outs: &mut IndexMap<String, Out>) -> CbResult<Vec<String>> {
+    async fn unsure(&mut self, before: &NsMap, r: &Edited, last: usize, outs: &mut IndexMap<String, Out>) -> CbResult<Vec<String>> {
         let (naming, cycles) = (self.naming(&r.ns), cycles(&r.ns));
         let gone_on = |o: &Out| o.why.on().any(|on| !r.leaves(on));
         let stays = |n: &String, o: &Out| {
@@ -192,7 +192,8 @@ impl Codebase {
         found.sort();
         // Each as it is once it alone follows the names that it was written with. For what is no
         // function or test it takes a try to know.
-        let (ns, refs) = (&r.ns, Refs::new(naming, IndexMap::new(), Came::default()));
+        let gone = r.ns.keys().filter(|n| !before.contains_key(*n)).map(|n| (gone_name(n), n.clone())).collect();
+        let (ns, refs) = (&r.ns, Refs::new(naming, Renamed { gone, ..Renamed::default() }, Came::default()));
         let mut refs = refs.catch_up(outs.keys().cloned().collect(), &[]);
         let mut news: Vec<(String, Option<Pend>)> = vec![];
         for (_, n) in found {
@@ -357,7 +358,8 @@ impl Codebase {
     pub(crate) fn on_older(&self, ns: &NsMap, refs: &Refs, n: &str, comes: &dyn Fn(&str) -> bool) -> bool {
         let Some((kept, h)) = refs.kept(n).zip(ns.get(n)) else { return false };
         let other = |w: &str, x: &String| ns.get(w).map_or_else(|| comes(w), |now| now != x);
-        kept.iter().any(|(x, c)| self.uses(h, x) && c.names().iter().any(|w| other(refs.now(w), x)))
+        let is_itself = |w: &String| w == n && refs.held(w).is_none();
+        kept.iter().any(|(x, c)| self.uses(h, x) && c.names().iter().any(|w| !is_itself(w) && other(refs.now(w), x)))
     }
 
     /// The definitions that were left on an older version of something before an edit, and are in
@@ -452,7 +454,7 @@ impl Codebase {
     pub(crate) fn versions<'a>(&self, ns: &'a NsMap, refs: &'a Refs<'_>) -> Versions<'a> {
         let kept = refs.before().ns.written().values().flatten();
         let left = kept.flat_map(|(x, c)| c.names().iter().map(move |n| (refs.now(n), x)));
-        let moved = refs.moved(ns).filter_map(|n| Some((n, refs.held(n)?)));
+        let moved = refs.moved(ns).map(|(_, h, n)| (n, h));
         let mut out = Versions { older: HashMap::new(), newer: HashMap::new() };
         for (n, x) in left.chain(moved).chain(refs.came_with()).filter(|(_, x)| self.is_type_hash(x)) {
             if let Some(now) = ns.get(n).filter(|now| *now != x && self.is_type_hash(now)) {
@@ -516,7 +518,7 @@ impl Codebase {
 
 /// Why code stays as it is that uses something which has no name any more.
 pub(crate) fn uses_gone(name: &str) -> String {
-    format!("uses {}, which is gone; it keeps running the old version until you change it", tick(name))
+    format!("uses {}, which is gone; it keeps running the old version until you change it", tick(plain_name(name)))
 }
 
 /// Note why `n` stays out of it after all, as of this try. `r` is how the edit came out without it.

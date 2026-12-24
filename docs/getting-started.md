@@ -2493,7 +2493,7 @@ Once `main` has all of a branch, the list only names it, and `shadow branch rm -
 
 ### Merging
 
-Two people may change the same definition. Where they changed different spots of it, such as two new routes in one `router`, the merge keeps both changes and says so. Where one side renamed a definition and the other changed it, it has the new name and the change. Changes to different definitions never get in each other's way, not even when their lines stand next to each other. Docs, guides and what is `pub` come along: if both sides changed the same doc, the branch you merge wins.
+Two people may change the same definition. Where they changed different spots of it, such as two new routes in one `router`, the merge keeps both changes and says so. Where one side renamed a definition and the other changed it, it has the new name and the change. If both gave it a new name, it has both, and if one side deleted it and the other only renamed it, it stays under the new name and the merge says so. Changes to different definitions never get in each other's way, not even when their lines stand next to each other. Docs, guides and what is `pub` come along: if both sides changed the same doc, the branch you merge wins.
 
 Where both changed the same spot, you decide. The merge says where, and your file has both versions there, with what it was before between them. Say that ada shouted louder on her branch, and you did on `main`:
 
@@ -2513,7 +2513,7 @@ Many editors know these lines and have buttons for them. Write the spot as it sh
 
 Settle it on your branch, and nobody else sees it. `shadow merge main` brings what `main` has to `louder` and into your files. Once they are saved, `shadow merge louder` goes through. From `louder`, a merge that would leave a conflict on `main` changes nothing and says this.
 
-When code from one side doesn't fit what the other side changed or deleted, the merge gives you a to-do, as a change of your own does (section 7): that code keeps running what it was written with until it fits again.
+When code from one side doesn't fit what the other side changed or deleted, the merge gives you a to-do, as a change of your own does (section 7): that code keeps running what it was written with until it fits again. Code that calls something deleted is such a to-do too. It never switches by itself to another definition that has the old name by now: you save it again, or give the name to something while it is free.
 
 A branch is a set of changes, so you can also move one change at a time: `shadow changes` lists a branch's changes, `shadow pick <change> --into main` brings one over with whatever it depends on, and `shadow back-out <change>` takes one back while later work stays. A back-out is a change too: `shadow request open` can offer it, and merging a branch that still has the old change doesn't bring that back. To have it again, pick it.
 

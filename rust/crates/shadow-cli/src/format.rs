@@ -104,6 +104,11 @@ pub async fn format_edit(cb: &mut Codebase, look: &Look, branch: &str, what: &st
     }];
     lines.extend(brought(cb, look, &r.ops, &r.docs, &r.doc_map).await?);
     lines.extend(kept(look, &r.both));
+    if !r.goes_on.is_empty() {
+        let names: Vec<String> = r.goes_on.iter().map(|g| format!("{} (now {})", g.was, g.name)).collect();
+        let (are, them) = if names.len() == 1 { ("is", "it") } else { ("are", "them") };
+        lines.push(todo(format!("{} {are} still there: one side deleted {them}, the other renamed {them}", these(look, &names, 40))));
+    }
     for t in &r.todos {
         let why = t.error.strip_prefix(&format!("{}: ", t.name)).unwrap_or(&t.error);
         lines.push(todo(format!("{} still uses the old version: {why}", t.name)));
