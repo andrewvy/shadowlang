@@ -73,6 +73,13 @@ impl<'a, 'r> Around<'a, 'r> {
         self.cb.followed(self.ns, self.refs, self.versions(), n)
     }
 
+    /// Did the dependent `n` go by the structure of a type before, or by a library's impl, where
+    /// this codebase has an impl for `key` (`trait|head`) now?
+    fn went_without(&self, n: &str, key: &String) -> bool {
+        let Some((h, d)) = self.ns.get(n).and_then(|h| Some((h, self.cb.code(h)?))) else { return false };
+        self.cb.on_built_in(h, &d, &HashSet::from([key])) || self.cb.impls_used(h).iter().any(|x| self.cb.impl_for(x).as_ref() == Some(key))
+    }
+
     /// The impl of `trait_` for another version of `ty`, or of a type inside that is not one of those
     /// that `inside` are for, if one of these is.
     fn within<'s>(
@@ -81,8 +88,8 @@ impl<'a, 'r> Around<'a, 'r> {
         trait_: &str,
         ty: &Type,
         inside: &[Arc<TermDef>],
-    ) -> Option<&'s Stranded> {
-        stranded.find(|(key, _)| self.cb.goes_by_structure(trait_, ty, inside, std::iter::once(*key))).map(|(_, s)| s)
+    ) -> Option<(&'s String, &'s Stranded)> {
+        stranded.find(|(key, _)| self.cb.goes_by_structure(trait_, ty, inside, std::iter::once(*key)))
     }
 }
 
@@ -138,7 +145,7 @@ impl Reverted {
 struct Stranded {
     /// The impl, by name.
     impl_: String,
-    /// The impl is for an older version of the type, not a newer one.
+    /// This is what the type is by now, and the impl is for an older version of it.
     behind: bool,
 }
 
@@ -156,7 +163,8 @@ struct WentBy {
 
 /// Where code goes by something else than an impl that is for another version of its type.
 struct Instead<'a> {
-    of: &'a Stranded,
+    /// What the impl would be for (`trait|head`), and which it is.
+    of: (&'a String, &'a Stranded),
     /// The library's impl that it goes by. None: the structure of the type.
     by: Option<&'a str>,
     at: Option<Span>,
@@ -427,20 +435,23 @@ impl Batch {
         let stranded = || went_by.moved.iter().chain(&self.stranded);
         let plain = || r.plain.iter().find_map(|(trait_, ty, at)| Some(Instead { of: cx.within(stranded(), trait_, ty, &[])?, by: None, at: *at }));
         match self.instead(cx, &stranded, &r.def.body, None).or_else(plain) {
-            Some(Instead { of, by, at }) if edited && of.behind => {
+            Some(Instead { of: (_, of), by, at }) if edited && of.behind => {
                 let mut e = self.stays_behind(cx, n, vec![(&of.impl_, at)]);
                 let by = by.map_or_else(|| "the built-in one".to_string(), tick);
                 e.help.push(Help::msg(format!("to go by {by} from now on, delete the old one: `shadow delete {}`", of.impl_)));
                 Err(e)
             }
-            Some(Instead { of, .. }) if edited || went_by.names.contains(&of.impl_) => Err(Box::new(ShadowError::simple(
-                "type",
-                if of.behind {
-                    follows_first(std::slice::from_ref(&of.impl_))
-                } else {
-                    format!("it uses {}, which is for another version of its type", tick(&of.impl_))
-                },
-            ))),
+            // Code that stays on an older type may go on without an impl, as it did.
+            Some(Instead { of: (key, of), .. }) if edited || of.behind || went_by.names.contains(&of.impl_) || !cx.went_without(n, key) => {
+                Err(Box::new(ShadowError::simple(
+                    "type",
+                    if of.behind {
+                        follows_first(std::slice::from_ref(&of.impl_))
+                    } else {
+                        format!("it uses {}, which is for another version of its type", tick(&of.impl_))
+                    },
+                )))
+            }
             _ => Ok(r),
         }
     }
@@ -571,6 +582,7 @@ impl Batch {
         let Some((trait_, head)) = now.split_once('|') else { return };
         let others = cx.versions().older.get(head).into_iter().flatten().map(|x| format!("{trait_}|{x}"));
         for key in others.chain([now.clone()]).filter(|k| *k != own) {
+            let behind = behind && key == now;
             self.stranded.insert(key, Stranded { impl_: n.to_string(), behind });
         }
     }
@@ -598,7 +610,7 @@ impl Batch {
             ExprKind::BRef { name, .. } => {
                 let key = self.written(cx, name).and_then(|d| impl_key(&d));
                 let of = stranded().find(|(k, s)| Some(*k) == key.as_ref() && s.impl_ != *name);
-                of.map(|(_, of)| Instead { of, by: Some(name), at }).or_else(below)
+                of.map(|of| Instead { of, by: Some(name), at }).or_else(below)
             }
             _ => below(),
         }

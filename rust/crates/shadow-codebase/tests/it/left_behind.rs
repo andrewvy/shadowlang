@@ -534,6 +534,72 @@ impl Order<Money> { fn compare(a: Money, b: Money): Ordering { Order.compare(a.c
     replays(&mut cb, "main").await;
 }
 
+/// While a type's own impl is left behind, code that is carried along doesn't start to go by the
+/// structure of the type in its place, for the type or for one that holds it. Nor does code that a
+/// merge brings from where the type had no impl.
+#[tokio::test]
+async fn code_never_starts_to_go_by_the_structure_in_place_of_an_impl() {
+    let start = "type Key = { id: Int, code: Text }
+type Ring = { n: Int }
+fn key(): Int { 1 }
+fn ring(): Ring { Ring { n: 1 } }
+fn shown(): Text { Show.show(key()) }
+fn inRing(): Text { Show.show([ring()]) }
+fn sent(): Text { Json.encode(key()) }
+fn sentRing(): Text { Json.encode(Some(ring())) }
+fn first(): Text { if List.sort([key(), key()]) == [] { \"none\" } else { \"some\" } }
+fn again(): Bool { [key()] == [key(), key()] }";
+    let impls = "impl Show<Key> { fn show(k: Key): Text { Int.toText(k.id) } }
+impl Encode<Key> { fn encode(k: Key): Json { Json.from(k.id) } }
+impl Order<Key> { fn compare(a: Key, b: Key): Ordering { Order.compare(a.id, b.id) } }
+impl Eq<Key> { fn eq(a: Key, b: Key): Bool { a.id == b.id } }";
+    let moved = "type Key = { number: Int, code: Text }";
+    let now = "type Ring = { of: Key }
+fn key(): Key { Key { number: 1, code: \"hidden\" } }
+fn ring(): Ring { Ring { of: key() } }";
+    let left = ["again", "first", "inRing", "sent", "sentRing", "shown"];
+    let own = ["Encode.Key", "Eq.Key", "Order.Key", "Show.Key"];
+
+    let mut cb = fresh().await;
+    saved(&mut cb, "main", &format!("{start}\n{impls}")).await;
+    gives(&saved(&mut cb, "main", moved).await, &["~ Key"], &own);
+    let r = saved(&mut cb, "main", now).await;
+    gives(&r, &["~ Ring", "~ key", "~ ring"], &left);
+    for t in &r.todos {
+        assert!(t.error.starts_with("it uses `") && t.error.ends_with(".Key`, which has to follow first"), "{t:?}");
+    }
+    // They go on once their impls are for the type of now.
+    let r = saved(&mut cb, "main", &impls.replace(".id", ".number")).await;
+    assert!(r.todos.is_empty() && ns_of(&mut cb, "main").await.written().is_empty(), "{:?}", r.todos);
+    replays(&mut cb, "main").await;
+
+    // On the branch the type has no impl.
+    let mut cb = fresh().await;
+    saved(&mut cb, "main", "type Key = { id: Int, code: Text }").await;
+    cb.fork("main", "side").await.unwrap();
+    saved(&mut cb, "main", impls).await;
+    saved(&mut cb, "side", &format!("{moved}\nfn go(k: Key): Text {{ Show.show(k) ++ Json.encode([k]) }}")).await;
+    let r = cb.merge("side", "main", "agent:a").await.unwrap();
+    gives(&r, &["~ Key", "+ go"], &["Encode.Key", "Eq.Key", "Order.Key", "Show.Key", "go"]);
+}
+
+/// Code that stays on a type from before it had an impl goes on by the structure of that.
+#[tokio::test]
+async fn code_on_a_type_that_had_no_impl_goes_on_without() {
+    let start = "type Key = { id: Int }
+fn key(): Key { Key { id: 1 } }
+fn note(): Text { \"a\" }
+fn line(): Text { note() ++ Show.show(key().id) ++ Show.show(key()) }";
+    let mut cb = fresh().await;
+    saved(&mut cb, "main", start).await;
+    gives(&saved(&mut cb, "main", "type Key = { number: Int }").await, &["~ Key"], &["key"]);
+    saved(&mut cb, "main", "impl Show<Key> { fn show(k: Key): Text { Int.toText(k.number) } }").await;
+    gives(&saved(&mut cb, "main", "fn note(): Text { \"b\" }").await, &["~ note", "> line"], &[]);
+    // Also where that impl is behind by now.
+    gives(&saved(&mut cb, "main", "type Key = { no: Int }").await, &["~ Key"], &["Show.Key", "key"]);
+    gives(&saved(&mut cb, "main", "fn note(): Text { \"c\" }").await, &["~ note", "> line"], &[]);
+}
+
 /// Who may look inside a type decides what fits, too, whether an edit says so or a merge brings it.
 #[tokio::test]
 async fn code_that_may_look_inside_again_goes_on() {
