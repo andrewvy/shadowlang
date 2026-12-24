@@ -200,6 +200,11 @@ pub(super) async fn held(
 }
 
 impl Held {
+    /// What the branch calls it so far by another name than it has once that is decided.
+    pub(super) fn older(&self) -> impl Iterator<Item = (String, String)> {
+        self.asked.names.iter().filter(|n| **n != self.name).map(|n| (n.clone(), self.name.clone()))
+    }
+
     fn of(c: Conflict, candidates: &HashMap<&str, Vec<&String>>, last: &HashMap<String, (String, String, String)>, branch: &str, came: &Came<'_>) -> Held {
         let names: Vec<String> = std::iter::once(&c.name).chain(&c.was).filter(|n| candidates.contains_key(n.as_str())).cloned().collect();
         let its = names.iter().flat_map(|n| candidates[n.as_str()].iter().copied());

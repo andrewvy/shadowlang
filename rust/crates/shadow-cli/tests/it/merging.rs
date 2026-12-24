@@ -115,6 +115,42 @@ fn it_is_told_to_programs() {
     assert_eq!(marked, json!({ "name": "bye", "line": 10, "spots": 1, "open": true, "sides": sides }));
 }
 
+/// What was written meanwhile uses it by its older name, and comes with the new one.
+#[test]
+fn one_that_the_branch_renamed_keeps_its_name_in_all_files() {
+    let dir = project(&[("app.shd", APP)]);
+    let w = dir.path();
+    let (leave, close) = ("\nfn leave(): Text {\n  bye(\"Ada\")\n}\n", "fn close(): Text {\n  bye(\"until tomorrow\")\n}\n");
+    let app = APP.to_string() + leave;
+    write(w, "app.shd", &app);
+    ok(w, &["save"]);
+    ok(w, &["switch", "kinder"]);
+    ok(w, &["rename", "bye", "farewell"]);
+    ok(w, &["pull"]);
+    let mine = read(w, "app.shd").replace("\"Bye, ", "\"Take care, ");
+    write(w, "app.shd", &mine);
+    ok(w, &["save", "--intent", "Say goodbye kindly"]);
+    ok(w, &["switch", "main"]);
+    write(w, "app.shd", &app.replace("\"Bye, ", "\"See you, ").replace("bye(\"Ada\")", "bye(\"Ada and all\")"));
+    write(w, "shop.shd", close);
+    ok(w, &["save", "--intent", "Less final"]);
+    ok(w, &["switch", "kinder"]);
+
+    let said = left(w, &["merge", "main"]);
+    assert!(said.contains("\n  app.shd:10  farewell  main: \"Less final\" by you\n"), "{said}");
+    let both = marked(("kinder: \"Say goodbye kindly\" by you", "Take care"), ("main: \"Less final\" by you", "See you")) + leave;
+    let renamed = |text: &str| text.replace("bye(", "farewell(");
+    let both = both.replace("\"Ada\")\n}", "\"Ada and all\")\n}") + "\n" + close;
+    assert_eq!(read(w, "app.shd"), renamed(&both));
+
+    write(w, "app.shd", &(mine.replace("farewell(\"Ada\")", "farewell(\"Ada and all\")") + "\n" + &renamed(close)));
+    ok(w, &["save"]);
+    assert_eq!((held(w), last(w)), (json!([]), json!("Resolve the conflict in farewell")));
+    assert_eq!(ok(w, &["run", "leave"]), "Take care, Ada and all!\n");
+    assert!(!ok(w, &["ls"]).lines().any(|l| l.starts_with("bye ")));
+    assert_eq!(ok(w, &["pull"]), "app.shd is up to date with kinder\n");
+}
+
 /// Everybody starts from main, so whoever works on a branch settles it there.
 #[test]
 fn a_branch_leaves_no_conflict_on_main() {

@@ -580,7 +580,7 @@ impl Names for WrittenNames<'_, '_> {
         Some(ways.swap_remove(ways.iter().position(reads).unwrap_or(0)))
     }
     fn table(&self, made: &str) -> Option<String> {
-        Some(self.short(&self.naming.tables(self.ctx.cb).called(made)))
+        Some(self.short(self.naming.ns.shown(&self.naming.tables(self.ctx.cb).called(made))))
     }
     fn written(&self, name: &str) -> String {
         self.short(name)

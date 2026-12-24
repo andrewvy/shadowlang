@@ -139,12 +139,13 @@ pub async fn pull(envs: &mut Environments, notes: &Notes, files: &[File<'_>], o:
         None => (files.iter().map(|_| HashMap::new()).collect(), HashMap::new()),
     };
     let any_held = held.iter().any(|held| !held.is_empty());
+    let read_as: Vec<(String, String)> = held.iter().flat_map(HashMap::values).flat_map(Held::older).collect();
     // Nothing is new, unless somebody asks for what they left out before.
     let as_seen = || notes.seen(o.branch).is_some_and(|seen| seen.at == at);
     let seen = o.from.is_none() && (o.bring == Bring::Changes || o.bring == Bring::New && as_seen());
     let (mut all, mut here) = (vec![], HashSet::new());
     for (file, held) in files.iter().zip(held) {
-        let Some(b) = beside(&mut *envs, notes, *file, o.from.unwrap_or(o.branch), at.clone(), None) else {
+        let Some(mut b) = beside(&mut *envs, notes, *file, o.from.unwrap_or(o.branch), at.clone(), None) else {
             if let Some(from) = o.from {
                 let anew = notes.saved(file.path, from).map(|saved| saved.said.into_keys().collect()).unwrap_or_default();
                 all.push(Some(Taken { over: true, anew, ..Default::default() }));
@@ -152,6 +153,7 @@ pub async fn pull(envs: &mut Environments, notes: &Notes, files: &[File<'_>], o:
             }
             return Err(unreadable(file).unwrap_or_else(|| Box::new(ShadowError::simple("missing", format!("{} can't be read", file.label)))));
         };
+        b.read_as.clone_from(&read_as);
         here.extend(b.parts.iter().map(Part::called));
         all.push(if seen && b.as_saved() && !any_held { None } else { Some(b.taken(o, held, &whose).await?) });
     }
@@ -160,7 +162,7 @@ pub async fn pull(envs: &mut Environments, notes: &Notes, files: &[File<'_>], o:
         pull.missing = missing(&mut envs.cb, &at, &here).await?;
     } else if !seen {
         let mut taken: Vec<&mut Taken> = all.iter_mut().flatten().collect();
-        let News { made, behind, left, out, missing } = news(envs, notes, files, &mut taken, &at, o).await?;
+        let News { made, behind, left, out, missing } = news(envs, notes, files, &mut taken, (&at, &read_as), o).await?;
         pull = Pull { made, behind, out, missing, left: Some(left), ..pull };
     }
     let names = |mark: &Mark| (mark.key != mark.name()).then(|| (mark.key.clone(), mark.name().to_string()));

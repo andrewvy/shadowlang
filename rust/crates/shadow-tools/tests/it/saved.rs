@@ -436,6 +436,21 @@ async fn a_file_that_uses_a_renamed_definition_follows() {
 }
 
 #[tokio::test]
+async fn a_name_that_somebody_gave_to_another_definition_means_that_one() {
+    let mut w = world().await;
+    let morgan = w.folder("morgan");
+    w.save(&morgan, "app.shd", FILE).await;
+    w.edit("human:ada", EditRequest { renames: vec![("hello".into(), "greet".into())], ..Default::default() }).await;
+    let another = "fn hello(): Text {\n  \"Hello\"\n}";
+    w.edit("human:ada", EditRequest { source: Some(another.into()), ..Default::default() }).await;
+    // What used it goes by its new name now, though all names that the file says are still there.
+    let (text, took, both) = w.pull(&morgan, "app.shd", FILE).await;
+    assert_eq!((names(&took), both.len()), (vec!["hello", "greets", "home"], 0));
+    assert!(text.starts_with(another) && text.contains("List.map(names, greet)") && text.contains("greet(\"you\")"), "{text}");
+    assert!(w.save(&morgan, "app.shd", &text).await.edit.noop);
+}
+
+#[tokio::test]
 async fn a_new_definition_does_not_replace_another_of_that_name() {
     let mut w = world().await;
     let (morgan, ada) = (w.folder("morgan"), w.folder("ada"));
