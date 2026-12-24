@@ -7,7 +7,8 @@
 //! written:
 //!
 //!   - refuses more than `Limits::max_bytes` sent, more than `max_objects` objects, or more than
-//!     `max_raw` bytes once decompressed (it reads the sizes from the pack's index first);
+//!     `max_raw` bytes once decompressed (it reads the sizes from the pack's index first), and
+//!     waits until there is room in memory for those;
 //!   - parses the whole pack (its trailer hash, index and block bounds: pack::Pack::parse);
 //!   - takes only dictionaries it offers, and keys under defs/, ns/ and patches/ that name one
 //!     file in one folder;
@@ -26,6 +27,7 @@ use crate::nsdelta::{self, Names, Stored};
 use crate::pack::{Pack, builtin_dictionary, is_content_name};
 use crate::packed::{FORMAT, FORMAT_KEY, INDEX_KEY, NAMES_BYTES, PackedStore, RepackReport, is_packed_key, upgrade};
 use crate::recent::Recent;
+use crate::room::{MOST, Room, takes};
 use crate::{ObjectStore, PackAccepted, PackSupport, Result, StoreError};
 use shadow_core::StoredObject;
 use std::collections::HashMap;
@@ -52,9 +54,10 @@ impl Default for Limits {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
     /// 400 not a pack or a key it may not hold, 403 `allow` refused, 409 the store takes no packs,
-    /// 413 over a limit, 422 an object that does not match its key, 500 the store failed.
+    /// 413 over a limit, 422 an object that does not match its key, 500 the store failed, 503 no
+    /// room now.
     pub status: u16,
-    /// usage, guard, format, too_large, hash, store.
+    /// usage, guard, format, too_large, hash, store, unavailable.
     pub code: &'static str,
     pub message: String,
 }
@@ -90,16 +93,23 @@ fn keep(done: &mut Rebuilt, h: &str, names: Arc<Names>, depth: usize) {
 pub struct PackHost {
     store: Arc<PackedStore>,
     pub limits: Limits,
+    room: Room,
 }
 
 impl PackHost {
     /// Over the bucket itself (not a guard over it): the service checks writes with `accept`.
     pub fn new(bucket: Arc<dyn ObjectStore>) -> PackHost {
-        PackHost { store: Arc::new(PackedStore::new(bucket)), limits: Limits::default() }
+        PackHost { store: Arc::new(PackedStore::new(bucket)), limits: Limits::default(), room: Room::default() }
     }
 
     pub fn with_limits(mut self, limits: Limits) -> PackHost {
         self.limits = limits;
+        self
+    }
+
+    /// Packs share this room with whoever else has it.
+    pub fn with_room(mut self, room: Room) -> PackHost {
+        self.room = room;
         self
     }
 
@@ -167,9 +177,9 @@ impl PackHost {
         F: Fn(String, String) -> Fut,
         Fut: Future<Output = std::result::Result<(), String>>,
     {
-        let l = &self.limits;
-        if bytes.len() > l.max_bytes {
-            return Err(refuse(413, "too_large", format!("a pack may be at most {} bytes; this one is {}", l.max_bytes, bytes.len())));
+        let (l, sent) = (&self.limits, bytes.len());
+        if sent > l.max_bytes {
+            return Err(refuse(413, "too_large", format!("a pack may be at most {} bytes; this one is {sent}", l.max_bytes)));
         }
         let Some(offered) = self.support().await.map_err(store_failed)? else {
             return Err(refuse(409, "format", "this store keeps loose objects only (format 1)"));
@@ -192,6 +202,7 @@ impl PackHost {
             Some(d) if offered.dicts.iter().any(|o| o == d) => Some(self.store.dictionary(d).await.map_err(store_failed)?),
             Some(d) => return Err(refuse(422, "hash", format!("the pack is compressed with dictionary {d}, which this store does not offer"))),
         };
+        let mut place = self.room.keep(sent + pack.raw_size()).await;
         let objects = tokio::task::spawn_blocking(move || pack.all(dict.as_deref()))
             .await
             .map_err(|e| refuse(500, "store", e.to_string()))?
@@ -199,6 +210,9 @@ impl PackHost {
         let mut bodies: Vec<(String, String)> = Vec::with_capacity(objects.len());
         for (k, b) in objects {
             let body = String::from_utf8(b).map_err(|_| refuse(400, "usage", format!("{k} is not text")))?;
+            if takes(&body) > MOST {
+                return Err(refuse(413, "too_large", format!("{k} holds too many values for one object")));
+            }
             bodies.push((k, body));
         }
         // Namespaces stored as changes, rebuilt from their bases in this pack or in the store.
@@ -211,11 +225,21 @@ impl PackHost {
         let mut rebuilt = Recent::new(NAMES_BYTES);
         let mut whole: HashMap<String, Vec<u8>> = HashMap::new();
         for (k, body) in &bodies {
+            // Thousands of changes to a large project take minutes: others get on with theirs meanwhile.
+            tokio::task::yield_now().await;
+            let _reads = self.room.read(takes(body)).await;
             let full = match k.strip_prefix("ns/").map(|h| (h, nsdelta::parse(body))) {
                 Some((h, Some(Stored::Change { parts, .. }))) => {
                     let (names, depth) = self.rebuild(h, &raw_ns, &mut rebuilt).await?;
                     let full = nsdelta::render_full(&names, &parts);
                     if depth > nsdelta::MAX_CHAIN {
+                        if !place.grow(full.len()) {
+                            return Err(refuse(
+                                503,
+                                "unavailable",
+                                "the store has no room for all of this pack at the moment; try again, or send less at once",
+                            ));
+                        }
                         keep(&mut rebuilt, h, names, 0);
                         whole.insert(k.clone(), full.clone().into_bytes());
                     }

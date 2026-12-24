@@ -6,8 +6,10 @@ use shadow_store::nsdelta::{self, Names, Parts};
 use shadow_store::pack::{Dictionary, builtin_dictionary, write_pack};
 use shadow_store::packed::{INDEX_KEY, PackIndex, upgrade};
 use shadow_store::packhost::{Limits, PackHost, reserved};
+use shadow_store::room::{MOST, Room, takes};
 use shadow_store::{MemoryStore, ObjectStore};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Patches that hash to their keys (any JSON value is a patch to the check).
 fn patches(tag: &str, n: usize) -> Vec<(String, String)> {
@@ -166,6 +168,30 @@ async fn limits() {
     let too_big = h.accept(pack_of(&big), anyone).await.unwrap_err();
     assert_eq!(too_big.status, 413);
     assert!(too_big.message.contains("bytes; this one is"), "{too_big}");
+}
+
+#[tokio::test]
+async fn an_object_with_too_many_values_is_refused_before_it_is_read() {
+    let (_, h) = host().await;
+    let lists = format!("[{}0]", "[0],".repeat(700_000));
+    assert!(lists.len() < 3_000_000 && takes(&lists) > MOST);
+    let e = h.accept(pack_of(&[(patches("a", 1).remove(0).0, lists)]), anyone).await.unwrap_err();
+    assert_eq!((e.status, e.code), (413, "too_large"), "{e}");
+}
+
+#[tokio::test]
+async fn a_large_pack_waits_for_room() {
+    let (room, mem) = (Room::default(), Arc::new(MemoryStore::new()));
+    let h = PackHost::new(mem).with_room(room.clone());
+    h.enable().await.unwrap();
+    let v = json!({ "v": 1, "text": "x".repeat(300_000) });
+    let large = pack_of(&[(format!("patches/{}", hash_of(&v)), v.to_string())]);
+    let all = room.keep(MOST).await;
+    let waits = tokio::time::timeout(Duration::from_millis(50), h.accept(large.clone(), anyone));
+    assert!(waits.await.is_err());
+    h.accept(pack_of(&patches("a", 5)), anyone).await.unwrap();
+    drop(all);
+    assert_eq!(h.accept(large, anyone).await.unwrap().written, 1);
 }
 
 #[tokio::test]

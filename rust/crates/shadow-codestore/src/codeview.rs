@@ -30,6 +30,7 @@
 //! codebase cache), behind a mutex of its own: never the one promotions hold.
 
 use crate::behind::all_read;
+use crate::requestview::reading;
 use crate::service::{Body, ProjectService, TokenRecord, full, json_res};
 use hyper::Response;
 use hyper::header::HeaderValue;
@@ -53,7 +54,6 @@ use shadow_tools::docview;
 use shadow_tools::nav::{Navigator, Query, RouteHit, parse_query};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
 
 mod guide;
 mod tree;
@@ -91,10 +91,6 @@ const MAX_PARAM: usize = 300;
 const MAX_LIST: usize = 4_000;
 /// A library's versions, newest first, read back this far.
 const MAX_VERSIONS: usize = 100;
-/// A request that takes longer is dropped.
-const DEADLINE: Duration = Duration::from_secs(30);
-/// Past this many definitions in memory the reader starts over.
-const READER_CAP: usize = 200_000;
 
 /// Answer `GET /v1/code/<what>`. The caller has checked the token may read.
 pub(crate) async fn handle(svc: &ProjectService, tok: &TokenRecord, p: &str, query: &HashMap<String, String>) -> R<Response<Body>> {
@@ -138,15 +134,7 @@ pub(crate) async fn handle(svc: &ProjectService, tok: &TokenRecord, p: &str, que
     {
         return Ok(kept_res(body));
     }
-    let work = async {
-        let mut slot = svc.code.lock().await;
-        if slot.as_ref().is_some_and(|e| e.cb.cached() > READER_CAP) {
-            *slot = None;
-        }
-        if slot.is_none() {
-            *slot = Some(svc.code_reader()?);
-        }
-        let Some(envs) = slot.as_mut() else { return Err(err("internal", "no code reader")) };
+    let (body, kept) = reading(svc, async |envs| {
         // A definition's page and search also show environments' routes and test results,
         // which change: those answers are kept only for a store with no environments (a registry).
         let keep = keep == Keep::Always || (keep == Keep::WithoutEnvs && envs.list().await?.is_empty());
@@ -160,21 +148,9 @@ pub(crate) async fn handle(svc: &ProjectService, tok: &TokenRecord, p: &str, que
             svc.code_answers.put(&key, body.clone(), key.len() + body.len());
         }
         Ok((body, keep))
-    };
-    match tokio::time::timeout(DEADLINE, work).await {
-        Ok(v) => {
-            let (body, kept) = v?;
-            Ok(if kept { kept_res(body) } else { body_res(&body) })
-        }
-        Err(_) => {
-            // Dropped part way: the next request starts with a fresh reader. (If this one only
-            // waited for the lock, another request holds it and the reader is fine.)
-            if let Ok(mut slot) = svc.code.try_lock() {
-                *slot = None;
-            }
-            Err(err("unavailable", format!("reading code took longer than {} seconds", DEADLINE.as_secs())))
-        }
-    }
+    })
+    .await?;
+    Ok(if kept { kept_res(body) } else { body_res(&body) })
 }
 
 // ---------- answers kept for a release ----------

@@ -24,31 +24,43 @@ const PLAIN: usize = 127;
 /// Stack for one level of what [`on_stack`] runs. Frames are far larger without optimization.
 const LEVEL: usize = if cfg!(debug_assertions) { 32 * 1024 } else { 4 * 1024 };
 
+/// What `json` has beside its texts, in which brackets and commas are only characters.
+fn beside_texts(json: &str) -> impl Iterator<Item = u8> {
+    let mut bytes = json.bytes();
+    std::iter::from_fn(move || {
+        let b = bytes.next()?;
+        if b == b'"' {
+            while let Some(b) = bytes.next() {
+                match b {
+                    b'\\' => drop(bytes.next()),
+                    b'"' => break,
+                    _ => {}
+                }
+            }
+        }
+        Some(b)
+    })
+}
+
 /// How many levels of lists and objects `json` nests: 0 for a number, 1 for `{}`.
 pub fn nesting(json: &str) -> usize {
     let (mut depth, mut most) = (0usize, 0usize);
-    let mut bytes = json.bytes();
-    while let Some(b) = bytes.next() {
+    for b in beside_texts(json) {
         match b {
             b'{' | b'[' => {
                 depth += 1;
                 most = most.max(depth);
             }
             b'}' | b']' => depth = depth.saturating_sub(1),
-            // A text, where brackets are only characters.
-            b'"' => {
-                while let Some(b) = bytes.next() {
-                    match b {
-                        b'\\' => drop(bytes.next()),
-                        b'"' => break,
-                        _ => {}
-                    }
-                }
-            }
             _ => {}
         }
     }
     most
+}
+
+/// How many values `json` holds, itself included. An empty list or object counts as two.
+pub fn values(json: &str) -> usize {
+    1 + beside_texts(json).filter(|b| matches!(b, b',' | b'[' | b'{')).count()
 }
 
 /// Why `json` is not stored, and not read, if it nests too deep.
@@ -103,6 +115,13 @@ mod tests {
         assert_eq!(nesting(r#"{"a": [1, {"b": 2}], "c": []}"#), 3);
         // Brackets in a text are not levels, whatever is escaped before its end.
         assert_eq!(nesting(r#"["[[[", "\"[[", "\\", "[\\\"["]"#), 1);
+    }
+
+    #[test]
+    fn every_value_counts() {
+        for (json, n) in [("1", 1), ("[1, 2]", 3), (r#"{"a": [1, {"b": 2}], "c": null}"#, 6), (r#"["[,", "{,\",", 1]"#, 4), ("[]", 2)] {
+            assert_eq!(values(json), n, "{json}");
+        }
     }
 
     #[test]
