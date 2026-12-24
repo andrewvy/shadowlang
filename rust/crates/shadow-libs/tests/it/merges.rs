@@ -1,10 +1,11 @@
 //! Libraries where branches meet: one that both moved, and one that only one of them has.
 
 use crate::manage::{add, color_and_paint, color_with_order, edit, fresh, id_of, publish, publisher, registry};
-use shadow_codebase::{Codebase, DocEntry, DocMap, DocObj, DocPart, EditRequest, NsMap};
+use shadow_codebase::{Answer, Codebase, Conflict, DocEntry, DocMap, DocObj, DocPart, EditRequest, EditResult, NsMap, Say};
 use shadow_deploy::env::{Environments, PromoteOptions};
 use shadow_deploy::keys::{Keyring, SoftwareSigner};
 use shadow_deploy::requests::{self, Opening};
+use shadow_lang::both::Part;
 use shadow_libs::*;
 
 fn on(source: &str) -> EditRequest {
@@ -114,6 +115,71 @@ async fn a_library_that_two_branches_moved_is_held_as_one() {
     for branch in ["major", "minor"] {
         assert_eq!(names(&mut app, branch).await, names(&mut app, "main").await);
         assert_eq!(held(&mut app, branch).await, Vec::<String>::new());
+    }
+}
+
+/// What somebody has to decide before main can have what `feature` has, and settling that.
+async fn asked(app: &mut Codebase) -> Vec<Conflict> {
+    let (ptr, _) = app.get_branch("feature").await.unwrap().unwrap();
+    let heads = app.branch_heads(&ptr).await.unwrap();
+    app.conflicts("main", &heads).await.unwrap()
+}
+
+async fn decide(app: &mut Codebase, say: Say) -> Result<EditResult> {
+    let answers: Vec<Answer> = asked(app).await.iter().map(|c| Answer { name: c.name.clone(), seen: c.seen.clone(), says: vec![say.clone()] }).collect();
+    let (ptr, _) = app.get_branch("feature").await.unwrap().unwrap();
+    let heads = app.branch_heads(&ptr).await.unwrap();
+    app.settle_conflicts(["feature", "main"], &heads, &answers, "human:me").await
+}
+
+#[tokio::test]
+async fn somebody_says_which_version_of_a_library_it_is() {
+    let reg = registry();
+    greetings(&reg, &publisher("agent:acme").await, "acme/hello").await;
+    let versions = ["acme/hello 1.1.0\n", "acme/hello 2.0.0\n"];
+    for (side, is, todos) in [(0, "acme/hello 1.1.0: hi one two", vec!["thrice"]), (1, "acme/hello 2.0.0: hi one three", vec![])] {
+        let mut app = app(&reg, &["feature"]).await;
+        upgrade(&mut app, &reg, "main", "1.1.0").await.unwrap();
+        upgrade(&mut app, &reg, "feature", "2.0.0").await.unwrap();
+        app.edit("feature", &on("fn thrice(): Text { hello.three() }")).await.unwrap();
+        let asks = asked(&mut app).await;
+        let [c] = &asks[..] else { panic!("{asks:#?}") };
+        assert_eq!((c.name.as_str(), c.library), ("hello", true));
+        assert_eq!(c.parts, [Part::Either { was: "acme/hello 1.0.0\n".into(), ways: versions.map(String::from).into() }]);
+        let e = decide(&mut app, Say::Text("fn hello(): Int { 1 }".into())).await.unwrap_err();
+        assert_eq!(e.message(), "`hello` is a library: take one of its versions");
+
+        let r = decide(&mut app, Say::Side(side)).await.unwrap();
+        assert_eq!(r.todos.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), todos);
+        assert_eq!(asked(&mut app).await, []);
+        assert_eq!((held(&mut app, "feature").await, has(&mut app, "feature").await), (vec![], is.to_string()));
+        assert_eq!(app.changes("feature", 1).await.unwrap().changes[0].intent, "Resolve the conflict in hello");
+        app.merge("feature", "main", "human:me").await.unwrap();
+        assert_eq!((held(&mut app, "main").await, has(&mut app, "main").await), (vec![], is.to_string()));
+        assert_eq!(names(&mut app, "main").await, names(&mut app, "feature").await);
+    }
+}
+
+#[tokio::test]
+async fn a_library_that_one_side_took_away() {
+    let reg = registry();
+    greetings(&reg, &publisher("agent:acme").await, "acme/hello").await;
+    for (side, is) in [(0, ": "), (1, "acme/hello 2.0.0: hi one three")] {
+        let mut app = fresh().await;
+        pin(&mut app, &reg, "main", "acme/hello", "1.0.0").await;
+        app.fork("main", "feature").await.unwrap();
+        remove_library(&mut app, "main", "human:me", "hello").await.unwrap();
+        upgrade(&mut app, &reg, "feature", "2.0.0").await.unwrap();
+        let asks = asked(&mut app).await;
+        assert_eq!(
+            asks.iter().map(|c| c.parts.clone()).collect::<Vec<_>>(),
+            [[Part::Either { was: "acme/hello 1.0.0\n".into(), ways: vec![String::new(), "acme/hello 2.0.0\n".into()] }]]
+        );
+        decide(&mut app, Say::Side(side)).await.unwrap();
+        app.merge("feature", "main", "human:me").await.unwrap();
+        for branch in ["feature", "main"] {
+            assert_eq!((held(&mut app, branch).await, has(&mut app, branch).await), (vec![], is.to_string()));
+        }
     }
 }
 

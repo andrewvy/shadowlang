@@ -64,8 +64,10 @@
 //! that change. If it was made on it, it is one.
 
 mod both;
+mod settle;
 mod undo;
 
+pub use settle::{Answer, Conflict, Say, Side, Together, Wrong};
 pub use undo::Undo;
 
 use crate::behind::uses_gone;
@@ -461,9 +463,14 @@ impl Moved {
     }
 }
 
+/// A branch with its set and its names.
+type Branch<'b> = (&'b BranchPtr, &'b BranchSet, &'b NsMap);
+
 /// A branch with changes brought to it.
 struct Joined {
     g: Graph,
+    /// The changes that it had.
+    have: HashSet<String>,
     /// The changes that it lacked, in the order they apply.
     new: Vec<String>,
     /// Those made to have what two others did in one definition ([`both`]), which come after them.
@@ -475,6 +482,13 @@ struct Joined {
     todos: Vec<Todo>,
     /// What `made` put together: names that would be held without it.
     both: Vec<Held>,
+}
+
+impl Joined {
+    /// Is this a conflict that one of the changes takes part in which the branch lacked?
+    fn met(&self, held: &Held) -> bool {
+        held.candidates.iter().any(|c| !self.have.contains(&c.change))
+    }
 }
 
 /// Changes read from the store, with their dependencies.
@@ -893,6 +907,13 @@ struct Placed<'a> {
     name: String,
     /// A version that a change left, maybe under another name, and that as a move.
     is: Option<(undo::Left<'a>, Move)>,
+}
+
+/// What the merge of a branch is called that brings these changes.
+fn merge_of(branch: &str, cs: &[&Change]) -> String {
+    let first = cs.first().map(|c| c.intent.as_str()).unwrap_or_default();
+    let more = if cs.len() > 1 { format!(" and {} more", cs.len() - 1) } else { String::new() };
+    format!("Merge {branch}: {first}{more}")
 }
 
 /// What an operation answers that has nothing to do on a branch.
@@ -1589,13 +1610,7 @@ impl Codebase {
         let docs = self.docs_offer(from, into).await?;
         let heads = self.branch_heads(&src).await?;
         let name = from.to_string();
-        let r = self
-            .bring(into, &heads, author, &move |cs: &[&Change]| {
-                let first = cs.first().map(|c| c.intent.as_str()).unwrap_or_default();
-                let more = if cs.len() > 1 { format!(" and {} more", cs.len() - 1) } else { String::new() };
-                format!("Merge {name}: {first}{more}")
-            })
-            .await?;
+        let r = self.bring(into, &heads, author, &move |cs: &[&Change]| merge_of(&name, cs)).await?;
         Ok(self.bring_docs(r, [from, into], docs.as_ref()).await?.0)
     }
 
@@ -1708,52 +1723,52 @@ impl Codebase {
         let joined = self.join((dst, &set, &before), incoming, "").await;
         // Derived callers stay in the cache, for showing them; nothing is written.
         self.unsent.clear();
-        let Some(Joined { g, new, all, moved, ns, todos, both, .. }) = joined? else {
+        let Some(j) = joined? else {
             let (changes, both, renamed, held, todos) = Default::default();
             return Ok(Preview { base: dst.ns.clone(), head: dst.head.clone(), changes, both, renamed, held, todos, ns: before.clone(), before });
         };
-        let renamed = g.new_names((&all, &moved, &ns), &set.heads, incoming);
-        let brought = |h: &Held| h.candidates.iter().any(|c| new.contains(&c.change));
-        let held = moved.held.into_iter().filter(brought).collect();
-        let changes = new.iter().map(|id| g.nodes[id].clone()).collect();
-        Ok(Preview { base: dst.ns.clone(), head: dst.head.clone(), changes, both, renamed, held, todos, ns, before })
+        let renamed = j.g.new_names((&j.all, &j.moved, &j.ns), &set.heads, incoming);
+        let held = j.moved.held.iter().filter(|h| j.met(h)).cloned().collect();
+        let changes = j.new.iter().map(|id| j.g.nodes[id].clone()).collect();
+        Ok(Preview { base: dst.ns.clone(), head: dst.head.clone(), changes, both: j.both, renamed, held, todos: j.todos, ns: j.ns, before })
     }
 
     /// A branch with the changes that `incoming` reaches. Where one of them and another change of
     /// the set each did something to a name that goes together, `author` puts it together. None if
     /// the branch has them all. What is to be stored waits for the next `flush`, also when this
     /// fails.
-    async fn join(&mut self, (dst, set, before): (&BranchPtr, &BranchSet, &NsMap), incoming: &[String], author: &str) -> CbResult<Option<Joined>> {
-        let roots: Vec<String> = set.heads.iter().chain(incoming).cloned().collect();
-        let g = self.explore(&roots).await?;
-        let have = g.closure(&set.heads);
-        let new: HashSet<String> = g.closure(incoming).into_iter().filter(|c| !have.contains(c)).collect();
-        if new.is_empty() {
+    async fn join(&mut self, on: Branch<'_>, incoming: &[String], author: &str) -> CbResult<Option<Joined>> {
+        let heads = &on.1.heads;
+        let g = self.explore(&[heads, incoming].concat()).await?;
+        let all = g.closure(heads.iter().chain(incoming));
+        if all.len() == g.closure(heads).len() {
             return Ok(None);
         }
-        let all: HashSet<String> = have.union(&new).cloned().collect();
-        let moved = self.analyze(&g, &all).await?;
-        let base = self.ready_for((dst, set, before), &have, &g, &moved).await?;
-        let (ns, todos) = self.add_changes(base, &g, &all, (&moved, &[])).await?;
-        let (made, both) = self.put_together((dst, set, before), (&g, &all, &new, &have), &moved, &ns, author).await?;
-        let joined = Joined { new: g.order(&new), g, made: vec![], all, moved, ns, todos, both: vec![] };
+        let joined = self.with_all(on, g, all, vec![]).await?;
+        let (made, both) = self.put_together(on, &joined, author).await?;
         if made.is_empty() {
             return Ok(Some(joined));
         }
-
         // What follows those names follows what they are now.
-        let (mut g, mut all) = (joined.g.clone(), joined.all.clone());
-        let ids: Vec<String> = made.iter().map(|c| c.id.clone()).collect();
-        all.extend(ids.iter().cloned());
-        g.nodes.extend(made.into_iter().map(|c| (c.id.clone(), c)));
-        let moved = self.analyze(&g, &all).await?;
-        let base = self.ready_for((dst, set, before), &have, &g, &moved).await?;
-        match self.add_changes(base, &g, &all, (&moved, &[])).await {
-            Ok((ns, todos)) => Ok(Some(Joined { g, made: ids, all, moved, ns, todos, both, ..joined })),
+        match self.with_all(on, joined.g.clone(), joined.all.clone(), made).await {
+            Ok(joined) => Ok(Some(Joined { both, ..joined })),
             Err(e) if is_store_err(&e) => Err(e),
             // All that was in the way is a conflict, and stays one.
             Err(_) => Ok(Some(joined)),
         }
+    }
+
+    /// A branch with all of these changes, some of which it has, and then the ones just `made`.
+    async fn with_all(&mut self, on: Branch<'_>, mut g: Graph, mut all: HashSet<String>, made: Vec<Change>) -> CbResult<Joined> {
+        let have = g.closure(&on.1.heads);
+        let new = g.order(&all.difference(&have).cloned().collect());
+        let ids: Vec<String> = made.iter().map(|c| c.id.clone()).collect();
+        all.extend(ids.iter().cloned());
+        g.nodes.extend(made.into_iter().map(|c| (c.id.clone(), c)));
+        let moved = self.analyze(&g, &all).await?;
+        let base = self.ready_for(on, &have, &g, &moved).await?;
+        let (ns, todos) = self.add_changes(base, &g, &all, (&moved, &[])).await?;
+        Ok(Joined { g, have, new, made: ids, all, moved, ns, todos, both: vec![] })
     }
 
     /// Add one change (and whatever it depends on that the branch lacks) to a branch. One that
@@ -1798,10 +1813,25 @@ impl Codebase {
         let set = self.branch_set(dst).await?;
         let before = self.get_ns(&dst.ns).await?;
         let joined = self.join((dst, &set, &before), incoming, author).await.inspect_err(|_| self.unsent.clear())?;
-        let Some(Joined { g, new, made, all, moved, ns, todos, both }) = joined else { return Ok(Some(nothing(dst))) };
+        let Some(joined) = joined else { return Ok(Some(nothing(dst))) };
+        self.land((into, etag), (dst, &set, &before), incoming, joined, author, intent_of).await
+    }
+
+    /// Have a branch be what it is with the changes that came to it, those that `incoming` reaches.
+    /// None if it moved meanwhile.
+    async fn land(
+        &mut self,
+        (into, etag): (&str, &str),
+        (dst, set, before): Branch<'_>,
+        incoming: &[String],
+        joined: Joined,
+        author: &str,
+        intent_of: &(dyn Fn(&[&Change]) -> String + Send + Sync),
+    ) -> CbResult<Option<EditResult>> {
+        let Joined { g, new, made, all, moved, ns, todos, both, .. } = joined;
         let written: HashSet<String> = new.iter().chain(&made).flat_map(|id| g.nodes[id].names()).collect();
-        let mut ops = ns_ops(&before, &ns, &written, |n| before.written().get(n) != ns.written().get(n));
-        ops.extend(self.list_ops(&before, &ns).await?);
+        let mut ops = ns_ops(before, &ns, &written, |n| before.written().get(n) != ns.written().get(n));
+        ops.extend(self.list_ops(before, &ns).await?);
         let cs: Vec<&Change> = new.iter().map(|id| &g.nodes[id]).collect();
         let renamed = g.new_names((&all, &moved, &ns), &set.heads, incoming);
         let info = SetInfo { added: new.iter().chain(&made).cloned().collect(), ..self.info_of(&g, &all, moved) };
