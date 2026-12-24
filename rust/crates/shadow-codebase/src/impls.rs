@@ -204,7 +204,7 @@ impl Codebase {
     }
 
     /// What `h` is an impl for (`trait|head`), if it is one that code goes by without naming it.
-    fn impl_for(&self, h: &str) -> Option<String> {
+    pub(crate) fn impl_for(&self, h: &str) -> Option<String> {
         impl_key(&*self.term(h)?)
     }
 

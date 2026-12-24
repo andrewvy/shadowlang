@@ -670,7 +670,7 @@ impl Codebase {
         // Who may look inside a type is what the changes in effect say of it.
         let lists = t.all().flat_map(|i| &s.order[i].moves).filter(|m| matches!(m, Move::Open { .. } | Move::Close { .. }));
         let step = Step { applied: way.renames.iter().chain(&way.moves).chain(lists).collect(), ..way.names };
-        let (after, todos) = self.follow(ns.clone(), step, (way.renamed.iter().cloned().collect(), came), s.g, &given.moved).await?;
+        let (after, todos) = self.follow(ns.clone(), step, (way.renamed.iter().cloned().collect(), came), s.g, &given.moved, None).await?;
 
         let mut ops: Vec<PatchOp> = vec![];
         let mut before = ns.clone();

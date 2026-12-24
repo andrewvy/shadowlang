@@ -234,7 +234,7 @@ async fn what_a_branch_left_behind_is_tried_again() {
 }
 
 #[tokio::test]
-async fn a_caller_that_no_longer_checks_keeps_the_version_it_had() {
+async fn a_caller_that_no_longer_checks_follows_what_it_can() {
     let mut cb = fresh().await;
     edit(&mut cb, "main", "fn area(w: Int): Int { w * w }\nfn side(): Int { 3 }\nfn room(): Int { area(side()) }\n", "base").await;
     cb.fork("main", "work").await.unwrap();
@@ -243,9 +243,11 @@ async fn a_caller_that_no_longer_checks_keeps_the_version_it_had() {
     edit(&mut cb, "work", "fn side(): Int { 4 }", "longer").await;
     edit(&mut cb, "work", "fn area(w: Int, h: Int): Int { w * h }", "two sides").await;
     let r = cb.merge("work", "main", "human:me").await.unwrap();
-    assert!(matches!(&r.todos[..], [t] if t.name == "room" && t.hash == before["room"]), "{:?}", r.todos);
     let after = ns(&mut cb, "main").await.1;
-    assert!(after["room"] == before["room"] && after["side"] != before["side"]);
+    assert!(matches!(&r.todos[..], [t] if t.name == "room" && t.hash == after["room"]), "{:?}", r.todos);
+    let uses = refs(&mut cb, &after["room"]).await;
+    assert!(uses.contains(&before["area"]) && uses.contains(&after["side"]) && uses.len() == 2, "{uses:?}");
+    assert_eq!(after, ns(&mut cb, "work").await.1);
 }
 
 #[tokio::test]

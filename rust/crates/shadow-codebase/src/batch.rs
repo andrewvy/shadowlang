@@ -13,7 +13,8 @@ use crate::edit::{EditRequest, Hole, tarjan};
 use crate::env::{Done, Env, EnvBase, ImplsFor, Pend, Pending, PendingTables, impl_key};
 use crate::names::Refs;
 use crate::{Codebase, NsMap};
-use blame::{Cause, follows_first};
+use blame::Cause;
+pub(crate) use blame::follows_first;
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Map, Value, json};
 use shadow_core::ast::{Expr, ExprKind, TermDef, TermLabels, Type};
@@ -114,7 +115,7 @@ pub(crate) struct Reverted {
     /// Its old version has another type than the new one had.
     moved: bool,
     /// What has to follow first, where that is all that is wrong.
-    waits: Vec<String>,
+    pub waits: Vec<String>,
 }
 
 impl Reverted {

@@ -228,6 +228,148 @@ async fn what_a_merge_left_on_an_older_version_follows_once_it_fits() {
     replays(&mut cb, "main").await;
 }
 
+/// A branch and `main` go on from `start`, each with its edits, and are merged both ways. That gives
+/// the same, which `met` has.
+async fn met(start: &str, side: &[&str], main: &[&str]) -> (Codebase, EditResult) {
+    let mut cb = fresh().await;
+    saved(&mut cb, "main", start).await;
+    cb.fork("main", "side").await.unwrap();
+    for (branch, edits) in [("side", side), ("main", main)] {
+        for src in edits {
+            let req = match src.strip_prefix("delete ") {
+                Some(n) => EditRequest { deletes: vec![n.into()], ..request() },
+                None => source(src),
+            };
+            cb.edit(branch, &req).await.unwrap_or_else(|e| panic!("{src}\n{}", e.to_json()));
+        }
+    }
+    cb.fork("main", "met").await.unwrap();
+    let r = cb.merge("side", "met", "agent:a").await.unwrap();
+    let other = cb.merge("main", "side", "agent:a").await.unwrap();
+    assert_eq!(ns_of(&mut cb, "met").await, ns_of(&mut cb, "side").await, "{:?}\n{:?}", r.todos, other.todos);
+    replays(&mut cb, "met").await;
+    (cb, r)
+}
+
+/// The names of what `n` uses an older version of on `met`.
+async fn on_older(cb: &mut Codebase, n: &str) -> Vec<String> {
+    let ns = ns_of(cb, "met").await;
+    cb.load_ns(&ns).await.unwrap();
+    let mut old: Vec<String> = cb.uses_old(&cb.naming(&ns), n).into_keys().collect();
+    old.sort_unstable();
+    old
+}
+
+const PRICES: &str = "fn price(n: Int): Int { n * 2 }
+fn shown(n: Int): Text { Int.toText(n) }
+fn line(n: Int): Text { shown(price(n)) }";
+const PRICE: &str = "fn price(n: Int): Int { n * 3 }";
+const SHOWN: &str = "fn shown(n: Int, unit: Text): Text { Int.toText(n) ++ unit }
+fn line(n: Int): Text { shown(price(n), \"kB\") }";
+const TOTAL: &str = "fn total(n: Int): Text { \"in all \" ++ shown(price(n)) }";
+
+/// What came with several changes is followed change by change: one that code doesn't fit keeps it from
+/// no other, whoever wrote it, and on whichever side they were made.
+#[tokio::test]
+async fn code_follows_every_change_of_a_merge_that_it_fits() {
+    let sides: [(&[&str], &[&str]); 5] = [
+        (&[TOTAL], &[PRICE, SHOWN]),
+        (&[TOTAL], &[SHOWN, PRICE]),
+        (&[TOTAL, PRICE], &[SHOWN]),
+        (&[PRICE, TOTAL], &[SHOWN]),
+        (&[SHOWN, PRICE], &[TOTAL, "fn note(): Int { 1 }"]),
+    ];
+    for (side, main) in sides {
+        let (mut cb, r) = met(PRICES, side, main).await;
+        gives(&EditResult { ops: vec![], ..r.clone() }, &[], &["total"]);
+        assert!(r.todos[0].error.starts_with("`shown` takes 2 arguments but 1 was given (line"), "{:?}", r.todos);
+        assert!(!r.todos[0].error.contains("stays on"), "{:?}", r.todos);
+        assert_eq!(on_older(&mut cb, "total").await, ["shown"], "{side:?}, {main:?}");
+        // It goes on as any other that was left behind.
+        saved(&mut cb, "met", PRICES.lines().nth(1).unwrap()).await;
+        assert!(on_older(&mut cb, "total").await.is_empty(), "{side:?}, {main:?}");
+    }
+}
+
+/// What one change moved is followed whole or not at all, also where it moved something that others
+/// use. The to-do says what else the code stays on.
+#[tokio::test]
+async fn code_follows_a_change_whole_or_not_at_all() {
+    let below = "fn rounded(n: Int): Int { n + 1 }
+fn price(n: Int): Int { rounded(n) * 2 }
+fn shown(n: Int, unit: Text): Text { Int.toText(rounded(n)) ++ unit }
+fn line(n: Int): Text { shown(price(n), \"kB\") }";
+    let both = format!("{PRICE}\n{SHOWN}");
+    for main in [&[&*both] as &[&str], &[&both, "fn price(n: Int): Int { n * 4 }"], &[below]] {
+        let (mut cb, r) = met(PRICES, &[TOTAL], main).await;
+        assert!(matches!(&r.todos[..], [t] if t.name == "total" && t.error.ends_with("; it also stays on the old `price`")), "{main:?}: {:?}", r.todos);
+        assert_eq!(on_older(&mut cb, "total").await, ["price", "shown"], "{main:?}");
+    }
+}
+
+/// Types and tables too, and impls, and code that is as it was once it follows a part.
+#[tokio::test]
+async fn whatever_it_is_follows_the_changes_that_it_fits() {
+    let types = "type Place = { street: Text }
+type Person = { name: Text }
+type Order = { at: Place, by: Person }
+table orders: Table<Int, Order>
+fn one(): Order { Order { at: Place { street: \"a\" }, by: Person { name: \"b\" } } }
+fn street(o: Order): Text { o.at.street }";
+    let labels = "type Money = { cents: Int }
+trait Label<a> { fn label(x: a): Text }
+fn note(): Text { \"a\" }
+impl Label<Money> { fn label(m: Money): Text { note() ++ Int.toText(m.cents) } }";
+    let shows = "type Money = { cents: Int }
+impl Show<Money> { fn show(m: Money): Text { Int.toText(m.cents) } }
+fn five(): Text { Show.show(Money { cents: 5 }) }
+fn unit(): Text { \"kB\" }
+fn line(): Text { five() ++ unit() }";
+    let ring = "fn less(n: Int): Int { n - 1 }
+fn even(n: Int): Bool { if n < 1 { true } else { odd(less(n)) } }
+fn odd(n: Int): Bool { if n < 1 { false } else { even(less(n)) } }";
+    let person = "type Person<a> = { name: a }";
+    type Left<'a> = &'a [(&'a str, &'a [&'a str])];
+    let cases: [(&str, &[&str], &[&str], Left); 4] = [
+        (types, &["opaque type Place = { street: Text } for one, street", person], &[], &[("Order", &["Person"]), ("one", &["Person"])]),
+        (labels, &["fn Label(): Int { 1 }", "fn note(): Text { \"b\" }"], &[], &[("Label.Money", &["Label"])]),
+        (shows, &["delete Show.Money", "fn unit(): Int { 1 }"], &[], &[("line", &["unit"])]),
+        (ring, &["fn less(n: Int): Text { \"n\" }"], &["fn even(n: Int): Bool { if n < 1 { true } else { odd(n - 1) } }"], &[("odd", &["less"])]),
+    ];
+    for (start, side, main, left) in cases {
+        let main: Vec<&str> = main.iter().copied().chain(["fn other(): Int { 1 }"]).collect();
+        let (mut cb, r) = met(start, side, &main).await;
+        gives(&EditResult { ops: vec![], ..r.clone() }, &[], &left.iter().map(|(n, _)| *n).collect::<Vec<_>>());
+        for (n, old) in left {
+            assert_eq!(on_older(&mut cb, n).await, *old, "{n}: {:?}", r.todos);
+        }
+    }
+}
+
+/// What follows a part of a merge keeps nobody from going on that was left behind before.
+#[tokio::test]
+async fn who_follows_a_part_is_in_nobodys_way() {
+    let show = |v: &str| format!("impl Show<Size> {{ fn show(s: Size): Text {{ Int.toText({v}) }} }}");
+    let start = "type Size = { v: Int }
+table sizes: Table<Int, Size>
+fn load(): Option<Size> / {Db<sizes>} { Table.get(sizes, 1) }
+fn told(): Text / {Db<sizes>} { match load() { Some(s) => Show.show(s), None => \"none\" } }";
+    let mut cb = fresh().await;
+    saved(&mut cb, "main", &format!("{start}\n{}", show("s.v"))).await;
+    // No table can hold these.
+    let r = saved(&mut cb, "main", "type Size = { v: fn(Int) -> Int }").await;
+    gives(&r, &["~ Size"], &["Show.Size", "load", "sizes"]);
+    cb.fork("main", "side").await.unwrap();
+    for src in [&show("s.v(1)"), "type Size = { v: Text }"] {
+        saved(&mut cb, "side", src).await;
+    }
+    saved(&mut cb, "main", "fn other(): Int { 1 }").await;
+    let r = cb.merge("side", "main", "agent:a").await.unwrap();
+    gives(&r, &["~ Show.Size", "~ Size", "> load", "> sizes"], &["Show.Size", "told"]);
+    let (n, side) = (ns_of(&mut cb, "main").await, ns_of(&mut cb, "side").await);
+    assert_eq!(n["load"], side["load"]);
+}
+
 /// It makes no difference what mends it: an edit, another branch, or the change being taken back.
 #[tokio::test]
 async fn what_mends_it_may_come_from_anywhere() {
@@ -437,19 +579,28 @@ async fn code_follows_a_name_that_comes_back() {
 const EVEN: &str = "fn even(n: Int): Bool { if n < 1 { true } else { odd(n - 1) } }";
 const ODD: &str = "fn odd(n: Int): Bool { if n < 1 { false } else { even(n - 1) } }";
 
-/// Of two functions that call each other a branch may write one again later than both. The other
-/// one goes on calling it by its name, on the branch and where that is merged.
+/// Of two functions that call each other a branch may write one again later than both, also so that
+/// it calls the other one no more. That one goes on calling it by its name, on the branch and where
+/// that is merged, whether anything was changed there or not.
 #[tokio::test]
 async fn a_merge_keeps_functions_that_call_each_other_together() {
-    let mut cb = fresh().await;
-    cb.fork("main", "side").await.unwrap();
-    saved(&mut cb, "side", &format!("{EVEN}\n{ODD}")).await;
-    saved(&mut cb, "side", &EVEN.replace("n < 1", "n <= 0")).await;
-    let r = cb.merge("side", "main", "agent:a").await.unwrap();
-    gives(&r, &["+ even", "+ odd"], &[]);
-    let n = ns_of(&mut cb, "main").await;
-    assert_eq!(n, ns_of(&mut cb, "side").await);
-    assert_eq!(cb.view(&n, "odd").await.unwrap().split_whitespace().collect::<Vec<_>>().join(" "), ODD);
+    for even in [EVEN.replace("n < 1", "n <= 0"), "fn even(n: Int): Bool { n % 2 == 0 }".into()] {
+        for meanwhile in [None, Some("fn other(): Int { 1 }")] {
+            let mut cb = fresh().await;
+            cb.fork("main", "side").await.unwrap();
+            saved(&mut cb, "side", &format!("{EVEN}\n{ODD}")).await;
+            saved(&mut cb, "side", &even).await;
+            if let Some(src) = meanwhile {
+                saved(&mut cb, "main", src).await;
+            }
+            let r = cb.merge("side", "main", "agent:a").await.unwrap();
+            gives(&r, &["+ even", "+ odd"], &[]);
+            let (n, side) = (ns_of(&mut cb, "main").await, ns_of(&mut cb, "side").await);
+            assert!(["even", "odd"].iter().all(|f| n[*f] == side[*f]), "{even}, {meanwhile:?}");
+            assert_eq!(cb.view(&n, "odd").await.unwrap().split_whitespace().collect::<Vec<_>>().join(" "), ODD);
+            replays(&mut cb, "main").await;
+        }
+    }
 }
 
 /// One of two that call each other may be gone after a merge. The other one says so, and follows the
