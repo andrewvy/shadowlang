@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shadow_codebase::{BranchPtr, Codebase};
 use shadow_core::error::{DiagParts, Help, ShadowError};
+use shadow_core::fsstore::is_own;
+use shadow_core::key::is_plain;
 use shadow_lang::diagnostics::close_matches;
 use std::sync::Arc;
 
@@ -65,6 +67,18 @@ fn err_help(code: &str, text: impl Into<String>, help: &[&str]) -> Error {
     Box::new(ShadowError::new(code, text, None, Default::default(), parts))
 }
 
+/// Refuse a name that a new branch can't have.
+pub fn check_name(name: &str) -> Result<()> {
+    let ok = |name: &str| branch_name_ok(name) && is_plain(name) && !name.starts_with('-') && !name.split('/').any(is_own);
+    if ok(name) {
+        return Ok(());
+    }
+    let plain: String = name.trim().chars().map(|c| if c.is_ascii_alphanumeric() || "-_./".contains(c) { c } else { '-' }).collect();
+    let such = Some(plain.trim_matches(['-', '/'])).filter(|name| ok(name)).unwrap_or("feat/new-cart");
+    let parts = DiagParts::default().id("S0802").help(vec![Help::msg(format!("it takes letters, digits, `-`, `_`, `.` and `/`: `{such}`"))]);
+    Err(Box::new(ShadowError::new("usage", format!("a branch can't be called `{name}`"), None, Default::default(), parts)))
+}
+
 /// A Hub that doesn't know the call.
 fn too_old(e: Error) -> Error {
     if e.code == "missing" && e.text.starts_with("no such endpoint") {
@@ -86,15 +100,18 @@ pub async fn delete(envs: &mut Environments, which: &Which, who: &str) -> Result
     let open = requests::list(envs.cb.store.as_ref(), Some("open")).await?;
     let main = envs.cb.get_branch("main").await?.and_then(|(ptr, _)| ptr.head);
     let mut on = On { which, trust, open, past: History::default(), line: Line::new("main", main) };
+    let all = envs.cb.branches().await?;
     let names: Vec<String> = match which {
         Which::These(some) => some.clone(),
-        Which::MergedBut(_) => {
-            let all = on.past.branches(&envs.cb).await?;
-            all.iter().map(|(b, _)| b).filter(|b| *b != "main").cloned().collect()
-        }
+        Which::MergedBut(_) => all.iter().filter(|b| *b != "main").cloned().collect(),
     };
     let mut done = Done::default();
     for name in names {
+        // A folder can find `main` under other names too.
+        if !all.contains(&name) {
+            done.kept.push((name.clone(), not_there(&envs.cb, &name).await));
+            continue;
+        }
         match on.delete(envs, &name, who).await {
             Ok(one) => done.deleted.extend(one),
             Err(why) => done.kept.push((name, why)),
@@ -109,9 +126,7 @@ pub async fn restore(envs: &mut Environments, name: &str, to: &str, who: &str) -
         let v = hub.call("/v1/branches/restore", json!({ "branch": name, "to": to, "as": who })).await.map_err(too_old)?;
         return serde_json::from_value(v).map_err(|e| err("store", format!("the Hub's answer is unreadable: {e}")));
     }
-    if !branch_name_ok(to) {
-        return Err(err("usage", format!("`{to}` can't be a branch's name: letters, digits, `-`, `_`, `.` and `/` can be in one")));
-    }
+    check_name(to)?;
     if envs.cb.gone(name).await?.is_none() {
         return Err(match envs.cb.get_branch(name).await? {
             Some(_) => err_help("missing", format!("`{name}` isn't deleted"), &[&format!("`shadow switch {name}` goes to it")]),

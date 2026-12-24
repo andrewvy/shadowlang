@@ -376,6 +376,14 @@ async fn a_namespace_written_again_is_not_a_change_from_itself() {
     assert_eq!(w.changes(), vec![(b.0.clone(), a.0[3..].to_string())]);
 }
 
+/// Whoever asks for keys goes on with what is after the prefix, so the answer has no others.
+#[tokio::test]
+async fn a_listing_has_only_keys_that_were_asked_for() {
+    let hub = fake_hub(FakeHubOptions::default()).await;
+    hub.fail_with(200, r#"["refs/ns/main", "refs", "", "defs/a", "refs/ns/idea"]"#);
+    assert_eq!(http(&hub.url, "writer").list("refs/ns/").await.unwrap(), ["refs/ns/main", "refs/ns/idea"]);
+}
+
 /// Whichever call fails, its error has what the Hub said went wrong, and only the start of a page
 /// that a proxy sent instead.
 #[tokio::test]

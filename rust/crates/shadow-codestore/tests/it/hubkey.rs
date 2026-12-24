@@ -18,7 +18,7 @@ pub fn ada() -> SoftwareSigner {
     SoftwareSigner::hybrid("human:ada", SigningKey::from_bytes(&[7; 32]), [8; 32])
 }
 
-fn sign(s: &SoftwareSigner, v: &Value) -> Value {
+pub fn sign(s: &SoftwareSigner, v: &Value) -> Value {
     sign_payload(s, v, NS_TRUST).unwrap().to_value()
 }
 

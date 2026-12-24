@@ -15,6 +15,8 @@
 //!    carries fresh human approvals that bind exactly that change.
 //!  - Approvals are stored only if they verify as a human's.
 
+use crate::codeview::branch_name_ok;
+use crate::prefixed::check_key;
 use crate::releaseview::RegistryOf;
 use async_trait::async_trait;
 use indexmap::IndexMap;
@@ -125,6 +127,18 @@ const FREE_PREFIXES: [&str; 7] = ["refs/ns/", "refs/docs/", GONE_REF, "testcache
 /// Prefixes under which a body only has to hash to its key, and what to call what is there.
 const ADDRESSED: [(&str, &str); 5] =
     [("defs/", "definitions"), ("bundles/", "bundles"), ("ns/", "namespaces"), ("patches/", "patches"), ("evidence/", "evidence")];
+
+/// Refuse a key that may be another name of something. Who may read or write what goes by how a key
+/// begins, and the store can be a folder: there `refs//env/prod` is a path to `refs/env/prod`, and so
+/// is `Refs/env/prod` where big and small letters are the same.
+fn check_name(key: &str, prefix: bool) -> R<()> {
+    check_key(key, prefix).map_err(|e| guard(e.message()))?;
+    let kind = if key.starts_with("refs/") || key.starts_with("comments/") { 2 } else { 1 };
+    match key.split('/').take(kind).find(|part| part.bytes().any(|b| !(b.is_ascii_lowercase() || b.is_ascii_digit()))) {
+        Some(part) => Err(guard(format!("bad key {key:?}: a store keeps nothing under {part:?}"))),
+        None => Ok(()),
+    }
+}
 
 /// The trust log in the store has every entry that this hub knew of before it read it.
 fn check_seen(entries: &[&Value], known: &[String]) -> R<()> {
@@ -382,7 +396,7 @@ impl GuardedStore {
     /// back from outside; the hub's next write for the name (a new seq 0) replaces it.
     async fn delete_pointer(&self, env: &str) -> R<bool> {
         static NAME: OnceLock<Regex> = OnceLock::new();
-        if !re(&NAME, r"^[A-Za-z0-9_.-]+$").is_match(env) || env.contains("..") {
+        if !re(&NAME, r"^[A-Za-z0-9_.-]+$").is_match(env) {
             return Err(guard(format!("refs/env/{env}: not an environment name")));
         }
         if self.trust().await?.is_some_and(|t| t.rule(env).is_some()) {
@@ -420,6 +434,9 @@ impl GuardedStore {
             return Err(guard(format!("{outside}: {why}. Restore it from a backup, or promote again through the hub")));
         }
         let rec: EnvRecord = serde_json::from_value(v).map_err(|_| guard(format!("the pointer for {env} is not a record")))?;
+        if rec.env != env {
+            return Err(guard(format!("{outside}: it holds a record of {}", rec.env)));
+        }
         // Another record, or the first one after a delete, can have been written since.
         if let Some(h) = self.high(env).filter(|h| h.is_past(&rec))
             && known.as_ref().is_some_and(|known| known.is_past(&rec))
@@ -596,8 +613,9 @@ impl GuardedStore {
 
     /// Err(Guard) if this write is not allowed.
     pub async fn check(&self, key: &str, body: &str, cur: Option<&StoredObject>, create_only: bool, r#as: Option<&str>) -> R<()> {
-        if key.contains("..") || key.starts_with('/') {
-            return Err(guard(format!("bad key {key}")));
+        check_name(key, false)?;
+        if let Some(branch) = ["refs/ns/", "refs/docs/"].iter().find_map(|p| key.strip_prefix(p)).filter(|b| !branch_name_ok(b)) {
+            return Err(guard(format!("a branch can't be called `{branch}`")));
         }
         if FREE_PREFIXES.iter().any(|p| key.starts_with(p)) {
             return Ok(());
@@ -895,9 +913,6 @@ impl GuardedStore {
     }
 
     async fn check_env(&self, env: &str, old: Option<&EnvRecord>, next: &EnvRecord) -> R<()> {
-        if next.env != env {
-            return Err(guard(format!("record for {} written to refs/env/{env}", next.env)));
-        }
         let trust = self.trust().await?;
         let mut cb = self.cb.lock().await;
         verify_record_sig(&cb, trust.as_deref(), next).await.map_err(|why| guard(format!("record signature: {why}")))?;
@@ -1053,6 +1068,7 @@ mod erased {
 #[async_trait]
 impl ObjectStore for GuardedStore {
     async fn get(&self, key: &str) -> R<Option<StoredObject>> {
+        check_name(key, false)?;
         let (env, entry) = (key.strip_prefix("refs/env/"), parse_trust_key(key));
         let known = env.and_then(|env| self.high(env));
         let seen = entry.map(|_| self.seen()).unwrap_or_default();
@@ -1109,6 +1125,7 @@ impl ObjectStore for GuardedStore {
         Ok(out)
     }
     async fn list(&self, prefix: &str) -> R<Vec<String>> {
+        check_name(prefix, true)?;
         self.inner.list(prefix).await
     }
     async fn describe(&self) -> R<StoreInfo> {
@@ -1125,12 +1142,13 @@ impl ObjectStore for GuardedStore {
     /// calls remove (clients never delete through the store API).
     async fn delete(&self, key: &str) -> R<bool> {
         static DEL: OnceLock<Regex> = OnceLock::new();
+        check_name(key, false)?;
         if let Some(env) = key.strip_prefix("refs/env/") {
             return self.delete_pointer(env).await;
         }
         let branch = ["refs/ns/", "refs/docs/", GONE_REF].iter().find_map(|p| key.strip_prefix(p));
         let data = || re(&DEL, r"^data/[^/]+/(blobs/|filemeta/|events/)").is_match(key);
-        if key.contains("..") || !branch.map_or_else(data, |b| b != "main") {
+        if !branch.map_or_else(data, |b| b != "main") {
             return Err(guard(format!("{key}: only event logs and stored files (data/<env>/events, blobs, filemeta) can be deleted")));
         }
         let ok = self.inner.delete(key).await?;

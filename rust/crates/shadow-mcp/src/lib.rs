@@ -18,6 +18,7 @@ use shadow_core::error::{Help, ShadowError};
 use shadow_core::short_hash;
 use shadow_core::text::plain;
 use shadow_deploy::Keyring;
+use shadow_deploy::branches::check_name;
 use shadow_deploy::comments::{self, About, Comment};
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_deploy::look::Look;
@@ -785,6 +786,7 @@ async fn shadow_test(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
 
 async fn shadow_fork(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
     let (from, to) = (need(a, "from"), need(a, "to"));
+    check_name(&to)?;
     let p = ws.envs.cb.fork(&from, &to).await?;
     Ok(format!("forked {from} -> {to} at {}", p.ns))
 }

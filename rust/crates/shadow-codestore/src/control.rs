@@ -60,6 +60,34 @@ pub struct ControlOptions {
 /// None: known not to exist.
 type Cached = Option<(Value, String)>;
 
+/// What was read, and how often something may have changed since the start.
+#[derive(Default)]
+struct Cache {
+    values: IndexMap<String, Cached>,
+    changes: u64,
+}
+
+impl Cache {
+    /// Remembers what the store holds, as somebody learned it who went there when there were
+    /// `changes`. By now it may hold something else, if there are more. Then it is asked again.
+    fn remember(&mut self, key: &str, c: Cached, changes: u64) {
+        if self.changes != changes {
+            self.values.shift_remove(key);
+            return;
+        }
+        // A Map keeps the first insertion's place; set() on an existing key doesn't move it.
+        self.values.insert(key.to_string(), c);
+        if self.values.len() > CACHE_MAX {
+            self.values.shift_remove_index(0);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.values.clear();
+        self.changes += 1;
+    }
+}
+
 const EPOCH: &str = "epoch";
 const MASTER_CHECK: &str = "master-check";
 const CACHE_MAX: usize = 20_000;
@@ -71,7 +99,7 @@ pub struct Control {
     master_key: Mutex<Option<MasterKeyFn>>,
     poll_ms: u64,
     log: Option<Log>,
-    cache: Mutex<IndexMap<String, Cached>>,
+    cache: Mutex<Cache>,
     epoch: Mutex<Option<String>>,
     timer: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -92,7 +120,7 @@ impl Control {
             master_key: Mutex::new(opts.master_key),
             poll_ms: opts.poll_ms.unwrap_or(1000).max(1),
             log: opts.log,
-            cache: Mutex::new(IndexMap::new()),
+            cache: Mutex::default(),
             epoch: Mutex::new(None),
             timer: Mutex::new(None),
         })
@@ -173,26 +201,32 @@ impl Control {
             let body = json!({ "n": n, "at": now_ms() }).to_string();
             let tag = self.store.put_if_match(EPOCH, &body, cur.as_ref().map(|c| c.etag.as_str())).await.map_err(store_err)?;
             if let Some(tag) = tag {
-                // Our own change is already in our cache; only other machines need to look again.
-                *self.epoch.lock().unwrap() = Some(tag);
+                // Our own change is already in our cache; only other machines need to look again. If
+                // it follows a change of theirs that we didn't know of, so do we.
+                let known = self.epoch.lock().unwrap().replace(tag);
+                if known != cur.map(|c| c.etag) {
+                    self.cache.lock().unwrap().clear();
+                }
                 return Ok(());
             }
         }
         Err(err("unavailable", "the Hub's control state is too busy; try again"))
     }
 
-    fn remember(&self, key: &str, c: Cached) {
-        let mut m = self.cache.lock().unwrap();
-        // A Map keeps the first insertion's place; set() on an existing key doesn't move it.
-        m.insert(key.to_string(), c);
-        if m.len() > CACHE_MAX {
-            m.shift_remove_index(0);
-        }
+    fn changes(&self) -> u64 {
+        self.cache.lock().unwrap().changes
+    }
+
+    /// Remembers what we just wrote. What others are reading may be from before.
+    fn wrote(&self, key: &str, c: Cached, changes: u64) {
+        let mut cache = self.cache.lock().unwrap();
+        cache.remember(key, c, changes);
+        cache.changes += 1;
     }
 
     /// Read through the cache.
     pub async fn read<T: DeserializeOwned>(&self, key: &str) -> R<Option<T>> {
-        let hit = self.cache.lock().unwrap().get(key).cloned();
+        let hit = self.cache.lock().unwrap().values.get(key).cloned();
         let v = match hit {
             Some(c) => c.map(|(v, _)| v),
             None => self.fresh_value(key).await?.map(|(v, _)| v),
@@ -204,12 +238,13 @@ impl Control {
     }
 
     async fn fresh_value(&self, key: &str) -> R<Cached> {
+        let changes = self.changes();
         let o = self.get(key).await?;
         let c: Cached = match o {
             Some(o) => Some((serde_json::from_str(&o.body).map_err(json_err)?, o.etag)),
             None => None,
         };
-        self.remember(key, c.clone());
+        self.cache.lock().unwrap().remember(key, c.clone(), changes);
         Ok(c)
     }
 
@@ -223,9 +258,9 @@ impl Control {
 
     /// Create an object that must not exist yet.
     pub async fn create<T: Serialize>(&self, key: &str, value: &T, bump: bool) -> R<bool> {
-        let v = serde_json::to_value(value).map_err(json_err)?;
+        let (v, changes) = (serde_json::to_value(value).map_err(json_err)?, self.changes());
         let Some(tag) = self.store.put_if_match(key, &v.to_string(), None).await.map_err(store_err)? else { return Ok(false) };
-        self.remember(key, Some((v, tag)));
+        self.wrote(key, Some((v, tag)), changes);
         if bump {
             self.bump().await?;
         }
@@ -245,10 +280,10 @@ impl Control {
             let cur = self.fresh::<T>(key).await?;
             let next = f(cur.as_ref().map(|c| c.0.clone()))?;
             let Some(next) = next else { return Ok(cur.map(|c| c.0)) };
-            let v = serde_json::to_value(&next).map_err(json_err)?;
+            let (v, changes) = (serde_json::to_value(&next).map_err(json_err)?, self.changes());
             let tag = self.store.put_if_match(key, &v.to_string(), cur.as_ref().map(|c| c.1.as_str())).await.map_err(store_err)?;
             if let Some(tag) = tag {
-                self.remember(key, Some((v, tag)));
+                self.wrote(key, Some((v, tag)), changes);
                 if bump {
                     self.bump().await?;
                 }
@@ -261,8 +296,9 @@ impl Control {
     }
 
     pub async fn remove(&self, key: &str, bump: bool) -> R<()> {
+        let changes = self.changes();
         self.store.delete(key).await.map_err(store_err)?;
-        self.remember(key, None);
+        self.wrote(key, None, changes);
         if bump {
             self.bump().await?;
         }

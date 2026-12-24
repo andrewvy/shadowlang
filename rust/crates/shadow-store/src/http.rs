@@ -478,7 +478,10 @@ impl ObjectStore for HttpStore {
     async fn list(&self, prefix: &str) -> Result<Vec<String>> {
         let r = self.req(reqwest::Method::GET, &format!("/v1/list?prefix={}", encode_component(prefix)), None, &[]).await?;
         let r = r.done(&format!("LIST {prefix}"))?;
-        serde_json::from_str(&r.text()?).map_err(|e| StoreError::Store(format!("LIST {prefix}: {e}")))
+        let mut keys: Vec<String> = serde_json::from_str(&r.text()?).map_err(|e| StoreError::Store(format!("LIST {prefix}: {e}")))?;
+        // Whoever asks goes on with what comes after the prefix.
+        keys.retain(|k| k.starts_with(prefix));
+        Ok(keys)
     }
 
     /// Packs and dictionaries, from the pack endpoints of a Hub that offers them.

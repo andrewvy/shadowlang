@@ -38,6 +38,8 @@ use serde_json::{Map, Value, json};
 use shadow_codebase::docs::README;
 use shadow_codebase::{DocMap, NsMap, libs_of};
 use shadow_core::error::ShadowError;
+use shadow_core::fsstore::is_own;
+use shadow_core::key::is_plain;
 use shadow_core::short_hash;
 use shadow_deploy::compare::json_size;
 use shadow_deploy::env::Environments;
@@ -419,11 +421,8 @@ fn env_name_ok(e: &str) -> bool {
     !e.is_empty() && e.len() <= 64 && e.bytes().all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
 }
 
-fn branch_name_ok(b: &str) -> bool {
-    !b.is_empty()
-        && b.len() <= 200
-        && b.bytes().all(|c| c.is_ascii_alphanumeric() || b"_.-/@".contains(&c))
-        && b.split('/').all(|s| !s.is_empty() && s != "." && s != "..")
+pub(crate) fn branch_name_ok(b: &str) -> bool {
+    b.len() <= 200 && b.bytes().all(|c| c.is_ascii_alphanumeric() || b"_.-/@".contains(&c)) && is_plain(b) && !b.split('/').any(is_own)
 }
 
 fn may_see_env(tok: &TokenRecord, env: &str) -> bool {

@@ -1110,9 +1110,11 @@ impl Trust {
         self.envs.get(env)
     }
 
-    /// The rule a branch follows, if it has one.
+    /// The rule a branch follows, if it has one. `Main` follows that of `main`: a store in a folder
+    /// can have one file for both.
     pub fn branch_rule(&self, branch: &str) -> Option<&BranchRule> {
-        self.branches.get(branch)
+        let alike = || self.branches.iter().find(|(b, _)| b.eq_ignore_ascii_case(branch));
+        self.branches.get(branch).or_else(|| Some(alike()?.1))
     }
 
     /// Is this key allowed to sign a new record for `env`? Err holds why not.

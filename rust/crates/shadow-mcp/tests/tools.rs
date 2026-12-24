@@ -130,6 +130,9 @@ async fn a_conflict_that_a_branch_holds_is_not_promoted() {
 async fn the_branch_of_the_folder_is_the_default() {
     let mut w = deployed("agent:mcp", "").await;
     let ws = &mut w.ws;
+    let args = json!({ "from": "main", "to": "../formal" });
+    let e = call_tool(ws, "shadow_fork", args.as_object().unwrap()).await.unwrap().unwrap_err();
+    assert!(e.to_string().contains("a branch can't be called `../formal`"), "{e}");
     call(ws, "shadow_fork", json!({ "from": "main", "to": "formal" })).await;
     std::fs::write(ws.root.join("config.json"), r#"{ "branch": "formal" }"#).unwrap();
     let formal = json!({ "source": "fn greet(name: Text): Text { \"Good day, \" ++ name }", "intent": "formal" });

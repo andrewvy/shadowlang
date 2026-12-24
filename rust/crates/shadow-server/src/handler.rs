@@ -22,6 +22,9 @@ use shadow_core::log::{Level, Line};
 /// What encodeURIComponent leaves alone, less `*` (Windows file names cannot hold it).
 const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'!').remove(b'~').remove(b'\'').remove(b'(').remove(b')');
 
+/// What stands for a key of `Db` that is empty.
+const NO_NAME: &str = "%";
+
 pub fn encode_component(s: &str) -> String {
     utf8_percent_encode(s, COMPONENT).to_string()
 }
@@ -326,8 +329,15 @@ impl LiveHandler {
         self
     }
 
+    /// Where the store has what is under a key of `Db`. As a file, `.` and `..` would be folders
+    /// and nothing at all no file, so those three have names that no other key becomes.
     fn key(&self, k: &str) -> String {
-        format!("data/{}/kv/{}", self.env, encode_component(k).replace('*', "%2A"))
+        let name = match k {
+            "" => NO_NAME.into(),
+            "." | ".." => k.replace('.', "%2E"),
+            k => encode_component(k).replace('*', "%2A"),
+        };
+        format!("data/{}/kv/{name}", self.env)
     }
 
     fn put(&self, key: String, body: String) -> Result<(), Error> {
@@ -527,7 +537,10 @@ impl EffectHandler for LiveHandler {
                 let mut out: Vec<String> = co_await(async move {
                     let mut out = Vec::new();
                     for k in store.list(&prefix).await? {
-                        let name = percent_decode_str(&k[prefix.len()..]).decode_utf8_lossy().to_string();
+                        let name = match &k[prefix.len()..] {
+                            NO_NAME => String::new(),
+                            name => percent_decode_str(name).decode_utf8_lossy().to_string(),
+                        };
                         if !name.starts_with(&want) {
                             continue;
                         }

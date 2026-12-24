@@ -177,9 +177,9 @@ async fn a_branch_that_a_request_or_a_rule_is_about_stays() {
     assert_eq!(these(&mut live, &["stable"]).await, ["stable:"]);
     // Nobody gets around a rule by bringing an older branch back in its place.
     rule(&mut live, json!({ "when": "always", "min": 1 })).await;
-    for (name, to) in [("stable", "stable"), ("ten", "stable")] {
+    for (name, to) in [("stable", "stable"), ("ten", "stable"), ("ten", "Stable")] {
         let e = restore(&mut live.envs, name, to, ADA).await.unwrap_err();
-        assert_eq!((e.code.as_str(), e.text.as_str()), ("guard", "the project's trust log has a rule for stable, which this would go around"));
+        assert_eq!((e.code.as_str(), e.text), ("guard", format!("the project's trust log has a rule for {to}, which this would go around")));
     }
     restore(&mut live.envs, "stable", "older", ADA).await.unwrap();
 }
@@ -195,7 +195,7 @@ async fn only_what_was_deleted_comes_back() {
     assert_eq!(fails(&mut live, "idea", "idea").await, "`idea` isn't deleted; `shadow switch idea` goes to it");
     assert_eq!(fails(&mut live, "nope", "nope").await, "no branch `nope` was deleted; `shadow branch restore` lists those that were");
     these(&mut live, &["idea"]).await;
-    assert!(fails(&mut live, "idea", "../idea").await.starts_with("`../idea` can't be a branch's name"));
+    assert!(fails(&mut live, "idea", "../idea").await.starts_with("a branch can't be called `../idea`; it takes letters"));
     live.envs.cb.fork("main", "idea").await.unwrap();
     let again = "there is a branch `idea` again; `shadow branch restore idea idea-2` brings the older one back beside it";
     assert_eq!(fails(&mut live, "idea", "idea").await, again);
