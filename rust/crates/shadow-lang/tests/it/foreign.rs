@@ -251,6 +251,8 @@ const TYPES: &[Habit] = &[
     ("(Int)", "no parentheses", "Int"),
     ("()", "is `Unit`", "Unit"),
     ("{ a: Int }", "has a name", ""),
+    ("List<{ a: Int }>", "has a name", ""),
+    ("Result<Int, { a?: Int, b: Text }>", "has a name", ""),
     ("\"red\"", "a value is not a type", ""),
     ("...Int", "a fixed number of arguments", ""),
 ];
