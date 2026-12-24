@@ -11,7 +11,7 @@
 use crate::changes::written_bytes;
 use crate::env::impl_key;
 use crate::names::{Called, Naming, Written};
-use crate::{CbResult, Codebase, EditRequest, NsMap, err, is_store_err, key_of, libs_of};
+use crate::{CbResult, Codebase, EditRequest, Kind, NsMap, err, is_store_err, key_of, libs_of};
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Value, json};
 use shadow_core::ast::Def;
@@ -151,7 +151,7 @@ impl Codebase {
     async fn find_unread(&mut self, ns: &NsMap, among: &IndexSet<String>) -> CbResult<Vec<Misread>> {
         self.load_ns(ns).await?;
         self.preload(among).await?;
-        let (ns, texts, shown) = self.named(ns, among);
+        let (named, texts, shown) = self.named(ns, among);
         let mut wrong: IndexMap<usize, Mismatch> = IndexMap::new();
         let mut units: IndexMap<&str, Unit> = IndexMap::new();
         for (i, (_, h)) in texts.iter().enumerate() {
@@ -174,7 +174,7 @@ impl Codebase {
             room = room.saturating_sub(unit.cost);
             due.back_mut().expect("there is one by now").push(unit);
         }
-        let cost = |group: &[&Unit]| NAME * ns.len() + group.iter().map(|u| u.cost).sum::<usize>();
+        let cost = |group: &[&Unit]| NAME * named.len() + group.iter().map(|u| u.cost).sum::<usize>();
         let mut left = TIMES * due.iter().map(|group| cost(group)).sum::<usize>();
         while let Some(group) = due.pop_front() {
             let places: Vec<usize> = group.iter().flat_map(|u| &u.places).copied().collect();
@@ -185,7 +185,7 @@ impl Codebase {
             left -= cost(&group);
             give_way().await;
             let own: Texts = places.iter().map(|i| texts[*i].clone()).collect();
-            let (found, unknown) = match self.save_again(&self.as_saved(&ns, &own), &own).await {
+            let (found, unknown) = match self.save_again(&self.as_saved(&named, ns, &own), &own).await {
                 Ok(Again::Same(_)) => continue,
                 Ok(Again::Moved { first, rest }) => (first.into_iter().map(|i| (i, Mismatch::Moved)).collect(), rest),
                 Ok(Again::Refused(found)) => (found, (0..own.len()).collect()),
@@ -309,6 +309,11 @@ impl Codebase {
                     }
                 }
             });
+            // By two names it would be two tables, once one of them is saved again.
+            if self.kind_of(h) == Some(Kind::Table) {
+                let others = names(h).iter().filter(|n| **n != name && !self.is_pinned(ns, n));
+                others.for_each(|n| _ = out.shift_remove(*n));
+            }
             called.insert(h.to_string(), name.clone());
             name
         };
@@ -333,10 +338,11 @@ impl Codebase {
         (out, texts, shown)
     }
 
-    /// `ns` as it was for these definitions when they were saved: with the version of a table or of
-    /// an impl that they use. Functions and tests that they don't use are left out, as an edit goes
-    /// through all that is there.
-    fn as_saved(&self, ns: &NsMap, own: &Texts) -> NsMap {
+    /// The names that code was given ([`Codebase::named`]) as they were for these definitions when
+    /// they were saved: with the version of a table or of an impl that they use. Functions and tests
+    /// that they don't use are left out, as an edit goes through all that is there. So is an impl
+    /// that has no name in `was`: only code that was left behind goes by that.
+    fn as_saved(&self, ns: &NsMap, was: &NsMap, own: &Texts) -> NsMap {
         let uses: HashSet<String> = own.iter().flat_map(|(_, h)| self.refers_to(h).into_iter().chain([h.clone()])).collect();
         // One table counts of those made with a name, and one impl of a trait for a type (`trait|type`).
         let mut versions: IndexMap<String, Vec<(&str, &str)>> = IndexMap::new();
@@ -344,7 +350,7 @@ impl Codebase {
         for (n, h) in ns {
             let of = match self.try_def(h).as_deref() {
                 Some(Def::Table(t)) if !self.is_pinned(ns, n) => Some(t.name.clone()),
-                Some(Def::Fn(t)) if t.impl_.is_some() => impl_key(t),
+                Some(Def::Fn(t)) if t.impl_.is_some() && (was.contains_key(n) || uses.contains(h)) => impl_key(t),
                 Some(Def::Fn(_) | Def::Test(_)) if !uses.contains(h) => {
                     out.insert(n);
                     None

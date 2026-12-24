@@ -1,7 +1,7 @@
 //! Whether all of a namespace's code is what its own text gives, as a library's has to be, and
 //! what people are asked to approve.
 
-use shadow_codebase::{Codebase, EditRequest, Mismatch, NsMap};
+use shadow_codebase::{Codebase, EditRequest, Mismatch, Misread, NsMap};
 use shadow_lang::lint::{AllowEntry, LintConfig};
 use shadow_store::MemoryStore;
 use std::collections::HashSet;
@@ -202,6 +202,49 @@ fn names(): List<Text> / {Db<items>} { List.map(Table.rows(items), fn(r) => r.na
     let mut cb = saved(&[source("fn f(n: Int): Int { n }\nfn g(n: Int): Int { f(n) + 1 }")]).await;
     let ns = called(&main_of(&mut cb).await, &[("f", "let"), ("g", "not a name")]);
     assert_eq!(unread_in(&mut cb, &ns).await, []);
+}
+
+/// What `main` has since `before` that can't be saved again, as a review asks it: what was there
+/// already is not looked at, also where it has no name any more.
+async fn unread_since(cb: &mut Codebase, before: &NsMap) -> Vec<Misread> {
+    let ns = main_of(cb).await;
+    let known: HashSet<&String> = before.values().collect();
+    let mut brings = cb.reached(ns.values().filter(|h| !known.contains(h))).await.unwrap();
+    brings.retain(|h| !known.contains(h));
+    cb.unread(&ns, &brings).await.unwrap()
+}
+
+#[tokio::test]
+async fn code_that_a_change_brings_can_be_saved_again() {
+    let shop = "type Money = { cents: Int }\nimpl Show<Money> { fn show(m: Money): Text { \"$\" ++ Int.toText(m.cents) } }
+fn make(): Money { Money { cents: 1 } }\nfn free(): Money { Money { cents: 0 } }\nfn greet(): Text { \"hi \" }
+fn price(): Text { Show.show(make()) }\nfn gift(): Text { greet() ++ Show.show(free()) }";
+    let cases = [
+        // `gift` stays on the older type with its impl, and follows `greet`.
+        [shop, "type Money = { cents: Int, tax: Int }\nfn make(): Money { Money { cents: 1, tax: 0 } }", "fn greet(): Text { \"hey \" }"],
+        // A table can have a capital.
+        ["fn one(): Int { 1 }", "table Users: Table<Int, Text>", "fn users(): List<Text> / {Db<Users>} { Table.rows(Users) }"],
+    ];
+    for [base, change, more] in cases {
+        let mut cb = saved(&[source(base)]).await;
+        let before = main_of(&mut cb).await;
+        cb.edit("main", &source(change)).await.unwrap();
+        cb.edit("main", &source(more)).await.unwrap();
+        assert_eq!(unread_since(&mut cb, &before).await, [], "{change}");
+    }
+
+    // Two versions of an impl for the older trait: `main`'s, and the one that `loud` was written with.
+    let says = "trait Says<a> { fn says(x: a): Text }\ntype Dog = { name: Text }\nimpl Says<Dog> { fn says(d: Dog): Text { bark() ++ d.name } }
+fn bark(): Text { \"wuff \" }\nfn loud(d: Dog): Text { d.name }\nfn walk(d: Dog): Text { loud(d) }";
+    let mut cb = saved(&[source(says)]).await;
+    cb.fork("main", "side").await.unwrap();
+    cb.edit("side", &source("fn loud(d: Dog): Text { Says.says(d) ++ bark() }")).await.unwrap();
+    cb.edit("side", &source("fn bark(): Text { \"woof \" }")).await.unwrap();
+    cb.edit("main", &source("trait Says<a> { fn says(x: a): Int }")).await.unwrap();
+    let before = main_of(&mut cb).await;
+    let todos = cb.merge("side", "main", "agent:a").await.unwrap().todos;
+    assert_eq!(todos.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["loud"]);
+    assert_eq!(unread_since(&mut cb, &before).await, []);
 }
 
 /// Stored code whose signature says less than its body does.
