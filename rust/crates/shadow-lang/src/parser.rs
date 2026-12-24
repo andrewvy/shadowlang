@@ -1345,7 +1345,9 @@ impl Parser {
 
     /// A type's argument: a type, or a set of effects (`Setup<{Db, e}>`).
     fn type_arg(&mut self) -> PResult<SType> {
-        if !self.is_sym("{") {
+        // `{ name: Text }` is a record without a name, which `ty` has words for.
+        let record = self.peek(1).t == T::Ident && (self.is_sym_at(":", 2) || self.is_sym_at("?", 2));
+        if !self.is_sym("{") || record {
             return self.ty();
         }
         let pos = self.p().pos;
