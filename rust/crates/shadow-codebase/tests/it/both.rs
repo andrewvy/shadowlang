@@ -3,7 +3,7 @@
 use crate::orders::Rng;
 use shadow_codebase::{Codebase, EditRequest, EditResult, NsMap, PatchOp};
 use shadow_store::MemoryStore;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 async fn fresh() -> Codebase {
@@ -330,6 +330,34 @@ async fn code_that_calls_each_other_is_put_together_at_once() {
     let ns = names(&mut cb, "main").await;
     let key = |n: &str| ns[n].split('.').next().unwrap().to_string();
     assert_eq!(key("even"), key("odd"));
+}
+
+#[tokio::test]
+async fn a_conflict_stays_when_what_it_calls_is_put_together() {
+    // Both change `even` in one spot, and `step`, which it calls, in two. `odd` only comes along.
+    let app = |a: i32, b: i32, end: i32| {
+        let step = format!("fn step(n: Int): Int {{\n  let a = n - {a};\n  let b = {b};\n  a - b\n}}\n");
+        let even = format!("fn even(n: Int): Bool {{\n  if n <= {end} {{ true }} else {{ odd(step(n)) }}\n}}\n");
+        step + &even + "fn odd(n: Int): Bool {\n  if n <= 0 { false } else { even(step(n)) }\n}\n"
+    };
+    let mut cb = two(&app(1, 0, 0), &app(2, 0, 5), &app(1, 3, 7)).await;
+    let r = merged(&mut cb).await;
+    assert_eq!(both(&r), ["step"]);
+    for branch in ["main", "feature"] {
+        let left = cb.held(branch).await.unwrap();
+        assert_eq!(left.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), ["even"], "on {branch}");
+        assert_eq!(left[0].candidates.len(), 2);
+    }
+    // Neither does it go away when somebody changes the other one, only when they say what it is.
+    let odd = "fn odd(n: Int): Bool {\n  if n <= 1 { false } else { even(step(n)) }\n}";
+    let r = edit(&mut cb, "main", odd).await;
+    assert!(r.ops.iter().any(|o| matches!(o, PatchOp::Propagate { name, .. } if name == "even")), "{:?}", r.ops);
+    assert_eq!(held(&mut cb, "main").await, ["even"]);
+    edit(&mut cb, "main", "fn even(n: Int): Bool {\n  if n <= 57 { true } else { odd(step(n)) }\n}").await;
+    assert!(held(&mut cb, "main").await.is_empty());
+    merged(&mut cb).await;
+    assert_eq!((view(&mut cb, "feature", "odd").await, held(&mut cb, "feature").await), (odd.to_string(), vec![]));
+    assert!(view(&mut cb, "feature", "even").await.contains("57"));
 }
 
 #[tokio::test]
@@ -732,6 +760,86 @@ async fn people_who_keep_to_their_own_lines_are_never_asked() {
 /// A line of the random test, which calls code by its number, with the names it has here.
 fn with_names(has: &Has, line: &str) -> String {
     (0..4).fold(line.to_string(), |line, i| line.replace(&format!("{{{i}}}"), &has[&(i, "name")].1))
+}
+
+/// What a branch of the random test has of one line: each time that somebody wrote it, with what
+/// that says, and the times before that they knew of.
+type Line = BTreeMap<usize, (String, BTreeSet<usize>)>;
+
+/// Who wrote it last, each without knowing of the others.
+fn last(line: &Line) -> Vec<&usize> {
+    line.keys().filter(|w| !line.values().any(|(_, knew)| knew.contains(w))).collect()
+}
+
+/// Three people who write whatever they like in code that calls each other in circles. What
+/// somebody wrote is there after every merge, or it is a conflict until somebody says what it is.
+#[tokio::test]
+async fn whatever_somebody_wrote_is_there_or_a_conflict() {
+    const WHO: [&str; 3] = ["main", "one", "two"];
+    const LINES: [&str; 3] = ["a", "b", "c"];
+    let app = |i: usize, lines: &[String]| {
+        let lets: String = LINES.iter().zip(lines).map(|(l, says)| format!("  let {l} = {says};\n")).collect();
+        format!("fn f{i}(x: Int): Int {{\n{lets}  List.sum([a, b, c])\n}}")
+    };
+    let (mut conflicts, mut settled) = (0, 0);
+    for seed in 1..=12 {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ (seed * 104_729));
+        let mut cb = fresh().await;
+        let start = vec!["x".to_string(); 3];
+        edit(&mut cb, "main", &(0..4).map(|i| app(i, &start) + "\n").collect::<String>()).await;
+        let line: Line = BTreeMap::from([(0, ("x".to_string(), BTreeSet::new()))]);
+        let mut of: BTreeMap<&str, Vec<[Line; 3]>> = WHO.iter().map(|w| (*w, vec![[line.clone(), line.clone(), line.clone()]; 4])).collect();
+        for b in &WHO[1..] {
+            cb.fork("main", b).await.unwrap();
+        }
+        let mut did = vec![];
+        for step in 1..=30 {
+            let who = WHO[rng.below(3)];
+            if rng.below(3) == 0 {
+                let from = WHO[rng.below(3)];
+                if from == who {
+                    continue;
+                }
+                did.push(format!("{who} merges {from}"));
+                let theirs = of[from].clone();
+                for (mine, theirs) in of.get_mut(who).unwrap().iter_mut().flatten().zip(theirs.into_iter().flatten()) {
+                    mine.extend(theirs);
+                }
+                let r = cb.merge(from, who, "human:morgan").await.unwrap_or_else(|e| panic!("{did:#?}\n{e}"));
+                assert!(r.todos.is_empty(), "{did:#?}\n{:?}", r.todos);
+            } else {
+                // One line, and whichever others of that code there are two versions of.
+                let (i, l) = (rng.below(4), rng.below(3));
+                let f = &mut of.get_mut(who).unwrap()[i];
+                let mut code = vec![];
+                for (at, line) in f.iter_mut().enumerate() {
+                    if at == l || last(line).len() > 1 {
+                        let call = if rng.below(2) == 0 { format!(" + f{}(x - 1)", rng.below(4)) } else { String::new() };
+                        let knew = line.keys().copied().collect();
+                        line.insert(3 * step + at, (format!("x + {}{call}", 3 * step + at), knew));
+                    }
+                    code.push(line[last(line)[0]].0.clone());
+                }
+                did.push(format!("{who}: f{i} is {code:?}"));
+                settled += usize::from(held(&mut cb, who).await.contains(&format!("f{i}")));
+                edit(&mut cb, who, &app(i, &code)).await;
+            }
+            let open = held(&mut cb, who).await;
+            for (i, f) in of[who].iter().enumerate() {
+                let two = f.iter().any(|line| last(line).len() > 1);
+                assert_eq!(open.contains(&format!("f{i}")), two, "{did:#?}\nf{i} on {who}: {f:#?}");
+                conflicts += usize::from(two);
+                if !two {
+                    let code: Vec<String> = f.iter().map(|line| line[last(line)[0]].0.clone()).collect();
+                    assert_eq!(view(&mut cb, who, &format!("f{i}")).await, app(i, &code), "{did:#?}\non {who}");
+                }
+            }
+            let (ptr, _) = cb.get_branch(who).await.unwrap().unwrap();
+            let heads = cb.branch_heads(&ptr).await.unwrap();
+            assert_eq!(cb.materialize(&heads).await.unwrap(), names(&mut cb, who).await, "{did:#?}");
+        }
+    }
+    assert!(conflicts > 20 && settled > 5, "{conflicts} {settled}");
 }
 
 #[tokio::test]
