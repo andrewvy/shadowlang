@@ -7,7 +7,7 @@ A prototype agent-native language where the codebase is a live, content-addresse
 
 **Shadowlang is not a general-purpose programming language.** It is a language and runtime for building web applications: routes, pages, live views, typed tables and background jobs are built in, and the runtime serves them.
 
-Code lives in a store of definitions kept by hash, not in files. Every function's type says what it does to the outside world, and environments grant those effects. Shipping a version means moving a signed pointer, and every deploy shows exactly what the new code can do that the old code couldn't. An environment can ask for approvals, and then such a change waits for a person, who gives theirs with a passkey or security key. Agents and people work on the same codebase under those rules.
+Code is kept as definitions, each under a hash of its content, not as files. Every function's type says what it does to the outside world, and environments grant those effects. Shipping a version means moving a signed pointer, and every deploy shows exactly what the new code can do that the old code couldn't. An environment can ask for approvals, and then such a change waits for a person, who gives theirs with a passkey or security key. Agents and people work on the same codebase under those rules.
 
 One system owns the code, the permissions, the data and the deploy, so those pieces can check each other.
 
@@ -128,15 +128,23 @@ shadow init        # makes a project, with a page to start from
 shadow dev         # serves it, and shows each change as you save the file
 ```
 
+When you have something to keep, put it on [Shadow Hub](https://shadowlang-hub.fly.dev). It holds your code and its history, is where people and agents review and approve changes, and tells your servers which version to run. An account needs an invite for now, and everything on your own computer works without one.
+
+```sh
+shadow save
+shadow hub login
+shadow hub project create
+```
+
 On Windows, in PowerShell: `irm https://raw.githubusercontent.com/andrewvy/shadowlang/main/scripts/install.ps1 | iex`. Anywhere else, build it with Rust ([rustup.rs](https://rustup.rs)): `cargo install --locked --git https://github.com/andrewvy/shadowlang shadow-cli`.
 
-Then follow the **[getting-started guide](docs/getting-started.md)**. Its first part takes about an hour, from hello world to a version that you ship and roll back. After that come lessons for JSON APIs, tables, pages, background work, teams with agents and approvals, each to take when you need it. In a clone of this repository, `bash examples/demo.sh` runs the whole loop in one go.
+Then follow the **[getting-started guide](docs/getting-started.md)**. Its first part takes about an hour, from hello world to a version that you ship and roll back. After that come lessons for JSON APIs, tables, pages, background work, teams with agents and approvals, each to take when you need it, and at the end one on [running a Hub yourself](docs/getting-started.md#19-using-your-own-local-hub). In a clone of this repository, `bash examples/demo.sh` runs the whole loop in one go.
 
 ## More docs
 
 - [docs/getting-started.md](docs/getting-started.md): the guide, from the first steps to generics and libraries, with a cheat sheet at the end. `shadow guide` has it in the terminal
 - [docs/compatibility.md](docs/compatibility.md): what will stay the same from 1.0 on
-- [docs/storage.md](docs/storage.md): how a store keeps code, on disk or in a bucket
+- [docs/storage.md](docs/storage.md): how code is kept on disk or in a bucket, for people who run their own Hub or work on Shadowlang
 - [rust/README.md](rust/README.md): the Rust workspace, its crates and how to run the tests
 - [editors/vscode/README.md](editors/vscode/README.md): the VS Code extension
 

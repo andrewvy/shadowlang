@@ -7,6 +7,7 @@ use std::process::Command;
 /// Runs `shadow` where nothing on a network can be reached.
 fn offline(cwd: &Path, registry: Option<&Path>, args: &[&str]) -> String {
     let mut c = Command::new(env!("CARGO_BIN_EXE_shadow"));
+    c.env_remove("SHADOW_HUB_URL").env("SHADOW_HUB_SESSION", cwd.join("nobody.json"));
     c.current_dir(cwd).env("SHADOW_HOME", cwd.join(".shadow")).env("NO_COLOR", "1").env_remove("SHADOW_STORE").env_remove("SHADOW_REGISTRY");
     for proxy in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
         c.env(proxy, "http://127.0.0.1:1");
@@ -38,6 +39,9 @@ fn the_projects_own_libraries_need_no_registry_to_be_set() {
         let out = offline(&app, Some(&registry), &["lib", verb, "shadowlang/db"]);
         assert!(out.contains("no library `shadowlang/db` in the registry at") && !out.contains("fly.dev"), "{out}");
     }
+    // And that is the Hub to sign in to, unless another is named.
+    let out = offline(&app, None, &["hub", "login", "--no-browser"]);
+    assert!(out.contains("can't reach shadowlang-hub.fly.dev: "), "{out}");
     // std comes with `shadow`.
     let out = offline(&app, None, &["lib", "add", "shadowlang/std"]);
     assert!(!out.contains("registry"), "{out}");

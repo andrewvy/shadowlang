@@ -35,7 +35,7 @@ Open http://localhost:8080 in two browsers, pick a name in each, and talk. `shad
 
 ## Ship it
 
-Behind a Shadow Hub the steps are the same, in a folder that uses a project
+On the Hub the steps are the same, in a folder that uses a project
 (`shadow hub project create` makes one from what the folder holds), with an environment such as
 `live` in place of `dev`. The
 server that serves it reads the project with a runtime token and keeps the rows in SQLite next to

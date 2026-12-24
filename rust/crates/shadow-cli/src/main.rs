@@ -99,7 +99,7 @@ Serve
   shadow rollback <env>               go back to the version before
 
 Share
-  shadow hub login <address>          sign in to a Hub, then `shadow hub project create`
+  shadow hub login                    sign in to the Hub, then `shadow hub project create`
   shadow switch <branch>              work on a branch, a new one or one that is there
   shadow request open                 offer its changes for review
   shadow requests                     what is offered, and what else waits for someone
@@ -318,7 +318,7 @@ Store
 
 Hub: projects you share, each with its code, environments and requests on its pages
   shadow hub                                who you are, the project this folder uses, your projects
-  shadow hub login <address> [--no-browser] [--force] | logout | me | sessions [rm <id>]
+  shadow hub login [<address>] [--no-browser] [--force] | logout | me | sessions [rm <id>]
   shadow hub project create [[<org>/]<name>] [--no-link]   make a project (named after this folder) and use it
                                             here, with the code and environments the folder has
   shadow hub project ls | project public|private <org>/<project>   who may look at its pages (private: its org)

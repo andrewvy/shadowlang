@@ -750,10 +750,7 @@ async fn trust_now(ws: &mut Workspace, on: &RefCell<Asked<String>>, seen: &[Stri
 
 /// Nothing holds a change back in a project that is only here.
 pub fn takes_a_hub() -> Box<ShadowError> {
-    let help = [
-        "`shadow hub login <address>`, then `shadow hub project create`, puts it on a Hub",
-        "`shadow hub serve` runs a store of your own that checks approvals; `shadow trust init` there says who can approve",
-    ];
+    let help = ["`shadow hub login`, then `shadow hub project create`, puts it on the Hub", "`shadow guide local hub` says how to run one yourself"];
     err_help("usage", "a Hub holds a change back until a person approves it, and this project is only on this computer", "S0801", &help)
 }
 

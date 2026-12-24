@@ -1,6 +1,6 @@
 # Writing Shadowlang in this project
 
-This project's code is Shadowlang: a typed, functional language for web apps with routes, typed tables, markup, live pages and background jobs built in. The code lives in a store (`.shadow`), not in files: you write definitions in `.shd` files and save them with `shadow save`. This page is enough for most changes.
+This project's code is Shadowlang: a typed, functional language for web apps with routes, typed tables, markup, live pages and background jobs built in. The project keeps its code as definitions, not files: you write them in `.shd` files and save them with `shadow save`. This page is enough for most changes.
 
 Look the rest up by name instead of guessing: `shadow doc Table` (any function, type or module), `shadow guide migrations` (a topic of the guide), `shadow explain S0302` (an error code), `shadow find "Text -> Int"` (by type).
 

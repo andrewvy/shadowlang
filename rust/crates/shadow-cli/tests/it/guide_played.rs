@@ -15,15 +15,22 @@ const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
 /// What is waited for takes about a second. A busy machine has more time.
 const MOST: Duration = Duration::from_secs(60);
 
-/// Commands that are only there to be read: they need the internet, a Hub, a bucket or a security
+/// The Hub that the guide uses. Here one for the project alone stands in for it, `shadow hub serve`,
+/// and a key in a file for the reader's passkey.
+const HUB: &str = "https://shadowlang-hub.fly.dev";
+/// Lines that only the Hub that has many projects makes a command print.
+const ONLY_THERE: [&str; 1] = ["no server runs it yet, add one:"];
+
+/// Commands that are only there to be read: they need the internet, an account, a bucket or a security
 /// key, or stand for what a reader would write themselves. By how the block begins.
-const NOT_PLAYED: [&str; 16] = [
+const NOT_PLAYED: [&str; 17] = [
     "# macOS / Linux",
     "mkdir learn-shadowlang",
     "cargo install",
     "shadow request comment 1",
     "shadow hub login",
-    "shadow hub project create",
+    "shadow hub invite",
+    "shadow hub token",
     "shadow clone",
     "shadow hub server",
     "shadow serve prod  ",
@@ -164,6 +171,16 @@ impl Reader {
             self.env.push((name.to_string(), value));
             return String::new();
         }
+        if let Some(org) = line.strip_prefix("shadow hub registry ") {
+            // SHADOW_REGISTRY names a folder instead.
+            return format!("shadow lib now uses {HUB}/r/{org} (private to {org})\n");
+        }
+        if line == "shadow hub project create" {
+            self.types("shadow hub serve");
+            self.types(&format!("export SHADOW_STORE=http://localhost:{}", self.hub_port));
+            self.types("export SHADOW_STORE_TOKEN=shd_<the admin token it printed>");
+            return String::new();
+        }
         if line == "shadow hub serve" {
             let hub = self.start(&format!("{line} --port {}", self.hub_port));
             let said = hub.until("a trust root", |s| s.contains("no trust root yet"));
@@ -224,7 +241,7 @@ impl Reader {
     fn compare(&mut self, shown: &str, said: &str) {
         let one_space = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
         let (said, mut from) = (one_space(said), 0);
-        for line in shown.lines().map(one_space).filter(|l| !l.is_empty() && l != "...") {
+        for line in shown.lines().map(one_space).filter(|l| !l.is_empty() && l != "..." && !ONLY_THERE.iter().any(|t| l.starts_with(t))) {
             let (pattern, theirs) = pattern(&line);
             let found = Regex::new(&pattern).unwrap().captures_at(&said, from);
             let Some(found) = found else { panic!("the guide shows\n{line}\nbut there it says\n{}\n\nin all of\n{said}", &said[from..]) };
@@ -286,7 +303,7 @@ impl Reader {
 /// A regular expression for a line, and what its groups are for the guide.
 fn pattern(line: &str) -> (String, Vec<String>) {
     let same = Regex::new(r"[a-z]+-[a-z]+ [0-9a-f]{6}\b|#[0-9a-f]{10}\b|\breq_[0-9a-f]{16}\b").unwrap();
-    let any = Regex::new(r"\d\d\d\d-\d\d-\d\dT[\d:.]+Z|just now|\d+ (?:min|h) ago|localhost:\d+|SHA256:\S+|sh2_\w+|#k=\S+|shadowlang/std [\d.]+|(\S+)…|shd_<.*>|~?/\S*shadow-registry|\S*\.shadow/service").unwrap();
+    let any = Regex::new(r"\d\d\d\d-\d\d-\d\dT[\d:.]+Z|just now|\d+ (?:min|h) ago|localhost:\d+|https://shadowlang-hub\.fly\.dev\S*[\w=]|SHA256:\S+|sh2_\w+|#k=\S+|shadowlang/std [\d.]+|(\S+)…|shd_<.*>|~?/\S*shadow-registry|\S*\.shadow/service").unwrap();
     let mut theirs = Vec::new();
     let mut out = String::new();
     let mut from = 0;
@@ -367,6 +384,10 @@ fn play(chapters: std::ops::RangeInclusive<u32>, more: std::ops::RangeInclusive<
             Part::Code("sh", block) => {
                 before(&mut me, &block);
                 said = Some(me.plays(&block)).filter(|s| !s.is_empty());
+                if chapter == 15 && block == "shadow env set prod --approvals 1\n" {
+                    // There it shows the pages where a passkey becomes one that can approve.
+                    said = None;
+                }
             }
             Part::Code("shadow", code) => {
                 match file(prose) {
@@ -405,11 +426,20 @@ fn before(me: &mut Reader, block: &str) {
         me.changes("todos.shd", "Todo { title: x.title, done: true }", "Todo { done: true, ..x }");
         me.changes("limited.shd", "done: false }", "done: false, due: \"\" }");
     }
-    if block.starts_with("shadow env set prod --approvals 1\n") {
-        // The way to try it out: this one goes past the Hub.
+    if block == "shadow env set prod --approvals 1\n" && me.types("shadow trust").contains("Nobody can approve") {
+        // For the reader this is a page on the Hub. This one goes past it.
         let hub = me.env.split_off(me.env.iter().position(|(k, _)| k == "SHADOW_STORE").unwrap());
         me.types("shadow trust init --human you --dev");
         me.env.extend(hub);
+    }
+    if block == "shadow env ls\n" && me.names.contains_key("req_55cd3cc0ad29b776") {
+        // "Approve and promote", on the page of the request.
+        me.types("shadow approve req_55cd3cc0ad29b776");
+        me.types("shadow env finish prod req_55cd3cc0ad29b776");
+    }
+    if block.contains("Greet in the evening") && block.contains("--no-wait") {
+        me.changes("app.shd", "Hello, $", "Good evening, $");
+        me.changes("app.shd", "Hello, Ada", "Good evening, Ada");
     }
 }
 
@@ -431,6 +461,11 @@ fn tables() {
 #[test]
 fn background() {
     play(13..=13, 13..=13);
+}
+
+#[test]
+fn a_hub_of_your_own() {
+    play(19..=19, 19..=19);
 }
 
 #[test]
