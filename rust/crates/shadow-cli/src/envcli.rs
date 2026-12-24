@@ -24,7 +24,7 @@ use shadow_deploy::records::{Entries, EnvRecord};
 use shadow_deploy::routes::{Router, has_routes};
 use shadow_deploy::tables::{self, Done};
 use shadow_deploy::util::iso_now;
-use shadow_runtime::router::ROUTER;
+use shadow_runtime::router::{ROUTER, route_key};
 use shadow_runtime::schedule::{self, is_schedule_key, split_key};
 use shown::Shown;
 pub use shown::secret_rows;
@@ -88,10 +88,13 @@ struct Asked<'a> {
 impl<'a> Asked<'a> {
     async fn of(ws: &mut Workspace, a: &'a Args) -> R<Asked<'a>> {
         let mut routes = Entries::new();
-        for r in a.all("route") {
-            let mut it = r.split('=');
-            let (route, f) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
-            routes.insert(route.into(), f.into());
+        for given in a.all("route") {
+            let (route, f) = given.rsplit_once('=').map(|(route, f)| (route.trim(), f.trim())).unwrap_or((given.trim(), ""));
+            let route = route_key(route).map_err(|m| err("usage", format!("--route '{given}': {m}")))?;
+            if f.is_empty() {
+                return Err(err("usage", format!("--route '{given}' names no function: write it as in --route \"{route}=api.hello\"")));
+            }
+            routes.insert(route, f.into());
         }
         // Kept beside the routes: --schedule "nightly=daily at 03:00 America/New_York=reports.nightly".
         let mut schedules = vec![];
@@ -251,7 +254,8 @@ fn with_routes(cur: &EnvRecord, a: &Args, asked: &Asked) -> R<Entries> {
         return Err(err("missing", format!("{env} has no router")));
     }
     for r in a.all("unroute").iter().map(|r| r.trim()) {
-        if is_schedule_key(r) || r == ROUTER || routes.shift_remove(r).is_none() {
+        let key = if routes.contains_key(r) { r.to_string() } else { route_key(r).unwrap_or_default() };
+        if is_schedule_key(r) || r == ROUTER || routes.shift_remove(&key).is_none() {
             let its: Vec<String> = routes.keys().filter(|k| !is_schedule_key(k) && *k != ROUTER).cloned().collect();
             return Err(err("missing", format!("{env} has no --route {r} (its routes: {})", its.join(", "))));
         }

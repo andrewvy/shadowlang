@@ -9,10 +9,14 @@
 //! `{$: "route", method, pattern, handler, chain: [[kind, f]]}`, outermost step first. The
 //! method of a fallback is `FALLBACK` (its pattern is empty).
 
+mod pattern;
+
 use crate::eval::{Ctl, Deadline, Defs, Error, R, READ_OPS, Runtime, TIMEOUT, fail, of_request, request_of, rt_error};
 use crate::html::{FRAMED_BY_NONE, OWN_IMAGES, PAGE_REFERRER, is_page_policy};
 use crate::http::{Answers, answers, error_to_response, headers_of, http_error, render_value, render_value_as, render_value_by};
 use crate::value::*;
+pub use pattern::route_key;
+use pattern::{check_pattern, is_literal};
 use shadow_core::ast::Type;
 pub use shadow_lang::core::{ROUTER_RESPOND as RESPOND, ROUTER_SERVE as SERVE};
 use std::collections::{HashMap, HashSet};
@@ -48,37 +52,6 @@ fn text_of<'a>(v: &'a Value, k: &str) -> &'a str {
 
 fn is_fallback(route: &Value) -> bool {
     text_of(route, "method") == FALLBACK
-}
-
-/// A path pattern: `/`, or `/`-separated segments, each literal, `:name`, or (last only) `*name`.
-fn check_pattern(p: &str, what: &str) -> Result<(), String> {
-    if !p.starts_with('/') {
-        return Err(format!("{what} {} must start with /", quote(p)));
-    }
-    if p == "/" {
-        return Ok(());
-    }
-    if p.ends_with('/') {
-        return Err(format!("{what} {} ends with /: write {}", quote(p), quote(p.trim_end_matches('/'))));
-    }
-    let parts: Vec<&str> = p[1..].split('/').collect();
-    for (i, s) in parts.iter().enumerate() {
-        if s.is_empty() {
-            return Err(format!("{what} {} has an empty segment (//)", quote(p)));
-        }
-        let name = s.strip_prefix(':').or_else(|| s.strip_prefix('*'));
-        if let Some(n) = name {
-            if n.is_empty() || !n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                return Err(format!("{what} {}: a parameter is : or * then letters, digits and _, not {}", quote(p), quote(s)));
-            }
-            if s.starts_with('*') && i + 1 != parts.len() {
-                return Err(format!("{what} {}: a *{n} segment takes the rest of the path, so it must be last", quote(p)));
-            }
-        } else if s.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | ':' | '*' | '%')) {
-            return Err(format!("{what} {}: segment {} holds a character a path cannot match", quote(p), quote(s)));
-        }
-    }
-    Ok(())
 }
 
 fn route_value(method: &str, pattern: &str, handler: Value, dicts: &[Value]) -> Value {
@@ -145,9 +118,6 @@ pub(crate) fn call(rt: &Runtime, name: &str, a: &[Value], dicts: &[Value]) -> Op
             let prefix = txt(0);
             let prefix = if prefix == "/" { String::new() } else { prefix };
             if !prefix.is_empty() {
-                if prefix.ends_with('/') {
-                    return fail("runtime", format!("Router.nest prefix {} ends with /: write {}", quote(&prefix), quote(prefix.trim_end_matches('/'))));
-                }
                 if let Err(e) = check_pattern(&prefix, "Router.nest prefix") {
                     return fail("runtime", e);
                 }
@@ -155,14 +125,16 @@ pub(crate) fn call(rt: &Runtime, name: &str, a: &[Value], dicts: &[Value]) -> Op
                     return fail("runtime", format!("Router.nest prefix {} has a *wildcard: only a route's own pattern may end in one", quote(&prefix)));
                 }
             }
-            let out = routes_of(&r)
-                .into_iter()
-                .map(|route| {
-                    let p = text_of(&route, "pattern");
-                    let joined = if p == "/" && !prefix.is_empty() { prefix.clone() } else { format!("{prefix}{p}") };
-                    crate::http::with(&route, "pattern", Value::text(joined))
-                })
-                .collect();
+            let mut out = vec![];
+            for route in routes_of(&r) {
+                let p = text_of(&route, "pattern");
+                let joined = if p == "/" && !prefix.is_empty() { prefix.clone() } else { format!("{prefix}{p}") };
+                // Each part is fine by itself, but both can have a value of the same name.
+                if let Err(e) = check_pattern(&joined, "Router.nest: the path") {
+                    return fail("runtime", e);
+                }
+                out.push(crate::http::with(&route, "pattern", Value::text(joined)));
+            }
             Ok(router(out))
         })(),
         "Router.merge" => {
@@ -1463,7 +1435,7 @@ fn match_pattern(pattern: &str, xs: &[&str]) -> Option<PatternMatch> {
     for (p, x) in ps.iter().zip(xs) {
         if let Some(name) = p.strip_prefix(':') {
             bind(name, decode_component(x)?, &mut args, &mut params);
-        } else if p != x {
+        } else if !is_literal(p, x) {
             return None;
         }
     }
@@ -1513,7 +1485,7 @@ fn best_for(keys: &[&str], method: &str, xs: &[&str], any: bool) -> Option<Match
 /// Route one request through a table's keys (`GET /x`, `ANY /files/*path`, `FALLBACK`, and
 /// keys that are not routes, such as `ROUTER` or a schedule's, which no request reaches).
 ///
-/// The rules, as axum's: a route for the method (or `ANY`) answers; a `HEAD` with no route of
+/// The rules: a route for the method (or `ANY`) answers; a `HEAD` with no route of
 /// its own is answered by the path's `GET` route without its body (before an `ANY` route); a path that has routes but
 /// none for the method is `405` with `Allow` (before any fallback, so a friendly HTML 404 does
 /// not hide a method mistake), except `OPTIONS`, which is `204` with `Allow`; anything else
@@ -1628,17 +1600,5 @@ mod tests {
                 answers("/home", "GET /:a");
             }
         }
-    }
-
-    #[test]
-    fn patterns() {
-        assert!(check_pattern("/", "p").is_ok());
-        assert!(check_pattern("/a/:b/*rest", "p").is_ok());
-        assert!(check_pattern("a", "p").is_err());
-        assert!(check_pattern("/a/", "p").is_err());
-        assert!(check_pattern("/a//b", "p").is_err());
-        assert!(check_pattern("/*rest/a", "p").is_err());
-        assert!(check_pattern("/:", "p").is_err());
-        assert!(check_pattern("/a b", "p").is_err());
     }
 }

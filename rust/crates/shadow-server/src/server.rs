@@ -767,9 +767,17 @@ fn unrouted(rec: &EnvRecord, r: &Routing, method: &str, path: &str, base: Vec<(S
     own.routes.sort_by(|a, b| a.split(' ').rev().cmp(b.split(' ').rev()));
     let run = match rec.config.routes.get(shadow_runtime::router::ROUTER) {
         Some(router) => format!("shadow view {router}"),
-        None => format!("shadow env set {} --route \"{method} {path}=<function>\"", rec.env),
+        None => format!("shadow env set {} --route \"{}=<function>\"", rec.env, typed_route(method, path)),
     };
     own.explained(&format!("No route takes {method} {path}"), "", &run).into()
+}
+
+/// The route that would take this request, to be typed between double quotes. Whoever made the link
+/// chose the path, so it is left out if a shell would do anything with it.
+fn typed_route(method: &str, path: &str) -> String {
+    use shadow_runtime::router::{decode_component, route_key};
+    let route = decode_component(path).and_then(|read| route_key(&format!("{method} {read}")).ok());
+    route.filter(|r| !r.contains(['"', '$', '`', '\\', '!'])).unwrap_or_else(|| "GET /path".into())
 }
 
 pub(crate) fn sig_params(d: &Def) -> Option<&[Type]> {

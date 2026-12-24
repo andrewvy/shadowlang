@@ -22,6 +22,7 @@ Shadowlang is at 0.7. Until 1.0, any version may change anything, and a new one 
 - A new lint can warn about your code. It stops nothing, unless you ask for that.
 - Messages, help and logs are for people, and their words can change. That includes the message of a `400` when a request doesn't fit a type. Programs should go by its `code`, by the id of an error, such as `S0302`, or by `--json`.
 - What a server adds to an answer by itself: headers that your code didn't set, and the script and style that `Html.page` puts in a page.
+- What a server answers below `/_shadow/` and `/.well-known/shadow/`. It keeps these paths for itself, and no route can have one.
 - Speed and memory use.
 - Facts that others keep: Unicode's characters, the rules of time zones, which certificates are trusted.
 

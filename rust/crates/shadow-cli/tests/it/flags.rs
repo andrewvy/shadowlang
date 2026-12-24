@@ -73,6 +73,30 @@ fn a_command_says_which_words_it_takes() {
 }
 
 #[test]
+fn a_route_that_no_request_would_reach_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path();
+    ok(work, &["init"]);
+    for (route, why) in [
+        ("GET /users/{id}=show", r#"--route 'GET /users/{id}=show': the path "/users/{id}": a value in a path is written as :name, so write "/users/:id""#),
+        ("GET users=show", r#"the path "users" must start with /"#),
+        ("/users=show", r#"a route says its method: write "GET /users""#),
+        ("GTE /users=show", "GTE is no method that a route can have"),
+        ("GET /users", r#"--route 'GET /users' names no function: write it as in --route "GET /users=api.hello""#),
+        ("GET /users=", "names no function"),
+    ] {
+        refused(work, &["env", "create", "prod", "--route", route], &[why]);
+        refused(work, &["env", "set", "dev", "--route", route], &[why]);
+    }
+    refused(work, &["env", "show", "prod"], &["no environment prod"]);
+    // Small letters and blanks make no difference.
+    let made = ok(work, &["env", "create", "prod", "--route", " get  /users/:id = show"]);
+    assert!(made.contains("GET /users/:id  show"), "{made}");
+    ok(work, &["env", "set", "prod", "--unroute", "get /users/:id"]);
+    assert!(!ok(work, &["env", "show", "prod"]).contains("/users"));
+}
+
+#[test]
 fn a_message_and_a_target_are_said_as_elsewhere() {
     let tmp = tempfile::tempdir().unwrap();
     let work = tmp.path();

@@ -1348,6 +1348,8 @@ Every error is JSON in one form, `{"error": {"code": "not_found", "message": "no
 
 A handler takes one `Text` or `Int` per `:param` (plus the body, as `Text`, for `POST`, `PUT` and `PATCH`), or a single `Request`, or typed parameters such as `Body<T>` and `Path<T>`, as the next part shows. `promote` refuses a route whose handler takes anything else, and two routes that match the same requests, like `GET /:code` and `GET /:id`. A literal path wins over a parameter, so `GET /notes` and `GET /:code` can live side by side. Between routes with as many literal parts, the one whose literal comes first wins: `GET /posts/:id` answers `/posts/edit`, `GET /:page/edit` doesn't. The order in which you list routes never matters.
 
+A path is written as it reads: `GET /café` answers a browser that asks for `/caf%C3%A9`. A path that no request can reach is refused when you set the route or promote it, such as `/users/{id}` for `/users/:id`. So is one below `/_shadow` and `/.well-known/shadow`, which the server keeps for itself.
+
 The server keeps you safe from a few classic mistakes:
 
 - A request body over 1 MiB (or the route's `Router.limit`, below) gets `413` before any code runs.
