@@ -1352,7 +1352,7 @@ A path is written as it reads: `GET /café` answers a browser that asks for `/ca
 
 The server keeps you safe from a few classic mistakes:
 
-- A request body over 1 MiB (or the route's `Router.limit`, below) gets `413` before any code runs.
+- A request body over 1 MiB (or the route's `Router.limit`, below) gets `413` before any code runs. One that breaks off before its end, as when a phone loses its connection, gets `400`, and one of which nothing more comes for 30 seconds gets `408`. Your code never sees half a request.
 - Header values with line breaks are refused (no header injection), and code can't set the headers the server owns, such as `content-length` or `x-shadow-*`, `content-security-policy` or `x-content-type-options` (every response is sent with `nosniff`). What other sites may do is said with [`Router.cors`](#one-router-for-the-whole-app-guards-layers-and-a-fallback), and headers that have browsers turn to another site, such as `reporting-endpoints`, are refused. So is HTML as a `Content-Type`: make pages with markup and `Response.html`, which escapes what goes in. Anything else that a browser would run, such as SVG, XML or JavaScript, is sent as a download.
 - A redirect to a path stays on your site. `Response.redirect("/" ++ next)` with a `next` of `/example.com` would go to `//example.com`, which browsers read as another site, so it is refused. Check an address that comes whole from a request with `std.Url.isLocalPath` first.
 - An answer that isn't a page has a Content-Security-Policy too, so nothing in it loads from another site when somebody opens it in a tab. What `Http.read` or `Http.send` gave you can be returned as it is, and follows the same rules: the headers that code can't set are left out, and a page is a download.
@@ -3313,7 +3313,7 @@ fn chat.answer(req: Request): Response / {Net<chat.Llm>} {
 }
 ```
 
-`Stream` is an effect that only `Response.stream` handles, so a function that writes says so in its signature (`/ {Stream}`) and can only be called from inside a streamed body. While a body waits on the network, no thread waits with it, and `Task.timeout` and `Task.race` work inside it as anywhere else. When the client goes away, the body's next write fails and the body stops there. `Router.handle` in a test runs the body and collects its parts into the answer's body. A stream can't run inside a workflow, since a step that runs again after a crash can't read the same stream twice.
+`Stream` is an effect that only `Response.stream` handles, so a function that writes says so in its signature (`/ {Stream}`) and can only be called from inside a streamed body. While a body waits on the network, no thread waits with it, and `Task.timeout` and `Task.race` work inside it as anywhere else. When the client goes away, the body's next write fails and the body stops there. When the body fails, the answer breaks off: the browser says that the download failed, and `fetch` gives an error, instead of half an export that looks like all of it. `Router.handle` in a test runs the body and collects its parts into the answer's body. A stream can't run inside a workflow, since a step that runs again after a crash can't read the same stream twice.
 
 ### Streaming: requests that arrive in parts
 
